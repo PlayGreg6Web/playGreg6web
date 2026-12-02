@@ -4775,6 +4775,289 @@ void test_slot_changed_since_batch_resolve_and_cache_bounds() {
 
 }  // namespace
 
+// #663, #2419: 2-level CBV-to-CBV indirection (`cbv_index_offset`) evaluation, validation,
+// 64-bit overflow & CBV-bounds safety, graceful unset-outer misses, and 2-way memo hot path.
+void test_cb_indexed_cbv2_index_offset() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
+    DescriptorHeap* smp = make_heap(reg, DescriptorHeapType::Sampler, 16, true);
+
+    RootSignatureDesc d;
+    d.flags = RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed | RootSignatureFlags::SamplerHeapDirectlyIndexed;
+    d.parameters.push_back(root_view(RootParameterType::Cbv, 0));            // p0: root CBV (b0)
+    d.parameters.push_back(table({range(DescriptorRangeType::Cbv, 4, 1)}));  // p1: CBV table (b1..b4, slots 0..3)
+    d.parameters.push_back(constants(5, 8));                                 // p2: 8 root constants (b5)
+    RootSignature rs;
+    CHECK(RootSignature::build(d, &rs).ok());
+
+    fill_srvs(reg, heap, 10, 1, 2010);
+    fill_srvs(reg, heap, 11, 1, 2011);
+    fill_srvs(reg, heap, 12, 1, 2012);
+    fill_srvs(reg, heap, 13, 1, 2013);
+    SamplerDesc sa;
+    sa.max_anisotropy = 4;
+    CHECK(reg.create_sampler(sa, cpu_at(smp, 3)) == Status::Ok);
+    SamplerDesc sb;
+    sb.max_anisotropy = 16;
+    CHECK(reg.create_sampler(sb, cpu_at(smp, 5)) == Status::Ok);
+
+    // Table slot 0 (heap slot 40): inner CBV at 0x10000, size 2048 bytes (bounds-checked).
+    ConstantBufferViewDesc inner_cbv{0x10000, 2048};
+    CHECK(reg.create_constant_buffer_view(&inner_cbv, cpu_at(heap, 40)) == Status::Ok);
+    // Table slot 3 (heap slot 43, table_byte_offset 96): outer CBV at 0x20000, size 256 bytes.
+    ConstantBufferViewDesc outer_cbv{0x20000, 256};
+    CHECK(reg.create_constant_buffer_view(&outer_cbv, cpu_at(heap, 43)) == Status::Ok);
+
+    // Binding 0: Exact 2-level schema from prompt:
+    // outer = CbTable(p1, slot 3) at byte 120 + (rc(p2, 0) & ~3u), stride 304
+    // inner = CbTable(p1, slot 0) at byte 304 + outer_val * 304, shift 5
+    ShaderBinding cbv2_tbl;
+    cbv2_tbl.binding = 0;
+    cbv2_tbl.register_class = DescriptorRangeType::Srv;
+    cbv2_tbl.heap = HeapAccess::Resource;
+    cbv2_tbl.heap_index_source = HeapIndexSource::CbTable;
+    cbv2_tbl.heap_index_parameter = 1;
+    cbv2_tbl.cb_table_slot = 0;
+    cbv2_tbl.cb_byte_offset = 304;
+    cbv2_tbl.heap_shift = 5;
+    cbv2_tbl.cb_outer_source = HeapIndexSource::CbTable;
+    cbv2_tbl.cb_outer_parameter = 1;
+    cbv2_tbl.cb_outer_table_slot = 3;
+    cbv2_tbl.cb_outer_byte_offset = 120;
+    cbv2_tbl.cb_outer_bit_offset = 0;
+    cbv2_tbl.cb_outer_mask = 0xffffffffu;
+    cbv2_tbl.cb_outer_stride = 304;
+    cbv2_tbl.cb_outer_index_parameter = 2;
+    cbv2_tbl.cb_outer_index_dword = 0;
+    cbv2_tbl.cb_outer_index_stride = 1;
+
+    // Binding 1: Sampler heap with outer CbRootDescriptor + bit_offset/mask + stride == 1 (& ~3u).
+    ShaderBinding cbv2_smp;
+    cbv2_smp.binding = 1;
+    cbv2_smp.register_class = DescriptorRangeType::Sampler;
+    cbv2_smp.heap = HeapAccess::Sampler;
+    cbv2_smp.heap_index_source = HeapIndexSource::CbRootDescriptor;
+    cbv2_smp.heap_index_parameter = 0;
+    cbv2_smp.cb_byte_offset = 16;
+    cbv2_smp.cb_bit_offset = 8;
+    cbv2_smp.cb_mask = 0xffu;
+    cbv2_smp.heap_shift = 4;
+    cbv2_smp.cb_outer_source = HeapIndexSource::CbRootDescriptor;
+    cbv2_smp.cb_outer_parameter = 0;
+    cbv2_smp.cb_outer_byte_offset = 0;
+    cbv2_smp.cb_outer_bit_offset = 16;
+    cbv2_smp.cb_outer_mask = 0xffffu;
+    cbv2_smp.cb_outer_stride = 1;  // scaled = outer_val & ~3u
+
+    // Binding 2: Outer CbRootConstants feeding inner CbTable + non-zero heap_index_bias (array_index = 1).
+    ShaderBinding cbv2_rc;
+    cbv2_rc.binding = 2;
+    cbv2_rc.register_class = DescriptorRangeType::Srv;
+    cbv2_rc.heap = HeapAccess::Resource;
+    cbv2_rc.heap_index_source = HeapIndexSource::CbTable;
+    cbv2_rc.heap_index_parameter = 1;
+    cbv2_rc.cb_table_slot = 0;
+    cbv2_rc.cb_byte_offset = 0;
+    cbv2_rc.heap_shift = 5;
+    cbv2_rc.array_size = 2;
+    cbv2_rc.array_index = 1;
+    cbv2_rc.cb_outer_source = HeapIndexSource::CbRootConstants;
+    cbv2_rc.cb_outer_parameter = 2;
+    cbv2_rc.cb_outer_byte_offset = 4;  // p2 dword 1
+    cbv2_rc.cb_outer_stride = 4;
+
+    // 1. Validation in BindGroupPlan::build:
+    //    - Mutual exclusion (cb_index_stride != 0 && cb_outer_stride != 0) rejected.
+    ShaderBinding both = cbv2_tbl;
+    both.cb_index_parameter = 2;
+    both.cb_index_dword = 0;
+    both.cb_index_stride = 4;
+    CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&both, 1), WebGpuStage::Compute).unresolved_count() ==
+          1);
+    //    - Invalid outer strides (2, 3, 5, 306), bad outer byte_offset/bit_offset/mask/source/index_stride rejected.
+    for (uint32_t bad_st : {2u, 3u, 5u, 306u}) {
+        ShaderBinding b = cbv2_tbl;
+        b.cb_outer_stride = bad_st;
+        CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Compute).unresolved_count() ==
+              1);
+    }
+    {
+        ShaderBinding b = cbv2_tbl;
+        b.cb_outer_byte_offset = 122;
+        CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Compute).unresolved_count() ==
+              1);
+    }
+    {
+        ShaderBinding b = cbv2_tbl;
+        b.cb_outer_bit_offset = 32;
+        CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Compute).unresolved_count() ==
+              1);
+    }
+    {
+        ShaderBinding b = cbv2_tbl;
+        b.cb_outer_mask = 0;
+        CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Compute).unresolved_count() ==
+              1);
+    }
+    {
+        ShaderBinding b = cbv2_tbl;
+        b.cb_outer_index_stride = 3;
+        CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Compute).unresolved_count() ==
+              1);
+    }
+
+    // 2. Plan hash and same_join distinguish differing cb_outer_* fields.
+    ShaderBinding cbv2_diff = cbv2_tbl;
+    cbv2_diff.cb_outer_stride = 16;
+    ShaderBinding cbv1_plain = cbv2_tbl;
+    cbv1_plain.cb_outer_source = HeapIndexSource::RootConstantIndex;
+    cbv1_plain.cb_outer_parameter = kNoIndex;
+    cbv1_plain.cb_outer_table_slot = 0;
+    cbv1_plain.cb_outer_byte_offset = 0;
+    cbv1_plain.cb_outer_stride = 0;
+    cbv1_plain.cb_outer_index_parameter = kNoIndex;
+    cbv1_plain.cb_outer_index_dword = 0;
+    cbv1_plain.cb_outer_index_stride = 0;
+    CHECK(!same_join(cbv2_tbl, cbv2_diff) && !same_join(cbv2_tbl, cbv1_plain));
+    CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&cbv2_tbl, 1), WebGpuStage::Compute).hash() !=
+          BindGroupPlan::build(rs, std::span<const ShaderBinding>(&cbv2_diff, 1), WebGpuStage::Compute).hash());
+    CHECK(BindGroupPlan::build(rs, std::span<const ShaderBinding>(&cbv2_tbl, 1), WebGpuStage::Compute).hash() !=
+          BindGroupPlan::build(rs, std::span<const ShaderBinding>(&cbv1_plain, 1), WebGpuStage::Compute).hash());
+
+    const ShaderBinding good[] = {cbv2_tbl, cbv2_smp, cbv2_rc};
+    const BindGroupPlan plan = BindGroupPlan::build(rs, good, WebGpuStage::Compute);
+    CHECK(plan.unresolved_count() == 0);
+
+    // Populate guest CB memory.
+    CbMemory mem;
+    // Outer table CBV (0x20000, size 256):
+    mem.dwords[0x20000 + 120 + 0] = 2u;   // rc in 0..3 -> outer_val = 2 -> inner off = 304 + 2*304 = 912
+    mem.dwords[0x20000 + 120 + 8] = 4u;   // rc in 8..11 -> outer_val = 4 -> inner off = 304 + 4*304 = 1520
+    mem.dwords[0x20000 + 120 + 12] = 6u;  // outer_val = 6 -> inner off = 304 + 6*304 = 2128 (> 2048 inner CBV size!)
+    mem.dwords[0x20000 + 120 + 16] = 0xffffffffu;  // 64-bit mul: 0xffffffff * 304 must NOT wrap in 32-bit!
+    // Inner table CBV (0x10000, size 2048):
+    mem.dwords[0x10000 + 912] = 10u;   // heap slot 10 -> resource 2010
+    mem.dwords[0x10000 + 1520] = 11u;  // heap slot 11 -> resource 2011
+    mem.dwords[0x10000 + 2128] = 12u;  // past 2048-byte CBV size: MUST be rejected!
+    mem.dwords[0x10000 + 8] = 12u;     // for cbv2_rc: rc=2 -> off=8 -> inner=12 -> +bias(1) -> slot 13 -> res 2013
+    // Root CBV (0x30000) for cbv2_smp:
+    // outer dword at 0x30000 + 0: (dword >> 16) & 0xffff = 0x0013 -> & ~3u = 0x10 -> inner off = 16 + 16 = 32
+    mem.dwords[0x30000 + 0] = (0x0013u << 16) | 0xbeefu;
+    // inner dword at 0x30000 + 32: (dword >> 8) & 0xff = 3 -> sampler slot 3 (max_anisotropy = 4)
+    mem.dwords[0x30000 + 32] = (3u << 8) | 0x55u;
+    // inner dword at 0x30000 + 48: (dword >> 8) & 0xff = 5 -> sampler slot 5 (max_anisotropy = 16)
+    mem.dwords[0x30000 + 48] = (5u << 8) | 0xaau;
+
+    RootArgumentState st;
+    BindGroupCache cache;
+    cache.set_slot_source(&mem);
+    DescriptorHeap* heaps[2] = {heap, smp};
+    CHECK(st.set_descriptor_heaps(2, heaps) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Compute, &rs) == Status::Ok);
+    CHECK(st.set_root_view(BindPoint::Compute, 0, RootParameterType::Cbv, 0x30000) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Compute, 1, gpu_at(heap, 40)) == Status::Ok);
+
+    // 3. Unset outer root-constant parameter (p2 not set yet): degrades gracefully to counted CB
+    //    misses (Status::Ok + Null) for bindings 0 and 2, while binding 1 still resolves!
+    BindGroupLookup r_unset = cache.get_or_build(st, BindPoint::Compute, plan, 1, nullptr, nullptr);
+    CHECK(r_unset.status == Status::Ok && r_unset.bind_group != nullptr);
+    CHECK(r_unset.bind_group->entries[0].kind == BindResourceKind::Null);
+    CHECK(r_unset.bind_group->entries[1].kind == BindResourceKind::Sampler &&
+          r_unset.bind_group->entries[1].sampler.max_anisotropy == 4);
+    CHECK(r_unset.bind_group->entries[2].kind == BindResourceKind::Null);
+    CHECK(cache.cb_index_misses() == 2);
+
+    // 4. Set p2 constants: dword 0 = 3 (masked & ~3u -> 0 -> outer_val=2 -> inner off=912 -> res 2010),
+    //    dword 1 = 2 (cbv2_rc -> inner off=8 -> inner=12 + bias 1 -> slot 13 -> res 2013).
+    const uint32_t rc_a[2] = {3u, 2u};
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 2, rc_a, 0) == Status::Ok);
+    BindGroupLookup r1 = cache.get_or_build(st, BindPoint::Compute, plan, 1, nullptr, nullptr);
+    CHECK(r1.status == Status::Ok && r1.rebuilt && r1.bind_group != nullptr);
+    CHECK(r1.bind_group->entries[0].kind == BindResourceKind::TextureView &&
+          r1.bind_group->entries[0].resource_id == 2010);
+    CHECK(r1.bind_group->entries[1].kind == BindResourceKind::Sampler &&
+          r1.bind_group->entries[1].sampler.max_anisotropy == 4);
+    CHECK(r1.bind_group->entries[2].kind == BindResourceKind::TextureView &&
+          r1.bind_group->entries[2].resource_id == 2013);
+
+    // 5. Changing outer rc (dword 0 = 11 -> & ~3u = 8 -> outer_val=4 -> res 2011) and outer root
+    //    CBV (0x0022 << 16 -> & ~3u = 0x20 -> inner off = 48 -> sampler 5) invalidates cache key.
+    const uint32_t rc_b = 11u;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 1, &rc_b, 0) == Status::Ok);
+    mem.dwords[0x30000 + 0] = (0x0022u << 16);
+    BindGroupLookup r2 = cache.get_or_build(st, BindPoint::Compute, plan, 1, nullptr, nullptr);
+    CHECK(r2.status == Status::Ok && r2.rebuilt && r2.bind_group != nullptr);
+    CHECK(r2.bind_group->entries[0].resource_id == 2011);
+    CHECK(r2.bind_group->entries[1].sampler.max_anisotropy == 16);
+
+    // 6. Inner CBV bounds check & 64-bit multiplication overflow protection (distinct layout keys so
+    //    each miss builds fresh instead of hitting the cached Null entry):
+    const uint64_t misses_before = cache.cb_index_misses();
+    const uint32_t rc_oob_inner = 12u;  // outer_val=6 -> inner off=2128 > 2048
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 1, &rc_oob_inner, 0) == Status::Ok);
+    BindGroupLookup r_oob = cache.get_or_build(st, BindPoint::Compute, plan, 10, nullptr, nullptr);
+    CHECK(r_oob.status == Status::Ok && r_oob.bind_group->entries[0].kind == BindResourceKind::Null);
+    CHECK(cache.cb_index_misses() == misses_before + 1);
+
+    const uint32_t rc_mul_overflow = 16u;  // outer_val=0xffffffff -> 64-bit scaled > 2048 (no 32-bit wrap!)
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 1, &rc_mul_overflow, 0) == Status::Ok);
+    BindGroupLookup r_ovf = cache.get_or_build(st, BindPoint::Compute, plan, 11, nullptr, nullptr);
+    CHECK(r_ovf.status == Status::Ok && r_ovf.bind_group->entries[0].kind == BindResourceKind::Null);
+    CHECK(cache.cb_index_misses() == misses_before + 2);
+
+    // 7. Outer CBV bounds check (outer CBV size is 256; rc=136 -> 120 + 136 = 256 -> past end!).
+    const uint32_t rc_oob_outer = 136u;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 1, &rc_oob_outer, 0) == Status::Ok);
+    BindGroupLookup r_outer_oob = cache.get_or_build(st, BindPoint::Compute, plan, 12, nullptr, nullptr);
+    CHECK(r_outer_oob.status == Status::Ok && r_outer_oob.bind_group->entries[0].kind == BindResourceKind::Null);
+    CHECK(cache.cb_index_misses() == misses_before + 3);
+
+    // 8. 2-way CbvReadMemo hot path: 16 binding-array elements sharing the exact same 2-level
+    //    CBV-to-CBV window_base perform only 2 total guest-memory reads (1 outer + 1 inner)!
+    struct CountingCbMemory final : DescriptorSlotSource {
+        CbMemory inner;
+        mutable uint64_t mem_reads = 0;
+        bool reads(const DescriptorHeap& h) const override { return inner.reads(h); }
+        bool snapshot(const DescriptorHeap& h, uint32_t first, uint32_t count, std::vector<uint8_t>* out) const override {
+            return inner.snapshot(h, first, count, out);
+        }
+        ViewDescriptor view(const DescriptorHeap& h, uint32_t index, DescriptorRangeType range) const override {
+            return inner.view(h, index, range);
+        }
+        bool sampler(const DescriptorHeap& h, uint32_t index, SamplerDesc* out) const override {
+            return inner.sampler(h, index, out);
+        }
+        bool read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const override {
+            ++mem_reads;
+            return inner.read_gpu_memory(gpu_address, out, bytes);
+        }
+    };
+    CountingCbMemory cmem;
+    cmem.inner.dwords[0x20000 + 120] = 2u;
+    cmem.inner.dwords[0x10000 + 912] = 10u;
+    std::vector<ShaderBinding> arr;
+    for (uint32_t i = 0; i < 16; ++i) {
+        ShaderBinding e = cbv2_tbl;
+        e.binding = i;
+        e.array_size = 16;
+        e.array_index = i;
+        arr.push_back(e);
+    }
+    const BindGroupPlan arr_plan = BindGroupPlan::build(rs, arr, WebGpuStage::Compute);
+    CHECK(arr_plan.unresolved_count() == 0);
+    const uint32_t rc_zero = 0u;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 1, &rc_zero, 0) == Status::Ok);
+    BindGroupCache memo_cache;
+    memo_cache.set_slot_source(&cmem);
+    BindGroupLookup r_memo = memo_cache.get_or_build(st, BindPoint::Compute, arr_plan, 99, nullptr, nullptr);
+    CHECK(r_memo.status == Status::Ok && r_memo.rebuilt && r_memo.bind_group != nullptr);
+    CHECK(r_memo.bind_group->entries[0].resource_id == 2010);
+    CHECK(r_memo.bind_group->entries[1].resource_id == 2011);
+    CHECK(r_memo.bind_group->entries[2].resource_id == 2012);
+    CHECK(r_memo.bind_group->entries[3].resource_id == 2013);
+    CHECK(cmem.mem_reads == 2u);
+}
+
 int main() {
     test_heap_creation_and_handles();
     test_live_heap_gauges();
@@ -4828,6 +5111,7 @@ int main() {
     test_3d_cube_storage_and_zero_sentinel_subresource_ranges();
     test_cb_index_parameter_mask_and_memo_hot_path();
     test_slot_changed_since_batch_resolve_and_cache_bounds();
+    test_cb_indexed_cbv2_index_offset();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);

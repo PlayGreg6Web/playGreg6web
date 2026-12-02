@@ -1346,6 +1346,90 @@ void test_lazy_file_sidecar_indexing() {
     }
 }
 
+void test_cbv2_index_offset_validation() {
+    auto make_cbv_source = [](const char* heap_key, const std::string& extra) {
+        return std::string(R"({")") + heap_key +
+               R"(":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":304,"shift":5,"stride":32)" + extra +
+               "}}";
+    };
+    auto make_lane_source = [](const char* heap_key, const std::string& extra) {
+        return std::string(R"({")") + heap_key +
+               R"(":{"max_count":8,"shift":5,"window_base":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":64)" +
+               extra + "}}}";
+    };
+    auto make_stage_doc = [](const char* kind, const std::string& src_json) {
+        return sidecar(3, std::string(R"("0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":")") +
+                              kind + R"(","source":)" + src_json + "}]}");
+    };
+    auto accepts = [&](const char* kind, const std::string& src_json) {
+        ReflectionRegistry r;
+        if (!r.load(make_stage_doc(kind, src_json)).empty() || r.shader_count() != 1) return false;
+        Json j;
+        parse_json(src_json, &j);
+        try {
+            (void)parse_binding_source(j, "src", 3, kind);
+        } catch (const ReflectError&) {
+            return false;
+        }
+        return true;
+    };
+    auto rejects = [&](const char* kind, const std::string& src_json, const std::string& expected_substr) {
+        ReflectionRegistry r;
+        const std::string err = r.load(make_stage_doc(kind, src_json));
+        if (err.empty() || r.shader_count() != 0) return false;
+        if (err.find(expected_substr) == std::string::npos) return false;
+        Json j;
+        parse_json(src_json, &j);
+        try {
+            (void)parse_binding_source(j, "src", 3, kind);
+            return false;
+        } catch (const ReflectError& e) {
+            return std::string(e.what()).find(expected_substr) != std::string::npos;
+        }
+    };
+
+    const std::string valid_extras[] = {
+        R"(,"cbv_index_offset":null)",
+        R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"bit_offset":0,"mask":4294967295,"stride":304,"index_offset":{"user_sgpr":14,"stride":1}})",
+        R"(,"cbv_index_offset":{"cbv":{"user_sgpr":10,"root_descriptor":true},"byte_offset":0,"stride":1})",
+        R"(,"cbv_index_offset":{"cbv":{"user_sgpr":12,"root_constants":true},"byte_offset":4,"bit_offset":8,"mask":255,"stride":24})",
+    };
+    for (const std::string& extra : valid_extras) {
+        CHECK(accepts("texture", make_cbv_source("cbv_indexed_resource_heap", extra)));
+        CHECK(accepts("sampler", make_cbv_source("cbv_indexed_sampler_heap", extra)));
+        CHECK(accepts("texture", make_lane_source("lane_indexed_resource_heap", extra)));
+        CHECK(accepts("sampler", make_lane_source("lane_indexed_sampler_heap", extra)));
+    }
+
+    // Mutual exclusion between index_offset and cbv_index_offset.
+    const std::string both =
+        R"(,"index_offset":{"user_sgpr":14,"stride":4},"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"stride":304})";
+    CHECK(rejects("texture", make_cbv_source("cbv_indexed_resource_heap", both), "mutually exclusive"));
+    CHECK(rejects("texture", make_lane_source("lane_indexed_resource_heap", both), "mutually exclusive"));
+
+    // Strictly max depth 1: reject nested cbv_index_offset.
+    const std::string nested =
+        R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"stride":304,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":128},"byte_offset":0,"stride":4}})";
+    CHECK(rejects("texture", make_cbv_source("cbv_indexed_resource_heap", nested), "cannot be nested"));
+    CHECK(rejects("sampler", make_lane_source("lane_indexed_sampler_heap", nested), "cannot be nested"));
+
+    // Invalid outer strides, byte_offset, bit_offset, mask, and outer index_offset.
+    const std::pair<const char*, const char*> bad_cases[] = {
+        {R"(,"cbv_index_offset":42)", "cbv_index_offset must be an object"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"stride":0})", "cbv_index_offset.stride"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"stride":2})", "cbv_index_offset.stride"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"stride":306})", "cbv_index_offset.stride"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":122,"stride":304})", "byte_offset"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"bit_offset":32,"stride":304})", "bit_offset"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"mask":0,"stride":304})", "mask"},
+        {R"(,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":120,"stride":304,"index_offset":{"user_sgpr":14,"stride":3}})", "index_offset.stride"},
+    };
+    for (const auto& [extra, expect] : bad_cases) {
+        CHECK(rejects("texture", make_cbv_source("cbv_indexed_resource_heap", extra), expect));
+        CHECK(rejects("texture", make_lane_source("lane_indexed_resource_heap", extra), expect));
+    }
+}
+
 void test_concurrent_lazy_lookups() {
     constexpr uint64_t kCount = 200;
     std::string stages;
@@ -1431,6 +1515,7 @@ int main() {
     test_compute_interstage_location_remaps();
     test_remap_wgsl_fragment_input_locations();
     test_cbv_index_offset_validation();
+    test_cbv2_index_offset_validation();
     test_streaming_sidecar_parser();
     test_compact_layout_entry_and_storage_format();
     test_lazy_file_sidecar_indexing();

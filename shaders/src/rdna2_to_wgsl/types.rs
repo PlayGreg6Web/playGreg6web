@@ -519,7 +519,8 @@ impl CbvRootIndexOffset {
 }
 
 /// Constant-buffer 32-bit dword origin (`(dword_at(cbv, eff_byte_offset) >> bit_offset) & mask`),
-/// used as the optional `window_base` of [`LaneIndexedHeapSource`] (G62 / S63 / #482 / #1394).
+/// used as the optional `window_base` of [`LaneIndexedHeapSource`] (G62 / S63 / #482 / #1394)
+/// and as the outer CBV descriptor of a 2-level `cbv_index_offset` indirection (#663 / #2419).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbvDwordSource {
     pub cbv: CbvRefSource,
@@ -527,6 +528,71 @@ pub struct CbvDwordSource {
     pub bit_offset: u32,
     pub mask: u32,
     pub index_offset: Option<CbvRootIndexOffset>,
+}
+
+impl CbvDwordSource {
+    /// Whether `(byte_offset, bit_offset, mask, index_offset)` satisfy the shared sidecar/runtime
+    /// ABI (`byte_offset % 4 == 0`, `bit_offset < 32`, `mask != 0`, valid optional `index_offset`).
+    #[inline]
+    pub const fn is_valid_dword_fields(
+        byte_offset: u32,
+        bit_offset: u32,
+        mask: u32,
+        index_offset: Option<CbvRootIndexOffset>,
+    ) -> bool {
+        byte_offset % 4 == 0
+            && bit_offset < 32
+            && mask != 0
+            && match index_offset {
+                Some(io) => CbvRootIndexOffset::is_valid_stride(io.stride),
+                None => true,
+            }
+    }
+
+    /// Whether this CBV dword descriptor and `stride` satisfy the shared 2-level
+    /// `cbv_index_offset` ABI (#663, #2419): dword-aligned `byte_offset`, `bit_offset < 32`,
+    /// non-zero `mask`, valid `stride` (`1` or positive multiple of 4), 32-byte-aligned table CBV
+    /// offset when `cbv` is a descriptor table, and valid optional root-constant `index_offset`
+    /// (strictly max depth 1 — no recursion).
+    #[inline]
+    pub const fn is_valid_cbv_index_offset(self, stride: u32) -> bool {
+        Self::is_valid_dword_fields(
+            self.byte_offset,
+            self.bit_offset,
+            self.mask,
+            self.index_offset,
+        ) && CbvRootIndexOffset::is_valid_stride(stride)
+            && match self.cbv {
+                CbvRefSource::Table {
+                    table_byte_offset, ..
+                } => table_byte_offset % 32 == 0,
+                CbvRefSource::RootDescriptor { .. } | CbvRefSource::RootConstants { .. } => true,
+            }
+    }
+
+    /// Write this outer CBV dword descriptor and `stride` as a `"cbv_index_offset"` JSON object
+    /// (`{"cbv": ..., "byte_offset": ..., ...}`), matching `runtime/gpu/stage_reflection.cpp`
+    /// and `tools/stage_reflection_sidecar.py`.
+    pub fn write_cbv_index_offset_json(self, out: &mut String, stride: u32) {
+        out.push_str("{\"cbv\": ");
+        write_cbv_ref_json(out, self.cbv);
+        let _ = write!(out, ", \"byte_offset\": {}", self.byte_offset);
+        if self.bit_offset != 0 {
+            let _ = write!(out, ", \"bit_offset\": {}", self.bit_offset);
+        }
+        if self.mask != u32::MAX {
+            let _ = write!(out, ", \"mask\": {}", self.mask);
+        }
+        let _ = write!(out, ", \"stride\": {stride}");
+        if let Some(idx_off) = self.index_offset {
+            let _ = write!(
+                out,
+                ", \"index_offset\": {{\"user_sgpr\": {}, \"stride\": {}}}",
+                idx_off.user_sgpr, idx_off.stride
+            );
+        }
+        out.push('}');
+    }
 }
 
 /// SM 6.6 CB-indexed descriptor-heap binding origin (`#482` / `#1383` / `#663`).

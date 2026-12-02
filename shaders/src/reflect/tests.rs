@@ -2185,6 +2185,271 @@ fn sidecar_cbv_root_index_offset_byte_stride_round_trips_and_validates() {
     }
 }
 
+#[test]
+fn sidecar_cbv2_index_offset_round_trips_and_validates() {
+    use crate::rdna2_to_wgsl::{
+        CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset,
+        LaneIndexedHeapSource,
+    };
+
+    // Helper predicate checks on CbvDwordSource::is_valid_cbv_index_offset.
+    let valid_outer = CbvDwordSource {
+        cbv: CbvRefSource::Table {
+            user_sgpr: 9,
+            table_byte_offset: 96,
+        },
+        byte_offset: 120,
+        bit_offset: 0,
+        mask: u32::MAX,
+        index_offset: Some(CbvRootIndexOffset {
+            user_sgpr: 14,
+            stride: 1,
+        }),
+    };
+    assert!(valid_outer.is_valid_cbv_index_offset(304));
+    assert!(valid_outer.is_valid_cbv_index_offset(1));
+    assert!(!valid_outer.is_valid_cbv_index_offset(0));
+    assert!(!valid_outer.is_valid_cbv_index_offset(2));
+    assert!(!valid_outer.is_valid_cbv_index_offset(306));
+    assert!(!CbvDwordSource {
+        byte_offset: 122,
+        ..valid_outer
+    }
+    .is_valid_cbv_index_offset(304));
+    assert!(!CbvDwordSource {
+        bit_offset: 32,
+        ..valid_outer
+    }
+    .is_valid_cbv_index_offset(304));
+    assert!(!CbvDwordSource {
+        mask: 0,
+        ..valid_outer
+    }
+    .is_valid_cbv_index_offset(304));
+    assert!(!CbvDwordSource {
+        cbv: CbvRefSource::Table {
+            user_sgpr: 9,
+            table_byte_offset: 16,
+        },
+        ..valid_outer
+    }
+    .is_valid_cbv_index_offset(304));
+
+    // Full round-trip across cbv_indexed_resource_heap, cbv_indexed_sampler_heap,
+    // lane_indexed_resource_heap.window_base, and lane_indexed_sampler_heap.window_base.
+    let mut sc = StageReflectionSidecar::default();
+    sc.insert_stage(SidecarStageEntry {
+        hash: 0x2026_cb02,
+        stage: ShaderStage::Fragment,
+        bindings: vec![
+            SidecarBinding {
+                group: 0,
+                binding: 0,
+                kind: SidecarBindingKind::Texture,
+                view_dimension: Some("2d"),
+                sample_type: Some("float"),
+                multisampled: false,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                source: SidecarBindingSource::Cbv2IndexedResourceHeap {
+                    heap: CbvIndexedHeapSource {
+                        cbv: CbvRefSource::Table {
+                            user_sgpr: 9,
+                            table_byte_offset: 0,
+                        },
+                        byte_offset: 304,
+                        shift: 5,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 32,
+                        index_offset: None,
+                    },
+                    cbv_index_offset: valid_outer,
+                    cbv_index_stride: 304,
+                },
+            },
+            SidecarBinding {
+                group: 0,
+                binding: 1,
+                kind: SidecarBindingKind::Sampler,
+                view_dimension: None,
+                sample_type: None,
+                multisampled: false,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                source: SidecarBindingSource::Cbv2IndexedSamplerHeap {
+                    heap: CbvIndexedHeapSource {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr: 10 },
+                        byte_offset: 16,
+                        shift: 4,
+                        bit_offset: 8,
+                        mask: 0xFF,
+                        stride: 16,
+                        index_offset: None,
+                    },
+                    cbv_index_offset: CbvDwordSource {
+                        cbv: CbvRefSource::RootConstants { user_sgpr: 12 },
+                        byte_offset: 4,
+                        bit_offset: 16,
+                        mask: 0xFFFF,
+                        index_offset: None,
+                    },
+                    cbv_index_stride: 1,
+                },
+            },
+            SidecarBinding {
+                group: 0,
+                binding: 2,
+                kind: SidecarBindingKind::Texture,
+                view_dimension: Some("2d"),
+                sample_type: Some("float"),
+                multisampled: false,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                source: SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                    heap: LaneIndexedHeapSource {
+                        max_count: 8,
+                        shift: 5,
+                        stride: 32,
+                        window_base: Some(CbvDwordSource {
+                            cbv: CbvRefSource::Table {
+                                user_sgpr: 9,
+                                table_byte_offset: 32,
+                            },
+                            byte_offset: 64,
+                            bit_offset: 0,
+                            mask: 0xFFFF,
+                            index_offset: None,
+                        }),
+                    },
+                    cbv_index_offset: CbvDwordSource {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr: 10 },
+                        byte_offset: 8,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        index_offset: Some(CbvRootIndexOffset {
+                            user_sgpr: 14,
+                            stride: 24,
+                        }),
+                    },
+                    cbv_index_stride: 16,
+                },
+            },
+        ],
+        vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_inputs: Vec::new(),
+        mesh_output: None,
+        rt_arena: false,
+        rect_list_expanded: false,
+        ro_pack: None,
+        st_spill: None,
+    });
+    assert!(
+        sc.validate().is_empty(),
+        "valid 2-level cbv_index_offset sidecar must pass validation: {:?}",
+        sc.validate()
+    );
+    let json = sc.render_json();
+    let reparsed = StageReflectionSidecar::parse_json(&json)
+        .expect("2-level cbv_index_offset sidecar JSON must round-trip via parse_json");
+    assert!(
+        reparsed.validate().is_empty(),
+        "reparsed sidecar must pass validation: {:?}",
+        reparsed.validate()
+    );
+    assert_eq!(reparsed.render_json(), json);
+    let st = reparsed.stages.get(&0x2026_cb02).expect("stage 0x2026cb02");
+    assert_eq!(st.bindings, sc.stages[&0x2026_cb02].bindings);
+
+    // Reject mutual exclusion (both index_offset and cbv_index_offset) at parse_json and validate().
+    let both_json = r#"{
+      "schema": "playgta6-stage-reflection",
+      "version": 3,
+      "stages": {
+        "0x0000000000000001": {
+          "stage": "fragment",
+          "bindings": [{
+            "group": 0, "binding": 0, "kind": "texture",
+            "source": {
+              "cbv_indexed_resource_heap": {
+                "cbv": {"user_sgpr": 9, "table_byte_offset": 0},
+                "byte_offset": 304, "shift": 5,
+                "index_offset": {"user_sgpr": 14, "stride": 4},
+                "cbv_index_offset": {
+                  "cbv": {"user_sgpr": 9, "table_byte_offset": 96},
+                  "byte_offset": 120, "stride": 304
+                }
+              }
+            }
+          }]
+        }
+      }
+    }"#;
+    let err_both = StageReflectionSidecar::parse_json(both_json).unwrap_err();
+    assert!(
+        err_both.contains("index_offset") && err_both.contains("cbv_index_offset"),
+        "expected mutual exclusion error, got: {err_both}"
+    );
+
+    // Reject recursive nested cbv_index_offset (max depth 1).
+    let nested_json = r#"{
+      "schema": "playgta6-stage-reflection",
+      "version": 3,
+      "stages": {
+        "0x0000000000000001": {
+          "stage": "fragment",
+          "bindings": [{
+            "group": 0, "binding": 0, "kind": "texture",
+            "source": {
+              "cbv_indexed_resource_heap": {
+                "cbv": {"user_sgpr": 9, "table_byte_offset": 0},
+                "byte_offset": 304, "shift": 5,
+                "cbv_index_offset": {
+                  "cbv": {"user_sgpr": 9, "table_byte_offset": 96},
+                  "byte_offset": 120, "stride": 304,
+                  "cbv_index_offset": {
+                    "cbv": {"user_sgpr": 9, "table_byte_offset": 128},
+                    "byte_offset": 0, "stride": 4
+                  }
+                }
+              }
+            }
+          }]
+        }
+      }
+    }"#;
+    let err_nested = StageReflectionSidecar::parse_json(nested_json).unwrap_err();
+    assert!(
+        err_nested.contains("nest"),
+        "expected nested cbv_index_offset error, got: {err_nested}"
+    );
+
+    // Reject programmatic mutual exclusion and invalid outer strides/bounds via validate().
+    let mut bad = sc.clone();
+    if let SidecarBindingSource::Cbv2IndexedResourceHeap {
+        heap,
+        cbv_index_offset,
+        cbv_index_stride,
+    } = &mut bad.stages.get_mut(&0x2026_cb02).unwrap().bindings[0].source
+    {
+        heap.index_offset = Some(CbvRootIndexOffset {
+            user_sgpr: 14,
+            stride: 4,
+        });
+        cbv_index_offset.byte_offset = 122;
+        cbv_index_offset.bit_offset = 32;
+        cbv_index_offset.mask = 0;
+        *cbv_index_stride = 3;
+    }
+    let errs = bad.validate();
+    assert!(errs.iter().any(|e| e.contains("both index_offset and cbv_index_offset")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("cbv_index_offset") && e.contains("stride 3")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("byte_offset 122")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("bit_offset 32")), "{errs:?}");
+    assert!(errs.iter().any(|e| e.contains("mask must be non-zero")), "{errs:?}");
+}
+
 // -- minimal JSON reader (the crate has no JSON dependency) -----------------
 
 #[derive(Debug, Clone, PartialEq)]

@@ -935,6 +935,20 @@ struct ShaderBinding {
     uint32_t cb_index_parameter = kNoIndex;
     uint32_t cb_index_dword = 0;
     uint32_t cb_index_stride = 0;
+    // Optional 2-level CBV-to-CBV indirection ("cbv_index_offset", #663, #2419; mutually exclusive
+    // with cb_index_stride != 0, max depth 1): when cb_outer_stride != 0, an outer CBV dword is
+    // read at cb_outer_byte_offset + rc_offset(cb_outer_index_*), shifted/masked, scaled by
+    // cb_outer_stride (1 -> & ~3u, else * cb_outer_stride), and added to cb_byte_offset. 0 = absent.
+    HeapIndexSource cb_outer_source = HeapIndexSource::RootConstantIndex;
+    uint32_t cb_outer_parameter = kNoIndex;
+    uint32_t cb_outer_table_slot = 0;
+    uint32_t cb_outer_byte_offset = 0;
+    uint32_t cb_outer_bit_offset = 0;
+    uint32_t cb_outer_mask = 0xffffffffu;
+    uint32_t cb_outer_stride = 0;
+    uint32_t cb_outer_index_parameter = kNoIndex;
+    uint32_t cb_outer_index_dword = 0;
+    uint32_t cb_outer_index_stride = 0;
     // Non-power-of-two descriptor step (G62, #482; S63 lane-indexed windows the stage scales with
     // s_mul_i32, e.g. * 24): when non-zero the byte offset is index * heap_stride instead of
     // index << heap_shift (32-bit wrapping either way). 0 = shift.
@@ -973,7 +987,13 @@ inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
            a.cb_table_slot == b.cb_table_slot && a.cb_byte_offset == b.cb_byte_offset &&
            a.cb_bit_offset == b.cb_bit_offset && a.cb_mask == b.cb_mask &&
            a.cb_index_parameter == b.cb_index_parameter && a.cb_index_dword == b.cb_index_dword &&
-           a.cb_index_stride == b.cb_index_stride && a.heap_stride == b.heap_stride &&
+           a.cb_index_stride == b.cb_index_stride && a.cb_outer_source == b.cb_outer_source &&
+           a.cb_outer_parameter == b.cb_outer_parameter && a.cb_outer_table_slot == b.cb_outer_table_slot &&
+           a.cb_outer_byte_offset == b.cb_outer_byte_offset && a.cb_outer_bit_offset == b.cb_outer_bit_offset &&
+           a.cb_outer_mask == b.cb_outer_mask && a.cb_outer_stride == b.cb_outer_stride &&
+           a.cb_outer_index_parameter == b.cb_outer_index_parameter &&
+           a.cb_outer_index_dword == b.cb_outer_index_dword &&
+           a.cb_outer_index_stride == b.cb_outer_index_stride && a.heap_stride == b.heap_stride &&
            a.array_size == b.array_size &&
            a.array_index == b.array_index && a.table_parameter == b.table_parameter &&
            a.table_slot == b.table_slot && a.inline_sampler == b.inline_sampler &&
@@ -1008,6 +1028,16 @@ struct PlanEntry {
     uint32_t cb_index_parameter = kNoIndex;
     uint32_t cb_index_dword = 0;
     uint32_t cb_index_stride = 0;
+    HeapIndexSource cb_outer_source = HeapIndexSource::RootConstantIndex;
+    uint32_t cb_outer_parameter = kNoIndex;
+    uint32_t cb_outer_table_slot = 0;
+    uint32_t cb_outer_byte_offset = 0;
+    uint32_t cb_outer_bit_offset = 0;
+    uint32_t cb_outer_mask = 0xffffffffu;
+    uint32_t cb_outer_stride = 0;
+    uint32_t cb_outer_index_parameter = kNoIndex;
+    uint32_t cb_outer_index_dword = 0;
+    uint32_t cb_outer_index_stride = 0;
     uint32_t heap_stride = 0;      // HeapIndexed: non-zero = byte offset is index * heap_stride (ShaderBinding::heap_stride)
     uint32_t heap_index_bias = 0;  // HeapIndexed: added to the index (binding array element, ShaderBinding::array_index)
     SamplerDesc sampler{};                     // InlineSampler

@@ -654,8 +654,8 @@ bool binding_kind_from_name(std::string_view name, ReflectedBindingKind* out) no
     }
 }
 
-// Parsed CB dword fields (for CB-indexed heap or lane-indexed window_base).
-struct ParsedCbDword {
+// Parsed CB dword fields shared by inner CBV descriptors and depth-1 outer `cbv_index_offset`.
+struct ParsedCbDwordFields {
     bool has_cbv_obj = false;
     bool cbv_user_sgpr_ok = false;
     uint32_t user_sgpr = 0;
@@ -679,7 +679,10 @@ struct ParsedCbDword {
     bool index_offset_stride_ok = false;
     uint32_t index_offset_stride = 0;
 
-    bool apply(uint32_t version, ReflectedBindingExt* ext, bool* root_table_offset_given) const noexcept {
+    bool apply_fields(uint32_t version, ReflectedCbv* out_cbv, uint32_t* out_user_sgpr,
+                      uint32_t* out_table_byte_offset, bool* out_root_table_offset_given,
+                      uint32_t* out_byte_offset, uint32_t* out_bit_offset, uint32_t* out_mask,
+                      uint32_t* out_index_user_sgpr, uint32_t* out_index_stride) const noexcept {
         if (!has_cbv_obj || !cbv_user_sgpr_ok || !byte_offset_ok || !bit_offset_ok || !mask_ok) {
             return false;
         }
@@ -688,39 +691,77 @@ struct ParsedCbDword {
                 !d3d::is_valid_cb_index_stride(index_offset_stride)) {
                 return false;
             }
-            ext->cb_index_user_sgpr = index_offset_user_sgpr;
-            ext->cb_index_stride = index_offset_stride;
+            *out_index_user_sgpr = index_offset_user_sgpr;
+            *out_index_stride = index_offset_stride;
         }
-        ext->user_sgpr = user_sgpr;
-        ext->cb_byte_offset = byte_offset;
-        if (bit_offset_present) ext->cb_bit_offset = bit_offset;
-        if (mask_present) ext->cb_mask = mask;
+        *out_user_sgpr = user_sgpr;
+        *out_byte_offset = byte_offset;
+        if (bit_offset_present) *out_bit_offset = bit_offset;
+        if (mask_present) *out_mask = mask;
         bool ok = true;
         if (is_root_desc && !is_root_const) {
-            ext->cbv = ReflectedCbv::RootDescriptor;
+            *out_cbv = ReflectedCbv::RootDescriptor;
             if (has_table_off && version >= kStageReflectionVersionRootTableOffset) {
                 ok = table_off_ok;
                 if (ok) {
-                    ext->table_byte_offset = table_byte_offset;
+                    *out_table_byte_offset = table_byte_offset;
                 }
-                *root_table_offset_given = ok;
+                *out_root_table_offset_given = ok;
             }
         } else if (is_root_const && !is_root_desc && !has_table_off) {
-            ext->cbv = ReflectedCbv::RootConstants;
+            *out_cbv = ReflectedCbv::RootConstants;
         } else if (has_table_off && !is_root_desc && !is_root_const) {
-            ext->cbv = ReflectedCbv::Table;
+            *out_cbv = ReflectedCbv::Table;
             ok = table_off_ok;
             if (ok) {
-                ext->table_byte_offset = table_byte_offset;
+                *out_table_byte_offset = table_byte_offset;
             }
         } else {
             return false;
         }
-        return ok && ext->cb_bit_offset < 32 && ext->cb_mask != 0 && ext->cb_byte_offset % 4 == 0;
+        return ok && *out_bit_offset < 32 && *out_mask != 0 && *out_byte_offset % 4 == 0;
     }
 };
 
-bool parse_cb_index_offset_subobject(StreamReader& rd, int depth, ParsedCbDword* cb, bool* syntax_err) {
+// Parsed CB dword fields (for CB-indexed heap or lane-indexed window_base), with optional
+// mutually exclusive depth-1 `cbv_index_offset` (#663, #2419).
+struct ParsedCbDword {
+    ParsedCbDwordFields inner{};
+    bool cbv_index_offset_present = false;
+    bool cbv_index_offset_obj = false;
+    bool cbv_index_offset_nested = false;
+    bool cbv_index_offset_stride_ok = false;
+    uint32_t cbv_index_offset_stride = 0;
+    ParsedCbDwordFields outer{};
+
+    bool apply(uint32_t version, ReflectedBindingExt* ext, bool* root_table_offset_given) const noexcept {
+        // `index_offset` and `cbv_index_offset` are strictly mutually exclusive on the inner CBV.
+        if (inner.index_offset_present && cbv_index_offset_present) {
+            return false;
+        }
+        if (!inner.apply_fields(version, &ext->cbv, &ext->user_sgpr, &ext->table_byte_offset, root_table_offset_given,
+                                &ext->cb_byte_offset, &ext->cb_bit_offset, &ext->cb_mask, &ext->cb_index_user_sgpr,
+                                &ext->cb_index_stride)) {
+            return false;
+        }
+        if (cbv_index_offset_present) {
+            if (!cbv_index_offset_obj || cbv_index_offset_nested || !cbv_index_offset_stride_ok ||
+                !d3d::is_valid_cb_index_stride(cbv_index_offset_stride)) {
+                return false;
+            }
+            if (!outer.apply_fields(version, &ext->cb_outer_cbv, &ext->cb_outer_user_sgpr,
+                                    &ext->cb_outer_table_byte_offset, &ext->cb_outer_root_table_offset_given,
+                                    &ext->cb_outer_byte_offset, &ext->cb_outer_bit_offset, &ext->cb_outer_mask,
+                                    &ext->cb_outer_index_user_sgpr, &ext->cb_outer_index_stride)) {
+                return false;
+            }
+            ext->cb_outer_stride = cbv_index_offset_stride;
+        }
+        return true;
+    }
+};
+
+bool parse_cb_index_offset_subobject(StreamReader& rd, int depth, ParsedCbDwordFields* cb, bool* syntax_err) {
     rd.skip_ws();
     if (rd.peek() != '{') {
         cb->index_offset_obj = false;
@@ -760,7 +801,7 @@ bool parse_cb_index_offset_subobject(StreamReader& rd, int depth, ParsedCbDword*
         syntax_err);
 }
 
-bool parse_cbv_subobject(StreamReader& rd, int depth, ParsedCbDword* cb, bool* syntax_err) {
+bool parse_cbv_subobject(StreamReader& rd, int depth, ParsedCbDwordFields* cb, bool* syntax_err) {
     rd.skip_ws();
     if (rd.peek() != '{') {
         if (!rd.skip_value(depth)) {
@@ -816,10 +857,8 @@ bool parse_cbv_subobject(StreamReader& rd, int depth, ParsedCbDword* cb, bool* s
         syntax_err);
 }
 
-// Parse one member of a CB-dword host object (`cbv`, `byte_offset`, `bit_offset`, `mask`).
-// Returns true if `key` was handled as a CB-dword member (and sets *out_ok = false on syntax error).
-bool try_parse_cb_dword_member(StreamReader& rd, int depth, std::string_view key, uint32_t& cb_seen,
-                               ParsedCbDword* cb, bool* syntax_err, bool* out_ok) {
+bool try_parse_cb_dword_field_member(StreamReader& rd, int depth, std::string_view key, uint32_t& cb_seen,
+                                     ParsedCbDwordFields* cb, bool* syntax_err, bool* out_ok) {
     if (key == "cbv" && (cb_seen & 1u) == 0) {
         cb_seen |= 1u;
         *out_ok = parse_cbv_subobject(rd, depth + 1, cb, syntax_err);
@@ -861,6 +900,69 @@ bool try_parse_cb_dword_member(StreamReader& rd, int depth, std::string_view key
         cb_seen |= 16u;
         cb->index_offset_present = true;
         *out_ok = parse_cb_index_offset_subobject(rd, depth + 1, cb, syntax_err);
+        return true;
+    }
+    return false;
+}
+
+bool parse_cbv_index_offset_subobject(StreamReader& rd, int depth, ParsedCbDword* cb, bool* syntax_err) {
+    rd.skip_ws();
+    if (rd.peek() != '{') {
+        cb->cbv_index_offset_obj = false;
+        if (!rd.skip_value(depth)) {
+            *syntax_err = true;
+            return false;
+        }
+        return true;
+    }
+    cb->cbv_index_offset_obj = true;
+    uint32_t seen = 0;
+    uint32_t outer_seen = 0;
+    return rd.for_each_object_member(
+        depth,
+        [&](std::string_view key, bool* syn) -> bool {
+            bool ok = true;
+            if (try_parse_cb_dword_field_member(rd, depth, key, outer_seen, &cb->outer, syn, &ok)) {
+                return ok;
+            }
+            if (key == "stride" && (seen & 1u) == 0) {
+                seen |= 1u;
+                if (!rd.read_u32_field(depth + 1, &cb->cbv_index_offset_stride, &cb->cbv_index_offset_stride_ok)) {
+                    *syn = true;
+                    return false;
+                }
+                return true;
+            }
+            if (key == "cbv_index_offset") {
+                // Strictly max depth 1: reject nested cbv_index_offset!
+                cb->cbv_index_offset_nested = true;
+                if (!rd.skip_value(depth + 1)) {
+                    *syn = true;
+                    return false;
+                }
+                return true;
+            }
+            if (!rd.skip_value(depth + 1)) {
+                *syn = true;
+                return false;
+            }
+            return true;
+        },
+        syntax_err);
+}
+
+// Parse one member of a CB-dword host object (`cbv`, `byte_offset`, `bit_offset`, `mask`,
+// `index_offset`, or mutually-exclusive depth-1 `cbv_index_offset`).
+// Returns true if `key` was handled as a CB-dword member (and sets *out_ok = false on syntax error).
+bool try_parse_cb_dword_member(StreamReader& rd, int depth, std::string_view key, uint32_t& cb_seen,
+                               ParsedCbDword* cb, bool* syntax_err, bool* out_ok) {
+    if (try_parse_cb_dword_field_member(rd, depth, key, cb_seen, &cb->inner, syntax_err, out_ok)) {
+        return true;
+    }
+    if (key == "cbv_index_offset" && (cb_seen & 32u) == 0) {
+        cb_seen |= 32u;
+        cb->cbv_index_offset_present = true;
+        *out_ok = parse_cbv_index_offset_subobject(rd, depth + 1, cb, syntax_err);
         return true;
     }
     return false;
@@ -1555,8 +1657,8 @@ bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, Ref
         if (!ok) {
             *err = std::string(name) +
                    " needs cbv {user_sgpr, root_descriptor | table_byte_offset | root_constants}, a dword-aligned "
-                   "byte_offset, shift < 32 and (optional) bit_offset < 32, non-zero mask, stride, index_offset "
-                   "{user_sgpr, stride}";
+                   "byte_offset, shift < 32 and (optional) bit_offset < 32, non-zero mask, stride, and at most one of "
+                   "index_offset {user_sgpr, stride} or cbv_index_offset {cbv, byte_offset, stride, ...}";
             return false;
         }
         ext.heap_shift = shift;
@@ -1591,7 +1693,7 @@ bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, Ref
             *err = std::string(name) + " needs max_count in 1.." + std::to_string(kMaxLaneIndexedWindow) +
                    ", shift < 32, (optional) stride and (optional) window_base {cbv {user_sgpr, root_descriptor | "
                    "table_byte_offset | root_constants}, a dword-aligned byte_offset, bit_offset < 32, non-zero mask, "
-                   "(optional) index_offset {user_sgpr, stride}}";
+                   "(optional) index_offset or cbv_index_offset}";
             return false;
         }
         ext.lane_max_count = max_c;
@@ -2807,19 +2909,43 @@ std::string binding_key(const ReflectedBinding& b) {
             break;
         case ReflectedSource::CbvIndexedSamplerHeap:
         case ReflectedSource::CbvIndexedResourceHeap: {
-            std::string off = "[" + std::to_string(b.cb_byte_offset());
-            if (b.cb_index_stride() == 1u) {
-                off += " + (s" + std::to_string(b.cb_index_user_sgpr()) + " & ~3)";
-            } else if (b.cb_index_stride() != 0) {
-                off += " + s" + std::to_string(b.cb_index_user_sgpr()) + " * " + std::to_string(b.cb_index_stride());
-            }
-            off += "]";
+            auto fmt_cb_offset = [](const ReflectedBinding& rb) {
+                std::string off = "[" + std::to_string(rb.cb_byte_offset());
+                if (rb.cb_outer_stride() != 0) {
+                    std::string outer = "cb(" +
+                                        (rb.cb_outer_cbv() == ReflectedCbv::RootDescriptor ? std::string("root CBV")
+                                         : rb.cb_outer_cbv() == ReflectedCbv::RootConstants
+                                             ? std::string("root constants")
+                                             : "table + " + std::to_string(rb.cb_outer_table_byte_offset())) +
+                                        " at s" + std::to_string(rb.cb_outer_user_sgpr()) + ")[" +
+                                        std::to_string(rb.cb_outer_byte_offset());
+                    if (rb.cb_outer_index_stride() == 1u) {
+                        outer += " + (s" + std::to_string(rb.cb_outer_index_user_sgpr()) + " & ~3)";
+                    } else if (rb.cb_outer_index_stride() != 0) {
+                        outer += " + s" + std::to_string(rb.cb_outer_index_user_sgpr()) + " * " +
+                                 std::to_string(rb.cb_outer_index_stride());
+                    }
+                    outer += "]";
+                    if (rb.cb_outer_stride() == 1u) {
+                        off += " + (" + outer + " & ~3)";
+                    } else {
+                        off += " + " + outer + " * " + std::to_string(rb.cb_outer_stride());
+                    }
+                } else if (rb.cb_index_stride() == 1u) {
+                    off += " + (s" + std::to_string(rb.cb_index_user_sgpr()) + " & ~3)";
+                } else if (rb.cb_index_stride() != 0) {
+                    off += " + s" + std::to_string(rb.cb_index_user_sgpr()) + " * " +
+                           std::to_string(rb.cb_index_stride());
+                }
+                off += "]";
+                return off;
+            };
             k += std::string(" <- ") + (b.source == ReflectedSource::CbvIndexedSamplerHeap ? "sampler" : "resource") +
                  " heap[cb(" +
                  (b.cbv() == ReflectedCbv::RootDescriptor ? "root CBV"
                   : b.cbv() == ReflectedCbv::RootConstants ? "root constants"
                                                            : "table + " + std::to_string(b.table_byte_offset())) +
-                 " at s" + std::to_string(b.user_sgpr()) + ")" + off + heap_scale_str(b) + "]";
+                 " at s" + std::to_string(b.user_sgpr()) + ")" + fmt_cb_offset(b) + heap_scale_str(b) + "]";
             break;
         }
         case ReflectedSource::LaneIndexedSamplerHeap:
@@ -2831,7 +2957,27 @@ std::string binding_key(const ReflectedBinding& b) {
                             : b.cbv() == ReflectedCbv::RootConstants ? std::string("root constants")
                                                                      : "table + " + std::to_string(b.table_byte_offset())) +
                            " at s" + std::to_string(b.user_sgpr()) + ")[" + std::to_string(b.cb_byte_offset());
-                if (b.cb_index_stride() == 1u) {
+                if (b.cb_outer_stride() != 0) {
+                    std::string outer = "cb(" +
+                                        (b.cb_outer_cbv() == ReflectedCbv::RootDescriptor ? std::string("root CBV")
+                                         : b.cb_outer_cbv() == ReflectedCbv::RootConstants
+                                             ? std::string("root constants")
+                                             : "table + " + std::to_string(b.cb_outer_table_byte_offset())) +
+                                        " at s" + std::to_string(b.cb_outer_user_sgpr()) + ")[" +
+                                        std::to_string(b.cb_outer_byte_offset());
+                    if (b.cb_outer_index_stride() == 1u) {
+                        outer += " + (s" + std::to_string(b.cb_outer_index_user_sgpr()) + " & ~3)";
+                    } else if (b.cb_outer_index_stride() != 0) {
+                        outer += " + s" + std::to_string(b.cb_outer_index_user_sgpr()) + " * " +
+                                 std::to_string(b.cb_outer_index_stride());
+                    }
+                    outer += "]";
+                    if (b.cb_outer_stride() == 1u) {
+                        base_str += " + (" + outer + " & ~3)";
+                    } else {
+                        base_str += " + " + outer + " * " + std::to_string(b.cb_outer_stride());
+                    }
+                } else if (b.cb_index_stride() == 1u) {
                     base_str += " + (s" + std::to_string(b.cb_index_user_sgpr()) + " & ~3)";
                 } else if (b.cb_index_stride() != 0) {
                     base_str += " + s" + std::to_string(b.cb_index_user_sgpr()) + " * " +
@@ -3214,93 +3360,103 @@ ImplicitHeapSgpr implicit_heap_for_user_sgpr(const d3d::RootSignatureDesc& rs, b
     return ImplicitHeapSgpr::None;
 }
 
-// The constant buffer a CB-indexed index or a lane-indexed window base is read from (G62): the
-// root parameter at b.user_sgpr (or the SM 6.6 implicit ResourceDescriptorHeap SGPR when 0x400 is
-// set), checked against b.cbv. False with the reason when it does not fit.
-bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const ReflectedBinding& b, int* pi_out,
-                   d3d::HeapIndexSource* from, uint32_t* cb_table_slot, uint32_t* cb_byte_offset_out,
-                   uint32_t* cb_index_param_out, uint32_t* cb_index_dword_out, uint32_t* cb_index_stride_out,
-                   bool* is_root_table_out, bool* is_implicit_heap_out, uint64_t* root_table_coercions,
-                   std::string* why, uint32_t base) {
+// Joined CB dword resolution (inner CBV plus optional mutually-exclusive depth-1 outer CBV).
+struct JoinedCbDword {
+    int pi = -1;
+    d3d::HeapIndexSource from = d3d::HeapIndexSource::CbRootDescriptor;
+    uint32_t cb_table_slot = 0;
+    uint32_t cb_byte_offset = 0;
+    uint32_t cb_index_param = d3d::kNoIndex;
+    uint32_t cb_index_dword = 0;
+    uint32_t cb_index_stride = 0;
+
+    d3d::HeapIndexSource cb_outer_source = d3d::HeapIndexSource::RootConstantIndex;
+    uint32_t cb_outer_param = d3d::kNoIndex;
+    uint32_t cb_outer_table_slot = 0;
+    uint32_t cb_outer_byte_offset = 0;
+    uint32_t cb_outer_bit_offset = 0;
+    uint32_t cb_outer_mask = 0xffffffffu;
+    uint32_t cb_outer_stride = 0;
+    uint32_t cb_outer_index_param = d3d::kNoIndex;
+    uint32_t cb_outer_index_dword = 0;
+    uint32_t cb_outer_index_stride = 0;
+};
+
+bool join_single_cbv_ref(const d3d::RootSignatureDesc& rs, bool compute, ReflectedCbv cbv, uint32_t user_sgpr,
+                         uint32_t table_byte_offset, bool root_table_offset_given, uint32_t cb_byte_offset,
+                         uint32_t cb_bit_offset, uint32_t cb_mask, uint32_t idx_user_sgpr, uint32_t idx_stride,
+                         int* pi_out, d3d::HeapIndexSource* from, uint32_t* cb_table_slot, uint32_t* cb_byte_offset_out,
+                         uint32_t* cb_index_param_out, uint32_t* cb_index_dword_out, uint32_t* cb_index_stride_out,
+                         bool* is_root_table_out, bool* is_implicit_heap_out, uint64_t* root_table_coercions,
+                         std::string* why, uint32_t base) {
     *cb_index_param_out = d3d::kNoIndex;
     *cb_index_dword_out = 0;
     *cb_index_stride_out = 0;
-    const ReflectedBindingExt* ext = b.extended();
-    const uint32_t b_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
-    const uint32_t b_cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
-    const uint32_t b_cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
-    const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
-    const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
-    const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
-    const uint32_t b_table_byte_offset = ext != nullptr ? ext->table_byte_offset : b.table_byte_offset();
-    const ReflectedCbv b_cbv = ext != nullptr ? ext->cbv : ReflectedCbv::RootDescriptor;
-    if (b_cb_byte_offset % 4 != 0) {
-        *why = "byte offset " + std::to_string(b_cb_byte_offset) + " is not dword-aligned";
+    if (cb_byte_offset % 4 != 0) {
+        *why = "byte offset " + std::to_string(cb_byte_offset) + " is not dword-aligned";
         return false;
     }
-    if (b_cb_bit_offset >= 32 || b_cb_mask == 0) {
+    if (cb_bit_offset >= 32 || cb_mask == 0) {
         *why = "bit_offset must be < 32 and mask must be non-zero";
         return false;
     }
     uint32_t idx_param = d3d::kNoIndex;
     uint32_t idx_dword = 0;
-    if (b_cb_index_stride != 0) {
-        if (!d3d::is_valid_cb_index_stride(b_cb_index_stride)) {
-            *why = "index_offset stride " + std::to_string(b_cb_index_stride) +
-                   " must be 1 or dword-aligned";
+    if (idx_stride != 0) {
+        if (!d3d::is_valid_cb_index_stride(idx_stride)) {
+            *why = "index_offset stride " + std::to_string(idx_stride) + " must be 1 or dword-aligned";
             return false;
         }
-        const int idx_pi = root_constant_for_user_sgpr(rs, compute, b_cb_index_user_sgpr, &idx_dword, base);
+        const int idx_pi = root_constant_for_user_sgpr(rs, compute, idx_user_sgpr, &idx_dword, base);
         if (idx_pi < 0) {
-            *why = "index_offset s" + std::to_string(b_cb_index_user_sgpr) +
-                   " is not inside a root-constants parameter";
+            *why = "index_offset s" + std::to_string(idx_user_sgpr) + " is not inside a root-constants parameter";
             return false;
         }
         idx_param = static_cast<uint32_t>(idx_pi);
     }
     uint32_t into = 0;
-    const int pi = b_cbv == ReflectedCbv::RootConstants
-                       ? root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, &into, base)
-                       : root_parameter_for_user_sgpr(rs, compute, b_user_sgpr, base);
+    const int pi = cbv == ReflectedCbv::RootConstants
+                       ? root_parameter_containing_user_sgpr(rs, compute, user_sgpr, &into, base)
+                       : root_parameter_for_user_sgpr(rs, compute, user_sgpr, base);
     if (pi < 0) {
-        const ImplicitHeapSgpr implicit = implicit_heap_for_user_sgpr(rs, compute, b_user_sgpr, base);
+        const ImplicitHeapSgpr implicit = implicit_heap_for_user_sgpr(rs, compute, user_sgpr, base);
         if (implicit != ImplicitHeapSgpr::None) {
-            if (b_cbv == ReflectedCbv::RootConstants) {
-                *why = "s" + std::to_string(b_user_sgpr) + " is an implicit " +
+            if (cbv == ReflectedCbv::RootConstants) {
+                *why = "s" + std::to_string(user_sgpr) + " is an implicit " +
                        (implicit == ImplicitHeapSgpr::Sampler ? "sampler" : "resource") +
                        " heap pointer, not root constants";
                 return false;
             }
             if (implicit == ImplicitHeapSgpr::Sampler) {
-                *why = "s" + std::to_string(b_user_sgpr) +
+                *why = "s" + std::to_string(user_sgpr) +
                        " is the implicit sampler heap, not a CBV_SRV_UAV descriptor heap";
                 return false;
             }
             const uint32_t table_off =
-                (b_cbv == ReflectedCbv::RootDescriptor && !b.root_table_offset_given) ? 0u : b_table_byte_offset;
+                (cbv == ReflectedCbv::RootDescriptor && !root_table_offset_given) ? 0u : table_byte_offset;
             if (table_off % kTableSlotBytes != 0) {
-                *why = "implicit resource heap at s" + std::to_string(b_user_sgpr) + ": byte offset " +
+                *why = "implicit resource heap at s" + std::to_string(user_sgpr) + ": byte offset " +
                        std::to_string(table_off) + " is not a descriptor boundary";
                 return false;
             }
             *pi_out = -1;
             *from = d3d::HeapIndexSource::CbTable;
             *cb_table_slot = table_off / kTableSlotBytes;
-            *cb_byte_offset_out = b_cb_byte_offset;
+            *cb_byte_offset_out = cb_byte_offset;
             *cb_index_param_out = idx_param;
             *cb_index_dword_out = idx_dword;
-            *cb_index_stride_out = b_cb_index_stride;
+            *cb_index_stride_out = idx_stride;
             *is_implicit_heap_out = true;
             return true;
         }
-        *why = b_cbv == ReflectedCbv::RootConstants
-                   ? "no root parameter covers s" + std::to_string(b_user_sgpr)
-                   : "no root parameter starts at s" + std::to_string(b_user_sgpr);
+        *why = cbv == ReflectedCbv::RootConstants
+                   ? "no root parameter covers s" + std::to_string(user_sgpr)
+                   : "no root parameter starts at s" + std::to_string(user_sgpr);
         return false;
     }
     const d3d::RootParameterDesc& p = rs.parameters[static_cast<size_t>(pi)];
     const auto pname = [pi]() { return "root parameter " + std::to_string(pi); };
-    uint32_t eff_byte_offset = b_cb_byte_offset;
+    uint32_t eff_byte_offset = cb_byte_offset;
     auto is_sampler_table = [&]() {
         for (const d3d::DescriptorRangeDesc& r : p.ranges) {
             if (r.range_type == d3d::DescriptorRangeType::Sampler) {
@@ -3309,12 +3465,12 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
         }
         return false;
     };
-    switch (b_cbv) {
+    switch (cbv) {
         case ReflectedCbv::RootDescriptor:
             if (p.parameter_type == d3d::RootParameterType::Cbv) {
                 *from = d3d::HeapIndexSource::CbRootDescriptor;
             } else if (p.parameter_type == d3d::RootParameterType::DescriptorTable && !is_sampler_table()) {
-                const uint32_t table_off = b.root_table_offset_given ? b_table_byte_offset : 0u;
+                const uint32_t table_off = root_table_offset_given ? table_byte_offset : 0u;
                 if (table_off % kTableSlotBytes != 0) {
                     *why = pname() + ": byte offset " + std::to_string(table_off) + " is not a descriptor boundary";
                     return false;
@@ -3322,7 +3478,7 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
                 *from = d3d::HeapIndexSource::CbTable;
                 *cb_table_slot = table_off / kTableSlotBytes;
                 *is_root_table_out = true;
-                if (!b.root_table_offset_given) {
+                if (!root_table_offset_given) {
                     ++(*root_table_coercions);
                 }
             } else {
@@ -3331,7 +3487,7 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
             }
             break;
         case ReflectedCbv::RootConstants: {
-            const uint64_t eff = uint64_t{b_cb_byte_offset} + uint64_t{into} * 4u;
+            const uint64_t eff = uint64_t{cb_byte_offset} + uint64_t{into} * 4u;
             if (p.parameter_type != d3d::RootParameterType::Constants32Bit || eff > UINT32_MAX ||
                 eff / 4u >= p.num_32bit_values) {
                 *why = pname() + " is not root constants covering byte " + std::to_string(eff);
@@ -3346,12 +3502,12 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
                 *why = pname() + " is not a CBV_SRV_UAV descriptor table";
                 return false;
             }
-            if (b_table_byte_offset % kTableSlotBytes != 0) {
-                *why = pname() + ": byte offset " + std::to_string(b_table_byte_offset) + " is not a descriptor boundary";
+            if (table_byte_offset % kTableSlotBytes != 0) {
+                *why = pname() + ": byte offset " + std::to_string(table_byte_offset) + " is not a descriptor boundary";
                 return false;
             }
             *from = d3d::HeapIndexSource::CbTable;
-            *cb_table_slot = b_table_byte_offset / kTableSlotBytes;
+            *cb_table_slot = table_byte_offset / kTableSlotBytes;
             break;
         }
     }
@@ -3359,7 +3515,60 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     *cb_byte_offset_out = eff_byte_offset;
     *cb_index_param_out = idx_param;
     *cb_index_dword_out = idx_dword;
-    *cb_index_stride_out = b_cb_index_stride;
+    *cb_index_stride_out = idx_stride;
+    return true;
+}
+
+// The constant buffer a CB-indexed index or a lane-indexed window base is read from (G62): the
+// root parameter at b.user_sgpr (or the SM 6.6 implicit ResourceDescriptorHeap SGPR when 0x400 is
+// set), checked against b.cbv, plus optional mutually-exclusive depth-1 `cbv_index_offset` (#663).
+bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const ReflectedBinding& b, JoinedCbDword* out,
+                   bool* is_root_table_out, bool* is_implicit_heap_out, uint64_t* root_table_coercions,
+                   std::string* why, uint32_t base) {
+    *out = JoinedCbDword{};
+    const ReflectedBindingExt* ext = b.extended();
+    const uint32_t b_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
+    const uint32_t b_cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
+    const uint32_t b_cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
+    const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
+    const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
+    const uint32_t b_cb_outer_stride = ext != nullptr ? ext->cb_outer_stride : 0u;
+    const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
+    const uint32_t b_table_byte_offset = ext != nullptr ? ext->table_byte_offset : b.table_byte_offset();
+    const ReflectedCbv b_cbv = ext != nullptr ? ext->cbv : ReflectedCbv::RootDescriptor;
+    if (b_cb_index_stride != 0 && b_cb_outer_stride != 0) {
+        *why = "index_offset and cbv_index_offset are mutually exclusive";
+        return false;
+    }
+    if (!join_single_cbv_ref(rs, compute, b_cbv, b_user_sgpr, b_table_byte_offset, b.root_table_offset_given,
+                             b_cb_byte_offset, b_cb_bit_offset, b_cb_mask, b_cb_index_user_sgpr, b_cb_index_stride,
+                             &out->pi, &out->from, &out->cb_table_slot, &out->cb_byte_offset, &out->cb_index_param,
+                             &out->cb_index_dword, &out->cb_index_stride, is_root_table_out, is_implicit_heap_out,
+                             root_table_coercions, why, base)) {
+        return false;
+    }
+    if (b_cb_outer_stride != 0) {
+        if (!d3d::is_valid_cb_index_stride(b_cb_outer_stride)) {
+            *why = "cbv_index_offset stride " + std::to_string(b_cb_outer_stride) + " must be 1 or dword-aligned";
+            return false;
+        }
+        int outer_pi = -1;
+        std::string outer_why;
+        if (!join_single_cbv_ref(rs, compute, ext->cb_outer_cbv, ext->cb_outer_user_sgpr,
+                                 ext->cb_outer_table_byte_offset, ext->cb_outer_root_table_offset_given,
+                                 ext->cb_outer_byte_offset, ext->cb_outer_bit_offset, ext->cb_outer_mask,
+                                 ext->cb_outer_index_user_sgpr, ext->cb_outer_index_stride, &outer_pi,
+                                 &out->cb_outer_source, &out->cb_outer_table_slot, &out->cb_outer_byte_offset,
+                                 &out->cb_outer_index_param, &out->cb_outer_index_dword, &out->cb_outer_index_stride,
+                                 is_root_table_out, is_implicit_heap_out, root_table_coercions, &outer_why, base)) {
+            *why = "cbv_index_offset: " + outer_why;
+            return false;
+        }
+        out->cb_outer_param = outer_pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(outer_pi);
+        out->cb_outer_bit_offset = ext->cb_outer_bit_offset;
+        out->cb_outer_mask = ext->cb_outer_mask;
+        out->cb_outer_stride = b_cb_outer_stride;
+    }
     return true;
 }
 
@@ -3405,6 +3614,12 @@ ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDe
                 if (ext != nullptr && ext->cb_index_stride != 0) {
                     min_sgpr = std::min(min_sgpr, ext->cb_index_user_sgpr);
                 }
+                if (ext != nullptr && ext->cb_outer_stride != 0) {
+                    min_sgpr = std::min(min_sgpr, ext->cb_outer_user_sgpr);
+                    if (ext->cb_outer_index_stride != 0) {
+                        min_sgpr = std::min(min_sgpr, ext->cb_outer_index_user_sgpr);
+                    }
+                }
                 break;
             case ReflectedSource::LaneIndexedSamplerHeap:
             case ReflectedSource::LaneIndexedResourceHeap:
@@ -3412,6 +3627,12 @@ ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDe
                     min_sgpr = std::min(min_sgpr, ext->user_sgpr);
                     if (ext->cb_index_stride != 0) {
                         min_sgpr = std::min(min_sgpr, ext->cb_index_user_sgpr);
+                    }
+                    if (ext->cb_outer_stride != 0) {
+                        min_sgpr = std::min(min_sgpr, ext->cb_outer_user_sgpr);
+                        if (ext->cb_outer_index_stride != 0) {
+                            min_sgpr = std::min(min_sgpr, ext->cb_outer_index_user_sgpr);
+                        }
                     }
                 }
                 break;
@@ -3591,25 +3812,28 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
             const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
             const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
+            const uint32_t b_cb_outer_stride = ext != nullptr ? ext->cb_outer_stride : 0u;
+            const uint32_t b_cb_outer_user_sgpr = ext != nullptr ? ext->cb_outer_user_sgpr : 0u;
+            const uint32_t b_cb_outer_index_stride = ext != nullptr ? ext->cb_outer_index_stride : 0u;
+            const uint32_t b_cb_outer_index_user_sgpr = ext != nullptr ? ext->cb_outer_index_user_sgpr : 0u;
             if (b_heap_shift >= 32) {
                 fail(b, "heap shift " + std::to_string(b_heap_shift) + " must be < 32");
                 continue;
             }
             // CB-indexed heap (G62): the CB is the root parameter at user_sgpr; the index is read
             // from it at draw time, the class follows the kind.
-            int pi = -1;
-            d3d::HeapIndexSource from = d3d::HeapIndexSource::CbRootDescriptor;
-            uint32_t eff_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
-            uint32_t cb_idx_param = d3d::kNoIndex;
-            uint32_t cb_idx_dword = 0;
-            uint32_t cb_idx_stride = 0;
+            JoinedCbDword jcb{};
             std::string why;
-            if (!join_cb_dword(rs, compute, b, &pi, &from, &lb.join.cb_table_slot, &eff_cb_byte_offset, &cb_idx_param,
-                               &cb_idx_dword, &cb_idx_stride, &is_root_table, &is_implicit_heap, root_table_coercions,
-                               &why, stage_base)) {
+            if (!join_cb_dword(rs, compute, b, &jcb, &is_root_table, &is_implicit_heap, root_table_coercions, &why,
+                               stage_base)) {
                 if (root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, nullptr, stage_base) < 0 ||
                     (b_cb_index_stride != 0 &&
-                     root_parameter_containing_user_sgpr(rs, compute, b_cb_index_user_sgpr, nullptr, stage_base) < 0)) {
+                     root_parameter_containing_user_sgpr(rs, compute, b_cb_index_user_sgpr, nullptr, stage_base) < 0) ||
+                    (b_cb_outer_stride != 0 &&
+                     (root_parameter_containing_user_sgpr(rs, compute, b_cb_outer_user_sgpr, nullptr, stage_base) < 0 ||
+                      (b_cb_outer_index_stride != 0 &&
+                       root_parameter_containing_user_sgpr(rs, compute, b_cb_outer_index_user_sgpr, nullptr,
+                                                           stage_base) < 0)))) {
                     *had_uncovered_user_sgpr = true;
                 }
                 fail(b, why);
@@ -3628,18 +3852,31 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.heap_index_parameter = pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(pi);
-            lb.join.heap_index_source = from;
+            lb.join.heap_index_parameter = jcb.pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(jcb.pi);
+            lb.join.heap_index_source = jcb.from;
+            lb.join.cb_table_slot = jcb.cb_table_slot;
             lb.join.heap_shift = b_heap_shift;
             if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
                 lb.join.heap_stride = b_heap_stride;
             }
-            lb.join.cb_byte_offset = eff_cb_byte_offset;
+            lb.join.cb_byte_offset = jcb.cb_byte_offset;
             lb.join.cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
             lb.join.cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
-            lb.join.cb_index_parameter = cb_idx_param;
-            lb.join.cb_index_dword = cb_idx_dword;
-            lb.join.cb_index_stride = cb_idx_stride;
+            lb.join.cb_index_parameter = jcb.cb_index_param;
+            lb.join.cb_index_dword = jcb.cb_index_dword;
+            lb.join.cb_index_stride = jcb.cb_index_stride;
+            if (jcb.cb_outer_stride != 0) {
+                lb.join.cb_outer_source = jcb.cb_outer_source;
+                lb.join.cb_outer_parameter = jcb.cb_outer_param;
+                lb.join.cb_outer_table_slot = jcb.cb_outer_table_slot;
+                lb.join.cb_outer_byte_offset = jcb.cb_outer_byte_offset;
+                lb.join.cb_outer_bit_offset = jcb.cb_outer_bit_offset;
+                lb.join.cb_outer_mask = jcb.cb_outer_mask;
+                lb.join.cb_outer_stride = jcb.cb_outer_stride;
+                lb.join.cb_outer_index_parameter = jcb.cb_outer_index_param;
+                lb.join.cb_outer_index_dword = jcb.cb_outer_index_dword;
+                lb.join.cb_outer_index_stride = jcb.cb_outer_index_stride;
+            }
         } else if (b.source == ReflectedSource::LaneIndexedSamplerHeap ||
                    b.source == ReflectedSource::LaneIndexedResourceHeap) {
             const ReflectedBindingExt* ext = b.extended();
@@ -3650,6 +3887,10 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
             const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
             const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
+            const uint32_t b_cb_outer_stride = ext != nullptr ? ext->cb_outer_stride : 0u;
+            const uint32_t b_cb_outer_user_sgpr = ext != nullptr ? ext->cb_outer_user_sgpr : 0u;
+            const uint32_t b_cb_outer_index_stride = ext != nullptr ? ext->cb_outer_index_stride : 0u;
+            const uint32_t b_cb_outer_index_user_sgpr = ext != nullptr ? ext->cb_outer_index_user_sgpr : 0u;
             if (b_lane_max_count == 0 || b_lane_max_count > kMaxLaneIndexedWindow || b_heap_shift >= 32) {
                 fail(b, "lane-indexed heap needs max_count in 1.." + std::to_string(kMaxLaneIndexedWindow) +
                             " and shift < 32");
@@ -3668,22 +3909,22 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                             " heap");
                 continue;
             }
-            int pi = -1;
-            d3d::HeapIndexSource from = d3d::HeapIndexSource::Constant;
-            uint32_t slot = 0;
-            uint32_t eff_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
-            uint32_t cb_idx_param = d3d::kNoIndex;
-            uint32_t cb_idx_dword = 0;
-            uint32_t cb_idx_stride = 0;
+            JoinedCbDword jcb{};
+            jcb.from = d3d::HeapIndexSource::Constant;
             if (b_lane_has_window_base) {
                 std::string why;
-                if (!join_cb_dword(rs, compute, b, &pi, &from, &slot, &eff_cb_byte_offset, &cb_idx_param, &cb_idx_dword,
-                                   &cb_idx_stride, &is_root_table, &is_implicit_heap, root_table_coercions, &why,
+                if (!join_cb_dword(rs, compute, b, &jcb, &is_root_table, &is_implicit_heap, root_table_coercions, &why,
                                    stage_base)) {
                     if (root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, nullptr, stage_base) < 0 ||
                         (b_cb_index_stride != 0 &&
                          root_parameter_containing_user_sgpr(rs, compute, b_cb_index_user_sgpr, nullptr, stage_base) <
-                             0)) {
+                             0) ||
+                        (b_cb_outer_stride != 0 &&
+                         (root_parameter_containing_user_sgpr(rs, compute, b_cb_outer_user_sgpr, nullptr, stage_base) <
+                              0 ||
+                          (b_cb_outer_index_stride != 0 &&
+                           root_parameter_containing_user_sgpr(rs, compute, b_cb_outer_index_user_sgpr, nullptr,
+                                                               stage_base) < 0)))) {
                         *had_uncovered_user_sgpr = true;
                     }
                     fail(b, "window base: " + why);
@@ -3696,7 +3937,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.heap_index_source = from;
+            lb.join.heap_index_source = jcb.from;
             lb.join.heap_shift = b_heap_shift;
             // S63 emits a non-power-of-two scale (s_mul_i32 * 24) as shift 0 plus that stride;
             // a power-of-two stride is the shift itself.
@@ -3704,14 +3945,26 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 lb.join.heap_stride = b_heap_stride;
             }
             if (b_lane_has_window_base) {
-                lb.join.heap_index_parameter = pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(pi);
-                lb.join.cb_table_slot = slot;
-                lb.join.cb_byte_offset = eff_cb_byte_offset;
+                lb.join.heap_index_parameter = jcb.pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(jcb.pi);
+                lb.join.cb_table_slot = jcb.cb_table_slot;
+                lb.join.cb_byte_offset = jcb.cb_byte_offset;
                 lb.join.cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
                 lb.join.cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
-                lb.join.cb_index_parameter = cb_idx_param;
-                lb.join.cb_index_dword = cb_idx_dword;
-                lb.join.cb_index_stride = cb_idx_stride;
+                lb.join.cb_index_parameter = jcb.cb_index_param;
+                lb.join.cb_index_dword = jcb.cb_index_dword;
+                lb.join.cb_index_stride = jcb.cb_index_stride;
+                if (jcb.cb_outer_stride != 0) {
+                    lb.join.cb_outer_source = jcb.cb_outer_source;
+                    lb.join.cb_outer_parameter = jcb.cb_outer_param;
+                    lb.join.cb_outer_table_slot = jcb.cb_outer_table_slot;
+                    lb.join.cb_outer_byte_offset = jcb.cb_outer_byte_offset;
+                    lb.join.cb_outer_bit_offset = jcb.cb_outer_bit_offset;
+                    lb.join.cb_outer_mask = jcb.cb_outer_mask;
+                    lb.join.cb_outer_stride = jcb.cb_outer_stride;
+                    lb.join.cb_outer_index_parameter = jcb.cb_outer_index_param;
+                    lb.join.cb_outer_index_dword = jcb.cb_outer_index_dword;
+                    lb.join.cb_outer_index_stride = jcb.cb_outer_index_stride;
+                }
             }
             if (options.binding_arrays) {
                 lb.join.array_size = b_lane_max_count;
@@ -4227,6 +4480,12 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                         if (ext != nullptr && ext->cb_index_stride != 0) {
                             note_sgpr(ext->cb_index_user_sgpr);
                         }
+                        if (ext != nullptr && ext->cb_outer_stride != 0) {
+                            note_sgpr(ext->cb_outer_user_sgpr);
+                            if (ext->cb_outer_index_stride != 0) {
+                                note_sgpr(ext->cb_outer_index_user_sgpr);
+                            }
+                        }
                         break;
                     case ReflectedSource::LaneIndexedSamplerHeap:
                     case ReflectedSource::LaneIndexedResourceHeap:
@@ -4234,6 +4493,12 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                             note_sgpr(ext->user_sgpr);
                             if (ext->cb_index_stride != 0) {
                                 note_sgpr(ext->cb_index_user_sgpr);
+                            }
+                            if (ext->cb_outer_stride != 0) {
+                                note_sgpr(ext->cb_outer_user_sgpr);
+                                if (ext->cb_outer_index_stride != 0) {
+                                    note_sgpr(ext->cb_outer_index_user_sgpr);
+                                }
                             }
                         }
                         break;
@@ -5341,6 +5606,14 @@ struct BindingExtHash {
         h = mix(h, (uint64_t{e.cb_index_user_sgpr} << 32) | e.cb_index_stride);
         h = mix(h, (uint64_t{e.lane_max_count} << 32) | (uint64_t{static_cast<uint8_t>(e.cbv)} << 24) |
                        (uint64_t{e.lane_has_window_base ? 1u : 0u} << 16) | e.unresolved_reason_id);
+        if (e.cb_outer_stride != 0) {
+            h = mix(h, (uint64_t{e.cb_outer_user_sgpr} << 32) | e.cb_outer_table_byte_offset);
+            h = mix(h, (uint64_t{e.cb_outer_byte_offset} << 32) | e.cb_outer_bit_offset);
+            h = mix(h, (uint64_t{e.cb_outer_mask} << 32) | e.cb_outer_stride);
+            h = mix(h, (uint64_t{e.cb_outer_index_user_sgpr} << 32) | e.cb_outer_index_stride);
+            h = mix(h, (uint64_t{static_cast<uint8_t>(e.cb_outer_cbv)} << 8) |
+                           (e.cb_outer_root_table_offset_given ? 1u : 0u));
+        }
         return static_cast<size_t>(h ^ (h >> 33));
     }
 };

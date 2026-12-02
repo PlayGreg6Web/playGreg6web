@@ -892,7 +892,7 @@ inline void check_shift(const Json* v, const char* what, const std::string& path
     if (!is_u32_int(v) || as_u32(v) > kMaxHeapIndexShift) fail(std::string(what) + " must be an integer in 0..31", path);
 }
 
-inline void parse_cbv_dword_spec(const Json* body, const std::string& path) {
+inline void parse_cbv_dword_spec(const Json* body, const std::string& path, bool allow_cbv_index_offset = true) {
     if (!body || !body->is_obj()) fail("CBV dword descriptor must be an object", path);
     const Json* cbv = body->get("cbv");
     if (!cbv || !cbv->is_obj()) fail("cbv must be an object", path + ".cbv");
@@ -914,7 +914,12 @@ inline void parse_cbv_dword_spec(const Json* body, const std::string& path) {
     const Json* mask = body->get("mask");
     if (mask && !mask->is_null() && (!is_u32_int(mask) || as_u32(mask) == 0)) fail("mask must be a non-zero uint32 integer", path + ".mask");
     const Json* io = body->get("index_offset");
-    if (io && !io->is_null()) {
+    const Json* cio = body->get("cbv_index_offset");
+    const bool has_io = io && !io->is_null();
+    const bool has_cio = cio && !cio->is_null();
+    if (has_io && has_cio)
+        fail("index_offset and cbv_index_offset are mutually exclusive", path);
+    if (has_io) {
         if (!io->is_obj()) fail("index_offset must be an object", path + ".index_offset");
         if (!is_u32_int(io->get("user_sgpr")))
             fail("index_offset.user_sgpr must be a non-negative uint32 safe integer", path + ".index_offset.user_sgpr");
@@ -922,6 +927,17 @@ inline void parse_cbv_dword_spec(const Json* body, const std::string& path) {
         const uint32_t stride_val = is_u32_int(st) ? as_u32(st) : 0u;
         if (!is_u32_int(st) || (stride_val != 1u && (stride_val == 0u || stride_val % 4u != 0u)))
             fail("index_offset.stride must be 1 or a positive dword-aligned uint32 integer", path + ".index_offset.stride");
+    }
+    if (has_cio) {
+        if (!allow_cbv_index_offset)
+            fail("cbv_index_offset cannot be nested (max depth 1)", path + ".cbv_index_offset");
+        if (!cio->is_obj()) fail("cbv_index_offset must be an object", path + ".cbv_index_offset");
+        parse_cbv_dword_spec(cio, path + ".cbv_index_offset", false);
+        const Json* st = cio->get("stride");
+        const uint32_t stride_val = is_u32_int(st) ? as_u32(st) : 0u;
+        if (!is_u32_int(st) || (stride_val != 1u && (stride_val == 0u || stride_val % 4u != 0u)))
+            fail("cbv_index_offset.stride must be 1 or a positive dword-aligned uint32 integer",
+                 path + ".cbv_index_offset.stride");
     }
 }
 

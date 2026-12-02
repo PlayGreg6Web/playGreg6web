@@ -46,12 +46,16 @@
 //                               "cbv": {"user_sgpr", "root_descriptor": true} | {"user_sgpr", "table_byte_offset"} |
 //                                      {"user_sgpr", "root_constants": true},
 //                               "byte_offset", "shift", "bit_offset" (0), "mask" (0xffffffff), "stride" (opt.),
-//                               "index_offset" (opt.): {"user_sgpr", "stride" (1 | positive multiple of 4)}}} |
+//                               "index_offset" (opt.): {"user_sgpr", "stride" (1 | positive multiple of 4)} |
+//                               "cbv_index_offset" (opt., mutually exclusive with index_offset, max depth 1): {
+//                                   "cbv": <as above>, "byte_offset", "bit_offset" (0), "mask" (0xffffffff),
+//                                   "stride" (1 | positive multiple of 4),
+//                                   "index_offset" (opt.): {"user_sgpr", "stride"}}}} |
 //                           {"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {
 //                               "max_count", "shift", "stride" (opt.),
 //                               "window_base" (opt.): {"cbv": <as above>, "byte_offset", "bit_offset" (0),
 //                                                      "mask" (0xffffffff),
-//                                                      "index_offset" (opt.): {"user_sgpr", "stride" (1 | positive multiple of 4)}}}} |
+//                                                      "index_offset" (opt.) | "cbv_index_offset" (opt.)}}} |
 //                           {"unresolved": true | "<reason>"} (version >= 3)}]}}}
 // An unresolved source (G62, #482; version >= 3): the translator reflected the binding but could
 // not trace where the stage loads its descriptor from (mostly SM 6.6 bindless textures whose heap
@@ -562,9 +566,22 @@ struct ReflectedBindingExt {
     uint32_t cb_mask = 0xffffffffu;
     uint32_t cb_index_user_sgpr = 0;
     uint32_t cb_index_stride = 0;
+    // Optional 2-level CBV-to-CBV indirection ("cbv_index_offset", #663, #2419; mutually exclusive
+    // with cb_index_stride != 0, max depth 1). Stored strictly inside the deduplicated pool (+0 B
+    // added to inline 20-byte ReflectedBinding).
+    uint32_t cb_outer_user_sgpr = 0;
+    uint32_t cb_outer_table_byte_offset = 0;
+    uint32_t cb_outer_byte_offset = 0;
+    uint32_t cb_outer_bit_offset = 0;
+    uint32_t cb_outer_mask = 0xffffffffu;
+    uint32_t cb_outer_stride = 0;
+    uint32_t cb_outer_index_user_sgpr = 0;
+    uint32_t cb_outer_index_stride = 0;
     uint32_t lane_max_count = 0;
     ReflectedCbv cbv = ReflectedCbv::RootDescriptor;
+    ReflectedCbv cb_outer_cbv = ReflectedCbv::RootDescriptor;
     bool lane_has_window_base = false;
+    bool cb_outer_root_table_offset_given = false;
     uint16_t unresolved_reason_id = 0;
 
     bool operator==(const ReflectedBindingExt&) const noexcept = default;
@@ -795,6 +812,97 @@ struct ReflectedBinding {
     void set_cb_index_stride(uint32_t v) noexcept {
         ReflectedBindingExt ext = materialize_ext();
         ext.cb_index_stride = v;
+        set_extended(ext);
+    }
+
+    ReflectedCbv cb_outer_cbv() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_cbv
+                                     : ReflectedCbv::RootDescriptor;
+    }
+    void set_cb_outer_cbv(ReflectedCbv v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_cbv = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_user_sgpr() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_user_sgpr : 0u;
+    }
+    void set_cb_outer_user_sgpr(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_user_sgpr = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_table_byte_offset() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_table_byte_offset : 0u;
+    }
+    void set_cb_outer_table_byte_offset(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_table_byte_offset = v;
+        set_extended(ext);
+    }
+
+    bool cb_outer_root_table_offset_given() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_root_table_offset_given : false;
+    }
+    void set_cb_outer_root_table_offset_given(bool v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_root_table_offset_given = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_byte_offset() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_byte_offset : 0u;
+    }
+    void set_cb_outer_byte_offset(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_byte_offset = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_bit_offset() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_bit_offset : 0u;
+    }
+    void set_cb_outer_bit_offset(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_bit_offset = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_mask() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_mask : 0xffffffffu;
+    }
+    void set_cb_outer_mask(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_mask = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_stride() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_stride : 0u;
+    }
+    void set_cb_outer_stride(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_stride = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_index_user_sgpr() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_index_user_sgpr : 0u;
+    }
+    void set_cb_outer_index_user_sgpr(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_index_user_sgpr = v;
+        set_extended(ext);
+    }
+
+    uint32_t cb_outer_index_stride() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).cb_outer_index_stride : 0u;
+    }
+    void set_cb_outer_index_stride(uint32_t v) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.cb_outer_index_stride = v;
         set_extended(ext);
     }
 

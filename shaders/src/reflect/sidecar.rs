@@ -154,8 +154,36 @@ pub enum SidecarBindingSource {
     },
     CbvIndexedResourceHeap(CbvIndexedHeapSource),
     CbvIndexedSamplerHeap(CbvIndexedHeapSource),
+    /// SM 6.6 2-level CBV-to-CBV indexed `ResourceDescriptorHeap` binding (`cbv_index_offset`,
+    /// #663, #2419). Mutually exclusive with `heap.index_offset`; strictly max depth 1.
+    Cbv2IndexedResourceHeap {
+        heap: CbvIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
+    /// SM 6.6 2-level CBV-to-CBV indexed `SamplerDescriptorHeap` binding (`cbv_index_offset`,
+    /// #663, #2419). Mutually exclusive with `heap.index_offset`; strictly max depth 1.
+    Cbv2IndexedSamplerHeap {
+        heap: CbvIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
     LaneIndexedResourceHeap(LaneIndexedHeapSource),
     LaneIndexedSamplerHeap(LaneIndexedHeapSource),
+    /// SM 6.6 per-lane `ResourceDescriptorHeap` binding whose `window_base` uses 2-level
+    /// CBV-to-CBV indirection (`cbv_index_offset`, #663, #2419).
+    LaneIndexedResourceHeapWithCbvOffset {
+        heap: LaneIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
+    /// SM 6.6 per-lane `SamplerDescriptorHeap` binding whose `window_base` uses 2-level
+    /// CBV-to-CBV indirection (`cbv_index_offset`, #663, #2419).
+    LaneIndexedSamplerHeapWithCbvOffset {
+        heap: LaneIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
     RtArena,
     /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
     RoPack,
@@ -332,6 +360,41 @@ impl SidecarBindingSource {
                 }
                 out.push_str("}}");
             }
+            Self::Cbv2IndexedResourceHeap {
+                heap: h,
+                cbv_index_offset,
+                cbv_index_stride,
+            }
+            | Self::Cbv2IndexedSamplerHeap {
+                heap: h,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => {
+                let key = if matches!(self, Self::Cbv2IndexedSamplerHeap { .. }) {
+                    "cbv_indexed_sampler_heap"
+                } else {
+                    "cbv_indexed_resource_heap"
+                };
+                let _ = write!(out, "{{\"{key}\": {{\"cbv\": ");
+                write_sidecar_cbv_ref_json(out, h.cbv);
+                let _ = write!(
+                    out,
+                    ", \"byte_offset\": {}, \"shift\": {}",
+                    h.byte_offset, h.shift
+                );
+                if h.bit_offset != 0 {
+                    let _ = write!(out, ", \"bit_offset\": {}", h.bit_offset);
+                }
+                if h.mask != u32::MAX {
+                    let _ = write!(out, ", \"mask\": {}", h.mask);
+                }
+                if h.stride != 0 {
+                    let _ = write!(out, ", \"stride\": {}", h.stride);
+                }
+                out.push_str(", \"cbv_index_offset\": ");
+                cbv_index_offset.write_cbv_index_offset_json(out, *cbv_index_stride);
+                out.push_str("}}");
+            }
             Self::LaneIndexedResourceHeap(h) | Self::LaneIndexedSamplerHeap(h) => {
                 let key = if matches!(self, Self::LaneIndexedSamplerHeap(_)) {
                     "lane_indexed_sampler_heap"
@@ -363,6 +426,45 @@ impl SidecarBindingSource {
                             idx_off.user_sgpr, idx_off.stride
                         );
                     }
+                    out.push('}');
+                }
+                out.push_str("}}");
+            }
+            Self::LaneIndexedResourceHeapWithCbvOffset {
+                heap: h,
+                cbv_index_offset,
+                cbv_index_stride,
+            }
+            | Self::LaneIndexedSamplerHeapWithCbvOffset {
+                heap: h,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => {
+                let key = if matches!(self, Self::LaneIndexedSamplerHeapWithCbvOffset { .. }) {
+                    "lane_indexed_sampler_heap"
+                } else {
+                    "lane_indexed_resource_heap"
+                };
+                let _ = write!(
+                    out,
+                    "{{\"{key}\": {{\"max_count\": {}, \"shift\": {}",
+                    h.max_count, h.shift
+                );
+                if h.stride != 0 {
+                    let _ = write!(out, ", \"stride\": {}", h.stride);
+                }
+                if let Some(base) = h.window_base {
+                    out.push_str(", \"window_base\": {\"cbv\": ");
+                    write_sidecar_cbv_ref_json(out, base.cbv);
+                    let _ = write!(out, ", \"byte_offset\": {}", base.byte_offset);
+                    if base.bit_offset != 0 {
+                        let _ = write!(out, ", \"bit_offset\": {}", base.bit_offset);
+                    }
+                    if base.mask != u32::MAX {
+                        let _ = write!(out, ", \"mask\": {}", base.mask);
+                    }
+                    out.push_str(", \"cbv_index_offset\": ");
+                    cbv_index_offset.write_cbv_index_offset_json(out, *cbv_index_stride);
                     out.push('}');
                 }
                 out.push_str("}}");
@@ -1038,6 +1140,44 @@ impl StageReflectionSidecar {
                     ));
                 }
             };
+            let validate_cbv_index_offset =
+                |errors: &mut Vec<String>,
+                 label: &str,
+                 group: u32,
+                 binding: u32,
+                 inner_index_offset: Option<crate::rdna2_to_wgsl::CbvRootIndexOffset>,
+                 outer: CbvDwordSource,
+                 outer_stride: u32| {
+                    if inner_index_offset.is_some() {
+                        errors.push(format!(
+                            "stage {hash_hex}: {label} @group({group}) @binding({binding}) cannot specify both index_offset and cbv_index_offset"
+                        ));
+                    }
+                    if let CbvRefSource::Table {
+                        table_byte_offset, ..
+                    } = outer.cbv
+                        && table_byte_offset % 32 != 0
+                    {
+                        errors.push(format!(
+                            "stage {hash_hex}: {label}.cbv_index_offset @group({group}) @binding({binding}) table_byte_offset {table_byte_offset} is not 32-byte aligned"
+                        ));
+                    }
+                    if !CbvRootIndexOffset::is_valid_stride(outer_stride) {
+                        errors.push(format!(
+                            "stage {hash_hex}: {label}.cbv_index_offset @group({group}) @binding({binding}) stride {outer_stride} must be 1 or a positive multiple of 4"
+                        ));
+                    }
+                    validate_cbv_dword(
+                        errors,
+                        &format!("{label}.cbv_index_offset"),
+                        group,
+                        binding,
+                        outer.byte_offset,
+                        outer.bit_offset,
+                        outer.mask,
+                        outer.index_offset,
+                    );
+                };
             for b in &entry.bindings {
                 if b.group >= 16 {
                     errors.push(format!(
@@ -1221,6 +1361,57 @@ impl StageReflectionSidecar {
                             None,
                         );
                     }
+                    SidecarBindingSource::Cbv2IndexedSamplerHeap {
+                        heap: h,
+                        cbv_index_offset,
+                        cbv_index_stride,
+                    } => {
+                        if !b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_sampler_heap on non-sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_sampler_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        validate_cbv_dword(
+                            &mut errors,
+                            "cbv_indexed_sampler_heap",
+                            b.group,
+                            b.binding,
+                            h.byte_offset,
+                            h.bit_offset,
+                            h.mask,
+                            None,
+                        );
+                        validate_cbv_index_offset(
+                            &mut errors,
+                            "cbv_indexed_sampler_heap",
+                            b.group,
+                            b.binding,
+                            h.index_offset,
+                            *cbv_index_offset,
+                            *cbv_index_stride,
+                        );
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            BindlessHeapKind::Sampler,
+                            h.stride,
+                            h.shift,
+                            true,
+                            None,
+                        );
+                    }
                     SidecarBindingSource::CbvIndexedResourceHeap(h) => {
                         if b.kind.is_sampler() {
                             errors.push(format!(
@@ -1245,6 +1436,57 @@ impl StageReflectionSidecar {
                             h.bit_offset,
                             h.mask,
                             h.index_offset,
+                        );
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            infer_resource_heap_kind(b.kind.as_str()),
+                            h.stride,
+                            h.shift,
+                            true,
+                            None,
+                        );
+                    }
+                    SidecarBindingSource::Cbv2IndexedResourceHeap {
+                        heap: h,
+                        cbv_index_offset,
+                        cbv_index_stride,
+                    } => {
+                        if b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_resource_heap on sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_resource_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        validate_cbv_dword(
+                            &mut errors,
+                            "cbv_indexed_resource_heap",
+                            b.group,
+                            b.binding,
+                            h.byte_offset,
+                            h.bit_offset,
+                            h.mask,
+                            None,
+                        );
+                        validate_cbv_index_offset(
+                            &mut errors,
+                            "cbv_indexed_resource_heap",
+                            b.group,
+                            b.binding,
+                            h.index_offset,
+                            *cbv_index_offset,
+                            *cbv_index_stride,
                         );
                         push_heap_stride_check(
                             &mut stride_specs,
@@ -1299,6 +1541,64 @@ impl StageReflectionSidecar {
                             Some(h.max_count),
                         );
                     }
+                    SidecarBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                        heap: h,
+                        cbv_index_offset,
+                        cbv_index_stride,
+                    } => {
+                        if !b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_sampler_heap on non-sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_sampler_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        if let Some(wb) = h.window_base {
+                            validate_cbv_dword(
+                                &mut errors,
+                                "lane_indexed_sampler_heap.window_base",
+                                b.group,
+                                b.binding,
+                                wb.byte_offset,
+                                wb.bit_offset,
+                                wb.mask,
+                                None,
+                            );
+                            validate_cbv_index_offset(
+                                &mut errors,
+                                "lane_indexed_sampler_heap.window_base",
+                                b.group,
+                                b.binding,
+                                wb.index_offset,
+                                *cbv_index_offset,
+                                *cbv_index_stride,
+                            );
+                        } else {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_sampler_heap @group({}) @binding({}) cbv_index_offset requires window_base",
+                                b.group, b.binding
+                            ));
+                        }
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            BindlessHeapKind::Sampler,
+                            h.stride,
+                            h.shift,
+                            true,
+                            Some(h.max_count),
+                        );
+                    }
                     SidecarBindingSource::LaneIndexedResourceHeap(h) => {
                         if b.kind.is_sampler() {
                             errors.push(format!(
@@ -1325,6 +1625,64 @@ impl StageReflectionSidecar {
                                 wb.mask,
                                 wb.index_offset,
                             );
+                        }
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            infer_resource_heap_kind(b.kind.as_str()),
+                            h.stride,
+                            h.shift,
+                            true,
+                            Some(h.max_count),
+                        );
+                    }
+                    SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                        heap: h,
+                        cbv_index_offset,
+                        cbv_index_stride,
+                    } => {
+                        if b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_resource_heap on sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_resource_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        if let Some(wb) = h.window_base {
+                            validate_cbv_dword(
+                                &mut errors,
+                                "lane_indexed_resource_heap.window_base",
+                                b.group,
+                                b.binding,
+                                wb.byte_offset,
+                                wb.bit_offset,
+                                wb.mask,
+                                None,
+                            );
+                            validate_cbv_index_offset(
+                                &mut errors,
+                                "lane_indexed_resource_heap.window_base",
+                                b.group,
+                                b.binding,
+                                wb.index_offset,
+                                *cbv_index_offset,
+                                *cbv_index_stride,
+                            );
+                        } else {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_resource_heap @group({}) @binding({}) cbv_index_offset requires window_base",
+                                b.group, b.binding
+                            ));
                         }
                         push_heap_stride_check(
                             &mut stride_specs,
@@ -1401,7 +1759,9 @@ impl StageReflectionSidecar {
                         | SidecarBindingSource::InlineSampler { .. }
                         | SidecarBindingSource::SamplerHeap { .. }
                         | SidecarBindingSource::CbvIndexedSamplerHeap(_)
-                        | SidecarBindingSource::LaneIndexedSamplerHeap(_) => {
+                        | SidecarBindingSource::Cbv2IndexedSamplerHeap { .. }
+                        | SidecarBindingSource::LaneIndexedSamplerHeap(_)
+                        | SidecarBindingSource::LaneIndexedSamplerHeapWithCbvOffset { .. } => {
                             errors.push(format!(
                                 "stage {hash_hex}: ro_pack slot {} has disallowed source {:?}",
                                 re.slot, re.source
@@ -1442,6 +1802,37 @@ impl StageReflectionSidecar {
                                 h.index_offset,
                             );
                         }
+                        SidecarBindingSource::Cbv2IndexedResourceHeap {
+                            heap: h,
+                            cbv_index_offset,
+                            cbv_index_stride,
+                        } => {
+                            if h.shift >= 32 {
+                                errors.push(format!(
+                                    "stage {hash_hex}: ro_pack slot {} cbv_indexed_resource_heap shift {} must be < 32",
+                                    re.slot, h.shift
+                                ));
+                            }
+                            validate_cbv_dword(
+                                &mut errors,
+                                "ro_pack.cbv_indexed_resource_heap",
+                                rp.group,
+                                rp.binding,
+                                h.byte_offset,
+                                h.bit_offset,
+                                h.mask,
+                                None,
+                            );
+                            validate_cbv_index_offset(
+                                &mut errors,
+                                "ro_pack.cbv_indexed_resource_heap",
+                                rp.group,
+                                rp.binding,
+                                h.index_offset,
+                                *cbv_index_offset,
+                                *cbv_index_stride,
+                            );
+                        }
                         SidecarBindingSource::LaneIndexedResourceHeap(h) => {
                             if h.shift >= 32 {
                                 errors.push(format!(
@@ -1460,6 +1851,44 @@ impl StageReflectionSidecar {
                                     wb.mask,
                                     wb.index_offset,
                                 );
+                            }
+                        }
+                        SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                            heap: h,
+                            cbv_index_offset,
+                            cbv_index_stride,
+                        } => {
+                            if h.shift >= 32 {
+                                errors.push(format!(
+                                    "stage {hash_hex}: ro_pack slot {} lane_indexed_resource_heap shift {} must be < 32",
+                                    re.slot, h.shift
+                                ));
+                            }
+                            if let Some(wb) = h.window_base {
+                                validate_cbv_dword(
+                                    &mut errors,
+                                    "ro_pack.lane_indexed_resource_heap.window_base",
+                                    rp.group,
+                                    rp.binding,
+                                    wb.byte_offset,
+                                    wb.bit_offset,
+                                    wb.mask,
+                                    None,
+                                );
+                                validate_cbv_index_offset(
+                                    &mut errors,
+                                    "ro_pack.lane_indexed_resource_heap.window_base",
+                                    rp.group,
+                                    rp.binding,
+                                    wb.index_offset,
+                                    *cbv_index_offset,
+                                    *cbv_index_stride,
+                                );
+                            } else {
+                                errors.push(format!(
+                                    "stage {hash_hex}: ro_pack slot {} lane_indexed_resource_heap cbv_index_offset requires window_base",
+                                    re.slot
+                                ));
                             }
                         }
                         SidecarBindingSource::Unresolved {
@@ -1523,7 +1952,9 @@ impl StageReflectionSidecar {
                             | SidecarBindingSource::InlineSampler { .. }
                             | SidecarBindingSource::SamplerHeap { .. }
                             | SidecarBindingSource::CbvIndexedSamplerHeap(_)
-                            | SidecarBindingSource::LaneIndexedSamplerHeap(_) => {
+                            | SidecarBindingSource::Cbv2IndexedSamplerHeap { .. }
+                            | SidecarBindingSource::LaneIndexedSamplerHeap(_)
+                            | SidecarBindingSource::LaneIndexedSamplerHeapWithCbvOffset { .. } => {
                                 errors.push(format!(
                                     "stage {hash_hex}: st_spill slot {} has disallowed source {:?}",
                                     se.slot, src
@@ -1564,6 +1995,37 @@ impl StageReflectionSidecar {
                                     h.index_offset,
                                 );
                             }
+                            SidecarBindingSource::Cbv2IndexedResourceHeap {
+                                heap: h,
+                                cbv_index_offset,
+                                cbv_index_stride,
+                            } => {
+                                if h.shift >= 32 {
+                                    errors.push(format!(
+                                        "stage {hash_hex}: st_spill slot {} cbv_indexed_resource_heap shift {} must be < 32",
+                                        se.slot, h.shift
+                                    ));
+                                }
+                                validate_cbv_dword(
+                                    &mut errors,
+                                    "st_spill.cbv_indexed_resource_heap",
+                                    sp.group,
+                                    sp.binding,
+                                    h.byte_offset,
+                                    h.bit_offset,
+                                    h.mask,
+                                    None,
+                                );
+                                validate_cbv_index_offset(
+                                    &mut errors,
+                                    "st_spill.cbv_indexed_resource_heap",
+                                    sp.group,
+                                    sp.binding,
+                                    h.index_offset,
+                                    *cbv_index_offset,
+                                    *cbv_index_stride,
+                                );
+                            }
                             SidecarBindingSource::LaneIndexedResourceHeap(h) => {
                                 if h.shift >= 32 {
                                     errors.push(format!(
@@ -1582,6 +2044,44 @@ impl StageReflectionSidecar {
                                         wb.mask,
                                         wb.index_offset,
                                     );
+                                }
+                            }
+                            SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                                heap: h,
+                                cbv_index_offset,
+                                cbv_index_stride,
+                            } => {
+                                if h.shift >= 32 {
+                                    errors.push(format!(
+                                        "stage {hash_hex}: st_spill slot {} lane_indexed_resource_heap shift {} must be < 32",
+                                        se.slot, h.shift
+                                    ));
+                                }
+                                if let Some(wb) = h.window_base {
+                                    validate_cbv_dword(
+                                        &mut errors,
+                                        "st_spill.lane_indexed_resource_heap.window_base",
+                                        sp.group,
+                                        sp.binding,
+                                        wb.byte_offset,
+                                        wb.bit_offset,
+                                        wb.mask,
+                                        None,
+                                    );
+                                    validate_cbv_index_offset(
+                                        &mut errors,
+                                        "st_spill.lane_indexed_resource_heap.window_base",
+                                        sp.group,
+                                        sp.binding,
+                                        wb.index_offset,
+                                        *cbv_index_offset,
+                                        *cbv_index_stride,
+                                    );
+                                } else {
+                                    errors.push(format!(
+                                        "stage {hash_hex}: st_spill slot {} lane_indexed_resource_heap cbv_index_offset requires window_base",
+                                        se.slot
+                                    ));
                                 }
                             }
                             _ => {}
@@ -2259,7 +2759,59 @@ fn parse_sidecar_index_offset(val: &SidecarJson) -> Result<Option<CbvRootIndexOf
     Ok(Some(CbvRootIndexOffset { user_sgpr, stride }))
 }
 
-fn parse_sidecar_cbv_indexed_heap(val: &SidecarJson) -> Result<CbvIndexedHeapSource, String> {
+fn parse_sidecar_cbv_index_offset(
+    val: &SidecarJson,
+) -> Result<Option<(CbvDwordSource, u32)>, String> {
+    let Some(obj) = val.get("cbv_index_offset") else {
+        return Ok(None);
+    };
+    if obj.as_object().is_none() {
+        return Err("cbv_index_offset must be a JSON object".to_string());
+    }
+    if obj.get("cbv_index_offset").is_some() {
+        return Err("cbv_index_offset cannot nest another \"cbv_index_offset\"".to_string());
+    }
+    let cbv_val = obj
+        .get("cbv")
+        .ok_or_else(|| "cbv_index_offset missing \"cbv\"".to_string())?;
+    let cbv = parse_sidecar_cbv_ref(cbv_val)?;
+    let byte_offset = obj
+        .get("byte_offset")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "cbv_index_offset missing \"byte_offset\"".to_string())?;
+    let bit_offset = match obj.get("bit_offset") {
+        Some(v) => v
+            .as_u32()
+            .ok_or_else(|| "cbv_index_offset \"bit_offset\" must be u32".to_string())?,
+        None => 0,
+    };
+    let mask = match obj.get("mask") {
+        Some(v) => v
+            .as_u32()
+            .ok_or_else(|| "cbv_index_offset \"mask\" must be u32".to_string())?,
+        None => u32::MAX,
+    };
+    let stride = obj
+        .get("stride")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "cbv_index_offset missing \"stride\"".to_string())?;
+    let index_offset = parse_sidecar_index_offset(obj)?;
+    Ok(Some((
+        CbvDwordSource {
+            cbv,
+            byte_offset,
+            bit_offset,
+            mask,
+            index_offset,
+        },
+        stride,
+    )))
+}
+
+fn parse_sidecar_cbv_indexed_heap(
+    val: &SidecarJson,
+    is_sampler: bool,
+) -> Result<SidecarBindingSource, String> {
     let cbv_val = val
         .get("cbv")
         .ok_or_else(|| "cbv_indexed heap missing \"cbv\"".to_string())?;
@@ -2282,7 +2834,14 @@ fn parse_sidecar_cbv_indexed_heap(val: &SidecarJson) -> Result<CbvIndexedHeapSou
         .unwrap_or(u32::MAX);
     let stride = val.get("stride").and_then(SidecarJson::as_u32).unwrap_or(0);
     let index_offset = parse_sidecar_index_offset(val)?;
-    Ok(CbvIndexedHeapSource {
+    let cbv_index_offset = parse_sidecar_cbv_index_offset(val)?;
+    if index_offset.is_some() && cbv_index_offset.is_some() {
+        return Err(
+            "cbv_indexed heap cannot specify both \"index_offset\" and \"cbv_index_offset\""
+                .to_string(),
+        );
+    }
+    let heap = CbvIndexedHeapSource {
         cbv,
         byte_offset,
         shift,
@@ -2290,10 +2849,29 @@ fn parse_sidecar_cbv_indexed_heap(val: &SidecarJson) -> Result<CbvIndexedHeapSou
         mask,
         stride,
         index_offset,
+    };
+    Ok(match cbv_index_offset {
+        Some((outer, outer_stride)) if is_sampler => {
+            SidecarBindingSource::Cbv2IndexedSamplerHeap {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride: outer_stride,
+            }
+        }
+        Some((outer, outer_stride)) => SidecarBindingSource::Cbv2IndexedResourceHeap {
+            heap,
+            cbv_index_offset: outer,
+            cbv_index_stride: outer_stride,
+        },
+        None if is_sampler => SidecarBindingSource::CbvIndexedSamplerHeap(heap),
+        None => SidecarBindingSource::CbvIndexedResourceHeap(heap),
     })
 }
 
-fn parse_sidecar_lane_indexed_heap(val: &SidecarJson) -> Result<LaneIndexedHeapSource, String> {
+fn parse_sidecar_lane_indexed_heap(
+    val: &SidecarJson,
+    is_sampler: bool,
+) -> Result<SidecarBindingSource, String> {
     let max_count = val
         .get("max_count")
         .and_then(SidecarJson::as_u32)
@@ -2303,6 +2881,7 @@ fn parse_sidecar_lane_indexed_heap(val: &SidecarJson) -> Result<LaneIndexedHeapS
         .and_then(SidecarJson::as_u32)
         .ok_or_else(|| "lane_indexed heap missing \"shift\"".to_string())?;
     let stride = val.get("stride").and_then(SidecarJson::as_u32).unwrap_or(0);
+    let mut wb_cbv_index_offset: Option<(CbvDwordSource, u32)> = None;
     let window_base = match val.get("window_base") {
         Some(wb) => {
             let cbv_val = wb
@@ -2322,6 +2901,14 @@ fn parse_sidecar_lane_indexed_heap(val: &SidecarJson) -> Result<LaneIndexedHeapS
                 .and_then(SidecarJson::as_u32)
                 .unwrap_or(u32::MAX);
             let index_offset = parse_sidecar_index_offset(wb)?;
+            let cbv_index_offset = parse_sidecar_cbv_index_offset(wb)?;
+            if index_offset.is_some() && cbv_index_offset.is_some() {
+                return Err(
+                    "window_base cannot specify both \"index_offset\" and \"cbv_index_offset\""
+                        .to_string(),
+                );
+            }
+            wb_cbv_index_offset = cbv_index_offset;
             Some(CbvDwordSource {
                 cbv,
                 byte_offset,
@@ -2332,11 +2919,27 @@ fn parse_sidecar_lane_indexed_heap(val: &SidecarJson) -> Result<LaneIndexedHeapS
         }
         None => None,
     };
-    Ok(LaneIndexedHeapSource {
+    let heap = LaneIndexedHeapSource {
         max_count,
         shift,
         stride,
         window_base,
+    };
+    Ok(match wb_cbv_index_offset {
+        Some((outer, outer_stride)) if is_sampler => {
+            SidecarBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride: outer_stride,
+            }
+        }
+        Some((outer, outer_stride)) => SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap,
+            cbv_index_offset: outer,
+            cbv_index_stride: outer_stride,
+        },
+        None if is_sampler => SidecarBindingSource::LaneIndexedSamplerHeap(heap),
+        None => SidecarBindingSource::LaneIndexedResourceHeap(heap),
     })
 }
 
@@ -2425,24 +3028,16 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
         });
     }
     if let Some(h) = val.get("cbv_indexed_resource_heap") {
-        return Ok(SidecarBindingSource::CbvIndexedResourceHeap(
-            parse_sidecar_cbv_indexed_heap(h)?,
-        ));
+        return parse_sidecar_cbv_indexed_heap(h, false);
     }
     if let Some(h) = val.get("cbv_indexed_sampler_heap") {
-        return Ok(SidecarBindingSource::CbvIndexedSamplerHeap(
-            parse_sidecar_cbv_indexed_heap(h)?,
-        ));
+        return parse_sidecar_cbv_indexed_heap(h, true);
     }
     if let Some(h) = val.get("lane_indexed_resource_heap") {
-        return Ok(SidecarBindingSource::LaneIndexedResourceHeap(
-            parse_sidecar_lane_indexed_heap(h)?,
-        ));
+        return parse_sidecar_lane_indexed_heap(h, false);
     }
     if let Some(h) = val.get("lane_indexed_sampler_heap") {
-        return Ok(SidecarBindingSource::LaneIndexedSamplerHeap(
-            parse_sidecar_lane_indexed_heap(h)?,
-        ));
+        return parse_sidecar_lane_indexed_heap(h, true);
     }
     if let Some(user_sgpr) = val.get("user_sgpr").and_then(SidecarJson::as_u32) {
         if val.get("root_constants").and_then(SidecarJson::as_bool) == Some(true) {

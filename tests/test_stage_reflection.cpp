@@ -5524,7 +5524,215 @@ void test_3d_compute_ro_pack_st_spill_stride1_and_dedup_parity() {
     CHECK(pl.st_spill_entries[1].join.shader_register == d3d::kNoIndex);
 }
 
+void test_cbv2_index_offset_parse_join_and_eval() {
+    static_assert(sizeof(ReflectedBinding) == 20, "ReflectedBinding must stay 20 bytes with cbv_index_offset");
+    static_assert(sizeof(StageReflection) <= 64, "StageReflection must stay <= 64 bytes with cbv_index_offset");
+
+    // 1. Parse the exact 2-level CBV-to-CBV JSON schema from the ABI contract (plus sampler heap
+    //    and lane_indexed window_base variants).
+    const char* json = R"({
+      "schema": "playgta6-stage-reflection",
+      "version": 3,
+      "stages": {
+        "0x000000000000cb02": {
+          "stage": "fragment",
+          "bindings": [
+            {
+              "group": 0, "binding": 0, "kind": "texture", "view_dimension": "2d", "sample_type": "float",
+              "source": {
+                "cbv_indexed_resource_heap": {
+                  "cbv": { "user_sgpr": 9, "table_byte_offset": 0 },
+                  "byte_offset": 304,
+                  "shift": 5,
+                  "bit_offset": 0,
+                  "mask": 4294967295,
+                  "stride": 32,
+                  "cbv_index_offset": {
+                    "cbv": { "user_sgpr": 9, "table_byte_offset": 96 },
+                    "byte_offset": 120,
+                    "bit_offset": 0,
+                    "mask": 4294967295,
+                    "stride": 304,
+                    "index_offset": { "user_sgpr": 14, "stride": 1 }
+                  }
+                }
+              }
+            },
+            {
+              "group": 0, "binding": 1, "kind": "sampler",
+              "source": {
+                "cbv_indexed_sampler_heap": {
+                  "cbv": { "user_sgpr": 10, "root_descriptor": true },
+                  "byte_offset": 16,
+                  "shift": 4,
+                  "stride": 16,
+                  "cbv_index_offset": {
+                    "cbv": { "user_sgpr": 12, "root_constants": true },
+                    "byte_offset": 4,
+                    "bit_offset": 8,
+                    "mask": 255,
+                    "stride": 1
+                  }
+                }
+              }
+            },
+            {
+              "group": 0, "binding": 2, "kind": "texture", "view_dimension": "2d", "sample_type": "float",
+              "source": {
+                "lane_indexed_resource_heap": {
+                  "max_count": 4, "shift": 5, "stride": 32,
+                  "window_base": {
+                    "cbv": { "user_sgpr": 9, "table_byte_offset": 0 },
+                    "byte_offset": 64,
+                    "cbv_index_offset": {
+                      "cbv": { "user_sgpr": 10, "root_descriptor": true },
+                      "byte_offset": 8,
+                      "stride": 24,
+                      "index_offset": { "user_sgpr": 14, "stride": 4 }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    })";
+
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(json, &idx, &err));
+    CHECK(err.empty());
+    CHECK(idx.size() == 1);
+    const StageReflection& ps = idx.at(0xcb02);
+    CHECK(ps.bindings.size() == 3);
+    CHECK(ps.bindings[0].cb_outer_cbv() == ReflectedCbv::Table);
+    CHECK(ps.bindings[0].cb_outer_user_sgpr() == 9);
+    CHECK(ps.bindings[0].cb_outer_table_byte_offset() == 96);
+    CHECK(ps.bindings[0].cb_outer_byte_offset() == 120);
+    CHECK(ps.bindings[0].cb_outer_bit_offset() == 0);
+    CHECK(ps.bindings[0].cb_outer_mask() == 0xffffffffu);
+    CHECK(ps.bindings[0].cb_outer_stride() == 304);
+    CHECK(ps.bindings[0].cb_outer_index_user_sgpr() == 14);
+    CHECK(ps.bindings[0].cb_outer_index_stride() == 1);
+    CHECK(ps.bindings[1].cb_outer_cbv() == ReflectedCbv::RootConstants);
+    CHECK(ps.bindings[1].cb_outer_stride() == 1);
+    CHECK(ps.bindings[1].cb_outer_bit_offset() == 8 && ps.bindings[1].cb_outer_mask() == 255);
+    CHECK(ps.bindings[2].cb_outer_cbv() == ReflectedCbv::RootDescriptor);
+    CHECK(ps.bindings[2].cb_outer_stride() == 24 && ps.bindings[2].cb_outer_index_stride() == 4);
+
+    // 2. Join against graphics root signature:
+    //    p0: 1 root constant (s8)
+    //    p1: CBV_SRV_UAV descriptor table (s9)
+    //    p2: root CBV (s10..s11)
+    //    p3: 4 root constants (s12..s15)
+    d3d::RootSignatureDesc rs;
+    rs.flags = d3d::RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed |
+               d3d::RootSignatureFlags::SamplerHeapDirectlyIndexed;
+    {
+        d3d::RootParameterDesc p0{};
+        p0.parameter_type = d3d::RootParameterType::Constants32Bit;
+        p0.shader_register = 0;
+        p0.num_32bit_values = 1;
+        rs.parameters.push_back(p0);
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::DescriptorTable;
+        p1.ranges.push_back({d3d::DescriptorRangeType::Cbv, 4, 1, 0, 0});
+        rs.parameters.push_back(p1);
+        d3d::RootParameterDesc p2{};
+        p2.parameter_type = d3d::RootParameterType::Cbv;
+        p2.shader_register = 5;
+        rs.parameters.push_back(p2);
+        d3d::RootParameterDesc p3{};
+        p3.parameter_type = d3d::RootParameterType::Constants32Bit;
+        p3.shader_register = 6;
+        p3.num_32bit_values = 4;
+        rs.parameters.push_back(p3);
+    }
+
+    bridge::PipelineLayoutDesc pl;
+    std::string report;
+    JoinStats stats{};
+    JoinOptions opts{};
+    opts.binding_arrays = true;
+    CHECK(join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &ps, 0}}, &pl, &report, &stats, opts));
+    CHECK(report.empty());
+    CHECK(pl.groups.size() == 1 && pl.groups[0].bindings.size() == 3);
+
+    const auto& j0 = pl.groups[0].bindings[0].join;
+    CHECK(j0.heap == d3d::HeapAccess::Resource);
+    CHECK(j0.heap_index_source == d3d::HeapIndexSource::CbTable && j0.heap_index_parameter == 1 &&
+          j0.cb_table_slot == 0 && j0.cb_byte_offset == 304 && j0.cb_index_stride == 0);
+    CHECK(j0.cb_outer_source == d3d::HeapIndexSource::CbTable && j0.cb_outer_parameter == 1 &&
+          j0.cb_outer_table_slot == 3 && j0.cb_outer_byte_offset == 120 && j0.cb_outer_stride == 304);
+    CHECK(j0.cb_outer_index_parameter == 3 && j0.cb_outer_index_dword == 2 && j0.cb_outer_index_stride == 1);
+
+    const auto& j1 = pl.groups[0].bindings[1].join;
+    CHECK(j1.heap == d3d::HeapAccess::Sampler);
+    CHECK(j1.heap_index_source == d3d::HeapIndexSource::CbRootDescriptor && j1.heap_index_parameter == 2);
+    CHECK(j1.cb_outer_source == d3d::HeapIndexSource::CbRootConstants && j1.cb_outer_parameter == 3 &&
+          j1.cb_outer_byte_offset == 4 && j1.cb_outer_bit_offset == 8 && j1.cb_outer_mask == 255 &&
+          j1.cb_outer_stride == 1 && j1.cb_outer_index_stride == 0);
+
+    const auto& j2 = pl.groups[0].bindings[2].join;
+    CHECK(j2.array_size == 4 && j2.cb_outer_source == d3d::HeapIndexSource::CbRootDescriptor &&
+          j2.cb_outer_parameter == 2 && j2.cb_outer_byte_offset == 8 && j2.cb_outer_stride == 24 &&
+          j2.cb_outer_index_parameter == 3 && j2.cb_outer_index_dword == 2 && j2.cb_outer_index_stride == 4);
+
+    // 3. Build BindGroupPlan directly from the joined ShaderBindings (end-to-end verification).
+    d3d::RootSignature compiled_rs;
+    CHECK(d3d::RootSignature::build(rs, &compiled_rs).ok());
+    std::vector<d3d::ShaderBinding> sbs{j0, j1, j2};
+    d3d::BindGroupPlan plan = d3d::BindGroupPlan::build(compiled_rs, sbs, d3d::WebGpuStage::Fragment);
+    CHECK(plan.unresolved_count() == 0);
+
+    // 4. Reject mutual exclusion, nested cbv_index_offset, invalid outer strides, and bad bounds at parse time.
+    const char* bad_docs[] = {
+        // Both index_offset and cbv_index_offset on inner CBV:
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"index_offset":{"user_sgpr":14,"stride":4},"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":304}}}}]}}})",
+        // Nested cbv_index_offset (depth 2):
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":304,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":128},"byte_offset":0,"stride":4}}}}}]}}})",
+        // Invalid outer stride = 0, 2, 306:
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":0}}}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":2}}}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":306}}}}]}}})",
+        // Unaligned outer byte_offset, bit_offset >= 32, mask == 0, invalid outer index_offset stride:
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":2,"stride":4}}}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"bit_offset":32,"stride":4}}}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"mask":0,"stride":4}}}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"shift":5,"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":4,"index_offset":{"user_sgpr":14,"stride":3}}}}}]}}})",
+        // Mutual exclusion on lane_indexed window_base:
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"lane_indexed_resource_heap":{"max_count":4,"shift":5,"window_base":{"cbv":{"user_sgpr":9,"table_byte_offset":0},"byte_offset":0,"index_offset":{"user_sgpr":14,"stride":1},"cbv_index_offset":{"cbv":{"user_sgpr":9,"table_byte_offset":96},"byte_offset":0,"stride":4}}}}}]}}})",
+    };
+    for (const char* bad_doc : bad_docs) {
+        StageReflectionIndex bad;
+        err.clear();
+        CHECK(!parse_stage_reflection_json(bad_doc, &bad, &err));
+        CHECK(!err.empty());
+    }
+
+    // 5. Programmatic mutual exclusion is rejected cleanly by join_pipeline_layout.
+    StageReflection bad_prog = ps;
+    bad_prog.bindings[0].set_cb_index_user_sgpr(14);
+    bad_prog.bindings[0].set_cb_index_stride(4);
+    bridge::PipelineLayoutDesc pl_bad;
+    report.clear();
+    CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &bad_prog, 0}}, &pl_bad, &report));
+    CHECK(report.find("mutually exclusive") != std::string::npos);
+
+    // 6. Cross-stage disagreement on cbv_index_offset is detected by join_pipeline_layout.
+    StageReflection vs_other = ps;
+    vs_other.stage = ReflectedStage::Vertex;
+    vs_other.bindings[0].set_cb_outer_stride(16);
+    report.clear();
+    CHECK(!join_pipeline_layout(rs, false,
+                                {{GpuShaderStageBits::Vertex, &vs_other, 0}, {GpuShaderStageBits::Fragment, &ps, 0}},
+                                &pl_bad, &report));
+    CHECK(report.find("disagree") != std::string::npos);
+}
+
 int main() {
+    test_cbv2_index_offset_parse_join_and_eval();
     test_3d_compute_ro_pack_st_spill_stride1_and_dedup_parity();
     test_st_spill_sidecar_and_layout_join();
     test_rect_list_expanded_sidecar_and_layout_join();
