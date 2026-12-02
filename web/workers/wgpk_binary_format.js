@@ -189,35 +189,49 @@
     return true;
   }
 
-  function parseHexSliceToBigInt(str, start, end) {
+  // Single-threaded scratch pair [hi, lo] for zero-alloc hex -> (u32, u32) hash parsing.
+  const HASH_PARTS_SCRATCH = new Uint32Array(2);
+
+  function parseHexSliceToParts(str, start, end) {
     const len = end - start;
-    if (len < 1 || len > 16) return null;
+    if (len < 1 || len > 16) return false;
     let hi = 0;
     let lo = 0;
     if (len <= 8) {
       for (let i = start; i < end; i += 1) {
         const c = str.charCodeAt(i);
         const d = c < 128 ? HEX_CHAR_VALUES[c] : -1;
-        if (d < 0) return null;
+        if (d < 0) return false;
         lo = (lo << 4) | d;
       }
-      return BigInt(lo >>> 0);
+      HASH_PARTS_SCRATCH[0] = 0;
+      HASH_PARTS_SCRATCH[1] = lo >>> 0;
+      return true;
     }
     const split = end - 8;
     for (let i = start; i < split; i += 1) {
       const c = str.charCodeAt(i);
       const d = c < 128 ? HEX_CHAR_VALUES[c] : -1;
-      if (d < 0) return null;
+      if (d < 0) return false;
       hi = (hi << 4) | d;
     }
     for (let i = split; i < end; i += 1) {
       const c = str.charCodeAt(i);
       const d = c < 128 ? HEX_CHAR_VALUES[c] : -1;
-      if (d < 0) return null;
+      if (d < 0) return false;
       lo = (lo << 4) | d;
     }
-    hi = hi >>> 0;
-    lo = lo >>> 0;
+    HASH_PARTS_SCRATCH[0] = hi >>> 0;
+    HASH_PARTS_SCRATCH[1] = lo >>> 0;
+    return true;
+  }
+
+  function parseHexSliceToBigInt(str, start, end) {
+    if (!parseHexSliceToParts(str, start, end)) {
+      return null;
+    }
+    const hi = HASH_PARTS_SCRATCH[0];
+    const lo = HASH_PARTS_SCRATCH[1];
     return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
   }
 
@@ -768,7 +782,7 @@
       tags = opts.tags.slice();
     }
 
-    const byteLength = textEncoder.encode(wgslSource).byteLength;
+    const byteLength = measureUtf8ByteLength(wgslSource);
     const revision = prevEntry ? prevEntry.revision + 1 : 1;
 
     return {
@@ -938,11 +952,28 @@
    */
   function parseWgpkEntryTable(bufferOrBytes, header, totalFileBytes) {
     const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : toBinaryView(bufferOrBytes);
+    if (!header || typeof header !== 'object') {
+      throw new TypeError('Invalid WGPK header object');
+    }
     const { version, entryCount, dataStart } = header;
-    const entryBytes = header.entryBytes ?? wgpkEntryBytes(version);
-    if (wgpkEntryBytes(version) === null || entryBytes !== wgpkEntryBytes(version)) {
+    const expectedEntryBytes = wgpkEntryBytes(version);
+    const entryBytes = header.entryBytes ?? expectedEntryBytes;
+    if (expectedEntryBytes === null || entryBytes !== expectedEntryBytes) {
       throw new Error(
         `Unsupported WGPK pack version or entry size ${version} (expected ${WGPK_VERSION_V1} or ${WGPK_VERSION_V2})`
+      );
+    }
+    if (!Number.isSafeInteger(entryCount) || entryCount < 0 || entryCount > U32_MAX) {
+      throw new RangeError(`Invalid WGPK entryCount: ${entryCount}`);
+    }
+    const expectedDataStart = WGPK_HEADER_BYTES + entryCount * entryBytes;
+    if (
+      !Number.isSafeInteger(expectedDataStart) ||
+      !Number.isSafeInteger(dataStart) ||
+      dataStart < expectedDataStart
+    ) {
+      throw new RangeError(
+        `Invalid WGPK header dataStart ${dataStart} for ${entryCount} entries (minimum ${expectedDataStart})`
       );
     }
     if (bytes.byteLength < dataStart) {
@@ -1353,6 +1384,42 @@
     }
 
     function findIndexByHash(rawHash) {
+      if (typeof rawHash === 'string') {
+        const len = rawHash.length;
+        if (
+          len === 18 &&
+          rawHash.charCodeAt(0) === 48 &&
+          (rawHash.charCodeAt(1) === 120 || rawHash.charCodeAt(1) === 88) &&
+          parseHexSliceToParts(rawHash, 2, 18)
+        ) {
+          return findIndexByHashParts(HASH_PARTS_SCRATCH[0], HASH_PARTS_SCRATCH[1]);
+        }
+        if (len === 16 && parseHexSliceToParts(rawHash, 0, 16)) {
+          return findIndexByHashParts(HASH_PARTS_SCRATCH[0], HASH_PARTS_SCRATCH[1]);
+        }
+        const trimmed = rawHash.trim();
+        const tLen = trimmed.length;
+        const start =
+          tLen >= 2 &&
+          trimmed.charCodeAt(0) === 48 &&
+          (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)
+            ? 2
+            : 0;
+        if (!parseHexSliceToParts(trimmed, start, tLen)) {
+          throw new RangeError(`Invalid hex shader hash: ${JSON.stringify(rawHash)}`);
+        }
+        return findIndexByHashParts(HASH_PARTS_SCRATCH[0], HASH_PARTS_SCRATCH[1]);
+      }
+      if (typeof rawHash === 'number') {
+        if (!Number.isInteger(rawHash) || !Number.isSafeInteger(rawHash) || rawHash < 0) {
+          throw new RangeError(
+            `Numeric shader hash must be a non-negative safe integer, got: ${rawHash}`
+          );
+        }
+        const targetHi = Math.floor(rawHash / TWO_POW_32) >>> 0;
+        const targetLo = rawHash >>> 0;
+        return findIndexByHashParts(targetHi, targetLo);
+      }
       const h = normalizeHash(rawHash);
       const targetLo = Number(h & 0xffffffffn) >>> 0;
       const targetHi = Number((h >> 32n) & 0xffffffffn) >>> 0;
@@ -1632,6 +1699,9 @@
     const idx = this._index;
     let cached = st.cachedWgsls[idx];
     if (cached === null) {
+      if (st.bytes === null) {
+        throw new Error(`WGPK buffer pack has been destroyed; shader ${this.hashHex} is unavailable`);
+      }
       const slice = st.bytes.subarray(this.offset, this.offset + this.length);
       cached = decodeUtf8Strict(slice, idx);
       st.cachedWgsls[idx] = cached;
@@ -1748,6 +1818,13 @@
           }
         }
         return { releasedCount, bytesReleased };
+      },
+      dispose() {
+        const res = bufferTextState.releaseAll();
+        bufState.bytes = null;
+        bufferTextState.onMutate = null;
+        hashToIndex.clear();
+        return res;
       },
     };
     bufState.bufferTextState = bufferTextState;
@@ -1919,11 +1996,17 @@
    */
   function decodeWgpkRangeEntrySlice(chunkBytes, sliceSpec) {
     const bytes = chunkBytes instanceof Uint8Array ? chunkBytes : toBinaryView(chunkBytes);
-    const status = sliceSpec && sliceSpec.status !== undefined ? sliceSpec.status : 206;
+    if (!sliceSpec || typeof sliceSpec !== 'object') {
+      throw new TypeError('sliceSpec must be an object');
+    }
+    const status = sliceSpec.status !== undefined ? sliceSpec.status : 206;
+    if (status !== 206 && status !== 200) {
+      throw new RangeError(`Unsupported WGPK range slice HTTP status: ${status}`);
+    }
     const entryStart = normalizeSafeOffset(sliceSpec.entryStart, 'entryStart');
     const entryLength = normalizeSafeOffset(sliceSpec.entryLength, 'entryLength');
     const spanStart =
-      sliceSpec && sliceSpec.spanStart !== undefined
+      sliceSpec.spanStart !== undefined
         ? normalizeSafeOffset(sliceSpec.spanStart, 'spanStart')
         : entryStart;
     const relStart = status === 206 ? entryStart - spanStart : entryStart;
@@ -1939,11 +2022,10 @@
       );
     }
     const slice = bytes.subarray(relStart, relEnd);
-    const entryIndex =
-      sliceSpec && sliceSpec.entryIndex !== undefined ? sliceSpec.entryIndex : 0;
+    const entryIndex = sliceSpec.entryIndex !== undefined ? sliceSpec.entryIndex : 0;
     const wgsl = decodeUtf8Strict(slice, entryIndex);
     const corrupted =
-      Boolean(sliceSpec && sliceSpec.checkCorruption) && looksLikeMidShaderCorruption(wgsl);
+      Boolean(sliceSpec.checkCorruption) && looksLikeMidShaderCorruption(wgsl);
     return { wgsl, corrupted, slice };
   }
 
@@ -1997,15 +2079,23 @@
               ? raw.entryPoint
               : null,
         packOffset:
-          typeof raw.pack_offset === 'number'
+          typeof raw.pack_offset === 'number' &&
+          Number.isSafeInteger(raw.pack_offset) &&
+          raw.pack_offset >= 0
             ? raw.pack_offset
-            : typeof raw.packOffset === 'number'
+            : typeof raw.packOffset === 'number' &&
+                Number.isSafeInteger(raw.packOffset) &&
+                raw.packOffset >= 0
               ? raw.packOffset
               : null,
         packLength:
-          typeof raw.pack_length === 'number'
+          typeof raw.pack_length === 'number' &&
+          Number.isSafeInteger(raw.pack_length) &&
+          raw.pack_length >= 0
             ? raw.pack_length
-            : typeof raw.packLength === 'number'
+            : typeof raw.packLength === 'number' &&
+                Number.isSafeInteger(raw.packLength) &&
+                raw.packLength >= 0
               ? raw.packLength
               : null,
       });

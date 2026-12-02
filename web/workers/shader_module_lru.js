@@ -13,6 +13,18 @@
 // with zero leaked top-level lexical bindings and zero-alloc hot paths.
 
 (function (root) {
+  if (
+    root &&
+    typeof root === 'object' &&
+    root.PlayGta6ShaderModuleLru &&
+    typeof root.PlayGta6ShaderModuleLru.ShaderModuleLru === 'function'
+  ) {
+    if (typeof module !== 'undefined' && module.exports) {
+      module.exports = root.PlayGta6ShaderModuleLru;
+    }
+    return;
+  }
+
   const DEFAULT_MAX_LIVE_SHADER_MODULES = 32;
   const DEFAULT_MAX_WGSL_BYTES = 8 * 1024 * 1024;
   const ESTIMATED_SHADER_MODULE_AST_BYTES = 4 * 1024 * 1024;
@@ -257,11 +269,13 @@
           if (this._residentBytes > this._peakBytes) {
             this._peakBytes = this._residentBytes;
           }
-          if (this._tailId === id) {
+          if (this._tailId === id || this._entries.size === 1) {
             this._entries.set(id, nextBytes);
+            this._tailId = id;
             return;
           }
-        } else if (this._tailId === id) {
+        } else if (this._tailId === id || this._entries.size === 1) {
+          this._tailId = id;
           return;
         }
         this._entries.delete(id);
@@ -412,7 +426,10 @@
         onEvict = typeof canEvictArg === 'function' ? canEvictArg : null;
       } else if (maxLiveOrOpts && typeof maxLiveOrOpts === 'object') {
         if (maxLiveOrOpts.maxLive !== undefined) {
-          targetMax = normalizeMaxLive(maxLiveOrOpts.maxLive, this._maxLive);
+          targetMax =
+            maxLiveOrOpts.maxLive === null
+              ? Infinity
+              : normalizeMaxLive(maxLiveOrOpts.maxLive, this._maxLive);
         }
         if (maxLiveOrOpts.maxWgslBytes !== undefined) {
           targetMaxBytes =
@@ -441,11 +458,14 @@
         if (this._pins.size > 0 && this._pins.has(id)) {
           continue;
         }
+        const byteOnly = this._entries.size <= targetMax && this._residentBytes > targetMaxBytes;
+        const entryBytes = this._entries.get(id) || 0;
+        if (byteOnly && entryBytes === 0) {
+          continue;
+        }
         if (canEvict !== null && !canEvict(id)) {
           continue;
         }
-        const byteOnly = this._entries.size <= targetMax && this._residentBytes > targetMaxBytes;
-        const entryBytes = this._entries.get(id) || 0;
         this._entries.delete(id);
         if (entryBytes > 0) {
           this._residentBytes -= entryBytes;
@@ -495,6 +515,14 @@
     }
 
     onDeviceLost(options = null) {
+      this.clear(options);
+    }
+
+    reset(options = null) {
+      this.clear(options);
+    }
+
+    destroy(options = null) {
       this.clear(options);
     }
 
@@ -599,6 +627,18 @@
     if (!packCache || typeof hashHex !== 'string' || hashHex.length === 0) {
       return null;
     }
+    if (packCache._shaderEntriesByHex instanceof Map) {
+      const fastKey = packCache._shaderEntriesByHex.get(hashHex);
+      if (fastKey !== undefined) {
+        return fastKey;
+      }
+    }
+    if (packCache._byHex instanceof Map) {
+      const fastEntry = packCache._byHex.get(hashHex);
+      if (fastEntry !== undefined && fastEntry.hash !== undefined) {
+        return fastEntry.hash;
+      }
+    }
     if (typeof packCache.has === 'function') {
       try {
         if (packCache.has(hashHex)) {
@@ -645,7 +685,16 @@
           ? packCache._entriesByHash
           : null;
     if (!map) return null;
-    const bi = typeof key === 'bigint' ? key : safeToBigInt(key);
+    if (typeof key === 'bigint') {
+      return map.get(key) || null;
+    }
+    if (typeof key === 'string' && packCache._shaderEntriesByHex instanceof Map) {
+      const fastKey = packCache._shaderEntriesByHex.get(key);
+      if (fastKey !== undefined) {
+        return map.get(fastKey) || null;
+      }
+    }
+    const bi = safeToBigInt(key);
     return bi !== null ? map.get(bi) || null : map.get(key) || null;
   }
 
@@ -926,6 +975,10 @@
           return;
         }
         const oldMod = entry.module;
+        if (typeof entry.code === 'string' && entry.code.length > 0 && !(entry.codeLen > 0)) {
+          entry.codeLen = entry.code.length;
+        }
+        entry.code = null;
         entry.module = null;
         entry._compilationInfoPromise = null;
         entry._evictedByLru = true;
@@ -991,7 +1044,12 @@
     if (!lru || lru.liveCount === 0) {
       return 0;
     }
-    const targetMax = maxLive !== undefined ? normalizeMaxLive(maxLive, lru.maxLive) : lru.maxLive;
+    const targetMax =
+      maxLive !== undefined
+        ? maxLive === null
+          ? Infinity
+          : normalizeMaxLive(maxLive, lru.maxLive)
+        : lru.maxLive;
     const targetMaxBytes =
       maxBytes !== undefined
         ? maxBytes === null
@@ -1028,6 +1086,8 @@
         if (!compiled) {
           entry.code = prevCode;
           entry.codeLen = prevCodeLen;
+        } else if (prevCode === null && entry.code === syncHit.wgsl) {
+          entry.code = null;
         }
         if (syncHit.releaseAfterCompile) {
           try {

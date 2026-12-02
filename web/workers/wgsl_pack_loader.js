@@ -363,11 +363,12 @@ export class WgslPack {
   }
 
   lookup(hash, stage) {
-    const key = this._resolveHashKey(hash);
     const expectedStage =
       stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
 
+    let staticEntry;
     if (this._dynamicEntries.size > 0) {
+      const key = this._resolveHashKey(hash);
       const dynamicEntry = this._dynamicEntries.get(key);
       if (dynamicEntry) {
         if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
@@ -377,9 +378,16 @@ export class WgslPack {
         this._statsVersion += 1;
         return formatDynamicLookupRecord(dynamicEntry, this.entries.has(key));
       }
+      staticEntry = this.entries.get(key);
+    } else if (typeof hash === 'string') {
+      staticEntry = this._byHex.get(hash);
+      if (staticEntry === undefined) {
+        staticEntry = this.entries.get(normalizeHash(hash));
+      }
+    } else {
+      staticEntry = this.entries.get(this._resolveHashKey(hash));
     }
 
-    const staticEntry = this.entries.get(key);
     if (!staticEntry) {
       return undefined;
     }
@@ -606,14 +614,34 @@ export class WgslPack {
   }
 
   destroy(options = {}) {
+    const alreadyDestroyed = this._destroyed;
     this._destroyed = true;
     this._onIndexReloaded = null;
-    this.reset(options);
+    if (!alreadyDestroyed) {
+      this.reset(options);
+    }
     if (this._bufferTextState) {
-      this.releaseAllWgslText({ includePinned: true });
+      if (typeof this._bufferTextState.dispose === 'function') {
+        this._bufferTextState.dispose();
+      } else {
+        this.releaseAllWgslText({ includePinned: true });
+      }
+      this._bufferTextState = null;
+    }
+    if (this.entries && typeof this.entries.clear === 'function') {
+      this.entries.clear();
+    }
+    if (this._byHex && typeof this._byHex.clear === 'function') {
+      this._byHex.clear();
+    }
+    if (Array.isArray(this._entryList)) {
+      this._entryList.length = 0;
     }
     this._fetch = null;
     this._fetchInit = undefined;
+    if (!alreadyDestroyed) {
+      this._statsVersion += 1;
+    }
   }
 
   listEntries() {
@@ -878,12 +906,14 @@ export class WgslPackCache {
     this._dynamicEntries = new Map();
     this._deviceModules = new Map();
     this._deviceMruKeys = new WeakMap();
+    this._deviceGenerations = new WeakMap();
     this._indexMeta = new Map();
     this._pinnedHashes = new Set();
     this._shaderIndexAbiVersion = null;
     this._shaderIndexPackPath = null;
     this._nextPackId = 0;
     this._generation = 0;
+    this._clearGeneration = 0;
 
     this._stats = {
       hits: 0,
@@ -1898,7 +1928,7 @@ export class WgslPackCache {
         bytesFetched: 0,
       };
     }
-    if (typeof hashes[Symbol.iterator] !== 'function') {
+    if (typeof hashes === 'string' || typeof hashes[Symbol.iterator] !== 'function') {
       throw new TypeError('hashes must be an iterable of shader hashes');
     }
 
@@ -1909,7 +1939,7 @@ export class WgslPackCache {
     const byPack = new Map();
 
     for (const rawHash of hashes) {
-      const key = normalizeHash(rawHash);
+      const key = this._resolveHashKey(rawHash);
       if (seen.has(key)) {
         continue;
       }
@@ -2107,8 +2137,8 @@ export class WgslPackCache {
     }
 
     const key = this._resolveHashKey(hash);
-    const deviceMap = this._getDeviceMap(device, true);
-    const cached = deviceMap.get(key);
+    let deviceMap = this._deviceModules.get(device);
+    const cached = deviceMap !== undefined ? deviceMap.get(key) : undefined;
     if (cached !== undefined) {
       this._touchDeviceModule(deviceMap, key, cached);
       this._stats.hits += 1;
@@ -2143,16 +2173,23 @@ export class WgslPackCache {
     const label =
       dynamicEntry && dynamicEntry.label ? `${baseLabel}:${dynamicEntry.label}` : baseLabel;
 
-    const shaderModule = device.createShaderModule({
-      label,
-      code: applyRtBvhPrelude(entry.wgsl),
-    });
+    let shaderModule;
+    try {
+      shaderModule = device.createShaderModule({
+        label,
+        code: applyRtBvhPrelude(entry.wgsl),
+      });
+    } finally {
+      if (staticPack && this._shouldReleaseSourceAfterCompile(staticPack)) {
+        staticPack.releaseWgslText(key);
+      }
+    }
 
+    if (deviceMap === undefined) {
+      deviceMap = this._getDeviceMap(device, true);
+    }
     this._setCachedDeviceModule(deviceMap, key, shaderModule);
     this._stats.compiles += 1;
-    if (staticPack && this._shouldReleaseSourceAfterCompile(staticPack)) {
-      staticPack.releaseWgslText(key);
-    }
     this._statsVersion += 1;
     return shaderModule;
   }
@@ -2183,10 +2220,10 @@ export class WgslPackCache {
     }
 
     const key = this._resolveHashKey(hash);
-    const deviceMap = this._getDeviceMap(device, true);
-    const cached = deviceMap.get(key);
+    const existingDeviceMap = this._deviceModules.get(device);
+    const cached = existingDeviceMap !== undefined ? existingDeviceMap.get(key) : undefined;
     if (cached !== undefined) {
-      this._touchDeviceModule(deviceMap, key, cached);
+      this._touchDeviceModule(existingDeviceMap, key, cached);
       this._stats.hits += 1;
       if (this._dynamicEntries.size > 0 && this._dynamicEntries.has(key)) {
         this._stats.dynamicHits += 1;
@@ -2211,7 +2248,8 @@ export class WgslPackCache {
       return this.getOrCreateShaderModule(device, key, labelPrefix);
     }
 
-    const observedGen = this._generation;
+    const observedClearGen = this._clearGeneration;
+    const observedDeviceGen = this._deviceGenerations.get(device) || 0;
     const code = await record.pack.getWgslAsync(key);
     if (code === null) {
       this._stats.misses += 1;
@@ -2219,9 +2257,19 @@ export class WgslPackCache {
       throw new Error(`Shader ${formatHashHex(key)} not found in any loaded WGSL pack`);
     }
 
+    // Halt cleanly without compiling onto a lost/cleared GPUDevice.
+    if (
+      observedClearGen !== this._clearGeneration ||
+      observedDeviceGen !== (this._deviceGenerations.get(device) || 0)
+    ) {
+      const lostErr = createAbortError(null);
+      lostErr.code = 'WGPK_DEVICE_LOST';
+      throw lostErr;
+    }
+
     // Re-check device cache in case a concurrent caller compiled while we awaited.
-    const liveDeviceMap = this._deviceModules.get(device);
-    if (observedGen === this._generation && liveDeviceMap !== undefined) {
+    let liveDeviceMap = this._deviceModules.get(device);
+    if (liveDeviceMap !== undefined) {
       const cachedAfterFetch = liveDeviceMap.get(key);
       if (cachedAfterFetch !== undefined) {
         this._touchDeviceModule(liveDeviceMap, key, cachedAfterFetch);
@@ -2239,18 +2287,28 @@ export class WgslPackCache {
       ? `${prefix}:${latestRecord.entry.stage}:${latestRecord.entry.hashHex}`
       : `${latestRecord.entry.stage}:${latestRecord.entry.hashHex}`;
 
-    const shaderModule = device.createShaderModule({
-      label,
-      code: applyRtBvhPrelude(code),
-    });
+    let shaderModule;
+    try {
+      shaderModule = device.createShaderModule({
+        label,
+        code: applyRtBvhPrelude(code),
+      });
+    } finally {
+      if (latestRecord.pack && this._shouldReleaseSourceAfterCompile(latestRecord.pack)) {
+        latestRecord.pack.releaseWgslText(key);
+      }
+    }
 
-    if (observedGen === this._generation && this._deviceModules.get(device) === deviceMap) {
-      this._setCachedDeviceModule(deviceMap, key, shaderModule);
+    if (
+      observedClearGen === this._clearGeneration &&
+      observedDeviceGen === (this._deviceGenerations.get(device) || 0)
+    ) {
+      if (liveDeviceMap === undefined) {
+        liveDeviceMap = this._getDeviceMap(device, true);
+      }
+      this._setCachedDeviceModule(liveDeviceMap, key, shaderModule);
     }
     this._stats.compiles += 1;
-    if (latestRecord.pack && this._shouldReleaseSourceAfterCompile(latestRecord.pack)) {
-      latestRecord.pack.releaseWgslText(key);
-    }
     this._statsVersion += 1;
     return shaderModule;
   }
@@ -2292,18 +2350,27 @@ export class WgslPackCache {
         ? Boolean(options.awaitCompilationInfo)
         : true;
 
-    const rawList =
-      hashes === undefined || hashes === null
-        ? [...this._shaderEntries.keys(), ...this._dynamicEntries.keys()]
-        : Array.from(hashes, (h) => normalizeHash(h));
-
-    // Deduplicate while preserving submission order.
+    // Deduplicate while preserving submission order (zero intermediate rawList allocation).
     const uniqueHashes = [];
-    const seen = new Set();
-    for (const h of rawList) {
-      if (!seen.has(h)) {
-        seen.add(h);
+    if (hashes === undefined || hashes === null) {
+      for (const h of this._shaderEntries.keys()) {
         uniqueHashes.push(h);
+      }
+      if (this._dynamicEntries.size > 0) {
+        for (const h of this._dynamicEntries.keys()) {
+          if (!this._shaderEntries.has(h)) {
+            uniqueHashes.push(h);
+          }
+        }
+      }
+    } else {
+      const seen = new Set();
+      for (const rawHash of hashes) {
+        const h = this._resolveHashKey(rawHash);
+        if (!seen.has(h)) {
+          seen.add(h);
+          uniqueHashes.push(h);
+        }
       }
     }
 
@@ -2347,7 +2414,14 @@ export class WgslPackCache {
         } else {
           compiled += 1;
           if (awaitCompilationInfo && mod && typeof mod.getCompilationInfo === 'function') {
-            await mod.getCompilationInfo();
+            try {
+              await mod.getCompilationInfo();
+            } catch (infoErr) {
+              if (this._generation !== startGen || (signal && signal.aborted)) {
+                break;
+              }
+              throw infoErr;
+            }
           }
         }
       }
@@ -2374,7 +2448,10 @@ export class WgslPackCache {
       if (map.delete(key)) {
         removed += 1;
         if (map.size === 0) {
+          this._deviceMruKeys.delete(map);
           this._deviceModules.delete(device);
+        } else if (this._deviceMruKeys.get(map) === key) {
+          this._deviceMruKeys.delete(map);
         }
       }
     }
@@ -2428,6 +2505,9 @@ export class WgslPackCache {
     this._generation += 1;
     let evicted = 0;
     if (device !== null && device !== undefined) {
+      if (typeof device === 'object' || typeof device === 'function') {
+        this._deviceGenerations.set(device, (this._deviceGenerations.get(device) || 0) + 1);
+      }
       const map = this._deviceModules.get(device);
       if (map) {
         evicted = map.size;
@@ -2436,6 +2516,7 @@ export class WgslPackCache {
         this._deviceModules.delete(device);
       }
     } else {
+      this._clearGeneration += 1;
       for (const map of this._deviceModules.values()) {
         evicted += map.size;
         this._deviceMruKeys.delete(map);
@@ -2457,6 +2538,7 @@ export class WgslPackCache {
    */
   clear(options = {}) {
     this._generation += 1;
+    this._clearGeneration += 1;
     this._cachedPackStamps = null;
     this._cachedStats = null;
     this._cachedStatsVersion = -1;
