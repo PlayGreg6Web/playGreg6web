@@ -12,6 +12,8 @@
 (function (root) {
   const DEFAULT_SOFT_LIMIT_BYTES = 64 * 1024 * 1024; // 64 MiB
   const DEFAULT_HARD_LIMIT_BYTES = 96 * 1024 * 1024; // 96 MiB
+  const DEFAULT_HYSTERESIS_RATIO = 0.85;
+  const DEFAULT_MIN_RECOVERY_SAMPLES = 1;
 
   const PRESSURE_LEVEL = Object.freeze({
     NORMAL: 'normal',
@@ -24,6 +26,44 @@
       throw new RangeError(`${name} must be a non-negative integer, got ${value}`);
     }
     return value;
+  }
+
+  function assertPositiveInteger(value, name) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw new RangeError(`${name} must be a positive integer, got ${value}`);
+    }
+    return value;
+  }
+
+  function assertHysteresisRatio(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 1) {
+      throw new RangeError(`hysteresisRatio must be a finite number in (0, 1], got ${value}`);
+    }
+    return value;
+  }
+
+  function computeRecoveryWatermarks(softLimitBytes, hardLimitBytes, hysteresisRatio, opts) {
+    const defaultNormalRecovery = Math.floor(softLimitBytes * hysteresisRatio);
+    const rawNormalRecovery =
+      opts && opts.normalRecoveryBytes !== undefined
+        ? assertNonNegativeInteger(opts.normalRecoveryBytes, 'normalRecoveryBytes')
+        : defaultNormalRecovery;
+    const normalRecoveryBytes = Math.min(rawNormalRecovery, softLimitBytes);
+
+    const defaultModerateRecovery =
+      hardLimitBytes > softLimitBytes
+        ? Math.max(softLimitBytes, Math.floor(hardLimitBytes * hysteresisRatio))
+        : Math.floor(hardLimitBytes * hysteresisRatio);
+    const rawModerateRecovery =
+      opts && opts.moderateRecoveryBytes !== undefined
+        ? assertNonNegativeInteger(opts.moderateRecoveryBytes, 'moderateRecoveryBytes')
+        : defaultModerateRecovery;
+    const moderateRecoveryBytes = Math.max(
+      normalRecoveryBytes,
+      Math.min(rawModerateRecovery, hardLimitBytes)
+    );
+
+    return { normalRecoveryBytes, moderateRecoveryBytes };
   }
 
   function sanitizeNonNegativeNumber(value) {
@@ -47,6 +87,12 @@
       return level;
     }
     const normalized = level.trim().toLowerCase();
+    if (normalized === 'low') {
+      return PRESSURE_LEVEL.NORMAL;
+    }
+    if (normalized === 'elevated' || normalized === 'high') {
+      return PRESSURE_LEVEL.MODERATE;
+    }
     if (
       normalized !== PRESSURE_LEVEL.NORMAL &&
       normalized !== PRESSURE_LEVEL.MODERATE &&
@@ -114,14 +160,34 @@
         opts.criticalTargetBytes !== undefined
           ? assertNonNegativeInteger(opts.criticalTargetBytes, 'criticalTargetBytes')
           : 0;
+      const hysteresisRatio =
+        opts.hysteresisRatio !== undefined
+          ? assertHysteresisRatio(opts.hysteresisRatio)
+          : DEFAULT_HYSTERESIS_RATIO;
+      const minRecoverySamples =
+        opts.minRecoverySamples !== undefined
+          ? assertPositiveInteger(opts.minRecoverySamples, 'minRecoverySamples')
+          : DEFAULT_MIN_RECOVERY_SAMPLES;
+      const watermarks = computeRecoveryWatermarks(
+        softLimitBytes,
+        hardLimitBytes,
+        hysteresisRatio,
+        opts
+      );
 
       this._softLimitBytes = softLimitBytes;
       this._hardLimitBytes = hardLimitBytes;
       this._moderateTargetBytes = Math.min(moderateTargetBytes, softLimitBytes);
       this._criticalTargetBytes = Math.min(criticalTargetBytes, this._moderateTargetBytes);
+      this._hysteresisRatio = hysteresisRatio;
+      this._normalRecoveryBytes = watermarks.normalRecoveryBytes;
+      this._moderateRecoveryBytes = watermarks.moderateRecoveryBytes;
+      this._minRecoverySamples = minRecoverySamples;
+      this._recoveryStreak = 0;
 
       this._onTrim = typeof opts.onTrim === 'function' ? opts.onTrim : null;
       this._onWarning = typeof opts.onWarning === 'function' ? opts.onWarning : null;
+      this._onLevelChange = typeof opts.onLevelChange === 'function' ? opts.onLevelChange : null;
 
       // Pre-sorted pool array for zero-alloc hot-path iteration + Map for O(1) lookup.
       this._pools = [];
@@ -129,6 +195,7 @@
       this._nextOrder = 0;
 
       this._level = PRESSURE_LEVEL.NORMAL;
+      this._levelTransitions = 0;
       this._trimPasses = 0;
       this._bytesReclaimed = 0;
       this._pressureEvents = 0;
@@ -154,6 +221,22 @@
       return this._criticalTargetBytes;
     }
 
+    get hysteresisRatio() {
+      return this._hysteresisRatio;
+    }
+
+    get normalRecoveryBytes() {
+      return this._normalRecoveryBytes;
+    }
+
+    get moderateRecoveryBytes() {
+      return this._moderateRecoveryBytes;
+    }
+
+    get minRecoverySamples() {
+      return this._minRecoverySamples;
+    }
+
     get level() {
       return this._level;
     }
@@ -174,6 +257,10 @@
      *   hardLimitBytes?: number,
      *   moderateTargetBytes?: number,
      *   criticalTargetBytes?: number,
+     *   hysteresisRatio?: number,
+     *   normalRecoveryBytes?: number,
+     *   moderateRecoveryBytes?: number,
+     *   minRecoverySamples?: number,
      * }} limits
      */
     setLimits(limits) {
@@ -201,11 +288,30 @@
         limits.criticalTargetBytes !== undefined
           ? assertNonNegativeInteger(limits.criticalTargetBytes, 'criticalTargetBytes')
           : Math.min(this._criticalTargetBytes, nextModerate);
+      const nextHysteresisRatio =
+        limits.hysteresisRatio !== undefined
+          ? assertHysteresisRatio(limits.hysteresisRatio)
+          : this._hysteresisRatio;
+      const nextMinRecoverySamples =
+        limits.minRecoverySamples !== undefined
+          ? assertPositiveInteger(limits.minRecoverySamples, 'minRecoverySamples')
+          : this._minRecoverySamples;
+      const watermarks = computeRecoveryWatermarks(
+        nextSoft,
+        nextHard,
+        nextHysteresisRatio,
+        limits
+      );
 
       this._softLimitBytes = nextSoft;
       this._hardLimitBytes = nextHard;
       this._moderateTargetBytes = Math.min(nextModerate, nextSoft);
       this._criticalTargetBytes = Math.min(nextCritical, this._moderateTargetBytes);
+      this._hysteresisRatio = nextHysteresisRatio;
+      this._normalRecoveryBytes = watermarks.normalRecoveryBytes;
+      this._moderateRecoveryBytes = watermarks.moderateRecoveryBytes;
+      this._minRecoverySamples = nextMinRecoverySamples;
+      this._recoveryStreak = 0;
     }
 
     /**
@@ -339,6 +445,77 @@
       return total;
     }
 
+    _transitionLevel(nextLevel, totalBytes) {
+      const prevLevel = this._level;
+      if (nextLevel === prevLevel) {
+        return;
+      }
+      this._level = nextLevel;
+      this._levelTransitions += 1;
+      if (this._onLevelChange !== null) {
+        try {
+          this._onLevelChange(nextLevel, prevLevel, totalBytes);
+        } catch (_) {
+          // Diagnostic hooks must never disrupt memory-pressure handling.
+        }
+      }
+    }
+
+    /**
+     * Evaluate the next pressure tier with upward immediacy and downward hysteresis.
+     * Upward transitions (`normal -> moderate -> critical`) take effect immediately on spikes;
+     * downward transitions require `totalBytes` to fall to or below the recovery watermark for
+     * `minRecoverySamples` consecutive evaluations, preventing border oscillation thrashing.
+     */
+    _evaluateLevelWithHysteresis(totalBytes) {
+      if (totalBytes > this._hardLimitBytes) {
+        this._recoveryStreak = 0;
+        this._transitionLevel(PRESSURE_LEVEL.CRITICAL, totalBytes);
+        return this._level;
+      }
+
+      if (this._level === PRESSURE_LEVEL.CRITICAL) {
+        if (totalBytes > this._moderateRecoveryBytes) {
+          this._recoveryStreak = 0;
+          return this._level;
+        }
+        this._recoveryStreak += 1;
+        if (this._recoveryStreak < this._minRecoverySamples) {
+          return this._level;
+        }
+        this._recoveryStreak = 0;
+        const nextAfterCritical =
+          totalBytes <= this._normalRecoveryBytes
+            ? PRESSURE_LEVEL.NORMAL
+            : PRESSURE_LEVEL.MODERATE;
+        this._transitionLevel(nextAfterCritical, totalBytes);
+        return this._level;
+      }
+
+      if (totalBytes > this._softLimitBytes) {
+        this._recoveryStreak = 0;
+        this._transitionLevel(PRESSURE_LEVEL.MODERATE, totalBytes);
+        return this._level;
+      }
+
+      if (this._level === PRESSURE_LEVEL.MODERATE) {
+        if (totalBytes > this._normalRecoveryBytes) {
+          this._recoveryStreak = 0;
+          return this._level;
+        }
+        this._recoveryStreak += 1;
+        if (this._recoveryStreak < this._minRecoverySamples) {
+          return this._level;
+        }
+        this._recoveryStreak = 0;
+        this._transitionLevel(PRESSURE_LEVEL.NORMAL, totalBytes);
+        return this._level;
+      }
+
+      this._recoveryStreak = 0;
+      return this._level;
+    }
+
     /**
      * Zero-allocation steady-state hook invoked after a tracked pool grows by `deltaBytes`.
      * Immediately returns `0` when total tracked bytes remain within `softLimitBytes`.
@@ -358,7 +535,7 @@
       const total = this.getTotalBytes();
       if (total <= this._softLimitBytes) {
         if (this._level !== PRESSURE_LEVEL.NORMAL) {
-          this._level = PRESSURE_LEVEL.NORMAL;
+          this._evaluateLevelWithHysteresis(total);
         }
         return 0;
       }
@@ -367,7 +544,8 @@
       if (hitHardLimit) {
         this._hardLimitEvents += 1;
         this._pressureEvents += 1;
-        this._level = PRESSURE_LEVEL.CRITICAL;
+        this._recoveryStreak = 0;
+        this._transitionLevel(PRESSURE_LEVEL.CRITICAL, total);
         const hardTarget =
           this._softLimitBytes < this._hardLimitBytes
             ? this._softLimitBytes
@@ -375,7 +553,8 @@
         return this._trimPoolsToTargetRaw(total, hardTarget, PRESSURE_LEVEL.CRITICAL);
       }
 
-      this._level = PRESSURE_LEVEL.MODERATE;
+      this._recoveryStreak = 0;
+      this._transitionLevel(PRESSURE_LEVEL.MODERATE, total);
       return this._trimPoolsToTargetRaw(total, this._softLimitBytes, PRESSURE_LEVEL.MODERATE);
     }
 
@@ -452,13 +631,7 @@
       this._lastTrimPoolsTrimmed = poolsTrimmed;
       this._lastTrimFinalTotal = finalTotal;
 
-      if (finalTotal <= this._softLimitBytes) {
-        this._level = PRESSURE_LEVEL.NORMAL;
-      } else if (finalTotal > this._hardLimitBytes) {
-        this._level = PRESSURE_LEVEL.CRITICAL;
-      } else {
-        this._level = PRESSURE_LEVEL.MODERATE;
-      }
+      this._evaluateLevelWithHysteresis(finalTotal);
 
       if (this._onTrim !== null && reclaimedTotal > 0) {
         try {
@@ -538,9 +711,7 @@
       }
 
       if (bytesBefore <= targetBytes) {
-        if (bytesBefore <= this._softLimitBytes) {
-          this._level = PRESSURE_LEVEL.NORMAL;
-        }
+        this._evaluateLevelWithHysteresis(bytesBefore);
         return {
           trimmed: false,
           level: this._level,
@@ -550,6 +721,11 @@
           targetBytes,
           poolsTrimmed: 0,
         };
+      }
+
+      if (effectiveLevel !== this._level && effectiveLevel !== PRESSURE_LEVEL.NORMAL) {
+        this._recoveryStreak = 0;
+        this._transitionLevel(effectiveLevel, bytesBefore);
       }
 
       const bytesReclaimed = this._trimPoolsToTargetRaw(bytesBefore, targetBytes, effectiveLevel);
@@ -616,7 +792,11 @@
 
       const bytesBefore = this.getTotalBytes();
       if (bytesBefore <= targetBytes) {
-        this._level = normalized === PRESSURE_LEVEL.NORMAL ? PRESSURE_LEVEL.NORMAL : normalized;
+        this._recoveryStreak = 0;
+        this._transitionLevel(
+          normalized === PRESSURE_LEVEL.NORMAL ? PRESSURE_LEVEL.NORMAL : normalized,
+          bytesBefore
+        );
         return {
           trimmed: false,
           level: this._level,
@@ -629,12 +809,18 @@
         };
       }
 
+      if (normalized !== PRESSURE_LEVEL.NORMAL) {
+        this._recoveryStreak = 0;
+        this._transitionLevel(normalized, bytesBefore);
+      }
+
       const bytesReclaimed = this._trimPoolsToTargetRaw(bytesBefore, targetBytes, normalized);
       const bytesAfter = this._lastTrimFinalTotal;
       const poolsTrimmed = this._lastTrimPoolsTrimmed;
 
       if (normalized === PRESSURE_LEVEL.NORMAL && bytesAfter <= this._softLimitBytes) {
-        this._level = PRESSURE_LEVEL.NORMAL;
+        this._recoveryStreak = 0;
+        this._transitionLevel(PRESSURE_LEVEL.NORMAL, bytesAfter);
       }
 
       return {
@@ -674,7 +860,13 @@
         hardLimitBytes: this._hardLimitBytes,
         moderateTargetBytes: this._moderateTargetBytes,
         criticalTargetBytes: this._criticalTargetBytes,
+        hysteresisRatio: this._hysteresisRatio,
+        normalRecoveryBytes: this._normalRecoveryBytes,
+        moderateRecoveryBytes: this._moderateRecoveryBytes,
+        minRecoverySamples: this._minRecoverySamples,
+        recoveryStreak: this._recoveryStreak,
         level: this._level,
+        levelTransitions: this._levelTransitions,
         trimPasses: this._trimPasses,
         bytesReclaimed: this._bytesReclaimed,
         pressureEvents: this._pressureEvents,
@@ -694,9 +886,11 @@
      */
     reset(options) {
       this._level = PRESSURE_LEVEL.NORMAL;
+      this._recoveryStreak = 0;
       this._lastTrimPoolsTrimmed = 0;
       this._lastTrimFinalTotal = 0;
       if (options && typeof options === 'object' && options.resetCounters === true) {
+        this._levelTransitions = 0;
         this._trimPasses = 0;
         this._bytesReclaimed = 0;
         this._pressureEvents = 0;
@@ -709,12 +903,20 @@
     }
 
     /**
+     * Alias for `reset()` during WebGPU device-loss recovery.
+     */
+    onDeviceLost(options) {
+      this.reset(options);
+    }
+
+    /**
      * Unregister all pools and reset transient pressure state.
      */
     clear() {
       this._pools.length = 0;
       this._poolByName.clear();
       this._level = PRESSURE_LEVEL.NORMAL;
+      this._recoveryStreak = 0;
       this._lastTrimPoolsTrimmed = 0;
       this._lastTrimFinalTotal = 0;
     }
@@ -730,6 +932,7 @@
       this.clear();
       this._onTrim = null;
       this._onWarning = null;
+      this._onLevelChange = null;
     }
   }
 
@@ -740,6 +943,8 @@
   const exportedApi = Object.freeze({
     DEFAULT_SOFT_LIMIT_BYTES,
     DEFAULT_HARD_LIMIT_BYTES,
+    DEFAULT_HYSTERESIS_RATIO,
+    DEFAULT_MIN_RECOVERY_SAMPLES,
     PRESSURE_LEVEL,
     MemoryPressureController,
     createMemoryPressureController,

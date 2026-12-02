@@ -98,6 +98,9 @@
       return level;
     }
     const normalized = level.trim().toLowerCase();
+    if (normalized === 'elevated') {
+      return 'moderate';
+    }
     if (!Object.prototype.hasOwnProperty.call(PRESSURE_BUDGET_RATIOS, normalized)) {
       throw new RangeError(
         `WgpuStagingPool pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${level}`
@@ -639,6 +642,18 @@
     if (!pool || pool._destroyed) {
       return 0;
     }
+    if (typeof pool.trimToBytes === 'function') {
+      try {
+        const res = pool.trimToBytes(targetBytes, { level });
+        return toNonNegativeInt(
+          res && (res.reclaimedBytes !== undefined ? res.reclaimedBytes : res.bytesReclaimed),
+          0
+        );
+      } catch (_) {
+        // Staging trim errors must never disrupt pressure handling.
+        return 0;
+      }
+    }
     let reclaimedBytes = 0;
     if (typeof pool.trimForSceneTransition === 'function') {
       try {
@@ -774,13 +789,27 @@
 
       // Worker-shared upload / clear / detile scratch resources.
       this._directWriteScratch = null;
+      this._directWriteScratchSubLen = -1;
+      this._directWriteScratchSubView = null;
       this._clearZeroBuffer = null;
       this._clearZeroBufferBytes = 0;
       this._clearZeroScratch = null;
       this._gpuDetileSrcBuffer = null;
       this._gpuDetileSrcBufferBytes = 0;
 
-      // Pre-allocated zero-alloc descriptor scratches for writeTexture.
+      // Pre-allocated zero-alloc descriptor scratches for writeBuffer/writeTexture.
+      this._stageOutScratch = {
+        buffer: null,
+        offset: 0,
+        size: 0,
+        srcByteLength: 0,
+        bytesPerRow: 0,
+        unalignedBytesPerRow: 0,
+        rowsPerImage: 0,
+        width: 0,
+        height: 0,
+        depthOrArrayLayers: 1,
+      };
       this._wtOriginScratch = { x: 0, y: 0, z: 0 };
       this._wtDstScratch = { texture: null, mipLevel: 0, origin: this._wtOriginScratch };
       this._wtSizeScratch = { width: 0, height: 0, depthOrArrayLayers: 1 };
@@ -865,9 +894,32 @@
         this._directWriteScratch &&
         this._directWriteScratch.byteLength > this._maxDirectWriteChunkBytes
       ) {
-        this._directWriteScratch = null;
+        this._clearDirectWriteScratch();
       }
       return this._maxDirectWriteChunkBytes;
+    }
+
+    _clearDirectWriteScratch() {
+      this._directWriteScratch = null;
+      this._directWriteScratchSubLen = -1;
+      this._directWriteScratchSubView = null;
+    }
+
+    _getDirectWriteScratchView(requiredBytes) {
+      const scratch = this.acquireDirectWriteScratch(requiredBytes);
+      if (!scratch) {
+        return new Uint8Array(requiredBytes);
+      }
+      if (scratch.byteLength === requiredBytes) {
+        return scratch;
+      }
+      if (this._directWriteScratchSubLen === requiredBytes && this._directWriteScratchSubView !== null) {
+        return this._directWriteScratchSubView;
+      }
+      const view = scratch.subarray(0, requiredBytes);
+      this._directWriteScratchSubLen = requiredBytes;
+      this._directWriteScratchSubView = view;
+      return view;
     }
 
     /**
@@ -910,7 +962,7 @@
         this._directWriteScratch &&
         this._directWriteScratch.byteLength > this._maxDirectWriteChunkBytes
       ) {
-        this._directWriteScratch = null;
+        this._clearDirectWriteScratch();
       }
       if (this._idleBytes > this._effectiveMaxPoolBytes) {
         this.trimIdleSlabs(this._effectiveMaxPoolBytes, { level: this._pressureLevel });
@@ -989,6 +1041,19 @@
         this._activeBytes += slab.size;
         this._hitCount += 1;
         return slab;
+      }
+
+      const maxDeviceBufferSize =
+        this.device.limits &&
+        typeof this.device.limits.maxBufferSize === 'number' &&
+        Number.isFinite(this.device.limits.maxBufferSize) &&
+        this.device.limits.maxBufferSize > 0
+          ? Math.floor(this.device.limits.maxBufferSize)
+          : 0;
+      if (maxDeviceBufferSize > 0 && alignedSize > maxDeviceBufferSize) {
+        throw new RangeError(
+          `WgpuStagingPool allocation (${alignedSize} bytes) exceeds device.limits.maxBufferSize (${maxDeviceBufferSize} bytes)`
+        );
       }
 
       // Evict oldest idle slabs if adding this slab would exceed effective pool budget.
@@ -1135,11 +1200,14 @@
       if (backing && !backing._destroyed) {
         bytesReclaimed += trimIdleStagingPool(backing, target, level);
       }
+      const backingRemaining =
+        backing && !backing._destroyed ? getTrimmableStagingBytes(backing, 0) : 0;
+      const ownTarget = target > backingRemaining ? target - backingRemaining : 0;
 
-      // Evict idle slabs exceeding targetMaxBytes (largest first, FIFO tie-break).
+      // Evict idle slabs exceeding ownTarget (largest first, FIFO tie-break).
       const idleSlabs = this._idleSlabs;
       if (idleSlabs.length > 0) {
-        if (target === 0 || level === 'critical') {
+        if (ownTarget === 0 || level === 'critical') {
           for (let i = 0; i < idleSlabs.length; i += 1) {
             const evicted = idleSlabs[i];
             bytesReclaimed += evicted.size;
@@ -1150,7 +1218,7 @@
           idleSlabs.length = 0;
           this._idleBytes = 0;
         } else {
-          while (idleSlabs.length > 0 && this._idleBytes > target) {
+          while (idleSlabs.length > 0 && this._idleBytes > ownTarget) {
             let evictIdx = 0;
             if (idleSlabs.length > 1) {
               let maxSize = idleSlabs[0].size;
@@ -1180,10 +1248,10 @@
             }
             activeMarkedForDestroy += 1;
           }
-        } else if (this._activeBytes + this._idleBytes > target) {
+        } else if (this._activeBytes + this._idleBytes > ownTarget) {
           let retainedBytes = this._idleBytes;
           for (const slab of this._activeSlabs) {
-            if (retainedBytes + slab.size > target) {
+            if (retainedBytes + slab.size > ownTarget) {
               slab.destroyOnRelease = true;
               activeMarkedForDestroy += 1;
             } else {
@@ -1202,11 +1270,11 @@
         (this._clearZeroScratch ? this._clearZeroScratch.byteLength : 0);
       if (
         scratchBytes > 0 &&
-        (target === 0 || level === 'critical' || this._idleBytes + scratchBytes > target)
+        (ownTarget === 0 || level === 'critical' || this._idleBytes + scratchBytes > ownTarget)
       ) {
         if (this._directWriteScratch) {
           bytesReclaimed += this._directWriteScratch.byteLength;
-          this._directWriteScratch = null;
+          this._clearDirectWriteScratch();
         }
         if (this._clearZeroScratch) {
           bytesReclaimed += this._clearZeroScratch.byteLength;
@@ -1276,6 +1344,16 @@
           : Math.floor(this._maxPoolBytes * ratio);
       this._effectiveMaxPoolBytes = targetMaxBytes;
 
+      const backing =
+        opts && opts.backingPool !== undefined ? opts.backingPool : this.backingPool;
+      if (backing && !backing._destroyed && typeof backing.setPressureLevel === 'function') {
+        try {
+          backing.setPressureLevel(normalized, { targetMaxBytes });
+        } catch (_) {
+          // Ignore backing pool pressure propagation failures.
+        }
+      }
+
       if (normalized === 'normal' || normalized === 'low') {
         this._maxDirectWriteChunkBytes = this._baseMaxDirectWriteChunkBytes;
         this._maxDirectWriteTextureChunkBytes = this._baseMaxDirectWriteTextureChunkBytes;
@@ -1332,13 +1410,13 @@
         this._directWriteScratch.byteLength > this._maxDirectWriteChunkBytes
       ) {
         scratchShrunkBytes = this._directWriteScratch.byteLength;
-        this._directWriteScratch = null;
+        this._clearDirectWriteScratch();
       }
 
       const trimRes = this.trimIdleSlabs(targetMaxBytes, {
         level: normalized,
         backingPool: opts ? opts.backingPool : undefined,
-        reclaimAuxBuffers: normalized === 'critical' && !(opts && opts.hasPendingGpuDetile === true),
+        reclaimAuxBuffers: normalized === 'critical',
         hasPendingGpuDetile: Boolean(opts && opts.hasPendingGpuDetile === true),
       });
 
@@ -1380,6 +1458,9 @@
     }
 
     acquireDirectWriteScratch(requiredBytes) {
+      if (this._destroyed) {
+        return null;
+      }
       const maxChunk = this._maxDirectWriteChunkBytes;
       if (requiredBytes <= 0 || requiredBytes > maxChunk) {
         return null;
@@ -1391,6 +1472,8 @@
         ? Math.min(maxChunk, Math.max(requiredBytes, this._directWriteScratch.byteLength * 2))
         : requiredBytes;
       this._directWriteScratch = new Uint8Array(allocBytes);
+      this._directWriteScratchSubLen = -1;
+      this._directWriteScratchSubView = null;
       return this._directWriteScratch;
     }
 
@@ -1399,7 +1482,7 @@
         return 0;
       }
       const released = this._directWriteScratch.byteLength;
-      this._directWriteScratch = null;
+      this._clearDirectWriteScratch();
       return released;
     }
 
@@ -1410,6 +1493,9 @@
       onRetire = null,
       onRetireCtx = null
     ) {
+      if (this._destroyed) {
+        return null;
+      }
       const dev = device || this.device;
       if (!dev || typeof dev.createBuffer !== 'function') {
         return null;
@@ -1454,6 +1540,9 @@
     }
 
     acquireClearZeroScratch(requiredBytes, minChunkBytes = CLEAR_TEXTURE_ROW_ALIGN) {
+      if (this._destroyed) {
+        return null;
+      }
       const maxCap = Math.max(CLEAR_TEXTURE_ZERO_SCRATCH_MAX_BYTES, minChunkBytes);
       const targetBytes = Math.min(
         maxCap,
@@ -1473,6 +1562,9 @@
     }
 
     acquireGpuDetileSrcBuffer(device, requiredBytes, onRetire = null) {
+      if (this._destroyed) {
+        return null;
+      }
       const dev = device || this.device;
       if (!dev || typeof dev.createBuffer !== 'function' || requiredBytes <= 0) {
         return null;
@@ -1729,10 +1821,12 @@
           const encoder = host._ensurePendingEncoder();
           if (encoder && typeof encoder.copyBufferToBuffer === 'function') {
             try {
-              host.stagingPool.stageBufferUpload(encoder, buffer, dstOffset, data);
+              host.stagingPool.stageBufferUpload(encoder, buffer, dstOffset, data, this._stageOutScratch);
+              this._stageOutScratch.buffer = null;
               host._hasPendingUploadCommands = true;
               return;
             } catch (err) {
+              this._stageOutScratch.buffer = null;
               // If stagingPool budget is exhausted mid-frame (e.g. massive loading burst),
               // flush pending uploads and fall back cleanly to bounded chunked queue.writeBuffer.
               if (err instanceof RangeError) {
@@ -1771,12 +1865,7 @@
           if (!isShared && rem === 0) {
             queue.writeBuffer(buffer, dstOffset + off, srcSlice);
           } else {
-            const scratch = this.acquireDirectWriteScratch(alignedLen);
-            const dst = scratch
-              ? scratch.byteLength === alignedLen
-                ? scratch
-                : scratch.subarray(0, alignedLen)
-              : new Uint8Array(alignedLen);
+            const dst = this._getDirectWriteScratchView(alignedLen);
             dst.set(srcSlice, 0);
             if (rem !== 0) {
               dst.fill(0, rawLen, alignedLen);
@@ -1823,12 +1912,7 @@
         }
       }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
-      const scratch = this.acquireDirectWriteScratch(alignedLen);
-      const dst = scratch
-        ? scratch.byteLength === alignedLen
-          ? scratch
-          : scratch.subarray(0, alignedLen)
-        : new Uint8Array(alignedLen);
+      const dst = this._getDirectWriteScratchView(alignedLen);
       dst.set(data, 0);
       if (rem !== 0) {
         dst.fill(0, dataLen, alignedLen);
@@ -1902,11 +1986,13 @@
             stageLayout.bytesPerRow = bytesPerRow > 0 ? bytesPerRow : undefined;
             stageLayout.rowsPerImage = rowsPerImage > 0 ? rowsPerImage : undefined;
             try {
-              host.stagingPool.stageTextureUpload(encoder, texture, data, stageLayout);
+              host.stagingPool.stageTextureUpload(encoder, texture, data, stageLayout, this._stageOutScratch);
+              this._stageOutScratch.buffer = null;
               host._hasPendingUploadCommands = true;
               this.recordPendingEncoderTextureWrite(encoder, texture);
               return;
             } catch (err) {
+              this._stageOutScratch.buffer = null;
               if (err instanceof RangeError) {
                 host._flushPendingUploads(true);
               } else {
@@ -2058,8 +2144,7 @@
               const raw = data.subarray(byteStart, byteStart + byteLength);
               let upload = raw;
               if (isShared) {
-                const scratch = this.acquireDirectWriteScratch(byteLength);
-                upload = scratch ? scratch.subarray(0, byteLength) : new Uint8Array(byteLength);
+                upload = this._getDirectWriteScratchView(byteLength);
                 upload.set(raw);
               }
               origin.z = originZ + z;
@@ -2085,8 +2170,7 @@
                 const rawSlice = data.subarray(byteStart, byteStart + byteLength);
                 let upload = rawSlice;
                 if (isShared) {
-                  const scratch = this.acquireDirectWriteScratch(byteLength);
-                  upload = scratch ? scratch.subarray(0, byteLength) : new Uint8Array(byteLength);
+                  upload = this._getDirectWriteScratchView(byteLength);
                   upload.set(rawSlice);
                 }
                 origin.y = originY + y * blockH;
@@ -2102,12 +2186,7 @@
         if (!chunked) {
           let uploadData = data;
           if (isShared && dataLen > 0) {
-            const scratch = this.acquireDirectWriteScratch(dataLen);
-            const copy = scratch
-              ? scratch.byteLength === dataLen
-                ? scratch
-                : scratch.subarray(0, dataLen)
-              : new Uint8Array(dataLen);
+            const copy = this._getDirectWriteScratchView(dataLen);
             copy.set(data, 0);
             uploadData = copy;
           }
@@ -2518,6 +2597,22 @@
       return null;
     }
 
+    _flushIfTextureHasPendingUpload(host, texture) {
+      if (!host._pendingEncoder || !host._hasPendingUploadCommands) {
+        return;
+      }
+      const hasPendingThisTex =
+        this.hasPendingEncoderUploadOrDetile(host._pendingEncoder, texture) ||
+        Boolean(
+          host._resourceOps &&
+            typeof host._resourceOps.hasPendingEncoderUploadOrDetile === 'function' &&
+            host._resourceOps.hasPendingEncoderUploadOrDetile(host, host._pendingEncoder, texture)
+        );
+      if (hasPendingThisTex && typeof host._flushPendingUploads === 'function') {
+        host._flushPendingUploads(false);
+      }
+    }
+
     /**
      * Execute ClearTexture (opcode 63): zero every mip level and layer/slice of `textureId`
      * via render-pass clear, zero-buffer `copyBufferToTexture`, or zero-scratch `writeTexture`.
@@ -2612,24 +2707,6 @@
         info,
       };
 
-      // Selective flush: only flush _pendingEncoder if THIS texture has a pending staged upload
-      // or GPU detile on _pendingEncoder (never flush for unrelated textures).
-      const flushIfThisTextureHasPendingUpload = () => {
-        if (!host._pendingEncoder || !host._hasPendingUploadCommands) {
-          return;
-        }
-        const hasPendingThisTex =
-          this.hasPendingEncoderUploadOrDetile(host._pendingEncoder, texture) ||
-          Boolean(
-            host._resourceOps &&
-              typeof host._resourceOps.hasPendingEncoderUploadOrDetile === 'function' &&
-              host._resourceOps.hasPendingEncoderUploadOrDetile(host, host._pendingEncoder, texture)
-          );
-        if (hasPendingThisTex && typeof host._flushPendingUploads === 'function') {
-          host._flushPendingUploads(false);
-        }
-      };
-
       // Non-render-pass COPY_DST path with TextureClearTracker & no open pass commands:
       // skip clean textures immediately, or record as deferred pending clear so full-subresource
       // WriteTexture packets elide it and remaining clears batch onto _pendingEncoder.
@@ -2703,7 +2780,7 @@
         }
       }
 
-      flushIfThisTextureHasPendingUpload();
+      this._flushIfTextureHasPendingUpload(host, texture);
 
       // If pass commands are already queued in this frame, enqueue the clear into `_passCommands`
       // in exact stream order (ending any active render/compute pass before clearing).
@@ -3098,7 +3175,8 @@
         this._gpuDetileSrcBuffer = null;
         this._gpuDetileSrcBufferBytes = 0;
       }
-      this._directWriteScratch = null;
+      this._clearDirectWriteScratch();
+      this._stageOutScratch.buffer = null;
       this._wtDstScratch.texture = null;
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
@@ -3111,6 +3189,15 @@
      */
     reset(safeDestroy = defaultSafeDestroy) {
       this.resetForDeviceLoss(safeDestroy);
+    }
+
+    /**
+     * Handle WebGPU device loss: safely destroy all device-bound buffers, release CPU scratch,
+     * and drop the lost device reference so stale buffers can never be reused until `setDevice()`.
+     */
+    onDeviceLost(safeDestroy = defaultSafeDestroy) {
+      this.resetForDeviceLoss(safeDestroy);
+      this.device = null;
     }
 
     /**
