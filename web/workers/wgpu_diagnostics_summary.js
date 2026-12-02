@@ -270,12 +270,26 @@
     return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
   }
 
+  function toOptionalNonNegInt(value) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return Math.floor(value);
+    }
+    return null;
+  }
+
   function buildShaderModuleLruSummary(processor) {
     if (!processor || typeof processor !== 'object') return null;
     const lru = processor._shaderModuleLru || processor.shaderModuleLru || null;
     if (!lru || typeof lru !== 'object') return null;
     let raw = null;
-    if (typeof lru.getStats === 'function') {
+    if (typeof lru.getTelemetry === 'function') {
+      try {
+        raw = lru.getTelemetry();
+      } catch (_) {
+        raw = null;
+      }
+    }
+    if ((!raw || typeof raw !== 'object') && typeof lru.getStats === 'function') {
       try {
         raw = lru.getStats();
       } catch (_) {
@@ -285,41 +299,103 @@
     if (!raw || typeof raw !== 'object') {
       raw = lru;
     }
-    const rawMax = raw.maxLive !== undefined ? raw.maxLive : raw.maxEntries;
-    const maxEntries =
-      typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax >= 0
-        ? Math.floor(rawMax)
-        : null;
-    let liveWgslBytes = 0;
-    if (lru._entries instanceof Map && processor.shaderModules instanceof Map) {
+    const rawMax =
+      raw.maxLive !== undefined
+        ? raw.maxLive
+        : raw.capacity !== undefined
+          ? raw.capacity
+          : raw.maxEntries !== undefined
+            ? raw.maxEntries
+            : lru.maxLive;
+    const maxEntries = toOptionalNonNegInt(rawMax);
+    const live = toNonNegInt(
+      raw.liveCount !== undefined
+        ? raw.liveCount
+        : raw.live !== undefined
+          ? raw.live
+          : raw.residentCount,
+      0
+    );
+    const peakLive = toNonNegInt(
+      raw.peakLiveCount !== undefined
+        ? raw.peakLiveCount
+        : raw.peakLive !== undefined
+          ? raw.peakLive
+          : raw.peak,
+      0
+    );
+    const pinned = toNonNegInt(raw.pinnedCount !== undefined ? raw.pinnedCount : raw.pinned, 0);
+    const evictions = toNonNegInt(raw.evictions !== undefined ? raw.evictions : raw.evicted, 0);
+    const rematerializations = toNonNegInt(raw.rematerializations, 0);
+    const rawTrackedWgslBytes =
+      raw.wgslBytes !== undefined
+        ? raw.wgslBytes
+        : raw.residentWgslBytes !== undefined
+          ? raw.residentWgslBytes
+          : raw.residentBytes !== undefined
+            ? raw.residentBytes
+            : raw.liveWgslBytes;
+    let liveWgslBytes = toNonNegInt(rawTrackedWgslBytes, 0);
+    if (
+      liveWgslBytes === 0 &&
+      live > 0 &&
+      lru._entries instanceof Map &&
+      processor.shaderModules instanceof Map
+    ) {
       for (const id of lru._entries.keys()) {
         const entry = processor.shaderModules.get(id);
         if (!entry) continue;
-        if (typeof entry._compiledWgslBytes === 'number' && Number.isFinite(entry._compiledWgslBytes) && entry._compiledWgslBytes > 0) {
+        if (
+          typeof entry._compiledWgslBytes === 'number' &&
+          Number.isFinite(entry._compiledWgslBytes) &&
+          entry._compiledWgslBytes > 0
+        ) {
           liveWgslBytes += Math.floor(entry._compiledWgslBytes);
+        } else if (
+          typeof entry.wgslBytes === 'number' &&
+          Number.isFinite(entry.wgslBytes) &&
+          entry.wgslBytes > 0
+        ) {
+          liveWgslBytes += Math.floor(entry.wgslBytes);
         } else if (typeof entry.code === 'string' && entry.code.length > 0) {
           liveWgslBytes += entry.code.length;
         } else if (typeof entry.codeLen === 'number' && Number.isFinite(entry.codeLen) && entry.codeLen > 0) {
           liveWgslBytes += Math.floor(entry.codeLen);
         }
       }
-    } else if (typeof raw.liveWgslBytes === 'number' && Number.isFinite(raw.liveWgslBytes)) {
-      liveWgslBytes = toNonNegInt(raw.liveWgslBytes, 0);
     }
+    const rawMaxWgslBytes =
+      raw.maxWgslBytes !== undefined
+        ? raw.maxWgslBytes
+        : raw.maxBytes !== undefined
+          ? raw.maxBytes
+          : lru.maxWgslBytes !== undefined
+            ? lru.maxWgslBytes
+            : lru.maxBytes;
+    const maxWgslBytes = toOptionalNonNegInt(rawMaxWgslBytes);
     const rawHits =
       processor._shaderModuleLruHits !== undefined ? processor._shaderModuleLruHits : raw.hits;
     const rawMisses =
       processor._shaderModuleLruMisses !== undefined ? processor._shaderModuleLruMisses : raw.misses;
     return {
-      live: toNonNegInt(raw.liveCount !== undefined ? raw.liveCount : raw.live, 0),
-      evicted: toNonNegInt(raw.evictions !== undefined ? raw.evictions : raw.evicted, 0),
+      live,
+      capacity: maxEntries,
+      peak: peakLive,
+      pinned,
+      evictions,
+      rematerializations,
+      wgslBytes: liveWgslBytes,
+      maxWgslBytes,
+      evicted: evictions,
       maxEntries,
+      maxLive: maxEntries,
+      liveCount: live,
+      peakLive,
+      peakLiveCount: peakLive,
+      pinnedCount: pinned,
       hits: toNonNegInt(rawHits, 0),
       misses: toNonNegInt(rawMisses, 0),
       liveWgslBytes,
-      peakLive: toNonNegInt(raw.peakLiveCount !== undefined ? raw.peakLiveCount : raw.peakLive, 0),
-      pinned: toNonNegInt(raw.pinnedCount !== undefined ? raw.pinnedCount : raw.pinned, 0),
-      rematerializations: toNonNegInt(raw.rematerializations, 0),
     };
   }
 

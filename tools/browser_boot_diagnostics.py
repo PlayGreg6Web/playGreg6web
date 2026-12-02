@@ -56,6 +56,8 @@ _SECTION_KEYS: frozenset[str] = frozenset(
         "blocked_waits",
         "blocked_sync",
         "live_threads",
+        "worker_error",
+        "workerError",
         *_GPU_SECTION_KEYS,
     }
 )
@@ -67,6 +69,32 @@ _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes)/[^\s\"'<>|,;()\[\]]*"
 )
 _CTRL_AND_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
+
+_OOM_ERROR_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:Uncaught\s+)?RangeError:\s*Array buffer allocation failed[^\r\n]*", re.IGNORECASE),
+    re.compile(r"Array buffer allocation failed[^\r\n]*", re.IGNORECASE),
+    re.compile(
+        r"(?:Uncaught\s+)?RangeError:\s*WebAssembly\.Memory\b[^\r\n]*(?:could not allocate|out of memory|allocation failed)[^\r\n]*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:WebAssembly(?:\.Memory)?|Wasm64|SharedArrayBuffer|ArrayBuffer|JS heap)\b[^\r\n]*(?:out of memory|allocation failed|could not allocate)[^\r\n]*",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:Uncaught\s+)?(?:RangeError|FatalError|Error):\s*[^\r\n]*out of memory[^\r\n]*", re.IGNORECASE),
+)
+
+_FATAL_WORKER_LOG_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"loader worker error:\s*(.+)", re.IGNORECASE),
+    re.compile(r"pthread worker error:\s*(.+)", re.IGNORECASE),
+    re.compile(r"(?:fatal|wasm)\s+worker\s+error(?::\s*|\s+)(.+)", re.IGNORECASE),
+    re.compile(r"Wasm64 loader worker error[^\r\n]*", re.IGNORECASE),
+    re.compile(r"Uncaught\s+(?:RangeError|TypeError|ReferenceError|RuntimeError|Error):\s*[^\r\n]+", re.IGNORECASE),
+    re.compile(r"\bworker\s+(?:crashed|terminated unexpectedly)\b[^\r\n]*", re.IGNORECASE),
+)
+
+_WORKER_ERROR_STATUS_RE = re.compile(r"\bworker\s+error\b", re.IGNORECASE)
+_UNCAUGHT_PREFIX_RE = re.compile(r"^Uncaught\s+", re.IGNORECASE)
 
 
 def _current_usernames() -> list[str]:
@@ -557,18 +585,39 @@ def _collect_gpu_fallback_containers(payload: Any) -> list[Mapping[str, Any]]:
     if not isinstance(payload, Mapping):
         return []
     out: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(mapping: Any) -> None:
+        if isinstance(mapping, Mapping):
+            obj_id = id(mapping)
+            if obj_id not in seen_ids:
+                seen_ids.add(obj_id)
+                out.append(mapping)
+
+    def _add_nested_gpu_children(container: Mapping[str, Any]) -> None:
+        for child_key in ("pipelineDiagnostics", "bridgeStats", "bridge_stats", "renderStateStats"):
+            _add(container.get(child_key))
+
     for parent_key in ("boot_state", "bootState", "diagnostics", "bootDiagnostics"):
         sub = payload.get(parent_key)
         if isinstance(sub, Mapping):
             gpu = sub.get("gpu")
             if isinstance(gpu, Mapping):
-                out.append(gpu)
-            out.append(sub)
-    for key in ("gpu", "native_executor", "nativeExecutor"):
+                _add(gpu)
+                _add_nested_gpu_children(gpu)
+            gpu_tel = sub.get("gpuTelemetry")
+            if isinstance(gpu_tel, Mapping):
+                _add(gpu_tel)
+                _add_nested_gpu_children(gpu_tel)
+            _add_nested_gpu_children(sub)
+            _add(sub)
+    for key in ("gpu", "gpuTelemetry", "native_executor", "nativeExecutor"):
         sub = payload.get(key)
         if isinstance(sub, Mapping):
-            out.append(sub)
-    out.append(payload)
+            _add(sub)
+            _add_nested_gpu_children(sub)
+    _add_nested_gpu_children(payload)
+    _add(payload)
     return out
 
 
@@ -1012,11 +1061,11 @@ def _summarize_shader_module_lru(raw: Any) -> dict[str, Any] | None:
         return None
 
     specs: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("max_live", ("max_live", "maxLive")),
-        ("live_count", ("live_count", "liveCount", "size")),
-        ("peak_live_count", ("peak_live_count", "peakLiveCount", "peak")),
+        ("max_live", ("max_live", "maxLive", "capacity", "maxEntries", "max_entries")),
+        ("live_count", ("live_count", "liveCount", "live", "residentCount", "resident_count", "size")),
+        ("peak_live_count", ("peak_live_count", "peakLiveCount", "peakLive", "peak_live", "peak")),
         ("pinned_count", ("pinned_count", "pinnedCount", "pinned")),
-        ("evictions", ("evictions",)),
+        ("evictions", ("evictions", "evicted")),
         ("rematerializations", ("rematerializations",)),
         ("evicted_pending_count", ("evicted_pending_count", "evictedPendingCount")),
     )
@@ -1031,7 +1080,380 @@ def _summarize_shader_module_lru(raw: Any) -> dict[str, Any] | None:
         else:
             out[canonical] = 0
 
+    optional_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "wgsl_bytes",
+            (
+                "wgsl_bytes",
+                "wgslBytes",
+                "live_wgsl_bytes",
+                "liveWgslBytes",
+                "resident_wgsl_bytes",
+                "residentWgslBytes",
+                "resident_bytes",
+                "residentBytes",
+            ),
+        ),
+        ("max_wgsl_bytes", ("max_wgsl_bytes", "maxWgslBytes", "max_bytes", "maxBytes")),
+        ("peak_wgsl_bytes", ("peak_wgsl_bytes", "peakWgslBytes", "peak_bytes", "peakBytes")),
+        ("hits", ("hits",)),
+        ("misses", ("misses",)),
+    )
+    for canonical, aliases in optional_specs:
+        found, val = _pick_first_present(raw, aliases)
+        if found:
+            parsed = _coerce_non_neg_int(val)
+            if parsed is not None:
+                valid_seen = True
+                out[canonical] = parsed
+
     return out if valid_seen else None
+
+
+def _is_inactive_shader_module_lru(lru: Mapping[str, Any] | None) -> bool:
+    """Return True when an LRU summary is an unpopulated/inactive placeholder (e.g. C++ live=0, capacity=0 on Browser)."""
+    if not isinstance(lru, Mapping) or not lru:
+        return True
+    return (
+        (_coerce_non_neg_int(lru.get("live_count")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("max_live")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("peak_live_count")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("pinned_count")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("evictions")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("rematerializations")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("wgsl_bytes")) or 0) == 0
+        and (_coerce_non_neg_int(lru.get("max_wgsl_bytes")) or 0) == 0
+    )
+
+
+def _select_shader_module_lru(
+    primary: Mapping[str, Any] | None,
+    fallbacks: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Select shader_module_lru, preferring live Browser shaderModuleLru over an inactive C++ 0/0 stub."""
+    keys = ("shader_module_lru", "shaderModuleLru")
+    primary_summary: dict[str, Any] | None = None
+    if isinstance(primary, Mapping):
+        found, val = _pick_first_present(primary, keys)
+        if found and val is not None:
+            primary_summary = _summarize_shader_module_lru(val)
+            if primary_summary is not None and not _is_inactive_shader_module_lru(primary_summary):
+                return primary_summary
+
+    first_valid_fallback: dict[str, Any] | None = None
+    for container in fallbacks:
+        if container is primary:
+            continue
+        found, val = _pick_first_present(container, keys)
+        if not found or val is None:
+            continue
+        cand = _summarize_shader_module_lru(val)
+        if cand is None:
+            continue
+        if not _is_inactive_shader_module_lru(cand):
+            return cand
+        if first_valid_fallback is None:
+            first_valid_fallback = cand
+
+    return primary_summary if primary_summary is not None else first_valid_fallback
+
+
+def _match_worker_error_text(raw_text: Any, *, allow_status_keyword: bool = False) -> tuple[str, str] | None:
+    """Return `(reason, sanitized_detail)` when `raw_text` indicates a fatal worker error or OOM."""
+    if not isinstance(raw_text, str):
+        return None
+    cleaned = _sanitize_inline(raw_text, max_len=MAX_DEBUG_STATE_LEN)
+    if not cleaned:
+        return None
+    for pat in _OOM_ERROR_RES:
+        m = pat.search(cleaned)
+        if m:
+            detail = _UNCAUGHT_PREFIX_RE.sub("", m.group(0)).strip()
+            return "oom", _sanitize_inline(detail, max_len=MAX_DEBUG_STATE_LEN) or cleaned
+    for pat in _FATAL_WORKER_LOG_RES:
+        m = pat.search(cleaned)
+        if m:
+            extracted = m.group(1) if m.lastindex else m.group(0)
+            extracted = _UNCAUGHT_PREFIX_RE.sub("", extracted).strip()
+            # Re-check extracted payload for OOM so "loader worker error: RangeError: Array buffer..."
+            # is tagged as reason="oom".
+            for oom_pat in _OOM_ERROR_RES:
+                om = oom_pat.search(extracted)
+                if om:
+                    oom_detail = _UNCAUGHT_PREFIX_RE.sub("", om.group(0)).strip()
+                    return "oom", _sanitize_inline(oom_detail, max_len=MAX_DEBUG_STATE_LEN) or extracted
+            return "worker_error", _sanitize_inline(extracted, max_len=MAX_DEBUG_STATE_LEN) or cleaned
+    if allow_status_keyword and _WORKER_ERROR_STATUS_RE.search(cleaned):
+        return "worker_error", cleaned
+    return None
+
+
+def _summarize_worker_error_obj(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    detail = _sanitize_inline(raw.get("detail") or raw.get("message"), max_len=MAX_DEBUG_STATE_LEN)
+    kind = _sanitize_inline(raw.get("kind"), max_len=32) or "WORKER_ERROR"
+    reason = _sanitize_inline(raw.get("reason"), max_len=32)
+    source = _sanitize_inline(raw.get("source"), max_len=32)
+    if not detail:
+        return None
+    if not reason:
+        matched = _match_worker_error_text(detail, allow_status_keyword=True)
+        reason = matched[0] if matched else "worker_error"
+    out: dict[str, Any] = {
+        "kind": kind if kind else "WORKER_ERROR",
+        "reason": reason,
+        "detail": detail,
+    }
+    if source:
+        out["source"] = source
+    return out
+
+
+def _iter_log_lines(raw_logs: Any) -> list[str]:
+    if isinstance(raw_logs, str):
+        return raw_logs.splitlines()
+    if isinstance(raw_logs, Sequence) and not isinstance(raw_logs, (bytes, bytearray, memoryview)):
+        return [item for item in raw_logs if isinstance(item, str)]
+    return []
+
+
+def detect_worker_error(
+    payload: Any = None,
+    *,
+    message: str | None = None,
+    boot_log_lines: Sequence[str] | str | None = None,
+) -> dict[str, Any] | None:
+    """Detect fatal mid-run Worker error / OOM signals from a probe, report, message, or boot.log."""
+    # 1. Explicit pre-summarized worker_error inside payload/runtime_diagnostics.
+    if isinstance(payload, Mapping):
+        for container in (
+            payload.get("runtime_diagnostics"),
+            payload.get("runtimeDiagnostics"),
+            payload,
+        ):
+            if isinstance(container, Mapping):
+                for key in ("worker_error", "workerError"):
+                    existing = _summarize_worker_error_obj(container.get(key))
+                    if existing is not None:
+                        return existing
+
+    # 2. Scan specific log streams first so an OOM root cause (e.g. RangeError: Array buffer allocation failed)
+    #    is preferred over a generic "Worker error" HUD/message string.
+    log_sources: list[tuple[str, list[str]]] = []
+    if boot_log_lines is not None:
+        lines = _iter_log_lines(boot_log_lines)
+        if lines:
+            log_sources.append(("boot_log", lines))
+
+    if isinstance(payload, Mapping):
+        for key, src_name in (
+            ("boot_log", "boot_log"),
+            ("bootLog", "boot_log"),
+            ("page_errors", "page_errors"),
+            ("pageErrors", "page_errors"),
+            ("console_lines", "console_log"),
+            ("consoleLines", "console_log"),
+        ):
+            lines = _iter_log_lines(payload.get(key))
+            if lines:
+                log_sources.append((src_name, lines))
+
+        for hud_container in (
+            payload.get("hud"),
+            payload.get("bootState", {}).get("hud") if isinstance(payload.get("bootState"), Mapping) else None,
+            payload.get("boot_state", {}).get("hud") if isinstance(payload.get("boot_state"), Mapping) else None,
+        ):
+            if isinstance(hud_container, Mapping):
+                lines = _iter_log_lines(hud_container.get("logLines") or hud_container.get("log_lines"))
+                if lines:
+                    log_sources.append(("hud_log", lines))
+
+    first_non_oom: dict[str, Any] | None = None
+    for src_name, lines in log_sources:
+        for line in lines:
+            matched = _match_worker_error_text(line, allow_status_keyword=False)
+            if matched is None:
+                continue
+            reason, detail = matched
+            cand = {
+                "kind": "WORKER_ERROR",
+                "reason": reason,
+                "detail": detail,
+                "source": src_name,
+            }
+            if reason == "oom":
+                return cand
+            if first_non_oom is None:
+                first_non_oom = cand
+
+    # 3. Check structured diagnostics.errors / recentErrors (from CrashReporter).
+    if isinstance(payload, Mapping):
+        error_lists: list[Any] = []
+        for parent_key in ("diagnostics", "bootDiagnostics", "bootState", "boot_state"):
+            sub = payload.get(parent_key)
+            if isinstance(sub, Mapping):
+                for err_key in ("errors", "recentErrors", "recent_errors"):
+                    if isinstance(sub.get(err_key), list):
+                        error_lists.append(sub[err_key])
+        for err_key in ("errors", "recentErrors", "recent_errors"):
+            if isinstance(payload.get(err_key), list):
+                error_lists.append(payload[err_key])
+        for err_list in error_lists:
+            for entry in err_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                if entry.get("fatal") is False:
+                    continue
+                category = _sanitize_inline(entry.get("category") or entry.get("kind"), max_len=32).lower()
+                msg = entry.get("message") or entry.get("detail") or entry.get("error")
+                matched = _match_worker_error_text(msg, allow_status_keyword=(category == "worker_error"))
+                if matched is not None:
+                    reason, detail = matched
+                    cand = {
+                        "kind": "WORKER_ERROR",
+                        "reason": reason,
+                        "detail": detail,
+                        "source": "diagnostics_errors",
+                    }
+                    if reason == "oom":
+                        return cand
+                    if first_non_oom is None:
+                        first_non_oom = cand
+                elif category == "worker_error":
+                    clean_msg = _sanitize_inline(msg, max_len=MAX_DEBUG_STATE_LEN) or "Worker error"
+                    if first_non_oom is None:
+                        first_non_oom = {
+                            "kind": "WORKER_ERROR",
+                            "reason": "worker_error",
+                            "detail": clean_msg,
+                            "source": "diagnostics_errors",
+                        }
+
+    if first_non_oom is not None:
+        return first_non_oom
+
+    # 4. Fall back to top-level `message` or `hud.status` indicating a Worker error / OOM.
+    status_candidates: list[tuple[str, Any]] = []
+    if message is not None:
+        status_candidates.append(("message", message))
+    if isinstance(payload, Mapping):
+        if "message" in payload:
+            status_candidates.append(("message", payload.get("message")))
+        for hud_container in (
+            payload.get("hud"),
+            payload.get("bootState", {}).get("hud") if isinstance(payload.get("bootState"), Mapping) else None,
+            payload.get("boot_state", {}).get("hud") if isinstance(payload.get("boot_state"), Mapping) else None,
+        ):
+            if isinstance(hud_container, Mapping) and "status" in hud_container:
+                status_candidates.append(("hud_status", hud_container.get("status")))
+
+    for src_name, raw_msg in status_candidates:
+        matched = _match_worker_error_text(raw_msg, allow_status_keyword=True)
+        if matched is not None:
+            reason, detail = matched
+            return {
+                "kind": "WORKER_ERROR",
+                "reason": reason,
+                "detail": detail,
+                "source": src_name,
+            }
+
+    return None
+
+
+def classify_stop_fault(
+    report: Mapping[str, Any] | None,
+    *,
+    boot_log_lines: Sequence[str] | str | None = None,
+) -> dict[str, Any] | None:
+    """Return the effective stop fault for a boot report, promoting fatal Worker errors / OOM."""
+    if isinstance(report, Mapping):
+        existing_fault = report.get("fault")
+        if isinstance(existing_fault, Mapping) and (
+            existing_fault.get("kind") or existing_fault.get("trap_kind")
+        ):
+            return dict(existing_fault)
+
+    worker_err = detect_worker_error(
+        report,
+        message=report.get("message") if isinstance(report, Mapping) else None,
+        boot_log_lines=boot_log_lines,
+    )
+    if worker_err is not None:
+        return {
+            "kind": "WORKER_ERROR",
+            "reason": worker_err.get("reason", "worker_error"),
+            "detail": worker_err.get("detail", "Worker error"),
+            "source": worker_err.get("source", "message"),
+        }
+    return None
+
+
+def format_stop_line(
+    report: Mapping[str, Any] | None,
+    *,
+    boot_log_lines: Sequence[str] | str | None = None,
+) -> str:
+    """Format the digest `stop:` line, reporting `stop: WORKER_ERROR (...)` on fatal worker errors/OOM."""
+    fault = classify_stop_fault(report, boot_log_lines=boot_log_lines)
+    if not isinstance(fault, Mapping):
+        return "stop: no fault"
+    kind = _sanitize_inline(fault.get("kind") or fault.get("trap_kind"), max_len=64) or "FAULT"
+    detail = _sanitize_inline(fault.get("detail"), max_len=MAX_DEBUG_STATE_LEN) or "unknown"
+    va = fault.get("va")
+    if kind == "WORKER_ERROR" and (va is None or va == ""):
+        return f"stop: WORKER_ERROR ({detail})"
+    return f"stop: {kind} at {va} ({detail})"
+
+
+def format_digest(
+    report: Mapping[str, Any] | None,
+    *,
+    boot_log_lines: Sequence[str] | str | None = None,
+    base_digest: str | None = None,
+) -> str:
+    """Format or post-process a browser boot digest so mid-run Worker errors/OOM surface cleanly."""
+    has_existing_fault = bool(
+        isinstance(report, Mapping)
+        and isinstance(report.get("fault"), Mapping)
+        and (report["fault"].get("kind") or report["fault"].get("trap_kind"))
+    )
+    effective_fault = classify_stop_fault(report, boot_log_lines=boot_log_lines)
+    stop_line = format_stop_line(report, boot_log_lines=boot_log_lines)
+
+    if base_digest is not None:
+        lines = base_digest.splitlines()
+        if effective_fault is not None and not has_existing_fault:
+            if lines and lines[0].startswith("status: ok ("):
+                lines[0] = "status: error (" + lines[0][len("status: ok (") :]
+            replaced = False
+            for idx in range(len(lines) - 1, -1, -1):
+                if lines[idx].strip() == "stop: no fault":
+                    lines[idx] = stop_line
+                    replaced = True
+                    break
+            if not replaced:
+                lines.append(stop_line)
+        return "\n".join(lines)
+
+    out_lines: list[str] = []
+    if isinstance(report, Mapping):
+        status = report.get("status")
+        if effective_fault is not None and not has_existing_fault and status == "ok":
+            status = "error"
+        out_lines.append(
+            f"status: {status} (phase {report.get('phase')}, mode {report.get('mode')}, "
+            f"exit_code {report.get('exit_code')}), {report.get('elapsed_ms')} ms"
+        )
+        msg = _sanitize_inline(report.get("message"), max_len=MAX_DEBUG_STATE_LEN)
+        if msg:
+            out_lines.append(f"message: {msg}")
+        rt = report.get("runtime_diagnostics")
+        if isinstance(rt, Mapping) and rt:
+            out_lines.extend(format_runtime_diagnostics_digest(rt))
+    out_lines.append(stop_line)
+    return "\n".join(out_lines)
 
 
 def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
@@ -1119,11 +1541,13 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
     if layout_over_limit is not None:
         summary["layout_over_limit"] = layout_over_limit
 
-    shader_module_lru = _summarize_shader_module_lru(
-        _pick_section_value(raw, gpu_fallbacks, ("shader_module_lru", "shaderModuleLru"))
-    )
+    shader_module_lru = _select_shader_module_lru(raw, gpu_fallbacks)
     if shader_module_lru is not None:
         summary["shader_module_lru"] = shader_module_lru
+
+    worker_error = detect_worker_error(payload)
+    if worker_error is not None:
+        summary["worker_error"] = worker_error
 
     return summary if summary else None
 
@@ -1456,11 +1880,26 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
         pinned = _coerce_non_neg_int(lru.get("pinned_count")) or 0
         evictions = _coerce_non_neg_int(lru.get("evictions")) or 0
         remats = _coerce_non_neg_int(lru.get("rematerializations")) or 0
-        body.append(
+        lru_line = (
             "  shader_module_lru: "
             f"live={live}/{max_live} (peak {peak}, pinned={pinned}), "
             f"evictions={evictions}, rematerializations={remats}"
         )
+        wgsl_bytes = _coerce_non_neg_int(lru.get("wgsl_bytes"))
+        max_wgsl_bytes = _coerce_non_neg_int(lru.get("max_wgsl_bytes"))
+        if wgsl_bytes is not None and max_wgsl_bytes is not None and max_wgsl_bytes > 0:
+            lru_line += (
+                f", wgsl={wgsl_bytes / (1024.0 * 1024.0):.2f}/"
+                f"{max_wgsl_bytes / (1024.0 * 1024.0):.2f}MB"
+            )
+        elif wgsl_bytes is not None and wgsl_bytes > 0:
+            lru_line += f", wgsl={wgsl_bytes / (1024.0 * 1024.0):.2f}MB"
+        body.append(lru_line)
+
+    worker_error = summary.get("worker_error")
+    if isinstance(worker_error, Mapping) and worker_error:
+        we_detail = _sanitize_inline(worker_error.get("detail"), max_len=MAX_DEBUG_STATE_LEN) or "Worker error"
+        body.append(f"  worker_error: WORKER_ERROR ({we_detail})")
 
     if not body:
         return []

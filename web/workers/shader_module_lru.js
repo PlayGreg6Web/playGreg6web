@@ -522,6 +522,11 @@
       // legacy deepEqual snapshots keep their exact own-enumerable shape while callers reading
       // stats.hits / misses / residentCount / residentWgslBytes / peakBytes work seamlessly.
       Object.defineProperties(stats, {
+        live: { value: this._entries.size, enumerable: false, configurable: true },
+        capacity: { value: this._maxLive, enumerable: false, configurable: true },
+        peak: { value: this._peakLiveCount, enumerable: false, configurable: true },
+        pinned: { value: this._pins.size, enumerable: false, configurable: true },
+        wgslBytes: { value: this._residentBytes, enumerable: false, configurable: true },
         hits: { value: this._hits, enumerable: false, configurable: true },
         misses: { value: this._misses, enumerable: false, configurable: true },
         residentCount: { value: this._entries.size, enumerable: false, configurable: true },
@@ -542,12 +547,17 @@
      */
     getTelemetry() {
       return {
+        live: this._entries.size,
+        capacity: this._maxLive,
+        peak: this._peakLiveCount,
+        pinned: this._pins.size,
         maxLive: this._maxLive,
         maxBytes: this._maxBytes,
         maxWgslBytes: this._maxBytes,
         liveCount: this._entries.size,
         residentCount: this._entries.size,
         peakLiveCount: this._peakLiveCount,
+        wgslBytes: this._residentBytes,
         residentBytes: this._residentBytes,
         residentWgslBytes: this._residentBytes,
         peakBytes: this._peakBytes,
@@ -678,6 +688,13 @@
     }
     if (typeof entry.wgslBytes === 'number' && Number.isFinite(entry.wgslBytes) && entry.wgslBytes > 0) {
       return Math.floor(entry.wgslBytes);
+    }
+    if (
+      typeof entry._compiledWgslBytes === 'number' &&
+      Number.isFinite(entry._compiledWgslBytes) &&
+      entry._compiledWgslBytes > 0
+    ) {
+      return Math.floor(entry._compiledWgslBytes);
     }
     if (typeof entry.codeLen === 'number' && Number.isFinite(entry.codeLen) && entry.codeLen > 0) {
       return Math.floor(entry.codeLen);

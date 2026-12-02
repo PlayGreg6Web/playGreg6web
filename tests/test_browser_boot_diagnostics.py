@@ -851,5 +851,247 @@ class TestNativeParityGpuDiagnostics(unittest.TestCase):
             self.assertNotIn("server", blob)
 
 
+class TestBrowserShaderModuleLruPriority(unittest.TestCase):
+    def test_prefers_live_browser_shader_module_lru_when_cpp_reports_zero_capacity(self) -> None:
+        # Live Chrome Iter 5D / Iter 6E shape: C++ runtimeDiagnostics reports 0/0 stub,
+        # while Browser wgpu_diagnostics_summary exposes live shaderModuleLru metrics.
+        payload = {
+            "bootState": {
+                "runtimeDiagnostics": {
+                    "dstorage": {"requests_completed": 12},
+                    "shader_module_lru": {
+                        "live_count": 0,
+                        "max_live": 0,
+                        "peak_live_count": 0,
+                        "pinned_count": 0,
+                        "evictions": 0,
+                        "rematerializations": 0,
+                    },
+                },
+                "gpu": {
+                    "pipelineDiagnostics": {
+                        "shaderModuleLru": {
+                            "live": 28,
+                            "capacity": 32,
+                            "peak": 32,
+                            "pinned": 2,
+                            "evictions": 41,
+                            "rematerializations": 6,
+                            "wgslBytes": 4 * 1024 * 1024,
+                            "maxWgslBytes": 8 * 1024 * 1024,
+                        }
+                    }
+                },
+            }
+        }
+        summary = bbd.summarize_runtime_diagnostics(payload)
+        self.assertIsNotNone(summary)
+        assert summary is not None
+        lru = summary["shader_module_lru"]
+        self.assertEqual(lru["live_count"], 28)
+        self.assertEqual(lru["max_live"], 32)
+        self.assertEqual(lru["peak_live_count"], 32)
+        self.assertEqual(lru["pinned_count"], 2)
+        self.assertEqual(lru["evictions"], 41)
+        self.assertEqual(lru["rematerializations"], 6)
+        self.assertEqual(lru["wgsl_bytes"], 4 * 1024 * 1024)
+        self.assertEqual(lru["max_wgsl_bytes"], 8 * 1024 * 1024)
+
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn(
+            "shader_module_lru: live=28/32 (peak 32, pinned=2), evictions=41, rematerializations=6, wgsl=4.00/8.00MB",
+            digest,
+        )
+
+    def test_accepts_legacy_browser_shader_module_lru_keys_and_early_boot_capacity(self) -> None:
+        # Legacy wgpu_diagnostics_summary shape (`live`, `maxEntries`, `peakLive`, `evicted`, `liveWgslBytes`)
+        # and early-boot Browser LRU (`live=0, capacity=32`) must beat C++ `0/0` stub.
+        legacy_payload = {
+            "bootState": {
+                "runtimeDiagnostics": {
+                    "shader_module_lru": {"live_count": 0, "max_live": 0},
+                },
+                "gpu": {
+                    "shaderModuleLru": {
+                        "live": 12,
+                        "maxEntries": 32,
+                        "peakLive": 16,
+                        "pinned": 1,
+                        "evicted": 5,
+                        "rematerializations": 2,
+                        "liveWgslBytes": 2 * 1024 * 1024,
+                    }
+                },
+            }
+        }
+        summary = bbd.summarize_runtime_diagnostics(legacy_payload)
+        assert summary is not None
+        lru = summary["shader_module_lru"]
+        self.assertEqual(lru["live_count"], 12)
+        self.assertEqual(lru["max_live"], 32)
+        self.assertEqual(lru["peak_live_count"], 16)
+        self.assertEqual(lru["pinned_count"], 1)
+        self.assertEqual(lru["evictions"], 5)
+        self.assertEqual(lru["rematerializations"], 2)
+        self.assertEqual(lru["wgsl_bytes"], 2 * 1024 * 1024)
+
+        early_boot_payload = {
+            "bootState": {
+                "runtimeDiagnostics": {"shader_module_lru": {"live_count": 0, "max_live": 0}},
+                "gpu": {"shaderModuleLru": {"live": 0, "capacity": 32, "maxWgslBytes": 8 * 1024 * 1024}},
+            }
+        }
+        early_summary = bbd.summarize_runtime_diagnostics(early_boot_payload)
+        assert early_summary is not None
+        self.assertEqual(early_summary["shader_module_lru"]["live_count"], 0)
+        self.assertEqual(early_summary["shader_module_lru"]["max_live"], 32)
+
+    def test_populated_cpp_shader_module_lru_still_takes_priority(self) -> None:
+        payload = {
+            "bootState": {
+                "runtimeDiagnostics": {
+                    "shader_module_lru": {
+                        "live_count": 120,
+                        "max_live": 256,
+                        "peak_live_count": 200,
+                        "pinned_count": 4,
+                        "evictions": 10,
+                        "rematerializations": 1,
+                    }
+                },
+                "gpu": {
+                    "shaderModuleLru": {
+                        "live": 8,
+                        "capacity": 32,
+                        "peak": 12,
+                        "evictions": 1,
+                    }
+                },
+            }
+        }
+        summary = bbd.summarize_runtime_diagnostics(payload)
+        assert summary is not None
+        self.assertEqual(summary["shader_module_lru"]["live_count"], 120)
+        self.assertEqual(summary["shader_module_lru"]["max_live"], 256)
+
+
+class TestWorkerErrorAndOomStopClassification(unittest.TestCase):
+    def test_iter5d_oom_boot_log_and_worker_error_message_flags_stop_worker_error(self) -> None:
+        report = {
+            "status": "ok",
+            "phase": "FIRST_PRESENT",
+            "mode": "wasm-guest",
+            "exit_code": 0,
+            "elapsed_ms": 529890.0,
+            "message": "Worker error",
+            "fault": None,
+            "milestones": [],
+            "presents": [],
+            "counters": {},
+            "summary": {},
+        }
+        boot_log = [
+            "[pg6-boot] [boot] FIRST_PRESENT",
+            "[pg6-boot] 529.89s Uncaught RangeError: Array buffer allocation failed",
+        ]
+
+        err = bbd.detect_worker_error(report, boot_log_lines=boot_log)
+        self.assertIsNotNone(err)
+        assert err is not None
+        self.assertEqual(err["kind"], "WORKER_ERROR")
+        self.assertEqual(err["reason"], "oom")
+        self.assertIn("RangeError: Array buffer allocation failed", err["detail"])
+
+        stop_line = bbd.format_stop_line(report, boot_log_lines=boot_log)
+        self.assertEqual(stop_line, "stop: WORKER_ERROR (RangeError: Array buffer allocation failed)")
+
+        base_digest = rbb.digest(report, 0)
+        self.assertIn("status: ok (", base_digest)
+        self.assertIn("stop: no fault", base_digest)
+
+        fixed_digest = bbd.format_digest(report, boot_log_lines=boot_log, base_digest=base_digest)
+        self.assertIn("status: error (", fixed_digest)
+        self.assertNotIn("stop: no fault", fixed_digest)
+        self.assertIn("stop: WORKER_ERROR (RangeError: Array buffer allocation failed)", fixed_digest)
+
+    def test_message_worker_error_alone_and_hud_worker_error_probe(self) -> None:
+        # 1) message == "Worker error" without boot.log
+        report = {"status": "ok", "phase": "BOOTING", "mode": "wasm-guest", "exit_code": 0, "message": "Worker error"}
+        self.assertEqual(bbd.format_stop_line(report), "stop: WORKER_ERROR (Worker error)")
+        standalone_digest = bbd.format_digest(report)
+        self.assertIn("status: error (", standalone_digest)
+        self.assertIn("stop: WORKER_ERROR (Worker error)", standalone_digest)
+
+        # 2) Live Chrome probe where HUD status is "Worker error" and hud.logLines carries OOM error
+        probe = {
+            "bootState": {"bootMode": "wasm-guest", "milestone": "FIRST_PRESENT", "gpu": {}},
+            "tracerSummary": {"stage": "FIRST_PRESENT", "milestones": []},
+            "hud": {
+                "stage": "FIRST_PRESENT",
+                "status": "Worker error",
+                "logLines": [
+                    "[boot] running",
+                    "loader worker error: RangeError: Array buffer allocation failed",
+                ],
+            },
+        }
+        sess = rbb.BrowserSessionResult(
+            ok=True, status="ok", exit_code=0, message="", elapsed_ms=529890.0, final_probe=probe
+        )
+        built_report = rbb.build_boot_report(sess, smoke=False, preset="start-screen")
+        self.assertIn("runtime_diagnostics", built_report)
+        we = built_report["runtime_diagnostics"]["worker_error"]
+        self.assertEqual(we["kind"], "WORKER_ERROR")
+        self.assertEqual(we["reason"], "oom")
+        self.assertEqual(we["detail"], "RangeError: Array buffer allocation failed")
+
+        raw_digest = rbb.digest(built_report, 0)
+        self.assertIn("worker_error: WORKER_ERROR (RangeError: Array buffer allocation failed)", raw_digest)
+        self.assertEqual(
+            bbd.format_stop_line(built_report),
+            "stop: WORKER_ERROR (RangeError: Array buffer allocation failed)",
+        )
+
+    def test_boot_log_uncaught_oom_without_worker_error_message_still_detected(self) -> None:
+        report = {"status": "ok", "message": "boot running", "fault": None}
+        boot_log = "[console.error] pthread worker error: Uncaught RangeError: Array buffer allocation failed"
+        self.assertEqual(
+            bbd.format_stop_line(report, boot_log_lines=boot_log),
+            "stop: WORKER_ERROR (RangeError: Array buffer allocation failed)",
+        )
+
+    def test_existing_guest_fault_and_healthy_runs_preserved_and_sanitized(self) -> None:
+        # Healthy run stays "stop: no fault"
+        healthy = {"status": "ok", "message": "boot running", "fault": None}
+        self.assertIsNone(bbd.classify_stop_fault(healthy, boot_log_lines=["[boot] FIRST_PRESENT", "worker_errors=0"]))
+        self.assertEqual(bbd.format_stop_line(healthy), "stop: no fault")
+
+        # Existing guest trap is never overwritten
+        trapped = {
+            "status": "fault",
+            "message": "Worker error",
+            "fault": {"kind": "GUEST_TRAP", "va": "0x140001234", "detail": "access violation"},
+        }
+        self.assertEqual(
+            bbd.format_stop_line(trapped, boot_log_lines=["RangeError: Array buffer allocation failed"]),
+            "stop: GUEST_TRAP at 0x140001234 (access violation)",
+        )
+
+        # Host paths and active username are redacted in WORKER_ERROR stop lines
+        fake_user = "oomuser77"
+        with mock.patch.dict(os.environ, {"USERNAME": fake_user, "USER": fake_user}, clear=False):
+            stop_line = bbd.format_stop_line(
+                {"status": "ok", "message": "Worker error"},
+                boot_log_lines=[
+                    f"loader worker error: RangeError: Array buffer allocation failed at C:\\Users\\{fake_user}\\game\\runtime.js:42"
+                ],
+            )
+        self.assertIn("stop: WORKER_ERROR (", stop_line)
+        self.assertIn("Array buffer allocation failed", stop_line)
+        self.assertNotIn(fake_user, stop_line)
+        self.assertNotIn("C:\\", stop_line)
+        self.assertIn("<path>", stop_line)
+
+
 if __name__ == "__main__":
     unittest.main()
