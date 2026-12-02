@@ -2561,9 +2561,10 @@ class AsyncPipelineCache {
     if (this._pumpTimer !== null) {
       const timer = this._pumpTimer;
       this._pumpTimer = null;
-      if (typeof this._clearTimeoutFn === 'function') {
+      const clearFn = this._clearTimeoutFn;
+      if (typeof clearFn === 'function') {
         try {
-          this._clearTimeoutFn(timer);
+          clearFn(timer);
         } catch (_) {
           // Ignore timer cancellation errors on shutdown.
         }
@@ -2584,7 +2585,8 @@ class AsyncPipelineCache {
 
   _schedulePacedPump(elapsedMs) {
     const delayMs = this._computeInterCompileDelayMs(elapsedMs);
-    if (delayMs <= 0 || typeof this._setTimeoutFn !== 'function') {
+    const scheduleFn = this._setTimeoutFn;
+    if (delayMs <= 0 || typeof scheduleFn !== 'function') {
       this._pump();
       return;
     }
@@ -2594,7 +2596,9 @@ class AsyncPipelineCache {
     const gen = this.generation;
     this._pacingUntilMs = this._now() + delayMs;
     this._interCompileYields += 1;
-    this._pumpTimer = this._setTimeoutFn(() => {
+    // Call scheduleFn unbound (not `this._setTimeoutFn(...)`) so Web Worker / Window
+    // `setTimeout` never throws `TypeError: Illegal invocation`.
+    this._pumpTimer = scheduleFn(() => {
       this._pumpTimer = null;
       this._pacingUntilMs = 0;
       if (gen !== this.generation) return;

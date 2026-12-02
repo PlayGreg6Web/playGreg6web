@@ -3823,10 +3823,23 @@
     let hadDeadDeclsByGroup = null;
     let resolvedFromSource = false;
 
+    const isUsableWgslSource = (src) =>
+      typeof src === 'string' && src.length > 0 && src.trim() !== '@group(0) // compacted';
+    const mergeGroupMapInto = (targetMap, srcMap) => {
+      if (!srcMap) return;
+      for (const [gIdx, list] of srcMap.entries()) {
+        if (!Array.isArray(list) || list.length === 0) continue;
+        if (gIdx > maxReachableGroup) maxReachableGroup = gIdx;
+        const prev = targetMap.get(gIdx);
+        targetMap.set(gIdx, prev ? mergeReachableBindingLists(prev, list) : list);
+      }
+    };
+
     if (isCompute) {
       const csId = meta && meta.csId ? meta.csId : 0;
       const csMod = csId ? shaderModules.get(csId) : null;
-      const csSrc = resolveShaderSourceForModule(pc, csMod, proc, 'compute');
+      const rawCsSrc = resolveShaderSourceForModule(pc, csMod, proc, 'compute');
+      const csSrc = isUsableWgslSource(rawCsSrc) ? rawCsSrc : '';
       const csRefl = resolveStageReflectionForModule(proc, csMod, 'compute');
       if (csRefl) stageReflections.push(csRefl);
       if (csSrc) {
@@ -3837,12 +3850,19 @@
         maxReachableGroup = parsed.maxReachableGroup;
         hadDeadDeclsByGroup = parsed.hadDeadDeclsByGroup;
         resolvedFromSource = true;
-      } else if (stageReflections.length > 0) {
-        mergedByGroup = extractReflectionBindingsByGroup(stageReflections);
+      } else {
+        const reflMap = stageReflections.length > 0 ? extractReflectionBindingsByGroup(stageReflections) : null;
+        if (reflMap) {
+          mergedByGroup = new Map();
+          mergeGroupMapInto(mergedByGroup, reflMap);
+        }
+        if (meta && Array.isArray(meta.wgslBindings) && meta.wgslBindings.length > 0) {
+          if (!mergedByGroup) mergedByGroup = new Map();
+          const prev0 = mergedByGroup.get(0);
+          mergedByGroup.set(0, prev0 ? mergeReachableBindingLists(prev0, meta.wgslBindings) : meta.wgslBindings);
+          if (maxReachableGroup < 0) maxReachableGroup = 0;
+        }
         if (mergedByGroup) {
-          for (const [gIdx, list] of mergedByGroup.entries()) {
-            if (list.length > 0 && gIdx > maxReachableGroup) maxReachableGroup = gIdx;
-          }
           resolvedFromSource = true;
         }
       }
@@ -3857,50 +3877,66 @@
       const fsId = (pMeta && pMeta.fsShaderId) || (meta && meta.fsId) || 0;
       const vsMod = vsId ? shaderModules.get(vsId) : null;
       const fsMod = fsId ? shaderModules.get(fsId) : null;
-      const vsSrc = resolveShaderSourceForModule(pc, vsMod, proc, 'vertex');
-      const fsSrc = resolveShaderSourceForModule(pc, fsMod, proc, 'fragment');
+      const rawVsSrc = resolveShaderSourceForModule(pc, vsMod, proc, 'vertex');
+      const rawFsSrc = resolveShaderSourceForModule(pc, fsMod, proc, 'fragment');
+      const vsSrc = isUsableWgslSource(rawVsSrc) ? rawVsSrc : '';
+      const fsSrc = isUsableWgslSource(rawFsSrc) ? rawFsSrc : '';
       const vsRefl = resolveStageReflectionForModule(proc, vsMod, 'vertex');
       const fsRefl = resolveStageReflectionForModule(proc, fsMod, 'fragment');
       if (vsRefl) stageReflections.push(vsRefl);
       if (fsRefl) stageReflections.push(fsRefl);
-      if (vsSrc || fsSrc) {
+
+      const hasVs = vsId !== 0;
+      const hasFs = fsId !== 0;
+      const missingActiveStageSrc = (hasVs && !vsSrc) || (hasFs && !fsSrc);
+
+      if (vsSrc || fsSrc || stageReflections.length > 0) {
         if (vsSrc) wgslSources.push(vsSrc);
         if (fsSrc) wgslSources.push(fsSrc);
         const vsEp = (pMeta && pMeta.vsEntryPoint) || (meta && meta.vsEntryPoint) || null;
         const fsEp = (pMeta && pMeta.fsEntryPoint) || (meta && meta.fsEntryPoint) || null;
-        const vsParsed = vsSrc ? parseWgslStaticReachableBindings(vsSrc, 'vertex', vsEp) : null;
-        const fsParsed = fsSrc ? parseWgslStaticReachableBindings(fsSrc, 'fragment', fsEp) : null;
         mergedByGroup = new Map();
         hadDeadDeclsByGroup = new Set();
-        if (vsParsed) {
+
+        if (vsSrc) {
+          const vsParsed = parseWgslStaticReachableBindings(vsSrc, 'vertex', vsEp);
           if (vsParsed.maxReachableGroup > maxReachableGroup) {
             maxReachableGroup = vsParsed.maxReachableGroup;
           }
           for (const dg of vsParsed.hadDeadDeclsByGroup) hadDeadDeclsByGroup.add(dg);
-          for (const [gIdx, list] of vsParsed.byGroup.entries()) {
-            if (list.length > 0) mergedByGroup.set(gIdx, list);
-          }
+          mergeGroupMapInto(mergedByGroup, vsParsed.byGroup);
+        } else if (hasVs && vsRefl) {
+          mergeGroupMapInto(mergedByGroup, extractReflectionBindingsByGroup([vsRefl]));
         }
-        if (fsParsed) {
+
+        if (fsSrc) {
+          const fsParsed = parseWgslStaticReachableBindings(fsSrc, 'fragment', fsEp);
           if (fsParsed.maxReachableGroup > maxReachableGroup) {
             maxReachableGroup = fsParsed.maxReachableGroup;
           }
           for (const dg of fsParsed.hadDeadDeclsByGroup) hadDeadDeclsByGroup.add(dg);
-          for (const [gIdx, list] of fsParsed.byGroup.entries()) {
-            if (list.length === 0) continue;
-            const prev = mergedByGroup.get(gIdx);
-            mergedByGroup.set(gIdx, prev ? mergeReachableBindingLists(prev, list) : list);
-          }
+          mergeGroupMapInto(mergedByGroup, fsParsed.byGroup);
+        } else if (hasFs && fsRefl) {
+          mergeGroupMapInto(mergedByGroup, extractReflectionBindingsByGroup([fsRefl]));
         }
-        resolvedFromSource = true;
-      } else if (stageReflections.length > 0) {
-        mergedByGroup = extractReflectionBindingsByGroup(stageReflections);
-        if (mergedByGroup) {
-          for (const [gIdx, list] of mergedByGroup.entries()) {
-            if (list.length > 0 && gIdx > maxReachableGroup) maxReachableGroup = gIdx;
-          }
-          resolvedFromSource = true;
+
+        // If any active stage's WGSL source was evicted from ShaderModuleLru or destroyed after
+        // pipeline creation, preserve the group-0 bindings captured at CreateRenderPipeline2 time
+        // so we never create an empty entries:[] bind group against a non-empty auto BGL (#2419).
+        if (
+          missingActiveStageSrc &&
+          meta &&
+          Array.isArray(meta.wgslBindings) &&
+          meta.wgslBindings.length > 0
+        ) {
+          const prev0 = mergedByGroup.get(0);
+          mergedByGroup.set(
+            0,
+            prev0 ? mergeReachableBindingLists(prev0, meta.wgslBindings) : meta.wgslBindings
+          );
+          if (maxReachableGroup < 0) maxReachableGroup = 0;
         }
+        resolvedFromSource = !missingActiveStageSrc || stageReflections.length > 0;
       }
       if (!mergedByGroup) {
         return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings)

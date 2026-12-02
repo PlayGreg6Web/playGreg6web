@@ -2476,8 +2476,8 @@
       handler.device
     );
 
-    const vsSource = getShaderSourceText(vs);
-    const fsSource = fs ? getShaderSourceText(fs) : null;
+    const vsSource = getShaderSourceText(vs) || vsFullCode || null;
+    const fsSource = fs ? getShaderSourceText(fs) || fsFullCode || null : null;
     const mergedByGroup = mergeWgslBindingsByGroup(
       vsSource ? parseWgslBindingsByGroup(vsSource) : null,
       fsSource ? parseWgslBindingsByGroup(fsSource) : null
@@ -4088,6 +4088,8 @@
     if (info.autoLayoutRemap) {
       handler.renderPipelineAutoLayoutMeta.set(id, {
         id,
+        vsId,
+        fsId,
         layoutId,
         autoLayoutRemap: true,
         wgslBindings: info.wgslBindings,

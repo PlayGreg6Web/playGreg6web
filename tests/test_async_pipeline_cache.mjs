@@ -1829,12 +1829,18 @@ test('AsyncPipelineCache: macrotask inter-compile pacing yields between compiles
     slowCompileThresholdMs: 100,
     slowCompileYieldMs: 48,
     nowFn: () => fakeNow,
-    setTimeoutFn: (fn, ms) => {
+    setTimeoutFn: function (fn, ms) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
       const id = nextTimerId++;
       scheduled.push({ id, fn, ms, cancelled: false });
       return id;
     },
-    clearTimeoutFn: (id) => {
+    clearTimeoutFn: function (id) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
       cleared.push(id);
       const rec = scheduled.find((t) => t.id === id);
       if (rec) rec.cancelled = true;

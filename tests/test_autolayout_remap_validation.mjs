@@ -833,3 +833,106 @@ test('7. Classic Web Worker importScripts compatibility: bind_group_packet_codec
   assert.equal(typeof api.synthesizeWgslBindingsFromAutoBgl, 'function');
   assert.equal(typeof api.refineBindingsAgainstAutoBgl, 'function');
 });
+
+test('8. Evicted fragment shader on auto-layout render pipeline preserves @binding(128+) from meta.wgslBindings & reflection (Iter 25 regression)', () => {
+  const gpu = createDawnIter23MockGpu();
+  const proc = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'bgra8unorm', enableShaderFallback: false });
+  const handler = installRenderStatePackets(proc);
+
+  const vsId = 9001;
+  const fsId = 9002;
+  const pipeId = 118336;
+
+  // VS is live in shaderModules with zero @group(0) bindings.
+  proc.shaderModules.set(vsId, {
+    id: vsId,
+    stage: 0,
+    code: '@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }',
+    module: { kind: 'GPUShaderModule' },
+  });
+  // FS was evicted by ShaderModuleLru: code=null, module=null, only hash metadata remains.
+  proc.shaderModules.set(fsId, {
+    id: fsId,
+    stage: 1,
+    code: null,
+    module: null,
+    resolvedHash: '0x76d08765a154af19',
+  });
+
+  proc._pipelineMeta.set(pipeId, { id: pipeId, vsShaderId: vsId, fsShaderId: fsId });
+  handler.renderPipelineAutoLayoutMeta.set(pipeId, {
+    id: pipeId,
+    vsId,
+    fsId,
+    layoutId: 50,
+    autoLayoutRemap: true,
+    wgslBindings: [
+      { binding: 128, kind: 'uniform', minBindingSize: 560 },
+      { binding: 129, kind: 'texture', sampleType: 'float', viewDimension: '2d' },
+      { binding: 130, kind: 'sampler' },
+    ],
+  });
+
+  const resolved0 = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, false, pipeId, 0);
+  assert.ok(Array.isArray(resolved0), 'group 0 bindings must be an array');
+  assert.equal(resolved0.length, 3, 'evicted FS must NOT drop group-0 fragment bindings to []');
+  assert.deepEqual(
+    resolved0.map((b) => b.binding),
+    [128, 129, 130]
+  );
+  assert.equal(resolved0[0].minBindingSize, 560);
+
+  // Also test when FS is completely deleted from shaderModules and only reflection + meta exist.
+  const pipeId2 = 118337;
+  proc._pipelineMeta.set(pipeId2, { id: pipeId2, vsShaderId: vsId, fsShaderId: 99999 });
+  handler.renderPipelineAutoLayoutMeta.set(pipeId2, {
+    id: pipeId2,
+    vsId,
+    fsId: 99999,
+    layoutId: 50,
+    autoLayoutRemap: true,
+    wgslBindings: [{ binding: 128, kind: 'uniform', minBindingSize: 48 }],
+  });
+  const resolvedDestroyed = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, false, pipeId2, 0);
+  assert.equal(resolvedDestroyed.length, 1);
+  assert.equal(resolvedDestroyed[0].binding, 128);
+  assert.equal(resolvedDestroyed[0].minBindingSize, 48);
+
+  // Also test when FS is evicted with empty meta.wgslBindings but stage reflection exists on proc.reflectionRegistry.
+  const pipeId3 = 118338;
+  const fsId3 = 9003;
+  proc.shaderModules.set(fsId3, {
+    id: fsId3,
+    stage: 1,
+    code: null,
+    module: null,
+    resolvedHash: '0x506caf14b6e87ffe',
+  });
+  proc.reflectionRegistry = {
+    getStageReflection(hash) {
+      if (hash === '0x506caf14b6e87ffe') {
+        return {
+          bindings: [
+            { group: 0, binding: 128, kind: 'uniform', min_binding_size_bytes: 560 },
+            { group: 0, binding: 129, kind: 'texture', sample_type: 'float', view_dimension: '2d' },
+          ],
+        };
+      }
+      return null;
+    },
+  };
+  proc._pipelineMeta.set(pipeId3, { id: pipeId3, vsShaderId: vsId, fsShaderId: fsId3 });
+  handler.renderPipelineAutoLayoutMeta.set(pipeId3, {
+    id: pipeId3,
+    vsId,
+    fsId: fsId3,
+    layoutId: 50,
+    autoLayoutRemap: true,
+    wgslBindings: [],
+  });
+  const resolvedRefl = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, false, pipeId3, 0);
+  assert.equal(resolvedRefl.length, 2, 'evicted FS must fall back to stage reflection');
+  assert.equal(resolvedRefl[0].binding, 128);
+  assert.equal(resolvedRefl[0].minBindingSize, 560);
+  assert.equal(resolvedRefl[1].binding, 129);
+});

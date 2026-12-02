@@ -26,6 +26,7 @@
   const DEFAULT_BROWSER_INTER_COMPILE_YIELD_MS = 16;
   const DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS = 48;
   const DEFAULT_BROWSER_SLOW_COMPILE_THRESHOLD_MS = 100;
+  const DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES = 192 * 1024;
 
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
@@ -1190,6 +1191,11 @@
       asyncCacheOpts.slowCompileThresholdMs = opts.slowCompileThresholdMs;
     } else if (isBrowser) {
       asyncCacheOpts.slowCompileThresholdMs = DEFAULT_BROWSER_SLOW_COMPILE_THRESHOLD_MS;
+    }
+    if (opts && opts.megaShaderWgslBytes !== undefined) {
+      asyncCacheOpts.megaShaderWgslBytes = opts.megaShaderWgslBytes;
+    } else if (isBrowser) {
+      asyncCacheOpts.megaShaderWgslBytes = DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES;
     }
     return asyncCacheOpts;
   }
