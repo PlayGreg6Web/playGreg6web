@@ -102,6 +102,7 @@
     EMPTY_ARRAY,
     VERTEX_FORMAT_BYTE_SIZES,
     MAX_SAFE_INTEGER_BIGINT,
+    U32_MAX,
     ReflectionError,
     ManifestValidationError,
     BindingConflictError,
@@ -567,17 +568,28 @@
     return isNonNegativeInt(userSgpr) && isValidCbvIndexStride(idxOff.stride);
   }
 
-  function isNormalizedCbvSpec(spec) {
-    if (!isPlainObject(spec) || !isPlainObject(spec.cbv)) return false;
-    const cbv = spec.cbv;
-    if (!isNonNegativeInt(cbv.userSgpr)) return false;
+  function isValidCbvRef(cbv) {
+    if (!isPlainObject(cbv) || !isNonNegativeInt(cbv.userSgpr)) return false;
     if (cbv.kind === 'table') {
-      if (!isNonNegativeInt(cbv.tableByteOffset)) return false;
-    } else if (cbv.kind !== 'root_descriptor' && cbv.kind !== 'root_constants') {
-      return false;
+      return isNonNegativeInt(cbv.tableByteOffset);
     }
+    return cbv.kind === 'root_descriptor' || cbv.kind === 'root_constants';
+  }
+
+  function isNormalizedCbvSpec(spec, allowCbvIndexOffset = true) {
+    if (!isPlainObject(spec) || !isValidCbvRef(spec.cbv)) return false;
     const idxOff = spec.indexOffset !== undefined ? spec.indexOffset : spec.index_offset;
-    if (idxOff !== undefined && idxOff !== null && !isNormalizedIndexOffset(idxOff)) {
+    const cbvIdxOff =
+      spec.cbvIndexOffset !== undefined ? spec.cbvIndexOffset : spec.cbv_index_offset;
+    const hasIdxOff = idxOff !== undefined && idxOff !== null;
+    const hasCbvIdxOff = cbvIdxOff !== undefined;
+    if (hasCbvIdxOff) {
+      if (!allowCbvIndexOffset) return false;
+      if (hasIdxOff) return false;
+      if (!isPlainObject(cbvIdxOff)) return false;
+      if (!isValidCbvIndexStride(cbvIdxOff.stride)) return false;
+      if (!isNormalizedCbvSpec(cbvIdxOff, false)) return false;
+    } else if (hasIdxOff && !isNormalizedIndexOffset(idxOff)) {
       return false;
     }
     return (
@@ -763,7 +775,18 @@
     return `table + ${cbv.tableByteOffset} at s${cbv.userSgpr}`;
   }
 
-  function formatCbvOffset(spec) {
+  function formatCbvOffset(spec, depth = 0) {
+    if (depth === 0) {
+      const cbvIdxOff =
+        spec.cbvIndexOffset !== undefined ? spec.cbvIndexOffset : spec.cbv_index_offset;
+      if (cbvIdxOff) {
+        const outerStr = `cb(${formatCbvDesc(cbvIdxOff.cbv)})${formatCbvOffset(cbvIdxOff, 1)}`;
+        if (cbvIdxOff.stride === 1) {
+          return `[${spec.byteOffset} + (${outerStr} & ~3)]`;
+        }
+        return `[${spec.byteOffset} + ${outerStr} * ${cbvIdxOff.stride}]`;
+      }
+    }
     const idxOff = spec.indexOffset !== undefined ? spec.indexOffset : spec.index_offset;
     if (idxOff) {
       const idxSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
@@ -983,11 +1006,272 @@
     return compute ? COMPUTE_USER_DATA_BASE : GRAPHICS_USER_DATA_BASE;
   }
 
-  function validateCbvDwordAgainstRootSignature(rs, cbvSpec, key, group, binding, kind, name, source, emit) {
+  const MAX_CBV_EFF_BYTE_OFFSET = Number.MAX_SAFE_INTEGER - 4;
+
+  function isValidU32Number(val) {
+    return typeof val === 'number' && (val >>> 0) === val;
+  }
+
+  /**
+   * Scale a 32-bit descriptor-heap index to a byte offset with RDNA2 32-bit hardware wrap
+   * semantics matching `scaled_heap_index` in `runtime/gpu/descriptor_heap.cpp`.
+   *
+   * @param {number} index
+   * @param {number} shift
+   * @param {number} stride
+   * @returns {number}
+   */
+  function scaleHeapIndex(index, shift, stride) {
+    const u32Index = index >>> 0;
+    if (stride !== 0) {
+      return Math.imul(u32Index, stride >>> 0) >>> 0;
+    }
+    return (u32Index << shift) >>> 0;
+  }
+
+  function computeRcByteOffset(idxOff, readRootConstant, baseByteOffset) {
+    if (!isPlainObject(idxOff) || typeof readRootConstant !== 'function') {
+      return -1;
+    }
+    const idxSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
+    const idxStride = idxOff.stride;
+    if (!isNonNegativeInt(idxSgpr) || !isValidCbvIndexStride(idxStride)) {
+      return -1;
+    }
+    const rcVal = readRootConstant(idxSgpr);
+    if (!isValidU32Number(rcVal)) {
+      return -1;
+    }
+    const scaled = idxStride === 1 ? (rcVal & ~3) >>> 0 : rcVal * idxStride;
+    if (scaled > MAX_CBV_EFF_BYTE_OFFSET - baseByteOffset) {
+      return -1;
+    }
+    return baseByteOffset + scaled;
+  }
+
+  /**
+   * Zero-allocation, 64-bit safe-integer, overflow/bounds-checked evaluator for a normalized
+   * CBV dword descriptor (`cbv_indexed_*_heap`, `lane_indexed_*_heap.windowBase`, or depth-1
+   * `cbv_index_offset`), matching `cb_index_dword` in `runtime/gpu/descriptor_heap.cpp`.
+   *
+   * Returns the unsigned 32-bit dword (`0..0xFFFFFFFF`) or `null` on missing CBV/root constant,
+   * invalid/mutually-exclusive/nested spec, or 64-bit safe-integer overflow.
+   *
+   * @param {object} cbvSpec
+   * @param {(cbv: object, byteOffset: number) => number | null | undefined} readCbvDword
+   * @param {((userSgpr: number) => number | null | undefined) | null} [readRootConstant]
+   * @returns {number | null}
+   */
+  function evaluateCbvDword(cbvSpec, readCbvDword, readRootConstant = null) {
+    if (!isPlainObject(cbvSpec) || !isValidCbvRef(cbvSpec.cbv) || typeof readCbvDword !== 'function') {
+      return null;
+    }
+    const baseByteOffset = cbvSpec.byteOffset;
+    if (
+      !isNonNegativeInt(baseByteOffset) ||
+      baseByteOffset % 4 !== 0 ||
+      !isNonNegativeInt(cbvSpec.bitOffset) ||
+      cbvSpec.bitOffset > MAX_HEAP_INDEX_SHIFT ||
+      !isNonNegativeInt(cbvSpec.mask) ||
+      cbvSpec.mask === 0
+    ) {
+      return null;
+    }
+
+    const idxOff = cbvSpec.indexOffset !== undefined ? cbvSpec.indexOffset : cbvSpec.index_offset;
+    const cbvIdxOff =
+      cbvSpec.cbvIndexOffset !== undefined ? cbvSpec.cbvIndexOffset : cbvSpec.cbv_index_offset;
+    const hasIdxOff = idxOff !== undefined && idxOff !== null;
+    const hasCbvIdxOff = cbvIdxOff !== undefined;
+    if (hasIdxOff && hasCbvIdxOff) {
+      return null;
+    }
+
+    let effByteOffset = baseByteOffset;
+    if (hasCbvIdxOff) {
+      if (!isPlainObject(cbvIdxOff) || !isValidCbvRef(cbvIdxOff.cbv)) {
+        return null;
+      }
+      if (cbvIdxOff.cbvIndexOffset !== undefined || cbvIdxOff.cbv_index_offset !== undefined) {
+        return null;
+      }
+      const outerByteOffset = cbvIdxOff.byteOffset;
+      const outerBitOffset = cbvIdxOff.bitOffset;
+      const outerMask = cbvIdxOff.mask;
+      const outerStride = cbvIdxOff.stride;
+      if (
+        !isNonNegativeInt(outerByteOffset) ||
+        outerByteOffset % 4 !== 0 ||
+        !isNonNegativeInt(outerBitOffset) ||
+        outerBitOffset > MAX_HEAP_INDEX_SHIFT ||
+        !isNonNegativeInt(outerMask) ||
+        outerMask === 0 ||
+        !isValidCbvIndexStride(outerStride)
+      ) {
+        return null;
+      }
+      let outerEffOffset = outerByteOffset;
+      const outerIdxOff =
+        cbvIdxOff.indexOffset !== undefined ? cbvIdxOff.indexOffset : cbvIdxOff.index_offset;
+      if (outerIdxOff !== undefined && outerIdxOff !== null) {
+        outerEffOffset = computeRcByteOffset(outerIdxOff, readRootConstant, outerEffOffset);
+        if (outerEffOffset < 0) {
+          return null;
+        }
+      }
+      const outerDword = readCbvDword(cbvIdxOff.cbv, outerEffOffset);
+      if (!isValidU32Number(outerDword)) {
+        return null;
+      }
+      const outerVal = ((outerDword >>> outerBitOffset) & outerMask) >>> 0;
+      const scaled = outerStride === 1 ? (outerVal & ~3) >>> 0 : outerVal * outerStride;
+      if (scaled > MAX_CBV_EFF_BYTE_OFFSET - effByteOffset) {
+        return null;
+      }
+      effByteOffset += scaled;
+    } else if (hasIdxOff) {
+      effByteOffset = computeRcByteOffset(idxOff, readRootConstant, effByteOffset);
+      if (effByteOffset < 0) {
+        return null;
+      }
+    }
+
+    const innerDword = readCbvDword(cbvSpec.cbv, effByteOffset);
+    if (!isValidU32Number(innerDword)) {
+      return null;
+    }
+    return innerDword;
+  }
+
+  /**
+   * Zero-allocation evaluator for a normalized `cbv_indexed_*_heap` or `lane_indexed_*_heap`
+   * binding source into its unsigned 32-bit descriptor-heap byte offset, matching
+   * `heap_byte_offset` in `runtime/gpu/descriptor_heap.cpp`.
+   *
+   * @param {object} source
+   * @param {(cbv: object, byteOffset: number) => number | null | undefined} readCbvDword
+   * @param {((userSgpr: number) => number | null | undefined) | null} [readRootConstant]
+   * @param {number} [bias]
+   * @returns {number | null}
+   */
+  function evaluateCbvHeapByteOffset(source, readCbvDword, readRootConstant = null, bias = 0) {
+    if (!isPlainObject(source) || !isValidU32Number(bias)) {
+      return null;
+    }
+    const shift = source.shift;
+    const stride = source.stride;
+    if (!isNonNegativeInt(shift) || shift > MAX_HEAP_INDEX_SHIFT || !isNonNegativeInt(stride)) {
+      return null;
+    }
+    const kind = source.kind;
+    if (kind === 'cbv_indexed_resource_heap' || kind === 'cbv_indexed_sampler_heap') {
+      const innerDword = evaluateCbvDword(source, readCbvDword, readRootConstant);
+      if (innerDword === null) {
+        return null;
+      }
+      const innerVal = ((innerDword >>> source.bitOffset) & source.mask) >>> 0;
+      return scaleHeapIndex((innerVal + bias) >>> 0, shift, stride);
+    }
+    if (kind === 'lane_indexed_resource_heap' || kind === 'lane_indexed_sampler_heap') {
+      if (
+        !isNonNegativeInt(source.maxCount) ||
+        source.maxCount < 1 ||
+        source.maxCount > MAX_LANE_INDEXED_WINDOW
+      ) {
+        return null;
+      }
+      if (!source.hasWindowBase || !source.windowBase) {
+        return scaleHeapIndex(bias, shift, stride);
+      }
+      const wb = source.windowBase;
+      const innerDword = evaluateCbvDword(wb, readCbvDword, readRootConstant);
+      if (innerDword === null) {
+        return null;
+      }
+      const innerVal = ((innerDword >>> wb.bitOffset) & wb.mask) >>> 0;
+      return scaleHeapIndex((innerVal + bias) >>> 0, shift, stride);
+    }
+    return null;
+  }
+
+  function validateCbvDwordAgainstRootSignature(
+    rs,
+    cbvSpec,
+    key,
+    group,
+    binding,
+    kind,
+    name,
+    source,
+    emit,
+    allowCbvIndexOffset = true
+  ) {
     const cbv = cbvSpec.cbv;
     let resolvedIndexOffset = null;
+    let resolvedCbvIndexOffset = null;
     const idxOff = cbvSpec.indexOffset !== undefined ? cbvSpec.indexOffset : cbvSpec.index_offset;
-    if (idxOff !== undefined && idxOff !== null) {
+    const cbvIdxOff =
+      cbvSpec.cbvIndexOffset !== undefined ? cbvSpec.cbvIndexOffset : cbvSpec.cbv_index_offset;
+    const hasIdxOff = idxOff !== undefined && idxOff !== null;
+    const hasCbvIdxOff = cbvIdxOff !== undefined && cbvIdxOff !== null;
+    if (hasIdxOff && hasCbvIdxOff) {
+      emit(
+        group,
+        binding,
+        kind,
+        DIAGNOSTIC_CODES.INVALID_SOURCE,
+        'at most one of index_offset or cbv_index_offset',
+        { indexOffset: idxOff, cbvIndexOffset: cbvIdxOff },
+        `${key}: index_offset and cbv_index_offset are mutually exclusive`,
+        name,
+        source
+      );
+      return null;
+    }
+    if (hasCbvIdxOff) {
+      if (!allowCbvIndexOffset) {
+        emit(
+          group,
+          binding,
+          kind,
+          DIAGNOSTIC_CODES.INVALID_SOURCE,
+          'max cbv_index_offset depth 1',
+          cbvIdxOff,
+          `${key}: cbv_index_offset cannot be nested (max depth 1)`,
+          name,
+          source
+        );
+        return null;
+      }
+      const outerJoin = validateCbvDwordAgainstRootSignature(
+        rs,
+        cbvIdxOff,
+        key,
+        group,
+        binding,
+        kind,
+        name,
+        source,
+        emit,
+        false
+      );
+      if (!outerJoin) {
+        return null;
+      }
+      resolvedCbvIndexOffset = {
+        parameterIndex: outerJoin.parameterIndex,
+        cbvSource: outerJoin.cbvSource,
+        cbTableSlot: outerJoin.cbTableSlot,
+        byteOffset: cbvIdxOff.byteOffset,
+        bitOffset: cbvIdxOff.bitOffset,
+        mask: cbvIdxOff.mask,
+        stride: cbvIdxOff.stride,
+      };
+      if (outerJoin.indexOffset) {
+        resolvedCbvIndexOffset.indexOffset = outerJoin.indexOffset;
+        resolvedCbvIndexOffset.index_offset = outerJoin.indexOffset;
+      }
+    } else if (hasIdxOff) {
       const idxSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
       const idxStride = idxOff.stride;
       const coveringIdx = findRootParameterCovering(rs.parameters, idxSgpr);
@@ -1035,6 +1319,7 @@
       return null;
     }
     const pname = `root parameter ${param.index}`;
+    let joined;
     if (cbv.kind === 'root_descriptor') {
       if (param.type !== 'cbv') {
         emit(
@@ -1050,16 +1335,8 @@
         );
         return null;
       }
-      return resolvedIndexOffset
-        ? {
-            parameterIndex: param.index,
-            cbvSource: 'root_descriptor',
-            cbTableSlot: 0,
-            indexOffset: resolvedIndexOffset,
-          }
-        : { parameterIndex: param.index, cbvSource: 'root_descriptor', cbTableSlot: 0 };
-    }
-    if (cbv.kind === 'root_constants') {
+      joined = { parameterIndex: param.index, cbvSource: 'root_descriptor', cbTableSlot: 0 };
+    } else if (cbv.kind === 'root_constants') {
       if (param.type !== 'constants' || cbvSpec.byteOffset / 4 >= param.num32BitValues) {
         emit(
           group,
@@ -1074,57 +1351,51 @@
         );
         return null;
       }
-      return resolvedIndexOffset
-        ? {
-            parameterIndex: param.index,
-            cbvSource: 'root_constants',
-            cbTableSlot: 0,
-            indexOffset: resolvedIndexOffset,
-          }
-        : { parameterIndex: param.index, cbvSource: 'root_constants', cbTableSlot: 0 };
+      joined = { parameterIndex: param.index, cbvSource: 'root_constants', cbTableSlot: 0 };
+    } else {
+      // table CBV
+      const isSamplerTable = param.ranges.some((r) => r.type === 'sampler');
+      if (param.type !== 'table' || isSamplerTable) {
+        emit(
+          group,
+          binding,
+          kind,
+          DIAGNOSTIC_CODES.ROOT_PARAMETER_TYPE_MISMATCH,
+          'resource_table',
+          isSamplerTable ? 'sampler_table' : param.type,
+          `${key}: ${pname} is not a CBV_SRV_UAV descriptor table`,
+          name,
+          source
+        );
+        return null;
+      }
+      if (cbv.tableByteOffset % rs.tableSlotBytes !== 0) {
+        emit(
+          group,
+          binding,
+          kind,
+          DIAGNOSTIC_CODES.TABLE_OFFSET_UNALIGNED,
+          { tableSlotBytes: rs.tableSlotBytes },
+          { tableByteOffset: cbv.tableByteOffset, remainder: cbv.tableByteOffset % rs.tableSlotBytes },
+          `${key}: ${pname}: byte offset ${cbv.tableByteOffset} is not a descriptor boundary`,
+          name,
+          source
+        );
+        return null;
+      }
+      joined = {
+        parameterIndex: param.index,
+        cbvSource: 'table',
+        cbTableSlot: cbv.tableByteOffset / rs.tableSlotBytes,
+      };
     }
-    // table CBV
-    const isSamplerTable = param.ranges.some((r) => r.type === 'sampler');
-    if (param.type !== 'table' || isSamplerTable) {
-      emit(
-        group,
-        binding,
-        kind,
-        DIAGNOSTIC_CODES.ROOT_PARAMETER_TYPE_MISMATCH,
-        'resource_table',
-        isSamplerTable ? 'sampler_table' : param.type,
-        `${key}: ${pname} is not a CBV_SRV_UAV descriptor table`,
-        name,
-        source
-      );
-      return null;
+    if (resolvedIndexOffset) {
+      joined.indexOffset = resolvedIndexOffset;
     }
-    if (cbv.tableByteOffset % rs.tableSlotBytes !== 0) {
-      emit(
-        group,
-        binding,
-        kind,
-        DIAGNOSTIC_CODES.TABLE_OFFSET_UNALIGNED,
-        { tableSlotBytes: rs.tableSlotBytes },
-        { tableByteOffset: cbv.tableByteOffset, remainder: cbv.tableByteOffset % rs.tableSlotBytes },
-        `${key}: ${pname}: byte offset ${cbv.tableByteOffset} is not a descriptor boundary`,
-        name,
-        source
-      );
-      return null;
+    if (resolvedCbvIndexOffset) {
+      joined.cbvIndexOffset = resolvedCbvIndexOffset;
     }
-    return resolvedIndexOffset
-      ? {
-          parameterIndex: param.index,
-          cbvSource: 'table',
-          cbTableSlot: cbv.tableByteOffset / rs.tableSlotBytes,
-          indexOffset: resolvedIndexOffset,
-        }
-      : {
-          parameterIndex: param.index,
-          cbvSource: 'table',
-          cbTableSlot: cbv.tableByteOffset / rs.tableSlotBytes,
-        };
+    return joined;
   }
 
   function synthesizeMissingStaticSamplers(stageReflection, rootSignatureSpec = null, options = {}) {
@@ -1820,6 +2091,10 @@
               resolvedHeap.indexOffset = cbvJoin.indexOffset;
               resolvedHeap.index_offset = cbvJoin.indexOffset;
             }
+            if (cbvJoin.cbvIndexOffset) {
+              resolvedHeap.cbvIndexOffset = cbvJoin.cbvIndexOffset;
+              resolvedHeap.cbv_index_offset = cbvJoin.cbvIndexOffset;
+            }
           }
         }
       } else if (
@@ -1898,6 +2173,10 @@
             if (wbJoin && wbJoin.indexOffset) {
               resolvedHeap.indexOffset = wbJoin.indexOffset;
               resolvedHeap.index_offset = wbJoin.indexOffset;
+            }
+            if (wbJoin && wbJoin.cbvIndexOffset) {
+              resolvedHeap.cbvIndexOffset = wbJoin.cbvIndexOffset;
+              resolvedHeap.cbv_index_offset = wbJoin.cbvIndexOffset;
             }
           }
         }
@@ -3310,6 +3589,9 @@
     parseStageReflectionSidecar,
     isValidCbvIndexStride,
     formatBindingSourceKey,
+    scaleHeapIndex,
+    evaluateCbvDword,
+    evaluateCbvHeapByteOffset,
     buildBindGroupLayoutDescriptors,
     buildVertexBufferLayouts,
     diagnoseStageBindings,

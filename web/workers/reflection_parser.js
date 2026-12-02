@@ -739,6 +739,25 @@
     return rate;
   }
 
+  function buildCbvIndexOffsetInternKey(cio) {
+    if (!cio) return '';
+    const oCbv = cio.cbv;
+    const oTOff = oCbv.kind === 'table' ? oCbv.tableByteOffset : '';
+    const oIdx = cio.indexOffset;
+    const oIdxKey = oIdx ? `:${oIdx.userSgpr}:${oIdx.stride}` : '';
+    return `|cio:${oCbv.kind}:${oCbv.userSgpr}:${oTOff}:${cio.byteOffset}:${cio.bitOffset}:${cio.mask}:${cio.stride}${oIdxKey}`;
+  }
+
+  function freezeCbvIndexOffset(cio) {
+    if (cio.cbv) {
+      Object.freeze(cio.cbv);
+    }
+    if (cio.indexOffset) {
+      Object.freeze(cio.indexOffset);
+    }
+    Object.freeze(cio);
+  }
+
   /**
    * Deduplicate and freeze a normalized binding source object across stages in a parse-local pool,
    * eliminating thousands of identical `{ kind, ... }` wrapper objects on 9.5K-stage sidecars.
@@ -784,7 +803,8 @@
         const tOff = cbv.kind === 'table' ? cbv.tableByteOffset : '';
         const idxOff = source.indexOffset;
         const idxKey = idxOff ? `:${idxOff.userSgpr}:${idxOff.stride}` : '';
-        key = `${tag}:${cbv.kind}:${cbv.userSgpr}:${tOff}:${source.byteOffset}:${source.bitOffset}:${source.mask}:${source.shift}:${source.stride}${idxKey}`;
+        const cioKey = buildCbvIndexOffsetInternKey(source.cbvIndexOffset);
+        key = `${tag}:${cbv.kind}:${cbv.userSgpr}:${tOff}:${source.byteOffset}:${source.bitOffset}:${source.mask}:${source.shift}:${source.stride}${idxKey}${cioKey}`;
         break;
       }
       case 'lane_indexed_sampler_heap':
@@ -797,7 +817,8 @@
           const tOff = cbv.kind === 'table' ? cbv.tableByteOffset : '';
           const idxOff = wb.indexOffset;
           const idxKey = idxOff ? `:${idxOff.userSgpr}:${idxOff.stride}` : '';
-          wbKey = `1:${cbv.kind}:${cbv.userSgpr}:${tOff}:${wb.byteOffset}:${wb.bitOffset}:${wb.mask}${idxKey}`;
+          const cioKey = buildCbvIndexOffsetInternKey(wb.cbvIndexOffset);
+          wbKey = `1:${cbv.kind}:${cbv.userSgpr}:${tOff}:${wb.byteOffset}:${wb.bitOffset}:${wb.mask}${idxKey}${cioKey}`;
         }
         key = `${tag}:${source.maxCount}:${source.shift}:${source.stride}:${wbKey}`;
         break;
@@ -834,6 +855,9 @@
       if (source.indexOffset) {
         Object.freeze(source.indexOffset);
       }
+      if (source.cbvIndexOffset) {
+        freezeCbvIndexOffset(source.cbvIndexOffset);
+      }
     } else if (
       (source.kind === 'lane_indexed_sampler_heap' || source.kind === 'lane_indexed_resource_heap') &&
       source.windowBase
@@ -843,6 +867,9 @@
       }
       if (source.windowBase.indexOffset) {
         Object.freeze(source.windowBase.indexOffset);
+      }
+      if (source.windowBase.cbvIndexOffset) {
+        freezeCbvIndexOffset(source.windowBase.cbvIndexOffset);
       }
       Object.freeze(source.windowBase);
     }
@@ -1878,7 +1905,7 @@
     };
   }
 
-  function parseCbvDwordSpec(rawBody, path, subPrefix) {
+  function parseCbvDwordSpec(rawBody, path, subPrefix, allowCbvIndexOffset = true) {
     if (!isPlainObject(rawBody)) {
       throw new ManifestValidationError(
         'CBV dword descriptor must be an object',
@@ -1965,10 +1992,28 @@
       }
       mask = rawBody.mask;
     }
-    let indexOffset = null;
     const rawIndexOffset =
       rawBody.index_offset !== undefined ? rawBody.index_offset : rawBody.indexOffset;
-    if (rawIndexOffset !== undefined) {
+    const rawCbvIndexOffset =
+      rawBody.cbv_index_offset !== undefined ? rawBody.cbv_index_offset : rawBody.cbvIndexOffset;
+    const hasIndexOffset = rawIndexOffset !== undefined;
+    const hasCbvIndexOffset = rawCbvIndexOffset !== undefined;
+
+    if (hasCbvIndexOffset && !allowCbvIndexOffset) {
+      throw new ManifestValidationError(
+        'cbv_index_offset cannot be nested (max depth 1)',
+        resolveErrPath(path, `${subPrefix}.cbv_index_offset`)
+      );
+    }
+    if (hasIndexOffset && hasCbvIndexOffset) {
+      throw new ManifestValidationError(
+        'index_offset and cbv_index_offset are mutually exclusive',
+        resolveErrPath(path, subPrefix)
+      );
+    }
+
+    let indexOffset = null;
+    if (hasIndexOffset) {
       if (!isPlainObject(rawIndexOffset)) {
         throw new ManifestValidationError(
           'index_offset must be an object with user_sgpr and stride',
@@ -1998,6 +2043,41 @@
         stride: rawIdxStride,
       };
     }
+
+    let cbvIndexOffset = null;
+    if (hasCbvIndexOffset) {
+      if (!isPlainObject(rawCbvIndexOffset)) {
+        throw new ManifestValidationError(
+          'cbv_index_offset must be an object with cbv, byte_offset, and stride',
+          resolveErrPath(path, `${subPrefix}.cbv_index_offset`)
+        );
+      }
+      const outerSpec = parseCbvDwordSpec(
+        rawCbvIndexOffset,
+        path,
+        `${subPrefix}.cbv_index_offset`,
+        false
+      );
+      const rawOuterStride = rawCbvIndexOffset.stride;
+      if (!isValidCbvIndexStride(rawOuterStride)) {
+        throw new ManifestValidationError(
+          `cbv_index_offset.stride must be 1 or a positive dword-aligned (multiple of 4) uint32 safe integer, got ${JSON.stringify(rawOuterStride)}`,
+          resolveErrPath(path, `${subPrefix}.cbv_index_offset.stride`)
+        );
+      }
+      cbvIndexOffset = {
+        cbv: outerSpec.cbv,
+        byteOffset: outerSpec.byteOffset,
+        bitOffset: outerSpec.bitOffset,
+        mask: outerSpec.mask,
+        stride: rawOuterStride,
+      };
+      if (outerSpec.indexOffset !== undefined) {
+        cbvIndexOffset.indexOffset = outerSpec.indexOffset;
+        cbvIndexOffset.index_offset = outerSpec.indexOffset;
+      }
+    }
+
     const spec = {
       cbv,
       byteOffset: rawBody.byte_offset,
@@ -2007,6 +2087,10 @@
     if (indexOffset !== null) {
       spec.indexOffset = indexOffset;
       spec.index_offset = indexOffset;
+    }
+    if (cbvIndexOffset !== null) {
+      spec.cbvIndexOffset = cbvIndexOffset;
+      spec.cbv_index_offset = cbvIndexOffset;
     }
     return spec;
   }
@@ -2048,6 +2132,10 @@
     if (spec.indexOffset !== undefined) {
       out.indexOffset = spec.indexOffset;
       out.index_offset = spec.indexOffset;
+    }
+    if (spec.cbvIndexOffset !== undefined) {
+      out.cbvIndexOffset = spec.cbvIndexOffset;
+      out.cbv_index_offset = spec.cbvIndexOffset;
     }
     return out;
   }
@@ -2148,8 +2236,8 @@
    * - `{"sampler_heap": {"base_user_sgpr", "stride", "index": {"user_sgpr", "shift"}}}`
    * - `{"resource_heap": {"base_user_sgpr", "stride", "index": {"user_sgpr", "shift"}}}`
    * - `{"resource_heap": true}` (or `{"user_sgpr", "resource_heap": true}`)
-   * - `{"cbv_indexed_resource_heap" | "cbv_indexed_sampler_heap": {"cbv", "byte_offset", "shift", "bit_offset"?, "mask"?, "stride"?, "index_offset"?: {"user_sgpr", "stride"}}}`
-   * - `{"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {"max_count", "shift", "stride"?, "window_base"?: {"cbv", "byte_offset", "bit_offset"?, "mask"?, "index_offset"?: {"user_sgpr", "stride"}}}}`
+   * - `{"cbv_indexed_resource_heap" | "cbv_indexed_sampler_heap": {"cbv", "byte_offset", "shift", "bit_offset"?, "mask"?, "stride"?, "index_offset"?: {"user_sgpr", "stride"} | "cbv_index_offset"?: {"cbv", "byte_offset", "bit_offset"?, "mask"?, "stride", "index_offset"?}}}`
+   * - `{"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {"max_count", "shift", "stride"?, "window_base"?: {"cbv", "byte_offset", "bit_offset"?, "mask"?, "index_offset"? | "cbv_index_offset"?}}}`
    * - `{"inline_sampler": {"sdwords": [d0, d1, d2, d3]}}`
    * - `{"unresolved": true | "<reason>"}` (version >= 3; rejected for writable `storage` / `storage_texture`)
    * - `{"rt_arena": true}` (group 3, bindings 16..21)
