@@ -1024,3 +1024,39 @@ test('Fix 2(e): unfixable texture alias logs a one-time diagnostic warning with 
   assert.equal(diagWarnings.length, 2);
   assert.match(diagWarnings[1], /unfixableTexMs/);
 });
+
+test('Fix 1(a3): autoLayoutRemap render pipeline with remapped @group(0) in activeGroupBindGroups executes DrawIndirect when ps.group0Entry is null', () => {
+  const gpu = createDawnValidatorGpu();
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'rgba8unorm' });
+  const handler = installRenderStatePackets(processor);
+
+  const vsWgsl = '@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }';
+  const fsWgsl =
+    '@group(0) @binding(0) var<uniform> u0: vec4<f32>;\n' +
+    '@fragment fn fs_main() -> @location(0) vec4<f32> { return u0; }';
+
+  const stream = concat(
+    createShaderPacket(1, 0, vsWgsl),
+    createShaderPacket(2, 1, fsWgsl),
+    // Explicit layout 10 expects a texture at binding 0 (incompatible with WGSL uniform u0 -> forces layout:'auto' remap!)
+    createBindGroupLayoutPacket(10, [{ binding: 0, visibility: 2, type: 2, subtype: 0, dimension: 2 }]),
+    createPipelineLayoutPacket(11, [10]),
+    createRenderPipeline2Packet({ id: 200, vsId: 1, fsId: 2, layoutId: 11 }),
+    createBufferPacket(30, 0x48, 64), // UNIFORM | COPY_DST
+    createBindGroup2Packet(40, 10, [{ binding: 0, type: 0, id: 30, offset: 0, size: 64 }]),
+    createBufferPacket(50, 0x108, 64), // INDIRECT | COPY_DST
+    beginRenderPassPacket({ colors: [{ textureId: SWAPCHAIN_TEXTURE_ID, loadOp: 2, storeOp: 1 }] }),
+    setPipelinePacket(200),
+    setBindGroup2Packet(0, 40),
+    drawIndirectPacket(50, 0),
+    endRenderPassPacket(),
+    presentPacket()
+  );
+
+  processor.executeCommandBuffer(stream);
+  assert.equal(handler.stats.errors, 0, handler.lastError);
+  assert.deepEqual(gpu.validationErrors, [], `Expected 0 Dawn errors, got: ${gpu.validationErrors.join('; ')}`);
+  const drawIndirectOps = gpu.renderPasses.flatMap((p) => p.ops.filter((o) => o.op === 'drawIndirect'));
+  assert.equal(drawIndirectOps.length, 1, 'Expected autoLayoutRemap DrawIndirect to execute with remapped @group(0)');
+  assert.equal(processor._unboundBindGroupCount, 0, 'Must not falsely skip autoLayoutRemap DrawIndirect as unbound @group(0)');
+});

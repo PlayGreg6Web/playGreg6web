@@ -6917,7 +6917,16 @@
         }
         return;
       }
-      const hasLiveGroup0 = Boolean(group0Entry && group0Entry.bindGroup);
+      const activeBg0 =
+        (ps.activeGroupBindGroups && ps.activeGroupBindGroups[0]) ||
+        (processor._activePassState &&
+          processor._activePassState.bindGroups &&
+          processor._activePassState.bindGroups[0]) ||
+        null;
+      const hasLiveGroup0 = Boolean(
+        (group0Entry && group0Entry.bindGroup) ||
+          (activeBg0 && activeBg0 !== SENTINEL_BOUND_BIND_GROUP && activeBg0.destroyed !== true)
+      );
       if (pipeMeta && pipeMeta.expectsGroup0 && !hasLiveGroup0) {
         processor._unboundBindGroupCount += 1;
         processor._skippedDrawCount += 1;
