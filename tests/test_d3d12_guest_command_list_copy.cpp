@@ -1194,6 +1194,266 @@ void test_unresolved_binding_fallback_reason_recording() {
     h.release({ib_res, pso_e, pso_d, pso_c, pso_b, pso_a, srv_heap, rtv_heap, rt, list, alloc, dev});
 }
 
+void test_ia_root_om_dedup_clearstate_and_rectlist_expansion() {
+    namespace d3d = playgta6::gpu::d3d12_state;
+    Harness h;
+
+    const std::array<uint8_t, 16> vs_bytes = {'V', 'S', 'D', 'D', 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+    const std::array<uint8_t, 16> ps_bytes = {'P', 'S', 'D', 'D', 120, 110, 100, 90, 80, 70, 60, 50, 40, 30, 20, 10};
+    const uint64_t vs_va = h.put_bytes(vs_bytes.data(), vs_bytes.size());
+    const uint64_t ps_va = h.put_bytes(ps_bytes.data(), ps_bytes.size());
+    const uint64_t vs_id = dg::shader_identity(vs_bytes.data(), vs_bytes.size());
+    const uint64_t ps_id = dg::shader_identity(ps_bytes.data(), ps_bytes.size());
+
+    auto pack = std::make_shared<gpu::ShaderPackIndex>();
+    pack->emplace(vs_id, gpu::PackStage::Vertex);
+    pack->emplace(ps_id, gpu::PackStage::Fragment);
+    auto refl = std::make_shared<gpu::StageReflectionIndex>();
+    gpu::StageReflection empty_refl{};
+    refl->emplace(vs_id, empty_refl);
+    refl->emplace(ps_id, empty_refl);
+
+    dg::DeviceOptions opts{};
+    opts.defer_gpu_objects = true;
+    opts.shader_pack = pack;
+    opts.stage_reflection = refl;
+    opts.bridge.features = pso::WgpuFeature::TextureCompressionBc | pso::WgpuFeature::Bgra8UnormStorage;
+    opts.sink = [&h](const uint8_t* bytes, size_t size) {
+        h.captured.insert(h.captured.end(), bytes, bytes + size);
+    };
+    dx::set_device_options(opts);
+
+    const uint64_t dev = h.create_device();
+    const uint64_t q = h.create_queue(dev);
+    const uint64_t alloc = h.create_allocator(dev);
+    const uint64_t list = h.create_list(dev, alloc);
+    com::Ref<dg::Device> hdev = dx::current_device();
+
+    // Two RTV textures + RTV heap (slot 0 will be overwritten later to verify heap-generation invalidation).
+    const uint64_t rt_a = h.create_committed(dev, tex2d_desc(128, 64, 28, dg::ResourceFlags::AllowRenderTarget));
+    const uint64_t rt_b = h.create_committed(dev, tex2d_desc(64, 32, 28, dg::ResourceFlags::AllowRenderTarget));
+    dg::GuestDescriptorHeapDesc rtv_hd{};
+    rtv_hd.Type = 2;
+    rtv_hd.NumDescriptors = 2;
+    const uint64_t rtv_heap_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev, 14, {h.put(rtv_hd), h.put(dg::IID_ID3D12DescriptorHeap), rtv_heap_out})) == 0);
+    uint64_t rtv_heap = 0;
+    CHECK(com::read_guest(rtv_heap_out, rtv_heap));
+    com::detail::Resolved rtv_res{};
+    CHECK(com::detail::lookup_interface(rtv_heap, &rtv_res));
+    auto* rtv_hobj = static_cast<dg::DescriptorHeap*>(rtv_res.object.get());
+    const uint64_t rtv0_cpu = rtv_hobj->heap()->cpu_handle(0).ptr;
+    h.vcall(dev, 20 /* CreateRenderTargetView */, {rt_a, 0, rtv0_cpu});
+    const uint64_t rtv0_va = h.put(rtv0_cpu);
+
+    // Shader-visible CBV/SRV/UAV heap + root signature with 1 table + 1 root CBV.
+    dg::GuestDescriptorHeapDesc srv_hd{};
+    srv_hd.Type = 0;
+    srv_hd.NumDescriptors = 4;
+    srv_hd.Flags = 1;
+    const uint64_t srv_heap_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev, 14, {h.put(srv_hd), h.put(dg::IID_ID3D12DescriptorHeap), srv_heap_out})) == 0);
+    uint64_t srv_heap = 0;
+    CHECK(com::read_guest(srv_heap_out, srv_heap));
+    com::detail::Resolved srv_res{};
+    CHECK(com::detail::lookup_interface(srv_heap, &srv_res));
+    const uint64_t srv_gpu0 = static_cast<dg::DescriptorHeap*>(srv_res.object.get())->heap()->gpu_handle(0).ptr;
+    const uint64_t srv_heap_arr = h.put(srv_heap);
+
+    d3d::RootSignatureDesc rsd{};
+    {
+        d3d::RootParameterDesc rp0{};
+        rp0.parameter_type = d3d::RootParameterType::DescriptorTable;
+        d3d::DescriptorRangeDesc range{};
+        range.range_type = d3d::DescriptorRangeType::Srv;
+        range.num_descriptors = 1;
+        rp0.ranges.push_back(range);
+        rsd.parameters.push_back(rp0);
+
+        d3d::RootParameterDesc rp1{};
+        rp1.parameter_type = d3d::RootParameterType::Cbv;
+        rsd.parameters.push_back(rp1);
+    }
+    auto rs_impl = std::make_unique<d3d::RootSignature>();
+    CHECK(d3d::RootSignature::build(rsd, rs_impl.get()).ok());
+    auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                    dg::device_ref(hdev.get()), std::move(rs_impl));
+
+    // Upload buffers for VB, IB, and CBV.
+    dg::GuestResourceDesc buf_desc{};
+    buf_desc.Dimension = dg::ResourceDimension::Buffer;
+    buf_desc.Width = 256;
+    buf_desc.Height = 1;
+    buf_desc.DepthOrArraySize = 1;
+    buf_desc.MipLevels = 1;
+    buf_desc.SampleCount = 1;
+    buf_desc.Layout = 1;
+    auto create_upload_buf = [&]() -> uint64_t {
+        dg::GuestHeapProperties hp{};
+        hp.Type = 2;  // UPLOAD
+        const uint64_t out = h.put<uint64_t>(0);
+        CHECK(static_cast<int32_t>(
+                  h.vcall(dev, 27, {h.put(hp), 0, h.put(buf_desc), 0x1, 0, h.put(dg::IID_ID3D12Resource), out})) == 0);
+        uint64_t r = 0;
+        CHECK(com::read_guest(out, r));
+        return r;
+    };
+    const uint64_t vb_res = create_upload_buf();
+    const uint64_t ib_res = create_upload_buf();
+    const uint64_t cb_res = create_upload_buf();
+    dg::Resource* vb_host = host_resource(vb_res);
+    dg::Resource* ib_host = host_resource(ib_res);
+    dg::Resource* cb_host = host_resource(cb_res);
+    CHECK(vb_host != nullptr && ib_host != nullptr && cb_host != nullptr);
+
+    // Populate 3 vertices of a rectangle (v0=(0,0), v1=(1,0), v2=(1,1)) -> implied corner v3 = v0+v2-v1 = (0,1).
+    const float rect_verts[6] = {0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    CHECK(com::write_guest(vb_host->cpu_address(), rect_verts, sizeof(rect_verts)));
+
+    // Graphics PSO with 1 per-vertex FLOAT2 input element at slot 0.
+    const char sem[] = "POSITION";
+    const uint64_t sem_va = h.put_bytes(sem, sizeof(sem));
+    dg::GuestInputElementDesc ied{};
+    ied.SemanticName = sem_va;
+    ied.SemanticIndex = 0;
+    ied.Format = 16;  // R32G32_FLOAT
+    ied.InputSlot = 0;
+    ied.AlignedByteOffset = 0;
+    ied.InputSlotClass = 0;  // PerVertexData
+    const uint64_t ied_va = h.put(ied);
+
+    dg::GuestGraphicsPipelineStateDesc g{};
+    g.pRootSignature = rs->identity();
+    g.VS = {vs_va, vs_bytes.size()};
+    g.PS = {ps_va, ps_bytes.size()};
+    g.InputLayout = {ied_va, 1};
+    g.NumRenderTargets = 1;
+    g.RTVFormats[0] = 28;
+    g.SampleMask = 0xFFFFFFFFu;
+    g.SampleCount = 1;
+    g.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+    g.RasterizerState.FillMode = 3;
+    g.RasterizerState.CullMode = 1;
+    g.RasterizerState.DepthClipEnable = 1;
+    g.PrimitiveTopologyType = 3;  // Triangle
+    const uint64_t pso_out = h.put<uint64_t>(0);
+    CHECK(hdev->create_graphics_pso(g, dg::IID_ID3D12PipelineState, com::OutPtr{pso_out}) == dg::kSOk);
+    uint64_t pso_ptr = 0;
+    CHECK(com::read_guest(pso_out, pso_ptr) && pso_ptr != 0);
+
+    const dg::GuestVertexBufferView vbv{vb_host->gpu_va(), 256, 8};
+    const dg::GuestIndexBufferView ibv{ib_host->gpu_va(), 64, 57 /* R16_UINT */};
+    const uint64_t vbv_va = h.put(vbv);
+    const uint64_t ibv_va = h.put(ibv);
+    const pso::D3D12Viewport vp{4.0f, 4.0f, 120.0f, 60.0f, 0.0f, 1.0f};
+    const pso::D3D12Rect sc{4, 4, 124, 64};
+    const uint64_t vp_va = h.put(vp);
+    const uint64_t sc_va = h.put(sc);
+
+    CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, pso_ptr})) == 0);
+    h.vcall(list, 32 /* SetDescriptorHeaps */, {1, srv_heap_arr});
+    h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+    h.vcall(list, 36 /* SetGraphicsRootDescriptorTable */, {0, srv_gpu0});
+    h.vcall(list, 42 /* SetGraphicsRootConstantBufferView */, {1, cb_host->gpu_va()});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv0_va, 0, 0});
+    h.vcall(list, 20 /* IASetPrimitiveTopology */, {4 /* TriangleList */});
+    h.vcall(list, 48 /* IASetVertexBuffers */, {0, 1, vbv_va});
+    h.vcall(list, 47 /* IASetIndexBuffer */, {ibv_va});
+    h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+    h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    h.vcall(list, 13 /* DrawIndexedInstanced */, {3, 1, 0, 0, 0});
+
+    // Repeat every state call identically 8 times: must emit ZERO redundant SetPipeline /
+    // SetVertexBuffer / SetIndexBuffer / SetViewport / SetScissorRect packets inside the pass.
+    for (int rep = 0; rep < 8; ++rep) {
+        h.vcall(list, 25 /* SetPipelineState */, {pso_ptr});
+        h.vcall(list, 32 /* SetDescriptorHeaps */, {1, srv_heap_arr});
+        h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+        h.vcall(list, 36 /* SetGraphicsRootDescriptorTable */, {0, srv_gpu0});
+        h.vcall(list, 42 /* SetGraphicsRootConstantBufferView */, {1, cb_host->gpu_va()});
+        h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv0_va, 0, 0});
+        h.vcall(list, 20 /* IASetPrimitiveTopology */, {4});
+        h.vcall(list, 48 /* IASetVertexBuffers */, {0, 1, vbv_va});
+        h.vcall(list, 47 /* IASetIndexBuffer */, {ibv_va});
+        h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+        h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    }
+    h.vcall(list, 13 /* DrawIndexedInstanced */, {3, 1, 0, 0, 0});
+
+    // Overwrite RTV descriptor slot 0 to point at smaller rt_b (64x32): heap generation bumps, so
+    // OMSetRenderTargets with the SAME CPU handle rtv0_va MUST NOT be falsely deduplicated!
+    h.vcall(dev, 20 /* CreateRenderTargetView */, {rt_b, 0, rtv0_cpu});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv0_va, 0, 0});
+    h.vcall(list, 13 /* DrawIndexedInstanced */, {3, 1, 0, 0, 0});
+
+    // ClearState resets dynamic IA/root/OM state; re-binding identical VB/IB/topology/RT + rect-list
+    // expansion must re-emit cleanly without stale dedup state.
+    h.vcall(list, 11 /* ClearState */, {pso_ptr});
+    h.vcall(list, 32 /* SetDescriptorHeaps */, {1, srv_heap_arr});
+    h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv0_va, 0, 0});
+    h.vcall(list, 48 /* IASetVertexBuffers */, {0, 1, vbv_va});
+    h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+    h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    h.vcall(list, 20 /* IASetPrimitiveTopology */, {17 /* kTopologyRectList */});
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
+    CHECK(static_cast<int32_t>(h.vcall(list, 9 /* Close */)) == 0);
+
+    const size_t mark = h.captured.size();
+    h.execute(q, {list});
+    const std::vector<Packet> pkts = parse_packets(h.captured, mark);
+
+    // 2 render passes: pass 1 (rt_a: 2 indexed draws), pass 2 (rt_b: 1 indexed draw + 1 expanded rect-list draw).
+    CHECK(count_op(pkts, GpuOpcode::BeginRenderPass) == 2);
+    CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 3);
+    CHECK(count_op(pkts, GpuOpcode::Draw) == 1);
+    // SetPipeline / SetIndexBuffer / SetViewport / SetScissorRect emitted once per pass (2 total).
+    CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 2);
+    CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 2);
+    CHECK(count_op(pkts, GpuOpcode::SetViewport) == 2);
+    CHECK(count_op(pkts, GpuOpcode::SetScissorRect) == 2);
+    // Verify rt_b pass re-clamped viewport (4,4,120,60) -> (4,4,60,28) after RTV descriptor overwrite.
+    bool saw_clamped_vp = false;
+    bool saw_clamped_sc = false;
+    // Verify rect-list draw expanded 3 vertices -> 6 vertices and uploaded implied corner (0.0, 1.0).
+    bool saw_rect_draw6 = false;
+    bool saw_rect_corner_v3 = false;
+    for (const Packet& p : pkts) {
+        if (p.opcode == GpuOpcode::SetViewport) {
+            const auto v = payload_as<GpuSetViewportPayload>(p);
+            if (v.x == 4.0f && v.y == 4.0f && v.width == 60.0f && v.height == 28.0f) {
+                saw_clamped_vp = true;
+            }
+        } else if (p.opcode == GpuOpcode::SetScissorRect) {
+            const auto sr = payload_as<GpuSetScissorRectPayload>(p);
+            if (sr.x == 4 && sr.y == 4 && sr.width == 60 && sr.height == 28) {
+                saw_clamped_sc = true;
+            }
+        } else if (p.opcode == GpuOpcode::Draw) {
+            const auto d = payload_as<GpuDrawPayload>(p);
+            if (d.vertex_count == 6 && d.instance_count == 1) {
+                saw_rect_draw6 = true;
+            }
+        } else if (p.opcode == GpuOpcode::WriteBuffer) {
+            const auto wb = payload_as<GpuWriteBufferPayload>(p);
+            if (wb.data_len == 48u && p.payload.size() >= sizeof(wb) + 48u) {
+                float verts[12] = {};
+                std::memcpy(verts, p.payload.data() + sizeof(wb), sizeof(verts));
+                // Expanded vertices: v0, v1, v2, v2, v3, v0 -> v3 is at index [8..9] = (0.0f, 1.0f).
+                if (verts[8] == 0.0f && verts[9] == 1.0f && verts[4] == 1.0f && verts[5] == 1.0f) {
+                    saw_rect_corner_v3 = true;
+                }
+            }
+        }
+    }
+    CHECK(saw_clamped_vp);
+    CHECK(saw_clamped_sc);
+    CHECK(saw_rect_draw6);
+    CHECK(saw_rect_corner_v3);
+
+    h.release({pso_ptr, cb_res, ib_res, vb_res, srv_heap, rtv_heap, rt_b, rt_a, list, alloc, q, dev});
+}
+
 }  // namespace
 
 int main() {
@@ -1205,6 +1465,7 @@ int main() {
     test_transcode_copy_bc_uint();
     test_hotpath_state_dedup_and_aux_lifecycle();
     test_unresolved_binding_fallback_reason_recording();
+    test_ia_root_om_dedup_clearstate_and_rectlist_expansion();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test failure(s) in test_d3d12_guest_command_list_copy\n", g_failures);
         return 1;

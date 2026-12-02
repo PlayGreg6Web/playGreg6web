@@ -7,9 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_set>
 
 #include "gpu/d3d12_guest_resources.h"
@@ -305,12 +305,6 @@ std::string hex(uint64_t v) {
 }
 
 template <typename T>
-bool read_n(uint64_t va, uint32_t count, std::vector<T>* out) {
-    out->assign(count, T{});
-    return count == 0 || (va != 0 && com::read_guest(va, out->data(), sizeof(T) * count));
-}
-
-template <typename T>
 bool read_n_into(uint64_t va, uint32_t count, T* out) {
     return count == 0 || (va != 0 && com::read_guest(va, out, sizeof(T) * count));
 }
@@ -473,6 +467,106 @@ static_assert(sizeof(GuestBarrierGroup) == 16);
 // Per-CommandList auxiliary state for G79 (kept in this TU to preserve d3d12_guest_resources.h unchanged).
 struct CommandListAux {
     static constexpr size_t kMaxCachedSrvTables = 16;
+    static constexpr size_t kMaxRetainedScratchBytes = size_t{2} << 20;
+
+    // Flat open-addressed pointer set for O(1) deduplication of CommandList::pinned_ entries.
+    // Reused across recordings with O(used) clear and bounded retention.
+    struct PinnedObjectSet {
+        std::vector<const com::ComObject*> slots;
+        std::vector<uint32_t> occupied;
+
+        static size_t hash_ptr(const com::ComObject* p) noexcept {
+            uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdULL;
+            x ^= x >> 33;
+            x *= 0xc4ceb9fe1a85ec53ULL;
+            x ^= x >> 33;
+            return static_cast<size_t>(x);
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<const com::ComObject*> next(new_cap, nullptr);
+            const size_t mask = new_cap - 1u;
+            occupied.clear();
+            for (const com::ComObject* p : slots) {
+                if (p == nullptr) {
+                    continue;
+                }
+                size_t pos = hash_ptr(p) & mask;
+                while (next[pos] != nullptr) {
+                    pos = (pos + 1u) & mask;
+                }
+                next[pos] = p;
+                occupied.push_back(static_cast<uint32_t>(pos));
+            }
+            slots.swap(next);
+        }
+
+        bool insert(const com::ComObject* p) {
+            if (p == nullptr) {
+                return false;
+            }
+            if (slots.empty()) {
+                slots.assign(128u, nullptr);
+            } else if ((occupied.size() + 1u) * 10u >= slots.size() * 7u) {
+                rehash(slots.size() * 2u);
+            }
+            const size_t mask = slots.size() - 1u;
+            size_t pos = hash_ptr(p) & mask;
+            for (;;) {
+                const com::ComObject* cur = slots[pos];
+                if (cur == nullptr) {
+                    slots[pos] = p;
+                    occupied.push_back(static_cast<uint32_t>(pos));
+                    return true;
+                }
+                if (cur == p) {
+                    return false;
+                }
+                pos = (pos + 1u) & mask;
+            }
+        }
+
+        void clear() noexcept {
+            if (!slots.empty()) {
+                if (occupied.size() * 4u >= slots.size()) {
+                    std::fill(slots.begin(), slots.end(), nullptr);
+                } else {
+                    for (const uint32_t idx : occupied) {
+                        slots[idx] = nullptr;
+                    }
+                }
+            }
+            occupied.clear();
+            constexpr size_t kMaxRetainedSlots = 4096u;
+            if (slots.size() > kMaxRetainedSlots) {
+                std::vector<const com::ComObject*>().swap(slots);
+                std::vector<uint32_t>().swap(occupied);
+            }
+        }
+    };
+
+    struct OmRenderTargetCache {
+        bool valid = false;
+        uint32_t rtv_count = 0;
+        std::array<uint64_t, 8> rtv_handles{};
+        std::array<const d3d::DescriptorHeap*, 8> rtv_heaps{};
+        std::array<uint64_t, 8> rtv_gens{};
+        uint64_t dsv_handle = 0;
+        const d3d::DescriptorHeap* dsv_heap = nullptr;
+        uint64_t dsv_gen = 0;
+        uint64_t retire_epoch = 0;
+
+        void invalidate() noexcept {
+            valid = false;
+            rtv_count = 0;
+            dsv_handle = 0;
+            dsv_heap = nullptr;
+            dsv_gen = 0;
+            retire_epoch = 0;
+        }
+    };
 
     struct BoundDsv {
         uint32_t resource_id = 0;
@@ -488,7 +582,7 @@ struct CommandListAux {
         bool needs_rmw_align = false;
     };
     struct ComputeRootArg {
-        uint8_t kind = 0;  // 0 unset, 1 table
+        uint8_t kind = 0;  // 0 unset, 1 table, 3 cbv
         uint64_t value = 0;
     };
     struct CachedSrvTable {
@@ -526,6 +620,20 @@ struct CommandListAux {
     bool blend_factor_set = false;
     uint32_t stencil_ref = 0;
     bool stencil_ref_set = false;
+    uint32_t topology = 0;
+    bool topology_set = false;
+    uint32_t descriptor_heap_count = 0;
+    std::array<d3d::DescriptorHeap*, 2> descriptor_heaps{};
+    bool descriptor_heaps_set = false;
+    bool graphics_rs_set = false;
+    bool compute_rs_set = false;
+    std::array<bool, 64> gfx_root_ok{};
+    std::array<bool, 64> cs_root_ok{};
+    bool ib_valid = false;
+    bool ib_is_null = false;
+    d3d12_xs::D3D12IndexBufferView last_ib{};
+    uint32_t vb_valid_mask = 0;
+    OmRenderTargetCache om_cache{};
     uint32_t rt_width = 0;
     uint32_t rt_height = 0;
     BoundDsv bound_dsv{};
@@ -535,14 +643,30 @@ struct CommandListAux {
     uint64_t depth_write_epoch = 0;
     DepthSrvSyncCache graphics_srv_sync{};
     DepthSrvSyncCache compute_srv_sync{};
+    PinnedObjectSet pinned_set{};
     std::vector<DeferredMeta> deferred_meta;
     std::vector<GuestResourceBarrier> barrier_guest_scratch;
     std::vector<d3d::ResourceBarrier> barrier_host_scratch;
     std::vector<GuestBarrierGroup> enhanced_barrier_scratch;
+    std::vector<std::pair<uint32_t, uint32_t>> rect_elem_scratch;
+    std::string rect_why_scratch;
+    std::vector<uint8_t> submit_bytes_scratch;
+    std::vector<uint8_t> submit_wide_scratch;
+    std::vector<uint8_t> submit_aligned_scratch;
+    std::vector<uint8_t> rect_in_scratch;
+    std::vector<uint8_t> rect_out_scratch;
+    std::vector<uint8_t> rect_v3_scratch;
     uint64_t depth_srv_sync_flushes = 0;
     uint64_t depth_srv_sync_refreshes = 0;
     uint64_t resolves_emitted = 0;
     uint64_t resolves_fallback = 0;
+
+    static void trim_scratch(std::vector<uint8_t>& buf) noexcept {
+        buf.clear();
+        if (buf.capacity() > kMaxRetainedScratchBytes) {
+            std::vector<uint8_t>().swap(buf);
+        }
+    }
 
     void note_depth_modified() noexcept { ++depth_write_epoch; }
 
@@ -555,6 +679,20 @@ struct CommandListAux {
         blend_factor_set = false;
         stencil_ref = 0;
         stencil_ref_set = false;
+        topology = 0;
+        topology_set = false;
+        descriptor_heap_count = 0;
+        descriptor_heaps = {};
+        descriptor_heaps_set = false;
+        graphics_rs_set = false;
+        compute_rs_set = false;
+        gfx_root_ok.fill(false);
+        cs_root_ok.fill(false);
+        ib_valid = false;
+        ib_is_null = false;
+        last_ib = {};
+        vb_valid_mask = 0;
+        om_cache.invalidate();
         rt_width = 0;
         rt_height = 0;
         bound_dsv = {};
@@ -566,6 +704,7 @@ struct CommandListAux {
 
     void reset_all() {
         reset_dynamic_state();
+        pinned_set.clear();
         depth_twin.reset();
         ++depth_write_epoch;
         deferred_meta.clear();
@@ -575,6 +714,12 @@ struct CommandListAux {
         resolves_fallback = 0;
     }
 };
+
+void pin_unique(CommandListAux& aux, std::vector<com::Ref<com::ComObject>>& pinned, com::ComObject* obj) {
+    if (obj != nullptr && aux.pinned_set.insert(obj)) {
+        pinned.push_back(com::Ref<com::ComObject>::share(obj));
+    }
+}
 
 std::mutex g_aux_mutex;
 std::unordered_map<const CommandList*, std::unique_ptr<CommandListAux>> g_aux_map;
@@ -1739,6 +1884,129 @@ HResult Device::CreateCommandListX(const GuestCommandListDescX* desc, InterfaceA
 // Queue: ExecuteCommandLists
 // ---------------------------------------------------------------------------------------------
 
+namespace {
+
+void execute_command_list_span(Device& device, std::span<const uint64_t> lists) {
+    // Reuse thread-local submission encoders and scratch vectors across ExecuteCommandLists calls.
+    // Nested executes on the same thread fall back to stack-local containers.
+    thread_local std::vector<CommandEncoder> t_parts;
+    thread_local std::vector<std::shared_ptr<com::ComObject>> t_pins;
+    thread_local std::vector<CommandList*> t_resolved;
+    thread_local std::vector<d3d::StateDiagnostic> t_state_diags;
+    thread_local std::vector<std::pair<const uint8_t*, size_t>> t_ordered;
+    thread_local bool t_parts_busy = false;
+
+    std::vector<CommandEncoder> own_parts;
+    std::vector<std::shared_ptr<com::ComObject>> own_pins;
+    std::vector<CommandList*> own_resolved;
+    std::vector<d3d::StateDiagnostic> own_state_diags;
+    std::vector<std::pair<const uint8_t*, size_t>> own_ordered;
+
+    const bool reuse = !t_parts_busy;
+    std::vector<CommandEncoder>& parts = reuse ? t_parts : own_parts;
+    std::vector<std::shared_ptr<com::ComObject>>& pins = reuse ? t_pins : own_pins;
+    std::vector<CommandList*>& resolved = reuse ? t_resolved : own_resolved;
+    std::vector<d3d::StateDiagnostic>& state_diags = reuse ? t_state_diags : own_state_diags;
+    std::vector<std::pair<const uint8_t*, size_t>>& ordered = reuse ? t_ordered : own_ordered;
+
+    struct PartsRelease {
+        bool reuse;
+        std::vector<CommandEncoder>& parts;
+        std::vector<std::shared_ptr<com::ComObject>>& pins;
+        std::vector<CommandList*>& resolved;
+        std::vector<d3d::StateDiagnostic>& state_diags;
+        std::vector<std::pair<const uint8_t*, size_t>>& ordered;
+        ~PartsRelease() {
+            // Never retain COM object references past ExecuteCommandLists return.
+            pins.clear();
+            resolved.clear();
+            state_diags.clear();
+            ordered.clear();
+            if (!reuse) {
+                return;
+            }
+            // Bounded: an encoder past kRetain (a load-time burst of uploads) gives its memory back.
+            constexpr size_t kRetain = size_t{32} << 20;
+            for (CommandEncoder& e : parts) {
+                if (e.capacity() > kRetain) {
+                    e.reset_and_shrink(kRetain);
+                }
+            }
+            t_parts_busy = false;
+        }
+    } parts_release{reuse, parts, pins, resolved, state_diags, ordered};
+    if (reuse) {
+        t_parts_busy = true;
+    }
+
+    pins.clear();
+    resolved.clear();
+    state_diags.clear();
+    ordered.clear();
+    pins.reserve(lists.size());
+    resolved.reserve(lists.size());
+    for (uint64_t p : lists) {
+        com::detail::Resolved r;
+        if (!com::detail::lookup_interface(p, &r) || r.iface != &kID3D12GraphicsCommandList.info) {
+            device.note_bad_argument("ExecuteCommandLists: not a command list " + hex(p));
+            continue;
+        }
+        auto* list = static_cast<CommandList*>(static_cast<IGraphicsCommandListHost*>(r.host));
+        if (list->is_open()) {
+            device.note_bad_argument("ExecuteCommandLists: command list " + hex(p) + " is not closed");
+            continue;
+        }
+        pins.push_back(std::move(r.object));
+        resolved.push_back(list);
+    }
+    if (parts.size() < 1 + resolved.size()) {
+        parts.resize(1 + resolved.size());
+    }
+    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
+        parts[i].clear();
+    }
+    device.begin_submission();
+    for (CommandList* list : resolved) {
+        list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
+    }
+    // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
+    // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
+    std::optional<os::WriteBatch> write_batch;
+    {
+        const os::ThreadSpan part_span(os::SpanKind::D3dFlush);
+        device.flush_cpu_buffers(parts[0], &write_batch);
+    }
+    {
+        const os::ThreadSpan part_span(os::SpanKind::D3dAppend);
+        for (size_t i = 0; i < resolved.size(); ++i) {
+            resolved[i]->append_submission(parts[i + 1], &state_diags);
+        }
+    }
+    write_batch.reset();
+    // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.
+    ordered.reserve(1 + 2 * resolved.size());
+    ordered.emplace_back(parts[0].data(), parts[0].size());
+    for (size_t i = 0; i < resolved.size(); ++i) {
+        ordered.emplace_back(parts[1 + i].data(), parts[1 + i].size());
+        ordered.emplace_back(resolved[i]->encoder().data(), resolved[i]->encoder().size());
+    }
+    {
+        const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
+        device.submit_parts(ordered);
+    }
+    device.end_submission();  // after the submit: its texture writes are in the executor's stream
+    for (CommandList* list : resolved) {
+        list->apply_immediate_writes();
+    }
+    for (const d3d::StateDiagnostic& d : state_diags) {
+        device.note_bad_argument(std::string("resource state at ExecuteCommandLists: ") +
+                                 d3d::state_diagnostic_name(d.code) + " (resource " + std::to_string(d.resource_id) +
+                                 ")");
+    }
+}
+
+}  // namespace
+
 void CommandQueue::ExecuteCommandListsX(com::CallContext& ctx) {
     const os::ThreadSpan frame_span(os::SpanKind::D3dExecute);  // frame_breakdown
     // (NumCommandLists, ppCommandLists, frame token, flags): the token (device slot 80's output, 0
@@ -1753,108 +2021,26 @@ void CommandQueue::ExecuteCommandListsX(com::CallContext& ctx) {
         }
         device_->count(xbox::Counter::ExecutesWithToken);
     }
-    std::vector<uint64_t> pointers;
-    if (count > kMaxListsPerExecute || !read_n(lists, count, &pointers)) {
+    if (count > kMaxListsPerExecute) {
         device_->note_bad_argument("ExecuteCommandLists: unreadable list array " + hex(lists));
         return;
     }
-    execute(pointers);
+    uint64_t stack_pointers[32];
+    std::vector<uint64_t> heap_pointers;
+    uint64_t* ptr_buf = stack_pointers;
+    if (count > std::size(stack_pointers)) {
+        heap_pointers.resize(count);
+        ptr_buf = heap_pointers.data();
+    }
+    if (!read_n_into(lists, count, ptr_buf)) {
+        device_->note_bad_argument("ExecuteCommandLists: unreadable list array " + hex(lists));
+        return;
+    }
+    execute_command_list_span(*device_, std::span<const uint64_t>(ptr_buf, count));
 }
 
 void CommandQueue::execute(const std::vector<uint64_t>& lists) {
-    std::vector<std::shared_ptr<com::ComObject>> pins;
-    std::vector<CommandList*> resolved;
-    pins.reserve(lists.size());
-    resolved.reserve(lists.size());
-    for (uint64_t p : lists) {
-        com::detail::Resolved r;
-        if (!com::detail::lookup_interface(p, &r) || r.iface != &kID3D12GraphicsCommandList.info) {
-            device_->note_bad_argument("ExecuteCommandLists: not a command list " + hex(p));
-            continue;
-        }
-        auto* list = static_cast<CommandList*>(static_cast<IGraphicsCommandListHost*>(r.host));
-        if (list->is_open()) {
-            device_->note_bad_argument("ExecuteCommandLists: command list " + hex(p) + " is not closed");
-            continue;
-        }
-        pins.push_back(std::move(r.object));
-        resolved.push_back(list);
-    }
-    // One submission: changed CPU-visible buffers, then each list's CPU-sourced copies and packets.
-    // The encoders are this thread's, kept between submissions: a fresh one regrew from 4 KiB by realloc
-    // in every flush (copying its uploads again at each doubling, ~11% of the flush). submit_parts hands
-    // the bytes on before returning. A nested execute on the thread gets encoders of its own.
-    thread_local std::vector<CommandEncoder> t_parts;
-    thread_local bool t_parts_busy = false;
-    std::vector<CommandEncoder> own_parts;
-    const bool reuse = !t_parts_busy;
-    std::vector<CommandEncoder>& parts = reuse ? t_parts : own_parts;
-    struct PartsRelease {
-        bool reuse;
-        std::vector<CommandEncoder>& parts;
-        ~PartsRelease() {
-            if (!reuse) {
-                return;
-            }
-            // Bounded: an encoder past kRetain (a load-time burst of uploads) gives its memory back.
-            constexpr size_t kRetain = size_t{32} << 20;
-            for (CommandEncoder& e : parts) {
-                if (e.capacity() > kRetain) {
-                    e.reset_and_shrink(kRetain);
-                }
-            }
-            t_parts_busy = false;
-        }
-    } parts_release{reuse, parts};
-    if (reuse) {
-        t_parts_busy = true;
-    }
-    if (parts.size() < 1 + resolved.size()) {
-        parts.resize(1 + resolved.size());
-    }
-    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
-        parts[i].clear();
-    }
-    device_->begin_submission();
-    for (CommandList* list : resolved) {
-        list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
-    }
-    // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
-    // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
-    std::optional<os::WriteBatch> write_batch;
-    {
-        const os::ThreadSpan part_span(os::SpanKind::D3dFlush);
-        device_->flush_cpu_buffers(parts[0], &write_batch);
-    }
-    std::vector<d3d::StateDiagnostic> state_diags;
-    {
-        const os::ThreadSpan part_span(os::SpanKind::D3dAppend);
-        for (size_t i = 0; i < resolved.size(); ++i) {
-            resolved[i]->append_submission(parts[i + 1], &state_diags);
-        }
-    }
-    write_batch.reset();
-    // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.
-    std::vector<std::pair<const uint8_t*, size_t>> ordered;
-    ordered.reserve(1 + 2 * resolved.size());
-    ordered.emplace_back(parts[0].data(), parts[0].size());
-    for (size_t i = 0; i < resolved.size(); ++i) {
-        ordered.emplace_back(parts[1 + i].data(), parts[1 + i].size());
-        ordered.emplace_back(resolved[i]->encoder().data(), resolved[i]->encoder().size());
-    }
-    {
-        const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
-        device_->submit_parts(ordered);
-    }
-    device_->end_submission();  // after the submit: its texture writes are in the executor's stream
-    for (CommandList* list : resolved) {
-        list->apply_immediate_writes();
-    }
-    for (const d3d::StateDiagnostic& d : state_diags) {
-        device_->note_bad_argument(std::string("resource state at ExecuteCommandLists: ") +
-                                   d3d::state_diagnostic_name(d.code) + " (resource " + std::to_string(d.resource_id) +
-                                   ")");
-    }
+    execute_command_list_span(*device_, lists);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1987,32 +2173,33 @@ void CommandList::ClearState(InterfaceArg<IPipelineStateHost> state) {
 }
 
 void CommandList::bind_pipeline(PipelineState* state) {
+    CommandListAux& aux = aux_of(this);
     if (state->resolved()) {
         if (state->is_compute()) {
             if (compute_pso_ == state) {
                 return;
             }
-            pinned_.push_back(com::Ref<com::ComObject>::share(state));
+            pin_unique(aux, pinned_, state);
             compute_pso_ = state;
             bridge_.SetComputePipelineState(state->compute());
         } else if (state->mesh() != nullptr) {
             if (graphics_pso_ == state) {
                 return;
             }
-            pinned_.push_back(com::Ref<com::ComObject>::share(state));
+            pin_unique(aux, pinned_, state);
             graphics_pso_ = state;
             bridge_.SetMeshPipelineState(state->mesh());
         } else {
             if (graphics_pso_ == state) {
                 return;
             }
-            pinned_.push_back(com::Ref<com::ComObject>::share(state));
+            pin_unique(aux, pinned_, state);
             graphics_pso_ = state;
             bridge_.SetPipelineState(state->graphics());
         }
         return;
     }
-    pinned_.push_back(com::Ref<com::ComObject>::share(state));
+    pin_unique(aux, pinned_, state);
     if (state->is_compute()) {
         compute_pso_ = state;
         bridge_.SetComputePipelineState(nullptr);
@@ -2294,9 +2481,9 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
         return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
     });
     if (rect_list_) {
-        std::string why;
-        if (!expand_rect_list_draw(vertices, instances, start_vertex, start_instance, &why)) {
-            skip_rect_list_draw("DrawInstanced", vertices, instances, why.c_str());
+        aux.rect_why_scratch.clear();
+        if (!expand_rect_list_draw(vertices, instances, start_vertex, start_instance, &aux.rect_why_scratch)) {
+            skip_rect_list_draw("DrawInstanced", vertices, instances, aux.rect_why_scratch.c_str());
         }
         return;
     }
@@ -2476,13 +2663,30 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
     }
     const pso::D3D12GraphicsPsoDesc& d = src->desc;
     // Per-vertex slots and their elements (per-instance slots are left as they are).
-    std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> slots;
-    std::array<uint32_t, 32> next_offset{};
-    for (uint32_t i = 0; i < d.NumInputElements && d.pInputElementDescs != nullptr; ++i) {
+    // Uses fixed-size stack storage (no per-draw std::map / per-slot std::vector allocations).
+    constexpr uint32_t kMaxSlots = 32;
+    constexpr uint32_t kStackElems = 64;
+    std::array<uint32_t, kMaxSlots> next_offset{};
+    std::array<uint32_t, kMaxSlots> slot_counts{};
+    std::pair<uint32_t, uint32_t> stack_elems[kStackElems];
+    uint32_t elem_slot_stack[kStackElems];
+    CommandListAux& aux = aux_of(this);
+    const uint32_t num_input = d.pInputElementDescs != nullptr ? d.NumInputElements : 0u;
+    std::pair<uint32_t, uint32_t>* elem_ptr = stack_elems;
+    uint32_t* elem_slot_ptr = elem_slot_stack;
+    std::vector<uint32_t> elem_slot_heap;
+    if (num_input > kStackElems) [[unlikely]] {
+        aux.rect_elem_scratch.resize(num_input);
+        elem_slot_heap.resize(num_input);
+        elem_ptr = aux.rect_elem_scratch.data();
+        elem_slot_ptr = elem_slot_heap.data();
+    }
+    uint32_t total_pv_elems = 0;
+    for (uint32_t i = 0; i < num_input; ++i) {
         const pso::D3D12InputElementDesc& e = d.pInputElementDescs[i];
         const uint32_t fmt = static_cast<uint32_t>(e.Format);
         RectFormat rf{};
-        if (e.InputSlot >= 32) {
+        if (e.InputSlot >= kMaxSlots) {
             *why = "rectangle-list draw with an input slot out of range";
             return false;
         }
@@ -2494,21 +2698,38 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
         }
         next_offset[e.InputSlot] = offset + rf.count * rect_comp_bytes(rf.comp);
         if (e.InputSlotClass == pso::D3D12InputClassification::PerVertexData) {
-            slots[e.InputSlot].emplace_back(offset, fmt);
+            elem_ptr[total_pv_elems] = {offset, fmt};
+            elem_slot_ptr[total_pv_elems] = e.InputSlot;
+            ++total_pv_elems;
+            ++slot_counts[e.InputSlot];
         }
     }
+
     const uint32_t rects = vertices / 3;
-    std::vector<std::pair<uint32_t, RectExpansion>> plan;
-    for (const auto& [slot, elements] : slots) {
+    struct SlotPlan {
+        uint32_t slot = 0;
+        uint64_t src = 0;
+        uint32_t stride = 0;
+        uint32_t elem_count = 0;
+    };
+    SlotPlan plans[kMaxSlots];
+    uint32_t plan_count = 0;
+    for (uint32_t slot = 0; slot < kMaxSlots; ++slot) {
+        if (slot_counts[slot] == 0) {
+            continue;
+        }
         const VertexBufferRecord& vb = vertex_buffers_[slot];
         if (vb.va == 0 || vb.stride == 0) {
             *why = "rectangle-list draw without a vertex buffer in slot " + std::to_string(slot);
             return false;
         }
-        for (const auto& [offset, fmt] : elements) {
+        for (uint32_t i = 0; i < total_pv_elems; ++i) {
+            if (elem_slot_ptr[i] != slot) {
+                continue;
+            }
             RectFormat rf{};
-            rect_format(fmt, &rf);
-            if (offset + rf.count * rect_comp_bytes(rf.comp) > vb.stride) {
+            rect_format(elem_ptr[i].second, &rf);
+            if (elem_ptr[i].first + rf.count * rect_comp_bytes(rf.comp) > vb.stride) {
                 *why = "rectangle-list draw with an element beyond the vertex stride";
                 return false;
             }
@@ -2523,20 +2744,21 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
             *why = "rectangle-list draw from a vertex buffer without CPU-visible memory";
             return false;
         }
-        RectExpansion x;
-        x.src = cpu + uint64_t{start_vertex} * vb.stride;
-        x.stride = vb.stride;
-        x.rects = rects;
-        x.elements = elements;
-        plan.emplace_back(slot, std::move(x));
+        plans[plan_count++] = SlotPlan{slot, cpu + uint64_t{start_vertex} * vb.stride, vb.stride, slot_counts[slot]};
     }
+
     // List-owned vertex buffers, reused across recordings.
-    std::vector<std::pair<uint32_t, d3d12_xs::D3D12VertexBufferView>> views;
-    for (auto& [slot, x] : plan) {
-        const uint64_t bytes = uint64_t{x.rects} * 6 * x.stride;
+    const size_t prev_expansions = rect_expansions_.size();
+    const size_t prev_buffers_used = rect_buffers_used_;
+    d3d12_xs::D3D12VertexBufferView views[kMaxSlots];
+    for (uint32_t pi = 0; pi < plan_count; ++pi) {
+        const SlotPlan& sp = plans[pi];
+        const uint64_t bytes = uint64_t{rects} * 6 * sp.stride;
         if (rect_buffers_used_ == rect_buffers_.size() || rect_buffers_[rect_buffers_used_]->desc().Width < bytes) {
             com::Ref<Resource> buffer = device_->create_internal_buffer(std::max<uint64_t>(bytes, 4096));
             if (!buffer) {
+                rect_expansions_.resize(prev_expansions);
+                rect_buffers_used_ = prev_buffers_used;
                 *why = "rectangle-list draw: no vertex buffer for the expansion";
                 return false;
             }
@@ -2547,17 +2769,27 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
             }
         }
         Resource* buffer = rect_buffers_[rect_buffers_used_++].get();
+        RectExpansion x;
         x.buffer_id = buffer->id();
+        x.src = sp.src;
+        x.stride = sp.stride;
+        x.rects = rects;
+        x.elements.reserve(sp.elem_count);
+        for (uint32_t i = 0; i < total_pv_elems; ++i) {
+            if (elem_slot_ptr[i] == sp.slot) {
+                x.elements.push_back(elem_ptr[i]);
+            }
+        }
         d3d12_xs::D3D12VertexBufferView v{};
         v.buffer_id = buffer->id();
         v.offset = 0;
         v.size_in_bytes = static_cast<uint32_t>(bytes);
-        v.stride_in_bytes = x.stride;
-        views.emplace_back(slot, v);
+        v.stride_in_bytes = sp.stride;
+        views[pi] = v;
         rect_expansions_.push_back(std::move(x));
     }
-    for (const auto& [slot, v] : views) {
-        bridge_.IASetVertexBuffers(slot, 1, &v);
+    for (uint32_t pi = 0; pi < plan_count; ++pi) {
+        bridge_.IASetVertexBuffers(plans[pi].slot, 1, &views[pi]);
     }
     bridge_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
     const uint64_t dropped = bridge_.stats().draws_skipped;
@@ -2565,8 +2797,8 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
     if (bridge_.stats().draws_skipped != dropped) {
         describe_dropped_draw("DrawInstanced (expanded rectangle list)", rects * 6, instances);
     }
-    for (const auto& [slot, v] : views) {
-        bridge_.IASetVertexBuffers(slot, 1, &bridge_vb_views_[slot]);
+    for (uint32_t pi = 0; pi < plan_count; ++pi) {
+        bridge_.IASetVertexBuffers(plans[pi].slot, 1, &bridge_vb_views_[plans[pi].slot]);
     }
     bridge_.IASetPrimitiveTopology(static_cast<pso::D3DPrimitiveTopology>(xbox::kTopologyRectList));
     device_->count(xbox::Counter::RectListDrawsExpanded);
@@ -2725,8 +2957,9 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
     }
     if (src->cpu_address() == 0 && dst->cpu_address() != 0) {
         // G66: GPU memory into CPU-visible memory (a readback heap): read back.
-        pinned_.push_back(com::Ref<com::ComObject>::share(src));
-        pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+        CommandListAux& aux = aux_of(this);
+        pin_unique(aux, pinned_, src);
+        pin_unique(aux, pinned_, dst);
         GpuReadbackBufferPayload p{};
         p.buffer_id = src->id();
         p.src_offset = src_offset;
@@ -2758,8 +2991,9 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
              " on GPU-only buffer (skipped for WebGPU 4-byte alignment)");
         return;
     }
-    pinned_.push_back(com::Ref<com::ComObject>::share(src));
-    pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+    CommandListAux& aux = aux_of(this);
+    pin_unique(aux, pinned_, src);
+    pin_unique(aux, pinned_, dst);
     DeferredWrite w;
     w.id = dst->id();
     w.dst_offset = dst_offset;
@@ -2771,7 +3005,6 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
     meta.dst_allocated = std::max<uint64_t>(device_->state_bridge().buffer_allocated_size(dst->id()),
                                             align_up_u64(dst_w, 4u));
     meta.needs_rmw_align = dst_unaligned || len_unaligned;
-    CommandListAux& aux = aux_of(this);
     if (aux.deferred_meta.size() < deferred_.size()) {
         aux.deferred_meta.resize(deferred_.size());
     }
@@ -2803,8 +3036,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
             note("CopyResource: buffer size exceeds 32-bit WriteBuffer limit");
             return;
         }
-        pinned_.push_back(com::Ref<com::ComObject>::share(src));
-        pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+        CommandListAux& aux = aux_of(this);
+        pin_unique(aux, pinned_, src);
+        pin_unique(aux, pinned_, dst);
         DeferredWrite w;
         w.id = dst->id();
         w.src = src->cpu_address();
@@ -2815,7 +3049,6 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
         meta.dst_allocated = std::max<uint64_t>(device_->state_bridge().buffer_allocated_size(dst->id()),
                                                 align_up_u64(dst->desc().Width, 4u));
         meta.needs_rmw_align = (bytes & 3u) != 0u;
-        CommandListAux& aux = aux_of(this);
         if (aux.deferred_meta.size() < deferred_.size()) {
             aux.deferred_meta.resize(deferred_.size());
         }
@@ -2829,8 +3062,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
         if (bytes == 0) {
             return;
         }
-        pinned_.push_back(com::Ref<com::ComObject>::share(src));
-        pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+        CommandListAux& aux = aux_of(this);
+        pin_unique(aux, pinned_, src);
+        pin_unique(aux, pinned_, dst);
         GpuReadbackBufferPayload p{};
         p.buffer_id = src->id();
         p.size = bytes;
@@ -2852,8 +3086,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
         }
         const TextureCopyPlan plan = plan_gpu_texture_copy(*device_, dst, src);
         if (plan.mode != TextureCopyPlan::Mode::None) {
-            pinned_.push_back(com::Ref<com::ComObject>::share(src));
-            pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+            CommandListAux& aux = aux_of(this);
+            pin_unique(aux, pinned_, src);
+            pin_unique(aux, pinned_, dst);
             device_->sync_bound_texture_memory(src->id(), encoder_);
             bridge_.ResourceBarrier(0, nullptr);
             const uint32_t mips = std::max<uint32_t>(1u, dst->mip_levels());
@@ -3016,8 +3251,9 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
                 c.height = rows * src_l.block_height;
                 c.depth_or_layers = 1;
                 c.reserved = kCopyTextureTranscode;
-                pinned_.push_back(com::Ref<com::ComObject>::share(src_tex));
-                pinned_.push_back(com::Ref<com::ComObject>::share(dst_tex));
+                CommandListAux& aux = aux_of(this);
+                pin_unique(aux, pinned_, src_tex);
+                pin_unique(aux, pinned_, dst_tex);
                 device_->sync_bound_texture_memory(src_tex->id(), encoder_);
                 bridge_.ResourceBarrier(0, nullptr);
                 encoder_.emit_packet(kGpuOpcodeCopyTexture, &c, sizeof(c));
@@ -3075,8 +3311,9 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
             spec.full_subresource =
                 dst_x == 0 && dst_y == 0 && (!dst_sub.is_3d || dst_z == 0) && spec.width >= dst_sub.mip_w &&
                 spec.height >= dst_sub.mip_h && (!dst_sub.is_3d || spec.depth >= dst_sub.mip_d);
-            pinned_.push_back(com::Ref<com::ComObject>::share(src_tex));
-            pinned_.push_back(com::Ref<com::ComObject>::share(dst_tex));
+            CommandListAux& aux = aux_of(this);
+            pin_unique(aux, pinned_, src_tex);
+            pin_unique(aux, pinned_, dst_tex);
             device_->sync_bound_texture_memory(src_tex->id(), encoder_);
             bridge_.ResourceBarrier(0, nullptr);
             if (emit_gpu_texture_subresource_copy(*device_, plan, dst_tex->id(), src_tex->id(), spec, encoder_)) {
@@ -3205,8 +3442,9 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
         return;
     }
     const uint32_t origin_z = sub_info.is_3d ? dst_z : sub_info.layer;
-    pinned_.push_back(com::Ref<com::ComObject>::share(buf));
-    pinned_.push_back(com::Ref<com::ComObject>::share(tex));
+    CommandListAux& aux = aux_of(this);
+    pin_unique(aux, pinned_, buf);
+    pin_unique(aux, pinned_, tex);
     DeferredWrite wr;
     wr.texture = true;
     wr.id = tex->id();
@@ -3223,7 +3461,6 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     wr.tex.bytes_per_row = fp.RowPitch;
     wr.tex.rows_per_image = rows_per_slice;
     wr.widen_a8 = tex->desc().Format == static_cast<uint32_t>(pso::DxgiFormat::A8_UNORM);
-    CommandListAux& aux = aux_of(this);
     if (aux.deferred_meta.size() < deferred_.size()) {
         aux.deferred_meta.resize(deferred_.size());
     }
@@ -3452,16 +3689,16 @@ void CommandList::copy_texture_to_footprint(com::CallContext& ctx, const GuestTe
         return;
     }
     const uint32_t origin_z = sub_info.is_3d ? box.front : sub_info.layer;
+    CommandListAux& aux = aux_of(this);
     if (is_depth_dxgi_format(tex->desc().Format)) {
-        CommandListAux& aux = aux_of(this);
         for (const auto& pending : aux.depth_twin.pending_out(tex->id(), sub_info.mip, 1u, origin_z, d)) {
             aux.depth_twin.note_copied_out(tex->id(), pending.mip, pending.layer);
             ++aux.depth_srv_sync_flushes;
             aux.note_depth_modified();
         }
     }
-    pinned_.push_back(com::Ref<com::ComObject>::share(buf));
-    pinned_.push_back(com::Ref<com::ComObject>::share(tex));
+    pin_unique(aux, pinned_, buf);
+    pin_unique(aux, pinned_, tex);
     GpuReadbackTexturePayload p{};
     p.texture_id = tex->id();
     p.mip_level = sub_info.mip;
@@ -3535,9 +3772,9 @@ void CommandList::ResolveSubresource(com::CallContext& ctx) {
         return;
     }
 
-    pinned_.push_back(com::Ref<com::ComObject>::share(src));
-    pinned_.push_back(com::Ref<com::ComObject>::share(dst));
     CommandListAux& aux = aux_of(this);
+    pin_unique(aux, pinned_, src);
+    pin_unique(aux, pinned_, dst);
     const bool depth_resolve = is_depth_dxgi_format(format) || is_depth_dxgi_format(dst->desc().Format);
     if (depth_resolve) {
         aux.depth_twin.note_depth_copied(dst->id(), dst_sub.mip, 1u, dst_sub.layer, 1u);
@@ -3609,7 +3846,7 @@ void CommandList::emit_query(com::CallContext& ctx, uint32_t op) {
     if (!usable() || set == 0 || (op == 0 && type == 2u)) {
         return;  // a timestamp only ends (BeginQuery on one is invalid D3D12)
     }
-    pinned_.push_back(com::Ref<com::ComObject>::share(const_cast<QueryHeap*>(heap)));
+    pin_unique(aux_of(this), pinned_, const_cast<QueryHeap*>(heap));
     GpuQueryPayload p{};
     p.set_id = set;
     p.index = u32_arg(ctx, 3);
@@ -3655,8 +3892,9 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
                                    ", results not written (destination keeps its previous bytes)");
         return;
     }
-    pinned_.push_back(com::Ref<com::ComObject>::share(const_cast<QueryHeap*>(heap)));
-    pinned_.push_back(com::Ref<com::ComObject>::share(dst));
+    CommandListAux& aux = aux_of(this);
+    pin_unique(aux, pinned_, const_cast<QueryHeap*>(heap));
+    pin_unique(aux, pinned_, dst);
     GpuResolveQueryPayload p{};
     p.set_id = set;
     p.type = type;
@@ -3687,9 +3925,9 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
     bridge_.refresh_memory_bind_groups(out);
     count_object_reuse(refresh_before, bridge_.stats());
     CommandListAux& aux = aux_of(this);
-    std::vector<uint8_t> bytes;
-    std::vector<uint8_t> wide;
-    std::vector<uint8_t> aligned;
+    std::vector<uint8_t>& bytes = aux.submit_bytes_scratch;
+    std::vector<uint8_t>& wide = aux.submit_wide_scratch;
+    std::vector<uint8_t>& aligned = aux.submit_aligned_scratch;
     for (size_t idx = 0; idx < deferred_.size(); ++idx) {
         const DeferredWrite& w = deferred_[idx];
         const CommandListAux::DeferredMeta meta =
@@ -3756,9 +3994,9 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
     // Rectangle-list expansions: the source vertices as they are now, three per rectangle, become
     // two triangles (v0 v1 v2, v2 v3 v0) with v3 = v0 + v2 - v1 per per-vertex attribute.
     if (!rect_expansions_.empty()) {
-        std::vector<uint8_t> in;
-        std::vector<uint8_t> out_bytes;
-        std::vector<uint8_t> v3_heap;
+        std::vector<uint8_t>& in = aux.rect_in_scratch;
+        std::vector<uint8_t>& out_bytes = aux.rect_out_scratch;
+        std::vector<uint8_t>& v3_heap = aux.rect_v3_scratch;
         uint8_t v3_stack[256];
         for (const RectExpansion& x : rect_expansions_) {
             in.resize(static_cast<size_t>(uint64_t{x.rects} * 3 * x.stride));
@@ -3800,17 +4038,30 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
             }
             device_->note_upload(out_bytes.size());
         }
+        CommandListAux::trim_scratch(in);
+        CommandListAux::trim_scratch(out_bytes);
+        CommandListAux::trim_scratch(v3_heap);
     }
+    CommandListAux::trim_scratch(bytes);
+    CommandListAux::trim_scratch(wide);
+    CommandListAux::trim_scratch(aligned);
     device_->resource_states().execute(bridge_.resource_states(), state_diagnostics);
 }
 
 // ---- Fixed-function state ----
 
 void CommandList::IASetPrimitiveTopology(uint32_t topology) {
-    if (usable()) {
-        rect_list_ = topology == xbox::kTopologyRectList;
-        bridge_.IASetPrimitiveTopology(static_cast<pso::D3DPrimitiveTopology>(topology));
+    if (!usable()) {
+        return;
     }
+    CommandListAux& aux = aux_of(this);
+    if (aux.topology_set && aux.topology == topology) {
+        return;
+    }
+    aux.topology = topology;
+    aux.topology_set = true;
+    rect_list_ = topology == xbox::kTopologyRectList;
+    bridge_.IASetPrimitiveTopology(static_cast<pso::D3DPrimitiveTopology>(topology));
 }
 
 void CommandList::RSSetViewports(uint32_t count, uint64_t viewports) {
@@ -3824,20 +4075,29 @@ void CommandList::RSSetViewports(uint32_t count, uint64_t viewports) {
         return;
     }
     CommandListAux& aux = aux_of(this);
-    if (aux.viewports_set && aux.viewport_count == count &&
+    const bool prev_set = aux.viewports_set;
+    const uint32_t prev_count = aux.viewport_count;
+    if (prev_set && prev_count == count &&
         (count == 0 || std::memcmp(aux.raw_viewports.data(), v, count * sizeof(pso::D3D12Viewport)) == 0)) {
         return;
     }
     aux.viewport_count = count;
     aux.viewports_set = true;
+    bool clamped_changed = !prev_set || prev_count != count;
     if (count != 0) {
         std::memcpy(aux.raw_viewports.data(), v, count * sizeof(pso::D3D12Viewport));
         const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
         for (uint32_t i = 0; i < count; ++i) {
-            aux.clamped_viewports[i] = clamp_viewport_webgpu(v[i], aux.rt_width, aux.rt_height, max_dim);
+            const pso::D3D12Viewport clamped = clamp_viewport_webgpu(v[i], aux.rt_width, aux.rt_height, max_dim);
+            if (!clamped_changed && std::memcmp(&aux.clamped_viewports[i], &clamped, sizeof(clamped)) != 0) {
+                clamped_changed = true;
+            }
+            aux.clamped_viewports[i] = clamped;
         }
     }
-    bridge_.RSSetViewports(count, count != 0 ? aux.clamped_viewports.data() : nullptr);
+    if (clamped_changed) {
+        bridge_.RSSetViewports(count, count != 0 ? aux.clamped_viewports.data() : nullptr);
+    }
 }
 
 void CommandList::RSSetScissorRects(uint32_t count, uint64_t rects) {
@@ -3851,20 +4111,29 @@ void CommandList::RSSetScissorRects(uint32_t count, uint64_t rects) {
         return;
     }
     CommandListAux& aux = aux_of(this);
-    if (aux.scissors_set && aux.scissor_count == count &&
+    const bool prev_set = aux.scissors_set;
+    const uint32_t prev_count = aux.scissor_count;
+    if (prev_set && prev_count == count &&
         (count == 0 || std::memcmp(aux.raw_scissors.data(), r, count * sizeof(pso::D3D12Rect)) == 0)) {
         return;
     }
     aux.scissor_count = count;
     aux.scissors_set = true;
+    bool clamped_changed = !prev_set || prev_count != count;
     if (count != 0) {
         std::memcpy(aux.raw_scissors.data(), r, count * sizeof(pso::D3D12Rect));
         const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
         for (uint32_t i = 0; i < count; ++i) {
-            aux.clamped_scissors[i] = clamp_scissor_webgpu(r[i], aux.rt_width, aux.rt_height, max_dim);
+            const pso::D3D12Rect clamped = clamp_scissor_webgpu(r[i], aux.rt_width, aux.rt_height, max_dim);
+            if (!clamped_changed && std::memcmp(&aux.clamped_scissors[i], &clamped, sizeof(clamped)) != 0) {
+                clamped_changed = true;
+            }
+            aux.clamped_scissors[i] = clamped;
         }
     }
-    bridge_.RSSetScissorRects(count, count != 0 ? aux.clamped_scissors.data() : nullptr);
+    if (clamped_changed) {
+        bridge_.RSSetScissorRects(count, count != 0 ? aux.clamped_scissors.data() : nullptr);
+    }
 }
 
 void CommandList::OMSetBlendFactor(uint64_t factor) {
@@ -4065,21 +4334,42 @@ void CommandList::SetDescriptorHeaps(uint32_t count, uint64_t heaps) {
         note("SetDescriptorHeaps: unreadable heap array or more than 2 heaps");
         return;
     }
+    CommandListAux& aux = aux_of(this);
     d3d::DescriptorHeap* list[2] = {};
+    com::ComObject* objs[2] = {};
     for (uint32_t i = 0; i < count; ++i) {
         auto arg = InterfaceArg<IDescriptorHeapHost>::resolve(ptrs[i]);
         if (!arg) {
             note("SetDescriptorHeaps: invalid heap " + hex(ptrs[i]));
             return;
         }
-        pinned_.push_back(com::Ref<com::ComObject>::share(arg.object()));
+        objs[i] = arg.object();
         list[i] = static_cast<DescriptorHeap*>(arg.get())->heap();
     }
-    CommandListAux& aux = aux_of(this);
+    if (aux.descriptor_heaps_set && aux.descriptor_heap_count == count) {
+        const bool same =
+            count == 0 || (count == 1 && aux.descriptor_heaps[0] == list[0]) ||
+            (count == 2 &&
+             ((aux.descriptor_heaps[0] == list[0] && aux.descriptor_heaps[1] == list[1]) ||
+              (aux.descriptor_heaps[0] == list[1] && aux.descriptor_heaps[1] == list[0])));
+        if (same) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        pin_unique(aux, pinned_, objs[i]);
+    }
     aux.graphics_srv_sync.invalidate();
     aux.compute_srv_sync.invalidate();
     const d3d::Status s = bridge_.SetDescriptorHeaps(count, count != 0 ? list : nullptr);
-    if (s != d3d::Status::Ok) {
+    if (s == d3d::Status::Ok) {
+        aux.descriptor_heaps_set = true;
+        aux.descriptor_heap_count = count;
+        aux.descriptor_heaps = {list[0], list[1]};
+        aux.gfx_root_ok.fill(false);
+        aux.cs_root_ok.fill(false);
+    } else {
+        aux.descriptor_heaps_set = false;
         note(std::string("SetDescriptorHeaps: ") + d3d::status_name(s));
     }
 }
@@ -4094,12 +4384,19 @@ void CommandList::SetComputeRootSignature(InterfaceArg<IRootSignatureHost> signa
     if (!usable()) {
         return;
     }
-    if (signature) {
-        pinned_.push_back(com::Ref<com::ComObject>::share(signature.object()));
-    }
+    CommandListAux& aux = aux_of(this);
     const d3d::RootSignature* sig = signature_of(signature);
-    aux_of(this).compute_root_signature = sig;
+    if (sig != nullptr && aux.compute_rs_set && aux.compute_root_signature == sig) {
+        return;
+    }
+    if (signature) {
+        pin_unique(aux, pinned_, signature.object());
+    }
+    aux.compute_root_signature = sig;
+    aux.cs_root_ok.fill(false);
+    aux.compute_srv_sync.invalidate();
     const d3d::Status s = bridge_.SetComputeRootSignature(sig);
+    aux.compute_rs_set = (s == d3d::Status::Ok && sig != nullptr);
     if (s != d3d::Status::Ok) {
         note(std::string("SetComputeRootSignature: ") + d3d::status_name(s));
     }
@@ -4109,47 +4406,92 @@ void CommandList::SetGraphicsRootSignature(InterfaceArg<IRootSignatureHost> sign
     if (!usable()) {
         return;
     }
-    if (signature) {
-        pinned_.push_back(com::Ref<com::ComObject>::share(signature.object()));
+    CommandListAux& aux = aux_of(this);
+    const d3d::RootSignature* sig = signature_of(signature);
+    if (sig != nullptr && aux.graphics_rs_set && graphics_root_signature_ == sig) {
+        return;
     }
-    graphics_root_signature_ = signature_of(signature);
+    if (signature) {
+        pin_unique(aux, pinned_, signature.object());
+    }
+    graphics_root_signature_ = sig;
+    aux.gfx_root_ok.fill(false);
+    aux.graphics_srv_sync.invalidate();
     const d3d::Status s = bridge_.SetGraphicsRootSignature(graphics_root_signature_);
+    aux.graphics_rs_set = (s == d3d::Status::Ok && sig != nullptr);
     if (s != d3d::Status::Ok) {
         note(std::string("SetGraphicsRootSignature: ") + d3d::status_name(s));
     }
 }
 
-#define PG6_ROOT_CALL(expr, what)                                       \
-    do {                                                                \
-        if (!usable()) {                                                \
-            return;                                                     \
-        }                                                               \
-        const d3d::Status s_ = (expr);                                  \
-        if (s_ != d3d::Status::Ok) {                                    \
-            note(std::string(what ": ") + d3d::status_name(s_));        \
-        }                                                               \
-    } while (0)
-
 void CommandList::SetComputeRootDescriptorTable(uint32_t index, uint64_t base) {
+    if (!usable()) {
+        return;
+    }
     CommandListAux& aux = aux_of(this);
+    if (index < aux.compute_root_args.size() && aux.cs_root_ok[index] &&
+        aux.compute_root_args[index].kind == 1 && aux.compute_root_args[index].value == base) {
+        return;
+    }
     if (index < aux.compute_root_args.size()) {
         aux.compute_root_args[index] = {1, base};
     }
-    PG6_ROOT_CALL(bridge_.SetComputeRootDescriptorTable(index, d3d::GpuDescriptorHandle{base}), "SetComputeRootDescriptorTable");
+    const d3d::Status s = bridge_.SetComputeRootDescriptorTable(index, d3d::GpuDescriptorHandle{base});
+    if (index < aux.cs_root_ok.size()) {
+        aux.cs_root_ok[index] = (s == d3d::Status::Ok);
+    }
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetComputeRootDescriptorTable: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetGraphicsRootDescriptorTable(uint32_t index, uint64_t base) {
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < graphics_root_args_.size() && aux.gfx_root_ok[index] &&
+        graphics_root_args_[index].kind == 1 && graphics_root_args_[index].value == base) {
+        return;
+    }
     record_root_arg(index, 1, base, 0);
-    PG6_ROOT_CALL(bridge_.SetGraphicsRootDescriptorTable(index, d3d::GpuDescriptorHandle{base}), "SetGraphicsRootDescriptorTable");
+    const d3d::Status s = bridge_.SetGraphicsRootDescriptorTable(index, d3d::GpuDescriptorHandle{base});
+    if (index < aux.gfx_root_ok.size()) {
+        aux.gfx_root_ok[index] = (s == d3d::Status::Ok);
+    }
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetGraphicsRootDescriptorTable: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetComputeRoot32BitConstant(uint32_t index, uint32_t value, uint32_t offset) {
-    PG6_ROOT_CALL(bridge_.SetComputeRoot32BitConstants(index, 1, &value, offset), "SetComputeRoot32BitConstant");
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < aux.cs_root_ok.size()) {
+        aux.cs_root_ok[index] = false;
+        aux.compute_root_args[index] = {};
+    }
+    const d3d::Status s = bridge_.SetComputeRoot32BitConstants(index, 1, &value, offset);
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetComputeRoot32BitConstant: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetGraphicsRoot32BitConstant(uint32_t index, uint32_t value, uint32_t offset) {
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < aux.gfx_root_ok.size()) {
+        aux.gfx_root_ok[index] = false;
+    }
     record_root_arg(index, 2, 0, offset + 1);
-    PG6_ROOT_CALL(bridge_.SetGraphicsRoot32BitConstants(index, 1, &value, offset), "SetGraphicsRoot32BitConstant");
+    const d3d::Status s = bridge_.SetGraphicsRoot32BitConstants(index, 1, &value, offset);
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetGraphicsRoot32BitConstant: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetComputeRoot32BitConstants(uint32_t index, uint32_t count, uint64_t values, uint32_t offset) {
@@ -4160,6 +4502,11 @@ void CommandList::SetComputeRoot32BitConstants(uint32_t index, uint32_t count, u
     if (count > d3d::kMaxRootSignatureDwords || !read_n_into(values, count, v)) {
         note("SetComputeRoot32BitConstants: unreadable values");
         return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < aux.cs_root_ok.size()) {
+        aux.cs_root_ok[index] = false;
+        aux.compute_root_args[index] = {};
     }
     const d3d::Status s = bridge_.SetComputeRoot32BitConstants(index, count, count != 0 ? v : nullptr, offset);
     if (s != d3d::Status::Ok) {
@@ -4176,6 +4523,10 @@ void CommandList::SetGraphicsRoot32BitConstants(uint32_t index, uint32_t count, 
         note("SetGraphicsRoot32BitConstants: unreadable values");
         return;
     }
+    CommandListAux& aux = aux_of(this);
+    if (index < aux.gfx_root_ok.size()) {
+        aux.gfx_root_ok[index] = false;
+    }
     record_root_arg(index, 2, 0, offset + count);
     const d3d::Status s = bridge_.SetGraphicsRoot32BitConstants(index, count, count != 0 ? v : nullptr, offset);
     if (s != d3d::Status::Ok) {
@@ -4187,15 +4538,44 @@ void CommandList::SetComputeRootConstantBufferView(uint32_t index, uint64_t va) 
     if (va_watch::active()) [[unlikely]] {
         va_watch::touch("root CBV (compute)", va, 1, "root parameter " + std::to_string(index));
     }
-    PG6_ROOT_CALL(bridge_.SetComputeRootConstantBufferView(index, va), "SetComputeRootConstantBufferView");
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < aux.compute_root_args.size() && aux.cs_root_ok[index] &&
+        aux.compute_root_args[index].kind == 3 && aux.compute_root_args[index].value == va) {
+        return;
+    }
+    const d3d::Status s = bridge_.SetComputeRootConstantBufferView(index, va);
+    if (index < aux.compute_root_args.size()) {
+        aux.compute_root_args[index] = {3, va};
+        aux.cs_root_ok[index] = (s == d3d::Status::Ok);
+    }
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetComputeRootConstantBufferView: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetGraphicsRootConstantBufferView(uint32_t index, uint64_t va) {
     if (va_watch::active()) [[unlikely]] {
         va_watch::touch("root CBV (graphics)", va, 1, "root parameter " + std::to_string(index));
     }
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < graphics_root_args_.size() && aux.gfx_root_ok[index] &&
+        graphics_root_args_[index].kind == 3 && graphics_root_args_[index].value == va) {
+        return;
+    }
     record_root_arg(index, 3, va, 0);
-    PG6_ROOT_CALL(bridge_.SetGraphicsRootConstantBufferView(index, va), "SetGraphicsRootConstantBufferView");
+    const d3d::Status s = bridge_.SetGraphicsRootConstantBufferView(index, va);
+    if (index < aux.gfx_root_ok.size()) {
+        aux.gfx_root_ok[index] = (s == d3d::Status::Ok);
+    }
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetGraphicsRootConstantBufferView: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetComputeRootShaderResourceView(uint32_t index, uint64_t va) {
@@ -4211,8 +4591,22 @@ void CommandList::SetGraphicsRootShaderResourceView(uint32_t index, uint64_t va)
     if (va_watch::active()) [[unlikely]] {
         va_watch::touch("root SRV (graphics)", va, 1, "root parameter " + std::to_string(index));
     }
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < graphics_root_args_.size() && aux.gfx_root_ok[index] &&
+        graphics_root_args_[index].kind == 4 && graphics_root_args_[index].value == va) {
+        return;
+    }
     record_root_arg(index, 4, va, 0);
-    PG6_ROOT_CALL(bridge_.SetGraphicsRootShaderResourceView(index, va), "SetGraphicsRootShaderResourceView");
+    const d3d::Status s = bridge_.SetGraphicsRootShaderResourceView(index, va);
+    if (index < aux.gfx_root_ok.size()) {
+        aux.gfx_root_ok[index] = (s == d3d::Status::Ok);
+    }
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetGraphicsRootShaderResourceView: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetComputeRootUnorderedAccessView(uint32_t index, uint64_t va) {
@@ -4228,11 +4622,23 @@ void CommandList::SetGraphicsRootUnorderedAccessView(uint32_t index, uint64_t va
     if (va_watch::active()) [[unlikely]] {
         va_watch::touch("root UAV (graphics)", va, 1, "root parameter " + std::to_string(index));
     }
+    if (!usable()) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
+    if (index < graphics_root_args_.size() && aux.gfx_root_ok[index] &&
+        graphics_root_args_[index].kind == 5 && graphics_root_args_[index].value == va) {
+        return;
+    }
     record_root_arg(index, 5, va, 0);
-    PG6_ROOT_CALL(bridge_.SetGraphicsRootUnorderedAccessView(index, va), "SetGraphicsRootUnorderedAccessView");
+    const d3d::Status s = bridge_.SetGraphicsRootUnorderedAccessView(index, va);
+    if (index < aux.gfx_root_ok.size()) {
+        aux.gfx_root_ok[index] = (s == d3d::Status::Ok);
+    }
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetGraphicsRootUnorderedAccessView: ") + d3d::status_name(s));
+    }
 }
-
-#undef PG6_ROOT_CALL
 
 // ---- Input assembler ----
 
@@ -4240,7 +4646,15 @@ void CommandList::IASetIndexBuffer(uint64_t view) {
     if (!usable()) {
         return;
     }
+    CommandListAux& aux = aux_of(this);
     if (view == 0) {
+        if (aux.ib_valid && aux.ib_is_null) {
+            return;
+        }
+        index_buffer_ = VertexBufferRecord{};
+        aux.ib_valid = true;
+        aux.ib_is_null = true;
+        aux.last_ib = {};
         bridge_.IASetIndexBuffer(nullptr);
         return;
     }
@@ -4258,6 +4672,9 @@ void CommandList::IASetIndexBuffer(uint64_t view) {
         if (g.BufferLocation == 0 || g.SizeInBytes == 0 ||
             !device_->relocate_ia_buffer(g.BufferLocation, g.SizeInBytes, &buf_id, &buf_off)) {
             note("IASetIndexBuffer: unknown GPU virtual address " + hex(g.BufferLocation));
+            aux.ib_valid = true;
+            aux.ib_is_null = true;
+            aux.last_ib = {};
             bridge_.IASetIndexBuffer(nullptr);
             return;
         }
@@ -4273,6 +4690,13 @@ void CommandList::IASetIndexBuffer(uint64_t view) {
     v.offset = res.offset;
     v.size_in_bytes = g.SizeInBytes;
     v.format = g.Format == 57 ? GpuIndexFormat::Uint16 : GpuIndexFormat::Uint32;
+    if (aux.ib_valid && !aux.ib_is_null && aux.last_ib.buffer_id == v.buffer_id && aux.last_ib.offset == v.offset &&
+        aux.last_ib.size_in_bytes == v.size_in_bytes && aux.last_ib.format == v.format) {
+        return;
+    }
+    aux.ib_valid = true;
+    aux.ib_is_null = false;
+    aux.last_ib = v;
     bridge_.IASetIndexBuffer(&v);
 }
 
@@ -4284,12 +4708,27 @@ void CommandList::IASetVertexBuffers(uint32_t start, uint32_t count, uint64_t vi
         note("IASetVertexBuffers: slot range out of bounds");
         return;
     }
+    if (count == 0) {
+        return;
+    }
+    CommandListAux& aux = aux_of(this);
     if (views == 0) {
+        bool changed = false;
         for (uint32_t i = 0; i < count; ++i) {
-            vertex_buffers_[start + i] = VertexBufferRecord{};
-            bridge_vb_views_[start + i] = d3d12_xs::D3D12VertexBufferView{};
+            const uint32_t slot = start + i;
+            const uint32_t bit = 1u << slot;
+            const d3d12_xs::D3D12VertexBufferView& cur = bridge_vb_views_[slot];
+            if ((aux.vb_valid_mask & bit) == 0 || cur.buffer_id != 0 || cur.offset != 0 ||
+                cur.size_in_bytes != 0 || cur.stride_in_bytes != 0) {
+                changed = true;
+            }
+            vertex_buffers_[slot] = VertexBufferRecord{};
+            bridge_vb_views_[slot] = d3d12_xs::D3D12VertexBufferView{};
+            aux.vb_valid_mask |= bit;
         }
-        bridge_.IASetVertexBuffers(start, count, nullptr);
+        if (changed) {
+            bridge_.IASetVertexBuffers(start, count, nullptr);
+        }
         return;
     }
     GuestVertexBufferView g[pso::kD3D12IaVertexInputSlotCount];
@@ -4298,9 +4737,11 @@ void CommandList::IASetVertexBuffers(uint32_t start, uint32_t count, uint64_t vi
         return;
     }
     d3d12_xs::D3D12VertexBufferView v[pso::kD3D12IaVertexInputSlotCount];
+    bool changed = false;
     for (uint32_t i = 0; i < count; ++i) {
         v[i] = d3d12_xs::D3D12VertexBufferView{};
-        vertex_buffers_[start + i] = VertexBufferRecord{g[i].BufferLocation, g[i].SizeInBytes, g[i].StrideInBytes};
+        const uint32_t slot = start + i;
+        vertex_buffers_[slot] = VertexBufferRecord{g[i].BufferLocation, g[i].SizeInBytes, g[i].StrideInBytes};
         d3d::GpuVaResolution res;
         if (g[i].BufferLocation != 0 && device_->state_bridge().resolve_gpu_va(g[i].BufferLocation, &res)) {
             v[i].buffer_id = res.resource_id;
@@ -4319,9 +4760,18 @@ void CommandList::IASetVertexBuffers(uint32_t start, uint32_t count, uint64_t vi
         }
         v[i].size_in_bytes = g[i].SizeInBytes;
         v[i].stride_in_bytes = g[i].StrideInBytes;
-        bridge_vb_views_[start + i] = v[i];
+        const uint32_t bit = 1u << slot;
+        const d3d12_xs::D3D12VertexBufferView& prev = bridge_vb_views_[slot];
+        if ((aux.vb_valid_mask & bit) == 0 || prev.buffer_id != v[i].buffer_id || prev.offset != v[i].offset ||
+            prev.size_in_bytes != v[i].size_in_bytes || prev.stride_in_bytes != v[i].stride_in_bytes) {
+            changed = true;
+        }
+        bridge_vb_views_[slot] = v[i];
+        aux.vb_valid_mask |= bit;
     }
-    bridge_.IASetVertexBuffers(start, count, count != 0 ? v : nullptr);
+    if (changed) {
+        bridge_.IASetVertexBuffers(start, count, v);
+    }
 }
 
 void CommandList::SOSetTargets(uint32_t, uint32_t count, uint64_t) {
@@ -4351,26 +4801,69 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
         note("OMSetRenderTargets: unreadable depth-stencil handle");
         return;
     }
-    rtv_handles_.clear();
     const uint64_t rtv_inc = d3d::descriptor_handle_increment_size(d3d::DescriptorHeapType::Rtv);
+    std::array<uint64_t, 8> expanded_rtvs{};
     for (uint32_t i = 0; i < count; ++i) {
-        rtv_handles_.push_back(single_range ? handles[0].ptr + uint64_t{i} * rtv_inc : handles[i].ptr);
+        expanded_rtvs[i] = single_range ? handles[0].ptr + uint64_t{i} * rtv_inc : handles[i].ptr;
     }
-    dsv_handle_ = dsv != 0 ? depth.ptr : 0;
+    const uint64_t next_dsv = dsv != 0 ? depth.ptr : 0u;
+
+    // Resolve RTV/DSV descriptors once (validating heap serials safely) so identical re-binds
+    // skip texture_info locks, bridge_.OMSetRenderTargets, and viewport/scissor re-clamping.
+    CommandListAux& aux = aux_of(this);
+    const uint64_t retire_epoch = device_->state_bridge().retire_epoch();
+    std::array<d3d::ResolvedDescriptor, 8> resolved_rtvs{};
+    std::array<uint64_t, 8> rtv_gens{};
+    bool can_cache = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (expanded_rtvs[i] != 0) {
+            if (device_->heaps().resolve_cpu(d3d::CpuDescriptorHandle{expanded_rtvs[i]}, &resolved_rtvs[i]) ==
+                    d3d::Status::Ok &&
+                resolved_rtvs[i].heap != nullptr) {
+                rtv_gens[i] = resolved_rtvs[i].heap->generation();
+            } else {
+                resolved_rtvs[i] = {};
+                can_cache = false;
+            }
+        }
+    }
+    d3d::ResolvedDescriptor resolved_dsv{};
+    uint64_t dsv_gen = 0;
+    if (next_dsv != 0) {
+        if (device_->heaps().resolve_cpu(d3d::CpuDescriptorHandle{next_dsv}, &resolved_dsv) == d3d::Status::Ok &&
+            resolved_dsv.heap != nullptr) {
+            dsv_gen = resolved_dsv.heap->generation();
+        } else {
+            resolved_dsv = {};
+            can_cache = false;
+        }
+    }
+    if (can_cache && aux.om_cache.valid && aux.om_cache.retire_epoch == retire_epoch &&
+        aux.om_cache.rtv_count == count && aux.om_cache.dsv_handle == next_dsv &&
+        aux.om_cache.dsv_heap == resolved_dsv.heap && aux.om_cache.dsv_gen == dsv_gen) {
+        bool same = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (aux.om_cache.rtv_handles[i] != expanded_rtvs[i] ||
+                aux.om_cache.rtv_heaps[i] != resolved_rtvs[i].heap || aux.om_cache.rtv_gens[i] != rtv_gens[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return;
+        }
+    }
+
+    rtv_handles_.assign(expanded_rtvs.begin(), expanded_rtvs.begin() + count);
+    dsv_handle_ = next_dsv;
 
     // Update bound RT/DSV extents and active DSV metadata for viewport/scissor clamping and depth-twin sync.
-    CommandListAux& aux = aux_of(this);
     const uint32_t prev_rt_w = aux.rt_width;
     const uint32_t prev_rt_h = aux.rt_height;
     uint32_t min_w = UINT32_MAX;
     uint32_t min_h = UINT32_MAX;
-    auto accumulate_handle = [&](uint64_t cpu_handle) -> const d3d::ViewDescriptor* {
-        if (cpu_handle == 0) {
-            return nullptr;
-        }
-        d3d::ResolvedDescriptor res{};
-        if (device_->heaps().resolve_cpu(d3d::CpuDescriptorHandle{cpu_handle}, &res) != d3d::Status::Ok ||
-            res.heap == nullptr) {
+    auto accumulate_resolved = [&](const d3d::ResolvedDescriptor& res) -> const d3d::ViewDescriptor* {
+        if (res.heap == nullptr) {
             return nullptr;
         }
         const d3d::ViewDescriptor* v = res.heap->view(res.index);
@@ -4386,11 +4879,11 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
         }
         return v;
     };
-    for (uint64_t h : rtv_handles_) {
-        accumulate_handle(h);
+    for (uint32_t i = 0; i < count; ++i) {
+        accumulate_resolved(resolved_rtvs[i]);
     }
     aux.bound_dsv = {};
-    if (const d3d::ViewDescriptor* dv = accumulate_handle(dsv_handle_); dv != nullptr) {
+    if (const d3d::ViewDescriptor* dv = accumulate_resolved(resolved_dsv); dv != nullptr) {
         aux.bound_dsv.resource_id = dv->resource_id;
         aux.bound_dsv.mip = dv->first_mip;
         aux.bound_dsv.base_layer = dv->first_array_slice;
@@ -4400,6 +4893,18 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
     aux.rt_width = (min_w != UINT32_MAX) ? min_w : 0u;
     aux.rt_height = (min_h != UINT32_MAX) ? min_h : 0u;
 
+    aux.om_cache.valid = can_cache;
+    aux.om_cache.rtv_count = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        aux.om_cache.rtv_handles[i] = expanded_rtvs[i];
+        aux.om_cache.rtv_heaps[i] = resolved_rtvs[i].heap;
+        aux.om_cache.rtv_gens[i] = rtv_gens[i];
+    }
+    aux.om_cache.dsv_handle = next_dsv;
+    aux.om_cache.dsv_heap = resolved_dsv.heap;
+    aux.om_cache.dsv_gen = dsv_gen;
+    aux.om_cache.retire_epoch = retire_epoch;
+
     bridge_.OMSetRenderTargets(count, read_count != 0 ? handles : nullptr, single_range,
                                dsv != 0 ? &depth : nullptr);
 
@@ -4407,17 +4912,32 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
     if (aux.rt_width != prev_rt_w || aux.rt_height != prev_rt_h) {
         const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
         if (aux.viewport_count != 0) {
+            bool vp_changed = false;
             for (uint32_t i = 0; i < aux.viewport_count; ++i) {
-                aux.clamped_viewports[i] =
+                const pso::D3D12Viewport clamped =
                     clamp_viewport_webgpu(aux.raw_viewports[i], aux.rt_width, aux.rt_height, max_dim);
+                if (std::memcmp(&aux.clamped_viewports[i], &clamped, sizeof(clamped)) != 0) {
+                    aux.clamped_viewports[i] = clamped;
+                    vp_changed = true;
+                }
             }
-            bridge_.RSSetViewports(aux.viewport_count, aux.clamped_viewports.data());
+            if (vp_changed) {
+                bridge_.RSSetViewports(aux.viewport_count, aux.clamped_viewports.data());
+            }
         }
         if (aux.scissor_count != 0) {
+            bool sc_changed = false;
             for (uint32_t i = 0; i < aux.scissor_count; ++i) {
-                aux.clamped_scissors[i] = clamp_scissor_webgpu(aux.raw_scissors[i], aux.rt_width, aux.rt_height, max_dim);
+                const pso::D3D12Rect clamped =
+                    clamp_scissor_webgpu(aux.raw_scissors[i], aux.rt_width, aux.rt_height, max_dim);
+                if (std::memcmp(&aux.clamped_scissors[i], &clamped, sizeof(clamped)) != 0) {
+                    aux.clamped_scissors[i] = clamped;
+                    sc_changed = true;
+                }
             }
-            bridge_.RSSetScissorRects(aux.scissor_count, aux.clamped_scissors.data());
+            if (sc_changed) {
+                bridge_.RSSetScissorRects(aux.scissor_count, aux.clamped_scissors.data());
+            }
         }
     }
 }

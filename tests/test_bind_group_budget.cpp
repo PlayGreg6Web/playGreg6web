@@ -317,6 +317,49 @@ void test_lru_and_pin_semantics() {
     }
     CHECK(budget.live() == 64);
     CHECK(budget.stats().evicted >= 11900);
+
+    // Burst-then-shrink table compaction test + lock-free fast-path & pin-clamped candidate test.
+    budget.clear();
+    budget.set_limit(0);  // unlimited
+    for (uint32_t id = 1; id <= 2048; ++id) {
+        CHECK(budget.track(id, 1));
+    }
+    // Unlimited budget: collect_eviction_candidates / evict_to_target must return 0 and clear `out`.
+    victims.push_back({999u, 1u});
+    CHECK(budget.collect_eviction_candidates(&victims) == 0);
+    CHECK(victims.empty());
+    victims.push_back({999u, 1u});
+    CHECK(budget.evict_to_target(&victims) == 0);
+    CHECK(victims.empty());
+
+    // Shrink cap from 2048 down to 16, leaving 16 live; then churn 2000 ids to exercise shrink-rehash.
+    budget.set_limit(16);
+    CHECK(budget.evict_to_target(&victims) == 2032);
+    CHECK(victims.size() == 2032);
+    CHECK(budget.live() == 16);
+    for (uint32_t id = 3000; id < 5000; ++id) {
+        CHECK(budget.track(id, 2));
+        if (budget.over_limit()) {
+            CHECK(budget.evict_to_target(&victims) == 1);
+            CHECK(victims.size() == 1);
+        }
+    }
+    CHECK(budget.live() == 16);
+
+    // Pin 14 of 16 live entries and lower cap to 4: only 2 unpinned candidates may be collected/evicted.
+    budget.clear();
+    budget.set_limit(16);
+    for (uint32_t id = 1; id <= 16; ++id) {
+        CHECK(budget.track(id, 1));
+        if (id > 2) {
+            CHECK(budget.pin(id));
+        }
+    }
+    budget.set_limit(4);
+    CHECK(budget.collect_eviction_candidates(&victims) == 2);
+    CHECK(victims.size() == 2 && victims[0].id == 1 && victims[1].id == 2);
+    CHECK(budget.evict_to_target(&victims) == 2);
+    CHECK(budget.live() == 14 && budget.stats().pinned == 14);
 }
 
 void run_multi_list_cap_test(bool device_shared) {

@@ -59,17 +59,25 @@ size_t parse_bind_group_budget_value(const char* value, size_t fallback) noexcep
 }
 
 size_t default_bind_group_budget_from_env() noexcept {
-    size_t value = kDefaultBindGroupBudget;
-    if (read_env_budget("PLAYGTA6_GUEST_BIND_GROUP_BUDGET", kDefaultBindGroupBudget, &value)) {
+#if defined(__EMSCRIPTEN__)
+    // Browser Wasm64 / WebGPU has tighter GPU-process descriptor and JS-handle budgets than
+    // native desktop Dawn; keep guest live bind groups tightly bounded so wgpu_worker never
+    // accumulates ~9k-12k stale bind groups (#2419, #663). Still overridable via env vars.
+    constexpr size_t kFallback = 4096u;
+#else
+    constexpr size_t kFallback = kDefaultBindGroupBudget;
+#endif
+    size_t value = kFallback;
+    if (read_env_budget("PLAYGTA6_GUEST_BIND_GROUP_BUDGET", kFallback, &value)) {
         return value;
     }
-    if (read_env_budget("PG6_GUEST_BIND_GROUP_BUDGET", kDefaultBindGroupBudget, &value)) {
+    if (read_env_budget("PG6_GUEST_BIND_GROUP_BUDGET", kFallback, &value)) {
         return value;
     }
-    if (read_env_budget("PLAYGTA6_BIND_GROUP_BUDGET", kDefaultBindGroupBudget, &value)) {
+    if (read_env_budget("PLAYGTA6_BIND_GROUP_BUDGET", kFallback, &value)) {
         return value;
     }
-    return kDefaultBindGroupBudget;
+    return kFallback;
 }
 
 BindGroupBudget::BindGroupBudget(size_t limit) : limit_(limit) {}
@@ -163,8 +171,14 @@ void BindGroupBudget::insert_map_locked(uint32_t id, uint32_t node_idx) {
     if (map_.empty()) {
         rehash_map_locked(256u);
     } else if ((map_occupied_ + map_tombstones_ + 1u) * 10u >= map_.size() * 7u) {
-        // If tombstones dominate, rehash in place without growing the table.
-        const size_t next_cap = (map_occupied_ * 2u >= map_.size()) ? (map_.size() * 2u) : map_.size();
+        // Grow when live occupancy >= 50%; shrink oversized tables after a transient burst;
+        // otherwise rehash in place to clear tombstones without changing capacity.
+        size_t next_cap = map_.size();
+        if (map_occupied_ * 2u >= map_.size()) {
+            next_cap = map_.size() * 2u;
+        } else if (map_.size() >= 1024u && map_occupied_ * 8u < map_.size()) {
+            next_cap = std::max<size_t>(256u, std::bit_ceil(std::max<size_t>(map_occupied_ * 4u, 256u)));
+        }
         rehash_map_locked(next_cap);
     }
     const size_t mask = map_.size() - 1;
@@ -426,7 +440,14 @@ size_t BindGroupBudget::compute_evict_count_locked(size_t target_live, size_t ma
     if (cur_live <= target) {
         return 0;
     }
+    const size_t unpinned = cur_live > pinned_count_ ? (cur_live - pinned_count_) : 0u;
+    if (unpinned == 0) {
+        return 0;
+    }
     size_t need = cur_live - target;
+    if (need > unpinned) {
+        need = unpinned;
+    }
     if (max_candidates != 0 && need > max_candidates) {
         need = max_candidates;
     }
@@ -438,6 +459,15 @@ size_t BindGroupBudget::collect_eviction_candidates(std::vector<BindGroupEvictCa
                                                     size_t max_candidates) const {
     if (out != nullptr) {
         out->clear();
+    }
+    const size_t fast_live = live_.load(std::memory_order_relaxed);
+    if (target_live == kUseCurrentLimit) {
+        const size_t fast_lim = limit_.load(std::memory_order_relaxed);
+        if (fast_lim == 0 || fast_live <= fast_lim) {
+            return 0;
+        }
+    } else if (fast_live <= target_live) {
+        return 0;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t need = compute_evict_count_locked(target_live, max_candidates);
@@ -463,6 +493,15 @@ size_t BindGroupBudget::collect_eviction_candidates(std::vector<BindGroupEvictCa
 size_t BindGroupBudget::evict_to_target(std::vector<BindGroupEvictCandidate>* out, size_t target_live) {
     if (out != nullptr) {
         out->clear();
+    }
+    const size_t fast_live = live_.load(std::memory_order_relaxed);
+    if (target_live == kUseCurrentLimit) {
+        const size_t fast_lim = limit_.load(std::memory_order_relaxed);
+        if (fast_lim == 0 || fast_live <= fast_lim) {
+            return 0;
+        }
+    } else if (fast_live <= target_live) {
+        return 0;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t need = compute_evict_count_locked(target_live, 0);

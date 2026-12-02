@@ -1367,6 +1367,17 @@ void test_g76_command_encoder_buffer_lifecycle() {
         list.append_raw(bytes.data(), 100);
         list.clear_and_trim(65536);  // at the floor: kept
         CHECK(list.empty() && list.capacity() == 65536);
+
+        // Growing past a non-power-of-two capacity left by reset_and_shrink doubles cleanly to power-of-two.
+        list.reset_and_shrink(50000);
+        CHECK(list.empty() && list.capacity() == 50000);
+        list.append_raw(bytes.data(), 50001);
+        CHECK(list.size() == 50001 && list.capacity() >= 100000 && (list.capacity() & (list.capacity() - 1u)) == 0);
+        list.reset_and_shrink(0);
+        CHECK(list.empty() && list.capacity() == 0 && list.data() == nullptr);
+        // Second zero shrink on an already-empty encoder is a safe no-op.
+        list.reset_and_shrink(0);
+        CHECK(list.empty() && list.capacity() == 0 && list.data() == nullptr);
     }
 }
 

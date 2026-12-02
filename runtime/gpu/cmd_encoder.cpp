@@ -1,5 +1,7 @@
 #include "gpu/cmd_encoder.h"
 
+#include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -19,8 +21,10 @@ void note_capacity(size_t before, size_t after) noexcept {
 }  // namespace
 
 CommandEncoder::~CommandEncoder() noexcept {
-    std::free(data_);
-    note_capacity(capacity_, 0);
+    if (data_ != nullptr) {
+        std::free(data_);
+        note_capacity(capacity_, 0);
+    }
 }
 
 CommandEncoder::CommandEncoder(const CommandEncoder& other) {
@@ -71,8 +75,10 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     if (this == &other) {
         return *this;
     }
-    std::free(data_);
-    note_capacity(capacity_, 0);
+    if (data_ != nullptr) {
+        std::free(data_);
+        note_capacity(capacity_, 0);
+    }
     data_ = other.data_;
     size_ = other.size_;
     capacity_ = other.capacity_;
@@ -85,23 +91,25 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
 void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     size_ = 0;
     if (max_retain_bytes == 0) {
-        std::free(data_);
-        data_ = nullptr;
-        note_capacity(capacity_, 0);
-        capacity_ = 0;
+        if (data_ != nullptr) {
+            std::free(data_);
+            data_ = nullptr;
+            note_capacity(capacity_, 0);
+            capacity_ = 0;
+        }
         return;
     }
     if (capacity_ > max_retain_bytes) {
+        const size_t old_capacity = capacity_;
         std::free(data_);
         data_ = nullptr;
-        note_capacity(capacity_, 0);
         capacity_ = 0;
         void* shrunk = std::malloc(max_retain_bytes);
         if (shrunk != nullptr) {
             data_ = static_cast<uint8_t*>(shrunk);
             capacity_ = max_retain_bytes;
-            note_capacity(0, capacity_);
         }
+        note_capacity(old_capacity, capacity_);
     }
 }
 
@@ -132,7 +140,7 @@ void CommandEncoder::append_raw(const void* bytes, size_t byte_size) {
 }
 
 void CommandEncoder::grow_append(size_t extra_bytes) {
-    if (extra_bytes > std::numeric_limits<size_t>::max() - size_) {
+    if (extra_bytes > std::numeric_limits<size_t>::max() - size_) [[unlikely]] {
         std::abort();
     }
     grow_for(size_ + extra_bytes);
@@ -142,16 +150,15 @@ void CommandEncoder::grow_for(size_t required_capacity) {
     if (required_capacity <= capacity_) {
         return;
     }
-    size_t new_cap = (capacity_ < kMinCapacity) ? kMinCapacity : capacity_;
-    while (new_cap < required_capacity) {
-        if (new_cap > std::numeric_limits<size_t>::max() / 2) {
-            new_cap = required_capacity;
-            break;
-        }
-        new_cap *= 2;
+    constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+    constexpr size_t kMaxPow2 = (kMaxSize >> 1) + 1u;
+    size_t target = std::max(required_capacity, kMinCapacity);
+    if (capacity_ > 0 && capacity_ <= kMaxSize / 2u) {
+        target = std::max(target, capacity_ * 2u);
     }
+    const size_t new_cap = (target <= kMaxPow2) ? std::bit_ceil(target) : required_capacity;
     void* new_mem = std::realloc(data_, new_cap);
-    if (new_mem == nullptr) {
+    if (new_mem == nullptr) [[unlikely]] {
         std::abort();
     }
     data_ = static_cast<uint8_t*>(new_mem);
@@ -167,12 +174,12 @@ void CommandEncoder::write_packet_with_tail(
     uint32_t tail_bytes) {
     const uint32_t safe_head_bytes = (head != nullptr) ? head_bytes : 0u;
     const uint32_t safe_tail_bytes = (tail != nullptr) ? tail_bytes : 0u;
-    if (safe_head_bytes > std::numeric_limits<uint32_t>::max() - safe_tail_bytes) {
+    if (safe_head_bytes > std::numeric_limits<uint32_t>::max() - safe_tail_bytes) [[unlikely]] {
         return;
     }
     const uint32_t payload_bytes = safe_head_bytes + safe_tail_bytes;
     if (static_cast<size_t>(payload_bytes) >
-        std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) {
+        std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) [[unlikely]] {
         std::abort();
     }
 
@@ -198,7 +205,7 @@ void CommandEncoder::write_packet_with_tail(
 
 void CommandEncoder::nop_padded(uint32_t payload_bytes) {
     if (static_cast<size_t>(payload_bytes) >
-        std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) {
+        std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) [[unlikely]] {
         std::abort();
     }
     const GpuPacketHeader header{
