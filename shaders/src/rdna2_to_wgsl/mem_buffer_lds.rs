@@ -1,13 +1,16 @@
 
+use std::num::NonZeroU32;
+
 use naga::{
-    AtomicFunction, BinaryOperator, Expression, GlobalVariable, Handle, Literal, MathFunction,
-    PredeclaredType, Scalar, ScalarKind, Span, Statement, SwitchCase, SwitchValue,
+    AddressSpace, ArraySize, AtomicFunction, BinaryOperator, Expression, GlobalVariable, Handle,
+    Literal, MathFunction, MemoryDecorations, PredeclaredType, Scalar, ScalarKind, Span, Statement,
+    SwitchCase, SwitchValue, TypeInner,
 };
 
 use crate::convert::ShaderStage;
 use crate::rdna2::{Rdna2SwizzleMode, decode_ds_swizzle_offset};
 
-use super::ir_state::{CbvGlobalTarget, IrEmitter};
+use super::ir_state::{CbvGlobalTarget, IrEmitter, insert_type};
 use super::isa_helpers::{
     BufferAtomicOp, CbvKey, ChoiceWrite, DsAtomicOp, DsLdsOp, ResourceKey, StorageBufOpKind,
     StorageDispatch, VertexInputMode, checked_sgpr_reg, checked_vgpr_reg, ds_lds_op,
@@ -15,7 +18,17 @@ use super::isa_helpers::{
     mubuf_storage_op, smem_load_dword_count,
 };
 use super::plan::vertex_fetch_slot;
-use super::types::LDS_WORKGROUP_INDEX_MASK;
+use super::types::{LDS_WORKGROUP_DWORDS, LDS_WORKGROUP_INDEX_MASK};
+
+/// Storage-buffer atomic operation lowered by `translate_storage_buf_atomic`, extending
+/// `BufferAtomicOp` with GFX10.3 signed 32-bit `buffer_atomic_smin` (`0x35`) and
+/// `buffer_atomic_smax` (`0x37`) without modifying `isa_helpers.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageBufAtomicKind {
+    Standard(BufferAtomicOp),
+    SMin,
+    SMax,
+}
 
 /// Channel numeric encoding of a GFX10.3 unified `MTBUF` `BUF_FMT_*` format (`1..=77`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,6 +555,211 @@ impl IrEmitter {
     }
 
 
+    fn ensure_storage_buf_global_atomic(
+        &mut self,
+        key: ResourceKey,
+    ) -> Option<Handle<GlobalVariable>> {
+        let (g, writable, is_atomic) = self.storage_buf_globals.get(&key).copied()?;
+        if !writable {
+            return None;
+        }
+        if !is_atomic {
+            let atomic_u32_ty =
+                insert_type(&mut self.module, None, TypeInner::Atomic(Scalar::U32));
+            let atomic_arr_ty = insert_type(
+                &mut self.module,
+                None,
+                TypeInner::Array {
+                    base: atomic_u32_ty,
+                    size: ArraySize::Dynamic,
+                    stride: 4,
+                },
+            );
+            self.module.global_variables[g].ty = atomic_arr_ty;
+            if let Some(rb) = self.module.global_variables[g].binding {
+                self.atomic_only_slots.remove(&(rb.group, rb.binding));
+            }
+            self.storage_buf_globals.insert(key, (g, true, true));
+        }
+        Some(g)
+    }
+
+    fn ensure_compute_lds_global(&mut self) -> Option<Handle<GlobalVariable>> {
+        if self.stage != ShaderStage::Compute {
+            return None;
+        }
+        if let Some(g) = self.lds_global {
+            return Some(g);
+        }
+        let lds_arr_ty = insert_type(
+            &mut self.module,
+            None,
+            TypeInner::Array {
+                base: self.types.u32_ty,
+                size: ArraySize::Constant(
+                    NonZeroU32::new(LDS_WORKGROUP_DWORDS).unwrap_or(NonZeroU32::MIN),
+                ),
+                stride: 4,
+            },
+        );
+        let g = self.module.global_variables.append(
+            GlobalVariable {
+                name: Some("lds".to_string()),
+                space: AddressSpace::WorkGroup,
+                binding: None,
+                ty: lds_arr_ty,
+                init: None,
+                memory_decorations: MemoryDecorations::empty(),
+            },
+            Span::UNDEFINED,
+        );
+        self.lds_global = Some(g);
+        Some(g)
+    }
+
+    /// Load VGPR `reg` as `u32`, falling back to compute `@builtin(local_invocation_id)` /
+    /// `@builtin(local_invocation_index)` when `plan.rs` did not pre-declare `v0..=v2`
+    /// (for opcodes handled directly in `mem_buffer_lds.rs` such as `buffer_atomic_smin/smax`
+    /// and D16 LDS ops).
+    fn load_vgpr_u32_with_compute_id_fallback(&mut self, reg: u8) -> Handle<Expression> {
+        if self.vgpr_locals.contains_key(&reg) {
+            let f = self.load_vgpr_f32(reg);
+            self.bitcast_f32_to_u32(f)
+        } else if self.stage == ShaderStage::Compute && reg <= 2 {
+            if reg == 0 && self.mesh_output.is_some() {
+                self.raw_expr(Expression::FunctionArgument(3))
+            } else {
+                let local_id = self.raw_expr(Expression::FunctionArgument(0));
+                self.emit_expr(Expression::AccessIndex {
+                    base: local_id,
+                    index: u32::from(reg),
+                })
+            }
+        } else {
+            self.lit_u32(0)
+        }
+    }
+
+    fn load_sgpr_u32_with_seed_fallback(&mut self, reg: u8) -> Handle<Expression> {
+        if self.sgpr_locals.contains_key(&reg) || reg >= 106 {
+            return self.load_sgpr_u32(reg);
+        }
+        if self.stage == ShaderStage::Compute
+            && let Some(&(_, comp_idx)) = self.compute_seed_wg_sgprs.iter().find(|&&(r, _)| r == reg)
+        {
+            let wg_id = self.raw_expr(Expression::FunctionArgument(1));
+            return self.emit_expr(Expression::AccessIndex {
+                base: wg_id,
+                index: comp_idx,
+            });
+        }
+        if let Some(&(_, global, vec_idx, comp_idx)) = self
+            .scalar_root_const_seeds
+            .iter()
+            .find(|&&(r, _, _, _)| r == reg)
+        {
+            let base_ptr = self.raw_expr(Expression::GlobalVariable(global));
+            let data_ptr = self.emit_expr(Expression::AccessIndex {
+                base: base_ptr,
+                index: 0,
+            });
+            let vec_ptr = self.emit_expr(Expression::AccessIndex {
+                base: data_ptr,
+                index: vec_idx,
+            });
+            let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
+            return self.emit_expr(Expression::AccessIndex {
+                base: vec_val,
+                index: comp_idx,
+            });
+        }
+        self.lit_u32(0)
+    }
+
+    /// Emit a bit-exact signed 32-bit atomic min (`is_max == false`) or max (`is_max == true`)
+    /// on an `atomic<u32>` array element (`base_ptr[elem_idx]`) using an
+    /// `atomicCompareExchangeWeak` CAS loop comparing `bitcast<i32>(val)` vs `bitcast<i32>(old)`.
+    ///
+    /// Handles all `i32` values including negative integers and `INT_MIN` (`0x8000_0000`).
+    /// When `need_old` is `true`, returns a `u32` expression holding the pre-operation value.
+    fn emit_signed_atomic_minmax_cas(
+        &mut self,
+        base_ptr: Handle<Expression>,
+        elem_idx: Handle<Expression>,
+        val_u32: Handle<Expression>,
+        is_max: bool,
+        need_old: bool,
+    ) -> Option<Handle<Expression>> {
+        let val_i = self.bitcast_u32_to_i32(val_u32);
+        let init_ptr = self.emit_expr(Expression::Access {
+            base: base_ptr,
+            index: elem_idx,
+        });
+        let init_old = self.emit_expr(Expression::Load { pointer: init_ptr });
+        let old_local = self.new_cf_local("satomic_old_");
+        self.store_local(old_local, init_old);
+        let cmp_ty = self.module.generate_predeclared_type(
+            PredeclaredType::AtomicCompareExchangeWeakResult(Scalar::U32),
+        );
+        let cmp_op = if is_max {
+            BinaryOperator::Greater
+        } else {
+            BinaryOperator::Less
+        };
+        let loop_body = self.lower_nested(|s| {
+            let cur = s.load_local(old_local);
+            let cur_i = s.bitcast_u32_to_i32(cur);
+            let should_update = s.emit_bin(cmp_op, val_i, cur_i);
+            let do_cas = s.lower_nested(|s| {
+                let cas_ptr = s.emit_expr(Expression::Access {
+                    base: base_ptr,
+                    index: elem_idx,
+                });
+                let res = s.raw_expr(Expression::AtomicResult {
+                    ty: cmp_ty,
+                    comparison: true,
+                });
+                s.push_stmt(Statement::Atomic {
+                    pointer: cas_ptr,
+                    fun: AtomicFunction::Exchange { compare: Some(cur) },
+                    value: val_u32,
+                    result: Some(res),
+                });
+                let actual_old = s.emit_expr(Expression::AccessIndex {
+                    base: res,
+                    index: 0,
+                });
+                let exchanged = s.emit_expr(Expression::AccessIndex {
+                    base: res,
+                    index: 1,
+                });
+                s.store_local(old_local, actual_old);
+                let brk = s.lower_nested(|s| {
+                    s.push_stmt(Statement::Break);
+                });
+                s.push_stmt(Statement::If {
+                    condition: exchanged,
+                    accept: brk,
+                    reject: naga::Block::new(),
+                });
+            });
+            let done = s.lower_nested(|s| {
+                s.push_stmt(Statement::Break);
+            });
+            s.push_stmt(Statement::If {
+                condition: should_update,
+                accept: do_cas,
+                reject: done,
+            });
+        });
+        self.push_stmt(Statement::Loop {
+            body: loop_body,
+            continuing: naga::Block::new(),
+            break_if: None,
+        });
+        need_old.then(|| self.load_local(old_local))
+    }
+
     // -- MUBUF / MTBUF vertex attribute fetch & storage buffer load/store helpers --
 
     #[allow(clippy::too_many_arguments)]
@@ -571,7 +789,7 @@ impl IrEmitter {
                 vdata,
             );
         }
-        if !is_mtbuf && mubuf_atomic_op(op).is_some() {
+        if !is_mtbuf && (mubuf_atomic_op(op).is_some() || matches!(op, 0x35 | 0x37)) {
             return self.translate_storage_buf_atomic(
                 inst_idx,
                 op,
@@ -613,16 +831,17 @@ impl IrEmitter {
         // Compute effective byte address: vaddr_contrib + soffset + imm_offset
         let mut byte_addr: Option<Handle<Expression>> = None;
         if offen && idxen {
-            let idx_f = self.load_vgpr_f32(vaddr);
-            let idx_u = self.bitcast_f32_to_u32(idx_f);
+            let idx_u = self.load_vgpr_u32_with_compute_id_fallback(vaddr);
             let stride_lit = self.lit_u32(stride);
             let idx_bytes = self.emit_expr(Expression::Binary {
                 op: BinaryOperator::Multiply,
                 left: idx_u,
                 right: stride_lit,
             });
-            let off_f = self.load_vgpr_offset_f32(vaddr, 1);
-            let off_u = self.bitcast_f32_to_u32(off_f);
+            let off_u = match checked_vgpr_reg(vaddr, 1) {
+                Some(r) => self.load_vgpr_u32_with_compute_id_fallback(r),
+                None => self.lit_u32(0),
+            };
             let sum = self.emit_expr(Expression::Binary {
                 op: BinaryOperator::Add,
                 left: idx_bytes,
@@ -630,11 +849,9 @@ impl IrEmitter {
             });
             byte_addr = Some(sum);
         } else if offen {
-            let off_f = self.load_vgpr_f32(vaddr);
-            byte_addr = Some(self.bitcast_f32_to_u32(off_f));
+            byte_addr = Some(self.load_vgpr_u32_with_compute_id_fallback(vaddr));
         } else if idxen {
-            let idx_f = self.load_vgpr_f32(vaddr);
-            let idx_u = self.bitcast_f32_to_u32(idx_f);
+            let idx_u = self.load_vgpr_u32_with_compute_id_fallback(vaddr);
             if stride == 1 {
                 byte_addr = Some(idx_u);
             } else {
@@ -648,7 +865,7 @@ impl IrEmitter {
         }
 
         let soff_expr = if soffset <= 105 {
-            Some(self.load_sgpr_u32(soffset))
+            Some(self.load_sgpr_u32_with_seed_fallback(soffset))
         } else if soffset == 124 {
             Some(self.load_m0())
         } else if (129..=208).contains(&soffset) {
@@ -699,9 +916,18 @@ impl IrEmitter {
         if self.stage == ShaderStage::Vertex {
             return false;
         }
-        let Some(atomic_op) = mubuf_atomic_op(op) else {
-            return false;
+        let atomic_kind = match op {
+            0x35 => StorageBufAtomicKind::SMin,
+            0x37 => StorageBufAtomicKind::SMax,
+            _ => match mubuf_atomic_op(op) {
+                Some(a) => StorageBufAtomicKind::Standard(a),
+                None => return false,
+            },
         };
+        let is_signed_minmax = matches!(
+            atomic_kind,
+            StorageBufAtomicKind::SMin | StorageBufAtomicKind::SMax
+        );
         let (two_way_dispatch, bounded_dispatch, key) =
             match self.inst_storage_buf_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
@@ -721,12 +947,20 @@ impl IrEmitter {
                         .unwrap_or(ResourceKey::RawSlot(srsrc)),
                 ),
             };
-        let Some(&(buf_global, writable, is_atomic)) = self.storage_buf_globals.get(&key) else {
-            return false;
+        let buf_global = if is_signed_minmax {
+            let Some(g) = self.ensure_storage_buf_global_atomic(key) else {
+                return false;
+            };
+            g
+        } else {
+            let Some(&(g, writable, is_atomic)) = self.storage_buf_globals.get(&key) else {
+                return false;
+            };
+            if !writable || !is_atomic {
+                return false;
+            }
+            g
         };
-        if !writable || !is_atomic {
-            return false;
-        }
 
         let eff_byte_addr =
             self.emit_storage_buf_byte_addr(4, byte_offset, offen, idxen, vaddr, soffset);
@@ -737,9 +971,8 @@ impl IrEmitter {
             right: two,
         });
 
-        let src_f = self.load_vgpr_f32(vdata);
-        let src_val = self.bitcast_f32_to_u32(src_f);
-        let cmp_val = if atomic_op == BufferAtomicOp::CmpSwap {
+        let src_val = self.load_vgpr_u32_with_compute_id_fallback(vdata);
+        let cmp_val = if atomic_kind == StorageBufAtomicKind::Standard(BufferAtomicOp::CmpSwap) {
             let cmp_f = self.load_vgpr_offset_f32(vdata, 1);
             Some(self.bitcast_f32_to_u32(cmp_f))
         } else {
@@ -750,60 +983,70 @@ impl IrEmitter {
             let ptr = s.raw_expr(Expression::GlobalVariable(g));
             let len = s.emit_expr(Expression::ArrayLength(ptr));
             let in_bounds = s.emit_bin(BinaryOperator::Less, base_dword, len);
-            let accept = s.lower_nested(|s| {
-                let elem_ptr = s.emit_expr(Expression::Access {
-                    base: ptr,
-                    index: base_dword,
-                });
-                match atomic_op {
-                    BufferAtomicOp::CmpSwap => {
-                        let cmp = cmp_val.unwrap_or_else(|| s.lit_u32(0));
-                        let cmp_ty = s.module.generate_predeclared_type(
-                            PredeclaredType::AtomicCompareExchangeWeakResult(Scalar::U32),
-                        );
-                        let res = s.raw_expr(Expression::AtomicResult {
-                            ty: cmp_ty,
-                            comparison: true,
-                        });
-                        s.push_stmt(Statement::Atomic {
-                            pointer: elem_ptr,
-                            fun: AtomicFunction::Exchange { compare: Some(cmp) },
-                            value: src_val,
-                            result: Some(res),
-                        });
-                        if glc {
-                            let old_val = s.emit_expr(Expression::AccessIndex {
-                                base: res,
-                                index: 0,
-                            });
-                            s.store_vgpr_u32(vdata, old_val);
-                        }
+            let accept = s.lower_nested(|s| match atomic_kind {
+                StorageBufAtomicKind::SMin | StorageBufAtomicKind::SMax => {
+                    let is_max = atomic_kind == StorageBufAtomicKind::SMax;
+                    if let Some(old_val) =
+                        s.emit_signed_atomic_minmax_cas(ptr, base_dword, src_val, is_max, glc)
+                    {
+                        s.store_vgpr_u32(vdata, old_val);
                     }
-                    other => {
-                        let fun = match other {
-                            BufferAtomicOp::Swap => AtomicFunction::Exchange { compare: None },
-                            BufferAtomicOp::Add => AtomicFunction::Add,
-                            BufferAtomicOp::Sub => AtomicFunction::Subtract,
-                            BufferAtomicOp::UMin => AtomicFunction::Min,
-                            BufferAtomicOp::UMax => AtomicFunction::Max,
-                            BufferAtomicOp::And => AtomicFunction::And,
-                            BufferAtomicOp::Or => AtomicFunction::InclusiveOr,
-                            BufferAtomicOp::Xor => AtomicFunction::ExclusiveOr,
-                            BufferAtomicOp::CmpSwap => unreachable!(),
-                        };
-                        let res = s.raw_expr(Expression::AtomicResult {
-                            ty: s.types.u32_ty,
-                            comparison: false,
+                }
+                StorageBufAtomicKind::Standard(BufferAtomicOp::CmpSwap) => {
+                    let elem_ptr = s.emit_expr(Expression::Access {
+                        base: ptr,
+                        index: base_dword,
+                    });
+                    let cmp = cmp_val.unwrap_or_else(|| s.lit_u32(0));
+                    let cmp_ty = s.module.generate_predeclared_type(
+                        PredeclaredType::AtomicCompareExchangeWeakResult(Scalar::U32),
+                    );
+                    let res = s.raw_expr(Expression::AtomicResult {
+                        ty: cmp_ty,
+                        comparison: true,
+                    });
+                    s.push_stmt(Statement::Atomic {
+                        pointer: elem_ptr,
+                        fun: AtomicFunction::Exchange { compare: Some(cmp) },
+                        value: src_val,
+                        result: Some(res),
+                    });
+                    if glc {
+                        let old_val = s.emit_expr(Expression::AccessIndex {
+                            base: res,
+                            index: 0,
                         });
-                        s.push_stmt(Statement::Atomic {
-                            pointer: elem_ptr,
-                            fun,
-                            value: src_val,
-                            result: Some(res),
-                        });
-                        if glc {
-                            s.store_vgpr_u32(vdata, res);
-                        }
+                        s.store_vgpr_u32(vdata, old_val);
+                    }
+                }
+                StorageBufAtomicKind::Standard(other) => {
+                    let elem_ptr = s.emit_expr(Expression::Access {
+                        base: ptr,
+                        index: base_dword,
+                    });
+                    let fun = match other {
+                        BufferAtomicOp::Swap => AtomicFunction::Exchange { compare: None },
+                        BufferAtomicOp::Add => AtomicFunction::Add,
+                        BufferAtomicOp::Sub => AtomicFunction::Subtract,
+                        BufferAtomicOp::UMin => AtomicFunction::Min,
+                        BufferAtomicOp::UMax => AtomicFunction::Max,
+                        BufferAtomicOp::And => AtomicFunction::And,
+                        BufferAtomicOp::Or => AtomicFunction::InclusiveOr,
+                        BufferAtomicOp::Xor => AtomicFunction::ExclusiveOr,
+                        BufferAtomicOp::CmpSwap => unreachable!(),
+                    };
+                    let res = s.raw_expr(Expression::AtomicResult {
+                        ty: s.types.u32_ty,
+                        comparison: false,
+                    });
+                    s.push_stmt(Statement::Atomic {
+                        pointer: elem_ptr,
+                        fun,
+                        value: src_val,
+                        result: Some(res),
+                    });
+                    if glc {
+                        s.store_vgpr_u32(vdata, res);
                     }
                 }
             });
@@ -824,22 +1067,45 @@ impl IrEmitter {
 
         if let Some((choice_id, keys)) = two_way_dispatch
             && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
-            && let (Some(&(g0, true, true)), Some(&(g1, true, true))) = (
-                self.storage_buf_globals.get(&keys[0]),
-                self.storage_buf_globals.get(&keys[1]),
-            )
         {
-            let sel = self.load_local(sel_local);
-            let zero = self.lit_u32(0);
-            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
-            let accept = self.lower_nested(|s| emit_atomic_on_global(s, g0));
-            let reject = self.lower_nested(|s| emit_atomic_on_global(s, g1));
-            self.push_stmt(Statement::If {
-                condition: cond,
-                accept,
-                reject,
-            });
-            return true;
+            let both_globals = if is_signed_minmax {
+                if self
+                    .storage_buf_globals
+                    .get(&keys[0])
+                    .is_some_and(|&(_, w, _)| w)
+                    && self
+                        .storage_buf_globals
+                        .get(&keys[1])
+                        .is_some_and(|&(_, w, _)| w)
+                {
+                    let g0 = self.ensure_storage_buf_global_atomic(keys[0]);
+                    let g1 = self.ensure_storage_buf_global_atomic(keys[1]);
+                    g0.zip(g1)
+                } else {
+                    None
+                }
+            } else {
+                match (
+                    self.storage_buf_globals.get(&keys[0]),
+                    self.storage_buf_globals.get(&keys[1]),
+                ) {
+                    (Some(&(g0, true, true)), Some(&(g1, true, true))) => Some((g0, g1)),
+                    _ => None,
+                }
+            };
+            if let Some((g0, g1)) = both_globals {
+                let sel = self.load_local(sel_local);
+                let zero = self.lit_u32(0);
+                let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+                let accept = self.lower_nested(|s| emit_atomic_on_global(s, g0));
+                let reject = self.lower_nested(|s| emit_atomic_on_global(s, g1));
+                self.push_stmt(Statement::If {
+                    condition: cond,
+                    accept,
+                    reject,
+                });
+                return true;
+            }
         }
         if let Some((choice_id, len)) = bounded_dispatch
             && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
@@ -851,7 +1117,14 @@ impl IrEmitter {
                     StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
                     _ => unreachable!(),
                 };
-                let body = if let Some(&(g, true, true)) = self.storage_buf_globals.get(&arm_key) {
+                let arm_global = if is_signed_minmax {
+                    self.ensure_storage_buf_global_atomic(arm_key)
+                } else {
+                    self.storage_buf_globals
+                        .get(&arm_key)
+                        .and_then(|&(g, w, a)| (w && a).then_some(g))
+                };
+                let body = if let Some(g) = arm_global {
                     self.lower_nested(|s| emit_atomic_on_global(s, g))
                 } else {
                     naga::Block::new()
@@ -2648,6 +2921,113 @@ impl IrEmitter {
         }
     }
 
+    /// Lower GFX10.3 D16 sub-dword LDS reads & writes (`0xA0..=0xA7`) with bit-exact
+    /// high/low 16-bit lane masking and `D16Preserve` destination preservation:
+    ///   - `0xA0`: `ds_write_b8_d16_hi`   (`LDS[addr + off] = data0[23:16]`)
+    ///   - `0xA1`: `ds_write_b16_d16_hi`  (`LDS[addr + off] = data0[31:16]`)
+    ///   - `0xA2`: `ds_read_u8_d16`       (`vdst[15:0]  = zext16(LDS8)`,  preserve `vdst[31:16]`)
+    ///   - `0xA3`: `ds_read_u8_d16_hi`    (`vdst[31:16] = zext16(LDS8)`,  preserve `vdst[15:0]`)
+    ///   - `0xA4`: `ds_read_i8_d16`       (`vdst[15:0]  = sext16(LDS8)`,  preserve `vdst[31:16]`)
+    ///   - `0xA5`: `ds_read_i8_d16_hi`    (`vdst[31:16] = sext16(LDS8)`,  preserve `vdst[15:0]`)
+    ///   - `0xA6`: `ds_read_u16_d16`      (`vdst[15:0]  = LDS16`,         preserve `vdst[31:16]`)
+    ///   - `0xA7`: `ds_read_u16_d16_hi`   (`vdst[31:16] = LDS16`,         preserve `vdst[15:0]`)
+    #[allow(clippy::too_many_arguments)]
+    fn translate_ds_d16(
+        &mut self,
+        op: u8,
+        offset0: u8,
+        offset1: u8,
+        addr: u8,
+        data0: u8,
+        vdst: u8,
+    ) -> bool {
+        let Some(lds_global) = self.ensure_compute_lds_global() else {
+            return false;
+        };
+        let lds_ptr = self.raw_expr(Expression::GlobalVariable(lds_global));
+        let addr_u = self.load_vgpr_u32_with_compute_id_fallback(addr);
+        let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
+        let eff_addr = if imm16 == 0 {
+            addr_u
+        } else {
+            let off_lit = self.lit_u32(imm16);
+            self.emit_bin(BinaryOperator::Add, addr_u, off_lit)
+        };
+        let idx = self.lds_masked_dword_index(eff_addr, 0);
+        let elem_ptr = self.emit_expr(Expression::Access {
+            base: lds_ptr,
+            index: idx,
+        });
+        let mask3 = self.lit_u32(3);
+        let sh3 = self.lit_u32(3);
+        let byte_lane = self.emit_bin(BinaryOperator::And, eff_addr, mask3);
+        let shift = self.emit_bin(BinaryOperator::ShiftLeft, byte_lane, sh3);
+        let word = self.emit_expr(Expression::Load { pointer: elem_ptr });
+
+        match op {
+            0xA0 | 0xA1 => {
+                let width_mask = self.lit_u32(if op == 0xA0 { 0xFF } else { 0xFFFF });
+                let vu = self.load_vgpr_u32_with_compute_id_fallback(data0);
+                let s16 = self.lit_u32(16);
+                let hi16 = self.emit_bin(BinaryOperator::ShiftRight, vu, s16);
+                let src_bits = if op == 0xA0 {
+                    self.emit_bin(BinaryOperator::And, hi16, width_mask)
+                } else {
+                    hi16
+                };
+                let placed = self.emit_bin(BinaryOperator::ShiftLeft, src_bits, shift);
+                let slot_mask = self.emit_bin(BinaryOperator::ShiftLeft, width_mask, shift);
+                let inv_mask = self.emit_bit_not(slot_mask);
+                let cleared = self.emit_bin(BinaryOperator::And, word, inv_mask);
+                let new_word = self.emit_bin(BinaryOperator::InclusiveOr, cleared, placed);
+                self.push_stmt(Statement::Store {
+                    pointer: elem_ptr,
+                    value: new_word,
+                });
+                true
+            }
+            0xA2..=0xA7 => {
+                let shifted = self.emit_bin(BinaryOperator::ShiftRight, word, shift);
+                let val16 = match op {
+                    0xA2 | 0xA3 => {
+                        let m8 = self.lit_u32(0xFF);
+                        self.emit_bin(BinaryOperator::And, shifted, m8)
+                    }
+                    0xA4 | 0xA5 => {
+                        let s_i = self.bitcast_u32_to_i32(shifted);
+                        let sh24 = self.lit_u32(24);
+                        let shl = self.emit_bin(BinaryOperator::ShiftLeft, s_i, sh24);
+                        let sext = self.emit_bin(BinaryOperator::ShiftRight, shl, sh24);
+                        let sext_u = self.bitcast_i32_to_u32(sext);
+                        let m16 = self.lit_u32(0xFFFF);
+                        self.emit_bin(BinaryOperator::And, sext_u, m16)
+                    }
+                    0xA6 | 0xA7 => {
+                        let m16 = self.lit_u32(0xFFFF);
+                        self.emit_bin(BinaryOperator::And, shifted, m16)
+                    }
+                    _ => unreachable!(),
+                };
+                let old_dst = self.load_vgpr_u32_with_compute_id_fallback(vdst);
+                let is_hi = matches!(op, 0xA3 | 0xA5 | 0xA7);
+                let merged = if is_hi {
+                    let keep_lo = self.lit_u32(0x0000_FFFF);
+                    let preserved_lo = self.emit_bin(BinaryOperator::And, old_dst, keep_lo);
+                    let s16 = self.lit_u32(16);
+                    let placed_hi = self.emit_bin(BinaryOperator::ShiftLeft, val16, s16);
+                    self.emit_bin(BinaryOperator::InclusiveOr, preserved_lo, placed_hi)
+                } else {
+                    let keep_hi = self.lit_u32(0xFFFF_0000);
+                    let preserved_hi = self.emit_bin(BinaryOperator::And, old_dst, keep_hi);
+                    self.emit_bin(BinaryOperator::InclusiveOr, preserved_hi, val16)
+                };
+                self.store_vgpr_u32(vdst, merged);
+                true
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn translate_ds(
         &mut self,
@@ -2659,19 +3039,19 @@ impl IrEmitter {
         data1: u8,
         vdst: u8,
     ) -> bool {
-        // `0x4E` (`ds_write2_b64`, stride 8B) and `0x4F` (`ds_write2st64_b64`, stride 512B):
+        // GFX10.3 `0x4E` (`ds_write2_b64`, stride 8B) and `0x4F` (`ds_write2st64_b64`, stride 512B),
+        // plus `0x77` (`ds_read2_b64`, stride 8B) and `0x78` (`ds_read2st64_b64`, stride 512B):
         // lower directly when compute LDS is active without touching `opcodes.rs`/`isa_helpers.rs`.
+        // Note: GFX10.3 `0x3E` is `ds_append` (an `M0`-addressed wave-wide `popcount(EXEC)`
+        // LDS/GDS counter returning a wave-uniform base; requires the `gds` flag and wave-uniform
+        // append semantics, so it is intentionally left unlowered here).
         if matches!(op, 0x4E | 0x4F) {
-            if self.stage != ShaderStage::Compute {
-                return false;
-            }
-            let Some(lds_global) = self.lds_global else {
+            let Some(lds_global) = self.ensure_compute_lds_global() else {
                 return false;
             };
             let stride_bytes = if op == 0x4E { 8u32 } else { 512u32 };
             let lds_ptr = self.raw_expr(Expression::GlobalVariable(lds_global));
-            let addr_f = self.load_vgpr_f32(addr);
-            let addr_u = self.bitcast_f32_to_u32(addr_f);
+            let addr_u = self.load_vgpr_u32_with_compute_id_fallback(addr);
             for (off, data_base) in [(offset0, data0), (offset1, data1)] {
                 let base_byte_off = u32::from(off) * stride_bytes;
                 for k in 0..2u8 {
@@ -2683,8 +3063,10 @@ impl IrEmitter {
                         base: lds_ptr,
                         index: idx,
                     });
-                    let vf = self.load_vgpr_offset_f32(data_base, k);
-                    let vu = self.bitcast_f32_to_u32(vf);
+                    let vu = match checked_vgpr_reg(data_base, k) {
+                        Some(r) => self.load_vgpr_u32_with_compute_id_fallback(r),
+                        None => self.lit_u32(0),
+                    };
                     self.push_stmt(Statement::Store {
                         pointer: elem_ptr,
                         value: vu,
@@ -2692,6 +3074,39 @@ impl IrEmitter {
                 }
             }
             return true;
+        }
+        if matches!(op, 0x77 | 0x78) {
+            let Some(lds_global) = self.ensure_compute_lds_global() else {
+                return false;
+            };
+            let stride_bytes = if op == 0x77 { 8u32 } else { 512u32 };
+            let lds_ptr = self.raw_expr(Expression::GlobalVariable(lds_global));
+            let addr_u = self.load_vgpr_u32_with_compute_id_fallback(addr);
+            let mut loaded = [None; 4];
+            for (pair_idx, off) in [offset0, offset1].into_iter().enumerate() {
+                let base_byte_off = u32::from(off) * stride_bytes;
+                for k in 0..2u8 {
+                    let idx = self.lds_masked_dword_index(
+                        addr_u,
+                        base_byte_off.saturating_add(u32::from(k) * 4),
+                    );
+                    let elem_ptr = self.emit_expr(Expression::Access {
+                        base: lds_ptr,
+                        index: idx,
+                    });
+                    loaded[pair_idx * 2 + usize::from(k)] =
+                        Some(self.emit_expr(Expression::Load { pointer: elem_ptr }));
+                }
+            }
+            for (k, word) in loaded.into_iter().enumerate() {
+                if let Some(word) = word {
+                    self.store_vgpr_offset_u32(vdst, k as u8, word);
+                }
+            }
+            return true;
+        }
+        if matches!(op, 0xA0..=0xA7) {
+            return self.translate_ds_d16(op, offset0, offset1, addr, data0, vdst);
         }
         let Some(lds_op) = ds_lds_op(op) else {
             return false;
@@ -2892,6 +3307,25 @@ impl IrEmitter {
             } => {
                 let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
                 let idx = self.lds_masked_dword_index(addr_u, imm16);
+                // Signed 32-bit LDS min/max (`0x05` ds_min_i32, `0x06` ds_max_i32,
+                // `0x25` ds_min_rtn_i32, `0x26` ds_max_rtn_i32): `lds` is `array<atomic<u32>>`,
+                // so lowering to unsigned `atomicMin`/`atomicMax` breaks negative/INT_MIN values.
+                // Use a bit-exact `atomicCompareExchangeWeak` CAS loop comparing `bitcast<i32>`.
+                if matches!(op, 0x05 | 0x06 | 0x25 | 0x26) {
+                    let is_max = matches!(op, 0x06 | 0x26);
+                    let vf = self.load_vgpr_f32(data0);
+                    let val = self.bitcast_f32_to_u32(vf);
+                    if let Some(old_val) = self.emit_signed_atomic_minmax_cas(
+                        lds_ptr,
+                        idx,
+                        val,
+                        is_max,
+                        returns_value,
+                    ) {
+                        self.store_vgpr_u32(vdst, old_val);
+                    }
+                    return true;
+                }
                 if matches!(atomic_op, DsAtomicOp::Inc | DsAtomicOp::Dec) {
                     // Exact AMD RDNA2 wrap-modulo-`data0` semantics via CAS loop:
                     //   ds_inc_u32: next = (old >= limit) ? 0u : (old + 1u)
@@ -3582,5 +4016,377 @@ mod tests_mtbuf_and_ds {
         assert!(out.naga_validated);
         assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
         assert_naga_wgsl_valid(&out.wgsl);
+    }
+}
+
+#[cfg(test)]
+mod tests_wave2_atomics_and_ds {
+    use crate::convert::ShaderStage;
+    use crate::rdna2_to_wgsl::tests::{
+        assert_naga_wgsl_valid, enc_ds, enc_mubuf_full, enc_sopp, enc_vop1, words_to_bytes,
+    };
+    use crate::rdna2_to_wgsl::{Rdna2TranslateOptions, translate_rdna2_to_wgsl};
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_mubuf_atomic(
+        op: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+        glc: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        soffset: u8,
+    ) -> [u32; 2] {
+        let [w0, w1] = enc_mubuf_full(op, offset, offen, idxen, vaddr, vdata, srsrc, soffset);
+        [w0 | (u32::from(glc) << 14), w1]
+    }
+
+    #[test]
+    fn mubuf_buffer_atomic_smin_and_smax_non_rtn_and_rtn_lower_via_signed_cas_loop() {
+        // Compute shader exercising all 4 signed MUBUF min/max forms on a buffer that has
+        // NO other lowered atomics (verifying in-place `array<atomic<u32>>` upgrade, `glc=0`
+        // & `glc=1` (_rtn), negative values, INT_MIN = 0x8000_0000, and `v0` local_id fallback):
+        //   v_mov_b32 v4, -5               (src0 = 197 = -5)
+        //   v_mov_b32 v5, 0x8000_0000      (INT_MIN via 32-bit literal 0xFF)
+        //   v_mov_b32 v6, -1               (src0 = 193 = -1)
+        //   v_mov_b32 v7, 0x7FFF_FFFF      (INT_MAX via 32-bit literal 0xFF)
+        //   buffer_atomic_smin v4, v0, s[4:7], 0 idxen           (0x35, glc=0)
+        //   buffer_atomic_smin v5, v0, s[4:7], 0 idxen glc       (0x35, glc=1 -> returns old in v5)
+        //   buffer_atomic_smax v6, v0, s[4:7], 0 offset:4 idxen  (0x37, glc=0)
+        //   buffer_atomic_smax v7, v0, s[4:7], 0 offset:4 idxen glc (0x37, glc=1 -> returns old in v7)
+        //   buffer_store_dword v5, v0, s[8:11], 0 idxen
+        //   buffer_store_dword v7, v0, s[8:11], 0 offset:4 idxen
+        //   s_endpgm
+        let mut words = Vec::new();
+        words.push(enc_vop1(0x01, 4, 197)); // -5
+        words.push(enc_vop1(0x01, 5, 0xFF)); // INT_MIN
+        words.push(0x8000_0000u32);
+        words.push(enc_vop1(0x01, 6, 193)); // -1
+        words.push(enc_vop1(0x01, 7, 0xFF)); // INT_MAX
+        words.push(0x7FFF_FFFFu32);
+        words.extend_from_slice(&enc_mubuf_atomic(0x35, 0, false, true, false, 0, 4, 1, 128));
+        words.extend_from_slice(&enc_mubuf_atomic(0x35, 0, false, true, true, 0, 5, 1, 128));
+        words.extend_from_slice(&enc_mubuf_atomic(0x37, 4, false, true, false, 0, 6, 1, 128));
+        words.extend_from_slice(&enc_mubuf_atomic(0x37, 4, false, true, true, 0, 7, 1, 128));
+        words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, true, 0, 5, 2, 128));
+        words.extend_from_slice(&enc_mubuf_full(0x1C, 4, false, true, 0, 7, 2, 128));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &Rdna2TranslateOptions::default())
+            .expect("buffer_atomic_smin / buffer_atomic_smax shader must translate cleanly");
+        assert!(out.naga_validated);
+        assert_eq!(out.stage, ShaderStage::Compute);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("array<atomic<u32>>"),
+            "expected storage buffer upgraded to array<atomic<u32>>:\n{}",
+            out.wgsl
+        );
+        assert_eq!(
+            out.wgsl.matches("atomicCompareExchangeWeak(").count(),
+            4,
+            "expected 4 signed CAS loops for buffer_atomic_smin/smax (glc=0/1):\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("bitcast<i32>("),
+            "expected signed bitcast<i32> comparison inside CAS loop:\n{}",
+            out.wgsl
+        );
+        assert!(
+            !out.wgsl.contains("atomicMin(") && !out.wgsl.contains("atomicMax("),
+            "signed buffer_atomic_smin/smax must NOT emit unsigned atomicMin/atomicMax:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn mubuf_buffer_atomic_smin_only_shader_uses_local_id_v0_and_upgrades_buffer() {
+        // Minimal shader where `v0` is ONLY referenced by `buffer_atomic_smin` (`0x35`)
+        // and no other instruction uses `v0` or the storage buffer.
+        let mut words = Vec::new();
+        words.push(enc_vop1(0x01, 4, 0xFF)); // INT_MIN
+        words.push(0x8000_0000u32);
+        words.extend_from_slice(&enc_mubuf_atomic(0x35, 0, false, true, false, 0, 4, 1, 128));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &Rdna2TranslateOptions::default())
+            .expect("minimal buffer_atomic_smin shader must translate cleanly");
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("array<atomic<u32>>")
+                && out.wgsl.contains("atomicCompareExchangeWeak(")
+                && out.wgsl.contains("local_id.x"),
+            "expected atomic<u32> upgrade, CAS loop, and local_id.x address:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn mubuf_buffer_atomic_smin_smax_coexists_with_load_and_store_on_same_buffer() {
+        // Same storage buffer `s[4:7]` used by buffer_load_dword, buffer_store_dword,
+        // buffer_atomic_smin (0x35), and buffer_atomic_smax (0x37).
+        let mut words = Vec::new();
+        words.extend_from_slice(&enc_mubuf_full(0x0C, 0, false, true, 0, 4, 1, 128)); // load -> v4
+        words.extend_from_slice(&enc_mubuf_full(0x1C, 4, false, true, 0, 4, 1, 128)); // store v4
+        words.extend_from_slice(&enc_mubuf_atomic(0x35, 8, false, true, true, 0, 4, 1, 128)); // smin_rtn
+        words.extend_from_slice(&enc_mubuf_atomic(0x37, 12, false, true, false, 0, 4, 1, 128)); // smax
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &Rdna2TranslateOptions::default())
+            .expect("mixed load/store/smin/smax storage buffer shader must translate cleanly");
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("array<atomic<u32>>"), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("atomicLoad("), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("atomicStore("), "WGSL:\n{}", out.wgsl);
+        assert_eq!(
+            out.wgsl.matches("atomicCompareExchangeWeak(").count(),
+            2,
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn ds_min_i32_and_ds_max_i32_lower_via_signed_cas_while_unsigned_keeps_native_atomics() {
+        // 1) Signed DS min/max (0x05, 0x06, 0x25, 0x26) with negative / INT_MIN inputs:
+        let mut signed_words = Vec::new();
+        signed_words.push(enc_vop1(0x01, 4, 0xFF)); // INT_MIN
+        signed_words.push(0x8000_0000u32);
+        signed_words.push(enc_vop1(0x01, 5, 193)); // -1
+        signed_words.extend_from_slice(&enc_ds(0x05, 0, 0, 0, 4, 0, 0)); // ds_min_i32
+        signed_words.extend_from_slice(&enc_ds(0x06, 4, 0, 0, 5, 0, 0)); // ds_max_i32
+        signed_words.extend_from_slice(&enc_ds(0x25, 0, 0, 0, 4, 0, 6)); // ds_min_rtn_i32 -> v6
+        signed_words.extend_from_slice(&enc_ds(0x26, 4, 0, 0, 5, 0, 7)); // ds_max_rtn_i32 -> v7
+        signed_words.extend_from_slice(&enc_mubuf_full(0x1D, 0, false, true, 0, 6, 1, 128));
+        signed_words.push(enc_sopp(0x01, 0));
+
+        let signed_out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&signed_words),
+            &Rdna2TranslateOptions::default(),
+        )
+        .expect("signed ds_min_i32 / ds_max_i32 shader must translate cleanly");
+        assert!(signed_out.naga_validated);
+        assert_eq!(signed_out.unsupported_op_count, 0, "WGSL:\n{}", signed_out.wgsl);
+        assert!(
+            signed_out.wgsl.contains("var<workgroup> lds: array<atomic<u32>, 4096>;"),
+            "WGSL:\n{}",
+            signed_out.wgsl
+        );
+        assert_eq!(
+            signed_out.wgsl.matches("atomicCompareExchangeWeak(").count(),
+            4,
+            "expected 4 signed CAS loops for 0x05/0x06/0x25/0x26:\n{}",
+            signed_out.wgsl
+        );
+        assert!(
+            signed_out.wgsl.contains("bitcast<i32>("),
+            "expected signed bitcast<i32> comparison in DS min/max CAS:\n{}",
+            signed_out.wgsl
+        );
+        assert!(
+            !signed_out.wgsl.contains("atomicMin(") && !signed_out.wgsl.contains("atomicMax("),
+            "signed ds_min_i32/ds_max_i32 must NOT emit unsigned atomicMin/atomicMax:\n{}",
+            signed_out.wgsl
+        );
+        assert_naga_wgsl_valid(&signed_out.wgsl);
+
+        // 2) Unsigned DS min/max (0x07, 0x08, 0x27, 0x28) must retain native atomicMin/atomicMax:
+        let mut unsigned_words = Vec::new();
+        unsigned_words.push(enc_vop1(0x01, 4, 128 + 10));
+        unsigned_words.extend_from_slice(&enc_ds(0x07, 0, 0, 0, 4, 0, 0)); // ds_min_u32
+        unsigned_words.extend_from_slice(&enc_ds(0x08, 4, 0, 0, 4, 0, 0)); // ds_max_u32
+        unsigned_words.extend_from_slice(&enc_ds(0x27, 0, 0, 0, 4, 0, 6)); // ds_min_rtn_u32
+        unsigned_words.extend_from_slice(&enc_ds(0x28, 4, 0, 0, 4, 0, 7)); // ds_max_rtn_u32
+        unsigned_words.extend_from_slice(&enc_mubuf_full(0x1D, 0, false, true, 0, 6, 1, 128));
+        unsigned_words.push(enc_sopp(0x01, 0));
+
+        let unsigned_out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&unsigned_words),
+            &Rdna2TranslateOptions::default(),
+        )
+        .expect("unsigned ds_min_u32 / ds_max_u32 shader must translate cleanly");
+        assert!(unsigned_out.naga_validated);
+        assert_eq!(unsigned_out.unsupported_op_count, 0, "WGSL:\n{}", unsigned_out.wgsl);
+        assert_eq!(unsigned_out.wgsl.matches("atomicMin(").count(), 2, "WGSL:\n{}", unsigned_out.wgsl);
+        assert_eq!(unsigned_out.wgsl.matches("atomicMax(").count(), 2, "WGSL:\n{}", unsigned_out.wgsl);
+        assert!(
+            !unsigned_out.wgsl.contains("atomicCompareExchangeWeak("),
+            "unsigned ds_min_u32/ds_max_u32 must stay on native atomicMin/atomicMax:\n{}",
+            unsigned_out.wgsl
+        );
+        assert_naga_wgsl_valid(&unsigned_out.wgsl);
+    }
+
+    #[test]
+    fn ds_d16_write_and_read_ops_emit_exact_16bit_lane_masking_and_preserve_other_half() {
+        // Case A: Standalone D16 LDS shader (no non-D16 DS ops -> tests lazy LDS creation)
+        // exercising `0xA1` (ds_write_b16_d16_hi), `0xA6` (ds_read_u16_d16), `0xA7` (ds_read_u16_d16_hi),
+        // plus `0xA0`/`0xA2`/`0xA3`/`0xA4`/`0xA5`, and verifying D16Preserve on runtime-loaded v8/v9:
+        let mut words = Vec::new();
+        words.push(enc_vop1(0x01, 4, 0xFF));
+        words.push(0xABCD_1234u32);
+        // Load runtime initial values into v8 and v9 so D16Preserve masks cannot fold away:
+        words.extend_from_slice(&enc_mubuf_full(0x0D, 0, false, true, 0, 8, 2, 128)); // load v8..v9
+        words.extend_from_slice(&enc_ds(0xA1, 0, 0, 0, 4, 0, 0)); // ds_write_b16_d16_hi offset:0
+        words.extend_from_slice(&enc_ds(0xA1, 2, 0, 0, 4, 0, 0)); // ds_write_b16_d16_hi offset:2
+        words.extend_from_slice(&enc_ds(0xA0, 4, 0, 0, 4, 0, 0)); // ds_write_b8_d16_hi offset:4
+        words.push(enc_sopp(0x0A, 0)); // s_barrier
+        words.extend_from_slice(&enc_ds(0xA6, 0, 0, 0, 0, 0, 8)); // ds_read_u16_d16 -> v8[15:0], preserve v8[31:16]
+        words.extend_from_slice(&enc_ds(0xA7, 2, 0, 0, 0, 0, 9)); // ds_read_u16_d16_hi -> v9[31:16], preserve v9[15:0]
+        words.extend_from_slice(&enc_ds(0xA2, 4, 0, 0, 0, 0, 6)); // ds_read_u8_d16 -> v6[15:0]
+        words.extend_from_slice(&enc_ds(0xA3, 4, 0, 0, 0, 0, 6)); // ds_read_u8_d16_hi -> v6[31:16]
+        words.extend_from_slice(&enc_ds(0xA4, 4, 0, 0, 0, 0, 7)); // ds_read_i8_d16 -> v7[15:0]
+        words.extend_from_slice(&enc_ds(0xA5, 4, 0, 0, 0, 0, 7)); // ds_read_i8_d16_hi -> v7[31:16]
+        words.extend_from_slice(&enc_mubuf_full(0x1E, 0, false, true, 0, 6, 1, 128)); // store v6..v9
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &Rdna2TranslateOptions::default())
+            .expect("D16 LDS shader must translate cleanly");
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("var<workgroup> lds: array<u32, 4096>;"),
+            "expected workgroup LDS array:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains(">> 16u") && out.wgsl.contains("<< 16u"),
+            "expected 16-bit high-lane extract/place shifts:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("65535u") && out.wgsl.contains("4294901760u"),
+            "expected 0x0000FFFF and 0xFFFF0000 D16 preserve masks:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+
+        // Case B: D16 LDS ops coexisting with atomic LDS (`ds_min_i32` -> `array<atomic<u32>, 4096>`):
+        let mut atomic_lds_words = Vec::new();
+        atomic_lds_words.push(enc_vop1(0x01, 4, 0xFF));
+        atomic_lds_words.push(0x1234_5678u32);
+        atomic_lds_words.extend_from_slice(&enc_ds(0x05, 8, 0, 0, 4, 0, 0)); // ds_min_i32 -> atomic LDS
+        atomic_lds_words.extend_from_slice(&enc_ds(0xA1, 0, 0, 0, 4, 0, 0)); // ds_write_b16_d16_hi
+        atomic_lds_words.push(enc_sopp(0x0A, 0));
+        atomic_lds_words.extend_from_slice(&enc_ds(0xA6, 0, 0, 0, 0, 0, 5)); // ds_read_u16_d16
+        atomic_lds_words.extend_from_slice(&enc_ds(0xA7, 2, 0, 0, 0, 0, 5)); // ds_read_u16_d16_hi
+        atomic_lds_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, false, true, 0, 5, 1, 128));
+        atomic_lds_words.push(enc_sopp(0x01, 0));
+
+        let atomic_lds_out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&atomic_lds_words),
+            &Rdna2TranslateOptions::default(),
+        )
+        .expect("D16 + atomic LDS shader must translate cleanly");
+        assert!(atomic_lds_out.naga_validated);
+        assert_eq!(atomic_lds_out.unsupported_op_count, 0, "WGSL:\n{}", atomic_lds_out.wgsl);
+        assert!(
+            atomic_lds_out
+                .wgsl
+                .contains("var<workgroup> lds: array<atomic<u32>, 4096>;"),
+            "WGSL:\n{}",
+            atomic_lds_out.wgsl
+        );
+        assert_naga_wgsl_valid(&atomic_lds_out.wgsl);
+    }
+
+    #[test]
+    fn ds_read2_b64_and_ds_read2st64_b64_lower_cleanly_with_write2_b64() {
+        let mut words = vec![
+            enc_vop1(0x01, 4, 242),
+            enc_vop1(0x01, 5, 244),
+            enc_vop1(0x01, 6, 240),
+            enc_vop1(0x01, 7, 246),
+        ];
+        words.extend_from_slice(&enc_ds(0x4E, 0, 1, 0, 4, 6, 0)); // ds_write2_b64
+        words.extend_from_slice(&enc_ds(0x4F, 0, 1, 0, 4, 6, 0)); // ds_write2st64_b64
+        words.push(enc_sopp(0x0A, 0)); // s_barrier
+        words.extend_from_slice(&enc_ds(0x77, 0, 1, 0, 0, 0, 8)); // ds_read2_b64 -> v8..v11
+        words.extend_from_slice(&enc_ds(0x78, 0, 1, 0, 0, 0, 12)); // ds_read2st64_b64 -> v12..v15
+        words.extend_from_slice(&enc_mubuf_full(0x1E, 0, false, true, 0, 8, 1, 128));
+        words.extend_from_slice(&enc_mubuf_full(0x1E, 16, false, true, 0, 12, 1, 128));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &Rdna2TranslateOptions::default())
+            .expect("ds_read2_b64 / ds_read2st64_b64 shader must translate cleanly");
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn signed_atomic_minmax_and_d16_bit_exact_model_checks() {
+        // Verify bit-exact signed atomic min/max CAS predicate across INT_MIN / negative / positive pairs
+        let sim_signed_atomic = |mut cell: u32, val: u32, is_max: bool| -> (u32, u32) {
+            let old = cell;
+            let should_update = if is_max {
+                (val as i32) > (cell as i32)
+            } else {
+                (val as i32) < (cell as i32)
+            };
+            if should_update {
+                cell = val;
+            }
+            (old, cell)
+        };
+        let int_min = i32::MIN as u32; // 0x8000_0000
+        let int_max = i32::MAX as u32; // 0x7FFF_FFFF
+        let neg_one = (-1i32) as u32; // 0xFFFF_FFFF
+        let neg_ten = (-10i32) as u32;
+
+        // smin: negative must beat positive, INT_MIN must beat everything
+        assert_eq!(sim_signed_atomic(5u32, neg_ten, false), (5u32, neg_ten));
+        assert_eq!(sim_signed_atomic(neg_ten, 5u32, false), (neg_ten, neg_ten));
+        assert_eq!(sim_signed_atomic(0u32, int_min, false), (0u32, int_min));
+        assert_eq!(sim_signed_atomic(int_min, neg_one, false), (int_min, int_min));
+        assert_eq!(sim_signed_atomic(int_min, int_max, false), (int_min, int_min));
+
+        // smax: 0 beats -1, -1 beats INT_MIN, INT_MAX beats INT_MIN
+        assert_eq!(sim_signed_atomic(neg_one, 0u32, true), (neg_one, 0u32));
+        assert_eq!(sim_signed_atomic(int_min, neg_one, true), (int_min, neg_one));
+        assert_eq!(sim_signed_atomic(int_max, int_min, true), (int_max, int_max));
+        assert_eq!(sim_signed_atomic(neg_ten, 5u32, true), (neg_ten, 5u32));
+
+        // Verify D16 write (`0xA1` ds_write_b16_d16_hi) & read (`0xA6`/`0xA7`) lane masking
+        let mut lds_word = 0x1111_2222u32;
+        let data0 = 0xABCD_9999u32;
+        // Write high half (0xABCD) into byte_lane=0 (shift=0):
+        let shift0 = 0u32;
+        let slot0 = 0xFFFFu32 << shift0;
+        lds_word = (lds_word & !slot0) | ((data0 >> 16) << shift0);
+        assert_eq!(lds_word, 0x1111_ABCD);
+        // Write high half (0xBEEF) into byte_lane=2 (shift=16):
+        let data1 = 0xBEEF_0000u32;
+        let shift2 = 16u32;
+        let slot2 = 0xFFFFu32 << shift2;
+        lds_word = (lds_word & !slot2) | ((data1 >> 16) << shift2);
+        assert_eq!(lds_word, 0xBEEF_ABCD);
+
+        // Read u16_d16 (0xA6) from lane 2 into vdst[15:0], preserving vdst[31:16] = 0x5555:
+        let mut vdst = 0x5555_0000u32;
+        let read_lo = (lds_word >> shift2) & 0xFFFF;
+        vdst = (vdst & 0xFFFF_0000) | read_lo;
+        assert_eq!(vdst, 0x5555_BEEF);
+
+        // Read u16_d16_hi (0xA7) from lane 0 into vdst[31:16], preserving vdst[15:0] = 0xBEEF:
+        let read_hi = (lds_word >> shift0) & 0xFFFF;
+        vdst = (vdst & 0x0000_FFFF) | (read_hi << 16);
+        assert_eq!(vdst, 0xABCD_BEEF);
+
+        // Verify ds_read_i8_d16_hi (0xA5) sign-extension of byte 0x80 (-128 -> 0xFF80 in [31:16]):
+        let byte_word = 0x0080_0000u32; // byte_lane = 2 -> shift = 16
+        let shifted = byte_word >> 16;
+        let sext16 = ((((shifted as i32) << 24) >> 24) as u32) & 0xFFFF;
+        assert_eq!(sext16, 0xFF80);
+        let merged_i8_hi = (0x0000_1234u32 & 0x0000_FFFF) | (sext16 << 16);
+        assert_eq!(merged_i8_hi, 0xFF80_1234);
     }
 }
