@@ -377,6 +377,31 @@ struct alignas(64) ThreadSlot {
     GuestState exited_state{};
     bool has_exited_state = false;
 
+    // Lock-free per-thread pre-present import counts (single writer on the owning host thread).
+    // Bound to the thread's first guest thread_id; if a host thread switches guest contexts with
+    // a different thread_id before FIRST_PRESENT, record_pre_present() returns false and the
+    // caller falls back to global BootState::mutex + BootState::pre_present_counts.
+    static constexpr uint64_t kUnsetPrePresentTid = UINT64_MAX;
+    std::atomic<uint64_t> pre_present_tid{kUnsetPrePresentTid};
+    std::unique_ptr<std::atomic<uint64_t>[]> pre_present_flat;
+    size_t pre_present_size = 0;
+
+    bool record_pre_present(const RecentImport& entry) noexcept {
+        if (!pre_present_flat || entry.import_index >= pre_present_size) {
+            return false;
+        }
+        uint64_t tid = pre_present_tid.load(std::memory_order_relaxed);
+        if (tid == kUnsetPrePresentTid) {
+            pre_present_tid.store(entry.thread, std::memory_order_release);
+            tid = entry.thread;
+        } else if (tid != entry.thread) {
+            return false;
+        }
+        pre_present_flat[entry.import_index].fetch_add(1, std::memory_order_relaxed);
+        record(entry);
+        return true;
+    }
+
     void record(const RecentImport& entry) noexcept {
         if (entry.thread != 0) {
             thread_id.store(entry.thread, std::memory_order_relaxed);
@@ -770,6 +795,11 @@ void bind_thread_observer(BootState& b) {
     t_observer.indirect_log = b.indirect_log;
     t_observer.indirect_targets.reset();
     t_observer.slot = std::make_shared<ThreadSlot>();
+    if (!b.present_seen && !b.imports.empty()) {
+        t_observer.slot->pre_present_flat =
+            std::make_unique<std::atomic<uint64_t>[]>(b.imports.size());
+        t_observer.slot->pre_present_size = b.imports.size();
+    }
     b.thread_slots.push_back(t_observer.slot);
     t_observer.generation = gen;
     t_last_import = -1;
@@ -794,7 +824,9 @@ std::vector<RecentImport> collect_recent_imports_locked(const BootState& b) {
     }
     std::vector<RecentImport> ordered = b.recent;
     for (const auto& slot : b.thread_slots) {
-        slot->snapshot_ring(ordered);
+        if (slot) {
+            slot->snapshot_ring(ordered);
+        }
     }
     std::sort(ordered.begin(), ordered.end(),
               [](const RecentImport& a, const RecentImport& c) { return a.seq < c.seq; });
@@ -1972,12 +2004,19 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                     if (std::strcmp(api.name, imp.symbol) == 0) {
                         first_call = true;
                         first_call_milestone = api.milestone;
+                        break;
                     }
                 }
             }
-            if (b.present_seen_atomic.load(std::memory_order_relaxed) && b.trace_limit == 0 && !first_call) {
+            const bool present_seen_now = b.present_seen_atomic.load(std::memory_order_relaxed);
+            if (present_seen_now && b.trace_limit == 0 && !first_call) {
                 // Steady-state post-present fast path: zero global mutex, zero map lookup.
                 obs.slot->record(entry);
+            } else if (!present_seen_now && b.trace_limit == 0 && !first_call &&
+                       b.recent_capacity <= kRecentPerThread &&
+                       obs.slot->record_pre_present(entry)) {
+                // Lock-free pre-present boot fast path: avoids global b.mutex & unordered_map
+                // contention during TLS_INIT -> XMEM_INIT -> D3D12_CREATE_DEVICE -> FIRST_PRESENT.
             } else {
                 std::string strings;
                 if (b.trace_limit != 0) {
@@ -2535,6 +2574,7 @@ bool setup_thread_block(GuestThreadContext& ctx) {
     const uint64_t vector_offset = win64::kTebSize;
     uint64_t cursor = vector_offset + ((8 * tls_count + 15) & ~uint64_t{15});
     std::vector<uint64_t> block_offsets;
+    block_offsets.reserve(tls_count);
     for (const size_t mi : b.tls_modules) {
         const TlsInfo& tls = b.modules[mi].tls;
         uint64_t offset = 0;
@@ -2553,12 +2593,13 @@ bool setup_thread_block(GuestThreadContext& ctx) {
     if (tls_count != 0) {
         ctx.tls_vector = base + vector_offset;
         std::vector<uint64_t> vector(tls_count);
+        std::vector<uint8_t> image_template;
         for (size_t k = 0; k < tls_count; ++k) {
             const TlsInfo& tls = b.modules[b.tls_modules[k]].tls;
             const uint64_t block = base + block_offsets[k];
             vector[k] = block;
             if (tls.template_size != 0) {
-                std::vector<uint8_t> image_template(static_cast<size_t>(tls.template_size));
+                image_template.resize(static_cast<size_t>(tls.template_size));
                 if (!arena.read(tls.template_start, image_template.data(), image_template.size()) ||
                     !arena.write(block, image_template.data(), image_template.size())) {
                     return false;
@@ -3250,6 +3291,9 @@ std::string build_report() {
         o += "],\n  \"threads\": [";
         std::unordered_map<const GuestThreadContext*, RecentImport> merged_thread_last = b.thread_last;
         for (const auto& slot : b.thread_slots) {
+            if (!slot) {
+                continue;
+            }
             RecentImport latest;
             if (slot->read_latest(latest) && latest.ctx != nullptr) {
                 auto it = merged_thread_last.find(latest.ctx);
@@ -3556,7 +3600,23 @@ std::string build_report() {
         if (!b.present_seen) {
             o += "  \"first_present\": null,\n";
         } else {
-            std::vector<std::pair<uint64_t, uint64_t>> rows(b.pre_present_counts.begin(), b.pre_present_counts.end());
+            std::unordered_map<uint64_t, uint64_t> merged_pre = b.pre_present_counts;
+            for (const auto& slot : b.thread_slots) {
+                if (!slot || !slot->pre_present_flat) {
+                    continue;
+                }
+                const uint64_t tid = slot->pre_present_tid.load(std::memory_order_acquire);
+                if (tid == ThreadSlot::kUnsetPrePresentTid) {
+                    continue;
+                }
+                for (size_t idx = 0; idx < slot->pre_present_size; ++idx) {
+                    const uint64_t count = slot->pre_present_flat[idx].load(std::memory_order_relaxed);
+                    if (count != 0) {
+                        merged_pre[(tid << 32) | static_cast<uint32_t>(idx)] += count;
+                    }
+                }
+            }
+            std::vector<std::pair<uint64_t, uint64_t>> rows(merged_pre.begin(), merged_pre.end());
             std::sort(rows.begin(), rows.end());
             o += "  \"first_present\": {\"import_seq\": " + std::to_string(b.present_import_seq) +
                  ", \"elapsed_ms\": " + std::to_string(b.present_elapsed_ms) + ", \"imports\": [";
@@ -4195,7 +4255,7 @@ std::string guest_thread_last_import(uint32_t thread_id) {
         }
     }
     for (const auto& slot : b.thread_slots) {
-        if (slot->thread_id.load(std::memory_order_relaxed) != thread_id) {
+        if (!slot || slot->thread_id.load(std::memory_order_relaxed) != thread_id) {
             continue;
         }
         RecentImport latest;
@@ -4246,6 +4306,9 @@ std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_o
 
     std::unordered_map<const GuestThreadContext*, RecentImport> merged_thread_last = b.thread_last;
     for (const auto& slot : b.thread_slots) {
+        if (!slot) {
+            continue;
+        }
         RecentImport latest;
         if (slot->read_latest(latest) && latest.ctx != nullptr) {
             auto it = merged_thread_last.find(latest.ctx);
@@ -4265,11 +4328,15 @@ std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_o
     const size_t limit = std::min(b.threads.size(), kMaxLiveThreads);
 
     std::string o = "[";
+    bool first_thread = true;
     for (size_t k = 0; k < limit; ++k) {
         const GuestThreadContext* t = b.threads[k].get();
+        if (t == nullptr) {
+            continue;
+        }
         GuestState snapshot = t->thread.state;
         const auto slot_it = b.thread_state_slots.find(t);
-        if (slot_it != b.thread_state_slots.end()) {
+        if (slot_it != b.thread_state_slots.end() && slot_it->second) {
             const auto& slot = slot_it->second;
             std::lock_guard<std::mutex> slock(slot->exit_mutex);
             if (slot->live_state != nullptr) {
@@ -4279,7 +4346,8 @@ std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_o
             }
         }
 
-        o += (k == 0 ? "{" : ",{");
+        o += (first_thread ? "{" : ",{");
+        first_thread = false;
         o += "\"thread_id\":" + std::to_string(t->thread_id);
         o += ",\"rip\":" + hex(snapshot.rip);
         o += ",\"rsp\":" + hex(snapshot.gpr[GuestReg::Rsp]);
@@ -4296,7 +4364,9 @@ std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_o
         }
 
         FaultRecord scan;
-        scan_backtrace(scan, snapshot.gpr[GuestReg::Rsp], t);
+        if (b.arena != nullptr) {
+            scan_backtrace(scan, snapshot.gpr[GuestReg::Rsp], t);
+        }
         if (drain_threads_out != nullptr && drain_base_ok) {
             std::vector<uint64_t> fns;
             fns.reserve(scan.frames.size());
@@ -5315,32 +5385,65 @@ BootResult run_boot(const BootConfig& config) {
     }
 
     // 1. Images.
+    // Call load_image() once per module (it already validates layout, sections, relocations, and
+    // payload checksums internally), then extract the two header flag bits directly from the
+    // cached 64-byte PGIM header instead of running a redundant full parse_layout() pass over
+    // HTTPFS relocation tables.
     b.phase = "load";
+    auto is_pgim_container_error = [](os::pgim::ImageErrorCode code) noexcept -> bool {
+        switch (code) {
+            case os::pgim::ImageErrorCode::Truncated:
+            case os::pgim::ImageErrorCode::BadMagic:
+            case os::pgim::ImageErrorCode::UnsupportedVersion:
+            case os::pgim::ImageErrorCode::BadHeaderField:
+            case os::pgim::ImageErrorCode::SectionOutOfImage:
+            case os::pgim::ImageErrorCode::OverlappingSections:
+            case os::pgim::ImageErrorCode::InvalidSection:
+            case os::pgim::ImageErrorCode::PayloadOutOfRange:
+            case os::pgim::ImageErrorCode::PayloadMisaligned:
+            case os::pgim::ImageErrorCode::PayloadOverlap:
+            case os::pgim::ImageErrorCode::ChecksumMismatch:
+            case os::pgim::ImageErrorCode::RelocationsUnsorted:
+            case os::pgim::ImageErrorCode::OverlappingRelocations:
+            case os::pgim::ImageErrorCode::RelocSiteOutOfRange:
+            case os::pgim::ImageErrorCode::RelocSiteUnmapped:
+                return true;
+            default:
+                return false;
+        }
+    };
     for (size_t i = 0; i < config.modules.size(); ++i) {
         ModuleState& m = b.modules[i];
         os::pgim::ImageReader& reader = *config.modules[i].image;
-        os::pgim::ImageLayout layout;
-        os::pgim::ImageError err = os::pgim::parse_layout(reader, layout);
-        if (!err.ok()) {
-            fail_setup(BootStatus::LoadFailed, "invalid PGIM container for " + m.name + ": " +
-                                                   os::pgim::error_name(err.code) + " " + err.detail);
-            return finish();
-        }
         const os::pgim::ModuleRegistration registration{m.name, m.path};
         os::pgim::LoadOptions load_options;
         load_options.register_main_module = i == 0 ? &registration : nullptr;
-        err = os::pgim::load_image(reader, *b.arena, load_options, m.image);
+        const os::pgim::ImageError err = os::pgim::load_image(reader, *b.arena, load_options, m.image);
         if (!err.ok()) {
-            fail_setup(BootStatus::LoadFailed, "cannot load the PGIM image of " + m.name + ": " +
+            const char* prefix = is_pgim_container_error(err.code) ? "invalid PGIM container for "
+                                                                   : "cannot load the PGIM image of ";
+            fail_setup(BootStatus::LoadFailed, std::string(prefix) + m.name + ": " +
                                                    os::pgim::error_name(err.code) + " " + err.detail);
             return finish();
         }
+        uint32_t pgim_flags = 0;
+        uint8_t hdr[os::pgim::kHeaderBytes]{};
+        if (reader.read(0, hdr, sizeof(hdr))) {
+            pgim_flags = static_cast<uint32_t>(hdr[16]) | (static_cast<uint32_t>(hdr[17]) << 8) |
+                         (static_cast<uint32_t>(hdr[18]) << 16) | (static_cast<uint32_t>(hdr[19]) << 24);
+        }
+        const bool headers_mapped = (pgim_flags & os::pgim::kFlagHeadersMapped) != 0;
+        const bool exec_omitted = (pgim_flags & os::pgim::kFlagExecutableBytesOmitted) != 0;
         m.loaded = true;
-        m.headers_mapped = layout.header.headers_mapped();
-        for (const os::pgim::SectionEntry& s : layout.sections) {
-            if ((s.protection & os::pgim::kProtExecute) != 0 && !s.is_headers()) {
-                b.exec.push_back(ExecRange{m.image.base + s.rva, m.image.base + s.end(),
-                                           !s.bytes_omitted() && !layout.header.executable_bytes_omitted()});
+        m.headers_mapped = headers_mapped;
+        for (size_t si = 0; si < m.image.sections.size(); ++si) {
+            const os::pgim::LoadedSection& s = m.image.sections[si];
+            // Per PGIM v1 invariants (validate_layout), the headers pseudo-section is exclusively
+            // section 0 iff kFlagHeadersMapped is set, and executable non-header sections omit
+            // bytes iff kFlagExecutableBytesOmitted is set.
+            const bool is_headers = headers_mapped && si == 0;
+            if ((s.protection & os::pgim::kProtExecute) != 0 && !is_headers) {
+                b.exec.push_back(ExecRange{s.va, s.va + s.virtual_size, !exec_omitted});
             }
         }
         milestone("PGIM_LOAD", "%s loaded at 0x%016" PRIx64 " (0x%" PRIx64 " bytes, %zu sections%s)",
@@ -5383,6 +5486,11 @@ BootResult run_boot(const BootConfig& config) {
     b.functions_registered = lifted_function_count();
     b.phase = "bind";
     register_exception_exports();
+    size_t total_imports = 0;
+    for (const BootModule& mod : config.modules) {
+        total_imports += mod.imports.size();
+    }
+    b.imports.reserve(total_imports);
     for (size_t i = 0; i < config.modules.size(); ++i) {
         ModuleState& m = b.modules[i];
         m.import_count = config.modules[i].imports.size();
@@ -5415,33 +5523,38 @@ BootResult run_boot(const BootConfig& config) {
         }
     }
     b.import_counts = std::make_unique<std::atomic<uint64_t>[]>(b.imports.size() + 1);
-    for (size_t i = 0; i < config.modules.size(); ++i) {
-        ModuleState& m = b.modules[i];
+    {
         std::vector<ImportSlotBinding> bindings;
-        bindings.reserve(m.import_count);
-        for (const ImportRecord& rec : b.imports) {
-            if (rec.module != i) {
-                continue;
+        size_t import_offset = 0;
+        for (size_t i = 0; i < config.modules.size(); ++i) {
+            ModuleState& m = b.modules[i];
+            bindings.clear();
+            bindings.reserve(m.import_count);
+            const size_t import_end = import_offset + m.import_count;
+            for (size_t k = import_offset; k < import_end; ++k) {
+                const BootImport& imp = b.imports[k].import;
+                const bool resolved = import_resolved(imp);
+                bindings.push_back(
+                    ImportSlotBinding{imp.slot_rva, resolved ? imp.thunk : &boot_unresolved_thunk});
+                (resolved ? m.imports_bound : m.imports_unresolved) += 1;
             }
-            const BootImport& imp = rec.import;
-            const bool resolved = import_resolved(imp);
-            bindings.push_back(ImportSlotBinding{imp.slot_rva, resolved ? imp.thunk : &boot_unresolved_thunk});
-            (resolved ? m.imports_bound : m.imports_unresolved) += 1;
-        }
-        b.imports_bound += m.imports_bound;
-        b.imports_unresolved += m.imports_unresolved;
-        const size_t bound = bind_import_slots(*b.arena, m.image.base, bindings);
-        if (bound != bindings.size()) {
-            fail_setup(BootStatus::RegisterFailed,
-                       "only " + std::to_string(bound) + " of " + std::to_string(bindings.size()) +
-                           " IAT slots of " + m.name + " could be bound");
-            return finish();
+            import_offset = import_end;
+            b.imports_bound += m.imports_bound;
+            b.imports_unresolved += m.imports_unresolved;
+            const size_t bound = bind_import_slots(*b.arena, m.image.base, bindings);
+            if (bound != bindings.size()) {
+                fail_setup(BootStatus::RegisterFailed,
+                           "only " + std::to_string(bound) + " of " + std::to_string(bindings.size()) +
+                               " IAT slots of " + m.name + " could be bound");
+                return finish();
+            }
         }
     }
     // Build O(1) synthetic-index -> import-index table once so boot_dispatch_observer avoids
     // describe_synthetic() + binary search on every static IAT call.
     b.synthetic_to_import.clear();
     const size_t synth_cap = b.imports.size() + 1024;
+    b.synthetic_to_import.reserve(std::min<size_t>(b.imports.size() + 16, synth_cap));
     for (size_t i = 0; i < b.imports.size(); ++i) {
         uint64_t synth_va = 0;
         if (read_u64(*b.arena, b.imports[i].image_base + b.imports[i].import.slot_rva, synth_va) &&

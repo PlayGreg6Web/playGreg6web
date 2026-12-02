@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -284,19 +286,22 @@ std::string normalize_match_path(std::string_view raw) {
     return to_lower_ascii(out);
 }
 
-bool starts_with_boot_prefix(std::string_view path) {
-    constexpr std::string_view kBoot = "boot/";
-    if (path.size() <= kBoot.size()) {
+bool starts_with_ascii_icase(std::string_view text, std::string_view lower_prefix) noexcept {
+    if (text.size() < lower_prefix.size()) {
         return false;
     }
-    for (size_t i = 0; i < kBoot.size(); ++i) {
-        const char c = path[i];
+    for (size_t i = 0; i < lower_prefix.size(); ++i) {
+        const char c = text[i];
         const char cl = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-        if (cl != kBoot[i]) {
+        if (cl != lower_prefix[i]) {
             return false;
         }
     }
     return true;
+}
+
+bool starts_with_boot_prefix(std::string_view path) noexcept {
+    return path.size() > 5 && starts_with_ascii_icase(path, "boot/");
 }
 
 os::HttpfsReaderOps make_httpfs_ops(const WasmBootConfig& cfg) {
@@ -422,10 +427,10 @@ void extract_boot_options_bcpack_tables(std::string_view json,
         return;
     }
     int depth = 0;
+    std::string str;
     while (i < json.size()) {
         const char c = json[i];
         if (c == '"') {
-            std::string str;
             if (!parse_json_string(json, i, str)) {
                 return;
             }
@@ -536,58 +541,85 @@ public:
     ScopedWin32HttpfsBridge& operator=(const ScopedWin32HttpfsBridge&) = delete;
 
 private:
-    int32_t open_rel(std::string_view raw) {
-        std::string rel(raw);
-        std::replace(rel.begin(), rel.end(), '\\', '/');
-        for (;;) {
-            if (rel.size() >= 2 && rel[0] == '.' && rel[1] == '/') {
-                rel.erase(0, 2);
-            } else if (!rel.empty() && rel.front() == '/') {
-                rel.erase(0, 1);
+    // Normalizes `raw` in one pass with a single allocation (optionally prepending "game/") so
+    // callers can try "game/<rel>" and `<rel>` (via substr(5)) without redundant copies or
+    // lowercase heap allocations.
+    static bool prepare_bridge_path(std::string_view raw,
+                                    std::string& buf_out,
+                                    bool& has_root_prefix_out) {
+        size_t pos = 0;
+        const size_t n = raw.size();
+        while (pos < n) {
+            const char c = raw[pos];
+            if (c == '/' || c == '\\') {
+                ++pos;
+            } else if (c == '.' && pos + 1 < n && (raw[pos + 1] == '/' || raw[pos + 1] == '\\')) {
+                pos += 2;
             } else {
                 break;
             }
         }
-        if (rel.empty()) {
+        if (pos >= n) {
+            return false;
+        }
+        const std::string_view trimmed = raw.substr(pos);
+        // Check case-insensitive "game/" or "boot/" (accepting '\' as separator before replacement).
+        auto has_prefix = [&](std::string_view lower_name) noexcept -> bool {
+            if (trimmed.size() < lower_name.size() + 1) {
+                return false;
+            }
+            for (size_t i = 0; i < lower_name.size(); ++i) {
+                const char c = trimmed[i];
+                const char cl = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+                if (cl != lower_name[i]) {
+                    return false;
+                }
+            }
+            const char sep = trimmed[lower_name.size()];
+            return sep == '/' || sep == '\\';
+        };
+        has_root_prefix_out = has_prefix("game") || has_prefix("boot");
+        buf_out.clear();
+        buf_out.reserve((has_root_prefix_out ? 0u : 5u) + trimmed.size());
+        if (!has_root_prefix_out) {
+            buf_out.append("game/", 5);
+        }
+        for (char c : trimmed) {
+            buf_out.push_back(c == '\\' ? '/' : c);
+        }
+        return true;
+    }
+
+    int32_t open_rel(std::string_view raw) {
+        std::string buf;
+        bool has_root_prefix = false;
+        if (!prepare_bridge_path(raw, buf, has_root_prefix)) {
             return -2;
         }
-        const std::string lower = to_lower_ascii(rel);
-        const bool has_root_prefix = lower.rfind("game/", 0) == 0 || lower.rfind("boot/", 0) == 0;
-        int32_t handle = -1;
-        if (!has_root_prefix) {
-            handle = open_path(*cfg_, "game/" + rel);
+        if (has_root_prefix) {
+            return open_path(*cfg_, buf);
         }
+        int32_t handle = open_path(*cfg_, buf);
         if (handle < 0) {
-            handle = open_path(*cfg_, rel);
+            handle = open_path(*cfg_, std::string_view(buf).substr(5));
         }
         return handle;
     }
 
     int64_t stat_rel(std::string_view raw) {
-        std::string rel(raw);
-        std::replace(rel.begin(), rel.end(), '\\', '/');
-        for (;;) {
-            if (rel.size() >= 2 && rel[0] == '.' && rel[1] == '/') {
-                rel.erase(0, 2);
-            } else if (!rel.empty() && rel.front() == '/') {
-                rel.erase(0, 1);
-            } else {
-                break;
-            }
-        }
-        if (rel.empty()) {
+        std::string buf;
+        bool has_root_prefix = false;
+        if (!prepare_bridge_path(raw, buf, has_root_prefix)) {
             return -2;
         }
-        const std::string lower = to_lower_ascii(rel);
-        const bool has_root_prefix = lower.rfind("game/", 0) == 0 || lower.rfind("boot/", 0) == 0;
-        int64_t res = -2;
-        if (!has_root_prefix) {
-            res = stat_path(*cfg_, "game/" + rel);
-            if (res >= 0 || res == -38) {
-                return res;
-            }
+        if (has_root_prefix) {
+            return stat_path(*cfg_, buf);
         }
-        const int64_t fallback = stat_path(*cfg_, rel);
+        const int64_t res = stat_path(*cfg_, buf);
+        if (res >= 0 || res == -38) {
+            return res;
+        }
+        const int64_t fallback = stat_path(*cfg_, std::string_view(buf).substr(5));
         return fallback >= 0 ? fallback : (fallback == -38 ? -38 : res);
     }
 
@@ -922,10 +954,13 @@ bool try_load_stage_reflection(const WasmBootConfig& cfg,
     if (!load_file_via_httpfs(cfg, sidecar_path, bytes, read_error)) {
         return false;  // The sidecar is optional.
     }
-    const std::string json_str(bytes.begin(), bytes.end());
+    const std::string_view json_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     auto reflection = std::make_shared<gpu::StageReflectionIndex>();
     std::string parse_error;
-    if (!gpu::parse_stage_reflection_json(json_str, reflection.get(), &parse_error)) {
+    const bool ok = gpu::parse_stage_reflection_json(json_view, reflection.get(), &parse_error);
+    // Release the multi-MiB raw JSON buffer immediately before guest boot allocates memory.
+    std::vector<uint8_t>().swap(bytes);
+    if (!ok) {
         emit_boot_milestone(cfg, "SHADER_PACK", sidecar_path + " invalid: " + parse_error);
         return false;
     }
@@ -1004,13 +1039,35 @@ bool try_load_bcpack_tables(const WasmBootConfig& cfg, std::string_view boot_opt
     const size_t chunk = std::min<size_t>(
         requested_chunk, std::min<size_t>(kDefaultHttpfsReadChunkBytes, max_bytes + 1));
 
+    // Read directly into `bytes` (zero 1 MiB transient scratch or extra copy). When stat gives a
+    // valid size hint <= max_bytes, reserve exact (hint + 1) bytes so normal ~78 KiB tables fit in
+    // one allocation with zero reallocations while still catching lying/oversized files.
+    const int64_t stat_sz = stat_path(cfg, path);
+    const bool has_stat_hint =
+        stat_sz > 0 && static_cast<uint64_t>(stat_sz) <= static_cast<uint64_t>(max_bytes);
+    const size_t stat_hint = has_stat_hint ? static_cast<size_t>(stat_sz) : 0u;
+
     std::vector<uint8_t> bytes;
-    std::vector<uint8_t> scratch(chunk);
+    if (has_stat_hint) {
+        bytes.reserve(stat_hint + 1u);
+    }
+    size_t step_cap = has_stat_hint ? std::min<size_t>(chunk, stat_hint + 1u)
+                                    : std::min<size_t>(chunk, 64u * 1024u);
+    if (step_cap == 0) {
+        step_cap = 1;
+    }
+
     uint64_t offset = 0;
     for (;;) {
-        const size_t remaining = max_bytes - bytes.size();
-        const size_t step = std::min(scratch.size(), remaining + 1);
-        const int64_t n = read_path(cfg, handle, offset, scratch.data(), step);
+        const size_t base = bytes.size();
+        const size_t remaining = max_bytes - base;
+        size_t step = std::min<size_t>(step_cap, remaining + 1u);
+        if (has_stat_hint && base == stat_hint && remaining > 0) {
+            // Confirm EOF using the single already-reserved trailing byte (zero reallocation).
+            step = 1u;
+        }
+        bytes.resize(base + step);
+        const int64_t n = read_path(cfg, handle, offset, bytes.data() + base, step);
         if (n < 0 || static_cast<uint64_t>(n) > step) {
             write_log(cfg, "[wasm_boot] warning: BCPack tables not loaded: " + path +
                                ": httpfs_read failed");
@@ -1018,6 +1075,7 @@ bool try_load_bcpack_tables(const WasmBootConfig& cfg, std::string_view boot_opt
             return false;
         }
         if (n == 0) {
+            bytes.resize(base);
             break;
         }
         const size_t got = static_cast<size_t>(n);
@@ -1027,8 +1085,11 @@ bool try_load_bcpack_tables(const WasmBootConfig& cfg, std::string_view boot_opt
             write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
             return false;
         }
-        bytes.insert(bytes.end(), scratch.data(), scratch.data() + got);
+        bytes.resize(base + got);
         offset += got;
+        if (step_cap < chunk) {
+            step_cap = (step_cap <= chunk / 2u) ? (step_cap * 2u) : chunk;
+        }
     }
     closer.reset();
 
@@ -1061,7 +1122,12 @@ std::string resolve_module_pgim_path(std::string_view module_name,
     const std::string canonical_plain = target + "/image/guest.pgim";
     const std::string canonical_boot = "boot/" + canonical_plain;
     const std::string canonical_suffix = "/" + canonical_plain;
+    const std::string prefix_plain = target + "/";
+    const std::string prefix_boot = "boot/" + prefix_plain;
+    const std::string segment = "/" + target + "/";
 
+    const std::string* prefix_match = nullptr;
+    const std::string* segment_match = nullptr;
     for (const std::string& path : manifest_pgim_paths) {
         const std::string norm = normalize_match_path(path);
         if (norm == canonical_boot || norm == canonical_plain ||
@@ -1070,23 +1136,19 @@ std::string resolve_module_pgim_path(std::string_view module_name,
                           canonical_suffix) == 0)) {
             return path;
         }
-    }
-
-    const std::string prefix_plain = target + "/";
-    const std::string prefix_boot = "boot/" + prefix_plain;
-    for (const std::string& path : manifest_pgim_paths) {
-        const std::string norm = normalize_match_path(path);
-        if (norm.rfind(prefix_boot, 0) == 0 || norm.rfind(prefix_plain, 0) == 0) {
-            return path;
+        if (prefix_match == nullptr &&
+            (norm.rfind(prefix_boot, 0) == 0 || norm.rfind(prefix_plain, 0) == 0)) {
+            prefix_match = &path;
+        }
+        if (segment_match == nullptr && norm.find(segment) != std::string::npos) {
+            segment_match = &path;
         }
     }
-
-    const std::string segment = "/" + target + "/";
-    for (const std::string& path : manifest_pgim_paths) {
-        const std::string norm = normalize_match_path(path);
-        if (norm.find(segment) != std::string::npos) {
-            return path;
-        }
+    if (prefix_match != nullptr) {
+        return *prefix_match;
+    }
+    if (segment_match != nullptr) {
+        return *segment_match;
     }
 
     return "boot/" + std::string(module_name) + "/image/guest.pgim";
@@ -1094,13 +1156,13 @@ std::string resolve_module_pgim_path(std::string_view module_name,
 
 std::vector<std::string> extract_pgim_paths_from_manifest(std::string_view json) {
     std::vector<std::string> paths;
+    std::string value;
     size_t i = 0;
     while (i < json.size()) {
         if (json[i] != '"') {
             ++i;
             continue;
         }
-        std::string value;
         if (!parse_json_string(json, i, value)) {
             break;
         }
@@ -1112,7 +1174,7 @@ std::vector<std::string> extract_pgim_paths_from_manifest(std::string_view json)
             continue;
         }
         if (std::find(paths.begin(), paths.end(), value) == paths.end()) {
-            paths.push_back(std::move(value));
+            paths.push_back(value);
         }
     }
     return paths;
@@ -1550,6 +1612,9 @@ void attach_default_input_state() {
 // Pipeline prewarm queue (backlog 27). The host stores the warm list outside git, loads it with
 // playgta6_prewarm_load_list, pulls tasks, builds shader modules / pipelines, and reports back.
 extern "C" PG6_WASM_BOOT_EXPORT int32_t playgta6_prewarm_load_list(const uint8_t* data, uint64_t size) {
+    if (data == nullptr && size != 0) {
+        return -1;
+    }
     uint32_t queued = 0;
     std::string error;
     if (!playgta6::gpu::pipeline_prewarm().load_warm_list(data, static_cast<size_t>(size), &error, &queued)) {
@@ -1560,6 +1625,9 @@ extern "C" PG6_WASM_BOOT_EXPORT int32_t playgta6_prewarm_load_list(const uint8_t
 
 // Writes up to `max` 24-byte PrewarmTask records to `out`; returns how many.
 extern "C" PG6_WASM_BOOT_EXPORT int32_t playgta6_prewarm_take(playgta6::gpu::PrewarmTask* out, uint32_t max) {
+    if (out == nullptr || max == 0) {
+        return 0;
+    }
     return static_cast<int32_t>(playgta6::gpu::pipeline_prewarm().take(out, max));
 }
 
@@ -1569,6 +1637,9 @@ extern "C" PG6_WASM_BOOT_EXPORT int32_t playgta6_prewarm_complete(uint32_t id, i
 
 // Writes the 48-byte PrewarmProgress to `out`.
 extern "C" PG6_WASM_BOOT_EXPORT void playgta6_prewarm_progress(playgta6::gpu::PrewarmProgress* out) {
+    if (out == nullptr) {
+        return;
+    }
     *out = playgta6::gpu::pipeline_prewarm().progress();
 }
 
@@ -1618,153 +1689,300 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_storage_take_changed(void) 
 }
 
 namespace {
-std::string escape_json_str(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2);
+constexpr char kDiagHexDigits[] = "0123456789abcdef";
+constexpr size_t kMaxRuntimeDiagnosticsJsonBytes = 256u * 1024u;
+constexpr size_t kMaxDiagDebugStateBytes = 4096u;
+constexpr size_t kMaxDiagBcpackFormatsBytes = 512u;
+
+void append_diag_u64(std::string& out, uint64_t value) {
+    char buf[24];
+    char* end = buf + sizeof(buf);
+    char* cur = end;
+    do {
+        *--cur = static_cast<char>('0' + (value % 10u));
+        value /= 10u;
+    } while (value != 0u);
+    out.append(cur, static_cast<size_t>(end - cur));
+}
+
+void append_diag_hex64(std::string& out, uint64_t value) {
+    char buf[18];
+    char* end = buf + sizeof(buf);
+    char* cur = end;
+    do {
+        *--cur = kDiagHexDigits[value & 0xfu];
+        value >>= 4u;
+    } while (value != 0u);
+    out.append("0x", 2);
+    out.append(cur, static_cast<size_t>(end - cur));
+}
+
+void append_diag_escaped_str(std::string& out, std::string_view s, size_t max_raw_bytes) {
+    const bool truncated = max_raw_bytes > 0 && s.size() > max_raw_bytes;
+    if (truncated) {
+        size_t cut = max_raw_bytes;
+        // Avoid splitting a multi-byte UTF-8 continuation sequence when truncating.
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        s = s.substr(0, cut);
+    }
     out.push_back('"');
     for (unsigned char c : s) {
         switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"': out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
             default:
-                if (c < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
+                if (c < 0x20u || c == 0x7fu) {
+                    const char esc[6] = {'\\', 'u', '0', '0',
+                                         kDiagHexDigits[(c >> 4u) & 0xfu],
+                                         kDiagHexDigits[c & 0xfu]};
+                    out.append(esc, sizeof(esc));
                 } else {
                     out.push_back(static_cast<char>(c));
                 }
                 break;
         }
     }
+    if (truncated) {
+        out.append("...", 3);
+    }
     out.push_back('"');
-    return out;
+}
+
+std::string_view sanitize_json_container(std::string_view raw,
+                                         char open_ch,
+                                         char close_ch,
+                                         std::string_view fallback) noexcept {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' ||
+                            raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' ||
+                            raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.size() >= 2 && raw.front() == open_ch && raw.back() == close_ch) {
+        return raw;
+    }
+    return fallback;
+}
+
+double sanitize_diag_ms(double value) noexcept {
+    return (std::isfinite(value) && value >= 0.0) ? value : 0.0;
+}
+
+void append_diag_double3(std::string& out, double value) {
+    char buf[48];
+    const int n = std::snprintf(buf, sizeof(buf), "%.3f", sanitize_diag_ms(value));
+    if (n > 0) {
+        out.append(buf, std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1u));
+    } else {
+        out.append("0.000", 5);
+    }
+}
+
+void assemble_runtime_diagnostics_json(std::string& out,
+                                       const playgta6::os::scarlett::guest_api::DStorageStats& ds,
+                                       bool bcpack_loaded,
+                                       std::string_view bcpack_formats,
+                                       std::string_view ds_debug,
+                                       std::string_view blocked_waits,
+                                       std::string_view blocked_sync,
+                                       std::string_view live_threads,
+                                       std::string_view drain_json,
+                                       bool gw_enabled,
+                                       const playgta6::os::guest_window::PinDiagnostics& gw_pins,
+                                       const playgta6::gpu::BrowserGpuDiagSnapshot& gpu_snap,
+                                       size_t gpu_max_table_entries) {
+    out.clear();
+    const size_t pin_count =
+        std::min<size_t>(gw_pins.suspended_pin_count, std::size(gw_pins.suspended_pins));
+    const size_t est_size = 2048u + std::min(bcpack_formats.size(), kMaxDiagBcpackFormatsBytes) +
+                            std::min(ds_debug.size(), kMaxDiagDebugStateBytes) +
+                            blocked_waits.size() + blocked_sync.size() + live_threads.size() +
+                            drain_json.size() + pin_count * 64u;
+    out.reserve(std::min<size_t>(est_size, kMaxRuntimeDiagnosticsJsonBytes));
+
+    out.append("{\"dstorage\":{\"requests_completed\":");
+    append_diag_u64(out, ds.requests_completed);
+    out.append(",\"requests_failed\":");
+    append_diag_u64(out, ds.requests_failed);
+    out.append(",\"requests_cancelled\":");
+    append_diag_u64(out, ds.requests_cancelled);
+    out.append(",\"bytes_delivered\":");
+    append_diag_u64(out, ds.bytes_delivered);
+    out.append(",\"file_reads\":");
+    append_diag_u64(out, ds.file_reads);
+    out.append(",\"coalesced_requests\":");
+    append_diag_u64(out, ds.coalesced_requests);
+    out.append(",\"decompressed_requests\":");
+    append_diag_u64(out, ds.decompressed_requests);
+    out.append(",\"submits\":");
+    append_diag_u64(out, ds.submits);
+    out.append(",\"live_queues\":");
+    append_diag_u64(out, ds.live_queues);
+    out.append(",\"physical_page_requests\":");
+    append_diag_u64(out, ds.physical_page_requests);
+    out.append(",\"bcpack_requests\":");
+    append_diag_u64(out, ds.bcpack_requests);
+    out.append(",\"bcpack_decoded\":");
+    append_diag_u64(out, ds.bcpack_decoded);
+    out.append(bcpack_loaded ? ",\"bcpack_tables_loaded\":true,\"bcpack_formats\":"
+                             : ",\"bcpack_tables_loaded\":false,\"bcpack_formats\":");
+    append_diag_escaped_str(out, bcpack_formats, kMaxDiagBcpackFormatsBytes);
+    out.append(",\"debug_state\":");
+    append_diag_escaped_str(out, ds_debug, kMaxDiagDebugStateBytes);
+    out.append("},\"blocked_waits\":");
+    out.append(blocked_waits);
+    out.append(",\"blocked_sync\":");
+    out.append(blocked_sync);
+    out.append(",\"live_threads\":");
+    out.append(live_threads);
+    out.append(",\"streaming_drain\":");
+    out.append(drain_json);
+    out.append(",\"guest_window\":{\"enabled\":");
+    out.append(gw_enabled ? "true" : "false");
+    out.append(",\"active_write_pins\":");
+    append_diag_u64(out, gw_pins.active_write_pins);
+    out.append(",\"suspended_write_pins\":");
+    append_diag_u64(out, gw_pins.suspended_write_pins);
+    out.append(",\"pin_waiters\":");
+    append_diag_u64(out, gw_pins.pin_waiters);
+    out.append(",\"pin_wait_count\":");
+    append_diag_u64(out, gw_pins.pin_wait_count);
+    out.append(",\"max_pin_wait_ms\":");
+    append_diag_double3(out, gw_pins.max_pin_wait_ms);
+    out.append(",\"current_max_pin_wait_ms\":");
+    append_diag_double3(out, gw_pins.current_max_pin_wait_ms);
+    out.append(",\"suspended_pins\":[");
+    for (size_t i = 0; i < pin_count; ++i) {
+        const auto& entry = gw_pins.suspended_pins[i];
+        if (i != 0) {
+            out.push_back(',');
+        }
+        out.append("{\"tid\":");
+        append_diag_u64(out, entry.tid);
+        out.append(",\"first_va\":\"");
+        append_diag_hex64(out, entry.first_va);
+        out.append("\",\"last_va\":\"");
+        append_diag_hex64(out, entry.last_va);
+        out.append("\"}");
+    }
+    out.append("]},");
+    playgta6::gpu::append_browser_gpu_diagnostics_json(out, gpu_snap, gpu_max_table_entries);
+    out.push_back('}');
 }
 }  // namespace
 
 // Live post-legal / stall runtime diagnostics snapshot for browser diagnostic exports (additive
-// export, zero ABI break): returns a NUL-terminated sanitized JSON string (valid until next call)
-// containing DirectStorage counters/debug state, Win32 blocked waits (>= 1000 ms), active
-// non-WaitFor* sync waits (CS/SRW/CV/InitOnce), live guest-thread snapshots, guest
-// streaming_drain counters + threads_in_drain when readable from the guest VirtualMemoryArena,
-// guest_window pin stats, and Native-parity GPU telemetry (`texture_budget`, `binding_fallbacks`,
-// `gpu_drop_table`, `bridge_stats`).
+// export, zero ABI break): returns a NUL-terminated sanitized JSON string (valid until next call,
+// bounded to kMaxRuntimeDiagnosticsJsonBytes) containing DirectStorage counters/debug state,
+// Win32 blocked waits (>= 1000 ms), active non-WaitFor* sync waits (CS/SRW/CV/InitOnce), live
+// guest-thread snapshots, guest streaming_drain counters + threads_in_drain when readable from
+// the guest VirtualMemoryArena, guest_window pin stats, and Native-parity GPU telemetry
+// (`texture_budget`, `binding_fallbacks` including `unresolved_reasons`, `gpu_drop_table`,
+// `bridge_stats` including `ro_pack`, `st_spill`, and `rect_list_expanded`).
 extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(void) {
     static std::mutex mutex;
     static std::string json;
     std::lock_guard<std::mutex> lock(mutex);
 
-    const playgta6::os::scarlett::guest_api::DStorageStats ds =
-        playgta6::os::scarlett::guest_api::dstorage_stats();
-    const std::string ds_debug = playgta6::os::scarlett::guest_api::dstorage_debug_state();
-    const std::string blocked = playgta6::os::win32::blocked_waits_json(1000);
-    const std::string blocked_sync = playgta6::os::win32::blocked_sync_json(0);
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
+    try {
+#endif
+        const playgta6::os::scarlett::guest_api::DStorageStats ds =
+            playgta6::os::scarlett::guest_api::dstorage_stats();
+        const std::string ds_debug = playgta6::os::scarlett::guest_api::dstorage_debug_state();
+        const std::string blocked_raw = playgta6::os::win32::blocked_waits_json(1000);
+        const std::string blocked_sync_raw = playgta6::os::win32::blocked_sync_json(0);
 
-    std::vector<uint32_t> drain_threads;
-    const std::string live_threads =
-        playgta6::guest::live_threads_diagnostics_json(&drain_threads);
+        std::vector<uint32_t> drain_threads;
+        const std::string live_threads_raw =
+            playgta6::guest::live_threads_diagnostics_json(&drain_threads);
 
-    playgta6::guest::StreamingDrainState drain{};
-    if (playgta6::os::VirtualMemoryArena* arena = playgta6::os::win32::get_vmem_arena();
-        arena != nullptr) {
-        playgta6::os::VirtualMemoryArena::DiagnosticReads diagnostic_reads;
-        drain = playgta6::guest::read_streaming_drain(
-            [arena](uint64_t va, void* dst, size_t len) {
-                if (len == 0) {
-                    return true;
-                }
-                if (dst == nullptr || va == 0 || va + len < va) {
-                    return false;
-                }
-                if (playgta6::os::guest_window::translated(va)) {
-                    if (!playgta6::os::guest_window::in_window(va + len - 1)) {
+        playgta6::guest::StreamingDrainState drain{};
+        if (playgta6::os::VirtualMemoryArena* arena = playgta6::os::win32::get_vmem_arena();
+            arena != nullptr) {
+            playgta6::os::VirtualMemoryArena::DiagnosticReads diagnostic_reads;
+            drain = playgta6::guest::read_streaming_drain(
+                [arena](uint64_t va, void* dst, size_t len) {
+                    if (len == 0) {
+                        return true;
+                    }
+                    if (dst == nullptr || va == 0 || va + len < va) {
                         return false;
                     }
-                    return playgta6::os::guest_window::copy_from_guest(dst, va, len);
-                }
-                return arena->read(va, dst, len);
-            },
-            playgta6::guest::kDrainSingletonVa);
-    }
-    const std::string drain_json = playgta6::guest::streaming_drain_json(drain, drain_threads);
-    const bool gw_enabled = playgta6::os::guest_window::enabled();
-    const playgta6::os::guest_window::PinDiagnostics gw_pins =
-        playgta6::os::guest_window::pin_diagnostics();
-    std::string gw_json;
-    gw_json.reserve(256 + static_cast<size_t>(gw_pins.suspended_pin_count) * 64);
-    {
-        char gw_buf[256];
-        std::snprintf(gw_buf,
-                      sizeof(gw_buf),
-                      "{\"enabled\":%s,\"active_write_pins\":%u,\"suspended_write_pins\":%u,"
-                      "\"pin_waiters\":%u,\"pin_wait_count\":%llu,\"max_pin_wait_ms\":%.3f,"
-                      "\"current_max_pin_wait_ms\":%.3f,\"suspended_pins\":[",
-                      gw_enabled ? "true" : "false",
-                      gw_pins.active_write_pins,
-                      gw_pins.suspended_write_pins,
-                      gw_pins.pin_waiters,
-                      static_cast<unsigned long long>(gw_pins.pin_wait_count),
-                      gw_pins.max_pin_wait_ms,
-                      gw_pins.current_max_pin_wait_ms);
-        gw_json += gw_buf;
-        for (uint32_t i = 0; i < gw_pins.suspended_pin_count; ++i) {
-            const auto& entry = gw_pins.suspended_pins[i];
-            char entry_buf[96];
-            std::snprintf(entry_buf,
-                          sizeof(entry_buf),
-                          "%s{\"tid\":%u,\"first_va\":\"0x%llx\",\"last_va\":\"0x%llx\"}",
-                          i == 0 ? "" : ",",
-                          entry.tid,
-                          static_cast<unsigned long long>(entry.first_va),
-                          static_cast<unsigned long long>(entry.last_va));
-            gw_json += entry_buf;
+                    if (playgta6::os::guest_window::translated(va)) {
+                        if (!playgta6::os::guest_window::in_window(va + len - 1)) {
+                            return false;
+                        }
+                        return playgta6::os::guest_window::copy_from_guest(dst, va, len);
+                    }
+                    return arena->read(va, dst, len);
+                },
+                playgta6::guest::kDrainSingletonVa);
         }
-        gw_json += "]}";
+        const std::string drain_raw = playgta6::guest::streaming_drain_json(drain, drain_threads);
+        const bool gw_enabled = playgta6::os::guest_window::enabled();
+        const playgta6::os::guest_window::PinDiagnostics gw_pins =
+            playgta6::os::guest_window::pin_diagnostics();
+
+        const auto active_bcpack = playgta6::os::bcpack::active_tables();
+        const bool bcpack_loaded = static_cast<bool>(active_bcpack);
+        const std::string bcpack_formats =
+            active_bcpack ? playgta6::os::bcpack::supported_formats(*active_bcpack) : std::string();
+
+        const std::string_view blocked =
+            sanitize_json_container(blocked_raw, '[', ']', "[]");
+        const std::string_view blocked_sync =
+            sanitize_json_container(blocked_sync_raw, '[', ']', "[]");
+        const std::string_view live_threads =
+            sanitize_json_container(live_threads_raw, '[', ']', "[]");
+        const std::string_view drain_json =
+            sanitize_json_container(drain_raw, '{', '}', "{}");
+
+        const playgta6::gpu::BrowserGpuDiagSnapshot gpu_snap =
+            playgta6::gpu::capture_browser_gpu_diagnostics_snapshot(
+                playgta6::gpu::kDefaultBrowserDiagMaxTableEntries);
+
+        assemble_runtime_diagnostics_json(
+            json, ds, bcpack_loaded, bcpack_formats, ds_debug, blocked, blocked_sync, live_threads,
+            drain_json, gw_enabled, gw_pins, gpu_snap,
+            playgta6::gpu::kDefaultBrowserDiagMaxTableEntries);
+
+        if (json.size() > kMaxRuntimeDiagnosticsJsonBytes) {
+            assemble_runtime_diagnostics_json(
+                json, ds, bcpack_loaded, bcpack_formats, ds_debug, blocked, blocked_sync,
+                live_threads, drain_json, gw_enabled, gw_pins, gpu_snap, /*gpu_max_table_entries=*/8u);
+        }
+        if (json.size() > kMaxRuntimeDiagnosticsJsonBytes) {
+            constexpr size_t kMaxRawSectionBytes = 32u * 1024u;
+            const std::string_view bounded_blocked =
+                blocked.size() <= kMaxRawSectionBytes ? blocked : std::string_view("[]");
+            const std::string_view bounded_sync =
+                blocked_sync.size() <= kMaxRawSectionBytes ? blocked_sync : std::string_view("[]");
+            const std::string_view bounded_threads =
+                live_threads.size() <= kMaxRawSectionBytes ? live_threads : std::string_view("[]");
+            assemble_runtime_diagnostics_json(
+                json, ds, bcpack_loaded, bcpack_formats, ds_debug, bounded_blocked, bounded_sync,
+                bounded_threads, drain_json, gw_enabled, gw_pins, gpu_snap,
+                /*gpu_max_table_entries=*/4u);
+        }
+        if (json.capacity() > kMaxRuntimeDiagnosticsJsonBytes * 2u) {
+            std::string(json).swap(json);
+        }
+        return json.c_str();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
+    } catch (...) {
+        return "{}";
     }
-
-    const auto active_bcpack = playgta6::os::bcpack::active_tables();
-    const bool bcpack_loaded = static_cast<bool>(active_bcpack);
-    const std::string bcpack_formats =
-        active_bcpack ? playgta6::os::bcpack::supported_formats(*active_bcpack) : std::string();
-
-    json.clear();
-    json.reserve(2048 + bcpack_formats.size() + ds_debug.size() + blocked.size() +
-                 blocked_sync.size() + live_threads.size() + drain_json.size() + gw_json.size());
-    json += "{\"dstorage\":{";
-    json += "\"requests_completed\":" + std::to_string(ds.requests_completed);
-    json += ",\"requests_failed\":" + std::to_string(ds.requests_failed);
-    json += ",\"requests_cancelled\":" + std::to_string(ds.requests_cancelled);
-    json += ",\"bytes_delivered\":" + std::to_string(ds.bytes_delivered);
-    json += ",\"file_reads\":" + std::to_string(ds.file_reads);
-    json += ",\"coalesced_requests\":" + std::to_string(ds.coalesced_requests);
-    json += ",\"decompressed_requests\":" + std::to_string(ds.decompressed_requests);
-    json += ",\"submits\":" + std::to_string(ds.submits);
-    json += ",\"live_queues\":" + std::to_string(ds.live_queues);
-    json += ",\"physical_page_requests\":" + std::to_string(ds.physical_page_requests);
-    json += ",\"bcpack_requests\":" + std::to_string(ds.bcpack_requests);
-    json += ",\"bcpack_decoded\":" + std::to_string(ds.bcpack_decoded);
-    json += ",\"bcpack_tables_loaded\":" + std::string(bcpack_loaded ? "true" : "false");
-    json += ",\"bcpack_formats\":" + escape_json_str(bcpack_formats);
-    json += ",\"debug_state\":" + escape_json_str(ds_debug);
-    json += "},\"blocked_waits\":";
-    json += blocked;
-    json += ",\"blocked_sync\":";
-    json += blocked_sync;
-    json += ",\"live_threads\":";
-    json += live_threads;
-    json += ",\"streaming_drain\":";
-    json += drain_json;
-    json += ",\"guest_window\":";
-    json += gw_json;
-    json.push_back(',');
-    playgta6::gpu::append_browser_gpu_diagnostics_json(json);
-    json.push_back('}');
-    return json.c_str();
+#endif
 }
 
 extern "C" PG6_WASM_BOOT_EXPORT int32_t pg6_wasm_load_bcpack_tables(const uint8_t* data,
