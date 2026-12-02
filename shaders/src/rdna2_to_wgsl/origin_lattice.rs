@@ -1365,7 +1365,14 @@ pub(super) fn origin_proven_bitmask(origin: SgprOrigin) -> Option<u32> {
         SgprOrigin::LaneIndex {
             max_count: Some(m),
             window_base: None,
-        } if m >= 1 => Some((m - 1).next_power_of_two().saturating_sub(1).max(m - 1)),
+        } if m >= 1 => {
+            let hi = m - 1;
+            Some(if hi == 0 {
+                0
+            } else {
+                u32::MAX >> hi.leading_zeros()
+            })
+        }
         SgprOrigin::ConstImmediate { value: Some(v), .. } => Some(v),
         _ => None,
     }
@@ -5488,6 +5495,129 @@ pub(super) fn eval_valu_add_origins(
     }
 }
 
+/// Returns `(max_inclusive, bit_upper_mask, is_lane_origin)` when `o` is statically proven to lie
+/// in `[0, max_inclusive]` with every possible 1-bit contained in `bit_upper_mask`.
+#[inline]
+fn bounded_nonneg_bits(o: SgprOrigin) -> Option<(u32, u32, bool)> {
+    let bit_ub = |hi: u32| -> u32 {
+        if hi == 0 {
+            0
+        } else {
+            u32::MAX >> hi.leading_zeros()
+        }
+    };
+    match o {
+        SgprOrigin::ConstImmediate { value: Some(v), .. } => Some((v, v, false)),
+        SgprOrigin::LaneIndex {
+            max_count: Some(m),
+            window_base: None,
+        } if m >= 1 => {
+            let hi = m - 1;
+            Some((hi, bit_ub(hi), true))
+        }
+        SgprOrigin::ScaledLaneIndex(h)
+            if h.origin.window_base.is_none() && h.origin.max_count >= 1 =>
+        {
+            let eff_stride = effective_heap_stride(h.origin.stride, h.origin.shift);
+            if eff_stride == 0 {
+                return None;
+            }
+            let max_idx = h.origin.max_count - 1;
+            let scaled_hi = max_idx.checked_mul(eff_stride)?;
+            let max_val = scaled_hi.checked_add(u32::from(h.slot_byte_offset))?;
+            let mask = if h.slot_byte_offset == 0 && eff_stride.is_power_of_two() {
+                bit_ub(max_idx).checked_shl(eff_stride.trailing_zeros())?
+            } else {
+                bit_ub(max_val)
+            };
+            Some((max_val, mask, true))
+        }
+        SgprOrigin::CbvDword { mask, .. } | SgprOrigin::MaskedUserSgpr { mask, .. } => {
+            Some((mask, mask, false))
+        }
+        _ => None,
+    }
+}
+
+/// Combine two bounded non-negative origins under bitwise OR when at least one is a lane index
+/// (e.g. `((lane_hi & 3) << 2) | (lane_lo & 3)` or `(lane << 1) | 1`), keeping the resulting
+/// upper bound strictly within `MAX_LANE_INDEXED_WINDOW`.
+#[inline]
+fn try_combine_bounded_lane_or(o0: SgprOrigin, o1: SgprOrigin) -> Option<SgprOrigin> {
+    let (max0, bits0, lane0) = bounded_nonneg_bits(o0)?;
+    let (max1, bits1, lane1) = bounded_nonneg_bits(o1)?;
+    if !lane0 && !lane1 {
+        return None;
+    }
+    let upper = max0.saturating_add(max1).min(bits0 | bits1);
+    (upper < MAX_LANE_INDEXED_WINDOW).then_some(SgprOrigin::LaneIndex {
+        max_count: Some(upper + 1),
+        window_base: None,
+    })
+}
+
+pub(super) fn eval_valu_or_origins(
+    o0: SgprOrigin,
+    o1: SgprOrigin,
+    c0: Option<u32>,
+    c1: Option<u32>,
+    inst_idx: usize,
+) -> SgprOrigin {
+    if let (Some(v0), Some(v1)) = (c0, c1) {
+        SgprOrigin::ConstImmediate {
+            def_inst_idx: inst_idx,
+            value: Some(v0 | v1),
+        }
+    } else if let Some(imm) = c0 {
+        let res = apply_or_const(o1, imm, inst_idx);
+        if res != SgprOrigin::Unknown {
+            res
+        } else {
+            let imm_orig = SgprOrigin::ConstImmediate {
+                def_inst_idx: inst_idx,
+                value: Some(imm),
+            };
+            try_combine_bounded_lane_or(imm_orig, o1).unwrap_or(SgprOrigin::Unknown)
+        }
+    } else if let Some(imm) = c1 {
+        let res = apply_or_const(o0, imm, inst_idx);
+        if res != SgprOrigin::Unknown {
+            res
+        } else {
+            let imm_orig = SgprOrigin::ConstImmediate {
+                def_inst_idx: inst_idx,
+                value: Some(imm),
+            };
+            try_combine_bounded_lane_or(o0, imm_orig).unwrap_or(SgprOrigin::Unknown)
+        }
+    } else if let Some(combined) = try_combine_disjoint_or_heap(o0, o1) {
+        combined
+    } else {
+        try_combine_bounded_lane_or(o0, o1).unwrap_or(SgprOrigin::Unknown)
+    }
+}
+
+/// Zero-alloc partition of ternary VALU operands into non-constant origins and known `u32` constants.
+#[inline]
+fn partition_ternary_consts(
+    operands: [(SgprOrigin, Option<u32>); 3],
+) -> ([SgprOrigin; 3], usize, [u32; 3], usize) {
+    let mut non_consts = [SgprOrigin::Unknown; 3];
+    let mut non_const_len = 0usize;
+    let mut consts = [0u32; 3];
+    let mut const_len = 0usize;
+    for (o, c) in operands {
+        if let Some(v) = c {
+            consts[const_len] = v;
+            const_len += 1;
+        } else {
+            non_consts[non_const_len] = o;
+            non_const_len += 1;
+        }
+    }
+    (non_consts, non_const_len, consts, const_len)
+}
+
 pub(super) fn eval_valu_lane_origin_vop2_like(
     state: &OriginState,
     vop2_op: u8,
@@ -5754,9 +5884,25 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
                     value: Some(mask24(v0).wrapping_mul(mask24(v1)) as u32),
                 }
             } else if let Some(v0) = c0 {
-                scale_user_sgpr_by_mul(o1, mask24(v0))
+                let m0 = mask24(v0);
+                if m0 == 0 {
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(0),
+                    }
+                } else {
+                    scale_user_sgpr_by_mul(o1, m0)
+                }
             } else if let Some(v1) = c1 {
-                scale_user_sgpr_by_mul(o0, mask24(v1))
+                let m1 = mask24(v1);
+                if m1 == 0 {
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(0),
+                    }
+                } else {
+                    scale_user_sgpr_by_mul(o0, m1)
+                }
             } else {
                 SgprOrigin::Unknown
             }
@@ -5865,21 +6011,10 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
         }
         // v_or_b32
         0x1C => {
-            if let (Some(v0), Some(v1)) = (c0, c1) {
-                SgprOrigin::ConstImmediate {
-                    def_inst_idx: inst_idx,
-                    value: Some(v0 | v1),
-                }
-            } else if src0 == src1 {
+            if src0 == src1 && c0.is_none() {
                 o0
-            } else if let Some(imm) = c0 {
-                apply_or_const(o1, imm, inst_idx)
-            } else if let Some(imm) = c1 {
-                apply_or_const(o0, imm, inst_idx)
-            } else if let Some(combined) = try_combine_disjoint_or_heap(o0, o1) {
-                combined
             } else {
-                SgprOrigin::Unknown
+                eval_valu_or_origins(o0, o1, c0, c1, inst_idx)
             }
         }
         // v_xor_b32
@@ -5898,6 +6033,22 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
                 o1
             } else if c1 == Some(0) {
                 o0
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // v_xnor_b32: !(src0 ^ src1)
+        0x1E => {
+            if let (Some(v0), Some(v1)) = (c0, c1) {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(!(v0 ^ v1)),
+                }
+            } else if src0 == src1 {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(u32::MAX),
+                }
             } else {
                 SgprOrigin::Unknown
             }
@@ -5990,28 +6141,48 @@ pub(super) fn eval_valu_lane_origin_vop3(
                     Some(p),
                 )
             } else if let Some(v0) = c0 {
-                (scale_user_sgpr_by_mul(o1, mask24(v0)), None)
+                let m0 = mask24(v0);
+                if m0 == 0 {
+                    (
+                        SgprOrigin::ConstImmediate {
+                            def_inst_idx: inst_idx,
+                            value: Some(0),
+                        },
+                        Some(0),
+                    )
+                } else {
+                    (scale_user_sgpr_by_mul(o1, m0), None)
+                }
             } else if let Some(v1) = c1 {
-                (scale_user_sgpr_by_mul(o0, mask24(v1)), None)
+                let m1 = mask24(v1);
+                if m1 == 0 {
+                    (
+                        SgprOrigin::ConstImmediate {
+                            def_inst_idx: inst_idx,
+                            value: Some(0),
+                        },
+                        Some(0),
+                    )
+                } else {
+                    (scale_user_sgpr_by_mul(o0, m1), None)
+                }
             } else {
                 (SgprOrigin::Unknown, None)
             };
             eval_valu_add_origins(prod, o2, prod_c, c2, inst_idx)
         }
-        // v_bfe_u32 vdst, src0, off(src1), width(src2)
+        // v_bfe_u32 vdst, src0, off(src1), width(src2): GFX10.3 masks BOTH off and width to 5 bits [4:0]
         0x148 => {
             let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
             if let (Some(off), Some(width)) = (
                 resolve_valu_const_u32(src1, literal, state),
                 resolve_valu_const_u32(src2, literal, state),
             ) {
+                let o = off & 31;
+                let w = width & 31;
                 if let Some(v0) = resolve_valu_const_u32(src0, literal, state) {
-                    let o = off & 31;
-                    let w = width & 0x7F;
                     let folded = if w == 0 {
                         0
-                    } else if w >= 32 {
-                        v0.wrapping_shr(o)
                     } else {
                         v0.wrapping_shr(o) & ((1u32 << w) - 1)
                     };
@@ -6020,9 +6191,82 @@ pub(super) fn eval_valu_lane_origin_vop3(
                         value: Some(folded),
                     }
                 } else {
-                    let param = (off & 31) | ((width & 0x7F) << 16);
+                    let param = o | (w << 16);
                     apply_bfe_u32_const(o0, param, inst_idx)
                 }
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // v_bfe_i32 vdst, src0, off(src1), width(src2): GFX10.3 masks BOTH off and width to 5 bits [4:0]
+        0x149 => {
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            if let (Some(off), Some(width)) = (
+                resolve_valu_const_u32(src1, literal, state),
+                resolve_valu_const_u32(src2, literal, state),
+            ) {
+                let o = off & 31;
+                let w = width & 31;
+                if let Some(v0) = resolve_valu_const_u32(src0, literal, state) {
+                    let folded = if w == 0 {
+                        0
+                    } else if o + w >= 32 {
+                        ((v0 as i32).wrapping_shr(o)) as u32
+                    } else {
+                        (((v0.wrapping_shl(32 - o - w)) as i32).wrapping_shr(32 - w)) as u32
+                    };
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(folded),
+                    }
+                } else {
+                    let param = o | (w << 16);
+                    apply_bfe_i32_const(o0, param, inst_idx)
+                }
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // v_bfi_b32: (src0 & src1) | (~src0 & src2)
+        0x14A => {
+            let o1 = resolve_valu_lane_operand(src1, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c1 = resolve_valu_const_u32(src1, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            if let (Some(m), Some(v1), Some(v2)) = (c0, c1, c2) {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some((m & v1) | (!m & v2)),
+                }
+            } else if src1 == src2 {
+                o1
+            } else if let Some(m) = c0 {
+                let lhs = if let Some(v1) = c1 {
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(m & v1),
+                    }
+                } else {
+                    apply_and_const(o1, m, inst_idx)
+                };
+                let rhs = if let Some(v2) = c2 {
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(!m & v2),
+                    }
+                } else {
+                    apply_and_const(o2, !m, inst_idx)
+                };
+                let lhs_c = match lhs {
+                    SgprOrigin::ConstImmediate { value, .. } => value,
+                    _ => None,
+                };
+                let rhs_c = match rhs {
+                    SgprOrigin::ConstImmediate { value, .. } => value,
+                    _ => None,
+                };
+                eval_valu_or_origins(lhs, rhs, lhs_c, rhs_c, inst_idx)
             } else {
                 SgprOrigin::Unknown
             }
@@ -6036,12 +6280,9 @@ pub(super) fn eval_valu_lane_origin_vop3(
             let c0 = resolve_valu_const_u32(src0, literal, state);
             let c1 = resolve_valu_const_u32(src1, literal, state);
             let c2 = resolve_valu_const_u32(src2, literal, state);
-            let non_const: Vec<SgprOrigin> = [(o0, c0), (o1, c1), (o2, c2)]
-                .into_iter()
-                .filter_map(|(o, c)| c.is_none().then_some(o))
-                .collect();
-            let consts: Vec<u32> = [c0, c1, c2].into_iter().flatten().collect();
-            if non_const.is_empty() && consts.len() == 3 {
+            let (non_consts, non_const_len, consts, const_len) =
+                partition_ternary_consts([(o0, c0), (o1, c1), (o2, c2)]);
+            if non_const_len == 0 && const_len == 3 {
                 let folded = if signed {
                     (consts[0] as i32)
                         .min(consts[1] as i32)
@@ -6053,9 +6294,9 @@ pub(super) fn eval_valu_lane_origin_vop3(
                     def_inst_idx: inst_idx,
                     value: Some(folded),
                 }
-            } else if non_const.len() == 1 && !consts.is_empty() {
-                let mut cur = non_const[0];
-                for lim in consts {
+            } else if non_const_len == 1 && const_len > 0 {
+                let mut cur = non_consts[0];
+                for &lim in &consts[..const_len] {
                     cur = apply_min_const(cur, lim, signed);
                 }
                 cur
@@ -6063,7 +6304,40 @@ pub(super) fn eval_valu_lane_origin_vop3(
                 SgprOrigin::Unknown
             }
         }
-        // v_med3_i32 / v_med3_u32: HLSL `clamp(x, 0, lim)` lowers to `v_med3_u32/i32(x, 0, lim)`
+        // v_max3_i32 / v_max3_u32
+        0x155 | 0x156 => {
+            let signed = op == 0x155;
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            let o1 = resolve_valu_lane_operand(src1, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c1 = resolve_valu_const_u32(src1, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            let (non_consts, non_const_len, consts, const_len) =
+                partition_ternary_consts([(o0, c0), (o1, c1), (o2, c2)]);
+            if non_const_len == 0 && const_len == 3 {
+                let folded = if signed {
+                    (consts[0] as i32)
+                        .max(consts[1] as i32)
+                        .max(consts[2] as i32) as u32
+                } else {
+                    consts[0].max(consts[1]).max(consts[2])
+                };
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(folded),
+                }
+            } else if non_const_len == 1 && const_len > 0 {
+                let mut cur = non_consts[0];
+                for &floor in &consts[..const_len] {
+                    cur = apply_max_const(cur, floor, signed);
+                }
+                cur
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // v_med3_i32 / v_med3_u32: HLSL `clamp(x, lo, hi)` lowers to `v_med3_u32/i32(x, lo, hi)`
         0x158 | 0x159 => {
             let signed = op == 0x158;
             let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
@@ -6072,29 +6346,87 @@ pub(super) fn eval_valu_lane_origin_vop3(
             let c0 = resolve_valu_const_u32(src0, literal, state);
             let c1 = resolve_valu_const_u32(src1, literal, state);
             let c2 = resolve_valu_const_u32(src2, literal, state);
-            let non_const: Vec<SgprOrigin> = [(o0, c0), (o1, c1), (o2, c2)]
-                .into_iter()
-                .filter_map(|(o, c)| c.is_none().then_some(o))
-                .collect();
-            let consts: Vec<u32> = [c0, c1, c2].into_iter().flatten().collect();
-            if non_const.len() == 1 && consts.len() == 2 {
-                let (lo, hi) = if signed {
+            let (non_consts, non_const_len, consts, const_len) =
+                partition_ternary_consts([(o0, c0), (o1, c1), (o2, c2)]);
+            if non_const_len == 0 && const_len == 3 {
+                let folded = if signed {
+                    let mut vals = [consts[0] as i32, consts[1] as i32, consts[2] as i32];
+                    vals.sort_unstable();
+                    vals[1] as u32
+                } else {
+                    let mut vals = consts;
+                    vals.sort_unstable();
+                    vals[1]
+                };
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(folded),
+                }
+            } else if non_const_len == 1 && const_len == 2 {
+                if signed {
                     let a = consts[0] as i32;
                     let b = consts[1] as i32;
-                    if a <= b { (a, b) } else { (b, a) }
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    if lo == 0 {
+                        apply_min_const(
+                            apply_max_const(non_consts[0], 0, true),
+                            hi as u32,
+                            true,
+                        )
+                    } else if lo > 0 && (hi as u32) < MAX_LANE_INDEXED_WINDOW {
+                        if let SgprOrigin::LaneIndex {
+                            max_count,
+                            window_base,
+                        } = non_consts[0]
+                        {
+                            let upper = if window_base.is_none()
+                                && let Some(m) = max_count
+                                && m >= 1
+                            {
+                                (m - 1).clamp(lo as u32, hi as u32)
+                            } else {
+                                hi as u32
+                            };
+                            SgprOrigin::LaneIndex {
+                                max_count: Some(lane_bound_from_upper_inclusive(upper)),
+                                window_base: None,
+                            }
+                        } else {
+                            SgprOrigin::Unknown
+                        }
+                    } else {
+                        SgprOrigin::Unknown
+                    }
                 } else {
                     let a = consts[0];
                     let b = consts[1];
-                    if a <= b {
-                        (a as i32, b as i32)
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    if lo == 0 {
+                        apply_min_const(non_consts[0], hi, false)
+                    } else if hi < MAX_LANE_INDEXED_WINDOW {
+                        if let SgprOrigin::LaneIndex {
+                            max_count,
+                            window_base,
+                        } = non_consts[0]
+                        {
+                            let upper = if window_base.is_none()
+                                && let Some(m) = max_count
+                                && m >= 1
+                            {
+                                (m - 1).clamp(lo, hi)
+                            } else {
+                                hi
+                            };
+                            SgprOrigin::LaneIndex {
+                                max_count: Some(lane_bound_from_upper_inclusive(upper)),
+                                window_base: None,
+                            }
+                        } else {
+                            SgprOrigin::Unknown
+                        }
                     } else {
-                        (b as i32, a as i32)
+                        SgprOrigin::Unknown
                     }
-                };
-                if (!signed && lo == 0) || (signed && lo >= 0 && hi >= lo) {
-                    apply_min_const(non_const[0], hi as u32, signed)
-                } else {
-                    SgprOrigin::Unknown
                 }
             } else {
                 SgprOrigin::Unknown
@@ -6111,12 +6443,46 @@ pub(super) fn eval_valu_lane_origin_vop3(
                     def_inst_idx: inst_idx,
                     value: Some(v0.wrapping_mul(v1)),
                 }
+            } else if c0 == Some(0) || c1 == Some(0) {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(0),
+                }
             } else if let Some(f) = c1 {
                 scale_user_sgpr_by_mul(o0, f as i32)
             } else if let Some(f) = c0 {
                 scale_user_sgpr_by_mul(o1, f as i32)
             } else {
                 SgprOrigin::Unknown
+            }
+        }
+        // v_xor3_b32: src0 ^ src1 ^ src2
+        0x178 => {
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            let o1 = resolve_valu_lane_operand(src1, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c1 = resolve_valu_const_u32(src1, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            if let (Some(v0), Some(v1), Some(v2)) = (c0, c1, c2) {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(v0 ^ v1 ^ v2),
+                }
+            } else if src0 == src1 {
+                o2
+            } else if src0 == src2 {
+                o1
+            } else if src1 == src2 {
+                o0
+            } else {
+                let (non_consts, non_const_len, consts, const_len) =
+                    partition_ternary_consts([(o0, c0), (o1, c1), (o2, c2)]);
+                if non_const_len == 1 && const_len == 2 && (consts[0] ^ consts[1]) == 0 {
+                    non_consts[0]
+                } else {
+                    SgprOrigin::Unknown
+                }
             }
         }
         // v_lshlrev_b64 v[vdst:vdst+1], shift(src0), src1_pair: low word shift
@@ -6134,7 +6500,11 @@ pub(super) fn eval_valu_lane_origin_vop3(
                         scale_user_sgpr_by_shift(o1, sh)
                     }
                 } else {
-                    SgprOrigin::Unknown
+                    // Shifting a 64-bit value left by 32..=63 always clears the low 32-bit word.
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(0),
+                    }
                 }
             } else {
                 SgprOrigin::Unknown
@@ -6150,14 +6520,47 @@ pub(super) fn eval_valu_lane_origin_vop3(
         0x319 => {
             return eval_valu_lane_origin_vop2_like(state, 0x27, src0, src1, literal, inst_idx);
         }
-        // v_lshl_add_u32 vdst, src0, shift(src1), src2: (src0 << shift) + src2
+        // v_xad_u32: (src0 ^ src1) + src2
+        0x345 => {
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            let o1 = resolve_valu_lane_operand(src1, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c1 = resolve_valu_const_u32(src1, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            let xored = if let (Some(v0), Some(v1)) = (c0, c1) {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(v0 ^ v1),
+                }
+            } else if src0 == src1 {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(0),
+                }
+            } else if c0 == Some(0) {
+                o1
+            } else if c1 == Some(0) {
+                o0
+            } else {
+                SgprOrigin::Unknown
+            };
+            let xored_c = match xored {
+                SgprOrigin::ConstImmediate { value, .. } => value,
+                _ => None,
+            };
+            eval_valu_add_origins(xored, o2, xored_c, c2, inst_idx)
+        }
+        // v_lshl_add_u32 vdst, src0, shift(src1), src2: (src0 << (src1 & 31)) + src2
         0x346 => {
-            if let Some(sh) = resolve_valu_const_u32(src1, literal, state) {
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            if c0 == Some(0) {
+                o2
+            } else if let Some(sh) = resolve_valu_const_u32(src1, literal, state) {
                 let sh = sh & 31;
-                let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
-                let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
-                let c0 = resolve_valu_const_u32(src0, literal, state);
-                let c2 = resolve_valu_const_u32(src2, literal, state);
                 let (scaled, scaled_c) = if let Some(v0) = c0 {
                     let s = v0.wrapping_shl(sh);
                     (
@@ -6175,7 +6578,7 @@ pub(super) fn eval_valu_lane_origin_vop3(
                 SgprOrigin::Unknown
             }
         }
-        // v_add_lshl_u32 vdst, src0, src1, shift(src2): (src0 + src1) << shift
+        // v_add_lshl_u32 vdst, src0, src1, shift(src2): (src0 + src1) << (src2 & 31)
         0x347 => {
             if let Some(sh) = resolve_valu_const_u32(src2, literal, state) {
                 let sh = sh & 31;
@@ -6196,6 +6599,29 @@ pub(super) fn eval_valu_lane_origin_vop3(
                 SgprOrigin::Unknown
             }
         }
+        // v_bfm_b32: ((1u << (src0 & 31)) - 1) << (src1 & 31)
+        0x363 => {
+            if let Some(w_raw) = resolve_valu_const_u32(src0, literal, state) {
+                let w = w_raw & 31;
+                if w == 0 {
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(0),
+                    }
+                } else if let Some(o_raw) = resolve_valu_const_u32(src1, literal, state) {
+                    let o = o_raw & 31;
+                    let base = (1u32 << w).wrapping_sub(1);
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(base.wrapping_shl(o)),
+                    }
+                } else {
+                    SgprOrigin::Unknown
+                }
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
         // v_add3_u32: src0 + src1 + src2
         0x36D => {
             let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
@@ -6209,39 +6635,99 @@ pub(super) fn eval_valu_lane_origin_vop3(
                 SgprOrigin::ConstImmediate { value, .. } => value,
                 _ => None,
             };
-            eval_valu_add_origins(s01, o2, c01, c2, inst_idx)
-        }
-        // v_lshl_or_b32: (src0 << (src1 & 31)) | src2
-        0x36E => {
-            if let Some(sh) = resolve_valu_const_u32(src1, literal, state) {
-                let sh = sh & 31;
-                let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
-                let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
-                let c0 = resolve_valu_const_u32(src0, literal, state);
-                let c2 = resolve_valu_const_u32(src2, literal, state);
-                let scaled = if let Some(v0) = c0 {
-                    SgprOrigin::ConstImmediate {
-                        def_inst_idx: inst_idx,
-                        value: Some(v0.wrapping_shl(sh)),
-                    }
-                } else {
-                    scale_user_sgpr_by_shift(o0, sh)
+            let direct = eval_valu_add_origins(s01, o2, c01, c2, inst_idx);
+            if direct != SgprOrigin::Unknown {
+                direct
+            } else if c1.is_some() && c0.is_none() && c2.is_none() {
+                let s02 = eval_valu_add_origins(o0, o2, c0, c2, inst_idx);
+                let c02 = match s02 {
+                    SgprOrigin::ConstImmediate { value, .. } => value,
+                    _ => None,
                 };
-                if let Some(imm) = c2 {
-                    apply_or_const(scaled, imm, inst_idx)
-                } else if let Some(combined) = try_combine_disjoint_or_heap(scaled, o2) {
-                    combined
-                } else {
-                    SgprOrigin::Unknown
-                }
+                eval_valu_add_origins(s02, o1, c02, c1, inst_idx)
+            } else if c0.is_some() && c1.is_none() && c2.is_none() {
+                let s12 = eval_valu_add_origins(o1, o2, c1, c2, inst_idx);
+                let c12 = match s12 {
+                    SgprOrigin::ConstImmediate { value, .. } => value,
+                    _ => None,
+                };
+                eval_valu_add_origins(s12, o0, c12, c0, inst_idx)
             } else {
                 SgprOrigin::Unknown
             }
         }
-        // v_and_or_b32: (src0 & src1) | src2
-        0x36F | 0x371 => {
+        // v_lshl_or_b32: (src0 << (src1 & 31)) | src2
+        // GFX10.3 canonical opcode is 0x36F; 0x36E is retained as a legacy compat alias.
+        0x36E | 0x36F => {
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            if c2 == Some(u32::MAX) {
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(u32::MAX),
+                }
+            } else if c0 == Some(0) {
+                o2
+            } else if let Some(sh) = resolve_valu_const_u32(src1, literal, state) {
+                let sh = sh & 31;
+                let (scaled, scaled_c) = if let Some(v0) = c0 {
+                    let s = v0.wrapping_shl(sh);
+                    (
+                        SgprOrigin::ConstImmediate {
+                            def_inst_idx: inst_idx,
+                            value: Some(s),
+                        },
+                        Some(s),
+                    )
+                } else {
+                    (scale_user_sgpr_by_shift(o0, sh), None)
+                };
+                eval_valu_or_origins(scaled, o2, scaled_c, c2, inst_idx)
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // v_or3_b32: src0 | src1 | src2 (GFX10.3 canonical opcode 0x372; 0x370 retained for compat)
+        0x370 | 0x372 => {
             let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
             let o1 = resolve_valu_lane_operand(src1, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
+            let c0 = resolve_valu_const_u32(src0, literal, state);
+            let c1 = resolve_valu_const_u32(src1, literal, state);
+            let c2 = resolve_valu_const_u32(src2, literal, state);
+            let s01 = eval_valu_or_origins(o0, o1, c0, c1, inst_idx);
+            let c01 = match s01 {
+                SgprOrigin::ConstImmediate { value, .. } => value,
+                _ => None,
+            };
+            let direct = eval_valu_or_origins(s01, o2, c01, c2, inst_idx);
+            if direct != SgprOrigin::Unknown {
+                direct
+            } else if c1.is_some() && c0.is_none() && c2.is_none() {
+                let s02 = eval_valu_or_origins(o0, o2, c0, c2, inst_idx);
+                let c02 = match s02 {
+                    SgprOrigin::ConstImmediate { value, .. } => value,
+                    _ => None,
+                };
+                eval_valu_or_origins(s02, o1, c02, c1, inst_idx)
+            } else if c0.is_some() && c1.is_none() && c2.is_none() {
+                let s12 = eval_valu_or_origins(o1, o2, c1, c2, inst_idx);
+                let c12 = match s12 {
+                    SgprOrigin::ConstImmediate { value, .. } => value,
+                    _ => None,
+                };
+                eval_valu_or_origins(s12, o0, c12, c0, inst_idx)
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // v_and_or_b32: (src0 & src1) | src2 (GFX10.3 canonical opcode 0x371)
+        0x371 => {
+            let o0 = resolve_valu_lane_operand(src0, literal, inst_idx, state);
+            let o1 = resolve_valu_lane_operand(src1, literal, inst_idx, state);
+            let o2 = resolve_valu_lane_operand(src2, literal, inst_idx, state);
             let c0 = resolve_valu_const_u32(src0, literal, state);
             let c1 = resolve_valu_const_u32(src1, literal, state);
             let c2 = resolve_valu_const_u32(src2, literal, state);
@@ -6250,6 +6736,8 @@ pub(super) fn eval_valu_lane_origin_vop3(
                     def_inst_idx: inst_idx,
                     value: Some(v0 & v1),
                 }
+            } else if src0 == src1 {
+                o0
             } else if let Some(m) = c0 {
                 apply_and_const(o1, m, inst_idx)
             } else if let Some(m) = c1 {
@@ -6257,14 +6745,401 @@ pub(super) fn eval_valu_lane_origin_vop3(
             } else {
                 SgprOrigin::Unknown
             };
-            if let Some(imm) = c2 {
-                apply_or_const(masked, imm, inst_idx)
-            } else {
-                SgprOrigin::Unknown
-            }
+            let masked_c = match masked {
+                SgprOrigin::ConstImmediate { value, .. } => value,
+                _ => None,
+            };
+            eval_valu_or_origins(masked, o2, masked_c, c2, inst_idx)
         }
         _ => SgprOrigin::Unknown,
     };
     is_trackable_valu_origin(res).then_some(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> OriginState {
+        OriginState::initial(
+            ShaderStage::Compute,
+            false,
+            &[false; MAX_USER_DATA_SGPR_LIMIT],
+        )
+    }
+
+    #[test]
+    fn vop3_0x36f_lshl_or_and_0x371_and_or_const_fold_diverge_bit_exactly() {
+        let mut state = test_state();
+        // v0 = 0x13, v1 = 16, v2 = 0x42
+        state.set_vgpr_origin(
+            0,
+            SgprOrigin::ConstImmediate {
+                def_inst_idx: 1,
+                value: Some(0x13),
+            },
+        );
+        state.set_vgpr_origin(
+            1,
+            SgprOrigin::ConstImmediate {
+                def_inst_idx: 2,
+                value: Some(16),
+            },
+        );
+        state.set_vgpr_origin(
+            2,
+            SgprOrigin::ConstImmediate {
+                def_inst_idx: 3,
+                value: Some(0x42),
+            },
+        );
+
+        // 0x36F (canonical GFX10.3 v_lshl_or_b32): (0x13 << (16 & 31)) | 0x42 == 0x0013_0042
+        let lshl_or_36f = eval_valu_lane_origin_vop3(&state, 0x36F, 256, 257, 258, None, 10);
+        assert_eq!(
+            lshl_or_36f,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 10,
+                value: Some(0x0013_0042),
+            })
+        );
+        // Legacy alias 0x36E must match 0x36F identically.
+        let lshl_or_36e = eval_valu_lane_origin_vop3(&state, 0x36E, 256, 257, 258, None, 10);
+        assert_eq!(lshl_or_36e, lshl_or_36f);
+
+        // 0x371 (canonical GFX10.3 v_and_or_b32): (0x13 & 16) | 0x42 == 0x52
+        let and_or_371 = eval_valu_lane_origin_vop3(&state, 0x371, 256, 257, 258, None, 11);
+        assert_eq!(
+            and_or_371,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 11,
+                value: Some(0x0000_0052),
+            })
+        );
+        // Negative check: 0x36F must NEVER produce the v_and_or_b32 result (0x52),
+        // and 0x371 must NEVER produce the v_lshl_or_b32 result (0x0013_0042).
+        assert_ne!(lshl_or_36f, and_or_371);
+
+        // Shift amount masking (& 31): (0x13 << (36 & 31)) | 0x42 == (0x13 << 4) | 0x42 == 0x172
+        let lshl_or_shift36 = eval_valu_lane_origin_vop3(&state, 0x36F, 256, 128 + 36, 258, None, 12);
+        assert_eq!(
+            lshl_or_shift36,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 12,
+                value: Some(0x0000_0172),
+            })
+        );
+        // Shift by 32 masks to 0: (0x13 << 0) | 0x42 == 0x53 (no shift-by-32 overflow)
+        let lshl_or_shift32 = eval_valu_lane_origin_vop3(&state, 0x36F, 256, 128 + 32, 258, None, 13);
+        assert_eq!(
+            lshl_or_shift32,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 13,
+                value: Some(0x0000_0053),
+            })
+        );
+    }
+
+    #[test]
+    fn vop3_0x36f_lshl_or_and_0x371_and_or_propagate_descriptor_and_lane_provenance() {
+        let mut state = test_state();
+        // v0 = bounded LaneIndex (0..8)
+        state.set_vgpr_origin(
+            0,
+            SgprOrigin::LaneIndex {
+                max_count: Some(8),
+                window_base: None,
+            },
+        );
+        // v1 = unbounded LaneIndex (unknown VGPR)
+        // v2 = bounded LaneIndex (0..4)
+        state.set_vgpr_origin(
+            2,
+            SgprOrigin::LaneIndex {
+                max_count: Some(4),
+                window_base: None,
+            },
+        );
+        // v3 = CbvDword { mask: 0xF }
+        let cbv_origin = SgprOrigin::CbvDword {
+            cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+            byte_offset: 16,
+            bit_offset: 0,
+            mask: 0xF,
+            index_offset: None,
+        };
+        state.set_vgpr_origin(3, cbv_origin);
+
+        // 1) 0x36F scales LaneIndex by << 5 and ORs in-slot T# word-4..7 offset 16.
+        let scaled_slot = eval_valu_lane_origin_vop3(&state, 0x36F, 256, 128 + 5, 128 + 16, None, 20);
+        assert_eq!(
+            scaled_slot,
+            Some(SgprOrigin::ScaledLaneIndex(HeapOffset::with_offset(
+                LaneIndexedHeapSource {
+                    max_count: 8,
+                    shift: 5,
+                    stride: 32,
+                    window_base: None,
+                },
+                16,
+            )))
+        );
+        // Negative check: 0x371 with the exact same operands is (lane & 5) | 16 -> bounded LaneIndex
+        // (max = 5 | 16 = 21 -> max_count = 22), NOT ScaledLaneIndex!
+        let and_or_same = eval_valu_lane_origin_vop3(&state, 0x371, 256, 128 + 5, 128 + 16, None, 21);
+        assert_eq!(
+            and_or_same,
+            Some(SgprOrigin::LaneIndex {
+                max_count: Some(22),
+                window_base: None,
+            })
+        );
+
+        // 2) 0x36F disjoint-OR with UserTable heap base (s4): (lane << 5) | heap_base
+        let heap_ptr = eval_valu_lane_origin_vop3(&state, 0x36F, 256, 128 + 5, 4, None, 22);
+        assert_eq!(
+            heap_ptr,
+            Some(SgprOrigin::LaneIndexedHeapPtr(HeapOffset::new(
+                LaneIndexedHeapSource {
+                    max_count: 8,
+                    shift: 5,
+                    stride: 32,
+                    window_base: None,
+                },
+            )))
+        );
+
+        // 3) 0x36F bit-packing two bounded lane indices: ((v2 << 2) | v2) -> max 15 -> max_count=16
+        let packed_lane = eval_valu_lane_origin_vop3(&state, 0x36F, 258, 128 + 2, 258, None, 23);
+        assert_eq!(
+            packed_lane,
+            Some(SgprOrigin::LaneIndex {
+                max_count: Some(16),
+                window_base: None,
+            })
+        );
+
+        // 4) 0x36F with const src0=1, src1=4 and non-const src2=(v3 << 5): (1 << 4) | scaled_cbv
+        let scaled_cbv = scale_user_sgpr_by_shift(cbv_origin, 5);
+        state.set_vgpr_origin(4, scaled_cbv);
+        let const_lhs_or = eval_valu_lane_origin_vop3(&state, 0x36F, 128 + 1, 128 + 4, 260, None, 24);
+        assert_eq!(
+            const_lhs_or,
+            Some(SgprOrigin::ScaledCbvDword(HeapOffset::with_offset(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                    byte_offset: 16,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: 0xF,
+                    stride: 32,
+                    index_offset: None,
+                },
+                16,
+            )))
+        );
+
+        // 5) 0x36F with src0=0 and runtime shift (v1 unknown) preserves src2 exactly.
+        let zero_shl_or = eval_valu_lane_origin_vop3(&state, 0x36F, 128, 257, 259, None, 25);
+        assert_eq!(zero_shl_or, Some(cbv_origin));
+
+        // 6) 0x371 with src1=0 preserves src2 even when src0 is unknown.
+        let zero_and_or = eval_valu_lane_origin_vop3(&state, 0x371, 257, 128, 259, None, 26);
+        assert_eq!(zero_and_or, Some(cbv_origin));
+
+        // 7) 0x371 masking an unbounded VGPR (v1) to 0..7 and ORing 8 -> LaneIndex max_count=16
+        let masked_lane_or = eval_valu_lane_origin_vop3(&state, 0x371, 257, 128 + 7, 128 + 8, None, 27);
+        assert_eq!(
+            masked_lane_or,
+            Some(SgprOrigin::LaneIndex {
+                max_count: Some(16),
+                window_base: None,
+            })
+        );
+
+        // 8) Negative check: 0x36F with unknown shift and non-zero src0 must return None (Unknown).
+        let dyn_shift = eval_valu_lane_origin_vop3(&state, 0x36F, 256, 257, 128 + 16, None, 28);
+        assert_eq!(dyn_shift, None);
+
+        // 9) Negative check: 0x371 ORing out-of-window constant >= 256 onto a bounded LaneIndex must NOT fabricate a bound.
+        let oob_lane = eval_valu_lane_origin_vop3(&state, 0x371, 257, 128 + 7, 255, Some(0x200), 29);
+        assert_eq!(oob_lane, None);
+    }
+
+    #[test]
+    fn vop3_bfe_5bit_width_and_origin_proven_bitmask_power_of_two_soundness() {
+        let mut state = test_state();
+        state.set_vgpr_origin(
+            0,
+            SgprOrigin::ConstImmediate {
+                def_inst_idx: 1,
+                value: Some(0xABCD_1234),
+            },
+        );
+        // GFX10.3 v_bfe_u32 (0x148) masks width to [4:0]: width=32 -> 32 & 31 = 0 -> returns 0!
+        let bfe_u32_w32 = eval_valu_lane_origin_vop3(&state, 0x148, 256, 128, 128 + 32, None, 30);
+        assert_eq!(
+            bfe_u32_w32,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 30,
+                value: Some(0),
+            })
+        );
+        // width=36 -> 36 & 31 = 4: (0xABCD_1234 >> 4) & 0xF == 3
+        let bfe_u32_w36 = eval_valu_lane_origin_vop3(&state, 0x148, 256, 128 + 4, 128 + 36, None, 31);
+        assert_eq!(
+            bfe_u32_w36,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 31,
+                value: Some(0x3),
+            })
+        );
+        // v_bfe_i32 (0x149): extract 4 signed bits at offset 12 from 0xABCD_8000 -> -8 (0xFFFF_FFF8)
+        state.set_vgpr_origin(
+            1,
+            SgprOrigin::ConstImmediate {
+                def_inst_idx: 2,
+                value: Some(0xABCD_8000),
+            },
+        );
+        let bfe_i32_neg = eval_valu_lane_origin_vop3(&state, 0x149, 257, 128 + 12, 128 + 4, None, 32);
+        assert_eq!(
+            bfe_i32_neg,
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 32,
+                value: Some((-8i32) as u32),
+            })
+        );
+
+        // origin_proven_bitmask soundness for max_count = 5 (values 0..=4):
+        // bits 0..=2 can all be 1 (e.g. 3 = 0b011, 4 = 0b100), so mask MUST be 0b111 (7), NOT 0b100 (4)!
+        let lane_5 = SgprOrigin::LaneIndex {
+            max_count: Some(5),
+            window_base: None,
+        };
+        assert_eq!(origin_proven_bitmask(lane_5), Some(0b111));
+        state.set_vgpr_origin(2, lane_5);
+        // Signed 2-bit extract on values 0..=4 can see bit 1 == 1 (val 2/3 -> sign-extends to -2/-1),
+        // so v_bfe_i32 MUST return None (Unknown), NOT unsigned LaneIndex!
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x149, 258, 128, 128 + 2, None, 33),
+            None
+        );
+        // Signed 4-bit extract on values 0..=4 has sign bit (bit 3) guaranteed 0 -> sound unsigned extract!
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x149, 258, 128, 128 + 4, None, 34),
+            Some(lane_5)
+        );
+    }
+
+    #[test]
+    fn vop3_med3_bfm_or3_xor3_bfi_xad_and_lshl64_rules() {
+        let mut state = test_state();
+        let cbv_origin = SgprOrigin::CbvDword {
+            cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+            byte_offset: 0,
+            bit_offset: 0,
+            mask: 7,
+            index_offset: None,
+        };
+        state.set_vgpr_origin(0, cbv_origin);
+        state.set_vgpr_origin(
+            1,
+            SgprOrigin::LaneIndex {
+                max_count: Some(2),
+                window_base: None,
+            },
+        );
+
+        // v_med3_i32 (0x158) with lo=5, hi=15 on CbvDword(mask=7) MUST NOT falsely preserve CbvDword!
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x158, 256, 128 + 5, 128 + 15, None, 40),
+            None
+        );
+        // v_med3_i32 (0x158) with lo=5, hi=15 on LaneIndex(max_count=2) clamps 0..=1 up to 5 -> max_count=6 (NOT 2!)
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x158, 257, 128 + 5, 128 + 15, None, 41),
+            Some(SgprOrigin::LaneIndex {
+                max_count: Some(6),
+                window_base: None,
+            })
+        );
+        // v_med3_i32 (0x158) with lo=0, hi=15 preserves non-negative CbvDword(mask=7 <= 15).
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x158, 256, 128, 128 + 15, None, 42),
+            Some(cbv_origin)
+        );
+        // v_med3_i32 3-constant fold: med3(-5, 10, 3) == 3
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x158, 192 + 5, 128 + 10, 128 + 3, None, 43),
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 43,
+                value: Some(3),
+            })
+        );
+
+        // v_bfm_b32 (0x363): width=5, offset=3 -> 0xF8; width=32 -> 0
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x363, 128 + 5, 128 + 3, 0, None, 44),
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 44,
+                value: Some(0xF8),
+            })
+        );
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x363, 128 + 32, 257, 0, None, 45),
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 45,
+                value: Some(0),
+            })
+        );
+
+        // v_or3_b32 (0x372): (heap_base s4) | 16 | (v1 << 5) -> associative heap ptr + slot 16
+        state.set_vgpr_origin(
+            2,
+            SgprOrigin::ScaledLaneIndex(HeapOffset::new(LaneIndexedHeapSource {
+                max_count: 8,
+                shift: 5,
+                stride: 32,
+                window_base: None,
+            })),
+        );
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x372, 4, 128 + 16, 258, None, 46),
+            Some(SgprOrigin::LaneIndexedHeapPtr(HeapOffset::with_offset(
+                LaneIndexedHeapSource {
+                    max_count: 8,
+                    shift: 5,
+                    stride: 32,
+                    window_base: None,
+                },
+                16,
+            )))
+        );
+
+        // v_bfi_b32 (0x14A): (0xFF & v0) | (~0xFF & 0) -> CbvDword(mask=7)
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x14A, 255, 256, 128, Some(0xFF), 47),
+            Some(cbv_origin)
+        );
+        // v_xor3_b32 (0x178): v0 ^ 7 ^ 7 == v0
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x178, 256, 128 + 7, 128 + 7, None, 48),
+            Some(cbv_origin)
+        );
+        // v_xad_u32 (0x345): (v1 ^ v1) + v0 == v0
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x345, 257, 257, 256, None, 49),
+            Some(cbv_origin)
+        );
+        // v_lshlrev_b64 (0x2FF): shift by 32 clears low 32-bit word to 0
+        assert_eq!(
+            eval_valu_lane_origin_vop3(&state, 0x2FF, 128 + 32, 257, 0, None, 50),
+            Some(SgprOrigin::ConstImmediate {
+                def_inst_idx: 50,
+                value: Some(0),
+            })
+        );
+    }
 }
 
