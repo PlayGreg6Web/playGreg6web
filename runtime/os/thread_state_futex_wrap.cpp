@@ -17,11 +17,11 @@ extern "C" int __real_emscripten_futex_wait(volatile void* addr, uint32_t val, d
 // The calling thread's JS stack (wasm frames carry function names with --wasm-symbols builds), as
 // ASCII into dst[0, cap).
 EM_JS(void, pg6_thread_state_capture_stack, (char* dst, int cap), {
-  var s = '';
+  var s = "";
   var limit = Error.stackTraceLimit;
   try {
     Error.stackTraceLimit = 64;
-    s = String(new Error().stack || '');
+    s = String(new Error().stack || "");
   } catch (e) {
   }
   Error.stackTraceLimit = limit;

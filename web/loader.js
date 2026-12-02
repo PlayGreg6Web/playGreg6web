@@ -4561,21 +4561,27 @@ function stopWasmLinearMemoryHeartbeat() {
 // worker is blocked. The coordinator only posts the table address and stamps its heartbeat (header
 // offset 32) and current runtime call (offsets 40/48) there; a stale heartbeat means this worker is stuck.
 function attachThreadStateTable(runtimeMod) {
+  // Shared memory grows by handing out a longer SharedArrayBuffer: re-read it so the page also sees
+  // addresses above the size it had at boot (the read-back counter lives on the heap).
+  const memoryBuffer = () => (runtimeMod && runtimeMod.wasmMemory ? runtimeMod.wasmMemory.buffer : runtimeMod && runtimeMod.HEAPU8 ? runtimeMod.HEAPU8.buffer : null);
   try {
     const fn = runtimeMod && typeof runtimeMod._playgta6_thread_state_table === 'function' ? runtimeMod._playgta6_thread_state_table : null;
-    const buffer = runtimeMod && runtimeMod.HEAPU8 ? runtimeMod.HEAPU8.buffer : runtimeMod && runtimeMod.wasmMemory ? runtimeMod.wasmMemory.buffer : null;
+    const buffer = memoryBuffer();
     if (!fn || !isSharedArrayBuffer(buffer)) return;
     const raw = fn(), ptr = typeof raw === 'bigint' ? Number(raw) : raw;
     if (!Number.isSafeInteger(ptr) || ptr <= 0 || ptr + 128 > buffer.byteLength) return;
-    threadStateTable = { buffer, ptr, header: new DataView(buffer, ptr, 128), postedRing: undefined };
+    threadStateTable = { ptr, header: new DataView(buffer, ptr, 128), postedBytes: -1, postedRing: undefined };
   } catch { return; }
   const beat = () => {
     const t = threadStateTable;
     if (!t) return;
     try { t.header.setFloat64(32, Date.now(), true); } catch {}
     const ring = coordinatorGpuRingAttached ? coordinatorGpuRingSab : null;
-    if (t.postedRing !== ring && typeof coordinatorPostToMain === 'function') {
-      try { coordinatorPostToMain({ type: 'thread-state-table', buffer: t.buffer, ptr: t.ptr, gpuRingSab: ring }); t.postedRing = ring; } catch {}
+    let buffer = null;
+    try { buffer = memoryBuffer(); } catch {}
+    if (!isSharedArrayBuffer(buffer) || typeof coordinatorPostToMain !== 'function') return;
+    if (t.postedRing !== ring || t.postedBytes !== buffer.byteLength) {
+      try { coordinatorPostToMain({ type: 'thread-state-table', buffer, ptr: t.ptr, gpuRingSab: ring }); t.postedRing = ring; t.postedBytes = buffer.byteLength; } catch {}
     }
   };
   beat();
