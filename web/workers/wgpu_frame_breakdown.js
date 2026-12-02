@@ -42,20 +42,22 @@
     'queueSubmitMs',
   ]);
 
-  const PHASE_NAME_TO_INDEX = Object.freeze({
-    packetDecodeMs: PHASE_PACKET_DECODE,
-    packetDecode: PHASE_PACKET_DECODE,
-    bindGroupsMs: PHASE_BIND_GROUPS,
-    bindGroups: PHASE_BIND_GROUPS,
-    uploadsAndClearsMs: PHASE_UPLOADS_AND_CLEARS,
-    uploadsAndClears: PHASE_UPLOADS_AND_CLEARS,
-    passEncodeMs: PHASE_PASS_ENCODE,
-    passEncode: PHASE_PASS_ENCODE,
-    presentAcquireMs: PHASE_PRESENT_ACQUIRE,
-    presentAcquire: PHASE_PRESENT_ACQUIRE,
-    queueSubmitMs: PHASE_QUEUE_SUBMIT,
-    queueSubmit: PHASE_QUEUE_SUBMIT,
-  });
+  const PHASE_NAME_TO_INDEX = Object.freeze(
+    Object.assign(Object.create(null), {
+      packetDecodeMs: PHASE_PACKET_DECODE,
+      packetDecode: PHASE_PACKET_DECODE,
+      bindGroupsMs: PHASE_BIND_GROUPS,
+      bindGroups: PHASE_BIND_GROUPS,
+      uploadsAndClearsMs: PHASE_UPLOADS_AND_CLEARS,
+      uploadsAndClears: PHASE_UPLOADS_AND_CLEARS,
+      passEncodeMs: PHASE_PASS_ENCODE,
+      passEncode: PHASE_PASS_ENCODE,
+      presentAcquireMs: PHASE_PRESENT_ACQUIRE,
+      presentAcquire: PHASE_PRESENT_ACQUIRE,
+      queueSubmitMs: PHASE_QUEUE_SUBMIT,
+      queueSubmit: PHASE_QUEUE_SUBMIT,
+    })
+  );
 
   const PASS_CMD_DRAWS = 0;
   const PASS_CMD_DISPATCHES = 1;
@@ -80,20 +82,22 @@
     'copiesAndClears',
   ]);
 
-  const PASS_CMD_NAME_TO_INDEX = Object.freeze({
-    draws: PASS_CMD_DRAWS,
-    draw: PASS_CMD_DRAWS,
-    dispatches: PASS_CMD_DISPATCHES,
-    dispatch: PASS_CMD_DISPATCHES,
-    bindGroups: PASS_CMD_BIND_GROUPS,
-    bindGroup: PASS_CMD_BIND_GROUPS,
-    pipelineSets: PASS_CMD_PIPELINE_SETS,
-    pipelineSet: PASS_CMD_PIPELINE_SETS,
-    copiesAndClears: PASS_CMD_COPIES_AND_CLEARS,
-    copiesClears: PASS_CMD_COPIES_AND_CLEARS,
-    copies: PASS_CMD_COPIES_AND_CLEARS,
-    clears: PASS_CMD_COPIES_AND_CLEARS,
-  });
+  const PASS_CMD_NAME_TO_INDEX = Object.freeze(
+    Object.assign(Object.create(null), {
+      draws: PASS_CMD_DRAWS,
+      draw: PASS_CMD_DRAWS,
+      dispatches: PASS_CMD_DISPATCHES,
+      dispatch: PASS_CMD_DISPATCHES,
+      bindGroups: PASS_CMD_BIND_GROUPS,
+      bindGroup: PASS_CMD_BIND_GROUPS,
+      pipelineSets: PASS_CMD_PIPELINE_SETS,
+      pipelineSet: PASS_CMD_PIPELINE_SETS,
+      copiesAndClears: PASS_CMD_COPIES_AND_CLEARS,
+      copiesClears: PASS_CMD_COPIES_AND_CLEARS,
+      copies: PASS_CMD_COPIES_AND_CLEARS,
+      clears: PASS_CMD_COPIES_AND_CLEARS,
+    })
+  );
 
   const DEFAULT_ROLLING_WINDOW_FRAMES = 60;
   const DEFAULT_MEMORY_TIMELINE_CAPACITY = 256;
@@ -591,6 +595,8 @@
       this._frameCount = 0;
       this._cumTotalMs = 0;
       this._curFrameIndex = 0;
+      this._hasCurFrameIndex = false;
+      this._frameActive = false;
       this._curFrameStartMs = -1;
       this._curDraws = 0;
       this._curDispatches = 0;
@@ -617,7 +623,7 @@
         return;
       }
       const idx = typeof phase === 'number' ? phase : PHASE_NAME_TO_INDEX[phase];
-      if (idx === undefined || idx < 0 || idx >= PHASE_COUNT) {
+      if (typeof idx !== 'number' || (idx | 0) !== idx || idx < 0 || idx >= PHASE_COUNT) {
         return;
       }
       this._curPhases[idx] += durationMs;
@@ -627,11 +633,16 @@
     // Zero-alloc hot path.
     recordPassCmd(kind, durationMs, count = 1) {
       const idx = typeof kind === 'number' ? kind : PASS_CMD_NAME_TO_INDEX[kind];
-      if (idx === undefined || idx < 0 || idx >= PASS_CMD_COUNT) {
+      if (typeof idx !== 'number' || (idx | 0) !== idx || idx < 0 || idx >= PASS_CMD_COUNT) {
         return;
       }
       const ms = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
-      const cnt = typeof count === 'number' && Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
+      const cnt =
+        typeof count === 'number' && Number.isFinite(count)
+          ? count > 0
+            ? Math.floor(count)
+            : 0
+          : 1;
       this._passCmdMs[idx] += ms;
       this._passCmdCounts[idx] += cnt;
       if (idx === PASS_CMD_DRAWS) {
@@ -642,7 +653,18 @@
     }
 
     // Zero-alloc hot path.
-    beginFrame(frameIndex = 0, nowMs = -1) {
+    beginFrame(frameIndex, nowMs = -1) {
+      if (this._frameActive) {
+        // Discard incomplete in-progress frame accumulators when a previous frame was aborted.
+        const cur = this._curPhases;
+        for (let i = 0; i < PHASE_COUNT; i += 1) {
+          cur[i] = 0;
+        }
+        this._curDraws = 0;
+        this._curDispatches = 0;
+      }
+      this._frameActive = true;
+      this._hasCurFrameIndex = frameIndex !== undefined && frameIndex !== null;
       this._curFrameIndex = toNonNegInt(frameIndex, this._frameCount);
       this._curFrameStartMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : -1;
     }
@@ -652,7 +674,9 @@
       const resolvedFrame =
         frameIndex !== null && frameIndex !== undefined
           ? toNonNegInt(frameIndex, this._frameCount + 1)
-          : this._frameCount + 1;
+          : this._hasCurFrameIndex
+            ? this._curFrameIndex
+            : this._frameCount + 1;
       const cur = this._curPhases;
       const phaseSum =
         cur[0] + cur[1] + cur[2] + cur[3] + cur[4] + cur[5];
@@ -713,6 +737,8 @@
       for (let i = 0; i < PHASE_COUNT; i += 1) {
         cur[i] = 0;
       }
+      this._frameActive = false;
+      this._hasCurFrameIndex = false;
       this._curFrameStartMs = -1;
       this._curDraws = 0;
       this._curDispatches = 0;
@@ -984,8 +1010,10 @@
           writeIdx += 1;
         }
         this._samples.length = writeIdx;
-        this._intervalMs *= 2;
-        if (this._frameStride > 0) {
+        if (this._intervalMs < Number.MAX_SAFE_INTEGER / 2) {
+          this._intervalMs *= 2;
+        }
+        if (this._frameStride > 0 && this._frameStride < Number.MAX_SAFE_INTEGER / 2) {
           this._frameStride *= 2;
         }
         this._thinnedCount += 1;
