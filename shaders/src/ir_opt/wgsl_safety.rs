@@ -881,6 +881,8 @@ fn sanitize_function_floats_and_bitcasts(
     let mut old_to_new: Vec<Handle<Expression>> = Vec::with_capacity(n);
     let mut entry_stmts: Vec<Statement> = Vec::new();
     let mut pre_emit_stmts: Vec<Vec<Statement>> = vec![Vec::new(); n];
+    let mut dedup_f32_bits: std::collections::HashMap<u32, Handle<Expression>> =
+        std::collections::HashMap::new();
 
     let mut deferred_local_inits: Vec<(Handle<LocalVariable>, Handle<Expression>)> = Vec::new();
     for (lv, local) in func.local_variables.iter_mut() {
@@ -895,6 +897,10 @@ fn sanitize_function_floats_and_bitcasts(
     for (old_h, expr) in func.expressions.iter() {
         let span = func.expressions.get_span(old_h);
         if let Some(bits) = unsafe_lit_bits[old_h.index()] {
+            if let Some(&existing) = dedup_f32_bits.get(&bits) {
+                old_to_new.push(existing);
+                continue;
+            }
             let u_lit = new_exprs.append(Expression::Literal(Literal::U32(bits)), span);
             let res_h = match bits_to_f32_wrap
                 .as_ref()
@@ -928,6 +934,7 @@ fn sanitize_function_floats_and_bitcasts(
                     cast
                 }
             };
+            dedup_f32_bits.insert(bits, res_h);
             old_to_new.push(res_h);
             continue;
         }

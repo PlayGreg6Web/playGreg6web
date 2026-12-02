@@ -13,6 +13,7 @@ use super::ir_helpers::{
     is_emittable_expr, is_safe_wgsl_f32_literal, remap_block_exprs, remap_expr_children,
     resolve_remap, visit_expr_children,
 };
+use super::known_bits::{KnownZeroBits, compute_known_zero_bits_with_types};
 use super::type_infer::{infer_all_expr_types, scalar_of_type_inner};
 use super::{IrOptStats, ModuleContext};
 
@@ -64,11 +65,6 @@ impl ExprDeps {
                 self.add_local(lv);
             }
         }
-    }
-
-    #[inline]
-    fn reads_local(&self, lv: Handle<LocalVariable>) -> bool {
-        self.reads_any_local || self.locals.binary_search(&lv).is_ok()
     }
 
     #[inline]
@@ -603,8 +599,12 @@ struct ForwardContext<'a> {
     escaped_locals: &'a HashSet<Handle<LocalVariable>>,
     uniform_ptr_origins: &'a [bool],
     guards: &'a ConstTargetGuards,
+    known_bits: &'a KnownZeroBits,
     bool_true_lit: Option<Handle<Expression>>,
     bool_false_lit: Option<Handle<Expression>>,
+    u32_one_lit: Option<Handle<Expression>>,
+    u32_lits: HashMap<u32, Handle<Expression>>,
+    i32_lits: HashMap<i32, Handle<Expression>>,
     deps: Vec<ExprDeps>,
     expr_depth: Vec<usize>,
     remap: Vec<Handle<Expression>>,
@@ -665,16 +665,10 @@ fn apply_if_condition_facts(
     }
 
     match fctx.func.expressions[cond_h] {
-        Expression::Load { pointer } => {
-            let ptr = resolve_remap(&fctx.remap, pointer);
-            if let Expression::LocalVariable(lv) = fctx.func.expressions[ptr]
-                && !fctx.escaped_locals.contains(&lv)
-                && fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
-                    == TypeInner::Scalar(Scalar::BOOL)
-                && let Some(lit_h) = bool_lit
-            {
-                known_local.insert(lv, lit_h);
-            }
+        Expression::Load { .. } => {
+            // Note: the `for (&lv, val) in known_local.iter_mut()` loop above already updated
+            // every non-escaped `bool` local whose current live value is `cond_h` (so stale loads
+            // of a local overwritten before the `If` are NEVER mis-refined).
         }
         Expression::Unary {
             op: UnaryOperator::LogicalNot,
@@ -712,22 +706,58 @@ fn apply_if_condition_facts(
         {
             let rl = resolve_remap(&fctx.remap, left);
             let rr = resolve_remap(&fctx.remap, right);
-            for (load_h, lit_h) in [(rl, rr), (rr, rl)] {
+            for (val_h, lit_h) in [(rl, rr), (rr, rl)] {
                 let lit_scalar = match fctx.func.expressions[lit_h] {
                     Expression::Literal(Literal::U32(_)) => Some(Scalar::U32),
                     Expression::Literal(Literal::I32(_)) => Some(Scalar::I32),
                     Expression::Literal(Literal::Bool(_)) => Some(Scalar::BOOL),
                     _ => None,
                 };
-                if let Some(expected_s) = lit_scalar
-                    && let Expression::Load { pointer } = fctx.func.expressions[load_h]
-                    && let Expression::LocalVariable(lv) =
-                        fctx.func.expressions[resolve_remap(&fctx.remap, pointer)]
-                    && !fctx.escaped_locals.contains(&lv)
-                    && fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
-                        == TypeInner::Scalar(expected_s)
-                {
-                    known_local.insert(lv, lit_h);
+                if let Some(expected_s) = lit_scalar {
+                    // Only refine locals whose *current* tracked value is still `val_h` (sound
+                    // against stale loads where `lv` was overwritten before the `If`!).
+                    for (&lv, cur_val) in known_local.iter_mut() {
+                        if !fctx.escaped_locals.contains(&lv)
+                            && fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
+                                == TypeInner::Scalar(expected_s)
+                            && resolve_remap(&fctx.remap, *cur_val) == val_h
+                        {
+                            *cur_val = lit_h;
+                        }
+                    }
+                }
+            }
+        }
+        // For boolean-valued `u32` locals (`known_zero >= 0xFFFF_FFFE`, e.g. `exec_mask`),
+        // `lv != 0u` implies `lv == 1u` (only when `lv` still holds `val_h`!).
+        Expression::Binary {
+            op: op @ (BinaryOperator::Equal | BinaryOperator::NotEqual),
+            left,
+            right,
+        } if ((op == BinaryOperator::NotEqual && branch_val)
+            || (op == BinaryOperator::Equal && !branch_val))
+            && fctx.u32_one_lit.is_some() =>
+        {
+            let one_h = fctx.u32_one_lit.unwrap();
+            let rl = resolve_remap(&fctx.remap, left);
+            let rr = resolve_remap(&fctx.remap, right);
+            let is_zero_u32 = |h: Handle<Expression>| match fctx.func.expressions[h] {
+                Expression::Literal(Literal::U32(0)) => true,
+                Expression::ZeroValue(ty) => {
+                    fctx.ctx.types[ty].inner == TypeInner::Scalar(Scalar::U32)
+                }
+                _ => false,
+            };
+            for (val_h, zero_h) in [(rl, rr), (rr, rl)] {
+                if is_zero_u32(zero_h) {
+                    for (&lv, val) in known_local.iter_mut() {
+                        if !fctx.escaped_locals.contains(&lv)
+                            && fctx.known_bits.is_bool_u32_local(lv)
+                            && resolve_remap(&fctx.remap, *val) == val_h
+                        {
+                            *val = one_h;
+                        }
+                    }
                 }
             }
         }
@@ -836,13 +866,18 @@ fn walk_forward_block(
                             stats.dead_stores_eliminated += 1;
                             continue;
                         }
-                        // Invalidate `lv` and any tracked entry whose expression reads `lv`.
+                        // Invalidate `lv`. Other locals whose tracked SSA value was emitted before
+                        // this store remain valid because every `Expression::Load` leaf is
+                        // unconditionally baked (`bake_ref_count() == 1`) at its `Statement::Emit`
+                        // before this `Store` (guarded against CF-sensitive ops).
                         known_local.retain(|&k, &mut v| {
-                            k != lv
-                                && !fctx.deps[resolve_remap(&fctx.remap, v).index()].reads_local(lv)
+                            let rv = resolve_remap(&fctx.remap, v);
+                            k != lv && !fctx.deps[rv.index()].has_cf_sensitive_op
                         });
-                        // Only record whole-local stores whose value does not self-read `lv`.
-                        if is_whole_local && !fctx.deps[val.index()].reads_local(lv) {
+                        // Record whole-local stores (including self-updating `lv = f(old_lv)`)
+                        // whenever `val` has no CF-sensitive op: `old_lv` was already baked into
+                        // an immutable `let` before this `Store`.
+                        if is_whole_local && !fctx.deps[val.index()].has_cf_sensitive_op {
                             known_local.insert(lv, val);
                         }
                     }
@@ -897,14 +932,28 @@ fn walk_forward_block(
                 let mut inner_known =
                     clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
                 walk_forward_block(&mut inner, &mut inner_known, fctx, cf_depth + 1, stats);
-                let mut effects = BlockEffects::default();
-                collect_block_effects(
-                    &inner,
-                    fctx.local_origins,
-                    fctx.escaped_locals,
-                    &mut effects,
-                );
-                invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                if block_always_terminates(&inner) {
+                    known_local.clear();
+                } else {
+                    let mut effects = BlockEffects::default();
+                    collect_block_effects(
+                        &inner,
+                        fctx.local_origins,
+                        fctx.escaped_locals,
+                        &mut effects,
+                    );
+                    invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                    for (&lv, &val) in &inner_known {
+                        let rv = resolve_remap(&fctx.remap, val);
+                        let d = &fctx.deps[rv.index()];
+                        if is_outer_scope_value(rv, cf_depth, effects.has_control_barrier, fctx)
+                            && !d.reads_any_in(&effects.written_locals)
+                            && !(effects.mutates_mem && d.reads_mutable_mem)
+                        {
+                            known_local.insert(lv, rv);
+                        }
+                    }
+                }
                 new_block.push(Statement::Block(inner), span);
             }
             Statement::If {
@@ -1043,6 +1092,7 @@ fn walk_forward_block(
                 selector,
                 mut cases,
             } => {
+                let sel_h = resolve_remap(&fctx.remap, selector);
                 let mut effects = BlockEffects::default();
                 let mut prev_fallthrough = false;
                 for case in &mut cases {
@@ -1052,7 +1102,32 @@ fn walk_forward_block(
                     let mut case_known = if prev_fallthrough {
                         HashMap::new()
                     } else {
-                        clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps)
+                        let mut ck =
+                            clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
+                        // Refine any non-escaped local whose *current* live value equals `sel_h`
+                        // to this case's scalar literal (sound against stale loads where the local
+                        // was overwritten between the load and `switch`).
+                        let case_lit = match case.value {
+                            naga::SwitchValue::U32(k) => {
+                                fctx.u32_lits.get(&k).copied().map(|h| (h, Scalar::U32))
+                            }
+                            naga::SwitchValue::I32(k) => {
+                                fctx.i32_lits.get(&k).copied().map(|h| (h, Scalar::I32))
+                            }
+                            naga::SwitchValue::Default => None,
+                        };
+                        if let Some((lit_h, expected_s)) = case_lit {
+                            for (&lv, cur_val) in ck.iter_mut() {
+                                if !fctx.escaped_locals.contains(&lv)
+                                    && fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
+                                        == TypeInner::Scalar(expected_s)
+                                    && resolve_remap(&fctx.remap, *cur_val) == sel_h
+                                {
+                                    *cur_val = lit_h;
+                                }
+                            }
+                        }
+                        ck
                     };
                     walk_forward_block(&mut case.body, &mut case_known, fctx, cf_depth + 1, stats);
                     collect_block_effects(
@@ -1145,25 +1220,35 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
     let escaped_locals = compute_escaped_locals(func, &local_origins);
     let uniform_ptr_origins = compute_uniform_ptr_origins(ctx, func);
     let resolved = infer_all_expr_types(ctx, func);
+    let known_bits = compute_known_zero_bits_with_types(ctx, func, &resolved);
     let guards =
         compute_const_target_guards(ctx, func, &resolved, &local_origins, &escaped_locals);
 
-    // Find lowest-index pre-emitted `Literal::Bool(true)` / `Literal::Bool(false)` handles for
-    // branch-condition forwarding without mutating expression handle indices.
+    // Find lowest-index pre-emitted literal handles for branch-condition and switch-case
+    // forwarding without mutating expression handle indices.
     let mut bool_true_lit: Option<Handle<Expression>> = None;
     let mut bool_false_lit: Option<Handle<Expression>> = None;
+    let mut u32_one_lit: Option<Handle<Expression>> = None;
+    let mut u32_lits: HashMap<u32, Handle<Expression>> = HashMap::new();
+    let mut i32_lits: HashMap<i32, Handle<Expression>> = HashMap::new();
     for (h, expr) in func.expressions.iter() {
-        match expr {
+        match *expr {
             Expression::Literal(Literal::Bool(true)) if bool_true_lit.is_none() => {
                 bool_true_lit = Some(h);
             }
             Expression::Literal(Literal::Bool(false)) if bool_false_lit.is_none() => {
                 bool_false_lit = Some(h);
             }
+            Expression::Literal(Literal::U32(k)) => {
+                if k == 1 && u32_one_lit.is_none() {
+                    u32_one_lit = Some(h);
+                }
+                u32_lits.entry(k).or_insert(h);
+            }
+            Expression::Literal(Literal::I32(k)) => {
+                i32_lits.entry(k).or_insert(h);
+            }
             _ => {}
-        }
-        if bool_true_lit.is_some() && bool_false_lit.is_some() {
-            break;
         }
     }
 
@@ -1202,8 +1287,12 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
             escaped_locals: &escaped_locals,
             uniform_ptr_origins: &uniform_ptr_origins,
             guards: &guards,
+            known_bits: &known_bits,
             bool_true_lit,
             bool_false_lit,
+            u32_one_lit,
+            u32_lits,
+            i32_lits,
             deps,
             expr_depth: vec![0; n],
             remap: remap_init,

@@ -4,12 +4,40 @@
 use std::collections::HashSet;
 
 use naga::{
-    AddressSpace, AtomicFunction, Block, Expression, Function, GatherMode, GlobalVariable, Handle,
-    ImageQuery, LocalVariable, RayPipelineFunction, RayQueryFunction, SampleLevel, Statement,
-    StorageAccess,
+    AddressSpace, Arena, AtomicFunction, Block, Expression, Function, GatherMode, GlobalVariable,
+    Handle, ImageQuery, Literal, LocalVariable, RayPipelineFunction, RayQueryFunction, SampleLevel,
+    Statement, StorageAccess,
 };
 
 use super::ModuleContext;
+
+/// Returns `true` iff handles `a` and `b` are identical OR both refer to bit-for-bit identical
+/// scalar [`Literal`]s (`f32::to_bits` / `f64::to_bits` / `f16::to_bits` preserves `-0.0` vs
+/// `+0.0` and distinct `NaN` bit patterns).
+#[inline]
+pub(super) fn exprs_same_or_bit_equal_literal(
+    exprs: &Arena<Expression>,
+    a: Handle<Expression>,
+    b: Handle<Expression>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    match (&exprs[a], &exprs[b]) {
+        (Expression::Literal(la), Expression::Literal(lb)) => match (la, lb) {
+            (Literal::Bool(x), Literal::Bool(y)) => x == y,
+            (Literal::U32(x), Literal::U32(y)) => x == y,
+            (Literal::I32(x), Literal::I32(y)) => x == y,
+            (Literal::U64(x), Literal::U64(y)) => x == y,
+            (Literal::I64(x), Literal::I64(y)) => x == y,
+            (Literal::F32(x), Literal::F32(y)) => x.to_bits() == y.to_bits(),
+            (Literal::F64(x), Literal::F64(y)) => x.to_bits() == y.to_bits(),
+            (Literal::F16(x), Literal::F16(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 /// Matches `rdna2_to_wgsl::is_safe_wgsl_f32_literal`: returns `true` iff `f` can be emitted
 /// directly as a WGSL `Literal::F32` without risking Naga decimal rounding past `f32::MAX`,

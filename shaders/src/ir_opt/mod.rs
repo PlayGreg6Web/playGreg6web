@@ -63,9 +63,12 @@ mod dead_branch;
 mod dead_locals;
 mod dead_stores;
 mod expr_depth;
+mod hoist;
 mod ir_helpers;
+mod known_bits;
 mod local_forward;
 mod math_casts;
+mod retype_locals;
 mod simplify;
 mod type_infer;
 mod wgsl_safety;
@@ -83,7 +86,8 @@ pub use self::wgsl_safety::{
 };
 
 use naga::{
-    Arena, Constant, Function, GlobalVariable, Handle, Module, Override, Type, UniqueArena,
+    Arena, Constant, Function, GlobalVariable, Handle, Module, Override, Scalar, Span, Type,
+    TypeInner, UniqueArena,
 };
 
 use self::compact::compact_live_expressions_and_emits;
@@ -91,7 +95,12 @@ use self::cse::eliminate_common_subexpressions;
 use self::dead_branch::fold_dead_branches_and_trim_unreachable;
 use self::dead_locals::prune_dead_locals;
 use self::dead_stores::eliminate_dead_stores;
+use self::hoist::{
+    convert_diamond_ifs_to_select, deduplicate_pure_const_helper_calls,
+    hoist_dispatch_invariant_array_lengths,
+};
 use self::local_forward::forward_local_loads;
+use self::retype_locals::retype_f32_locals_to_u32;
 use self::simplify::{collapse_single_use_chained_bitcasts, simplify_expressions};
 
 /// Maximum fixed-point optimization iterations per function.
@@ -186,13 +195,41 @@ impl IrOptStats {
     }
 }
 
-/// Read-only module-level tables needed to infer types inside any [Function].
+/// Read-only module-level tables needed to infer types and pure helpers inside any [Function].
 pub(super) struct ModuleContext<'a> {
     pub(super) types: &'a UniqueArena<Type>,
     pub(super) constants: &'a Arena<Constant>,
     pub(super) overrides: &'a Arena<Override>,
     pub(super) global_variables: &'a Arena<GlobalVariable>,
     pub(super) func_ret_types: &'a [Option<Handle<Type>>],
+    pub(super) pure_const_helpers: &'a [bool],
+    pub(super) u32_ty: Option<Handle<Type>>,
+}
+
+fn compute_pure_const_helpers(module: &Module) -> Vec<bool> {
+    module
+        .functions
+        .iter()
+        .map(|(_, f)| {
+            f.arguments.len() == 1
+                && f.result.is_some()
+                && matches!(
+                    f.name.as_deref(),
+                    Some(
+                        "pg6_u32_bits_to_float"
+                            | "pg6_unpack_half_pair"
+                            | "pg6_runtime_uint"
+                            | "pg6_runtime_sint"
+                            | "pg6_runtime_vec2u"
+                            | "pg6_runtime_vec3u"
+                            | "pg6_runtime_vec4u"
+                            | "pg6_runtime_vec2i"
+                            | "pg6_runtime_vec3i"
+                            | "pg6_runtime_vec4i"
+                    )
+                )
+        })
+        .collect()
 }
 
 /// Optimize every entry point and helper function in `module` in place.
@@ -205,6 +242,33 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
         .iter()
         .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
         .collect();
+    let pure_const_helpers = compute_pure_const_helpers(module);
+    let has_f32_local = module
+        .entry_points
+        .iter()
+        .map(|ep| &ep.function)
+        .chain(module.functions.iter().map(|(_, f)| f))
+        .any(|f| {
+            f.local_variables
+                .iter()
+                .any(|(_, lv)| module.types[lv.ty].inner == TypeInner::Scalar(Scalar::F32))
+        });
+    let existing_u32_ty = module
+        .types
+        .iter()
+        .find(|(_, t)| t.inner == TypeInner::Scalar(Scalar::U32))
+        .map(|(h, _)| h);
+    let u32_ty = existing_u32_ty.or_else(|| {
+        has_f32_local.then(|| {
+            module.types.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Scalar(Scalar::U32),
+                },
+                Span::UNDEFINED,
+            )
+        })
+    });
 
     let mut total = IrOptStats::default();
 
@@ -215,6 +279,8 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
             overrides: &module.overrides,
             global_variables: &module.global_variables,
             func_ret_types: &func_ret_types,
+            pure_const_helpers: &pure_const_helpers,
+            u32_ty,
         };
         total.merge_from(optimize_function_with_ctx(&ctx, &mut ep.function));
     }
@@ -227,6 +293,8 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
             overrides: &module.overrides,
             global_variables: &module.global_variables,
             func_ret_types: &func_ret_types,
+            pure_const_helpers: &pure_const_helpers,
+            u32_ty,
         };
         let func = &mut module.functions[fh];
         total.merge_from(optimize_function_with_ctx(&ctx, func));
@@ -246,12 +314,20 @@ pub fn optimize_function(module: &Module, func: &mut Function) -> IrOptStats {
         .iter()
         .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
         .collect();
+    let pure_const_helpers = compute_pure_const_helpers(module);
+    let u32_ty = module
+        .types
+        .iter()
+        .find(|(_, t)| t.inner == TypeInner::Scalar(Scalar::U32))
+        .map(|(h, _)| h);
     let ctx = ModuleContext {
         types: &module.types,
         constants: &module.constants,
         overrides: &module.overrides,
         global_variables: &module.global_variables,
         func_ret_types: &func_ret_types,
+        pure_const_helpers: &pure_const_helpers,
+        u32_ty,
     };
     optimize_function_with_ctx(&ctx, func)
 }
@@ -262,21 +338,30 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
     for _ in 0..MAX_OPT_PASSES {
         let mut pass = IrOptStats::default();
 
-        // 1. Algebraic simplification, bitcast cancellation, and constant folding.
+        // 1. Algebraic simplification, known-zero-bits masking, bitcast cancellation, and
+        //    constant folding.
         simplify_expressions(ctx, func, &mut pass);
 
         // 2. Path-sensitive & constant-condition dead-branch folding, constant `Switch` folding,
         //    single-iteration `Loop` unwrapping & unreachable statement trimming (#2178, #663).
         fold_dead_branches_and_trim_unreachable(ctx, func, &mut pass);
 
-        // 3. Cross-block, branch-condition & loop-invariant Store-to-Load local forwarding (#2164).
+        // 3. Branch-free diamond `If/Else -> Select` if-conversion for same-local single-store
+        //    diamonds (e.g. dispatcher `_pg6_pc` transfers).
+        convert_diamond_ifs_to_select(ctx, func, &mut pass);
+
+        // 4. Cross-block, branch-condition, switch-case & loop-invariant Store-to-Load local
+        //    forwarding (including self-updating `lv = f(old_lv)` stores) (#2164).
         forward_local_loads(ctx, func, &mut pass);
 
-        // 4. Scoped Common Subexpression Elimination (CSE) for pure expressions, `arrayLength`,
+        // 5. Dispatch-invariant `arrayLength` / clamp hoisting.
+        hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
+
+        // 6. Scoped Common Subexpression Elimination (CSE) for pure expressions, `arrayLength`,
         //    immutable read-only global loads, and path-sensitive `Select` folding (#2164, #2178).
         eliminate_common_subexpressions(ctx, func, &mut pass);
 
-        // 5. Post-CSE single-use transitive bitcast collapse (`bitcast<T>(bitcast<U>(x))` ->
+        // 7. Post-CSE single-use transitive bitcast collapse (`bitcast<T>(bitcast<U>(x))` ->
         //    `bitcast<T>(x)` when inner bitcast has a single use).
         collapse_single_use_chained_bitcasts(ctx, func, &mut pass);
 
@@ -286,21 +371,36 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
             compact_live_expressions_and_emits(func, &mut pass);
         }
 
-        // 6. Structured-CFG Dead Store Elimination (DSE) for non-escaped locals.
+        // 8. Structured-CFG Dead Store Elimination (DSE) for non-escaped locals.
         eliminate_dead_stores(func, &mut pass);
 
-        // 7. Dead local-variable pruning (locals never loaded or escaped by pointer, whose
+        // 9. Dead local-variable pruning (locals never loaded or escaped by pointer, whose
         //    stores have transitively pure values and indices).
         prune_dead_locals(func, &mut pass);
 
-        // 8. Dead pure-expression & dead local-load Emit trimming and order-preserving
-        //    expression arena compaction.
+        // 10. Bitcast-free scalar `f32 -> u32` local variable retyping for integer-heavy VGPRs.
+        if let Some(u32_ty) = ctx.u32_ty {
+            retype_f32_locals_to_u32(ctx, func, u32_ty, &mut pass);
+        }
+
+        // 11. Dead pure-expression & dead local-load Emit trimming and order-preserving
+        //     expression arena compaction.
         compact_live_expressions_and_emits(func, &mut pass);
 
         total.merge_from(pass);
         if pass.is_zero() {
             break;
         }
+    }
+
+    // Final post-fixpoint pass: deduplicate repeated (`count >= 2`) pure constant-arg helper
+    // calls (`pg6_u32_bits_to_float(const)` etc.) AFTER all dead branches and unreachable loops
+    // have been pruned so no dead hoisted calls are ever introduced at function entry.
+    let mut dedup_pass = IrOptStats::default();
+    deduplicate_pure_const_helper_calls(ctx, func, &mut dedup_pass);
+    if !dedup_pass.is_zero() {
+        compact_live_expressions_and_emits(func, &mut dedup_pass);
+        total.merge_from(dedup_pass);
     }
 
     total

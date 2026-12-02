@@ -15,6 +15,7 @@ use super::ir_helpers::{
     expr_is_transitively_pure, is_emittable_expr, is_safe_wgsl_f32_literal, remap_block_exprs,
     remap_expr_children, resolve_remap, visit_expr_children,
 };
+use super::known_bits::compute_known_zero_bits_with_types;
 use super::math_casts::{fold_literal_as_convert, fold_literal_bitcast, simplify_math_expr};
 use super::type_infer::{infer_all_expr_types, infer_single_expr_type, value_shape};
 use super::{IrOptStats, ModuleContext};
@@ -63,6 +64,7 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
         pre_const[h.index()] = expr_is_wgsl_const(expr, &pre_const);
     }
     let pre_resolved = infer_all_expr_types(ctx, func);
+    let known_bits = compute_known_zero_bits_with_types(ctx, func, &pre_resolved);
 
     let mut used_by_float_bitcast = vec![false; n];
     let mut used_inside_float_bitcast = vec![false; n];
@@ -730,6 +732,7 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                     cur_ty.as_ref(),
                     &resolved,
                     &pure,
+                    &known_bits.expr_zero,
                     used_as_divisor[idx],
                     func,
                 )

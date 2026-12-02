@@ -752,12 +752,14 @@ pub(super) fn simplify_integer_binary_identity(
     result_ty: Option<&TypeInner>,
     resolved: &[Option<TypeInner>],
     pure: &[bool],
+    known_zero: &[u32],
     used_as_divisor: bool,
     func: &Function,
 ) -> Option<IntIdentity> {
     let res_ty = result_ty?;
     let res_scalar = scalar_of_type_inner(res_ty)?;
     let exprs = &func.expressions;
+    let kz = |h: Handle<Expression>| known_zero.get(h.index()).copied().unwrap_or(0);
 
     // Scalar `bool` algebraic & comparison identities (NEVER touches float comparisons!).
     if *res_ty == TypeInner::Scalar(Scalar::BOOL) {
@@ -926,6 +928,24 @@ pub(super) fn simplify_integer_binary_identity(
                     // Unsigned `u32` and signed `i32` boundary comparisons.
                     let l_lit = extract_scalar_literal(ctx, &exprs[left]);
                     let r_lit = extract_scalar_literal(ctx, &exprs[right]);
+                    // Known-zero-bits impossible equality: if constant `k` has a 1-bit where
+                    // `x` is provably 0, `x == k` is `false` and `x != k` is `true`!
+                    if s == Scalar::U32 && matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                        let impossible = match (l_lit, r_lit) {
+                            (None, Some(Literal::U32(k))) if pure[left.index()] => {
+                                (k & kz(left)) != 0
+                            }
+                            (Some(Literal::U32(k)), None) if pure[right.index()] => {
+                                (k & kz(right)) != 0
+                            }
+                            _ => false,
+                        };
+                        if impossible {
+                            return Some(IntIdentity::Literal(Literal::Bool(
+                                op == BinaryOperator::NotEqual,
+                            )));
+                        }
+                    }
                     match (s, op, l_lit, r_lit) {
                         // `x < 0u -> false`, `0u > x -> false`
                         (Scalar::U32, BinaryOperator::Less, None, Some(Literal::U32(0)))
@@ -1398,6 +1418,44 @@ pub(super) fn simplify_integer_binary_identity(
             }
             // Associative bitwise-OR constant merging & `(x & c1) | c2` absorption.
             if is_scalar_int {
+                // `x | select(0u, ~0u, c) -> select(x, ~0u, c)` and commuted (`u32`).
+                if *res_ty == TypeInner::Scalar(Scalar::U32) {
+                    for (other, sel_h) in [(left, right), (right, left)] {
+                        if resolved[other.index()].as_ref() == Some(res_ty)
+                            && let Expression::Select {
+                                condition,
+                                accept,
+                                reject,
+                            } = exprs[sel_h]
+                            && resolved[condition.index()].as_ref()
+                                == Some(&TypeInner::Scalar(Scalar::BOOL))
+                        {
+                            match (&exprs[accept], &exprs[reject]) {
+                                (
+                                    Expression::Literal(Literal::U32(u32::MAX)),
+                                    Expression::Literal(Literal::U32(0)),
+                                ) => {
+                                    return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                        condition,
+                                        accept,
+                                        reject: other,
+                                    }));
+                                }
+                                (
+                                    Expression::Literal(Literal::U32(0)),
+                                    Expression::Literal(Literal::U32(u32::MAX)),
+                                ) => {
+                                    return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                        condition,
+                                        accept: other,
+                                        reject,
+                                    }));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let (other, c2) = match (&exprs[left], &exprs[right]) {
                     (_, &Expression::Literal(c @ (Literal::U32(_) | Literal::I32(_)))) => {
                         (left, Some(c))
@@ -1570,6 +1628,164 @@ pub(super) fn simplify_integer_binary_identity(
                 return make_int_zero_identity(ctx, res_ty, used_as_divisor);
             }
             if is_scalar_int {
+                // Known-zero-bits bitwise-AND simplifications (strictly `u32`!).
+                if *res_ty == TypeInner::Scalar(Scalar::U32) {
+                    let l_kz = kz(left);
+                    let r_kz = kz(right);
+                    // Disjoint possible 1-bits: `x & y -> 0u` (pure `x, y`).
+                    if (!l_kz & !r_kz) == 0 && pure[left.index()] && pure[right.index()] {
+                        return make_int_zero_identity(ctx, res_ty, used_as_divisor);
+                    }
+                    // Redundant constant mask: `x & m -> x` when every bit cleared by `m` is already 0 in `x`.
+                    if let Expression::Literal(Literal::U32(m)) = exprs[right]
+                        && (!m & !l_kz) == 0
+                        && left_matches_ty
+                    {
+                        return Some(IntIdentity::Redirect(left));
+                    }
+                    if let Expression::Literal(Literal::U32(m)) = exprs[left]
+                        && (!m & !r_kz) == 0
+                        && right_matches_ty
+                    {
+                        return Some(IntIdentity::Redirect(right));
+                    }
+                    // Redundant inner mask: `(x & m) & y -> x & y` when `y` already guarantees 0 on `!m`
+                    // (e.g. `((x & 1u) & exec_mask) -> (x & exec_mask)`!).
+                    if let Some((orig, Literal::U32(m))) = extract_scalar_int_bin_const(
+                        exprs,
+                        resolved,
+                        left,
+                        BinaryOperator::And,
+                        res_ty,
+                        true,
+                    ) && (!m & !r_kz) == 0
+                        && right_matches_ty
+                    {
+                        return Some(IntIdentity::ReplaceExpr(Expression::Binary {
+                            op: BinaryOperator::And,
+                            left: orig,
+                            right,
+                        }));
+                    }
+                    if let Some((orig, Literal::U32(m))) = extract_scalar_int_bin_const(
+                        exprs,
+                        resolved,
+                        right,
+                        BinaryOperator::And,
+                        res_ty,
+                        true,
+                    ) && (!m & !l_kz) == 0
+                        && left_matches_ty
+                    {
+                        return Some(IntIdentity::ReplaceExpr(Expression::Binary {
+                            op: BinaryOperator::And,
+                            left,
+                            right: orig,
+                        }));
+                    }
+                    // `x & select(0u, 1u, c) -> select(0u, x, c)` when `x` is 0/1 (`exec_mask`),
+                    // and `x & select(0u, ~0u, c) -> select(0u, x, c)` for any `u32` `x`!
+                    for (other, sel_h) in [(left, right), (right, left)] {
+                        if resolved[other.index()].as_ref() == Some(res_ty)
+                            && let Expression::Select {
+                                condition,
+                                accept,
+                                reject,
+                            } = exprs[sel_h]
+                            && resolved[condition.index()].as_ref()
+                                == Some(&TypeInner::Scalar(Scalar::BOOL))
+                        {
+                            let is_bool_u32 = (!kz(other) & !1u32) == 0;
+                            match (&exprs[accept], &exprs[reject]) {
+                                (
+                                    Expression::Literal(Literal::U32(1)),
+                                    Expression::Literal(Literal::U32(0)),
+                                ) if is_bool_u32 => {
+                                    return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                        condition,
+                                        accept: other,
+                                        reject,
+                                    }));
+                                }
+                                (
+                                    Expression::Literal(Literal::U32(0)),
+                                    Expression::Literal(Literal::U32(1)),
+                                ) if is_bool_u32 => {
+                                    return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                        condition,
+                                        accept,
+                                        reject: other,
+                                    }));
+                                }
+                                (
+                                    Expression::Literal(Literal::U32(u32::MAX)),
+                                    Expression::Literal(Literal::U32(0)),
+                                ) => {
+                                    return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                        condition,
+                                        accept: other,
+                                        reject,
+                                    }));
+                                }
+                                (
+                                    Expression::Literal(Literal::U32(0)),
+                                    Expression::Literal(Literal::U32(u32::MAX)),
+                                ) => {
+                                    return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                        condition,
+                                        accept,
+                                        reject: other,
+                                    }));
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Bit-exact `andn2` with `select` mask:
+                        // `x & ~(select(0u, x, c)) -> select(x, 0u, c)`
+                        // `x & ~(select(x, 0u, c)) -> select(0u, x, c)`
+                        // and for 0/1 `x` (`exec_mask`): `x & ~(select(0u, 1u, c)) -> select(x, 0u, c)`!
+                        if resolved[other.index()].as_ref() == Some(res_ty)
+                            && let Expression::Unary {
+                                op: UnaryOperator::BitwiseNot,
+                                expr: not_inner,
+                            } = exprs[sel_h]
+                            && let Expression::Select {
+                                condition,
+                                accept,
+                                reject,
+                            } = exprs[not_inner]
+                            && resolved[condition.index()].as_ref()
+                                == Some(&TypeInner::Scalar(Scalar::BOOL))
+                        {
+                            let is_bool_u32 = (!kz(other) & !1u32) == 0;
+                            let cancels_other = |arm: Handle<Expression>| {
+                                arm == other
+                                    || matches!(exprs[arm], Expression::Literal(Literal::U32(u32::MAX)))
+                                    || (is_bool_u32
+                                        && matches!(exprs[arm], Expression::Literal(Literal::U32(1))))
+                            };
+                            if matches!(exprs[reject], Expression::Literal(Literal::U32(0)))
+                                && cancels_other(accept)
+                            {
+                                return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                    condition,
+                                    accept: reject,
+                                    reject: other,
+                                }));
+                            }
+                            if matches!(exprs[accept], Expression::Literal(Literal::U32(0)))
+                                && cancels_other(reject)
+                            {
+                                return Some(IntIdentity::ReplaceExpr(Expression::Select {
+                                    condition,
+                                    accept: other,
+                                    reject: accept,
+                                }));
+                            }
+                        }
+                    }
+                }
+
                 // Redundant mask on `select(c0, c1, cond) & mask` (e.g. `select(0u, 1u, cond) & 1u`).
                 if left_matches_ty && select_const_and_is_noop(left, right, exprs) {
                     return Some(IntIdentity::Redirect(left));
@@ -1705,6 +1921,27 @@ pub(super) fn simplify_integer_binary_identity(
         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
             if is_u32_zero(ctx, exprs, right) && left_matches_ty {
                 return Some(IntIdentity::Redirect(left));
+            }
+            // Known-zero-bits zeroing shift: `(u32_x >> b) -> 0u` or `(u32_x << b) -> 0u`
+            // when all possibly-nonzero bits are shifted out (pure `x`, `0 < b < 32`), skipping
+            // same-direction nested shifts `(x << a) << b` / `(x >> a) >> b` so overflowing shift
+            // pairs stay untouched for explicit shift-overflow negative tests (`s79`).
+            if *res_ty == TypeInner::Scalar(Scalar::U32)
+                && !matches!(exprs[left], Expression::Binary { op: inner_op, .. } if inner_op == op)
+                && let Expression::Literal(Literal::U32(b)) = exprs[right]
+                && b > 0
+                && b < 32
+                && pure[left.index()]
+            {
+                let poss = !kz(left);
+                let shifted_zero = if op == BinaryOperator::ShiftRight {
+                    (poss >> b) == 0
+                } else {
+                    poss.wrapping_shl(b) == 0
+                };
+                if shifted_zero {
+                    return make_int_zero_identity(ctx, res_ty, used_as_divisor);
+                }
             }
             if is_scalar_int
                 && let Expression::Literal(Literal::U32(b)) = exprs[right]

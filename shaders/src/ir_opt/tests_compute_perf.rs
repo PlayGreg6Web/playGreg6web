@@ -683,3 +683,359 @@ fn end_to_end_rdna2_compute_loop_optimizes_cleanly_with_valid_scopes() {
     let reparsed = parse_wgsl(&res.wgsl);
     validate_module_expression_scopes(&reparsed).expect("re-parsed WGSL scopes must validate");
 }
+
+#[test]
+fn known_bits_and_andn2_select_shrink_exec_mask_and_preserve_signed_and_float_edge_cases() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> in_u: array<u32>;
+@group(0) @binding(1) var<storage, read> in_f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_u: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out_i: array<i32>;
+@group(0) @binding(4) var<storage, read_write> out_f: array<f32>;
+
+fn touch_ptr(p: ptr<function, u32>, v: u32) {
+    *p = v;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let x = in_u[idx];
+    let y = in_u[idx + 1u];
+    let fx = in_f[idx];
+
+    // 1. Boolean-valued `u32` local (`exec_mask`): upper 31 bits provably zero across all stores.
+    var exec_mask: u32 = 1u;
+    let c0 = (x < 10u);
+    let c1 = (y > 20u);
+    exec_mask = exec_mask & select(0u, 1u, c0);
+    // Redundant `& 1u` on 0/1 local and redundant inner mask `(x & 1u) & exec_mask`.
+    out_u[0] = exec_mask & 1u;
+    out_u[1] = (x & 1u) & exec_mask;
+    // Bit-exact `andn2` with select mask: `exec_mask & ~(select(0u, exec_mask, c1))` -> `select(exec_mask, 0u, c1)`.
+    let em_snap = exec_mask;
+    out_u[2] = em_snap & ~(select(0u, em_snap, c1));
+
+    // 2. Disjoint known-zero bits & impossible equality & zeroing non-nested shift (on pure inputs).
+    let px = gid.x;
+    let py = gid.y;
+    out_u[3] = (px & 0xffu) & (py << 8u);
+    out_u[4] = select(11u, 22u, (px & 0xfu) == 0x100u);
+    out_u[5] = (px & 0xffu) >> 8u;
+
+    // 3. `exec_mask != 0u` implies `exec_mask == 1u` inside branch.
+    if (exec_mask != 0u) {
+        out_u[6] = exec_mask + 9u;
+    }
+
+    // 4. NEGATIVE GUARDS:
+    // (a) Escaped `u32` local must NOT be assumed 0/1.
+    var esc: u32 = 1u;
+    touch_ptr(&esc, x);
+    out_u[7] = esc & 1u;
+
+    // (b) Signed `i32` arithmetic right shift and `INT_MIN` must NEVER be broken.
+    let si = bitcast<i32>(x);
+    out_i[0] = (si & 0xffi) >> 8u;
+    out_i[1] = abs(bitcast<i32>(0x80000000u));
+
+    // (c) IEEE-754 float identities (`fx * 0.0`, `fx + 0.0`, `-0.0` / `NaN` bit patterns) untouched.
+    out_f[0] = fx * 0.0;
+    out_f[1] = fx + 0.0;
+    out_f[2] = bitcast<f32>(x | 0x80000000u);
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let stats = optimize_module(&mut module);
+    let wgsl = validate_scopes_and_roundtrip_wgsl(&module);
+
+    assert!(
+        stats.identities_simplified >= 5,
+        "expected known-bits simplifications, got {stats:?}\nWGSL:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[3] = 0u;"),
+        "disjoint `(x & 0xffu) & (y << 8u)` should fold to 0u:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[4] = 11u;"),
+        "impossible `(x & 0xfu) == 0x100u` should fold to false -> 11u:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[5] = 0u;"),
+        "zeroing `(x & 0xffu) >> 8u` should fold to 0u:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[6] = 10u;"),
+        "`exec_mask != 0u` should propagate `exec_mask == 1u` -> `1u + 9u = 10u`:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("~("),
+        "`em_snap & ~(select(0u, em_snap, c1))` should simplify to select without bitwise not:\n{wgsl}"
+    );
+    // Negative guards preserved:
+    assert!(
+        wgsl.contains("255i"),
+        "signed `i32` masked right shift must stay untouched:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_f[0] = (fx * 0f);") && wgsl.contains("out_f[1] = (fx + 0f);"),
+        "float `fx * 0.0` and `fx + 0.0` must stay untouched (NaN/-0.0 safety):\n{wgsl}"
+    );
+}
+
+#[test]
+fn hoist_array_lengths_pure_const_helpers_and_diamond_if_to_select() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> sbuf0: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out_u: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out_f: array<f32>;
+
+fn pg6_u32_bits_to_float(bits: u32) -> f32 {
+    return bitcast<f32>(bits);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let sel = sbuf0[min(idx, max(arrayLength(&sbuf0), 1u) - 1u)];
+    var pc: u32 = 0u;
+    var side_pc: u32 = 0u;
+    var acc_f: f32 = 0.0;
+    var acc_nan: f32 = 0.0;
+
+    switch (sel) {
+        case 0u: {
+            let v0 = sbuf0[min(idx + 1u, max(arrayLength(&sbuf0), 1u) - 1u)];
+            // Pure diamond `If/Else -> Select` on same non-escaped local.
+            let c = (v0 == 0u);
+            if (c) {
+                pc = 10u;
+            } else {
+                pc = 20u;
+            }
+            // Repeated `-0.0` and distinct NaN payload helper calls.
+            acc_f = pg6_u32_bits_to_float(0x80000000u);
+            acc_nan = pg6_u32_bits_to_float(0x7fc00001u);
+        }
+        case 1u: {
+            let v1 = sbuf0[min(idx + 2u, max(arrayLength(&sbuf0), 1u) - 1u)];
+            // Identical-literal diamond must collapse directly to a plain store (no `select`).
+            if (v1 > 5u) {
+                pc = 33u;
+            } else {
+                pc = 33u;
+            }
+            // Repeated `-0.0` and NaN payload helper calls.
+            acc_f = pg6_u32_bits_to_float(0x80000000u);
+            acc_nan = pg6_u32_bits_to_float(0x7fc00001u);
+        }
+        default: {
+            let v2 = sbuf0[min(idx + 3u, max(arrayLength(&sbuf0), 1u) - 1u)];
+            // NEGATIVE GUARD: side-effecting store in one arm MUST NOT be converted to `select`!
+            if (v2 == 7u) {
+                out_u[3] = 99u;
+                side_pc = 40u;
+            } else {
+                side_pc = 50u;
+            }
+            acc_f = pg6_u32_bits_to_float(0x80000000u);
+            acc_nan = pg6_u32_bits_to_float(0x7fc00001u);
+        }
+    }
+
+    out_u[0] = pc;
+    out_u[1] = side_pc;
+    out_f[0] = acc_f;
+    out_f[1] = acc_nan;
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let _stats = optimize_module(&mut module);
+    let wgsl = validate_scopes_and_roundtrip_wgsl(&module);
+
+    assert_eq!(
+        wgsl.matches("arrayLength(").count(),
+        1,
+        "4 repeated `arrayLength(&sbuf0)` calls should hoist to exactly 1:\n{wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("pg6_u32_bits_to_float(2147483648u)").count(),
+        1,
+        "3 repeated `-0.0` helper calls should deduplicate to exactly 1:\n{wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("pg6_u32_bits_to_float(2143289345u)").count(),
+        1,
+        "3 repeated distinct NaN-payload helper calls should deduplicate to exactly 1 without collapsing into `-0.0`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("pc = select(20u, 10u, "),
+        "pure diamond `if (c) {{ pc = 10u; }} else {{ pc = 20u; }}` should convert to select:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("pc = 33u;"),
+        "identical-literal diamond should fold directly to `pc = 33u;`:\n{wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("if ").count(),
+        1,
+        "only the side-effecting `if (v2 == 7u)` should remain:\n{wgsl}"
+    );
+}
+
+#[test]
+fn retype_f32_locals_to_u32_eliminates_bitcasts_and_preserves_nan_negzero_and_escaped() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> in_u: array<u32>;
+@group(0) @binding(1) var<storage, read> in_f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_u: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out_f: array<f32>;
+
+fn write_f_ptr(p: ptr<function, f32>, v: f32) {
+    *p = v;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let a = in_u[idx];
+    let b = in_u[idx + 1u];
+
+    // 1. Integer-heavy `f32` VGPR: storing/loading through `bitcast<f32>`/`bitcast<u32>`.
+    //    Retyping `v_int` to `u32` preserves exact NaN/subnormal/-0.0 bit patterns while eliminating bitcasts!
+    var v_int: f32 = 0.0;
+    if ((a & 1u) != 0u) {
+        v_int = bitcast<f32>(a ^ 0x7fc12345u);
+    } else {
+        v_int = bitcast<f32>(b | 0x80000000u);
+    }
+    let u0 = bitcast<u32>(v_int);
+    let u1 = bitcast<u32>(v_int) + 1u;
+    out_u[0] = u0 ^ u1;
+    // Mixed float consumer still sees bit-exact `f32` value via `bitcast<f32>(v_int)`.
+    out_f[0] = v_int;
+
+    // 2. Float-dominant `f32` VGPR: must remain `f32` (not profitable to retype).
+    var v_flt: f32 = 1.0;
+    if ((a & 2u) != 0u) {
+        v_flt = in_f[idx] + 2.0;
+    } else {
+        v_flt = in_f[idx + 1u] * 3.0;
+    }
+    out_f[1] = v_flt + v_flt;
+
+    // 3. Escaped `f32` local (`&v_esc` passed by pointer): must NEVER be retyped!
+    var v_esc: f32 = 0.0;
+    write_f_ptr(&v_esc, bitcast<f32>(a));
+    out_u[1] = bitcast<u32>(v_esc);
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let _stats = optimize_module(&mut module);
+    let wgsl = validate_scopes_and_roundtrip_wgsl(&module);
+
+    assert!(
+        wgsl.contains("var v_int: u32"),
+        "integer-heavy `v_int` should be retyped from `f32` to `u32`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var v_flt: f32"),
+        "float-dominant `v_flt` must remain `f32`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var v_esc: f32"),
+        "escaped `v_esc` must NEVER be retyped:\n{wgsl}"
+    );
+}
+
+#[test]
+fn local_forward_self_update_switch_case_and_stale_load_soundness() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> in_u: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out_u: array<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let x = in_u[idx];
+    let y = in_u[idx + 1u];
+
+    // 1. Self-updating local `lv = lv + 5u; out[0] = lv;` forwards cleanly.
+    var acc: u32 = x;
+    acc = acc + 5u;
+    out_u[0] = acc;
+
+    // 2. Non-fallthrough `switch` case literal propagation when local is NOT overwritten before `switch`.
+    var pc: u32 = x;
+    if (y == 6u) {
+        pc = 6u;
+    }
+    switch (pc) {
+        case 6u: {
+            out_u[1] = pc + 100u;
+        }
+        default: {
+            out_u[1] = pc;
+        }
+    }
+
+    // 3. CRITICAL SOUNDNESS GUARD: stale loads overwritten before `if`/`switch` MUST NOT mis-propagate!
+    var stale_v: u32 = x;
+    let old_v = stale_v;
+    stale_v = 99u;
+    if (old_v == 0u) {
+        out_u[2] = stale_v;
+    }
+
+    var stale_em: u32 = select(0u, 1u, y != 0u);
+    let old_em = stale_em;
+    stale_em = 0u;
+    if (old_em != 0u) {
+        out_u[3] = stale_em;
+    }
+
+    var stale_pc: u32 = x;
+    let old_pc = stale_pc;
+    stale_pc = 77u;
+    switch (old_pc) {
+        case 2u: {
+            out_u[4] = stale_pc;
+        }
+        default: {}
+    }
+
+    // 4. Barrier ordering preserved cleanly.
+    workgroupBarrier();
+    out_u[5] = y;
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let _stats = optimize_module(&mut module);
+    let wgsl = validate_scopes_and_roundtrip_wgsl(&module);
+
+    assert!(
+        wgsl.contains("out_u[1] = 106u;"),
+        "live `switch (pc)` case 6u should forward `pc = 6u` -> `106u`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[2] = 99u;"),
+        "stale load `old_v == 0u` MUST NOT overwrite `stale_v = 99u`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[3] = 0u;"),
+        "stale load `old_em != 0u` MUST NOT overwrite `stale_em = 0u` with `1u`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("out_u[4] = 77u;"),
+        "stale load `switch (old_pc)` case 2u MUST NOT overwrite `stale_pc = 77u`:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("workgroupBarrier();"),
+        "workgroupBarrier must be preserved:\n{wgsl}"
+    );
+}
