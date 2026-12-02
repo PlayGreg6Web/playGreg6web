@@ -100,7 +100,9 @@
   const PTHREAD_CMD_LOAD_NUMERIC = 1;
   const PTHREAD_CMD_RUN_NUMERIC = 2;
   const PTHREAD_CMD_LOADED_NUMERIC = 3;
-  const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 16;
+  // Each in-flight CMD_LOAD instantiates the guest parts in a new isolate; all isolates share V8's 4 GiB
+  // pointer-compression cage. 4 and 16 filled it on warm relaunches (renderer OOM, #2419), 2 does not.
+  const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2;
   const DEFAULT_HTTPFS_MAILBOX_LANES = 8;
   const DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS = 4;
   const DEFAULT_RUNTIME_SCRIPT_RELATIVE = './dist/runtime.js';
