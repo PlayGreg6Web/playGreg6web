@@ -1,0 +1,516 @@
+#include "os/guest_heap.h"
+#include "os/guest_window.h"
+#include "os/vmem.h"
+#include "os/win32_kernel.h"
+#include "os/xbox_scarlett.h"
+#include "os/xmem_windows.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace gw = playgta6::os::guest_window;
+namespace xw = playgta6::os::xmem_windows;
+using playgta6::os::PageProtect;
+using playgta6::os::VirtualMemoryArena;
+using playgta6::os::scarlett::kXMemPageSize64K;
+using playgta6::os::scarlett::xmem_reset_for_testing;
+using playgta6::os::scarlett::xmem_virtual_free;
+
+namespace playgta6::os::scarlett {
+void xmem_set_defer_pool_view_commit_for_testing(bool enabled);
+void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes);
+uint64_t xmem_compact_slab_bytes_for_testing();
+size_t xmem_compact_slab_count_for_testing();
+uint64_t xmem_compact_slabs_released_for_testing();
+size_t xmem_retired_frame_count_for_testing();
+size_t xmem_retired_store_count_for_testing();
+uint64_t xmem_retired_stores_reclaimed_for_testing();
+bool xmem_verify_compact_slab_invariants_for_testing();
+}  // namespace playgta6::os::scarlett
+
+using playgta6::os::scarlett::xmem_compact_slab_bytes_for_testing;
+using playgta6::os::scarlett::xmem_compact_slab_count_for_testing;
+using playgta6::os::scarlett::xmem_compact_slabs_released_for_testing;
+using playgta6::os::scarlett::xmem_retired_frame_count_for_testing;
+using playgta6::os::scarlett::xmem_retired_store_count_for_testing;
+using playgta6::os::scarlett::xmem_retired_stores_reclaimed_for_testing;
+using playgta6::os::scarlett::xmem_set_compact_slab_reclaim_threshold_for_testing;
+using playgta6::os::scarlett::xmem_set_defer_pool_view_commit_for_testing;
+using playgta6::os::scarlett::xmem_verify_compact_slab_invariants_for_testing;
+
+namespace {
+
+int g_failures = 0;
+uint64_t g_violation = 0;
+
+void check_impl(bool ok, const char* expr, int line) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [test_compact_slab_reclaim.cpp:%d]: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+
+void record_violation(uint64_t va) { g_violation = va; }
+
+constexpr uint64_t k64K = kXMemPageSize64K;
+constexpr uint64_t MiB = uint64_t{1} << 20;
+constexpr uint64_t GiB = uint64_t{1} << 30;
+constexpr uint64_t W = gw::kWindowBase;
+constexpr uint32_t kWindowType = 0x20402000u;  // MEM_RESERVE | MEM_64K_PAGES | MEM_PHYSICAL bit
+constexpr uint32_t kCpuProtect = playgta6::os::win32::PAGE_READWRITE | 0x2000u;
+
+VirtualMemoryArena& arena() { return *playgta6::os::win32::get_vmem_arena(); }
+
+uint64_t host_va_of_slot(uint64_t slot_va) {
+    void* h = gw::slot_host(slot_va);
+    if (h == nullptr) {
+        return 0;
+    }
+    return reinterpret_cast<uint64_t>(h) - arena().guest_base();
+}
+
+struct DeferredPoolFixture {
+    void* cpu = nullptr;
+    void* pool = nullptr;
+    std::vector<uint64_t> pfn;
+
+    bool init(size_t pool_pages, uint64_t pool_view_bytes = 2 * GiB) {
+        xmem_reset_for_testing();
+        gw::reset_for_testing();
+        gw::set_enabled(true);
+        xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+        gw::set_contiguous_runs_required(true, &record_violation);
+        g_violation = 0;
+        xmem_set_defer_pool_view_commit_for_testing(true);
+
+        cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+        pool = pg6_xbox_XMemVirtualAlloc(nullptr, pool_view_bytes, kWindowType, 0x23u, kCpuProtect);
+        if (cpu == nullptr || pool == nullptr) {
+            return false;
+        }
+        size_t count = pool_pages;
+        pfn.assign(pool_pages, 0);
+        if (pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn.data()) != 1 ||
+            count != pool_pages) {
+            return false;
+        }
+        return pg6_xbox_XMemMapPhysicalPages(pool, pool_pages, pfn.data()) == pool;
+    }
+
+    ~DeferredPoolFixture() {
+        gw::set_contiguous_runs_required(false);
+        if (pool != nullptr) {
+            xmem_virtual_free(pool);
+        }
+        if (cpu != nullptr) {
+            xmem_virtual_free(cpu);
+        }
+        if (!pfn.empty()) {
+            pg6_xbox_XMemFreePhysicalPages(pfn.size(), pfn.data());
+        }
+        xmem_reset_for_testing();
+        gw::reset_for_testing();
+    }
+};
+
+// Maps `len` pages starting at `run_base` using PFNs starting at `pfn_base` in an order that
+// forces placement into a CompactSlab (map slot 1, then slot 0 to trigger relocation, then 2..len-1).
+void map_run_and_stamp(const std::vector<uint64_t>& pfn,
+                       size_t pfn_base,
+                       uint64_t run_base,
+                       size_t len,
+                       uint32_t tag_prefix) {
+    CHECK(len >= 2);
+    const uint64_t s0 = run_base;
+    const uint64_t s1 = run_base + k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s1, 1, &pfn[pfn_base + 1]) == 1);
+    const uint32_t t1 = tag_prefix | 1u;
+    CHECK(gw::copy_to_guest(s1, &t1, sizeof(t1)));
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s0, 1, &pfn[pfn_base]) == 1);
+    const uint32_t t0 = tag_prefix | 0u;
+    CHECK(gw::copy_to_guest(s0, &t0, sizeof(t0)));
+    for (size_t i = 2; i < len; ++i) {
+        const uint64_t si = run_base + i * k64K;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &pfn[pfn_base + i]) == 1);
+        const uint32_t ti = tag_prefix | static_cast<uint32_t>(i);
+        CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
+    }
+}
+
+void verify_run_stamps(uint64_t run_base, size_t len, uint32_t tag_prefix) {
+    const uint8_t* h0 = static_cast<const uint8_t*>(gw::slot_host(run_base));
+    CHECK(h0 != nullptr);
+    for (size_t i = 0; i < len; ++i) {
+        const uint64_t si = run_base + i * k64K;
+        CHECK(static_cast<const uint8_t*>(gw::slot_host(si)) == h0 + i * k64K);
+        uint32_t got = 0;
+        CHECK(gw::copy_from_guest(&got, si, sizeof(got)));
+        CHECK(got == (tag_prefix | static_cast<uint32_t>(i)));
+    }
+}
+
+void unmap_run(uint64_t run_base, size_t len) {
+    std::vector<uint64_t> vas(len, 0);
+    std::vector<uint64_t> zeros(len, 0);
+    for (size_t i = 0; i < len; ++i) {
+        vas[i] = run_base + i * k64K;
+    }
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(vas.data(), len, zeros.data()) == 1);
+}
+
+// 1. Tight padding (right_pad = clamp(n/2, 8, 64), mid_left_pad = clamp(n, 8, 32)) and
+//    8 MiB minimum / +4 MiB max extra slab sizing.
+void test_8mib_slab_sizing_and_tight_padding() {
+    DeferredPoolFixture fx;
+    CHECK(fx.init(512));
+
+    // First small 4-page run allocates an exact 8 MiB minimum CompactSlab (down from 32 MiB).
+    map_run_and_stamp(fx.pfn, 0, W + 16 * k64K, 4, 0x10000000u);
+    CHECK(xmem_compact_slab_count_for_testing() == 1);
+    CHECK(xmem_compact_slab_bytes_for_testing() == 8 * MiB);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // Pack 5 more 8-page runs (40 pages = 2.5 MiB). With tight right_pad/mid_left_pad (8..16 pages),
+    // multiple runs coexist inside the single 8 MiB slab instead of triggering 32+ MiB slab growth.
+    for (size_t r = 0; r < 5; ++r) {
+        const uint64_t base = W + (64 + r * 32) * k64K;
+        map_run_and_stamp(fx.pfn, 16 + r * 8, base, 8, static_cast<uint32_t>((r + 2) << 24));
+    }
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(xmem_compact_slab_bytes_for_testing() <= 16 * MiB);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // A 160-page (10 MiB) run grows a slab with at most +4 MiB extra headroom (<= 14 MiB),
+    // instead of the old +32 MiB headroom.
+    const uint64_t bytes_before_big = xmem_compact_slab_bytes_for_testing();
+    map_run_and_stamp(fx.pfn, 128, W + 512 * k64K, 160, 0x77000000u);
+    const uint64_t bytes_after_big = xmem_compact_slab_bytes_for_testing();
+    // Peak increase for the 10 MiB run is bounded (at most ~14 MiB for the final slab plus any
+    // transiently alive intermediate slab while the 10 MiB run grows through 8 MiB).
+    CHECK(bytes_after_big - bytes_before_big <= 24 * MiB);
+    verify_run_stamps(W + 512 * k64K, 160, 0x77000000u);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+}
+
+// 2. Releasing completely empty CompactSlabs (0 mapped frames AND 0 retired frames) back to
+//    xmem_arena(), evacuating sparse unmapped homed pages without data loss, and reusing lower VAs.
+void test_empty_slab_release_and_lower_va_reuse() {
+    DeferredPoolFixture fx;
+    CHECK(fx.init(1024));
+
+    // Create 4 separate 96-page (6 MiB) runs -> forces >= 3 distinct 8 MiB slabs (24-32 MiB).
+    // Stamp only the first 16 pages of runs 1..3 (1 MiB non-zero, 5 MiB zero) so unmapping leaves
+    // sparse unmapped data (<= 50% of slab) that evacuates cleanly while releasing the slabs.
+    constexpr size_t kRuns = 4;
+    constexpr size_t kRunPages = 96;
+    constexpr size_t kStampedTail = 16;
+    uint64_t max_initial_va = 0;
+    for (size_t r = 0; r < kRuns; ++r) {
+        const uint64_t slot_base = W + (128 + r * 256) * k64K;
+        const uint32_t prefix = static_cast<uint32_t>((0x20u + r) << 24);
+        if (r == 0) {
+            map_run_and_stamp(fx.pfn, r * kRunPages, slot_base, kRunPages, prefix);
+        } else {
+            const uint64_t s0 = slot_base;
+            const uint64_t s1 = slot_base + k64K;
+            CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s1, 1, &fx.pfn[r * kRunPages + 1]) == 1);
+            const uint32_t t1 = prefix | 1u;
+            CHECK(gw::copy_to_guest(s1, &t1, sizeof(t1)));
+            CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s0, 1, &fx.pfn[r * kRunPages]) == 1);
+            const uint32_t t0 = prefix | 0u;
+            CHECK(gw::copy_to_guest(s0, &t0, sizeof(t0)));
+            for (size_t i = 2; i < kRunPages; ++i) {
+                const uint64_t si = slot_base + i * k64K;
+                CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &fx.pfn[r * kRunPages + i]) == 1);
+                if (i < kStampedTail) {
+                    const uint32_t ti = prefix | static_cast<uint32_t>(i);
+                    CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
+                }
+            }
+        }
+        const uint64_t end_va = host_va_of_slot(slot_base + (kRunPages - 1) * k64K) + k64K;
+        max_initial_va = std::max(max_initial_va, end_va);
+    }
+    const size_t initial_slabs = xmem_compact_slab_count_for_testing();
+    const uint64_t initial_bytes = xmem_compact_slab_bytes_for_testing();
+    CHECK(initial_slabs >= 3);
+    CHECK(initial_bytes >= 24 * MiB);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // Unmap runs 1, 2, 3 (leaving run 0 live in its slab). Every emptied slab must be released
+    // cleanly back to xmem_arena(), shrinking compact_slabs back down to 1 active slab.
+    for (size_t r = 1; r < kRuns; ++r) {
+        const uint64_t slot_base = W + (128 + r * 256) * k64K;
+        unmap_run(slot_base, kRunPages);
+    }
+    CHECK(xmem_compact_slabs_released_for_testing() >= initial_slabs - 1);
+    CHECK(xmem_compact_slab_count_for_testing() == 1);
+    CHECK(xmem_compact_slab_bytes_for_testing() < initial_bytes);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // Run 0 is still completely intact.
+    verify_run_stamps(W + 128 * k64K, kRunPages, 0x20000000u);
+
+    // Remap a stamped page from each unmapped run and verify its evacuated non-zero bytes survived!
+    for (size_t r = 1; r < kRuns; ++r) {
+        const uint64_t probe_slot = W + (4096 + r * 16) * k64K;
+        const size_t sample_idx = 7;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&probe_slot, 1,
+                                                   &fx.pfn[r * kRunPages + sample_idx]) == 1);
+        uint32_t got = 0;
+        CHECK(gw::copy_from_guest(&got, probe_slot, sizeof(got)));
+        CHECK(got == (static_cast<uint32_t>((0x20u + r) << 24) | static_cast<uint32_t>(sample_idx)));
+        const uint64_t zero = 0;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&probe_slot, 1, &zero) == 1);
+    }
+
+    // Allocate 3 fresh 96-page runs reusing the released lower VA space (no monotonic climb
+    // past `max_initial_va`!).
+    uint64_t max_reused_va = 0;
+    for (size_t r = 0; r < 3; ++r) {
+        const uint64_t slot_base = W + (2048 + r * 256) * k64K;
+        map_run_and_stamp(fx.pfn, 512 + r * kRunPages, slot_base, kRunPages,
+                          static_cast<uint32_t>((0x50u + r) << 24));
+        const uint64_t end_va = host_va_of_slot(slot_base + (kRunPages - 1) * k64K) + k64K;
+        max_reused_va = std::max(max_reused_va, end_va);
+    }
+    CHECK(max_reused_va <= max_initial_va + 8 * MiB);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+}
+
+// 3. Above the reclaim-before-grow threshold (1.5 GiB default; lowered to 16 MiB here), Pass-1
+//    reclaims non-pinned retired frames BEFORE allocating a new CompactSlab while respecting
+//    active WritePins from other threads.
+void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
+    DeferredPoolFixture fx;
+    CHECK(fx.init(1024));
+
+    // Set threshold to 16 MiB (2 x 8 MiB slabs).
+    xmem_set_compact_slab_reclaim_threshold_for_testing(16 * MiB);
+
+    // Fill 2 slabs (16 MiB total) by mapping two 80-page (5 MiB) runs -> reaches 16 MiB threshold.
+    const uint64_t run_a = W + 64 * k64K;
+    const uint64_t run_b = W + 512 * k64K;
+    map_run_and_stamp(fx.pfn, 0, run_a, 80, 0x31000000u);
+    map_run_and_stamp(fx.pfn, 128, run_b, 80, 0x32000000u);
+    const uint64_t bytes_at_two_slabs = xmem_compact_slab_bytes_for_testing();
+    CHECK(bytes_at_two_slabs >= 16 * MiB);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // Extend run_a by 24 pages so run_a relocates and leaves freshly retired frames whose
+    // `source_slot` lies inside run_a (still mapped, within < 20 ms & < 32 epochs).
+    for (size_t i = 80; i < 104; ++i) {
+        const uint64_t si = run_a + i * k64K;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &fx.pfn[i]) == 1);
+        const uint32_t ti = 0x31000000u | static_cast<uint32_t>(i);
+        CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
+    }
+    const size_t retired_after_run_a = xmem_retired_frame_count_for_testing();
+    CHECK(retired_after_run_a > 0);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // Hold a WritePin on run_a from another thread while churning runs above the threshold:
+    // Pass-1 must preserve run_a's pinned retired frames while reclaiming non-pinned retired
+    // frames in place rather than endlessly growing slabs, with zero data corruption or deadlock.
+    std::atomic<bool> pin_ready{false};
+    std::atomic<bool> stop_pin{false};
+    std::atomic<uint64_t> pin_errors{0};
+    std::thread pinner([&] {
+        gw::WritePin pin(run_a, 104 * k64K);
+        pin_ready.store(true, std::memory_order_release);
+        while (!stop_pin.load(std::memory_order_acquire)) {
+            uint32_t v = 0;
+            if (!gw::copy_from_guest(&v, run_a, sizeof(v)) || v != 0x31000000u) {
+                pin_errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::this_thread::yield();
+        }
+        pin.release();
+    });
+    while (!pin_ready.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    // Churn several medium runs in quick succession (< 20 ms, < 32 epochs): without Pass-1
+    // reclaim-before-grow, retired frames would block reuse and balloon slabs far past 32 MiB.
+    for (size_t iter = 0; iter < 12; ++iter) {
+        const uint64_t churn_base = W + (1024 + (iter % 2) * 128) * k64K;
+        const size_t pfn_off = 256 + (iter % 4) * 64;
+        map_run_and_stamp(fx.pfn, pfn_off, churn_base, 48,
+                          static_cast<uint32_t>((0x40u + iter) << 24));
+        verify_run_stamps(churn_base, 48, static_cast<uint32_t>((0x40u + iter) << 24));
+        unmap_run(churn_base, 48);
+    }
+
+    stop_pin.store(true, std::memory_order_release);
+    pinner.join();
+
+    CHECK(pin_errors.load() == 0);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    // CompactSlabs stayed tightly bounded near the active working set (never ballooned).
+    CHECK(xmem_compact_slab_bytes_for_testing() <= 32 * MiB);
+    verify_run_stamps(run_a, 104, 0x31000000u);
+    verify_run_stamps(run_b, 80, 0x32000000u);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+}
+
+// 4. Tighter 20 ms / 32-epoch retired-frame grace window reclaims mapped retired frames promptly.
+void test_retired_frame_tight_grace_window() {
+    DeferredPoolFixture fx;
+    CHECK(fx.init(512));
+
+    // Create a run and force a relocation so its old slab frames enter retired_frames while its
+    // window slots remain mapped.
+    const uint64_t run_base = W + 64 * k64K;
+    map_run_and_stamp(fx.pfn, 0, run_base, 24, 0x61000000u);
+    // Map a second run right next to it in slab space to block rightward growth, then extend
+    // run_base to force relocation and produce retired frames.
+    const uint64_t blocker = W + 256 * k64K;
+    map_run_and_stamp(fx.pfn, 100, blocker, 100, 0x62000000u);
+    for (size_t i = 24; i < 64; ++i) {
+        const uint64_t si = run_base + i * k64K;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &fx.pfn[i]) == 1);
+        const uint32_t ti = 0x61000000u | static_cast<uint32_t>(i);
+        CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
+    }
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+
+    // Wait 30 ms (> 20 ms kRetiredFrameMappedGraceUs), then trigger a small unmap/relocation:
+    // every previously retired frame must age out and be reclaimed (previously took 250 ms!).
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    unmap_run(blocker, 100);
+    // Trigger a small run placement to sweep retired frames if any remained.
+    const uint64_t probe = W + 1024 * k64K;
+    map_run_and_stamp(fx.pfn, 300, probe, 4, 0x63000000u);
+    unmap_run(probe, 4);
+
+    CHECK(xmem_retired_frame_count_for_testing() == 0);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    verify_run_stamps(run_base, 64, 0x61000000u);
+}
+
+// 5. Sustained streaming stress: 40 cycles of interleaved map / grow / relocate / unmap (>200 MiB
+//    cumulative streaming traffic) with a concurrent reader thread — verifies bounded CompactSlab
+//    footprint, bounded highest arena VA, empty slab release, zero corruption, and full invariants.
+void test_stress_streaming_cycles_bounded_va_and_data_integrity() {
+    DeferredPoolFixture fx;
+    CHECK(fx.init(2048));
+
+    // Keep a stable live run read continuously by a background thread throughout all churn cycles.
+    const uint64_t stable_base = W + 16 * k64K;
+    map_run_and_stamp(fx.pfn, 0, stable_base, 16, 0xA5000000u);
+
+    std::atomic<bool> stop_reader{false};
+    std::atomic<uint64_t> reader_errors{0};
+    std::atomic<uint64_t> reader_checks{0};
+    std::thread reader([&] {
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            for (size_t i = 0; i < 16; ++i) {
+                uint32_t v = 0;
+                if (!gw::copy_from_guest(&v, stable_base + i * k64K, sizeof(v)) ||
+                    v != (0xA5000000u | static_cast<uint32_t>(i))) {
+                    reader_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            reader_checks.fetch_add(1, std::memory_order_release);
+        }
+    });
+    while (reader_checks.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t peak_slab_bytes = 0;
+    uint64_t warmup_max_va = 0;
+    uint64_t late_max_va = 0;
+
+    constexpr size_t kCycles = 40;
+    constexpr size_t kSlotsPerCycle = 3;
+    constexpr size_t kRunLen = 32;  // 2 MiB per run -> 6 MiB per cycle -> 240 MiB cumulative!
+    // Cycle across a fixed 12-run (24 MiB) physical-page working set, mirroring the title's
+    // fixed streaming pool reusing pages across 40 streaming rounds (240 MiB cumulative).
+    for (size_t c = 0; c < kCycles; ++c) {
+        for (size_t r = 0; r < kSlotsPerCycle; ++r) {
+            const uint64_t base = W + (256 + r * 128) * k64K;
+            const size_t pfn_off = 64 + ((c * kSlotsPerCycle + r) % 12) * kRunLen;
+            const uint32_t tag = static_cast<uint32_t>(((c * 4 + r + 1) & 0xFFu) << 24);
+            map_run_and_stamp(fx.pfn, pfn_off, base, kRunLen, tag);
+            verify_run_stamps(base, kRunLen, tag);
+            const uint64_t end_va = host_va_of_slot(base + (kRunLen - 1) * k64K) + k64K;
+            if (c < 6) {
+                warmup_max_va = std::max(warmup_max_va, end_va);
+            } else {
+                late_max_va = std::max(late_max_va, end_va);
+            }
+        }
+        peak_slab_bytes = std::max(peak_slab_bytes, xmem_compact_slab_bytes_for_testing());
+        CHECK(xmem_verify_compact_slab_invariants_for_testing());
+        for (size_t r = 0; r < kSlotsPerCycle; ++r) {
+            const uint64_t base = W + (256 + r * 128) * k64K;
+            unmap_run(base, kRunLen);
+        }
+        CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    }
+
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    CHECK(reader_errors.load() == 0);
+    CHECK(reader_checks.load() > 0);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(elapsed_ms < 10000);
+    // Peak compact slab footprint must stay bounded to a tiny fraction of the 240 MiB streamed.
+    CHECK(peak_slab_bytes <= 32 * MiB);
+    // Late cycles (cycles 6..39, >200 MiB streamed) must reuse lower VAs with zero monotonic climb.
+    CHECK(late_max_va <= warmup_max_va + 8 * MiB);
+    // Retired GuestHeap stores drained cleanly without pinning segments.
+    CHECK(xmem_retired_stores_reclaimed_for_testing() > 0);
+    CHECK(xmem_retired_store_count_for_testing() <= 32);
+    // Growing a temporary 224-page (14 MiB) run across slabs and unmapping/reusing its pages
+    // must also release emptied slabs cleanly back to xmem_arena().
+    const uint64_t released_before_big = xmem_compact_slabs_released_for_testing();
+    const uint64_t big_base = W + 2048 * k64K;
+    map_run_and_stamp(fx.pfn, 600, big_base, 224, 0xEE000000u);
+    verify_run_stamps(big_base, 224, 0xEE000000u);
+    unmap_run(big_base, 224);
+    CHECK(pg6_xbox_XMemFreePhysicalPages(224, &fx.pfn[600]) == 1);
+    fx.pfn.erase(fx.pfn.begin() + 600, fx.pfn.begin() + 600 + 224);
+    CHECK(xmem_compact_slabs_released_for_testing() > released_before_big);
+    verify_run_stamps(stable_base, 16, 0xA5000000u);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+}
+
+}  // namespace
+
+int main() {
+    std::printf("test_compact_slab_reclaim\n");
+    test_8mib_slab_sizing_and_tight_padding();
+    test_empty_slab_release_and_lower_va_reuse();
+    test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety();
+    test_retired_frame_tight_grace_window();
+    test_stress_streaming_cycles_bounded_va_and_data_integrity();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "test_compact_slab_reclaim: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_compact_slab_reclaim: all tests passed\n");
+    return 0;
+}

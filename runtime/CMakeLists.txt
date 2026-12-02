@@ -731,6 +731,10 @@ else()
     target_link_libraries(test_guest_window PRIVATE playgta6_core)
     add_test(NAME playgta6_guest_window_tests COMMAND test_guest_window)
 
+    add_executable(test_compact_slab_reclaim tests/test_compact_slab_reclaim.cpp)
+    target_link_libraries(test_compact_slab_reclaim PRIVATE playgta6_core)
+    add_test(NAME playgta6_compact_slab_reclaim_tests COMMAND test_compact_slab_reclaim)
+
     add_executable(test_vmem_window_stress ../tests/test_vmem_window_stress.cpp)
     target_link_libraries(test_vmem_window_stress PRIVATE playgta6_core)
     add_test(NAME playgta6_vmem_window_stress_tests COMMAND test_vmem_window_stress)

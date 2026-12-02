@@ -309,15 +309,23 @@ struct XMemState {
     };
     // Bottom-up committed frame slabs backing contiguous translated-window runs when the 3.88 GiB
     // streaming pool view itself stays deferred in phantom VA space (outside the Wasm64 arena).
+    // Kept sorted by `base` (non-overlapping VA ranges) for O(log S) lookup and lowest-VA packing.
     struct CompactSlab {
         uint64_t base = 0;
         uint64_t size = 0;
+        uint32_t mapped_frames = 0;   // frames owned by a PhysicalPage with !window_slots.empty()
+        uint32_t homed_frames = 0;    // frames owned by any PhysicalPage (mapped or unmapped)
+        uint32_t retired_frames = 0;  // frames currently present in st.retired_frames
     };
     std::vector<CompactSlab> compact_slabs;
+    uint64_t compact_slabs_total_bytes = 0;
+    uint64_t compact_slabs_released = 0;
     std::unordered_set<uint64_t> retired_frames;
     std::deque<RetiredFrame> retired_frame_queue;
     std::deque<RetiredStore> retired_stores;
     uint64_t retire_epoch = 0;
+    uint64_t last_retired_frame_sweep_epoch = 0;
+    uint64_t last_retired_frame_sweep_us = 0;
     uint64_t retired_stores_reclaimed = 0;
     uint64_t retired_stores_since_segment_reclaim = 0;
 
@@ -389,13 +397,182 @@ bool should_defer_pool_view_commit(uint64_t aligned_size) {
            g_defer_pool_view_commit_force_small.load(std::memory_order_relaxed);
 }
 
+constexpr uint64_t kDefaultCompactSlabReclaimThresholdBytes = uint64_t{1536} << 20;  // 1.5 GiB
+std::atomic<uint64_t> g_compact_slab_reclaim_threshold_bytes{
+    kDefaultCompactSlabReclaimThresholdBytes};
+
+XMemState::CompactSlab* find_compact_slab_mut_locked(XMemState& st, uint64_t va) {
+    if (st.compact_slabs.empty()) {
+        return nullptr;
+    }
+    auto it = std::upper_bound(
+        st.compact_slabs.begin(), st.compact_slabs.end(), va,
+        [](uint64_t addr, const XMemState::CompactSlab& s) { return addr < s.base; });
+    if (it == st.compact_slabs.begin()) {
+        return nullptr;
+    }
+    --it;
+    return va - it->base < it->size ? &*it : nullptr;
+}
+
 const XMemState::CompactSlab* find_compact_slab_locked(const XMemState& st, uint64_t va) {
-    for (const auto& slab : st.compact_slabs) {
-        if (va >= slab.base && va - slab.base < slab.size) {
-            return &slab;
+    if (st.compact_slabs.empty()) {
+        return nullptr;
+    }
+    auto it = std::upper_bound(
+        st.compact_slabs.begin(), st.compact_slabs.end(), va,
+        [](uint64_t addr, const XMemState::CompactSlab& s) { return addr < s.base; });
+    if (it == st.compact_slabs.begin()) {
+        return nullptr;
+    }
+    --it;
+    return va - it->base < it->size ? &*it : nullptr;
+}
+
+void insert_compact_slab_locked(XMemState& st, uint64_t base, uint64_t size) {
+    auto it = std::lower_bound(
+        st.compact_slabs.begin(), st.compact_slabs.end(), base,
+        [](const XMemState::CompactSlab& s, uint64_t addr) { return s.base < addr; });
+    st.compact_slabs.insert(it, XMemState::CompactSlab{base, size, 0, 0, 0});
+    st.compact_slabs_total_bytes += size;
+}
+
+void compact_slab_note_home_added_locked(XMemState& st, uint64_t va, bool mapped) {
+    if (va == 0 || st.compact_slabs.empty()) {
+        return;
+    }
+    if (XMemState::CompactSlab* slab = find_compact_slab_mut_locked(st, va)) {
+        ++slab->homed_frames;
+        if (mapped) {
+            ++slab->mapped_frames;
         }
     }
-    return nullptr;
+}
+
+void compact_slab_note_home_removed_locked(XMemState& st, uint64_t va, bool mapped) {
+    if (va == 0 || st.compact_slabs.empty()) {
+        return;
+    }
+    if (XMemState::CompactSlab* slab = find_compact_slab_mut_locked(st, va)) {
+        if (slab->homed_frames > 0) {
+            --slab->homed_frames;
+        }
+        if (mapped && slab->mapped_frames > 0) {
+            --slab->mapped_frames;
+        }
+    }
+}
+
+void compact_slab_note_window_mapped_state_changed_locked(XMemState& st,
+                                                          uint64_t home_va,
+                                                          bool was_mapped,
+                                                          bool now_mapped) {
+    if (home_va == 0 || was_mapped == now_mapped || st.compact_slabs.empty()) {
+        return;
+    }
+    if (XMemState::CompactSlab* slab = find_compact_slab_mut_locked(st, home_va)) {
+        if (now_mapped) {
+            ++slab->mapped_frames;
+        } else if (slab->mapped_frames > 0) {
+            --slab->mapped_frames;
+        }
+    }
+}
+
+void compact_slab_note_retired_added_locked(XMemState& st, uint64_t va) {
+    if (va == 0 || st.compact_slabs.empty()) {
+        return;
+    }
+    if (XMemState::CompactSlab* slab = find_compact_slab_mut_locked(st, va)) {
+        ++slab->retired_frames;
+    }
+}
+
+void compact_slab_note_retired_removed_locked(XMemState& st, uint64_t va) {
+    if (va == 0 || st.compact_slabs.empty()) {
+        return;
+    }
+    if (XMemState::CompactSlab* slab = find_compact_slab_mut_locked(st, va)) {
+        if (slab->retired_frames > 0) {
+            --slab->retired_frames;
+        }
+    }
+}
+
+bool add_retired_frame_locked(XMemState& st,
+                              uint64_t va,
+                              uint64_t source_slot,
+                              uint64_t epoch,
+                              uint64_t now_us) {
+    if (!st.retired_frames.insert(va).second) {
+        return false;
+    }
+    st.retired_frame_queue.push_back({va, source_slot, epoch, now_us});
+    compact_slab_note_retired_added_locked(st, va);
+    return true;
+}
+
+bool erase_retired_frame_locked(XMemState& st, uint64_t va) {
+    if (st.retired_frames.erase(va) == 0) {
+        return false;
+    }
+    compact_slab_note_retired_removed_locked(st, va);
+    return true;
+}
+
+void set_page_home_locked(XMemState& st,
+                          PhysicalPage& page,
+                          uint64_t new_home,
+                          bool track_moved_home) {
+    const uint64_t old_home = page.home_va;
+    if (old_home == new_home) {
+        if (new_home != 0 && track_moved_home) {
+            st.moved_homes[new_home] = page.handle;
+        }
+        return;
+    }
+    const bool mapped = !page.window_slots.empty();
+    if (old_home != 0) {
+        const bool old_in_slab = find_compact_slab_locked(st, old_home) != nullptr;
+        compact_slab_note_home_removed_locked(st, old_home, mapped);
+        if (track_moved_home || old_in_slab) {
+            st.moved_homes.erase(old_home);
+        }
+    }
+    page.home_va = new_home;
+    if (new_home != 0) {
+        compact_slab_note_home_added_locked(st, new_home, mapped);
+        if (track_moved_home) {
+            st.moved_homes[new_home] = page.handle;
+        }
+    }
+}
+
+void page_push_window_slot_locked(XMemState& st, PhysicalPage& page, uint64_t slot) {
+    const bool was_mapped = !page.window_slots.empty();
+    page.window_slots.push_back(slot);
+    if (!was_mapped && page.home_va != 0) {
+        compact_slab_note_window_mapped_state_changed_locked(st, page.home_va, false, true);
+    }
+}
+
+void page_pop_window_slot_locked(XMemState& st, PhysicalPage& page) {
+    if (page.window_slots.empty()) {
+        return;
+    }
+    page.window_slots.pop_back();
+    if (page.window_slots.empty() && page.home_va != 0) {
+        compact_slab_note_window_mapped_state_changed_locked(st, page.home_va, true, false);
+    }
+}
+
+void page_erase_window_slot_locked(XMemState& st, PhysicalPage& page, uint64_t slot) {
+    const bool was_mapped = !page.window_slots.empty();
+    page.window_slots.erase(std::remove(page.window_slots.begin(), page.window_slots.end(), slot),
+                            page.window_slots.end());
+    if (was_mapped && page.window_slots.empty() && page.home_va != 0) {
+        compact_slab_note_window_mapped_state_changed_locked(st, page.home_va, true, false);
+    }
 }
 
 bool is_deferred_pool_page_locked(XMemState& st, const PhysicalPage& page) {
@@ -420,18 +597,19 @@ PhysicalPage* compact_slab_owner_locked(XMemState& st, uint64_t va) {
 }
 
 // Epoch-bounded retirement for displaced 64 KiB GuestHeap store blocks: keeps recently retired
-// stores alive across a generous grace window (matching reclaim_retired_frames_locked's reader
-// safety discipline) so concurrent readers holding cached window-table deltas never UAF, while
-// preventing permanent memory leaks under sustained streaming/relocation churn.
-constexpr size_t kRetiredStoreMaxKeep = 256;              // 16 MiB FIFO grace buffer
+// stores alive across the reader-safe grace window (matching reclaim_retired_frames_locked's
+// reader safety discipline) so concurrent readers holding cached window-table deltas never UAF,
+// then drains them cleanly so empty 2 MiB GuestHeap segments can be reclaimed without permanent
+// Swiss-cheese pinning.
+constexpr size_t kRetiredStoreMaxKeep = 32;               // 2 MiB FIFO grace buffer
 constexpr size_t kRetiredStoreHardCap = 1024;             // 64 MiB hard cap under burst storms
 constexpr uint64_t kRetiredStoreUnmappedEpochGrace = 8;   // epochs after source slot unmaps
-constexpr uint64_t kRetiredStoreUnmappedGraceUs = 50000;  // 50 ms after source slot unmaps
-constexpr uint64_t kRetiredStoreMappedEpochGrace = 256;   // epochs when source slot stays mapped
-constexpr uint64_t kRetiredStoreMappedGraceUs = 250000;   // 250 ms when source slot stays mapped
-constexpr uint64_t kRetiredStoreSegmentReclaimBatch = 32; // 2 MiB of freed stores -> trim GuestHeap
-constexpr uint64_t kRetiredFrameMappedEpochGrace = 256;   // epochs before reusing a mapped retired frame
-constexpr uint64_t kRetiredFrameMappedGraceUs = 250000;   // 250 ms before reusing a mapped retired frame
+constexpr uint64_t kRetiredStoreUnmappedGraceUs = 10000;  // 10 ms after source slot unmaps
+constexpr uint64_t kRetiredStoreMappedEpochGrace = 32;    // epochs when source slot stays mapped
+constexpr uint64_t kRetiredStoreMappedGraceUs = 20000;    // 20 ms when source slot stays mapped
+constexpr uint64_t kRetiredStoreSegmentReclaimBatch = 16; // 1 MiB of freed stores -> trim GuestHeap
+constexpr uint64_t kRetiredFrameMappedEpochGrace = 32;    // epochs before reusing a mapped retired frame
+constexpr uint64_t kRetiredFrameMappedGraceUs = 20000;    // 20 ms before reusing a mapped retired frame
 
 void retire_store_locked(XMemState& st, uint64_t store_va, uint64_t source_slot) {
     if (store_va == 0) {
@@ -462,11 +640,10 @@ void collect_reclaimable_retired_stores_locked(XMemState& st,
             (age_epochs >= kRetiredStoreUnmappedEpochGrace ||
              age_us >= kRetiredStoreUnmappedGraceUs ||
              remaining > kRetiredStoreMaxKeep);
-        const bool over_keep_ready =
-            remaining > kRetiredStoreMaxKeep &&
-            (age_us >= kRetiredStoreMappedGraceUs || age_epochs >= kRetiredStoreMappedEpochGrace);
+        const bool mapped_ready =
+            age_us >= kRetiredStoreMappedGraceUs || age_epochs >= kRetiredStoreMappedEpochGrace;
         const bool over_hard_cap = remaining > kRetiredStoreHardCap;
-        if (unmapped_ready || over_keep_ready || over_hard_cap) {
+        if (unmapped_ready || mapped_ready || over_hard_cap) {
             to_free.push_back(rs.store_va);
             ++st.retired_stores_reclaimed;
             ++st.retired_stores_since_segment_reclaim;
@@ -478,7 +655,7 @@ void collect_reclaimable_retired_stores_locked(XMemState& st,
     st.retired_stores = std::move(kept);
     if (!to_free.empty() && trigger_segment_reclaim != nullptr &&
         (st.retired_stores_since_segment_reclaim >= kRetiredStoreSegmentReclaimBatch ||
-         (st.retired_stores.empty() && st.retired_stores_since_segment_reclaim >= 16))) {
+         (st.retired_stores.empty() && st.retired_stores_since_segment_reclaim >= 8))) {
         st.retired_stores_since_segment_reclaim = 0;
         *trigger_segment_reclaim = true;
     }
@@ -606,7 +783,7 @@ uint8_t* shared_bytes_locked(XMemState& st, PhysicalPage& page) {
     }
     if (page.home_va != 0) {
         std::memcpy(view, host_of(page.home_va), static_cast<size_t>(ps));
-        page.home_va = 0;
+        set_page_home_locked(st, page, 0, /*track_moved_home=*/false);
         ++st.alias_conflicts;  // the old home keeps a copy
     } else if (page.store_va != 0) {
         std::memcpy(view, host_of(page.store_va), static_cast<size_t>(ps));
@@ -771,8 +948,7 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
     // memory for committed regions); the page's bytes stay where they are.
     if (const uint64_t w = mirror_window_va_locked(st, va);
         w != 0 && std::find(page.window_slots.begin(), page.window_slots.end(), w) != page.window_slots.end()) {
-        page.window_slots.erase(std::remove(page.window_slots.begin(), page.window_slots.end(), w),
-                                page.window_slots.end());
+        page_erase_window_slot_locked(st, page, w);
         VirtualRegion* mr = st.region_containing_locked(va, ps);
         if (mr != nullptr && mr->committed) {
             map_window_page(w, host_of(va), ps, false);
@@ -784,8 +960,7 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
     }
     if (VirtualRegion* tr = st.region_containing_locked(va, ps); tr != nullptr && tr->translated) {
         // R19: an alias of the page's bytes; nothing moves.
-        page.window_slots.erase(std::remove(page.window_slots.begin(), page.window_slots.end(), va),
-                                page.window_slots.end());
+        page_erase_window_slot_locked(st, page, va);
         unmap_window_page(va, ps);
         xmem_windows::note_cpu_window_mapping(-static_cast<int64_t>(ps));
         ++st.retire_epoch;
@@ -820,14 +995,14 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
                 std::memcpy(host_of(back), host_of(va), static_cast<size_t>(owner->page_size));
             }
             mark_mirror_locked(st, back, owner->page_size);
-            owner->home_va = back;
+            set_page_home_locked(st, *owner, back, /*track_moved_home=*/false);
         } else {
             save_page_contents(*owner, static_cast<const uint8_t*>(host_of(va)));
-            owner->home_va = 0;
+            set_page_home_locked(st, *owner, 0, /*track_moved_home=*/false);
         }
         retarget_window_slots_locked(*owner);
     }
-    st.retired_frames.erase(va);
+    erase_retired_frame_locked(st, va);
     VirtualRegion* region = st.region_containing_locked(va, ps);
     if (const uint64_t w = mirror_window_va_locked(st, va)) {
         if (region != nullptr && region->committed) {
@@ -952,14 +1127,24 @@ void swap_frames_locked(XMemState& st, PhysicalPage& page, PhysicalPage& other, 
     std::memcpy(host_of(from), st.swap_scratch.data(), bytes);
     mark_mirror_locked(st, want, ps);
     mark_mirror_locked(st, from, ps);
-    other.home_va = page.home_va;  // 0 when `page` lived in a store
-    if (page.home_va == 0) {
+    const uint64_t old_page_home = page.home_va;
+    const bool page_mapped = !page.window_slots.empty();
+    const bool other_mapped = !other.window_slots.empty();
+    if (old_page_home != 0) {
+        compact_slab_note_home_removed_locked(st, old_page_home, page_mapped);
+    }
+    compact_slab_note_home_removed_locked(st, want, other_mapped);
+
+    other.home_va = old_page_home;  // 0 when `page` lived in a store
+    if (old_page_home == 0) {
         other.store_va = page.store_va;  // the store block now holds `other`'s bytes
         page.store_va = 0;
     }
     page.home_va = want;
+    compact_slab_note_home_added_locked(st, want, page_mapped);
     st.moved_homes[want] = page.handle;
     if (other.home_va != 0) {
+        compact_slab_note_home_added_locked(st, other.home_va, other_mapped);
         st.moved_homes[other.home_va] = other.handle;
     }
     ++st.run_moves;
@@ -994,10 +1179,12 @@ bool is_frame_locked(XMemState& st, uint64_t va, const PhysicalPage& page) {
 // Single O(R) sweep reclaiming every retired frame whose original window slot is already unmapped
 // OR whose mapped grace window (epochs or wall time) has elapsed.
 void sweep_safe_retired_frames_locked(XMemState& st) {
+    const uint64_t now_us = steady_microseconds();
+    st.last_retired_frame_sweep_epoch = st.retire_epoch;
+    st.last_retired_frame_sweep_us = now_us;
     if (st.retired_frame_queue.empty()) {
         return;
     }
-    const uint64_t now_us = steady_microseconds();
     std::deque<XMemState::RetiredFrame> kept;
     while (!st.retired_frame_queue.empty()) {
         const auto rf = st.retired_frame_queue.front();
@@ -1012,12 +1199,138 @@ void sweep_safe_retired_frames_locked(XMemState& st) {
         const bool aged_out = age_epochs >= kRetiredFrameMappedEpochGrace ||
                               age_us >= kRetiredFrameMappedGraceUs;
         if (unmapped_source || aged_out) {
-            st.retired_frames.erase(rf.va);
+            erase_retired_frame_locked(st, rf.va);
         } else {
             kept.push_back(rf);
         }
     }
     st.retired_frame_queue = std::move(kept);
+}
+
+// Releases completely empty CompactSlabs (0 mapped frames AND 0 retired frames) back to
+// xmem_arena() so subsequent allocations reuse lower VAs instead of monotonically pushing Wasm64
+// linear memory toward 16 GiB. Retains at least 1 active slab (preferring the lowest-VA slab) to
+// avoid alloc/release thrashing on single-slab workloads. Any unmapped PhysicalPages still homed
+// in an emptied slab are atomically evacuated to GuestHeap stores (0 bytes for all-zero pages)
+// before release; if a store allocation fails, the slab is kept intact with zero data loss.
+// Caller must hold st.mutex and MUST NOT hold guest_window::RelocationScope.
+size_t release_empty_compact_slabs_locked(XMemState& st) {
+    if (st.compact_slabs.size() <= 1) {
+        return 0;
+    }
+    size_t released = 0;
+    for (size_t i = st.compact_slabs.size(); i > 0 && st.compact_slabs.size() > 1; --i) {
+        const size_t idx = i - 1;
+        const XMemState::CompactSlab slab = st.compact_slabs[idx];
+        if (slab.mapped_frames != 0 || slab.retired_frames != 0) {
+            continue;
+        }
+        bool abort_release = false;
+        if (slab.homed_frames != 0) {
+            std::vector<std::pair<PhysicalPage*, uint64_t>> zero_to_evacuate;
+            std::vector<std::pair<PhysicalPage*, uint64_t>> non_zero_to_evacuate;
+            for (uint64_t va = slab.base; va + kXMemPageSize64K <= slab.base + slab.size;
+                 va += kXMemPageSize64K) {
+                PhysicalPage* owner = compact_slab_owner_locked(st, va);
+                if (owner == nullptr) {
+                    continue;
+                }
+                if (!owner->window_slots.empty()) {
+                    abort_release = true;
+                    break;
+                }
+                const auto* bytes = static_cast<const uint8_t*>(host_of(va));
+                const size_t len = static_cast<size_t>(owner->page_size);
+                if (xmem_lazy::is_all_zero_or_unmaterialized(bytes, len)) {
+                    zero_to_evacuate.emplace_back(owner, va);
+                } else {
+                    non_zero_to_evacuate.emplace_back(owner, va);
+                }
+            }
+            if (abort_release) {
+                continue;
+            }
+            // Avoid spiking GuestHeap / Wasm64 linear memory by copying a mostly-full slab of live
+            // non-zero unmapped pool pages into GuestHeap segments; those frames stay reusable in
+            // place until their pages are remapped elsewhere or freed.
+            if (non_zero_to_evacuate.size() * kXMemPageSize64K > slab.size / 2) {
+                continue;
+            }
+            std::vector<uint64_t> new_stores;
+            new_stores.reserve(non_zero_to_evacuate.size());
+            GuestHeap& heap = default_guest_heap();
+            for (const auto& [owner, va] : non_zero_to_evacuate) {
+                const auto* bytes = static_cast<const uint8_t*>(host_of(va));
+                const size_t len = static_cast<size_t>(owner->page_size);
+                const uint64_t store = heap.alloc(len, kPageSize, HeapFamily::XMem);
+                if (store == 0) {
+                    abort_release = true;
+                    break;
+                }
+                std::memcpy(heap.to_host(store), bytes, len);
+                new_stores.push_back(store);
+            }
+            if (abort_release) {
+                for (const uint64_t store : new_stores) {
+                    if (store != 0) {
+                        heap.free(store);
+                    }
+                }
+                continue;
+            }
+            for (const auto& [owner, va] : zero_to_evacuate) {
+                if (owner->store_va != 0) {
+                    heap.free(owner->store_va);
+                    owner->store_va = 0;
+                }
+                owner->home_va = 0;
+                st.moved_homes.erase(va);
+            }
+            for (size_t k = 0; k < non_zero_to_evacuate.size(); ++k) {
+                PhysicalPage* owner = non_zero_to_evacuate[k].first;
+                const uint64_t va = non_zero_to_evacuate[k].second;
+                if (owner->store_va != 0) {
+                    heap.free(owner->store_va);
+                }
+                owner->store_va = new_stores[k];
+                owner->home_va = 0;
+                st.moved_homes.erase(va);
+            }
+        }
+        xmem_arena().release(slab.base);
+        st.virtual_committed_bytes -= std::min(st.virtual_committed_bytes, slab.size);
+        st.compact_slabs_total_bytes -= std::min(st.compact_slabs_total_bytes, slab.size);
+        st.compact_slabs.erase(st.compact_slabs.begin() + static_cast<std::ptrdiff_t>(idx));
+        ++st.compact_slabs_released;
+        ++released;
+    }
+    return released;
+}
+
+// O(S) check for any CompactSlab with 0 mapped frames; sweeps safe retired frames only when a
+// 0-mapped slab is blocked solely by retired frames, then releases all empty slabs.
+void maybe_release_empty_compact_slabs_locked(XMemState& st) {
+    if (st.compact_slabs.size() <= 1) {
+        return;
+    }
+    bool any_empty = false;
+    bool any_retired_only = false;
+    for (const auto& slab : st.compact_slabs) {
+        if (slab.mapped_frames == 0) {
+            if (slab.retired_frames == 0) {
+                any_empty = true;
+            } else {
+                any_retired_only = true;
+            }
+        }
+    }
+    if (any_retired_only && !st.retired_frame_queue.empty()) {
+        sweep_safe_retired_frames_locked(st);
+        any_empty = true;
+    }
+    if (any_empty) {
+        release_empty_compact_slabs_locked(st);
+    }
 }
 
 // O29: puts newly-mapped (not yet published) `page`'s bytes at `want` unless `want` is live,
@@ -1062,11 +1375,8 @@ bool place_at_locked(XMemState& st, PhysicalPage& page, uint64_t want) {
         if (page.home_va == 0 && page.store_va != 0) {
             default_guest_heap().free(page.store_va);
             page.store_va = 0;
-        } else if (page.home_va != 0) {
-            st.moved_homes.erase(page.home_va);
         }
-        page.home_va = want;
-        st.moved_homes[want] = page.handle;
+        set_page_home_locked(st, page, want, /*track_moved_home=*/true);
         ++st.run_moves;
         st.run_bytes_moved += ps;
         return true;
@@ -1078,11 +1388,10 @@ bool place_at_locked(XMemState& st, PhysicalPage& page, uint64_t want) {
         // Fresh untouched deferred-pool page replacing an unmapped occupant: evict occupant to
         // store (0 bytes if all-zero) and zero `want` directly instead of allocating a throwaway store.
         save_page_contents(*other, static_cast<const uint8_t*>(host_of(want)));
-        other->home_va = 0;
+        set_page_home_locked(st, *other, 0, /*track_moved_home=*/true);
         std::memset(host_of(want), 0, static_cast<size_t>(ps));
         mark_mirror_locked(st, want, ps);
-        page.home_va = want;
-        st.moved_homes[want] = page.handle;
+        set_page_home_locked(st, page, want, /*track_moved_home=*/true);
         ++st.run_moves;
         st.run_bytes_moved += ps;
         return true;
@@ -1111,16 +1420,24 @@ uint64_t find_relocation_span_locked(XMemState& st,
     uint64_t prev = 0;
 
     if (frames->pool_view_deferred) {
-        // For CompactSlabs, give generous rightward growth headroom (runs almost always grow up in
-        // VA) AND leave a buffer after any preceding live run (run_start > slab.base) so adjacent
-        // runs don't collide every 16 pages. Uses O(1) compact_slab_owner_locked (never walks the
-        // 63,632-entry st.page_slots std::map!).
-        const uint64_t right_pad = std::clamp<uint64_t>(n, 32, 512);
-        const uint64_t mid_left_pad = std::clamp<uint64_t>(n * 2, 64, 256);
+        // For CompactSlabs, keep growth padding tight (0.5-4 MiB rightward, 0.5-2 MiB between
+        // adjacent runs) so runs pack densely in 8 MiB slabs without ballooning Wasm64 linear
+        // memory. Slabs are sorted by base (lowest VA first) and skipped in O(1) whenever their
+        // non-mapped/non-retired frame count is smaller than `n`.
+        const uint64_t right_pad = std::clamp<uint64_t>(n / 2, 8, 64);
+        const uint64_t mid_left_pad = std::clamp<uint64_t>(n, 8, 32);
+        const uint64_t slab_base_left_pad = std::min<uint64_t>(kDesiredPad, mid_left_pad);
         for (const auto& slab : st.compact_slabs) {
+            const uint64_t slab_frames = slab.size / ps;
+            const uint64_t blocked_frames = static_cast<uint64_t>(slab.mapped_frames) +
+                                            static_cast<uint64_t>(slab.retired_frames);
+            if (slab_frames < n || slab_frames - std::min(slab_frames, blocked_frames) < n) {
+                continue;
+            }
             auto finish_slab_run = [&]() -> uint64_t {
                 if (run_len >= n) {
-                    const uint64_t left_pad = run_start == slab.base ? kDesiredPad : mid_left_pad;
+                    const uint64_t left_pad =
+                        run_start == slab.base ? slab_base_left_pad : mid_left_pad;
                     if (run_len >= n + left_pad + right_pad) {
                         return run_start + left_pad * ps;
                     }
@@ -1162,7 +1479,8 @@ uint64_t find_relocation_span_locked(XMemState& st,
         }
         if (best_len >= n) {
             const uint64_t slack = best_len - n;
-            const uint64_t cap = best_start == best_slab_base ? kDesiredPad : mid_left_pad;
+            const uint64_t cap =
+                best_start == best_slab_base ? slab_base_left_pad : mid_left_pad;
             const uint64_t lp = std::min<uint64_t>(slack / 4, cap);
             return best_start + lp * ps;
         }
@@ -1242,20 +1560,46 @@ void reclaim_retired_frames_locked(XMemState& st,
     if (find_relocation_span_locked(st, frames, n, ps, member_positions, member_set) != 0) {
         return;
     }
-    // Pass 1: emergency fallback when pool/budget is full — reclaim in chunks of max(n, 64).
-    const size_t chunk = std::max<size_t>(static_cast<size_t>(n), 64u);
-    while (!st.retired_frame_queue.empty()) {
+    // Pass 1: bounded fallback when pool/budget is full or CompactSlabs crossed the reclaim
+    // threshold — reclaims oldest non-pinned retired frames in at most kMaxPass1Probes batches
+    // (total O(R) queue pops + <= 4 span scans), preserving any frame whose source slot currently
+    // overlaps another thread's active WritePin.
+    constexpr size_t kMaxPass1Probes = 4;
+    const size_t total_queued = st.retired_frame_queue.size();
+    size_t chunk = std::max<size_t>(
+        std::max<size_t>(static_cast<size_t>(n), size_t{256}),
+        (total_queued + kMaxPass1Probes - 1) / kMaxPass1Probes);
+    std::deque<XMemState::RetiredFrame> kept_pinned;
+    for (size_t probe = 0; probe < kMaxPass1Probes && !st.retired_frame_queue.empty(); ++probe) {
         size_t erased = 0;
-        while (!st.retired_frame_queue.empty() && erased < chunk) {
+        const size_t target =
+            (probe + 1 == kMaxPass1Probes) ? st.retired_frame_queue.size() : chunk;
+        while (!st.retired_frame_queue.empty() && erased < target) {
             const auto rf = st.retired_frame_queue.front();
             st.retired_frame_queue.pop_front();
-            if (st.retired_frames.erase(rf.va) != 0) {
+            if (st.retired_frames.count(rf.va) == 0) {
+                continue;
+            }
+            if (rf.source_slot != 0 &&
+                guest_window::has_other_thread_write_pin(rf.source_slot, rf.source_slot + ps - 1)) {
+                kept_pinned.push_back(rf);
+                continue;
+            }
+            if (erase_retired_frame_locked(st, rf.va)) {
                 ++erased;
             }
         }
         if (erased != 0 &&
             find_relocation_span_locked(st, frames, n, ps, member_positions, member_set) != 0) {
-            return;
+            break;
+        }
+        if (chunk <= total_queued) {
+            chunk *= 2;
+        }
+    }
+    if (!kept_pinned.empty()) {
+        for (auto it = kept_pinned.rbegin(); it != kept_pinned.rend(); ++it) {
+            st.retired_frame_queue.push_front(*it);
         }
     }
 }
@@ -1332,11 +1676,20 @@ RelocateResult relocate_run_locked(XMemState& st,
         }
     }
 
-    // Keep stale retired frames from accumulating and fragmenting CompactSlabs (O(1) amortized
-    // because retire_epoch increments on every push, so >2x grace guarantees >=grace removals).
+    // Keep stale retired frames from accumulating and fragmenting CompactSlabs (O(1) amortized:
+    // rate-limited by half the grace epoch/wall-time window so we never rescan fresh frames).
     if (frames->pool_view_deferred &&
         st.retired_frame_queue.size() > kRetiredFrameMappedEpochGrace * 2) {
-        sweep_safe_retired_frames_locked(st);
+        const uint64_t now_us = steady_microseconds();
+        const bool epoch_due =
+            st.retire_epoch >=
+            st.last_retired_frame_sweep_epoch + (kRetiredFrameMappedEpochGrace / 2);
+        const bool time_due =
+            now_us >= st.last_retired_frame_sweep_us + (kRetiredFrameMappedGraceUs / 2);
+        if (epoch_due || time_due) {
+            sweep_safe_retired_frames_locked(st);
+            release_empty_compact_slabs_locked(st);
+        }
     }
 
     uint64_t start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
@@ -1346,20 +1699,31 @@ RelocateResult relocate_run_locked(XMemState& st,
         start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
     }
     if (start == 0 && frames->pool_view_deferred) {
-        // Grow bottom-up compact frame slabs on demand with capped headroom (minimum 32 MiB slab,
-        // extra headroom capped at +32 MiB rather than unbounded 2x growth on large runs, and total
-        // compact_slabs strictly bounded by frames->size).
-        constexpr uint64_t kMinCompactSlabBytes = uint64_t{32} << 20;      // 32 MiB (512 x 64 KiB)
-        constexpr uint64_t kMaxCompactSlabExtraBytes = uint64_t{32} << 20; // cap headroom at +32 MiB
+        // Above the reclaim-before-grow threshold (1.5 GiB default), run a bounded pin-safe Pass-1
+        // retired-frame sweep BEFORE allocating a brand-new CompactSlab from xmem_arena().
+        const uint64_t reclaim_threshold =
+            g_compact_slab_reclaim_threshold_bytes.load(std::memory_order_relaxed);
+        if (st.compact_slabs_total_bytes >= reclaim_threshold && !st.retired_frame_queue.empty()) {
+            reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+                                          /*safe_only=*/false);
+            start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+        }
+    }
+    if (start == 0 && frames->pool_view_deferred) {
+        // Before allocating a new slab from xmem_arena(), release any completely empty slabs so
+        // their lower VA ranges can coalesce and be reused instead of pushing linear memory higher.
+        release_empty_compact_slabs_locked(st);
+
+        // Grow bottom-up compact frame slabs on demand with tight headroom (minimum 8 MiB slab,
+        // extra headroom capped at +4 MiB, and total compact_slabs strictly bounded by frames->size).
+        constexpr uint64_t kMinCompactSlabBytes = uint64_t{8} << 20;       // 8 MiB (128 x 64 KiB)
+        constexpr uint64_t kMaxCompactSlabExtraBytes = uint64_t{4} << 20;  // cap headroom at +4 MiB
         const uint64_t run_bytes = n * ps;
         const uint64_t extra_bytes =
-            std::min<uint64_t>(run_bytes + (uint64_t{4} << 20), kMaxCompactSlabExtraBytes);
+            std::min<uint64_t>(run_bytes / 2 + (uint64_t{1} << 20), kMaxCompactSlabExtraBytes);
         const uint64_t want_bytes =
             align_up_u64(std::max(kMinCompactSlabBytes, run_bytes + extra_bytes), kXMemPageSize64K);
-        uint64_t total_compact = 0;
-        for (const auto& slab : st.compact_slabs) {
-            total_compact += slab.size;
-        }
+        const uint64_t total_compact = st.compact_slabs_total_bytes;
         const uint64_t budget_left = frames->size > total_compact ? frames->size - total_compact : 0;
         const uint64_t alloc_bytes =
             budget_left >= run_bytes ? std::min(want_bytes, align_down(budget_left, kXMemPageSize64K)) : 0;
@@ -1368,21 +1732,26 @@ RelocateResult relocate_run_locked(XMemState& st,
             uint64_t slab_va = xmem_arena().virtual_alloc(
                 0, slab_bytes, kMemReserve | kMemCommit, PageProtect::ReadWrite);
             if (slab_va == 0 && slab_bytes > run_bytes) {
-                // Arena headroom is tight: first try reclaiming remaining retired frames from
-                // existing slabs before falling back to an exact-fit run_bytes slab.
+                // Arena headroom is tight: first try reclaiming remaining retired frames and
+                // releasing any empty slabs before falling back to an exact-fit run_bytes slab.
                 reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
                                               /*safe_only=*/false);
                 start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
                 if (start == 0) {
+                    release_empty_compact_slabs_locked(st);
+                    const uint64_t post_budget_left =
+                        frames->size > st.compact_slabs_total_bytes
+                            ? frames->size - st.compact_slabs_total_bytes
+                            : 0;
                     slab_bytes = align_up_u64(run_bytes, kXMemPageSize64K);
-                    if (slab_bytes <= budget_left) {
+                    if (slab_bytes <= post_budget_left) {
                         slab_va = xmem_arena().virtual_alloc(
                             0, slab_bytes, kMemReserve | kMemCommit, PageProtect::ReadWrite);
                     }
                 }
             }
             if (slab_va != 0) {
-                st.compact_slabs.push_back({slab_va, slab_bytes});
+                insert_compact_slab_locked(st, slab_va, slab_bytes);
                 st.virtual_committed_bytes += slab_bytes;
                 st.update_peak_locked();
                 start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
@@ -1413,8 +1782,7 @@ RelocateResult relocate_run_locked(XMemState& st,
             if (other->store_va != 0) {
                 extra_bytes_moved += ps;
             }
-            other->home_va = 0;
-            st.moved_homes.erase(want);
+            set_page_home_locked(st, *other, 0, /*track_moved_home=*/true);
         }
     }
 
@@ -1453,28 +1821,28 @@ RelocateResult relocate_run_locked(XMemState& st,
     std::vector<guest_window::SlotMapping> alias_batch;
     std::vector<uint64_t> free_stores_after_scope;
     const uint64_t now_us = steady_microseconds();
+    uint64_t batch_retire_epoch = 0;
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t slot_va = first + i * ps;
         const uint64_t want = start + i * ps;
         PhysicalPage* m = members[static_cast<size_t>(i)];
         const bool was_live = slot_va != new_va || m->window_slots.size() > 1;
-        if (m->home_va == 0 && m->store_va != 0) {
+        const uint64_t prev_home = m->home_va;
+        if (prev_home == 0 && m->store_va != 0) {
             if (was_live) {
                 retire_store_locked(st, m->store_va, slot_va);
             } else {
                 free_stores_after_scope.push_back(m->store_va);
             }
             m->store_va = 0;
-        } else if (m->home_va != 0) {
-            const uint64_t prev_home = m->home_va;
-            st.moved_homes.erase(prev_home);
-            if (was_live && st.retired_frames.insert(prev_home).second) {
-                ++st.retire_epoch;
-                st.retired_frame_queue.push_back({prev_home, slot_va, st.retire_epoch, now_us});
-            }
         }
-        m->home_va = want;
-        st.moved_homes[want] = m->handle;
+        set_page_home_locked(st, *m, want, /*track_moved_home=*/true);
+        if (prev_home != 0 && was_live) {
+            if (batch_retire_epoch == 0) {
+                batch_retire_epoch = ++st.retire_epoch;
+            }
+            add_retired_frame_locked(st, prev_home, slot_va, batch_retire_epoch, now_us);
+        }
         void* const new_host = host_of(want);
         for (const uint64_t s : m->window_slots) {
             if (s >= guest_window::kRuntimeRangeBase) {
@@ -1490,6 +1858,9 @@ RelocateResult relocate_run_locked(XMemState& st,
 
     for (const uint64_t store_va : free_stores_after_scope) {
         default_guest_heap().free(store_va);
+    }
+    if (deferred_frames && st.compact_slabs.size() > 1) {
+        release_empty_compact_slabs_locked(st);
     }
 
     st.run_moves += n;
@@ -1649,10 +2020,10 @@ MapResult map_slot_locked(XMemState& st,
         // R19: the window slot aliases the page's bytes (its home or store) through the table.
         // Defer page_bytes_locked until after keep_window_run_locked so fresh deferred-pool pages
         // placed into a CompactSlab skip allocating and freeing a throwaway 64 KiB GuestHeap store.
-        page.window_slots.push_back(va);
+        page_push_window_slot_locked(st, page, va);
         const KeepResult keep = keep_window_run_locked(st, va, page, wait_pin_first, wait_pin_last);
         if (keep == KeepResult::NeedWaitPin) {
-            page.window_slots.pop_back();
+            page_pop_window_slot_locked(st, page);
             st.page_slots.erase(va);
             --page.mapped_slots;
             st.mapped_physical_bytes -= ps;
@@ -1661,7 +2032,7 @@ MapResult map_slot_locked(XMemState& st,
         if (keep != KeepResult::Relocated) {
             uint8_t* bytes = page_bytes_locked(page);
             if (bytes == nullptr) {
-                page.window_slots.pop_back();
+                page_pop_window_slot_locked(st, page);
                 st.page_slots.erase(va);
                 --page.mapped_slots;
                 st.mapped_physical_bytes -= ps;
@@ -1698,10 +2069,10 @@ MapResult map_slot_locked(XMemState& st,
     if ((page.home_va != 0 && page.home_va != va) || is_deferred_pool_page_locked(st, page) ||
         has_translated_window_slot(page)) {
         if (const uint64_t w = mirror_window_va_locked(st, va)) {
-            page.window_slots.push_back(w);
+            page_push_window_slot_locked(st, page, w);
             const KeepResult keep = keep_window_run_locked(st, w, page, wait_pin_first, wait_pin_last);
             if (keep == KeepResult::NeedWaitPin) {
-                page.window_slots.pop_back();
+                page_pop_window_slot_locked(st, page);
                 st.page_slots.erase(va);
                 --page.mapped_slots;
                 st.mapped_physical_bytes -= ps;
@@ -1710,7 +2081,7 @@ MapResult map_slot_locked(XMemState& st,
             if (keep != KeepResult::Relocated) {
                 uint8_t* bytes = page_bytes_locked(page);
                 if (bytes == nullptr) {
-                    page.window_slots.pop_back();
+                    page_pop_window_slot_locked(st, page);
                     st.page_slots.erase(va);
                     --page.mapped_slots;
                     st.mapped_physical_bytes -= ps;
@@ -1778,7 +2149,7 @@ MapResult map_slot_locked(XMemState& st,
         st.virtual_committed_bytes += ps;
         fresh_zero = newly == ps;
     }
-    st.retired_frames.erase(va);
+    erase_retired_frame_locked(st, va);
     auto* dst = static_cast<uint8_t*>(host_of(va));
     if (page.view != nullptr) {
         // O36: the page lives in its shared memory object: this arena slot gets a copy.
@@ -1812,7 +2183,7 @@ MapResult map_slot_locked(XMemState& st,
     if (page.pool_va == 0) {
         page.pool_va = va;
     }
-    page.home_va = va;
+    set_page_home_locked(st, page, va, /*track_moved_home=*/false);
     if (const uint64_t w = mirror_window_va_locked(st, va)) {
         // Publish primary mirrored slot(s) BEFORE retargeting alias slots so s.reverse[dst] is set.
         map_window_page(w, dst, ps, false);
@@ -2019,7 +2390,7 @@ FastResult map_slot_fast(XMemState& st, std::unique_lock<std::mutex>& lock, uint
             page.pool_va = va;
         }
     } else {
-        st.retired_frames.erase(va);
+        erase_retired_frame_locked(st, va);
         if (const uint64_t w = mirror_window_va_locked(st, va)) {
             map_window_page(w, host_of(va), ps, false);
         }
@@ -2108,7 +2479,7 @@ FastResult unmap_slot_fast(XMemState& st, std::unique_lock<std::mutex>& lock, ui
         xmem_windows::note_cpu_window_mapping(-static_cast<int64_t>(ps));
     }
     if (!shared) {
-        st.retired_frames.erase(va);
+        erase_retired_frame_locked(st, va);
         if (const uint64_t w = mirror_window_va_locked(st, va)) {
             if (!region->committed) {
                 // Unmap before decommitting outside the lock so concurrent readers never touch
@@ -2166,6 +2537,7 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
         }
     }
     bool ok = true;
+    bool unmapped_any = false;
     for (size_t i = 0; i < count; ++i) {
         const uint64_t va = unmirror(vas[i]);  // O37: a mirrored reservation's window VA
         const uint64_t handle = pfns == nullptr ? 0 : pfns[i];
@@ -2186,6 +2558,7 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
             return sit == st.page_slots.end() || st.busy_pages.count(sit->second) == 0;
         });
         if (handle == 0) {
+            unmapped_any = true;
             if (unmap_slot_fast(st, lock, va) == FastResult::NotTaken) {
                 wait_idle_locked(st, lock);
                 unmap_slot_locked(st, va);
@@ -2222,6 +2595,9 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
         } else if (fast == FastResult::Failed) {
             ok = false;
         }
+    }
+    if (unmapped_any && st.compact_slabs.size() > 1 && st.busy_slots.empty()) {
+        maybe_release_empty_compact_slabs_locked(st);
     }
     st.update_peak_locked();
     std::vector<uint64_t> stores_to_free;
@@ -3804,6 +4180,7 @@ void release_virtual_region_entry_locked(XMemState& st,
             st.virtual_committed_bytes -= std::min(st.virtual_committed_bytes, slab.size);
         }
         st.compact_slabs.clear();
+        st.compact_slabs_total_bytes = 0;
     }
     xmem_windows::forget_window(base_va);
     const auto mit = st.mirrors.find(base_va);
@@ -4212,6 +4589,8 @@ void xmem_reset_for_testing() {
         xmem_arena().release(slab.base);
     }
     st.compact_slabs.clear();
+    st.compact_slabs_total_bytes = 0;
+    st.compact_slabs_released = 0;
     st.retired_frames.clear();
     st.retired_frame_queue.clear();
     for (const auto& rs : st.retired_stores) {
@@ -4219,15 +4598,23 @@ void xmem_reset_for_testing() {
     }
     st.retired_stores.clear();
     st.retire_epoch = 0;
+    st.last_retired_frame_sweep_epoch = 0;
+    st.last_retired_frame_sweep_us = 0;
     st.retired_stores_reclaimed = 0;
     st.retired_stores_since_segment_reclaim = 0;
     g_defer_pool_view_commit.store(kDefaultDeferPoolViewCommit, std::memory_order_relaxed);
     g_defer_pool_view_commit_force_small.store(false, std::memory_order_relaxed);
+    g_compact_slab_reclaim_threshold_bytes.store(
+        kDefaultCompactSlabReclaimThresholdBytes, std::memory_order_relaxed);
 }
 
 void xmem_set_defer_pool_view_commit_for_testing(bool enabled) {
     g_defer_pool_view_commit.store(enabled, std::memory_order_relaxed);
     g_defer_pool_view_commit_force_small.store(enabled, std::memory_order_relaxed);
+}
+
+void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes) {
+    g_compact_slab_reclaim_threshold_bytes.store(bytes, std::memory_order_relaxed);
 }
 
 size_t xmem_retired_store_count_for_testing() {
@@ -4245,11 +4632,87 @@ uint64_t xmem_retired_stores_reclaimed_for_testing() {
 uint64_t xmem_compact_slab_bytes_for_testing() {
     auto& st = xmem_state();
     std::lock_guard<std::mutex> lock(st.mutex);
-    uint64_t total = 0;
-    for (const auto& slab : st.compact_slabs) {
-        total += slab.size;
+    return st.compact_slabs_total_bytes;
+}
+
+size_t xmem_compact_slab_count_for_testing() {
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.compact_slabs.size();
+}
+
+uint64_t xmem_compact_slabs_released_for_testing() {
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.compact_slabs_released;
+}
+
+size_t xmem_retired_frame_count_for_testing() {
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.retired_frames.size();
+}
+
+bool xmem_verify_compact_slab_invariants_for_testing() {
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    uint64_t sum_bytes = 0;
+    for (size_t i = 0; i < st.compact_slabs.size(); ++i) {
+        const auto& s = st.compact_slabs[i];
+        if (s.size == 0 || (s.base % kXMemPageSize64K) != 0 || (s.size % kXMemPageSize64K) != 0) {
+            return false;
+        }
+        if (i > 0 && st.compact_slabs[i - 1].base + st.compact_slabs[i - 1].size > s.base) {
+            return false;
+        }
+        sum_bytes += s.size;
     }
-    return total;
+    if (sum_bytes != st.compact_slabs_total_bytes) {
+        return false;
+    }
+    std::vector<uint32_t> expected_homed(st.compact_slabs.size(), 0);
+    std::vector<uint32_t> expected_mapped(st.compact_slabs.size(), 0);
+    std::vector<uint32_t> expected_retired(st.compact_slabs.size(), 0);
+    auto slab_index_of = [&](uint64_t va) -> std::ptrdiff_t {
+        const auto* s = find_compact_slab_locked(st, va);
+        if (s == nullptr) {
+            return -1;
+        }
+        return s - st.compact_slabs.data();
+    };
+    for (const auto& [handle, page] : st.physical_pages) {
+        if (page->home_va == 0) {
+            continue;
+        }
+        const std::ptrdiff_t idx = slab_index_of(page->home_va);
+        if (idx >= 0) {
+            ++expected_homed[static_cast<size_t>(idx)];
+            if (!page->window_slots.empty()) {
+                ++expected_mapped[static_cast<size_t>(idx)];
+            }
+            if (st.retired_frames.count(page->home_va) != 0) {
+                return false;
+            }
+            auto mh = st.moved_homes.find(page->home_va);
+            if (mh == st.moved_homes.end() || mh->second != handle) {
+                return false;
+            }
+        }
+    }
+    for (const uint64_t rva : st.retired_frames) {
+        const std::ptrdiff_t idx = slab_index_of(rva);
+        if (idx >= 0) {
+            ++expected_retired[static_cast<size_t>(idx)];
+        }
+    }
+    for (size_t i = 0; i < st.compact_slabs.size(); ++i) {
+        const auto& s = st.compact_slabs[i];
+        if (s.homed_frames != expected_homed[i] || s.mapped_frames != expected_mapped[i] ||
+            s.retired_frames != expected_retired[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void register_dstorage_virtual_file(std::string_view path, std::vector<uint8_t> data) {
@@ -4553,6 +5016,8 @@ int32_t pg6_xbox_XMemFreePhysicalPages(size_t num_pages, const uint64_t* page_ar
             st.mapped_physical_bytes -= it->second->mapped_slots * it->second->page_size;
             st.physical_pages_bytes -= it->second->page_size;
             if (it->second->home_va != 0) {
+                compact_slab_note_home_removed_locked(
+                    st, it->second->home_va, !it->second->window_slots.empty());
                 st.moved_homes.erase(it->second->home_va);
             }
             if (it->second->store_va != 0) {
@@ -4562,6 +5027,7 @@ int32_t pg6_xbox_XMemFreePhysicalPages(size_t num_pages, const uint64_t* page_ar
             st.physical_pages.erase(it);
         }
     }
+    maybe_release_empty_compact_slabs_locked(st);
     return 1;
 }
 
