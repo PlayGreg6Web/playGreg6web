@@ -8,9 +8,11 @@
 // (globalThis.PlayGta6PipelineWgslCompat) and Node.js CommonJS (module.exports).
 (function (root) {
   const DEFAULT_MAX_RETAINED_WGSL_SOURCE_BYTES = 8 * 1024 * 1024;
+  const DEFAULT_MAX_RETAINED_WGSL_SOURCE_ENTRIES = 1024;
   const MAX_PARSE_CACHE_ENTRIES = 64;
   const MAX_PARSE_CACHE_BYTES = 512 * 1024;
   const MAX_PARSE_CACHE_ITEM_CHARS = 16384;
+  const MAX_PARSE_CACHE_PER_SHADER_RESULTS = 16;
   const MAX_PIPELINE_ERROR_MESSAGE_LENGTH = 512;
   const MAX_PIPELINE_ERROR_KEY_LENGTH = 64;
   const FNV1A_64_INIT_HI = 0xcbf29ce4;
@@ -52,7 +54,7 @@
   const RE_TRIM_TYPE_END = /[;,]+$/;
   const RE_VEC_IO_TYPE = /^vec([234])\s*<\s*(f32|f16|i32|u32)\s*>$/;
   const RE_WGSL_ATTR = /@([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|)/g;
-  const RE_LOC_INDEX = /^(\d+)[ui]?$/i;
+  const RE_LOC_INDEX = /^(?:0[xX]([0-9a-fA-F]+)|(\d+))[ui]?$/;
   const RE_TRAILING_COMMA = /,\s*$/;
   const RE_WGSL_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const RE_STAGE_VERTEX = /@vertex\b/g;
@@ -60,6 +62,8 @@
   const RE_FN_AFTER_STAGE_STICKY =
     /((?:\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?))*\s*)(fn)(\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\(/y;
   const RE_ENABLE_F16 = /\benable\s+[^;]*\bf16\b/;
+  const RE_EARLY_DEPTH_TEST = /@early_depth_test\s*\([^)]*\)/;
+  const RE_EARLY_DEPTH_TEST_TRAILING = /@early_depth_test\s*\([^)]*\)\s*$/;
 
   const EMPTY_ATTRS = Object.freeze([]);
 
@@ -296,7 +300,16 @@
     if (bucket !== undefined) {
       smallInterstageParseLru.delete(wgslCode);
       smallInterstageParseLru.set(wgslCode, bucket);
-      bucket.results.set(stageName + '\0' + entryPointKey, parsed);
+      const subKey = stageName + '\0' + entryPointKey;
+      if (bucket.results.has(subKey)) {
+        bucket.results.delete(subKey);
+      } else if (bucket.results.size >= MAX_PARSE_CACHE_PER_SHADER_RESULTS) {
+        const oldestSub = bucket.results.keys().next().value;
+        if (oldestSub !== undefined) {
+          bucket.results.delete(oldestSub);
+        }
+      }
+      bucket.results.set(subKey, parsed);
       return;
     }
     while (
@@ -397,11 +410,25 @@
   // cannot keep released 100 KB+ shader sources pinned in memory (#2162).
   function detachShortString(str) {
     if (typeof str !== 'string' || str.length < 13) return str;
-    let out = '';
-    for (let i = 0; i < str.length; i += 1) {
-      out += String.fromCharCode(str.charCodeAt(i));
+    const len = str.length;
+    const CHUNK = 1024;
+    if (len <= CHUNK) {
+      const codes = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        codes[i] = str.charCodeAt(i);
+      }
+      return String.fromCharCode.apply(null, codes);
     }
-    return out;
+    const parts = [];
+    for (let off = 0; off < len; off += CHUNK) {
+      const end = off + CHUNK < len ? off + CHUNK : len;
+      const codes = new Array(end - off);
+      for (let i = off; i < end; i += 1) {
+        codes[i - off] = str.charCodeAt(i);
+      }
+      parts.push(String.fromCharCode.apply(null, codes));
+    }
+    return parts.join('');
   }
 
   function detachAttrsList(attrs) {
@@ -416,6 +443,7 @@
       out[i] = {
         ...a,
         name: detachShortString(a.name),
+        args: detachShortString(a.args),
         raw: detachShortString(a.raw),
       };
     }
@@ -616,7 +644,8 @@
     }
     while (
       globalShaderSourceLru.size > 0 &&
-      globalShaderSourceBytes + byteLength > DEFAULT_MAX_RETAINED_WGSL_SOURCE_BYTES
+      (globalShaderSourceLru.size >= DEFAULT_MAX_RETAINED_WGSL_SOURCE_ENTRIES ||
+        globalShaderSourceBytes + byteLength > DEFAULT_MAX_RETAINED_WGSL_SOURCE_BYTES)
     ) {
       const oldestMod = globalShaderSourceLru.keys().next().value;
       const oldest = globalShaderSourceLru.get(oldestMod);
@@ -1652,8 +1681,12 @@
         const cleanedArgs = args.indexOf(',') !== -1 ? args.replace(RE_TRAILING_COMMA, '').trim() : args;
         const locMatch = RE_LOC_INDEX.exec(cleanedArgs);
         if (locMatch) {
-          location = Number(locMatch[1]);
-          locationAttrSpan = { start: baseOffset + start, end: baseOffset + end };
+          const parsedLoc =
+            locMatch[1] !== undefined ? parseInt(locMatch[1], 16) : parseInt(locMatch[2], 10);
+          if (Number.isInteger(parsedLoc) && parsedLoc >= 0 && parsedLoc <= 0xffffffff) {
+            location = parsedLoc;
+            locationAttrSpan = { start: baseOffset + start, end: baseOffset + end };
+          }
         }
       } else if (name === 'interpolate' && args !== null) {
         interpolate = parseWgslInterpolate(args);
@@ -2387,8 +2420,10 @@
         if (
           Number.isInteger(psLoc) &&
           psLoc >= 0 &&
+          psLoc <= 0xffffffff &&
           Number.isInteger(vsLoc) &&
           vsLoc >= 0 &&
+          vsLoc <= 0xffffffff &&
           psLoc !== vsLoc
         ) {
           list.push({
@@ -2416,8 +2451,10 @@
         if (
           Number.isInteger(psLoc) &&
           psLoc >= 0 &&
+          psLoc <= 0xffffffff &&
           Number.isInteger(vsLoc) &&
           vsLoc >= 0 &&
+          vsLoc <= 0xffffffff &&
           psLoc !== vsLoc &&
           !seen.has(psLoc)
         ) {
@@ -2897,11 +2934,17 @@
     if (!edits || edits.length === 0) {
       return source;
     }
+    const len = source.length;
     edits.sort((a, b) => b.start - a.start || b.end - a.end);
     let out = source;
+    let lastStart = len;
     for (let i = 0; i < edits.length; i += 1) {
       const e = edits[i];
+      if (!e || e.start < 0 || e.end < e.start || e.end > len || e.end > lastStart) {
+        continue;
+      }
       out = out.slice(0, e.start) + e.text + out.slice(e.end);
+      lastStart = e.start;
     }
     return out;
   }
@@ -3372,7 +3415,10 @@
         if (introducesF16) {
           const strippedPatched = stripWgslCommentsPreservingLength(candidateVsCode);
           if (!RE_ENABLE_F16.test(strippedPatched)) {
-            candidateVsCode = `enable f16;\n${candidateVsCode}`;
+            candidateVsCode =
+              candidateVsCode.charCodeAt(0) === 0xfeff
+                ? `\uFEFFenable f16;\n${candidateVsCode.slice(1)}`
+                : `enable f16;\n${candidateVsCode}`;
           }
         }
         vsPatched = true;
@@ -3579,9 +3625,15 @@
     }
     const requestedEp =
       typeof entryPoint === 'string' && entryPoint.length > 0 ? entryPoint : null;
+    const epCacheKey = requestedEp || '';
+    const cached = getCachedSmallInterstageParse(wgslCode, 'fragment-out', epCacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
     const stripped = stripWgslCommentsPreservingLength(wgslCode);
     const ep = findStageEntryPoint(stripped, 'fragment', requestedEp);
     if (!ep) {
+      setCachedSmallInterstageParse(wgslCode, 'fragment-out', epCacheKey, null);
       return null;
     }
 
@@ -3615,7 +3667,7 @@
     const builtins = [];
 
     if (!ep.returnTypeText) {
-      return {
+      const voidRes = {
         stage: 'fragment',
         entryPoint: ep.entryPoint,
         ep,
@@ -3627,6 +3679,8 @@
         locations,
         builtins,
       };
+      setCachedSmallInterstageParse(wgslCode, 'fragment-out', epCacheKey, voidRes);
+      return voidRes;
     }
 
     const retAttrs = parseIoAttributes(ep.returnTypeText, ep.returnTypeStart);
@@ -3652,7 +3706,7 @@
       if (directEntry.builtin !== null) {
         builtins.push(directEntry);
       }
-      return {
+      const directRes = {
         stage: 'fragment',
         entryPoint: ep.entryPoint,
         ep,
@@ -3664,6 +3718,8 @@
         locations,
         builtins,
       };
+      setCachedSmallInterstageParse(wgslCode, 'fragment-out', epCacheKey, directRes);
+      return directRes;
     }
 
     const structName = retAttrs.remainder;
@@ -3677,7 +3733,7 @@
       }
     }
 
-    return {
+    const structRes = {
       stage: 'fragment',
       entryPoint: ep.entryPoint,
       ep,
@@ -3689,6 +3745,8 @@
       locations,
       builtins,
     };
+    setCachedSmallInterstageParse(wgslCode, 'fragment-out', epCacheKey, structRes);
+    return structRes;
   }
 
   /**
@@ -3810,9 +3868,11 @@
   }
 
   function extractEarlyDepthTestAttr(fsWgsl, ep) {
+    // Strip comments preserving length so commented-out `@early_depth_test(...)` is never injected.
+    const stripped = stripWgslCommentsPreservingLength(fsWgsl);
     // Check both immediately after `@fragment` (before `fn`) and immediately before `@fragment`.
-    const between = fsWgsl.slice(ep.stageAttrEnd, ep.fnStart);
-    const afterMatch = /@early_depth_test\s*\([^)]*\)/.exec(between);
+    const between = stripped.slice(ep.stageAttrEnd, ep.fnStart);
+    const afterMatch = RE_EARLY_DEPTH_TEST.exec(between);
     if (afterMatch) {
       return {
         raw: afterMatch[0],
@@ -3821,10 +3881,10 @@
       };
     }
     const lookbackStart = Math.max(0, ep.stageAttrStart - 96);
-    const before = fsWgsl.slice(lookbackStart, ep.stageAttrStart);
-    const beforeMatch = /@early_depth_test\s*\([^)]*\)\s*$/.exec(before);
+    const before = stripped.slice(lookbackStart, ep.stageAttrStart);
+    const beforeMatch = RE_EARLY_DEPTH_TEST_TRAILING.exec(before);
     if (beforeMatch) {
-      const attrText = /@early_depth_test\s*\([^)]*\)/.exec(beforeMatch[0])[0];
+      const attrText = RE_EARLY_DEPTH_TEST.exec(beforeMatch[0])[0];
       return {
         raw: attrText,
         start: lookbackStart + beforeMatch.index,
@@ -4093,6 +4153,7 @@
   const exportedApi = {
     PIPELINE_FAILURE_REASON,
     DEFAULT_MAX_RETAINED_WGSL_SOURCE_BYTES,
+    DEFAULT_MAX_RETAINED_WGSL_SOURCE_ENTRIES,
     MAX_PIPELINE_ERROR_MESSAGE_LENGTH,
     MAX_PIPELINE_ERROR_KEY_LENGTH,
     createEmptyQuarantineReasonCounts,

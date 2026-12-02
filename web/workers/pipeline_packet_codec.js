@@ -81,12 +81,13 @@
 
   const MAX_INTERSTAGE_FS_MODULES = 256;
   const MAX_INTERSTAGE_COMPAT_MODULES = 256;
+  const MAX_INTERSTAGE_COMPAT_CODE_BYTES = 4 * 1024 * 1024;
   const CREATE_RENDER_PIPELINE2_MIN_BYTES = KEY_OFFSET + KEY_SIZE;
   const CREATE_COMPUTE_PIPELINE2_MIN_BYTES = 12;
   const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
   const EMPTY_ENTRY_POINTS = Object.freeze([]);
   const VALID_WGSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-  const WGSL_GROUP0_RE = /@group\s*\(\s*0[ui]?\s*,?\s*\)/;
+  const WGSL_GROUP0_RE = /@group\s*\(\s*(?:0|0[xX]0+)[ui]?\s*,?\s*\)/;
   const RE_STAGE_ENTRY_VERTEX =
     /@vertex\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
   const RE_STAGE_ENTRY_FRAGMENT =
@@ -95,12 +96,12 @@
     /@compute\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
   const RE_FRAG_FN_START =
     /@fragment\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
-  const RE_DIRECT_LOC = /@location\s*\(\s*(\d+)[ui]?\s*,?\s*\)/g;
+  const RE_DIRECT_LOC = /@location\s*\(\s*(?:0[xX]([0-9a-fA-F]+)|(\d+))[ui]?\s*,?\s*\)/g;
   const RE_STRIP_WGSL_ATTRS = /@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?/g;
   const RE_BUILTIN_ATTR = /@builtin\s*\(/;
   const RE_STRUCT_DECL = /\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/;
   const RE_FRAG_DEPTH_BUILTIN = /@builtin\s*\(\s*frag_depth\s*\)/;
-  const RE_NONZERO_RETURN_LOC = /->[^{]*@location\s*\(\s*[1-7][ui]?\s*,?\s*\)/;
+  const RE_NONZERO_RETURN_LOC = /->[^{]*@location\s*\(\s*(?:0[xX]0*[1-7]|[1-7])[ui]?\s*,?\s*\)/;
 
   const MAX_PARSED_WGSL_CACHE_ENTRIES = 512;
   // Cap raw-string cache keys to 32 KiB so un-collapsed 1-2 MiB 3D compute shaders never pin
@@ -110,6 +111,21 @@
   const _parsedWgslAllGroupsCache = new Map();
   const _parsedWgslStageEntriesCache = new Map();
   const _parsedWgslMinSizesCache = new Map();
+  const _parsedWgslFragOutLocsCache = new Map();
+
+  // Reusable scratch structs for zero-alloc hot-path binary packet header decoding.
+  const _scratchRenderHeader = { id: 0, vsId: 0, fsId: 0, layoutId: 0, keyOffset: 0 };
+  const _scratchComputeHeader = { id: 0, csId: 0, layoutId: 0 };
+
+  function _getBoundedCache(map, key) {
+    if (!map.has(key)) return undefined;
+    const value = map.get(key);
+    if (map.size > 1) {
+      map.delete(key);
+      map.set(key, value);
+    }
+    return value;
+  }
 
   function _setBoundedCache(map, key, value) {
     if (map.has(key)) {
@@ -121,6 +137,40 @@
       }
     }
     map.set(key, value);
+  }
+
+  function resetParsedWgslCaches() {
+    _parsedWgslGroup0Cache.clear();
+    _parsedWgslAllGroupsCache.clear();
+    _parsedWgslStageEntriesCache.clear();
+    _parsedWgslMinSizesCache.clear();
+    _parsedWgslFragOutLocsCache.clear();
+  }
+
+  function isValidDataViewRange(view, offset, minBytes) {
+    if (!view || typeof view.getUint32 !== 'function') {
+      return false;
+    }
+    if (view.buffer && view.buffer.detached === true) {
+      return false;
+    }
+    let byteLength;
+    try {
+      byteLength = view.byteLength;
+    } catch (_) {
+      return false;
+    }
+    if (
+      typeof byteLength !== 'number' ||
+      !Number.isSafeInteger(byteLength) ||
+      byteLength < minBytes ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset > byteLength - minBytes
+    ) {
+      return false;
+    }
+    return true;
   }
 
   function isWgslWsCharCode(c) {
@@ -184,13 +234,7 @@
   // ---- Pure binary packet header decoders ----
 
   function decodeCreateRenderPipeline2Header(view, offset = 0, out = null) {
-    if (
-      !view ||
-      typeof view.getUint32 !== 'function' ||
-      !Number.isInteger(offset) ||
-      offset < 0 ||
-      offset + CREATE_RENDER_PIPELINE2_MIN_BYTES > view.byteLength
-    ) {
+    if (!isValidDataViewRange(view, offset, CREATE_RENDER_PIPELINE2_MIN_BYTES)) {
       return null;
     }
     const id = view.getUint32(offset, true);
@@ -210,13 +254,7 @@
   }
 
   function decodeCreateComputePipeline2Header(view, offset = 0, out = null) {
-    if (
-      !view ||
-      typeof view.getUint32 !== 'function' ||
-      !Number.isInteger(offset) ||
-      offset < 0 ||
-      offset + CREATE_COMPUTE_PIPELINE2_MIN_BYTES > view.byteLength
-    ) {
+    if (!isValidDataViewRange(view, offset, CREATE_COMPUTE_PIPELINE2_MIN_BYTES)) {
       return null;
     }
     const id = view.getUint32(offset, true);
@@ -318,7 +356,7 @@
     const cacheable = code.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
     const cacheKey = cacheable ? `${stageAttr}\0${code}` : null;
     if (cacheKey !== null) {
-      const cached = _parsedWgslStageEntriesCache.get(cacheKey);
+      const cached = _getBoundedCache(_parsedWgslStageEntriesCache, cacheKey);
       if (cached !== undefined) return cached;
     }
     const cleaned = stripWgslComments(code);
@@ -379,8 +417,20 @@
   function parseWgslFragmentOutputLocations(wgslSource, entryPointName = null) {
     if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
     if (wgslSource.indexOf('@fragment') === -1) return null;
+    const epKey = typeof entryPointName === 'string' && entryPointName.length > 0 ? entryPointName : '';
+    const cacheable = wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
+    const cacheKey = cacheable ? `${epKey}\0${wgslSource}` : null;
+    if (cacheKey !== null) {
+      const cached = _getBoundedCache(_parsedWgslFragOutLocsCache, cacheKey);
+      if (cached !== undefined) {
+        return cached === null ? null : new Set(cached);
+      }
+    }
     const cleaned = stripWgslComments(wgslSource);
-    if (cleaned.length === 0) return null;
+    if (cleaned.length === 0) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, null);
+      return null;
+    }
     RE_FRAG_FN_START.lastIndex = 0;
     let chosenMatch = null;
     let match;
@@ -391,15 +441,25 @@
       }
       if (!chosenMatch) chosenMatch = match;
     }
-    if (!chosenMatch) return null;
+    if (!chosenMatch) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, null);
+      return null;
+    }
     const openParen = chosenMatch.index + chosenMatch[0].length - 1;
     const closeParen = skipBalancedDelimitersFast(cleaned, openParen, '(', ')');
-    if (closeParen < 0) return null;
+    if (closeParen < 0) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, null);
+      return null;
+    }
     const braceIdx = cleaned.indexOf('{', closeParen + 1);
-    if (braceIdx < 0) return null;
+    if (braceIdx < 0) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, null);
+      return null;
+    }
     const sigTail = cleaned.slice(closeParen + 1, braceIdx).trim();
     if (!sigTail.startsWith('->')) {
       // Void fragment shader writes zero color locations (e.g. depth-only or empty fs_main).
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, EMPTY_ENTRY_POINTS);
       return new Set();
     }
     const retClause = sigTail.slice(2).trim();
@@ -407,24 +467,41 @@
     RE_DIRECT_LOC.lastIndex = 0;
     let lm;
     while ((lm = RE_DIRECT_LOC.exec(retClause)) !== null) {
-      const idx = parseInt(lm[1], 10);
+      const idx = lm[1] !== undefined ? parseInt(lm[1], 16) : parseInt(lm[2], 10);
       if (Number.isInteger(idx) && idx >= 0 && idx < 8) locations.add(idx);
     }
-    if (locations.size > 0) return locations;
+    if (locations.size > 0) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, Array.from(locations));
+      return locations;
+    }
     if (RE_BUILTIN_ATTR.test(retClause)) {
       // e.g. `-> @builtin(frag_depth) f32` writes no color targets.
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, EMPTY_ENTRY_POINTS);
       return new Set();
     }
     // Check for a named return struct `-> FsOut`.
     const strippedAttrs = retClause.replace(RE_STRIP_WGSL_ATTRS, '').trim();
-    if (!VALID_WGSL_IDENT_RE.test(strippedAttrs)) return null;
+    if (!VALID_WGSL_IDENT_RE.test(strippedAttrs)) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, null);
+      return null;
+    }
     const bodyRange = findWgslStructBodyRange(cleaned, strippedAttrs);
-    if (!bodyRange) return null;
+    if (!bodyRange) {
+      if (cacheKey !== null) _setBoundedCache(_parsedWgslFragOutLocsCache, cacheKey, null);
+      return null;
+    }
     const bodyText = cleaned.slice(bodyRange.start, bodyRange.end);
     RE_DIRECT_LOC.lastIndex = 0;
     while ((lm = RE_DIRECT_LOC.exec(bodyText)) !== null) {
-      const idx = parseInt(lm[1], 10);
+      const idx = lm[1] !== undefined ? parseInt(lm[1], 16) : parseInt(lm[2], 10);
       if (Number.isInteger(idx) && idx >= 0 && idx < 8) locations.add(idx);
+    }
+    if (cacheKey !== null) {
+      _setBoundedCache(
+        _parsedWgslFragOutLocsCache,
+        cacheKey,
+        locations.size === 0 ? EMPTY_ENTRY_POINTS : Array.from(locations)
+      );
     }
     return locations;
   }
@@ -524,19 +601,40 @@
     return { hasFunction: foundFn, bodies: chunks.length > 0 ? chunks.join('\n') + '\n' : '' };
   }
 
-  // Deterministic, zero-backtracking parser for `( <digits>[ui]? [,] )` after `@group` / `@binding`.
+  // Deterministic, zero-backtracking parser for `( <uint|0xhex>[ui]? [,] )` after `@group` / `@binding`.
   function parseWgslAttrUintArg(src, pos, len) {
     let i = skipWgslWs(src, pos, len);
     if (i >= len || src.charCodeAt(i) !== 40 /* '(' */) return null;
     i = skipWgslWs(src, i + 1, len);
-    const d0 = i;
     let val = 0;
-    while (i < len && isWgslDigitCode(src.charCodeAt(i))) {
-      val = val * 10 + (src.charCodeAt(i) - 48);
-      if (val > 0xffffffff) return null;
-      i += 1;
+    if (
+      i + 2 <= len &&
+      src.charCodeAt(i) === 48 /* '0' */ &&
+      (src.charCodeAt(i + 1) === 120 /* 'x' */ || src.charCodeAt(i + 1) === 88 /* 'X' */)
+    ) {
+      i += 2;
+      const h0 = i;
+      while (i < len) {
+        const c = src.charCodeAt(i);
+        let digit = -1;
+        if (c >= 48 && c <= 57) digit = c - 48;
+        else if (c >= 97 && c <= 102) digit = c - 87;
+        else if (c >= 65 && c <= 70) digit = c - 55;
+        else break;
+        val = val * 16 + digit;
+        if (val > 0xffffffff) return null;
+        i += 1;
+      }
+      if (i === h0) return null;
+    } else {
+      const d0 = i;
+      while (i < len && isWgslDigitCode(src.charCodeAt(i))) {
+        val = val * 10 + (src.charCodeAt(i) - 48);
+        if (val > 0xffffffff) return null;
+        i += 1;
+      }
+      if (i === d0) return null;
     }
-    if (i === d0) return null;
     if (i < len) {
       const suf = src.charCodeAt(i);
       if (suf === 117 /* 'u' */ || suf === 105 /* 'i' */) i += 1;
@@ -826,7 +924,7 @@
     }
     const cacheable = wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
     if (cacheable) {
-      const cached = _parsedWgslAllGroupsCache.get(wgslSource);
+      const cached = _getBoundedCache(_parsedWgslAllGroupsCache, wgslSource);
       if (cached !== undefined) return cached;
     }
     const cleaned = stripWgslComments(wgslSource);
@@ -876,7 +974,7 @@
     if (typeof wgslSource !== 'string' || wgslSource.length === 0) return [];
     const targetGroup = Number.isInteger(groupIndex) && groupIndex >= 0 ? groupIndex : 0;
     if (targetGroup === 0 && wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS) {
-      const cached = _parsedWgslGroup0Cache.get(wgslSource);
+      const cached = _getBoundedCache(_parsedWgslGroup0Cache, wgslSource);
       if (cached !== undefined) return cached;
     }
     const byGroup = parseWgslBindingsByGroup(wgslSource);
@@ -1209,15 +1307,21 @@
     const cacheKey = `${fsHash}|${ep}|${sig}`;
 
     const cache = handler._interstageFsModules;
-    if (cache && cache.has(cacheKey)) {
-      const hit = cache.get(cacheKey);
-      cache.delete(cacheKey);
-      cache.set(cacheKey, hit);
-      if (handler.telemetry) {
-        handler.telemetry.interstageRemapCacheHits =
-          (handler.telemetry.interstageRemapCacheHits || 0) + 1;
+    if (cache) {
+      if (cache._device && cache._device !== handler.device) {
+        cache.clear();
       }
-      return hit;
+      cache._device = handler.device;
+      if (cache.has(cacheKey)) {
+        const hit = cache.get(cacheKey);
+        cache.delete(cacheKey);
+        cache.set(cacheKey, hit);
+        if (handler.telemetry) {
+          handler.telemetry.interstageRemapCacheHits =
+            (handler.telemetry.interstageRemapCacheHits || 0) + 1;
+        }
+        return hit;
+      }
     }
 
     const fsCode = resolveFullWgslForInterstageRemap(processor, fs);
@@ -1359,11 +1463,14 @@
       if (!elemLayout || elemLayout.size <= 0) return null;
       const stride = roundUpAlign(elemLayout.size, elemLayout.align);
       if (args.length >= 2) {
-        const countMatch = /^(\d+)[ui]?$/.exec(args[1]);
+        const countMatch = /^(?:0[xX]([0-9a-fA-F]+)|(\d+))[ui]?$/.exec(args[1]);
         if (!countMatch) return null;
-        const count = parseInt(countMatch[1], 10);
-        if (!Number.isFinite(count) || count <= 0) return null;
-        return { size: stride * count, align: elemLayout.align };
+        const count =
+          countMatch[1] !== undefined ? parseInt(countMatch[1], 16) : parseInt(countMatch[2], 10);
+        if (!Number.isSafeInteger(count) || count <= 0) return null;
+        const totalSize = stride * count;
+        if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return null;
+        return { size: totalSize, align: elemLayout.align };
       }
       // Runtime-sized array<T>: WGSL requires at least 1 element stride in storage bindings.
       return { size: stride, align: elemLayout.align };
@@ -1408,7 +1515,7 @@
     }
     const cacheable = wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
     if (cacheable) {
-      const cached = _parsedWgslMinSizesCache.get(wgslSource);
+      const cached = _getBoundedCache(_parsedWgslMinSizesCache, wgslSource);
       if (cached !== undefined) return cached;
     }
     const cleaned = stripWgslComments(wgslSource);
@@ -1692,6 +1799,14 @@
       handler._interstageCompatCache = new Map();
     }
     const cache = handler._interstageCompatCache;
+    if (cache._device && cache._device !== handler.device) {
+      cache.clear();
+      cache._codeBytes = 0;
+    }
+    cache._device = handler.device;
+    if (typeof cache._codeBytes !== 'number') {
+      cache._codeBytes = 0;
+    }
     if (cache.has(cacheKey)) {
       const hit = cache.get(cacheKey);
       if (cache.size > 1) {
@@ -1727,13 +1842,37 @@
       return baseResult;
     }
 
-    if (!patchResult || !patchResult.patched) {
-      cache.set(cacheKey, { patched: false, vertexModule: null, fragmentModule: null, effectiveFsCode: null });
-      while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
+    const setCompatCacheEntry = (entry) => {
+      const prev = cache.get(cacheKey);
+      if (prev) {
+        cache._codeBytes = Math.max(0, cache._codeBytes - (prev.codeBytes || 0));
+        cache.delete(cacheKey);
+      }
+      const nextBytes = entry.codeBytes || 0;
+      cache.set(cacheKey, entry);
+      cache._codeBytes += nextBytes;
+      while (
+        cache.size > MAX_INTERSTAGE_COMPAT_MODULES ||
+        (cache.size > 1 && cache._codeBytes > MAX_INTERSTAGE_COMPAT_CODE_BYTES)
+      ) {
         const oldestKey = cache.keys().next().value;
         if (oldestKey === undefined) break;
+        const oldest = cache.get(oldestKey);
         cache.delete(oldestKey);
+        if (oldest) {
+          cache._codeBytes = Math.max(0, cache._codeBytes - (oldest.codeBytes || 0));
+        }
       }
+    };
+
+    if (!patchResult || !patchResult.patched) {
+      setCompatCacheEntry({
+        patched: false,
+        vertexModule: null,
+        fragmentModule: null,
+        effectiveFsCode: null,
+        codeBytes: 0,
+      });
       return baseResult;
     }
 
@@ -1779,17 +1918,19 @@
 
     const effectiveFsCode =
       patchedFsModule && typeof patchResult.psCode === 'string' ? patchResult.psCode : fsFullCode;
-    cache.set(cacheKey, {
+    const retainedFsCode =
+      patchedFsModule &&
+      typeof patchResult.psCode === 'string' &&
+      patchResult.psCode.length * 2 <= MAX_INTERSTAGE_COMPAT_CODE_BYTES
+        ? patchResult.psCode
+        : null;
+    setCompatCacheEntry({
       patched: true,
       vertexModule: patchedVsModule,
       fragmentModule: patchedFsModule,
-      effectiveFsCode,
+      effectiveFsCode: retainedFsCode,
+      codeBytes: retainedFsCode ? retainedFsCode.length * 2 : 0,
     });
-    while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      cache.delete(oldestKey);
-    }
 
     if (handler.telemetry) {
       handler.telemetry.interstagePatchedPipelines =
@@ -1890,6 +2031,14 @@
       handler._fragmentTargetCompatCache = new Map();
     }
     const cache = handler._fragmentTargetCompatCache;
+    if (cache._device && cache._device !== handler.device) {
+      cache.clear();
+      cache._codeBytes = 0;
+    }
+    cache._device = handler.device;
+    if (typeof cache._codeBytes !== 'number') {
+      cache._codeBytes = 0;
+    }
     if (cache.has(cacheKey)) {
       const hit = cache.get(cacheKey);
       if (cache.size > 1) {
@@ -1906,6 +2055,29 @@
       };
     }
 
+    const setMrtCacheEntry = (entry) => {
+      const prev = cache.get(cacheKey);
+      if (prev) {
+        cache._codeBytes = Math.max(0, cache._codeBytes - (prev.codeBytes || 0));
+        cache.delete(cacheKey);
+      }
+      const nextBytes = entry.codeBytes || 0;
+      cache.set(cacheKey, entry);
+      cache._codeBytes += nextBytes;
+      while (
+        cache.size > MAX_INTERSTAGE_COMPAT_MODULES ||
+        (cache.size > 1 && cache._codeBytes > MAX_INTERSTAGE_COMPAT_CODE_BYTES)
+      ) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = cache.get(oldestKey);
+        cache.delete(oldestKey);
+        if (oldest) {
+          cache._codeBytes = Math.max(0, cache._codeBytes - (oldest.codeBytes || 0));
+        }
+      }
+    };
+
     let patchResult = null;
     try {
       patchResult = wgslCompat.patchFragmentTargetsWgsl(effectiveFsCode, targets, {
@@ -1916,12 +2088,7 @@
     }
 
     if (!patchResult || !patchResult.patched || typeof patchResult.psCode !== 'string') {
-      cache.set(cacheKey, { patched: false, fragmentModule: null, effectiveFsCode: null });
-      while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey === undefined) break;
-        cache.delete(oldestKey);
-      }
+      setMrtCacheEntry({ patched: false, fragmentModule: null, effectiveFsCode: null, codeBytes: 0 });
       return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
     }
 
@@ -1942,16 +2109,14 @@
       return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
     }
 
-    cache.set(cacheKey, {
+    const retainedPsCode =
+      patchResult.psCode.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS ? patchResult.psCode : null;
+    setMrtCacheEntry({
       patched: true,
       fragmentModule: patchedModule,
-      effectiveFsCode: patchResult.psCode,
+      effectiveFsCode: retainedPsCode,
+      codeBytes: retainedPsCode ? retainedPsCode.length * 2 : 0,
     });
-    while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey === undefined) break;
-      cache.delete(oldestKey);
-    }
 
     return {
       fragmentModule: patchedModule,
@@ -2087,17 +2252,22 @@
   // The exact GPURenderPipelineDescriptor for a CreateRenderPipeline2 payload at `offset`.
   function buildRenderPipelineDescriptor(handler, view, offset) {
     handler._lastBuiltRenderPipelineAutoLayout = null;
-    const pipeId = view.getUint32(offset, true);
-    const vsId = view.getUint32(offset + 4, true);
-    const fsId = view.getUint32(offset + 8, true);
-    const layoutId = view.getUint32(offset + 12, true);
+    const hdr = decodeCreateRenderPipeline2Header(view, offset, _scratchRenderHeader);
+    if (!hdr) {
+      handler._packetError = 'truncated or invalid CreateRenderPipeline2 packet';
+      return null;
+    }
+    const pipeId = hdr.id;
+    const vsId = hdr.vsId;
+    const fsId = hdr.fsId;
+    const layoutId = hdr.layoutId;
+    const keyBase = hdr.keyOffset;
     let layout = handler._layoutFor(layoutId);
     const vs = handler._ensureShaderModule(vsId);
     if (!vs || !layout) {
       if (!vs) handler._packetError = `unknown vertex shader module ${vsId}`;
       return null;
     }
-    const keyBase = offset + KEY_OFFSET;
     const key = decodeRenderPipelineKey(view, keyBase);
     const vertexCheck = validateVertexBufferLayouts(key.buffers, handler.device);
     if (!vertexCheck.valid) {
@@ -2333,14 +2503,19 @@
   }
 
   function createRenderPipeline(handler, view, offset) {
+    const hdr = decodeCreateRenderPipeline2Header(view, offset, _scratchRenderHeader);
+    if (!hdr) {
+      handler._packetError = 'truncated or invalid CreateRenderPipeline2 packet';
+      return false;
+    }
+    const id = hdr.id;
+    const vsId = hdr.vsId;
+    const fsId = hdr.fsId;
+    const layoutId = hdr.layoutId;
     const descriptor = handler.buildRenderPipelineDescriptor(view, offset);
     if (!descriptor) return false;
     const autoLayoutInfo = handler._lastBuiltRenderPipelineAutoLayout;
     handler._lastBuiltRenderPipelineAutoLayout = null;
-    const id = view.getUint32(offset, true);
-    const vsId = view.getUint32(offset + 4, true);
-    const fsId = view.getUint32(offset + 8, true);
-    const layoutId = view.getUint32(offset + 12, true);
     const info = {
       vsId,
       fsId,
@@ -2659,9 +2834,14 @@
   }
 
   function createComputePipeline(handler, view, offset) {
-    const id = view.getUint32(offset, true);
-    const csId = view.getUint32(offset + 4, true);
-    const layoutId = view.getUint32(offset + 8, true);
+    const hdr = decodeCreateComputePipeline2Header(view, offset, _scratchComputeHeader);
+    if (!hdr) {
+      handler._packetError = 'truncated or invalid CreateComputePipeline2 packet';
+      return false;
+    }
+    const id = hdr.id;
+    const csId = hdr.csId;
+    const layoutId = hdr.layoutId;
     let layout = handler._layoutFor(layoutId);
     const cs = handler._ensureShaderModule(csId);
     if (!cs || !layout) {
@@ -2777,6 +2957,10 @@
   }
 
   function handleV1CreateComputePipeline(handler, origHandler, view, payloadOffset) {
+    if (!isValidDataViewRange(view, payloadOffset, 8)) {
+      handler._packetError = 'truncated or invalid v1 CreateComputePipeline packet';
+      return;
+    }
     const id = view.getUint32(payloadOffset, true);
     const csId = view.getUint32(payloadOffset + 4, true);
     const cs = handler._ensureShaderModule(csId);
@@ -2948,6 +3132,7 @@
     installComputePipeline,
     handleV1CreateComputePipeline,
     handleV1CreateComputePipelineAsync,
+    resetParsedWgslCaches,
   });
 
   if (typeof globalThis !== 'undefined') {

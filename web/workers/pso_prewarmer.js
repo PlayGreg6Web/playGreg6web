@@ -1566,14 +1566,6 @@
     return compact.slice(0, MAX_ERROR_LENGTH);
   }
 
-  function createCancelSignal() {
-    let trigger = null;
-    const promise = new Promise((resolve) => {
-      trigger = () => resolve({ __cancelled: true });
-    });
-    return { promise, trigger };
-  }
-
   function validateManifestEnvelope(raw) {
     if (!isPlainObject(raw) || hasProtoPollutionKeys(raw)) {
       return { ok: false, error: 'manifest_must_be_plain_object' };
@@ -1729,7 +1721,7 @@
       // Bounded-concurrency & epoch cancellation state.
       this._epoch = 0;
       this._destroyed = false;
-      this._cancelSignal = createCancelSignal();
+      this._cancelListeners = new Set();
       this._activeCompiles = 0;
       this._peakActiveCompiles = 0;
       this._slotWaiters = [];
@@ -2117,6 +2109,40 @@
       }
     }
 
+    _raceWithCancel(promise, runEpoch) {
+      if (this._destroyed || this._epoch !== runEpoch) {
+        Promise.resolve(promise).then(
+          () => {},
+          () => {}
+        );
+        return Promise.resolve({ __cancelled: true });
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const onCancel = () => {
+          if (settled) return;
+          settled = true;
+          this._cancelListeners.delete(onCancel);
+          resolve({ __cancelled: true });
+        };
+        this._cancelListeners.add(onCancel);
+        Promise.resolve(promise).then(
+          (val) => {
+            if (settled) return;
+            settled = true;
+            this._cancelListeners.delete(onCancel);
+            resolve(val);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            this._cancelListeners.delete(onCancel);
+            reject(err);
+          }
+        );
+      });
+    }
+
     /**
      * Bump the cancellation epoch, clear in-flight tracking and standalone compiled cache,
      * and wake any queued concurrency waiters so stale work from old devices is discarded
@@ -2126,16 +2152,22 @@
      */
     cancelAll() {
       this._epoch += 1;
-      const prevSignal = this._cancelSignal;
-      this._cancelSignal = createCancelSignal();
       this._activeCompiles = 0;
       this._inFlight.clear();
       this._pendingByKey.clear();
       this._compiledCache.clear();
       this._compiledCacheMruKey = undefined;
 
-      if (prevSignal && typeof prevSignal.trigger === 'function') {
-        prevSignal.trigger();
+      if (this._cancelListeners.size > 0) {
+        const listeners = Array.from(this._cancelListeners);
+        this._cancelListeners.clear();
+        for (let i = 0; i < listeners.length; i += 1) {
+          try {
+            listeners[i]();
+          } catch (_err) {
+            // Isolate cancel listener errors.
+          }
+        }
       }
       if (this._yieldTimers.size > 0) {
         const pendingYields = Array.from(this._yieldTimers);
@@ -2164,7 +2196,7 @@
         this._slotWaiterHead = 0;
         for (let i = 0; i < waiters.length; i += 1) {
           if (waiters[i]) {
-            waiters[i].resolve(false);
+            waiters[i].resolve('cancelled');
           }
         }
       } else if (len > 0) {
@@ -2515,7 +2547,6 @@
       };
 
       const parsed = this._normalizePrewarmInput(recipesOrManifest);
-      const cancelPromise = this._cancelSignal.promise;
 
       if (!parsed.ok) {
         return {
@@ -2599,12 +2630,7 @@
                 kind: recipe.kind,
               })
             );
-            // Ensure late rejections after epoch cancel never become unhandled rejections.
-            resolvePromise.then(
-              () => {},
-              () => {}
-            );
-            const racedResolve = await Promise.race([resolvePromise, cancelPromise]);
+            const racedResolve = await this._raceWithCancel(resolvePromise, runEpoch);
             if (
               (racedResolve && racedResolve.__cancelled === true) ||
               this._epoch !== runEpoch
@@ -2636,6 +2662,28 @@
               status: 'failed',
               error: 'resolver_returned_empty_descriptor',
             };
+          }
+
+          // Re-check active-draw idle gating right before GPU pipeline compilation so
+          // an async resolver fetch cannot launch a prewarm compile mid-frame.
+          if (isIdleFn) {
+            let idleBeforeCompile = true;
+            try {
+              idleBeforeCompile = Boolean(isIdleFn());
+            } catch (_err) {
+              idleBeforeCompile = false;
+            }
+            if (!idleBeforeCompile) {
+              const idleOk = await this._waitForIdle(runEpoch, isIdleFn, yieldRetryMs);
+              if (!idleOk || this._destroyed || this._epoch !== runEpoch) {
+                this._stats.prewarmCancelled += 1;
+                return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
+              }
+              if (isCachedFn(recipe.key, recipe.kind, recipe)) {
+                this._stats.prewarmSkippedCached += 1;
+                return { key: recipe.key, kind: recipe.kind, status: 'cached' };
+              }
+            }
           }
 
           const t0 = this._now();
@@ -2697,15 +2745,9 @@
             };
           }
 
-          // Suppress late unhandled rejections if this compile is orphaned by cancelAll/onDeviceLost.
-          compilePromise.then(
-            () => {},
-            () => {}
-          );
-
           let pipeline;
           try {
-            const raced = await Promise.race([compilePromise, cancelPromise]);
+            const raced = await this._raceWithCancel(compilePromise, runEpoch);
             if ((raced && raced.__cancelled === true) || this._epoch !== runEpoch) {
               this._stats.prewarmCancelled += 1;
               return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
@@ -2846,6 +2888,18 @@
           continue;
         }
 
+        if (this._activeCompiles >= maxConcurrency && this._queuedWaitersCount >= maxQueueSize) {
+          failed += 1;
+          this._stats.prewarmFailed += 1;
+          results[i] = {
+            key: sanitized.key,
+            kind: sanitized.kind,
+            status: 'failed',
+            error: 'prewarm_queue_full',
+          };
+          continue;
+        }
+
         const idx = i;
         const pendingEntry = { epoch: runEpoch, promise: null };
         const workPromise = runSingleRecipe(sanitized, inflightKey, pendingEntry).finally(() => {
@@ -2907,6 +2961,7 @@
         prewarmCancelled: this._stats.prewarmCancelled,
         prewarmDeduped: this._stats.prewarmDeduped,
         inFlight: this._inFlight.size,
+        queued: this._queuedWaitersCount,
         peakActiveCompiles: this._peakActiveCompiles,
         epoch: this._epoch,
         evictions: this._stats.evictions,
