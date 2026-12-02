@@ -1859,6 +1859,23 @@
       }
 
       const slot = this._slots[this._slotIndex];
+      for (let i = 0; i < this._slots.length; i += 1) {
+        if (i === this._slotIndex) {
+          continue;
+        }
+        const other = this._slots[i];
+        if (
+          other.inFlight &&
+          other.fencePromise === null &&
+          other.lastFrameIndex >= 0 &&
+          nextFrame - other.lastFrameIndex >= this.framesInFlight
+        ) {
+          other.inFlight = false;
+          if (other.endedFrameIndex >= 0) {
+            other.completedFrameIndex = Math.max(other.completedFrameIndex, other.endedFrameIndex);
+          }
+        }
+      }
       if (slot.used) {
         this._wrapCount += 1;
         if (slot.endedFrameIndex >= 0) {
@@ -3410,6 +3427,8 @@
       this._wrappedSinceFlush = false;
       this._consecutiveIdleFrames = 0;
       this._idleWindowHighWaterBytes = 0;
+      this._tmpOverflowAlloc.chunk = null;
+      this._tmpBeginFrameResult.buffer = null;
 
       if (target) {
         target.reclaimedPages = reclaimedPages;
@@ -3443,7 +3462,12 @@
         if (!slot) {
           continue;
         }
-        const safeToTrimSlot = !slot.inFlight || (i === activeIdx && activeClean);
+        const epochElapsed =
+          slot.fencePromise === null &&
+          slot.lastFrameIndex >= 0 &&
+          this._frameIndex >= 0 &&
+          this._frameIndex - slot.lastFrameIndex >= this.framesInFlight;
+        const safeToTrimSlot = !slot.inFlight || epochElapsed || (i === activeIdx && activeClean);
         if (!safeToTrimSlot) {
           continue;
         }
@@ -3527,9 +3551,20 @@
         if (!slot) {
           continue;
         }
-        const safeToTrimSlot = !slot.inFlight || (i === activeIdx && activeClean);
+        const epochElapsed =
+          slot.fencePromise === null &&
+          slot.lastFrameIndex >= 0 &&
+          this._frameIndex >= 0 &&
+          this._frameIndex - slot.lastFrameIndex >= this.framesInFlight;
+        const safeToTrimSlot = !slot.inFlight || epochElapsed || (i === activeIdx && activeClean);
         if (!safeToTrimSlot) {
           continue;
+        }
+        if (epochElapsed && slot.inFlight) {
+          slot.inFlight = false;
+          if (slot.endedFrameIndex >= 0) {
+            slot.completedFrameIndex = Math.max(slot.completedFrameIndex, slot.endedFrameIndex);
+          }
         }
         let retiredBufBytes = 0;
         if (slot.retiredBuffers) {
@@ -3662,6 +3697,9 @@
       this._wrappedSinceFlush = false;
       this._consecutiveIdleFrames = 0;
       this._idleWindowHighWaterBytes = 0;
+      this._retiredSlicePool.length = 0;
+      this._tmpOverflowAlloc.chunk = null;
+      this._tmpBeginFrameResult.buffer = null;
     }
 
     /**
@@ -3693,6 +3731,12 @@
         this.maxBindingSize = Math.max(this.minUniformBindingSize, newDevMaxBinding);
       }
       if (newDevMaxBuffer !== null) {
+        if (this.maxBindingSize > newDevMaxBuffer) {
+          this.maxBindingSize = Math.max(
+            this.minUniformBindingSize,
+            Math.floor(newDevMaxBuffer / WEBGPU_BUFFER_COPY_ALIGNMENT) * WEBGPU_BUFFER_COPY_ALIGNMENT
+          );
+        }
         const alignedDevMax = Math.floor(newDevMaxBuffer / this.alignment) * this.alignment;
         if (alignedDevMax < this.alignment) {
           throw new RangeError(
@@ -3705,10 +3749,16 @@
         }
       }
 
-      const targetSlotBytes = Math.min(
+      let targetSlotBytes = Math.min(
         this.maxByteSize,
         alignUp(this.minSlotBytes, this.alignment)
       );
+      if (this.maxRingBytes !== null && targetSlotBytes > this.maxRingBytes) {
+        const alignedRingCap = Math.floor(this.maxRingBytes / this.alignment) * this.alignment;
+        if (alignedRingCap >= this.alignment) {
+          targetSlotBytes = alignedRingCap;
+        }
+      }
       this.minSlotBytes = targetSlotBytes;
       this._capacity = targetSlotBytes;
       this._deviceLost = false;
