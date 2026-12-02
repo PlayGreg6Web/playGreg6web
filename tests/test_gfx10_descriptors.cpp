@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1561,6 +1562,231 @@ void test_gpu_ring_spsc_cached_cursors_and_wraparound() {
     CHECK(sreader.available_bytes() == 0u);
 }
 
+// 3D-world GFX10.3 (RDNA2) T#/V#/S# hardening: Cube/CubeArray/3D/Array/MSAA geometry helpers,
+// 13-bit WORD4 masking, 40-bit 256B-aligned base/meta addresses, V# 48-bit VA + OOB byte spans,
+// S# MIRROR_ONCE_LAST_TEXEL (clamp=7) + NaN/Inf LOD bias safety, and D3D12 stencil-in-G swizzles.
+void test_gfx103_3d_world_hardening() {
+    // 1. T# type-aware depth, array layers, cube/cube-array, mip count, sample count, and linear pitch.
+    {
+        // Non-array Tex1D / Tex2D / Tex2DMsaa: always effective depth 1 & array layers 1, even tiled with stale WORD4.
+        for (const uint32_t non_array_type : {ImageType::Tex1D, ImageType::Tex2D, ImageType::Tex2DMsaa}) {
+            ImageResource img{};
+            img.type = non_array_type;
+            img.sw_mode = 27u;  // SW_64KB_R_X (tiled)
+            img.width = 1280u;
+            img.height = 720u;
+            img.depth = 37u;    // stale WORD4 bits
+            img.base_array = 5u;
+            CHECK(image_effective_depth(img) == 1u);
+            CHECK(image_array_layers(img) == 1u);
+            CHECK(!image_is_cube_array(img));
+            CHECK(image_linear_pitch_texels(img) == 1280u);
+        }
+
+        // Linear 2D pitch (14-bit WORD4[13:0]): pitch up to 16384 texels, effective depth stays 1.
+        ImageResource lin{};
+        lin.type = ImageType::Tex2D;
+        lin.sw_mode = 0u;
+        lin.width = 4096u;
+        lin.height = 2160u;
+        lin.depth = 16384u;  // WORD4[13:0] = 16383 -> 16384 texels
+        CHECK(image_effective_depth(lin) == 1u);
+        CHECK(image_array_layers(lin) == 1u);
+        CHECK(image_linear_pitch_texels(lin) == 16384u);
+
+        // 3D volume: 13-bit WORD4[12:0] depth (max 8192); upper reserved WORD4[15:13] bits ignored.
+        ImageResource vol{};
+        vol.type = ImageType::Tex3D;
+        vol.sw_mode = 9u;  // SW_64KB_S
+        vol.width = 64u;
+        vol.height = 64u;
+        vol.depth = 128u;
+        vol.base_level = 1u;
+        vol.last_level = 6u;
+        uint32_t w[kImageDwords] = {};
+        encode(vol, w);
+        w[4] |= (0x7u << 13);  // inject reserved upper bits in WORD4[15:13]
+        const ImageResource vol_dec = decode_image(w);
+        CHECK(image_effective_depth(vol_dec) == 128u);
+        CHECK(image_array_layers(vol_dec) == 1u);
+        CHECK(!image_is_cube_array(vol_dec));
+        CHECK(image_mip_count(vol_dec) == 6u);
+        CHECK(image_sample_count(vol_dec) == 1u);
+
+        // Cube (6 faces, base_array = 0, last_array = 5 -> depth = 6) vs CubeArray (6 * cube_slices).
+        ImageResource cube{};
+        cube.type = ImageType::Cube;
+        cube.format = 179u;  // BC6H_UF16
+        cube.base_array = 0u;
+        cube.depth = 6u;
+        cube.base_level = 0u;
+        cube.last_level = 7u;
+        encode(cube, w);
+        CHECK(plausible_image(w));
+        const ImageResource cube_dec = decode_image(w);
+        CHECK(image_effective_depth(cube_dec) == 6u);
+        CHECK(image_array_layers(cube_dec) == 6u);
+        CHECK(!image_is_cube_array(cube_dec));
+        CHECK(image_mip_count(cube_dec) == 8u);
+
+        // Degenerate Cube with depth == 1 (WORD4 == 0) still enforces minimum 6 faces.
+        ImageResource cube_min{};
+        cube_min.type = ImageType::Cube;
+        cube_min.base_array = 0u;
+        cube_min.depth = 1u;
+        CHECK(image_effective_depth(cube_min) == 6u);
+        CHECK(image_array_layers(cube_min) == 6u);
+        CHECK(!image_is_cube_array(cube_min));
+
+        // CubeArray: 3 cubes (18 faces) at base_array = 0, and 2 cubes (12 faces) starting at face 6.
+        ImageResource cube_arr{};
+        cube_arr.type = ImageType::Cube;
+        cube_arr.base_array = 0u;
+        cube_arr.depth = 18u;
+        CHECK(image_effective_depth(cube_arr) == 18u);
+        CHECK(image_array_layers(cube_arr) == 18u);
+        CHECK(image_is_cube_array(cube_arr));
+
+        cube_arr.base_array = 6u;
+        cube_arr.depth = 18u;  // faces 6..17 -> 12 faces (2 cubes)
+        encode(cube_arr, w);
+        w[4] |= (0x7u << 13) | (0x7u << 29);  // inject reserved upper bits in WORD4
+        const ImageResource ca_dec = decode_image(w);
+        CHECK(image_effective_depth(ca_dec) == 18u);
+        CHECK(image_array_layers(ca_dec) == 12u);
+        CHECK(image_is_cube_array(ca_dec));
+
+        // 1DArray / 2DArray / 2DMsaaArray slice ranges and MSAA sample counts.
+        ImageResource arr{};
+        arr.type = ImageType::Tex2DArray;
+        arr.base_array = 4u;
+        arr.depth = 12u;  // slices 4..11 -> 8 layers
+        CHECK(image_effective_depth(arr) == 12u);
+        CHECK(image_array_layers(arr) == 8u);
+        CHECK(!image_is_cube_array(arr));
+
+        ImageResource msaa{};
+        msaa.type = ImageType::Tex2DMsaaArray;
+        msaa.base_level = 0u;
+        msaa.last_level = 3u;  // 8x MSAA
+        msaa.base_array = 2u;
+        msaa.depth = 6u;       // slices 2..5 -> 4 layers
+        CHECK(image_mip_count(msaa) == 1u);
+        CHECK(image_sample_count(msaa) == 8u);
+        CHECK(image_array_layers(msaa) == 4u);
+        CHECK(image_effective_depth(msaa) == 6u);
+    }
+
+    // 2. Max 40-bit shifted (48-bit byte, 256B-aligned) T# base & metadata addresses round-trip.
+    {
+        ImageResource img{};
+        img.base = 0x0000'FFFF'FFFF'FF00ull;
+        img.meta_data_address = 0x0000'ABCD'EF01'2300ull;
+        img.format = 182u;  // BC7_SRGB
+        img.type = ImageType::Cube;
+        img.width = 4096u;
+        img.height = 4096u;
+        img.depth = 6u;
+        img.sw_mode = 25u;  // SW_64KB_S_X
+        uint32_t w[kImageDwords] = {};
+        encode(img, w);
+        CHECK(plausible_image(w));
+        const ImageResource dec = decode_image(w);
+        CHECK(dec.base == img.base);
+        CHECK(dec.meta_data_address == img.meta_data_address);
+        CHECK(dec.width == 4096u && dec.height == 4096u && dec.sw_mode == 25u);
+    }
+
+    // 3. V# 48-bit max VA, max 14-bit stride, 64-bit buffer_byte_size across all OOB_SELECT modes,
+    //    and exhaustive BUF_FMT 1..77 validity vs 0 and 78..127 rejection.
+    {
+        BufferResource b{};
+        b.base = 0x0000'FFFF'FFFF'FFFFull;
+        b.stride = 16383u;  // max 14-bit stride
+        b.num_records = 0x10000000u;
+        b.format = Fmt::F32;
+        b.oob_select = Oob::IndexAndOffset;
+        uint32_t w[kBufferDwords] = {};
+        encode(b, w);
+        CHECK(plausible_buffer(w));
+        const BufferResource dec = decode_buffer(w);
+        CHECK(dec.base == b.base && dec.stride == 16383u && dec.num_records == 0x10000000u);
+        // 64-bit overflow-free byte span: 0x10000000 * 16383 > 4 GiB.
+        CHECK(buffer_byte_size(dec) == uint64_t{0x10000000u} * uint64_t{16383u});
+
+        // Oob::Complete counts bytes directly regardless of stride.
+        b.oob_select = Oob::Complete;
+        b.num_records = 4096u;
+        CHECK(buffer_byte_size(b) == 4096u);
+
+        // Stride 0 falls back to num_records bytes for all OOB modes.
+        b.stride = 0u;
+        b.oob_select = Oob::IndexOnly;
+        CHECK(buffer_byte_size(b) == 4096u);
+
+        for (uint32_t fmt = 0u; fmt <= 127u; ++fmt) {
+            BufferResource bf{};
+            bf.format = fmt;
+            encode(bf, w);
+            const bool want_valid = (fmt >= 1u && fmt <= 77u);
+            CHECK(plausible_buffer(w) == want_valid);
+        }
+    }
+
+    // 4. S# hardening: SQ_TEX_CLAMP_MIRROR_ONCE_LAST_TEXEL (7) is exact, NaN LOD/bias -> 0,
+    //    and +/-inf clamp cleanly to fixed-point bounds.
+    {
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        CHECK(lod_to_u4_8(kNan) == 0u);
+        CHECK(lod_to_u4_8(kInf) == 0xfffu);
+        CHECK(lod_to_u4_8(-kInf) == 0u);
+        CHECK(bias_to_s6_8(kNan) == 0u);
+        CHECK(s6_8_to_bias(bias_to_s6_8(kNan)) == 0.0f);
+        CHECK(s6_8_to_bias(bias_to_s6_8(-kInf)) == -32.0f);
+        CHECK(bias_to_s6_8(kInf) == 0x1fffu);
+
+        SamplerState mo{};
+        mo.clamp_x = 7u;  // SQ_TEX_CLAMP_MIRROR_ONCE_LAST_TEXEL (RDNA2 hardware MIRROR_ONCE)
+        mo.clamp_y = 6u;  // SQ_TEX_CLAMP_BORDER
+        mo.clamp_z = 2u;  // SQ_TEX_CLAMP_LAST_TEXEL
+        mo.xy_mag_filter = 3u;
+        mo.xy_min_filter = 3u;
+        mo.mip_filter = 2u;
+        mo.max_aniso_ratio = 4u;  // 16x
+        mo.border_color_type = 2u;  // opaque white
+        uint32_t sw[kSamplerDwords] = {};
+        encode(mo, sw);
+        CHECK(plausible_sampler(sw));
+        bool exact = false;
+        const d3d::SamplerDesc dec = d3d12_from_sampler(decode_sampler(sw), &exact);
+        CHECK(exact && dec.address_u == 5u && dec.address_v == 4u && dec.address_w == 3u &&
+              dec.max_anisotropy == 16u && dec.border_color[0] == 1.0f);
+
+        // Half-border clamp modes (4, 5) remain inexact.
+        mo.clamp_x = 4u;
+        (void)d3d12_from_sampler(mo, &exact);
+        CHECK(!exact);
+    }
+
+    // 5. D3D12 stencil-in-G swizzle ({0, Y, 0, 1} on IMG_FMT 142/145, {0, X, 0, 1} on IMG_FMT 5/144).
+    {
+        bool exact = true;
+        uint32_t mapping = 0u;
+        const Swizzle k0Y01 = {Sel::Zero, Sel::Y, Sel::Zero, Sel::One};
+        const Swizzle k0X01 = {Sel::Zero, Sel::X, Sel::Zero, Sel::One};
+        const uint32_t k0R01 = 4u | (0u << 3) | (4u << 6) | (5u << 9) | (1u << 12);
+        CHECK(dxgi_format(142u, k0Y01, &exact) == 47u && !exact);
+        CHECK(component_mapping_from(Swizzle{Sel::Y, Sel::Zero, Sel::Zero, Sel::One}, k0Y01, &mapping) &&
+              mapping == k0R01);
+        CHECK(dxgi_format(145u, k0Y01, &exact) == 22u && !exact);
+        CHECK(dxgi_format(144u, k0X01, &exact) == 47u && !exact);
+        CHECK(dxgi_format(5u, k0X01, &exact) == 62u && !exact);
+        CHECK(component_mapping_from(Swizzle{Sel::X, Sel::Zero, Sel::Zero, Sel::One}, k0X01, &mapping) &&
+              mapping == k0R01);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1579,6 +1805,7 @@ int main() {
     test_console_color_and_gfx103_fidelity();
     test_format_lut_and_plausibility_parity();
     test_gpu_ring_spsc_cached_cursors_and_wraparound();
+    test_gfx103_3d_world_hardening();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_gfx10_descriptors failed with %d failure(s)\n", g_failures);
         return 1;

@@ -147,6 +147,7 @@
       field: 'gcDeferFrames',
       keys: Object.freeze(['gcDeferFrames', 'framesInFlight']),
       type: 'positiveInt',
+      max: 16,
     }),
     Object.freeze({
       field: 'ioSlabCacheBytes',
@@ -157,6 +158,7 @@
       field: 'ioMaxConcurrentLanes',
       keys: Object.freeze(['ioMaxConcurrentLanes', 'maxConcurrentLanes', 'maxConcurrentSlabFetches']),
       type: 'positiveInt',
+      max: 32,
     }),
     Object.freeze({
       field: 'textureMipCap',
@@ -187,11 +189,13 @@
       field: 'prewarmMaxInFlight',
       keys: Object.freeze(['prewarmMaxInFlight']),
       type: 'positiveInt',
+      max: 4,
     }),
     Object.freeze({
       field: 'shaderCompileConcurrency',
       keys: Object.freeze(['shaderCompileConcurrency']),
       type: 'positiveInt',
+      max: 16,
     }),
   ]);
 
@@ -343,11 +347,27 @@
     return { isSoftwareAdapter, isLowPowerAdapter };
   }
 
+  function parseFiniteNumeric(raw) {
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) ? raw : null;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length === 0) {
+        return null;
+      }
+      const num = Number(trimmed);
+      return Number.isFinite(num) ? num : null;
+    }
+    return null;
+  }
+
   function sanitizePositiveNumber(value) {
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    const num = parseFiniteNumeric(value);
+    if (num === null || num <= 0) {
       return null;
     }
-    return value;
+    return num;
   }
 
   /**
@@ -396,12 +416,8 @@
           ? screenObj.height
           : null;
 
-    const screenWidth = sanitizePositiveNumber(
-      rawWidth !== null && rawWidth !== undefined ? Number(rawWidth) : null
-    );
-    const screenHeight = sanitizePositiveNumber(
-      rawHeight !== null && rawHeight !== undefined ? Number(rawHeight) : null
-    );
+    const screenWidth = sanitizePositiveNumber(rawWidth);
+    const screenHeight = sanitizePositiveNumber(rawHeight);
     if (screenWidth === null || screenHeight === null) {
       return null;
     }
@@ -412,23 +428,30 @@
         : options.dpr !== undefined
           ? options.dpr
           : 1;
-    const parsedDpr = sanitizePositiveNumber(
-      rawDpr !== null && rawDpr !== undefined ? Number(rawDpr) : null
-    );
+    const parsedDpr = sanitizePositiveNumber(rawDpr);
     const devicePixelRatio = parsedDpr !== null ? parsedDpr : 1;
 
     const rawMaxDim =
       options.maxTextureDimension2D !== undefined
         ? options.maxTextureDimension2D
         : options.maxDimension;
-    const parsedMaxDim = sanitizePositiveNumber(
-      rawMaxDim !== null && rawMaxDim !== undefined ? Number(rawMaxDim) : null
-    );
+    const parsedMaxDim = sanitizePositiveNumber(rawMaxDim);
+    const flooredMaxDim = parsedMaxDim !== null ? Math.floor(parsedMaxDim) : null;
     const maxTextureDimension2D =
-      parsedMaxDim !== null && Math.floor(parsedMaxDim) >= 1 ? Math.floor(parsedMaxDim) : null;
+      flooredMaxDim !== null && Number.isSafeInteger(flooredMaxDim) && flooredMaxDim >= 1
+        ? flooredMaxDim
+        : null;
 
-    const physicalWidth = Math.max(1, Math.round(screenWidth * devicePixelRatio));
-    const physicalHeight = Math.max(1, Math.round(screenHeight * devicePixelRatio));
+    const rawPhysicalWidth = screenWidth * devicePixelRatio;
+    const rawPhysicalHeight = screenHeight * devicePixelRatio;
+    if (!Number.isFinite(rawPhysicalWidth) || !Number.isFinite(rawPhysicalHeight)) {
+      return null;
+    }
+    const physicalWidth = Math.max(1, Math.round(rawPhysicalWidth));
+    const physicalHeight = Math.max(1, Math.round(rawPhysicalHeight));
+    if (!Number.isSafeInteger(physicalWidth) || !Number.isSafeInteger(physicalHeight)) {
+      return null;
+    }
 
     let width = physicalWidth;
     let height = physicalHeight;
@@ -458,24 +481,30 @@
     });
   }
 
-  function sanitizeOverrideValue(raw, type) {
+  function sanitizeOverrideValue(raw, type, max = undefined) {
     if (raw === undefined || raw === null) {
       return null;
     }
     if (type === 'boolean') {
       return typeof raw === 'boolean' ? raw : null;
     }
-    const num = Number(raw);
-    if (!Number.isFinite(num)) {
+    const num = parseFiniteNumeric(raw);
+    if (num === null) {
       return null;
     }
     if (type === 'positiveInt') {
       const floored = Math.floor(num);
-      return floored >= 1 ? floored : null;
+      if (!Number.isSafeInteger(floored) || floored < 1) {
+        return null;
+      }
+      return max !== undefined && floored > max ? max : floored;
     }
     if (type === 'nonNegativeInt') {
       const floored = Math.floor(num);
-      return floored >= 0 ? floored : null;
+      if (!Number.isSafeInteger(floored) || floored < 0) {
+        return null;
+      }
+      return max !== undefined && floored > max ? max : floored;
     }
     if (type === 'unitRatio') {
       if (num <= 0 || num > 1) {
@@ -528,31 +557,17 @@
         ? nav.hardwareConcurrency
         : null;
 
-    const deviceMemoryGb = sanitizePositiveNumber(
-      rawDeviceMemory !== null && rawDeviceMemory !== undefined ? Number(rawDeviceMemory) : null
-    );
-    const hardwareConcurrency = sanitizePositiveNumber(
-      rawConcurrency !== null && rawConcurrency !== undefined ? Number(rawConcurrency) : null
-    );
+    const deviceMemoryGb = sanitizePositiveNumber(rawDeviceMemory);
+    const hardwareConcurrency = sanitizePositiveNumber(rawConcurrency);
 
     const limits =
       opts.adapterLimits && typeof opts.adapterLimits === 'object' ? opts.adapterLimits : null;
-    const maxBufferSize = limits
-      ? sanitizePositiveNumber(
-          limits.maxBufferSize !== undefined ? Number(limits.maxBufferSize) : null
-        )
-      : null;
+    const maxBufferSize = limits ? sanitizePositiveNumber(limits.maxBufferSize) : null;
     const maxStorageBufferBindingSize = limits
-      ? sanitizePositiveNumber(
-          limits.maxStorageBufferBindingSize !== undefined
-            ? Number(limits.maxStorageBufferBindingSize)
-            : null
-        )
+      ? sanitizePositiveNumber(limits.maxStorageBufferBindingSize)
       : null;
     const maxTextureDimension2D = limits
-      ? sanitizePositiveNumber(
-          limits.maxTextureDimension2D !== undefined ? Number(limits.maxTextureDimension2D) : null
-        )
+      ? sanitizePositiveNumber(limits.maxTextureDimension2D)
       : null;
 
     const adapterClass = classifyAdapterInfo(opts.adapterInfo);
@@ -756,7 +771,7 @@
           }
         }
         if (foundRaw !== undefined) {
-          const sanitized = sanitizeOverrideValue(foundRaw, spec.type);
+          const sanitized = sanitizeOverrideValue(foundRaw, spec.type, spec.max);
           if (sanitized !== null && sanitized !== resolved[spec.field]) {
             resolved[spec.field] = sanitized;
             if (overridesApplied === null) {

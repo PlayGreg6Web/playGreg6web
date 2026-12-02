@@ -5311,7 +5311,221 @@ void test_st_spill_sidecar_and_layout_join() {
     CHECK(err.find("unresolved") != std::string::npos);
 }
 
+// #2419, #663: 3D compute shaders combining 3D/cube/cube-array/2d-array/storage_texture bindings
+// with ro_pack + st_spill + stride: 1 CbvRootIndexOffset, deterministic ReflectedBinding padding,
+// single-call set_pack_entries deduplication, and unresolved_reason / lane_scalar stats parity.
+void test_3d_compute_ro_pack_st_spill_stride1_and_dedup_parity() {
+    // 1. Default-constructed ReflectedBinding in dirty stack bytes must have deterministic zero
+    //    padding bits so StagePackEntryList byte-hashing / memcmp deduplicates identically.
+    {
+        alignas(ReflectedBinding) unsigned char raw_a[sizeof(ReflectedBinding)];
+        alignas(ReflectedBinding) unsigned char raw_b[sizeof(ReflectedBinding)];
+        std::memset(raw_a, 0xAA, sizeof(raw_a));
+        std::memset(raw_b, 0x55, sizeof(raw_b));
+        ReflectedBinding* ba = ::new (raw_a) ReflectedBinding;
+        ReflectedBinding* bb = ::new (raw_b) ReflectedBinding;
+        ba->group = 3;
+        ba->binding = 0;
+        ba->kind = ReflectedBindingKind::Uniform;
+        ba->source = ReflectedSource::Table;
+        ba->set_user_sgpr(4);
+        ba->set_table_byte_offset(32);
+        *bb = *ba;
+        // Re-construct bb from dirty memory with identical field writes (default ctor, not value-init).
+        bb->~ReflectedBinding();
+        std::memset(raw_b, 0x55, sizeof(raw_b));
+        bb = ::new (raw_b) ReflectedBinding;
+        bb->group = 3;
+        bb->binding = 0;
+        bb->kind = ReflectedBindingKind::Uniform;
+        bb->source = ReflectedSource::Table;
+        bb->set_user_sgpr(4);
+        bb->set_table_byte_offset(32);
+        CHECK(std::memcmp(ba, bb, sizeof(ReflectedBinding)) == 0);
+        StageReflection s_a{};
+        StageReflection s_b{};
+        s_a.set_pack_entries(std::span<const ReflectedBinding>(ba, 1), {});
+        s_b.set_pack_entries(std::span<const ReflectedBinding>(bb, 1), {});
+        CHECK(s_a.pack_pool_id_ != 0 && s_a.pack_pool_id_ == s_b.pack_pool_id_);
+        ba->~ReflectedBinding();
+        bb->~ReflectedBinding();
+    }
+
+    // 2. Large 3D compute shader with 3d/cube/cube-array/2d-array textures, 3d/2d-array storage_texture,
+    //    ro_pack (stride: 1 cbv_indexed + lane_indexed scalar + unresolved with reason) AND st_spill
+    //    (2d + 3d with stride: 1 cbv_indexed + null entry), duplicated across two stage keys to verify
+    //    single-slot StagePackEntriesPool deduplication.
+    const char* doc = R"({
+      "schema": "playgta6-stage-reflection",
+      "version": 3,
+      "stages": {
+        "0x0000000000009301": {
+          "stage": "compute",
+          "bindings": [
+            {"group": 0, "binding": 0, "kind": "texture", "view_dimension": "3d", "sample_type": "float",
+             "source": {"cbv_indexed_resource_heap": {
+                 "cbv": {"user_sgpr": 4, "table_byte_offset": 0},
+                 "byte_offset": 16, "shift": 5,
+                 "index_offset": {"user_sgpr": 5, "stride": 1}}}},
+            {"group": 0, "binding": 1, "kind": "texture", "view_dimension": "cube", "sample_type": "float",
+             "source": {"user_sgpr": 4, "table_byte_offset": 32}},
+            {"group": 0, "binding": 2, "kind": "texture", "view_dimension": "cube-array", "sample_type": "float",
+             "source": {"user_sgpr": 4, "table_byte_offset": 64}},
+            {"group": 0, "binding": 3, "kind": "texture", "view_dimension": "2d-array", "sample_type": "uint",
+             "source": {"user_sgpr": 4, "table_byte_offset": 96}},
+            {"group": 0, "binding": 4, "kind": "storage_texture", "view_dimension": "3d", "storage_format": 40,
+             "source": {"user_sgpr": 4, "table_byte_offset": 128}},
+            {"group": 0, "binding": 5, "kind": "storage_texture", "view_dimension": "2d-array", "storage_format": 22,
+             "source": {"user_sgpr": 4, "table_byte_offset": 160}},
+            {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": true}},
+            {"group": 3, "binding": 6, "kind": "storage", "source": {"st_spill": true}}
+          ],
+          "ro_pack": {
+            "group": 3, "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+               "source": {"cbv_indexed_resource_heap": {
+                   "cbv": {"user_sgpr": 7, "root_descriptor": true},
+                   "byte_offset": 8, "shift": 5,
+                   "index_offset": {"user_sgpr": 5, "stride": 1}}}},
+              {"slot": 1, "kind": "read_only_storage", "min_binding_size_bytes": 16,
+               "source": {"lane_indexed_resource_heap": {
+                   "max_count": 8, "shift": 5,
+                   "window_base": {"cbv": {"user_sgpr": 7, "root_descriptor": true},
+                                   "byte_offset": 12,
+                                   "index_offset": {"user_sgpr": 6, "stride": 1}}}}},
+              {"slot": 2, "kind": "read_only_storage", "min_binding_size_bytes": 0,
+               "source": {"unresolved": "descriptor_loaded_from_cbv_or_buffer"}}
+            ]
+          },
+          "st_spill": {
+            "group": 3, "binding": 6,
+            "entries": [
+              {"slot": 0, "view_dimension": "3d", "storage_format": 40,
+               "source": {"cbv_indexed_resource_heap": {
+                   "cbv": {"user_sgpr": 7, "root_descriptor": true},
+                   "byte_offset": 16, "shift": 5,
+                   "index_offset": {"user_sgpr": 5, "stride": 1}}}},
+              {"slot": 1, "view_dimension": "2d", "storage_format": 22, "source": null}
+            ]
+          }
+        },
+        "0x0000000000009302": {
+          "stage": "compute",
+          "bindings": [
+            {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": true}},
+            {"group": 3, "binding": 6, "kind": "storage", "source": {"st_spill": true}}
+          ],
+          "ro_pack": {
+            "group": 3, "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+               "source": {"cbv_indexed_resource_heap": {
+                   "cbv": {"user_sgpr": 7, "root_descriptor": true},
+                   "byte_offset": 8, "shift": 5,
+                   "index_offset": {"user_sgpr": 5, "stride": 1}}}},
+              {"slot": 1, "kind": "read_only_storage", "min_binding_size_bytes": 16,
+               "source": {"lane_indexed_resource_heap": {
+                   "max_count": 8, "shift": 5,
+                   "window_base": {"cbv": {"user_sgpr": 7, "root_descriptor": true},
+                                   "byte_offset": 12,
+                                   "index_offset": {"user_sgpr": 6, "stride": 1}}}}},
+              {"slot": 2, "kind": "read_only_storage", "min_binding_size_bytes": 0,
+               "source": {"unresolved": "descriptor_loaded_from_cbv_or_buffer"}}
+            ]
+          },
+          "st_spill": {
+            "group": 3, "binding": 6,
+            "entries": [
+              {"slot": 0, "view_dimension": "3d", "storage_format": 40,
+               "source": {"cbv_indexed_resource_heap": {
+                   "cbv": {"user_sgpr": 7, "root_descriptor": true},
+                   "byte_offset": 16, "shift": 5,
+                   "index_offset": {"user_sgpr": 5, "stride": 1}}}},
+              {"slot": 1, "view_dimension": "2d", "storage_format": 22, "source": null}
+            ]
+          }
+        }
+      }
+    })";
+
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(doc, &idx, &err));
+    CHECK(err.empty());
+    CHECK(idx.size() == 2);
+    const StageReflection& cs1 = idx.at(0x9301);
+    const StageReflection& cs2 = idx.at(0x9302);
+    // Identical (ro_pack, st_spill) pairs share the exact same deduplicated pool id and backing spans.
+    CHECK(cs1.pack_pool_id_ != 0 && cs1.pack_pool_id_ == cs2.pack_pool_id_);
+    CHECK(cs1.ro_pack_entries().data() == cs2.ro_pack_entries().data());
+    CHECK(cs1.st_spill_entries().data() == cs2.st_spill_entries().data());
+    CHECK(cs1.bindings.size() == 6);
+    CHECK(cs1.bindings[0].view_dimension == GpuTextureViewDimension::Dim3D);
+    CHECK(cs1.bindings[1].view_dimension == GpuTextureViewDimension::Cube);
+    CHECK(cs1.bindings[2].view_dimension == GpuTextureViewDimension::CubeArray);
+    CHECK(cs1.bindings[3].view_dimension == GpuTextureViewDimension::Dim2DArray &&
+          cs1.bindings[3].sample_type == GpuTextureSampleType::Uint);
+    CHECK(cs1.bindings[4].kind == ReflectedBindingKind::StorageTexture &&
+          cs1.bindings[4].view_dimension == GpuTextureViewDimension::Dim3D &&
+          cs1.bindings[4].storage_format == 40);
+    CHECK(cs1.bindings[5].kind == ReflectedBindingKind::StorageTexture &&
+          cs1.bindings[5].view_dimension == GpuTextureViewDimension::Dim2DArray &&
+          cs1.bindings[5].storage_format == 22);
+
+    // Join against compute root signature: p0 = table (s4), p1 = 2 root constants (s5..s6), p2 = root CBV (s7..s8).
+    d3d::RootSignatureDesc rs = ui_root_signature();
+    rs.flags = d3d::RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed;
+    // Ensure table covers slots 0..5: slot 0 CBV, slots 1..3 SRV, slots 4..5 UAV.
+    rs.parameters[0].ranges.clear();
+    rs.parameters[0].ranges.push_back({d3d::DescriptorRangeType::Cbv, 1, 0, 0, 0});
+    rs.parameters[0].ranges.push_back({d3d::DescriptorRangeType::Srv, 3, 0, 0, 0});
+    rs.parameters[0].ranges.push_back({d3d::DescriptorRangeType::Uav, 2, 0, 0, 0});
+
+    bridge::PipelineLayoutDesc pl;
+    std::string report;
+    JoinStats stats{};
+    JoinOptions opts{};
+    opts.binding_arrays = false;  // force ro_pack slot 1 lane_indexed to degrade to scalar
+    CHECK(join_pipeline_layout(rs, true, {{GpuShaderStageBits::Compute, &cs1, 0}}, &pl, &report, &stats, opts));
+    CHECK(report.empty());
+    CHECK(pl.ro_pack && pl.st_spill);
+    CHECK(pl.groups.size() == 1 && pl.groups[0].bindings.size() == 6);
+    CHECK(pl.groups[0].bindings[0].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim3D));
+    CHECK(pl.groups[0].bindings[0].join.cb_index_stride == 1 && pl.groups[0].bindings[0].join.cb_index_parameter == 1 &&
+          pl.groups[0].bindings[0].join.cb_index_dword == 0);
+    CHECK(pl.groups[0].bindings[1].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Cube));
+    CHECK(pl.groups[0].bindings[2].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::CubeArray));
+    CHECK(pl.groups[0].bindings[3].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim2DArray));
+    CHECK(pl.groups[0].bindings[4].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim3D) &&
+          pl.groups[0].bindings[4].entry.storage_format == 40);
+    CHECK(pl.groups[0].bindings[5].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim2DArray) &&
+          pl.groups[0].bindings[5].entry.storage_format == 22);
+
+    // ro_pack entries: slot 0 stride=1, slot 1 lane_scalar counted in stats, slot 2 unresolved_reason propagated!
+    CHECK(pl.ro_pack_entries.size() == 3);
+    CHECK(pl.ro_pack_entries[0].join.cb_index_stride == 1 && pl.ro_pack_entries[0].join.cb_index_parameter == 1 &&
+          pl.ro_pack_entries[0].join.cb_index_dword == 0);
+    CHECK(pl.ro_pack_entries[1].join.cb_index_stride == 1 && pl.ro_pack_entries[1].join.cb_index_parameter == 1 &&
+          pl.ro_pack_entries[1].join.cb_index_dword == 1);
+    CHECK(pl.ro_pack_entries[2].join.unresolved_reason ==
+          static_cast<uint8_t>(UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer));
+    CHECK(stats.lane_indexed_bindings == 1u);
+    CHECK(stats.unresolved_bindings == 2u);  // ro_pack[2] + st_spill[1]
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer)] == 1u);
+
+    // st_spill entries: slot 0 3D with stride=1, slot 1 2D null/unresolved.
+    CHECK(pl.st_spill_entries.size() == 2);
+    CHECK(pl.st_spill_entries[0].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim3D) &&
+          pl.st_spill_entries[0].entry.storage_format == 40 &&
+          pl.st_spill_entries[0].join.cb_index_stride == 1 &&
+          pl.st_spill_entries[0].join.cb_index_parameter == 1 &&
+          pl.st_spill_entries[0].join.cb_index_dword == 0);
+    CHECK(pl.st_spill_entries[1].join.shader_register == d3d::kNoIndex);
+}
+
 int main() {
+    test_3d_compute_ro_pack_st_spill_stride1_and_dedup_parity();
     test_st_spill_sidecar_and_layout_join();
     test_rect_list_expanded_sidecar_and_layout_join();
     test_ro_pack_sidecar_and_layout_join();

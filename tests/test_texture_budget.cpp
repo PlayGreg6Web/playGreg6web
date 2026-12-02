@@ -12,6 +12,7 @@
 #include "gpu/small_texture_pool.h"
 #include "gpu/texture_budget.h"
 #include "guest/com_bridge.h"
+#include "os/os_shim.h"
 #include "os/vmem.h"
 
 namespace {
@@ -1754,6 +1755,315 @@ void test_device_tail_starvation_closed_frame_flush_and_immediate_create() {
     large_texture_pool().reset();
     com::set_guest_memory(nullptr);
 }
+
+std::vector<uint8_t>* g_wgpu_ring_capture = nullptr;
+void capture_wgpu_ring(const uint8_t* data, size_t len) {
+    if (g_wgpu_ring_capture != nullptr && data != nullptr && len != 0) {
+        g_wgpu_ring_capture->insert(g_wgpu_ring_capture->end(), data, data + len);
+    }
+}
+
+void test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube() {
+    // Browser Wasm64 GPU command-ring parity test (#2419, #663):
+    //   1) DeviceOptions::sink left EMPTY so 100% of packets route through os::wgpu_submit()
+    //      (the exact Browser Wasm64 GPU ring path).
+    //   2) Resource::initialize() accounts host WebGPU VRAM accurately for MSAA targets (4x) and
+    //      promoted WebGPU formats (A8_UNORM -> rgba8unorm 4x, Xbox HDR 7E3 -> rgba16float 2x).
+    //   3) Cold placed 3D volume and 6-layer cubemap textures evict under VRAM pressure with
+    //      immediate DestroyResource flush onto os::wgpu_submit() and full-resolution
+    //      re-materialization (CreateTexture2 strictly before WriteTexture).
+    //   4) Deferred-eviction DestroyResource clearing pending_evict_destroy re-arms upload
+    //      tracking even if a concurrent bind cleared host_evicted before DestroyResource landed.
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+
+    std::vector<uint8_t> ring_stream;
+    g_wgpu_ring_capture = &ring_stream;
+    os::set_wgpu_submit_observer(&capture_wgpu_ring);
+
+    {
+        dg::DeviceOptions opts{};
+        opts.defer_gpu_objects = true;
+        // Intentionally leave opts.sink empty: routes through os::wgpu_submit (Browser ring).
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+
+        constexpr uint64_t kBudget = 16ull << 20;  // 80% = 12.8 MiB, 68% = 10.88 MiB, 92% = 14.72 MiB
+        constexpr uint32_t kFmtRgba8 = 28u;        // DXGI_FORMAT_R8G8B8A8_UNORM (4 B)
+        constexpr uint32_t kFmtA8 = 65u;           // DXGI_FORMAT_A8_UNORM (1 B -> rgba8unorm 4 B)
+        constexpr uint32_t kFmtHdr7e3 = 116u;      // DXGI_FORMAT_R10G10B10_7E3_A2_FLOAT (4 B -> rgba16float 8 B)
+        budget.set_budget_bytes(kBudget);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+
+        dg::GuestHeapDesc upload_heap_desc{};
+        upload_heap_desc.SizeInBytes = 20ull << 20;
+        upload_heap_desc.Properties.Type = dg::HeapType::Upload;
+        auto upload_heap = com::create_object<dg::Heap>(com::implements(dg::kID3D12Heap), device, upload_heap_desc);
+        CHECK(upload_heap && upload_heap->valid() && upload_heap->cpu_visible());
+
+        auto make_desc = [](uint32_t dim, uint32_t w, uint32_t h, uint16_t d, uint32_t fmt,
+                            uint32_t samples, uint32_t flags) {
+            dg::GuestResourceDesc desc{};
+            desc.Dimension = dim;
+            desc.Width = w;
+            desc.Height = h;
+            desc.DepthOrArraySize = d;
+            desc.MipLevels = 1;
+            desc.Format = fmt;
+            desc.SampleCount = samples;
+            desc.Layout = 0;
+            desc.Flags = flags;
+            return desc;
+        };
+        auto place = [&](const dg::GuestResourceDesc& d, uint64_t off) {
+            dg::Resource::Placement pl{};
+            pl.placed_heap = upload_heap;
+            pl.heap_offset = off;
+            auto r = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource), device, d, pl, 0u);
+            CHECK(r && r->initialize());
+            return r;
+        };
+
+        // 1. Placed 3D volume texture: 256x256x4 RGBA8 = 1 MiB (oldest LRU victim).
+        constexpr uint64_t kVol3dBytes = 1ull << 20;
+        auto vol3d = place(make_desc(dg::ResourceDimension::Texture3D, 256, 256, 4, kFmtRgba8, 1, 0), 0ull << 20);
+        // 2. Placed 6-layer cubemap texture: 512x512x6 RGBA8 = 6 MiB (2nd oldest LRU victim).
+        constexpr uint64_t kCubeBytes = 6ull << 20;
+        auto cube6 = place(make_desc(dg::ResourceDimension::Texture2D, 512, 512, 6, kFmtRgba8, 1, 0), 1ull << 20);
+        // 3. Promoted A8_UNORM (512x256 -> rgba8unorm 4 B/texel = 512 KiB host VRAM).
+        constexpr uint64_t kA8HostBytes = 512ull << 10;
+        auto a8_tex = place(make_desc(dg::ResourceDimension::Texture2D, 512, 256, 1, kFmtA8, 1, 0), 7ull << 20);
+        // 4. Promoted Xbox HDR 7E3 (512x256 -> rgba16float 8 B/texel = 1 MiB host VRAM).
+        constexpr uint64_t kHdrHostBytes = 1ull << 20;
+        auto hdr_tex = place(make_desc(dg::ResourceDimension::Texture2D, 512, 256, 1, kFmtHdr7e3, 1, 0), 8ull << 20);
+        // 5. 4x MSAA RenderTarget (256x256x4x4 = 1 MiB host VRAM, pinned).
+        constexpr uint64_t kMsaaBytes = 1ull << 20;
+        auto msaa_rt = place(
+            make_desc(dg::ResourceDimension::Texture2D, 256, 256, 1, kFmtRgba8, 4, dg::ResourceFlags::AllowRenderTarget),
+            9ull << 20);
+
+        // Fill vol3d and cube6 with distinct non-zero patterns.
+        std::vector<uint8_t> vol_pat(kVol3dBytes, 0x4Bu);
+        std::vector<uint8_t> cube_pat(kCubeBytes, 0x6Du);
+        CHECK(com::write_guest(vol3d->cpu_address(), vol_pat.data(), vol_pat.size()));
+        CHECK(com::write_guest(cube6->cpu_address(), cube_pat.data(), cube_pat.size()));
+
+        // Materialize in LRU order on frame 0 (total = 9.5 MiB < 12.8 MiB trigger -> 0 evictions).
+        {
+            CommandEncoder enc;
+            CHECK(device->sync_bound_texture_memory(vol3d->id(), enc));
+            CHECK(device->sync_bound_texture_memory(cube6->id(), enc));
+            for (uint32_t id : {a8_tex->id(), hdr_tex->id(), msaa_rt->id()}) {
+                GpuClearTexturePayload clr{};
+                clr.texture_id = id;
+                enc.emit_packet(kGpuOpcodeClearTexture, &clr, sizeof(clr));
+            }
+            device->submit(enc);
+        }
+        const uint64_t expected_base = kVol3dBytes + kCubeBytes + kA8HostBytes + kHdrHostBytes + kMsaaBytes;
+        CHECK(budget.stats().used_bytes == expected_base);
+        CHECK(budget.stats().lru_evictions == 0u);
+        CHECK(ring_stream.size() > 0u);
+
+        // Age 3 frames so vol3d and cube6 become cold.
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+
+        // Materialize +6 MiB of hot textures (15.5 MiB > 92% Critical) -> must immediately flush
+        // DestroyResource(vol3d) and DestroyResource(cube6) onto os::wgpu_submit!
+        auto hot1 = place(make_desc(dg::ResourceDimension::Texture2D, 1024, 1024, 1, kFmtRgba8, 1, 0), 10ull << 20);
+        auto hot2 = place(make_desc(dg::ResourceDimension::Texture2D, 1024, 512, 1, kFmtRgba8, 1, 0), 14ull << 20);
+        const size_t evict_mark = ring_stream.size();
+        {
+            CommandEncoder hot_enc;
+            for (uint32_t id : {hot1->id(), hot2->id()}) {
+                GpuClearTexturePayload clr{};
+                clr.texture_id = id;
+                hot_enc.emit_packet(kGpuOpcodeClearTexture, &clr, sizeof(clr));
+            }
+            device->submit(hot_enc);
+        }
+        std::vector<uint32_t> destroyed_ids;
+        for (size_t off = evict_mark; off + sizeof(GpuPacketHeader) <= ring_stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, ring_stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > ring_stream.size()) {
+                break;
+            }
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, ring_stream.data() + off + sizeof(GpuPacketHeader), sizeof(p));
+                destroyed_ids.push_back(p.id);
+            }
+            off = next;
+        }
+        CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), vol3d->id()) != destroyed_ids.end());
+        CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), cube6->id()) != destroyed_ids.end());
+        CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), msaa_rt->id()) == destroyed_ids.end());
+        CHECK(device->gpu_object_pending(vol3d->id()));
+        CHECK(device->gpu_object_pending(cube6->id()));
+        CHECK(budget.stats().used_bytes <= kBudget);
+
+        // Transparently re-materialize vol3d (Dim3D, depth=4) and cube6 (Dim2D, depth_or_layers=6)
+        // over os::wgpu_submit: CreateTexture2 strictly precedes WriteTexture with intact bytes!
+        const size_t remat_mark = ring_stream.size();
+        {
+            CommandEncoder remat_enc;
+            CHECK(device->sync_bound_texture_memory(vol3d->id(), remat_enc));
+            CHECK(device->sync_bound_texture_memory(cube6->id(), remat_enc));
+            device->submit(remat_enc);
+        }
+        size_t vol_create_pos = SIZE_MAX, vol_write_pos = SIZE_MAX;
+        size_t cube_create_pos = SIZE_MAX, cube_write_pos = SIZE_MAX;
+        GpuCreateTexture2Payload vol_ct{}, cube_ct{};
+        bool vol_bytes_ok = false, cube_bytes_ok = false;
+        for (size_t off = remat_mark; off + sizeof(GpuPacketHeader) <= ring_stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, ring_stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > ring_stream.size()) {
+                break;
+            }
+            const uint8_t* payload = ring_stream.data() + off + sizeof(GpuPacketHeader);
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::CreateTexture2 &&
+                hdr.payload_bytes >= sizeof(GpuCreateTexture2Payload)) {
+                GpuCreateTexture2Payload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.id == vol3d->id() && vol_create_pos == SIZE_MAX) {
+                    vol_create_pos = off;
+                    vol_ct = p;
+                } else if (p.id == cube6->id() && cube_create_pos == SIZE_MAX) {
+                    cube_create_pos = off;
+                    cube_ct = p;
+                }
+            } else if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::WriteTexture &&
+                       hdr.payload_bytes >= sizeof(GpuWriteTexturePayload)) {
+                GpuWriteTexturePayload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                const uint8_t* texels = payload + sizeof(GpuWriteTexturePayload);
+                if (p.texture_id == vol3d->id()) {
+                    if (vol_write_pos == SIZE_MAX) {
+                        vol_write_pos = off;
+                    }
+                    if (p.data_len > 0 && texels[0] == 0x4Bu) {
+                        vol_bytes_ok = true;
+                    }
+                } else if (p.texture_id == cube6->id()) {
+                    if (cube_write_pos == SIZE_MAX) {
+                        cube_write_pos = off;
+                    }
+                    if (p.data_len > 0 && texels[0] == 0x6Du) {
+                        cube_bytes_ok = true;
+                    }
+                }
+            }
+            off = next;
+        }
+        CHECK(vol_create_pos < vol_write_pos && vol_write_pos != SIZE_MAX);
+        CHECK(vol_ct.dimension == static_cast<uint8_t>(GpuTextureDimension::Dim3D) && vol_ct.depth_or_layers == 4u);
+        CHECK(vol_bytes_ok);
+        CHECK(cube_create_pos < cube_write_pos && cube_write_pos != SIZE_MAX);
+        CHECK(cube_ct.dimension == static_cast<uint8_t>(GpuTextureDimension::Dim2D) && cube_ct.depth_or_layers == 6u);
+        CHECK(cube_bytes_ok);
+
+        // Deferred-eviction race regression check:
+        // Trigger eviction of vol3d via ensure_address_texture (queued in next_submission_ with
+        // pending_evict_destroy = true). Touch vol3d with sync_bound_texture_memory BEFORE draining
+        // DestroyResource (clearing host_evicted), then drain DestroyResource -> emit_locked MUST
+        // re-arm upload state so the subsequent re-bind re-uploads texels instead of all-black!
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+        {
+            CommandEncoder ff;
+            device->state_bridge().advance_present_frame(device->presents(), ff);
+            if (ff.size() != 0) {
+                device->submit(ff);
+            }
+        }
+        const uint64_t f_now = device->present_epoch();
+        for (uint32_t keep_id : {cube6->id(), a8_tex->id(), hdr_tex->id(), hot1->id(), hot2->id()}) {
+            budget.touch_texture(keep_id, f_now);
+            device->state_bridge().note_resource_used(keep_id);
+        }
+        const uint32_t addr_trigger = device->ensure_address_texture(
+            dg::Device::kFakeGpuVaBase + 0x60000000ull, kFmtRgba8, 1024, 512, 1u, 1u, 0u,
+            GpuTextureDimension::Dim2D, false, /*defer_if_enabled=*/false);
+        CHECK(addr_trigger != 0u);
+        CHECK(device->gpu_object_pending(vol3d->id()));
+
+        // Concurrent bind BEFORE DestroyResource(vol3d) drains: clears host_evicted in tracked_textures_.
+        {
+            CommandEncoder racing_enc;
+            CHECK(device->sync_bound_texture_memory(vol3d->id(), racing_enc));
+        }
+        // Now drain the queued DestroyResource(vol3d) through emit_locked (pending_evict_destroy true -> false).
+        {
+            CommandEncoder drain_enc;
+            device->submit(drain_enc);
+        }
+        // Next bind MUST see re-armed host_evicted == true and emit CreateTexture2 < WriteTexture!
+        const size_t race_remat_mark = ring_stream.size();
+        {
+            CommandEncoder after_enc;
+            CHECK(device->sync_bound_texture_memory(vol3d->id(), after_enc));
+            device->submit(after_enc);
+        }
+        size_t rc = SIZE_MAX, rw = SIZE_MAX;
+        for (size_t off = race_remat_mark; off + sizeof(GpuPacketHeader) <= ring_stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, ring_stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > ring_stream.size()) {
+                break;
+            }
+            const uint8_t* payload = ring_stream.data() + off + sizeof(GpuPacketHeader);
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::CreateTexture2 &&
+                hdr.payload_bytes >= sizeof(GpuCreateTexture2Payload)) {
+                GpuCreateTexture2Payload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.id == vol3d->id() && rc == SIZE_MAX) {
+                    rc = off;
+                }
+            } else if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::WriteTexture &&
+                       hdr.payload_bytes >= sizeof(GpuWriteTexturePayload)) {
+                GpuWriteTexturePayload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.texture_id == vol3d->id() && rw == SIZE_MAX) {
+                    rw = off;
+                }
+            }
+            off = next;
+        }
+        CHECK(rc != SIZE_MAX && rw != SIZE_MAX && rc < rw);
+    }
+
+    os::set_wgpu_submit_observer(nullptr);
+    g_wgpu_ring_capture = nullptr;
+
+    CHECK(budget.stats().used_bytes == 0u);
+    CHECK(budget.stats().pending_bytes == 0u);
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
+}
 }  // namespace
 
 int main() {
@@ -1780,6 +2090,7 @@ int main() {
     test_resident_bucket_telemetry_and_set_evictable();
     test_filtered_candidate_selection_skips_protected_tail();
     test_device_tail_starvation_closed_frame_flush_and_immediate_create();
+    test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

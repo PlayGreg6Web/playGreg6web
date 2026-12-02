@@ -614,6 +614,15 @@ struct ReflectedBinding {
     // RootDescriptor: the sidecar gave table_byte_offset with it (version >= 2), used when the root
     // parameter at user_sgpr is a descriptor table; otherwise such a table joins at slot 0.
     bool root_table_offset_given : 1 = false;
+    // Explicit zero-initialized padding bits so every byte of ReflectedBinding is deterministic
+    // under std::memcmp and byte hashing (StagePackEntryList deduplication).
+    uint8_t reserved_bits_ : 6 = 0;
+
+    // Single-lookup accessor for extended-source bindings (returns nullptr for inline/sampler kinds),
+    // avoiding repeated atomic pool lookups when reading multiple extended fields of one binding.
+    const ReflectedBindingExt* extended() const noexcept {
+        return ext_kind_ == kExtFull ? &detail::lookup_binding_ext(payload0_) : nullptr;
+    }
 
     uint32_t user_sgpr() const noexcept {
         if (ext_kind_ == kExtFull) {
@@ -946,6 +955,16 @@ struct StageReflection {
     void set_st_spill_entries(std::span<const ReflectedBinding> entries) noexcept {
         pack_pool_id_ = detail::intern_stage_pack_entries(ro_pack_entries(), entries);
         if (!entries.empty()) {
+            has_st_spill = true;
+        }
+    }
+    void set_pack_entries(std::span<const ReflectedBinding> ro_pack,
+                          std::span<const ReflectedBinding> st_spill) noexcept {
+        pack_pool_id_ = detail::intern_stage_pack_entries(ro_pack, st_spill);
+        if (!ro_pack.empty()) {
+            has_ro_pack = true;
+        }
+        if (!st_spill.empty()) {
             has_st_spill = true;
         }
     }

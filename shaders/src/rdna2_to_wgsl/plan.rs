@@ -203,6 +203,7 @@ pub(super) fn inst_uses_m0(inst: &Rdna2Instruction) -> bool {
         Rdna2Detail::Vop3P {
             src0, src1, src2, ..
         } => *src0 == 124 || *src1 == 124 || *src2 == 124,
+        Rdna2Detail::Ds { op, .. } => matches!(*op, 0x3E | 0x3F | 0xB0 | 0xB1),
         _ => false,
     }
 }
@@ -638,7 +639,7 @@ pub(super) fn plan_program(
         }
     }
     let indirect_smem_cbv_keys = desc_analysis.indirect_smem_cbv_keys;
-    let vertex_storage_buf_insts = desc_analysis.vertex_storage_buf_insts;
+    let mut vertex_storage_buf_insts = desc_analysis.vertex_storage_buf_insts;
     let vertex_fetch_vb_slots = desc_analysis.vertex_fetch_vb_slots;
 
     let mut cbv_usage: BTreeMap<CbvKey, CbvUsage> = BTreeMap::new();
@@ -1207,7 +1208,7 @@ pub(super) fn plan_program(
                         | 0x16D..=0x171
                         | 0x178
                         | 0x340..=0x35F
-                        | 0x36D..=0x372
+                        | 0x36D..=0x373
                         | 0x377
                         | 0x378
                 );
@@ -1555,7 +1556,13 @@ pub(super) fn plan_program(
                 soffset,
                 ..
             } => {
-                if stage == ShaderStage::Vertex && !vertex_storage_buf_insts.contains(&inst_idx) {
+                if stage == ShaderStage::Vertex && mubuf_is_store(*op) {
+                    vertex_storage_buf_insts.insert(inst_idx);
+                }
+                if stage == ShaderStage::Vertex
+                    && !vertex_storage_buf_insts.contains(&inst_idx)
+                    && mubuf_load_components(*op).is_some()
+                {
                     if let Some(comps) = mubuf_load_components(*op) {
                         has_buffer_fetch = true;
                         let vb_slot = vertex_fetch_vb_slots.get(&inst_idx).copied().unwrap_or(0);
@@ -1591,6 +1598,9 @@ pub(super) fn plan_program(
                         }
                     }
                 } else if let Some(buf_op) = mubuf_storage_op(*op) {
+                    if stage == ShaderStage::Vertex {
+                        vertex_storage_buf_insts.insert(inst_idx);
+                    }
                     let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
                     if rodata_buf_loads.contains_key(&inst_idx) {
                         // Lowered directly against an embedded `var<private>` `.rodata` pool;
@@ -1835,7 +1845,13 @@ pub(super) fn plan_program(
                 soffset,
                 ..
             } => {
-                if stage == ShaderStage::Vertex && !vertex_storage_buf_insts.contains(&inst_idx) {
+                if stage == ShaderStage::Vertex && mtbuf_is_store(*op) {
+                    vertex_storage_buf_insts.insert(inst_idx);
+                }
+                if stage == ShaderStage::Vertex
+                    && !vertex_storage_buf_insts.contains(&inst_idx)
+                    && mtbuf_load_components(*op).is_some()
+                {
                     if let Some(comps) = mtbuf_load_components(*op) {
                         has_buffer_fetch = true;
                         let vb_slot = vertex_fetch_vb_slots.get(&inst_idx).copied().unwrap_or(0);
@@ -1864,6 +1880,9 @@ pub(super) fn plan_program(
                         }
                     }
                 } else if let Some(buf_op) = mtbuf_storage_op(*op) {
+                    if stage == ShaderStage::Vertex {
+                        vertex_storage_buf_insts.insert(inst_idx);
+                    }
                     let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
                     if rodata_buf_loads.contains_key(&inst_idx) {
                         // Lowered directly against an embedded `var<private>` `.rodata` pool;
@@ -1979,14 +1998,20 @@ pub(super) fn plan_program(
                 ..
             } => {
                 if stage == ShaderStage::Compute
-                    && let Some(lds_op) = ds_lds_op(*op)
+                    && let Some(plan_op) = ds_plan_op(*op)
                 {
-                    vgprs.insert(*addr);
-                    if !written_vgprs.contains(addr) {
-                        read_before_write_vgprs.insert(*addr);
+                    let reads_addr = !matches!(
+                        plan_op,
+                        DsPlanOp::Append | DsPlanOp::WriteAddTid | DsPlanOp::ReadAddTid
+                    );
+                    if reads_addr {
+                        vgprs.insert(*addr);
+                        if !written_vgprs.contains(addr) {
+                            read_before_write_vgprs.insert(*addr);
+                        }
                     }
-                    match lds_op {
-                        DsLdsOp::ReadContiguous(n) => {
+                    match plan_op {
+                        DsPlanOp::Lowerable(DsLdsOp::ReadContiguous(n)) => {
                             uses_lds = true;
                             for k in 0..n {
                                 if let Some(reg) = checked_vgpr_reg(*vdst, k) {
@@ -1995,7 +2020,7 @@ pub(super) fn plan_program(
                                 }
                             }
                         }
-                        DsLdsOp::Read2 { .. } => {
+                        DsPlanOp::Lowerable(DsLdsOp::Read2 { .. }) => {
                             uses_lds = true;
                             for k in 0..2u8 {
                                 if let Some(reg) = checked_vgpr_reg(*vdst, k) {
@@ -2004,7 +2029,7 @@ pub(super) fn plan_program(
                                 }
                             }
                         }
-                        DsLdsOp::WriteContiguous(n) => {
+                        DsPlanOp::Lowerable(DsLdsOp::WriteContiguous(n)) => {
                             uses_lds = true;
                             for k in 0..n {
                                 if let Some(reg) = checked_vgpr_reg(*data0, k) {
@@ -2015,7 +2040,7 @@ pub(super) fn plan_program(
                                 }
                             }
                         }
-                        DsLdsOp::Write2 { .. } => {
+                        DsPlanOp::Lowerable(DsLdsOp::Write2 { .. }) => {
                             uses_lds = true;
                             for &reg in &[data0, data1] {
                                 vgprs.insert(*reg);
@@ -2024,7 +2049,8 @@ pub(super) fn plan_program(
                                 }
                             }
                         }
-                        DsLdsOp::Atomic { returns_value, .. } => {
+                        DsPlanOp::Lowerable(DsLdsOp::Atomic { returns_value, .. })
+                        | DsPlanOp::SignedAtomic { returns_value, .. } => {
                             uses_lds = true;
                             uses_lds_atomics = true;
                             vgprs.insert(*data0);
@@ -2036,14 +2062,14 @@ pub(super) fn plan_program(
                                 written_vgprs.insert(*vdst);
                             }
                         }
-                        DsLdsOp::Swizzle => {
+                        DsPlanOp::Lowerable(DsLdsOp::Swizzle) => {
                             if !subgroups_active {
                                 uses_wave_lds = true;
                             }
                             vgprs.insert(*vdst);
                             written_vgprs.insert(*vdst);
                         }
-                        DsLdsOp::Permute => {
+                        DsPlanOp::Lowerable(DsLdsOp::Permute) => {
                             uses_wave_lds = true;
                             vgprs.insert(*data0);
                             if !written_vgprs.contains(data0) {
@@ -2052,7 +2078,7 @@ pub(super) fn plan_program(
                             vgprs.insert(*vdst);
                             written_vgprs.insert(*vdst);
                         }
-                        DsLdsOp::BPermute => {
+                        DsPlanOp::Lowerable(DsLdsOp::BPermute) => {
                             if !subgroups_active {
                                 uses_wave_lds = true;
                             }
@@ -2060,6 +2086,55 @@ pub(super) fn plan_program(
                             if !written_vgprs.contains(data0) {
                                 read_before_write_vgprs.insert(*data0);
                             }
+                            vgprs.insert(*vdst);
+                            written_vgprs.insert(*vdst);
+                        }
+                        DsPlanOp::Write2B64 { .. } => {
+                            uses_lds = true;
+                            for &base in &[data0, data1] {
+                                for k in 0..2u8 {
+                                    if let Some(reg) = checked_vgpr_reg(*base, k) {
+                                        vgprs.insert(reg);
+                                        if !written_vgprs.contains(&reg) {
+                                            read_before_write_vgprs.insert(reg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DsPlanOp::Read2B64 { .. } => {
+                            uses_lds = true;
+                            for k in 0..4u8 {
+                                if let Some(reg) = checked_vgpr_reg(*vdst, k) {
+                                    vgprs.insert(reg);
+                                    written_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                        DsPlanOp::WriteD16Hi | DsPlanOp::WriteAddTid => {
+                            uses_lds = true;
+                            vgprs.insert(*data0);
+                            if !written_vgprs.contains(data0) {
+                                read_before_write_vgprs.insert(*data0);
+                            }
+                        }
+                        DsPlanOp::ReadD16 { .. } => {
+                            // Packed D16 LDS reads preserve the untouched 16-bit half of `vdst`.
+                            uses_lds = true;
+                            vgprs.insert(*vdst);
+                            if !written_vgprs.contains(vdst) {
+                                read_before_write_vgprs.insert(*vdst);
+                            }
+                            written_vgprs.insert(*vdst);
+                        }
+                        DsPlanOp::Append | DsPlanOp::OrderedCount => {
+                            uses_lds = true;
+                            uses_lds_atomics = true;
+                            vgprs.insert(*vdst);
+                            written_vgprs.insert(*vdst);
+                        }
+                        DsPlanOp::ReadAddTid => {
+                            uses_lds = true;
                             vgprs.insert(*vdst);
                             written_vgprs.insert(*vdst);
                         }
@@ -3020,6 +3095,258 @@ pub(super) fn plan_program(
         atomic_only_storage_keys,
         bounded_only_storage_tex_keys,
         duplicate_bindings_folded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2::{analyze_instructions, decode_program};
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn enc_sopp(op: u8, simm16: u16) -> u32 {
+        (0b1011_1111_1u32 << 23) | (u32::from(op & 0x7F) << 16) | u32::from(simm16)
+    }
+
+    fn enc_vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        let w0 = (0b1101_01u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(vdst);
+        let w1 = u32::from(src0 & 0x1FF)
+            | (u32::from(src1 & 0x1FF) << 9)
+            | (u32::from(src2 & 0x1FF) << 18);
+        [w0, w1]
+    }
+
+    fn enc_ds(
+        op: u8,
+        offset0: u8,
+        offset1: u8,
+        addr: u8,
+        data0: u8,
+        data1: u8,
+        vdst: u8,
+    ) -> [u32; 2] {
+        let w0 = (0b1101_10u32 << 26)
+            | (u32::from(op) << 18)
+            | (u32::from(offset1) << 8)
+            | u32::from(offset0);
+        let w1 = (u32::from(vdst) << 24)
+            | (u32::from(data1) << 16)
+            | (u32::from(data0) << 8)
+            | u32::from(addr);
+        [w0, w1]
+    }
+
+    fn enc_mubuf(
+        op: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        soffset: u8,
+    ) -> [u32; 2] {
+        let w0 = (0b1110_00u32 << 26)
+            | (u32::from(op & 0x7F) << 18)
+            | (u32::from(idxen) << 13)
+            | (u32::from(offen) << 12)
+            | u32::from(offset & 0xFFF);
+        let w1 = (u32::from(soffset) << 24)
+            | (u32::from(srsrc & 0x1F) << 16)
+            | (u32::from(vdata) << 8)
+            | u32::from(vaddr);
+        [w0, w1]
+    }
+
+    fn enc_mtbuf(
+        op: u8,
+        format: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        soffset: u8,
+    ) -> [u32; 2] {
+        let w0 = (0b1110_10u32 << 26)
+            | (u32::from(format & 0x7F) << 19)
+            | (u32::from(op & 0x7) << 16)
+            | (u32::from(idxen) << 13)
+            | (u32::from(offen) << 12)
+            | u32::from(offset & 0xFFF);
+        let w1 = (u32::from(soffset) << 24)
+            | (u32::from(srsrc & 0x1F) << 16)
+            | (u32::from(vdata) << 8)
+            | u32::from(vaddr)
+            | (u32::from((op >> 3) & 1) << 21);
+        [w0, w1]
+    }
+
+    fn enc_exp_pos0(v0: u8, v1: u8, v2: u8, v3: u8) -> [u32; 2] {
+        let w0 = (0b1111_10u32 << 26) | (1u32 << 11) | (12u32 << 4) | 0xF;
+        let w1 = (u32::from(v3) << 24)
+            | (u32::from(v2) << 16)
+            | (u32::from(v1) << 8)
+            | u32::from(v0);
+        [w0, w1]
+    }
+
+    fn plan_words(words: &[u32], stage: Rdna2StageOverride) -> ProgramPlan {
+        let bytes = words_to_bytes(words);
+        let insts = decode_program(&bytes);
+        let summary = analyze_instructions(&bytes, &insts);
+        let opts = Rdna2TranslateOptions {
+            stage,
+            ..Default::default()
+        };
+        plan_program(&bytes, &summary, &insts, &opts)
+    }
+
+    #[test]
+    fn plan_vop3_0x373_records_src2_vgpr_and_sgpr() {
+        let mut words = Vec::new();
+        // v_mad_u32_u16 v5, 1, 2, v19
+        words.extend_from_slice(&enc_vop3(0x373, 5, 129, 130, 256 + 19));
+        // v_mad_u32_u16 v6, 1, 2, s11
+        words.extend_from_slice(&enc_vop3(0x373, 6, 129, 130, 11));
+        words.push(enc_sopp(0x01, 0));
+
+        let plan = plan_words(&words, Rdna2StageOverride::Compute);
+        assert!(plan.vgprs.contains(&19), "src2 VGPR v19 must be planned");
+        assert!(plan.sgprs.contains(&11), "src2 SGPR s11 must be planned");
+    }
+
+    #[test]
+    fn plan_wave2_ds_ops_track_lds_atomics_m0_and_vgpr_counts() {
+        // 1) ds_write2_b64 (0x4E): reads addr v2, data0 v[10:11], data1 v[14:15]
+        let mut w_w2 = Vec::new();
+        w_w2.extend_from_slice(&enc_ds(0x4E, 0, 1, 2, 10, 14, 0));
+        w_w2.push(enc_sopp(0x01, 0));
+        let p_w2 = plan_words(&w_w2, Rdna2StageOverride::Compute);
+        assert!(p_w2.uses_lds);
+        assert!(!p_w2.uses_lds_atomics);
+        for reg in [2u8, 10, 11, 14, 15] {
+            assert!(p_w2.vgprs.contains(&reg), "ds_write2_b64 missing v{reg}");
+        }
+
+        // 2) ds_write2st64_b64 (0x4F): reads addr v3, data0 v[20:21], data1 v[24:25]
+        let mut w_w2s = Vec::new();
+        w_w2s.extend_from_slice(&enc_ds(0x4F, 0, 1, 3, 20, 24, 0));
+        w_w2s.push(enc_sopp(0x01, 0));
+        let p_w2s = plan_words(&w_w2s, Rdna2StageOverride::Compute);
+        assert!(p_w2s.uses_lds);
+        for reg in [3u8, 20, 21, 24, 25] {
+            assert!(p_w2s.vgprs.contains(&reg), "ds_write2st64_b64 missing v{reg}");
+        }
+
+        // 3) ds_read2_b64 (0x77): reads addr v4, writes v[30:33]
+        let mut w_r2 = Vec::new();
+        w_r2.extend_from_slice(&enc_ds(0x77, 0, 1, 4, 0, 0, 30));
+        w_r2.push(enc_sopp(0x01, 0));
+        let p_r2 = plan_words(&w_r2, Rdna2StageOverride::Compute);
+        assert!(p_r2.uses_lds);
+        for reg in [4u8, 30, 31, 32, 33] {
+            assert!(p_r2.vgprs.contains(&reg), "ds_read2_b64 missing v{reg}");
+        }
+
+        // 4) ds_append (0x3E): M0-based atomic, writes v12, does NOT read addr v9
+        let mut w_app = Vec::new();
+        w_app.extend_from_slice(&enc_ds(0x3E, 4, 0, 9, 0, 0, 12));
+        w_app.push(enc_sopp(0x01, 0));
+        let p_app = plan_words(&w_app, Rdna2StageOverride::Compute);
+        assert!(p_app.uses_lds);
+        assert!(p_app.uses_lds_atomics);
+        assert!(p_app.needs_m0);
+        assert!(p_app.vgprs.contains(&12));
+        assert!(!p_app.vgprs.contains(&9), "ds_append does not read addr VGPR");
+
+        // 5) ds_write_b16_d16_hi (0xA1) + ds_read_u16_d16 (0xA6) + ds_read_u16_d16_hi (0xA7)
+        let mut w_d16 = Vec::new();
+        w_d16.extend_from_slice(&enc_ds(0xA1, 0, 0, 5, 6, 0, 0));
+        w_d16.extend_from_slice(&enc_ds(0xA6, 0, 0, 5, 0, 0, 7));
+        w_d16.extend_from_slice(&enc_ds(0xA7, 2, 0, 5, 0, 0, 8));
+        w_d16.push(enc_sopp(0x01, 0));
+        let p_d16 = plan_words(&w_d16, Rdna2StageOverride::Compute);
+        assert!(p_d16.uses_lds);
+        assert!(!p_d16.uses_lds_atomics);
+        for reg in [5u8, 6, 7, 8] {
+            assert!(p_d16.vgprs.contains(&reg), "D16 DS op missing v{reg}");
+        }
+
+        // 6) Signed ds_min_i32 (0x05) & ds_max_rtn_i32 (0x26)
+        let mut w_sgn = Vec::new();
+        w_sgn.extend_from_slice(&enc_ds(0x05, 0, 0, 2, 3, 0, 0));
+        w_sgn.extend_from_slice(&enc_ds(0x26, 4, 0, 2, 4, 0, 9));
+        w_sgn.push(enc_sopp(0x01, 0));
+        let p_sgn = plan_words(&w_sgn, Rdna2StageOverride::Compute);
+        assert!(p_sgn.uses_lds);
+        assert!(p_sgn.uses_lds_atomics);
+        for reg in [2u8, 3, 4, 9] {
+            assert!(p_sgn.vgprs.contains(&reg), "signed DS atomic missing v{reg}");
+        }
+    }
+
+    #[test]
+    fn plan_vertex_mubuf_buffer_store_dwordx3_classifies_as_storage_buffer() {
+        // Vertex shader executing an unresolved-slot `buffer_store_dwordx3` (0x1F) with
+        // offen=true (vaddr=v3 -> SV_InstanceID!), vdata=v[10:12], srsrc=s[12:15] (slot 3),
+        // soffset=s7, plus exp pos0 + s_endpgm.
+        let mut words = Vec::new();
+        words.extend_from_slice(&enc_mubuf(0x1F, 16, true, false, 3, 10, 3, 7));
+        words.extend_from_slice(&enc_exp_pos0(0, 0, 0, 0));
+        words.push(enc_sopp(0x01, 0));
+
+        let plan = plan_words(&words, Rdna2StageOverride::Vertex);
+        assert!(
+            plan.vertex_storage_buf_insts.contains(&0),
+            "vertex buffer_store_dwordx3 must be marked in vertex_storage_buf_insts"
+        );
+        assert!(
+            !plan.has_buffer_fetch,
+            "vertex store must not masquerade as IA vertex buffer fetch"
+        );
+        assert_eq!(plan.vertex_input_mode, VertexInputMode::VertexIndex);
+        assert_eq!(plan.storage_buf_slots.len(), 1);
+        assert_eq!(plan.storage_buf_slots[0].key, ResourceKey::RawSlot(3));
+        assert!(
+            !plan.storage_buf_slots[0].writable,
+            "WebGPU forbids writable storage buffers in vertex stage"
+        );
+        for reg in [3u8, 10, 11, 12] {
+            assert!(plan.vgprs.contains(&reg), "missing vertex store VGPR v{reg}");
+        }
+        assert!(plan.sgprs.contains(&7), "missing vertex store soffset s7");
+        assert!(
+            plan.vs_uses_instance_index,
+            "vertex store reading v3 as vaddr must set vs_uses_instance_index"
+        );
+    }
+
+    #[test]
+    fn plan_vertex_mtbuf_store_classifies_as_storage_buffer() {
+        // Vertex shader with `tbuffer_store_format_xyz` (MTBUF op 0x06) on raw slot 2.
+        let mut words = Vec::new();
+        words.extend_from_slice(&enc_mtbuf(0x06, 74, 0, true, false, 1, 14, 2, 0x7D));
+        words.extend_from_slice(&enc_exp_pos0(0, 0, 0, 0));
+        words.push(enc_sopp(0x01, 0));
+
+        let plan = plan_words(&words, Rdna2StageOverride::Vertex);
+        assert!(plan.vertex_storage_buf_insts.contains(&0));
+        assert!(!plan.has_buffer_fetch);
+        assert_eq!(plan.storage_buf_slots.len(), 1);
+        assert_eq!(plan.storage_buf_slots[0].key, ResourceKey::RawSlot(2));
+        assert!(!plan.storage_buf_slots[0].writable);
+        for reg in [1u8, 14, 15, 16] {
+            assert!(plan.vgprs.contains(&reg), "missing vertex mtbuf store VGPR v{reg}");
+        }
     }
 }
 

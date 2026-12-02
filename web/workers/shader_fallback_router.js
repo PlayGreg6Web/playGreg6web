@@ -48,6 +48,7 @@
   const DEFAULT_TOP_MISSING_LIMIT = 16;
   const DEFAULT_MISSING_SUMMARY_TOP_LIMIT = 32;
   const MAX_INTERSTAGE_FALLBACK_VS_CACHE = 128;
+  const MAX_TARGET_FALLBACK_FS_CACHE = 128;
   const SAFE_REASON_TOKEN_REGEX = /^[a-z][a-z0-9_]{0,63}$/;
   const RE_HEX_U64 = /^[0-9a-fA-F]{1,16}$/;
   const RE_HEX_0X_U64 = /^0[xX][0-9a-fA-F]{1,16}$/;
@@ -461,9 +462,14 @@
   ]);
 
   const interstageFallbackVsCache = new Map();
+  const targetFallbackFsCache = new Map();
+  const VALID_INTERP_MODES = new Set(['perspective', 'linear', 'flat']);
+  const VALID_INTERP_SAMPLINGS = new Set(['center', 'centroid', 'sample']);
+  const VALID_FLAT_SAMPLINGS = new Set(['first', 'either']);
 
   function resetFallbackCaches() {
     interstageFallbackVsCache.clear();
+    targetFallbackFsCache.clear();
   }
 
   function normalizeScalarZeroHelper(typeStr) {
@@ -510,11 +516,12 @@
   }
 
   function normalizeInterpAttrHelper(rawInterp, canonicalType) {
+    const isInt = isIntegerIoTypeHelper(canonicalType);
     if (typeof rawInterp === 'string' && rawInterp.length > 0) {
       if (rawInterp === '@interpolate(flat)' || rawInterp === 'flat') {
         return '@interpolate(flat)';
       }
-      if (rawInterp === '@interpolate(linear)' || rawInterp === 'linear') {
+      if (!isInt && (rawInterp === '@interpolate(linear)' || rawInterp === 'linear')) {
         return '@interpolate(linear)';
       }
       const trimmed = rawInterp.trim();
@@ -529,17 +536,32 @@
         if (parts.length > 0) {
           const mode = parts[0];
           const sampling = parts.length > 1 ? parts[1] : null;
-          if (mode === 'perspective' && (!sampling || sampling === 'center') && !isIntegerIoTypeHelper(canonicalType)) {
-            return null;
+          if (isInt) {
+            if (mode === 'flat' && sampling && VALID_FLAT_SAMPLINGS.has(sampling)) {
+              return `@interpolate(flat, ${sampling})`;
+            }
+            return '@interpolate(flat)';
           }
-          if (mode === 'linear' && (!sampling || sampling === 'center')) {
-            return '@interpolate(linear)';
+          if (VALID_INTERP_MODES.has(mode)) {
+            if (mode === 'flat') {
+              return sampling && VALID_FLAT_SAMPLINGS.has(sampling)
+                ? `@interpolate(flat, ${sampling})`
+                : '@interpolate(flat)';
+            }
+            if (mode === 'perspective' && (!sampling || sampling === 'center')) {
+              return null;
+            }
+            if (mode === 'linear' && (!sampling || sampling === 'center')) {
+              return '@interpolate(linear)';
+            }
+            return sampling && VALID_INTERP_SAMPLINGS.has(sampling)
+              ? `@interpolate(${mode}, ${sampling})`
+              : `@interpolate(${mode})`;
           }
-          return sampling ? `@interpolate(${mode}, ${sampling})` : `@interpolate(${mode})`;
         }
       }
     }
-    if (isIntegerIoTypeHelper(canonicalType)) {
+    if (isInt) {
       return '@interpolate(flat)';
     }
     return null;
@@ -680,8 +702,12 @@
 
     const structFields = ['    @builtin(position) position: vec4<f32>,'];
     const assignLines = [];
+    let usesF16 = false;
     for (let i = 0; i < sortedLocs.length; i += 1) {
       const entry = sortedLocs[i];
+      if (entry.type === 'f16' || entry.type.includes('<f16>')) {
+        usesF16 = true;
+      }
       const fieldName = `param_${entry.location}_`;
       const attrPart = entry.interpolateAttr
         ? `@location(${entry.location}) ${entry.interpolateAttr}`
@@ -691,6 +717,7 @@
     }
 
     const built = [
+      ...(usesF16 ? ['enable f16;', ''] : []),
       'struct VsOut {',
       ...structFields,
       '};',
@@ -718,6 +745,138 @@
       }
     }
     interstageFallbackVsCache.set(sigKey, built);
+    return built;
+  }
+
+  function classifyColorTargetScalarKind(format) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') {
+      return null;
+    }
+    const lower = format.trim().toLowerCase();
+    if (lower.length === 0 || lower === 'undefined') {
+      return null;
+    }
+    if (lower.endsWith('uint')) {
+      return 'u32';
+    }
+    if (lower.endsWith('sint')) {
+      return 'i32';
+    }
+    return 'f32';
+  }
+
+  /**
+   * Build a valid Naga/Tint fallback fragment WGSL shader whose `@location(N)` outputs match
+   * the active render pass color target formats (float/unorm/srgb -> `vec4<f32>`,
+   * `*uint` -> `vec4<u32>`, `*sint` -> `vec4<i32>`, MRT with holes -> `struct FsOut`).
+   * Returns `null` for depth-only passes (`colorFormats` empty or all-null) unless
+   * `options.allowEmpty === true`.
+   *
+   * @param {Array<string | null | undefined> | null | undefined} colorFormats
+   * @param {{ entryPoint?: string, allowEmpty?: boolean }} [options]
+   * @returns {string | null}
+   */
+  function buildFallbackFragmentWgslForTargets(colorFormats, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const entryPoint =
+      typeof opts.entryPoint === 'string' && RE_VALID_IDENT.test(opts.entryPoint)
+        ? opts.entryPoint
+        : 'fs_main';
+
+    if (!Array.isArray(colorFormats) || colorFormats.length === 0) {
+      return opts.allowEmpty === true ? `@fragment\nfn ${entryPoint}() {}\n` : null;
+    }
+
+    const maxTargets = Math.min(colorFormats.length, 8);
+    let sigKey = entryPoint;
+    let activeCount = 0;
+    let firstLoc = -1;
+    let firstKind = null;
+    const activeKinds = new Array(maxTargets);
+
+    for (let i = 0; i < maxTargets; i += 1) {
+      const kind = classifyColorTargetScalarKind(colorFormats[i]);
+      activeKinds[i] = kind;
+      sigKey += `|${kind || '_'}`;
+      if (kind !== null) {
+        if (firstLoc === -1) {
+          firstLoc = i;
+          firstKind = kind;
+        }
+        activeCount += 1;
+      }
+    }
+
+    if (activeCount === 0) {
+      return opts.allowEmpty === true ? `@fragment\nfn ${entryPoint}() {}\n` : null;
+    }
+
+    if (activeCount === 1 && firstLoc === 0 && firstKind === 'f32' && entryPoint === 'fs_main') {
+      return BUILTIN_FALLBACK_WGSL.fragment;
+    }
+
+    const cached = targetFallbackFsCache.get(sigKey);
+    if (cached !== undefined) {
+      if (targetFallbackFsCache.size > 1) {
+        targetFallbackFsCache.delete(sigKey);
+        targetFallbackFsCache.set(sigKey, cached);
+      }
+      return cached;
+    }
+
+    let built;
+    if (activeCount === 1) {
+      const retType = `vec4<${firstKind}>`;
+      const retExpr =
+        firstKind === 'u32'
+          ? 'vec4<u32>(0u, 0u, 0u, 1u)'
+          : firstKind === 'i32'
+            ? 'vec4<i32>(0i, 0i, 0i, 1i)'
+            : 'vec4<f32>(0.05, 0.07, 0.11, 1.0)';
+      built = [
+        '@fragment',
+        `fn ${entryPoint}() -> @location(${firstLoc}) ${retType} {`,
+        `    return ${retExpr};`,
+        '}',
+        '',
+      ].join('\n');
+    } else {
+      const fields = [];
+      const assigns = [];
+      for (let i = 0; i < maxTargets; i += 1) {
+        const kind = activeKinds[i];
+        if (kind === null) continue;
+        fields.push(`    @location(${i}) target_${i}: vec4<${kind}>,`);
+        const expr =
+          kind === 'u32'
+            ? 'vec4<u32>(0u, 0u, 0u, 1u)'
+            : kind === 'i32'
+              ? 'vec4<i32>(0i, 0i, 0i, 1i)'
+              : 'vec4<f32>(0.05, 0.07, 0.11, 1.0)';
+        assigns.push(`    out.target_${i} = ${expr};`);
+      }
+      built = [
+        'struct FsOut {',
+        ...fields,
+        '};',
+        '',
+        '@fragment',
+        `fn ${entryPoint}() -> FsOut {`,
+        '    var out: FsOut;',
+        ...assigns,
+        '    return out;',
+        '}',
+        '',
+      ].join('\n');
+    }
+
+    if (targetFallbackFsCache.size >= MAX_TARGET_FALLBACK_FS_CACHE) {
+      const oldestKey = targetFallbackFsCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        targetFallbackFsCache.delete(oldestKey);
+      }
+    }
+    targetFallbackFsCache.set(sigKey, built);
     return built;
   }
 
@@ -3726,6 +3885,22 @@
     }
 
     /**
+     * Handle WebGPU device loss: clears negative compile-failure entries, memoized resolve
+     * cache, summary cache, and generated fallback WGSL caches so recovery on a fresh
+     * GPUDevice recompiles cleanly, while preserving configured `packLoader`, `fallbackHashes`,
+     * and registered real shaders.
+     */
+    onDeviceLost() {
+      this._compileFailures.clear();
+      this._clearResolveCache();
+      this._summaryVersion += 1;
+      this._summaryCache.clear();
+      this._summaryUniqueCountsCache = null;
+      this._summaryCacheVersion = this._summaryVersion;
+      resetFallbackCaches();
+    }
+
+    /**
      * Idempotently clears all caches, telemetry, real-shader registrations, and
      * external pack/fallback references on worker shutdown or device teardown.
      */
@@ -3743,11 +3918,13 @@
       this._cachedFallbackHex[3] = null;
       this._hasAnyFallbackHash = false;
       this._capturePackStamp();
+      resetFallbackCaches();
     }
   }
 
   ShaderFallbackRouter.getBuiltInFallbackProfiles = getBuiltInFallbackProfiles;
   ShaderFallbackRouter.buildInterstageFallbackVertexWgsl = buildInterstageFallbackVertexWgsl;
+  ShaderFallbackRouter.buildFallbackFragmentWgslForTargets = buildFallbackFragmentWgslForTargets;
 
   const exportedApi = Object.freeze({
     SHADER_STAGE,
@@ -3764,6 +3941,8 @@
     DEFAULT_MAX_COMPILE_FAILURE_ENTRIES,
     DEFAULT_TOP_MISSING_LIMIT,
     DEFAULT_MISSING_SUMMARY_TOP_LIMIT,
+    MAX_INTERSTAGE_FALLBACK_VS_CACHE,
+    MAX_TARGET_FALLBACK_FS_CACHE,
     normalizeShaderHash,
     formatShaderHash,
     normalizeStage,
@@ -3773,6 +3952,7 @@
     selectDeterministicFallbackProfile,
     getBuiltInFallbackProfiles,
     buildInterstageFallbackVertexWgsl,
+    buildFallbackFragmentWgslForTargets,
     resetFallbackCaches,
     ShaderFallbackRouter,
   });

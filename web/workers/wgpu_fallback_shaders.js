@@ -55,6 +55,157 @@
   const FALLBACK_UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
   const _varRefReCache = new Map();
   const _bgInspectScratch = { hasCbv: false, hasTexture: false, hasSampler: false };
+  const _passTargetSpecScratch = {
+    colorFormats: null,
+    depthFormat: null,
+    sampleCount: 1,
+    passSig: '',
+    hasIntegerSlot0: false,
+    hasActiveColor: false,
+    isDepthOnly: false,
+  };
+  const _singleColorFormatScratch = [''];
+
+  function isIntegerColorFormatLocal(fmt) {
+    if (typeof fmt !== 'string' || fmt.length < 5) {
+      return false;
+    }
+    return fmt.endsWith('uint') || fmt.endsWith('sint');
+  }
+
+  function buildTargetCompatibleFallbackFsWgsl(colorFormats) {
+    const routerApi =
+      typeof globalThis !== 'undefined' && globalThis.PlayGta6ShaderFallbackRouter
+        ? globalThis.PlayGta6ShaderFallbackRouter
+        : null;
+    if (routerApi && typeof routerApi.buildFallbackFragmentWgslForTargets === 'function') {
+      return routerApi.buildFallbackFragmentWgslForTargets(colorFormats);
+    }
+    if (!Array.isArray(colorFormats) || colorFormats.length === 0) {
+      return null;
+    }
+    const maxTargets = Math.min(colorFormats.length, 8);
+    const fields = [];
+    const assigns = [];
+    let firstLoc = -1;
+    let firstKind = null;
+    for (let i = 0; i < maxTargets; i += 1) {
+      const fmt = colorFormats[i];
+      if (typeof fmt !== 'string' || fmt.length === 0 || fmt === 'undefined') continue;
+      const kind = fmt.endsWith('uint') ? 'u32' : fmt.endsWith('sint') ? 'i32' : 'f32';
+      if (firstLoc === -1) {
+        firstLoc = i;
+        firstKind = kind;
+      }
+      fields.push(`    @location(${i}) target_${i}: vec4<${kind}>,`);
+      assigns.push(
+        kind === 'u32'
+          ? `    out.target_${i} = vec4<u32>(0u, 0u, 0u, 1u);`
+          : kind === 'i32'
+            ? `    out.target_${i} = vec4<i32>(0i, 0i, 0i, 1i);`
+            : `    out.target_${i} = vec4<f32>(0.05, 0.07, 0.11, 1.0);`
+      );
+    }
+    if (fields.length === 0) {
+      return null;
+    }
+    if (fields.length === 1) {
+      const expr =
+        firstKind === 'u32'
+          ? 'vec4<u32>(0u, 0u, 0u, 1u)'
+          : firstKind === 'i32'
+            ? 'vec4<i32>(0i, 0i, 0i, 1i)'
+            : 'vec4<f32>(0.05, 0.07, 0.11, 1.0)';
+      return `@fragment\nfn fs_main() -> @location(${firstLoc}) vec4<${firstKind}> {\n    return ${expr};\n}\n`;
+    }
+    return `struct FsOut {\n${fields.join('\n')}\n};\n\n@fragment\nfn fs_main() -> FsOut {\n    var out: FsOut;\n${assigns.join('\n')}\n    return out;\n}\n`;
+  }
+
+  function resolveActivePassTargetSpecInto(processor, pipeMeta, out) {
+    let rawColorFormats = null;
+    let depthFormat = null;
+    let sampleCount = 1;
+
+    const passInfo =
+      processor && processor._activeRenderPassInfo && typeof processor._activeRenderPassInfo === 'object'
+        ? processor._activeRenderPassInfo
+        : null;
+    const rsAttach =
+      processor &&
+      processor._renderStateExt &&
+      processor._renderStateExt._scratchAttachmentSizes &&
+      typeof processor._renderStateExt._scratchAttachmentSizes === 'object'
+        ? processor._renderStateExt._scratchAttachmentSizes
+        : null;
+
+    if (passInfo && Array.isArray(passInfo.colorFormats)) {
+      rawColorFormats = passInfo.colorFormats;
+    } else if (
+      rsAttach &&
+      Array.isArray(rsAttach.colorFormats) &&
+      (rsAttach.colorFormats.length > 0 || typeof rsAttach.depthFormat === 'string')
+    ) {
+      rawColorFormats = rsAttach.colorFormats;
+    } else if (pipeMeta && Array.isArray(pipeMeta.colorFormats)) {
+      rawColorFormats = pipeMeta.colorFormats;
+    }
+
+    if (passInfo && typeof passInfo.depthFormat === 'string' && passInfo.depthFormat.length > 0) {
+      depthFormat = passInfo.depthFormat;
+    } else if (rsAttach && typeof rsAttach.depthFormat === 'string' && rsAttach.depthFormat.length > 0) {
+      depthFormat = rsAttach.depthFormat;
+    } else if (
+      pipeMeta &&
+      typeof pipeMeta.depthStencilFormat === 'string' &&
+      pipeMeta.depthStencilFormat.length > 0
+    ) {
+      depthFormat = pipeMeta.depthStencilFormat;
+    }
+
+    const rawSample =
+      passInfo && typeof passInfo.sampleCount === 'number'
+        ? passInfo.sampleCount
+        : rsAttach && typeof rsAttach.sampleCount === 'number'
+          ? rsAttach.sampleCount
+          : pipeMeta && typeof pipeMeta.sampleCount === 'number'
+            ? pipeMeta.sampleCount
+            : 1;
+    if (Number.isInteger(rawSample) && rawSample >= 4) {
+      sampleCount = 4;
+    }
+
+    if (rawColorFormats === null) {
+      const fallbackFmt =
+        typeof processor._getRenderTargetFormat === 'function'
+          ? processor._getRenderTargetFormat()
+          : 'bgra8unorm';
+      _singleColorFormatScratch[0] = fallbackFmt;
+      rawColorFormats = _singleColorFormatScratch;
+    }
+
+    let hasActiveColor = false;
+    let sigColors = '';
+    for (let i = 0; i < rawColorFormats.length; i += 1) {
+      const fmt = rawColorFormats[i];
+      if (i > 0) sigColors += ',';
+      if (typeof fmt === 'string' && fmt.length > 0 && fmt !== 'undefined') {
+        sigColors += fmt;
+        hasActiveColor = true;
+      } else {
+        sigColors += '_';
+      }
+    }
+
+    out.colorFormats = rawColorFormats;
+    out.depthFormat = depthFormat;
+    out.sampleCount = sampleCount;
+    out.hasActiveColor = hasActiveColor;
+    out.isDepthOnly = !hasActiveColor && depthFormat !== null;
+    out.hasIntegerSlot0 =
+      rawColorFormats.length > 0 && isIntegerColorFormatLocal(rawColorFormats[0]);
+    out.passSig = `${sigColors}|d:${depthFormat || ''}|s:${sampleCount}`;
+    return out;
+  }
 
   function getCachedVarRefRe(varName) {
     let re = _varRefReCache.get(varName);
@@ -1277,15 +1428,33 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       }
 
       let tail = i;
-      while (tail < len && (wgsl.charCodeAt(tail) === 0x20 || wgsl.charCodeAt(tail) === 0x09)) {
-        tail += 1;
-      }
-      if (
-        tail + 1 < len &&
-        wgsl.charCodeAt(tail) === 0x2f &&
-        wgsl.charCodeAt(tail + 1) === 0x2f
-      ) {
-        tail = skipRtWgslCommentAt(wgsl, tail);
+      let consumedComment = false;
+      while (tail < len) {
+        let ws = tail;
+        while (ws < len && (wgsl.charCodeAt(ws) === 0x20 || wgsl.charCodeAt(ws) === 0x09)) {
+          ws += 1;
+        }
+        if (ws + 1 < len && wgsl.charCodeAt(ws) === 0x2f) {
+          const c1 = wgsl.charCodeAt(ws + 1);
+          if (c1 === 0x2f) {
+            tail = skipRtWgslCommentAt(wgsl, ws);
+            consumedComment = true;
+            break;
+          }
+          if (c1 === 0x2a) {
+            const afterBlock = skipRtWgslCommentAt(wgsl, ws);
+            const nlIdx = wgsl.indexOf('\n', ws);
+            if (nlIdx === -1 || nlIdx >= afterBlock) {
+              tail = afterBlock;
+              consumedComment = true;
+              continue;
+            }
+          }
+        }
+        if (ws < len && (wgsl.charCodeAt(ws) === 0x0d || wgsl.charCodeAt(ws) === 0x0a)) {
+          tail = ws;
+        }
+        break;
       }
       if (tail < len && wgsl.charCodeAt(tail) === 0x0d) {
         tail += 1;
@@ -1295,6 +1464,8 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         i = tail;
       } else if (tail < len && wgsl.charCodeAt(tail) === 0x0a) {
         i = tail + 1;
+      } else if (consumedComment) {
+        i = tail;
       }
 
       lastDirectiveEnd = i;
@@ -1421,12 +1592,37 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     return result;
   }
 
-  function clearCaches() {
-    _varRefReCache.clear();
+  function clearInlineRtPreludeCache() {
     _inlineRtPreludeCache.clear();
     _inlineRtPreludeCacheChars = 0;
     _inlineRtPreludeCacheHits = 0;
     _inlineRtPreludeCacheMisses = 0;
+  }
+
+  function getInlineRtPreludeCacheStats() {
+    return {
+      entries: _inlineRtPreludeCache.size,
+      maxEntries: MAX_INLINE_RT_PRELUDE_CACHE_ENTRIES,
+      cachedChars: _inlineRtPreludeCacheChars,
+      maxChars: MAX_INLINE_RT_PRELUDE_CACHE_CHARS,
+      hits: _inlineRtPreludeCacheHits,
+      misses: _inlineRtPreludeCacheMisses,
+    };
+  }
+
+  const INLINE_RT_ARENA_GROUP_INDEX = 3;
+  const INLINE_RT_ARENA_BINDINGS = Object.freeze([
+    Object.freeze({ group: 3, binding: 16, name: 'pg6_arena0', bufferType: 'storage' }),
+    Object.freeze({ group: 3, binding: 17, name: 'pg6_arena1', bufferType: 'storage' }),
+    Object.freeze({ group: 3, binding: 18, name: 'pg6_arena2', bufferType: 'storage' }),
+    Object.freeze({ group: 3, binding: 19, name: 'pg6_arena3', bufferType: 'storage' }),
+    Object.freeze({ group: 3, binding: 20, name: 'pg6_arena_dir', bufferType: 'read-only-storage' }),
+    Object.freeze({ group: 3, binding: 21, name: 'pg6_rt_stats', bufferType: 'storage' }),
+  ]);
+
+  function clearCaches() {
+    _varRefReCache.clear();
+    clearInlineRtPreludeCache();
     if (cachedRtBvhPreludeApi && typeof cachedRtBvhPreludeApi.clearRtBvhPreludeCache === 'function') {
       cachedRtBvhPreludeApi.clearRtBvhPreludeCache();
     }
@@ -1447,8 +1643,12 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
   const INLINE_RT_BVH_PRELUDE_API = Object.freeze({
     RT_BVH_PRELUDE_VERSION: INLINE_RT_BVH_PRELUDE_VERSION,
     RT_BVH_PRELUDE_WGSL: INLINE_RT_BVH_PRELUDE_WGSL,
+    RT_ARENA_GROUP_INDEX: INLINE_RT_ARENA_GROUP_INDEX,
+    RT_ARENA_BINDINGS: INLINE_RT_ARENA_BINDINGS,
     needsRtBvhPrelude: needsRtBvhPreludeInline,
     applyRtBvhPrelude: applyRtBvhPreludeInline,
+    clearRtBvhPreludeCache: clearInlineRtPreludeCache,
+    getRtBvhPreludeCacheStats: getInlineRtPreludeCacheStats,
   });
 
   const MAX_RT_BVH_PRELUDE_IMPORT_ATTEMPTS = 3;
@@ -2123,7 +2323,8 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         return null;
       }
 
-      const cacheKey = `${pipeMeta.id}|${canonicalProfile}`;
+      const passSpec = resolveActivePassTargetSpecInto(processor, pipeMeta, _passTargetSpecScratch);
+      const cacheKey = `${pipeMeta.id}|${canonicalProfile}|${passSpec.passSig}`;
       if (processor._specializedFallbackPipelines.has(cacheKey)) {
         const hit = processor._specializedFallbackPipelines.get(cacheKey);
         processor._specializedFallbackPipelines.delete(cacheKey);
@@ -2137,8 +2338,8 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         return null;
       }
 
-      const getOrCreateFallbackStageModule = (stageKey, code) => {
-        const modKey = `${stageKey}:${canonicalProfile}`;
+      const getOrCreateFallbackStageModule = (stageKey, code, extraKey = '') => {
+        const modKey = extraKey ? `${stageKey}:${canonicalProfile}:${extraKey}` : `${stageKey}:${canonicalProfile}`;
         const cachedMod = processor._specializedFallbackShaderModules.get(modKey);
         if (cachedMod && cachedMod.code === code) {
           return cachedMod.module;
@@ -2187,27 +2388,44 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
 
       let fsModule = fsOrig ? fsOrig.module : null;
       let fsEntryPoint = fsOrig ? fsOrig.entryPoint || 'fs_main' : 'fs_main';
+      let fsTargetSynthesized = false;
 
-      if (fsOrig && fsOrig.source === 'builtin') {
-        const fsHash =
-          fsOrig.requestedHash || fsOrig.hashHex || fnv1a64Hex(`empty:fragment:${pipeMeta.fsShaderId}`);
-        const resolvedFs = callFallbackRouterResolve(
-          processor.shaderFallbackRouter,
-          fsHash,
-          'fragment',
-          canonicalProfile
-        );
-        if (resolvedFs && typeof resolvedFs.wgsl === 'string' && resolvedFs.wgsl.length > 0) {
-          if (resolvedFs.wgsl !== fsOrig.code) {
-            const fsCode = applyRtBvhPreludeIfNeeded(resolvedFs.wgsl);
-            fsModule = getOrCreateFallbackStageModule('fragment', fsCode);
-            fsEntryPoint =
-              resolvedFs.entryPoint ||
-              extractWgslEntryPoint(fsCode, SHADER_STAGE_LOCAL.FRAGMENT) ||
-              'fs_main';
+      if (!passSpec.isDepthOnly && fsOrig && fsOrig.source === 'builtin') {
+        const needsTargetMatchingFs =
+          passSpec.hasIntegerSlot0 ||
+          (passSpec.colorFormats.length > 0 &&
+            (typeof passSpec.colorFormats[0] !== 'string' ||
+              passSpec.colorFormats[0].length === 0 ||
+              passSpec.colorFormats[0] === 'undefined'));
+        if (needsTargetMatchingFs) {
+          const targetFsCode = buildTargetCompatibleFallbackFsWgsl(passSpec.colorFormats);
+          if (typeof targetFsCode === 'string' && targetFsCode.length > 0) {
+            fsModule = getOrCreateFallbackStageModule('fragment', targetFsCode, passSpec.passSig);
+            fsEntryPoint = 'fs_main';
+            fsTargetSynthesized = true;
             changed = true;
           }
-          processor._recordFallbackProfileUsage(resolvedFs.profile || canonicalProfile);
+        } else {
+          const fsHash =
+            fsOrig.requestedHash || fsOrig.hashHex || fnv1a64Hex(`empty:fragment:${pipeMeta.fsShaderId}`);
+          const resolvedFs = callFallbackRouterResolve(
+            processor.shaderFallbackRouter,
+            fsHash,
+            'fragment',
+            canonicalProfile
+          );
+          if (resolvedFs && typeof resolvedFs.wgsl === 'string' && resolvedFs.wgsl.length > 0) {
+            if (resolvedFs.wgsl !== fsOrig.code) {
+              const fsCode = applyRtBvhPreludeIfNeeded(resolvedFs.wgsl);
+              fsModule = getOrCreateFallbackStageModule('fragment', fsCode);
+              fsEntryPoint =
+                resolvedFs.entryPoint ||
+                extractWgslEntryPoint(fsCode, SHADER_STAGE_LOCAL.FRAGMENT) ||
+                'fs_main';
+              changed = true;
+            }
+            processor._recordFallbackProfileUsage(resolvedFs.profile || canonicalProfile);
+          }
         }
       }
 
@@ -2234,7 +2452,6 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       }
 
       const topology = pipeMeta.topology || 'triangle-list';
-      const targetFormat = processor._getRenderTargetFormat();
       const descriptor = {
         layout: 'auto',
         vertex: {
@@ -2246,19 +2463,41 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
           topology,
         },
       };
-      if (fsOrig && fsModule) {
+      if (!passSpec.isDepthOnly && fsOrig && fsModule) {
+        const targets = [];
+        for (let i = 0; i < passSpec.colorFormats.length; i += 1) {
+          const fmt = passSpec.colorFormats[i];
+          if (typeof fmt === 'string' && fmt.length > 0 && fmt !== 'undefined') {
+            if (!fsTargetSynthesized && i > 0) {
+              targets.push({ format: fmt, writeMask: 0 });
+            } else {
+              targets.push({ format: fmt });
+            }
+          } else {
+            targets.push(null);
+          }
+        }
         descriptor.fragment = {
           module: fsModule,
           entryPoint: fsEntryPoint,
-          targets: [{ format: targetFormat }],
+          targets,
         };
+      }
+      if (passSpec.depthFormat !== null) {
+        descriptor.depthStencil =
+          passSpec.depthFormat === 'stencil8'
+            ? { format: passSpec.depthFormat, depthWriteEnabled: false }
+            : { format: passSpec.depthFormat, depthWriteEnabled: false, depthCompare: 'always' };
+      }
+      if (passSpec.sampleCount > 1) {
+        descriptor.multisample = { count: passSpec.sampleCount };
       }
 
       const allBuiltinStages =
         vsOrig.source === 'builtin' && (!fsOrig || fsOrig.source === 'builtin');
       const specFastKey = allBuiltinStages
-        ? `spec:${canonicalProfile}:${topology}:${fsOrig ? targetFormat : 'none'}`
-        : `spec:${pipeMeta.id}:${canonicalProfile}:${topology}:${fsOrig ? targetFormat : 'none'}`;
+        ? `spec:${canonicalProfile}:${topology}:${fsOrig && !passSpec.isDepthOnly ? passSpec.passSig : `none|d:${passSpec.depthFormat || ''}|s:${passSpec.sampleCount}`}`
+        : `spec:${pipeMeta.id}:${canonicalProfile}:${topology}:${fsOrig && !passSpec.isDepthOnly ? passSpec.passSig : `none|d:${passSpec.depthFormat || ''}|s:${passSpec.sampleCount}`}`;
       let pipeline;
       const pipeStallStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
       if (
@@ -2303,7 +2542,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       ) {
         return null;
       }
-      const key = `${pipeId}|${profile}|${bgMeta.id}`;
+      const key = `${pipeId}|${profile}|${groupIndex}|${bgMeta.id}`;
       if (processor._specializedFallbackBindGroups.has(key)) {
         const hit = processor._specializedFallbackBindGroups.get(key);
         processor._specializedFallbackBindGroups.delete(key);
@@ -2564,6 +2803,21 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         processor._explicitFallbackDrawContext = null;
         processor._pendingCommandStreamShaderProfiles = null;
         processor._pendingCommandStreamScanned = false;
+        if (processor._presentState && typeof processor._presentState === 'object') {
+          processor._presentState.specializedActiveKey = null;
+        }
+      }
+    }
+
+    onDeviceLost(processor) {
+      this.reset(processor);
+      clearCaches();
+      if (
+        processor &&
+        processor.shaderFallbackRouter &&
+        typeof processor.shaderFallbackRouter.onDeviceLost === 'function'
+      ) {
+        processor.shaderFallbackRouter.onDeviceLost();
       }
     }
 

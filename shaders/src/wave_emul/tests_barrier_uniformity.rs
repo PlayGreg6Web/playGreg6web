@@ -412,9 +412,10 @@ fn structured_cfg_dispatcher_loop_and_continuing_loops_are_sound() {
 }
 
 #[test]
-fn non_uniform_loop_is_conservatively_rejected_and_switch_break_is_local() {
-    // Non-uniform loop (`if (i < lane) { continue; }`) is conservatively unproven, so barriers
-    // inside and after it are dropped (preserving s68 post-loop safety contract).
+fn return_free_non_uniform_loop_reconverges_and_switch_break_is_local() {
+    // Per WGSL §15.1 / Tint uniformity analysis, a return-free per-lane loop reconverges after
+    // exiting, so pre-loop and post-loop barriers are preserved (while `acc`, mutated inside the
+    // loop, loses uniformity).
     let wgsl = "
         @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
         var<workgroup> lds: array<u32, 64>;
@@ -434,16 +435,17 @@ fn non_uniform_loop_is_conservatively_rejected_and_switch_break_is_local() {
             }
             lds[lane] = acc;
             storageBarrier();
+            workgroupBarrier();
             out_buf[lane] = lds[lane ^ 1u];
         }";
     let mut module = parse_and_validate(wgsl);
     assert_eq!(
         BarrierWalker::run(&module, &module.entry_points[0].function, true),
-        vec![true, false]
+        vec![true, true, true]
     );
     assert_eq!(
         drop_unproven_barriers(&mut module, naga::Barrier::STORAGE),
-        1
+        0
     );
     assert!(barriers_are_workgroup_uniform(&module));
     assert_valid_after_drop(&module);
@@ -474,4 +476,320 @@ fn non_uniform_loop_is_conservatively_rejected_and_switch_break_is_local() {
     );
     assert!(barriers_are_workgroup_uniform(&module));
     assert_valid_after_drop(&module);
+}
+
+#[test]
+fn return_free_loop_reconvergence_positive_cases() {
+    for (label, wgsl) in [
+        (
+            "non-uniform loop with continuing break_if reconverges after loop",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var i: u32 = 0u;
+                loop {
+                    i = i + 1u;
+                    continuing {
+                        break if i >= lane;
+                    }
+                }
+                storageBarrier();
+                workgroupBarrier();
+            }",
+        ),
+        (
+            "nested return-free non-uniform loops reconverge after outer loop",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var i: u32 = 0u;
+                loop {
+                    if (i >= lane) { break; }
+                    var j: u32 = 0u;
+                    loop {
+                        if (j >= lane) { break; }
+                        j = j + 1u;
+                    }
+                    i = i + 1u;
+                }
+                storageBarrier();
+                workgroupBarrier();
+            }",
+        ),
+        (
+            "outer uniform loop containing return-free inner non-uniform loop keeps inner and post barriers",
+            "
+            @group(0) @binding(0) var<storage, read> cb_buf: array<u32>;
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var j: u32 = 0u;
+                loop {
+                    if (j >= cb_buf[0u]) { break; }
+                    var i: u32 = 0u;
+                    loop {
+                        if (i >= lane) { break; }
+                        i = i + 1u;
+                    }
+                    storageBarrier();
+                    workgroupBarrier();
+                    j = j + 1u;
+                }
+                storageBarrier();
+            }",
+        ),
+        (
+            "unmutated uniform local survives return-free non-uniform loop",
+            "
+            @group(0) @binding(0) var<storage, read> cb_buf: array<u32>;
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+                var x: u32 = cb_buf[wg.x];
+                var i: u32 = 0u;
+                loop {
+                    if (i >= lane) { break; }
+                    i = i + 1u;
+                }
+                if (x != 0u) {
+                    storageBarrier();
+                    workgroupBarrier();
+                }
+            }",
+        ),
+        (
+            "whole-variable uniform overwrite after return-free non-uniform loop restores local uniformity",
+            "
+            @group(0) @binding(0) var<storage, read> cb_buf: array<u32>;
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var x: u32 = 0u;
+                var i: u32 = 0u;
+                loop {
+                    if (i >= lane) { break; }
+                    x = x + 1u;
+                    i = i + 1u;
+                }
+                x = cb_buf[0u];
+                if (x != 0u) {
+                    storageBarrier();
+                    workgroupBarrier();
+                }
+            }",
+        ),
+        (
+            "return-free non-uniform loop inside uniform switch case reconverges in case and after switch",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+                switch wg.x {
+                    case 0u: {
+                        var i: u32 = 0u;
+                        loop {
+                            if (i >= lane) { break; }
+                            i = i + 1u;
+                        }
+                        storageBarrier();
+                    }
+                    default: {}
+                }
+                storageBarrier();
+            }",
+        ),
+    ] {
+        let mut module = parse_and_validate(wgsl);
+        assert!(barriers_are_workgroup_uniform(&module), "{label}");
+        assert_eq!(
+            drop_unproven_barriers(&mut module, naga::Barrier::STORAGE),
+            0,
+            "{label}"
+        );
+        assert_valid_after_drop(&module);
+    }
+}
+
+#[test]
+fn non_uniform_loop_soundness_strips_in_loop_returning_and_mutated_local_barriers() {
+    for (label, wgsl, expected_proven, expected_dropped) in [
+        (
+            "barrier inside non-uniform loop body is stripped while post-loop barrier is kept",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var i: u32 = 0u;
+                loop {
+                    storageBarrier();
+                    if (i >= lane) { break; }
+                    i = i + 1u;
+                }
+                storageBarrier();
+            }",
+            vec![false, true],
+            1,
+        ),
+        (
+            "barrier inside continuing of non-uniform loop is stripped while post-loop barrier is kept",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var i: u32 = 0u;
+                loop {
+                    if (i >= lane) { break; }
+                    continuing {
+                        storageBarrier();
+                        i = i + 1u;
+                    }
+                }
+                storageBarrier();
+            }",
+            vec![false, true],
+            1,
+        ),
+        (
+            "non-uniform return inside loop strips post-loop barrier",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                loop {
+                    if (lane < 4u) { return; }
+                    break;
+                }
+                storageBarrier();
+            }",
+            vec![false],
+            1,
+        ),
+        (
+            "uniform-looking return inside non-uniform loop strips post-loop barrier",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+                var i: u32 = 0u;
+                loop {
+                    if (wg.x == 0u) { return; }
+                    if (i >= lane) { break; }
+                    i = i + 1u;
+                }
+                storageBarrier();
+            }",
+            vec![false],
+            1,
+        ),
+        (
+            "loop with return inside non-uniform if strips post-loop barrier",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+                if (lane < 4u) {
+                    loop {
+                        if (wg.x == 0u) { return; }
+                        break;
+                    }
+                }
+                storageBarrier();
+            }",
+            vec![false],
+            1,
+        ),
+        (
+            "return inside nested inner loop strips barrier after outer loop",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var i: u32 = 0u;
+                loop {
+                    if (i >= lane) { break; }
+                    var j: u32 = 0u;
+                    loop {
+                        if (j == 3u) { return; }
+                        if (j >= lane) { break; }
+                        j = j + 1u;
+                    }
+                    i = i + 1u;
+                }
+                storageBarrier();
+            }",
+            vec![false],
+            1,
+        ),
+        (
+            "constant write inside non-uniform loop poisons local for post-loop branch",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var x: u32 = 0u;
+                var i: u32 = 0u;
+                loop {
+                    if (i >= lane) { break; }
+                    x = 1u;
+                    i = i + 1u;
+                }
+                if (x == 1u) {
+                    storageBarrier();
+                }
+            }",
+            vec![false],
+            1,
+        ),
+        (
+            "switch-continue mutation inside non-uniform loop poisons local after loop",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var x: u32 = 0u;
+                var i: u32 = lane;
+                loop {
+                    switch i {
+                        case 0u: {
+                            x = 1u;
+                            i = 1u;
+                            continue;
+                        }
+                        default: {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if (x == 1u) {
+                    storageBarrier();
+                }
+            }",
+            vec![false],
+            1,
+        ),
+        (
+            "inner non-uniform loop mutating outer loop counter strips outer in-loop barrier but keeps post-outer barrier",
+            "
+            @compute @workgroup_size(64)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var j: u32 = 0u;
+                loop {
+                    if (j >= 4u) { break; }
+                    var i: u32 = 0u;
+                    loop {
+                        if (i >= lane) { break; }
+                        j = j + 1u;
+                        i = i + 1u;
+                    }
+                    storageBarrier();
+                }
+                storageBarrier();
+            }",
+            vec![false, true],
+            1,
+        ),
+    ] {
+        let mut module = parse_and_validate(wgsl);
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            expected_proven,
+            "{label}"
+        );
+        assert_eq!(
+            drop_unproven_barriers(&mut module, naga::Barrier::STORAGE),
+            expected_dropped,
+            "{label}"
+        );
+        assert!(barriers_are_workgroup_uniform(&module), "{label}");
+        assert_valid_after_drop(&module);
+    }
 }
