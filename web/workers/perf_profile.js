@@ -76,8 +76,8 @@
       preserveFullQuality: true,
       clampToDisplayResolution: true,
       clampToDisplayNative: true,
-      prewarmMaxInFlight: 4,
-      shaderCompileConcurrency: 4,
+      prewarmMaxInFlight: 3,
+      shaderCompileConcurrency: 3,
     }),
   });
 

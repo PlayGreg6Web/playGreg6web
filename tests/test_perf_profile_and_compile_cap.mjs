@@ -161,8 +161,8 @@ test('perf_profile: Chromium desktop reporting deviceMemory=8 resolves high/bala
     adapterInfo: { description: 'Desktop Discrete GPU', architecture: 'desktop-discrete' },
   });
   assert.equal(chromeHighEnd.name, 'high');
-  assert.equal(chromeHighEnd.shaderCompileConcurrency, 4);
-  assert.equal(chromeHighEnd.prewarmMaxInFlight, 4);
+  assert.equal(chromeHighEnd.shaderCompileConcurrency, 3);
+  assert.equal(chromeHighEnd.prewarmMaxInFlight, 3);
   assert.equal(chromeHighEnd.vramBudgetBytes, 6144 * MiB);
   assert.ok(chromeHighEnd.reasons.includes('highSpecHardware'));
 
@@ -173,7 +173,7 @@ test('perf_profile: Chromium desktop reporting deviceMemory=8 resolves high/bala
     adapterLimits: { maxBufferSize: 4 * GiB, maxTextureDimension2D: 16384 },
   });
   assert.equal(chrome16Core.name, 'high');
-  assert.equal(chrome16Core.shaderCompileConcurrency, 4);
+  assert.equal(chrome16Core.shaderCompileConcurrency, 3);
 
   // Mid-range 8-thread Chrome desktop -> balanced (NOT low!)
   const chromeMidRange = resolvePerfProfile({
@@ -270,7 +270,7 @@ test('perf_profile: truly low-RAM (<=4 GB), low-core (<=4), software/WARP, and l
 // 2. compile_concurrency_gate.js: Chromium deviceMemory===8 compile cap
 // ============================================================================
 
-test('compile_concurrency_gate: deviceMemory=8 scales with hardwareConcurrency and keeps 2 strictly for low-RAM/low-core', () => {
+test('compile_concurrency_gate: deviceMemory=8 scales with hardwareConcurrency and keeps Dawn-safe caps (2 balanced/low, 3 high)', () => {
   // Truly low-RAM hosts (<= 4 GiB) always clamp to 2
   assert.equal(resolveDefaultCompileCap(2), 2);
   assert.equal(resolveDefaultCompileCap(4), 2);
@@ -278,36 +278,36 @@ test('compile_concurrency_gate: deviceMemory=8 scales with hardwareConcurrency a
   assert.equal(resolveDefaultCompileCap(4, 32), 2);
 
   // Chromium privacy-capped deviceMemory === 8
-  assert.equal(resolveDefaultCompileCap(8), 4);
+  assert.equal(resolveDefaultCompileCap(8), 2);
   assert.equal(resolveDefaultCompileCap(8, 2), 2);
   assert.equal(resolveDefaultCompileCap(8, 4), 2);
-  assert.equal(resolveDefaultCompileCap(8, 6), 4);
-  assert.equal(resolveDefaultCompileCap(8, 8), 4);
-  assert.equal(resolveDefaultCompileCap(8, 12), 4);
-  assert.equal(resolveDefaultCompileCap(8, 16), 4);
-  assert.equal(resolveDefaultCompileCap(8, 20), 5);
-  assert.equal(resolveDefaultCompileCap(8, 24), 6);
-  assert.equal(resolveDefaultCompileCap(8, 32), 6);
+  assert.equal(resolveDefaultCompileCap(8, 6), 2);
+  assert.equal(resolveDefaultCompileCap(8, 8), 2);
+  assert.equal(resolveDefaultCompileCap(8, 12), 2);
+  assert.equal(resolveDefaultCompileCap(8, 16), 3);
+  assert.equal(resolveDefaultCompileCap(8, 20), 3);
+  assert.equal(resolveDefaultCompileCap(8, 24), 3);
+  assert.equal(resolveDefaultCompileCap(8, 32), 3);
 
-  // Unknown RAM respects low-core <= 4 clamp, else defaults to 4
-  assert.equal(resolveDefaultCompileCap(null), 4);
-  assert.equal(resolveDefaultCompileCap(undefined), 4);
+  // Unknown RAM defaults safely to 2
+  assert.equal(resolveDefaultCompileCap(null), 2);
+  assert.equal(resolveDefaultCompileCap(undefined), 2);
   assert.equal(resolveDefaultCompileCap(null, 4), 2);
-  assert.equal(resolveDefaultCompileCap(null, 8), 4);
+  assert.equal(resolveDefaultCompileCap(null, 8), 2);
 
   // Explicit non-capped RAM tiers
   assert.equal(resolveDefaultCompileCap(16), 2);
-  assert.equal(resolveDefaultCompileCap(32), 4);
-  assert.equal(resolveDefaultCompileCap(64), 6);
+  assert.equal(resolveDefaultCompileCap(32), 3);
+  assert.equal(resolveDefaultCompileCap(64), 3);
 
   // resolveCompileCapPolicy + resolveWorkerCompileCap + explicit override precedence
   assert.deepEqual(
     resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 16 }),
-    { cap: 4, source: 'ram', deviceMemoryGiB: 8 }
+    { cap: 3, source: 'ram', deviceMemoryGiB: 8 }
   );
   assert.deepEqual(
     resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 24 }),
-    { cap: 6, source: 'ram', deviceMemoryGiB: 8 }
+    { cap: 3, source: 'ram', deviceMemoryGiB: 8 }
   );
   assert.deepEqual(
     resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 4 }),
@@ -315,7 +315,7 @@ test('compile_concurrency_gate: deviceMemory=8 scales with hardwareConcurrency a
   );
   assert.deepEqual(
     resolveCompileCapPolicy({ navigator: { deviceMemory: 8, hardwareConcurrency: 24 } }),
-    { cap: 6, source: 'ram', deviceMemoryGiB: 8 }
+    { cap: 3, source: 'ram', deviceMemoryGiB: 8 }
   );
   assert.deepEqual(
     resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 24, maxConcurrentCompiles: 2 }),
@@ -330,11 +330,11 @@ test('compile_concurrency_gate: deviceMemory=8 scales with hardwareConcurrency a
     { cap: 0, source: 'explicit', deviceMemoryGiB: 8 }
   );
 
-  assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 16 }), 4);
-  assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 24 }), 6);
+  assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 16 }), 3);
+  assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 24 }), 3);
   assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 4 }), 2);
   assert.equal(resolveWorkerCompileCap({ deviceMemory: 4, hardwareConcurrency: 16 }), 2);
-  assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 24, maxConcurrentCompiles: 3 }), 3);
+  assert.equal(resolveWorkerCompileCap({ deviceMemory: 8, hardwareConcurrency: 24, maxConcurrentCompiles: 5 }), 5);
   assert.equal(resolveWorkerCompileCap({ deviceMemory: null, hardwareConcurrency: 4 }, 4), 2);
   assert.equal(resolveWorkerCompileCap({}, 5), 5);
 
@@ -401,11 +401,11 @@ test('classic Web Worker VM reads Chromium navigator.deviceMemory=8 + hardwareCo
   // High-end Chrome desktop (64 GB reported as 8, 24 threads)
   assert.deepEqual({ ...runInWorkerVm({ deviceMemory: 8, hardwareConcurrency: 24 }) }, {
     profile: 'high',
-    shaderCompileConcurrency: 4,
-    prewarmMaxInFlight: 4,
-    gateCap: 6,
+    shaderCompileConcurrency: 3,
+    prewarmMaxInFlight: 3,
+    gateCap: 3,
     gateCapSource: 'ram',
-    workerCap: 6,
+    workerCap: 3,
   });
 
   // 8-core Chrome desktop (16/32 GB reported as 8, 8 threads)
@@ -413,9 +413,9 @@ test('classic Web Worker VM reads Chromium navigator.deviceMemory=8 + hardwareCo
     profile: 'balanced',
     shaderCompileConcurrency: 2,
     prewarmMaxInFlight: 2,
-    gateCap: 4,
+    gateCap: 2,
     gateCapSource: 'ram',
-    workerCap: 4,
+    workerCap: 2,
   });
 
   // Low-core laptop (8 GB, 4 threads)

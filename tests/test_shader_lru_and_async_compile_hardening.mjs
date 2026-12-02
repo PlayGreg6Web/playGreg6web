@@ -346,9 +346,12 @@ test('#2419/#663 CompileConcurrencyGate: coalesces duplicate in-flight & queued 
   assert.equal(invoked.length, 3, 'promoted queued entry must register in _inFlightByKey for continued coalescing');
 
   // Render vs compute namespace isolation via options.kind on identical key!
+  // With default +1 forced headroom (hardCap=3), both queue distinctly (not coalesced) while
+  // inFlight is at hardCap=3, and start as slots free.
   const pSharedRender = gate.run('same_key', makeTask('render-same'), { kind: 'render', force: true });
   const pSharedCompute = gate.run('same_key', makeTask('compute-same'), { kind: 'compute', force: true });
-  assert.equal(invoked.length, 5, 'render and compute kinds must remain isolated');
+  assert.notStrictEqual(pSharedRender, pSharedCompute, 'render and compute kinds must remain isolated');
+  assert.equal(gate.queuedCount, 2, 'both distinct render/compute keys queue separately at hardCap=3');
 
   // Reject 'k0' with failure: both p0a and p0b reject, permit is released, and 'k0' is NOT poisoned!
   deferreds.get('k0-first').reject(new Error('Tint compile error'));
@@ -356,16 +359,17 @@ test('#2419/#663 CompileConcurrencyGate: coalesces duplicate in-flight & queued 
   await assert.rejects(p0b, /Tint compile error/);
   assert.equal(gate.isInFlight('k0'), false);
 
-  // Resolve remaining tasks cleanly.
+  // Resolve k1 and k2 so both isolated render & compute tasks start and resolve cleanly.
   deferreds.get('k1-first').resolve('ok-k1');
   deferreds.get('k2-first').resolve('ok-k2');
-  deferreds.get('render-same').resolve('ok-r');
-  deferreds.get('compute-same').resolve('ok-c');
   assert.equal(await p1, 'ok-k1');
   assert.equal(await p2a, 'ok-k2');
   assert.equal(await p2b, 'ok-k2');
   assert.equal(await p2c, 'ok-k2');
   assert.equal(await p2d, 'ok-k2');
+  assert.equal(invoked.length, 5, 'render and compute kinds must both invoke independently');
+  deferreds.get('render-same').resolve('ok-r');
+  deferreds.get('compute-same').resolve('ok-c');
   assert.equal(await pSharedRender, 'ok-r');
   assert.equal(await pSharedCompute, 'ok-c');
   assert.equal(gate.inFlight, 0);

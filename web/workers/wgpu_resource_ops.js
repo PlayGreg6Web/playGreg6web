@@ -202,9 +202,13 @@
   const DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS = 8;
   const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 15000;
   const DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS = 16;
+  const DEFAULT_STALLED_PIPELINE_CAPACITY_YIELD_MS = 32;
   const DEFAULT_MAX_PENDING_RANGED_PIPELINES = 2048;
   const DEFAULT_HEAVY_SHADER_YIELD_BYTES = 64 * 1024;
   const DEFAULT_HEAVY_SHADER_YIELD_MS = 4;
+  const DEFAULT_SLOW_SHADER_COMPILE_YIELD_THRESHOLD_MS = 8;
+  const DEFAULT_STALLED_SHADER_YIELD_MS = 16;
+  const MAX_SYNC_RANGED_SHADERS_PER_SLICE = 2;
   const MAX_OVERSIZED_SHADER_HASHES = 8192;
 
   const DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS = new Set([
@@ -3752,6 +3756,9 @@
       processor._rangedShaderCompileYielding = false;
       processor._rangedShaderWaitingForPipelineIdle = false;
       processor._rangedShaderPipelineYieldStartMs = 0;
+      processor._rangedShaderTurnSyncCompiles = 0;
+      processor._rangedShaderTurnStartMs = 0;
+      processor._lastRangedShaderCompileDurationMs = 0;
       processor._activeRangedShaderCompiles = 0;
       if (Array.isArray(processor._rangedShaderCompileQueue) && processor._rangedShaderCompileQueue.length > 0) {
         const queued = processor._rangedShaderCompileQueue;
@@ -3815,6 +3822,8 @@
         const waitMs = typeof delayMs === 'number' && delayMs > 0 ? delayMs : 0;
         processor._rangedShaderCompilePumpTimer = setTimeout(() => {
           processor._rangedShaderCompilePumpTimer = null;
+          processor._rangedShaderTurnSyncCompiles = 0;
+          processor._rangedShaderTurnStartMs = 0;
           processor._pumpRangedShaderCompileQueue();
         }, waitMs);
         return;
@@ -3909,27 +3918,63 @@
       const queueGen = processor._rangedShaderCompileQueueGen;
       const maxConc = processor._maxConcurrentShaderCompiles;
       const budgetMs = processor._shaderCompileSliceBudgetMs;
-      const sliceStartMs = processor._getNowMs();
+      const maxSyncPerSlice =
+        typeof processor._maxSyncRangedShadersPerSlice === 'number' &&
+        processor._maxSyncRangedShadersPerSlice >= 0
+          ? processor._maxSyncRangedShadersPerSlice
+          : MAX_SYNC_RANGED_SHADERS_PER_SLICE;
+      const nowStartMs = processor._getNowMs();
+      if (
+        typeof processor._rangedShaderTurnSyncCompiles !== 'number' ||
+        processor._rangedShaderTurnSyncCompiles <= 0
+      ) {
+        processor._rangedShaderTurnSyncCompiles = 0;
+        processor._rangedShaderTurnStartMs = nowStartMs;
+      }
+      const sliceStartMs =
+        typeof processor._rangedShaderTurnStartMs === 'number' && processor._rangedShaderTurnStartMs > 0
+          ? processor._rangedShaderTurnStartMs
+          : nowStartMs;
       let startedInSlice = 0;
+      let bypassedPipelineCapacity = false;
 
       while (
         processor._rangedShaderCompileQueue.length > 0 &&
         (maxConc === 0 || processor._activeRangedShaderCompiles < maxConc)
       ) {
-        // Wave-5 (#663, #1077): Yield shader compilation when AsyncPipelineCache is already at
+        // Wave-5 (#663, #1077, #2419): Yield shader compilation when AsyncPipelineCache is already at
         // capacity so shader compiles and pipeline compiles never pile up on Dawn simultaneously,
-        // bounded by `_maxPipelineCapacityYieldMs` so a slow/stalled pipeline can never starve shaders.
+        // bounded by `_maxPipelineCapacityYieldMs` (or extended backoff when `createShaderModule`
+        // just stalled) so a slow/stalled pipeline can never starve shaders or Present/fence readbacks.
         if (processor._isAsyncPipelineCacheAtCapacity()) {
           const nowMs = processor._getNowMs();
+          const recentCompileStalled =
+            typeof processor._lastRangedShaderCompileDurationMs === 'number' &&
+            processor._lastRangedShaderCompileDurationMs >= DEFAULT_SLOW_SHADER_COMPILE_YIELD_THRESHOLD_MS;
+          const baseMaxYieldMs = processor._maxPipelineCapacityYieldMs;
+          const effectiveMaxYieldMs =
+            baseMaxYieldMs === 0
+              ? 0
+              : recentCompileStalled
+                ? Math.max(baseMaxYieldMs, DEFAULT_STALLED_PIPELINE_CAPACITY_YIELD_MS)
+                : baseMaxYieldMs;
+          const yieldStepMs = recentCompileStalled
+            ? Math.min(
+                DEFAULT_STALLED_SHADER_YIELD_MS,
+                effectiveMaxYieldMs > 0 ? effectiveMaxYieldMs : DEFAULT_STALLED_SHADER_YIELD_MS
+              )
+            : DEFAULT_HEAVY_SHADER_YIELD_MS;
           if (processor._rangedShaderPipelineYieldStartMs === 0) {
             processor._rangedShaderPipelineYieldStartMs = nowMs;
           }
           const yieldElapsedMs = nowMs - processor._rangedShaderPipelineYieldStartMs;
           const canStillYield =
-            processor._maxPipelineCapacityYieldMs === 0 ||
-            yieldElapsedMs < processor._maxPipelineCapacityYieldMs;
+            effectiveMaxYieldMs === 0 ||
+            yieldElapsedMs < effectiveMaxYieldMs;
           if (canStillYield) {
-            processor._scheduleRangedShaderCompilePump(true, DEFAULT_HEAVY_SHADER_YIELD_MS);
+            processor._rangedShaderTurnSyncCompiles = 0;
+            processor._rangedShaderTurnStartMs = 0;
+            processor._scheduleRangedShaderCompilePump(true, yieldStepMs);
             if (
               !processor._rangedShaderWaitingForPipelineIdle &&
               processor.asyncPipelineCache &&
@@ -3940,27 +3985,37 @@
                 () => {
                   processor._rangedShaderWaitingForPipelineIdle = false;
                   processor._rangedShaderPipelineYieldStartMs = 0;
+                  processor._lastRangedShaderCompileDurationMs = 0;
                   if (processor._destroyed || processor._deviceLost || processor._deviceRecovering) {
                     return;
                   }
                   if (processor._rangedShaderCompileQueue.length > 0) {
                     if (processor._rangedShaderCompilePumpTimer !== null) {
                       clearTimeout(processor._rangedShaderCompilePumpTimer);
+                      if (processor._rangedShaderCompileActiveTimers) {
+                        processor._rangedShaderCompileActiveTimers.delete(processor._rangedShaderCompilePumpTimer);
+                      }
                       processor._rangedShaderCompilePumpTimer = null;
                     }
+                    processor._rangedShaderCompileYielding = false;
+                    processor._rangedShaderTurnSyncCompiles = 0;
+                    processor._rangedShaderTurnStartMs = 0;
                     processor._pumpRangedShaderCompileQueue();
                   }
                 },
                 () => {
                   processor._rangedShaderWaitingForPipelineIdle = false;
                   processor._rangedShaderPipelineYieldStartMs = 0;
+                  processor._lastRangedShaderCompileDurationMs = 0;
                 }
               );
             }
             return;
           }
-          // Pipeline capacity yield cap reached: allow forward progress for one shader compile.
+          // Pipeline capacity yield cap reached: allow forward progress for ONE shader compile,
+          // then yield a macrotask before attempting another while pipelines stay saturated.
           processor._rangedShaderPipelineYieldStartMs = 0;
+          bypassedPipelineCapacity = true;
         } else {
           processor._rangedShaderPipelineYieldStartMs = 0;
         }
@@ -3987,12 +4042,14 @@
           processor._peakConcurrentRangedShaderCompiles = processor._activeRangedShaderCompiles;
         }
 
+        const compileStartMs = processor._getNowMs();
         let outcome = null;
         try {
           outcome = job.runCompile();
         } catch (_) {
           outcome = null;
         }
+        const compileDurationMs = Math.max(0, processor._getNowMs() - compileStartMs);
 
         if (!outcome || typeof outcome !== 'object') {
           // Job was superseded, oversized, or threw before creating a shader module — release slot immediately.
@@ -4002,6 +4059,9 @@
           job.resolve(null);
           continue;
         }
+
+        processor._lastRangedShaderCompileDurationMs = compileDurationMs;
+        const isSlowCompile = compileDurationMs >= DEFAULT_SLOW_SHADER_COMPILE_YIELD_THRESHOLD_MS;
 
         const compilationPromise =
           outcome.compilationPromise && typeof outcome.compilationPromise.then === 'function'
@@ -4050,10 +4110,17 @@
               processor._rangedShaderCompileQueue.length > 0
             ) {
               const elapsedAfter = processor._getNowMs() - sliceStartMs;
-              const needMacrotaskYield = isHeavyShader || (budgetMs > 0 && elapsedAfter >= budgetMs);
+              const needMacrotaskYield =
+                isSlowCompile || isHeavyShader || bypassedPipelineCapacity || (budgetMs > 0 && elapsedAfter >= budgetMs);
               processor._scheduleRangedShaderCompilePump(
                 needMacrotaskYield,
-                isHeavyShader ? DEFAULT_HEAVY_SHADER_YIELD_MS : 0
+                isSlowCompile
+                  ? processor._isAsyncPipelineCacheAtCapacity()
+                    ? DEFAULT_STALLED_SHADER_YIELD_MS
+                    : DEFAULT_HEAVY_SHADER_YIELD_MS
+                  : isHeavyShader || bypassedPipelineCapacity
+                    ? DEFAULT_HEAVY_SHADER_YIELD_MS
+                    : 0
               );
             }
           };
@@ -4071,9 +4138,13 @@
           // #2419 / #663: Non-blocking pack shader path: release the compile slot and commit
           // immediately after device.createShaderModule() returns so pending CreateRenderPipeline2
           // calls are unblocked without waiting on Dawn's getCompilationInfo() IPC wire.
+          // Cap synchronous compiles per macrotask slice and always yield after any slow (>=8ms)
+          // or heavy (>64 KiB) compile so wgpu_worker.onmessage (drain-ring / Present / mapAsync)
+          // can never starve and trip the guest render-hang watchdog.
           if (processor._rangedShaderCompileQueueGen === queueGen) {
             processor._activeRangedShaderCompiles = Math.max(0, processor._activeRangedShaderCompiles - 1);
           }
+          processor._rangedShaderTurnSyncCompiles += 1;
           let result = null;
           if (finalize) {
             try {
@@ -4096,11 +4167,24 @@
             (processor._inFlightRangedShaders && processor._inFlightRangedShaders.size > 0);
           if (hasMoreRangedWork) {
             const elapsedAfter = processor._getNowMs() - sliceStartMs;
-            const needMacrotaskYield = isHeavyShader || (budgetMs > 0 && elapsedAfter >= budgetMs);
+            const hitSyncSliceCap =
+              maxSyncPerSlice > 0 && processor._rangedShaderTurnSyncCompiles >= maxSyncPerSlice;
+            const needMacrotaskYield =
+              isSlowCompile ||
+              isHeavyShader ||
+              bypassedPipelineCapacity ||
+              hitSyncSliceCap ||
+              (budgetMs > 0 && elapsedAfter >= budgetMs);
             if (needMacrotaskYield) {
               processor._rangedShaderCompileYields += 1;
               processor._rangedShaderCompileYielding = true;
-              const yieldDelay = isHeavyShader ? DEFAULT_HEAVY_SHADER_YIELD_MS : 0;
+              const yieldDelay = isSlowCompile
+                ? processor._isAsyncPipelineCacheAtCapacity()
+                  ? DEFAULT_STALLED_SHADER_YIELD_MS
+                  : DEFAULT_HEAVY_SHADER_YIELD_MS
+                : isHeavyShader || bypassedPipelineCapacity
+                  ? DEFAULT_HEAVY_SHADER_YIELD_MS
+                  : 0;
               const timerId = setTimeout(() => {
                 processor._rangedShaderCompileActiveTimers.delete(timerId);
                 if (processor._rangedShaderCompilePumpTimer === timerId) {
@@ -4110,6 +4194,8 @@
                   return;
                 }
                 processor._rangedShaderCompileYielding = false;
+                processor._rangedShaderTurnSyncCompiles = 0;
+                processor._rangedShaderTurnStartMs = 0;
                 if (
                   !processor._destroyed &&
                   !processor._deviceLost &&
@@ -4125,6 +4211,9 @@
               }
               return;
             }
+          } else {
+            processor._rangedShaderTurnSyncCompiles = 0;
+            processor._rangedShaderTurnStartMs = 0;
           }
         }
       }
@@ -4272,9 +4361,10 @@
         if (processor._gpuStallWarnMs > 0) {
           processor._maybeWarnGpuStall('createShaderModule', shaderStallStartMs, shaderStallHash);
         }
-        const isValidatedPackShader = entry.source === 'pack';
+        const isPrevalidatedShader =
+          entry.source === 'pack' || entry.source === 'builtin' || entry.source === 'fallback';
         const shouldInspectCompilationInfo =
-          !isValidatedPackShader ||
+          !isPrevalidatedShader ||
           processor._awaitPackShaderCompilationInfo === true ||
           processor._inspectPackShaderCompilationInfo === true ||
           this._awaitPackShaderCompilationInfo === true ||
@@ -4862,10 +4952,16 @@
                   return null;
                 }
                 const compiled = processor._compileShaderModuleEntry(id, realEntry, false);
+                const isPrevalidated = Boolean(
+                  compiled &&
+                    (compiled.source === 'pack' ||
+                      compiled.source === 'builtin' ||
+                      compiled.source === 'fallback')
+                );
                 const awaitCompileInfo = Boolean(
                   compiled &&
                     compiled._compilationInfoPromise &&
-                    (compiled.source !== 'pack' ||
+                    (!isPrevalidated ||
                       processor._awaitPackShaderCompilationInfo === true ||
                       this._awaitPackShaderCompilationInfo === true)
                 );
@@ -8110,9 +8206,13 @@
     DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
     DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS,
     DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS,
+    DEFAULT_STALLED_PIPELINE_CAPACITY_YIELD_MS,
     DEFAULT_MAX_PENDING_RANGED_PIPELINES,
     DEFAULT_HEAVY_SHADER_YIELD_BYTES,
     DEFAULT_HEAVY_SHADER_YIELD_MS,
+    DEFAULT_SLOW_SHADER_COMPILE_YIELD_THRESHOLD_MS,
+    DEFAULT_STALLED_SHADER_YIELD_MS,
+    MAX_SYNC_RANGED_SHADERS_PER_SLICE,
     MAX_OVERSIZED_SHADER_HASHES,
     deviceSupportsComputeDetile,
     toUint8ArrayView,

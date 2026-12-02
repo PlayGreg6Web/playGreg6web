@@ -799,7 +799,7 @@ test('#2177 wgpu_worker perfProfile + displayBounds wiring forwards to rtPool, r
   assert.equal(proc.getStats().perfProfile, 'high');
   assert.equal(rtPool.getStats().maxPoolBytes, 512 * 1024 * 1024);
   assert.equal(resourceRegistry.getStats().softBudgetBytes, 6144 * 1024 * 1024);
-  assert.equal(mockPrewarmBridge.maxInFlight, 4);
+  assert.equal(mockPrewarmBridge.maxInFlight, 3);
   assert.equal(posted[0].type, 'perf-profile-applied');
   assert.equal(posted[0].profile, 'high');
   assert.equal(posted[0].perfProfile.textureMipCap, 0);

@@ -228,8 +228,8 @@ test('PERF_PROFILES preserves 100% full visual quality across low, balanced, and
     preserveFullQuality: true,
     clampToDisplayResolution: true,
     clampToDisplayNative: true,
-    prewarmMaxInFlight: 4,
-    shaderCompileConcurrency: 4,
+    prewarmMaxInFlight: 3,
+    shaderCompileConcurrency: 3,
   });
 });
 

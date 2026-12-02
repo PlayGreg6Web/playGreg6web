@@ -44,46 +44,47 @@ function flushMicrotasks(turns = 6) {
   return p;
 }
 
-test('CompileConcurrencyGate RAM policy matches #2629 with Chromium deviceMemory=8 privacy-cap handling', () => {
+test('CompileConcurrencyGate RAM policy matches #2629 with Dawn-safe Chromium deviceMemory=8 handling', () => {
   assert.equal(RAM_16GIB_CAP, 2);
-  assert.equal(RAM_32GIB_CAP, 4);
-  assert.equal(RAM_HIGH_CAP, 6);
-  assert.equal(DEFAULT_UNKNOWN_RAM_COMPILE_CAP, 4);
+  assert.equal(RAM_32GIB_CAP, 3);
+  assert.equal(RAM_HIGH_CAP, 3);
+  assert.equal(DEFAULT_UNKNOWN_RAM_COMPILE_CAP, 2);
 
   assert.equal(resolveDefaultCompileCap(4), 2);
-  assert.equal(resolveDefaultCompileCap(8), 4);
+  assert.equal(resolveDefaultCompileCap(8), 2);
   assert.equal(resolveDefaultCompileCap(8, 4), 2);
-  assert.equal(resolveDefaultCompileCap(8, 16), 4);
-  assert.equal(resolveDefaultCompileCap(8, 24), 6);
+  assert.equal(resolveDefaultCompileCap(8, 12), 2);
+  assert.equal(resolveDefaultCompileCap(8, 16), 3);
+  assert.equal(resolveDefaultCompileCap(8, 24), 3);
   assert.equal(resolveDefaultCompileCap(16), 2);
-  assert.equal(resolveDefaultCompileCap(32), 4);
-  assert.equal(resolveDefaultCompileCap(64), 6);
-  assert.equal(resolveDefaultCompileCap(null), 4);
-  assert.equal(resolveDefaultCompileCap(undefined), 4);
+  assert.equal(resolveDefaultCompileCap(32), 3);
+  assert.equal(resolveDefaultCompileCap(64), 3);
+  assert.equal(resolveDefaultCompileCap(null), 2);
+  assert.equal(resolveDefaultCompileCap(undefined), 2);
 
   const p4 = resolveCompileCapPolicy({ deviceMemory: 4 });
   assert.deepEqual(p4, { cap: 2, source: 'ram', deviceMemoryGiB: 4 });
 
   const p8 = resolveCompileCapPolicy({ deviceMemory: 8 });
-  assert.deepEqual(p8, { cap: 4, source: 'ram', deviceMemoryGiB: 8 });
+  assert.deepEqual(p8, { cap: 2, source: 'ram', deviceMemoryGiB: 8 });
 
   const p8LowCore = resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 4 });
   assert.deepEqual(p8LowCore, { cap: 2, source: 'ram', deviceMemoryGiB: 8 });
 
   const p8HighCore = resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 24 });
-  assert.deepEqual(p8HighCore, { cap: 6, source: 'ram', deviceMemoryGiB: 8 });
+  assert.deepEqual(p8HighCore, { cap: 3, source: 'ram', deviceMemoryGiB: 8 });
 
   const p16 = resolveCompileCapPolicy({ deviceMemory: 16 });
   assert.deepEqual(p16, { cap: 2, source: 'ram', deviceMemoryGiB: 16 });
 
   const p32 = resolveCompileCapPolicy({ deviceMemory: 32 });
-  assert.deepEqual(p32, { cap: 4, source: 'ram', deviceMemoryGiB: 32 });
+  assert.deepEqual(p32, { cap: 3, source: 'ram', deviceMemoryGiB: 32 });
 
   const p64 = resolveCompileCapPolicy({ deviceMemory: 64 });
-  assert.deepEqual(p64, { cap: 6, source: 'ram', deviceMemoryGiB: 64 });
+  assert.deepEqual(p64, { cap: 3, source: 'ram', deviceMemoryGiB: 64 });
 
   const pUnknown = resolveCompileCapPolicy({ deviceMemory: null });
-  assert.deepEqual(pUnknown, { cap: 4, source: 'unknown_ram', deviceMemoryGiB: null });
+  assert.deepEqual(pUnknown, { cap: 2, source: 'unknown_ram', deviceMemoryGiB: null });
 
   const pExplicit = resolveCompileCapPolicy({ deviceMemory: 8, maxConcurrentCompiles: 5 });
   assert.deepEqual(pExplicit, { cap: 5, source: 'explicit', deviceMemoryGiB: 8 });
@@ -130,18 +131,23 @@ test('CompileConcurrencyGate enforces FIFO queueing, draw-needed bypass/promotio
   assert.equal(gate.getStats().compileGatedForced, 1);
   assert.equal(gate.getStats().compileInflightMax, 3);
 
-  // Direct forced/critical compile also bypasses immediately even while over cap.
+  // Direct forced/critical compile respects tight +1 hardCap (cap=2 -> hardCap=3),
+  // queueing at CRITICAL priority ahead of k2/k4 and starting immediately when any slot frees!
   const pUrgent = gate.run('kUrgent', makeTask('kUrgent'), { priority: 'critical' });
-  assert.deepEqual(started, ['k0', 'k1', 'k3', 'kUrgent']);
-  assert.equal(gate.inFlight, 4);
-  assert.equal(gate.getStats().compileGatedForced, 2);
-  assert.equal(gate.getStats().compileInflightMax, 4);
+  assert.deepEqual(started, ['k0', 'k1', 'k3']);
+  assert.equal(gate.inFlight, 3);
+  assert.equal(gate.hardCap, 3);
+  assert.equal(gate.queuedCount, 3);
+  assert.equal(gate.getStats().compileGatedForced, 1);
+  assert.equal(gate.getStats().compileInflightMax, 3);
 
-  // Reject 'k0' and resolve 'k1' + 'k3': inFlight drops below cap=2 -> FIFO starts 'k2' then 'k4'.
+  // Reject 'k0': inFlight drops below hardCap=3 -> forced 'kUrgent' preempts 'k2'/'k4' immediately!
   deferreds.get('k0').reject(new Error('boom-k0'));
   await assert.rejects(p0, /boom-k0/);
-  assert.equal(gate.inFlight, 3); // Still >= cap=2, so k2 stays queued until slots drop below 2.
+  assert.deepEqual(started, ['k0', 'k1', 'k3', 'kUrgent']);
+  assert.equal(gate.inFlight, 3);
   assert.equal(gate.queuedCount, 2);
+  assert.equal(gate.getStats().compileGatedForced, 2);
 
   deferreds.get('k1').resolve('res-k1');
   deferreds.get('k3').resolve('res-k3');
@@ -350,9 +356,9 @@ test('CompileConcurrencyGate + WebGpuPipelineCache dual-compatible in classic We
     'PlayGta6PipelineWgslCompat',
   ]);
 
-  // navigator.deviceMemory = 8 (Chromium privacy cap) -> cap = 4 automatically inside the classic Worker VM.
+  // navigator.deviceMemory = 8 (Chromium privacy cap, no core signal) -> balanced cap = 2 automatically inside the classic Worker VM.
   const gate = new sandbox.PlayGta6CompileConcurrencyGate.CompileConcurrencyGate();
-  assert.equal(gate.cap, 4);
+  assert.equal(gate.cap, 2);
   assert.equal(gate.capSource, 'ram');
   assert.equal(gate.deviceMemoryGiB, 8);
 
@@ -360,7 +366,7 @@ test('CompileConcurrencyGate + WebGpuPipelineCache dual-compatible in classic We
     createRenderPipelineAsync: async (desc) => ({ kind: 'GPURenderPipeline', label: desc.label }),
   };
   const cache = new sandbox.PlayGta6PipelineCache.WebGpuPipelineCache({ device });
-  assert.equal(cache.getCompileGateStats().compileCap, 4);
+  assert.equal(cache.getCompileGateStats().compileCap, 2);
   assert.equal(cache.getCompileGateStats().compileCapSource, 'ram');
 });
 
@@ -387,12 +393,12 @@ test('WgpuCommandProcessor wires RAM-aware compile cap and surfaces compileGateS
     enablePipelineCache: true,
     deviceMemory: 32,
   });
-  assert.equal(proc32.asyncPipelineCache.maxConcurrentCompiles, 4);
-  assert.equal(proc32.getCompileGateStats().compileCap, 4);
+  assert.equal(proc32.asyncPipelineCache.maxConcurrentCompiles, 3);
+  assert.equal(proc32.getCompileGateStats().compileCap, 3);
   assert.equal(proc32.getCompileGateStats().compileCapSource, 'ram');
 
   const snap = buildGpuTelemetrySnapshot(proc32, { timestamp: 1234 });
-  assert.equal(snap.compileGateStats.compileCap, 4);
+  assert.equal(snap.compileGateStats.compileCap, 3);
   assert.equal(snap.compileGateStats.compileCapSource, 'ram');
   assert.equal(snap.compileGateStats.compileGated, 0);
   assert.equal(snap.compileGateStats.compileGatedForced, 0);
@@ -402,8 +408,8 @@ test('WgpuCommandProcessor wires RAM-aware compile cap and surfaces compileGateS
     enablePipelineCache: true,
     deviceMemory: 64,
   });
-  assert.equal(proc64.asyncPipelineCache.maxConcurrentCompiles, 6);
-  assert.equal(proc64.getCompileGateStats().compileCap, 6);
+  assert.equal(proc64.asyncPipelineCache.maxConcurrentCompiles, 3);
+  assert.equal(proc64.getCompileGateStats().compileCap, 3);
 
   proc32.destroy();
   proc64.destroy();

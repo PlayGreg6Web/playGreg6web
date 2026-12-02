@@ -685,9 +685,9 @@ test('attachPrewarmBridge: reset/detach never leak pending promises, timeout rec
   assert.equal(replies.length, repliesBeforeStale);
   assert.equal(bridge.getStats().inFlight, 0);
 
-  // applyPerfProfile raises maxInFlight from 1 -> 4 (clamped to PREWARM_HARD_MAX_IN_FLIGHT)
+  // applyPerfProfile raises maxInFlight from 1 -> 3 (PERF_PROFILES.high.prewarmMaxInFlight)
   bridge.applyPerfProfile(PERF_PROFILES.high);
-  assert.equal(bridge.getStats().maxInFlight, PREWARM_HARD_MAX_IN_FLIGHT);
+  assert.equal(bridge.getStats().maxInFlight, PERF_PROFILES.high.prewarmMaxInFlight);
   bridge.setMaxInFlight(99);
   assert.equal(bridge.getStats().maxInFlight, PREWARM_HARD_MAX_IN_FLIGHT);
 

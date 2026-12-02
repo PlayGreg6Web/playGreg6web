@@ -232,10 +232,10 @@ test('3D-world burst: 240+ concurrent render & compute compiles stay strictly bo
 });
 
 test('CompileConcurrencyGate: 220-pipeline active-draw 3D-world burst respects bounded hardCap and strictCap', async () => {
-  // 1) Default RAM-aware mode (32 GiB -> cap=4, hardCap=8): even 220 forced/drawn compiles never exceed hardCap!
+  // 1) Default RAM-aware mode (32 GiB -> cap=3, hardCap=4 with +1 forced headroom): even 220 forced/drawn compiles never exceed hardCap!
   const defaultGate = new CompileConcurrencyGate({ deviceMemory: 32 });
-  assert.equal(defaultGate.cap, 4);
-  assert.equal(defaultGate.hardCap, 8);
+  assert.equal(defaultGate.cap, 3);
+  assert.equal(defaultGate.hardCap, 4);
   assert.ok(defaultGate.hardCap <= MAX_HARD_CONCURRENT);
 
   let active = 0;

@@ -11,15 +11,15 @@
   const RAM_LOW_GIB_THRESHOLD = 4;
   const CHROMIUM_DEVICE_MEMORY_PRIVACY_CAP_GIB = 8;
   const LOW_HARDWARE_CONCURRENCY_THRESHOLD = 4;
-  const HIGH_HARDWARE_CONCURRENCY_THRESHOLD = 8;
+  const HIGH_HARDWARE_CONCURRENCY_THRESHOLD = 12;
   const RAM_LOW_CAP = 2;
   const RAM_16GIB_CAP = 2;
-  const RAM_32GIB_CAP = 4;
-  const RAM_HIGH_CAP = 6;
-  const DEFAULT_UNKNOWN_RAM_COMPILE_CAP = 4;
+  const RAM_32GIB_CAP = 3;
+  const RAM_HIGH_CAP = 3;
+  const DEFAULT_UNKNOWN_RAM_COMPILE_CAP = 2;
   const DEFAULT_MAX_QUEUE_SIZE = 2048;
   const MAX_HARD_CONCURRENT = 16;
-  const DEFAULT_MAX_FORCED_HEADROOM = 4;
+  const DEFAULT_MAX_FORCED_HEADROOM = 1;
 
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
@@ -63,8 +63,7 @@
         return Math.min(MAX_HARD_CONCURRENT, cap + explicitHeadroom);
       }
     }
-    const defaultHeadroom = Math.max(DEFAULT_MAX_FORCED_HEADROOM, cap);
-    return Math.min(MAX_HARD_CONCURRENT, cap + defaultHeadroom);
+    return Math.min(MAX_HARD_CONCURRENT, cap + DEFAULT_MAX_FORCED_HEADROOM);
   }
 
   function resolveGatePriority(options) {
@@ -194,15 +193,16 @@
   /**
    * Resolve the default browser async pipeline compile cap from available RAM (GiB)
    * and optional CPU logical core count (`hardwareConcurrency`):
-   *   <= 4 GiB  -> 2 (truly low-RAM)
+   *   <= 4 GiB  -> 2 (low-RAM)
    *   == 8 GiB  -> Chromium privacy ceiling (all 8/16/32/64/128 GB desktops):
-   *                <= 4 cores -> 2
-   *                >= 8 cores -> clamp(floor(cores / 4), 4, 6)
-   *                otherwise  -> 4
+   *                > 12 cores -> 3 (high-spec desktop sweet spot for Dawn GPU process)
+   *                otherwise  -> 2 (balanced / low-core safe default)
    *   <= 16 GiB -> 2 (explicit non-capped 16 GiB host, matching #2629)
-   *   <= 32 GiB -> 4
-   *   >  32 GiB -> 6 (still bounded in browser to protect Chrome GPU process)
-   *   unknown   -> 2 when cores <= 4, else 4
+   *   <= 32 GiB -> 3 (keeps Dawn's single GPU process responsive for Present/fences)
+   *   >  32 GiB -> 3 (bounded in browser to avoid 9+ GiB Dawn/DXC spikes and 28s stalls)
+   *   unknown   -> 2
+   *
+   * Explicit user overrides (`maxConcurrentCompiles`) always take precedence.
    *
    * @param {number | null | undefined} deviceMemoryGiB
    * @param {number | null | undefined} [hardwareConcurrency]
@@ -224,10 +224,10 @@
       if (cores !== null && cores <= LOW_HARDWARE_CONCURRENCY_THRESHOLD) {
         return RAM_LOW_CAP;
       }
-      if (cores !== null && cores >= HIGH_HARDWARE_CONCURRENCY_THRESHOLD) {
-        return Math.min(RAM_HIGH_CAP, Math.max(RAM_32GIB_CAP, Math.floor(cores / 4)));
+      if (cores !== null && cores > HIGH_HARDWARE_CONCURRENCY_THRESHOLD) {
+        return RAM_HIGH_CAP;
       }
-      return RAM_32GIB_CAP;
+      return RAM_16GIB_CAP;
     }
     if (mem <= 16) {
       return RAM_16GIB_CAP;
