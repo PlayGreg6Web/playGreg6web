@@ -2017,6 +2017,14 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
             json.append(timeline);
             json.push_back('}');
         }
+        // Per-site wait profile windows (BootConfig::wait_profile_ms, #2419): only when configured.
+        if (const std::string waits_raw = playgta6::os::win32::wait_profile_windows_json();
+            !waits_raw.empty() && !json.empty() && json.back() == '}') {
+            json.pop_back();
+            json.append(",\"wait_profile\":");
+            json.append(sanitize_json_container(waits_raw, '{', '}', "{}"));
+            json.push_back('}');
+        }
         if (json.capacity() > kMaxRuntimeDiagnosticsJsonBytes * 2u) {
             std::string(json).swap(json);
         }

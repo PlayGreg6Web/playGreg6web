@@ -102,6 +102,16 @@ bool wait_profile_enabled();
 void wait_profile_sleep(uint32_t requested_ms, std::chrono::steady_clock::time_point start);
 // The `[wait-profile]` lines of the window since the last report (or the start); starts a new window.
 std::string wait_profile_take_report();
+// Records a guest SleepConditionVariable* that started at `start` and has just returned.
+void wait_profile_condvar(bool timed_out, std::chrono::steady_clock::time_point start);
+// Switches the profile on without PG6_WAIT_PROFILE and without the stderr reporter (the browser
+// boot, #2419): windows of `interval_ms` (0: 1000) on the wait clock (set_wait_diag_hooks) close on
+// the next recorded wait; the last 64 are kept with their 12 busiest sites by call count.
+void wait_profile_keep_windows(uint32_t interval_ms);
+// The kept windows as {"interval_ms":N,"windows":[{"from_ms","to_ms","sites","top":[{"kind",
+// "site","signaler"?,"calls","timeouts","total_ms","requested_ms"?,"parked"?,"wake_avg_ms"?}]}]},
+// sites symbolized; "" unless wait_profile_keep_windows ran.
+std::string wait_profile_windows_json();
 
 // SleepConditionVariableSRW flags.
 inline constexpr uint32_t CONDITION_VARIABLE_LOCKMODE_SHARED = 0x1u;

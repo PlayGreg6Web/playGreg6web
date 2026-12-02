@@ -2528,6 +2528,24 @@ void test_wait_profile() {
     CHECK(CloseHandle(ev));
 }
 
+// wait_profile_keep_windows (the browser boot): no reporter, windows roll on the next recorded wait
+// and come back as JSON.
+void test_wait_profile_kept_windows() {
+    CHECK(wait_profile_windows_json().empty());
+    wait_profile_keep_windows(1);
+    pg6_win32_sleep(2);
+    pg6_win32_sleep(2);
+    const Handle ev = CreateEventW(nullptr, false, false, nullptr);
+    CHECK(WaitForSingleObject(ev, 2) == WAIT_TIMEOUT);
+    const std::string json = wait_profile_windows_json();
+    CHECK(json.find("{\"interval_ms\":1,\"windows\":[{\"from_ms\":") == 0);
+    CHECK(json.find("{\"kind\":\"sleep\",\"site\":\"0x0\",\"calls\":1,\"timeouts\":0,") !=
+          std::string::npos);
+    CHECK(json.find("\"requested_ms\":2.0}") != std::string::npos);
+    CHECK(json.ends_with("]}]}"));
+    CHECK(CloseHandle(ev));
+}
+
 int main() {
 #if defined(_WIN32)
     _putenv_s("PG6_EVENT_TRACE", "1");
@@ -2541,6 +2559,7 @@ int main() {
     setenv("PG6_WAIT_PROFILE_MS", "3600000", 1);
 #endif
     test_wait_profile();
+    test_wait_profile_kept_windows();
     test_sleep_precision();
     test_wake_latency();
     test_event_trace_selection();

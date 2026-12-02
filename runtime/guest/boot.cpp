@@ -4921,6 +4921,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint(json, "section_report_ms", n)) {
         config.section_report_ms = n;
     }
+    if (json_uint32(json, "wait_profile_ms", u32)) {
+        config.wait_profile_ms = u32;
+    }
     const std::string_view verify = json_value(json, "verify_window_marks");
     if (verify == "true" || verify == "false") {
         config.verify_window_marks = verify == "true";
@@ -5376,6 +5379,9 @@ BootResult run_boot(const BootConfig& config) {
         gpu::readback_guard::Options guard_options;
         guard_options.quarantine_ms = guard_ms;
         gpu::readback_guard::global().configure(guard_options, [](const std::string& line) { os::log(line); });
+    }
+    if (config.wait_profile_ms != 0) {
+        os::win32::wait_profile_keep_windows(config.wait_profile_ms);
     }
     // A switched-off defer_gpu_objects disables the harness setting; the fence publish lag (off by
     // default since #663), its tuning fields, and any non-empty dump_pipelines_dir from

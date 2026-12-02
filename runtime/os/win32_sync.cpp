@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -63,13 +64,16 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// PG6_WAIT_PROFILE=1 (see wait_profile_* below); read on the first wait.
+// PG6_WAIT_PROFILE=1 (see wait_profile_* below); read on the first wait. wait_profile_keep_windows
+// switches it on without the environment (the browser boot).
+std::atomic<bool> g_wait_profile_kept{false};
+
 bool wait_profile_on() {
-    static const bool on = [] {
+    static const bool env_on = [] {
         const char* value = std::getenv("PG6_WAIT_PROFILE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    return on;
+    return env_on || g_wait_profile_kept.load(std::memory_order_relaxed);
 }
 
 std::atomic<uint64_t (*)()> g_event_trace_caller{nullptr};
@@ -481,7 +485,7 @@ void event_trace_note(const char* op, Handle handle, const char* detail) {
 
 namespace {
 
-enum class WaitKind : uint8_t { Sleep, Wait, WaitMultiple };
+enum class WaitKind : uint8_t { Sleep, Wait, WaitMultiple, CondVar };
 
 struct WaitSiteKey {
     WaitKind kind;
@@ -507,12 +511,28 @@ struct WaitSiteStats {
     double wake_max_ms = 0;
 };
 
+// A finished window kept for wait_profile_windows_json (boot ms; its busiest sites).
+struct KeptWaitWindow {
+    uint64_t from_ms = 0;
+    uint64_t to_ms = 0;
+    size_t site_count = 0;
+    std::vector<std::pair<WaitSiteKey, WaitSiteStats>> rows;
+};
+
+constexpr size_t kKeptWaitWindows = 64;
+constexpr size_t kKeptWaitRows = 12;
+
 struct WaitProfile {
     std::mutex mutex;
     std::unordered_map<WaitSiteKey, WaitSiteStats, WaitSiteKeyHash> sites;
     Clock::time_point start = Clock::now();
     Clock::time_point window_start = start;
     std::once_flag reporter;
+    // wait_profile_keep_windows: a window closes on the first wait recorded after it is
+    // keep_interval_ms old (no reporter thread) into this ring of the last kKeptWaitWindows.
+    uint32_t keep_interval_ms = 0;
+    uint64_t keep_window_from_ms = 0;
+    std::deque<KeptWaitWindow> kept;
 };
 
 WaitProfile& wait_profile() {
@@ -564,7 +584,7 @@ std::string wait_profile_take_window() {
     std::string out;
     append_format(out, "[wait-profile] window %.1f-%.1f s, %zu sites\n", ms_between(p.start, from) / 1000,
                   ms_between(p.start, to) / 1000, rows.size());
-    static constexpr const char* kKind[] = {"sleep", "wait", "waitm"};
+    static constexpr const char* kKind[] = {"sleep", "wait", "waitm", "cv"};
     for (size_t i = 0; i < rows.size() && i < 20; ++i) {
         const WaitSiteKey& k = rows[i].first;
         const WaitSiteStats& s = rows[i].second;
@@ -593,22 +613,63 @@ uint32_t wait_profile_interval_ms() {
     return ms != 0 ? static_cast<uint32_t>(ms) : 10000;
 }
 
+bool wait_row_busier(const std::pair<WaitSiteKey, WaitSiteStats>& a,
+                     const std::pair<WaitSiteKey, WaitSiteStats>& b) {
+    return a.second.calls != b.second.calls ? a.second.calls > b.second.calls
+                                            : a.second.total_ms > b.second.total_ms;
+}
+
+// Boot ms from the installed wait clock, else ms since the profile started.
+uint64_t wait_profile_now_ms(const WaitProfile& p, Clock::time_point now) {
+    const auto clock = g_wait_clock.load(std::memory_order_relaxed);
+    return clock != nullptr ? clock() : static_cast<uint64_t>(ms_between(p.start, now));
+}
+
+// Caller holds p.mutex: moves the current window into the kept ring once it is the interval old.
+void wait_profile_roll_kept(WaitProfile& p, uint64_t now_ms) {
+    if (now_ms < p.keep_window_from_ms + p.keep_interval_ms) {
+        return;
+    }
+    KeptWaitWindow w;
+    w.from_ms = p.keep_window_from_ms;
+    w.to_ms = now_ms;
+    w.site_count = p.sites.size();
+    w.rows.assign(p.sites.begin(), p.sites.end());
+    const size_t keep = std::min(w.rows.size(), kKeptWaitRows);
+    std::partial_sort(w.rows.begin(), w.rows.begin() + static_cast<std::ptrdiff_t>(keep), w.rows.end(),
+                      wait_row_busier);
+    w.rows.resize(keep);
+    p.sites.clear();
+    p.keep_window_from_ms = now_ms;
+    if (p.kept.size() == kKeptWaitWindows) {
+        p.kept.pop_front();
+    }
+    p.kept.push_back(std::move(w));
+}
+
 void wait_profile_record(WaitKind kind, Clock::time_point start, uint32_t result, double requested_ms) {
     const Clock::time_point end = Clock::now();
     WaitProfile& p = wait_profile();
-    std::call_once(p.reporter, [] {
-        std::thread([] {
-            const auto interval = std::chrono::milliseconds(wait_profile_interval_ms());
-            for (;;) {
-                std::this_thread::sleep_for(interval);
-                std::fputs(wait_profile_take_window().c_str(), stderr);
-            }
-        }).detach();
-    });
+    const bool keep = g_wait_profile_kept.load(std::memory_order_relaxed);
+    if (!keep) {
+        std::call_once(p.reporter, [] {
+            std::thread([] {
+                const auto interval = std::chrono::milliseconds(wait_profile_interval_ms());
+                for (;;) {
+                    std::this_thread::sleep_for(interval);
+                    std::fputs(wait_profile_take_window().c_str(), stderr);
+                }
+            }).detach();
+        });
+    }
     const LastWake wake = std::exchange(t_last_wake, LastWake{});
     const WaitSiteKey key{kind, current_guest_caller(), wake.valid ? wake.signaler : 0};
     const double took = ms_between(start, end);
+    const uint64_t now_ms = keep ? wait_profile_now_ms(p, end) : 0;
     std::lock_guard<std::mutex> lock(p.mutex);
+    if (keep) {
+        wait_profile_roll_kept(p, now_ms);
+    }
     WaitSiteStats& s = p.sites[key];
     ++s.calls;
     s.total_ms += took;
@@ -639,6 +700,83 @@ void wait_profile_sleep(uint32_t requested_ms, std::chrono::steady_clock::time_p
     if (wait_profile_on()) {
         wait_profile_record(WaitKind::Sleep, start, 0, requested_ms);
     }
+}
+
+void wait_profile_condvar(bool timed_out, std::chrono::steady_clock::time_point start) {
+    if (wait_profile_on()) {
+        wait_profile_record(WaitKind::CondVar, start, timed_out ? WAIT_TIMEOUT : 0, 0);
+    }
+}
+
+void wait_profile_keep_windows(uint32_t interval_ms) {
+    WaitProfile& p = wait_profile();
+    {
+        std::lock_guard<std::mutex> lock(p.mutex);
+        p.keep_interval_ms = interval_ms != 0 ? interval_ms : 1000;
+        p.keep_window_from_ms = wait_profile_now_ms(p, Clock::now());
+        p.sites.clear();
+    }
+    g_wait_profile_kept.store(true, std::memory_order_relaxed);
+}
+
+std::string wait_profile_windows_json() {
+    if (!g_wait_profile_kept.load(std::memory_order_relaxed)) {
+        return {};
+    }
+    std::vector<KeptWaitWindow> windows;
+    uint32_t interval_ms = 0;
+    {
+        WaitProfile& p = wait_profile();
+        std::lock_guard<std::mutex> lock(p.mutex);
+        windows.assign(p.kept.begin(), p.kept.end());
+        interval_ms = p.keep_interval_ms;
+    }
+    static constexpr const char* kKind[] = {"sleep", "wait", "waitm", "cv"};
+    std::unordered_map<uint64_t, std::string> symbols;
+    auto site_text = [&symbols](uint64_t va) -> const std::string& {
+        auto it = symbols.find(va);
+        if (it == symbols.end()) {
+            std::string text = guest_wait_symbol(va);
+            if (text.empty()) {
+                char hex[24];
+                std::snprintf(hex, sizeof(hex), "0x%" PRIx64, va);
+                text = hex;
+            }
+            it = symbols.emplace(va, json_string(text)).first;
+        }
+        return it->second;
+    };
+    std::string out;
+    append_format(out, "{\"interval_ms\":%u,\"windows\":[", interval_ms);
+    for (size_t i = 0; i < windows.size(); ++i) {
+        const KeptWaitWindow& w = windows[i];
+        append_format(out, "%s{\"from_ms\":%" PRIu64 ",\"to_ms\":%" PRIu64 ",\"sites\":%zu,\"top\":[",
+                      i != 0 ? "," : "", w.from_ms, w.to_ms, w.site_count);
+        for (size_t r = 0; r < w.rows.size(); ++r) {
+            const WaitSiteKey& k = w.rows[r].first;
+            const WaitSiteStats& s = w.rows[r].second;
+            append_format(out, "%s{\"kind\":\"%s\",\"site\":", r != 0 ? "," : "",
+                          kKind[static_cast<int>(k.kind)]);
+            out += site_text(k.site);
+            if (k.signaler != 0) {
+                out += ",\"signaler\":";
+                out += site_text(k.signaler);
+            }
+            append_format(out, ",\"calls\":%" PRIu64 ",\"timeouts\":%" PRIu64 ",\"total_ms\":%.1f",
+                          s.calls, s.timeouts, s.total_ms);
+            if (k.kind == WaitKind::Sleep) {
+                append_format(out, ",\"requested_ms\":%.1f", s.requested_ms);
+            }
+            if (s.parked != 0) {
+                append_format(out, ",\"parked\":%" PRIu64 ",\"wake_avg_ms\":%.3f", s.parked,
+                              s.wake_ms / static_cast<double>(s.parked));
+            }
+            out += '}';
+        }
+        out += "]}";
+    }
+    out += "]}";
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -3092,9 +3230,12 @@ int32_t pg6_win32_sleep_condition_variable_srw(Pg6ConditionVariable* condition_v
                                                uint32_t flags) {
     const playgta6::os::ThreadSpan frame_span(playgta6::os::SpanKind::CondVar);
     const playgta6::os::host_sleep::GuestTimedWait tw(timeout_ms);
+    const auto start = playgta6::os::win32::wait_profile_enabled() ? std::chrono::steady_clock::now()
+                                                                    : std::chrono::steady_clock::time_point{};
     const bool ok = playgta6::os::win32::SleepConditionVariableSRW(
         condition_variable, srw_lock, timeout_ms, flags);
     tw.done(!ok);  // a failed timed condvar wait is the timeout
+    playgta6::os::win32::wait_profile_condvar(!ok, start);
     return ok ? 1 : 0;
 }
 
@@ -3103,9 +3244,12 @@ int32_t pg6_win32_sleep_condition_variable_cs(Pg6ConditionVariable* condition_va
                                               uint32_t timeout_ms) {
     const playgta6::os::ThreadSpan frame_span(playgta6::os::SpanKind::CondVar);
     const playgta6::os::host_sleep::GuestTimedWait tw(timeout_ms);
+    const auto start = playgta6::os::win32::wait_profile_enabled() ? std::chrono::steady_clock::now()
+                                                                    : std::chrono::steady_clock::time_point{};
     const bool ok = playgta6::os::win32::SleepConditionVariableCS(
         condition_variable, critical_section, timeout_ms);
     tw.done(!ok);  // a failed timed condvar wait is the timeout
+    playgta6::os::win32::wait_profile_condvar(!ok, start);
     return ok ? 1 : 0;
 }
 

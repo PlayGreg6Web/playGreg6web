@@ -616,6 +616,63 @@ def _summarize_watched_sections(raw: Any) -> dict[str, Any] | None:
     return out if len(out) > 1 else None
 
 
+WAIT_PROFILE_KINDS = ("sleep", "wait", "waitm", "cv")
+
+
+def _summarize_wait_profile(raw: Any) -> dict[str, Any] | None:
+    """Per-site wait profile windows (runtime `wait_profile`, boot option `wait_profile_ms`, #2419)."""
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("windows"), list):
+        return None
+    windows: list[dict[str, Any]] = []
+    for item in raw["windows"][:64]:
+        if not isinstance(item, Mapping):
+            continue
+        window: dict[str, Any] = {}
+        for key in ("from_ms", "to_ms", "sites"):
+            val = _coerce_non_neg_int(item.get(key))
+            if val is not None:
+                window[key] = val
+        rows: list[dict[str, Any]] = []
+        top = item.get("top")
+        for site in top[:12] if isinstance(top, list) else []:
+            if not isinstance(site, Mapping) or site.get("kind") not in WAIT_PROFILE_KINDS:
+                continue
+            row: dict[str, Any] = {"kind": site["kind"]}
+            for key in ("site", "signaler"):
+                val = _sanitize_inline(site.get(key), max_len=64)
+                if val:
+                    row[key] = val
+            for key in ("calls", "timeouts", "parked"):
+                val = _coerce_non_neg_int(site.get(key))
+                if val is not None:
+                    row[key] = val
+            for key in ("total_ms", "requested_ms", "wake_avg_ms"):
+                val = _coerce_non_neg_float(site.get(key), digits=3)
+                if val is not None:
+                    row[key] = val
+            rows.append(row)
+        window["top"] = rows
+        windows.append(window)
+    return {"interval_ms": _coerce_non_neg_int(raw.get("interval_ms")) or 0, "windows": windows}
+
+
+def _wait_profile_digest(wp: Mapping[str, Any]) -> str:
+    """One line: the busiest call sites over all kept windows (calls, timeouts, ms)."""
+    totals: dict[tuple[str, str], list[float]] = {}
+    windows = [w for w in (wp.get("windows") or []) if isinstance(w, Mapping)]
+    for window in windows:
+        for row in window.get("top") or []:
+            if not isinstance(row, Mapping):
+                continue
+            t = totals.setdefault((str(row.get("kind")), str(row.get("site", "?"))), [0, 0, 0.0])
+            t[0] += row.get("calls", 0)
+            t[1] += row.get("timeouts", 0)
+            t[2] += row.get("total_ms", 0.0)
+    ranked = sorted(totals.items(), key=lambda kv: kv[1][0], reverse=True)[:6]
+    items = [f"{kind} {site} n={int(t[0])} to={int(t[1])} {t[2]:.0f}ms" for (kind, site), t in ranked]
+    return f"  wait_profile: {len(windows)} windows x {wp.get('interval_ms', 0)}ms, busiest=[{', '.join(items)}]"
+
+
 def _add_wait_origin(entry: dict[str, Any], item: Mapping[str, Any]) -> None:
     """Copies a waiter's guest caller (address, `sub_X+0x..`) and start (boot ms) when present."""
     caller = _sanitize_hex_or_label(item.get("caller"))
@@ -1754,6 +1811,10 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
         if watched_sections is not None:
             summary["watched_sections"] = watched_sections
 
+        wait_profile = _summarize_wait_profile(raw.get("wait_profile"))
+        if wait_profile is not None:
+            summary["wait_profile"] = wait_profile
+
         gpu_readback = _summarize_gpu_readback(raw.get("gpu_readback"))
         if gpu_readback is not None:
             summary["gpu_readback"] = gpu_readback
@@ -2008,6 +2069,10 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
             ]
             head += f", long_open=[{', '.join(items)}]"
         body.append(head)
+
+    wp = summary.get("wait_profile")
+    if isinstance(wp, Mapping) and wp.get("windows"):
+        body.append(_wait_profile_digest(wp))
 
     lt = summary.get("live_threads")
     if isinstance(lt, Mapping) and lt:
