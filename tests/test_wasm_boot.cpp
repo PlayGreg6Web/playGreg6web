@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "bcpack_synthetic.h"
+#include "gpu/browser_diag_json.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/d3d12_xs_exports.h"
@@ -3845,6 +3846,59 @@ void test_wasm_boot_bcpack_tables() {
     bp::set_active_tables(nullptr);
 }
 
+void test_runtime_diagnostics_json_gpu_sections() {
+    namespace gpu = playgta6::gpu;
+    namespace d3d12_guest = playgta6::gpu::d3d12_guest;
+
+    d3d12_guest::binding_fallback_table().reset();
+    d3d12_guest::drop_table().reset();
+
+    // 1. Inactive GPU device / zeroed tables: emits valid RFC 8259 JSON with all 4 GPU sections
+    //    alongside existing runtime diagnostics.
+    {
+        const char* raw = playgta6_runtime_diagnostics_json();
+        CHECK(raw != nullptr);
+        const std::string diag(raw != nullptr ? raw : "");
+        CHECK(JsonValidator::is_valid(diag));
+        CHECK(diag.find("\"dstorage\":{") != std::string::npos);
+        CHECK(diag.find("\"guest_window\":{") != std::string::npos);
+        CHECK(diag.find("\"texture_budget\":{") != std::string::npos);
+        CHECK(diag.find("\"budget_mb\":") != std::string::npos);
+        CHECK(diag.find("\"bind_group_slots\":{") != std::string::npos);
+        CHECK(diag.find("\"binding_fallbacks\":{") != std::string::npos);
+        CHECK(diag.find("\"unresolved_reasons\":{}") != std::string::npos);
+        CHECK(diag.find("\"gpu_drop_table\":{") != std::string::npos);
+        CHECK(diag.find("\"bridge_stats\":{\"device_active\":false,") != std::string::npos);
+        CHECK(diag.find("\"ro_pack\":{\"buffers_created\":0,") != std::string::npos);
+        CHECK(diag.find("\"st_spill\":{\"buffers_created\":0,") != std::string::npos);
+        CHECK(diag.find("\"rect_list_expanded\":{\"pipeline_states\":0,") != std::string::npos);
+    }
+
+    // 2. Populated binding_fallbacks & gpu_drop_table: serialized entries + unresolved_reasons
+    //    appear verbatim inside playgta6_runtime_diagnostics_json() and remain strict RFC 8259 JSON.
+    {
+        d3d12_guest::binding_fallback_table().record_unresolved(
+            0xdeadbeefcafebabeull, gpu::UnresolvedReasonKind::ShaderCallClobber, false, 7);
+        d3d12_guest::binding_fallback_table().record(
+            0xdeadbeefcafebabeull, d3d12_guest::BindingFallbackTable::Reason::EmptySlot, true, 3);
+        d3d12_guest::drop_table().record(
+            0x123456789abcdef0ull, d3d12_guest::DropTable::Reason::RectList, false, 11);
+
+        const char* raw = playgta6_runtime_diagnostics_json();
+        CHECK(raw != nullptr);
+        const std::string diag(raw != nullptr ? raw : "");
+        CHECK(JsonValidator::is_valid(diag));
+        CHECK(diag.find("\"hash\":\"0xdeadbeefcafebabe\",\"draws\":7,\"dispatches\":3") !=
+              std::string::npos);
+        CHECK(diag.find("\"shader_call_clobber\":7") != std::string::npos);
+        CHECK(diag.find("\"hash\":\"0x123456789abcdef0\",\"draws\":11,\"dispatches\":0,"
+                        "\"reasons\":{\"rect_list\":11}") != std::string::npos);
+
+        d3d12_guest::binding_fallback_table().reset();
+        d3d12_guest::drop_table().reset();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3885,6 +3939,7 @@ int main() {
     test_load_file_via_httpfs_stat_exact_capacity();
     test_program_boot_streaming_pgim_with_stat();
     test_wasm_boot_bcpack_tables();
+    test_runtime_diagnostics_json_gpu_sections();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);

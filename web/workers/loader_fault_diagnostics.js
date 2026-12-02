@@ -133,7 +133,7 @@
     3: 'compute',
   });
   const U64_MAX = 0xffffffffffffffffn;
-  const RUNTIME_DIAGNOSTICS_MAX_BYTES = 256 * 1024;
+  const RUNTIME_DIAGNOSTICS_MAX_BYTES = 512 * 1024;
   const utf8Decoder =
     typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: false }) : null;
 
@@ -1430,6 +1430,59 @@
     return -1;
   }
 
+  // Preserve all Native-parity GPU sections (`texture_budget`, `binding_fallbacks`,
+  // `gpu_drop_table`, `bridge_stats`) verbatim while aliasing `bridge_stats.{ro_pack,st_spill,
+  // rect_list_expanded}` to top-level `{ro_pack,st_spill,rect_list}` when absent so
+  // `tools/browser_boot_diagnostics.py` (`summarize_runtime_diagnostics`) reads them seamlessly.
+  function normalizeRuntimeDiagnosticsBridgeAliases(parsed) {
+    const bridge =
+      parsed.bridge_stats &&
+      typeof parsed.bridge_stats === 'object' &&
+      !Array.isArray(parsed.bridge_stats)
+        ? parsed.bridge_stats
+        : null;
+    if (!bridge) {
+      return parsed;
+    }
+    if (
+      parsed.ro_pack === undefined &&
+      parsed.roPack === undefined &&
+      bridge.ro_pack &&
+      typeof bridge.ro_pack === 'object' &&
+      !Array.isArray(bridge.ro_pack)
+    ) {
+      parsed.ro_pack = bridge.ro_pack;
+    }
+    if (
+      parsed.st_spill === undefined &&
+      parsed.stSpill === undefined &&
+      bridge.st_spill &&
+      typeof bridge.st_spill === 'object' &&
+      !Array.isArray(bridge.st_spill)
+    ) {
+      parsed.st_spill = bridge.st_spill;
+    }
+    if (
+      parsed.rect_list === undefined &&
+      parsed.rectList === undefined &&
+      bridge.rect_list_expanded &&
+      typeof bridge.rect_list_expanded === 'object' &&
+      !Array.isArray(bridge.rect_list_expanded)
+    ) {
+      const rl = bridge.rect_list_expanded;
+      const mapped = Object.assign({}, rl);
+      if (
+        mapped.pipelines === undefined &&
+        typeof rl.pipeline_states === 'number' &&
+        Number.isFinite(rl.pipeline_states)
+      ) {
+        mapped.pipelines = rl.pipeline_states;
+      }
+      parsed.rect_list = mapped;
+    }
+    return parsed;
+  }
+
   function readRuntimeDiagnostics(moduleOrExports) {
     if (!moduleOrExports || typeof moduleOrExports !== 'object') {
       return null;
@@ -1478,7 +1531,10 @@
         ? utf8Decoder.decode(copy)
         : String.fromCharCode.apply(null, Array.from(copy));
       const parsed = JSON.parse(text);
-      return parsed && typeof parsed === 'object' ? parsed : null;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return null;
+      }
+      return normalizeRuntimeDiagnosticsBridgeAliases(parsed);
     } catch {
       return null;
     }
