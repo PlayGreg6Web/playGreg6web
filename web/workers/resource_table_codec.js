@@ -21,11 +21,16 @@
   const UNIFORM_BUFFER_MIN_BYTES = 16;
   const DEFAULT_MAX_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer (W352)
   const DEFAULT_FAST_SLOT_CAPACITY = 1024;
+  const MAX_SLOT_INDEX = 0xffffffff;
+  const DEFAULT_MAX_SLOTS = 0x100000000;
+  const DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES = 4096;
+  const MAX_PRIMITIVE_LAYOUT_IDS = 16384;
   const DEFAULT_MAX_BIND_GROUPS = 4096;
   const DEFAULT_FAST_BIND_GROUP_BUCKETS = 512;
   const FAST_BIND_GROUP_PROBE_WINDOW = 8;
   const MAX_FAST_BIND_GROUP_ENTRIES = 64;
   const MAX_GENERATION_TOMBSTONES = 65536;
+  const EMPTY_UINT8_ARRAY = new Uint8Array(0);
 
   // Dual-u32 FNV-1a + splitmix32 constants for zero-alloc bind-group key hashing (W320).
   const FNV1A_32_OFFSET = 0x811c9dc5;
@@ -256,8 +261,32 @@
   const EMPTY_VIEW_FORMATS = Object.freeze([]);
   const CANONICAL_SCRATCH_KEYS = [];
 
-  function isValidSlotIndex(slotIndex) {
-    return typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0;
+  const LOWERCASE_VIEW_DIM_LOOKUP = Object.create(null);
+  LOWERCASE_VIEW_DIM_LOOKUP['1d'] = '1d';
+  LOWERCASE_VIEW_DIM_LOOKUP['2d'] = '2d';
+  LOWERCASE_VIEW_DIM_LOOKUP['2d-array'] = '2d-array';
+  LOWERCASE_VIEW_DIM_LOOKUP.cube = 'cube';
+  LOWERCASE_VIEW_DIM_LOOKUP['cube-array'] = 'cube-array';
+  LOWERCASE_VIEW_DIM_LOOKUP['3d'] = '3d';
+
+  const LOWERCASE_ASPECT_LOOKUP = Object.create(null);
+  LOWERCASE_ASPECT_LOOKUP.all = 'all';
+  LOWERCASE_ASPECT_LOOKUP['depth-only'] = 'depth-only';
+  LOWERCASE_ASPECT_LOOKUP['stencil-only'] = 'stencil-only';
+
+  function isValidSlotIndex(slotIndex, maxSlots) {
+    if (
+      typeof slotIndex !== 'number' ||
+      !Number.isInteger(slotIndex) ||
+      slotIndex < 0 ||
+      slotIndex > MAX_SLOT_INDEX
+    ) {
+      return false;
+    }
+    if (maxSlots !== undefined && slotIndex >= maxSlots) {
+      return false;
+    }
+    return true;
   }
 
   function isDirectGpuResource(value) {
@@ -508,13 +537,117 @@
     };
   }
 
+  function extractExtraViewKeyOnly(primaryObj, nestedViewObj) {
+    let extra = null;
+    let extraCount = 0;
+    let k0 = '';
+    let v0;
+    let k1 = '';
+    let v1;
+
+    if (primaryObj && typeof primaryObj === 'object') {
+      for (const k in primaryObj) {
+        if (!Object.prototype.hasOwnProperty.call(primaryObj, k)) continue;
+        if (KNOWN_SLOT_DESCRIPTOR_LOOKUP[k] === 1) continue;
+        const v = primaryObj[k];
+        if (v === undefined) continue;
+        if (extra === null) {
+          if (extraCount === 0) {
+            k0 = k;
+            v0 = v;
+            extraCount = 1;
+          } else if (extraCount === 1) {
+            if (k === k0) {
+              v0 = v;
+            } else {
+              k1 = k;
+              v1 = v;
+              extraCount = 2;
+            }
+          } else if (k === k0) {
+            v0 = v;
+          } else if (k === k1) {
+            v1 = v;
+          } else {
+            extra = Object.create(null);
+            extra[k0] = v0;
+            extra[k1] = v1;
+            extra[k] = v;
+            extraCount = 3;
+          }
+        } else {
+          if (extra[k] === undefined) {
+            extraCount += 1;
+          }
+          extra[k] = v;
+        }
+      }
+    }
+    if (nestedViewObj && typeof nestedViewObj === 'object') {
+      for (const k in nestedViewObj) {
+        if (!Object.prototype.hasOwnProperty.call(nestedViewObj, k)) continue;
+        if (KNOWN_SLOT_DESCRIPTOR_LOOKUP[k] === 1) continue;
+        const v = nestedViewObj[k];
+        if (v === undefined) continue;
+        if (extra === null) {
+          if (extraCount === 0) {
+            k0 = k;
+            v0 = v;
+            extraCount = 1;
+          } else if (extraCount === 1) {
+            if (k === k0) {
+              v0 = v;
+            } else {
+              k1 = k;
+              v1 = v;
+              extraCount = 2;
+            }
+          } else if (k === k0) {
+            v0 = v;
+          } else if (k === k1) {
+            v1 = v;
+          } else {
+            extra = Object.create(null);
+            extra[k0] = v0;
+            extra[k1] = v1;
+            extra[k] = v;
+            extraCount = 3;
+          }
+        } else {
+          if (extra[k] === undefined) {
+            extraCount += 1;
+          }
+          extra[k] = v;
+        }
+      }
+    }
+    if (extraCount === 0) {
+      return '';
+    }
+    if (extraCount === 1) {
+      return `o1{k${k0.length}:${k0}=${canonicalizeExtraValue(v0, 1)}}`;
+    }
+    if (extraCount === 2) {
+      if (k0 > k1) {
+        return `o2{k${k1.length}:${k1}=${canonicalizeExtraValue(v1, 1)},k${k0.length}:${k0}=${canonicalizeExtraValue(v0, 1)}}`;
+      }
+      return `o2{k${k0.length}:${k0}=${canonicalizeExtraValue(v0, 1)},k${k1.length}:${k1}=${canonicalizeExtraValue(v1, 1)}}`;
+    }
+    return canonicalizeExtraValue(extra, 0);
+  }
+
   function encodeCanonicalOptionalString(raw, lowercase) {
     if (raw === undefined || raw === null) {
       return 'u';
     }
     if (typeof raw === 'string') {
       if (raw.length === 0) return 'u';
-      const s = lowercase ? raw.toLowerCase() : raw;
+      const s = lowercase
+        ? TEXTURE_FORMAT_LOOKUP[raw] ||
+          LOWERCASE_VIEW_DIM_LOOKUP[raw] ||
+          LOWERCASE_ASPECT_LOOKUP[raw] ||
+          raw.toLowerCase()
+        : raw;
       return `s${s.length}:${s}`;
     }
     return canonicalizeExtraValue(raw, 0);
@@ -776,10 +909,10 @@
         ? `d${Number(rawUsage) >>> 0}`
         : 'u';
 
-    const extraRes = extractExtraViewParams(srcA, srcB);
+    const extraViewKey = extractExtraViewKeyOnly(srcA, srcB);
     const handleTok = handle !== null ? `d${handle}` : directResource !== null ? 'r1' : 'n';
     const base = `slot|k=s${kind.length}:${kind}|h=${handleTok}|o=${offTok}|z=${szTok}|f=${fmtTok}|d=${dimTok}|a=${aspTok}|bm=${bmTok}|mc=${mcTok}|bl=${blTok}|lc=${lcTok}|u=${usageTok}`;
-    return extraRes.extraViewKey.length > 0 ? `${base}|x=${extraRes.extraViewKey}` : base;
+    return extraViewKey.length > 0 ? `${base}|x=${extraViewKey}` : base;
   }
 
   function cloneViewDescWithDimension(viewDesc, textureDimension) {
@@ -1270,30 +1403,55 @@
    */
   function normalizeBufferUploadView(data, dataOffset, size) {
     if (data instanceof Uint8Array) {
-      const start = dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset)) : 0;
+      let start = 0;
+      if (dataOffset !== undefined) {
+        const numOff = Number(dataOffset);
+        start = Number.isFinite(numOff) && numOff > 0 ? Math.floor(numOff) : 0;
+      }
       const maxLen = Math.max(0, data.byteLength - start);
-      const len = size !== undefined ? Math.min(maxLen, Math.max(0, Math.floor(size))) : maxLen;
+      let len = maxLen;
+      if (size !== undefined) {
+        const numSz = Number(size);
+        len = Number.isFinite(numSz) && numSz > 0 ? Math.min(maxLen, Math.floor(numSz)) : 0;
+      }
+      if (start === 0 && len === data.byteLength) {
+        return data;
+      }
       return data.subarray(start, start + len);
     }
     if (ArrayBuffer.isView(data)) {
       const elemSize = data.BYTES_PER_ELEMENT || 1;
-      const startBytes =
-        dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset) * elemSize) : 0;
+      let startBytes = 0;
+      if (dataOffset !== undefined) {
+        const numOff = Number(dataOffset);
+        startBytes = Number.isFinite(numOff) && numOff > 0 ? Math.floor(numOff) * elemSize : 0;
+      }
       const maxBytes = Math.max(0, data.byteLength - startBytes);
-      const lenBytes =
-        size !== undefined
-          ? Math.min(maxBytes, Math.max(0, Math.floor(size) * elemSize))
-          : maxBytes;
+      let lenBytes = maxBytes;
+      if (size !== undefined) {
+        const numSz = Number(size);
+        lenBytes =
+          Number.isFinite(numSz) && numSz > 0
+            ? Math.min(maxBytes, Math.floor(numSz) * elemSize)
+            : 0;
+      }
       return new Uint8Array(data.buffer, data.byteOffset + startBytes, lenBytes);
     }
     if (
       data instanceof ArrayBuffer ||
       (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)
     ) {
-      const startBytes = dataOffset !== undefined ? Math.max(0, Math.floor(dataOffset)) : 0;
+      let startBytes = 0;
+      if (dataOffset !== undefined) {
+        const numOff = Number(dataOffset);
+        startBytes = Number.isFinite(numOff) && numOff > 0 ? Math.floor(numOff) : 0;
+      }
       const maxBytes = Math.max(0, data.byteLength - startBytes);
-      const lenBytes =
-        size !== undefined ? Math.min(maxBytes, Math.max(0, Math.floor(size))) : maxBytes;
+      let lenBytes = maxBytes;
+      if (size !== undefined) {
+        const numSz = Number(size);
+        lenBytes = Number.isFinite(numSz) && numSz > 0 ? Math.min(maxBytes, Math.floor(numSz)) : 0;
+      }
       return new Uint8Array(data, startBytes, lenBytes);
     }
     throw new TypeError('writeBuffer data must be an ArrayBufferView or ArrayBuffer');
@@ -1314,7 +1472,7 @@
     const originalByteLength = byteView.byteLength;
     if (originalByteLength === 0) {
       return {
-        bytes: new Uint8Array(0),
+        bytes: EMPTY_UINT8_ARRAY,
         originalByteLength: 0,
         alignedByteLength: 0,
         padded: false,
@@ -1355,6 +1513,131 @@
     };
   }
 
+  function createCreateTexture2DecodeScratch() {
+    return {
+      id: 0,
+      error: undefined,
+      descriptor: {
+        size: { width: 0, height: 0, depthOrArrayLayers: 1 },
+        mipLevelCount: 1,
+        sampleCount: 1,
+        dimension: '2d',
+        format: BC_FALLBACK_FORMAT,
+        usage: 0,
+        viewFormats: undefined,
+      },
+      _viewFormatsScratch: [],
+    };
+  }
+
+  /**
+   * Decode a binary ABI v2 `CreateTexture2` payload (opcode 35, 40 bytes) into a
+   * pre-allocated scratch object (zero heap allocations when `viewFormatCount === 0`)
+   * with strict bounds checks on `offset` and `payloadBytes`.
+   *
+   * @param {object} out
+   * @param {DataView} view
+   * @param {number} [offset=0]
+   * @param {number} [payloadBytes]
+   * @returns {object}
+   */
+  function decodeCreateTexture2Into(out, view, offset = 0, payloadBytes) {
+    if (!(view instanceof DataView)) {
+      throw new TypeError('decodeCreateTexture2 expects a DataView');
+    }
+    if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > view.byteLength) {
+      out.id = 0;
+      out.error = `CreateTexture2: offset ${String(offset)} out of range [0, ${view.byteLength}]`;
+      return out;
+    }
+    const remaining = view.byteLength - offset;
+    let available = remaining;
+    if (payloadBytes !== undefined) {
+      if (
+        typeof payloadBytes !== 'number' ||
+        !Number.isFinite(payloadBytes) ||
+        payloadBytes < 0
+      ) {
+        out.id = 0;
+        out.error = `CreateTexture2: invalid payloadBytes ${String(payloadBytes)}`;
+        return out;
+      }
+      const flooredPayload = Math.floor(payloadBytes);
+      if (flooredPayload > remaining) {
+        out.id = 0;
+        out.error = `CreateTexture2: payload ${flooredPayload} exceeds remaining ${remaining} bytes`;
+        return out;
+      }
+      available = flooredPayload;
+    }
+    if (available < CREATE_TEXTURE2_PAYLOAD_BYTES) {
+      out.id = 0;
+      out.error = `CreateTexture2: payload ${available} < ${CREATE_TEXTURE2_PAYLOAD_BYTES} bytes`;
+      return out;
+    }
+
+    const id = view.getUint32(offset, true);
+    const width = view.getUint32(offset + 4, true);
+    const height = view.getUint32(offset + 8, true);
+    const depthOrArrayLayers = Math.max(1, view.getUint32(offset + 12, true));
+    const mipLevelCount = view.getUint32(offset + 16, true);
+    const sampleCount = view.getUint32(offset + 20, true);
+    const usage = view.getUint32(offset + 24, true);
+    const dimensionCode = view.getUint8(offset + 28);
+    const formatCode = view.getUint8(offset + 29);
+    const viewFormatCount = view.getUint8(offset + 30);
+
+    const format = TEXTURE_FORMAT_NAMES[formatCode];
+    if (formatCode === 0 || format === undefined) {
+      out.id = id;
+      out.error = `CreateTexture2 ${id}: invalid texture format code ${formatCode}`;
+      return out;
+    }
+
+    const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode];
+    if (dimension === undefined) {
+      out.id = id;
+      out.error = `CreateTexture2 ${id}: invalid dimension ${dimensionCode}`;
+      return out;
+    }
+
+    if (viewFormatCount > MAX_TEXTURE_VIEW_FORMATS) {
+      out.id = id;
+      out.error = `CreateTexture2 ${id}: view_format_count ${viewFormatCount} > ${MAX_TEXTURE_VIEW_FORMATS}`;
+      return out;
+    }
+
+    const vfArr = out._viewFormatsScratch;
+    vfArr.length = 0;
+    if (viewFormatCount > 0) {
+      for (let i = 0; i < viewFormatCount; i += 1) {
+        const code = view.getUint8(offset + 32 + i);
+        const name = TEXTURE_FORMAT_NAMES[code];
+        if (code === 0 || name === undefined) {
+          vfArr.length = 0;
+          out.id = id;
+          out.error = `CreateTexture2 ${id}: invalid view format code ${code}`;
+          return out;
+        }
+        vfArr.push(name);
+      }
+    }
+
+    const desc = out.descriptor;
+    desc.size.width = width;
+    desc.size.height = height;
+    desc.size.depthOrArrayLayers = depthOrArrayLayers;
+    desc.mipLevelCount = mipLevelCount;
+    desc.sampleCount = sampleCount;
+    desc.dimension = dimension;
+    desc.format = format;
+    desc.usage = usage;
+    desc.viewFormats = viewFormatCount > 0 ? vfArr : undefined;
+    out.id = id;
+    out.error = undefined;
+    return out;
+  }
+
   /**
    * Decode a binary ABI v2 `CreateTexture2` payload (opcode 35, 40 bytes,
    * `GpuCreateTexture2Payload` in `runtime/abi/playgta6_abi.h`).
@@ -1371,9 +1654,35 @@
     if (!(view instanceof DataView)) {
       throw new TypeError('decodeCreateTexture2 expects a DataView');
     }
-    const available =
-      payloadBytes !== undefined ? payloadBytes : view.byteLength - offset;
-    if (available < CREATE_TEXTURE2_PAYLOAD_BYTES || offset + CREATE_TEXTURE2_PAYLOAD_BYTES > view.byteLength) {
+    if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > view.byteLength) {
+      return {
+        id: 0,
+        error: `CreateTexture2: offset ${String(offset)} out of range [0, ${view.byteLength}]`,
+      };
+    }
+    const remaining = view.byteLength - offset;
+    let available = remaining;
+    if (payloadBytes !== undefined) {
+      if (
+        typeof payloadBytes !== 'number' ||
+        !Number.isFinite(payloadBytes) ||
+        payloadBytes < 0
+      ) {
+        return {
+          id: 0,
+          error: `CreateTexture2: invalid payloadBytes ${String(payloadBytes)}`,
+        };
+      }
+      const flooredPayload = Math.floor(payloadBytes);
+      if (flooredPayload > remaining) {
+        return {
+          id: 0,
+          error: `CreateTexture2: payload ${flooredPayload} exceeds remaining ${remaining} bytes`,
+        };
+      }
+      available = flooredPayload;
+    }
+    if (available < CREATE_TEXTURE2_PAYLOAD_BYTES) {
       return {
         id: 0,
         error: `CreateTexture2: payload ${available} < ${CREATE_TEXTURE2_PAYLOAD_BYTES} bytes`,
@@ -1414,17 +1723,20 @@
       };
     }
 
-    const viewFormats = [];
-    for (let i = 0; i < viewFormatCount; i += 1) {
-      const code = view.getUint8(offset + 32 + i);
-      const name = TEXTURE_FORMAT_NAMES[code];
-      if (code === 0 || name === undefined) {
-        return {
-          id,
-          error: `CreateTexture2 ${id}: invalid view format code ${code}`,
-        };
+    let viewFormats = null;
+    if (viewFormatCount > 0) {
+      viewFormats = new Array(viewFormatCount);
+      for (let i = 0; i < viewFormatCount; i += 1) {
+        const code = view.getUint8(offset + 32 + i);
+        const name = TEXTURE_FORMAT_NAMES[code];
+        if (code === 0 || name === undefined) {
+          return {
+            id,
+            error: `CreateTexture2 ${id}: invalid view format code ${code}`,
+          };
+        }
+        viewFormats[i] = name;
       }
-      viewFormats.push(name);
     }
 
     const descriptor = {
@@ -1435,7 +1747,7 @@
       format,
       usage,
     };
-    if (viewFormats.length > 0) {
+    if (viewFormats !== null) {
       descriptor.viewFormats = viewFormats;
     }
 
@@ -1832,13 +2144,21 @@
    */
   function resolveActualTextureDimension(texture, textureMetaMap, textureId) {
     if (texture && typeof texture.dimension === 'string') {
-      const d = texture.dimension.toLowerCase();
+      const raw = texture.dimension;
+      if (raw === '2d' || raw === '1d' || raw === '3d') {
+        return raw;
+      }
+      const d = raw.toLowerCase();
       if (d === '1d' || d === '2d' || d === '3d') {
         return d;
       }
     }
     if (texture && texture.desc && typeof texture.desc.dimension === 'string') {
-      const d = texture.desc.dimension.toLowerCase();
+      const raw = texture.desc.dimension;
+      if (raw === '2d' || raw === '1d' || raw === '3d') {
+        return raw;
+      }
+      const d = raw.toLowerCase();
       if (d === '1d' || d === '2d' || d === '3d') {
         return d;
       }
@@ -2059,15 +2379,15 @@
         : undefined;
     out.format =
       typeof rawFormat === 'string' && rawFormat.length > 0
-        ? rawFormat.toLowerCase()
+        ? TEXTURE_FORMAT_LOOKUP[rawFormat] || rawFormat.toLowerCase()
         : undefined;
     out.dimension =
       typeof rawDimension === 'string' && rawDimension.length > 0
-        ? rawDimension.toLowerCase()
+        ? LOWERCASE_VIEW_DIM_LOOKUP[rawDimension] || rawDimension.toLowerCase()
         : undefined;
     out.aspect =
       typeof rawAspect === 'string' && rawAspect.length > 0
-        ? rawAspect.toLowerCase()
+        ? LOWERCASE_ASPECT_LOOKUP[rawAspect] || rawAspect.toLowerCase()
         : undefined;
     out.baseMipLevel =
       rawBaseMip !== undefined && rawBaseMip !== null && Number.isFinite(Number(rawBaseMip))
@@ -2268,11 +2588,16 @@
       UNIFORM_BUFFER_MIN_BYTES,
       DEFAULT_MAX_WRITE_CHUNK_BYTES,
       DEFAULT_FAST_SLOT_CAPACITY,
+      MAX_SLOT_INDEX,
+      DEFAULT_MAX_SLOTS,
+      DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES,
+      MAX_PRIMITIVE_LAYOUT_IDS,
       DEFAULT_MAX_BIND_GROUPS,
       DEFAULT_FAST_BIND_GROUP_BUCKETS,
       FAST_BIND_GROUP_PROBE_WINDOW,
       MAX_FAST_BIND_GROUP_ENTRIES,
       MAX_GENERATION_TOMBSTONES,
+      EMPTY_UINT8_ARRAY,
       FNV1A_32_OFFSET,
       FNV1A_32_PRIME,
       FNV1A_HI_OFFSET,
@@ -2311,6 +2636,7 @@
       sortStringKeysInPlace,
       canonicalizeExtraValue,
       extractExtraViewParams,
+      extractExtraViewKeyOnly,
       encodeCanonicalOptionalString,
       encodeCanonicalOptionalUint,
       canonicalizeTextureViewDescriptorKey,
@@ -2329,6 +2655,8 @@
       alignBufferSize,
       normalizeBufferUploadView,
       padBufferUploadData,
+      createCreateTexture2DecodeScratch,
+      decodeCreateTexture2Into,
       decodeCreateTexture2,
       extractTextureSize,
       sanitizeTextureDescriptor,
@@ -2356,11 +2684,16 @@
       UNIFORM_BUFFER_MIN_BYTES,
       DEFAULT_MAX_WRITE_CHUNK_BYTES,
       DEFAULT_FAST_SLOT_CAPACITY,
+      MAX_SLOT_INDEX,
+      DEFAULT_MAX_SLOTS,
+      DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES,
+      MAX_PRIMITIVE_LAYOUT_IDS,
       DEFAULT_MAX_BIND_GROUPS,
       DEFAULT_FAST_BIND_GROUP_BUCKETS,
       FAST_BIND_GROUP_PROBE_WINDOW,
       MAX_FAST_BIND_GROUP_ENTRIES,
       MAX_GENERATION_TOMBSTONES,
+      EMPTY_UINT8_ARRAY,
       FNV1A_32_OFFSET,
       FNV1A_32_PRIME,
       FNV1A_HI_OFFSET,
@@ -2399,6 +2732,7 @@
       sortStringKeysInPlace,
       canonicalizeExtraValue,
       extractExtraViewParams,
+      extractExtraViewKeyOnly,
       encodeCanonicalOptionalString,
       encodeCanonicalOptionalUint,
       canonicalizeTextureViewDescriptorKey,
@@ -2417,6 +2751,8 @@
       alignBufferSize,
       normalizeBufferUploadView,
       padBufferUploadData,
+      createCreateTexture2DecodeScratch,
+      decodeCreateTexture2Into,
       decodeCreateTexture2,
       extractTextureSize,
       sanitizeTextureDescriptor,

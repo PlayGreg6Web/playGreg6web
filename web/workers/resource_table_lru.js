@@ -47,6 +47,12 @@
     ? codecMod.DEFAULT_MAX_WRITE_CHUNK_BYTES
     : 4 * 1024 * 1024;
   const DEFAULT_FAST_SLOT_CAPACITY = codecMod ? codecMod.DEFAULT_FAST_SLOT_CAPACITY : 1024;
+  const MAX_SLOT_INDEX = codecMod ? codecMod.MAX_SLOT_INDEX : 0xffffffff;
+  const DEFAULT_MAX_SLOTS = codecMod ? codecMod.DEFAULT_MAX_SLOTS : 0x100000000;
+  const DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES = codecMod
+    ? codecMod.DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES
+    : 4096;
+  const MAX_PRIMITIVE_LAYOUT_IDS = codecMod ? codecMod.MAX_PRIMITIVE_LAYOUT_IDS : 16384;
   const DEFAULT_MAX_BIND_GROUPS = codecMod ? codecMod.DEFAULT_MAX_BIND_GROUPS : 4096;
   const DEFAULT_FAST_BIND_GROUP_BUCKETS = codecMod ? codecMod.DEFAULT_FAST_BIND_GROUP_BUCKETS : 512;
   const FAST_BIND_GROUP_PROBE_WINDOW = codecMod ? codecMod.FAST_BIND_GROUP_PROBE_WINDOW : 8;
@@ -89,9 +95,20 @@
     return p;
   }
 
-  function isValidSlotIndex(slotIndex) {
-    if (codecMod) return codecMod.isValidSlotIndex(slotIndex);
-    return typeof slotIndex === 'number' && Number.isInteger(slotIndex) && slotIndex >= 0;
+  function isValidSlotIndex(slotIndex, maxSlots) {
+    if (codecMod) return codecMod.isValidSlotIndex(slotIndex, maxSlots);
+    if (
+      typeof slotIndex !== 'number' ||
+      !Number.isInteger(slotIndex) ||
+      slotIndex < 0 ||
+      slotIndex > MAX_SLOT_INDEX
+    ) {
+      return false;
+    }
+    if (maxSlots !== undefined && slotIndex >= maxSlots) {
+      return false;
+    }
+    return true;
   }
 
   function normalizeGenerationBucket(kind) {
@@ -229,16 +246,43 @@
         `ResourceTable fastSlotCapacity must be a non-negative integer, got ${fastSlotCapacity}`
       );
     }
+    const maxSlots = options.maxSlots !== undefined ? options.maxSlots : DEFAULT_MAX_SLOTS;
+    if (!Number.isInteger(maxSlots) || maxSlots < 0 || maxSlots > DEFAULT_MAX_SLOTS) {
+      throw new RangeError(
+        `ResourceTable maxSlots must be an integer in [0, ${DEFAULT_MAX_SLOTS}], got ${maxSlots}`
+      );
+    }
+    const maxOverflowSlotTombstones =
+      options.maxOverflowSlotTombstones !== undefined
+        ? options.maxOverflowSlotTombstones
+        : DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES;
+    if (!Number.isInteger(maxOverflowSlotTombstones) || maxOverflowSlotTombstones < 0) {
+      throw new RangeError(
+        `ResourceTable maxOverflowSlotTombstones must be a non-negative integer, got ${maxOverflowSlotTombstones}`
+      );
+    }
     table._fastSlotCapacity = fastSlotCapacity;
+    table._maxSlots = maxSlots;
+    table._maxOverflowSlotTombstones = maxOverflowSlotTombstones;
     /** @type {Array<object | undefined>} */
     table._fastSlots = [];
     /** @type {Map<number, object>} */
     table._overflowSlots = new Map();
+    /** @type {Set<number>} */
+    table._overflowSlotTombstones = new Set();
+    table._slotVersionFloor = 0;
+    table._maxSlotVersionSeen = 0;
     table._activeSlots = 0;
     table._tableVersion = 0;
     table._slotWrites = 0;
     table._elidedNoOpWrites = 0;
     table._slotLookups = 0;
+    table._deviceLost = false;
+    table._destroyed = false;
+    table._deviceLostCount = 0;
+    table._lastDeviceLostReason = null;
+    table._deferredBatchPool = [];
+    table._syncDestroyBatch = { items: null, kinds: null, _cursor: 0 };
 
     // Per-resource monotonic version tracking & reverse slot index for O(1) invalidation.
     table._nextResourceVersion = 1;
@@ -280,6 +324,8 @@
       sampler: new Map(),
       shaderModule: new Map(),
     };
+    /** @type {Map<number, Set<string>>} */
+    table._bindGroupRefsBySlot = new Map();
     table._bindGroupHits = 0;
     table._bindGroupMisses = 0;
     table._staleBindGroupEvictions = 0;
@@ -380,14 +426,18 @@
         }
       },
       _getSlotEntry(slotIndex) {
-        if (!isValidSlotIndex(slotIndex)) return undefined;
+        if (!isValidSlotIndex(slotIndex, this._maxSlots)) return undefined;
         return slotIndex < this._fastSlotCapacity
           ? this._fastSlots[slotIndex]
           : this._overflowSlots.get(slotIndex);
       },
       getSlotVersion(slotIndex) {
-        const entry = this._getSlotEntry(slotIndex);
-        return entry !== undefined ? entry.version : 0;
+        if (!isValidSlotIndex(slotIndex, this._maxSlots)) return 0;
+        const entry =
+          slotIndex < this._fastSlotCapacity
+            ? this._fastSlots[slotIndex]
+            : this._overflowSlots.get(slotIndex);
+        return entry !== undefined ? entry.version : this._slotVersionFloor;
       },
       captureSlotVersions(slotIndices) {
         const len = slotIndices ? slotIndices.length : 0;
@@ -427,6 +477,9 @@
       },
       reset() {
         return resetLruAndLifecycleStateOnTable(this);
+      },
+      onDeviceLost(info) {
+        return onDeviceLostOnTable(this, info);
       },
       destroy() {
         return destroyLruAndLifecycleStateOnTable(this);
@@ -515,6 +568,10 @@
           entry.cachedView = null;
           entry.snapshot = null;
           entry.version += 1;
+          if (entry.version > table._maxSlotVersionSeen) {
+            table._maxSlotVersionSeen = entry.version;
+          }
+          invalidateBindGroupsForSlotOnTable(table, slotIndex);
           invalidated += 1;
         }
       }
@@ -527,6 +584,10 @@
           entry.cachedView = null;
           entry.snapshot = null;
           entry.version += 1;
+          if (entry.version > table._maxSlotVersionSeen) {
+            table._maxSlotVersionSeen = entry.version;
+          }
+          invalidateBindGroupsForSlotOnTable(table, slotIndex);
           invalidated += 1;
         }
       }
@@ -705,29 +766,34 @@
   }
 
   function destroyBatchNowOnTable(table, batch) {
-    if (!batch || batch.draining || !batch.items || batch.items.length === 0) {
+    if (!batch || !batch.items) {
       return 0;
     }
-    batch.draining = true;
     const items = batch.items;
-    const kinds = batch.kinds;
-    const count = items.length;
-    let destroyed = 0;
-    try {
-      for (let i = 0; i < count; i += 1) {
-        const res = items[i];
-        const kind = kinds ? kinds[i] : '';
-        if (destroySingleResourceNowOnTable(table, res, kind)) {
-          destroyed += 1;
-        }
-      }
-    } finally {
+    const kinds = batch.kinds || null;
+    let idx = batch._cursor || 0;
+    if (idx >= items.length) {
       items.length = 0;
-      if (kinds) {
-        kinds.length = 0;
-      }
-      batch.draining = false;
+      if (kinds) kinds.length = 0;
+      batch._cursor = 0;
+      return 0;
     }
+    let destroyed = 0;
+    while (idx < items.length) {
+      const cur = idx;
+      idx += 1;
+      batch._cursor = idx;
+      const res = items[cur];
+      const kind = kinds ? kinds[cur] : '';
+      items[cur] = null;
+      if (kinds) kinds[cur] = '';
+      if (res && destroySingleResourceNowOnTable(table, res, kind)) {
+        destroyed += 1;
+      }
+    }
+    items.length = 0;
+    if (kinds) kinds.length = 0;
+    batch._cursor = 0;
     return destroyed;
   }
 
@@ -760,10 +826,47 @@
     let pending = table._deferredDestroys.length;
     if (table._inFlightDeferredBatches.size > 0) {
       for (const batch of table._inFlightDeferredBatches) {
-        pending += batch.items.length;
+        pending += batch.items.length - (batch._cursor || 0);
       }
     }
     return pending;
+  }
+
+  function recordOverflowSlotTombstoneOnTable(table, slotIndex) {
+    if (slotIndex < table._fastSlotCapacity) {
+      return;
+    }
+    const tombstones = table._overflowSlotTombstones;
+    if (tombstones.has(slotIndex)) {
+      tombstones.delete(slotIndex);
+    }
+    tombstones.add(slotIndex);
+    while (tombstones.size > table._maxOverflowSlotTombstones) {
+      const oldestSlot = tombstones.values().next().value;
+      tombstones.delete(oldestSlot);
+      const evictedEntry = table._overflowSlots.get(oldestSlot);
+      if (evictedEntry && !evictedEntry.bound) {
+        if (evictedEntry.version >= table._slotVersionFloor) {
+          table._slotVersionFloor = evictedEntry.version + 1;
+          if (table._slotVersionFloor > table._maxSlotVersionSeen) {
+            table._maxSlotVersionSeen = table._slotVersionFloor;
+          }
+        }
+        table._overflowSlots.delete(oldestSlot);
+      }
+    }
+  }
+
+  function releaseDeferredBatchOnTable(table, batch) {
+    if (!batch || batch === table._syncDestroyBatch) {
+      return;
+    }
+    if (batch.items) batch.items.length = 0;
+    if (batch.kinds) batch.kinds.length = 0;
+    batch._cursor = 0;
+    if (Array.isArray(table._deferredBatchPool) && table._deferredBatchPool.length < 8) {
+      table._deferredBatchPool.push(batch);
+    }
   }
 
   function endFrameOnTable(table, queue) {
@@ -771,53 +874,63 @@
     if (table._deferredDestroys.length === 0) {
       return 0;
     }
-    const batch = {
-      items: table._deferredDestroys,
-      kinds: table._deferredDestroyKinds,
-    };
-    table._deferredDestroys = [];
-    table._deferredDestroyKinds = [];
-
     if (queue && typeof queue.onSubmittedWorkDone === 'function') {
       let workPromise;
       try {
         workPromise = queue.onSubmittedWorkDone();
       } catch (_err) {
-        return destroyBatchNowOnTable(table, batch);
+        workPromise = null;
       }
       if (workPromise && typeof workPromise.then === 'function') {
+        const batch =
+          Array.isArray(table._deferredBatchPool) && table._deferredBatchPool.length > 0
+            ? table._deferredBatchPool.pop()
+            : { items: [], kinds: [], _cursor: 0 };
+        const nextItems = batch.items;
+        const nextKinds = batch.kinds;
+        batch.items = table._deferredDestroys;
+        batch.kinds = table._deferredDestroyKinds;
+        batch._cursor = 0;
+        table._deferredDestroys = nextItems;
+        table._deferredDestroyKinds = nextKinds;
         table._inFlightDeferredBatches.add(batch);
         const finalize = () => {
-          table._inFlightDeferredBatches.delete(batch);
-          return destroyBatchNowOnTable(table, batch);
+          if (!table._inFlightDeferredBatches.delete(batch)) {
+            return 0;
+          }
+          const count = destroyBatchNowOnTable(table, batch);
+          releaseDeferredBatchOnTable(table, batch);
+          return count;
         };
         return workPromise.then(finalize, finalize).catch(() => 0);
       }
     }
-    return destroyBatchNowOnTable(table, batch);
+    const syncBatch = table._syncDestroyBatch || { items: null, kinds: null, _cursor: 0 };
+    syncBatch.items = table._deferredDestroys;
+    syncBatch.kinds = table._deferredDestroyKinds;
+    syncBatch._cursor = 0;
+    const destroyed = destroyBatchNowOnTable(table, syncBatch);
+    syncBatch.items = null;
+    syncBatch.kinds = null;
+    return destroyed;
   }
 
   function flushDeferredDestroysOnTable(table) {
     let destroyed = 0;
     if (table._deferredDestroys.length > 0) {
-      const batch = {
-        items: table._deferredDestroys,
-        kinds: table._deferredDestroyKinds,
-      };
-      table._deferredDestroys = [];
-      table._deferredDestroyKinds = [];
-      destroyed += destroyBatchNowOnTable(table, batch);
+      const syncBatch = table._syncDestroyBatch || { items: null, kinds: null, _cursor: 0 };
+      syncBatch.items = table._deferredDestroys;
+      syncBatch.kinds = table._deferredDestroyKinds;
+      syncBatch._cursor = 0;
+      destroyed += destroyBatchNowOnTable(table, syncBatch);
+      syncBatch.items = null;
+      syncBatch.kinds = null;
     }
-    const inFlightCount = table._inFlightDeferredBatches.size;
-    if (inFlightCount === 1) {
-      const onlyBatch = table._inFlightDeferredBatches.values().next().value;
-      table._inFlightDeferredBatches.clear();
-      destroyed += destroyBatchNowOnTable(table, onlyBatch);
-    } else if (inFlightCount > 1) {
-      const batches = Array.from(table._inFlightDeferredBatches);
-      table._inFlightDeferredBatches.clear();
-      for (let i = 0; i < batches.length; i += 1) {
-        destroyed += destroyBatchNowOnTable(table, batches[i]);
+    if (table._inFlightDeferredBatches.size > 0) {
+      for (const batch of table._inFlightDeferredBatches) {
+        table._inFlightDeferredBatches.delete(batch);
+        destroyed += destroyBatchNowOnTable(table, batch);
+        releaseDeferredBatchOnTable(table, batch);
       }
     }
     table._deferredDestroySet.clear();
@@ -869,6 +982,10 @@
     if (typeof layout === 'string' || typeof layout === 'number') {
       let id = table._primitiveLayoutIds.get(layout);
       if (id === undefined) {
+        if (table._primitiveLayoutIds.size >= MAX_PRIMITIVE_LAYOUT_IDS) {
+          const oldestLayout = table._primitiveLayoutIds.keys().next().value;
+          table._primitiveLayoutIds.delete(oldestLayout);
+        }
         id = table._nextLayoutId;
         table._nextLayoutId += 1;
         table._primitiveLayoutIds.set(layout, id);
@@ -988,6 +1105,89 @@
     }
   }
 
+  function addBindGroupSlotRefsOnTable(table, cacheKey, slotSnapshot) {
+    const bySlot = table._bindGroupRefsBySlot;
+    if (!bySlot || !slotSnapshot || !Array.isArray(slotSnapshot.slots)) {
+      return;
+    }
+    const slots = slotSnapshot.slots;
+    for (let i = 0; i < slots.length; i += 1) {
+      const slotIdx = slots[i];
+      let keySet = bySlot.get(slotIdx);
+      if (keySet === undefined) {
+        keySet = new Set();
+        bySlot.set(slotIdx, keySet);
+      }
+      keySet.add(cacheKey);
+    }
+  }
+
+  function removeBindGroupSlotRefsOnTable(table, cacheKey, slotSnapshot) {
+    const bySlot = table._bindGroupRefsBySlot;
+    if (!bySlot || !slotSnapshot || !Array.isArray(slotSnapshot.slots)) {
+      return;
+    }
+    const slots = slotSnapshot.slots;
+    for (let i = 0; i < slots.length; i += 1) {
+      const slotIdx = slots[i];
+      const keySet = bySlot.get(slotIdx);
+      if (keySet !== undefined) {
+        keySet.delete(cacheKey);
+        if (keySet.size === 0) {
+          bySlot.delete(slotIdx);
+        }
+      }
+    }
+  }
+
+  function invalidateBindGroupsForSlotOnTable(table, slotIndex) {
+    const bySlot = table._bindGroupRefsBySlot;
+    if (!bySlot || bySlot.size === 0) {
+      return 0;
+    }
+    const keySet = bySlot.get(slotIndex);
+    if (keySet === undefined || keySet.size === 0) {
+      return 0;
+    }
+    bySlot.delete(slotIndex);
+    let evicted = 0;
+    for (const cacheKey of keySet) {
+      const entry = table._bindGroupCache.get(cacheKey);
+      if (entry !== undefined && evictBindGroupEntryOnTable(table, cacheKey, entry, 'stale')) {
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  function invalidateBindGroupsForAllSlotsOnTable(table) {
+    const bySlot = table._bindGroupRefsBySlot;
+    if (!bySlot || bySlot.size === 0) {
+      return 0;
+    }
+    let evicted = 0;
+    for (const keySet of bySlot.values()) {
+      for (const cacheKey of keySet) {
+        const entry = table._bindGroupCache.get(cacheKey);
+        if (entry !== undefined && evictBindGroupEntryOnTable(table, cacheKey, entry, 'stale')) {
+          evicted += 1;
+        }
+      }
+    }
+    bySlot.clear();
+    return evicted;
+  }
+
+  function clearBindGroupEntryRefs(entry) {
+    if (!entry) {
+      return;
+    }
+    entry.bindGroup = null;
+    entry.directResources = null;
+    entry.slotSnapshot = null;
+    entry.stamps = null;
+  }
+
   function evictBindGroupEntryOnTable(table, cacheKey, entry, reason) {
     if (!table._bindGroupCache.delete(cacheKey)) {
       return false;
@@ -996,8 +1196,14 @@
       table._bindGroupMruKey = null;
     }
     detachFastBgSlotOnTable(table, entry);
-    if (entry && Array.isArray(entry.stamps)) {
-      removeBindGroupResourceRefsOnTable(table, cacheKey, entry.stamps);
+    if (entry) {
+      if (Array.isArray(entry.stamps)) {
+        removeBindGroupResourceRefsOnTable(table, cacheKey, entry.stamps);
+      }
+      if (entry.slotSnapshot) {
+        removeBindGroupSlotRefsOnTable(table, cacheKey, entry.slotSnapshot);
+      }
+      clearBindGroupEntryRefs(entry);
     }
     if (reason === 'stale') {
       table._staleBindGroupEvictions += 1;
@@ -1191,7 +1397,7 @@
       return { ok: true, stamps, directResources, slotSnapshot: null };
     }
     const seenKeys = resourceRefs.length > 16 ? new Set() : null;
-    const slotIndices = [];
+    let slotIndices = null;
 
     for (let i = 0; i < resourceRefs.length; i += 1) {
       const ref = resourceRefs[i];
@@ -1208,26 +1414,29 @@
         const liveGen = table._liveResourceGenerations[bucket].get(handle);
         if (requireLive && (liveGen === undefined || (explicitGen !== undefined && explicitGen !== liveGen))) {
           table._missingLookups += 1;
-          return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+          return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
         }
         const gen = explicitGen !== undefined ? explicitGen : liveGen !== undefined ? liveGen : 0;
         appendStampOnTable(table, stamps, seenKeys, bucket, handle, gen, directResources);
         continue;
       }
       if (typeof ref === 'object') {
-        if (ref.slot !== undefined && isValidSlotIndex(ref.slot)) {
+        if (ref.slot !== undefined && isValidSlotIndex(ref.slot, table._maxSlots)) {
           const slotEntry = table._getSlotEntry(ref.slot);
           if (!slotEntry || !slotEntry.bound) {
             if (requireLive) {
               table._missingLookups += 1;
-              return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+              return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
             }
             continue;
+          }
+          if (slotIndices === null) {
+            slotIndices = [];
           }
           slotIndices.push(ref.slot);
           if (slotEntry.resource !== null) {
             if (requireLive && slotEntry.resource.destroyed === true) {
-              return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+              return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
             }
             directResources.push(slotEntry.resource);
             if (table._objectOrigin !== null) {
@@ -1237,7 +1446,7 @@
                   requireLive &&
                   !isResourceGenerationCurrentOnTable(table, origin.kind, origin.handle, origin.generation)
                 ) {
-                  return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+                  return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
                 }
                 appendStampOnTable(table, stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
               }
@@ -1248,7 +1457,7 @@
               const liveGen = table._liveResourceGenerations[bucket].get(slotEntry.handle);
               if (requireLive && liveGen === undefined) {
                 table._missingLookups += 1;
-                return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+                return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
               }
               appendStampOnTable(
                 table,
@@ -1273,6 +1482,44 @@
                   );
                 }
               }
+            } else {
+              // Generic slot kind: resolve underlying resource to stamp its actual generation.
+              const resolvedObj =
+                typeof table._resolveSlotEntry === 'function'
+                  ? table._resolveSlotEntry(slotEntry)
+                  : undefined;
+              if (resolvedObj && typeof resolvedObj === 'object') {
+                if (requireLive && resolvedObj.destroyed === true) {
+                  return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
+                }
+                directResources.push(resolvedObj);
+                if (table._objectOrigin !== null) {
+                  const origin = table._objectOrigin.get(resolvedObj);
+                  if (origin !== undefined) {
+                    if (
+                      requireLive &&
+                      !isResourceGenerationCurrentOnTable(table, origin.kind, origin.handle, origin.generation)
+                    ) {
+                      return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
+                    }
+                    appendStampOnTable(table, stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
+                    if (origin.parentTextureHandle !== undefined) {
+                      appendStampOnTable(
+                        table,
+                        stamps,
+                        seenKeys,
+                        'texture',
+                        origin.parentTextureHandle,
+                        origin.parentTextureGeneration,
+                        null
+                      );
+                    }
+                  }
+                }
+              } else if (requireLive) {
+                table._missingLookups += 1;
+                return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
+              }
             }
           }
           continue;
@@ -1291,7 +1538,7 @@
             const liveGen = table._liveResourceGenerations[bucket].get(handle);
             if (requireLive && (liveGen === undefined || (explicitGen !== undefined && explicitGen !== liveGen))) {
               table._missingLookups += 1;
-              return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+              return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
             }
             const gen = explicitGen !== undefined ? explicitGen : liveGen !== undefined ? liveGen : 0;
             appendStampOnTable(table, stamps, seenKeys, bucket, handle, gen, directResources);
@@ -1308,7 +1555,7 @@
         // Direct GPU resource object (or { buffer } binding wrapper).
         const targetObj = ref.buffer && typeof ref.buffer === 'object' ? ref.buffer : ref;
         if (requireLive && targetObj.destroyed === true) {
-          return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+          return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
         }
         directResources.push(targetObj);
         if (table._objectOrigin !== null) {
@@ -1318,7 +1565,7 @@
               requireLive &&
               !isResourceGenerationCurrentOnTable(table, origin.kind, origin.handle, origin.generation)
             ) {
-              return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+              return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
             }
             if (
               requireLive &&
@@ -1330,7 +1577,7 @@
                 origin.parentTextureGeneration
               )
             ) {
-              return { ok: false, stamps: [], directResources: [], slotSnapshot: null };
+              return { ok: false, stamps: EMPTY_VIEW_FORMATS, directResources: EMPTY_VIEW_FORMATS, slotSnapshot: null };
             }
             appendStampOnTable(table, stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
             if (origin.parentTextureHandle !== undefined) {
@@ -1349,7 +1596,8 @@
       }
     }
 
-    const slotSnapshot = slotIndices.length > 0 ? table.captureSlotVersions(slotIndices) : null;
+    const slotSnapshot =
+      slotIndices !== null && slotIndices.length > 0 ? table.captureSlotVersions(slotIndices) : null;
     return { ok: true, stamps, directResources, slotSnapshot };
   }
 
@@ -1368,7 +1616,13 @@
     const existing = table._bindGroupCache.get(cacheKey);
     if (existing !== undefined) {
       detachFastBgSlotOnTable(table, existing);
-      removeBindGroupResourceRefsOnTable(table, cacheKey, existing.stamps);
+      if (Array.isArray(existing.stamps)) {
+        removeBindGroupResourceRefsOnTable(table, cacheKey, existing.stamps);
+      }
+      if (existing.slotSnapshot) {
+        removeBindGroupSlotRefsOnTable(table, cacheKey, existing.slotSnapshot);
+      }
+      clearBindGroupEntryRefs(existing);
       table._bindGroupCache.delete(cacheKey);
     } else {
       while (table._bindGroupCache.size >= table._maxBindGroups) {
@@ -1390,6 +1644,9 @@
     table._bindGroupCache.set(cacheKey, entry);
     table._bindGroupMruKey = cacheKey;
     addBindGroupResourceRefsOnTable(table, cacheKey, stamps);
+    if (slotSnapshot) {
+      addBindGroupSlotRefsOnTable(table, cacheKey, slotSnapshot);
+    }
     return entry;
   }
 
@@ -1400,7 +1657,7 @@
     if (!bindGroup || typeof bindGroup !== 'object') {
       throw new TypeError('ResourceTable setBindGroup requires a bindGroup object');
     }
-    const cacheKey = String(key);
+    const cacheKey = typeof key === 'string' ? key : String(key);
     const normalized = normalizeBindGroupStampsOnTable(table, resourceRefs, false);
     return (
       storeBindGroupEntryRecordOnTable(
@@ -1419,7 +1676,7 @@
       table._bindGroupMisses += 1;
       return undefined;
     }
-    const cacheKey = String(key);
+    const cacheKey = typeof key === 'string' ? key : String(key);
     const entry = table._bindGroupCache.get(cacheKey);
     if (entry === undefined) {
       table._bindGroupMisses += 1;
@@ -1439,7 +1696,8 @@
     if (key === null || key === undefined) {
       return false;
     }
-    const entry = table._bindGroupCache.get(String(key));
+    const cacheKey = typeof key === 'string' ? key : String(key);
+    const entry = table._bindGroupCache.get(cacheKey);
     return entry !== undefined && isBindGroupEntryValidOnTable(table, entry);
   }
 
@@ -1447,7 +1705,7 @@
     if (key === null || key === undefined) {
       return undefined;
     }
-    const cacheKey = String(key);
+    const cacheKey = typeof key === 'string' ? key : String(key);
     const entry = table._bindGroupCache.get(cacheKey);
     if (entry === undefined) {
       return undefined;
@@ -1467,7 +1725,7 @@
     if (key === null || key === undefined) {
       return false;
     }
-    const cacheKey = String(key);
+    const cacheKey = typeof key === 'string' ? key : String(key);
     const entry = table._bindGroupCache.get(cacheKey);
     if (entry === undefined) {
       return false;
@@ -1491,7 +1749,16 @@
         }
       }
     }
-    table._bindGroupCache.clear();
+    if (count > 0) {
+      for (const entry of table._bindGroupCache.values()) {
+        if (entry) {
+          entry.evicted = true;
+          entry.fastSlotIndex = -1;
+          clearBindGroupEntryRefs(entry);
+        }
+      }
+      table._bindGroupCache.clear();
+    }
     table._bindGroupMruKey = null;
     table._bindGroupResourceRefs.clear();
     if (table._bindGroupRefsByBucket) {
@@ -1501,13 +1768,20 @@
       table._bindGroupRefsByBucket.sampler.clear();
       table._bindGroupRefsByBucket.shaderModule.clear();
     }
+    if (table._bindGroupRefsBySlot) {
+      table._bindGroupRefsBySlot.clear();
+    }
     return count;
   }
 
   function evictStaleBindGroupsOnTable(table) {
+    if (table._bindGroupCache.size === 0) {
+      return 0;
+    }
     let evicted = 0;
-    for (const [cacheKey, entry] of table._bindGroupCache) {
-      if (!isBindGroupEntryValidOnTable(table, entry)) {
+    for (const cacheKey of table._bindGroupCache.keys()) {
+      const entry = table._bindGroupCache.get(cacheKey);
+      if (entry !== undefined && !isBindGroupEntryValidOnTable(table, entry)) {
         if (evictBindGroupEntryOnTable(table, cacheKey, entry, 'stale')) {
           evicted += 1;
         }
@@ -1516,14 +1790,18 @@
     return evicted;
   }
 
-  function resolveBindGroupEntriesOnTable(table, rawEntries, rawSlots) {
+  function resolveBindGroupEntriesOnTable(table, rawEntries, rawSlots, needEntriesKey = true) {
+    const isSlotsOnly = !Array.isArray(rawEntries) && Array.isArray(rawSlots);
     let sorted;
     if (Array.isArray(rawEntries)) {
       let needsSort = false;
       let prevBinding = -Infinity;
       for (let i = 0; i < rawEntries.length; i += 1) {
         const item = rawEntries[i];
-        const b = item && typeof item === 'object' ? Number(item.binding) || 0 : 0;
+        const b =
+          item && typeof item === 'object' && item.binding !== undefined
+            ? Number(item.binding)
+            : 0;
         if (b < prevBinding) {
           needsSort = true;
           break;
@@ -1531,36 +1809,60 @@
         prevBinding = b;
       }
       if (needsSort) {
-        sorted = rawEntries.slice().sort((a, b) => ((a && a.binding) || 0) - ((b && b.binding) || 0));
+        sorted = rawEntries
+          .slice()
+          .sort(
+            (a, b) =>
+              (a && a.binding !== undefined ? Number(a.binding) : 0) -
+              (b && b.binding !== undefined ? Number(b.binding) : 0)
+          );
       } else {
         sorted = rawEntries;
       }
-    } else if (Array.isArray(rawSlots)) {
-      const len = rawSlots.length;
-      sorted = new Array(len);
-      for (let i = 0; i < len; i += 1) {
-        sorted[i] = { binding: i, slot: rawSlots[i] };
-      }
+    } else if (isSlotsOnly) {
+      sorted = rawSlots;
     } else {
       sorted = EMPTY_VIEW_FORMATS;
     }
-    const gpuEntries = [];
+    const len = sorted.length;
+    const gpuEntries = new Array(len);
     const stamps = [];
-    const seenKeys = sorted.length > 16 ? new Set() : null;
+    const seenKeys = len > 16 ? new Set() : null;
     const directResources = [];
-    const slotIndices = [];
-    const keyParts = [];
+    let slotIndices = null;
+    const buildKey = needEntriesKey !== false;
+    let entriesKey = '';
 
-    for (let i = 0; i < sorted.length; i += 1) {
-      const item = sorted[i];
-      if (!item || typeof item !== 'object') {
-        return { ok: false, reason: 'invalid_entry' };
+    for (let i = 0; i < len; i += 1) {
+      let item = null;
+      let binding;
+      let slotIdx;
+
+      if (isSlotsOnly) {
+        binding = i;
+        slotIdx = sorted[i];
+      } else {
+        item = sorted[i];
+        if (!item || typeof item !== 'object') {
+          return { ok: false, reason: 'invalid_entry' };
+        }
+        if (item.binding === undefined) {
+          binding = 0;
+        } else {
+          binding = Number(item.binding);
+          if (!Number.isInteger(binding) || binding < 0 || binding > 0xffffffff) {
+            return { ok: false, reason: 'invalid_binding' };
+          }
+        }
+        slotIdx = item.slot;
       }
-      const binding = Number(item.binding) || 0;
 
       // Mode 1: ResourceTable slot index.
-      if (item.slot !== undefined) {
-        const slotIdx = item.slot;
+      if (slotIdx !== undefined) {
+        if (!isValidSlotIndex(slotIdx, table._maxSlots)) {
+          table._missingLookups += 1;
+          return { ok: false, reason: 'missing_slot', id: typeof slotIdx === 'number' ? slotIdx : -1 };
+        }
         const slotEntry = table._getSlotEntry(slotIdx);
         if (!slotEntry || !slotEntry.bound) {
           table._missingLookups += 1;
@@ -1572,8 +1874,15 @@
         }
         const resolvedObj =
           bgEntry.resource && bgEntry.resource.buffer ? bgEntry.resource.buffer : bgEntry.resource;
-        if (!resolvedObj || resolvedObj.destroyed === true) {
+        if (
+          !resolvedObj ||
+          resolvedObj.destroyed === true ||
+          (resolvedObj.texture && resolvedObj.texture.destroyed === true)
+        ) {
           return { ok: false, reason: 'destroyed_resource', id: slotIdx };
+        }
+        if (slotIndices === null) {
+          slotIndices = [];
         }
         slotIndices.push(slotIdx);
         directResources.push(resolvedObj);
@@ -1599,6 +1908,25 @@
                 );
               }
             }
+          } else if (table._objectOrigin !== null) {
+            const origin = table._objectOrigin.get(resolvedObj);
+            if (origin !== undefined) {
+              if (!isResourceGenerationCurrentOnTable(table, origin.kind, origin.handle, origin.generation)) {
+                return { ok: false, reason: 'stale_resource', id: origin.handle };
+              }
+              appendStampOnTable(table, stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
+              if (origin.parentTextureHandle !== undefined) {
+                appendStampOnTable(
+                  table,
+                  stamps,
+                  seenKeys,
+                  'texture',
+                  origin.parentTextureHandle,
+                  origin.parentTextureGeneration,
+                  null
+                );
+              }
+            }
           }
         } else if (table._objectOrigin !== null) {
           const origin = table._objectOrigin.get(resolvedObj);
@@ -1609,10 +1937,11 @@
             appendStampOnTable(table, stamps, seenKeys, origin.kind, origin.handle, origin.generation, null);
           }
         }
-        gpuEntries.push(bgEntry);
-        keyParts.push(
-          `${binding}:slot:${slotIdx}:${slotEntry.kind}:${slotEntry.handle !== null ? slotEntry.handle : getExternalObjectIdOnTable(table, resolvedObj)}:${slotEntry.offset}:${slotEntry.size !== undefined ? slotEntry.size : -1}`
-        );
+        gpuEntries[i] = bgEntry;
+        if (buildKey) {
+          if (i > 0) entriesKey += '|';
+          entriesKey += `${binding}:slot:${slotIdx}:${slotEntry.kind}:${slotEntry.handle !== null ? slotEntry.handle : getExternalObjectIdOnTable(table, resolvedObj)}:${slotEntry.offset}:${slotEntry.size !== undefined ? slotEntry.size : -1}`;
+        }
         continue;
       }
 
@@ -1649,21 +1978,20 @@
             table._missingLookups += 1;
             return { ok: false, reason: 'destroyed_buffer', id: handle };
           }
-          const offset =
-            item.offset !== undefined && Number.isFinite(Number(item.offset))
-              ? Math.max(0, Math.floor(Number(item.offset)))
-              : 0;
-          const size =
-            item.size !== undefined && Number.isFinite(Number(item.size))
-              ? Math.max(0, Math.floor(Number(item.size)))
-              : undefined;
+          const numOff = item.offset !== undefined ? Number(item.offset) : NaN;
+          const offset = Number.isFinite(numOff) ? Math.max(0, Math.floor(numOff)) : 0;
+          const numSz = item.size !== undefined ? Number(item.size) : NaN;
+          const size = Number.isFinite(numSz) ? Math.max(0, Math.floor(numSz)) : undefined;
           const bufBinding = { buffer: buf, offset };
           if (size !== undefined) {
             bufBinding.size = size;
           }
-          gpuEntries.push({ binding, resource: bufBinding });
+          gpuEntries[i] = { binding, resource: bufBinding };
           appendStampOnTable(table, stamps, seenKeys, 'buffer', handle, liveGen, directResources);
-          keyParts.push(`${binding}:buffer:${handle}:${offset}:${size !== undefined ? size : -1}`);
+          if (buildKey) {
+            if (i > 0) entriesKey += '|';
+            entriesKey += `${binding}:buffer:${handle}:${offset}:${size !== undefined ? size : -1}`;
+          }
           continue;
         }
 
@@ -1691,7 +2019,7 @@
             table._missingLookups += 1;
             return { ok: false, reason: 'destroyed_texture', id: parentTexId };
           }
-          gpuEntries.push({ binding, resource: view });
+          gpuEntries[i] = { binding, resource: view };
           appendStampOnTable(table, stamps, seenKeys, bucket, handle, liveGen, directResources);
           if (bucket === 'texture') {
             const viewGen = table._liveResourceGenerations.textureView.get(handle);
@@ -1699,7 +2027,10 @@
               appendStampOnTable(table, stamps, seenKeys, 'textureView', handle, viewGen, directResources);
             }
           }
-          keyParts.push(`${binding}:${bucket}:${handle}`);
+          if (buildKey) {
+            if (i > 0) entriesKey += '|';
+            entriesKey += `${binding}:${bucket}:${handle}`;
+          }
           continue;
         }
 
@@ -1710,9 +2041,12 @@
             table._missingLookups += 1;
             return { ok: false, reason: 'destroyed_sampler', id: handle };
           }
-          gpuEntries.push({ binding, resource: sampler });
+          gpuEntries[i] = { binding, resource: sampler };
           appendStampOnTable(table, stamps, seenKeys, 'sampler', handle, liveGen, directResources);
-          keyParts.push(`${binding}:sampler:${handle}`);
+          if (buildKey) {
+            if (i > 0) entriesKey += '|';
+            entriesKey += `${binding}:sampler:${handle}`;
+          }
           continue;
         }
       }
@@ -1778,35 +2112,42 @@
           );
         }
         directResources.push(targetObj);
-        if (isBufferBinding) {
-          const offset = resource.offset !== undefined ? Math.max(0, Math.floor(Number(resource.offset))) : 0;
-          const size = resource.size !== undefined ? Math.max(0, Math.floor(Number(resource.size))) : -1;
-          keyParts.push(`${binding}:${origin.kind}:${origin.handle}:${offset}:${size}`);
-        } else {
-          keyParts.push(`${binding}:${origin.kind}:${origin.handle}`);
+        if (buildKey) {
+          if (i > 0) entriesKey += '|';
+          if (isBufferBinding) {
+            const offset = resource.offset !== undefined ? Math.max(0, Math.floor(Number(resource.offset))) : 0;
+            const size = resource.size !== undefined ? Math.max(0, Math.floor(Number(resource.size))) : -1;
+            entriesKey += `${binding}:${origin.kind}:${origin.handle}:${offset}:${size}`;
+          } else {
+            entriesKey += `${binding}:${origin.kind}:${origin.handle}`;
+          }
         }
       } else {
         directResources.push(targetObj);
-        const extId = getExternalObjectIdOnTable(table, targetObj);
-        if (isBufferBinding) {
-          const offset = resource.offset !== undefined ? Math.max(0, Math.floor(Number(resource.offset))) : 0;
-          const size = resource.size !== undefined ? Math.max(0, Math.floor(Number(resource.size))) : -1;
-          keyParts.push(`${binding}:ext:${extId}:${offset}:${size}`);
-        } else {
-          keyParts.push(`${binding}:ext:${extId}`);
+        if (buildKey) {
+          const extId = getExternalObjectIdOnTable(table, targetObj);
+          if (i > 0) entriesKey += '|';
+          if (isBufferBinding) {
+            const offset = resource.offset !== undefined ? Math.max(0, Math.floor(Number(resource.offset))) : 0;
+            const size = resource.size !== undefined ? Math.max(0, Math.floor(Number(resource.size))) : -1;
+            entriesKey += `${binding}:ext:${extId}:${offset}:${size}`;
+          } else {
+            entriesKey += `${binding}:ext:${extId}`;
+          }
         }
       }
-      gpuEntries.push({ binding, resource });
+      gpuEntries[i] = { binding, resource };
     }
 
-    const slotSnapshot = slotIndices.length > 0 ? table.captureSlotVersions(slotIndices) : null;
+    const slotSnapshot =
+      slotIndices !== null && slotIndices.length > 0 ? table.captureSlotVersions(slotIndices) : null;
     return {
       ok: true,
       gpuEntries,
       stamps,
       directResources,
       slotSnapshot,
-      entriesKey: keyParts.join('|'),
+      entriesKey,
     };
   }
 
@@ -1858,13 +2199,26 @@
     if (bucket === 'texture') {
       const tex = table.textures.get(slotEntry.handle);
       const view = table.textureViews.get(slotEntry.handle);
-      if (!tex || tex.destroyed === true || (view && view.destroyed === true)) {
+      if (
+        !tex ||
+        tex.destroyed === true ||
+        (view && (view.destroyed === true || (view.texture && view.texture.destroyed === true)))
+      ) {
         return false;
       }
       if (slotEntry.cachedView && slotEntry.cachedView.destroyed === true) {
         return false;
       }
-      return Boolean(view || tex);
+      const hasCustomView =
+        slotEntry.format !== undefined ||
+        slotEntry.dimension !== undefined ||
+        slotEntry.aspect !== undefined ||
+        slotEntry.baseMipLevel !== 0 ||
+        slotEntry.mipLevelCount !== undefined ||
+        slotEntry.baseArrayLayer !== 0 ||
+        slotEntry.arrayLayerCount !== undefined ||
+        slotEntry.usage !== undefined;
+      return Boolean(view || hasCustomView);
     }
     if (bucket === 'textureView') {
       const view = table.textureViews.get(slotEntry.handle);
@@ -1919,7 +2273,7 @@
       if (isSlotsOnly) {
         binding = i;
         const slotIdx = list[i];
-        if (!isValidSlotIndex(slotIdx) || slotIdx > 0xffffffff) {
+        if (!isValidSlotIndex(slotIdx, table._maxSlots)) {
           return -1;
         }
         const slotEntry = table._getSlotEntry(slotIdx);
@@ -1941,14 +2295,18 @@
           return -1;
         }
         const rawBinding = item.binding;
-        binding = rawBinding === undefined ? 0 : Number(rawBinding) || 0;
-        if (!Number.isInteger(binding) || binding < 0 || binding > 0xffffffff) {
-          return -1;
+        if (rawBinding === undefined) {
+          binding = 0;
+        } else {
+          binding = Number(rawBinding);
+          if (!Number.isInteger(binding) || binding < 0 || binding > 0xffffffff) {
+            return -1;
+          }
         }
 
         if (item.slot !== undefined) {
           const slotIdx = item.slot;
-          if (!isValidSlotIndex(slotIdx) || slotIdx > 0xffffffff) {
+          if (!isValidSlotIndex(slotIdx, table._maxSlots)) {
             return -1;
           }
           const slotEntry = table._getSlotEntry(slotIdx);
@@ -2014,7 +2372,13 @@
           } else if (bucket === 'texture') {
             const view = table.textureViews.get(handle);
             const tex = table.textures.get(handle);
-            if (!tex || tex.destroyed === true || !view || view.destroyed === true) {
+            if (
+              !tex ||
+              tex.destroyed === true ||
+              !view ||
+              view.destroyed === true ||
+              (view.texture && view.texture.destroyed === true)
+            ) {
               return -1;
             }
             const viewGen = table._liveResourceGenerations.textureView.get(handle);
@@ -2033,7 +2397,12 @@
             const parentTexId = table._textureViewParents.get(handle);
             const parentTex =
               parentTexId !== undefined ? table.textures.get(parentTexId) : undefined;
-            if (!view || view.destroyed === true || (parentTex && parentTex.destroyed === true)) {
+            if (
+              !view ||
+              view.destroyed === true ||
+              (view.texture && view.texture.destroyed === true) ||
+              (parentTexId !== undefined && (!parentTex || parentTex.destroyed === true))
+            ) {
               return -1;
             }
             if (parentTexId !== undefined && !table._liveResourceGenerations.texture.has(parentTexId)) {
@@ -2455,10 +2824,11 @@
     let cacheKey = explicitKey;
 
     if (entries !== null || slots !== null) {
+      const needEntriesKey = cacheKey === null;
       resolved =
         typeof table._resolveBindGroupEntries === 'function'
-          ? table._resolveBindGroupEntries(entries, slots)
-          : resolveBindGroupEntriesOnTable(table, entries, slots);
+          ? table._resolveBindGroupEntries(entries, slots, needEntriesKey)
+          : resolveBindGroupEntriesOnTable(table, entries, slots, needEntriesKey);
       if (!resolved.ok) {
         table._bindGroupMisses += 1;
         table._warn(
@@ -2581,34 +2951,81 @@
     return bindGroup;
   }
 
+  function advanceSlotVersionFloorOnTable(table) {
+    const nextFloor = Math.max(
+      (table._slotVersionFloor || 0) + 1,
+      (table._maxSlotVersionSeen || 0) + 1
+    );
+    table._slotVersionFloor = nextFloor;
+    table._maxSlotVersionSeen = nextFloor;
+    return nextFloor;
+  }
+
   /**
    * Cleanly flush deferred destroys, clear cached bind groups and fast-probe slots,
    * clear active slots and live generation/lineage maps, and release write scratch
    * while preserving monotonic generation counters so stale handles never alias.
    *
    * @param {object} table
-   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number }}
+   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number, clearedSlots: number }}
    */
   function resetLruAndLifecycleStateOnTable(table) {
     table._inFrame = false;
     const destroyedDeferred = flushDeferredDestroysOnTable(table);
     const clearedBindGroups = clearBindGroupsOnTable(table);
     const releasedScratchBytes = trimWriteScratchOnTable(table);
+    if (table._writeScratchSubLen !== undefined) {
+      table._writeScratchSubLen = -1;
+      table._writeScratchSubView = null;
+    }
+    if (Array.isArray(table._deferredBatchPool)) {
+      table._deferredBatchPool.length = 0;
+    }
 
+    const clearedSlots = table._activeSlots || 0;
     if (Array.isArray(table._fastSlots)) {
+      for (let i = 0; i < table._fastSlots.length; i += 1) {
+        const entry = table._fastSlots[i];
+        if (entry) {
+          if (entry.version > (table._maxSlotVersionSeen || 0)) {
+            table._maxSlotVersionSeen = entry.version;
+          }
+          entry.bound = false;
+          entry.resource = null;
+          entry.cachedView = null;
+          entry.snapshot = null;
+          entry.extraViewParams = null;
+        }
+      }
       table._fastSlots.length = 0;
     }
     if (Array.isArray(table._boundFastSlotIndices)) {
       table._boundFastSlotIndices.length = 0;
     }
     if (table._overflowSlots) {
+      for (const entry of table._overflowSlots.values()) {
+        if (entry) {
+          if (entry.version > (table._maxSlotVersionSeen || 0)) {
+            table._maxSlotVersionSeen = entry.version;
+          }
+          entry.bound = false;
+          entry.resource = null;
+          entry.cachedView = null;
+          entry.snapshot = null;
+          entry.extraViewParams = null;
+        }
+      }
       table._overflowSlots.clear();
+    }
+    if (table._overflowSlotTombstones) {
+      table._overflowSlotTombstones.clear();
     }
     if (table._deferredBuffers && typeof table._deferredBuffers.clear === 'function') {
       table._deferredBuffers.clear();
       table._deferredBufferBytes = 0;
     }
     table._activeSlots = 0;
+    advanceSlotVersionFloorOnTable(table);
     table._tableVersion += 1;
 
     if (table._resourceSlotRefs) {
@@ -2638,7 +3055,47 @@
     table._liveTextureBytes = 0;
     table._probeEpoch = (table._probeEpoch + 1) >>> 0;
 
-    return { destroyedDeferred, clearedBindGroups, releasedScratchBytes };
+    return { destroyedDeferred, clearedBindGroups, releasedScratchBytes, clearedSlots };
+  }
+
+  /**
+   * Handle WebGPU device-lost teardown: immediately release every cached bind group,
+   * fast-probe slot, descriptor slot, deferred-destroy queue, and live resource map
+   * reference so no dead GPU objects are retained or ever reused, while keeping
+   * monotonic generation & slot-version floors strictly advancing.
+   *
+   * @param {object} table
+   * @param {string | { reason?: string, message?: string } | null} [info]
+   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number, clearedSlots: number }}
+   */
+  function onDeviceLostOnTable(table, info) {
+    table._deviceLost = true;
+    table._deviceLostCount = (table._deviceLostCount || 0) + 1;
+    if (typeof info === 'string' && info.length > 0) {
+      table._lastDeviceLostReason = info;
+    } else if (info && typeof info === 'object') {
+      const reason =
+        typeof info.reason === 'string' && info.reason.length > 0
+          ? info.reason
+          : typeof info.message === 'string' && info.message.length > 0
+            ? info.message
+            : null;
+      if (reason !== null) {
+        table._lastDeviceLostReason = reason;
+      }
+    }
+    const res = resetLruAndLifecycleStateOnTable(table);
+    if (table._fastBgSlots !== null) {
+      table._fastBgSlots.fill(null);
+    }
+    if (table.buffers) table.buffers.clear();
+    if (table._bufferMeta) table._bufferMeta.clear();
+    if (table.textures) table.textures.clear();
+    if (table.textureViews) table.textureViews.clear();
+    if (table._textureMeta) table._textureMeta.clear();
+    if (table.samplers) table.samplers.clear();
+    if (table.shaderModules) table.shaderModules.clear();
+    return res;
   }
 
   /**
@@ -2646,7 +3103,7 @@
    * deferred destroys, resets caches/maps, and releases device/warning references.
    *
    * @param {object} table
-   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number }}
+   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number, clearedSlots: number }}
    */
   function destroyLruAndLifecycleStateOnTable(table) {
     const res = resetLruAndLifecycleStateOnTable(table);
@@ -2667,12 +3124,18 @@
       table._fastBgSlots.fill(null);
     }
     if (table.buffers) table.buffers.clear();
+    if (table._bufferMeta) table._bufferMeta.clear();
     if (table.textures) table.textures.clear();
     if (table.textureViews) table.textureViews.clear();
+    if (table._textureMeta) table._textureMeta.clear();
     if (table.samplers) table.samplers.clear();
     if (table.shaderModules) table.shaderModules.clear();
+    table._destroyed = true;
     table.device = null;
     table._onWarning = null;
+    if ('resourceRegistry' in table) {
+      table.resourceRegistry = null;
+    }
     return res;
   }
 
@@ -2684,9 +3147,14 @@
       FAST_BIND_GROUP_PROBE_WINDOW,
       MAX_FAST_BIND_GROUP_ENTRIES,
       MAX_GENERATION_TOMBSTONES,
+      MAX_SLOT_INDEX,
+      DEFAULT_MAX_SLOTS,
+      DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES,
+      MAX_PRIMITIVE_LAYOUT_IDS,
       initLruAndLifecycleState,
       createStandaloneLruState,
       resetLruAndLifecycleStateOnTable,
+      onDeviceLostOnTable,
       destroyLruAndLifecycleStateOnTable,
       getResourceVersionBucket,
       getResourceVersionOnTable,
@@ -2704,8 +3172,10 @@
       beginFrameOnTable,
       destroySingleResourceNowOnTable,
       destroyBatchNowOnTable,
+      releaseDeferredBatchOnTable,
       destroyOrDeferOnTable,
       getPendingDeferredDestroyCountOnTable,
+      recordOverflowSlotTombstoneOnTable,
       endFrameOnTable,
       flushDeferredDestroysOnTable,
       trimWriteScratchOnTable,
@@ -2716,6 +3186,10 @@
       getExternalObjectIdOnTable,
       addBindGroupResourceRefsOnTable,
       removeBindGroupResourceRefsOnTable,
+      addBindGroupSlotRefsOnTable,
+      removeBindGroupSlotRefsOnTable,
+      invalidateBindGroupsForSlotOnTable,
+      invalidateBindGroupsForAllSlotsOnTable,
       evictBindGroupEntryOnTable,
       invalidateBindGroupsForBucketHandleOnTable,
       invalidateBindGroupsForResourceOnTable,
@@ -2747,9 +3221,14 @@
       FAST_BIND_GROUP_PROBE_WINDOW,
       MAX_FAST_BIND_GROUP_ENTRIES,
       MAX_GENERATION_TOMBSTONES,
+      MAX_SLOT_INDEX,
+      DEFAULT_MAX_SLOTS,
+      DEFAULT_MAX_OVERFLOW_SLOT_TOMBSTONES,
+      MAX_PRIMITIVE_LAYOUT_IDS,
       initLruAndLifecycleState,
       createStandaloneLruState,
       resetLruAndLifecycleStateOnTable,
+      onDeviceLostOnTable,
       destroyLruAndLifecycleStateOnTable,
       getResourceVersionBucket,
       getResourceVersionOnTable,
@@ -2767,8 +3246,10 @@
       beginFrameOnTable,
       destroySingleResourceNowOnTable,
       destroyBatchNowOnTable,
+      releaseDeferredBatchOnTable,
       destroyOrDeferOnTable,
       getPendingDeferredDestroyCountOnTable,
+      recordOverflowSlotTombstoneOnTable,
       endFrameOnTable,
       flushDeferredDestroysOnTable,
       trimWriteScratchOnTable,
@@ -2779,6 +3260,10 @@
       getExternalObjectIdOnTable,
       addBindGroupResourceRefsOnTable,
       removeBindGroupResourceRefsOnTable,
+      addBindGroupSlotRefsOnTable,
+      removeBindGroupSlotRefsOnTable,
+      invalidateBindGroupsForSlotOnTable,
+      invalidateBindGroupsForAllSlotsOnTable,
       evictBindGroupEntryOnTable,
       invalidateBindGroupsForBucketHandleOnTable,
       invalidateBindGroupsForResourceOnTable,

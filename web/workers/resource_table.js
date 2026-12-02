@@ -148,6 +148,8 @@
   const alignBcDimension = bindCodec('alignBcDimension');
   const alignBufferSize = bindCodec('alignBufferSize');
   const padBufferUploadData = bindCodec('padBufferUploadData');
+  const createCreateTexture2DecodeScratch = bindCodec('createCreateTexture2DecodeScratch');
+  const decodeCreateTexture2Into = bindCodec('decodeCreateTexture2Into');
   const decodeCreateTexture2 = bindCodec('decodeCreateTexture2');
   const sanitizeTextureDescriptor = bindCodec('sanitizeTextureDescriptor');
   const computeBindGroupHashFast = bindCodec('computeBindGroupHashFast');
@@ -284,8 +286,7 @@
       this._peakWriteBufferCallBytes = 0;
       this._writeScratchSubLen = -1;
       this._writeScratchSubView = null;
-      this._deferredBatchPool = [];
-      this._syncDestroyBatch = { items: null, kinds: null, _cursor: 0 };
+      this._scratchTex2Decode = createCreateTexture2DecodeScratch();
       this._boundFastSlotIndices = [];
 
       // Opt-in lazy GPUBuffer materialization when maxEagerBufferBytes > 0 (default 0 = eager).
@@ -833,48 +834,11 @@
     }
 
     _releaseDeferredBatch(batch) {
-      if (!batch || batch === this._syncDestroyBatch) {
-        return;
-      }
-      if (batch.items) batch.items.length = 0;
-      if (batch.kinds) batch.kinds.length = 0;
-      batch._cursor = 0;
-      if (this._deferredBatchPool.length < 8) {
-        this._deferredBatchPool.push(batch);
-      }
+      return getLru().releaseDeferredBatchOnTable(this, batch);
     }
 
     _destroyBatchNow(batch) {
-      if (!batch || !batch.items) {
-        return 0;
-      }
-      const items = batch.items;
-      const kinds = batch.kinds || null;
-      let idx = batch._cursor || 0;
-      if (idx >= items.length) {
-        items.length = 0;
-        if (kinds) kinds.length = 0;
-        batch._cursor = 0;
-        return 0;
-      }
-      const destroyOne = getLru().destroySingleResourceNowOnTable;
-      let destroyed = 0;
-      while (idx < items.length) {
-        const cur = idx;
-        idx += 1;
-        batch._cursor = idx;
-        const res = items[cur];
-        const kind = kinds ? kinds[cur] : '';
-        items[cur] = null;
-        if (kinds) kinds[cur] = '';
-        if (res && destroyOne(this, res, kind)) {
-          destroyed += 1;
-        }
-      }
-      items.length = 0;
-      if (kinds) kinds.length = 0;
-      batch._cursor = 0;
-      return destroyed;
+      return getLru().destroyBatchNowOnTable(this, batch);
     }
 
     _destroyOrDefer(resource, kind = '') {
@@ -882,80 +846,15 @@
     }
 
     _getPendingDeferredDestroyCount() {
-      let pending = this._deferredDestroys.length;
-      if (this._inFlightDeferredBatches.size > 0) {
-        for (const batch of this._inFlightDeferredBatches) {
-          pending += batch.items.length - (batch._cursor || 0);
-        }
-      }
-      return pending;
+      return getLru().getPendingDeferredDestroyCountOnTable(this);
     }
 
     endFrame(queue) {
-      this._inFrame = false;
-      if (this._deferredDestroys.length === 0) {
-        return 0;
-      }
-      if (queue && typeof queue.onSubmittedWorkDone === 'function') {
-        let workPromise;
-        try {
-          workPromise = queue.onSubmittedWorkDone();
-        } catch (_err) {
-          workPromise = null;
-        }
-        if (workPromise && typeof workPromise.then === 'function') {
-          const batch =
-            this._deferredBatchPool.length > 0
-              ? this._deferredBatchPool.pop()
-              : { items: [], kinds: [], _cursor: 0 };
-          const nextItems = batch.items;
-          const nextKinds = batch.kinds;
-          batch.items = this._deferredDestroys;
-          batch.kinds = this._deferredDestroyKinds;
-          batch._cursor = 0;
-          this._deferredDestroys = nextItems;
-          this._deferredDestroyKinds = nextKinds;
-          this._inFlightDeferredBatches.add(batch);
-          const finalize = () => {
-            this._inFlightDeferredBatches.delete(batch);
-            const count = this._destroyBatchNow(batch);
-            this._releaseDeferredBatch(batch);
-            return count;
-          };
-          return workPromise.then(finalize, finalize).catch(() => 0);
-        }
-      }
-      const syncBatch = this._syncDestroyBatch;
-      syncBatch.items = this._deferredDestroys;
-      syncBatch.kinds = this._deferredDestroyKinds;
-      syncBatch._cursor = 0;
-      const destroyed = this._destroyBatchNow(syncBatch);
-      syncBatch.items = null;
-      syncBatch.kinds = null;
-      return destroyed;
+      return getLru().endFrameOnTable(this, queue);
     }
 
     flushDeferredDestroys() {
-      let destroyed = 0;
-      if (this._deferredDestroys.length > 0) {
-        const syncBatch = this._syncDestroyBatch;
-        syncBatch.items = this._deferredDestroys;
-        syncBatch.kinds = this._deferredDestroyKinds;
-        syncBatch._cursor = 0;
-        destroyed += this._destroyBatchNow(syncBatch);
-        syncBatch.items = null;
-        syncBatch.kinds = null;
-      }
-      if (this._inFlightDeferredBatches.size > 0) {
-        for (const batch of this._inFlightDeferredBatches) {
-          this._inFlightDeferredBatches.delete(batch);
-          destroyed += this._destroyBatchNow(batch);
-          this._releaseDeferredBatch(batch);
-        }
-      }
-      this._deferredDestroySet.clear();
-      this._pendingDeferredDestroyBytes = 0;
-      return destroyed;
+      return getLru().flushDeferredDestroysOnTable(this);
     }
 
     trimWriteScratch() {
@@ -1180,15 +1079,6 @@
       }
 
       const opts = options && typeof options === 'object' ? options : {};
-      const existed = this.textures.has(id);
-      if (existed) {
-        this._destroyTextureInternal(id, false);
-      }
-
-      this.textures.set(id, texture);
-      const texGen = this._advanceResourceGeneration('texture', id, true);
-      this._trackObjectOrigin(texture, 'texture', id, texGen);
-
       const { estimatedBytes, meta } = normalizeExternalTextureMeta(id, texture, opts);
 
       let textureView = null;
@@ -1205,6 +1095,15 @@
           textureView = texture.createView();
         }
       }
+
+      const existed = this.textures.has(id);
+      if (existed) {
+        this._destroyTextureInternal(id, false);
+      }
+
+      this.textures.set(id, texture);
+      const texGen = this._advanceResourceGeneration('texture', id, true);
+      this._trackObjectOrigin(texture, 'texture', id, texGen);
 
       if (textureView) {
         this.textureViews.set(id, textureView);
@@ -1271,7 +1170,12 @@
     }
 
     createTexture2FromPacket(view, payloadOffset = 0, payloadBytes, options = {}) {
-      const decoded = decodeCreateTexture2(view, payloadOffset, payloadBytes);
+      const decoded = decodeCreateTexture2Into(
+        this._scratchTex2Decode,
+        view,
+        payloadOffset,
+        payloadBytes
+      );
       if (decoded.error) {
         this._recordError(decoded.error);
         return { id: decoded.id, error: decoded.error };
@@ -1313,15 +1217,16 @@
         return undefined;
       }
 
+      const guarded = this._sanitizeViewDescriptorForTexture(texture, viewDesc, textureId);
+      const view =
+        guarded.viewDesc !== undefined ? texture.createView(guarded.viewDesc) : texture.createView();
+
       const existed = this.textureViews.has(id);
       if (existed) {
         this._advanceResourceGeneration('textureView', id, false);
         this._invalidateBindGroupsForBucketHandle('textureView', id);
       }
 
-      const guarded = this._sanitizeViewDescriptorForTexture(texture, viewDesc, textureId);
-      const view =
-        guarded.viewDesc !== undefined ? texture.createView(guarded.viewDesc) : texture.createView();
       this.textureViews.set(id, view);
       this._linkTextureViewParent(id, textureId);
 
@@ -1617,12 +1522,15 @@
       if (!this.textureViews.delete(id)) {
         return false;
       }
-      this._unlinkTextureViewParent(id);
+      const parentId = this._unlinkTextureViewParent(id);
       if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
         this.resourceRegistry.retire('textureView', id);
       }
       this._advanceResourceGeneration('textureView', id, false);
       this._invalidateBindGroupsForBucketHandle('textureView', id);
+      if (parentId !== undefined && parentId !== id) {
+        this._resourceVersions.texture.delete(id);
+      }
       this._invalidateSlotsForResource('texture', id, 0);
       return true;
     }
@@ -1643,23 +1551,35 @@
       return true;
     }
 
+    destroyShaderModule(id) {
+      if (!this.shaderModules.delete(id)) {
+        return false;
+      }
+      if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
+        this.resourceRegistry.retire('shaderModule', id);
+      }
+      this._destroyCount += 1;
+      this._totalDeletes += 1;
+      this._resourceVersions.shaderModule.delete(id);
+      this._advanceResourceGeneration('shaderModule', id, false);
+      this._invalidateBindGroupsForBucketHandle('shaderModule', id);
+      this._invalidateSlotsForResource('shaderModule', id, 0);
+      return true;
+    }
+
     destroy(id) {
+      if (arguments.length === 0 || id === undefined) {
+        if (this._destroyed) {
+          return { destroyedDeferred: 0, clearedBindGroups: 0, releasedScratchBytes: 0, clearedSlots: 0 };
+        }
+        this.destroyAll();
+        return getLru().destroyLruAndLifecycleStateOnTable(this);
+      }
       let count = 0;
       if (this.destroyBuffer(id)) count += 1;
       if (this.destroyTexture(id)) count += 1;
       if (this.destroySampler(id)) count += 1;
-      if (this.shaderModules.delete(id)) {
-        if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
-          this.resourceRegistry.retire('shaderModule', id);
-        }
-        this._destroyCount += 1;
-        this._totalDeletes += 1;
-        this._resourceVersions.shaderModule.delete(id);
-        this._advanceResourceGeneration('shaderModule', id, false);
-        this._invalidateBindGroupsForBucketHandle('shaderModule', id);
-        this._invalidateSlotsForResource('shaderModule', id, 0);
-        count += 1;
-      }
+      if (this.destroyShaderModule(id)) count += 1;
       return count;
     }
 
@@ -1671,12 +1591,24 @@
       return this._tableVersion;
     }
 
+    get maxSlots() {
+      return this._maxSlots;
+    }
+
+    get deviceLost() {
+      return this._deviceLost;
+    }
+
+    get isDestroyed() {
+      return this._destroyed;
+    }
+
     getTableVersion() {
       return this._tableVersion;
     }
 
     _getSlotEntry(slotIndex) {
-      if (!isValidSlotIndex(slotIndex)) {
+      if (!isValidSlotIndex(slotIndex, this._maxSlots)) {
         return undefined;
       }
       return slotIndex < this._fastSlotCapacity
@@ -1685,8 +1617,14 @@
     }
 
     getSlotVersion(slotIndex) {
-      const entry = this._getSlotEntry(slotIndex);
-      return entry !== undefined ? entry.version : 0;
+      if (!isValidSlotIndex(slotIndex, this._maxSlots)) {
+        return 0;
+      }
+      const entry =
+        slotIndex < this._fastSlotCapacity
+          ? this._fastSlots[slotIndex]
+          : this._overflowSlots.get(slotIndex);
+      return entry !== undefined ? entry.version : this._slotVersionFloor;
     }
 
     hasSlot(slotIndex) {
@@ -1711,9 +1649,9 @@
     }
 
     setSlot(slotIndex, descriptorOrHandle, viewParamsArg) {
-      if (!isValidSlotIndex(slotIndex)) {
+      if (!isValidSlotIndex(slotIndex, this._maxSlots)) {
         throw new RangeError(
-          `ResourceTable slotIndex must be a non-negative integer, got ${slotIndex}`
+          `ResourceTable slotIndex must be an integer in [0, ${this._maxSlots - 1}], got ${slotIndex}`
         );
       }
 
@@ -1787,10 +1725,14 @@
       }
 
       if (entry === undefined) {
+        const initVersion = this._slotVersionFloor + 1;
+        if (initVersion > this._maxSlotVersionSeen) {
+          this._maxSlotVersionSeen = initVersion;
+        }
         entry = {
           slot: slotIndex,
           bound: true,
-          version: 1,
+          version: initVersion,
           kind,
           handle,
           resource: directResource,
@@ -1817,8 +1759,14 @@
           this._overflowSlots.set(slotIndex, entry);
         }
       } else {
+        if (!useFastArray && this._overflowSlotTombstones.size > 0) {
+          this._overflowSlotTombstones.delete(slotIndex);
+        }
         entry.bound = true;
         entry.version += 1;
+        if (entry.version > this._maxSlotVersionSeen) {
+          this._maxSlotVersionSeen = entry.version;
+        }
         entry.kind = kind;
         entry.handle = handle;
         entry.resource = directResource;
@@ -1849,10 +1797,16 @@
           this._boundFastSlotIndices.push(slotIndex);
         }
         this._activeSlots += 1;
+      } else {
+        getLru().invalidateBindGroupsForSlotOnTable(this, slotIndex);
       }
       this._tableVersion += 1;
       this._slotWrites += 1;
       return true;
+    }
+
+    _recordOverflowSlotTombstone(slotIndex) {
+      return getLru().recordOverflowSlotTombstoneOnTable(this, slotIndex);
     }
 
     _resetBoundSlotEntry(entry) {
@@ -1876,6 +1830,9 @@
       entry.snapshot = null;
       entry._boundListIdx = -1;
       entry.version += 1;
+      if (entry.version > this._maxSlotVersionSeen) {
+        this._maxSlotVersionSeen = entry.version;
+      }
     }
 
     clearSlot(slotIndex) {
@@ -1901,6 +1858,10 @@
         list.pop();
       }
       this._resetBoundSlotEntry(entry);
+      if (slotIndex >= this._fastSlotCapacity) {
+        this._recordOverflowSlotTombstone(slotIndex);
+      }
+      getLru().invalidateBindGroupsForSlotOnTable(this, slotIndex);
       this._activeSlots -= 1;
       this._tableVersion += 1;
       return true;
@@ -1924,6 +1885,7 @@
         for (const entry of this._overflowSlots.values()) {
           if (entry && entry.bound) {
             this._resetBoundSlotEntry(entry);
+            this._recordOverflowSlotTombstone(entry.slot);
             cleared += 1;
           }
         }
@@ -1933,6 +1895,7 @@
       this._resourceSlotRefs.sampler.clear();
       this._resourceSlotRefs.shaderModule.clear();
       this._resourceSlotRefs.generic.clear();
+      getLru().invalidateBindGroupsForAllSlotsOnTable(this);
       this._activeSlots = 0;
       if (cleared > 0) {
         this._tableVersion += 1;
@@ -2138,7 +2101,9 @@
     deleteBindGroup(key) { return getLru().deleteBindGroupOnTable(this, key); }
     clearBindGroups() { return getLru().clearBindGroupsOnTable(this); }
     evictStaleBindGroups() { return getLru().evictStaleBindGroupsOnTable(this); }
-    _resolveBindGroupEntries(rawEntries, rawSlots) { return getLru().resolveBindGroupEntriesOnTable(this, rawEntries, rawSlots); }
+    _resolveBindGroupEntries(rawEntries, rawSlots, needEntriesKey) {
+      return getLru().resolveBindGroupEntriesOnTable(this, rawEntries, rawSlots, needEntriesKey);
+    }
     _extractFastBindGroupProbe(entries, slots) { return getLru().extractFastBindGroupProbeOnTable(this, entries, slots); }
     _isSlotEntryLiveForFastProbe(slotEntry) { return getLru().isSlotEntryLiveForFastProbeOnTable(this, slotEntry); }
     _hashFastProbe(layoutId, entryCount) { return getLru().hashFastProbeOnTable(this, layoutId, entryCount); }
@@ -2160,8 +2125,8 @@
         for (const id of this._deferredBuffers.keys()) this.destroyBuffer(id);
         for (const id of this.textures.keys()) this.destroyTexture(id);
         for (const id of this.textureViews.keys()) this.destroyTextureView(id);
-        for (const id of this.samplers.keys()) this.destroy(id);
-        for (const id of this.shaderModules.keys()) this.destroy(id);
+        for (const id of this.samplers.keys()) this.destroySampler(id);
+        for (const id of this.shaderModules.keys()) this.destroyShaderModule(id);
         this.flushDeferredDestroys();
         this._deferredBatchPool.length = 0;
         this._writeScratch = null;
@@ -2191,6 +2156,41 @@
       if (options && options.resetStats) {
         this.resetStats();
       }
+    }
+
+    reset(optionsOrDevice) {
+      const isNewDevice =
+        optionsOrDevice &&
+        typeof optionsOrDevice === 'object' &&
+        (typeof optionsOrDevice.createBuffer === 'function' ||
+          typeof optionsOrDevice.createTexture === 'function');
+      const opts = !isNewDevice && optionsOrDevice && typeof optionsOrDevice === 'object'
+        ? optionsOrDevice
+        : null;
+      this.destroyAll();
+      const res = getLru().resetLruAndLifecycleStateOnTable(this);
+      this._bufferMeta.clear();
+      this._textureMeta.clear();
+      if (isNewDevice) {
+        this.device = optionsOrDevice;
+        this._deviceLost = false;
+        this._destroyed = false;
+      } else if (opts && opts.device && typeof opts.device === 'object') {
+        this.device = opts.device;
+        this._deviceLost = false;
+        this._destroyed = false;
+      } else if (!this._destroyed) {
+        this._deviceLost = false;
+      }
+      if (opts && opts.resetStats) {
+        this.resetStats();
+      }
+      return res;
+    }
+
+    onDeviceLost(info) {
+      this.destroyAll();
+      return getLru().onDeviceLostOnTable(this, info);
     }
 
     getStats() {
@@ -2270,6 +2270,8 @@
         zeroAllocKeyProbes: this._zeroAllocKeyProbes,
         zeroAllocKeyHits: this._zeroAllocKeyHits,
         hashCollisions: this._hashCollisions,
+        maxSlots: this._maxSlots,
+        deviceLostCount: this._deviceLostCount,
       };
     }
 
