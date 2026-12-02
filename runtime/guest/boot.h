@@ -661,6 +661,10 @@ void mark_first_present();
 // Milliseconds since the boot started (the clock of the report's elapsed_ms / frame_times).
 uint64_t boot_elapsed_ms();
 
+// The boot milestones reached so far as `[{"name": "FIRST_PRESENT", "t_ms": 1234}, ...]` on the boot_elapsed_ms() clock
+// (the browser's io timeline reports them so its rows can be placed between two milestones).
+std::string boot_milestones_json();
+
 // Frames the title has presented so far.
 uint64_t boot_present_count();
 

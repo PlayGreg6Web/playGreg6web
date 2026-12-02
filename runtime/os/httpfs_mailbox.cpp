@@ -1,4 +1,5 @@
 #include "os/httpfs_mailbox.h"
+#include "os/io_timeline.h"
 #include "os/vmem.h"
 
 #include <algorithm>
@@ -288,6 +289,7 @@ int64_t HttpfsMailboxClient::read(int32_t handle, uint64_t offset, void* dst, si
 
     // R40: the direct backend (and a host responder) may write `dst` from the kernel.
     const HostWriteScope host_write(dst, len);
+    io_timeline::FileReadScope timeline_scope;  // the per-second boot-report timeline (os/io_timeline.h)
     uint8_t* out = static_cast<uint8_t*>(dst);
     uint64_t cur_offset = offset;
     size_t remaining = len;
@@ -321,6 +323,7 @@ int64_t HttpfsMailboxClient::read(int32_t handle, uint64_t offset, void* dst, si
             }
         }
         if (got_or_error < 0) {
+            timeline_scope.done(got_or_error);
             return got_or_error;  // surfaced to the title as a failed read, never zero-filled
         }
         const size_t got = static_cast<size_t>(got_or_error);
@@ -336,6 +339,7 @@ int64_t HttpfsMailboxClient::read(int32_t handle, uint64_t offset, void* dst, si
         }
     }
 
+    timeline_scope.done(total_read);
     return total_read;
 }
 

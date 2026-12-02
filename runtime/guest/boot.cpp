@@ -5067,6 +5067,17 @@ static void record_present() {
 
 uint64_t boot_elapsed_ms() { return elapsed_ms(); }
 
+std::string boot_milestones_json() {
+    BootState& b = boot();
+    std::lock_guard<std::mutex> lock(b.mutex);
+    std::string o = "[";
+    for (size_t k = 0; k < b.milestones.size(); ++k) {
+        o += (k == 0 ? "" : ", ") + std::string("{\"name\": ") + json_string(b.milestones[k].name) +
+             ", \"t_ms\": " + std::to_string(b.milestones[k].elapsed_ms) + "}";
+    }
+    return o + "]";
+}
+
 uint64_t boot_present_count() {
     return boot().present_count_atomic.load(std::memory_order_relaxed);
 }

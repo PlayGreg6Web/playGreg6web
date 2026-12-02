@@ -24,6 +24,10 @@ MAX_BLOCKED_SYNC = 5
 # (#2419: the stuck one was among the dropped ones); bounded like the runtime's census.
 MAX_BLOCKED_ALL = 64
 MAX_WATCHED_SECTIONS = 64
+# Per-second I/O and wait timeline (runtime `io_timeline`, runtime/os/io_timeline.h): the runtime caps its series
+# at 600 rows; the same bound here keeps a hostile or corrupt payload from growing the report.
+MAX_IO_TIMELINE_ROWS = 600
+MAX_IO_TIMELINE_MILESTONES = 64
 MAX_PENDING_CATEGORIES = 5
 MAX_ACTIVE_THREADS = 16
 MAX_GPU_TABLE_ENTRIES = 5
@@ -63,6 +67,7 @@ _SECTION_KEYS: frozenset[str] = frozenset(
         "worker_error",
         "workerError",
         "gpu_readback",
+        "io_timeline",
         *_GPU_SECTION_KEYS,
     }
 )
@@ -1558,6 +1563,159 @@ def format_digest(
     return "\n".join(out_lines)
 
 
+# Columns of one io_timeline row (runtime/os/io_timeline.h). Per-second changes; `rd_max_inflight` is a peak.
+_IO_TIMELINE_COLUMNS: tuple[str, ...] = (
+    "t_ms",
+    "dt_ms",
+    "rd_n",
+    "rd_bytes",
+    "rd_lat_ms",
+    "rd_max_inflight",
+    "rd_err",
+    "ds_sub",
+    "ds_done",
+    "ds_fail",
+    "ds_bytes",
+    "sl_n",
+    "sl_req_ms",
+    "sl_act_ms",
+    "tw_n",
+    "tw_req_ms",
+    "tw_act_ms",
+    "tw_timeout",
+)
+_IO_TIMELINE_PEAK_COLUMNS: frozenset[str] = frozenset({"rd_max_inflight"})
+# The window a load analysis wants first: the title's load phase between the first present and the first Bink call.
+IO_TIMELINE_WINDOWS: tuple[tuple[str, str], ...] = (("FIRST_PRESENT", "BINK_OPEN"),)
+
+
+def _summarize_io_timeline(raw: Any) -> dict[str, Any] | None:
+    """Per-second I/O and wait rows (runtime `io_timeline`) plus the milestones on the same clock, with run totals."""
+    if not isinstance(raw, Mapping):
+        return None
+    raw_columns = raw.get("columns")
+    raw_rows = raw.get("rows")
+    if not isinstance(raw_columns, list) or not isinstance(raw_rows, list):
+        return None
+    columns = [c if isinstance(c, str) and c in _IO_TIMELINE_COLUMNS else None for c in raw_columns]
+    if "t_ms" not in columns:
+        return None
+    rows: list[dict[str, int]] = []
+    for item in raw_rows[:MAX_IO_TIMELINE_ROWS]:
+        if not isinstance(item, list):
+            continue
+        row: dict[str, int] = {}
+        for name, value in zip(columns, item):
+            parsed = _coerce_non_neg_int(value)
+            if name is not None and parsed is not None:
+                row[name] = parsed
+        if "t_ms" in row:
+            rows.append(row)
+    if not rows:
+        return None
+    kept = [c for c in _IO_TIMELINE_COLUMNS if c in columns]
+    out: dict[str, Any] = {
+        "interval_ms": _coerce_non_neg_int(raw.get("interval_ms")) or 1000,
+        "columns": kept,
+        "rows": [[row.get(c, 0) for c in kept] for row in rows],
+        "dropped": _coerce_non_neg_int(raw.get("dropped")) or 0,
+    }
+    milestones: list[dict[str, Any]] = []
+    raw_milestones = raw.get("milestones")
+    for item in raw_milestones[:MAX_IO_TIMELINE_MILESTONES] if isinstance(raw_milestones, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        name = _sanitize_inline(item.get("name"), max_len=48)
+        t_ms = _coerce_non_neg_int(item.get("t_ms"))
+        if name and t_ms is not None:
+            milestones.append({"name": name, "t_ms": t_ms})
+    if milestones:
+        out["milestones"] = milestones
+    out["totals"] = _io_timeline_window_totals(rows, 0, None)
+    windows: list[dict[str, Any]] = []
+    for start_name, end_name in IO_TIMELINE_WINDOWS:
+        window = io_timeline_window(out, start_name, end_name)
+        if window is not None:
+            windows.append(window)
+    if windows:
+        out["windows"] = windows
+    return out
+
+
+def _io_timeline_window_totals(
+    rows: Sequence[Mapping[str, int]], start_ms: float, end_ms: float | None
+) -> dict[str, Any]:
+    """Sums the rows' changes over [start_ms, end_ms] (open end: to the last row); partly covered rows count pro rata."""
+    sums: dict[str, float] = {}
+    peak = 0
+    covered_ms = 0.0
+    for row in rows:
+        t_ms = row.get("t_ms", 0)
+        dt_ms = row.get("dt_ms", 0)
+        lo = max(t_ms - dt_ms, start_ms)
+        hi = t_ms if end_ms is None else min(t_ms, end_ms)
+        if hi <= lo or dt_ms <= 0:
+            continue
+        frac = (hi - lo) / dt_ms
+        covered_ms += hi - lo
+        for name in _IO_TIMELINE_COLUMNS:
+            if name in ("t_ms", "dt_ms"):
+                continue
+            if name in _IO_TIMELINE_PEAK_COLUMNS:
+                peak = max(peak, row.get(name, 0))
+            else:
+                sums[name] = sums.get(name, 0.0) + row.get(name, 0) * frac
+    out: dict[str, Any] = {"covered_ms": int(round(covered_ms))}
+    for name in _IO_TIMELINE_COLUMNS:
+        if name in ("t_ms", "dt_ms"):
+            continue
+        out[name] = peak if name in _IO_TIMELINE_PEAK_COLUMNS else int(round(sums.get(name, 0.0)))
+    return out
+
+
+def io_timeline_window(
+    timeline: Mapping[str, Any] | None, start_name: str, end_name: str | None
+) -> dict[str, Any] | None:
+    """Totals of the io_timeline between two boot milestones (`end_name` None: from start to the last row).
+
+    The milestones come from the timeline itself (runtime boot clock, the clock of its rows). `None` when the
+    timeline has no row or `start_name` is missing; a missing `end_name` ends the window at the last row and
+    sets `end_reached` False. Rows are per-second changes, so a window edge inside a row counts that row pro rata.
+    """
+    if not isinstance(timeline, Mapping):
+        return None
+    columns = timeline.get("columns")
+    raw_rows = timeline.get("rows")
+    if not isinstance(columns, list) or not isinstance(raw_rows, list) or not raw_rows:
+        return None
+    rows = [
+        {c: v for c, v in zip(columns, r) if isinstance(c, str) and isinstance(v, int)}
+        for r in raw_rows
+        if isinstance(r, list)
+    ]
+    marks = {
+        m.get("name"): m.get("t_ms")
+        for m in (timeline.get("milestones") or [])
+        if isinstance(m, Mapping) and isinstance(m.get("t_ms"), int)
+    }
+    start_ms = marks.get(start_name)
+    if start_ms is None:
+        return None
+    end_ms = marks.get(end_name) if end_name else None
+    if end_ms is not None and end_ms <= start_ms:
+        return None
+    window: dict[str, Any] = {
+        "from": start_name,
+        "to": end_name,
+        "start_ms": start_ms,
+        "end_reached": end_name is None or end_ms is not None,
+    }
+    if end_ms is not None:
+        window["end_ms"] = end_ms
+    window.update(_io_timeline_window_totals(rows, start_ms, end_ms))
+    return window
+
+
 def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
     """Summarize `runtimeDiagnostics` from telemetry/probe into a compact sanitized dict.
 
@@ -1599,6 +1757,10 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
         gpu_readback = _summarize_gpu_readback(raw.get("gpu_readback"))
         if gpu_readback is not None:
             summary["gpu_readback"] = gpu_readback
+
+        io_timeline = _summarize_io_timeline(raw.get("io_timeline"))
+        if io_timeline is not None:
+            summary["io_timeline"] = io_timeline
 
         raw_live = raw.get("live_threads")
         if raw_live is None and isinstance(raw.get("threads"), list):
@@ -1660,6 +1822,47 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
         summary["worker_error"] = worker_error
 
     return summary if summary else None
+
+
+def _format_io_timeline_totals(t: Mapping[str, Any]) -> str:
+    """One line of what the guest waited on: file reads, DirectStorage, Sleep and finite timed waits."""
+
+    def n(key: str) -> int:
+        return _coerce_non_neg_int(t.get(key)) or 0
+
+    rd_mb = n("rd_bytes") / (1024 * 1024)
+    ds_mb = n("ds_bytes") / (1024 * 1024)
+    return (
+        f"reads={n('rd_n')} {rd_mb:.1f}MB lat={n('rd_lat_ms')}ms max_inflight={n('rd_max_inflight')} err={n('rd_err')}; "
+        f"dstorage sub/done/fail={n('ds_sub')}/{n('ds_done')}/{n('ds_fail')} {ds_mb:.1f}MB; "
+        f"sleep n={n('sl_n')} req={n('sl_req_ms')}ms act={n('sl_act_ms')}ms; "
+        f"timed_wait n={n('tw_n')} req={n('tw_req_ms')}ms act={n('tw_act_ms')}ms timeouts={n('tw_timeout')}"
+    )
+
+
+def _format_io_timeline_digest(it: Mapping[str, Any]) -> list[str]:
+    rows = it.get("rows") if isinstance(it.get("rows"), list) else []
+    dropped = _coerce_non_neg_int(it.get("dropped")) or 0
+    lines: list[str] = []
+    totals = it.get("totals")
+    head = f"  io_timeline: {len(rows)} rows" + (f" (+{dropped} dropped)" if dropped else "")
+    if isinstance(totals, Mapping) and totals:
+        head += f", total {_format_io_timeline_totals(totals)}"
+    lines.append(head)
+    windows = it.get("windows")
+    for w in windows if isinstance(windows, list) else []:
+        if not isinstance(w, Mapping):
+            continue
+        span = (
+            f"{w.get('start_ms', 0)}-{w.get('end_ms')}ms"
+            if w.get("end_ms") is not None
+            else f"{w.get('start_ms', 0)}ms-end, end milestone not reached"
+        )
+        lines.append(
+            f"  io_timeline {w.get('from')}->{w.get('to')} ({span}, {w.get('covered_ms', 0)}ms covered): "
+            f"{_format_io_timeline_totals(w)}"
+        )
+    return lines
 
 
 def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list[str]:
@@ -1785,6 +1988,10 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
             f"abandoned={rb.get('abandoned', 0)} (outstanding {rb.get('abandoned_outstanding', 0)}), "
             f"ring={rb.get('ring_done_slot', 0)}..{rb.get('ring_issue_slot', 0)}/{rb.get('ring_capacity', 0)}"
         )
+
+    it = summary.get("io_timeline")
+    if isinstance(it, Mapping) and it:
+        body.extend(_format_io_timeline_digest(it))
 
     ws = summary.get("watched_sections")
     if isinstance(ws, Mapping) and ws:

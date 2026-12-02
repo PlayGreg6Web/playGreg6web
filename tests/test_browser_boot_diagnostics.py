@@ -470,6 +470,87 @@ class TestGpuReadbackSection(unittest.TestCase):
         self.assertIn("readback_timeouts_released=1, abandoned=2 (outstanding 2), ring=129..132/256", digest)
 
 
+class TestIoTimelineSection(unittest.TestCase):
+    """#2419: the runtime's per-second I/O and wait rows reach the summary, the window totals and the digest."""
+
+    COLUMNS = [
+        "t_ms", "dt_ms", "rd_n", "rd_bytes", "rd_lat_ms", "rd_max_inflight", "rd_err", "ds_sub", "ds_done",
+        "ds_fail", "ds_bytes", "sl_n", "sl_req_ms", "sl_act_ms", "tw_n", "tw_req_ms", "tw_act_ms", "tw_timeout",
+    ]
+
+    def _diag(self, rows, milestones=None, **extra):
+        raw = {"interval_ms": 1000, "columns": self.COLUMNS, "rows": rows, "dropped": 0}
+        if milestones is not None:
+            raw["milestones"] = milestones
+        raw.update(extra)
+        return {"io_timeline": raw}
+
+    def test_rows_totals_and_digest(self):
+        rows = [
+            [1000, 1000, 10, 1048576, 40, 3, 0, 5, 4, 1, 2097152, 7, 7, 16, 2, 20, 25, 1],
+            [2000, 1000, 20, 2097152, 60, 5, 1, 0, 1, 0, 0, 100, 100, 120, 0, 0, 0, 0],
+        ]
+        summary = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": self._diag(rows)})
+        it = summary["io_timeline"]
+        self.assertEqual(len(it["rows"]), 2)
+        self.assertEqual(it["columns"], self.COLUMNS)
+        self.assertEqual(it["totals"]["rd_n"], 30)
+        self.assertEqual(it["totals"]["rd_max_inflight"], 5)
+        self.assertEqual(it["totals"]["sl_act_ms"], 136)
+        self.assertEqual(it["totals"]["ds_fail"], 1)
+        self.assertNotIn("windows", it)  # no milestones: no window
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("io_timeline: 2 rows, total reads=30 3.0MB lat=100ms max_inflight=5 err=1;", digest)
+        self.assertIn("dstorage sub/done/fail=5/5/1 2.0MB; sleep n=107 req=107ms act=136ms;", digest)
+        self.assertIn("timed_wait n=2 req=20ms act=25ms timeouts=1", digest)
+
+    def test_window_between_two_milestones_counts_edge_rows_pro_rata(self):
+        rows = [
+            [1000, 1000, 100, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [2000, 1000, 100, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [3000, 1000, 100, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [4000, 1000, 100, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+        marks = [{"name": "FIRST_PRESENT", "t_ms": 1500}, {"name": "BINK_OPEN", "t_ms": 3250}]
+        summary = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": self._diag(rows, marks)})
+        (window,) = summary["io_timeline"]["windows"]
+        self.assertEqual((window["from"], window["to"]), ("FIRST_PRESENT", "BINK_OPEN"))
+        self.assertTrue(window["end_reached"])
+        self.assertEqual(window["covered_ms"], 1750)
+        self.assertEqual(window["rd_n"], 175)  # half of row 2, all of row 3, a quarter of row 4
+        self.assertEqual(window["rd_max_inflight"], 9)  # peak of the rows that overlap the window
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("io_timeline FIRST_PRESENT->BINK_OPEN (1500-3250ms, 1750ms covered): reads=175", digest)
+
+    def test_window_without_end_milestone_runs_to_the_last_row(self):
+        rows = [[1000, 1000, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [2000, 1000, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]
+        summary = bbd.summarize_runtime_diagnostics(
+            {"runtimeDiagnostics": self._diag(rows, [{"name": "FIRST_PRESENT", "t_ms": 1000}])}
+        )
+        (window,) = summary["io_timeline"]["windows"]
+        self.assertFalse(window["end_reached"])
+        self.assertNotIn("end_ms", window)
+        self.assertEqual(window["rd_n"], 10)
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("1000ms-end, end milestone not reached", digest)
+
+    def test_malformed_input_is_dropped_or_bounded(self):
+        self.assertIsNone(bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": {"io_timeline": None}}))
+        self.assertIsNone(bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": self._diag([])}))
+        bad = self._diag(
+            [[1000, 1000, "x", -4, 1.5] + [0] * 13, "junk", [2000, 1000] + [1] * 16] + [[3000]] * 700,
+            [{"name": "C:\\Users\\bob\\x", "t_ms": 5}, {"name": 7, "t_ms": 5}, {"name": "OK", "t_ms": -1}],
+            columns=["t_ms", "dt_ms", "rd_n", "rd_bytes", "evil"] + self.COLUMNS[5:],
+        )
+        it = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": bad})["io_timeline"]
+        self.assertLessEqual(len(it["rows"]), bbd.MAX_IO_TIMELINE_ROWS)
+        self.assertNotIn("evil", it["columns"])
+        self.assertEqual(it["rows"][0][:4], [1000, 1000, 0, 0])  # bad cells read as 0, never raise
+        self.assertNotIn("bob", json.dumps(it))
+        self.assertEqual([m["name"] for m in it.get("milestones", [])], ["<path>"])
+
+
 class TestStrictSanitization(unittest.TestCase):
     def test_host_paths_unc_posix_and_username_redacted_in_summary_and_digest(self):
         fake_user = "secretdeveloper42"

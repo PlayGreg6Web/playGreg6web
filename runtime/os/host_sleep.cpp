@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "os/io_timeline.h"
 #include "os/thread_name.h"
 
 #ifdef _WIN32
@@ -253,6 +254,7 @@ void record_guest_sleep(std::chrono::steady_clock::duration requested, std::chro
         while (v > cur && !m->compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
         }
     }
+    io_timeline::maybe_sample();
 }
 
 void reset_guest_sleep_stats() {
@@ -304,6 +306,19 @@ void record_guest_timed_wait(uint32_t requested_ms, std::chrono::steady_clock::d
     a.act_us.fetch_add(static_cast<uint64_t>(act), std::memory_order_relaxed);
     atomic_max(a.max_act_us, static_cast<uint64_t>(act));
     atomic_max(a.max_over_us, static_cast<uint64_t>(over));
+    io_timeline::maybe_sample();
+}
+
+GuestWaitTotals guest_wait_totals() {
+    GuestWaitTotals t;
+    t.sleep_calls = g_count.load(std::memory_order_relaxed);
+    t.sleep_req_us = g_req_us.load(std::memory_order_relaxed);
+    t.sleep_act_us = g_act_us.load(std::memory_order_relaxed);
+    t.wait_timed_out = g_tw_timed_out.count.load(std::memory_order_relaxed);
+    t.wait_calls = t.wait_timed_out + g_tw_signalled.count.load(std::memory_order_relaxed);
+    t.wait_req_us = g_tw_timed_out.req_us.load(std::memory_order_relaxed) + g_tw_signalled.req_us.load(std::memory_order_relaxed);
+    t.wait_act_us = g_tw_timed_out.act_us.load(std::memory_order_relaxed) + g_tw_signalled.act_us.load(std::memory_order_relaxed);
+    return t;
 }
 
 void reset_guest_timed_wait_stats() {

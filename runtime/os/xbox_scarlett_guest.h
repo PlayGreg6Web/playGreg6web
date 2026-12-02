@@ -297,6 +297,7 @@ static_assert(sizeof(ByHandleFileInformation) == 52 && offsetof(ByHandleFileInfo
 // ---------------------------------------------------------------------------
 
 struct DStorageStats {
+    uint64_t requests_submitted = 0;  // requests handed to the worker by a submit (the io timeline's per-second row)
     uint64_t requests_completed = 0;  // executed, successful or not (cancelled excluded)
     uint64_t requests_failed = 0;
     uint64_t requests_cancelled = 0;

@@ -31,6 +31,7 @@
 #include "os/httpfs_mailbox.h"
 #include "os/httpfs_pgim_reader.h"
 #include "os/image_loader.h"
+#include "os/io_timeline.h"
 #include "os/os_shim.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
@@ -1997,6 +1998,16 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
             json.pop_back();
             json.append(",\"watched_sections\":");
             json.append(sanitize_json_container(sections_raw, '{', '}', "{}"));
+            json.push_back('}');
+        }
+        // Per-second I/O and wait timeline (os/io_timeline.h): taken here too, so a quiet second still gets its row.
+        playgta6::os::io_timeline::maybe_sample();
+        if (const std::string timeline = playgta6::os::io_timeline::json();
+            timeline != "null" && !json.empty() && json.back() == '}' &&
+            json.size() + timeline.size() + 20u <= kMaxRuntimeDiagnosticsJsonBytes) {
+            json.pop_back();
+            json.append(",\"io_timeline\":");
+            json.append(timeline);
             json.push_back('}');
         }
         if (json.capacity() > kMaxRuntimeDiagnosticsJsonBytes * 2u) {

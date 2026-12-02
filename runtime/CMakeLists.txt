@@ -44,6 +44,7 @@ add_library(playgta6_core STATIC
     os/win32_compat_file.cpp
     os/win32_compat_sys.cpp
     os/host_sleep.cpp
+    os/io_timeline.cpp
     os/win32_compat_text.cpp
     os/win32_compat_misc.cpp
     os/win32_rtl.cpp
@@ -538,6 +539,9 @@ else()
     add_executable(test_budget_series ../tests/test_budget_series.cpp)
     target_link_libraries(test_budget_series PRIVATE playgta6_core)
     add_test(NAME playgta6_budget_series_tests COMMAND test_budget_series)
+    add_executable(test_io_timeline ../tests/test_io_timeline.cpp)
+    target_link_libraries(test_io_timeline PRIVATE playgta6_core)
+    add_test(NAME playgta6_io_timeline_tests COMMAND test_io_timeline)
     add_executable(test_browser_profile ../tests/test_browser_profile.cpp)
     target_link_libraries(test_browser_profile PRIVATE playgta6_core)
     add_test(NAME playgta6_browser_profile_tests COMMAND test_browser_profile)

@@ -52,6 +52,14 @@ void record_guest_timed_wait(uint32_t requested_ms, std::chrono::steady_clock::d
 void reset_guest_timed_wait_stats();
 std::string guest_timed_wait_stats_json();
 
+// Running totals of guest Sleep and finite timed waits (microseconds, no histogram): what the per-second
+// io timeline (os/io_timeline.h) differences. `wait_*` covers signalled and timed-out waits together.
+struct GuestWaitTotals {
+    uint64_t sleep_calls = 0, sleep_req_us = 0, sleep_act_us = 0;
+    uint64_t wait_calls = 0, wait_req_us = 0, wait_act_us = 0, wait_timed_out = 0;
+};
+GuestWaitTotals guest_wait_totals();
+
 // A window in which every thread of the process is suspended on purpose (the minidump helper). Sleeps and
 // timed waits overlapping it are counted separately ("frozen_by_dump") and kept out of the overshoot stats.
 void frozen_window_begin();

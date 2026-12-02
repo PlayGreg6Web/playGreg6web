@@ -213,6 +213,7 @@ constexpr uint64_t kParallelReadMinBytes = 2ull * 1024ull * 1024ull;
 constexpr uint64_t kMinAdaptiveParallelReadChunkBytes = 64ull * 1024ull;
 
 struct Counters {
+    std::atomic<uint64_t> requests_submitted{0};
     std::atomic<uint64_t> requests_completed{0};
     std::atomic<uint64_t> requests_failed{0};
     std::atomic<uint64_t> requests_cancelled{0};
@@ -2179,12 +2180,16 @@ private:
         }
         counters().submits.fetch_add(1, std::memory_order_relaxed);
         uint32_t added_fences = 0u;
+        uint64_t added_requests = 0u;
         for (Item& item : pending_) {
             if (item.kind != Item::Request) {
                 ++added_fences;
+            } else {
+                ++added_requests;
             }
             submitted_.push_back(std::move(item));
         }
+        counters().requests_submitted.fetch_add(added_requests, std::memory_order_relaxed);
         pending_.clear();
         if (added_fences != 0u) {
             submitted_fences_.fetch_add(added_fences, std::memory_order_release);
@@ -3421,6 +3426,7 @@ InflateStatus inflate_stream(const uint8_t* src, size_t src_len, uint8_t* dst, s
 DStorageStats dstorage_stats() {
     const Counters& c = counters();
     DStorageStats s;
+    s.requests_submitted = c.requests_submitted.load();
     s.requests_completed = c.requests_completed.load();
     s.requests_failed = c.requests_failed.load();
     s.requests_cancelled = c.requests_cancelled.load();
@@ -3549,6 +3555,7 @@ void reset_xbox_scarlett_guest() {
         st.factory.reset();
     }
     Counters& c = counters();
+    c.requests_submitted = 0;
     c.requests_completed = 0;
     c.requests_failed = 0;
     c.requests_cancelled = 0;
