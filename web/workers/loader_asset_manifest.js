@@ -41,6 +41,25 @@
   ]);
   const MAX_RESOLVED_URL_CACHE = 256;
   const MAX_NORMALIZED_KEY_CACHE = 256;
+  const LOW_RAM_IO_SLAB_MAX_BYTES = 64 * 1024 * 1024;
+  const MIN_IO_SLAB_SIZE_BYTES = 64 * 1024;
+  const MAX_IO_SLAB_SIZE_BYTES = 16 * 1024 * 1024;
+  const MAX_IO_SLAB_CACHE_BYTES = 256 * 1024 * 1024;
+  const MAX_IO_SLAB_PREFETCH_AHEAD = 8;
+  const MAX_IO_CONCURRENT_SLAB_FETCHES = 16;
+  const MAX_IO_SEQUENTIAL_THRESHOLD_READS = 64;
+  const MAX_IO_OPFS_L2_CAP_BYTES = 2 * 1024 * 1024 * 1024;
+  const ALLOWED_MEMORY_PROFILES = new Set([
+    'default',
+    'balanced',
+    'high',
+    'low',
+    'low-ram',
+    '16gb',
+  ]);
+  const LOW_RAM_MEMORY_PROFILES = new Set(['low', 'low-ram', '16gb']);
+  const ALLOWED_SLAB_PROFILES = new Set(['default', 'fast-boot', 'video4k', 'low-memory']);
+  const ALLOWED_PERF_PROFILES = new Set(['auto', 'low', 'balanced', 'high', 'default']);
   const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
   const EMPTY_OBJ = Object.freeze({});
   const NOOP_FALSE = () => false;
@@ -710,80 +729,140 @@
     return { sab: null, sabs: [], lanes: 0 };
   }
 
+  function clampOptionalBoundedInt(value, min, max, allowZero = false) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return null;
+    }
+    const floored = Math.floor(value);
+    if (floored < 0 || (!allowZero && floored === 0)) {
+      return null;
+    }
+    if (floored < min) return min;
+    if (floored > max) return max;
+    return floored;
+  }
+
+  function sanitizeIoPerfProfileOption(rawProfile) {
+    if (typeof rawProfile === 'string') {
+      const key = rawProfile.trim().toLowerCase();
+      return ALLOWED_PERF_PROFILES.has(key) ? key : null;
+    }
+    if (!rawProfile || typeof rawProfile !== 'object' || Array.isArray(rawProfile)) {
+      return null;
+    }
+    const out = {};
+    let hasField = false;
+    const rawName =
+      typeof rawProfile.name === 'string'
+        ? rawProfile.name.trim().toLowerCase()
+        : typeof rawProfile.preset === 'string'
+          ? rawProfile.preset.trim().toLowerCase()
+          : '';
+    if (rawName && ALLOWED_PERF_PROFILES.has(rawName)) {
+      out.name = rawName;
+      hasField = true;
+    }
+    const rawSlabBytes =
+      rawProfile.ioSlabCacheBytes !== undefined
+        ? rawProfile.ioSlabCacheBytes
+        : rawProfile.slabCacheBytes !== undefined
+          ? rawProfile.slabCacheBytes
+          : rawProfile.slabMaxBytes;
+    const clampedSlabBytes = clampOptionalBoundedInt(
+      rawSlabBytes,
+      0,
+      MAX_IO_SLAB_CACHE_BYTES,
+      true,
+    );
+    if (clampedSlabBytes !== null) {
+      out.ioSlabCacheBytes = clampedSlabBytes;
+      hasField = true;
+    }
+    const rawLanes =
+      rawProfile.ioMaxConcurrentLanes !== undefined
+        ? rawProfile.ioMaxConcurrentLanes
+        : rawProfile.maxConcurrentLanes !== undefined
+          ? rawProfile.maxConcurrentLanes
+          : rawProfile.maxConcurrentSlabFetches;
+    const clampedLanes = clampOptionalBoundedInt(
+      rawLanes,
+      1,
+      MAX_IO_CONCURRENT_SLAB_FETCHES,
+      false,
+    );
+    if (clampedLanes !== null) {
+      out.ioMaxConcurrentLanes = clampedLanes;
+      hasField = true;
+    }
+    return hasField ? out : null;
+  }
+
   // ---------------------------------------------------------------------------
   // Worker boot init payloads & zero-copy transfer lists (PGIM / shaderPack)
   // ---------------------------------------------------------------------------
   function createWorkerBootInitPayloads(msg = {}) {
-    const bootFields = collectBootBridgeInitFields(msg);
+    const safeMsg = msg && typeof msg === 'object' ? msg : EMPTY_OBJ;
+    const bootFields = collectBootBridgeInitFields(safeMsg);
     // Wave-5 (#663, #1077): Enable lightweight resource creation-packet replay by default so
     // W100/W104 device-lost recovery restores buffers/textures/layouts/pipelines/bindGroups,
     // while keeping W345's 64 MiB WriteBuffer shadow-copy memcpy disabled by default in live runs.
     const enableResourceReplay =
-      msg && typeof msg === 'object' && typeof msg.enableResourceReplay === 'boolean'
-        ? msg.enableResourceReplay
-        : true;
+      typeof safeMsg.enableResourceReplay === 'boolean' ? safeMsg.enableResourceReplay : true;
     const enableShadowBufferReplay =
-      msg && typeof msg === 'object' && typeof msg.enableShadowBufferReplay === 'boolean'
-        ? msg.enableShadowBufferReplay
+      typeof safeMsg.enableShadowBufferReplay === 'boolean'
+        ? safeMsg.enableShadowBufferReplay
         : false;
     const gpuExtra = {};
-    if (msg && typeof msg.memoryProfile === 'string') {
-      const profile = msg.memoryProfile.trim().toLowerCase();
-      if (['default', 'balanced', 'high', 'low', 'low-ram', '16gb'].includes(profile)) {
+    let normalizedMemoryProfile = null;
+    if (typeof safeMsg.memoryProfile === 'string') {
+      const profile = safeMsg.memoryProfile.trim().toLowerCase();
+      if (ALLOWED_MEMORY_PROFILES.has(profile)) {
         gpuExtra.memoryProfile = profile;
+        normalizedMemoryProfile = profile;
       }
     }
     if (
-      msg &&
-      typeof msg === 'object' &&
-      typeof msg.devicePixelRatio === 'number' &&
-      Number.isFinite(msg.devicePixelRatio) &&
-      msg.devicePixelRatio > 0
+      typeof safeMsg.devicePixelRatio === 'number' &&
+      Number.isFinite(safeMsg.devicePixelRatio) &&
+      safeMsg.devicePixelRatio > 0
     ) {
-      gpuExtra.devicePixelRatio = msg.devicePixelRatio;
+      gpuExtra.devicePixelRatio = safeMsg.devicePixelRatio;
     }
     if (
-      msg &&
-      typeof msg === 'object' &&
-      msg.swapchainOptions &&
-      typeof msg.swapchainOptions === 'object' &&
-      !Array.isArray(msg.swapchainOptions)
+      safeMsg.swapchainOptions &&
+      typeof safeMsg.swapchainOptions === 'object' &&
+      !Array.isArray(safeMsg.swapchainOptions)
     ) {
-      gpuExtra.swapchainOptions = Object.assign({}, msg.swapchainOptions);
+      gpuExtra.swapchainOptions = Object.assign({}, safeMsg.swapchainOptions);
     }
-    if (msg && typeof msg === 'object' && typeof msg.requireNonBlackFrame === 'boolean') {
-      gpuExtra.requireNonBlackFrame = msg.requireNonBlackFrame;
+    if (typeof safeMsg.requireNonBlackFrame === 'boolean') {
+      gpuExtra.requireNonBlackFrame = safeMsg.requireNonBlackFrame;
     }
     if (
-      msg &&
-      typeof msg === 'object' &&
-      typeof msg.swapchainProbeTimeoutMs === 'number' &&
-      Number.isFinite(msg.swapchainProbeTimeoutMs) &&
-      msg.swapchainProbeTimeoutMs >= 0
+      typeof safeMsg.swapchainProbeTimeoutMs === 'number' &&
+      Number.isFinite(safeMsg.swapchainProbeTimeoutMs) &&
+      safeMsg.swapchainProbeTimeoutMs >= 0
     ) {
-      gpuExtra.swapchainProbeTimeoutMs = Math.floor(msg.swapchainProbeTimeoutMs);
+      gpuExtra.swapchainProbeTimeoutMs = Math.floor(safeMsg.swapchainProbeTimeoutMs);
     }
     if (
-      msg &&
-      typeof msg === 'object' &&
-      typeof msg.gpuStallWarnMs === 'number' &&
-      Number.isFinite(msg.gpuStallWarnMs) &&
-      msg.gpuStallWarnMs >= 0
+      typeof safeMsg.gpuStallWarnMs === 'number' &&
+      Number.isFinite(safeMsg.gpuStallWarnMs) &&
+      safeMsg.gpuStallWarnMs >= 0
     ) {
-      gpuExtra.gpuStallWarnMs = msg.gpuStallWarnMs;
+      gpuExtra.gpuStallWarnMs = safeMsg.gpuStallWarnMs;
     }
 
     // Wave-5 (#663, #1077, #2598): Always forward auto-Range shader streaming threshold
     // (64 MiB default, or explicit positive streamThresholdBytes) whenever shaderPackUrl is present.
+    // Preserves caller-selected shaderPackUrl (e.g. merged.wgsl.pack) without overriding it.
     const hasShaderPackUrl =
       typeof bootFields.shaderPackUrl === 'string' && bootFields.shaderPackUrl.trim().length > 0;
     const explicitThresholdBytes =
-      msg &&
-      typeof msg === 'object' &&
-      typeof msg.streamThresholdBytes === 'number' &&
-      Number.isInteger(msg.streamThresholdBytes) &&
-      msg.streamThresholdBytes > 0
-        ? msg.streamThresholdBytes
+      typeof safeMsg.streamThresholdBytes === 'number' &&
+      Number.isInteger(safeMsg.streamThresholdBytes) &&
+      safeMsg.streamThresholdBytes > 0
+        ? safeMsg.streamThresholdBytes
         : null;
     if (explicitThresholdBytes !== null || hasShaderPackUrl) {
       gpuExtra.streamThresholdBytes =
@@ -793,17 +872,107 @@
     }
 
     const adaptiveSlabSizing =
-      msg && typeof msg === 'object' && msg.adaptiveSlabSizing !== undefined
-        ? Boolean(msg.adaptiveSlabSizing)
-        : true;
+      safeMsg.adaptiveSlabSizing !== undefined ? Boolean(safeMsg.adaptiveSlabSizing) : true;
+    const ioInit = Object.assign(
+      { init: true, dataBase: safeMsg.dataBase, adaptiveSlabSizing },
+      bootFields,
+    );
+
+    // Bounded IO RAM & adaptive-slab configuration forwarded to io_worker / io_range_cache.
+    const rawSlabMaxBytes =
+      safeMsg.slabMaxBytes !== undefined ? safeMsg.slabMaxBytes : safeMsg.maxRamCacheBytes;
+    const clampedSlabMaxBytes = clampOptionalBoundedInt(
+      rawSlabMaxBytes,
+      0,
+      MAX_IO_SLAB_CACHE_BYTES,
+      true,
+    );
+    if (clampedSlabMaxBytes !== null) {
+      ioInit.slabMaxBytes = clampedSlabMaxBytes;
+    } else if (
+      normalizedMemoryProfile !== null &&
+      LOW_RAM_MEMORY_PROFILES.has(normalizedMemoryProfile)
+    ) {
+      ioInit.slabMaxBytes = LOW_RAM_IO_SLAB_MAX_BYTES;
+    }
+    const clampedChunkMaxBytes = clampOptionalBoundedInt(
+      safeMsg.immutableCacheMaxBytes,
+      0,
+      MAX_IO_SLAB_CACHE_BYTES,
+      true,
+    );
+    if (clampedChunkMaxBytes !== null) {
+      ioInit.immutableCacheMaxBytes = clampedChunkMaxBytes;
+    }
+    const clampedSlabSize = clampOptionalBoundedInt(
+      safeMsg.slabSize,
+      MIN_IO_SLAB_SIZE_BYTES,
+      MAX_IO_SLAB_SIZE_BYTES,
+      false,
+    );
+    if (clampedSlabSize !== null) {
+      ioInit.slabSize = clampedSlabSize;
+    }
+    if (typeof safeMsg.slabProfile === 'string') {
+      const normSlabProfile = safeMsg.slabProfile.trim().toLowerCase();
+      if (ALLOWED_SLAB_PROFILES.has(normSlabProfile)) {
+        ioInit.slabProfile = normSlabProfile;
+      }
+    }
+    if (typeof safeMsg.slabCacheEnabled === 'boolean') {
+      ioInit.slabCacheEnabled = safeMsg.slabCacheEnabled;
+    }
+    const clampedPrefetch = clampOptionalBoundedInt(
+      safeMsg.prefetchAheadSlabs,
+      0,
+      MAX_IO_SLAB_PREFETCH_AHEAD,
+      true,
+    );
+    if (clampedPrefetch !== null) {
+      ioInit.prefetchAheadSlabs = clampedPrefetch;
+    }
+    const clampedConcurrentSlabs = clampOptionalBoundedInt(
+      safeMsg.maxConcurrentSlabFetches,
+      1,
+      MAX_IO_CONCURRENT_SLAB_FETCHES,
+      false,
+    );
+    if (clampedConcurrentSlabs !== null) {
+      ioInit.maxConcurrentSlabFetches = clampedConcurrentSlabs;
+    }
+    const clampedSeqThreshold = clampOptionalBoundedInt(
+      safeMsg.sequentialThresholdReads,
+      1,
+      MAX_IO_SEQUENTIAL_THRESHOLD_READS,
+      false,
+    );
+    if (clampedSeqThreshold !== null) {
+      ioInit.sequentialThresholdReads = clampedSeqThreshold;
+    }
+    const clampedOpfsCap = clampOptionalBoundedInt(
+      safeMsg.opfsL2MaxBytes,
+      0,
+      MAX_IO_OPFS_L2_CAP_BYTES,
+      true,
+    );
+    if (clampedOpfsCap !== null) {
+      ioInit.opfsL2MaxBytes = clampedOpfsCap;
+    }
+    if (safeMsg.perfProfile !== undefined) {
+      const sanitizedPerfProfile = sanitizeIoPerfProfileOption(safeMsg.perfProfile);
+      if (sanitizedPerfProfile !== null) {
+        ioInit.perfProfile = sanitizedPerfProfile;
+      }
+    }
+
     return {
-      ioInit: Object.assign({ init: true, dataBase: msg.dataBase, adaptiveSlabSizing }, bootFields),
+      ioInit,
       gpuInit: Object.assign(
         {
           init: true,
-          canvas: msg.canvas,
-          width: msg.width,
-          height: msg.height,
+          canvas: safeMsg.canvas,
+          width: safeMsg.width,
+          height: safeMsg.height,
           enableResourceReplay,
           enableShadowBufferReplay,
         },
@@ -822,10 +991,15 @@
     const base = createWorkerBootInitPayloads(msg);
     const ioTransferList = [];
     const gpuTransferList = [];
-    const seenTransfers = new Set();
+    let seenTransfers = null;
 
     const tryQueueTransfer = (buf, list) => {
-      if (!isTransferableArrayBuffer(buf) || buf.detached || buf.byteLength <= 0 || seenTransfers.has(buf)) {
+      if (!isTransferableArrayBuffer(buf) || buf.detached || buf.byteLength <= 0) {
+        return false;
+      }
+      if (seenTransfers === null) {
+        seenTransfers = new Set();
+      } else if (seenTransfers.has(buf)) {
         return false;
       }
       seenTransfers.add(buf);
