@@ -992,6 +992,8 @@ class RenderStatePackets {
       arrayLayerCount: undefined,
     };
     this._scratchBoundComputeGroupBglIds = new Int32Array(8);
+    this._scratchBoundRenderGroupBglIds = new Int32Array(8);
+    this._everSawSetIndexBuffer = false;
     this._scratchFilteredCmds = [];
     this._scratchTexMeta = {
       texture: null,
@@ -1176,6 +1178,7 @@ class RenderStatePackets {
     this._lastWarnedVpClampH = -1;
     this._lastWarnedScClampW = -1;
     this._lastWarnedScClampH = -1;
+    this._everSawSetIndexBuffer = false;
     this._swapchainFormatResolvers = new Map();
     this.lastError = null;
     this._packetError = null;
@@ -2131,6 +2134,7 @@ class RenderStatePackets {
     this._lastWarnedVpClampH = -1;
     this._lastWarnedScClampW = -1;
     this._lastWarnedScClampH = -1;
+    this._everSawSetIndexBuffer = false;
     this._scratchAttachmentSizes.depthStencil = null;
     this._scratchAttachmentSizes.depthSampleCount = null;
     this._scratchAttachmentSizes.depthFormat = null;
@@ -2445,8 +2449,10 @@ class RenderStatePackets {
     let activeComputeAutoLayout = null;
     let activeComputeHasKnownLayout = false;
     let activeComputeRequiredGroupsMask = 0;
+    let activeComputeExpectedBgls = null;
     let boundComputeGroupsMask = 0;
     let invalidComputeGroupsMask = 0;
+    let failedComputeGroupsMask = 0;
     const boundComputeGroupBglIds = this._scratchBoundComputeGroupBglIds;
     boundComputeGroupBglIds.fill(-1);
     let hadExplicitSetComputePipeline = false;
@@ -2458,9 +2464,19 @@ class RenderStatePackets {
     let activeRenderAutoLayout = null;
     let activeRenderHasKnownLayout = false;
     let activeRenderRequiredGroupsMask = 0;
+    let activeRenderExpectsGroup0 = false;
+    let activeRenderExpectedBgls = null;
     let boundRenderGroupsMask = 0;
     let invalidRenderGroupsMask = 0;
+    let failedRenderGroupsMask = 0;
+    const boundRenderGroupBglIds = this._scratchBoundRenderGroupBglIds;
+    boundRenderGroupBglIds.fill(-1);
+    let inExplicitRenderPass = false;
     let hasIndexBufferInPass = false;
+    let hasPrePassIndexBuffer = false;
+    const deviceHasStrictValidation = Boolean(
+      this.device && typeof this.device.pushErrorScope === 'function'
+    );
     let group0BoundForRender = false;
     let hasLastRenderGroup0 = false;
     const lastRenderGroup0 = this._scratchLastRenderGroup0;
@@ -2492,6 +2508,8 @@ class RenderStatePackets {
           if (activePassMode === 'compute') {
             boundComputeGroupsMask &= ~bit;
             invalidComputeGroupsMask |= bit;
+            failedComputeGroupsMask |= bit;
+            if (gIdx >= 0 && gIdx < 8) boundComputeGroupBglIds[gIdx] = -1;
             if (gIdx === 0) {
               group0BoundForCompute = false;
               hasLastComputeGroup0 = false;
@@ -2499,6 +2517,8 @@ class RenderStatePackets {
           } else if (activePassMode === 'render') {
             boundRenderGroupsMask &= ~bit;
             invalidRenderGroupsMask |= bit;
+            failedRenderGroupsMask |= bit;
+            if (gIdx >= 0 && gIdx < 8) boundRenderGroupBglIds[gIdx] = -1;
             if (gIdx === 0) {
               group0BoundForRender = false;
               hasLastRenderGroup0 = false;
@@ -2506,8 +2526,14 @@ class RenderStatePackets {
           } else {
             boundComputeGroupsMask &= ~bit;
             invalidComputeGroupsMask |= bit;
+            failedComputeGroupsMask |= bit;
             boundRenderGroupsMask &= ~bit;
             invalidRenderGroupsMask |= bit;
+            failedRenderGroupsMask |= bit;
+            if (gIdx >= 0 && gIdx < 8) {
+              boundComputeGroupBglIds[gIdx] = -1;
+              boundRenderGroupBglIds[gIdx] = -1;
+            }
             if (gIdx === 0) {
               group0BoundForCompute = false;
               hasLastComputeGroup0 = false;
@@ -2522,14 +2548,24 @@ class RenderStatePackets {
       const passOpKind =
         (cmd._wgpuMeta && cmd._wgpuMeta.kind) || cmd._rsPassOp || null;
       if (passOpKind === 'beginRenderPass' || passOpKind === 'endRenderPass') {
-        activePassMode = passOpKind === 'beginRenderPass' ? 'render' : null;
+        const isBeginRenderPass = passOpKind === 'beginRenderPass';
+        const preservePrePassIb =
+          isBeginRenderPass &&
+          !inExplicitRenderPass &&
+          hasPrePassIndexBuffer &&
+          cmd._targetIsSwapchain !== true;
+        inExplicitRenderPass = isBeginRenderPass;
+        hasPrePassIndexBuffer = false;
+        activePassMode = isBeginRenderPass ? 'render' : null;
         activeComputePipelineId = null;
         activeComputePipelineValid = false;
         activeComputeAutoLayout = null;
         activeComputeHasKnownLayout = false;
         activeComputeRequiredGroupsMask = 0;
+        activeComputeExpectedBgls = null;
         boundComputeGroupsMask = 0;
         invalidComputeGroupsMask = 0;
+        failedComputeGroupsMask = 0;
         boundComputeGroupBglIds.fill(-1);
         hadExplicitSetComputePipeline = false;
         group0BoundForCompute = false;
@@ -2538,9 +2574,13 @@ class RenderStatePackets {
         activeRenderAutoLayout = null;
         activeRenderHasKnownLayout = false;
         activeRenderRequiredGroupsMask = 0;
+        activeRenderExpectsGroup0 = false;
+        activeRenderExpectedBgls = null;
         boundRenderGroupsMask = 0;
         invalidRenderGroupsMask = 0;
-        hasIndexBufferInPass = false;
+        failedRenderGroupsMask = 0;
+        boundRenderGroupBglIds.fill(-1);
+        hasIndexBufferInPass = preservePrePassIb;
         group0BoundForRender = false;
         hasLastRenderGroup0 = false;
         activeRenderPending = false;
@@ -2556,6 +2596,7 @@ class RenderStatePackets {
       }
 
       if (cmd.type === 'setIndexBuffer') {
+        this._everSawSetIndexBuffer = true;
         const idxBuf = this.processor.buffers ? this.processor.buffers.get(cmd.bufferId) : null;
         const idxMeta =
           this.processor._bufferMeta && typeof this.processor._bufferMeta.get === 'function'
@@ -2569,11 +2610,15 @@ class RenderStatePackets {
               : idxBuf && idxBuf.desc && typeof idxBuf.desc.usage === 'number'
                 ? idxBuf.desc.usage
                 : null;
-        hasIndexBufferInPass = Boolean(
+        const idxValid = Boolean(
           idxBuf &&
             idxBuf.destroyed !== true &&
             (idxUsage === null || (idxUsage & GPU_BUFFER_USAGE_INDEX) !== 0)
         );
+        hasIndexBufferInPass = idxValid;
+        if (!inExplicitRenderPass) {
+          hasPrePassIndexBuffer = idxValid;
+        }
         if (scratchOut !== null) scratchOut.push(cmd);
         else {
           if (writeIdx !== i) cmds[writeIdx] = cmd;
@@ -2586,6 +2631,7 @@ class RenderStatePackets {
         if (activePassMode === 'compute') {
           boundComputeGroupsMask = 0;
           invalidComputeGroupsMask = 0;
+          failedComputeGroupsMask = 0;
           boundComputeGroupBglIds.fill(-1);
         }
         activePassMode = 'render';
@@ -2594,6 +2640,7 @@ class RenderStatePackets {
         activeComputeAutoLayout = null;
         activeComputeHasKnownLayout = false;
         activeComputeRequiredGroupsMask = 0;
+        activeComputeExpectedBgls = null;
         hadExplicitSetComputePipeline = false;
         group0BoundForCompute = false;
         hasLastComputeGroup0 = false;
@@ -2607,6 +2654,8 @@ class RenderStatePackets {
           activeRenderAutoLayout = null;
           activeRenderHasKnownLayout = false;
           activeRenderRequiredGroupsMask = 0;
+          activeRenderExpectsGroup0 = false;
+          activeRenderExpectedBgls = null;
           group0BoundForRender = false;
           continue;
         }
@@ -2615,6 +2664,8 @@ class RenderStatePackets {
         if (activeRenderAutoLayout) {
           activeRenderHasKnownLayout = true;
           activeRenderRequiredGroupsMask = 0;
+          activeRenderExpectsGroup0 = false;
+          activeRenderExpectedBgls = null;
         } else {
           const rPipeMeta =
             this.processor && this.processor._pipelineMeta
@@ -2624,6 +2675,37 @@ class RenderStatePackets {
             rPipeMeta && rPipeMeta.layoutId ? this.pipelineLayoutMeta.get(rPipeMeta.layoutId) || null : null;
           activeRenderHasKnownLayout = Boolean(rLayoutMeta);
           activeRenderRequiredGroupsMask = rLayoutMeta ? rLayoutMeta.requiredGroupsMask || 0 : 0;
+          activeRenderExpectsGroup0 = Boolean(rPipeMeta && rPipeMeta.expectsGroup0);
+          activeRenderExpectedBgls =
+            rLayoutMeta && Array.isArray(rLayoutMeta.groupBglIds) ? rLayoutMeta.groupBglIds : null;
+          if (activeRenderExpectedBgls) {
+            for (let g = 0; g < 8; g += 1) {
+              const gBit = 1 << g;
+              if ((failedRenderGroupsMask & gBit) !== 0) {
+                boundRenderGroupsMask &= ~gBit;
+                invalidRenderGroupsMask |= gBit;
+                continue;
+              }
+              const boundBgl = boundRenderGroupBglIds[g];
+              if (boundBgl < 0) continue;
+              const expectedBgl = g < activeRenderExpectedBgls.length ? activeRenderExpectedBgls[g] || 0 : 0;
+              if (expectedBgl > 0 && boundBgl > 0 && boundBgl !== expectedBgl) {
+                boundRenderGroupsMask &= ~gBit;
+                invalidRenderGroupsMask |= gBit;
+              } else {
+                boundRenderGroupsMask |= gBit;
+                invalidRenderGroupsMask &= ~gBit;
+              }
+            }
+          } else {
+            invalidRenderGroupsMask = failedRenderGroupsMask;
+            for (let g = 0; g < 8; g += 1) {
+              const gBit = 1 << g;
+              if ((failedRenderGroupsMask & gBit) === 0 && boundRenderGroupBglIds[g] >= 0) {
+                boundRenderGroupsMask |= gBit;
+              }
+            }
+          }
         }
         group0BoundForRender = false;
         if (scratchOut !== null) scratchOut.push(cmd);
@@ -2638,13 +2720,19 @@ class RenderStatePackets {
         if (activePassMode === 'render') {
           boundRenderGroupsMask = 0;
           invalidRenderGroupsMask = 0;
+          failedRenderGroupsMask = 0;
+          boundRenderGroupBglIds.fill(-1);
           hasIndexBufferInPass = false;
+          hasPrePassIndexBuffer = false;
+          inExplicitRenderPass = false;
         }
         activePassMode = 'compute';
         activeRenderPipelineId = null;
         activeRenderAutoLayout = null;
         activeRenderHasKnownLayout = false;
         activeRenderRequiredGroupsMask = 0;
+        activeRenderExpectsGroup0 = false;
+        activeRenderExpectedBgls = null;
         group0BoundForRender = false;
         hasLastRenderGroup0 = false;
         activeRenderPending = false;
@@ -2658,6 +2746,7 @@ class RenderStatePackets {
           activeComputeAutoLayout = null;
           activeComputeHasKnownLayout = false;
           activeComputeRequiredGroupsMask = 0;
+          activeComputeExpectedBgls = null;
           group0BoundForCompute = false;
           continue;
         }
@@ -2668,6 +2757,7 @@ class RenderStatePackets {
           activeComputeAutoLayout = null;
           activeComputeHasKnownLayout = false;
           activeComputeRequiredGroupsMask = 0;
+          activeComputeExpectedBgls = null;
           group0BoundForCompute = false;
           this._recordTelemetryWarningOnce(
             `missing-compute-pipeline:${cmd.pipelineId}`,
@@ -2680,24 +2770,42 @@ class RenderStatePackets {
         if (activeComputeAutoLayout) {
           activeComputeHasKnownLayout = true;
           activeComputeRequiredGroupsMask = 0;
+          activeComputeExpectedBgls = null;
         } else {
           const cLayoutMeta =
             cMeta && cMeta.layoutId ? this.pipelineLayoutMeta.get(cMeta.layoutId) || null : null;
           activeComputeHasKnownLayout = Boolean(cLayoutMeta);
           activeComputeRequiredGroupsMask = cLayoutMeta ? cLayoutMeta.requiredGroupsMask || 0 : 0;
+          activeComputeExpectedBgls =
+            cLayoutMeta && Array.isArray(cLayoutMeta.groupBglIds) ? cLayoutMeta.groupBglIds : null;
           // #1941 ExecuteIndirect parity: switching compute pipelines (e.g. indirect_constants ->
           // indirect_clamp -> user compute) invalidates any previously bound group whose BGL differs
           // from the new pipeline's expected group BGL so stale groups never mask unbound slots.
-          if (cLayoutMeta && Array.isArray(cLayoutMeta.groupBglIds)) {
-            const expectedBgls = cLayoutMeta.groupBglIds;
-            for (let g = 0; g < expectedBgls.length && g < 8; g += 1) {
-              const expectedBgl = expectedBgls[g] || 0;
-              const boundBgl = boundComputeGroupBglIds[g];
-              if (expectedBgl !== 0 && boundBgl > 0 && boundBgl !== expectedBgl) {
-                const gBit = 1 << g;
+          if (activeComputeExpectedBgls) {
+            for (let g = 0; g < 8; g += 1) {
+              const gBit = 1 << g;
+              if ((failedComputeGroupsMask & gBit) !== 0) {
                 boundComputeGroupsMask &= ~gBit;
+                invalidComputeGroupsMask |= gBit;
+                continue;
+              }
+              const boundBgl = boundComputeGroupBglIds[g];
+              if (boundBgl < 0) continue;
+              const expectedBgl = g < activeComputeExpectedBgls.length ? activeComputeExpectedBgls[g] || 0 : 0;
+              if (expectedBgl > 0 && boundBgl > 0 && boundBgl !== expectedBgl) {
+                boundComputeGroupsMask &= ~gBit;
+                invalidComputeGroupsMask |= gBit;
+              } else {
+                boundComputeGroupsMask |= gBit;
                 invalidComputeGroupsMask &= ~gBit;
-                boundComputeGroupBglIds[g] = -1;
+              }
+            }
+          } else {
+            invalidComputeGroupsMask = failedComputeGroupsMask;
+            for (let g = 0; g < 8; g += 1) {
+              const gBit = 1 << g;
+              if ((failedComputeGroupsMask & gBit) === 0 && boundComputeGroupBglIds[g] >= 0) {
+                boundComputeGroupsMask |= gBit;
               }
             }
           }
@@ -2753,24 +2861,56 @@ class RenderStatePackets {
           bindGroupDesc && typeof bindGroupDesc.layoutId === 'number' ? bindGroupDesc.layoutId : 0;
         if (bgBit !== 0) {
           if (activePassMode === 'compute') {
-            boundComputeGroupsMask |= bgBit;
-            invalidComputeGroupsMask &= ~bgBit;
+            failedComputeGroupsMask &= ~bgBit;
             if (groupIndex >= 0 && groupIndex < 8) {
               boundComputeGroupBglIds[groupIndex] = bgLayoutId;
             }
+            const expectedBgl =
+              !activeComputeAutoLayout &&
+              activeComputeExpectedBgls &&
+              groupIndex >= 0 &&
+              groupIndex < activeComputeExpectedBgls.length
+                ? activeComputeExpectedBgls[groupIndex] || 0
+                : 0;
+            if (expectedBgl > 0 && bgLayoutId > 0 && bgLayoutId !== expectedBgl) {
+              boundComputeGroupsMask &= ~bgBit;
+              invalidComputeGroupsMask |= bgBit;
+            } else {
+              boundComputeGroupsMask |= bgBit;
+              invalidComputeGroupsMask &= ~bgBit;
+            }
           } else if (activePassMode === 'render') {
-            boundRenderGroupsMask |= bgBit;
-            invalidRenderGroupsMask &= ~bgBit;
+            failedRenderGroupsMask &= ~bgBit;
+            if (groupIndex >= 0 && groupIndex < 8) {
+              boundRenderGroupBglIds[groupIndex] = bgLayoutId;
+            }
+            const expectedBgl =
+              !activeRenderAutoLayout &&
+              activeRenderExpectedBgls &&
+              groupIndex >= 0 &&
+              groupIndex < activeRenderExpectedBgls.length
+                ? activeRenderExpectedBgls[groupIndex] || 0
+                : 0;
+            if (expectedBgl > 0 && bgLayoutId > 0 && bgLayoutId !== expectedBgl) {
+              boundRenderGroupsMask &= ~bgBit;
+              invalidRenderGroupsMask |= bgBit;
+            } else {
+              boundRenderGroupsMask |= bgBit;
+              invalidRenderGroupsMask &= ~bgBit;
+            }
           } else {
             // Note: SetBindGroup2Command.run() is a no-op when ctl.pass is null, whereas v1
             // setBindGroup caches state on the processor. Only mark v1 binds outside an active pass.
             if (isSetBgV1) {
               boundComputeGroupsMask |= bgBit;
               invalidComputeGroupsMask &= ~bgBit;
+              failedComputeGroupsMask &= ~bgBit;
               boundRenderGroupsMask |= bgBit;
               invalidRenderGroupsMask &= ~bgBit;
+              failedRenderGroupsMask &= ~bgBit;
               if (groupIndex >= 0 && groupIndex < 8) {
                 boundComputeGroupBglIds[groupIndex] = bgLayoutId;
+                boundRenderGroupBglIds[groupIndex] = bgLayoutId;
               }
             }
           }
@@ -2826,6 +2966,8 @@ class RenderStatePackets {
                 overLimitComputeGroup0 = true;
                 boundComputeGroupsMask &= ~1;
                 invalidComputeGroupsMask |= 1;
+                failedComputeGroupsMask |= 1;
+                boundComputeGroupBglIds[0] = -1;
                 continue;
               }
               if (res.status === 'empty') {
@@ -2865,6 +3007,8 @@ class RenderStatePackets {
                 overLimitRenderGroup0 = true;
                 boundRenderGroupsMask &= ~1;
                 invalidRenderGroupsMask |= 1;
+                failedRenderGroupsMask |= 1;
+                boundRenderGroupBglIds[0] = -1;
                 continue;
               }
               if (res.status === 'empty') {
@@ -2896,9 +3040,13 @@ class RenderStatePackets {
             if (activePassMode === 'compute') {
               boundComputeGroupsMask &= ~bgBit;
               invalidComputeGroupsMask |= bgBit;
+              failedComputeGroupsMask |= bgBit;
+              if (groupIndex >= 0 && groupIndex < 8) boundComputeGroupBglIds[groupIndex] = -1;
             } else if (activePassMode === 'render') {
               boundRenderGroupsMask &= ~bgBit;
               invalidRenderGroupsMask |= bgBit;
+              failedRenderGroupsMask |= bgBit;
+              if (groupIndex >= 0 && groupIndex < 8) boundRenderGroupBglIds[groupIndex] = -1;
             }
           }
           continue;
@@ -2920,18 +3068,34 @@ class RenderStatePackets {
         if (activePassMode === 'compute') {
           boundComputeGroupsMask = 0;
           invalidComputeGroupsMask = 0;
+          failedComputeGroupsMask = 0;
+          boundComputeGroupBglIds.fill(-1);
+          activeComputeExpectedBgls = null;
         }
         activePassMode = 'render';
         activeComputePipelineId = null;
         activeComputePipelineValid = false;
         activeComputeAutoLayout = null;
         activeComputeRequiredGroupsMask = 0;
+        activeComputeExpectedBgls = null;
         hadExplicitSetComputePipeline = false;
         group0BoundForCompute = false;
         hasLastComputeGroup0 = false;
         activeComputePending = false;
         if (activeRenderPending) {
           this.telemetry.pendingAsyncPipelineSkips += 1;
+          continue;
+        }
+        if (
+          cmd.type === 'drawIndexed' &&
+          !hasIndexBufferInPass &&
+          (this._everSawSetIndexBuffer || deviceHasStrictValidation)
+        ) {
+          this.telemetry.skippedUnboundPassOps += 1;
+          this._recordTelemetryWarningOnce(
+            `skip-draw:drawIndexed:no-index-buffer:${activeRenderPipelineId || 0}`,
+            `skipped drawIndexed on pipeline ${activeRenderPipelineId || 0}: no valid index buffer bound in pass`
+          );
           continue;
         }
         if (cmd.type === 'drawIndirect' || cmd.type === 'drawIndexedIndirect') {
@@ -2996,21 +3160,29 @@ class RenderStatePackets {
             overLimitRenderGroup0 = false;
             injectedRenderCmd = this._acquireNoopRenderGroup0Command(srcBgId);
           }
-        } else if (
-          !activeRenderAutoLayout &&
-          (activeRenderHasKnownLayout
-            ? (activeRenderRequiredGroupsMask & invalidRenderGroupsMask) !== 0
-            : invalidRenderGroupsMask !== 0)
-        ) {
-          const badMask = activeRenderHasKnownLayout
-            ? activeRenderRequiredGroupsMask & invalidRenderGroupsMask
-            : invalidRenderGroupsMask;
-          this.telemetry.skippedUnboundPassOps += 1;
-          this._recordTelemetryWarningOnce(
-            `skip-draw-unbound:${activeRenderPipelineId || 0}:${badMask}`,
-            `skipped render draw on pipeline ${activeRenderPipelineId || 0}: required bind group failed to create or is unbound`
-          );
-          continue;
+        } else if (!activeRenderAutoLayout) {
+          let badMask = 0;
+          if (activeRenderHasKnownLayout) {
+            const missingMask = activeRenderRequiredGroupsMask & ~boundRenderGroupsMask;
+            const invalidMask = activeRenderRequiredGroupsMask & invalidRenderGroupsMask;
+            // Pure unbound @group(0)-only when pipeMeta.expectsGroup0 is set is already guarded
+            // in WgpuPassDispatch._executePresentRenderDraw with W83 diagnostic telemetry
+            // (_unboundBindGroupCount / deduplicated gpu-validation-error). All BGL mismatches,
+            // failed bind groups, and unbound @group(1..3) slots are skipped here before Dawn.
+            const deferredGroup0Only =
+              activeRenderExpectsGroup0 && invalidMask === 0 && missingMask === 1;
+            badMask = deferredGroup0Only ? 0 : missingMask | invalidMask;
+          } else {
+            badMask = invalidRenderGroupsMask;
+          }
+          if (badMask !== 0) {
+            this.telemetry.skippedUnboundPassOps += 1;
+            this._recordTelemetryWarningOnce(
+              `skip-draw-unbound:${activeRenderPipelineId || 0}:${badMask}`,
+              `skipped render draw on pipeline ${activeRenderPipelineId || 0}: required bind group mask 0x${badMask.toString(16)} failed to create, is mismatched, or is unbound`
+            );
+            continue;
+          }
         }
         if (injectedRenderCmd !== null) {
           if (scratchOut !== null) {
@@ -3128,17 +3300,17 @@ class RenderStatePackets {
         } else if (
           !activeComputeAutoLayout &&
           (activeComputeHasKnownLayout
-            ? (activeComputeRequiredGroupsMask & ~boundComputeGroupsMask) !== 0
+            ? (activeComputeRequiredGroupsMask & (~boundComputeGroupsMask | invalidComputeGroupsMask)) !== 0
             : invalidComputeGroupsMask !== 0)
         ) {
           const missingMask = activeComputeHasKnownLayout
-            ? activeComputeRequiredGroupsMask & ~boundComputeGroupsMask
+            ? activeComputeRequiredGroupsMask & (~boundComputeGroupsMask | invalidComputeGroupsMask)
             : invalidComputeGroupsMask;
           this.telemetry.skippedUnboundPassOps += 1;
           this.telemetry.skippedComputeDispatchCount += 1;
           this._recordTelemetryWarningOnce(
             `skip-dispatch-unbound:${activeComputePipelineId || 0}:${missingMask}`,
-            `skipped compute dispatch on pipeline ${activeComputePipelineId || 0}: required bind group mask 0x${missingMask.toString(16)} is unbound`
+            `skipped compute dispatch on pipeline ${activeComputePipelineId || 0}: required bind group mask 0x${missingMask.toString(16)} is unbound or mismatched`
           );
           continue;
         }

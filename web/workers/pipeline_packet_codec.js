@@ -61,6 +61,7 @@
     KEY_SIZE,
     DEFAULT_ENTRY_POINTS,
     ALPHA_LESS_COLOR_FORMATS,
+    VERTEX_FORMAT_BYTE_SIZES,
     deviceHasFeature,
     isDepthTextureFormat,
     isDepthOrStencilTextureFormat,
@@ -88,6 +89,7 @@
   const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
   const EMPTY_ENTRY_POINTS = Object.freeze([]);
   const EMPTY_COLOR_FORMATS = Object.freeze([]);
+  const EMPTY_VERTEX_SLOT_META = Object.freeze([]);
   const VALID_WGSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const WGSL_GROUP0_RE = /@group\s*\(\s*(?:0|0[xX]0+)[ui]?\s*,?\s*\)/;
   const RE_STAGE_ENTRY_VERTEX =
@@ -2718,12 +2720,71 @@
     return entry.module;
   }
 
+  function faceHasNonKeepStencilOp(face) {
+    if (!face || typeof face !== 'object') return false;
+    if (face.failOp !== undefined && face.failOp !== 'keep') return true;
+    if (face.depthFailOp !== undefined && face.depthFailOp !== 'keep') return true;
+    if (face.passOp !== undefined && face.passOp !== 'keep') return true;
+    return false;
+  }
+
+  function hasNonKeepStencilOps(ds) {
+    if (!ds || typeof ds !== 'object') return false;
+    return faceHasNonKeepStencilOp(ds.stencilFront) || faceHasNonKeepStencilOp(ds.stencilBack);
+  }
+
+  function doesDepthStencilWriteStencil(ds) {
+    if (!ds || typeof ds !== 'object') return false;
+    if (!ds.format || !hasStencilAspect(ds.format)) return false;
+    if (ds.stencilWriteMask !== undefined && ds.stencilWriteMask === 0) return false;
+    return hasNonKeepStencilOps(ds);
+  }
+
+  function buildVertexSlotMeta(vertexBuffers) {
+    if (!Array.isArray(vertexBuffers) || vertexBuffers.length === 0) {
+      return EMPTY_VERTEX_SLOT_META;
+    }
+    let out = null;
+    for (let slot = 0; slot < vertexBuffers.length; slot += 1) {
+      const vb = vertexBuffers[slot];
+      if (!vb || typeof vb !== 'object') continue;
+      const arrayStride =
+        typeof vb.arrayStride === 'number' && Number.isFinite(vb.arrayStride) && vb.arrayStride >= 0
+          ? Math.floor(vb.arrayStride)
+          : 0;
+      const stepMode = vb.stepMode === 'instance' ? 'instance' : 'vertex';
+      let minVertexBytes = 0;
+      const attrs = Array.isArray(vb.attributes) ? vb.attributes : null;
+      if (attrs) {
+        for (let j = 0; j < attrs.length; j += 1) {
+          const attr = attrs[j];
+          if (!attr || typeof attr !== 'object') continue;
+          const off =
+            typeof attr.offset === 'number' && Number.isFinite(attr.offset) && attr.offset >= 0
+              ? Math.floor(attr.offset)
+              : 0;
+          const fmtBytes =
+            typeof attr.format === 'string' && VERTEX_FORMAT_BYTE_SIZES
+              ? VERTEX_FORMAT_BYTE_SIZES[attr.format] || 0
+              : 0;
+          const end = off + fmtBytes;
+          if (end > minVertexBytes) minVertexBytes = end;
+        }
+      }
+      if (!out) out = [];
+      out.push({ slot, arrayStride, stepMode, minVertexBytes });
+    }
+    return out || EMPTY_VERTEX_SLOT_META;
+  }
+
   function getOrCreatePassCompatibleRenderPipeline(
     handler,
     pipelineId,
     passColorFormats,
     passDepthFormat = null,
-    passSampleCount = 1
+    passSampleCount = 1,
+    passDepthReadOnly = false,
+    passStencilReadOnly = false
   ) {
     if (!handler) return null;
     const proc = handler.processor || handler;
@@ -2744,8 +2805,34 @@
       typeof passSampleCount === 'number' && Number.isFinite(passSampleCount) && passSampleCount >= 1
         ? Math.floor(passSampleCount)
         : 1;
+    const needDepthReadOnly = Boolean(passDepthReadOnly);
+    const needStencilReadOnly = Boolean(passStencilReadOnly);
 
-    // Zero-alloc O(1) fast path when attachment formats, depth format, and sampleCount already match.
+    const tpl =
+      meta && 'descriptorTemplate' in meta
+        ? meta.descriptorTemplate
+        : sidecar
+          ? sidecar.descriptorTemplate
+          : null;
+    const metaDepthWriteEnabled =
+      meta && typeof meta.depthWriteEnabled === 'boolean'
+        ? meta.depthWriteEnabled
+        : sidecar && typeof sidecar.depthWriteEnabled === 'boolean'
+          ? sidecar.depthWriteEnabled
+          : Boolean(tpl && tpl.depthStencil && tpl.depthStencil.depthWriteEnabled === true);
+    const metaWritesStencil =
+      meta && typeof meta.writesStencil === 'boolean'
+        ? meta.writesStencil
+        : sidecar && typeof sidecar.writesStencil === 'boolean'
+          ? sidecar.writesStencil
+          : doesDepthStencilWriteStencil(tpl && tpl.depthStencil);
+    const needsDepthReadOnlyPatch = Boolean(normDepth && needDepthReadOnly && metaDepthWriteEnabled);
+    const needsStencilReadOnlyPatch = Boolean(
+      normDepth && needStencilReadOnly && metaWritesStencil && hasStencilAspect(normDepth)
+    );
+
+    // Zero-alloc O(1) fast path when attachment formats, depth format, sampleCount, and
+    // depth/stencil read-only requirements already match.
     const metaColors =
       meta && Array.isArray(meta.colorFormats)
         ? meta.colorFormats
@@ -2765,6 +2852,8 @@
           ? sidecar.sampleCount
           : 1;
     if (
+      !needsDepthReadOnlyPatch &&
+      !needsStencilReadOnlyPatch &&
       metaDepth === normDepth &&
       metaSamples === normSamples &&
       Array.isArray(metaColors) &&
@@ -2784,12 +2873,6 @@
 
     // Mismatch: NEVER return the incompatible basePipeline.
     const device = handler.device || (proc && proc.device) || null;
-    const tpl =
-      meta && 'descriptorTemplate' in meta
-        ? meta.descriptorTemplate
-        : sidecar
-          ? sidecar.descriptorTemplate
-          : null;
     if (!tpl || !device) return null;
 
     let colorSig = '';
@@ -2797,7 +2880,10 @@
       if (i > 0) colorSig += ',';
       colorSig += passColorFormats[i] || '_';
     }
-    const variantKey = `${pipelineId}|${colorSig}|d:${normDepth || ''}|s:${normSamples}`;
+    const variantKey =
+      needsDepthReadOnlyPatch || needsStencilReadOnlyPatch
+        ? `${pipelineId}|${colorSig}|d:${normDepth || ''}|s:${normSamples}|dro:${needDepthReadOnly ? 1 : 0}|sro:${needStencilReadOnly ? 1 : 0}`
+        : `${pipelineId}|${colorSig}|d:${normDepth || ''}|s:${normSamples}`;
     const cache = getPassCompatibleVariantCache(handler, device, true);
     if (!cache) return null;
 
@@ -2885,6 +2971,29 @@
         null
       );
       if (!patchedDepthStencil) return null;
+      if (needsDepthReadOnlyPatch || needsStencilReadOnlyPatch) {
+        patchedDepthStencil = cloneDepthStencilDescriptor(patchedDepthStencil);
+        if (needsDepthReadOnlyPatch) {
+          patchedDepthStencil.depthWriteEnabled = false;
+        }
+        if (needsStencilReadOnlyPatch) {
+          patchedDepthStencil.stencilWriteMask = 0;
+          const sf = patchedDepthStencil.stencilFront;
+          const sb = patchedDepthStencil.stencilBack;
+          patchedDepthStencil.stencilFront = {
+            compare: (sf && sf.compare) || 'always',
+            failOp: 'keep',
+            depthFailOp: 'keep',
+            passOp: 'keep',
+          };
+          patchedDepthStencil.stencilBack = {
+            compare: (sb && sb.compare) || 'always',
+            failOp: 'keep',
+            depthFailOp: 'keep',
+            passOp: 'keep',
+          };
+        }
+      }
     }
 
     const patchedMultisample = tpl.multisample
@@ -3643,9 +3752,18 @@
           colorFormats[i] = fragTargets[i] && fragTargets[i].format ? fragTargets[i].format : null;
         }
       }
-      const depthFormat =
-        descriptor.depthStencil && descriptor.depthStencil.format
-          ? descriptor.depthStencil.format
+      const ds = descriptor.depthStencil || null;
+      const depthFormat = ds && ds.format ? ds.format : null;
+      const depthWriteEnabled = Boolean(ds && ds.depthWriteEnabled === true);
+      const writesStencil = doesDepthStencilWriteStencil(ds);
+      const vertexSlotMeta = buildVertexSlotMeta(
+        descriptor.vertex && Array.isArray(descriptor.vertex.buffers)
+          ? descriptor.vertex.buffers
+          : null
+      );
+      const stripIndexFormat =
+        descriptor.primitive && descriptor.primitive.stripIndexFormat
+          ? descriptor.primitive.stripIndexFormat
           : null;
       const sampleCount =
         descriptor.multisample &&
@@ -3668,6 +3786,10 @@
           colorFormats,
           depthFormat,
           sampleCount,
+          depthWriteEnabled,
+          writesStencil,
+          vertexSlotMeta,
+          stripIndexFormat,
           descriptorTemplate,
         });
       }
@@ -3688,12 +3810,37 @@
       };
       // Additive attachment/template metadata attached as non-enumerable properties so legacy
       // deepEqual _pipelineMeta snapshots keep their exact own-enumerable shape while callers
-      // reading meta.colorFormats / meta.depthFormat / meta.sampleCount / meta.descriptorTemplate
+      // reading meta.colorFormats / meta.depthFormat / meta.sampleCount / meta.depthWriteEnabled /
+      // meta.writesStencil / meta.vertexSlotMeta / meta.stripIndexFormat / meta.descriptorTemplate
       // work seamlessly (#2419, #663).
       Object.defineProperties(pipeMetaEntry, {
         colorFormats: { value: colorFormats, enumerable: false, configurable: true, writable: true },
         depthFormat: { value: depthFormat, enumerable: false, configurable: true, writable: true },
         sampleCount: { value: sampleCount, enumerable: false, configurable: true, writable: true },
+        depthWriteEnabled: {
+          value: depthWriteEnabled,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        },
+        writesStencil: {
+          value: writesStencil,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        },
+        vertexSlotMeta: {
+          value: vertexSlotMeta,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        },
+        stripIndexFormat: {
+          value: stripIndexFormat,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        },
         descriptorTemplate: {
           value: descriptorTemplate,
           enumerable: false,
@@ -4105,6 +4252,9 @@
     resolveShaderEntryPoint,
     ensureShaderModule,
     buildRenderPipelineDescriptor,
+    hasNonKeepStencilOps,
+    doesDepthStencilWriteStencil,
+    buildVertexSlotMeta,
     getOrCreatePassCompatibleRenderPipeline,
     invalidatePassCompatibleRenderPipelines,
     clearPassCompatibleRenderPipelines,
