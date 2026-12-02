@@ -161,6 +161,7 @@ test('io_scheduler: readTimeoutMs unblocks stalled lane, retries cleanly, and re
   const healthy = await pFollowup;
   assert.deepEqual(healthy, makeBytes(16, 3));
   assert.equal(scheduler.getStats().inFlight, 0);
+  scheduler.destroy();
 });
 
 test('io_scheduler: detached dst in coalesced scheduleReadInto rejects only broken waiter without hanging peers', async () => {
@@ -198,7 +199,7 @@ test('io_scheduler: detached dst in coalesced scheduleReadInto rejects only brok
 
   // Detach willDetach's backing ArrayBuffer while the shared read is in flight.
   structuredClone(willDetach.buffer, { transfer: [willDetach.buffer] });
-  assert.equal(willDetach.buffer.detached, true);
+  assert.equal(willDetach.buffer.byteLength, 0);
 
   const payload = makeBytes(32, 0x55);
   gate.resolve(payload);

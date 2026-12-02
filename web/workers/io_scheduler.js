@@ -49,8 +49,29 @@
     );
   }
 
+  function isDetachedArrayBuffer(buf) {
+    if (!buf || typeof buf !== 'object') {
+      return true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+      return false;
+    }
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached === true;
+    }
+    if (buf.byteLength !== 0) {
+      return false;
+    }
+    try {
+      new DataView(buf);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   function isDetachedDst(dst) {
-    return Boolean(!dst || !dst.buffer || dst.buffer.detached === true);
+    return Boolean(!dst || isDetachedArrayBuffer(dst.buffer));
   }
 
   function createTimeoutError(timeoutMs) {
@@ -257,12 +278,7 @@
   ]);
 
   function defaultSleep(ms) {
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, ms);
-      if (timer && typeof timer.unref === 'function') {
-        timer.unref();
-      }
-    });
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function defaultNow() {
@@ -766,6 +782,7 @@
       this._queues = PRIORITY_LEVELS.map(() => new TaskQueue());
       this._activeByKey = new Map();
       this._pathInfoCache = new Map();
+      this._slotFallbackTimers = new Set();
       this._lastDequeuedPromoted = false;
       this._inFlight = 0;
       this._nextSeq = 1;
@@ -1274,6 +1291,12 @@
     destroy(reason = 'Scheduler destroyed') {
       const cancelled = this.clear(reason);
       this._pathInfoCache.clear();
+      if (this._slotFallbackTimers.size > 0 && typeof clearTimeout === 'function') {
+        for (const timer of this._slotFallbackTimers) {
+          clearTimeout(timer);
+        }
+        this._slotFallbackTimers.clear();
+      }
       return cancelled;
     }
 
@@ -1993,9 +2016,6 @@
             promise.catch(() => {});
             finish(reject, createTimeoutError(timeoutMs));
           }, timeoutMs);
-          if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
-            timeoutTimer.unref();
-          }
         }
         promise.then(
           (val) => finish(resolve, val),
@@ -2017,8 +2037,11 @@
           return;
         }
         slotReleased = true;
-        if (slotFallbackTimer !== null && typeof clearTimeout === 'function') {
-          clearTimeout(slotFallbackTimer);
+        if (slotFallbackTimer !== null) {
+          this._slotFallbackTimers.delete(slotFallbackTimer);
+          if (typeof clearTimeout === 'function') {
+            clearTimeout(slotFallbackTimer);
+          }
           slotFallbackTimer = null;
         }
         if (this._inFlight > 0) {
@@ -2170,9 +2193,6 @@
                     timer = null;
                     resolve();
                   }, delayMs);
-                  if (timer && typeof timer.unref === 'function') {
-                    timer.unref();
-                  }
                   cancelSleepTimer = () => {
                     if (timer !== null && typeof clearTimeout === 'function') {
                       clearTimeout(timer);
@@ -2221,9 +2241,7 @@
         if (pendingReadPromise) {
           if (this.readTimeoutMs > 0 && typeof setTimeout === 'function') {
             slotFallbackTimer = setTimeout(releaseSlot, this.readTimeoutMs);
-            if (slotFallbackTimer && typeof slotFallbackTimer.unref === 'function') {
-              slotFallbackTimer.unref();
-            }
+            this._slotFallbackTimers.add(slotFallbackTimer);
           }
           pendingReadPromise.then(releaseSlot, releaseSlot);
         } else {

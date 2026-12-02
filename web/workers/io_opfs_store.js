@@ -188,10 +188,29 @@
     );
   }
 
+  function isDetachedArrayBuffer(buf) {
+    if (!buf || typeof buf !== 'object') {
+      return true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+      return false;
+    }
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached === true;
+    }
+    if (buf.byteLength !== 0) {
+      return false;
+    }
+    try {
+      new DataView(buf);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   function isDetachedUint8Array(bytes) {
-    return Boolean(
-      !(bytes instanceof Uint8Array) || !bytes.buffer || bytes.buffer.detached === true,
-    );
+    return Boolean(!(bytes instanceof Uint8Array) || isDetachedArrayBuffer(bytes.buffer));
   }
 
   function setBoundedMapEntry(map, key, value, maxSize) {
