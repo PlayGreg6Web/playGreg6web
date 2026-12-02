@@ -111,6 +111,8 @@
     isPlainObject,
     isNonNegativeInt,
     isValidCbvIndexStride,
+    decodeJsonPayloadInput,
+    clearParserCaches,
     sanitizeNonNegativeInt,
     rememberBoundedNegativeKey,
     normalizeDiagnosticStage,
@@ -134,8 +136,10 @@
   const {
     DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE,
     DEFAULT_VERTEX_LAYOUT_CACHE_SIZE,
+    DEFAULT_WEBGPU_LAYOUT_LIMITS,
     lruMapGet,
     lruMapSet,
+    createBoundedLayoutCache,
     deepFreezeBindGroupLayoutDescriptors,
     deepFreezeVertexBufferLayouts,
     buildBindGroupLayoutCacheKey,
@@ -143,6 +147,8 @@
     buildBindGroupLayoutDescriptors,
     buildVertexBufferLayouts,
     checkBindGroupLayoutDescriptorsLimits,
+    checkVertexBufferLayoutsLimits,
+    applyStageLimitGuardToDescriptors,
   } = layoutBuilder;
 
   // ---------------------------------------------------------------------------
@@ -1354,7 +1360,13 @@
       joined = { parameterIndex: param.index, cbvSource: 'root_constants', cbTableSlot: 0 };
     } else {
       // table CBV
-      const isSamplerTable = param.ranges.some((r) => r.type === 'sampler');
+      let isSamplerTable = false;
+      for (let ri = 0; ri < param.ranges.length; ri += 1) {
+        if (param.ranges[ri].type === 'sampler') {
+          isSamplerTable = true;
+          break;
+        }
+      }
       if (param.type !== 'table' || isSamplerTable) {
         emit(
           group,
@@ -2658,6 +2670,17 @@
       this._negativeQueryCache = new Set();
       this._layoutDescriptorCache = new Map();
       this._vertexLayoutCache = new Map();
+      this._inFlightFetches = new Map();
+      this._generation = 0;
+      this._destroyed = false;
+      this._limitScratch = {
+        ok: true,
+        stage: null,
+        category: null,
+        count: 0,
+        limit: 0,
+        reason: null,
+      };
       this._bindGroupLayouts = new Map();
       this._pipelineLayouts = new Map();
       this._pipelines = new Map();
@@ -2806,16 +2829,7 @@
      * @returns {object} Parsed manifest or stage-reflection sidecar
      */
     loadManifest(jsonOrObject) {
-      let input = jsonOrObject;
-      if (typeof jsonOrObject === 'string') {
-        try {
-          input = JSON.parse(jsonOrObject);
-        } catch (err) {
-          throw new ManifestValidationError(
-            `malformed JSON: ${err instanceof Error ? err.message : String(err)}`
-          );
-        }
-      }
+      let input = decodeJsonPayloadInput(jsonOrObject);
       if (
         isPlainObject(input) &&
         input.schema === STAGE_REFLECTION_SCHEMA &&
@@ -2828,6 +2842,7 @@
 
       const parsed = parseReflectionManifest(input);
       input = null;
+      this._destroyed = false;
       this._registerConvention = parsed.registerConvention;
 
       this._invalidateLayoutCaches();
@@ -2861,6 +2876,7 @@
       const parsed = parseStageReflectionSidecar(jsonOrObject, {
         maxNegativeLookupCacheSize: this._maxNegativeLookupCacheSize,
       });
+      this._destroyed = false;
       this._invalidateLayoutCaches();
       if (this._shadersByHash.size === 0) {
         // Fresh empty-registry fast path (99% boot path): all stage hashes within `parsed`
@@ -2918,6 +2934,153 @@
       this._shadersByName.set(name, shader);
     }
 
+    _fetchAndRegister(kind, url, fetchImpl, fetchInit) {
+      const label = kind === 'sidecar' ? 'stage reflection sidecar' : 'reflection manifest';
+      const methodName = kind === 'sidecar' ? 'loadStageReflectionUrl' : 'loadManifestUrl';
+      if (typeof url !== 'string' || url.length === 0) {
+        return Promise.reject(new TypeError('url must be a non-empty string'));
+      }
+      const fetcher = fetchImpl || this._fetch || globalThis.fetch;
+      if (typeof fetcher !== 'function') {
+        return Promise.reject(
+          new ReflectionError(`No fetch implementation available for ${methodName}`, 'NO_FETCH')
+        );
+      }
+
+      const canCoalesce =
+        (fetchImpl === undefined || fetchImpl === null || fetchImpl === this._fetch) &&
+        (fetchInit === undefined || fetchInit === null);
+      const inFlightKey = canCoalesce ? `${kind}|${url}` : null;
+      if (inFlightKey !== null) {
+        const existing = this._inFlightFetches.get(inFlightKey);
+        if (existing !== undefined) {
+          return existing;
+        }
+      }
+
+      const startGen = this._generation;
+      const retries =
+        fetchInit && typeof fetchInit.retries === 'number' && Number.isFinite(fetchInit.retries) && fetchInit.retries > 0
+          ? Math.min(8, Math.floor(fetchInit.retries))
+          : 0;
+      const retryDelayMs =
+        fetchInit &&
+        typeof fetchInit.retryDelayMs === 'number' &&
+        Number.isFinite(fetchInit.retryDelayMs) &&
+        fetchInit.retryDelayMs > 0
+          ? Math.floor(fetchInit.retryDelayMs)
+          : 0;
+
+      const runFetch = async () => {
+        let lastErr = null;
+        for (let attempt = 0; attempt <= retries; attempt += 1) {
+          if (this._destroyed || this._generation !== startGen) {
+            throw new ReflectionError(
+              `Aborted ${label} fetch from "${url}" after registry clear/destroy`,
+              'FETCH_ABORTED',
+              { url }
+            );
+          }
+          let response;
+          try {
+            response = await fetcher(url, fetchInit);
+          } catch (err) {
+            lastErr = err;
+            const isAbort = err && err.name === 'AbortError';
+            if (isAbort || attempt >= retries || this._destroyed || this._generation !== startGen) {
+              throw err;
+            }
+            if (retryDelayMs > 0 && typeof setTimeout === 'function') {
+              await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+            }
+            continue;
+          }
+
+          if (!response || !response.ok) {
+            const status = response ? response.status : 'unknown';
+            const statusText = response && response.statusText ? ` ${response.statusText}` : '';
+            const httpErr = new ReflectionError(
+              `Failed to fetch ${label} from "${url}": HTTP ${status}${statusText}`,
+              'FETCH_FAILED',
+              { url, status }
+            );
+            const retryableHttp = typeof status === 'number' && status >= 500 && status <= 599;
+            if (!retryableHttp || attempt >= retries || this._destroyed || this._generation !== startGen) {
+              throw httpErr;
+            }
+            lastErr = httpErr;
+            if (retryDelayMs > 0 && typeof setTimeout === 'function') {
+              await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+            }
+            continue;
+          }
+
+          let payload;
+          try {
+            if (typeof response.text === 'function') {
+              payload = await response.text();
+            } else if (typeof response.arrayBuffer === 'function') {
+              payload = await response.arrayBuffer();
+            } else if (typeof response.json === 'function') {
+              payload = await response.json();
+            } else {
+              throw new ReflectionError(
+                `Response for ${label} from "${url}" has no text(), arrayBuffer(), or json() reader`,
+                'FETCH_FAILED',
+                { url }
+              );
+            }
+          } catch (err) {
+            if (err instanceof ReflectionError) {
+              throw err;
+            }
+            const readErr = new ReflectionError(
+              `Failed to read ${label} body from "${url}": ${err instanceof Error ? err.message : String(err)}`,
+              'FETCH_FAILED',
+              { url }
+            );
+            if (attempt >= retries || this._destroyed || this._generation !== startGen) {
+              throw readErr;
+            }
+            lastErr = readErr;
+            if (retryDelayMs > 0 && typeof setTimeout === 'function') {
+              await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+            }
+            continue;
+          }
+
+          if (this._destroyed || this._generation !== startGen) {
+            throw new ReflectionError(
+              `Aborted ${label} registration from "${url}" after registry clear/destroy`,
+              'FETCH_ABORTED',
+              { url }
+            );
+          }
+
+          return kind === 'sidecar' ? this.loadStageReflection(payload) : this.loadManifest(payload);
+        }
+        throw lastErr || new ReflectionError(`Failed to fetch ${label} from "${url}"`, 'FETCH_FAILED', { url });
+      };
+
+      const promise = runFetch();
+      if (inFlightKey !== null) {
+        this._inFlightFetches.set(inFlightKey, promise);
+        promise.then(
+          () => {
+            if (this._inFlightFetches.get(inFlightKey) === promise) {
+              this._inFlightFetches.delete(inFlightKey);
+            }
+          },
+          () => {
+            if (this._inFlightFetches.get(inFlightKey) === promise) {
+              this._inFlightFetches.delete(inFlightKey);
+            }
+          }
+        );
+      }
+      return promise;
+    }
+
     /**
      * Fetch an S6 `layout-manifest.json` or `*.reflect.json` sidecar from a URL and register it.
      *
@@ -2926,29 +3089,8 @@
      * @param {RequestInit} [fetchInit]
      * @returns {Promise<object>} Parsed manifest or sidecar
      */
-    async loadManifestUrl(url, fetchImpl, fetchInit) {
-      if (typeof url !== 'string' || url.length === 0) {
-        throw new TypeError('url must be a non-empty string');
-      }
-      const fetcher = fetchImpl || this._fetch || globalThis.fetch;
-      if (typeof fetcher !== 'function') {
-        throw new ReflectionError('No fetch implementation available for loadManifestUrl', 'NO_FETCH');
-      }
-
-      const response = await fetcher(url, fetchInit);
-      if (!response || !response.ok) {
-        const status = response ? response.status : 'unknown';
-        const statusText = response && response.statusText ? ` ${response.statusText}` : '';
-        throw new ReflectionError(
-          `Failed to fetch reflection manifest from "${url}": HTTP ${status}${statusText}`,
-          'FETCH_FAILED',
-          { url, status }
-        );
-      }
-
-      const payload =
-        typeof response.text === 'function' ? await response.text() : await response.json();
-      return this.loadManifest(payload);
+    loadManifestUrl(url, fetchImpl, fetchInit) {
+      return this._fetchAndRegister('manifest', url, fetchImpl, fetchInit);
     }
 
     /**
@@ -2959,32 +3101,8 @@
      * @param {RequestInit} [fetchInit]
      * @returns {Promise<object>} Parsed stage reflection sidecar
      */
-    async loadStageReflectionUrl(url, fetchImpl, fetchInit) {
-      if (typeof url !== 'string' || url.length === 0) {
-        throw new TypeError('url must be a non-empty string');
-      }
-      const fetcher = fetchImpl || this._fetch || globalThis.fetch;
-      if (typeof fetcher !== 'function') {
-        throw new ReflectionError(
-          'No fetch implementation available for loadStageReflectionUrl',
-          'NO_FETCH'
-        );
-      }
-
-      const response = await fetcher(url, fetchInit);
-      if (!response || !response.ok) {
-        const status = response ? response.status : 'unknown';
-        const statusText = response && response.statusText ? ` ${response.statusText}` : '';
-        throw new ReflectionError(
-          `Failed to fetch stage reflection sidecar from "${url}": HTTP ${status}${statusText}`,
-          'FETCH_FAILED',
-          { url, status }
-        );
-      }
-
-      const payload =
-        typeof response.text === 'function' ? await response.text() : await response.json();
-      return this.loadStageReflection(payload);
+    loadStageReflectionUrl(url, fetchImpl, fetchInit) {
+      return this._fetchAndRegister('sidecar', url, fetchImpl, fetchInit);
     }
 
     /**
@@ -3092,6 +3210,28 @@
         const trimmed = hashesOrKey.trim();
         const direct = trimmed !== hashesOrKey ? this._pipelines.get(trimmed) : undefined;
         if (direct) return direct;
+        const plusIdx = trimmed.indexOf('+');
+        if (plusIdx < 0) {
+          if (trimmed.length === 0) return undefined;
+          const sh = this.getShaderReflection(trimmed);
+          return sh ? this._pipelines.get(sh.hashHex) : undefined;
+        }
+        // Zero-array-alloc fast path for standard 2-stage "hashA+hashB" pipeline keys.
+        if (trimmed.indexOf('+', plusIdx + 1) < 0) {
+          const left = trimmed.slice(0, plusIdx).trim();
+          const right = trimmed.slice(plusIdx + 1).trim();
+          if (left.length > 0 && right.length > 0) {
+            const s0 = this.getShaderReflection(left);
+            if (!s0) return undefined;
+            const s1 = this.getShaderReflection(right);
+            if (!s1) return undefined;
+            const cmp =
+              STAGE_ORDER[s0.stage] - STAGE_ORDER[s1.stage] ||
+              (s0.hash < s1.hash ? -1 : s0.hash > s1.hash ? 1 : 0);
+            const key = cmp <= 0 ? `${s0.hashHex}+${s1.hashHex}` : `${s1.hashHex}+${s0.hashHex}`;
+            return this._pipelines.get(key);
+          }
+        }
         const rawParts = trimmed.split('+');
         const parts = [];
         for (let i = 0; i < rawParts.length; i += 1) {
@@ -3146,6 +3286,22 @@
      * Resolve a list of shader hashes, names, or reflection objects into normalized
      * `ShaderReflection` objects.
      */
+    _resolveSingleReflection(item, index) {
+      if (isPlainObject(item)) {
+        return item;
+      }
+      if (typeof item === 'bigint' || typeof item === 'string' || typeof item === 'number') {
+        const refl = this.getShaderReflection(item);
+        if (!refl) {
+          throw new ShaderNotFoundError(item);
+        }
+        return refl;
+      }
+      throw new TypeError(
+        `Shader specifier at index ${index} must be a shader hash, name, or reflection object`
+      );
+    }
+
     _resolveReflections(shaderHashesOrReflections) {
       const items = Array.isArray(shaderHashesOrReflections)
         ? shaderHashesOrReflections
@@ -3157,20 +3313,7 @@
 
       const resolved = new Array(items.length);
       for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
-        if (isPlainObject(item)) {
-          resolved[i] = item;
-        } else if (typeof item === 'bigint' || typeof item === 'string' || typeof item === 'number') {
-          const refl = this.getShaderReflection(item);
-          if (!refl) {
-            throw new ShaderNotFoundError(item);
-          }
-          resolved[i] = refl;
-        } else {
-          throw new TypeError(
-            `Shader specifier at index ${i} must be a shader hash, name, or reflection object`
-          );
-        }
+        resolved[i] = this._resolveSingleReflection(items[i], i);
       }
       return resolved;
     }
@@ -3181,14 +3324,15 @@
      * OR-ing `visibility` bitmasks across stages and rejecting incompatible collisions.
      *
      * Caches immutable descriptors in a bounded LRU cache keyed by registered stage hashes
-     * and options (automatically invalidated on registry mutation or `clear()`).
+     * and options (automatically invalidated on registry mutation, `onDeviceLost()`, or `clear()`).
+     * Device-specific stage/binding limit guards (`options.device` / `options.limits`) are applied
+     * cleanly on both cache hits and misses without ever poisoning cached descriptors.
      *
      * @param {Array<bigint | string | number | object> | bigint | string | number | object} shaderHashesOrReflections
-     * @param {{ maxBindGroups?: number, requireLayoutComplete?: boolean }} [options]
-     * @returns {Array<{ entries: Array<object> }>}
+     * @param {{ maxBindGroups?: number, requireLayoutComplete?: boolean, device?: object, limits?: object, enforceStageLimits?: boolean, throwOnStageLimitExceeded?: boolean, stageLimitTracker?: object, onStageLimitExceeded?: Function }} [options]
+     * @returns {Array<{ entries: Array<object> }> | null}
      */
     buildBindGroupLayoutDescriptors(shaderHashesOrReflections, options = {}) {
-      const resolved = this._resolveReflections(shaderHashesOrReflections);
       const maxBindGroups =
         options && options.maxBindGroups !== undefined ? options.maxBindGroups : this._maxBindGroups;
       if (!Number.isInteger(maxBindGroups) || maxBindGroups < 1 || maxBindGroups > MAX_REFLECTED_GROUPS) {
@@ -3197,38 +3341,122 @@
         );
       }
       const requireLayoutComplete = Boolean(options && options.requireLayoutComplete);
+      const hasLimitGuard = Boolean(
+        options &&
+          typeof options === 'object' &&
+          (options.device || options.limits || options.enforceStageLimits === true)
+      );
 
-      const cacheKey =
-        this._maxLayoutDescriptorCacheSize > 0
-          ? buildBindGroupLayoutCacheKey(
-              resolved,
-              this._shadersByHash,
-              maxBindGroups,
-              requireLayoutComplete
-            )
-          : null;
+      // Zero-array-alloc fast path for 1-stage and 2-stage calls (99.9% of draw/compute PSO lookups).
+      let resolved = null;
+      let singleResolved = null;
+      let cacheKey = null;
+      const isArr = Array.isArray(shaderHashesOrReflections);
+      const isSingleInput =
+        !isArr &&
+        (typeof shaderHashesOrReflections === 'bigint' ||
+          typeof shaderHashesOrReflections === 'string' ||
+          typeof shaderHashesOrReflections === 'number' ||
+          isPlainObject(shaderHashesOrReflections));
+
+      if (isSingleInput || (isArr && shaderHashesOrReflections.length === 1)) {
+        const r0 = this._resolveSingleReflection(
+          isArr ? shaderHashesOrReflections[0] : shaderHashesOrReflections,
+          0
+        );
+        singleResolved = r0;
+        if (
+          this._maxLayoutDescriptorCacheSize > 0 &&
+          typeof r0.hash === 'bigint' &&
+          typeof r0.hashHex === 'string' &&
+          this._shadersByHash.get(r0.hash) === r0
+        ) {
+          cacheKey = `${maxBindGroups}|${requireLayoutComplete ? 1 : 0}|${r0.hashHex}`;
+        }
+      } else if (isArr && shaderHashesOrReflections.length === 2) {
+        const r0 = this._resolveSingleReflection(shaderHashesOrReflections[0], 0);
+        const r1 = this._resolveSingleReflection(shaderHashesOrReflections[1], 1);
+        if (
+          this._maxLayoutDescriptorCacheSize > 0 &&
+          typeof r0.hash === 'bigint' &&
+          typeof r0.hashHex === 'string' &&
+          this._shadersByHash.get(r0.hash) === r0 &&
+          typeof r1.hash === 'bigint' &&
+          typeof r1.hashHex === 'string' &&
+          this._shadersByHash.get(r1.hash) === r1
+        ) {
+          const h0 = r0.hashHex;
+          const h1 = r1.hashHex;
+          cacheKey =
+            h0 <= h1
+              ? `${maxBindGroups}|${requireLayoutComplete ? 1 : 0}|${h0}+${h1}`
+              : `${maxBindGroups}|${requireLayoutComplete ? 1 : 0}|${h1}+${h0}`;
+        }
+        if (cacheKey !== null) {
+          const cached2 = lruMapGet(this._layoutDescriptorCache, cacheKey);
+          if (cached2 !== undefined) {
+            this._stats.layoutDescriptorCacheHits += 1;
+            const guarded2 = hasLimitGuard
+              ? applyStageLimitGuardToDescriptors(cached2, options)
+              : cached2;
+            if (!guarded2) {
+              this._stats.overLimitLayoutsSkipped += 1;
+              return null;
+            }
+            this._stats.layoutsBuilt += guarded2.length;
+            return guarded2;
+          }
+        }
+        resolved = [r0, r1];
+      } else {
+        resolved = this._resolveReflections(shaderHashesOrReflections);
+        cacheKey =
+          this._maxLayoutDescriptorCacheSize > 0
+            ? buildBindGroupLayoutCacheKey(
+                resolved,
+                this._shadersByHash,
+                maxBindGroups,
+                requireLayoutComplete
+              )
+            : null;
+      }
 
       if (cacheKey !== null) {
         const cached = lruMapGet(this._layoutDescriptorCache, cacheKey);
         if (cached !== undefined) {
           this._stats.layoutDescriptorCacheHits += 1;
-          this._stats.layoutsBuilt += cached.length;
-          return cached;
+          const guarded = hasLimitGuard
+            ? applyStageLimitGuardToDescriptors(cached, options)
+            : cached;
+          if (!guarded) {
+            this._stats.overLimitLayoutsSkipped += 1;
+            return null;
+          }
+          this._stats.layoutsBuilt += guarded.length;
+          return guarded;
         }
       }
 
       try {
         const freeze = cacheKey !== null;
-        const out = buildBindGroupLayoutDescriptors(resolved, {
-          maxBindGroups,
-          requireLayoutComplete,
-          freeze,
-        });
+        const out = buildBindGroupLayoutDescriptors(
+          resolved !== null ? resolved : singleResolved,
+          {
+            maxBindGroups,
+            requireLayoutComplete,
+            freeze,
+          }
+        );
         if (freeze) {
           lruMapSet(this._layoutDescriptorCache, cacheKey, out, this._maxLayoutDescriptorCacheSize);
         }
-        this._stats.layoutsBuilt += out.length;
-        return out;
+        const guarded = hasLimitGuard ? applyStageLimitGuardToDescriptors(out, options) : out;
+        if (!guarded) {
+          this._stats.overLimitLayoutsSkipped += 1;
+          return null;
+        }
+        this._stats.layoutsBuilt += guarded.length;
+        return guarded;
       } catch (err) {
         if (err instanceof BindingConflictError) {
           this._stats.bindingConflicts += 1;
@@ -3246,14 +3474,21 @@
      * @param {object | null | undefined} pipelineCache
      * @param {Array<bigint | string | number | object> | bigint | string | number | object} shaderHashesOrReflections
      * @param {{ label?: string, maxBindGroups?: number, requireLayoutComplete?: boolean }} [options]
-     * @returns {GPUPipelineLayout}
+     * @returns {GPUPipelineLayout | null}
      */
     buildPipelineLayout(device, pipelineCache, shaderHashesOrReflections, options = {}) {
       if (!device || typeof device.createPipelineLayout !== 'function') {
         throw new TypeError('device must provide a createPipelineLayout(descriptor) method');
       }
 
-      const descriptors = this.buildBindGroupLayoutDescriptors(shaderHashesOrReflections, options);
+      const descOptions =
+        options && typeof options === 'object'
+          ? {
+              maxBindGroups: options.maxBindGroups,
+              requireLayoutComplete: options.requireLayoutComplete,
+            }
+          : undefined;
+      const descriptors = this.buildBindGroupLayoutDescriptors(shaderHashesOrReflections, descOptions);
       if (!descriptors) {
         this._stats.overLimitLayoutsSkipped += 1;
         return null;
@@ -3262,8 +3497,31 @@
         !(options && options.bypassStageLimitGuard === true) &&
         typeof checkBindGroupLayoutDescriptorsLimits === 'function'
       ) {
-        const limitCheck = checkBindGroupLayoutDescriptorsLimits(descriptors, device);
+        const limitTarget =
+          options && options.limits ? options.limits : device;
+        const limitCheck = checkBindGroupLayoutDescriptorsLimits(
+          descriptors,
+          limitTarget,
+          options,
+          this._limitScratch
+        );
         if (limitCheck && !limitCheck.ok) {
+          if (
+            options &&
+            (options.stageLimitTracker ||
+              typeof options.onStageLimitExceeded === 'function' ||
+              options.throwOnStageLimitExceeded === true)
+          ) {
+            applyStageLimitGuardToDescriptors(descriptors, {
+              device,
+              limits: options.limits,
+              enforceStageLimits: true,
+              allowVertexWritableStorage: options.allowVertexWritableStorage,
+              stageLimitTracker: options.stageLimitTracker,
+              onStageLimitExceeded: options.onStageLimitExceeded,
+              throwOnStageLimitExceeded: options.throwOnStageLimitExceeded,
+            });
+          }
           this._stats.overLimitLayoutsSkipped += 1;
           return null;
         }
@@ -3306,6 +3564,9 @@
           : { bindGroupLayouts };
 
       const pipelineLayout = device.createPipelineLayout(layoutDesc);
+      if (!pipelineLayout) {
+        return null;
+      }
       this._stats.pipelineLayoutsBuilt += 1;
       return pipelineLayout;
     }
@@ -3424,6 +3685,8 @@
      * @param {{ resetStats?: boolean }} [options]
      */
     clear(options = {}) {
+      this._generation += 1;
+      this._inFlightFetches.clear();
       this._shadersByHash.clear();
       this._byHashSafeInt.clear();
       this._shadersByHex.clear();
@@ -3457,19 +3720,39 @@
     }
 
     /**
+     * Handle WebGPU `device.lost`: invalidate all derived layout descriptor caches and
+     * negative-lookup caches cleanly so a recreated device with different limits never
+     * inherits stale cached layouts. Keeps parsed CPU reflection metadata intact unless
+     * `options.clearReflections === true`.
+     *
+     * @param {{ clearReflections?: boolean, resetStats?: boolean }} [options]
+     */
+    onDeviceLost(options = {}) {
+      this._invalidateLayoutCaches();
+      this._negativeHashCache.clear();
+      this._negativeQueryCache.clear();
+      if (options && options.clearReflections === true) {
+        this.clear({ resetStats: Boolean(options.resetStats) });
+      }
+    }
+
+    /**
      * Reset all loaded reflections, bounded caches, and telemetry counters cleanly.
      *
      * @param {{ resetStats?: boolean }} [options]
      */
     reset(options = {}) {
       const resetStats = !options || options.resetStats !== false;
+      this._destroyed = false;
       this.clear({ resetStats });
     }
 
     /**
-     * Tear down all loaded reflections, bounded caches, telemetry counters, and fetch handle.
+     * Tear down all loaded reflections, bounded caches, in-flight fetches, telemetry counters,
+     * and fetch handle.
      */
     destroy() {
+      this._destroyed = true;
       this.clear({ resetStats: true });
       this._fetch = null;
     }
@@ -3568,6 +3851,7 @@
     DEFAULT_NEGATIVE_LOOKUP_CACHE_SIZE,
     DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE,
     DEFAULT_VERTEX_LAYOUT_CACHE_SIZE,
+    DEFAULT_WEBGPU_LAYOUT_LIMITS,
     DIAGNOSTIC_CODES,
     SHADER_STAGE_BITS,
     VERTEX_FORMAT_BYTE_SIZES,
@@ -3581,6 +3865,9 @@
     formatShaderHash,
     computeBindGroupLayoutHash,
     computePipelineLayoutHash,
+    decodeJsonPayloadInput,
+    clearParserCaches,
+    createBoundedLayoutCache,
     parseBindingSource,
     parseMeshOutputLayout,
     parseRoPackLayout,
@@ -3593,6 +3880,8 @@
     evaluateCbvDword,
     evaluateCbvHeapByteOffset,
     buildBindGroupLayoutDescriptors,
+    checkBindGroupLayoutDescriptorsLimits,
+    checkVertexBufferLayoutsLimits,
     buildVertexBufferLayouts,
     diagnoseStageBindings,
     synthesizeMissingStaticSamplers,

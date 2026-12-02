@@ -275,6 +275,10 @@
   const U32_MAX = 0xffffffff;
 
   const textEncoder = new TextEncoder();
+  const textDecoderFatal =
+    typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: true }) : null;
+  const MAX_PARSE_POOL_SIZE = 65536;
+  const _fnvScratch = { hi: 0, lo: 0 };
 
   // Precomputed 128-entry ASCII hex lookup table (-1 for non-hex) for branchless hex parsing.
   const HEX_CHAR_VALUES = new Int32Array(128);
@@ -490,7 +494,111 @@
   // ---------------------------------------------------------------------------
 
   function isPlainObject(val) {
-    return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+    if (!val || typeof val !== 'object' || Array.isArray(val) || ArrayBuffer.isView(val)) {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(val);
+    if (proto === null || proto === Object.prototype) {
+      return true;
+    }
+    return Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(val) === '[object Object]';
+  }
+
+  function isBinaryPayloadInput(val) {
+    if (!val || typeof val !== 'object') {
+      return false;
+    }
+    if (ArrayBuffer.isView(val) || val instanceof ArrayBuffer) {
+      return true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer) {
+      return true;
+    }
+    const tag = Object.prototype.toString.call(val);
+    return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
+  }
+
+  /**
+   * Decode a reflection JSON string or UTF-8 binary payload (`Uint8Array` / `ArrayBuffer` /
+   * `ArrayBufferView`) cleanly, rejecting empty, truncated, or corrupt UTF-8/binary buffers
+   * with `ManifestValidationError` before schema parsing begins.
+   *
+   * @param {unknown} input
+   * @returns {unknown}
+   */
+  function decodeJsonPayloadInput(input) {
+    let jsonText = null;
+    if (typeof input === 'string') {
+      jsonText = input;
+    } else if (isBinaryPayloadInput(input)) {
+      let bytes;
+      if (ArrayBuffer.isView(input)) {
+        if (input.byteLength === 0) {
+          throw new ManifestValidationError('truncated or empty binary payload');
+        }
+        const backing = input.buffer;
+        const isShared =
+          (typeof SharedArrayBuffer !== 'undefined' && backing instanceof SharedArrayBuffer) ||
+          Object.prototype.toString.call(backing) === '[object SharedArrayBuffer]';
+        if (isShared) {
+          bytes = new Uint8Array(input.byteLength);
+          bytes.set(new Uint8Array(backing, input.byteOffset, input.byteLength));
+        } else if (input instanceof Uint8Array) {
+          bytes = input;
+        } else {
+          bytes = new Uint8Array(backing, input.byteOffset, input.byteLength);
+        }
+      } else {
+        if (input.byteLength === 0) {
+          throw new ManifestValidationError('truncated or empty binary payload');
+        }
+        const isShared =
+          (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) ||
+          Object.prototype.toString.call(input) === '[object SharedArrayBuffer]';
+        if (isShared) {
+          bytes = new Uint8Array(input.byteLength);
+          bytes.set(new Uint8Array(input));
+        } else {
+          bytes = new Uint8Array(input);
+        }
+      }
+      if (textDecoderFatal) {
+        try {
+          jsonText = textDecoderFatal.decode(bytes);
+        } catch (err) {
+          throw new ManifestValidationError(
+            `truncated or invalid binary/UTF-8 payload: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      } else {
+        // Fallback ASCII/UTF-8 check for bare VMs without TextDecoder
+        let ascii = '';
+        for (let i = 0; i < bytes.length; i += 1) {
+          const b = bytes[i];
+          if (b >= 0x80 || b === 0x00) {
+            throw new ManifestValidationError('truncated or invalid binary/UTF-8 payload');
+          }
+          ascii += String.fromCharCode(b);
+        }
+        jsonText = ascii;
+      }
+    } else {
+      return input;
+    }
+
+    if (jsonText.length > 0 && jsonText.charCodeAt(0) === 0xfeff) {
+      jsonText = jsonText.slice(1);
+    }
+    if (jsonText.length === 0 || jsonText.trim().length === 0) {
+      throw new ManifestValidationError('malformed JSON: truncated or empty payload');
+    }
+    try {
+      return JSON.parse(jsonText);
+    } catch (err) {
+      throw new ManifestValidationError(
+        `malformed JSON: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   }
 
   function isNonNegativeInt(val) {
@@ -594,7 +702,7 @@
    * @param {number} maxSize
    */
   function rememberBoundedNegativeKey(cache, key, maxSize) {
-    if (maxSize <= 0) {
+    if (!Number.isFinite(maxSize) || maxSize <= 0) {
       return;
     }
     if (cache.size >= maxSize) {
@@ -874,7 +982,9 @@
       Object.freeze(source.windowBase);
     }
     Object.freeze(source);
-    pool.set(key, source);
+    if (pool.size < MAX_PARSE_POOL_SIZE) {
+      pool.set(key, source);
+    }
     return source;
   }
 
@@ -890,7 +1000,9 @@
       hi = (hi * FNV1A_64_PRIME_LO + lo * 0x100 + carry) >>> 0;
       lo = pLo >>> 0;
     }
-    return { hi, lo };
+    _fnvScratch.hi = hi;
+    _fnvScratch.lo = lo;
+    return _fnvScratch;
   }
 
   /**
@@ -912,7 +1024,9 @@
       hi = (hi * FNV1A_64_PRIME_LO + lo * 0x100 + carry) >>> 0;
       lo = pLo >>> 0;
     }
-    return { hi, lo };
+    _fnvScratch.hi = hi;
+    _fnvScratch.lo = lo;
+    return _fnvScratch;
   }
 
   function formatHashPartsHex(hi, lo) {
@@ -1680,7 +1794,7 @@
           : rawBuffer.min_binding_size;
       let minBindingSize = 0;
       if (rawMinSize !== undefined) {
-        if (typeof rawMinSize !== 'number' || !Number.isInteger(rawMinSize) || rawMinSize < 0) {
+        if (typeof rawMinSize !== 'number' || !Number.isSafeInteger(rawMinSize) || rawMinSize < 0) {
           throw new ManifestValidationError(
             `minBindingSize must be a non-negative integer, got ${JSON.stringify(rawMinSize)}`,
             resolveErrPath(path, '.buffer.minBindingSize')
@@ -3295,10 +3409,10 @@
         stage = validateStageName(raw.stage, `${path}.stage`);
       }
     }
-    if (typeof raw.count !== 'number' || !Number.isInteger(raw.count) || raw.count < 0) {
+    if (typeof raw.count !== 'number' || !Number.isSafeInteger(raw.count) || raw.count < 0) {
       throw new ManifestValidationError('count must be a non-negative integer', resolveErrPath(path, '.count'));
     }
-    if (typeof raw.max !== 'number' || !Number.isInteger(raw.max) || raw.max < 0) {
+    if (typeof raw.max !== 'number' || !Number.isSafeInteger(raw.max) || raw.max < 0) {
       throw new ManifestValidationError('max must be a non-negative integer', resolveErrPath(path, '.max'));
     }
     return {
@@ -3365,18 +3479,7 @@
    * @returns {object} Normalized, indexed manifest object
    */
   function parseReflectionManifest(jsonOrObject) {
-    let raw;
-    if (typeof jsonOrObject === 'string') {
-      try {
-        raw = JSON.parse(jsonOrObject);
-      } catch (err) {
-        throw new ManifestValidationError(
-          `malformed JSON: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    } else {
-      raw = jsonOrObject;
-    }
+    const raw = decodeJsonPayloadInput(jsonOrObject);
 
     if (!isPlainObject(raw)) {
       throw new ManifestValidationError('manifest root must be a JSON object');
@@ -3520,6 +3623,9 @@
     let totalVertexIndexStages = 0;
 
     const rawShadersMap = raw.shaders;
+    const shaderSlotBitmasks = new Int32Array(4);
+    const shaderSeenSlots = new Set();
+    let usedShaderSeenSlots = false;
     pathCtx.section = 'shaders';
     for (const rawHash in rawShadersMap) {
       if (!hasOwn(rawShadersMap, rawHash)) continue;
@@ -3665,11 +3771,50 @@
         }
         const rawBindingsLen = rawShader.bindings.length;
         if (rawBindingsLen > 0) {
+          shaderSlotBitmasks[0] = 0;
+          shaderSlotBitmasks[1] = 0;
+          shaderSlotBitmasks[2] = 0;
+          shaderSlotBitmasks[3] = 0;
+          if (usedShaderSeenSlots) {
+            shaderSeenSlots.clear();
+            usedShaderSeenSlots = false;
+          }
           bindings = new Array(rawBindingsLen);
           for (let i = 0; i < rawBindingsLen; i += 1) {
             pathCtx.index = i;
             pathCtx.sub = null;
             const rec = parseBindingRecord(rawShader.bindings[i], pathCtx);
+            if (rec.inLayout) {
+              if (rec.group >= MAX_REFLECTED_GROUPS) {
+                throw new ManifestValidationError(
+                  `bind group index ${rec.group} exceeds reflection limit ${MAX_REFLECTED_GROUPS}`,
+                  resolveErrPath(pathCtx, '.group')
+                );
+              }
+              if (rec.group < 4 && rec.binding < 32) {
+                const bit = 1 << rec.binding;
+                if ((shaderSlotBitmasks[rec.group] & bit) !== 0) {
+                  throw new ManifestValidationError(
+                    `duplicate binding at @group(${rec.group}) @binding(${rec.binding})`,
+                    resolveErrPath(pathCtx)
+                  );
+                }
+                shaderSlotBitmasks[rec.group] |= bit;
+              } else {
+                const slotKey =
+                  rec.group < 65536 && rec.binding < 65536
+                    ? rec.group * 65536 + rec.binding
+                    : `${rec.group}:${rec.binding}`;
+                if (shaderSeenSlots.has(slotKey)) {
+                  throw new ManifestValidationError(
+                    `duplicate binding at @group(${rec.group}) @binding(${rec.binding})`,
+                    resolveErrPath(pathCtx)
+                  );
+                }
+                shaderSeenSlots.add(slotKey);
+                usedShaderSeenSlots = true;
+              }
+            }
             const groupLayout = resolvedGroupLayouts[rec.group];
             if (groupLayout && rec.inLayout) {
               const gEntries = groupLayout.entries;
@@ -4289,6 +4434,10 @@
       const cacheKey = (rawSemanticReg << 16) | (location << 5) | (mask === null ? 16 : mask);
       const cached = STAGE_PARAM_INFO_CACHE.get(cacheKey);
       if (cached !== undefined) {
+        if (STAGE_PARAM_INFO_CACHE.size > 1) {
+          STAGE_PARAM_INFO_CACHE.delete(cacheKey);
+          STAGE_PARAM_INFO_CACHE.set(cacheKey, cached);
+        }
         return cached;
       }
       const entry =
@@ -4304,9 +4453,11 @@
               semanticReg: rawSemanticReg,
               location,
             });
-      if (STAGE_PARAM_INFO_CACHE.size < STAGE_PARAM_INFO_CACHE_LIMIT) {
-        STAGE_PARAM_INFO_CACHE.set(cacheKey, entry);
+      if (STAGE_PARAM_INFO_CACHE.size >= STAGE_PARAM_INFO_CACHE_LIMIT) {
+        const oldestKey = STAGE_PARAM_INFO_CACHE.keys().next().value;
+        STAGE_PARAM_INFO_CACHE.delete(oldestKey);
       }
+      STAGE_PARAM_INFO_CACHE.set(cacheKey, entry);
       return entry;
     }
     const entry = {
@@ -4493,8 +4644,10 @@
     Object.freeze(created);
     TRUSTED_LAYOUT_ENTRIES.add(created);
     if (intKey >= 0) {
-      layoutEntryIntPool.set(intKey, created);
-    } else {
+      if (layoutEntryIntPool.size < MAX_PARSE_POOL_SIZE) {
+        layoutEntryIntPool.set(intKey, created);
+      }
+    } else if (layoutEntryPool.size < MAX_PARSE_POOL_SIZE) {
       layoutEntryPool.set(strKey, created);
     }
     if (layoutEntryIdMap !== null) {
@@ -4777,18 +4930,7 @@
         `maxNegativeLookupCacheSize must be a non-negative integer, got ${maxNegativeCacheSize}`
       );
     }
-    let raw;
-    if (typeof jsonOrObject === 'string') {
-      try {
-        raw = JSON.parse(jsonOrObject);
-      } catch (err) {
-        throw new ManifestValidationError(
-          `malformed JSON: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    } else {
-      raw = jsonOrObject;
-    }
+    let raw = decodeJsonPayloadInput(jsonOrObject);
 
     if (!isPlainObject(raw)) {
       throw new ManifestValidationError('stage reflection sidecar root must be a JSON object');
@@ -4863,9 +5005,10 @@
     const hashScratch = { hash: 0n, hashHex: '', bareHashHex: '' };
     const packLayoutRecScratch = { kind: 'read_only_storage', binding: RO_PACK_BINDING, minBindingSizeBytes: 0 };
 
-    for (const rawHash in rawStages) {
-      if (!hasOwn(rawStages, rawHash)) continue;
-      const rawStage = rawStages[rawHash];
+    try {
+      for (const rawHash in rawStages) {
+        if (!hasOwn(rawStages, rawHash)) continue;
+        const rawStage = rawStages[rawHash];
       pathCtx.key = rawHash;
       pathCtx.field = null;
       pathCtx.index = -1;
@@ -5029,6 +5172,14 @@
               resolveErrPath(pathCtx)
             );
           }
+          const rtBit = 1 << bBinding;
+          if ((slotBitmasks[bGroup] & rtBit) !== 0) {
+            throw new ManifestValidationError(
+              `duplicate binding at @group(${bGroup}) @binding(${bBinding})`,
+              resolveErrPath(pathCtx)
+            );
+          }
+          slotBitmasks[bGroup] |= rtBit;
           rtArenaMask |= 1 << (bBinding - RT_ARENA_FIRST_BINDING);
           continue;
         }
@@ -5431,7 +5582,9 @@
               );
               const frozenEntries = Object.freeze([e0]);
               cachedBgl = Object.freeze({ group: g, id, idHex, entries: frozenEntries });
-              singlePool.set(id0, cachedBgl);
+              if (singlePool.size < MAX_PARSE_POOL_SIZE) {
+                singlePool.set(id0, cachedBgl);
+              }
             }
           } else {
             let gSorted = true;
@@ -5464,7 +5617,9 @@
                   );
                   const frozenEntries = Object.freeze([e0, e1]);
                   cachedBgl = Object.freeze({ group: g, id, idHex, entries: frozenEntries });
-                  pairPool.set(pairKey, cachedBgl);
+                  if (pairPool.size < MAX_PARSE_POOL_SIZE) {
+                    pairPool.set(pairKey, cachedBgl);
+                  }
                 }
               }
             }
@@ -5489,7 +5644,9 @@
                 const { hash: id, hashHex: idHex } = fnv1a64StringToBigIntAndHex(jsonStr);
                 const frozenEntries = Object.freeze(gEntries.slice());
                 cachedBgl = Object.freeze({ group: g, id, idHex, entries: frozenEntries });
-                groupPool.set(compactKey, cachedBgl);
+                if (groupPool.size < MAX_PARSE_POOL_SIZE) {
+                  groupPool.set(compactKey, cachedBgl);
+                }
               }
             }
           }
@@ -5511,7 +5668,9 @@
           Object.freeze(rawIds);
           const plId = fnv1a64StringToHex(`pl:[${idsKey}]`);
           cachedPl = { ids: rawIds, pipelineLayoutId: plId };
-          bglIdsPool.set(idsKey, cachedPl);
+          if (bglIdsPool.size < MAX_PARSE_POOL_SIZE) {
+            bglIdsPool.set(idsKey, cachedPl);
+          }
         }
         bindGroupLayoutIds = cachedPl.ids;
         pipelineLayoutId = cachedPl.pipelineLayoutId;
@@ -5690,29 +5849,30 @@
       if (hash <= MAX_SAFE_INTEGER_BIGINT) {
         stagesBySafeInt.set(Number(hash), stageRecord);
       }
+      }
+    } finally {
+      // Always drop raw payload references and parse-local scratch collections, even on error.
+      raw = null;
+      rawStages = null;
+      seenSlots.clear();
+      groupBuckets[0].length = 0;
+      groupBuckets[1].length = 0;
+      groupBuckets[2].length = 0;
+      groupBuckets[3].length = 0;
+      extraGroupBuckets.clear();
+      intSourcePool.clear();
+      sourcePool.clear();
+      layoutEntryIntPool.clear();
+      layoutEntryPool.clear();
+      layoutEntryJsonMap.clear();
+      layoutEntryIdMap.clear();
+      bindingArrayPool.clear();
+      bglSinglePools.length = 0;
+      bglPairPools.length = 0;
+      bglPools.length = 0;
+      emptyBglByGroup.length = 0;
+      bglIdsPool.clear();
     }
-
-    // Drop raw payload references and parse-local scratch collections before building the index view.
-    raw = null;
-    rawStages = null;
-    seenSlots.clear();
-    groupBuckets[0].length = 0;
-    groupBuckets[1].length = 0;
-    groupBuckets[2].length = 0;
-    groupBuckets[3].length = 0;
-    extraGroupBuckets.clear();
-    intSourcePool.clear();
-    sourcePool.clear();
-    layoutEntryIntPool.clear();
-    layoutEntryPool.clear();
-    layoutEntryJsonMap.clear();
-    layoutEntryIdMap.clear();
-    bindingArrayPool.clear();
-    bglSinglePools.length = 0;
-    bglPairPools.length = 0;
-    bglPools.length = 0;
-    emptyBglByGroup.length = 0;
-    bglIdsPool.clear();
 
     return createParsedStageSidecar(
       sidecarVersion,
@@ -5738,6 +5898,13 @@
       },
       maxNegativeCacheSize
     );
+  }
+
+  /**
+   * Clear module-level bounded parser caches (e.g. `STAGE_PARAM_INFO_CACHE`) on explicit teardown.
+   */
+  function clearParserCaches() {
+    STAGE_PARAM_INFO_CACHE.clear();
   }
 
   const exportedApi = {
@@ -5802,6 +5969,8 @@
     isNonNegativeInt,
     isValidCbvIndexStride,
     hasOwn,
+    decodeJsonPayloadInput,
+    clearParserCaches,
     detachString,
     createCompactStringInterner,
     sanitizeNonNegativeInt,

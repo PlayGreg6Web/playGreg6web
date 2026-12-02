@@ -98,6 +98,96 @@
     return null;
   }
 
+  /** Default bounded LRU cache size for immutable GPUBindGroupLayoutDescriptor[] builds. */
+  const DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE = 1024;
+
+  /** Default bounded LRU cache size for immutable GPUVertexBufferLayout[] builds. */
+  const DEFAULT_VERTEX_LAYOUT_CACHE_SIZE = 1024;
+
+  const MAX_WEBGPU_BIND_GROUPS = parser ? parser.MAX_WEBGPU_BIND_GROUPS : 4;
+  const MAX_REFLECTED_GROUPS = parser ? parser.MAX_REFLECTED_GROUPS : 64;
+  const RO_PACK_BIND_GROUP = parser ? parser.RO_PACK_BIND_GROUP : 3;
+  const RO_PACK_BINDING = parser ? parser.RO_PACK_BINDING : 5;
+  const ST_SPILL_BIND_GROUP = parser ? parser.ST_SPILL_BIND_GROUP : 3;
+  const ST_SPILL_BINDING = parser ? parser.ST_SPILL_BINDING : 6;
+  const U32_MAX = parser ? parser.U32_MAX : 0xffffffff;
+  const SHADER_STAGE_BITS = parser
+    ? parser.SHADER_STAGE_BITS
+    : Object.freeze({
+        VERTEX:
+          typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.VERTEX === 'number'
+            ? GPUShaderStage.VERTEX
+            : 0x1,
+        FRAGMENT:
+          typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.FRAGMENT === 'number'
+            ? GPUShaderStage.FRAGMENT
+            : 0x2,
+        COMPUTE:
+          typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.COMPUTE === 'number'
+            ? GPUShaderStage.COMPUTE
+            : 0x4,
+      });
+  const VALID_VISIBILITY_MASK =
+    SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE;
+  const STAGE_TO_VISIBILITY = parser
+    ? parser.STAGE_TO_VISIBILITY
+    : Object.freeze({
+        vertex: SHADER_STAGE_BITS.VERTEX,
+        fragment: SHADER_STAGE_BITS.FRAGMENT,
+        compute: SHADER_STAGE_BITS.COMPUTE,
+      });
+  const VALID_STEP_MODES = parser ? parser.VALID_STEP_MODES : new Set(['vertex', 'instance']);
+  const EMPTY_ARRAY = parser ? parser.EMPTY_ARRAY : Object.freeze([]);
+  const TRUSTED_LAYOUT_ENTRIES = parser ? parser.TRUSTED_LAYOUT_ENTRIES : new WeakSet();
+  const VERTEX_FORMAT_BYTE_SIZES = parser
+    ? parser.VERTEX_FORMAT_BYTE_SIZES
+    : Object.freeze({
+        uint8: 1, uint8x2: 2, uint8x4: 4, sint8: 1, sint8x2: 2, sint8x4: 4,
+        unorm8: 1, unorm8x2: 2, unorm8x4: 4, snorm8: 1, snorm8x2: 2, snorm8x4: 4,
+        uint16: 2, uint16x2: 4, uint16x4: 8, sint16: 2, sint16x2: 4, sint16x4: 8,
+        unorm16: 2, unorm16x2: 4, unorm16x4: 8, snorm16: 2, snorm16x2: 4, snorm16x4: 8,
+        float16: 2, float16x2: 4, float16x4: 8, float32: 4, float32x2: 8, float32x3: 12, float32x4: 16,
+        uint32: 4, uint32x2: 8, uint32x3: 12, uint32x4: 16, sint32: 4, sint32x2: 8, sint32x3: 12, sint32x4: 16,
+        'unorm10-10-10-2': 4, 'unorm8x4-bgra': 4,
+      });
+
+  /**
+   * Standard WebGPU spec baseline limits used as fallbacks when `GPUDevice.limits` omits a field
+   * (zero vendor-specific hardcoding; live `device.limits` always takes precedence).
+   */
+  const DEFAULT_WEBGPU_LAYOUT_LIMITS = Object.freeze({
+    maxBindGroups: 4,
+    maxBindingsPerBindGroup: 1000,
+    maxDynamicUniformBuffersPerPipelineLayout: 8,
+    maxDynamicStorageBuffersPerPipelineLayout: 4,
+    maxUniformBuffersPerShaderStage: 12,
+    maxStorageBuffersPerShaderStage: 8,
+    maxSampledTexturesPerShaderStage: 16,
+    maxSamplersPerShaderStage: 16,
+    maxStorageTexturesPerShaderStage: 4,
+    maxVertexBuffers: 8,
+    maxVertexAttributes: 16,
+    maxVertexBufferArrayStride: 2048,
+  });
+
+  const INLINE_STAGE_NAMES = Object.freeze(['vertex', 'fragment', 'compute']);
+  const INLINE_CATEGORY_KEYS = Object.freeze([
+    'uniformBuffers',
+    'storageBuffers',
+    'sampledTextures',
+    'samplers',
+    'storageTextures',
+  ]);
+  const INLINE_CATEGORY_LABELS = Object.freeze([
+    'uniform buffers',
+    'storage buffers',
+    'sampled textures',
+    'samplers',
+    'storage textures',
+  ]);
+  const _inlineStageCounts = new Uint32Array(15);
+  const _inlineStageCaps = new Uint32Array(5);
+
   const _scratchStageLimitResult = {
     ok: true,
     stage: null,
@@ -107,17 +197,55 @@
     reason: null,
   };
 
+  function pickLimitInt(src, primaryKey, aliasKey, fallback) {
+    if (src && typeof src === 'object') {
+      const v1 = src[primaryKey];
+      if (typeof v1 === 'number' && Number.isFinite(v1) && v1 >= 0) {
+        return Math.floor(v1);
+      }
+      if (aliasKey) {
+        const v2 = src[aliasKey];
+        if (typeof v2 === 'number' && Number.isFinite(v2) && v2 >= 0) {
+          return Math.floor(v2);
+        }
+      }
+    }
+    return fallback;
+  }
+
+  function writeLimitResult(target, ok, stage, category, count, limit, reason) {
+    target.ok = ok;
+    target.stage = stage;
+    target.category = category;
+    target.count = count;
+    target.limit = limit;
+    target.reason = reason;
+    return target;
+  }
+
+  function classifyInlineEntryCategory(entry) {
+    if (!entry || typeof entry !== 'object') return -1;
+    if (entry.buffer) {
+      const bt = entry.buffer.type;
+      return !bt || bt === 'uniform' ? 0 : 1;
+    }
+    if (entry.sampler) return 3;
+    if (entry.storageTexture || entry.storage_texture) return 4;
+    if (entry.texture || entry.externalTexture || entry.external_texture) return 2;
+    return -1;
+  }
+
   /**
-   * Check built `GPUBindGroupLayoutDescriptor[]` against active `GPUDevice.limits` per-stage caps
-   * (`maxStorageBuffersPerShaderStage`, `maxStorageTexturesPerShaderStage`,
-   * `maxUniformBuffersPerShaderStage`, `maxSampledTexturesPerShaderStage`,
-   * `maxSamplersPerShaderStage`) before calling WebGPU layout/pipeline creation (#2331).
+   * Check built `GPUBindGroupLayoutDescriptor[]` against active `GPUDevice.limits`:
+   * - `maxBindGroups`, `maxBindingsPerBindGroup` (both entry count and binding index bounds),
+   * - all 5 per-stage caps (`maxStorageBuffersPerShaderStage`, `maxStorageTexturesPerShaderStage`,
+   *   `maxUniformBuffersPerShaderStage`, `maxSampledTexturesPerShaderStage`, `maxSamplersPerShaderStage`),
+   * - `maxDynamicUniformBuffersPerPipelineLayout` & `maxDynamicStorageBuffersPerPipelineLayout`,
+   * - valid stage visibility flags (and WebGPU vertex writable-storage prohibition).
+   *
+   * Zero-alloc on valid layouts when `out` is supplied (#2331, #2419, #663).
    */
   function checkBindGroupLayoutDescriptorsLimits(descriptors, deviceOrLimits, options = null, out = null) {
-    const guards = resolveLayoutGuards();
-    if (guards && typeof guards.checkPerStageBindingLimits === 'function') {
-      return guards.checkPerStageBindingLimits(descriptors, deviceOrLimits, options, out);
-    }
     const target = out || {
       ok: true,
       stage: null,
@@ -126,12 +254,371 @@
       limit: 0,
       reason: null,
     };
-    target.ok = true;
-    target.stage = null;
-    target.category = null;
-    target.count = 0;
-    target.limit = 0;
-    target.reason = null;
+    writeLimitResult(target, true, null, null, 0, 0, null);
+    if (!descriptors) {
+      return target;
+    }
+
+    const limitsSrc =
+      deviceOrLimits && typeof deviceOrLimits === 'object' && deviceOrLimits.limits
+        ? deviceOrLimits.limits
+        : deviceOrLimits;
+    const maxBindGroupsLimit = pickLimitInt(
+      limitsSrc,
+      'maxBindGroups',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxBindGroups
+    );
+    const maxBindingsPerGroupLimit = pickLimitInt(
+      limitsSrc,
+      'maxBindingsPerBindGroup',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxBindingsPerBindGroup
+    );
+    const maxDynUniformLimit = pickLimitInt(
+      limitsSrc,
+      'maxDynamicUniformBuffersPerPipelineLayout',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxDynamicUniformBuffersPerPipelineLayout
+    );
+    const maxDynStorageLimit = pickLimitInt(
+      limitsSrc,
+      'maxDynamicStorageBuffersPerPipelineLayout',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxDynamicStorageBuffersPerPipelineLayout
+    );
+
+    const isArrayDesc = Array.isArray(descriptors);
+    const groupCount = isArrayDesc
+      ? descriptors.length
+      : Array.isArray(descriptors.entries)
+        ? 1
+        : 0;
+    if (groupCount > maxBindGroupsLimit) {
+      return writeLimitResult(
+        target,
+        false,
+        'pipeline',
+        'bindGroups',
+        groupCount,
+        maxBindGroupsLimit,
+        `bind group count (${groupCount}) exceeds maxBindGroups (${maxBindGroupsLimit})`
+      );
+    }
+
+    const guards = resolveLayoutGuards();
+    const useGuardsPerStage = Boolean(guards && typeof guards.checkPerStageBindingLimits === 'function');
+    if (!useGuardsPerStage) {
+      _inlineStageCounts.fill(0);
+    }
+
+    let dynUniformCount = 0;
+    let dynStorageCount = 0;
+    let vertexWritableBinding = -1;
+    let vertexWritableGroup = -1;
+    let vertexWritableKind = null;
+    const allowVertexWritableStorage = Boolean(options && options.allowVertexWritableStorage === true);
+
+    for (let g = 0; g < groupCount; g += 1) {
+      const desc = isArrayDesc ? descriptors[g] : descriptors;
+      if (!desc || !Array.isArray(desc.entries)) {
+        continue;
+      }
+      const entries = desc.entries;
+      const entryLen = entries.length;
+      if (entryLen > maxBindingsPerGroupLimit) {
+        return writeLimitResult(
+          target,
+          false,
+          'pipeline',
+          'bindingsPerBindGroup',
+          entryLen,
+          maxBindingsPerGroupLimit,
+          `bind group ${g} entry count (${entryLen}) exceeds maxBindingsPerBindGroup (${maxBindingsPerGroupLimit})`
+        );
+      }
+      for (let i = 0; i < entryLen; i += 1) {
+        const entry = entries[i];
+        if (!entry || typeof entry !== 'object') {
+          continue;
+        }
+        const bIdx = entry.binding;
+        if (
+          typeof bIdx !== 'number' ||
+          !Number.isSafeInteger(bIdx) ||
+          bIdx < 0 ||
+          bIdx >= maxBindingsPerGroupLimit
+        ) {
+          return writeLimitResult(
+            target,
+            false,
+            'pipeline',
+            'bindingIndex',
+            typeof bIdx === 'number' ? bIdx : -1,
+            maxBindingsPerGroupLimit,
+            `@group(${g}) @binding(${bIdx}) is outside valid range 0..${maxBindingsPerGroupLimit - 1} (maxBindingsPerBindGroup=${maxBindingsPerGroupLimit})`
+          );
+        }
+        const vis = entry.visibility;
+        if (
+          typeof vis !== 'number' ||
+          !Number.isInteger(vis) ||
+          vis < 1 ||
+          (vis & ~VALID_VISIBILITY_MASK) !== 0
+        ) {
+          return writeLimitResult(
+            target,
+            false,
+            'pipeline',
+            'stageVisibility',
+            typeof vis === 'number' ? vis : 0,
+            VALID_VISIBILITY_MASK,
+            `@group(${g}) @binding(${bIdx}) has invalid visibility bitmask ${vis} (expected 1..${VALID_VISIBILITY_MASK})`
+          );
+        }
+        if (entry.buffer) {
+          const bt = entry.buffer.type;
+          if (entry.buffer.hasDynamicOffset === true) {
+            if (!bt || bt === 'uniform') {
+              dynUniformCount += 1;
+            } else {
+              dynStorageCount += 1;
+            }
+          }
+          if (
+            !allowVertexWritableStorage &&
+            vertexWritableBinding < 0 &&
+            bt === 'storage' &&
+            (vis & SHADER_STAGE_BITS.VERTEX) !== 0
+          ) {
+            vertexWritableGroup = g;
+            vertexWritableBinding = bIdx;
+            vertexWritableKind = 'writable storage buffer';
+          }
+        } else if (entry.storageTexture) {
+          const acc = entry.storageTexture.access || 'write-only';
+          if (
+            !allowVertexWritableStorage &&
+            vertexWritableBinding < 0 &&
+            acc !== 'read-only' &&
+            (vis & SHADER_STAGE_BITS.VERTEX) !== 0
+          ) {
+            vertexWritableGroup = g;
+            vertexWritableBinding = bIdx;
+            vertexWritableKind = `writable storageTexture (${acc})`;
+          }
+        }
+        if (!useGuardsPerStage) {
+          const catIdx = classifyInlineEntryCategory(entry);
+          if (catIdx >= 0) {
+            if ((vis & SHADER_STAGE_BITS.VERTEX) !== 0) {
+              _inlineStageCounts[catIdx] += 1;
+            }
+            if ((vis & SHADER_STAGE_BITS.FRAGMENT) !== 0) {
+              _inlineStageCounts[5 + catIdx] += 1;
+            }
+            if ((vis & SHADER_STAGE_BITS.COMPUTE) !== 0) {
+              _inlineStageCounts[10 + catIdx] += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Per-stage caps (delegate to bind_group_layout_guards.js when present; zero-alloc inline fallback otherwise)
+    if (useGuardsPerStage) {
+      const stageRes = guards.checkPerStageBindingLimits(descriptors, deviceOrLimits, options, target);
+      if (stageRes && !stageRes.ok) {
+        return stageRes;
+      }
+    } else {
+      _inlineStageCaps[0] = pickLimitInt(
+        limitsSrc,
+        'maxUniformBuffersPerShaderStage',
+        'uniformBuffers',
+        DEFAULT_WEBGPU_LAYOUT_LIMITS.maxUniformBuffersPerShaderStage
+      );
+      _inlineStageCaps[1] = pickLimitInt(
+        limitsSrc,
+        'maxStorageBuffersPerShaderStage',
+        'storageBuffers',
+        DEFAULT_WEBGPU_LAYOUT_LIMITS.maxStorageBuffersPerShaderStage
+      );
+      _inlineStageCaps[2] = pickLimitInt(
+        limitsSrc,
+        'maxSampledTexturesPerShaderStage',
+        'sampledTextures',
+        DEFAULT_WEBGPU_LAYOUT_LIMITS.maxSampledTexturesPerShaderStage
+      );
+      _inlineStageCaps[3] = pickLimitInt(
+        limitsSrc,
+        'maxSamplersPerShaderStage',
+        'samplers',
+        DEFAULT_WEBGPU_LAYOUT_LIMITS.maxSamplersPerShaderStage
+      );
+      _inlineStageCaps[4] = pickLimitInt(
+        limitsSrc,
+        'maxStorageTexturesPerShaderStage',
+        'storageTextures',
+        DEFAULT_WEBGPU_LAYOUT_LIMITS.maxStorageTexturesPerShaderStage
+      );
+      for (let s = 0; s < 3; s += 1) {
+        const base = s * 5;
+        for (let c = 0; c < 5; c += 1) {
+          const cnt = _inlineStageCounts[base + c];
+          const cap = _inlineStageCaps[c];
+          if (cnt > cap) {
+            return writeLimitResult(
+              target,
+              false,
+              INLINE_STAGE_NAMES[s],
+              INLINE_CATEGORY_KEYS[c],
+              cnt,
+              cap,
+              `${INLINE_STAGE_NAMES[s]} ${INLINE_CATEGORY_LABELS[c]} (${cnt}) exceeds limit (${cap})`
+            );
+          }
+        }
+      }
+    }
+
+    if (dynUniformCount > maxDynUniformLimit) {
+      return writeLimitResult(
+        target,
+        false,
+        'pipeline',
+        'dynamicUniformBuffers',
+        dynUniformCount,
+        maxDynUniformLimit,
+        `dynamic uniform buffer count (${dynUniformCount}) exceeds maxDynamicUniformBuffersPerPipelineLayout (${maxDynUniformLimit})`
+      );
+    }
+    if (dynStorageCount > maxDynStorageLimit) {
+      return writeLimitResult(
+        target,
+        false,
+        'pipeline',
+        'dynamicStorageBuffers',
+        dynStorageCount,
+        maxDynStorageLimit,
+        `dynamic storage buffer count (${dynStorageCount}) exceeds maxDynamicStorageBuffersPerPipelineLayout (${maxDynStorageLimit})`
+      );
+    }
+    if (vertexWritableBinding >= 0) {
+      return writeLimitResult(
+        target,
+        false,
+        'vertex',
+        'stageVisibility',
+        1,
+        0,
+        `@group(${vertexWritableGroup}) @binding(${vertexWritableBinding}) ${vertexWritableKind} cannot have VERTEX stage visibility`
+      );
+    }
+
+    return target;
+  }
+
+  /**
+   * Check built `GPUVertexBufferLayout[]` against active `GPUDevice.limits`
+   * (`maxVertexBuffers`, `maxVertexAttributes`, `maxVertexBufferArrayStride`).
+   * Zero-alloc on valid layouts when `out` is supplied.
+   */
+  function checkVertexBufferLayoutsLimits(layouts, deviceOrLimits, out = null) {
+    const target = out || {
+      ok: true,
+      stage: null,
+      category: null,
+      count: 0,
+      limit: 0,
+      reason: null,
+    };
+    writeLimitResult(target, true, null, null, 0, 0, null);
+    if (!Array.isArray(layouts) || layouts.length === 0) {
+      return target;
+    }
+
+    const limitsSrc =
+      deviceOrLimits && typeof deviceOrLimits === 'object' && deviceOrLimits.limits
+        ? deviceOrLimits.limits
+        : deviceOrLimits;
+    const maxVertexBuffers = pickLimitInt(
+      limitsSrc,
+      'maxVertexBuffers',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxVertexBuffers
+    );
+    const maxVertexAttributes = pickLimitInt(
+      limitsSrc,
+      'maxVertexAttributes',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxVertexAttributes
+    );
+    const maxVertexBufferArrayStride = pickLimitInt(
+      limitsSrc,
+      'maxVertexBufferArrayStride',
+      null,
+      DEFAULT_WEBGPU_LAYOUT_LIMITS.maxVertexBufferArrayStride
+    );
+
+    if (layouts.length > maxVertexBuffers) {
+      return writeLimitResult(
+        target,
+        false,
+        'vertex',
+        'vertexBuffers',
+        layouts.length,
+        maxVertexBuffers,
+        `vertex buffer slot count (${layouts.length}) exceeds maxVertexBuffers (${maxVertexBuffers})`
+      );
+    }
+
+    let totalAttrs = 0;
+    for (let i = 0; i < layouts.length; i += 1) {
+      const layout = layouts[i];
+      if (!layout || typeof layout !== 'object') continue;
+      if (typeof layout.arrayStride === 'number' && layout.arrayStride > maxVertexBufferArrayStride) {
+        return writeLimitResult(
+          target,
+          false,
+          'vertex',
+          'vertexBufferArrayStride',
+          layout.arrayStride,
+          maxVertexBufferArrayStride,
+          `vertex buffer[${i}] arrayStride (${layout.arrayStride}) exceeds maxVertexBufferArrayStride (${maxVertexBufferArrayStride})`
+        );
+      }
+      const attrs = Array.isArray(layout.attributes) ? layout.attributes : EMPTY_ARRAY;
+      totalAttrs += attrs.length;
+      if (totalAttrs > maxVertexAttributes) {
+        return writeLimitResult(
+          target,
+          false,
+          'vertex',
+          'vertexAttributes',
+          totalAttrs,
+          maxVertexAttributes,
+          `vertex attribute count (${totalAttrs}) exceeds maxVertexAttributes (${maxVertexAttributes})`
+        );
+      }
+      for (let j = 0; j < attrs.length; j += 1) {
+        const attr = attrs[j];
+        if (!attr || typeof attr !== 'object') continue;
+        const loc = attr.shaderLocation;
+        if (typeof loc !== 'number' || !Number.isSafeInteger(loc) || loc < 0 || loc >= maxVertexAttributes) {
+          return writeLimitResult(
+            target,
+            false,
+            'vertex',
+            'vertexAttributeLocation',
+            typeof loc === 'number' ? loc : -1,
+            maxVertexAttributes,
+            `vertex attribute @location(${loc}) exceeds maxVertexAttributes (${maxVertexAttributes})`
+          );
+        }
+      }
+    }
+
     return target;
   }
 
@@ -217,57 +704,6 @@
     return null;
   }
 
-  /** Default bounded LRU cache size for immutable GPUBindGroupLayoutDescriptor[] builds. */
-  const DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE = 1024;
-
-  /** Default bounded LRU cache size for immutable GPUVertexBufferLayout[] builds. */
-  const DEFAULT_VERTEX_LAYOUT_CACHE_SIZE = 1024;
-
-  const MAX_WEBGPU_BIND_GROUPS = parser ? parser.MAX_WEBGPU_BIND_GROUPS : 4;
-  const MAX_REFLECTED_GROUPS = parser ? parser.MAX_REFLECTED_GROUPS : 64;
-  const RO_PACK_BIND_GROUP = parser ? parser.RO_PACK_BIND_GROUP : 3;
-  const RO_PACK_BINDING = parser ? parser.RO_PACK_BINDING : 5;
-  const ST_SPILL_BIND_GROUP = parser ? parser.ST_SPILL_BIND_GROUP : 3;
-  const ST_SPILL_BINDING = parser ? parser.ST_SPILL_BINDING : 6;
-  const U32_MAX = parser ? parser.U32_MAX : 0xffffffff;
-  const SHADER_STAGE_BITS = parser
-    ? parser.SHADER_STAGE_BITS
-    : Object.freeze({
-        VERTEX:
-          typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.VERTEX === 'number'
-            ? GPUShaderStage.VERTEX
-            : 0x1,
-        FRAGMENT:
-          typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.FRAGMENT === 'number'
-            ? GPUShaderStage.FRAGMENT
-            : 0x2,
-        COMPUTE:
-          typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.COMPUTE === 'number'
-            ? GPUShaderStage.COMPUTE
-            : 0x4,
-      });
-  const STAGE_TO_VISIBILITY = parser
-    ? parser.STAGE_TO_VISIBILITY
-    : Object.freeze({
-        vertex: SHADER_STAGE_BITS.VERTEX,
-        fragment: SHADER_STAGE_BITS.FRAGMENT,
-        compute: SHADER_STAGE_BITS.COMPUTE,
-      });
-  const VALID_STEP_MODES = parser ? parser.VALID_STEP_MODES : new Set(['vertex', 'instance']);
-  const EMPTY_ARRAY = parser ? parser.EMPTY_ARRAY : Object.freeze([]);
-  const TRUSTED_LAYOUT_ENTRIES = parser ? parser.TRUSTED_LAYOUT_ENTRIES : new WeakSet();
-  const VERTEX_FORMAT_BYTE_SIZES = parser
-    ? parser.VERTEX_FORMAT_BYTE_SIZES
-    : Object.freeze({
-        uint8: 1, uint8x2: 2, uint8x4: 4, sint8: 1, sint8x2: 2, sint8x4: 4,
-        unorm8: 1, unorm8x2: 2, unorm8x4: 4, snorm8: 1, snorm8x2: 2, snorm8x4: 4,
-        uint16: 2, uint16x2: 4, uint16x4: 8, sint16: 2, sint16x2: 4, sint16x4: 8,
-        unorm16: 2, unorm16x2: 4, unorm16x4: 8, snorm16: 2, snorm16x2: 4, snorm16x4: 8,
-        float16: 2, float16x2: 4, float16x4: 8, float32: 4, float32x2: 8, float32x3: 12, float32x4: 16,
-        uint32: 4, uint32x2: 8, uint32x3: 12, uint32x4: 16, sint32: 4, sint32x2: 8, sint32x3: 12, sint32x4: 16,
-        'unorm10-10-10-2': 4, 'unorm8x4-bgra': 4,
-      });
-
   // Reuse exact error classes from reflection_parser.js for strict === / instanceof identity;
   // minimal local fallbacks keep reflection_layout_builder.js loadable in bare isolated VMs.
   const ReflectionError = parser
@@ -319,7 +755,17 @@
   const isPlainObject = parser
     ? parser.isPlainObject
     : function isPlainObject(val) {
-        return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+        if (!val || typeof val !== 'object' || Array.isArray(val) || ArrayBuffer.isView(val)) {
+          return false;
+        }
+        const proto = Object.getPrototypeOf(val);
+        if (proto === null || proto === Object.prototype) {
+          return true;
+        }
+        return (
+          Object.getPrototypeOf(proto) === null &&
+          Object.prototype.toString.call(val) === '[object Object]'
+        );
       };
   const isNonNegativeInt = parser
     ? parser.isNonNegativeInt
@@ -426,20 +872,136 @@
   }
 
   function lruMapSet(map, key, value, maxSize) {
-    if (maxSize <= 0) {
+    if (!Number.isFinite(maxSize) || maxSize <= 0) {
+      return;
+    }
+    const cap = Math.floor(maxSize);
+    if (cap <= 0) {
       return;
     }
     if (map.has(key)) {
       map.delete(key);
-    } else if (map.size >= maxSize) {
+    } else if (map.size >= cap) {
       const oldestKey = map.keys().next().value;
       map.delete(oldestKey);
     }
     map.set(key, value);
   }
 
+  /**
+   * Standalone bounded LRU layout cache with explicit `clear()`, `onDeviceLost()`,
+   * and `destroy()` invalidation hooks for callers outside `ReflectionRegistry`.
+   *
+   * @param {number} [maxSize]
+   */
+  function createBoundedLayoutCache(maxSize = DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE) {
+    const cap =
+      typeof maxSize === 'number' && Number.isFinite(maxSize) && maxSize >= 0
+        ? Math.floor(maxSize)
+        : DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE;
+    const store = new Map();
+    let destroyed = false;
+    let hits = 0;
+    let misses = 0;
+    let evictions = 0;
+    let invalidations = 0;
+
+    return {
+      get size() {
+        return store.size;
+      },
+      get maxSize() {
+        return cap;
+      },
+      get destroyed() {
+        return destroyed;
+      },
+      has(key) {
+        return !destroyed && store.has(key);
+      },
+      get(key) {
+        if (destroyed || cap <= 0) {
+          misses += 1;
+          return undefined;
+        }
+        const val = lruMapGet(store, key);
+        if (val === undefined) {
+          misses += 1;
+          return undefined;
+        }
+        hits += 1;
+        return val;
+      },
+      set(key, value) {
+        if (destroyed || cap <= 0) {
+          return false;
+        }
+        if (store.has(key)) {
+          store.delete(key);
+        } else if (store.size >= cap) {
+          const oldestKey = store.keys().next().value;
+          store.delete(oldestKey);
+          evictions += 1;
+        }
+        store.set(key, value);
+        return true;
+      },
+      delete(key) {
+        return store.delete(key);
+      },
+      clear() {
+        if (store.size > 0) {
+          store.clear();
+          invalidations += 1;
+        }
+      },
+      onDeviceLost() {
+        this.clear();
+      },
+      destroy() {
+        destroyed = true;
+        this.clear();
+      },
+      resetStats() {
+        hits = 0;
+        misses = 0;
+        evictions = 0;
+        invalidations = 0;
+      },
+      getStats() {
+        return {
+          size: store.size,
+          maxSize: cap,
+          destroyed,
+          hits,
+          misses,
+          evictions,
+          invalidations,
+        };
+      },
+    };
+  }
+
   const EMPTY_GROUP_DESCRIPTOR = Object.freeze({ entries: EMPTY_ARRAY });
-  const FAST_BINDING_SLOTS = 32;
+  const FAST_BINDING_SLOTS = 64;
+
+  // Reusable zero-alloc scratch buffers for multi-stage bind-group layout merging
+  // (up to standard 4 WebGPU bind groups, guarded against re-entrancy and strictly
+  // nulled in `finally` so zero references are retained between calls).
+  const _mergeDenseSlots = [
+    new Array(FAST_BINDING_SLOTS),
+    new Array(FAST_BINDING_SLOTS),
+    new Array(FAST_BINDING_SLOTS),
+    new Array(FAST_BINDING_SLOTS),
+  ];
+  const _mergeDenseMaxBinding = new Int32Array(MAX_WEBGPU_BIND_GROUPS);
+  _mergeDenseMaxBinding.fill(-1);
+  const _mergeDenseCounts = new Int32Array(MAX_WEBGPU_BIND_GROUPS);
+  const _mergeOverflowMaps = [new Map(), new Map(), new Map(), new Map()];
+  let _mergeScratchInUse = false;
+
+  // Reusable scratch buffer for N>3 stage cache-key sorting (zero per-call array allocation).
+  const _cacheKeyScratch = [];
 
   function reflectionHasRoPack(refl) {
     if (!refl) return false;
@@ -561,12 +1123,46 @@
       const h1 = resolved[1].hashHex;
       return h0 <= h1 ? `${prefix}${h0}+${h1}` : `${prefix}${h1}+${h0}`;
     }
-    const hashes = new Array(len);
-    for (let i = 0; i < len; i += 1) {
-      hashes[i] = resolved[i].hashHex;
+    if (len === 3) {
+      let a = resolved[0].hashHex;
+      let b = resolved[1].hashHex;
+      let c = resolved[2].hashHex;
+      if (a > b) {
+        const t = a;
+        a = b;
+        b = t;
+      }
+      if (b > c) {
+        const t = b;
+        b = c;
+        c = t;
+      }
+      if (a > b) {
+        const t = a;
+        a = b;
+        b = t;
+      }
+      return `${prefix}${a}+${b}+${c}`;
     }
-    hashes.sort();
-    return prefix + hashes.join('+');
+    // Insertion sort into reusable scratch array (zero per-call Array allocation)
+    const scratch = _cacheKeyScratch;
+    for (let i = 0; i < len; i += 1) {
+      const h = resolved[i].hashHex;
+      let j = i;
+      while (j > 0 && scratch[j - 1] > h) {
+        scratch[j] = scratch[j - 1];
+        j -= 1;
+      }
+      scratch[j] = h;
+    }
+    let out = prefix + scratch[0];
+    scratch[0] = undefined;
+    for (let i = 1; i < len; i += 1) {
+      out += `+${scratch[i]}`;
+      scratch[i] = undefined;
+    }
+    scratch.length = 0;
+    return out;
   }
 
   function buildVertexLayoutCacheKey(target, strideOrOptions, extraOptions) {
@@ -832,28 +1428,46 @@
    * @param {{ maxBindGroups?: number, requireLayoutComplete?: boolean, freeze?: boolean }} [options]
    * @returns {Array<{ entries: Array<object> }>}
    */
+  function sortEntriesByBindingRange(entries, start, end) {
+    for (let i = start + 1; i < end; i += 1) {
+      const cur = entries[i];
+      const curB = cur.binding;
+      let j = i - 1;
+      while (j >= start && entries[j].binding > curB) {
+        entries[j + 1] = entries[j];
+        j -= 1;
+      }
+      entries[j + 1] = cur;
+    }
+  }
+
   function buildBindGroupLayoutDescriptors(reflections, options = {}) {
-    const list = Array.isArray(reflections)
-      ? reflections
-      : reflections && typeof reflections[Symbol.iterator] === 'function' && typeof reflections !== 'string'
-        ? Array.from(reflections)
-        : [reflections];
+    const opts = options && typeof options === 'object' ? options : null;
+    const isSinglePlain = isPlainObject(reflections);
+    let list = isSinglePlain
+      ? null
+      : Array.isArray(reflections)
+        ? reflections
+        : reflections && typeof reflections[Symbol.iterator] === 'function' && typeof reflections !== 'string'
+          ? Array.from(reflections)
+          : [reflections];
+    const listLen = isSinglePlain ? 1 : list.length;
 
     const maxBindGroups =
-      options.maxBindGroups !== undefined ? options.maxBindGroups : MAX_WEBGPU_BIND_GROUPS;
+      opts && opts.maxBindGroups !== undefined ? opts.maxBindGroups : MAX_WEBGPU_BIND_GROUPS;
     if (!Number.isInteger(maxBindGroups) || maxBindGroups < 1 || maxBindGroups > MAX_REFLECTED_GROUPS) {
       throw new RangeError(
         `maxBindGroups must be an integer in 1..${MAX_REFLECTED_GROUPS}, got ${maxBindGroups}`
       );
     }
 
-    const requireLayoutComplete = Boolean(options.requireLayoutComplete);
-    const freezeMode = Boolean(options.freeze);
+    const requireLayoutComplete = Boolean(opts && opts.requireLayoutComplete);
+    const freezeMode = Boolean(opts && opts.freeze);
 
     // Fast path: single stage with pre-validated trusted bindGroupLayouts (common for compute
     // shaders & single-stage probes): skips dense slot tables, Maps, and conflict wrappers.
-    if (list.length === 1) {
-      const refl = list[0];
+    if (listLen === 1) {
+      const refl = isSinglePlain ? reflections : list[0];
       if (!isPlainObject(refl)) {
         throw new TypeError('Shader reflection at index 0 must be an object');
       }
@@ -867,6 +1481,18 @@
       }
       if (typeof refl.stage === 'string') {
         validateStageName(refl.stage, 'reflection.stage');
+      }
+      if (
+        refl.visibility !== undefined &&
+        (typeof refl.visibility !== 'number' ||
+          !Number.isInteger(refl.visibility) ||
+          refl.visibility < 1 ||
+          (refl.visibility & ~VALID_VISIBILITY_MASK) !== 0)
+      ) {
+        throw new ManifestValidationError(
+          `invalid visibility bitmask ${JSON.stringify(refl.visibility)} (expected integer bitmask in 1..${VALID_VISIBILITY_MASK})`,
+          'reflection.visibility'
+        );
       }
       if (Array.isArray(refl.bindGroupLayouts)) {
         const bgls = refl.bindGroupLayouts;
@@ -953,41 +1579,74 @@
       }
     }
 
-    // Per-group dense slot tables for binding < 32 (zero Map / zero sort on 99.9% of shaders),
-    // with overflow Maps only for binding >= 32.
-    const denseSlots = new Array(maxBindGroups);
-    const denseMaxBinding = new Int32Array(maxBindGroups);
-    denseMaxBinding.fill(-1);
-    const denseCounts = new Int32Array(maxBindGroups);
-    const overflowMaps = new Array(maxBindGroups);
+    if (list === null) {
+      list = [reflections];
+    }
+
+    // Per-group dense slot tables for binding < 64 (zero Map / zero sort on 99.99% of 3D shaders),
+    // with overflow Maps only for binding >= 64. Reuse module-level scratch tables for standard
+    // maxBindGroups <= 4 to eliminate per-call scratch allocations on VS+FS merges.
+    const useScratch = !_mergeScratchInUse && maxBindGroups <= MAX_WEBGPU_BIND_GROUPS;
+    let denseSlots;
+    let denseMaxBinding;
+    let denseCounts;
+    let overflowMaps;
+    if (useScratch) {
+      _mergeScratchInUse = true;
+      denseSlots = _mergeDenseSlots;
+      denseMaxBinding = _mergeDenseMaxBinding;
+      denseCounts = _mergeDenseCounts;
+      overflowMaps = _mergeOverflowMaps;
+    } else {
+      denseSlots = new Array(maxBindGroups);
+      denseMaxBinding = new Int32Array(maxBindGroups);
+      denseMaxBinding.fill(-1);
+      denseCounts = new Int32Array(maxBindGroups);
+      overflowMaps = new Array(maxBindGroups);
+    }
+
     let maxGroupSeen = -1;
+    let built;
 
-    for (let i = 0; i < list.length; i += 1) {
-      const refl = list[i];
-      if (!isPlainObject(refl)) {
-        throw new TypeError(`Shader reflection at index ${i} must be an object`);
-      }
-      if (requireLayoutComplete && (refl.layoutComplete === false || refl.layout_complete === false)) {
-        const label = refl.hashHex || refl.entryPoint || refl.entry_point || `#${i}`;
-        throw new ReflectionError(
-          `Shader reflection ${label} has layout_complete=false and requires offline lowering before creating a WebGPU layout`,
-          'INCOMPLETE_LAYOUT',
-          { shader: label, requiresLowering: refl.requiresLowering || refl.requires_lowering || [] }
-        );
-      }
+    try {
+      for (let i = 0; i < list.length; i += 1) {
+        const refl = list[i];
+        if (!isPlainObject(refl)) {
+          throw new TypeError(`Shader reflection at index ${i} must be an object`);
+        }
+        if (requireLayoutComplete && (refl.layoutComplete === false || refl.layout_complete === false)) {
+          const label = refl.hashHex || refl.entryPoint || refl.entry_point || `#${i}`;
+          throw new ReflectionError(
+            `Shader reflection ${label} has layout_complete=false and requires offline lowering before creating a WebGPU layout`,
+            'INCOMPLETE_LAYOUT',
+            { shader: label, requiresLowering: refl.requiresLowering || refl.requires_lowering || [] }
+          );
+        }
 
-      const stage =
-        typeof refl.stage === 'string'
-          ? validateStageName(refl.stage, 'reflection.stage')
-          : null;
-      const defaultVisibility =
-        typeof refl.visibility === 'number'
-          ? refl.visibility
-          : stage
-            ? STAGE_TO_VISIBILITY[stage]
-            : undefined;
-      const entryPoint =
-        refl.entryPoint || refl.entry_point || refl.name || '<unnamed>';
+        const stage =
+          typeof refl.stage === 'string'
+            ? validateStageName(refl.stage, 'reflection.stage')
+            : null;
+        if (
+          refl.visibility !== undefined &&
+          (typeof refl.visibility !== 'number' ||
+            !Number.isInteger(refl.visibility) ||
+            refl.visibility < 1 ||
+            (refl.visibility & ~VALID_VISIBILITY_MASK) !== 0)
+        ) {
+          throw new ManifestValidationError(
+            `invalid visibility bitmask ${JSON.stringify(refl.visibility)} (expected integer bitmask in 1..${VALID_VISIBILITY_MASK})`,
+            'reflection.visibility'
+          );
+        }
+        const defaultVisibility =
+          typeof refl.visibility === 'number'
+            ? refl.visibility
+            : stage
+              ? STAGE_TO_VISIBILITY[stage]
+              : undefined;
+        const entryPoint =
+          refl.entryPoint || refl.entry_point || refl.name || '<unnamed>';
 
       if (Array.isArray(refl.bindGroupLayouts)) {
         const bgls = refl.bindGroupLayouts;
@@ -1112,7 +1771,9 @@
               visibility:
                 rawVis !== undefined
                   ? rawVis
-                  : SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE,
+                  : isRoPack
+                    ? SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE
+                    : SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE,
               buffer: {
                 type: isRoPack ? 'read-only-storage' : 'storage',
                 hasDynamicOffset: false,
@@ -1199,13 +1860,15 @@
       const synthHasRoPack = reflectionHasRoPack(refl);
       const synthHasStSpill = reflectionHasStSpill(refl);
       if (synthHasRoPack || synthHasStSpill) {
-        const synthVis =
-          defaultVisibility !== undefined
-            ? defaultVisibility
-            : SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE;
         for (let pass = 0; pass < 2; pass += 1) {
           const isRoPass = pass === 0;
           if (isRoPass ? !synthHasRoPack : !synthHasStSpill) continue;
+          const synthVis =
+            defaultVisibility !== undefined
+              ? defaultVisibility
+              : isRoPass
+                ? SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE
+                : SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE;
           const g = isRoPass ? RO_PACK_BIND_GROUP : ST_SPILL_BIND_GROUP;
           const bSlot = isRoPass ? RO_PACK_BINDING : ST_SPILL_BINDING;
           const bufType = isRoPass ? 'read-only-storage' : 'storage';
@@ -1303,15 +1966,11 @@
             writeIdx += 1;
           }
           if (ovSize > 1 && !ovSorted) {
-            // Sort only when overflow bindings arrived out of ascending order.
-            if (dCount === 0) {
+            // Sort only when overflow bindings arrived out of ascending order (in-place, zero slice alloc).
+            if (dCount === 0 && ovSize > 32) {
               entries.sort((a, b) => a.binding - b.binding);
             } else {
-              const ovPart = entries.slice(ovStart);
-              ovPart.sort((a, b) => a.binding - b.binding);
-              for (let k = 0; k < ovPart.length; k += 1) {
-                entries[ovStart + k] = ovPart[k];
-              }
+              sortEntriesByBindingRange(entries, ovStart, entries.length);
             }
           }
         }
@@ -1319,7 +1978,28 @@
       }
     }
 
-    const built = freezeMode ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
+    built = freezeMode ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
+    } finally {
+      if (useScratch) {
+        const resetLimit = maxGroupSeen >= 0 ? maxGroupSeen : maxBindGroups - 1;
+        for (let g = 0; g <= resetLimit; g += 1) {
+          const maxB = denseMaxBinding[g];
+          if (maxB >= 0) {
+            const slots = denseSlots[g];
+            for (let b = 0; b <= maxB; b += 1) {
+              slots[b] = undefined;
+            }
+            denseMaxBinding[g] = -1;
+            denseCounts[g] = 0;
+          }
+          if (overflowMaps[g].size > 0) {
+            overflowMaps[g].clear();
+          }
+        }
+        _mergeScratchInUse = false;
+      }
+    }
+
     return applyStageLimitGuardToDescriptors(built, options);
   }
 
@@ -1383,7 +2063,7 @@
     const inputLen = rawInputs.length;
     if (inputLen === 0) {
       if (explicitStride !== undefined) {
-        if (!Number.isInteger(explicitStride) || explicitStride < 0) {
+        if (!Number.isSafeInteger(explicitStride) || explicitStride < 0) {
           throw new VertexLayoutError(`stride must be a non-negative integer, got ${explicitStride}`);
         }
       }
@@ -1463,6 +2143,12 @@
           prevLocation = location;
           const offset = overrideOffset !== undefined ? overrideOffset : runningOffset;
           const endByte = offset + byteSize;
+          if (endByte > U32_MAX) {
+            throw new VertexLayoutError(
+              `Vertex input @location(${location}) byte extent (${endByte}) exceeds uint32 range`,
+              { location, offset, byteSize }
+            );
+          }
           if (endByte > maxEndByte) {
             maxEndByte = endByte;
           }
@@ -1500,6 +2186,12 @@
         }
         const offset = inp.explicitOffset !== undefined ? inp.explicitOffset : runningOffset;
         const endByte = offset + inp.byteSize;
+        if (endByte > U32_MAX) {
+          throw new VertexLayoutError(
+            `Vertex input @location(${inp.location}) byte extent (${endByte}) exceeds uint32 range`,
+            { location: inp.location, offset, byteSize: inp.byteSize }
+          );
+        }
         if (endByte > maxEndByte) {
           maxEndByte = endByte;
         }
@@ -1518,7 +2210,7 @@
 
     let arrayStride = maxEndByte;
     if (explicitStride !== undefined) {
-      if (!Number.isInteger(explicitStride) || explicitStride < 0) {
+      if (!Number.isSafeInteger(explicitStride) || explicitStride < 0) {
         throw new VertexLayoutError(`stride must be a non-negative integer, got ${explicitStride}`);
       }
       if (explicitStride < maxEndByte) {
@@ -1542,6 +2234,7 @@
   const exportedApi = {
     DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE,
     DEFAULT_VERTEX_LAYOUT_CACHE_SIZE,
+    DEFAULT_WEBGPU_LAYOUT_LIMITS,
     MAX_WEBGPU_BIND_GROUPS,
     SHADER_STAGE_BITS,
     VERTEX_FORMAT_BYTE_SIZES,
@@ -1552,6 +2245,7 @@
     VertexLayoutError,
     lruMapGet,
     lruMapSet,
+    createBoundedLayoutCache,
     deepFreezeBindGroupLayoutDescriptors,
     deepFreezeVertexBufferLayouts,
     buildBindGroupLayoutCacheKey,
@@ -1561,6 +2255,8 @@
     buildBindingConflictSide,
     buildBindGroupLayoutDescriptors,
     checkBindGroupLayoutDescriptorsLimits,
+    checkVertexBufferLayoutsLimits,
+    applyStageLimitGuardToDescriptors,
     validateBindGroupLayoutEntryTexture,
     buildVertexBufferLayouts,
   };
