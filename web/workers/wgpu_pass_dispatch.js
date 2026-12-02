@@ -146,11 +146,16 @@
 
   const INDEX_FORMAT_NAMES = Object.freeze(['uint16', 'uint32']);
 
+  const BUFFER_USAGE_INDEX = 0x0010;
+  const BUFFER_USAGE_VERTEX = 0x0020;
   const BUFFER_USAGE_INDIRECT = 0x0100;
   const INDIRECT_DRAW_BYTES = 16;
   const INDIRECT_DRAW_INDEXED_BYTES = 20;
   const INDIRECT_DISPATCH_BYTES = 12;
   const DEFAULT_MAX_BIND_GROUPS = 4;
+  const DEFAULT_MAX_VERTEX_BUFFERS = 8;
+  const MAX_RENDER_PASS_ATTACHMENTS = 9;
+  const SKIP_TELEMETRY_SANITIZE_OPTS = Object.freeze({ skipTelemetry: true });
 
   const COMBINED_DEPTH_STENCIL_FORMATS = new Set([
     'depth24plus-stencil8',
@@ -251,6 +256,28 @@
       limits.maxBindGroups > 0
     ) {
       return Math.floor(limits.maxBindGroups);
+    }
+    return null;
+  }
+
+  function resolveMaxVertexBuffers(deviceOrLimits) {
+    if (!deviceOrLimits || typeof deviceOrLimits !== 'object') {
+      return null;
+    }
+    const limits =
+      deviceOrLimits.limits && typeof deviceOrLimits.limits === 'object'
+        ? deviceOrLimits.limits
+        : null;
+    if (
+      limits &&
+      typeof limits.maxVertexBuffers === 'number' &&
+      Number.isFinite(limits.maxVertexBuffers) &&
+      limits.maxVertexBuffers > 0
+    ) {
+      return Math.floor(limits.maxVertexBuffers);
+    }
+    if (limits || (typeof GPUDevice !== 'undefined' && deviceOrLimits instanceof GPUDevice)) {
+      return DEFAULT_MAX_VERTEX_BUFFERS;
     }
     return null;
   }
@@ -799,6 +826,368 @@
     if (ps.renderPassWriteBuf && ps.renderPassWriteBuf.size > 0) ps.renderPassWriteBuf.clear();
   }
 
+  function createRenderPassAttachmentSlot() {
+    return {
+      texture: null,
+      textureId: 0,
+      format: null,
+      width: 0,
+      height: 0,
+      depthOrArrayLayers: 1,
+      sampleCount: 1,
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+      isColor: false,
+      writableDepth: false,
+      writableStencil: false,
+    };
+  }
+
+  function createRenderPassAttachmentPool() {
+    return Array.from({ length: MAX_RENDER_PASS_ATTACHMENTS }, createRenderPassAttachmentSlot);
+  }
+
+  function clearActiveRenderPassAttachments(ps) {
+    if (!ps) return;
+    const atts = ps.activeRenderPassAttachments;
+    if (Array.isArray(atts)) {
+      atts.length = 0;
+    }
+    const pool = ps.activeRenderPassAttachmentPool;
+    if (Array.isArray(pool)) {
+      for (let i = 0; i < pool.length; i += 1) {
+        const slot = pool[i];
+        if (slot) {
+          slot.texture = null;
+          slot.textureId = 0;
+          slot.format = null;
+          slot.width = 0;
+          slot.height = 0;
+          slot.depthOrArrayLayers = 1;
+          slot.sampleCount = 1;
+          slot.baseMipLevel = 0;
+          slot.mipLevelCount = 1;
+          slot.baseArrayLayer = 0;
+          slot.arrayLayerCount = 1;
+          slot.isColor = false;
+          slot.writableDepth = false;
+          slot.writableStencil = false;
+        }
+      }
+    }
+  }
+
+  function formatHasDepthAspect(fmt) {
+    if (typeof fmt !== 'string' || fmt.length === 0) return true;
+    return fmt !== 'stencil8';
+  }
+
+  function formatHasStencilAspect(fmt) {
+    if (typeof fmt !== 'string' || fmt.length === 0) return false;
+    return (
+      fmt === 'stencil8' ||
+      fmt === 'depth24plus-stencil8' ||
+      fmt === 'depth32float-stencil8'
+    );
+  }
+
+  function fillRenderPassAttachmentSlot(
+    slot,
+    processor,
+    ps,
+    texMetaMap,
+    swapFmt,
+    att,
+    isColor,
+    explicitTextureId,
+    explicitViewDesc
+  ) {
+    let texId = 0;
+    if (Number.isInteger(explicitTextureId) && explicitTextureId > 0) {
+      texId = explicitTextureId;
+    } else if (att && Number.isInteger(att.textureId) && att.textureId > 0) {
+      texId = att.textureId;
+    } else if (att && att.view && Number.isInteger(att.view.textureId) && att.view.textureId > 0) {
+      texId = att.view.textureId;
+    }
+    let texObj = null;
+    if (att && att.texture && typeof att.texture === 'object') {
+      texObj = att.texture;
+    } else if (att && att.view && att.view.texture && typeof att.view.texture === 'object') {
+      texObj = att.view.texture;
+    } else if (texId === SWAPCHAIN_TEXTURE_ID) {
+      texObj = ps ? ps.swapchainTexture || null : null;
+    } else if (texId > 0 && processor && processor.textures) {
+      texObj = processor.textures.get(texId) || null;
+    }
+    const isSwap = Boolean(
+      texId === SWAPCHAIN_TEXTURE_ID ||
+        (ps && ps.swapchainTexture && texObj === ps.swapchainTexture)
+    );
+    const tm = !isSwap && texId > 0 && texMetaMap ? texMetaMap.get(texId) || null : null;
+    const vd =
+      explicitViewDesc ||
+      (att && att.viewDesc) ||
+      (att && att.view && att.view.viewDesc) ||
+      (att && att.view && att.view.desc) ||
+      (att && att.view) ||
+      null;
+    const descSize = texObj && texObj.desc && texObj.desc.size ? texObj.desc.size : null;
+
+    const fmt =
+      (att && typeof att.format === 'string' && att.format) ||
+      (vd && typeof vd.format === 'string' && vd.format) ||
+      (tm && typeof tm.format === 'string' && tm.format) ||
+      (texObj && typeof texObj.format === 'string' && texObj.format) ||
+      (texObj && texObj.desc && typeof texObj.desc.format === 'string' && texObj.desc.format) ||
+      (isSwap ? swapFmt : null);
+
+    const width =
+      (att && typeof att.width === 'number' && att.width >= 1 && Math.floor(att.width)) ||
+      (tm && typeof tm.width === 'number' && tm.width >= 1 && Math.floor(tm.width)) ||
+      (texObj && typeof texObj.width === 'number' && texObj.width >= 1 && Math.floor(texObj.width)) ||
+      (descSize && typeof descSize.width === 'number' && descSize.width >= 1 && Math.floor(descSize.width)) ||
+      0;
+    const height =
+      (att && typeof att.height === 'number' && att.height >= 1 && Math.floor(att.height)) ||
+      (tm && typeof tm.height === 'number' && tm.height >= 1 && Math.floor(tm.height)) ||
+      (texObj && typeof texObj.height === 'number' && texObj.height >= 1 && Math.floor(texObj.height)) ||
+      (descSize && typeof descSize.height === 'number' && descSize.height >= 1 && Math.floor(descSize.height)) ||
+      0;
+    const depthOrArrayLayers =
+      (att && typeof att.depthOrArrayLayers === 'number' && att.depthOrArrayLayers >= 1 && Math.floor(att.depthOrArrayLayers)) ||
+      (tm && typeof tm.depthOrArrayLayers === 'number' && tm.depthOrArrayLayers >= 1 && Math.floor(tm.depthOrArrayLayers)) ||
+      (texObj && typeof texObj.depthOrArrayLayers === 'number' && texObj.depthOrArrayLayers >= 1 && Math.floor(texObj.depthOrArrayLayers)) ||
+      (descSize && typeof descSize.depthOrArrayLayers === 'number' && descSize.depthOrArrayLayers >= 1 && Math.floor(descSize.depthOrArrayLayers)) ||
+      1;
+    const sampleCount =
+      (att && typeof att.sampleCount === 'number' && att.sampleCount >= 1 && Math.floor(att.sampleCount)) ||
+      (tm && typeof tm.sampleCount === 'number' && tm.sampleCount >= 1 && Math.floor(tm.sampleCount)) ||
+      (texObj && typeof texObj.sampleCount === 'number' && texObj.sampleCount >= 1 && Math.floor(texObj.sampleCount)) ||
+      (texObj && texObj.desc && typeof texObj.desc.sampleCount === 'number' && texObj.desc.sampleCount >= 1 && Math.floor(texObj.desc.sampleCount)) ||
+      1;
+    const baseMipLevel =
+      att && typeof att.baseMipLevel === 'number' && att.baseMipLevel >= 0
+        ? Math.floor(att.baseMipLevel)
+        : vd && typeof vd.baseMipLevel === 'number' && vd.baseMipLevel >= 0
+          ? Math.floor(vd.baseMipLevel)
+          : 0;
+    const mipLevelCount =
+      att && typeof att.mipLevelCount === 'number' && att.mipLevelCount >= 1
+        ? Math.floor(att.mipLevelCount)
+        : vd && typeof vd.mipLevelCount === 'number' && vd.mipLevelCount >= 1
+          ? Math.floor(vd.mipLevelCount)
+          : 1;
+    const baseArrayLayer =
+      att && typeof att.baseArrayLayer === 'number' && att.baseArrayLayer >= 0
+        ? Math.floor(att.baseArrayLayer)
+        : vd && typeof vd.baseArrayLayer === 'number' && vd.baseArrayLayer >= 0
+          ? Math.floor(vd.baseArrayLayer)
+          : 0;
+    const arrayLayerCount =
+      att && typeof att.arrayLayerCount === 'number' && att.arrayLayerCount >= 1
+        ? Math.floor(att.arrayLayerCount)
+        : vd && typeof vd.arrayLayerCount === 'number' && vd.arrayLayerCount >= 1
+          ? Math.floor(vd.arrayLayerCount)
+          : 1;
+
+    slot.texture = texObj;
+    slot.textureId = texId;
+    slot.format = fmt;
+    slot.width = width;
+    slot.height = height;
+    slot.depthOrArrayLayers = depthOrArrayLayers;
+    slot.sampleCount = sampleCount;
+    slot.baseMipLevel = baseMipLevel;
+    slot.mipLevelCount = mipLevelCount;
+    slot.baseArrayLayer = baseArrayLayer;
+    slot.arrayLayerCount = arrayLayerCount;
+    slot.isColor = Boolean(isColor);
+    if (isColor) {
+      slot.writableDepth = false;
+      slot.writableStencil = false;
+    } else {
+      const hasKnownFmt = typeof fmt === 'string' && fmt.length > 0;
+      const hasDepth = hasKnownFmt ? formatHasDepthAspect(fmt) : true;
+      const hasStencil = hasKnownFmt
+        ? formatHasStencilAspect(fmt)
+        : Boolean(
+            att &&
+              (att.stencilReadOnly === false ||
+                (att.stencilLoadOp !== undefined && att.stencilLoadOp !== 0) ||
+                (att.stencilStoreOp !== undefined && att.stencilStoreOp !== 0))
+          );
+      slot.writableDepth = Boolean(hasDepth && (!att || att.depthReadOnly !== true));
+      slot.writableStencil = Boolean(hasStencil && (!att || att.stencilReadOnly !== true));
+    }
+    return slot;
+  }
+
+  function populateActiveRenderPassAttachmentsFromDescriptor(processor, ps, descriptor) {
+    if (!ps) return null;
+    const atts = ps.activeRenderPassAttachments || (ps.activeRenderPassAttachments = []);
+    const pool =
+      ps.activeRenderPassAttachmentPool ||
+      (ps.activeRenderPassAttachmentPool = createRenderPassAttachmentPool());
+    clearActiveRenderPassAttachments(ps);
+    if (!descriptor || typeof descriptor !== 'object') return atts;
+    const rsExt =
+      processor && typeof processor._getRenderStateExtension === 'function'
+        ? processor._getRenderStateExtension()
+        : null;
+    const texMetaMap =
+      (rsExt && rsExt.textureMeta) || (processor && processor._textureMeta) || null;
+    const swapFmt =
+      (ps.swapchainTexture && ps.swapchainTexture.format) ||
+      (processor && (processor._swapchainFormat || processor.format)) ||
+      'bgra8unorm';
+    let count = 0;
+    const colors = Array.isArray(descriptor.colorAttachments) ? descriptor.colorAttachments : null;
+    if (colors) {
+      const maxColors = Math.min(colors.length, 8);
+      for (let i = 0; i < maxColors; i += 1) {
+        const att = colors[i];
+        if (!att || !att.view) continue;
+        const slot = pool[count];
+        fillRenderPassAttachmentSlot(slot, processor, ps, texMetaMap, swapFmt, att, true, 0, null);
+        if (slot.texture !== null || slot.textureId > 0) {
+          atts.push(slot);
+          count += 1;
+        }
+      }
+    }
+    const ds = descriptor.depthStencilAttachment;
+    if (ds && ds.view && count < pool.length) {
+      const slot = pool[count];
+      fillRenderPassAttachmentSlot(slot, processor, ps, texMetaMap, swapFmt, ds, false, 0, null);
+      if (slot.texture !== null || slot.textureId > 0) {
+        atts.push(slot);
+      }
+    }
+    return atts;
+  }
+
+  function populateActiveRenderPassAttachmentsFromDecoded(processor, ps, decoded) {
+    if (!ps || !decoded || typeof decoded !== 'object') return null;
+    const atts = ps.activeRenderPassAttachments || (ps.activeRenderPassAttachments = []);
+    const pool =
+      ps.activeRenderPassAttachmentPool ||
+      (ps.activeRenderPassAttachmentPool = createRenderPassAttachmentPool());
+    clearActiveRenderPassAttachments(ps);
+    const rsExt =
+      processor && typeof processor._getRenderStateExtension === 'function'
+        ? processor._getRenderStateExtension()
+        : null;
+    const texMetaMap =
+      (rsExt && rsExt.textureMeta) || (processor && processor._textureMeta) || null;
+    const swapFmt =
+      (ps.swapchainTexture && ps.swapchainTexture.format) ||
+      (processor && (processor._swapchainFormat || processor.format)) ||
+      'bgra8unorm';
+    const reloadDesc = ps.activeRenderPassDesc || null;
+    const reloadColors =
+      reloadDesc && Array.isArray(reloadDesc.colorAttachments) ? reloadDesc.colorAttachments : null;
+    let count = 0;
+    if (Array.isArray(decoded.colors)) {
+      const maxColors = Math.min(decoded.colors.length, 8);
+      for (let i = 0; i < maxColors; i += 1) {
+        const c = decoded.colors[i];
+        if (!c || !c.textureId) continue;
+        if (reloadColors && (!reloadColors[i] || !reloadColors[i].view)) continue;
+        const slot = pool[count];
+        fillRenderPassAttachmentSlot(
+          slot,
+          processor,
+          ps,
+          texMetaMap,
+          swapFmt,
+          reloadColors ? reloadColors[i] : null,
+          true,
+          c.textureId,
+          c.view || null
+        );
+        if (slot.texture !== null || slot.textureId > 0) {
+          atts.push(slot);
+          count += 1;
+        }
+      }
+    }
+    const d = decoded.depthStencil;
+    const reloadDs = reloadDesc ? reloadDesc.depthStencilAttachment : null;
+    if (
+      d &&
+      d.textureId &&
+      d.textureId !== SWAPCHAIN_TEXTURE_ID &&
+      (!reloadDesc || (reloadDs && reloadDs.view)) &&
+      count < pool.length
+    ) {
+      const slot = pool[count];
+      fillRenderPassAttachmentSlot(
+        slot,
+        processor,
+        ps,
+        texMetaMap,
+        swapFmt,
+        d,
+        false,
+        d.textureId,
+        d.view || null
+      );
+      if (slot.texture !== null || slot.textureId > 0) {
+        atts.push(slot);
+      }
+    }
+    return atts;
+  }
+
+  function populateSwapchainRenderPassAttachment(processor, ps) {
+    if (!ps) return null;
+    const atts = ps.activeRenderPassAttachments || (ps.activeRenderPassAttachments = []);
+    const pool =
+      ps.activeRenderPassAttachmentPool ||
+      (ps.activeRenderPassAttachmentPool = createRenderPassAttachmentPool());
+    clearActiveRenderPassAttachments(ps);
+    const tex = ps.swapchainTexture || null;
+    if (!tex && !ps.swapchainView) return atts;
+    const slot = pool[0];
+    const swapFmt =
+      (tex && tex.format) ||
+      (processor && (processor._swapchainFormat || processor.format)) ||
+      'bgra8unorm';
+    const descSize = tex && tex.desc && tex.desc.size ? tex.desc.size : null;
+    const sw = ps.activeSwapchain || null;
+    slot.texture = tex;
+    slot.textureId = SWAPCHAIN_TEXTURE_ID;
+    slot.format = swapFmt;
+    slot.width =
+      (tex && typeof tex.width === 'number' && tex.width >= 1 && Math.floor(tex.width)) ||
+      (descSize && typeof descSize.width === 'number' && descSize.width >= 1 && Math.floor(descSize.width)) ||
+      (sw && typeof sw.width === 'number' && sw.width >= 1 && Math.floor(sw.width)) ||
+      (processor && typeof processor._viewportWidth === 'number' && processor._viewportWidth >= 1 && Math.floor(processor._viewportWidth)) ||
+      0;
+    slot.height =
+      (tex && typeof tex.height === 'number' && tex.height >= 1 && Math.floor(tex.height)) ||
+      (descSize && typeof descSize.height === 'number' && descSize.height >= 1 && Math.floor(descSize.height)) ||
+      (sw && typeof sw.height === 'number' && sw.height >= 1 && Math.floor(sw.height)) ||
+      (processor && typeof processor._viewportHeight === 'number' && processor._viewportHeight >= 1 && Math.floor(processor._viewportHeight)) ||
+      0;
+    slot.depthOrArrayLayers = 1;
+    slot.sampleCount =
+      (tex && typeof tex.sampleCount === 'number' && tex.sampleCount >= 1 && Math.floor(tex.sampleCount)) ||
+      1;
+    slot.baseMipLevel = 0;
+    slot.mipLevelCount = 1;
+    slot.baseArrayLayer = 0;
+    slot.arrayLayerCount = 1;
+    slot.isColor = true;
+    slot.writableDepth = false;
+    slot.writableStencil = false;
+    atts.push(slot);
+    return atts;
+  }
+
   function createInitialPresentState() {
     return {
       encoder: null,
@@ -820,10 +1209,18 @@
       cachedFrameSummary: null,
       overLimitGroupsMask: 0,
       activePassFormats: null,
-      activePassFormatsScratch: { colorFormats: [], depthFormat: null, sampleCount: 1 },
+      activePassFormatsScratch: {
+        colorFormats: [],
+        depthFormat: null,
+        sampleCount: 1,
+        depthReadOnly: false,
+        stencilReadOnly: false,
+      },
       activeRenderPassDesc: null,
       activeRenderPassIsSwapchain: false,
       activeRenderPassReloadScratch: createRenderPassReloadScratch(),
+      activeRenderPassAttachments: [],
+      activeRenderPassAttachmentPool: createRenderPassAttachmentPool(),
       passHasAppliedAliasRemap: false,
       renderPassReadTex: new Set(),
       renderPassWriteTex: new Set(),
@@ -1017,6 +1414,56 @@
       }
     }
     return null;
+  }
+
+  let cachedPassAliasResolverMod = null;
+  function resolvePassAliasResolverModule() {
+    if (cachedPassAliasResolverMod !== null) {
+      return cachedPassAliasResolverMod;
+    }
+    if (typeof globalThis !== 'undefined') {
+      if (globalThis.PlayGta6WgpuPassAliasResolver) {
+        cachedPassAliasResolverMod = globalThis.PlayGta6WgpuPassAliasResolver;
+        return cachedPassAliasResolverMod;
+      }
+      if (globalThis.PlayGta6PassAliasResolver) {
+        cachedPassAliasResolverMod = globalThis.PlayGta6PassAliasResolver;
+        return cachedPassAliasResolverMod;
+      }
+    }
+    if (root) {
+      if (root.PlayGta6WgpuPassAliasResolver) {
+        cachedPassAliasResolverMod = root.PlayGta6WgpuPassAliasResolver;
+        return cachedPassAliasResolverMod;
+      }
+      if (root.PlayGta6PassAliasResolver) {
+        cachedPassAliasResolverMod = root.PlayGta6PassAliasResolver;
+        return cachedPassAliasResolverMod;
+      }
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./wgpu_pass_alias_resolver.js');
+        if (mod) {
+          cachedPassAliasResolverMod = mod;
+          return cachedPassAliasResolverMod;
+        }
+      } catch (_) {
+        // Optional sibling unavailable in isolated environments.
+      }
+    }
+    return null;
+  }
+
+  function hasRenderAttachmentTextureConflictSafe(activeGroupDescs, renderPassAttachments) {
+    if (!Array.isArray(renderPassAttachments) || renderPassAttachments.length === 0) {
+      return false;
+    }
+    const mod = resolvePassAliasResolverModule();
+    if (mod && typeof mod.hasRenderAttachmentTextureConflict === 'function') {
+      return Boolean(mod.hasRenderAttachmentTextureConflict(activeGroupDescs, renderPassAttachments));
+    }
+    return false;
   }
 
   function hasAnyActiveGroupDesc(activeGroupDescs) {
@@ -1298,14 +1745,20 @@
 
   // Ensures we never split an active render/compute pass when the resolver cannot encode copies
   // on the given encoder (e.g., unit-test mock encoders lacking copyBufferToBuffer/copyTextureToTexture).
-  function canResolverHandleAliasOnEncoder(resolver, encoder, aliasMask) {
-    if (!resolver || !encoder || aliasMask === 0 || resolver._destroyed === true) {
+  function canResolverHandleAliasOnEncoder(
+    resolver,
+    encoder,
+    aliasMask,
+    hasRenderAttachmentConflict = false
+  ) {
+    const effectiveMask = (aliasMask || 0) | (hasRenderAttachmentConflict ? 2 : 0);
+    if (!resolver || !encoder || effectiveMask === 0 || resolver._destroyed === true) {
       return false;
     }
     if (resolver._device !== undefined) {
       if (!resolver._device) return false;
-      const canCopyBuf = (aliasMask & 1) !== 0 && typeof encoder.copyBufferToBuffer === 'function';
-      const canCopyTex = (aliasMask & 2) !== 0 && typeof encoder.copyTextureToTexture === 'function';
+      const canCopyBuf = (effectiveMask & 1) !== 0 && typeof encoder.copyBufferToBuffer === 'function';
+      const canCopyTex = (effectiveMask & 2) !== 0 && typeof encoder.copyTextureToTexture === 'function';
       if (!canCopyBuf && !canCopyTex) return false;
     }
     return true;
@@ -1327,6 +1780,12 @@
 
   function passFormatsEqual(pipeFormats, passFormats) {
     if (!pipeFormats || !passFormats) return true;
+    if (passFormats.depthReadOnly === true && pipeFormats.depthWriteEnabled === true) {
+      return false;
+    }
+    if (passFormats.stencilReadOnly === true && pipeFormats.writesStencil === true) {
+      return false;
+    }
     const pipeSampleCount =
       typeof pipeFormats.sampleCount === 'number' && pipeFormats.sampleCount > 0
         ? pipeFormats.sampleCount
@@ -1451,6 +1910,9 @@
       this._overLimitDispatchSkips = 0;
       this._indirectValidationSkips = 0;
       this._bindGroupValidationSkips = 0;
+      this._vertexBufferValidationSkips = 0;
+      this._indexBufferValidationSkips = 0;
+      this._everSawSetVertexBuffer = false;
       this._computePassHasPipeline = false;
       this._inCoalescedPresent = false;
       this._noPipelineDispatchSkips = 0;
@@ -1463,6 +1925,12 @@
       this._bglMismatchDrawSkips = 0;
       this._explicitBgRebinds = 0;
       this._lastRenderDrawAliasApplied = false;
+      this._scratchSanitizeHandler = {
+        device: null,
+        processor: null,
+        telemetry: { dynamicOffsetClamps: 0 },
+        _recordTelemetryWarningOnce() {},
+      };
       this._scratchAutoRemapResult = { status: 'empty', bindGroup: null };
       this._scratchReopenResult = { pass: null, aliasRes: null };
       this._reopenSavedVbs = Array.from({ length: 8 }, () => ({
@@ -1795,6 +2263,7 @@
       }
       this._computePassHasPipeline = false;
       this._inCoalescedPresent = false;
+      this._everSawSetVertexBuffer = false;
       this._clearCoalescePrePassState();
       if (!processor || typeof processor !== 'object') {
         return;
@@ -1822,6 +2291,10 @@
         ps.overLimitGroupsMask = 0;
         ps.activePassFormats = null;
         ps.activeRenderPassDesc = null;
+        ps.activeRenderPassIsSwapchain = false;
+        clearActiveRenderPassAttachments(ps);
+        clearRenderPassReloadScratch(ps);
+        clearRenderPassUsageTracking(ps);
         ps.activePipelinePassPending = false;
         ps.activePipelinePassIncompatible = false;
         ps.activePipelinePassFormatsChecked = null;
@@ -1934,6 +2407,8 @@
         overLimitDispatchSkips: this._overLimitDispatchSkips,
         indirectValidationSkips: this._indirectValidationSkips,
         bindGroupValidationSkips: this._bindGroupValidationSkips,
+        vertexBufferValidationSkips: this._vertexBufferValidationSkips,
+        indexBufferValidationSkips: this._indexBufferValidationSkips,
         noPipelineDispatchSkips: this._noPipelineDispatchSkips,
         noPipelineDrawSkips: this._noPipelineDrawSkips,
         passCompatPipelineSwaps: this._passCompatPipelineSwaps,
@@ -2699,8 +3174,34 @@
               expectsGroup0,
               fallbackProfile: effectiveFallbackProfile,
             };
-            if (prevMeta && prevMeta.interstagePatched) {
-              nextMeta.interstagePatched = true;
+            if (prevMeta) {
+              if (prevMeta.interstagePatched) {
+                nextMeta.interstagePatched = true;
+              }
+              if (prevMeta.isMeshDraw) {
+                nextMeta.isMeshDraw = true;
+              }
+              const nonEnumMetaKeys = [
+                'colorFormats',
+                'depthFormat',
+                'sampleCount',
+                'depthWriteEnabled',
+                'writesStencil',
+                'vertexSlotMeta',
+                'stripIndexFormat',
+                'descriptorTemplate',
+              ];
+              for (let mk = 0; mk < nonEnumMetaKeys.length; mk += 1) {
+                const prop = nonEnumMetaKeys[mk];
+                if (Object.prototype.hasOwnProperty.call(prevMeta, prop)) {
+                  Object.defineProperty(nextMeta, prop, {
+                    value: prevMeta[prop],
+                    enumerable: false,
+                    configurable: true,
+                    writable: true,
+                  });
+                }
+              }
             }
             processor._pipelineMeta.set(id, nextMeta);
             processor._invalidateBindGroupReuseFor(`pipe:${id}`, null);
@@ -2975,6 +3476,21 @@
     }
 
     passSetVertexBuffer(processor, pass, slot, buffer, offset, size) {
+      this._everSawSetVertexBuffer = true;
+      if (
+        typeof slot !== 'number' ||
+        !Number.isFinite(slot) ||
+        !Number.isInteger(slot) ||
+        slot < 0
+      ) {
+        this._vertexBufferValidationSkips += 1;
+        return false;
+      }
+      const maxVertexBuffers = resolveMaxVertexBuffers(processor && processor.device);
+      if (maxVertexBuffers !== null && slot >= maxVertexBuffers) {
+        this._vertexBufferValidationSkips += 1;
+        return false;
+      }
       const s = processor._activePassState;
       let vb;
       if (slot >= 0 && slot < 8) {
@@ -2986,53 +3502,137 @@
           s.extraVertexBuffers.set(slot, vb);
         }
       }
+      if (!buffer || buffer.destroyed === true) {
+        this._vertexBufferValidationSkips += 1;
+        vb.valid = false;
+        vb.buffer = null;
+        return false;
+      }
+      if (typeof buffer.usage === 'number' && (buffer.usage & BUFFER_USAGE_VERTEX) === 0) {
+        this._vertexBufferValidationSkips += 1;
+        return false;
+      }
+      const effOffset = offset === undefined ? 0 : offset;
+      if (
+        typeof effOffset !== 'number' ||
+        !Number.isFinite(effOffset) ||
+        !Number.isInteger(effOffset) ||
+        effOffset < 0 ||
+        effOffset % 4 !== 0
+      ) {
+        this._vertexBufferValidationSkips += 1;
+        return false;
+      }
+      const bufSize =
+        typeof buffer.size === 'number' && Number.isFinite(buffer.size) && buffer.size >= 0
+          ? buffer.size
+          : null;
+      if (bufSize !== null && effOffset > bufSize) {
+        this._vertexBufferValidationSkips += 1;
+        return false;
+      }
+      let effSize = size;
+      if (effSize !== undefined) {
+        if (typeof effSize !== 'number' || !Number.isFinite(effSize) || effSize < 0) {
+          this._vertexBufferValidationSkips += 1;
+          return false;
+        }
+        if (bufSize !== null && effOffset + effSize > bufSize) {
+          effSize = bufSize - effOffset;
+        }
+      }
       if (
         vb.valid &&
         vb.buffer === buffer &&
-        (!buffer || buffer.destroyed !== true) &&
-        vb.offset === offset &&
-        vb.size === size
+        buffer.destroyed !== true &&
+        vb.offset === effOffset &&
+        vb.size === effSize
       ) {
         processor._redundantStateCallsSkipped += 1;
         processor._redundantStateSkippedBreakdown.vertexBuffer += 1;
         return false;
       }
-      if (size !== undefined) {
-        pass.setVertexBuffer(slot, buffer, offset, size);
+      if (effSize !== undefined) {
+        pass.setVertexBuffer(slot, buffer, effOffset, effSize);
       } else {
-        pass.setVertexBuffer(slot, buffer, offset);
+        pass.setVertexBuffer(slot, buffer, effOffset);
       }
       vb.valid = true;
       vb.buffer = buffer;
-      vb.offset = offset;
-      vb.size = size;
+      vb.offset = effOffset;
+      vb.size = effSize;
       return true;
     }
 
     passSetIndexBuffer(processor, pass, buffer, format, offset, size) {
       const ib = processor._activePassState.indexBuffer;
+      if (!buffer || buffer.destroyed === true) {
+        this._indexBufferValidationSkips += 1;
+        ib.valid = false;
+        ib.buffer = null;
+        return false;
+      }
+      if (typeof buffer.usage === 'number' && (buffer.usage & BUFFER_USAGE_INDEX) === 0) {
+        this._indexBufferValidationSkips += 1;
+        return false;
+      }
+      const effFormat = format === 'uint32' ? 'uint32' : format === 'uint16' ? 'uint16' : null;
+      if (!effFormat) {
+        this._indexBufferValidationSkips += 1;
+        return false;
+      }
+      const align = effFormat === 'uint32' ? 4 : 2;
+      const effOffset = offset === undefined ? 0 : offset;
+      if (
+        typeof effOffset !== 'number' ||
+        !Number.isFinite(effOffset) ||
+        !Number.isInteger(effOffset) ||
+        effOffset < 0 ||
+        effOffset % align !== 0
+      ) {
+        this._indexBufferValidationSkips += 1;
+        return false;
+      }
+      const bufSize =
+        typeof buffer.size === 'number' && Number.isFinite(buffer.size) && buffer.size >= 0
+          ? buffer.size
+          : null;
+      if (bufSize !== null && effOffset > bufSize) {
+        this._indexBufferValidationSkips += 1;
+        return false;
+      }
+      let effSize = size;
+      if (effSize !== undefined) {
+        if (typeof effSize !== 'number' || !Number.isFinite(effSize) || effSize < 0) {
+          this._indexBufferValidationSkips += 1;
+          return false;
+        }
+        if (bufSize !== null && effOffset + effSize > bufSize) {
+          effSize = bufSize - effOffset;
+        }
+      }
       if (
         ib.valid &&
         ib.buffer === buffer &&
-        (!buffer || buffer.destroyed !== true) &&
-        ib.format === format &&
-        ib.offset === offset &&
-        ib.size === size
+        buffer.destroyed !== true &&
+        ib.format === effFormat &&
+        ib.offset === effOffset &&
+        ib.size === effSize
       ) {
         processor._redundantStateCallsSkipped += 1;
         processor._redundantStateSkippedBreakdown.indexBuffer += 1;
         return false;
       }
-      if (size !== undefined) {
-        pass.setIndexBuffer(buffer, format, offset, size);
+      if (effSize !== undefined) {
+        pass.setIndexBuffer(buffer, effFormat, effOffset, effSize);
       } else {
-        pass.setIndexBuffer(buffer, format, offset);
+        pass.setIndexBuffer(buffer, effFormat, effOffset);
       }
       ib.valid = true;
       ib.buffer = buffer;
-      ib.format = format;
-      ib.offset = offset;
-      ib.size = size;
+      ib.format = effFormat;
+      ib.offset = effOffset;
+      ib.size = effSize;
       return true;
     }
 
@@ -3143,6 +3743,7 @@
       ps.activeRenderPassDesc = null;
       ps.activeRenderPassIsSwapchain = false;
       ps.passHasAppliedAliasRemap = false;
+      clearActiveRenderPassAttachments(ps);
       clearRenderPassReloadScratch(ps);
       clearRenderPassUsageTracking(ps);
       ps.activePipelinePassPending = false;
@@ -3265,17 +3866,92 @@
       }
     }
 
-    _recordActiveGroupSlot(processor, groupIndex, bindGroupId, bindGroup, bindGroupDesc, dynamicOffsets) {
+    _getFallbackSanitizeHandler(processor, rsExt = null) {
+      const h = this._scratchSanitizeHandler;
+      h.device = (rsExt && rsExt.device) || (processor && processor.device) || null;
+      h.processor = processor || null;
+      return h;
+    }
+
+    _sanitizeDynamicOffsetsForGroup(
+      processor,
+      rsExt,
+      bindGroupId,
+      bindGroupDesc,
+      dynamicOffsets,
+      options = null
+    ) {
+      if (
+        !dynamicOffsets ||
+        dynamicOffsets.length === 0 ||
+        !bindGroupDesc ||
+        !bindGroupDesc.dynamicSlotMeta
+      ) {
+        return dynamicOffsets;
+      }
+      const skipTelemetry = Boolean(options && options.skipTelemetry === true);
+      if (!skipTelemetry && rsExt && typeof rsExt._sanitizeExplicitDynamicOffsets === 'function') {
+        return rsExt._sanitizeExplicitDynamicOffsets(bindGroupId, bindGroupDesc, dynamicOffsets);
+      }
+      const bgCodec = resolveBindGroupCodec();
+      if (bgCodec && typeof bgCodec.sanitizeExplicitDynamicOffsets === 'function') {
+        const useRsExt = Boolean(
+          !skipTelemetry &&
+            rsExt &&
+            rsExt.telemetry &&
+            typeof rsExt._recordTelemetryWarningOnce === 'function'
+        );
+        const handler = useRsExt ? rsExt : this._getFallbackSanitizeHandler(processor, rsExt);
+        return bgCodec.sanitizeExplicitDynamicOffsets(
+          handler,
+          bindGroupId,
+          bindGroupDesc,
+          dynamicOffsets
+        );
+      }
+      return dynamicOffsets;
+    }
+
+    _recordActiveGroupSlot(
+      processor,
+      groupIndex,
+      bindGroupId,
+      bindGroup,
+      bindGroupDesc,
+      dynamicOffsets,
+      options = null
+    ) {
       const ps = processor._presentState;
-      if (!ps || !ps.activeGroupDescs) return;
+      const rsExt =
+        processor && typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : null;
+      const resolvedDesc =
+        bindGroupDesc ||
+        (rsExt && rsExt.bindGroupDescriptors && bindGroupId
+          ? rsExt.bindGroupDescriptors.get(bindGroupId) || null
+          : null);
+      const effectiveOffsets =
+        dynamicOffsets && dynamicOffsets.length > 0 && resolvedDesc && resolvedDesc.dynamicSlotMeta
+          ? this._sanitizeDynamicOffsetsForGroup(
+              processor,
+              rsExt,
+              bindGroupId || 0,
+              resolvedDesc,
+              dynamicOffsets,
+              options
+            )
+          : dynamicOffsets || null;
+      if (!ps || !ps.activeGroupDescs) return effectiveOffsets;
       if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 4) {
         ps.activeGroupIds[groupIndex] = bindGroupId || 0;
         ps.activeGroupBindGroups[groupIndex] = bindGroup || null;
-        ps.activeGroupDescs[groupIndex] = bindGroupDesc || null;
-        ps.activeGroupDynamicOffsets[groupIndex] = dynamicOffsets || null;
+        ps.activeGroupDescs[groupIndex] = resolvedDesc || null;
+        ps.activeGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
       }
+      return effectiveOffsets;
     }
 
     _applyPendingAliasRemappedBindGroups(processor, pass) {
@@ -3285,15 +3961,28 @@
       const remappedDyn = ps.pendingAliasRemappedDynamicOffsets || null;
       ps.pendingAliasRemappedBindGroups = null;
       ps.pendingAliasRemappedDynamicOffsets = null;
+      const rsExt =
+        processor && typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : null;
       for (let g = 0; g < 4; g += 1) {
         const bg = getRemappedBgForSlot(remapped, g);
         if (!bg) continue;
         const origBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
-        const isAutoRemapped = Boolean(origBg && origBg._aliasDesc);
-        const dyn = isAutoRemapped
+        const isAutoRemapped = Boolean(origBg && (origBg._aliasDesc || origBg._remappedForPipeline));
+        let dyn = isAutoRemapped
           ? null
           : getRemappedBgForSlot(remappedDyn, g) ||
             (ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null);
+        if (!isAutoRemapped && dyn && dyn.length > 0) {
+          const gId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
+          const gDesc =
+            (ps.activeGroupDescs ? ps.activeGroupDescs[g] : null) ||
+            (rsExt && rsExt.bindGroupDescriptors && gId
+              ? rsExt.bindGroupDescriptors.get(gId) || null
+              : null);
+          dyn = this._sanitizeDynamicOffsetsForGroup(processor, rsExt, gId, gDesc, dyn);
+        }
         try {
           processor._passSetBindGroup(pass, g, bg, dyn);
           ps.passHasAppliedAliasRemap = true;
@@ -3308,7 +3997,13 @@
       if (!ps) return null;
       const scratch =
         ps.activePassFormatsScratch ||
-        (ps.activePassFormatsScratch = { colorFormats: [], depthFormat: null, sampleCount: 1 });
+        (ps.activePassFormatsScratch = {
+          colorFormats: [],
+          depthFormat: null,
+          sampleCount: 1,
+          depthReadOnly: false,
+          stencilReadOnly: false,
+        });
       const colors = scratch.colorFormats;
       colors.length = 0;
       let sampleCount = 1;
@@ -3359,8 +4054,12 @@
         }
       }
       let depthFormat = null;
+      let depthReadOnly = false;
+      let stencilReadOnly = false;
       const ds = descriptor && descriptor.depthStencilAttachment;
       if (ds && ds.view) {
+        depthReadOnly = Boolean(ds.depthReadOnly === true);
+        stencilReadOnly = Boolean(ds.stencilReadOnly === true);
         depthFormat =
           ds.format ||
           (ds.view && ds.view.format) ||
@@ -3391,6 +4090,8 @@
       }
       scratch.depthFormat = depthFormat;
       scratch.sampleCount = sampleCount;
+      scratch.depthReadOnly = depthReadOnly;
+      scratch.stencilReadOnly = stencilReadOnly;
       ps.activePassFormats = scratch;
       ps.activePipelinePassFormatsChecked = null;
       return scratch;
@@ -3401,7 +4102,13 @@
       if (!ps || !decoded || ps.activePassKind !== 'render') return;
       const scratch =
         ps.activePassFormatsScratch ||
-        (ps.activePassFormatsScratch = { colorFormats: [], depthFormat: null, sampleCount: 1 });
+        (ps.activePassFormatsScratch = {
+          colorFormats: [],
+          depthFormat: null,
+          sampleCount: 1,
+          depthReadOnly: false,
+          stencilReadOnly: false,
+        });
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
       const texMetaMap = (rsExt && rsExt.textureMeta) || processor._textureMeta || null;
       const swapFmt =
@@ -3440,21 +4147,38 @@
         }
       }
       const d = decoded.depthStencil;
-      if (d && !scratch.depthFormat && Number.isInteger(d.textureId) && d.textureId > 0 && d.textureId !== SWAPCHAIN_TEXTURE_ID) {
-        const tm = texMetaMap && texMetaMap.get(d.textureId);
-        const tObj = processor.textures && processor.textures.get(d.textureId);
-        scratch.depthFormat = (d.view && d.view.format) || (tm && tm.format) || (tObj && tObj.format) || null;
-        if (!foundSampleCount) {
-          const sc = (tm && tm.sampleCount) || (tObj && tObj.sampleCount) || 0;
-          if (sc > 0) {
-            sampleCount = sc;
-            foundSampleCount = true;
+      const hasLiveDs = Boolean(
+        d &&
+          Number.isInteger(d.textureId) &&
+          d.textureId > 0 &&
+          d.textureId !== SWAPCHAIN_TEXTURE_ID &&
+          (!ps.activeRenderPassDesc ||
+            (ps.activeRenderPassDesc.depthStencilAttachment &&
+              ps.activeRenderPassDesc.depthStencilAttachment.view))
+      );
+      if (hasLiveDs) {
+        if (!scratch.depthFormat) {
+          const tm = texMetaMap && texMetaMap.get(d.textureId);
+          const tObj = processor.textures && processor.textures.get(d.textureId);
+          scratch.depthFormat = (d.view && d.view.format) || (tm && tm.format) || (tObj && tObj.format) || null;
+          if (!foundSampleCount) {
+            const sc = (tm && tm.sampleCount) || (tObj && tObj.sampleCount) || 0;
+            if (sc > 0) {
+              sampleCount = sc;
+              foundSampleCount = true;
+            }
           }
         }
+        scratch.depthReadOnly = Boolean(d.depthReadOnly === true);
+        scratch.stencilReadOnly = Boolean(d.stencilReadOnly === true);
+      } else if (!d || !d.textureId || d.textureId === SWAPCHAIN_TEXTURE_ID) {
+        scratch.depthReadOnly = false;
+        scratch.stencilReadOnly = false;
       }
       scratch.sampleCount = sampleCount;
       ps.activePassFormats = scratch;
       ps.activePipelinePassFormatsChecked = null;
+      populateActiveRenderPassAttachmentsFromDecoded(processor, ps, decoded);
     }
 
     _resolvePassCompatibleRenderPipeline(processor, pipelineId, basePipeline, rsExt) {
@@ -3495,7 +4219,9 @@
           pipelineId,
           passFormats.colorFormats,
           passFormats.depthFormat,
-          passFormats.sampleCount
+          passFormats.sampleCount,
+          Boolean(passFormats.depthReadOnly),
+          Boolean(passFormats.stencilReadOnly)
         );
       } catch (err) {
         processor._recordOpValidationError('SetPipeline', err);
@@ -3736,7 +4462,15 @@
       passControl
     ) {
       const ps = processor._presentState;
-      this._recordActiveGroupSlot(processor, groupIndex, bindGroupId, bindGroup, bindGroupDesc, dynamicOffsets);
+      const sanitizedOffsets = this._recordActiveGroupSlot(
+        processor,
+        groupIndex,
+        bindGroupId,
+        bindGroup,
+        bindGroupDesc,
+        dynamicOffsets,
+        runCmdFn ? SKIP_TELEMETRY_SANITIZE_OPTS : null
+      );
       const bgCodec = resolveBindGroupCodec();
       const activeId = isCompute ? ps.activeComputePipelineId : ps.activePipelineId;
       const activePipe = isCompute
@@ -3774,7 +4508,7 @@
         if (runCmdFn) {
           runCmdFn(passControl);
         } else if (pass && bindGroup) {
-          processor._passSetBindGroup(pass, groupIndex, bindGroup, dynamicOffsets);
+          processor._passSetBindGroup(pass, groupIndex, bindGroup, sanitizedOffsets);
         }
         return { handled: true, remappedBg: bindGroup, overLimits: false };
       }
@@ -3823,7 +4557,7 @@
           if (runCmdFn) {
             runCmdFn(passControl);
           } else if (pass) {
-            processor._passSetBindGroup(pass, 0, bindGroup, dynamicOffsets);
+            processor._passSetBindGroup(pass, 0, bindGroup, sanitizedOffsets);
           }
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | 1) >>> 0;
           return { handled: true, remappedBg: bindGroup, overLimits: false };
@@ -3994,6 +4728,7 @@
         ps.activeRenderPassDesc = null;
         ps.activeRenderPassIsSwapchain = false;
         ps.passHasAppliedAliasRemap = false;
+        clearActiveRenderPassAttachments(ps);
         clearRenderPassReloadScratch(ps);
         clearRenderPassUsageTracking(ps);
         this._computePassHasPipeline = false;
@@ -4034,17 +4769,30 @@
           processor._recordOpValidationError('SetComputePipeline', err);
         }
       }
+      const rsExt =
+        processor && typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : null;
       const remapped = aliasRes && aliasRes.remappedBindGroups ? aliasRes.remappedBindGroups : null;
       const remappedDyn = aliasRes && aliasRes.remappedDynamicOffsets ? aliasRes.remappedDynamicOffsets : null;
       for (let g = 0; g < 4; g += 1) {
         const origBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
         const bg = getRemappedBgForSlot(remapped, g) || origBg;
         if (!bg) continue;
-        const isAutoRemapped = Boolean(origBg && origBg._aliasDesc);
-        const dyn = isAutoRemapped
+        const isAutoRemapped = Boolean(origBg && (origBg._aliasDesc || origBg._remappedForPipeline));
+        let dyn = isAutoRemapped
           ? null
           : getRemappedBgForSlot(remappedDyn, g) ||
             (ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null);
+        if (!isAutoRemapped && dyn && dyn.length > 0) {
+          const gId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
+          const gDesc =
+            (ps.activeGroupDescs ? ps.activeGroupDescs[g] : null) ||
+            (rsExt && rsExt.bindGroupDescriptors && gId
+              ? rsExt.bindGroupDescriptors.get(gId) || null
+              : null);
+          dyn = this._sanitizeDynamicOffsetsForGroup(processor, rsExt, gId, gDesc, dyn);
+        }
         try {
           processor._passSetBindGroup(newPass, g, bg, dyn);
         } catch (err) {
@@ -4347,6 +5095,24 @@
       const savedExtDesc = ps.activeRenderPassDesc;
       const savedIsSwapchain = isSwapchainPass;
       const savedFormats = ps.activePassFormats;
+      let savedRsTargetW = 0;
+      let savedRsTargetH = 0;
+      let savedRsTargetSizeObj = null;
+      if (canReopenExtension && rsExt && rsExt._activePassTargetSize) {
+        const ts = rsExt._activePassTargetSize;
+        if (
+          typeof ts.width === 'number' &&
+          typeof ts.height === 'number' &&
+          Number.isFinite(ts.width) &&
+          Number.isFinite(ts.height) &&
+          ts.width >= 1 &&
+          ts.height >= 1
+        ) {
+          savedRsTargetW = Math.floor(ts.width);
+          savedRsTargetH = Math.floor(ts.height);
+          savedRsTargetSizeObj = ts;
+        }
+      }
 
       if (oldPass) {
         try {
@@ -4364,10 +5130,15 @@
       let aliasRes = null;
       if (resolveAliases && processor._passAliasResolver && typeof processor._passAliasResolver.resolvePassAliases === 'function') {
         try {
+          const activeAtts =
+            ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
+              ? ps.activeRenderPassAttachments
+              : null;
           aliasRes = processor._passAliasResolver.resolvePassAliases(
             ps.encoder,
             aliasDescs,
-            ps.activeGroupDynamicOffsets
+            ps.activeGroupDynamicOffsets,
+            activeAtts
           );
           this._passAliasResolutions += 1;
         } catch (err) {
@@ -4420,6 +5191,7 @@
         savedIb.buffer = null;
         ps.activePass = null;
         ps.activePassKind = null;
+        clearActiveRenderPassAttachments(ps);
         processor._resetActivePassState();
         return out;
       }
@@ -4432,11 +5204,24 @@
       processor._resetActivePassState();
 
       if (rsExt) {
-        if (rsExt._activePass === oldPass) {
+        if (canReopenExtension) {
+          rsExt._activePass = newPass;
+          if (savedRsTargetW > 0 && savedRsTargetH > 0) {
+            if (rsExt._activePassTargetSizeSlot) {
+              rsExt._activePassTargetSizeSlot.width = savedRsTargetW;
+              rsExt._activePassTargetSizeSlot.height = savedRsTargetH;
+              rsExt._activePassTargetSize = rsExt._activePassTargetSizeSlot;
+            } else {
+              rsExt._activePassTargetSize = savedRsTargetSizeObj;
+            }
+          }
+        } else if (rsExt._activePass === oldPass) {
           rsExt._activePass = newPass;
         }
         if (typeof rsExt._resetPassState === 'function') {
-          rsExt._resetPassState(newPass, 'render');
+          rsExt._resetPassState(null);
+        } else if (rsExt._passState) {
+          rsExt._passState.pass = null;
         }
       }
 
@@ -4522,19 +5307,14 @@
           ? null
           : getRemappedBgForSlot(remappedDyn, g) ||
             (ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null);
-        if (
-          !isAutoRemapped &&
-          !getRemappedBgForSlot(remappedDyn, g) &&
-          dyn &&
-          dyn.length > 0 &&
-          rsExt &&
-          typeof rsExt._sanitizeExplicitDynamicOffsets === 'function'
-        ) {
-          const gDesc = ps.activeGroupDescs ? ps.activeGroupDescs[g] : null;
+        if (!isAutoRemapped && dyn && dyn.length > 0) {
           const gId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
-          if (gDesc && gDesc.dynamicSlotMeta) {
-            dyn = rsExt._sanitizeExplicitDynamicOffsets(gId, gDesc, dyn);
-          }
+          const gDesc =
+            (ps.activeGroupDescs ? ps.activeGroupDescs[g] : null) ||
+            (rsExt && rsExt.bindGroupDescriptors && gId
+              ? rsExt.bindGroupDescriptors.get(gId) || null
+              : null);
+          dyn = this._sanitizeDynamicOffsetsForGroup(processor, rsExt, gId, gDesc, dyn);
         }
         try {
           processor._passSetBindGroup(newPass, g, bg, dyn);
@@ -4563,7 +5343,14 @@
       let needsWithinDrawAlias = false;
       if (hasResolver && (needsCrossDrawSplit || ps.aliasResolvedGen !== ps.bindGroupStateGen)) {
         const aliasMask = detectPotentialPassAliasMask(descs);
-        if (aliasMask !== 0 && canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask)) {
+        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
+          descs,
+          ps.activeRenderPassAttachments
+        );
+        if (
+          (aliasMask !== 0 || hasAttConflict) &&
+          canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask, hasAttConflict)
+        ) {
           needsWithinDrawAlias = true;
         } else if (!needsCrossDrawSplit) {
           ps.aliasResolvedGen = ps.bindGroupStateGen;
@@ -4608,7 +5395,14 @@
       }
       const descs = populateActiveAliasGroupDescs(ps);
       const aliasMask = detectPotentialPassAliasMask(descs);
-      if (aliasMask === 0 || !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask)) {
+      const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
+        descs,
+        ps.activeRenderPassAttachments
+      );
+      if (
+        (aliasMask === 0 && !hasAttConflict) ||
+        !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask, hasAttConflict)
+      ) {
         ps.aliasResolvedGen = ps.bindGroupStateGen;
         return ps.activePass;
       }
@@ -4633,6 +5427,7 @@
         ps.activeRenderPassDesc = null;
         ps.activeRenderPassIsSwapchain = false;
         ps.passHasAppliedAliasRemap = false;
+        clearActiveRenderPassAttachments(ps);
         clearRenderPassReloadScratch(ps);
         clearRenderPassUsageTracking(ps);
         this._computePassHasPipeline = false;
@@ -4665,6 +5460,7 @@
       ) {
         processor._textureTwins.refreshPendingTwins(ps.encoder);
       }
+      populateSwapchainRenderPassAttachment(processor, ps);
       if (
         processor._passAliasResolver &&
         typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
@@ -4672,12 +5468,28 @@
       ) {
         const aliasDescs = populateActiveAliasGroupDescs(ps);
         const aliasMask = detectPotentialPassAliasMask(aliasDescs);
-        if (canResolverHandleAliasOnEncoder(processor._passAliasResolver, ps.encoder, aliasMask)) {
+        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
+          aliasDescs,
+          ps.activeRenderPassAttachments
+        );
+        if (
+          canResolverHandleAliasOnEncoder(
+            processor._passAliasResolver,
+            ps.encoder,
+            aliasMask,
+            hasAttConflict
+          )
+        ) {
           try {
+            const activeAtts =
+              ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
+                ? ps.activeRenderPassAttachments
+                : null;
             const aliasRes = processor._passAliasResolver.resolvePassAliases(
               ps.encoder,
               aliasDescs,
-              ps.activeGroupDynamicOffsets
+              ps.activeGroupDynamicOffsets,
+              activeAtts
             );
             this._passAliasResolutions += 1;
             ps.aliasResolvedGen = ps.bindGroupStateGen;
@@ -4743,6 +5555,7 @@
       if (!pass) {
         ps.activePass = null;
         ps.activePassKind = null;
+        clearActiveRenderPassAttachments(ps);
         processor._resetActivePassState();
         return null;
       }
@@ -4761,11 +5574,19 @@
         'bgra8unorm';
       const fmtScratch =
         ps.activePassFormatsScratch ||
-        (ps.activePassFormatsScratch = { colorFormats: [], depthFormat: null, sampleCount: 1 });
+        (ps.activePassFormatsScratch = {
+          colorFormats: [],
+          depthFormat: null,
+          sampleCount: 1,
+          depthReadOnly: false,
+          stencilReadOnly: false,
+        });
       fmtScratch.colorFormats.length = 1;
       fmtScratch.colorFormats[0] = swapFmt;
       fmtScratch.depthFormat = null;
       fmtScratch.sampleCount = 1;
+      fmtScratch.depthReadOnly = false;
+      fmtScratch.stencilReadOnly = false;
       ps.activePassFormats = fmtScratch;
       ps.activePipelinePassFormatsChecked = null;
       processor._resetActivePassState();
@@ -4849,6 +5670,7 @@
         ps.activeRenderPassDesc = null;
         ps.activeRenderPassIsSwapchain = false;
         ps.passHasAppliedAliasRemap = false;
+        clearActiveRenderPassAttachments(ps);
         clearRenderPassReloadScratch(ps);
         clearRenderPassUsageTracking(ps);
         this._computePassHasPipeline = false;
@@ -4858,6 +5680,7 @@
       }
       ps.activePass = pass;
       ps.activePassKind = 'compute';
+      clearActiveRenderPassAttachments(ps);
       this._computePassHasPipeline = false;
       ps.computePassHasPipeline = false;
       processor._resetActivePassState();
@@ -4872,6 +5695,7 @@
       if (twins && typeof twins.refreshPendingTwins === 'function') {
         twins.refreshPendingTwins(ps.encoder);
       }
+      populateActiveRenderPassAttachmentsFromDescriptor(processor, ps, descriptor);
       if (
         processor._passAliasResolver &&
         typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
@@ -4879,12 +5703,28 @@
       ) {
         const aliasDescs = populateActiveAliasGroupDescs(ps);
         const aliasMask = detectPotentialPassAliasMask(aliasDescs);
-        if (canResolverHandleAliasOnEncoder(processor._passAliasResolver, ps.encoder, aliasMask)) {
+        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
+          aliasDescs,
+          ps.activeRenderPassAttachments
+        );
+        if (
+          canResolverHandleAliasOnEncoder(
+            processor._passAliasResolver,
+            ps.encoder,
+            aliasMask,
+            hasAttConflict
+          )
+        ) {
           try {
+            const activeAtts =
+              ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
+                ? ps.activeRenderPassAttachments
+                : null;
             const aliasRes = processor._passAliasResolver.resolvePassAliases(
               ps.encoder,
               aliasDescs,
-              ps.activeGroupDynamicOffsets
+              ps.activeGroupDynamicOffsets,
+              activeAtts
             );
             this._passAliasResolutions += 1;
             ps.aliasResolvedGen = ps.bindGroupStateGen;
@@ -4930,6 +5770,7 @@
       if (!pass) {
         ps.activePass = null;
         ps.activePassKind = null;
+        clearActiveRenderPassAttachments(ps);
         processor._resetActivePassState();
         return null;
       }
@@ -5128,6 +5969,97 @@
           processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
         }
         return;
+      }
+      if (isIndexed && !isIndirect && processor._activePassState) {
+        const ib = processor._activePassState.indexBuffer;
+        if (ib && ib.valid) {
+          if (!ib.buffer || ib.buffer.destroyed === true) {
+            this._indexBufferValidationSkips += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName}: bound index buffer is destroyed`
+            );
+            return;
+          }
+          if (pipeMeta && pipeMeta.stripIndexFormat && ib.format !== pipeMeta.stripIndexFormat) {
+            this._indexBufferValidationSkips += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName}: stripIndexFormat '${pipeMeta.stripIndexFormat}' does not match bound index buffer format '${ib.format}'`
+            );
+            return;
+          }
+          if (typeof ib.buffer.size === 'number' && Number.isFinite(ib.buffer.size)) {
+            const elemBytes = ib.format === 'uint32' ? 4 : 2;
+            const ibOff = typeof ib.offset === 'number' && ib.offset >= 0 ? ib.offset : 0;
+            const availFromBuf = Math.max(0, ib.buffer.size - ibOff);
+            const effectiveIbSize =
+              typeof ib.size === 'number' && Number.isFinite(ib.size) && ib.size >= 0
+                ? Math.min(ib.size, availFromBuf)
+                : availFromBuf;
+            const requiredIbBytes = (cmd.firstIndex + cmd.indexCount) * elemBytes;
+            if (requiredIbBytes > effectiveIbSize) {
+              this._indexBufferValidationSkips += 1;
+              processor._skippedDrawCount += 1;
+              if (processor._diagnosticsTracker) {
+                processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+              }
+              processor._recordOpValidationError(
+                drawOpName,
+                `skipped ${drawOpName}: index range [${cmd.firstIndex}, ${cmd.firstIndex + cmd.indexCount}) (${requiredIbBytes}B) exceeds bound index buffer size ${effectiveIbSize}B`
+              );
+              return;
+            }
+          }
+        }
+      }
+      if (
+        ps.specializedActiveKey === null &&
+        pipeMeta &&
+        Array.isArray(pipeMeta.vertexSlotMeta) &&
+        pipeMeta.vertexSlotMeta.length > 0 &&
+        processor._activePassState
+      ) {
+        const aps = processor._activePassState;
+        const vSlots = pipeMeta.vertexSlotMeta;
+        const requireBoundVertexSlots = Boolean(
+          this._everSawSetVertexBuffer ||
+            (typeof GPUDevice !== 'undefined' && processor.device instanceof GPUDevice) ||
+            (processor.device && typeof processor.device.pushErrorScope === 'function')
+        );
+        for (let vi = 0; vi < vSlots.length; vi += 1) {
+          const sm = vSlots[vi];
+          if (!sm) continue;
+          const slotIdx = sm.slot;
+          const vbEntry =
+            slotIdx >= 0 && slotIdx < 8
+              ? aps.vertexBuffers[slotIdx]
+              : aps.extraVertexBuffers
+                ? aps.extraVertexBuffers.get(slotIdx)
+                : null;
+          const isDestroyed = Boolean(vbEntry && vbEntry.buffer && vbEntry.buffer.destroyed === true);
+          const isMissing = !vbEntry || !vbEntry.valid || !vbEntry.buffer;
+          if (isDestroyed || (isMissing && requireBoundVertexSlots)) {
+            this._vertexBufferValidationSkips += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName} on pipeline ${activePipelineId}: required vertex buffer slot ${slotIdx} is unbound or destroyed`
+            );
+            return;
+          }
+        }
       }
       const syncedPass = this._prepareRenderDrawPassSyncAndAliases(processor);
       if (syncedPass) pass = syncedPass;
@@ -8546,13 +9478,18 @@
     createInitialPresentState,
     scanCommandViewPresents,
     resolveCommandInputSlice,
+    BUFFER_USAGE_INDEX,
+    BUFFER_USAGE_VERTEX,
     BUFFER_USAGE_INDIRECT,
     INDIRECT_DRAW_BYTES,
     INDIRECT_DRAW_INDEXED_BYTES,
     INDIRECT_DISPATCH_BYTES,
     DEFAULT_MAX_BIND_GROUPS,
+    DEFAULT_MAX_VERTEX_BUFFERS,
     validateIndirectBufferCommand,
     validateBindGroupSlotAndOffsets,
+    passFormatsEqual,
+    canResolverHandleAliasOnEncoder,
     clampViewportValues,
     clampScissorValues,
   };
