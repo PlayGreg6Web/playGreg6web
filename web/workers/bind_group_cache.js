@@ -409,9 +409,43 @@
       }
     }
 
+    _releaseInvalidatedNode(node) {
+      if (!node) {
+        return;
+      }
+      node.invalidated = true;
+      node.device = null;
+      node.owner = null;
+      node.bindGroup = null;
+      node.resA = null;
+      node.resB = null;
+      node.resources = null;
+    }
+
+    _evictNodesForResource(resource) {
+      if (!isTrackableObject(resource)) {
+        return 0;
+      }
+      const nodes = this._resourceIndex.get(resource);
+      if (nodes === undefined || nodes.size === 0) {
+        return 0;
+      }
+      let evicted = 0;
+      for (const node of nodes) {
+        if (node.inCache) {
+          this._unlinkNode(node);
+          this._releaseInvalidatedNode(node);
+          this._stats.evictions += 1;
+          evicted += 1;
+        }
+      }
+      return evicted;
+    }
+
     _isNodeFresh(node) {
       if (
         !node ||
+        node.invalidated === true ||
         !node.bindGroup ||
         node.bindGroup.destroyed === true ||
         node.deviceEpoch !== this._deviceEpoch
@@ -626,6 +660,7 @@
           }
           // Stale entry (generation bumped, bindGroup destroyed, or backing resource destroyed).
           this._unlinkNode(node);
+          this._releaseInvalidatedNode(node);
           this._stats.staleRejects += 1;
           this._stats.evictions += 1;
           return null;
@@ -728,6 +763,7 @@
         resources: trackedResources || null,
         trackedGens,
         extraTrackedStart: extraTrackedStart !== undefined ? extraTrackedStart : trackedCount,
+        invalidated: false,
         inCache: false,
         bucketPrev: null,
         bucketNext: null,
@@ -1359,19 +1395,72 @@
         return 0;
       }
 
-      const nodes = this._resourceIndex.get(resource);
-      if (nodes === undefined || nodes.size === 0) {
-        return 0;
+      return this._evictNodesForResource(resource);
+    }
+
+    /**
+     * Dynamically tighten or raise the bounded LRU capacity, immediately evicting oldest
+     * entries if the current cache size exceeds `maxEntries`.
+     *
+     * @param {number} maxEntries
+     * @returns {number} Number of entries evicted
+     */
+    setMaxEntries(maxEntries) {
+      if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+        throw new RangeError(`maxEntries must be a positive integer, got ${maxEntries}`);
       }
+      this._maxEntries = maxEntries;
       let evicted = 0;
-      for (const node of nodes) {
-        if (node.inCache) {
-          this._unlinkNode(node);
-          this._stats.evictions += 1;
-          evicted += 1;
-        }
+      while (this._size > this._maxEntries && this._tail !== null) {
+        this._unlinkNode(this._tail);
+        this._stats.evictions += 1;
+        evicted += 1;
       }
       return evicted;
+    }
+
+    /**
+     * Remove a specific cached `GPUBindGroup` in O(1) via its WeakMap node metadata.
+     *
+     * @param {object | null | undefined} bindGroup
+     * @returns {boolean}
+     */
+    deleteByBindGroup(bindGroup) {
+      if (!isTrackableObject(bindGroup)) {
+        return false;
+      }
+      const node = this._bindGroupMeta.get(bindGroup);
+      if (!node || !node.inCache) {
+        return false;
+      }
+      this._unlinkNode(node);
+      this._stats.evictions += 1;
+      return true;
+    }
+
+    /**
+     * Zero-allocation sweep of the LRU list that eagerly unlinks and releases any cached
+     * `GPUBindGroup` whose owner or referenced resources have been destroyed or bumped.
+     *
+     * @returns {number} Number of pruned entries
+     */
+    pruneDestroyed() {
+      if (this._size === 0) {
+        return 0;
+      }
+      let pruned = 0;
+      let cur = this._head;
+      while (cur !== null) {
+        const next = cur.lruNext;
+        if (!this._isNodeFresh(cur)) {
+          this._unlinkNode(cur);
+          this._releaseInvalidatedNode(cur);
+          this._stats.evictions += 1;
+          pruned += 1;
+        }
+        cur = next;
+      }
+      return pruned;
     }
 
     /**
@@ -1386,6 +1475,7 @@
         cur.bucketNext = null;
         cur.lruPrev = null;
         cur.lruNext = null;
+        this._releaseInvalidatedNode(cur);
         cur = next;
       }
       this._buckets.clear();

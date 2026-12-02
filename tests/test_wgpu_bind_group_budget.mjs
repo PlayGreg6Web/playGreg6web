@@ -332,16 +332,16 @@ function createMockWebGpu() {
 }
 
 test('WgpuBindGroupBudget: defaults, profile scaling, LRU eviction, idle guard, replay guard, and per-layout census', () => {
-  assert.equal(DEFAULT_LIVE_BIND_GROUP_BUDGET, 32768);
-  assert.equal(BALANCED_LIVE_BIND_GROUP_BUDGET, 24576);
-  assert.equal(LOW_RAM_LIVE_BIND_GROUP_BUDGET, 16384);
+  assert.equal(DEFAULT_LIVE_BIND_GROUP_BUDGET, 4096);
+  assert.equal(BALANCED_LIVE_BIND_GROUP_BUDGET, 3072);
+  assert.equal(LOW_RAM_LIVE_BIND_GROUP_BUDGET, 2048);
   assert.equal(DEFAULT_MIN_IDLE_FRAMES, 2);
   assert.equal(globalThis.PlayGta6WgpuBindGroupBudget.WgpuBindGroupBudget, WgpuBindGroupBudget);
 
-  assert.equal(resolveLiveBindGroupBudget({ memoryProfile: 'default' }), 32768);
-  assert.equal(resolveLiveBindGroupBudget({ memoryProfile: 'low-ram' }), 16384);
-  assert.equal(resolveLiveBindGroupBudget({ memoryProfile: '16gb' }), 16384);
-  assert.equal(resolveLiveBindGroupBudget({ perfProfileName: 'balanced' }), 24576);
+  assert.equal(resolveLiveBindGroupBudget({ memoryProfile: 'default' }), 4096);
+  assert.equal(resolveLiveBindGroupBudget({ memoryProfile: 'low-ram' }), 2048);
+  assert.equal(resolveLiveBindGroupBudget({ memoryProfile: '16gb' }), 2048);
+  assert.equal(resolveLiveBindGroupBudget({ perfProfileName: 'balanced' }), 3072);
   assert.equal(resolveLiveBindGroupBudget({ maxLiveBindGroups: 1234 }), 1234);
 
   const budget = createWgpuBindGroupBudget({ maxLiveBindGroups: 3, minIdleFrames: 2 });
@@ -711,5 +711,5 @@ test('wgpu_bind_group_budget.js loads cleanly via classic Web Worker importScrip
   });
   assert.ok(vmCtx.PlayGta6WgpuBindGroupBudget);
   assert.equal(typeof vmCtx.PlayGta6WgpuBindGroupBudget.WgpuBindGroupBudget, 'function');
-  assert.equal(vmCtx.PlayGta6WgpuBindGroupBudget.DEFAULT_LIVE_BIND_GROUP_BUDGET, 32768);
+  assert.equal(vmCtx.PlayGta6WgpuBindGroupBudget.DEFAULT_LIVE_BIND_GROUP_BUDGET, 4096);
 });

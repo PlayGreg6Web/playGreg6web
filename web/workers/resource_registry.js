@@ -403,6 +403,28 @@
   const RESOURCE_KINDS = Object.freeze(Object.values(RESOURCE_KIND));
   const VALID_KIND_SET = new Set(RESOURCE_KINDS);
 
+  // Compact numeric dependency keys (`depKindCode * 2^32 + handle`) for zero-alloc reverse
+  // bind-group invalidation when buffers, textures, views, samplers, layouts, or pipelines
+  // are retired, destroyed, evicted, or re-created (#2419 / #663).
+  const BG_DEP_KEY_STRIDE = 0x100000000;
+  const BG_DEP_KIND_CODE = Object.freeze({
+    [RESOURCE_KIND.BUFFER]: 1,
+    [RESOURCE_KIND.TEXTURE]: 2,
+    [RESOURCE_KIND.TEXTURE_VIEW]: 3,
+    [RESOURCE_KIND.SAMPLER]: 4,
+    [RESOURCE_KIND.BIND_GROUP_LAYOUT]: 5,
+    [RESOURCE_KIND.RENDER_PIPELINE]: 6,
+    [RESOURCE_KIND.COMPUTE_PIPELINE]: 7,
+  });
+
+  function makeBindGroupDepKey(kind, handle) {
+    const code = BG_DEP_KIND_CODE[kind];
+    if (code === undefined) {
+      return -1;
+    }
+    return code * BG_DEP_KEY_STRIDE + (handle >>> 0);
+  }
+
   // Per-category VRAM accounting buckets (W300, #1077/#1207).
   const VRAM_KIND = Object.freeze({
     BUFFER: 'buffer',
@@ -1671,6 +1693,8 @@
         onPressureChange = null,
         onDestroyError = null,
         onSanitizeWarning = null,
+        bindGroupCache = null,
+        onResourceInvalidated = null,
       } = options;
 
       const resolvedPerfProfile =
@@ -1732,6 +1756,18 @@
       }
       if (onSanitizeWarning !== null && typeof onSanitizeWarning !== 'function') {
         throw new TypeError('onSanitizeWarning must be a function when provided');
+      }
+      if (
+        bindGroupCache !== null &&
+        (typeof bindGroupCache !== 'object' ||
+          typeof bindGroupCache.invalidateResource !== 'function')
+      ) {
+        throw new TypeError(
+          'bindGroupCache must be an object with invalidateResource() when provided'
+        );
+      }
+      if (onResourceInvalidated !== null && typeof onResourceInvalidated !== 'function') {
+        throw new TypeError('onResourceInvalidated must be a function when provided');
       }
 
       this._perfProfile = resolvedPerfProfile;
@@ -1891,6 +1927,300 @@
       this._rgba8unormTextures = 0;
       this._peakLiveTextures = 0;
       this._peakLiveBuffers = 0;
+
+      // Zero-alloc numeric reverse dependency tracking for registered bind groups & optional
+      // invalidation listeners / attached BindGroupCache instances (#2419 / #663).
+      /** @type {Map<number, number | Array<number>>} */
+      this._bgToDepKeys = new Map();
+      /** @type {Map<number, number | Set<number>>} */
+      this._depKeyToBgHandles = new Map();
+      this._prunedBindGroups = 0;
+      /** @type {Set<object> | null} */
+      this._boundBindGroupCaches = bindGroupCache ? new Set([bindGroupCache]) : null;
+      /** @type {Set<Function> | null} */
+      this._invalidationListeners = onResourceInvalidated ? new Set([onResourceInvalidated]) : null;
+    }
+
+    /**
+     * Attach a `BindGroupCache` so retiring, destroying, overwriting, or evicting any
+     * buffer, texture, textureView, sampler, layout, or pipeline immediately invalidates
+     * cached bind groups referencing that GPU object.
+     *
+     * @param {object} cache
+     * @returns {boolean}
+     */
+    attachBindGroupCache(cache) {
+      if (!cache || typeof cache !== 'object' || typeof cache.invalidateResource !== 'function') {
+        throw new TypeError('attachBindGroupCache requires an object with invalidateResource()');
+      }
+      if (this._boundBindGroupCaches === null) {
+        this._boundBindGroupCaches = new Set();
+      }
+      const before = this._boundBindGroupCaches.size;
+      this._boundBindGroupCaches.add(cache);
+      return this._boundBindGroupCaches.size > before;
+    }
+
+    /**
+     * Detach a previously attached `BindGroupCache`.
+     *
+     * @param {object} cache
+     * @returns {boolean}
+     */
+    detachBindGroupCache(cache) {
+      if (this._boundBindGroupCaches === null) {
+        return false;
+      }
+      const deleted = this._boundBindGroupCaches.delete(cache);
+      if (this._boundBindGroupCaches.size === 0) {
+        this._boundBindGroupCaches = null;
+      }
+      return deleted;
+    }
+
+    /**
+     * Register a listener invoked with `(kind, handle, resource, reason)` whenever a tracked
+     * resource is retired, destroyed, evicted, or re-created at a handle.
+     *
+     * @param {(kind: string, handle: number, resource: object | null, reason: string) => void} listener
+     * @returns {boolean}
+     */
+    addResourceInvalidationListener(listener) {
+      if (typeof listener !== 'function') {
+        throw new TypeError('addResourceInvalidationListener requires a function');
+      }
+      if (this._invalidationListeners === null) {
+        this._invalidationListeners = new Set();
+      }
+      const before = this._invalidationListeners.size;
+      this._invalidationListeners.add(listener);
+      return this._invalidationListeners.size > before;
+    }
+
+    /**
+     * Remove a previously registered resource invalidation listener.
+     *
+     * @param {Function} listener
+     * @returns {boolean}
+     */
+    removeResourceInvalidationListener(listener) {
+      if (this._invalidationListeners === null) {
+        return false;
+      }
+      const deleted = this._invalidationListeners.delete(listener);
+      if (this._invalidationListeners.size === 0) {
+        this._invalidationListeners = null;
+      }
+      return deleted;
+    }
+
+    _addBindGroupDepEdge(depKey, bgHandle) {
+      const existing = this._depKeyToBgHandles.get(depKey);
+      if (existing === undefined) {
+        this._depKeyToBgHandles.set(depKey, bgHandle);
+        return;
+      }
+      if (typeof existing === 'number') {
+        if (existing === bgHandle) {
+          return;
+        }
+        const set = new Set();
+        set.add(existing);
+        set.add(bgHandle);
+        this._depKeyToBgHandles.set(depKey, set);
+        return;
+      }
+      existing.add(bgHandle);
+    }
+
+    _removeBindGroupDepEdge(depKey, bgHandle) {
+      const existing = this._depKeyToBgHandles.get(depKey);
+      if (existing === undefined) {
+        return;
+      }
+      if (typeof existing === 'number') {
+        if (existing === bgHandle) {
+          this._depKeyToBgHandles.delete(depKey);
+        }
+        return;
+      }
+      existing.delete(bgHandle);
+      if (existing.size === 0) {
+        this._depKeyToBgHandles.delete(depKey);
+      } else if (existing.size === 1) {
+        this._depKeyToBgHandles.set(depKey, existing.values().next().value);
+      }
+    }
+
+    _unlinkBindGroupDeps(bgHandle) {
+      if (this._bgToDepKeys.size === 0) {
+        return;
+      }
+      const deps = this._bgToDepKeys.get(bgHandle);
+      if (deps === undefined) {
+        return;
+      }
+      this._bgToDepKeys.delete(bgHandle);
+      if (typeof deps === 'number') {
+        this._removeBindGroupDepEdge(deps, bgHandle);
+        return;
+      }
+      for (let i = 0; i < deps.length; i += 1) {
+        this._removeBindGroupDepEdge(deps[i], bgHandle);
+      }
+    }
+
+    /**
+     * Associate a registered bind group handle with numeric `(kind, handle)` dependencies so
+     * retiring, destroying, evicting, or overwriting any referenced buffer, texture, view,
+     * sampler, layout, or pipeline immediately prunes the dependent bind group.
+     *
+     * @param {number} bgHandle
+     * @param {Array<{ kind: string, handle: number } | number>} dependencies
+     * @returns {number} Number of unique dependency edges recorded
+     */
+    trackBindGroupDependencies(bgHandle, dependencies) {
+      assertValidHandle(bgHandle);
+      this._unlinkBindGroupDeps(bgHandle);
+      if (!Array.isArray(dependencies) || dependencies.length === 0) {
+        return 0;
+      }
+      let firstDep = -1;
+      let depList = null;
+      for (let i = 0; i < dependencies.length; i += 1) {
+        const raw = dependencies[i];
+        let depKey = -1;
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw >= BG_DEP_KEY_STRIDE) {
+          depKey = raw;
+        } else if (raw && typeof raw === 'object' && typeof raw.kind === 'string') {
+          const h = raw.handle;
+          if (typeof h === 'number' && Number.isSafeInteger(h) && h >= 0) {
+            depKey = makeBindGroupDepKey(raw.kind, h);
+          }
+        }
+        if (depKey < 0) {
+          continue;
+        }
+        if (firstDep === -1) {
+          firstDep = depKey;
+          continue;
+        }
+        if (depList === null) {
+          if (depKey === firstDep) {
+            continue;
+          }
+          depList = [firstDep, depKey];
+          continue;
+        }
+        let dup = false;
+        for (let j = 0; j < depList.length; j += 1) {
+          if (depList[j] === depKey) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) {
+          depList.push(depKey);
+        }
+      }
+      if (firstDep === -1) {
+        return 0;
+      }
+      if (depList === null) {
+        this._bgToDepKeys.set(bgHandle, firstDep);
+        this._addBindGroupDepEdge(firstDep, bgHandle);
+        return 1;
+      }
+      this._bgToDepKeys.set(bgHandle, depList);
+      for (let i = 0; i < depList.length; i += 1) {
+        this._addBindGroupDepEdge(depList[i], bgHandle);
+      }
+      return depList.length;
+    }
+
+    /**
+     * Immediately retire any registered `bindGroup` entries referencing `(kind, handle)`.
+     *
+     * @param {string} kind
+     * @param {number} handle
+     * @returns {number} Number of dependent bind groups pruned
+     */
+    pruneBindGroupsForResource(kind, handle) {
+      if (this._depKeyToBgHandles.size === 0) {
+        return 0;
+      }
+      const depKey = makeBindGroupDepKey(kind, handle);
+      if (depKey < 0) {
+        return 0;
+      }
+      const stored = this._depKeyToBgHandles.get(depKey);
+      if (stored === undefined) {
+        return 0;
+      }
+      this._depKeyToBgHandles.delete(depKey);
+      let pruned = 0;
+      if (typeof stored === 'number') {
+        this._unlinkBindGroupDeps(stored);
+        if (this.retire(RESOURCE_KIND.BIND_GROUP, stored)) {
+          this._prunedBindGroups += 1;
+          pruned = 1;
+        }
+        return pruned;
+      }
+      for (const bgHandle of stored) {
+        this._unlinkBindGroupDeps(bgHandle);
+        if (this.retire(RESOURCE_KIND.BIND_GROUP, bgHandle)) {
+          this._prunedBindGroups += 1;
+          pruned += 1;
+        }
+      }
+      return pruned;
+    }
+
+    _invalidateAttachedBindGroupCachesForObject(resource) {
+      if (
+        this._boundBindGroupCaches === null ||
+        !resource ||
+        typeof resource !== 'object'
+      ) {
+        return;
+      }
+      for (const cache of this._boundBindGroupCaches) {
+        try {
+          cache.invalidateResource(resource);
+        } catch {
+          // Never let cache invalidation hooks disrupt resource lifecycle.
+        }
+      }
+    }
+
+    _notifyResourceInvalidated(kind, handle, resource, reason) {
+      if (
+        this._depKeyToBgHandles.size === 0 &&
+        this._boundBindGroupCaches === null &&
+        this._invalidationListeners === null
+      ) {
+        return;
+      }
+      if (
+        kind !== RESOURCE_KIND.BIND_GROUP &&
+        reason !== 'register' &&
+        this._depKeyToBgHandles.size > 0
+      ) {
+        this.pruneBindGroupsForResource(kind, handle);
+      }
+      if (reason !== 'register' && reason !== 'recreate') {
+        this._invalidateAttachedBindGroupCachesForObject(resource);
+      }
+      if (this._invalidationListeners !== null) {
+        for (const listener of this._invalidationListeners) {
+          try {
+            listener(kind, handle, resource || null, reason);
+          } catch {
+            // Isolate external listener failures from GPU resource teardown.
+          }
+        }
+      }
     }
 
     /**
@@ -2100,7 +2430,7 @@
       }
     }
 
-    _cleanupKindMetadata(kind, handle, entry) {
+    _cleanupKindMetadata(kind, handle, entry, reason = 'retire') {
       if (kind === RESOURCE_KIND.BUFFER) {
         this._bufferMeta.delete(handle);
       } else if (kind === RESOURCE_KIND.TEXTURE) {
@@ -2123,7 +2453,10 @@
             }
           }
         }
+      } else if (kind === RESOURCE_KIND.BIND_GROUP) {
+        this._unlinkBindGroupDeps(handle);
       }
+      this._notifyResourceInvalidated(kind, handle, entry ? entry.resource : null, reason);
     }
 
     _peek(kind, handle) {
@@ -2151,7 +2484,7 @@
       table.delete(handle);
       this._clearFastSlot(kind, handle, table);
       this._markHandleStale(kind, handle);
-      this._cleanupKindMetadata(kind, handle, entry);
+      this._cleanupKindMetadata(kind, handle, entry, 'evict');
 
       const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
       const vramKind = entry.vramKind || VRAM_KIND.OTHER;
@@ -2377,6 +2710,9 @@
             const viewMeta = this._viewMetadata.get(cached.view);
             if (viewMeta) {
               viewMeta.invalidated = true;
+            }
+            if (this._boundBindGroupCaches !== null) {
+              this._invalidateAttachedBindGroupCachesForObject(cached.view);
             }
             if (countedViews === null) {
               invalidatedCount += 1;
@@ -2714,8 +3050,24 @@
 
       table.set(handle, entry);
       this._setFastSlot(kind, handle, resource);
-      this._retiredHandlesByKind[kind].delete(handle);
+      const wasPreviouslyRetired = this._retiredHandlesByKind[kind].delete(handle);
       this._updatePeakLiveCounts(kind);
+
+      if (kind === RESOURCE_KIND.BIND_GROUP) {
+        if (Array.isArray(meta.dependencies) && meta.dependencies.length > 0) {
+          this.trackBindGroupDependencies(handle, meta.dependencies);
+        }
+      } else if (
+        BG_DEP_KIND_CODE[kind] !== undefined &&
+        (wasPreviouslyRetired || this._invalidationListeners !== null)
+      ) {
+        this._notifyResourceInvalidated(
+          kind,
+          handle,
+          resource,
+          wasPreviouslyRetired ? 'recreate' : 'register'
+        );
+      }
 
       if (kind === RESOURCE_KIND.TEXTURE) {
         const autoMeta = this._maybeBuildTextureMetaFromRegistration(
@@ -3917,7 +4269,7 @@
       table.delete(handle);
       this._clearFastSlot(kind, handle, table);
       this._markHandleStale(kind, handle);
-      this._cleanupKindMetadata(kind, handle, entry);
+      this._cleanupKindMetadata(kind, handle, entry, 'retire');
 
       const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
       const vramKind = entry.vramKind || VRAM_KIND.OTHER;
@@ -3969,7 +4321,7 @@
       table.delete(handle);
       this._clearFastSlot(kind, handle, table);
       this._markHandleStale(kind, handle);
-      this._cleanupKindMetadata(kind, handle, entry);
+      this._cleanupKindMetadata(kind, handle, entry, 'destroy');
 
       const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
       const vramKind = entry.vramKind || VRAM_KIND.OTHER;
@@ -4621,6 +4973,7 @@
         r8unormTextures: sanitizeNonNegativeCounter(this._r8unormTextures),
         rgba8unormTextures: sanitizeNonNegativeCounter(this._rgba8unormTextures),
         cachedViewCount,
+        prunedBindGroups: sanitizeNonNegativeCounter(this._prunedBindGroups),
       };
     }
 
@@ -4674,6 +5027,7 @@
       this._textureRecreations = 0;
       this._r8unormTextures = 0;
       this._rgba8unormTextures = 0;
+      this._prunedBindGroups = 0;
 
       return this.getStats();
     }
@@ -4735,6 +5089,19 @@
       this._defaultTextureViews.clear();
       this._linkedViewHandlesByTexture.clear();
       this._activeTextureGeneration.clear();
+      this._bgToDepKeys.clear();
+      this._depKeyToBgHandles.clear();
+      if (this._boundBindGroupCaches !== null) {
+        for (const cache of this._boundBindGroupCaches) {
+          if (cache && typeof cache.clear === 'function') {
+            try {
+              cache.clear();
+            } catch {
+              // Isolate external cache clear errors during registry teardown.
+            }
+          }
+        }
+      }
 
       const toDestroy = [];
       for (let i = 0; i < RESOURCE_KINDS.length; i += 1) {
@@ -4835,6 +5202,8 @@
     UNIFORM_BUFFER_MIN_BYTES,
     RESOURCE_KIND,
     RESOURCE_KINDS,
+    BG_DEP_KIND_CODE,
+    makeBindGroupDepKey,
     VRAM_KIND,
     VRAM_KINDS,
     VRAM_PRESSURE_TIER,
@@ -4893,6 +5262,8 @@
       UNIFORM_BUFFER_MIN_BYTES,
       RESOURCE_KIND,
       RESOURCE_KINDS,
+      BG_DEP_KIND_CODE,
+      makeBindGroupDepKey,
       VRAM_KIND,
       VRAM_KINDS,
       VRAM_PRESSURE_TIER,

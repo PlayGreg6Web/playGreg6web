@@ -12,13 +12,45 @@
 // validation errors.
 
 (function (root) {
-  const DEFAULT_LIVE_BIND_GROUP_BUDGET = 32768;
-  const BALANCED_LIVE_BIND_GROUP_BUDGET = 24576;
-  const LOW_RAM_LIVE_BIND_GROUP_BUDGET = 16384;
+  const DEFAULT_LIVE_BIND_GROUP_BUDGET = 4096;
+  const BALANCED_LIVE_BIND_GROUP_BUDGET = 3072;
+  const LOW_RAM_LIVE_BIND_GROUP_BUDGET = 2048;
   const DEFAULT_MIN_IDLE_FRAMES = 2;
   const DEFAULT_TOP_LAYOUTS_LIMIT = 8;
   const MAX_TRACKED_LAYOUT_STATS = 4096;
-  const DEFAULT_MAX_EVICTED_IDS = 65536;
+  const DEFAULT_MAX_EVICTED_IDS = 16384;
+  const DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS = 512;
+
+  // Compact numeric dependency-key encoding (`depKind * 2^32 + resourceId`) for zero-alloc
+  // O(1 + k) immediate bind-group pruning when buffers, textures, views, samplers, layouts,
+  // or pipelines are destroyed or recreated (#2419 / #663).
+  const BG_DEP_KEY_STRIDE = 0x100000000;
+  const BG_DEP_KIND_ALL = 0;
+  const BG_DEP_KIND_BUFFER = 1;
+  const BG_DEP_KIND_TEXTURE = 2;
+  const BG_DEP_KIND_SAMPLER = 3;
+  const BG_DEP_KIND_LAYOUT = 4;
+  const BG_DEP_KIND_PIPELINE = 5;
+  const BG_DEP_KIND_TEXTURE_VIEW = 6;
+
+  const BIND_RESOURCE_TYPE_BUFFER = 0;
+  const BIND_RESOURCE_TYPE_TEXTURE_VIEW = 1;
+  const BIND_RESOURCE_TYPE_SAMPLER = 2;
+  const MAX_CREATE_BIND_GROUP2_ENTRIES = 4096;
+
+  const REGISTRY_KIND_TO_DEP_KIND = Object.freeze({
+    buffer: BG_DEP_KIND_BUFFER,
+    texture: BG_DEP_KIND_TEXTURE,
+    textureView: BG_DEP_KIND_TEXTURE_VIEW,
+    sampler: BG_DEP_KIND_SAMPLER,
+    bindGroupLayout: BG_DEP_KIND_LAYOUT,
+    renderPipeline: BG_DEP_KIND_PIPELINE,
+    computePipeline: BG_DEP_KIND_PIPELINE,
+  });
+
+  function makeBgDepKey(depKind, resourceId) {
+    return depKind * BG_DEP_KEY_STRIDE + (resourceId >>> 0);
+  }
 
   function isLowRamProfileName(name) {
     if (typeof name !== 'string' || name.length === 0) {
@@ -117,9 +149,29 @@
       // Per-layout census: layoutId -> { layoutId, live, peakLive, evicted, recreated }.
       this._layoutStats = new Map();
 
+      // Zero-alloc numeric reverse dependency index for immediate dead bind-group pruning:
+      // _bgToDeps: bgId -> depKey | number[]
+      // _depToBgs: depKey -> bgId | Set<number>
+      this._bgToDeps = new Map();
+      this._depToBgs = new Map();
+
+      // Bounded LRU of GPU-object-free rebuild templates for resource-pruned or replay-less
+      // evicted bind groups so placed-texture re-materialization transparently rebuilds without
+      // pinning destroyed GPUBindGroup/GPUTexture/GPUBuffer objects.
+      const explicitMaxRebuild =
+        typeof opts.maxPrunedRebuildDescriptors === 'number' &&
+        Number.isFinite(opts.maxPrunedRebuildDescriptors) &&
+        opts.maxPrunedRebuildDescriptors >= 0
+          ? Math.floor(opts.maxPrunedRebuildDescriptors)
+          : DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS;
+      this._maxPrunedRebuildDescriptors = explicitMaxRebuild;
+      this._prunedRebuildDescriptors = new Map();
+      this._onPrune = typeof opts.onPrune === 'function' ? opts.onPrune : null;
+
       // Cumulative counters.
       this._peakLive = 0;
       this._evicted = 0;
+      this._pruned = 0;
       this._recreated = 0;
       this._evictionPasses = 0;
       this._skippedNoReplay = 0;
@@ -157,8 +209,24 @@
       return this._evicted;
     }
 
+    get pruned() {
+      return this._pruned;
+    }
+
+    get trackedDependencyCount() {
+      return this._depToBgs.size;
+    }
+
+    get prunedRebuildDescriptorCount() {
+      return this._prunedRebuildDescriptors.size;
+    }
+
     get recreated() {
       return this._recreated;
+    }
+
+    setPruneHandler(fn) {
+      this._onPrune = typeof fn === 'function' ? fn : null;
     }
 
     get evictedPendingCount() {
@@ -241,6 +309,7 @@
       const lid = sanitizeLayoutId(layoutId);
       const f = this._noteFrame(frame);
       this._evictedIds.delete(id);
+      this._prunedRebuildDescriptors.delete(id);
 
       const existing = this._entries.get(id);
       if (existing !== undefined) {
@@ -370,26 +439,455 @@
     }
 
     /**
+     * Record that a pruned/evicted bind group may be transparently rebuilt on demand.
+     *
+     * @param {number} id
+     * @param {number} [layoutId=0]
+     */
+    markPrunedEvicted(id, layoutId = 0) {
+      if (this._destroyed) {
+        return;
+      }
+      const lid = sanitizeLayoutId(layoutId);
+      this._evictedIds.delete(id);
+      this._evictedIds.set(id, lid);
+      while (this._evictedIds.size > this._maxEvictedIds) {
+        const oldestEvicted = this._evictedIds.keys().next().value;
+        if (oldestEvicted === undefined) break;
+        this._evictedIds.delete(oldestEvicted);
+      }
+    }
+
+    /**
+     * Store a bounded GPU-object-free rebuild template for a pruned or replay-less evicted bind group.
+     *
+     * @param {number} id
+     * @param {object} template
+     */
+    setPrunedRebuildDescriptor(id, template) {
+      if (this._destroyed || this._maxPrunedRebuildDescriptors === 0 || !template) {
+        return;
+      }
+      this._prunedRebuildDescriptors.delete(id);
+      this._prunedRebuildDescriptors.set(id, template);
+      while (this._prunedRebuildDescriptors.size > this._maxPrunedRebuildDescriptors) {
+        const oldest = this._prunedRebuildDescriptors.keys().next().value;
+        if (oldest === undefined) break;
+        this._prunedRebuildDescriptors.delete(oldest);
+      }
+    }
+
+    hasPrunedRebuildDescriptor(id) {
+      return this._prunedRebuildDescriptors.size > 0 && this._prunedRebuildDescriptors.has(id);
+    }
+
+    getPrunedRebuildDescriptor(id) {
+      if (this._prunedRebuildDescriptors.size === 0) {
+        return null;
+      }
+      return this._prunedRebuildDescriptors.get(id) || null;
+    }
+
+    deletePrunedRebuildDescriptor(id) {
+      return this._prunedRebuildDescriptors.delete(id);
+    }
+
+    _addDepEdge(depKey, bgId) {
+      const existing = this._depToBgs.get(depKey);
+      if (existing === undefined) {
+        this._depToBgs.set(depKey, bgId);
+        return;
+      }
+      if (typeof existing === 'number') {
+        if (existing === bgId) {
+          return;
+        }
+        const set = new Set();
+        set.add(existing);
+        set.add(bgId);
+        this._depToBgs.set(depKey, set);
+        return;
+      }
+      existing.add(bgId);
+    }
+
+    _removeDepEdge(depKey, bgId) {
+      if (this._depToBgs.size === 0) {
+        return;
+      }
+      const existing = this._depToBgs.get(depKey);
+      if (existing === undefined) {
+        return;
+      }
+      if (typeof existing === 'number') {
+        if (existing === bgId) {
+          this._depToBgs.delete(depKey);
+        }
+        return;
+      }
+      existing.delete(bgId);
+      if (existing.size === 0) {
+        this._depToBgs.delete(depKey);
+      } else if (existing.size === 1) {
+        this._depToBgs.set(depKey, existing.values().next().value);
+      }
+    }
+
+    /**
+     * Remove all reverse-dependency edges owned by `bgId`.
+     *
+     * @param {number} bgId
+     */
+    unlinkDependencies(bgId) {
+      if (this._bgToDeps.size === 0) {
+        return;
+      }
+      const deps = this._bgToDeps.get(bgId);
+      if (deps === undefined) {
+        return;
+      }
+      this._bgToDeps.delete(bgId);
+      if (typeof deps === 'number') {
+        this._removeDepEdge(deps, bgId);
+        return;
+      }
+      for (let i = 0; i < deps.length; i += 1) {
+        this._removeDepEdge(deps[i], bgId);
+      }
+    }
+
+    /**
+     * Record numeric resource dependencies for `bgId` (zero string allocations).
+     *
+     * @param {number} bgId
+     * @param {number | Array<number | { depKind?: number, kind?: string, id?: number, resourceId?: number }>} depKeys
+     * @returns {number}
+     */
+    recordDependencies(bgId, depKeys) {
+      if (this._destroyed) {
+        return 0;
+      }
+      this.unlinkDependencies(bgId);
+      if (typeof depKeys === 'number') {
+        if (Number.isFinite(depKeys) && depKeys >= BG_DEP_KEY_STRIDE) {
+          this._bgToDeps.set(bgId, depKeys);
+          this._addDepEdge(depKeys, bgId);
+          return 1;
+        }
+        return 0;
+      }
+      if (!Array.isArray(depKeys) || depKeys.length === 0) {
+        return 0;
+      }
+      let firstDep = -1;
+      let depList = null;
+      for (let i = 0; i < depKeys.length; i += 1) {
+        const raw = depKeys[i];
+        let dk = -1;
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw >= BG_DEP_KEY_STRIDE) {
+          dk = raw;
+        } else if (raw && typeof raw === 'object') {
+          const rid =
+            raw.resourceId !== undefined
+              ? raw.resourceId >>> 0
+              : raw.id !== undefined
+                ? raw.id >>> 0
+                : 0;
+          if (rid > 0) {
+            const k =
+              typeof raw.depKind === 'number'
+                ? raw.depKind
+                : typeof raw.kind === 'string' && REGISTRY_KIND_TO_DEP_KIND[raw.kind] !== undefined
+                  ? REGISTRY_KIND_TO_DEP_KIND[raw.kind]
+                  : 0;
+            if (k > 0) {
+              dk = makeBgDepKey(k, rid);
+            }
+          }
+        }
+        if (dk < 0) continue;
+        if (firstDep === -1) {
+          firstDep = dk;
+          continue;
+        }
+        if (depList === null) {
+          if (dk === firstDep) continue;
+          depList = [firstDep, dk];
+          continue;
+        }
+        let dup = false;
+        for (let j = 0; j < depList.length; j += 1) {
+          if (depList[j] === dk) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) {
+          depList.push(dk);
+        }
+      }
+      if (firstDep === -1) {
+        return 0;
+      }
+      if (depList === null) {
+        this._bgToDeps.set(bgId, firstDep);
+        this._addDepEdge(firstDep, bgId);
+        return 1;
+      }
+      this._bgToDeps.set(bgId, depList);
+      for (let i = 0; i < depList.length; i += 1) {
+        this._addDepEdge(depList[i], bgId);
+      }
+      return depList.length;
+    }
+
+    /**
+     * Zero-alloc dependency indexing directly from a binary `CREATE_BIND_GROUP2` packet payload.
+     */
+    recordDependenciesFromCreateBindGroup2(bgId, layoutId, view, payloadOffset, payloadBytes) {
+      if (this._destroyed) {
+        return 0;
+      }
+      this.unlinkDependencies(bgId);
+      if (!view || payloadBytes < 16) {
+        return 0;
+      }
+      let firstDep = -1;
+      let depList = null;
+
+      const addKey = (depKind, resId) => {
+        const rid = resId >>> 0;
+        if (rid === 0) return;
+        const dk = makeBgDepKey(depKind, rid);
+        if (firstDep === -1) {
+          firstDep = dk;
+          return;
+        }
+        if (depList === null) {
+          if (dk === firstDep) return;
+          depList = [firstDep, dk];
+          return;
+        }
+        for (let j = 0; j < depList.length; j += 1) {
+          if (depList[j] === dk) return;
+        }
+        depList.push(dk);
+      };
+
+      const lid = (layoutId !== undefined ? layoutId : view.getUint32(payloadOffset + 4, true)) >>> 0;
+      if (lid > 0) {
+        addKey(BG_DEP_KIND_LAYOUT, lid);
+      }
+      const count = view.getUint32(payloadOffset + 8, true);
+      if (count <= MAX_CREATE_BIND_GROUP2_ENTRIES && 16 + count * 48 <= payloadBytes) {
+        for (let i = 0; i < count; i += 1) {
+          const eo = payloadOffset + 16 + i * 48;
+          const entryType = view.getUint32(eo + 4, true);
+          const resId = view.getUint32(eo + 8, true);
+          if (resId === 0) continue;
+          if (entryType === BIND_RESOURCE_TYPE_BUFFER) {
+            addKey(BG_DEP_KIND_BUFFER, resId);
+          } else if (entryType === BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
+            addKey(BG_DEP_KIND_TEXTURE, resId);
+          } else if (entryType === BIND_RESOURCE_TYPE_SAMPLER) {
+            addKey(BG_DEP_KIND_SAMPLER, resId);
+          }
+        }
+      }
+
+      if (firstDep === -1) {
+        return 0;
+      }
+      if (depList === null) {
+        this._bgToDeps.set(bgId, firstDep);
+        this._addDepEdge(firstDep, bgId);
+        return 1;
+      }
+      this._bgToDeps.set(bgId, depList);
+      for (let i = 0; i < depList.length; i += 1) {
+        this._addDepEdge(depList[i], bgId);
+      }
+      return depList.length;
+    }
+
+    /**
+     * Index numeric dependencies from a bind-group descriptor or stripped rebuild template.
+     */
+    recordDependenciesFromDescriptor(bgId, layoutId, resources) {
+      if (this._destroyed) {
+        return 0;
+      }
+      this.unlinkDependencies(bgId);
+      let firstDep = -1;
+      let depList = null;
+
+      const addKey = (depKind, resId) => {
+        const rid = resId >>> 0;
+        if (rid === 0) return;
+        const dk = makeBgDepKey(depKind, rid);
+        if (firstDep === -1) {
+          firstDep = dk;
+          return;
+        }
+        if (depList === null) {
+          if (dk === firstDep) return;
+          depList = [firstDep, dk];
+          return;
+        }
+        for (let j = 0; j < depList.length; j += 1) {
+          if (depList[j] === dk) return;
+        }
+        depList.push(dk);
+      };
+
+      if (layoutId > 0) {
+        addKey(BG_DEP_KIND_LAYOUT, layoutId);
+      }
+      if (Array.isArray(resources)) {
+        for (let i = 0; i < resources.length; i += 1) {
+          const r = resources[i];
+          if (!r) continue;
+          if (r.planeTextureId > 0) addKey(BG_DEP_KIND_TEXTURE, r.planeTextureId);
+          if (r.bufferId > 0) addKey(BG_DEP_KIND_BUFFER, r.bufferId);
+          if (r.samplerId > 0) addKey(BG_DEP_KIND_SAMPLER, r.samplerId);
+        }
+      }
+
+      if (firstDep === -1) {
+        return 0;
+      }
+      if (depList === null) {
+        this._bgToDeps.set(bgId, firstDep);
+        this._addDepEdge(firstDep, bgId);
+        return 1;
+      }
+      this._bgToDeps.set(bgId, depList);
+      for (let i = 0; i < depList.length; i += 1) {
+        this._addDepEdge(depList[i], bgId);
+      }
+      return depList.length;
+    }
+
+    _pruneLiveBindGroupById(bgId, resId, depKind, callback) {
+      this.unlinkDependencies(bgId);
+      const entry = this._entries.get(bgId);
+      if (entry === undefined) {
+        return 0;
+      }
+      this._entries.delete(bgId);
+      if (this._tailId === bgId) {
+        this._tailId = undefined;
+      }
+      const stat = this._layoutStats.get(entry.layoutId);
+      if (stat) {
+        if (stat.live > 0) {
+          stat.live -= 1;
+        }
+        stat.evicted += 1;
+      }
+      this._pruned += 1;
+      if (callback !== null) {
+        callback(bgId, entry.layoutId, resId, depKind);
+      }
+      return 1;
+    }
+
+    _pruneByExactDepKey(depKey, resId, depKind, callback) {
+      const stored = this._depToBgs.get(depKey);
+      if (stored === undefined) {
+        return 0;
+      }
+      this._depToBgs.delete(depKey);
+      if (typeof stored === 'number') {
+        return this._pruneLiveBindGroupById(stored, resId, depKind, callback);
+      }
+      let pruned = 0;
+      for (const bgId of stored) {
+        pruned += this._pruneLiveBindGroupById(bgId, resId, depKind, callback);
+      }
+      return pruned;
+    }
+
+    /**
+     * Immediately prune all live bind groups referencing `resourceId` (for a specific
+     * `BG_DEP_KIND_*`, or across all kinds when `depKind === BG_DEP_KIND_ALL`).
+     *
+     * @param {number} resourceId
+     * @param {number} [depKind=0]
+     * @param {((bgId: number, layoutId: number, resId: number, depKind: number) => void) | null} [onPruneOverride]
+     * @returns {number} Number of live bind groups pruned
+     */
+    pruneByResource(resourceId, depKind = BG_DEP_KIND_ALL, onPruneOverride = null) {
+      if (this._destroyed || this._depToBgs.size === 0) {
+        return 0;
+      }
+      const id = resourceId >>> 0;
+      if (id === 0) {
+        return 0;
+      }
+      const cb = typeof onPruneOverride === 'function' ? onPruneOverride : this._onPrune;
+      if (depKind !== BG_DEP_KIND_ALL) {
+        let total = this._pruneByExactDepKey(makeBgDepKey(depKind, id), id, depKind, cb);
+        if (depKind === BG_DEP_KIND_TEXTURE_VIEW) {
+          total += this._pruneByExactDepKey(
+            makeBgDepKey(BG_DEP_KIND_TEXTURE, id),
+            id,
+            BG_DEP_KIND_TEXTURE,
+            cb
+          );
+        } else if (depKind === BG_DEP_KIND_TEXTURE) {
+          total += this._pruneByExactDepKey(
+            makeBgDepKey(BG_DEP_KIND_TEXTURE_VIEW, id),
+            id,
+            BG_DEP_KIND_TEXTURE_VIEW,
+            cb
+          );
+        }
+        return total;
+      }
+      return (
+        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_BUFFER, id), id, BG_DEP_KIND_BUFFER, cb) +
+        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_TEXTURE, id), id, BG_DEP_KIND_TEXTURE, cb) +
+        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_SAMPLER, id), id, BG_DEP_KIND_SAMPLER, cb) +
+        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_LAYOUT, id), id, BG_DEP_KIND_LAYOUT, cb) +
+        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_PIPELINE, id), id, BG_DEP_KIND_PIPELINE, cb) +
+        this._pruneByExactDepKey(
+          makeBgDepKey(BG_DEP_KIND_TEXTURE_VIEW, id),
+          id,
+          BG_DEP_KIND_TEXTURE_VIEW,
+          cb
+        )
+      );
+    }
+
+    /**
      * Record explicit guest DestroyResource for `id`.
+     * Also immediately prunes any other live bind groups referencing resource `id`.
      *
      * @param {number} id
      * @returns {boolean}
      */
     recordDestroy(id) {
       const hadEvicted = this._evictedIds.delete(id);
+      this._prunedRebuildDescriptors.delete(id);
+      this.unlinkDependencies(id);
       const entry = this._entries.get(id);
-      if (entry === undefined) {
-        return hadEvicted;
+      let hadEntry = false;
+      if (entry !== undefined) {
+        hadEntry = true;
+        this._entries.delete(id);
+        if (this._tailId === id) {
+          this._tailId = undefined;
+        }
+        const stat = this._layoutStats.get(entry.layoutId);
+        if (stat && stat.live > 0) {
+          stat.live -= 1;
+        }
       }
-      this._entries.delete(id);
-      if (this._tailId === id) {
-        this._tailId = undefined;
+      if (this._depToBgs.size > 0) {
+        this.pruneByResource(id, BG_DEP_KIND_ALL);
       }
-      const stat = this._layoutStats.get(entry.layoutId);
-      if (stat && stat.live > 0) {
-        stat.live -= 1;
-      }
-      return true;
+      return hadEntry || hadEvicted;
     }
 
     /**
@@ -463,6 +961,7 @@
         }
 
         this._entries.delete(id);
+        this.unlinkDependencies(id);
         if (this._tailId === id) {
           this._tailId = undefined;
         }
@@ -543,8 +1042,11 @@
         live: this._entries.size,
         peakLive: this._peakLive,
         evicted: this._evicted,
+        pruned: this._pruned,
         recreated: this._recreated,
         evictedPendingCount: this._evictedIds.size,
+        trackedDependencies: this._depToBgs.size,
+        prunedRebuildDescriptors: this._prunedRebuildDescriptors.size,
         evictionPasses: this._evictionPasses,
         skippedNoReplay: this._skippedNoReplay,
         topLayouts: this.getTopLayouts(topLimit),
@@ -560,6 +1062,9 @@
     reset(options = null) {
       this._entries.clear();
       this._evictedIds.clear();
+      this._bgToDeps.clear();
+      this._depToBgs.clear();
+      this._prunedRebuildDescriptors.clear();
       this._tailId = undefined;
       this._maxSeenFrame = -Infinity;
       this._framesMonotonic = true;
@@ -567,6 +1072,7 @@
         this._layoutStats.clear();
         this._peakLive = 0;
         this._evicted = 0;
+        this._pruned = 0;
         this._recreated = 0;
         this._evictionPasses = 0;
         this._skippedNoReplay = 0;
@@ -584,7 +1090,11 @@
       this._destroyed = true;
       this._entries.clear();
       this._evictedIds.clear();
+      this._bgToDeps.clear();
+      this._depToBgs.clear();
+      this._prunedRebuildDescriptors.clear();
       this._layoutStats.clear();
+      this._onPrune = null;
       this._tailId = undefined;
     }
   }
@@ -596,6 +1106,398 @@
     return new WgpuBindGroupBudget(options);
   }
 
+  function stripDescriptorForPrunedRebuild(desc, fromResourcePrune) {
+    if (!desc || typeof desc !== 'object' || !Array.isArray(desc.resources)) {
+      return null;
+    }
+    const srcRes = desc.resources;
+    const resources = new Array(srcRes.length);
+    for (let i = 0; i < srcRes.length; i += 1) {
+      const r = srcRes[i];
+      if (!r) {
+        resources[i] = null;
+        continue;
+      }
+      const br = r.boundResource;
+      const isBufBound = !r.entryUsedDummy && br && typeof br === 'object' && br.buffer !== undefined;
+      resources[i] = {
+        binding: r.binding,
+        kind: r.kind,
+        planeTextureId:
+          Number.isInteger(r.planeTextureId) && r.planeTextureId > 0 ? r.planeTextureId : 0,
+        viewDesc: r.viewDesc || null,
+        bufferId: Number.isInteger(r.bufferId) && r.bufferId > 0 ? r.bufferId : 0,
+        bufferOffset: isBufBound && typeof br.offset === 'number' ? br.offset : 0,
+        bufferSize: isBufBound && typeof br.size === 'number' ? br.size : null,
+        samplerId: Number.isInteger(r.samplerId) && r.samplerId > 0 ? r.samplerId : 0,
+        hasDynamicOffset: Boolean(r.hasDynamicOffset),
+        dynamicOffsetIndex: Number.isInteger(r.dynamicOffsetIndex) ? r.dynamicOffsetIndex : -1,
+        comparison: r.comparison,
+        bufferUsage: r.bufferUsage,
+        textureUsage: r.textureUsage,
+        textureFormat: r.textureFormat,
+        viewDimension: r.viewDimension,
+        textureDimension: r.textureDimension,
+        depthOrArrayLayers: r.depthOrArrayLayers,
+        multisampled: r.multisampled,
+      };
+    }
+    let dynamicSlotMeta = null;
+    if (Array.isArray(desc.dynamicSlotMeta)) {
+      dynamicSlotMeta = new Array(desc.dynamicSlotMeta.length);
+      for (let i = 0; i < desc.dynamicSlotMeta.length; i += 1) {
+        const s = desc.dynamicSlotMeta[i];
+        dynamicSlotMeta[i] = s ? { ...s } : null;
+      }
+    }
+    return {
+      id: desc.id,
+      layoutId: desc.layoutId || 0,
+      hasRtArenaBindings: Boolean(desc.hasRtArenaBindings),
+      overLimits: Boolean(desc.overLimits),
+      dynamicSlotMeta,
+      resources,
+      _fromResourcePrune: Boolean(fromResourcePrune),
+    };
+  }
+
+  function findLayoutEntryForBindingInRecord(layoutRec, binding) {
+    if (!layoutRec) return null;
+    if (layoutRec.entryByBinding && typeof layoutRec.entryByBinding.get === 'function') {
+      const direct = layoutRec.entryByBinding.get(binding);
+      if (direct) return direct;
+    }
+    if (Array.isArray(layoutRec.entries)) {
+      for (let i = 0; i < layoutRec.entries.length; i += 1) {
+        const le = layoutRec.entries[i];
+        if (!le) continue;
+        if (le.binding === binding) return le;
+        if (
+          le.bindingArraySize >= 1 &&
+          binding >= le.binding &&
+          binding < le.binding + le.bindingArraySize
+        ) {
+          return le;
+        }
+      }
+    }
+    return null;
+  }
+
+  function rebuildBindGroupFromPrunedDescriptor(processor, rs, bindGroupId, template) {
+    if (!processor || !rs || !template || !Array.isArray(template.resources)) {
+      return false;
+    }
+    const layoutId = template.layoutId || 0;
+    const layoutRec =
+      layoutId > 0 && rs.bindGroupLayouts ? rs.bindGroupLayouts.get(layoutId) || null : null;
+    if (!layoutRec) {
+      return false;
+    }
+    const srcRes = template.resources;
+    const dynamicSlotMeta = Array.isArray(template.dynamicSlotMeta)
+      ? template.dynamicSlotMeta.map((s) => (s ? { ...s } : null))
+      : null;
+
+    if (template.overLimits || !layoutRec.layout) {
+      const restoredResources = [];
+      for (let i = 0; i < srcRes.length; i += 1) {
+        const r = srcRes[i];
+        if (!r) continue;
+        const le = findLayoutEntryForBindingInRecord(layoutRec, r.binding);
+        let resObj = null;
+        let isDummy = true;
+        let texObj = null;
+        let bufObj = null;
+        if (r.planeTextureId > 0) {
+          const liveTex = processor.textures ? processor.textures.get(r.planeTextureId) : null;
+          if (liveTex && liveTex.destroyed !== true && typeof rs._textureView === 'function') {
+            const view = rs._textureView(r.planeTextureId, r.viewDesc || undefined);
+            if (view && view.destroyed !== true) {
+              resObj = view;
+              texObj = liveTex;
+              isDummy = false;
+            }
+          }
+        } else if (r.bufferId > 0) {
+          const liveBuf = processor.buffers ? processor.buffers.get(r.bufferId) : null;
+          if (liveBuf && liveBuf.destroyed !== true) {
+            const bindingObj = { buffer: liveBuf, offset: r.bufferOffset || 0 };
+            if (typeof r.bufferSize === 'number') bindingObj.size = r.bufferSize;
+            resObj = bindingObj;
+            bufObj = liveBuf;
+            isDummy = false;
+          }
+        } else if (r.samplerId > 0) {
+          const liveSmp = processor.samplers ? processor.samplers.get(r.samplerId) : null;
+          if (liveSmp && liveSmp.destroyed !== true) {
+            resObj = liveSmp;
+            isDummy = false;
+          }
+        }
+        if (!resObj && le && typeof rs._fallbackResourceForLayoutEntry === 'function') {
+          resObj = rs._fallbackResourceForLayoutEntry(le, true, r.binding);
+        }
+        if (!resObj) continue;
+        const entry = {
+          binding: r.binding,
+          kind: r.kind,
+          resource: resObj,
+          boundResource: resObj,
+          isDummy,
+          entryUsedDummy: isDummy,
+        };
+        if (r.planeTextureId > 0) {
+          entry.planeTextureId = r.planeTextureId;
+          entry.textureObj = texObj;
+          if (r.viewDesc) entry.viewDesc = r.viewDesc;
+        }
+        if (r.bufferId > 0) {
+          entry.bufferId = r.bufferId;
+          entry.bufferObj = bufObj;
+          if (r.hasDynamicOffset) {
+            entry.hasDynamicOffset = true;
+            entry.dynamicOffsetIndex = r.dynamicOffsetIndex;
+          }
+        }
+        if (r.samplerId > 0) entry.samplerId = r.samplerId;
+        if (r.comparison !== undefined) entry.comparison = r.comparison;
+        if (r.bufferUsage !== undefined) entry.bufferUsage = r.bufferUsage;
+        if (r.textureUsage !== undefined) entry.textureUsage = r.textureUsage;
+        if (r.textureFormat !== undefined) entry.textureFormat = r.textureFormat;
+        if (r.viewDimension !== undefined) entry.viewDimension = r.viewDimension;
+        if (r.textureDimension !== undefined) entry.textureDimension = r.textureDimension;
+        if (r.depthOrArrayLayers !== undefined) entry.depthOrArrayLayers = r.depthOrArrayLayers;
+        if (r.multisampled !== undefined) entry.multisampled = r.multisampled;
+        restoredResources.push(entry);
+      }
+      if (rs.bindGroupDescriptors) {
+        rs.bindGroupDescriptors.set(bindGroupId, {
+          id: bindGroupId,
+          layoutId,
+          resources: restoredResources,
+          hasRtArenaBindings: template.hasRtArenaBindings,
+          dynamicSlotMeta,
+          overLimits: true,
+        });
+      }
+      if (typeof rs._invalidateRemappedBindGroupsForBindGroup === 'function') {
+        rs._invalidateRemappedBindGroupsForBindGroup(bindGroupId);
+      }
+      return true;
+    }
+
+    const device = rs.device || processor.device;
+    if (!device || typeof device.createBindGroup !== 'function') {
+      return false;
+    }
+    const entries = new Array(srcRes.length);
+    const rebuiltResources = new Array(srcRes.length);
+    for (let i = 0; i < srcRes.length; i += 1) {
+      const r = srcRes[i];
+      if (!r) return false;
+      const le = findLayoutEntryForBindingInRecord(layoutRec, r.binding);
+      let nextRes = null;
+      let isDummy = false;
+      let texObj = undefined;
+      let bufObj = undefined;
+      let liveBufSize = null;
+
+      if (r.planeTextureId > 0) {
+        const liveTex = processor.textures ? processor.textures.get(r.planeTextureId) : null;
+        if (liveTex && liveTex.destroyed !== true && typeof rs._textureView === 'function') {
+          const view = rs._textureView(r.planeTextureId, r.viewDesc || undefined);
+          if (view && view.destroyed !== true) {
+            nextRes = view;
+            texObj = liveTex;
+            isDummy = false;
+          } else {
+            rs._packetError = null;
+          }
+        }
+        if (!nextRes && le && typeof rs._fallbackResourceForLayoutEntry === 'function') {
+          nextRes = rs._fallbackResourceForLayoutEntry(le, true, r.binding);
+          texObj = liveTex && liveTex.destroyed !== true ? undefined : null;
+          isDummy = true;
+        }
+      } else if (r.bufferId > 0) {
+        const liveBuf = processor.buffers ? processor.buffers.get(r.bufferId) : null;
+        if (liveBuf && liveBuf.destroyed !== true) {
+          const prevOff = r.bufferOffset || 0;
+          liveBufSize = typeof liveBuf.size === 'number' ? liveBuf.size : null;
+          if (liveBufSize === null || prevOff < liveBufSize) {
+            const bindingObj = { buffer: liveBuf, offset: prevOff };
+            if (typeof r.bufferSize === 'number') {
+              bindingObj.size =
+                liveBufSize !== null
+                  ? Math.min(r.bufferSize, liveBufSize - prevOff)
+                  : r.bufferSize;
+            }
+            nextRes = bindingObj;
+            bufObj = liveBuf;
+            isDummy = false;
+            if (dynamicSlotMeta && r.dynamicOffsetIndex >= 0 && dynamicSlotMeta[r.dynamicOffsetIndex]) {
+              const slot = dynamicSlotMeta[r.dynamicOffsetIndex];
+              slot.baseOffset = prevOff;
+              slot.bindingSize =
+                typeof bindingObj.size === 'number'
+                  ? bindingObj.size
+                  : liveBufSize !== null
+                    ? liveBufSize - prevOff
+                    : slot.bindingSize;
+              slot.bufferSize = liveBufSize;
+              slot.isDummy = false;
+            }
+          }
+        }
+        if (!nextRes && le && typeof rs._fallbackResourceForLayoutEntry === 'function') {
+          nextRes = rs._fallbackResourceForLayoutEntry(le, true, r.binding);
+          bufObj = liveBuf && liveBuf.destroyed !== true ? undefined : null;
+          isDummy = true;
+          if (dynamicSlotMeta && r.dynamicOffsetIndex >= 0 && dynamicSlotMeta[r.dynamicOffsetIndex]) {
+            dynamicSlotMeta[r.dynamicOffsetIndex].isDummy = true;
+          }
+        }
+      } else if (r.samplerId > 0) {
+        const liveSmp = processor.samplers ? processor.samplers.get(r.samplerId) : null;
+        if (liveSmp && liveSmp.destroyed !== true) {
+          nextRes = liveSmp;
+          isDummy = false;
+        } else if (le && typeof rs._fallbackResourceForLayoutEntry === 'function') {
+          nextRes = rs._fallbackResourceForLayoutEntry(le, true, r.binding);
+          isDummy = true;
+        }
+      } else if (le && typeof rs._fallbackResourceForLayoutEntry === 'function') {
+        nextRes = rs._fallbackResourceForLayoutEntry(le, true, r.binding);
+        isDummy = true;
+      }
+
+      if (!nextRes) {
+        return false;
+      }
+      entries[i] = { binding: r.binding, resource: nextRes };
+      const descEntry = {
+        binding: r.binding,
+        kind: r.kind,
+        resource: nextRes,
+        boundResource: nextRes,
+        isDummy,
+        entryUsedDummy: isDummy,
+      };
+      if (r.planeTextureId > 0) {
+        descEntry.planeTextureId = r.planeTextureId;
+        descEntry.textureObj = texObj;
+        if (r.viewDesc) descEntry.viewDesc = r.viewDesc;
+      }
+      if (r.bufferId > 0) {
+        descEntry.bufferId = r.bufferId;
+        descEntry.bufferObj = bufObj;
+        if (liveBufSize !== null) descEntry.bufferSize = liveBufSize;
+        if (r.hasDynamicOffset) {
+          descEntry.hasDynamicOffset = true;
+          descEntry.dynamicOffsetIndex = r.dynamicOffsetIndex;
+        }
+      }
+      if (r.samplerId > 0) descEntry.samplerId = r.samplerId;
+      if (r.comparison !== undefined) descEntry.comparison = r.comparison;
+      if (r.bufferUsage !== undefined) descEntry.bufferUsage = r.bufferUsage;
+      if (r.textureUsage !== undefined) descEntry.textureUsage = r.textureUsage;
+      if (r.textureFormat !== undefined) descEntry.textureFormat = r.textureFormat;
+      if (r.viewDimension !== undefined) descEntry.viewDimension = r.viewDimension;
+      if (r.textureDimension !== undefined) descEntry.textureDimension = r.textureDimension;
+      if (r.depthOrArrayLayers !== undefined) descEntry.depthOrArrayLayers = r.depthOrArrayLayers;
+      if (r.multisampled !== undefined) descEntry.multisampled = r.multisampled;
+      rebuiltResources[i] = descEntry;
+    }
+
+    let rebuilt = null;
+    try {
+      rebuilt = device.createBindGroup({ layout: layoutRec.layout, entries });
+    } catch (_err) {
+      if (Array.isArray(layoutRec.entries) && typeof rs._buildAllDummyEntriesForLayout === 'function') {
+        try {
+          const fallbackEntries = rs._buildAllDummyEntriesForLayout(layoutRec.entries, layoutId);
+          rebuilt = device.createBindGroup({ layout: layoutRec.layout, entries: fallbackEntries });
+          if (dynamicSlotMeta) {
+            for (let di = 0; di < dynamicSlotMeta.length; di += 1) {
+              if (dynamicSlotMeta[di]) dynamicSlotMeta[di].isDummy = true;
+            }
+          }
+        } catch (_err2) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    if (!rebuilt) {
+      return false;
+    }
+    processor.bindGroups.set(bindGroupId, rebuilt);
+    if (rs.bindGroupDescriptors) {
+      rs.bindGroupDescriptors.set(bindGroupId, {
+        id: bindGroupId,
+        layoutId,
+        layout: layoutRec.layout,
+        device,
+        deviceGen:
+          typeof rs._cachedDeviceGeneration === 'number' ? rs._cachedDeviceGeneration : 0,
+        resources: rebuiltResources,
+        hasRtArenaBindings: template.hasRtArenaBindings,
+        dynamicSlotMeta,
+      });
+    }
+    if (typeof rs._invalidateRemappedBindGroupsForBindGroup === 'function') {
+      rs._invalidateRemappedBindGroupsForBindGroup(bindGroupId);
+    }
+    if (template._fromResourcePrune && rs.telemetry) {
+      rs.telemetry.staleBindGroupRebuilds = (rs.telemetry.staleBindGroupRebuilds || 0) + 1;
+    }
+    return true;
+  }
+
+  function ensureRegistryInvalidationWired(processor) {
+    if (!processor) return;
+    const reg = processor.resourceRegistry || null;
+    if (processor._bgBudgetRegistryWired === reg) {
+      return;
+    }
+    if (
+      processor._bgBudgetRegistryWired &&
+      processor._bgBudgetRegistryListener &&
+      typeof processor._bgBudgetRegistryWired.removeResourceInvalidationListener === 'function'
+    ) {
+      processor._bgBudgetRegistryWired.removeResourceInvalidationListener(
+        processor._bgBudgetRegistryListener
+      );
+    }
+    processor._bgBudgetRegistryWired = reg;
+    if (reg && typeof reg.addResourceInvalidationListener === 'function') {
+      if (!processor._bgBudgetRegistryListener) {
+        processor._bgBudgetRegistryListener = (kind, handle, _resource, reason) => {
+          const budget = processor._bindGroupBudget;
+          if (!budget || budget.destroyed || budget.trackedDependencyCount === 0) {
+            return;
+          }
+          const depKind = REGISTRY_KIND_TO_DEP_KIND[kind];
+          if (depKind === undefined) {
+            return;
+          }
+          if (
+            reason === 'retire' ||
+            reason === 'destroy' ||
+            reason === 'evict' ||
+            reason === 'recreate' ||
+            reason === 'register'
+          ) {
+            budget.pruneByResource(handle, depKind);
+          }
+        };
+      }
+      reg.addResourceInvalidationListener(processor._bgBudgetRegistryListener);
+    }
+  }
+
   /**
    * Processor-level wiring helper: initialize `WgpuBindGroupBudget` and zero-alloc end-of-frame
    * eviction options on a `WgpuCommandProcessor` instance.
@@ -605,6 +1507,19 @@
     processor._hasExplicitLiveBindGroupBudget =
       opts.maxLiveBindGroups !== undefined || opts.liveBindGroupBudget !== undefined;
     processor._recreatingEvictedBindGroupId = -1;
+    processor._bgBudgetRegistryWired = null;
+    processor._bgBudgetRegistryListener = null;
+    if (processor._bgBudgetDestroyHooksWrapped) {
+      if (typeof processor._bgBudgetOrigDestroyBufferIfPresent === 'function') {
+        processor._destroyBufferIfPresent = processor._bgBudgetOrigDestroyBufferIfPresent;
+      }
+      if (typeof processor._bgBudgetOrigDestroyTextureIfPresent === 'function') {
+        processor._destroyTextureIfPresent = processor._bgBudgetOrigDestroyTextureIfPresent;
+      }
+      processor._bgBudgetOrigDestroyBufferIfPresent = null;
+      processor._bgBudgetOrigDestroyTextureIfPresent = null;
+      processor._bgBudgetDestroyHooksWrapped = false;
+    }
     if (opts.bindGroupBudget && typeof opts.bindGroupBudget === 'object') {
       processor._bindGroupBudget = opts.bindGroupBudget;
     } else {
@@ -619,45 +1534,142 @@
       processor._bindGroupBudget = new WgpuBindGroupBudget(bgOpts);
     }
     processor.bindGroupBudget = processor._bindGroupBudget;
+
+    const releaseLiveBindGroup = (id, stashTemplateIfNeeded, fromResourcePrune, prunedResId, prunedDepKind) => {
+      const evictedBg = processor.bindGroups.get(id);
+      processor.bindGroups.delete(id);
+      const rs = processor._getRenderStateExtension();
+      if (rs) {
+        if (rs.bindGroupDescriptors) {
+          if (stashTemplateIfNeeded) {
+            const desc = rs.bindGroupDescriptors.get(id);
+            const layoutDestroyed =
+              fromResourcePrune &&
+              prunedDepKind === BG_DEP_KIND_LAYOUT &&
+              desc &&
+              desc.layoutId === prunedResId;
+            if (
+              desc &&
+              !layoutDestroyed &&
+              desc.layoutId > 0 &&
+              rs.bindGroupLayouts &&
+              rs.bindGroupLayouts.has(desc.layoutId)
+            ) {
+              const template = stripDescriptorForPrunedRebuild(desc, fromResourcePrune);
+              if (template) {
+                processor._bindGroupBudget.setPrunedRebuildDescriptor(id, template);
+                if (fromResourcePrune) {
+                  processor._bindGroupBudget.markPrunedEvicted(id, desc.layoutId);
+                }
+              }
+            }
+          }
+          if (typeof rs.bindGroupDescriptors.delete === 'function') {
+            rs.bindGroupDescriptors.delete(id);
+          }
+        }
+        if (
+          evictedBg &&
+          rs._v2BindGroupDedupCache &&
+          typeof rs._v2BindGroupDedupCache.deleteByBindGroup === 'function'
+        ) {
+          rs._v2BindGroupDedupCache.deleteByBindGroup(evictedBg);
+        }
+        if (typeof rs._invalidateRemappedBindGroupsForBindGroup === 'function') {
+          rs._invalidateRemappedBindGroupsForBindGroup(id);
+        }
+      }
+    };
+
+    if (typeof processor._bindGroupBudget.setPruneHandler === 'function') {
+      processor._bindGroupBudget.setPruneHandler((bgId, _layoutId, resId, depKind) => {
+        releaseLiveBindGroup(bgId, true, true, resId, depKind);
+      });
+    }
+
     processor._bindGroupBudgetEvictOpts = {
       reuseResult: true,
-      canEvict: (id) =>
-        Boolean(
+      canEvict: (id) => {
+        if (
+          processor._resourceReplayEnabled &&
+          processor._deviceRecovery &&
+          processor._deviceRecovery.hasReplayBindGroup(processor, id)
+        ) {
+          return true;
+        }
+        const rs = processor._getRenderStateExtension();
+        if (rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(id)) {
+          return true;
+        }
+        const liveBg = processor.bindGroups.get(id);
+        if (!liveBg || liveBg.destroyed === true) {
+          return true;
+        }
+        const meta = processor._bindGroupMeta && processor._bindGroupMeta.get(id);
+        if (meta && !meta.isV2 && Array.isArray(meta.entries) && meta.entries.length === 0) {
+          return true;
+        }
+        return false;
+      },
+      onEvict: (id) => {
+        const hasReplay = Boolean(
           processor._resourceReplayEnabled &&
             processor._deviceRecovery &&
             processor._deviceRecovery.hasReplayBindGroup(processor, id)
-        ),
-      onEvict: (id) => {
-        const evictedBg = processor.bindGroups.get(id);
-        processor.bindGroups.delete(id);
-        const rs = processor._getRenderStateExtension();
-        if (rs) {
-          if (rs.bindGroupDescriptors && typeof rs.bindGroupDescriptors.delete === 'function') {
-            rs.bindGroupDescriptors.delete(id);
-          }
-          if (
-            evictedBg &&
-            rs._v2BindGroupDedupCache &&
-            typeof rs._v2BindGroupDedupCache.deleteByBindGroup === 'function'
-          ) {
-            rs._v2BindGroupDedupCache.deleteByBindGroup(evictedBg);
-          }
-          if (typeof rs._invalidateRemappedBindGroupsForBindGroup === 'function') {
-            rs._invalidateRemappedBindGroupsForBindGroup(id);
-          }
-        }
+        );
+        releaseLiveBindGroup(id, !hasReplay, false, 0, BG_DEP_KIND_ALL);
       },
     };
+    if (
+      !processor._bgBudgetDestroyHooksWrapped &&
+      typeof processor._destroyBufferIfPresent === 'function'
+    ) {
+      const origDestroyBufferIfPresent = processor._destroyBufferIfPresent;
+      processor._bgBudgetOrigDestroyBufferIfPresent = origDestroyBufferIfPresent;
+      processor._destroyBufferIfPresent = function bgBudgetDestroyBufferIfPresent(id) {
+        const res = origDestroyBufferIfPresent.apply(this, arguments);
+        const budget = this._bindGroupBudget;
+        if (budget && !budget.destroyed && budget.trackedDependencyCount > 0) {
+          budget.pruneByResource(id, BG_DEP_KIND_BUFFER);
+        }
+        return res;
+      };
+    }
+    if (
+      !processor._bgBudgetDestroyHooksWrapped &&
+      typeof processor._destroyTextureIfPresent === 'function'
+    ) {
+      const origDestroyTextureIfPresent = processor._destroyTextureIfPresent;
+      processor._bgBudgetOrigDestroyTextureIfPresent = origDestroyTextureIfPresent;
+      processor._destroyTextureIfPresent = function bgBudgetDestroyTextureIfPresent(id) {
+        const res = origDestroyTextureIfPresent.apply(this, arguments);
+        const budget = this._bindGroupBudget;
+        if (budget && !budget.destroyed && budget.trackedDependencyCount > 0) {
+          budget.pruneByResource(id, BG_DEP_KIND_TEXTURE);
+        }
+        return res;
+      };
+    }
+    processor._bgBudgetDestroyHooksWrapped = true;
+    ensureRegistryInvalidationWired(processor);
     return processor._bindGroupBudget;
   }
 
   /**
-   * Transparently recreate an evicted GPUBindGroup from its retained `_replayLog` payload
-   * right before `SetBindGroup` / `SetBindGroup2` resolves `processor.bindGroups.get(id)`.
+   * Transparently recreate an evicted or resource-pruned GPUBindGroup from its retained
+   * `_replayLog` payload or GPU-object-free rebuild template right before
+   * `SetBindGroup` / `SetBindGroup2` resolves `processor.bindGroups.get(id)`.
    */
   function ensureBindGroupLiveForBind(processor, bindGroupId) {
     const budget = processor._bindGroupBudget;
-    if (!budget || budget.evictedPendingCount === 0 || !budget.wasEvicted(bindGroupId)) {
+    if (!budget) {
+      return false;
+    }
+    const isEvicted = budget.evictedPendingCount > 0 && budget.wasEvicted(bindGroupId);
+    const hasTemplate =
+      typeof budget.hasPrunedRebuildDescriptor === 'function' &&
+      budget.hasPrunedRebuildDescriptor(bindGroupId);
+    if (!isEvicted && !hasTemplate) {
       return false;
     }
     const existingBg = processor.bindGroups.get(bindGroupId);
@@ -665,34 +1677,75 @@
       budget.recordRecreated(bindGroupId, budget.getEvictedLayoutId(bindGroupId), processor.frameCount);
       return true;
     }
-    const entry = processor._deviceRecovery.getReplayBindGroupEntry(processor, bindGroupId);
-    if (!entry) {
-      budget.forgetEvicted(bindGroupId);
-      return false;
+    const entry =
+      processor._resourceReplayEnabled && processor._deviceRecovery
+        ? processor._deviceRecovery.getReplayBindGroupEntry(processor, bindGroupId)
+        : null;
+    if (entry) {
+      const prevRecreating = processor._recreatingEvictedBindGroupId;
+      processor._recreatingEvictedBindGroupId = bindGroupId;
+      let ok = false;
+      try {
+        processor._deviceRecovery.runSyncReplayChunk(processor, () => {
+          ok = processor._deviceRecovery.replayOneEntry(processor, entry);
+        });
+      } finally {
+        processor._recreatingEvictedBindGroupId = prevRecreating;
+      }
+      const rs = processor._getRenderStateExtension();
+      const isNowPresent =
+        processor.bindGroups.has(bindGroupId) ||
+        Boolean(rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bindGroupId));
+      if (ok || isNowPresent) {
+        const meta = processor._bindGroupMeta && processor._bindGroupMeta.get(bindGroupId);
+        const layoutId =
+          meta && typeof meta.layoutId === 'number'
+            ? meta.layoutId
+            : budget.getEvictedLayoutId(bindGroupId);
+        budget.recordRecreated(bindGroupId, layoutId, processor.frameCount);
+        if (
+          entry.payload &&
+          entry.payload.byteLength >= 16 &&
+          typeof budget.recordDependenciesFromCreateBindGroup2 === 'function'
+        ) {
+          const pView = new DataView(
+            entry.payload.buffer,
+            entry.payload.byteOffset,
+            entry.payload.byteLength
+          );
+          budget.recordDependenciesFromCreateBindGroup2(
+            bindGroupId,
+            layoutId,
+            pView,
+            0,
+            entry.payload.byteLength
+          );
+        }
+        return true;
+      }
     }
-    const prevRecreating = processor._recreatingEvictedBindGroupId;
-    processor._recreatingEvictedBindGroupId = bindGroupId;
-    let ok = false;
-    try {
-      processor._deviceRecovery.runSyncReplayChunk(processor, () => {
-        ok = processor._deviceRecovery.replayOneEntry(processor, entry);
-      });
-    } finally {
-      processor._recreatingEvictedBindGroupId = prevRecreating;
+
+    const template =
+      typeof budget.getPrunedRebuildDescriptor === 'function'
+        ? budget.getPrunedRebuildDescriptor(bindGroupId)
+        : null;
+    if (template) {
+      const rs = processor._getRenderStateExtension();
+      const rebuilt = rebuildBindGroupFromPrunedDescriptor(processor, rs, bindGroupId, template);
+      if (rebuilt) {
+        budget.recordRecreated(bindGroupId, template.layoutId, processor.frameCount);
+        if (typeof budget.recordDependenciesFromDescriptor === 'function') {
+          budget.recordDependenciesFromDescriptor(
+            bindGroupId,
+            template.layoutId,
+            template.resources
+          );
+        }
+        return true;
+      }
+      budget.deletePrunedRebuildDescriptor(bindGroupId);
     }
-    const rs = processor._getRenderStateExtension();
-    const isNowPresent =
-      processor.bindGroups.has(bindGroupId) ||
-      Boolean(rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bindGroupId));
-    if (ok || isNowPresent) {
-      const meta = processor._bindGroupMeta && processor._bindGroupMeta.get(bindGroupId);
-      const layoutId =
-        meta && typeof meta.layoutId === 'number'
-          ? meta.layoutId
-          : budget.getEvictedLayoutId(bindGroupId);
-      budget.recordRecreated(bindGroupId, layoutId, processor.frameCount);
-      return true;
-    }
+
     budget.forgetEvicted(bindGroupId);
     return false;
   }
@@ -815,6 +1868,21 @@
       priority: 75,
       getBytes: () => processor._replayBindGroupBytes || 0,
       trimToBytes: (targetBytes) => {
+        const budget = processor._bindGroupBudget;
+        if (budget && !budget.destroyed && budget.live > 0 && processor._bindGroupBudgetEvictOpts) {
+          const targetLive =
+            targetBytes <= 0
+              ? Math.min(budget.budget, 512)
+              : Math.min(budget.budget, Math.max(512, Math.floor(budget.budget / 2)));
+          if (budget.live > targetLive) {
+            budget.evictOverBudget(processor.frameCount || 0, {
+              maxLive: targetLive,
+              canEvict: processor._bindGroupBudgetEvictOpts.canEvict,
+              onEvict: processor._bindGroupBudgetEvictOpts.onEvict,
+              reuseResult: true,
+            });
+          }
+        }
         const res = processor.trimReplayBindGroupsToBytes(targetBytes);
         return res ? res.reclaimedBytes : 0;
       },
@@ -833,6 +1901,9 @@
   }
 
   function dispatchBindGroupExtensionPacket(processor, opcode, view, payloadOffset, payloadBytes, opcodes) {
+    if (processor._bgBudgetRegistryWired !== (processor.resourceRegistry || null)) {
+      ensureRegistryInvalidationWired(processor);
+    }
     if (opcode === opcodes.SET_BIND_GROUP2 && payloadBytes >= 8) {
       ensureBindGroupLiveForBind(processor, view.getUint32(payloadOffset + 4, true));
     }
@@ -843,21 +1914,72 @@
       payloadOffset,
       payloadBytes
     );
-    if (handled && opcode === opcodes.CREATE_BIND_GROUP2 && payloadBytes >= 12) {
-      const bgId = view.getUint32(payloadOffset, true);
-      const layoutId = view.getUint32(payloadOffset + 4, true);
-      const rs = processor._getRenderStateExtension();
-      if (
-        processor.bindGroups.has(bgId) ||
-        (rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bgId))
-      ) {
-        processor._onBindGroupCreated(bgId, layoutId);
+    if (handled) {
+      const budget = processor._bindGroupBudget;
+      if (opcode === opcodes.CREATE_BIND_GROUP2 && payloadBytes >= 12) {
+        const bgId = view.getUint32(payloadOffset, true);
+        const layoutId = view.getUint32(payloadOffset + 4, true);
+        const rs = processor._getRenderStateExtension();
+        if (
+          processor.bindGroups.has(bgId) ||
+          (rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bgId))
+        ) {
+          processor._onBindGroupCreated(bgId, layoutId);
+          if (
+            budget &&
+            !budget.destroyed &&
+            typeof budget.recordDependenciesFromCreateBindGroup2 === 'function'
+          ) {
+            budget.recordDependenciesFromCreateBindGroup2(
+              bgId,
+              layoutId,
+              view,
+              payloadOffset,
+              payloadBytes
+            );
+          }
+        }
+      } else if (budget && !budget.destroyed && budget.trackedDependencyCount > 0 && payloadBytes >= 4) {
+        if (opcode === opcodes.CREATE_TEXTURE2) {
+          budget.pruneByResource(view.getUint32(payloadOffset, true), BG_DEP_KIND_TEXTURE);
+        } else if (opcode === opcodes.CREATE_SAMPLER2) {
+          budget.pruneByResource(view.getUint32(payloadOffset, true), BG_DEP_KIND_SAMPLER);
+        } else if (opcode === opcodes.CREATE_BIND_GROUP_LAYOUT) {
+          budget.pruneByResource(view.getUint32(payloadOffset, true), BG_DEP_KIND_LAYOUT);
+        } else if (
+          opcode === opcodes.CREATE_RENDER_PIPELINE2 ||
+          opcode === opcodes.CREATE_COMPUTE_PIPELINE2
+        ) {
+          budget.pruneByResource(view.getUint32(payloadOffset, true), BG_DEP_KIND_PIPELINE);
+        }
       }
     }
     return handled;
   }
 
   function destroyBindGroupAndClearTrackers(processor) {
+    if (
+      processor._bgBudgetRegistryWired &&
+      processor._bgBudgetRegistryListener &&
+      typeof processor._bgBudgetRegistryWired.removeResourceInvalidationListener === 'function'
+    ) {
+      processor._bgBudgetRegistryWired.removeResourceInvalidationListener(
+        processor._bgBudgetRegistryListener
+      );
+    }
+    processor._bgBudgetRegistryWired = null;
+    processor._bgBudgetRegistryListener = null;
+    if (processor._bgBudgetDestroyHooksWrapped) {
+      if (typeof processor._bgBudgetOrigDestroyBufferIfPresent === 'function') {
+        processor._destroyBufferIfPresent = processor._bgBudgetOrigDestroyBufferIfPresent;
+      }
+      if (typeof processor._bgBudgetOrigDestroyTextureIfPresent === 'function') {
+        processor._destroyTextureIfPresent = processor._bgBudgetOrigDestroyTextureIfPresent;
+      }
+      processor._bgBudgetOrigDestroyBufferIfPresent = null;
+      processor._bgBudgetOrigDestroyTextureIfPresent = null;
+      processor._bgBudgetDestroyHooksWrapped = false;
+    }
     if (processor._replayKeysById) processor._replayKeysById.clear();
     processor._replayBindGroupTailId = undefined;
     processor._replayBindGroupBytes = 0;
@@ -875,6 +1997,15 @@
     LOW_RAM_LIVE_BIND_GROUP_BUDGET,
     DEFAULT_MIN_IDLE_FRAMES,
     DEFAULT_TOP_LAYOUTS_LIMIT,
+    DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS,
+    BG_DEP_KIND_ALL,
+    BG_DEP_KIND_BUFFER,
+    BG_DEP_KIND_TEXTURE,
+    BG_DEP_KIND_SAMPLER,
+    BG_DEP_KIND_LAYOUT,
+    BG_DEP_KIND_PIPELINE,
+    BG_DEP_KIND_TEXTURE_VIEW,
+    makeBgDepKey,
     REMAPPED_BIND_GROUP_ESTIMATED_BYTES,
     PRESENTX_BIND_GROUP_ESTIMATED_BYTES,
     resolveLiveBindGroupBudget,
