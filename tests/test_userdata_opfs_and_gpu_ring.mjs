@@ -890,29 +890,41 @@ test('gpu_ring: Atomics.waitAsync waitForDataAsync and waitForSpaceAsync wakeup,
   assert.equal(ring.drainInto(() => {}).packets, 1);
   if (typeof Atomics.waitAsync === 'function') {
     const waiter = ring.waitForDataAsync(500);
-    setTimeout(() => {
+    const wakeDataTimer = setTimeout(() => {
       ring.writePacket(2, 0, new Uint8Array(8));
     }, 10);
-    assert.equal(await waiter, 'ok');
+    try {
+      assert.equal(await waiter, 'ok');
+    } finally {
+      clearTimeout(wakeDataTimer);
+    }
     assert.equal(ring.drainInto(() => {}).packets, 1);
 
-    // Timeout on empty ring.
+    // Timeout on empty ring (guarded by reffed timer so Node.js 20 never exits early).
     assert.equal(await ring.waitForDataAsync(10), 'timed-out');
 
     // Fill ring completely (64B) and test waitForSpaceAsync wakeup on drainInto!
     assert.equal(ring.writePacket(3, 0, new Uint8Array(56)), true);
     assert.equal(ring.freeBytes(), 0);
     const spaceWaiter = ring.waitForSpaceAsync(16, 500);
-    setTimeout(() => {
+    const wakeSpaceTimer = setTimeout(() => {
       ring.drainInto(() => {});
     }, 10);
-    assert.equal(await spaceWaiter, 'ok');
+    try {
+      assert.equal(await spaceWaiter, 'ok');
+    } finally {
+      clearTimeout(wakeSpaceTimer);
+    }
     assert.ok(ring.backpressureWaits >= 1);
   }
 
-  // Fallback when Atomics.waitAsync is unavailable.
+  // Simulated unreffed/stalled Atomics.waitAsync (Node.js 20 compatibility) still settles via bounded grace timer.
   const origWaitAsync = Atomics.waitAsync;
   try {
+    Atomics.waitAsync = () => ({ async: true, value: new Promise(() => {}) });
+    assert.equal(await ring.waitForDataAsync(5), 'timed-out');
+
+    // Fallback when Atomics.waitAsync is unavailable.
     Atomics.waitAsync = undefined;
     assert.equal(await ring.waitForDataAsync(5), 'unsupported');
     assert.equal(ring.writePacket(4, 0, new Uint8Array(56)), true);

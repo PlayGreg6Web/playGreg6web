@@ -17,6 +17,53 @@
   const WAIT_ASYNC_PROMISE_TIMED_OUT = Promise.resolve('timed-out');
   const WAIT_ASYNC_PROMISE_UNSUPPORTED = Promise.resolve('unsupported');
 
+  // Keeps the event loop alive while a finite Atomics.waitAsync() is pending (fixes
+  // Node.js 20 where V8's waitAsync timer is unreffed and would otherwise allow the
+  // process/worker loop to exit prematurely), while clearing immediately on wakeup.
+  function awaitWaitAsyncPromise(promise, boundedTimeout, onSettled) {
+    if (typeof setTimeout !== 'function' || typeof clearTimeout !== 'function') {
+      if (!onSettled) {
+        return promise;
+      }
+      return promise.then((status) => {
+        onSettled(status);
+        return status;
+      });
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const graceMs = Math.min(2147483647, Math.ceil(boundedTimeout) + 25);
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          if (onSettled) {
+            onSettled('timed-out');
+          }
+          resolve('timed-out');
+        }
+      }, graceMs);
+      promise.then(
+        (status) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            if (onSettled) {
+              onSettled(status);
+            }
+            resolve(status);
+          }
+        },
+        (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        }
+      );
+    });
+  }
+
   // 32-bit word indices within the 64-byte header (offsets 0..64).
   const HEADER_INDEX = Object.freeze({
     MAGIC: 0,           // offset 0
@@ -729,7 +776,7 @@
           if (res.value === 'ok') return WAIT_ASYNC_PROMISE_OK;
           return Promise.resolve(res.value);
         }
-        return res.value;
+        return awaitWaitAsyncPromise(res.value, boundedTimeout, null);
       } catch (_err) {
         return WAIT_ASYNC_PROMISE_UNSUPPORTED;
       }
@@ -832,11 +879,10 @@
           }
           return Promise.resolve(res.value);
         }
-        return res.value.then((status) => {
+        return awaitWaitAsyncPromise(res.value, boundedTimeout, (status) => {
           if (status === 'ok' || status === 'timed-out') {
             this.recordBackpressureWait(1);
           }
-          return status;
         });
       } catch (_err) {
         return WAIT_ASYNC_PROMISE_UNSUPPORTED;
