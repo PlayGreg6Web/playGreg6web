@@ -358,6 +358,166 @@ class TestArtifactStamps(unittest.TestCase):
         self.assertIn("stage_interstage", kinds)
         self.assertIn("shader_stamp", kinds)
 
+    def test_check_wasm_stamp_and_reuse_side_modules_readiness(self) -> None:
+        repo = _init_temp_git_repo(self.base / "repo")
+        dist = repo / "web" / "dist"
+        dist.mkdir(parents=True)
+
+        # 1. Missing runtime.wasm & runtime.js -> missing/stale.
+        rep_missing = artifact_stamps.check_wasm_stamp_staleness(repo, dist)
+        self.assertFalse(rep_missing["ok"])
+        self.assertTrue(rep_missing["stale"])
+        self.assertEqual(rep_missing["status"], "missing")
+        self.assertEqual(rep_missing["missingFiles"], ["runtime.wasm", "runtime.js"])
+        self.assertFalse(rep_missing["guestManifestPresent"])
+        self.assertFalse(rep_missing["canReuseSideModules"])
+        self._assert_no_host_paths(rep_missing, repo)
+
+        # 2. Present + stamped + guest_manifest.json + side module -> fresh & reusable.
+        (dist / "runtime.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (dist / "runtime.js").write_text("// stub\n", encoding="utf-8")
+        (dist / "guest_part_0.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (dist / "guest_manifest.json").write_text(
+            json.dumps(
+                {
+                    "sideModules": ["guest_part_0.wasm"],
+                    "sideModulesFingerprint": "abcdef0123456789",
+                }
+            ),
+            encoding="utf-8",
+        )
+        artifact_stamps.write_wasm_stamp(dist, repo_root=repo, has_guest_modules=True)
+
+        rep_fresh = artifact_stamps.check_wasm_stamp_staleness(repo, dist)
+        self.assertTrue(rep_fresh["ok"])
+        self.assertFalse(rep_fresh["stale"])
+        self.assertEqual(rep_fresh["status"], "fresh")
+        self.assertTrue(rep_fresh["guestManifestPresent"])
+        self.assertTrue(rep_fresh["sideModulesReady"])
+        self.assertEqual(rep_fresh["sideModulesFingerprint"], "abcdef0123456789")
+        self.assertTrue(rep_fresh["canReuseSideModules"])
+        self._assert_no_host_paths(rep_fresh, repo)
+
+        rc_fresh = artifact_stamps.main(["check-wasm-stamp", "--out-dir", str(dist), "--repo", str(repo)])
+        self.assertEqual(rc_fresh, 0)
+
+        # 3. Runtime-only edit -> stale runtime, fresh recomp -> canReuseSideModules stays True!
+        (repo / "runtime" / "core.cpp").write_text("int core() { return 42; }\n", encoding="utf-8")
+        rep_rt = artifact_stamps.check_wasm_stamp_staleness(repo, dist)
+        self.assertFalse(rep_rt["ok"])
+        self.assertTrue(rep_rt["stale"])
+        self.assertEqual(rep_rt["status"], "stale")
+        self.assertEqual(rep_rt["staleStages"], ["runtime"])
+        self.assertTrue(rep_rt["canReuseSideModules"])
+        self._assert_no_host_paths(rep_rt, repo)
+
+        rc_rt = artifact_stamps.main(["check-wasm-stamp", "--out-dir", str(dist), "--repo", str(repo)])
+        self.assertEqual(rc_rt, 1)
+
+        # 4. Recomp edit -> recomp stale -> canReuseSideModules becomes False.
+        (repo / "recomp" / "src" / "lib.rs").write_text("pub fn lift() -> u32 { 99 }\n", encoding="utf-8")
+        rep_recomp = artifact_stamps.check_wasm_stamp_staleness(repo, dist)
+        self.assertEqual(rep_recomp["staleStages"], ["runtime", "recomp"])
+        self.assertFalse(rep_recomp["canReuseSideModules"])
+
+        # 5. Corrupt build-stamp.json -> unstamped with crisp stampError diagnostic.
+        (dist / "build-stamp.json").write_text("{corrupt", encoding="utf-8")
+        rep_corrupt = artifact_stamps.check_wasm_stamp_staleness(repo, dist)
+        self.assertEqual(rep_corrupt["status"], "unstamped")
+        self.assertEqual(rep_corrupt["stages"]["runtime"].get("stampError"), "corrupt stamp JSON")
+        self.assertIn("corrupt stamp JSON", rep_corrupt["warning"] or "")
+        self._assert_no_host_paths(rep_corrupt, repo)
+
+    def test_delta_merged_shader_pack_stamp_and_scoped_git_queries(self) -> None:
+        repo = _init_temp_git_repo(self.base / "repo")
+        pack_dir = repo / "work" / "shader-packs" / "abc12345"
+        pack_dir.mkdir(parents=True)
+        pack = pack_dir / "merged.wgsl.pack"
+        pack.write_bytes(b"WGPK" + b"\x00" * (1024 * 1024 + 64))
+        (pack_dir / "build-info.json").write_text(
+            json.dumps(
+                {
+                    "schema": "playgta6-shader-pack-build-info",
+                    "version": 1,
+                    "status": "done",
+                    "dump": str(repo / "work" / "pipeline_dump_1"),
+                    "flags": {"delta_pack": True, "prefer_first": True, "manifest": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        dump = repo / "work" / "pipeline_dump_1"
+        dump.mkdir(parents=True)
+        (dump / "manifest.json").write_text("{}", encoding="utf-8")
+
+        # Write stamp and verify delta_pack/merged booleans are captured with zero host paths.
+        stamp_file = artifact_stamps.write_shader_pack_stamp(pack, repo_root=repo, manifest_used=True)
+        stamp_doc = json.loads(stamp_file.read_text(encoding="utf-8"))
+        self.assertTrue(stamp_doc.get("delta_pack"))
+        self.assertTrue(stamp_doc.get("merged"))
+        self.assertTrue(stamp_doc.get("manifest_used"))
+        self._assert_no_host_paths(stamp_doc, repo)
+
+        # Dirty runtime/ must NOT cause shader-only stamp checks to diff runtime/ or recomp/.
+        (repo / "runtime" / "core.cpp").write_text("int core() { return 777; }\n", encoding="utf-8")
+        git_calls: list[list[str]] = []
+
+        def recording_git(root: Path, args: object) -> tuple[int, str]:
+            arg_list = list(args)  # type: ignore[arg-type]
+            git_calls.append(arg_list)
+            return artifact_stamps._default_git_runner(root, arg_list)
+
+        rep_fresh = artifact_stamps.check_shader_pack_staleness(repo, pack, git_runner=recording_git)
+        self.assertTrue(rep_fresh["ok"])
+        self.assertFalse(rep_fresh["stale"])
+        self.assertEqual(rep_fresh["status"], "fresh")
+        self.assertTrue(rep_fresh["stage"].get("deltaPack"))
+        self.assertTrue(rep_fresh["stage"].get("merged"))
+        self.assertEqual(rep_fresh["autoPipelineDump"], str(dump))
+        for call in git_calls:
+            self.assertNotIn("runtime", call)
+            self.assertNotIn("recomp", call)
+            self.assertNotIn("HEAD:runtime", call)
+            self.assertNotIn("HEAD:recomp", call)
+
+        # check-shader-stamp CLI returns 0 for fresh pack and 1 for missing pack.
+        self.assertEqual(
+            artifact_stamps.main(["check-shader-stamp", "--pack", str(pack), "--repo", str(repo)]),
+            0,
+        )
+        missing_pack = pack_dir / "does-not-exist.wgsl.pack"
+        rep_missing = artifact_stamps.check_shader_pack_staleness(repo, missing_pack)
+        self.assertEqual(rep_missing["status"], "missing")
+        self.assertTrue(rep_missing["stale"])
+        self.assertFalse(rep_missing["ok"])
+        self.assertEqual(
+            artifact_stamps.main(["check-shader-stamp", "--pack", str(missing_pack), "--repo", str(repo)]),
+            1,
+        )
+
+        # Untracked file inside a brand-new subdirectory under shaders/ must mark pack stale!
+        new_sub = repo / "shaders" / "src" / "new_pass"
+        new_sub.mkdir(parents=True)
+        new_file = new_sub / "fix.rs"
+        new_file.write_text("pub fn fix() -> u32 { 1 }\n", encoding="utf-8")
+        rep_untracked = artifact_stamps.check_shader_pack_staleness(repo, pack)
+        self.assertTrue(rep_untracked["stale"])
+        self.assertTrue(rep_untracked["stage"]["dirty"])
+
+        # Re-stamping with the untracked file marks it fresh; editing that file makes it stale again!
+        artifact_stamps.write_shader_pack_stamp(pack, repo_root=repo, manifest_used=True)
+        self.assertFalse(artifact_stamps.check_shader_pack_staleness(repo, pack)["stale"])
+        new_file.write_text("pub fn fix() -> u32 { 2 }\n", encoding="utf-8")
+        self.assertTrue(artifact_stamps.check_shader_pack_staleness(repo, pack)["stale"])
+
+        # Corrupt <pack>.stamp.json reports clear stampError.
+        stamp_file.write_text("not-valid-json", encoding="utf-8")
+        rep_corrupt = artifact_stamps.check_shader_pack_staleness(repo, pack)
+        self.assertTrue(rep_corrupt["stale"])
+        self.assertEqual(rep_corrupt["status"], "unstamped")
+        self.assertEqual(rep_corrupt["stage"].get("stampError"), "corrupt stamp JSON")
+        self.assertIn("corrupt stamp JSON", rep_corrupt["warning"] or "")
+
 
 @unittest.skipUnless(
     sys.platform == "win32" and shutil.which("powershell") is not None,
@@ -374,6 +534,7 @@ class TestPlayLocalAutoRepackPowerShell(unittest.TestCase):
             "play_local.ps1",
             "build_shader_pack.ps1",
             "artifact_stamps.py",
+            "data_root.ps1",
             "repo_update.py",
             "emsdk_locator.py",
         ):
@@ -385,7 +546,7 @@ class TestPlayLocalAutoRepackPowerShell(unittest.TestCase):
         self.fake_exe.write_bytes(b"MZ")
         self.fake_game_dir = self.base / "game_pkg"
         self.fake_game_dir.mkdir()
-        self.pack = self.repo / "work" / "splash.wgsl.pack"
+        self.pack = self.repo / "work" / "merged.wgsl.pack"
         self.pack.parent.mkdir(parents=True, exist_ok=True)
         self.pack.write_bytes(b"WGPK" + b"\x00" * 128)
 
@@ -519,6 +680,222 @@ class TestPlayLocalAutoRepackPowerShell(unittest.TestCase):
         self.assertNotIn("auto-repacking", proc.stdout)
         self.assertNotIn("pack-rdna2", proc.stdout)
         self.assertNotIn("--allow-stale", proc.stdout)
+
+    def test_play_local_ps1_parses_cleanly_with_powershell_ast(self) -> None:
+        script_path = str(REPO_ROOT / "tools" / "play_local.ps1")
+        ps_cmd = (
+            "$tokens = $null; $errors = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{script_path}', [ref]$tokens, [ref]$errors); "
+            "Write-Output $errors.Count; "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "0")
+
+    def test_play_local_auto_discovers_newest_merged_pack_without_splash_assumption(self) -> None:
+        self.pack.unlink()
+        old_dir = self.repo / "work" / "shader-packs" / "aaaa1111"
+        new_dir = self.repo / "work" / "shader-packs" / "bbbb2222"
+        old_dir.mkdir(parents=True)
+        new_dir.mkdir(parents=True)
+        old_pack = old_dir / "merged.wgsl.pack"
+        new_pack = new_dir / "merged.wgsl.pack"
+        old_pack.write_bytes(b"WGPK" + b"\x00" * 128)
+        new_pack.write_bytes(b"WGPK" + b"\x00" * 128)
+        artifact_stamps.write_shader_pack_stamp(old_pack, repo_root=self.repo, manifest_used=True)
+        artifact_stamps.write_shader_pack_stamp(new_pack, repo_root=self.repo, manifest_used=True)
+        os.utime(old_pack, (1_700_000_000, 1_700_000_000))
+        os.utime(new_pack, (1_700_005_000, 1_700_005_000))
+
+        proc = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-DryRun",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(str(new_pack), proc.stdout)
+        self.assertNotIn("splash.wgsl.pack", proc.stdout)
+
+    def test_play_local_from_report_forwards_to_build_shader_pack_for_stale_and_fresh_packs(self) -> None:
+        dump_dir = self.repo / "work" / "pipeline_dump_20261201"
+        dump_dir.mkdir(parents=True)
+        (dump_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        report1 = self.base / "diag-1.json"
+        report2 = self.base / "boot-report.json"
+        report1.write_text(json.dumps({"pipeline_draws": {"entries": [{"hash": "0x1111"}]}}), encoding="utf-8")
+        report2.write_text(json.dumps({"pipeline_draws": {"entries": [{"hash": "0x2222"}]}}), encoding="utf-8")
+
+        # 1. Stale pack + single -FromReport -> forwards -FromReport to build_shader_pack.ps1.
+        proc_stale = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-FromReport",
+            str(report1),
+            "-DryRun",
+        )
+        self.assertEqual(proc_stale.returncode, 0, proc_stale.stderr)
+        self.assertIn("extract_active_shader_hashes.py", proc_stale.stdout)
+        self.assertIn("--only-hashes-file", proc_stale.stdout)
+        self.assertIn(str(report1), proc_stale.stdout)
+        self.assertIn("merged.wgsl.pack", proc_stale.stdout)
+
+        # 2. Fresh stamped pack + comma-separated multi -FromReport -> still runs explicit delta repack.
+        artifact_stamps.write_shader_pack_stamp(self.pack, repo_root=self.repo, manifest_used=True)
+        proc_fresh = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-FromReport",
+            f"{report1},{report2}",
+            "-DryRun",
+        )
+        self.assertEqual(proc_fresh.returncode, 0, proc_fresh.stderr)
+        self.assertIn("delta shader repack requested via -FromReport (2 input(s))", proc_fresh.stdout)
+        self.assertIn("extract_active_shader_hashes.py", proc_fresh.stdout)
+        self.assertIn(str(report1), proc_fresh.stdout)
+        self.assertIn(str(report2), proc_fresh.stdout)
+
+        # 3. Missing -FromReport path fails clearly.
+        proc_bad = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-FromReport",
+            str(self.base / "missing-report.json"),
+            "-DryRun",
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("-FromReport input not found", proc_bad.stdout + "\n" + proc_bad.stderr)
+
+    def test_play_local_auto_reuse_side_modules_and_force_rebuild_guard(self) -> None:
+        artifact_stamps.write_shader_pack_stamp(self.pack, repo_root=self.repo, manifest_used=True)
+        dist = self.repo / "web" / "dist"
+        dist.mkdir(parents=True)
+        (dist / "runtime.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (dist / "runtime.js").write_text("// stub\n", encoding="utf-8")
+        (dist / "guest_part_0.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (dist / "guest_manifest.json").write_text(
+            json.dumps({"sideModules": ["guest_part_0.wasm"], "sideModulesFingerprint": "fp123"}),
+            encoding="utf-8",
+        )
+        boot_dir = self.repo / "work" / "recomp_build"
+        boot_dir.mkdir(parents=True)
+        (boot_dir / "program-manifest.json").write_text("{}", encoding="utf-8")
+        artifact_stamps.write_wasm_stamp(dist, repo_root=self.repo, has_guest_modules=True)
+
+        # 1. Everything fresh -> skips incremental relink (instant launch).
+        proc_fresh = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-DryRun",
+            env_overrides={"PLAYGTA6_HOST_RAM_GB": "64"},
+        )
+        self.assertEqual(proc_fresh.returncode, 0, proc_fresh.stderr)
+        self.assertNotIn("build_guest_wasm.py", proc_fresh.stdout)
+        self.assertNotIn("--reuse-side-modules", proc_fresh.stdout)
+
+        # 2. Only runtime/ changed -> auto-plans fast incremental relink with --reuse-side-modules!
+        (self.repo / "runtime" / "core.cpp").write_text("int core() { return 123; }\n", encoding="utf-8")
+        proc_inc = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-DryRun",
+            env_overrides={"PLAYGTA6_HOST_RAM_GB": "64"},
+        )
+        self.assertEqual(proc_inc.returncode, 0, proc_inc.stderr)
+        self.assertIn("incremental runtime relink (--reuse-side-modules", proc_inc.stdout)
+        self.assertIn("cmake --build", proc_inc.stdout)
+        self.assertIn("--target playgta6_core", proc_inc.stdout)
+        self.assertIn("tools/build_guest_wasm.py", proc_inc.stdout)
+        self.assertIn("--reuse-side-modules", proc_inc.stdout)
+        self.assertNotIn("--rebuild", proc_inc.stdout)
+
+        # 3. -LowRam forwards bounded jobs/link-jobs/pthread-pool-size alongside --reuse-side-modules.
+        proc_lr = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-LowRam",
+            "-DryRun",
+            env_overrides={"PLAYGTA6_HOST_RAM_GB": "64"},
+        )
+        self.assertEqual(proc_lr.returncode, 0, proc_lr.stderr)
+        self.assertIn("--reuse-side-modules", proc_lr.stdout)
+        self.assertIn("--jobs 2", proc_lr.stdout)
+        self.assertIn("--link-jobs 1", proc_lr.stdout)
+        self.assertIn("--pthread-pool-size 4", proc_lr.stdout)
+
+        # 4. -ForceRebuild bypasses --reuse-side-modules and forwards --rebuild to run_browser_boot.py.
+        proc_force = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-ForceRebuild",
+            "-DryRun",
+            env_overrides={"PLAYGTA6_HOST_RAM_GB": "64"},
+        )
+        self.assertEqual(proc_force.returncode, 0, proc_force.stderr)
+        self.assertNotIn("--reuse-side-modules", proc_force.stdout)
+        self.assertIn("--rebuild", proc_force.stdout)
+
+        # 5. recomp/ changed -> skips pre-link so run_browser_boot.py performs full lift + link.
+        (self.repo / "recomp" / "src" / "lib.rs").write_text("pub fn lift() -> u32 { 2 }\n", encoding="utf-8")
+        proc_recomp = self._run_ps1(
+            self.repo / "tools" / "play_local.ps1",
+            "-Exe",
+            str(self.fake_exe),
+            "-GameDir",
+            str(self.fake_game_dir),
+            "-ShaderPack",
+            str(self.pack),
+            "-DryRun",
+            env_overrides={"PLAYGTA6_HOST_RAM_GB": "64"},
+        )
+        self.assertEqual(proc_recomp.returncode, 0, proc_recomp.stderr)
+        self.assertIn("recomp/ changed", proc_recomp.stdout)
+        self.assertNotIn("tools/build_guest_wasm.py", proc_recomp.stdout)
 
 
 if __name__ == "__main__":

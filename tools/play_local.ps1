@@ -11,6 +11,8 @@
   -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (appended as ?skipShaders=... to quarantine draws/dispatches). -SafeSkips forwards --safe-skips (?safeSkips=1, known GPU-hang shader 0x1d5ef96dc60f41ea).
   -PipelineDump <dir>: pipeline dump directory (or $env:PLAYGTA6_PIPELINE_DUMP, else auto-detected work/pipeline_dump_*) used to auto-repack stale/unstamped shader packs via tools/build_shader_pack.ps1 before launch.
+  -FromReport <path[]>: one or more browser diagnostic reports (`playgta6-diagnostic-report*.json`), `boot-report.json`, `boot.log`, or run dirs forwarded to tools/build_shader_pack.ps1 -FromReport for fast delta shader repacks.
+  -ForceRebuild: bypass automatic `--reuse-side-modules` incremental runtime relink and forward `--rebuild` to run_browser_boot.py.
   -SkipShaderRepack / -AllowStale: bypass automatic shader repacking (and pass --allow-stale to run_browser_boot.py -> serve_local.py; the browser HUD displays an amber STALE BUILD badge).
   -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues). Every start warns when behind origin/main.
   See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
@@ -25,10 +27,12 @@ param(
     [string]$InputScript = "calibration-skip",
     [string]$ShaderPack = $env:PLAYGTA6_SHADER_PACK,
     [string]$PipelineDump = $env:PLAYGTA6_PIPELINE_DUMP,
+    [string[]]$FromReport = @(),
     [string]$Name = "",
     [int]$DurationS = 7200,
     [switch]$NoBuild,
     [switch]$TrustBuild,
+    [switch]$ForceRebuild,
     [switch]$Prebuilt,
     [string]$PrebuiltDir = $env:PLAYGTA6_PREBUILT_WEB_DIR,
     [switch]$LowRam,
@@ -47,8 +51,79 @@ param(
 # stop on stderr; cmdlets that must fail loudly carry -ErrorAction Stop and checks use throw.
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot "data_root.ps1")
-Set-Pg6DataRoot $DataRoot
+$dataRootPs1 = Join-Path $PSScriptRoot "data_root.ps1"
+if (Test-Path -LiteralPath $dataRootPs1 -PathType Leaf) {
+    . $dataRootPs1
+    Set-Pg6DataRoot $DataRoot
+}
+if ($ForceRebuild -and ($NoBuild -or $TrustBuild -or $Prebuilt)) {
+    throw "-ForceRebuild cannot be combined with -NoBuild, -TrustBuild, or -Prebuilt."
+}
+$resolvedFromReports = @()
+foreach ($entry in @($FromReport)) {
+    if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+    $items = if (Test-Path -LiteralPath $entry) { @($entry) } else { @($entry -split ",") }
+    foreach ($part in $items) {
+        $trimmed = $part.Trim()
+        if (-not $trimmed) { continue }
+        if (-not (Test-Path -LiteralPath $trimmed)) {
+            throw "-FromReport input not found: $trimmed"
+        }
+        $full = [System.IO.Path]::GetFullPath($trimmed)
+        if ($resolvedFromReports -notcontains $full) { $resolvedFromReports += $full }
+    }
+}
+if ($resolvedFromReports.Count -gt 0 -and ($Prebuilt -or $SkipShaderRepack)) {
+    throw "-FromReport cannot be combined with -Prebuilt or -SkipShaderRepack."
+}
+function Find-DefaultShaderPack([string]$RepoRoot) {
+    $packsRoot = Join-Path $RepoRoot "work/shader-packs"
+    if (Test-Path -LiteralPath $packsRoot -PathType Container) {
+        $mergedCandidates = @(Get-ChildItem -LiteralPath $packsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $p = Join-Path $_.FullName "merged.wgsl.pack"
+            if (Test-Path -LiteralPath $p -PathType Leaf) { Get-Item -LiteralPath $p }
+        } | Sort-Object -Property LastWriteTimeUtc, FullName -Descending)
+        if ($mergedCandidates.Count -gt 0) { return $mergedCandidates[0].FullName }
+    }
+    $workMerged = Join-Path $RepoRoot "work/merged.wgsl.pack"
+    if (Test-Path -LiteralPath $workMerged -PathType Leaf) { return $workMerged }
+    return ""
+}
+function Resolve-WasmObjCache([string]$RepoRoot, [string]$ResolvedBuildDir) {
+    $envCache = $env:PLAYGTA6_WASM_CACHE
+    if ($envCache -and ($envCache.Trim().ToLowerInvariant() -in @("0", "off", "no"))) {
+        return (Join-Path $ResolvedBuildDir "wasm_obj_cache")
+    }
+    $cacheRootPy = Join-Path $RepoRoot "tools/cache_root.py"
+    if (Test-Path -LiteralPath $cacheRootPy -PathType Leaf) {
+        $pyOut = (& python -c "import sys; sys.path.insert(0, sys.argv[1]); import cache_root; print(cache_root.wasm_cache())" (Join-Path $RepoRoot "tools") 2>$null) | Select-Object -Last 1
+        $global:LASTEXITCODE = 0
+        if ($pyOut -and $pyOut.Trim()) { return $pyOut.Trim() }
+    }
+    return (Join-Path $ResolvedBuildDir "wasm_obj_cache")
+}
+function Resolve-EmcmakeCommand([string]$RepoRoot) {
+    $cmd = Get-Command emcmake -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    if ($env:EMSDK) {
+        foreach ($leaf in @("emcmake.bat", "emcmake.py", "emcmake")) {
+            $cand = Join-Path $env:EMSDK "upstream\emscripten\$leaf"
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+        }
+    }
+    $locatorPy = Join-Path $RepoRoot "tools/emsdk_locator.py"
+    if (Test-Path -LiteralPath $locatorPy -PathType Leaf) {
+        $emDir = (& python -c "import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; import emsdk_locator; c = emsdk_locator.select_work_emsdk(Path(sys.argv[2])); print(c[0] if c else '')" (Join-Path $RepoRoot "tools") $RepoRoot 2>$null) | Select-Object -Last 1
+        $global:LASTEXITCODE = 0
+        if ($emDir -and $emDir.Trim()) {
+            foreach ($leaf in @("emcmake.bat", "emcmake.py", "emcmake")) {
+                $cand = Join-Path $emDir.Trim() $leaf
+                if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+            }
+        }
+    }
+    return "emcmake"
+}
 $LowRamThresholdGb = 20.0
 function Get-HostRamGb {
     if ($env:PLAYGTA6_HOST_RAM_GB) {
@@ -123,33 +198,36 @@ if ($effectiveLowRam -and -not $ShaderPack -and $env:PLAYGTA6_NATIVE_SHADER_PACK
 }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
 if (-not $ShaderPack) {
-    $default = Join-Path $repo "work/splash.wgsl.pack"
-    if (Test-Path -LiteralPath $default) { $ShaderPack = $default }
+    $defaultPack = Find-DefaultShaderPack $repo
+    if ($defaultPack) { $ShaderPack = $defaultPack }
 }
 if (-not $ShaderPack -or -not (Test-Path -LiteralPath $ShaderPack)) {
     $msg = "No shader pack found (without one the page stays on its loading artwork). Build one:`n" +
-           "  cargo run --release -p playgta6-shaders -- pack-rdna2 <input-dir> --out work/splash.wgsl.pack`n" +
-           "then pass -ShaderPack <file> or set PLAYGTA6_SHADER_PACK (work/splash.wgsl.pack is picked up automatically)."
+           "  .\tools\build_shader_pack.ps1 -Dump <pipeline-dump-dir>`n" +
+           "then pass -ShaderPack <file> or set PLAYGTA6_SHADER_PACK (newest work/shader-packs/*/merged.wgsl.pack or work/merged.wgsl.pack is picked up automatically)."
     if ($DryRun) { Write-Warning $msg } else { throw $msg }
 }
-if ($ShaderPack -and (Test-Path -LiteralPath $ShaderPack -PathType Leaf) -and -not $SkipShaderRepack -and -not $AllowStale -and -not $Prebuilt) {
-    $stampJsonRaw = & python (Join-Path $PSScriptRoot "artifact_stamps.py") check-shader-pack --pack $ShaderPack --repo $repo --json
+if ($ShaderPack -and (Test-Path -LiteralPath $ShaderPack -PathType Leaf) -and -not $SkipShaderRepack -and -not $Prebuilt -and ((-not $AllowStale) -or $resolvedFromReports.Count -gt 0)) {
+    $stampJsonRaw = & python (Join-Path $PSScriptRoot "artifact_stamps.py") check-shader-stamp --pack $ShaderPack --repo $repo --json
     $global:LASTEXITCODE = 0
     $stampCheck = $null
     if ($stampJsonRaw) {
         try { $stampCheck = ($stampJsonRaw -join "`n") | ConvertFrom-Json } catch { $stampCheck = $null }
     }
-    if ($stampCheck -and $stampCheck.stale) {
+    $isStalePack = [bool]($stampCheck -and $stampCheck.stale)
+    $needShaderRepack = $isStalePack -or ($resolvedFromReports.Count -gt 0)
+    if ($needShaderRepack) {
         $resolvedDump = ""
         if ($PipelineDump) {
             if (-not (Test-Path -LiteralPath $PipelineDump -PathType Container)) {
-                throw "Stale shader pack detected ($($stampCheck.warning)), and -PipelineDump directory was not found: $PipelineDump"
+                throw "Shader repack requested ($(if ($isStalePack) { $stampCheck.warning } else { '-FromReport' })), and -PipelineDump directory was not found: $PipelineDump"
             }
             $resolvedDump = [System.IO.Path]::GetFullPath($PipelineDump)
-        } elseif ($stampCheck.autoPipelineDump -and (Test-Path -LiteralPath $stampCheck.autoPipelineDump -PathType Container)) {
+        } elseif ($stampCheck -and $stampCheck.autoPipelineDump -and (Test-Path -LiteralPath $stampCheck.autoPipelineDump -PathType Container)) {
             $resolvedDump = [System.IO.Path]::GetFullPath($stampCheck.autoPipelineDump)
         } else {
-            throw ("Stale or unstamped shader pack detected: $($stampCheck.warning)`n" +
+            $why = if ($isStalePack) { "Stale or unstamped shader pack detected: $($stampCheck.warning)" } else { "Delta shader repack requested via -FromReport" }
+            throw ("$why`n" +
                    "Cannot auto-repack because no pipeline dump directory was found (checked -PipelineDump, PLAYGTA6_PIPELINE_DUMP, and work/pipeline_dump_*).`n" +
                    "Fix: pass -PipelineDump <dir> (or set PLAYGTA6_PIPELINE_DUMP), run .\tools\build_shader_pack.ps1 -Dump <dir>, " +
                    "or bypass explicitly with -SkipShaderRepack or -AllowStale.")
@@ -161,19 +239,36 @@ if ($ShaderPack -and (Test-Path -LiteralPath $ShaderPack -PathType Leaf) -and -n
         while (Test-Path -LiteralPath $repackOutDir) { $rn++; $repackOutDir = Join-Path $repo "work/shader-packs/$shortSha-$rn" }
         $repackOutDir = [System.IO.Path]::GetFullPath($repackOutDir)
         $repackedPack = Join-Path $repackOutDir "merged.wgsl.pack"
+        $packParams = @{
+            Dump      = $resolvedDump
+            OutDir    = $repackOutDir
+            MergeWith = @($ShaderPack)
+        }
+        if ($resolvedFromReports.Count -gt 0) {
+            $packParams["FromReport"] = $resolvedFromReports
+        }
         if ($DryRun) {
-            Write-Host "[dry-run] stale shader pack detected ($($stampCheck.warning))"
-            Write-Host "[dry-run] auto-repacking with pipeline dump $resolvedDump -> $repackedPack"
-            & (Join-Path $PSScriptRoot "build_shader_pack.ps1") -Dump $resolvedDump -OutDir $repackOutDir -MergeWith $ShaderPack -DryRun
+            $packParams["DryRun"] = $true
+        }
+        $deltaLabel = if ($resolvedFromReports.Count -gt 0) { " [delta -FromReport: $($resolvedFromReports.Count) input(s)]" } else { "" }
+        if ($DryRun) {
+            if ($isStalePack) { Write-Host "[dry-run] stale shader pack detected ($($stampCheck.warning))" }
+            else { Write-Host "[dry-run] delta shader repack requested via -FromReport ($($resolvedFromReports.Count) input(s))" }
+            Write-Host "[dry-run] auto-repacking with pipeline dump $resolvedDump$deltaLabel -> $repackedPack"
+            & (Join-Path $PSScriptRoot "build_shader_pack.ps1") @packParams
             if ($LASTEXITCODE -ne 0) { throw "build_shader_pack.ps1 -DryRun failed (exit $LASTEXITCODE)" }
             $ShaderPack = $repackedPack
         } else {
-            Write-Host "[shader-repack] stale shader pack detected ($($stampCheck.warning))"
-            Write-Host "[shader-repack] auto-repacking with pipeline dump $resolvedDump (merging with $ShaderPack) -> $repackedPack"
-            & (Join-Path $PSScriptRoot "build_shader_pack.ps1") -Dump $resolvedDump -OutDir $repackOutDir -MergeWith $ShaderPack
+            if ($isStalePack) { Write-Host "[shader-repack] stale shader pack detected ($($stampCheck.warning))" }
+            else { Write-Host "[shader-repack] delta shader repack requested via -FromReport ($($resolvedFromReports.Count) input(s))" }
+            Write-Host "[shader-repack] auto-repacking with pipeline dump $resolvedDump (merging with $ShaderPack)$deltaLabel -> $repackedPack"
+            $repackSw = [System.Diagnostics.Stopwatch]::StartNew()
+            & (Join-Path $PSScriptRoot "build_shader_pack.ps1") @packParams
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $repackedPack -PathType Leaf)) {
                 throw "Auto-repack via tools/build_shader_pack.ps1 failed (exit $LASTEXITCODE)."
             }
+            $repackSw.Stop()
+            Write-Host ("[shader-repack] finished in {0:F1}s (delta={1}) -> {2}" -f $repackSw.Elapsed.TotalSeconds, $(if ($resolvedFromReports.Count -gt 0) { "yes" } else { "no" }), $repackedPack)
             $ShaderPack = $repackedPack
         }
     }
@@ -185,6 +280,94 @@ if (-not $NoBuild -and -not $TrustBuild -and -not (Get-Command emcc -ErrorAction
     if ($LASTEXITCODE -ne 0) {
         $m = "No Emscripten found (emcc not on PATH, EMSDK unset, no work/**/emsdk). Fix: git clone https://github.com/emscripten-core/emsdk work/emsdk; cd work/emsdk; .\emsdk install 7.0.1; .\emsdk activate 7.0.1 (or activate an existing emsdk in this shell)."
         if ($DryRun) { Write-Warning $m } else { throw $m }
+    }
+}
+$resolvedBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $repo $BuildDir }
+$outDir = Join-Path $repo "web/dist"
+$bootDir = Join-Path $repo "work/recomp_build"
+$guestManifest = Join-Path $outDir "guest_manifest.json"
+$programManifest = Join-Path $bootDir "program-manifest.json"
+if (-not $Prebuilt -and -not $NoBuild -and -not $TrustBuild -and -not $ForceRebuild -and
+    (Test-Path -LiteralPath $guestManifest -PathType Leaf) -and
+    (Test-Path -LiteralPath $programManifest -PathType Leaf)) {
+    $wasmStampRaw = & python (Join-Path $PSScriptRoot "artifact_stamps.py") check-wasm-stamp --out-dir $outDir --repo $repo --json
+    $global:LASTEXITCODE = 0
+    $wasmCheck = $null
+    if ($wasmStampRaw) {
+        try { $wasmCheck = ($wasmStampRaw -join "`n") | ConvertFrom-Json } catch { $wasmCheck = $null }
+    }
+    if ($wasmCheck -and $wasmCheck.stages -and $wasmCheck.stages.recomp -and $wasmCheck.stages.recomp.status -eq "stale") {
+        Write-Host "[wasm-relink] recomp/ changed ($($wasmCheck.warning)); delegating full lift + link to run_browser_boot.py"
+    } elseif ($wasmCheck -and $wasmCheck.stale) {
+        $runtimePicDir = Join-Path $resolvedBuildDir "runtime-pic"
+        $runtimeLib = Join-Path $runtimePicDir "libplaygta6_core.a"
+        $wasmObjCache = Resolve-WasmObjCache $repo $resolvedBuildDir
+        $buildJobs = if ($effectiveLowRam) { 2 } else { [Math]::Max(1, [Environment]::ProcessorCount) }
+        $wasmOptRaw = if ($env:PLAYGTA6_WASM_OPT) { $env:PLAYGTA6_WASM_OPT.Trim().TrimStart("-") } else { "" }
+        $wasmOpt = if ($wasmOptRaw -cin @("O0", "O1", "O2", "O3", "Os", "Oz")) { $wasmOptRaw } else { "O1" }
+        $effectiveLinkJobs = if ($effectiveLowRam) { 1 } else { $null }
+        $effectivePthreadPool = if ($PthreadPoolSize -gt 0) { $PthreadPoolSize } elseif ($effectiveLowRam) { 4 } else { $null }
+        $cmakeCache = Join-Path $runtimePicDir "CMakeCache.txt"
+        $needCmakeConfigure = -not (Test-Path -LiteralPath $cmakeCache -PathType Leaf)
+        $guestWasmArgs = @(
+            "tools/build_guest_wasm.py",
+            $bootDir,
+            "--out-dir", $outDir,
+            "--cache-dir", $wasmObjCache,
+            "--runtime-lib", $runtimeLib,
+            "--jobs", "$buildJobs",
+            "--opt", $wasmOpt,
+            "--link-guest-boot",
+            "--browser-boot-exports",
+            "--split-modules", "2",
+            "--split-strategy", "capped",
+            "--proxy-to-pthread",
+            "--strip",
+            "--no-link-opt",
+            "--reuse-side-modules"
+        )
+        if ($null -ne $effectiveLinkJobs) { $guestWasmArgs += @("--link-jobs", "$effectiveLinkJobs") }
+        if ($null -ne $effectivePthreadPool) { $guestWasmArgs += @("--pthread-pool-size", "$effectivePthreadPool") }
+        $cmakeCfgArgs = @(
+            "cmake", "-S", (Join-Path $repo "runtime"), "-B", $runtimePicDir,
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CXX_FLAGS=-sMEMORY64=1 -pthread -fPIC",
+            "-DCMAKE_C_FLAGS=-sMEMORY64=1 -pthread -fPIC"
+        )
+        $cmakeBuildArgs = @("--build", $runtimePicDir, "--target", "playgta6_core", "--parallel", "$buildJobs")
+        if ($DryRun) {
+            Write-Host "[dry-run] incremental runtime relink (--reuse-side-modules; web/dist/guest_manifest.json present)"
+            if ($needCmakeConfigure) {
+                Write-Host "[dry-run] emcmake $($cmakeCfgArgs -join ' ')"
+            }
+            Write-Host "[dry-run] cmake $($cmakeBuildArgs -join ' ')"
+            Write-Host "[dry-run] python $($guestWasmArgs -join ' ')"
+        } else {
+            Write-Host "[wasm-relink] incremental runtime relink (--reuse-side-modules; web/dist/guest_manifest.json present)"
+            $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $cmakeSw = [System.Diagnostics.Stopwatch]::StartNew()
+            Push-Location $repo
+            try {
+                if ($needCmakeConfigure) {
+                    $emcmakeCmd = Resolve-EmcmakeCommand $repo
+                    if ($emcmakeCmd.ToLowerInvariant().EndsWith(".py")) {
+                        & python $emcmakeCmd @cmakeCfgArgs
+                    } else {
+                        & $emcmakeCmd @cmakeCfgArgs
+                    }
+                    if ($LASTEXITCODE -ne 0) { throw "Incremental runtime CMake configure failed (exit $LASTEXITCODE)." }
+                }
+                & cmake @cmakeBuildArgs
+                if ($LASTEXITCODE -ne 0) { throw "Incremental runtime_lib build failed (exit $LASTEXITCODE)." }
+                $cmakeSw.Stop()
+                $linkSw = [System.Diagnostics.Stopwatch]::StartNew()
+                & python @guestWasmArgs
+                if ($LASTEXITCODE -ne 0) { throw "Incremental build_guest_wasm.py --reuse-side-modules failed (exit $LASTEXITCODE)." }
+                $linkSw.Stop()
+                $totalSw.Stop()
+                Write-Host ("[wasm-relink] finished in {0:F1}s (runtime_lib={1:F1}s, link={2:F1}s)" -f $totalSw.Elapsed.TotalSeconds, $cmakeSw.Elapsed.TotalSeconds, $linkSw.Elapsed.TotalSeconds)
+            } finally { Pop-Location }
+        }
     }
 }
 if (-not $Name) { $Name = "play-local-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
@@ -236,6 +419,7 @@ if ($Prebuilt) {
 }
 if ($NoBuild) { $argv += "--no-build" }
 if ($TrustBuild) { $argv += "--trust-build" }
+if ($ForceRebuild) { $argv += "--rebuild" }
 if ($AllowStale -or $SkipShaderRepack) { $argv += "--allow-stale" }
 if ($DryRun) {
     if ($Prebuilt) { Write-Host "[dry-run] run dir: $(Join-Path $RunsDir $Name)" }

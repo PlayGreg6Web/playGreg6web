@@ -30,9 +30,11 @@ SCHEMA_VERSION = 1
 WASM_STAMP_FILENAME = "build-stamp.json"
 SHADER_STAMP_SUFFIX = ".stamp.json"
 RUNTIME_WASM_FILENAME = "runtime.wasm"
+RUNTIME_JS_FILENAME = "runtime.js"
 GUEST_MANIFEST_FILENAME = "guest_manifest.json"
 FALLBACK_SHADER_PACK_NAME = "fallback.wgsl.pack"
 SHADER_PACK_REAL_MIN_BYTES = 1024 * 1024  # 1 MiB threshold for real vs synthetic packs
+ALL_STAGES: tuple[str, ...] = ("runtime", "recomp", "shaders")
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -79,7 +81,7 @@ def _clean_sha(value: Any) -> str | None:
 def _default_git_runner(repo_root: Path, args: Sequence[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
+            ["git", "--no-optional-locks", "-C", str(repo_root), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -127,14 +129,88 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     return path
 
 
-def _read_json_dict(path: Path) -> dict[str, Any] | None:
+def _read_stamp_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a stamp JSON object, distinguishing absent vs unreadable/corrupt stamp files."""
+    if not path.is_file():
+        return None, None
     try:
-        if not path.is_file():
-            return None
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return raw if isinstance(raw, dict) else None
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None, "unreadable stamp file"
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return None, "corrupt stamp JSON"
+    if not isinstance(raw, dict):
+        return None, "invalid stamp JSON root"
+    return raw, None
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    raw, _err = _read_stamp_json(path)
+    return raw
+
+
+def _read_shader_build_info_flags(pack_path: Path) -> dict[str, bool]:
+    """Extract sanitized boolean lineage flags (`delta_pack`, `merged`) from sibling build-info.json."""
+    out: dict[str, bool] = {
+        "delta_pack": False,
+        "merged": pack_path.name.lower() == "merged.wgsl.pack",
+    }
+    candidates = [pack_path.parent / "build-info.json"]
+    if pack_path.parent.name.lower() == "parts":
+        candidates.append(pack_path.parent.parent / "build-info.json")
+    for info_path in candidates:
+        doc = _read_json_dict(info_path)
+        if doc is None:
+            continue
+        flags = doc.get("flags")
+        if isinstance(flags, dict):
+            if flags.get("delta_pack") is True:
+                out["delta_pack"] = True
+            if flags.get("prefer_first") is True and pack_path.name.lower() == "merged.wgsl.pack":
+                out["merged"] = True
+        break
+    return out
+
+
+def _inspect_guest_manifest(out_dir: Path) -> dict[str, Any]:
+    """Inspect `guest_manifest.json` without leaking host paths."""
+    manifest_path = out_dir / GUEST_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return {
+            "present": False,
+            "valid": False,
+            "fingerprint": None,
+            "side_modules_ready": False,
+        }
+    doc = _read_json_dict(manifest_path)
+    if doc is None:
+        return {
+            "present": True,
+            "valid": False,
+            "fingerprint": None,
+            "side_modules_ready": False,
+        }
+    fp_raw = doc.get("sideModulesFingerprint")
+    fingerprint = fp_raw.strip() if isinstance(fp_raw, str) and fp_raw.strip() else None
+    side_modules = doc.get("sideModules")
+    ready = False
+    if isinstance(side_modules, list) and side_modules:
+        ready = True
+        for entry in side_modules:
+            if not isinstance(entry, str) or not entry.strip() or "/" in entry or "\\" in entry:
+                ready = False
+                break
+            if not (out_dir / entry).is_file():
+                ready = False
+                break
+    return {
+        "present": True,
+        "valid": True,
+        "fingerprint": fingerprint,
+        "side_modules_ready": ready,
+    }
 
 
 def _compute_dirty_digest(
@@ -146,13 +222,21 @@ def _compute_dirty_digest(
 ) -> str:
     """Compute a deterministic digest for uncommitted changes inside `stage_dir`."""
     h = hashlib.sha256()
+    has_tracked_changes = False
     for line in sorted(status_lines):
         h.update(line.encode("utf-8", errors="replace"))
         h.update(b"\n")
-    diff_out = _git_stdout(repo_root, ["diff", "HEAD", "--", stage_dir], git_runner=git_runner)
-    if diff_out:
-        h.update(b"--diff--\n")
-        h.update(diff_out.encode("utf-8", errors="replace"))
+        if not line.startswith("?? "):
+            has_tracked_changes = True
+    if has_tracked_changes:
+        diff_out = _git_stdout(
+            repo_root,
+            ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", stage_dir],
+            git_runner=git_runner,
+        )
+        if diff_out:
+            h.update(b"--diff--\n")
+            h.update(diff_out.encode("utf-8", errors="replace"))
     for line in sorted(status_lines):
         if not line.startswith("?? "):
             continue
@@ -177,28 +261,29 @@ def _compute_dirty_digest(
 def get_git_tree_state(
     repo_root: Path,
     *,
+    stages: Sequence[str] = ALL_STAGES,
     git_runner: GitRunner | None = None,
 ) -> dict[str, Any]:
-    """Query current `HEAD`, tree hashes for `runtime`/`recomp`/`shaders`, and dirty digests.
+    """Query current `HEAD`, tree hashes for requested stages, and dirty digests.
 
     Degrades gracefully (`git_available=False`) outside a git repository or when `git` is missing.
     """
+    active_stages = tuple(dict.fromkeys(s for s in stages if s in STAGE_METADATA)) or ALL_STAGES
     trees: dict[str, str | None] = {"runtime": None, "recomp": None, "shaders": None}
     dirty_digests: dict[str, str | None] = {"runtime": None, "recomp": None, "shaders": None}
 
     batched = _git_stdout(
         repo_root,
-        ["rev-parse", "HEAD", "HEAD:runtime", "HEAD:recomp", "HEAD:shaders"],
+        ["rev-parse", "HEAD", *(f"HEAD:{stage}" for stage in active_stages)],
         git_runner=git_runner,
     )
     git_head: str | None = None
     if batched is not None:
         lines = [line.strip() for line in batched.splitlines() if line.strip()]
-        if len(lines) == 4 and _is_hex_sha(lines[0]):
+        if len(lines) == 1 + len(active_stages) and _is_hex_sha(lines[0]):
             git_head = _clean_sha(lines[0])
-            trees["runtime"] = _clean_sha(lines[1])
-            trees["recomp"] = _clean_sha(lines[2])
-            trees["shaders"] = _clean_sha(lines[3])
+            for idx, stage in enumerate(active_stages, start=1):
+                trees[stage] = _clean_sha(lines[idx])
 
     if git_head is None:
         head_out = _git_stdout(repo_root, ["rev-parse", "HEAD"], git_runner=git_runner)
@@ -210,17 +295,17 @@ def get_git_tree_state(
                 "trees": trees,
                 "dirty_digests": dirty_digests,
             }
-        for stage in ("runtime", "recomp", "shaders"):
+        for stage in active_stages:
             out = _git_stdout(repo_root, ["rev-parse", f"HEAD:{stage}"], git_runner=git_runner)
             trees[stage] = _clean_sha(out) if out is not None else None
 
     porcelain = _git_stdout(
         repo_root,
-        ["status", "--porcelain", "--", "runtime", "recomp", "shaders"],
+        ["status", "--porcelain", "-uall", "--", *active_stages],
         git_runner=git_runner,
     )
     if porcelain:
-        grouped: dict[str, list[str]] = {"runtime": [], "recomp": [], "shaders": []}
+        grouped: dict[str, list[str]] = {stage: [] for stage in active_stages}
         for raw_line in porcelain.splitlines():
             if len(raw_line) < 4:
                 continue
@@ -295,6 +380,12 @@ def shader_pack_stamp_path(pack_path: Path) -> Path:
     return Path(f"{pack_path}{SHADER_STAMP_SUFFIX}")
 
 
+_INTERSTAGE_EXTRACTOR_CACHE: tuple[tuple[str, int] | None, Callable[[Path], bytes] | None] = (
+    None,
+    None,
+)
+
+
 def write_wasm_stamp(
     out_dir_or_wasm: Path,
     repo_root: Path | None = None,
@@ -307,7 +398,9 @@ def write_wasm_stamp(
     effective_repo = repo_root if repo_root is not None else DEFAULT_REPO_ROOT
     stamp_file = wasm_stamp_path(out_dir_or_wasm)
     out_dir = stamp_file.parent
-    git_state = get_git_tree_state(effective_repo, git_runner=git_runner)
+    git_state = get_git_tree_state(
+        effective_repo, stages=("runtime", "recomp"), git_runner=git_runner
+    )
 
     guest_flag = (
         bool(has_guest_modules)
@@ -329,14 +422,15 @@ def write_wasm_stamp(
     return _atomic_write_json(stamp_file, payload)
 
 
-def write_interstage_sidecar_if_present(pack_path: Path) -> Path | None:
-    """Write `<pack>.interstage.json` next to `pack_path` when `<pack>.reflect.json` exists."""
-    reflect_path = Path(f"{pack_path}.reflect.json")
-    if not reflect_path.is_file():
+def _load_interstage_extractor(serve_local_path: Path) -> Callable[[Path], bytes] | None:
+    global _INTERSTAGE_EXTRACTOR_CACHE
+    try:
+        key = (str(serve_local_path.resolve()), serve_local_path.stat().st_mtime_ns)
+    except OSError:
         return None
-    serve_local_path = DEFAULT_REPO_ROOT / "server" / "serve_local.py"
-    if not serve_local_path.is_file():
-        return None
+    cached_key, cached_fn = _INTERSTAGE_EXTRACTOR_CACHE
+    if cached_key == key and cached_fn is not None:
+        return cached_fn
     try:
         import importlib.util
 
@@ -345,7 +439,28 @@ def write_interstage_sidecar_if_present(pack_path: Path) -> Path | None:
             return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        data: bytes = mod.extract_interstage_sidecar_bytes(reflect_path)
+        fn = getattr(mod, "extract_interstage_sidecar_bytes", None)
+        if not callable(fn):
+            return None
+    except Exception:
+        return None
+    _INTERSTAGE_EXTRACTOR_CACHE = (key, fn)
+    return fn
+
+
+def write_interstage_sidecar_if_present(pack_path: Path) -> Path | None:
+    """Write `<pack>.interstage.json` next to `pack_path` when `<pack>.reflect.json` exists."""
+    reflect_path = Path(f"{pack_path}.reflect.json")
+    if not reflect_path.is_file():
+        return None
+    serve_local_path = DEFAULT_REPO_ROOT / "server" / "serve_local.py"
+    if not serve_local_path.is_file():
+        return None
+    extractor = _load_interstage_extractor(serve_local_path)
+    if extractor is None:
+        return None
+    try:
+        data: bytes = extractor(reflect_path)
     except Exception:
         return None
     out_path = Path(f"{pack_path}.interstage.json")
@@ -367,13 +482,19 @@ def write_shader_pack_stamp(
     repo_root: Path | None = None,
     *,
     manifest_used: bool = False,
+    delta_pack: bool | None = None,
+    merged: bool | None = None,
     built_at: str | None = None,
     git_runner: GitRunner | None = None,
 ) -> Path:
     """Write `<pack>.stamp.json` next to a built `.wgsl.pack` file."""
     effective_repo = repo_root if repo_root is not None else DEFAULT_REPO_ROOT
     stamp_file = shader_pack_stamp_path(pack_path)
-    git_state = get_git_tree_state(effective_repo, git_runner=git_runner)
+    git_state = get_git_tree_state(effective_repo, stages=("shaders",), git_runner=git_runner)
+
+    info_flags = _read_shader_build_info_flags(pack_path) if (delta_pack is None or merged is None) else {}
+    effective_delta = bool(delta_pack) if delta_pack is not None else bool(info_flags.get("delta_pack", False))
+    effective_merged = bool(merged) if merged is not None else bool(info_flags.get("merged", False))
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -382,6 +503,10 @@ def write_shader_pack_stamp(
         "manifest_used": bool(manifest_used),
         "built_at": built_at or _utc_now_iso(),
     }
+    if effective_delta:
+        payload["delta_pack"] = True
+    if effective_merged:
+        payload["merged"] = True
     if git_state["dirty_digests"]["shaders"] is not None:
         payload["shaders_dirty_digest"] = git_state["dirty_digests"]["shaders"]
     return _atomic_write_json(stamp_file, payload)
@@ -429,6 +554,165 @@ def find_latest_pipeline_dump(repo_root: Path) -> Path | None:
     return candidates[0][3]
 
 
+def _read_shader_pack_stamp(pack_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    primary_stamp = shader_pack_stamp_path(pack_path)
+    shader_stamp, stamp_err = _read_stamp_json(primary_stamp)
+    if shader_stamp is None and stamp_err is None:
+        alt_stamp = pack_path.with_suffix(SHADER_STAMP_SUFFIX)
+        if alt_stamp != primary_stamp:
+            shader_stamp, stamp_err = _read_stamp_json(alt_stamp)
+    return shader_stamp, stamp_err
+
+
+def check_wasm_stamp_staleness(
+    repo_root: Path,
+    out_dir_or_wasm: Path,
+    *,
+    git_runner: GitRunner | None = None,
+) -> dict[str, Any]:
+    """Check `<out_dir>/build-stamp.json` against `HEAD:runtime` + `HEAD:recomp` (plus dirty checks).
+
+    Reports `guestManifestPresent`, `sideModulesReady`, and `canReuseSideModules` so callers such
+    as `tools/play_local.ps1` can run fast `--reuse-side-modules` incremental runtime relinks.
+    All returned fields are strictly sanitized (zero host paths).
+    """
+    stamp_file = wasm_stamp_path(out_dir_or_wasm)
+    out_dir = stamp_file.parent
+    runtime_wasm_present = (out_dir / RUNTIME_WASM_FILENAME).is_file()
+    runtime_js_present = (out_dir / RUNTIME_JS_FILENAME).is_file()
+    manifest_info = _inspect_guest_manifest(out_dir)
+    missing_files: list[str] = []
+    if not runtime_wasm_present:
+        missing_files.append(RUNTIME_WASM_FILENAME)
+    if not runtime_js_present:
+        missing_files.append(RUNTIME_JS_FILENAME)
+
+    stages: dict[str, dict[str, Any]] = {
+        "runtime": _skipped_stage("runtime"),
+        "recomp": _skipped_stage("recomp"),
+    }
+    git_state = get_git_tree_state(
+        repo_root, stages=("runtime", "recomp"), git_runner=git_runner
+    )
+    if git_state["git_available"]:
+        wasm_stamp, stamp_err = _read_stamp_json(stamp_file)
+        stages["runtime"] = _evaluate_stage(
+            stage="runtime",
+            repo_root=repo_root,
+            stamp=wasm_stamp,
+            tree_field="runtime_tree",
+            dirty_field="runtime_dirty_digest",
+            current_tree=git_state["trees"]["runtime"],
+            current_dirty=git_state["dirty_digests"]["runtime"],
+            stamp_error=stamp_err,
+            git_runner=git_runner,
+        )
+        stages["recomp"] = _evaluate_stage(
+            stage="recomp",
+            repo_root=repo_root,
+            stamp=wasm_stamp,
+            tree_field="recomp_tree",
+            dirty_field="recomp_dirty_digest",
+            current_tree=git_state["trees"]["recomp"],
+            current_dirty=git_state["dirty_digests"]["recomp"],
+            stamp_error=stamp_err,
+            git_runner=git_runner,
+        )
+        if wasm_stamp is not None and isinstance(wasm_stamp.get("has_guest_modules"), bool):
+            stages["recomp"]["hasGuestModules"] = wasm_stamp["has_guest_modules"]
+        else:
+            stages["recomp"]["hasGuestModules"] = _detect_has_guest_modules(out_dir)
+    else:
+        stages["recomp"]["hasGuestModules"] = _detect_has_guest_modules(out_dir)
+
+    can_reuse_side = bool(manifest_info["present"] and stages["recomp"]["status"] != "stale")
+
+    if missing_files:
+        return {
+            "checked": True,
+            "gitAvailable": bool(git_state["git_available"]),
+            "gitHead": git_state["git_head"],
+            "ok": False,
+            "stale": True,
+            "status": "missing",
+            "staleStages": ["runtime"],
+            "missingFiles": missing_files,
+            "runtimeWasmPresent": runtime_wasm_present,
+            "runtimeJsPresent": runtime_js_present,
+            "guestManifestPresent": bool(manifest_info["present"]),
+            "sideModulesReady": bool(manifest_info["side_modules_ready"]),
+            "sideModulesFingerprint": manifest_info["fingerprint"],
+            "canReuseSideModules": can_reuse_side,
+            "stages": stages,
+            "warning": (
+                f"Missing Wasm build artifact(s): {', '.join(missing_files)}. "
+                r"Rebuild with .\tools\play_local.ps1."
+            ),
+        }
+
+    if not git_state["git_available"]:
+        return {
+            "checked": False,
+            "gitAvailable": False,
+            "gitHead": None,
+            "ok": True,
+            "stale": False,
+            "status": "skipped",
+            "staleStages": [],
+            "missingFiles": [],
+            "runtimeWasmPresent": runtime_wasm_present,
+            "runtimeJsPresent": runtime_js_present,
+            "guestManifestPresent": bool(manifest_info["present"]),
+            "sideModulesReady": bool(manifest_info["side_modules_ready"]),
+            "sideModulesFingerprint": manifest_info["fingerprint"],
+            "canReuseSideModules": can_reuse_side,
+            "stages": stages,
+            "warning": None,
+        }
+
+    stale_stages = [
+        name
+        for name in ("runtime", "recomp")
+        if stages[name]["checked"] and stages[name]["status"] in ("stale", "unstamped")
+    ]
+    checked_any = any(bool(stages[name]["checked"]) for name in ("runtime", "recomp"))
+    if not checked_any:
+        overall_status = "skipped"
+    elif not stale_stages:
+        overall_status = "fresh"
+    elif any(stages[name]["status"] == "stale" for name in stale_stages):
+        overall_status = "stale"
+    else:
+        overall_status = "unstamped"
+
+    warning: str | None = None
+    if stale_stages:
+        details = "; ".join(_describe_stage_brief(name, stages[name]) for name in stale_stages)
+        warning = (
+            f"Stale or unstamped Wasm build ({details}). "
+            r"Rebuild with .\tools\play_local.ps1."
+        )
+
+    return {
+        "checked": checked_any,
+        "gitAvailable": True,
+        "gitHead": git_state["git_head"],
+        "ok": len(stale_stages) == 0,
+        "stale": len(stale_stages) > 0,
+        "status": overall_status,
+        "staleStages": stale_stages,
+        "missingFiles": [],
+        "runtimeWasmPresent": runtime_wasm_present,
+        "runtimeJsPresent": runtime_js_present,
+        "guestManifestPresent": bool(manifest_info["present"]),
+        "sideModulesReady": bool(manifest_info["side_modules_ready"]),
+        "sideModulesFingerprint": manifest_info["fingerprint"],
+        "canReuseSideModules": can_reuse_side,
+        "stages": stages,
+        "warning": warning,
+    }
+
+
 def check_shader_pack_staleness(
     repo_root: Path,
     pack_path: Path,
@@ -439,7 +723,7 @@ def check_shader_pack_staleness(
 
     Skips `fallback.wgsl.pack` and degrades gracefully outside git repos.
     """
-    if not pack_path.is_file() or pack_path.name.lower() == FALLBACK_SHADER_PACK_NAME:
+    if pack_path.name.lower() == FALLBACK_SHADER_PACK_NAME:
         stage = _skipped_stage("shaders")
         stage["packName"] = pack_path.name
         return {
@@ -454,7 +738,26 @@ def check_shader_pack_staleness(
             "autoPipelineDump": None,
         }
 
-    git_state = get_git_tree_state(repo_root, git_runner=git_runner)
+    auto_dump = find_latest_pipeline_dump(repo_root)
+    if not pack_path.is_file():
+        stage = _skipped_stage("shaders")
+        stage["packName"] = pack_path.name
+        return {
+            "checked": False,
+            "gitAvailable": None,
+            "gitHead": None,
+            "ok": False,
+            "stale": True,
+            "status": "missing",
+            "stage": stage,
+            "warning": (
+                f"Shader pack '{pack_path.name}' not found. "
+                r"Build one with .\tools\build_shader_pack.ps1."
+            ),
+            "autoPipelineDump": str(auto_dump) if auto_dump is not None else None,
+        }
+
+    git_state = get_git_tree_state(repo_root, stages=("shaders",), git_runner=git_runner)
     if not git_state["git_available"]:
         stage = _skipped_stage("shaders")
         stage["packName"] = pack_path.name
@@ -467,16 +770,10 @@ def check_shader_pack_staleness(
             "status": "skipped",
             "stage": stage,
             "warning": None,
-            "autoPipelineDump": None,
+            "autoPipelineDump": str(auto_dump) if auto_dump is not None else None,
         }
 
-    primary_stamp = shader_pack_stamp_path(pack_path)
-    shader_stamp = _read_json_dict(primary_stamp)
-    if shader_stamp is None:
-        alt_stamp = pack_path.with_suffix(SHADER_STAMP_SUFFIX)
-        if alt_stamp != primary_stamp:
-            shader_stamp = _read_json_dict(alt_stamp)
-
+    shader_stamp, stamp_err = _read_shader_pack_stamp(pack_path)
     stage = _evaluate_stage(
         stage="shaders",
         repo_root=repo_root,
@@ -485,11 +782,17 @@ def check_shader_pack_staleness(
         dirty_field="shaders_dirty_digest",
         current_tree=git_state["trees"]["shaders"],
         current_dirty=git_state["dirty_digests"]["shaders"],
+        stamp_error=stamp_err,
         git_runner=git_runner,
     )
     stage["packName"] = pack_path.name
-    if shader_stamp is not None and isinstance(shader_stamp.get("manifest_used"), bool):
-        stage["manifestUsed"] = shader_stamp["manifest_used"]
+    if shader_stamp is not None:
+        if isinstance(shader_stamp.get("manifest_used"), bool):
+            stage["manifestUsed"] = shader_stamp["manifest_used"]
+        if isinstance(shader_stamp.get("delta_pack"), bool):
+            stage["deltaPack"] = shader_stamp["delta_pack"]
+        if isinstance(shader_stamp.get("merged"), bool):
+            stage["merged"] = shader_stamp["merged"]
 
     is_stale = bool(stage["checked"] and stage["status"] in ("stale", "unstamped"))
     warning: str | None = None
@@ -499,7 +802,6 @@ def check_shader_pack_staleness(
             f"Stale or unstamped shader pack '{pack_path.name}' ({detail}). "
             r"Rebuild with .\tools\build_shader_pack.ps1."
         )
-    auto_dump = find_latest_pipeline_dump(repo_root) if is_stale else None
     return {
         "checked": bool(stage["checked"]),
         "gitAvailable": True,
@@ -544,6 +846,7 @@ def _evaluate_stage(
     dirty_field: str,
     current_tree: str | None,
     current_dirty: str | None,
+    stamp_error: str | None = None,
     git_runner: GitRunner | None = None,
 ) -> dict[str, Any]:
     meta = STAGE_METADATA[stage]
@@ -557,6 +860,8 @@ def _evaluate_stage(
     if stamp is None:
         info["status"] = "unstamped"
         info["dirty"] = current_dirty is not None
+        if stamp_error:
+            info["stampError"] = stamp_error
         return info
 
     stamp_head = _clean_sha(stamp.get("git_head"))
@@ -571,6 +876,7 @@ def _evaluate_stage(
     if stamp_tree is None:
         info["status"] = "unstamped"
         info["dirty"] = current_dirty is not None
+        info["stampError"] = f"missing {tree_field}"
         return info
 
     tree_matches = stamp_tree == current_tree
@@ -595,6 +901,9 @@ def _evaluate_stage(
 def _describe_stage_brief(stage: str, stage_info: Mapping[str, Any]) -> str:
     status = stage_info.get("status")
     if status == "unstamped":
+        stamp_error = stage_info.get("stampError")
+        if isinstance(stamp_error, str) and stamp_error:
+            return f"{stage} (unstamped: {stamp_error})"
         return f"{stage} (unstamped)"
     commits = stage_info.get("commitsBehind")
     dirty = bool(stage_info.get("dirty"))
@@ -651,7 +960,13 @@ def check_repo_artifacts_staleness(
             "shaderPackStaleWarning": None,
         }
 
-    git_state = get_git_tree_state(repo_root, git_runner=git_runner)
+    needed_stages: list[str] = []
+    if check_wasm:
+        needed_stages.extend(("runtime", "recomp"))
+    if check_shaders:
+        needed_stages.append("shaders")
+
+    git_state = get_git_tree_state(repo_root, stages=needed_stages, git_runner=git_runner)
     if not git_state["git_available"]:
         return {
             "checked": False,
@@ -666,7 +981,7 @@ def check_repo_artifacts_staleness(
         }
 
     if check_wasm and wasm_path is not None:
-        wasm_stamp = _read_json_dict(wasm_stamp_path(wasm_path))
+        wasm_stamp, wasm_stamp_err = _read_stamp_json(wasm_stamp_path(wasm_path))
         stages["runtime"] = _evaluate_stage(
             stage="runtime",
             repo_root=repo_root,
@@ -675,6 +990,7 @@ def check_repo_artifacts_staleness(
             dirty_field="runtime_dirty_digest",
             current_tree=git_state["trees"]["runtime"],
             current_dirty=git_state["dirty_digests"]["runtime"],
+            stamp_error=wasm_stamp_err,
             git_runner=git_runner,
         )
         stages["recomp"] = _evaluate_stage(
@@ -685,6 +1001,7 @@ def check_repo_artifacts_staleness(
             dirty_field="recomp_dirty_digest",
             current_tree=git_state["trees"]["recomp"],
             current_dirty=git_state["dirty_digests"]["recomp"],
+            stamp_error=wasm_stamp_err,
             git_runner=git_runner,
         )
         if wasm_stamp is not None and isinstance(wasm_stamp.get("has_guest_modules"), bool):
@@ -693,12 +1010,7 @@ def check_repo_artifacts_staleness(
             stages["recomp"]["hasGuestModules"] = _detect_has_guest_modules(wasm_path.parent)
 
     if check_shaders and shader_pack_path is not None:
-        primary_stamp = shader_pack_stamp_path(shader_pack_path)
-        shader_stamp = _read_json_dict(primary_stamp)
-        if shader_stamp is None:
-            alt_stamp = shader_pack_path.with_suffix(SHADER_STAMP_SUFFIX)
-            if alt_stamp != primary_stamp:
-                shader_stamp = _read_json_dict(alt_stamp)
+        shader_stamp, shader_stamp_err = _read_shader_pack_stamp(shader_pack_path)
         stages["shaders"] = _evaluate_stage(
             stage="shaders",
             repo_root=repo_root,
@@ -707,11 +1019,17 @@ def check_repo_artifacts_staleness(
             dirty_field="shaders_dirty_digest",
             current_tree=git_state["trees"]["shaders"],
             current_dirty=git_state["dirty_digests"]["shaders"],
+            stamp_error=shader_stamp_err,
             git_runner=git_runner,
         )
         stages["shaders"]["packName"] = shader_pack_path.name
-        if shader_stamp is not None and isinstance(shader_stamp.get("manifest_used"), bool):
-            stages["shaders"]["manifestUsed"] = shader_stamp["manifest_used"]
+        if shader_stamp is not None:
+            if isinstance(shader_stamp.get("manifest_used"), bool):
+                stages["shaders"]["manifestUsed"] = shader_stamp["manifest_used"]
+            if isinstance(shader_stamp.get("delta_pack"), bool):
+                stages["shaders"]["deltaPack"] = shader_stamp["delta_pack"]
+            if isinstance(shader_stamp.get("merged"), bool):
+                stages["shaders"]["merged"] = shader_stamp["merged"]
 
     checked_any = any(bool(info["checked"]) for info in stages.values())
     stale_stages = [
@@ -807,6 +1125,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Record that pack-rdna2 was run with a dump manifest.json.",
     )
     p_shader.add_argument(
+        "--delta-pack",
+        action="store_true",
+        default=None,
+        help="Record that the pack was built via a delta allowlist (-FromReport / --only-hashes-file).",
+    )
+    p_shader.add_argument(
         "--emit-interstage",
         action="store_true",
         help="Also generate <pack>.interstage.json from <pack>.reflect.json when present.",
@@ -818,13 +1142,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_check.add_argument("--shader-pack", type=Path, default=None, help="Shader pack path to check.")
     p_check.add_argument("--json", action="store_true", help="Emit structured JSON report.")
 
-    p_check_shader = sub.add_parser(
-        "check-shader-pack",
-        help="Check an explicit shader pack's <pack>.stamp.json against HEAD:shaders.",
+    p_check_wasm = sub.add_parser(
+        "check-wasm-stamp",
+        help="Check <out-dir>/build-stamp.json against HEAD:runtime and HEAD:recomp.",
     )
-    p_check_shader.add_argument("--pack", type=Path, required=True, help="Path to the .wgsl.pack file.")
-    p_check_shader.add_argument("--repo", type=Path, default=DEFAULT_REPO_ROOT, help="Repository root.")
-    p_check_shader.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+    p_check_wasm.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Directory containing runtime.wasm and build-stamp.json (default: <repo>/web/dist).",
+    )
+    p_check_wasm.add_argument("--repo", type=Path, default=DEFAULT_REPO_ROOT, help="Repository root.")
+    p_check_wasm.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+
+    for shader_check_cmd in ("check-shader-stamp", "check-shader-pack"):
+        p_check_shader = sub.add_parser(
+            shader_check_cmd,
+            help="Check an explicit shader pack's <pack>.stamp.json against HEAD:shaders.",
+        )
+        p_check_shader.add_argument("--pack", type=Path, required=True, help="Path to the .wgsl.pack file.")
+        p_check_shader.add_argument("--repo", type=Path, default=DEFAULT_REPO_ROOT, help="Repository root.")
+        p_check_shader.add_argument("--json", action="store_true", help="Emit structured JSON report.")
 
     args = parser.parse_args(argv)
 
@@ -843,6 +1181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.pack,
             repo_root=args.repo,
             manifest_used=bool(args.manifest_used),
+            delta_pack=args.delta_pack,
         )
         print(f"[stamp] wrote {out.name}")
         if args.emit_interstage:
@@ -862,7 +1201,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("[stamp] all checked local artifacts are fresh")
         return 1 if report["hasStale"] else 0
 
-    if args.command == "check-shader-pack":
+    if args.command == "check-wasm-stamp":
+        out_dir = args.out_dir if args.out_dir is not None else (args.repo / "web" / "dist")
+        report = check_wasm_stamp_staleness(args.repo, out_dir)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        elif report["stale"]:
+            print(report["warning"] or "[stamp] Wasm build is stale", file=sys.stderr)
+        else:
+            print(f"[stamp] Wasm build in '{out_dir.name}' is {report['status']}")
+        return 1 if report["stale"] else 0
+
+    if args.command in ("check-shader-stamp", "check-shader-pack"):
         report = check_shader_pack_staleness(args.repo, args.pack)
         if args.json:
             print(json.dumps(report, indent=2))
