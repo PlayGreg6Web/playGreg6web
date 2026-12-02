@@ -2445,7 +2445,7 @@ void install_hooks() {
     os::win32::set_event_trace_caller(&boot_current_guest_caller);
     os::win32::set_wait_diag_hooks(&guest_symbol_text, &elapsed_ms);
     b.previous_fault_handler = set_fault_handler(&boot_fault_handler);
-    const bool filtered = observer_filters_lifted(b);
+    const bool filtered = observer_filters_lifted(b) && !g_stop_requested.load(std::memory_order_acquire);
     b.filtered_observer.store(filtered, std::memory_order_relaxed);
     b.lean_observer.store(filtered || observer_is_lean(b), std::memory_order_relaxed);
     if (filtered) {
@@ -4630,7 +4630,12 @@ bool request_exit(int32_t exit_code) {
     stop_boot();
 }
 
-void request_boot_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
+// A stop request is checked by the observer: drop the dispatch filter so the next lifted
+// dispatch reaches it instead of waiting for the filter's next tick.
+void request_boot_stop() {
+    g_stop_requested.store(true, std::memory_order_release);
+    set_dispatch_filter(nullptr);
+}
 
 void request_boot_stop_fault(const char* kind, const std::string& message) {
     {
@@ -4641,6 +4646,7 @@ void request_boot_stop_fault(const char* kind, const std::string& message) {
         }
     }
     g_stop_requested.store(true, std::memory_order_release);
+    set_dispatch_filter(nullptr);
 }
 
 bool late_guest_fault(const char* kind) {
