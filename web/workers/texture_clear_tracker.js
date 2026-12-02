@@ -18,6 +18,11 @@
 (function (root) {
   const ZERO_COPY_ROW_ALIGN = 256;
   const DEFAULT_ZERO_BUFFER_BYTES = 4 * 1024 * 1024;
+  const DEFAULT_MAX_TRACKED_TEXTURES = 16384;
+  const DEFAULT_MAX_PENDING_CLEARS = 4096;
+  const MAX_MIP_LEVEL_COUNT = 32;
+  const MAX_ARRAY_LAYERS = 16384;
+  const MAX_STATE_POOL_SIZE = 64;
 
   // WebGPU GPUTextureUsage flags matching runtime/abi/playgta6_abi.h & WebGPU spec.
   const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
@@ -64,6 +69,20 @@
     return '2d';
   }
 
+  function isCubeDimensionHint(dimension) {
+    return dimension === 'cube' || dimension === 'CUBE';
+  }
+
+  function normalizePositiveCap(value, fallback, name) {
+    if (value === undefined || value === null) {
+      return fallback;
+    }
+    if (!Number.isInteger(value) || value < 1) {
+      throw new RangeError(`${name} must be a positive integer, got ${value}`);
+    }
+    return value;
+  }
+
   /**
    * Per-texture deferred clear coverage model mirroring `runtime/gpu/native_exec/clear_model.h`.
    */
@@ -92,6 +111,8 @@
       this.blockBytes = 4;
       this.info = null;
       this._covered = new Uint32Array(1);
+      this._subresourceCount = 1;
+      this._remainingSubresources = 1;
       if (geometry && typeof geometry === 'object') {
         this.reset(geometry);
       }
@@ -101,22 +122,28 @@
       const g = geometry && typeof geometry === 'object' ? geometry : {};
       this.dimension = normalizeDimension(g.dimension);
       const is1D = this.dimension === '1d';
+      const defaultDepth = isCubeDimensionHint(g.dimension) ? 6 : 1;
+      const rawDepth = g.depthOrArrayLayers !== undefined ? Number(g.depthOrArrayLayers) : defaultDepth;
       this.width = Math.max(1, Math.floor(Number(g.width) || 1));
       this.height = is1D ? 1 : Math.max(1, Math.floor(Number(g.height) || 1));
       this.depthOrArrayLayers = is1D
         ? 1
-        : Math.max(1, Math.floor(Number(g.depthOrArrayLayers) || 1));
-      this.mipLevelCount = is1D ? 1 : Math.max(1, Math.floor(Number(g.mipLevelCount) || 1));
+        : Math.min(MAX_ARRAY_LAYERS, Math.max(1, Math.floor(rawDepth || defaultDepth)));
+      this.mipLevelCount = is1D
+        ? 1
+        : Math.min(MAX_MIP_LEVEL_COUNT, Math.max(1, Math.floor(Number(g.mipLevelCount) || 1)));
       this.blockW = Math.max(1, Math.floor(Number(g.blockW) || 1));
       this.blockH = Math.max(1, Math.floor(Number(g.blockH) || 1));
       this.blockBytes = Math.max(1, Math.floor(Number(g.blockBytes) || 4));
       this.info = g.info || null;
 
       const count = this.subresourceCount();
-      if (this._covered.length !== count) {
+      this._subresourceCount = count;
+      this._remainingSubresources = count;
+      if (this._covered.length < count) {
         this._covered = new Uint32Array(count);
       } else {
-        this._covered.fill(0);
+        this._covered.fill(0, 0, count);
       }
       return this;
     }
@@ -149,27 +176,14 @@
     }
 
     /**
-     * True while at least one subresource still requires zeroing.
+     * True while at least one subresource still requires zeroing (O(1), zero-alloc).
      */
     isPending() {
-      const cov = this._covered;
-      for (let i = 0; i < cov.length; i += 1) {
-        if (cov[i] < this._extentOf(i)) {
-          return true;
-        }
-      }
-      return false;
+      return this._remainingSubresources > 0;
     }
 
     pendingSubresources() {
-      const cov = this._covered;
-      let n = 0;
-      for (let i = 0; i < cov.length; i += 1) {
-        if (cov[i] < this._extentOf(i)) {
-          n += 1;
-        }
-      }
-      return n;
+      return this._remainingSubresources;
     }
 
     /**
@@ -195,9 +209,24 @@
      * @returns {boolean}
      */
     noteWrite(mip, ox, oy, oz, w, h, d, fullSubresourceOnly = false) {
-      if (mip >= this.mipLevelCount || mip < 0 || w <= 0 || h <= 0 || d <= 0) {
+      if (
+        !(mip >= 0 && mip < this.mipLevelCount) ||
+        (mip | 0) !== mip ||
+        !(w > 0 && h > 0 && d > 0)
+      ) {
         return true;
       }
+      if (
+        !Number.isFinite(ox) ||
+        !Number.isFinite(oy) ||
+        !Number.isFinite(oz) ||
+        ox < 0 ||
+        oy < 0 ||
+        oz < 0
+      ) {
+        return false;
+      }
+      const startZ = Math.floor(oz);
       const mw = this.mipWidth(mip);
       const mh = this.mipHeight(mip);
       const md = this.mipDepth(mip);
@@ -208,43 +237,52 @@
         if (cov >= md) {
           return true;
         }
-        const end = oz + d;
+        const end = startZ + d;
         const fullSlice = fullWidth && oy === 0 && h >= mh;
         if (fullSubresourceOnly) {
-          if (fullSlice && oz === 0 && end >= md) {
+          if (fullSlice && startZ === 0 && end >= md) {
             this._covered[mip] = md;
+            this._remainingSubresources -= 1;
             return true;
           }
           return false;
         }
-        if (fullSlice && oz <= cov) {
-          this._covered[mip] = Math.min(md, Math.max(cov, end));
+        if (fullSlice && startZ <= cov) {
+          const nextCov = Math.min(md, Math.max(cov, end));
+          this._covered[mip] = nextCov;
+          if (nextCov >= md) {
+            this._remainingSubresources -= 1;
+          }
           return true;
         }
         return end <= cov;
       }
 
       const layers = this.depthOrArrayLayers;
-      const last = Math.min(layers, oz + d);
+      const last = Math.min(layers, startZ + Math.ceil(d));
       if (fullSubresourceOnly) {
         const full2D = fullWidth && oy === 0 && h >= mh;
         if (!full2D) {
           // If every targeted layer is already completely covered, no flush needed.
-          for (let layer = oz; layer < last; layer += 1) {
+          for (let layer = startZ; layer < last; layer += 1) {
             if (this._covered[mip * layers + layer] < mh) {
               return false;
             }
           }
           return true;
         }
-        for (let layer = oz; layer < last; layer += 1) {
-          this._covered[mip * layers + layer] = mh;
+        for (let layer = startZ; layer < last; layer += 1) {
+          const idx = mip * layers + layer;
+          if (this._covered[idx] < mh) {
+            this._covered[idx] = mh;
+            this._remainingSubresources -= 1;
+          }
         }
         return true;
       }
 
       let ok = true;
-      for (let layer = oz; layer < last; layer += 1) {
+      for (let layer = startZ; layer < last; layer += 1) {
         const idx = mip * layers + layer;
         const cov = this._covered[idx];
         if (cov >= mh) {
@@ -252,12 +290,67 @@
         }
         const end = oy + h;
         if (fullWidth && oy <= cov) {
-          this._covered[idx] = Math.min(mh, Math.max(cov, end));
+          const nextCov = Math.min(mh, Math.max(cov, end));
+          this._covered[idx] = nextCov;
+          if (nextCov >= mh) {
+            this._remainingSubresources -= 1;
+          }
         } else if (end > cov) {
           ok = false;
         }
       }
       return ok;
+    }
+
+    _emitSlices(copies, mip, startRow, firstSlice, count, mw, rows, bpr, cap, maxRequiredBytes) {
+      if (rows <= 0 || count <= 0) {
+        return maxRequiredBytes;
+      }
+      const sliceBytes = rows * bpr;
+      if (sliceBytes <= cap) {
+        const per = Math.max(1, Math.min(count, Math.floor(cap / sliceBytes)));
+        for (let s = 0; s < count; s += per) {
+          const n = Math.min(per, count - s);
+          const copyBytes = sliceBytes * n;
+          copies.push({
+            mip,
+            y: startRow * this.blockH,
+            z: firstSlice + s,
+            width: mw,
+            height: rows * this.blockH,
+            depth: n,
+            bytesPerRow: bpr,
+            rowsPerImage: rows,
+            copyBytes,
+          });
+          if (copyBytes > maxRequiredBytes) {
+            maxRequiredBytes = copyBytes;
+          }
+        }
+        return maxRequiredBytes;
+      }
+      const perRows = Math.max(1, Math.floor(cap / bpr));
+      for (let s = 0; s < count; s += 1) {
+        for (let r = 0; r < rows; r += perRows) {
+          const n = Math.min(perRows, rows - r);
+          const copyBytes = n * bpr;
+          copies.push({
+            mip,
+            y: (startRow + r) * this.blockH,
+            z: firstSlice + s,
+            width: mw,
+            height: n * this.blockH,
+            depth: 1,
+            bytesPerRow: bpr,
+            rowsPerImage: n,
+            copyBytes,
+          });
+          if (copyBytes > maxRequiredBytes) {
+            maxRequiredBytes = copyBytes;
+          }
+        }
+      }
+      return maxRequiredBytes;
     }
 
     /**
@@ -273,56 +366,6 @@
       const copies = [];
       let maxRequiredBytes = 0;
       let widestRow = ZERO_COPY_ROW_ALIGN;
-
-      const emitSlices = (mip, startRow, firstSlice, count, mw, rows, bpr) => {
-        if (rows <= 0 || count <= 0) {
-          return;
-        }
-        const sliceBytes = rows * bpr;
-        if (sliceBytes <= cap) {
-          const per = Math.max(1, Math.min(count, Math.floor(cap / sliceBytes)));
-          for (let s = 0; s < count; s += per) {
-            const n = Math.min(per, count - s);
-            const copyBytes = sliceBytes * n;
-            copies.push({
-              mip,
-              y: startRow * this.blockH,
-              z: firstSlice + s,
-              width: mw,
-              height: rows * this.blockH,
-              depth: n,
-              bytesPerRow: bpr,
-              rowsPerImage: rows,
-              copyBytes,
-            });
-            if (copyBytes > maxRequiredBytes) {
-              maxRequiredBytes = copyBytes;
-            }
-          }
-          return;
-        }
-        const perRows = Math.max(1, Math.floor(cap / bpr));
-        for (let s = 0; s < count; s += 1) {
-          for (let r = 0; r < rows; r += perRows) {
-            const n = Math.min(perRows, rows - r);
-            const copyBytes = n * bpr;
-            copies.push({
-              mip,
-              y: (startRow + r) * this.blockH,
-              z: firstSlice + s,
-              width: mw,
-              height: n * this.blockH,
-              depth: 1,
-              bytesPerRow: bpr,
-              rowsPerImage: n,
-              copyBytes,
-            });
-            if (copyBytes > maxRequiredBytes) {
-              maxRequiredBytes = copyBytes;
-            }
-          }
-        }
-      };
 
       for (let m = 0; m < this.mipLevelCount; m += 1) {
         const mw = this.mipWidth(m);
@@ -366,7 +409,18 @@
               }
             }
           } else {
-            emitSlices(m, 0, start, md - start, mw, rowsFull, bpr);
+            maxRequiredBytes = this._emitSlices(
+              copies,
+              m,
+              0,
+              start,
+              md - start,
+              mw,
+              rowsFull,
+              bpr,
+              cap,
+              maxRequiredBytes
+            );
           }
           continue;
         }
@@ -404,7 +458,18 @@
                 }
               }
             } else {
-              emitSlices(m, 0, layer, run, mw, rowsFull, bpr);
+              maxRequiredBytes = this._emitSlices(
+                copies,
+                m,
+                0,
+                layer,
+                run,
+                mw,
+                rowsFull,
+                bpr,
+                cap,
+                maxRequiredBytes
+              );
             }
             layer += run;
             continue;
@@ -429,7 +494,18 @@
               }
             }
           } else {
-            emitSlices(m, startRow, layer, 1, mw, remainingRows, bpr);
+            maxRequiredBytes = this._emitSlices(
+              copies,
+              m,
+              startRow,
+              layer,
+              1,
+              mw,
+              remainingRows,
+              bpr,
+              cap,
+              maxRequiredBytes
+            );
           }
           layer += 1;
         }
@@ -462,10 +538,16 @@
     const dim = normalizeDimension(info.dimension);
     const is1D = dim === '1d';
     const is3D = dim === '3d';
+    const defaultDepth = isCubeDimensionHint(info.dimension) ? 6 : 1;
+    const rawDepth = info.depthOrArrayLayers !== undefined ? Number(info.depthOrArrayLayers) : defaultDepth;
     const width = Math.max(1, Math.floor(Number(info.width) || 1));
     const height = is1D ? 1 : Math.max(1, Math.floor(Number(info.height) || 1));
-    const depthOrLayers = is1D ? 1 : Math.max(1, Math.floor(Number(info.depthOrArrayLayers) || 1));
-    const mips = is1D ? 1 : Math.max(1, Math.floor(Number(info.mipLevelCount) || 1));
+    const depthOrLayers = is1D
+      ? 1
+      : Math.min(MAX_ARRAY_LAYERS, Math.max(1, Math.floor(rawDepth || defaultDepth)));
+    const mips = is1D
+      ? 1
+      : Math.min(MAX_MIP_LEVEL_COUNT, Math.max(1, Math.floor(Number(info.mipLevelCount) || 1)));
     const blockW = Math.max(1, Math.floor(Number(info.blockW) || 1));
     const blockH = Math.max(1, Math.floor(Number(info.blockH) || 1));
     const blockBytes = Math.max(1, Math.floor(Number(info.blockBytes) || 4));
@@ -487,13 +569,35 @@
       const opts = options && typeof options === 'object' ? options : {};
       this._skipCleanClears = opts.skipCleanClears !== false;
       this._fullSubresourceElisionOnly = opts.fullSubresourceElisionOnly === true;
+      const rawMaxTracked =
+        opts.maxTrackedTextures !== undefined ? opts.maxTrackedTextures : opts.maxEntries;
+      this._maxTrackedTextures = normalizePositiveCap(
+        rawMaxTracked,
+        DEFAULT_MAX_TRACKED_TEXTURES,
+        'maxTrackedTextures'
+      );
+      this._maxPendingClears = normalizePositiveCap(
+        opts.maxPendingClears,
+        DEFAULT_MAX_PENDING_CLEARS,
+        'maxPendingClears'
+      );
+      if (
+        opts.onEvictPendingClear !== undefined &&
+        opts.onEvictPendingClear !== null &&
+        typeof opts.onEvictPendingClear !== 'function'
+      ) {
+        throw new TypeError('onEvictPendingClear must be a function or null');
+      }
+      this._onEvictPendingClear = opts.onEvictPendingClear || null;
 
       // textureId -> { usage, gpuWritable, dirtyBy }
       this._states = new Map();
       // textureId -> PendingTextureClear
       this._pendingClears = new Map();
+      // Bounded recycle pool for small state records to eliminate churn on delete+create cycles.
+      this._statePool = [];
 
-      // Counters matching #2530 telemetry.
+      // Counters matching #2530 telemetry + bounded-cache/device-lost hardening.
       this._clearSkippedClean = 0;
       this._clearBytesSkipped = 0;
       this._clearsElidedByWrite = 0;
@@ -502,11 +606,106 @@
       this._dirtyWriteClears = 0;
       this._dirtyCopyClears = 0;
       this._gpuWritableClears = 0;
+      this._trackedEvictions = 0;
+      this._pendingClearEvictions = 0;
+      this._deviceLostResets = 0;
       this._destroyed = false;
+    }
+
+    _acquireState(usage, gpuWritable, dirtyBy) {
+      if (this._statePool.length > 0) {
+        const recycled = this._statePool.pop();
+        recycled.usage = usage;
+        recycled.gpuWritable = gpuWritable;
+        recycled.dirtyBy = dirtyBy;
+        return recycled;
+      }
+      return { usage, gpuWritable, dirtyBy };
+    }
+
+    _releaseState(state) {
+      if (state && this._statePool.length < MAX_STATE_POOL_SIZE) {
+        state.usage = 0;
+        state.gpuWritable = false;
+        state.dirtyBy = DIRTY_BY.NONE;
+        this._statePool.push(state);
+      }
+    }
+
+    _evictOldestTrackedState() {
+      if (this._states.size < this._maxTrackedTextures) {
+        return;
+      }
+      let victimKey;
+      let foundNonPending = false;
+      let firstKey;
+      let hasFirst = false;
+      for (const key of this._states.keys()) {
+        if (!hasFirst) {
+          firstKey = key;
+          hasFirst = true;
+        }
+        if (this._pendingClears.size === 0 || !this._pendingClears.has(key)) {
+          victimKey = key;
+          foundNonPending = true;
+          break;
+        }
+      }
+      if (!hasFirst) {
+        return;
+      }
+      const keyToDelete = foundNonPending ? victimKey : firstKey;
+      const oldState = this._states.get(keyToDelete);
+      this._states.delete(keyToDelete);
+      this._releaseState(oldState);
+      this._trackedEvictions += 1;
+    }
+
+    _evictOldestPendingClear() {
+      if (this._pendingClears.size < this._maxPendingClears) {
+        return;
+      }
+      const iter = this._pendingClears.entries().next();
+      if (iter.done) {
+        return;
+      }
+      const oldestId = iter.value[0];
+      const oldestPending = iter.value[1];
+      this._pendingClears.delete(oldestId);
+      const state = this._states.get(oldestId);
+      if (state !== undefined) {
+        state.dirtyBy |= DIRTY_BY.CPU_WRITE;
+      }
+      this._pendingClearEvictions += 1;
+      if (this._onEvictPendingClear) {
+        try {
+          this._onEvictPendingClear(oldestId, oldestPending);
+        } catch (_) {
+          // Callback errors must never disrupt bounded eviction.
+        }
+      }
+      oldestPending.info = null;
+    }
+
+    _clearMaps() {
+      for (const pending of this._pendingClears.values()) {
+        pending.info = null;
+      }
+      this._pendingClears.clear();
+      this._states.clear();
+      this._statePool.length = 0;
     }
 
     get skipCleanClears() {
       return this._skipCleanClears;
+    }
+
+    get maxTrackedTextures() {
+      return this._maxTrackedTextures;
+    }
+
+    get maxPendingClears() {
+      return this._maxPendingClears;
     }
 
     get pendingCount() {
@@ -547,18 +746,22 @@
       }
       const usage = meta && typeof meta.usage === 'number' ? meta.usage : 0;
       const gpuWritable = isGpuWritableUsage(usage);
-      this._pendingClears.delete(textureId);
+      const stalePending = this._pendingClears.get(textureId);
+      if (stalePending !== undefined) {
+        stalePending.info = null;
+        this._pendingClears.delete(textureId);
+      }
       const existing = this._states.get(textureId);
       if (existing !== undefined) {
         existing.usage = usage;
         existing.gpuWritable = gpuWritable;
         existing.dirtyBy = gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE;
       } else {
-        this._states.set(textureId, {
-          usage,
-          gpuWritable,
-          dirtyBy: gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE,
-        });
+        this._evictOldestTrackedState();
+        this._states.set(
+          textureId,
+          this._acquireState(usage, gpuWritable, gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE)
+        );
       }
     }
 
@@ -568,8 +771,25 @@
      * @param {number} textureId
      */
     deleteTexture(textureId) {
-      this._states.delete(textureId);
-      this._pendingClears.delete(textureId);
+      const oldState = this._states.get(textureId);
+      if (oldState !== undefined) {
+        this._states.delete(textureId);
+        this._releaseState(oldState);
+      }
+      const pending = this._pendingClears.get(textureId);
+      if (pending !== undefined) {
+        pending.info = null;
+        this._pendingClears.delete(textureId);
+      }
+    }
+
+    /**
+     * Alias for `deleteTexture(textureId)` for symmetry with resource lifecycle hooks.
+     *
+     * @param {number} textureId
+     */
+    destroyTexture(textureId) {
+      this.deleteTexture(textureId);
     }
 
     /**
@@ -586,11 +806,8 @@
       if (state !== undefined) {
         state.dirtyBy |= reasonBit;
       } else {
-        this._states.set(textureId, {
-          usage: 0,
-          gpuWritable: false,
-          dirtyBy: reasonBit,
-        });
+        this._evictOldestTrackedState();
+        this._states.set(textureId, this._acquireState(0, false, reasonBit));
       }
     }
 
@@ -647,6 +864,9 @@
      * @returns {{ skipped: boolean, bytesSkipped: number, reason: string }}
      */
     evaluateClear(textureId, info) {
+      if (this._destroyed) {
+        return { skipped: false, bytesSkipped: 0, reason: 'destroyed' };
+      }
       const usage = info && typeof info.usage === 'number' ? info.usage : 0;
       const gpuWritable = isGpuWritableUsage(usage);
       const state = this._states.get(textureId);
@@ -686,11 +906,11 @@
         state.gpuWritable = gpuWritable;
         state.dirtyBy = gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE;
       } else {
-        this._states.set(textureId, {
-          usage,
-          gpuWritable,
-          dirtyBy: gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE,
-        });
+        this._evictOldestTrackedState();
+        this._states.set(
+          textureId,
+          this._acquireState(usage, gpuWritable, gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE)
+        );
       }
       return { skipped: false, bytesSkipped: 0, reason };
     }
@@ -703,6 +923,15 @@
      * @returns {{ skipped: boolean, scheduled: boolean, pending: PendingTextureClear | null, bytesSkipped: number, reason: string }}
      */
     scheduleClear(textureId, geometry) {
+      if (this._destroyed) {
+        return {
+          skipped: false,
+          scheduled: false,
+          pending: null,
+          bytesSkipped: 0,
+          reason: 'destroyed',
+        };
+      }
       const evalRes = this.evaluateClear(textureId, geometry);
       if (evalRes.skipped) {
         return {
@@ -717,6 +946,7 @@
       if (pending !== undefined) {
         pending.reset(geometry);
       } else {
+        this._evictOldestPendingClear();
         pending = new PendingTextureClear(geometry);
         this._pendingClears.set(textureId, pending);
       }
@@ -775,6 +1005,7 @@
         return WRITE_CLEAR_ACTION.NEEDS_FLUSH;
       }
       if (!pending.isPending()) {
+        pending.info = null;
         this._pendingClears.delete(textureId);
         this._clearsElidedByWrite += 1;
         return WRITE_CLEAR_ACTION.ELIDED_ALL;
@@ -877,7 +1108,9 @@
       return {
         skipCleanClears: this._skipCleanClears,
         trackedTextures: this._states.size,
+        maxTrackedTextures: this._maxTrackedTextures,
         pendingClears: this._pendingClears.size,
+        maxPendingClears: this._maxPendingClears,
         clearSkippedClean: this._clearSkippedClean,
         clearBytesSkipped: this._clearBytesSkipped,
         clearsElidedByWrite: this._clearsElidedByWrite,
@@ -886,12 +1119,14 @@
         dirtyWriteClears: this._dirtyWriteClears,
         dirtyCopyClears: this._dirtyCopyClears,
         gpuWritableClears: this._gpuWritableClears,
+        trackedEvictions: this._trackedEvictions,
+        pendingClearEvictions: this._pendingClearEvictions,
+        deviceLostResets: this._deviceLostResets,
       };
     }
 
     reset(options = null) {
-      this._states.clear();
-      this._pendingClears.clear();
+      this._clearMaps();
       if (options && typeof options === 'object' && options.resetCounters === true) {
         this._clearSkippedClean = 0;
         this._clearBytesSkipped = 0;
@@ -901,7 +1136,43 @@
         this._dirtyWriteClears = 0;
         this._dirtyCopyClears = 0;
         this._gpuWritableClears = 0;
+        this._trackedEvictions = 0;
+        this._pendingClearEvictions = 0;
+        this._deviceLostResets = 0;
       }
+    }
+
+    /**
+     * Full reset of tracked texture states and deferred pending clears.
+     *
+     * @param {{ resetCounters?: boolean } | null} [options]
+     */
+    clear(options = null) {
+      this.reset(options);
+    }
+
+    /**
+     * Handle WebGPU `device.lost` recovery by discarding all pre-loss texture states
+     * and deferred pending clears (breaking strong `GPUTexture` references) while
+     * keeping the tracker alive for the replacement device.
+     *
+     * @param {{ resetCounters?: boolean } | null} [options]
+     */
+    onDeviceLost(options = null) {
+      this._clearMaps();
+      if (options && typeof options === 'object' && options.resetCounters === true) {
+        this._clearSkippedClean = 0;
+        this._clearBytesSkipped = 0;
+        this._clearsElidedByWrite = 0;
+        this._clearsScheduled = 0;
+        this._clearsFlushed = 0;
+        this._dirtyWriteClears = 0;
+        this._dirtyCopyClears = 0;
+        this._gpuWritableClears = 0;
+        this._trackedEvictions = 0;
+        this._pendingClearEvictions = 0;
+      }
+      this._deviceLostResets += 1;
     }
 
     destroy() {
@@ -909,8 +1180,7 @@
         return;
       }
       this._destroyed = true;
-      this._states.clear();
-      this._pendingClears.clear();
+      this._clearMaps();
     }
   }
 
@@ -1006,6 +1276,8 @@
   const exportedApi = Object.freeze({
     ZERO_COPY_ROW_ALIGN,
     DEFAULT_ZERO_BUFFER_BYTES,
+    DEFAULT_MAX_TRACKED_TEXTURES,
+    DEFAULT_MAX_PENDING_CLEARS,
     TEXTURE_USAGE_RENDER_ATTACHMENT,
     TEXTURE_USAGE_STORAGE_BINDING,
     DIRTY_BY,

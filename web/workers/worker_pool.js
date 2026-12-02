@@ -1,11 +1,15 @@
+'use strict';
+
 // Bounded Web Worker pool and offscreen task dispatcher.
 //
 // Intended for background decompression and shader pre-parsing: jobs carry
 // transferable ArrayBuffers, can be prioritised, timed out and cancelled, and a
 // crashing worker script is contained by replacement, retry and a circuit breaker.
 //
-// Pure ES module, no top-level side effects. Works on the main thread and inside
-// a worker, and under Node with an injected worker factory (see tests/test_worker_pool.mjs).
+// Zero external dependencies; UMD export for classic Web Workers
+// (importScripts + globalThis.PlayGta6WorkerPool), Node.js CommonJS (module.exports),
+// and Node.js ESM named imports. Works on the main thread, inside a worker, and under
+// Node 20/24 with an injected worker factory (see tests/test_worker_pool.mjs).
 //
 // ---------------------------------------------------------------------------
 // Message protocol (structured-clone friendly plain objects)
@@ -33,8 +37,9 @@
 //   worker crash.
 // ---------------------------------------------------------------------------
 
+(function (root) {
 /** Job priorities. Higher numeric value runs first; FIFO within equal priority. */
-export const PRIORITY = Object.freeze({ HIGH: 10, NORMAL: 0, LOW: -10 });
+const PRIORITY = Object.freeze({ HIGH: 10, NORMAL: 0, LOW: -10 });
 
 const PRIORITY_NAMES = Object.freeze({
   high: PRIORITY.HIGH,
@@ -42,22 +47,24 @@ const PRIORITY_NAMES = Object.freeze({
   low: PRIORITY.LOW,
 });
 
-export const DEFAULT_CANCEL_GRACE_MS = 1000;
-export const DEFAULT_BREAKER_MAX_CRASHES = 5;
-export const DEFAULT_BREAKER_WINDOW_MS = 10000;
-export const DEFAULT_MAX_RESPAWNS_PER_SLOT = 16;
-export const DEFAULT_RESPAWN_BACKOFF_BASE_MS = 0;
-export const DEFAULT_RESPAWN_BACKOFF_MAX_MS = 5000;
-export const DEFAULT_MAX_BOOT_RETRIES = 3;
-export const DEFAULT_BOOT_RETRY_BASE_DELAY_MS = 50;
-export const DEFAULT_BOOT_RETRY_MAX_DELAY_MS = 500;
-export const DEFAULT_WATCHDOG_INTERVAL_MS = 0;
-export const DEFAULT_STALL_TIMEOUT_MS = 5000;
+const DEFAULT_CANCEL_GRACE_MS = 1000;
+const DEFAULT_BREAKER_MAX_CRASHES = 5;
+const DEFAULT_BREAKER_WINDOW_MS = 10000;
+const DEFAULT_MAX_RESPAWNS_PER_SLOT = 16;
+const DEFAULT_RESPAWN_BACKOFF_BASE_MS = 0;
+const DEFAULT_RESPAWN_BACKOFF_MAX_MS = 5000;
+const DEFAULT_MAX_BOOT_RETRIES = 3;
+const DEFAULT_BOOT_RETRY_BASE_DELAY_MS = 50;
+const DEFAULT_BOOT_RETRY_MAX_DELAY_MS = 500;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 0;
+const DEFAULT_STALL_TIMEOUT_MS = 5000;
+const DEFAULT_MAX_QUEUE = 4096;
+const DEFAULT_MAX_BLOCKED = 4096;
 
-const EMPTY_TRANSFER = [];
+const EMPTY_TRANSFER = Object.freeze([]);
 
 /** Base class for all errors raised by the pool itself. */
-export class WorkerPoolError extends Error {
+class WorkerPoolError extends Error {
   constructor(message, code, options) {
     super(message, options);
     this.name = 'WorkerPoolError';
@@ -66,7 +73,7 @@ export class WorkerPoolError extends Error {
 }
 
 /** The pool was terminated (or is terminating) and cannot accept or finish the job. */
-export class PoolTerminatedError extends WorkerPoolError {
+class PoolTerminatedError extends WorkerPoolError {
   constructor(message = 'Worker pool terminated') {
     super(message, 'POOL_TERMINATED');
     this.name = 'PoolTerminatedError';
@@ -74,7 +81,7 @@ export class PoolTerminatedError extends WorkerPoolError {
 }
 
 /** The bounded queue is full and the overflow policy is `'reject'`. */
-export class QueueFullError extends WorkerPoolError {
+class QueueFullError extends WorkerPoolError {
   constructor(limit) {
     super(`Worker pool queue is full (limit ${limit})`, 'QUEUE_FULL');
     this.name = 'QueueFullError';
@@ -83,7 +90,7 @@ export class QueueFullError extends WorkerPoolError {
 }
 
 /** The job was cancelled through its AbortSignal. Named `AbortError` like DOM aborts. */
-export class JobAbortedError extends WorkerPoolError {
+class JobAbortedError extends WorkerPoolError {
   constructor(reason) {
     super('Worker job aborted', 'ABORTED', { cause: reason });
     this.name = 'AbortError';
@@ -92,7 +99,7 @@ export class JobAbortedError extends WorkerPoolError {
 }
 
 /** The job exceeded its per-job timeout. */
-export class JobTimeoutError extends WorkerPoolError {
+class JobTimeoutError extends WorkerPoolError {
   constructor(timeoutMs) {
     super(`Worker job timed out after ${timeoutMs} ms`, 'TASK_TIMEOUT');
     this.name = 'JobTimeoutError';
@@ -101,7 +108,7 @@ export class JobTimeoutError extends WorkerPoolError {
 }
 
 /** The worker running the job crashed (error, messageerror, exit or spawn failure). */
-export class WorkerCrashError extends WorkerPoolError {
+class WorkerCrashError extends WorkerPoolError {
   constructor(reason, cause) {
     super(`Worker crashed: ${reason}`, 'WORKER_CRASH', cause === undefined ? undefined : { cause });
     this.name = 'WorkerCrashError';
@@ -110,7 +117,7 @@ export class WorkerCrashError extends WorkerPoolError {
 }
 
 /** A worker failed to respond to health watchdog heartbeats or report progress within the stall timeout. */
-export class WorkerStallError extends WorkerPoolError {
+class WorkerStallError extends WorkerPoolError {
   constructor(stallTimeoutMs, slotIndex, missedPings = 1) {
     const slotLabel = Number.isInteger(slotIndex) ? `slot ${slotIndex}` : 'worker';
     super(
@@ -125,7 +132,7 @@ export class WorkerStallError extends WorkerPoolError {
 }
 
 /** Too many crashes within the breaker window; the pool refuses further work. */
-export class CircuitOpenError extends WorkerPoolError {
+class CircuitOpenError extends WorkerPoolError {
   constructor(crashes, windowMs, cause) {
     super(
       `Worker pool circuit open: ${crashes} worker crashes within ${windowMs} ms`,
@@ -153,7 +160,7 @@ const STANDARD_ERRORS = {
  * @param {unknown} err
  * @returns {{ name: string, message: string, stack?: string, code?: string|number }}
  */
-export function serializeError(err) {
+function serializeError(err) {
   if (err !== null && typeof err === 'object') {
     const out = {
       name: typeof err.name === 'string' ? err.name : 'Error',
@@ -172,7 +179,7 @@ export function serializeError(err) {
  * @param {{ name?: string, message?: string, stack?: string, code?: string|number }} data
  * @returns {Error}
  */
-export function deserializeError(data) {
+function deserializeError(data) {
   const src = data !== null && typeof data === 'object' ? data : { message: String(data) };
   const name = typeof src.name === 'string' ? src.name : 'Error';
   const Ctor = Object.prototype.hasOwnProperty.call(STANDARD_ERRORS, name)
@@ -192,7 +199,7 @@ export function deserializeError(data) {
  * @param {{ hardwareConcurrency?: number, reserve?: number, min?: number, max?: number }} [opts]
  * @returns {number}
  */
-export function defaultPoolSize(opts = {}) {
+function defaultPoolSize(opts = {}) {
   const { reserve = 2, min = 1, max = 8 } = opts;
   let hc = opts.hardwareConcurrency;
   if (hc === undefined) {
@@ -303,7 +310,7 @@ function isTransientBootError(err, rawEvent) {
 /**
  * Bounded pool of dedicated workers speaking the protocol above.
  */
-export class WorkerPool {
+class WorkerPool {
   /**
    * @param {object} options
    * @param {() => object} [options.workerFactory] Returns a Worker-like object.
@@ -313,7 +320,8 @@ export class WorkerPool {
    * @param {number} [options.minWorkers=0] Idle shrink never goes below this.
    * @param {number} [options.minWarmWorkers=0] Warm idle worker reserve floor (clamped to `[0, maxWorkers]`); idle trimming never evicts below this.
    * @param {number} [options.idleTimeoutMs=0] Terminate surplus idle workers after this long (0 = never).
-   * @param {number} [options.maxQueue=Infinity] Maximum queued (not yet running) jobs.
+   * @param {number} [options.maxQueue=4096] Maximum queued (not yet running) jobs (or `Infinity`).
+   * @param {number} [options.maxBlocked=4096] Maximum backpressure-waiting jobs when `overflow='wait'` (or `Infinity`).
    * @param {'reject'|'wait'} [options.overflow='reject'] Policy when the queue is full.
    * @param {number} [options.cancelGraceMs=1000] Grace before a cancelled running job's worker is terminated.
    * @param {number} [options.retries=0] Retries per job after a worker crash (never after a job error).
@@ -347,7 +355,8 @@ export class WorkerPool {
       minWorkers = 0,
       minWarmWorkers = 0,
       idleTimeoutMs = 0,
-      maxQueue = Infinity,
+      maxQueue = DEFAULT_MAX_QUEUE,
+      maxBlocked = DEFAULT_MAX_BLOCKED,
       overflow = 'reject',
       cancelGraceMs = DEFAULT_CANCEL_GRACE_MS,
       retries = 0,
@@ -393,7 +402,12 @@ export class WorkerPool {
     if (overflow !== 'reject' && overflow !== 'wait') {
       throw new RangeError(`overflow must be 'reject' or 'wait', got ${overflow}`);
     }
-    if (!(maxQueue >= 0)) throw new RangeError(`maxQueue must be >= 0, got ${maxQueue}`);
+    if (maxQueue !== Infinity && (!Number.isInteger(maxQueue) || maxQueue < 0)) {
+      throw new RangeError(`maxQueue must be a non-negative integer or Infinity, got ${maxQueue}`);
+    }
+    if (maxBlocked !== Infinity && (!Number.isInteger(maxBlocked) || maxBlocked < 0)) {
+      throw new RangeError(`maxBlocked must be a non-negative integer or Infinity, got ${maxBlocked}`);
+    }
     if (!Number.isInteger(retries) || retries < 0) {
       throw new RangeError(`retries must be a non-negative integer, got ${retries}`);
     }
@@ -509,6 +523,7 @@ export class WorkerPool {
     this._minWarmWorkers = clampedMinWarmWorkers;
     this._idleTimeoutMs = idleTimeoutMs;
     this._maxQueue = maxQueue;
+    this._maxBlocked = maxBlocked;
     this._overflow = overflow;
     this._cancelGraceMs = cancelGraceMs;
     this._retries = retries;
@@ -568,6 +583,7 @@ export class WorkerPool {
     this._lastSpawnDeferredByBootRetry = false;
     this._queue = [];
     this._blocked = [];
+    this._blockedHead = 0;
     this._running = 0;
     this._nextId = 1;
     this._nextSeq = 1;
@@ -666,7 +682,7 @@ export class WorkerPool {
         seq: this._nextSeq++,
         type,
         payload,
-        transfer: Array.isArray(opts.transfer) ? opts.transfer : [],
+        transfer: Array.isArray(opts.transfer) && opts.transfer.length > 0 ? opts.transfer : EMPTY_TRANSFER,
         priority,
         timeoutMs,
         onProgress: typeof opts.onProgress === 'function' ? opts.onProgress : null,
@@ -698,7 +714,27 @@ export class WorkerPool {
           this._counters.rejected++;
           this._detach(job);
           job.settled = true;
+          job.state = 'done';
+          job.payload = null;
+          job.transfer = EMPTY_TRANSFER;
+          job.onProgress = null;
+          job.slot = null;
+          job.resolve = null;
+          job.reject = null;
           reject(new QueueFullError(this._maxQueue));
+        } else if (this._blockedCount() >= this._maxBlocked) {
+          this._removeFromQueue(job);
+          this._counters.rejected++;
+          this._detach(job);
+          job.settled = true;
+          job.state = 'done';
+          job.payload = null;
+          job.transfer = EMPTY_TRANSFER;
+          job.onProgress = null;
+          job.slot = null;
+          job.resolve = null;
+          job.reject = null;
+          reject(new QueueFullError(this._maxBlocked));
         } else {
           this._removeFromQueue(job);
           job.state = 'blocked';
@@ -861,7 +897,7 @@ export class WorkerPool {
     const workers = this._slots.size;
     const idleWorkers = workers - busy;
     const queued = this._queuedCount();
-    const blocked = this._blocked.length;
+    const blocked = this._blockedCount();
     const queuedTasks = queued + blocked;
     const avgRunMs = this._runCount ? this._runTotal / this._runCount : 0;
     return {
@@ -967,7 +1003,7 @@ export class WorkerPool {
       activeTimers,
       workers: slots.length,
       maxWorkers: this._maxWorkers,
-      queuedTasks: this._queuedCount() + this._blocked.length,
+      queuedTasks: this._queuedCount() + this._blockedCount(),
       running: this._running,
       slots,
       timestampMs: now,
@@ -980,15 +1016,50 @@ export class WorkerPool {
     return this._queue.length;
   }
 
+  _blockedCount() {
+    return this._blocked.length - this._blockedHead;
+  }
+
+  _removeFromBlocked(job) {
+    const idx = this._blocked.indexOf(job, this._blockedHead);
+    if (idx < 0) return false;
+    if (idx === this._blockedHead) {
+      this._blocked[this._blockedHead] = undefined;
+      this._blockedHead++;
+      if (this._blockedHead >= this._blocked.length) {
+        this._blocked.length = 0;
+        this._blockedHead = 0;
+      } else if (this._blockedHead >= 64 && this._blockedHead * 2 >= this._blocked.length) {
+        this._blocked = this._blocked.slice(this._blockedHead);
+        this._blockedHead = 0;
+      }
+    } else {
+      this._blocked.splice(idx, 1);
+    }
+    return true;
+  }
+
+  _drainBlocked() {
+    if (this._blockedHead >= this._blocked.length) {
+      this._blocked.length = 0;
+      this._blockedHead = 0;
+      return [];
+    }
+    const out = this._blockedHead === 0 ? this._blocked : this._blocked.slice(this._blockedHead);
+    this._blocked = [];
+    this._blockedHead = 0;
+    return out;
+  }
+
   _recordPeakQueueDepth() {
-    const depth = this._queuedCount() + this._blocked.length;
+    const depth = this._queuedCount() + this._blockedCount();
     if (depth > this._counters.peakQueueDepth) {
       this._counters.peakQueueDepth = depth;
     }
   }
 
   _isIdle() {
-    return this._queuedCount() === 0 && this._blocked.length === 0 && this._running === 0;
+    return this._queuedCount() === 0 && this._blockedCount() === 0 && this._running === 0;
   }
 
   _enqueue(job) {
@@ -1101,7 +1172,7 @@ export class WorkerPool {
    * @param {*} value
    */
   _settle(job, kind, value) {
-    if (job.settled) return;
+    if (!job || job.settled) return;
     job.settled = true;
     this._detach(job);
     const wasRunning = job.state === 'running';
@@ -1111,11 +1182,19 @@ export class WorkerPool {
       this._runCount++;
     }
     job.state = 'done';
+    const resolve = job.resolve;
+    const reject = job.reject;
+    job.payload = null;
+    job.transfer = EMPTY_TRANSFER;
+    job.onProgress = null;
+    job.slot = null;
+    job.resolve = null;
+    job.reject = null;
     if (kind === 'ok') this._counters.completed++;
     else if (kind === 'cancel') this._counters.cancelled++;
     else this._counters.failed++;
-    if (kind === 'ok') job.resolve(value);
-    else job.reject(value);
+    if (kind === 'ok') resolve(value);
+    else reject(value);
   }
 
   _onAbort(job) {
@@ -1125,10 +1204,7 @@ export class WorkerPool {
       this._cancelRunning(job, error, 'cancel');
     } else {
       if (job.state === 'queued') this._removeFromQueue(job);
-      else if (job.state === 'blocked') {
-        const idx = this._blocked.indexOf(job);
-        if (idx >= 0) this._blocked.splice(idx, 1);
-      }
+      else if (job.state === 'blocked') this._removeFromBlocked(job);
       this._settle(job, 'cancel', error);
     }
     this._pump();
@@ -1150,6 +1226,7 @@ export class WorkerPool {
   _cancelRunning(job, error, kind) {
     const slot = job.slot;
     this._settle(job, kind, error);
+    if (!slot || slot.dead) return;
     slot.job = null;
     slot.state = 'cancelling';
     slot.cancelId = job.id;
@@ -1205,7 +1282,10 @@ export class WorkerPool {
     slot.worker = null;
     if (worker) {
       try {
-        worker.terminate();
+        const termResult = worker.terminate();
+        if (termResult && typeof termResult.catch === 'function') {
+          termResult.catch(() => {});
+        }
       } catch (_) {
         // Already gone.
       }
@@ -1323,6 +1403,10 @@ export class WorkerPool {
       }
     }
 
+    if (this._closed && !(this._terminateState && this._terminateState.graceful)) {
+      return;
+    }
+
     this._slotNeedsRespawn[slotIndex] = true;
     this._destroySlot(slot);
 
@@ -1422,7 +1506,7 @@ export class WorkerPool {
       }
       const warmTarget = this._slotBootRetryForWarm[index];
       this._slotBootRetryForWarm[index] = false;
-      if (this._queuedCount() > 0 || this._blocked.length > 0) {
+      if (this._queuedCount() > 0 || this._blockedCount() > 0) {
         this._pump();
       } else if (warmTarget && !this._closed && this._slots.size < this._maxWorkers) {
         const slot = this._spawn({ preferredIndex: index, forWarm: true });
@@ -1689,6 +1773,7 @@ export class WorkerPool {
   _pump() {
     for (;;) {
       if (this._circuitOpen) return;
+      if (this._closed && !(this._terminateState && this._terminateState.graceful)) return;
       this._admitBlocked();
       if (this._queuedCount() === 0) return;
       let slot = this._idleSlot();
@@ -1703,32 +1788,44 @@ export class WorkerPool {
               `Worker respawn limit exceeded (${this._maxRespawnsPerSlot} per slot)`,
               this._lastCrash || undefined
             );
-            const pending = [...this._drainQueued(), ...this._blocked];
-            this._blocked = [];
+            const pending = [...this._drainQueued(), ...this._drainBlocked()];
             for (const job of pending) this._settle(job, 'fail', err);
           }
           return;
         }
         slot = this._spawn();
         if (!slot) {
-          if (this._circuitOpen) return;
+          if (this._circuitOpen || (this._closed && !(this._terminateState && this._terminateState.graceful))) {
+            return;
+          }
           if (this._lastSpawnDeferredByBootRetry) return;
           // Spawn failed but the breaker is still closed: fail one job rather than spin.
-          this._settle(this._nextQueued(), 'fail', this._lastCrash);
+          const nextJob = this._nextQueued();
+          if (nextJob) this._settle(nextJob, 'fail', this._lastCrash);
           this._checkBreaker();
           continue;
         }
       }
       const job = this._nextQueued();
+      if (!job) return;
       this._dispatch(slot, job);
     }
   }
 
   _admitBlocked() {
-    while (this._blocked.length > 0 && this._queuedCount() < this._maxQueue) {
-      const job = this._blocked.shift();
+    while (this._blockedHead < this._blocked.length && this._queuedCount() < this._maxQueue) {
+      const job = this._blocked[this._blockedHead];
+      this._blocked[this._blockedHead] = undefined;
+      this._blockedHead++;
       job.state = 'queued';
       this._enqueue(job);
+    }
+    if (this._blockedHead >= this._blocked.length) {
+      this._blocked.length = 0;
+      this._blockedHead = 0;
+    } else if (this._blockedHead >= 64 && this._blockedHead * 2 >= this._blocked.length) {
+      this._blocked = this._blocked.slice(this._blockedHead);
+      this._blockedHead = 0;
     }
   }
 
@@ -1758,7 +1855,7 @@ export class WorkerPool {
       slot.state = 'idle';
       slot.lastIdleSeq = ++this._idleSeq;
       this._settle(job, 'fail', err);
-      if (this._queuedCount() === 0 && this._blocked.length === 0) {
+      if (this._queuedCount() === 0 && this._blockedCount() === 0) {
         this._armIdle(slot);
       }
       this._checkIdle();
@@ -1766,6 +1863,9 @@ export class WorkerPool {
   }
 
   _armIdle(slot) {
+    if (this._closed && !(this._terminateState && this._terminateState.graceful)) {
+      return;
+    }
     if (
       this._idleTimeoutMs > 0 &&
       slot.idleTimer === null &&
@@ -1938,6 +2038,10 @@ export class WorkerPool {
       this._slotBootRetries[slotIndex] = 0;
     }
 
+    if (this._closed && !(this._terminateState && this._terminateState.graceful)) {
+      return;
+    }
+
     this._slotNeedsRespawn[slotIndex] = true;
     this._destroySlot(slot);
     this._recordCrash(error);
@@ -1982,6 +2086,9 @@ export class WorkerPool {
         // Callback errors must never disrupt pool recovery.
       }
     }
+    if (this._closed && !(this._terminateState && this._terminateState.graceful)) {
+      return;
+    }
     this._pump();
     this._recordPeakQueueDepth();
     this._ensureMinWorkers();
@@ -1995,8 +2102,7 @@ export class WorkerPool {
       this._counters.circuitBreakerTrips++;
       this._clearAllBackoffTimers();
       this._clearAllBootRetryTimers(true);
-      const pending = [...this._drainQueued(), ...this._blocked];
-      this._blocked = [];
+      const pending = [...this._drainQueued(), ...this._drainBlocked()];
       for (const job of pending) this._settle(job, 'fail', this._circuitError());
     }
   }
@@ -2023,11 +2129,13 @@ export class WorkerPool {
 
   _finishImmediate() {
     const st = this._terminateState;
+    this._terminateState = null;
     this._stopWatchdog();
     this._clearAllBackoffTimers();
     this._clearAllBootRetryTimers(true);
-    const pending = [...this._drainQueued(), ...this._blocked];
-    this._blocked = [];
+    this._slotNeedsRespawn.fill(false);
+    this._slotCrashStreak.fill(0);
+    const pending = [...this._drainQueued(), ...this._drainBlocked()];
     const running = [];
     for (const slot of this._slots) if (slot.job) running.push(slot.job);
     for (const job of pending) this._settle(job, 'cancel', new PoolTerminatedError());
@@ -2044,7 +2152,7 @@ export class WorkerPool {
 }
 
 /** Result wrapper carrying a transfer list; see `withTransfer`. */
-export class TransferableResult {
+class TransferableResult {
   constructor(result, transfer) {
     this.result = result;
     this.transfer = transfer;
@@ -2056,7 +2164,7 @@ export class TransferableResult {
  * @param {*} result
  * @param {Transferable[]} transfer
  */
-export function withTransfer(result, transfer) {
+function withTransfer(result, transfer) {
   return new TransferableResult(result, transfer);
 }
 
@@ -2072,7 +2180,7 @@ function unwrapResult(value) {
   ) {
     return { result: value.result, transfer: value.transfer };
   }
-  return { result: value, transfer: [] };
+  return { result: value, transfer: EMPTY_TRANSFER };
 }
 
 /**
@@ -2088,14 +2196,16 @@ function unwrapResult(value) {
  * settles; its result is discarded.
  *
  * @param {Record<string, (payload: *, ctx: object) => *>} handlers
- * @param {{ scope?: { addEventListener: Function, postMessage: Function } }} [options]
+ * @param {{ scope?: { addEventListener?: Function, on?: Function, postMessage: Function } }} [options]
  * @returns {() => void} Function that detaches the message listener.
  */
-export function serveWorkerPool(handlers, options = {}) {
+function serveWorkerPool(handlers, options = {}) {
   const scope = options.scope || globalThis;
   const active = new Map();
+  let disposed = false;
 
   function post(message, transfer) {
+    if (disposed) return;
     try {
       scope.postMessage(message, transfer && transfer.length ? transfer : EMPTY_TRANSFER);
     } catch (err) {
@@ -2119,7 +2229,7 @@ export function serveWorkerPool(handlers, options = {}) {
       type,
       signal: controller.signal,
       progress(value) {
-        if (!controller.signal.aborted) post({ id, progress: value });
+        if (!disposed && !controller.signal.aborted) post({ id, progress: value });
       },
       transfer(...buffers) {
         extra.push(...buffers.flat());
@@ -2135,6 +2245,7 @@ export function serveWorkerPool(handlers, options = {}) {
       outcome = { ok: false, error: serializeError(err) };
     }
     active.delete(id);
+    if (disposed) return;
     if (controller.signal.aborted) {
       post({ id, cancelled: true });
     } else if (outcome.ok) {
@@ -2145,6 +2256,7 @@ export function serveWorkerPool(handlers, options = {}) {
   }
 
   function onMessage(ev) {
+    if (disposed) return;
     const data = ev && ev.data;
     if (data === null || typeof data !== 'object') return;
     if (data.__watchdogPing === true) {
@@ -2162,9 +2274,11 @@ export function serveWorkerPool(handlers, options = {}) {
     run(data.id, data.type, data.payload);
   }
 
-  scope.addEventListener('message', onMessage);
+  const detachMessage = listen(scope, 'message', onMessage);
   return () => {
-    if (typeof scope.removeEventListener === 'function') scope.removeEventListener('message', onMessage);
+    if (disposed) return;
+    disposed = true;
+    detachMessage();
     if (active.size > 0) {
       for (const controller of active.values()) {
         try {
@@ -2177,3 +2291,79 @@ export function serveWorkerPool(handlers, options = {}) {
     }
   };
 }
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    PRIORITY,
+    DEFAULT_CANCEL_GRACE_MS,
+    DEFAULT_BREAKER_MAX_CRASHES,
+    DEFAULT_BREAKER_WINDOW_MS,
+    DEFAULT_MAX_RESPAWNS_PER_SLOT,
+    DEFAULT_RESPAWN_BACKOFF_BASE_MS,
+    DEFAULT_RESPAWN_BACKOFF_MAX_MS,
+    DEFAULT_MAX_BOOT_RETRIES,
+    DEFAULT_BOOT_RETRY_BASE_DELAY_MS,
+    DEFAULT_BOOT_RETRY_MAX_DELAY_MS,
+    DEFAULT_WATCHDOG_INTERVAL_MS,
+    DEFAULT_STALL_TIMEOUT_MS,
+    DEFAULT_MAX_QUEUE,
+    DEFAULT_MAX_BLOCKED,
+    WorkerPoolError,
+    PoolTerminatedError,
+    QueueFullError,
+    JobAbortedError,
+    JobTimeoutError,
+    WorkerCrashError,
+    WorkerStallError,
+    CircuitOpenError,
+    serializeError,
+    deserializeError,
+    defaultPoolSize,
+    WorkerPool,
+    TransferableResult,
+    withTransfer,
+    serveWorkerPool,
+  };
+}
+
+const exportedApi =
+  typeof module !== 'undefined' && module.exports
+    ? Object.freeze(module.exports)
+    : Object.freeze({
+        PRIORITY,
+        DEFAULT_CANCEL_GRACE_MS,
+        DEFAULT_BREAKER_MAX_CRASHES,
+        DEFAULT_BREAKER_WINDOW_MS,
+        DEFAULT_MAX_RESPAWNS_PER_SLOT,
+        DEFAULT_RESPAWN_BACKOFF_BASE_MS,
+        DEFAULT_RESPAWN_BACKOFF_MAX_MS,
+        DEFAULT_MAX_BOOT_RETRIES,
+        DEFAULT_BOOT_RETRY_BASE_DELAY_MS,
+        DEFAULT_BOOT_RETRY_MAX_DELAY_MS,
+        DEFAULT_WATCHDOG_INTERVAL_MS,
+        DEFAULT_STALL_TIMEOUT_MS,
+        DEFAULT_MAX_QUEUE,
+        DEFAULT_MAX_BLOCKED,
+        WorkerPoolError,
+        PoolTerminatedError,
+        QueueFullError,
+        JobAbortedError,
+        JobTimeoutError,
+        WorkerCrashError,
+        WorkerStallError,
+        CircuitOpenError,
+        serializeError,
+        deserializeError,
+        defaultPoolSize,
+        WorkerPool,
+        TransferableResult,
+        withTransfer,
+        serveWorkerPool,
+      });
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.PlayGta6WorkerPool = exportedApi;
+} else if (root && typeof root === 'object') {
+  root.PlayGta6WorkerPool = exportedApi;
+}
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

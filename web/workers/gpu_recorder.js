@@ -16,8 +16,10 @@
   const DEFAULT_SPIKE_BUDGET_MS = 33.333;
   const DEFAULT_SPIKE_MAX_SNAPSHOTS = 4;
   const MAX_SKIPPED_UPLOAD_METADATA_ENTRIES = 256;
+  const MAX_REPLAY_ERROR_ENTRIES = 256;
   const FRAME_CAPTURE_SCHEMA = 'playgta6-frame-capture';
   const FRAME_CAPTURE_SCHEMA_VERSION = 1;
+  const EMPTY_UINT8 = new Uint8Array(0);
 
   // Frozen zero-allocation return singletons for inactive bypass / no-op paths.
   const EMPTY_CHUNK_RESULT = Object.freeze({
@@ -254,11 +256,88 @@
     };
   }
 
-  function isBinaryInput(input) {
-    if (input instanceof Uint8Array || ArrayBuffer.isView(input) || input instanceof ArrayBuffer) {
+  function isArrayBufferObject(input) {
+    if (input instanceof ArrayBuffer) {
       return true;
     }
+    return (
+      input !== null &&
+      typeof input === 'object' &&
+      Object.prototype.toString.call(input) === '[object ArrayBuffer]'
+    );
+  }
+
+  function isSharedArrayBufferObject(input) {
     if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
+      return true;
+    }
+    return (
+      input !== null &&
+      typeof input === 'object' &&
+      Object.prototype.toString.call(input) === '[object SharedArrayBuffer]'
+    );
+  }
+
+  // Node 20 + Node 24 + browser compatible detached ArrayBuffer check (never relies
+  // solely on ArrayBuffer.prototype.detached which was added in Node 21 / V8 11.8).
+  function isArrayBufferDetached(ab) {
+    if (!ab || typeof ab !== 'object') {
+      return false;
+    }
+    if (typeof ab.detached === 'boolean') {
+      return ab.detached;
+    }
+    if (isSharedArrayBufferObject(ab)) {
+      return false;
+    }
+    try {
+      if (ab.byteLength > 0) {
+        return false;
+      }
+      new Uint8Array(ab);
+      return false;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function safeByteLength(input) {
+    if (!input || typeof input !== 'object') {
+      return 0;
+    }
+    // Fast path for non-detached Uint8Array (zero-alloc, no try/catch).
+    if (input instanceof Uint8Array) {
+      return input.byteLength;
+    }
+    if (ArrayBuffer.isView(input)) {
+      if (isArrayBufferDetached(input.buffer)) {
+        return 0;
+      }
+      try {
+        return input.byteLength;
+      } catch (_) {
+        return 0;
+      }
+    }
+    if (isArrayBufferObject(input)) {
+      if (isArrayBufferDetached(input)) {
+        return 0;
+      }
+      return input.byteLength;
+    }
+    if (isSharedArrayBufferObject(input)) {
+      return input.byteLength;
+    }
+    return typeof input.byteLength === 'number' && input.byteLength > 0 ? input.byteLength : 0;
+  }
+
+  function isBinaryInput(input) {
+    if (
+      input instanceof Uint8Array ||
+      ArrayBuffer.isView(input) ||
+      isArrayBufferObject(input) ||
+      isSharedArrayBufferObject(input)
+    ) {
       return true;
     }
     return false;
@@ -266,15 +345,42 @@
 
   function toUint8Array(input, caller = 'GpuFrameRecorder.recordChunk') {
     if (input instanceof Uint8Array) {
+      if (input.byteLength === 0) {
+        return EMPTY_UINT8;
+      }
       return input;
     }
     if (ArrayBuffer.isView(input)) {
-      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      if (isArrayBufferDetached(input.buffer)) {
+        return EMPTY_UINT8;
+      }
+      try {
+        const len = input.byteLength;
+        if (len === 0) {
+          return EMPTY_UINT8;
+        }
+        return new Uint8Array(input.buffer, input.byteOffset, len);
+      } catch (_) {
+        return EMPTY_UINT8;
+      }
     }
-    if (input instanceof ArrayBuffer) {
-      return new Uint8Array(input);
+    if (isArrayBufferObject(input)) {
+      if (isArrayBufferDetached(input)) {
+        return EMPTY_UINT8;
+      }
+      if (input.byteLength === 0) {
+        return EMPTY_UINT8;
+      }
+      try {
+        return new Uint8Array(input);
+      } catch (_) {
+        return EMPTY_UINT8;
+      }
     }
-    if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
+    if (isSharedArrayBufferObject(input)) {
+      if (input.byteLength === 0) {
+        return EMPTY_UINT8;
+      }
       return new Uint8Array(input);
     }
     throw new TypeError(
@@ -515,6 +621,7 @@
       this._spikeSnapshotsCaptured = 0;
       this._lastSpikeFrameMs = 0;
       this._bypassedPackets = 0;
+      this._interceptors = new Set();
       this._destroyed = false;
     }
 
@@ -633,6 +740,9 @@
     }
 
     start() {
+      if (this._destroyed) {
+        return this;
+      }
       this._recording = true;
       return this;
     }
@@ -656,6 +766,9 @@
      * }} [options]
      */
     startCapture(options = {}) {
+      if (this._destroyed) {
+        return this;
+      }
       const opts = options || {};
       const nextStartFrame =
         opts.startFrame !== undefined ? opts.startFrame : this._startFrame;
@@ -711,6 +824,9 @@
      * }} [options]
      */
     enableSpikeTrigger(options = {}) {
+      if (this._destroyed) {
+        return this;
+      }
       const opts = options || {};
       const budgetMs =
         opts.budgetMs !== undefined ? opts.budgetMs : DEFAULT_SPIKE_BUDGET_MS;
@@ -758,7 +874,7 @@
      * Zero-allocation in both disabled and steady-state enabled modes.
      */
     beginFrame() {
-      if (!this._spikeTriggerEnabled) {
+      if (this._destroyed || !this._spikeTriggerEnabled) {
         return this;
       }
       this._spikeFrameActive = true;
@@ -970,13 +1086,34 @@
     }
 
     /**
-     * Idempotently stops recording, disables spike triggering, and releases all
-     * retained frames and pre-allocated staging buffers.
+     * Handles WebGPU `device.lost` recovery by discarding any partial in-flight
+     * command frame and releasing temporary staging buffers while preserving
+     * already-completed frames for post-mortem diagnostics.
+     */
+    onDeviceLost() {
+      this._resetPartialState(true);
+      return this;
+    }
+
+    /**
+     * Idempotently stops recording, disables spike triggering, detaches active
+     * interceptors, and releases all retained frames and pre-allocated staging buffers.
      */
     destroy() {
       this._destroyed = true;
       this._recording = false;
       this._spikeTriggerEnabled = false;
+      if (this._interceptors.size > 0) {
+        const detachers = Array.from(this._interceptors);
+        this._interceptors.clear();
+        for (let i = 0; i < detachers.length; i++) {
+          try {
+            detachers[i]();
+          } catch (_) {
+            // Ignore interceptor restore errors during teardown.
+          }
+        }
+      }
       this.clear();
       return this;
     }
@@ -1383,8 +1520,11 @@
      * }}
      */
     recordChunk(bytes, out) {
+      if (this._destroyed) {
+        return out && typeof out === 'object' ? fillChunkResult(out, 0, 0, 0, 0, 0, 0) : EMPTY_CHUNK_RESULT;
+      }
       if (!this._recording && (!this._spikeTriggerEnabled || !this._spikeFrameActive)) {
-        if (bytes && bytes.byteLength > 0) {
+        if (safeByteLength(bytes) > 0) {
           this._bypassedPackets += 1;
         }
         return out && typeof out === 'object' ? fillChunkResult(out, 0, 0, 0, 0, 0, 0) : EMPTY_CHUNK_RESULT;
@@ -1439,6 +1579,7 @@
       let droppedFrames = 0;
       let chunkSkippedPackets = 0;
       let chunkSkippedBytes = 0;
+      let copyRunStart = -1;
 
       while (offset + PACKET_HEADER_BYTES <= len) {
         const opcode = readU16LE(buf, offset);
@@ -1452,6 +1593,16 @@
           if (offset + minHeaderLen > len) {
             this._pendingNeededBytes = minHeaderLen;
             break;
+          }
+
+          if (
+            copyRunStart !== -1 &&
+            this._activeFrame &&
+            !this._activeFrame.skip &&
+            !this._activeFrame.oversized
+          ) {
+            this._activeFrame.chunks.push(copyBytes(buf.subarray(copyRunStart, offset)));
+            copyRunStart = -1;
           }
 
           if (
@@ -1476,28 +1627,34 @@
           continue;
         }
 
-        if (this._stopOnBudget) {
-          if (opcode === OPCODES.BEGIN_FRAME) {
-            if (this._observedFrames >= this._startFrame) {
-              if (
-                this._retainedFrameCount() >= this._maxFrames ||
-                this._totalBytes + packetLen > this._maxBytes
-              ) {
-                this._triggerBudgetStop();
-                droppedFrames += 1;
-                return fillChunkResult(
-                  out,
-                  srcLen,
-                  packetsParsed,
-                  completedFrames,
-                  droppedFrames,
-                  chunkSkippedPackets,
-                  chunkSkippedBytes
-                );
-              }
+        if (opcode === OPCODES.BEGIN_FRAME) {
+          copyRunStart = -1;
+          if (this._observedFrames < this._startFrame) {
+            this._activeFrame = {
+              skip: true,
+              oversized: false,
+              chunks: null,
+              byteLength: 0,
+              packetCount: 0,
+              opcodeCounts: null,
+              skippedLargeUploadPackets: 0,
+              skippedLargeUploadBytes: 0,
+            };
+            packetsParsed += 1;
+            if (offset + packetLen > len) {
+              this._skipBytesRemaining = packetLen - (len - offset);
+              offset = len;
+              break;
             }
-          } else if (this._activeFrame && !this._activeFrame.skip) {
-            if (this._totalBytes + this._activeFrame.byteLength + packetLen > this._maxBytes) {
+            offset += packetLen;
+            continue;
+          }
+
+          if (this._stopOnBudget) {
+            if (
+              this._retainedFrameCount() >= this._maxFrames ||
+              this._totalBytes + packetLen > this._maxBytes
+            ) {
               this._triggerBudgetStop();
               droppedFrames += 1;
               return fillChunkResult(
@@ -1510,41 +1667,94 @@
                 chunkSkippedBytes
               );
             }
-          }
-        } else if (opcode !== OPCODES.BEGIN_FRAME) {
-          if (this._activeFrame && !this._activeFrame.skip) {
-            if (
-              !this._activeFrame.oversized &&
-              this._activeFrame.byteLength + packetLen > this._maxBytes
-            ) {
-              // Release buffered chunks immediately so an oversized or unclosed frame
-              // can never grow beyond maxRecordedBytes in renderer RAM.
-              this._activeFrame.oversized = true;
-              this._activeFrame.chunks = null;
-            }
-            if (this._activeFrame.oversized) {
-              this._activeFrame.byteLength += packetLen;
-              this._activeFrame.packetCount += 1;
-              packetsParsed += 1;
-              if (opcode === OPCODES.PRESENT) {
-                const res = this._commitActiveFrame();
-                completedFrames += res.completed;
-                droppedFrames += res.dropped;
-              }
-              if (offset + packetLen > len) {
-                this._skipBytesRemaining = packetLen - (len - offset);
-                offset = len;
-                break;
-              }
-              offset += packetLen;
-              continue;
-            }
-          } else if (offset + packetLen > len && opcode !== OPCODES.PRESENT) {
-            // Skip oversized out-of-frame or startFrame-skipped packets without buffering payload RAM.
+          } else if (packetLen > this._maxBytes) {
+            // Stream-skip oversized BeginFrame without buffering unbounded pending RAM.
+            this._activeFrame = {
+              skip: false,
+              oversized: true,
+              chunks: null,
+              byteLength: packetLen,
+              packetCount: 1,
+              opcodeCounts: {},
+              skippedLargeUploadPackets: 0,
+              skippedLargeUploadBytes: 0,
+            };
             packetsParsed += 1;
+            if (offset + packetLen > len) {
+              this._skipBytesRemaining = packetLen - (len - offset);
+              offset = len;
+              break;
+            }
+            offset += packetLen;
+            continue;
+          }
+        } else if (!this._activeFrame) {
+          // Out-of-frame packet: stream-skip in both ring and stopOnBudget modes.
+          packetsParsed += 1;
+          if (offset + packetLen > len) {
             this._skipBytesRemaining = packetLen - (len - offset);
             offset = len;
             break;
+          }
+          offset += packetLen;
+          continue;
+        } else if (this._activeFrame.skip) {
+          // Packet inside a startFrame-skipped frame: stream-skip without buffering payload RAM.
+          packetsParsed += 1;
+          if (opcode === OPCODES.PRESENT) {
+            this._activeFrame = null;
+            this._observedFrames += 1;
+            this._skippedFrames += 1;
+            this._nextFrameSeq += 1;
+          }
+          if (offset + packetLen > len) {
+            this._skipBytesRemaining = packetLen - (len - offset);
+            offset = len;
+            break;
+          }
+          offset += packetLen;
+          continue;
+        } else if (this._stopOnBudget) {
+          if (this._totalBytes + this._activeFrame.byteLength + packetLen > this._maxBytes) {
+            this._triggerBudgetStop();
+            droppedFrames += 1;
+            return fillChunkResult(
+              out,
+              srcLen,
+              packetsParsed,
+              completedFrames,
+              droppedFrames,
+              chunkSkippedPackets,
+              chunkSkippedBytes
+            );
+          }
+        } else {
+          if (
+            !this._activeFrame.oversized &&
+            this._activeFrame.byteLength + packetLen > this._maxBytes
+          ) {
+            // Release buffered chunks immediately so an oversized or unclosed frame
+            // can never grow beyond maxRecordedBytes in renderer RAM.
+            copyRunStart = -1;
+            this._activeFrame.oversized = true;
+            this._activeFrame.chunks = null;
+          }
+          if (this._activeFrame.oversized) {
+            this._activeFrame.byteLength += packetLen;
+            this._activeFrame.packetCount += 1;
+            packetsParsed += 1;
+            if (opcode === OPCODES.PRESENT) {
+              const res = this._commitActiveFrame();
+              completedFrames += res.completed;
+              droppedFrames += res.dropped;
+            }
+            if (offset + packetLen > len) {
+              this._skipBytesRemaining = packetLen - (len - offset);
+              offset = len;
+              break;
+            }
+            offset += packetLen;
+            continue;
           }
         }
 
@@ -1553,32 +1763,64 @@
           break;
         }
 
-        let packetCopy = null;
         if (opcode === OPCODES.BEGIN_FRAME) {
-          if (this._observedFrames >= this._startFrame) {
-            packetCopy = copyBytes(buf.subarray(offset, offset + packetLen));
-          }
-        } else if (this._activeFrame && !this._activeFrame.skip) {
-          packetCopy = copyBytes(buf.subarray(offset, offset + packetLen));
+          const opName = getOpcodeName(opcode);
+          const opcodeCounts = {};
+          opcodeCounts[opName] = 1;
+          this._activeFrame = {
+            skip: false,
+            oversized: false,
+            chunks: [],
+            byteLength: packetLen,
+            packetCount: 1,
+            opcodeCounts,
+            skippedLargeUploadPackets: 0,
+            skippedLargeUploadBytes: 0,
+          };
+          copyRunStart = offset;
+          packetsParsed += 1;
+          offset += packetLen;
+          continue;
         }
 
-        const res = this._ingestPacket(opcode, packetCopy);
+        if (copyRunStart === -1) {
+          copyRunStart = offset;
+        }
+        const opName = getOpcodeName(opcode);
+        this._activeFrame.byteLength += packetLen;
+        this._activeFrame.packetCount += 1;
+        this._activeFrame.opcodeCounts[opName] =
+          (this._activeFrame.opcodeCounts[opName] || 0) + 1;
         packetsParsed += 1;
-        completedFrames += res.completed;
-        droppedFrames += res.dropped;
         offset += packetLen;
 
-        if (!this._recording) {
-          return fillChunkResult(
-            out,
-            srcLen,
-            packetsParsed,
-            completedFrames,
-            droppedFrames,
-            chunkSkippedPackets,
-            chunkSkippedBytes
-          );
+        if (opcode === OPCODES.PRESENT) {
+          this._activeFrame.chunks.push(copyBytes(buf.subarray(copyRunStart, offset)));
+          copyRunStart = -1;
+          const res = this._commitActiveFrame();
+          completedFrames += res.completed;
+          droppedFrames += res.dropped;
+          if (!this._recording) {
+            return fillChunkResult(
+              out,
+              srcLen,
+              packetsParsed,
+              completedFrames,
+              droppedFrames,
+              chunkSkippedPackets,
+              chunkSkippedBytes
+            );
+          }
         }
+      }
+
+      if (
+        copyRunStart !== -1 &&
+        this._activeFrame &&
+        !this._activeFrame.skip &&
+        !this._activeFrame.oversized
+      ) {
+        this._activeFrame.chunks.push(copyBytes(buf.subarray(copyRunStart, offset)));
       }
 
       if (offset < len) {
@@ -1749,6 +1991,24 @@
 
       const recorder = this;
       const original = processor.executeCommandBuffer;
+      if (this._destroyed) {
+        const noopDetach = () => false;
+        return {
+          processor,
+          recorder,
+          executeCommandBuffer() {
+            return original.apply(processor, arguments);
+          },
+          execute() {
+            return original.apply(processor, arguments);
+          },
+          isAttached() {
+            return false;
+          },
+          detach: noopDetach,
+          restore: noopDetach,
+        };
+      }
       const hadOwn = Object.prototype.hasOwnProperty.call(processor, 'executeCommandBuffer');
       const ownDescriptor = hadOwn
         ? Object.getOwnPropertyDescriptor(processor, 'executeCommandBuffer')
@@ -1765,7 +2025,7 @@
       };
 
       function interceptedExecuteCommandBuffer(input) {
-        if (attached) {
+        if (attached && !recorder._destroyed) {
           if (
             recorder._recording ||
             (recorder._spikeTriggerEnabled && recorder._spikeFrameActive)
@@ -1773,7 +2033,7 @@
             if (isBinaryInput(input)) {
               recorder.recordChunk(input, chunkResultScratch);
             }
-          } else if (input && input.byteLength > 0 && isBinaryInput(input)) {
+          } else if (isBinaryInput(input) && safeByteLength(input) > 0) {
             recorder._bypassedPackets += 1;
           }
         }
@@ -1799,6 +2059,7 @@
           return false;
         }
         attached = false;
+        recorder._interceptors.delete(detach);
         if (patched && processor.executeCommandBuffer === interceptedExecuteCommandBuffer) {
           if (hadOwn && ownDescriptor) {
             Object.defineProperty(processor, 'executeCommandBuffer', ownDescriptor);
@@ -1808,6 +2069,8 @@
         }
         return true;
       }
+
+      this._interceptors.add(detach);
 
       return {
         processor,
@@ -2408,7 +2671,9 @@
         this._replaySucceeded += 1;
       } else {
         this._replayFailed += 1;
-        this._replayErrors.push({ frameIndex: index, error });
+        if (this._replayErrors.length < MAX_REPLAY_ERROR_ENTRIES) {
+          this._replayErrors.push({ frameIndex: index, error });
+        }
       }
       this._replayTotalDurationMs += durationMs;
       this._replayTotalPackets += frame.packetCount;
