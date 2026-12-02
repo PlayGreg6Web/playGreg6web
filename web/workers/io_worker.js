@@ -168,192 +168,70 @@
 
   const DEFAULT_WHOLE_FILE_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB safe cap for eager .pgim / manifest buffering
   const DEFAULT_WHOLE_FILE_TOTAL_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB aggregate cap across all active whole-file buffers
+  const DEFAULT_MAX_OPEN_HANDLES = 4096; // Bounded open-handle table cap (prevents unbounded Map growth & int32 wrap)
+  const MAX_INT32_HANDLE = 0x7fffffff;
+  const DEFAULT_MAX_MOUNTED_ARCHIVES = 512; // Bounded mounted RPF archive cache cap
+  const DEFAULT_STAT_CACHE_MAX_ENTRIES = 1024; // Bounded positive stat metadata cache cap
+  const DEFAULT_NEGATIVE_STAT_CACHE_MAX_ENTRIES = 512; // Bounded negative stat lookup cache cap
+
+  // Pre-allocated frozen hot-path option objects (zero per-request object allocations).
+  const SYNC_NO_COPY_OPTS = Object.freeze({ copy: false });
+  const SYNC_COPY_OPTS = Object.freeze({ copy: true });
+  const CRITICAL_PRIORITY_OPTS = Object.freeze({ priority: IO_PRIORITY.CRITICAL });
+  const WRITE_APPEND_OPTS = Object.freeze({ append: true });
+  const WRITE_NO_APPEND_OPTS = Object.freeze({ append: false });
 
   // Re-exported range/slab cache constants from web/workers/io_range_cache.js (exact reference identity when loaded).
-  const DEFAULT_IMMUTABLE_CHUNK_SIZE =
-    ioRangeCacheMod.DEFAULT_IMMUTABLE_CHUNK_SIZE !== undefined
-      ? ioRangeCacheMod.DEFAULT_IMMUTABLE_CHUNK_SIZE
-      : 64 * 1024;
-  const DEFAULT_IMMUTABLE_MAX_BYTES =
-    ioRangeCacheMod.DEFAULT_IMMUTABLE_MAX_BYTES !== undefined
-      ? ioRangeCacheMod.DEFAULT_IMMUTABLE_MAX_BYTES
-      : 128 * 1024 * 1024;
-  const DEFAULT_SLAB_SIZE =
-    ioRangeCacheMod.DEFAULT_SLAB_SIZE !== undefined
-      ? ioRangeCacheMod.DEFAULT_SLAB_SIZE
-      : 2 * 1024 * 1024;
-  const DEFAULT_SLAB_MAX_BYTES =
-    ioRangeCacheMod.DEFAULT_SLAB_MAX_BYTES !== undefined
-      ? ioRangeCacheMod.DEFAULT_SLAB_MAX_BYTES
-      : 192 * 1024 * 1024;
-  const MAX_SLAB_SIZE =
-    ioRangeCacheMod.MAX_SLAB_SIZE !== undefined ? ioRangeCacheMod.MAX_SLAB_SIZE : 16 * 1024 * 1024;
-  const MAX_SLAB_CACHE_BYTES =
-    ioRangeCacheMod.MAX_SLAB_CACHE_BYTES !== undefined
-      ? ioRangeCacheMod.MAX_SLAB_CACHE_BYTES
-      : 256 * 1024 * 1024;
-  const DEFAULT_SLAB_PREFETCH_AHEAD =
-    ioRangeCacheMod.DEFAULT_SLAB_PREFETCH_AHEAD !== undefined
-      ? ioRangeCacheMod.DEFAULT_SLAB_PREFETCH_AHEAD
-      : 1;
-  const DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE =
-    ioRangeCacheMod.DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE !== undefined
-      ? ioRangeCacheMod.DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE
-      : 512 * 1024;
-  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES =
-    ioRangeCacheMod.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES !== undefined
-      ? ioRangeCacheMod.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES
-      : 8;
-  const DEFAULT_SEQUENTIAL_THRESHOLD_READS =
-    ioRangeCacheMod.DEFAULT_SEQUENTIAL_THRESHOLD_READS !== undefined
-      ? ioRangeCacheMod.DEFAULT_SEQUENTIAL_THRESHOLD_READS
-      : 3;
-  const DEFAULT_NEGATIVE_CACHE_TTL_MS =
-    ioRangeCacheMod.DEFAULT_NEGATIVE_CACHE_TTL_MS !== undefined
-      ? ioRangeCacheMod.DEFAULT_NEGATIVE_CACHE_TTL_MS
-      : 30 * 1000;
-  const MAX_COALESCED_FETCH_BYTES =
-    ioRangeCacheMod.MAX_COALESCED_FETCH_BYTES !== undefined
-      ? ioRangeCacheMod.MAX_COALESCED_FETCH_BYTES
-      : 4 * 1024 * 1024;
-  const DEFAULT_BATCH_COALESCE_MAX_GAP_BYTES =
-    ioRangeCacheMod.DEFAULT_BATCH_COALESCE_MAX_GAP_BYTES !== undefined
-      ? ioRangeCacheMod.DEFAULT_BATCH_COALESCE_MAX_GAP_BYTES
-      : 64 * 1024;
-  const DEFAULT_BATCH_COALESCE_MAX_BYTES =
-    ioRangeCacheMod.DEFAULT_BATCH_COALESCE_MAX_BYTES !== undefined
-      ? ioRangeCacheMod.DEFAULT_BATCH_COALESCE_MAX_BYTES
-      : 2 * 1024 * 1024;
+  const DEFAULT_IMMUTABLE_CHUNK_SIZE = ioRangeCacheMod.DEFAULT_IMMUTABLE_CHUNK_SIZE ?? 64 * 1024;
+  const DEFAULT_IMMUTABLE_MAX_BYTES = ioRangeCacheMod.DEFAULT_IMMUTABLE_MAX_BYTES ?? 128 * 1024 * 1024;
+  const DEFAULT_SLAB_SIZE = ioRangeCacheMod.DEFAULT_SLAB_SIZE ?? 2 * 1024 * 1024;
+  const DEFAULT_SLAB_MAX_BYTES = ioRangeCacheMod.DEFAULT_SLAB_MAX_BYTES ?? 192 * 1024 * 1024;
+  const MAX_SLAB_SIZE = ioRangeCacheMod.MAX_SLAB_SIZE ?? 16 * 1024 * 1024;
+  const MAX_SLAB_CACHE_BYTES = ioRangeCacheMod.MAX_SLAB_CACHE_BYTES ?? 256 * 1024 * 1024;
+  const DEFAULT_SLAB_PREFETCH_AHEAD = ioRangeCacheMod.DEFAULT_SLAB_PREFETCH_AHEAD ?? 1;
+  const DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE = ioRangeCacheMod.DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE ?? 512 * 1024;
+  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = ioRangeCacheMod.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES ?? 8;
+  const DEFAULT_SEQUENTIAL_THRESHOLD_READS = ioRangeCacheMod.DEFAULT_SEQUENTIAL_THRESHOLD_READS ?? 3;
+  const DEFAULT_NEGATIVE_CACHE_TTL_MS = ioRangeCacheMod.DEFAULT_NEGATIVE_CACHE_TTL_MS ?? 30 * 1000;
+  const MAX_COALESCED_FETCH_BYTES = ioRangeCacheMod.MAX_COALESCED_FETCH_BYTES ?? 4 * 1024 * 1024;
+  const DEFAULT_BATCH_COALESCE_MAX_GAP_BYTES = ioRangeCacheMod.DEFAULT_BATCH_COALESCE_MAX_GAP_BYTES ?? 64 * 1024;
+  const DEFAULT_BATCH_COALESCE_MAX_BYTES = ioRangeCacheMod.DEFAULT_BATCH_COALESCE_MAX_BYTES ?? 2 * 1024 * 1024;
   const SLAB_TUNING_PROFILES = ioRangeCacheMod.SLAB_TUNING_PROFILES || Object.freeze({});
-  const VIDEO_STREAM_SLAB_PRESET =
-    ioRangeCacheMod.VIDEO_STREAM_SLAB_PRESET || SLAB_TUNING_PROFILES.video4k;
+  const VIDEO_STREAM_SLAB_PRESET = ioRangeCacheMod.VIDEO_STREAM_SLAB_PRESET || SLAB_TUNING_PROFILES.video4k;
 
   // Re-exported OPFS L2 store constants from web/workers/io_opfs_store.js (exact reference identity when loaded).
   const DEFAULT_HOT_OPFS_RPF_ALLOWLIST =
-    ioOpfsStoreMod.DEFAULT_HOT_OPFS_RPF_ALLOWLIST ||
-    Object.freeze(['shaders.rpf', 'core_bvh4.rpf']);
-  const DEFAULT_OPFS_L2_MAX_PENDING_WRITES =
-    ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITES !== undefined
-      ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITES
-      : 64;
-  const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES =
-    ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES !== undefined
-      ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES
-      : 16 * 1024 * 1024;
-  const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY =
-    ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY !== undefined
-      ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY
-      : 4;
-  const DEFAULT_OPFS_L2_MAX_BYTES =
-    ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_BYTES !== undefined
-      ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_BYTES
-      : 2 * 1024 * 1024 * 1024;
+    ioOpfsStoreMod.DEFAULT_HOT_OPFS_RPF_ALLOWLIST || Object.freeze(['shaders.rpf', 'core_bvh4.rpf']);
+  const DEFAULT_OPFS_L2_MAX_PENDING_WRITES = ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITES ?? 64;
+  const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES = ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES ?? 16 * 1024 * 1024;
+  const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY = ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY ?? 4;
+  const DEFAULT_OPFS_L2_MAX_BYTES = ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_BYTES ?? 2 * 1024 * 1024 * 1024;
 
   // Extracted OPFS L2 helpers & store class (exact === identity with PlayGta6IoOpfsStore).
-  const buildFileFingerprint = bindExtractedFn(
-    ioOpfsStoreMod,
-    'PlayGta6IoOpfsStore',
-    'buildFileFingerprint',
-  );
-  const normalizeOpfsL2Path = bindExtractedFn(
-    ioOpfsStoreMod,
-    'PlayGta6IoOpfsStore',
-    'normalizeOpfsL2Path',
-  );
+  const buildFileFingerprint = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'buildFileFingerprint');
+  const normalizeOpfsL2Path = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'normalizeOpfsL2Path');
   const isHotOpfsL2Path = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'isHotOpfsL2Path');
-  const isWorldStreamingOpfsL2Path = bindExtractedFn(
-    ioOpfsStoreMod,
-    'PlayGta6IoOpfsStore',
-    'isWorldStreamingOpfsL2Path',
-  );
-  const computeOpfsL2BudgetFromQuota = bindExtractedFn(
-    ioOpfsStoreMod,
-    'PlayGta6IoOpfsStore',
-    'computeOpfsL2BudgetFromQuota',
-  );
-  const opfsL2RangeFileName = bindExtractedFn(
-    ioOpfsStoreMod,
-    'PlayGta6IoOpfsStore',
-    'opfsL2RangeFileName',
-  );
+  const isWorldStreamingOpfsL2Path = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'isWorldStreamingOpfsL2Path');
+  const computeOpfsL2BudgetFromQuota = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'computeOpfsL2BudgetFromQuota');
+  const opfsL2RangeFileName = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'opfsL2RangeFileName');
   const IoOpfsStore = bindExtractedClass(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'IoOpfsStore');
 
   // Extracted range/slab cache helpers & class (exact === identity with PlayGta6IoRangeCache).
-  const isVideoStreamPath = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'isVideoStreamPath',
-  );
-  const isImmutableHttpfsPath = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'isImmutableHttpfsPath',
-  );
-  const isRpfVirtualPath = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'isRpfVirtualPath',
-  );
-  const resolveHttpfsRoute = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'resolveHttpfsRoute',
-  );
-  const createSlabCacheTuningProfile = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'createSlabCacheTuningProfile',
-  );
-  const createErrnoError = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'createErrnoError',
-  );
-  const mapErrorToErrno = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'mapErrorToErrno',
-  );
-  const getResponseHeader = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'getResponseHeader',
-  );
-  const parseContentRangeHeader = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'parseContentRangeHeader',
-  );
-  const emptyRangeCacheStats = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'emptyRangeCacheStats',
-  );
-  const emptyImmutableCacheStats = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'emptyImmutableCacheStats',
-  );
-  const ensureTransferableBytes = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'ensureTransferableBytes',
-  );
-  const collectTransferableBuffers = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'collectTransferableBuffers',
-  );
-  const coalesceBatchReadRequests = bindExtractedFn(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'coalesceBatchReadRequests',
-  );
-  const ImmutableHttpfsCache = bindExtractedClass(
-    ioRangeCacheMod,
-    'PlayGta6IoRangeCache',
-    'ImmutableHttpfsCache',
-  );
+  const isVideoStreamPath = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'isVideoStreamPath');
+  const isImmutableHttpfsPath = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'isImmutableHttpfsPath');
+  const isRpfVirtualPath = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'isRpfVirtualPath');
+  const resolveHttpfsRoute = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'resolveHttpfsRoute');
+  const createSlabCacheTuningProfile = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'createSlabCacheTuningProfile');
+  const createErrnoError = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'createErrnoError');
+  const mapErrorToErrno = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'mapErrorToErrno');
+  const getResponseHeader = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'getResponseHeader');
+  const parseContentRangeHeader = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'parseContentRangeHeader');
+  const emptyRangeCacheStats = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'emptyRangeCacheStats');
+  const emptyImmutableCacheStats = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'emptyImmutableCacheStats');
+  const ensureTransferableBytes = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'ensureTransferableBytes');
+  const collectTransferableBuffers = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'collectTransferableBuffers');
+  const coalesceBatchReadRequests = bindExtractedFn(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'coalesceBatchReadRequests');
+  const ImmutableHttpfsCache = bindExtractedClass(ioRangeCacheMod, 'PlayGta6IoRangeCache', 'ImmutableHttpfsCache');
   const PreloadedPgimHandoffStore =
     typeof ioPgimHandoffMod.PreloadedPgimHandoffStore === 'function'
       ? ioPgimHandoffMod.PreloadedPgimHandoffStore
@@ -361,6 +239,53 @@
 
   function isBcpackTablesPath(cleanPath) {
     return typeof cleanPath === 'string' && cleanPath.toLowerCase().endsWith('.pg6bcpak');
+  }
+
+  function sanitizeBcpackTablesPath(raw) {
+    if (typeof raw !== 'string') return null;
+    const s = raw.trim();
+    if (
+      !s ||
+      s.includes('\0') ||
+      s.includes('\\') ||
+      /[?#\x00-\x1f\x7f]/.test(s) ||
+      hasMalformedPercentEscape(s) ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) ||
+      s.startsWith('//') ||
+      hasTraversalOrNulSegment(s) ||
+      !isBcpackTablesPath(s)
+    ) {
+      return null;
+    }
+    return s;
+  }
+
+  function setBoundedMapEntry(map, key, value, maxEntries) {
+    if (maxEntries <= 0) return;
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
+  function isSharedArrayBufferBacking(buf) {
+    if (!buf || typeof buf !== 'object') return false;
+    return (
+      (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) ||
+      Object.prototype.toString.call(buf) === '[object SharedArrayBuffer]'
+    );
+  }
+
+  function isPlainArrayBuffer(buf) {
+    return (
+      Boolean(buf) &&
+      typeof buf === 'object' &&
+      !isSharedArrayBufferBacking(buf) &&
+      (buf instanceof ArrayBuffer || Object.prototype.toString.call(buf) === '[object ArrayBuffer]')
+    );
   }
 
   function isWholeFileBufferedPath(cleanPath) {
@@ -630,15 +555,26 @@
 
   function toUint8ArrayPayload(data) {
     if (data instanceof Uint8Array) {
+      if (isSharedArrayBufferBacking(data.buffer)) {
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        return copy;
+      }
       return data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
         ? data
         : data.slice();
     }
-    if (data instanceof ArrayBuffer) {
+    if (isPlainArrayBuffer(data)) {
       return new Uint8Array(data).slice();
     }
     if (ArrayBuffer.isView(data)) {
-      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+      const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (isSharedArrayBufferBacking(data.buffer)) {
+        const copy = new Uint8Array(view.byteLength);
+        copy.set(view);
+        return copy;
+      }
+      return view.slice();
     }
     if (typeof data === 'string') {
       return utf8Encoder.encode(data);
@@ -967,15 +903,19 @@
           : Math.min(DEFAULT_DUMP_FLUSH_CHUNK_BYTES, this._dumpMaxBufferBytes);
       this.manifest = options.manifest || null;
       this._manifestIndexRef = null;
+      this._manifestIndexLen = -1;
       this._manifestIndexExact = null;
       this._manifestIndexLower = null;
       this.rangeCache = options.rangeCache || null;
       this._customRangeCacheProvided = Boolean(options.rangeCache);
       this._hasRoutedRangeCache = !options.rangeCache;
       this.immutableCache = options.immutableCache || null;
+      this._ownsImmutableCache = !options.immutableCache;
       this._immutableCacheEnabled = options.immutableCacheEnabled !== false;
       this.scheduler = options.scheduler || null;
+      this._ownsScheduler = !options.scheduler;
       this.rpfMountTable = options.rpfMountTable || null;
+      this._ownsRpfMountTable = !options.rpfMountTable;
       this.fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : null;
       this.postMessage = typeof options.postMessage === 'function' ? options.postMessage : null;
       this.decryptBlock = typeof options.decryptBlock === 'function' ? options.decryptBlock : null;
@@ -1100,8 +1040,34 @@
 
       this._mailboxHost = null;
       this._mailboxLanes = 0;
+      this._mailboxAttachGen = 0;
       this._handles = new Map();
       this._nextHandle = 1;
+      this._maxOpenHandles =
+        Number.isFinite(options.maxOpenHandles) && options.maxOpenHandles > 0
+          ? Math.min(Math.floor(options.maxOpenHandles), MAX_INT32_HANDLE)
+          : DEFAULT_MAX_OPEN_HANDLES;
+      this._maxMountedArchives =
+        Number.isFinite(options.maxMountedArchives) && options.maxMountedArchives > 0
+          ? Math.floor(options.maxMountedArchives)
+          : DEFAULT_MAX_MOUNTED_ARCHIVES;
+      this._statCacheMaxEntries =
+        Number.isFinite(options.statCacheMaxEntries) && options.statCacheMaxEntries >= 0
+          ? Math.floor(options.statCacheMaxEntries)
+          : DEFAULT_STAT_CACHE_MAX_ENTRIES;
+      this._negativeStatCacheMaxEntries =
+        Number.isFinite(options.negativeStatCacheMaxEntries) && options.negativeStatCacheMaxEntries >= 0
+          ? Math.floor(options.negativeStatCacheMaxEntries)
+          : Number.isFinite(options.negativeCacheMaxEntries) && options.negativeCacheMaxEntries >= 0
+            ? Math.floor(options.negativeCacheMaxEntries)
+            : DEFAULT_NEGATIVE_STAT_CACHE_MAX_ENTRIES;
+      this._negativeStatCacheTtlMs =
+        Number.isFinite(options.negativeCacheTtlMs) && options.negativeCacheTtlMs >= 0
+          ? Math.floor(options.negativeCacheTtlMs)
+          : DEFAULT_NEGATIVE_CACHE_TTL_MS;
+      this._statCache = new Map(); // url -> size
+      this._negativeStatCache = new Map(); // url -> { errno, expiresAt }
+      this._inFlightStats = new Map(); // url -> Promise<number>
       this._activeWholeFiles = new Map(); // url -> { bytes, size, refCount }
       this._inFlightWholeFiles = new Map(); // url -> Promise<...>
       this._pgimHandoffStore = PreloadedPgimHandoffStore
@@ -1137,6 +1103,9 @@
       this._prefetchAbortController = null;
       this._initPromise = null;
       this._activeLiveReads = 0;
+      this._liveReadEpoch = 0;
+      this._lifecycleEpoch = 0;
+      this._destroyed = false;
       if (this.immutableCache) {
         this._bindOpfsReadPriority(this.immutableCache);
       }
@@ -1144,6 +1113,10 @@
 
     get activeLiveReads() {
       return this._activeLiveReads;
+    }
+
+    get destroyed() {
+      return this._destroyed;
     }
 
     _isLiveReadBusy() {
@@ -1182,30 +1155,100 @@
       }
     }
 
+    _unbindOpfsReadPriority(immCache) {
+      const store = immCache && immCache._opfsStore;
+      if (!store) return;
+      if (typeof store.setReadBusyCallback === 'function') store.setReadBusyCallback(null);
+      if (typeof store.setActiveReadCount === 'function') store.setActiveReadCount(0);
+    }
+
+    _resetLiveReads() {
+      this._liveReadEpoch += 1;
+      this._activeLiveReads = 0;
+      const store = this.immutableCache && this.immutableCache._opfsStore;
+      if (!store) return;
+      if (typeof store.setActiveReadCount === 'function') store.setActiveReadCount(0);
+      else if (typeof store.notifyReadsIdle === 'function' && !this._isLiveReadBusy()) store.notifyReadsIdle();
+    }
+
     _beginLiveRead() {
       this._activeLiveReads += 1;
       const store = this.immutableCache && this.immutableCache._opfsStore;
       if (store && typeof store.setActiveReadCount === 'function') {
         store.setActiveReadCount(this._activeLiveReads);
       }
+      return this._liveReadEpoch;
     }
 
-    _endLiveRead() {
-      if (this._activeLiveReads > 0) {
-        this._activeLiveReads -= 1;
-      }
+    _endLiveRead(epoch) {
+      if (epoch !== undefined && epoch !== this._liveReadEpoch) return;
+      if (this._activeLiveReads > 0) this._activeLiveReads -= 1;
       const store = this.immutableCache && this.immutableCache._opfsStore;
-      if (store) {
-        if (typeof store.setActiveReadCount === 'function') {
-          store.setActiveReadCount(this._activeLiveReads);
-        } else if (
-          this._activeLiveReads === 0 &&
-          typeof store.notifyReadsIdle === 'function' &&
-          !this._isLiveReadBusy()
-        ) {
-          store.notifyReadsIdle();
-        }
+      if (!store) return;
+      if (typeof store.setActiveReadCount === 'function') {
+        store.setActiveReadCount(this._activeLiveReads);
+      } else if (
+        this._activeLiveReads === 0 &&
+        typeof store.notifyReadsIdle === 'function' &&
+        !this._isLiveReadBusy()
+      ) {
+        store.notifyReadsIdle();
       }
+    }
+
+    _allocateHandleId() {
+      if (this._handles.size >= this._maxOpenHandles) return -24; // EMFILE
+      let candidate = this._nextHandle;
+      if (!Number.isInteger(candidate) || candidate < 1 || candidate > MAX_INT32_HANDLE) candidate = 1;
+      if (this._handles.has(candidate)) {
+        let found = -1;
+        for (let i = 0; i <= this._maxOpenHandles; i += 1) {
+          candidate = candidate >= MAX_INT32_HANDLE ? 1 : candidate + 1;
+          if (!this._handles.has(candidate)) {
+            found = candidate;
+            break;
+          }
+        }
+        if (found < 0) return -24;
+        candidate = found;
+      }
+      this._nextHandle = candidate >= MAX_INT32_HANDLE ? 1 : candidate + 1;
+      return candidate;
+    }
+
+    _putStatCache(url, size) {
+      if (!url || this._statCacheMaxEntries <= 0 || !Number.isSafeInteger(size) || size < 0) return;
+      this._negativeStatCache.delete(url);
+      setBoundedMapEntry(this._statCache, url, size, this._statCacheMaxEntries);
+    }
+
+    _getNegativeStatCache(url) {
+      if (this._negativeStatCache.size === 0) return null;
+      const entry = this._negativeStatCache.get(url);
+      if (!entry) return null;
+      if (this._negativeStatCacheTtlMs > 0 && this._now() >= entry.expiresAt) {
+        this._negativeStatCache.delete(url);
+        return null;
+      }
+      return entry;
+    }
+
+    _putNegativeStatCache(url, errno) {
+      if (
+        !url ||
+        this._negativeStatCacheMaxEntries <= 0 ||
+        this._negativeStatCacheTtlMs <= 0 ||
+        typeof errno !== 'number' ||
+        errno >= 0
+      ) {
+        return;
+      }
+      setBoundedMapEntry(
+        this._negativeStatCache,
+        url,
+        { errno: Math.trunc(errno), expiresAt: this._now() + this._negativeStatCacheTtlMs },
+        this._negativeStatCacheMaxEntries,
+      );
     }
 
     get prefetchPromise() {
@@ -1318,8 +1361,17 @@
         route.mount === 'data' &&
         route.relPath.toLowerCase() === 'bcpack.pg6bcpak'
       ) {
-        const redirected = this._resolveRouteCore(this.bcpackTables, true);
-        if (redirected && redirected.ok && !redirected.isRpf) {
+        const sanitized = sanitizeBcpackTablesPath(this.bcpackTables);
+        if (!sanitized) {
+          return { ok: false, error: 'invalid BCPack tables path' };
+        }
+        const redirected = this._resolveRouteCore(sanitized, true);
+        if (
+          redirected &&
+          redirected.ok &&
+          !redirected.isRpf &&
+          isBcpackTablesPath(redirected.relPath)
+        ) {
           return Object.assign({}, redirected, { bcpackBypassManifest: true });
         }
         return { ok: false, error: 'invalid BCPack tables path' };
@@ -1390,6 +1442,7 @@
           rangeCacheOpts.coalesceMaxMergedBytes = this._cacheOptions.coalesceMaxMergedBytes;
         }
         this.rangeCache = new mod.RangeCache(rangeCacheOpts);
+        this._customRangeCacheProvided = false;
       }
       return this.rangeCache;
     }
@@ -1426,6 +1479,7 @@
           now: this._immutableCacheOptions.now,
           fetchImpl: this._getFetchImpl(),
         });
+        this._ownsImmutableCache = true;
         this._bindOpfsReadPriority(this.immutableCache);
       }
       return this.immutableCache;
@@ -1457,6 +1511,8 @@
       if (this._pgimHandoffStore) {
         bytesFreed += this._pgimHandoffStore.clear();
       }
+      this._statCache.clear();
+      this._negativeStatCache.clear();
 
       return {
         ok: true,
@@ -1583,6 +1639,23 @@
       }
       rec.refCount += 1;
       return rec;
+    }
+
+    _tryRetainWholeFile(url, bytes, size) {
+      const existing = this._activeWholeFiles.get(url);
+      if (existing) {
+        existing.refCount += 1;
+        return existing;
+      }
+      const byteLen = bytes ? bytes.byteLength : 0;
+      if (
+        byteLen > this._wholeFileMaxBytes ||
+        this._getActiveWholeFileBytes() + byteLen > this._wholeFileTotalMaxBytes
+      ) {
+        this._wholeFileStats.fallbacks += 1;
+        return null;
+      }
+      return this._retainWholeFile(url, bytes, size);
     }
 
     _releaseWholeFile(url) {
@@ -1866,6 +1939,7 @@
             baseRetryDelayMs: this._schedulerOptions.baseRetryDelayMs,
             sleep: sleepFn,
           });
+          this._ownsScheduler = true;
         }
       }
       return this.scheduler;
@@ -1876,6 +1950,7 @@
         const mod = this._getRpf9VfsModule();
         if (mod && typeof mod.RpfVfsMountTable === 'function') {
           this.rpfMountTable = new mod.RpfVfsMountTable();
+          this._ownsRpfMountTable = true;
         }
       }
       return this.rpfMountTable;
@@ -1884,11 +1959,17 @@
     _ensureManifestIndex() {
       if (!this.manifest || !Array.isArray(this.manifest.files)) {
         this._manifestIndexRef = null;
+        this._manifestIndexLen = -1;
         this._manifestIndexExact = null;
         this._manifestIndexLower = null;
         return null;
       }
-      if (this._manifestIndexRef === this.manifest.files && this._manifestIndexExact) {
+      const files = this.manifest.files;
+      if (
+        this._manifestIndexRef === files &&
+        this._manifestIndexLen === files.length &&
+        this._manifestIndexExact
+      ) {
         return {
           exact: this._manifestIndexExact,
           lower: this._manifestIndexLower,
@@ -1896,7 +1977,6 @@
       }
       const exact = new Map();
       const lower = new Map();
-      const files = this.manifest.files;
       for (let i = 0; i < files.length; i += 1) {
         const entry = files[i];
         if (!entry || typeof entry.path !== 'string') continue;
@@ -1914,6 +1994,7 @@
         }
       }
       this._manifestIndexRef = files;
+      this._manifestIndexLen = files.length;
       this._manifestIndexExact = exact;
       this._manifestIndexLower = lower;
       return { exact, lower };
@@ -2043,6 +2124,10 @@
         return inFlight;
       }
 
+      if (this._mountedArchives.size + this._inFlightMounts.size >= this._maxMountedArchives) {
+        throw createErrnoError(-24, `Mounted RPF archive limit reached (${this._maxMountedArchives})`);
+      }
+
       const rpfMod = this._getRpf9VfsModule();
       if (!rpfMod || typeof rpfMod.RpfArchiveVfs !== 'function') {
         throw createErrnoError(-38, 'PlayGta6Rpf9Vfs unavailable in io_worker');
@@ -2066,6 +2151,7 @@
       const mountPriority =
         options.priority === undefined ? IO_PRIORITY.NORMAL : options.priority;
 
+      const mountEpoch = this._lifecycleEpoch;
       const mountPromise = (async () => {
         const record = {
           archivePath: cleanArchive,
@@ -2094,6 +2180,10 @@
           });
           record.mounting = false;
           record.vfs = vfs;
+
+          if (this._destroyed || this._lifecycleEpoch !== mountEpoch) {
+            return record;
+          }
 
           const mountTable = this.ensureRpfMountTable();
           if (mountTable) {
@@ -2267,7 +2357,7 @@
           group.route.url,
           group.offset,
           group.length,
-          { copy: true },
+          SYNC_COPY_OPTS,
         );
         if (hotImmutableBytes !== null) {
           return hotImmutableBytes;
@@ -2309,13 +2399,12 @@
     async read(pathStr, offset, length, options = {}) {
       const priority = options.priority === undefined ? IO_PRIORITY.NORMAL : options.priority;
       const startMs = this._now();
-      let liveReadTracked = false;
+      let liveReadEpoch = -1;
 
       try {
         let bytes;
         if (isRpfVirtualPath(pathStr)) {
-          this._beginLiveRead();
-          liveReadTracked = true;
+          liveReadEpoch = this._beginLiveRead();
           bytes = await this._readRpfRange(pathStr, offset, length, priority);
         } else {
           const route = this._resolveRoute(pathStr);
@@ -2330,7 +2419,7 @@
           }
           const hotImmutableBytes =
             this.immutableCache && this._shouldUseImmutableCache(route)
-              ? this.immutableCache.tryReadSync(route.url, offset, length, { copy: true })
+              ? this.immutableCache.tryReadSync(route.url, offset, length, SYNC_COPY_OPTS)
               : null;
           if (hotImmutableBytes !== null) {
             bytes = hotImmutableBytes;
@@ -2339,12 +2428,10 @@
             this._shouldUseImmutableCache(route) &&
             this.immutableCache.hasInFlightOverlap(route.url, offset, length)
           ) {
-            this._beginLiveRead();
-            liveReadTracked = true;
+            liveReadEpoch = this._beginLiveRead();
             bytes = await this.immutableCache.read(route.url, offset, length);
           } else {
-            this._beginLiveRead();
-            liveReadTracked = true;
+            liveReadEpoch = this._beginLiveRead();
             bytes = await this._scheduledRead(this._routeToCachePath(route), offset, length, {
               priority,
               signal: options.signal || null,
@@ -2358,8 +2445,8 @@
         this._recordReadError(err);
         throw err;
       } finally {
-        if (liveReadTracked) {
-          this._endLiveRead();
+        if (liveReadEpoch !== -1) {
+          this._endLiveRead(liveReadEpoch);
         }
       }
     }
@@ -2535,11 +2622,11 @@
       });
 
       if (plan.groups.length > 0) {
-        this._beginLiveRead();
+        const liveReadEpoch = this._beginLiveRead();
         try {
           await Promise.all(groupTasks);
         } finally {
-          this._endLiveRead();
+          this._endLiveRead(liveReadEpoch);
         }
       }
 
@@ -2633,13 +2720,18 @@
         return -22; // EINVAL
       }
       if (isRpfVirtualPath(rawPath)) {
-        return this.stat(rawPath, { priority: IO_PRIORITY.CRITICAL }).then(
+        const liveReadEpoch = this._beginLiveRead();
+        return this.stat(rawPath, CRITICAL_PRIORITY_OPTS).then(
           (info) => {
+            this._endLiveRead(liveReadEpoch);
             if (!info) return -2;
             if (!info.isFile) return -21;
             return Number.isSafeInteger(info.size) && info.size >= 0 ? info.size : -2;
           },
-          (err) => mapErrorToErrno(err, -2),
+          (err) => {
+            this._endLiveRead(liveReadEpoch);
+            return mapErrorToErrno(err, -2);
+          },
         );
       }
 
@@ -2711,10 +2803,39 @@
       if (this.immutableCache) {
         const cachedMeta = this.immutableCache.getFileMetadata(route.url);
         if (cachedMeta && Number.isSafeInteger(cachedMeta.size) && cachedMeta.size >= 0) {
-          if (this._streamingStats) {
-            this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
-          }
+          if (this._streamingStats) this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
           return cachedMeta.size;
+        }
+        const neg =
+          typeof this.immutableCache._getNegative === 'function'
+            ? this.immutableCache._getNegative(route.url)
+            : null;
+        if (neg !== null) {
+          if (this.immutableCache._stats) this.immutableCache._stats.negativeHits += 1;
+          if (this._streamingStats) this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
+          return typeof neg.errno === 'number' && neg.errno < 0 ? neg.errno : -2;
+        }
+      }
+
+      // 3b. Bounded positive/negative stat cache hit & RangeCache file-size hit (0 network fetches).
+      const cachedStatSize = this._statCache.get(route.url);
+      if (cachedStatSize !== undefined) {
+        if (this._streamingStats) this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
+        return cachedStatSize;
+      }
+      const cachedNegStat = this._getNegativeStatCache(route.url);
+      if (cachedNegStat !== null) {
+        if (this._streamingStats) this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
+        return cachedNegStat.errno;
+      }
+      if (this.rangeCache) {
+        const rangeKnownSize = this._getRangeCacheFileSize(
+          this.rangeCache,
+          this._routeToCachePath(route),
+        );
+        if (rangeKnownSize !== null) {
+          if (this._streamingStats) this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
+          return rangeKnownSize;
         }
       }
 
@@ -2727,9 +2848,7 @@
           Number.isSafeInteger(entry.size) &&
           entry.size >= 0
         ) {
-          if (this._streamingStats) {
-            this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
-          }
+          if (this._streamingStats) this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
           return entry.size;
         }
       }
@@ -2740,66 +2859,91 @@
       }
       if (this._shouldUseImmutableCache(route)) {
         const immCache = this.ensureImmutableCache();
+        const liveReadEpoch = this._beginLiveRead();
         return immCache.open(route.url).then(
           (openRes) => {
+            this._endLiveRead(liveReadEpoch);
             if (!openRes || !openRes.ok) {
-              return openRes && typeof openRes.errno === 'number' && openRes.errno < 0
-                ? openRes.errno
-                : -2;
+              return openRes && typeof openRes.errno === 'number' && openRes.errno < 0 ? openRes.errno : -2;
             }
             return Number.isSafeInteger(openRes.size) && openRes.size >= 0 ? openRes.size : -38;
           },
-          (err) => mapErrorToErrno(err, -2),
+          (err) => {
+            this._endLiveRead(liveReadEpoch);
+            return mapErrorToErrno(err, -2);
+          },
         );
       }
 
       const fetchFn = this._getFetchImpl();
-      if (typeof fetchFn !== 'function') {
-        return -38; // ENOSYS
-      }
-      return (async () => {
+      if (typeof fetchFn !== 'function') return -38; // ENOSYS
+      const existingStatPromise = this._inFlightStats.get(route.url);
+      if (existingStatPromise) return existingStatPromise;
+
+      const statEpoch = this._lifecycleEpoch;
+      const cacheable = !isDumpVirtualPath(rawPath);
+      const recordStat = (val) => {
+        if (cacheable && this._lifecycleEpoch === statEpoch) {
+          if (val >= 0) this._putStatCache(route.url, val);
+          else if (val === -2 || val === -13) this._putNegativeStatCache(route.url, val);
+        }
+        return val;
+      };
+      const cancelBody = async (res) => {
+        if (res && res.body && typeof res.body.cancel === 'function') {
+          try {
+            await res.body.cancel();
+          } catch {
+            // Ignore stream cancel errors.
+          }
+        }
+      };
+      const liveReadEpoch = this._beginLiveRead();
+      const probePromise = (async () => {
         try {
           const headRes = await fetchFn(route.url, { method: 'HEAD' });
-          if (headRes.status === 404) return -2;
-          if (headRes.status === 403) return -13;
+          if (headRes.status === 404) return recordStat(-2);
+          if (headRes.status === 403) return recordStat(-13);
           if (headRes.ok) {
             const cl = getResponseHeader(headRes.headers, 'Content-Length');
             if (cl !== null && /^\d+$/.test(cl.trim())) {
               const parsed = Number(cl.trim());
-              if (Number.isSafeInteger(parsed) && parsed >= 0) {
-                return parsed;
-              }
+              if (Number.isSafeInteger(parsed) && parsed >= 0) return recordStat(parsed);
             }
           }
-          // Fallback to single 1-byte Range probe to read Content-Range total size.
-          const rangeRes = await fetchFn(route.url, {
-            method: 'GET',
-            headers: { Range: 'bytes=0-0' },
-          });
-          if (rangeRes.status === 404) return -2;
-          if (rangeRes.status === 403) return -13;
+          const rangeRes = await fetchFn(route.url, { method: 'GET', headers: { Range: 'bytes=0-0' } });
+          if (rangeRes.status === 404 || rangeRes.status === 403) {
+            await cancelBody(rangeRes);
+            return recordStat(rangeRes.status === 403 ? -13 : -2);
+          }
           if (rangeRes.status === 416 || rangeRes.status === 206) {
             const cr = parseContentRangeHeader(getResponseHeader(rangeRes.headers, 'Content-Range'));
-            if (cr && Number.isSafeInteger(cr.total) && cr.total >= 0) {
-              return cr.total;
-            }
+            await cancelBody(rangeRes);
+            if (cr && Number.isSafeInteger(cr.total) && cr.total >= 0) return recordStat(cr.total);
           }
           if (rangeRes.status === 200) {
             const cl = getResponseHeader(rangeRes.headers, 'Content-Length');
             if (cl !== null && /^\d+$/.test(cl.trim())) {
               const parsed = Number(cl.trim());
               if (Number.isSafeInteger(parsed) && parsed >= 0) {
-                return parsed;
+                await cancelBody(rangeRes);
+                return recordStat(parsed);
               }
             }
             const buf = await rangeRes.arrayBuffer();
-            return buf.byteLength;
+            return recordStat(buf.byteLength);
           }
+          await cancelBody(rangeRes);
           return -38;
         } catch (err) {
           return mapErrorToErrno(err, -5);
+        } finally {
+          this._endLiveRead(liveReadEpoch);
+          if (this._inFlightStats.get(route.url) === probePromise) this._inFlightStats.delete(route.url);
         }
       })();
+      this._inFlightStats.set(route.url, probePromise);
+      return probePromise;
     }
 
     async listDir(pathStr, options = {}) {
@@ -2820,25 +2964,176 @@
       return record.vfs.listDir(parsed.innerPath);
     }
 
-    async openHandle(rawPath, options = {}) {
-      const probeOnOpen = options.probeOnOpen !== false;
-      const modeStr = typeof options.mode === 'string' ? options.mode.trim().toLowerCase() : '';
-      const wantsWrite = Boolean(
-        options.write ||
-        options.create ||
-        options.append ||
-        modeStr === 'w' ||
-        modeStr === 'wb' ||
-        modeStr === 'a' ||
-        modeStr === 'ab' ||
-        modeStr === 'write' ||
-        modeStr === 'create' ||
-        modeStr === 'append' ||
-        modeStr === 'w+' ||
-        modeStr === 'r+' ||
-        modeStr === 'a+',
-      );
+    _commitRpfHandle(rawPath, parsed, record) {
+      const mountTable = this.ensureRpfMountTable();
+      const resolved = mountTable ? mountTable.resolve(parsed.mountPath) : null;
+      const stat = resolved ? resolved.stat : record.vfs.stat(parsed.innerPath);
 
+      if (!stat) {
+        return -2; // ENOENT
+      }
+      if (!stat.isFile) {
+        return -21; // EISDIR
+      }
+
+      const handle = this._allocateHandleId();
+      if (handle < 0) {
+        return handle;
+      }
+
+      const vfs = resolved ? resolved.vfs : record.vfs;
+      const innerPath = resolved ? resolved.archivePath : stat.path;
+      const mountRecord =
+        (vfs.archivePath && this._mountedArchives.get(vfs.archivePath.toLowerCase())) || record;
+
+      this._handles.set(handle, {
+        kind: 'rpf',
+        rawPath,
+        archivePath: parsed.archivePath,
+        innerPath,
+        mountPath: parsed.mountPath,
+        vfs,
+        mountRecord,
+        size: stat.size,
+      });
+      return handle;
+    }
+
+    async _openHandleRpfAsync(rawPath, parsed) {
+      const openEpoch = this._lifecycleEpoch;
+      const liveReadEpoch = this._beginLiveRead();
+      try {
+        let record;
+        try {
+          record = await this.ensureRpfMounted(parsed.archivePath, CRITICAL_PRIORITY_OPTS);
+        } catch (err) {
+          return mapErrorToErrno(err, -2);
+        }
+        if (this._destroyed || this._lifecycleEpoch !== openEpoch) {
+          return -1;
+        }
+        return this._commitRpfHandle(rawPath, parsed, record);
+      } finally {
+        this._endLiveRead(liveReadEpoch);
+      }
+    }
+
+    _commitDirectHandle(
+      route,
+      cleanPath,
+      cachePath,
+      useImmutableCache,
+      wholeFileBytes,
+      wholeFilePending,
+      resolvedSize,
+      retainedWholeUrl,
+    ) {
+      const handle = this._allocateHandleId();
+      if (handle < 0) {
+        if (retainedWholeUrl !== null) this._releaseWholeFile(retainedWholeUrl);
+        return handle;
+      }
+      this._handles.set(handle, {
+        kind: 'direct',
+        path: cleanPath,
+        cachePath,
+        mount: route.mount,
+        url: route.url,
+        useImmutableCache,
+        wholeFileBytes,
+        wholeFilePending,
+        size: resolvedSize,
+      });
+      return handle;
+    }
+
+    async _openHandleDirectAsync(
+      route,
+      cleanPath,
+      cachePath,
+      manifestLookup,
+      useImmutableCache,
+      probeOnOpen,
+      resolvedSize,
+      wholeFileBytes,
+      wholeFilePending,
+      alreadyProbed,
+      needWholeFileFetch,
+    ) {
+      const openEpoch = this._lifecycleEpoch;
+      const liveReadEpoch = this._beginLiveRead();
+      let retainedWholeUrl = null;
+      try {
+        if (needWholeFileFetch) {
+          const wfRes = await this._fetchWholeFile(route.url, cleanPath, resolvedSize);
+          if (this._destroyed || this._lifecycleEpoch !== openEpoch) return -1;
+          if (!wfRes.ok) return typeof wfRes.errno === 'number' && wfRes.errno < 0 ? wfRes.errno : -2;
+          if (wfRes.buffered) {
+            const rec = this._tryRetainWholeFile(route.url, wfRes.bytes, wfRes.size);
+            if (rec) {
+              wholeFileBytes = rec.bytes;
+              resolvedSize = rec.size;
+              alreadyProbed = true;
+              retainedWholeUrl = route.url;
+            } else {
+              if (Number.isSafeInteger(wfRes.size)) resolvedSize = wfRes.size;
+              alreadyProbed = Boolean(wfRes.probed);
+            }
+          } else {
+            if (Number.isSafeInteger(wfRes.size)) resolvedSize = wfRes.size;
+            alreadyProbed = Boolean(wfRes.probed);
+          }
+        }
+        if (wholeFileBytes === null && !wholeFilePending) {
+          if (useImmutableCache) {
+            const immCache = this.ensureImmutableCache();
+            if (manifestLookup.known === true) {
+              immCache.setFileMetadata(route.url, resolvedSize);
+            } else if (probeOnOpen && !alreadyProbed) {
+              const openRes = await immCache.open(route.url);
+              if (this._destroyed || this._lifecycleEpoch !== openEpoch) return -1;
+              if (!openRes.ok) return typeof openRes.errno === 'number' && openRes.errno < 0 ? openRes.errno : -2;
+              if (Number.isSafeInteger(openRes.size)) resolvedSize = openRes.size;
+            } else if (resolvedSize === null) {
+              const cachedSize = immCache.getFileSize(route.url);
+              if (Number.isSafeInteger(cachedSize)) resolvedSize = cachedSize;
+            }
+          } else {
+            try {
+              this.ensureRangeCache();
+            } catch {
+              return -19; // ENODEV
+            }
+            if (manifestLookup.known === null && probeOnOpen && !alreadyProbed) {
+              try {
+                await this._scheduledRead(cachePath, 0, 1, CRITICAL_PRIORITY_OPTS);
+              } catch (err) {
+                return mapErrorToErrno(err, -2);
+              }
+              if (this._destroyed || this._lifecycleEpoch !== openEpoch) return -1;
+            }
+          }
+        }
+        if (this._destroyed || this._lifecycleEpoch !== openEpoch) {
+          if (retainedWholeUrl !== null) this._releaseWholeFile(retainedWholeUrl);
+          return -1;
+        }
+        return this._commitDirectHandle(
+          route,
+          cleanPath,
+          cachePath,
+          useImmutableCache,
+          wholeFileBytes,
+          wholeFilePending,
+          resolvedSize,
+          retainedWholeUrl,
+        );
+      } finally {
+        this._endLiveRead(liveReadEpoch);
+      }
+    }
+
+    _openHandleFast(rawPath, probeOnOpen, wantsWrite, appendMode, bufferedMode) {
       if (wantsWrite) {
         const dumpRoute = resolveDumpWriteRoute(rawPath, {
           allowDumpWrites: this.allowDumpWrites,
@@ -2848,15 +3143,11 @@
           this._dumpWriteStats.dumpWriteErrors += 1;
           return dumpRoute.errno;
         }
-        const handle = this._nextHandle;
-        this._nextHandle += 1;
-        const appendMode = Boolean(
-          options.append ||
-          modeStr === 'a' ||
-          modeStr === 'ab' ||
-          modeStr === 'a+' ||
-          modeStr === 'append',
-        );
+        const handle = this._allocateHandleId();
+        if (handle < 0) {
+          this._dumpWriteStats.dumpWriteErrors += 1;
+          return handle;
+        }
         this._handles.set(handle, {
           kind: 'dump_write',
           path: dumpRoute.relPath,
@@ -2864,8 +3155,8 @@
           url: dumpRoute.url,
           appendUrl: dumpRoute.appendUrl,
           writable: true,
-          buffered: Boolean(options.buffered),
-          appendOnFirstFlush: appendMode,
+          buffered: Boolean(bufferedMode),
+          appendOnFirstFlush: Boolean(appendMode),
           hasFlushed: false,
           bytesWritten: 0,
           pendingChunks: [],
@@ -2886,54 +3177,17 @@
         } catch (err) {
           return mapErrorToErrno(err, -22);
         }
-
-        let record;
-        try {
-          record = await this.ensureRpfMounted(parsed.archivePath, {
-            priority: IO_PRIORITY.CRITICAL,
-          });
-        } catch (err) {
-          return mapErrorToErrno(err, -2);
+        if (this._handles.size >= this._maxOpenHandles) return -24; // EMFILE
+        const existingArchive = this._mountedArchives.get(parsed.archivePath.toLowerCase());
+        if (existingArchive && existingArchive.vfs) {
+          return this._commitRpfHandle(rawPath, parsed, existingArchive);
         }
-
-        const mountTable = this.ensureRpfMountTable();
-        const resolved = mountTable ? mountTable.resolve(parsed.mountPath) : null;
-        const stat = resolved ? resolved.stat : record.vfs.stat(parsed.innerPath);
-
-        if (!stat) {
-          return -2; // ENOENT
-        }
-        if (!stat.isFile) {
-          return -21; // EISDIR
-        }
-
-        const vfs = resolved ? resolved.vfs : record.vfs;
-        const innerPath = resolved ? resolved.archivePath : stat.path;
-        const mountRecord =
-          (vfs.archivePath && this._mountedArchives.get(vfs.archivePath.toLowerCase())) || record;
-
-        const handle = this._nextHandle;
-        this._nextHandle += 1;
-        this._handles.set(handle, {
-          kind: 'rpf',
-          rawPath,
-          archivePath: parsed.archivePath,
-          innerPath,
-          mountPath: parsed.mountPath,
-          vfs,
-          mountRecord,
-          size: stat.size,
-        });
-        return handle;
+        return this._openHandleRpfAsync(rawPath, parsed);
       }
 
       const route = this._resolveRoute(rawPath);
-      if (!route.ok) {
-        return -22; // EINVAL
-      }
-      if (route.bcpackDisabled) {
-        return -2; // ENOENT
-      }
+      if (!route.ok) return -22; // EINVAL
+      if (route.bcpackDisabled) return -2; // ENOENT
 
       const cleanPath = route.relPath;
       const cachePath = this._routeToCachePath(route);
@@ -2943,9 +3197,8 @@
         route.mount === 'data' && !skipManifest
           ? this._findManifestEntry(cleanPath)
           : { known: null, entry: null };
-      if (manifestLookup.known === false) {
-        return -2; // ENOENT
-      }
+      if (manifestLookup.known === false) return -2; // ENOENT
+      if (this._handles.size >= this._maxOpenHandles) return -24; // EMFILE
 
       const useImmutableCache = this._shouldUseImmutableCache(route);
       const useWholeFileBuffer = this._shouldUseWholeFileBuffer(route);
@@ -2956,14 +3209,23 @@
       let wholeFileBytes = null;
       let wholeFilePending = false;
       let alreadyProbed = false;
+      let retainedWholeUrl = null;
 
-      if (useWholeFileBuffer || (this._pgimHandoffStore && this._wholeFileBufferEnabled && this._wholeFileMaxBytes > 0 && !route.isRpf && isWholeFileBufferedPath(cleanPath))) {
+      if (
+        useWholeFileBuffer ||
+        (this._pgimHandoffStore &&
+          this._wholeFileBufferEnabled &&
+          this._wholeFileMaxBytes > 0 &&
+          !route.isRpf &&
+          isWholeFileBufferedPath(cleanPath))
+      ) {
         const existingWhole = this._activeWholeFiles.get(route.url);
         if (existingWhole) {
           const rec = this._retainWholeFile(route.url, existingWhole.bytes, existingWhole.size);
           wholeFileBytes = rec.bytes;
           resolvedSize = rec.size;
           alreadyProbed = true;
+          retainedWholeUrl = route.url;
         } else if (this._pgimHandoffStore && isWholeFileBufferedPath(cleanPath)) {
           const handoff = this._pgimHandoffStore.consume(route.url);
           if (handoff) {
@@ -2976,32 +3238,19 @@
               wholeFileBytes = rec.bytes;
               resolvedSize = rec.size;
               alreadyProbed = true;
-              if (this.immutableCache) {
-                this.immutableCache.setFileMetadata(route.url, handoff.size);
-              }
+              retainedWholeUrl = route.url;
+              if (this.immutableCache) this.immutableCache.setFileMetadata(route.url, handoff.size);
             }
           }
         }
         if (wholeFileBytes === null && useWholeFileBuffer) {
           if (probeOnOpen) {
-            const wfRes = await this._fetchWholeFile(route.url, cleanPath, resolvedSize);
-            if (!wfRes.ok) {
-              return typeof wfRes.errno === 'number' && wfRes.errno < 0 ? wfRes.errno : -2;
-            }
-            if (wfRes.buffered) {
-              const rec = this._retainWholeFile(route.url, wfRes.bytes, wfRes.size);
-              wholeFileBytes = rec.bytes;
-              resolvedSize = rec.size;
-              alreadyProbed = true;
-            } else {
-              if (Number.isSafeInteger(wfRes.size)) {
-                resolvedSize = wfRes.size;
-              }
-              alreadyProbed = Boolean(wfRes.probed);
-            }
-          } else {
-            wholeFilePending = true;
+            return this._openHandleDirectAsync(
+              route, cleanPath, cachePath, manifestLookup, useImmutableCache, probeOnOpen,
+              resolvedSize, wholeFileBytes, wholeFilePending, alreadyProbed, true,
+            );
           }
+          wholeFilePending = true;
         }
       }
 
@@ -3011,50 +3260,82 @@
           if (manifestLookup.known === true) {
             immCache.setFileMetadata(route.url, resolvedSize);
           } else if (probeOnOpen && !alreadyProbed) {
-            const openRes = await immCache.open(route.url);
-            if (!openRes.ok) {
-              return typeof openRes.errno === 'number' && openRes.errno < 0 ? openRes.errno : -2;
-            }
-            if (Number.isSafeInteger(openRes.size)) {
-              resolvedSize = openRes.size;
+            const existingMeta =
+              typeof immCache._touchMeta === 'function'
+                ? immCache._touchMeta(route.url)
+                : immCache.getFileMetadata(route.url);
+            if (existingMeta !== null && existingMeta !== undefined) {
+              if (immCache._stats) immCache._stats.metaHits += 1;
+              if (Number.isSafeInteger(existingMeta.size)) resolvedSize = existingMeta.size;
+            } else {
+              const neg =
+                typeof immCache._getNegative === 'function' ? immCache._getNegative(route.url) : null;
+              if (neg !== null) {
+                if (immCache._stats) immCache._stats.negativeHits += 1;
+                return typeof neg.errno === 'number' && neg.errno < 0 ? neg.errno : -2;
+              }
+              return this._openHandleDirectAsync(
+                route, cleanPath, cachePath, manifestLookup, useImmutableCache, probeOnOpen,
+                resolvedSize, wholeFileBytes, wholeFilePending, alreadyProbed, false,
+              );
             }
           } else if (resolvedSize === null) {
             const cachedSize = immCache.getFileSize(route.url);
-            if (Number.isSafeInteger(cachedSize)) {
-              resolvedSize = cachedSize;
-            }
+            if (Number.isSafeInteger(cachedSize)) resolvedSize = cachedSize;
           }
         } else {
           try {
             this.ensureRangeCache();
           } catch {
+            if (retainedWholeUrl !== null) this._releaseWholeFile(retainedWholeUrl);
             return -19; // ENODEV
           }
-
           if (manifestLookup.known === null && probeOnOpen && !alreadyProbed) {
-            try {
-              await this._scheduledRead(cachePath, 0, 1, { priority: IO_PRIORITY.CRITICAL });
-            } catch (err) {
-              return mapErrorToErrno(err, -2);
-            }
+            return this._openHandleDirectAsync(
+              route, cleanPath, cachePath, manifestLookup, useImmutableCache, probeOnOpen,
+              resolvedSize, wholeFileBytes, wholeFilePending, alreadyProbed, false,
+            );
           }
         }
       }
 
-      const handle = this._nextHandle;
-      this._nextHandle += 1;
-      this._handles.set(handle, {
-        kind: 'direct',
-        path: cleanPath,
-        cachePath,
-        mount: route.mount,
-        url: route.url,
-        useImmutableCache,
-        wholeFileBytes,
-        wholeFilePending,
-        size: resolvedSize,
-      });
-      return handle;
+      return this._commitDirectHandle(
+        route, cleanPath, cachePath, useImmutableCache, wholeFileBytes, wholeFilePending, resolvedSize, retainedWholeUrl,
+      );
+    }
+
+    async openHandle(rawPath, options = {}) {
+      const probeOnOpen = options.probeOnOpen !== false;
+      const modeStr = typeof options.mode === 'string' ? options.mode.trim().toLowerCase() : '';
+      const wantsWrite = Boolean(
+        options.write ||
+        options.create ||
+        options.append ||
+        modeStr === 'w' ||
+        modeStr === 'wb' ||
+        modeStr === 'a' ||
+        modeStr === 'ab' ||
+        modeStr === 'write' ||
+        modeStr === 'create' ||
+        modeStr === 'append' ||
+        modeStr === 'w+' ||
+        modeStr === 'r+' ||
+        modeStr === 'a+',
+      );
+      const appendMode = Boolean(
+        options.append ||
+        modeStr === 'a' ||
+        modeStr === 'ab' ||
+        modeStr === 'a+' ||
+        modeStr === 'append',
+      );
+      return this._openHandleFast(
+        rawPath,
+        probeOnOpen,
+        wantsWrite,
+        appendMode,
+        Boolean(options.buffered),
+      );
     }
 
     _getRangeCacheFileSize(cache, cacheKey) {
@@ -3190,9 +3471,12 @@
         !entry.wholeFilePending &&
         this.immutableCache
       ) {
-        const syncBytes = this.immutableCache.tryReadSync(entry.url, offset, reqLen, {
-          copy: false,
-        });
+        const syncBytes = this.immutableCache.tryReadSync(
+          entry.url,
+          offset,
+          reqLen,
+          SYNC_NO_COPY_OPTS,
+        );
         if (syncBytes !== null) {
           if (entry.size === null) {
             const learnedSize = this.immutableCache.getFileSize(entry.url);
@@ -3244,12 +3528,11 @@
         return new Uint8Array(0);
       }
       const startMs = this._now();
-      let liveReadTracked = false;
+      let liveReadEpoch = -1;
       try {
         let bytes;
         if (entry.kind === 'rpf') {
-          this._beginLiveRead();
-          liveReadTracked = true;
+          liveReadEpoch = this._beginLiveRead();
           bytes = await this._readFromMountedRpf(
             entry.mountRecord,
             entry.innerPath,
@@ -3260,8 +3543,7 @@
         } else {
           if (entry.wholeFilePending) {
             entry.wholeFilePending = false;
-            this._beginLiveRead();
-            liveReadTracked = true;
+            liveReadEpoch = this._beginLiveRead();
             const wfRes = await this._fetchWholeFile(entry.url, entry.path, entry.size);
             if (!wfRes.ok) {
               throw createErrnoError(
@@ -3270,9 +3552,13 @@
               );
             }
             if (wfRes.buffered) {
-              const rec = this._retainWholeFile(entry.url, wfRes.bytes, wfRes.size);
-              entry.wholeFileBytes = rec.bytes;
-              entry.size = rec.size;
+              const rec = this._tryRetainWholeFile(entry.url, wfRes.bytes, wfRes.size);
+              if (rec) {
+                entry.wholeFileBytes = rec.bytes;
+                entry.size = rec.size;
+              } else if (Number.isSafeInteger(wfRes.size)) {
+                entry.size = wfRes.size;
+              }
             } else if (Number.isSafeInteger(wfRes.size)) {
               entry.size = wfRes.size;
             }
@@ -3288,9 +3574,8 @@
             }
             this._wholeFileStats.bytesServedFromCache += bytes.byteLength;
           } else if (entry.useImmutableCache) {
-            if (!liveReadTracked) {
-              this._beginLiveRead();
-              liveReadTracked = true;
+            if (liveReadEpoch === -1) {
+              liveReadEpoch = this._beginLiveRead();
             }
             const immCache = this.ensureImmutableCache();
             bytes = await immCache.read(entry.url, offset, reqLen);
@@ -3301,13 +3586,15 @@
               }
             }
           } else {
-            if (!liveReadTracked) {
-              this._beginLiveRead();
-              liveReadTracked = true;
+            if (liveReadEpoch === -1) {
+              liveReadEpoch = this._beginLiveRead();
             }
-            bytes = await this._scheduledRead(entry.cachePath || entry.path, offset, reqLen, {
-              priority: IO_PRIORITY.CRITICAL,
-            });
+            bytes = await this._scheduledRead(
+              entry.cachePath || entry.path,
+              offset,
+              reqLen,
+              CRITICAL_PRIORITY_OPTS,
+            );
           }
         }
         this._recordReadSuccess(bytes ? bytes.byteLength : 0, Math.max(0, this._now() - startMs));
@@ -3316,8 +3603,8 @@
         this._recordReadError(err);
         throw err;
       } finally {
-        if (liveReadTracked) {
-          this._endLiveRead();
+        if (liveReadEpoch !== -1) {
+          this._endLiveRead(liveReadEpoch);
         }
       }
     }
@@ -3334,9 +3621,15 @@
       }
       const targetUrl = useAppend ? appendUrl : url;
       const body =
-        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        !isSharedArrayBufferBacking(bytes.buffer) &&
+        bytes.byteOffset === 0 &&
+        bytes.byteLength === bytes.buffer.byteLength
           ? bytes
-          : bytes.slice();
+          : (() => {
+              const copy = new Uint8Array(bytes.byteLength);
+              copy.set(bytes);
+              return copy;
+            })();
       let res;
       try {
         res = await fetchFn(targetUrl, {
@@ -3647,15 +3940,7 @@
       };
     }
 
-    async detachMailbox() {
-      if (this._mailboxHost) {
-        const prev = this._mailboxHost;
-        this._mailboxHost = null;
-        this._mailboxLanes = 0;
-        await prev.stop();
-      } else {
-        this._mailboxLanes = 0;
-      }
+    _clearHandlesAndWholeFiles() {
       for (const entry of this._handles.values()) {
         if (entry && entry.wholeFileBytes) {
           entry.wholeFileBytes = null;
@@ -3664,14 +3949,135 @@
       this._handles.clear();
       this._activeWholeFiles.clear();
       this._inFlightWholeFiles.clear();
-      this._activeLiveReads = 0;
-      const store = this.immutableCache && this.immutableCache._opfsStore;
-      if (store && typeof store.setActiveReadCount === 'function') {
-        store.setActiveReadCount(0);
-      }
+      this._inFlightStats.clear();
       if (this._pgimHandoffStore) {
         this._pgimHandoffStore.clear();
       }
+    }
+
+    _resetTelemetryCounters() {
+      this._wholeFileStats = {
+        pgimFullFetches: 0,
+        wholeFileFetches: 0,
+        hits: 0,
+        fallbacks: 0,
+        releases: 0,
+        bytesFetched: 0,
+        bytesServedFromCache: 0,
+      };
+      this._dumpWriteStats = {
+        dumpWritesCompleted: 0,
+        dumpBytesWritten: 0,
+        dumpWriteErrors: 0,
+        dumpHandlesOpened: 0,
+        dumpFlushesCompleted: 0,
+      };
+      this._streamingStats = emptyStreamingStats();
+      this._countedErrors = new WeakSet();
+      this._rpfMountErrors = 0;
+      if (this._pgimHandoffStore) {
+        this._pgimHandoffStore.resetStats();
+      }
+    }
+
+    async detachMailbox() {
+      this._mailboxAttachGen += 1;
+      this._lifecycleEpoch += 1;
+      if (this._mailboxHost) {
+        const prev = this._mailboxHost;
+        this._mailboxHost = null;
+        this._mailboxLanes = 0;
+        if (typeof prev.destroy === 'function') {
+          await prev.destroy();
+        } else if (typeof prev.stop === 'function') {
+          await prev.stop();
+        }
+      } else {
+        this._mailboxLanes = 0;
+      }
+      this._clearHandlesAndWholeFiles();
+      this._resetLiveReads();
+    }
+
+    _clearTransientState() {
+      this._clearHandlesAndWholeFiles();
+      this._statCache.clear();
+      this._negativeStatCache.clear();
+      this._mountedArchives.clear();
+      this._inFlightMounts.clear();
+      this._manifestIndexRef = null;
+      this._manifestIndexLen = -1;
+      this._manifestIndexExact = null;
+      this._manifestIndexLower = null;
+    }
+
+    reset() {
+      this._destroyed = false;
+      this._lifecycleEpoch += 1;
+      this.cancelPrefetch({ abortInFlight: true });
+      this._prefetchPromise = null;
+      this._prefetchAbortController = null;
+      this._clearTransientState();
+      this._nextHandle = 1;
+      this._resetLiveReads();
+      this._resetTelemetryCounters();
+
+      for (const sub of [this.immutableCache, this.rangeCache, this.scheduler]) {
+        if (!sub) continue;
+        if (typeof sub.reset === 'function') sub.reset();
+        else if (typeof sub.clear === 'function') sub.clear();
+      }
+      if (this.immutableCache) this._bindOpfsReadPriority(this.immutableCache);
+      if (this.rpfMountTable) {
+        if (typeof this.rpfMountTable.clear === 'function') {
+          this.rpfMountTable.clear();
+        } else if (this._ownsRpfMountTable) {
+          const rpfMod = this._getRpf9VfsModule();
+          this.rpfMountTable =
+            rpfMod && typeof rpfMod.RpfVfsMountTable === 'function' ? new rpfMod.RpfVfsMountTable() : null;
+        }
+      }
+      if (this._mailboxHost && typeof this._mailboxHost.resetStats === 'function') {
+        this._mailboxHost.resetStats();
+      }
+    }
+
+    async destroy() {
+      this._destroyed = true;
+      this._lifecycleEpoch += 1;
+      this._mailboxAttachGen += 1;
+      this.cancelPrefetch({ abortInFlight: true });
+      this._prefetchPromise = null;
+      this._prefetchAbortController = null;
+      await this.detachMailbox();
+      this._clearTransientState();
+      this.manifest = null;
+
+      if (this.immutableCache) {
+        this._unbindOpfsReadPriority(this.immutableCache);
+        if (this._ownsImmutableCache && typeof this.immutableCache.destroy === 'function') {
+          this.immutableCache.destroy();
+        }
+        this.immutableCache = null;
+      }
+      if (this.rangeCache) {
+        if (!this._customRangeCacheProvided && typeof this.rangeCache.destroy === 'function') {
+          this.rangeCache.destroy();
+        }
+        this.rangeCache = null;
+      }
+      if (this.scheduler) {
+        if (this._ownsScheduler && typeof this.scheduler.destroy === 'function') {
+          this.scheduler.destroy();
+        }
+        this.scheduler = null;
+      }
+      if (this.rpfMountTable && typeof this.rpfMountTable.clear === 'function') {
+        this.rpfMountTable.clear();
+      }
+      this.rpfMountTable = null;
+      this._resetLiveReads();
+      this._resetTelemetryCounters();
     }
 
     _createMailboxHostBinding(mailboxMod, options = {}) {
@@ -3683,76 +4089,183 @@
       class IoWorkerMailboxHost extends BaseHost {
         constructor(sab, opts) {
           super(sab, opts);
+          this._hostDestroyed = false;
+          this._ioLiveReadEpoch = -1;
           this._ioReadEntry = null;
           this._ioReadStartMs = 0;
+          this._ioReadReqLen = 0;
           this._ioReadImmCache = null;
           this._ioReadRangeCache = null;
           this._ioReadCacheKey = null;
+          this._ioOpenPath = null;
+          this._ioWriteLen = 0;
 
-          this._onOpenAsyncDone = (handle) => {
-            this._finishOpenResult(handle);
+          this._onOpenAsyncDone = (handle) => this._finishAsyncOpen(handle);
+          this._onOpenAsyncErr = (err) => this._finishAsyncOpenErr(err);
+          this._onStatAsyncDone = (res) => {
+            if (this._isShutdownOrDestroyed()) this._finalizeTiming();
+            else this._finishStatResult(res);
           };
-          this._onStatAsyncDone = (sizeOrErrno) => {
-            this._finishStatResult(sizeOrErrno);
+          this._onStatAsyncErr = (err) => {
+            if (this._isShutdownOrDestroyed()) this._finalizeTiming();
+            else this.completeResponse(mapErrorToErrno(err, -2), HttpfsStatus.Error);
           };
-          this._onImmReadOk = (written) => {
-            const entry = this._ioReadEntry;
-            const immCache = this._ioReadImmCache;
-            const startMs = this._ioReadStartMs;
-            this._ioReadEntry = null;
-            this._ioReadImmCache = null;
-            if (entry && entry.size === null && immCache) {
-              const learnedSize = immCache.getFileSize(entry.url);
-              if (Number.isSafeInteger(learnedSize)) {
-                entry.size = learnedSize;
-              }
+          this._onImmReadOk = (written) => this._finishAsyncReadOk(written, false);
+          this._onImmReadErr = (err) => this._finishAsyncReadErr(err);
+          this._onRangeReadOk = (written) => this._finishAsyncReadOk(written, true);
+          this._onRangeReadErr = (err) => this._finishAsyncReadErr(err);
+          this._onWriteOk = (res) => this._finishAsyncWriteOk(res);
+          this._onWriteErr = (err) => this._finishAsyncWriteErr(err);
+        }
+
+        _isShutdownOrDestroyed() {
+          return this._hostDestroyed || Atomics.load(this._statusView, 0) === HttpfsStatus.Shutdown;
+        }
+
+        _releaseLiveRead() {
+          const epoch = this._ioLiveReadEpoch;
+          if (epoch !== -1) {
+            this._ioLiveReadEpoch = -1;
+            controller._endLiveRead(epoch);
+          }
+        }
+
+        _finishAsyncOpen(handle) {
+          const openPath = this._ioOpenPath;
+          this._ioOpenPath = null;
+          if (this._isShutdownOrDestroyed()) {
+            if (typeof handle === 'number' && Number.isInteger(handle) && handle >= 0) {
+              controller.closeHandle(handle);
             }
-            controller._recordReadSuccess(written, Math.max(0, controller._now() - startMs));
-            this.completeResponse(written, HttpfsStatus.ResponseReady);
-            controller._endLiveRead();
-          };
-          this._onImmReadErr = (err) => {
-            this._ioReadEntry = null;
-            this._ioReadImmCache = null;
-            controller._recordReadError(err);
-            this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
-            controller._endLiveRead();
-          };
-          this._onRangeReadOk = (written) => {
-            const entry = this._ioReadEntry;
-            const rangeCache = this._ioReadRangeCache;
-            const cacheKey = this._ioReadCacheKey;
-            const startMs = this._ioReadStartMs;
-            this._ioReadEntry = null;
-            this._ioReadRangeCache = null;
-            this._ioReadCacheKey = null;
-            const n = Number.isInteger(written) && written >= 0 ? written : 0;
-            if (entry && entry.size === null && rangeCache) {
-              const learnedSize = controller._getRangeCacheFileSize(rangeCache, cacheKey);
-              if (Number.isSafeInteger(learnedSize)) {
-                entry.size = learnedSize;
-              }
+            this._finalizeTiming();
+            return;
+          }
+          this._finishOpenResult(handle, openPath);
+        }
+
+        _finishAsyncOpenErr(err) {
+          this._ioOpenPath = null;
+          if (this._isShutdownOrDestroyed()) this._finalizeTiming();
+          else this.completeResponse(mapErrorToErrno(err, -2), HttpfsStatus.Error);
+        }
+
+        _finishAsyncReadOk(written, isRange) {
+          const entry = this._ioReadEntry;
+          const immCache = this._ioReadImmCache;
+          const rangeCache = this._ioReadRangeCache;
+          const cacheKey = this._ioReadCacheKey;
+          const startMs = this._ioReadStartMs;
+          const reqLen = this._ioReadReqLen;
+          this._ioReadEntry = null;
+          this._ioReadImmCache = null;
+          this._ioReadRangeCache = null;
+          this._ioReadCacheKey = null;
+          this._ioReadReqLen = 0;
+          try {
+            if (this._isShutdownOrDestroyed()) {
+              this._finalizeTiming();
+              return;
             }
-            controller._streamingStats.rangeCacheReadIntoHits += 1;
+            if (typeof written === 'number' && Number.isFinite(written) && written < 0) {
+              this.completeResponse(Math.trunc(written), HttpfsStatus.Error);
+              return;
+            }
+            const n =
+              typeof written === 'number' && Number.isFinite(written) && written >= 0
+                ? Math.min(Math.trunc(written), reqLen)
+                : 0;
+            if (entry && entry.size === null) {
+              const learnedSize = isRange
+                ? rangeCache && controller._getRangeCacheFileSize(rangeCache, cacheKey)
+                : immCache && immCache.getFileSize(entry.url);
+              if (Number.isSafeInteger(learnedSize)) entry.size = learnedSize;
+            }
+            if (isRange) controller._streamingStats.rangeCacheReadIntoHits += 1;
             controller._recordReadSuccess(n, Math.max(0, controller._now() - startMs));
             this.completeResponse(n, HttpfsStatus.ResponseReady);
-            controller._endLiveRead();
-          };
-          this._onRangeReadErr = (err) => {
-            this._ioReadEntry = null;
-            this._ioReadRangeCache = null;
-            this._ioReadCacheKey = null;
+          } finally {
+            this._releaseLiveRead();
+          }
+        }
+
+        _finishAsyncReadErr(err) {
+          this._ioReadEntry = null;
+          this._ioReadImmCache = null;
+          this._ioReadRangeCache = null;
+          this._ioReadCacheKey = null;
+          this._ioReadReqLen = 0;
+          try {
             controller._recordReadError(err);
+            if (this._isShutdownOrDestroyed()) {
+              this._finalizeTiming();
+              return;
+            }
             this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
-            controller._endLiveRead();
-          };
+          } finally {
+            this._releaseLiveRead();
+          }
+        }
+
+        _finishAsyncWriteOk(res) {
+          const writeLen = this._ioWriteLen;
+          this._ioWriteLen = 0;
+          if (this._isShutdownOrDestroyed()) {
+            this._finalizeTiming();
+            return true;
+          }
+          const written = res && typeof res.bytesWritten === 'number' ? res.bytesWritten : writeLen;
+          this.completeResponse(written, HttpfsStatus.ResponseReady);
+          return true;
+        }
+
+        _finishAsyncWriteErr(err) {
+          this._ioWriteLen = 0;
+          if (this._isShutdownOrDestroyed()) {
+            this._finalizeTiming();
+            return true;
+          }
+          this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
+          return true;
+        }
+
+        _failSyncWrite(errno) {
+          controller._dumpWriteStats.dumpWriteErrors += 1;
+          this.completeResponse(errno, HttpfsStatus.Error);
+          this._stats.syncFastPathHits += 1;
+          if (typeof this._slotSyncFastPathHits === 'number') this._slotSyncFastPathHits += 1;
+          return true;
+        }
+
+        completeResponse(result, status) {
+          if (this._isShutdownOrDestroyed()) {
+            this._finalizeTiming();
+            return;
+          }
+          return super.completeResponse(result, status);
+        }
+
+        stop() {
+          this._hostDestroyed = true;
+          this._releaseLiveRead();
+          const hadInFlight = Boolean(this._inFlight);
+          const stopPromise = super.stop();
+          if (hadInFlight && stopPromise && typeof stopPromise.catch === 'function') {
+            stopPromise.catch(() => {});
+            return Promise.resolve();
+          }
+          return stopPromise;
         }
 
         destroy() {
+          this._hostDestroyed = true;
+          this._releaseLiveRead();
           this._ioReadEntry = null;
           this._ioReadImmCache = null;
           this._ioReadRangeCache = null;
           this._ioReadCacheKey = null;
+          this._ioReadReqLen = 0;
+          this._ioOpenPath = null;
+          this._ioWriteLen = 0;
           return super.destroy();
         }
 
@@ -3814,15 +4327,18 @@
           const writeFlag = (openFlagsLo & 1) !== 0;
           const appendFlag = (openFlagsLo & 2) !== 0;
 
-          const pending = controller.openHandle(rawPath, {
+          const pending = controller._openHandleFast(
+            rawPath,
             probeOnOpen,
-            write: writeFlag,
-            append: appendFlag,
-          });
+            writeFlag,
+            appendFlag,
+            false,
+          );
           if (pending && typeof pending.then === 'function') {
-            return pending.then(this._onOpenAsyncDone);
+            this._ioOpenPath = rawPath;
+            return pending.then(this._onOpenAsyncDone, this._onOpenAsyncErr);
           }
-          this._finishOpenResult(pending);
+          this._finishOpenResult(pending, rawPath);
         }
 
         _handleStatValidated(pathLen) {
@@ -3830,7 +4346,7 @@
 
           const pending = controller.statHandle(rawPath);
           if (pending && typeof pending.then === 'function') {
-            return pending.then(this._onStatAsyncDone);
+            return pending.then(this._onStatAsyncDone, this._onStatAsyncErr);
           }
           this._finishStatResult(pending);
         }
@@ -3890,14 +4406,21 @@
           // Direct zero-copy write into SAB payload view for ImmutableHttpfsCache handles (zero slice/Uint8Array allocs).
           if (entry.kind === 'direct' && entry.useImmutableCache && !entry.wholeFilePending) {
             const immCache = controller.immutableCache;
-            if (immCache) {
-              const syncWritten = immCache.tryReadIntoSync(
-                entry.url,
-                offset,
-                reqLen,
-                this._payloadView,
-                0,
-              );
+            if (immCache && typeof immCache.tryReadIntoSync === 'function') {
+              let syncWritten;
+              try {
+                syncWritten = immCache.tryReadIntoSync(
+                  entry.url,
+                  offset,
+                  reqLen,
+                  this._payloadView,
+                  0,
+                );
+              } catch (err) {
+                controller._recordReadError(err);
+                this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
+                return;
+              }
               if (syncWritten >= 0) {
                 if (entry.size === null) {
                   const learnedSize = immCache.getFileSize(entry.url);
@@ -3912,20 +4435,27 @@
             }
 
             const ensuredImm = controller.ensureImmutableCache();
-            controller._beginLiveRead();
-            let immReadPromise;
-            try {
-              immReadPromise = ensuredImm.readInto(entry.url, offset, reqLen, this._payloadView, 0);
-            } catch (err) {
-              controller._recordReadError(err);
-              this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
-              controller._endLiveRead();
+            if (ensuredImm && typeof ensuredImm.readInto === 'function') {
+              this._ioLiveReadEpoch = controller._beginLiveRead();
+              let immReadResult;
+              try {
+                immReadResult = ensuredImm.readInto(entry.url, offset, reqLen, this._payloadView, 0);
+              } catch (err) {
+                controller._recordReadError(err);
+                this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
+                this._releaseLiveRead();
+                return;
+              }
+              this._ioReadEntry = entry;
+              this._ioReadStartMs = startMs;
+              this._ioReadReqLen = reqLen;
+              this._ioReadImmCache = ensuredImm;
+              if (immReadResult && typeof immReadResult.then === 'function') {
+                return immReadResult.then(this._onImmReadOk, this._onImmReadErr);
+              }
+              this._onImmReadOk(immReadResult);
               return;
             }
-            this._ioReadEntry = entry;
-            this._ioReadStartMs = startMs;
-            this._ioReadImmCache = ensuredImm;
-            return immReadPromise.then(this._onImmReadOk, this._onImmReadErr);
           }
 
           // Direct zero-copy write into SAB payload view for RangeCache-backed handles
@@ -3976,30 +4506,35 @@
                 }
               }
               if (ensuredCache && typeof ensuredCache.readInto === 'function') {
-                controller._beginLiveRead();
-                let readIntoPromise;
+                this._ioLiveReadEpoch = controller._beginLiveRead();
+                let readIntoResult;
                 try {
-                  readIntoPromise = contended
+                  readIntoResult = contended
                     ? controller.scheduler.scheduleReadInto(
                         cacheKey,
                         offset,
                         reqLen,
                         this._payloadView,
                         0,
-                        { priority: IO_PRIORITY.CRITICAL },
+                        CRITICAL_PRIORITY_OPTS,
                       )
                     : ensuredCache.readInto(cacheKey, offset, reqLen, this._payloadView, 0);
                 } catch (err) {
                   controller._recordReadError(err);
                   this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
-                  controller._endLiveRead();
+                  this._releaseLiveRead();
                   return;
                 }
                 this._ioReadEntry = entry;
                 this._ioReadStartMs = startMs;
+                this._ioReadReqLen = reqLen;
                 this._ioReadRangeCache = ensuredCache;
                 this._ioReadCacheKey = cacheKey;
-                return Promise.resolve(readIntoPromise).then(this._onRangeReadOk, this._onRangeReadErr);
+                if (readIntoResult && typeof readIntoResult.then === 'function') {
+                  return readIntoResult.then(this._onRangeReadOk, this._onRangeReadErr);
+                }
+                this._onRangeReadOk(readIntoResult);
+                return;
               }
             }
           }
@@ -4040,14 +4575,16 @@
             const lengthLo = this._headerView.getUint32(mailboxMod.HttpfsOffsets.LENGTH, true);
             const lengthHi = this._headerView.getUint32(mailboxMod.HttpfsOffsets.LENGTH + 4, true);
             const cap = this.payloadCapacity;
-            if (lengthHi !== 0 || lengthLo > cap) {
-              controller._dumpWriteStats.dumpWriteErrors += 1;
-              this.completeResponse(-22, HttpfsStatus.Error);
-              this._stats.syncFastPathHits += 1;
-              if (typeof this._slotSyncFastPathHits === 'number') {
-                this._slotSyncFastPathHits += 1;
-              }
-              return true;
+            if (lengthHi !== 0 || lengthLo > cap) return this._failSyncWrite(-22);
+            const entry = controller._handles.get(handle);
+            if (!entry) return this._failSyncWrite(-9);
+            if (
+              entry.kind !== 'dump_write' ||
+              !entry.writable ||
+              !controller.allowDumpWrites ||
+              !controller.dumpEndpoint
+            ) {
+              return this._failSyncWrite(-30);
             }
             const writeLen = lengthLo;
             const copy = new Uint8Array(writeLen);
@@ -4063,18 +4600,10 @@
             if (typeof this._slotAsyncPathHits === 'number') {
               this._slotAsyncPathHits += 1;
             }
-            const tracked = controller.writeHandle(handle, copy, { append: appendFlag }).then(
-              (res) => {
-                const written =
-                  res && typeof res.bytesWritten === 'number' ? res.bytesWritten : writeLen;
-                this.completeResponse(written, HttpfsStatus.ResponseReady);
-                return true;
-              },
-              (err) => {
-                this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
-                return true;
-              },
-            );
+            this._ioWriteLen = writeLen;
+            const tracked = controller
+              .writeHandle(handle, copy, appendFlag ? WRITE_APPEND_OPTS : WRITE_NO_APPEND_OPTS)
+              .then(this._onWriteOk, this._onWriteErr);
             this._inFlightPromise = tracked;
             return tracked;
           }
@@ -4088,7 +4617,7 @@
         probeOnOpen,
         forcePoll: options.forcePoll,
         fallbackPollMs: options.fallbackPollMs,
-        open: (relPath) => this.openHandle(relPath, { probeOnOpen }),
+        open: (relPath) => this._openHandleFast(relPath, probeOnOpen, false, false, false),
         read: (handle, offset, reqLen) => this._readHandleFast(handle, offset, reqLen),
         close: (handle) => {
           const entry = this._handles.get(handle);
@@ -4125,6 +4654,10 @@
         throw new Error('PlayGta6HttpfsMailbox.HttpfsMailboxPoolHost unavailable in io_worker');
       }
       await this.detachMailbox();
+      const attachGen = this._mailboxAttachGen;
+      if (this._destroyed) {
+        return null;
+      }
 
       const { IoWorkerMailboxHost, hostOptions } = this._createMailboxHostBinding(
         mailboxMod,
@@ -4150,6 +4683,10 @@
             );
           }
         }
+      }
+
+      if (this._destroyed || this._mailboxAttachGen !== attachGen) {
+        return null;
       }
 
       this._mailboxHost = new IoWorkerMailboxPoolHost(sabs, hostOptions);
@@ -4199,11 +4736,19 @@
         throw new Error('PlayGta6HttpfsMailbox unavailable in io_worker');
       }
       await this.detachMailbox();
+      const attachGen = this._mailboxAttachGen;
+      if (this._destroyed) {
+        return null;
+      }
 
       const { IoWorkerMailboxHost, hostOptions } = this._createMailboxHostBinding(
         mailboxMod,
         options,
       );
+
+      if (this._destroyed || this._mailboxAttachGen !== attachGen) {
+        return null;
+      }
 
       this._mailboxHost = new IoWorkerMailboxHost(sabOrSabs, hostOptions);
       this._mailboxLanes = 1;
@@ -4438,41 +4983,38 @@
 
     async _initInternal(options = {}) {
       const opts = typeof options === 'string' ? { dataBase: options } : options || {};
+      this._destroyed = false;
+      this._lifecycleEpoch += 1;
       this.cancelPrefetch({ abortInFlight: true });
-      for (const entry of this._handles.values()) {
-        if (entry && entry.wholeFileBytes) {
-          entry.wholeFileBytes = null;
-        }
-      }
-      this._handles.clear();
-      this._activeWholeFiles.clear();
-      this._inFlightWholeFiles.clear();
-      if (this._pgimHandoffStore) {
-        this._pgimHandoffStore.clear();
-        this._pgimHandoffStore.resetStats();
-      }
-      this._wholeFileStats = {
-        pgimFullFetches: 0,
-        wholeFileFetches: 0,
-        hits: 0,
-        fallbacks: 0,
-        releases: 0,
-        bytesFetched: 0,
-        bytesServedFromCache: 0,
-      };
-      this._dumpWriteStats = {
-        dumpWritesCompleted: 0,
-        dumpBytesWritten: 0,
-        dumpWriteErrors: 0,
-        dumpHandlesOpened: 0,
-        dumpFlushesCompleted: 0,
-      };
-      this._streamingStats = emptyStreamingStats();
-      this._countedErrors = new WeakSet();
+      this._clearHandlesAndWholeFiles();
+      this._statCache.clear();
+      this._negativeStatCache.clear();
+      this._manifestIndexRef = null;
+      this._manifestIndexLen = -1;
+      this._manifestIndexExact = null;
+      this._manifestIndexLower = null;
+      this._resetTelemetryCounters();
       if (typeof opts.now === 'function') {
         this._now = opts.now;
       } else if (typeof opts.nowFn === 'function') {
         this._now = opts.nowFn;
+      }
+      if (Number.isFinite(opts.maxOpenHandles) && opts.maxOpenHandles > 0) {
+        this._maxOpenHandles = Math.min(Math.floor(opts.maxOpenHandles), MAX_INT32_HANDLE);
+      }
+      if (Number.isFinite(opts.maxMountedArchives) && opts.maxMountedArchives > 0) {
+        this._maxMountedArchives = Math.floor(opts.maxMountedArchives);
+      }
+      if (Number.isFinite(opts.statCacheMaxEntries) && opts.statCacheMaxEntries >= 0) {
+        this._statCacheMaxEntries = Math.floor(opts.statCacheMaxEntries);
+      }
+      if (Number.isFinite(opts.negativeStatCacheMaxEntries) && opts.negativeStatCacheMaxEntries >= 0) {
+        this._negativeStatCacheMaxEntries = Math.floor(opts.negativeStatCacheMaxEntries);
+      } else if (Number.isFinite(opts.negativeCacheMaxEntries) && opts.negativeCacheMaxEntries >= 0) {
+        this._negativeStatCacheMaxEntries = Math.floor(opts.negativeCacheMaxEntries);
+      }
+      if (Number.isFinite(opts.negativeCacheTtlMs) && opts.negativeCacheTtlMs >= 0) {
+        this._negativeStatCacheTtlMs = Math.floor(opts.negativeCacheTtlMs);
       }
       if (Number.isFinite(opts.batchCoalesceMaxGapBytes) && opts.batchCoalesceMaxGapBytes >= 0) {
         this._batchCoalesceMaxGapBytes = Math.floor(opts.batchCoalesceMaxGapBytes);
@@ -4485,7 +5027,6 @@
       }
       this._mountedArchives.clear();
       this._inFlightMounts.clear();
-      this._rpfMountErrors = 0;
       this._prefetchPromise = null;
       this._prefetchAbortController = null;
 
@@ -4611,6 +5152,7 @@
       if (opts.immutableCacheEnabled !== undefined) {
         this._immutableCacheEnabled = opts.immutableCacheEnabled !== false;
       }
+      const prevCustomRangeCache = this._customRangeCacheProvided;
       this._customRangeCacheProvided = Boolean(opts.rangeCache);
       this._hasRoutedRangeCache = !opts.rangeCache;
       const initPerfProfile =
@@ -4741,6 +5283,16 @@
       this._immutableCacheOptions.opfsL2MaxBytes = resolvedOpfsL2MaxBytes;
       this._immutableCacheOptions.storageEstimate = resolvedStorageEstimate;
 
+      const prevImmutableCache = this.immutableCache;
+      const prevOwnsImmutableCache = this._ownsImmutableCache;
+      if (prevImmutableCache && prevImmutableCache !== opts.immutableCache) {
+        this._unbindOpfsReadPriority(prevImmutableCache);
+        if (prevOwnsImmutableCache && typeof prevImmutableCache.destroy === 'function') {
+          prevImmutableCache.destroy();
+        }
+      }
+
+      this._ownsImmutableCache = !opts.immutableCache;
       this.immutableCache =
         opts.immutableCache ||
         new ImmutableHttpfsCache({
@@ -4792,7 +5344,7 @@
             typeof opts.now === 'function' ? opts.now : this._immutableCacheOptions.now,
           fetchImpl: fetchFn,
         });
-      this._activeLiveReads = 0;
+      this._resetLiveReads();
       this._bindOpfsReadPriority(this.immutableCache);
       if (
         resolvedOpfsL2Enabled !== false &&
@@ -4809,6 +5361,15 @@
           // (<= 25% of quota, up to 2 GiB) without blocking worker readiness.
           this.immutableCache.refreshOpfsQuotaBudget().catch(() => {});
         }
+      }
+      const prevRangeCache = this.rangeCache;
+      if (
+        prevRangeCache &&
+        prevRangeCache !== opts.rangeCache &&
+        !prevCustomRangeCache &&
+        typeof prevRangeCache.destroy === 'function'
+      ) {
+        prevRangeCache.destroy();
       }
       const initRangeCacheOpts = {
         dataBase: this.dataBase,
@@ -4845,9 +5406,20 @@
       }
       this.rangeCache = opts.rangeCache || new rangeCacheMod.RangeCache(initRangeCacheOpts);
 
+      const prevScheduler = this.scheduler;
+      const prevOwnsScheduler = this._ownsScheduler;
+      if (
+        prevScheduler &&
+        prevScheduler !== opts.scheduler &&
+        prevOwnsScheduler &&
+        typeof prevScheduler.destroy === 'function'
+      ) {
+        prevScheduler.destroy();
+      }
       const schedulerMod = this._getIoSchedulerModule();
       if (opts.scheduler) {
         this.scheduler = opts.scheduler;
+        this._ownsScheduler = false;
       } else if (schedulerMod && typeof schedulerMod.IoPriorityScheduler === 'function') {
         const sleepFn =
           typeof opts.sleep === 'function'
@@ -4871,17 +5443,22 @@
               : this._schedulerOptions.baseRetryDelayMs,
           sleep: sleepFn,
         });
+        this._ownsScheduler = true;
       } else {
         this.scheduler = null;
+        this._ownsScheduler = false;
       }
 
       const rpfMod = this._getRpf9VfsModule();
       if (opts.rpfMountTable) {
         this.rpfMountTable = opts.rpfMountTable;
+        this._ownsRpfMountTable = false;
       } else if (rpfMod && typeof rpfMod.RpfVfsMountTable === 'function') {
         this.rpfMountTable = new rpfMod.RpfVfsMountTable();
+        this._ownsRpfMountTable = true;
       } else {
         this.rpfMountTable = null;
+        this._ownsRpfMountTable = false;
       }
 
       let manifestPart = 'no data-manifest.json yet';
@@ -5179,6 +5756,16 @@
           if (this.postMessage) {
             this.postMessage({ id: m.id, cancelled });
           }
+        } else if (m.reset) {
+          this.reset();
+          if (this.postMessage) {
+            this.postMessage({ id: m.id, ok: true, reset: true });
+          }
+        } else if (m.destroy) {
+          await this.destroy();
+          if (this.postMessage) {
+            this.postMessage({ id: m.id, ok: true, destroyed: true });
+          }
         } else if (m.stats) {
           const stats = this.getStats();
           if (this.postMessage) {
@@ -5241,6 +5828,10 @@
     DEFAULT_IMMUTABLE_MAX_BYTES,
     DEFAULT_WHOLE_FILE_MAX_BYTES,
     DEFAULT_WHOLE_FILE_TOTAL_MAX_BYTES,
+    DEFAULT_MAX_OPEN_HANDLES,
+    DEFAULT_MAX_MOUNTED_ARCHIVES,
+    DEFAULT_STAT_CACHE_MAX_ENTRIES,
+    DEFAULT_NEGATIVE_STAT_CACHE_MAX_ENTRIES,
     DEFAULT_SLAB_SIZE,
     DEFAULT_SLAB_MAX_BYTES,
     MAX_SLAB_SIZE,
@@ -5274,6 +5865,7 @@
     createSlabCacheTuningProfile,
     isImmutableHttpfsPath,
     isBcpackTablesPath,
+    sanitizeBcpackTablesPath,
     isWholeFileBufferedPath,
     isVideoStreamPath,
     buildFileFingerprint,
