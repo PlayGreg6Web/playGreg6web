@@ -29,7 +29,7 @@
   const PTHREAD_CMD_LOADED_NUMERIC = 3;
   // Each in-flight CMD_LOAD instantiates the guest parts in a new isolate; all isolates share V8's 4 GiB
   // pointer-compression cage. 8 survives warm relaunches with lazy GOT entries (#2419); 16 overflowed it before them.
-  const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 8;
+  const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 16;
   const DEFAULT_RUNTIME_SCRIPT_RELATIVE = './dist/runtime.js';
   const DEFAULT_RUNTIME_SCRIPT_FALLBACK = 'dist/runtime.js';
   const WGPU_CMD_POOL_MIN_BYTES = 256 * 1024;

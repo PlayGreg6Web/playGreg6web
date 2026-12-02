@@ -249,8 +249,9 @@ MAX_SIDE_MODULE_MIB_LIMIT = V8_MAX_WASM_MODULE_BYTES // (1024 * 1024)
 DEFAULT_SPLIT_NODE_MAX_OLD_SPACE_MB = 16384
 PROXY_TO_PTHREAD_FLAG = "-sPROXY_TO_PTHREAD=1"
 # Each in-flight CMD_LOAD instantiates the guest parts in a new isolate; all isolates share V8's 4 GiB
-# pointer-compression cage. 8 survives warm relaunches with lazy GOT entries (#2419); 16 overflowed it before them.
-DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 8
+# pointer-compression cage. 8 survived warm relaunches with lazy GOT entries (#2419); 16 overflowed it before them
+# but fits since the one-module guest (#2942, ~12 MB V8 heap per thread).
+DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 16
 DEFAULT_MAX_IDLE_PTHREAD_WORKERS = 4
 SPLIT_PTHREAD_OPT_MARKER = "/* __playgta6_split_pthread_opt_v1__ */"
 
