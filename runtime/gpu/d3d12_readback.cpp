@@ -37,6 +37,27 @@ bool timeout_elapsed(std::chrono::steady_clock::time_point now,
     return elapsed_ms >= timeout;
 }
 
+uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return b > kMax - a ? kMax : (a + b);
+}
+
+size_t safe_mark_written_span(uint64_t va, uint64_t bytes, bool* clamped_out) noexcept {
+    const uint64_t max_va_span = std::numeric_limits<uint64_t>::max() - va;
+    const uint64_t max_size_t = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    const uint64_t limit = std::min(max_va_span, max_size_t);
+    if (bytes > limit) {
+        if (clamped_out != nullptr) {
+            *clamped_out = true;
+        }
+        return static_cast<size_t>(limit);
+    }
+    if (clamped_out != nullptr) {
+        *clamped_out = false;
+    }
+    return static_cast<size_t>(bytes);
+}
+
 }  // namespace
 
 ReadbackGate::ReadbackGate(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
@@ -47,17 +68,20 @@ ReadbackGate::ReadbackGate(bool hold, std::chrono::milliseconds timeout, size_t 
           clamp_ring_capacity(ring_capacity))) {}
 
 ReadbackGate::~ReadbackGate() {
-    // Move parked callbacks out before unlocking so any destructor invoked by dropping a parked
-    // closure cannot deadlock if it re-enters stats() / poll() / issue(). If destruction occurs on
-    // the poller thread itself (e.g. a parked callback dropped the last reference to the gate's
-    // owner), detach rather than self-joining (which would call std::terminate); the poller holds
-    // a shared_ptr<State> so it safely observes stop_ and exits without UAF.
+    // Move parked callbacks and pending ranges out before unlocking so any destructor invoked by
+    // dropping a closure cannot deadlock if it re-enters stats() / poll() / issue(). If destruction
+    // occurs on the poller thread itself (e.g. a parked callback dropped the last reference to the
+    // gate's owner), detach rather than self-joining (which would call std::terminate); the poller
+    // holds a shared_ptr<State> so it safely observes stop_ and exits without UAF.
     std::deque<Parked> dropped;
+    std::deque<PendingRange> dropped_ranges;
     std::thread poller_to_finish;
     {
         std::lock_guard<std::mutex> lock(state_->mutex_);
         state_->stop_ = true;
         dropped.swap(state_->parked_);
+        dropped_ranges.swap(state_->ranges_);
+        state_->pending_bytes_ = 0;
         sync_parked_atomic_locked(*state_);
         if (poller_.joinable()) {
             poller_to_finish = std::move(poller_);
@@ -72,55 +96,78 @@ ReadbackGate::~ReadbackGate() {
         }
     }
     dropped.clear();
+    dropped_ranges.clear();
 }
 
 ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
                                            std::function<void()> on_complete) {
     State& st = *state_;
-    std::lock_guard<std::mutex> lock(st.mutex_);
-    // Advance completion tracking first so already-completed ring slots are not miscounted as
-    // overflows when reusing the ring.
-    const uint64_t done = completed_locked(st);
-    const uint64_t seq = ++st.issued_;
-    st.fast_issued_.store(seq, std::memory_order_release);
-    st.bytes_ += bytes;
-    const size_t kidx = kind_index(kind);
-    ++st.issued_by_kind_[kidx];
-    st.bytes_by_kind_[kidx] += bytes;
+    std::vector<PendingRange> evicted_ranges;
+    ReadbackSlot out_slot{};
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        // Advance completion tracking first so already-completed ring slots are not miscounted as
+        // overflows when reusing the ring.
+        const uint64_t done = completed_locked(st);
+        const uint64_t seq = ++st.issued_;
+        st.fast_issued_.store(seq, std::memory_order_release);
+        st.bytes_ = saturating_add_u64(st.bytes_, bytes);
+        const size_t kidx = kind_index(kind);
+        ++st.issued_by_kind_[kidx];
+        st.bytes_by_kind_[kidx] = saturating_add_u64(st.bytes_by_kind_[kidx], bytes);
 
-    const uint64_t in_flight = seq > done ? (seq - done) : 0u;
-    if (in_flight > st.pending_high_water_) {
-        st.pending_high_water_ = in_flight;
-    }
+        const uint64_t in_flight = seq > done ? (seq - done) : 0u;
+        if (in_flight > st.pending_high_water_) {
+            st.pending_high_water_ = in_flight;
+        }
 
-    const uint32_t ridx = static_cast<uint32_t>(seq % st.ring_capacity_);
-    ReadbackSlot& slot = st.ring_[ridx];
-    if (slot.seq != 0 && !slot.completed && slot.seq > done) {
-        ++st.ring_overflows_;
-    }
-    slot.seq = seq;
-    slot.guest_va = guest_va;
-    slot.bytes = bytes;
-    slot.kind = kind;
-    slot.tag = tag;
-    slot.ring_index = ridx;
-    slot.completed = (done >= seq);
+        const uint32_t ridx = static_cast<uint32_t>(seq % st.ring_capacity_);
+        ReadbackSlot& slot = st.ring_[ridx];
+        if (slot.seq != 0 && !slot.completed && slot.seq > done) {
+            ++st.ring_overflows_;
+        }
+        slot.seq = seq;
+        slot.guest_va = guest_va;
+        slot.bytes = bytes;
+        slot.kind = kind;
+        slot.tag = tag;
+        slot.ring_index = ridx;
+        slot.completed = (done >= seq);
 
-    // In non-holding builds (no active readback consumer), cap ranges_ so long runs cannot leak
-    // memory unboundedly while still retaining recent window entries for synthetic/poll callers.
-    if (!st.hold_ && st.ranges_.size() >= st.ring_capacity_ * 2u) {
-        st.ranges_.pop_front();
+        // Enforce bounded pending range count and byte memory cap in both hold=false and hold=true
+        // modes so a stalled/lost consumer can never leak unbounded PendingRange closures or
+        // scratch buffers. Evicted entries are destroyed after releasing st.mutex_.
+        const size_t range_cap = st.hold_ ? st.max_pending_ranges_
+                                          : std::min(st.max_pending_ranges_, st.ring_capacity_ * 2u);
+        while (!st.ranges_.empty() &&
+               (st.ranges_.size() >= range_cap ||
+                (st.max_pending_bytes_ > 0 &&
+                 saturating_add_u64(st.pending_bytes_, bytes) > st.max_pending_bytes_))) {
+            PendingRange old = std::move(st.ranges_.front());
+            st.ranges_.pop_front();
+            st.pending_bytes_ = old.bytes >= st.pending_bytes_ ? 0u : (st.pending_bytes_ - old.bytes);
+            ++st.ranges_evicted_;
+            evicted_ranges.push_back(std::move(old));
+        }
+
+        st.ranges_.push_back(PendingRange{seq, guest_va, bytes, kind, tag, std::move(on_complete)});
+        st.pending_bytes_ = saturating_add_u64(st.pending_bytes_, bytes);
+        if (st.pending_bytes_ > st.pending_bytes_high_water_) {
+            st.pending_bytes_high_water_ = st.pending_bytes_;
+        }
+        count_work(Work::ReadbacksIssued);
+        if (bytes != 0) {
+            count_work(Work::ReadbackBytes, bytes);
+        }
+        // If consumer already ran ahead of seq (rare synthetic case), reconcile immediately.
+        if (done >= seq) {
+            completed_locked(st);
+        }
+        out_slot = slot;
     }
-    st.ranges_.push_back(PendingRange{seq, guest_va, bytes, kind, tag, std::move(on_complete)});
-    count_work(Work::ReadbacksIssued);
-    if (bytes != 0) {
-        count_work(Work::ReadbackBytes, bytes);
-    }
-    // If consumer already ran ahead of seq (rare synthetic case), reconcile immediately.
-    if (done >= seq) {
-        completed_locked(st);
-    }
-    return slot;
+    // Destroy evicted PendingRange closures outside st.mutex_.
+    evicted_ranges.clear();
+    return out_slot;
 }
 
 uint32_t ReadbackGate::issue(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag) {
@@ -172,13 +219,19 @@ uint64_t ReadbackGate::completed_locked(State& st) {
     while (!st.ranges_.empty() && st.ranges_.front().seq <= done) {
         PendingRange r = std::move(st.ranges_.front());
         st.ranges_.pop_front();
+        st.pending_bytes_ = r.bytes >= st.pending_bytes_ ? 0u : (st.pending_bytes_ - r.bytes);
         if (r.on_complete) {
             r.on_complete();
         }
         if (r.va != 0 && r.bytes != 0) {
-            const size_t clamped = static_cast<size_t>(
-                std::min<uint64_t>(r.bytes, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
-            os::guest_window::mark_written(r.va, clamped);
+            bool clamped_va = false;
+            const size_t clamped = safe_mark_written_span(r.va, r.bytes, &clamped_va);
+            if (clamped_va) {
+                ++st.clamped_ranges_;
+            }
+            if (clamped != 0) {
+                os::guest_window::mark_written(r.va, clamped);
+            }
         }
         ++st.completed_by_kind_[kind_index(r.kind)];
         const uint32_t ridx = static_cast<uint32_t>(r.seq % st.ring_capacity_);
@@ -252,6 +305,128 @@ bool ReadbackGate::try_poll_slot(uint64_t seq, ReadbackSlot* out) {
     return ready;
 }
 
+bool ReadbackGate::wait_for_slot(uint64_t seq, std::chrono::milliseconds max_wait, ReadbackSlot* out) {
+    if (seq == 0 || max_wait.count() <= 0) {
+        return try_poll_slot(seq, out);
+    }
+    if (try_poll_slot(seq, out)) {
+        return true;
+    }
+    State& st = *state_;
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    std::unique_lock<std::mutex> lock(st.mutex_);
+    auto fill_out = [&](bool ready) {
+        if (out == nullptr) {
+            return;
+        }
+        const uint32_t ridx = static_cast<uint32_t>(seq % st.ring_capacity_);
+        const ReadbackSlot& slot = st.ring_[ridx];
+        if (slot.seq == seq) {
+            *out = slot;
+            out->completed = ready;
+        } else {
+            ReadbackSlot summary{};
+            summary.seq = seq;
+            summary.ring_index = ridx;
+            summary.completed = ready;
+            *out = summary;
+        }
+    };
+    for (;;) {
+        const uint64_t done = completed_locked(st);
+        if (seq <= st.issued_ && done >= seq) {
+            fill_out(true);
+            return true;
+        }
+        if (st.stop_ || seq > st.issued_) {
+            fill_out(false);
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            fill_out(false);
+            return false;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+        const auto slice = std::min(remaining, std::chrono::microseconds(1000));
+        const uint64_t gen = st.wake_gen_;
+        const uint64_t rgen = st.reset_gen_;
+        if (slice.count() > 0) {
+            st.cv_.wait_for(lock, slice, [&st, gen, rgen] {
+                return st.stop_ || st.wake_gen_ != gen || st.reset_gen_ != rgen;
+            });
+        }
+    }
+}
+
+void ReadbackGate::set_release_on_timeout(bool enabled) {
+    State& st = *state_;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        st.release_on_timeout_ = enabled;
+        ++st.wake_gen_;
+    }
+    st.cv_.notify_all();
+}
+
+bool ReadbackGate::release_on_timeout() const {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    return state_->release_on_timeout_;
+}
+
+void ReadbackGate::set_limits(size_t max_pending_ranges, uint64_t max_pending_bytes, size_t max_parked_signals) {
+    State& st = *state_;
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    st.max_pending_ranges_ =
+        max_pending_ranges > 0 ? max_pending_ranges : std::max(st.ring_capacity_ * 4u, kMinMaxPendingRanges);
+    st.max_pending_bytes_ = max_pending_bytes > 0 ? max_pending_bytes : kDefaultMaxPendingBytes;
+    st.max_parked_signals_ = max_parked_signals > 0 ? max_parked_signals : kDefaultMaxParkedSignals;
+}
+
+size_t ReadbackGate::reset(bool release_parked) {
+    State& st = *state_;
+    std::deque<Parked> cleared_parked;
+    std::deque<PendingRange> cleared_ranges;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        cleared_parked.swap(st.parked_);
+        cleared_ranges.swap(st.ranges_);
+        st.done_.store(0u, std::memory_order_release);
+        st.done_last_ = 0;
+        st.done_wraps_ = 0;
+        st.issued_ = 0;
+        st.seen_ = 0;
+        st.reported_seen_ = 0;
+        st.pending_bytes_ = 0;
+        st.fast_done_last_.store(0u, std::memory_order_release);
+        st.fast_issued_.store(0u, std::memory_order_release);
+        st.fast_reconciled_.store(0u, std::memory_order_release);
+        st.completed_head_ = 0;
+        st.completed_count_ = 0;
+        for (ReadbackSlot& slot : st.ring_) {
+            slot = ReadbackSlot{};
+        }
+        for (ReadbackSlot& slot : st.completed_ring_) {
+            slot = ReadbackSlot{};
+        }
+        ++st.reset_gen_;
+        ++st.wake_gen_;
+        sync_parked_atomic_locked(st);
+    }
+    st.cv_.notify_all();
+    const size_t cleared_count = cleared_parked.size();
+    if (release_parked) {
+        for (auto& p : cleared_parked) {
+            if (p.release) {
+                p.release();
+            }
+        }
+    }
+    cleared_parked.clear();
+    cleared_ranges.clear();
+    return cleared_count;
+}
+
 size_t ReadbackGate::drain_completed_slots(std::vector<ReadbackSlot>* out, size_t max_slots) {
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
@@ -295,7 +470,7 @@ void ReadbackGate::notify() {
         std::lock_guard<std::mutex> lock(st.mutex_);
         ++st.wake_gen_;
     }
-    st.cv_.notify_one();
+    st.cv_.notify_all();
 }
 
 bool ReadbackGate::park(std::function<void()> release) {
@@ -317,32 +492,45 @@ bool ReadbackGate::park(std::function<void()> release) {
     if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) != 0) {
         poll_state(st);  // signals already due go first (keeps the order)
     }
-    std::unique_lock<std::mutex> lock(st.mutex_);
-    if (st.stop_) {
-        return false;
-    }
-    if (!st.releasing_ && !st.parked_.empty()) {
-        lock.unlock();
-        poll_state(st);
-        lock.lock();
+    std::function<void()> overflow_release;
+    std::thread retired_poller;
+    {
+        std::unique_lock<std::mutex> lock(st.mutex_);
         if (st.stop_) {
             return false;
         }
+        if (!st.releasing_ && !st.parked_.empty()) {
+            lock.unlock();
+            poll_state(st);
+            lock.lock();
+            if (st.stop_) {
+                return false;
+            }
+        }
+        // Preserve strict global FIFO signal order: if another thread (or an outer frame) is still
+        // invoking earlier released callbacks, park behind it so the active drainer runs this signal
+        // strictly after the earlier callbacks complete.
+        if (!st.releasing_ && st.parked_.empty() && completed_locked(st) >= st.issued_) {
+            return false;
+        }
+        // Bound parked signal queue memory under extreme stalls by releasing the oldest parked
+        // signal outside the lock when max_parked_signals_ is reached.
+        if (st.parked_.size() >= st.max_parked_signals_ && !st.parked_.empty()) {
+            overflow_release = std::move(st.parked_.front().release);
+            st.parked_.pop_front();
+            ++st.parked_overflows_;
+        }
+        st.parked_.push_back({st.issued_, std::chrono::steady_clock::now(), std::move(release)});
+        sync_parked_atomic_locked(st);
+        ++st.signals_held_;
+        ++st.wake_gen_;
+        count_work(Work::ReadbackSignalsHeld);
+        retired_poller = start_poller_locked();
+        st.cv_.notify_all();
     }
-    // Preserve strict global FIFO signal order: if another thread (or an outer frame) is still
-    // invoking earlier released callbacks, park behind it so the active drainer runs this signal
-    // strictly after the earlier callbacks complete.
-    if (!st.releasing_ && st.parked_.empty() && completed_locked(st) >= st.issued_) {
-        return false;
+    if (overflow_release) {
+        overflow_release();
     }
-    st.parked_.push_back({st.issued_, std::chrono::steady_clock::now(), std::move(release)});
-    sync_parked_atomic_locked(st);
-    ++st.signals_held_;
-    ++st.wake_gen_;
-    count_work(Work::ReadbackSignalsHeld);
-    std::thread retired_poller = start_poller_locked();
-    st.cv_.notify_all();
-    lock.unlock();
     if (retired_poller.joinable()) {
         if (retired_poller.get_id() == std::this_thread::get_id()) {
             retired_poller.detach();
@@ -369,25 +557,33 @@ size_t ReadbackGate::poll_state(State& st) {
     }
     std::vector<std::function<void()>> ready;
     size_t total_released = 0;
+    const uint64_t start_reset_gen = st.reset_gen_;
     st.releasing_ = true;
     st.releasing_thread_ = std::this_thread::get_id();
     sync_parked_atomic_locked(st);
     for (;;) {
         ready.clear();
         bool log_timeout = false;
+        bool released_on_timeout = false;
         const uint64_t done = completed_locked(st);
         if (!st.parked_.empty()) {
             const auto now = std::chrono::steady_clock::now();
             while (!st.parked_.empty()) {
                 Parked& p = st.parked_.front();
                 if (done < p.needed) {
-                    // Never publish a completion before the bytes arrived: the signal stays held. The
-                    // timeout is a diagnostic only (once per held signal, logged loudly outside lock).
-                    if (!p.warned && timeout_elapsed(now, p.at, st.timeout_)) {
+                    const bool timed_out = timeout_elapsed(now, p.at, st.timeout_);
+                    if (!p.warned && timed_out) {
                         p.warned = true;
                         ++st.timeouts_;
                         count_work(Work::ReadbackTimeouts);
                         log_timeout = true;
+                    }
+                    if (st.release_on_timeout_ && timed_out) {
+                        ready.push_back(std::move(p.release));
+                        st.parked_.pop_front();
+                        ++st.timed_out_releases_;
+                        released_on_timeout = true;
+                        continue;
                     }
                     break;
                 }
@@ -407,8 +603,13 @@ size_t ReadbackGate::poll_state(State& st) {
         const int64_t timeout_ms = st.timeout_.count();
         lock.unlock();
         if (log_timeout) {
-            os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(timeout_ms) +
-                    " ms; the guarding fence stays unsignalled (consumer stalled or present-bound?)");
+            if (released_on_timeout) {
+                os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(timeout_ms) +
+                        " ms; releasing guarding fence to prevent guest render thread hang");
+            } else {
+                os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(timeout_ms) +
+                        " ms; the guarding fence stays unsignalled (consumer stalled or present-bound?)");
+            }
         }
         for (auto& r : ready) {
             if (r) {
@@ -417,7 +618,7 @@ size_t ReadbackGate::poll_state(State& st) {
         }
         total_released += ready.size();
         lock.lock();
-        if (st.stop_) {
+        if (st.stop_ || st.reset_gen_ != start_reset_gen) {
             st.releasing_ = false;
             st.releasing_thread_ = {};
             sync_parked_atomic_locked(st);
@@ -554,6 +755,12 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.pending_high_water = st.pending_high_water_;
     s.ring_capacity = st.ring_capacity_;
     s.ring_overflows = st.ring_overflows_;
+    s.pending_bytes = st.pending_bytes_;
+    s.pending_bytes_high_water = st.pending_bytes_high_water_;
+    s.ranges_evicted = st.ranges_evicted_;
+    s.parked_overflows = st.parked_overflows_;
+    s.timed_out_releases = st.timed_out_releases_;
+    s.clamped_ranges = st.clamped_ranges_;
     s.issued_by_kind = st.issued_by_kind_;
     s.completed_by_kind = st.completed_by_kind_;
     s.bytes_by_kind = st.bytes_by_kind_;
@@ -573,6 +780,7 @@ bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
     st.issued_ = base_seq;
     st.seen_ = base_seq;
     st.reported_seen_ = base_seq;
+    st.pending_bytes_ = 0;
     st.fast_done_last_.store(low, std::memory_order_release);
     st.fast_issued_.store(base_seq, std::memory_order_release);
     st.fast_reconciled_.store(base_seq, std::memory_order_release);

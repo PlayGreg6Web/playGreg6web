@@ -65,6 +65,10 @@ public:
     static constexpr size_t kMinRingCapacity = 16;
     static constexpr size_t kMaxRingCapacity = 16384;
     static constexpr size_t kKindCount = static_cast<size_t>(ReadbackKind::Count);
+    // Default bounded memory limits so stalled/lost consumers cannot grow pending queues without bound.
+    static constexpr uint64_t kDefaultMaxPendingBytes = 64ull * 1024ull * 1024ull;
+    static constexpr size_t kDefaultMaxParkedSignals = 1024;
+    static constexpr size_t kMinMaxPendingRanges = 256;
     // Default idle timeout after which an empty ReadbackGate poller thread retires cleanly (#2419, #663).
     static constexpr std::chrono::milliseconds kDefaultPollerIdleRetireTimeout{1000};
 
@@ -81,6 +85,12 @@ public:
         uint64_t pending_high_water = 0;   // peak concurrent in-flight readbacks observed
         uint64_t ring_capacity = 0;        // bounded metadata ring capacity
         uint64_t ring_overflows = 0;       // ring slot overwritten while its prior entry was still pending
+        uint64_t pending_bytes = 0;        // bytes currently tracked in pending ranges
+        uint64_t pending_bytes_high_water = 0;
+        uint64_t ranges_evicted = 0;       // oldest pending ranges dropped to enforce memory bounds
+        uint64_t parked_overflows = 0;     // oldest parked signals released/dropped at max_parked_signals
+        uint64_t timed_out_releases = 0;   // parked signals released after timeout (when release_on_timeout is on)
+        uint64_t clamped_ranges = 0;       // readback guest ranges clamped to prevent VA + bytes overflow
         std::array<uint64_t, kKindCount> issued_by_kind{};
         std::array<uint64_t, kKindCount> completed_by_kind{};
         std::array<uint64_t, kKindCount> bytes_by_kind{};
@@ -126,6 +136,26 @@ public:
     // non-null, fills it with the slot metadata (when still resident in the ring, or a summary
     // with `seq` and `completed` if overwritten).
     bool try_poll_slot(uint64_t seq, ReadbackSlot* out = nullptr);
+
+    // Bounded wait for `seq` up to `max_wait` (falls back to non-blocking `try_poll_slot` when
+    // max_wait <= 0). Immediately returns false for unissued `seq > issued` without blocking.
+    bool wait_for_slot(uint64_t seq, std::chrono::milliseconds max_wait, ReadbackSlot* out = nullptr);
+
+    // When enabled (e.g. on Wasm64 where a stalled/lost GPU worker must not hang the guest render
+    // thread forever), parked signals exceeding `timeout` are released cleanly after logging.
+    // Default is false (diagnostic-only timeout).
+    void set_release_on_timeout(bool enabled);
+    bool release_on_timeout() const;
+
+    // Configures bounded pending-range count, pending byte budget, and parked signal cap
+    // (0 restores the safe default for that parameter).
+    void set_limits(size_t max_pending_ranges, uint64_t max_pending_bytes, size_t max_parked_signals);
+
+    // Resets sequence counters, ring metadata, pending ranges, and parked signals safely without
+    // deadlocking re-entrant callback destructors. When `release_parked` is true, parked signal
+    // callbacks are invoked in FIFO order outside the gate's lock (e.g. device-lost recovery).
+    // Returns the number of parked signals cleared/released.
+    size_t reset(bool release_parked = false);
 
     // Non-blocking drain of newly completed slots in FIFO order (up to `max_slots`, 0 = all
     // available). Advances completion tracking first and never blocks.
@@ -189,8 +219,10 @@ private:
         std::condition_variable cv_;
         bool stop_ = false;
         bool poller_running_ = false;
+        bool release_on_timeout_ = false;
         std::chrono::milliseconds poller_idle_retire_timeout_{kDefaultPollerIdleRetireTimeout};
         uint64_t poller_timeout_gen_ = 0;
+        uint64_t reset_gen_ = 0;
         bool releasing_ = false;
         std::thread::id releasing_thread_{};
         uint64_t wake_gen_ = 0;
@@ -204,6 +236,15 @@ private:
         uint64_t signals_held_ = 0;
         uint64_t pending_high_water_ = 0;
         uint64_t ring_overflows_ = 0;
+        uint64_t pending_bytes_ = 0;
+        uint64_t pending_bytes_high_water_ = 0;
+        uint64_t ranges_evicted_ = 0;
+        uint64_t parked_overflows_ = 0;
+        uint64_t timed_out_releases_ = 0;
+        uint64_t clamped_ranges_ = 0;
+        size_t max_pending_ranges_ = kMinMaxPendingRanges;
+        uint64_t max_pending_bytes_ = kDefaultMaxPendingBytes;
+        size_t max_parked_signals_ = kDefaultMaxParkedSignals;
         std::array<uint64_t, kKindCount> issued_by_kind_{};
         std::array<uint64_t, kKindCount> completed_by_kind_{};
         std::array<uint64_t, kKindCount> bytes_by_kind_{};
@@ -218,6 +259,7 @@ private:
             : timeout_(timeout),
               ring_capacity_(ring_capacity),
               hold_(hold),
+              max_pending_ranges_(std::max(ring_capacity * 4u, kMinMaxPendingRanges)),
               ring_(ring_capacity),
               completed_ring_(ring_capacity) {}
     };

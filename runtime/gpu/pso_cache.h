@@ -1066,11 +1066,21 @@ enum class EvictionPolicy : uint8_t {
 };
 
 struct PipelineCacheOptions {
+    static constexpr size_t kDefaultMaxGraphicsEntries = 4096;
+    static constexpr size_t kDefaultMaxComputeEntries = 2048;
+
     EvictionPolicy eviction = EvictionPolicy::Retain;
     // Allocates pipeline ids (must be thread-safe and never return 0). Default: internal counter from 1.
     std::function<uint32_t()> id_allocator;
     // Test hook: replaces stable_hash64 (e.g. to force collisions).
     uint64_t (*hash_override)(const void* data, size_t size) = nullptr;
+    // Bounded cache capacity for retained unreferenced (refs == 0) pipelines (0 = unbounded).
+    // Referenced pipelines (refs > 0) are never evicted so live GraphicsPso handles remain valid.
+    size_t max_graphics_entries = kDefaultMaxGraphicsEntries;
+    size_t max_compute_entries = kDefaultMaxComputeEntries;
+    // Optional callback invoked (outside shard locks) whenever an unreferenced retained pipeline
+    // is evicted due to capacity pressure so the caller can emit DestroyResource.
+    std::function<void(uint32_t)> on_evict;
 };
 
 struct PipelineCacheStats {
@@ -1111,6 +1121,13 @@ public:
 
     PipelineCacheStats stats() const;
     void note_variant() noexcept;
+
+    // Reclaims least-recently-used unreferenced (refs == 0) pipelines until live counts are at or
+    // below the target limits (0 evicts all unreferenced entries). Appends evicted pipeline ids to
+    // `evicted_ids` when non-null (or notifies `on_evict` when `evicted_ids` is null).
+    size_t trim_unreferenced(size_t target_max_graphics,
+                             size_t target_max_compute,
+                             std::vector<uint32_t>* evicted_ids = nullptr);
 
 private:
     struct Impl;

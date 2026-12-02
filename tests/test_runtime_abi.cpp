@@ -610,6 +610,183 @@ void test_gpu_ring_command_encoder_roundtrip() {
     CHECK(!tiny_reader.read_packet(out_hdr, out_payload));
 }
 
+void test_gpu_ring_batching_coalescing_and_backpressure() {
+    using namespace playgta6;
+    using namespace playgta6::gpu;
+
+    // 1. Misaligned backing buffer must be rejected.
+    std::vector<uint8_t> unaligned_mem(gpu_ring_total_bytes(64u) + 8u, 0u);
+    CHECK(!init_gpu_ring_memory(unaligned_mem.data() + 1, gpu_ring_total_bytes(64u)));
+    CHECK(!GpuRingWriter::init_in_place(unaligned_mem.data() + 2, gpu_ring_total_bytes(64u)).valid());
+    CHECK(!GpuRingReader::attach(unaligned_mem.data() + 3, gpu_ring_total_bytes(64u)).valid());
+
+    // 2. Notify coalescing with notify=false + flush_notifications().
+    constexpr uint32_t kCap = 256u;
+    std::vector<uint8_t> mem(gpu_ring_total_bytes(kCap), 0u);
+    auto writer = GpuRingWriter::init_in_place(mem.data(), mem.size());
+    auto reader = GpuRingReader::attach(mem.data(), mem.size());
+    CHECK(writer.valid() && reader.valid());
+
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const GpuDrawPayload draw{3u + i, 1u, 0u, i};
+        CHECK(writer.write_packet(GpuOpcode::Draw, &draw, sizeof(draw), 0u, /*notify=*/false));
+    }
+    CHECK(writer.notify_seq() == 0u);
+    CHECK(writer.notify_count() == 0u);
+    CHECK(writer.flush_notifications());
+    CHECK(writer.notify_seq() == 1u);
+    CHECK(writer.notify_count() == 1u);
+    // Repeated flush with no new writes is a zero-syscall no-op.
+    CHECK(!writer.flush_notifications());
+    CHECK(writer.notify_seq() == 1u);
+
+    // Zero-alloc drain_packets with early stop and single read_pos commit.
+    size_t seen = 0u;
+    const size_t first_half = reader.drain_packets([&](const GpuPacketHeader& hdr, const uint8_t* payload, bool wrapped) {
+        CHECK(hdr.opcode == static_cast<uint16_t>(GpuOpcode::Draw));
+        CHECK(hdr.payload_bytes == sizeof(GpuDrawPayload));
+        CHECK(!wrapped);
+        CHECK(payload >= reader.data() && payload < reader.data() + kCap);
+        const auto d = read_pod<GpuDrawPayload>(payload);
+        CHECK(d.vertex_count == 3u + static_cast<uint32_t>(seen));
+        ++seen;
+        return seen < 4u;  // stop cleanly after 4 packets
+    });
+    CHECK(first_half == 4u);
+    CHECK(reader.available_bytes() == 4u * (sizeof(GpuPacketHeader) + sizeof(GpuDrawPayload)));
+
+    const size_t second_half = reader.drain_packets([&](const GpuPacketHeader& hdr, const uint8_t* payload, bool) {
+        CHECK(hdr.opcode == static_cast<uint16_t>(GpuOpcode::Draw));
+        const auto d = read_pod<GpuDrawPayload>(payload);
+        CHECK(d.vertex_count == 3u + static_cast<uint32_t>(seen));
+        ++seen;
+    });
+    CHECK(second_half == 4u);
+    CHECK(seen == 8u);
+    CHECK(reader.available_bytes() == 0u);
+
+    // 3. Staging batch (begin_batch / abort_batch / BatchScope) across 32-bit index wrap-around.
+    constexpr uint32_t kNearWrap = 0xFFFFFFF4u;  // 12 bytes before 0x100000000 -> forces 24-byte packet to straddle wrap
+    writer.header()->write_pos.store(kNearWrap, std::memory_order_relaxed);
+    writer.header()->read_pos.store(kNearWrap, std::memory_order_relaxed);
+    const uint32_t seq_before_abort = writer.notify_seq();
+    CHECK(writer.begin_batch());
+    CHECK(writer.in_batch());
+    const GpuDrawPayload discarded_draw{99u, 1u, 0u, 0u};
+    CHECK(writer.write_packet(GpuOpcode::Draw, &discarded_draw, sizeof(discarded_draw)));
+    CHECK(writer.batch_pending_bytes() == sizeof(GpuPacketHeader) + sizeof(GpuDrawPayload));
+    CHECK(reader.available_bytes() == 0u);  // invisible to consumer while staged
+    writer.abort_batch();
+    CHECK(!writer.in_batch());
+    CHECK(writer.write_pos() == kNearWrap);
+    CHECK(writer.notify_seq() == seq_before_abort);
+    CHECK(reader.available_bytes() == 0u);
+
+    // Now commit 5 packets in one BatchScope crossing 0xFFFFFFFF -> 0x00000000.
+    {
+        GpuRingWriter::BatchScope batch(writer, /*notify_on_commit=*/true);
+        CHECK(batch.active());
+        for (uint32_t i = 0; i < 5u; ++i) {
+            const GpuDrawPayload d{10u + i, 2u, i, 0u};
+            CHECK(writer.write_packet(GpuOpcode::Draw, &d, sizeof(d)));
+        }
+        // Consumer still sees 0 bytes until BatchScope exits and commits once.
+        CHECK(reader.available_bytes() == 0u);
+        CHECK(writer.notify_seq() == seq_before_abort);
+    }
+    const uint32_t expected_batch_bytes = 5u * static_cast<uint32_t>(sizeof(GpuPacketHeader) + sizeof(GpuDrawPayload));
+    CHECK(writer.write_pos() == static_cast<uint32_t>(kNearWrap + expected_batch_bytes));
+    CHECK(writer.notify_seq() == seq_before_abort + 1u);
+    CHECK(reader.available_bytes() == expected_batch_bytes);
+
+    bool saw_wrapped_pkt = false;
+    uint32_t batch_idx = 0u;
+    const size_t drained_batch = reader.drain_packets([&](const GpuPacketHeader& hdr, const uint8_t* payload, bool wrapped) {
+        CHECK(hdr.opcode == static_cast<uint16_t>(GpuOpcode::Draw));
+        const auto d = read_pod<GpuDrawPayload>(payload);
+        CHECK(d.vertex_count == 10u + batch_idx);
+        CHECK(d.instance_count == 2u);
+        CHECK(d.first_vertex == batch_idx);
+        saw_wrapped_pkt = saw_wrapped_pkt || wrapped;
+        ++batch_idx;
+    });
+    CHECK(drained_batch == 5u);
+    CHECK(saw_wrapped_pkt);
+    CHECK(reader.read_pos() == writer.write_pos());
+    CHECK(reader.available_bytes() == 0u);
+
+    // 4. Bounded backpressure without deadlock: TooLarge, batch self-deadlock guard, clean timeout,
+    //    and concurrent producer/consumer wake under simulated shader-compilation stall.
+    CHECK(writer.wait_for_space(kCap + 1u, std::chrono::milliseconds(10)) == RingWaitResult::TooLarge);
+    {
+        GpuRingWriter::BatchScope batch(writer);
+        std::array<uint8_t, 160> fill{};
+        CHECK(writer.write_bytes(fill.data(), fill.size()));
+        // Asking for 128 more bytes while 160 bytes are uncommitted in the batch exceeds capacity.
+        CHECK(writer.wait_for_space(128u, std::chrono::milliseconds(50)) == RingWaitResult::TooLarge);
+        batch.abort();
+    }
+
+    // Fill the ring completely and confirm bounded timeout returns cleanly without hanging.
+    std::vector<uint8_t> full_buf(kCap, 0x7Au);
+    CHECK(writer.write_bytes(full_buf.data(), full_buf.size()));
+    CHECK(writer.free_bytes() == 0u);
+    CHECK(writer.wait_for_space(16u, std::chrono::milliseconds(10)) == RingWaitResult::TimedOut);
+    CHECK(writer.backpressure_waits() >= 1u);
+    CHECK(writer.backpressure_timeouts() >= 1u);
+    std::vector<uint8_t> tmp;
+    CHECK(reader.drain_all(tmp) == kCap);
+
+    // Concurrent producer + stalled consumer (simulates Chrome GPU worker briefly busy compiling).
+    constexpr uint32_t kStressPackets = 64u;
+    const uint32_t drops_before = writer.dropped_packets();
+    std::atomic<uint32_t> consumed_count{0u};
+    std::atomic<bool> payload_ok{true};
+    std::thread consumer_thread([&] {
+        // Brief initial stall while producer fills the ring and enters bounded backpressure.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        uint32_t expected_idx = 0u;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (expected_idx < kStressPackets && std::chrono::steady_clock::now() < deadline) {
+            const size_t n = reader.drain_packets([&](const GpuPacketHeader& hdr, const uint8_t* payload, bool) {
+                if (hdr.opcode != static_cast<uint16_t>(GpuOpcode::Draw) ||
+                    hdr.payload_bytes != sizeof(GpuDrawPayload)) {
+                    payload_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                const auto d = read_pod<GpuDrawPayload>(payload);
+                if (d.vertex_count != expected_idx || d.first_instance != (expected_idx ^ 0xA5A5u)) {
+                    payload_ok.store(false, std::memory_order_relaxed);
+                }
+                ++expected_idx;
+            }, 8u);
+            consumed_count.store(expected_idx, std::memory_order_release);
+            if (n == 0u) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    for (uint32_t i = 0u; i < kStressPackets; ++i) {
+        const GpuDrawPayload d{i, 1u, 0u, i ^ 0xA5A5u};
+        CHECK(writer.write_packet_wait(GpuOpcode::Draw, &d, sizeof(d), std::chrono::milliseconds(2000)));
+    }
+    consumer_thread.join();
+    CHECK(consumed_count.load(std::memory_order_acquire) == kStressPackets);
+    CHECK(payload_ok.load(std::memory_order_acquire));
+    CHECK(writer.dropped_packets() == drops_before);
+
+    // 5. Corrupt/stale header clamping must never over-read ring data.
+    writer.header()->read_pos.store(0u, std::memory_order_relaxed);
+    writer.header()->write_pos.store(kCap * 3u, std::memory_order_relaxed);
+    CHECK(reader.available_bytes() == kCap);
+    // Negative wrapped delta (> 2^31) clamps to 0.
+    writer.header()->read_pos.store(100u, std::memory_order_relaxed);
+    writer.header()->write_pos.store(90u, std::memory_order_relaxed);
+    CHECK(reader.available_bytes() == 0u);
+    CHECK(reader.drain_packets([](const GpuPacketHeader&, const uint8_t*, bool) {}) == 0u);
+}
+
 void test_g5_abi_struct_sizes_and_encoder_roundtrip() {
     using namespace playgta6;
 
@@ -1704,6 +1881,7 @@ int main() {
     test_d3d12_xs_shim_flow();
     test_gpu_ring_wraparound_and_backpressure();
     test_gpu_ring_command_encoder_roundtrip();
+    test_gpu_ring_batching_coalescing_and_backpressure();
     test_g5_abi_struct_sizes_and_encoder_roundtrip();
     test_d3d12_xs_compute_and_textured_indexed_draw();
     test_v2_opcodes_and_payload_layouts();

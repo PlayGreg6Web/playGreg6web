@@ -2480,6 +2480,295 @@ void test_tracker_pipeline_cache_and_dirty_flags() {
     CHECK(tr2.default_vertex_slot_mask != 0);
 }
 
+void test_3d_pso_parity_and_bounded_cache() {
+    // 1. 4-RT 3D G-buffer PSO with IndependentBlendEnable, reverse-Z depth + negative depth bias,
+    //    asymmetric front/back stencil ops + masks, cull/front-face, unclipped depth, 4x MSAA
+    //    partial sample mask, alpha-to-coverage, and garbage in unused RenderTarget[4..7].
+    {
+        D3D12GraphicsPsoDesc gbuf = basic_desc();
+        gbuf.NumRenderTargets = 4;
+        gbuf.RTVFormats[0] = D::R8G8B8A8_UNORM_SRGB;
+        gbuf.RTVFormats[1] = D::R10G10B10A2_UNORM;
+        gbuf.RTVFormats[2] = D::R8G8B8A8_UNORM;
+        gbuf.RTVFormats[3] = D::R16G16_FLOAT;
+        gbuf.DSVFormat = D::D32_FLOAT_S8X24_UINT;
+
+        gbuf.BlendState.AlphaToCoverageEnable = true;
+        gbuf.BlendState.IndependentBlendEnable = true;
+        // RT0: standard alpha blend, RGB write mask
+        gbuf.BlendState.RenderTarget[0].BlendEnable = true;
+        gbuf.BlendState.RenderTarget[0].SrcBlend = D3D12Blend::SrcAlpha;
+        gbuf.BlendState.RenderTarget[0].DestBlend = D3D12Blend::InvSrcAlpha;
+        gbuf.BlendState.RenderTarget[0].BlendOp = D3D12BlendOp::Add;
+        gbuf.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12Blend::One;
+        gbuf.BlendState.RenderTarget[0].DestBlendAlpha = D3D12Blend::Zero;
+        gbuf.BlendState.RenderTarget[0].BlendOpAlpha = D3D12BlendOp::Add;
+        gbuf.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12ColorWriteEnable::Red | D3D12ColorWriteEnable::Green | D3D12ColorWriteEnable::Blue;
+        // RT1: opaque normals
+        gbuf.BlendState.RenderTarget[1].BlendEnable = false;
+        gbuf.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12ColorWriteEnable::All;
+        // RT2: Min blend op (D3D12 factors normalized to One/One for WebGPU)
+        gbuf.BlendState.RenderTarget[2].BlendEnable = true;
+        gbuf.BlendState.RenderTarget[2].SrcBlend = D3D12Blend::SrcAlpha;
+        gbuf.BlendState.RenderTarget[2].DestBlend = D3D12Blend::DestAlpha;
+        gbuf.BlendState.RenderTarget[2].BlendOp = D3D12BlendOp::Min;
+        gbuf.BlendState.RenderTarget[2].SrcBlendAlpha = D3D12Blend::Zero;
+        gbuf.BlendState.RenderTarget[2].DestBlendAlpha = D3D12Blend::SrcAlpha;
+        gbuf.BlendState.RenderTarget[2].BlendOpAlpha = D3D12BlendOp::Max;
+        gbuf.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12ColorWriteEnable::All;
+        // RT3: opaque motion vectors (RG only)
+        gbuf.BlendState.RenderTarget[3].BlendEnable = false;
+        gbuf.BlendState.RenderTarget[3].RenderTargetWriteMask =
+            D3D12ColorWriteEnable::Red | D3D12ColorWriteEnable::Green;
+        // Unused RT4..7 with zeroed/invalid blend enums or LogicOp must NOT trigger diagnostics!
+        gbuf.BlendState.RenderTarget[4].BlendEnable = true;
+        gbuf.BlendState.RenderTarget[4].SrcBlend = static_cast<D3D12Blend>(0);
+        gbuf.BlendState.RenderTarget[5].LogicOpEnable = true;
+        gbuf.BlendState.RenderTarget[5].LogicOp = D3D12LogicOp::Xor;
+
+        // Reverse-Z depth + negative shadow/decal depth bias + asymmetric stencil
+        gbuf.DepthStencilState.DepthEnable = true;
+        gbuf.DepthStencilState.DepthWriteMask = D3D12DepthWriteMask::All;
+        gbuf.DepthStencilState.DepthFunc = D3D12ComparisonFunc::GreaterEqual;
+        gbuf.DepthStencilState.StencilEnable = true;
+        gbuf.DepthStencilState.StencilReadMask = 0x7F;
+        gbuf.DepthStencilState.StencilWriteMask = 0x3C;
+        gbuf.DepthStencilState.FrontFace = {
+            D3D12StencilOp::Keep,
+            D3D12StencilOp::IncrSat,
+            D3D12StencilOp::Replace,
+            D3D12ComparisonFunc::Equal,
+        };
+        gbuf.DepthStencilState.BackFace = {
+            D3D12StencilOp::Zero,
+            D3D12StencilOp::DecrSat,
+            D3D12StencilOp::Incr,
+            D3D12ComparisonFunc::NotEqual,
+        };
+
+        gbuf.RasterizerState.CullMode = D3D12CullMode::Front;
+        gbuf.RasterizerState.FrontCounterClockwise = true;
+        gbuf.RasterizerState.DepthBias = -4;
+        gbuf.RasterizerState.SlopeScaledDepthBias = -1.5f;
+        gbuf.RasterizerState.DepthBiasClamp = -0.02f;
+        gbuf.RasterizerState.DepthClipEnable = false;
+        gbuf.SampleDesc.Count = 4;
+        gbuf.SampleMask = 0x5u;
+
+        PipelineKeyOptions opts{};
+        opts.features = WgpuFeature::DepthClipControl | WgpuFeature::Depth32FloatStencil8;
+        const GraphicsKeyResult r = make_graphics_pipeline_key(gbuf, {}, opts);
+        CHECK(r.diagnostics == 0);
+        CHECK(r.key.color_target_count == 4);
+        CHECK(r.key.color_targets[0].format == TF::Rgba8UnormSrgb);
+        CHECK(r.key.color_targets[0].blend_enabled == 1);
+        CHECK(r.key.color_targets[0].write_mask == 7);
+        CHECK(r.key.color_targets[1].format == TF::Rgb10a2Unorm && r.key.color_targets[1].blend_enabled == 0);
+        CHECK(r.key.color_targets[2].blend_enabled == 1);
+        CHECK(r.key.color_targets[2].color.operation == WgpuBlendOperation::Min);
+        CHECK(r.key.color_targets[2].color.src_factor == WgpuBlendFactor::One);
+        CHECK(r.key.color_targets[2].color.dst_factor == WgpuBlendFactor::One);
+        CHECK(r.key.color_targets[2].alpha.operation == WgpuBlendOperation::Max);
+        CHECK(r.key.color_targets[2].alpha.src_factor == WgpuBlendFactor::One);
+        CHECK(r.key.color_targets[2].alpha.dst_factor == WgpuBlendFactor::One);
+        CHECK(r.key.color_targets[3].format == TF::Rg16Float && r.key.color_targets[3].write_mask == 3);
+
+        CHECK(r.key.depth_stencil.format == TF::Depth32FloatStencil8);
+        CHECK(r.key.depth_stencil.depth_write_enabled == 1);
+        CHECK(r.key.depth_stencil.depth_compare == WgpuCompareFunction::GreaterEqual);
+        CHECK(r.key.depth_stencil.stencil_read_mask == 0x7Fu);
+        CHECK(r.key.depth_stencil.stencil_write_mask == 0x3Cu);
+        CHECK(r.key.depth_stencil.stencil_front.compare == WgpuCompareFunction::Equal);
+        CHECK(r.key.depth_stencil.stencil_front.depth_fail_op == WgpuStencilOperation::IncrementClamp);
+        CHECK(r.key.depth_stencil.stencil_front.pass_op == WgpuStencilOperation::Replace);
+        CHECK(r.key.depth_stencil.stencil_back.compare == WgpuCompareFunction::NotEqual);
+        CHECK(r.key.depth_stencil.stencil_back.fail_op == WgpuStencilOperation::Zero);
+        CHECK(r.key.depth_stencil.stencil_back.depth_fail_op == WgpuStencilOperation::DecrementClamp);
+        CHECK(r.key.depth_stencil.stencil_back.pass_op == WgpuStencilOperation::IncrementWrap);
+        CHECK(r.key.depth_stencil.depth_bias == -4);
+        CHECK(r.key.depth_stencil.depth_bias_slope_scale_bits == std::bit_cast<uint32_t>(-1.5f));
+        CHECK(r.key.depth_stencil.depth_bias_clamp_bits == std::bit_cast<uint32_t>(-0.02f));
+
+        CHECK(r.key.primitive.cull_mode == WgpuCullMode::Front);
+        CHECK(r.key.primitive.front_face == WgpuFrontFace::Ccw);
+        CHECK(r.key.primitive.unclipped_depth == 1);
+        CHECK(r.key.multisample.count == 4);
+        CHECK(r.key.multisample.mask == 0x5u);
+        CHECK(r.key.multisample.alpha_to_coverage_enabled == 1);
+
+        // ReadOnlyDepth + ReadOnlyStencil bound DSV disables depth write and stencil writes cleanly.
+        PipelineVariantState ro{};
+        ro.flags = VariantFlags::BoundTargets;
+        ro.num_render_targets = 4;
+        for (uint32_t i = 0; i < 4; ++i) {
+            ro.rtv_formats[i] = gbuf.RTVFormats[i];
+        }
+        ro.dsv_format = gbuf.DSVFormat;
+        ro.sample_count = 4;
+        ro.dsv_flags = D3D12DsvFlags::ReadOnlyDepth | D3D12DsvFlags::ReadOnlyStencil;
+        const GraphicsKeyResult r_ro = make_graphics_pipeline_key(gbuf, ro, opts);
+        CHECK(r_ro.key.depth_stencil.depth_write_enabled == 0);
+        CHECK(r_ro.key.depth_stencil.depth_compare == WgpuCompareFunction::GreaterEqual);
+        CHECK(r_ro.key.depth_stencil.stencil_write_mask == 0u);
+        CHECK(r_ro.key.depth_stencil.stencil_read_mask == 0x7Fu);
+        CHECK(r_ro.key.depth_stencil.stencil_front.pass_op == WgpuStencilOperation::Keep);
+        CHECK(r_ro.key.depth_stencil.stencil_back.fail_op == WgpuStencilOperation::Keep);
+        CHECK(!(r_ro.key == r.key));
+        CHECK(hash_key(r_ro.key) != hash_key(r.key));
+    }
+
+    // 2. Depth-only shadow PSO ignores garbage RenderTarget[0] blend state; promoted R11G11B10_FLOAT
+    //    HDR target remaps DstAlpha -> One / OneMinusDstAlpha -> Zero.
+    {
+        D3D12GraphicsPsoDesc shadow = basic_desc();
+        shadow.ps = 0;
+        shadow.NumRenderTargets = 0;
+        shadow.RTVFormats[0] = D::UNKNOWN;
+        shadow.BlendState.RenderTarget[0].BlendEnable = true;
+        shadow.BlendState.RenderTarget[0].SrcBlend = static_cast<D3D12Blend>(0);
+        shadow.DepthStencilState.DepthFunc = D3D12ComparisonFunc::Greater;
+        const GraphicsKeyResult sr = make_graphics_pipeline_key(shadow);
+        CHECK(sr.diagnostics == 0);
+        CHECK(sr.key.color_target_count == 0);
+        CHECK(sr.key.depth_stencil.depth_compare == WgpuCompareFunction::Greater);
+
+        D3D12GraphicsPsoDesc hdr = basic_desc();
+        hdr.RTVFormats[0] = D::R11G11B10_FLOAT;
+        hdr.BlendState.RenderTarget[0].BlendEnable = true;
+        hdr.BlendState.RenderTarget[0].SrcBlend = D3D12Blend::DestAlpha;
+        hdr.BlendState.RenderTarget[0].DestBlend = D3D12Blend::InvDestAlpha;
+        hdr.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12Blend::InvDestAlpha;
+        hdr.BlendState.RenderTarget[0].DestBlendAlpha = D3D12Blend::DestAlpha;
+        const GraphicsKeyResult hr = make_graphics_pipeline_key(hdr);  // falls back to rgba16float
+        CHECK(hr.key.color_targets[0].format == TF::Rgba16Float);
+        CHECK(hr.key.color_targets[0].color.src_factor == WgpuBlendFactor::One);
+        CHECK(hr.key.color_targets[0].color.dst_factor == WgpuBlendFactor::Zero);
+        CHECK(hr.key.color_targets[0].alpha.src_factor == WgpuBlendFactor::Zero);
+        CHECK(hr.key.color_targets[0].alpha.dst_factor == WgpuBlendFactor::One);
+    }
+
+    // 3. GraphicsPso::canonical_variant deduplication + ClearDepthStencilView sanitization +
+    //    vertex offset overflow guard.
+    {
+        PipelineCache cache;
+        GraphicsPso pso(basic_desc());
+        PipelineVariantState v1{};
+        v1.flags = VariantFlags::BoundTargets;
+        v1.num_render_targets = 2;
+        v1.rtv_formats[0] = D::R8G8B8A8_UNORM;
+        v1.rtv_formats[1] = D::UNKNOWN;  // trailing hole
+        v1.dsv_format = D::UNKNOWN;
+        v1.dsv_flags = D3D12DsvFlags::ReadOnlyDepth;  // irrelevant with no DSV
+        v1.sample_count = 0;                          // normalizes to 1
+        v1.topology = D3DPrimitiveTopology::Undefined;
+
+        PipelineVariantState v2{};
+        v2.flags = VariantFlags::BoundTargets;
+        v2.num_render_targets = 1;
+        v2.rtv_formats[0] = D::R8G8B8A8_UNORM;
+        v2.dsv_format = D::UNKNOWN;
+        v2.sample_count = 1;
+        v2.topology = D3DPrimitiveTopology::TriangleList;
+
+        const PipelineResolution r1 = pso.resolve(cache, v1);
+        const PipelineResolution r2 = pso.resolve(cache, v2);
+        CHECK(r1.usable() && r1.pipeline_id == r2.pipeline_id && !r2.created);
+        CHECK(pso.variant_count() == 1);
+
+        // ClearDepthStencilView clamps out-of-range / NaN depth to [0, 1] and preserves reverse-Z 0.0.
+        CommandListStateTracker tracker;
+        const DepthStencilViewInfo ds = dsv(77, 128, 128, D::D32_FLOAT);
+        tracker.ClearDepthStencilView(ds, D3D12ClearFlags::Depth, std::numeric_limits<float>::quiet_NaN(), 0);
+        tracker.flush_pending_clears();
+        CHECK(tracker.passes().back().depth_stencil.depth_clear_value == 1.0f);
+        tracker.ClearDepthStencilView(ds, D3D12ClearFlags::Depth, -0.5f, 0);
+        tracker.flush_pending_clears();
+        CHECK(tracker.passes().back().depth_stencil.depth_clear_value == 0.0f);
+        tracker.ClearDepthStencilView(ds, D3D12ClearFlags::Depth, 2.5f, 0);
+        tracker.flush_pending_clears();
+        CHECK(tracker.passes().back().depth_stencil.depth_clear_value == 1.0f);
+
+        // Overflowing vertex element AlignedByteOffset must not wrap around in uint32_t.
+        const D3D12InputElementDesc bad_elem{
+            "POSITION", 0, D::R32G32B32A32_FLOAT, 0, 0xFFFFFFFCu, D3D12InputClassification::PerVertexData, 0};
+        D3D12GraphicsPsoDesc ov = basic_desc();
+        ov.pInputElementDescs = &bad_elem;
+        ov.NumInputElements = 1;
+        CHECK(has(make_graphics_pipeline_key(ov).diagnostics, PipelineDiag::VertexLayoutInvalid));
+    }
+
+    // 4. Bounded LRU PipelineCache: evicts least-recently-used unreferenced entries when capacity
+    //    is exceeded, never evicts referenced entries, and supports explicit trim_unreferenced().
+    {
+        std::vector<uint32_t> callback_evicted;
+        PipelineCacheOptions opts{};
+        opts.eviction = EvictionPolicy::Retain;
+        opts.max_graphics_entries = 4;
+        opts.max_compute_entries = 2;
+        opts.on_evict = [&](uint32_t id) { callback_evicted.push_back(id); };
+        PipelineCache cache(opts);
+
+        const auto keys = distinct_keys(6);
+        std::vector<uint32_t> ids(6, 0);
+        // Insert keys[0..3] and release keys[0..2] (leaving keys[3] referenced).
+        for (size_t i = 0; i < 4; ++i) {
+            ids[i] = cache.acquire(keys[i]).pipeline_id;
+        }
+        // Touch keys[0] so keys[1] is strictly the oldest unreferenced entry!
+        CHECK(cache.acquire(keys[0]).pipeline_id == ids[0]);
+        CHECK(!cache.release(keys[0]).has_value());
+        CHECK(!cache.release(keys[0]).has_value());
+        CHECK(!cache.release(keys[1]).has_value());
+        CHECK(!cache.release(keys[2]).has_value());
+        CHECK(cache.stats().live_graphics == 4);
+        CHECK(callback_evicted.empty());
+
+        // Inserting keys[4] exceeds max_graphics_entries (4) -> must evict keys[1] (oldest unref).
+        ids[4] = cache.acquire(keys[4]).pipeline_id;
+        CHECK(cache.stats().live_graphics == 4);
+        CHECK(cache.stats().evictions == 1);
+        CHECK(callback_evicted.size() == 1 && callback_evicted[0] == ids[1]);
+        CHECK(!cache.find(keys[1]).has_value());
+        CHECK(cache.find(keys[0]).has_value());
+        CHECK(cache.find(keys[3]).has_value());  // referenced entry preserved
+
+        // If all live entries are referenced, exceeding max_graphics_entries does NOT evict them.
+        CHECK(cache.acquire(keys[0]).pipeline_id == ids[0]);
+        CHECK(cache.acquire(keys[2]).pipeline_id == ids[2]);
+        ids[5] = cache.acquire(keys[5]).pipeline_id;
+        CHECK(cache.stats().live_graphics == 5);  // all 5 have refs >= 1
+        CHECK(cache.stats().evictions == 1);
+
+        // Compute cache LRU bound + explicit trim_unreferenced().
+        const ComputePipelineKey c0 = make_compute_pipeline_key({1, 0x10});
+        const ComputePipelineKey c1 = make_compute_pipeline_key({1, 0x20});
+        const ComputePipelineKey c2 = make_compute_pipeline_key({1, 0x30});
+        const uint32_t cid0 = cache.acquire(c0).pipeline_id;
+        const uint32_t cid1 = cache.acquire(c1).pipeline_id;
+        CHECK(!cache.release(c0).has_value());
+        CHECK(!cache.release(c1).has_value());
+        const uint32_t cid2 = cache.acquire(c2).pipeline_id;
+        CHECK(cid2 != 0);
+        CHECK(cache.stats().live_compute == 2);
+        CHECK(!cache.find(c0).has_value());
+        CHECK(cache.find(c1).has_value());
+        CHECK(std::find(callback_evicted.begin(), callback_evicted.end(), cid0) != callback_evicted.end());
+
+        // Release keys[0] and keys[2], then trim_unreferenced(0, 0, &trimmed) evicts all unref entries.
+        CHECK(!cache.release(keys[0]).has_value());
+        CHECK(!cache.release(keys[2]).has_value());
+        CHECK(!cache.release(c2).has_value());
+        std::vector<uint32_t> trimmed;
+        const size_t n_trimmed = cache.trim_unreferenced(0, 0, &trimmed);
+        CHECK(n_trimmed == 4);  // keys[0], keys[2], c1, c2
+        CHECK(trimmed.size() == 4);
+        CHECK(cache.stats().live_graphics == 3);  // keys[3], keys[4], keys[5] still referenced
+        CHECK(cache.stats().live_compute == 0);
+        CHECK(std::find(trimmed.begin(), trimmed.end(), cid1) != trimmed.end());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2507,6 +2796,7 @@ int main() {
     test_g77_pso_hotpath_stress();
     test_ui_a8_blend_fidelity();
     test_tracker_pipeline_cache_and_dirty_flags();
+    test_3d_pso_parity_and_bounded_cache();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_pso_cache failed with %d failure(s)\n", g_failures);

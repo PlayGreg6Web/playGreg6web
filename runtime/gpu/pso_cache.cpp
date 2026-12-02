@@ -1185,7 +1185,12 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
             if (offset == kD3D12AppendAlignedElement) {
                 offset = align_up(slot_end[e.InputSlot], std::min(4u, raw_byte_size));
             }
-            slot_end[e.InputSlot] = std::max(slot_end[e.InputSlot], offset + raw_byte_size);
+            const uint64_t end64 = uint64_t{offset} + uint64_t{raw_byte_size};
+            if (end64 > std::numeric_limits<uint32_t>::max() - 4u) {
+                diag |= PipelineDiag::VertexLayoutInvalid;
+            } else {
+                slot_end[e.InputSlot] = std::max(slot_end[e.InputSlot], static_cast<uint32_t>(end64));
+            }
         }
         if (!vf.supported()) {
             diag |= PipelineDiag::VertexFormatUnsupported;
@@ -1309,7 +1314,12 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
             }
             const uint32_t fsize = vertex_format_byte_size(f.format);
             if (fsize != 0) {
-                slot_end[f.slot] = std::max(slot_end[f.slot], f.offset + fsize);
+                const uint64_t end64 = uint64_t{f.offset} + uint64_t{fsize};
+                if (end64 > std::numeric_limits<uint32_t>::max() - 4u) {
+                    diag |= PipelineDiag::VertexLayoutInvalid;
+                } else {
+                    slot_end[f.slot] = std::max(slot_end[f.slot], static_cast<uint32_t>(end64));
+                }
             }
             location_mask |= 1u << f.location;
             attrs[attr_count++] = Attr{f.slot, f.offset, f.location, f.format};
@@ -1489,9 +1499,19 @@ GraphicsPsoTranslation translate_graphics_pso(const D3D12GraphicsPsoDesc& desc, 
         diag |= PipelineDiag::DepthBoundsUnsupported;
     }
 
-    // Blend (format-independent part).
+    // Formats and sampling as declared by the PSO.
+    t.num_render_targets = std::min(desc.NumRenderTargets, kMaxColorTargets);
+    for (uint32_t i = 0; i < t.num_render_targets; ++i) {
+        t.rtv_formats[i] = desc.RTVFormats[i];
+    }
+
+    // Blend (format-independent part). Only lower slots declared by the PSO so uninitialized
+    // trailing RenderTarget[] entries (or depth-only PSOs) never emit spurious diagnostics.
     const D3D12BlendDesc& bs = desc.BlendState;
-    for (uint32_t i = 0; i < kMaxColorTargets; ++i) {
+    for (uint32_t i = 0; i < t.num_render_targets; ++i) {
+        if (desc.RTVFormats[i] == DxgiFormat::UNKNOWN) {
+            continue;
+        }
         const D3D12RenderTargetBlendDesc& rt = bs.IndependentBlendEnable ? bs.RenderTarget[i] : bs.RenderTarget[0];
         k.color_targets[i] = lower_render_target_blend(rt, features, &diag);
         t.raw_write_masks[i] = k.color_targets[i].write_mask;
@@ -1506,18 +1526,13 @@ GraphicsPsoTranslation translate_graphics_pso(const D3D12GraphicsPsoDesc& desc, 
                 t.color_blend_factor_mask |= static_cast<uint8_t>(1u << i);
             }
         }
-        if (i < desc.NumRenderTargets && desc.RTVFormats[i] == DxgiFormat::A8_UNORM) {
+        if (desc.RTVFormats[i] == DxgiFormat::A8_UNORM) {
             // An A8 target (rgba8unorm here, see describe_dxgi) stores only the output's alpha.
             k.color_targets[i].write_mask &= D3D12ColorWriteEnable::Alpha;
         }
     }
     k.multisample.alpha_to_coverage_enabled = bs.AlphaToCoverageEnable ? 1 : 0;
 
-    // Formats and sampling as declared by the PSO.
-    t.num_render_targets = std::min(desc.NumRenderTargets, kMaxColorTargets);
-    for (uint32_t i = 0; i < t.num_render_targets; ++i) {
-        t.rtv_formats[i] = desc.RTVFormats[i];
-    }
     t.dsv_format = desc.DSVFormat;
     t.sample_count = desc.SampleDesc.Count == 0 ? 1u : desc.SampleDesc.Count;
     if (t.sample_count > 1 && desc.SampleDesc.Quality != 0) {
@@ -1607,9 +1622,14 @@ uint64_t specialize_graphics_pipeline_key(const GraphicsPsoTranslation& t,
             diag |= PipelineDiag::BlendOnNonBlendableFormat;
             ct.blend_enabled = 0;
         }
-        if (ct.blend_enabled != 0 && (m.diagnostics & FormatDiag::AlphaIgnored) != 0) {
-            // X8 targets (e.g. B8G8R8X8_* promoted to bgra8unorm) have no alpha channel in D3D12:
-            // destination alpha always reads as 1.0 (DstAlpha -> One, OneMinusDstAlpha -> Zero).
+        const bool alpha_ignored_in_promoted =
+            (m.diagnostics & FormatDiag::AlphaIgnored) != 0 ||
+            (has_alpha_channel(ct.format) &&
+             (rtv[i] == DxgiFormat::R11G11B10_FLOAT || rtv[i] == DxgiFormat::R9G9B9E5_SHAREDEXP));
+        if (ct.blend_enabled != 0 && alpha_ignored_in_promoted) {
+            // Targets with no alpha channel in D3D12 (X8 formats promoted to bgra8unorm, or HDR
+            // R11G11B10_FLOAT / R9G9B9E5_SHAREDEXP promoted to rgba16float) read destination alpha
+            // as 1.0 (DstAlpha -> One, OneMinusDstAlpha -> Zero).
             auto fix_dst_alpha = [](WgpuBlendFactor& f) noexcept {
                 if (f == WgpuBlendFactor::DstAlpha) {
                     f = WgpuBlendFactor::One;
@@ -1782,7 +1802,7 @@ uint64_t specialize_graphics_pipeline_key(const GraphicsPsoTranslation& t,
         const uint32_t size = vertex_format_byte_size(a.format);
         const uint32_t stride = k.vertex_buffers[a.buffer_index].array_stride;
         const uint64_t limit = stride == 0 ? kMaxVertexBufferArrayStride : stride;
-        if (uint64_t{a.offset} + size > limit || a.offset % std::min(4u, size) != 0) {
+        if (size == 0u || uint64_t{a.offset} + size > limit || a.offset % std::min(4u, size) != 0) {
             diag |= PipelineDiag::VertexLayoutInvalid;
         }
     }
@@ -1830,6 +1850,7 @@ public:
         uint64_t hash = 0;
         uint32_t id = 0;
         std::atomic<uint32_t> refs{0};
+        std::atomic<uint64_t> last_used{0};
         uint8_t state = kEmpty;
     };
 
@@ -1837,16 +1858,23 @@ public:
     template <typename Alloc>
     std::tuple<uint32_t, bool, bool> acquire(uint64_t hash, const Key& key, Alloc&& alloc) {
         Shard& shard = shards_[hash & (kShardCount - 1)];
+        const uint64_t tick = lru_clock_.fetch_add(1, std::memory_order_relaxed) + 1;
         {
             std::shared_lock lock(shard.mutex);
             if (Slot* s = find_in(shard, hash, key)) {
-                s->refs.fetch_add(1, std::memory_order_relaxed);
+                if (s->refs.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    shard.unreferenced.fetch_sub(1, std::memory_order_relaxed);
+                }
+                s->last_used.store(tick, std::memory_order_relaxed);
                 return {s->id, false, false};
             }
         }
         std::unique_lock lock(shard.mutex);
         if (Slot* s = find_in(shard, hash, key)) {
-            s->refs.fetch_add(1, std::memory_order_relaxed);
+            if (s->refs.fetch_add(1, std::memory_order_relaxed) == 0) {
+                shard.unreferenced.fetch_sub(1, std::memory_order_relaxed);
+            }
+            s->last_used.store(tick, std::memory_order_relaxed);
             return {s->id, false, false};
         }
         if (shard.capacity == 0) {
@@ -1885,6 +1913,7 @@ public:
         dst.hash = hash;
         dst.id = id;
         dst.refs.store(1, std::memory_order_relaxed);
+        dst.last_used.store(tick, std::memory_order_relaxed);
         dst.state = kOccupied;
         ++shard.occupied;
         return {id, true, collided};
@@ -1899,10 +1928,14 @@ public:
             return {0, false};
         }
         uint32_t refs = slot->refs.load(std::memory_order_relaxed);
+        const bool was_referenced = refs > 0;
         if (refs > 0) {
             slot->refs.store(--refs, std::memory_order_relaxed);
         }
         if (refs == 0 && evict_unreferenced) {
+            if (!was_referenced) {
+                shard.unreferenced.fetch_sub(1, std::memory_order_relaxed);
+            }
             const uint32_t id = slot->id;
             slot->state = kTombstone;
             slot->id = 0;
@@ -1910,7 +1943,63 @@ public:
             ++shard.tombstones;
             return {id, true};
         }
+        if (refs == 0 && was_referenced) {
+            shard.unreferenced.fetch_add(1, std::memory_order_relaxed);
+        }
         return {slot->id, false};
+    }
+
+    // Evicts the globally least-recently-used unreferenced (refs == 0) entry across shards,
+    // holding at most one shard lock at a time (zero deadlock risk). Returns the evicted id or 0
+    // if every live entry is currently referenced.
+    uint32_t evict_one_lru_unreferenced() {
+        size_t best_shard = kShardCount;
+        uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+        for (size_t s = 0; s < kShardCount; ++s) {
+            const Shard& shard = shards_[s];
+            if (shard.unreferenced.load(std::memory_order_relaxed) == 0) {
+                continue;
+            }
+            std::shared_lock lock(shard.mutex);
+            for (size_t i = 0; i < shard.capacity; ++i) {
+                const Slot& slot = shard.table[i];
+                if (slot.state == kOccupied && slot.refs.load(std::memory_order_relaxed) == 0) {
+                    const uint64_t t = slot.last_used.load(std::memory_order_relaxed);
+                    if (best_shard == kShardCount || t < best_tick) {
+                        best_tick = t;
+                        best_shard = s;
+                    }
+                }
+            }
+        }
+        if (best_shard == kShardCount) {
+            return 0;
+        }
+        Shard& shard = shards_[best_shard];
+        std::unique_lock lock(shard.mutex);
+        size_t victim_idx = shard.capacity;
+        uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < shard.capacity; ++i) {
+            const Slot& slot = shard.table[i];
+            if (slot.state == kOccupied && slot.refs.load(std::memory_order_relaxed) == 0) {
+                const uint64_t t = slot.last_used.load(std::memory_order_relaxed);
+                if (victim_idx == shard.capacity || t < victim_tick) {
+                    victim_tick = t;
+                    victim_idx = i;
+                }
+            }
+        }
+        if (victim_idx == shard.capacity) {
+            return 0;
+        }
+        Slot& victim = shard.table[victim_idx];
+        const uint32_t evicted_id = victim.id;
+        victim.state = kTombstone;
+        victim.id = 0;
+        --shard.occupied;
+        ++shard.tombstones;
+        shard.unreferenced.fetch_sub(1, std::memory_order_relaxed);
+        return evicted_id;
     }
 
     std::optional<std::pair<uint32_t, uint32_t>> find(uint64_t hash, const Key& key) const {
@@ -1929,6 +2018,7 @@ private:
         size_t capacity = 0;
         size_t occupied = 0;
         size_t tombstones = 0;
+        std::atomic<size_t> unreferenced{0};
     };
 
     static void rehash(Shard& shard, size_t new_cap) {
@@ -1947,6 +2037,7 @@ private:
             next[idx].hash = src.hash;
             next[idx].id = src.id;
             next[idx].refs.store(src.refs.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            next[idx].last_used.store(src.last_used.load(std::memory_order_relaxed), std::memory_order_relaxed);
             next[idx].state = kOccupied;
         }
         shard.table = std::move(next);
@@ -1990,6 +2081,7 @@ private:
         }
     }
 
+    std::atomic<uint64_t> lru_clock_{0};
     std::array<Shard, kShardCount> shards_;
 };
 
@@ -2017,18 +2109,48 @@ struct PipelineCache::Impl {
         if (options.id_allocator) {
             return options.id_allocator();
         }
-        return next_id.fetch_add(1, std::memory_order_relaxed);
+        uint32_t id = next_id.fetch_add(1, std::memory_order_relaxed);
+        while (id == 0) {
+            id = next_id.fetch_add(1, std::memory_order_relaxed);
+        }
+        return id;
+    }
+
+    template <typename Map>
+    size_t trim_map(Map& map,
+                    std::atomic<uint64_t>& live,
+                    size_t target_max,
+                    std::vector<uint32_t>* evicted_ids) {
+        size_t evicted_count = 0;
+        while (live.load(std::memory_order_relaxed) > target_max) {
+            const uint32_t evicted_id = map.evict_one_lru_unreferenced();
+            if (evicted_id == 0) {
+                break;
+            }
+            evictions.fetch_add(1, std::memory_order_relaxed);
+            live.fetch_sub(1, std::memory_order_relaxed);
+            ++evicted_count;
+            if (evicted_ids != nullptr) {
+                evicted_ids->push_back(evicted_id);
+            } else if (options.on_evict) {
+                options.on_evict(evicted_id);
+            }
+        }
+        return evicted_count;
     }
 
     template <typename Map, typename Key>
-    CacheLookup acquire(Map& map, const Key& key, std::atomic<uint64_t>& live) {
+    CacheLookup acquire(Map& map, const Key& key, std::atomic<uint64_t>& live, size_t max_entries) {
         lookups.fetch_add(1, std::memory_order_relaxed);
         const auto [id, created, collided] = map.acquire(hash(&key, sizeof(key)), key, [this] { return allocate_id(); });
         if (created) {
             misses.fetch_add(1, std::memory_order_relaxed);
-            live.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t now_live = live.fetch_add(1, std::memory_order_relaxed) + 1;
             if (collided) {
                 collisions.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (max_entries > 0 && now_live > max_entries) {
+                (void)trim_map(map, live, max_entries, nullptr);
             }
         } else {
             hits.fetch_add(1, std::memory_order_relaxed);
@@ -2056,11 +2178,11 @@ PipelineCache::PipelineCache(PipelineCacheOptions options) : impl_(std::make_uni
 PipelineCache::~PipelineCache() = default;
 
 CacheLookup PipelineCache::acquire(const GraphicsPipelineKey& key) {
-    return impl_->acquire(impl_->graphics, key, impl_->live_graphics);
+    return impl_->acquire(impl_->graphics, key, impl_->live_graphics, impl_->options.max_graphics_entries);
 }
 
 CacheLookup PipelineCache::acquire(const ComputePipelineKey& key) {
-    return impl_->acquire(impl_->compute, key, impl_->live_compute);
+    return impl_->acquire(impl_->compute, key, impl_->live_compute, impl_->options.max_compute_entries);
 }
 
 std::optional<uint32_t> PipelineCache::release(const GraphicsPipelineKey& key) {
@@ -2103,6 +2225,15 @@ void PipelineCache::note_variant() noexcept {
     impl_->variants.fetch_add(1, std::memory_order_relaxed);
 }
 
+size_t PipelineCache::trim_unreferenced(size_t target_max_graphics,
+                                        size_t target_max_compute,
+                                        std::vector<uint32_t>* evicted_ids) {
+    size_t evicted = 0;
+    evicted += impl_->trim_map(impl_->graphics, impl_->live_graphics, target_max_graphics, evicted_ids);
+    evicted += impl_->trim_map(impl_->compute, impl_->live_compute, target_max_compute, evicted_ids);
+    return evicted;
+}
+
 // =====================================================================================================
 // GraphicsPso
 // =====================================================================================================
@@ -2114,20 +2245,37 @@ GraphicsPso::~GraphicsPso() = default;
 
 PipelineVariantState GraphicsPso::canonical_variant(const PipelineVariantState& v) const noexcept {
     PipelineVariantState c{};
-    c.topology = v.topology;
+    if (v.topology == D3DPrimitiveTopology::Undefined) {
+        switch (translation_.topology_type) {
+            case D3D12PrimitiveTopologyType::Point: c.topology = D3DPrimitiveTopology::PointList; break;
+            case D3D12PrimitiveTopologyType::Line: c.topology = D3DPrimitiveTopology::LineList; break;
+            case D3D12PrimitiveTopologyType::Triangle: c.topology = D3DPrimitiveTopology::TriangleList; break;
+            default: c.topology = D3DPrimitiveTopology::Undefined; break;
+        }
+    } else {
+        c.topology = v.topology;
+    }
     c.flags = v.flags & VariantFlags::BoundTargets;
     if (c.flags != 0) {
-        c.num_render_targets = std::min(v.num_render_targets, kMaxColorTargets);
-        for (uint32_t i = 0; i < c.num_render_targets; ++i) {
+        const uint32_t raw_rt = std::min(v.num_render_targets, kMaxColorTargets);
+        uint32_t highest_rt = 0;
+        for (uint32_t i = 0; i < raw_rt; ++i) {
             c.rtv_formats[i] = v.rtv_formats[i];
+            if (v.rtv_formats[i] != DxgiFormat::UNKNOWN) {
+                highest_rt = i + 1;
+            }
         }
+        c.num_render_targets = highest_rt;
         c.dsv_format = v.dsv_format;
-        c.sample_count = v.sample_count;
-        c.dsv_flags = static_cast<uint8_t>(v.dsv_flags & (D3D12DsvFlags::ReadOnlyDepth | D3D12DsvFlags::ReadOnlyStencil));
+        c.sample_count = v.sample_count == 0 ? 1u : v.sample_count;
+        c.dsv_flags = c.dsv_format != DxgiFormat::UNKNOWN
+                          ? static_cast<uint8_t>(v.dsv_flags &
+                                                 (D3D12DsvFlags::ReadOnlyDepth | D3D12DsvFlags::ReadOnlyStencil))
+                          : 0u;
     }
-    const WgpuPrimitiveTopology topo = v.topology == D3DPrimitiveTopology::Undefined
+    const WgpuPrimitiveTopology topo = c.topology == D3DPrimitiveTopology::Undefined
                                            ? translation_.base.primitive.topology
-                                           : map_primitive_topology(v.topology).topology;
+                                           : map_primitive_topology(c.topology).topology;
     c.index_format = is_strip(topo) ? v.index_format : WgpuIndexFormat::Undefined;
     const uint32_t relevant = translation_.used_vertex_slots & ~translation_.instance_stride_zero_slots;
     c.bound_vertex_slots = v.bound_vertex_slots & relevant;
@@ -2710,19 +2858,25 @@ void CommandListStateTracker::ClearDepthStencilView(const DepthStencilViewInfo& 
         return;
     }
 
+    // WebGPU requires GPURenderPassDepthStencilAttachment.depthClearValue to be finite in [0, 1].
+    float clean_depth = std::isfinite(depth) ? std::clamp(depth, 0.0f, 1.0f) : 1.0f;
+    if (clean_depth == 0.0f) {
+        clean_depth = 0.0f;  // canonicalize -0.0f -> +0.0f
+    }
+
     PendingClear pc{};
     pc.view_id = dsv.view_id;
     pc.depth_stencil = true;
     pc.dsv = dsv;
     pc.clear_flags = flags;
-    pc.depth = depth;
+    pc.depth = clean_depth;
     pc.stencil = stencil;
 
     ClearFallback fb{};
     fb.view_id = dsv.view_id;
     fb.depth_stencil = true;
     fb.clear_flags = flags;
-    fb.depth = depth;
+    fb.depth = clean_depth;
     fb.stencil = stencil;
     Attachments temp{};
     temp.dsv = dsv;

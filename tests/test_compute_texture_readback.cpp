@@ -288,6 +288,140 @@ void test_readback_poller_idle_retirement() {
     }
     CHECK(playgta6::os::live_runtime_wasm_thread_count() == base_live);
 }
+
+// Verifies ReadbackGate safe guest VA+bytes clamping, bounded memory caps (ranges_ & parked_) in
+// hold=true mode with deadlock-free re-entrant destructors, non-blocking / clean Wasm64 timeout
+// fallback, and safe reset(release_parked) recovery.
+void test_readback_bounds_timeout_and_reset_safety() {
+    auto wait_until = [](auto pred, std::chrono::milliseconds limit = std::chrono::milliseconds(3000)) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return true;
+    };
+
+    // 1. VA + bytes overflow clamping & saturating byte counters.
+    {
+        d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+        auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+        const uint64_t s1 = gate.issue64(UINT64_MAX - 16ull, 1024ull, d3d12_guest::ReadbackKind::Buffer, 1);
+        CHECK(s1 == 1);
+        done->fetch_add(1, std::memory_order_release);
+        CHECK(gate.try_poll_slot(s1));
+        CHECK(gate.stats().clamped_ranges == 1);
+        CHECK(gate.stats().pending_bytes == 0);
+    }
+
+    // 2. Bounded ranges_ (count + byte cap) and parked_ cap in hold=true mode with re-entrant dtor.
+    {
+        d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000), /*ring_capacity=*/16);
+        gate.set_limits(/*max_pending_ranges=*/4, /*max_pending_bytes=*/256, /*max_parked_signals=*/3);
+
+        std::atomic<int> evicted_dtor_calls{0};
+        struct ReentrantDtor {
+            d3d12_guest::ReadbackGate* g;
+            std::atomic<int>* count;
+            ~ReentrantDtor() {
+                if (g != nullptr && count != nullptr) {
+                    (void)g->stats();  // must not deadlock if destroyed on range eviction
+                    count->fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        for (uint32_t i = 1; i <= 8; ++i) {
+            auto guard = std::make_shared<ReentrantDtor>(ReentrantDtor{&gate, &evicted_dtor_calls});
+            gate.issue_with_completion(0, 64, d3d12_guest::ReadbackKind::ComputeReadback, i, [guard] {});
+        }
+        const auto st = gate.stats();
+        CHECK(st.ranges_evicted >= 4);
+        CHECK(st.pending_bytes <= 256);
+        CHECK(evicted_dtor_calls.load(std::memory_order_acquire) >= 4);
+
+        // Parked signal cap: parking 5 signals when max_parked_signals == 3 releases oldest 2 cleanly.
+        std::vector<int> overflow_order;
+        for (int i = 1; i <= 5; ++i) {
+            CHECK(gate.park([&, i] {
+                (void)gate.stats();  // must run outside mutex_
+                overflow_order.push_back(i);
+            }));
+        }
+        CHECK(gate.stats().signals_pending == 3);
+        CHECK(gate.stats().parked_overflows == 2);
+        CHECK(overflow_order.size() == 2 && overflow_order[0] == 1 && overflow_order[1] == 2);
+
+        // reset(release_parked=true) invokes remaining 3 parked signals in FIFO order outside lock.
+        const size_t released = gate.reset(/*release_parked=*/true);
+        CHECK(released == 3);
+        CHECK(overflow_order.size() == 5 && overflow_order[2] == 3 && overflow_order[3] == 4 &&
+              overflow_order[4] == 5);
+        CHECK(gate.pending_count() == 0);
+        CHECK(gate.stats().signals_pending == 0);
+        CHECK(gate.stats().pending_bytes == 0);
+        CHECK(gate.completed_count() == 0);
+
+        // Gate remains fully usable after reset().
+        auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+        const uint64_t fresh = gate.issue64(0, 32, d3d12_guest::ReadbackKind::Buffer, 77);
+        CHECK(fresh == 1);
+        done->fetch_add(1, std::memory_order_release);
+        CHECK(gate.try_poll_slot(fresh));
+    }
+
+    // 3. Clean Wasm64 timeout release (no guest hang) + non-blocking / bounded wait_for_slot.
+    {
+        d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(15));
+        gate.set_release_on_timeout(true);
+        CHECK(gate.release_on_timeout());
+
+        const uint64_t s1 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::OcclusionQuery, 10);
+        // Unissued sequence must return false immediately without waiting 5000 ms.
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(!gate.wait_for_slot(s1 + 99, std::chrono::milliseconds(5000)));
+        const auto unissued_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(unissued_ms < 500);
+
+        // Non-blocking fallback (0 ms) and short bounded timeout return false cleanly.
+        d3d12_guest::ReadbackSlot slot{};
+        CHECK(!gate.wait_for_slot(s1, std::chrono::milliseconds(0), &slot));
+        CHECK(slot.seq == s1 && !slot.completed);
+        CHECK(!gate.wait_for_slot(s1, std::chrono::milliseconds(10), &slot));
+        CHECK(!slot.completed);
+
+        // Parked signal with release_on_timeout=true releases cleanly after 15 ms without hanging.
+        std::atomic<int> released_by_timeout{0};
+        CHECK(gate.park([&] { released_by_timeout.fetch_add(1, std::memory_order_acq_rel); }));
+        CHECK(wait_until([&] { return released_by_timeout.load(std::memory_order_acquire) == 1; }));
+        CHECK(gate.stats().timeouts >= 1);
+        CHECK(gate.stats().timed_out_releases >= 1);
+        CHECK(gate.stats().signals_pending == 0);
+
+        // wait_for_slot wakes promptly when consumer completes and notifies.
+        auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+        std::thread completer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            done->fetch_add(1, std::memory_order_release);
+            gate.notify();
+        });
+        CHECK(gate.wait_for_slot(s1, std::chrono::milliseconds(2000), &slot));
+        CHECK(slot.seq == s1 && slot.completed);
+        completer.join();
+
+        // reset(release_parked=false) drops pending ranges & parked signals safely without invoking them.
+        const uint64_t s2 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 20);
+        CHECK(s2 == 2);
+        std::atomic<int> dropped_invoked{0};
+        CHECK(gate.park([&] { dropped_invoked.fetch_add(1, std::memory_order_relaxed); }));
+        CHECK(gate.reset(/*release_parked=*/false) == 1);
+        CHECK(dropped_invoked.load(std::memory_order_acquire) == 0);
+        CHECK(gate.stats().signals_pending == 0);
+    }
+}
 }  // namespace
 
 int main() {
@@ -297,6 +431,7 @@ int main() {
     test_gate_completion_callback();
     test_readback_gate_fast_paths_and_ring_wrap();
     test_readback_poller_idle_retirement();
+    test_readback_bounds_timeout_and_reset_safety();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
