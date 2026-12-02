@@ -122,3 +122,122 @@ test('HttpfsMailboxSyncPoolClient.readv keeps several range requests in flight a
     await new Promise((resolve) => worker.once('exit', resolve));
   }
 });
+
+test('web/loader.js pthread bootstrap patches env.host_httpfs_readv without loader_wasm_imports.js', () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const loaderSrc = fs.readFileSync(path.resolve(__dirname, '../web/loader.js'), 'utf8');
+
+  let capturedReadv = null;
+  let capturedImportEnv = null;
+  const memBuf = new ArrayBuffer(4096);
+  const view = new DataView(memBuf);
+  // Item 0: handle=7, offset=128, dst=512, len=16, result=-1
+  view.setInt32(64, 7, true);
+  view.setBigUint64(64 + 8, 128n, true);
+  view.setBigUint64(64 + 16, 512n, true);
+  view.setBigUint64(64 + 24, 16n, true);
+  view.setBigInt64(64 + 32, -1n, true);
+
+  const recursiveStub = function _host_httpfs_readv() {
+    throw new RangeError('Maximum call stack size exceeded');
+  };
+  recursiveStub.stub = true;
+  const fakeRuntimeImports = {
+    env: {
+      memory: { buffer: memBuf },
+      host_httpfs_readv: recursiveStub,
+    },
+  };
+
+  function FakeInstance(mod, imports) {
+    capturedImportEnv = imports.env;
+    this.exports = { memory: { buffer: memBuf } };
+  }
+  function FakeModule() {}
+  FakeModule.imports = () => [{ module: 'env', name: 'host_httpfs_readv', kind: 'function' }];
+
+  const sab = new SharedArrayBuffer(64);
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+    }
+    postMessage(msg) {
+      if (msg && msg.type === 'request-httpfs-sab' && typeof this.onmessage === 'function') {
+        this.onmessage({ data: { type: 'httpfs-sab', sab, sabs: [sab], lane: 0 } });
+      }
+    }
+    close() {}
+  }
+
+  const scope = {
+    name: 'em-pthread-1',
+    location: { href: 'http://127.0.0.1:8141/loader.js' },
+    BroadcastChannel: FakeBroadcastChannel,
+    WebAssembly: { Module: FakeModule, Instance: FakeInstance },
+    PlayGta6HttpfsMailbox: {
+      HttpfsMailboxSyncPoolClient: class {
+        readv(items) {
+          capturedReadv = items;
+          items[0].dst.fill(0xab);
+          items[0].result = 16;
+        }
+      },
+      isHttpfsMailboxSab: () => true,
+      isHttpfsMailboxPoolPayload: () => true,
+    },
+    postMessage() {},
+    addEventListener() {},
+    removeEventListener() {},
+    console,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Int32Array,
+    BigInt64Array,
+    DataView,
+    ArrayBuffer,
+    SharedArrayBuffer,
+    Map,
+    Set,
+    WeakMap,
+    Reflect,
+    Proxy,
+    Symbol,
+    Object,
+    Array,
+    Number,
+    BigInt,
+    Math,
+    Error,
+    TypeError,
+    RangeError,
+    Promise,
+    URL,
+    setTimeout,
+    clearTimeout,
+  };
+  scope.self = scope;
+  scope.globalThis = scope;
+  scope.importScripts = (url) => {
+    if (String(url).includes('runtime.js')) {
+      scope.onmessage?.({ data: { httpfsMailboxSabs: [new SharedArrayBuffer(64)] } });
+      new scope.WebAssembly.Instance(new scope.WebAssembly.Module(), fakeRuntimeImports);
+    }
+  };
+
+  vm.runInNewContext(loaderSrc, scope, { filename: 'web/loader.js' });
+  assert.ok(capturedImportEnv && typeof capturedImportEnv.host_httpfs_readv === 'function');
+  assert.notEqual(capturedImportEnv.host_httpfs_readv, recursiveStub);
+  assert.notEqual(fakeRuntimeImports.env.host_httpfs_readv, recursiveStub);
+
+  const rc = capturedImportEnv.host_httpfs_readv(64n, 1n);
+  assert.equal(rc, 0);
+  assert.ok(capturedReadv && capturedReadv.length === 1);
+  assert.equal(capturedReadv[0].handle, 7);
+  assert.equal(capturedReadv[0].offset, 128);
+  assert.equal(capturedReadv[0].len, 16);
+  assert.equal(view.getBigInt64(64 + 32, true), 16n);
+  assert.equal(new Uint8Array(memBuf, 512, 16)[0], 0xab);
+});
