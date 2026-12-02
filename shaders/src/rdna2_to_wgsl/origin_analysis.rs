@@ -3066,9 +3066,30 @@ fn step_origin_state(
                         } else if *op == 0x12 && state.pending_xor.is_none() && c1 == Some(0) {
                             next_origin = normalize_read_origin(src0_origin);
                             next_cbv_off = src0_cbv_off;
+                            // Preserve 3-XOR in-place register swap (`a ^= b; b ^= a; a ^= b`)
+                            // when one operand happens to be `ConstImmediate(0)` (e.g. inline S#
+                            // word 0 from `s_bfm_b64`), so step 3 restores `b` instead of `Unknown`.
+                            if *ssrc0 <= MAX_TRACKED_SGPR
+                                && *ssrc1 <= MAX_TRACKED_SGPR
+                                && *ssrc0 != *ssrc1
+                                && (*sdst == *ssrc0 || *sdst == *ssrc1)
+                                && (is_swappable_origin(src0_origin)
+                                    || is_swappable_origin(src1_origin))
+                            {
+                                next_pending_xor = Some((*sdst, src0_origin, src1_origin));
+                            }
                         } else if *op == 0x12 && state.pending_xor.is_none() && c0 == Some(0) {
                             next_origin = normalize_read_origin(src1_origin);
                             next_cbv_off = src1_cbv_off;
+                            if *ssrc0 <= MAX_TRACKED_SGPR
+                                && *ssrc1 <= MAX_TRACKED_SGPR
+                                && *ssrc0 != *ssrc1
+                                && (*sdst == *ssrc0 || *sdst == *ssrc1)
+                                && (is_swappable_origin(src0_origin)
+                                    || is_swappable_origin(src1_origin))
+                            {
+                                next_pending_xor = Some((*sdst, src0_origin, src1_origin));
+                            }
                         } else if *op == 0x12
                             && *ssrc0 <= MAX_TRACKED_SGPR
                             && *ssrc1 <= MAX_TRACKED_SGPR
@@ -8578,6 +8599,16 @@ pub(super) fn analyze_vsharp_indirections(
     stage: ShaderStage,
     is_mesh: bool,
 ) -> DescriptorAnalysis {
+    analyze_vsharp_indirections_with_excluded_user_sgprs(shader_bytes, active, stage, is_mesh, 0)
+}
+
+pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
+    shader_bytes: &[u8],
+    active: &[Rdna2Instruction],
+    stage: ShaderStage,
+    is_mesh: bool,
+    excluded_user_sgpr_mask: u32,
+) -> DescriptorAnalysis {
     if active.is_empty() {
         return DescriptorAnalysis::default();
     }
@@ -8622,7 +8653,17 @@ pub(super) fn analyze_vsharp_indirections(
     let mut worklist: BTreeSet<BlockId> = BTreeSet::new();
     let mut pass1_def_aliases: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     let mut pass1_divergent_def_aliases: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    let entry_state = OriginState::initial(stage, is_mesh, &unreferenced_user_sgprs);
+    let mut entry_state = OriginState::initial(stage, is_mesh, &unreferenced_user_sgprs);
+    let mut excl = excluded_user_sgpr_mask;
+    while excl != 0 {
+        let reg = excl.trailing_zeros() as u8;
+        excl &= excl - 1;
+        entry_state.set_sgpr_origin_with_reason(
+            reg,
+            SgprOrigin::Unknown,
+            UnresolvedReason::DynamicOffsetUnbounded,
+        );
+    }
     let Some(entry) = cfg.entry() else {
         return DescriptorAnalysis::default();
     };
@@ -9694,5 +9735,5 @@ mod cbv_byte_stride_tests {
         // Joining again stays None (fixed point)
         assert!(!dst.join_from(&dst_origins, &src, &src_origins));
     }
-}
 
+}

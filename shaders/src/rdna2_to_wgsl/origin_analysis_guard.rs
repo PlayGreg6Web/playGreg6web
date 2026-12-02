@@ -321,10 +321,20 @@ pub(super) struct BlockGuard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BlockGuardKind {
-    /// Any SGPR bit set in `zero_kill_sgprs` being `0` at block entry forces the terminator
-    /// branch to be taken (`taken_when_zero == true`) or not taken (`taken_when_zero == false`).
+    /// Any SGPR bit set in `zero_kill_sgprs` being `0` (or in `ones_kill_sgprs` being `u32::MAX`)
+    /// at block entry forces the terminator branch to be taken (`taken_when_zero == true`) or not
+    /// taken (`taken_when_zero == false`).
     SgprZeroKillsBranch {
         zero_kill_sgprs: u128,
+        ones_kill_sgprs: u128,
+        taken_when_zero: bool,
+    },
+    /// Wave64 64-bit SGPR pair analogue of `SgprZeroKillsBranch`: bit `lo` in `zero_kill_pairs`
+    /// requires BOTH `s[lo] == 0` AND `s[lo+1] == 0` at block entry; bit `lo` in `ones_kill_pairs`
+    /// requires BOTH `s[lo] == u32::MAX` AND `s[lo+1] == u32::MAX` at block entry.
+    SgprPairZeroKillsBranch {
+        zero_kill_pairs: u128,
+        ones_kill_pairs: u128,
         taken_when_zero: bool,
     },
     /// Entry SGPR `reg` compared against `rhs` (`scc = cmp(reg, rhs)`) before `s_cbranch_scc0`
@@ -373,6 +383,7 @@ impl BlockGuard {
         match self.kind {
             BlockGuardKind::SgprZeroKillsBranch {
                 zero_kill_sgprs,
+                ones_kill_sgprs,
                 taken_when_zero,
             } => {
                 let mut bits = zero_kill_sgprs;
@@ -380,6 +391,41 @@ impl BlockGuard {
                     let reg = bits.trailing_zeros() as u8;
                     bits &= bits - 1;
                     if known_sgpr_const(pred_exit, pred_facts, reg) == Some(0) {
+                        return Some(taken_when_zero);
+                    }
+                }
+                let mut bits = ones_kill_sgprs;
+                while bits != 0 {
+                    let reg = bits.trailing_zeros() as u8;
+                    bits &= bits - 1;
+                    if known_sgpr_const(pred_exit, pred_facts, reg) == Some(u32::MAX) {
+                        return Some(taken_when_zero);
+                    }
+                }
+                None
+            }
+            BlockGuardKind::SgprPairZeroKillsBranch {
+                zero_kill_pairs,
+                ones_kill_pairs,
+                taken_when_zero,
+            } => {
+                let mut bits = zero_kill_pairs;
+                while bits != 0 {
+                    let lo = bits.trailing_zeros() as u8;
+                    bits &= bits - 1;
+                    if known_sgpr_const(pred_exit, pred_facts, lo) == Some(0)
+                        && known_sgpr_const(pred_exit, pred_facts, lo + 1) == Some(0)
+                    {
+                        return Some(taken_when_zero);
+                    }
+                }
+                let mut bits = ones_kill_pairs;
+                while bits != 0 {
+                    let lo = bits.trailing_zeros() as u8;
+                    bits &= bits - 1;
+                    if known_sgpr_const(pred_exit, pred_facts, lo) == Some(u32::MAX)
+                        && known_sgpr_const(pred_exit, pred_facts, lo + 1) == Some(u32::MAX)
+                    {
                         return Some(taken_when_zero);
                     }
                 }
@@ -486,6 +532,15 @@ const fn is_inline_neg_one(src: u8, literal: Option<u32>) -> bool {
 #[inline]
 const fn sgpr_bit(reg: u8) -> u128 {
     if reg <= MAX_TRACKED_SGPR {
+        1u128 << reg
+    } else {
+        0
+    }
+}
+
+#[inline]
+const fn sgpr_pair_bit(reg: u8) -> u128 {
+    if reg < MAX_TRACKED_SGPR {
         1u128 << reg
     } else {
         0
@@ -663,53 +718,339 @@ fn inst_writes_vgpr(inst: &Rdna2Instruction, vgpr: u8) -> bool {
     }
 }
 
-/// Propagate a set of zero-killing candidate SGPRs backward through `prefix` (all instructions
-/// strictly before the guard-producing instruction inside the same basic block).
+/// Propagate dual `(need_zero, need_ones)` candidate 32-bit SGPR masks backward through `prefix`.
 ///
-/// Invariant: for every SGPR `g` in the returned mask, `g == 0` at block entry guarantees that
-/// the original candidate value at the end of `prefix` is `0`.
-fn backprop_zero_kill_sgprs(prefix: &[Rdna2Instruction], mut candidates: u128) -> u128 {
+/// Invariant: for every SGPR `g` in `need_zero` (resp. `need_ones`), `g == 0` (resp. `g == u32::MAX`)
+/// at block entry guarantees that the original guard value at the end of `prefix` is `0`.
+fn backprop_zero_kill_sgprs(
+    prefix: &[Rdna2Instruction],
+    mut need_zero: u128,
+    mut need_ones: u128,
+) -> (u128, u128) {
     for inst in prefix.iter().rev() {
-        if candidates == 0 {
+        if need_zero == 0 && need_ones == 0 {
             break;
         }
         if inst.truncated {
-            return 0;
+            return (0, 0);
         }
         let written = inst_written_sgpr_mask(inst);
-        if (written & candidates) == 0 {
+        if (written & (need_zero | need_ones)) == 0 {
             continue;
         }
         match &inst.detail {
-            // `s_and_b32 sdst, a, b`: either `a == 0` or `b == 0` forces `sdst == 0`.
+            // `s_and_b32 sdst, a, b`: `a == 0 || b == 0 => sdst == 0`.
             Rdna2Detail::Sop2 {
                 op: 0x0E,
                 sdst,
                 ssrc0,
                 ssrc1,
                 ..
-            } if (candidates & sgpr_bit(*sdst)) != 0 => {
-                candidates &= !sgpr_bit(*sdst);
-                candidates |= sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1);
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_zero {
+                    need_zero |= sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1);
+                }
             }
-            // `s_mov_b32 sdst, src0`: `src0 == 0` forces `sdst == 0`.
+            // `s_or_b32 sdst, a, b`: `a == ~0 || b == ~0 => sdst == ~0`.
+            Rdna2Detail::Sop2 {
+                op: 0x10,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_ones {
+                    need_ones |= sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1);
+                }
+            }
+            // `s_andn2_b32 sdst, a, b` (`a & ~b`): `a == 0 || b == ~0 => sdst == 0`.
+            Rdna2Detail::Sop2 {
+                op: 0x14,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_zero {
+                    need_zero |= sgpr_bit(*ssrc0);
+                    need_ones |= sgpr_bit(*ssrc1);
+                }
+            }
+            // `s_orn2_b32 sdst, a, b` (`a | ~b`): `a == ~0 || b == 0 => sdst == ~0`.
+            Rdna2Detail::Sop2 {
+                op: 0x16,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_ones {
+                    need_ones |= sgpr_bit(*ssrc0);
+                    need_zero |= sgpr_bit(*ssrc1);
+                }
+            }
+            // `s_nand_b32 sdst, a, b`: `a == 0 || b == 0 => sdst == ~0`.
+            Rdna2Detail::Sop2 {
+                op: 0x18,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_ones {
+                    need_zero |= sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1);
+                }
+            }
+            // `s_nor_b32 sdst, a, b`: `a == ~0 || b == ~0 => sdst == 0`.
+            Rdna2Detail::Sop2 {
+                op: 0x1A,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_zero {
+                    need_ones |= sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1);
+                }
+            }
+            // `s_mov_b32 sdst, src0`
             Rdna2Detail::Sop1 {
                 op: 0x03,
                 sdst,
                 ssrc0,
                 ..
-            } if (candidates & sgpr_bit(*sdst)) != 0 => {
-                candidates &= !sgpr_bit(*sdst);
-                candidates |= sgpr_bit(*ssrc0);
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_zero {
+                    need_zero |= sgpr_bit(*ssrc0);
+                }
+                if was_ones {
+                    need_ones |= sgpr_bit(*ssrc0);
+                }
+            }
+            // `s_not_b32 sdst, src0`: flips zero <-> all-ones.
+            Rdna2Detail::Sop1 {
+                op: 0x07,
+                sdst,
+                ssrc0,
+                ..
+            } => {
+                let dst_b = sgpr_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !written;
+                need_ones &= !written;
+                if was_zero {
+                    need_ones |= sgpr_bit(*ssrc0);
+                }
+                if was_ones {
+                    need_zero |= sgpr_bit(*ssrc0);
+                }
             }
             _ => {
-                // Any other write overwrites those SGPRs with a value not guaranteed to be zero
-                // when the overwritten register was zero at entry.
-                candidates &= !written;
+                need_zero &= !written;
+                need_ones &= !written;
             }
         }
     }
-    candidates
+    (need_zero, need_ones)
+}
+
+/// Wave64 64-bit SGPR pair analogue of [`backprop_zero_kill_sgprs`].
+///
+/// Bit `lo` in `need_zero` (resp. `need_ones`) represents the 64-bit pair `s[lo:lo+1]` being
+/// `0u64` (resp. `u64::MAX`) at block entry, guaranteeing the guard value at the end of `prefix`
+/// is `0u64`.
+fn backprop_zero_kill_sgpr_pairs(
+    prefix: &[Rdna2Instruction],
+    mut need_zero: u128,
+    mut need_ones: u128,
+) -> (u128, u128) {
+    for inst in prefix.iter().rev() {
+        if need_zero == 0 && need_ones == 0 {
+            break;
+        }
+        if inst.truncated {
+            return (0, 0);
+        }
+        let written = inst_written_sgpr_mask(inst);
+        // Any write to `r` touches pairs starting at `r` and `r - 1`.
+        let touched_pairs = written | (written >> 1);
+        if (touched_pairs & (need_zero | need_ones)) == 0 {
+            continue;
+        }
+        match &inst.detail {
+            // `s_and_b64 sdst, a, b`: `a == 0 || b == 0 => sdst == 0`.
+            Rdna2Detail::Sop2 {
+                op: 0x0F,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_zero {
+                    need_zero |= sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1);
+                }
+            }
+            // `s_or_b64 sdst, a, b`: `a == ~0 || b == ~0 => sdst == ~0`.
+            Rdna2Detail::Sop2 {
+                op: 0x11,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_ones {
+                    need_ones |= sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1);
+                }
+            }
+            // `s_andn2_b64 sdst, a, b` (`a & ~b`): `a == 0 || b == ~0 => sdst == 0`.
+            Rdna2Detail::Sop2 {
+                op: 0x15,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_zero {
+                    need_zero |= sgpr_pair_bit(*ssrc0);
+                    need_ones |= sgpr_pair_bit(*ssrc1);
+                }
+            }
+            // `s_orn2_b64 sdst, a, b` (`a | ~b`): `a == ~0 || b == 0 => sdst == ~0`.
+            Rdna2Detail::Sop2 {
+                op: 0x17,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_ones {
+                    need_ones |= sgpr_pair_bit(*ssrc0);
+                    need_zero |= sgpr_pair_bit(*ssrc1);
+                }
+            }
+            // `s_nand_b64 sdst, a, b`: `a == 0 || b == 0 => sdst == ~0`.
+            Rdna2Detail::Sop2 {
+                op: 0x19,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_ones {
+                    need_zero |= sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1);
+                }
+            }
+            // `s_nor_b64 sdst, a, b`: `a == ~0 || b == ~0 => sdst == 0`.
+            Rdna2Detail::Sop2 {
+                op: 0x1B,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_zero {
+                    need_ones |= sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1);
+                }
+            }
+            // `s_mov_b64 sdst, src0`
+            Rdna2Detail::Sop1 {
+                op: 0x04,
+                sdst,
+                ssrc0,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_zero {
+                    need_zero |= sgpr_pair_bit(*ssrc0);
+                }
+                if was_ones {
+                    need_ones |= sgpr_pair_bit(*ssrc0);
+                }
+            }
+            // `s_not_b64 sdst, src0`: flips zero <-> all-ones.
+            Rdna2Detail::Sop1 {
+                op: 0x08,
+                sdst,
+                ssrc0,
+                ..
+            } => {
+                let dst_b = sgpr_pair_bit(*sdst);
+                let was_zero = (need_zero & dst_b) != 0;
+                let was_ones = (need_ones & dst_b) != 0;
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+                if was_zero {
+                    need_ones |= sgpr_pair_bit(*ssrc0);
+                }
+                if was_ones {
+                    need_zero |= sgpr_pair_bit(*ssrc0);
+                }
+            }
+            _ => {
+                need_zero &= !touched_pairs;
+                need_ones &= !touched_pairs;
+            }
+        }
+    }
+    (need_zero, need_ones)
 }
 
 /// Trace a single SGPR backward through `s_mov_b32` copies inside `prefix`.
@@ -795,10 +1136,26 @@ fn detect_scc_guard(slice: &[Rdna2Instruction], branch_on_scc1: bool) -> Option<
                 ssrc1,
                 ..
             } => {
-                let entry_mask =
-                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1));
-                return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
-                    zero_kill_sgprs: entry_mask,
+                let (zero_m, ones_m) =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1), 0);
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: !branch_on_scc1,
+                });
+            }
+            // `s_andn2_b32 dst, a, b` -> scc = ((a & ~b) != 0); a==0 || b==~0 => scc==0
+            Rdna2Detail::Sop2 {
+                op: 0x14,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_m, ones_m) =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0), sgpr_bit(*ssrc1));
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
                     taken_when_zero: !branch_on_scc1,
                 });
             }
@@ -806,11 +1163,91 @@ fn detect_scc_guard(slice: &[Rdna2Instruction], branch_on_scc1: bool) -> Option<
             Rdna2Detail::Sop1 {
                 op: 0x3C, ssrc0, ..
             } => {
-                let entry_mask = backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0));
-                return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
-                    zero_kill_sgprs: entry_mask,
+                let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0), 0);
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
                     taken_when_zero: !branch_on_scc1,
                 });
+            }
+            // `s_andn2_saveexec_b32 dst, ssrc0` -> scc = ((exec & ~ssrc0) != 0); ssrc0==~0 => scc==0
+            Rdna2Detail::Sop1 {
+                op: 0x40, ssrc0, ..
+            } => {
+                let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, 0, sgpr_bit(*ssrc0));
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: !branch_on_scc1,
+                });
+            }
+            // Wave64 `s_and_b64 dst, a, b` -> scc = ((a & b) != 0); a==0 || b==0 => scc==0
+            Rdna2Detail::Sop2 {
+                op: 0x0F,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_p, ones_p) = backprop_zero_kill_sgpr_pairs(
+                    prefix,
+                    sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1),
+                    0,
+                );
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: !branch_on_scc1,
+                    },
+                );
+            }
+            // Wave64 `s_andn2_b64 dst, a, b` -> scc = ((a & ~b) != 0); a==0 || b==~0 => scc==0
+            Rdna2Detail::Sop2 {
+                op: 0x15,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_p, ones_p) = backprop_zero_kill_sgpr_pairs(
+                    prefix,
+                    sgpr_pair_bit(*ssrc0),
+                    sgpr_pair_bit(*ssrc1),
+                );
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: !branch_on_scc1,
+                    },
+                );
+            }
+            // Wave64 `s_and_saveexec_b64 dst, ssrc0` -> scc = ((exec & ssrc0) != 0); ssrc0==0 => scc==0
+            Rdna2Detail::Sop1 {
+                op: 0x24, ssrc0, ..
+            } => {
+                let (zero_p, ones_p) =
+                    backprop_zero_kill_sgpr_pairs(prefix, sgpr_pair_bit(*ssrc0), 0);
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: !branch_on_scc1,
+                    },
+                );
+            }
+            // Wave64 `s_andn2_saveexec_b64 dst, ssrc0` -> scc = ((exec & ~ssrc0) != 0); ssrc0==~0 => scc==0
+            Rdna2Detail::Sop1 {
+                op: 0x28, ssrc0, ..
+            } => {
+                let (zero_p, ones_p) =
+                    backprop_zero_kill_sgpr_pairs(prefix, 0, sgpr_pair_bit(*ssrc0));
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: !branch_on_scc1,
+                    },
+                );
             }
             // `s_bitcmp0_b32` (0x0C) / `s_bitcmp1_b32` (0x0D)
             Rdna2Detail::Sopc {
@@ -858,12 +1295,15 @@ fn detect_scc_guard(slice: &[Rdna2Instruction], branch_on_scc1: bool) -> Option<
                 if rhs == 0
                     && matches!(eff_cmp, GuardCmp::Eq | GuardCmp::Ne | GuardCmp::GtU)
                 {
-                    let entry_mask = backprop_zero_kill_sgprs(prefix, sgpr_bit(reg));
+                    let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, sgpr_bit(reg), 0);
                     let scc_when_zero = matches!(eff_cmp, GuardCmp::Eq);
-                    return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
-                        zero_kill_sgprs: entry_mask,
-                        taken_when_zero: scc_when_zero == branch_on_scc1,
-                    });
+                    return (zero_m != 0 || ones_m != 0).then_some(
+                        BlockGuardKind::SgprZeroKillsBranch {
+                            zero_kill_sgprs: zero_m,
+                            ones_kill_sgprs: ones_m,
+                            taken_when_zero: scc_when_zero == branch_on_scc1,
+                        },
+                    );
                 }
                 return None;
             }
@@ -886,12 +1326,15 @@ fn detect_scc_guard(slice: &[Rdna2Instruction], branch_on_scc1: bool) -> Option<
                     });
                 }
                 if rhs == 0 && matches!(cmp, GuardCmp::Eq | GuardCmp::Ne | GuardCmp::GtU) {
-                    let entry_mask = backprop_zero_kill_sgprs(prefix, sgpr_bit(*sdst));
+                    let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, sgpr_bit(*sdst), 0);
                     let scc_when_zero = matches!(cmp, GuardCmp::Eq);
-                    return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
-                        zero_kill_sgprs: entry_mask,
-                        taken_when_zero: scc_when_zero == branch_on_scc1,
-                    });
+                    return (zero_m != 0 || ones_m != 0).then_some(
+                        BlockGuardKind::SgprZeroKillsBranch {
+                            zero_kill_sgprs: zero_m,
+                            ones_kill_sgprs: ones_m,
+                            taken_when_zero: scc_when_zero == branch_on_scc1,
+                        },
+                    );
                 }
                 return None;
             }
@@ -910,16 +1353,41 @@ fn detect_execz_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind>
         if inst_preserves_exec(inst) {
             continue;
         }
-        let initial = match &inst.detail {
-            // `s_and_b32 exec_lo, a, b`
+        let prefix = &slice[..idx];
+        match &inst.detail {
+            // 32-bit `s_and_b32 exec_lo, a, b`
             Rdna2Detail::Sop2 {
                 op: 0x0E,
                 sdst: 126,
                 ssrc0,
                 ssrc1,
                 ..
-            } => sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1),
-            // `s_and_saveexec_b32 dst, ssrc0` or `s_mov_b32 exec_lo, ssrc0`
+            } => {
+                let (zero_m, ones_m) =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1), 0);
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
+            // 32-bit `s_andn2_b32 exec_lo, a, b`
+            Rdna2Detail::Sop2 {
+                op: 0x14,
+                sdst: 126,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_m, ones_m) =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0), sgpr_bit(*ssrc1));
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
+            // 32-bit `s_and_saveexec_b32 dst, ssrc0` or `s_mov_b32 exec_lo, ssrc0`
             Rdna2Detail::Sop1 {
                 op: 0x3C, ssrc0, ..
             }
@@ -928,14 +1396,103 @@ fn detect_execz_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind>
                 sdst: 126,
                 ssrc0,
                 ..
-            } => sgpr_bit(*ssrc0),
-            _ => 0,
-        };
-        let entry_mask = backprop_zero_kill_sgprs(&slice[..idx], initial);
-        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
-            zero_kill_sgprs: entry_mask,
-            taken_when_zero: true,
-        });
+            } => {
+                let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0), 0);
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
+            // 32-bit `s_andn2_saveexec_b32 dst, ssrc0`
+            Rdna2Detail::Sop1 {
+                op: 0x40, ssrc0, ..
+            } => {
+                let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, 0, sgpr_bit(*ssrc0));
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
+            // 64-bit `s_and_b64 exec, a, b`
+            Rdna2Detail::Sop2 {
+                op: 0x0F,
+                sdst: 126,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_p, ones_p) = backprop_zero_kill_sgpr_pairs(
+                    prefix,
+                    sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1),
+                    0,
+                );
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            // 64-bit `s_andn2_b64 exec, a, b`
+            Rdna2Detail::Sop2 {
+                op: 0x15,
+                sdst: 126,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_p, ones_p) = backprop_zero_kill_sgpr_pairs(
+                    prefix,
+                    sgpr_pair_bit(*ssrc0),
+                    sgpr_pair_bit(*ssrc1),
+                );
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            // 64-bit `s_and_saveexec_b64 dst, ssrc0` or `s_mov_b64 exec, ssrc0`
+            Rdna2Detail::Sop1 {
+                op: 0x24, ssrc0, ..
+            }
+            | Rdna2Detail::Sop1 {
+                op: 0x04,
+                sdst: 126,
+                ssrc0,
+                ..
+            } => {
+                let (zero_p, ones_p) =
+                    backprop_zero_kill_sgpr_pairs(prefix, sgpr_pair_bit(*ssrc0), 0);
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            // 64-bit `s_andn2_saveexec_b64 dst, ssrc0`
+            Rdna2Detail::Sop1 {
+                op: 0x28, ssrc0, ..
+            } => {
+                let (zero_p, ones_p) =
+                    backprop_zero_kill_sgpr_pairs(prefix, 0, sgpr_pair_bit(*ssrc0));
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            _ => return None,
+        }
     }
     None
 }
@@ -950,27 +1507,109 @@ fn detect_vccz_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind> 
         if (inst_written_sgpr_mask(inst) & vcc_mask) == 0 {
             continue;
         }
-        let initial = match &inst.detail {
+        let prefix = &slice[..idx];
+        match &inst.detail {
             Rdna2Detail::Sop2 {
                 op: 0x0E,
                 sdst: 106,
                 ssrc0,
                 ssrc1,
                 ..
-            } => sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1),
+            } => {
+                let (zero_m, ones_m) =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1), 0);
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
+            Rdna2Detail::Sop2 {
+                op: 0x14,
+                sdst: 106,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_m, ones_m) =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0), sgpr_bit(*ssrc1));
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
             Rdna2Detail::Sop1 {
                 op: 0x03,
                 sdst: 106,
                 ssrc0,
                 ..
-            } => sgpr_bit(*ssrc0),
-            _ => 0,
-        };
-        let entry_mask = backprop_zero_kill_sgprs(&slice[..idx], initial);
-        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
-            zero_kill_sgprs: entry_mask,
-            taken_when_zero: true,
-        });
+            } => {
+                let (zero_m, ones_m) = backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0), 0);
+                return (zero_m != 0 || ones_m != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: zero_m,
+                    ones_kill_sgprs: ones_m,
+                    taken_when_zero: true,
+                });
+            }
+            Rdna2Detail::Sop2 {
+                op: 0x0F,
+                sdst: 106,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_p, ones_p) = backprop_zero_kill_sgpr_pairs(
+                    prefix,
+                    sgpr_pair_bit(*ssrc0) | sgpr_pair_bit(*ssrc1),
+                    0,
+                );
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            Rdna2Detail::Sop2 {
+                op: 0x15,
+                sdst: 106,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let (zero_p, ones_p) = backprop_zero_kill_sgpr_pairs(
+                    prefix,
+                    sgpr_pair_bit(*ssrc0),
+                    sgpr_pair_bit(*ssrc1),
+                );
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            Rdna2Detail::Sop1 {
+                op: 0x04,
+                sdst: 106,
+                ssrc0,
+                ..
+            } => {
+                let (zero_p, ones_p) =
+                    backprop_zero_kill_sgpr_pairs(prefix, sgpr_pair_bit(*ssrc0), 0);
+                return (zero_p != 0 || ones_p != 0).then_some(
+                    BlockGuardKind::SgprPairZeroKillsBranch {
+                        zero_kill_pairs: zero_p,
+                        ones_kill_pairs: ones_p,
+                        taken_when_zero: true,
+                    },
+                );
+            }
+            _ => return None,
+        }
     }
     None
 }

@@ -14,10 +14,12 @@ use crate::rdna2::{
 use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, classify_exec_mask_op};
 use crate::wave_emul::WaveEmulMode;
 
-use super::compute_tgid::infer_compute_seed_wg_sgprs;
+use super::compute_tgid::{detect_speculative_tgid_overlap_mask, infer_compute_seed_wg_sgprs};
 use super::frag_inputs::{FragInputPlan, resolve_fragment_inputs};
 use super::isa_helpers::*;
-use super::origin_analysis::analyze_vsharp_indirections;
+use super::origin_analysis::{
+    analyze_vsharp_indirections, analyze_vsharp_indirections_with_excluded_user_sgprs,
+};
 use super::origin_lattice::{
     decode_const_lane_index, detect_wave32_program, sop1_reads_pair,
     sop1_writes_pair,
@@ -608,7 +610,23 @@ pub(super) fn plan_program(
 
     let active = &instructions[..active_inst_count];
     let reachable_inst = compute_cfg_reachable_insts(active);
-    let desc_analysis = analyze_vsharp_indirections(shader_bytes, active, stage, is_mesh);
+    let mut desc_analysis = analyze_vsharp_indirections(shader_bytes, active, stage, is_mesh);
+    if stage == ShaderStage::Compute && !is_mesh {
+        let tgid_overlap_mask = detect_speculative_tgid_overlap_mask(
+            active,
+            options.workgroup_id_sgpr_base,
+            &desc_analysis,
+        );
+        if tgid_overlap_mask != 0 {
+            desc_analysis = analyze_vsharp_indirections_with_excluded_user_sgprs(
+                shader_bytes,
+                active,
+                stage,
+                is_mesh,
+                tgid_overlap_mask,
+            );
+        }
+    }
     let vsharp_fetch_insts = desc_analysis.vsharp_fetch_insts;
     let rodata_smem_const_loads = desc_analysis.rodata_smem_const_loads;
     let mut rodata_pools: Vec<RodataPoolPlan> = Vec::new();

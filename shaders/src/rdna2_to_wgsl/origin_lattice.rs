@@ -5858,7 +5858,8 @@ pub(super) fn resolve_tsharp_origin(
 /// SGPR pair, so we must not clobber `sd + 1` (which often holds a live descriptor or table ptr).
 pub(super) fn detect_wave32_program(active: &[Rdna2Instruction]) -> bool {
     let mut has_wave32 = false;
-    let mut has_wave64 = false;
+    let mut has_wave64_exec = false;
+    let mut has_wave64_vcc = false;
     let mut has_vcc_lo_32 = false;
     let mut uses_vcc_hi_mask = false;
     for inst in active {
@@ -5875,12 +5876,18 @@ pub(super) fn detect_wave32_program(active: &[Rdna2Instruction]) -> bool {
                 {
                     has_wave32 = true;
                 } else if matches!(*op, 0x0A | 0x24..=0x2B | 0x2D | 0x37..=0x3A)
-                    || (matches!(*op, 0x04 | 0x06 | 0x08)
-                        && (*sdst == 126 || *ssrc0 == 126 || *sdst == 106 || *ssrc0 == 106))
-                    || (matches!(*op, 0x0E | 0x10 | 0x12 | 0x14 | 0x16)
-                        && (*ssrc0 == 126 || *ssrc0 == 106))
+                    || (matches!(*op, 0x04 | 0x06 | 0x08) && (*sdst == 126 || *ssrc0 == 126))
+                    || (matches!(*op, 0x0E | 0x10 | 0x12 | 0x14 | 0x16) && *ssrc0 == 126)
                 {
-                    has_wave64 = true;
+                    has_wave64_exec = true;
+                } else if (matches!(*op, 0x04 | 0x06 | 0x08) && (*sdst == 106 || *ssrc0 == 106))
+                    || (matches!(*op, 0x0E | 0x10 | 0x12 | 0x14 | 0x16) && *ssrc0 == 106)
+                {
+                    // In Wave32, `vcc_lo:vcc_hi` (`s[106:107]`) is frequently used as a 64-bit
+                    // scratch/descriptor pair (e.g. `s_mov_b64 vcc, s[90:91]`). Do not let a
+                    // 64-bit op on `vcc` override an explicit architectural Wave32 proof (`exec_lo`
+                    // or odd VOP3 mask SGPRs).
+                    has_wave64_vcc = true;
                 } else if (matches!(*op, 0x03 | 0x05 | 0x07) && (*sdst == 106 || *ssrc0 == 106))
                     || (matches!(*op, 0x0D | 0x0F | 0x11 | 0x13 | 0x15) && *ssrc0 == 106)
                 {
@@ -5913,13 +5920,13 @@ pub(super) fn detect_wave32_program(active: &[Rdna2Instruction]) -> bool {
                     if is_32_mask_op {
                         has_wave32 = true;
                     } else if is_64_mask_op {
-                        has_wave64 = true;
+                        has_wave64_exec = true;
                     }
                 } else if *sdst == 106 || *ssrc0 == 106 || *ssrc1 == 106 {
                     if is_32_mask_op {
                         has_vcc_lo_32 = true;
                     } else if is_64_mask_op {
-                        has_wave64 = true;
+                        has_wave64_vcc = true;
                     }
                 }
                 if (is_32_mask_op && (*sdst == 107 || *ssrc0 == 107 || *ssrc1 == 107))
@@ -5958,10 +5965,13 @@ pub(super) fn detect_wave32_program(active: &[Rdna2Instruction]) -> bool {
             _ => {}
         }
     }
-    if has_vcc_lo_32 && !uses_vcc_hi_mask {
-        has_wave32 = true;
+    if has_wave64_exec {
+        return false;
     }
-    has_wave32 && !has_wave64
+    if has_wave32 {
+        return true;
+    }
+    has_vcc_lo_32 && !uses_vcc_hi_mask && !has_wave64_vcc
 }
 
 pub(super) fn clear_pending_xor_if(state: &mut OriginState, reg: u8) {

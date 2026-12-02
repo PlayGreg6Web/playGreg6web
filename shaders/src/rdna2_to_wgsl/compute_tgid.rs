@@ -18,10 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
 
 use super::isa_helpers::{
-    CbvKey, ResourceKey, StorageDispatch, checked_sgpr_reg, checked_vgpr_reg,
-    mtbuf_load_components, mubuf_load_components, smem_load_dword_count,
+    CbvKey, ResourceKey, StorageDispatch, checked_descriptor_sgpr, checked_sgpr_reg,
+    checked_vgpr_reg, mtbuf_load_components, mubuf_load_components, smem_load_dword_count,
 };
+use super::origin_lattice::{DescriptorAnalysis, sop1_reads_pair, sop1_writes_pair};
 use super::types::{CbvRefSource, WgslBindingSource};
+use crate::rdna2::{sop2_src_pair_widths, sopc_src_pair_widths};
+use crate::rdna2_cfg::classify_exec_mask_op;
 
 const MAX_USER_DATA_TGID_SGPR: u8 = 31;
 
@@ -37,7 +40,12 @@ const fn user_mask_contains(mask: u32, reg: u8) -> bool {
     reg <= MAX_USER_DATA_TGID_SGPR && (mask & (1u32 << reg)) != 0
 }
 
-fn record_cbv_ref_user_sgprs(cbv: CbvRefSource, smem_rbw_mask: u32, occupied: &mut u32) {
+fn record_cbv_ref_user_sgprs(
+    cbv: CbvRefSource,
+    smem_rbw_mask: u32,
+    occupied: &mut u32,
+    include_speculative_indices: bool,
+) {
     match cbv {
         CbvRefSource::Table { user_sgpr, .. } => {
             mark_sgpr_if_user(user_sgpr, occupied);
@@ -61,12 +69,19 @@ fn record_cbv_ref_user_sgprs(cbv: CbvRefSource, smem_rbw_mask: u32, occupied: &m
             }
         }
         CbvRefSource::RootConstants { user_sgpr } => {
-            mark_sgpr_if_user(user_sgpr, occupied);
+            if include_speculative_indices {
+                mark_sgpr_if_user(user_sgpr, occupied);
+            }
         }
     }
 }
 
-fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, occupied: &mut u32) {
+fn record_binding_source_user_sgprs(
+    src: WgslBindingSource,
+    smem_rbw_mask: u32,
+    occupied: &mut u32,
+    include_speculative_indices: bool,
+) {
     match src {
         WgslBindingSource::Table { user_sgpr, .. } => {
             mark_sgpr_if_user(user_sgpr, occupied);
@@ -102,7 +117,9 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
             }
         }
         WgslBindingSource::RootConstants { user_sgpr } => {
-            mark_sgpr_if_user(user_sgpr, occupied);
+            if include_speculative_indices {
+                mark_sgpr_if_user(user_sgpr, occupied);
+            }
         }
         WgslBindingSource::SamplerHeap {
             base_user_sgpr,
@@ -122,12 +139,16 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
             {
                 mark_sgpr_if_user(u32::from(hi), occupied);
             }
-            mark_sgpr_if_user(index_user_sgpr, occupied);
+            if include_speculative_indices {
+                mark_sgpr_if_user(index_user_sgpr, occupied);
+            }
         }
         WgslBindingSource::CbvIndexedResourceHeap(h)
         | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
-            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied);
-            if let Some(idx_off) = h.index_offset {
+            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied, include_speculative_indices);
+            if include_speculative_indices
+                && let Some(idx_off) = h.index_offset
+            {
                 mark_sgpr_if_user(idx_off.user_sgpr, occupied);
             }
         }
@@ -141,17 +162,31 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
             cbv_index_offset,
             ..
         } => {
-            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied);
-            record_cbv_ref_user_sgprs(cbv_index_offset.cbv, smem_rbw_mask, occupied);
-            if let Some(idx_off) = cbv_index_offset.index_offset {
+            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied, include_speculative_indices);
+            record_cbv_ref_user_sgprs(
+                cbv_index_offset.cbv,
+                smem_rbw_mask,
+                occupied,
+                include_speculative_indices,
+            );
+            if include_speculative_indices
+                && let Some(idx_off) = cbv_index_offset.index_offset
+            {
                 mark_sgpr_if_user(idx_off.user_sgpr, occupied);
             }
         }
         WgslBindingSource::LaneIndexedResourceHeap(h)
         | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
             if let Some(wb) = h.window_base {
-                record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_mask, occupied);
-                if let Some(idx_off) = wb.index_offset {
+                record_cbv_ref_user_sgprs(
+                    wb.cbv,
+                    smem_rbw_mask,
+                    occupied,
+                    include_speculative_indices,
+                );
+                if include_speculative_indices
+                    && let Some(idx_off) = wb.index_offset
+                {
                     mark_sgpr_if_user(idx_off.user_sgpr, occupied);
                 }
             }
@@ -167,10 +202,22 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
             ..
         } => {
             if let Some(wb) = h.window_base {
-                record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_mask, occupied);
+                record_cbv_ref_user_sgprs(
+                    wb.cbv,
+                    smem_rbw_mask,
+                    occupied,
+                    include_speculative_indices,
+                );
             }
-            record_cbv_ref_user_sgprs(cbv_index_offset.cbv, smem_rbw_mask, occupied);
-            if let Some(idx_off) = cbv_index_offset.index_offset {
+            record_cbv_ref_user_sgprs(
+                cbv_index_offset.cbv,
+                smem_rbw_mask,
+                occupied,
+                include_speculative_indices,
+            );
+            if include_speculative_indices
+                && let Some(idx_off) = cbv_index_offset.index_offset
+            {
                 mark_sgpr_if_user(idx_off.user_sgpr, occupied);
             }
         }
@@ -988,6 +1035,343 @@ fn detect_compute_tgid_x_sgpr(
     tier2_candidate
 }
 
+fn collect_user_sgpr_masks(
+    smem_rbw_mask: u32,
+    cbv_sources: &BTreeMap<CbvKey, WgslBindingSource>,
+    inst_tex_keys: &BTreeMap<usize, ResourceKey>,
+    inst_samp_keys: &BTreeMap<usize, ResourceKey>,
+    inst_storage_buf_keys: &BTreeMap<usize, ResourceKey>,
+    inst_storage_tex_keys: &BTreeMap<usize, ResourceKey>,
+    inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+) -> (u32, u32) {
+    let mut occupied_user_mask: u32 = smem_rbw_mask;
+    let mut pointer_user_mask: u32 = smem_rbw_mask;
+    for &src in cbv_sources.values() {
+        record_binding_source_user_sgprs(src, smem_rbw_mask, &mut occupied_user_mask, true);
+        record_binding_source_user_sgprs(src, smem_rbw_mask, &mut pointer_user_mask, false);
+    }
+    let dispatch_keys = inst_storage_buf_dispatches
+        .values()
+        .chain(inst_storage_tex_dispatches.values())
+        .chain(inst_tex_dispatches.values())
+        .flat_map(|d| match d {
+            StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
+            StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
+        });
+    for &key in inst_tex_keys
+        .values()
+        .chain(inst_samp_keys.values())
+        .chain(inst_storage_buf_keys.values())
+        .chain(inst_storage_tex_keys.values())
+        .chain(dispatch_keys)
+    {
+        if let Some(src) = key.to_source() {
+            record_binding_source_user_sgprs(src, smem_rbw_mask, &mut occupied_user_mask, true);
+            record_binding_source_user_sgprs(src, smem_rbw_mask, &mut pointer_user_mask, false);
+        }
+    }
+    (occupied_user_mask, pointer_user_mask)
+}
+
+/// Fast single-pass scan of `active` collecting read-before-written SGPRs (`0..=31`) and
+/// read-before-written SMEM `sbase` SGPRs (`0..=31`). Only invoked when a compute shader has
+/// speculative user-SGPR index bindings that might collide with hardware-seeded `TGID.{x,y,z}`.
+fn scan_compute_user_rbw_sgprs(active: &[Rdna2Instruction]) -> (BTreeSet<u8>, u32) {
+    let mut rbw: BTreeSet<u8> = BTreeSet::new();
+    let mut written: u32 = 0;
+    let mut smem_rbw_mask: u32 = 0;
+
+    let mark_read = |src: u16, written: u32, rbw: &mut BTreeSet<u8>| {
+        if src <= u16::from(MAX_USER_DATA_TGID_SGPR) {
+            let r = src as u8;
+            if (written & (1u32 << r)) == 0 {
+                rbw.insert(r);
+            }
+        }
+    };
+    let mark_read_pair_hi = |src: u16, written: u32, rbw: &mut BTreeSet<u8>| {
+        if src < u16::from(MAX_USER_DATA_TGID_SGPR) {
+            let r = (src as u8) + 1;
+            if (written & (1u32 << r)) == 0 {
+                rbw.insert(r);
+            }
+        }
+    };
+    let mark_write = |reg: u8, written: &mut u32| {
+        if reg <= MAX_USER_DATA_TGID_SGPR {
+            *written |= 1u32 << reg;
+        }
+    };
+
+    for inst in active {
+        if inst.truncated {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sopc {
+                op, ssrc0, ssrc1, ..
+            } => {
+                mark_read(u16::from(*ssrc0), written, &mut rbw);
+                mark_read(u16::from(*ssrc1), written, &mut rbw);
+                let (p0, p1) = sopc_src_pair_widths(*op);
+                if p0 {
+                    mark_read_pair_hi(u16::from(*ssrc0), written, &mut rbw);
+                }
+                if p1 {
+                    mark_read_pair_hi(u16::from(*ssrc1), written, &mut rbw);
+                }
+            }
+            Rdna2Detail::Sop1 {
+                op, sdst, ssrc0, ..
+            } => {
+                mark_read(u16::from(*ssrc0), written, &mut rbw);
+                if let Some(exec_w) = classify_exec_mask_op(inst) {
+                    if exec_w.wave64 {
+                        mark_read_pair_hi(u16::from(*ssrc0), written, &mut rbw);
+                    }
+                    mark_write(*sdst, &mut written);
+                    if exec_w.wave64 {
+                        mark_write(sdst.saturating_add(1), &mut written);
+                    }
+                } else {
+                    if sop1_reads_pair(*op) {
+                        mark_read_pair_hi(u16::from(*ssrc0), written, &mut rbw);
+                    }
+                    if matches!(*op, 0x05 | 0x06 | 0x1B..=0x1E) {
+                        mark_read(u16::from(*sdst), written, &mut rbw);
+                        if matches!(*op, 0x06 | 0x1C | 0x1E) {
+                            mark_read_pair_hi(u16::from(*sdst), written, &mut rbw);
+                        }
+                    }
+                    if !matches!(*op, 0x20 | 0x22) {
+                        mark_write(*sdst, &mut written);
+                        if sop1_writes_pair(*op) {
+                            mark_write(sdst.saturating_add(1), &mut written);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Sop2 {
+                op,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                mark_read(u16::from(*ssrc0), written, &mut rbw);
+                mark_read(u16::from(*ssrc1), written, &mut rbw);
+                let (p0, p1) = sop2_src_pair_widths(*op);
+                if p0 {
+                    mark_read_pair_hi(u16::from(*ssrc0), written, &mut rbw);
+                }
+                if p1 {
+                    mark_read_pair_hi(u16::from(*ssrc1), written, &mut rbw);
+                }
+                mark_write(*sdst, &mut written);
+                if p0 || *op == 0x25 {
+                    mark_write(sdst.saturating_add(1), &mut written);
+                }
+            }
+            Rdna2Detail::Sopk { op, sdst, .. } => {
+                if !matches!(*op, 0x00 | 0x01) {
+                    mark_read(u16::from(*sdst), written, &mut rbw);
+                }
+                if !matches!(*op, 0x03..=0x0E | 0x12..=0x14) {
+                    mark_write(*sdst, &mut written);
+                    if *op == 0x16 {
+                        mark_write(sdst.saturating_add(1), &mut written);
+                    }
+                }
+            }
+            Rdna2Detail::Smem {
+                op,
+                sdata,
+                sbase,
+                soffset,
+                ..
+            } => {
+                let is_load = smem_load_dword_count(*op).is_some();
+                let is_store = matches!(*op, 0x10..=0x13 | 0x18..=0x1B);
+                if is_load || is_store {
+                    let base_count: u8 = if matches!(*op, 0x08..=0x0C | 0x18..=0x1B) {
+                        4
+                    } else {
+                        2
+                    };
+                    if let Some(base_reg) = checked_descriptor_sgpr(*sbase, 2) {
+                        for k in 0..base_count {
+                            if let Some(r) = checked_sgpr_reg(base_reg, k)
+                                && r <= MAX_USER_DATA_TGID_SGPR
+                                && (written & (1u32 << r)) == 0
+                            {
+                                smem_rbw_mask |= 1u32 << r;
+                                rbw.insert(r);
+                            }
+                        }
+                    }
+                }
+                mark_read(u16::from(*soffset), written, &mut rbw);
+                if let Some(cnt) = smem_load_dword_count(*op) {
+                    for k in 0..cnt {
+                        if let Some(r) = checked_sgpr_reg(*sdata, k) {
+                            mark_write(r, &mut written);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+                mark_read(*src0, written, &mut rbw);
+                if *op == 0x02 {
+                    mark_write(*vdst & 0x7F, &mut written);
+                }
+            }
+            Rdna2Detail::Vop2 { src0, .. } => {
+                mark_read(*src0, written, &mut rbw);
+            }
+            Rdna2Detail::Vopc { src0, .. } => {
+                mark_read(*src0, written, &mut rbw);
+            }
+            Rdna2Detail::Vop3 {
+                op,
+                vdst,
+                sdst,
+                src0,
+                src1,
+                src2,
+                ..
+            } => {
+                mark_read(*src0, written, &mut rbw);
+                mark_read(*src1, written, &mut rbw);
+                mark_read(*src2, written, &mut rbw);
+                if let Some(sd) = sdst {
+                    mark_write(*sd & 0x7F, &mut written);
+                }
+                if (*op <= 0xFF && (*op & 0x10) == 0) || matches!(*op, 0x182 | 0x360) {
+                    mark_write(*vdst & 0x7F, &mut written);
+                }
+            }
+            Rdna2Detail::Vop3P {
+                src0, src1, src2, ..
+            } => {
+                mark_read(*src0, written, &mut rbw);
+                mark_read(*src1, written, &mut rbw);
+                mark_read(*src2, written, &mut rbw);
+            }
+            Rdna2Detail::Mubuf { srsrc, soffset, .. } | Rdna2Detail::Mtbuf { srsrc, soffset, .. } => {
+                if let Some(base) = checked_descriptor_sgpr(*srsrc, 4) {
+                    for k in 0..4u8 {
+                        if let Some(r) = checked_sgpr_reg(base, k) {
+                            mark_read(u16::from(r), written, &mut rbw);
+                        }
+                    }
+                }
+                mark_read(u16::from(*soffset), written, &mut rbw);
+            }
+            Rdna2Detail::Mimg { srsrc, ssamp, .. } => {
+                if let Some(base) = checked_descriptor_sgpr(*srsrc, 4) {
+                    for k in 0..8u8 {
+                        if let Some(r) = checked_sgpr_reg(base, k) {
+                            mark_read(u16::from(r), written, &mut rbw);
+                        }
+                    }
+                }
+                if let Some(base) = checked_descriptor_sgpr(*ssamp, 4) {
+                    for k in 0..4u8 {
+                        if let Some(r) = checked_sgpr_reg(base, k) {
+                            mark_read(u16::from(r), written, &mut rbw);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (rbw, smem_rbw_mask)
+}
+
+/// Detect whether any speculative root-constant / `index_offset` / `index_user_sgpr` user SGPR in
+/// `desc_analysis` collides with hardware-seeded compute `TGID.{x,y,z}` SGPRs (e.g. `s8 = TGID.x`
+/// proven via `v_lshl_add_u32 v0, s8, shift, v0`, while `s9 = TGID.y` is multiplied by a struct
+/// stride to index a CBV). Returns the bitmask of proven `TGID` SGPRs to exclude from `UserTable`
+/// on a clean re-analysis pass, or `0` if there is no overlap.
+pub(super) fn detect_speculative_tgid_overlap_mask(
+    active: &[Rdna2Instruction],
+    explicit_wg_base: Option<u8>,
+    desc_analysis: &DescriptorAnalysis,
+) -> u32 {
+    let (full_no_smem, ptr_no_smem) = collect_user_sgpr_masks(
+        0,
+        &desc_analysis.cbv_sources,
+        &desc_analysis.inst_tex_keys,
+        &desc_analysis.inst_samp_keys,
+        &desc_analysis.inst_storage_buf_keys,
+        &desc_analysis.inst_storage_tex_keys,
+        &desc_analysis.inst_storage_buf_dispatches,
+        &desc_analysis.inst_storage_tex_dispatches,
+        &desc_analysis.inst_tex_dispatches,
+    );
+    let spec_mask = full_no_smem & !ptr_no_smem;
+    if spec_mask == 0 {
+        return 0;
+    }
+
+    let (rbw_sgprs, smem_rbw_mask) = scan_compute_user_rbw_sgprs(active);
+    let (_, pointer_user_mask) = collect_user_sgpr_masks(
+        smem_rbw_mask,
+        &desc_analysis.cbv_sources,
+        &desc_analysis.inst_tex_keys,
+        &desc_analysis.inst_samp_keys,
+        &desc_analysis.inst_storage_buf_keys,
+        &desc_analysis.inst_storage_tex_keys,
+        &desc_analysis.inst_storage_buf_dispatches,
+        &desc_analysis.inst_storage_tex_dispatches,
+        &desc_analysis.inst_tex_dispatches,
+    );
+    let max_pointer = if pointer_user_mask == 0 {
+        None
+    } else {
+        Some((31 - pointer_user_mask.leading_zeros()) as u8)
+    };
+
+    let (tgid_base, detected_tg_size) = if let Some(wg_base) = explicit_wg_base {
+        (Some(wg_base), None)
+    } else {
+        let tg_size = detect_compute_tg_size_sgpr(active, pointer_user_mask)
+            .filter(|&r| rbw_sgprs.contains(&r) && max_pointer.is_none_or(|m| r > m));
+        let tgid_x = detect_compute_tgid_x_sgpr(active, &rbw_sgprs, pointer_user_mask, tg_size)
+            .filter(|&x| {
+                max_pointer.is_none_or(|m| x > m) && tg_size.is_none_or(|ts| x < ts)
+            });
+        (tgid_x, tg_size)
+    };
+
+    let Some(base) = tgid_base else {
+        return 0;
+    };
+    let mut tgid_mask: u32 = 0;
+    for c in 0..3u8 {
+        if let Some(reg) = checked_sgpr_reg(base, c) {
+            if detected_tg_size.is_some_and(|ts| reg >= ts) {
+                break;
+            }
+            if reg <= MAX_USER_DATA_TGID_SGPR
+                && rbw_sgprs.contains(&reg)
+                && !user_mask_contains(pointer_user_mask, reg)
+            {
+                tgid_mask |= 1u32 << reg;
+            }
+        }
+    }
+    if (tgid_mask & spec_mask) != 0 {
+        tgid_mask
+    } else {
+        0
+    }
+}
+
 /// Infer the `(sgpr_reg, wg_id_component)` pairs to seed from `@builtin(workgroup_id)` in a
 /// compute entry point.
 #[allow(clippy::too_many_arguments)]
@@ -1035,71 +1419,66 @@ pub(super) fn infer_compute_seed_wg_sgprs(
             smem_rbw_mask |= 1u32 << r;
         }
     }
-    let mut occupied_user_mask: u32 = smem_rbw_mask;
-    for &src in cbv_sources.values() {
-        record_binding_source_user_sgprs(src, smem_rbw_mask, &mut occupied_user_mask);
-    }
-    let dispatch_keys = inst_storage_buf_dispatches
-        .values()
-        .chain(inst_storage_tex_dispatches.values())
-        .chain(inst_tex_dispatches.values())
-        .flat_map(|d| match d {
-            StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
-            StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
-        });
-    for &key in inst_tex_keys
-        .values()
-        .chain(inst_samp_keys.values())
-        .chain(inst_storage_buf_keys.values())
-        .chain(inst_storage_tex_keys.values())
-        .chain(dispatch_keys)
-    {
-        if let Some(src) = key.to_source() {
-            record_binding_source_user_sgprs(src, smem_rbw_mask, &mut occupied_user_mask);
-        }
-    }
+    let (occupied_user_mask, pointer_user_mask) = collect_user_sgpr_masks(
+        smem_rbw_mask,
+        cbv_sources,
+        inst_tex_keys,
+        inst_samp_keys,
+        inst_storage_buf_keys,
+        inst_storage_tex_keys,
+        inst_storage_buf_dispatches,
+        inst_storage_tex_dispatches,
+        inst_tex_dispatches,
+    );
 
     let max_occupied = if occupied_user_mask == 0 {
         None
     } else {
         Some((31 - occupied_user_mask.leading_zeros()) as u8)
     };
-    let detected_tg_size = detect_compute_tg_size_sgpr(active, occupied_user_mask)
-        .filter(|&r| read_before_write_sgprs.contains(&r) && max_occupied.is_none_or(|m| r > m));
+    let max_pointer = if pointer_user_mask == 0 {
+        None
+    } else {
+        Some((31 - pointer_user_mask.leading_zeros()) as u8)
+    };
+    let detected_tg_size = detect_compute_tg_size_sgpr(active, pointer_user_mask)
+        .filter(|&r| read_before_write_sgprs.contains(&r) && max_pointer.is_none_or(|m| r > m));
     let detected_tgid_x = detect_compute_tgid_x_sgpr(
         active,
         read_before_write_sgprs,
-        occupied_user_mask,
+        pointer_user_mask,
         detected_tg_size,
     );
 
     // When `TG_SIZE` (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`) is detected at `sT` without an explicit
     // `TGID.x` match, walk backward across the contiguous live-on-entry non-occupied SGPRs
     // immediately preceding `sT` (up to 3 for `TGID.{x,y,z}`).
-    let tg_size_inferred_tgid_x = detected_tg_size.and_then(|tg_size_reg| {
-        let mut base = None;
-        for back in 1..=3u8 {
-            let Some(cand) = tg_size_reg.checked_sub(back) else {
-                break;
-            };
-            if max_occupied.is_some_and(|m| cand <= m)
-                || user_mask_contains(occupied_user_mask, cand)
-                || !read_before_write_sgprs.contains(&cand)
-            {
-                break;
+    let tg_size_inferred_tgid_x = detected_tg_size
+        .filter(|&r| max_occupied.is_none_or(|m| r > m))
+        .and_then(|tg_size_reg| {
+            let mut base = None;
+            for back in 1..=3u8 {
+                let Some(cand) = tg_size_reg.checked_sub(back) else {
+                    break;
+                };
+                if max_occupied.is_some_and(|m| cand <= m)
+                    || user_mask_contains(occupied_user_mask, cand)
+                    || !read_before_write_sgprs.contains(&cand)
+                {
+                    break;
+                }
+                base = Some(cand);
             }
-            base = Some(cand);
-        }
-        base
-    });
+            base
+        });
 
-    let wg_base = if let Some(tgid_x) = detected_tgid_x
-        && max_occupied.is_none_or(|m| tgid_x > m)
-        && detected_tg_size.is_none_or(|ts| tgid_x < ts)
-    {
-        tgid_x
+    let direct_tgid_override = detected_tgid_x.filter(|&tgid_x| {
+        max_pointer.is_none_or(|m| tgid_x > m) && detected_tg_size.is_none_or(|ts| tgid_x < ts)
+    });
+    let (wg_base, seed_exclude_mask) = if let Some(tgid_x) = direct_tgid_override {
+        (tgid_x, pointer_user_mask)
     } else if let Some(tgid_x) = tg_size_inferred_tgid_x {
-        tgid_x
+        (tgid_x, occupied_user_mask)
     } else if let Some(max_u) = max_occupied {
         let mut base = max_u.saturating_add(1);
         // When an even table/descriptor user SGPR (`s4`) uses a 32-bit pointer and its paired
@@ -1115,12 +1494,12 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         {
             base += 1;
         }
-        base
+        (base, occupied_user_mask)
     } else {
-        0
+        (0, occupied_user_mask)
     };
 
-    let collect_seeded = |base: u8| -> Vec<(u8, u32)> {
+    let collect_seeded = |base: u8, exclude_mask: u32| -> Vec<(u8, u32)> {
         let mut out = Vec::with_capacity(3);
         for c in 0..3u8 {
             if let Some(reg) = checked_sgpr_reg(base, c) {
@@ -1129,7 +1508,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
                 }
                 if sgprs.contains(&reg)
                     && read_before_write_sgprs.contains(&reg)
-                    && !user_mask_contains(occupied_user_mask, reg)
+                    && !user_mask_contains(exclude_mask, reg)
                 {
                     out.push((reg, u32::from(c)));
                 }
@@ -1138,12 +1517,12 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         out
     };
 
-    let mut out = collect_seeded(wg_base);
+    let mut out = collect_seeded(wg_base, seed_exclude_mask);
     // If no SGPR in `wg_base..wg_base+3` is live-on-entry (e.g. a shader with user SGPRs at `s4+`
     // that still expects legacy `s0..s2` workgroup IDs), fall back to `0` while skipping any
     // occupied user SGPRs.
     if out.is_empty() && wg_base != 0 {
-        out = collect_seeded(0);
+        out = collect_seeded(0, occupied_user_mask);
     }
     out
 }
