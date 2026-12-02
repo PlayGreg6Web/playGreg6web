@@ -145,6 +145,48 @@
 
   const MAX_CACHED_VIEWS_PER_TEXTURE = 32;
   const MAX_CACHED_BIND_GROUPS = 512;
+  const MAX_CACHED_BUILTIN_SHADER_MODULES = 64;
+
+  // Pre-allocated frozen view descriptors for zero-alloc CreateBindGroup / createTrackedTexture lookups.
+  const FROZEN_ASPECT_VIEW_DESC_DEPTH = Object.freeze({ aspect: 'depth-only' });
+  const FROZEN_ASPECT_VIEW_DESC_STENCIL = Object.freeze({ aspect: 'stencil-only' });
+  const FROZEN_VIEW_DIM_DESCS = Object.freeze({
+    '2d': Object.freeze({ dimension: '2d' }),
+    '2d-array': Object.freeze({ dimension: '2d-array' }),
+    cube: Object.freeze({ dimension: 'cube' }),
+    'cube-array': Object.freeze({ dimension: 'cube-array' }),
+    '3d': Object.freeze({ dimension: '3d' }),
+  });
+  const FROZEN_STORAGE_VIEW_DESCS = Object.freeze({
+    '2d': Object.freeze({
+      dimension: '2d',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      usage: TEXTURE_USAGE.STORAGE_BINDING,
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+    }),
+    '2d-array': Object.freeze({
+      dimension: '2d-array',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      usage: TEXTURE_USAGE.STORAGE_BINDING,
+    }),
+    '3d': Object.freeze({
+      dimension: '3d',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+      usage: TEXTURE_USAGE.STORAGE_BINDING,
+    }),
+  });
+
+  function computeMipDim(v, m) {
+    return m >= 32 ? 1 : Math.max(1, v >>> m);
+  }
+
+  function roundUpToBlock(v, b) {
+    return b <= 1 ? v : Math.ceil(v / b) * b;
+  }
   const DEFAULT_MAX_DEFERRED_GPU_DESTROYS = 2048;
   const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
   const HIGH_LIVE_VRAM_PRESSURE_BYTES = 1024 * 1024 * 1024; // 1 GiB live VRAM -> tighter 64 MiB deferred-destroy cap
@@ -742,14 +784,12 @@
     const bw = isCompressed ? 4 : 1;
     const bh = isCompressed ? 4 : 1;
     const is3D = dstInfo.dimension === '3d';
-    const mipDim = (v, m) => (m >= 32 ? 1 : Math.max(1, v >>> m));
-    const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
-    const sw = roundUpBlock(mipDim(srcInfo.width, params.srcMip), bw);
-    const sh = roundUpBlock(mipDim(srcInfo.height, params.srcMip), bh);
-    const dw = roundUpBlock(mipDim(dstInfo.width, params.dstMip), bw);
-    const dh = roundUpBlock(mipDim(dstInfo.height, params.dstMip), bh);
-    const sd = is3D ? mipDim(srcInfo.depthOrArrayLayers, params.srcMip) : srcInfo.depthOrArrayLayers;
-    const dd = is3D ? mipDim(dstInfo.depthOrArrayLayers, params.dstMip) : dstInfo.depthOrArrayLayers;
+    const sw = roundUpToBlock(computeMipDim(srcInfo.width, params.srcMip), bw);
+    const sh = roundUpToBlock(computeMipDim(srcInfo.height, params.srcMip), bh);
+    const dw = roundUpToBlock(computeMipDim(dstInfo.width, params.dstMip), bw);
+    const dh = roundUpToBlock(computeMipDim(dstInfo.height, params.dstMip), bh);
+    const sd = is3D ? computeMipDim(srcInfo.depthOrArrayLayers, params.srcMip) : srcInfo.depthOrArrayLayers;
+    const dd = is3D ? computeMipDim(dstInfo.depthOrArrayLayers, params.dstMip) : dstInfo.depthOrArrayLayers;
     if (
       params.srcX + params.width > sw ||
       params.srcY + params.height > sh ||
@@ -923,6 +963,11 @@
       this._queuedCopyTextures = new Set();
       this._bindGroupMetaRefs = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._bindGroupMetaOwnedDeps = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._destroyed = false;
+    }
+
+    get isDestroyed() {
+      return this._destroyed;
     }
 
     /**
@@ -1081,15 +1126,106 @@
     }
 
     /**
-     * Reset device-bound probe caches, scratch buffers, and pending tracking on device loss/destroy.
+     * Reset device-bound probe caches, scratch buffers, reverse indexes, and pending tracking
+     * on device loss or explicit reset. When `processor` is supplied, also clears processor-hosted
+     * view/bind-group/interstage/transcode caches cleanly.
      */
-    resetForDeviceLoss() {
+    resetForDeviceLoss(processor = null) {
       this._fallbackWriteScratch = null;
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._queuedCopyTextures.clear();
+      if (processor) {
+        if (this._bindGroupMetaRefs) {
+          const refMap = this._bindGroupMetaRefs.get(processor);
+          if (refMap) {
+            refMap.clear();
+            this._bindGroupMetaRefs.delete(processor);
+          }
+        }
+        if (this._bindGroupMetaOwnedDeps) {
+          const ownedMap = this._bindGroupMetaOwnedDeps.get(processor);
+          if (ownedMap) {
+            ownedMap.clear();
+            this._bindGroupMetaOwnedDeps.delete(processor);
+          }
+        }
+        if (processor._textureViewCache) {
+          if (typeof processor._textureViewCache.clear === 'function') {
+            for (const perTex of processor._textureViewCache.values()) {
+              if (perTex && typeof perTex.clear === 'function') {
+                perTex.clear();
+              }
+            }
+            processor._textureViewCache.clear();
+          } else if (typeof WeakMap === 'function') {
+            processor._textureViewCache = new WeakMap();
+          }
+        }
+        this.clearBindGroupReuseCache(processor);
+        if (processor._interstageCodeLru && typeof processor._interstageCodeLru.clear === 'function') {
+          for (const rec of processor._interstageCodeLru.values()) {
+            if (rec && rec.entry && rec.entry._interstageCode) {
+              rec.entry._interstageCode = null;
+            }
+          }
+          processor._interstageCodeLru.clear();
+          processor._interstageCodeBytes = 0;
+        }
+        if (
+          processor._cachedBuiltinShaderModules &&
+          typeof processor._cachedBuiltinShaderModules.clear === 'function'
+        ) {
+          processor._cachedBuiltinShaderModules.clear();
+        }
+        if (
+          processor._transcodeScratchPool &&
+          typeof processor._transcodeScratchPool.reset === 'function'
+        ) {
+          try {
+            processor._transcodeScratchPool.reset();
+          } catch (_) {
+            // Ignore teardown errors on lost device transcode scratch buffers.
+          }
+        }
+        if (Array.isArray(processor._rangedShaderCompileQueue)) {
+          this.clearRangedShaderCompileQueue(processor);
+        }
+      } else {
+        this._bindGroupMetaRefs = typeof WeakMap === 'function' ? new WeakMap() : null;
+        this._bindGroupMetaOwnedDeps = typeof WeakMap === 'function' ? new WeakMap() : null;
+      }
+    }
+
+    /**
+     * Handle GPU device loss immediately, releasing all scratch buffers, pending write sets,
+     * reverse indexes, and (when `processor` is supplied) processor-hosted resource caches.
+     */
+    onDeviceLost(processor = null) {
+      this.resetForDeviceLoss(processor);
+    }
+
+    /**
+     * Reset helper caches and counters cleanly without permanently destroying the instance.
+     */
+    reset(processor = null) {
+      this.resetForDeviceLoss(processor);
+      this._directSharedWriteBufferCalls = 0;
+      this._sharedWriteBufferFallbackCount = 0;
+    }
+
+    /**
+     * Idempotently release all retained scratch buffers, maps, and references.
+     */
+    destroy(processor = null) {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this.resetForDeviceLoss(processor);
+      this._textureCopyTranscodeApi = null;
     }
 
     /**
@@ -1299,7 +1435,13 @@
      */
     _writeBufferChunkedDirect(processor, buffer, dstOffset, dataView) {
       const queue = processor && processor.device && processor.device.queue;
-      if (!queue || typeof queue.writeBuffer !== 'function' || !buffer || !dataView) {
+      if (
+        !queue ||
+        typeof queue.writeBuffer !== 'function' ||
+        !buffer ||
+        buffer.destroyed === true ||
+        !dataView
+      ) {
         return 0;
       }
       const dataLen = dataView.byteLength;
@@ -1431,7 +1573,13 @@
       const tracked = [];
       for (let i = 0; i < resourceDepKeys.length; i += 1) {
         const dk = resourceDepKeys[i];
-        if (!dk || (!dk.startsWith('buf:') && !dk.startsWith('tex:') && !dk.startsWith('texv:'))) {
+        if (
+          !dk ||
+          (!dk.startsWith('buf:') &&
+            !dk.startsWith('tex:') &&
+            !dk.startsWith('texv:') &&
+            !dk.startsWith('smp:'))
+        ) {
           continue;
         }
         tracked.push(dk);
@@ -1865,6 +2013,19 @@
         processor._cachedCmdBuffer = null;
         processor._cachedCmdView = null;
       }
+      if (
+        processor._transcodeScratchPool &&
+        typeof processor._transcodeScratchPool.reset === 'function'
+      ) {
+        try {
+          const retireFn = processor._isFrameOrBatchActive()
+            ? (buf) => this._deferTranscodeScratchDestroy(processor, buf, buf && buf.size ? buf.size : 0)
+            : null;
+          processor._transcodeScratchPool.reset(retireFn);
+        } catch (_) {
+          // Ignore transcode scratch pool trim errors.
+        }
+      }
       if (processor.resourceTable && !processor.resourceTable._destroyed) {
         if (
           typeof opts.level === 'string' &&
@@ -2013,6 +2174,27 @@
           bytesReclaimed += processor._cachedCmdBuffer.byteLength;
           processor._cachedCmdBuffer = null;
           processor._cachedCmdView = null;
+        }
+        if (
+          processor._transcodeScratchPool &&
+          typeof processor._transcodeScratchPool.reset === 'function'
+        ) {
+          try {
+            const st =
+              typeof processor._transcodeScratchPool.getStats === 'function'
+                ? processor._transcodeScratchPool.getStats()
+                : null;
+            const poolBytes = toNonNegativeInt(st && st.totalBytes, 0);
+            const activeFrame =
+              typeof processor._isFrameOrBatchActive === 'function' && processor._isFrameOrBatchActive();
+            const retireFn = activeFrame
+              ? (buf) => this._deferTranscodeScratchDestroy(processor, buf, buf && buf.size ? buf.size : 0)
+              : null;
+            processor._transcodeScratchPool.reset(retireFn);
+            bytesReclaimed += poolBytes;
+          } catch (_) {
+            // Ignore transcode scratch pool pressure errors.
+          }
         }
       }
 
@@ -2897,6 +3079,56 @@
       }
     }
 
+    /**
+     * Zero-array/object-allocation bind-group reuse key computation for cache lookups.
+     * Avoids allocating `objIds` / `entriesSnapshot` on `_bindGroupReuseCache` hits.
+     */
+    computeBindGroupReuseKey(processor, layout, finalEntries) {
+      if (!layout || typeof layout !== 'object' || !Array.isArray(finalEntries)) {
+        return null;
+      }
+      if (layout.destroyed === true) {
+        return null;
+      }
+      const layoutObjId = processor._getGpuObjectId(layout);
+      if (layoutObjId === 0) {
+        return null;
+      }
+      let key = `${layoutObjId}|${finalEntries.length}`;
+      for (let i = 0; i < finalEntries.length; i += 1) {
+        const entry = finalEntries[i];
+        if (!entry || typeof entry !== 'object') {
+          return null;
+        }
+        const res = entry.resource;
+        if (!res || typeof res !== 'object') {
+          return null;
+        }
+        if (res.buffer && typeof res.buffer === 'object') {
+          if (res.buffer.destroyed === true) {
+            return null;
+          }
+          const bufObjId = processor._getGpuObjectId(res.buffer);
+          if (bufObjId === 0) {
+            return null;
+          }
+          const off = res.offset !== undefined ? res.offset : 0;
+          const sz = res.size !== undefined ? res.size : '';
+          key += `|${entry.binding}:B:${bufObjId}:${off}:${sz}`;
+        } else {
+          if (res.destroyed === true) {
+            return null;
+          }
+          const resObjId = processor._getGpuObjectId(res);
+          if (resObjId === 0) {
+            return null;
+          }
+          key += `|${entry.binding}:O:${resObjId}`;
+        }
+      }
+      return key;
+    }
+
     buildBindGroupReuseSignature(processor, layout, finalEntries) {
       if (!layout || typeof layout !== 'object' || !Array.isArray(finalEntries)) {
         return null;
@@ -3024,6 +3256,7 @@
         layout,
         entriesSnapshot,
         depKeys: uniqueDeps,
+        depKeySet: seen,
       });
     }
 
@@ -3215,13 +3448,12 @@
       const id = view.getUint32(payloadOffset, true);
       const dstOffset = view.getUint32(payloadOffset + 4, true);
       const dataLen = view.getUint32(payloadOffset + 8, true);
-      if (16 + dataLen > payloadBytes) return;
+      if (dataLen === 0 || 16 + dataLen > payloadBytes) return;
 
       const buffer = processor.buffers.get(id);
-      if (!buffer) return;
+      if (!buffer || buffer.destroyed === true) return;
 
       const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen);
-      if (dataLen === 0) return;
 
       if (processor._stagingHelper && typeof processor._stagingHelper.writeBuffer === 'function') {
         processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
@@ -3922,6 +4154,15 @@
           }
         }
         if (builtinCacheKey !== null && module) {
+          if (
+            !processor._cachedBuiltinShaderModules.has(builtinCacheKey) &&
+            processor._cachedBuiltinShaderModules.size >= MAX_CACHED_BUILTIN_SHADER_MODULES
+          ) {
+            const oldestKey = processor._cachedBuiltinShaderModules.keys().next().value;
+            if (oldestKey !== undefined) {
+              processor._cachedBuiltinShaderModules.delete(oldestKey);
+            }
+          }
           processor._cachedBuiltinShaderModules.set(builtinCacheKey, {
             module,
             compilationInfoPromise,
@@ -4528,6 +4769,7 @@
       const hashOnlyHex = this._parseHashOnlyShaderPayload(trimmed);
 
       const prevShaderEntry = processor.shaderModules.get(id);
+      this._releaseGraphicsInterstageCode(processor, id);
       if (processor._shaderModuleLru) {
         processor._shaderModuleLru.delete(id);
       }
@@ -5088,9 +5330,16 @@
         let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
         if (perTex) {
           const cachedDefault = perTex.get('__default__');
-          if (cachedDefault !== undefined && cachedDefault.destroyed !== true) {
-            processor._textureViewCacheHits += 1;
-            return cachedDefault;
+          if (cachedDefault !== undefined) {
+            if (cachedDefault.destroyed !== true) {
+              if (perTex.size > 1) {
+                perTex.delete('__default__');
+                perTex.set('__default__', cachedDefault);
+              }
+              processor._textureViewCacheHits += 1;
+              return cachedDefault;
+            }
+            perTex.delete('__default__');
           }
         }
         processor._textureViewCacheMisses += 1;
@@ -5349,9 +5598,16 @@
       let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
       if (perTex) {
         const cached = perTex.get(cacheKey);
-        if (cached !== undefined && cached.destroyed !== true) {
-          processor._textureViewCacheHits += 1;
-          return cached;
+        if (cached !== undefined) {
+          if (cached.destroyed !== true) {
+            if (perTex.size > 1) {
+              perTex.delete(cacheKey);
+              perTex.set(cacheKey, cached);
+            }
+            processor._textureViewCacheHits += 1;
+            return cached;
+          }
+          perTex.delete(cacheKey);
         }
       }
 
@@ -5401,7 +5657,7 @@
       let textureView = null;
       if (texture && typeof texture.createView === 'function') {
         textureView = promotedFrom1D
-          ? processor._createSafeTextureView(texture, { dimension: '2d' }, id)
+          ? processor._createSafeTextureView(texture, FROZEN_VIEW_DIM_DESCS['2d'], id)
           : processor._createSafeTextureView(texture, null, id);
         processor.textureViews.set(id, textureView);
       }
@@ -6748,15 +7004,13 @@
         const bw = isCompressed ? 4 : 1;
         const bh = isCompressed ? 4 : 1;
         const is3D = dstInfo.dimension === '3d';
-        const mipDim = (v, m) => (m >= 32 ? 1 : Math.max(1, v >>> m));
-        const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
 
-        const sw = roundUpBlock(mipDim(srcInfo.width, srcMip), bw);
-        const sh = roundUpBlock(mipDim(srcInfo.height, srcMip), bh);
-        const dw = roundUpBlock(mipDim(dstInfo.width, dstMip), bw);
-        const dh = roundUpBlock(mipDim(dstInfo.height, dstMip), bh);
-        const sd = is3D ? mipDim(srcInfo.depthOrArrayLayers, srcMip) : srcInfo.depthOrArrayLayers;
-        const dd = is3D ? mipDim(dstInfo.depthOrArrayLayers, dstMip) : dstInfo.depthOrArrayLayers;
+        const sw = roundUpToBlock(computeMipDim(srcInfo.width, srcMip), bw);
+        const sh = roundUpToBlock(computeMipDim(srcInfo.height, srcMip), bh);
+        const dw = roundUpToBlock(computeMipDim(dstInfo.width, dstMip), bw);
+        const dh = roundUpToBlock(computeMipDim(dstInfo.height, dstMip), bh);
+        const sd = is3D ? computeMipDim(srcInfo.depthOrArrayLayers, srcMip) : srcInfo.depthOrArrayLayers;
+        const dd = is3D ? computeMipDim(dstInfo.depthOrArrayLayers, dstMip) : dstInfo.depthOrArrayLayers;
 
         if (
           srcX + width > sw ||
@@ -6973,7 +7227,10 @@
 
       const prevSampler = processor.samplers.get(id);
       if (prevSampler) {
-        processor._invalidateBindGroupReuseFor(`smp:${id}`, prevSampler);
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(`smp:${id}`, prevSampler);
+        }
+        this._pruneBindGroupMetaForResource(processor, `smp:${id}`, prevSampler);
       }
       const sampler = processor.device.createSampler({
         addressModeU,
@@ -7221,26 +7478,31 @@
                 layoutEntry && layoutEntry.texture && layoutEntry.texture.sampleType === 'uint'
                   ? 'stencil-only'
                   : 'depth-only';
-              const aspectViewDesc = { aspect: wantAspect };
-              if (layoutEntry && layoutEntry.texture && layoutEntry.texture.viewDimension) {
-                aspectViewDesc.dimension = layoutEntry.texture.viewDimension;
-              }
+              const wantViewDim =
+                layoutEntry && layoutEntry.texture && layoutEntry.texture.viewDimension
+                  ? layoutEntry.texture.viewDimension
+                  : null;
+              const aspectViewDesc = wantViewDim
+                ? { aspect: wantAspect, dimension: wantViewDim }
+                : wantAspect === 'stencil-only'
+                  ? FROZEN_ASPECT_VIEW_DESC_STENCIL
+                  : FROZEN_ASPECT_VIEW_DESC_DEPTH;
               textureView = processor._createSafeTextureView(texture, aspectViewDesc, resourceId);
             } else if (layoutEntry && layoutEntry.storageTexture) {
               const wantDim =
                 texDim === '3d'
                   ? '3d'
                   : layoutEntry.storageTexture.viewDimension || '2d';
-              const storageViewDesc = {
-                dimension: wantDim,
-                baseMipLevel: 0,
-                mipLevelCount: 1,
-                usage: TEXTURE_USAGE.STORAGE_BINDING,
-              };
-              if (wantDim === '2d') {
-                storageViewDesc.baseArrayLayer = 0;
-                storageViewDesc.arrayLayerCount = 1;
-              }
+              const storageViewDesc =
+                FROZEN_STORAGE_VIEW_DESCS[wantDim] ||
+                (wantDim === '2d'
+                  ? FROZEN_STORAGE_VIEW_DESCS['2d']
+                  : {
+                      dimension: wantDim,
+                      baseMipLevel: 0,
+                      mipLevelCount: 1,
+                      usage: TEXTURE_USAGE.STORAGE_BINDING,
+                    });
               textureView = processor._createSafeTextureView(texture, storageViewDesc, resourceId);
             } else if (
               layoutEntry &&
@@ -7255,11 +7517,11 @@
                   ((typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 1) ||
                     (texMeta && texMeta.depthOrArrayLayers > 1))))
             ) {
-              textureView = processor._createSafeTextureView(
-                texture,
-                { dimension: layoutEntry.texture.viewDimension },
-                resourceId
-              );
+              const dimDesc =
+                FROZEN_VIEW_DIM_DESCS[layoutEntry.texture.viewDimension] || {
+                  dimension: layoutEntry.texture.viewDimension,
+                };
+              textureView = processor._createSafeTextureView(texture, dimDesc, resourceId);
             }
           }
           if (!textureView && (!texture || texture.destroyed !== true)) {
@@ -7346,21 +7608,33 @@
       }
 
       const bgKind = computePipeline && !renderPipeline ? 'compute' : 'render';
-      const sigInfo = processor._buildBindGroupReuseSignature(layout, finalEntries);
-      if (sigInfo && processor._bindGroupReuseCache) {
-        const cached = processor._bindGroupReuseCache.get(sigInfo.sigKey);
+      const reuseCache = processor._bindGroupReuseCache || null;
+      const sigKey = reuseCache ? this.computeBindGroupReuseKey(processor, layout, finalEntries) : null;
+      if (sigKey !== null && reuseCache) {
+        const cached = reuseCache.get(sigKey);
         if (cached && processor._isBindGroupCacheEntryLive(cached, layout, finalEntries)) {
           processor._bindGroupReuseHits += 1;
+          // Refresh O(1) LRU recency on hit so hot 3D frame bind groups stay resident.
+          if (reuseCache.size > 1) {
+            reuseCache.delete(sigKey);
+            reuseCache.set(sigKey, cached);
+          }
           // Track this bind group ID as also referencing the cached entry so DestroyResource(id) invalidates it.
           const bgDep = `bg:${id}`;
-          if (!cached.depKeys.includes(bgDep)) {
+          const alreadyTracked = cached.depKeySet
+            ? cached.depKeySet.has(bgDep)
+            : cached.depKeys.includes(bgDep);
+          if (!alreadyTracked) {
             cached.depKeys.push(bgDep);
+            if (cached.depKeySet) {
+              cached.depKeySet.add(bgDep);
+            }
             let set = processor._bindGroupDeps.get(bgDep);
             if (!set) {
               set = new Set();
               processor._bindGroupDeps.set(bgDep, set);
             }
-            set.add(sigInfo.sigKey);
+            set.add(sigKey);
           }
           processor.bindGroups.set(id, cached.bindGroup);
           processor._bindGroupKinds.set(id, bgKind);
@@ -7377,6 +7651,11 @@
         }
       }
 
+      const prevBindGroup = processor.bindGroups.get(id) || null;
+      if (prevBindGroup && processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+        processor._invalidateBindGroupReuseFor(`bg:${id}`, prevBindGroup);
+      }
+
       let bindGroup;
       try {
         bindGroup = processor.device.createBindGroup({
@@ -7389,17 +7668,20 @@
       }
       processor.bindGroups.set(id, bindGroup);
       processor._bindGroupKinds.set(id, bgKind);
-      if (sigInfo && bindGroup && processor._bindGroupReuseCache) {
-        for (let i = 0; i < sigInfo.objIds.length; i += 1) {
-          depKeys.push(`obj:${sigInfo.objIds[i]}`);
+      if (sigKey !== null && bindGroup && reuseCache) {
+        const sigInfo = processor._buildBindGroupReuseSignature(layout, finalEntries);
+        if (sigInfo) {
+          for (let i = 0; i < sigInfo.objIds.length; i += 1) {
+            depKeys.push(`obj:${sigInfo.objIds[i]}`);
+          }
+          processor._storeBindGroupReuseEntry(
+            sigInfo.sigKey,
+            bindGroup,
+            layout,
+            sigInfo.entriesSnapshot,
+            depKeys
+          );
         }
-        processor._storeBindGroupReuseEntry(
-          sigInfo.sigKey,
-          bindGroup,
-          layout,
-          sigInfo.entriesSnapshot,
-          depKeys
-        );
       }
       if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
         processor.resourceRegistry.register('bindGroup', id, bindGroup, {
@@ -7423,8 +7705,12 @@
       const destroyedBuffer = Boolean(processor._destroyBufferIfPresent(id));
       const destroyedTexture = Boolean(processor._destroyTextureIfPresent(id));
       this._dropShadowBufferIfNotReplaying(processor, id);
+      const destroyedSampler = processor.samplers.get(id) || null;
+      if (destroyedSampler) {
+        this._pruneBindGroupMetaForResource(processor, `smp:${id}`, destroyedSampler);
+      }
       if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
-        processor._invalidateBindGroupReuseFor(`smp:${id}`, processor.samplers.get(id) || null);
+        processor._invalidateBindGroupReuseFor(`smp:${id}`, destroyedSampler);
         processor._invalidateBindGroupReuseFor(`bg:${id}`, processor.bindGroups.get(id) || null);
         processor._invalidateBindGroupReuseFor(
           `pipe:${id}`,
@@ -7602,6 +7888,7 @@
     TEXTURE_SRGB_TO_LINEAR,
     MAX_CACHED_VIEWS_PER_TEXTURE,
     MAX_CACHED_BIND_GROUPS,
+    MAX_CACHED_BUILTIN_SHADER_MODULES,
     DEFAULT_MAX_DEFERRED_GPU_DESTROYS,
     DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES,
     STALL_VRAM_PRESSURE_BYTES,

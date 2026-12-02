@@ -14,6 +14,7 @@
   const OPCODE_READBACK_TEXTURE = 40;
   const READBACK_BUFFER_BYTES = 40;
   const READBACK_TEXTURE_BYTES = 72;
+  const MAX_PENDING_READBACKS = 256;
 
   const BUFFER_USAGE_FALLBACK = Object.freeze({
     MAP_READ: 0x0001,
@@ -150,16 +151,28 @@
     return msg;
   }
 
+  let _cachedCopySrcUsageWith = -1;
+  let _cachedCopySrcUsageRender = -1;
+  let _cachedCopySrcUsageObj = null;
+
   function resolveSwapchainCopySrcUsage() {
     if (
       typeof GPUTextureUsage !== 'undefined' &&
       typeof GPUTextureUsage.RENDER_ATTACHMENT === 'number' &&
       typeof GPUTextureUsage.COPY_SRC === 'number'
     ) {
-      return {
-        withCopySrc: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-        renderOnly: GPUTextureUsage.RENDER_ATTACHMENT,
-      };
+      const renderOnly = GPUTextureUsage.RENDER_ATTACHMENT;
+      const withCopySrc = renderOnly | GPUTextureUsage.COPY_SRC;
+      if (
+        _cachedCopySrcUsageObj === null ||
+        _cachedCopySrcUsageWith !== withCopySrc ||
+        _cachedCopySrcUsageRender !== renderOnly
+      ) {
+        _cachedCopySrcUsageWith = withCopySrc;
+        _cachedCopySrcUsageRender = renderOnly;
+        _cachedCopySrcUsageObj = Object.freeze({ withCopySrc, renderOnly });
+      }
+      return _cachedCopySrcUsageObj;
     }
     return null;
   }
@@ -634,6 +647,11 @@
     return typeof format === 'string' && BLOCK_COMPRESSED_FORMAT_RE.test(format) ? 4 : 1;
   }
 
+  const _swapchainTelemetryStatsScratch = {
+    viewFormats: [],
+    displayBounds: null,
+  };
+
   /**
    * W121: sanitized swapchain format and W112 offscreen blit-fallback counters.
    * Pass an optional pre-allocated `out` object for zero-allocation 60 Hz telemetry ticks.
@@ -645,13 +663,25 @@
    */
   function resolveSwapchainTelemetry(processor, stats, out = null) {
     let raw = null;
+    let usedScratch = false;
     try {
       const swap =
         (processor && processor.swapchain) ||
         (processor && processor._swapchain) ||
         null;
       if (swap && typeof swap.getStats === 'function') {
-        raw = swap.getStats();
+        if (out && typeof out === 'object') {
+          _swapchainTelemetryStatsScratch.swapchainFormat = undefined;
+          _swapchainTelemetryStatsScratch.streamFormat = undefined;
+          _swapchainTelemetryStatsScratch.canvasFormat = undefined;
+          _swapchainTelemetryStatsScratch.format = undefined;
+          _swapchainTelemetryStatsScratch.usesBlitFallback = undefined;
+          _swapchainTelemetryStatsScratch.blitCount = undefined;
+          raw = swap.getStats(_swapchainTelemetryStatsScratch);
+          usedScratch = true;
+        } else {
+          raw = swap.getStats();
+        }
       } else if (swap && typeof swap === 'object') {
         raw = swap;
       }
@@ -693,6 +723,10 @@
         : stats && stats.blitCount,
       0
     );
+    if (usedScratch) {
+      _swapchainTelemetryStatsScratch.viewFormats.length = 0;
+      _swapchainTelemetryStatsScratch.displayBounds = null;
+    }
     if (out && typeof out === 'object') {
       out.swapchainFormat = swapchainFormat;
       out.canvasFormat = canvasFormat;
@@ -965,6 +999,12 @@
           devicePixelRatio: o.devicePixelRatio || 1,
           format: this.format,
         };
+        if (o.alphaMode !== undefined) {
+          swapCfg.alphaMode = this._alphaMode;
+        }
+        if (Array.isArray(o.viewFormats) && o.viewFormats.length > 0) {
+          swapCfg.viewFormats = o.viewFormats;
+        }
         if (o.usage !== undefined) {
           swapCfg.usage = o.usage;
         }
@@ -974,7 +1014,10 @@
         return {
           configured: true,
           copySrcEnabled: this._copySrcEnabled,
-          viewFormatsApplied: false,
+          viewFormatsApplied: Boolean(
+            swapCfg.viewFormats !== undefined ||
+              (Array.isArray(activeSwapchain.viewFormats) && activeSwapchain.viewFormats.length > 0)
+          ),
           width: this._viewportWidth,
           height: this._viewportHeight,
           format: this.format,
@@ -1039,6 +1082,14 @@
       const target = o && o.host ? o.host : this;
       const nextW = pickPositiveIntDim(width);
       const nextH = pickPositiveIntDim(height);
+      if (nextW === 0 && nextH === 0) {
+        return {
+          width: target._viewportWidth,
+          height: target._viewportHeight,
+          resizedCanvas: false,
+          invalidatedRenderTargets: 0,
+        };
+      }
       if (nextW > 0) {
         target._viewportWidth = nextW;
         if (target !== this) this._viewportWidth = nextW;
@@ -1112,6 +1163,25 @@
      */
     acquirePresentTarget(ctxOverride = null, hostOverride = null, out = null) {
       const host = hostOverride || this;
+      if (host._destroyed) {
+        if (out && typeof out === 'object') {
+          out.activeSwapchain = null;
+          out.useSwapchainBlitFallback = false;
+          out.canvasTexture = null;
+          out.canvasView = null;
+          out.swapchainTexture = null;
+          out.swapchainView = null;
+          return out;
+        }
+        return {
+          activeSwapchain: null,
+          useSwapchainBlitFallback: false,
+          canvasTexture: null,
+          canvasView: null,
+          swapchainTexture: null,
+          swapchainView: null,
+        };
+      }
       const ctx = ctxOverride || host.ctx;
       const activeSwapchain =
         host._swapchain && !host._swapchain.isDestroyed ? host._swapchain : null;
@@ -1119,9 +1189,13 @@
         activeSwapchain &&
           activeSwapchain.usesBlitFallback === true &&
           activeSwapchain.isConfigured !== false &&
+          activeSwapchain.isDeviceLost !== true &&
           typeof activeSwapchain.getRenderTargetView === 'function'
       );
-      const canvasTexture = ctx.getCurrentTexture();
+      let canvasTexture = null;
+      if (ctx && typeof ctx.getCurrentTexture === 'function') {
+        canvasTexture = ctx.getCurrentTexture();
+      }
       let canvasView;
       if (!canvasTexture || canvasTexture.destroyed === true) {
         canvasView = null;
@@ -1177,17 +1251,24 @@
      * Encode offscreen intermediate -> canvas blit if blit fallback is active.
      */
     encodeBlitIfNeeded(encoder, canvasView, activeSwapchain = null, onError = null) {
+      if (this._destroyed || !encoder) {
+        return false;
+      }
       const swap = activeSwapchain || (this._swapchain && !this._swapchain.isDestroyed ? this._swapchain : null);
       if (
         !swap ||
         swap.usesBlitFallback !== true ||
         swap.isConfigured === false ||
+        swap.isDeviceLost === true ||
         typeof swap.blitToCanvasIfNeeded !== 'function'
       ) {
         return false;
       }
       try {
-        swap.blitToCanvasIfNeeded(encoder, canvasView);
+        const didBlit = swap.blitToCanvasIfNeeded(encoder, canvasView);
+        if (didBlit === false) {
+          return false;
+        }
         this._blitCount += 1;
         return true;
       } catch (err) {
@@ -2554,6 +2635,14 @@
 
     recordReadbackCopy(host, pc, req) {
       pc.endPass();
+      if (host._recordedReadbacks.length >= MAX_PENDING_READBACKS) {
+        const evicted = host._recordedReadbacks.shift();
+        if (evicted && evicted.staging) {
+          defaultSafeDestroy(evicted.staging);
+          evicted.staging = null;
+          evicted.layout = null;
+        }
+      }
       const entry = { req, staging: null, layout: null };
       host._recordedReadbacks.push(entry);
       const encoder = pc.encoder;
@@ -2562,7 +2651,7 @@
         (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : BUFFER_USAGE_FALLBACK.COPY_DST);
       if (req.kind === 'buffer') {
         const src = host.buffers.get(req.bufferId);
-        if (!src || !encoder) return;
+        if (!src || src.destroyed === true || !encoder) return;
         const layout = readbackStagingLayout(req);
         if (typeof src.size === 'number' && layout.copyOffset + layout.stagingSize > src.size) {
           layout.stagingSize = Math.max(0, src.size - layout.copyOffset) & ~3;
@@ -2575,7 +2664,7 @@
         return;
       }
       const tex = host.textures.get(req.textureId);
-      if (!tex || !encoder) return;
+      if (!tex || tex.destroyed === true || !encoder) return;
       const layout = readbackStagingLayout(req, textureFormatBlockHeight(tex.format));
       if (!(layout.rowBytes > 0) || layout.rowBytes > req.bytesPerRow) return;
       const staging = host.device.createBuffer({ size: layout.stagingSize, usage });
@@ -2590,9 +2679,13 @@
 
     startRecordedReadbacks(host, submitted) {
       const entries = host._recordedReadbacks;
+      if (!Array.isArray(entries) || entries.length === 0) {
+        return;
+      }
       host._recordedReadbacks = [];
       const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
-      for (const entry of entries) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
         const finish = (pieces) => {
           const ok = deliverReadback(host._guestMemory, entry.req, pieces);
           if (ok) {
@@ -2603,17 +2696,23 @@
           }
         };
         const staging = entry.staging;
+        entry.staging = null;
         if (!submitted || !staging || typeof staging.mapAsync !== 'function') {
+          entry.layout = null;
           finish(null);
-          if (staging && typeof staging.destroy === 'function') staging.destroy();
+          if (staging && typeof staging.destroy === 'function') {
+            defaultSafeDestroy(staging);
+          }
           continue;
         }
+        const layout = entry.layout;
+        entry.layout = null;
         staging.mapAsync(mapRead).then(
           () => {
             let pieces = null;
             try {
               const mapped = new Uint8Array(staging.getMappedRange());
-              pieces = readbackPieces(entry.req, entry.layout, mapped);
+              pieces = readbackPieces(entry.req, layout, mapped);
               finish(pieces);
             } catch (err) {
               if (typeof host._recordOpValidationError === 'function') {
@@ -3440,34 +3539,35 @@
     }
 
     _clearScratchGpuRefs(target) {
-      if (target._probeCopySrcScratch) {
+      if (target && target._probeCopySrcScratch) {
         target._probeCopySrcScratch.texture = null;
       }
-      if (target._probeCopyDstScratch) {
+      if (target && target._probeCopyDstScratch) {
         target._probeCopyDstScratch.buffer = null;
       }
-      if (target === this) {
-        this._probeCopySrcScratch.texture = null;
-        this._probeCopyDstScratch.buffer = null;
-        this._binkDirectPresentOptsScratch.loadOp = undefined;
-        this._binkDirectPresentOptsScratch.clearColor = undefined;
-        this._binkDirectPresentOptsScratch.opacity = undefined;
-        this._splashPlanesScratch.rgba = undefined;
-        this._splashPlanesScratch.y = undefined;
-        this._splashPlanesScratch.u = undefined;
-        this._splashPlanesScratch.v = undefined;
-        this._splashPlanesScratch.cr = undefined;
-        this._splashPlanesScratch.cb = undefined;
-        this._splashPlanesScratch.a = undefined;
-        this._splashPlanesScratch.uv = undefined;
-        this._splashRawFrameDescScratch.out = null;
-        this._binkNv12UploadScratch.y = null;
-        this._binkNv12UploadScratch.uv = null;
-        this._binkYuvUploadScratch.y = null;
-        this._binkYuvUploadScratch.u = null;
-        this._binkYuvUploadScratch.v = null;
-        this._binkYuvUploadScratch.a = undefined;
-      }
+      this._probeCopySrcScratch.texture = null;
+      this._probeCopyDstScratch.buffer = null;
+      this._binkDirectPresentOptsScratch.loadOp = undefined;
+      this._binkDirectPresentOptsScratch.clearColor = undefined;
+      this._binkDirectPresentOptsScratch.opacity = undefined;
+      this._splashPlanesScratch.rgba = undefined;
+      this._splashPlanesScratch.y = undefined;
+      this._splashPlanesScratch.u = undefined;
+      this._splashPlanesScratch.v = undefined;
+      this._splashPlanesScratch.cr = undefined;
+      this._splashPlanesScratch.cb = undefined;
+      this._splashPlanesScratch.a = undefined;
+      this._splashPlanesScratch.uv = undefined;
+      this._splashRawFrameDescScratch.out = null;
+      this._binkNv12UploadScratch.y = null;
+      this._binkNv12UploadScratch.uv = null;
+      this._binkYuvUploadScratch.y = null;
+      this._binkYuvUploadScratch.u = null;
+      this._binkYuvUploadScratch.v = null;
+      this._binkYuvUploadScratch.a = undefined;
+      this._splashRenderOutScratch.presented = false;
+      this._splashRenderOutScratch.viewport = null;
+      this._splashRenderOutScratch.frameIndex = undefined;
     }
 
     /**
@@ -3485,6 +3585,24 @@
       if (target === this) {
         this._configured = false;
         this._copySrcEnabled = false;
+      }
+    }
+
+    /**
+     * Handle GPU device loss immediately, releasing all probe buffers, pending readback staging
+     * buffers, and scratch GPU references, and notifying an owned WgpuSwapchain if present.
+     */
+    onDeviceLost(host = null, safeDestroy = defaultSafeDestroy) {
+      const target = host || this;
+      this.resetForDeviceLoss(target, safeDestroy);
+      if (
+        target === this &&
+        this._ownsSwapchain &&
+        this._swapchain &&
+        !this._swapchain.isDestroyed &&
+        typeof this._swapchain.onDeviceLost === 'function'
+      ) {
+        this._swapchain.onDeviceLost();
       }
     }
 
@@ -3520,6 +3638,8 @@
         this._ownsSwapchain = false;
         this._displayBounds = null;
         this._probeOptsScratch.out = null;
+        this._splashRenderOptsScratch.out = null;
+        this._splashRawFrameDescScratch.planes = null;
         this.device = null;
         this.ctx = null;
         this.canvas = null;
@@ -3550,6 +3670,7 @@
     BINK_ENCODER_DESC,
     READBACK_BUFFER_BYTES,
     READBACK_TEXTURE_BYTES,
+    MAX_PENDING_READBACKS,
     resolveSwapchainCopySrcUsage,
     normalizeSwapchainAlphaMode,
     normalizeSwapchainToneMapMode,

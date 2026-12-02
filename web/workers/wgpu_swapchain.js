@@ -1549,15 +1549,18 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     }
 
     _destroyDepthTexture() {
-      if (this._depthTexture) {
-        if (typeof this._depthTexture.destroy === 'function') {
-          this._depthTexture.destroy();
-        }
-        this._depthTexture = null;
-      }
+      const tex = this._depthTexture;
+      this._depthTexture = null;
       this._depthTextureView = null;
       this._depthTextureMeta = null;
       this._clearRenderPassDepthViews();
+      if (tex && typeof tex.destroy === 'function') {
+        try {
+          tex.destroy();
+        } catch (_) {
+          // Ignore teardown errors on already-destroyed or lost GPU textures.
+        }
+      }
     }
 
     _ensureDepthTexture() {
@@ -1652,16 +1655,94 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._blitColorAttachment.view = null;
     }
 
-    _destroyIntermediateTexture() {
-      if (this._intermediateTexture) {
-        if (typeof this._intermediateTexture.destroy === 'function') {
-          this._intermediateTexture.destroy();
-        }
-        this._intermediateTexture = null;
+    /**
+     * Evict a specific destroyed or retired external source GPUTextureView from the bounded
+     * blit and tone-map bind-group caches in O(1) without flushing unrelated cached views.
+     *
+     * @param {GPUTextureView} sourceView
+     * @returns {boolean} True if any cached bind-group entry referencing `sourceView` was evicted.
+     */
+    invalidateBlitSourceView(sourceView) {
+      if (!sourceView) {
+        return false;
       }
+      let removed = false;
+      const blitBySampler = this._blitBindGroupCache.get(sourceView);
+      if (blitBySampler) {
+        const count = blitBySampler.size;
+        blitBySampler.clear();
+        this._blitBindGroupCache.delete(sourceView);
+        this._blitBindGroupCacheCount = Math.max(0, this._blitBindGroupCacheCount - count);
+        removed = true;
+      }
+      if (this._blitBindGroupMeta.view === sourceView) {
+        this._blitBindGroup = null;
+        this._blitBindGroupMeta.texture = null;
+        this._blitBindGroupMeta.view = null;
+        this._blitBindGroupMeta.sampler = null;
+        this._blitBindGroupMeta.pipeline = null;
+        this._blitBindGroupMeta.device = null;
+        removed = true;
+      }
+      if (this._blitBindGroupEntry0.resource === sourceView) {
+        this._blitBindGroupEntry0.resource = null;
+      }
+
+      const tmBySampler = this._toneMapBindGroupCache.get(sourceView);
+      if (tmBySampler) {
+        const count = tmBySampler.size;
+        tmBySampler.clear();
+        this._toneMapBindGroupCache.delete(sourceView);
+        this._toneMapBindGroupCacheCount = Math.max(0, this._toneMapBindGroupCacheCount - count);
+        removed = true;
+      }
+      if (this._toneMapBindGroupMeta.view === sourceView) {
+        this._toneMapBindGroup = null;
+        this._toneMapBindGroupMeta.texture = null;
+        this._toneMapBindGroupMeta.view = null;
+        this._toneMapBindGroupMeta.sampler = null;
+        this._toneMapBindGroupMeta.buffer = null;
+        this._toneMapBindGroupMeta.pipeline = null;
+        this._toneMapBindGroupMeta.device = null;
+        removed = true;
+      }
+      if (this._toneMapBindGroupEntry0.resource === sourceView) {
+        this._toneMapBindGroupEntry0.resource = null;
+      }
+      return removed;
+    }
+
+    _evictOldestNestedBindGroupEntry(cache) {
+      const oldestView = cache.keys().next().value;
+      if (oldestView === undefined) {
+        return false;
+      }
+      const oldestBySampler = cache.get(oldestView);
+      if (!oldestBySampler || oldestBySampler.size === 0) {
+        cache.delete(oldestView);
+        return false;
+      }
+      const oldestSampler = oldestBySampler.keys().next().value;
+      oldestBySampler.delete(oldestSampler);
+      if (oldestBySampler.size === 0) {
+        cache.delete(oldestView);
+      }
+      return true;
+    }
+
+    _destroyIntermediateTexture() {
+      const tex = this._intermediateTexture;
+      this._intermediateTexture = null;
       this._intermediateTextureView = null;
       this._intermediateTextureMeta = null;
       this._invalidateBlitBindGroup();
+      if (tex && typeof tex.destroy === 'function') {
+        try {
+          tex.destroy();
+        } catch (_) {
+          // Ignore teardown errors on already-destroyed or lost GPU textures.
+        }
+      }
     }
 
     _destroyBlitResources() {
@@ -1895,7 +1976,9 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         meta.buffer === uniformBuffer &&
         meta.pipeline === pipeline &&
         meta.device === device &&
-        meta.texture === texture
+        meta.texture === texture &&
+        (!sourceView || sourceView.destroyed !== true) &&
+        (!uniformBuffer || uniformBuffer.destroyed !== true)
       ) {
         return this._toneMapBindGroup;
       }
@@ -1907,8 +1990,19 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
           cached &&
           cached.pipeline === pipeline &&
           cached.device === device &&
-          cached.buffer === uniformBuffer
+          cached.buffer === uniformBuffer &&
+          (!sourceView || sourceView.destroyed !== true) &&
+          (!uniformBuffer || uniformBuffer.destroyed !== true)
         ) {
+          // Refresh O(1) LRU recency on hit.
+          if (bySampler.size > 1) {
+            bySampler.delete(sampler);
+            bySampler.set(sampler, cached);
+          }
+          if (this._toneMapBindGroupCache.size > 1) {
+            this._toneMapBindGroupCache.delete(sourceView);
+            this._toneMapBindGroupCache.set(sourceView, bySampler);
+          }
           this._toneMapBindGroup = cached.bindGroup;
           meta.texture = texture;
           meta.view = sourceView;
@@ -1930,25 +2024,41 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._toneMapBindGroupEntry1.resource = sampler;
       this._toneMapBindGroupBufferBinding.buffer = uniformBuffer;
 
-      const bindGroup = device.createBindGroup(this._toneMapBindGroupDescriptor);
+      let bindGroup;
+      try {
+        bindGroup = device.createBindGroup(this._toneMapBindGroupDescriptor);
+      } catch (err) {
+        this._toneMapBindGroupDescriptor.layout = undefined;
+        this._toneMapBindGroupEntry0.resource = null;
+        this._toneMapBindGroupEntry1.resource = null;
+        this._toneMapBindGroupBufferBinding.buffer = null;
+        throw err;
+      }
 
-      if (this._toneMapBindGroupCacheCount >= MAX_BLIT_BIND_GROUP_CACHE) {
-        for (const map of this._toneMapBindGroupCache.values()) {
-          map.clear();
+      const hadExisting = Boolean(bySampler && bySampler.has(sampler));
+      if (!hadExisting) {
+        while (this._toneMapBindGroupCacheCount >= MAX_BLIT_BIND_GROUP_CACHE) {
+          if (!this._evictOldestNestedBindGroupEntry(this._toneMapBindGroupCache)) {
+            this._toneMapBindGroupCacheCount = 0;
+            break;
+          }
+          this._toneMapBindGroupCacheCount = Math.max(0, this._toneMapBindGroupCacheCount - 1);
         }
-        this._toneMapBindGroupCache.clear();
-        this._toneMapBindGroupCacheCount = 0;
-        bySampler = undefined;
+        bySampler = this._toneMapBindGroupCache.get(sourceView);
       }
       if (!bySampler) {
         bySampler = new Map();
         this._toneMapBindGroupCache.set(sourceView, bySampler);
+      } else if (this._toneMapBindGroupCache.size > 1) {
+        this._toneMapBindGroupCache.delete(sourceView);
+        this._toneMapBindGroupCache.set(sourceView, bySampler);
       }
-      const hadExisting = bySampler.has(sampler);
-      bySampler.set(sampler, { pipeline, device, buffer: uniformBuffer, bindGroup });
-      if (!hadExisting) {
+      if (hadExisting) {
+        bySampler.delete(sampler);
+      } else {
         this._toneMapBindGroupCacheCount += 1;
       }
+      bySampler.set(sampler, { pipeline, device, buffer: uniformBuffer, bindGroup });
 
       this._toneMapBindGroup = bindGroup;
       meta.texture = texture;
@@ -2097,7 +2207,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         meta.sampler === sampler &&
         meta.pipeline === pipeline &&
         meta.device === device &&
-        meta.texture === texture
+        meta.texture === texture &&
+        (!sourceView || sourceView.destroyed !== true)
       ) {
         return this._blitBindGroup;
       }
@@ -2105,7 +2216,21 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       let bySampler = this._blitBindGroupCache.get(sourceView);
       if (bySampler) {
         const cached = bySampler.get(sampler);
-        if (cached && cached.pipeline === pipeline && cached.device === device) {
+        if (
+          cached &&
+          cached.pipeline === pipeline &&
+          cached.device === device &&
+          (!sourceView || sourceView.destroyed !== true)
+        ) {
+          // Refresh O(1) LRU recency on hit.
+          if (bySampler.size > 1) {
+            bySampler.delete(sampler);
+            bySampler.set(sampler, cached);
+          }
+          if (this._blitBindGroupCache.size > 1) {
+            this._blitBindGroupCache.delete(sourceView);
+            this._blitBindGroupCache.set(sourceView, bySampler);
+          }
           this._blitBindGroup = cached.bindGroup;
           meta.texture = texture;
           meta.view = sourceView;
@@ -2125,25 +2250,40 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._blitBindGroupEntry0.resource = sourceView;
       this._blitBindGroupEntry1.resource = sampler;
 
-      const bindGroup = device.createBindGroup(this._blitBindGroupDescriptor);
+      let bindGroup;
+      try {
+        bindGroup = device.createBindGroup(this._blitBindGroupDescriptor);
+      } catch (err) {
+        this._blitBindGroupDescriptor.layout = undefined;
+        this._blitBindGroupEntry0.resource = null;
+        this._blitBindGroupEntry1.resource = null;
+        throw err;
+      }
 
-      if (this._blitBindGroupCacheCount >= MAX_BLIT_BIND_GROUP_CACHE) {
-        for (const map of this._blitBindGroupCache.values()) {
-          map.clear();
+      const hadExisting = Boolean(bySampler && bySampler.has(sampler));
+      if (!hadExisting) {
+        while (this._blitBindGroupCacheCount >= MAX_BLIT_BIND_GROUP_CACHE) {
+          if (!this._evictOldestNestedBindGroupEntry(this._blitBindGroupCache)) {
+            this._blitBindGroupCacheCount = 0;
+            break;
+          }
+          this._blitBindGroupCacheCount = Math.max(0, this._blitBindGroupCacheCount - 1);
         }
-        this._blitBindGroupCache.clear();
-        this._blitBindGroupCacheCount = 0;
-        bySampler = undefined;
+        bySampler = this._blitBindGroupCache.get(sourceView);
       }
       if (!bySampler) {
         bySampler = new Map();
         this._blitBindGroupCache.set(sourceView, bySampler);
+      } else if (this._blitBindGroupCache.size > 1) {
+        this._blitBindGroupCache.delete(sourceView);
+        this._blitBindGroupCache.set(sourceView, bySampler);
       }
-      const hadExisting = bySampler.has(sampler);
-      bySampler.set(sampler, { pipeline, device, bindGroup });
-      if (!hadExisting) {
+      if (hadExisting) {
+        bySampler.delete(sampler);
+      } else {
         this._blitBindGroupCacheCount += 1;
       }
+      bySampler.set(sampler, { pipeline, device, bindGroup });
 
       this._blitBindGroup = bindGroup;
       meta.texture = texture;
@@ -2152,6 +2292,43 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       meta.pipeline = pipeline;
       meta.device = device;
       return bindGroup;
+    }
+
+    _handleDeviceLost(info) {
+      if (this._destroyed || this._isDeviceLost) {
+        return false;
+      }
+      this._isDeviceLost = true;
+      this._lastDeviceLostInfo = info || { reason: 'unknown', message: '' };
+      this._hasAppliedConfig = false;
+      this._appliedConfig.device = null;
+      this._clearCurrentTextureViewCache();
+      this._destroyDepthTexture();
+      this._destroyBlitResources();
+
+      if (this._deviceLostCallbacks.size > 0) {
+        for (const callback of Array.from(this._deviceLostCallbacks)) {
+          try {
+            callback(this._lastDeviceLostInfo, this);
+          } catch (_) {
+            // Isolate device-lost callback errors so remaining listeners still run.
+          }
+        }
+      }
+      return true;
+    }
+
+    /**
+     * Synchronously mark the active GPUDevice as lost and release all device-bound GPU texture,
+     * view, buffer, sampler, pipeline, and bind-group references immediately. Idempotent per
+     * device generation so a subsequent `device.lost` promise resolution will not double-fire
+     * registered device-lost callbacks.
+     *
+     * @param {{ reason?: string, message?: string } | null} [info]
+     * @returns {boolean} True if this call transitioned the swapchain into the lost state.
+     */
+    onDeviceLost(info = null) {
+      return this._handleDeviceLost(info);
     }
 
     _hookDeviceLost(device) {
@@ -2174,15 +2351,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         ) {
           return;
         }
-        this._isDeviceLost = true;
-        this._lastDeviceLostInfo = info || { reason: 'unknown', message: '' };
-        this._clearCurrentTextureViewCache();
-        this._destroyDepthTexture();
-        this._destroyBlitResources();
-
-        for (const callback of Array.from(this._deviceLostCallbacks)) {
-          callback(this._lastDeviceLostInfo, this);
-        }
+        this._handleDeviceLost(info);
       });
     }
 
@@ -2311,7 +2480,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         prev.alphaMode === alphaMode &&
         prev.width === width &&
         prev.height === height &&
-        prev.viewFormatsKey === viewFormatsKey
+        prev.viewFormatsKey === viewFormatsKey &&
+        (!this._canvas || (this._canvas.width === width && this._canvas.height === height))
       );
     }
 
@@ -2366,7 +2536,13 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         const maxDim = this._effectiveMaxDimension();
         const reqW = Math.min(this._requestedWidth > 0 ? this._requestedWidth : this._width, maxDim);
         const reqH = Math.min(this._requestedHeight > 0 ? this._requestedHeight : this._height, maxDim);
-        const clamped = clampToDisplayBounds(reqW, reqH, this._displayBounds, maxDim);
+        const clamped = clampToDisplayBoundsInto(
+          reqW,
+          reqH,
+          this._displayBounds,
+          maxDim,
+          this._clampScratch
+        );
         this._requestedWidth = reqW;
         this._requestedHeight = reqH;
         this._width = clamped.width;
@@ -2832,9 +3008,15 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const prevUsesBlit = this._usesBlitFallback;
       const prevDepthFormat = this._depthFormat;
       const prevEnableDepth = this._enableDepth;
+      const prevAlphaMode = this._alphaMode;
+      const prevExplicitViewFormats = this._explicitViewFormats;
+      const prevViewFormats = this._viewFormats;
+      const prevExplicitViewFormatsKey = this._explicitViewFormatsKey;
       const prevExplicitUsage = this._explicitUsage;
       const prevUsage = this._usage;
       const prevCopySrcSupported = this._copySrcSupported;
+      const prevCanvasWidth = this._canvas ? this._canvas.width : 0;
+      const prevCanvasHeight = this._canvas ? this._canvas.height : 0;
 
       if (isReplacingDevice) {
         this._replaceDevice(config.device);
@@ -2949,14 +3131,16 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
           : config.height === undefined && wasConfigured && prevHeight > 0
             ? Math.min(prevHeight, maxDim)
             : clampDimension(config.height, dpr, maxDim);
-      const clampedDims = clampToDisplayBounds(
+      const clampedDims = clampToDisplayBoundsInto(
         nextRequestedWidth,
         nextRequestedHeight,
         this._displayBounds,
-        maxDim
+        maxDim,
+        this._clampScratch
       );
       const nextWidth = clampedDims.width;
       const nextHeight = clampedDims.height;
+      const wasClamped = clampedDims.clamped;
 
       const dimensionsChanged =
         wasConfigured && (nextWidth !== prevWidth || nextHeight !== prevHeight);
@@ -3005,6 +3189,15 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         try {
           this._applyContextConfiguration();
         } catch (err) {
+          this._format = prevFormat;
+          this._streamFormat = prevStreamFormat;
+          this._usesBlitFallback = prevUsesBlit;
+          this._depthFormat = prevDepthFormat;
+          this._enableDepth = prevEnableDepth;
+          this._alphaMode = prevAlphaMode;
+          this._explicitViewFormats = prevExplicitViewFormats;
+          this._viewFormats = prevViewFormats;
+          this._explicitViewFormatsKey = prevExplicitViewFormatsKey;
           this._explicitUsage = prevExplicitUsage;
           this._usage = prevUsage;
           this._copySrcSupported = prevCopySrcSupported;
@@ -3013,9 +3206,17 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
           this._requestedHeight = prevRequestedHeight;
           this._width = prevWidth;
           this._height = prevHeight;
+          if (this._canvas) {
+            if (prevCanvasWidth > 0 && this._canvas.width !== prevCanvasWidth) {
+              this._canvas.width = prevCanvasWidth;
+            }
+            if (prevCanvasHeight > 0 && this._canvas.height !== prevCanvasHeight) {
+              this._canvas.height = prevCanvasHeight;
+            }
+          }
           throw err;
         }
-        if (clampedDims.clamped) {
+        if (wasClamped) {
           this._clampedToDisplayCount += 1;
         }
         if (dimensionsChanged) {
@@ -3095,7 +3296,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         this._appliedConfig.device === this._device &&
         this._usage === this._resolveEffectiveUsage() &&
         nextWidth === this._width &&
-        nextHeight === this._height
+        nextHeight === this._height &&
+        (!this._canvas || (this._canvas.width === nextWidth && this._canvas.height === nextHeight))
       ) {
         if (displayBoundsUpdate.provided) {
           this._displayBounds = effectiveDisplayBounds;
@@ -3168,7 +3370,14 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const maxDim = this._effectiveMaxDimension();
       const reqW = Math.min(this._requestedWidth, maxDim);
       const reqH = Math.min(this._requestedHeight, maxDim);
-      const clamped = clampToDisplayBounds(reqW, reqH, this._displayBounds, maxDim);
+      const clamped = clampToDisplayBoundsInto(
+        reqW,
+        reqH,
+        this._displayBounds,
+        maxDim,
+        this._clampScratch
+      );
+      const wasClamped = clamped.clamped;
 
       if (clamped.width === this._width && clamped.height === this._height) {
         this._skippedRedundantReconfigures += 1;
@@ -3179,7 +3388,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._height = clamped.height;
       this._applyContextConfiguration();
       this._resizeCount += 1;
-      if (clamped.clamped) {
+      if (wasClamped) {
         this._clampedToDisplayCount += 1;
       }
       return true;
@@ -3307,11 +3516,16 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       }
 
       this._blitColorAttachment.view = targetView;
-      const pass = commandEncoder.beginRenderPass(this._blitPassDescriptor);
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.draw(3);
-      pass.end();
+      try {
+        const pass = commandEncoder.beginRenderPass(this._blitPassDescriptor);
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.draw(3);
+        pass.end();
+      } catch (err) {
+        this._blitColorAttachment.view = null;
+        throw err;
+      }
 
       this._blitCount += 1;
       if (useToneMap) {
@@ -4203,9 +4417,14 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     }
 
     /**
-     * Alias for `resetStats()`. Resets session telemetry and re-arms `onFirstVisibleFrame`.
+     * Reset session telemetry, re-arm `onFirstVisibleFrame`, and release transient per-frame
+     * cached texture views and blit bind-group references while preserving configured GPU
+     * resources (context, depth texture, intermediate texture, and pipelines).
      */
     reset() {
+      this._clearCurrentTextureViewCache();
+      this._clearRenderPassDepthViews();
+      this._invalidateBlitBindGroup();
       this.resetStats();
     }
 
@@ -4279,7 +4498,13 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         const maxDim = this._effectiveMaxDimension();
         const reqW = Math.min(this._requestedWidth > 0 ? this._requestedWidth : this._width, maxDim);
         const reqH = Math.min(this._requestedHeight > 0 ? this._requestedHeight : this._height, maxDim);
-        const clamped = clampToDisplayBounds(reqW, reqH, this._displayBounds, maxDim);
+        const clamped = clampToDisplayBoundsInto(
+          reqW,
+          reqH,
+          this._displayBounds,
+          maxDim,
+          this._clampScratch
+        );
         this._requestedWidth = reqW;
         this._requestedHeight = reqH;
         this._width = clamped.width;
@@ -4313,10 +4538,15 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._destroyBlitResources();
 
       if (this._context && typeof this._context.unconfigure === 'function') {
-        this._context.unconfigure();
+        try {
+          this._context.unconfigure();
+        } catch (_) {
+          // Ignore unconfigure failures on lost or detached canvas contexts.
+        }
       }
 
       this._deviceLostCallbacks.clear();
+      this._lastDeviceLostInfo = null;
       this._onValidationError = null;
       this._onFirstVisibleFrame = null;
       this._pendingFrameVisible = false;
@@ -4351,6 +4581,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     TARGET_30FPS_BUDGET_MS,
     DROPPED_FRAME_CADENCE_MULTIPLIER,
     MAX_VALIDATION_ERROR_MESSAGE_LENGTH,
+    MAX_BLIT_BIND_GROUP_CACHE,
     TEXTURE_USAGE_COPY_SRC,
     TEXTURE_USAGE_TEXTURE_BINDING,
     TEXTURE_USAGE_RENDER_ATTACHMENT,
