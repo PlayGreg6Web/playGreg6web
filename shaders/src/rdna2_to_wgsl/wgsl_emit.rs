@@ -857,11 +857,14 @@ pub fn translate_rdna2_to_wgsl(
 ) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
-    let plan = plan_program(bytes, &summary, &instructions, options);
-
-    let mut emitter = IrEmitter::new(&plan);
+    let mut plan = plan_program(bytes, &summary, &instructions, options);
     let active = &instructions[..plan.active_inst_count];
     let cfg = ControlFlowGraph::from_instructions(active);
+    let dynamic_rodata_plan =
+        super::rodata_pool::prepare_dynamic_rodata_const_luts(bytes, active, &cfg, &mut plan);
+
+    let mut emitter = IrEmitter::new(&plan);
+    let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
     let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
     let has_branch = active.iter().any(|inst| {
         matches!(inst.detail, Rdna2Detail::Sopp { op, .. } if BranchKind::from_sopp_op(op).is_some())
@@ -892,6 +895,10 @@ pub fn translate_rdna2_to_wgsl(
         cbv_merged_into_storage,
         uniform_promoted_to_storage,
     ) = emitter.finish(entry_point.clone());
+
+    if let Some(ctx) = dynamic_rodata_ctx {
+        ctx.rewrite_module(bytes, &mut module);
+    }
 
     // Pre-ir_opt duplicate-binding folding (#2382): collapse identical canonical globals before
     // `optimize_module` so read-only global load CSE sees identical `GlobalVariable` handles
