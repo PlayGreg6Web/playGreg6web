@@ -3044,10 +3044,16 @@ void test_xmem_retired_store_reclamation_bounded_and_safe() {
                 if (buf[0] != 0x5Cu || buf[k64K - 1] != 0x5Cu) {
                     reader_errors.fetch_add(1, std::memory_order_relaxed);
                 }
-                reader_scans.fetch_add(1, std::memory_order_relaxed);
+                reader_scans.fetch_add(1, std::memory_order_release);
             }
         }
     });
+
+    // Wait for the reader thread to be scheduled and complete at least one scan before starting
+    // the writer churn so concurrent scanning is guaranteed even on busy 2-vCPU CI runners.
+    while (reader_scans.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
 
     const uint64_t unmap_two[2] = {0, 0};
     for (int iter = 0; iter < 180; ++iter) {
