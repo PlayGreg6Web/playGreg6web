@@ -2008,3 +2008,57 @@ test('#2419/#663: DEMAND/HIGH compute pipelines interleave every 4 DEMAND render
   );
   assert.equal(cache.getTelemetry().computeStarvationBoosts, 2);
 });
+
+test('#2419/#663: symmetric 2-way fairness interleaves DEMAND renders after 2 DEMAND computes and prioritizes non-mega DEMAND ahead of mega DEMAND', async () => {
+  const dev = createManualDevice('sym-fairness-and-mega');
+  let now = 2000;
+  const cache = new AsyncPipelineCache({
+    device: dev,
+    maxConcurrentCompiles: 1,
+    prioritizeGraphics: true,
+    maxConsecutiveRendersBeforeCompute: 4,
+    maxConsecutiveComputesBeforeRender: 2,
+    computeStarvationMs: 10000,
+    megaShaderWgslBytes: 192 * 1024,
+    nowFn: () => now,
+  });
+
+  const makeDesc = (label, bytes) => ({
+    label,
+    compute: { module: { code: 'x'.repeat(bytes) }, entryPoint: 'cs_main' },
+  });
+  const makeRenderDesc = (label, bytes) => ({
+    label,
+    vertex: { module: { code: 'x'.repeat(bytes) }, entryPoint: 'vs_main' },
+  });
+
+  const pActive = cache.compileRenderPipeline('active', makeRenderDesc('active', 1024));
+  // Enqueue a 234 KiB mega compute FIRST and promote it to DEMAND, then 6 normal DEMAND computes, then 4 normal DEMAND renders.
+  const pMega = cache.compileComputePipeline('c_mega', makeDesc('c_mega', 234 * 1024));
+  cache.promoteOnDraw('c_mega', 'compute');
+  const cPromises = [];
+  for (let i = 0; i < 6; i += 1) {
+    cPromises.push(cache.compileComputePipeline(`c${i}`, makeDesc(`c${i}`, 16 * 1024)));
+    cache.promoteOnDraw(`c${i}`, 'compute');
+  }
+  const rPromises = [];
+  for (let i = 0; i < 4; i += 1) {
+    rPromises.push(cache.compileRenderPipeline(`r${i}`, makeRenderDesc(`r${i}`, 16 * 1024)));
+    cache.promoteOnDraw(`r${i}`, 'render');
+  }
+  const pNorm = cache.compileRenderPipeline('r_normal', makeRenderDesc('r_normal', 4096));
+
+  for (let i = 0; i < 13; i += 1) {
+    dev.calls[i].resolve();
+    await tick();
+  }
+  await Promise.all([pActive, pMega, ...cPromises, ...rPromises, pNorm]);
+  await cache.whenIdle();
+
+  const labels = dev.calls.map((c) => c.descriptor.label);
+  assert.deepEqual(
+    labels,
+    ['active', 'c0', 'c1', 'r0', 'c2', 'c3', 'r1', 'c4', 'c5', 'r2', 'r3', 'c_mega', 'r_normal'],
+    'non-mega DEMAND jobs must run ahead of DEMAND mega-shaders, computes must yield to renders every 2 dispatches, and DEMAND mega still preempts NORMAL render',
+  );
+});
