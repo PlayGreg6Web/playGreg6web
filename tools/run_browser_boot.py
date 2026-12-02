@@ -11,6 +11,7 @@
         [--input-script PRESET] [--shader-stage-dir DIR]
         [--stream-threshold-mb MB] [--low-ram | --no-low-ram]
         [--wasm-memory-saver | --no-wasm-memory-saver | --eager-wasm-tier-up]
+        [--wasm-no-tier-up]
         [--pthread-pool-size N]
         [--safe-skips] [--skip-shader HASH]
         [--console-wasm-log | --no-console-wasm-log] [--screenshot-at SPEC]
@@ -156,12 +157,14 @@ TARGET_FPS_THRESHOLD = 30.0
 DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS: tuple[str, ...] = (
     "--wasm-lazy-compilation",
     "--wasm-lazy-validation",
-    "--no-wasm-tier-up",
 )
+V8_WASM_NO_TIER_UP_JS_FLAG: str = "--no-wasm-tier-up"
 LOW_RAM_THRESHOLD_GB = 20.0
 # Backwards-compatible alias for callers/tests; these V8 Wasm memory-saver flags are now
 # enabled by default for all Chrome runs regardless of host RAM / --no-low-ram unless
-# explicitly disabled via --no-wasm-memory-saver / --eager-wasm-tier-up.
+# explicitly disabled via --no-wasm-memory-saver / --eager-wasm-tier-up. Hot functions
+# still dynamically tier up to TurboFan (V8's default --wasm-dynamic-tiering) unless
+# Liftoff-only execution is explicitly requested via --wasm-no-tier-up.
 LOW_RAM_V8_JS_FLAGS: tuple[str, ...] = DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS
 LOW_RAM_PTHREAD_POOL_SIZE = 4
 LOW_RAM_MAX_BUILD_JOBS = 2
@@ -1255,12 +1258,15 @@ def merge_chrome_js_flags(chrome_args: Sequence[str], extra_js_flags: Sequence[s
 def resolve_chrome_js_flags(
     *,
     wasm_memory_saver: bool = True,
+    wasm_no_tier_up: bool = False,
     extra_js_flags: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """Return the deduplicated V8 `--js-flags` tokens active for Chrome launch."""
     tokens: list[str] = []
     if wasm_memory_saver:
         tokens.extend(DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
+    if wasm_no_tier_up and V8_WASM_NO_TIER_UP_JS_FLAG not in tokens:
+        tokens.append(V8_WASM_NO_TIER_UP_JS_FLAG)
     for raw in extra_js_flags:
         for tok in str(raw).split():
             if tok and tok not in tokens:
@@ -2626,6 +2632,7 @@ def build_chrome_args(
     initial_url: str = "about:blank",
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
+    wasm_no_tier_up: bool = False,
     extra_js_flags: Sequence[str] = (),
 ) -> list[str]:
     """Construct deterministic Chrome launch flags for WebGPU + CDP testing."""
@@ -2649,6 +2656,7 @@ def build_chrome_args(
     js_flags = list(
         resolve_chrome_js_flags(
             wasm_memory_saver=bool(wasm_memory_saver),
+            wasm_no_tier_up=bool(wasm_no_tier_up),
             extra_js_flags=extra_js_flags,
         )
     )
@@ -3403,6 +3411,7 @@ class BrowserSessionResult:
     stream_threshold_mb: float | None = None
     low_ram: bool = False
     wasm_memory_saver: bool = True
+    wasm_no_tier_up: bool = False
     chrome_js_flags: list[str] = field(default_factory=list)
     safe_skips: bool = False
     skip_shaders: list[str] = field(default_factory=list)
@@ -6207,6 +6216,7 @@ def run_browser_session(
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
+    wasm_no_tier_up: bool = False,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool | None = None,
@@ -6331,7 +6341,13 @@ def run_browser_session(
         stream_threshold_mb=clean_threshold_mb,
         low_ram=bool(low_ram),
         wasm_memory_saver=bool(wasm_memory_saver),
-        chrome_js_flags=list(resolve_chrome_js_flags(wasm_memory_saver=bool(wasm_memory_saver))),
+        wasm_no_tier_up=bool(wasm_no_tier_up),
+        chrome_js_flags=list(
+            resolve_chrome_js_flags(
+                wasm_memory_saver=bool(wasm_memory_saver),
+                wasm_no_tier_up=bool(wasm_no_tier_up),
+            )
+        ),
         safe_skips=effective_safe_skips,
         skip_shaders=list(clean_skip_shaders),
         boot_options=dict(boot_options) if boot_options is not None else None,
@@ -6408,6 +6424,7 @@ def run_browser_session(
             initial_url="about:blank",
             low_ram=bool(low_ram),
             wasm_memory_saver=bool(wasm_memory_saver),
+            wasm_no_tier_up=bool(wasm_no_tier_up),
         )
         result.chrome_js_flags = extract_chrome_js_flags(chrome_cmd)
 
@@ -7167,6 +7184,7 @@ def build_boot_report(
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
+    wasm_no_tier_up: bool = False,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
@@ -7534,8 +7552,16 @@ def build_boot_report(
         report["shader_quarantine"] = shader_quarantine
         summary["shader_quarantine"] = shader_quarantine
     effective_chrome_js_flags = list(session.chrome_js_flags)
-    if not effective_chrome_js_flags and wasm_memory_saver and session.wasm_memory_saver:
-        effective_chrome_js_flags = list(DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
+    if not effective_chrome_js_flags:
+        effective_wms = bool(wasm_memory_saver and session.wasm_memory_saver)
+        effective_no_tier_up = bool(wasm_no_tier_up or session.wasm_no_tier_up)
+        if effective_wms or effective_no_tier_up:
+            effective_chrome_js_flags = list(
+                resolve_chrome_js_flags(
+                    wasm_memory_saver=effective_wms,
+                    wasm_no_tier_up=effective_no_tier_up,
+                )
+            )
     if effective_chrome_js_flags:
         report["chrome_js_flags"] = effective_chrome_js_flags
     return sanitize_value(report)
@@ -7551,6 +7577,7 @@ def build_telemetry_payload(
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
+    wasm_no_tier_up: bool = False,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
@@ -8458,9 +8485,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=True,
         help=(
-            "pass V8 Wasm memory-saver flags ("
+            "pass V8 Wasm lazy memory-saver flags ("
             + " ".join(DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
-            + ") to Chrome to prevent eager Liftoff + background TurboFan tier-up bloat on large guest modules "
+            + ") to Chrome to avoid eager Liftoff compilation of uncalled functions while keeping "
+            "dynamic TurboFan tier-up enabled for hot functions "
             "(default: ON regardless of host RAM or --no-low-ram; 100%% lossless)"
         ),
     )
@@ -8470,8 +8498,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="wasm_memory_saver",
         action="store_false",
         help=(
-            "disable default V8 Wasm memory-saver flags and allow eager Liftoff + TurboFan tier-up "
-            "(benchmarking only; adds ~5-7 GiB Chrome private commit on large split guest modules)"
+            "disable default V8 Wasm memory-saver flags and allow eager Liftoff + TurboFan compilation "
+            "(benchmarking only; adds ~2-3+ GiB Chrome private commit on large split guest modules)"
+        ),
+    )
+    p.add_argument(
+        "--wasm-no-tier-up",
+        dest="wasm_no_tier_up",
+        action="store_true",
+        default=False,
+        help=(
+            f"opt in to Liftoff-only Wasm execution by appending {V8_WASM_NO_TIER_UP_JS_FLAG} to Chrome "
+            "--js-flags (useful on <= 20 GB RAM hosts to avoid TurboFan JIT memory overhead at the cost "
+            "of ~1.7-2x slower hot guest CPU loops; cannot be combined with --no-wasm-memory-saver / --eager-wasm-tier-up)"
         ),
     )
     p.add_argument("--trust-build", action="store_true", help="skip build staleness checks and use existing artifacts")
@@ -8766,8 +8805,16 @@ def _run(
         ram_detector=ram_detector,
     )
     wasm_memory_saver_enabled = bool(args.wasm_memory_saver)
+    wasm_no_tier_up_enabled = bool(args.wasm_no_tier_up)
+    if not wasm_memory_saver_enabled and wasm_no_tier_up_enabled:
+        raise RunnerError(
+            "cannot combine --wasm-no-tier-up with --no-wasm-memory-saver / --eager-wasm-tier-up"
+        )
     effective_chrome_js_flags = list(
-        resolve_chrome_js_flags(wasm_memory_saver=wasm_memory_saver_enabled)
+        resolve_chrome_js_flags(
+            wasm_memory_saver=wasm_memory_saver_enabled,
+            wasm_no_tier_up=wasm_no_tier_up_enabled,
+        )
     )
     default_jobs = os.cpu_count() or 1
     if args.jobs is not None:
@@ -9027,6 +9074,7 @@ def _run(
                 "link_jobs": effective_link_jobs,
                 "pthread_pool_size": effective_pthread_pool_size,
                 "wasm_memory_saver": wasm_memory_saver_enabled,
+                "wasm_no_tier_up": wasm_no_tier_up_enabled,
                 "chrome_js_flags": list(effective_chrome_js_flags),
                 "boot_options": resolved_boot_options,
                 "boot_options_staging": boot_options_staging_preview,
@@ -9178,6 +9226,7 @@ def _run(
             "stream_threshold_mb": stream_threshold_mb,
             "low_ram": low_ram_enabled,
             "wasm_memory_saver": wasm_memory_saver_enabled,
+            "wasm_no_tier_up": wasm_no_tier_up_enabled,
             "safe_skips": safe_skips,
             "skip_shaders": list(skip_shaders),
             "console_wasm_log": console_wasm_log,
@@ -9216,6 +9265,7 @@ def _run(
                 input_script=input_script,
                 stream_threshold_mb=stream_threshold_mb,
                 wasm_memory_saver=wasm_memory_saver_enabled,
+                wasm_no_tier_up=wasm_no_tier_up_enabled,
                 safe_skips=safe_skips,
                 skip_shaders=skip_shaders,
                 boot_options=resolved_boot_options,
@@ -9282,6 +9332,7 @@ def _run(
                 "stream_threshold_mb": stream_threshold_mb,
                 "low_ram": low_ram_enabled,
                 "wasm_memory_saver": wasm_memory_saver_enabled,
+                "wasm_no_tier_up": wasm_no_tier_up_enabled,
                 "safe_skips": safe_skips,
                 "skip_shaders": list(skip_shaders),
                 "console_wasm_log": console_wasm_log,
@@ -9331,6 +9382,7 @@ def _run(
                 input_script=input_script,
                 stream_threshold_mb=stream_threshold_mb,
                 wasm_memory_saver=wasm_memory_saver_enabled,
+                wasm_no_tier_up=wasm_no_tier_up_enabled,
                 safe_skips=safe_skips,
                 skip_shaders=skip_shaders,
                 boot_options=resolved_boot_options,
@@ -9416,9 +9468,10 @@ def _run(
             "link_jobs": effective_link_jobs,
             "pthread_pool_size": effective_pthread_pool_size,
             "wasm_memory_saver": wasm_memory_saver_enabled,
+            "wasm_no_tier_up": wasm_no_tier_up_enabled,
             "chrome_js_flags": (
                 list(session.chrome_js_flags)
-                if session.chrome_js_flags or not wasm_memory_saver_enabled
+                if session.chrome_js_flags or (not wasm_memory_saver_enabled and not wasm_no_tier_up_enabled)
                 else list(effective_chrome_js_flags)
             ),
             "boot_options": resolved_boot_options,

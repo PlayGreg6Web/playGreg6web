@@ -6085,20 +6085,53 @@ class ProcessTreeGuardTests(unittest.TestCase):
 
     def test_v8_wasm_memory_saver_default_on_and_opt_out_in_build_chrome_args(self):
         profile = Path("prof")
-        expected_flag = (
+        self.assertEqual(
+            rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS,
+            ("--wasm-lazy-compilation", "--wasm-lazy-validation"),
+        )
+        self.assertNotIn("--no-wasm-tier-up", rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
+        expected_default_flag = (
+            "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation"
+        )
+        expected_no_tier_up_flag = (
             "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"
         )
-        # Default (low_ram=False) enables V8 Wasm memory-saver flags unconditionally.
+        # Default (low_ram=False) enables lazy V8 Wasm memory-saver flags WITHOUT --no-wasm-tier-up
+        # so hot functions still dynamically tier up to TurboFan.
         with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
             cmd_default = rbb.build_chrome_args(
                 Path("chrome"), user_data_dir=profile, cdp_port=9222, headless=True, low_ram=False
             )
-        self.assertIn(expected_flag, cmd_default)
+        self.assertIn(expected_default_flag, cmd_default)
         self.assertEqual(
             rbb.extract_chrome_js_flags(cmd_default),
             list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
         )
+        self.assertNotIn("--no-wasm-tier-up", rbb.extract_chrome_js_flags(cmd_default))
         self.assertEqual(cmd_default[-1], "about:blank")
+
+        # low_ram=True alone also keeps TurboFan dynamic tiering active unless wasm_no_tier_up=True.
+        with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+            cmd_low_ram = rbb.build_chrome_args(
+                Path("chrome"), user_data_dir=profile, cdp_port=9222, headless=True, low_ram=True
+            )
+        self.assertIn(expected_default_flag, cmd_low_ram)
+        self.assertNotIn("--no-wasm-tier-up", rbb.extract_chrome_js_flags(cmd_low_ram))
+
+        # Explicit wasm_no_tier_up=True appends --no-wasm-tier-up for Liftoff-only low-RAM hosts.
+        with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+            cmd_no_tier_up = rbb.build_chrome_args(
+                Path("chrome"),
+                user_data_dir=profile,
+                cdp_port=9222,
+                headless=True,
+                wasm_no_tier_up=True,
+            )
+        self.assertIn(expected_no_tier_up_flag, cmd_no_tier_up)
+        self.assertEqual(
+            rbb.extract_chrome_js_flags(cmd_no_tier_up),
+            ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+        )
 
         # Explicit wasm_memory_saver=False opts out cleanly (even if low_ram=True).
         with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
@@ -6124,7 +6157,7 @@ class ProcessTreeGuardTests(unittest.TestCase):
         js_args = [a for a in cmd_env if a.startswith("--js-flags")]
         self.assertEqual(
             js_args,
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up --expose-gc"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --expose-gc"],
         )
         self.assertEqual(cmd_env[-2:], ["--foo=1", "about:blank"])
 
@@ -6132,17 +6165,18 @@ class ProcessTreeGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))
 
-            # 1) Default high-RAM run keeps V8 Wasm memory-saver ON.
+            # 1) Default high-RAM run keeps lazy V8 Wasm memory-saver ON without --no-wasm-tier-up.
             code, out, err, _, _ = fx.run_cli("--dry-run", "--trust-build", "--name", "wms-default")
             self.assertEqual(code, 0, err)
             payload_default = json.loads(out)
             self.assertTrue(payload_default["wasm_memory_saver"])
+            self.assertFalse(payload_default["wasm_no_tier_up"])
             self.assertEqual(
                 payload_default["chrome_js_flags"],
-                list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation"],
             )
 
-            # 2) Explicit --no-low-ram still keeps V8 Wasm memory-saver ON.
+            # 2) Explicit --no-low-ram and --low-ram both keep lazy flags ON without --no-wasm-tier-up.
             code_nlr, out_nlr, err_nlr, _, _ = fx.run_cli(
                 "--dry-run", "--trust-build", "--no-low-ram", "--name", "wms-nolowram"
             )
@@ -6150,9 +6184,36 @@ class ProcessTreeGuardTests(unittest.TestCase):
             payload_nlr = json.loads(out_nlr)
             self.assertFalse(payload_nlr["low_ram"])
             self.assertTrue(payload_nlr["wasm_memory_saver"])
+            self.assertFalse(payload_nlr["wasm_no_tier_up"])
             self.assertEqual(
                 payload_nlr["chrome_js_flags"],
                 list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+            )
+
+            code_lr, out_lr, err_lr, _, _ = fx.run_cli(
+                "--dry-run", "--trust-build", "--low-ram", "--name", "wms-lowram"
+            )
+            self.assertEqual(code_lr, 0, err_lr)
+            payload_lr = json.loads(out_lr)
+            self.assertTrue(payload_lr["low_ram"])
+            self.assertTrue(payload_lr["wasm_memory_saver"])
+            self.assertFalse(payload_lr["wasm_no_tier_up"])
+            self.assertEqual(
+                payload_lr["chrome_js_flags"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation"],
+            )
+
+            # 2b) Explicit --wasm-no-tier-up opts in to Liftoff-only --no-wasm-tier-up.
+            code_ntu, out_ntu, err_ntu, _, _ = fx.run_cli(
+                "--dry-run", "--trust-build", "--wasm-no-tier-up", "--name", "wms-notierup"
+            )
+            self.assertEqual(code_ntu, 0, err_ntu)
+            payload_ntu = json.loads(out_ntu)
+            self.assertTrue(payload_ntu["wasm_memory_saver"])
+            self.assertTrue(payload_ntu["wasm_no_tier_up"])
+            self.assertEqual(
+                payload_ntu["chrome_js_flags"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
             )
 
             # 3) Explicit --no-wasm-memory-saver and --eager-wasm-tier-up opt out.
@@ -6163,12 +6224,15 @@ class ProcessTreeGuardTests(unittest.TestCase):
                 self.assertEqual(code_off, 0, err_off)
                 payload_off = json.loads(out_off)
                 self.assertFalse(payload_off["wasm_memory_saver"])
+                self.assertFalse(payload_off["wasm_no_tier_up"])
                 self.assertEqual(payload_off["chrome_js_flags"], [])
 
-            # 4) Mutually exclusive flags fail with exit code 2.
+            # 4) Mutually exclusive / conflicting flags fail with exit code 2.
             for bad_pair in (
                 ("--wasm-memory-saver", "--no-wasm-memory-saver"),
                 ("--wasm-memory-saver", "--eager-wasm-tier-up"),
+                ("--no-wasm-memory-saver", "--wasm-no-tier-up"),
+                ("--eager-wasm-tier-up", "--wasm-no-tier-up"),
             ):
                 code_bad, _, err_bad, _, _ = fx.run_cli(
                     "--smoke", "--dry-run", *bad_pair
@@ -6182,8 +6246,12 @@ class ProcessTreeGuardTests(unittest.TestCase):
                 captured_kwargs.append(dict(kw))
                 res = make_fake_session_result()
                 res.wasm_memory_saver = bool(kw.get("wasm_memory_saver", True))
+                res.wasm_no_tier_up = bool(kw.get("wasm_no_tier_up", False))
                 res.chrome_js_flags = list(
-                    rbb.resolve_chrome_js_flags(wasm_memory_saver=res.wasm_memory_saver)
+                    rbb.resolve_chrome_js_flags(
+                        wasm_memory_saver=res.wasm_memory_saver,
+                        wasm_no_tier_up=res.wasm_no_tier_up,
+                    )
                 )
                 return res
 
@@ -6193,10 +6261,12 @@ class ProcessTreeGuardTests(unittest.TestCase):
             )
             self.assertEqual(code_live, 0, err_live)
             self.assertTrue(captured_kwargs[-1]["wasm_memory_saver"])
+            self.assertFalse(captured_kwargs[-1]["wasm_no_tier_up"])
             run_dir = fx.build / "runs" / "wms-live-default"
             cmd_meta = json.loads((run_dir / "command.json").read_text(encoding="utf-8"))
             report_meta = json.loads((run_dir / "boot-report.json").read_text(encoding="utf-8"))
             self.assertTrue(cmd_meta["wasm_memory_saver"])
+            self.assertFalse(cmd_meta["wasm_no_tier_up"])
             self.assertEqual(
                 cmd_meta["chrome_js_flags"],
                 list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
@@ -6206,6 +6276,28 @@ class ProcessTreeGuardTests(unittest.TestCase):
                 list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
             )
 
+            # 5b) Live CLI session with --wasm-no-tier-up records --no-wasm-tier-up.
+            code_ntu_live, _, err_ntu_live, _, _ = fx.run_cli(
+                "--trust-build", "--wasm-no-tier-up", "--name", "wms-live-notierup",
+                session_runner=fake_session,
+            )
+            self.assertEqual(code_ntu_live, 0, err_ntu_live)
+            self.assertTrue(captured_kwargs[-1]["wasm_memory_saver"])
+            self.assertTrue(captured_kwargs[-1]["wasm_no_tier_up"])
+            ntu_dir = fx.build / "runs" / "wms-live-notierup"
+            ntu_cmd = json.loads((ntu_dir / "command.json").read_text(encoding="utf-8"))
+            ntu_rep = json.loads((ntu_dir / "boot-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(ntu_cmd["wasm_memory_saver"])
+            self.assertTrue(ntu_cmd["wasm_no_tier_up"])
+            self.assertEqual(
+                ntu_cmd["chrome_js_flags"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+            )
+            self.assertEqual(
+                ntu_rep["chrome_js_flags"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+            )
+
             # 6) Live CLI session with --eager-wasm-tier-up records empty chrome_js_flags.
             code_eager, _, err_eager, _, _ = fx.run_cli(
                 "--trust-build", "--eager-wasm-tier-up", "--name", "wms-live-eager",
@@ -6213,10 +6305,12 @@ class ProcessTreeGuardTests(unittest.TestCase):
             )
             self.assertEqual(code_eager, 0, err_eager)
             self.assertFalse(captured_kwargs[-1]["wasm_memory_saver"])
+            self.assertFalse(captured_kwargs[-1]["wasm_no_tier_up"])
             eager_dir = fx.build / "runs" / "wms-live-eager"
             eager_cmd = json.loads((eager_dir / "command.json").read_text(encoding="utf-8"))
             eager_rep = json.loads((eager_dir / "boot-report.json").read_text(encoding="utf-8"))
             self.assertFalse(eager_cmd["wasm_memory_saver"])
+            self.assertFalse(eager_cmd["wasm_no_tier_up"])
             self.assertEqual(eager_cmd["chrome_js_flags"], [])
             self.assertNotIn("chrome_js_flags", eager_rep)
 
@@ -6267,7 +6361,11 @@ class ProcessTreeGuardTests(unittest.TestCase):
                         }
                     return {}
 
-            for tag, wms_flag in (("default-on", True), ("opt-out", False)):
+            for tag, wms_flag, no_tier_up_flag in (
+                ("default-on", True, False),
+                ("no-tier-up", True, True),
+                ("opt-out", False, False),
+            ):
                 run_dir = fx.build / "runs" / f"sess-wms-{tag}"
                 run_dir.mkdir(parents=True)
                 spawned_cmds: list[list[str]] = []
@@ -6294,17 +6392,27 @@ class ProcessTreeGuardTests(unittest.TestCase):
                         encode_mp4=False,
                         low_ram=False,
                         wasm_memory_saver=wms_flag,
+                        wasm_no_tier_up=no_tier_up_flag,
                         popen_fn=fake_popen,
                         cdp_factory=FakeCdp,
                         wait_server_fn=lambda *a, **k: {"status_code": 200},
                         wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1",
                     )
                 chrome_cmd = spawned_cmds[1]
-                expected_arg = (
-                    "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"
-                )
-                if wms_flag:
-                    self.assertIn(expected_arg, chrome_cmd)
+                if wms_flag and no_tier_up_flag:
+                    self.assertIn(
+                        "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up",
+                        chrome_cmd,
+                    )
+                    self.assertEqual(
+                        res.chrome_js_flags,
+                        ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+                    )
+                elif wms_flag:
+                    self.assertIn(
+                        "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation",
+                        chrome_cmd,
+                    )
                     self.assertEqual(
                         res.chrome_js_flags,
                         list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),

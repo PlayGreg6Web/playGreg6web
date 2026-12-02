@@ -110,8 +110,9 @@ class HostRamDetectionTests(unittest.TestCase):
         self.assertEqual(rbb.LOW_RAM_PTHREAD_POOL_SIZE, 4)
         self.assertEqual(
             rbb.LOW_RAM_V8_JS_FLAGS,
-            ("--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"),
+            ("--wasm-lazy-compilation", "--wasm-lazy-validation"),
         )
+        self.assertEqual(rbb.V8_WASM_NO_TIER_UP_JS_FLAG, "--no-wasm-tier-up")
 
     def test_detect_host_ram_gb_windows_mocked(self) -> None:
         def make_kernel32(total_bytes: int, ok: int = 1) -> Any:
@@ -240,7 +241,7 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags = [a for a in merged if a.startswith("--js-flags=")]
         self.assertEqual(
             js_flags,
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation"],
         )
 
         # Merging into an existing --js-flags= preserves order and avoids duplicates
@@ -254,7 +255,7 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags2 = [a for a in merged2 if a.startswith("--js-flags=")]
         self.assertEqual(
             js_flags2,
-            ["--js-flags=--expose-gc --wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"],
+            ["--js-flags=--expose-gc --wasm-lazy-compilation --wasm-lazy-validation"],
         )
 
         # Two-token form + duplicate repeated --js-flags consolidated into one
@@ -275,12 +276,13 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
 
     def test_build_chrome_args_low_ram_and_extra_js_flags(self) -> None:
         profile = Path("prof")
-        # Default Chrome launch keeps V8 Wasm memory-saver flags ON even when low_ram=False;
-        # opt out explicitly with wasm_memory_saver=False.
+        # Default Chrome launch keeps lazy V8 Wasm memory-saver flags ON even when low_ram=False
+        # (without --no-wasm-tier-up so hot functions still tier up to TurboFan);
+        # opt in to Liftoff-only via wasm_no_tier_up=True, or opt out explicitly with wasm_memory_saver=False.
         std = rbb.build_chrome_args(Path("chrome.exe"), user_data_dir=profile, cdp_port=9222, headless=True)
         self.assertEqual(
             [a for a in std if a.startswith("--js-flags=")],
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation"],
         )
 
         eager = rbb.build_chrome_args(
@@ -304,6 +306,20 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags = [a for a in low if a.startswith("--js-flags=")]
         self.assertEqual(
             js_flags,
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --expose-gc"],
+        )
+
+        no_tier_up = rbb.build_chrome_args(
+            Path("chrome.exe"),
+            user_data_dir=profile,
+            cdp_port=9222,
+            headless=True,
+            low_ram=True,
+            wasm_no_tier_up=True,
+            extra_js_flags=("--expose-gc",),
+        )
+        self.assertEqual(
+            [a for a in no_tier_up if a.startswith("--js-flags=")],
             ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up --expose-gc"],
         )
 
@@ -540,7 +556,7 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
             self.assertEqual(len(spawned_cmds), 2)
             chrome_cmd = spawned_cmds[1]
             self.assertIn(
-                "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up",
+                "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation",
                 chrome_cmd,
             )
             self.assertEqual(len(navigated_urls), 1)
@@ -647,10 +663,20 @@ class PlayLocalPs1LowRamTests(unittest.TestCase):
         # 6) -NoWasmMemorySaver / -EagerWasmTierUp forward --no-wasm-memory-saver (omitted by default)
         self.assertNotIn("--no-wasm-memory-saver", out_auto_64)
         self.assertNotIn("--no-wasm-memory-saver", out_force_off)
+        self.assertNotIn("--wasm-no-tier-up", out_auto_64)
+        self.assertNotIn("--wasm-no-tier-up", out_auto_16)
         out_no_wms = self._run_play_local("-NoWasmMemorySaver", PLAYGTA6_HOST_RAM_GB="64").stdout
         self.assertIn("--no-wasm-memory-saver", out_no_wms)
         out_eager = self._run_play_local("-EagerWasmTierUp", PLAYGTA6_HOST_RAM_GB="64").stdout
         self.assertIn("--no-wasm-memory-saver", out_eager)
+
+        # 7) -WasmNoTierUp forwards --wasm-no-tier-up and rejects conflicting opt-out switches
+        out_no_tier_up = self._run_play_local("-WasmNoTierUp", PLAYGTA6_HOST_RAM_GB="16").stdout
+        self.assertIn("--wasm-no-tier-up", out_no_tier_up)
+        for bad_combo in (("-WasmNoTierUp", "-NoWasmMemorySaver"), ("-WasmNoTierUp", "-EagerWasmTierUp")):
+            proc_conflict = self._run_play_local(*bad_combo, expect_ok=False, PLAYGTA6_HOST_RAM_GB="64")
+            self.assertNotEqual(proc_conflict.returncode, 0)
+            self.assertIn("-WasmNoTierUp", proc_conflict.stdout + proc_conflict.stderr)
 
 
 if __name__ == "__main__":

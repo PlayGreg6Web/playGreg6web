@@ -8,7 +8,7 @@
   Stop: close the Chrome window or press Ctrl+C here; the server stops with this script.
   At the end it prints the one-line Stopped/Crashed verdict (tools/stop_message.py) from the run's boot-report.json; on a crash send that run dir (docs/WHEN_IT_CRASHES.md).
   -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else <data root>\prebuilt-web (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is. When -ShaderPack is omitted and $env:PLAYGTA6_NATIVE_SHADER_PACK points at a valid WGPK v2 pack + .reflect.json, -Prebuilt serves that full pack (the browser auto-streams packs > 64 MiB via HTTP Range); otherwise it falls back to the staged v1 subset.
-  -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (bounded pthread pool=4 & build/link jobs, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed. V8 Wasm memory-saver flags (--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up) are ON by default for all Chrome runs regardless of -NoLowRam; pass -NoWasmMemorySaver or -EagerWasmTierUp to opt out for benchmarking.
+  -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (bounded pthread pool=4 & build/link jobs, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed. V8 Wasm lazy memory-saver flags (--wasm-lazy-compilation --wasm-lazy-validation) are ON by default for all Chrome runs regardless of -NoLowRam (keeping dynamic TurboFan tier-up active for hot functions); pass -WasmNoTierUp to opt in to Liftoff-only --no-wasm-tier-up on <= 20 GB RAM hosts, or -NoWasmMemorySaver / -EagerWasmTierUp to opt out for benchmarking.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (appended as ?skipShaders=... to quarantine draws/dispatches). -SafeSkips forwards --safe-skips (?safeSkips=1, known GPU-hang shader 0x1d5ef96dc60f41ea).
   -PipelineDump <dir>: pipeline dump directory (or $env:PLAYGTA6_PIPELINE_DUMP, else auto-detected work/pipeline_dump_*) used to auto-repack stale/unstamped shader packs via tools/build_shader_pack.ps1 before launch.
   -FromReport <path[]>: one or more browser diagnostic reports (`playgta6-diagnostic-report*.json`), `boot-report.json`, `boot.log`, or run dirs forwarded to tools/build_shader_pack.ps1 -FromReport for fast delta shader repacks.
@@ -39,6 +39,7 @@ param(
     [switch]$NoLowRam,
     [switch]$NoWasmMemorySaver,
     [switch]$EagerWasmTierUp,
+    [switch]$WasmNoTierUp,
     [int]$PthreadPoolSize = 0,
     [object[]]$SkipShader = @(),
     [switch]$SafeSkips,
@@ -146,6 +147,9 @@ function Get-HostRamGb {
     return $null
 }
 if ($LowRam -and $NoLowRam) { throw "-LowRam and -NoLowRam are exclusive." }
+if ($WasmNoTierUp -and ($NoWasmMemorySaver -or $EagerWasmTierUp)) {
+    throw "-WasmNoTierUp cannot be combined with -NoWasmMemorySaver or -EagerWasmTierUp."
+}
 $effectiveLowRam = $false
 $lowRamReason = ""
 if ($LowRam) {
@@ -391,6 +395,9 @@ if ($effectiveLowRam) {
 }
 if ($NoWasmMemorySaver -or $EagerWasmTierUp) {
     $argv += "--no-wasm-memory-saver"
+}
+if ($WasmNoTierUp) {
+    $argv += "--wasm-no-tier-up"
 }
 if ($PthreadPoolSize -gt 0) {
     $argv += @("--pthread-pool-size", $PthreadPoolSize)
