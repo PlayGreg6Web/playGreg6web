@@ -6709,6 +6709,37 @@ class ProcessTreeGuardTests(unittest.TestCase):
 
 
 class WorkerErrorStopAndWasmMemDigestTests(unittest.TestCase):
+    def test_worker_error_stop_marks_report_error_and_fails_the_run(self):
+        healthy = {"status": "ok", "message": "Draws: 76 real", "fault": None}
+        self.assertFalse(rbb.apply_stop_fault_status(healthy))
+        self.assertEqual(healthy["status"], "ok")
+        crashed = dict(healthy)
+        stack_overflow = ["[pg6-boot] 12.4s Uncaught RangeError: Maximum call stack size exceeded"]
+        self.assertTrue(rbb.apply_stop_fault_status(crashed, boot_log_lines=stack_overflow))
+        self.assertEqual(crashed["status"], "error")
+        self.assertTrue(rbb.digest(crashed, 0, boot_log_lines=stack_overflow).startswith("status: error"))
+
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            touch(fx.exe, fx.base + 500)
+            probe = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+            probe["hud"] = {"stage": "FIRST_PRESENT", "status": "Worker error", "logLines": []}
+            sess = make_fake_session_result(
+                probe=probe,
+                console_lines=[
+                    "[ 12.40s] [console.error] pthread worker error: RangeError: Maximum call stack size exceeded",
+                ],
+            )
+            code, out, err, _, _ = fx.run_cli(
+                "--exe", str(fx.exe), "--name", "werr", "--no-build", "--trust-build",
+                session_runner=lambda **kw: sess,
+            )
+            self.assertEqual(code, 1, err)
+            self.assertIn("stop: WORKER_ERROR", out)
+            self.assertTrue(out.startswith("status: error"), out)
+            report = json.loads((fx.build / "runs" / "werr" / "boot-report.json").read_text())
+            self.assertEqual(report["status"], "error")
+
     def test_digest_stop_line_uses_format_stop_line_for_worker_error_oom_and_preserves_traps(self):
         # 1. Mid-run "Worker error" without a guest trap -> stop: WORKER_ERROR (Worker error)
         worker_err_report = {

@@ -8475,6 +8475,25 @@ def load_report(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def apply_stop_fault_status(
+    report: dict[str, Any],
+    *,
+    boot_log_lines: Sequence[str] | str | None = None,
+) -> bool:
+    """Mark an `ok` report `error` when its digest `stop:` line is not a clean end.
+
+    A pthread dying mid-run (e.g. `stop: WORKER_ERROR (RangeError ...)`) leaves the page's own
+    status `ok`; the run is still broken, so the report, digest and runner exit must say so.
+    Returns True when the run stopped on a fault.
+    """
+    fault = browser_boot_diagnostics.classify_stop_fault(report, boot_log_lines=boot_log_lines)
+    if fault is None:
+        return False
+    if report.get("status") == "ok":
+        report["status"] = "error"
+    return True
+
+
 def digest(
     report: dict[str, Any],
     exit_code: int,
@@ -10216,6 +10235,9 @@ def _run(
         )
         return 3
 
+    stopped_on_fault = apply_stop_fault_status(loaded_report, boot_log_lines=boot_log_lines)
+    if stopped_on_fault:
+        report_path.write_text(json.dumps(loaded_report, indent=2) + "\n", encoding="utf-8")
     digest_text = digest(loaded_report, session.exit_code, boot_log_lines=boot_log_lines)
     (run_dir / "digest.txt").write_text(digest_text + "\n", encoding="utf-8")
     print(digest_text)
@@ -10233,6 +10255,8 @@ def _run(
     if args.smoke and (not session.ok or loaded_report.get("status") != "ok" or
                        (warm_session and (not warm_session.ok or not warm_report or
                                           warm_report.get("status") != "ok"))):
+        return 1
+    if stopped_on_fault:
         return 1
     if not args.smoke and (session.status == "fault" or loaded_report.get("status") == "fault" or
                            (warm_session and (warm_session.status == "fault" or
