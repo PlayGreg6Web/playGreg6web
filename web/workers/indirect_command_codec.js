@@ -1508,7 +1508,7 @@
       return false;
     }
     const layout = LAYOUTS[kind];
-    if (!layout || byteOffset < 0) {
+    if (!layout || !isNonNegSafeIntFast(byteOffset)) {
       return false;
     }
     const recordSize = layout.byteSize;
@@ -2415,6 +2415,9 @@
    */
   function validateDispatchCounts(counts, limit = DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION, out) {
     assertPositiveInteger(limit, 'maxComputeWorkgroupsPerDimension');
+    if (!counts || typeof counts !== 'object') {
+      throw new TypeError('dispatch counts must be an object');
+    }
     const x = checkField('dispatch', 'x', counts.x, false);
     if (x > limit) {
       throw new IndirectDrawError(
