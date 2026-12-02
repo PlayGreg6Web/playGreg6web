@@ -936,3 +936,109 @@ test('8. Evicted fragment shader on auto-layout render pipeline preserves @bindi
   assert.equal(resolvedRefl[0].minBindingSize, 560);
   assert.equal(resolvedRefl[1].binding, 129);
 });
+
+test('8. Chrome Iter 30: >2 KiB compacted compute shaders preserve struct minBindingSize (1328/2016) and @group(3) bindings (5/6)', () => {
+  const gpu = createDawnIter23MockGpu();
+  const proc = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    requireNonBlackFrame: false,
+  });
+  const handler = installRenderStatePackets(proc);
+
+  // Pad >3 KiB so _compileShaderModuleEntry triggers _compactWgslForMetadata(entry.code),
+  // stripping struct definitions and function bodies exactly as in live Chrome Iter 30.
+  const filler = Array.from({ length: 120 }, (_, i) => `  acc = acc + ${i}u;`).join('\n');
+  const bigComputeWgsl = `
+    struct Cb3 { data: array<vec4<u32>, 126>, };
+    struct Cb4 { data: array<vec4<u32>, 83>, };
+    @group(0) @binding(3) var<uniform> cb3: Cb3;
+    @group(0) @binding(4) var<uniform> cb4: Cb4;
+    @group(3) @binding(5) var<storage, read> rt_ro5: array<u32>;
+    @group(3) @binding(6) var<storage, read_write> rt_rw6: array<u32>;
+    @compute @workgroup_size(1) fn cs_main() {
+      var acc: u32 = cb3.data[0].x + cb4.data[0].x + rt_ro5[0];
+${filler}
+      rt_rw6[0] = acc;
+    }
+  `;
+  assert.ok(bigComputeWgsl.length > 2048, 'test shader must exceed COMPACT_WGSL_THRESHOLD_CHARS');
+
+  const stream = concat(
+    createBufferPacket(200, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_SRC | BUF_USAGE.COPY_DST, 1360),
+    createBufferPacket(201, BUF_USAGE.UNIFORM | BUF_USAGE.COPY_SRC | BUF_USAGE.COPY_DST, 16),
+    createBufferPacket(202, BUF_USAGE.STORAGE | BUF_USAGE.COPY_DST, 256),
+    createBufferPacket(203, BUF_USAGE.STORAGE | BUF_USAGE.COPY_DST, 256),
+    createShaderPacket(210, 2, bigComputeWgsl),
+    createBindGroupLayoutPacket(220, [
+      { binding: 3, visibility: 4, type: 0, subtype: 0, minBindingSize: 0 },
+      { binding: 4, visibility: 4, type: 0, subtype: 0, minBindingSize: 0 },
+    ]),
+    createBindGroupLayoutPacket(221, [
+      { binding: 5, visibility: 4, type: 0, subtype: 2, minBindingSize: 4 },
+      { binding: 6, visibility: 4, type: 0, subtype: 1, minBindingSize: 4 },
+    ]),
+    createBindGroup2Packet(230, 220, [
+      { binding: 3, type: 0, id: 200, offset: 0, size: 1360 },
+      { binding: 4, type: 0, id: 201, offset: 0, size: 16 },
+    ]),
+    createBindGroup2Packet(231, 221, [
+      { binding: 5, type: 0, id: 202, offset: 0, size: 256 },
+      { binding: 6, type: 0, id: 203, offset: 0, size: 256 },
+    ]),
+    // layoutId=0 -> layout:'auto' (matching Dawn's auto-layout compute pipelines in Iter 30)
+    createComputePipeline2Packet(240, 210, 0),
+    packet(OPCODES.BEGIN_FRAME),
+    setComputePipelinePacket(240),
+    setBindGroup2Packet(0, 230),
+    setBindGroup2Packet(3, 231),
+    dispatchComputePacket(1, 1, 1),
+    packet(OPCODES.PRESENT)
+  );
+
+  proc.executeCommandBuffer(stream);
+
+  const csMod = proc.shaderModules.get(210);
+  assert.equal(csMod._wasCompacted, true, 'shader entry must have been compacted');
+  assert.ok(csMod._parsedWgslBindings && csMod._parsedWgslBindings.byGroup instanceof Map);
+  const g0 = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, true, 240, 0);
+  const g3 = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, true, 240, 3);
+  assert.deepEqual(
+    g0.map((b) => ({ binding: b.binding, min: b.minBindingSize })),
+    [
+      { binding: 3, min: 2016 },
+      { binding: 4, min: 1328 },
+    ],
+    'compacted compute shader must preserve exact struct minBindingSize (2016 and 1328)'
+  );
+  assert.deepEqual(
+    g3.map((b) => ({ binding: b.binding, kind: b.kind })),
+    [
+      { binding: 5, kind: 'read-only-storage' },
+      { binding: 6, kind: 'storage' },
+    ],
+    'compacted compute shader must preserve @group(3) bindings 5 and 6'
+  );
+  assert.deepEqual(
+    gpu.validationErrors,
+    [],
+    `zero Dawn validation errors expected after compaction: ${gpu.validationErrors.join(' | ')}`
+  );
+  assert.ok(
+    handler.telemetry.undersizedBufferZeroPads >= 2,
+    `expected both undersized CBVs (1360<2016 and 16<1328) to zero-pad, got ${handler.telemetry.undersizedBufferZeroPads}`
+  );
+
+  // Even if the shader module is deleted after pipeline creation, pipeline metadata preserves group 0 & group 3.
+  const meta = handler.computePipelineMeta.get(240);
+  delete meta._wgslBindingsByGroup;
+  proc.shaderModules.delete(210);
+  const g0AfterDelete = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, true, 240, 0);
+  const g3AfterDelete = bindGroupCodec.resolvePipelineWgslBindingsForGroup(handler, true, 240, 3);
+  assert.equal(g0AfterDelete.length, 2);
+  assert.equal(g0AfterDelete[0].minBindingSize, 2016);
+  assert.equal(g0AfterDelete[1].minBindingSize, 1328);
+  assert.equal(g3AfterDelete.length, 2);
+  assert.deepEqual(g3AfterDelete.map((b) => b.binding), [5, 6]);
+  proc.destroy();
+});

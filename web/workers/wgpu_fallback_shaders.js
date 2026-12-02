@@ -286,7 +286,7 @@
 
   const COMPACT_WGSL_THRESHOLD_CHARS = 2048;
   const COMPACT_WGSL_GROUP0_VAR_RE =
-    /(?:@group\s*\(\s*0[ui]?\s*\)\s*@binding\s*\(\s*\d+[ui]?\s*\)|@binding\s*\(\s*\d+[ui]?\s*\)\s*@group\s*\(\s*0[ui]?\s*\))\s*var(?:\s*<\s*[^>]+\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^;]+;/g;
+    /(?:@group\s*\(\s*\d+[ui]?\s*\)\s*@binding\s*\(\s*\d+[ui]?\s*\)|@binding\s*\(\s*\d+[ui]?\s*\)\s*@group\s*\(\s*\d+[ui]?\s*\))\s*var(?:\s*<\s*[^>]+\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^;]+;/g;
   const COMPACT_WGSL_STAGE_ENTRY_RE =
     /@(vertex|fragment|compute)\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
 

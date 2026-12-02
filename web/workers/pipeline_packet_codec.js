@@ -2476,11 +2476,19 @@
       handler.device
     );
 
-    const vsSource = getShaderSourceText(vs) || vsFullCode || null;
-    const fsSource = fs ? getShaderSourceText(fs) || fsFullCode || null : null;
+    const vsSource = vsFullCode || getShaderSourceText(vs) || null;
+    const fsSource = fs ? fsFullCode || getShaderSourceText(fs) || null : null;
+    const vsPreByGroup =
+      vs && !vsFullCode && vs._parsedWgslBindings && vs._parsedWgslBindings.byGroup instanceof Map
+        ? vs._parsedWgslBindings.byGroup
+        : null;
+    const fsPreByGroup =
+      fs && !fsFullCode && fs._parsedWgslBindings && fs._parsedWgslBindings.byGroup instanceof Map
+        ? fs._parsedWgslBindings.byGroup
+        : null;
     const mergedByGroup = mergeWgslBindingsByGroup(
-      vsSource ? parseWgslBindingsByGroup(vsSource) : null,
-      fsSource ? parseWgslBindingsByGroup(fsSource) : null
+      vsPreByGroup || (vsSource ? parseWgslBindingsByGroup(vsSource) : null),
+      fsPreByGroup || (fsSource ? parseWgslBindingsByGroup(fsSource) : null)
     );
     const rawWgslBindings = mergedByGroup.get(0) || [];
     const wgslBindings = fillRemapMinBindingSizes(
@@ -4317,7 +4325,15 @@
     const { entryPoint: csEntryPoint, hasComputeAttr } = handler._inspectComputeShaderEntryPoint(cs, csId);
     const csSource = getShaderSourceText(cs);
     const csRefl = resolveStageReflectionEntry(handler.processor, csId, cs, 'compute');
-    const csByGroup = csSource ? parseWgslBindingsByGroup(csSource) : new Map();
+    const csPreParsed =
+      cs && cs._parsedWgslBindings && cs._parsedWgslBindings.byGroup instanceof Map
+        ? cs._parsedWgslBindings
+        : null;
+    const csByGroup = csPreParsed
+      ? csPreParsed.byGroup
+      : csSource
+        ? parseWgslBindingsByGroup(csSource)
+        : new Map();
     const wgslBindings = fillRemapMinBindingSizes(
       csByGroup.get(0) || [],
       [csRefl],
@@ -4345,6 +4361,9 @@
       hasComputeAttr,
       autoLayoutRemap,
       wgslBindings,
+      wgslBindingsByGroup: csPreParsed ? csPreParsed.byGroup : csByGroup,
+      wgslMaxReachableGroup: csPreParsed ? csPreParsed.maxReachableGroup : undefined,
+      wgslHadDeadDeclsByGroup: csPreParsed ? csPreParsed.hadDeadDeclsByGroup : undefined,
       isSingleGroup0Layout: Boolean(layoutMeta && layoutMeta.isSingleGroup0),
     };
     return { descriptor, info };
@@ -4421,6 +4440,9 @@
                   wgslBindings: Array.isArray(sharedMeta.wgslBindings)
                     ? sharedMeta.wgslBindings
                     : [],
+                  wgslBindingsByGroup: sharedMeta.wgslBindingsByGroup || undefined,
+                  wgslMaxReachableGroup: sharedMeta.wgslMaxReachableGroup,
+                  wgslHadDeadDeclsByGroup: sharedMeta.wgslHadDeadDeclsByGroup,
                   isSingleGroup0Layout: Boolean(sharedMeta.isSingleGroup0Layout),
                 });
                 return;
@@ -4508,6 +4530,9 @@
         hasComputeAttr: Boolean(info.hasComputeAttr),
         autoLayoutRemap: Boolean(info.autoLayoutRemap),
         wgslBindings: Array.isArray(info.wgslBindings) ? info.wgslBindings : [],
+        wgslBindingsByGroup: info.wgslBindingsByGroup instanceof Map ? info.wgslBindingsByGroup : undefined,
+        wgslMaxReachableGroup: info.wgslMaxReachableGroup,
+        wgslHadDeadDeclsByGroup: info.wgslHadDeadDeclsByGroup,
         isSingleGroup0Layout: Boolean(info.isSingleGroup0Layout),
       });
     }
@@ -4520,6 +4545,9 @@
       hasComputeAttr: info.hasComputeAttr,
       autoLayoutRemap: info.autoLayoutRemap,
       wgslBindings: info.wgslBindings,
+      wgslBindingsByGroup: info.wgslBindingsByGroup instanceof Map ? info.wgslBindingsByGroup : undefined,
+      wgslMaxReachableGroup: info.wgslMaxReachableGroup,
+      wgslHadDeadDeclsByGroup: info.wgslHadDeadDeclsByGroup,
     });
     handler.telemetry.computePipelineCount += 1;
     if (
@@ -4621,8 +4649,16 @@
     if (!built || !built.reflected) return false;
     const csSource = getShaderSourceText(cs);
     const csRefl = resolveStageReflectionEntry(handler.processor, csId, cs, 'compute');
+    const csPreParsed =
+      cs && cs._parsedWgslBindings && cs._parsedWgslBindings.byGroup instanceof Map
+        ? cs._parsedWgslBindings
+        : null;
     const wgslBindings = fillRemapMinBindingSizes(
-      csSource ? parseWgslGroup0Bindings(csSource) : [],
+      csPreParsed
+        ? csPreParsed.byGroup.get(0) || []
+        : csSource
+          ? parseWgslGroup0Bindings(csSource)
+          : [],
       [csRefl],
       [csSource]
     );
@@ -4655,6 +4691,9 @@
           hasComputeAttr: Boolean(inspected && inspected.hasComputeAttr),
           autoLayoutRemap: usedFallback,
           wgslBindings: usedFallback ? wgslBindings : [],
+          wgslBindingsByGroup: usedFallback && csPreParsed ? csPreParsed.byGroup : undefined,
+          wgslMaxReachableGroup: usedFallback && csPreParsed ? csPreParsed.maxReachableGroup : undefined,
+          wgslHadDeadDeclsByGroup: usedFallback && csPreParsed ? csPreParsed.hadDeadDeclsByGroup : undefined,
         });
         handler.telemetry.computePipelineCount += 1;
       },

@@ -2365,9 +2365,19 @@
         if (hit) return hit;
       }
 
-      if (shaderEntry && shaderEntry.hashHex) {
-        const byHash = processor.reflectionRegistry.getShaderReflection(shaderEntry.hashHex);
-        if (byHash) return byHash;
+      if (shaderEntry) {
+        const hashCandidates = [
+          shaderEntry.hashHex,
+          shaderEntry.resolvedHash,
+          shaderEntry.requestedHash,
+        ];
+        for (let hi = 0; hi < hashCandidates.length; hi += 1) {
+          const h = hashCandidates[hi];
+          if (typeof h === 'string' && h.length > 0) {
+            const byHash = processor.reflectionRegistry.getShaderReflection(h);
+            if (byHash) return byHash;
+          }
+        }
       }
 
       if (shaderEntry && shaderEntry.entryPoint && stageName) {
@@ -4657,8 +4667,41 @@
       ) {
         this._retainGraphicsInterstageCode(processor, id, entry, code);
       }
+      // Capture full static reachable @group(0..3) bindings + exact struct/array minBindingSize
+      // BEFORE >2 KiB metadata compaction strips struct definitions and function bodies (#2419, #663).
+      if (
+        entry.source !== 'builtin' &&
+        typeof code === 'string' &&
+        code.length > 0 &&
+        code.trim() !== '@group(0) // compacted'
+      ) {
+        let bgCodec =
+          (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupPacketCodec) ||
+          this._cachedBindGroupPacketCodec ||
+          null;
+        if (!bgCodec && typeof require === 'function') {
+          try {
+            bgCodec = require('./bind_group_packet_codec.js');
+            this._cachedBindGroupPacketCodec = bgCodec;
+          } catch (_) {
+            bgCodec = null;
+          }
+        }
+        if (bgCodec && typeof bgCodec.parseWgslStaticReachableBindings === 'function') {
+          const stageName = this._stageCodeToName(entry.stage);
+          try {
+            entry._parsedWgslBindings = bgCodec.parseWgslStaticReachableBindings(
+              code,
+              stageName || null,
+              entry.entryPoint || null
+            );
+          } catch (_) {
+            // Non-fatal: downstream can fall back to reflection/code parsing.
+          }
+        }
+      }
       // #1077: Release full WGSL text after GPUShaderModule compilation, retaining only a compact
-      // metadata stub (@group(0) bindings + stage entry points) for downstream pipeline creation.
+      // metadata stub (@group(0..3) bindings + stage entry points) for downstream pipeline creation.
       if (
         entry.source !== 'builtin' &&
         typeof entry.code === 'string' &&

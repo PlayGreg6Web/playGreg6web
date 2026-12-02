@@ -3614,13 +3614,13 @@
     return '';
   }
 
-  function resolveStageReflectionForModule(proc, mod, stageName = null) {
+  function resolveStageReflectionForModule(proc, mod, stageName = null, shaderId = 0) {
     if (!mod) return null;
     if (mod.reflection && typeof mod.reflection === 'object') return mod.reflection;
     if (!proc) return null;
     if (typeof proc._resolveShaderReflection === 'function') {
       try {
-        const direct = proc._resolveShaderReflection(0, mod, stageName);
+        const direct = proc._resolveShaderReflection(shaderId || 0, mod, stageName);
         if (direct && typeof direct === 'object') return direct;
       } catch (_) {
         // Non-fatal.
@@ -3838,32 +3838,57 @@
     if (isCompute) {
       const csId = meta && meta.csId ? meta.csId : 0;
       const csMod = csId ? shaderModules.get(csId) : null;
-      const rawCsSrc = resolveShaderSourceForModule(pc, csMod, proc, 'compute');
-      const csSrc = isUsableWgslSource(rawCsSrc) ? rawCsSrc : '';
-      const csRefl = resolveStageReflectionForModule(proc, csMod, 'compute');
+      const csRefl = resolveStageReflectionForModule(proc, csMod, 'compute', csId);
       if (csRefl) stageReflections.push(csRefl);
-      if (csSrc) {
-        wgslSources.push(csSrc);
-        const csEntryPoint = (meta && meta.entryPoint) || null;
-        const parsed = parseWgslStaticReachableBindings(csSrc, 'compute', csEntryPoint);
-        mergedByGroup = parsed.byGroup;
-        maxReachableGroup = parsed.maxReachableGroup;
-        hadDeadDeclsByGroup = parsed.hadDeadDeclsByGroup;
+      const csPreParsed =
+        csMod &&
+        !csMod._interstageCode &&
+        csMod._parsedWgslBindings &&
+        csMod._parsedWgslBindings.byGroup instanceof Map
+          ? csMod._parsedWgslBindings
+          : null;
+      if (csPreParsed) {
+        mergedByGroup = new Map();
+        mergeGroupMapInto(mergedByGroup, csPreParsed.byGroup);
+        if (typeof csPreParsed.maxReachableGroup === 'number' && csPreParsed.maxReachableGroup > maxReachableGroup) {
+          maxReachableGroup = csPreParsed.maxReachableGroup;
+        }
+        hadDeadDeclsByGroup = csPreParsed.hadDeadDeclsByGroup || null;
         resolvedFromSource = true;
       } else {
-        const reflMap = stageReflections.length > 0 ? extractReflectionBindingsByGroup(stageReflections) : null;
-        if (reflMap) {
-          mergedByGroup = new Map();
-          mergeGroupMapInto(mergedByGroup, reflMap);
-        }
-        if (meta && Array.isArray(meta.wgslBindings) && meta.wgslBindings.length > 0) {
-          if (!mergedByGroup) mergedByGroup = new Map();
-          const prev0 = mergedByGroup.get(0);
-          mergedByGroup.set(0, prev0 ? mergeReachableBindingLists(prev0, meta.wgslBindings) : meta.wgslBindings);
-          if (maxReachableGroup < 0) maxReachableGroup = 0;
-        }
-        if (mergedByGroup) {
+        const rawCsSrc = resolveShaderSourceForModule(pc, csMod, proc, 'compute');
+        const csSrc = isUsableWgslSource(rawCsSrc) ? rawCsSrc : '';
+        if (csSrc && !(csMod && csMod._wasCompacted && meta && meta.wgslBindingsByGroup instanceof Map)) {
+          wgslSources.push(csSrc);
+          const csEntryPoint = (meta && meta.entryPoint) || null;
+          const parsed = parseWgslStaticReachableBindings(csSrc, 'compute', csEntryPoint);
+          mergedByGroup = parsed.byGroup;
+          maxReachableGroup = parsed.maxReachableGroup;
+          hadDeadDeclsByGroup = parsed.hadDeadDeclsByGroup;
           resolvedFromSource = true;
+        } else if (meta && meta.wgslBindingsByGroup instanceof Map) {
+          mergedByGroup = new Map();
+          mergeGroupMapInto(mergedByGroup, meta.wgslBindingsByGroup);
+          if (typeof meta.wgslMaxReachableGroup === 'number' && meta.wgslMaxReachableGroup > maxReachableGroup) {
+            maxReachableGroup = meta.wgslMaxReachableGroup;
+          }
+          hadDeadDeclsByGroup = meta.wgslHadDeadDeclsByGroup || null;
+          resolvedFromSource = true;
+        } else {
+          const reflMap = stageReflections.length > 0 ? extractReflectionBindingsByGroup(stageReflections) : null;
+          if (reflMap) {
+            mergedByGroup = new Map();
+            mergeGroupMapInto(mergedByGroup, reflMap);
+          }
+          if (meta && Array.isArray(meta.wgslBindings) && meta.wgslBindings.length > 0) {
+            if (!mergedByGroup) mergedByGroup = new Map();
+            const prev0 = mergedByGroup.get(0);
+            mergedByGroup.set(0, prev0 ? mergeReachableBindingLists(prev0, meta.wgslBindings) : meta.wgslBindings);
+            if (maxReachableGroup < 0) maxReachableGroup = 0;
+          }
+          if (mergedByGroup) {
+            resolvedFromSource = true;
+          }
         }
       }
       if (!mergedByGroup) {
@@ -3877,20 +3902,34 @@
       const fsId = (pMeta && pMeta.fsShaderId) || (meta && meta.fsId) || 0;
       const vsMod = vsId ? shaderModules.get(vsId) : null;
       const fsMod = fsId ? shaderModules.get(fsId) : null;
-      const rawVsSrc = resolveShaderSourceForModule(pc, vsMod, proc, 'vertex');
-      const rawFsSrc = resolveShaderSourceForModule(pc, fsMod, proc, 'fragment');
+      const vsPreParsed =
+        vsMod &&
+        !vsMod._interstageCode &&
+        vsMod._parsedWgslBindings &&
+        vsMod._parsedWgslBindings.byGroup instanceof Map
+          ? vsMod._parsedWgslBindings
+          : null;
+      const fsPreParsed =
+        fsMod &&
+        !fsMod._interstageCode &&
+        fsMod._parsedWgslBindings &&
+        fsMod._parsedWgslBindings.byGroup instanceof Map
+          ? fsMod._parsedWgslBindings
+          : null;
+      const rawVsSrc = vsPreParsed ? '' : resolveShaderSourceForModule(pc, vsMod, proc, 'vertex');
+      const rawFsSrc = fsPreParsed ? '' : resolveShaderSourceForModule(pc, fsMod, proc, 'fragment');
       const vsSrc = isUsableWgslSource(rawVsSrc) ? rawVsSrc : '';
       const fsSrc = isUsableWgslSource(rawFsSrc) ? rawFsSrc : '';
-      const vsRefl = resolveStageReflectionForModule(proc, vsMod, 'vertex');
-      const fsRefl = resolveStageReflectionForModule(proc, fsMod, 'fragment');
+      const vsRefl = resolveStageReflectionForModule(proc, vsMod, 'vertex', vsId);
+      const fsRefl = resolveStageReflectionForModule(proc, fsMod, 'fragment', fsId);
       if (vsRefl) stageReflections.push(vsRefl);
       if (fsRefl) stageReflections.push(fsRefl);
 
       const hasVs = vsId !== 0;
       const hasFs = fsId !== 0;
-      const missingActiveStageSrc = (hasVs && !vsSrc) || (hasFs && !fsSrc);
+      const missingActiveStageSrc = (hasVs && !vsSrc && !vsPreParsed) || (hasFs && !fsSrc && !fsPreParsed);
 
-      if (vsSrc || fsSrc || stageReflections.length > 0) {
+      if (vsPreParsed || fsPreParsed || vsSrc || fsSrc || stageReflections.length > 0) {
         if (vsSrc) wgslSources.push(vsSrc);
         if (fsSrc) wgslSources.push(fsSrc);
         const vsEp = (pMeta && pMeta.vsEntryPoint) || (meta && meta.vsEntryPoint) || null;
@@ -3898,7 +3937,15 @@
         mergedByGroup = new Map();
         hadDeadDeclsByGroup = new Set();
 
-        if (vsSrc) {
+        if (vsPreParsed) {
+          if (typeof vsPreParsed.maxReachableGroup === 'number' && vsPreParsed.maxReachableGroup > maxReachableGroup) {
+            maxReachableGroup = vsPreParsed.maxReachableGroup;
+          }
+          if (vsPreParsed.hadDeadDeclsByGroup) {
+            for (const dg of vsPreParsed.hadDeadDeclsByGroup) hadDeadDeclsByGroup.add(dg);
+          }
+          mergeGroupMapInto(mergedByGroup, vsPreParsed.byGroup);
+        } else if (vsSrc) {
           const vsParsed = parseWgslStaticReachableBindings(vsSrc, 'vertex', vsEp);
           if (vsParsed.maxReachableGroup > maxReachableGroup) {
             maxReachableGroup = vsParsed.maxReachableGroup;
@@ -3909,7 +3956,15 @@
           mergeGroupMapInto(mergedByGroup, extractReflectionBindingsByGroup([vsRefl]));
         }
 
-        if (fsSrc) {
+        if (fsPreParsed) {
+          if (typeof fsPreParsed.maxReachableGroup === 'number' && fsPreParsed.maxReachableGroup > maxReachableGroup) {
+            maxReachableGroup = fsPreParsed.maxReachableGroup;
+          }
+          if (fsPreParsed.hadDeadDeclsByGroup) {
+            for (const dg of fsPreParsed.hadDeadDeclsByGroup) hadDeadDeclsByGroup.add(dg);
+          }
+          mergeGroupMapInto(mergedByGroup, fsPreParsed.byGroup);
+        } else if (fsSrc) {
           const fsParsed = parseWgslStaticReachableBindings(fsSrc, 'fragment', fsEp);
           if (fsParsed.maxReachableGroup > maxReachableGroup) {
             maxReachableGroup = fsParsed.maxReachableGroup;
