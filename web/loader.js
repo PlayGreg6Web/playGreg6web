@@ -178,6 +178,11 @@ if (typeof importScripts === 'function') {
     // Degrade safely if loader_env_helpers.js cannot be loaded in a custom harness.
   }
   try {
+    importScripts('./workers/loader_marks.js');
+  } catch {
+    // Loader timing marks are optional; the loader runs unchanged without them.
+  }
+  try {
     importScripts('./workers/loader_asset_manifest.js');
   } catch {
     // Degrade safely if loader_asset_manifest.js cannot be loaded in a custom harness.
@@ -242,6 +247,13 @@ loaderAssetManifestApi =
 loaderWasmImportsApi =
   (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderWasmImports) ||
   (typeof require === 'function' ? require('./workers/loader_wasm_imports.js') : null);
+
+const loaderMarksApi =
+  (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderMarks) ||
+  (typeof require === 'function' ? (() => { try { return require('./workers/loader_marks.js'); } catch { return null; } })() : null);
+function loaderMark(name, detail) {
+  if (loaderMarksApi) loaderMarksApi.mark(name, detail);
+}
 
 const userdataStore = userdataApi ? new userdataApi.UserdataStore() : null;
 const BOOT_INIT_FORWARD_KEYS =
@@ -5739,7 +5751,9 @@ async function tryBootWasmRuntime() {
     }
 
     report('Loading Emscripten Wasm64 runtime (dist/runtime.js)...');
+    loaderMark('runtime_js.load_start');
     importScripts('./dist/runtime.js');
+    loaderMark('runtime_js.load_end');
     if (typeof self.createRuntimeModule === 'function') {
       if (pendingPreloadedGuestBuffers) {
         const toIngest = pendingPreloadedGuestBuffers;
@@ -6031,7 +6045,9 @@ async function tryBootWasmRuntime() {
         }
         activeCoordinatorInputBridge = null;
       }
+      loaderMark('runtime_module.create_start');
       const runtimeMod = await self.createRuntimeModule(moduleConfig);
+      loaderMark('runtime_module.create_end');
       activeCoordinatorRuntimeModule = runtimeMod;
       if (preloadedBcpackBytes) {
         const bytes = preloadedBcpackBytes;
@@ -6160,6 +6176,9 @@ if (typeof self !== 'undefined') {
   const postToMain =
     typeof self.postMessage === 'function' ? (payload) => self.postMessage(payload) : null;
   coordinatorPostToMain = postToMain;
+  if (loaderMarksApi) {
+    loaderMarksApi.configure({ send: (payload) => (postToMain ? postToMain(payload) : postProgress(payload)) });
+  }
 
   const wgpuPthreadChannel =
     typeof BroadcastChannel === 'function'

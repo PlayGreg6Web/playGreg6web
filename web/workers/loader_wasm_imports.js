@@ -20,6 +20,7 @@
   const PTHREAD_TX_MSG_FAULT_RECORD = 'fault-record';
   const PTHREAD_CMD_LOAD = 'load';
   const PTHREAD_CMD_LOADED = 'loaded';
+  const MAX_PTHREAD_MARKS = 64;
   const PTHREAD_CMD_RUN = 'run';
   const PTHREAD_CMD_OBJECT_TRANSFER = 'objectTransfer';
   // Emscripten 7.0.1 numeric pthread command ids (dist/runtime.js: CMD_LOAD=1, CMD_RUN=2, CMD_LOADED=3).
@@ -621,6 +622,20 @@
     if (am && typeof am.recordDroppedWasmWireBytes === 'function') {
       am.recordDroppedWasmWireBytes(byteLength, count);
     }
+  }
+
+  function loaderMark(name, detail) {
+    const marks = root && root.PlayGta6LoaderMarks;
+    if (marks) marks.mark(name, detail);
+  }
+
+  function loaderMarkOnce(name, detail) {
+    const marks = root && root.PlayGta6LoaderMarks;
+    if (marks) marks.markOnce(name, detail);
+  }
+
+  function isPthreadRunMessage(msg) {
+    return Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_RUN || msg.cmd === 'CMD_RUN' || msg.cmd === PTHREAD_CMD_RUN_NUMERIC));
   }
 
   function recordStreamingCompile() {
@@ -5987,6 +6002,8 @@
     }
 
     function instantiateWasm(imports, receiveInstance) {
+      loaderMark('runtime_wasm.instantiate_start');
+      let instantiatePath = 'unknown';
       const importedMemory = extractMemoryFromImports(imports);
       if (importedMemory) {
         if (hostImports && typeof hostImports.setMemory === 'function') {
@@ -6018,6 +6035,7 @@
       );
 
       const finish = (result) => {
+        loaderMark('runtime_wasm.instantiate_end', { path: instantiatePath });
         const instance = result && result.instance ? result.instance : result;
         const mod =
           result && result.module
@@ -6054,8 +6072,10 @@
       const wasmUrl = locateFile('runtime.wasm');
       let instantiatePromise;
       if (precompiledModule) {
+        instantiatePath = 'precompiled';
         instantiatePromise = wasmNs.instantiate(precompiledModule, mergedImports);
       } else if (pendingWireBytes) {
+        instantiatePath = 'wire-bytes';
         let localWireBytes = pendingWireBytes;
         pendingWireBytes = null;
         if (pendingWireBytesLen > 0) {
@@ -6095,9 +6115,12 @@
           });
         };
 
+        instantiatePath = 'fetch-arraybuffer';
+        loaderMark('runtime_wasm.fetch_start');
         instantiatePromise = Promise.resolve()
           .then(() => fetchFn(wasmUrl, { credentials: 'same-origin' }))
           .then((resp) => {
+            loaderMark('runtime_wasm.fetch_response');
             if (!resp || resp.ok === false) {
               const status = resp && resp.status !== undefined ? resp.status : 'unknown';
               resp = null;
@@ -6117,6 +6140,7 @@
             const canCompileStreaming =
               typeof wasmNs.compileStreaming === 'function' && isRealResponse && isWasmMime;
             if (canInstantiateStreaming) {
+              instantiatePath = 'instantiate-streaming';
               const streamPromise = wasmNs.instantiateStreaming(Promise.resolve(resp), mergedImports);
               return streamPromise.then(
                 (res) => {
@@ -6135,10 +6159,13 @@
               );
             }
             if (canCompileStreaming) {
+              instantiatePath = 'compile-streaming';
+              loaderMark('runtime_wasm.compile_start', { streaming: true });
               const streamPromise = wasmNs.compileStreaming(Promise.resolve(resp));
               return streamPromise.then(
                 (mod) => {
                   resp = null;
+                  loaderMark('runtime_wasm.compile_end', { streaming: true });
                   recordStreamingCompile();
                   return wasmNs
                     .instantiate(mod, mergedImports)
@@ -9983,6 +10010,7 @@
         return;
       }
       initialHydrationNotified = true;
+      loaderMark('pthread.all_ready', { c: pthreadLoadedCount, spawned: pthreadSpawnedCount });
       releasePreloadedWireBytes();
       if (onInitialPthreadsHydrated) {
         try {
@@ -10009,6 +10037,9 @@
       entry.state = 'loaded';
       entry.loadArgs = null;
       pthreadLoadedCount += 1;
+      if (pthreadLoadedCount <= MAX_PTHREAD_MARKS) {
+        loaderMark('pthread.worker_ready', { c: pthreadLoadedCount, spawned: pthreadSpawnedCount });
+      }
       unloadedActiveCount = Math.max(0, unloadedActiveCount - 1);
       detachMessageObservers(entry);
 
@@ -10022,6 +10053,7 @@
           if (entry.cleanedUp || entry.state !== 'loaded') {
             break;
           }
+          if (isPthreadRunMessage(queued[i][0])) loaderMarkOnce('pthread.first_run_delivered');
           try {
             invokeWorkerPostMessage(origPost, worker, queued[i]);
           } catch {
@@ -10213,6 +10245,8 @@
       }
 
       pthreadSpawnedCount += 1;
+      loaderMarkOnce('pthread.spawn_start');
+      if (pthreadSpawnedCount <= MAX_PTHREAD_MARKS) loaderMark('pthread.spawn', { c: pthreadSpawnedCount });
       pthreadActiveCount += 1;
       unloadedActiveCount += 1;
       if (pthreadActiveCount > pthreadPeakCount) {
@@ -10285,6 +10319,10 @@
             return undefined;
           }
           const argCount = arguments.length;
+          if (isPthreadRunMessage(msg)) {
+            loaderMarkOnce('pthread.first_run_requested');
+            if (entry.state === 'loaded') loaderMarkOnce('pthread.first_run_delivered');
+          }
           if (isPthreadBootstrapControlMessage(msg)) {
             if (argCount <= 1) return origPostMessage.call(worker, msg);
             if (argCount === 2) return origPostMessage.call(worker, msg, transfer);

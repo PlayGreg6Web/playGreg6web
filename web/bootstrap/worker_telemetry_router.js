@@ -1450,9 +1450,47 @@ export function createWorkerTelemetryRouter({
     }
   }
 
+  /**
+   * Loader phase marks (`loader_marks.js`, epoch ms from the coordinator worker) re-based onto this
+   * page's `performance.now()` timeline and exposed as `window.__playgta6LoaderMarks` for the browser
+   * boot runner's probe.
+   */
+  function ingestLoaderMarks(data) {
+    if (!Array.isArray(data.marks) || !windowObj || typeof windowObj !== 'object') {
+      return true;
+    }
+    const perf = windowObj.performance;
+    const origin = perf && Number.isFinite(perf.timeOrigin) ? perf.timeOrigin : 0;
+    const events = [];
+    for (let i = 0; i < data.marks.length && events.length < 256; i += 1) {
+      const m = data.marks[i];
+      if (!m || typeof m !== 'object' || typeof m.n !== 'string' || !Number.isFinite(m.t)) {
+        continue;
+      }
+      const e = { n: m.n.slice(0, 48), t_ms: Math.round((m.t - origin) * 10) / 10 };
+      for (const key of Object.keys(m)) {
+        if (key === 'n' || key === 't') continue;
+        const v = m[key];
+        if (typeof v === 'number' ? Number.isFinite(v) : typeof v === 'boolean' || typeof v === 'string') {
+          e[key] = typeof v === 'string' ? v.slice(0, 64) : v;
+        }
+      }
+      events.push(e);
+    }
+    try {
+      windowObj.__playgta6LoaderMarks = { schema: 1, events };
+    } catch {
+      // A frozen window global must not break worker message routing.
+    }
+    return true;
+  }
+
   function handleWorkerMessage(data) {
     if (!data || typeof data !== 'object' || state.destroyed) {
       return false;
+    }
+    if (data.type === 'loader-marks') {
+      return ingestLoaderMarks(data);
     }
     if (data.type === 'runtime-diagnostics') {
       return ingestIoWorkerTelemetry(data);

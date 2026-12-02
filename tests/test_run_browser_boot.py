@@ -6728,5 +6728,61 @@ class WorkerErrorStopAndWasmMemDigestTests(unittest.TestCase):
         self.assertNotIn("wasm_mem", mt_lines_legacy[0])
 
 
+class LoaderMarksTests(unittest.TestCase):
+    RAW = {
+        "schema": 1,
+        "events": [
+            {"n": "wasm.fetch_start", "t_ms": 100.0, "m": "guest_part_0.wasm"},
+            {"n": "wasm.fetch_response", "t_ms": 130.0, "m": "guest_part_0.wasm", "bytes": 1048576},
+            {"n": "wasm.compile_start", "t_ms": 130.5, "m": "guest_part_0.wasm", "streaming": True, "bytes": 1048576},
+            {"n": "wasm.compile_end", "t_ms": 2130.5, "m": "guest_part_0.wasm", "streaming": True, "bytes": 1048576},
+            {"n": "runtime_wasm.instantiate_start", "t_ms": 2200.0},
+            {"n": "runtime_wasm.instantiate_end", "t_ms": 2700.0, "path": "fetch-arraybuffer"},
+            {"n": "pthread.spawn_start", "t_ms": 3000.0},
+            {"n": "pthread.spawn", "t_ms": 3000.0, "c": 1},
+            {"n": "pthread.spawn", "t_ms": 3010.0, "c": 2},
+            {"n": "pthread.first_run_requested", "t_ms": 3015.0},
+            {"n": "pthread.worker_ready", "t_ms": 3500.0, "c": 1},
+            {"n": "pthread.worker_ready", "t_ms": 3900.0, "c": 2},
+            {"n": "pthread.all_ready", "t_ms": 3900.0, "c": 2},
+            {"n": "pthread.first_run_delivered", "t_ms": 3901.0},
+            {"n": 5, "t_ms": 1.0},
+        ],
+    }
+
+    def test_summary_derives_phase_durations(self) -> None:
+        out = rbb.summarize_loader_marks(self.RAW)
+        assert out is not None
+        mod = out["wasm_modules"]["guest_part_0.wasm"]
+        self.assertTrue(mod["streaming"])
+        self.assertEqual(mod["bytes"], 1048576)
+        self.assertEqual(mod["compile_ms"], 2000.0)
+        self.assertEqual(mod["fetch_response_ms"], 30.0)
+        self.assertEqual(mod["total_ms"], 2030.5)
+        self.assertEqual(out["runtime_wasm"]["instantiate_ms"], 500.0)
+        self.assertEqual(out["runtime_wasm"]["path"], "fetch-arraybuffer")
+        pt = out["pthreads"]
+        self.assertEqual(pt["spawned_count"], 2)
+        self.assertEqual(pt["ready_count"], 2)
+        self.assertEqual(pt["worker_ready_ms_after_spawn_start"], [500.0, 900.0])
+        self.assertEqual(pt["spawn_to_all_ready_ms"], 900.0)
+        self.assertEqual(pt["first_run_delivered_at_ms"], 3901.0)
+        self.assertEqual(len(out["events"]), 14)
+
+    def test_summary_rejects_missing_or_malformed_input(self) -> None:
+        self.assertIsNone(rbb.summarize_loader_marks(None))
+        self.assertIsNone(rbb.summarize_loader_marks({"events": "x"}))
+        self.assertIsNone(rbb.summarize_loader_marks({"events": [{"n": "a"}]}))
+
+    def test_digest_line(self) -> None:
+        line = rbb.format_loader_marks_digest_line(rbb.summarize_loader_marks(self.RAW))
+        assert line is not None
+        self.assertTrue(line.startswith("loader: "))
+        self.assertIn("guest_part_0.wasm[1.0MB, streaming, compile=2000.0ms", line)
+        self.assertIn("runtime.wasm instantiate=500.0ms (fetch-arraybuffer)", line)
+        self.assertIn("ready=2/2 all_ready@3900.0ms", line)
+        self.assertIsNone(rbb.format_loader_marks_digest_line(None))
+
+
 if __name__ == "__main__":
     unittest.main()

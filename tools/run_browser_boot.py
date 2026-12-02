@@ -3306,6 +3306,12 @@ TELEMETRY_PROBE_JS = r"""(() => {
       gpuHangRecovery = ghr;
     }
   } catch {}
+  let loaderMarks = null;
+  try {
+    if (window.__playgta6LoaderMarks && typeof window.__playgta6LoaderMarks === 'object') {
+      loaderMarks = JSON.parse(JSON.stringify(window.__playgta6LoaderMarks));
+    }
+  } catch {}
   let bridgeStats = null;
   try {
     const app = window.playgta6App;
@@ -3348,6 +3354,7 @@ TELEMETRY_PROBE_JS = r"""(() => {
     rendererMemory,
     gpuHangRecovery,
     bridgeStats,
+    loaderMarks,
     hud: {
       stage: safeText('hud-boot-stage'),
       status: safeText('hud-status'),
@@ -5070,6 +5077,231 @@ def _extract_opfs_telemetry(
         "opfsHitRatePct": hit_rate_pct,
         "bytesFromOpfs": bytes_from_opfs,
     }
+
+
+LOADER_MARKS_MAX_EVENTS = 256
+LOADER_MARKS_MAX_WORKER_READY = 64
+
+
+def _loader_mark_ms(event: Mapping[str, Any]) -> float | None:
+    raw = event.get("t_ms")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return round(max(0.0, float(raw)), 1)
+
+
+def summarize_loader_marks(raw: Any) -> dict[str, Any] | None:
+    """Fold `window.__playgta6LoaderMarks` (web/workers/loader_marks.js, page-timeline ms) into a browser-phase breakdown.
+
+    Returns `{events, wasm_modules, runtime_wasm, runtime_js_load_ms, create_module_ms, pthreads}`. `*_at_ms` fields
+    are page `performance.now()` timestamps, `*_ms` fields are durations. A streaming compile overlaps the download,
+    so its fetch time is part of `compile_ms`.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    raw_events = raw.get("events")
+    if not isinstance(raw_events, list):
+        return None
+    events: list[dict[str, Any]] = []
+    for item in raw_events[:LOADER_MARKS_MAX_EVENTS]:
+        if not isinstance(item, Mapping) or not isinstance(item.get("n"), str):
+            continue
+        at = _loader_mark_ms(item)
+        if at is None:
+            continue
+        event: dict[str, Any] = {"n": sanitize_text(item["n"])[:48], "t_ms": at}
+        for key, value in item.items():
+            if key in ("n", "t_ms") or not isinstance(key, str) or len(key) > 24:
+                continue
+            if isinstance(value, bool):
+                event[key] = value
+            elif isinstance(value, (int, float)) and math.isfinite(value):
+                event[key] = round(float(value), 1) if isinstance(value, float) else value
+            elif isinstance(value, str):
+                event[key] = sanitize_text(value)[:64]
+        events.append(event)
+    if not events:
+        return None
+    events.sort(key=lambda e: e["t_ms"])
+
+    def first(name: str, module: str | None = None) -> Mapping[str, Any] | None:
+        for e in events:
+            if e["n"] == name and (module is None or e.get("m") == module):
+                return e
+        return None
+
+    def dur(a: Mapping[str, Any] | None, b: Mapping[str, Any] | None) -> float | None:
+        if a is None or b is None:
+            return None
+        return round(max(0.0, b["t_ms"] - a["t_ms"]), 1)
+
+    out: dict[str, Any] = {"events": events}
+
+    modules: dict[str, dict[str, Any]] = {}
+    for e in events:
+        module = e.get("m")
+        if e["n"].startswith("wasm.") and isinstance(module, str) and module:
+            modules.setdefault(module, {})
+    for module, entry in modules.items():
+        fetch_start = first("wasm.fetch_start", module)
+        fetch_response = first("wasm.fetch_response", module)
+        fetch_end = first("wasm.fetch_end", module)
+        compile_start = first("wasm.compile_start", module)
+        compile_end = first("wasm.compile_end", module)
+        for key, ev in (
+            ("fetch_start_at_ms", fetch_start),
+            ("fetch_response_at_ms", fetch_response),
+            ("fetch_end_at_ms", fetch_end),
+            ("compile_start_at_ms", compile_start),
+            ("compile_end_at_ms", compile_end),
+        ):
+            if ev is not None:
+                entry[key] = ev["t_ms"]
+        ref = compile_end or compile_start
+        if ref is not None and isinstance(ref.get("streaming"), bool):
+            entry["streaming"] = ref["streaming"]
+        size = next(
+            (
+                int(ev["bytes"])
+                for ev in (compile_end, fetch_end, fetch_response, compile_start)
+                if ev is not None and isinstance(ev.get("bytes"), (int, float)) and ev["bytes"] > 0
+            ),
+            None,
+        )
+        if size is not None:
+            entry["bytes"] = size
+        for key, value in (
+            ("fetch_ms", dur(fetch_start, fetch_end)),
+            ("fetch_response_ms", dur(fetch_start, fetch_response)),
+            ("compile_ms", dur(compile_start, compile_end)),
+            ("total_ms", dur(fetch_start or compile_start, compile_end)),
+        ):
+            if value is not None:
+                entry[key] = value
+    if modules:
+        out["wasm_modules"] = modules
+
+    runtime_wasm: dict[str, Any] = {}
+    for key, name in (
+        ("fetch_start_at_ms", "runtime_wasm.fetch_start"),
+        ("fetch_response_at_ms", "runtime_wasm.fetch_response"),
+        ("compile_start_at_ms", "runtime_wasm.compile_start"),
+        ("compile_end_at_ms", "runtime_wasm.compile_end"),
+        ("instantiate_start_at_ms", "runtime_wasm.instantiate_start"),
+        ("instantiate_end_at_ms", "runtime_wasm.instantiate_end"),
+    ):
+        ev = first(name)
+        if ev is not None:
+            runtime_wasm[key] = ev["t_ms"]
+    inst_end = first("runtime_wasm.instantiate_end")
+    if inst_end is not None and isinstance(inst_end.get("path"), str):
+        runtime_wasm["path"] = inst_end["path"]
+    inst_ms = dur(first("runtime_wasm.instantiate_start"), inst_end)
+    if inst_ms is not None:
+        runtime_wasm["instantiate_ms"] = inst_ms
+    if runtime_wasm:
+        out["runtime_wasm"] = runtime_wasm
+
+    js_ms = dur(first("runtime_js.load_start"), first("runtime_js.load_end"))
+    if js_ms is not None:
+        out["runtime_js_load_ms"] = js_ms
+    create_start = first("runtime_module.create_start")
+    create_end = first("runtime_module.create_end")
+    create_ms = dur(create_start, create_end)
+    if create_ms is not None:
+        out["create_module_ms"] = create_ms
+    if create_start is not None:
+        out["create_module_start_at_ms"] = create_start["t_ms"]
+    if create_end is not None:
+        out["create_module_end_at_ms"] = create_end["t_ms"]
+
+    pthreads: dict[str, Any] = {}
+    spawn_start = first("pthread.spawn_start")
+    ready = [e for e in events if e["n"] == "pthread.worker_ready"][:LOADER_MARKS_MAX_WORKER_READY]
+    all_ready = first("pthread.all_ready")
+    run_requested = first("pthread.first_run_requested")
+    run_delivered = first("pthread.first_run_delivered")
+    if spawn_start is not None:
+        pthreads["spawn_start_at_ms"] = spawn_start["t_ms"]
+        spawned = [e for e in events if e["n"] == "pthread.spawn"]
+        if spawned:
+            pthreads["spawned_count"] = int(max(e.get("c", 0) for e in spawned))
+            pthreads["last_spawn_at_ms"] = spawned[-1]["t_ms"]
+    if ready:
+        pthreads["ready_count"] = len(ready)
+        pthreads["first_ready_at_ms"] = ready[0]["t_ms"]
+        pthreads["last_ready_at_ms"] = ready[-1]["t_ms"]
+        base = spawn_start["t_ms"] if spawn_start is not None else ready[0]["t_ms"]
+        pthreads["worker_ready_ms_after_spawn_start"] = [round(max(0.0, e["t_ms"] - base), 1) for e in ready]
+    if all_ready is not None:
+        pthreads["all_ready_at_ms"] = all_ready["t_ms"]
+        spawn_to_ready = dur(spawn_start, all_ready)
+        if spawn_to_ready is not None:
+            pthreads["spawn_to_all_ready_ms"] = spawn_to_ready
+    if run_requested is not None:
+        pthreads["first_run_requested_at_ms"] = run_requested["t_ms"]
+    if run_delivered is not None:
+        pthreads["first_run_delivered_at_ms"] = run_delivered["t_ms"]
+    if pthreads:
+        out["pthreads"] = pthreads
+    return out
+
+
+def _extract_loader_marks(
+    session: BrowserSessionResult,
+    probe: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Loader phase marks (wasm fetch/compile/instantiate, pthread pool) from the latest probe, if the page reported any."""
+    probe_map = probe if isinstance(probe, Mapping) else (
+        session.final_probe if isinstance(session.final_probe, Mapping) else {}
+    )
+    return summarize_loader_marks(probe_map.get("loaderMarks"))
+
+
+def format_loader_marks_digest_line(marks: Mapping[str, Any] | None) -> str | None:
+    """One-line digest of `summarize_loader_marks` output (timestamps on the page timeline, in ms)."""
+    if not isinstance(marks, Mapping):
+        return None
+    parts: list[str] = []
+    js_ms = marks.get("runtime_js_load_ms")
+    if js_ms is not None:
+        parts.append(f"runtime.js={js_ms}ms")
+    modules = marks.get("wasm_modules")
+    if isinstance(modules, Mapping):
+        for name, entry in modules.items():
+            if not isinstance(entry, Mapping):
+                continue
+            bits: list[str] = []
+            if entry.get("bytes"):
+                bits.append(f"{round(entry['bytes'] / (1024.0 * 1024.0), 1)}MB")
+            if "streaming" in entry:
+                bits.append("streaming" if entry["streaming"] else "non-streaming")
+            for label, key in (("fetch", "fetch_ms"), ("compile", "compile_ms"), ("total", "total_ms")):
+                if entry.get(key) is not None:
+                    bits.append(f"{label}={entry[key]}ms")
+            if entry.get("compile_end_at_ms") is not None:
+                bits.append(f"done@{entry['compile_end_at_ms']}ms")
+            parts.append(f"{name}[{', '.join(bits)}]")
+    rt = marks.get("runtime_wasm")
+    if isinstance(rt, Mapping) and rt.get("instantiate_ms") is not None:
+        parts.append(
+            f"runtime.wasm instantiate={rt['instantiate_ms']}ms ({rt.get('path', '?')}) "
+            f"done@{rt.get('instantiate_end_at_ms')}ms"
+        )
+    if marks.get("create_module_ms") is not None:
+        parts.append(f"create_module={marks['create_module_ms']}ms")
+    pt = marks.get("pthreads")
+    if isinstance(pt, Mapping):
+        if pt.get("spawn_start_at_ms") is not None:
+            all_ready = f"all_ready@{pt['all_ready_at_ms']}ms" if pt.get("all_ready_at_ms") is not None else "all_ready=never"
+            parts.append(
+                f"pthreads spawn@{pt['spawn_start_at_ms']}ms "
+                f"ready={pt.get('ready_count', 0)}/{pt.get('spawned_count', '?')} {all_ready}"
+            )
+        if pt.get("first_run_delivered_at_ms") is not None:
+            parts.append(f"first_guest_thread_run@{pt['first_run_delivered_at_ms']}ms")
+    return f"loader: {'; '.join(parts)}" if parts else None
+
 
 
 def sanitize_audio_context_state(raw: Any) -> str | None:
@@ -7314,6 +7546,7 @@ def build_boot_report(
     effective_audio_frames_drained = effective_audio_metrics["audio_frames_drained"]
     effective_audio_obj = _build_audio_summary_object(effective_audio_metrics)
     effective_opfs = _extract_opfs_telemetry(session, probe)
+    effective_loader_marks = _extract_loader_marks(session, probe)
     effective_gpu_memory = _extract_gpu_memory_stats(session, probe)
     effective_renderer_memory = _extract_renderer_memory_stats(
         session,
@@ -7482,6 +7715,8 @@ def build_boot_report(
         summary["audio"] = dict(effective_audio_obj)
     if effective_opfs is not None:
         summary["opfs"] = dict(effective_opfs)
+    if effective_loader_marks is not None:
+        summary["loader_marks"] = effective_loader_marks
     if effective_gpu_memory is not None:
         summary["gpu_memory"] = dict(effective_gpu_memory)
     if effective_renderer_memory is not None:
@@ -7587,6 +7822,8 @@ def build_boot_report(
         report["audio"] = dict(effective_audio_obj)
     if effective_opfs is not None:
         report["opfs"] = dict(effective_opfs)
+    if effective_loader_marks is not None:
+        report["loader_marks"] = effective_loader_marks
     if effective_gpu_memory is not None:
         report["gpu_memory"] = dict(effective_gpu_memory)
     if effective_renderer_memory is not None:
@@ -7727,6 +7964,7 @@ def build_telemetry_payload(
         present_count=present_count,
     )
     effective_opfs = _extract_opfs_telemetry(session, probe)
+    effective_loader_marks = _extract_loader_marks(session, probe)
     effective_gpu_memory = _extract_gpu_memory_stats(session, probe)
     effective_renderer_memory = _extract_renderer_memory_stats(
         session,
@@ -7803,6 +8041,8 @@ def build_telemetry_payload(
         summary["audio"] = dict(effective_audio_obj)
     if effective_opfs is not None:
         summary["opfs"] = dict(effective_opfs)
+    if effective_loader_marks is not None:
+        summary["loader_marks"] = effective_loader_marks
     if effective_gpu_memory is not None:
         summary["gpu_memory"] = dict(effective_gpu_memory)
     if effective_renderer_memory is not None:
@@ -7899,6 +8139,8 @@ def build_telemetry_payload(
         telemetry_payload["audio"] = dict(effective_audio_obj)
     if effective_opfs is not None:
         telemetry_payload["opfs"] = dict(effective_opfs)
+    if effective_loader_marks is not None:
+        telemetry_payload["loader_marks"] = effective_loader_marks
     if effective_gpu_memory is not None:
         telemetry_payload["gpu_memory"] = dict(effective_gpu_memory)
     if effective_renderer_memory is not None:
@@ -8255,6 +8497,12 @@ def digest(
             f"hit_rate={rate_str}, "
             f"bytes_from_opfs={opfs.get('bytesFromOpfs', 0)}"
         )
+
+    loader_marks_line = format_loader_marks_digest_line(
+        report.get("loader_marks") if isinstance(report.get("loader_marks"), Mapping) else summary.get("loader_marks")
+    )
+    if loader_marks_line:
+        lines.append(loader_marks_line)
 
     gpu_memory = report.get("gpu_memory") if isinstance(report.get("gpu_memory"), Mapping) else (
         summary.get("gpu_memory") if isinstance(summary.get("gpu_memory"), Mapping) else None

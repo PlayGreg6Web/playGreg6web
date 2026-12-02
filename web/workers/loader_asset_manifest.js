@@ -1820,6 +1820,11 @@
    * Falls back cleanly to `response.arrayBuffer()` + `WebAssembly.compile(bytes)` and
    * immediately drops all raw wire-byte references once compilation settles.
    */
+  function loaderMark(name, detail) {
+    const marks = root && root.PlayGta6LoaderMarks;
+    if (marks) marks.mark(name, detail);
+  }
+
   async function compileWasmModuleStreaming(source, options = {}) {
     const safeOpts = options && typeof options === 'object' ? options : {};
     const wasmNs =
@@ -1876,10 +1881,13 @@
         }
       }
       let mod;
+      const directMarkName = extractWasmBasename(moduleNameHint) || moduleNameHint;
+      loaderMark('wasm.compile_start', { m: directMarkName, streaming: false, bytes: byteLength });
       try {
         const compilePromise = wasmNs.compile(localBytes);
         localBytes = null;
         mod = await compilePromise;
+        loaderMark('wasm.compile_end', { m: directMarkName, streaming: false, bytes: byteLength });
       } finally {
         localBytes = null;
         releaseOwnerSlot();
@@ -1912,6 +1920,7 @@
       if (safeOpts.signal) {
         fetchInit.signal = safeOpts.signal;
       }
+      loaderMark('wasm.fetch_start', { m: sourceUrlHint });
       resp = await fetchFn(cleanSourceUrl, fetchInit);
     } else if (resp && typeof resp.then === 'function') {
       resp = await resp;
@@ -1936,6 +1945,11 @@
       (typeof safeOpts.moduleName === 'string' && safeOpts.moduleName) ||
       (resp && typeof resp.url === 'string' && resp.url) ||
       sourceUrlHint;
+    const markModuleName = extractWasmBasename(effectiveModuleName) || effectiveModuleName;
+    loaderMark('wasm.fetch_response', {
+      m: markModuleName,
+      bytes: declaredByteLength !== null ? declaredByteLength : 0,
+    });
     const isRealResponse =
       typeof Response === 'undefined' ||
       resp instanceof Response ||
@@ -1951,8 +1965,18 @@
         recordSideModuleByteSize(effectiveModuleName, declaredByteLength, safeOpts.reportFn);
       }
       try {
+        loaderMark('wasm.compile_start', {
+          m: markModuleName,
+          streaming: true,
+          bytes: declaredByteLength !== null ? declaredByteLength : 0,
+        });
         const mod = await wasmNs.compileStreaming(Promise.resolve(resp));
         resp = null;
+        loaderMark('wasm.compile_end', {
+          m: markModuleName,
+          streaming: true,
+          bytes: declaredByteLength !== null ? declaredByteLength : 0,
+        });
         wasmMemoryTelemetry.streamingCompiles += 1;
         return {
           module: mod,
@@ -1972,6 +1996,7 @@
     let wireBytes = await resp.arrayBuffer();
     resp = null;
     const byteLength = wireBytes && typeof wireBytes.byteLength === 'number' ? wireBytes.byteLength : 0;
+    loaderMark('wasm.fetch_end', { m: markModuleName, bytes: byteLength });
     if (byteLength > 0) {
       trackWireBytesInFlightDelta(byteLength);
       if (effectiveModuleName) {
@@ -1979,10 +2004,12 @@
       }
     }
     let mod;
+    loaderMark('wasm.compile_start', { m: markModuleName, streaming: false, bytes: byteLength });
     try {
       const compilePromise = wasmNs.compile(wireBytes);
       wireBytes = null;
       mod = await compilePromise;
+      loaderMark('wasm.compile_end', { m: markModuleName, streaming: false, bytes: byteLength });
     } finally {
       wireBytes = null;
       if (byteLength > 0) {
