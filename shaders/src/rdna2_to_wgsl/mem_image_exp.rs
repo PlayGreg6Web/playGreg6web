@@ -1,8 +1,9 @@
 
 use naga::{
-    BinaryOperator, Expression, Function, FunctionArgument, FunctionResult, GlobalVariable, Handle,
-    ImageQuery, Literal, MathFunction, SampleLevel, Scalar, ScalarKind, Span, Statement,
-    SwitchCase, SwitchValue, SwizzleComponent, Type, TypeInner, VectorSize,
+    BinaryOperator, Binding, BuiltIn, Expression, Function, FunctionArgument, FunctionResult,
+    GlobalVariable, Handle, ImageQuery, Literal, MathFunction, SampleLevel, Scalar, ScalarKind,
+    Span, Statement, SwitchCase, SwitchValue, SwizzleComponent, Type, TypeInner, UnaryOperator,
+    VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -147,6 +148,521 @@ impl IrEmitter {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn unpack_mimg_int_coords(
+        &mut self,
+        dim: u8,
+        uv_off: u8,
+        has_lod: bool,
+        a16: bool,
+        nsize: u8,
+        vaddr: u8,
+        nsa_vaddrs: &[u8; 12],
+    ) -> (
+        Handle<Expression>,
+        Handle<Expression>,
+        Option<Handle<Expression>>,
+        Handle<Expression>,
+    ) {
+        if a16 {
+            return self.unpack_mimg_a16_int_coords(
+                dim, uv_off, has_lod, nsize, vaddr, nsa_vaddrs,
+            );
+        }
+        let load_i32 = |emitter: &mut Self, delta: u8| -> Handle<Expression> {
+            match uv_off
+                .checked_add(delta)
+                .and_then(|idx| mimg_addr_vgpr(vaddr, nsize, nsa_vaddrs, idx))
+            {
+                Some(reg) => {
+                    let f = emitter.load_vgpr_f32(reg);
+                    emitter.bitcast_f32_to_i32(f)
+                }
+                None => emitter.lit_i32(0),
+            }
+        };
+        let ix = load_i32(self, 0);
+        match dim & 0x7 {
+            0 => {
+                // 1D: addr0 = x, addr1 = mip (when has_lod)
+                let iy = self.lit_i32(0);
+                let level = if has_lod {
+                    load_i32(self, 1)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, None, level)
+            }
+            4 => {
+                // 1DArray: addr0 = x, addr1 = layer, addr2 = mip (when has_lod)
+                let iy = self.lit_i32(0);
+                let layer = load_i32(self, 1);
+                let level = if has_lod {
+                    load_i32(self, 2)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, Some(layer), level)
+            }
+            1 | 6 => {
+                // 2D / 2DMsaa: addr0 = x, addr1 = y, addr2 = mip (when has_lod)
+                let iy = load_i32(self, 1);
+                let level = if has_lod {
+                    load_i32(self, 2)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, None, level)
+            }
+            _ => {
+                // 3D / Cube / 2DArray / CubeArray: addr0 = x, addr1 = y, addr2 = z/layer, addr3 = mip
+                let iy = load_i32(self, 1);
+                let iz_or_layer = load_i32(self, 2);
+                let level = if has_lod {
+                    load_i32(self, 3)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, Some(iz_or_layer), level)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unpack_mimg_a16_float_coords(
+        &mut self,
+        dim: u8,
+        uv_base: Option<u8>,
+        has_lod: bool,
+        nsize: u8,
+        vaddr: u8,
+        nsa_vaddrs: &[u8; 12],
+    ) -> (
+        Handle<Expression>,
+        Handle<Expression>,
+        Option<Handle<Expression>>,
+        Option<Handle<Expression>>,
+    ) {
+        let unpack_pair = |emitter: &mut Self, delta: u8| -> Handle<Expression> {
+            match uv_base
+                .and_then(|b| b.checked_add(delta))
+                .and_then(|idx| mimg_addr_vgpr(vaddr, nsize, nsa_vaddrs, idx))
+            {
+                Some(reg) => {
+                    let raw_f = emitter.load_vgpr_f32(reg);
+                    let raw_u = emitter.bitcast_f32_to_u32(raw_f);
+                    emitter.emit_expr(Expression::Math {
+                        fun: MathFunction::Unpack2x16float,
+                        arg: raw_u,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    })
+                }
+                None => {
+                    let z = emitter.lit_f32(0.0);
+                    emitter.emit_expr(Expression::Compose {
+                        ty: emitter.types.vec2_f32_ty,
+                        components: vec![z, z],
+                    })
+                }
+            }
+        };
+        let p0 = unpack_pair(self, 0);
+        let p0_lo = self.emit_expr(Expression::AccessIndex { base: p0, index: 0 });
+        let p0_hi = self.emit_expr(Expression::AccessIndex { base: p0, index: 1 });
+        match dim & 0x7 {
+            0 => {
+                // 1D: p0 = (u, lod?)
+                let v = self.lit_f32(0.0);
+                let lod = has_lod.then_some(p0_hi);
+                (p0_lo, v, None, lod)
+            }
+            4 => {
+                // 1DArray: p0 = (u, slice), p1.lo = lod (when has_lod)
+                let v = self.lit_f32(0.0);
+                let lod = if has_lod {
+                    let p1 = unpack_pair(self, 1);
+                    Some(self.emit_expr(Expression::AccessIndex { base: p1, index: 0 }))
+                } else {
+                    None
+                };
+                (p0_lo, v, Some(p0_hi), lod)
+            }
+            1 | 6 => {
+                // 2D / 2DMsaa: p0 = (u, v), p1.lo = lod (when has_lod)
+                let lod = if has_lod {
+                    let p1 = unpack_pair(self, 1);
+                    Some(self.emit_expr(Expression::AccessIndex { base: p1, index: 0 }))
+                } else {
+                    None
+                };
+                (p0_lo, p0_hi, None, lod)
+            }
+            _ => {
+                // 3D / Cube / 2DArray / CubeArray: p0 = (u, v), p1 = (w/face/slice, lod?)
+                let p1 = unpack_pair(self, 1);
+                let w = self.emit_expr(Expression::AccessIndex { base: p1, index: 0 });
+                let lod = if has_lod {
+                    Some(self.emit_expr(Expression::AccessIndex { base: p1, index: 1 }))
+                } else {
+                    None
+                };
+                (p0_lo, p0_hi, Some(w), lod)
+            }
+        }
+    }
+
+    /// Decode AMD GFX10.3 `SQ_RSRC_IMG_CUBE` 3rd coordinate `w` into `(face_u, slice_i)`.
+    ///
+    /// On RDNA2 sampler MIMG ops, `v_cubeid_f32` produces `face` in `0..=5` (`+X, -X, +Y, -Y, +Z, -Z`),
+    /// and `TextureCubeArray` packs `w = 8.0 * array_slice + face` (3-bit face `[2:0]`, slice `[31:3]`).
+    /// Clamping `floor(w)` into `[0.0, 16777215.0]` before `u32` conversion guarantees safe WGSL
+    /// const-eval and runtime behavior.
+    fn emit_rdna2_cube_face_and_slice(
+        &mut self,
+        w: Handle<Expression>,
+    ) -> (Handle<Expression>, Handle<Expression>) {
+        let w_floor = self.emit_expr(Expression::Math {
+            fun: MathFunction::Floor,
+            arg: w,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        });
+        let lo = self.lit_f32(0.0);
+        let hi = self.lit_f32(16_777_215.0);
+        let w_clamped = self.emit_expr(Expression::Math {
+            fun: MathFunction::Clamp,
+            arg: w_floor,
+            arg1: Some(lo),
+            arg2: Some(hi),
+            arg3: None,
+        });
+        let w_u = self.emit_expr(Expression::As {
+            expr: w_clamped,
+            kind: ScalarKind::Uint,
+            convert: Some(4),
+        });
+        let mask7 = self.lit_u32(7);
+        let face_u = self.emit_bin(BinaryOperator::And, w_u, mask7);
+        let sh3 = self.lit_u32(3);
+        let slice_u = self.emit_bin(BinaryOperator::ShiftRight, w_u, sh3);
+        let slice_i = self.emit_expr(Expression::As {
+            expr: slice_u,
+            kind: ScalarKind::Sint,
+            convert: Some(4),
+        });
+        (face_u, slice_i)
+    }
+
+    /// Map RDNA2 cubemap face (`face_u` in `0..=5`) and signed face coordinates `(s, t)` to a 3D
+    /// direction vector (when `is_position == true`, major axis `+/-1.0`) or 3D direction gradient
+    /// (when `is_position == false`, major axis `0.0`).
+    ///
+    /// Exact algebraic inverse of `v_cube{id,sc,tc,ma}_f32` in `alu_vector.rs` and D3D12/WebGPU:
+    ///   0 (+X): (+m, -t, -s)
+    ///   1 (-X): (-m, -t, +s)
+    ///   2 (+Y): (+s, +m, +t)
+    ///   3 (-Y): (+s, -m, -t)
+    ///   4 (+Z): (+s, -t, +m)
+    ///   5 (-Z): (-s, -t, -m)
+    fn emit_rdna2_cube_face_vec(
+        &mut self,
+        face_u: Handle<Expression>,
+        s: Handle<Expression>,
+        t: Handle<Expression>,
+        is_position: bool,
+    ) -> Handle<Expression> {
+        let neg_s = self.emit_expr(Expression::Unary {
+            op: UnaryOperator::Negate,
+            expr: s,
+        });
+        let neg_t = self.emit_expr(Expression::Unary {
+            op: UnaryOperator::Negate,
+            expr: t,
+        });
+        let (pos_m, neg_m) = if is_position {
+            (self.lit_f32(1.0), self.lit_f32(-1.0))
+        } else {
+            let zero = self.lit_f32(0.0);
+            (zero, zero)
+        };
+        let c0 = self.lit_u32(0);
+        let c1 = self.lit_u32(1);
+        let c2 = self.lit_u32(2);
+        let c3 = self.lit_u32(3);
+        let c4 = self.lit_u32(4);
+        let is_f0 = self.emit_bin(BinaryOperator::Equal, face_u, c0);
+        let is_f1 = self.emit_bin(BinaryOperator::Equal, face_u, c1);
+        let is_f2 = self.emit_bin(BinaryOperator::Equal, face_u, c2);
+        let is_f3 = self.emit_bin(BinaryOperator::Equal, face_u, c3);
+        let is_f4 = self.emit_bin(BinaryOperator::Equal, face_u, c4);
+        let le_f4 = self.emit_bin(BinaryOperator::LessEqual, face_u, c4);
+
+        // dx: 0->+m, 1->-m, 2/3/4->+s, 5->-s
+        let x_2345 = self.emit_select(le_f4, s, neg_s);
+        let x_1 = self.emit_select(is_f1, neg_m, x_2345);
+        let dx = self.emit_select(is_f0, pos_m, x_1);
+
+        // dy: 2->+m, 3->-m, 0/1/4/5->-t
+        let y_3 = self.emit_select(is_f3, neg_m, neg_t);
+        let dy = self.emit_select(is_f2, pos_m, y_3);
+
+        // dz: 0->-s, 1->+s, 2->+t, 3->-t, 4->+m, 5->-m
+        let z_45 = self.emit_select(is_f4, pos_m, neg_m);
+        let z_3 = self.emit_select(is_f3, neg_t, z_45);
+        let z_2 = self.emit_select(is_f2, t, z_3);
+        let z_1 = self.emit_select(is_f1, s, z_2);
+        let dz = self.emit_select(is_f0, neg_s, z_1);
+
+        self.emit_expr(Expression::Compose {
+            ty: self.types.vec3_f32_ty,
+            components: vec![dx, dy, dz],
+        })
+    }
+
+    fn reconstruct_rdna2_cube_dir(
+        &mut self,
+        u: Handle<Expression>,
+        v: Handle<Expression>,
+        face_u: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let bias = self.lit_f32(1.5);
+        let two = self.lit_f32(2.0);
+        let u_centered = self.emit_bin(BinaryOperator::Subtract, u, bias);
+        let v_centered = self.emit_bin(BinaryOperator::Subtract, v, bias);
+        let s = self.emit_bin(BinaryOperator::Multiply, u_centered, two);
+        let t = self.emit_bin(BinaryOperator::Multiply, v_centered, two);
+        self.emit_rdna2_cube_face_vec(face_u, s, t, true)
+    }
+
+    fn reconstruct_rdna2_cube_grad(
+        &mut self,
+        face_u: Handle<Expression>,
+        du: Handle<Expression>,
+        dv: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let two = self.lit_f32(2.0);
+        let ds = self.emit_bin(BinaryOperator::Multiply, du, two);
+        let dt = self.emit_bin(BinaryOperator::Multiply, dv, two);
+        self.emit_rdna2_cube_face_vec(face_u, ds, dt, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn translate_image_get_resinfo(
+        &mut self,
+        inst_idx: usize,
+        dmask: u8,
+        dim: u8,
+        a16: bool,
+        d16: bool,
+        nsize: u8,
+        vaddr: u8,
+        nsa_vaddrs: &[u8; 12],
+        vdata: u8,
+        srsrc: u8,
+    ) -> bool {
+        #[derive(Clone, Copy)]
+        enum ResinfoTarget {
+            Sampled {
+                global: Handle<GlobalVariable>,
+                dim: TexDim,
+            },
+            Storage {
+                global: Handle<GlobalVariable>,
+                dim: TexDim,
+            },
+        }
+
+        let target = if let Some(&key) = self.inst_tex_keys.get(&inst_idx)
+            && let Some(&(global, td, _)) = self.tex_globals.get(&key)
+        {
+            Some(ResinfoTarget::Sampled { global, dim: td })
+        } else if let Some(&key) = self.inst_storage_tex_keys.get(&inst_idx)
+            && let Some(&(global, td)) = self.storage_tex_globals.get(&key)
+        {
+            Some(ResinfoTarget::Storage { global, dim: td })
+        } else if let Some(&(global, td, _)) = self.tex_globals.get(&ResourceKey::RawSlot(srsrc)) {
+            Some(ResinfoTarget::Sampled { global, dim: td })
+        } else if let Some(&(global, td)) =
+            self.storage_tex_globals.get(&ResourceKey::RawSlot(srsrc))
+        {
+            Some(ResinfoTarget::Storage { global, dim: td })
+        } else {
+            // Fallback when descriptor origin analysis did not attach `inst_tex_keys` for `0x0E`:
+            // resolve uniquely if exactly one matching-dimension (or sole) texture exists.
+            let want_sampled = TexDim::from_mimg_dim(dim);
+            let want_storage = TexDim::from_storage_mimg_dim(dim);
+            let mut matched: Option<ResinfoTarget> = None;
+            let mut match_count = 0usize;
+            for &(global, td, _) in self.tex_globals.values() {
+                if td == want_sampled {
+                    matched = Some(ResinfoTarget::Sampled { global, dim: td });
+                    match_count += 1;
+                }
+            }
+            for &(global, td) in self.storage_tex_globals.values() {
+                if td == want_storage {
+                    matched = Some(ResinfoTarget::Storage { global, dim: td });
+                    match_count += 1;
+                }
+            }
+            if match_count == 1 {
+                matched
+            } else if self.tex_globals.len() + self.storage_tex_globals.len() == 1 {
+                if let Some(&(global, td, _)) = self.tex_globals.values().next() {
+                    Some(ResinfoTarget::Sampled { global, dim: td })
+                } else {
+                    self.storage_tex_globals
+                        .values()
+                        .next()
+                        .map(|&(global, td)| ResinfoTarget::Storage { global, dim: td })
+                }
+            } else {
+                None
+            }
+        };
+
+        let Some(target) = target else {
+            return false;
+        };
+        let (tex_global, tex_dim, is_storage) = match target {
+            ResinfoTarget::Sampled { global, dim } => (global, dim, false),
+            ResinfoTarget::Storage { global, dim } => (global, dim, true),
+        };
+
+        let image = self.raw_expr(Expression::GlobalVariable(tex_global));
+        let eff_mask = match dmask & 0xF {
+            0 => 0xF,
+            m => m,
+        };
+        let needs_size =
+            (eff_mask & 0b0011) != 0 || ((eff_mask & 0b0100) != 0 && tex_dim == TexDim::D3);
+        let dims = if needs_size {
+            let level = if is_storage {
+                None
+            } else {
+                let raw_lod = match mimg_addr_vgpr(vaddr, nsize, nsa_vaddrs, 0) {
+                    Some(reg) => {
+                        let f = self.load_vgpr_f32(reg);
+                        let u = self.bitcast_f32_to_u32(f);
+                        if a16 {
+                            let mask16 = self.lit_u32(0xFFFF);
+                            self.emit_bin(BinaryOperator::And, u, mask16)
+                        } else {
+                            u
+                        }
+                    }
+                    None => self.lit_u32(0),
+                };
+                Some(raw_lod)
+            };
+            Some(self.emit_expr(Expression::ImageQuery {
+                image,
+                query: ImageQuery::Size { level },
+            }))
+        } else {
+            None
+        };
+
+        let mut comp_vals: [Option<Handle<Expression>>; 4] = [None; 4];
+        if (eff_mask & 0b0001) != 0 {
+            let d = dims.expect("dims emitted for width");
+            comp_vals[0] = Some(self.emit_expr(Expression::AccessIndex { base: d, index: 0 }));
+        }
+        if (eff_mask & 0b0010) != 0 {
+            let d = dims.expect("dims emitted for height");
+            comp_vals[1] = Some(self.emit_expr(Expression::AccessIndex { base: d, index: 1 }));
+        }
+        if (eff_mask & 0b0100) != 0 {
+            let depth = match tex_dim {
+                TexDim::D3 => {
+                    let d = dims.expect("dims emitted for 3D depth");
+                    self.emit_expr(Expression::AccessIndex { base: d, index: 2 })
+                }
+                TexDim::D2Array => self.emit_expr(Expression::ImageQuery {
+                    image,
+                    query: ImageQuery::NumLayers,
+                }),
+                TexDim::CubeArray => {
+                    let layers = self.emit_expr(Expression::ImageQuery {
+                        image,
+                        query: ImageQuery::NumLayers,
+                    });
+                    if is_storage {
+                        // Storage cube-arrays are lowered as `texture_storage_2d_array` where
+                        // `textureNumLayers` already reports total face layers.
+                        layers
+                    } else {
+                        // AMD RDNA2 `image_get_resinfo` reports `6 * num_cubes` for cube arrays.
+                        let six = self.lit_u32(6);
+                        self.emit_bin(BinaryOperator::Multiply, layers, six)
+                    }
+                }
+                TexDim::Cube => {
+                    if is_storage {
+                        self.emit_expr(Expression::ImageQuery {
+                            image,
+                            query: ImageQuery::NumLayers,
+                        })
+                    } else {
+                        self.lit_u32(6)
+                    }
+                }
+                TexDim::D2 => self.lit_u32(1),
+            };
+            comp_vals[2] = Some(depth);
+        }
+        if (eff_mask & 0b1000) != 0 {
+            let levels = if is_storage {
+                self.lit_u32(1)
+            } else {
+                self.emit_expr(Expression::ImageQuery {
+                    image,
+                    query: ImageQuery::NumLevels,
+                })
+            };
+            comp_vals[3] = Some(levels);
+        }
+
+        if d16 {
+            let mut selected: [Option<Handle<Expression>>; 4] = [None; 4];
+            let mut selected_len = 0usize;
+            for val in comp_vals.into_iter().flatten() {
+                selected[selected_len] = Some(val);
+                selected_len += 1;
+            }
+            for (pair_idx, chunk) in selected[..selected_len].chunks(2).enumerate() {
+                let dst_offset = pair_idx as u8;
+                if checked_vgpr_reg(vdata, dst_offset).is_none() {
+                    break;
+                }
+                let mask16 = self.lit_u32(0xFFFF);
+                let lo_val = chunk[0].unwrap_or_else(|| self.lit_u32(0));
+                let lo = self.emit_bin(BinaryOperator::And, lo_val, mask16);
+                let packed = if let Some(Some(hi_val)) = chunk.get(1) {
+                    let hi_masked = self.emit_bin(BinaryOperator::And, *hi_val, mask16);
+                    let sh16 = self.lit_u32(16);
+                    let hi_shifted = self.emit_bin(BinaryOperator::ShiftLeft, hi_masked, sh16);
+                    self.emit_bin(BinaryOperator::InclusiveOr, lo, hi_shifted)
+                } else {
+                    lo
+                };
+                self.store_vgpr_offset_u32(vdata, dst_offset, packed);
+            }
+        } else {
+            let mut dst_offset = 0u8;
+            for val in comp_vals.into_iter().flatten() {
+                if checked_vgpr_reg(vdata, dst_offset).is_some() {
+                    self.store_vgpr_offset_u32(vdata, dst_offset, val);
+                }
+                dst_offset = dst_offset.saturating_add(1);
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn translate_mimg(
         &mut self,
         inst_idx: usize,
@@ -162,27 +678,33 @@ impl IrEmitter {
         srsrc: u8,
         ssamp: u8,
     ) -> bool {
+        if op == 0x0E {
+            return self.translate_image_get_resinfo(
+                inst_idx, dmask, dim, a16, d16, nsize, vaddr, nsa_vaddrs, vdata, srsrc,
+            );
+        }
         let Some(layout) = mimg_addr_layout(op) else {
             return false;
         };
         if layout.is_get_lod {
             // WGSL has no textureQueryLod builtin; emit safe mip 0.0 fallback into dst VGPRs per dmask.
-            let eff_mask = if dmask == 0 { 0xF } else { dmask };
+            let eff_mask = match dmask & 0xF {
+                0 => 0xF,
+                m => m,
+            };
             let comp_cnt = eff_mask.count_ones();
             let reg_cnt = if d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
             if reg_cnt > 0 {
                 let zero = self.lit_f32(0.0);
                 for dst_offset in 0..reg_cnt {
-                    self.store_vgpr_offset_f32(vdata, dst_offset, zero);
+                    if checked_vgpr_reg(vdata, dst_offset).is_some() {
+                        self.store_vgpr_offset_f32(vdata, dst_offset, zero);
+                    }
                 }
             }
             return true;
         }
-        let inst_dim = if layout.is_store || layout.is_load {
-            TexDim::from_storage_mimg_dim(dim)
-        } else {
-            TexDim::from_mimg_dim(dim)
-        };
+        let raw_dim = dim & 0x7;
         let eff_mask = match dmask & 0xF {
             0 => 0xF,
             m => m,
@@ -217,25 +739,15 @@ impl IrEmitter {
             let Some(&(uav_tex_global, tex_dim)) = self.storage_tex_globals.get(&first_key) else {
                 return false;
             };
-            let (ix, iy, a16_z_or_arr) = if a16 {
-                let (x, y, z, _) = self.unpack_mimg_a16_int_coords(
-                    dim,
-                    layout.uv_off,
-                    layout.lod_off.is_some(),
-                    nsize,
-                    vaddr,
-                    nsa_vaddrs,
-                );
-                (x, y, z)
-            } else {
-                let ux = load_addr_f32(self, layout.uv_off, 0);
-                let uy = load_addr_f32(self, layout.uv_off, 1);
-                (
-                    self.bitcast_f32_to_i32(ux),
-                    self.bitcast_f32_to_i32(uy),
-                    None,
-                )
-            };
+            let (ix, iy, z_or_arr, _) = self.unpack_mimg_int_coords(
+                dim,
+                layout.uv_off,
+                layout.lod_off.is_some(),
+                a16,
+                nsize,
+                vaddr,
+                nsa_vaddrs,
+            );
             let mut cached_d2: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
             let mut cached_d2_arr: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
             let mut cached_d3: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
@@ -245,14 +757,7 @@ impl IrEmitter {
                  -> (Handle<Expression>, Option<Handle<Expression>>) {
                     match target_dim {
                         TexDim::D3 => *cached_d3.get_or_insert_with(|| {
-                            let iz = if let Some(z) = a16_z_or_arr {
-                                z
-                            } else if !a16 && inst_dim == TexDim::D3 {
-                                let uz = load_addr_f32(emitter, layout.uv_off, 2);
-                                emitter.bitcast_f32_to_i32(uz)
-                            } else {
-                                emitter.lit_i32(0)
-                            };
+                            let iz = z_or_arr.unwrap_or_else(|| emitter.lit_i32(0));
                             (
                                 emitter.emit_expr(Expression::Compose {
                                     ty: emitter.types.vec3_i32_ty,
@@ -263,14 +768,7 @@ impl IrEmitter {
                         }),
                         TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
                             *cached_d2_arr.get_or_insert_with(|| {
-                                let arr = if let Some(z) = a16_z_or_arr {
-                                    z
-                                } else if !a16 && inst_dim == TexDim::D2Array {
-                                    let s = load_addr_f32(emitter, layout.uv_off, 2);
-                                    emitter.bitcast_f32_to_i32(s)
-                                } else {
-                                    emitter.lit_i32(0)
-                                };
+                                let arr = z_or_arr.unwrap_or_else(|| emitter.lit_i32(0));
                                 (
                                     emitter.emit_expr(Expression::Compose {
                                         ty: emitter.types.vec2_i32_ty,
@@ -456,46 +954,29 @@ impl IrEmitter {
             return false;
         };
         let image = self.raw_expr(Expression::GlobalVariable(tex_global));
-        let extra_grad_shift = if layout.grad_off.is_some() && inst_dim.has_3d_grad() {
-            2u8
-        } else {
-            0u8
-        };
-        let lod_shift = extra_grad_shift.saturating_add(inst_dim.extra_coord_vgprs());
+        // On AMD GFX10.3 (RDNA2), `image_sample_d*`/`image_sample_cd*` gradient VGPR count depends
+        // on the instruction's `dim`:
+        //   - `1D` / `1DArray` (`dim: 0 | 4`): 2 gradient VGPRs (`du/dx, du/dy`) -> -2 vs 2D base
+        //   - `2D` / `2DArray` / `Cube` / `CubeArray` (`dim: 1 | 3 | 5 | 6 | 7`): 4 gradient VGPRs
+        //   - `3D` (`dim: 2`): 6 gradient VGPRs (`du/dx, dv/dx, dw/dx, du/dy, dv/dy, dw/dy`) -> +2
+        let inst_has_1d_grad = matches!(raw_dim, 0 | 4);
+        let inst_has_3d_grad = raw_dim == 2;
 
         let sampled = if layout.is_load {
             // image_load / image_load_mip: coordinate is vec2<i32> (2D/2DArray) or
             // vec3<i32> (3D), array_index is Some(i32) iff D2Array, and level is Some(i32).
-            let (ix, iy, a16_z_or_arr, a16_level) = if a16 {
-                let (x, y, z, lvl) = self.unpack_mimg_a16_int_coords(
-                    dim,
-                    layout.uv_off,
-                    layout.lod_off.is_some(),
-                    nsize,
-                    vaddr,
-                    nsa_vaddrs,
-                );
-                (x, y, z, Some(lvl))
-            } else {
-                let ux = load_addr_f32(self, layout.uv_off, 0);
-                let uy = load_addr_f32(self, layout.uv_off, 1);
-                (
-                    self.bitcast_f32_to_i32(ux),
-                    self.bitcast_f32_to_i32(uy),
-                    None,
-                    None,
-                )
-            };
+            let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
+                dim,
+                layout.uv_off,
+                layout.lod_off.is_some(),
+                a16,
+                nsize,
+                vaddr,
+                nsa_vaddrs,
+            );
             let (coord, array_index) = match tex_dim {
                 TexDim::D3 => {
-                    let iz = if let Some(z) = a16_z_or_arr {
-                        z
-                    } else if !a16 && inst_dim == TexDim::D3 {
-                        let uz = load_addr_f32(self, layout.uv_off, 2);
-                        self.bitcast_f32_to_i32(uz)
-                    } else {
-                        self.lit_i32(0)
-                    };
+                    let iz = z_or_arr.unwrap_or_else(|| self.lit_i32(0));
                     (
                         self.emit_expr(Expression::Compose {
                             ty: self.types.vec3_i32_ty,
@@ -505,14 +986,7 @@ impl IrEmitter {
                     )
                 }
                 TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
-                    let arr = if let Some(z) = a16_z_or_arr {
-                        z
-                    } else if !a16 && inst_dim == TexDim::D2Array {
-                        let s = load_addr_f32(self, layout.uv_off, 2);
-                        self.bitcast_f32_to_i32(s)
-                    } else {
-                        self.lit_i32(0)
-                    };
+                    let arr = z_or_arr.unwrap_or_else(|| self.lit_i32(0));
                     (
                         self.emit_expr(Expression::Compose {
                             ty: self.types.vec2_i32_ty,
@@ -529,20 +1003,12 @@ impl IrEmitter {
                     None,
                 ),
             };
-            let level = if let Some(lvl) = a16_level {
-                Some(lvl)
-            } else if let Some(lod_off) = layout.lod_off {
-                let ml = load_addr_f32(self, lod_off, lod_shift);
-                Some(self.bitcast_f32_to_i32(ml))
-            } else {
-                Some(self.lit_i32(0))
-            };
             let loaded = self.emit_expr(Expression::ImageLoad {
                 image,
                 coordinate: coord,
                 array_index,
                 sample: None,
-                level,
+                level: Some(level_val),
             });
             if tex_is_depth {
                 self.emit_expr(Expression::Splat {
@@ -553,7 +1019,7 @@ impl IrEmitter {
                 loaded
             }
         } else {
-            // image_sample* / image_gather4* across 2D, 2D-Array, Cube, Cube-Array, and 3D
+            // image_sample* / image_gather4* across 1D/1D-Array, 2D, 2D-Array, Cube, Cube-Array, and 3D
             let skey = self
                 .inst_samp_keys
                 .get(&inst_idx)
@@ -563,27 +1029,72 @@ impl IrEmitter {
                 return false;
             };
             let sampler = self.raw_expr(Expression::GlobalVariable(samp_global));
-            // For 3D / Cube / CubeArray `image_sample_d*`, GFX10.3 packs 6 gradient VGPRs
-            // (dudx,dvdx,dwdx,dudy,dvdy,dwdy) instead of 4 before coords, shifting `uv_off` by +2.
-            let uv_base = layout.uv_off.checked_add(extra_grad_shift);
-            let u = match uv_base {
-                Some(base) => load_addr_f32(self, base, 0),
-                None => self.lit_f32(0.0),
+            // Adjust `uv_base` for 3D (6 grad VGPRs, +2) and 1D/1DArray (2 grad VGPRs, -2) vs 2D (4).
+            let uv_base = if layout.grad_off.is_some() {
+                if inst_has_3d_grad {
+                    layout.uv_off.checked_add(2)
+                } else if inst_has_1d_grad {
+                    layout.uv_off.checked_sub(2)
+                } else {
+                    Some(layout.uv_off)
+                }
+            } else {
+                Some(layout.uv_off)
             };
-            let v = match uv_base {
-                Some(base) => load_addr_f32(self, base, 1),
-                None => self.lit_f32(0.0),
+            let (u, v, coord_w, explicit_lod) = if a16 {
+                self.unpack_mimg_a16_float_coords(
+                    dim,
+                    uv_base,
+                    layout.lod_off.is_some(),
+                    nsize,
+                    vaddr,
+                    nsa_vaddrs,
+                )
+            } else {
+                let load_uv = |emitter: &mut Self, delta: u8| -> Handle<Expression> {
+                    match uv_base {
+                        Some(base) => load_addr_f32(emitter, base, delta),
+                        None => emitter.lit_f32(0.0),
+                    }
+                };
+                let has_lod = layout.lod_off.is_some();
+                match raw_dim {
+                    0 => {
+                        // 1D: (u [, lod])
+                        let u = load_uv(self, 0);
+                        let v = self.lit_f32(0.0);
+                        let lod = has_lod.then(|| load_uv(self, 1));
+                        (u, v, None, lod)
+                    }
+                    4 => {
+                        // 1DArray: (u, slice [, lod])
+                        let u = load_uv(self, 0);
+                        let v = self.lit_f32(0.0);
+                        let slice = load_uv(self, 1);
+                        let lod = has_lod.then(|| load_uv(self, 2));
+                        (u, v, Some(slice), lod)
+                    }
+                    1 | 6 => {
+                        // 2D / 2DMsaa: (u, v [, lod])
+                        let u = load_uv(self, 0);
+                        let v = load_uv(self, 1);
+                        let lod = has_lod.then(|| load_uv(self, 2));
+                        (u, v, None, lod)
+                    }
+                    _ => {
+                        // 3D / Cube / 2DArray / CubeArray: (u, v, w/face/slice [, lod])
+                        let u = load_uv(self, 0);
+                        let v = load_uv(self, 1);
+                        let w = load_uv(self, 2);
+                        let lod = has_lod.then(|| load_uv(self, 3));
+                        (u, v, Some(w), lod)
+                    }
+                }
             };
+            let mut cube_face_u: Option<Handle<Expression>> = None;
             let (mut coord, array_index) = match tex_dim {
-                TexDim::D3 | TexDim::Cube => {
-                    let w = if matches!(inst_dim, TexDim::D3 | TexDim::Cube | TexDim::CubeArray) {
-                        match uv_base {
-                            Some(base) => load_addr_f32(self, base, 2),
-                            None => self.lit_f32(0.0),
-                        }
-                    } else {
-                        self.lit_f32(0.0)
-                    };
+                TexDim::D3 => {
+                    let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
                     (
                         self.emit_expr(Expression::Compose {
                             ty: self.types.vec3_f32_ty,
@@ -592,44 +1103,45 @@ impl IrEmitter {
                         None,
                     )
                 }
+                TexDim::Cube => {
+                    let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
+                    let (face_u, _) = self.emit_rdna2_cube_face_and_slice(w);
+                    cube_face_u = Some(face_u);
+                    let dir = self.reconstruct_rdna2_cube_dir(u, v, face_u);
+                    (dir, None)
+                }
                 TexDim::CubeArray => {
-                    let w = if matches!(inst_dim, TexDim::D3 | TexDim::Cube | TexDim::CubeArray) {
-                        match uv_base {
-                            Some(base) => load_addr_f32(self, base, 2),
-                            None => self.lit_f32(0.0),
-                        }
-                    } else {
-                        self.lit_f32(0.0)
-                    };
-                    let arr = if inst_dim == TexDim::CubeArray {
-                        let s = match uv_base {
-                            Some(base) => load_addr_f32(self, base, 3),
-                            None => self.lit_f32(0.0),
-                        };
-                        self.emit_expr(Expression::As {
-                            expr: s,
-                            kind: ScalarKind::Sint,
-                            convert: Some(4),
-                        })
-                    } else {
-                        self.lit_i32(0)
-                    };
-                    (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_f32_ty,
-                            components: vec![u, v, w],
-                        }),
-                        Some(arr),
-                    )
+                    let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
+                    let (face_u, slice_i) = self.emit_rdna2_cube_face_and_slice(w);
+                    cube_face_u = Some(face_u);
+                    let dir = self.reconstruct_rdna2_cube_dir(u, v, face_u);
+                    (dir, Some(slice_i))
                 }
                 TexDim::D2Array => {
-                    let arr = if matches!(inst_dim, TexDim::D2Array | TexDim::D3 | TexDim::Cube) {
-                        let s = match uv_base {
-                            Some(base) => load_addr_f32(self, base, 2),
-                            None => self.lit_f32(0.0),
-                        };
+                    // D3D12 / AMD RDNA2 rounds float Texture2DArray slice index via `floor(s + 0.5)`
+                    // (not truncation toward zero) so interpolated cascade/slice coords like `0.9999`
+                    // select slice `1`, clamped to `[0, 16777215]` for safe WGSL float-to-int conversion.
+                    let arr = if let Some(s) = coord_w {
+                        let half = self.lit_f32(0.5);
+                        let s_biased = self.emit_bin(BinaryOperator::Add, s, half);
+                        let s_floor = self.emit_expr(Expression::Math {
+                            fun: MathFunction::Floor,
+                            arg: s_biased,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        });
+                        let lo = self.lit_f32(0.0);
+                        let hi = self.lit_f32(16_777_215.0);
+                        let s_clamped = self.emit_expr(Expression::Math {
+                            fun: MathFunction::Clamp,
+                            arg: s_floor,
+                            arg1: Some(lo),
+                            arg2: Some(hi),
+                            arg3: None,
+                        });
                         self.emit_expr(Expression::As {
-                            expr: s,
+                            expr: s_clamped,
                             kind: ScalarKind::Sint,
                             convert: Some(4),
                         })
@@ -861,22 +1373,44 @@ impl IrEmitter {
                 // Fragment branches must use explicit `textureSampleLevel` or `textureSampleGrad`.
                 let level = if layout.is_zero_lod {
                     SampleLevel::Exact(self.lit_f32(0.0))
-                } else if let Some(lod_off) = layout.lod_off {
-                    let lod = load_addr_f32(self, lod_off, lod_shift);
+                } else if layout.lod_off.is_some() {
+                    let lod = explicit_lod.unwrap_or_else(|| self.lit_f32(0.0));
                     SampleLevel::Exact(lod)
                 } else if let Some(grad_off) = layout.grad_off {
-                    let dy_base = if inst_dim.has_3d_grad() { 3u8 } else { 2u8 };
-                    if tex_dim.has_3d_grad() {
+                    let dy_base = if inst_has_3d_grad {
+                        3u8
+                    } else if inst_has_1d_grad {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    let load_dv = |emitter: &mut Self, off: u8| -> Handle<Expression> {
+                        if inst_has_1d_grad {
+                            emitter.lit_f32(0.0)
+                        } else {
+                            load_addr_f32(emitter, grad_off, off)
+                        }
+                    };
+                    if matches!(tex_dim, TexDim::Cube | TexDim::CubeArray) {
                         let dudx = load_addr_f32(self, grad_off, 0);
-                        let dvdx = load_addr_f32(self, grad_off, 1);
-                        let dwdx = if inst_dim.has_3d_grad() {
+                        let dvdx = load_dv(self, 1);
+                        let dudy = load_addr_f32(self, grad_off, dy_base);
+                        let dvdy = load_dv(self, dy_base.saturating_add(1));
+                        let face_u = cube_face_u.unwrap_or_else(|| self.lit_u32(0));
+                        let x = self.reconstruct_rdna2_cube_grad(face_u, dudx, dvdx);
+                        let y = self.reconstruct_rdna2_cube_grad(face_u, dudy, dvdy);
+                        SampleLevel::Gradient { x, y }
+                    } else if tex_dim.has_3d_grad() {
+                        let dudx = load_addr_f32(self, grad_off, 0);
+                        let dvdx = load_dv(self, 1);
+                        let dwdx = if inst_has_3d_grad {
                             load_addr_f32(self, grad_off, 2)
                         } else {
                             self.lit_f32(0.0)
                         };
                         let dudy = load_addr_f32(self, grad_off, dy_base);
-                        let dvdy = load_addr_f32(self, grad_off, dy_base.saturating_add(1));
-                        let dwdy = if inst_dim.has_3d_grad() {
+                        let dvdy = load_dv(self, dy_base.saturating_add(1));
+                        let dwdy = if inst_has_3d_grad {
                             load_addr_f32(self, grad_off, dy_base.saturating_add(2))
                         } else {
                             self.lit_f32(0.0)
@@ -892,9 +1426,9 @@ impl IrEmitter {
                         SampleLevel::Gradient { x, y }
                     } else {
                         let dudx = load_addr_f32(self, grad_off, 0);
-                        let dvdx = load_addr_f32(self, grad_off, 1);
+                        let dvdx = load_dv(self, 1);
                         let dudy = load_addr_f32(self, grad_off, dy_base);
-                        let dvdy = load_addr_f32(self, grad_off, dy_base.saturating_add(1));
+                        let dvdy = load_dv(self, dy_base.saturating_add(1));
                         let x = self.emit_expr(Expression::Compose {
                             ty: self.types.vec2_f32_ty,
                             components: vec![dudx, dvdx],
@@ -943,10 +1477,14 @@ impl IrEmitter {
                 if let Some(cmp_off) = layout.compare_off {
                     // Mixed-use texture/sampler fallback: compare z_ref <= tex.x, splatted to vec4<f32>.
                     let z_ref = load_addr_f32(self, cmp_off, 0);
-                    let depth_val = self.emit_expr(Expression::AccessIndex {
-                        base: raw_sample,
-                        index: 0,
-                    });
+                    let depth_val = if tex_is_depth {
+                        raw_sample
+                    } else {
+                        self.emit_expr(Expression::AccessIndex {
+                            base: raw_sample,
+                            index: 0,
+                        })
+                    };
                     let passed = self.emit_expr(Expression::Binary {
                         op: BinaryOperator::LessEqual,
                         left: z_ref,
@@ -962,6 +1500,11 @@ impl IrEmitter {
                     self.emit_expr(Expression::Splat {
                         size: VectorSize::Quad,
                         value: cmp_f,
+                    })
+                } else if tex_is_depth {
+                    self.emit_expr(Expression::Splat {
+                        size: VectorSize::Quad,
+                        value: raw_sample,
                     })
                 } else {
                     raw_sample
@@ -1242,22 +1785,79 @@ impl IrEmitter {
         }
     }
 
+    fn ensure_num_workgroups_arg(&mut self) -> Handle<Expression> {
+        let arg_idx = if let Some(idx) = self
+            .func
+            .arguments
+            .iter()
+            .position(|a| a.binding == Some(Binding::BuiltIn(BuiltIn::NumWorkGroups)))
+        {
+            idx as u32
+        } else {
+            let vec3_u32_ty = insert_type(
+                &mut self.module,
+                None,
+                TypeInner::Vector {
+                    size: VectorSize::Tri,
+                    scalar: Scalar::U32,
+                },
+            );
+            let idx = self.func.arguments.len() as u32;
+            self.func.arguments.push(FunctionArgument {
+                name: Some("num_wg".to_string()),
+                ty: vec3_u32_ty,
+                binding: Some(Binding::BuiltIn(BuiltIn::NumWorkGroups)),
+            });
+            idx
+        };
+        self.raw_expr(Expression::FunctionArgument(arg_idx))
+    }
+
     pub(super) fn mesh_record_base_and_ok(
         &mut self,
         layout: MeshOutputLayout,
         ms_global: Handle<GlobalVariable>,
     ) -> (Handle<Expression>, Handle<Expression>) {
         let wg_id = self.raw_expr(Expression::FunctionArgument(1));
+        let num_wg = self.ensure_num_workgroups_arg();
         let group_x = self.emit_expr(Expression::AccessIndex {
             base: wg_id,
             index: 0,
         });
+        let group_y = self.emit_expr(Expression::AccessIndex {
+            base: wg_id,
+            index: 1,
+        });
+        let group_z = self.emit_expr(Expression::AccessIndex {
+            base: wg_id,
+            index: 2,
+        });
+        let num_x = self.emit_expr(Expression::AccessIndex {
+            base: num_wg,
+            index: 0,
+        });
+        let num_y = self.emit_expr(Expression::AccessIndex {
+            base: num_wg,
+            index: 1,
+        });
+        // Linearize 3D DispatchMesh(gx, gy, gz) workgroup coordinates:
+        //   wg_linear = wg_id.x + num_wg.x * (wg_id.y + num_wg.y * wg_id.z)
+        //             = wg_id.x + wg_id.y * num_wg.x + wg_id.z * (num_wg.x * num_wg.y)
+        // Matches `mesh_draw_vertex_wgsl` linear group index `g = vertex_index / (MAX_PRIMITIVES * 3u)`
+        // and collapses to `wg_id.x` for 1D dispatches (`wg_id.y == 0 && wg_id.z == 0`).
+        let z_times_ny = self.emit_bin(BinaryOperator::Multiply, num_y, group_z);
+        let y_plus_zny = self.emit_bin(BinaryOperator::Add, group_y, z_times_ny);
+        let yz_times_nx = self.emit_bin(BinaryOperator::Multiply, num_x, y_plus_zny);
+        let wg_linear = self.emit_bin(BinaryOperator::Add, group_x, yz_times_nx);
+
         let record_words = self.lit_u32(layout.group_record_words());
-        let rec = self.emit_bin(BinaryOperator::Multiply, group_x, record_words);
-        let rec_end = self.emit_bin(BinaryOperator::Add, rec, record_words);
+        let rec = self.emit_bin(BinaryOperator::Multiply, wg_linear, record_words);
         let buf_ptr = self.raw_expr(Expression::GlobalVariable(ms_global));
         let buf_len = self.emit_expr(Expression::ArrayLength(buf_ptr));
-        let rec_ok = self.emit_bin(BinaryOperator::LessEqual, rec_end, buf_len);
+        // Overflow-safe bounds check (`wg_linear < buf_len / record_words`, equivalent to
+        // `(wg_linear + 1) * record_words <= buf_len` without u32 multiply/add wraparound).
+        let max_groups = self.emit_bin(BinaryOperator::Divide, buf_len, record_words);
+        let rec_ok = self.emit_bin(BinaryOperator::Less, wg_linear, max_groups);
         (rec, rec_ok)
     }
 
@@ -1419,14 +2019,27 @@ impl IrEmitter {
                         let poff = s.emit_bin(BinaryOperator::Multiply, prim_idx, c3);
                         let base_plus = s.emit_bin(BinaryOperator::Add, rec, idx_base);
                         let pbase = s.emit_bin(BinaryOperator::Add, base_plus, poff);
+                        // GFX10.3 `EXPORT_PRIM` payload layout:
+                        //   bits [9:0]   = vertex index 0 (+ edge flag 0 at bit 9)
+                        //   bits [19:10] = vertex index 1 (+ edge flag 1 at bit 19)
+                        //   bits [29:20] = vertex index 2 (+ edge flag 2 at bit 29)
+                        //   bit  31      = `null_prim` (1 = culled/discarded primitive)
+                        // When `null_prim` is set, overwrite the primitive slot with a degenerate
+                        // `(0u, 0u, 0u)` triangle (never skipping the write, since `ms_out` is
+                        // reused across draws and stale indices would otherwise survive).
+                        let null_bit = s.lit_u32(0x8000_0000);
+                        let zero = s.lit_u32(0);
+                        let null_masked = s.emit_bin(BinaryOperator::And, prim_word, null_bit);
+                        let is_null_prim = s.emit_bin(BinaryOperator::NotEqual, null_masked, zero);
                         let mask10 = s.lit_u32(0x3FF);
+                        let eff_mask = s.emit_select(is_null_prim, zero, mask10);
                         let sh10 = s.lit_u32(10);
                         let sh20 = s.lit_u32(20);
-                        let i0 = s.emit_bin(BinaryOperator::And, prim_word, mask10);
+                        let i0 = s.emit_bin(BinaryOperator::And, prim_word, eff_mask);
                         let t1 = s.emit_bin(BinaryOperator::ShiftRight, prim_word, sh10);
-                        let i1 = s.emit_bin(BinaryOperator::And, t1, mask10);
+                        let i1 = s.emit_bin(BinaryOperator::And, t1, eff_mask);
                         let t2 = s.emit_bin(BinaryOperator::ShiftRight, prim_word, sh20);
-                        let i2 = s.emit_bin(BinaryOperator::And, t2, mask10);
+                        let i2 = s.emit_bin(BinaryOperator::And, t2, eff_mask);
                         for (c, idx_val) in [(0u32, i0), (1u32, i1), (2u32, i2)] {
                             let dst = if c == 0 {
                                 pbase
@@ -1475,6 +2088,7 @@ impl IrEmitter {
                 );
                 true
             }
+            (ShaderStage::Vertex, Rdna2ExportTarget::Pos(1..=4)) => true,
             (ShaderStage::Vertex, Rdna2ExportTarget::Param(n)) => {
                 let Some(out_local) = self.vs_out_local else {
                     return false;
@@ -1905,5 +2519,958 @@ impl IrEmitter {
             self.store_vgpr_offset_u32(vdata, c, comp);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests_cubemap_and_resinfo {
+    use super::super::tests::{
+        assert_naga_wgsl_valid, enc_exp, enc_mimg, enc_sopp, enc_vintrp, enc_vop1, enc_vop2,
+        enc_vop3, words_to_bytes,
+    };
+    use super::super::types::{Rdna2StageOverride, Rdna2TranslateOptions};
+    use super::super::wgsl_emit::translate_rdna2_to_wgsl;
+    use crate::convert::ShaderStage;
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_mimg_flags(
+        op: u8,
+        dmask: u8,
+        dim: u8,
+        a16: bool,
+        d16: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        ssamp: u8,
+    ) -> [u32; 2] {
+        let [w0, w1_base] = enc_mimg(op, dmask, dim, vaddr, vdata, srsrc, ssamp);
+        let w1 = w1_base | (u32::from(a16) << 30) | (u32::from(d16) << 31);
+        [w0, w1]
+    }
+
+    /// Reference model of `alu_vector.rs` `v_cube{id,sc,tc,ma}_f32` -> `rcp(|ma|)` -> `fma(..., 1.5)`.
+    fn eval_rdna2_v_cube_forward(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+        let ax = x.abs();
+        let ay = y.abs();
+        let az = z.abs();
+        let z_major = az >= ax && az >= ay;
+        let y_major = ay >= ax;
+        let face_id = if z_major {
+            if z < 0.0 { 5.0 } else { 4.0 }
+        } else if y_major {
+            if y < 0.0 { 3.0 } else { 2.0 }
+        } else if x < 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let sc = if z_major {
+            if z < 0.0 { -x } else { x }
+        } else if y_major {
+            x
+        } else if x < 0.0 {
+            z
+        } else {
+            -z
+        };
+        let tc = if z_major {
+            -y
+        } else if y_major {
+            if y < 0.0 { -z } else { z }
+        } else {
+            -y
+        };
+        let ma = 2.0 * if z_major {
+            z
+        } else if y_major {
+            y
+        } else {
+            x
+        };
+        let inv_ma = 1.0 / ma.abs();
+        let u = sc * inv_ma + 1.5;
+        let v = tc * inv_ma + 1.5;
+        (u, v, face_id)
+    }
+
+    /// Reference model of `emit_rdna2_cube_face_and_slice` + `reconstruct_rdna2_cube_dir`.
+    fn eval_reconstruct_cube_dir(u: f32, v: f32, w: f32) -> ([f32; 3], i32) {
+        let w_u = w.floor().clamp(0.0, 16_777_215.0) as u32;
+        let face = w_u & 7;
+        let slice = (w_u >> 3) as i32;
+        let s = (u - 1.5) * 2.0;
+        let t = (v - 1.5) * 2.0;
+        let dir = match face {
+            0 => [1.0, -t, -s],
+            1 => [-1.0, -t, s],
+            2 => [s, 1.0, t],
+            3 => [s, -1.0, -t],
+            4 => [s, -t, 1.0],
+            _ => [-s, -t, -1.0],
+        };
+        (dir, slice)
+    }
+
+    /// Reference model of `reconstruct_rdna2_cube_grad`.
+    fn eval_reconstruct_cube_grad(face: u32, du: f32, dv: f32) -> [f32; 3] {
+        let ds = du * 2.0;
+        let dt = dv * 2.0;
+        match face {
+            0 => [0.0, -dt, -ds],
+            1 => [0.0, -dt, ds],
+            2 => [ds, 0.0, dt],
+            3 => [ds, 0.0, -dt],
+            4 => [ds, -dt, 0.0],
+            _ => [-ds, -dt, 0.0],
+        }
+    }
+
+    #[test]
+    fn rdna2_cube_roundtrip_all_six_faces_exact_algebraic_inverse_and_shader_wgsl() {
+        // Part 1: Mathematical round-trip & Jacobian finite-difference verification across all 6 faces
+        let test_dirs: [(f32, f32, f32, u32); 6] = [
+            (3.0, -0.75, 1.25, 0),  // +X
+            (-4.0, 1.5, -0.5, 1),   // -X
+            (0.6, 2.5, -1.1, 2),    // +Y
+            (-0.8, -5.0, 2.2, 3),   // -Y
+            (1.3, -0.4, 3.5, 4),    // +Z
+            (-0.9, 1.7, -2.5, 5),   // -Z
+        ];
+        for (x, y, z, expected_face) in test_dirs {
+            let (u, v, face_id) = eval_rdna2_v_cube_forward(x, y, z);
+            assert_eq!(face_id as u32, expected_face);
+            let major = x.abs().max(y.abs()).max(z.abs());
+            let expected = [x / major, y / major, z / major];
+            for slice in [0i32, 1, 3, 7] {
+                let w = face_id + 8.0 * (slice as f32);
+                let (got, got_slice) = eval_reconstruct_cube_dir(u, v, w);
+                assert_eq!(got_slice, slice, "slice mismatch for face {expected_face}");
+                for axis in 0..3 {
+                    assert!(
+                        (got[axis] - expected[axis]).abs() < 1e-6,
+                        "face {expected_face} axis {axis}: got {} expected {}",
+                        got[axis],
+                        expected[axis]
+                    );
+                }
+            }
+            // Verify Jacobian against central finite differences of `eval_reconstruct_cube_dir`
+            let eps = 1e-4f32;
+            let (du_test, dv_test) = (0.125f32, -0.075f32);
+            let (d_u_pos, _) = eval_reconstruct_cube_dir(u + eps, v, face_id);
+            let (d_u_neg, _) = eval_reconstruct_cube_dir(u - eps, v, face_id);
+            let (d_v_pos, _) = eval_reconstruct_cube_dir(u, v + eps, face_id);
+            let (d_v_neg, _) = eval_reconstruct_cube_dir(u, v - eps, face_id);
+            let grad = eval_reconstruct_cube_grad(expected_face, du_test, dv_test);
+            for axis in 0..3 {
+                let fd_u = (d_u_pos[axis] - d_u_neg[axis]) / (2.0 * eps);
+                let fd_v = (d_v_pos[axis] - d_v_neg[axis]) / (2.0 * eps);
+                let expected_grad = fd_u * du_test + fd_v * dv_test;
+                assert!(
+                    (grad[axis] - expected_grad).abs() < 1e-3,
+                    "face {expected_face} grad axis {axis}: got {} expected {}",
+                    grad[axis],
+                    expected_grad
+                );
+            }
+        }
+
+        // Part 2: Full RDNA2 fragment shader round-trip:
+        //   v_cube{id,sc,tc,ma}_f32 -> v_rcp_f32 |ma| -> v_fmaak_f32(..., 1.5) -> image_sample dim:3
+        let mut words = Vec::new();
+        // Interpolate 3D direction (x, y, z) into v2, v3, v4
+        words.push(enc_vintrp(0, 2, 0, 0, 0));
+        words.push(enc_vintrp(1, 2, 0, 0, 1));
+        words.push(enc_vintrp(0, 3, 0, 1, 0));
+        words.push(enc_vintrp(1, 3, 0, 1, 1));
+        words.push(enc_vintrp(0, 4, 0, 2, 0));
+        words.push(enc_vintrp(1, 4, 0, 2, 1));
+        // v_cubeid_f32 v7, v2, v3, v4
+        words.extend_from_slice(&enc_vop3(0x144, 7, 256 + 2, 256 + 3, 256 + 4, false, 0, 0, 0));
+        // v_cubesc_f32 v5, v2, v3, v4
+        words.extend_from_slice(&enc_vop3(0x145, 5, 256 + 2, 256 + 3, 256 + 4, false, 0, 0, 0));
+        // v_cubetc_f32 v6, v2, v3, v4
+        words.extend_from_slice(&enc_vop3(0x146, 6, 256 + 2, 256 + 3, 256 + 4, false, 0, 0, 0));
+        // v_cubema_f32 v8, v2, v3, v4
+        words.extend_from_slice(&enc_vop3(0x147, 8, 256 + 2, 256 + 3, 256 + 4, false, 0, 0, 0));
+        // v_rcp_f32 v8, |v8| (VOP3 v_rcp_f32 = 0x1AA, abs0 = 0b001)
+        words.extend_from_slice(&enc_vop3(0x1AA, 8, 256 + 8, 0, 0, false, 0, 0b001, 0));
+        // v_fmaak_f32 v5, v5, v8, 1.5 (VOP2 op=0x2D + literal 0x3FC00000)
+        words.push(enc_vop2(0x2D, 5, 256 + 5, 8));
+        words.push(1.5f32.to_bits());
+        // v_fmaak_f32 v6, v6, v8, 1.5
+        words.push(enc_vop2(0x2D, 6, 256 + 6, 8));
+        words.push(1.5f32.to_bits());
+        // image_sample v[10:13], v[5:7], s[8:15], s[4:7] dmask:0xf dim:3 (Cube)
+        words.extend_from_slice(&enc_mimg(0x20, 0xF, 3, 5, 10, 2, 1));
+        words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [10, 11, 12, 13]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Pixel,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("cubemap round-trip fragment shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.stage, ShaderStage::Fragment);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_cube<f32>"),
+            "expected texture_cube<f32>:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("textureSample("),
+            "expected uniform-CF textureSample:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("floor(") && out.wgsl.contains("& 7u"),
+            "expected face_id decoding via floor + & 7u:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("- 1.5"),
+            "expected (u - 1.5) * 2.0 unbiasing:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn rdna2_cube_array_extracts_slice_from_third_vgpr_w_and_keeps_lod_aligned() {
+        // CubeArray (`dim:7`) with `image_sample_l` (0x24):
+        //   v2 = u, v3 = v, v4 = w (face_id + 8.0 * slice), v5 = lod
+        //   v6 is intentionally distinct and must NOT be read as a bogus 4th coord VGPR.
+        let mut words = Vec::new();
+        words.push(enc_vintrp(0, 2, 0, 0, 0));
+        words.push(enc_vintrp(0, 3, 0, 1, 0));
+        words.push(enc_vintrp(0, 4, 0, 2, 0));
+        words.push(enc_vintrp(0, 5, 0, 3, 0));
+        words.extend_from_slice(&enc_mimg(0x24, 0xF, 7, 2, 10, 2, 1));
+        words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [10, 11, 12, 13]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Pixel,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("CubeArray image_sample_l must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_cube_array<f32>"),
+            "expected texture_cube_array<f32>:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains(">> 3u") && out.wgsl.contains("& 7u"),
+            "expected slice extraction (>> 3u) and face extraction (& 7u) from w:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("textureSampleLevel("),
+            "expected textureSampleLevel:\n{}",
+            out.wgsl
+        );
+        assert!(
+            !out.wgsl.contains("v_6_"),
+            "CubeArray must not read a bogus 4th coordinate VGPR v6:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn rdna2_cube_image_sample_d_uses_four_face_grads_and_3d_still_uses_six() {
+        // Cube `image_sample_d` (0x22, dim:3):
+        //   v[2..5] = (dudx, dvdx, dudy, dvdy) [4 VGPRs]
+        //   v[6..8] = (u, v, face_id)          [uv_base = 4, NOT 6!]
+        // 3D `image_sample_d` (0x22, dim:2):
+        //   v[10..15] = (dudx, dvdx, dwdx, dudy, dvdy, dwdy) [6 VGPRs]
+        //   v[16..18] = (u, v, w)                            [uv_base = 6]
+        let mut words = Vec::new();
+        for (idx, reg) in (2u8..=8u8).enumerate() {
+            words.push(enc_vintrp(0, reg, (idx / 4) as u8, (idx % 4) as u8, 0));
+        }
+        // Cube image_sample_d -> v[20..23]
+        words.extend_from_slice(&enc_mimg(0x22, 0xF, 3, 2, 20, 2, 1));
+        for (idx, reg) in (10u8..=18u8).enumerate() {
+            words.push(enc_vintrp(0, reg, 2 + (idx / 4) as u8, (idx % 4) as u8, 0));
+        }
+        // 3D image_sample_d -> v[24..27]
+        words.extend_from_slice(&enc_mimg(0x22, 0xF, 2, 10, 24, 4, 1));
+        words.push(enc_vop2(0x03, 20, 256 + 20, 24));
+        words.push(enc_vop2(0x03, 21, 256 + 21, 25));
+        words.push(enc_vop2(0x03, 22, 256 + 22, 26));
+        words.push(enc_vop2(0x03, 23, 256 + 23, 27));
+        words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [20, 21, 22, 23]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Pixel,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("Cube and 3D image_sample_d must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_cube<f32>") && out.wgsl.contains("texture_3d<f32>"),
+            "expected both texture_cube and texture_3d:\n{}",
+            out.wgsl
+        );
+        assert_eq!(
+            out.wgsl.matches("textureSampleGrad(").count(),
+            2,
+            "expected two textureSampleGrad calls:\n{}",
+            out.wgsl
+        );
+        // Cube sample_d must NOT shift uv_base by +2 into v9 (v9 is unwritten)
+        assert!(
+            !out.wgsl.contains("v_9_"),
+            "Cube image_sample_d must read coords from v[6..8], not shifted into v9:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn mimg_a16_sample_and_gather4_unpack_f16x2_coords_across_dims() {
+        // Exercises `a16 = true` on sample and gather4 ops:
+        //   - image_sample (0x20) 2D (dim:1): v2 = f16x2(u, v)
+        //   - image_sample_l (0x24) 2D (dim:1): v2 = f16x2(u, v), v3.lo = lod
+        //   - image_sample_lz (0x27) Cube (dim:3): v2 = f16x2(u, v), v3.lo = face_id
+        //   - image_gather4_lz (0x47) 2DArray (dim:5): v2 = f16x2(u, v), v3.lo = slice
+        //   - image_sample_l (0x24) 3D (dim:2): v2 = f16x2(u, v), v3 = f16x2(w, lod)
+        let mut words = Vec::new();
+        words.push(enc_vintrp(0, 2, 0, 0, 0));
+        words.push(enc_vintrp(0, 3, 0, 1, 0));
+        words.extend_from_slice(&enc_mimg_flags(0x20, 0xF, 1, true, false, 2, 4, 2, 1));
+        words.extend_from_slice(&enc_mimg_flags(0x24, 0xF, 1, true, false, 2, 8, 2, 1));
+        words.extend_from_slice(&enc_mimg_flags(0x27, 0xF, 3, true, false, 2, 12, 4, 1));
+        words.extend_from_slice(&enc_mimg_flags(0x47, 0x1, 5, true, false, 2, 16, 6, 1));
+        words.extend_from_slice(&enc_mimg_flags(0x24, 0xF, 2, true, false, 2, 20, 8, 1));
+        words.push(enc_vop2(0x03, 4, 256 + 4, 8));
+        words.push(enc_vop2(0x03, 5, 256 + 5, 12));
+        words.push(enc_vop2(0x03, 6, 256 + 6, 16));
+        words.push(enc_vop2(0x03, 7, 256 + 7, 20));
+        words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [4, 5, 6, 7]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Pixel,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("a16 sample and gather4 shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("unpack2x16float("),
+            "expected unpack2x16float for a16 coords:\n{}",
+            out.wgsl
+        );
+        assert!(out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("textureSampleLevel("),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        assert!(out.wgsl.contains("textureGather("), "WGSL:\n{}", out.wgsl);
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn image_get_resinfo_lowers_2d_2darray_3d_cube_cubearray_and_storage_textures() {
+        // Compute shader exercising `image_get_resinfo` (op = 0x0E) across:
+        //   - srsrc=2: 2D sampled texture (dim:1), dmask:0xF
+        //   - srsrc=4: 2DArray sampled texture (dim:5), dmask:0xF
+        //   - srsrc=6: 3D sampled texture (dim:2), dmask:0xF
+        //   - srsrc=8: Cube sampled texture (dim:3), dmask:0xF
+        //   - srsrc=10: CubeArray sampled texture (dim:7), dmask:0xF
+        //   - srsrc=12: 2D storage texture (dim:1, paired with image_store), dmask:0xF
+        //   - srsrc=2: a16 + d16 packed resinfo, dmask:0x3
+        let mut words = Vec::new();
+        // v0 = mip level (0)
+        words.push(enc_vop1(0x01, 0, 128));
+        // Seed each texture binding with a paired MIMG op on the same srsrc slot
+        words.extend_from_slice(&enc_mimg(0x27, 0x1, 1, 0, 4, 2, 1)); // 2D sampled
+        words.extend_from_slice(&enc_mimg(0x27, 0x1, 5, 0, 5, 4, 1)); // 2DArray sampled
+        words.extend_from_slice(&enc_mimg(0x27, 0x1, 2, 0, 6, 6, 1)); // 3D sampled
+        words.extend_from_slice(&enc_mimg(0x27, 0x1, 3, 0, 7, 8, 1)); // Cube sampled
+        words.extend_from_slice(&enc_mimg(0x27, 0x1, 7, 0, 8, 10, 1)); // CubeArray sampled
+        // image_get_resinfo (0x0E) on each texture
+        words.extend_from_slice(&enc_mimg(0x0E, 0xF, 1, 0, 12, 2, 0));
+        words.extend_from_slice(&enc_mimg(0x0E, 0xF, 5, 0, 16, 4, 0));
+        words.extend_from_slice(&enc_mimg(0x0E, 0xF, 2, 0, 20, 6, 0));
+        words.extend_from_slice(&enc_mimg(0x0E, 0xF, 3, 0, 24, 8, 0));
+        words.extend_from_slice(&enc_mimg(0x0E, 0xF, 7, 0, 28, 10, 0));
+        words.extend_from_slice(&enc_mimg(0x0E, 0xF, 1, 0, 32, 12, 0));
+        words.extend_from_slice(&enc_mimg_flags(0x0E, 0x3, 1, true, true, 0, 36, 2, 0));
+        // Consume results so all queries stay live and feed image_store on srsrc=12
+        for dst_src in [12u8, 15, 18, 19, 22, 26, 30, 31, 32, 35, 36] {
+            words.push(enc_vop2(0x1C, 4, 256 + u16::from(dst_src), 4)); // v_or_b32 v4, v[dst_src], v4
+        }
+        words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 12, 0)); // image_store 2D
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Compute,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("image_get_resinfo compute shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.stage, ShaderStage::Compute);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("textureDimensions("),
+            "expected textureDimensions:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("textureNumLayers("),
+            "expected textureNumLayers:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("textureNumLevels("),
+            "expected textureNumLevels:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn vertex_exp_pos1_to_pos4_accepted_without_unsupported_ops() {
+        let mut words = Vec::new();
+        words.push(enc_vop1(0x01, 1, 242)); // v1 = 1.0
+        words.push(enc_vop1(0x01, 2, 128)); // v2 = 0.0
+        // exp pos0 (target 12)
+        words.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [1, 2, 2, 1]));
+        // exp pos1..pos4 (targets 13..=16)
+        words.extend_from_slice(&enc_exp(13, 0xF, false, false, false, [1, 2, 2, 1]));
+        words.extend_from_slice(&enc_exp(14, 0xF, false, false, false, [1, 2, 2, 1]));
+        words.extend_from_slice(&enc_exp(15, 0xF, false, false, false, [1, 2, 2, 1]));
+        words.extend_from_slice(&enc_exp(16, 0xF, false, false, false, [1, 2, 2, 1]));
+        // exp param0 (target 32) done
+        words.extend_from_slice(&enc_exp(32, 0x3, false, true, false, [1, 2, 0, 0]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Vertex,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("vertex shader with exp pos1..4 must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.stage, ShaderStage::Vertex);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(out.binding_summary.exports_position);
+        assert!(
+            out.wgsl.contains("@builtin(position)"),
+            "pos0 must still emit @builtin(position):\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+}
+
+#[cfg(test)]
+mod tests_mesh_export_and_mimg {
+    use super::super::tests::{
+        assert_naga_wgsl_valid, enc_exp, enc_mimg, enc_sop1, enc_sop2, enc_sopp, enc_vintrp,
+        enc_vop1, enc_vop2, enc_vopc, words_to_bytes,
+    };
+    use super::super::types::{MeshOutputLayout, Rdna2StageOverride, Rdna2TranslateOptions};
+    use super::super::wgsl_emit::translate_rdna2_to_wgsl;
+    use crate::convert::ShaderStage;
+    use crate::rdna2::{SENDMSG_ID_GS_ALLOC_REQ, SENDMSG_ID_GS_DONE};
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_mimg_flags(
+        op: u8,
+        dmask: u8,
+        dim: u8,
+        a16: bool,
+        d16: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        ssamp: u8,
+    ) -> [u32; 2] {
+        let [w0, w1_base] = enc_mimg(op, dmask, dim, vaddr, vdata, srsrc, ssamp);
+        let w1 = w1_base | (u32::from(a16) << 30) | (u32::from(d16) << 31);
+        [w0, w1]
+    }
+
+    fn parse_and_validate_wgsl(wgsl: &str) -> naga::Module {
+        assert_naga_wgsl_valid(wgsl);
+        naga::front::wgsl::parse_str(wgsl).expect("WGSL must round-trip parse in Naga")
+    }
+
+    #[test]
+    fn mesh_multidim_dispatch_linearizes_wg_id_and_guards_ms_out_bounds() {
+        // Mesh shader (`workgroup_size = [1, 1, 1]`, 1 vertex, 1 primitive, `pos0` only):
+        //   - `record_words = 4 + 1*4 + 1*3 = 11`, `index_base = 8`
+        //   - Fits 5 full workgroup records inside the interpreter's `RUNTIME_ARRAY_LEN = 64`
+        //     (`5 * 11 = 55 <= 64`, 9 trailing words `55..64`), allowing full execution verification
+        //     of 2D (`[2, 2, 1]`), 3D (`[1, 2, 2]`, `[2, 1, 2]`), and overflow-bounded 3D (`[2, 2, 2]`)!
+        let mut words = Vec::new();
+        // s_mov_b32 m0, (1 << 12) | 1 (1 vertex, 1 primitive)
+        words.push(enc_sop1(0x03, 124, 0xFF));
+        words.push((1u32 << 12) | 1u32);
+        words.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_ALLOC_REQ)));
+
+        // Compute unique per-workgroup tag s10 = (s2 << 16) | (s1 << 8) | s0
+        words.push(enc_sop2(0x1E, 10, 2, 128 + 16)); // s10 = s2 << 16
+        words.push(enc_sop2(0x1E, 11, 1, 128 + 8)); // s11 = s1 << 8
+        words.push(enc_sop2(0x10, 10, 10, 11)); // s10 |= s11
+        words.push(enc_sop2(0x10, 10, 10, 0)); // s10 |= s0
+
+        // Export pos0 = (wg_id.x, wg_id.y, wg_id.z, tag) and prim = (wg_id.x, wg_id.y, wg_id.z)
+        words.push(enc_vop1(0x01, 1, 0)); // v1 = s0 (wg_id.x)
+        words.push(enc_vop1(0x01, 2, 1)); // v2 = s1 (wg_id.y)
+        words.push(enc_vop1(0x01, 3, 2)); // v3 = s2 (wg_id.z)
+        words.push(enc_vop1(0x01, 4, 10)); // v4 = tag
+
+        // Pack prim_word in s12 = (s2 << 20) | (s1 << 10) | s0 -> v9
+        words.push(enc_sop2(0x1E, 12, 2, 128 + 20));
+        words.push(enc_sop2(0x1E, 13, 1, 128 + 10));
+        words.push(enc_sop2(0x10, 12, 12, 13));
+        words.push(enc_sop2(0x10, 12, 12, 0));
+        words.push(enc_vop1(0x01, 9, 12));
+
+        words.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [1, 2, 3, 4])); // pos0
+        words.extend_from_slice(&enc_exp(20, 0x1, false, true, false, [9, 0, 0, 0])); // prim done
+        words.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_DONE)));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Mesh,
+                workgroup_size: [1, 1, 1],
+                workgroup_id_sgpr_base: Some(0),
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("multi-dim mesh shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.stage, ShaderStage::Compute);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("@builtin(num_workgroups)"),
+            "mesh output indexing must bind @builtin(num_workgroups):\n{}",
+            out.wgsl
+        );
+        let layout = out.mesh_output.expect("mesh_output layout must be present");
+        assert_eq!(
+            layout,
+            MeshOutputLayout {
+                max_vertices: 1,
+                max_primitives: 1,
+                vertex_words: 4,
+            }
+        );
+        let record_words = layout.group_record_words() as usize;
+        let index_base = layout.index_base_words() as usize;
+        assert_eq!(record_words, 11);
+        assert_eq!(index_base, 8);
+
+        let module = parse_and_validate_wgsl(&out.wgsl);
+        let ms_name = module
+            .global_variables
+            .iter()
+            .find_map(|(_, g)| {
+                g.binding
+                    .as_ref()
+                    .is_some_and(|b| b.group == 3 && b.binding == 0)
+                    .then(|| g.name.clone())
+                    .flatten()
+            })
+            .expect("ms_out global at @group(3) @binding(0)");
+
+        // 1) Execute across 2D [2, 2, 1], 3D [2, 1, 2], 3D [1, 2, 2], and overflow-bounded 3D [2, 2, 2]
+        //    (where `RUNTIME_ARRAY_LEN = 64` fits `64 / 11 = 5` records: groups 0..5 write cleanly
+        //    while groups 5..8 are skipped without touching trailing words 55..64!).
+        let max_fit = crate::wave_emul::interp::RUNTIME_ARRAY_LEN / record_words;
+        assert_eq!(max_fit, 5);
+        for [gx_n, gy_n, gz_n] in [[2u32, 2, 1], [2, 1, 2], [1, 2, 2], [2, 2, 2]] {
+            let mem = Memory::new(&module);
+            mem.set(
+                &module,
+                &ms_name,
+                Val::C(vec![
+                    Val::U(0xCAFE_BABE);
+                    crate::wave_emul::interp::RUNTIME_ARRAY_LEN
+                ]),
+            );
+            run_compute(&module, &mem, "cs_main", [gx_n, gy_n, gz_n]);
+            let buf = mem.get(&module, &ms_name);
+            let words_out = buf.comps();
+
+            let total_groups = (gx_n * gy_n * gz_n) as usize;
+            let expected_written = total_groups.min(max_fit);
+            for gz in 0..gz_n {
+                for gy in 0..gy_n {
+                    for gx in 0..gx_n {
+                        let linear = (gx + gx_n * (gy + gy_n * gz)) as usize;
+                        if linear >= expected_written {
+                            continue;
+                        }
+                        let rec = linear * record_words;
+                        assert_eq!(
+                            words_out[rec].u(),
+                            1,
+                            "dispatch [{gx_n},{gy_n},{gz_n}] group ({gx},{gy},{gz}) vertex count"
+                        );
+                        assert_eq!(
+                            words_out[rec + 1].u(),
+                            1,
+                            "dispatch [{gx_n},{gy_n},{gz_n}] group ({gx},{gy},{gz}) prim count"
+                        );
+                        assert_eq!(words_out[rec + 2].u(), 0);
+                        assert_eq!(words_out[rec + 3].u(), 0);
+                        let expected_tag = (gz << 16) | (gy << 8) | gx;
+                        assert_eq!(words_out[rec + 4].u(), gx, "pos.x ({gx},{gy},{gz})");
+                        assert_eq!(words_out[rec + 5].u(), gy, "pos.y ({gx},{gy},{gz})");
+                        assert_eq!(words_out[rec + 6].u(), gz, "pos.z ({gx},{gy},{gz})");
+                        assert_eq!(words_out[rec + 7].u(), expected_tag, "pos.w ({gx},{gy},{gz})");
+                        assert_eq!(
+                            [
+                                words_out[rec + index_base].u(),
+                                words_out[rec + index_base + 1].u(),
+                                words_out[rec + index_base + 2].u(),
+                            ],
+                            [gx, gy, gz],
+                            "prim indices ({gx},{gy},{gz})"
+                        );
+                    }
+                }
+            }
+            for tail_idx in (expected_written * record_words)..crate::wave_emul::interp::RUNTIME_ARRAY_LEN {
+                assert_eq!(
+                    words_out[tail_idx].u(),
+                    0xCAFE_BABE,
+                    "dispatch [{gx_n},{gy_n},{gz_n}] must not touch out-of-bounds word {tail_idx}"
+                );
+            }
+        }
+
+        // 2) Also verify `exp param0` (`vertex_words = 8`, `record_words = 15`) across 2D `[2, 2, 1]`
+        //    (`4 * 15 = 60 <= 64`) so all four workgroups write disjoint `pos0` + `param0` + `prim` records.
+        let mut words_p = words.clone();
+        // Insert `exp param0 [4, 1, 2, 3]` right before `exp prim` (which is 4 words before the end)
+        let insert_at = words_p.len() - 4;
+        let param_exp = enc_exp(32, 0xF, false, false, false, [4, 1, 2, 3]);
+        words_p.splice(insert_at..insert_at, param_exp);
+
+        let out_p = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words_p),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Mesh,
+                workgroup_size: [1, 1, 1],
+                workgroup_id_sgpr_base: Some(0),
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("multi-dim mesh shader with param0 must translate");
+        assert!(out_p.naga_validated);
+        assert_eq!(out_p.unsupported_op_count, 0, "WGSL:\n{}", out_p.wgsl);
+        let layout_p = out_p.mesh_output.expect("mesh_output with param0");
+        assert_eq!(layout_p.group_record_words(), 15);
+
+        let mod_p = parse_and_validate_wgsl(&out_p.wgsl);
+        let ms_p = mod_p
+            .global_variables
+            .iter()
+            .find_map(|(_, g)| {
+                g.binding
+                    .as_ref()
+                    .is_some_and(|b| b.group == 3 && b.binding == 0)
+                    .then(|| g.name.clone())
+                    .flatten()
+            })
+            .expect("ms_out global");
+        let mem_p = Memory::new(&mod_p);
+        mem_p.set(
+            &mod_p,
+            &ms_p,
+            Val::C(vec![Val::U(0xDEAD_BEEF); crate::wave_emul::interp::RUNTIME_ARRAY_LEN]),
+        );
+        run_compute(&mod_p, &mem_p, "cs_main", [2, 2, 1]);
+        let buf_p = mem_p.get(&mod_p, &ms_p);
+        let wp = buf_p.comps();
+        for gy in 0..2u32 {
+            for gx in 0..2u32 {
+                let rec = ((gx + 2 * gy) * 15) as usize;
+                let tag = (gy << 8) | gx;
+                assert_eq!(wp[rec + 8].u(), tag, "param0.x mismatch ({gx},{gy})");
+                assert_eq!(wp[rec + 9].u(), gx, "param0.y mismatch ({gx},{gy})");
+                assert_eq!(wp[rec + 10].u(), gy, "param0.z mismatch ({gx},{gy})");
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_exp_prim_null_prim_bit_culls_to_degenerate_zero_triangle_and_overwrites_stale_ms_out() {
+        // Mesh shader (`workgroup_size = [4, 1, 1]`, 4 vertices, 3 primitives):
+        //   - Lane 0: valid prim `(0, 1, 2)` (bit 31 = 0)
+        //   - Lane 1: culled prim `0x8000_0000 | (1 << 20) | (2 << 10) | 3` (`null_prim` bit 31 = 1!)
+        //   - Lane 2: valid prim `(1, 2, 3)` (bit 31 = 0)
+        // Pre-fill `ms_out` with stale `0xDEAD_BEEF` to verify culled prims overwrite stale indices
+        // with degenerate `(0, 0, 0)` rather than leaving stale memory or emitting `(3, 2, 1)`.
+        let mut words = Vec::new();
+        words.push(enc_sop1(0x03, 124, 0xFF));
+        words.push((3u32 << 12) | 4u32); // 4 vertices, 3 primitives
+        words.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_ALLOC_REQ)));
+
+        // Export simple vertex positions
+        words.push(enc_vop1(0x01, 1, 242)); // v1 = 1.0
+        words.push(enc_vop1(0x01, 2, 128)); // v2 = 0.0
+        words.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [1, 2, 2, 1]));
+
+        // Build dynamic prim_word in v8 based on v0 (`local_idx`):
+        //   v8 = prim0 = (2 << 20) | (1 << 10) | 0
+        //   if v0 == 1: v8 = 0x8000_0000 | (1 << 20) | (2 << 10) | 3  (null_prim!)
+        //   if v0 == 2: v8 = (3 << 20) | (2 << 10) | 1
+        words.push(enc_vop1(0x01, 8, 0xFF));
+        words.push((2u32 << 20) | (1u32 << 10));
+        words.push(enc_vop1(0x01, 9, 0xFF));
+        words.push(0x8000_0000u32 | (1u32 << 20) | (2u32 << 10) | 3u32);
+        words.push(enc_vopc(0xC2, 128 + 1, 0)); // vcc = (1 == v0)
+        words.push(enc_vop2(0x01, 8, 256 + 8, 9)); // v8 = vcc ? v9 : v8
+        words.push(enc_vop1(0x01, 10, 0xFF));
+        words.push((3u32 << 20) | (2u32 << 10) | 1u32);
+        words.push(enc_vopc(0xC2, 128 + 2, 0)); // vcc = (2 == v0)
+        words.push(enc_vop2(0x01, 8, 256 + 8, 10)); // v8 = vcc ? v10 : v8
+
+        words.extend_from_slice(&enc_exp(20, 0x1, false, true, false, [8, 0, 0, 0])); // exp prim done
+        words.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_DONE)));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Mesh,
+                workgroup_size: [4, 1, 1],
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("null_prim mesh shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("2147483648u") || out.wgsl.contains("0x80000000"),
+            "exp prim must test GFX10.3 bit 31 null_prim flag:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("1023u") || out.wgsl.contains("0x3ff"),
+            "exp prim must retain 10-bit index mask:\n{}",
+            out.wgsl
+        );
+
+        let layout = out.mesh_output.expect("mesh_output layout");
+        let record_words = layout.group_record_words() as usize;
+        let index_base = layout.index_base_words() as usize;
+
+        let module = parse_and_validate_wgsl(&out.wgsl);
+        let ms_name = module
+            .global_variables
+            .iter()
+            .find_map(|(_, g)| {
+                g.binding
+                    .as_ref()
+                    .is_some_and(|b| b.group == 3 && b.binding == 0)
+                    .then(|| g.name.clone())
+                    .flatten()
+            })
+            .expect("ms_out global");
+
+        let mem = Memory::new(&module);
+        mem.set(&module, &ms_name, Val::C(vec![Val::U(0xDEAD_BEEF); record_words]));
+        run_compute(&module, &mem, "cs_main", [1, 1, 1]);
+        let buf = mem.get(&module, &ms_name);
+        let words_out = buf.comps();
+
+        assert_eq!(words_out[0].u(), 4);
+        assert_eq!(words_out[1].u(), 3);
+        // Prim 0: valid (0, 1, 2)
+        assert_eq!(
+            [
+                words_out[index_base].u(),
+                words_out[index_base + 1].u(),
+                words_out[index_base + 2].u()
+            ],
+            [0, 1, 2]
+        );
+        // Prim 1: null_prim set -> must overwrite stale 0xDEAD_BEEF with degenerate (0, 0, 0)
+        assert_eq!(
+            [
+                words_out[index_base + 3].u(),
+                words_out[index_base + 4].u(),
+                words_out[index_base + 5].u()
+            ],
+            [0, 0, 0],
+            "null_prim must emit degenerate (0, 0, 0) triangle"
+        );
+        // Prim 2: valid (1, 2, 3)
+        assert_eq!(
+            [
+                words_out[index_base + 6].u(),
+                words_out[index_base + 7].u(),
+                words_out[index_base + 8].u()
+            ],
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn mimg_1d_and_1d_array_load_mip_store_sample_l_and_sample_d_use_exact_vgpr_offsets() {
+        // Compute shader covering non-a16 1D (`dim:0`) and 1DArray (`dim:4`) MIMG VGPR layouts:
+        //   - image_load (0x00, dim:0): v2 = x (must NOT read v3)
+        //   - image_load_mip (0x01, dim:0): v4 = x, v5 = mip (must NOT read v6)
+        //   - image_load_mip (0x01, dim:4): v8 = x, v9 = slice, v10 = mip
+        //   - image_store (0x08, dim:0): v12 = x (must NOT read v13)
+        //   - image_sample_l (0x24, dim:0): v16 = u, v17 = lod (must NOT read v18)
+        //   - image_sample_d (0x22, dim:0): v20 = dudx, v21 = dudy, v22 = u (must NOT read v24)
+        let mut words = Vec::new();
+        // Seed only the genuinely used address VGPRs from v0 (local_id.x)
+        for reg in [2u8, 4, 5, 8, 9, 10, 12, 16, 17, 20, 21, 22] {
+            words.push(enc_vop2(0x25, reg, 128 + u16::from(reg), 0)); // v[reg] = reg + v0
+        }
+        // image_load 1D -> v30
+        words.extend_from_slice(&enc_mimg(0x00, 0x1, 0, 2, 30, 2, 0));
+        // image_load_mip 1D -> v31
+        words.extend_from_slice(&enc_mimg(0x01, 0x1, 0, 4, 31, 2, 0));
+        // image_load_mip 1DArray -> v32
+        words.extend_from_slice(&enc_mimg(0x01, 0x1, 4, 8, 32, 4, 0));
+        // image_sample_l 1D -> v33
+        words.extend_from_slice(&enc_mimg(0x24, 0x1, 0, 16, 33, 6, 1));
+        // image_sample_d 1D -> v34
+        words.extend_from_slice(&enc_mimg(0x22, 0x1, 0, 20, 34, 6, 1));
+        // Fold results into v30..v33 and write via image_store 1D
+        words.push(enc_vop2(0x03, 30, 256 + 30, 31));
+        words.push(enc_vop2(0x03, 31, 256 + 31, 32));
+        words.push(enc_vop2(0x03, 32, 256 + 32, 33));
+        words.push(enc_vop2(0x03, 33, 256 + 33, 34));
+        words.extend_from_slice(&enc_mimg(0x08, 0xF, 0, 12, 30, 8, 0));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Compute,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("1D / 1DArray MIMG compute shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("textureLoad("), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("textureSampleLevel("), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("textureSampleGrad("), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("textureStore("), "WGSL:\n{}", out.wgsl);
+        // None of the phantom 2D-shifted VGPRs (v3, v6, v13, v18, v24) may appear in the WGSL.
+        for phantom in ["v_3_", "v_6_", "v_13_", "v_18_", "v_24_"] {
+            assert!(
+                !out.wgsl.contains(phantom),
+                "1D MIMG must not read phantom 2D-shifted VGPR {phantom}:\n{}",
+                out.wgsl
+            );
+        }
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn mimg_shadow_csm_2d_array_rounds_slice_and_get_lod_high_vdata_safe() {
+        // Fragment shader exercising cascaded shadow map `Texture2DArray` (`dim:5`) shadow ops:
+        //   - image_sample_c_lz (0x2F, dim:5): v[2]=z_ref, v[3]=u, v[4]=v, v[5]=cascade_slice
+        //   - image_sample_c_o (0x38, dim:5): v[6]=offset, v[7]=z_ref, v[8]=u, v[9]=v, v[10]=slice
+        //   - image_gather4_c_lz (0x4F, dim:5): v[2]=z_ref, v[3]=u, v[4]=v, v[5]=slice
+        //   - image_gather4_c_lz_o (0x5F, dim:5): v[6]=offset, v[7]=z_ref, v[8]=u, v[9]=v, v[10]=slice
+        // Plus `image_get_lod` (0x60) with dmask:0x0, d16:true, and high vdata=254 (no overflow wrap).
+        let mut words = Vec::new();
+        for (idx, reg) in (2u8..=10u8).enumerate() {
+            words.push(enc_vintrp(0, reg, (idx / 4) as u8, (idx % 4) as u8, 0));
+        }
+        words.extend_from_slice(&enc_mimg(0x2F, 0x1, 5, 2, 20, 2, 1)); // image_sample_c_lz
+        words.extend_from_slice(&enc_mimg(0x38, 0x1, 5, 6, 21, 2, 1)); // image_sample_c_o
+        words.extend_from_slice(&enc_mimg(0x4F, 0x1, 5, 2, 24, 2, 1)); // image_gather4_c_lz
+        words.extend_from_slice(&enc_mimg(0x5F, 0x1, 5, 6, 28, 2, 1)); // image_gather4_c_lz_o
+        // image_get_lod (0x60) edge cases: dmask=0, d16=true, and high vdata=254
+        words.extend_from_slice(&enc_mimg_flags(0x60, 0x0, 1, false, true, 3, 32, 2, 1));
+        words.extend_from_slice(&enc_mimg(0x60, 0xF, 1, 3, 254, 2, 1));
+
+        words.push(enc_vop2(0x03, 20, 256 + 20, 24));
+        words.push(enc_vop2(0x03, 21, 256 + 21, 28));
+        words.push(enc_vop2(0x03, 22, 256 + 25, 32));
+        words.push(enc_vop2(0x03, 23, 256 + 29, 254));
+        words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [20, 21, 22, 23]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Pixel,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("CSM 2DArray shadow + image_get_lod fragment shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("texture_depth_2d_array"), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("sampler_comparison"), "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("textureSampleCompareLevel("),
+            "expected textureSampleCompareLevel:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("textureSampleCompare("),
+            "expected textureSampleCompare:\n{}",
+            out.wgsl
+        );
+        assert_eq!(
+            out.wgsl.matches("textureGatherCompare(").count(),
+            2,
+            "expected two textureGatherCompare calls:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("floor(") && out.wgsl.contains("+ 0.5"),
+            "expected D3D12/RDNA2 floor(slice + 0.5) rounding for Texture2DArray:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
     }
 }

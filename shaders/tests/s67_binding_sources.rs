@@ -711,7 +711,7 @@ fn s67_bindless_texture_and_sampler_valu_roundtrip_64bit_shift_and_spilled_heap(
     // 2) Root CBV s[10:11]+0x14 -> v_and_or_b32(& 0xFF | 0) -> v_lshlrev_b64 << 4 ->
     //    v_add_co_u32 (heap base s18) -> v_readfirstlane_b32 -> S#
     words.extend_from_slice(&enc_smem(0x00, 49, 5, 0x7D, 0x14, false, false)); // s49 = RootDescriptor(10) + 0x14
-    words.extend_from_slice(&enc_vop3(0x36F, 6, 49, 0xFF, 128, false, 0, 0, 0)); // v_and_or_b32 v6, s49, 0xFF, 0
+    words.extend_from_slice(&enc_vop3(0x371, 6, 49, 0xFF, 128, false, 0, 0, 0)); // v_and_or_b32 v6, s49, 0xFF, 0
     words.push(0x0000_00FF);
     words.push(enc_vop1(0x01, 7, 128)); // v7 = 0
     words.extend_from_slice(&enc_vop3(0x2FF, 6, 128 + 4, 256 + 6, 0, false, 0, 0, 0)); // v_lshlrev_b64 v[6:7], 4, v[6:7]

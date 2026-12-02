@@ -342,10 +342,50 @@
   }
 
   function normalizeSafeOffset(value, label = 'offset') {
+    if (typeof value === 'bigint') {
+      if (value < 0n || value > MAX_SAFE_INTEGER_BIGINT) {
+        throw new RangeError(`Invalid WGPK ${label}: ${value.toString()}`);
+      }
+      const num = Number(value);
+      if (!Number.isSafeInteger(num) || num < 0) {
+        throw new RangeError(`Invalid WGPK ${label}: ${value.toString()}`);
+      }
+      return num;
+    }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`Invalid WGPK ${label}: ${value}`);
     }
     return value;
+  }
+
+  function measureUtf8ByteLength(str) {
+    if (typeof str !== 'string') {
+      return 0;
+    }
+    const len = str.length;
+    let bytes = len;
+    for (let i = 0; i < len; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) {
+        continue;
+      }
+      if (code < 0x800) {
+        bytes += 1;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          // Surrogate pair: 2 UTF-16 code units -> 4 UTF-8 bytes (+2 over `len`).
+          bytes += 2;
+          i += 1;
+        } else {
+          // Unpaired high surrogate -> U+FFFD (3 UTF-8 bytes, +2 over 1 code unit).
+          bytes += 2;
+        }
+      } else {
+        bytes += 2;
+      }
+    }
+    return bytes;
   }
 
   function normalizeU64Offset(value, label = 'offset') {
@@ -910,9 +950,13 @@
         `WGPK pack truncated: ${bytes.byteLength} bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
       );
     }
-    if (totalFileBytes !== null && totalFileBytes !== undefined && totalFileBytes < dataStart) {
+    const normalizedTotalFileBytes =
+      totalFileBytes !== null && totalFileBytes !== undefined
+        ? normalizeSafeOffset(totalFileBytes, 'totalFileBytes')
+        : null;
+    if (normalizedTotalFileBytes !== null && normalizedTotalFileBytes < dataStart) {
       throw new Error(
-        `WGPK pack truncated: ${totalFileBytes} total bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
+        `WGPK pack truncated: ${normalizedTotalFileBytes} total bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
       );
     }
 
@@ -931,10 +975,10 @@
     // - WGPK v1 allows unsigned 32-bit byte indices [0..0xFFFFFFFF] up to exact 4 GiB (0x100000000).
     // - WGPK v2 allows 64-bit byte offsets up to Number.MAX_SAFE_INTEGER (~8 PiB).
     const upperBound =
-      totalFileBytes !== null && totalFileBytes !== undefined
+      normalizedTotalFileBytes !== null
         ? isV2
-          ? totalFileBytes
-          : Math.min(totalFileBytes, U32_RANGE_LIMIT)
+          ? normalizedTotalFileBytes
+          : Math.min(normalizedTotalFileBytes, U32_RANGE_LIMIT)
         : isV2
           ? Number.MAX_SAFE_INTEGER
           : U32_RANGE_LIMIT;
@@ -1084,9 +1128,7 @@
         : options && options.totalBytes !== undefined && options.totalBytes !== null
           ? options.totalBytes
           : null;
-    if (rawTotal !== null && (!Number.isSafeInteger(rawTotal) || rawTotal < 0)) {
-      throw new RangeError(`totalBytes must be a non-negative safe integer, got: ${rawTotal}`);
-    }
+    const totalBytes = rawTotal !== null ? normalizeSafeOffset(rawTotal, 'totalBytes') : null;
 
     const header = parseWgpkHeader(bytes);
     const { version, entryBytes, entryCount, dataStart } = header;
@@ -1095,18 +1137,18 @@
         `WGPK pack truncated: ${bytes.byteLength} bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
       );
     }
-    if (rawTotal !== null && rawTotal < dataStart) {
+    if (totalBytes !== null && totalBytes < dataStart) {
       throw new Error(
-        `WGPK pack truncated: ${rawTotal} total bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
+        `WGPK pack truncated: ${totalBytes} total bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
       );
     }
 
     const isV2 = version === WGPK_VERSION_V2;
     const upperBound =
-      rawTotal !== null
+      totalBytes !== null
         ? isV2
-          ? rawTotal
-          : Math.min(rawTotal, U32_RANGE_LIMIT)
+          ? totalBytes
+          : Math.min(totalBytes, U32_RANGE_LIMIT)
         : isV2
           ? Number.MAX_SAFE_INTEGER
           : U32_RANGE_LIMIT;
@@ -1821,10 +1863,7 @@
         : options && options.totalBytes !== undefined && options.totalBytes !== null
           ? options.totalBytes
           : null;
-    if (rawTotal !== null && (!Number.isSafeInteger(rawTotal) || rawTotal < 0)) {
-      throw new RangeError(`totalBytes must be a non-negative safe integer, got: ${rawTotal}`);
-    }
-    const totalBytes = rawTotal;
+    const totalBytes = rawTotal !== null ? normalizeSafeOffset(rawTotal, 'totalBytes') : null;
 
     const header = parseWgpkHeader(bytes);
     const { rawEntries, stageCounts, totalPayloadBytes, maxEnd } = parseWgpkEntryTable(
@@ -1889,7 +1928,12 @@
         : entryStart;
     const relStart = status === 206 ? entryStart - spanStart : entryStart;
     const relEnd = relStart + entryLength;
-    if (relStart < 0 || relEnd > bytes.byteLength) {
+    if (
+      !Number.isSafeInteger(relStart) ||
+      !Number.isSafeInteger(relEnd) ||
+      relStart < 0 ||
+      relEnd > bytes.byteLength
+    ) {
       throw new RangeError(
         `WGPK range slice [${relStart}..${relEnd}) exceeds chunk byteLength ${bytes.byteLength}`
       );
@@ -1997,6 +2041,7 @@
     selectWgslPackUrl,
     normalizeSafeOffset,
     normalizeU64Offset,
+    measureUtf8ByteLength,
     resolvePackVersionOption,
     sanitizeNonNegativeInt,
     isSharedArrayBuffer,

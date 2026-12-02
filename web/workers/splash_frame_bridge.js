@@ -14,6 +14,11 @@
   const DEFAULT_MIN_VISIBLE_LUMA = 8;
   const DEFAULT_MIN_VISIBLE_PIXELS = 4;
   const DEFAULT_NONBLACK_GRID_MAX_DIM = 64;
+  const DEFAULT_SWAPCHAIN_PROBE_TIMEOUT_MS = 5000;
+  const GPU_MAP_MODE_READ =
+    typeof GPUMapMode !== 'undefined' && typeof GPUMapMode.READ === 'number'
+      ? GPUMapMode.READ
+      : 0x0001;
 
   const SPLASH_FRAME_SOURCE = Object.freeze({
     RAW: 'raw',
@@ -840,10 +845,34 @@
       this._onFirstPresent = opts.onFirstPresent || null;
       this._onFirstVisibleFrame = opts.onFirstVisibleFrame || null;
       this._pixelProbe = rawProbe || null;
+      this._holdUntilVisible =
+        opts.holdUntilVisible !== undefined
+          ? Boolean(opts.holdUntilVisible)
+          : opts.requireNonBlackPixels !== undefined
+            ? Boolean(opts.requireNonBlackPixels)
+            : Boolean(this._pixelProbe);
       this._requireNonBlackPixels =
         opts.requireNonBlackPixels !== undefined
           ? Boolean(opts.requireNonBlackPixels)
-          : Boolean(this._pixelProbe);
+          : Boolean(this._holdUntilVisible || this._pixelProbe);
+      this._swapchainProbeTimeoutMs =
+        typeof opts.swapchainProbeTimeoutMs === 'number' &&
+        Number.isFinite(opts.swapchainProbeTimeoutMs) &&
+        opts.swapchainProbeTimeoutMs >= 0
+          ? Math.floor(opts.swapchainProbeTimeoutMs)
+          : DEFAULT_SWAPCHAIN_PROBE_TIMEOUT_MS;
+      this._setTimeoutFn =
+        typeof opts.setTimeoutFn === 'function'
+          ? opts.setTimeoutFn
+          : typeof setTimeout === 'function'
+            ? (fn, ms) => setTimeout(fn, ms)
+            : null;
+      this._clearTimeoutFn =
+        typeof opts.clearTimeoutFn === 'function'
+          ? opts.clearTimeoutFn
+          : typeof clearTimeout === 'function'
+            ? (id) => clearTimeout(id)
+            : null;
       this._minVisibleLuma = normalizeMinVisibleLuma(
         opts.minVisibleLuma,
         DEFAULT_MIN_VISIBLE_LUMA
@@ -906,6 +935,13 @@
       this._lateSplashFramesIgnored = 0;
       this._suppressedBlackFrames = 0;
       this._lastSampledMaxLuma = 0;
+      this._swapchainProbeInFlight = false;
+      this._swapchainProbeGeneration = 0;
+      this._swapchainProbeTimeoutTimer = null;
+      this._swapchainProbeActiveBuffer = null;
+      this._swapchainProbeCount = 0;
+      this._swapchainProbeErrorCount = 0;
+      this._swapchainProbeTimeoutCount = 0;
       this._lumaProbeScratch = {
         visible: false,
         maxLuma: 0,
@@ -1062,6 +1098,26 @@
       return this._requireNonBlackPixels;
     }
 
+    get holdUntilVisible() {
+      return this._holdUntilVisible;
+    }
+
+    get swapchainProbeInFlight() {
+      return this._swapchainProbeInFlight;
+    }
+
+    get swapchainProbeCount() {
+      return sanitizeCounter(this._swapchainProbeCount);
+    }
+
+    get swapchainProbeErrorCount() {
+      return sanitizeCounter(this._swapchainProbeErrorCount);
+    }
+
+    get swapchainProbeTimeoutCount() {
+      return sanitizeCounter(this._swapchainProbeTimeoutCount);
+    }
+
     get minVisibleLuma() {
       return this._minVisibleLuma;
     }
@@ -1200,6 +1256,71 @@
       };
     }
 
+    _clearSwapchainProbeTimeout() {
+      if (this._swapchainProbeTimeoutTimer !== null) {
+        const timer = this._swapchainProbeTimeoutTimer;
+        this._swapchainProbeTimeoutTimer = null;
+        if (typeof this._clearTimeoutFn === 'function') {
+          try {
+            this._clearTimeoutFn(timer);
+          } catch (_) {
+            // Ignore timer cleanup errors.
+          }
+        }
+      }
+    }
+
+    _safeUnmapProbeBuffer(buffer) {
+      if (!buffer || buffer.destroyed || typeof buffer.unmap !== 'function') {
+        return;
+      }
+      try {
+        buffer.unmap();
+      } catch (_) {
+        // Ignore unmap errors on lost, destroyed, or unmapped buffers.
+      }
+    }
+
+    _cancelSwapchainProbe() {
+      this._clearSwapchainProbeTimeout();
+      this._swapchainProbeGeneration += 1;
+      const activeBuf = this._swapchainProbeActiveBuffer;
+      this._swapchainProbeActiveBuffer = null;
+      const wasInFlight = this._swapchainProbeInFlight;
+      this._swapchainProbeInFlight = false;
+      if (activeBuf) {
+        this._safeUnmapProbeBuffer(activeBuf);
+      }
+      return wasInFlight;
+    }
+
+    /**
+     * Cancel any in-flight async swapchain luminance probe and release the lock immediately.
+     */
+    cancelSwapchainProbe() {
+      return this._cancelSwapchainProbe();
+    }
+
+    /**
+     * Recover cleanly from a WebGPU device loss / reset: invalidates any in-flight swapchain
+     * probe (`swapchainProbeInFlight -> false`) so a stuck `mapAsync` cannot wedge reveal, and
+     * destroys external scratch textures bound to the lost device.
+     */
+    notifyDeviceReset() {
+      const cancelledProbe = this._cancelSwapchainProbe();
+      const texturesDestroyed = this._destroyExternalScratchTextures();
+      this._pendingDevice = null;
+      return {
+        cancelledProbe,
+        texturesDestroyed,
+        swapchainProbeInFlight: this._swapchainProbeInFlight,
+      };
+    }
+
+    handleDeviceReset() {
+      return this.notifyDeviceReset();
+    }
+
     _resetLumaScratch() {
       const s = this._lumaProbeScratch;
       s.visible = false;
@@ -1214,7 +1335,8 @@
       defaultBytesPerPixel = 4,
       defaultStrideBytes = null,
       defaultFormat = null,
-      defaultColorRange = null
+      defaultColorRange = null,
+      defaultBgra = false
     ) {
       const p = this._lumaProbeOpts;
       p.minVisibleLuma =
@@ -1244,7 +1366,10 @@
       p.bytesPerPixel = defaultBytesPerPixel;
       p.format =
         overrideOpts && overrideOpts.format !== undefined ? overrideOpts.format : defaultFormat;
-      p.bgra = Boolean(overrideOpts && overrideOpts.bgra === true);
+      p.bgra =
+        overrideOpts && overrideOpts.bgra !== undefined
+          ? Boolean(overrideOpts.bgra)
+          : Boolean(defaultBgra);
       p.colorRange = defaultColorRange;
       p.respectAlpha = Boolean(overrideOpts && overrideOpts.respectAlpha === true);
       p.earlyExit = false;
@@ -1265,9 +1390,20 @@
         return scratch;
       }
       if (typeof result === 'object') {
-        if (typeof result.visible === 'boolean' || typeof result.hasVisiblePixels === 'boolean') {
+        if (
+          typeof result.visible === 'boolean' ||
+          typeof result.hasVisiblePixels === 'boolean' ||
+          typeof result.hasVisibleNonBlackPixels === 'boolean' ||
+          typeof result.nonBlack === 'boolean'
+        ) {
           const vis =
-            typeof result.visible === 'boolean' ? result.visible : Boolean(result.hasVisiblePixels);
+            typeof result.visible === 'boolean'
+              ? result.visible
+              : typeof result.hasVisiblePixels === 'boolean'
+                ? result.hasVisiblePixels
+                : typeof result.hasVisibleNonBlackPixels === 'boolean'
+                  ? result.hasVisibleNonBlackPixels
+                  : Boolean(result.nonBlack);
           scratch.visible = vis;
           scratch.maxLuma = sanitizeLuma(
             result.maxLuma !== undefined ? result.maxLuma : vis ? 255 : 0
@@ -1291,21 +1427,66 @@
           result instanceof ArrayBuffer ||
           (typeof SharedArrayBuffer !== 'undefined' && result instanceof SharedArrayBuffer)
         ) {
-          const probeOpts = this._configureLumaProbeOpts(overrideOpts, 4, null, null, null);
+          const probeOpts = this._configureLumaProbeOpts(overrideOpts, 4, null, null, null, false);
           hasVisibleNonBlackPixels(result, fallbackWidth, fallbackHeight, probeOpts);
           return scratch;
         }
         if (result.data !== undefined && result.data !== null) {
           const w = result.width !== undefined ? result.width : fallbackWidth;
           const h = result.height !== undefined ? result.height : fallbackHeight;
+          const resultBpp =
+            result.bytesPerPixel === 1 || result.format === 'y8' || result.format === 'luma'
+              ? 1
+              : 4;
+          const resultFmt =
+            typeof result.format === 'string' && result.format.length > 0
+              ? result.format.trim().toLowerCase()
+              : null;
+          const resultIsBgra = Boolean(
+            result.bgra === true || resultFmt === 'bgra8' || resultFmt === 'bgra8unorm'
+          );
+          const resultColorRange =
+            result.colorRange === COLOR_RANGE.LIMITED || result.colorRange === COLOR_RANGE.FULL
+              ? result.colorRange
+              : null;
           const probeOpts = this._configureLumaProbeOpts(
             overrideOpts,
-            4,
+            resultBpp,
             result.strideBytes !== undefined ? result.strideBytes : null,
-            null,
-            null
+            resultFmt,
+            resultColorRange,
+            resultIsBgra
           );
           hasVisibleNonBlackPixels(result.data, w, h, probeOpts);
+          return scratch;
+        }
+        if (typeof result.maxLuma === 'number' && Number.isFinite(result.maxLuma)) {
+          const minLuma =
+            overrideOpts && overrideOpts.minVisibleLuma !== undefined
+              ? normalizeMinVisibleLuma(overrideOpts.minVisibleLuma, this._minVisibleLuma)
+              : this._minVisibleLuma;
+          const minPixels =
+            overrideOpts && overrideOpts.minVisiblePixels !== undefined
+              ? normalizePositiveIntOption(
+                  overrideOpts.minVisiblePixels,
+                  this._minVisiblePixels,
+                  'minVisiblePixels'
+                )
+              : this._minVisiblePixels;
+          const maxLuma = sanitizeLuma(result.maxLuma);
+          const hasExplicitVisPx =
+            typeof result.visiblePixels === 'number' && Number.isFinite(result.visiblePixels);
+          const visPx = hasExplicitVisPx
+            ? sanitizeCounter(result.visiblePixels)
+            : maxLuma >= minLuma
+              ? minPixels
+              : 0;
+          scratch.maxLuma = maxLuma;
+          scratch.visiblePixels = visPx;
+          scratch.sampledPixels = sanitizeCounter(
+            result.sampledPixels !== undefined ? result.sampledPixels : 1
+          );
+          scratch.visible = maxLuma >= minLuma && visPx >= minPixels;
           return scratch;
         }
       }
@@ -1320,15 +1501,22 @@
       const w = frame.width;
       const h = frame.height;
       const planes = frame.planes || null;
-      const fmt = frame.format;
+      const rawFmt = frame.format;
+      const fmt =
+        typeof rawFmt === 'string' && rawFmt.length > 0 ? rawFmt.trim().toLowerCase() : rawFmt;
 
       if (
         fmt === PIXEL_FORMAT.RGBA8 ||
         fmt === PIXEL_FORMAT.BGRA8 ||
+        fmt === 'rgba8unorm' ||
+        fmt === 'bgra8unorm' ||
         fmt === 0 ||
         (!fmt && (frame.rgba || frame.bgra || (planes && (planes.rgba || planes.bgra))))
       ) {
-        const isBgra = fmt === PIXEL_FORMAT.BGRA8 || Boolean(frame.bgra || (planes && planes.bgra));
+        const isBgra =
+          fmt === PIXEL_FORMAT.BGRA8 ||
+          fmt === 'bgra8unorm' ||
+          Boolean(frame.bgra || (planes && planes.bgra));
         const rgba =
           (planes && (planes.bgra || planes.rgba)) || frame.bgra || frame.rgba || frame.data || null;
         if (rgba) {
@@ -1337,7 +1525,8 @@
             4,
             frame.strideBytes !== undefined ? frame.strideBytes : null,
             isBgra ? 'bgra8' : 'rgba8',
-            null
+            null,
+            isBgra
           );
           hasVisibleNonBlackPixels(rgba, w, h, probeOpts);
           return scratch;
@@ -1352,14 +1541,15 @@
         fmt === 2 ||
         fmt === 3
       ) {
-        const yPlane = (planes && planes.y) || frame.yPlane || frame.y || null;
+        const yPlane = (planes && (planes.y || planes.yPlane)) || frame.yPlane || frame.y || null;
         if (yPlane) {
           const probeOpts = this._configureLumaProbeOpts(
             overrideOpts,
             1,
             frame.yStride !== undefined ? frame.yStride : null,
             null,
-            frame.colorRange || this._colorRange
+            frame.colorRange || this._colorRange,
+            false
           );
           hasVisibleNonBlackPixels(yPlane, w, h, probeOpts);
           return scratch;
@@ -1367,6 +1557,417 @@
       }
 
       return scratch;
+    }
+
+    _emitFirstVisibleFromAsyncProbe(probeResult, meta) {
+      if (this._destroyed || this._firstVisibleFrameSent) {
+        return false;
+      }
+      const completeGuestHandoff = Boolean(meta && meta.completeGuestHandoff === true);
+      if (completeGuestHandoff) {
+        this._guestFirstPresent = true;
+        const shouldSuppress =
+          meta && meta.suppress !== undefined
+            ? Boolean(meta.suppress)
+            : this._suppressSplashAfterFirstPresent;
+        if (shouldSuppress) {
+          this._splashSuppressed = true;
+          this._drainQueueAsIgnored();
+          this._releaseSplashResourcesInternal();
+        }
+      }
+      this._firstVisibleFrameSent = true;
+      if (typeof this._onFirstVisibleFrame === 'function') {
+        this._onFirstVisibleFrame({
+          type: 'first-visible-frame',
+          source: (meta && meta.source) || 'swapchain-probe',
+          width: sanitizeCounter((meta && meta.width) || this._lastFrameWidth),
+          height: sanitizeCounter((meta && meta.height) || this._lastFrameHeight),
+          firstVisibleFrame: true,
+          guestFirstPresent: this._guestFirstPresent,
+          splashSuppressed: this._splashSuppressed,
+          suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
+          lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
+          sampledMaxLuma: probeResult.maxLuma,
+          visiblePixels: probeResult.visiblePixels,
+          sampledPixels: probeResult.sampledPixels,
+        });
+      }
+      return true;
+    }
+
+    _attachAsyncProbePromise(promise, fallbackWidth, fallbackHeight, opts, meta) {
+      if (!promise || typeof promise.then !== 'function') {
+        return null;
+      }
+      if (this._destroyed || this._firstVisibleFrameSent || this._swapchainProbeInFlight) {
+        promise.then(
+          () => {},
+          () => {}
+        );
+        return null;
+      }
+      const gen = this._swapchainProbeGeneration;
+      this._swapchainProbeInFlight = true;
+      this._swapchainProbeCount += 1;
+      let settled = false;
+
+      const timeoutMs =
+        opts && typeof opts.swapchainProbeTimeoutMs === 'number' && Number.isFinite(opts.swapchainProbeTimeoutMs) && opts.swapchainProbeTimeoutMs >= 0
+          ? Math.floor(opts.swapchainProbeTimeoutMs)
+          : this._swapchainProbeTimeoutMs;
+
+      if (timeoutMs > 0 && typeof this._setTimeoutFn === 'function') {
+        this._clearSwapchainProbeTimeout();
+        const timer = this._setTimeoutFn(() => {
+          if (this._swapchainProbeTimeoutTimer === timer) {
+            this._swapchainProbeTimeoutTimer = null;
+          }
+          if (settled || this._destroyed || this._firstVisibleFrameSent || gen !== this._swapchainProbeGeneration) {
+            return;
+          }
+          settled = true;
+          this._swapchainProbeTimeoutCount += 1;
+          this._swapchainProbeErrorCount += 1;
+          this._cancelSwapchainProbe();
+        }, timeoutMs);
+        if (timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+        this._swapchainProbeTimeoutTimer = timer;
+      }
+
+      promise.then(
+        (resolvedValue) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (gen === this._swapchainProbeGeneration) {
+            this._clearSwapchainProbeTimeout();
+            this._swapchainProbeInFlight = false;
+          }
+          if (this._destroyed || this._firstVisibleFrameSent || gen !== this._swapchainProbeGeneration) {
+            return;
+          }
+          const evaluated = this._evaluateProbeOutput(
+            resolvedValue,
+            fallbackWidth,
+            fallbackHeight,
+            opts
+          );
+          if (!evaluated) {
+            return;
+          }
+          this._lastSampledMaxLuma = evaluated.maxLuma;
+          if (evaluated.visible) {
+            this._emitFirstVisibleFromAsyncProbe(evaluated, meta);
+          } else {
+            this._suppressedBlackFrames += 1;
+          }
+        },
+        () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          if (gen === this._swapchainProbeGeneration) {
+            this._clearSwapchainProbeTimeout();
+            this._swapchainProbeInFlight = false;
+            this._swapchainProbeErrorCount += 1;
+          }
+        }
+      );
+      return promise;
+    }
+
+    /**
+     * Probe a WebGPU `MAP_READ` swapchain staging buffer asynchronously without ever leaving
+     * `swapchainProbeInFlight` wedged on `mapAsync` rejection, timeout, or device reset.
+     *
+     * @param {GPUBuffer} buffer
+     * @param {{
+     *   width: number,
+     *   height: number,
+     *   strideBytes?: number,
+     *   format?: string,
+     *   bgra?: boolean,
+     *   minVisibleLuma?: number,
+     *   minVisiblePixels?: number,
+     *   maxGridDim?: number,
+     *   byteOffset?: number,
+     *   byteLength?: number,
+     *   timeoutMs?: number,
+     *   source?: string,
+     *   completeGuestHandoff?: boolean,
+     *   suppress?: boolean,
+     * }} [options]
+     */
+    probeSwapchainBuffer(buffer, options = {}) {
+      if (this._destroyed) {
+        return Promise.resolve({
+          ok: false,
+          skipped: true,
+          reason: 'destroyed',
+          visible: false,
+          swapchainProbeInFlight: false,
+        });
+      }
+      if (this._firstVisibleFrameSent) {
+        return Promise.resolve({
+          ok: true,
+          skipped: true,
+          reason: 'already-visible',
+          visible: true,
+          swapchainProbeInFlight: this._swapchainProbeInFlight,
+        });
+      }
+      if (this._swapchainProbeInFlight) {
+        return Promise.resolve({
+          ok: false,
+          skipped: true,
+          reason: 'probe-in-flight',
+          visible: false,
+          swapchainProbeInFlight: true,
+        });
+      }
+      if (
+        !buffer ||
+        typeof buffer !== 'object' ||
+        buffer.destroyed ||
+        typeof buffer.mapAsync !== 'function' ||
+        typeof buffer.getMappedRange !== 'function'
+      ) {
+        this._swapchainProbeErrorCount += 1;
+        return Promise.resolve({
+          ok: false,
+          visible: false,
+          reason: 'invalid-buffer',
+          swapchainProbeInFlight: false,
+        });
+      }
+
+      const opts = options && typeof options === 'object' ? options : EMPTY_OBJECT;
+      const width =
+        typeof opts.width === 'number' && Number.isFinite(opts.width) && opts.width > 0
+          ? Math.floor(opts.width)
+          : this._lastFrameWidth;
+      const height =
+        typeof opts.height === 'number' && Number.isFinite(opts.height) && opts.height > 0
+          ? Math.floor(opts.height)
+          : this._lastFrameHeight;
+      const timeoutMs =
+        typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 0
+          ? Math.floor(opts.timeoutMs)
+          : this._swapchainProbeTimeoutMs;
+
+      const gen = this._swapchainProbeGeneration;
+      this._swapchainProbeInFlight = true;
+      this._swapchainProbeActiveBuffer = buffer;
+      this._swapchainProbeCount += 1;
+
+      let mapPromise;
+      try {
+        mapPromise = buffer.mapAsync(GPU_MAP_MODE_READ);
+      } catch (err) {
+        if (gen === this._swapchainProbeGeneration) {
+          this._swapchainProbeInFlight = false;
+          this._swapchainProbeActiveBuffer = null;
+          this._swapchainProbeErrorCount += 1;
+        }
+        return Promise.resolve({
+          ok: false,
+          visible: false,
+          reason: 'map-async-throw',
+          error: err instanceof Error ? err.message : String(err),
+          swapchainProbeInFlight: this._swapchainProbeInFlight,
+        });
+      }
+
+      if (!mapPromise || typeof mapPromise.then !== 'function') {
+        if (gen === this._swapchainProbeGeneration) {
+          this._swapchainProbeInFlight = false;
+          this._swapchainProbeActiveBuffer = null;
+          this._swapchainProbeErrorCount += 1;
+        }
+        return Promise.resolve({
+          ok: false,
+          visible: false,
+          reason: 'map-async-non-promise',
+          swapchainProbeInFlight: this._swapchainProbeInFlight,
+        });
+      }
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (payload) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve(payload);
+        };
+
+        if (timeoutMs > 0 && typeof this._setTimeoutFn === 'function') {
+          this._clearSwapchainProbeTimeout();
+          const timer = this._setTimeoutFn(() => {
+            if (this._swapchainProbeTimeoutTimer === timer) {
+              this._swapchainProbeTimeoutTimer = null;
+            }
+            if (settled || this._destroyed || gen !== this._swapchainProbeGeneration) {
+              return;
+            }
+            this._swapchainProbeTimeoutCount += 1;
+            this._swapchainProbeErrorCount += 1;
+            this._cancelSwapchainProbe();
+            finish({
+              ok: false,
+              timedOut: true,
+              visible: false,
+              reason: 'map-async-timeout',
+              swapchainProbeInFlight: false,
+            });
+          }, timeoutMs);
+          if (timer && typeof timer.unref === 'function') {
+            timer.unref();
+          }
+          this._swapchainProbeTimeoutTimer = timer;
+        }
+
+        mapPromise.then(
+          () => {
+            if (settled || this._destroyed || gen !== this._swapchainProbeGeneration) {
+              this._safeUnmapProbeBuffer(buffer);
+              if (gen === this._swapchainProbeGeneration) {
+                this._clearSwapchainProbeTimeout();
+                this._swapchainProbeInFlight = false;
+                this._swapchainProbeActiveBuffer = null;
+              }
+              finish({
+                ok: false,
+                cancelled: true,
+                visible: false,
+                reason: 'probe-cancelled',
+                swapchainProbeInFlight: this._swapchainProbeInFlight,
+              });
+              return;
+            }
+
+            let visible = false;
+            let maxLuma = 0;
+            let visiblePixels = 0;
+            let sampledPixels = 0;
+            let readErr = null;
+            let readOk = false;
+
+            try {
+              const range =
+                opts.byteLength !== undefined
+                  ? buffer.getMappedRange(opts.byteOffset || 0, opts.byteLength)
+                  : buffer.getMappedRange();
+              if (range) {
+                const rawFmt =
+                  typeof opts.format === 'string' && opts.format.length > 0
+                    ? opts.format.trim().toLowerCase()
+                    : this._presentationFormat.toLowerCase();
+                const isBgra =
+                  opts.bgra !== undefined
+                    ? Boolean(opts.bgra)
+                    : rawFmt === 'bgra8' || rawFmt === 'bgra8unorm' || rawFmt === 'bgra8unorm-srgb';
+                const probeOpts = this._configureLumaProbeOpts(
+                  opts,
+                  4,
+                  opts.strideBytes !== undefined ? opts.strideBytes : null,
+                  isBgra ? 'bgra8' : 'rgba8',
+                  null,
+                  isBgra
+                );
+                hasVisibleNonBlackPixels(new Uint8Array(range), width, height, probeOpts);
+                visible = this._lumaProbeScratch.visible;
+                maxLuma = this._lumaProbeScratch.maxLuma;
+                visiblePixels = this._lumaProbeScratch.visiblePixels;
+                sampledPixels = this._lumaProbeScratch.sampledPixels;
+                readOk = true;
+              }
+            } catch (err) {
+              readErr = err;
+            } finally {
+              this._safeUnmapProbeBuffer(buffer);
+              if (gen === this._swapchainProbeGeneration) {
+                this._clearSwapchainProbeTimeout();
+                this._swapchainProbeInFlight = false;
+                this._swapchainProbeActiveBuffer = null;
+              }
+            }
+
+            if (this._destroyed || gen !== this._swapchainProbeGeneration) {
+              finish({
+                ok: false,
+                cancelled: true,
+                visible: false,
+                reason: 'probe-cancelled',
+                swapchainProbeInFlight: this._swapchainProbeInFlight,
+              });
+              return;
+            }
+
+            if (!readOk) {
+              this._swapchainProbeErrorCount += 1;
+              finish({
+                ok: false,
+                visible: false,
+                reason: 'mapped-range-error',
+                error: readErr instanceof Error ? readErr.message : String(readErr || 'empty range'),
+                swapchainProbeInFlight: false,
+              });
+              return;
+            }
+
+            this._lastSampledMaxLuma = maxLuma;
+            let firstVisibleFrameEmitted = false;
+            if (visible && !this._firstVisibleFrameSent) {
+              firstVisibleFrameEmitted = this._emitFirstVisibleFromAsyncProbe(
+                { maxLuma, visiblePixels, sampledPixels },
+                {
+                  source: opts.source || 'swapchain-probe',
+                  width,
+                  height,
+                  completeGuestHandoff: opts.completeGuestHandoff === true,
+                  suppress: opts.suppress,
+                }
+              );
+            } else if (!visible && !this._firstVisibleFrameSent) {
+              this._suppressedBlackFrames += 1;
+            }
+
+            finish({
+              ok: true,
+              visible,
+              maxLuma,
+              visiblePixels,
+              sampledPixels,
+              firstVisibleFrameEmitted,
+              firstVisibleFrameSent: this._firstVisibleFrameSent,
+              swapchainProbeInFlight: false,
+            });
+          },
+          (err) => {
+            if (gen === this._swapchainProbeGeneration) {
+              this._clearSwapchainProbeTimeout();
+              this._swapchainProbeInFlight = false;
+              this._swapchainProbeActiveBuffer = null;
+              this._swapchainProbeErrorCount += 1;
+            }
+            finish({
+              ok: false,
+              visible: false,
+              reason: 'map-async-rejected',
+              error: err instanceof Error ? err.message : String(err || 'mapAsync rejected'),
+              swapchainProbeInFlight: this._swapchainProbeInFlight,
+            });
+          }
+        );
+      });
     }
 
     _probeFrameNonBlack(frame, opts) {
@@ -1404,14 +2005,25 @@
       if (typeof probeFn === 'function') {
         try {
           const probeOutput = probeFn(frame, opts || null);
-          const evaluated = this._evaluateProbeOutput(
-            probeOutput,
-            frame.width,
-            frame.height,
-            opts
-          );
-          if (evaluated) {
-            return evaluated;
+          if (probeOutput && typeof probeOutput.then === 'function') {
+            this._attachAsyncProbePromise(probeOutput, frame.width, frame.height, opts, {
+              source: frame.source || 'swapchain-probe',
+              width: frame.width,
+              height: frame.height,
+              completeGuestHandoff: false,
+            });
+            // Fall through to check direct frame planes synchronously so a visible Bink
+            // frame never waits on an in-flight async swapchain probe!
+          } else {
+            const evaluated = this._evaluateProbeOutput(
+              probeOutput,
+              frame.width,
+              frame.height,
+              opts
+            );
+            if (evaluated) {
+              return evaluated;
+            }
           }
         } catch (_) {
           return this._resetLumaScratch();
@@ -1467,6 +2079,16 @@
           const probeOutput = probeFn(opts, null);
           const w = opts.width !== undefined ? opts.width : this._lastFrameWidth;
           const h = opts.height !== undefined ? opts.height : this._lastFrameHeight;
+          if (probeOutput && typeof probeOutput.then === 'function') {
+            this._attachAsyncProbePromise(probeOutput, w, h, opts, {
+              source: 'guest-handoff',
+              width: w,
+              height: h,
+              completeGuestHandoff: true,
+              suppress: opts.suppress,
+            });
+            return this._resetLumaScratch();
+          }
           const evaluated = this._evaluateProbeOutput(probeOutput, w, h, opts);
           if (evaluated) {
             return evaluated;
@@ -1544,6 +2166,7 @@
             firstVisibleFrame: false,
             firstVisibleFrameEmitted: false,
             firstVisibleFrameSent: this._firstVisibleFrameSent,
+            swapchainProbeInFlight: this._swapchainProbeInFlight,
             suppressedBlackFrame: true,
             suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
             lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
@@ -1575,6 +2198,9 @@
 
       let firstVisibleFrameEmitted = false;
       if (!this._firstVisibleFrameSent) {
+        // Cancel any lingering in-flight async swapchain probe now that a visible guest frame
+        // has confirmed reveal so swapchainProbeInFlight never blocks splash dismissal.
+        this._cancelSwapchainProbe();
         this._firstVisibleFrameSent = true;
         firstVisibleFrameEmitted = true;
         if (typeof this._onFirstVisibleFrame === 'function') {
@@ -1596,6 +2222,7 @@
             firstVisibleFrame: true,
             guestFirstPresent: true,
             splashSuppressed: this._splashSuppressed,
+            swapchainProbeInFlight: this._swapchainProbeInFlight,
             suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
             lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
             sampledMaxLuma,
@@ -1611,6 +2238,7 @@
         firstVisibleFrame: this._firstVisibleFrameSent,
         firstVisibleFrameEmitted,
         firstVisibleFrameSent: this._firstVisibleFrameSent,
+        swapchainProbeInFlight: this._swapchainProbeInFlight,
         suppressedBlackFrame: false,
         suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
         lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
@@ -2961,6 +3589,9 @@
             this._suppressedBlackFrames += 1;
             suppressedBlackFrame = true;
           } else {
+            // A visible Bink/splash frame immediately reveals and cancels any stale in-flight
+            // swapchain probe so the splash overlay cannot stall on swapchainProbeInFlight.
+            this._cancelSwapchainProbe();
             this._firstVisibleFrameSent = true;
             firstVisibleFrameEmitted = true;
             if (typeof this._onFirstVisibleFrame === 'function') {
@@ -2968,6 +3599,7 @@
                 type: 'first-visible-frame',
                 ...getPresentInfo(),
                 firstVisibleFrame: true,
+                swapchainProbeInFlight: this._swapchainProbeInFlight,
                 suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
                 lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
                 sampledMaxLuma,
@@ -3007,6 +3639,7 @@
       out.firstVisibleFrame = this._firstVisibleFrameSent;
       out.firstVisibleFrameEmitted = firstVisibleFrameEmitted;
       out.firstVisibleFrameSent = this._firstVisibleFrameSent;
+      out.swapchainProbeInFlight = this._swapchainProbeInFlight;
       out.suppressedBlackFrame = suppressedBlackFrame;
       out.suppressedBlackFrames = sanitizeCounter(this._suppressedBlackFrames);
       out.lastSampledMaxLuma = sanitizeLuma(this._lastSampledMaxLuma);
@@ -3033,6 +3666,11 @@
         guestFirstPresent: Boolean(this._guestFirstPresent),
         splashSuppressed: Boolean(this._splashSuppressed),
         requireNonBlackPixels: Boolean(this._requireNonBlackPixels),
+        holdUntilVisible: Boolean(this._holdUntilVisible),
+        swapchainProbeInFlight: Boolean(this._swapchainProbeInFlight),
+        swapchainProbeCount: sanitizeCounter(this._swapchainProbeCount),
+        swapchainProbeErrorCount: sanitizeCounter(this._swapchainProbeErrorCount),
+        swapchainProbeTimeoutCount: sanitizeCounter(this._swapchainProbeTimeoutCount),
         minVisibleLuma: sanitizeLuma(this._minVisibleLuma),
         minVisiblePixels: sanitizeCounter(this._minVisiblePixels),
         suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
@@ -3089,6 +3727,11 @@
         guestFirstPresent: Boolean(this._guestFirstPresent),
         splashSuppressed: Boolean(this._splashSuppressed),
         requireNonBlackPixels: Boolean(this._requireNonBlackPixels),
+        holdUntilVisible: Boolean(this._holdUntilVisible),
+        swapchainProbeInFlight: Boolean(this._swapchainProbeInFlight),
+        swapchainProbeCount: sanitizeCounter(this._swapchainProbeCount),
+        swapchainProbeErrorCount: sanitizeCounter(this._swapchainProbeErrorCount),
+        swapchainProbeTimeoutCount: sanitizeCounter(this._swapchainProbeTimeoutCount),
         minVisibleLuma: sanitizeLuma(this._minVisibleLuma),
         minVisiblePixels: sanitizeCounter(this._minVisiblePixels),
         suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
@@ -3119,6 +3762,9 @@
       this._lateSplashFramesIgnored = 0;
       this._suppressedBlackFrames = 0;
       this._lastSampledMaxLuma = 0;
+      this._swapchainProbeCount = 0;
+      this._swapchainProbeErrorCount = 0;
+      this._swapchainProbeTimeoutCount = 0;
       this._nv12FramesForwarded = 0;
       this._yvuFramesForwarded = 0;
       this._underlayLoadFramesPresented = 0;
@@ -3138,6 +3784,7 @@
      */
     reset() {
       this._assertNotDestroyed();
+      this._cancelSwapchainProbe();
       while (this._queue.length > 0) {
         this._releaseEntryResources(this._queue.shift(), null, false);
       }
@@ -3162,6 +3809,9 @@
       this._lateSplashFramesIgnored = 0;
       this._suppressedBlackFrames = 0;
       this._lastSampledMaxLuma = 0;
+      this._swapchainProbeCount = 0;
+      this._swapchainProbeErrorCount = 0;
+      this._swapchainProbeTimeoutCount = 0;
       this._nv12FramesForwarded = 0;
       this._yvuFramesForwarded = 0;
       this._underlayLoadFramesPresented = 0;
@@ -3195,6 +3845,7 @@
         return;
       }
       this._destroyed = true;
+      this._cancelSwapchainProbe();
 
       this._releaseSplashResourcesInternal();
 
@@ -3224,6 +3875,7 @@
     DEFAULT_MIN_VISIBLE_LUMA,
     DEFAULT_MIN_VISIBLE_PIXELS,
     DEFAULT_NONBLACK_GRID_MAX_DIM,
+    DEFAULT_SWAPCHAIN_PROBE_TIMEOUT_MS,
     SPLASH_FRAME_SOURCE,
     PIXEL_FORMAT,
     PIXEL_FORMAT_ID,

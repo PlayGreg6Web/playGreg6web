@@ -989,6 +989,12 @@
         };
         if (Array.isArray(o.viewFormats) && o.viewFormats.length > 0) {
           cfg.viewFormats = o.viewFormats;
+        } else if (
+          this._swapchainViewFormat &&
+          SWAPCHAIN_BASE_TO_SRGB[this.format] === this._swapchainViewFormat
+        ) {
+          cfg.viewFormats =
+            SWAPCHAIN_VIEW_FORMAT_ARRAYS[this._swapchainViewFormat] || [this._swapchainViewFormat];
         }
         if (o.usage !== undefined) {
           cfg.usage = o.usage;
@@ -1117,7 +1123,9 @@
       );
       const canvasTexture = ctx.getCurrentTexture();
       let canvasView;
-      if (canvasTexture && typeof canvasTexture.createView === 'function') {
+      if (!canvasTexture || canvasTexture.destroyed === true) {
+        canvasView = null;
+      } else if (typeof canvasTexture.createView === 'function') {
         const viewFmt = host._swapchainViewFormat;
         if (viewFmt && !useSwapchainBlitFallback) {
           let viewDesc = SWAPCHAIN_VIEW_FORMAT_DESCS[viewFmt];
@@ -1125,7 +1133,12 @@
             this._viewFormatDescScratch.format = viewFmt;
             viewDesc = this._viewFormatDescScratch;
           }
-          canvasView = canvasTexture.createView(viewDesc);
+          try {
+            canvasView = canvasTexture.createView(viewDesc);
+          } catch (_) {
+            host._swapchainViewFormat = null;
+            canvasView = canvasTexture.createView();
+          }
         } else {
           canvasView = canvasTexture.createView();
         }
@@ -1307,6 +1320,15 @@
         }
         if (swapchain && typeof swapchain.configureForStreamFormat === 'function') {
           try {
+            if (
+              !SWAPCHAIN_SDR_BASE_FORMATS.has(swapchain.format) &&
+              typeof swapchain.setFormat === 'function'
+            ) {
+              const sdrBase = SWAPCHAIN_SDR_BASE_FORMATS.has(target._preferredSdrCanvasFormat)
+                ? target._preferredSdrCanvasFormat
+                : 'bgra8unorm';
+              swapchain.setFormat(sdrBase);
+            }
             applyToneMap('none', 1.0, true);
             swapchain.configureForStreamFormat(normalizedFormat, { forceBlit: true });
             target._streamSwapchainFormat = normalizedFormat;
@@ -1385,6 +1407,15 @@
           target._swapchainApplySrgbEncode === true;
         try {
           if (wantsLinearToneMap) {
+            if (
+              !SWAPCHAIN_SDR_BASE_FORMATS.has(swapchain.format) &&
+              typeof swapchain.setFormat === 'function'
+            ) {
+              const sdrBase = SWAPCHAIN_SDR_BASE_FORMATS.has(target._preferredSdrCanvasFormat)
+                ? target._preferredSdrCanvasFormat
+                : 'bgra8unorm';
+              swapchain.setFormat(sdrBase);
+            }
             const effectiveToneMap = target._swapchainToneMapMode || 'aces';
             const effectiveSrgbEncode =
               target._swapchainApplySrgbEncode !== null ? target._swapchainApplySrgbEncode : true;

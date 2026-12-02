@@ -84,13 +84,30 @@
   const CREATE_RENDER_PIPELINE2_MIN_BYTES = KEY_OFFSET + KEY_SIZE;
   const CREATE_COMPUTE_PIPELINE2_MIN_BYTES = 12;
   const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
+  const EMPTY_ENTRY_POINTS = Object.freeze([]);
   const VALID_WGSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-  const WGSL_GROUP0_RE = /@group\(\s*0\s*\)/;
-  const WGSL_GROUP0_VAR_RE =
-    /(?:@group\s*\(\s*0[ui]?\s*\)\s*@binding\s*\(\s*(\d+)[ui]?\s*\)|@binding\s*\(\s*(\d+)[ui]?\s*\)\s*@group\s*\(\s*0[ui]?\s*\))\s*var(?:\s*<\s*([^>]+)\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^;]+);/g;
+  const WGSL_GROUP0_RE = /@group\s*\(\s*0[ui]?\s*,?\s*\)/;
+  const RE_STAGE_ENTRY_VERTEX =
+    /@vertex\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  const RE_STAGE_ENTRY_FRAGMENT =
+    /@fragment\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  const RE_STAGE_ENTRY_COMPUTE =
+    /@compute\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  const RE_FRAG_FN_START =
+    /@fragment\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  const RE_DIRECT_LOC = /@location\s*\(\s*(\d+)[ui]?\s*,?\s*\)/g;
+  const RE_STRIP_WGSL_ATTRS = /@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?/g;
+  const RE_BUILTIN_ATTR = /@builtin\s*\(/;
+  const RE_STRUCT_DECL = /\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/;
+  const RE_FRAG_DEPTH_BUILTIN = /@builtin\s*\(\s*frag_depth\s*\)/;
+  const RE_NONZERO_RETURN_LOC = /->[^{]*@location\s*\(\s*[1-7][ui]?\s*,?\s*\)/;
 
   const MAX_PARSED_WGSL_CACHE_ENTRIES = 512;
+  // Cap raw-string cache keys to 32 KiB so un-collapsed 1-2 MiB 3D compute shaders never pin
+  // hundreds of MiB of WGSL source strings in module-level Maps (#2419, #663).
+  const MAX_PARSED_WGSL_CACHE_ITEM_CHARS = 32768;
   const _parsedWgslGroup0Cache = new Map();
+  const _parsedWgslAllGroupsCache = new Map();
   const _parsedWgslStageEntriesCache = new Map();
   const _parsedWgslMinSizesCache = new Map();
 
@@ -104,6 +121,64 @@
       }
     }
     map.set(key, value);
+  }
+
+  function isWgslWsCharCode(c) {
+    return (
+      c === 32 ||
+      c === 9 ||
+      c === 10 ||
+      c === 13 ||
+      c === 12 ||
+      c === 11 ||
+      c === 0xa0 ||
+      c === 0xfeff
+    );
+  }
+
+  function isWgslIdentStartCode(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+  }
+
+  function isWgslIdentCharCode(c) {
+    return (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95
+    );
+  }
+
+  function isWgslDigitCode(c) {
+    return c >= 48 && c <= 57;
+  }
+
+  function skipWgslWs(src, pos, end) {
+    let i = pos;
+    while (i < end && isWgslWsCharCode(src.charCodeAt(i))) i += 1;
+    return i;
+  }
+
+  function skipBalancedDelimitersFast(src, openIdx, openCh, closeCh) {
+    const len = src.length;
+    if (openIdx < 0 || openIdx >= len || src.charCodeAt(openIdx) !== openCh.charCodeAt(0)) {
+      return -1;
+    }
+    let depth = 1;
+    let pos = openIdx + 1;
+    let nextOpen = src.indexOf(openCh, pos);
+    let nextClose = src.indexOf(closeCh, pos);
+    while (nextClose !== -1) {
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        depth += 1;
+        nextOpen = src.indexOf(openCh, nextOpen + 1);
+      } else {
+        depth -= 1;
+        if (depth === 0) return nextClose;
+        nextClose = src.indexOf(closeCh, nextClose + 1);
+      }
+    }
+    return -1;
   }
 
   // ---- Pure binary packet header decoders ----
@@ -159,75 +234,101 @@
   // ---- WGSL shader inspection & entry-point / @group(0) binding analyzers ----
 
   // Strips WGSL line (//) and nestable block (/* ... */) comments so commented-out entry points are ignored.
+  // Jumps directly between `/` characters via native indexOf for linear-time performance on 1-2 MiB shaders.
   function stripWgslComments(code) {
     if (typeof code !== 'string' || code.length === 0) return '';
-    if (code.indexOf('//') === -1 && code.indexOf('/*') === -1) return code;
+    const firstLine = code.indexOf('//');
+    const firstBlock = code.indexOf('/*');
+    if (firstLine === -1 && firstBlock === -1) return code;
     const chunks = [];
     let chunkStart = 0;
-    let blockDepth = 0;
     const len = code.length;
-    for (let i = 0; i < len; i += 1) {
+    let i =
+      firstLine === -1
+        ? firstBlock
+        : firstBlock === -1
+          ? firstLine
+          : firstLine < firstBlock
+            ? firstLine
+            : firstBlock;
+    while (i < len) {
       const ch = code.charCodeAt(i);
-      if (blockDepth > 0) {
-        if (ch === 47 /* '/' */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* '*' */) {
-          blockDepth += 1;
-          i += 1;
-        } else if (ch === 42 /* '*' */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* '/' */) {
-          blockDepth -= 1;
-          i += 1;
-          chunks.push(' ');
-          if (blockDepth === 0) {
-            chunkStart = i + 1;
-          }
-        } else if (ch === 10 /* '\n' */) {
-          chunks.push('\n');
+      const next = i + 1 < len ? code.charCodeAt(i + 1) : 0;
+      if (ch === 47 /* '/' */ && next === 47 /* '/' */) {
+        if (i > chunkStart) {
+          chunks.push(code.slice(chunkStart, i));
         }
+        const nl = code.indexOf('\n', i + 2);
+        if (nl === -1) {
+          chunkStart = len;
+          break;
+        }
+        chunks.push('\n');
+        chunkStart = nl + 1;
+        i = code.indexOf('/', chunkStart);
+        if (i === -1) break;
         continue;
       }
-      if (ch === 47 /* '/' */ && i + 1 < len) {
-        const next = code.charCodeAt(i + 1);
-        if (next === 47 /* '/' */) {
-          if (i > chunkStart) {
-            chunks.push(code.slice(chunkStart, i));
-          }
-          i += 2;
-          while (i < len && code.charCodeAt(i) !== 10 /* '\n' */) i += 1;
-          if (i < len && code.charCodeAt(i) === 10 /* '\n' */) {
+      if (ch === 47 /* '/' */ && next === 42 /* '*' */) {
+        if (i > chunkStart) {
+          chunks.push(code.slice(chunkStart, i));
+        }
+        let blockDepth = 1;
+        i += 2;
+        while (i < len && blockDepth > 0) {
+          const c = code.charCodeAt(i);
+          if (c === 47 /* '/' */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* '*' */) {
+            blockDepth += 1;
+            i += 2;
+          } else if (c === 42 /* '*' */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* '/' */) {
+            blockDepth -= 1;
+            i += 2;
+            chunks.push(' ');
+          } else if (c === 10 /* '\n' */) {
             chunks.push('\n');
+            i += 1;
+          } else {
+            i += 1;
           }
-          chunkStart = i + 1;
-          continue;
         }
-        if (next === 42 /* '*' */) {
-          if (i > chunkStart) {
-            chunks.push(code.slice(chunkStart, i));
-          }
-          blockDepth = 1;
-          i += 1;
+        if (blockDepth > 0) {
           chunkStart = len;
-          continue;
+          break;
         }
+        chunkStart = i;
+        i = code.indexOf('/', chunkStart);
+        if (i === -1) break;
+        continue;
       }
+      i = code.indexOf('/', i + 1);
+      if (i === -1) break;
     }
-    if (blockDepth === 0 && chunkStart < len) {
+    if (chunkStart < len) {
       chunks.push(code.slice(chunkStart));
     }
     return chunks.join('');
   }
 
   function findWgslStageEntryPoints(code, stage) {
-    if (typeof code !== 'string' || code.length === 0) return [];
+    if (typeof code !== 'string' || code.length === 0) return EMPTY_ENTRY_POINTS;
     const stageAttr =
       stage === 'vertex' || stage === 'fragment' || stage === 'compute' ? stage : null;
-    if (!stageAttr) return [];
-    const cacheKey = `${stageAttr}\0${code}`;
-    const cached = _parsedWgslStageEntriesCache.get(cacheKey);
-    if (cached !== undefined) return cached;
+    if (!stageAttr) return EMPTY_ENTRY_POINTS;
+    if (code.indexOf(`@${stageAttr}`) === -1) return EMPTY_ENTRY_POINTS;
+    const cacheable = code.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
+    const cacheKey = cacheable ? `${stageAttr}\0${code}` : null;
+    if (cacheKey !== null) {
+      const cached = _parsedWgslStageEntriesCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
     const cleaned = stripWgslComments(code);
-    const re = new RegExp(
-      `@${stageAttr}\\b(?:\\s*@[A-Za-z_][A-Za-z0-9_]*(?:\\s*\\([^)]*\\))?)*\\s*fn\\s+([A-Za-z_][A-Za-z0-9_]*)`,
-      'g'
-    );
+    const re =
+      stageAttr === 'vertex'
+        ? RE_STAGE_ENTRY_VERTEX
+        : stageAttr === 'fragment'
+          ? RE_STAGE_ENTRY_FRAGMENT
+          : RE_STAGE_ENTRY_COMPUTE;
+    re.lastIndex = 0;
     const found = [];
     let match;
     while ((match = re.exec(cleaned)) !== null) {
@@ -235,9 +336,41 @@
         found.push(match[1]);
       }
     }
-    const frozen = Object.freeze(found);
-    _setBoundedCache(_parsedWgslStageEntriesCache, cacheKey, frozen);
+    const frozen = found.length === 0 ? EMPTY_ENTRY_POINTS : Object.freeze(found);
+    if (cacheKey !== null) {
+      _setBoundedCache(_parsedWgslStageEntriesCache, cacheKey, frozen);
+    }
     return frozen;
+  }
+
+  function findWgslStructBodyRange(cleaned, structName) {
+    const sLen = cleaned.length;
+    const nLen = structName.length;
+    let searchPos = 0;
+    while (searchPos < sLen) {
+      const idx = cleaned.indexOf('struct', searchPos);
+      if (idx === -1) return null;
+      searchPos = idx + 6;
+      if (idx > 0 && isWgslIdentCharCode(cleaned.charCodeAt(idx - 1))) continue;
+      let j = idx + 6;
+      if (j >= sLen || !isWgslWsCharCode(cleaned.charCodeAt(j))) continue;
+      j = skipWgslWs(cleaned, j, sLen);
+      if (
+        j + nLen > sLen ||
+        !cleaned.startsWith(structName, j) ||
+        (j + nLen < sLen && isWgslIdentCharCode(cleaned.charCodeAt(j + nLen)))
+      ) {
+        continue;
+      }
+      const openBrace = skipWgslWs(cleaned, j + nLen, sLen);
+      if (openBrace < sLen && cleaned.charCodeAt(openBrace) === 123 /* '{' */) {
+        const closeBrace = skipBalancedDelimitersFast(cleaned, openBrace, '{', '}');
+        if (closeBrace !== -1) {
+          return { start: openBrace + 1, end: closeBrace };
+        }
+      }
+    }
+    return null;
   }
 
   // #1953 parity: extracts the set of `@location(N)` color output indices written by a WGSL
@@ -245,13 +378,13 @@
   // and parseable, or `null` when unavailable/compacted/unparseable (fail-open to avoid false zeroes).
   function parseWgslFragmentOutputLocations(wgslSource, entryPointName = null) {
     if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
+    if (wgslSource.indexOf('@fragment') === -1) return null;
     const cleaned = stripWgslComments(wgslSource);
     if (cleaned.length === 0) return null;
-    const fragFnRe =
-      /@fragment\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    RE_FRAG_FN_START.lastIndex = 0;
     let chosenMatch = null;
     let match;
-    while ((match = fragFnRe.exec(cleaned)) !== null) {
+    while ((match = RE_FRAG_FN_START.exec(cleaned)) !== null) {
       if (!entryPointName || match[1] === entryPointName) {
         chosenMatch = match;
         break;
@@ -259,43 +392,37 @@
       if (!chosenMatch) chosenMatch = match;
     }
     if (!chosenMatch) return null;
-    let i = chosenMatch.index + chosenMatch[0].length;
-    let parenDepth = 1;
-    while (i < cleaned.length && parenDepth > 0) {
-      if (cleaned[i] === '(') parenDepth += 1;
-      else if (cleaned[i] === ')') parenDepth -= 1;
-      i += 1;
-    }
-    const braceIdx = cleaned.indexOf('{', i);
+    const openParen = chosenMatch.index + chosenMatch[0].length - 1;
+    const closeParen = skipBalancedDelimitersFast(cleaned, openParen, '(', ')');
+    if (closeParen < 0) return null;
+    const braceIdx = cleaned.indexOf('{', closeParen + 1);
     if (braceIdx < 0) return null;
-    const sigTail = cleaned.slice(i, braceIdx).trim();
+    const sigTail = cleaned.slice(closeParen + 1, braceIdx).trim();
     if (!sigTail.startsWith('->')) {
       // Void fragment shader writes zero color locations (e.g. depth-only or empty fs_main).
       return new Set();
     }
     const retClause = sigTail.slice(2).trim();
     const locations = new Set();
-    const directLocRe = /@location\s*\(\s*(\d+)[ui]?\s*\)/g;
+    RE_DIRECT_LOC.lastIndex = 0;
     let lm;
-    while ((lm = directLocRe.exec(retClause)) !== null) {
+    while ((lm = RE_DIRECT_LOC.exec(retClause)) !== null) {
       const idx = parseInt(lm[1], 10);
       if (Number.isInteger(idx) && idx >= 0 && idx < 8) locations.add(idx);
     }
     if (locations.size > 0) return locations;
-    if (/@builtin\s*\(/.test(retClause)) {
+    if (RE_BUILTIN_ATTR.test(retClause)) {
       // e.g. `-> @builtin(frag_depth) f32` writes no color targets.
       return new Set();
     }
     // Check for a named return struct `-> FsOut`.
-    const strippedAttrs = retClause.replace(/@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?/g, '').trim();
-    const structNameMatch = /^([A-Za-z_][A-Za-z0-9_]*)$/.exec(strippedAttrs);
-    if (!structNameMatch) return null;
-    const structName = structNameMatch[1];
-    const structRe = new RegExp(`\\bstruct\\s+${structName}\\s*\\{([\\s\\S]*?)\\}`);
-    const sm = structRe.exec(cleaned);
-    if (!sm) return null;
-    directLocRe.lastIndex = 0;
-    while ((lm = directLocRe.exec(sm[1])) !== null) {
+    const strippedAttrs = retClause.replace(RE_STRIP_WGSL_ATTRS, '').trim();
+    if (!VALID_WGSL_IDENT_RE.test(strippedAttrs)) return null;
+    const bodyRange = findWgslStructBodyRange(cleaned, strippedAttrs);
+    if (!bodyRange) return null;
+    const bodyText = cleaned.slice(bodyRange.start, bodyRange.end);
+    RE_DIRECT_LOC.lastIndex = 0;
+    while ((lm = RE_DIRECT_LOC.exec(bodyText)) !== null) {
       const idx = parseInt(lm[1], 10);
       if (Number.isInteger(idx) && idx >= 0 && idx < 8) locations.add(idx);
     }
@@ -324,7 +451,12 @@
   }
 
   function wgslDeclaresGroup0(code) {
-    return typeof code === 'string' && code.length > 0 && WGSL_GROUP0_RE.test(code);
+    if (typeof code !== 'string' || code.length === 0 || code.indexOf('@group') === -1) {
+      return false;
+    }
+    const cleaned =
+      code.indexOf('//') !== -1 || code.indexOf('/*') !== -1 ? stripWgslComments(code) : code;
+    return WGSL_GROUP0_RE.test(cleaned);
   }
 
   function classifyWgslTextureDim(typePrefix) {
@@ -338,148 +470,424 @@
   }
 
   function extractWgslFunctionBodies(cleaned) {
-    const fnRe = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/g;
-    let bodies = '';
-    let foundFn = false;
-    let match;
-    while ((match = fnRe.exec(cleaned)) !== null) {
-      let i = match.index + match[0].length;
-      let parenDepth = 1;
-      while (i < cleaned.length && parenDepth > 0) {
-        if (cleaned[i] === '(') parenDepth += 1;
-        else if (cleaned[i] === ')') parenDepth -= 1;
-        i += 1;
-      }
-      while (i < cleaned.length && cleaned[i] !== '{') {
-        if (cleaned[i] === ';') break;
-        i += 1;
-      }
-      if (i >= cleaned.length || cleaned[i] !== '{') continue;
-      foundFn = true;
-      const bodyStart = i + 1;
-      let braceDepth = 1;
-      i += 1;
-      while (i < cleaned.length && braceDepth > 0) {
-        if (cleaned[i] === '{') braceDepth += 1;
-        else if (cleaned[i] === '}') braceDepth -= 1;
-        i += 1;
-      }
-      bodies += cleaned.slice(bodyStart, Math.max(bodyStart, i - 1)) + '\n';
-      fnRe.lastIndex = i;
+    if (typeof cleaned !== 'string' || cleaned.length === 0) {
+      return { hasFunction: false, bodies: '' };
     }
-    return { hasFunction: foundFn, bodies };
+    const len = cleaned.length;
+    const chunks = [];
+    let foundFn = false;
+    let pos = 0;
+    while (pos < len) {
+      const f = cleaned.indexOf('fn', pos);
+      if (f === -1) break;
+      const beforeOk = f === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(f - 1));
+      let q = f + 2;
+      if (!beforeOk || q >= len || !isWgslWsCharCode(cleaned.charCodeAt(q))) {
+        pos = f + 2;
+        continue;
+      }
+      q = skipWgslWs(cleaned, q, len);
+      if (q >= len || !isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+        pos = f + 2;
+        continue;
+      }
+      while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+      q = skipWgslWs(cleaned, q, len);
+      if (q >= len || cleaned.charCodeAt(q) !== 40 /* '(' */) {
+        pos = q;
+        continue;
+      }
+      const closeParen = skipBalancedDelimitersFast(cleaned, q, '(', ')');
+      if (closeParen === -1) {
+        pos = q + 1;
+        continue;
+      }
+      let braceIdx = closeParen + 1;
+      while (braceIdx < len) {
+        const cc = cleaned.charCodeAt(braceIdx);
+        if (cc === 123 /* '{' */ || cc === 59 /* ';' */) break;
+        braceIdx += 1;
+      }
+      if (braceIdx >= len || cleaned.charCodeAt(braceIdx) !== 123 /* '{' */) {
+        pos = braceIdx + 1;
+        continue;
+      }
+      const closeBrace = skipBalancedDelimitersFast(cleaned, braceIdx, '{', '}');
+      if (closeBrace === -1) {
+        pos = braceIdx + 1;
+        continue;
+      }
+      foundFn = true;
+      chunks.push(cleaned.slice(braceIdx + 1, closeBrace));
+      pos = closeBrace + 1;
+    }
+    return { hasFunction: foundFn, bodies: chunks.length > 0 ? chunks.join('\n') + '\n' : '' };
+  }
+
+  // Deterministic, zero-backtracking parser for `( <digits>[ui]? [,] )` after `@group` / `@binding`.
+  function parseWgslAttrUintArg(src, pos, len) {
+    let i = skipWgslWs(src, pos, len);
+    if (i >= len || src.charCodeAt(i) !== 40 /* '(' */) return null;
+    i = skipWgslWs(src, i + 1, len);
+    const d0 = i;
+    let val = 0;
+    while (i < len && isWgslDigitCode(src.charCodeAt(i))) {
+      val = val * 10 + (src.charCodeAt(i) - 48);
+      if (val > 0xffffffff) return null;
+      i += 1;
+    }
+    if (i === d0) return null;
+    if (i < len) {
+      const suf = src.charCodeAt(i);
+      if (suf === 117 /* 'u' */ || suf === 105 /* 'i' */) i += 1;
+    }
+    i = skipWgslWs(src, i, len);
+    if (i < len && src.charCodeAt(i) === 44 /* ',' */) {
+      i = skipWgslWs(src, i + 1, len);
+    }
+    if (i >= len || src.charCodeAt(i) !== 41 /* ')' */) return null;
+    return { value: val, end: i + 1 };
+  }
+
+  // Deterministic, zero-backtracking module-scope `@group(G) @binding(B) var(<addr>)? name : type;` matcher.
+  function matchWgslGroupBindingVar(src, atIdx, len) {
+    let p = atIdx;
+    let group = -1;
+    let binding = -1;
+
+    if (src.startsWith('@group', p)) {
+      const gRes = parseWgslAttrUintArg(src, p + 6, len);
+      if (!gRes) return null;
+      group = gRes.value;
+      p = skipWgslWs(src, gRes.end, len);
+      if (!src.startsWith('@binding', p)) return null;
+      const bRes = parseWgslAttrUintArg(src, p + 8, len);
+      if (!bRes) return null;
+      binding = bRes.value;
+      p = bRes.end;
+    } else if (src.startsWith('@binding', p)) {
+      const bRes = parseWgslAttrUintArg(src, p + 8, len);
+      if (!bRes) return null;
+      binding = bRes.value;
+      p = skipWgslWs(src, bRes.end, len);
+      if (!src.startsWith('@group', p)) return null;
+      const gRes = parseWgslAttrUintArg(src, p + 6, len);
+      if (!gRes) return null;
+      group = gRes.value;
+      p = gRes.end;
+    } else {
+      return null;
+    }
+
+    p = skipWgslWs(src, p, len);
+    if (
+      !src.startsWith('var', p) ||
+      (p + 3 < len && isWgslIdentCharCode(src.charCodeAt(p + 3)))
+    ) {
+      return null;
+    }
+    p += 3;
+
+    let addrRaw = '';
+    let hasAddr = false;
+    const afterVarWs = skipWgslWs(src, p, len);
+    if (afterVarWs < len && src.charCodeAt(afterVarWs) === 60 /* '<' */) {
+      const closeAngle = src.indexOf('>', afterVarWs + 1);
+      if (closeAngle === -1) return null;
+      addrRaw = src.slice(afterVarWs + 1, closeAngle).trim();
+      if (addrRaw.length === 0) return null;
+      hasAddr = true;
+      p = closeAngle + 1;
+    }
+
+    const wsStart = p;
+    p = skipWgslWs(src, p, len);
+    if (!hasAddr && p === wsStart) return null;
+    if (p >= len || !isWgslIdentStartCode(src.charCodeAt(p))) return null;
+    const nameStart = p;
+    p += 1;
+    while (p < len && isWgslIdentCharCode(src.charCodeAt(p))) p += 1;
+    const varName = src.slice(nameStart, p);
+
+    p = skipWgslWs(src, p, len);
+    if (p >= len || src.charCodeAt(p) !== 58 /* ':' */) return null;
+    p = skipWgslWs(src, p + 1, len);
+    const semiIdx = src.indexOf(';', p);
+    if (semiIdx === -1 || semiIdx === p) return null;
+    const typeRaw = src.slice(p, semiIdx).trim();
+    if (typeRaw.length === 0) return null;
+
+    return {
+      group,
+      binding,
+      addrRaw,
+      varName,
+      typeRaw,
+      end: semiIdx + 1,
+    };
+  }
+
+  // Single-pass linear O(N) module-scope scanner: extracts all module-scope `@group(G) @binding(B) var`
+  // declarations and function body `[start, end]` ranges while jumping over `{ ... }` bodies in O(#braces).
+  function scanWgslModuleBindingsAndFnRanges(cleaned) {
+    const len = cleaned.length;
+    const matches = [];
+    const fnBodyRanges = [];
+    let i = 0;
+
+    while (i < len) {
+      const c = cleaned.charCodeAt(i);
+      if (c === 64 /* '@' */) {
+        const m = matchWgslGroupBindingVar(cleaned, i, len);
+        if (m) {
+          matches.push(m);
+          i = m.end;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (c === 123 /* '{' */) {
+        const closeBrace = skipBalancedDelimitersFast(cleaned, i, '{', '}');
+        i = closeBrace === -1 ? len : closeBrace + 1;
+        continue;
+      }
+      if (
+        c === 102 /* 'f' */ &&
+        i + 2 < len &&
+        cleaned.charCodeAt(i + 1) === 110 /* 'n' */ &&
+        isWgslWsCharCode(cleaned.charCodeAt(i + 2)) &&
+        (i === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(i - 1)))
+      ) {
+        let q = skipWgslWs(cleaned, i + 2, len);
+        if (q < len && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+          q += 1;
+          while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+          q = skipWgslWs(cleaned, q, len);
+          if (q < len && cleaned.charCodeAt(q) === 40 /* '(' */) {
+            const closeParen = skipBalancedDelimitersFast(cleaned, q, '(', ')');
+            if (closeParen !== -1) {
+              let braceIdx = closeParen + 1;
+              while (braceIdx < len) {
+                const bc = cleaned.charCodeAt(braceIdx);
+                if (bc === 123 /* '{' */ || bc === 59 /* ';' */) break;
+                braceIdx += 1;
+              }
+              if (braceIdx < len && cleaned.charCodeAt(braceIdx) === 123 /* '{' */) {
+                const closeBrace = skipBalancedDelimitersFast(cleaned, braceIdx, '{', '}');
+                if (closeBrace !== -1) {
+                  fnBodyRanges.push(braceIdx + 1, closeBrace);
+                  i = closeBrace + 1;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+      }
+      i += 1;
+    }
+
+    return { matches, fnBodyRanges };
+  }
+
+  // SIMD-accelerated identifier reference check across function body ranges (excludes `.ident` field access).
+  function referencesWgslIdentInRanges(cleaned, ranges, ident) {
+    const identLen = ident.length;
+    for (let r = 0; r < ranges.length; r += 2) {
+      const start = ranges[r];
+      const end = ranges[r + 1];
+      let pos = start;
+      while (pos + identLen <= end) {
+        const idx = cleaned.indexOf(ident, pos);
+        if (idx === -1 || idx + identLen > end) break;
+        const beforeOk =
+          idx === start ||
+          (!isWgslIdentCharCode(cleaned.charCodeAt(idx - 1)) &&
+            cleaned.charCodeAt(idx - 1) !== 46 /* '.' */);
+        const afterIdx = idx + identLen;
+        const afterOk = afterIdx >= end || !isWgslIdentCharCode(cleaned.charCodeAt(afterIdx));
+        if (beforeOk && afterOk) return true;
+        pos = idx + 1;
+      }
+    }
+    return false;
+  }
+
+  function classifyWgslBindingDecl(m) {
+    let entry = null;
+    if (m.addrRaw.length > 0) {
+      const commaIdx = m.addrRaw.indexOf(',');
+      const space = (commaIdx === -1 ? m.addrRaw : m.addrRaw.slice(0, commaIdx))
+        .trim()
+        .toLowerCase();
+      if (space === 'uniform') {
+        entry = { binding: m.binding, kind: 'uniform' };
+      } else if (space === 'storage') {
+        // Per WGSL spec, `var<storage>` with omitted access mode defaults to `read`
+        // (read-only storage). Match Native Dawn layout_model.h: only explicit
+        // `read_write` / `write` access modes classify as writable `storage`.
+        let access = '';
+        if (commaIdx !== -1) {
+          const nextComma = m.addrRaw.indexOf(',', commaIdx + 1);
+          access = (
+            nextComma === -1
+              ? m.addrRaw.slice(commaIdx + 1)
+              : m.addrRaw.slice(commaIdx + 1, nextComma)
+          )
+            .trim()
+            .toLowerCase();
+        }
+        entry = {
+          binding: m.binding,
+          kind: access === 'read_write' || access === 'write' ? 'storage' : 'read-only-storage',
+        };
+      }
+    } else if (
+      m.typeRaw.startsWith('sampler_comparison') &&
+      (m.typeRaw.length === 18 || !isWgslIdentCharCode(m.typeRaw.charCodeAt(18)))
+    ) {
+      entry = { binding: m.binding, kind: 'sampler', comparison: true };
+    } else if (
+      m.typeRaw.startsWith('sampler') &&
+      (m.typeRaw.length === 7 || !isWgslIdentCharCode(m.typeRaw.charCodeAt(7)))
+    ) {
+      entry = { binding: m.binding, kind: 'sampler' };
+    } else if (m.typeRaw.startsWith('texture_storage_')) {
+      let pEnd = 16;
+      while (pEnd < m.typeRaw.length && isWgslIdentCharCode(m.typeRaw.charCodeAt(pEnd))) pEnd += 1;
+      const prefix = m.typeRaw.slice(0, pEnd);
+      entry = {
+        binding: m.binding,
+        kind: 'storage-texture',
+        viewDimension: classifyWgslTextureDim(prefix),
+      };
+      const ltIdx = m.typeRaw.indexOf('<', pEnd);
+      const gtIdx = ltIdx !== -1 ? m.typeRaw.indexOf('>', ltIdx + 1) : -1;
+      if (ltIdx !== -1 && gtIdx > ltIdx + 1) {
+        const inner = m.typeRaw.slice(ltIdx + 1, gtIdx);
+        const commaIdx = inner.indexOf(',');
+        const fmt = (commaIdx === -1 ? inner : inner.slice(0, commaIdx)).trim();
+        if (fmt.length > 0) {
+          entry.storageFormat = fmt;
+        }
+        if (commaIdx !== -1) {
+          const nextComma = inner.indexOf(',', commaIdx + 1);
+          const rawAccess = (
+            nextComma === -1 ? inner.slice(commaIdx + 1) : inner.slice(commaIdx + 1, nextComma)
+          )
+            .trim()
+            .toLowerCase();
+          if (rawAccess === 'read_write') {
+            entry.storageAccess = 'read-write';
+          } else if (rawAccess === 'read') {
+            entry.storageAccess = 'read-only';
+          }
+          // Default `write` omits `storageAccess` (interpreted as 'write-only') to preserve
+          // exact shape parity with existing tests and Native Dawn layout_model.h.
+        }
+      }
+    } else if (m.typeRaw.startsWith('texture_')) {
+      let pEnd = 8;
+      while (pEnd < m.typeRaw.length && isWgslIdentCharCode(m.typeRaw.charCodeAt(pEnd))) pEnd += 1;
+      const prefix = m.typeRaw.slice(0, pEnd);
+      entry = {
+        binding: m.binding,
+        kind: 'texture',
+        viewDimension: classifyWgslTextureDim(prefix),
+      };
+      if (prefix.includes('_multisampled_')) {
+        entry.multisampled = true;
+      }
+      if (prefix.startsWith('texture_depth_')) {
+        entry.sampleType = 'depth';
+      } else {
+        const ltIdx = m.typeRaw.indexOf('<', pEnd);
+        const gtIdx = ltIdx !== -1 ? m.typeRaw.indexOf('>', ltIdx + 1) : -1;
+        if (ltIdx !== -1 && gtIdx > ltIdx + 1) {
+          let genericRaw = m.typeRaw.slice(ltIdx + 1, gtIdx).trim();
+          const commaIdx = genericRaw.indexOf(',');
+          if (commaIdx !== -1) genericRaw = genericRaw.slice(0, commaIdx).trim();
+          if (genericRaw === 'u32') entry.sampleType = 'uint';
+          else if (genericRaw === 'i32') entry.sampleType = 'sint';
+        }
+      }
+    }
+    return entry;
+  }
+
+  // Parses statically referenced `@group(G) @binding(N)` declarations across ALL groups in a single
+  // linear-time module-scope pass, returning a `Map<groupIndex, Array<WgslBinding>>`.
+  function parseWgslBindingsByGroup(wgslSource) {
+    const emptyMap = new Map();
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return emptyMap;
+    if (wgslSource.indexOf('@group') === -1 && wgslSource.indexOf('@binding') === -1) {
+      return emptyMap;
+    }
+    const cacheable = wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
+    if (cacheable) {
+      const cached = _parsedWgslAllGroupsCache.get(wgslSource);
+      if (cached !== undefined) return cached;
+    }
+    const cleaned = stripWgslComments(wgslSource);
+    if (cleaned.length === 0) return emptyMap;
+
+    const { matches, fnBodyRanges } = scanWgslModuleBindingsAndFnRanges(cleaned);
+    if (matches.length === 0) {
+      if (cacheable) _setBoundedCache(_parsedWgslAllGroupsCache, wgslSource, emptyMap);
+      return emptyMap;
+    }
+
+    const hasFunction = fnBodyRanges.length > 0;
+    const byGroup = new Map();
+    for (let i = 0; i < matches.length; i += 1) {
+      const m = matches[i];
+      let groupMap = byGroup.get(m.group);
+      if (groupMap && groupMap.has(m.binding)) continue;
+      if (hasFunction && !referencesWgslIdentInRanges(cleaned, fnBodyRanges, m.varName)) {
+        continue;
+      }
+      const entry = classifyWgslBindingDecl(m);
+      if (!entry) continue;
+      if (!groupMap) {
+        groupMap = new Map();
+        byGroup.set(m.group, groupMap);
+      }
+      groupMap.set(m.binding, entry);
+    }
+
+    const result = new Map();
+    for (const [groupIdx, bindingMap] of byGroup.entries()) {
+      result.set(
+        groupIdx,
+        Array.from(bindingMap.values()).sort((a, b) => a.binding - b.binding)
+      );
+    }
+    if (cacheable) {
+      _setBoundedCache(_parsedWgslAllGroupsCache, wgslSource, result);
+      const g0 = result.get(0) || [];
+      _setBoundedCache(_parsedWgslGroup0Cache, wgslSource, g0);
+    }
+    return result;
+  }
+
+  // Parses statically referenced `@group(groupIndex) @binding(N)` var declarations in WGSL source.
+  function parseWgslGroupBindings(wgslSource, groupIndex = 0) {
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return [];
+    const targetGroup = Number.isInteger(groupIndex) && groupIndex >= 0 ? groupIndex : 0;
+    if (targetGroup === 0 && wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS) {
+      const cached = _parsedWgslGroup0Cache.get(wgslSource);
+      if (cached !== undefined) return cached;
+    }
+    const byGroup = parseWgslBindingsByGroup(wgslSource);
+    const list = byGroup.get(targetGroup);
+    return list ? list : [];
   }
 
   // Parses statically referenced @group(0) @binding(N) (or @binding(N) @group(0)) var declarations
   // in WGSL source, returning entries sorted and deduplicated by binding index.
   function parseWgslGroup0Bindings(wgslSource) {
-    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return [];
-    const cached = _parsedWgslGroup0Cache.get(wgslSource);
-    if (cached !== undefined) return cached;
-    const cleaned = stripWgslComments(wgslSource);
-    if (cleaned.length === 0) return [];
-
-    const matches = [];
-    WGSL_GROUP0_VAR_RE.lastIndex = 0;
-    let match;
-    while ((match = WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
-      const bindingStr = match[1] !== undefined ? match[1] : match[2];
-      const binding = parseInt(bindingStr, 10);
-      if (!Number.isInteger(binding) || binding < 0) continue;
-      matches.push({
-        binding,
-        addrRaw: match[3] ? match[3].trim() : '',
-        varName: match[4],
-        typeRaw: match[5].trim(),
-      });
-    }
-    if (matches.length === 0) return [];
-
-    const { hasFunction, bodies: usageSource } = extractWgslFunctionBodies(cleaned);
-
-    const byBinding = new Map();
-    for (let i = 0; i < matches.length; i += 1) {
-      const m = matches[i];
-      if (byBinding.has(m.binding)) continue;
-      if (hasFunction) {
-        const refRe = new RegExp(`(?:^|[^A-Za-z0-9_.])${m.varName}(?![A-Za-z0-9_])`);
-        if (!refRe.test(usageSource)) continue;
-      }
-
-      let entry = null;
-      if (m.addrRaw.length > 0) {
-        const commaIdx = m.addrRaw.indexOf(',');
-        const space = (commaIdx === -1 ? m.addrRaw : m.addrRaw.slice(0, commaIdx))
-          .trim()
-          .toLowerCase();
-        if (space === 'uniform') {
-          entry = { binding: m.binding, kind: 'uniform' };
-        } else if (space === 'storage') {
-          // Per WGSL spec, `var<storage>` with omitted access mode defaults to `read`
-          // (read-only storage). Match Native Dawn layout_model.h: only explicit
-          // `read_write` / `write` access modes classify as writable `storage`.
-          let access = '';
-          if (commaIdx !== -1) {
-            const nextComma = m.addrRaw.indexOf(',', commaIdx + 1);
-            access = (
-              nextComma === -1
-                ? m.addrRaw.slice(commaIdx + 1)
-                : m.addrRaw.slice(commaIdx + 1, nextComma)
-            )
-              .trim()
-              .toLowerCase();
-          }
-          entry = {
-            binding: m.binding,
-            kind: access === 'read_write' || access === 'write' ? 'storage' : 'read-only-storage',
-          };
-        }
-      } else if (/^sampler_comparison\b/.test(m.typeRaw)) {
-        entry = { binding: m.binding, kind: 'sampler', comparison: true };
-      } else if (/^sampler\b/.test(m.typeRaw)) {
-        entry = { binding: m.binding, kind: 'sampler' };
-      } else if (/^texture_storage_/.test(m.typeRaw)) {
-        const prefixMatch = /^(texture_storage_[A-Za-z0-9_]+)/.exec(m.typeRaw);
-        const prefix = prefixMatch ? prefixMatch[1] : 'texture_storage_2d';
-        const fmtMatch = /^texture_storage_[A-Za-z0-9_]+\s*<\s*([A-Za-z0-9_-]+)/.exec(m.typeRaw);
-        entry = {
-          binding: m.binding,
-          kind: 'storage-texture',
-          viewDimension: classifyWgslTextureDim(prefix),
-        };
-        if (fmtMatch && fmtMatch[1]) {
-          entry.storageFormat = fmtMatch[1];
-        }
-      } else if (/^texture_/.test(m.typeRaw)) {
-        const prefixMatch = /^(texture_[A-Za-z0-9_]+)/.exec(m.typeRaw);
-        const prefix = prefixMatch ? prefixMatch[1] : 'texture_2d';
-        entry = {
-          binding: m.binding,
-          kind: 'texture',
-          viewDimension: classifyWgslTextureDim(prefix),
-        };
-        if (prefix.includes('_multisampled_')) {
-          entry.multisampled = true;
-        }
-        if (prefix.startsWith('texture_depth_')) {
-          entry.sampleType = 'depth';
-        } else {
-          const genericMatch = /<\s*(u32|i32|f32)\s*>/.exec(m.typeRaw);
-          if (genericMatch) {
-            if (genericMatch[1] === 'u32') entry.sampleType = 'uint';
-            else if (genericMatch[1] === 'i32') entry.sampleType = 'sint';
-          }
-        }
-      }
-
-      if (entry) {
-        byBinding.set(m.binding, entry);
-      }
-    }
-
-    const result = Array.from(byBinding.values()).sort((a, b) => a.binding - b.binding);
-    _setBoundedCache(_parsedWgslGroup0Cache, wgslSource, result);
-    return result;
+    return parseWgslGroupBindings(wgslSource, 0);
   }
 
   function mergeWgslGroup0Bindings(vsBindings, fsBindings) {
@@ -503,17 +911,36 @@
     return Array.from(byBinding.values()).sort((a, b) => a.binding - b.binding);
   }
 
-  // Checks whether an explicit @group(0) BindGroupLayout's entries satisfy every binding declared
-  // and statically referenced by a WGSL shader (or VS+FS pair).
-  function isExplicitLayoutCompatibleWithWgsl(group0Entries, wgslBindings) {
+  function mergeWgslBindingsByGroup(vsByGroup, fsByGroup) {
+    const merged = new Map();
+    if (vsByGroup instanceof Map) {
+      for (const [g, list] of vsByGroup.entries()) {
+        if (Array.isArray(list) && list.length > 0) {
+          merged.set(g, list);
+        }
+      }
+    }
+    if (fsByGroup instanceof Map) {
+      for (const [g, list] of fsByGroup.entries()) {
+        if (!Array.isArray(list) || list.length === 0) continue;
+        const existing = merged.get(g);
+        merged.set(g, existing ? mergeWgslGroup0Bindings(existing, list) : list);
+      }
+    }
+    return merged;
+  }
+
+  // Checks whether an explicit BindGroupLayout's entries satisfy every binding declared
+  // and statically referenced by a WGSL shader (or VS+FS pair) for that bind group.
+  function isExplicitLayoutCompatibleWithWgsl(groupEntries, wgslBindings) {
     if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) return true;
-    if (!Array.isArray(group0Entries)) return true;
+    if (!Array.isArray(groupEntries)) return true;
 
     for (let i = 0; i < wgslBindings.length; i += 1) {
       const b = wgslBindings[i];
       let e = null;
-      for (let j = 0; j < group0Entries.length; j += 1) {
-        const cand = group0Entries[j];
+      for (let j = 0; j < groupEntries.length; j += 1) {
+        const cand = groupEntries[j];
         if (cand && cand.binding === b.binding) {
           e = cand;
           break;
@@ -550,16 +977,88 @@
           ) {
             return false;
           }
+          // Enforce viewDimension parity (cube / cube-array / 3d / 2d-array / 1d / 2d).
+          if (b.viewDimension && (e.texture.viewDimension || '2d') !== b.viewDimension) {
+            return false;
+          }
+          // Enforce multisampled parity (texture_multisampled_2d / texture_depth_multisampled_2d).
+          if (Boolean(e.texture.multisampled) !== Boolean(b.multisampled)) {
+            return false;
+          }
           break;
         }
-        case 'storage-texture':
+        case 'storage-texture': {
           if (!e.storageTexture) return false;
+          if (b.viewDimension && (e.storageTexture.viewDimension || '2d') !== b.viewDimension) {
+            return false;
+          }
+          if (
+            b.storageFormat &&
+            e.storageTexture.format &&
+            e.storageTexture.format.toLowerCase() !== b.storageFormat.toLowerCase()
+          ) {
+            return false;
+          }
+          const expectedAccess = b.storageAccess || 'write-only';
+          const layoutAccess = e.storageTexture.access || 'write-only';
+          if (layoutAccess !== expectedAccess) {
+            return false;
+          }
           break;
-        case 'sampler':
+        }
+        case 'sampler': {
           if (!e.sampler) return false;
+          const layoutSamplerType = e.sampler.type || 'filtering';
+          if (b.comparison) {
+            if (layoutSamplerType !== 'comparison') return false;
+          } else if (layoutSamplerType === 'comparison') {
+            return false;
+          }
           break;
+        }
         default:
           return false;
+      }
+    }
+    return true;
+  }
+
+  // Validates an explicit PipelineLayout across `@group(0)` AND any statically referenced
+  // higher groups (`@group(1..3)`, including `ro_pack` @group(3) @binding(5), `st_spill`
+  // @group(3) @binding(6), and `rt_arena` @group(3) @binding(16..21)).
+  function isExplicitPipelineLayoutCompatibleWithWgsl(handler, layoutMeta, bindingsByGroup) {
+    if (!layoutMeta || !(bindingsByGroup instanceof Map) || bindingsByGroup.size === 0) {
+      return true;
+    }
+    const g0 = bindingsByGroup.get(0);
+    if (g0 && g0.length > 0 && !isExplicitLayoutCompatibleWithWgsl(layoutMeta.group0Entries, g0)) {
+      return false;
+    }
+    if (!Array.isArray(layoutMeta.groupBglIds)) {
+      // Manifest or partial layout metadata: fail-open on higher groups just like group0Entries===null.
+      return true;
+    }
+    const bglMap = handler && handler.bindGroupLayouts;
+    for (const [groupIdx, groupBindings] of bindingsByGroup.entries()) {
+      if (groupIdx === 0 || !Array.isArray(groupBindings) || groupBindings.length === 0) {
+        continue;
+      }
+      if (groupIdx >= layoutMeta.groupBglIds.length) {
+        return false;
+      }
+      const bglId = layoutMeta.groupBglIds[groupIdx];
+      if (!bglId) {
+        return false;
+      }
+      const bglRecord = bglMap && typeof bglMap.get === 'function' ? bglMap.get(bglId) : null;
+      if (!bglRecord) {
+        return false;
+      }
+      if (
+        Array.isArray(bglRecord.entries) &&
+        !isExplicitLayoutCompatibleWithWgsl(bglRecord.entries, groupBindings)
+      ) {
+        return false;
       }
     }
     return true;
@@ -901,46 +1400,93 @@
   }
 
   // Parses static byte-size hints for @group(0) uniform/storage buffer variables in WGSL source.
+  // Scans ONLY module-scope struct & @group(0) var declarations (skipping function bodies in O(#braces)).
   function parseWgslBufferMinBindingSizes(wgslSource) {
     if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
-    const cached = _parsedWgslMinSizesCache.get(wgslSource);
-    if (cached !== undefined) return cached;
+    if (wgslSource.indexOf('@group') === -1 && wgslSource.indexOf('@binding') === -1) {
+      return null;
+    }
+    const cacheable = wgslSource.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS;
+    if (cacheable) {
+      const cached = _parsedWgslMinSizesCache.get(wgslSource);
+      if (cached !== undefined) return cached;
+    }
     const cleaned = stripWgslComments(wgslSource);
-    if (!cleaned || cleaned.indexOf('@group') === -1) {
-      _setBoundedCache(_parsedWgslMinSizesCache, wgslSource, null);
+    if (!cleaned || (cleaned.indexOf('@group') === -1 && cleaned.indexOf('@binding') === -1)) {
+      if (cacheable) _setBoundedCache(_parsedWgslMinSizesCache, wgslSource, null);
       return null;
     }
 
+    const len = cleaned.length;
     let structBodies = null;
-    if (cleaned.indexOf('struct ') !== -1 || cleaned.indexOf('struct\t') !== -1 || cleaned.indexOf('struct\n') !== -1) {
-      const structRe = /\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\}/g;
-      let sm;
-      while ((sm = structRe.exec(cleaned)) !== null) {
-        if (!structBodies) structBodies = new Map();
-        structBodies.set(sm[1], sm[2]);
+    const varMatches = [];
+    let i = 0;
+    while (i < len) {
+      const c = cleaned.charCodeAt(i);
+      if (c === 64 /* '@' */) {
+        const m = matchWgslGroupBindingVar(cleaned, i, len);
+        if (m) {
+          if (m.group === 0 && m.addrRaw.length > 0) {
+            varMatches.push(m);
+          }
+          i = m.end;
+          continue;
+        }
+        i += 1;
+        continue;
       }
+      if (
+        c === 115 /* 's' */ &&
+        cleaned.startsWith('struct', i) &&
+        (i === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(i - 1))) &&
+        i + 6 < len &&
+        isWgslWsCharCode(cleaned.charCodeAt(i + 6))
+      ) {
+        let q = skipWgslWs(cleaned, i + 6, len);
+        if (q < len && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+          const nameStart = q;
+          q += 1;
+          while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+          const sName = cleaned.slice(nameStart, q);
+          const openBrace = skipWgslWs(cleaned, q, len);
+          if (openBrace < len && cleaned.charCodeAt(openBrace) === 123 /* '{' */) {
+            const closeBrace = skipBalancedDelimitersFast(cleaned, openBrace, '{', '}');
+            if (closeBrace !== -1) {
+              if (!structBodies) structBodies = new Map();
+              structBodies.set(sName, cleaned.slice(openBrace + 1, closeBrace));
+              i = closeBrace + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if (c === 123 /* '{' */) {
+        const closeBrace = skipBalancedDelimitersFast(cleaned, i, '{', '}');
+        i = closeBrace === -1 ? len : closeBrace + 1;
+        continue;
+      }
+      i += 1;
     }
 
     let out = null;
-    WGSL_GROUP0_VAR_RE.lastIndex = 0;
-    let match;
-    while ((match = WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
-      const addrRaw = match[3] ? match[3].trim() : '';
-      if (!addrRaw) continue;
-      const addrKind = addrRaw.split(',')[0].trim().toLowerCase();
+    for (let k = 0; k < varMatches.length; k += 1) {
+      const m = varMatches[k];
+      const commaIdx = m.addrRaw.indexOf(',');
+      const addrKind = (commaIdx === -1 ? m.addrRaw : m.addrRaw.slice(0, commaIdx))
+        .trim()
+        .toLowerCase();
       if (addrKind !== 'uniform' && addrKind !== 'storage') continue;
-      const bindingStr = match[1] !== undefined ? match[1] : match[2];
-      const binding = parseInt(bindingStr, 10);
-      if (!Number.isInteger(binding) || binding < 0) continue;
-      const typeRaw = match[5].trim();
-      const layout = resolveWgslTypeLayout(typeRaw, structBodies, 0);
+      if (!Number.isInteger(m.binding) || m.binding < 0) continue;
+      const layout = resolveWgslTypeLayout(m.typeRaw, structBodies, 0);
       if (!layout || layout.size <= 0) continue;
       const minBytes = addrKind === 'storage' ? roundUpAlign(layout.size, 4) : layout.size;
       if (!out) out = new Map();
-      const prev = out.get(binding) || 0;
-      if (minBytes > prev) out.set(binding, minBytes);
+      const prev = out.get(m.binding) || 0;
+      if (minBytes > prev) out.set(m.binding, minBytes);
     }
-    _setBoundedCache(_parsedWgslMinSizesCache, wgslSource, out);
+    if (cacheable) {
+      _setBoundedCache(_parsedWgslMinSizesCache, wgslSource, out);
+    }
     return out;
   }
 
@@ -1270,8 +1816,9 @@
     if (typeof effectiveFsCode !== 'string' || effectiveFsCode.length === 0) {
       return false;
     }
-    if (/\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/.test(effectiveFsCode)) return true;
-    if (/@builtin\s*\(\s*frag_depth\s*\)/.test(effectiveFsCode)) return true;
+    if (RE_STRUCT_DECL.test(effectiveFsCode)) return true;
+    if (RE_FRAG_DEPTH_BUILTIN.test(effectiveFsCode)) return true;
+    if (RE_NONZERO_RETURN_LOC.test(effectiveFsCode)) return true;
     if (effectiveFsCode.indexOf('->') === -1) {
       const braceIdx = effectiveFsCode.indexOf('{');
       const endIdx = effectiveFsCode.lastIndexOf('}');
@@ -1284,6 +1831,133 @@
       }
     }
     return false;
+  }
+
+  // Adapts fragment shader MRT output types (`vec4<f32>` vs `rgba*uint`/`rgba*sint`, etc.)
+  // using a bounded LRU cache so Chrome/Dawn render pipeline validation passes cleanly (#2419, #663).
+  function resolveFragmentTargetCompatModule(
+    handler,
+    fsId,
+    fs,
+    currentFragmentModule,
+    effectiveFsCode,
+    fsEntryPoint,
+    targets
+  ) {
+    if (
+      !fs ||
+      !currentFragmentModule ||
+      !handler ||
+      !handler.device ||
+      typeof effectiveFsCode !== 'string' ||
+      effectiveFsCode.length === 0 ||
+      !Array.isArray(targets) ||
+      targets.length === 0 ||
+      !wgslCompat ||
+      typeof wgslCompat.patchFragmentTargetsWgsl !== 'function'
+    ) {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+
+    let targetSig = '';
+    let hasActiveTarget = false;
+    for (let i = 0; i < targets.length; i += 1) {
+      if (i > 0) targetSig += ',';
+      const t = targets[i];
+      if (t && typeof t === 'object' && typeof t.format === 'string') {
+        targetSig += `${t.format}:${t.writeMask !== undefined ? t.writeMask : 15}`;
+        hasActiveTarget = true;
+      } else {
+        targetSig += '_';
+      }
+    }
+    if (!hasActiveTarget) {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+
+    const hashCode =
+      typeof wgslCompat.fnv1a64Hex === 'function'
+        ? wgslCompat.fnv1a64Hex
+        : (s) => `${s.length}`;
+    const fsKey =
+      (typeof fs.resolvedHash === 'string' && fs.resolvedHash) ||
+      (typeof fs.requestedHash === 'string' && fs.requestedHash) ||
+      (typeof fs.hashHex === 'string' && fs.hashHex) ||
+      `fs:${fsId}:${hashCode(effectiveFsCode)}`;
+    const ep = fsEntryPoint || DEFAULT_ENTRY_POINTS.fragment;
+    const cacheKey = `${fsKey}|${ep}|${targetSig}`;
+    if (!handler._fragmentTargetCompatCache) {
+      handler._fragmentTargetCompatCache = new Map();
+    }
+    const cache = handler._fragmentTargetCompatCache;
+    if (cache.has(cacheKey)) {
+      const hit = cache.get(cacheKey);
+      if (cache.size > 1) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, hit);
+      }
+      if (!hit.patched) {
+        return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+      }
+      return {
+        fragmentModule: hit.fragmentModule || currentFragmentModule,
+        effectiveFsCode: hit.effectiveFsCode || effectiveFsCode,
+        patched: true,
+      };
+    }
+
+    let patchResult = null;
+    try {
+      patchResult = wgslCompat.patchFragmentTargetsWgsl(effectiveFsCode, targets, {
+        psEntryPoint: ep,
+      });
+    } catch (_) {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+
+    if (!patchResult || !patchResult.patched || typeof patchResult.psCode !== 'string') {
+      cache.set(cacheKey, { patched: false, fragmentModule: null, effectiveFsCode: null });
+      while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+
+    if (typeof handler.device.createShaderModule !== 'function') {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+
+    let patchedModule = null;
+    try {
+      patchedModule = handler.device.createShaderModule({
+        label: `${fsKey}:mrt-target-compat`,
+        code: patchResult.psCode,
+      });
+    } catch (_) {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+    if (!patchedModule) {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+    }
+
+    cache.set(cacheKey, {
+      patched: true,
+      fragmentModule: patchedModule,
+      effectiveFsCode: patchResult.psCode,
+    });
+    while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+
+    return {
+      fragmentModule: patchedModule,
+      effectiveFsCode: patchResult.psCode,
+      patched: true,
+    };
   }
 
   // ---- Pure render pipeline state normalizers ----
@@ -1543,6 +2217,19 @@
           sanitizedTargets[idx] = finalTarget;
         }
         targets = sanitizedTargets;
+        const mrtCompat = resolveFragmentTargetCompatModule(
+          handler,
+          fsId,
+          fs,
+          fragmentModule,
+          effectiveFsCode,
+          resolvedFsEntryPoint,
+          targets
+        );
+        if (mrtCompat.patched && mrtCompat.fragmentModule) {
+          fragmentModule = mrtCompat.fragmentModule;
+          interstagePatched = true;
+        }
       }
     } else if (key.colorTargetCount > 0) {
       // No pixel shader but color targets: an empty fragment stage that writes nothing.
@@ -1583,10 +2270,11 @@
 
     const vsSource = getShaderSourceText(vs);
     const fsSource = fs ? getShaderSourceText(fs) : null;
-    const rawWgslBindings = mergeWgslGroup0Bindings(
-      vsSource ? parseWgslGroup0Bindings(vsSource) : [],
-      fsSource ? parseWgslGroup0Bindings(fsSource) : []
+    const mergedByGroup = mergeWgslBindingsByGroup(
+      vsSource ? parseWgslBindingsByGroup(vsSource) : null,
+      fsSource ? parseWgslBindingsByGroup(fsSource) : null
     );
+    const rawWgslBindings = mergedByGroup.get(0) || [];
     const wgslBindings = fillRemapMinBindingSizes(
       rawWgslBindings,
       [vsRefl, fsRefl],
@@ -1597,7 +2285,7 @@
     if (
       layoutId !== 0 &&
       layoutMeta &&
-      !isExplicitLayoutCompatibleWithWgsl(layoutMeta.group0Entries, wgslBindings)
+      !isExplicitPipelineLayoutCompatibleWithWgsl(handler, layoutMeta, mergedByGroup)
     ) {
       layout = 'auto';
       autoLayoutRemap = true;
@@ -1983,8 +2671,9 @@
     const { entryPoint: csEntryPoint, hasComputeAttr } = handler._inspectComputeShaderEntryPoint(cs, csId);
     const csSource = getShaderSourceText(cs);
     const csRefl = resolveStageReflectionEntry(handler.processor, csId, cs, 'compute');
+    const csByGroup = csSource ? parseWgslBindingsByGroup(csSource) : new Map();
     const wgslBindings = fillRemapMinBindingSizes(
-      csSource ? parseWgslGroup0Bindings(csSource) : [],
+      csByGroup.get(0) || [],
       [csRefl],
       [csSource]
     );
@@ -1993,7 +2682,7 @@
     if (
       layoutId !== 0 &&
       layoutMeta &&
-      !isExplicitLayoutCompatibleWithWgsl(layoutMeta.group0Entries, wgslBindings)
+      !isExplicitPipelineLayoutCompatibleWithWgsl(handler, layoutMeta, csByGroup)
     ) {
       layout = 'auto';
       autoLayoutRemap = true;
@@ -2233,12 +2922,16 @@
     wgslDeclaresGroup0,
     classifyWgslTextureDim,
     extractWgslFunctionBodies,
+    parseWgslBindingsByGroup,
+    parseWgslGroupBindings,
     parseWgslGroup0Bindings,
     parseWgslBufferMinBindingSizes,
     fillRemapMinBindingSizes,
     resolveInterstageCompatModules,
     mergeWgslGroup0Bindings,
+    mergeWgslBindingsByGroup,
     isExplicitLayoutCompatibleWithWgsl,
+    isExplicitPipelineLayoutCompatibleWithWgsl,
     resolveShaderEntryPoint,
     ensureShaderModule,
     buildRenderPipelineDescriptor,

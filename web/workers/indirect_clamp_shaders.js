@@ -419,6 +419,9 @@
     '\n' +
     '@compute @workgroup_size(';
 
+  const MAX_U32_BYTE_OFFSET = U32_MAX * 4;
+  const MAX_RETIRED_BUFFERS = 16;
+
   function buildClampWgslSuffix(inWords, outWords, bodyStr) {
     return (
       ')\n' +
@@ -429,11 +432,11 @@
       '  }\n' +
       `  let in_words = ${inWords}u;\n` +
       `  let out_words = ${outWords}u;\n` +
-      '  let out_base = params.dst_word + i * out_words;\n' +
       '  let dst_len = arrayLength(&dst_args);\n' +
-      '  if (out_base >= dst_len || out_words > dst_len - out_base) {\n' +
+      '  if (params.dst_word >= dst_len || i >= (dst_len - params.dst_word) / out_words) {\n' +
       '    return;\n' +
       '  }\n' +
+      '  let out_base = params.dst_word + i * out_words;\n' +
       '  var effective_count = params.command_count;\n' +
       '  if (params.has_count_buffer != 0u) {\n' +
       '    effective_count = 0u;\n' +
@@ -441,15 +444,18 @@
       '      effective_count = min(count_buf[params.count_word], params.command_count);\n' +
       '    }\n' +
       '  }\n' +
-      '  let src_base = params.src_word + i * params.stride_words;\n' +
       '  let src_len = arrayLength(&src_args);\n' +
-      '  let live = i < effective_count && src_base < src_len && in_words <= src_len - src_base;\n' +
+      '  var live = false;\n' +
+      '  if (i < effective_count && params.stride_words >= in_words && params.src_word < src_len && in_words <= src_len - params.src_word) {\n' +
+      '    live = i <= (src_len - params.src_word - in_words) / params.stride_words;\n' +
+      '  }\n' +
       '  if (!live) {\n' +
       '    for (var k = 0u; k < out_words; k = k + 1u) {\n' +
       '      dst_args[out_base + k] = 0u;\n' +
       '    }\n' +
       '    return;\n' +
       '  }\n' +
+      '  let src_base = params.src_word + i * params.stride_words;\n' +
       bodyStr +
       '}\n'
     );
@@ -507,20 +513,28 @@
       '  let gx = min(src_args[src_base + 0u], params.max_group_x);\n' +
         '  let gy = min(src_args[src_base + 1u], params.max_group_y);\n' +
         '  let gz = min(src_args[src_base + 2u], params.max_group_z);\n' +
-        '  let total_groups = gx * gy * gz;\n' +
         '  var vertex_count = 0u;\n' +
-        '  if (total_groups > 0u && params.max_element_count > 0u) {\n' +
+        '  if (gx > 0u && gy > 0u && gz > 0u && params.max_element_count > 0u) {\n' +
         '    let max_groups_before_cap = params.max_instance_count / params.max_element_count;\n' +
-        '    if (total_groups >= max_groups_before_cap) {\n' +
+        '    if (max_groups_before_cap == 0u || gx > max_groups_before_cap || gy > max_groups_before_cap / gx) {\n' +
         '      vertex_count = params.max_instance_count;\n' +
         '    } else {\n' +
-        '      vertex_count = total_groups * params.max_element_count;\n' +
+        '      let gxy = gx * gy;\n' +
+        '      if (gz > max_groups_before_cap / gxy) {\n' +
+        '        vertex_count = params.max_instance_count;\n' +
+        '      } else {\n' +
+        '        let total_groups = gxy * gz;\n' +
+        '        vertex_count = total_groups * params.max_element_count;\n' +
+        '      }\n' +
         '    }\n' +
         '  }\n' +
         '  let inst_count = select(0u, 1u, vertex_count > 0u);\n' +
-        '  dst_args[out_base + 0u] = gx;\n' +
-        '  dst_args[out_base + 1u] = gy;\n' +
-        '  dst_args[out_base + 2u] = gz;\n' +
+        '  let out_gx = select(0u, gx, vertex_count > 0u);\n' +
+        '  let out_gy = select(0u, gy, vertex_count > 0u);\n' +
+        '  let out_gz = select(0u, gz, vertex_count > 0u);\n' +
+        '  dst_args[out_base + 0u] = out_gx;\n' +
+        '  dst_args[out_base + 1u] = out_gy;\n' +
+        '  dst_args[out_base + 2u] = out_gz;\n' +
         '  dst_args[out_base + 3u] = vertex_count;\n' +
         '  dst_args[out_base + 4u] = inst_count;\n' +
         '  dst_args[out_base + 5u] = 0u;\n' +
@@ -887,6 +901,7 @@
       this._paramsSlotCursor = 0;
       this._outputRingBuffer = null;
       this._outputRingCursor = 0;
+      this._retiredBuffers = [];
 
       // Bind-group cache keyed by integer resource IDs to avoid per-draw createBindGroup().
       this._resourceIds = new WeakMap();
@@ -1005,6 +1020,38 @@
       return this._paramsBuffer;
     }
 
+    _retireBuffer(buf) {
+      if (!buf || typeof buf !== 'object') {
+        return;
+      }
+      if (this._retiredBuffers.length >= MAX_RETIRED_BUFFERS) {
+        const oldest = this._retiredBuffers.shift();
+        if (oldest && typeof oldest.destroy === 'function') {
+          try {
+            oldest.destroy();
+          } catch (_err) {
+            // Ignore cleanup errors on already-lost devices.
+          }
+        }
+      }
+      this._retiredBuffers.push(buf);
+    }
+
+    _destroyRetiredBuffers() {
+      const retired = this._retiredBuffers;
+      for (let i = 0; i < retired.length; i += 1) {
+        const buf = retired[i];
+        if (buf && typeof buf.destroy === 'function') {
+          try {
+            buf.destroy();
+          } catch (_err) {
+            // Ignore cleanup errors on already-lost devices.
+          }
+        }
+      }
+      retired.length = 0;
+    }
+
     _ensureOutputRingBuffer(minBytes) {
       if (
         this._outputRingBuffer &&
@@ -1014,12 +1061,10 @@
         return this._outputRingBuffer;
       }
       const nextSize = Math.max(this.outputRingBytes, Math.ceil(minBytes / 4) * 4);
-      if (this._outputRingBuffer && typeof this._outputRingBuffer.destroy === 'function') {
-        try {
-          this._outputRingBuffer.destroy();
-        } catch (_err) {
-          // Ignore already-destroyed device buffer.
-        }
+      if (this._outputRingBuffer) {
+        // Retire instead of destroying immediately so earlier clamp passes recorded
+        // into the same unsubmitted GPUCommandEncoder remain valid on submit.
+        this._retireBuffer(this._outputRingBuffer);
       }
       this._outputRingBuffer = this.device.createBuffer({
         label: `${this.label}:output-ring`,
@@ -1140,11 +1185,51 @@
     }
 
     /**
+     * Evict any cached clamp bind groups referencing `buffer` (call when destroying or
+     * recreating a GPU buffer so Chrome WebGPU never reuses a stale bind group).
+     *
+     * @param {object | null | undefined} buffer
+     * @returns {number} Number of evicted bind-group cache entries
+     */
+    invalidateBuffer(buffer) {
+      if (!buffer || typeof buffer !== 'object') {
+        return 0;
+      }
+      if (
+        this._lastBgParams === buffer ||
+        this._lastBgSrc === buffer ||
+        this._lastBgCount === buffer ||
+        this._lastBgDst === buffer
+      ) {
+        this._clearLastBgFastPath();
+      }
+      let evicted = 0;
+      if (this._bgCache.size > 0) {
+        for (const [key, entry] of this._bgCache.entries()) {
+          if (
+            entry &&
+            (entry.paramsBuffer === buffer ||
+              entry.srcBuffer === buffer ||
+              entry.countBuffer === buffer ||
+              entry.dstBuffer === buffer)
+          ) {
+            this._bgCache.delete(key);
+            evicted += 1;
+          }
+        }
+      }
+      return evicted;
+    }
+
+    /**
      * Reset per-frame parameter-slot and output-ring cursors (call at frame start).
      */
     resetFrame() {
       this._paramsSlotCursor = 0;
       this._outputRingCursor = 0;
+      if (this._retiredBuffers.length > 0) {
+        this._destroyRetiredBuffers();
+      }
     }
 
     /**
@@ -1265,7 +1350,12 @@
       }
 
       const srcBuffer = options.srcBuffer !== undefined ? options.srcBuffer : options.buffer;
-      const srcOffset = options.srcOffset !== undefined ? options.srcOffset : options.offset || 0;
+      const srcOffset =
+        options.srcOffset !== undefined
+          ? options.srcOffset
+          : options.offset !== undefined
+            ? options.offset
+            : 0;
       const stride = options.stride !== undefined ? options.stride : inBytes;
       const rawCount =
         options.commandCount !== undefined
@@ -1324,7 +1414,12 @@
       }
 
       let commandCount = rawCount;
-      if (isPosSafeIntFast(maxBatch) && commandCount > maxBatch) {
+      const maxCommandsForWorkgroups =
+        this.maxComputeWorkgroupsPerDimension * this.workgroupSize;
+      const effectiveMaxBatch = isPosSafeIntFast(maxBatch)
+        ? Math.min(maxBatch, maxCommandsForWorkgroups)
+        : maxCommandsForWorkgroups;
+      if (commandCount > effectiveMaxBatch) {
         if (!clampBatch) {
           recordBatchLimitRejected(this._stats);
           return writeClampPassResult(
@@ -1345,11 +1440,16 @@
             'BATCH_LIMIT_EXCEEDED'
           );
         }
-        commandCount = maxBatch;
+        commandCount = effectiveMaxBatch;
         recordBatchClamped(this._stats);
       }
 
-      if (!srcBuffer || typeof srcBuffer !== 'object' || srcBuffer.destroyed === true) {
+      if (
+        !srcBuffer ||
+        typeof srcBuffer !== 'object' ||
+        srcBuffer.destroyed === true ||
+        (typeof srcBuffer.usage === 'number' && (srcBuffer.usage & BUFFER_USAGE.STORAGE) === 0)
+      ) {
         recordRangeRejection(
           srcBuffer && srcBuffer.destroyed ? RANGE_DESTROYED_BUFFER : RANGE_NOT_INDIRECT,
           this._stats,
@@ -1374,8 +1474,11 @@
           srcBuffer && srcBuffer.destroyed ? 'DESTROYED_BUFFER' : 'INVALID_SRC_BUFFER'
         );
       }
-      if (!isNonNegSafeIntFast(srcOffset) || !isAligned4Fast(srcOffset)) {
-        recordRangeRejection(RANGE_MISALIGNED_OFFSET, this._stats, commandCount, true);
+      if (
+        typeof srcBuffer.size === 'number' &&
+        (!Number.isSafeInteger(srcBuffer.size) || srcBuffer.size < 4)
+      ) {
+        recordRangeRejection(RANGE_OUT_OF_BOUNDS, this._stats, commandCount, true);
         return writeClampPassResult(
           outTarget,
           false,
@@ -1391,10 +1494,44 @@
           false,
           false,
           false,
-          'MISALIGNED_OFFSET'
+          'OUT_OF_BOUNDS'
         );
       }
-      if (!isPosSafeIntFast(stride) || stride < inBytes || !isAligned4Fast(stride)) {
+      if (
+        !isNonNegSafeIntFast(srcOffset) ||
+        !isAligned4Fast(srcOffset) ||
+        srcOffset > MAX_U32_BYTE_OFFSET
+      ) {
+        recordRangeRejection(
+          srcOffset > MAX_U32_BYTE_OFFSET ? RANGE_OUT_OF_BOUNDS : RANGE_MISALIGNED_OFFSET,
+          this._stats,
+          commandCount,
+          true
+        );
+        return writeClampPassResult(
+          outTarget,
+          false,
+          false,
+          kind,
+          0,
+          0,
+          null,
+          0,
+          0,
+          outBytes,
+          outBytes,
+          false,
+          false,
+          false,
+          srcOffset > MAX_U32_BYTE_OFFSET ? 'OUT_OF_BOUNDS' : 'MISALIGNED_OFFSET'
+        );
+      }
+      if (
+        !isPosSafeIntFast(stride) ||
+        stride < inBytes ||
+        !isAligned4Fast(stride) ||
+        stride > MAX_U32_BYTE_OFFSET
+      ) {
         recordBoundsRejection(this._stats);
         return writeClampPassResult(
           outTarget,
@@ -1416,10 +1553,17 @@
       }
 
       const countBuffer = options.countBuffer || null;
-      const countOffset = options.countOffset || 0;
+      const countOffset = options.countOffset !== undefined ? options.countOffset : 0;
       const hasCountBuffer = countBuffer !== null;
       if (hasCountBuffer) {
-        if (typeof countBuffer !== 'object' || countBuffer.destroyed === true) {
+        if (
+          typeof countBuffer !== 'object' ||
+          countBuffer.destroyed === true ||
+          (typeof countBuffer.usage === 'number' &&
+            (countBuffer.usage & BUFFER_USAGE.STORAGE) === 0) ||
+          (typeof countBuffer.size === 'number' &&
+            (!Number.isSafeInteger(countBuffer.size) || countBuffer.size < 4))
+        ) {
           recordBoundsRejection(this._stats);
           return writeClampPassResult(
             outTarget,
@@ -1439,8 +1583,17 @@
             'INVALID_COUNT_BUFFER'
           );
         }
-        if (!isNonNegSafeIntFast(countOffset) || !isAligned4Fast(countOffset)) {
-          recordRangeRejection(RANGE_MISALIGNED_OFFSET, this._stats, 1, true);
+        if (
+          !isNonNegSafeIntFast(countOffset) ||
+          !isAligned4Fast(countOffset) ||
+          countOffset > MAX_U32_BYTE_OFFSET
+        ) {
+          recordRangeRejection(
+            countOffset > MAX_U32_BYTE_OFFSET ? RANGE_OUT_OF_BOUNDS : RANGE_MISALIGNED_OFFSET,
+            this._stats,
+            1,
+            true
+          );
           return writeClampPassResult(
             outTarget,
             false,
@@ -1456,7 +1609,7 @@
             false,
             true,
             false,
-            'MISALIGNED_COUNT_OFFSET'
+            countOffset > MAX_U32_BYTE_OFFSET ? 'OUT_OF_BOUNDS' : 'MISALIGNED_COUNT_OFFSET'
           );
         }
       }
@@ -1465,7 +1618,13 @@
       let dstBuffer = options.dstBuffer || null;
       let dstOffset = options.dstOffset !== undefined ? options.dstOffset : 0;
       if (dstBuffer !== null) {
-        if (typeof dstBuffer !== 'object' || dstBuffer.destroyed === true) {
+        if (
+          typeof dstBuffer !== 'object' ||
+          dstBuffer.destroyed === true ||
+          (typeof dstBuffer.usage === 'number' &&
+            ((dstBuffer.usage & BUFFER_USAGE.STORAGE) === 0 ||
+              (dstBuffer.usage & BUFFER_USAGE.INDIRECT) === 0))
+        ) {
           recordRangeRejection(RANGE_DESTROYED_BUFFER, this._stats, commandCount, true);
           return writeClampPassResult(
             outTarget,
@@ -1485,8 +1644,8 @@
             'INVALID_DST_BUFFER'
           );
         }
-        if (!isNonNegSafeIntFast(dstOffset) || !isAligned4Fast(dstOffset)) {
-          recordRangeRejection(RANGE_MISALIGNED_OFFSET, this._stats, commandCount, true);
+        if (dstBuffer === srcBuffer || (hasCountBuffer && dstBuffer === countBuffer)) {
+          recordBoundsRejection(this._stats);
           return writeClampPassResult(
             outTarget,
             false,
@@ -1502,10 +1661,45 @@
             false,
             hasCountBuffer,
             false,
-            'MISALIGNED_DST_OFFSET'
+            'ALIASED_BUFFER'
           );
         }
-        if (typeof dstBuffer.size === 'number' && dstOffset + dstByteLength > dstBuffer.size) {
+        if (
+          !isNonNegSafeIntFast(dstOffset) ||
+          !isAligned4Fast(dstOffset) ||
+          dstOffset > MAX_U32_BYTE_OFFSET
+        ) {
+          recordRangeRejection(
+            dstOffset > MAX_U32_BYTE_OFFSET ? RANGE_OUT_OF_BOUNDS : RANGE_MISALIGNED_OFFSET,
+            this._stats,
+            commandCount,
+            true
+          );
+          return writeClampPassResult(
+            outTarget,
+            false,
+            false,
+            kind,
+            0,
+            0,
+            null,
+            0,
+            0,
+            outBytes,
+            outBytes,
+            false,
+            hasCountBuffer,
+            false,
+            dstOffset > MAX_U32_BYTE_OFFSET ? 'OUT_OF_BOUNDS' : 'MISALIGNED_DST_OFFSET'
+          );
+        }
+        if (
+          !Number.isSafeInteger(dstOffset + dstByteLength) ||
+          (typeof dstBuffer.size === 'number' &&
+            (!Number.isSafeInteger(dstBuffer.size) ||
+              dstBuffer.size < 4 ||
+              dstOffset + dstByteLength > dstBuffer.size))
+        ) {
           recordRangeRejection(RANGE_OUT_OF_BOUNDS, this._stats, commandCount, true);
           return writeClampPassResult(
             outTarget,
@@ -1720,6 +1914,7 @@
           // Ignore device-lost cleanup errors.
         }
       }
+      this._destroyRetiredBuffers();
       this._paramsBuffer = null;
       this._outputRingBuffer = null;
       this._paramsSlotCursor = 0;

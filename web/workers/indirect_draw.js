@@ -3282,7 +3282,12 @@
       if (gz > maxWg) gz = maxWg;
     }
 
-    if (!spec.meshPipeline || !spec.renderPipeline) {
+    if (
+      !spec.meshPipeline ||
+      spec.meshPipeline.destroyed === true ||
+      !spec.renderPipeline ||
+      spec.renderPipeline.destroyed === true
+    ) {
       recordBoundsRejection(null);
       return writeMeshOrchestrationResult(
         outTarget,
@@ -3296,18 +3301,24 @@
         0,
         null,
         0,
-        !spec.meshPipeline ? 'MISSING_MESH_PIPELINE' : 'MISSING_RENDER_PIPELINE'
+        !spec.meshPipeline
+          ? 'MISSING_MESH_PIPELINE'
+          : spec.meshPipeline.destroyed === true
+            ? 'DESTROYED_MESH_PIPELINE'
+            : !spec.renderPipeline
+              ? 'MISSING_RENDER_PIPELINE'
+              : 'DESTROYED_RENDER_PIPELINE'
       );
     }
 
     const rawDrawBuf = spec.drawIndirectBuffer || null;
-    const rawDrawOff = spec.drawIndirectOffset || 0;
+    const rawDrawOff = spec.drawIndirectOffset !== undefined ? spec.drawIndirectOffset : 0;
     const recordBytes = indexed ? DRAW_INDEXED_INDIRECT_BYTES : DRAW_INDIRECT_BYTES;
     const drawStride = spec.drawStride !== undefined ? spec.drawStride : recordBytes;
 
     // 1. Optional GPU clamp of indirect mesh dispatch buffer.
     let dispatchBuf = spec.dispatchIndirectBuffer || null;
-    let dispatchOff = spec.dispatchIndirectOffset || 0;
+    let dispatchOff = spec.dispatchIndirectOffset !== undefined ? spec.dispatchIndirectOffset : 0;
     let dispatchClamped = false;
     const hasClampCap = Boolean(spec.clampExecutor || spec.device);
 
@@ -3323,9 +3334,9 @@
         co.srcBuffer = dispatchBuf;
         co.srcOffset = dispatchOff;
         co.dstBuffer = spec.clampedDispatchBuffer || null;
-        co.dstOffset = spec.clampedDispatchOffset || 0;
+        co.dstOffset = spec.clampedDispatchOffset !== undefined ? spec.clampedDispatchOffset : 0;
         co.countBuffer = spec.dispatchCountBuffer || null;
-        co.countOffset = spec.dispatchCountOffset || 0;
+        co.countOffset = spec.dispatchCountOffset !== undefined ? spec.dispatchCountOffset : 0;
         co.commandCount = 1;
         co.stride = DISPATCH_INDIRECT_BYTES;
         co.maxVertexCount = undefined;
@@ -3361,6 +3372,23 @@
             null,
             0,
             clampedDispatchReason || 'DISPATCH_CLAMP_FAILED'
+          );
+        }
+        if (!clampedDispatchEncoded) {
+          recordStat('meshZeroCountElided', 1, null);
+          return writeMeshOrchestrationResult(
+            outTarget,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+            indexed,
+            0,
+            rawDrawBuf,
+            rawDrawOff,
+            clampedDispatchReason || 'ZERO_COUNT'
           );
         }
         dispatchBuf = clampedDispatchBuf;
@@ -3400,7 +3428,15 @@
       (encoder && typeof encoder.beginComputePass === 'function'
         ? encoder.beginComputePass(spec.computePassDescriptor)
         : null);
-    if (!computePass || typeof computePass.setPipeline !== 'function') {
+    const hasComputeDispatchFn = computePass
+      ? indirectDispatch
+        ? typeof computePass.dispatchWorkgroupsIndirect === 'function'
+        : typeof computePass.dispatchWorkgroups === 'function'
+      : false;
+    if (!computePass || typeof computePass.setPipeline !== 'function' || !hasComputeDispatchFn) {
+      if (ownedComputePass && computePass && typeof computePass.end === 'function') {
+        computePass.end();
+      }
       recordBoundsRejection(null);
       return writeMeshOrchestrationResult(
         outTarget,
@@ -3424,7 +3460,9 @@
         const bg = spec.meshBindGroups[i];
         if (!bg) continue;
         const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
+        if (groupIdx < 0) continue;
         const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+        if (!handle || handle.destroyed === true) continue;
         if (bg.dynamicOffsets) {
           computePass.setBindGroup(groupIdx, handle, bg.dynamicOffsets);
         } else {
@@ -3447,6 +3485,7 @@
     let finalDrawBuf = rawDrawBuf;
     let finalDrawOff = rawDrawOff;
     let finalDrawStride = drawStride;
+    let effectiveDrawCount = drawCount;
     let drawClamped = false;
     if (
       spec.clampDrawIndirect !== false &&
@@ -3459,9 +3498,9 @@
       co.srcBuffer = rawDrawBuf;
       co.srcOffset = rawDrawOff;
       co.dstBuffer = spec.clampedDrawBuffer || null;
-      co.dstOffset = spec.clampedDrawOffset || 0;
+      co.dstOffset = spec.clampedDrawOffset !== undefined ? spec.clampedDrawOffset : 0;
       co.countBuffer = spec.drawCountBuffer || null;
-      co.countOffset = spec.drawCountOffset || 0;
+      co.countOffset = spec.drawCountOffset !== undefined ? spec.drawCountOffset : 0;
       co.commandCount = drawCount;
       co.stride = drawStride;
       co.maxVertexCount = spec.maxVertexCount;
@@ -3481,6 +3520,7 @@
       const drawClampBuf = drawClampRes.dstBuffer;
       const drawClampOff = drawClampRes.dstOffset;
       const drawClampStride = drawClampRes.stride;
+      const drawClampCount = drawClampRes.commandCount;
       const drawClampEncoded = drawClampRes.encoded;
       const drawClampReason = drawClampRes.reason;
       clearMeshClampScratchRefs();
@@ -3500,9 +3540,29 @@
           drawClampReason || 'DRAW_CLAMP_FAILED'
         );
       }
+      if (!drawClampEncoded) {
+        recordStat('meshZeroCountElided', 1, null);
+        return writeMeshOrchestrationResult(
+          outTarget,
+          true,
+          false,
+          true,
+          indirectDispatch,
+          dispatchClamped,
+          false,
+          indexed,
+          0,
+          drawClampBuf,
+          drawClampOff,
+          drawClampReason || 'ZERO_COUNT'
+        );
+      }
       finalDrawBuf = drawClampBuf;
       finalDrawOff = drawClampOff;
       finalDrawStride = drawClampStride;
+      if (isPosSafeIntFast(drawClampCount)) {
+        effectiveDrawCount = drawClampCount;
+      }
       drawClamped = drawClampEncoded;
     }
 
@@ -3537,7 +3597,9 @@
         const bg = spec.renderBindGroups[i];
         if (!bg) continue;
         const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
+        if (groupIdx < 0) continue;
         const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+        if (!handle || handle.destroyed === true) continue;
         if (bg.dynamicOffsets) {
           renderPass.setBindGroup(groupIdx, handle, bg.dynamicOffsets);
         } else {
@@ -3551,8 +3613,47 @@
         if (!vb) continue;
         const slot = Number.isInteger(vb.slot) ? vb.slot : i;
         const buf = vb.buffer !== undefined ? vb.buffer : vb;
-        const off = vb.offset || 0;
-        if (vb.size !== undefined && vb.size !== null) {
+        const off = vb.offset !== undefined ? vb.offset : 0;
+        const hasExplicitSize = vb.size !== undefined && vb.size !== null;
+        let vbValid =
+          slot >= 0 &&
+          Boolean(buf) &&
+          buf.destroyed !== true &&
+          isNonNegSafeIntFast(off) &&
+          isAligned4Fast(off);
+        if (vbValid && hasExplicitSize && !isPosSafeIntFast(vb.size)) {
+          vbValid = false;
+        }
+        if (vbValid && typeof buf.size === 'number') {
+          if (
+            !isNonNegSafeIntFast(buf.size) ||
+            off >= buf.size ||
+            (hasExplicitSize && (!Number.isSafeInteger(off + vb.size) || off + vb.size > buf.size))
+          ) {
+            vbValid = false;
+          }
+        }
+        if (!vbValid) {
+          if (ownedRenderPass && typeof renderPass.end === 'function') {
+            renderPass.end();
+          }
+          recordBoundsRejection(null);
+          return writeMeshOrchestrationResult(
+            outTarget,
+            false,
+            false,
+            false,
+            indirectDispatch,
+            dispatchClamped,
+            drawClamped,
+            indexed,
+            0,
+            finalDrawBuf,
+            finalDrawOff,
+            'INVALID_VERTEX_BUFFER'
+          );
+        }
+        if (hasExplicitSize) {
           renderPass.setVertexBuffer(slot, buf, off, vb.size);
         } else {
           renderPass.setVertexBuffer(slot, buf, off);
@@ -3563,8 +3664,48 @@
       const ib = spec.indexBuffer;
       const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
       const ibFmt = ib.format || ib.indexFormat || 'uint32';
-      const ibOff = ib.offset || 0;
-      if (ib.size !== undefined && ib.size !== null) {
+      const ibOff = ib.offset !== undefined ? ib.offset : 0;
+      const hasExplicitSize = ib.size !== undefined && ib.size !== null;
+      const ibAlign = ibFmt === 'uint16' ? 2 : ibFmt === 'uint32' ? 4 : 0;
+      let ibValid =
+        ibAlign !== 0 &&
+        Boolean(ibBuf) &&
+        ibBuf.destroyed !== true &&
+        isNonNegSafeIntFast(ibOff) &&
+        ibOff % ibAlign === 0;
+      if (ibValid && hasExplicitSize && !isPosSafeIntFast(ib.size)) {
+        ibValid = false;
+      }
+      if (ibValid && typeof ibBuf.size === 'number') {
+        if (
+          !isNonNegSafeIntFast(ibBuf.size) ||
+          ibOff >= ibBuf.size ||
+          (hasExplicitSize && (!Number.isSafeInteger(ibOff + ib.size) || ibOff + ib.size > ibBuf.size))
+        ) {
+          ibValid = false;
+        }
+      }
+      if (!ibValid) {
+        if (ownedRenderPass && typeof renderPass.end === 'function') {
+          renderPass.end();
+        }
+        recordBoundsRejection(null);
+        return writeMeshOrchestrationResult(
+          outTarget,
+          false,
+          false,
+          false,
+          indirectDispatch,
+          dispatchClamped,
+          drawClamped,
+          indexed,
+          0,
+          finalDrawBuf,
+          finalDrawOff,
+          'INVALID_INDEX_BUFFER'
+        );
+      }
+      if (hasExplicitSize) {
         renderPass.setIndexBuffer(ibBuf, ibFmt, ibOff, ib.size);
       } else {
         renderPass.setIndexBuffer(ibBuf, ibFmt, ibOff);
@@ -3574,7 +3715,7 @@
     let drawsIssued = 0;
     let drawOk = true;
     let drawReason = null;
-    if (drawCount === 1) {
+    if (effectiveDrawCount === 1) {
       const dr = dispatchIndirectSingle(
         renderPass,
         indexed ? INDIRECT_KIND.DRAW_INDEXED : INDIRECT_KIND.DRAW,
@@ -3589,7 +3730,7 @@
     } else {
       const bo = _meshDrawBatchOptsScratch;
       bo.indexed = indexed;
-      bo.count = drawCount;
+      bo.count = effectiveDrawCount;
       bo.baseOffset = finalDrawOff;
       bo.stride = finalDrawStride;
       bo.useNative = Boolean(spec.useNativeMultiDraw);

@@ -224,10 +224,20 @@ d3d12_state::SamplerDesc d3d12_from_sampler(const SamplerState& s, bool* exact =
 d3d12_state::SamplerDesc d3d12_from_sampler_for_comparison(const SamplerState& s, bool comparison,
                                                            bool* exact = nullptr) noexcept;
 
-// GFX10.3 linear 1D/2D T# helpers: for non-array Tex1D/Tex2D with sw_mode == 0 (SW_LINEAR),
-// SQ_IMG_RSRC_WORD4[13:0] stores (pitch - 1) in texels rather than array depth.
+// GFX10.3 T# / V# decoded geometry & size helpers:
+// - For non-array Tex1D / Tex2D / Tex2DMsaa, effective depth and array layers are always 1
+//   (for linear 1D/2D, SQ_IMG_RSRC_WORD4[13:0] stores (pitch - 1) in texels).
+// - For Tex3D, SQ_IMG_RSRC_WORD4[12:0] stores (depth - 1) (13-bit, max 8192).
+// - For Tex*Array and Cube/CubeArray, SQ_IMG_RSRC_WORD4[12:0] stores last_array and [28:16] stores
+//   base_array; Cube has 6 faces and CubeArray has 6 * cube_slices faces.
+// - For MSAA (Tex2DMsaa / Tex2DMsaaArray), mip count is 1 and last_level stores log2(samples).
 uint32_t image_effective_depth(const ImageResource& d) noexcept;
+uint32_t image_array_layers(const ImageResource& d) noexcept;
+bool image_is_cube_array(const ImageResource& d) noexcept;
+uint32_t image_mip_count(const ImageResource& d) noexcept;
+uint32_t image_sample_count(const ImageResource& d) noexcept;
 uint32_t image_linear_pitch_texels(const ImageResource& d) noexcept;
+uint64_t buffer_byte_size(const BufferResource& b) noexcept;
 
 // Fixed-point helpers (exposed for tests).
 uint32_t lod_to_u4_8(float lod) noexcept;          // clamped to [0, 15.996]

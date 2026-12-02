@@ -328,7 +328,7 @@
     rgba32uint: makeWebGpuInfo('rgba32uint', 1, 1, 16),
     rgba32sint: makeWebGpuInfo('rgba32sint', 1, 1, 16),
     rgba32float: makeWebGpuInfo('rgba32float', 1, 1, 16, { isHdr: true }),
-    stencil8: makeWebGpuInfo('stencil8', 1, 1, 1, { isDepth: true, hasStencil: true, aspect: 'stencil-only' }),
+    stencil8: makeWebGpuInfo('stencil8', 1, 1, 1, { isDepth: false, hasStencil: true, aspect: 'stencil-only' }),
     depth16unorm: makeWebGpuInfo('depth16unorm', 1, 1, 2, { isDepth: true, aspect: 'depth-only' }),
     depth24plus: makeWebGpuInfo('depth24plus', 1, 1, 4, { isDepth: true, aspect: 'depth-only' }),
     'depth24plus-stencil8': makeWebGpuInfo('depth24plus-stencil8', 1, 1, 4, { isDepth: true, hasStencil: true, aspect: 'all' }),
@@ -2286,6 +2286,51 @@
       );
     }
 
+    if (textureDimension === '1d') {
+      if ((height !== undefined && height !== 1) || depthOrArrayLayers !== 1) {
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          '1d-invalid-extent',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
+      }
+      if (desc.mipLevelCount !== undefined && (!Number.isInteger(desc.mipLevelCount) || desc.mipLevelCount !== 1)) {
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          '1d-invalid-mip-levels',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
+      }
+    }
+
+    if (info.isCompressed) {
+      if (
+        (width !== undefined && width % info.blockWidth !== 0) ||
+        (height !== undefined && height % info.blockHeight !== 0)
+      ) {
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'compressed-extent-not-block-aligned',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
+      }
+    }
+
     if (viewDimension === 'cube' || viewDimension === 'cube-array') {
       if (width !== undefined && height !== undefined && width !== height) {
         return writeValidateDimFormatResult(
@@ -2360,6 +2405,363 @@
       fmt,
       textureDimension,
       viewDimension
+    );
+  }
+
+  function writeViewFormatAspectResult(
+    out,
+    valid,
+    reason,
+    backingFormat,
+    viewFormat,
+    aspect,
+    sampleable,
+    attachable,
+    needsViewFormatList,
+    needsDepthTwin,
+    requiresBitcastOrTwin
+  ) {
+    if (out) {
+      out.valid = valid;
+      out.reason = reason;
+      out.backingFormat = backingFormat;
+      out.viewFormat = viewFormat;
+      out.aspect = aspect;
+      out.sampleable = sampleable;
+      out.attachable = attachable;
+      out.needsViewFormatList = needsViewFormatList;
+      out.needsDepthTwin = needsDepthTwin;
+      out.requiresBitcastOrTwin = requiresBitcastOrTwin;
+      return out;
+    }
+    return {
+      valid,
+      reason,
+      backingFormat,
+      viewFormat,
+      aspect,
+      sampleable,
+      attachable,
+      needsViewFormatList,
+      needsDepthTwin,
+      requiresBitcastOrTwin,
+    };
+  }
+
+  /**
+   * Resolve WebGPU `GPUTextureViewDescriptor` `format` and `aspect` for depth/stencil
+   * formats (`depth32float`, `depth32float-stencil8`, `depth24plus-stencil8`, `depth16unorm`,
+   * `stencil8`) and typeless/sRGB DXGI SRV aliases (`R32_TYPELESS`, `R24G8_TYPELESS`,
+   * `R24_UNORM_X8_TYPELESS`, `X24_TYPELESS_G8_UINT`, `R32G8X24_TYPELESS`,
+   * `R32_FLOAT_X8X24_TYPELESS`, `X32_TYPELESS_G8X24_UINT`, `R16_TYPELESS`,
+   * `R8G8B8A8_TYPELESS`, `BC*_TYPELESS`, `R16G16B16A16_TYPELESS`, `R11G11B10_FLOAT`).
+   *
+   * Enforces WebGPU §11.2 sub-aspect view format rules (e.g., `depth24plus-stencil8` with
+   * `aspect: 'depth-only'` uses `viewFormat: 'depth24plus'`; `aspect: 'stencil-only'` uses
+   * `viewFormat: 'stencil8'`; `aspect: 'all'` is attachable but not sampleable).
+   * Pass a reusable `out` object for zero-allocation hot lookups.
+   *
+   * @param {string | number | object} backingFormat
+   * @param {string | number | object | null} [requestedFormatOrDxgi=null]
+   * @param {{ aspect?: 'all' | 'depth-only' | 'stencil-only', forSampling?: boolean, forAttachment?: boolean } | null} [options=null]
+   * @param {object | null} [out=null]
+   */
+  function resolveTextureViewFormatAndAspect(
+    backingFormat,
+    requestedFormatOrDxgi = null,
+    options = null,
+    out = null
+  ) {
+    const rawBacking = getWebGpuFormatInfo(backingFormat);
+    if (!rawBacking) {
+      return writeViewFormatAspectResult(
+        out,
+        false,
+        'invalid-backing-format',
+        null,
+        null,
+        'all',
+        false,
+        false,
+        false,
+        false,
+        false
+      );
+    }
+    const backingFmt = rawBacking.webgpuFormat;
+    const backingInfo = WEBGPU_FORMAT_INFO_MAP.get(backingFmt) || rawBacking;
+
+    const hasRequested =
+      requestedFormatOrDxgi !== null &&
+      requestedFormatOrDxgi !== undefined &&
+      requestedFormatOrDxgi !== '';
+    const reqInfo = hasRequested ? getWebGpuFormatInfo(requestedFormatOrDxgi) : null;
+    if (hasRequested && !reqInfo) {
+      return writeViewFormatAspectResult(
+        out,
+        false,
+        'invalid-requested-format',
+        backingFmt,
+        null,
+        backingInfo.aspect,
+        false,
+        false,
+        false,
+        false,
+        false
+      );
+    }
+
+    const opts = options && typeof options === 'object' ? options : null;
+    const rawAspect = opts && typeof opts.aspect === 'string' ? opts.aspect.trim().toLowerCase() : null;
+    if (
+      rawAspect !== null &&
+      rawAspect !== 'all' &&
+      rawAspect !== 'depth-only' &&
+      rawAspect !== 'stencil-only'
+    ) {
+      return writeViewFormatAspectResult(
+        out,
+        false,
+        'invalid-aspect',
+        backingFmt,
+        null,
+        backingInfo.aspect,
+        false,
+        false,
+        false,
+        false,
+        false
+      );
+    }
+    const forSampling = Boolean(opts && opts.forSampling);
+    const forAttachment = Boolean(opts && opts.forAttachment);
+
+    // Combined depth-stencil formats (depth24plus-stencil8, depth32float-stencil8).
+    if (backingInfo.isDepth && backingInfo.hasStencil) {
+      let aspect = rawAspect;
+      if (aspect === null) {
+        if (reqInfo && (reqInfo.aspect === 'depth-only' || reqInfo.aspect === 'stencil-only')) {
+          aspect = reqInfo.aspect;
+        } else if (forSampling && !forAttachment) {
+          aspect = 'depth-only';
+        } else {
+          aspect = 'all';
+        }
+      }
+      if (aspect === 'depth-only') {
+        const depthViewFmt = backingFmt === 'depth32float-stencil8' ? 'depth32float' : 'depth24plus';
+        const needsDepthTwin = Boolean(
+          reqInfo && !reqInfo.isDepth && !reqInfo.hasStencil && !reqInfo.isTypeless
+        );
+        return writeViewFormatAspectResult(
+          out,
+          true,
+          null,
+          backingFmt,
+          depthViewFmt,
+          'depth-only',
+          true,
+          false,
+          false,
+          needsDepthTwin,
+          false
+        );
+      }
+      if (aspect === 'stencil-only') {
+        return writeViewFormatAspectResult(
+          out,
+          true,
+          null,
+          backingFmt,
+          'stencil8',
+          'stencil-only',
+          true,
+          false,
+          false,
+          false,
+          false
+        );
+      }
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        backingFmt,
+        'all',
+        false,
+        true,
+        false,
+        false,
+        false
+      );
+    }
+
+    // Depth-only formats (depth32float, depth24plus, depth16unorm).
+    if (backingInfo.isDepth && !backingInfo.hasStencil) {
+      if (rawAspect === 'stencil-only' || (reqInfo && reqInfo.aspect === 'stencil-only')) {
+        return writeViewFormatAspectResult(
+          out,
+          false,
+          'no-stencil-aspect',
+          backingFmt,
+          null,
+          'depth-only',
+          false,
+          false,
+          false,
+          false,
+          false
+        );
+      }
+      const aspect = rawAspect !== null ? rawAspect : forAttachment ? 'all' : 'depth-only';
+      const needsDepthTwin = Boolean(
+        reqInfo && !reqInfo.isDepth && !reqInfo.hasStencil && !reqInfo.isTypeless
+      );
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        backingFmt,
+        aspect,
+        true,
+        true,
+        false,
+        needsDepthTwin,
+        false
+      );
+    }
+
+    // Stencil-only format (stencil8).
+    if (!backingInfo.isDepth && backingInfo.hasStencil) {
+      if (rawAspect === 'depth-only' || (reqInfo && reqInfo.aspect === 'depth-only')) {
+        return writeViewFormatAspectResult(
+          out,
+          false,
+          'no-depth-aspect',
+          backingFmt,
+          null,
+          'stencil-only',
+          false,
+          false,
+          false,
+          false,
+          false
+        );
+      }
+      const aspect = rawAspect === 'all' ? 'all' : 'stencil-only';
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        'stencil8',
+        aspect,
+        true,
+        true,
+        false,
+        false,
+        false
+      );
+    }
+
+    // Color formats (uncompressed & BCn, including typeless DXGI formats).
+    if (rawAspect === 'depth-only' || rawAspect === 'stencil-only') {
+      return writeViewFormatAspectResult(
+        out,
+        false,
+        'color-format-requires-all-aspect',
+        backingFmt,
+        null,
+        'all',
+        false,
+        false,
+        false,
+        false,
+        false
+      );
+    }
+    if (!reqInfo) {
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        backingFmt,
+        'all',
+        true,
+        backingInfo.isRenderTarget,
+        false,
+        false,
+        false
+      );
+    }
+    const reqFmt = reqInfo.webgpuFormat;
+    if (reqFmt === backingFmt) {
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        backingFmt,
+        'all',
+        true,
+        backingInfo.isRenderTarget,
+        false,
+        false,
+        false
+      );
+    }
+    const sibling = getSrgbSiblingFormat(backingFmt);
+    if (sibling !== null && reqFmt === sibling) {
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        sibling,
+        'all',
+        true,
+        backingInfo.isRenderTarget,
+        true,
+        false,
+        false
+      );
+    }
+    const sameBlockLayout =
+      reqInfo.bytesPerBlock === backingInfo.bytesPerBlock &&
+      reqInfo.blockWidth === backingInfo.blockWidth &&
+      reqInfo.blockHeight === backingInfo.blockHeight &&
+      Boolean(reqInfo.isCompressed) === Boolean(backingInfo.isCompressed);
+    if (sameBlockLayout) {
+      return writeViewFormatAspectResult(
+        out,
+        true,
+        null,
+        backingFmt,
+        backingFmt,
+        'all',
+        true,
+        backingInfo.isRenderTarget,
+        false,
+        false,
+        !reqInfo.isTypeless
+      );
+    }
+    return writeViewFormatAspectResult(
+      out,
+      false,
+      'incompatible-view-format',
+      backingFmt,
+      null,
+      'all',
+      false,
+      false,
+      false,
+      false,
+      false
     );
   }
 
@@ -3769,6 +4171,7 @@
     getWebGpuFormatInfo,
     describeTextureFormatCapabilities,
     validateTextureDimensionAndFormat,
+    resolveTextureViewFormatAndAspect,
     lookupDxgiFormat,
     mapDxgiFormatToWebGpu,
     getSrgbSiblingFormat,

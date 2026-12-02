@@ -2037,6 +2037,10 @@ impl IrEmitter {
     pub(super) fn load_sgpr_u32(&mut self, reg: u8) -> Handle<Expression> {
         if let Some(&local) = self.sgpr_locals.get(&reg) {
             self.load_local(local)
+        } else if reg == 106 {
+            self.load_vcc_lo_u32()
+        } else if reg == 107 {
+            self.load_vcc_hi_u32()
         } else if reg == 124 {
             self.load_m0()
         } else if reg == 126 {
@@ -2049,6 +2053,10 @@ impl IrEmitter {
     pub(super) fn store_sgpr_u32(&mut self, reg: u8, val: Handle<Expression>) {
         if let Some(&local) = self.sgpr_locals.get(&reg) {
             self.store_local(local, val);
+        } else if reg == 106 {
+            self.store_vcc_lo_u32(val);
+        } else if reg == 107 {
+            self.store_vcc_hi_u32(val);
         } else if reg == 124 {
             self.store_m0(val);
         } else if reg == 126 {
@@ -2089,16 +2097,130 @@ impl IrEmitter {
         }
     }
 
+    /// Load this lane's boolean bit from `vcc` (`(vcc & 1u) != 0u` when `vcc` is backed by a
+    /// full 32-bit `u32` local, or `vcc` directly in boolean subgroup-ballot mode).
     pub(super) fn load_vcc(&mut self) -> Handle<Expression> {
-        if let Some(local) = self.vcc_local {
-            self.load_local(local)
+        let Some(local) = self.vcc_local else {
+            return self.lit_bool(false);
+        };
+        if self.vcc_is_u32 {
+            let raw = self.load_local(local);
+            let one = self.lit_u32(1);
+            let bit = self.emit_bin(BinaryOperator::And, raw, one);
+            let zero = self.lit_u32(0);
+            self.emit_bin(BinaryOperator::NotEqual, bit, zero)
         } else {
-            self.lit_bool(false)
+            self.load_local(local)
         }
     }
 
+    /// Load whether `vcc != 0` for `s_cbranch_vccz` / `s_cbranch_vccnz` and `src_vccz` (`251`).
+    ///
+    /// In Wave32 (or when `vcc_hi` is not part of a 64-bit `vcc`), this tests `vcc != 0u`,
+    /// which agrees identically with `v_cmp_*` (`0u`/`1u`) and full 32-bit scalar writes to
+    /// `vcc_lo`. In Wave64 with a scalar `vcc_hi_local`, it tests `(vcc | vcc_hi) != 0u`.
+    pub(super) fn load_vcc_nonzero(&mut self) -> Handle<Expression> {
+        if !self.vcc_is_u32 {
+            return self.load_vcc();
+        }
+        let lo = if let Some(local) = self.vcc_local {
+            self.load_local(local)
+        } else {
+            self.lit_u32(0)
+        };
+        let combined = if !self.is_wave32
+            && let Some(hi_local) = self.vcc_hi_local
+        {
+            let hi = self.load_local(hi_local);
+            self.emit_bin(BinaryOperator::InclusiveOr, lo, hi)
+        } else {
+            lo
+        };
+        let zero = self.lit_u32(0);
+        self.emit_bin(BinaryOperator::NotEqual, combined, zero)
+    }
+
+    /// Store a per-lane boolean into `vcc` (`select(0u, 1u, val)` when `vcc` is `u32`, or
+    /// `val` directly in boolean subgroup-ballot mode). In Wave64, also clears `vcc_hi_local`
+    /// if allocated since a 64-bit `vcc` lane-mask write overwrites both halves.
     pub(super) fn store_vcc(&mut self, val: Handle<Expression>) {
         if let Some(local) = self.vcc_local {
+            if self.vcc_is_u32 {
+                let u = match self.func.expressions[val] {
+                    Expression::Literal(Literal::Bool(b)) => self.lit_u32(u32::from(b)),
+                    _ => self.bool_to_u32(val),
+                };
+                self.store_local(local, u);
+            } else {
+                self.store_local(local, val);
+            }
+        }
+        if !self.is_wave32
+            && let Some(hi_local) = self.vcc_hi_local
+        {
+            let zero = self.lit_u32(0);
+            self.store_local(hi_local, zero);
+        }
+    }
+
+    /// Read `vcc_lo` (`106`) as a full 32-bit `u32` scalar (or `subgroupBallot(vcc).x` in
+    /// boolean subgroup-ballot mode).
+    pub(super) fn load_vcc_lo_u32(&mut self) -> Handle<Expression> {
+        if self.vcc_is_u32 {
+            if let Some(local) = self.vcc_local {
+                self.load_local(local)
+            } else {
+                self.lit_u32(0)
+            }
+        } else {
+            let cond = self.load_vcc();
+            if self.subgroups_active() {
+                let ballot = self.emit_wave_ballot(cond);
+                self.emit_expr(Expression::AccessIndex {
+                    base: ballot,
+                    index: 0,
+                })
+            } else {
+                self.bool_to_u32(cond)
+            }
+        }
+    }
+
+    /// Store a full 32-bit `u32` scalar value into `vcc_lo` (`106`).
+    pub(super) fn store_vcc_lo_u32(&mut self, val: Handle<Expression>) {
+        if self.vcc_is_u32 {
+            if let Some(local) = self.vcc_local {
+                self.store_local(local, val);
+            }
+        } else {
+            let one = self.lit_u32(1);
+            let bit = self.emit_bin(BinaryOperator::And, val, one);
+            let zero = self.lit_u32(0);
+            let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+            self.store_vcc(cond);
+        }
+    }
+
+    /// Read `vcc_hi` (`107`) as a full 32-bit `u32` scalar (or `subgroupBallot(vcc).y` in
+    /// Wave64 boolean subgroup-ballot mode when `vcc_hi` is not allocated as a scalar SGPR).
+    pub(super) fn load_vcc_hi_u32(&mut self) -> Handle<Expression> {
+        if let Some(local) = self.vcc_hi_local {
+            self.load_local(local)
+        } else if self.subgroups_active() && !self.is_wave32 {
+            let cond = self.load_vcc();
+            let ballot = self.emit_wave_ballot(cond);
+            self.emit_expr(Expression::AccessIndex {
+                base: ballot,
+                index: 1,
+            })
+        } else {
+            self.lit_u32(0)
+        }
+    }
+
+    /// Store a full 32-bit `u32` scalar value into `vcc_hi` (`107`).
+    pub(super) fn store_vcc_hi_u32(&mut self, val: Handle<Expression>) {
+        if let Some(local) = self.vcc_hi_local {
             self.store_local(local, val);
         }
     }
@@ -2167,32 +2289,8 @@ impl IrEmitter {
         }
         match src {
             0..=105 => self.load_sgpr_u32(src as u8),
-            106 => {
-                let cond = self.load_vcc();
-                if self.subgroups_active() {
-                    let ballot = self.emit_wave_ballot(cond);
-                    self.emit_expr(Expression::AccessIndex {
-                        base: ballot,
-                        index: 0,
-                    })
-                } else {
-                    let t = self.lit_u32(1);
-                    let f = self.lit_u32(0);
-                    self.emit_expr(Expression::Select {
-                        condition: cond,
-                        accept: t,
-                        reject: f,
-                    })
-                }
-            }
-            107 if self.subgroups_active() => {
-                let cond = self.load_vcc();
-                let ballot = self.emit_wave_ballot(cond);
-                self.emit_expr(Expression::AccessIndex {
-                    base: ballot,
-                    index: 1,
-                })
-            }
+            106 => self.load_vcc_lo_u32(),
+            107 => self.load_vcc_hi_u32(),
             124 => self.load_m0(),
             126 if self.exec_local.is_some() => self.load_exec(),
             127 if self.exec_local.is_some() => self.lit_u32(0),
@@ -2207,7 +2305,7 @@ impl IrEmitter {
                 self.lit_u32(f.to_bits())
             }
             251 => {
-                let cond = self.load_vcc();
+                let cond = self.load_vcc_nonzero();
                 let t = self.lit_u32(0);
                 let f = self.lit_u32(1);
                 self.emit_expr(Expression::Select {
@@ -2635,7 +2733,7 @@ impl IrEmitter {
         let sd7 = sdst & 0x7F;
         if sd7 == 106 {
             self.store_vcc(cond);
-        } else if sd7 <= 105 {
+        } else if sd7 <= 105 || (sd7 == 107 && self.is_wave32) {
             if self.subgroups_active() {
                 let ballot = self.emit_wave_ballot(cond);
                 let lo = self.emit_expr(Expression::AccessIndex {
@@ -2669,7 +2767,7 @@ impl IrEmitter {
         match src {
             106 => self.load_vcc(),
             126 if self.exec_local.is_none() => self.lit_bool(true),
-            0..=105 if self.subgroups_active() => {
+            0..=105 | 107 if self.subgroups_active() && (src <= 105 || self.is_wave32) => {
                 let sg_lane = self.emit_subgroup_invocation_id();
                 let lo = self.load_sgpr_u32(src as u8);
                 let word = if src <= 104 && !self.is_wave32 {
@@ -2700,10 +2798,10 @@ impl IrEmitter {
 
     /// Read a 64-bit scalar source operand as `(lo, hi)` u32 halves.
     ///
-    /// SGPR pairs read both registers, `vcc` yields `(lane bit, 0)` (or `subgroupBallot(vcc).xy`
-    /// under [`WaveEmulMode::Subgroups`]), `exec` is all ones, integer inline constants are
-    /// sign-extended, float inline constants use their `f64` bit pattern, and 32-bit literals are
-    /// zero-extended.
+    /// SGPR pairs read both registers, `vcc` yields `(vcc_lo, vcc_hi)` (or `subgroupBallot(vcc).xy`
+    /// under [`WaveEmulMode::Subgroups`] Wave64 ballot mode), `exec` is all ones, integer inline
+    /// constants are sign-extended, float inline constants use their `f64` bit pattern, and 32-bit
+    /// literals are zero-extended.
     pub(super) fn read_ssrc_pair(
         &mut self,
         src: u8,
@@ -2712,20 +2810,24 @@ impl IrEmitter {
         match src {
             0..=104 => (self.load_sgpr_u32(src), self.load_sgpr_u32(src + 1)),
             105 => (self.load_sgpr_u32(105), self.lit_u32(0)),
-            106 if self.subgroups_active() => {
+            106 if !self.vcc_is_u32 && self.subgroups_active() => {
                 let cond = self.load_vcc();
                 let ballot = self.emit_wave_ballot(cond);
                 let lo = self.emit_expr(Expression::AccessIndex {
                     base: ballot,
                     index: 0,
                 });
-                let hi = self.emit_expr(Expression::AccessIndex {
-                    base: ballot,
-                    index: 1,
-                });
+                let hi = if self.vcc_hi_local.is_some() || self.is_wave32 {
+                    self.load_vcc_hi_u32()
+                } else {
+                    self.emit_expr(Expression::AccessIndex {
+                        base: ballot,
+                        index: 1,
+                    })
+                };
                 (lo, hi)
             }
-            106 => (self.read_src_u32(106, None), self.lit_u32(0)),
+            106 => (self.load_vcc_lo_u32(), self.load_vcc_hi_u32()),
             126 if self.exec_local.is_some() => (self.load_exec(), self.lit_u32(0)),
             126 => (self.lit_u32(0xFFFF_FFFF), self.lit_u32(0xFFFF_FFFF)),
             128..=192 => (self.lit_u32(u32::from(src - 128)), self.lit_u32(0)),

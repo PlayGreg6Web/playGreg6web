@@ -125,6 +125,104 @@
   } = enums;
 
   const MAX_SCISSOR_UINT32 = 0xffffffff;
+  const DEFAULT_MAX_COLOR_ATTACHMENTS = 8;
+
+  // W3C WebGPU spec §25.1 / Dawn Format.cpp: Render target pixel byte cost & component alignment
+  // for `maxColorAttachmentBytesPerSample` validation across MRT render passes.
+  const COLOR_ATTACHMENT_BYTE_COSTS = Object.freeze({
+    r8unorm: Object.freeze({ bytes: 1, align: 1 }),
+    r8uint: Object.freeze({ bytes: 1, align: 1 }),
+    r8sint: Object.freeze({ bytes: 1, align: 1 }),
+    rg8unorm: Object.freeze({ bytes: 2, align: 1 }),
+    rg8uint: Object.freeze({ bytes: 2, align: 1 }),
+    rg8sint: Object.freeze({ bytes: 2, align: 1 }),
+    r16unorm: Object.freeze({ bytes: 2, align: 2 }),
+    r16snorm: Object.freeze({ bytes: 2, align: 2 }),
+    r16uint: Object.freeze({ bytes: 2, align: 2 }),
+    r16sint: Object.freeze({ bytes: 2, align: 2 }),
+    r16float: Object.freeze({ bytes: 2, align: 2 }),
+    rgba8unorm: Object.freeze({ bytes: 4, align: 1 }),
+    rgba8uint: Object.freeze({ bytes: 4, align: 1 }),
+    rgba8sint: Object.freeze({ bytes: 4, align: 1 }),
+    bgra8unorm: Object.freeze({ bytes: 4, align: 1 }),
+    'rgba8unorm-srgb': Object.freeze({ bytes: 8, align: 1 }),
+    'bgra8unorm-srgb': Object.freeze({ bytes: 8, align: 1 }),
+    rg11b10ufloat: Object.freeze({ bytes: 8, align: 1 }),
+    rgb10a2unorm: Object.freeze({ bytes: 8, align: 4 }),
+    rgb10a2uint: Object.freeze({ bytes: 8, align: 4 }),
+    rg16unorm: Object.freeze({ bytes: 4, align: 2 }),
+    rg16snorm: Object.freeze({ bytes: 4, align: 2 }),
+    rg16uint: Object.freeze({ bytes: 4, align: 2 }),
+    rg16sint: Object.freeze({ bytes: 4, align: 2 }),
+    rg16float: Object.freeze({ bytes: 4, align: 2 }),
+    r32uint: Object.freeze({ bytes: 4, align: 4 }),
+    r32sint: Object.freeze({ bytes: 4, align: 4 }),
+    r32float: Object.freeze({ bytes: 4, align: 4 }),
+    rgba16unorm: Object.freeze({ bytes: 8, align: 2 }),
+    rgba16snorm: Object.freeze({ bytes: 8, align: 2 }),
+    rgba16uint: Object.freeze({ bytes: 8, align: 2 }),
+    rgba16sint: Object.freeze({ bytes: 8, align: 2 }),
+    rgba16float: Object.freeze({ bytes: 8, align: 2 }),
+    rg32uint: Object.freeze({ bytes: 8, align: 4 }),
+    rg32sint: Object.freeze({ bytes: 8, align: 4 }),
+    rg32float: Object.freeze({ bytes: 8, align: 4 }),
+    rgba32uint: Object.freeze({ bytes: 16, align: 4 }),
+    rgba32sint: Object.freeze({ bytes: 16, align: 4 }),
+    rgba32float: Object.freeze({ bytes: 16, align: 4 }),
+  });
+
+  function getColorAttachmentByteCost(format) {
+    if (typeof format !== 'string' || format.length === 0) return null;
+    if (Object.prototype.hasOwnProperty.call(COLOR_ATTACHMENT_BYTE_COSTS, format)) {
+      return COLOR_ATTACHMENT_BYTE_COSTS[format];
+    }
+    const lower = format.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(COLOR_ATTACHMENT_BYTE_COSTS, lower)
+      ? COLOR_ATTACHMENT_BYTE_COSTS[lower]
+      : null;
+  }
+
+  function computeColorAttachmentBytesPerSample(formats) {
+    if (!Array.isArray(formats) || formats.length === 0) return 0;
+    let total = 0;
+    for (let i = 0; i < formats.length; i += 1) {
+      const fmt = formats[i];
+      if (!fmt) continue;
+      const cost = getColorAttachmentByteCost(fmt);
+      if (!cost) continue;
+      const rem = total % cost.align;
+      if (rem !== 0) total += cost.align - rem;
+      total += cost.bytes;
+    }
+    return total;
+  }
+
+  function isDestroyedAttachmentView(view) {
+    if (!view || typeof view !== 'object') return true;
+    if (view.destroyed === true) return true;
+    if (view.texture && typeof view.texture === 'object' && view.texture.destroyed === true) {
+      return true;
+    }
+    return false;
+  }
+
+  function resolveExplicitPositiveIntLimit(rawLimit, device, limitName) {
+    if (typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit >= 1) {
+      return Math.floor(rawLimit);
+    }
+    if (
+      device &&
+      typeof device === 'object' &&
+      device.limits &&
+      typeof device.limits === 'object'
+    ) {
+      const devRaw = device.limits[limitName];
+      if (typeof devRaw === 'number' && Number.isFinite(devRaw) && devRaw >= 1) {
+        return Math.floor(devRaw);
+      }
+    }
+    return null;
+  }
 
   // Precomputed canonical lowercase texture format lookup set so hot validators skip
   // `.trim().toLowerCase()` string allocations on already-canonical WebGPU format names.
@@ -1030,9 +1128,23 @@
       return { width: w, height: h };
     }
     if (view.texture && typeof view.texture === 'object') {
-      if (isValidTargetDims(view.texture.width, view.texture.height)) {
-        const texW = Math.floor(view.texture.width);
-        const texH = Math.floor(view.texture.height);
+      const descSize =
+        view.texture.desc && view.texture.desc.size && typeof view.texture.desc.size === 'object'
+          ? view.texture.desc.size
+          : null;
+      const rawTexW = isValidTargetDims(view.texture.width, view.texture.height)
+        ? view.texture.width
+        : descSize && isValidTargetDims(descSize.width, descSize.height)
+          ? descSize.width
+          : 0;
+      const rawTexH = isValidTargetDims(view.texture.width, view.texture.height)
+        ? view.texture.height
+        : descSize && isValidTargetDims(descSize.width, descSize.height)
+          ? descSize.height
+          : 0;
+      if (rawTexW > 0 && rawTexH > 0) {
+        const texW = Math.floor(rawTexW);
+        const texH = Math.floor(rawTexH);
         const rawMip =
           typeof view.baseMipLevel === 'number'
             ? view.baseMipLevel
@@ -1159,8 +1271,27 @@
       attachmentSizes && Array.isArray(attachmentSizes.colorFormats)
         ? attachmentSizes.colorFormats
         : null;
+    const colorUsagesInput =
+      attachmentSizes && Array.isArray(attachmentSizes.colorUsages)
+        ? attachmentSizes.colorUsages
+        : null;
+    const deviceInput = attachmentSizes && attachmentSizes.device ? attachmentSizes.device : null;
+    const maxColorAttachments = resolveExplicitPositiveIntLimit(
+      attachmentSizes ? attachmentSizes.maxColorAttachments : null,
+      deviceInput,
+      'maxColorAttachments'
+    );
+    const maxColorAttachmentBytesPerSample = resolveExplicitPositiveIntLimit(
+      attachmentSizes ? attachmentSizes.maxColorAttachmentBytesPerSample : null,
+      deviceInput,
+      'maxColorAttachmentBytesPerSample'
+    );
     const rawColors = Array.isArray(descriptor.colorAttachments) ? descriptor.colorAttachments : null;
-    const colorCount = rawColors ? rawColors.length : 0;
+    const rawColorCount = rawColors ? rawColors.length : 0;
+    const colorCount =
+      maxColorAttachments !== null && rawColorCount > maxColorAttachments
+        ? maxColorAttachments
+        : rawColorCount;
 
     let hasReferenceSize = false;
     let refWidth = 0;
@@ -1168,10 +1299,14 @@
     let firstRefSizeIdx = -1;
     let firstRefSampleIdx = -1;
     let referenceSampleCount = null;
-    // Pass 1: locate referenceSize and referenceSampleCount from the first non-null attachment.
+    // Pass 1: locate referenceSize and referenceSampleCount from the first valid non-null attachment.
     for (let i = 0; i < colorCount; i += 1) {
       const att = rawColors[i];
-      if (!att) continue;
+      if (!att || isDestroyedAttachmentView(att.view)) continue;
+      const cUsage = resolveAttachmentUsage(att.view, colorUsagesInput ? colorUsagesInput[i] : null);
+      if (cUsage !== null && (cUsage & GPU_TEXTURE_USAGE_RENDER_ATTACHMENT) === 0) continue;
+      const cFmt = resolveAttachmentFormat(att.view, colorFormatsInput ? colorFormatsInput[i] : null);
+      if (cFmt && isDepthOrStencilTextureFormat(cFmt)) continue;
       if (!hasReferenceSize) {
         const sz = resolveAttachmentViewSize(
           att.view,
@@ -1198,14 +1333,29 @@
       if (hasReferenceSize && referenceSampleCount !== null) break;
     }
     const rawDs = descriptor.depthStencilAttachment || null;
-    const dsSize = rawDs
+    const dsViewInvalid = rawDs ? isDestroyedAttachmentView(rawDs.view) : false;
+    const dsFormatInit =
+      rawDs && !dsViewInvalid
+        ? resolveAttachmentFormat(rawDs.view, attachmentSizes ? attachmentSizes.depthFormat : null)
+        : null;
+    const dsUsageInit =
+      rawDs && !dsViewInvalid
+        ? resolveAttachmentUsage(rawDs.view, attachmentSizes ? attachmentSizes.depthUsage : null)
+        : null;
+    const dsCandidateValid = Boolean(
+      rawDs &&
+        !dsViewInvalid &&
+        (!dsFormatInit || isDepthOrStencilTextureFormat(dsFormatInit)) &&
+        (dsUsageInit === null || (dsUsageInit & GPU_TEXTURE_USAGE_RENDER_ATTACHMENT) !== 0)
+    );
+    const dsSize = dsCandidateValid
       ? resolveAttachmentViewSize(
           rawDs.view,
           attachmentSizes ? attachmentSizes.depthStencil : null,
           _rpScratchDsSize
         )
       : null;
-    const dsSampleCount = rawDs
+    const dsSampleCount = dsCandidateValid
       ? resolveAttachmentSampleCount(rawDs.view, attachmentSizes ? attachmentSizes.depthSampleCount : null)
       : null;
     if (!hasReferenceSize && dsSize) {
@@ -1220,10 +1370,56 @@
     let sanitizedCount = 0;
     let warnings = null;
     let outColors = null;
+    let usedColorBytesPerSample = 0;
+
+    if (maxColorAttachments !== null && rawColorCount > maxColorAttachments) {
+      outColors = rawColors.slice(0, maxColorAttachments);
+      sanitizedCount += rawColorCount - maxColorAttachments;
+      warnings = _appendSanitizeWarning(
+        warnings,
+        `rp-color-limit-count:${rawColorCount}:${maxColorAttachments}`,
+        `render pass: truncated colorAttachments from ${rawColorCount} to device limit maxColorAttachments=${maxColorAttachments}`
+      );
+    }
 
     for (let i = 0; i < colorCount; i += 1) {
       const att = rawColors[i];
       if (!att) continue;
+      if (isDestroyedAttachmentView(att.view)) {
+        if (!outColors) outColors = rawColors.slice(0, colorCount);
+        outColors[i] = null;
+        sanitizedCount += 1;
+        warnings = _appendSanitizeWarning(
+          warnings,
+          `rp-color-view-invalid:${i}`,
+          `render pass: dropped colorAttachments[${i}] with missing or destroyed view`
+        );
+        continue;
+      }
+      const attUsage = resolveAttachmentUsage(att.view, colorUsagesInput ? colorUsagesInput[i] : null);
+      if (attUsage !== null && (attUsage & GPU_TEXTURE_USAGE_RENDER_ATTACHMENT) === 0) {
+        if (!outColors) outColors = rawColors.slice(0, colorCount);
+        outColors[i] = null;
+        sanitizedCount += 1;
+        warnings = _appendSanitizeWarning(
+          warnings,
+          `rp-color-missing-ra-usage:${i}`,
+          `render pass: dropped colorAttachments[${i}] lacking RENDER_ATTACHMENT usage`
+        );
+        continue;
+      }
+      const viewFmt = resolveAttachmentFormat(att.view, colorFormatsInput ? colorFormatsInput[i] : null);
+      if (viewFmt && isDepthOrStencilTextureFormat(viewFmt)) {
+        if (!outColors) outColors = rawColors.slice(0, colorCount);
+        outColors[i] = null;
+        sanitizedCount += 1;
+        warnings = _appendSanitizeWarning(
+          warnings,
+          `rp-color-ds-format:${i}:${viewFmt}`,
+          `render pass: dropped colorAttachments[${i}] with depth-stencil format ${viewFmt}`
+        );
+        continue;
+      }
       if (i !== firstRefSizeIdx) {
         const sz = resolveAttachmentViewSize(
           att.view,
@@ -1231,7 +1427,7 @@
           _rpScratchSize
         );
         if (hasReferenceSize && sz && (sz.width !== refWidth || sz.height !== refHeight)) {
-          if (!outColors) outColors = rawColors.slice();
+          if (!outColors) outColors = rawColors.slice(0, colorCount);
           outColors[i] = null;
           sanitizedCount += 1;
           warnings = _appendSanitizeWarning(
@@ -1254,7 +1450,7 @@
         attSampleCount !== null &&
         attSampleCount !== referenceSampleCount
       ) {
-        if (!outColors) outColors = rawColors.slice();
+        if (!outColors) outColors = rawColors.slice(0, colorCount);
         outColors[i] = null;
         sanitizedCount += 1;
         warnings = _appendSanitizeWarning(
@@ -1263,6 +1459,26 @@
           `render pass: dropped colorAttachments[${i}] (sampleCount=${attSampleCount}) mismatched with pass sampleCount=${referenceSampleCount}`
         );
         continue;
+      }
+      if (maxColorAttachmentBytesPerSample !== null && viewFmt) {
+        const fmtCost = getColorAttachmentByteCost(viewFmt);
+        if (fmtCost) {
+          const rem = usedColorBytesPerSample % fmtCost.align;
+          const aligned = rem === 0 ? usedColorBytesPerSample : usedColorBytesPerSample + (fmtCost.align - rem);
+          const nextBytes = aligned + fmtCost.bytes;
+          if (nextBytes > maxColorAttachmentBytesPerSample) {
+            if (!outColors) outColors = rawColors.slice(0, colorCount);
+            outColors[i] = null;
+            sanitizedCount += 1;
+            warnings = _appendSanitizeWarning(
+              warnings,
+              `rp-color-bytes-per-sample:${i}:${nextBytes}:${maxColorAttachmentBytesPerSample}`,
+              `render pass: dropped colorAttachments[${i}] (${viewFmt}) as cumulative bytes/sample (${nextBytes}) exceeds limit (${maxColorAttachmentBytesPerSample})`
+            );
+            continue;
+          }
+          usedColorBytesPerSample = nextBytes;
+        }
       }
 
       let cleanAtt = null;
@@ -1318,37 +1534,65 @@
         sanitizedCount += 1;
       }
 
+      if (att.depthSlice !== undefined) {
+        const viewDim =
+          (att.view && typeof att.view.dimension === 'string' ? att.view.dimension : null) ||
+          (att.view && att.view.viewDesc && typeof att.view.viewDesc.dimension === 'string'
+            ? att.view.viewDesc.dimension
+            : null) ||
+          (att.view && att.view.texture && typeof att.view.texture.dimension === 'string'
+            ? att.view.texture.dimension
+            : null);
+        if (viewDim && viewDim !== '3d') {
+          if (!cleanAtt) cleanAtt = { ...att };
+          delete cleanAtt.depthSlice;
+          sanitizedCount += 1;
+          warnings = _appendSanitizeWarning(
+            warnings,
+            `rp-color-depthslice-non3d:${i}:${viewDim}`,
+            `render pass: stripped depthSlice on non-3d colorAttachments[${i}] (${viewDim})`
+          );
+        } else if (!Number.isInteger(att.depthSlice) || att.depthSlice < 0) {
+          if (!cleanAtt) cleanAtt = { ...att };
+          cleanAtt.depthSlice = Math.max(0, Math.floor(finiteOr(att.depthSlice, 0)));
+          sanitizedCount += 1;
+        }
+      }
+
       if (att.resolveTarget) {
-        const resolveExplicit =
-          attachmentSizes && Array.isArray(attachmentSizes.resolveTargets)
-            ? attachmentSizes.resolveTargets[i] || null
-            : null;
-        const resolveSz = resolveAttachmentViewSize(
-          att.resolveTarget,
-          resolveExplicit,
-          _rpScratchResolveSize
-        );
-        const resolveSc = resolveAttachmentSampleCount(att.resolveTarget, null);
-        const viewFmt = resolveAttachmentFormat(att.view, colorFormatsInput ? colorFormatsInput[i] : null);
-        const resolveFmt = resolveAttachmentFormat(att.resolveTarget, null);
-        const resolveUsage = resolveAttachmentUsage(att.resolveTarget, null);
         let dropResolveReason = null;
-        if (
-          hasReferenceSize &&
-          resolveSz &&
-          (resolveSz.width !== refWidth || resolveSz.height !== refHeight)
-        ) {
-          dropResolveReason = `size ${resolveSz.width}x${resolveSz.height} != ${refWidth}x${refHeight}`;
-        } else if (attSampleCount !== null && attSampleCount <= 1) {
-          dropResolveReason = `attachment is single-sampled (sampleCount=${attSampleCount})`;
-        } else if (resolveSc !== null && resolveSc !== 1) {
-          dropResolveReason = `resolveTarget must be single-sampled (sampleCount=${resolveSc})`;
-        } else if (viewFmt && resolveFmt && viewFmt !== resolveFmt) {
-          dropResolveReason = `format ${resolveFmt} != ${viewFmt}`;
-        } else if (viewFmt && isIntegerTextureFormat(viewFmt)) {
-          dropResolveReason = `integer format ${viewFmt} is not resolve-capable`;
-        } else if (resolveUsage !== null && (resolveUsage & GPU_TEXTURE_USAGE_RENDER_ATTACHMENT) === 0) {
-          dropResolveReason = 'resolveTarget lacks RENDER_ATTACHMENT usage';
+        if (isDestroyedAttachmentView(att.resolveTarget)) {
+          dropResolveReason = 'resolveTarget view is missing or destroyed';
+        } else {
+          const resolveExplicit =
+            attachmentSizes && Array.isArray(attachmentSizes.resolveTargets)
+              ? attachmentSizes.resolveTargets[i] || null
+              : null;
+          const resolveSz = resolveAttachmentViewSize(
+            att.resolveTarget,
+            resolveExplicit,
+            _rpScratchResolveSize
+          );
+          const resolveSc = resolveAttachmentSampleCount(att.resolveTarget, null);
+          const resolveFmt = resolveAttachmentFormat(att.resolveTarget, null);
+          const resolveUsage = resolveAttachmentUsage(att.resolveTarget, null);
+          if (
+            hasReferenceSize &&
+            resolveSz &&
+            (resolveSz.width !== refWidth || resolveSz.height !== refHeight)
+          ) {
+            dropResolveReason = `size ${resolveSz.width}x${resolveSz.height} != ${refWidth}x${refHeight}`;
+          } else if (attSampleCount !== null && attSampleCount <= 1) {
+            dropResolveReason = `attachment is single-sampled (sampleCount=${attSampleCount})`;
+          } else if (resolveSc !== null && resolveSc !== 1) {
+            dropResolveReason = `resolveTarget must be single-sampled (sampleCount=${resolveSc})`;
+          } else if (viewFmt && resolveFmt && viewFmt !== resolveFmt) {
+            dropResolveReason = `format ${resolveFmt} != ${viewFmt}`;
+          } else if (viewFmt && isIntegerTextureFormat(viewFmt)) {
+            dropResolveReason = `integer format ${viewFmt} is not resolve-capable`;
+          } else if (resolveUsage !== null && (resolveUsage & GPU_TEXTURE_USAGE_RENDER_ATTACHMENT) === 0) {
+            dropResolveReason = 'resolveTarget lacks RENDER_ATTACHMENT usage';
+          }
         }
         if (dropResolveReason) {
           if (!cleanAtt) cleanAtt = { ...att };
@@ -1363,7 +1607,7 @@
       }
 
       if (cleanAtt) {
-        if (!outColors) outColors = rawColors.slice();
+        if (!outColors) outColors = rawColors.slice(0, colorCount);
         outColors[i] = cleanAtt;
       }
     }
@@ -1371,12 +1615,18 @@
     let outDs = rawDs;
     let dsChanged = false;
     if (rawDs) {
-      const dsFormat = resolveAttachmentFormat(
-        rawDs.view,
-        attachmentSizes ? attachmentSizes.depthFormat : null
-      );
-      const dsUsage = resolveAttachmentUsage(rawDs.view, attachmentSizes ? attachmentSizes.depthUsage : null);
-      if (
+      const dsFormat = dsFormatInit;
+      const dsUsage = dsUsageInit;
+      if (dsViewInvalid) {
+        outDs = null;
+        dsChanged = true;
+        sanitizedCount += 1;
+        warnings = _appendSanitizeWarning(
+          warnings,
+          'rp-depth-view-invalid',
+          'render pass: dropped depthStencilAttachment with missing or destroyed view'
+        );
+      } else if (
         hasReferenceSize &&
         dsSize &&
         (dsSize.width !== refWidth || dsSize.height !== refHeight)
@@ -2848,6 +3098,11 @@
     resolveAttachmentSampleCount,
     resolveAttachmentFormat,
     resolveAttachmentUsage,
+    COLOR_ATTACHMENT_BYTE_COSTS,
+    DEFAULT_MAX_COLOR_ATTACHMENTS,
+    getColorAttachmentByteCost,
+    computeColorAttachmentBytesPerSample,
+    isDestroyedAttachmentView,
   });
 
   if (typeof globalThis !== 'undefined') {

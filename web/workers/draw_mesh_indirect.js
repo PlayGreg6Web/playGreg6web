@@ -819,16 +819,20 @@
     if (!isValidGpuBuffer(indirectBuffer, BUFFER_USAGE.INDIRECT)) {
       return INDIRECT_STATUS_INVALID;
     }
-    if (!Number.isInteger(indirectOffset) || indirectOffset < 0 || indirectOffset % 4 !== 0) {
+    if (!Number.isSafeInteger(indirectOffset) || indirectOffset < 0 || indirectOffset % 4 !== 0) {
       return INDIRECT_STATUS_INVALID_RANGE;
     }
     const minBytes = indexed ? 20 : 16;
-    const bufSize =
-      typeof indirectBuffer.size === 'number' && Number.isFinite(indirectBuffer.size)
-        ? indirectBuffer.size
-        : null;
-    if (bufSize !== null) {
-      if (bufSize < minBytes || indirectOffset + minBytes > bufSize) {
+    if (!Number.isSafeInteger(indirectOffset + minBytes)) {
+      return INDIRECT_STATUS_INVALID_RANGE;
+    }
+    if (indirectBuffer.size !== undefined && indirectBuffer.size !== null) {
+      if (
+        typeof indirectBuffer.size !== 'number' ||
+        !Number.isSafeInteger(indirectBuffer.size) ||
+        indirectBuffer.size < minBytes ||
+        indirectOffset + minBytes > indirectBuffer.size
+      ) {
         return INDIRECT_STATUS_INVALID_RANGE;
       }
     }
@@ -843,16 +847,20 @@
     if (!isValidGpuBuffer(indirectBuffer, BUFFER_USAGE.INDIRECT)) {
       return INDIRECT_STATUS_INVALID;
     }
-    if (!Number.isInteger(indirectOffset) || indirectOffset < 0 || indirectOffset % 4 !== 0) {
+    if (!Number.isSafeInteger(indirectOffset) || indirectOffset < 0 || indirectOffset % 4 !== 0) {
       return INDIRECT_STATUS_INVALID_RANGE;
     }
     const minBytes = 12; // 3 x u32 workgroup counts
-    const bufSize =
-      typeof indirectBuffer.size === 'number' && Number.isFinite(indirectBuffer.size)
-        ? indirectBuffer.size
-        : null;
-    if (bufSize !== null) {
-      if (bufSize < minBytes || indirectOffset + minBytes > bufSize) {
+    if (!Number.isSafeInteger(indirectOffset + minBytes)) {
+      return INDIRECT_STATUS_INVALID_RANGE;
+    }
+    if (indirectBuffer.size !== undefined && indirectBuffer.size !== null) {
+      if (
+        typeof indirectBuffer.size !== 'number' ||
+        !Number.isSafeInteger(indirectBuffer.size) ||
+        indirectBuffer.size < minBytes ||
+        indirectOffset + minBytes > indirectBuffer.size
+      ) {
         return INDIRECT_STATUS_INVALID_RANGE;
       }
     }
@@ -893,9 +901,9 @@
     if (!isValidGpuBuffer(buffer, BUFFER_USAGE.VERTEX)) {
       return false;
     }
-    const normOffset = offset !== undefined ? offset : 0;
+    const normOffset = offset !== undefined && offset !== null ? offset : 0;
     if (
-      !Number.isInteger(normOffset) ||
+      !Number.isSafeInteger(normOffset) ||
       normOffset < 0 ||
       normOffset % VERTEX_OFFSET_ALIGNMENT !== 0
     ) {
@@ -911,17 +919,32 @@
         return false;
       }
     }
-    const bufSize =
-      typeof buffer.size === 'number' && Number.isFinite(buffer.size) ? buffer.size : null;
-    if (bufSize !== null) {
-      if (bufSize <= 0 || normOffset >= bufSize) {
+    const hasExplicitSize = size !== undefined && size !== null;
+    if (hasExplicitSize) {
+      if (!Number.isSafeInteger(size) || size <= 0) {
         return false;
       }
-      const explicitSize = size !== undefined && size !== null ? size : bufSize - normOffset;
-      if (!Number.isFinite(explicitSize) || explicitSize <= 0) {
+      if (!Number.isSafeInteger(normOffset + size)) {
         return false;
       }
-      if (normOffset + explicitSize > bufSize) {
+      if (requiredBytes > 0 && size < requiredBytes) {
+        return false;
+      }
+    }
+    if (buffer.size !== undefined && buffer.size !== null) {
+      if (
+        typeof buffer.size !== 'number' ||
+        !Number.isSafeInteger(buffer.size) ||
+        buffer.size <= 0
+      ) {
+        return false;
+      }
+      const bufSize = buffer.size;
+      if (normOffset >= bufSize) {
+        return false;
+      }
+      const explicitSize = hasExplicitSize ? size : bufSize - normOffset;
+      if (explicitSize <= 0 || normOffset + explicitSize > bufSize) {
         return false;
       }
       if (requiredBytes > 0 && explicitSize < requiredBytes) {
@@ -1173,6 +1196,22 @@
       reuseResult: true,
     };
     target._scratchReuseDrawOpts = { reuseResult: true };
+    // Preallocated zero-allocation save/restore slots for mesh-draw Stage 4 render overrides.
+    target._meshSavedBgSlots = new Int32Array(8);
+    target._meshSavedBgHad = new Uint8Array(8);
+    target._meshSavedBgRaw = new Array(8).fill(null);
+    target._meshSavedBgMeta = new Array(8).fill(null);
+    target._meshSavedBgHasDyn = new Uint8Array(8);
+    target._meshSavedBgDynSource = new Array(8).fill(null);
+    target._meshSavedBgDynStart = new Int32Array(8);
+    target._meshSavedBgDynLength = new Int32Array(8);
+    target._meshSavedVbSlots = new Int32Array(16);
+    target._meshSavedVbHad = new Uint8Array(16);
+    target._meshSavedVbBufs = new Array(16).fill(null);
+    target._meshSavedVbOffsets = new Float64Array(16);
+    target._meshSavedVbSizes = new Array(16).fill(null);
+    target._meshSavedVbStrides = new Array(16).fill(null);
+    target._meshSavedVbOptsScratch = { offset: 0, size: null, stride: null };
   }
 
   /**
@@ -1202,6 +1241,20 @@
     if (target._scratchMeshDrawArgs) {
       target._scratchMeshDrawArgs.pipeline = null;
       target._scratchMeshDrawArgs.indirectBuffer = null;
+    }
+    if (target._meshSavedBgRaw) {
+      for (let i = 0; i < 8; i += 1) {
+        target._meshSavedBgRaw[i] = null;
+        target._meshSavedBgMeta[i] = null;
+        target._meshSavedBgDynSource[i] = null;
+      }
+    }
+    if (target._meshSavedVbBufs) {
+      for (let i = 0; i < 16; i += 1) {
+        target._meshSavedVbBufs[i] = null;
+        target._meshSavedVbSizes[i] = null;
+        target._meshSavedVbStrides[i] = null;
+      }
     }
   }
 
@@ -1244,6 +1297,21 @@
     return exec._indirectClampExecutor;
   }
 
+  function resolveExecutorMaxComputeWorkgroups(exec) {
+    if (exec._maxComputeWorkgroupsOverride !== null) {
+      return exec._maxComputeWorkgroupsOverride;
+    }
+    if (
+      exec._device &&
+      exec._device.limits &&
+      typeof exec._device.limits.maxComputeWorkgroupsPerDimension === 'number' &&
+      exec._device.limits.maxComputeWorkgroupsPerDimension >= 1
+    ) {
+      return Math.floor(exec._device.limits.maxComputeWorkgroupsPerDimension);
+    }
+    return DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
+  }
+
   function executeCompute(exec, pass, computeArgs = {}) {
     const args = computeArgs && typeof computeArgs === 'object' ? computeArgs : null;
     const indirect = Boolean(args && (args.indirect === true || args.indirectBuffer));
@@ -1260,10 +1328,10 @@
         args
       );
     }
-    const x = args
+    let x = args
       ? toNonNegativeInt(args.workgroupCountX !== undefined ? args.workgroupCountX : args.x, 0)
       : 0;
-    const y = args
+    let y = args
       ? toNonNegativeInt(
           args.workgroupCountY !== undefined
             ? args.workgroupCountY
@@ -1273,7 +1341,7 @@
           0
         )
       : 1;
-    const z = args
+    let z = args
       ? toNonNegativeInt(
           args.workgroupCountZ !== undefined
             ? args.workgroupCountZ
@@ -1283,6 +1351,12 @@
           0
         )
       : 1;
+    if (!indirect && x > 0 && y > 0 && z > 0) {
+      const maxWg = resolveExecutorMaxComputeWorkgroups(exec);
+      if (x > maxWg) x = maxWg;
+      if (y > maxWg) y = maxWg;
+      if (z > maxWg) z = maxWg;
+    }
     const indirectBuffer = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
     const indirectOffset = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
     const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
@@ -1378,6 +1452,11 @@
             continue;
           }
           const groupIndex = Number.isInteger(spec.groupIndex) ? spec.groupIndex : i;
+          if (!Number.isInteger(groupIndex) || groupIndex < 0) {
+            exec._stats.bindGroupGuards += 1;
+            exec._stats.skippedBindGroupBindings += 1;
+            continue;
+          }
           let bg = null;
           if (Array.isArray(spec.entries) && !spec.bindGroup && spec.kind !== 'GPUBindGroup') {
             const hitsBefore = exec._stats.bindGroupCacheHits;
@@ -1608,6 +1687,11 @@
     opts.dstBuffer = null;
     opts.countBuffer = null;
     if (res.ok && res.encoded) {
+      // If the clamp compute shader encoded directly onto a compute pass currently tracked
+      // by exec, its setPipeline/setBindGroup(0) invalidated our tracked pass state.
+      if (passOrEncoder && exec._boundPass === passOrEncoder) {
+        exec._clearBoundPassState();
+      }
       exec._stats.indirectClampPasses += 1;
       if (res.zeroedFirstInstance) {
         exec._stats.indirectFirstInstanceClamped += res.commandCount;
@@ -2040,13 +2124,22 @@
           result.reason = cRes.reason || 'dispatch-clamp-failed';
           return result;
         }
-        if (cRes.encoded) {
-          exec._stats.indirectClampPasses += 1;
-          exec._stats.clampedIndirectDispatches += 1;
-          dispatchBuf = cRes.dstBuffer;
-          dispatchOff = cRes.dstOffset;
-          result.dispatchClamped = true;
+        if (!cRes.encoded) {
+          exec._stats.meshZeroCountElided += 1;
+          result.ok = true;
+          result.elided = true;
+          result.skipped = true;
+          result.reason = 'zero-workgroup-count';
+          return result;
         }
+        if (exec._boundPass === clampTarget) {
+          exec._clearBoundPassState();
+        }
+        exec._stats.indirectClampPasses += 1;
+        exec._stats.clampedIndirectDispatches += 1;
+        dispatchBuf = cRes.dstBuffer;
+        dispatchOff = cRes.dstOffset;
+        result.dispatchClamped = true;
       }
     }
 
@@ -2096,6 +2189,7 @@
     let drawBuf = spec.drawIndirectBuffer || null;
     let drawOff = spec.drawIndirectOffset || 0;
     let drawStride = spec.drawStride !== undefined ? spec.drawStride : recordBytes;
+    let effectiveDrawCount = drawCount;
 
     if (spec.clampDrawIndirect !== false && canClamp) {
       const clampTarget = spec.drawClampComputePass || commandEncoder;
@@ -2144,18 +2238,36 @@
           result.reason = dClamp.reason || 'draw-clamp-failed';
           return result;
         }
-        if (dClamp.encoded) {
-          exec._stats.indirectClampPasses += 1;
-          if (dClamp.zeroedFirstInstance) {
-            exec._stats.indirectFirstInstanceClamped += dClamp.commandCount;
-          }
-          drawBuf = dClamp.dstBuffer;
-          drawOff = dClamp.dstOffset;
-          drawStride = dClamp.stride;
-          result.drawClamped = true;
-          result.zeroedFirstInstance = dClamp.zeroedFirstInstance;
+        if (!dClamp.encoded) {
+          exec._stats.meshZeroCountElided += 1;
+          result.ok = true;
+          result.elided = true;
+          result.skipped = true;
+          result.reason = 'zero-draw-count';
+          return result;
         }
+        if (exec._boundPass === clampTarget) {
+          exec._clearBoundPassState();
+        }
+        exec._stats.indirectClampPasses += 1;
+        if (dClamp.zeroedFirstInstance) {
+          exec._stats.indirectFirstInstanceClamped += dClamp.commandCount;
+        }
+        drawBuf = dClamp.dstBuffer;
+        drawOff = dClamp.dstOffset;
+        drawStride = dClamp.stride;
+        effectiveDrawCount = dClamp.commandCount;
+        result.drawClamped = true;
+        result.zeroedFirstInstance = dClamp.zeroedFirstInstance;
       }
+    } else if (
+      effectiveDrawCount > 1 &&
+      (!Number.isSafeInteger(drawStride) || drawStride < recordBytes || drawStride % 4 !== 0)
+    ) {
+      exec._recordSkip('invalid-indirect-buffer', true);
+      result.skipped = true;
+      result.reason = 'INVALID_STRIDE';
+      return result;
     }
 
     // Stage 4: Render pass over generated mesh vertex/index buffers + indirect draw args.
@@ -2172,53 +2284,324 @@
       return result;
     }
 
-    if (renderPipeline !== undefined && renderPipeline !== null) {
-      exec.setPipeline(renderPipeline);
-    }
-    if (Array.isArray(spec.renderBindGroups)) {
-      for (let i = 0; i < spec.renderBindGroups.length; i += 1) {
-        const bg = spec.renderBindGroups[i];
-        if (!bg) continue;
-        const groupIndex = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
-        const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
-        exec.setBindGroup(groupIndex, handle, bg.dynamicOffsets || null);
-      }
-    }
-    if (Array.isArray(spec.vertexBuffers)) {
-      for (let i = 0; i < spec.vertexBuffers.length; i += 1) {
-        const vb = spec.vertexBuffers[i];
-        if (!vb) continue;
-        const slot = Number.isInteger(vb.slot) ? vb.slot : i;
-        const buf = vb.buffer !== undefined ? vb.buffer : vb;
-        exec.setVertexBuffer(slot, buf, vb.offset || 0, vb.size !== undefined ? vb.size : null);
-      }
-    }
-    if (indexed && spec.indexBuffer) {
-      const ib = spec.indexBuffer;
-      const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
-      const ibFmt = ib.format || ib.indexFormat || 'uint32';
-      exec.setIndexBuffer(ibBuf, ibFmt, ib.offset || 0, ib.size !== undefined ? ib.size : null);
-    }
+    // Snapshot any staged render state slots temporarily overridden by this mesh draw so
+    // consecutive mesh draws never leak extra bind groups, vertex buffers, index buffers,
+    // or pipelines into subsequent draws while preserving pre-staged global bindings.
+    const hasPipelineOverride = renderPipeline !== undefined && renderPipeline !== null;
+    const savedPipeline = hasPipelineOverride ? exec._activePipeline : null;
 
-    const dArgs = exec._scratchMeshDrawArgs;
-    dArgs.pipeline = renderPipeline;
-    dArgs.indirect = true;
-    dArgs.reuseResult = true;
+    let savedBgCount = 0;
+    let savedBgMask = 0;
+    let savedBgOverflow = null;
+    let savedVbCount = 0;
+    let savedVbMask = 0;
+    let savedVbOverflow = null;
+    const hasIbOverride = Boolean(indexed && spec.indexBuffer);
+    let savedHasIb = false;
+    let savedIbBuf = null;
+    let savedIbFmt = 'uint16';
+    let savedIbOff = 0;
+    let savedIbSize = null;
 
     let drawsIssued = 0;
     let lastFailReason = null;
-    for (let i = 0, off = drawOff; i < drawCount; i += 1, off += drawStride) {
-      dArgs.indirectBuffer = drawBuf;
-      dArgs.indirectOffset = off;
-      const dr = executeDrawIndirectCore(exec, renderPass, dArgs, indexed, drawBuf, off);
-      if (dr.executed) {
-        drawsIssued += 1;
-      } else if (lastFailReason === null) {
-        lastFailReason = dr.reason;
+
+    try {
+      if (hasPipelineOverride) {
+        exec.setPipeline(renderPipeline);
+      }
+
+      const realRenderPipeline =
+        renderPipeline && typeof renderPipeline === 'object' && renderPipeline.pipeline
+          ? renderPipeline.pipeline
+          : renderPipeline;
+
+      if (Array.isArray(spec.renderBindGroups)) {
+        for (let i = 0; i < spec.renderBindGroups.length; i += 1) {
+          const bg = spec.renderBindGroups[i];
+          if (!bg) continue;
+          const groupIndex = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
+          if (!Number.isInteger(groupIndex) || groupIndex < 0) {
+            continue;
+          }
+          if (groupIndex < 8) {
+            const bit = 1 << groupIndex;
+            if ((savedBgMask & bit) === 0) {
+              savedBgMask |= bit;
+              const idx = savedBgCount;
+              savedBgCount += 1;
+              exec._meshSavedBgSlots[idx] = groupIndex;
+              const had = (exec._stagedBgMask & bit) !== 0 ? 1 : 0;
+              exec._meshSavedBgHad[idx] = had;
+              if (had === 1) {
+                exec._meshSavedBgRaw[idx] = exec._stagedBgRaw[groupIndex];
+                exec._meshSavedBgMeta[idx] = exec._stagedBgMeta[groupIndex];
+                exec._meshSavedBgHasDyn[idx] = exec._stagedBgHasDyn[groupIndex];
+                exec._meshSavedBgDynSource[idx] = exec._stagedBgDynSource[groupIndex];
+                exec._meshSavedBgDynStart[idx] = exec._stagedBgDynStart[groupIndex];
+                exec._meshSavedBgDynLength[idx] = exec._stagedBgDynLength[groupIndex];
+              }
+            }
+          } else {
+            if (savedBgOverflow === null) savedBgOverflow = [];
+            let alreadySaved = false;
+            for (let s = 0; s < savedBgOverflow.length; s += 1) {
+              if (savedBgOverflow[s].slot === groupIndex) {
+                alreadySaved = true;
+                break;
+              }
+            }
+            if (!alreadySaved) {
+              const prevRec =
+                exec._stagedBgOverflow !== null ? exec._stagedBgOverflow.get(groupIndex) : undefined;
+              savedBgOverflow.push(
+                prevRec
+                  ? {
+                      slot: groupIndex,
+                      had: true,
+                      bindGroup: prevRec.bindGroup,
+                      dynamicOffsets: prevRec.dynamicOffsets,
+                      dynStart: prevRec.dynStart,
+                      dynLen: prevRec.dynLen,
+                    }
+                  : { slot: groupIndex, had: false }
+              );
+            }
+          }
+
+          let handle = null;
+          if (Array.isArray(bg.entries) && !bg.bindGroup && bg.kind !== 'GPUBindGroup') {
+            const bgLabel = typeof bg.label === 'string' ? bg.label : null;
+            if (bg.layout) {
+              handle =
+                exec._device && typeof exec._device.createBindGroup === 'function'
+                  ? exec._getOrCreateBindGroupStructured(
+                      BG_OWNER_LAYOUT,
+                      bg.layout,
+                      groupIndex,
+                      bg.entries,
+                      bgLabel
+                    )
+                  : null;
+            } else if (
+              exec._device &&
+              typeof exec._device.createBindGroup === 'function' &&
+              realRenderPipeline &&
+              typeof realRenderPipeline.getBindGroupLayout === 'function'
+            ) {
+              handle = exec._getOrCreateBindGroupStructured(
+                BG_OWNER_PIPELINE,
+                realRenderPipeline,
+                groupIndex,
+                bg.entries,
+                bgLabel
+              );
+            }
+          } else {
+            handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+          }
+          if (handle) {
+            exec.setBindGroup(
+              groupIndex,
+              handle,
+              bg.dynamicOffsets || null,
+              bg.dynamicOffsetsDataStart,
+              bg.dynamicOffsetsDataLength
+            );
+          }
+        }
+      }
+
+      if (Array.isArray(spec.vertexBuffers)) {
+        for (let i = 0; i < spec.vertexBuffers.length; i += 1) {
+          const vb = spec.vertexBuffers[i];
+          if (!vb) continue;
+          const slot = Number.isInteger(vb.slot) ? vb.slot : i;
+          if (!Number.isInteger(slot) || slot < 0) {
+            continue;
+          }
+          if (slot < 16) {
+            const bit = 1 << slot;
+            if ((savedVbMask & bit) === 0) {
+              savedVbMask |= bit;
+              const idx = savedVbCount;
+              savedVbCount += 1;
+              exec._meshSavedVbSlots[idx] = slot;
+              const had = (exec._stagedVbMask & bit) !== 0 ? 1 : 0;
+              exec._meshSavedVbHad[idx] = had;
+              if (had === 1) {
+                exec._meshSavedVbBufs[idx] = exec._stagedVbBuffers[slot];
+                exec._meshSavedVbOffsets[idx] = exec._stagedVbOffsets[slot];
+                exec._meshSavedVbSizes[idx] = exec._stagedVbSizes[slot];
+                exec._meshSavedVbStrides[idx] = exec._stagedVbStrides[slot];
+              }
+            }
+          } else {
+            if (savedVbOverflow === null) savedVbOverflow = [];
+            let alreadySaved = false;
+            for (let s = 0; s < savedVbOverflow.length; s += 1) {
+              if (savedVbOverflow[s].slot === slot) {
+                alreadySaved = true;
+                break;
+              }
+            }
+            if (!alreadySaved) {
+              const prevRec =
+                exec._stagedVbOverflow !== null ? exec._stagedVbOverflow.get(slot) : undefined;
+              savedVbOverflow.push(
+                prevRec
+                  ? {
+                      slot,
+                      had: true,
+                      buffer: prevRec.buffer,
+                      offset: prevRec.offset,
+                      size: prevRec.size,
+                      stride: prevRec.stride,
+                    }
+                  : { slot, had: false }
+              );
+            }
+          }
+          const buf = vb.buffer !== undefined ? vb.buffer : vb;
+          if (vb.stride !== undefined || vb.arrayStride !== undefined) {
+            const vbOpts = exec._meshSavedVbOptsScratch;
+            vbOpts.offset = vb.offset !== undefined ? vb.offset : 0;
+            vbOpts.size = vb.size !== undefined ? vb.size : null;
+            vbOpts.stride = vb.stride !== undefined ? vb.stride : vb.arrayStride;
+            exec.setVertexBuffer(slot, buf, vbOpts);
+          } else {
+            exec.setVertexBuffer(
+              slot,
+              buf,
+              vb.offset !== undefined ? vb.offset : 0,
+              vb.size !== undefined ? vb.size : null
+            );
+          }
+        }
+      }
+
+      if (hasIbOverride) {
+        savedHasIb = exec._hasStagedIb;
+        if (savedHasIb) {
+          savedIbBuf = exec._stagedIbBuffer;
+          savedIbFmt = exec._stagedIbFormat;
+          savedIbOff = exec._stagedIbOffset;
+          savedIbSize = exec._stagedIbSize;
+        }
+        const ib = spec.indexBuffer;
+        const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
+        const ibFmt = ib.format || ib.indexFormat || 'uint32';
+        exec.setIndexBuffer(
+          ibBuf,
+          ibFmt,
+          ib.offset !== undefined ? ib.offset : 0,
+          ib.size !== undefined ? ib.size : null
+        );
+      }
+
+      const dArgs = exec._scratchMeshDrawArgs;
+      dArgs.pipeline = renderPipeline;
+      dArgs.indirect = true;
+      dArgs.reuseResult = true;
+
+      for (let i = 0, off = drawOff; i < effectiveDrawCount; i += 1, off += drawStride) {
+        dArgs.indirectBuffer = drawBuf;
+        dArgs.indirectOffset = off;
+        const dr = executeDrawIndirectCore(exec, renderPass, dArgs, indexed, drawBuf, off);
+        if (dr.executed) {
+          drawsIssued += 1;
+        } else if (lastFailReason === null) {
+          lastFailReason = dr.reason;
+        }
+      }
+      dArgs.pipeline = null;
+      dArgs.indirectBuffer = null;
+    } finally {
+      if (hasPipelineOverride) {
+        exec.setPipeline(savedPipeline);
+      }
+      for (let i = 0; i < savedBgCount; i += 1) {
+        const slot = exec._meshSavedBgSlots[i];
+        if (exec._meshSavedBgHad[i] === 1) {
+          const raw = exec._meshSavedBgRaw[i];
+          const meta = exec._meshSavedBgMeta[i];
+          if (exec._meshSavedBgHasDyn[i] === 1) {
+            const dynLen = exec._meshSavedBgDynLength[i];
+            exec.setBindGroup(
+              slot,
+              raw,
+              exec._meshSavedBgDynSource[i],
+              exec._meshSavedBgDynStart[i],
+              dynLen >= 0 ? dynLen : undefined
+            );
+            if (meta !== null) {
+              exec._stagedBgMeta[slot] = meta;
+            }
+          } else if (meta !== null) {
+            exec.setBindGroup(slot, raw, meta);
+          } else {
+            exec.setBindGroup(slot, raw);
+          }
+        } else {
+          exec.setBindGroup(slot, null);
+        }
+        exec._meshSavedBgRaw[i] = null;
+        exec._meshSavedBgMeta[i] = null;
+        exec._meshSavedBgDynSource[i] = null;
+      }
+      if (savedBgOverflow !== null) {
+        for (let i = 0; i < savedBgOverflow.length; i += 1) {
+          const rec = savedBgOverflow[i];
+          if (rec.had) {
+            exec.setBindGroup(
+              rec.slot,
+              rec.bindGroup,
+              rec.dynamicOffsets || null,
+              rec.dynStart,
+              rec.dynLen >= 0 ? rec.dynLen : undefined
+            );
+          } else {
+            exec.setBindGroup(rec.slot, null);
+          }
+        }
+      }
+      for (let i = 0; i < savedVbCount; i += 1) {
+        const slot = exec._meshSavedVbSlots[i];
+        if (exec._meshSavedVbHad[i] === 1) {
+          const vbOpts = exec._meshSavedVbOptsScratch;
+          vbOpts.offset = exec._meshSavedVbOffsets[i];
+          vbOpts.size = exec._meshSavedVbSizes[i];
+          vbOpts.stride = exec._meshSavedVbStrides[i];
+          exec.setVertexBuffer(slot, exec._meshSavedVbBufs[i], vbOpts);
+        } else {
+          exec.setVertexBuffer(slot, null);
+        }
+        exec._meshSavedVbBufs[i] = null;
+        exec._meshSavedVbSizes[i] = null;
+        exec._meshSavedVbStrides[i] = null;
+      }
+      if (savedVbOverflow !== null) {
+        for (let i = 0; i < savedVbOverflow.length; i += 1) {
+          const rec = savedVbOverflow[i];
+          if (rec.had) {
+            const vbOpts = exec._meshSavedVbOptsScratch;
+            vbOpts.offset = rec.offset;
+            vbOpts.size = rec.size;
+            vbOpts.stride = rec.stride;
+            exec.setVertexBuffer(rec.slot, rec.buffer, vbOpts);
+          } else {
+            exec.setVertexBuffer(rec.slot, null);
+          }
+        }
+      }
+      if (hasIbOverride) {
+        if (savedHasIb) {
+          exec.setIndexBuffer(savedIbBuf, savedIbFmt, savedIbOff, savedIbSize);
+        } else {
+          exec.setIndexBuffer(null);
+        }
       }
     }
-    dArgs.pipeline = null;
-    dArgs.indirectBuffer = null;
 
     if (ownedRenderPass && typeof renderPass.end === 'function') {
       renderPass.end();
@@ -2431,6 +2814,7 @@
       let drawOff = entry.indirectOffset || 0;
       const entryClampTarget =
         entry.clampComputePass || entry.commandEncoder || clampEncoder;
+      let didClamp = false;
 
       if ((entry.clamp === true || needsFirstInstanceGate) && entryClampTarget) {
         const clampRes = clampIndirectArgs(
@@ -2455,6 +2839,7 @@
         }
         drawBuf = clampRes.dstBuffer;
         drawOff = clampRes.dstOffset;
+        didClamp = true;
         result.clamped += 1;
         if (clampRes.zeroedFirstInstance) {
           result.firstInstanceClamped += 1;
@@ -2472,7 +2857,7 @@
       dArgs.indirectBuffer = null;
       if (dr.executed) {
         result.executed += 1;
-        if (entry.clamp === true || (needsFirstInstanceGate && entryClampTarget)) {
+        if (didClamp) {
           exec._stats.clampedIndirectDraws += 1;
         }
       } else {

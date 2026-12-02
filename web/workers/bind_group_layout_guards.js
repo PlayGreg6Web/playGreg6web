@@ -300,15 +300,15 @@
           `3d->${entryDim}`
         );
       }
-      if (reqViewDim && reqViewDim !== '3d') {
+      if ((reqViewDim && reqViewDim !== '3d') || baseLayer > 0 || reqLayerCount > 1) {
         return writeViewDimResult(
           out,
           VIEW_FIT.COERCED,
           true,
           false,
           '3d',
-          null,
-          null,
+          baseLayer > 0 ? 0 : null,
+          reqLayerCount > 1 ? 1 : null,
           '3d',
           '3d',
           null
@@ -458,6 +458,22 @@
       if (entryDim === 'cube') {
         const effCount = reqLayerCount > 0 ? reqLayerCount : avail;
         if (effCount !== 6) {
+          // A 2D texture with >6 layers (e.g., 12-layer cubemap atlas/array) requesting a 'cube'
+          // view with omitted arrayLayerCount (0) is valid when clamped to arrayLayerCount=6.
+          if (reqLayerCount === 0 && avail >= 6) {
+            return writeViewDimResult(
+              out,
+              VIEW_FIT.COERCED,
+              true,
+              false,
+              'cube',
+              baseLayer,
+              6,
+              sourceViewDim,
+              'cube',
+              null
+            );
+          }
           return writeViewDimResult(
             out,
             VIEW_FIT.UNFIXABLE,
@@ -487,6 +503,19 @@
             `${sourceViewDim}->cube-array`
           );
         }
+      } else if (entryDim === '2d' && reqLayerCount > 1) {
+        return writeViewDimResult(
+          out,
+          VIEW_FIT.COERCED,
+          true,
+          false,
+          '2d',
+          baseLayer,
+          1,
+          sourceViewDim,
+          '2d',
+          null
+        );
       }
       // If reqViewDim was non-2D (e.g. '1d' on a promoted 2D texture), coerce descriptor dimension.
       if (reqViewDim && reqViewDim !== entryDim) {
@@ -979,7 +1008,10 @@
           : DEFAULT_MAX_DUMMY_VIEWS;
       this._maxEntries = maxEntries;
       this._device = opts.device || null;
+      this._onTextureDestroyed =
+        typeof opts.onTextureDestroyed === 'function' ? opts.onTextureDestroyed : null;
       this._entries = new Map();
+      this._viewToTexture = new WeakMap();
       this._mruKey = null;
       this._destroyed = false;
       this._stats = {
@@ -1064,7 +1096,10 @@
       const key = `${effViewDim}|${effSampleType}|${effFormat}|${isMs ? 1 : 0}|${isStorage ? 1 : 0}`;
       const existing = this._entries.get(key);
       if (existing !== undefined) {
-        if (existing.texture && existing.texture.destroyed === true) {
+        if (
+          (existing.texture && existing.texture.destroyed === true) ||
+          (existing.view && existing.view.destroyed === true)
+        ) {
           this._entries.delete(key);
           if (this._mruKey === key) this._mruKey = null;
           this._stats.invalidations += 1;
@@ -1123,11 +1158,21 @@
           this._entries.delete(oldestKey);
           if (this._mruKey === oldestKey) this._mruKey = null;
           if (oldest && oldest.texture) {
+            if (this._onTextureDestroyed !== null) {
+              try {
+                this._onTextureDestroyed(oldest.texture, oldest.view);
+              } catch (_cbErr) {
+                // Never let diagnostic/invalidation hooks break dummy creation.
+              }
+            }
             destroyTextureSafe(oldest.texture);
           }
           this._stats.evictions += 1;
         }
         this._entries.set(key, { texture, view });
+        if (view && typeof view === 'object') {
+          this._viewToTexture.set(view, texture);
+        }
         this._mruKey = key;
         this._stats.creates += 1;
         return view;
@@ -1170,7 +1215,9 @@
     }
 
     getTextureForView(view) {
-      if (!view) return null;
+      if (!view || typeof view !== 'object') return null;
+      const mapped = this._viewToTexture.get(view);
+      if (mapped !== undefined) return mapped;
       for (const entry of this._entries.values()) {
         if (entry.view === view) return entry.texture;
       }
@@ -1181,12 +1228,20 @@
       if (this._entries.size > 0) {
         for (const entry of this._entries.values()) {
           if (entry && entry.texture) {
+            if (this._onTextureDestroyed !== null) {
+              try {
+                this._onTextureDestroyed(entry.texture, entry.view);
+              } catch (_cbErr) {
+                // Ignore callback errors during teardown.
+              }
+            }
             destroyTextureSafe(entry.texture);
           }
         }
         this._entries.clear();
         this._stats.invalidations += 1;
       }
+      this._viewToTexture = new WeakMap();
       this._mruKey = null;
     }
 
@@ -1369,35 +1424,100 @@
     return target;
   }
 
+  function parseStageVisibilityBit(stage) {
+    if (typeof stage === 'number' && Number.isFinite(stage)) {
+      return stage | 0;
+    }
+    if (typeof stage !== 'string' || stage.length === 0) {
+      return 0;
+    }
+    if (stage === 'vertex' || stage === 'vs' || stage === 'VERTEX') return SHADER_STAGE.VERTEX;
+    if (stage === 'fragment' || stage === 'fs' || stage === 'ps' || stage === 'FRAGMENT') {
+      return SHADER_STAGE.FRAGMENT;
+    }
+    if (stage === 'compute' || stage === 'cs' || stage === 'COMPUTE') return SHADER_STAGE.COMPUTE;
+    if (stage === 'all' || stage === 'ALL') return SHADER_STAGE.ALL;
+    return 0;
+  }
+
+  function resolveEntryVisibility(entry, defaultVisibility) {
+    const rawVis =
+      entry.visibility !== undefined
+        ? entry.visibility
+        : entry.layoutEntry && entry.layoutEntry.visibility !== undefined
+          ? entry.layoutEntry.visibility
+          : entry.stage;
+    if (typeof rawVis === 'number' && Number.isFinite(rawVis)) {
+      return rawVis | 0;
+    }
+    if (typeof rawVis === 'string') {
+      const bit = parseStageVisibilityBit(rawVis);
+      return bit !== 0 ? bit : defaultVisibility;
+    }
+    if (Array.isArray(rawVis)) {
+      let mask = 0;
+      for (let i = 0; i < rawVis.length; i += 1) {
+        mask |= parseStageVisibilityBit(rawVis[i]);
+      }
+      return mask !== 0 ? mask : defaultVisibility;
+    }
+    return defaultVisibility;
+  }
+
   // Internal index mapping matching _scratchStageCounts / CATEGORY_KEYS:
   // 0: uniformBuffers, 1: storageBuffers, 2: sampledTextures, 3: samplers, 4: storageTextures.
   function classifyBindingCategoryIndex(entry) {
     if (!entry || typeof entry !== 'object') return -1;
-    // Standard GPUBindGroupLayoutEntry shape
-    if (entry.buffer) {
-      const bt = entry.buffer.type;
+    const target =
+      entry.layoutEntry && typeof entry.layoutEntry === 'object' && !Array.isArray(entry.layoutEntry)
+        ? entry.layoutEntry
+        : entry;
+    // Standard GPUBindGroupLayoutEntry shape (camelCase + snake_case sidecar reflection fields)
+    if (target.buffer) {
+      const bt = target.buffer.type;
       return !bt || bt === 'uniform' ? 0 : 1;
     }
-    if (entry.sampler) return 3;
-    if (entry.storageTexture) return 4;
-    if (entry.texture || entry.externalTexture) return 2;
+    if (target.sampler) return 3;
+    if (target.storageTexture || target.storage_texture) return 4;
+    if (target.texture || target.externalTexture || target.external_texture) return 2;
 
-    // Parsed WGSL binding shape ({ kind: 'uniform'|'storage'|'read-only-storage'|'texture'|'storage-texture'|'sampler' })
-    const kind = entry.kind;
+    // Parsed WGSL & reflection sidecar binding shapes (hyphenated & snake_case, plus ro_pack/st_spill)
+    const kind = target.kind !== undefined ? target.kind : entry.kind;
     if (typeof kind === 'string') {
       if (kind === 'uniform') return 0;
-      if (kind === 'storage' || kind === 'read-only-storage') return 1;
-      if (kind === 'texture' || kind === 'external-texture') return 2;
+      if (
+        kind === 'storage' ||
+        kind === 'read-only-storage' ||
+        kind === 'read_only_storage' ||
+        kind === 'ro_pack' ||
+        kind === 'st_spill'
+      ) {
+        return 1;
+      }
+      if (kind === 'texture' || kind === 'external-texture' || kind === 'external_texture') return 2;
       if (kind === 'sampler') return 3;
-      if (kind === 'storage-texture') return 4;
+      if (kind === 'storage-texture' || kind === 'storage_texture') return 4;
       return -1;
     }
     // Numeric reflection/ABI layout entry shape (0 buffer, 1 sampler, 2 texture, 3 storage texture)
     if (typeof kind === 'number') {
-      if (kind === 0) return !entry.subtype && !entry.bufferType ? 0 : 1;
+      if (kind === 0) return !target.subtype && !target.bufferType ? 0 : 1;
       if (kind === 1) return 3;
       if (kind === 2) return 2;
       if (kind === 3) return 4;
+    }
+    // Raw sidecar ro_pack (@group(3) @binding(5) read-only-storage) and
+    // st_spill (@group(3) @binding(6) storage) bindings carry `source` without `buffer`/`kind`.
+    const src = entry.source || target.source;
+    if (src && typeof src === 'object') {
+      if (
+        src.ro_pack === true ||
+        src.kind === 'ro_pack' ||
+        src.st_spill === true ||
+        src.kind === 'st_spill'
+      ) {
+        return 1;
+      }
     }
     return -1;
   }
@@ -1410,10 +1530,7 @@
   function accumulateEntryIntoStageCounts(entry, defaultVisibility) {
     const catIdx = classifyBindingCategoryIndex(entry);
     if (catIdx < 0) return;
-    const vis =
-      typeof entry.visibility === 'number' && Number.isFinite(entry.visibility)
-        ? entry.visibility | 0
-        : defaultVisibility;
+    const vis = resolveEntryVisibility(entry, defaultVisibility);
     if (vis === 0) return;
     // Count 1 per layout entry (matches Native Dawn layout_model.h; bindless binding_array
     // entries with bindingArraySize > 1 occupy a single layout slot, not N per-stage slots).

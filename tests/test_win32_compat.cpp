@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -1417,13 +1418,13 @@ void test_httpfs_size_cache() {
     using playgta6::os::HttpfsMailboxClient;
     using playgta6::os::HttpfsOp;
     using playgta6::os::HttpfsStatus;
-    HttpfsMailbox mailbox{};
-    HttpfsMailboxClient::init_mailbox(mailbox);
+    auto mailbox = std::make_unique<HttpfsMailbox>();
+    HttpfsMailboxClient::init_mailbox(*mailbox);
     const uint64_t kSize = 123457;
     int opens = 0;
     int reads = 0;
     int slow_read_ms = 0;
-    HttpfsMailboxClient client(&mailbox, [&](HttpfsMailbox& mb) {
+    HttpfsMailboxClient client(mailbox.get(), [&](HttpfsMailbox& mb) {
         if (mb.op == static_cast<uint32_t>(HttpfsOp::Open)) {
             const std::string path(reinterpret_cast<const char*>(mb.payload),
                                    static_cast<size_t>(mb.length));
@@ -1510,9 +1511,9 @@ static void test_httpfs_sparse_64bit_and_retry() {
     constexpr uint64_t kSize = 80 * kGiB;
     int fail_next_reads = 0;
     uint64_t max_chunk = 0;
-    HttpfsMailbox mailbox{};
-    HttpfsMailboxClient::init_mailbox(mailbox);
-    HttpfsMailboxClient client(&mailbox, [&](HttpfsMailbox& mb) {
+    auto mailbox = std::make_unique<HttpfsMailbox>();
+    HttpfsMailboxClient::init_mailbox(*mailbox);
+    HttpfsMailboxClient client(mailbox.get(), [&](HttpfsMailbox& mb) {
         if (mb.op == static_cast<uint32_t>(HttpfsOp::Open)) {
             HttpfsMailboxClient::complete_response(mb, 7);
         } else if (mb.op == static_cast<uint32_t>(HttpfsOp::Read)) {
@@ -1633,12 +1634,12 @@ static void test_httpfs_stat_cache_and_invalidation() {
     using playgta6::os::HttpfsOp;
     using playgta6::os::HttpfsStatus;
 
-    HttpfsMailbox mailbox{};
-    HttpfsMailboxClient::init_mailbox(mailbox);
+    auto mailbox = std::make_unique<HttpfsMailbox>();
+    HttpfsMailboxClient::init_mailbox(*mailbox);
     const uint64_t kSize = 40963;
     std::atomic<int> opens{0};
     std::atomic<int> reads{0};
-    HttpfsMailboxClient client(&mailbox, [&](HttpfsMailbox& mb) {
+    HttpfsMailboxClient client(mailbox.get(), [&](HttpfsMailbox& mb) {
         if (mb.op == static_cast<uint32_t>(HttpfsOp::Open)) {
             const std::string path(reinterpret_cast<const char*>(mb.payload),
                                    static_cast<size_t>(mb.length));
@@ -1724,9 +1725,9 @@ static void test_httpfs_stat_cache_and_invalidation() {
     std::atomic<int> stat_opens{0};
     std::atomic<int> stat_reads{0};
     constexpr uint64_t kFastSize = 5368709120ull;  // 5 GiB
-    HttpfsMailbox fast_mb{};
-    HttpfsMailboxClient::init_mailbox(fast_mb);
-    HttpfsMailboxClient fast_client(&fast_mb, [&](HttpfsMailbox& mb) {
+    auto fast_mb = std::make_unique<HttpfsMailbox>();
+    HttpfsMailboxClient::init_mailbox(*fast_mb);
+    HttpfsMailboxClient fast_client(fast_mb.get(), [&](HttpfsMailbox& mb) {
         if (mb.op == static_cast<uint32_t>(HttpfsOp::Stat)) {
             const std::string path(reinterpret_cast<const char*>(mb.payload),
                                    static_cast<size_t>(mb.length));
@@ -2158,10 +2159,10 @@ static void test_perf_hotpaths_and_concurrency() {
         using playgta6::os::HttpfsOp;
         using playgta6::os::HttpfsStatus;
 
-        HttpfsMailbox mb{};
-        HttpfsMailboxClient::init_mailbox(mb);
+        auto mb = std::make_unique<HttpfsMailbox>();
+        HttpfsMailboxClient::init_mailbox(*mb);
         constexpr uint64_t kSz = 987654321ull;
-        HttpfsMailboxClient client(&mb, [&](HttpfsMailbox& m) {
+        HttpfsMailboxClient client(mb.get(), [&](HttpfsMailbox& m) {
             if (m.op == static_cast<uint32_t>(HttpfsOp::Stat)) {
                 const std::string p(reinterpret_cast<const char*>(m.payload),
                                     static_cast<size_t>(m.length));

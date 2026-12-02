@@ -275,6 +275,63 @@ const RT_HELPER_LOAD32_TOKEN = 'pg6_load32';
 export const MAX_RT_BVH_PRELUDE_CACHE_ENTRIES = 128;
 export const MAX_RT_BVH_PRELUDE_CACHE_CHARS = 4 * 1024 * 1024;
 
+// Contract C3: runtime-owned @group(3) @binding(16..21) RT arena layout, disjoint from
+// ro_pack (@binding(5) read-only-storage) and st_spill (@binding(6) storage) in
+// web/workers/reflection_layout_builder.js.
+export const RT_ARENA_GROUP_INDEX = 3;
+export const RT_ARENA_BINDING_MIN = 16;
+export const RT_ARENA_BINDING_MAX = 21;
+export const RO_PACK_BINDING = 5;
+export const ST_SPILL_BINDING = 6;
+
+export const RT_ARENA_BINDINGS = Object.freeze([
+  Object.freeze({ group: 3, binding: 16, name: 'pg6_arena0', bufferType: 'storage' }),
+  Object.freeze({ group: 3, binding: 17, name: 'pg6_arena1', bufferType: 'storage' }),
+  Object.freeze({ group: 3, binding: 18, name: 'pg6_arena2', bufferType: 'storage' }),
+  Object.freeze({ group: 3, binding: 19, name: 'pg6_arena3', bufferType: 'storage' }),
+  Object.freeze({ group: 3, binding: 20, name: 'pg6_arena_dir', bufferType: 'read-only-storage' }),
+  Object.freeze({ group: 3, binding: 21, name: 'pg6_rt_stats', bufferType: 'storage' }),
+]);
+
+const DEFAULT_RT_ARENA_VISIBILITY =
+  (typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.VERTEX === 'number'
+    ? GPUShaderStage.VERTEX
+    : 0x1) |
+  (typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.FRAGMENT === 'number'
+    ? GPUShaderStage.FRAGMENT
+    : 0x2) |
+  (typeof GPUShaderStage !== 'undefined' && typeof GPUShaderStage.COMPUTE === 'number'
+    ? GPUShaderStage.COMPUTE
+    : 0x4);
+
+/**
+ * Build WebGPU `GPUBindGroupLayoutEntry[]` for `@group(3) @binding(16..21)` matching
+ * `RT_BVH_PRELUDE_WGSL` and `reflection_layout_builder.js` (disjoint from bindings 5/6).
+ *
+ * @param {number} [visibility]
+ * @returns {Array<{ binding: number, visibility: number, buffer: { type: string, hasDynamicOffset: boolean, minBindingSize: number } }>}
+ */
+export function buildRtArenaBindGroupLayoutEntries(visibility = DEFAULT_RT_ARENA_VISIBILITY) {
+  const vis =
+    typeof visibility === 'number' && Number.isInteger(visibility) && visibility > 0
+      ? visibility & 0x7
+      : DEFAULT_RT_ARENA_VISIBILITY;
+  const entries = new Array(RT_ARENA_BINDINGS.length);
+  for (let i = 0; i < RT_ARENA_BINDINGS.length; i += 1) {
+    const spec = RT_ARENA_BINDINGS[i];
+    entries[i] = {
+      binding: spec.binding,
+      visibility: vis,
+      buffer: {
+        type: spec.bufferType,
+        hasDynamicOffset: false,
+        minBindingSize: 0,
+      },
+    };
+  }
+  return entries;
+}
+
 // Bounded LRU memoization cache for RT-token-bearing WGSL inputs -> exact prelude-applied string.
 // Normal non-RT shaders reject via SIMD indexOf before touching this cache (zero retained memory).
 const _rtPreludeCache = new Map();
@@ -509,17 +566,36 @@ function findGlobalDirectivesEnd(wgsl) {
       break;
     }
 
-    // Keep any same-line trailing spaces, inline '//' comment, and line break with the directive.
+    // Keep any same-line trailing spaces, inline '//' or single-line '/* ... */' comment, and line break with the directive.
     let tail = i;
-    while (tail < len && (wgsl.charCodeAt(tail) === 0x20 || wgsl.charCodeAt(tail) === 0x09)) {
-      tail += 1;
-    }
-    if (
-      tail + 1 < len &&
-      wgsl.charCodeAt(tail) === 0x2f &&
-      wgsl.charCodeAt(tail + 1) === 0x2f
-    ) {
-      tail = skipCommentAt(wgsl, tail);
+    let consumedComment = false;
+    while (tail < len) {
+      let ws = tail;
+      while (ws < len && (wgsl.charCodeAt(ws) === 0x20 || wgsl.charCodeAt(ws) === 0x09)) {
+        ws += 1;
+      }
+      if (ws + 1 < len && wgsl.charCodeAt(ws) === 0x2f) {
+        const c1 = wgsl.charCodeAt(ws + 1);
+        if (c1 === 0x2f) {
+          tail = skipCommentAt(wgsl, ws);
+          consumedComment = true;
+          break;
+        }
+        if (c1 === 0x2a) {
+          const afterBlock = skipCommentAt(wgsl, ws);
+          // Only attach block comment to this directive if it stays on the same line.
+          const nlIdx = wgsl.indexOf('\n', ws);
+          if (nlIdx === -1 || nlIdx >= afterBlock) {
+            tail = afterBlock;
+            consumedComment = true;
+            continue;
+          }
+        }
+      }
+      if (ws < len && (wgsl.charCodeAt(ws) === 0x0d || wgsl.charCodeAt(ws) === 0x0a)) {
+        tail = ws;
+      }
+      break;
     }
     if (tail < len && wgsl.charCodeAt(tail) === 0x0d) {
       tail += 1;
@@ -529,6 +605,8 @@ function findGlobalDirectivesEnd(wgsl) {
       i = tail;
     } else if (tail < len && wgsl.charCodeAt(tail) === 0x0a) {
       i = tail + 1;
+    } else if (consumedComment) {
+      i = tail;
     }
 
     lastDirectiveEnd = i;
@@ -638,4 +716,28 @@ export function applyRtBvhPrelude(wgsl) {
   }
   setCachedRtPreludeResult(wgsl, result);
   return result;
+}
+
+const exportedApi = Object.freeze({
+  RT_BVH_PRELUDE_VERSION,
+  RT_BVH_PRELUDE_WGSL,
+  MAX_RT_BVH_PRELUDE_CACHE_ENTRIES,
+  MAX_RT_BVH_PRELUDE_CACHE_CHARS,
+  RT_ARENA_GROUP_INDEX,
+  RT_ARENA_BINDING_MIN,
+  RT_ARENA_BINDING_MAX,
+  RO_PACK_BINDING,
+  ST_SPILL_BINDING,
+  RT_ARENA_BINDINGS,
+  buildRtArenaBindGroupLayoutEntries,
+  needsRtBvhPrelude,
+  applyRtBvhPrelude,
+  clearRtBvhPreludeCache,
+  clearCaches,
+  reset,
+  getRtBvhPreludeCacheStats,
+});
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.PlayGta6RtBvhPrelude = exportedApi;
 }

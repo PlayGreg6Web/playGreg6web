@@ -100,8 +100,10 @@ const {
   resolvePrefetchMaxGapBytes,
   resolvePrefetchMaxSpanBytes,
   acquireRangeFetchSlotOnPack,
+  abortQueuedRangeFetchesOnPack,
   releaseRangeFetchSlotOnPack,
   withRangeFetchSlotOnPack,
+  createAbortError,
   touchWgslCacheOnPack,
   evictOldestUnpinnedOnPack,
   enforceCacheLimitsOnPack,
@@ -562,14 +564,23 @@ export class WgslPack {
   }
 
   reset(options = {}) {
-    this.clearWgslCache({ includePinned: !(options && options.keepPinned === true) });
+    const keepPinned = Boolean(options && options.keepPinned === true);
+    const resetErr =
+      options && options.reason instanceof Error
+        ? options.reason
+        : createAbortError(options && options.reason !== undefined ? { reason: options.reason } : null);
+    this._resetGeneration = (this._resetGeneration || 0) + 1;
+    this._resetReason = resetErr;
+    abortQueuedRangeFetchesOnPack(this, resetErr);
+    this._activeRangeFetches = 0;
+    this.clearWgslCache({ keepPinned });
     this._dynamicEntries.clear();
     this._inFlightFetches.clear();
     this._indexReloadPromise = null;
     this._cachedStats = null;
     this._cachedStatsVersion = -1;
     this._cachedStatsDecodedCount = -1;
-    if (!(options && options.keepPinned === true)) {
+    if (!keepPinned) {
       this._pinnedHashes.clear();
     }
     this._statsVersion += 1;
@@ -805,6 +816,7 @@ export class WgslPackCache {
     this._maxCachedWgslBytes = resolveMaxCacheBytes(options);
     this._maxCacheEntries = validateMaxCacheEntries(options.maxCacheEntries, null);
     this._initialRangeBytes = validateInitialRangeBytes(options.initialRangeBytes);
+    this._maxFullFallbackBytes = validateMaxFullFallbackBytes(options.maxFullFallbackBytes);
     this._streamThresholdBytes = validateStreamThresholdBytes(options.streamThresholdBytes, 0);
     this._maxConcurrentRangeFetches = validateMaxConcurrentRangeFetches(
       options.maxConcurrentRangeFetches
@@ -1066,6 +1078,8 @@ export class WgslPackCache {
     const pack = await loadIndexFromUrl(url, fetcher, {
       fetchInit: options.fetchInit,
       initialRangeBytes: options.initialRangeBytes ?? this._initialRangeBytes,
+      maxFullFallbackBytes: options.maxFullFallbackBytes ?? this._maxFullFallbackBytes,
+      requirePartialContent: options.requirePartialContent,
       maxCachedWgslBytes: resolveMaxCacheBytes(options, this._maxCachedWgslBytes),
       maxCacheEntries:
         options.maxCacheEntries !== undefined
@@ -1174,6 +1188,8 @@ export class WgslPackCache {
         lazyDecode,
         streamThresholdBytes,
         initialRangeBytes: options.initialRangeBytes ?? this._initialRangeBytes,
+        maxFullFallbackBytes: options.maxFullFallbackBytes ?? this._maxFullFallbackBytes,
+        requirePartialContent: options.requirePartialContent,
         maxCachedWgslBytes: resolveMaxCacheBytes(options, this._maxCachedWgslBytes),
         maxCacheEntries:
           options.maxCacheEntries !== undefined

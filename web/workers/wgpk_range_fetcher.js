@@ -52,6 +52,9 @@
   // without sibling importScripts/require.
   const WGPK_HEADER_BYTES = binMod ? binMod.WGPK_HEADER_BYTES : 16;
   const U64_MAX = binMod ? binMod.U64_MAX : 0xffffffffffffffffn;
+  const MAX_SAFE_INTEGER_BIGINT = binMod
+    ? binMod.MAX_SAFE_INTEGER_BIGINT
+    : BigInt(Number.MAX_SAFE_INTEGER);
 
   function getBinaryFormatOrThrow() {
     const mod = (root && typeof root === 'object' && root.PlayGta6WgpkBinaryFormat) || binMod;
@@ -74,11 +77,60 @@
   const normalizeSafeOffset = binMod
     ? binMod.normalizeSafeOffset
     : function fallbackNormalizeSafeOffset(value, label = 'offset') {
+        if (typeof value === 'bigint') {
+          if (value < 0n || value > MAX_SAFE_INTEGER_BIGINT) {
+            throw new RangeError(`Invalid WGPK ${label}: ${value.toString()}`);
+          }
+          const num = Number(value);
+          if (!Number.isSafeInteger(num) || num < 0) {
+            throw new RangeError(`Invalid WGPK ${label}: ${value.toString()}`);
+          }
+          return num;
+        }
         if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
           throw new RangeError(`Invalid WGPK ${label}: ${value}`);
         }
         return value;
       };
+
+  const measureUtf8ByteLength =
+    binMod && typeof binMod.measureUtf8ByteLength === 'function'
+      ? binMod.measureUtf8ByteLength
+      : function fallbackMeasureUtf8ByteLength(str) {
+          if (typeof str !== 'string') {
+            return 0;
+          }
+          const len = str.length;
+          let bytes = len;
+          for (let i = 0; i < len; i += 1) {
+            const code = str.charCodeAt(i);
+            if (code < 0x80) {
+              continue;
+            }
+            if (code < 0x800) {
+              bytes += 1;
+            } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+              const next = str.charCodeAt(i + 1);
+              if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 2;
+                i += 1;
+              } else {
+                bytes += 2;
+              }
+            } else {
+              bytes += 2;
+            }
+          }
+          return bytes;
+        };
+
+  function computeInclusiveRangeEnd(start, length, label = 'range') {
+    const end = start + length - 1;
+    if (!Number.isSafeInteger(end) || end < start) {
+      throw new RangeError(`WGPK ${label} [${start}..+${length}] exceeds safe integer bounds`);
+    }
+    return end;
+  }
 
   const normalizeHash = binMod
     ? binMod.normalizeHash
@@ -509,7 +561,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`maxCachedWgslBytes must be a non-negative integer, got: ${value}`);
     }
     return value;
@@ -521,7 +573,7 @@
       if (val === null) {
         return defaultValue;
       }
-      if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
         throw new RangeError(`maxCacheBytes must be a non-negative integer, got: ${val}`);
       }
       return val;
@@ -536,7 +588,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`maxCacheEntries must be a non-negative integer, got: ${value}`);
     }
     return value;
@@ -549,7 +601,7 @@
     if (value === null || value === 0) {
       return null;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(
         `maxCompiledModules must be a non-negative integer or null, got: ${value}`
       );
@@ -573,7 +625,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < WGPK_HEADER_BYTES) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < WGPK_HEADER_BYTES) {
       throw new RangeError(
         `initialRangeBytes must be an integer >= ${WGPK_HEADER_BYTES}, got: ${value}`
       );
@@ -585,7 +637,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`streamThresholdBytes must be a non-negative integer, got: ${value}`);
     }
     return value;
@@ -595,7 +647,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`maxFullFallbackBytes must be a non-negative integer, got: ${value}`);
     }
     return value;
@@ -608,7 +660,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(
         `maxConcurrentRangeFetches must be a non-negative integer, got: ${value}`
       );
@@ -623,7 +675,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`maxRangeFetchRetries must be a non-negative integer, got: ${value}`);
     }
     return value;
@@ -667,7 +719,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`prefetchMaxGapBytes must be a non-negative integer, got: ${value}`);
     }
     return value;
@@ -682,7 +734,7 @@
       if (val === null) {
         return defaultValue;
       }
-      if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
         throw new RangeError(`maxCoalesceGapBytes must be a non-negative integer, got: ${val}`);
       }
       return val;
@@ -697,7 +749,7 @@
     if (value === undefined || value === null) {
       return defaultValue;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
       throw new RangeError(`prefetchMaxSpanBytes must be a positive integer, got: ${value}`);
     }
     return value;
@@ -712,7 +764,7 @@
       if (val === null) {
         return defaultValue;
       }
-      if (typeof val !== 'number' || !Number.isInteger(val) || val < 1) {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 1) {
         throw new RangeError(`maxCoalesceSpanBytes must be a positive integer, got: ${val}`);
       }
       return val;
@@ -776,32 +828,19 @@
           `Entry at index ${idx} must be an object with offset/start and length/end`
         );
       }
-      const rawStart = entry.offset !== undefined ? entry.offset : entry.start;
-      if (typeof rawStart !== 'number' || !Number.isSafeInteger(rawStart) || rawStart < 0) {
-        throw new RangeError(`Entry at index ${idx} has invalid byte offset: ${rawStart}`);
-      }
+      const rawStartInput = entry.offset !== undefined ? entry.offset : entry.start;
+      const rawStart = normalizeSafeOffset(rawStartInput, `entry[${idx}] byte offset`);
 
       let length;
       let end;
       if (entry.length !== undefined) {
-        if (
-          typeof entry.length !== 'number' ||
-          !Number.isSafeInteger(entry.length) ||
-          entry.length < 0
-        ) {
-          throw new RangeError(`Entry at index ${idx} has invalid byte length: ${entry.length}`);
-        }
-        length = entry.length;
+        length = normalizeSafeOffset(entry.length, `entry[${idx}] byte length`);
         end = rawStart + length;
       } else if (entry.end !== undefined) {
-        if (
-          typeof entry.end !== 'number' ||
-          !Number.isSafeInteger(entry.end) ||
-          entry.end < rawStart
-        ) {
+        end = normalizeSafeOffset(entry.end, `entry[${idx}] byte end`);
+        if (end < rawStart) {
           throw new RangeError(`Entry at index ${idx} has invalid byte end: ${entry.end}`);
         }
-        end = entry.end;
         length = end - rawStart;
       } else {
         throw new RangeError(`Entry at index ${idx} must specify length or end`);
@@ -967,14 +1006,16 @@
   }
 
   async function fetchRangeChunk(fetcher, url, start, end, fetchInit, rangeOptions = {}) {
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-      throw new RangeError(`Invalid HTTP byte range: bytes=${start}-${end}`);
+    const safeStart = normalizeSafeOffset(start, 'HTTP range start');
+    const safeEnd = normalizeSafeOffset(end, 'HTTP range end');
+    if (safeEnd < safeStart) {
+      throw new RangeError(`Invalid HTTP byte range: bytes=${safeStart}-${safeEnd}`);
     }
     const callerSignal = fetchInit && fetchInit.signal ? fetchInit.signal : null;
     if (callerSignal && callerSignal.aborted) {
       throw createAbortError(callerSignal);
     }
-    const rangeHeader = `bytes=${start}-${end}`;
+    const rangeHeader = `bytes=${safeStart}-${safeEnd}`;
     const timeoutMs =
       rangeOptions &&
       typeof rangeOptions.timeoutMs === 'number' &&
@@ -1047,8 +1088,86 @@
         }
       }
 
-      const buffer = await response.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
+      let bytes;
+      if (
+        response.status !== 206 &&
+        contentLength === null &&
+        response.body &&
+        typeof response.body.getReader === 'function'
+      ) {
+        const maxFullFallbackBytes =
+          rangeOptions && typeof rangeOptions.maxFullFallbackBytes === 'number'
+            ? rangeOptions.maxFullFallbackBytes
+            : DEFAULT_MAX_FULL_FALLBACK_BYTES;
+        if (maxFullFallbackBytes > 0) {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let totalRead = 0;
+          try {
+            for (;;) {
+              const step = await reader.read();
+              if (!step || step.done) {
+                break;
+              }
+              const chunkVal = step.value;
+              if (!chunkVal || chunkVal.byteLength === 0) {
+                continue;
+              }
+              const u8 =
+                chunkVal instanceof Uint8Array
+                  ? chunkVal
+                  : new Uint8Array(chunkVal.buffer, chunkVal.byteOffset || 0, chunkVal.byteLength);
+              totalRead += u8.byteLength;
+              if (totalRead > maxFullFallbackBytes) {
+                try {
+                  const cancelRes = reader.cancel();
+                  if (cancelRes && typeof cancelRes.catch === 'function') {
+                    cancelRes.catch(() => {});
+                  }
+                } catch (_) {
+                  // Best-effort cancellation of oversized chunked 200 OK body.
+                }
+                const err = new Error(
+                  `WGSL pack range request (${rangeHeader}) from "${url}" received HTTP ${response.status} (> ${maxFullFallbackBytes} bytes streamed) instead of 206 Partial Content; refusing full-pack buffer fallback`
+                );
+                err.httpStatus = response.status;
+                err.code = 'WGPK_FULL_FALLBACK_REJECTED';
+                err.contentLength = null;
+                err.etag = etag;
+                err.lastModified = lastModified;
+                throw err;
+              }
+              chunks.push(u8);
+            }
+          } finally {
+            if (typeof reader.releaseLock === 'function') {
+              try {
+                reader.releaseLock();
+              } catch (_) {
+                // Ignore lock release errors after cancel.
+              }
+            }
+          }
+          if (chunks.length === 0) {
+            bytes = new Uint8Array(0);
+          } else if (chunks.length === 1) {
+            bytes = chunks[0];
+          } else {
+            bytes = new Uint8Array(totalRead);
+            let writeOff = 0;
+            for (let i = 0; i < chunks.length; i += 1) {
+              bytes.set(chunks[i], writeOff);
+              writeOff += chunks[i].byteLength;
+            }
+          }
+        } else {
+          const buffer = await response.arrayBuffer();
+          bytes = new Uint8Array(buffer);
+        }
+      } else {
+        const buffer = await response.arrayBuffer();
+        bytes = new Uint8Array(buffer);
+      }
       const totalSize =
         contentRange && contentRange.total !== null
           ? contentRange.total
@@ -1275,6 +1394,7 @@
   async function withRangeFetchSlotOnPack(pack, fn, opts = null) {
     const priority = Boolean(opts && opts.priority === true);
     const signal = opts && opts.signal ? opts.signal : null;
+    const resetGen = pack._resetGeneration || 0;
     const waitPromise = pack._acquireRangeFetchSlot(priority, signal);
     if (waitPromise !== null) {
       await waitPromise;
@@ -1282,7 +1402,9 @@
     try {
       return await fn();
     } finally {
-      pack._releaseRangeFetchSlot();
+      if ((pack._resetGeneration || 0) === resetGen) {
+        pack._releaseRangeFetchSlot();
+      }
     }
   }
 
@@ -1403,6 +1525,7 @@
   }
 
   function putWgslCacheOnPack(pack, key, wgsl, byteLength) {
+    const safeByteLength = sanitizeNonNegativeInt(byteLength, 0);
     const existingPinned = pack._pinnedWgslCache.get(key);
     if (existingPinned !== undefined) {
       pack._pinnedWgslCache.delete(key);
@@ -1423,9 +1546,9 @@
 
     // Pinned hashes stay resident in _pinnedWgslCache and are never evicted by LRU pressure.
     if (pack._pinnedHashes.has(key)) {
-      pack._enforceCacheLimits(byteLength, 1);
-      pack._pinnedWgslCache.set(key, { wgsl, byteLength });
-      pack._pinnedWgslBytes += byteLength;
+      pack._enforceCacheLimits(safeByteLength, 1);
+      pack._pinnedWgslCache.set(key, { wgsl, byteLength: safeByteLength });
+      pack._pinnedWgslBytes += safeByteLength;
       pack._cachedWgslBytes = pack._pinnedWgslBytes + pack._evictableWgslBytes;
       pack._statsVersion += 1;
       return true;
@@ -1433,17 +1556,17 @@
 
     const maxBytes = pack._maxCachedWgslBytes;
     const maxEntries = pack._maxCacheEntries;
-    if (maxBytes === null || maxBytes === 0 || pack._pinnedWgslBytes + byteLength > maxBytes) {
+    if (maxBytes === null || maxBytes === 0 || pack._pinnedWgslBytes + safeByteLength > maxBytes) {
       return false;
     }
     if (maxEntries !== null && (maxEntries === 0 || pack._pinnedWgslCache.size + 1 > maxEntries)) {
       return false;
     }
 
-    pack._enforceCacheLimits(byteLength, 1);
+    pack._enforceCacheLimits(safeByteLength, 1);
 
-    pack._wgslCache.set(key, { wgsl, byteLength });
-    pack._evictableWgslBytes += byteLength;
+    pack._wgslCache.set(key, { wgsl, byteLength: safeByteLength });
+    pack._evictableWgslBytes += safeByteLength;
     pack._cachedWgslBytes = pack._pinnedWgslBytes + pack._evictableWgslBytes;
     pack._mruKey = key;
     pack._statsVersion += 1;
@@ -1524,7 +1647,12 @@
   }
 
   function clearWgslCacheOnPack(pack, options = {}) {
-    const keepPinned = Boolean(options && options.keepPinned);
+    const keepPinned =
+      options && options.keepPinned !== undefined
+        ? Boolean(options.keepPinned)
+        : options && options.includePinned !== undefined
+          ? !options.includePinned
+          : false;
     let count = pack._wgslCache.size;
     pack._wgslCache.clear();
     pack._evictableWgslBytes = 0;
@@ -1687,7 +1815,11 @@
       const key =
         typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
       const bytes =
-        byteLength !== undefined ? byteLength : typeof wgsl === 'string' ? wgsl.length : 0;
+        byteLength !== undefined
+          ? sanitizeNonNegativeInt(byteLength, 0)
+          : typeof wgsl === 'string'
+            ? measureUtf8ByteLength(wgsl)
+            : 0;
       return putWgslCacheOnPack(this, key, wgsl, bytes);
     }
 
@@ -1816,10 +1948,16 @@
       typeof pack._maxFullFallbackBytes === 'number'
         ? pack._maxFullFallbackBytes
         : DEFAULT_MAX_FULL_FALLBACK_BYTES;
+    const knownPackBytes =
+      pack.totalSize !== null
+        ? pack.totalSize
+        : typeof pack.byteLength === 'number' && Number.isSafeInteger(pack.byteLength)
+          ? pack.byteLength
+          : null;
     const requirePartialContent = Boolean(
-      pack.totalSize !== null &&
+      knownPackBytes !== null &&
         maxFullFallbackBytes > 0 &&
-        pack.totalSize > maxFullFallbackBytes
+        knownPackBytes > maxFullFallbackBytes
     );
     const rangeOptions = {
       maxFullFallbackBytes,
@@ -1877,6 +2015,141 @@
         }
       }
     }
+  }
+
+  /**
+   * Fetch a complete byte range `[start..end]` (inclusive) on a ranged pack.
+   *
+   * Zero-copy fast path: when the server satisfies the entire span in a single HTTP 206
+   * response (or falls back to 200 OK, hits EOF, or returns mismatched/stale headers),
+   * returns that chunk directly without extra allocations.
+   *
+   * Continuation path: when a server or proxy validly caps an HTTP 206 response size below
+   * a large shader (>256 KiB / >1–2 MiB WGSL) or coalesced span while the pack still has
+   * remaining bytes (`contentRange.end < end` and `contentRange.end + 1 < total`, with
+   * matching ETag/Last-Modified/totalSize and intact chunk length), seamlessly issues
+   * bounded continuation Range requests until the full span is assembled.
+   */
+  async function fetchRangeSpanCompleteOnPack(pack, fetcher, start, end, opts = null) {
+    const safeStart = normalizeSafeOffset(start, 'range start');
+    const safeEnd = normalizeSafeOffset(end, 'range end');
+    const expectedBytes = safeEnd - safeStart + 1;
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 1) {
+      throw new RangeError(`Invalid HTTP byte range span: bytes=${safeStart}-${safeEnd}`);
+    }
+
+    const resetGenBefore = pack._resetGeneration || 0;
+    const firstChunk = await pack._fetchRangeChunkBounded(fetcher, safeStart, safeEnd, opts);
+    if (firstChunk.status !== 206 || firstChunk.bytes.byteLength >= expectedBytes) {
+      return firstChunk;
+    }
+
+    const firstRange = firstChunk.contentRange;
+    if (
+      !firstRange ||
+      firstRange.start !== safeStart ||
+      firstChunk.bytes.byteLength === 0 ||
+      firstChunk.bytes.byteLength !== firstRange.end - firstRange.start + 1 ||
+      firstRange.end >= safeEnd ||
+      (firstRange.total !== null && firstRange.end + 1 >= firstRange.total) ||
+      pack._detectChunkStaleReason(firstChunk) !== null
+    ) {
+      return firstChunk;
+    }
+
+    // Valid server-capped 206 prefix before EOF: assemble remaining chunks cleanly.
+    const combined = new Uint8Array(expectedBytes);
+    combined.set(firstChunk.bytes, 0);
+    let filled = firstChunk.bytes.byteLength;
+    let have = safeStart + filled;
+    let etag = firstChunk.etag;
+    let lastModified = firstChunk.lastModified;
+    let totalSize = firstChunk.totalSize;
+
+    while (filled < expectedBytes) {
+      if ((pack._resetGeneration || 0) !== resetGenBefore) {
+        throw pack._resetReason || createAbortError(null);
+      }
+      const next = await pack._fetchRangeChunkBounded(fetcher, have, safeEnd, opts);
+      if ((pack._resetGeneration || 0) !== resetGenBefore) {
+        throw pack._resetReason || createAbortError(null);
+      }
+
+      if (next.status !== 206) {
+        return { ...next, _preContinuationBytes: filled };
+      }
+
+      const nextEtag = next.etag;
+      const nextLastMod = next.lastModified;
+      const nextTotal =
+        next.totalSize !== undefined && next.totalSize !== null
+          ? next.totalSize
+          : next.contentRange && next.contentRange.total !== null
+            ? next.contentRange.total
+            : null;
+      const midSpanChanged =
+        (etag !== null && nextEtag !== null && nextEtag !== etag) ||
+        (lastModified !== null && nextLastMod !== null && nextLastMod !== lastModified) ||
+        (totalSize !== null && nextTotal !== null && nextTotal !== totalSize);
+      if (midSpanChanged || pack._detectChunkStaleReason(next) !== null) {
+        return { ...next, _preContinuationBytes: filled, _midSpanStale: midSpanChanged };
+      }
+
+      if (etag === null && nextEtag !== null) {
+        etag = nextEtag;
+      }
+      if (lastModified === null && nextLastMod !== null) {
+        lastModified = nextLastMod;
+      }
+      if (totalSize === null && nextTotal !== null) {
+        totalSize = nextTotal;
+      }
+
+      if (next.contentRange && next.contentRange.start !== have) {
+        pack._rangeBytesFetched += sanitizeNonNegativeInt(filled + next.bytes.byteLength, 0);
+        pack._statsVersion += 1;
+        throw new Error(
+          `WGPK ranged continuation mismatch: expected start byte ${have}, got ${next.contentRange.start}`
+        );
+      }
+
+      if (next.bytes.byteLength === 0) {
+        break;
+      }
+
+      const copyLen = Math.min(next.bytes.byteLength, expectedBytes - filled);
+      combined.set(next.bytes.subarray(0, copyLen), filled);
+      filled += copyLen;
+      have += copyLen;
+
+      if (next.contentRange) {
+        const declaredLen = next.contentRange.end - next.contentRange.start + 1;
+        if (next.bytes.byteLength < declaredLen) {
+          break;
+        }
+        if (
+          next.contentRange.total !== null &&
+          next.contentRange.end + 1 >= next.contentRange.total &&
+          filled < expectedBytes
+        ) {
+          break;
+        }
+      }
+    }
+
+    return {
+      status: 206,
+      bytes: filled === expectedBytes ? combined : combined.subarray(0, filled),
+      contentRange: {
+        start: safeStart,
+        end: safeStart + filled - 1,
+        total: totalSize,
+      },
+      contentLength: filled,
+      etag,
+      lastModified,
+      totalSize,
+    };
   }
 
   function detectChunkStaleReasonOnPack(pack, chunk) {
@@ -2193,7 +2466,7 @@
     // Preserve full non-negative safe integer byte offsets (WGPK v1 u32 and WGPK v2 >4 GiB u64
     // offsets up to Number.MAX_SAFE_INTEGER) without 32-bit wraparound.
     const start = normalizeSafeOffset(staticEntry.offset);
-    const end = start + length - 1;
+    const end = computeInclusiveRangeEnd(start, length, 'shader payload');
     const generationBeforeFetch = pack._indexGeneration;
     const resetGenBeforeFetch = pack._resetGeneration || 0;
 
@@ -2217,7 +2490,7 @@
           let staleReason = null;
 
           try {
-            chunk = await pack._fetchRangeChunkBounded(fetcher, currentStart, currentEnd);
+            chunk = await fetchRangeSpanCompleteOnPack(pack, fetcher, currentStart, currentEnd);
           } catch (err) {
             fetchErr = err;
             staleReason = pack._detectErrorStaleReason(err);
@@ -2246,16 +2519,20 @@
                 return '';
               }
               currentStart = normalizeSafeOffset(refreshed.offset);
-              currentEnd = currentStart + currentLength - 1;
+              currentEnd = computeInclusiveRangeEnd(currentStart, currentLength, 'shader payload');
               continue;
             }
             throw fetchErr;
           }
 
-          pack._rangeBytesFetched += sanitizeNonNegativeInt(chunk.bytes.byteLength, 0);
+          pack._rangeBytesFetched +=
+            sanitizeNonNegativeInt(chunk.bytes.byteLength, 0) +
+            sanitizeNonNegativeInt(chunk._preContinuationBytes, 0);
           pack._statsVersion += 1;
 
-          staleReason = pack._detectChunkStaleReason(chunk);
+          staleReason = chunk._midSpanStale
+            ? 'pack metadata changed mid-range continuation'
+            : pack._detectChunkStaleReason(chunk);
           if (staleReason === null && !reloaded && pack._indexGeneration !== observedGeneration) {
             staleReason = 'index reloaded while range fetch was in flight';
           }
@@ -2346,7 +2623,7 @@
               return '';
             }
             currentStart = normalizeSafeOffset(refreshed.offset);
-            currentEnd = currentStart + currentLength - 1;
+            currentEnd = computeInclusiveRangeEnd(currentStart, currentLength, 'shader payload');
             continue;
           }
 
@@ -2612,7 +2889,12 @@
           refreshedSpans.map(async (rSpan) => {
             let retryChunk;
             try {
-              retryChunk = await pack._fetchRangeChunkBounded(fetcher, rSpan.start, rSpan.rangeEnd);
+              retryChunk = await fetchRangeSpanCompleteOnPack(
+                pack,
+                fetcher,
+                rSpan.start,
+                rSpan.rangeEnd
+              );
             } catch (retryErr) {
               if (firstError === null) {
                 firstError = retryErr;
@@ -2634,12 +2916,16 @@
               return;
             }
 
-            const retryChunkBytes = sanitizeNonNegativeInt(retryChunk.bytes.byteLength, 0);
+            const retryChunkBytes =
+              sanitizeNonNegativeInt(retryChunk.bytes.byteLength, 0) +
+              sanitizeNonNegativeInt(retryChunk._preContinuationBytes, 0);
             pack._rangeBytesFetched += retryChunkBytes;
             pack._statsVersion += 1;
             bytesFetched += retryChunkBytes;
 
-            const retryStale = pack._detectChunkStaleReason(retryChunk);
+            const retryStale = retryChunk._midSpanStale
+              ? 'pack metadata changed mid-range continuation'
+              : pack._detectChunkStaleReason(retryChunk);
             if (retryStale !== null) {
               const staleErr = new Error(
                 `WGPK stale pack mismatch (${retryStale}) persisted after index reload for ${rSpan.entries[0].entry.hashHex}`
@@ -2746,7 +3032,7 @@
         try {
           let chunk;
           try {
-            chunk = await pack._fetchRangeChunkBounded(fetcher, batch.start, batch.rangeEnd);
+            chunk = await fetchRangeSpanCompleteOnPack(pack, fetcher, batch.start, batch.rangeEnd);
           } catch (err) {
             if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
               throw pack._resetReason || createAbortError(null);
@@ -2770,14 +3056,17 @@
             throw pack._resetReason || createAbortError(null);
           }
 
-          const chunkBytes = sanitizeNonNegativeInt(chunk.bytes.byteLength, 0);
+          const chunkBytes =
+            sanitizeNonNegativeInt(chunk.bytes.byteLength, 0) +
+            sanitizeNonNegativeInt(chunk._preContinuationBytes, 0);
           pack._rangeBytesFetched += chunkBytes;
           pack._statsVersion += 1;
           bytesFetched += chunkBytes;
 
           if (
             pack.url &&
-            (pack._detectChunkStaleReason(chunk) !== null ||
+            (chunk._midSpanStale ||
+              pack._detectChunkStaleReason(chunk) !== null ||
               pack._indexGeneration !== generationBeforeFetch)
           ) {
             await runStaleReload();
@@ -3215,6 +3504,7 @@
           {
             maxRangeFetchRetries,
             rangeRetryDelayMs,
+            rangeFetchTimeoutMs,
             sleepFn,
             maxFullFallbackBytes,
             requirePartialContent: Boolean(
@@ -3390,6 +3680,7 @@
       validateMaxConcurrentRangeFetches(options.maxConcurrentRangeFetches);
       const maxRangeFetchRetries = validateMaxRangeFetchRetries(options.maxRangeFetchRetries);
       const rangeRetryDelayMs = validateRangeRetryDelayMs(options.rangeRetryDelayMs);
+      const rangeFetchTimeoutMs = validateRangeFetchTimeoutMs(options.rangeFetchTimeoutMs);
       const sleepFn = validateSleepFn(options.sleepFn);
       resolvePrefetchMaxGapBytes(options);
       resolvePrefetchMaxSpanBytes(options);
@@ -3456,6 +3747,7 @@
           {
             maxRangeFetchRetries,
             rangeRetryDelayMs,
+            rangeFetchTimeoutMs,
             sleepFn,
             maxFullFallbackBytes,
             onAttempt: () => {
@@ -3566,6 +3858,7 @@
     WgpkHotLruCache,
     abortAndResetPackRangeState,
     fetchRangeChunkBoundedOnPack,
+    fetchRangeSpanCompleteOnPack,
     detectChunkStaleReasonOnPack,
     detectErrorStaleReasonOnPack,
     reloadStaleIndexOnPack,

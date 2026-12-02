@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/browser_diag_json.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "gpu/pipeline_prewarm.h"
@@ -1649,8 +1650,10 @@ std::string escape_json_str(std::string_view s) {
 // Live post-legal / stall runtime diagnostics snapshot for browser diagnostic exports (additive
 // export, zero ABI break): returns a NUL-terminated sanitized JSON string (valid until next call)
 // containing DirectStorage counters/debug state, Win32 blocked waits (>= 1000 ms), active
-// non-WaitFor* sync waits (CS/SRW/CV/InitOnce), live guest-thread snapshots, and guest
-// streaming_drain counters + threads_in_drain when readable from the guest VirtualMemoryArena.
+// non-WaitFor* sync waits (CS/SRW/CV/InitOnce), live guest-thread snapshots, guest
+// streaming_drain counters + threads_in_drain when readable from the guest VirtualMemoryArena,
+// guest_window pin stats, and Native-parity GPU telemetry (`texture_budget`, `binding_fallbacks`,
+// `gpu_drop_table`, `bridge_stats`).
 extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(void) {
     static std::mutex mutex;
     static std::string json;
@@ -1730,7 +1733,7 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
         active_bcpack ? playgta6::os::bcpack::supported_formats(*active_bcpack) : std::string();
 
     json.clear();
-    json.reserve(832 + bcpack_formats.size() + ds_debug.size() + blocked.size() +
+    json.reserve(2048 + bcpack_formats.size() + ds_debug.size() + blocked.size() +
                  blocked_sync.size() + live_threads.size() + drain_json.size() + gw_json.size());
     json += "{\"dstorage\":{";
     json += "\"requests_completed\":" + std::to_string(ds.requests_completed);
@@ -1758,7 +1761,9 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
     json += drain_json;
     json += ",\"guest_window\":";
     json += gw_json;
-    json += "}";
+    json.push_back(',');
+    playgta6::gpu::append_browser_gpu_diagnostics_json(json);
+    json.push_back('}');
     return json.c_str();
 }
 

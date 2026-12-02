@@ -226,6 +226,58 @@
     return raw > 0 ? raw : DEFAULT_MAX_BINDING_SIZE;
   }
 
+  function resolveDeviceMaxBufferSize(device) {
+    const raw =
+      device &&
+      device.limits &&
+      typeof device.limits.maxBufferSize === 'number' &&
+      Number.isFinite(device.limits.maxBufferSize) &&
+      device.limits.maxBufferSize > 0
+        ? Math.floor(device.limits.maxBufferSize)
+        : 0;
+    return raw > 0 ? raw : null;
+  }
+
+  function hasDirtyRangeOverlap(ranges, start, end) {
+    for (let i = 0; i < ranges.length; i += 1) {
+      const r = ranges[i];
+      if (r.start >= end) {
+        return false;
+      }
+      if (r.end > start) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const RING_PRESSURE_LEVELS = Object.freeze({
+    normal: 'normal',
+    low: 'normal',
+    moderate: 'moderate',
+    elevated: 'moderate',
+    high: 'high',
+    critical: 'critical',
+  });
+
+  function normalizeRingPressureLevel(level) {
+    if (typeof level !== 'string') {
+      throw new RangeError(
+        `DynamicUniformRing pressure level must be 'normal', 'low', 'moderate', 'elevated', 'high', or 'critical', got ${String(level)}`
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(RING_PRESSURE_LEVELS, level)) {
+      return RING_PRESSURE_LEVELS[level];
+    }
+    const key = level.trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(RING_PRESSURE_LEVELS, key)) {
+      throw new RangeError(
+        `DynamicUniformRing pressure level must be 'normal', 'low', 'moderate', 'elevated', 'high', or 'critical', got ${level}`
+      );
+    }
+    return RING_PRESSURE_LEVELS[key];
+  }
+
   function clampUnitRate(numerator, denominator) {
     if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) {
       return 0;
@@ -539,6 +591,7 @@
       }
 
       const deviceAlignment = resolveDeviceUniformAlignment(device);
+      const deviceMaxBufferSize = resolveDeviceMaxBufferSize(device);
       const rawAlignment =
         alignment !== undefined ? alignment : minUniformBufferOffsetAlignment;
       let resolvedAlignment;
@@ -554,8 +607,28 @@
         resolvedAlignment = Math.max(rawAlignment, deviceAlignment);
       }
 
-      const resolvedMaxBindingSize =
+      const alignedDeviceMaxBufferSize =
+        deviceMaxBufferSize !== null
+          ? Math.floor(deviceMaxBufferSize / resolvedAlignment) * resolvedAlignment
+          : null;
+      if (alignedDeviceMaxBufferSize !== null && alignedDeviceMaxBufferSize < resolvedAlignment) {
+        throw new RangeError(
+          `device.limits.maxBufferSize (${deviceMaxBufferSize}) must be at least alignment (${resolvedAlignment})`
+        );
+      }
+
+      let resolvedMaxBindingSize =
         maxBindingSize === undefined ? resolveDeviceMaxBindingSize(device) : maxBindingSize;
+      if (
+        maxBindingSize === undefined &&
+        deviceMaxBufferSize !== null &&
+        resolvedMaxBindingSize > deviceMaxBufferSize
+      ) {
+        resolvedMaxBindingSize = Math.max(
+          DEFAULT_MIN_UNIFORM_BINDING_SIZE,
+          Math.floor(deviceMaxBufferSize / WEBGPU_BUFFER_COPY_ALIGNMENT) * WEBGPU_BUFFER_COPY_ALIGNMENT
+        );
+      }
 
       const rawMaxByteSize =
         maxByteSize !== undefined ? maxByteSize : maxCapacityBytes;
@@ -612,13 +685,24 @@
             `maxByteSize (${rawMaxByteSize}) must be at least alignment (${resolvedAlignment})`
           );
         }
+        if (deviceMaxBufferSize !== null && rawMaxByteSize > deviceMaxBufferSize) {
+          throw new RangeError(
+            `maxByteSize (${rawMaxByteSize}) exceeds device.limits.maxBufferSize (${deviceMaxBufferSize})`
+          );
+        }
         resolvedMaxByteSize = rawMaxByteSize;
       } else if (spillRequestedByOptions) {
         resolvedMaxByteSize = null;
       } else if (hasExplicitMaxRingBytes) {
         resolvedMaxByteSize = Math.min(DEFAULT_MAX_BYTE_SIZE, maxRingBytes);
+        if (alignedDeviceMaxBufferSize !== null && resolvedMaxByteSize > alignedDeviceMaxBufferSize) {
+          resolvedMaxByteSize = alignedDeviceMaxBufferSize;
+        }
       } else {
-        resolvedMaxByteSize = DEFAULT_MAX_BYTE_SIZE;
+        resolvedMaxByteSize =
+          alignedDeviceMaxBufferSize !== null
+            ? Math.min(DEFAULT_MAX_BYTE_SIZE, alignedDeviceMaxBufferSize)
+            : DEFAULT_MAX_BYTE_SIZE;
       }
 
       let resolvedByteSize;
@@ -627,8 +711,12 @@
           resolvedMaxByteSize !== null
             ? resolvedMaxByteSize
             : hasExplicitMaxRingBytes
-              ? maxRingBytes
-              : DEFAULT_MAX_BYTE_SIZE;
+              ? alignedDeviceMaxBufferSize !== null
+                ? Math.min(maxRingBytes, alignedDeviceMaxBufferSize)
+                : maxRingBytes
+              : alignedDeviceMaxBufferSize !== null
+                ? Math.min(DEFAULT_MAX_BYTE_SIZE, alignedDeviceMaxBufferSize)
+                : DEFAULT_MAX_BYTE_SIZE;
         const clampedMax =
           Math.floor(capBasis / resolvedAlignment) * resolvedAlignment;
         resolvedByteSize = Math.min(
@@ -638,6 +726,11 @@
       } else {
         assertPositiveInteger(rawByteSize, 'byteSize');
         resolvedByteSize = alignUp(rawByteSize, resolvedAlignment);
+        if (deviceMaxBufferSize !== null && resolvedByteSize > deviceMaxBufferSize) {
+          throw new RangeError(
+            `Aligned byteSize (${resolvedByteSize}) exceeds device.limits.maxBufferSize (${deviceMaxBufferSize})`
+          );
+        }
         if (resolvedMaxByteSize !== null && resolvedByteSize > resolvedMaxByteSize) {
           throw new RangeError(
             `Aligned byteSize (${resolvedByteSize}) exceeds maxByteSize (${resolvedMaxByteSize})`
@@ -708,6 +801,7 @@
       this.device = device;
       this.alignment = resolvedAlignment;
       this.deviceMinUniformBufferOffsetAlignment = deviceAlignment;
+      this.deviceMaxBufferSize = deviceMaxBufferSize;
       this.maxByteSize = resolvedMaxByteSize;
       this.maxCapacityBytes = resolvedMaxByteSize;
       this.framesInFlight = resolvedFramesInFlight;
@@ -768,6 +862,9 @@
       this._singleDynamicOffset = new Uint32Array(1);
       this._slots = [];
       this._destroyed = false;
+      this._deviceLost = false;
+      this._deviceGeneration = 1;
+      this._wrappedSinceFlush = false;
 
       this._frameIndex = -1;
       this._slotIndex = 0;
@@ -818,6 +915,7 @@
       this._spillRolloverCount = 0;
       this._maxSlicesPerFrame = 0;
       this._alignmentViolationsRejected = 0;
+      this._aliasingWrapsPrevented = 0;
 
       for (let i = 0; i < resolvedFramesInFlight; i += 1) {
         const buffer = this._createSlotBuffer(i, resolvedByteSize);
@@ -904,6 +1002,13 @@
     _assertNotDestroyed() {
       if (this._destroyed) {
         throw new Error('DynamicUniformRing has been destroyed');
+      }
+    }
+
+    _assertDeviceReady() {
+      this._assertNotDestroyed();
+      if (this._deviceLost) {
+        throw new Error('DynamicUniformRing device lost; call rebindDevice(newDevice) before use');
       }
     }
 
@@ -1082,7 +1187,7 @@
      * @returns {{ shrunk: boolean, previousCapacity: number, capacity: number }}
      */
     shrink(targetBytes = this.minSlotBytes) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertPositiveInteger(targetBytes, 'targetBytes');
 
       const alignedTarget = alignUp(targetBytes, this.alignment);
@@ -1127,6 +1232,11 @@
     }
 
     _createGpuUniformBuffer(label, byteSize) {
+      if (this.deviceMaxBufferSize !== null && byteSize > this.deviceMaxBufferSize) {
+        throw new RangeError(
+          `DynamicUniformRing buffer size (${byteSize} bytes) exceeds device.limits.maxBufferSize (${this.deviceMaxBufferSize} bytes)`
+        );
+      }
       const buffer = this.device.createBuffer({
         label,
         size: byteSize,
@@ -1149,7 +1259,11 @@
       }
       this._allocatedGpuBytes = Math.max(0, this._allocatedGpuBytes - byteSize);
       if (typeof buffer.destroy === 'function') {
-        buffer.destroy();
+        try {
+          buffer.destroy();
+        } catch (_) {
+          // Destroying a GPUBuffer on a lost or already-destroyed device may throw.
+        }
       }
     }
 
@@ -1292,6 +1406,7 @@
       this._flushedCursor = 0;
       this._flushedDrawCount = 0;
       this._hasFlushedActiveSlot = false;
+      this._wrappedSinceFlush = false;
       this._growCount += 1;
       this._overflowAllocCount += 1;
     }
@@ -1456,6 +1571,7 @@
       this._flushedDrawCount = 0;
       this._primaryFrameDrawCount = 0;
       this._hasFlushedActiveSlot = false;
+      this._wrappedSinceFlush = false;
 
       // Raise steady-state per-slot capacity target so subsequent frames fit in a single buffer.
       const totalFrameCapacity = this._getSlotPrimaryAndRetiredBytes(slot);
@@ -1502,6 +1618,18 @@
           Math.max(alignedSize, this._capacity)
         );
         let chunkByteSize = desiredPageSize;
+        if (this.deviceMaxBufferSize !== null) {
+          const alignedDevCap =
+            Math.floor(this.deviceMaxBufferSize / this.alignment) * this.alignment;
+          if (alignedSize > alignedDevCap) {
+            throw new RangeError(
+              `DynamicUniformRing spill allocation (${alignedSize} bytes) exceeds device.limits.maxBufferSize (${this.deviceMaxBufferSize} bytes)`
+            );
+          }
+          if (chunkByteSize > alignedDevCap) {
+            chunkByteSize = alignedDevCap;
+          }
+        }
         if (this.maxRingBytes !== null) {
           const liveBytes = this._getSlotLiveBytes(slot);
           const remainingBytes = this.maxRingBytes - liveBytes;
@@ -1685,7 +1813,7 @@
      * @returns {{ frameIndex: number, slotIndex: number, partitionIndex: number, buffer: GPUBuffer, byteSize: number, generation: number, framesInFlight: number }}
      */
     beginFrame(frameIndex, out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const target = validateOutTarget(out, 'beginFrame');
 
       this._recordFramePeak();
@@ -1724,6 +1852,7 @@
       this._batchDepth = 0;
       releaseDirtyRanges(this._dirtyRanges, this._dirtyRangePool);
       this._dirty = false;
+      this._wrappedSinceFlush = false;
 
       if (hadPriorFrame || this._slotIndex !== prevSlotIndex) {
         this._partitionRotations += 1;
@@ -1790,7 +1919,7 @@
      * @returns {{ batchDepth: number, frameIndex: number, slotIndex: number, cursor: number }}
      */
     beginBatch(out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const target = validateOutTarget(out, 'beginBatch');
       this._ensureActiveFrame();
       this._batchDepth += 1;
@@ -1819,7 +1948,7 @@
      * @returns {{ uploadedBytes: number, bytesUploaded: number, drawCount: number, stagedWrites: number, writeBufferCalls: number, coalescedWrites: number, dirtyRangesFlushed: number, batchDepth: number }}
      */
     endBatch(options, out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const target = validateOutTarget(
         out !== undefined ? out : options && options.out,
         'endBatch'
@@ -1948,7 +2077,16 @@
       let wastedBytes = 0;
       let createdNewBuffer = false;
 
-      if (primaryEndOffset <= slot.byteSize) {
+      const primaryAliasesDirty =
+        this._wrappedSinceFlush &&
+        hasDirtyRangeOverlap(this._dirtyRanges, primaryDynamicOffset, primaryEndOffset);
+      const wrapAliasesDirty =
+        allowWrap && hasDirtyRangeOverlap(this._dirtyRanges, 0, alignedSize);
+      if (primaryAliasesDirty || (allowWrap && primaryEndOffset > slot.byteSize && wrapAliasesDirty)) {
+        this._aliasingWrapsPrevented += 1;
+      }
+
+      if (primaryEndOffset <= slot.byteSize && !primaryAliasesDirty) {
         wastedBytes = (primaryDynamicOffset - this._cursor) + (alignedSize - size);
         if (hasData) {
           copySourceToShadow(
@@ -1983,9 +2121,10 @@
         targetBuffer = slot.buffer;
         targetShadow = this._shadow;
         dynamicOffset = primaryDynamicOffset;
-      } else if (allowWrap && alignedSize <= slot.byteSize) {
+      } else if (allowWrap && alignedSize <= slot.byteSize && !wrapAliasesDirty) {
         // Wrap cursor cleanly to offset 0 while preserving 256-byte alignment and
         // retaining any unflushed tail dirty range for coalesced multi-range flush.
+        // Guarded by `!wrapAliasesDirty` so wrap never overwrites unflushed same-frame draws.
         wastedBytes = (slot.byteSize - this._cursor) + (alignedSize - size);
         if (hasData) {
           copySourceToShadow(
@@ -2018,6 +2157,7 @@
         this._framePrimaryBytes += alignedSize;
         this._primaryFrameDrawCount += 1;
         this._wrapCount += 1;
+        this._wrappedSinceFlush = true;
         targetBuffer = slot.buffer;
         targetShadow = this._shadow;
         dynamicOffset = 0;
@@ -2059,7 +2199,7 @@
         targetShadow = this._shadow;
         dynamicOffset = 0;
         allocationSliceIndex = this._activeSliceIndex;
-      } else if (!this.multiSlice && primaryEndOffset <= this.maxByteSize) {
+      } else if (!this.multiSlice && !primaryAliasesDirty && primaryEndOffset <= this.maxByteSize) {
         createdNewBuffer = true;
         wastedBytes = (primaryDynamicOffset - this._cursor) + (alignedSize - size);
         this._grow(primaryEndOffset);
@@ -2096,7 +2236,13 @@
         targetBuffer = slot.buffer;
         targetShadow = this._shadow;
         dynamicOffset = primaryDynamicOffset;
-      } else if (allowWrap && !this.multiSlice && alignedSize <= this.maxByteSize) {
+      } else if (
+        allowWrap &&
+        !this.multiSlice &&
+        !wrapAliasesDirty &&
+        this._writtenHighWater === 0 &&
+        alignedSize <= this.maxByteSize
+      ) {
         createdNewBuffer = true;
         wastedBytes = alignedSize - size;
         this._grow(alignedSize);
@@ -2131,6 +2277,7 @@
         this._framePrimaryBytes += alignedSize;
         this._primaryFrameDrawCount += 1;
         this._wrapCount += 1;
+        this._wrappedSinceFlush = true;
         targetBuffer = slot.buffer;
         targetShadow = this._shadow;
         dynamicOffset = 0;
@@ -2273,7 +2420,7 @@
      * @param {object} [outOrOptions]
      */
     allocate(byteLength, outOrOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertNonNegativeInteger(byteLength, 'byteLength');
 
       let allowEmpty = this.allowEmptyPayloads;
@@ -2332,7 +2479,7 @@
      * @param {{ allowEmpty?: boolean, wrap?: boolean }} [options]
      */
     allocateInto(byteLength, out, options) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertNonNegativeInteger(byteLength, 'byteLength');
       if (!out || typeof out !== 'object') {
         throw new TypeError('allocateInto requires a preallocated out object');
@@ -2386,7 +2533,7 @@
      * @param {{ allowEmpty?: boolean, wrap?: boolean }} [options]
      */
     pushConstantsInto(data, out, options) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       if (!out || typeof out !== 'object') {
         throw new TypeError('pushConstantsInto requires a preallocated out object');
       }
@@ -2406,7 +2553,7 @@
      * @param {{ wrap?: boolean }} [options]
      */
     pushCbvInto(data, out, options) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       if (!out || typeof out !== 'object') {
         throw new TypeError('pushCbvInto requires a preallocated out object');
       }
@@ -2454,7 +2601,7 @@
      * @param {object} [maybeOptions]
      */
     write(offsetOrData, dataOrOutOrOptions, maybeOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       if (typeof offsetOrData === 'number') {
         return this.writeStaged(offsetOrData, dataOrOutOrOptions, maybeOptions);
       }
@@ -2537,7 +2684,7 @@
      * @returns {{ buffer: GPUBuffer, dynamicOffset: number, size: number, paddedSize: number, alignedSize: number, overflow: boolean }}
      */
     pushConstants(data, pushOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
 
       const allowEmpty =
         (pushOptions && pushOptions.allowEmpty === true) || this.allowEmptyPayloads;
@@ -2578,7 +2725,7 @@
      * @param {{ allowEmpty?: boolean, wrap?: boolean, allowSubAlignment?: boolean, out?: object }} [maybeOptions]
      */
     writeStaged(offsetOrData, dataOrOptions, maybeOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
 
       if (typeof offsetOrData !== 'number') {
         const opts = dataOrOptions && typeof dataOrOptions === 'object' ? dataOrOptions : null;
@@ -2769,7 +2916,7 @@
      * @returns {{ buffer: GPUBuffer, dynamicOffset: number, size: number, paddedSize: number, alignedSize: number, overflow: boolean }}
      */
     pushCbv(data, pushOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const allowWrap =
         (pushOptions && pushOptions.wrap === true) || this.allowWrap;
       const out = pushOptions ? validateOutTarget(pushOptions.out, 'pushCbv') : null;
@@ -2777,7 +2924,7 @@
     }
 
     _flushDirtyInternal(out = null) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
 
       const slot = this._slots[this._slotIndex];
       let hasRetiredSlicesDirty = false;
@@ -2916,6 +3063,7 @@
       }
 
       this._dirty = false;
+      this._wrappedSinceFlush = false;
       this._flushCount += 1;
       this._totalBytesUploaded += uploadedBytes;
       this._writeBufferCalls += writeBufferCalls;
@@ -3064,7 +3212,7 @@
      * @returns {{ reclaimedPages: number, reclaimedBytes: number }}
      */
     reclaimSpillPages(slotIndex, out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const target = validateOutTarget(out, 'reclaimSpillPages');
       if (slotIndex !== undefined) {
         assertNonNegativeInteger(slotIndex, 'slotIndex');
@@ -3093,7 +3241,7 @@
      * @returns {{ frameIndex: number, slotIndex: number, partitionIndex: number, frameBytes: number, reclaimedPages: number, reclaimedBytes: number, inFlight: boolean }}
      */
     endFrame(frameIndexOrOptions, maybeOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       this._recordFramePeak();
 
       let resolvedFrameIndex;
@@ -3151,10 +3299,14 @@
         if (fence) {
           slot.fencePromise = fence;
           const trackedFrame = resolvedFrameIndex;
+          const fenceGen = this._deviceGeneration;
           fence.then(
             () => {
               if (
                 !this._destroyed &&
+                !this._deviceLost &&
+                fenceGen === this._deviceGeneration &&
+                slot.fencePromise === fence &&
                 slot.lastFrameIndex === trackedFrame &&
                 slot.endedFrameIndex === trackedFrame
               ) {
@@ -3166,6 +3318,9 @@
             () => {
               if (
                 !this._destroyed &&
+                !this._deviceLost &&
+                fenceGen === this._deviceGeneration &&
+                slot.fencePromise === fence &&
                 slot.lastFrameIndex === trackedFrame &&
                 slot.endedFrameIndex === trackedFrame
               ) {
@@ -3218,9 +3373,10 @@
      * @returns {{ reclaimedPages: number, reclaimedBytes: number }}
      */
     reset(out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const target = validateOutTarget(out, 'reset');
       this._recordFramePeak();
+      this._deviceGeneration += 1;
 
       const res = this._reclaimSpillPagesInternal(undefined, this._tmpReclaimResult);
       const reclaimedPages = res.reclaimedPages;
@@ -3230,6 +3386,9 @@
         this._releaseSlotTransientBuffers(slot);
         slot.inFlight = false;
         slot.fencePromise = null;
+        slot.lastFrameIndex = -1;
+        slot.endedFrameIndex = -1;
+        slot.completedFrameIndex = -1;
         slot.lastFrameBytes = 0;
       }
 
@@ -3248,6 +3407,7 @@
       this._batchDepth = 0;
       releaseDirtyRanges(this._dirtyRanges, this._dirtyRangePool);
       this._dirty = false;
+      this._wrappedSinceFlush = false;
       this._consecutiveIdleFrames = 0;
       this._idleWindowHighWaterBytes = 0;
 
@@ -3257,6 +3417,315 @@
         return target;
       }
       return { reclaimedPages, reclaimedBytes };
+    }
+
+    /**
+     * Zero-allocation measurement of trimmable uniform-ring bytes across non-in-flight spill
+     * pages, non-in-flight retired slices/buffers, and oversized non-in-flight primary slots
+     * exceeding `minSlotBytes`.
+     *
+     * @returns {number}
+     */
+    getTrimmableBytes() {
+      if (this._destroyed || this._deviceLost) {
+        return 0;
+      }
+      let trimmable = 0;
+      const activeIdx = this._slotIndex;
+      const activeClean =
+        this._cursor === 0 &&
+        !this._hasFlushedActiveSlot &&
+        this._frameSliceBytes === 0 &&
+        this._framePrimaryBytes === 0 &&
+        this._frameOverflowBytes === 0;
+      for (let i = 0; i < this._slots.length; i += 1) {
+        const slot = this._slots[i];
+        if (!slot) {
+          continue;
+        }
+        const safeToTrimSlot = !slot.inFlight || (i === activeIdx && activeClean);
+        if (!safeToTrimSlot) {
+          continue;
+        }
+        trimmable += this._getSlotSpillBytes(slot) + this._getSlotRetiredSliceBytes(slot);
+        if (slot.retiredBuffers) {
+          for (let j = 0; j < slot.retiredBuffers.length; j += 1) {
+            trimmable += slot.retiredBuffers[j].byteSize;
+          }
+        }
+        if (slot.byteSize > this.minSlotBytes) {
+          trimmable += slot.byteSize - this.minSlotBytes;
+        }
+      }
+      return trimmable;
+    }
+
+    /**
+     * Reclaim non-in-flight spill pages / retired slices and shrink non-in-flight oversized
+     * slots toward `minSlotBytes` (calling `.destroy()` on replaced GPUBuffers so Chrome's GPU
+     * process releases D3D12/Vulkan heaps), while deferring in-flight slots cleanly until their
+     * next `beginFrame()` rotation.
+     *
+     * @param {number} [targetBytes=0]
+     * @param {{ level?: string }} [options]
+     */
+    trimToBytes(targetBytes = 0, options = null) {
+      if (this._destroyed || this._deviceLost) {
+        return {
+          level: 'normal',
+          reclaimedBytes: 0,
+          reclaimedPages: 0,
+          slotsShrunk: 0,
+          previousCapacity: this._capacity,
+          capacity: this._capacity,
+          remainingTrimmableBytes: 0,
+        };
+      }
+      const target =
+        typeof targetBytes === 'number' && Number.isFinite(targetBytes) && targetBytes > 0
+          ? Math.floor(targetBytes)
+          : 0;
+      const level =
+        options && typeof options === 'object' && typeof options.level === 'string'
+          ? normalizeRingPressureLevel(options.level)
+          : target === 0
+            ? 'critical'
+            : 'moderate';
+
+      const previousCapacity = this._capacity;
+      let targetSlotCapacity = this.minSlotBytes;
+      if (level !== 'critical' && target > 0) {
+        const perSlotTarget = Math.floor(target / this.framesInFlight);
+        const alignedPerSlot = Math.floor(perSlotTarget / this.alignment) * this.alignment;
+        targetSlotCapacity = Math.max(
+          this.minSlotBytes,
+          Math.min(this._capacity, alignedPerSlot)
+        );
+      }
+
+      if (targetSlotCapacity < this._capacity) {
+        this._capacity = targetSlotCapacity;
+        this._shrinkCount += 1;
+        this._consecutiveIdleFrames = 0;
+        this._idleWindowHighWaterBytes = 0;
+      }
+
+      const activeIdx = this._slotIndex;
+      const activeClean =
+        this._cursor === 0 &&
+        !this._hasFlushedActiveSlot &&
+        this._frameSliceBytes === 0 &&
+        this._framePrimaryBytes === 0 &&
+        this._frameOverflowBytes === 0;
+
+      let reclaimedBytes = 0;
+      let reclaimedPages = 0;
+      let slotsShrunk = 0;
+
+      for (let i = 0; i < this._slots.length; i += 1) {
+        const slot = this._slots[i];
+        if (!slot) {
+          continue;
+        }
+        const safeToTrimSlot = !slot.inFlight || (i === activeIdx && activeClean);
+        if (!safeToTrimSlot) {
+          continue;
+        }
+        let retiredBufBytes = 0;
+        if (slot.retiredBuffers) {
+          for (let j = 0; j < slot.retiredBuffers.length; j += 1) {
+            retiredBufBytes += slot.retiredBuffers[j].byteSize;
+          }
+        }
+        const beforeSlotTotal = this._getSlotLiveBytes(slot) + retiredBufBytes;
+        const spillCount = slot.overflowChunks ? slot.overflowChunks.length : 0;
+        const retiredSliceCount = slot.retiredSlices ? slot.retiredSlices.length : 0;
+        if (spillCount > 0 || retiredSliceCount > 0 || (slot.retiredBuffers && slot.retiredBuffers.length > 0)) {
+          this._releaseSlotTransientBuffers(slot);
+          reclaimedPages += spillCount + retiredSliceCount;
+        }
+        if (slot.byteSize > this._capacity) {
+          this._resizeSlot(slot, this._capacity, false);
+          this._setSlotShadowBuffer(slot, new Uint8Array(this._capacity));
+          if (i === activeIdx) {
+            this._bindSlotShadow(slot);
+          }
+          slotsShrunk += 1;
+        }
+        const afterSlotTotal = this._getSlotLiveBytes(slot);
+        if (beforeSlotTotal > afterSlotTotal) {
+          reclaimedBytes += beforeSlotTotal - afterSlotTotal;
+        }
+      }
+
+      return {
+        level,
+        reclaimedBytes,
+        reclaimedPages,
+        slotsShrunk,
+        previousCapacity,
+        capacity: this._capacity,
+        remainingTrimmableBytes: this.getTrimmableBytes(),
+      };
+    }
+
+    /**
+     * React to memory pressure (`'normal' | 'low' | 'moderate' | 'elevated' | 'high' | 'critical'`)
+     * by trimming non-in-flight spill pages and oversized uniform slots toward `minSlotBytes`
+     * while preserving any in-flight GPU frame buffers intact.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'elevated' | 'high' | 'critical'} level
+     * @param {{ targetBytes?: number }} [options]
+     */
+    onMemoryPressure(level, options = null) {
+      const normalized = normalizeRingPressureLevel(level);
+      if (normalized === 'normal') {
+        return {
+          level: normalized,
+          reclaimedBytes: 0,
+          reclaimedPages: 0,
+          slotsShrunk: 0,
+          previousCapacity: this._capacity,
+          capacity: this._capacity,
+          remainingTrimmableBytes: this.getTrimmableBytes(),
+        };
+      }
+      const explicitTarget =
+        options && typeof options === 'object' && options.targetBytes !== undefined
+          ? options.targetBytes
+          : normalized === 'critical'
+            ? 0
+            : normalized === 'high'
+              ? this.minSlotBytes * this.framesInFlight
+              : Math.max(
+                  this.minSlotBytes * this.framesInFlight,
+                  Math.floor((this._capacity * this.framesInFlight) * 0.5)
+                );
+      return this.trimToBytes(explicitTarget, { level: normalized });
+    }
+
+    /**
+     * Safely handle WebGPU device loss: invalidate pending fence callbacks via generation bump,
+     * destroy all slot/retired/spill GPUBuffers without throwing, and release CPU shadows.
+     * Call `rebindDevice(newDevice)` to recover on a new device.
+     */
+    onDeviceLost() {
+      if (this._destroyed || this._deviceLost) {
+        return;
+      }
+      this._deviceLost = true;
+      this._deviceGeneration += 1;
+
+      for (let i = 0; i < this._slots.length; i += 1) {
+        const slot = this._slots[i];
+        this._releaseSlotTransientBuffers(slot);
+        this._destroySlotBuffer(slot);
+        slot.shadow = null;
+        slot.shadowU32 = null;
+        slot.shadowI32 = null;
+        slot.shadowF32 = null;
+        slot.cachedFlushView = null;
+        slot.cachedFlushStart = -1;
+        slot.cachedFlushEnd = -1;
+        slot.cachedFlushView2 = null;
+        slot.cachedFlushStart2 = -1;
+        slot.cachedFlushEnd2 = -1;
+        slot.used = false;
+        slot.inFlight = false;
+        slot.lastFrameIndex = -1;
+        slot.endedFrameIndex = -1;
+        slot.completedFrameIndex = -1;
+        slot.lastFrameBytes = 0;
+        slot.fencePromise = null;
+      }
+
+      this._shadow = null;
+      this._shadowU32 = null;
+      this._shadowI32 = null;
+      this._shadowF32 = null;
+      releaseDirtyRanges(this._dirtyRanges, this._dirtyRangePool);
+      this._allocatedGpuBytes = 0;
+      this._frameEnded = false;
+      this._cursor = 0;
+      this._writtenHighWater = 0;
+      this._framePrimaryBytes = 0;
+      this._flushedCursor = 0;
+      this._flushedDrawCount = 0;
+      this._hasFlushedActiveSlot = false;
+      this._primaryFrameDrawCount = 0;
+      this._frameSliceBytes = 0;
+      this._activeSliceIndex = 0;
+      this._frameOverflowBytes = 0;
+      this._frameDrawCount = 0;
+      this._batchDepth = 0;
+      this._dirty = false;
+      this._wrappedSinceFlush = false;
+      this._consecutiveIdleFrames = 0;
+      this._idleWindowHighWaterBytes = 0;
+    }
+
+    /**
+     * Rebind the uniform ring to a fresh `GPUDevice` after `onDeviceLost()` (or device swap),
+     * re-validating device limits and recreating primary frame-in-flight slot buffers cleanly.
+     *
+     * @param {GPUDevice} newDevice
+     */
+    rebindDevice(newDevice) {
+      this._assertNotDestroyed();
+      if (!newDevice || typeof newDevice.createBuffer !== 'function') {
+        throw new TypeError('DynamicUniformRing.rebindDevice requires a WebGPU device with createBuffer()');
+      }
+      if (!this._deviceLost) {
+        this.onDeviceLost();
+      }
+      this.device = newDevice;
+      const newDevAlignment = resolveDeviceUniformAlignment(newDevice);
+      const newDevMaxBinding = resolveDeviceMaxBindingSize(newDevice);
+      const newDevMaxBuffer = resolveDeviceMaxBufferSize(newDevice);
+
+      this.deviceMinUniformBufferOffsetAlignment = newDevAlignment;
+      this.deviceMaxBufferSize = newDevMaxBuffer;
+      if (newDevAlignment > this.alignment) {
+        this.alignment = newDevAlignment;
+        this._alignmentMask = newDevAlignment <= 0x40000000 ? newDevAlignment - 1 : -1;
+      }
+      if (newDevMaxBinding < this.maxBindingSize) {
+        this.maxBindingSize = Math.max(this.minUniformBindingSize, newDevMaxBinding);
+      }
+      if (newDevMaxBuffer !== null) {
+        const alignedDevMax = Math.floor(newDevMaxBuffer / this.alignment) * this.alignment;
+        if (alignedDevMax < this.alignment) {
+          throw new RangeError(
+            `device.limits.maxBufferSize (${newDevMaxBuffer}) must be at least alignment (${this.alignment})`
+          );
+        }
+        if (this.maxByteSize > alignedDevMax) {
+          this.maxByteSize = alignedDevMax;
+          this.maxCapacityBytes = alignedDevMax;
+        }
+      }
+
+      const targetSlotBytes = Math.min(
+        this.maxByteSize,
+        alignUp(this.minSlotBytes, this.alignment)
+      );
+      this.minSlotBytes = targetSlotBytes;
+      this._capacity = targetSlotBytes;
+      this._deviceLost = false;
+      this._deviceGeneration += 1;
+      this._frameIndex = -1;
+      this._slotIndex = 0;
+
+      for (let i = 0; i < this._slots.length; i += 1) {
+        const slot = this._slots[i];
+        slot.buffer = this._createSlotBuffer(i, targetSlotBytes);
+        slot.byteSize = targetSlotBytes;
+        slot.generation += 1;
+        this._setSlotShadowBuffer(slot, new Uint8Array(targetSlotBytes));
+      }
+      if (this._slots.length > 0) {
+        this._bindSlotShadow(this._slots[0]);
+      }
     }
 
     /**
@@ -3272,7 +3741,7 @@
       visibility = DEFAULT_SHADER_VISIBILITY,
       minBindingSize = 0
     ) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertNonNegativeInteger(binding, 'binding');
       assertPositiveInteger(visibility, 'visibility');
       assertNonNegativeInteger(minBindingSize, 'minBindingSize');
@@ -3303,7 +3772,7 @@
      * @param {number} [slotIndex]
      */
     createBindGroupEntry(binding, sliceSize, slotIndex = this._slotIndex, out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertNonNegativeInteger(binding, 'binding');
       assertNonNegativeInteger(slotIndex, 'slotIndex');
       if (slotIndex >= this.framesInFlight) {
@@ -3382,7 +3851,7 @@
      * @param {object} [out]
      */
     createBindGroupEntryForAllocation(binding, allocation, out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertNonNegativeInteger(binding, 'binding');
       if (!allocation || typeof allocation !== 'object' || !allocation.buffer) {
         throw new TypeError(
@@ -3433,7 +3902,7 @@
      * frame (retired multi-slices + current primary slice + spill pages) in allocation order.
      */
     getActiveFrameSlices() {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       const slot = this._slots[this._slotIndex];
       if (!slot) {
         return [];
@@ -3555,10 +4024,14 @@
         activeFrameSliceCount,
         maxSlicesPerFrame: this._maxSlicesPerFrame,
         alignmentViolationsRejected: this._alignmentViolationsRejected,
+        aliasingWrapsPrevented: this._aliasingWrapsPrevented,
+        deviceMaxBufferSize: this.deviceMaxBufferSize,
+        trimmableBytes: this.getTrimmableBytes(),
         sabCopyCount: this._sabCopyCount,
         unalignedCopyCount: this._unalignedCopyCount,
         wrapCount: this._wrapCount,
         bufferGeneration: activeSlot ? activeSlot.generation : 0,
+        deviceLost: this._deviceLost,
         destroyed: this._destroyed,
       };
     }
@@ -3604,6 +4077,7 @@
           ? 1 + activeSlot.retiredSlices.length + activeSlot.overflowChunks.length
           : 0;
       this._alignmentViolationsRejected = 0;
+      this._aliasingWrapsPrevented = 0;
       this._sabCopyCount = 0;
       this._unalignedCopyCount = 0;
       this._wrapCount = 0;
@@ -3619,6 +4093,8 @@
         return;
       }
       this._destroyed = true;
+      this._deviceLost = false;
+      this._deviceGeneration += 1;
 
       for (let i = 0; i < this._slots.length; i += 1) {
         const slot = this._slots[i];

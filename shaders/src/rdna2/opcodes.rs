@@ -96,7 +96,7 @@ pub(super) const fn vop3_meta(op: u16) -> (u8, bool) {
         0x180..=0x1FF => (1, false),
         0x2FF..=0x301 => (2, false),
         0x30F | 0x310 | 0x319 => (2, true),
-        0x342 | 0x360 | 0x361 | 0x364..=0x368 => (2, false),
+        0x311 | 0x342 | 0x360..=0x36A => (2, false),
         _ => (3, false),
     }
 }
@@ -665,6 +665,7 @@ pub(super) fn vop3_info(op: u16) -> (String, u8, bool) {
         0x301 => ("v_ashrrev_i64".to_string(), 2, false),
         0x30F => ("v_add_co_u32".to_string(), 2, true),
         0x310 => ("v_sub_co_u32".to_string(), 2, true),
+        0x311 => ("v_pack_b32_f16".to_string(), 2, false),
         0x319 => ("v_subrev_co_u32".to_string(), 2, true),
         0x340 => ("v_mad_u16".to_string(), 3, false),
         0x342 => ("v_interp_p1ll_f16".to_string(), 2, false),
@@ -674,21 +675,27 @@ pub(super) fn vop3_info(op: u16) -> (String, u8, bool) {
         0x346 => ("v_lshl_add_u32".to_string(), 3, false),
         0x347 => ("v_add_lshl_u32".to_string(), 3, false),
         0x34B => ("v_fma_f16".to_string(), 3, false),
+        0x357 => ("v_med3_f16".to_string(), 3, false),
         0x35A => ("v_interp_p2_f16".to_string(), 3, false),
         0x35E => ("v_mad_i16".to_string(), 3, false),
         0x360 => ("v_readlane_b32".to_string(), 2, false),
         0x361 => ("v_writelane_b32".to_string(), 2, false),
+        0x362 => ("v_ldexp_f32".to_string(), 2, false),
+        0x363 => ("v_bfm_b32".to_string(), 2, false),
         0x364 => ("v_add_f64".to_string(), 2, false),
         0x365 => ("v_mbcnt_lo_u32_b32".to_string(), 2, false),
         0x366 => ("v_mbcnt_hi_u32_b32".to_string(), 2, false),
         0x367 => ("v_max_f64".to_string(), 2, false),
         0x368 => ("v_ldexp_f64".to_string(), 2, false),
+        0x369 => ("v_cvt_pknorm_u16_f32".to_string(), 2, false),
+        0x36A => ("v_cvt_pk_u16_u32".to_string(), 2, false),
         0x36D => ("v_add3_u32".to_string(), 3, false),
-        0x36E => ("v_lshl_or_b32".to_string(), 3, false),
-        0x36F => ("v_and_or_b32".to_string(), 3, false),
+        // GFX10.3 canonical opcode is 0x36F; 0x36E is retained as a legacy compat alias.
+        0x36E | 0x36F => ("v_lshl_or_b32".to_string(), 3, false),
         0x370 => ("v_or3_b32".to_string(), 3, false),
         0x371 => ("v_and_or_b32".to_string(), 3, false),
         0x372 => ("v_or3_b32".to_string(), 3, false),
+        0x373 => ("v_mad_u32_u16".to_string(), 3, false),
         0x377 => ("v_permlane16_b32".to_string(), 3, false),
         0x378 => ("v_permlanex16_b32".to_string(), 3, false),
         other => (format!("vop3_op_{other:#05x}"), 3, false),
@@ -999,6 +1006,8 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         0x0D => "ds_write_b32",
         0x0E => "ds_write2_b32",
         0x0F => "ds_write2st64_b32",
+        0x14 => "ds_nop",
+        0x15 => "ds_add_f32",
         0x1E => "ds_write_b8",
         0x1F => "ds_write_b16",
         0x20 => "ds_add_rtn_u32",
@@ -1024,8 +1033,25 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         0x3A => "ds_read_u8",
         0x3B => "ds_read_i16",
         0x3C => "ds_read_u16",
+        0x3E => "ds_append",
+        0x3F => "ds_ordered_count",
         0x4D => "ds_write_b64",
+        0x4E => "ds_write2_b64",
+        0x4F => "ds_write2st64_b64",
+        0x55 => "ds_add_rtn_f32",
         0x76 => "ds_read_b64",
+        0x77 => "ds_read2_b64",
+        0x78 => "ds_read2st64_b64",
+        0xA0 => "ds_write_b8_d16_hi",
+        0xA1 => "ds_write_b16_d16_hi",
+        0xA2 => "ds_read_u8_d16",
+        0xA3 => "ds_read_u8_d16_hi",
+        0xA4 => "ds_read_i8_d16",
+        0xA5 => "ds_read_i8_d16_hi",
+        0xA6 => "ds_read_u16_d16",
+        0xA7 => "ds_read_u16_d16_hi",
+        0xB0 => "ds_write_addtid_b32",
+        0xB1 => "ds_read_addtid_b32",
         // 0xB2 / 0xB3 are the canonical GFX10.3 opcodes for `ds_permute_b32` / `ds_bpermute_b32`;
         // 0xB6 / 0xB5 are kept as backwards-compatible aliases.
         0xB2 | 0xB6 => "ds_permute_b32",
@@ -1037,4 +1063,79 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         other => return format!("ds_op_{other:#04x}"),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vop3_meta_matches_vop3_info_for_all_opcodes() {
+        for op in 0..=0x3FFu16 {
+            let (meta_srcs, meta_vop3b) = vop3_meta(op);
+            let (mnemonic, info_srcs, info_vop3b) = vop3_info(op);
+            assert_eq!(
+                (meta_srcs, meta_vop3b),
+                (info_srcs, info_vop3b),
+                "vop3_meta/vop3_info mismatch for op {op:#05x} ({mnemonic})"
+            );
+        }
+    }
+
+    #[test]
+    fn vop3_gfx10_lshl_or_and_top_opcodes_decode_with_exact_arity() {
+        let expected: &[(u16, &str, u8, bool)] = &[
+            (0x311, "v_pack_b32_f16", 2, false),
+            (0x357, "v_med3_f16", 3, false),
+            (0x362, "v_ldexp_f32", 2, false),
+            (0x363, "v_bfm_b32", 2, false),
+            (0x369, "v_cvt_pknorm_u16_f32", 2, false),
+            (0x36A, "v_cvt_pk_u16_u32", 2, false),
+            (0x36E, "v_lshl_or_b32", 3, false),
+            (0x36F, "v_lshl_or_b32", 3, false),
+            (0x371, "v_and_or_b32", 3, false),
+            (0x372, "v_or3_b32", 3, false),
+            (0x373, "v_mad_u32_u16", 3, false),
+        ];
+        for &(op, name, srcs, is_b) in expected {
+            assert_eq!(vop3_info(op), (name.to_string(), srcs, is_b), "op {op:#05x}");
+            assert_eq!(vop3_meta(op), (srcs, is_b), "meta {op:#05x}");
+        }
+    }
+
+    #[test]
+    fn ds_gfx10_wave2_opcodes_decode_exact_mnemonics() {
+        let expected: &[(u8, &str)] = &[
+            (0x05, "ds_min_i32"),
+            (0x06, "ds_max_i32"),
+            (0x07, "ds_min_u32"),
+            (0x08, "ds_max_u32"),
+            (0x14, "ds_nop"),
+            (0x15, "ds_add_f32"),
+            (0x25, "ds_min_rtn_i32"),
+            (0x26, "ds_max_rtn_i32"),
+            (0x27, "ds_min_rtn_u32"),
+            (0x28, "ds_max_rtn_u32"),
+            (0x3E, "ds_append"),
+            (0x3F, "ds_ordered_count"),
+            (0x4E, "ds_write2_b64"),
+            (0x4F, "ds_write2st64_b64"),
+            (0x55, "ds_add_rtn_f32"),
+            (0x77, "ds_read2_b64"),
+            (0x78, "ds_read2st64_b64"),
+            (0xA0, "ds_write_b8_d16_hi"),
+            (0xA1, "ds_write_b16_d16_hi"),
+            (0xA2, "ds_read_u8_d16"),
+            (0xA3, "ds_read_u8_d16_hi"),
+            (0xA4, "ds_read_i8_d16"),
+            (0xA5, "ds_read_i8_d16_hi"),
+            (0xA6, "ds_read_u16_d16"),
+            (0xA7, "ds_read_u16_d16_hi"),
+            (0xB0, "ds_write_addtid_b32"),
+            (0xB1, "ds_read_addtid_b32"),
+        ];
+        for &(op, name) in expected {
+            assert_eq!(ds_mnemonic(op), name, "DS op {op:#04x}");
+        }
+    }
 }

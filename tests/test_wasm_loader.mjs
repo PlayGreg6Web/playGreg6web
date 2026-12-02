@@ -116,8 +116,8 @@ test('HttpfsMailbox UMD export and exact header/payload layout match runtime/os/
   // Verify constants match runtime/os/httpfs_mailbox.h exactly.
   assert.equal(HTTPFS_MAILBOX_VERSION, 1);
   assert.equal(HTTPFS_HEADER_BYTES, 40);
-  assert.equal(HTTPFS_PAYLOAD_BYTES, 64 * 1024);
-  assert.equal(HTTPFS_MAILBOX_BYTES, 40 + 64 * 1024);
+  assert.equal(HTTPFS_PAYLOAD_BYTES, 1024 * 1024);
+  assert.equal(HTTPFS_MAILBOX_BYTES, 40 + 1024 * 1024);
 
   assert.deepEqual(
     {
@@ -165,7 +165,7 @@ test('HttpfsMailbox UMD export and exact header/payload layout match runtime/os/
     'utf8',
   );
   assert.match(cppHeader, /kHttpfsHeaderBytes\s*=\s*40/);
-  assert.match(cppHeader, /kHttpfsPayloadBytes\s*=\s*64\s*\*\s*1024/);
+  assert.match(cppHeader, /kHttpfsPayloadBytes\s*=\s*1024\s*\*\s*1024/);
   assert.match(cppHeader, /offsetof\(HttpfsMailbox,\s*status\)\s*==\s*0/);
   assert.match(cppHeader, /offsetof\(HttpfsMailbox,\s*op\)\s*==\s*4/);
   assert.match(cppHeader, /offsetof\(HttpfsMailbox,\s*handle\)\s*==\s*8/);

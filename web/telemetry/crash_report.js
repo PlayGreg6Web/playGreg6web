@@ -1913,6 +1913,11 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
       const v = pickNonNegInt(raw.dstorage, k);
       if (v !== undefined) ds[k] = v;
     }
+    if (typeof raw.dstorage.bcpack_tables_loaded === 'boolean') {
+      ds.bcpack_tables_loaded = raw.dstorage.bcpack_tables_loaded;
+    }
+    const bpFormats = clipSanitizedString(raw.dstorage.bcpack_formats, 256);
+    if (bpFormats !== undefined) ds.bcpack_formats = bpFormats;
     const dbg = clipSanitizedString(raw.dstorage.debug_state, 512);
     if (dbg !== undefined) ds.debug_state = dbg;
     if (hasOwnKeys(ds)) out.dstorage = ds;
@@ -1920,9 +1925,119 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
   if (raw.blocked_waits !== undefined && raw.blocked_waits !== null) {
     out.blocked_waits = sanitizeValue(raw.blocked_waits);
   }
+  if (Array.isArray(raw.blocked_sync) || isPlainObject(raw.blocked_sync)) {
+    out.blocked_sync = sanitizeValue(raw.blocked_sync);
+  }
+  if (Array.isArray(raw.live_threads) || isPlainObject(raw.live_threads)) {
+    out.live_threads = sanitizeValue(raw.live_threads);
+  }
   if (isPlainObject(raw.streaming_drain)) {
     out.streaming_drain = sanitizeValue(raw.streaming_drain);
   }
+  if (isPlainObject(raw.guest_window)) {
+    out.guest_window = sanitizeValue(raw.guest_window);
+  }
+
+  const rawTextureBudget = isPlainObject(raw.texture_budget)
+    ? raw.texture_budget
+    : isPlainObject(raw.textureBudget)
+      ? raw.textureBudget
+      : null;
+  if (rawTextureBudget) {
+    out.texture_budget = sanitizeValue(rawTextureBudget);
+  }
+
+  const rawBindingFallbacks = isPlainObject(raw.binding_fallbacks)
+    ? raw.binding_fallbacks
+    : isPlainObject(raw.bindingFallbacks)
+      ? raw.bindingFallbacks
+      : null;
+  if (rawBindingFallbacks) {
+    out.binding_fallbacks = sanitizeValue(rawBindingFallbacks);
+  }
+
+  const rawGpuDropTable = isPlainObject(raw.gpu_drop_table)
+    ? raw.gpu_drop_table
+    : isPlainObject(raw.gpuDropTable)
+      ? raw.gpuDropTable
+      : null;
+  if (rawGpuDropTable) {
+    out.gpu_drop_table = sanitizeValue(rawGpuDropTable);
+  }
+
+  const rawBridgeStats = isPlainObject(raw.bridge_stats)
+    ? raw.bridge_stats
+    : isPlainObject(raw.bridgeStats)
+      ? raw.bridgeStats
+      : null;
+  if (rawBridgeStats) {
+    out.bridge_stats = sanitizeValue(rawBridgeStats);
+  }
+
+  const rawRoPack = isPlainObject(raw.ro_pack)
+    ? raw.ro_pack
+    : isPlainObject(raw.roPack)
+      ? raw.roPack
+      : rawBridgeStats && isPlainObject(rawBridgeStats.ro_pack)
+        ? rawBridgeStats.ro_pack
+        : null;
+  if (rawRoPack) {
+    out.ro_pack = sanitizeValue(rawRoPack);
+  }
+
+  const rawStSpill = isPlainObject(raw.st_spill)
+    ? raw.st_spill
+    : isPlainObject(raw.stSpill)
+      ? raw.stSpill
+      : rawBridgeStats && isPlainObject(rawBridgeStats.st_spill)
+        ? rawBridgeStats.st_spill
+        : null;
+  if (rawStSpill) {
+    out.st_spill = sanitizeValue(rawStSpill);
+  }
+
+  const rawRectList =
+    raw.rect_list !== undefined && raw.rect_list !== null
+      ? raw.rect_list
+      : raw.rectList !== undefined && raw.rectList !== null
+        ? raw.rectList
+        : null;
+  if (typeof rawRectList === 'number' && Number.isFinite(rawRectList) && rawRectList >= 0) {
+    out.rect_list = Math.floor(rawRectList);
+  } else if (isPlainObject(rawRectList)) {
+    out.rect_list = sanitizeValue(rawRectList);
+  } else if (rawBridgeStats && isPlainObject(rawBridgeStats.rect_list_expanded)) {
+    const rl = sanitizeValue(rawBridgeStats.rect_list_expanded);
+    if (
+      isPlainObject(rl) &&
+      rl.pipelines === undefined &&
+      typeof rl.pipeline_states === 'number' &&
+      Number.isFinite(rl.pipeline_states)
+    ) {
+      rl.pipelines = rl.pipeline_states;
+    }
+    out.rect_list = rl;
+  }
+
+  const rawLayoutOverLimit =
+    raw.layout_over_limit !== undefined && raw.layout_over_limit !== null
+      ? raw.layout_over_limit
+      : raw.layoutOverLimit !== undefined && raw.layoutOverLimit !== null
+        ? raw.layoutOverLimit
+        : null;
+  if (Array.isArray(rawLayoutOverLimit) || isPlainObject(rawLayoutOverLimit)) {
+    out.layout_over_limit = sanitizeValue(rawLayoutOverLimit);
+  }
+
+  const rawShaderModuleLru = isPlainObject(raw.shader_module_lru)
+    ? raw.shader_module_lru
+    : isPlainObject(raw.shaderModuleLru)
+      ? raw.shaderModuleLru
+      : null;
+  if (rawShaderModuleLru) {
+    out.shader_module_lru = sanitizeValue(rawShaderModuleLru);
+  }
+
   return hasOwnKeys(out) ? out : null;
 }
 
@@ -3063,8 +3178,10 @@ export class CrashReporter {
 
   /**
    * Stores an allowlisted, sanitized live runtime diagnostics snapshot (`dstorage`,
-   * `blocked_waits`, `streaming_drain`) to include under `bootDiagnostics.runtimeDiagnostics`.
-   * Pass `null` or `undefined` to clear.
+   * `blocked_waits`, `blocked_sync`, `live_threads`, `streaming_drain`, `guest_window`,
+   * `texture_budget`, `binding_fallbacks`, `gpu_drop_table`, `bridge_stats`, `ro_pack`,
+   * `st_spill`, `rect_list`, `layout_over_limit`, `shader_module_lru`) to include under
+   * `bootDiagnostics.runtimeDiagnostics`. Pass `null` or `undefined` to clear.
    *
    * @param {object|null|undefined} snapshot
    * @returns {object|null}

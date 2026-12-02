@@ -413,7 +413,7 @@ const SMALL_CS_WGSL = '@compute @workgroup_size(1, 1, 1) fn cs_main() {}\n';
 // ---------------------------------------------------------------------------
 
 test('Wave-4 #1: oversized WGSL shaders never reach device.createShaderModule, route to safe fallback, and surface oversizedWgslFallbacks telemetry', async () => {
-  assert.equal(DEFAULT_MAX_WGSL_COMPILE_BYTES, 256 * 1024);
+  assert.equal(DEFAULT_MAX_WGSL_COMPILE_BYTES, 4 * 1024 * 1024);
 
   const oversizedCode = `@fragment fn fs_main() -> @location(0) vec4<f32> {\n// ${'x'.repeat(2048)}\nreturn vec4<f32>(1.0);\n}`;
   assert.ok(oversizedCode.length > 1024);
@@ -949,21 +949,41 @@ test('Wave-4 #5: wgsl_pack_loader defaults DEFAULT_MAX_CONCURRENT_RANGE_FETCHES 
 });
 
 // ---------------------------------------------------------------------------
-// 6. Wave-5 (#663, #1077): 256 KiB cap, priority compile queue, global Dawn cap, coalescePresent
+// 6. Wave-5 (#663, #1077, #2419): 4 MiB cap, priority compile queue, global Dawn cap, coalescePresent
 // ---------------------------------------------------------------------------
 
-test('Wave-5 #1: DEFAULT_MAX_WGSL_COMPILE_BYTES (256 KiB) quarantines a 300 KiB shader before _rangedShaderCompileQueue and createShaderModule', async () => {
-  assert.equal(DEFAULT_MAX_WGSL_COMPILE_BYTES, 256 * 1024);
+test('Wave-5 #1: DEFAULT_MAX_WGSL_COMPILE_BYTES (4 MiB) compiles 1.5 MiB compute shaders and quarantines >4 MiB shaders before _rangedShaderCompileQueue and createShaderModule', async () => {
+  assert.equal(DEFAULT_MAX_WGSL_COMPILE_BYTES, 4 * 1024 * 1024);
 
-  const wgsl300KiB = `@fragment fn fs_main() -> @location(0) vec4<f32> {\n// ${'a'.repeat(300 * 1024)}\nreturn vec4<f32>(1.0);\n}`;
-  assert.ok(wgsl300KiB.length > 300 * 1024);
+  const wgsl1500KiBCompute = `@compute @workgroup_size(8, 8, 1) fn cs_main() {\n// ${'c'.repeat(1536 * 1024)}\n}`;
+  assert.ok(wgsl1500KiBCompute.length > 1536 * 1024 && wgsl1500KiBCompute.length < 4 * 1024 * 1024);
 
-  // 1a. Inline 300 KiB shader with default options (enableShaderFallback: false) never reaches createShaderModule.
+  const wgslOver4MiB = `@fragment fn fs_main() -> @location(0) vec4<f32> {\n// ${'a'.repeat(4 * 1024 * 1024 + 64 * 1024)}\nreturn vec4<f32>(1.0);\n}`;
+  assert.ok(wgslOver4MiB.length > 4 * 1024 * 1024);
+
+  // 1a. Inline 1.5 MiB compute shader compiles cleanly under the 4 MiB default (oversizedWgslFallbacks === 0).
+  const mockComputeDefault = createMockWebGpu();
+  const procComputeDefault = new WgpuCommandProcessor(mockComputeDefault.device, mockComputeDefault.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+  });
+  procComputeDefault.executeCommandBuffer(
+    new BinaryCommandBuilder()
+      .createShaderModule(1, SHADER_STAGE.COMPUTE, wgsl1500KiBCompute)
+      .finish()
+  );
+  assert.equal(mockComputeDefault.shaderModulesCreated.length, 1);
+  assert.equal(procComputeDefault.validationErrorCount, 0);
+  assert.equal(procComputeDefault.getStats().oversizedWgslFallbacks, 0);
+  assert.equal(procComputeDefault.getStats().maxWgslCompileBytes, 4 * 1024 * 1024);
+  procComputeDefault.destroy();
+
+  // 1b. Inline >4 MiB shader with default options (enableShaderFallback: false) never reaches createShaderModule.
   const mockInline = createMockWebGpu({
     onCreateShaderModule(desc) {
       assert.ok(
-        desc.code.length <= 256 * 1024,
-        `300 KiB WGSL (${desc.code.length}B) must never reach createShaderModule under default 256 KiB cap`
+        desc.code.length <= 4 * 1024 * 1024,
+        `>4 MiB WGSL (${desc.code.length}B) must never reach createShaderModule under default 4 MiB cap`
       );
     },
   });
@@ -973,20 +993,20 @@ test('Wave-5 #1: DEFAULT_MAX_WGSL_COMPILE_BYTES (256 KiB) quarantines a 300 KiB 
   });
   procInline.executeCommandBuffer(
     new BinaryCommandBuilder()
-      .createShaderModule(1, SHADER_STAGE.FRAGMENT, wgsl300KiB)
+      .createShaderModule(1, SHADER_STAGE.FRAGMENT, wgslOver4MiB)
       .finish()
   );
   assert.equal(mockInline.shaderModulesCreated.length, 0);
   assert.equal(procInline.validationErrorCount, 0);
   assert.equal(procInline.getStats().oversizedWgslFallbacks, 1);
-  assert.equal(procInline.getStats().maxWgslCompileBytes, 256 * 1024);
+  assert.equal(procInline.getStats().maxWgslCompileBytes, 4 * 1024 * 1024);
   procInline.destroy();
 
-  // 1b. Ranged 300 KiB shader without getShaderMetadata is quarantined BEFORE _rangedShaderCompileQueue and createShaderModule.
-  const hugeHash = wgpkFormatHashHex(wgpkFnv1a64(wgsl300KiB));
+  // 1c. Ranged >4 MiB shader without getShaderMetadata is quarantined BEFORE _rangedShaderCompileQueue and createShaderModule.
+  const hugeHash = wgpkFormatHashHex(wgpkFnv1a64(wgslOver4MiB));
   const mockRanged = createMockWebGpu({
     onCreateShaderModule(desc) {
-      assert.ok(desc.code.length <= 256 * 1024, 'Oversized ranged shader must never reach createShaderModule');
+      assert.ok(desc.code.length <= 4 * 1024 * 1024, 'Oversized ranged shader must never reach createShaderModule');
     },
   });
   const procRanged = new WgpuCommandProcessor(mockRanged.device, mockRanged.ctx, {
@@ -1001,7 +1021,7 @@ test('Wave-5 #1: DEFAULT_MAX_WGSL_COMPILE_BYTES (256 KiB) quarantines a 300 KiB 
   };
   procRanged.wgslPackCache = {
     has: (h) => h === hugeHash,
-    getWgslAsync: async () => ({ wgsl: wgsl300KiB, entryPoint: 'fs_main' }),
+    getWgslAsync: async () => ({ wgsl: wgslOver4MiB, entryPoint: 'fs_main' }),
   };
 
   procRanged.executeCommandBuffer(
@@ -1017,20 +1037,55 @@ test('Wave-5 #1: DEFAULT_MAX_WGSL_COMPILE_BYTES (256 KiB) quarantines a 300 KiB 
   assert.equal(procRanged.getStats().oversizedWgslFallbacks, 1);
   procRanged.destroy();
 
-  // 1c. Explicit maxWgslCompileBytes override still permits compiling the 300 KiB shader.
-  const mockOverride = createMockWebGpu();
-  const procOverride = new WgpuCommandProcessor(mockOverride.device, mockOverride.ctx, {
-    format: 'bgra8unorm',
-    maxWgslCompileBytes: 512 * 1024,
+  // 1d. Explicit small maxWgslCompileBytes override still quarantines the 1.5 MiB compute shader.
+  const mockSmallOverride = createMockWebGpu({
+    onCreateShaderModule(desc) {
+      assert.ok(desc.code.length <= 256 * 1024, 'Explicit small override must quarantine 1.5 MiB compute shader');
+    },
   });
-  procOverride.executeCommandBuffer(
+  const procSmallOverride = new WgpuCommandProcessor(mockSmallOverride.device, mockSmallOverride.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    maxWgslCompileBytes: 256 * 1024,
+  });
+  procSmallOverride.executeCommandBuffer(
     new BinaryCommandBuilder()
-      .createShaderModule(3, SHADER_STAGE.FRAGMENT, wgsl300KiB)
+      .createShaderModule(3, SHADER_STAGE.COMPUTE, wgsl1500KiBCompute)
       .finish()
   );
-  assert.equal(mockOverride.shaderModulesCreated.length, 1);
-  assert.equal(procOverride.getStats().oversizedWgslFallbacks, 0);
-  procOverride.destroy();
+  assert.equal(mockSmallOverride.shaderModulesCreated.length, 0);
+  assert.equal(procSmallOverride.getStats().oversizedWgslFallbacks, 1);
+  procSmallOverride.destroy();
+
+  // 1e. Explicit larger maxWgslCompileBytes override (and 0 = disabled) permits compiling the >4 MiB shader.
+  const mockLargeOverride = createMockWebGpu();
+  const procLargeOverride = new WgpuCommandProcessor(mockLargeOverride.device, mockLargeOverride.ctx, {
+    format: 'bgra8unorm',
+    maxWgslCompileBytes: 5 * 1024 * 1024,
+  });
+  procLargeOverride.executeCommandBuffer(
+    new BinaryCommandBuilder()
+      .createShaderModule(4, SHADER_STAGE.FRAGMENT, wgslOver4MiB)
+      .finish()
+  );
+  assert.equal(mockLargeOverride.shaderModulesCreated.length, 1);
+  assert.equal(procLargeOverride.getStats().oversizedWgslFallbacks, 0);
+  procLargeOverride.destroy();
+
+  const mockDisabledCap = createMockWebGpu();
+  const procDisabledCap = new WgpuCommandProcessor(mockDisabledCap.device, mockDisabledCap.ctx, {
+    format: 'bgra8unorm',
+    maxWgslCompileBytes: 0,
+  });
+  procDisabledCap.executeCommandBuffer(
+    new BinaryCommandBuilder()
+      .createShaderModule(5, SHADER_STAGE.FRAGMENT, wgslOver4MiB)
+      .finish()
+  );
+  assert.equal(mockDisabledCap.shaderModulesCreated.length, 1);
+  assert.equal(procDisabledCap.getStats().oversizedWgslFallbacks, 0);
+  assert.equal(procDisabledCap.getStats().maxWgslCompileBytes, 0);
+  procDisabledCap.destroy();
 });
 
 test('Wave-5 #2: _rangedShaderCompileQueue prioritizes graphics over compute and smallest WGSL byte length first (FIFO ties)', async () => {

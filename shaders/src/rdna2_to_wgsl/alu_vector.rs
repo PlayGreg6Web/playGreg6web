@@ -2647,6 +2647,37 @@ impl IrEmitter {
                 }
                 true
             }
+            // v_pack_b32_f16: pack selected f16 half of src0 into [15:0] and src1 into [31:16],
+            // applying per-source op_sel, abs (clear bit 15), and neg (flip bit 15) bit-exactly.
+            0x311 => {
+                let read_f16_bits =
+                    |this: &mut Self, src: u16, hi_half: bool, abs_m: bool, neg_m: bool| {
+                        if let Some(mut bits) = Self::inline_f16_bits(src) {
+                            if abs_m {
+                                bits &= 0x7FFF;
+                            }
+                            if neg_m {
+                                bits ^= 0x8000;
+                            }
+                            this.lit_u32(bits)
+                        } else {
+                            let mut bits = this.read_src_u16_half(src, literal, hi_half);
+                            if abs_m {
+                                let mask = this.lit_u32(0x7FFF);
+                                bits = this.emit_bin(BinaryOperator::And, bits, mask);
+                            }
+                            if neg_m {
+                                let sign = this.lit_u32(0x8000);
+                                bits = this.emit_bin(BinaryOperator::ExclusiveOr, bits, sign);
+                            }
+                            bits
+                        }
+                    };
+                let lo = read_f16_bits(self, src0, (op_sel & 1) != 0, abs0, neg0);
+                let hi = read_f16_bits(self, src1, (op_sel & 2) != 0, abs1, neg1);
+                self.pack_u16_pair_and_store(vdst, lo, hi);
+                true
+            }
             // v_mul_hi_u32 / v_mul_hi_i32: exact high 32 bits of the 32x32 product (u32-only WGSL)
             0x16A | 0x16C => {
                 let a = self.read_src_u32(src0, literal);
@@ -2960,6 +2991,70 @@ impl IrEmitter {
                 }
                 true
             }
+            // v_med3_f16: median of 3 f16 values respecting op_sel/abs/neg/omod/clamp.
+            // Uses symmetric min(max(a, b), max(min(a, b), c)) so single-NaN returns min of the
+            // two non-NaN operands (matching GFX10.3 IEEE minNum/maxNum without clamp preconditions).
+            0x357 => {
+                let a = self.read_src_mixed_f16_or_f32(
+                    src0,
+                    literal,
+                    true,
+                    (op_sel & 1) != 0,
+                    abs0,
+                    neg0,
+                );
+                let b = self.read_src_mixed_f16_or_f32(
+                    src1,
+                    literal,
+                    true,
+                    (op_sel & 2) != 0,
+                    abs1,
+                    neg1,
+                );
+                let c = self.read_src_mixed_f16_or_f32(
+                    src2,
+                    literal,
+                    true,
+                    (op_sel & 4) != 0,
+                    abs2,
+                    neg2,
+                );
+                let min_ab = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Min,
+                    arg: a,
+                    arg1: Some(b),
+                    arg2: None,
+                    arg3: None,
+                });
+                let max_ab = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Max,
+                    arg: a,
+                    arg1: Some(b),
+                    arg2: None,
+                    arg3: None,
+                });
+                let max_min_c = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Max,
+                    arg: min_ab,
+                    arg1: Some(c),
+                    arg2: None,
+                    arg3: None,
+                });
+                let res = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Min,
+                    arg: max_ab,
+                    arg1: Some(max_min_c),
+                    arg2: None,
+                    arg3: None,
+                });
+                let out = self.apply_float_out_mods(res, omod, clamp);
+                if (op_sel & 8) != 0 {
+                    self.store_vgpr_f16_hi(vdst, out);
+                } else {
+                    self.store_vgpr_f16_lo(vdst, out);
+                }
+                true
+            }
             // v_mad_i16: i16(src0) * i16(src1) + i16(src2) with op_sel & optional i16 saturation clamp
             0x35E => {
                 let a = self.read_src_i16_half(src0, literal, (op_sel & 1) != 0);
@@ -3066,6 +3161,111 @@ impl IrEmitter {
                 }
                 true
             }
+            // v_ldexp_f32: src0 * 2^i32(src1) with abs0/neg0/omod/clamp.
+            // WGSL `ldexp(f32, i32)` is indeterminate for e > 128 (bias+1) and may flush to zero for
+            // e <= -127, and const-eval rejects overflow. Fast-path constant exponents in [-126, 126]
+            // to a single `ldexp`; otherwise clamp to [-278, 278] and split into 3 steps each strictly
+            // inside [-126, 126] so subnormal/overflow/INT_MIN/INT_MAX/Inf/-0.0/NaN are all exact.
+            0x362 => {
+                let mut a = self.read_src_f32(src0, literal, abs0, neg0);
+                let exp_raw = self.read_src_i32(src1, literal);
+                let res = if let Expression::Literal(Literal::I32(c)) =
+                    self.func.expressions[exp_raw]
+                    && (-126..=126).contains(&c)
+                {
+                    if self.is_const_expr(a) {
+                        a = self.call_pg6_rt_f32(a);
+                    }
+                    self.emit_expr(Expression::Math {
+                        fun: MathFunction::Ldexp,
+                        arg: a,
+                        arg1: Some(exp_raw),
+                        arg2: None,
+                        arg3: None,
+                    })
+                } else {
+                    let lo_tot = self.lit_i32(-278);
+                    let hi_tot = self.lit_i32(278);
+                    let e_tot = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Clamp,
+                        arg: exp_raw,
+                        arg1: Some(lo_tot),
+                        arg2: Some(hi_tot),
+                        arg3: None,
+                    });
+                    let lo_step = self.lit_i32(-126);
+                    let hi_step = self.lit_i32(126);
+                    let e1 = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Clamp,
+                        arg: e_tot,
+                        arg1: Some(lo_step),
+                        arg2: Some(hi_step),
+                        arg3: None,
+                    });
+                    let rem1 = self.emit_bin(BinaryOperator::Subtract, e_tot, e1);
+                    let e2 = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Clamp,
+                        arg: rem1,
+                        arg1: Some(lo_step),
+                        arg2: Some(hi_step),
+                        arg3: None,
+                    });
+                    let e3 = self.emit_bin(BinaryOperator::Subtract, rem1, e2);
+                    if self.is_const_expr(a) && self.is_const_expr(exp_raw) {
+                        a = self.call_pg6_rt_f32(a);
+                    }
+                    let s1 = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Ldexp,
+                        arg: a,
+                        arg1: Some(e1),
+                        arg2: None,
+                        arg3: None,
+                    });
+                    let s2 = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Ldexp,
+                        arg: s1,
+                        arg1: Some(e2),
+                        arg2: None,
+                        arg3: None,
+                    });
+                    self.emit_expr(Expression::Math {
+                        fun: MathFunction::Ldexp,
+                        arg: s2,
+                        arg1: Some(e3),
+                        arg2: None,
+                        arg3: None,
+                    })
+                };
+                let out = self.apply_float_out_mods(res, omod, clamp);
+                self.store_vgpr_f32(vdst, out);
+                true
+            }
+            // v_bfm_b32: ((1u << (src0 & 31u)) - 1u) << (src1 & 31u)
+            // GFX10.3 reads only src0[4:0] (width) and src1[4:0] (offset), so width == 0 or 32 yields 0.
+            0x363 => {
+                let a = self.read_src_u32(src0, literal);
+                let b = self.read_src_u32(src1, literal);
+                let res = if let (
+                    Expression::Literal(Literal::U32(w_raw)),
+                    Expression::Literal(Literal::U32(o_raw)),
+                ) = (&self.func.expressions[a], &self.func.expressions[b])
+                {
+                    let w = *w_raw & 31;
+                    let o = *o_raw & 31;
+                    let base = (1u32 << w).wrapping_sub(1);
+                    self.lit_u32(base.wrapping_shl(o))
+                } else {
+                    let mask31 = self.lit_u32(31);
+                    let width = self.emit_bin(BinaryOperator::And, a, mask31);
+                    let offset = self.emit_bin(BinaryOperator::And, b, mask31);
+                    let one = self.lit_u32(1);
+                    let sh_w = self.emit_bin(BinaryOperator::ShiftLeft, one, width);
+                    let base_mask = self.emit_bin(BinaryOperator::Subtract, sh_w, one);
+                    self.emit_bin(BinaryOperator::ShiftLeft, base_mask, offset)
+                };
+                self.store_vgpr_u32(vdst, res);
+                true
+            }
             // v_add_f64: f32-emulated addition into dst VGPR pair (low = f32 sum, high = 0)
             0x364 => {
                 let a = self.read_src_f32(src0, literal, abs0, neg0);
@@ -3123,6 +3323,79 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
+            // v_cvt_pknorm_u16_f32: pack 2x UNORM16 from f32 src0 (lo) and f32 src1 (hi):
+            //   u16(round(clamp(src, 0.0, 1.0) * 65535.0)) (NaN -> 0 via IEEE clamp).
+            0x369 => {
+                let f0 = self.read_src_f32(src0, literal, abs0, neg0);
+                let f1 = self.read_src_f32(src1, literal, abs1, neg1);
+                let lo = self.lit_f32(0.0);
+                let hi = self.lit_f32(1.0);
+                let scale = self.lit_f32(65535.0);
+                let c0 = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Clamp,
+                    arg: f0,
+                    arg1: Some(lo),
+                    arg2: Some(hi),
+                    arg3: None,
+                });
+                let s0 = self.emit_bin(BinaryOperator::Multiply, c0, scale);
+                let r0 = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Round,
+                    arg: s0,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                });
+                let u0 = self.emit_expr(Expression::As {
+                    expr: r0,
+                    kind: ScalarKind::Uint,
+                    convert: Some(4),
+                });
+                let c1 = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Clamp,
+                    arg: f1,
+                    arg1: Some(lo),
+                    arg2: Some(hi),
+                    arg3: None,
+                });
+                let s1 = self.emit_bin(BinaryOperator::Multiply, c1, scale);
+                let r1 = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Round,
+                    arg: s1,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                });
+                let u1 = self.emit_expr(Expression::As {
+                    expr: r1,
+                    kind: ScalarKind::Uint,
+                    convert: Some(4),
+                });
+                self.pack_u16_pair_and_store(vdst, u0, u1);
+                true
+            }
+            // v_cvt_pk_u16_u32: saturate src0 and src1 to [0, 0xFFFF] and pack into (lo, hi) u16.
+            0x36A => {
+                let a = self.read_src_u32(src0, literal);
+                let b = self.read_src_u32(src1, literal);
+                let max_u16 = self.lit_u32(0xFFFF);
+                let lo = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Min,
+                    arg: a,
+                    arg1: Some(max_u16),
+                    arg2: None,
+                    arg3: None,
+                });
+                let hi = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Min,
+                    arg: b,
+                    arg1: Some(max_u16),
+                    arg2: None,
+                    arg3: None,
+                });
+                self.pack_u16_pair_and_store(vdst, lo, hi);
+                true
+            }
             // v_add3_u32
             0x36D => {
                 let a = self.read_src_u32(src0, literal);
@@ -3141,8 +3414,8 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_lshl_or_b32: (src0 << (src1 & 31)) | src2
-            0x36E => {
+            // v_lshl_or_b32: (src0 << (src1 & 31)) | src2 (GFX10.3 VOP3 0x36F; 0x36E retained for compat)
+            0x36E | 0x36F => {
                 let a = self.read_src_u32(src0, literal);
                 let b = self.read_src_u32(src1, literal);
                 let c = self.read_src_u32(src2, literal);
@@ -3165,8 +3438,8 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_and_or_b32: (src0 & src1) | src2 (GFX10.3 VOP3 0x371; 0x36F retained for compat)
-            0x36F | 0x371 => {
+            // v_and_or_b32: (src0 & src1) | src2 (GFX10.3 VOP3 0x371)
+            0x371 => {
                 let a = self.read_src_u32(src0, literal);
                 let b = self.read_src_u32(src1, literal);
                 let c = self.read_src_u32(src2, literal);
@@ -3198,6 +3471,16 @@ impl IrEmitter {
                     left: ab,
                     right: c,
                 });
+                self.store_vgpr_u32(vdst, res);
+                true
+            }
+            // v_mad_u32_u16: u16(src0) * u16(src1) + u32(src2) with op_sel[0..1] & optional u32 saturation clamp
+            0x373 => {
+                let a = self.read_src_u16_half(src0, literal, (op_sel & 1) != 0);
+                let b = self.read_src_u16_half(src1, literal, (op_sel & 2) != 0);
+                let c = self.read_src_u32(src2, literal);
+                let prod = self.emit_bin(BinaryOperator::Multiply, a, b);
+                let res = self.emit_add_sat_u32(prod, c, clamp);
                 self.store_vgpr_u32(vdst, res);
                 true
             }

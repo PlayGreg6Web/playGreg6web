@@ -153,11 +153,11 @@
   const STALL_TEXTURE_CHURN_INTERVAL = 64; // Proactively fence-drain deferred destroys every N texture create/destroy ops even without Present
   const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
   const DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES = 2;
-  const DEFAULT_MAX_WGSL_COMPILE_BYTES = 256 * 1024;
-  const DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES = 2 * 1024 * 1024;
+  const DEFAULT_MAX_WGSL_COMPILE_BYTES = 4 * 1024 * 1024;
+  const DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES = 4 * 1024 * 1024;
   const DEFAULT_MAX_CONCURRENT_SHADER_COMPILES = 1;
   const DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS = 8;
-  const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 5000;
+  const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 15000;
   const DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS = 250;
   const DEFAULT_MAX_PENDING_RANGED_PIPELINES = 2048;
   const DEFAULT_HEAVY_SHADER_YIELD_BYTES = 64 * 1024;
@@ -3789,8 +3789,9 @@
           : this._applyRtBvhPreludeIfNeeded(entry.code);
       let codeBytes = typeof code === 'string' ? code.length : 0;
 
-      // Wave-4 (#663, #1077): Hard WGSL single-shader byte-size cap.
-      // Never pass multi-MB WGSL (2-15.9 MB) to device.createShaderModule(), which hung Dawn/Tint/DXC.
+      // Wave-4 (#663, #1077, #2419): Hard WGSL single-shader byte-size cap (default 4 MiB).
+      // Permits real un-collapsed 3D compute/graphics shaders (500 KiB - 3 MiB) while still
+      // blocking pathologically oversized/corrupt payloads before device.createShaderModule().
       if (maxBytes > 0 && codeBytes > maxBytes) {
         processor._oversizedWgslFallbacks += 1;
         const failHash = entry.requestedHash || entry.hashHex;
@@ -4607,7 +4608,7 @@
             resolved.source === 'builtin' &&
             typeof resolved.code === 'string' &&
             resolved.code.length > 0 &&
-            resolved.code.length <= processor._maxWgslCompileBytes
+            resolved.code.length <= stageMaxWgslBytes
           ) {
             const fbEntry = {
               module: null,

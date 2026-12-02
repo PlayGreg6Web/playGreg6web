@@ -8,8 +8,18 @@
 (function (root) {
   const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB
   const DEFAULT_MAX_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer / chunked buffer upload
+  const MODERATE_PRESSURE_WRITE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB cap under moderate/elevated pressure
+  const LOW_RAM_WRITE_CHUNK_BYTES = 1 * 1024 * 1024; // 1 MiB cap under high/critical pressure
   const DEFAULT_MAX_SCRATCH_BYTES = 16 * 1024 * 1024; // 16 MiB cap for reusable CPU upload scratch
   const DEFAULT_MAX_POOL_BYTES = 64 * 1024 * 1024; // 64 MiB
+  const PRESSURE_IDLE_BUDGET_RATIOS = Object.freeze({
+    normal: 1.0,
+    low: 1.0,
+    moderate: 0.5,
+    elevated: 0.5,
+    high: 0.25,
+    critical: 0.0,
+  });
   const DEFAULT_FRAMES_IN_FLIGHT = 3;
   const DEFAULT_MAX_FRAMES_IN_FLIGHT = DEFAULT_FRAMES_IN_FLIGHT;
   const DEFAULT_MIN_WARM_CHUNKS = 1;
@@ -263,6 +273,59 @@
   }
 
   function noop() {}
+
+  function normalizePressureLevel(level) {
+    if (typeof level !== 'string') {
+      throw new RangeError(
+        `GpuStagingPool pressure level must be 'normal', 'low', 'moderate', 'elevated', 'high', or 'critical', got ${String(level)}`
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(PRESSURE_IDLE_BUDGET_RATIOS, level)) {
+      return level;
+    }
+    const normalized = level.trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(PRESSURE_IDLE_BUDGET_RATIOS, normalized)) {
+      throw new RangeError(
+        `GpuStagingPool pressure level must be 'normal', 'low', 'moderate', 'elevated', 'high', or 'critical', got ${level}`
+      );
+    }
+    return normalized;
+  }
+
+  function resolveDeviceMaxBufferSize(device) {
+    const raw =
+      device &&
+      device.limits &&
+      typeof device.limits.maxBufferSize === 'number' &&
+      Number.isFinite(device.limits.maxBufferSize) &&
+      device.limits.maxBufferSize > 0
+        ? Math.floor(device.limits.maxBufferSize)
+        : 0;
+    return raw > 0 ? raw : null;
+  }
+
+  function safeDestroyGpuBuffer(buffer) {
+    if (!buffer || typeof buffer.destroy !== 'function') {
+      return false;
+    }
+    try {
+      buffer.destroy();
+    } catch (_) {
+      // Destroying a GPUBuffer on a lost or already-destroyed device may throw.
+    }
+    return true;
+  }
+
+  function safeUnmapGpuBuffer(buffer) {
+    if (!buffer || typeof buffer.unmap !== 'function') {
+      return;
+    }
+    try {
+      buffer.unmap();
+    } catch (_) {
+      // Unmapping a GPUBuffer on a lost or already-destroyed device may throw.
+    }
+  }
 
   const MAX_LARGE_SLAB_EMPTY_BUCKETS = 32;
   const MAX_RETIRED_LIST_POOL_SIZE = 8;
@@ -924,6 +987,13 @@
       this._now = now || defaultNowMs;
 
       this._destroyed = false;
+      this._deviceLost = false;
+      this._deviceGeneration = 1;
+      this._pressureLevel = 'normal';
+      this._maxIdleBytes = resolvedMaxPoolBytes;
+      this._effectiveMaxWriteChunkBytes = resolvedMaxWriteChunkBytes;
+      this._lastScratchUseFrame = -1;
+      this._mapAsyncFailures = 0;
       this._currentFrame = -1;
       this._inFrame = false;
       this._frameStartedAtLeastOnce = false;
@@ -1052,6 +1122,13 @@
     _assertNotDestroyed() {
       if (this._destroyed) {
         throw new Error('GpuStagingPool has been destroyed');
+      }
+    }
+
+    _assertDeviceReady() {
+      this._assertNotDestroyed();
+      if (this._deviceLost) {
+        throw new Error('GpuStagingPool device lost; call reset(newDevice) before use');
       }
     }
 
@@ -1195,6 +1272,39 @@
         this._recycledStdQueue.push(chunk);
       }
       this._recycledBytes += chunk.size;
+      if (this._recycledBytes > this._maxIdleBytes) {
+        this._trimIdleBytesInPlace(this._maxIdleBytes, this._pressureLevel === 'critical');
+      }
+    }
+
+    _trimIdleBytesInPlace(targetBytes) {
+      const cap = targetBytes > 0 ? targetBytes : 0;
+      let reclaimedChunks = 0;
+      let reclaimedBytes = 0;
+      while (this._recycledBytes > cap) {
+        const candidate = this._pickBudgetEvictionCandidate();
+        if (!candidate) {
+          break;
+        }
+        const byteSize = candidate.size;
+        const wasLargeSlab = candidate.isLargeSlab;
+        this._destroyChunk(candidate);
+        if (wasLargeSlab) {
+          this._largeSlabEvictions += 1;
+        }
+        this._evictedCount += 1;
+        this._evictedBytes += byteSize;
+        reclaimedChunks += 1;
+        reclaimedBytes += byteSize;
+      }
+      if (reclaimedChunks > 0) {
+        this._reclaimedChunks += reclaimedChunks;
+        this._reclaimedBytes += reclaimedBytes;
+        this._trimmedStagingBytes += reclaimedBytes;
+      }
+      this._reclaimScratch.reclaimedChunks = reclaimedChunks;
+      this._reclaimScratch.reclaimedBytes = reclaimedBytes;
+      return reclaimedBytes;
     }
 
     _enforceLargeSlabCapInto(out) {
@@ -1306,6 +1416,12 @@
 
     _createChunk(byteSize, oversized, slabBucketSize = 0) {
       const allocSize = alignBufferSize(byteSize);
+      const devMaxBufferSize = resolveDeviceMaxBufferSize(this.device);
+      if (devMaxBufferSize !== null && allocSize > devMaxBufferSize) {
+        throw new RangeError(
+          `GpuStagingPool allocation (${allocSize} bytes) exceeds device.limits.maxBufferSize (${devMaxBufferSize} bytes)`
+        );
+      }
       this._ensureBudget(allocSize, byteSize);
 
       const id = this._nextChunkId++;
@@ -1418,8 +1534,7 @@
       }
       this._removeFromInFlight(chunk);
       this._allocatedBytes = Math.max(0, this._allocatedBytes - chunk.size);
-      if (chunk.buffer && typeof chunk.buffer.destroy === 'function') {
-        chunk.buffer.destroy();
+      if (safeDestroyGpuBuffer(chunk.buffer)) {
         this._destroyedBuffers += 1;
       }
     }
@@ -1545,11 +1660,19 @@
     _shrinkIdleOversizedSlabsInto(threshold, out) {
       out.shrunkSlabs = 0;
       out.shrunkBytes = 0;
+      const currentFrame = this._currentFrame < 0 ? 0 : this._currentFrame;
+      if (
+        threshold > 0 &&
+        this._uploadScratch !== null &&
+        this._lastScratchUseFrame >= 0 &&
+        currentFrame - this._lastScratchUseFrame >= threshold
+      ) {
+        this._clearUploadScratch();
+      }
       if (this._recycledOversizedChunks.length === 0 && this._idleLargeSlabCount === 0) {
         return;
       }
 
-      const currentFrame = this._currentFrame < 0 ? 0 : this._currentFrame;
       const candidates = this._evictCandidatesScratch;
       candidates.length = 0;
 
@@ -2135,6 +2258,7 @@
     _beginRemap(chunk) {
       if (
         this._destroyed ||
+        this._deviceLost ||
         chunk.destroyed ||
         this.mode !== STAGING_MODE.MAPPED ||
         chunk.isMapped ||
@@ -2145,35 +2269,87 @@
 
       if (typeof chunk.buffer.mapAsync === 'function') {
         chunk.mapPending = true;
-        const mapPromise = Promise.resolve(chunk.buffer.mapAsync(MAP_MODE.WRITE)).then(
+        const gen = this._deviceGeneration;
+        let rawPromise;
+        try {
+          rawPromise = chunk.buffer.mapAsync(MAP_MODE.WRITE);
+        } catch (_) {
+          chunk.mapPending = false;
+          this._mapAsyncFailures += 1;
+          if (!this._destroyed && !this._deviceLost && !chunk.destroyed && gen === this._deviceGeneration) {
+            this._destroyChunk(chunk);
+          }
+          return;
+        }
+        const mapPromise = Promise.resolve(rawPromise).then(
           () => {
             chunk.mapPending = false;
-            if (this._destroyed || chunk.destroyed) {
+            if (
+              this._destroyed ||
+              this._deviceLost ||
+              chunk.destroyed ||
+              gen !== this._deviceGeneration
+            ) {
+              if (!chunk.destroyed) {
+                safeDestroyGpuBuffer(chunk.buffer);
+              }
               return;
             }
-            chunk.mappedView = new Uint8Array(chunk.buffer.getMappedRange());
-            chunk.isMapped = true;
-            if (chunk.readyToRecycle) {
-              this._moveInFlightToRecycled(chunk);
+            try {
+              chunk.mappedView = new Uint8Array(chunk.buffer.getMappedRange());
+              chunk.isMapped = true;
+              if (chunk.readyToRecycle) {
+                this._moveInFlightToRecycled(chunk);
+              }
+            } catch (_) {
+              chunk.isMapped = false;
+              chunk.mappedView = null;
+              this._mapAsyncFailures += 1;
+              if (!this._destroyed && !this._deviceLost && !chunk.destroyed && gen === this._deviceGeneration) {
+                this._destroyChunk(chunk);
+              }
             }
           },
           () => {
             chunk.mapPending = false;
+            if (
+              this._destroyed ||
+              this._deviceLost ||
+              chunk.destroyed ||
+              gen !== this._deviceGeneration
+            ) {
+              return;
+            }
+            this._mapAsyncFailures += 1;
+            this._destroyChunk(chunk);
           }
         );
         this._pendingMapPromises.add(mapPromise);
-        mapPromise.finally(() => {
-          this._pendingMapPromises.delete(mapPromise);
-        });
+        mapPromise.then(
+          () => {
+            this._pendingMapPromises.delete(mapPromise);
+          },
+          () => {
+            this._pendingMapPromises.delete(mapPromise);
+          }
+        );
       } else if (typeof chunk.buffer.getMappedRange === 'function') {
-        chunk.mappedView = new Uint8Array(chunk.buffer.getMappedRange());
-        chunk.isMapped = true;
+        try {
+          chunk.mappedView = new Uint8Array(chunk.buffer.getMappedRange());
+          chunk.isMapped = true;
+        } catch (_) {
+          chunk.isMapped = false;
+          chunk.mappedView = null;
+          this._mapAsyncFailures += 1;
+          this._destroyChunk(chunk);
+        }
       }
     }
 
     _onWorkDoneChunk(chunk) {
       if (
         this._destroyed ||
+        this._deviceLost ||
         !chunk ||
         chunk.destroyed ||
         chunk.state !== 'inFlight' ||
@@ -2203,8 +2379,8 @@
       }
     }
 
-    _onWorkDone(retiredChunks) {
-      if (!this._destroyed) {
+    _onWorkDone(retiredChunks, gen) {
+      if (!this._destroyed && !this._deviceLost && gen === this._deviceGeneration) {
         for (let i = 0; i < retiredChunks.length; i += 1) {
           this._onWorkDoneChunk(retiredChunks[i]);
         }
@@ -2215,13 +2391,23 @@
     _attachWorkDoneFenceSingle(chunk) {
       if (
         chunk &&
+        !this._deviceLost &&
+        this.device &&
         this.device.queue &&
         typeof this.device.queue.onSubmittedWorkDone === 'function'
       ) {
-        const workDone = this.device.queue.onSubmittedWorkDone();
+        const gen = this._deviceGeneration;
+        let workDone;
+        try {
+          workDone = this.device.queue.onSubmittedWorkDone();
+        } catch (_) {
+          return;
+        }
         if (workDone && typeof workDone.then === 'function') {
           workDone.then(() => {
-            this._onWorkDoneChunk(chunk);
+            if (gen === this._deviceGeneration && !this._deviceLost) {
+              this._onWorkDoneChunk(chunk);
+            }
           }, noop);
         }
       }
@@ -2230,14 +2416,23 @@
     _attachWorkDoneFence(retiredChunks) {
       if (
         retiredChunks.length > 0 &&
+        !this._deviceLost &&
+        this.device &&
         this.device.queue &&
         typeof this.device.queue.onSubmittedWorkDone === 'function'
       ) {
-        const workDone = this.device.queue.onSubmittedWorkDone();
+        const gen = this._deviceGeneration;
+        let workDone;
+        try {
+          workDone = this.device.queue.onSubmittedWorkDone();
+        } catch (_) {
+          this._releaseRetiredList(retiredChunks);
+          return;
+        }
         if (workDone && typeof workDone.then === 'function') {
           workDone.then(
             () => {
-              this._onWorkDone(retiredChunks);
+              this._onWorkDone(retiredChunks, gen);
             },
             () => {
               // Ignore rejected fence (e.g., lost/destroyed device) and reclaim pooled array.
@@ -2263,7 +2458,7 @@
      * @returns {{ frameIndex: number, recycledCount: number, recycledChunks: number, inFlightChunks: number }}
      */
     beginFrame(frameIndex, out) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
 
       let outTarget = null;
       if (out !== undefined && out !== null) {
@@ -2382,15 +2577,13 @@
      */
     prepareSubmit() {
       this._assertNotDestroyed();
-      if (this.mode !== STAGING_MODE.MAPPED) {
+      if (this._deviceLost || this.mode !== STAGING_MODE.MAPPED) {
         return;
       }
       for (let i = 0; i < this._activeChunks.length; i += 1) {
         const chunk = this._activeChunks[i];
         if (!chunk.destroyed && chunk.isMapped) {
-          if (typeof chunk.buffer.unmap === 'function') {
-            chunk.buffer.unmap();
-          }
+          safeUnmapGpuBuffer(chunk.buffer);
           chunk.isMapped = false;
           chunk.mappedView = null;
         }
@@ -2401,7 +2594,7 @@
      * Await any in-progress `GPUBuffer.mapAsync()` operations (useful in `'mapped'` mode).
      */
     async waitForPendingMaps() {
-      while (!this._destroyed && this._pendingMapPromises.size > 0) {
+      while (!this._destroyed && !this._deviceLost && this._pendingMapPromises.size > 0) {
         await Promise.all(Array.from(this._pendingMapPromises));
       }
     }
@@ -2416,6 +2609,9 @@
      */
     release(sliceOrBuffer) {
       this._assertNotDestroyed();
+      if (this._deviceLost) {
+        return false;
+      }
       if (!sliceOrBuffer || typeof sliceOrBuffer !== 'object') {
         return false;
       }
@@ -2438,9 +2634,7 @@
       }
 
       if (this.mode === STAGING_MODE.MAPPED && chunk.isMapped) {
-        if (typeof chunk.buffer.unmap === 'function') {
-          chunk.buffer.unmap();
-        }
+        safeUnmapGpuBuffer(chunk.buffer);
         chunk.isMapped = false;
         chunk.mappedView = null;
       }
@@ -2596,11 +2790,40 @@
         }
         outTarget = out;
       }
+      if (this._deviceLost) {
+        if (outTarget !== null) {
+          outTarget.frameIndex = this._currentFrame < 0 ? 0 : this._currentFrame;
+          outTarget.chunksRetired = 0;
+          outTarget.allocations = 0;
+          outTarget.bytesAllocated = 0;
+          outTarget.bytesUploaded = 0;
+          outTarget.inFlightChunks = 0;
+          outTarget.recycledChunks = 0;
+          outTarget.reclaimedChunks = 0;
+          outTarget.reclaimedBytes = 0;
+          outTarget.shrunkSlabs = 0;
+          outTarget.shrunkBytes = 0;
+          return outTarget;
+        }
+        return {
+          frameIndex: this._currentFrame < 0 ? 0 : this._currentFrame,
+          chunksRetired: 0,
+          allocations: 0,
+          bytesAllocated: 0,
+          bytesUploaded: 0,
+          inFlightChunks: 0,
+          recycledChunks: 0,
+          reclaimedChunks: 0,
+          reclaimedBytes: 0,
+          shrunkSlabs: 0,
+          shrunkBytes: 0,
+        };
+      }
       return this._endFrameInternal(outTarget);
     }
 
     _allocateInternal(byteSize, alignment, outTarget, countZeroAlloc) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       assertPositiveInteger(byteSize, 'byteSize');
       assertPositiveInteger(alignment, 'alignment');
       this._ensureInFrame();
@@ -2825,6 +3048,7 @@
       this._uploadScratchSubView1 = null;
       this._uploadScratchSubLen2 = -1;
       this._uploadScratchSubView2 = null;
+      this._lastScratchUseFrame = -1;
     }
 
     _acquireUploadScratch(requiredBytes) {
@@ -2832,6 +3056,7 @@
         return null;
       }
       if (this._uploadScratch && this._uploadScratch.byteLength >= requiredBytes) {
+        this._lastScratchUseFrame = this._currentFrame < 0 ? 0 : this._currentFrame;
         return this._uploadScratch;
       }
       if (requiredBytes > this.maxScratchBytes) {
@@ -2850,6 +3075,7 @@
       this._uploadScratchSubView1 = null;
       this._uploadScratchSubLen2 = -1;
       this._uploadScratchSubView2 = null;
+      this._lastScratchUseFrame = this._currentFrame < 0 ? 0 : this._currentFrame;
       return scratch;
     }
 
@@ -2879,7 +3105,7 @@
       if (len === 0) {
         return false;
       }
-      const chunkMax = this.maxWriteChunkBytes;
+      const chunkMax = this._effectiveMaxWriteChunkBytes;
       if (len <= chunkMax) {
         this.device.queue.writeBuffer(dstBuffer, dstOffset, bytes);
         return false;
@@ -2913,7 +3139,7 @@
      * @param {object | { out?: object | null } | null} [outOrOptions]
      */
     stageBufferUpload(encoder, dstBuffer, dstOffset, srcBytes, outOrOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       if (!encoder || typeof encoder.copyBufferToBuffer !== 'function') {
         throw new TypeError('stageBufferUpload requires an encoder with copyBufferToBuffer()');
       }
@@ -2964,7 +3190,7 @@
       const copySize = alignBufferSize(src.byteLength);
       const needsPad = copySize !== src.byteLength;
       const fromSab = isSharedBuffer(src.buffer);
-      const chunkMax = this.maxWriteChunkBytes;
+      const chunkMax = this._effectiveMaxWriteChunkBytes;
 
       if (
         this.mode !== STAGING_MODE.MAPPED &&
@@ -3108,7 +3334,7 @@
      * @param {object | { out?: object | null } | null} [outOrOptions]
      */
     stageTextureUpload(encoder, dstTexture, srcBytes, layout, outOrOptions) {
-      this._assertNotDestroyed();
+      this._assertDeviceReady();
       if (!encoder || typeof encoder.copyBufferToTexture !== 'function') {
         throw new TypeError('stageTextureUpload requires an encoder with copyBufferToTexture()');
       }
@@ -3217,7 +3443,7 @@
           );
         }
         const fromSab = isSharedBuffer(src.buffer);
-        const chunkMax = this.maxWriteChunkBytes;
+        const chunkMax = this._effectiveMaxWriteChunkBytes;
         if (alignedBytesPerRow === unalignedBytesPerRow) {
           if (!fromSab) {
             const payload = src.byteLength === stagedBytes ? src : src.subarray(0, stagedBytes);
@@ -3374,6 +3600,243 @@
           : 0;
       this._clearUploadScratch();
       return released;
+    }
+
+    /**
+     * Zero-allocation O(1) measurement of trimmable idle staging bytes (recycled GPU
+     * staging buffers + reusable CPU upload scratch). Never includes active or in-flight chunks.
+     *
+     * @returns {number}
+     */
+    getTrimmableBytes() {
+      if (this._destroyed || this._deviceLost) {
+        return 0;
+      }
+      const recycled = this._recycledBytes > 0 ? this._recycledBytes : 0;
+      const scratch =
+        this._uploadScratch && typeof this._uploadScratch.byteLength === 'number'
+          ? this._uploadScratch.byteLength
+          : 0;
+      return recycled + scratch;
+    }
+
+    /**
+     * Losslessly trim idle recycled staging GPUBuffers (calling `.destroy()` on each evicted
+     * buffer so Chrome's GPU process releases underlying D3D12/Vulkan heaps) and reusable CPU
+     * upload scratch down to `targetBytes`. Never touches active or in-flight uploads.
+     *
+     * @param {number} [targetBytes=0]
+     * @param {{ level?: string, reclaimCompletedFirst?: boolean }} [options]
+     * @returns {{ reclaimedChunks: number, reclaimedSlabs: number, reclaimedBytes: number, scratchBytesReclaimed: number, remainingIdleBytes: number }}
+     */
+    trimToBytes(targetBytes = 0, options = null) {
+      if (this._destroyed || this._deviceLost) {
+        return {
+          reclaimedChunks: 0,
+          reclaimedSlabs: 0,
+          reclaimedBytes: 0,
+          scratchBytesReclaimed: 0,
+          remainingIdleBytes: 0,
+        };
+      }
+      const target =
+        typeof targetBytes === 'number' && Number.isFinite(targetBytes) && targetBytes > 0
+          ? Math.floor(targetBytes)
+          : 0;
+      const opts = options && typeof options === 'object' ? options : null;
+      const reclaimCompletedFirst = !(opts && opts.reclaimCompletedFirst === false);
+      const level =
+        opts && typeof opts.level === 'string'
+          ? normalizePressureLevel(opts.level)
+          : target === 0
+            ? 'critical'
+            : 'moderate';
+
+      if (reclaimCompletedFirst) {
+        this._reclaimCompletedInFlight(false);
+      }
+
+      const effectiveTarget = level === 'critical' ? 0 : target;
+      const gpuReclaimed = this._trimIdleBytesInPlace(effectiveTarget);
+      const reclaimedChunks = this._reclaimScratch.reclaimedChunks;
+
+      let scratchBytesReclaimed = 0;
+      const scratchBytes =
+        this._uploadScratch && typeof this._uploadScratch.byteLength === 'number'
+          ? this._uploadScratch.byteLength
+          : 0;
+      if (
+        scratchBytes > 0 &&
+        (effectiveTarget === 0 || this._recycledBytes + scratchBytes > effectiveTarget)
+      ) {
+        scratchBytesReclaimed = this.trimScratch();
+        this._trimmedStagingBytes += scratchBytesReclaimed;
+      }
+
+      const totalReclaimed = gpuReclaimed + scratchBytesReclaimed;
+      return {
+        reclaimedChunks,
+        reclaimedSlabs: reclaimedChunks,
+        reclaimedBytes: totalReclaimed,
+        scratchBytesReclaimed,
+        remainingIdleBytes: this.getTrimmableBytes(),
+      };
+    }
+
+    /**
+     * Update the pool's pressure tier, idle retention byte ceiling, and chunked writeBuffer
+     * ceiling without running an immediate trim pass.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'elevated' | 'high' | 'critical'} level
+     * @param {{ targetMaxBytes?: number }} [options]
+     */
+    setPressureLevel(level, options = null) {
+      const normalized = normalizePressureLevel(level);
+      const opts = options && typeof options === 'object' ? options : null;
+      this._pressureLevel = normalized;
+      const ratio = PRESSURE_IDLE_BUDGET_RATIOS[normalized];
+      const nextIdleCap =
+        opts && typeof opts.targetMaxBytes === 'number' && Number.isFinite(opts.targetMaxBytes) && opts.targetMaxBytes >= 0
+          ? Math.min(this.maxPoolBytes, Math.floor(opts.targetMaxBytes))
+          : Math.floor(this.maxPoolBytes * ratio);
+      this._maxIdleBytes = nextIdleCap;
+
+      if (normalized === 'normal' || normalized === 'low') {
+        this._effectiveMaxWriteChunkBytes = this.maxWriteChunkBytes;
+      } else if (normalized === 'moderate' || normalized === 'elevated') {
+        this._effectiveMaxWriteChunkBytes = Math.min(
+          this.maxWriteChunkBytes,
+          MODERATE_PRESSURE_WRITE_CHUNK_BYTES
+        );
+      } else {
+        this._effectiveMaxWriteChunkBytes = Math.min(
+          this.maxWriteChunkBytes,
+          LOW_RAM_WRITE_CHUNK_BYTES
+        );
+      }
+      return normalized;
+    }
+
+    /**
+     * React to memory pressure by tightening idle retention and write-chunk caps, then
+     * immediately destroying excess idle GPUBuffers and scratch down to the tier budget.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'elevated' | 'high' | 'critical'} level
+     * @param {{ targetMaxBytes?: number, reclaimCompletedFirst?: boolean }} [options]
+     */
+    onMemoryPressure(level, options = null) {
+      const normalized = this.setPressureLevel(level, options);
+      if (this._destroyed || this._deviceLost) {
+        return {
+          level: normalized,
+          maxIdleBytes: this._maxIdleBytes,
+          maxWriteChunkBytes: this._effectiveMaxWriteChunkBytes,
+          reclaimedChunks: 0,
+          reclaimedSlabs: 0,
+          reclaimedBytes: 0,
+          scratchBytesReclaimed: 0,
+          remainingIdleBytes: 0,
+        };
+      }
+      if (
+        (normalized === 'normal' || normalized === 'low') &&
+        this._recycledBytes <= this._maxIdleBytes
+      ) {
+        return {
+          level: normalized,
+          maxIdleBytes: this._maxIdleBytes,
+          maxWriteChunkBytes: this._effectiveMaxWriteChunkBytes,
+          reclaimedChunks: 0,
+          reclaimedSlabs: 0,
+          reclaimedBytes: 0,
+          scratchBytesReclaimed: 0,
+          remainingIdleBytes: this.getTrimmableBytes(),
+        };
+      }
+      const res = this.trimToBytes(this._maxIdleBytes, {
+        level: normalized,
+        reclaimCompletedFirst: !(options && options.reclaimCompletedFirst === false),
+      });
+      res.level = normalized;
+      res.maxIdleBytes = this._maxIdleBytes;
+      res.maxWriteChunkBytes = this._effectiveMaxWriteChunkBytes;
+      return res;
+    }
+
+    _releaseAllBuffersAndState() {
+      this._deviceGeneration += 1;
+      const toDestroy = this._evictCandidatesScratch;
+      toDestroy.length = 0;
+      for (const chunk of this._allChunks) {
+        toDestroy.push(chunk);
+      }
+      for (let i = 0; i < toDestroy.length; i += 1) {
+        this._destroyChunk(toDestroy[i]);
+      }
+      toDestroy.length = 0;
+
+      this._allChunks.clear();
+      this._chunkByBuffer.clear();
+      this._largeSlabBuckets.clear();
+      this._idleLargeSlabCount = 0;
+      this._recycledBytes = 0;
+      this._largeSlabBytes = 0;
+      this._pendingMapPromises.clear();
+      this._activeChunks.length = 0;
+      this._recycledStdQueue.clear();
+      this._recycledOversizedChunks.length = 0;
+      this._inFlightQueue.clear();
+      this._gpuDoneInFlightCount = 0;
+      this._currentChunk = null;
+      this._clearUploadScratch();
+      this._retiredListPool.length = 0;
+      this._internalSliceScratch.buffer = null;
+      this._internalSliceScratch.view = undefined;
+      this._texCopySource.buffer = null;
+      this._texCopyDest.texture = null;
+      this._texCopyDestWithAspect.texture = null;
+      this._allocatedBytes = 0;
+      this._inFrame = false;
+      this._frameAllocations = 0;
+      this._frameBytesAllocated = 0;
+      this._frameBytesUploaded = 0;
+    }
+
+    /**
+     * Safely handle WebGPU device loss: invalidate any in-flight `mapAsync` or
+     * `onSubmittedWorkDone` callbacks via generation bump, destroy all tracked GPUBuffers
+     * without throwing, and release CPU scratch. The pool remains recoverable via `reset(newDevice)`.
+     */
+    onDeviceLost() {
+      if (this._destroyed) {
+        return;
+      }
+      this._deviceLost = true;
+      this._releaseAllBuffersAndState();
+    }
+
+    /**
+     * Reset all pooled GPUBuffers and frame queues (optionally rebinding a fresh `GPUDevice`
+     * after device loss). Invalidates any in-flight `mapAsync` / fence callbacks from the
+     * previous generation so they never mutate post-reset state or leak stale buffers.
+     *
+     * @param {GPUDevice} [newDevice]
+     */
+    reset(newDevice) {
+      this._assertNotDestroyed();
+      if (newDevice !== undefined) {
+        if (!newDevice || typeof newDevice.createBuffer !== 'function') {
+          throw new TypeError('GpuStagingPool.reset(newDevice) requires a WebGPU device with createBuffer()');
+        }
+        this.device = newDevice;
+      }
+      this._deviceLost = false;
+      this._releaseAllBuffersAndState();
+      this._currentFrame = -1;
+      this._frameStartedAtLeastOnce = false;
+      this._pressureLevel = 'normal';
+      this._maxIdleBytes = this.maxPoolBytes;
+      this._effectiveMaxWriteChunkBytes = this.maxWriteChunkBytes;
     }
 
     /**
@@ -3562,7 +4025,11 @@
         chunkedWrites: sanitizeNonNegativeCounter(this._chunkedWrites),
         trimmedStagingBytes: sanitizeNonNegativeCounter(this._trimmedStagingBytes),
         destroyedBuffers: sanitizeNonNegativeCounter(this._destroyedBuffers),
-        maxWriteChunkBytes: this.maxWriteChunkBytes,
+        maxWriteChunkBytes: this._effectiveMaxWriteChunkBytes,
+        pressureLevel: this._pressureLevel,
+        maxIdleBytes: this._maxIdleBytes,
+        mapAsyncFailures: sanitizeNonNegativeCounter(this._mapAsyncFailures),
+        deviceLost: this._deviceLost,
         destroyed: this._destroyed,
       };
     }
@@ -3605,6 +4072,7 @@
       this._chunkedWrites = 0;
       this._trimmedStagingBytes = 0;
       this._destroyedBuffers = 0;
+      this._mapAsyncFailures = 0;
       this._framesCompleted = 0;
       this._lastFrameBytesUploaded = 0;
       this._peakFrameBytesUploaded = 0;
@@ -3625,42 +4093,19 @@
         return;
       }
       this._destroyed = true;
-
-      for (const chunk of Array.from(this._allChunks)) {
-        this._destroyChunk(chunk);
-      }
-
-      this._allChunks.clear();
-      this._chunkByBuffer.clear();
-      this._largeSlabBuckets.clear();
-      this._idleLargeSlabCount = 0;
-      this._recycledBytes = 0;
-      this._largeSlabBytes = 0;
-      this._pendingMapPromises.clear();
-      this._activeChunks.length = 0;
-      this._recycledStdQueue.clear();
-      this._recycledOversizedChunks.length = 0;
-      this._inFlightQueue.clear();
-      this._gpuDoneInFlightCount = 0;
-      this._currentChunk = null;
-      this._clearUploadScratch();
-      this._evictCandidatesScratch.length = 0;
-      this._retiredListPool.length = 0;
-      this._internalSliceScratch.buffer = null;
-      this._internalSliceScratch.view = undefined;
-      this._texCopySource.buffer = null;
-      this._texCopyDest.texture = null;
-      this._texCopyDestWithAspect.texture = null;
-      this._allocatedBytes = 0;
-      this._inFrame = false;
+      this._deviceLost = false;
+      this._releaseAllBuffersAndState();
     }
   }
 
   const exportsObj = Object.freeze({
     DEFAULT_CHUNK_SIZE,
     DEFAULT_MAX_WRITE_CHUNK_BYTES,
+    MODERATE_PRESSURE_WRITE_CHUNK_BYTES,
+    LOW_RAM_WRITE_CHUNK_BYTES,
     DEFAULT_MAX_SCRATCH_BYTES,
     DEFAULT_MAX_POOL_BYTES,
+    PRESSURE_IDLE_BUDGET_RATIOS,
     DEFAULT_FRAMES_IN_FLIGHT,
     DEFAULT_MAX_FRAMES_IN_FLIGHT,
     DEFAULT_MIN_WARM_CHUNKS,

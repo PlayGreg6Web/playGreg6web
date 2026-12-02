@@ -792,6 +792,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     };
   }
 
+  function isPlaneAlive(plane) {
+    return (
+      plane !== null &&
+      plane.texture !== null &&
+      plane.texture !== undefined &&
+      plane.texture.destroyed !== true
+    );
+  }
+
   function destroyPlaneResource(plane) {
     if (
       plane &&
@@ -799,7 +808,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       plane.texture &&
       typeof plane.texture.destroy === 'function'
     ) {
-      plane.texture.destroy();
+      try {
+        plane.texture.destroy();
+      } catch {
+        // Ignore errors from already-lost or destroyed GPU textures during teardown.
+      }
     }
   }
 
@@ -862,7 +875,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       if (!device || typeof device.createTexture !== 'function') {
         throw new TypeError('BinkVideoPresenter requires a WebGPU device with createTexture()');
       }
-      if (typeof presentationFormat !== 'string' || presentationFormat.length === 0) {
+      if (typeof presentationFormat !== 'string' || presentationFormat.trim().length === 0) {
         throw new TypeError('presentationFormat must be a non-empty string');
       }
       if (
@@ -921,7 +934,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       }
 
       this._device = device;
-      this._presentationFormat = presentationFormat;
+      this._presentationFormat = presentationFormat.trim();
       this._stagingPool = stagingPool || null;
       this._allowUnalignedDirectUpload = Boolean(allowUnalignedDirectUpload);
       this._allowSharedDirectUpload = Boolean(allowSharedDirectUpload);
@@ -1398,13 +1411,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     _releasePipelineResources() {
       if (this._dummyTexture && typeof this._dummyTexture.destroy === 'function') {
-        this._dummyTexture.destroy();
+        try {
+          this._dummyTexture.destroy();
+        } catch {
+          // Ignore errors from already-lost or destroyed GPU textures during teardown.
+        }
       }
       this._dummyTexture = null;
       this._dummyTextureView = null;
 
       if (this._uniformBuffer && typeof this._uniformBuffer.destroy === 'function') {
-        this._uniformBuffer.destroy();
+        try {
+          this._uniformBuffer.destroy();
+        } catch {
+          // Ignore errors from already-lost or destroyed GPU buffers during teardown.
+        }
       }
       this._uniformBuffer = null;
       this._bindGroupUniformBufferRef = null;
@@ -1437,6 +1458,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         this._destroyAllSlots();
         this._activeSlotIndex = 0;
         this._activePlaneSlot = 0;
+        this._hasFrame = false;
+        this._unpresentedFrame = false;
         this._resizeCount += 1;
         this._planeReallocations += 1;
         if (this._pixelFormat !== format) {
@@ -1465,7 +1488,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const isPackedRgb =
         format === BINK_PIXEL_FORMAT.RGBA8 || format === BINK_PIXEL_FORMAT.BGRA8;
       const rgbaHasRequiredUsage =
-        slot.rgba !== null &&
+        isPlaneAlive(slot.rgba) &&
         !slot.rgba.external &&
         ((slot.rgba.usage || 0) & requiredExtraUsage) === requiredExtraUsage;
 
@@ -1476,11 +1499,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         (isPackedRgb
           ? rgbaHasRequiredUsage
           : format === BINK_PIXEL_FORMAT.NV12
-            ? slot.y !== null && slot.uv !== null
-            : slot.y !== null &&
-              slot.u !== null &&
-              slot.v !== null &&
-              (format !== BINK_PIXEL_FORMAT.YUVA420P || slot.a !== null));
+            ? isPlaneAlive(slot.y) && isPlaneAlive(slot.uv)
+            : isPlaneAlive(slot.y) &&
+              isPlaneAlive(slot.u) &&
+              isPlaneAlive(slot.v) &&
+              (format !== BINK_PIXEL_FORMAT.YUVA420P || isPlaneAlive(slot.a)));
 
       if (matches) {
         return slot;
@@ -1488,55 +1511,60 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
       destroySlotResources(slot);
 
-      if (isPackedRgb) {
-        const texFormat = format === BINK_PIXEL_FORMAT.BGRA8 ? 'bgra8unorm' : 'rgba8unorm';
-        slot.rgba = this._createPlaneTexture(
-          width,
-          height,
-          texFormat,
-          `playgta6-bink-${format}-slot${slotIndex}`,
-          requiredExtraUsage
-        );
-      } else if (format === BINK_PIXEL_FORMAT.NV12) {
-        slot.y = this._createPlaneTexture(
-          width,
-          height,
-          'r8unorm',
-          `playgta6-bink-y-slot${slotIndex}`
-        );
-        slot.uv = this._createPlaneTexture(
-          uvWidth,
-          uvHeight,
-          'rg8unorm',
-          `playgta6-bink-uv-slot${slotIndex}`
-        );
-      } else {
-        slot.y = this._createPlaneTexture(
-          width,
-          height,
-          'r8unorm',
-          `playgta6-bink-y-slot${slotIndex}`
-        );
-        slot.u = this._createPlaneTexture(
-          uvWidth,
-          uvHeight,
-          'r8unorm',
-          `playgta6-bink-u-slot${slotIndex}`
-        );
-        slot.v = this._createPlaneTexture(
-          uvWidth,
-          uvHeight,
-          'r8unorm',
-          `playgta6-bink-v-slot${slotIndex}`
-        );
-        if (format === BINK_PIXEL_FORMAT.YUVA420P) {
-          slot.a = this._createPlaneTexture(
+      try {
+        if (isPackedRgb) {
+          const texFormat = format === BINK_PIXEL_FORMAT.BGRA8 ? 'bgra8unorm' : 'rgba8unorm';
+          slot.rgba = this._createPlaneTexture(
+            width,
+            height,
+            texFormat,
+            `playgta6-bink-${format}-slot${slotIndex}`,
+            requiredExtraUsage
+          );
+        } else if (format === BINK_PIXEL_FORMAT.NV12) {
+          slot.y = this._createPlaneTexture(
             width,
             height,
             'r8unorm',
-            `playgta6-bink-a-slot${slotIndex}`
+            `playgta6-bink-y-slot${slotIndex}`
           );
+          slot.uv = this._createPlaneTexture(
+            uvWidth,
+            uvHeight,
+            'rg8unorm',
+            `playgta6-bink-uv-slot${slotIndex}`
+          );
+        } else {
+          slot.y = this._createPlaneTexture(
+            width,
+            height,
+            'r8unorm',
+            `playgta6-bink-y-slot${slotIndex}`
+          );
+          slot.u = this._createPlaneTexture(
+            uvWidth,
+            uvHeight,
+            'r8unorm',
+            `playgta6-bink-u-slot${slotIndex}`
+          );
+          slot.v = this._createPlaneTexture(
+            uvWidth,
+            uvHeight,
+            'r8unorm',
+            `playgta6-bink-v-slot${slotIndex}`
+          );
+          if (format === BINK_PIXEL_FORMAT.YUVA420P) {
+            slot.a = this._createPlaneTexture(
+              width,
+              height,
+              'r8unorm',
+              `playgta6-bink-a-slot${slotIndex}`
+            );
+          }
         }
+      } catch (err) {
+        destroySlotResources(slot);
+        throw err;
       }
 
       this._textureGeneration += 1;
@@ -1603,6 +1631,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           this._activePlaneSlot = 0;
           this._hasFrame = false;
           this._unpresentedFrame = false;
+          this._lastAdvanceMs = null;
+          this._lastPresentMs = null;
         },
         () => {
           // Ignore rejected device.lost promises cleanly.
@@ -2020,15 +2050,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
      * `queue.copyExternalImageToTexture`) directly into the active slot without taking
      * destroy ownership, so GPU-only external images render real pixels without CPU readback.
      */
-    bindExternalTexture(texture, width, height, format = BINK_PIXEL_FORMAT.RGBA8) {
+    bindExternalTexture(texture, width, height, format = undefined) {
       this._assertNotDestroyed();
       if (!texture || typeof texture !== 'object') {
         throw new TypeError('bindExternalTexture expects a GPUTexture object');
       }
       assertPositiveInteger(width, 'width');
       assertPositiveInteger(height, 'height');
-      const pixelFormat =
-        format === BINK_PIXEL_FORMAT.BGRA8 ? BINK_PIXEL_FORMAT.BGRA8 : BINK_PIXEL_FORMAT.RGBA8;
+      const isBgra =
+        format === BINK_PIXEL_FORMAT.BGRA8 ||
+        format === 'bgra8unorm' ||
+        (format === undefined && texture.format === 'bgra8unorm');
+      const pixelFormat = isBgra ? BINK_PIXEL_FORMAT.BGRA8 : BINK_PIXEL_FORMAT.RGBA8;
+
+      if (this._bindGroupCacheDevice !== this._device) {
+        this._destroyAllSlots();
+        this._releasePipelineResources();
+        this._bindGroupCacheDevice = this._device;
+      }
 
       const uploadStartMs = this._now();
       if (this._unpresentedFrame) {
@@ -2039,7 +2078,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const slot = this._slots[writeSlotIndex];
       const texFormat = pixelFormat === BINK_PIXEL_FORMAT.BGRA8 ? 'bgra8unorm' : 'rgba8unorm';
       const sameExternalSlot =
-        slot.rgba !== null &&
+        isPlaneAlive(slot.rgba) &&
         slot.rgba.external === true &&
         slot.rgba.texture === texture &&
         slot.format === pixelFormat &&
@@ -2305,90 +2344,104 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const slot = this._ensureSlotTextures(writeSlotIndex, format, width, height);
       this._dropPendingUploadsForSlot(writeSlotIndex);
 
-      const preparedY = this._preparePlaneForUpload(
-        ySrc,
-        width,
-        height,
-        resolvedYStride,
-        'Y plane',
-        true
-      );
-      const yBytesPerRow = preparedY.bytesPerRow;
-      const yTotalBytes = preparedY.totalBytes;
-      const yPadded = preparedY.padded;
-      this._uploadPlane(
-        writeSlotIndex,
-        slot.y.texture,
-        preparedY,
-        width,
-        height,
-        commandEncoder,
-        false
-      );
-
-      const preparedU = this._preparePlaneForUpload(
-        uSrc,
-        uvWidth,
-        uvHeight,
-        resolvedUStride,
-        'U plane',
-        true
-      );
-      const uBytesPerRow = preparedU.bytesPerRow;
-      const uTotalBytes = preparedU.totalBytes;
-      const uPadded = preparedU.padded;
-      this._uploadPlane(
-        writeSlotIndex,
-        slot.u.texture,
-        preparedU,
-        uvWidth,
-        uvHeight,
-        commandEncoder,
-        true
-      );
-
-      const preparedV = this._preparePlaneForUpload(
-        vSrc,
-        uvWidth,
-        uvHeight,
-        resolvedVStride,
-        'V plane',
-        true
-      );
-      const vTotalBytes = preparedV.totalBytes;
-      const vPadded = preparedV.padded;
-      this._uploadPlane(
-        writeSlotIndex,
-        slot.v.texture,
-        preparedV,
-        uvWidth,
-        uvHeight,
-        commandEncoder,
-        true
-      );
-
+      let yBytesPerRow = 0;
+      let yTotalBytes = 0;
+      let yPadded = false;
+      let uBytesPerRow = 0;
+      let uTotalBytes = 0;
+      let uPadded = false;
+      let vTotalBytes = 0;
+      let vPadded = false;
       let aBytesPerRow = null;
       let aTotalBytes = 0;
-      if (hasAlpha && aSrc) {
-        const preparedA = this._preparePlaneForUpload(
-          aSrc,
+
+      try {
+        const preparedY = this._preparePlaneForUpload(
+          ySrc,
           width,
           height,
-          resolvedAStride,
-          'A plane',
+          resolvedYStride,
+          'Y plane',
           true
         );
-        aBytesPerRow = preparedA.bytesPerRow;
-        aTotalBytes = preparedA.totalBytes;
+        yBytesPerRow = preparedY.bytesPerRow;
+        yTotalBytes = preparedY.totalBytes;
+        yPadded = preparedY.padded;
         this._uploadPlane(
           writeSlotIndex,
-          slot.a.texture,
-          preparedA,
+          slot.y.texture,
+          preparedY,
           width,
           height,
           commandEncoder,
           false
         );
+
+        const preparedU = this._preparePlaneForUpload(
+          uSrc,
+          uvWidth,
+          uvHeight,
+          resolvedUStride,
+          'U plane',
+          true
+        );
+        uBytesPerRow = preparedU.bytesPerRow;
+        uTotalBytes = preparedU.totalBytes;
+        uPadded = preparedU.padded;
+        this._uploadPlane(
+          writeSlotIndex,
+          slot.u.texture,
+          preparedU,
+          uvWidth,
+          uvHeight,
+          commandEncoder,
+          true
+        );
+
+        const preparedV = this._preparePlaneForUpload(
+          vSrc,
+          uvWidth,
+          uvHeight,
+          resolvedVStride,
+          'V plane',
+          true
+        );
+        vTotalBytes = preparedV.totalBytes;
+        vPadded = preparedV.padded;
+        this._uploadPlane(
+          writeSlotIndex,
+          slot.v.texture,
+          preparedV,
+          uvWidth,
+          uvHeight,
+          commandEncoder,
+          true
+        );
+
+        if (hasAlpha && aSrc) {
+          const preparedA = this._preparePlaneForUpload(
+            aSrc,
+            width,
+            height,
+            resolvedAStride,
+            'A plane',
+            true
+          );
+          aBytesPerRow = preparedA.bytesPerRow;
+          aTotalBytes = preparedA.totalBytes;
+          this._uploadPlane(
+            writeSlotIndex,
+            slot.a.texture,
+            preparedA,
+            width,
+            height,
+            commandEncoder,
+            false
+          );
+        }
+      } catch (err) {
+        this._dropPendingUploadsForSlot(writeSlotIndex);
+        throw err;
       }
 
       const uploadMs = this._recordUploadDuration(uploadStartMs, this._now());
@@ -2518,47 +2571,59 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const slot = this._ensureSlotTextures(writeSlotIndex, BINK_PIXEL_FORMAT.NV12, width, height);
       this._dropPendingUploadsForSlot(writeSlotIndex);
 
-      const preparedY = this._preparePlaneForUpload(
-        ySrc,
-        width,
-        height,
-        resolvedYStride,
-        'Y plane',
-        true
-      );
-      const yBytesPerRow = preparedY.bytesPerRow;
-      const yTotalBytes = preparedY.totalBytes;
-      const yPadded = preparedY.padded;
-      this._uploadPlane(
-        writeSlotIndex,
-        slot.y.texture,
-        preparedY,
-        width,
-        height,
-        commandEncoder,
-        false
-      );
+      let yBytesPerRow = 0;
+      let yTotalBytes = 0;
+      let yPadded = false;
+      let uvBytesPerRow = 0;
+      let uvTotalBytes = 0;
+      let uvPadded = false;
 
-      const preparedUv = this._preparePlaneForUpload(
-        uvSrc,
-        uvTightRowBytes,
-        uvHeight,
-        resolvedUvStride,
-        'UV plane',
-        true
-      );
-      const uvBytesPerRow = preparedUv.bytesPerRow;
-      const uvTotalBytes = preparedUv.totalBytes;
-      const uvPadded = preparedUv.padded;
-      this._uploadPlane(
-        writeSlotIndex,
-        slot.uv.texture,
-        preparedUv,
-        uvWidth,
-        uvHeight,
-        commandEncoder,
-        true
-      );
+      try {
+        const preparedY = this._preparePlaneForUpload(
+          ySrc,
+          width,
+          height,
+          resolvedYStride,
+          'Y plane',
+          true
+        );
+        yBytesPerRow = preparedY.bytesPerRow;
+        yTotalBytes = preparedY.totalBytes;
+        yPadded = preparedY.padded;
+        this._uploadPlane(
+          writeSlotIndex,
+          slot.y.texture,
+          preparedY,
+          width,
+          height,
+          commandEncoder,
+          false
+        );
+
+        const preparedUv = this._preparePlaneForUpload(
+          uvSrc,
+          uvTightRowBytes,
+          uvHeight,
+          resolvedUvStride,
+          'UV plane',
+          true
+        );
+        uvBytesPerRow = preparedUv.bytesPerRow;
+        uvTotalBytes = preparedUv.totalBytes;
+        uvPadded = preparedUv.padded;
+        this._uploadPlane(
+          writeSlotIndex,
+          slot.uv.texture,
+          preparedUv,
+          uvWidth,
+          uvHeight,
+          commandEncoder,
+          true
+        );
+      } catch (err) {
+        this._dropPendingUploadsForSlot(writeSlotIndex);
+        throw err;
+      }
 
       const uploadMs = this._recordUploadDuration(uploadStartMs, this._now());
 
@@ -2637,22 +2702,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       }
       if (
         format === BINK_PIXEL_FORMAT.BGRA8 ||
+        format === 'bgra8unorm' ||
         format === BINK_PIXEL_FORMAT.RGBA8 ||
+        format === 'rgba8unorm' ||
         (!format && (frame.rgba || frame.bgra || frame.data))
       ) {
         const opts = this._rgbaUploadOptionsScratch;
         opts.strideBytes = frame.strideBytes;
         opts.commandEncoder = frame.commandEncoder || frame.encoder || null;
-        opts.format =
-          format === BINK_PIXEL_FORMAT.BGRA8
-            ? BINK_PIXEL_FORMAT.BGRA8
-            : BINK_PIXEL_FORMAT.RGBA8;
-        return this.uploadRgbaFrame(
-          frame.bgra || frame.rgba || frame.data,
-          frame.width,
-          frame.height,
-          opts
-        );
+        const isBgra =
+          format === BINK_PIXEL_FORMAT.BGRA8 ||
+          format === 'bgra8unorm' ||
+          (!format && Boolean(frame.bgra) && !frame.rgba);
+        opts.format = isBgra ? BINK_PIXEL_FORMAT.BGRA8 : BINK_PIXEL_FORMAT.RGBA8;
+        const pixelBytes = isBgra
+          ? frame.bgra || frame.data || frame.rgba
+          : frame.rgba || frame.data || frame.bgra;
+        try {
+          return this.uploadRgbaFrame(pixelBytes, frame.width, frame.height, opts);
+        } finally {
+          opts.commandEncoder = null;
+        }
       }
       validatePixelFormat(format);
       throw new TypeError('uploadFrame could not determine pixel format from frame descriptor');
@@ -2919,6 +2989,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       return bindGroup;
     }
 
+    _isSlotReadyForPresent(slot) {
+      if (!slot || !slot.format) {
+        return false;
+      }
+      if (slot.format === BINK_PIXEL_FORMAT.RGBA8 || slot.format === BINK_PIXEL_FORMAT.BGRA8) {
+        return isPlaneAlive(slot.rgba);
+      }
+      if (slot.format === BINK_PIXEL_FORMAT.NV12) {
+        return isPlaneAlive(slot.y) && isPlaneAlive(slot.uv);
+      }
+      if (slot.format === BINK_PIXEL_FORMAT.YUVA420P) {
+        return (
+          isPlaneAlive(slot.y) &&
+          isPlaneAlive(slot.u) &&
+          isPlaneAlive(slot.v) &&
+          isPlaneAlive(slot.a)
+        );
+      }
+      return isPlaneAlive(slot.y) && isPlaneAlive(slot.u) && isPlaneAlive(slot.v);
+    }
+
     _ensureSlotBindGroup(slotIndex) {
       const slot = this._slots[slotIndex];
       const isPackedRgb =
@@ -3073,7 +3164,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
       const pass = commandEncoder.beginRenderPass(renderPassDesc);
 
-      if (!this._hasFrame) {
+      const activeSlot = this._slots[this._activeSlotIndex];
+      if (!this._hasFrame || !this._isSlotReadyForPresent(activeSlot)) {
+        if (this._hasFrame) {
+          this._hasFrame = false;
+          this._unpresentedFrame = false;
+        }
         pass.end();
         const res = this._presentResultScratch;
         res.presented = false;
@@ -3103,17 +3199,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       pass.setPipeline(this._pipeline);
       pass.setViewport(viewport.x, viewport.y, viewport.width, viewport.height, 0, 1);
       if (typeof pass.setScissorRect === 'function') {
-        const sx = Math.max(0, Math.floor(viewport.x));
-        const sy = Math.max(0, Math.floor(viewport.y));
-        const sw = Math.max(
-          1,
-          Math.min(Math.floor(dstWidth) - sx, Math.ceil(viewport.x + viewport.width) - sx)
-        );
-        const sh = Math.max(
-          1,
-          Math.min(Math.floor(dstHeight) - sy, Math.ceil(viewport.y + viewport.height) - sy)
-        );
-        pass.setScissorRect(sx, sy, sw, sh);
+        const maxDstW = Math.floor(dstWidth);
+        const maxDstH = Math.floor(dstHeight);
+        if (maxDstW >= 1 && maxDstH >= 1) {
+          const sx = Math.min(maxDstW - 1, Math.max(0, Math.floor(viewport.x)));
+          const sy = Math.min(maxDstH - 1, Math.max(0, Math.floor(viewport.y)));
+          const sw = Math.max(
+            1,
+            Math.min(maxDstW - sx, Math.ceil(viewport.x + viewport.width) - sx)
+          );
+          const sh = Math.max(
+            1,
+            Math.min(maxDstH - sy, Math.ceil(viewport.y + viewport.height) - sy)
+          );
+          pass.setScissorRect(sx, sy, sw, sh);
+        }
       }
       pass.setBindGroup(0, bindGroup);
       pass.draw(3, 1, 0, 0);
@@ -3192,6 +3292,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._releasePipelineResources();
       this._clearScratchRefs();
       this._resetExternalTextureViews();
+      this._sharedDirectQueue = null;
+      this._sharedDirectSupported = null;
       this._device = newDevice;
       this._bindGroupCacheDevice = newDevice;
       this._hookedDevice = null;

@@ -41,6 +41,7 @@
   ]);
   const MAX_RESOLVED_URL_CACHE = 256;
   const MAX_NORMALIZED_KEY_CACHE = 256;
+  const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
   const EMPTY_OBJ = Object.freeze({});
   const NOOP_FALSE = () => false;
   const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -135,37 +136,37 @@
   }
 
   function isSharedArrayBuffer(value) {
-    const env = getEnvHelpers();
-    if (env && typeof env.isSharedArrayBuffer === 'function') {
-      return env.isSharedArrayBuffer(value);
+    if (!value || typeof value !== 'object') {
+      return false;
     }
-    return Boolean(
-      value &&
-        typeof value === 'object' &&
-        ((typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
-          Object.prototype.toString.call(value) === '[object SharedArrayBuffer]'),
-    );
+    if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+      return true;
+    }
+    if (value instanceof ArrayBuffer) {
+      return false;
+    }
+    return Object.prototype.toString.call(value) === '[object SharedArrayBuffer]';
   }
 
   function isTransferableArrayBuffer(value) {
-    const env = getEnvHelpers();
-    if (env && typeof env.isTransferableArrayBuffer === 'function') {
-      return env.isTransferableArrayBuffer(value);
+    if (!value || typeof value !== 'object') {
+      return false;
     }
-    return Boolean(
-      value &&
-        typeof value === 'object' &&
-        !isSharedArrayBuffer(value) &&
-        (value instanceof ArrayBuffer ||
-          Object.prototype.toString.call(value) === '[object ArrayBuffer]'),
-    );
+    if (value instanceof ArrayBuffer) {
+      return true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+      return false;
+    }
+    return Object.prototype.toString.call(value) === '[object ArrayBuffer]';
   }
 
   function toTransferableArrayBuffer(bytes) {
     if (!bytes) return null;
-    if (isTransferableArrayBuffer(bytes)) return bytes;
+    if (isTransferableArrayBuffer(bytes)) return bytes.detached ? null : bytes;
     if (ArrayBuffer.isView(bytes)) {
       const buf = bytes.buffer;
+      if (buf && buf.detached) return null;
       if (
         isTransferableArrayBuffer(buf) &&
         bytes.byteOffset === 0 &&
@@ -186,12 +187,8 @@
   }
 
   function ptrToNumber(value, label = 'pointer') {
-    const env = getEnvHelpers();
-    if (env && typeof env.ptrToNumber === 'function') {
-      return env.ptrToNumber(value, label);
-    }
     if (typeof value === 'bigint') {
-      if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      if (value < 0n || value > MAX_SAFE_BIGINT) {
         throw new RangeError(`${label} out of addressable range: ${value}`);
       }
       return Number(value);
@@ -1689,6 +1686,7 @@
     const directBinary = getBinaryWireInfo(source, wasmNs);
     if (directBinary) {
       let localBytes = source;
+      source = null;
       const byteLength = directBinary.byteLength;
       const moduleNameHint =
         typeof safeOpts.moduleName === 'string' && safeOpts.moduleName
@@ -1721,14 +1719,15 @@
     }
 
     let resp = source;
+    source = null;
     const sourceUrlHint =
-      typeof source === 'string'
-        ? extractWasmBasename(source) || ''
+      typeof resp === 'string'
+        ? extractWasmBasename(resp) || ''
         : typeof safeOpts.moduleName === 'string'
           ? safeOpts.moduleName
           : '';
-    if (typeof source === 'string') {
-      const cleanSourceUrl = sanitizeAssetUrl(source, { allowBlob: true });
+    if (typeof resp === 'string') {
+      const cleanSourceUrl = sanitizeAssetUrl(resp, { allowBlob: true });
       if (!cleanSourceUrl) {
         throw new Error('Rejected unsafe Wasm module URL');
       }
@@ -1746,6 +1745,7 @@
 
     if (!resp || resp.ok === false) {
       const status = resp && resp.status !== undefined ? resp.status : 'unknown';
+      resp = null;
       throw new Error(`Failed to fetch Wasm module (HTTP ${status})`);
     }
 
@@ -1762,7 +1762,10 @@
       (typeof safeOpts.moduleName === 'string' && safeOpts.moduleName) ||
       (resp && typeof resp.url === 'string' && resp.url) ||
       sourceUrlHint;
-    const isRealResponse = typeof Response === 'undefined' || resp instanceof Response;
+    const isRealResponse =
+      typeof Response === 'undefined' ||
+      resp instanceof Response ||
+      Object.prototype.toString.call(resp) === '[object Response]';
     const canStream =
       typeof wasmNs.compileStreaming === 'function' &&
       (isRealResponse || safeOpts.allowStreamingWithoutContentType === true) &&
@@ -1775,6 +1778,7 @@
       }
       try {
         const mod = await wasmNs.compileStreaming(Promise.resolve(resp));
+        resp = null;
         wasmMemoryTelemetry.streamingCompiles += 1;
         return {
           module: mod,
@@ -1783,7 +1787,8 @@
           moduleByteLength: declaredByteLength !== null ? declaredByteLength : 0,
         };
       } catch (streamErr) {
-        if (resp.bodyUsed) {
+        if (resp && resp.bodyUsed) {
+          resp = null;
           throw streamErr;
         }
         // Fall back to arrayBuffer() + compile() when streaming was rejected before consuming body.
@@ -1791,6 +1796,7 @@
     }
 
     let wireBytes = await resp.arrayBuffer();
+    resp = null;
     const byteLength = wireBytes && typeof wireBytes.byteLength === 'number' ? wireBytes.byteLength : 0;
     if (byteLength > 0) {
       trackWireBytesInFlightDelta(byteLength);
@@ -1952,24 +1958,55 @@
       if (!Array.isArray(sideModuleUrls) || sideModuleUrls.length === 0) {
         return [];
       }
+      const safeCallOpts = callOpts && typeof callOpts === 'object' ? callOpts : EMPTY_OBJ;
+      const rawConc =
+        safeCallOpts.maxConcurrency !== undefined
+          ? safeCallOpts.maxConcurrency
+          : safeCallOpts.concurrency;
+      // Default to sequential compilation (concurrency = 1) so 800+ MiB side modules never
+      // overlap wire-byte buffers or Liftoff compilation spikes in cold Chrome startup (#663, #2419).
+      const maxConcurrency =
+        typeof rawConc === 'number' && Number.isFinite(rawConc) && rawConc >= 1
+          ? Math.min(sideModuleUrls.length, Math.floor(rawConc))
+          : 1;
       const results = new Array(sideModuleUrls.length);
       const orderedKeys = new Array(sideModuleUrls.length);
-      await Promise.all(
-        sideModuleUrls.map(async (entry, idx) => {
-          const url = extractSideModuleEntryUrl(entry);
-          if (!url) {
-            results[idx] = null;
-            orderedKeys[idx] = '';
-            return;
-          }
-          orderedKeys[idx] = normalizeKey(url);
-          const resolvedUrl =
-            typeof callOpts.resolveUrl === 'function' ? callOpts.resolveUrl(url) : url;
-          results[idx] = await compileAndShare(url, resolvedUrl, callOpts);
-        }),
-      );
+      const compileIndex = async (idx) => {
+        const url = extractSideModuleEntryUrl(sideModuleUrls[idx]);
+        if (!url) {
+          results[idx] = null;
+          orderedKeys[idx] = '';
+          return;
+        }
+        orderedKeys[idx] = normalizeKey(url);
+        const resolvedUrl =
+          typeof safeCallOpts.resolveUrl === 'function' ? safeCallOpts.resolveUrl(url) : url;
+        results[idx] = await compileAndShare(url, resolvedUrl, safeCallOpts);
+      };
+
+      if (maxConcurrency <= 1) {
+        for (let i = 0; i < sideModuleUrls.length; i += 1) {
+          await compileIndex(i);
+        }
+      } else {
+        let cursor = 0;
+        const workers = [];
+        for (let w = 0; w < maxConcurrency; w += 1) {
+          workers.push(
+            (async () => {
+              while (cursor < sideModuleUrls.length) {
+                const idx = cursor;
+                cursor += 1;
+                await compileIndex(idx);
+              }
+            })(),
+          );
+        }
+        await Promise.all(workers);
+      }
+
       // Re-order modulesByKey entries to match deterministic manifest order even when tiny
-      // asymmetric parts (e.g. 0.14 MiB guest_part_1) finish compiling before 890 MiB guest_part_0.
+      // asymmetric parts (e.g. 0.14 MiB guest_part_1) finish compiling before 808 MiB guest_part_0.
       for (let i = 0; i < orderedKeys.length; i += 1) {
         const k = orderedKeys[i];
         if (k && modulesByKey.has(k)) {
@@ -1978,7 +2015,9 @@
           modulesByKey.set(k, mod);
         }
       }
-      return results.filter((m) => isCompiledWasmModule(m, callOpts.wasmApi || safeOpts.wasmApi));
+      return results.filter((m) =>
+        isCompiledWasmModule(m, safeCallOpts.wasmApi || safeOpts.wasmApi),
+      );
     }
 
     async function ingestPreloadedBuffers(container, callOpts = {}) {
@@ -2787,6 +2826,13 @@
         return '';
       }
       const view = heapU8.subarray(ptr, end);
+      if (!utf8Decoder) {
+        let ascii = '';
+        for (let i = 0; i < view.length; i += 1) {
+          ascii += String.fromCharCode(view[i]);
+        }
+        return ascii;
+      }
       if (isSharedArrayBuffer(heapU8.buffer)) {
         const copy = new Uint8Array(end - ptr);
         copy.set(view);

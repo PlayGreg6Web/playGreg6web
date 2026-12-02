@@ -11,6 +11,7 @@
   const EMSCRIPTEN_PTHREAD_WORKER_NAME = 'em-pthread';
   const EMSCRIPTEN_PTHREAD_WORKER_PREFIX = `${EMSCRIPTEN_PTHREAD_WORKER_NAME}-`;
   const EMPTY_OPTS = Object.freeze({});
+  const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
   const WASM_METRICS_TABLE_SIZE_KEYS = Object.freeze([
     'totalTableSize',
     'total_table_size',
@@ -255,6 +256,9 @@
     if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
       return true;
     }
+    if (value instanceof ArrayBuffer) {
+      return false;
+    }
     return Object.prototype.toString.call(value) === '[object SharedArrayBuffer]';
   }
 
@@ -263,13 +267,16 @@
   }
 
   function isTransferableArrayBuffer(value) {
-    if (!value || typeof value !== 'object' || isSharedArrayBuffer(value)) {
+    if (!value || typeof value !== 'object') {
       return false;
     }
-    return (
-      value instanceof ArrayBuffer ||
-      Object.prototype.toString.call(value) === '[object ArrayBuffer]'
-    );
+    if (value instanceof ArrayBuffer) {
+      return true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+      return false;
+    }
+    return Object.prototype.toString.call(value) === '[object ArrayBuffer]';
   }
 
   function isSupportedInputBuffer(buf) {
@@ -574,7 +581,7 @@
 
   function ptrToNumber(value, label = 'pointer') {
     if (typeof value === 'bigint') {
-      if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      if (value < 0n || value > MAX_SAFE_BIGINT) {
         throw new RangeError(`${label} out of addressable range: ${value}`);
       }
       return Number(value);
@@ -836,11 +843,20 @@
     return typeof value === 'string' && ABSOLUTE_URL_RE.test(value);
   }
 
+  function stripQueryAndHash(str) {
+    const q = str.indexOf('?');
+    const h = str.indexOf('#');
+    let end = str.length;
+    if (q !== -1 && q < end) end = q;
+    if (h !== -1 && h < end) end = h;
+    return end === str.length ? str : str.slice(0, end);
+  }
+
   function dirnameWithSlash(relPath) {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return 'dist/';
     }
-    const clean = relPath.split(/[?#]/, 1)[0];
+    const clean = stripQueryAndHash(relPath);
     const slash = clean.lastIndexOf('/');
     if (slash < 0) {
       return 'dist/';
@@ -888,7 +904,7 @@
     if (typeof value !== 'string' || value.length === 0) {
       return '';
     }
-    const clean = value.split(/[?#]/, 1)[0];
+    const clean = stripQueryAndHash(value);
     return basenameOfPath(clean);
   }
 
@@ -900,7 +916,7 @@
     if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) {
       return null;
     }
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0];
+    const withoutQuery = stripQueryAndHash(trimmed);
     if (!/\.wasm$/i.test(withoutQuery)) {
       return null;
     }
@@ -1034,7 +1050,7 @@
     if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) {
       return null;
     }
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0];
+    const withoutQuery = stripQueryAndHash(trimmed);
     if (!/\.m?js$/i.test(withoutQuery)) {
       return null;
     }
@@ -1553,7 +1569,7 @@
     if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || hasControlChar(trimmed)) {
       return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
     }
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0];
+    const withoutQuery = stripQueryAndHash(trimmed);
     if (isAbsoluteUrl(trimmed)) {
       if (!/^https?:/i.test(trimmed)) {
         return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;

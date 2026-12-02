@@ -253,6 +253,16 @@
   const toNonNegativeInt = meshIndirectMod
     ? meshIndirectMod.toNonNegativeInt
     : (v, fb) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : fb);
+  const normalizeSignedBaseVertex = meshIndirectMod
+    ? meshIndirectMod.normalizeSignedBaseVertex
+    : (v) => {
+        if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+        const t = Math.trunc(v);
+        if (t < -0x80000000) return -0x80000000;
+        if (t > 0x7fffffff) return 0x7fffffff;
+        return t | 0;
+      };
+  const U32_MAX = 0xffffffff;
   const fnv1a64Hex = meshIndirectMod ? meshIndirectMod.fnv1a64Hex : (t) => String(t || '');
   const DEFAULT_MISSING_VS_HASH = fnv1a64Hex('missing:vertex:0');
   const DEFAULT_MISSING_FS_HASH = fnv1a64Hex('missing:fragment:0');
@@ -299,6 +309,9 @@
 
   const initMeshIndirectScratch = meshIndirectMod
     ? meshIndirectMod.initMeshIndirectScratch
+    : () => {};
+  const resetMeshIndirectScratchFn = meshIndirectMod
+    ? meshIndirectMod.resetMeshIndirectScratch
     : () => {};
   const supportsIndirectFirstInstanceFn = meshIndirectMod
     ? meshIndirectMod.supportsIndirectFirstInstance
@@ -363,6 +376,9 @@
   const clearBoundPassStateFn = passStateMod ? passStateMod.clearBoundPassState : () => {};
   const syncPassTrackingFn = passStateMod ? passStateMod.syncPassTracking : () => {};
   const invalidateBoundBufferSlotFn = passStateMod ? passStateMod.invalidateBoundBufferSlot : () => {};
+  const invalidateBoundPipelineFn = passStateMod && typeof passStateMod.invalidateBoundPipeline === 'function'
+    ? passStateMod.invalidateBoundPipeline
+    : () => {};
   const resetStateFn = passStateMod ? passStateMod.resetState : () => {};
   const fastDynamicOffsetsEqualFn = passStateMod ? passStateMod.fastDynamicOffsetsEqual : () => false;
   const copyFastDynamicOffsetsFn = passStateMod ? passStateMod.copyFastDynamicOffsets : () => {};
@@ -732,6 +748,18 @@
         baseArrayLayer: 0,
         arrayLayerCount: 1,
       };
+      this._scratchViewDimCheckInput = {
+        textureDimension: '2d',
+        depthOrArrayLayers: 1,
+        width: null,
+        height: null,
+        viewDimension: '2d',
+        baseArrayLayer: 0,
+        arrayLayerCount: 0,
+        entryViewDimension: '2d',
+        isStorageTexture: false,
+        multisampled: false,
+      };
       this._lastResolvedTextureSubstituted = false;
       this._lastResolvedTextureSource = null;
       this._fallbackSampler = null;
@@ -949,20 +977,20 @@
                 : texture.desc && texture.desc.size && typeof texture.desc.size.height === 'number'
                   ? texture.desc.size.height
                   : null;
+            const checkInput = this._scratchViewDimCheckInput;
+            checkInput.textureDimension = actualTexDim;
+            checkInput.depthOrArrayLayers = texLayers;
+            checkInput.width = texW;
+            checkInput.height = texH;
+            checkInput.viewDimension = effDim;
+            checkInput.baseArrayLayer = typeof effBaseLayer === 'number' ? effBaseLayer : 0;
+            checkInput.arrayLayerCount = typeof effLayerCount === 'number' ? effLayerCount : 0;
+            checkInput.entryViewDimension = effDim;
+            checkInput.isStorageTexture = false;
+            checkInput.multisampled =
+              typeof texture.sampleCount === 'number' && texture.sampleCount > 1;
             const check = guards.evaluateViewDimensionCompatibility(
-              {
-                textureDimension: actualTexDim,
-                depthOrArrayLayers: texLayers,
-                width: texW,
-                height: texH,
-                viewDimension: effDim,
-                baseArrayLayer: typeof effBaseLayer === 'number' ? effBaseLayer : 0,
-                arrayLayerCount: typeof effLayerCount === 'number' ? effLayerCount : 0,
-                entryViewDimension: effDim,
-                isStorageTexture: false,
-                multisampled:
-                  typeof texture.sampleCount === 'number' && texture.sampleCount > 1,
-              },
+              checkInput,
               this._scratchTexCompat
             );
             if (check.useDummy) {
@@ -1493,6 +1521,8 @@
       } else if (key === 'zero-draw-count') {
         this._stats.zeroCountDrawsSkipped += 1;
         this._stats.skippedInvalidRange += 1;
+      } else if (key === 'invalid-draw-range') {
+        this._stats.skippedInvalidRange += 1;
       } else if (
         key === 'no-pipeline' ||
         key === 'shader-resolve-failed' ||
@@ -1580,6 +1610,7 @@
       this._scratchFallbackSplashEntries[2].resource = null;
       this._scratchExtraTracked1[0] = null;
       this._scratchComputeIndirectArgs.indirectBuffer = null;
+      resetMeshIndirectScratchFn(this);
     }
 
     /**
@@ -1670,8 +1701,16 @@
       if (!resource || typeof resource !== 'object') {
         return 0;
       }
-      const evicted = this.invalidateBindGroupResource(resource, options);
+      let evicted = this.invalidateBindGroupResource(resource, options);
       invalidateBoundBufferSlotFn(this, resource);
+      invalidateBoundPipelineFn(this, resource);
+      if (
+        this._indirectClampExecutor &&
+        this._indirectClampExecutor.destroyed !== true &&
+        typeof this._indirectClampExecutor.invalidateBuffer === 'function'
+      ) {
+        evicted += this._indirectClampExecutor.invalidateBuffer(resource);
+      }
       return evicted;
     }
 
@@ -3591,7 +3630,7 @@
         toNonNegativeInt(instanceCount, 0),
         0,
         toNonNegativeInt(firstIndex, 0),
-        Number.isInteger(baseVertex) ? baseVertex : 0,
+        normalizeSignedBaseVertex(baseVertex),
         toNonNegativeInt(firstInstance, 0)
       );
     }
@@ -3655,7 +3694,7 @@
           : toNonNegativeInt(args.instanceCount !== undefined ? args.instanceCount : 1, 0);
       const firstVertex = args === null ? 0 : toNonNegativeInt(args.firstVertex, 0);
       const firstIndex = args === null ? 0 : toNonNegativeInt(args.firstIndex, 0);
-      const baseVertex = args !== null && Number.isInteger(args.baseVertex) ? args.baseVertex : 0;
+      const baseVertex = args !== null ? normalizeSignedBaseVertex(args.baseVertex) : 0;
       const firstInstance = args === null ? 0 : toNonNegativeInt(args.firstInstance, 0);
 
       return this._executeDrawCore(
@@ -3714,6 +3753,19 @@
         this._recordSkip('zero-draw-count', false);
         result.skipped = true;
         result.reason = 'zero-draw-count';
+        return result;
+      }
+
+      if (
+        count > U32_MAX ||
+        instanceCount > U32_MAX ||
+        firstVertex > U32_MAX ||
+        firstIndex > U32_MAX ||
+        firstInstance > U32_MAX
+      ) {
+        this._recordSkip('invalid-draw-range', true);
+        result.skipped = true;
+        result.reason = 'invalid-draw-range';
         return result;
       }
 

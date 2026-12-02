@@ -32,11 +32,13 @@ import ntpath
 import os
 import posixpath
 import re
+import select
 import socket
 import stat
 import sys
 import tempfile
 import threading
+import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -124,7 +126,7 @@ if __name__ in ("serve_local", "server.serve_local"):
         open_readonly_fd=lambda path: _open_readonly_fd(path),
     )
 
-RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE | re.ASCII)
 
 BOOT_ALLOWED_SUFFIXES = (".pgim", ".json", ".wasm", ".js")
 DEFAULT_INTERSTAGE_CACHE_SIZE = 16  # Bounded LRU cache for dynamically extracted .interstage.json bytes
@@ -144,10 +146,25 @@ _LOG_LOCK = threading.Lock()
 STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer for large full-file 200 OK reads
 STREAM_CHUNK_SIZE = STREAM_CHUNK_BYTES  # Backwards-compatible alias
 RANGE_STREAM_CHUNK_BYTES = 256 * 1024  # 256 KiB streaming buffer for 206 Partial Content (W368)
+SENDFILE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB per POSIX os.sendfile syscall (64-bit safe)
+DEFAULT_RANGE_LOG_INTERVAL_SECONDS = 1.0  # Rate-limit 206 Range access logs to prevent _LOG_LOCK stalls
 MAX_METHOD_NOT_ALLOWED_DRAIN_BYTES = 65536  # Drain small bodies on 405 to prevent Windows RST races
 KEEP_ALIVE_TIMEOUT = 30.0  # Idle socket timeout (seconds) for HTTP/1.1 keep-alive connections
 ALLOWED_METHODS = "GET, HEAD, OPTIONS"
 DUMP_ALLOWED_METHODS = "POST, OPTIONS"
+
+_SENDFILE_FALLBACK_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSOCK", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EAFNOSUPPORT", None),
+        getattr(errno, "ESPIPE", None),
+    )
+    if code is not None
+)
 
 CLIENT_DISCONNECT_ERRORS = (
     BrokenPipeError,
@@ -202,6 +219,21 @@ def _try_resolve_root(root: Path | None) -> Path | None:
 
 def _normalize_safe_relpath(rel_url_path: str) -> str | None:
     """Pure-Python lexical validation and normalization of a relative URL path."""
+    if (
+        rel_url_path
+        and rel_url_path != "."
+        and "%" not in rel_url_path
+        and "\\" not in rel_url_path
+        and "\x00" not in rel_url_path
+        and ".." not in rel_url_path
+        and "//" not in rel_url_path
+        and rel_url_path[0] != "/"
+        and rel_url_path[-1] != "/"
+        and "/./" not in rel_url_path
+        and not rel_url_path.startswith("./")
+        and not rel_url_path.endswith("/.")
+    ):
+        return rel_url_path
     decoded = unquote(rel_url_path)
     if "\x00" in decoded:
         return None
@@ -592,7 +624,7 @@ def resolve_dump_target(
 
 
 def parse_byte_range_status(header: str, file_size: int) -> tuple[str, tuple[int, int] | None]:
-    """Classify an HTTP `Range` header per RFC 9110 §14.1.2.
+    """Classify an HTTP `Range` header per RFC 9110 §14.1.2 (64-bit safe, zero-regex fast path).
 
     Returns:
         - `("ok", (start, end))` for a valid satisfiable single `bytes=` range.
@@ -605,25 +637,43 @@ def parse_byte_range_status(header: str, file_size: int) -> tuple[str, tuple[int
     stripped = header.strip()
     if not stripped:
         return "ignore", None
-    if not stripped.lower().startswith("bytes=") or "," in stripped:
+    if stripped.startswith("bytes="):
+        spec = stripped[6:]
+    elif len(stripped) >= 6 and stripped[:6].lower() == "bytes=":
+        spec = stripped[6:]
+    else:
         return "ignore", None
-    match = RANGE_RE.match(stripped)
-    if not match:
+    if "," in spec:
+        return "ignore", None
+    dash = spec.find("-")
+    if dash < 0 or spec.find("-", dash + 1) != -1:
         return "unsatisfiable", None
-    start_s, end_s = match.groups()
+    start_s = spec[:dash]
+    end_s = spec[dash + 1 :]
     if not start_s and not end_s:
+        return "unsatisfiable", None
+    if (start_s and not (start_s.isascii() and start_s.isdigit())) or (
+        end_s and not (end_s.isascii() and end_s.isdigit())
+    ):
         return "unsatisfiable", None
     if file_size <= 0:
         return "unsatisfiable", None
-    if start_s and end_s:
-        start, end = int(start_s), min(int(end_s), file_size - 1)
-    elif start_s:
-        start, end = int(start_s), file_size - 1
-    else:
-        suffix = int(end_s)
-        if suffix <= 0:
-            return "unsatisfiable", None
-        start, end = max(file_size - suffix, 0), file_size - 1
+    try:
+        if start_s and end_s:
+            start = int(start_s)
+            raw_end = int(end_s)
+            end = raw_end if raw_end < file_size else (file_size - 1)
+        elif start_s:
+            start = int(start_s)
+            end = file_size - 1
+        else:
+            suffix = int(end_s)
+            if suffix <= 0:
+                return "unsatisfiable", None
+            start = (file_size - suffix) if suffix < file_size else 0
+            end = file_size - 1
+    except ValueError:
+        return "unsatisfiable", None
     if start > end or start >= file_size:
         return "unsatisfiable", None
     return "ok", (start, end)
@@ -1164,9 +1214,12 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         stream_chunk_bytes: int | None = None,
         range_stream_chunk_bytes: int | None = None,
         quiet: bool = False,
+        quiet_range: bool = False,
+        range_log_interval_seconds: float | None = None,
         allow_stale: bool = False,
         repo_root: Path | None = None,
         _resolved_roots: dict[str, Path | None] | None = None,
+        _mount_cache_prefixes: dict[str, str | None] | None = None,
         **kwargs,
     ):
         self.web_root = web_root
@@ -1181,6 +1234,8 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self._stream_chunk_bytes = stream_chunk_bytes
         self._range_stream_chunk_bytes = range_stream_chunk_bytes
         self.quiet = bool(quiet)
+        self.quiet_range = bool(quiet_range)
+        self._range_log_interval_seconds = range_log_interval_seconds
         self.allow_stale = bool(allow_stale)
         self.repo_root = repo_root
         if _resolved_roots is not None:
@@ -1195,9 +1250,24 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             self._game_root_resolved = _try_resolve_root(self.game_root)
             self._shaders_root_resolved = _try_resolve_root(self.shaders_root)
             self._boot_root_resolved = _try_resolve_root(self.boot_root)
+        if _mount_cache_prefixes is not None:
+            self._mount_cache_prefixes = _mount_cache_prefixes
+        else:
+            self._mount_cache_prefixes = {
+                "web": f"web:{self._web_root_resolved}" if self._web_root_resolved is not None else None,
+                "data": f"data:{self._data_root_resolved}" if self._data_root_resolved is not None else None,
+                "game": f"game:{self._game_root_resolved}" if self._game_root_resolved is not None else None,
+                "shaders": (
+                    f"shaders:{self._shaders_root_resolved}"
+                    if self._shaders_root_resolved is not None
+                    else None
+                ),
+                "boot": f"boot:{self._boot_root_resolved}" if self._boot_root_resolved is not None else None,
+            }
         self._headers_sent = False
         self._connection_header_sent = False
         self._client_requested_close = False
+        self._allow_keep_alive = False
         super().__init__(*args, **kwargs)
 
     def _is_quiet(self) -> bool:
@@ -1205,6 +1275,76 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             return True
         server = getattr(self, "server", None)
         return bool(getattr(server, "quiet", False)) if server is not None else False
+
+    def _is_quiet_range(self) -> bool:
+        if getattr(self, "quiet_range", False):
+            return True
+        server = getattr(self, "server", None)
+        return bool(getattr(server, "quiet_range", False)) if server is not None else False
+
+    def _get_range_log_interval(self) -> float:
+        configured = getattr(self, "_range_log_interval_seconds", None)
+        if configured is not None:
+            return float(configured)
+        server = getattr(self, "server", None)
+        if server is not None:
+            server_interval = getattr(server, "range_log_interval_seconds", None)
+            if server_interval is not None:
+                return float(server_interval)
+        return DEFAULT_RANGE_LOG_INTERVAL_SECONDS
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        """Log HTTP requests while keeping high-frequency 206 Range bursts lock-free and bounded."""
+        if self._is_quiet():
+            return
+        is_partial = code == HTTPStatus.PARTIAL_CONTENT or code == 206
+        if is_partial:
+            if self._is_quiet_range():
+                return
+            interval = self._get_range_log_interval()
+            if (
+                interval > 0.0
+                and type(self).log_message is PlayGta6Handler.log_message
+                and "log_message" not in self.__dict__
+            ):
+                stderr = sys.stderr
+                if stderr is None:
+                    return
+                server = getattr(self, "server", None)
+                if server is not None and hasattr(server, "_range_log_last_ts"):
+                    now = time.monotonic()
+                    last_ts = server._range_log_last_ts
+                    if last_ts > 0.0 and (now - last_ts) < interval:
+                        server._range_log_suppressed += 1
+                        return
+                    if not _LOG_LOCK.acquire(blocking=False):
+                        server._range_log_suppressed += 1
+                        return
+                    try:
+                        last_ts = server._range_log_last_ts
+                        if last_ts > 0.0 and (now - last_ts) < interval:
+                            server._range_log_suppressed += 1
+                            return
+                        suppressed = server._range_log_suppressed
+                        server._range_log_suppressed = 0
+                        server._range_log_last_ts = now
+                        req_line = str(getattr(self, "requestline", ""))
+                        table = getattr(self, "_control_char_table", None)
+                        if table is not None:
+                            req_line = req_line.translate(table)
+                        suffix = f" (+{suppressed} suppressed 206s)" if suppressed > 0 else ""
+                        line = (
+                            f"{self.address_string()} - - "
+                            f'[{self.log_date_time_string()}] "{req_line}" 206 {size}{suffix}\n'
+                        )
+                        try:
+                            stderr.write(line)
+                        except (OSError, ValueError):
+                            return
+                    finally:
+                        _LOG_LOCK.release()
+                    return
+        super().log_request(code, size)
 
     def log_message(self, format: str, *args: Any) -> None:
         """Write a lock-serialized log line to stderr without aborting responses."""
@@ -1375,6 +1515,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             self._client_requested_close = False
             want_keep_alive = False
 
+        self._allow_keep_alive = (
+            not self._client_requested_close
+            and self.protocol_version >= "HTTP/1.1"
+            and (self.request_version >= "HTTP/1.1" or want_keep_alive)
+        )
         if self._client_requested_close or self._request_has_unconsumed_body():
             self.close_connection = True
         elif want_keep_alive and self.protocol_version >= "HTTP/1.1":
@@ -1866,7 +2011,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         path_cache = self._get_resolved_path_cache()
         cache_key: tuple[str, str] | None = None
         if path_cache is not None and root_resolved is not None:
-            cache_key = (f"{mount}:{root_resolved}", normalized)
+            prefixes = getattr(self, "_mount_cache_prefixes", None)
+            mount_prefix = prefixes.get(mount) if prefixes is not None else None
+            if mount_prefix is None:
+                mount_prefix = f"{mount}:{root_resolved}"
+            cache_key = (mount_prefix, normalized)
             cached = path_cache.get_entry(cache_key)
             if cached is not None:
                 c_target, c_realpath, c_ctype, c_cacheable = cached
@@ -1923,16 +2072,34 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if send_body:
+        if not send_body:
+            self.end_headers()
+            return
+        if hasattr(self.wfile, "_sock"):
+            header_bytes = self._finish_headers_buffered()
+            self._headers_sent = True
             try:
-                self.wfile.write(body)
-            except CLIENT_DISCONNECT_ERRORS:
+                self.wfile.write(header_bytes + body)
+            except OSError as exc:
                 self.close_connection = True
-                return
+                if _is_client_disconnect_error(exc):
+                    return
+                raise
             except Exception:
                 self.close_connection = True
                 raise
+            return
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError as exc:
+            self.close_connection = True
+            if _is_client_disconnect_error(exc):
+                return
+            raise
+        except Exception:
+            self.close_connection = True
+            raise
 
     def _get_file_handle_cache(self) -> ReadOnlyFileHandleCache | None:
         cache = getattr(self, "file_handle_cache", None)
@@ -1966,6 +2133,70 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
+    def _try_sendfile_range(
+        self,
+        file_fd: int,
+        start: int,
+        length: int,
+        *,
+        pending_headers: bytes | None,
+        cache: ReadOnlyFileHandleCache | None = None,
+        entry: _CachedFileHandle | None = None,
+    ) -> tuple[bool, bool]:
+        """Attempt POSIX kernel zero-copy `os.sendfile` for large transfers (> chunk size).
+
+        Returns `(completed, headers_already_sent)` so callers fall back cleanly to
+        `readinto` without duplicating headers when `os.sendfile` is unavailable or rejected.
+        """
+        sendfile = getattr(os, "sendfile", None)
+        if sendfile is None:
+            return (False, False)
+        wfile = self.wfile
+        if type(wfile) is not _SocketWriter or "write" in wfile.__dict__:
+            return (False, False)
+        sock = getattr(wfile, "_sock", None)
+        if type(sock) is not socket.socket:
+            return (False, False)
+        try:
+            sock_fd = sock.fileno()
+        except OSError:
+            return (False, False)
+        if sock_fd < 0 or file_fd < 0:
+            return (False, False)
+
+        headers_sent = False
+        if pending_headers is not None:
+            sock.sendall(pending_headers)
+            self._headers_sent = True
+            headers_sent = True
+
+        offset = start
+        remaining = length
+        timeout = sock.gettimeout()
+        while remaining > 0:
+            to_send = SENDFILE_CHUNK_BYTES if remaining > SENDFILE_CHUNK_BYTES else remaining
+            try:
+                sent = sendfile(sock_fd, file_fd, offset, to_send)
+            except BlockingIOError:
+                _, writable, _ = select.select((), (sock_fd,), (), timeout)
+                if not writable:
+                    raise TimeoutError("timed out waiting for socket writability during sendfile")
+                continue
+            except OSError as exc:
+                if offset == start and exc.errno in _SENDFILE_FALLBACK_ERRNOS:
+                    return (False, headers_sent)
+                if cache is not None and entry is not None and not _is_client_disconnect_error(exc):
+                    cache.invalidate_entry(entry)
+                raise
+            if sent <= 0:
+                if cache is not None and entry is not None:
+                    cache.invalidate_entry(entry)
+                self.close_connection = True
+                return (True, headers_sent)
+            offset += sent
+            remaining -= sent
+        return (True, headers_sent)
+
     def _stream_cached_file_range(
         self,
         entry: _CachedFileHandle,
@@ -1985,9 +2216,26 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         write = self.wfile.write
         headers_to_send = pending_headers
         with entry.borrow_fd(hint_offset=start) as reader:
-            use_readinto = (
+            orig_readers = (
                 type(reader).read_at is _ORIG_BORROWED_READ_AT
                 and os.read is _ORIG_OS_READ
+            )
+            if orig_readers and remaining > effective_chunk:
+                sf_done, sf_hdrs_sent = self._try_sendfile_range(
+                    reader.fd,
+                    start,
+                    length,
+                    pending_headers=headers_to_send,
+                    cache=cache,
+                    entry=entry,
+                )
+                if sf_done:
+                    return
+                if sf_hdrs_sent:
+                    headers_to_send = None
+
+            use_readinto = (
+                orig_readers
                 and reader.can_readinto()
                 and hasattr(self.wfile, "_sock")
             )
@@ -2064,14 +2312,36 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         *,
         chunk_bytes: int | None = None,
         pending_headers: bytes | None = None,
+        start_offset: int | None = None,
     ) -> None:
         effective_chunk = max(
             1,
             chunk_bytes if chunk_bytes is not None else self._get_stream_chunk_bytes(),
         )
+        headers_to_send = pending_headers
+
+        if start_offset is not None and length > effective_chunk and getattr(os, "sendfile", None) is not None:
+            fileno_fn = getattr(f, "fileno", None)
+            if callable(fileno_fn):
+                try:
+                    file_fd = fileno_fn()
+                except (OSError, ValueError, io.UnsupportedOperation):
+                    file_fd = -1
+                if file_fd >= 0:
+                    sf_done, sf_hdrs_sent = self._try_sendfile_range(
+                        file_fd,
+                        start_offset,
+                        length,
+                        pending_headers=headers_to_send,
+                    )
+                    if sf_done:
+                        f.close()
+                        return
+                    if sf_hdrs_sent:
+                        headers_to_send = None
+
         readinto = getattr(f, "readinto", None)
         use_fast_buffer = callable(readinto) and hasattr(self.wfile, "_sock")
-        headers_to_send = pending_headers
 
         remaining = length
         if use_fast_buffer:
@@ -2133,6 +2403,110 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 headers_to_send = None
             else:
                 self.wfile.write(chunk)
+
+    @staticmethod
+    def _evaluate_file_request(
+        cur_st: os.stat_result,
+        *,
+        if_match: str | None,
+        range_header: str | None,
+        if_none_match: str | None,
+        if_modified_since: str | None,
+        if_range_header: str | None,
+    ) -> tuple[str, int, str, str, int, int, int, HTTPStatus]:
+        cur_size = cur_st.st_size
+        cur_etag, cur_last_modified = _get_cached_stat_metadata(cur_st)
+
+        # RFC 9110 §13.2.2 Step 1: evaluate If-Match (strong comparison) before Range / If-None-Match.
+        if if_match is not None and not etag_matches_if_match(if_match, cur_etag):
+            return ("412", cur_size, cur_etag, cur_last_modified, 0, 0, 0, HTTPStatus.PRECONDITION_FAILED)
+
+        # Never short-circuit HTTP Range requests to 304 Not Modified: browsers
+        # attach cached If-None-Match / If-Modified-Since headers when fetching
+        # subsequent slices of large .rpf / .wgsl.pack files, and returning 304
+        # starves or corrupts ranged streaming (RFC 9110 §13.1.5 uses If-Range).
+        if not range_header:
+            if if_none_match:
+                if etag_matches_if_none_match(if_none_match, cur_etag):
+                    return ("304", cur_size, cur_etag, cur_last_modified, 0, 0, 0, HTTPStatus.NOT_MODIFIED)
+            elif if_modified_since and if_modified_since_not_modified(if_modified_since, cur_st.st_mtime):
+                return ("304", cur_size, cur_etag, cur_last_modified, 0, 0, 0, HTTPStatus.NOT_MODIFIED)
+
+        apply_range = bool(range_header)
+        if apply_range and if_range_header is not None:
+            if not if_range_matches(if_range_header, cur_etag, cur_last_modified, cur_st.st_mtime):
+                apply_range = False
+
+        cur_start, cur_end = 0, max(cur_size - 1, 0)
+        cur_status = HTTPStatus.OK
+        if apply_range and range_header:
+            range_kind, parsed = parse_byte_range_status(range_header, cur_size)
+            if range_kind == "unsatisfiable":
+                return (
+                    "416",
+                    cur_size,
+                    cur_etag,
+                    cur_last_modified,
+                    0,
+                    0,
+                    0,
+                    HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+                )
+            if range_kind == "ok" and parsed is not None:
+                cur_start, cur_end = parsed
+                cur_status = HTTPStatus.PARTIAL_CONTENT
+
+        cur_length = (cur_end - cur_start + 1) if cur_size > 0 else 0
+        return ("send", cur_size, cur_etag, cur_last_modified, cur_start, cur_end, cur_length, cur_status)
+
+    def _emit_file_headers(
+        self,
+        cur_status: HTTPStatus,
+        content_type: str,
+        cur_length: int,
+        cur_etag: str,
+        cur_last_modified: str,
+        cur_start: int,
+        cur_end: int,
+        cur_size: int,
+        *,
+        use_fast_headers: bool,
+        buffered: bool = False,
+    ) -> bytes | None:
+        if use_fast_headers and (buffered or hasattr(self.wfile, "_sock")):
+            hdr_bytes = self._build_fast_file_headers(
+                cur_status,
+                content_type,
+                cur_length,
+                cur_etag,
+                cur_last_modified,
+                cur_start,
+                cur_end,
+                cur_size,
+            )
+            if buffered:
+                return hdr_bytes
+            self._headers_sent = True
+            try:
+                self.wfile.write(hdr_bytes)
+            except OSError as exc:
+                self.close_connection = True
+                if _is_client_disconnect_error(exc):
+                    return None
+                raise
+            return None
+        self.send_response(cur_status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(cur_length))
+        self.send_header("ETag", cur_etag)
+        self.send_header("Last-Modified", cur_last_modified)
+        self.send_header("Cache-Control", "no-cache")
+        if cur_status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {cur_start}-{cur_end}/{cur_size}")
+        if buffered:
+            return self._finish_headers_buffered()
+        self.end_headers()
+        return None
 
     def _serve_file(self, url_path: str, send_body: bool) -> None:
         path_cache = self._get_resolved_path_cache()
@@ -2265,56 +2639,15 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         )
         if_range_header = self.headers.get("If-Range")
 
-        def evaluate_request_against_stat(
-            cur_st: os.stat_result,
-        ) -> tuple[str, int, str, str, int, int, int, HTTPStatus]:
-            cur_size = cur_st.st_size
-            cur_etag, cur_last_modified = _get_cached_stat_metadata(cur_st)
-
-            # RFC 9110 §13.2.2 Step 1: evaluate If-Match (strong comparison) before Range / If-None-Match.
-            if if_match is not None and not etag_matches_if_match(if_match, cur_etag):
-                return ("412", cur_size, cur_etag, cur_last_modified, 0, 0, 0, HTTPStatus.PRECONDITION_FAILED)
-
-            # Never short-circuit HTTP Range requests to 304 Not Modified: browsers
-            # attach cached If-None-Match / If-Modified-Since headers when fetching
-            # subsequent slices of large .rpf / .wgsl.pack files, and returning 304
-            # starves or corrupts ranged streaming (RFC 9110 §13.1.5 uses If-Range).
-            if not range_header:
-                if if_none_match:
-                    if etag_matches_if_none_match(if_none_match, cur_etag):
-                        return ("304", cur_size, cur_etag, cur_last_modified, 0, 0, 0, HTTPStatus.NOT_MODIFIED)
-                elif if_modified_since and if_modified_since_not_modified(if_modified_since, cur_st.st_mtime):
-                    return ("304", cur_size, cur_etag, cur_last_modified, 0, 0, 0, HTTPStatus.NOT_MODIFIED)
-
-            apply_range = bool(range_header)
-            if apply_range and if_range_header is not None:
-                if not if_range_matches(if_range_header, cur_etag, cur_last_modified, cur_st.st_mtime):
-                    apply_range = False
-
-            cur_start, cur_end = 0, max(cur_size - 1, 0)
-            cur_status = HTTPStatus.OK
-            if apply_range and range_header:
-                range_kind, parsed = parse_byte_range_status(range_header, cur_size)
-                if range_kind == "unsatisfiable":
-                    return (
-                        "416",
-                        cur_size,
-                        cur_etag,
-                        cur_last_modified,
-                        0,
-                        0,
-                        0,
-                        HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
-                    )
-                if range_kind == "ok" and parsed is not None:
-                    cur_start, cur_end = parsed
-                    cur_status = HTTPStatus.PARTIAL_CONTENT
-
-            cur_length = (cur_end - cur_start + 1) if cur_size > 0 else 0
-            return ("send", cur_size, cur_etag, cur_last_modified, cur_start, cur_end, cur_length, cur_status)
-
         action, file_size, etag, last_modified, start, end, length, status = (
-            evaluate_request_against_stat(st)
+            self._evaluate_file_request(
+                st,
+                if_match=if_match,
+                range_header=range_header,
+                if_none_match=if_none_match,
+                if_modified_since=if_modified_since,
+                if_range_header=if_range_header,
+            )
         )
         if action == "412":
             self._send_precondition_failed(etag, last_modified)
@@ -2334,43 +2667,18 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
 
         use_fast_headers = self._can_use_fast_response_headers()
 
-        def emit_file_headers(
-            cur_status: HTTPStatus,
-            cur_length: int,
-            cur_etag: str,
-            cur_last_modified: str,
-            cur_start: int,
-            cur_end: int,
-            cur_size: int,
-            *,
-            buffered: bool = False,
-        ) -> bytes | None:
-            if buffered and use_fast_headers:
-                return self._build_fast_file_headers(
-                    cur_status,
-                    content_type,
-                    cur_length,
-                    cur_etag,
-                    cur_last_modified,
-                    cur_start,
-                    cur_end,
-                    cur_size,
-                )
-            self.send_response(cur_status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(cur_length))
-            self.send_header("ETag", cur_etag)
-            self.send_header("Last-Modified", cur_last_modified)
-            self.send_header("Cache-Control", "no-cache")
-            if cur_status == HTTPStatus.PARTIAL_CONTENT:
-                self.send_header("Content-Range", f"bytes {cur_start}-{cur_end}/{cur_size}")
-            if buffered:
-                return self._finish_headers_buffered()
-            self.end_headers()
-            return None
-
         if not send_body or length == 0:
-            emit_file_headers(status, length, etag, last_modified, start, end, file_size)
+            self._emit_file_headers(
+                status,
+                content_type,
+                length,
+                etag,
+                last_modified,
+                start,
+                end,
+                file_size,
+                use_fast_headers=use_fast_headers,
+            )
             return
 
         can_coalesce_headers = hasattr(self.wfile, "_sock")
@@ -2388,14 +2696,16 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             cached_entry = cache.acquire(target, st, realpath=target_realpath)
             if cached_entry is not None:
                 try:
-                    pending_hdrs = emit_file_headers(
+                    pending_hdrs = self._emit_file_headers(
                         status,
+                        content_type,
                         length,
                         etag,
                         last_modified,
                         start,
                         end,
                         file_size,
+                        use_fast_headers=use_fast_headers,
                         buffered=can_coalesce_headers,
                     )
                     self._stream_cached_file_range(
@@ -2419,7 +2729,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 return
 
         try:
-            f = target.open("rb")
+            f = target.open("rb", buffering=0) if isinstance(target, Path) else target.open("rb")
         except OSError:
             self._send_empty(HTTPStatus.NOT_FOUND)
             return
@@ -2437,7 +2747,14 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                         self._send_empty(HTTPStatus.NOT_FOUND)
                         return
                     action, file_size, etag, last_modified, start, end, length, status = (
-                        evaluate_request_against_stat(fstat)
+                        self._evaluate_file_request(
+                            fstat,
+                            if_match=if_match,
+                            range_header=range_header,
+                            if_none_match=if_none_match,
+                            if_modified_since=if_modified_since,
+                            if_range_header=if_range_header,
+                        )
                     )
                     if action == "412":
                         self._send_precondition_failed(etag, last_modified)
@@ -2455,8 +2772,16 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                         self.end_headers()
                         return
                     if length == 0:
-                        emit_file_headers(
-                            status, length, etag, last_modified, start, end, file_size
+                        self._emit_file_headers(
+                            status,
+                            content_type,
+                            length,
+                            etag,
+                            last_modified,
+                            start,
+                            end,
+                            file_size,
+                            use_fast_headers=use_fast_headers,
                         )
                         return
                     chunk_bytes = (
@@ -2467,14 +2792,16 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
 
                 if start > 0:
                     f.seek(start)
-                pending_hdrs = emit_file_headers(
+                pending_hdrs = self._emit_file_headers(
                     status,
+                    content_type,
                     length,
                     etag,
                     last_modified,
                     start,
                     end,
                     file_size,
+                    use_fast_headers=use_fast_headers,
                     buffered=can_coalesce_headers,
                 )
                 self._stream_file_range(
@@ -2482,6 +2809,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     length,
                     chunk_bytes=chunk_bytes,
                     pending_headers=pending_hdrs,
+                    start_offset=start,
                 )
         except OSError as exc:
             self.close_connection = True
@@ -2493,7 +2821,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             raise
 
     def _dispatch(self, send_body: bool) -> None:
-        url_path = urlsplit(self.path).path
+        raw_path = self.path
+        if raw_path.startswith("/") and "?" not in raw_path and "#" not in raw_path:
+            url_path = raw_path
+        else:
+            url_path = urlsplit(raw_path).path
         if url_path == "/api/status":
             self._serve_status(send_body=send_body)
             return
@@ -2513,9 +2845,12 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         parsed_values: set[int] = set()
         for raw in raw_values:
             cleaned = raw.strip()
-            if not cleaned or not cleaned.isdigit():
+            if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
                 return None, HTTPStatus.BAD_REQUEST, "invalid Content-Length header"
-            parsed_values.add(int(cleaned))
+            try:
+                parsed_values.add(int(cleaned))
+            except ValueError:
+                return None, HTTPStatus.BAD_REQUEST, "invalid Content-Length header"
         if len(parsed_values) != 1:
             return None, HTTPStatus.BAD_REQUEST, "conflicting Content-Length headers"
         return next(iter(parsed_values)), None, None
@@ -2636,11 +2971,9 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     tmp_file.write(chunk)
                     remaining -= len(chunk)
 
-            # Request body is completely consumed; keep-alive is safe if the client wants it.
+            # Request body is completely consumed; keep-alive is safe if the client negotiated it.
             self._request_body_consumed = True
-            if self.protocol_version >= "HTTP/1.1" and not getattr(
-                self, "_client_requested_close", False
-            ):
+            if getattr(self, "_allow_keep_alive", False):
                 self.close_connection = False
 
             with _DUMP_WRITE_LOCK:
@@ -2753,6 +3086,8 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
         max_total_open_fds: int | None = DEFAULT_MAX_TOTAL_OPEN_FDS,
         resolved_path_cache_size: int = DEFAULT_RESOLVED_PATH_CACHE_SIZE,
         quiet: bool = False,
+        quiet_range: bool = False,
+        range_log_interval_seconds: float = DEFAULT_RANGE_LOG_INTERVAL_SECONDS,
     ) -> None:
         if file_handle_cache_size < 0:
             raise ValueError("file_handle_cache_size must be >= 0")
@@ -2762,7 +3097,13 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
             raise ValueError("max_total_open_fds must be >= 1")
         if resolved_path_cache_size < 0:
             raise ValueError("resolved_path_cache_size must be >= 0")
+        if range_log_interval_seconds < 0:
+            raise ValueError("range_log_interval_seconds must be >= 0")
         self.quiet = bool(quiet)
+        self.quiet_range = bool(quiet_range)
+        self.range_log_interval_seconds = float(range_log_interval_seconds)
+        self._range_log_last_ts = 0.0
+        self._range_log_suppressed = 0
         self.file_handle_cache: ReadOnlyFileHandleCache | None = (
             ReadOnlyFileHandleCache(
                 max_entries=file_handle_cache_size,
@@ -2836,6 +3177,8 @@ def create_server(
     max_total_open_fds: int | None = DEFAULT_MAX_TOTAL_OPEN_FDS,
     resolved_path_cache_size: int = DEFAULT_RESOLVED_PATH_CACHE_SIZE,
     quiet: bool = False,
+    quiet_range: bool = False,
+    range_log_interval_seconds: float = DEFAULT_RANGE_LOG_INTERVAL_SECONDS,
     allow_stale: bool = False,
     repo_root: Path | None = None,
 ) -> QuietThreadingHTTPServer:
@@ -2853,6 +3196,8 @@ def create_server(
         raise ValueError("max_total_open_fds must be >= 1")
     if resolved_path_cache_size < 0:
         raise ValueError("resolved_path_cache_size must be >= 0")
+    if range_log_interval_seconds < 0:
+        raise ValueError("range_log_interval_seconds must be >= 0")
     effective_shaders_root = shaders_root if shaders_root is not None else (data_root / "shaders")
     resolved_roots = {
         "web": _try_resolve_root(web_root),
@@ -2860,6 +3205,10 @@ def create_server(
         "game": _try_resolve_root(game_root),
         "shaders": _try_resolve_root(effective_shaders_root),
         "boot": _try_resolve_root(boot_root),
+    }
+    mount_cache_prefixes = {
+        mount: (f"{mount}:{root_res}" if root_res is not None else None)
+        for mount, root_res in resolved_roots.items()
     }
     handler = partial(
         PlayGta6Handler,
@@ -2874,9 +3223,12 @@ def create_server(
         stream_chunk_bytes=stream_chunk_bytes,
         range_stream_chunk_bytes=range_stream_chunk_bytes,
         quiet=quiet,
+        quiet_range=quiet_range,
+        range_log_interval_seconds=range_log_interval_seconds,
         allow_stale=allow_stale,
         repo_root=repo_root,
         _resolved_roots=resolved_roots,
+        _mount_cache_prefixes=mount_cache_prefixes,
     )
     return QuietThreadingHTTPServer(
         (host, port),
@@ -2886,6 +3238,8 @@ def create_server(
         max_total_open_fds=max_total_open_fds,
         resolved_path_cache_size=resolved_path_cache_size,
         quiet=quiet,
+        quiet_range=quiet_range,
+        range_log_interval_seconds=range_log_interval_seconds,
     )
 
 
@@ -2986,6 +3340,11 @@ def main() -> None:
         help="Suppress per-request HTTP access logs on stderr.",
     )
     parser.add_argument(
+        "--quiet-range",
+        action="store_true",
+        help="Suppress 206 Partial Content Range access logs on stderr while keeping other logs.",
+    )
+    parser.add_argument(
         "--allow-stale",
         action="store_true",
         help=(
@@ -3046,6 +3405,7 @@ def main() -> None:
         range_stream_chunk_bytes=args.range_chunk_bytes,
         max_concurrent_fds_per_file=args.max_concurrent_fds,
         quiet=args.quiet,
+        quiet_range=args.quiet_range,
         allow_stale=args.allow_stale,
         repo_root=repo_root,
     )

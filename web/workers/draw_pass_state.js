@@ -130,9 +130,9 @@
     if (!isValidGpuBuffer(buffer, BUFFER_USAGE.VERTEX)) {
       return false;
     }
-    const normOffset = offset !== undefined ? offset : 0;
+    const normOffset = offset !== undefined && offset !== null ? offset : 0;
     if (
-      !Number.isInteger(normOffset) ||
+      !Number.isSafeInteger(normOffset) ||
       normOffset < 0 ||
       normOffset % VERTEX_OFFSET_ALIGNMENT !== 0
     ) {
@@ -148,17 +148,33 @@
         return false;
       }
     }
-    const bufSize =
-      typeof buffer.size === 'number' && Number.isFinite(buffer.size) ? buffer.size : null;
-    if (bufSize !== null) {
-      if (bufSize <= 0 || normOffset >= bufSize) {
+    const hasExplicitSize = size !== undefined && size !== null;
+    if (hasExplicitSize) {
+      if (!Number.isSafeInteger(size) || size <= 0) {
         return false;
       }
-      const explicitSize = size !== undefined && size !== null ? size : bufSize - normOffset;
-      if (!Number.isFinite(explicitSize) || explicitSize <= 0) {
+      if (!Number.isSafeInteger(normOffset + size)) {
         return false;
       }
-      if (normOffset + explicitSize > bufSize) {
+      if (requiredBytes > 0 && size < requiredBytes) {
+        return false;
+      }
+    }
+    const hasRawBufSize = buffer.size !== undefined && buffer.size !== null;
+    if (hasRawBufSize) {
+      if (
+        typeof buffer.size !== 'number' ||
+        !Number.isSafeInteger(buffer.size) ||
+        buffer.size <= 0
+      ) {
+        return false;
+      }
+      const bufSize = buffer.size;
+      if (normOffset >= bufSize) {
+        return false;
+      }
+      const explicitSize = hasExplicitSize ? size : bufSize - normOffset;
+      if (explicitSize <= 0 || normOffset + explicitSize > bufSize) {
         return false;
       }
       if (requiredBytes > 0 && explicitSize < requiredBytes) {
@@ -794,6 +810,19 @@
     }
   }
 
+  function invalidateBoundPipeline(exec, pipeline) {
+    if (!pipeline || exec._boundPipeline === null) {
+      return;
+    }
+    if (
+      exec._boundPipeline === pipeline ||
+      (typeof pipeline === 'object' && pipeline.pipeline && exec._boundPipeline === pipeline.pipeline)
+    ) {
+      exec._boundPipeline = null;
+      clearBoundBindGroups(exec);
+    }
+  }
+
   function clearScratchDrawRefs(exec) {
     if (exec._scratchDrawVbs) exec._scratchDrawVbs.length = 0;
     const vbPool = exec._scratchDrawVbPool;
@@ -967,7 +996,8 @@
       exec._elideRedundantPipelines &&
       exec._boundPipeline === gpuPipeline &&
       gpuPipeline !== null &&
-      gpuPipeline !== undefined
+      gpuPipeline !== undefined &&
+      gpuPipeline.destroyed !== true
     ) {
       exec._stats.redundantPipelineSkips += 1;
       exec._stats.elidedPipelineSets += 1;
@@ -988,6 +1018,32 @@
     return true;
   }
 
+  function syncFastBgDirtyBit(exec, slot, bit, bindGroup, hasDyn, src, start, explicitLen) {
+    if ((exec._stagedBgMask & bit) === 0) {
+      return;
+    }
+    if (
+      exec._stagedBgGroups[slot] === bindGroup &&
+      exec._stagedBgHasDyn[slot] === hasDyn &&
+      (hasDyn === 0 ||
+        (src === exec._stagedBgDynSource[slot] &&
+          start === exec._stagedBgDynStart[slot] &&
+          explicitLen === exec._stagedBgDynLength[slot]) ||
+        fastDynamicOffsetsEqual(
+          exec,
+          slot,
+          1,
+          exec._stagedBgDynSource[slot],
+          exec._stagedBgDynStart[slot],
+          exec._stagedBgDynLength[slot]
+        ))
+    ) {
+      exec._dirtyBgMask &= ~bit;
+    } else {
+      exec._dirtyBgMask |= bit;
+    }
+  }
+
   function bindFastBindGroupOnPassSynced(
     exec,
     pass,
@@ -1006,7 +1062,7 @@
       exec._boundBgGroups[slot] === bindGroup &&
       fastDynamicOffsetsEqual(exec, slot, hasDyn, src, start, explicitLen)
     ) {
-      exec._dirtyBgMask &= ~bit;
+      syncFastBgDirtyBit(exec, slot, bit, bindGroup, hasDyn, src, start, explicitLen);
       return false;
     }
     if (hasDyn === 1) {
@@ -1034,27 +1090,7 @@
     exec._boundBgMask |= bit;
     exec._boundBgGroups[slot] = bindGroup;
     copyFastDynamicOffsets(exec, slot, hasDyn, src, start, explicitLen);
-    if (
-      (exec._stagedBgMask & bit) !== 0 &&
-      exec._stagedBgGroups[slot] === bindGroup &&
-      exec._stagedBgHasDyn[slot] === hasDyn &&
-      (hasDyn === 0 ||
-        (src === exec._stagedBgDynSource[slot] &&
-          start === exec._stagedBgDynStart[slot] &&
-          explicitLen === exec._stagedBgDynLength[slot]) ||
-        fastDynamicOffsetsEqual(
-          exec,
-          slot,
-          1,
-          exec._stagedBgDynSource[slot],
-          exec._stagedBgDynStart[slot],
-          exec._stagedBgDynLength[slot]
-        ))
-    ) {
-      exec._dirtyBgMask &= ~bit;
-    } else if ((exec._stagedBgMask & bit) !== 0) {
-      exec._dirtyBgMask |= bit;
-    }
+    syncFastBgDirtyBit(exec, slot, bit, bindGroup, hasDyn, src, start, explicitLen);
     return true;
   }
 
@@ -1151,6 +1187,21 @@
     return true;
   }
 
+  function syncFastVbDirtyBit(exec, slot, bit, buffer, normOffset, normSize) {
+    if ((exec._stagedVbMask & bit) === 0) {
+      return;
+    }
+    if (
+      exec._stagedVbBuffers[slot] === buffer &&
+      exec._stagedVbOffsets[slot] === normOffset &&
+      exec._stagedVbSizes[slot] === normSize
+    ) {
+      exec._dirtyVbMask &= ~bit;
+    } else {
+      exec._dirtyVbMask |= bit;
+    }
+  }
+
   function bindFastVertexBufferOnPassSynced(exec, pass, slot, bit, buffer, offset, size) {
     const normOffset = offset || 0;
     const hasSize = size !== undefined && size !== null;
@@ -1165,7 +1216,7 @@
       exec._boundVbOffsets[slot] === normOffset &&
       exec._boundVbSizes[slot] === normSize
     ) {
-      exec._dirtyVbMask &= ~bit;
+      syncFastVbDirtyBit(exec, slot, bit, buffer, normOffset, normSize);
       return false;
     }
     if (hasSize) {
@@ -1178,16 +1229,7 @@
     exec._boundVbBuffers[slot] = buffer;
     exec._boundVbOffsets[slot] = normOffset;
     exec._boundVbSizes[slot] = normSize;
-    if (
-      (exec._stagedVbMask & bit) !== 0 &&
-      exec._stagedVbBuffers[slot] === buffer &&
-      (exec._stagedVbOffsets[slot] || 0) === normOffset &&
-      exec._stagedVbSizes[slot] === normSize
-    ) {
-      exec._dirtyVbMask &= ~bit;
-    } else if ((exec._stagedVbMask & bit) !== 0) {
-      exec._dirtyVbMask |= bit;
-    }
+    syncFastVbDirtyBit(exec, slot, bit, buffer, normOffset, normSize);
     return true;
   }
 
@@ -1250,6 +1292,27 @@
     return true;
   }
 
+  function syncIbDirtyFlag(exec, buffer, indexFormat, normOffset, normSize) {
+    if (!exec._hasStagedIb) {
+      exec._dirtyIb = false;
+      return;
+    }
+    const stagedOffset =
+      exec._stagedIbOffset === undefined || exec._stagedIbOffset === null
+        ? 0
+        : exec._stagedIbOffset;
+    const stagedSize =
+      exec._stagedIbSize !== undefined && exec._stagedIbSize !== null
+        ? exec._stagedIbSize
+        : null;
+    exec._dirtyIb = !(
+      exec._stagedIbBuffer === buffer &&
+      exec._stagedIbFormat === indexFormat &&
+      stagedOffset === normOffset &&
+      stagedSize === normSize
+    );
+  }
+
   function bindIndexBufferOnPass(exec, pass, buffer, indexFormat, offset, size) {
     syncPassTracking(exec, pass);
     const normOffset = offset || 0;
@@ -1266,7 +1329,7 @@
       buffer !== undefined &&
       buffer.destroyed !== true
     ) {
-      exec._dirtyIb = false;
+      syncIbDirtyFlag(exec, buffer, indexFormat, normOffset, normSize);
       exec._stats.redundantIndexBufferSkips += 1;
       exec._stats.elidedIndexBufferSets += 1;
       exec._stats.totalElidedStateCalls += 1;
@@ -1284,7 +1347,7 @@
     exec._boundIbFormat = indexFormat;
     exec._boundIbOffset = normOffset;
     exec._boundIbSize = normSize;
-    exec._dirtyIb = false;
+    syncIbDirtyFlag(exec, buffer, indexFormat, normOffset, normSize);
     return true;
   }
 
@@ -1648,13 +1711,16 @@
     exec._stagedIbFormat = indexFormat;
     exec._stagedIbOffset = offset;
     exec._stagedIbSize = size;
-    const normOffset = offset || 0;
+    const rawOffset = offset === undefined || offset === null ? 0 : offset;
     const normSize = size !== undefined && size !== null ? size : null;
     exec._dirtyIb = !(
       exec._hasBoundIb &&
       exec._boundIbBuffer === buffer &&
       exec._boundIbFormat === indexFormat &&
-      exec._boundIbOffset === normOffset &&
+      Number.isSafeInteger(rawOffset) &&
+      rawOffset >= 0 &&
+      exec._boundIbOffset === rawOffset &&
+      (normSize === null || (Number.isSafeInteger(normSize) && normSize >= 0)) &&
       exec._boundIbSize === normSize
     );
     return true;
@@ -2576,7 +2642,10 @@
           (dirtyVb & bit) === 0 &&
           (boundVb & bit) !== 0 &&
           buf !== null &&
-          buf.destroyed !== true
+          buf.destroyed !== true &&
+          exec._boundVbBuffers[slot] === buf &&
+          exec._boundVbOffsets[slot] === vbOffs[slot] &&
+          exec._boundVbSizes[slot] === vbSizes[slot]
         ) {
           vertexBuffersElided += 1;
           continue;
@@ -2701,6 +2770,7 @@
           elideBg &&
           (dirtyBg & bit) === 0 &&
           (boundBg & bit) !== 0 &&
+          exec._boundBgGroups[slot] === bg &&
           (hasDyn === 0 ||
             fastDynamicOffsetsEqual(
               exec,
@@ -2816,27 +2886,56 @@
       return IB_STATUS_INVALID;
     }
     const elemBytes = format === 'uint32' ? 4 : 2;
-    const offset = exec._stagedIbOffset || 0;
-    if (!Number.isInteger(offset) || offset < 0 || offset % elemBytes !== 0) {
+    const rawOffset = exec._stagedIbOffset;
+    const offset = rawOffset === undefined || rawOffset === null ? 0 : rawOffset;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset % elemBytes !== 0) {
       return IB_STATUS_INVALID_RANGE;
     }
-    const bufSize = typeof buf.size === 'number' && Number.isFinite(buf.size) ? buf.size : null;
-    if (bufSize !== null) {
-      const sz = exec._stagedIbSize;
-      const effectiveSize = sz !== undefined && sz !== null ? sz : bufSize - offset;
+    const sz = exec._stagedIbSize;
+    const hasExplicitSize = sz !== undefined && sz !== null;
+    if (hasExplicitSize && (!Number.isSafeInteger(sz) || sz < 0)) {
+      return IB_STATUS_INVALID_RANGE;
+    }
+    if (
+      !Number.isSafeInteger(firstIndex) ||
+      firstIndex < 0 ||
+      !Number.isSafeInteger(indexCount) ||
+      indexCount < 0
+    ) {
+      return IB_STATUS_INVALID_RANGE;
+    }
+    const neededBytes = (firstIndex + indexCount) * elemBytes;
+    if (!Number.isSafeInteger(neededBytes)) {
+      return IB_STATUS_INVALID_RANGE;
+    }
+    if (hasExplicitSize) {
+      if (!Number.isSafeInteger(offset + sz) || sz < neededBytes) {
+        return IB_STATUS_INVALID_RANGE;
+      }
+    }
+    const hasRawBufSize = buf.size !== undefined && buf.size !== null;
+    if (hasRawBufSize) {
+      if (typeof buf.size !== 'number' || !Number.isSafeInteger(buf.size) || buf.size < 0) {
+        return IB_STATUS_INVALID_RANGE;
+      }
+      const bufSize = buf.size;
+      const effectiveSize = hasExplicitSize ? sz : bufSize - offset;
       if (offset >= bufSize || offset + effectiveSize > bufSize) {
         return IB_STATUS_INVALID_RANGE;
       }
-      const neededBytes = (firstIndex + indexCount) * elemBytes;
       if (effectiveSize < neededBytes) {
         return IB_STATUS_INVALID_RANGE;
       }
     }
+    const normSize = hasExplicitSize ? sz : null;
     if (
       exec._elideRedundantIndexBuffers &&
       !exec._dirtyIb &&
       exec._hasBoundIb &&
       exec._boundIbBuffer === buf &&
+      exec._boundIbFormat === format &&
+      exec._boundIbOffset === offset &&
+      exec._boundIbSize === normSize &&
       exec._boundIbBuffer.destroyed !== true
     ) {
       exec._stats.redundantIndexBufferSkips += 1;
@@ -2942,6 +3041,10 @@
 
     invalidateBoundBindGroup(bindGroup) {
       invalidateBoundBindGroup(this, bindGroup);
+    }
+
+    invalidateBoundPipeline(pipeline) {
+      invalidateBoundPipeline(this, pipeline);
     }
 
     resetPassState() {
@@ -3184,6 +3287,7 @@
     syncPassTracking,
     invalidateBoundBufferSlot,
     invalidateBoundBindGroup,
+    invalidateBoundPipeline,
     resetState,
     fastDynamicOffsetsEqual,
     copyFastDynamicOffsets,

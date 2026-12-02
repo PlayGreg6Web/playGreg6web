@@ -4390,6 +4390,389 @@ void test_concurrent_same_page_lazy_allocation() {
     CHECK(descriptor_mirror_owner_bytes() == base_owner);
 }
 
+// ---------------------------------------------------------------------------
+// 3D / Cubemap / CubeArray / Storage-Texture subresource ranges, CB-index
+// parameter_mask + memoization, slot_changed_since, resolve_gpu_batch, and
+// BindGroupCache bounded eviction/layout-hash hygiene (#2419, #663).
+// ---------------------------------------------------------------------------
+
+void test_3d_cube_storage_and_zero_sentinel_subresource_ranges() {
+    // 1. Cubemap UAV mip-chain compute dispatch: sampling mip 1 while writing UAV mip 2 must not conflict,
+    //    whereas sampling mip 2 while writing UAV mip 2 MUST conflict.
+    ViewDescriptor cube_uav{};
+    cube_uav.kind = DescriptorKind::Uav;
+    cube_uav.dimension = ViewDimension::TextureCube;
+    cube_uav.resource_id = 101;
+    cube_uav.first_mip = 2;
+    cube_uav.mip_levels = 1;
+    const SubresourceRange cu_range = view_subresource_range(cube_uav);
+    CHECK(cu_range.first_mip == 2 && cu_range.mip_count == 1);
+    CHECK(cu_range.first_slice == 0 && cu_range.slice_count == 6);
+
+    ViewDescriptor cube_srv_mip1{};
+    cube_srv_mip1.kind = DescriptorKind::Srv;
+    cube_srv_mip1.dimension = ViewDimension::TextureCube;
+    cube_srv_mip1.resource_id = 101;
+    cube_srv_mip1.first_mip = 1;
+    cube_srv_mip1.mip_levels = 1;
+
+    ViewDescriptor cube_srv_mip2 = cube_srv_mip1;
+    cube_srv_mip2.first_mip = 2;
+
+    UsageScope scope;
+    scope.add(101, view_subresource_range(cube_srv_mip1), view_usage(cube_srv_mip1));
+    scope.add(101, cu_range, view_usage(cube_uav));
+    CHECK(scope.find_conflicts(nullptr) == 0);
+    scope.add(101, view_subresource_range(cube_srv_mip2), view_usage(cube_srv_mip2));
+    CHECK(scope.find_conflicts(nullptr) == 1);
+
+    // 2. CubeArray UAV vs SRV slice isolation and overlap.
+    ViewDescriptor ca_uav{};
+    ca_uav.kind = DescriptorKind::Uav;
+    ca_uav.dimension = ViewDimension::TextureCubeArray;
+    ca_uav.resource_id = 102;
+    ca_uav.first_mip = 1;
+    ca_uav.mip_levels = 1;
+    ca_uav.first_array_slice = 6;
+    ca_uav.array_size = 2;  // 2 cubes -> faces [6..18)
+    const SubresourceRange ca_uav_range = view_subresource_range(ca_uav);
+    CHECK(ca_uav_range.first_mip == 1 && ca_uav_range.mip_count == 1);
+    CHECK(ca_uav_range.first_slice == 6 && ca_uav_range.slice_count == 12);
+
+    ViewDescriptor ca_srv_disjoint{};
+    ca_srv_disjoint.kind = DescriptorKind::Srv;
+    ca_srv_disjoint.dimension = ViewDimension::TextureCubeArray;
+    ca_srv_disjoint.resource_id = 102;
+    ca_srv_disjoint.first_mip = 1;
+    ca_srv_disjoint.mip_levels = 1;
+    ca_srv_disjoint.first_array_slice = 0;
+    ca_srv_disjoint.array_size = 1;  // faces [0..6)
+
+    scope.clear();
+    scope.add(102, ca_uav_range, view_usage(ca_uav));
+    scope.add(102, view_subresource_range(ca_srv_disjoint), view_usage(ca_srv_disjoint));
+    CHECK(scope.find_conflicts(nullptr) == 0);
+    // Overflow guard on huge cube count + zero sentinel ("all remaining cubes").
+    ViewDescriptor ca_srv_zero = ca_srv_disjoint;
+    ca_srv_zero.array_size = 0;
+    CHECK(view_subresource_range(ca_srv_zero).slice_count == kAllMips);
+    ViewDescriptor ca_srv_huge = ca_srv_disjoint;
+    ca_srv_huge.array_size = (kAllMips / 6u) + 1u;
+    CHECK(view_subresource_range(ca_srv_huge).slice_count == kAllMips);
+    scope.add(102, view_subresource_range(ca_srv_zero), view_usage(ca_srv_zero));
+    CHECK(scope.find_conflicts(nullptr) == 1);
+
+    // 3. 3D volume texture mip isolation + zero mip_levels / array_size sentinels.
+    ViewDescriptor vol_uav{};
+    vol_uav.kind = DescriptorKind::Uav;
+    vol_uav.dimension = ViewDimension::Texture3D;
+    vol_uav.resource_id = 103;
+    vol_uav.first_mip = 0;
+    vol_uav.mip_levels = 1;
+    ViewDescriptor vol_srv_mip1{};
+    vol_srv_mip1.kind = DescriptorKind::Srv;
+    vol_srv_mip1.dimension = ViewDimension::Texture3D;
+    vol_srv_mip1.resource_id = 103;
+    vol_srv_mip1.first_mip = 1;
+    vol_srv_mip1.mip_levels = 1;
+    ViewDescriptor vol_srv_all_zero_sentinel = vol_srv_mip1;
+    vol_srv_all_zero_sentinel.first_mip = 0;
+    vol_srv_all_zero_sentinel.mip_levels = 0;  // WebGPU/descriptor_words "all remaining mips"
+    CHECK(view_subresource_range(vol_srv_all_zero_sentinel).mip_count == kAllMips);
+
+    scope.clear();
+    scope.add(103, view_subresource_range(vol_uav), view_usage(vol_uav));
+    scope.add(103, view_subresource_range(vol_srv_mip1), view_usage(vol_srv_mip1));
+    CHECK(scope.find_conflicts(nullptr) == 0);
+    scope.add(103, view_subresource_range(vol_srv_all_zero_sentinel), view_usage(vol_srv_all_zero_sentinel));
+    CHECK(scope.find_conflicts(nullptr) == 1);
+
+    // 2D-Array with array_size == 0 ("all remaining layers") must report kAllMips, not empty.
+    ViewDescriptor arr_srv{};
+    arr_srv.kind = DescriptorKind::Srv;
+    arr_srv.dimension = ViewDimension::Texture2DArray;
+    arr_srv.resource_id = 104;
+    arr_srv.first_mip = 0;
+    arr_srv.mip_levels = 0;
+    arr_srv.first_array_slice = 2;
+    arr_srv.array_size = 0;
+    const SubresourceRange arr_range = view_subresource_range(arr_srv);
+    CHECK(arr_range.mip_count == kAllMips && arr_range.first_slice == 2 && arr_range.slice_count == kAllMips);
+}
+
+void test_cb_index_parameter_mask_and_memo_hot_path() {
+    struct CountingCbSource final : DescriptorSlotSource {
+        const DescriptorHeap* mem_heap = nullptr;
+        uint64_t cb_va = 0x90000;
+        std::map<uint64_t, uint32_t> dwords;
+        mutable uint32_t cbv_view_calls = 0;
+        mutable uint32_t read_gpu_calls = 0;
+
+        bool reads(const DescriptorHeap& h) const override { return &h == mem_heap; }
+        bool snapshot(const DescriptorHeap&, uint32_t, uint32_t, std::vector<uint8_t>* out) const override {
+            out->clear();
+            return false;
+        }
+        ViewDescriptor view(const DescriptorHeap& h, uint32_t idx, DescriptorRangeType range) const override {
+            if (range == DescriptorRangeType::Cbv) {
+                ++cbv_view_calls;
+                ViewDescriptor v{};
+                v.kind = DescriptorKind::Cbv;
+                v.first_element_or_address = cb_va;
+                v.num_elements_or_size = 512;
+                return v;
+            }
+            const ViewDescriptor* p = h.view(idx);
+            return p != nullptr ? *p : ViewDescriptor{};
+        }
+        bool sampler(const DescriptorHeap&, uint32_t, SamplerDesc*) const override { return false; }
+        bool read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const override {
+            ++read_gpu_calls;
+            if (bytes != 4) {
+                return false;
+            }
+            const auto it = dwords.find(gpu_address);
+            if (it == dwords.end()) {
+                return false;
+            }
+            std::memcpy(out, &it->second, 4);
+            return true;
+        }
+    };
+
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 128, true);
+    for (uint32_t i = 0; i < 64; ++i) {
+        ViewDesc d = texture2d_srv(0, 1);
+        d.dimension = (i % 3 == 0) ? ViewDimension::Texture3D
+                                   : (i % 3 == 1) ? ViewDimension::TextureCube
+                                                  : ViewDimension::Texture2DArray;
+        CHECK(reg.create_shader_resource_view(3000u + i, &d, cpu_at(heap, i)) == Status::Ok);
+    }
+
+    RootSignatureDesc rsd;
+    rsd.flags = RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Cbv, 2, 0)}));  // p0: CBV table b0..b1
+    rsd.parameters.push_back(constants(2, 4));                                 // p1: 4 root constants b2
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+
+    // 1. SM 6.6 implicit CBV + stride: 1 cb_index_parameter: unbound index_offset root constants
+    //    must degrade gracefully to a counted CB miss (Status::Ok + Null entry) without requiring p1
+    //    in parameter_mask().
+    ShaderBinding impl_b{};
+    impl_b.binding = 0;
+    impl_b.register_class = DescriptorRangeType::Srv;
+    impl_b.heap = HeapAccess::Resource;
+    impl_b.heap_index_source = HeapIndexSource::CbTable;
+    impl_b.heap_index_parameter = kNoIndex;  // SM 6.6 implicit ResourceDescriptorHeap
+    impl_b.cb_table_slot = 0;
+    impl_b.cb_byte_offset = 16;
+    impl_b.heap_shift = 5;
+    impl_b.cb_index_parameter = 1;
+    impl_b.cb_index_dword = 0;
+    impl_b.cb_index_stride = 1;
+    const ShaderBinding impl_arr[] = {impl_b};
+    const BindGroupPlan impl_plan = BindGroupPlan::build(rs, impl_arr, WebGpuStage::Fragment);
+    CHECK(impl_plan.unresolved_count() == 0);
+    CHECK(impl_plan.parameter_mask() == 0ull);
+    CHECK(impl_plan.bound_parameter_mask() == 0ull);
+
+    RootArgumentState st;
+    DescriptorHeap* bound_heaps[] = {heap};
+    CHECK(st.set_descriptor_heaps(1, bound_heaps) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+    BindGroupCache cache;
+    {
+        const BindGroupLookup miss = cache.get_or_build(st, BindPoint::Graphics, impl_plan, 1, test_resolver, nullptr);
+        CHECK(miss.status == Status::Ok && miss.bind_group != nullptr);
+        CHECK(miss.bind_group->entries[0].kind == BindResourceKind::Null);
+        CHECK(cache.cb_index_misses() == 1u && cache.heap_index_misses() == 1u);
+    }
+
+    // 2. 32-element LaneIndexedResourceHeap window + 4 packed-bitfield CbvIndexedResourceHeap entries
+    //    sharing ONE CbTable CBV (p0 slot 0) with stride: 1 index_offset (p1 dword 0).
+    //    CbvReadMemo must decode the CbTable CBV once and read the shared CB dword once!
+    std::vector<ShaderBinding> binds;
+    for (uint32_t k = 0; k < 32; ++k) {
+        ShaderBinding b{};
+        b.binding = k;
+        b.register_class = DescriptorRangeType::Srv;
+        b.heap = HeapAccess::Resource;
+        b.heap_index_source = HeapIndexSource::CbTable;
+        b.heap_index_parameter = 0;
+        b.cb_table_slot = 0;
+        b.cb_byte_offset = 16;
+        b.cb_bit_offset = 0;
+        b.cb_mask = 0xffu;
+        b.heap_shift = 5;
+        b.cb_index_parameter = 1;
+        b.cb_index_dword = 0;
+        b.cb_index_stride = 1;
+        b.array_size = 32;
+        b.array_index = k;
+        binds.push_back(b);
+    }
+    for (uint32_t bit = 0; bit < 4; ++bit) {
+        ShaderBinding b{};
+        b.binding = 32u + bit;
+        b.register_class = DescriptorRangeType::Srv;
+        b.heap = HeapAccess::Resource;
+        b.heap_index_source = HeapIndexSource::CbTable;
+        b.heap_index_parameter = 0;
+        b.cb_table_slot = 0;
+        b.cb_byte_offset = 16;
+        b.cb_bit_offset = bit * 8u;
+        b.cb_mask = 0xffu;
+        b.heap_shift = 5;
+        b.cb_index_parameter = 1;
+        b.cb_index_dword = 0;
+        b.cb_index_stride = 1;
+        binds.push_back(b);
+    }
+    const BindGroupPlan memo_plan = BindGroupPlan::build(rs, binds, WebGpuStage::Compute);
+    CHECK(memo_plan.unresolved_count() == 0);
+    CHECK(memo_plan.parameter_mask() == (1ull << 0));
+    CHECK(memo_plan.bound_parameter_mask() == 0ull);
+
+    CountingCbSource src;
+    src.mem_heap = heap;
+    // Pack 4 indices [10, 11, 12, 13] into one 32-bit dword at 0x90000 + 16 + (7 & ~3) = 0x90014.
+    src.dwords[0x90000 + 16 + 4] = 10u | (11u << 8) | (12u << 16) | (13u << 24);
+    // Second offset (11 & ~3) = 8 -> 0x90018 holds [20, 21, 22, 23].
+    src.dwords[0x90000 + 16 + 8] = 20u | (21u << 8) | (22u << 16) | (23u << 24);
+    cache.set_slot_source(&src);
+    CHECK(st.set_root_signature(BindPoint::Compute, &rs) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Compute, 0, gpu_at(heap, 0)) == Status::Ok);
+    const uint32_t rc[4] = {7u, 0u, 0u, 0u};  // 7 & ~3 == 4
+    CHECK(st.set_root_constants(BindPoint::Compute, 1, 4, rc, 0) == Status::Ok);
+
+    BindGroupLookup res = cache.get_or_build(st, BindPoint::Compute, memo_plan, 77, test_resolver, nullptr);
+    CHECK(res.status == Status::Ok && res.bind_group != nullptr && res.bind_group->entries.size() == 36);
+    CHECK(src.cbv_view_calls == 1u);  // memoized across all 36 bindings!
+    CHECK(src.read_gpu_calls == 1u);  // memoized across all 32 lane elements + 4 bitfield bindings!
+    for (uint32_t k = 0; k < 32; ++k) {
+        CHECK(res.bind_group->entries[k].resource_id == 3010u + k);
+    }
+    CHECK(res.bind_group->entries[32].resource_id == 3010u);
+    CHECK(res.bind_group->entries[33].resource_id == 3011u);
+    CHECK(res.bind_group->entries[34].resource_id == 3012u);
+    CHECK(res.bind_group->entries[35].resource_id == 3013u);
+
+    // Updating only cb_index_parameter selects the new byte-offset dword (still 1 view + 1 read!).
+    const uint32_t rc2[4] = {11u, 0u, 0u, 0u};
+    CHECK(st.set_root_constants(BindPoint::Compute, 1, 4, rc2, 0) == Status::Ok);
+    BindGroupLookup res2 = cache.get_or_build(st, BindPoint::Compute, memo_plan, 77, test_resolver, nullptr);
+    CHECK(res2.status == Status::Ok && res2.bind_group != nullptr && res2.rebuilt);
+    CHECK(src.cbv_view_calls == 2u);
+    CHECK(src.read_gpu_calls == 2u);
+    CHECK(res2.bind_group->entries[0].resource_id == 3020u);
+    CHECK(res2.bind_group->entries[35].resource_id == 3023u);
+}
+
+void test_slot_changed_since_batch_resolve_and_cache_bounds() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* views = make_heap(reg, DescriptorHeapType::CbvSrvUav, 1024, true);
+    DescriptorHeap* smps = make_heap(reg, DescriptorHeapType::Sampler, 512, true);
+    DescriptorHeap* temp = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
+
+    // 1. DescriptorHeap::slot_changed_since across unallocated pages, clean/dirty blocks, and neighbor slots.
+    CHECK(!views->slot_changed_since(0, 0));
+    CHECK(!views->slot_changed_since(999, 0));
+    CHECK(!views->slot_changed_since(1024, 0));  // OOB
+    ViewDesc d = texture2d_srv(0, 1);
+    CHECK(reg.create_shader_resource_view(11, &d, cpu_at(views, 10)) == Status::Ok);
+    const uint64_t g1 = views->generation();
+    CHECK(views->slot_changed_since(10, 0));
+    CHECK(!views->slot_changed_since(10, g1));
+    CHECK(!views->slot_changed_since(11, 0));   // same block as slot 10, untouched
+    CHECK(!views->slot_changed_since(300, 0));  // unallocated page 1
+
+    SamplerDesc sd{};
+    sd.max_anisotropy = 8;
+    CHECK(reg.create_sampler(sd, cpu_at(smps, 260)) == Status::Ok);  // page 1
+    CHECK(smps->slot_changed_since(260, 0));
+    CHECK(!smps->slot_changed_since(260, smps->generation()));
+    CHECK(!smps->slot_changed_since(261, 0));
+
+    // 2. DescriptorHeapRegistry::resolve_gpu_batch with valid, null, CPU-tag, OOB, and destroyed-heap handles.
+    const uint64_t stale_handle = gpu_at(temp, 4).ptr;
+    reg.destroy_heap(temp);
+    const uint64_t handles[6] = {
+        gpu_at(views, 10).ptr,
+        0ull,
+        cpu_at(views, 10).ptr,  // wrong tag for GPU
+        gpu_at(smps, 260).ptr,
+        stale_handle,
+        gpu_at(views, 1024).ptr,  // OOB
+    };
+    ResolvedDescriptor resolved[6]{};
+    uint8_t ok[6]{};
+    reg.resolve_gpu_batch(handles, resolved, ok);
+    CHECK(ok[0] == 1u && resolved[0].heap == views && resolved[0].index == 10u);
+    CHECK(ok[1] == 0u);
+    CHECK(ok[2] == 0u);
+    CHECK(ok[3] == 1u && resolved[3].heap == smps && resolved[3].index == 260u);
+    CHECK(ok[4] == 0u);
+    CHECK(ok[5] == 0u);
+
+    // 3. BindGroupCache IdHashList (> 4 groups sharing one resource id), exact eviction, and end_epoch bounds.
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 1, 0)}));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+    const ShaderBinding sb[] = {{0, DescriptorRangeType::Srv, 0, 0, false}};
+    const BindGroupPlan plan = BindGroupPlan::build(rs, sb, WebGpuStage::Fragment);
+
+    // Write the same resource_id (777) into 8 distinct slots so 8 cached bind groups share id 777
+    // (exceeds IdHashList::kInlineCap == 4, exercising both inline and overflow paths).
+    for (uint32_t i = 0; i < 8; ++i) {
+        CHECK(reg.create_shader_resource_view(777, &d, cpu_at(views, 50 + i)) == Status::Ok);
+    }
+    CHECK(reg.create_shader_resource_view(888, &d, cpu_at(views, 60)) == Status::Ok);
+
+    RootArgumentState st;
+    DescriptorHeap* bh[] = {views};
+    CHECK(st.set_descriptor_heaps(1, bh) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+
+    BindGroupCache cache;
+    for (uint32_t i = 0; i < 8; ++i) {
+        CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(views, 50 + i)) == Status::Ok);
+        BindGroupLookup l = cache.get_or_build(st, BindPoint::Graphics, plan, 100 + i, test_resolver, nullptr);
+        CHECK(l.status == Status::Ok && l.bind_group != nullptr);
+        l.bind_group->gpu_id = 500 + i;
+    }
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(views, 60)) == Status::Ok);
+    BindGroupLookup keep = cache.get_or_build(st, BindPoint::Graphics, plan, 200, test_resolver, nullptr);
+    CHECK(keep.status == Status::Ok && keep.bind_group != nullptr);
+    keep.bind_group->gpu_id = 999;
+    CHECK(cache.size() == 9);
+
+    std::vector<uint32_t> retired;
+    CHECK(cache.evict_resource(777, &retired) == 8);
+    CHECK(retired.size() == 8 && cache.size() == 1);
+
+    // Evicting the last entry resets id tracking cleanly and leaves cache empty.
+    retired.clear();
+    CHECK(cache.evict_resource(888, &retired) == 1);
+    CHECK(retired.size() == 1 && retired[0] == 999 && cache.size() == 0);
+
+    // Bounded last_hash_table_ across many layouts & epochs.
+    for (uint32_t i = 0; i < 400; ++i) {
+        CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(views, 60)) == Status::Ok);
+        BindGroupLookup l = cache.get_or_build(st, BindPoint::Graphics, plan, 1000 + i, test_resolver, nullptr);
+        CHECK(l.status == Status::Ok && l.bind_group != nullptr);
+        l.bind_group->gpu_id = 2000 + i;
+    }
+    retired.clear();
+    CHECK(cache.end_epoch(16, &retired) == 384);
+    CHECK(cache.size() == 16 && retired.size() == 384);
+    retired.clear();
+    cache.clear(&retired);
+    CHECK(cache.size() == 0 && retired.size() == 16);
+}
+
 }  // namespace
 
 int main() {
@@ -4442,6 +4825,9 @@ int main() {
     test_sparse_large_heap_and_accounting();
     test_sparse_copies_and_cross_page_overlaps();
     test_concurrent_same_page_lazy_allocation();
+    test_3d_cube_storage_and_zero_sentinel_subresource_ranges();
+    test_cb_index_parameter_mask_and_memo_hot_path();
+    test_slot_changed_since_batch_resolve_and_cache_bounds();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);

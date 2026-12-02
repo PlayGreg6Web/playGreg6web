@@ -131,6 +131,13 @@ pub(super) struct IrEmitter {
     /// Reverse index `vgpr -> [(lane, local)]` for syncing VALU overwrites & dynamic-lane reads.
     pub(super) vgpr_lane_slots: BTreeMap<u8, Vec<(u8, Handle<LocalVariable>)>>,
     pub(super) vcc_local: Option<Handle<LocalVariable>>,
+    /// Dedicated `vcc_hi: u32` register (`107`) when read/written as a scalar SGPR outside
+    /// Wave64 subgroup-ballot mode (e.g. Wave32 general-purpose SGPR allocation).
+    pub(super) vcc_hi_local: Option<Handle<LocalVariable>>,
+    /// `true` when `vcc_local` is typed as `u32` (full 32-bit `vcc_lo` register in non-subgroups
+    /// mode or whenever `vcc_lo` receives 32-bit scalar writes), rather than `bool` (lazy
+    /// subgroup-ballot predicate mode).
+    pub(super) vcc_is_u32: bool,
     pub(super) scc_local: Option<Handle<LocalVariable>>,
     /// Single-lane `exec_mask: u32` (`1u` = this invocation's lane is active).
     pub(super) exec_local: Option<Handle<LocalVariable>>,
@@ -1770,11 +1777,28 @@ impl IrEmitter {
             vgpr_lane_slots.entry(v).or_default().push((lane, local));
         }
 
+        let subgroups_active = plan.wave_emul_mode == WaveEmulMode::Subgroups
+            && matches!(plan.stage, ShaderStage::Compute | ShaderStage::Fragment);
+        let vcc_is_u32 = !subgroups_active || plan.vcc_lo_scalar_written;
+
         let vcc_local = if plan.needs_vcc {
             Some(func.local_variables.append(
                 LocalVariable {
                     name: Some("vcc".to_string()),
-                    ty: bool_ty,
+                    ty: if vcc_is_u32 { u32_ty } else { bool_ty },
+                    init: None,
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        let vcc_hi_local = if plan.needs_vcc_hi {
+            Some(func.local_variables.append(
+                LocalVariable {
+                    name: Some("vcc_hi".to_string()),
+                    ty: u32_ty,
                     init: None,
                 },
                 Span::UNDEFINED,
@@ -1893,6 +1917,8 @@ impl IrEmitter {
             lane_spill_locals,
             vgpr_lane_slots,
             vcc_local,
+            vcc_hi_local,
+            vcc_is_u32,
             scc_local,
             exec_local,
             m0_local,
@@ -1954,8 +1980,16 @@ impl IrEmitter {
             self.store_local(local, z);
         }
         if let Some(vcc) = self.vcc_local {
-            let f = self.lit_bool(false);
-            self.store_local(vcc, f);
+            let init_val = if self.vcc_is_u32 {
+                self.lit_u32(0)
+            } else {
+                self.lit_bool(false)
+            };
+            self.store_local(vcc, init_val);
+        }
+        if let Some(vcc_hi) = self.vcc_hi_local {
+            let z = self.lit_u32(0);
+            self.store_local(vcc_hi, z);
         }
         if let Some(scc) = self.scc_local {
             let f = self.lit_bool(false);

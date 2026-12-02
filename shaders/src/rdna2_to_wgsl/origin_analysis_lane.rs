@@ -1528,30 +1528,78 @@ mod tests {
     }
 
     #[test]
-    fn negative_non_lane_dynamic_cbv_byte_offset_stays_dynamic_offset_unbounded() {
-        // Soundness guard: uniform root-constant byte-offset CBV indexing (`s_and_b32 s14, s14, -4`)
-        // is NOT per-lane and MUST remain conservatively unresolved (`dynamic_offset_unbounded`).
-        let mut w = Vec::new();
-        w.push(enc_sop1(0x03, 12, 5));
-        w.push(enc_sop1(0x03, 13, 0x80));
-        w.extend_from_slice(&enc_smem(0x02, 16, 2, 0x7D, 0)); // CBV V# in s[16:19]
-        w.push(enc_sop2(0x0E, 14, 14, 196)); // s_and_b32 s14, s14, -4 (inline -4 = 196)
-        w.extend_from_slice(&enc_smem(0x08, 24, 8, 14, 0)); // s_buffer_load_dword s24, s[16:19], s14
-        w.push(enc_sop2(0x1E, 24, 24, 128 + 5)); // s_lshl_b32 s24, s24, 5
-        w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0)); // s_load_dwordx8 s[32:39], s[12:13], s24
-        w.extend_from_slice(&enc_mimg_load(0, 4, 8));
-        w.push(enc_sopp(0x01, 0));
+    fn negative_non_lane_dynamic_cbv_byte_offset_never_promotes_to_lane_heap() {
+        // Soundness guard (#663 / #2419):
+        // 1. Uniform root-constant dword-masked byte-offset CBV indexing (`s_and_b32 s14, s14, -4`)
+        //    resolves to `CbvIndexedResourceHeap` with `stride: 1` (and NEVER `LaneIndexedResourceHeap`).
+        {
+            let mut w = Vec::new();
+            w.push(enc_sop1(0x03, 12, 5));
+            w.push(enc_sop1(0x03, 13, 0x80));
+            w.extend_from_slice(&enc_smem(0x02, 16, 2, 0x7D, 0)); // CBV V# in s[16:19]
+            w.push(enc_sop2(0x0E, 14, 14, 196)); // s_and_b32 s14, s14, -4 (inline -4 = 196)
+            w.extend_from_slice(&enc_smem(0x08, 24, 8, 14, 0)); // s_buffer_load_dword s24, s[16:19], s14
+            w.push(enc_sop2(0x1E, 24, 24, 128 + 5)); // s_lshl_b32 s24, s24, 5
+            w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0)); // s_load_dwordx8 s[32:39], s[12:13], s24
+            w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+            w.push(enc_sopp(0x01, 0));
 
-        let out = translate_compute(&w);
-        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d binding");
-        assert_eq!(tex.source, None);
-        assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
-        assert_naga_roundtrip(&out.wgsl);
+            let out = translate_compute(&w);
+            assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+            let tex = out
+                .bindings
+                .iter()
+                .find(|b| b.kind == "texture_2d")
+                .expect("expected texture_2d binding");
+            assert_eq!(
+                tex.source,
+                Some(WgslBindingSource::CbvIndexedResourceHeap(
+                    crate::rdna2_to_wgsl::types::CbvIndexedHeapSource {
+                        cbv: crate::rdna2_to_wgsl::types::CbvRefSource::Table {
+                            user_sgpr: 4,
+                            table_byte_offset: 0,
+                        },
+                        byte_offset: 0,
+                        shift: 5,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 32,
+                        index_offset: Some(crate::rdna2_to_wgsl::types::CbvRootIndexOffset {
+                            user_sgpr: 14,
+                            stride: 1,
+                        }),
+                    }
+                ))
+            );
+            assert_eq!(tex.unresolved_reason, None);
+            assert_naga_roundtrip(&out.wgsl);
+        }
+
+        // 2. Non-lane root-constant CBV offset with an invalid mask (`s_and_b32 s14, s14, -3`)
+        //    is neither `stride: 1` nor per-lane and MUST remain conservatively unresolved.
+        {
+            let mut w = Vec::new();
+            w.push(enc_sop1(0x03, 12, 5));
+            w.push(enc_sop1(0x03, 13, 0x80));
+            w.extend_from_slice(&enc_smem(0x02, 16, 2, 0x7D, 0)); // CBV V# in s[16:19]
+            w.push(enc_sop2(0x0E, 14, 14, 195)); // s_and_b32 s14, s14, -3 (inline -3 = 195)
+            w.extend_from_slice(&enc_smem(0x08, 24, 8, 14, 0)); // s_buffer_load_dword s24, s[16:19], s14
+            w.push(enc_sop2(0x1E, 24, 24, 128 + 5)); // s_lshl_b32 s24, s24, 5
+            w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0)); // s_load_dwordx8 s[32:39], s[12:13], s24
+            w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+            w.push(enc_sopp(0x01, 0));
+
+            let out = translate_compute(&w);
+            assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+            let tex = out
+                .bindings
+                .iter()
+                .find(|b| b.kind == "texture_2d")
+                .expect("expected texture_2d binding");
+            assert_eq!(tex.source, None);
+            assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+            assert_naga_roundtrip(&out.wgsl);
+        }
     }
 
     #[test]

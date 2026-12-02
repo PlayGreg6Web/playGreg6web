@@ -699,6 +699,9 @@
    * @param {GPUAdapter} adapter
    */
   async function requestNegotiatedDevice(adapter) {
+    if (!adapter || typeof adapter !== 'object' || typeof adapter.requestDevice !== 'function') {
+      throw new Error('WebGPU adapter unavailable for requestDevice');
+    }
     const baseFeatures = selectSupportedAdapterFeatures(adapter);
     const adapterHasSubgroups = adapterSupportsSubgroups(adapter);
     const requiredFeatures =
@@ -1303,16 +1306,22 @@
     // -------------------------------------------------------------------------
 
     hookDeviceLost(processor, device) {
-      if (!device || typeof device !== 'object' || device === processor._deviceLostHookedDevice) {
+      if (!device || typeof device !== 'object') {
+        processor._deviceLostHookedDevice = null;
+        return false;
+      }
+      if (device === processor._deviceLostHookedDevice) {
         return false;
       }
       let lost;
       try {
         lost = device.lost;
       } catch (_) {
+        processor._deviceLostHookedDevice = null;
         return false;
       }
       if (!lost || typeof lost.then !== 'function') {
+        processor._deviceLostHookedDevice = null;
         return false;
       }
       processor._deviceLostHookedDevice = device;
@@ -1320,13 +1329,18 @@
       try {
         Promise.resolve(lost).then(
           (info) => {
-            processor._handleDeviceLostInfo(info, device, generation);
+            try {
+              processor._handleDeviceLostInfo(info, device, generation);
+            } catch (_) {
+              // Never allow device.lost handling errors to become unhandled rejections.
+            }
           },
           () => {
             // A rejected `lost` promise carries no actionable information.
           }
         );
       } catch (_) {
+        processor._deviceLostHookedDevice = null;
         return false;
       }
       return true;
@@ -1365,7 +1379,7 @@
     }
 
     signalDeviceLost(processor, reason, source) {
-      if (processor._destroyed || processor._deviceRecovering) {
+      if (processor._destroyed || processor._deviceRecovering || processor._signalingDeviceLost) {
         return false;
       }
       const firstForGeneration = processor._deviceLostGeneration !== processor._deviceGeneration;
@@ -1390,6 +1404,7 @@
       }
       const listener = processor._deviceLossListener;
       if (listener) {
+        processor._signalingDeviceLost = true;
         try {
           listener({
             reason: processor._lastDeviceLostReason,
@@ -1399,6 +1414,8 @@
           });
         } catch (_) {
           // Listener failures must not escape into the render loop.
+        } finally {
+          processor._signalingDeviceLost = false;
         }
       }
       return true;
@@ -1426,7 +1443,7 @@
     }
 
     beginDeviceRecovery(processor) {
-      if (processor._destroyed) {
+      if (processor._destroyed || processor._deviceRecovering) {
         return false;
       }
       processor._deviceRecovering = true;
@@ -1536,44 +1553,46 @@
     }
 
     evictOldestReplayBindGroup(processor) {
-      const first = processor._replayBindGroupKeys.entries().next();
-      if (first.done) {
-        return false;
-      }
-      const [oldestId, oldestKey] = first.value;
-      processor._replayBindGroupKeys.delete(oldestId);
-      if (processor._replayBindGroupTailId === oldestId) {
-        processor._replayBindGroupTailId = undefined;
-      }
-      removeReplayIdIndex(processor, oldestId, oldestKey);
-      if (
-        processor._bindGroupBudget &&
-        typeof processor._bindGroupBudget.forgetEvicted === 'function'
-      ) {
-        processor._bindGroupBudget.forgetEvicted(oldestId);
-      }
-      const evicted = processor._replayLog.get(oldestKey);
-      if (evicted) {
-        processor._replayLog.delete(oldestKey);
-        const evictedBytes = evicted.payload.byteLength;
-        processor._replayLogBytes = Math.max(0, processor._replayLogBytes - evictedBytes);
-        processor._replayBindGroupBytes = Math.max(
-          0,
-          (processor._replayBindGroupBytes || 0) - evictedBytes
-        );
-        processor._replayBindGroupEvictions += 1;
-        if (processor._replayAsyncActive && !processor._replayingResources) {
-          processor._replayAsyncDeltaKeys.delete(oldestKey);
+      while (processor._replayBindGroupKeys.size > 0) {
+        const first = processor._replayBindGroupKeys.entries().next();
+        if (first.done) {
+          return false;
         }
-        if (processor._replayBindGroupEvictions >= processor._replayEvictionWarnNext) {
-          processor._replayEvictionWarnNext =
-            processor._replayEvictionWarnNext === 1 ? 64 : processor._replayEvictionWarnNext * 8;
-          processor._logDiagnostic(
-            'warn',
-            `[wgpu_worker] replay log evicted oldest bindGroup (evictions=${processor._replayBindGroupEvictions}, liveBindGroups=${processor._replayBindGroupKeys.size}/${processor._replayLogMaxBindGroups}, replayEntries=${processor._replayLog.size}/${processor._replayLogMaxEntries})`
+        const [oldestId, oldestKey] = first.value;
+        processor._replayBindGroupKeys.delete(oldestId);
+        if (processor._replayBindGroupTailId === oldestId) {
+          processor._replayBindGroupTailId = undefined;
+        }
+        removeReplayIdIndex(processor, oldestId, oldestKey);
+        if (
+          processor._bindGroupBudget &&
+          typeof processor._bindGroupBudget.forgetEvicted === 'function'
+        ) {
+          processor._bindGroupBudget.forgetEvicted(oldestId);
+        }
+        const evicted = processor._replayLog.get(oldestKey);
+        if (evicted) {
+          processor._replayLog.delete(oldestKey);
+          const evictedBytes = evicted.payload.byteLength;
+          processor._replayLogBytes = Math.max(0, processor._replayLogBytes - evictedBytes);
+          processor._replayBindGroupBytes = Math.max(
+            0,
+            (processor._replayBindGroupBytes || 0) - evictedBytes
           );
+          processor._replayBindGroupEvictions += 1;
+          if (processor._replayAsyncActive && !processor._replayingResources) {
+            processor._replayAsyncDeltaKeys.delete(oldestKey);
+          }
+          if (processor._replayBindGroupEvictions >= processor._replayEvictionWarnNext) {
+            processor._replayEvictionWarnNext =
+              processor._replayEvictionWarnNext === 1 ? 64 : processor._replayEvictionWarnNext * 8;
+            processor._logDiagnostic(
+              'warn',
+              `[wgpu_worker] replay log evicted oldest bindGroup (evictions=${processor._replayBindGroupEvictions}, liveBindGroups=${processor._replayBindGroupKeys.size}/${processor._replayLogMaxBindGroups}, replayEntries=${processor._replayLog.size}/${processor._replayLogMaxEntries})`
+            );
+          }
+          return true;
         }
-        return true;
       }
       return false;
     }
@@ -1703,6 +1722,9 @@
       if (kind === 'buffer') {
         // A re-created buffer starts zero-filled; its old contents must not be replayed.
         processor._dropShadowBuffer(id);
+        if (processor._replayAsyncActive && !processor._replayingResources && processor._replayAsyncShadowIds) {
+          processor._replayAsyncShadowIds.delete(id);
+        }
       }
       if (kind === 'bindGroup') {
         while (processor._replayBindGroupKeys.size >= processor._replayLogMaxBindGroups) {
@@ -2068,7 +2090,7 @@
       if (
         processor._destroyed ||
         processor._replayingResources ||
-        processor._replayAsyncActive ||
+        (processor._replayAsyncActive && processor._replayAsyncStartGen === processor._deviceGeneration) ||
         !processor.device ||
         (processor._replayLog.size === 0 && processor._shadowBuffers.size === 0)
       ) {
@@ -2078,6 +2100,9 @@
       const chunkSize = resolvePositiveIntOption(opts && opts.chunkSize, REPLAY_ASYNC_CHUNK_SIZE);
       const ordered = processor._collectOrderedReplayEntries();
       const startGen = processor._deviceGeneration;
+      const myToken = (processor._replayAsyncToken || 0) + 1;
+      processor._replayAsyncToken = myToken;
+      processor._replayAsyncStartGen = startGen;
       const startMs = Date.now();
       const logMiB = (processor._replayLogBytes / (1024 * 1024)).toFixed(1);
       processor._logDiagnostic(
@@ -2238,11 +2263,13 @@
           }
         }
       } finally {
-        processor._replayAsyncActive = false;
-        processor._replayAsyncDeltaKeys.clear();
-        processor._replayAsyncDestroyedIds.clear();
-        processor._replayAsyncShadowIds.clear();
-        processor._replayingResources = false;
+        if (processor._replayAsyncToken === myToken) {
+          processor._replayAsyncActive = false;
+          processor._replayAsyncDeltaKeys.clear();
+          processor._replayAsyncDestroyedIds.clear();
+          processor._replayAsyncShadowIds.clear();
+          processor._replayingResources = false;
+        }
       }
 
       processor._replayedResourceCount += summary.replayedResources;
@@ -2473,6 +2500,35 @@
       processor._shaderReflectionKeys.clear();
       processor._pendingTimerReadbacks.clear();
       processor._lastPassTimings = null;
+      processor._deviceLostHookedDevice = null;
+      processor._replayAsyncActive = false;
+      if (processor._replayAsyncDeltaKeys) {
+        processor._replayAsyncDeltaKeys.clear();
+      }
+      if (processor._replayAsyncDestroyedIds) {
+        processor._replayAsyncDestroyedIds.clear();
+      }
+      if (processor._replayAsyncShadowIds) {
+        processor._replayAsyncShadowIds.clear();
+      }
+      if (processor.passTimer && typeof processor.passTimer.onDeviceLost === 'function') {
+        try {
+          processor.passTimer.onDeviceLost();
+        } catch (_) {
+          // Ignore timer teardown failures on a lost device.
+        }
+      }
+      if (
+        processor._diagnosticsTracker &&
+        processor._diagnosticsTracker._quarantine &&
+        typeof processor._diagnosticsTracker._quarantine.resetRuntimeState === 'function'
+      ) {
+        try {
+          processor._diagnosticsTracker._quarantine.resetRuntimeState();
+        } catch (_) {
+          // Ignore diagnostics teardown failures.
+        }
+      }
 
       // Packet ABI v2 extensions own device objects too; the worker handler reinstalls them.
       processor.extension = null;

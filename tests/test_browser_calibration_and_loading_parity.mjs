@@ -13,6 +13,7 @@ const {
 } = require('../web/workers/wgpu_worker.js');
 const { installRenderStatePackets, V2_OPCODES } = require('../web/workers/render_state_packets.js');
 const { isExplicitLayoutCompatibleWithWgsl } = require('../web/workers/pipeline_packet_codec.js');
+const { DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS } = require('../web/workers/wgpu_resource_ops.js');
 
 class PacketBuilder {
   constructor() {
@@ -397,29 +398,60 @@ test('isExplicitLayoutCompatibleWithWgsl rejects mismatched texture sampleType (
   assert.equal(isExplicitLayoutCompatibleWithWgsl(depthLayout, [{ binding: 0, kind: 'texture' }]), false);
 });
 
-test('maxGraphicsWgslCompileBytes permits >256 KiB graphics shaders while keeping compute capped at 256 KiB', () => {
-  assert.equal(DEFAULT_MAX_WGSL_COMPILE_BYTES, 256 * 1024);
-  assert.equal(DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES, 2 * 1024 * 1024);
+test('default 4 MiB WGSL compile limits allow 1.5 MiB compute & graphics shaders while explicit overrides still cap per-stage', () => {
+  assert.equal(DEFAULT_MAX_WGSL_COMPILE_BYTES, 4 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES, 4 * 1024 * 1024);
+  assert.equal(DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS, 15000);
 
-  const mock = createMockGpu();
-  const proc = new WgpuCommandProcessor(mock.device, mock.ctx, {
+  const mockDefault = createMockGpu();
+  const procDefault = new WgpuCommandProcessor(mockDefault.device, mockDefault.ctx, {
     format: 'bgra8unorm',
     enableShaderFallback: false,
-    maxGraphicsWgslCompileBytes: DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
+  });
+  assert.equal(procDefault._shaderCompileInfoTimeoutMs, 15000);
+
+  const pad320KiB = '// ' + 'a'.repeat(320 * 1024);
+  const pad1500KiB = '// ' + 'c'.repeat(1536 * 1024);
+  const fs320KiB = `${pad320KiB}\n@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }`;
+  const cs1500KiB = `${pad1500KiB}\n@compute @workgroup_size(8, 8, 1) fn cs_main() {}`;
+
+  procDefault.executeCommandBuffer(
+    new PacketBuilder()
+      .createShaderModule(1, SHADER_STAGE.FRAGMENT, fs320KiB)
+      .createShaderModule(2, SHADER_STAGE.COMPUTE, cs1500KiB)
+      .finish()
+  );
+
+  assert.equal(
+    mockDefault.createdModules.length,
+    2,
+    '320 KiB fragment and 1.5 MiB compute shaders must both compile under 4 MiB defaults'
+  );
+  assert.equal(procDefault.getStats().oversizedWgslFallbacks, 0);
+  procDefault.destroy();
+
+  // Explicit per-stage override: permit >256 KiB graphics while capping compute at 256 KiB.
+  const mockOverride = createMockGpu();
+  const procOverride = new WgpuCommandProcessor(mockOverride.device, mockOverride.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    maxWgslCompileBytes: 256 * 1024,
+    maxGraphicsWgslCompileBytes: 2 * 1024 * 1024,
   });
 
-  const pad = '// ' + 'a'.repeat(320 * 1024);
-  const fs320KiB = `${pad}\n@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }`;
-  const cs320KiB = `${pad}\n@compute @workgroup_size(1) fn cs_main() {}`;
-
-  proc.executeCommandBuffer(
+  const cs320KiB = `${pad320KiB}\n@compute @workgroup_size(1) fn cs_main() {}`;
+  procOverride.executeCommandBuffer(
     new PacketBuilder()
       .createShaderModule(1, SHADER_STAGE.FRAGMENT, fs320KiB)
       .createShaderModule(2, SHADER_STAGE.COMPUTE, cs320KiB)
       .finish()
   );
 
-  assert.equal(mock.createdModules.length, 1, '320 KiB fragment shader should compile while 320 KiB compute is capped');
-  assert.equal(proc.getStats().oversizedWgslFallbacks, 1);
-  proc.destroy();
+  assert.equal(
+    mockOverride.createdModules.length,
+    1,
+    '320 KiB fragment shader should compile while 320 KiB compute is capped by explicit 256 KiB override'
+  );
+  assert.equal(procOverride.getStats().oversizedWgslFallbacks, 1);
+  procOverride.destroy();
 });

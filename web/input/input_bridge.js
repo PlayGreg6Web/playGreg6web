@@ -131,7 +131,8 @@ function i32ToF32(bits) {
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return 0;
-  return value < min ? min : value > max ? max : value;
+  const out = value < min ? min : value > max ? max : value;
+  return out === 0 ? 0 : out;
 }
 
 /**
@@ -2549,6 +2550,7 @@ export class InputBridge {
         : DEFAULT_MOUSE_LOOK_DECAY;
     this._mouseLookRx = 0;
     this._mouseLookRy = 0;
+    this._mouseLookDecayLoopActive = false;
 
     this._idleGamepadPollIntervalMs =
       typeof opts.idleGamepadPollIntervalMs === 'number' &&
@@ -2734,6 +2736,18 @@ export class InputBridge {
         if (this._mouseLookRx !== 0 || this._mouseLookRy !== 0) {
           this._decayMouseLookStick();
         }
+        if (
+          this._mouseLookDecayLoopActive &&
+          this._mouseLookRx === 0 &&
+          this._mouseLookRy === 0 &&
+          !this._manualStart &&
+          !this._hasConnectedGamepad
+        ) {
+          this.stop();
+          return;
+        }
+      } else if (this._hasActiveTransientInputs()) {
+        this._clearTransientInputs();
       }
       const win = this._window;
       if (this.running && !this.disposed && win && typeof win.requestAnimationFrame === 'function') {
@@ -2865,7 +2879,13 @@ export class InputBridge {
       this.pointerLocked = nowLocked;
       this._mouseRemX = 0;
       this._mouseRemY = 0;
-      if (!nowLocked) {
+      if (nowLocked) {
+        if (this._mouseButtonsMask !== 0) {
+          this._clearMouseButtons();
+          this._syncLiveButtonLatches();
+          this._commitMergedState(false);
+        }
+      } else {
         const hadMouseDelta =
           this._atomicLoadI32(INPUT_WORD_INDICES.MOUSE_DX) !== 0 ||
           this._atomicLoadI32(INPUT_WORD_INDICES.MOUSE_DY) !== 0;
@@ -2895,6 +2915,11 @@ export class InputBridge {
 
     this._addListener(this._window, 'mousemove', (e) => {
       if (this.disposed || !this.isPointerLocked()) return;
+      if (typeof e?.buttons === 'number' && e.buttons === 0 && this._mouseButtonsMask !== 0) {
+        this._clearMouseButtons();
+        this._syncLiveButtonLatches();
+        this._commitMergedState(false);
+      }
       const rawDx =
         typeof e?.movementX === 'number' && Number.isFinite(e.movementX) ? e.movementX : 0;
       const rawDy =
@@ -2933,17 +2958,23 @@ export class InputBridge {
 
       if (this._mouseLookToRightStick) {
         // applyMouseDelta already applied sensitivity & invertLookY to dy; DOM Y-down -> Xbox Y-up.
+        // Normalize onto the unit disk BEFORE clamping to [-1, 1] so fast diagonal flicks preserve
+        // exact look direction (matching runtime/os/game_input.cpp::mouse_delta_to_look).
         const invScale = 1 / this._mouseLookPixelsForFull;
-        let rx = clamp(dx * invScale, -1, 1);
-        let ry = clamp(-dy * invScale, -1, 1);
+        let rx = dx * invScale;
+        let ry = -dy * invScale;
         const mag = Math.hypot(rx, ry);
         if (mag > 1 && Number.isFinite(mag)) {
           rx /= mag;
           ry /= mag;
         }
-        this._mouseLookRx = rx === 0 ? 0 : rx;
-        this._mouseLookRy = ry === 0 ? 0 : ry;
+        this._mouseLookRx = clamp(rx, -1, 1);
+        this._mouseLookRy = clamp(ry, -1, 1);
         this._commitMergedState(false);
+        if ((this._mouseLookRx !== 0 || this._mouseLookRy !== 0) && !this.running) {
+          this._mouseLookDecayLoopActive = true;
+          this._startLoop(false);
+        }
       }
     }, PASSIVE_LISTENER_OPTS);
 
@@ -2985,6 +3016,10 @@ export class InputBridge {
         if (this._wheelToRightStickY) {
           this._mouseLookRy = deltaY > 0 ? -0.95 : 0.95;
           this._commitMergedState(false);
+          if (!this.running) {
+            this._mouseLookDecayLoopActive = true;
+            this._startLoop(false);
+          }
         }
       }
     });
@@ -3042,7 +3077,23 @@ export class InputBridge {
         }
       }
       const removedRsKey = this._pressedRightStickKeys.delete(e.code);
-      if (!removedKey && !removedRsKey) return;
+      if (!removedKey && !removedRsKey) {
+        if (
+          !this.isPointerLocked() &&
+          (e.code === 'MetaLeft' || e.code === 'MetaRight') &&
+          !this._keyBindings[e.code] &&
+          (this._pressedKeys.size > 0 || this._pressedRightStickKeys.size > 0)
+        ) {
+          this._pressedKeys.clear();
+          this._pressedKeysList.length = 0;
+          this._pressedRightStickKeys.clear();
+          this._recomputeKeyboardState();
+          this._recomputeRightStickKeyboardState();
+          this._syncLiveButtonLatches();
+          this._commitMergedState(false);
+        }
+        return;
+      }
       if (removedKey) {
         this._recomputeKeyboardState();
         this._syncLiveButtonLatches();
@@ -3067,6 +3118,25 @@ export class InputBridge {
       if (hidden) {
         this._clearTransientInputs();
       }
+    }, PASSIVE_LISTENER_OPTS);
+
+    this._addListener(this._document, 'focusin', (e) => {
+      if (this.disposed || this.isPointerLocked()) return;
+      if (!isEditableElement(e?.target)) return;
+      if (
+        this._pressedKeys.size === 0 &&
+        this._pressedRightStickKeys.size === 0 &&
+        this._latchedButtons === 0
+      ) {
+        return;
+      }
+      this._pressedKeys.clear();
+      this._pressedKeysList.length = 0;
+      this._pressedRightStickKeys.clear();
+      this._recomputeKeyboardState();
+      this._recomputeRightStickKeyboardState();
+      this._clearLatchedButtons();
+      this._commitMergedState(false);
     }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'gamepadconnected', (e) => {
@@ -3183,6 +3253,12 @@ export class InputBridge {
 
     if (typeof cfg.stickDeadzone === 'number' && Number.isFinite(cfg.stickDeadzone)) {
       this._stickDeadzone = cfg.stickDeadzone;
+      if (typeof cfg.leftStickDeadzone !== 'number' || !Number.isFinite(cfg.leftStickDeadzone)) {
+        this._leftStickDeadzone = cfg.stickDeadzone;
+      }
+      if (typeof cfg.rightStickDeadzone !== 'number' || !Number.isFinite(cfg.rightStickDeadzone)) {
+        this._rightStickDeadzone = cfg.stickDeadzone;
+      }
     }
     if (typeof cfg.leftStickDeadzone === 'number' && Number.isFinite(cfg.leftStickDeadzone)) {
       this._leftStickDeadzone = cfg.leftStickDeadzone;
@@ -3261,6 +3337,7 @@ export class InputBridge {
     this._mouseRemX = 0;
     this._mouseRemY = 0;
     this._recomputeKeyboardState();
+    this._syncLiveButtonLatches();
     this._commitMergedState(false);
     return true;
   }
@@ -3498,6 +3575,11 @@ export class InputBridge {
   _clearMouseLookStick() {
     this._mouseLookRx = 0;
     this._mouseLookRy = 0;
+    if (this._mouseLookDecayLoopActive && !this._manualStart && !this._hasConnectedGamepad) {
+      this.stop();
+    } else {
+      this._mouseLookDecayLoopActive = false;
+    }
   }
 
   _decayMouseLookStick() {
@@ -3509,6 +3591,21 @@ export class InputBridge {
     this._mouseLookRx = rx;
     this._mouseLookRy = ry;
     this._commitMergedState(false);
+  }
+
+  _hasActiveTransientInputs() {
+    return (
+      this._pressedKeys.size > 0 ||
+      this._pressedRightStickKeys.size > 0 ||
+      this._mouseButtonsMask !== 0 ||
+      this._mouseLookRx !== 0 ||
+      this._mouseLookRy !== 0 ||
+      this._wheelDelta !== 0 ||
+      this._hasNonZeroGpState ||
+      this._latchedButtons !== 0 ||
+      this._atomicLoadI32(INPUT_WORD_INDICES.MOUSE_DX) !== 0 ||
+      this._atomicLoadI32(INPUT_WORD_INDICES.MOUSE_DY) !== 0
+    );
   }
 
   _clearTransientInputs() {
@@ -3881,6 +3978,7 @@ export class InputBridge {
 
   stop() {
     this._manualStart = false;
+    this._mouseLookDecayLoopActive = false;
     if (!this.running) return;
     this.running = false;
     if (
