@@ -1205,7 +1205,22 @@
 
     _ensurePresenter(device) {
       if (this._presenter) {
-        return this._presenter;
+        if (this._ownsPresenter) {
+          if (this._presenter.isDestroyed) {
+            this._presenter = null;
+          } else if (
+            device &&
+            device !== this._pendingDevice &&
+            typeof device.createTexture === 'function' &&
+            typeof this._presenter.setDevice === 'function'
+          ) {
+            this._presenter.setDevice(device);
+            this._pendingDevice = device;
+          }
+        }
+        if (this._presenter) {
+          return this._presenter;
+        }
       }
       const resolvedDevice = device || this._pendingDevice;
       if (!resolvedDevice || typeof resolvedDevice.createTexture !== 'function') {
@@ -1244,16 +1259,16 @@
       return drained;
     }
 
-    _ignoreLateSplashFrame(frameIndex) {
+    _ignoreLateSplashFrame(frameIndex, out = null) {
       this._lateSplashFramesIgnored += 1;
-      return {
-        queueDepth: this._queue.length,
-        droppedFrames: this._droppedFrames,
-        frameIndex,
-        ignored: true,
-        reason: 'suppressed',
-        lateSplashFramesIgnored: this._lateSplashFramesIgnored,
-      };
+      const res = out && typeof out === 'object' ? out : {};
+      res.queueDepth = this._queue.length;
+      res.droppedFrames = this._droppedFrames;
+      res.frameIndex = frameIndex;
+      res.ignored = true;
+      res.reason = 'suppressed';
+      res.lateSplashFramesIgnored = this._lateSplashFramesIgnored;
+      return res;
     }
 
     _clearSwapchainProbeTimeout() {
@@ -1303,13 +1318,32 @@
 
     /**
      * Recover cleanly from a WebGPU device loss / reset: invalidates any in-flight swapchain
-     * probe (`swapchainProbeInFlight -> false`) so a stuck `mapAsync` cannot wedge reveal, and
-     * destroys external scratch textures bound to the lost device.
+     * probe (`swapchainProbeInFlight -> false`) so a stuck `mapAsync` cannot wedge reveal,
+     * destroys external scratch textures bound to the lost device, clears scratch refs and
+     * entry pools, and forwards `onDeviceLost()` to an owned presenter.
      */
     notifyDeviceReset() {
+      if (this._destroyed) {
+        return {
+          cancelledProbe: false,
+          texturesDestroyed: 0,
+          swapchainProbeInFlight: false,
+        };
+      }
       const cancelledProbe = this._cancelSwapchainProbe();
       const texturesDestroyed = this._destroyExternalScratchTextures();
+      this._clearUploadScratchRefs();
+      this._entryPool.length = 0;
+      this._planesPool.length = 0;
       this._pendingDevice = null;
+      if (
+        this._ownsPresenter &&
+        this._presenter &&
+        !this._presenter.isDestroyed &&
+        typeof this._presenter.onDeviceLost === 'function'
+      ) {
+        this._presenter.onDeviceLost();
+      }
       return {
         cancelledProbe,
         texturesDestroyed,
@@ -1318,6 +1352,10 @@
     }
 
     handleDeviceReset() {
+      return this.notifyDeviceReset();
+    }
+
+    onDeviceLost() {
       return this.notifyDeviceReset();
     }
 
@@ -1502,8 +1540,18 @@
       const h = frame.height;
       const planes = frame.planes || null;
       const rawFmt = frame.format;
-      const fmt =
-        typeof rawFmt === 'string' && rawFmt.length > 0 ? rawFmt.trim().toLowerCase() : rawFmt;
+      let fmt = rawFmt;
+      if (
+        typeof rawFmt === 'string' &&
+        rawFmt.length > 0 &&
+        rawFmt !== PIXEL_FORMAT.YUV420P &&
+        rawFmt !== PIXEL_FORMAT.NV12 &&
+        rawFmt !== PIXEL_FORMAT.RGBA8 &&
+        rawFmt !== PIXEL_FORMAT.BGRA8 &&
+        rawFmt !== PIXEL_FORMAT.YUVA420P
+      ) {
+        fmt = rawFmt.trim().toLowerCase();
+      }
 
       if (
         fmt === PIXEL_FORMAT.RGBA8 ||
@@ -2285,7 +2333,7 @@
         q[0] = entry;
         this._droppedFrames += 1;
         this._droppedStaleFrames += 1;
-        this._releaseEntryResources(dropped);
+        this._releaseEntryResources(dropped, null, true);
       } else {
         const excess = q.length - this._maxQueueDepth + 1;
         if (excess > 0) {
@@ -2293,7 +2341,7 @@
             const dropped = q[i];
             this._droppedFrames += 1;
             this._droppedStaleFrames += 1;
-            this._releaseEntryResources(dropped);
+            this._releaseEntryResources(dropped, null, true);
           }
           const remain = q.length - excess;
           for (let i = 0; i < remain; i += 1) {
@@ -2341,13 +2389,12 @@
       if (this._retainedBitmaps.size === 0) {
         return 0;
       }
-      const snapshot = Array.from(this._retainedBitmaps);
-      this._retainedBitmaps.clear();
-      for (let i = 0; i < snapshot.length; i += 1) {
-        if (this._closeBitmap(snapshot[i])) {
+      for (const bmp of this._retainedBitmaps) {
+        if (this._closeBitmap(bmp)) {
           closed += 1;
         }
       }
+      this._retainedBitmaps.clear();
       return closed;
     }
 
@@ -2557,13 +2604,16 @@
       let bitmapsClosed = 0;
       let buffersReleased = 0;
 
-      while (this._queue.length > 0) {
-        const entry = this._queue.shift();
+      const q = this._queue;
+      for (let i = 0; i < q.length; i += 1) {
+        const entry = q[i];
+        q[i] = null;
         const res = this._releaseEntryResources(entry, null, false);
         framesReleased += 1;
         bitmapsClosed += res.bitmapsClosed;
         buffersReleased += res.buffersReleased;
       }
+      q.length = 0;
 
       bitmapsClosed += this._closeRemainingRetainedBitmaps();
       const texturesDestroyed = this._destroyExternalScratchTextures();
@@ -2685,7 +2735,7 @@
       this._nextFrameIndex = Math.max(this._nextFrameIndex, frameIndex + 1);
 
       if (this._splashSuppressed) {
-        return this._ignoreLateSplashFrame(frameIndex);
+        return this._ignoreLateSplashFrame(frameIndex, frame.out);
       }
 
       const source =
@@ -2967,7 +3017,7 @@
 
       if (this._splashSuppressed) {
         this._closeBitmap(imageBitmap);
-        return this._ignoreLateSplashFrame(frameIndex);
+        return this._ignoreLateSplashFrame(frameIndex, options && options.out);
       }
 
       const timestampMs =
@@ -3027,7 +3077,7 @@
       assertNonNegativeInteger(index, 'frameIndex');
       if (this._splashSuppressed) {
         this._nextFrameIndex = Math.max(this._nextFrameIndex, index + 1);
-        return this._ignoreLateSplashFrame(index);
+        return this._ignoreLateSplashFrame(index, options && options.out);
       }
       const generated = generateDiagnosticSplashFrame(width, height, index);
       return this.pushRawFrame({
@@ -3081,7 +3131,7 @@
         const dropped = q[i];
         this._droppedFrames += 1;
         this._droppedStaleFrames += 1;
-        this._releaseEntryResources(dropped);
+        this._releaseEntryResources(dropped, null, true);
       }
       const entry = q[latestDueIndex];
       const dropCount = latestDueIndex + 1;
@@ -3113,7 +3163,8 @@
         meta.device === device &&
         meta.width === frame.width &&
         meta.height === frame.height &&
-        this._externalScratchTextures[0]
+        this._externalScratchTextures[0] &&
+        this._externalScratchTextures[0].destroyed !== true
       ) {
         texture = this._externalScratchTextures[0];
       } else {
@@ -3347,19 +3398,20 @@
         throw new TypeError('renderFrame options must be an object');
       }
       const renderLoadOp = opts ? normalizeLoadOp(opts.loadOp) : null;
+      const outTarget = opts && opts.out && typeof opts.out === 'object' ? opts.out : null;
 
       if (this._splashSuppressed) {
         if (this._queue.length > 0) {
           this._drainQueueAsIgnored();
         }
-        return {
-          presented: false,
-          reason: 'suppressed',
-          queueDepth: this._queue.length,
-          framesPresented: this._framesPresented,
-          framesBeforeFirstPresent: this._framesBeforeFirstPresent,
-          lateSplashFramesIgnored: this._lateSplashFramesIgnored,
-        };
+        const out = outTarget || {};
+        out.presented = false;
+        out.reason = 'suppressed';
+        out.queueDepth = this._queue.length;
+        out.framesPresented = this._framesPresented;
+        out.framesBeforeFirstPresent = this._framesBeforeFirstPresent;
+        out.lateSplashFramesIgnored = this._lateSplashFramesIgnored;
+        return out;
       }
 
       const presenter = this._ensurePresenter(device);
@@ -3372,31 +3424,31 @@
 
       // Peek first so empty queues never consume presenter.shouldAdvance timing slots.
       if (this._findLatestDueIndex(timestamp) < 0) {
-        return {
-          presented: false,
-          reason: 'empty',
-          queueDepth: this._queue.length,
-          framesPresented: this._framesPresented,
-        };
+        const out = outTarget || {};
+        out.presented = false;
+        out.reason = 'empty';
+        out.queueDepth = this._queue.length;
+        out.framesPresented = this._framesPresented;
+        return out;
       }
 
       if (typeof presenter.shouldAdvance === 'function' && !presenter.shouldAdvance(timestamp)) {
-        return {
-          presented: false,
-          reason: 'pacing',
-          queueDepth: this._queue.length,
-          framesPresented: this._framesPresented,
-        };
+        const out = outTarget || {};
+        out.presented = false;
+        out.reason = 'pacing';
+        out.queueDepth = this._queue.length;
+        out.framesPresented = this._framesPresented;
+        return out;
       }
 
       const frame = this._dequeueLatestDue(timestamp);
       if (!frame) {
-        return {
-          presented: false,
-          reason: 'empty',
-          queueDepth: this._queue.length,
-          framesPresented: this._framesPresented,
-        };
+        const out = outTarget || {};
+        out.presented = false;
+        out.reason = 'empty';
+        out.queueDepth = this._queue.length;
+        out.framesPresented = this._framesPresented;
+        return out;
       }
 
       const effectiveChromaOrder =
@@ -3466,6 +3518,12 @@
           : null;
 
         uploadResult = this._uploadFrame(presenter, device, frame, prebuiltEncoder);
+        if (
+          frameSource !== SPLASH_FRAME_SOURCE.EXTERNAL &&
+          this._externalScratchTextures.length > 0
+        ) {
+          this._destroyExternalScratchTextures();
+        }
         this._lastSource = frameSource;
         sanitizedFormat = sanitizeFrameFormat(frame.telemetryFormat || frame.format);
         this._lastFrameFormat = sanitizedFormat;
@@ -3611,7 +3669,7 @@
         }
       }
 
-      const out = opts && opts.out && typeof opts.out === 'object' ? opts.out : {};
+      const out = outTarget || {};
       out.presented = Boolean(presentResult && presentResult.presented);
       out.reason = 'ok';
       out.frameIndex = frameIndex;
@@ -3648,102 +3706,111 @@
 
     /**
      * Telemetry snapshot for HUD / BootTracer FIRST_PRESENT wiring.
+     * Pass an optional reusable `out` object for zero-allocation reads.
      */
-    getStats() {
+    getStats(out = null) {
       const chromaOrder = sanitizeChromaOrder(this._chromaOrder) || CHROMA_ORDER.YUV;
       const loadOp = sanitizeLoadOp(this._loadOp) || LOAD_OP.CLEAR;
-      return {
-        framesPresented: sanitizeCounter(this._framesPresented),
-        framesBridged: sanitizeCounter(this._framesBridged),
-        droppedFrames: sanitizeCounter(this._droppedFrames),
-        droppedStaleFrames: sanitizeCounter(this._droppedStaleFrames),
-        bitmapsClosed: sanitizeCounter(this._bitmapsClosed),
-        releaseCount: sanitizeCounter(this._releaseCount),
-        retainedBitmaps: this._retainedBitmaps.size,
-        queueDepth: this._queue.length,
-        firstPresentSent: Boolean(this._firstPresentSent),
-        firstVisibleFrameSent: Boolean(this._firstVisibleFrameSent),
-        guestFirstPresent: Boolean(this._guestFirstPresent),
-        splashSuppressed: Boolean(this._splashSuppressed),
-        requireNonBlackPixels: Boolean(this._requireNonBlackPixels),
-        holdUntilVisible: Boolean(this._holdUntilVisible),
-        swapchainProbeInFlight: Boolean(this._swapchainProbeInFlight),
-        swapchainProbeCount: sanitizeCounter(this._swapchainProbeCount),
-        swapchainProbeErrorCount: sanitizeCounter(this._swapchainProbeErrorCount),
-        swapchainProbeTimeoutCount: sanitizeCounter(this._swapchainProbeTimeoutCount),
-        minVisibleLuma: sanitizeLuma(this._minVisibleLuma),
-        minVisiblePixels: sanitizeCounter(this._minVisiblePixels),
-        suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
-        lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
-        framesBeforeFirstPresent: sanitizeCounter(this._framesBeforeFirstPresent),
-        lateSplashFramesIgnored: sanitizeCounter(this._lateSplashFramesIgnored),
-        nv12FramesForwarded: sanitizeCounter(this._nv12FramesForwarded),
-        yvuFramesForwarded: sanitizeCounter(this._yvuFramesForwarded),
-        underlayLoadFramesPresented: sanitizeCounter(this._underlayLoadFramesPresented),
-        zeroCopyFramesForwarded: sanitizeCounter(this._zeroCopyFramesForwarded),
-        chromaOrder,
-        loadOp,
-        lastChromaOrder: sanitizeChromaOrder(this._lastChromaOrder),
-        lastLoadOp: sanitizeLoadOp(this._lastLoadOp),
-        lastFrameWidth: sanitizeCounter(this._lastFrameWidth),
-        lastFrameHeight: sanitizeCounter(this._lastFrameHeight),
-        lastFrameFormat: sanitizeFrameFormat(this._lastFrameFormat),
-        lastSource: sanitizeSource(this._lastSource),
-        maxQueueDepth: this._maxQueueDepth,
-        zeroCopy: Boolean(this._zeroCopy),
-        destroyed: Boolean(this._destroyed),
-        presenterStats:
-          this._presenter && typeof this._presenter.getStats === 'function'
-            ? this._presenter.getStats()
-            : null,
-      };
+      const target = out && typeof out === 'object' ? out : {};
+      target.framesPresented = sanitizeCounter(this._framesPresented);
+      target.framesBridged = sanitizeCounter(this._framesBridged);
+      target.droppedFrames = sanitizeCounter(this._droppedFrames);
+      target.droppedStaleFrames = sanitizeCounter(this._droppedStaleFrames);
+      target.bitmapsClosed = sanitizeCounter(this._bitmapsClosed);
+      target.releaseCount = sanitizeCounter(this._releaseCount);
+      target.retainedBitmaps = this._retainedBitmaps.size;
+      target.queueDepth = this._queue.length;
+      target.firstPresentSent = Boolean(this._firstPresentSent);
+      target.firstVisibleFrameSent = Boolean(this._firstVisibleFrameSent);
+      target.guestFirstPresent = Boolean(this._guestFirstPresent);
+      target.splashSuppressed = Boolean(this._splashSuppressed);
+      target.requireNonBlackPixels = Boolean(this._requireNonBlackPixels);
+      target.holdUntilVisible = Boolean(this._holdUntilVisible);
+      target.swapchainProbeInFlight = Boolean(this._swapchainProbeInFlight);
+      target.swapchainProbeCount = sanitizeCounter(this._swapchainProbeCount);
+      target.swapchainProbeErrorCount = sanitizeCounter(this._swapchainProbeErrorCount);
+      target.swapchainProbeTimeoutCount = sanitizeCounter(this._swapchainProbeTimeoutCount);
+      target.minVisibleLuma = sanitizeLuma(this._minVisibleLuma);
+      target.minVisiblePixels = sanitizeCounter(this._minVisiblePixels);
+      target.suppressedBlackFrames = sanitizeCounter(this._suppressedBlackFrames);
+      target.lastSampledMaxLuma = sanitizeLuma(this._lastSampledMaxLuma);
+      target.framesBeforeFirstPresent = sanitizeCounter(this._framesBeforeFirstPresent);
+      target.lateSplashFramesIgnored = sanitizeCounter(this._lateSplashFramesIgnored);
+      target.nv12FramesForwarded = sanitizeCounter(this._nv12FramesForwarded);
+      target.yvuFramesForwarded = sanitizeCounter(this._yvuFramesForwarded);
+      target.underlayLoadFramesPresented = sanitizeCounter(this._underlayLoadFramesPresented);
+      target.zeroCopyFramesForwarded = sanitizeCounter(this._zeroCopyFramesForwarded);
+      target.chromaOrder = chromaOrder;
+      target.loadOp = loadOp;
+      target.lastChromaOrder = sanitizeChromaOrder(this._lastChromaOrder);
+      target.lastLoadOp = sanitizeLoadOp(this._lastLoadOp);
+      target.lastFrameWidth = sanitizeCounter(this._lastFrameWidth);
+      target.lastFrameHeight = sanitizeCounter(this._lastFrameHeight);
+      target.lastFrameFormat = sanitizeFrameFormat(this._lastFrameFormat);
+      target.lastSource = sanitizeSource(this._lastSource);
+      target.maxQueueDepth = this._maxQueueDepth;
+      target.zeroCopy = Boolean(this._zeroCopy);
+      target.destroyed = Boolean(this._destroyed);
+      if (this._presenter && typeof this._presenter.getStats === 'function') {
+        const presenterOut =
+          out && target.presenterStats && typeof target.presenterStats === 'object'
+            ? target.presenterStats
+            : null;
+        target.presenterStats = presenterOut
+          ? this._presenter.getStats(presenterOut)
+          : this._presenter.getStats();
+      } else {
+        target.presenterStats = null;
+      }
+      return target;
     }
 
     /**
      * Configuration and splash-to-guest handoff state snapshot.
+     * Pass an optional reusable `out` object for zero-allocation reads.
      */
-    getState() {
+    getState(out = null) {
       const chromaOrder = sanitizeChromaOrder(this._chromaOrder) || CHROMA_ORDER.YUV;
       const loadOp = sanitizeLoadOp(this._loadOp) || LOAD_OP.CLEAR;
-      return {
-        chromaOrder,
-        loadOp,
-        lastChromaOrder: sanitizeChromaOrder(this._lastChromaOrder),
-        lastLoadOp: sanitizeLoadOp(this._lastLoadOp),
-        colorSpace: this._colorSpace,
-        colorRange: this._colorRange,
-        zeroCopy: Boolean(this._zeroCopy),
-        maxQueueDepth: this._maxQueueDepth,
-        queueDepth: this._queue.length,
-        framesPresented: sanitizeCounter(this._framesPresented),
-        framesBridged: sanitizeCounter(this._framesBridged),
-        droppedFrames: sanitizeCounter(this._droppedFrames),
-        droppedStaleFrames: sanitizeCounter(this._droppedStaleFrames),
-        bitmapsClosed: sanitizeCounter(this._bitmapsClosed),
-        releaseCount: sanitizeCounter(this._releaseCount),
-        retainedBitmaps: this._retainedBitmaps.size,
-        firstPresentSent: Boolean(this._firstPresentSent),
-        firstVisibleFrameSent: Boolean(this._firstVisibleFrameSent),
-        guestFirstPresent: Boolean(this._guestFirstPresent),
-        splashSuppressed: Boolean(this._splashSuppressed),
-        requireNonBlackPixels: Boolean(this._requireNonBlackPixels),
-        holdUntilVisible: Boolean(this._holdUntilVisible),
-        swapchainProbeInFlight: Boolean(this._swapchainProbeInFlight),
-        swapchainProbeCount: sanitizeCounter(this._swapchainProbeCount),
-        swapchainProbeErrorCount: sanitizeCounter(this._swapchainProbeErrorCount),
-        swapchainProbeTimeoutCount: sanitizeCounter(this._swapchainProbeTimeoutCount),
-        minVisibleLuma: sanitizeLuma(this._minVisibleLuma),
-        minVisiblePixels: sanitizeCounter(this._minVisiblePixels),
-        suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
-        lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
-        framesBeforeFirstPresent: sanitizeCounter(this._framesBeforeFirstPresent),
-        lateSplashFramesIgnored: sanitizeCounter(this._lateSplashFramesIgnored),
-        lastFrameFormat: sanitizeFrameFormat(this._lastFrameFormat),
-        lastFrameWidth: sanitizeCounter(this._lastFrameWidth),
-        lastFrameHeight: sanitizeCounter(this._lastFrameHeight),
-        lastSource: sanitizeSource(this._lastSource),
-        destroyed: Boolean(this._destroyed),
-      };
+      const target = out && typeof out === 'object' ? out : {};
+      target.chromaOrder = chromaOrder;
+      target.loadOp = loadOp;
+      target.lastChromaOrder = sanitizeChromaOrder(this._lastChromaOrder);
+      target.lastLoadOp = sanitizeLoadOp(this._lastLoadOp);
+      target.colorSpace = this._colorSpace;
+      target.colorRange = this._colorRange;
+      target.zeroCopy = Boolean(this._zeroCopy);
+      target.maxQueueDepth = this._maxQueueDepth;
+      target.queueDepth = this._queue.length;
+      target.framesPresented = sanitizeCounter(this._framesPresented);
+      target.framesBridged = sanitizeCounter(this._framesBridged);
+      target.droppedFrames = sanitizeCounter(this._droppedFrames);
+      target.droppedStaleFrames = sanitizeCounter(this._droppedStaleFrames);
+      target.bitmapsClosed = sanitizeCounter(this._bitmapsClosed);
+      target.releaseCount = sanitizeCounter(this._releaseCount);
+      target.retainedBitmaps = this._retainedBitmaps.size;
+      target.firstPresentSent = Boolean(this._firstPresentSent);
+      target.firstVisibleFrameSent = Boolean(this._firstVisibleFrameSent);
+      target.guestFirstPresent = Boolean(this._guestFirstPresent);
+      target.splashSuppressed = Boolean(this._splashSuppressed);
+      target.requireNonBlackPixels = Boolean(this._requireNonBlackPixels);
+      target.holdUntilVisible = Boolean(this._holdUntilVisible);
+      target.swapchainProbeInFlight = Boolean(this._swapchainProbeInFlight);
+      target.swapchainProbeCount = sanitizeCounter(this._swapchainProbeCount);
+      target.swapchainProbeErrorCount = sanitizeCounter(this._swapchainProbeErrorCount);
+      target.swapchainProbeTimeoutCount = sanitizeCounter(this._swapchainProbeTimeoutCount);
+      target.minVisibleLuma = sanitizeLuma(this._minVisibleLuma);
+      target.minVisiblePixels = sanitizeCounter(this._minVisiblePixels);
+      target.suppressedBlackFrames = sanitizeCounter(this._suppressedBlackFrames);
+      target.lastSampledMaxLuma = sanitizeLuma(this._lastSampledMaxLuma);
+      target.framesBeforeFirstPresent = sanitizeCounter(this._framesBeforeFirstPresent);
+      target.lateSplashFramesIgnored = sanitizeCounter(this._lateSplashFramesIgnored);
+      target.lastFrameFormat = sanitizeFrameFormat(this._lastFrameFormat);
+      target.lastFrameWidth = sanitizeCounter(this._lastFrameWidth);
+      target.lastFrameHeight = sanitizeCounter(this._lastFrameHeight);
+      target.lastSource = sanitizeSource(this._lastSource);
+      target.destroyed = Boolean(this._destroyed);
+      return target;
     }
 
     /**
@@ -3785,9 +3852,13 @@
     reset() {
       this._assertNotDestroyed();
       this._cancelSwapchainProbe();
-      while (this._queue.length > 0) {
-        this._releaseEntryResources(this._queue.shift(), null, false);
+      const q = this._queue;
+      for (let i = 0; i < q.length; i += 1) {
+        const entry = q[i];
+        q[i] = null;
+        this._releaseEntryResources(entry, null, false);
       }
+      q.length = 0;
       this._closeRemainingRetainedBitmaps();
       this._destroyExternalScratchTextures();
       this._clearUploadScratchRefs();
@@ -3825,6 +3896,13 @@
       this._nextFrameIndex = 0;
 
       if (this._presenter) {
+        if (
+          this._ownsPresenter &&
+          !this._presenter.isDestroyed &&
+          typeof this._presenter.reset === 'function'
+        ) {
+          this._presenter.reset();
+        }
         if (typeof this._presenter.setSkipped === 'function') {
           this._presenter.setSkipped(false);
         }

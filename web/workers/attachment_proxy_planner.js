@@ -27,8 +27,8 @@
         typeof sz.height === 'number' &&
         Number.isFinite(sz.width) &&
         Number.isFinite(sz.height) &&
-        sz.width > 0 &&
-        sz.height > 0
+        sz.width >= 1 &&
+        sz.height >= 1
     );
   }
 
@@ -84,8 +84,9 @@
    * Returns `null` when sizes already agree, no known-size depth attachment is present, depth is
    * multisampled, or any mismatched color slot cannot be proxied (so normal
    * `sanitizeRenderPassAttachments` applies).
+   * Pass an optional pre-allocated `out` scratch container for zero-allocation planning.
    */
-  function planAttachmentProxies(colorSlots, depthStencilSize, depthSampleCount = null) {
+  function planAttachmentProxies(colorSlots, depthStencilSize, depthSampleCount = null, out = null) {
     if (!Array.isArray(colorSlots) || colorSlots.length === 0 || !isKnownSize(depthStencilSize)) {
       return null;
     }
@@ -102,7 +103,14 @@
     let areaH = passH;
     let proxiedMask = 0;
     const count = Math.min(colorSlots.length, MAX_COLOR_ATTACHMENTS);
-    let slots = null;
+    const useScratch = Boolean(out && typeof out === 'object' && Array.isArray(out._slotPool) && Array.isArray(out.slots));
+    let slots = useScratch ? out.slots : null;
+    if (useScratch) {
+      slots.length = count;
+      for (let i = 0; i < count; i += 1) {
+        slots[i] = null;
+      }
+    }
 
     for (let i = 0; i < count; i += 1) {
       const c = colorSlots[i];
@@ -111,6 +119,14 @@
       const ch = Math.floor(c.height);
       if (cw === passW && ch === passH) continue;
       if (!isSlotProxyable(c)) {
+        if (useScratch) {
+          for (let j = 0; j < count; j += 1) {
+            const s = slots[j];
+            if (s) s.texture = null;
+            slots[j] = null;
+          }
+          slots.length = 0;
+        }
         return null;
       }
       proxiedMask |= 1 << i;
@@ -138,23 +154,54 @@
           ? Math.floor(c.depthOrArrayLayers) - 1
           : null;
       const clampedLayer = maxLayer !== null ? Math.min(maxLayer, rawLayer) : rawLayer;
-      if (!slots) slots = new Array(count).fill(null);
-      slots[i] = {
-        slotIndex: i,
-        copyWidth: copyW,
-        copyHeight: copyH,
-        textureFormat: c.textureFormat || c.format,
-        viewFormat: c.viewFormat || c.textureFormat || c.format,
-        texture: c.texture,
-        mipLevel: clampedMip,
-        arrayLayer: clampedLayer,
-        loadOp: c.loadOp === 'clear' ? 'clear' : 'load',
-        storeOp: c.storeOp === 'discard' ? 'discard' : 'store',
-      };
+      const texFmt = c.textureFormat || c.format;
+      const vFmt = c.viewFormat || texFmt;
+      const loadOp = c.loadOp === 'clear' ? 'clear' : 'load';
+      const storeOp = c.storeOp === 'discard' ? 'discard' : 'store';
+      if (useScratch) {
+        const entry = out._slotPool[i];
+        entry.slotIndex = i;
+        entry.copyWidth = copyW;
+        entry.copyHeight = copyH;
+        entry.textureFormat = texFmt;
+        entry.viewFormat = vFmt;
+        entry.texture = c.texture;
+        entry.mipLevel = clampedMip;
+        entry.arrayLayer = clampedLayer;
+        entry.loadOp = loadOp;
+        entry.storeOp = storeOp;
+        slots[i] = entry;
+      } else {
+        if (!slots) slots = new Array(count).fill(null);
+        slots[i] = {
+          slotIndex: i,
+          copyWidth: copyW,
+          copyHeight: copyH,
+          textureFormat: texFmt,
+          viewFormat: vFmt,
+          texture: c.texture,
+          mipLevel: clampedMip,
+          arrayLayer: clampedLayer,
+          loadOp,
+          storeOp,
+        };
+      }
     }
 
     if (proxiedMask === 0) {
+      if (useScratch) {
+        slots.length = 0;
+      }
       return null;
+    }
+
+    if (useScratch) {
+      out.proxiedMask = proxiedMask;
+      out.passSize.width = passW;
+      out.passSize.height = passH;
+      out.renderArea.width = areaW;
+      out.renderArea.height = areaH;
+      return out;
     }
 
     return {
@@ -184,7 +231,26 @@
     }
   }
 
-  function emitProxyCopy(encoder, srcTex, srcMip, srcLayer, dstTex, dstMip, dstLayer, width, height) {
+  function createCopyScratchSlot() {
+    return {
+      src: { texture: null, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+      dst: { texture: null, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+      extent: { width: 0, height: 0, depthOrArrayLayers: 1 },
+    };
+  }
+
+  function emitProxyCopy(
+    encoder,
+    srcTex,
+    srcMip,
+    srcLayer,
+    dstTex,
+    dstMip,
+    dstLayer,
+    width,
+    height,
+    copyScratch = null
+  ) {
     if (
       !encoder ||
       typeof encoder.copyTextureToTexture !== 'function' ||
@@ -196,6 +262,23 @@
       height <= 0
     ) {
       return false;
+    }
+    if (copyScratch) {
+      copyScratch.src.texture = srcTex;
+      copyScratch.src.mipLevel = srcMip;
+      copyScratch.src.origin.x = 0;
+      copyScratch.src.origin.y = 0;
+      copyScratch.src.origin.z = srcLayer;
+      copyScratch.dst.texture = dstTex;
+      copyScratch.dst.mipLevel = dstMip;
+      copyScratch.dst.origin.x = 0;
+      copyScratch.dst.origin.y = 0;
+      copyScratch.dst.origin.z = dstLayer;
+      copyScratch.extent.width = width;
+      copyScratch.extent.height = height;
+      copyScratch.extent.depthOrArrayLayers = 1;
+      encoder.copyTextureToTexture(copyScratch.src, copyScratch.dst, copyScratch.extent);
+      return true;
     }
     encoder.copyTextureToTexture(
       { texture: srcTex, mipLevel: srcMip, origin: { x: 0, y: 0, z: srcLayer } },
@@ -214,7 +297,13 @@
           : DEFAULT_MAX_PROXY_TEXTURES;
       this._retireTexture =
         options && typeof options.retireTexture === 'function' ? options.retireTexture : null;
-      this._cache = new Map();
+      // Bounded MRU-first array (index 0 = most recently used) to avoid per-lookup string key
+      // allocations and Map iterator allocations on eviction.
+      this._cache = [];
+      this._device = null;
+      this._hookedDevice = null;
+      this._deviceLostGeneration = 0;
+      this._destroyed = false;
       this._stats = {
         proxiesCreated: 0,
         cacheHits: 0,
@@ -223,31 +312,163 @@
         preCopies: 0,
         postCopies: 0,
       };
+
+      // Pre-allocated scratch containers for zero-alloc steady-state pass planning and copies.
+      this._planSlotPool = new Array(MAX_COLOR_ATTACHMENTS);
+      this._preparedScratch = new Array(MAX_COLOR_ATTACHMENTS);
+      this._activeProxiesPool = new Array(MAX_COLOR_ATTACHMENTS);
+      this._preCopyScratch = new Array(MAX_COLOR_ATTACHMENTS);
+      this._postCopyScratch = new Array(MAX_COLOR_ATTACHMENTS);
+      for (let i = 0; i < MAX_COLOR_ATTACHMENTS; i += 1) {
+        this._planSlotPool[i] = {
+          slotIndex: i,
+          copyWidth: 0,
+          copyHeight: 0,
+          textureFormat: null,
+          viewFormat: null,
+          texture: null,
+          mipLevel: 0,
+          arrayLayer: 0,
+          loadOp: 'load',
+          storeOp: 'store',
+        };
+        this._preparedScratch[i] = {
+          slotIndex: i,
+          proxyTexture: null,
+          proxyView: null,
+          realTexture: null,
+          mipLevel: 0,
+          arrayLayer: 0,
+          width: 0,
+          height: 0,
+          loadOp: 'load',
+          store: true,
+        };
+        this._activeProxiesPool[i] = {
+          slotIndex: i,
+          proxyTexture: null,
+          realTexture: null,
+          mipLevel: 0,
+          arrayLayer: 0,
+          width: 0,
+          height: 0,
+          store: true,
+        };
+        this._preCopyScratch[i] = createCopyScratchSlot();
+        this._postCopyScratch[i] = createCopyScratchSlot();
+      }
+      this._planScratch = {
+        proxiedMask: 0,
+        passSize: { width: 0, height: 0 },
+        renderArea: { width: 0, height: 0 },
+        slots: [],
+        _slotPool: this._planSlotPool,
+      };
+      this._activeProxiesScratch = [];
+      this._prepareResultScratch = {
+        proxies: this._activeProxiesScratch,
+        passSize: this._planScratch.passSize,
+        renderArea: this._planScratch.renderArea,
+        proxiedCount: 0,
+      };
     }
 
     get cacheSize() {
-      return this._cache.size;
+      return this._cache.length;
     }
 
     get maxEntries() {
       return this._maxEntries;
     }
 
-    getStats() {
-      return {
-        cacheSize: this._cache.size,
-        maxEntries: this._maxEntries,
-        proxiesCreated: this._stats.proxiesCreated,
-        cacheHits: this._stats.cacheHits,
-        evictions: this._stats.evictions,
-        passesProxied: this._stats.passesProxied,
-        preCopies: this._stats.preCopies,
-        postCopies: this._stats.postCopies,
-      };
+    get isDestroyed() {
+      return this._destroyed;
+    }
+
+    getStats(out = null) {
+      const target = out && typeof out === 'object' ? out : {};
+      target.cacheSize = this._cache.length;
+      target.maxEntries = this._maxEntries;
+      target.proxiesCreated = this._stats.proxiesCreated;
+      target.cacheHits = this._stats.cacheHits;
+      target.evictions = this._stats.evictions;
+      target.passesProxied = this._stats.passesProxied;
+      target.preCopies = this._stats.preCopies;
+      target.postCopies = this._stats.postCopies;
+      return target;
+    }
+
+    _hookDeviceLost(device) {
+      if (!device || device === this._hookedDevice) {
+        return;
+      }
+      this._hookedDevice = device;
+      if (!device.lost || typeof device.lost.then !== 'function') {
+        return;
+      }
+      const generation = this._deviceLostGeneration;
+      device.lost.then(
+        () => {
+          if (
+            this._destroyed ||
+            generation !== this._deviceLostGeneration ||
+            this._device !== device
+          ) {
+            return;
+          }
+          this.onDeviceLost();
+        },
+        () => {
+          // Ignore rejected device.lost promises cleanly.
+        }
+      );
+    }
+
+    _scrubTextureFromCopyScratch(texture) {
+      if (!texture) return;
+      for (let i = 0; i < MAX_COLOR_ATTACHMENTS; i += 1) {
+        const pre = this._preCopyScratch[i];
+        if (pre.src.texture === texture) pre.src.texture = null;
+        if (pre.dst.texture === texture) pre.dst.texture = null;
+        const post = this._postCopyScratch[i];
+        if (post.src.texture === texture) post.src.texture = null;
+        if (post.dst.texture === texture) post.dst.texture = null;
+      }
+    }
+
+    _clearTemporaryPlanRefs() {
+      this._planScratch.slots.length = 0;
+      for (let i = 0; i < MAX_COLOR_ATTACHMENTS; i += 1) {
+        this._planSlotPool[i].texture = null;
+        const prep = this._preparedScratch[i];
+        prep.proxyTexture = null;
+        prep.proxyView = null;
+        prep.realTexture = null;
+      }
+    }
+
+    _clearScratchRefs() {
+      this._clearTemporaryPlanRefs();
+      this._activeProxiesScratch.length = 0;
+      this._prepareResultScratch.proxiedCount = 0;
+      for (let i = 0; i < MAX_COLOR_ATTACHMENTS; i += 1) {
+        const ap = this._activeProxiesPool[i];
+        ap.proxyTexture = null;
+        ap.realTexture = null;
+        const pre = this._preCopyScratch[i];
+        pre.src.texture = null;
+        pre.dst.texture = null;
+        const post = this._postCopyScratch[i];
+        post.src.texture = null;
+        post.dst.texture = null;
+      }
     }
 
     acquireProxy(device, textureFormat, viewFormat, slotIndex, width, height) {
-      if (!device || typeof device.createTexture !== 'function') {
+      if (this._destroyed || !device || typeof device.createTexture !== 'function') {
+        return null;
+      }
+      if (isNonProxyableFormat(textureFormat)) {
         return null;
       }
       if (
@@ -260,6 +481,12 @@
       ) {
         return null;
       }
+      const normW = Math.floor(width);
+      const normH = Math.floor(height);
+      const normSlot =
+        typeof slotIndex === 'number' && Number.isFinite(slotIndex) && slotIndex >= 0
+          ? Math.floor(slotIndex)
+          : 0;
       const maxDim =
         device.limits &&
         typeof device.limits.maxTextureDimension2D === 'number' &&
@@ -267,43 +494,69 @@
         device.limits.maxTextureDimension2D >= 1
           ? Math.floor(device.limits.maxTextureDimension2D)
           : null;
-      if (maxDim !== null && (width > maxDim || height > maxDim)) {
+      if (maxDim !== null && (normW > maxDim || normH > maxDim)) {
         return null;
       }
-      const effViewFmt = viewFormat || textureFormat;
-      const key = `${width}x${height}:${textureFormat}:${effViewFmt}:${slotIndex}`;
-      const existing = this._cache.get(key);
-      if (existing) {
-        if (
-          existing.texture &&
-          existing.texture.destroyed !== true &&
-          existing.view &&
-          existing.view.destroyed !== true
-        ) {
-          if (this._cache.size > 1) {
-            this._cache.delete(key);
-            this._cache.set(key, existing);
-          }
-          this._stats.cacheHits += 1;
-          return existing;
+
+      if (this._device !== device) {
+        if (this._device !== null) {
+          this._deviceLostGeneration += 1;
+          this.clear();
         }
-        this._cache.delete(key);
-        destroyTextureQuietly(existing.texture, this._retireTexture);
+        this._device = device;
+        this._hookedDevice = null;
+        this._hookDeviceLost(device);
       }
 
-      while (this._cache.size >= this._maxEntries) {
-        const oldestKey = this._cache.keys().next().value;
-        if (oldestKey === undefined) break;
-        const oldest = this._cache.get(oldestKey);
-        this._cache.delete(oldestKey);
+      const effViewFmt = viewFormat || textureFormat;
+      const cache = this._cache;
+      const len = cache.length;
+      for (let i = 0; i < len; i += 1) {
+        const existing = cache[i];
+        if (
+          existing.slotIndex === normSlot &&
+          existing.width === normW &&
+          existing.height === normH &&
+          existing.format === textureFormat &&
+          existing.viewFormat === effViewFmt
+        ) {
+          if (
+            existing.texture &&
+            existing.texture.destroyed !== true &&
+            existing.view &&
+            existing.view.destroyed !== true
+          ) {
+            if (i > 0) {
+              for (let j = i; j > 0; j -= 1) {
+                cache[j] = cache[j - 1];
+              }
+              cache[0] = existing;
+            }
+            this._stats.cacheHits += 1;
+            return existing;
+          }
+          // Entry's GPU texture/view was destroyed externally: evict and recreate below.
+          for (let j = i; j < len - 1; j += 1) {
+            cache[j] = cache[j + 1];
+          }
+          cache.length = len - 1;
+          this._scrubTextureFromCopyScratch(existing.texture);
+          destroyTextureQuietly(existing.texture, this._retireTexture);
+          break;
+        }
+      }
+
+      while (cache.length >= this._maxEntries) {
+        const oldest = cache.pop();
         if (oldest && oldest.texture) {
+          this._scrubTextureFromCopyScratch(oldest.texture);
           destroyTextureQuietly(oldest.texture, this._retireTexture);
         }
         this._stats.evictions += 1;
       }
 
       const texDesc = {
-        size: { width, height, depthOrArrayLayers: 1 },
+        size: { width: normW, height: normH, depthOrArrayLayers: 1 },
         format: textureFormat,
         dimension: '2d',
         sampleCount: 1,
@@ -339,8 +592,21 @@
         return null;
       }
 
-      const entry = { key, texture, view, width, height, format: textureFormat, viewFormat: effViewFmt };
-      this._cache.set(key, entry);
+      const entry = {
+        slotIndex: normSlot,
+        texture,
+        view,
+        width: normW,
+        height: normH,
+        format: textureFormat,
+        viewFormat: effViewFmt,
+      };
+      const curLen = cache.length;
+      cache.push(entry);
+      for (let j = curLen; j > 0; j -= 1) {
+        cache[j] = cache[j - 1];
+      }
+      cache[0] = entry;
       this._stats.proxiesCreated += 1;
       return entry;
     }
@@ -360,124 +626,153 @@
       colorSizesOut = null,
       depthSampleCount = null
     ) {
-      if (!device || !encoder || !descriptor || !Array.isArray(descriptor.colorAttachments)) {
+      if (
+        this._destroyed ||
+        !device ||
+        !encoder ||
+        !descriptor ||
+        !Array.isArray(descriptor.colorAttachments)
+      ) {
         return null;
       }
       if (typeof encoder.copyTextureToTexture !== 'function') {
         return null;
       }
-      const plan = planAttachmentProxies(colorSlots, depthStencilSize, depthSampleCount);
+      const plan = planAttachmentProxies(
+        colorSlots,
+        depthStencilSize,
+        depthSampleCount,
+        this._planScratch
+      );
       if (!plan) {
         return null;
       }
 
       const passW = plan.passSize.width;
       const passH = plan.passSize.height;
-      const prepared = [];
       const slots = plan.slots;
+      let preparedCount = 0;
 
-      // Acquire all proxy textures first so a creation failure never leaves partial mutations.
-      for (let i = 0; i < slots.length; i += 1) {
-        const s = slots[i];
-        if (!s) continue;
-        const proxyEntry = this.acquireProxy(
-          device,
-          s.textureFormat,
-          s.viewFormat,
-          s.slotIndex,
-          passW,
-          passH
-        );
-        if (!proxyEntry) {
-          return null;
-        }
-        prepared.push({
-          slotIndex: s.slotIndex,
-          proxyTexture: proxyEntry.texture,
-          proxyView: proxyEntry.view,
-          realTexture: s.texture,
-          mipLevel: s.mipLevel,
-          arrayLayer: s.arrayLayer,
-          width: s.copyWidth,
-          height: s.copyHeight,
-          loadOp: s.loadOp,
-          store: s.storeOp !== 'discard',
-        });
-      }
-
-      if (prepared.length === 0) {
-        return null;
-      }
-
-      // Emit all pre-copies before mutating descriptor.colorAttachments / colorSizesOut so any
-      // copy failure leaves the caller's descriptor completely unmodified.
-      let preCopiesDone = 0;
-      for (let i = 0; i < prepared.length; i += 1) {
-        const p = prepared[i];
-        if (p.loadOp !== 'clear') {
-          try {
-            const ok = emitProxyCopy(
-              encoder,
-              p.realTexture,
-              p.mipLevel,
-              p.arrayLayer,
-              p.proxyTexture,
-              0,
-              0,
-              p.width,
-              p.height
-            );
-            if (!ok) {
-              return null;
-            }
-            preCopiesDone += 1;
-          } catch (_) {
+      try {
+        // Acquire all proxy textures first so a creation failure never leaves partial mutations.
+        for (let i = 0; i < slots.length; i += 1) {
+          const s = slots[i];
+          if (!s) continue;
+          const proxyEntry = this.acquireProxy(
+            device,
+            s.textureFormat,
+            s.viewFormat,
+            s.slotIndex,
+            passW,
+            passH
+          );
+          if (!proxyEntry) {
             return null;
           }
+          const prep = this._preparedScratch[preparedCount];
+          prep.slotIndex = s.slotIndex;
+          prep.proxyTexture = proxyEntry.texture;
+          prep.proxyView = proxyEntry.view;
+          prep.realTexture = s.texture;
+          prep.mipLevel = s.mipLevel;
+          prep.arrayLayer = s.arrayLayer;
+          prep.width = s.copyWidth;
+          prep.height = s.copyHeight;
+          prep.loadOp = s.loadOp;
+          prep.store = s.storeOp !== 'discard';
+          preparedCount += 1;
         }
-      }
-      this._stats.preCopies += preCopiesDone;
 
-      const activeProxies = new Array(prepared.length);
-      for (let i = 0; i < prepared.length; i += 1) {
-        const p = prepared[i];
-        const origAtt = descriptor.colorAttachments[p.slotIndex];
-        const nextAtt = {
-          view: p.proxyView,
-          loadOp: p.loadOp === 'clear' ? 'clear' : 'load',
-          storeOp: p.store ? 'store' : 'discard',
-        };
-        if (nextAtt.loadOp === 'clear' && origAtt && origAtt.clearValue !== undefined) {
-          nextAtt.clearValue = origAtt.clearValue;
+        if (preparedCount === 0) {
+          return null;
         }
-        descriptor.colorAttachments[p.slotIndex] = nextAtt;
-        if (Array.isArray(colorSizesOut) && p.slotIndex < colorSizesOut.length) {
-          const szSlot = colorSizesOut[p.slotIndex];
-          if (szSlot && typeof szSlot === 'object') {
-            szSlot.width = passW;
-            szSlot.height = passH;
-          } else {
-            colorSizesOut[p.slotIndex] = { width: passW, height: passH };
+
+        // Emit all pre-copies before mutating descriptor.colorAttachments / colorSizesOut so any
+        // copy failure leaves the caller's descriptor completely unmodified.
+        let preCopiesDone = 0;
+        for (let i = 0; i < preparedCount; i += 1) {
+          const p = this._preparedScratch[i];
+          if (p.loadOp !== 'clear') {
+            try {
+              const ok = emitProxyCopy(
+                encoder,
+                p.realTexture,
+                p.mipLevel,
+                p.arrayLayer,
+                p.proxyTexture,
+                0,
+                0,
+                p.width,
+                p.height,
+                this._preCopyScratch[p.slotIndex]
+              );
+              if (!ok) {
+                return null;
+              }
+              preCopiesDone += 1;
+            } catch (_) {
+              return null;
+            }
           }
         }
-        activeProxies[i] = {
-          proxyTexture: p.proxyTexture,
-          realTexture: p.realTexture,
-          mipLevel: p.mipLevel,
-          arrayLayer: p.arrayLayer,
-          width: p.width,
-          height: p.height,
-          store: p.store,
-        };
-      }
+        this._stats.preCopies += preCopiesDone;
 
-      this._stats.passesProxied += 1;
-      return {
-        proxies: activeProxies,
-        passSize: plan.passSize,
-        renderArea: plan.renderArea,
-        proxiedCount: activeProxies.length,
-      };
+        const activeProxies = this._activeProxiesScratch;
+        activeProxies.length = preparedCount;
+        for (let i = 0; i < preparedCount; i += 1) {
+          const p = this._preparedScratch[i];
+          const origAtt = descriptor.colorAttachments[p.slotIndex];
+          const nextLoadOp = p.loadOp === 'clear' ? 'clear' : 'load';
+          const nextStoreOp = p.store ? 'store' : 'discard';
+          if (origAtt && typeof origAtt === 'object' && !Object.isFrozen(origAtt)) {
+            origAtt.view = p.proxyView;
+            origAtt.loadOp = nextLoadOp;
+            origAtt.storeOp = nextStoreOp;
+            if (nextLoadOp !== 'clear' && origAtt.clearValue !== undefined) {
+              origAtt.clearValue = undefined;
+            }
+          } else {
+            const nextAtt = {
+              view: p.proxyView,
+              loadOp: nextLoadOp,
+              storeOp: nextStoreOp,
+            };
+            if (nextLoadOp === 'clear' && origAtt && origAtt.clearValue !== undefined) {
+              nextAtt.clearValue = origAtt.clearValue;
+            }
+            descriptor.colorAttachments[p.slotIndex] = nextAtt;
+          }
+          if (Array.isArray(colorSizesOut) && p.slotIndex < colorSizesOut.length) {
+            const szSlot = colorSizesOut[p.slotIndex];
+            if (szSlot && typeof szSlot === 'object') {
+              szSlot.width = passW;
+              szSlot.height = passH;
+            } else {
+              colorSizesOut[p.slotIndex] = { width: passW, height: passH };
+            }
+          }
+          const activeSlot = this._activeProxiesPool[i];
+          activeSlot.slotIndex = p.slotIndex;
+          activeSlot.proxyTexture = p.proxyTexture;
+          activeSlot.realTexture = p.realTexture;
+          activeSlot.mipLevel = p.mipLevel;
+          activeSlot.arrayLayer = p.arrayLayer;
+          activeSlot.width = p.width;
+          activeSlot.height = p.height;
+          activeSlot.store = p.store;
+          activeProxies[i] = activeSlot;
+        }
+
+        this._stats.passesProxied += 1;
+        const result = this._prepareResultScratch;
+        result.proxies = activeProxies;
+        result.passSize = plan.passSize;
+        result.renderArea = plan.renderArea;
+        result.proxiedCount = preparedCount;
+        return result;
+      } finally {
+        this._clearTemporaryPlanRefs();
+      }
     }
 
     /**
@@ -488,42 +783,73 @@
       if (!encoder || !Array.isArray(activeProxies) || activeProxies.length === 0) {
         return 0;
       }
+      const isOwnedScratch = activeProxies === this._activeProxiesScratch;
       let copied = 0;
-      for (let i = 0; i < activeProxies.length; i += 1) {
+      const len = activeProxies.length;
+      for (let i = 0; i < len; i += 1) {
         const p = activeProxies[i];
-        if (!p || !p.store) continue;
-        try {
-          if (
-            emitProxyCopy(
-              encoder,
-              p.proxyTexture,
-              0,
-              0,
-              p.realTexture,
-              p.mipLevel,
-              p.arrayLayer,
-              p.width,
-              p.height
-            )
-          ) {
-            copied += 1;
-            this._stats.postCopies += 1;
+        if (!p) continue;
+        if (p.store) {
+          const scratchIdx =
+            typeof p.slotIndex === 'number' &&
+            p.slotIndex >= 0 &&
+            p.slotIndex < MAX_COLOR_ATTACHMENTS
+              ? p.slotIndex
+              : i < MAX_COLOR_ATTACHMENTS
+                ? i
+                : 0;
+          try {
+            if (
+              emitProxyCopy(
+                encoder,
+                p.proxyTexture,
+                0,
+                0,
+                p.realTexture,
+                p.mipLevel,
+                p.arrayLayer,
+                p.width,
+                p.height,
+                this._postCopyScratch[scratchIdx]
+              )
+            ) {
+              copied += 1;
+              this._stats.postCopies += 1;
+            }
+          } catch (_) {
+            // Non-fatal on lost/mock device; keep flushing remaining proxies.
           }
-        } catch (_) {
-          // Non-fatal on lost/mock device; keep flushing remaining proxies.
         }
+        if (isOwnedScratch) {
+          p.proxyTexture = null;
+          p.realTexture = null;
+        }
+      }
+      if (isOwnedScratch) {
+        activeProxies.length = 0;
+        this._prepareResultScratch.proxiedCount = 0;
       }
       return copied;
     }
 
     clear() {
-      if (this._cache.size === 0) return;
-      for (const entry of this._cache.values()) {
+      const cache = this._cache;
+      for (let i = 0; i < cache.length; i += 1) {
+        const entry = cache[i];
+        cache[i] = null;
         if (entry && entry.texture) {
           destroyTextureQuietly(entry.texture, this._retireTexture);
         }
       }
-      this._cache.clear();
+      cache.length = 0;
+      this._clearScratchRefs();
+    }
+
+    /**
+     * Flush cached proxy textures on swapchain / output resolution change.
+     */
+    resize() {
+      this.clear();
     }
 
     reset() {
@@ -531,11 +857,25 @@
     }
 
     onDeviceLost() {
+      this._deviceLostGeneration += 1;
+      this._device = null;
+      this._hookedDevice = null;
       this.clear();
     }
 
     destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this._deviceLostGeneration += 1;
+      this._device = null;
+      this._hookedDevice = null;
       this.clear();
+    }
+
+    dispose() {
+      this.destroy();
     }
   }
 

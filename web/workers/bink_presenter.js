@@ -634,7 +634,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     scratchBuffer,
     out,
     skipValidation,
-    scratchU32 = null
+    scratchU32 = null,
+    cachedSrcU32 = null
   ) {
     if (!skipValidation) {
       validatePlaneBuffer(src, tightRowBytes, height, srcStride, label);
@@ -683,7 +684,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (canWordCopy) {
       const srcWordLen =
         height > 0 ? ((height - 1) * srcStride + tightRowBytes) >>> 2 : 0;
-      const srcU32 = new Uint32Array(src.buffer, src.byteOffset, srcWordLen);
+      const srcU32 =
+        cachedSrcU32 instanceof Uint32Array &&
+        cachedSrcU32.buffer === src.buffer &&
+        cachedSrcU32.byteOffset === src.byteOffset &&
+        cachedSrcU32.length === srcWordLen
+          ? cachedSrcU32
+          : new Uint32Array(src.buffer, src.byteOffset, srcWordLen);
       const dstWordLen = totalBytes >>> 2;
       const dstU32 =
         canReuseScratch &&
@@ -978,6 +985,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._uploadScratchView1 = null;
       this._uploadScratchView1Len = 0;
       this._scratchAllocations = 0;
+      // GC-safe WeakMap cache of Uint32Array source views (capped at 4 views per backing buffer)
+      // so steady-state padded chroma/luma uploads avoid per-frame Uint32Array allocations.
+      this._srcU32Cache = typeof WeakMap === 'function' ? new WeakMap() : null;
 
       // WeakMap cache of GPUTextureView for caller-owned external textures (GC-safe, invalidated on device change/reset/destroy).
       this._externalTextureViews = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -1398,6 +1408,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     _invalidateBindGroupCache() {
       this._bindGroupCache.length = 0;
+      this._bindGroupDescScratch.layout = null;
+      for (let i = 0; i < this._bindGroupEntriesScratch.length; i += 1) {
+        this._bindGroupEntriesScratch[i].resource = null;
+      }
       for (let i = 0; i < this._slots.length; i += 1) {
         const slot = this._slots[i];
         slot.bindGroup = null;
@@ -1407,6 +1421,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         slot.bindGroupHeight = 0;
         slot.bindGroupChromaOrder = null;
       }
+    }
+
+    _pruneBindGroupCacheForGeneration(generation) {
+      if (!generation || this._bindGroupCache.length === 0) {
+        return;
+      }
+      const cache = this._bindGroupCache;
+      let writeIdx = 0;
+      for (let i = 0; i < cache.length; i += 1) {
+        const entry = cache[i];
+        if (entry.generation !== generation) {
+          cache[writeIdx] = entry;
+          writeIdx += 1;
+        }
+      }
+      cache.length = writeIdx;
     }
 
     _releasePipelineResources() {
@@ -1454,8 +1484,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           this._frameHeight !== height);
 
       if (formatOrSizeChanged) {
-        // Destroy stale textures across all slots immediately on resolution/format change.
+        // Destroy stale textures and oversized upload scratch immediately on resolution/format change.
         this._destroyAllSlots();
+        this._releaseUploadScratch();
         this._activeSlotIndex = 0;
         this._activePlaneSlot = 0;
         this._hasFrame = false;
@@ -1509,7 +1540,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return slot;
       }
 
+      const prevGen = slot.generation;
       destroySlotResources(slot);
+      if (prevGen > 0) {
+        this._pruneBindGroupCacheForGeneration(prevGen);
+      }
 
       try {
         if (isPackedRgb) {
@@ -1599,6 +1634,89 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._externalTextureViews = typeof WeakMap === 'function' ? new WeakMap() : null;
     }
 
+    _releaseUploadScratch() {
+      this._uploadScratch = null;
+      this._uploadScratchU32 = null;
+      this._uploadScratchView0 = null;
+      this._uploadScratchView0Len = 0;
+      this._uploadScratchView1 = null;
+      this._uploadScratchView1Len = 0;
+      this._srcU32Cache = typeof WeakMap === 'function' ? new WeakMap() : null;
+    }
+
+    _getOrCreateSrcU32(src, tightRowBytes, height, srcStride) {
+      if (
+        !this._srcU32Cache ||
+        !src ||
+        !src.buffer ||
+        ((src.byteOffset | srcStride | tightRowBytes) & 3) !== 0
+      ) {
+        return null;
+      }
+      const srcWordLen =
+        height > 0 ? ((height - 1) * srcStride + tightRowBytes) >>> 2 : 0;
+      const buf = src.buffer;
+      const byteOffset = src.byteOffset;
+      let ring = this._srcU32Cache.get(buf);
+      if (ring !== undefined) {
+        for (let i = 0; i < ring.length; i += 1) {
+          const entry = ring[i];
+          if (entry.byteOffset === byteOffset && entry.length === srcWordLen) {
+            return entry.view;
+          }
+        }
+      } else {
+        ring = [];
+        this._srcU32Cache.set(buf, ring);
+      }
+      const view = new Uint32Array(buf, byteOffset, srcWordLen);
+      if (ring.length < 4) {
+        ring.push({ byteOffset, length: srcWordLen, view });
+      } else {
+        const slot = ring[3];
+        slot.byteOffset = byteOffset;
+        slot.length = srcWordLen;
+        slot.view = view;
+        ring[3] = ring[2];
+        ring[2] = ring[1];
+        ring[1] = ring[0];
+        ring[0] = slot;
+      }
+      return view;
+    }
+
+    _handleDeviceLostInternal() {
+      this._destroyAllSlots();
+      this._releasePipelineResources();
+      this._releaseUploadScratch();
+      this._clearScratchRefs();
+      this._resetExternalTextureViews();
+      this._sharedDirectQueue = null;
+      this._sharedDirectSupported = null;
+      this._pixelFormat = null;
+      this._frameWidth = 0;
+      this._frameHeight = 0;
+      this._activeSlotIndex = 0;
+      this._activePlaneSlot = 0;
+      this._hasFrame = false;
+      this._unpresentedFrame = false;
+      this._lastAdvanceMs = null;
+      this._lastPresentMs = null;
+      this._uniformsDirty = true;
+    }
+
+    /**
+     * Synchronously tear down all GPU textures, pipeline objects, cached bind groups, and
+     * upload scratch buffers on WebGPU device loss. Idempotent and safe even if destroyed.
+     */
+    onDeviceLost() {
+      if (this._destroyed) {
+        return;
+      }
+      this._deviceLostGeneration += 1;
+      this._handleDeviceLostInternal();
+    }
+
     _hookDeviceLost(device) {
       if (!device || device === this._hookedDevice) {
         return;
@@ -1618,21 +1736,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           ) {
             return;
           }
-          this._destroyAllSlots();
-          this._releasePipelineResources();
-          this._clearScratchRefs();
-          this._resetExternalTextureViews();
-          this._sharedDirectQueue = null;
-          this._sharedDirectSupported = null;
-          this._pixelFormat = null;
-          this._frameWidth = 0;
-          this._frameHeight = 0;
-          this._activeSlotIndex = 0;
-          this._activePlaneSlot = 0;
-          this._hasFrame = false;
-          this._unpresentedFrame = false;
-          this._lastAdvanceMs = null;
-          this._lastPresentMs = null;
+          this._handleDeviceLostInternal();
         },
         () => {
           // Ignore rejected device.lost promises cleanly.
@@ -1754,6 +1858,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const alignedBytesPerRow = alignUp(tightRowBytes, WEBGPU_BYTES_PER_ROW_ALIGNMENT);
       const totalBytes = alignedBytesPerRow * height;
       const scratchView = this._ensureUploadScratch(totalBytes);
+      const cachedSrcU32 = this._getOrCreateSrcU32(src, tightRowBytes, height, srcStride);
 
       return prepareAlignedPlaneDataInternal(
         src,
@@ -1764,7 +1869,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         scratchView,
         this._preparedPlaneScratch,
         true,
-        this._uploadScratchU32
+        this._uploadScratchU32,
+        cachedSrcU32
       );
     }
 
@@ -1922,16 +2028,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._pendingUploads.length = 0;
       this._pendingUploadsDrain = pending;
       const count = pending.length;
-      for (let i = 0; i < count; i += 1) {
-        const item = pending[i];
-        this._stagingPool.stageTextureUpload(
-          commandEncoder,
-          item.texture,
-          item.data,
-          item.layout
-        );
+      try {
+        for (let i = 0; i < count; i += 1) {
+          const item = pending[i];
+          pending[i] = null;
+          this._stagingPool.stageTextureUpload(
+            commandEncoder,
+            item.texture,
+            item.data,
+            item.layout
+          );
+        }
+      } finally {
+        pending.length = 0;
       }
-      pending.length = 0;
       const flushDurationRaw = this._now() - uploadStartMs;
       const flushMs =
         Number.isFinite(flushDurationRaw) && flushDurationRaw > 0 ? flushDurationRaw : 0;
@@ -1983,18 +2093,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const slot = this._ensureSlotTextures(writeSlotIndex, pixelFormat, width, height);
       this._dropPendingUploadsForSlot(writeSlotIndex);
 
-      const prepared = this._preparePlaneForUpload(
-        src,
-        tightRowBytes,
-        height,
-        strideBytes,
-        label,
-        true
-      );
-      const bytesPerRow = prepared.bytesPerRow;
-      const totalBytes = prepared.totalBytes;
-      const padded = prepared.padded;
-      this._uploadPlane(writeSlotIndex, slot.rgba.texture, prepared, width, height, commandEncoder);
+      let bytesPerRow = 0;
+      let totalBytes = 0;
+      let padded = false;
+      try {
+        const prepared = this._preparePlaneForUpload(
+          src,
+          tightRowBytes,
+          height,
+          strideBytes,
+          label,
+          true
+        );
+        bytesPerRow = prepared.bytesPerRow;
+        totalBytes = prepared.totalBytes;
+        padded = prepared.padded;
+        this._uploadPlane(writeSlotIndex, slot.rgba.texture, prepared, width, height, commandEncoder);
+      } finally {
+        this._preparedPlaneScratch.data = null;
+      }
 
       const uploadMs = this._recordUploadDuration(uploadStartMs, this._now());
 
@@ -2090,7 +2207,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if (reuseShell) {
           slot.rgba = null;
         }
+        const prevGen = slot.generation;
         destroySlotResources(slot);
+        if (prevGen > 0) {
+          this._pruneBindGroupCacheForGeneration(prevGen);
+        }
         this._dropPendingUploadsForSlot(writeSlotIndex);
 
         let view = this._externalTextureViews ? this._externalTextureViews.get(texture) : undefined;
@@ -2442,6 +2563,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       } catch (err) {
         this._dropPendingUploadsForSlot(writeSlotIndex);
         throw err;
+      } finally {
+        this._preparedPlaneScratch.data = null;
       }
 
       const uploadMs = this._recordUploadDuration(uploadStartMs, this._now());
@@ -2623,6 +2746,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       } catch (err) {
         this._dropPendingUploadsForSlot(writeSlotIndex);
         throw err;
+      } finally {
+        this._preparedPlaneScratch.data = null;
       }
 
       const uploadMs = this._recordUploadDuration(uploadStartMs, this._now());
@@ -3290,6 +3415,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._deviceLostGeneration += 1;
       this._destroyAllSlots();
       this._releasePipelineResources();
+      this._releaseUploadScratch();
       this._clearScratchRefs();
       this._resetExternalTextureViews();
       this._sharedDirectQueue = null;
@@ -3333,6 +3459,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       } else {
         this._destroyAllSlots();
       }
+      this._releaseUploadScratch();
       this._clearScratchRefs();
       this._resetExternalTextureViews();
       this._sharedDirectQueue = null;
@@ -3703,13 +3830,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
       this._destroyAllSlots();
       this._releasePipelineResources();
-
-      this._uploadScratch = null;
-      this._uploadScratchU32 = null;
-      this._uploadScratchView0 = null;
-      this._uploadScratchView0Len = 0;
-      this._uploadScratchView1 = null;
-      this._uploadScratchView1Len = 0;
+      this._releaseUploadScratch();
+      this._srcU32Cache = null;
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
       this._clearScratchRefs();
