@@ -2216,6 +2216,8 @@
           }
           const normFmt = normalizeFormat(m.format);
           const normViewFmt = normalizeFormat(m.viewFormat);
+          const isCombinedDepthStencil =
+            normFmt === 'depth24plus-stencil8' || normFmt === 'depth32float-stencil8';
           const isDepthOrStencil =
             isDepthOrStencilFormat(normFmt) ||
             isDepthOrStencilFormat(normViewFmt) ||
@@ -2244,17 +2246,14 @@
                   tb.entry.copyOriginX > 0 ||
                   tb.entry.copyOriginY > 0)
               );
-            const aspectAllowed =
-              m.aspect === 'depth-only' ||
-              (m.aspect === 'all' && PURE_DEPTH_FORMATS.has(normFmt));
+            // WebGPU §19.2.3 allows whole-mip copyTextureToTexture (aspect:'all') for 1x 2D
+            // depth/depth-stencil formats (including depth32float-stencil8), after which the
+            // scratch texture can safely serve either depth-only or stencil-only sampled views.
             const canCopyDepth =
               tb.aliasedByWritableDepthAttachment === true &&
               effSampleCount === 1 &&
               m.dimension === '2d' &&
               COPYABLE_DEPTH_FORMATS.has(normFmt) &&
-              normViewFmt !== 'stencil8' &&
-              m.aspect !== 'stencil-only' &&
-              aspectAllowed &&
               isWholeMipExtent;
             if (!canCopyDepth) {
               this._stats.unfixableTexDepth += 1;
@@ -2306,16 +2305,28 @@
             this._stats.texCopies += 1;
           }
 
+          const wantsStencilSample =
+            m.aspect === 'stencil-only' ||
+            normViewFmt === 'stencil8' ||
+            Boolean(tb.entry && tb.entry.sampleType === 'uint');
+          const resolvedAspect =
+            isCombinedDepthStencil && m.aspect === 'all'
+              ? wantsStencilSample
+                ? 'stencil-only'
+                : 'depth-only'
+              : m.aspect;
           const resolvedViewFormat =
-            m.aspect === 'depth-only' && normFmt === 'depth24plus-stencil8'
-              ? 'depth24plus'
-              : m.aspect === 'depth-only' && normFmt === 'depth32float-stencil8'
-                ? 'depth32float'
-                : m.viewFormat;
+            resolvedAspect === 'stencil-only' && isCombinedDepthStencil
+              ? 'stencil8'
+              : resolvedAspect === 'depth-only' && normFmt === 'depth24plus-stencil8'
+                ? 'depth24plus'
+                : resolvedAspect === 'depth-only' && normFmt === 'depth32float-stencil8'
+                  ? 'depth32float'
+                  : m.viewFormat;
           const viewDesc = {
             format: resolvedViewFormat,
             dimension: m.viewDim,
-            aspect: m.aspect,
+            aspect: resolvedAspect,
             baseMipLevel: m.baseMip,
             mipLevelCount: m.mipCount,
           };

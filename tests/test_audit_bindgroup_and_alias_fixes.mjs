@@ -1012,7 +1012,8 @@ test('Fix 3b: 1x-MSAA whole-mip depth scratch copies succeed for all 5 depth for
   assert.equal(resolver.getStats().unfixableTexMs, msBefore + 1);
   assert.equal(encMsaa.ops.length, 0);
 
-  // Guardrail 2: stencil-only view on depth32float-stencil8 must be refused (unfixableTexDepth += 1).
+  // Guardrail 2: stencil-only view on 1x 2d depth32float-stencil8 whole-mip attachment is resolved
+  // losslessly via whole-subresource copyTextureToTexture + stencil-only view on scratch texture (#2419).
   const d32s8 = mock.device.createTexture({
     size: { width: 128, height: 128, depthOrArrayLayers: 1 },
     mipLevelCount: 1,
@@ -1063,11 +1064,15 @@ test('Fix 3b: 1x-MSAA whole-mip depth scratch copies succeed for all 5 depth for
       },
     ]
   );
-  assert.equal(resStencil, null);
-  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore + 1);
-  assert.equal(encStencil.ops.length, 0);
+  assert.ok(resStencil && resStencil.remappedBindGroups[0], 'stencil-only depth32float-stencil8 alias must resolve via scratch copy');
+  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore);
+  assert.equal(encStencil.ops.filter((o) => o.op === 'copyTextureToTexture').length, 1);
+  const stencilScratchView = resStencil.remappedBindGroups[0].entries[0].resource;
+  assert.equal(stencilScratchView.aspect, 'stencil-only');
+  assert.equal(stencilScratchView.format, 'stencil8');
 
-  // Guardrail 3: combined depth32float-stencil8 with aspect:'all' must be refused.
+  // Guardrail 3: combined depth32float-stencil8 with untagged aspect:'all' resolves via whole-mip
+  // copyTextureToTexture and narrows the sampled scratch view to depth-only (format: 'depth32float').
   const allView = d32s8.createView({ dimension: '2d', aspect: 'all' });
   const encAll = mock.device.createCommandEncoder();
   const resAll = resolver.resolvePassAliases(
@@ -1109,8 +1114,12 @@ test('Fix 3b: 1x-MSAA whole-mip depth scratch copies succeed for all 5 depth for
       },
     ]
   );
-  assert.equal(resAll, null);
-  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore + 2);
+  assert.ok(resAll && resAll.remappedBindGroups[0], 'aspect:all depth32float-stencil8 alias must resolve via scratch copy');
+  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore);
+  assert.equal(encAll.ops.filter((o) => o.op === 'copyTextureToTexture').length, 1);
+  const allScratchView = resAll.remappedBindGroups[0].entries[0].resource;
+  assert.equal(allScratchView.aspect, 'depth-only');
+  assert.equal(allScratchView.format, 'depth32float');
 
   // Guardrail 4: partial-mip depth copy (textureMeta width < srcTex width) must be refused.
   const d32 = mock.device.createTexture({
@@ -1164,7 +1173,7 @@ test('Fix 3b: 1x-MSAA whole-mip depth scratch copies succeed for all 5 depth for
     ]
   );
   assert.equal(resPartial, null);
-  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore + 3);
+  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore + 1);
   assert.equal(encPartial.ops.length, 0);
   assert.deepEqual(mock.validationErrors, []);
 });
