@@ -678,6 +678,7 @@ pub(super) fn plan_program(
     let is_wave32 = detect_wave32_program(active);
     let subgroups_active = options.wave_emul_mode == WaveEmulMode::Subgroups
         && matches!(stage, ShaderStage::Compute | ShaderStage::Fragment);
+    let wave64_ballot = subgroups_active && !is_wave32;
     let mut has_buffer_fetch = false;
     let mut first_swappc_idx: Option<usize> = None;
     let mut vertex_buf_fetches: BTreeMap<(u32, u16), VertexFetchPlan> = BTreeMap::new();
@@ -697,10 +698,12 @@ pub(super) fn plan_program(
     let mut written_sgprs: BTreeSet<u8> = BTreeSet::new();
     let mut read_before_write_sgprs: BTreeSet<u8> = BTreeSet::new();
     let mut needs_vcc = false;
+    let mut needs_vcc_hi = false;
+    let mut vcc_lo_scalar_written = false;
     let mut needs_scc = false;
     let mut needs_exec = false;
 
-    // Record a source operand read (register usage, read-before-write, VCC/SCC needs).
+    // Record a source operand read (register usage, read-before-write, VCC/VCC_HI/SCC needs).
     macro_rules! record_src {
         ($src:expr) => {
             record_src_usage(
@@ -712,6 +715,8 @@ pub(super) fn plan_program(
                 &written_sgprs,
                 &mut read_before_write_sgprs,
                 &mut needs_vcc,
+                &mut needs_vcc_hi,
+                wave64_ballot,
                 &mut needs_scc,
             )
         };
@@ -735,28 +740,8 @@ pub(super) fn plan_program(
             Rdna2Detail::Sopc {
                 op, ssrc0, ssrc1, ..
             } => {
-                record_src_usage(
-                    u16::from(*ssrc0),
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
-                record_src_usage(
-                    u16::from(*ssrc1),
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(u16::from(*ssrc0));
+                record_src!(u16::from(*ssrc1));
                 let (pair0, pair1) = sopc_src_pair_widths(*op);
                 if pair0 {
                     record_src_pair_hi!(u16::from(*ssrc0));
@@ -776,17 +761,7 @@ pub(super) fn plan_program(
                     first_swappc_idx.get_or_insert(inst_idx);
                     continue;
                 }
-                record_src_usage(
-                    u16::from(*ssrc0),
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(u16::from(*ssrc0));
                 if *sdst == 126 {
                     // `exec_lo` / `exec` destination (e.g. `s_mov_b64 exec, s[0:1]`).
                     needs_exec = true;
@@ -808,6 +783,11 @@ pub(super) fn plan_program(
                         }
                     } else if *sdst == 106 {
                         needs_vcc = true;
+                        if !write.wave64 {
+                            vcc_lo_scalar_written = true;
+                        }
+                    } else if *sdst == 107 && !write.wave64 {
+                        needs_vcc_hi = true;
                     }
                 } else if sop1_reads_pair(*op) || sop1_writes_pair(*op) {
                     if matches!(*op, 0x06 | 0x08 | 0x0E | 0x10 | 0x2D) {
@@ -850,6 +830,11 @@ pub(super) fn plan_program(
                     } else if *sdst <= 105 {
                         sgprs.insert(*sdst);
                         written_sgprs.insert(*sdst);
+                    } else if *sdst == 106 {
+                        needs_vcc = true;
+                        vcc_lo_scalar_written = true;
+                    } else if *sdst == 107 {
+                        needs_vcc_hi = true;
                     }
                 } else {
                     if matches!(*op, 0x05 | 0x1B | 0x1D) {
@@ -866,6 +851,11 @@ pub(super) fn plan_program(
                     if *sdst <= 105 {
                         sgprs.insert(*sdst);
                         written_sgprs.insert(*sdst);
+                    } else if *sdst == 106 {
+                        needs_vcc = true;
+                        vcc_lo_scalar_written = true;
+                    } else if *sdst == 107 {
+                        needs_vcc_hi = true;
                     }
                 }
             }
@@ -879,6 +869,11 @@ pub(super) fn plan_program(
                     }
                     sgprs.insert(*sdst);
                     written_sgprs.insert(*sdst);
+                } else if *sdst == 106 {
+                    needs_vcc = true;
+                    vcc_lo_scalar_written = true;
+                } else if *sdst == 107 {
+                    needs_vcc_hi = true;
                 }
             }
             Rdna2Detail::Sop2 {
@@ -888,28 +883,8 @@ pub(super) fn plan_program(
                 ssrc1,
                 ..
             } => {
-                record_src_usage(
-                    u16::from(*ssrc0),
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
-                record_src_usage(
-                    u16::from(*ssrc1),
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(u16::from(*ssrc0));
+                record_src!(u16::from(*ssrc1));
                 let (pair0, pair1) = sop2_src_pair_widths(*op);
                 if pair0 {
                     record_src_pair_hi!(u16::from(*ssrc0));
@@ -925,7 +900,8 @@ pub(super) fn plan_program(
                     // `exec_lo` / `exec` destination (e.g. `s_or_b32 exec_lo, exec_lo, s0`).
                     needs_exec = true;
                 }
-                if (pair0 || *op == 0x25) && *sdst <= 104 {
+                let writes_pair = pair0 || *op == 0x25;
+                if writes_pair && *sdst <= 104 {
                     // 64-bit SGPR pair destination
                     sgprs.insert(*sdst);
                     sgprs.insert(*sdst + 1);
@@ -934,8 +910,13 @@ pub(super) fn plan_program(
                 } else if *sdst <= 105 {
                     sgprs.insert(*sdst);
                     written_sgprs.insert(*sdst);
-                } else if pair0 && *sdst == 106 {
+                } else if *sdst == 106 {
                     needs_vcc = true;
+                    if !writes_pair {
+                        vcc_lo_scalar_written = true;
+                    }
+                } else if *sdst == 107 && !writes_pair {
+                    needs_vcc_hi = true;
                 }
             }
             Rdna2Detail::Smem {
@@ -1086,22 +1067,19 @@ pub(super) fn plan_program(
                     } else {
                         *src0
                     };
-                    record_src_usage(
-                        eff_src0,
-                        &mut vgprs,
-                        &mut sgprs,
-                        &written_vgprs,
-                        &mut read_before_write_vgprs,
-                        &written_sgprs,
-                        &mut read_before_write_sgprs,
-                        &mut needs_vcc,
-                        &mut needs_scc,
-                    );
+                    record_src!(eff_src0);
                     if *op == 0x02 {
                         let sd = *vdst & 0x7F;
                         if sd <= 105 {
                             sgprs.insert(sd);
                             written_sgprs.insert(sd);
+                        } else if sd == 106 {
+                            needs_vcc = true;
+                            vcc_lo_scalar_written = true;
+                        } else if sd == 107 {
+                            needs_vcc_hi = true;
+                        } else if sd == 126 {
+                            needs_exec = true;
                         }
                     } else if *op == 0x65 {
                         // v_swap_b32 vdst, vsrc0: reads AND writes both VGPRs
@@ -1132,28 +1110,8 @@ pub(super) fn plan_program(
                 } else {
                     (*src0, 256 + u16::from(*vsrc1))
                 };
-                record_src_usage(
-                    eff_src0,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
-                record_src_usage(
-                    eff_src1,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(eff_src0);
+                record_src!(eff_src1);
                 if (*op & 0x10) != 0 {
                     needs_exec = true;
                 } else if let Some(sd) = vopc_sdwab_sdst(*op, *src0, *literal) {
@@ -1162,6 +1120,8 @@ pub(super) fn plan_program(
                         written_sgprs.insert(sd);
                     } else if sd == 106 {
                         needs_vcc = true;
+                    } else if sd == 107 && is_wave32 {
+                        needs_vcc_hi = true;
                     }
                 } else {
                     needs_vcc = true;
@@ -1182,41 +1142,11 @@ pub(super) fn plan_program(
                 } else {
                     (*src0, 256 + u16::from(*vsrc1))
                 };
-                record_src_usage(
-                    eff_src0,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
-                record_src_usage(
-                    eff_src1,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(eff_src0);
+                record_src!(eff_src1);
                 if matches!(op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
                     // v_dot2c_f32_f16 / v_fmac* / v_mac_f32 / v_pk_fmac_f16 read vdst as accumulator
-                    record_src_usage(
-                        256 + u16::from(*vdst),
-                        &mut vgprs,
-                        &mut sgprs,
-                        &written_vgprs,
-                        &mut read_before_write_vgprs,
-                        &written_sgprs,
-                        &mut read_before_write_sgprs,
-                        &mut needs_vcc,
-                        &mut needs_scc,
-                    );
+                    record_src!(256 + u16::from(*vdst));
                 }
                 if matches!(op, 0x00 | 0x01) || vop2_is_co_ci(*op) {
                     // v_cndmask_b32 reads VCC; v_*_co_ci_u32 read carry-in from and write carry-out to VCC
@@ -1263,30 +1193,10 @@ pub(super) fn plan_program(
                     written_vgprs.insert(*vdst);
                     continue;
                 }
-                record_src_usage(
-                    *src0,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(*src0);
                 let is_unary = (0x180..=0x1FF).contains(op);
                 if !is_unary {
-                    record_src_usage(
-                        *src1,
-                        &mut vgprs,
-                        &mut sgprs,
-                        &written_vgprs,
-                        &mut read_before_write_vgprs,
-                        &written_sgprs,
-                        &mut read_before_write_sgprs,
-                        &mut needs_vcc,
-                        &mut needs_scc,
-                    );
+                    record_src!(*src1);
                 }
                 let is_ternary = matches!(
                     *op,
@@ -1302,17 +1212,7 @@ pub(super) fn plan_program(
                         | 0x378
                 );
                 if is_ternary {
-                    record_src_usage(
-                        *src2,
-                        &mut vgprs,
-                        &mut sgprs,
-                        &written_vgprs,
-                        &mut read_before_write_vgprs,
-                        &written_sgprs,
-                        &mut read_before_write_sgprs,
-                        &mut needs_vcc,
-                        &mut needs_scc,
-                    );
+                    record_src!(*src2);
                 }
                 if matches!(*op, 0x102 | 0x106 | 0x11F | 0x12B | 0x136 | 0x13C | 0x1E5) {
                     // VOP3-promoted accumulating VOP2 ops & v_swap_b32 read vdst
@@ -1335,6 +1235,8 @@ pub(super) fn plan_program(
                         }
                     } else if sd7 == 106 {
                         needs_vcc = true;
+                    } else if sd7 == 107 && is_wave32 {
+                        needs_vcc_hi = true;
                     }
                 };
                 if let Some(sd) = sdst {
@@ -1353,6 +1255,11 @@ pub(super) fn plan_program(
                         written_sgprs.insert(sd);
                     } else if sd == 106 {
                         needs_vcc = true;
+                        if *op == 0x182 {
+                            vcc_lo_scalar_written = true;
+                        }
+                    } else if sd == 107 {
+                        needs_vcc_hi = true;
                     } else if sd == 126 {
                         needs_exec = true;
                     }
@@ -1388,40 +1295,10 @@ pub(super) fn plan_program(
                 src2,
                 ..
             } => {
-                record_src_usage(
-                    *src0,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
-                record_src_usage(
-                    *src1,
-                    &mut vgprs,
-                    &mut sgprs,
-                    &written_vgprs,
-                    &mut read_before_write_vgprs,
-                    &written_sgprs,
-                    &mut read_before_write_sgprs,
-                    &mut needs_vcc,
-                    &mut needs_scc,
-                );
+                record_src!(*src0);
+                record_src!(*src1);
                 if vop3p_is_ternary(*op) {
-                    record_src_usage(
-                        *src2,
-                        &mut vgprs,
-                        &mut sgprs,
-                        &written_vgprs,
-                        &mut read_before_write_vgprs,
-                        &written_sgprs,
-                        &mut read_before_write_sgprs,
-                        &mut needs_vcc,
-                        &mut needs_scc,
-                    );
+                    record_src!(*src2);
                 }
                 vgprs.insert(*vdst);
                 written_vgprs.insert(*vdst);
@@ -3129,6 +3006,8 @@ pub(super) fn plan_program(
         sgprs,
         lane_spill_slots,
         needs_vcc,
+        needs_vcc_hi,
+        vcc_lo_scalar_written,
         needs_scc,
         needs_exec,
         needs_m0,

@@ -847,6 +847,12 @@ pub(super) struct ProgramPlan {
     /// Dedicated `(vgpr, lane)` local spill slots written by constant-lane `v_writelane_b32`.
     pub(super) lane_spill_slots: BTreeSet<(u8, u8)>,
     pub(super) needs_vcc: bool,
+    /// Dedicated `vcc_hi: u32` local is required (`vcc_hi` register `107` read/written as a
+    /// scalar SGPR outside Wave64 subgroup-ballot mode).
+    pub(super) needs_vcc_hi: bool,
+    /// `true` when any instruction performs a 32-bit scalar write to `vcc_lo` (`106`), so
+    /// `vcc_local` must hold a full 32-bit `u32` value rather than a single-bit `bool`.
+    pub(super) vcc_lo_scalar_written: bool,
     pub(super) needs_scc: bool,
     /// Single-lane `exec_mask` model is required (exec-mask SOP1 ops, `exec` SOP1/SOP2
     /// destinations, or `s_cbranch_execz/execnz`).
@@ -1534,6 +1540,7 @@ pub(super) enum Shift64Kind {
     ArithmeticRight,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_src_usage(
     src: u16,
     vgprs: &mut BTreeSet<u8>,
@@ -1543,6 +1550,8 @@ pub(super) fn record_src_usage(
     written_sgprs: &BTreeSet<u8>,
     read_before_write_sgprs: &mut BTreeSet<u8>,
     needs_vcc: &mut bool,
+    needs_vcc_hi: &mut bool,
+    wave64_ballot: bool,
     needs_scc: &mut bool,
 ) {
     match src {
@@ -1555,6 +1564,13 @@ pub(super) fn record_src_usage(
         }
         106 => {
             *needs_vcc = true;
+        }
+        107 => {
+            if wave64_ballot {
+                *needs_vcc = true;
+            } else {
+                *needs_vcc_hi = true;
+            }
         }
         251 => {
             *needs_vcc = true;

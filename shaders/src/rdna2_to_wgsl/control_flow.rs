@@ -293,13 +293,18 @@ impl IrEmitter {
         ssrc0: u8,
         literal: Option<u32>,
     ) -> bool {
-        let src = if write.wave64 {
-            self.read_ssrc_pair(ssrc0, literal).0
-        } else {
-            self.read_src_u32(u16::from(ssrc0), literal)
-        };
         let one = self.lit_u32(1);
-        let s = self.emit_bin(BinaryOperator::And, src, one);
+        let s = if !self.vcc_is_u32 && ssrc0 == 106 {
+            let cond = self.load_vcc();
+            self.bool_to_u32(cond)
+        } else {
+            let src = if write.wave64 {
+                self.read_ssrc_pair(ssrc0, literal).0
+            } else {
+                self.read_src_u32(u16::from(ssrc0), literal)
+            };
+            self.emit_bin(BinaryOperator::And, src, one)
+        };
         let old = self.load_exec();
         let (bin, not_s, not_e, not_result) = match write.op {
             ExecMaskOp::AndSaveExec => (BinaryOperator::And, false, false, false),
@@ -344,10 +349,6 @@ impl IrEmitter {
         if write.wave64 {
             let zero = self.lit_u32(0);
             self.store_sdst_pair(sdst, saved, zero);
-        } else if sdst == 106 {
-            let zero = self.lit_u32(0);
-            let cond = self.emit_bin(BinaryOperator::NotEqual, saved, zero);
-            self.store_vcc(cond);
         } else {
             self.store_sgpr_u32(sdst, saved);
         }
@@ -424,19 +425,22 @@ impl IrEmitter {
         )
     }
 
-    /// WGSL condition for "branch of `kind` is taken" (`scc`/`vcc` are `bool`,
-    /// `exec_mask` is `u32`).
+    /// WGSL condition for "branch of `kind` is taken" (`scc` is `bool`, `vcc` is `u32` or
+    /// `bool` in ballot mode, and `exec_mask` is `u32`).
     pub(super) fn branch_condition(&mut self, kind: BranchKind) -> Handle<Expression> {
         match kind {
             BranchKind::Unconditional => self.lit_bool(true),
             BranchKind::Scc1 => self.load_scc(),
-            BranchKind::Vccnz => self.load_vcc(),
-            BranchKind::Scc0 | BranchKind::Vccz => {
-                let v = if kind == BranchKind::Scc0 {
-                    self.load_scc()
-                } else {
-                    self.load_vcc()
-                };
+            BranchKind::Vccnz => self.load_vcc_nonzero(),
+            BranchKind::Scc0 => {
+                let v = self.load_scc();
+                self.emit_expr(Expression::Unary {
+                    op: UnaryOperator::LogicalNot,
+                    expr: v,
+                })
+            }
+            BranchKind::Vccz => {
+                let v = self.load_vcc_nonzero();
                 self.emit_expr(Expression::Unary {
                     op: UnaryOperator::LogicalNot,
                     expr: v,
