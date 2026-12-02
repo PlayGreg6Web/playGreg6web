@@ -3808,5 +3808,222 @@ class RoPackStSpillRectListTests(unittest.TestCase):
                     sidecar.load_baseline_sidecar(bad_path)
 
 
+class TextureDepthKindParityTests(unittest.TestCase):
+    def test_wgsl_texture_dimensions_and_depth_kind_parity(self):
+        # Companion to PR #2895 (#2419, #663): 100% parity with Rust StageReflectionSidecar::build
+        # (`shaders/src/reflect/sidecar.rs`) across every WGSL sampled/depth/multisampled texture kind.
+        non_depth_cases = [
+            ("texture", "2d", False),
+            ("texture_1d", "1d", False),
+            ("texture_2d", "2d", False),
+            ("texture_2d_array", "2d-array", False),
+            ("texture_3d", "3d", False),
+            ("texture_cube", "cube", False),
+            ("texture_cube_array", "cube-array", False),
+            ("texture_multisampled_2d", "2d", True),
+        ]
+        depth_cases = [
+            ("texture_depth_2d", "2d", False),
+            ("texture_depth_2d_array", "2d-array", False),
+            ("texture_depth_cube", "cube", False),
+            ("texture_depth_cube_array", "cube-array", False),
+            ("texture_depth_multisampled_2d", "2d", True),
+        ]
+
+        bindings = []
+        for idx, (wgsl_kind, dim, _ms) in enumerate(non_depth_cases + depth_cases):
+            bindings.append({
+                "group": 0,
+                "binding": idx,
+                "kind": wgsl_kind,
+                "name": f"t_{idx}",
+                "view_dimension": dim,
+                "source": {"user_sgpr": 4, "table_byte_offset": idx * 32},
+            })
+
+        entry = {
+            "hash_fnv1a64": "0x000000000000ee01",
+            "stage": "fragment",
+            "bindings": bindings,
+        }
+        doc, skipped = sidecar.build([entry])
+        self.assertEqual(skipped, {})
+        self.assertEqual(doc["version"], 1)
+        out_bindings = doc["stages"]["0x000000000000ee01"]["bindings"]
+        self.assertEqual(len(out_bindings), len(non_depth_cases) + len(depth_cases))
+
+        for idx, (wgsl_kind, dim, expect_ms) in enumerate(non_depth_cases):
+            b = out_bindings[idx]
+            self.assertEqual(b["kind"], "texture", wgsl_kind)
+            self.assertEqual(b["view_dimension"], dim, wgsl_kind)
+            self.assertNotIn("sample_type", b, wgsl_kind)
+            if expect_ms:
+                self.assertIs(b.get("multisampled"), True, wgsl_kind)
+            else:
+                self.assertNotIn("multisampled", b, wgsl_kind)
+
+        offset = len(non_depth_cases)
+        for idx, (wgsl_kind, dim, expect_ms) in enumerate(depth_cases):
+            b = out_bindings[offset + idx]
+            self.assertEqual(b["kind"], "texture", wgsl_kind)
+            self.assertEqual(b["view_dimension"], dim, wgsl_kind)
+            self.assertEqual(b.get("sample_type"), "depth", wgsl_kind)
+            if expect_ms:
+                self.assertIs(b.get("multisampled"), True, wgsl_kind)
+            else:
+                self.assertNotIn("multisampled", b, wgsl_kind)
+
+    def test_explicit_sample_type_hints_and_depth_override_parity(self):
+        # Preserve explicit sample_type (e.g. sint/uint from #2887 --sample-type-hints, plus
+        # float/unfilterable-float/depth), force "depth" on texture_depth_*, omit invalid/None
+        # sample_type and multisampled=False, and preserve explicit multisampled=True.
+        entry = {
+            "hash_fnv1a64": "0x000000000000ee02",
+            "stage": "compute",
+            "bindings": [
+                {"group": 0, "binding": 0, "kind": "texture_2d", "view_dimension": "2d",
+                 "sample_type": "uint", "source": {"user_sgpr": 4, "table_byte_offset": 0}},
+                {"group": 0, "binding": 1, "kind": "texture_2d_array", "view_dimension": "2d-array",
+                 "sample_type": "sint", "source": {"user_sgpr": 4, "table_byte_offset": 32}},
+                {"group": 0, "binding": 2, "kind": "texture_3d", "view_dimension": "3d",
+                 "sample_type": "uint", "source": {"user_sgpr": 4, "table_byte_offset": 64}},
+                {"group": 0, "binding": 3, "kind": "texture_multisampled_2d", "view_dimension": "2d",
+                 "sample_type": "sint", "source": {"user_sgpr": 4, "table_byte_offset": 96}},
+                {"group": 0, "binding": 4, "kind": "texture_2d", "view_dimension": "2d",
+                 "sample_type": "unfilterable-float", "source": {"user_sgpr": 4, "table_byte_offset": 128}},
+                {"group": 0, "binding": 5, "kind": "texture", "view_dimension": "2d",
+                 "sample_type": "depth", "multisampled": True,
+                 "source": {"user_sgpr": 4, "table_byte_offset": 160}},
+                {"group": 0, "binding": 6, "kind": "texture_depth_2d", "view_dimension": "2d",
+                 "sample_type": "float", "source": {"user_sgpr": 4, "table_byte_offset": 192}},
+                {"group": 0, "binding": 7, "kind": "texture_2d", "view_dimension": "2d",
+                 "sample_type": None, "multisampled": False,
+                 "source": {"user_sgpr": 4, "table_byte_offset": 224}},
+                {"group": 0, "binding": 8, "kind": "texture_cube", "view_dimension": "cube",
+                 "sample_type": "invalid_type", "source": {"user_sgpr": 4, "table_byte_offset": 256}},
+            ],
+        }
+        doc, skipped = sidecar.build([entry])
+        self.assertEqual(skipped, {})
+        bs = doc["stages"]["0x000000000000ee02"]["bindings"]
+
+        self.assertEqual(bs[0]["kind"], "texture")
+        self.assertEqual(bs[0]["sample_type"], "uint")
+        self.assertNotIn("multisampled", bs[0])
+
+        self.assertEqual(bs[1]["kind"], "texture")
+        self.assertEqual(bs[1]["sample_type"], "sint")
+
+        self.assertEqual(bs[2]["kind"], "texture")
+        self.assertEqual(bs[2]["sample_type"], "uint")
+
+        self.assertEqual(bs[3]["kind"], "texture")
+        self.assertEqual(bs[3]["sample_type"], "sint")
+        self.assertIs(bs[3]["multisampled"], True)
+
+        self.assertEqual(bs[4]["kind"], "texture")
+        self.assertEqual(bs[4]["sample_type"], "unfilterable-float")
+
+        self.assertEqual(bs[5]["kind"], "texture")
+        self.assertEqual(bs[5]["sample_type"], "depth")
+        self.assertIs(bs[5]["multisampled"], True)
+
+        self.assertEqual(bs[6]["kind"], "texture")
+        self.assertEqual(bs[6]["sample_type"], "depth")
+
+        self.assertEqual(bs[7]["kind"], "texture")
+        self.assertNotIn("sample_type", bs[7])
+        self.assertNotIn("multisampled", bs[7])
+
+        self.assertEqual(bs[8]["kind"], "texture")
+        self.assertNotIn("sample_type", bs[8])
+
+    def test_dimensional_texture_unresolved_and_storage_texture_parity(self):
+        # Read-only depth & dimensional textures accept --unresolved-sources and still emit
+        # sample_type="depth" / multisampled=True; dimensional storage textures map to
+        # "storage_texture" and remain strictly non-unresolvable (writable soundness invariant).
+        ro_entry = {
+            "hash_fnv1a64": "0x000000000000ee03",
+            "stage": "fragment",
+            "bindings": [
+                {"group": 0, "binding": 0, "kind": "texture_depth_2d_array", "view_dimension": "2d-array"},
+                {"group": 0, "binding": 1, "kind": "texture_depth_multisampled_2d", "view_dimension": "2d"},
+                {"group": 0, "binding": 2, "kind": "texture_cube_array", "view_dimension": "cube-array",
+                 "sample_type": "uint"},
+            ],
+        }
+        doc, skipped = sidecar.build([ro_entry], unresolved=True)
+        self.assertEqual(skipped, {})
+        self.assertEqual(doc["version"], 3)
+        bs = doc["stages"]["0x000000000000ee03"]["bindings"]
+        self.assertEqual([b["kind"] for b in bs], ["texture", "texture", "texture"])
+        self.assertEqual(bs[0]["sample_type"], "depth")
+        self.assertNotIn("multisampled", bs[0])
+        self.assertEqual(bs[1]["sample_type"], "depth")
+        self.assertIs(bs[1]["multisampled"], True)
+        self.assertEqual(bs[2]["sample_type"], "uint")
+        self.assertEqual([b["source"] for b in bs], [{"unresolved": True}] * 3)
+
+        storage_kinds = (
+            "storage_texture_1d",
+            "storage_texture_2d",
+            "storage_texture_2d_array",
+            "storage_texture_3d",
+            "storage-texture-1d",
+            "storage-texture-2d",
+            "storage-texture-2d-array",
+            "storage-texture-3d",
+            "texture_storage_1d",
+            "texture_storage_2d",
+            "texture_storage_2d_array",
+            "texture_storage_3d",
+        )
+        # With sources, every dimensional storage texture spelling maps to "storage_texture".
+        rw_with_sources = {
+            "hash_fnv1a64": "0x000000000000ee04",
+            "stage": "compute",
+            "bindings": [
+                {"group": 0, "binding": i, "kind": kind, "storage_format": 22,
+                 "source": {"user_sgpr": 6, "table_byte_offset": i * 32}}
+                for i, kind in enumerate(storage_kinds)
+            ],
+        }
+        rw_doc, rw_skipped = sidecar.build([rw_with_sources])
+        self.assertEqual(rw_skipped, {})
+        self.assertEqual(
+            [b["kind"] for b in rw_doc["stages"]["0x000000000000ee04"]["bindings"]],
+            ["storage_texture"] * len(storage_kinds),
+        )
+
+        # Without sources, every dimensional storage texture spelling is rejected even with unresolved=True.
+        for i, kind in enumerate(storage_kinds):
+            bad_rw = {
+                "hash_fnv1a64": f"0x000000000000ef{i:02x}",
+                "stage": "compute",
+                "bindings": [{"group": 0, "binding": 0, "kind": kind, "storage_format": 22}],
+            }
+            bad_doc, bad_skipped = sidecar.build([bad_rw], unresolved=True)
+            self.assertEqual(bad_doc["stages"], {}, kind)
+            self.assertEqual(bad_skipped, {"writable binding without source": 1}, kind)
+
+        # Round-trip CLI write + reload via load_baseline_sidecar preserves depth/uint/multisampled.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            in_path = t / "in.json"
+            out_path = t / "pack.reflect.json"
+            in_path.write_text(json.dumps({"entries": [ro_entry, rw_with_sources]}), encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                rc = sidecar.main([str(in_path), "--out", str(out_path), "--unresolved-sources", "--json"])
+            self.assertEqual(rc, 0)
+            reloaded = sidecar.load_baseline_sidecar(out_path)
+            self.assertEqual(reloaded["0x000000000000ee03"]["bindings"][0]["sample_type"], "depth")
+            self.assertIs(reloaded["0x000000000000ee03"]["bindings"][1]["multisampled"], True)
+            self.assertEqual(reloaded["0x000000000000ee03"]["bindings"][2]["sample_type"], "uint")
+            self.assertEqual(
+                len(reloaded["0x000000000000ee04"]["bindings"]),
+                len(storage_kinds),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

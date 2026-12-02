@@ -133,6 +133,18 @@ _OPTIONAL_BINDING_FIELDS: tuple[str, ...] = (
     "min_binding_size_bytes",
 )
 
+# Canonical texture sample_type vocabulary matching Rust `intern_sample_type`
+# (`shaders/src/reflect/sidecar.rs`).
+_VALID_SAMPLE_TYPES: frozenset[str] = frozenset(
+    {
+        "float",
+        "unfilterable-float",
+        "depth",
+        "sint",
+        "uint",
+    }
+)
+
 _VALIDATED_SOURCE_KEYS: frozenset[str] = frozenset(
     {
         "rt_arena",
@@ -178,9 +190,32 @@ KIND_MAP = {
     "read_only_storage": "read_only_storage",
     "read-only-storage": "read_only_storage",
     "texture": "texture",
+    "texture_1d": "texture",
     "texture_2d": "texture",
+    "texture_2d_array": "texture",
+    "texture_3d": "texture",
+    "texture_cube": "texture",
+    "texture_cube_array": "texture",
+    "texture_multisampled_2d": "texture",
+    "texture_depth_2d": "texture",
+    "texture_depth_2d_array": "texture",
+    "texture_depth_cube": "texture",
+    "texture_depth_cube_array": "texture",
+    "texture_depth_multisampled_2d": "texture",
     "storage_texture": "storage_texture",
     "storage-texture": "storage_texture",
+    "storage_texture_1d": "storage_texture",
+    "storage_texture_2d": "storage_texture",
+    "storage_texture_2d_array": "storage_texture",
+    "storage_texture_3d": "storage_texture",
+    "storage-texture-1d": "storage_texture",
+    "storage-texture-2d": "storage_texture",
+    "storage-texture-2d-array": "storage_texture",
+    "storage-texture-3d": "storage_texture",
+    "texture_storage_1d": "storage_texture",
+    "texture_storage_2d": "storage_texture",
+    "texture_storage_2d_array": "storage_texture",
+    "texture_storage_3d": "storage_texture",
     "sampler": "sampler",
     "comparison_sampler": "comparison_sampler",
     "sampler_comparison": "comparison_sampler",
@@ -759,6 +794,25 @@ def _normalize_st_spill(
     return {"group": ST_SPILL_BIND_GROUP, "binding": ST_SPILL_BINDING, "entries": entries}, ""
 
 
+def _apply_optional_binding_fields(item: dict[str, Any], b: dict[str, Any], raw_kind: Any) -> None:
+    """Copy optional binding metadata and derive `sample_type` / `multisampled` from `raw_kind`,
+    matching Rust `StageReflectionSidecar::build` (`shaders/src/reflect/sidecar.rs`)."""
+    raw_kind_str = raw_kind if isinstance(raw_kind, str) else ""
+    for field in _OPTIONAL_BINDING_FIELDS:
+        if field == "sample_type":
+            if raw_kind_str.startswith("texture_depth_"):
+                item["sample_type"] = "depth"
+            elif field in b:
+                sample_type = b[field]
+                if isinstance(sample_type, str) and sample_type in _VALID_SAMPLE_TYPES:
+                    item["sample_type"] = sample_type
+        elif field == "multisampled":
+            if "multisampled" in raw_kind_str or b.get("multisampled") is True:
+                item["multisampled"] = True
+        elif field in b and b[field] is not None:
+            item[field] = b[field]
+
+
 def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | None, dict[str, Any] | None, str]:
     """(key, sidecar stage, reason it was skipped). With `unresolved`, a read-only binding without a
     source is kept with {"unresolved": true} instead of skipping the stage."""
@@ -825,9 +879,7 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
                 if kind_mapped is None:
                     return key, None, f"unknown binding kind {_sanitize_label(raw_kind, fallback='<invalid>')!r}"
                 item["kind"] = kind_mapped
-            for field in _OPTIONAL_BINDING_FIELDS:
-                if field in b:
-                    item[field] = b[field]
+            _apply_optional_binding_fields(item, b, raw_kind)
             out_bindings.append(item)
             continue
         if "ro_pack" in source:
@@ -841,9 +893,7 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
         if kind_mapped is None:
             return key, None, f"unknown binding kind {_sanitize_label(raw_kind, fallback='<invalid>')!r}"
         item = {"group": group, "binding": binding_num, "kind": kind_mapped, "source": source}
-        for field in _OPTIONAL_BINDING_FIELDS:
-            if field in b:
-                item[field] = b[field]
+        _apply_optional_binding_fields(item, b, raw_kind)
         out_bindings.append(item)
     has_ro_pack_table = False
     if "ro_pack" in entry and entry["ro_pack"] is not None:
