@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""CPU profile of every Chrome thread for a time window of a browser boot (#2419).
+
+`run_browser_boot.py --cpu-profile START-END` (seconds after navigation) records a Chrome trace with
+V8's sampling CPU profiler (`disabled-by-default-v8.cpu_profiler`, ~1 ms interval, every isolate:
+page, workers, pthreads) through the browser's DevTools endpoint, writes it to
+`<run>/cpu-trace.json.gz` (loads in chrome://tracing / DevTools Performance) and a per-thread
+self-time digest to `<run>/cpu-profile.txt`. Build with `--wasm-symbols` so wasm frames are named.
+
+Summarize again (other window, more rows) without a run:
+
+    python tools/browser_cpu_profile.py summarize <run>/cpu-trace.json.gz --window 11-13 --top 40
+
+Frames are classified as `guest` (lifted `sub_<VA>` code), `runtime` (other wasm: the C++ runtime),
+`js` (JS glue / workers) and `v8` (`(program)`, `(garbage collector)`, `(idle)`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import json
+import re
+import sys
+import time
+import urllib.request
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+# v8.wasm adds wasm.CompileLazy & co. as duration events, so lazy compile time shows up per thread.
+CATEGORIES = ("disabled-by-default-v8.cpu_profiler", "v8.wasm", "__metadata")
+HIRES_CATEGORY = "disabled-by-default-v8.cpu_profiler.hires"  # 0.1 ms instead of 1 ms
+TRACE_FILE = "cpu-trace.json.gz"
+SUMMARY_FILE = "cpu-profile.txt"
+SUMMARY_JSON_FILE = "cpu-profile.json"
+TRACE_COMPLETE_TIMEOUT_S = 120.0
+IO_READ_CHUNK = 4 << 20
+
+_WINDOW_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)s?\s*-\s*(\d+(?:\.\d+)?)s?\s*$")
+_GUEST_RE = re.compile(r"^(?:sub|loc|guest)_[0-9A-Fa-f]{6,}")
+V8_SPECIAL = frozenset({"(program)", "(garbage collector)", "(idle)", "(root)"})
+
+
+def parse_window(spec: str) -> tuple[float, float]:
+    """`9-30` / `9s-30s` / `9.5-12` -> (start_s, end_s); end must be after start."""
+    m = _WINDOW_RE.match(str(spec or ""))
+    if not m:
+        raise ValueError(f"expected START-END in seconds (e.g. 9-30), got {spec!r}")
+    start, end = float(m.group(1)), float(m.group(2))
+    if end <= start:
+        raise ValueError(f"window end {end:g}s must be after start {start:g}s")
+    return start, end
+
+
+def classify_frame(function_name: str, url: str) -> str:
+    name = function_name or ""
+    if name in V8_SPECIAL:
+        return "v8"
+    if _GUEST_RE.match(name):
+        return "guest"
+    if url.startswith("wasm://"):
+        return "runtime"
+    return "js"
+
+
+def browser_ws_url(cdp_port: int, timeout_s: float = 5.0) -> str:
+    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    url = data.get("webSocketDebuggerUrl") if isinstance(data, dict) else None
+    if not isinstance(url, str) or not url:
+        raise OSError("no browser webSocketDebuggerUrl on /json/version")
+    return url
+
+
+class TraceCpuProfiler:
+    """Starts Chrome tracing with the V8 CPU profiler at `start_s` and stops it at `end_s`.
+
+    Call `tick(elapsed_s)` from the run loop and `finish(elapsed_s)` once after it; failures are
+    recorded in `self.error` and never raise into the run.
+    """
+
+    def __init__(
+        self,
+        window: tuple[float, float],
+        run_dir: Path,
+        cdp_port: int,
+        *,
+        cdp_factory: Callable[[str], Any],
+        ws_url_fn: Callable[[int], str] = browser_ws_url,
+        hires: bool = False,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        self.start_s, self.end_s = window
+        self.run_dir = Path(run_dir)
+        self.cdp_port = cdp_port
+        self.cdp_factory = cdp_factory
+        self.ws_url_fn = ws_url_fn
+        self.hires = hires
+        self.log = log or (lambda _msg: None)
+        self.client: Any = None
+        self.started_at_s: float | None = None
+        self.stopped_at_s: float | None = None
+        self.done = False
+        self.error: str | None = None
+        self.trace_path: Path | None = None
+        self.summary: dict[str, Any] | None = None
+
+    def tick(self, elapsed_s: float) -> None:
+        if self.done:
+            return
+        if self.client is None and elapsed_s >= self.start_s:
+            self._start(elapsed_s)
+        elif self.client is not None and elapsed_s >= self.end_s:
+            self._stop(elapsed_s)
+
+    def finish(self, elapsed_s: float) -> None:
+        if self.done:
+            return
+        if self.client is not None:
+            self._stop(elapsed_s)
+        else:
+            self.done = True
+            self.error = self.error or f"run ended at {elapsed_s:.1f}s before the profile window started"
+
+    def _start(self, elapsed_s: float) -> None:
+        try:
+            client = self.cdp_factory(self.ws_url_fn(self.cdp_port))
+            client.connect()
+            categories = list(CATEGORIES) + ([HIRES_CATEGORY] if self.hires else [])
+            client.send(
+                "Tracing.start",
+                {
+                    "traceConfig": {
+                        "recordMode": "recordAsMuchAsPossible",
+                        "includedCategories": categories,
+                        "excludedCategories": ["*"],
+                    },
+                    "transferMode": "ReturnAsStream",
+                    "streamFormat": "json",
+                    "streamCompression": "gzip",
+                },
+                timeout=30.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - profiling must never break the run
+            self.done = True
+            self.error = f"Tracing.start failed: {exc}"
+            self.log(f"[cpu-profile] {self.error}")
+            return
+        self.client = client
+        self.started_at_s = elapsed_s
+        self.log(f"[cpu-profile] tracing started at {elapsed_s:.2f}s (window {self.start_s:g}-{self.end_s:g}s)")
+
+    def _stop(self, elapsed_s: float) -> None:
+        client, self.client = self.client, None
+        self.done = True
+        self.stopped_at_s = elapsed_s
+        try:
+            client.send("Tracing.end", timeout=30.0)
+            stream = None
+            deadline = time.monotonic() + TRACE_COMPLETE_TIMEOUT_S
+            while stream is None and time.monotonic() < deadline:
+                for ev in client.drain_events(timeout=1.0):
+                    if ev.get("method") == "Tracing.tracingComplete":
+                        stream = (ev.get("params") or {}).get("stream")
+                        if stream is None:
+                            raise OSError("tracingComplete without a stream handle")
+            if stream is None:
+                raise TimeoutError("no Tracing.tracingComplete")
+            self.trace_path = self.run_dir / TRACE_FILE
+            with self.trace_path.open("wb") as fh:
+                while True:
+                    chunk = client.send("IO.read", {"handle": stream, "size": IO_READ_CHUNK}, timeout=60.0)
+                    data = chunk.get("data") or ""
+                    fh.write(base64.b64decode(data) if chunk.get("base64Encoded") else data.encode("latin1"))
+                    if chunk.get("eof"):
+                        break
+            try:
+                client.send("IO.close", {"handle": stream}, timeout=10.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self.log(f"[cpu-profile] tracing stopped at {elapsed_s:.2f}s -> {TRACE_FILE}")
+            events = load_trace_events(self.trace_path)
+            self.summary = summarize(events, origin_s=self.started_at_s or 0.0)
+            (self.run_dir / SUMMARY_FILE).write_text(format_summary(self.summary), encoding="utf-8")
+            (self.run_dir / SUMMARY_JSON_FILE).write_text(json.dumps(self.summary, indent=1), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"collecting the trace failed: {exc}"
+            self.log(f"[cpu-profile] {self.error}")
+        finally:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def report(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"window_s": [self.start_s, self.end_s], "hires": self.hires}
+        if self.started_at_s is not None:
+            out["started_at_s"] = round(self.started_at_s, 2)
+        if self.stopped_at_s is not None:
+            out["stopped_at_s"] = round(self.stopped_at_s, 2)
+        if self.trace_path is not None:
+            out["trace"] = self.trace_path.name
+        if self.summary is not None:
+            out["summary"] = SUMMARY_FILE
+        if self.error:
+            out["error"] = self.error
+        return out
+
+
+def load_trace_events(path: Path) -> list[dict[str, Any]]:
+    raw = Path(path).read_bytes()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    data = json.loads(raw.decode("utf-8", errors="replace"))
+    events = data.get("traceEvents") if isinstance(data, dict) else data
+    return [e for e in events or [] if isinstance(e, dict)]
+
+
+@dataclass
+class _Profile:
+    pid: int
+    tid: int
+    start_us: float | None = None
+    nodes: dict[int, tuple[str, str, int]] = field(default_factory=dict)  # id -> (name, kind, parent)
+    samples: list[tuple[float, int]] = field(default_factory=list)  # (ts_us, node id)
+    last_us: float | None = None
+
+
+def _collect_profiles(events: Iterable[Mapping[str, Any]]) -> tuple[dict[str, _Profile], dict[tuple[int, int], str]]:
+    profiles: dict[str, _Profile] = {}
+    thread_names: dict[tuple[int, int], str] = {}
+    chunks: list[Mapping[str, Any]] = []
+    for ev in events:
+        name = ev.get("name")
+        if name == "thread_name" and ev.get("ph") == "M":
+            thread_names[(int(ev.get("pid", 0)), int(ev.get("tid", 0)))] = str((ev.get("args") or {}).get("name") or "")
+        elif name == "Profile":
+            key = f"{ev.get('pid')}:{ev.get('id')}"
+            prof = profiles.setdefault(key, _Profile(int(ev.get("pid", 0)), int(ev.get("tid", 0))))
+            start = ((ev.get("args") or {}).get("data") or {}).get("startTime")
+            prof.start_us = float(start) if start is not None else float(ev.get("ts", 0))
+        elif name == "ProfileChunk":
+            chunks.append(ev)
+    chunks.sort(key=lambda e: float(e.get("ts", 0)))
+    for ev in chunks:
+        key = f"{ev.get('pid')}:{ev.get('id')}"
+        prof = profiles.setdefault(key, _Profile(int(ev.get("pid", 0)), int(ev.get("tid", 0))))
+        data = (ev.get("args") or {}).get("data") or {}
+        cpu = data.get("cpuProfile") or {}
+        for node in cpu.get("nodes") or []:
+            frame = node.get("callFrame") or {}
+            fname = str(frame.get("functionName") or "(anonymous)")
+            prof.nodes[int(node["id"])] = (fname, classify_frame(fname, str(frame.get("url") or "")), int(node.get("parent") or 0))
+        if prof.last_us is None:
+            prof.last_us = prof.start_us if prof.start_us is not None else float(ev.get("ts", 0))
+        for node_id, delta in zip(cpu.get("samples") or [], data.get("timeDeltas") or []):
+            prof.last_us += float(delta)
+            prof.samples.append((prof.last_us, int(node_id)))
+    return profiles, thread_names
+
+
+def _nearest(prof: _Profile, node_id: int, kind: str) -> str | None:
+    seen = 0
+    node = prof.nodes.get(node_id)
+    while node is not None and seen < 4096:
+        if node[1] == kind:
+            return node[0]
+        node = prof.nodes.get(node[2])
+        seen += 1
+    return None
+
+
+def summarize(
+    events: Iterable[Mapping[str, Any]],
+    *,
+    origin_s: float = 0.0,
+    window: tuple[float, float] | None = None,
+    top: int = 25,
+    min_busy_ms: float = 50.0,
+) -> dict[str, Any]:
+    """Per-thread self time by function and frame kind.
+
+    `origin_s` is the run time (seconds after navigation) at which tracing started; sample times are
+    reported on that axis. `window` restricts to [start, end) on the same axis.
+    """
+    events = list(events)
+    profiles, thread_names = _collect_profiles(events)
+    all_ts = [float(e["ts"]) for e in events if isinstance(e.get("ts"), (int, float)) and float(e["ts"]) > 0]
+    t0_us = min(all_ts) if all_ts else 0.0
+
+    def to_s(ts_us: float) -> float:
+        return origin_s + (ts_us - t0_us) / 1e6
+
+    # Duration events (wasm.CompileLazy, ...) per thread; B/E pairs are folded into durations too.
+    event_ms: dict[tuple[int, int], Counter[str]] = defaultdict(Counter)
+    open_events: dict[tuple[int, int], list[tuple[str, float]]] = defaultdict(list)
+    for ev in events:
+        ph, ts = ev.get("ph"), ev.get("ts")
+        if ph not in ("X", "B", "E") or not isinstance(ts, (int, float)) or "cpu_profiler" in str(ev.get("cat", "")):
+            continue
+        key = (int(ev.get("pid", 0)), int(ev.get("tid", 0)))
+        if ph == "B":
+            open_events[key].append((str(ev.get("name")), float(ts)))
+            continue
+        if ph == "E":
+            if not open_events[key]:
+                continue
+            name, begin = open_events[key].pop()
+            dur = float(ts) - begin
+        else:
+            name, begin, dur = str(ev.get("name")), float(ts), float(ev.get("dur") or 0.0)
+        if window is None or window[0] <= to_s(begin) < window[1]:
+            event_ms[key][name] += dur / 1000.0
+
+    def event_rows(key: tuple[int, int]) -> list[list[Any]]:
+        return [[n, round(v, 1)] for n, v in event_ms.get(key, Counter()).most_common(5)]
+
+    threads: list[dict[str, Any]] = []
+    profiled: set[tuple[int, int]] = set()
+    for prof in profiles.values():
+        if not prof.samples:
+            continue
+        self_ms: Counter[str] = Counter()
+        kind_ms: Counter[str] = Counter()
+        name_kind: dict[str, str] = {}
+        callers: dict[str, Counter[str]] = defaultdict(Counter)
+        per_second: Counter[int] = Counter()
+        span = [None, None]
+        for i, (ts, node_id) in enumerate(prof.samples):
+            nxt = prof.samples[i + 1][0] if i + 1 < len(prof.samples) else ts
+            dur_ms = max(0.0, min(nxt - ts, 50_000.0)) / 1000.0  # time until the next sample, capped at 50 ms
+            t_s = to_s(ts)
+            if window is not None and not (window[0] <= t_s < window[1]):
+                continue
+            span[0] = t_s if span[0] is None else span[0]
+            span[1] = t_s
+            node = prof.nodes.get(node_id, ("(unknown)", "v8", 0))
+            fname, kind = node[0], node[1]
+            self_ms[fname] += dur_ms
+            kind_ms[kind] += dur_ms
+            name_kind[fname] = kind
+            if fname not in ("(idle)", "(program)"):
+                per_second[int(t_s)] += dur_ms
+            if kind in ("runtime", "js"):
+                guest = _nearest(prof, node[2], "guest")
+                if guest:
+                    callers[fname][guest] += dur_ms
+        profiled.add((prof.pid, prof.tid))
+        total = sum(kind_ms.values())
+        busy = total - self_ms.get("(idle)", 0.0) - self_ms.get("(program)", 0.0)
+        if busy < min_busy_ms:
+            continue
+        rows = []
+        for fname, ms in self_ms.most_common(top):
+            row: dict[str, Any] = {"name": fname, "kind": name_kind.get(fname, "v8"), "ms": round(ms, 1),
+                                   "pct": round(100.0 * ms / total, 1) if total else 0.0}
+            if callers.get(fname):
+                row["guest_callers"] = [[g, round(v, 1)] for g, v in callers[fname].most_common(3)]
+            rows.append(row)
+        threads.append({
+            "pid": prof.pid,
+            "tid": prof.tid,
+            "thread": thread_names.get((prof.pid, prof.tid), ""),
+            "from_s": round(span[0], 2) if span[0] is not None else None,
+            "to_s": round(span[1], 2) if span[1] is not None else None,
+            "sampled_ms": round(total, 1),
+            "busy_ms": round(busy, 1),
+            "kinds_ms": {k: round(v, 1) for k, v in sorted(kind_ms.items())},
+            "busy_per_second_ms": {str(k): round(v) for k, v in sorted(per_second.items())},
+            "top_self": rows,
+            "trace_events_ms": event_rows((prof.pid, prof.tid)),
+        })
+    threads.sort(key=lambda t: -t["busy_ms"])
+    others = sorted(
+        ([pid, tid, thread_names.get((pid, tid), ""), round(sum(c.values()), 1), event_rows((pid, tid))]
+         for (pid, tid), c in event_ms.items() if (pid, tid) not in profiled and sum(c.values()) >= min_busy_ms),
+        key=lambda r: -r[3],
+    )
+    return {"origin_s": origin_s, "window_s": list(window) if window else None, "threads": threads,
+            "unprofiled_threads_events_ms": others}
+
+
+def format_summary(summary: Mapping[str, Any]) -> str:
+    lines = []
+    win = summary.get("window_s")
+    lines.append(f"CPU profile: self time per thread (busy = not idle/program)" + (f", window {win[0]:g}-{win[1]:g}s" if win else ""))
+    for t in summary.get("threads") or []:
+        kinds = " ".join(f"{k}={v:.0f}" for k, v in (t.get("kinds_ms") or {}).items())
+        lines.append("")
+        lines.append(f"== pid {t['pid']} tid {t['tid']} {t.get('thread') or ''}  {t['from_s']}-{t['to_s']}s  "
+                     f"busy {t['busy_ms']:.0f} ms of {t['sampled_ms']:.0f}  [{kinds}]")
+        per_s = t.get("busy_per_second_ms") or {}
+        if per_s:
+            lines.append("   busy/s: " + " ".join(f"{k}:{v}" for k, v in per_s.items()))
+        if t.get("trace_events_ms"):
+            lines.append("   events: " + ", ".join(f"{n} {v:.0f} ms" for n, v in t["trace_events_ms"]))
+        for row in t.get("top_self") or []:
+            extra = ""
+            if row.get("guest_callers"):
+                extra = "  <- " + ", ".join(f"{g} {v:.0f}" for g, v in row["guest_callers"])
+            lines.append(f"   {row['ms']:9.1f} ms {row['pct']:5.1f}%  {row['kind']:<7} {row['name'][:110]}{extra}")
+    others = summary.get("unprofiled_threads_events_ms") or []
+    if others:
+        lines.append("")
+        lines.append("== threads without JS/wasm samples (e.g. V8 background compile), trace event time:")
+        for pid, tid, name, total, rows in others:
+            lines.append(f"   pid {pid} tid {tid} {name}: {total:.0f} ms  " + ", ".join(f"{n} {v:.0f}" for n, v in rows))
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("summarize", help="per-thread self time of a cpu-trace.json(.gz)")
+    s.add_argument("trace", type=Path)
+    s.add_argument("--window", help="START-END on the run axis (seconds after navigation)")
+    s.add_argument("--origin-s", type=float, help="run time when tracing started (default: from <run>/command.json)")
+    s.add_argument("--top", type=int, default=25)
+    s.add_argument("--min-busy-ms", type=float, default=50.0)
+    s.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    origin = args.origin_s
+    if origin is None:
+        cmd = args.trace.parent / "command.json"
+        try:
+            origin = float(json.loads(cmd.read_text(encoding="utf-8"))["cpu_profile"]["started_at_s"])
+        except (OSError, ValueError, KeyError, TypeError):
+            origin = 0.0
+    summary = summarize(
+        load_trace_events(args.trace),
+        origin_s=origin,
+        window=parse_window(args.window) if args.window else None,
+        top=args.top,
+        min_busy_ms=args.min_busy_ms,
+    )
+    print(json.dumps(summary, indent=1) if args.json else format_summary(summary), end="" if not args.json else "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

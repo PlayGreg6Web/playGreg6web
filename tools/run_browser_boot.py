@@ -108,6 +108,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_boot_reports  # noqa: E402
 import browser_boot_diagnostics  # noqa: E402
 import browser_screenshots  # noqa: E402
+import browser_cpu_profile  # noqa: E402
 import chrome_host_memory  # noqa: E402
 import guest_symbols  # noqa: E402
 import stop_message  # noqa: E402
@@ -3580,6 +3581,7 @@ class BrowserSessionResult:
     host_memory: dict[str, Any] | None = None
     screenshots: dict[str, Any] | None = None
     screenshot_at: list[str] = field(default_factory=list)
+    cpu_profile: dict[str, Any] | None = None
     user_data_dir_persisted: bool = False
 
 
@@ -6619,6 +6621,14 @@ def encode_frames_to_mp4(
             stage_ctx.cleanup()
 
 
+def _cpu_profile_window_arg(spec: str) -> str:
+    try:
+        browser_cpu_profile.parse_window(spec)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return spec
+
+
 def run_browser_session(
     *,
     repo: Path,
@@ -6651,6 +6661,7 @@ def run_browser_session(
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool | None = None,
     screenshot_at: Sequence[str] | str | None = None,
+    cpu_profile: str | None = None,
     boot_options: Mapping[str, Any] | None = None,
     dump_pipelines: bool = False,
     allow_dump_dir: Path | None = None,
@@ -6680,6 +6691,8 @@ def run_browser_session(
     clean_skip_shaders = validate_skip_shaders(skip_shaders)
     effective_console_wasm_log = resolve_console_wasm_log(console_wasm_log, smoke=smoke)
     screenshot_triggers = validate_screenshot_at_specs(screenshot_at)
+    cpu_profile_window = browser_cpu_profile.parse_window(cpu_profile) if cpu_profile else None
+    cpu_profiler: browser_cpu_profile.TraceCpuProfiler | None = None
     screenshot_schedule = (
         browser_screenshots.ScreenshotSchedule(
             [t.raw for t in screenshot_triggers],
@@ -6957,6 +6970,14 @@ def run_browser_session(
 
         nav_start = time.monotonic()
         end_time = nav_start + duration_s
+        if cpu_profile_window is not None:
+            cpu_profiler = browser_cpu_profile.TraceCpuProfiler(
+                cpu_profile_window,
+                run_dir,
+                cdp_port,
+                cdp_factory=cdp_factory,
+                log=lambda msg: print(msg, file=sys.stderr, flush=True),
+            )
         next_poll = nav_start + min(DEFAULT_POLL_INTERVAL_S, duration_s)
         next_frame = nav_start + min(effective_frame_interval, duration_s) if want_frames else float("inf")
         next_input = nav_start + INPUT_START_S if cdp_send_input else float("inf")
@@ -7170,6 +7191,8 @@ def run_browser_session(
                 break
             now = time.monotonic()
             elapsed_now_s = max(0.0, now - nav_start)
+            if cpu_profiler is not None:
+                cpu_profiler.tick(elapsed_now_s)
 
             if now >= next_poll:
                 probe = evaluate_probe()
@@ -7237,6 +7260,9 @@ def run_browser_session(
                 capture_one_frame()
                 next_frame = now + effective_frame_interval
 
+        if cpu_profiler is not None:
+            cpu_profiler.finish(max(0.0, time.monotonic() - nav_start))
+            result.cpu_profile = cpu_profiler.report()
         # Final telemetry sample + drain (plus one short flush cycle when --dump-pipelines is active
         # so loader.js's periodic MEMFS /pg6_dump syncer completes its HTTP POSTs to serve_local.py).
         if not result.crashed:
@@ -9044,6 +9070,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="link runtime.wasm with its function names and a symbol map (runtime.js.symbols) instead of "
                         "stripping it, so a trap's wasm-function[N] frames are named; same optimization, relinks a "
                         "stripped build")
+    p.add_argument("--cpu-profile", metavar="START-END", type=_cpu_profile_window_arg,
+                   help="record a Chrome trace with V8's sampling CPU profiler (~1 ms, every thread: page, workers, "
+                        "pthreads) from START to END seconds after navigation, e.g. 9-30; writes cpu-trace.json.gz "
+                        "and a per-thread self-time digest cpu-profile.txt (tools/browser_cpu_profile.py). Pair with "
+                        "--wasm-symbols so wasm frames are named")
     p.add_argument("--rebuild", action="store_true", help="force rebuilding all real-game stages")
     p.add_argument("--no-build", action="store_true", help="fail instead of building any stale stage")
     p.add_argument("--dry-run", action="store_true", help="print sanitized build/launch plan as JSON and exit")
@@ -9783,6 +9814,8 @@ def _run(
             cold_kwargs["web_dir"] = web_dir
         if args.trust_build or args.allow_stale:
             cold_kwargs["allow_stale"] = True
+        if args.cpu_profile:
+            cold_kwargs["cpu_profile"] = args.cpu_profile
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -10042,6 +10075,7 @@ def _run(
             "chrome": basename_label(chrome_path),
             "plan": sanitized_plan,
             "staged_shaders": staged_shaders,
+            "cpu_profile": getattr(session, "cpu_profile", None),
             "exit_code": session.exit_code,
         }
     )
