@@ -2759,6 +2759,23 @@
       return ps.activePass;
     }
 
+    _promotePendingAsyncPipeline(processor, pipelineId, kind) {
+      const asyncCache = processor.asyncPipelineCache;
+      if (!asyncCache) {
+        return;
+      }
+      if (kind === 'render') {
+        if (typeof asyncCache.promoteOnDraw === 'function') {
+          asyncCache.promoteOnDraw(pipelineId, 'render');
+        } else if (typeof asyncCache.promote === 'function') {
+          asyncCache.promote(pipelineId, 'critical', 'render');
+        }
+      } else if (typeof asyncCache.promote === 'function') {
+        // Elevate actively-dispatched compute to HIGH (20), strictly below CRITICAL render (100).
+        asyncCache.promote(pipelineId, 20, 'compute');
+      }
+    }
+
     executePresentRenderDraw(processor, drawOpName, cmd, isIndexed, indirectBuffer = null) {
       const ps = processor._presentState;
       const pass = processor._ensurePresentRenderPass();
@@ -2779,7 +2796,9 @@
           : null;
       if (activePipelineId !== null && !activePipeline && ps.specializedActiveKey === null) {
         if (processor.isAsyncPipelinePending(activePipelineId)) {
-          // W103: still compiling; draw normally on a later frame once it is ready.
+          // W103 / #2419 / #663: still compiling; immediately promote actively-drawn render
+          // pipeline to CRITICAL/DEMAND priority (zero-alloc) so it preempts queued compiles.
+          this._promotePendingAsyncPipeline(processor, activePipelineId, 'render');
           processor._pendingAsyncPipelineSkips += 1;
           return;
         }
@@ -3239,6 +3258,7 @@
             const activeComputeId = ps.activeComputePipelineId;
             if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
               if (processor.isAsyncPipelinePending(activeComputeId)) {
+                this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
                 processor._pendingAsyncPipelineSkips += 1;
                 break;
               }
@@ -3288,6 +3308,7 @@
             const activeComputeId = ps.activeComputePipelineId;
             if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
               if (processor.isAsyncPipelinePending(activeComputeId)) {
+                this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
                 processor._pendingAsyncPipelineSkips += 1;
                 break;
               }
@@ -5204,6 +5225,9 @@
             const cmd = processor._acquirePassCommand('setPipeline');
             cmd.pipelineId = pipelineId;
             cmd.pipeline = processor.pipelines.get(pipelineId) || null;
+            if (!cmd.pipeline && processor.isAsyncPipelinePending(pipelineId)) {
+              this._promotePendingAsyncPipeline(processor, pipelineId, 'render');
+            }
             processor._passCommands.push(cmd);
           } else {
             processor._recordOpValidationError('SetPipeline', `truncated payload (${payloadBytes}B < 4B)`);
@@ -5382,8 +5406,15 @@
           break;
         case OPCODES.SET_COMPUTE_PIPELINE:
           if (payloadBytes >= 4) {
+            const pipelineId = view.getUint32(payloadOffset, true);
             const cmd = processor._acquirePassCommand('setComputePipeline');
-            cmd.pipelineId = view.getUint32(payloadOffset, true);
+            cmd.pipelineId = pipelineId;
+            if (
+              !processor.computePipelines.has(pipelineId) &&
+              processor.isAsyncPipelinePending(pipelineId)
+            ) {
+              this._promotePendingAsyncPipeline(processor, pipelineId, 'compute');
+            }
             processor._passCommands.push(cmd);
           }
           break;

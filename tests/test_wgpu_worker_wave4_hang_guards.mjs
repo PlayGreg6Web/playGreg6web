@@ -638,6 +638,8 @@ test('Wave-4 #3a: ranged createShaderModule compilation caps concurrency at maxC
   const procA = new WgpuCommandProcessor(mockA.device, mockA.ctx, {
     format: 'bgra8unorm',
   });
+  // Opt into awaited getCompilationInfo() on pack shaders to exercise slot concurrency gating.
+  procA._awaitPackShaderCompilationInfo = true;
   await procA.loadShaderPackUrl('/shaders/conc.wgsl.pack', {
     fetch: netA.fetchImpl,
     initialRangeBytes: dataStart,
@@ -1127,6 +1129,8 @@ test('Wave-5 #2: _rangedShaderCompileQueue prioritizes graphics over compute and
     format: 'bgra8unorm',
     enableShaderFallback: false,
   });
+  // Opt into awaited getCompilationInfo() on pack shaders so vs_blocker holds the slot while the other 4 queue.
+  proc._awaitPackShaderCompilationInfo = true;
   proc.wgslPackCache = {
     has: (h) => wgslByHash.has(h),
     getWgslAsync: (h) =>
@@ -1201,6 +1205,7 @@ test('Wave-5 #3: ranged shader compile queue yields when AsyncPipelineCache is a
   const proc = new WgpuCommandProcessor(mock.device, mock.ctx, {
     format: 'bgra8unorm',
     enableShaderFallback: false,
+    maxPipelineCapacityYieldMs: 100,
   });
   installRenderStatePackets(proc);
   assert.equal(proc.asyncPipelineCache.maxConcurrentCompiles, 2);

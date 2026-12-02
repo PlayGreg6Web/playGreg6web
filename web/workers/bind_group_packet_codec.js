@@ -1670,7 +1670,11 @@
             !texRes &&
             r.kind === 'texture' &&
             Number.isInteger(r.planeTextureId) &&
-            r.planeTextureId > 0
+            r.planeTextureId > 0 &&
+            !r.multisampled &&
+            (!r.viewDimension || r.viewDimension === '2d') &&
+            (!r.textureFormat ||
+              isTextureSampleTypeCompatible(r.textureFormat, 'float', handler.device))
           ) {
             texRes = r;
           } else if (!smpRes && r.kind === 'sampler' && r.resource) {
@@ -3808,6 +3812,13 @@
               textureMultisampled !== null &&
               textureMultisampled !== expectedMultisampled
             ) {
+              const resolvedView = handler._textureView(resourceId, sampledViewDesc);
+              if (resolvedView) {
+                realResource = resolvedView;
+                textureViewDescUsed = sampledViewDesc;
+              } else {
+                handler._packetError = null;
+              }
               handler.telemetry.bindGroupValidationFallbacks += 1;
               handler._recordTelemetryWarningOnce(
                 `bg-texture-multisample-mismatch:${layoutId}:${effectiveBinding}:${textureMultisampled}:${expectedMultisampled}`,
@@ -3821,6 +3832,13 @@
               isFloat32TextureFormat(effectiveTexFormat) &&
               !deviceHasFeature(handler.device, 'float32-filterable')
             ) {
+              const resolvedView = handler._textureView(resourceId, sampledViewDesc);
+              if (resolvedView) {
+                realResource = resolvedView;
+                textureViewDescUsed = sampledViewDesc;
+              } else {
+                handler._packetError = null;
+              }
               handler.telemetry.unfilterableFloatFallbacks += 1;
               handler._recordTelemetryWarningOnce(
                 `bg-unfilterable-float:${effectiveTexFormat}:${binding}`,
@@ -3829,6 +3847,13 @@
               entryResource = handler._dummyResource(layoutEntry);
               entryUsedDummy = true;
             } else if (sampleTypeIncompatible && !needsTwin) {
+              const resolvedView = handler._textureView(resourceId, sampledViewDesc);
+              if (resolvedView) {
+                realResource = resolvedView;
+                textureViewDescUsed = sampledViewDesc;
+              } else {
+                handler._packetError = null;
+              }
               handler.telemetry.bindGroupValidationFallbacks += 1;
               handler._recordTelemetryWarningOnce(
                 `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
@@ -4018,6 +4043,13 @@
                   textureViewDescUsed = sampledViewDesc;
                   entryUsedTwin = true;
                 } else {
+                  const resolvedView = handler._textureView(resourceId, sampledViewDesc);
+                  if (resolvedView) {
+                    realResource = resolvedView;
+                    textureViewDescUsed = sampledViewDesc;
+                  } else {
+                    handler._packetError = null;
+                  }
                   handler.telemetry.bindGroupValidationFallbacks += 1;
                   handler._recordTelemetryWarningOnce(
                     `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
@@ -4251,17 +4283,25 @@
         );
         if (bufferUsage !== null) descEntry.bufferUsage = bufferUsage;
         if (textureUsage !== null) descEntry.textureUsage = textureUsage;
-        if (textureFormat !== null && !descIsDummy) descEntry.textureFormat = textureFormat;
-        if (textureViewDimension !== null && !descIsDummy) {
+        const preserveLiveTextureMeta = Boolean(
+          type === BIND_RESOURCE_TYPE.TEXTURE_VIEW &&
+            resourceId !== 0 &&
+            resolvedTextureObj &&
+            !kindMismatch
+        );
+        if (textureFormat !== null && (!descIsDummy || preserveLiveTextureMeta)) {
+          descEntry.textureFormat = textureFormat;
+        }
+        if (textureViewDimension !== null && (!descIsDummy || preserveLiveTextureMeta)) {
           descEntry.viewDimension = textureViewDimension;
         }
-        if (textureDimensionKnown !== null && !descIsDummy) {
+        if (textureDimensionKnown !== null && (!descIsDummy || preserveLiveTextureMeta)) {
           descEntry.textureDimension = textureDimensionKnown;
         }
-        if (textureLayersKnown !== null && !descIsDummy) {
+        if (textureLayersKnown !== null && (!descIsDummy || preserveLiveTextureMeta)) {
           descEntry.depthOrArrayLayers = textureLayersKnown;
         }
-        if (textureMultisampled !== null && !descIsDummy) {
+        if (textureMultisampled !== null && (!descIsDummy || preserveLiveTextureMeta)) {
           descEntry.multisampled = textureMultisampled;
         }
         if (type === BIND_RESOURCE_TYPE.TEXTURE_VIEW && resourceId !== 0) {
@@ -4277,11 +4317,12 @@
                   ? internTextureViewDesc(textureViewDescUsed)
                   : textureViewDescUsed;
             }
-          } else if (!resolvedTextureObj && !kindMismatch) {
-            // Preserve guest texture ID when substituting a dummy for a currently-evicted/missing
-            // texture so re-materialization at the same ID triggers a fresh bind-group rebuild.
+          } else if (!kindMismatch) {
+            // Preserve guest texture identity & metadata both when evicted/missing (textureObj=null
+            // for rematerialization) and when an explicit-BGL fallback could not resolve a view yet
+            // so layout:'auto' remapping and dependency pruning never lose the real texture.
             descEntry.planeTextureId = resourceId;
-            descEntry.textureObj = null;
+            descEntry.textureObj = resolvedTextureObj || null;
             if (textureViewDescUsed && textureViewDescUsed !== EMPTY_TEXTURE_VIEW_DESC) {
               descEntry.viewDesc =
                 textureViewDescUsed === scratchViewDesc
@@ -4512,6 +4553,7 @@
             r.binding === texLayout.binding &&
             r.kind === 'texture' &&
             !r.isDummy &&
+            !r.entryUsedDummy &&
             Number.isInteger(r.planeTextureId) &&
             r.planeTextureId > 0
           ) {

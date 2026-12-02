@@ -189,6 +189,7 @@
   }
   const DEFAULT_MAX_DEFERRED_GPU_DESTROYS = 2048;
   const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
+  const ASYNC_DEFERRED_DESTROY_FLUSH_BYTES = 128 * 1024 * 1024; // 128 MiB -> proactive async queue.onSubmittedWorkDone() flush
   const HIGH_LIVE_VRAM_PRESSURE_BYTES = 1024 * 1024 * 1024; // 1 GiB live VRAM -> tighter 64 MiB deferred-destroy cap
   const HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES = 64 * 1024 * 1024;
   const STALL_VRAM_PRESSURE_BYTES = Math.floor(1.25 * 1024 * 1024 * 1024); // 1.25 GiB live+deferred VRAM -> stall-time fence reclaim
@@ -200,7 +201,7 @@
   const DEFAULT_MAX_CONCURRENT_SHADER_COMPILES = 1;
   const DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS = 8;
   const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 15000;
-  const DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS = 250;
+  const DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS = 16;
   const DEFAULT_MAX_PENDING_RANGED_PIPELINES = 2048;
   const DEFAULT_HEAVY_SHADER_YIELD_BYTES = 64 * 1024;
   const DEFAULT_HEAVY_SHADER_YIELD_MS = 4;
@@ -2500,6 +2501,16 @@
               }
             }
           }
+          // #2419 / #663: Proactive async queue.onSubmittedWorkDone() flush whenever the deferred
+          // destroy backlog exceeds 128 MiB (even while pass commands are still awaiting Present),
+          // so freed 3D-world textures/buffers are destroyed immediately once the GPU finishes
+          // the submitted batch instead of sitting stranded across slow scene-entry frames.
+          if (
+            processor._pendingDeferredDestroyBytes > ASYNC_DEFERRED_DESTROY_FLUSH_BYTES &&
+            processor._deferredGpuDestroys.length > 0
+          ) {
+            this._maybeScheduleAsyncDeferredDestroyFlush(processor);
+          }
         }
         return;
       }
@@ -2508,6 +2519,126 @@
       } catch (_) {
         // Ignore teardown errors on already-destroyed or lost-device resources.
       }
+    }
+
+    _maybeScheduleAsyncDeferredDestroyFlush(processor) {
+      if (
+        !processor ||
+        processor._destroyed ||
+        processor._deviceLost ||
+        processor._deviceRecovering ||
+        !processor.device ||
+        processor._asyncDeferredDestroyFlushInFlight === true
+      ) {
+        return false;
+      }
+      if (
+        !Array.isArray(processor._deferredGpuDestroys) ||
+        processor._deferredGpuDestroys.length === 0 ||
+        processor._pendingDeferredDestroyBytes <= ASYNC_DEFERRED_DESTROY_FLUSH_BYTES
+      ) {
+        return false;
+      }
+      if (
+        processor._pendingEncoder !== null &&
+        processor._hasPendingUploadCommands &&
+        (!Array.isArray(processor._passCommands) || processor._passCommands.length === 0) &&
+        typeof processor._flushPendingUploads === 'function'
+      ) {
+        processor._flushPendingUploads(false);
+      }
+      if (processor._deferredGpuDestroys.length === 0) {
+        return false;
+      }
+
+      let workDonePromise = null;
+      if (typeof processor._getWorkDoneFence === 'function') {
+        workDonePromise = processor._getWorkDoneFence();
+      } else {
+        let queue = null;
+        try {
+          queue = processor.device ? processor.device.queue : null;
+        } catch (err) {
+          if (typeof processor._noteWorkDoneFenceFailure === 'function') {
+            processor._noteWorkDoneFenceFailure(err);
+          }
+          return false;
+        }
+        if (!queue || typeof queue.onSubmittedWorkDone !== 'function') {
+          return false;
+        }
+        try {
+          workDonePromise = queue.onSubmittedWorkDone();
+        } catch (err) {
+          if (typeof processor._noteWorkDoneFenceFailure === 'function') {
+            processor._noteWorkDoneFenceFailure(err);
+          }
+          return false;
+        }
+      }
+      if (!workDonePromise || typeof workDonePromise.then !== 'function') {
+        return false;
+      }
+
+      const batch = processor._deferredGpuDestroys;
+      processor._deferredGpuDestroys = [];
+      processor._deferredGpuDestroysSet.clear();
+      for (let i = 0; i < batch.length; i += 1) {
+        const res = batch[i];
+        if (res) {
+          processor._inFlightDeferredDestroys.add(res);
+        }
+      }
+
+      processor._asyncDeferredDestroyFlushInFlight = true;
+      processor._deferredHighWaterFlushes =
+        (typeof processor._deferredHighWaterFlushes === 'number'
+          ? processor._deferredHighWaterFlushes
+          : 0) + 1;
+      const deviceGen = processor._deviceGeneration;
+
+      const finalize = () => {
+        if (processor._deviceGeneration === deviceGen) {
+          processor._asyncDeferredDestroyFlushInFlight = false;
+        }
+        for (let i = 0; i < batch.length; i += 1) {
+          const res = batch[i];
+          if (!processor._inFlightDeferredDestroys.delete(res)) {
+            continue;
+          }
+          processor._decrementDeferredDestroyBytes(res);
+          if (res && typeof res.destroy === 'function') {
+            try {
+              res.destroy();
+            } catch (_) {
+              // Ignore teardown errors after device loss or duplicate destroy.
+            }
+          }
+          processor._deferredDestroyCount += 1;
+        }
+        if (
+          processor._inFlightDeferredDestroys.size === 0 &&
+          processor._deferredGpuDestroys.length === 0
+        ) {
+          processor._pendingDeferredDestroyBytes = 0;
+        }
+        if (
+          !processor._destroyed &&
+          !processor._deviceLost &&
+          !processor._deviceRecovering &&
+          processor._deviceGeneration === deviceGen &&
+          processor._pendingDeferredDestroyBytes > ASYNC_DEFERRED_DESTROY_FLUSH_BYTES &&
+          Array.isArray(processor._deferredGpuDestroys) &&
+          processor._deferredGpuDestroys.length > 0
+        ) {
+          this._maybeScheduleAsyncDeferredDestroyFlush(processor);
+        }
+      };
+
+      Promise.resolve(workDonePromise)
+        .then(finalize, finalize)
+        .catch(() => {});
+      return true;
     }
 
     decrementDeferredDestroyBytes(processor, res) {
@@ -3015,6 +3146,7 @@
         }
       }
       processor._pendingDeferredDestroyBytes = 0;
+      processor._asyncDeferredDestroyFlushInFlight = false;
     }
 
     getGpuObjectId(processor, obj) {
@@ -3617,6 +3749,7 @@
         processor._rangedShaderCompileActiveTimers.clear();
       }
       processor._rangedShaderCompileMicrotaskPending = false;
+      processor._rangedShaderCompileYielding = false;
       processor._rangedShaderWaitingForPipelineIdle = false;
       processor._rangedShaderPipelineYieldStartMs = 0;
       processor._activeRangedShaderCompiles = 0;
@@ -3768,6 +3901,9 @@
     pumpRangedShaderCompileQueue(processor) {
       if (processor._destroyed || processor._deviceLost || processor._deviceRecovering || !processor.device) {
         processor._clearRangedShaderCompileQueue();
+        return;
+      }
+      if (processor._rangedShaderCompileYielding === true) {
         return;
       }
       const queueGen = processor._rangedShaderCompileQueueGen;
@@ -3932,6 +4068,12 @@
             () => onSettled(false)
           );
         } else {
+          // #2419 / #663: Non-blocking pack shader path: release the compile slot and commit
+          // immediately after device.createShaderModule() returns so pending CreateRenderPipeline2
+          // calls are unblocked without waiting on Dawn's getCompilationInfo() IPC wire.
+          if (processor._rangedShaderCompileQueueGen === queueGen) {
+            processor._activeRangedShaderCompiles = Math.max(0, processor._activeRangedShaderCompiles - 1);
+          }
           let result = null;
           if (finalize) {
             try {
@@ -3941,44 +4083,49 @@
             }
           }
           job.resolve(result);
-          const elapsedAfter = processor._getNowMs() - sliceStartMs;
-          const needMacrotaskYield = isHeavyShader || (budgetMs > 0 && elapsedAfter >= budgetMs);
-          let slotReleased = false;
-          const releaseSlot = () => {
-            if (slotReleased) {
-              return;
-            }
-            slotReleased = true;
-            if (processor._rangedShaderCompileQueueGen !== queueGen) {
-              return;
-            }
-            processor._activeRangedShaderCompiles = Math.max(0, processor._activeRangedShaderCompiles - 1);
-            if (
-              !processor._destroyed &&
-              !processor._deviceLost &&
-              !processor._deviceRecovering &&
-              processor._rangedShaderCompileQueue.length > 0
-            ) {
-              processor._pumpRangedShaderCompileQueue();
-            }
-          };
-          if (needMacrotaskYield) {
-            processor._rangedShaderCompileYields += 1;
-            const yieldDelay = isHeavyShader ? DEFAULT_HEAVY_SHADER_YIELD_MS : 0;
-            const timerId = setTimeout(() => {
-              processor._rangedShaderCompileActiveTimers.delete(timerId);
-              if (processor._rangedShaderCompilePumpTimer === timerId) {
-                processor._rangedShaderCompilePumpTimer = null;
-              }
-              releaseSlot();
-            }, yieldDelay);
-            processor._rangedShaderCompileActiveTimers.add(timerId);
-            if (processor._rangedShaderCompilePumpTimer === null) {
-              processor._rangedShaderCompilePumpTimer = timerId;
-            }
+          if (
+            processor._destroyed ||
+            processor._deviceLost ||
+            processor._deviceRecovering ||
+            processor._rangedShaderCompileQueueGen !== queueGen
+          ) {
             return;
           }
-          Promise.resolve().then(releaseSlot);
+          const hasMoreRangedWork =
+            processor._rangedShaderCompileQueue.length > 0 ||
+            (processor._inFlightRangedShaders && processor._inFlightRangedShaders.size > 0);
+          if (hasMoreRangedWork) {
+            const elapsedAfter = processor._getNowMs() - sliceStartMs;
+            const needMacrotaskYield = isHeavyShader || (budgetMs > 0 && elapsedAfter >= budgetMs);
+            if (needMacrotaskYield) {
+              processor._rangedShaderCompileYields += 1;
+              processor._rangedShaderCompileYielding = true;
+              const yieldDelay = isHeavyShader ? DEFAULT_HEAVY_SHADER_YIELD_MS : 0;
+              const timerId = setTimeout(() => {
+                processor._rangedShaderCompileActiveTimers.delete(timerId);
+                if (processor._rangedShaderCompilePumpTimer === timerId) {
+                  processor._rangedShaderCompilePumpTimer = null;
+                }
+                if (processor._rangedShaderCompileQueueGen !== queueGen) {
+                  return;
+                }
+                processor._rangedShaderCompileYielding = false;
+                if (
+                  !processor._destroyed &&
+                  !processor._deviceLost &&
+                  !processor._deviceRecovering &&
+                  processor._rangedShaderCompileQueue.length > 0
+                ) {
+                  processor._pumpRangedShaderCompileQueue();
+                }
+              }, yieldDelay);
+              processor._rangedShaderCompileActiveTimers.add(timerId);
+              if (processor._rangedShaderCompilePumpTimer === null) {
+                processor._rangedShaderCompilePumpTimer = timerId;
+              }
+              return;
+            }
+          }
         }
       }
     }
@@ -4125,7 +4272,14 @@
         if (processor._gpuStallWarnMs > 0) {
           processor._maybeWarnGpuStall('createShaderModule', shaderStallStartMs, shaderStallHash);
         }
-        if (module && typeof module.getCompilationInfo === 'function') {
+        const isValidatedPackShader = entry.source === 'pack';
+        const shouldInspectCompilationInfo =
+          !isValidatedPackShader ||
+          processor._awaitPackShaderCompilationInfo === true ||
+          processor._inspectPackShaderCompilationInfo === true ||
+          this._awaitPackShaderCompilationInfo === true ||
+          this._inspectPackShaderCompilationInfo === true;
+        if (shouldInspectCompilationInfo && module && typeof module.getCompilationInfo === 'function') {
           try {
             compilationInfoPromise = Promise.resolve(module.getCompilationInfo()).then(
               (info) => {
@@ -4708,8 +4862,15 @@
                   return null;
                 }
                 const compiled = processor._compileShaderModuleEntry(id, realEntry, false);
+                const awaitCompileInfo = Boolean(
+                  compiled &&
+                    compiled._compilationInfoPromise &&
+                    (compiled.source !== 'pack' ||
+                      processor._awaitPackShaderCompilationInfo === true ||
+                      this._awaitPackShaderCompilationInfo === true)
+                );
                 return {
-                  compilationPromise: compiled ? compiled._compilationInfoPromise || null : null,
+                  compilationPromise: awaitCompileInfo ? compiled._compilationInfoPromise : null,
                   finalize: () => {
                     cleanup();
                     if (!isStillCurrent()) {
@@ -6787,6 +6948,12 @@
             }
             processor._pendingDeferredDestroyBytes += byteSize;
           }
+          if (
+            processor._pendingDeferredDestroyBytes > ASYNC_DEFERRED_DESTROY_FLUSH_BYTES &&
+            processor._deferredGpuDestroys.length > 0
+          ) {
+            this._maybeScheduleAsyncDeferredDestroyFlush(processor);
+          }
         }
         return;
       }
@@ -7932,6 +8099,7 @@
     MAX_CACHED_BUILTIN_SHADER_MODULES,
     DEFAULT_MAX_DEFERRED_GPU_DESTROYS,
     DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES,
+    ASYNC_DEFERRED_DESTROY_FLUSH_BYTES,
     STALL_VRAM_PRESSURE_BYTES,
     STALL_TEXTURE_CHURN_INTERVAL,
     DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,

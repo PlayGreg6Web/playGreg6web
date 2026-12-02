@@ -491,6 +491,8 @@ test('_rangedShaderCompileQueue drains 520 queued shaders cleanly despite hung/f
     shaderCompileInfoTimeoutMs: 15,
     shaderCompileSliceBudgetMs: 8,
   });
+  // Opt into awaited getCompilationInfo() on pack shaders to exercise the timeout safety valve.
+  proc._awaitPackShaderCompilationInfo = true;
 
   // Wire ranged pack cache directly (no getShaderMetadata so oversized shaders hit post-fetch quarantine too).
   proc.wgslPackCache = {
