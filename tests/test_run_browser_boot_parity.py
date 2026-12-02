@@ -83,7 +83,7 @@ def _make_mini_repo(root: Path) -> dict[str, Path]:
 
 
 class FakeProc:
-    def __init__(self, pid: int = 4242) -> None:
+    def __init__(self, pid: int | None = None) -> None:
         self.pid = pid
         self.returncode: int | None = None
         self.terminated = False
@@ -289,7 +289,7 @@ class ConsoleWasmLogAndBootLogTests(unittest.TestCase):
                     capture_frames=False,
                     frame_interval_s=1.0,
                     encode_mp4=False,
-                    popen_fn=lambda *a, **k: FakeProc(pid=0),
+                    popen_fn=lambda *a, **k: FakeProc(pid=None),
                     cdp_factory=FakeCdp,
                     wait_server_fn=lambda *a, **k: {"status_code": 200, "coop": "same-origin", "coep": "require-corp"},
                     wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1",
@@ -563,7 +563,7 @@ class ScreenshotScheduleIntegrationTests(unittest.TestCase):
                     frame_interval_s=1.0,
                     encode_mp4=False,
                     screenshot_at=["0.5s,first_visible,end"],
-                    popen_fn=lambda *a, **k: FakeProc(pid=0),
+                    popen_fn=lambda *a, **k: FakeProc(pid=None),
                     cdp_factory=FakeCdp,
                     wait_server_fn=lambda *a, **k: {"status_code": 200, "coop": "same-origin", "coep": "require-corp"},
                     wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1",
@@ -617,7 +617,7 @@ class PersistentProfileAndLockfileTests(unittest.TestCase):
                     # Simulate Chrome writing OPFS/userdata inside the profile dir
                     (profile_dir / "Default").mkdir(parents=True, exist_ok=True)
                     (profile_dir / "Default" / "opfs_marker.txt").write_text("saved-setup", encoding="utf-8")
-                return FakeProc(pid=0)
+                return FakeProc(pid=None)
 
             class QuickCdp:
                 def __init__(self, _ws_url: str) -> None:
@@ -736,7 +736,7 @@ class PersistentProfileAndLockfileTests(unittest.TestCase):
             def close(self) -> None:
                 events.append("cdp.close")
 
-        proc = FakeProc(pid=0)
+        proc = FakeProc(pid=None)
         guard = rbb.ProcessTreeGuard()
         guard.adopt(proc)
         rbb._close_chrome_gracefully_and_reap(RecordingCdp(), proc, guard)
@@ -834,6 +834,63 @@ class PersistentProfileAndLockfileTests(unittest.TestCase):
             run_dir = fx["runs"] / "persist-warm"
             self.assertIn("pass=cold", (run_dir / "boot.log").read_text(encoding="utf-8"))
             self.assertIn("pass=warm-", (run_dir / "warm-boot.log").read_text(encoding="utf-8"))
+
+    def test_posix_process_tree_guard_never_walks_pid_zero_or_fake_procs(self):
+        # Regression test: on Linux/POSIX, PID 1 has PPID 0, so walking root=0
+        # would SIGKILL the entire container (including the test runner).
+        with mock.patch.object(rbb.subprocess, "check_output") as mock_ps:
+            self.assertEqual(rbb.ProcessTreeGuard._descendant_pids(0), [])
+            self.assertEqual(rbb.ProcessTreeGuard._descendant_pids(-5), [])
+            self.assertEqual(rbb.ProcessTreeGuard._descendant_pids(None), [])
+            self.assertEqual(rbb.ProcessTreeGuard._descendant_pids(False), [])
+            mock_ps.assert_not_called()
+
+        # Verify self-PID and PID <= 1 are excluded even when returned by `ps`.
+        self_pid = rbb.os.getpid()
+        fake_ps_out = f"1 0\n100 1\n200 100\n300 200\n{self_pid} 200\n200 200\n"
+        with mock.patch.object(rbb.subprocess, "check_output", return_value=fake_ps_out):
+            descendants = rbb.ProcessTreeGuard._descendant_pids(100)
+        self.assertEqual(set(descendants), {200, 300})
+        self.assertNotIn(self_pid, descendants)
+        self.assertNotIn(1, descendants)
+        self.assertNotIn(0, descendants)
+
+        # Under POSIX (`os.name == "posix"`), mock FakeProc instances must never invoke `ps` or `os.kill`.
+        fake_zero = FakeProc(pid=0)
+        fake_high = FakeProc(pid=5001)
+        with (
+            mock.patch.object(rbb.os, "name", "posix"),
+            mock.patch.object(rbb.os, "kill") as mock_kill,
+            mock.patch.object(rbb.subprocess, "check_output") as mock_ps,
+        ):
+            guard = rbb.ProcessTreeGuard()
+            guard.adopt(fake_zero)
+            guard.adopt(fake_high)
+            guard.close()
+        mock_ps.assert_not_called()
+        mock_kill.assert_not_called()
+        self.assertTrue(fake_zero.terminated)
+        self.assertTrue(fake_high.terminated)
+
+    def test_posix_singleton_lock_cleanup_and_frozen_clock_bounded_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / "posix-prof"
+            pdir.mkdir()
+            (pdir / "SingletonLock").write_text("stale", encoding="utf-8")
+            (pdir / "SingletonCookie").write_text("stale", encoding="utf-8")
+            self.assertTrue(rbb.wait_for_chrome_profile_unlocked(pdir, timeout_s=1.0, poll_interval_s=0.01))
+            self.assertFalse((pdir / "SingletonLock").exists())
+            self.assertFalse((pdir / "SingletonCookie").exists())
+
+            # Even if time.monotonic is frozen in a test and unlink keeps raising OSError,
+            # wait_for_chrome_profile_unlocked must terminate cleanly instead of hanging.
+            (pdir / "lockfile").write_text("stuck", encoding="utf-8")
+            with (
+                mock.patch.object(rbb.time, "monotonic", return_value=100.0),
+                mock.patch.object(rbb.time, "sleep", return_value=None),
+                mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")),
+            ):
+                self.assertFalse(rbb.wait_for_chrome_profile_unlocked(pdir, timeout_s=0.05, poll_interval_s=0.01))
 
 
 class NativeParityRuntimeDiagnosticsTests(unittest.TestCase):

@@ -777,9 +777,13 @@ def wait_for_chrome_profile_unlocked(
     pdir = Path(profile_dir)
     if not pdir.is_dir():
         return True
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    eff_timeout = max(0.0, float(timeout_s))
+    deadline = time.monotonic() + eff_timeout
     interval = max(0.01, float(poll_interval_s))
+    max_polls = max(2, int(math.ceil(eff_timeout / interval)) + 2)
+    polls = 0
     while True:
+        polls += 1
         locked = False
         for lock_name in CHROME_PROFILE_LOCK_FILES:
             lock_path = pdir / lock_name
@@ -793,7 +797,7 @@ def wait_for_chrome_profile_unlocked(
                 locked = True
         if not locked:
             return True
-        if time.monotonic() >= deadline:
+        if polls >= max_polls or time.monotonic() >= deadline:
             return False
         time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
@@ -964,8 +968,13 @@ class ProcessTreeGuard:
             except OSError:
                 pass
         elif os.name != "nt":
+            self_pid = os.getpid()
             for proc in self._procs:
+                if not isinstance(proc, subprocess.Popen):
+                    continue
                 for pid in self._descendant_pids(getattr(proc, "pid", None)):
+                    if pid <= 1 or pid == self_pid:
+                        continue
                     try:
                         os.kill(pid, 9)
                     except OSError:
@@ -975,21 +984,29 @@ class ProcessTreeGuard:
 
     @staticmethod
     def _descendant_pids(root: Any) -> list[int]:
-        if not isinstance(root, int):
+        if isinstance(root, bool) or not isinstance(root, int) or root <= 0:
             return []
         try:
             out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=5.0)
         except (OSError, subprocess.SubprocessError):
             return []
+        self_pid = os.getpid()
         children: dict[int, list[int]] = {}
         for line in out.splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                children.setdefault(int(parts[1]), []).append(int(parts[0]))
+                pid_val = int(parts[0])
+                ppid_val = int(parts[1])
+                if pid_val > 1 and pid_val != ppid_val:
+                    children.setdefault(ppid_val, []).append(pid_val)
         found: list[int] = []
+        visited: set[int] = {root}
         stack = [root]
         while stack:
             for child in children.get(stack.pop(), ()):
+                if child in visited or child <= 1 or child == self_pid:
+                    continue
+                visited.add(child)
                 found.append(child)
                 stack.append(child)
         return found
