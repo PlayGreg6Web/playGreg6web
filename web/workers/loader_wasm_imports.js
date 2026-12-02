@@ -14,6 +14,7 @@
   const PTHREAD_WGPU_CHANNEL_NAME = 'playgta6-wgpu-pthread';
   const PTHREAD_HTTPFS_SAB_CHANNEL_NAME = 'playgta6-httpfs-sab';
   const PTHREAD_TX_MSG_WGPU_SUBMIT = 'wgpu-submit';
+  const PTHREAD_TX_MSG_WGPU_RING_DRAIN = 'wgpu-ring-drain';
   const PTHREAD_TX_MSG_PROGRESS = 'progress';
   const PTHREAD_TX_MSG_RECYCLE_CMD_BUFFER = 'recycle-cmd-buffer';
   const PTHREAD_TX_MSG_FAULT_RECORD = 'fault-record';
@@ -33,10 +34,29 @@
   const WGPU_CMD_POOL_MAX_BUFFERS = 2;
   const WGPU_CMD_POOL_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
   const WGPU_CMD_POOL_MAX_SLACK_BYTES = 512 * 1024;
-  const WGPU_CMD_OOM_CHUNK_BYTES = 512 * 1024;
+  const WGPU_CMD_OOM_CHUNK_BYTES = 256 * 1024;
   const WGPU_CMD_OOM_MIN_CHUNK_BYTES = 16 * 1024;
+  const WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES = 256 * 1024;
+  const WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS = 2;
   const WGPU_CMD_PROACTIVE_SPLIT_BYTES = 2 * 1024 * 1024;
   const WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS = 32;
+  const WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES = 4 * 1024 * 1024;
+  const WGPU_CMD_SAB_RING_WAIT_STEP_MS = 4;
+  const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 2000;
+  const WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES = 64 * 1024;
+  const GPU_RING_MAGIC = 0x47505552;
+  const GPU_RING_VERSION = 1;
+  const GPU_RING_HEADER_BYTES = 64;
+  const GPU_RING_HEADER_WORDS = 16;
+  const GPU_RING_FLAG_SHUTDOWN = 1;
+  const GPU_RING_HDR_MAGIC = 0;
+  const GPU_RING_HDR_VERSION = 1;
+  const GPU_RING_HDR_CAPACITY = 2;
+  const GPU_RING_HDR_RESERVED0 = 3;
+  const GPU_RING_HDR_WRITE_POS = 4;
+  const GPU_RING_HDR_READ_POS = 5;
+  const GPU_RING_HDR_DROPPED = 6;
+  const GPU_RING_HDR_NOTIFY_SEQ = 7;
   const GPU_PACKET_HEADER_BYTES = 8;
   const GPU_OPCODE_WRITE_BUFFER = 4;
   const GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES = 16;
@@ -235,6 +255,7 @@
     getHttpfsClient: null,
     getUserdataStore: null,
     getGpuWorker: null,
+    getGpuRing: null,
     getPostToMain: null,
     recordCoordinatorFaultRecord: null,
     getLastCoordinatorFaultRecord: null,
@@ -254,6 +275,7 @@
         getHttpfsClient: null,
         getUserdataStore: null,
         getGpuWorker: null,
+        getGpuRing: null,
         getPostToMain: null,
         recordCoordinatorFaultRecord: null,
         getLastCoordinatorFaultRecord: null,
@@ -552,7 +574,10 @@
     if (
       msg &&
       typeof msg === 'object' &&
-      (msg.__playgta6_httpfs_sabs || msg.__playgta6_httpfs_lane_sab)
+      (msg.__playgta6_httpfs_sabs ||
+        msg.__playgta6_httpfs_lane_sab ||
+        msg.__playgta6_gpu_ring_sab ||
+        msg.__playgta6_gpu_ring_lock_sab)
     ) {
       return true;
     }
@@ -1467,6 +1492,28 @@
         }
         return removeAt(bestIndex);
       },
+      acquireCapped(minSize, maxSize) {
+        if (
+          typeof minSize !== 'number' ||
+          typeof maxSize !== 'number' ||
+          minSize <= 0 ||
+          maxSize < minSize ||
+          buffers.length === 0
+        ) {
+          return null;
+        }
+        let bestIndex = -1;
+        let bestSize = Infinity;
+        pruneDetached();
+        for (let i = 0; i < buffers.length; i += 1) {
+          const len = buffers[i].byteLength;
+          if (len >= minSize && len <= maxSize && len < bestSize) {
+            bestIndex = i;
+            bestSize = len;
+          }
+        }
+        return bestIndex < 0 ? null : removeAt(bestIndex);
+      },
       recycle(buf) {
         if (!isTransferableArrayBuffer(buf) || buf.detached) {
           return false;
@@ -1505,6 +1552,281 @@
         totalBytes = 0;
       },
     };
+  }
+
+  function createBoundedFallbackChunkPool(options = {}) {
+    const maxBytes =
+      Number.isInteger(options.maxBytes) &&
+      options.maxBytes >= 4096 &&
+      options.maxBytes <= WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES
+        ? options.maxBytes
+        : WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES;
+    const minBytes =
+      Number.isInteger(options.minBytes) && options.minBytes > 0 && options.minBytes <= maxBytes
+        ? options.minBytes
+        : 4096;
+    const maxBuffers =
+      Number.isInteger(options.maxBuffers) && options.maxBuffers > 0
+        ? Math.min(options.maxBuffers, WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS)
+        : WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS;
+    return createWarmCmdBufferPool({
+      minBytes,
+      maxBytes,
+      maxBuffers,
+      maxTotalBytes: maxBytes * maxBuffers,
+      maxSlackBytes: maxBytes,
+    });
+  }
+
+  function isPowerOfTwoInt(value) {
+    return (
+      typeof value === 'number' &&
+      Number.isInteger(value) &&
+      value > 0 &&
+      value <= 0x40000000 &&
+      (value & (value - 1)) === 0
+    );
+  }
+
+  /**
+   * Zero-dependency SharedArrayBuffer GpuRingHeader producer view binary-compatible with
+   * `runtime/gpu/gpu_ring.h` and `web/workers/gpu_ring.js` (`GpuRingBuffer`).
+   * Used by `em-pthread` workers (which skip sibling `importScripts`) and coordinator so
+   * `host_wgpu_submit` writes directly into the SAB ring with 0 JS heap allocations and
+   * race-free `Atomics.wait` backpressure on `READ_POS`.
+   */
+  function createSabGpuRingProducer(sab, lockSab = null) {
+    if (!isSharedArrayBuffer(sab) || sab.byteLength < GPU_RING_HEADER_BYTES) {
+      return null;
+    }
+    const hdrU32 = new Uint32Array(sab, 0, GPU_RING_HEADER_WORDS);
+    const hdrI32 = new Int32Array(sab, 0, GPU_RING_HEADER_WORDS);
+    const magic = Atomics.load(hdrU32, GPU_RING_HDR_MAGIC);
+    const version = Atomics.load(hdrU32, GPU_RING_HDR_VERSION);
+    const cap = Atomics.load(hdrU32, GPU_RING_HDR_CAPACITY);
+    if (
+      magic !== GPU_RING_MAGIC ||
+      version !== GPU_RING_VERSION ||
+      !isPowerOfTwoInt(cap) ||
+      sab.byteLength < GPU_RING_HEADER_BYTES + cap
+    ) {
+      return null;
+    }
+    const mask = (cap - 1) >>> 0;
+    const data = new Uint8Array(sab, GPU_RING_HEADER_BYTES, cap);
+    const lockI32 =
+      isSharedArrayBuffer(lockSab) && lockSab.byteLength >= 4 ? new Int32Array(lockSab, 0, 1) : null;
+
+    function snapshotUsed() {
+      let readPos = Atomics.load(hdrU32, GPU_RING_HDR_READ_POS);
+      let writePos = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS);
+      let used = (writePos - readPos) >>> 0;
+      if (used > cap) {
+        for (let attempt = 0; attempt < 2 && used > cap; attempt += 1) {
+          readPos = Atomics.load(hdrU32, GPU_RING_HDR_READ_POS);
+          writePos = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS);
+          used = (writePos - readPos) >>> 0;
+        }
+        if (used > 0x80000000) used = 0;
+        else if (used > cap) used = cap;
+      }
+      return used;
+    }
+
+    return {
+      get sab() {
+        return sab;
+      },
+      get lockSab() {
+        return lockI32 ? lockSab : null;
+      },
+      get capacityBytes() {
+        return cap;
+      },
+      get headerI32() {
+        return hdrI32;
+      },
+      get headerU32() {
+        return hdrU32;
+      },
+      get isShutdown() {
+        return (Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0;
+      },
+      availableBytes() {
+        return snapshotUsed();
+      },
+      freeBytes() {
+        const used = snapshotUsed();
+        return used >= cap ? 0 : cap - used;
+      },
+      waitForSpace(requiredBytes = 1, timeoutMs = WGPU_CMD_SAB_RING_WAIT_STEP_MS) {
+        if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) {
+          return 'shutdown';
+        }
+        const req =
+          typeof requiredBytes === 'number' && Number.isFinite(requiredBytes) && requiredBytes > 0
+            ? Math.floor(requiredBytes)
+            : 0;
+        if (req === 0) return 'ok';
+        if (req > cap) return 'timed-out';
+        const readPos = Atomics.load(hdrI32, GPU_RING_HDR_READ_POS);
+        const writePos = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS);
+        const rawUsed = (writePos - (readPos >>> 0)) >>> 0;
+        const used = rawUsed > cap ? (rawUsed > 0x80000000 ? 0 : cap) : rawUsed;
+        if (cap - used >= req) {
+          return 'ok';
+        }
+        if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) {
+          return 'shutdown';
+        }
+        if (typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function') {
+          return 'unsupported';
+        }
+        const bounded =
+          typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
+            ? timeoutMs
+            : WGPU_CMD_SAB_RING_WAIT_STEP_MS;
+        try {
+          const res = Atomics.wait(hdrI32, GPU_RING_HDR_READ_POS, readPos, bounded);
+          if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) {
+            return 'shutdown';
+          }
+          return res;
+        } catch {
+          return 'unsupported';
+        }
+      },
+      writeBytes(input, notify = true) {
+        if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) {
+          return false;
+        }
+        const src =
+          input instanceof Uint8Array
+            ? input
+            : ArrayBuffer.isView(input)
+              ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+              : new Uint8Array(input);
+        const len = src.byteLength;
+        if (len === 0) return true;
+        if (len > cap) return false;
+        const writePos = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS);
+        const readPos = Atomics.load(hdrU32, GPU_RING_HDR_READ_POS);
+        const used = (writePos - readPos) >>> 0;
+        const free = used >= cap ? 0 : cap - used;
+        if (len > free) {
+          return false;
+        }
+        const offset = writePos & mask;
+        if (offset + len <= cap) {
+          if (len <= 64) {
+            for (let i = 0; i < len; i += 1) data[offset + i] = src[i];
+          } else {
+            data.set(src, offset);
+          }
+        } else {
+          const firstLen = cap - offset;
+          const secondLen = len - firstLen;
+          if (firstLen <= 256) {
+            for (let i = 0; i < firstLen; i += 1) data[offset + i] = src[i];
+          } else {
+            data.set(src.subarray(0, firstLen), offset);
+          }
+          if (secondLen <= 256) {
+            for (let i = 0; i < secondLen; i += 1) data[i] = src[firstLen + i];
+          } else {
+            data.set(src.subarray(firstLen, len), 0);
+          }
+        }
+        Atomics.store(hdrU32, GPU_RING_HDR_WRITE_POS, (writePos + len) >>> 0);
+        if (notify !== false) {
+          Atomics.add(hdrI32, GPU_RING_HDR_NOTIFY_SEQ, 1);
+          Atomics.notify(hdrI32, GPU_RING_HDR_NOTIFY_SEQ, 1);
+        }
+        return true;
+      },
+      acquireLock(deadlineMs, stepMs, nowFn) {
+        if (!lockI32) return 'ok';
+        if (Atomics.compareExchange(lockI32, 0, 0, 1) === 0) return 'ok';
+        const clock = typeof nowFn === 'function' ? nowFn : Date.now;
+        const step =
+          typeof stepMs === 'number' && Number.isFinite(stepMs) && stepMs > 0
+            ? Math.min(stepMs, 10)
+            : WGPU_CMD_SAB_RING_WAIT_STEP_MS;
+        while (clock() < deadlineMs) {
+          if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) {
+            return 'shutdown';
+          }
+          if (Atomics.compareExchange(lockI32, 0, 0, 1) === 0) return 'ok';
+          if (typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function') {
+            return 'unsupported';
+          }
+          const rem = deadlineMs - clock();
+          if (rem <= 0) break;
+          try {
+            Atomics.wait(lockI32, 0, 1, Math.min(step, rem));
+          } catch {
+            return 'unsupported';
+          }
+        }
+        if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) {
+          return 'shutdown';
+        }
+        return Atomics.compareExchange(lockI32, 0, 0, 1) === 0 ? 'ok' : 'timed-out';
+      },
+      releaseLock() {
+        if (!lockI32) return;
+        Atomics.store(lockI32, 0, 0);
+        Atomics.notify(lockI32, 0, 1);
+      },
+      shutdown() {
+        Atomics.or(hdrU32, GPU_RING_HDR_RESERVED0, GPU_RING_FLAG_SHUTDOWN);
+        Atomics.add(hdrI32, GPU_RING_HDR_NOTIFY_SEQ, 1);
+        Atomics.notify(hdrI32, GPU_RING_HDR_NOTIFY_SEQ);
+        Atomics.notify(hdrI32, GPU_RING_HDR_READ_POS);
+        if (lockI32) {
+          Atomics.notify(lockI32, 0);
+        }
+      },
+    };
+  }
+
+  function initGpuRingSab(requestedCapacityBytes) {
+    if (typeof SharedArrayBuffer !== 'function') {
+      return null;
+    }
+    const candidates = isPowerOfTwoInt(requestedCapacityBytes)
+      ? [requestedCapacityBytes]
+      : [WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES, 2 * 1024 * 1024, 1024 * 1024];
+    let sab = null;
+    let cap = 0;
+    for (let i = 0; i < candidates.length; i += 1) {
+      try {
+        sab = new SharedArrayBuffer(GPU_RING_HEADER_BYTES + candidates[i]);
+        cap = candidates[i];
+        break;
+      } catch {
+        sab = null;
+      }
+    }
+    if (!sab || cap <= 0) {
+      return null;
+    }
+    let lockSab = null;
+    try {
+      lockSab = new SharedArrayBuffer(4);
+    } catch {
+      lockSab = null;
+    }
+    const hdrU32 = new Uint32Array(sab, 0, GPU_RING_HEADER_WORDS);
+    for (let i = 0; i < GPU_RING_HEADER_WORDS; i += 1) {
+      Atomics.store(hdrU32, i, 0);
+    }
+    Atomics.store(hdrU32, GPU_RING_HDR_VERSION, GPU_RING_VERSION);
+    Atomics.store(hdrU32, GPU_RING_HDR_CAPACITY, cap);
+    // Publish magic last so concurrent attachers observe initialized metadata.
+    Atomics.store(hdrU32, GPU_RING_HDR_MAGIC, GPU_RING_MAGIC);
+    const producer = createSabGpuRingProducer(sab, lockSab);
+    return producer ? { sab, lockSab, capacityBytes: cap, producer } : null;
   }
 
   function asDataView(bytes) {
@@ -1847,13 +2169,43 @@
       options.cmdBufferPool && typeof options.cmdBufferPool.acquire === 'function'
         ? options.cmdBufferPool
         : null;
-    const gpuRing =
-      options.gpuRing &&
-      typeof options.gpuRing === 'object' &&
-      (typeof options.gpuRing.writeBytes === 'function' ||
-        typeof options.gpuRing.tryWrite === 'function')
-        ? options.gpuRing
+    const fallbackChunkPool =
+      options.fallbackChunkPool && typeof options.fallbackChunkPool.acquire === 'function'
+        ? options.fallbackChunkPool
+        : createBoundedFallbackChunkPool();
+    function normalizeGpuRingInput(ringOrSab, lockSab) {
+      if (!ringOrSab) return null;
+      if (isSharedArrayBuffer(ringOrSab)) {
+        return createSabGpuRingProducer(ringOrSab, lockSab || null);
+      }
+      if (
+        typeof ringOrSab === 'object' &&
+        (typeof ringOrSab.writeBytes === 'function' || typeof ringOrSab.tryWrite === 'function')
+      ) {
+        return ringOrSab;
+      }
+      return null;
+    }
+    let activeGpuRing = normalizeGpuRingInput(options.gpuRing, options.gpuRingLockSab);
+    let activeGpuRingLockI32 =
+      isSharedArrayBuffer(options.gpuRingLockSab) && options.gpuRingLockSab.byteLength >= 4
+        ? new Int32Array(options.gpuRingLockSab, 0, 1)
         : null;
+    const onSabRingDrainNeeded =
+      typeof options.onSabRingDrainNeeded === 'function' ? options.onSabRingDrainNeeded : null;
+    const sabRingWaitStepMs =
+      typeof options.sabRingWaitStepMs === 'number' &&
+      Number.isFinite(options.sabRingWaitStepMs) &&
+      options.sabRingWaitStepMs >= 1
+        ? Math.min(100, Math.floor(options.sabRingWaitStepMs))
+        : WGPU_CMD_SAB_RING_WAIT_STEP_MS;
+    const sabRingWaitDeadlineMs =
+      typeof options.sabRingWaitDeadlineMs === 'number' &&
+      Number.isFinite(options.sabRingWaitDeadlineMs) &&
+      options.sabRingWaitDeadlineMs >= 0
+        ? Math.min(30000, Math.floor(options.sabRingWaitDeadlineMs))
+        : WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS;
+    const clockNowFn = typeof options.nowFn === 'function' ? options.nowFn : Date.now;
     const maxSingleSubmitBytes =
       Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes > 0
         ? options.maxSingleSubmitBytes
@@ -1871,6 +2223,7 @@
     let cachedHeapU8 = null;
     let cachedBufIsShared = false;
     let utf8Scratch = null;
+    let sabWriteBufferScratch = null;
     let oomPressureCooldown = 0;
     let oomRecoveries = 0;
     let chunkedSubmits = 0;
@@ -1878,7 +2231,15 @@
     let droppedSubmits = 0;
     let droppedBytesTotal = 0;
     let sabRingSubmits = 0;
+    let sabRingChunks = 0;
+    let sabRingBytes = 0;
+    let sabRingBackpressureWaits = 0;
+    let sabRingBackpressureTimeouts = 0;
+    let sabRingShutdownFallbacks = 0;
+    let sabRingUnsupportedFallbacks = 0;
+    let fallbackPoolHits = 0;
     let oomWarningsEmitted = 0;
+    const drainPokeMetaScratch = { hasPresent: false, bytesWritten: 0 };
     const presentInspectScratch = {
       packetCount: 0,
       hasPresent: false,
@@ -2108,6 +2469,22 @@
     }
 
     function allocChunkBuffer(size, allowPool, poolAlreadyCleared) {
+      if (size <= WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES) {
+        if (fallbackChunkPool) {
+          const reusedFallback = fallbackChunkPool.acquire(size);
+          if (reusedFallback) {
+            fallbackPoolHits += 1;
+            return { buf: reusedFallback, pooled: true, cleared: poolAlreadyCleared };
+          }
+        }
+        if (cmdBufferPool && typeof cmdBufferPool.acquireCapped === 'function') {
+          const reusedCapped = cmdBufferPool.acquireCapped(size, WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES);
+          if (reusedCapped) {
+            fallbackPoolHits += 1;
+            return { buf: reusedCapped, pooled: true, cleared: poolAlreadyCleared };
+          }
+        }
+      }
       const eligible = allowPool && isPoolEligibleSize(size);
       if (eligible) {
         const pooled = cmdBufferPool.acquire(size);
@@ -2115,14 +2492,21 @@
           return { buf: pooled, pooled: true, cleared: poolAlreadyCleared };
         }
       }
+      const wantRecycle =
+        eligible || (Boolean(cmdBufferPool) && size === WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES);
       try {
-        return { buf: new ArrayBuffer(size), pooled: eligible, cleared: poolAlreadyCleared };
+        return { buf: new ArrayBuffer(size), pooled: wantRecycle, cleared: poolAlreadyCleared };
       } catch (err) {
         if (!isRangeErrorLike(err)) throw err;
-        if (!poolAlreadyCleared && cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
-          cmdBufferPool.clear();
+        if (!poolAlreadyCleared) {
+          if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
+            cmdBufferPool.clear();
+          }
+          if (fallbackChunkPool && typeof fallbackChunkPool.clear === 'function') {
+            fallbackChunkPool.clear();
+          }
           try {
-            return { buf: new ArrayBuffer(size), pooled: eligible, cleared: true };
+            return { buf: new ArrayBuffer(size), pooled: wantRecycle, cleared: true };
           } catch (retryErr) {
             if (!isRangeErrorLike(retryErr)) throw retryErr;
             return { buf: null, pooled: false, cleared: true, error: retryErr };
@@ -2322,13 +2706,407 @@
       }
       if (oomWarningsEmitted < 8) {
         oomWarningsEmitted += 1;
+        const reasonSuffix = detail && detail.reason ? ` reason=${detail.reason}` : '';
         try {
           reportFn(
-            `[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}`,
+            `[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}${reasonSuffix}`,
           );
         } catch {
           // Non-fatal report failure.
         }
+      }
+    }
+
+    function isRingShutdown(ring) {
+      if (!ring) return true;
+      if (ring._destroyed === true) return true;
+      try {
+        if (ring.isShutdown === true) return true;
+        if (ring.headerU32 && typeof Atomics !== 'undefined' && typeof Atomics.load === 'function') {
+          return (Atomics.load(ring.headerU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0;
+        }
+      } catch {
+        return true;
+      }
+      return false;
+    }
+
+    function pokeSabRingDrain(hasPresent, bytesWritten) {
+      if (!onSabRingDrainNeeded) return;
+      drainPokeMetaScratch.hasPresent = hasPresent === true;
+      drainPokeMetaScratch.bytesWritten = bytesWritten;
+      try {
+        onSabRingDrainNeeded(drainPokeMetaScratch);
+      } catch {
+        // Drain notifications must never crash host_wgpu_submit.
+      }
+    }
+
+    function acquireActiveRingLock(ring, deadlineMs) {
+      if (typeof ring.acquireLock === 'function') {
+        return ring.acquireLock(deadlineMs, sabRingWaitStepMs, clockNowFn);
+      }
+      const lockI32 = activeGpuRingLockI32;
+      if (!lockI32) return 'ok';
+      if (Atomics.compareExchange(lockI32, 0, 0, 1) === 0) return 'ok';
+      while (clockNowFn() < deadlineMs) {
+        if (isRingShutdown(ring)) return 'shutdown';
+        if (Atomics.compareExchange(lockI32, 0, 0, 1) === 0) return 'ok';
+        if (typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function') {
+          return 'unsupported';
+        }
+        const rem = deadlineMs - clockNowFn();
+        if (rem <= 0) break;
+        try {
+          Atomics.wait(lockI32, 0, 1, Math.min(sabRingWaitStepMs, rem));
+        } catch {
+          return 'unsupported';
+        }
+      }
+      if (isRingShutdown(ring)) return 'shutdown';
+      return Atomics.compareExchange(lockI32, 0, 0, 1) === 0 ? 'ok' : 'timed-out';
+    }
+
+    function releaseActiveRingLock(ring) {
+      if (typeof ring.releaseLock === 'function') {
+        ring.releaseLock();
+        return;
+      }
+      const lockI32 = activeGpuRingLockI32;
+      if (!lockI32) return;
+      Atomics.store(lockI32, 0, 0);
+      Atomics.notify(lockI32, 0, 1);
+    }
+
+    function waitForGpuRingSpace(ring, requiredBytes, deadlineMs, pendingBytesWritten) {
+      if (isRingShutdown(ring)) return 'shutdown';
+      const ringCap =
+        typeof ring.capacityBytes === 'number' && ring.capacityBytes > 0 ? ring.capacityBytes : 0;
+      if (ringCap > 0 && requiredBytes > ringCap) return 'too-large';
+      const hasFreeBytes = typeof ring.freeBytes === 'function';
+      if (hasFreeBytes && ring.freeBytes() >= requiredBytes) {
+        return 'ok';
+      }
+      if (sabRingWaitDeadlineMs <= 0) {
+        sabRingBackpressureTimeouts += 1;
+        return 'timed-out';
+      }
+      const hasWaitForSpace = typeof ring.waitForSpace === 'function';
+      const hdrI32 = !hasWaitForSpace && ring.headerI32 ? ring.headerI32 : null;
+      if (!hasWaitForSpace && (!hdrI32 || typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function')) {
+        return 'unsupported';
+      }
+      // Wake consumer before sleeping so it drains the queued bytes right away.
+      pokeSabRingDrain(false, pendingBytesWritten);
+      while (clockNowFn() < deadlineMs) {
+        if (isRingShutdown(ring)) return 'shutdown';
+        if (hasFreeBytes && ring.freeBytes() >= requiredBytes) {
+          return 'ok';
+        }
+        const remMs = deadlineMs - clockNowFn();
+        if (remMs <= 0) break;
+        const step = Math.min(sabRingWaitStepMs, Math.max(1, remMs));
+        let waitRes;
+        if (hasWaitForSpace) {
+          try {
+            waitRes = ring.waitForSpace(requiredBytes, step);
+          } catch {
+            waitRes = 'unsupported';
+          }
+        } else {
+          const readPos = Atomics.load(hdrI32, GPU_RING_HDR_READ_POS);
+          if (isRingShutdown(ring)) return 'shutdown';
+          if (hasFreeBytes && ring.freeBytes() >= requiredBytes) return 'ok';
+          try {
+            waitRes = Atomics.wait(hdrI32, GPU_RING_HDR_READ_POS, readPos, step);
+          } catch {
+            waitRes = 'unsupported';
+          }
+        }
+        if (waitRes === 'shutdown' || isRingShutdown(ring)) {
+          return 'shutdown';
+        }
+        if (waitRes === 'unsupported') {
+          return 'unsupported';
+        }
+        sabRingBackpressureWaits += 1;
+        if (hasFreeBytes) {
+          if (ring.freeBytes() >= requiredBytes) {
+            return 'ok';
+          }
+          if (waitRes === 'timed-out') {
+            pokeSabRingDrain(false, pendingBytesWritten);
+          }
+        } else if (waitRes === 'ok' || waitRes === 'not-equal') {
+          return 'ok';
+        } else if (waitRes === 'timed-out') {
+          pokeSabRingDrain(false, pendingBytesWritten);
+        }
+      }
+      if (isRingShutdown(ring)) return 'shutdown';
+      if (hasFreeBytes && ring.freeBytes() >= requiredBytes) {
+        return 'ok';
+      }
+      sabRingBackpressureTimeouts += 1;
+      return 'timed-out';
+    }
+
+    function writeSliceToGpuRingWithBackpressure(ring, slice, pendingBytesWritten) {
+      const len = slice.byteLength;
+      if (len === 0) return 'ok';
+      const ringCap =
+        typeof ring.capacityBytes === 'number' && ring.capacityBytes > 0 ? ring.capacityBytes : 0;
+      if (ringCap > 0 && len > ringCap) return 'too-large';
+      const hasFreeBytes = typeof ring.freeBytes === 'function';
+      const deadlineMs = clockNowFn() + sabRingWaitDeadlineMs;
+      while (true) {
+        if (isRingShutdown(ring)) return 'shutdown';
+        if (hasFreeBytes && ring.freeBytes() < len) {
+          const waitStatus = waitForGpuRingSpace(ring, len, deadlineMs, pendingBytesWritten);
+          if (waitStatus !== 'ok') return waitStatus;
+        }
+        let ok = false;
+        try {
+          const res =
+            typeof ring.writeBytes === 'function' ? ring.writeBytes(slice) : ring.tryWrite(slice);
+          ok = res === true || (typeof res === 'number' && res === len);
+        } catch {
+          return 'shutdown';
+        }
+        if (ok) {
+          sabRingChunks += 1;
+          sabRingBytes += len;
+          if (!firstPresentEmitted) {
+            emitFirstPresent(
+              slice,
+              inspectGpuPacketBatchForPresent(slice, presentInspectScratch),
+            );
+          }
+          return 'ok';
+        }
+        if (isRingShutdown(ring)) return 'shutdown';
+        const waitStatus = waitForGpuRingSpace(ring, len, deadlineMs, pendingBytesWritten);
+        if (waitStatus !== 'ok') return waitStatus;
+      }
+    }
+
+    function writeSplitWriteBufferToGpuRing(ring, u8, pktOffset, pktFlags, payloadBytes, ringCap, pendingBytesWritten) {
+      const pOff = pktOffset + GPU_PACKET_HEADER_BYTES;
+      const bufId = readU32LE(u8, pOff);
+      const baseDstOffset = readU32LE(u8, pOff + 4);
+      const totalDataLen = readU32LE(u8, pOff + 8);
+      const reserved = readU32LE(u8, pOff + 12);
+      if (GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + totalDataLen > payloadBytes) {
+        return { status: 'too-large', written: 0 };
+      }
+      const pktOverhead = GPU_PACKET_HEADER_BYTES + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES;
+      const maxSubPacketBytes = Math.min(ringCap, WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES);
+      if (maxSubPacketBytes <= pktOverhead + 4) {
+        return { status: 'too-large', written: 0 };
+      }
+      if (!sabWriteBufferScratch || sabWriteBufferScratch.byteLength < maxSubPacketBytes) {
+        let allocSize = maxSubPacketBytes;
+        while (allocSize >= pktOverhead + 4096) {
+          try {
+            sabWriteBufferScratch = new Uint8Array(allocSize);
+            break;
+          } catch (err) {
+            if (!isRangeErrorLike(err)) throw err;
+            allocSize = pktOverhead + (((allocSize - pktOverhead) >>> 1) & ~3);
+          }
+        }
+        if (!sabWriteBufferScratch || sabWriteBufferScratch.byteLength < pktOverhead + 4) {
+          return { status: 'too-large', written: 0 };
+        }
+      }
+      const scratch = sabWriteBufferScratch;
+      const maxData = (Math.min(scratch.byteLength, maxSubPacketBytes) - pktOverhead) & ~3;
+      const dataBase = pOff + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES;
+      let written = 0;
+      while (written < totalDataLen) {
+        const rem = totalDataLen - written;
+        const subLen = rem <= maxData ? rem : maxData;
+        const pktLen = pktOverhead + subLen;
+        writeU16LE(scratch, 0, GPU_OPCODE_WRITE_BUFFER);
+        writeU16LE(scratch, 2, pktFlags);
+        writeU32LE(scratch, 4, GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + subLen);
+        writeU32LE(scratch, 8, bufId);
+        writeU32LE(scratch, 12, (baseDstOffset + written) >>> 0);
+        writeU32LE(scratch, 16, subLen);
+        writeU32LE(scratch, 20, reserved);
+        scratch.set(u8.subarray(dataBase + written, dataBase + written + subLen), pktOverhead);
+        const st = writeSliceToGpuRingWithBackpressure(
+          ring,
+          scratch.subarray(0, pktLen),
+          pendingBytesWritten + written,
+        );
+        if (st !== 'ok') {
+          return { status: st, written };
+        }
+        written += subLen;
+        pokeSabRingDrain(false, pendingBytesWritten + written);
+      }
+      return { status: 'ok', written };
+    }
+
+    function submitViaGpuRing(ring, heapU8, start, totalLen) {
+      if (isRingShutdown(ring)) {
+        sabRingShutdownFallbacks += 1;
+        return { status: 'shutdown', consumedBytes: 0 };
+      }
+      const lockStatus = acquireActiveRingLock(ring, clockNowFn() + sabRingWaitDeadlineMs);
+      if (lockStatus !== 'ok') {
+        if (lockStatus === 'shutdown') sabRingShutdownFallbacks += 1;
+        else if (lockStatus === 'unsupported') sabRingUnsupportedFallbacks += 1;
+        else if (lockStatus === 'timed-out') sabRingBackpressureTimeouts += 1;
+        return { status: lockStatus, consumedBytes: 0 };
+      }
+      let consumed = 0;
+      let sawPresent = false;
+      try {
+        const ringCap =
+          typeof ring.capacityBytes === 'number' && ring.capacityBytes > 0 ? ring.capacityBytes : 0;
+        const end = start + totalLen;
+        const canFitSingle = ringCap === 0 || totalLen <= ringCap;
+        const hasImmediateSpace =
+          canFitSingle &&
+          (typeof ring.freeBytes !== 'function' || ring.freeBytes() >= totalLen);
+        const targetChunkCap =
+          ringCap > 16 ? Math.max(16, ringCap >>> 1) : ringCap > 0 ? ringCap : totalLen;
+
+        // Fast single-shot path when the whole batch fits immediately (0 extra packet scans).
+        if (hasImmediateSpace || (canFitSingle && totalLen <= targetChunkCap)) {
+          const slice = heapU8.subarray(start, end);
+          const hadFirstPresentBefore = firstPresentEmitted;
+          const st = writeSliceToGpuRingWithBackpressure(ring, slice, 0);
+          if (st === 'ok') {
+            consumed = totalLen;
+            if (!hadFirstPresentBefore && firstPresentEmitted) {
+              sawPresent = true;
+            }
+            sabRingSubmits += 1;
+            pokeSabRingDrain(sawPresent, consumed);
+            return { status: 'ok', consumedBytes: consumed };
+          }
+          if (st === 'shutdown') sabRingShutdownFallbacks += 1;
+          else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1;
+          return { status: st, consumedBytes: 0 };
+        }
+
+        // Packet-boundary streaming path for large bursts (> ringCap/2 or > ringCap):
+        // Streams complete packets directly from Wasm SAB views (0 JS heap allocations)
+        // with Atomics.wait backpressure while wgpu_worker drains concurrently.
+        let cursor = start;
+        while (cursor < end) {
+          if (cursor + GPU_PACKET_HEADER_BYTES > end) {
+            const remLen = end - cursor;
+            if (ringCap > 0 && remLen > ringCap) {
+              return { status: 'too-large', consumedBytes: consumed };
+            }
+            const st = writeSliceToGpuRingWithBackpressure(
+              ring,
+              heapU8.subarray(cursor, end),
+              consumed,
+            );
+            if (st !== 'ok') {
+              if (st === 'shutdown') sabRingShutdownFallbacks += 1;
+              else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1;
+              return { status: st, consumedBytes: consumed };
+            }
+            consumed += remLen;
+            cursor = end;
+            break;
+          }
+          const opcode = readU16LE(heapU8, cursor);
+          const pktFlags = readU16LE(heapU8, cursor + 2);
+          const payloadBytes = readU32LE(heapU8, cursor + 4);
+          const pktTotal = GPU_PACKET_HEADER_BYTES + payloadBytes;
+          if (cursor + pktTotal > end) {
+            const remLen = end - cursor;
+            if (ringCap > 0 && remLen > ringCap) {
+              return { status: 'too-large', consumedBytes: consumed };
+            }
+            const st = writeSliceToGpuRingWithBackpressure(
+              ring,
+              heapU8.subarray(cursor, end),
+              consumed,
+            );
+            if (st !== 'ok') {
+              if (st === 'shutdown') sabRingShutdownFallbacks += 1;
+              else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1;
+              return { status: st, consumedBytes: consumed };
+            }
+            consumed += remLen;
+            cursor = end;
+            break;
+          }
+          if (ringCap > 0 && pktTotal > ringCap) {
+            if (
+              opcode === GPU_OPCODE_WRITE_BUFFER &&
+              payloadBytes >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES
+            ) {
+              const splitRes = writeSplitWriteBufferToGpuRing(
+                ring,
+                heapU8,
+                cursor,
+                pktFlags,
+                payloadBytes,
+                ringCap,
+                consumed,
+              );
+              if (splitRes.status !== 'ok') {
+                if (splitRes.status === 'shutdown') sabRingShutdownFallbacks += 1;
+                else if (splitRes.status === 'unsupported') sabRingUnsupportedFallbacks += 1;
+                // Only advance consumed if the whole WriteBuffer packet finished;
+                // if partial WriteBuffer sub-packets were already written, stop safely without duplicating them.
+                return { status: splitRes.status, consumedBytes: consumed, partialWriteBuffer: splitRes.written > 0 };
+              }
+              consumed += pktTotal;
+              cursor += pktTotal;
+              continue;
+            }
+            // Indivisible non-WriteBuffer packet strictly larger than ring capacity:
+            // hand remaining bytes cleanly to the postMessage fallback.
+            return { status: 'too-large', consumedBytes: consumed };
+          }
+          let groupEnd = cursor + pktTotal;
+          let groupHasPresent = opcode === GPU_OPCODE_PRESENT;
+          while (groupEnd + GPU_PACKET_HEADER_BYTES <= end) {
+            const nextOp = readU16LE(heapU8, groupEnd);
+            const nextTotal = GPU_PACKET_HEADER_BYTES + readU32LE(heapU8, groupEnd + 4);
+            if (groupEnd + nextTotal > end || groupEnd - cursor + nextTotal > targetChunkCap) {
+              break;
+            }
+            if (nextOp === GPU_OPCODE_PRESENT) groupHasPresent = true;
+            groupEnd += nextTotal;
+          }
+          const groupLen = groupEnd - cursor;
+          const hadFirstPresentBefore = firstPresentEmitted;
+          const st = writeSliceToGpuRingWithBackpressure(
+            ring,
+            heapU8.subarray(cursor, groupEnd),
+            consumed,
+          );
+          if (st !== 'ok') {
+            if (st === 'shutdown') sabRingShutdownFallbacks += 1;
+            else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1;
+            return { status: st, consumedBytes: consumed };
+          }
+          consumed += groupLen;
+          cursor = groupEnd;
+          if (groupHasPresent || (!hadFirstPresentBefore && firstPresentEmitted)) {
+            sawPresent = true;
+          }
+          pokeSabRingDrain(groupHasPresent, consumed);
+        }
+        sabRingSubmits += 1;
+        pokeSabRingDrain(sawPresent, consumed);
+        return { status: 'ok', consumedBytes: consumed };
+      } finally {
+        if (consumed > 0 && consumed < totalLen) {
+          pokeSabRingDrain(sawPresent, consumed);
+        }
+        releaseActiveRingLock(ring);
       }
     }
 
@@ -2349,27 +3127,50 @@
         return;
       }
       const heapU8 = cachedHeapU8 && cachedHeapU8.buffer === buf ? cachedHeapU8 : new Uint8Array(buf);
+      let submitOffset = byteOffset;
+      let submitLength = byteLength;
+      let sabFallbackReason = 'no-sab-ring';
 
-      // Tier 0: SAB-first zero-alloc GpuRing fast path when attached.
-      if (gpuRing) {
-        const sabSlice = heapU8.subarray(byteOffset, byteOffset + byteLength);
-        let ringOk = false;
-        try {
-          const res =
-            typeof gpuRing.writeBytes === 'function'
-              ? gpuRing.writeBytes(sabSlice)
-              : gpuRing.tryWrite(sabSlice);
-          ringOk = res === true || (typeof res === 'number' && res === byteLength);
-        } catch {
-          ringOk = false;
+      // Tier 0: SAB-first zero-alloc GpuRing fast path with Atomics.wait backpressure
+      // and packet-boundary streaming (0 JS heap allocations, never spills to OOM copies).
+      if (activeGpuRing) {
+        const ringRes = submitViaGpuRing(activeGpuRing, heapU8, submitOffset, submitLength);
+        if (ringRes.status === 'ok') {
+          return;
         }
-        if (ringOk) {
-          sabRingSubmits += 1;
-          if (!firstPresentEmitted) {
-            emitFirstPresent(
-              sabSlice,
-              inspectGpuPacketBatchForPresent(sabSlice, presentInspectScratch),
-            );
+        sabFallbackReason = `sab-${ringRes.status}`;
+        if (ringRes.consumedBytes > 0) {
+          submitOffset += ringRes.consumedBytes;
+          submitLength -= ringRes.consumedBytes;
+          if (submitLength <= 0) {
+            return;
+          }
+        }
+        if (ringRes.partialWriteBuffer === true) {
+          droppedSubmits += 1;
+          droppedBytesTotal += submitLength;
+          notifyWgpuSubmitOom({
+            recovered: false,
+            byteLength,
+            chunks: 0,
+            droppedBytes: submitLength,
+            wasmMemBytes: buf.byteLength,
+            reason: sabFallbackReason,
+          });
+          return;
+        }
+        if (!wgpuSubmitFn) {
+          if (ringRes.status !== 'shutdown') {
+            droppedSubmits += 1;
+            droppedBytesTotal += submitLength;
+            notifyWgpuSubmitOom({
+              recovered: false,
+              byteLength,
+              chunks: 0,
+              droppedBytes: submitLength,
+              wasmMemBytes: buf.byteLength,
+              reason: sabFallbackReason,
+            });
           }
           return;
         }
@@ -2385,8 +3186,8 @@
       if (
         wgpuSubmitFn &&
         proactiveCap > 0 &&
-        byteLength > proactiveCap &&
-        canSplitPacketBatchInPlace(heapU8, byteOffset, byteLength, oomChunkBytes)
+        submitLength > proactiveCap &&
+        canSplitPacketBatchInPlace(heapU8, submitOffset, submitLength, oomChunkBytes)
       ) {
         const allowPoolForChunks = oomPressureCooldown === 0;
         if (oomPressureCooldown > 0) {
@@ -2394,8 +3195,8 @@
         }
         const splitRes = submitChunkedBatch(
           heapU8,
-          byteOffset,
-          byteLength,
+          submitOffset,
+          submitLength,
           oomChunkBytes,
           allowPoolForChunks,
           false,
@@ -2414,21 +3215,24 @@
           chunks: splitRes.chunks,
           droppedBytes: splitRes.droppedBytes,
           wasmMemBytes: buf.byteLength,
+          reason: sabFallbackReason,
         });
         if (throwOnUnrecoverableOom && splitRes.error) {
-          rethrowArrayBufferOom(splitRes.error, 'host_wgpu_submit', byteLength, buf.byteLength);
+          rethrowArrayBufferOom(splitRes.error, 'host_wgpu_submit', submitLength, buf.byteLength);
         }
         return;
       }
 
-      // Tier 1: Bounded warm pool + single-buffer copy fast path.
-      const isPoolEligible = isPoolEligibleSize(byteLength);
-      let targetBuf = isPoolEligible ? cmdBufferPool.acquire(byteLength) : null;
+      // Tier 1: Bounded warm pool + single-buffer copy fast path (postMessage fallback only).
+      const isPoolEligible = isPoolEligibleSize(submitLength);
+      let targetBuf = isPoolEligible ? cmdBufferPool.acquire(submitLength) : null;
       let oomErr = null;
       let poolCleared = false;
       if (!targetBuf) {
         try {
-          targetBuf = isPoolEligible ? new ArrayBuffer(byteLength) : copyMemoryBytes(buf, byteOffset, byteLength).buffer;
+          targetBuf = isPoolEligible
+            ? new ArrayBuffer(submitLength)
+            : copyMemoryBytes(buf, submitOffset, submitLength).buffer;
         } catch (err) {
           if (!isRangeErrorLike(err) || /^Wasm memory read out of bounds/i.test(err.message || '')) {
             throw err;
@@ -2438,8 +3242,8 @@
             poolCleared = true;
             try {
               targetBuf = isPoolEligible
-                ? new ArrayBuffer(byteLength)
-                : copyMemoryBytes(buf, byteOffset, byteLength).buffer;
+                ? new ArrayBuffer(submitLength)
+                : copyMemoryBytes(buf, submitOffset, submitLength).buffer;
             } catch (retryErr) {
               if (!isRangeErrorLike(retryErr)) throw retryErr;
               oomErr = retryErr;
@@ -2451,23 +3255,23 @@
       }
 
       if (targetBuf) {
-        const targetView = new Uint8Array(targetBuf, 0, byteLength);
+        const targetView = new Uint8Array(targetBuf, 0, submitLength);
         if (isPoolEligible) {
-          targetView.set(heapU8.subarray(byteOffset, byteOffset + byteLength));
+          targetView.set(heapU8.subarray(submitOffset, submitOffset + submitLength));
         }
-        dispatchChunkView(targetView, targetBuf, byteLength, isPoolEligible);
+        dispatchChunkView(targetView, targetBuf, submitLength, isPoolEligible);
         return;
       }
 
       // Tier 2: Single-buffer allocation failed with RangeError even after pool clear.
       // Preserve explicit rethrow contract when no submit sink exists or caller opted into fatal OOM.
       if (!wgpuSubmitFn) {
-        rethrowArrayBufferOom(oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+        rethrowArrayBufferOom(oomErr, 'host_wgpu_submit', submitLength, buf.byteLength);
       }
 
       oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS;
-      const chunkTarget = Math.min(oomChunkBytes, Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, byteLength >>> 1));
-      const chunkRes = submitChunkedBatch(heapU8, byteOffset, byteLength, chunkTarget, false, poolCleared);
+      const chunkTarget = Math.min(oomChunkBytes, Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, submitLength >>> 1));
+      const chunkRes = submitChunkedBatch(heapU8, submitOffset, submitLength, chunkTarget, false, poolCleared);
       if (chunkRes.ok) {
         oomRecoveries += 1;
         chunkedSubmits += 1;
@@ -2478,6 +3282,7 @@
           chunks: chunkRes.chunks,
           droppedBytes: 0,
           wasmMemBytes: buf.byteLength,
+          reason: sabFallbackReason,
         });
         return;
       }
@@ -2490,9 +3295,10 @@
         chunks: chunkRes.chunks,
         droppedBytes: chunkRes.droppedBytes,
         wasmMemBytes: buf.byteLength,
+        reason: sabFallbackReason,
       });
       if (throwOnUnrecoverableOom) {
-        rethrowArrayBufferOom(chunkRes.error || oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+        rethrowArrayBufferOom(chunkRes.error || oomErr, 'host_wgpu_submit', submitLength, buf.byteLength);
       }
     }
 
@@ -2626,6 +3432,18 @@
       setHttpfsClient(client) {
         currentHttpfsClient = client || null;
       },
+      setGpuRing(ringOrSab, lockSab = null) {
+        activeGpuRing = normalizeGpuRingInput(ringOrSab, lockSab);
+        activeGpuRingLockI32 =
+          isSharedArrayBuffer(lockSab) && lockSab.byteLength >= 4
+            ? new Int32Array(lockSab, 0, 1)
+            : null;
+        return Boolean(activeGpuRing);
+      },
+      getGpuRing() {
+        return activeGpuRing;
+      },
+      fallbackChunkPool,
       getWgpuSubmitStats() {
         return {
           oomRecoveries,
@@ -2634,6 +3452,14 @@
           droppedSubmits,
           droppedBytes: droppedBytesTotal,
           sabRingSubmits,
+          sabRingChunks,
+          sabRingBytes,
+          sabRingBackpressureWaits,
+          sabRingBackpressureTimeouts,
+          sabRingShutdownFallbacks,
+          sabRingUnsupportedFallbacks,
+          fallbackPoolHits,
+          hasGpuRing: Boolean(activeGpuRing),
           oomPressureCooldown,
         };
       },
@@ -4301,19 +5127,39 @@
       closeBroadcastChannel(ch);
     };
 
+    const notifyPthreadGpuRingDrain = (info) => {
+      if (!txPort || txPortClosed) {
+        return;
+      }
+      const msg =
+        info && info.hasPresent === true
+          ? { type: PTHREAD_TX_MSG_WGPU_RING_DRAIN, hasPresent: true }
+          : { type: PTHREAD_TX_MSG_WGPU_RING_DRAIN };
+      try {
+        txPort.postMessage(msg);
+      } catch {
+        closeTxPort();
+      }
+    };
+
     const hostImports = createHostImports({
       log: (msg) => pthreadReport(`[wasm] ${msg}`),
       report: () => {},
       cmdBufferPool,
-      gpuRing: options.gpuRing || null,
+      gpuRing: options.gpuRing || options.gpuRingSab || null,
+      gpuRingLockSab: options.gpuRingLockSab || null,
+      onSabRingDrainNeeded: notifyPthreadGpuRingDrain,
+      sabRingWaitStepMs: options.sabRingWaitStepMs,
+      sabRingWaitDeadlineMs: options.sabRingWaitDeadlineMs,
       maxSingleSubmitBytes:
         Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes >= 0
           ? options.maxSingleSubmitBytes
           : WGPU_CMD_PROACTIVE_SPLIT_BYTES,
       onWgpuSubmitOom: (detail) => {
         if (detail && !detail.recovered) {
+          const reasonSuffix = detail.reason ? ` reason=${detail.reason}` : '';
           pthreadReport(
-            `[wgpu-submit-oom] dropped bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}`,
+            `[wgpu-submit-oom] dropped bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}${reasonSuffix}`,
           );
         }
       },
@@ -4545,6 +5391,13 @@
         attachTxPort(msg.__playgta6_tx_port);
         handled = true;
       }
+      if (msg.__playgta6_gpu_ring_sab) {
+        hostImports.setGpuRing(
+          msg.__playgta6_gpu_ring_sab,
+          msg.__playgta6_gpu_ring_lock_sab || null,
+        );
+        handled = true;
+      }
       if (msg.__playgta6_shared_modules) {
         registerPthreadSharedModules(
           msg.__playgta6_shared_modules,
@@ -4710,6 +5563,8 @@
       getHttpfsClient: () => pthreadHttpfsClient,
       attachTxPort,
       hasTxPort: () => Boolean(txPort && !txPortClosed),
+      attachGpuRing: (ringOrSab, lockSab) => hostImports.setGpuRing(ringOrSab, lockSab),
+      hasGpuRing: () => Boolean(hostImports.getGpuRing()),
       getLastFaultRecord: () => (lastPthreadFaultRecord ? cloneFaultRecord(lastPthreadFaultRecord) : null),
       getSharedModules: () => pthreadSharedModulesList.slice(),
       getSharedModuleByName: (name) =>
@@ -4719,6 +5574,7 @@
       getSharedModuleMisses: () => pthreadSharedModuleMisses,
       getWgpuSubmitStats: () => hostImports.getWgpuSubmitStats(),
       cmdBufferPool,
+      fallbackChunkPool: hostImports.fallbackChunkPool,
       channels: {
         progress: null,
         wgpu: null,
@@ -4733,6 +5589,8 @@
         restoreWasmInstance();
         closeTxPort();
         cmdBufferPool.clear();
+        if (hostImports && hostImports.fallbackChunkPool) hostImports.fallbackChunkPool.clear();
+        if (hostImports && typeof hostImports.setGpuRing === 'function') hostImports.setGpuRing(null);
         pthreadSharedModulesByName.clear();
         pthreadSharedModulesSet.clear();
         pthreadSharedModulesList.length = 0;
@@ -7586,6 +8444,23 @@
             log: logFn,
             report: activeReportFn,
             wgpuSubmit,
+            gpuRing:
+              options.gpuRing !== undefined
+                ? options.gpuRing
+                : typeof coordinatorDefaults.getGpuRing === 'function'
+                  ? coordinatorDefaults.getGpuRing()
+                  : null,
+            gpuRingLockSab: options.gpuRingLockSab || null,
+            onSabRingDrainNeeded: () => {
+              const targetWorker = resolveTargetGpuWorker();
+              if (!targetWorker || typeof targetWorker.postMessage !== 'function') return;
+              attachGuestMemoryToGpuWorker();
+              try {
+                targetWorker.postMessage({ type: 'drain-ring' });
+              } catch {
+                // Non-fatal drain-ring poke error.
+              }
+            },
             httpfsClient: activeHttpfsClient,
             userdataStore: activeUserdataStore,
             onFirstPresent: handleFirstPresent,
@@ -8734,6 +9609,14 @@
         : Array.isArray(options.httpfsMailboxSabs)
           ? () => options.httpfsMailboxSabs
           : null;
+    const getGpuRingSab =
+      typeof options.getGpuRingSab === 'function'
+        ? options.getGpuRingSab
+        : () => options.gpuRingSab || null;
+    const getGpuRingLockSab =
+      typeof options.getGpuRingLockSab === 'function'
+        ? options.getGpuRingLockSab
+        : () => options.gpuRingLockSab || null;
     const onPthreadTxMessage =
       typeof options.onPthreadTxMessage === 'function' ? options.onPthreadTxMessage : null;
     const getSharedModules =
@@ -9265,7 +10148,10 @@
         }
       }
 
-      if (origPostMessage && (sab || laneSab || poolSabs || pthreadPort)) {
+      const gpuRingSab = getGpuRingSab();
+      const gpuRingLockSab = gpuRingSab ? getGpuRingLockSab() : null;
+
+      if (origPostMessage && (sab || laneSab || poolSabs || pthreadPort || gpuRingSab)) {
         const bootstrapMsg = {};
         let transferList = null;
         if (sab) {
@@ -9279,6 +10165,12 @@
         }
         if (poolSabs) {
           bootstrapMsg.__playgta6_httpfs_sabs = poolSabs;
+        }
+        if (gpuRingSab) {
+          bootstrapMsg.__playgta6_gpu_ring_sab = gpuRingSab;
+          if (gpuRingLockSab) {
+            bootstrapMsg.__playgta6_gpu_ring_lock_sab = gpuRingLockSab;
+          }
         }
         if (pthreadPort) {
           bootstrapMsg.__playgta6_tx_port = pthreadPort;
@@ -9692,6 +10584,22 @@
       resetHttpfsLaneCursor() {
         nextHttpfsMailboxLane = 0;
       },
+      broadcastGpuRing(ringSab, lockSab = null) {
+        if (!ringSab) return 0;
+        let delivered = 0;
+        trackedWorkers.forEach((entry) => {
+          if (!entry || entry.cleanedUp || !entry.worker || !entry.origPostMessage) return;
+          const msg = { __playgta6_gpu_ring_sab: ringSab };
+          if (lockSab) msg.__playgta6_gpu_ring_lock_sab = lockSab;
+          try {
+            entry.origPostMessage.call(entry.worker, msg);
+            delivered += 1;
+          } catch {
+            // Ignore closed/terminated worker postMessage errors.
+          }
+        });
+        return delivered;
+      },
       registerTemporaryStagingMap(stagingMap) {
         if (stagingMap && typeof stagingMap === 'object') {
           temporaryStagingMaps.add(stagingMap);
@@ -9753,6 +10661,7 @@
     PTHREAD_WGPU_CHANNEL_NAME,
     PTHREAD_HTTPFS_SAB_CHANNEL_NAME,
     PTHREAD_TX_MSG_WGPU_SUBMIT,
+    PTHREAD_TX_MSG_WGPU_RING_DRAIN,
     PTHREAD_TX_MSG_PROGRESS,
     PTHREAD_TX_MSG_RECYCLE_CMD_BUFFER,
     PTHREAD_TX_MSG_FAULT_RECORD,
@@ -9766,7 +10675,12 @@
     WGPU_CMD_POOL_MAX_BUFFERS,
     WGPU_CMD_POOL_MAX_TOTAL_BYTES,
     WGPU_CMD_OOM_CHUNK_BYTES,
+    WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES,
+    WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS,
     WGPU_CMD_PROACTIVE_SPLIT_BYTES,
+    WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES,
+    WGPU_CMD_SAB_RING_WAIT_STEP_MS,
+    WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS,
     FAST_BOOT_EXPORT_NAMES,
     HOST_ABI_IMPORT_NAMES,
     GPU_OPCODE_PRESENT,
@@ -9793,6 +10707,9 @@
     copyMemoryBytes,
     toTransferableArrayBuffer,
     createWarmCmdBufferPool,
+    createBoundedFallbackChunkPool,
+    createSabGpuRingProducer,
+    initGpuRingSab,
     asDataView,
     inspectGpuPacketBatchForPresent,
     inspectGpuPacketBatchForBackpressure,

@@ -7,6 +7,7 @@ const PROGRESS_CHANNEL_NAME = 'game-progress';
 const PTHREAD_WGPU_CHANNEL_NAME = 'playgta6-wgpu-pthread';
 const PTHREAD_HTTPFS_SAB_CHANNEL_NAME = 'playgta6-httpfs-sab';
 const PTHREAD_TX_MSG_WGPU_SUBMIT = 'wgpu-submit';
+const PTHREAD_TX_MSG_WGPU_RING_DRAIN = 'wgpu-ring-drain';
 const PTHREAD_TX_MSG_PROGRESS = 'progress';
 const PTHREAD_TX_MSG_RECYCLE_CMD_BUFFER = 'recycle-cmd-buffer';
 const PTHREAD_TX_MSG_FAULT_RECORD = 'fault-record';
@@ -28,10 +29,18 @@ const WGPU_CMD_POOL_MAX_BYTES = 2 * 1024 * 1024;
 const WGPU_CMD_POOL_MAX_BUFFERS = 2;
 const WGPU_CMD_POOL_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 const WGPU_CMD_POOL_MAX_SLACK_BYTES = 512 * 1024;
-const WGPU_CMD_OOM_CHUNK_BYTES = 512 * 1024;
+const WGPU_CMD_OOM_CHUNK_BYTES = 256 * 1024;
 const WGPU_CMD_OOM_MIN_CHUNK_BYTES = 16 * 1024;
+const WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES = 256 * 1024;
+const WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS = 2;
 const WGPU_CMD_PROACTIVE_SPLIT_BYTES = 2 * 1024 * 1024;
 const WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS = 32;
+const WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES = 4 * 1024 * 1024;
+const WGPU_CMD_SAB_RING_WAIT_STEP_MS = 4;
+const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 2000;
+const WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES = 64 * 1024;
+const GPU_RING_MAGIC = 0x47505552, GPU_RING_VERSION = 1, GPU_RING_HEADER_BYTES = 64, GPU_RING_HEADER_WORDS = 16, GPU_RING_FLAG_SHUTDOWN = 1;
+const GPU_RING_HDR_MAGIC = 0, GPU_RING_HDR_VERSION = 1, GPU_RING_HDR_CAPACITY = 2, GPU_RING_HDR_RESERVED0 = 3, GPU_RING_HDR_WRITE_POS = 4, GPU_RING_HDR_READ_POS = 5, GPU_RING_HDR_NOTIFY_SEQ = 7;
 const PTHREAD_CMD_LOAD = 'load';
 const PTHREAD_CMD_LOADED = 'loaded';
 const PTHREAD_CMD_RUN = 'run';
@@ -257,6 +266,10 @@ const DEFAULT_GPU_PRESENT_BACKPRESSURE_DECAY_MS = 5000;
 const GPU_PURE_PRESENT_OPCODES = new Set([0, 1, 2, GPU_OPCODE_PRESENT]);
 
 let gpuWorker = null;
+let coordinatorGpuRingSab = null;
+let coordinatorGpuRingLockSab = null;
+let coordinatorGpuRing = null;
+let coordinatorGpuRingAttached = false;
 let ioWorker = null;
 let audioWorker = null;
 let audioWorkerReady = false;
@@ -313,6 +326,7 @@ if (loaderWasmImportsApi && typeof loaderWasmImportsApi.bindCoordinatorDefaults 
     getHttpfsClient: () => httpfsClient,
     getUserdataStore: () => userdataStore,
     getGpuWorker: () => gpuWorker,
+    getGpuRing: () => (coordinatorGpuRingAttached ? coordinatorGpuRing : null),
     getPostToMain: () => coordinatorPostToMain,
     recordCoordinatorFaultRecord,
     getLastCoordinatorFaultRecord: () => lastCoordinatorFaultRecord,
@@ -688,6 +702,16 @@ function createWarmCmdBufferPool(options = {}) {
       }
       return bestIndex < 0 ? null : removeAt(bestIndex);
     },
+    acquireCapped(minSize, maxSize) {
+      if (typeof minSize !== 'number' || typeof maxSize !== 'number' || minSize <= 0 || maxSize < minSize || buffers.length === 0) return null;
+      let bestIndex = -1, bestSize = Infinity;
+      pruneDetached();
+      for (let i = 0; i < buffers.length; i += 1) {
+        const len = buffers[i].byteLength;
+        if (len >= minSize && len <= maxSize && len < bestSize) { bestIndex = i; bestSize = len; }
+      }
+      return bestIndex < 0 ? null : removeAt(bestIndex);
+    },
     recycle(buf) {
       if (!isTransferableArrayBuffer(buf) || buf.detached) return false;
       const len = buf.byteLength;
@@ -711,6 +735,97 @@ function createWarmCmdBufferPool(options = {}) {
     },
     clear() { buffers.length = 0; totalBytes = 0; },
   };
+}
+function createBoundedFallbackChunkPool(options = {}) {
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes >= 4096 && options.maxBytes <= WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES ? options.maxBytes : WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES;
+  const minBytes = Number.isInteger(options.minBytes) && options.minBytes > 0 && options.minBytes <= maxBytes ? options.minBytes : 4096;
+  const maxBuffers = Number.isInteger(options.maxBuffers) && options.maxBuffers > 0 ? Math.min(options.maxBuffers, WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS) : WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS;
+  return createWarmCmdBufferPool({ minBytes, maxBytes, maxBuffers, maxTotalBytes: maxBytes * maxBuffers, maxSlackBytes: maxBytes });
+}
+function isPowerOfTwoInt(v) { return typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 0x40000000 && (v & (v - 1)) === 0; }
+function createSabGpuRingProducer(sab, lockSab = null) {
+  if (!isSharedArrayBuffer(sab) || sab.byteLength < GPU_RING_HEADER_BYTES) return null;
+  const hdrU32 = new Uint32Array(sab, 0, GPU_RING_HEADER_WORDS), hdrI32 = new Int32Array(sab, 0, GPU_RING_HEADER_WORDS);
+  const cap = Atomics.load(hdrU32, GPU_RING_HDR_CAPACITY);
+  if (Atomics.load(hdrU32, GPU_RING_HDR_MAGIC) !== GPU_RING_MAGIC || Atomics.load(hdrU32, GPU_RING_HDR_VERSION) !== GPU_RING_VERSION || !isPowerOfTwoInt(cap) || sab.byteLength < GPU_RING_HEADER_BYTES + cap) return null;
+  const mask = (cap - 1) >>> 0, data = new Uint8Array(sab, GPU_RING_HEADER_BYTES, cap);
+  const lockI32 = isSharedArrayBuffer(lockSab) && lockSab.byteLength >= 4 ? new Int32Array(lockSab, 0, 1) : null;
+  const snapUsed = () => {
+    let r = Atomics.load(hdrU32, GPU_RING_HDR_READ_POS), w = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS), u = (w - r) >>> 0;
+    for (let a = 0; a < 2 && u > cap; a += 1) { r = Atomics.load(hdrU32, GPU_RING_HDR_READ_POS); w = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS); u = (w - r) >>> 0; }
+    return u > 0x80000000 ? 0 : u > cap ? cap : u;
+  };
+  return {
+    get sab() { return sab; }, get lockSab() { return lockI32 ? lockSab : null; }, get capacityBytes() { return cap; },
+    get headerI32() { return hdrI32; }, get headerU32() { return hdrU32; },
+    get isShutdown() { return (Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0; },
+    availableBytes: snapUsed,
+    freeBytes() { const u = snapUsed(); return u >= cap ? 0 : cap - u; },
+    waitForSpace(requiredBytes = 1, timeoutMs = WGPU_CMD_SAB_RING_WAIT_STEP_MS) {
+      if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) return 'shutdown';
+      const req = typeof requiredBytes === 'number' && Number.isFinite(requiredBytes) && requiredBytes > 0 ? Math.floor(requiredBytes) : 0;
+      if (req === 0) return 'ok';
+      if (req > cap) return 'timed-out';
+      const r = Atomics.load(hdrI32, GPU_RING_HDR_READ_POS), w = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS);
+      const rawU = (w - (r >>> 0)) >>> 0, u = rawU > cap ? (rawU > 0x80000000 ? 0 : cap) : rawU;
+      if (cap - u >= req) return 'ok';
+      if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) return 'shutdown';
+      if (typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function') return 'unsupported';
+      const t = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : WGPU_CMD_SAB_RING_WAIT_STEP_MS;
+      try { const res = Atomics.wait(hdrI32, GPU_RING_HDR_READ_POS, r, t); return (Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0 ? 'shutdown' : res; } catch { return 'unsupported'; }
+    },
+    writeBytes(input, notify = true) {
+      if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) return false;
+      const src = input instanceof Uint8Array ? input : ArrayBuffer.isView(input) ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength) : new Uint8Array(input);
+      const len = src.byteLength;
+      if (len === 0) return true;
+      if (len > cap) return false;
+      const w = Atomics.load(hdrU32, GPU_RING_HDR_WRITE_POS), r = Atomics.load(hdrU32, GPU_RING_HDR_READ_POS), u = (w - r) >>> 0;
+      if (len > (u >= cap ? 0 : cap - u)) return false;
+      const off = w & mask;
+      if (off + len <= cap) { if (len <= 64) { for (let i = 0; i < len; i += 1) data[off + i] = src[i]; } else data.set(src, off); }
+      else { const f = cap - off; data.set(src.subarray(0, f), off); data.set(src.subarray(f, len), 0); }
+      Atomics.store(hdrU32, GPU_RING_HDR_WRITE_POS, (w + len) >>> 0);
+      if (notify !== false) { Atomics.add(hdrI32, GPU_RING_HDR_NOTIFY_SEQ, 1); Atomics.notify(hdrI32, GPU_RING_HDR_NOTIFY_SEQ, 1); }
+      return true;
+    },
+    acquireLock(deadlineMs, stepMs, nowFn) {
+      if (!lockI32 || Atomics.compareExchange(lockI32, 0, 0, 1) === 0) return 'ok';
+      const clk = typeof nowFn === 'function' ? nowFn : Date.now, st = stepMs > 0 ? Math.min(stepMs, 10) : WGPU_CMD_SAB_RING_WAIT_STEP_MS;
+      while (clk() < deadlineMs) {
+        if ((Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0) return 'shutdown';
+        if (Atomics.compareExchange(lockI32, 0, 0, 1) === 0) return 'ok';
+        if (typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function') return 'unsupported';
+        const rem = deadlineMs - clk(); if (rem <= 0) break;
+        try { Atomics.wait(lockI32, 0, 1, Math.min(st, rem)); } catch { return 'unsupported'; }
+      }
+      return (Atomics.load(hdrU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0 ? 'shutdown' : Atomics.compareExchange(lockI32, 0, 0, 1) === 0 ? 'ok' : 'timed-out';
+    },
+    releaseLock() { if (lockI32) { Atomics.store(lockI32, 0, 0); Atomics.notify(lockI32, 0, 1); } },
+    shutdown() {
+      Atomics.or(hdrU32, GPU_RING_HDR_RESERVED0, GPU_RING_FLAG_SHUTDOWN);
+      Atomics.add(hdrI32, GPU_RING_HDR_NOTIFY_SEQ, 1); Atomics.notify(hdrI32, GPU_RING_HDR_NOTIFY_SEQ); Atomics.notify(hdrI32, GPU_RING_HDR_READ_POS);
+      if (lockI32) Atomics.notify(lockI32, 0);
+    },
+  };
+}
+function initGpuRingSab(reqCap) {
+  if (loaderWasmImportsApi && typeof loaderWasmImportsApi.initGpuRingSab === 'function') return loaderWasmImportsApi.initGpuRingSab(reqCap);
+  if (typeof SharedArrayBuffer !== 'function') return null;
+  const cands = isPowerOfTwoInt(reqCap) ? [reqCap] : [WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES, 2 * 1024 * 1024, 1024 * 1024];
+  let sab = null, cap = 0;
+  for (let i = 0; i < cands.length; i += 1) { try { sab = new SharedArrayBuffer(GPU_RING_HEADER_BYTES + cands[i]); cap = cands[i]; break; } catch { sab = null; } }
+  if (!sab || cap <= 0) return null;
+  let lockSab = null; try { lockSab = new SharedArrayBuffer(4); } catch {}
+  const hdrU32 = new Uint32Array(sab, 0, GPU_RING_HEADER_WORDS);
+  for (let i = 0; i < GPU_RING_HEADER_WORDS; i += 1) Atomics.store(hdrU32, i, 0);
+  Atomics.store(hdrU32, GPU_RING_HDR_VERSION, GPU_RING_VERSION); Atomics.store(hdrU32, GPU_RING_HDR_CAPACITY, cap); Atomics.store(hdrU32, GPU_RING_HDR_MAGIC, GPU_RING_MAGIC);
+  const producer = createSabGpuRingProducer(sab, lockSab);
+  return producer ? { sab, lockSab, capacityBytes: cap, producer } : null;
+}
+function shutdownCoordinatorGpuRing() {
+  if (coordinatorGpuRing && typeof coordinatorGpuRing.shutdown === 'function') { try { coordinatorGpuRing.shutdown(); } catch {} }
+  coordinatorGpuRingAttached = false; coordinatorGpuRing = null; coordinatorGpuRingSab = null; coordinatorGpuRingLockSab = null;
 }
 
 function asDataView(bytes) {
@@ -1884,13 +1999,22 @@ function createHostImports(options = {}) {
   const getHttpfsClient = typeof options.getHttpfsClient === 'function' ? options.getHttpfsClient : null;
   const store = options.userdataStore || null;
   const cmdBufferPool = options.cmdBufferPool && typeof options.cmdBufferPool.acquire === 'function' ? options.cmdBufferPool : null;
-  const gpuRing = options.gpuRing && typeof options.gpuRing === 'object' && (typeof options.gpuRing.writeBytes === 'function' || typeof options.gpuRing.tryWrite === 'function') ? options.gpuRing : null;
+  const fallbackChunkPool = options.fallbackChunkPool && typeof options.fallbackChunkPool.acquire === 'function' ? options.fallbackChunkPool : createBoundedFallbackChunkPool();
+  const normRing = (r, l) => (!r ? null : isSharedArrayBuffer(r) ? createSabGpuRingProducer(r, l || null) : (typeof r === 'object' && (typeof r.writeBytes === 'function' || typeof r.tryWrite === 'function')) ? r : null);
+  let activeGpuRing = normRing(options.gpuRing, options.gpuRingLockSab);
+  let activeGpuRingLockI32 = isSharedArrayBuffer(options.gpuRingLockSab) && options.gpuRingLockSab.byteLength >= 4 ? new Int32Array(options.gpuRingLockSab, 0, 1) : null;
+  const onSabRingDrainNeeded = typeof options.onSabRingDrainNeeded === 'function' ? options.onSabRingDrainNeeded : null;
+  const sabRingWaitStepMs = typeof options.sabRingWaitStepMs === 'number' && Number.isFinite(options.sabRingWaitStepMs) && options.sabRingWaitStepMs >= 1 ? Math.min(100, Math.floor(options.sabRingWaitStepMs)) : WGPU_CMD_SAB_RING_WAIT_STEP_MS;
+  const sabRingWaitDeadlineMs = typeof options.sabRingWaitDeadlineMs === 'number' && Number.isFinite(options.sabRingWaitDeadlineMs) && options.sabRingWaitDeadlineMs >= 0 ? Math.min(30000, Math.floor(options.sabRingWaitDeadlineMs)) : WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS;
+  const clockNowFn = typeof options.nowFn === 'function' ? options.nowFn : Date.now;
   const maxSingleSubmitBytes = Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes > 0 ? options.maxSingleSubmitBytes : 0;
   const oomChunkBytes = Number.isInteger(options.oomChunkBytes) && options.oomChunkBytes >= WGPU_CMD_OOM_MIN_CHUNK_BYTES ? options.oomChunkBytes : WGPU_CMD_OOM_CHUNK_BYTES;
   const throwOnUnrecoverableOom = options.throwOnUnrecoverableOom === true;
   const onWgpuSubmitOom = typeof options.onWgpuSubmitOom === 'function' ? options.onWgpuSubmitOom : null;
-  let firstPresentEmitted = false;
-  let oomPressureCooldown = 0, oomRecoveries = 0, chunkedSubmits = 0, chunksEmitted = 0, droppedSubmits = 0, droppedBytesTotal = 0, sabRingSubmits = 0, oomWarningsEmitted = 0;
+  let firstPresentEmitted = false, sabWriteBufferScratch = null;
+  let oomPressureCooldown = 0, oomRecoveries = 0, chunkedSubmits = 0, chunksEmitted = 0, droppedSubmits = 0, droppedBytesTotal = 0;
+  let sabRingSubmits = 0, sabRingChunks = 0, sabRingBytes = 0, sabRingBackpressureWaits = 0, sabRingBackpressureTimeouts = 0, sabRingShutdownFallbacks = 0, sabRingUnsupportedFallbacks = 0, fallbackPoolHits = 0, oomWarningsEmitted = 0;
+  const drainPokeMeta = { hasPresent: false, bytesWritten: 0 };
 
   function activeBuffer() { return resolveBuffer(getMemory ? getMemory() || currentMemory : currentMemory); }
   function activeHttpfsClient() { return getHttpfsClient ? getHttpfsClient() || currentHttpfsClient : currentHttpfsClient; }
@@ -1936,13 +2060,19 @@ function createHostImports(options = {}) {
     else wgpuSubmitFn(view);
   }
   function allocChunk(size, allowPool, cleared) {
+    if (size <= WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES) {
+      if (fallbackChunkPool) { const fb = fallbackChunkPool.acquire(size); if (fb) { fallbackPoolHits += 1; return { buf: fb, pooled: true, cleared }; } }
+      if (cmdBufferPool && typeof cmdBufferPool.acquireCapped === 'function') { const cap = cmdBufferPool.acquireCapped(size, WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES); if (cap) { fallbackPoolHits += 1; return { buf: cap, pooled: true, cleared }; } }
+    }
     const eligible = allowPool && isPoolEligible(size);
     if (eligible) { const p = cmdBufferPool.acquire(size); if (p) return { buf: p, pooled: true, cleared }; }
-    try { return { buf: new ArrayBuffer(size), pooled: eligible, cleared }; } catch (err) {
+    const wantRecycle = eligible || (Boolean(cmdBufferPool) && size === WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES);
+    try { return { buf: new ArrayBuffer(size), pooled: wantRecycle, cleared }; } catch (err) {
       if (!isRangeErrorLike(err)) throw err;
-      if (!cleared && cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
-        cmdBufferPool.clear();
-        try { return { buf: new ArrayBuffer(size), pooled: eligible, cleared: true }; } catch (retryErr) {
+      if (!cleared) {
+        if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') cmdBufferPool.clear();
+        if (fallbackChunkPool && typeof fallbackChunkPool.clear === 'function') fallbackChunkPool.clear();
+        try { return { buf: new ArrayBuffer(size), pooled: wantRecycle, cleared: true }; } catch (retryErr) {
           if (!isRangeErrorLike(retryErr)) throw retryErr;
           return { buf: null, pooled: false, cleared: true, error: retryErr };
         }
@@ -2037,8 +2167,156 @@ function createHostImports(options = {}) {
     if (onWgpuSubmitOom) { try { onWgpuSubmitOom(detail); } catch {} }
     if (oomWarningsEmitted < 8) {
       oomWarningsEmitted += 1;
-      try { reportFn(`[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}`); } catch {}
+      const rs = detail && detail.reason ? ` reason=${detail.reason}` : '';
+      try { reportFn(`[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}${rs}`); } catch {}
     }
+  }
+  const isRingDown = (ring) => {
+    if (!ring || ring._destroyed === true) return true;
+    try { if (ring.isShutdown === true) return true; if (ring.headerU32 && typeof Atomics !== 'undefined') return (Atomics.load(ring.headerU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0; } catch { return true; }
+    return false;
+  };
+  const pokeDrain = (hasPresent, bytesWritten) => {
+    if (!onSabRingDrainNeeded) return;
+    drainPokeMeta.hasPresent = hasPresent === true; drainPokeMeta.bytesWritten = bytesWritten;
+    try { onSabRingDrainNeeded(drainPokeMeta); } catch {}
+  };
+  const lockRing = (ring, deadlineMs) => {
+    if (typeof ring.acquireLock === 'function') return ring.acquireLock(deadlineMs, sabRingWaitStepMs, clockNowFn);
+    if (!activeGpuRingLockI32 || Atomics.compareExchange(activeGpuRingLockI32, 0, 0, 1) === 0) return 'ok';
+    while (clockNowFn() < deadlineMs) {
+      if (isRingDown(ring)) return 'shutdown';
+      if (Atomics.compareExchange(activeGpuRingLockI32, 0, 0, 1) === 0) return 'ok';
+      if (typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function') return 'unsupported';
+      const rem = deadlineMs - clockNowFn(); if (rem <= 0) break;
+      try { Atomics.wait(activeGpuRingLockI32, 0, 1, Math.min(sabRingWaitStepMs, rem)); } catch { return 'unsupported'; }
+    }
+    return isRingDown(ring) ? 'shutdown' : Atomics.compareExchange(activeGpuRingLockI32, 0, 0, 1) === 0 ? 'ok' : 'timed-out';
+  };
+  const unlockRing = (ring) => {
+    if (typeof ring.releaseLock === 'function') { ring.releaseLock(); return; }
+    if (activeGpuRingLockI32) { Atomics.store(activeGpuRingLockI32, 0, 0); Atomics.notify(activeGpuRingLockI32, 0, 1); }
+  };
+  function waitRingSpace(ring, req, deadlineMs, pendingBytes) {
+    if (isRingDown(ring)) return 'shutdown';
+    const cap = typeof ring.capacityBytes === 'number' && ring.capacityBytes > 0 ? ring.capacityBytes : 0;
+    if (cap > 0 && req > cap) return 'too-large';
+    const hasFree = typeof ring.freeBytes === 'function';
+    if (hasFree && ring.freeBytes() >= req) return 'ok';
+    if (sabRingWaitDeadlineMs <= 0) { sabRingBackpressureTimeouts += 1; return 'timed-out'; }
+    const hasWait = typeof ring.waitForSpace === 'function', hdrI32 = !hasWait && ring.headerI32 ? ring.headerI32 : null;
+    if (!hasWait && (!hdrI32 || typeof Atomics === 'undefined' || typeof Atomics.wait !== 'function')) return 'unsupported';
+    pokeDrain(false, pendingBytes);
+    while (clockNowFn() < deadlineMs) {
+      if (isRingDown(ring)) return 'shutdown';
+      if (hasFree && ring.freeBytes() >= req) return 'ok';
+      const rem = deadlineMs - clockNowFn(); if (rem <= 0) break;
+      const step = Math.min(sabRingWaitStepMs, Math.max(1, rem));
+      let wr;
+      if (hasWait) { try { wr = ring.waitForSpace(req, step); } catch { wr = 'unsupported'; } }
+      else { const rp = Atomics.load(hdrI32, GPU_RING_HDR_READ_POS); if (isRingDown(ring)) return 'shutdown'; if (hasFree && ring.freeBytes() >= req) return 'ok'; try { wr = Atomics.wait(hdrI32, GPU_RING_HDR_READ_POS, rp, step); } catch { wr = 'unsupported'; } }
+      if (wr === 'shutdown' || isRingDown(ring)) return 'shutdown';
+      if (wr === 'unsupported') return 'unsupported';
+      sabRingBackpressureWaits += 1;
+      if (hasFree) { if (ring.freeBytes() >= req) return 'ok'; if (wr === 'timed-out') pokeDrain(false, pendingBytes); }
+      else if (wr === 'ok' || wr === 'not-equal') return 'ok';
+      else if (wr === 'timed-out') pokeDrain(false, pendingBytes);
+    }
+    if (isRingDown(ring)) return 'shutdown';
+    if (hasFree && ring.freeBytes() >= req) return 'ok';
+    sabRingBackpressureTimeouts += 1; return 'timed-out';
+  }
+  function writeRingSlice(ring, slice, pendingBytes) {
+    const len = slice.byteLength;
+    if (len === 0) return 'ok';
+    const cap = typeof ring.capacityBytes === 'number' && ring.capacityBytes > 0 ? ring.capacityBytes : 0;
+    if (cap > 0 && len > cap) return 'too-large';
+    const hasFree = typeof ring.freeBytes === 'function', deadlineMs = clockNowFn() + sabRingWaitDeadlineMs;
+    while (true) {
+      if (isRingDown(ring)) return 'shutdown';
+      if (hasFree && ring.freeBytes() < len) { const ws = waitRingSpace(ring, len, deadlineMs, pendingBytes); if (ws !== 'ok') return ws; }
+      let ok = false;
+      try { const r = typeof ring.writeBytes === 'function' ? ring.writeBytes(slice) : ring.tryWrite(slice); ok = r === true || (typeof r === 'number' && r === len); } catch { return 'shutdown'; }
+      if (ok) { sabRingChunks += 1; sabRingBytes += len; if (!firstPresentEmitted) emitFirstPresent(slice, inspectGpuPacketBatchForPresent(slice)); return 'ok'; }
+      if (isRingDown(ring)) return 'shutdown';
+      const ws = waitRingSpace(ring, len, deadlineMs, pendingBytes); if (ws !== 'ok') return ws;
+    }
+  }
+  function writeRingSplitWriteBuffer(ring, u8, pktOff, pktFlags, payloadBytes, cap, pendingBytes) {
+    const pOff = pktOff + GPU_PACKET_HEADER_BYTES, id = rU32(u8, pOff), baseDst = rU32(u8, pOff + 4), totalData = rU32(u8, pOff + 8), rsv = rU32(u8, pOff + 12);
+    if (GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + totalData > payloadBytes) return { status: 'too-large', written: 0 };
+    const ovh = GPU_PACKET_HEADER_BYTES + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES, maxSub = Math.min(cap, WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES);
+    if (maxSub <= ovh + 4) return { status: 'too-large', written: 0 };
+    if (!sabWriteBufferScratch || sabWriteBufferScratch.byteLength < maxSub) {
+      let sz = maxSub;
+      while (sz >= ovh + 4096) { try { sabWriteBufferScratch = new Uint8Array(sz); break; } catch (e) { if (!isRangeErrorLike(e)) throw e; sz = ovh + (((sz - ovh) >>> 1) & ~3); } }
+      if (!sabWriteBufferScratch || sabWriteBufferScratch.byteLength < ovh + 4) return { status: 'too-large', written: 0 };
+    }
+    const sc = sabWriteBufferScratch, maxData = (Math.min(sc.byteLength, maxSub) - ovh) & ~3, dataBase = pOff + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES;
+    let written = 0;
+    while (written < totalData) {
+      const rem = totalData - written, sub = rem <= maxData ? rem : maxData, pktLen = ovh + sub;
+      wU16(sc, 0, GPU_OPCODE_WRITE_BUFFER); wU16(sc, 2, pktFlags); wU32(sc, 4, GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + sub);
+      wU32(sc, 8, id); wU32(sc, 12, (baseDst + written) >>> 0); wU32(sc, 16, sub); wU32(sc, 20, rsv);
+      sc.set(u8.subarray(dataBase + written, dataBase + written + sub), ovh);
+      const st = writeRingSlice(ring, sc.subarray(0, pktLen), pendingBytes + written);
+      if (st !== 'ok') return { status: st, written };
+      written += sub; pokeDrain(false, pendingBytes + written);
+    }
+    return { status: 'ok', written };
+  }
+  function submitViaGpuRing(ring, u8, start, totalLen) {
+    if (isRingDown(ring)) { sabRingShutdownFallbacks += 1; return { status: 'shutdown', consumedBytes: 0 }; }
+    const lSt = lockRing(ring, clockNowFn() + sabRingWaitDeadlineMs);
+    if (lSt !== 'ok') { if (lSt === 'shutdown') sabRingShutdownFallbacks += 1; else if (lSt === 'unsupported') sabRingUnsupportedFallbacks += 1; else if (lSt === 'timed-out') sabRingBackpressureTimeouts += 1; return { status: lSt, consumedBytes: 0 }; }
+    let consumed = 0, sawPresent = false;
+    try {
+      const cap = typeof ring.capacityBytes === 'number' && ring.capacityBytes > 0 ? ring.capacityBytes : 0, end = start + totalLen;
+      const canFit = cap === 0 || totalLen <= cap, hasImm = canFit && (typeof ring.freeBytes !== 'function' || ring.freeBytes() >= totalLen);
+      const tgtCap = cap > 16 ? Math.max(16, cap >>> 1) : cap > 0 ? cap : totalLen;
+      if (hasImm || (canFit && totalLen <= tgtCap)) {
+        const hadFp = firstPresentEmitted, st = writeRingSlice(ring, u8.subarray(start, end), 0);
+        if (st === 'ok') { consumed = totalLen; if (!hadFp && firstPresentEmitted) sawPresent = true; sabRingSubmits += 1; pokeDrain(sawPresent, consumed); return { status: 'ok', consumedBytes: consumed }; }
+        if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1;
+        return { status: st, consumedBytes: 0 };
+      }
+      let cur = start;
+      while (cur < end) {
+        if (cur + GPU_PACKET_HEADER_BYTES > end) {
+          const rem = end - cur; if (cap > 0 && rem > cap) return { status: 'too-large', consumedBytes: consumed };
+          const st = writeRingSlice(ring, u8.subarray(cur, end), consumed);
+          if (st !== 'ok') { if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: st, consumedBytes: consumed }; }
+          consumed += rem; cur = end; break;
+        }
+        const op = rU16(u8, cur), fl = rU16(u8, cur + 2), pay = rU32(u8, cur + 4), pktTot = GPU_PACKET_HEADER_BYTES + pay;
+        if (cur + pktTot > end) {
+          const rem = end - cur; if (cap > 0 && rem > cap) return { status: 'too-large', consumedBytes: consumed };
+          const st = writeRingSlice(ring, u8.subarray(cur, end), consumed);
+          if (st !== 'ok') { if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: st, consumedBytes: consumed }; }
+          consumed += rem; cur = end; break;
+        }
+        if (cap > 0 && pktTot > cap) {
+          if (op === GPU_OPCODE_WRITE_BUFFER && pay >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES) {
+            const sr = writeRingSplitWriteBuffer(ring, u8, cur, fl, pay, cap, consumed);
+            if (sr.status !== 'ok') { if (sr.status === 'shutdown') sabRingShutdownFallbacks += 1; else if (sr.status === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: sr.status, consumedBytes: consumed, partialWriteBuffer: sr.written > 0 }; }
+            consumed += pktTot; cur += pktTot; continue;
+          }
+          return { status: 'too-large', consumedBytes: consumed };
+        }
+        let gEnd = cur + pktTot, gPres = op === GPU_OPCODE_PRESENT;
+        while (gEnd + GPU_PACKET_HEADER_BYTES <= end) {
+          const nOp = rU16(u8, gEnd), nTot = GPU_PACKET_HEADER_BYTES + rU32(u8, gEnd + 4);
+          if (gEnd + nTot > end || gEnd - cur + nTot > tgtCap) break;
+          if (nOp === GPU_OPCODE_PRESENT) gPres = true;
+          gEnd += nTot;
+        }
+        const hadFp = firstPresentEmitted, st = writeRingSlice(ring, u8.subarray(cur, gEnd), consumed);
+        if (st !== 'ok') { if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: st, consumedBytes: consumed }; }
+        consumed += gEnd - cur; cur = gEnd; if (gPres || (!hadFp && firstPresentEmitted)) sawPresent = true;
+        pokeDrain(gPres, consumed);
+      }
+      sabRingSubmits += 1; pokeDrain(sawPresent, consumed); return { status: 'ok', consumedBytes: consumed };
+    } finally { if (consumed > 0 && consumed < totalLen) pokeDrain(sawPresent, consumed); unlockRing(ring); }
   }
   function host_wgpu_submit(ptr, len) {
     const buf = activeBuffer();
@@ -2049,34 +2327,39 @@ function createHostImports(options = {}) {
     }
     if (byteLength === 0) { if (wgpuSubmitFn) wgpuSubmitFn(new Uint8Array(0)); return; }
     const heapU8 = new Uint8Array(buf);
-    if (gpuRing) {
-      const slice = heapU8.subarray(byteOffset, byteOffset + byteLength);
-      let ok = false;
-      try {
-        const r = typeof gpuRing.writeBytes === 'function' ? gpuRing.writeBytes(slice) : gpuRing.tryWrite(slice);
-        ok = r === true || (typeof r === 'number' && r === byteLength);
-      } catch {}
-      if (ok) { sabRingSubmits += 1; if (!firstPresentEmitted) emitFirstPresent(slice, inspectGpuPacketBatchForPresent(slice)); return; }
+    let submitOffset = byteOffset, submitLength = byteLength, sabReason = 'no-sab-ring';
+    if (activeGpuRing) {
+      const rr = submitViaGpuRing(activeGpuRing, heapU8, submitOffset, submitLength);
+      if (rr.status === 'ok') return;
+      sabReason = `sab-${rr.status}`;
+      if (rr.consumedBytes > 0) { submitOffset += rr.consumedBytes; submitLength -= rr.consumedBytes; if (submitLength <= 0) return; }
+      if (rr.partialWriteBuffer === true || !wgpuSubmitFn) {
+        if (rr.partialWriteBuffer === true || rr.status !== 'shutdown') {
+          droppedSubmits += 1; droppedBytesTotal += submitLength;
+          notifyOom({ recovered: false, byteLength, chunks: 0, droppedBytes: submitLength, wasmMemBytes: buf.byteLength, reason: sabReason });
+        }
+        return;
+      }
     }
     const proactiveCap = oomPressureCooldown > 0 ? oomChunkBytes : maxSingleSubmitBytes;
-    if (wgpuSubmitFn && proactiveCap > 0 && byteLength > proactiveCap && canSplitBatch(heapU8, byteOffset, byteLength, oomChunkBytes)) {
+    if (wgpuSubmitFn && proactiveCap > 0 && submitLength > proactiveCap && canSplitBatch(heapU8, submitOffset, submitLength, oomChunkBytes)) {
       const allowPool = oomPressureCooldown === 0;
       if (oomPressureCooldown > 0) oomPressureCooldown -= 1;
-      const sp = submitChunked(heapU8, byteOffset, byteLength, oomChunkBytes, allowPool, false);
+      const sp = submitChunked(heapU8, submitOffset, submitLength, oomChunkBytes, allowPool, false);
       if (sp.ok) { chunkedSubmits += 1; chunksEmitted += sp.chunks; return; }
       oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS; droppedSubmits += 1; droppedBytesTotal += sp.droppedBytes;
-      notifyOom({ recovered: false, byteLength, chunks: sp.chunks, droppedBytes: sp.droppedBytes, wasmMemBytes: buf.byteLength });
-      if (throwOnUnrecoverableOom && sp.error) rethrowArrayBufferOom(sp.error, 'host_wgpu_submit', byteLength, buf.byteLength);
+      notifyOom({ recovered: false, byteLength, chunks: sp.chunks, droppedBytes: sp.droppedBytes, wasmMemBytes: buf.byteLength, reason: sabReason });
+      if (throwOnUnrecoverableOom && sp.error) rethrowArrayBufferOom(sp.error, 'host_wgpu_submit', submitLength, buf.byteLength);
       return;
     }
-    const eligible = isPoolEligible(byteLength);
-    let targetBuf = eligible ? cmdBufferPool.acquire(byteLength) : null, oomErr = null, poolCleared = false;
+    const eligible = isPoolEligible(submitLength);
+    let targetBuf = eligible ? cmdBufferPool.acquire(submitLength) : null, oomErr = null, poolCleared = false;
     if (!targetBuf) {
-      try { targetBuf = eligible ? new ArrayBuffer(byteLength) : copyMemoryBytes(buf, byteOffset, byteLength).buffer; } catch (err) {
+      try { targetBuf = eligible ? new ArrayBuffer(submitLength) : copyMemoryBytes(buf, submitOffset, submitLength).buffer; } catch (err) {
         if (!isRangeErrorLike(err) || /^Wasm memory read out of bounds/i.test(err.message || '')) throw err;
         if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
           cmdBufferPool.clear(); poolCleared = true;
-          try { targetBuf = eligible ? new ArrayBuffer(byteLength) : copyMemoryBytes(buf, byteOffset, byteLength).buffer; } catch (retryErr) {
+          try { targetBuf = eligible ? new ArrayBuffer(submitLength) : copyMemoryBytes(buf, submitOffset, submitLength).buffer; } catch (retryErr) {
             if (!isRangeErrorLike(retryErr)) throw retryErr;
             oomErr = retryErr;
           }
@@ -2084,23 +2367,23 @@ function createHostImports(options = {}) {
       }
     }
     if (targetBuf) {
-      const view = new Uint8Array(targetBuf, 0, byteLength);
-      if (eligible) view.set(heapU8.subarray(byteOffset, byteOffset + byteLength));
-      dispatchChunk(view, targetBuf, byteLength, eligible);
+      const view = new Uint8Array(targetBuf, 0, submitLength);
+      if (eligible) view.set(heapU8.subarray(submitOffset, submitOffset + submitLength));
+      dispatchChunk(view, targetBuf, submitLength, eligible);
       return;
     }
-    if (!wgpuSubmitFn) rethrowArrayBufferOom(oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+    if (!wgpuSubmitFn) rethrowArrayBufferOom(oomErr, 'host_wgpu_submit', submitLength, buf.byteLength);
     oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS;
-    const chunkTarget = Math.min(oomChunkBytes, Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, byteLength >>> 1));
-    const res = submitChunked(heapU8, byteOffset, byteLength, chunkTarget, false, poolCleared);
+    const chunkTarget = Math.min(oomChunkBytes, Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, submitLength >>> 1));
+    const res = submitChunked(heapU8, submitOffset, submitLength, chunkTarget, false, poolCleared);
     if (res.ok) {
       oomRecoveries += 1; chunkedSubmits += 1; chunksEmitted += res.chunks;
-      notifyOom({ recovered: true, byteLength, chunks: res.chunks, droppedBytes: 0, wasmMemBytes: buf.byteLength });
+      notifyOom({ recovered: true, byteLength, chunks: res.chunks, droppedBytes: 0, wasmMemBytes: buf.byteLength, reason: sabReason });
       return;
     }
     droppedSubmits += 1; droppedBytesTotal += res.droppedBytes;
-    notifyOom({ recovered: false, byteLength, chunks: res.chunks, droppedBytes: res.droppedBytes, wasmMemBytes: buf.byteLength });
-    if (throwOnUnrecoverableOom) rethrowArrayBufferOom(res.error || oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+    notifyOom({ recovered: false, byteLength, chunks: res.chunks, droppedBytes: res.droppedBytes, wasmMemBytes: buf.byteLength, reason: sabReason });
+    if (throwOnUnrecoverableOom) rethrowArrayBufferOom(res.error || oomErr, 'host_wgpu_submit', submitLength, buf.byteLength);
   }
 
   function host_httpfs_open(ptr, len) {
@@ -2219,12 +2502,18 @@ function createHostImports(options = {}) {
   };
 
   return {
-    env, userdata,
+    env, userdata, fallbackChunkPool,
     getMemory() { return getMemory ? getMemory() || currentMemory : currentMemory; },
     setMemory(mem) { currentMemory = mem || null; },
     setHttpfsClient(client) { currentHttpfsClient = client || null; },
+    setGpuRing(ringOrSab, lockSab = null) {
+      activeGpuRing = normRing(ringOrSab, lockSab);
+      activeGpuRingLockI32 = isSharedArrayBuffer(lockSab) && lockSab.byteLength >= 4 ? new Int32Array(lockSab, 0, 1) : null;
+      return Boolean(activeGpuRing);
+    },
+    getGpuRing() { return activeGpuRing; },
     getWgpuSubmitStats() {
-      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, oomPressureCooldown };
+      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
     },
   };
 }
@@ -3340,229 +3629,66 @@ function safeDestroyHttpfsClient(client) {
  * - Installs the `WebAssembly.Instance` host-import shim BEFORE `importScripts(runtimeScriptUrl)`.
  */
 function bootstrapEmscriptenPthreadWorker(options = {}) {
-  const scope =
-    options.scope ||
-    (typeof self !== 'undefined' ? self : typeof globalThis !== 'undefined' ? globalThis : null);
-  const importScriptsFn =
-    typeof options.importScriptsFn === 'function'
-      ? options.importScriptsFn
-      : typeof importScripts === 'function'
-        ? importScripts
-        : null;
-  const runtimeScriptUrl =
-    typeof options.runtimeScriptUrl === 'string' && options.runtimeScriptUrl.trim().length > 0
-      ? options.runtimeScriptUrl.trim()
-      : DEFAULT_RUNTIME_SCRIPT_RELATIVE;
-  const scopeLocationHref =
-    typeof options.locationHref === 'string' && options.locationHref.trim().length > 0
-      ? options.locationHref.trim()
-      : scope && scope.location && typeof scope.location.href === 'string'
-        ? scope.location.href
-        : '';
-  const resolvedRuntimeScriptUrl = resolveRuntimeScriptUrl(
-    runtimeScriptUrl === DEFAULT_RUNTIME_SCRIPT_RELATIVE ? undefined : runtimeScriptUrl,
-    scopeLocationHref,
-  );
-  const BroadcastChannelCtor =
-    options.BroadcastChannelCtor !== undefined
-      ? options.BroadcastChannelCtor
-      : scope && typeof scope.BroadcastChannel === 'function'
-        ? scope.BroadcastChannel
-        : typeof BroadcastChannel === 'function'
-          ? BroadcastChannel
-          : null;
-  const mailboxApi =
-    options.httpfsMailboxApi !== undefined
-      ? options.httpfsMailboxApi
-      : (scope && scope.PlayGta6HttpfsMailbox) ||
-        (typeof globalThis !== 'undefined' && globalThis.PlayGta6HttpfsMailbox) ||
-        null;
-
-  let txPort = null;
-  let txPortClosed = false;
-  let txPortRecycleArmed = false;
+  const scope = options.scope || (typeof self !== 'undefined' ? self : typeof globalThis !== 'undefined' ? globalThis : null);
+  const importScriptsFn = typeof options.importScriptsFn === 'function' ? options.importScriptsFn : typeof importScripts === 'function' ? importScripts : null;
+  const runtimeScriptUrl = typeof options.runtimeScriptUrl === 'string' && options.runtimeScriptUrl.trim().length > 0 ? options.runtimeScriptUrl.trim() : DEFAULT_RUNTIME_SCRIPT_RELATIVE;
+  const scopeLocationHref = typeof options.locationHref === 'string' && options.locationHref.trim().length > 0 ? options.locationHref.trim() : (scope && scope.location && typeof scope.location.href === 'string' ? scope.location.href : '');
+  const resolvedRuntimeScriptUrl = resolveRuntimeScriptUrl(runtimeScriptUrl === DEFAULT_RUNTIME_SCRIPT_RELATIVE ? undefined : runtimeScriptUrl, scopeLocationHref);
+  const BroadcastChannelCtor = options.BroadcastChannelCtor !== undefined ? options.BroadcastChannelCtor : (scope && typeof scope.BroadcastChannel === 'function' ? scope.BroadcastChannel : typeof BroadcastChannel === 'function' ? BroadcastChannel : null);
+  const mailboxApi = options.httpfsMailboxApi !== undefined ? options.httpfsMailboxApi : ((scope && scope.PlayGta6HttpfsMailbox) || (typeof globalThis !== 'undefined' && globalThis.PlayGta6HttpfsMailbox) || null);
+  let txPort = null, txPortClosed = false, txPortRecycleArmed = false;
   const cmdBufferPool = createWarmCmdBufferPool();
-
   const onTxPortMessage = (ev) => {
     const msg = ev && ev.data !== undefined ? ev.data : ev;
-    if (
-      msg &&
-      typeof msg === 'object' &&
-      msg.type === PTHREAD_TX_MSG_RECYCLE_CMD_BUFFER &&
-      msg.cmdBuffer
-    ) {
-      cmdBufferPool.recycle(msg.cmdBuffer);
-    }
+    if (msg && typeof msg === 'object' && msg.type === PTHREAD_TX_MSG_RECYCLE_CMD_BUFFER && msg.cmdBuffer) cmdBufferPool.recycle(msg.cmdBuffer);
   };
-
   const armTxPortRecycle = (port) => {
-    if (!port || txPortRecycleArmed) {
-      return;
-    }
+    if (!port || txPortRecycleArmed) return;
     txPortRecycleArmed = true;
-    try {
-      port.onmessage = onTxPortMessage;
-    } catch {
-      // Non-fatal if a mock port exposes read-only onmessage.
-    }
-    if (typeof port.unref === 'function') {
-      try {
-        port.unref();
-      } catch {
-        // Ignore unref failures on non-Node MessagePort implementations.
-      }
-    }
+    try { port.onmessage = onTxPortMessage; } catch {}
+    if (typeof port.unref === 'function') { try { port.unref(); } catch {} }
   };
-
   const closeTxPort = () => {
-    const port = txPort;
-    txPort = null;
-    txPortClosed = true;
-    if (port && txPortRecycleArmed) {
-      try {
-        port.onmessage = null;
-      } catch {
-        // Ignore errors clearing MessagePort handler.
-      }
-    }
-    txPortRecycleArmed = false;
-    closeMessagePort(port);
+    const port = txPort; txPort = null; txPortClosed = true;
+    if (port && txPortRecycleArmed) { try { port.onmessage = null; } catch {} }
+    txPortRecycleArmed = false; closeMessagePort(port);
   };
-
   const attachTxPort = (port) => {
-    if (!port || typeof port.postMessage !== 'function') {
-      return false;
-    }
-    if (txPort === port) {
-      txPortClosed = false;
-      return true;
-    }
-    if (txPort && txPort !== port) {
-      if (txPortRecycleArmed) {
-        try {
-          txPort.onmessage = null;
-        } catch {
-          // Ignore errors clearing previous MessagePort handler.
-        }
-      }
-      closeMessagePort(txPort);
-    }
-    txPort = port;
-    txPortClosed = false;
-    txPortRecycleArmed = false;
-    return true;
+    if (!port || typeof port.postMessage !== 'function') return false;
+    if (txPort === port) { txPortClosed = false; return true; }
+    if (txPort && txPort !== port) { if (txPortRecycleArmed) { try { txPort.onmessage = null; } catch {} } closeMessagePort(txPort); }
+    txPort = port; txPortClosed = false; txPortRecycleArmed = false; return true;
   };
-
-  if (options.txPort) {
-    attachTxPort(options.txPort);
-  }
-
+  if (options.txPort) attachTxPort(options.txPort);
   let lastPthreadFaultRecord = null;
-  const pthreadConsoleObj =
-    options.console && typeof options.console.error === 'function'
-      ? options.console
-      : scope && scope.console && typeof scope.console.error === 'function'
-        ? scope.console
-        : typeof console !== 'undefined'
-          ? console
-          : null;
-  const pthreadWorkerName =
-    scope && typeof scope.name === 'string' && scope.name.length > 0
-      ? scope.name
-      : EMSCRIPTEN_PTHREAD_WORKER_NAME;
-
+  const pthreadConsoleObj = (options.console && typeof options.console.error === 'function') ? options.console : (scope && scope.console && typeof scope.console.error === 'function') ? scope.console : (typeof console !== 'undefined' ? console : null);
+  const pthreadWorkerName = scope && typeof scope.name === 'string' && scope.name.length > 0 ? scope.name : EMSCRIPTEN_PTHREAD_WORKER_NAME;
   const pthreadReport = (label) => {
     const payload = { label };
     if (isFaultRecordLine(label)) {
       const faultRecord = parseFaultRecordLine(label);
-      if (faultRecord) {
-        lastPthreadFaultRecord = faultRecord;
-        if (scope && typeof scope === 'object') {
-          try {
-            scope.__playgta6LastFaultRecord = cloneFaultRecord(faultRecord);
-          } catch {
-            // Ignore non-writable scope property.
-          }
-        }
-      }
-      // Emit synchronously to console.error BEFORE std::abort() can tear down the pthread worker
-      // so Chrome CDP captures the complete [fault-record] line even if IPC ports close immediately.
+      if (faultRecord) { lastPthreadFaultRecord = faultRecord; if (scope && typeof scope === 'object') { try { scope.__playgta6LastFaultRecord = cloneFaultRecord(faultRecord); } catch {} } }
       emitFaultRecordConsoleError(label, pthreadConsoleObj);
-      // Deliver directly over BroadcastChannel('game-progress') so main-thread BootTracer receives
-      // [fault-record] immediately even if coordinator txPort is closed on worker error/abort.
-      const broadcastSent = postBroadcastOnce(
-        BroadcastChannelCtor,
-        PROGRESS_CHANNEL_NAME,
-        payload,
-      );
+      const broadcastSent = postBroadcastOnce(BroadcastChannelCtor, PROGRESS_CHANNEL_NAME, payload);
       let txSent = false;
       if (txPort && !txPortClosed) {
-        try {
-          txPort.postMessage({
-            type: PTHREAD_TX_MSG_FAULT_RECORD,
-            faultRecord: faultRecord ? cloneFaultRecord(faultRecord) : null,
-            label,
-            rawLine: label,
-            workerName: pthreadWorkerName,
-            broadcastSent,
-            consoleEmitted: true,
-          });
-          txSent = true;
-        } catch {
-          closeTxPort();
-        }
+        try { txPort.postMessage({ type: PTHREAD_TX_MSG_FAULT_RECORD, faultRecord: faultRecord ? cloneFaultRecord(faultRecord) : null, label, rawLine: label, workerName: pthreadWorkerName, broadcastSent, consoleEmitted: true }); txSent = true; } catch { closeTxPort(); }
       }
       return broadcastSent || txSent;
     }
-    if (txPort && !txPortClosed) {
-      try {
-        txPort.postMessage({ type: PTHREAD_TX_MSG_PROGRESS, payload });
-        return true;
-      } catch {
-        closeTxPort();
-      }
-    }
+    if (txPort && !txPortClosed) { try { txPort.postMessage({ type: PTHREAD_TX_MSG_PROGRESS, payload }); return true; } catch { closeTxPort(); } }
     return postBroadcastOnce(BroadcastChannelCtor, PROGRESS_CHANNEL_NAME, payload);
   };
-
-  const pthreadLocateFile = createRuntimeLocateFile(
-    resolvedRuntimeScriptUrl,
-    options.locateFileBase,
-    {
-      reportFn: pthreadReport,
-      sideModuleNames: sanitizeSideModuleUrls(options.sideModuleUrls),
-    },
-  );
-
-  // Ensure Emscripten's pthread bootstrap resolves side modules (`guest_part_*.wasm`)
-  // relative to `dist/` even if the worker's `self.location.href` is `loader.js`.
-  let installedScopeModule = false;
-  let installedLocateFileOnModule = false;
-  let installedMainScriptOnModule = false;
+  const pthreadLocateFile = createRuntimeLocateFile(resolvedRuntimeScriptUrl, options.locateFileBase, { reportFn: pthreadReport, sideModuleNames: sanitizeSideModuleUrls(options.sideModuleUrls) });
+  let installedScopeModule = false, installedLocateFileOnModule = false, installedMainScriptOnModule = false;
   if (scope && typeof scope === 'object') {
-    if (!scope.Module || typeof scope.Module !== 'object') {
-      scope.Module = {
-        locateFile: pthreadLocateFile,
-        mainScriptUrlOrBlob: resolvedRuntimeScriptUrl,
-      };
-      installedScopeModule = true;
-    } else {
-      if (typeof scope.Module.locateFile !== 'function') {
-        scope.Module.locateFile = pthreadLocateFile;
-        installedLocateFileOnModule = true;
-      }
-      if (!scope.Module.mainScriptUrlOrBlob) {
-        scope.Module.mainScriptUrlOrBlob = resolvedRuntimeScriptUrl;
-        installedMainScriptOnModule = true;
-      }
+    if (!scope.Module || typeof scope.Module !== 'object') { scope.Module = { locateFile: pthreadLocateFile, mainScriptUrlOrBlob: resolvedRuntimeScriptUrl }; installedScopeModule = true; }
+    else {
+      if (typeof scope.Module.locateFile !== 'function') { scope.Module.locateFile = pthreadLocateFile; installedLocateFileOnModule = true; }
+      if (!scope.Module.mainScriptUrlOrBlob) { scope.Module.mainScriptUrlOrBlob = resolvedRuntimeScriptUrl; installedMainScriptOnModule = true; }
     }
   }
-
-  let pthreadHttpfsClient = null;
-  let attachedHttpfsSab = null;
-  let attachedHttpfsSabs = null;
-  let attachedHttpfsPreferredLane = 0;
-  let httpfsChannel = null;
+  let pthreadHttpfsClient = null, attachedHttpfsSab = null, attachedHttpfsSabs = null, attachedHttpfsPreferredLane = 0, httpfsChannel = null;
 
   const pthreadSharedModulesByName = new Map();
   const pthreadSharedModulesList = [];
@@ -3628,13 +3754,21 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     closeBroadcastChannel(ch);
   };
 
+  const notifyPthreadGpuRingDrain = (info) => {
+    if (!txPort || txPortClosed) return;
+    try { txPort.postMessage(info && info.hasPresent === true ? { type: PTHREAD_TX_MSG_WGPU_RING_DRAIN, hasPresent: true } : { type: PTHREAD_TX_MSG_WGPU_RING_DRAIN }); } catch { closeTxPort(); }
+  };
   const hostImports = createHostImports({
     log: (msg) => pthreadReport(`[wasm] ${msg}`),
     report: () => {},
     cmdBufferPool,
-    gpuRing: options.gpuRing || null,
+    gpuRing: options.gpuRing || options.gpuRingSab || null,
+    gpuRingLockSab: options.gpuRingLockSab || null,
+    onSabRingDrainNeeded: notifyPthreadGpuRingDrain,
+    sabRingWaitStepMs: options.sabRingWaitStepMs,
+    sabRingWaitDeadlineMs: options.sabRingWaitDeadlineMs,
     maxSingleSubmitBytes: Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes >= 0 ? options.maxSingleSubmitBytes : WGPU_CMD_PROACTIVE_SPLIT_BYTES,
-    onWgpuSubmitOom: (d) => { if (d && !d.recovered) pthreadReport(`[wgpu-submit-oom] dropped bytes=${d.byteLength} chunks=${d.chunks} droppedBytes=${d.droppedBytes} wasmMemBytes=${d.wasmMemBytes}`); },
+    onWgpuSubmitOom: (d) => { if (d && !d.recovered) pthreadReport(`[wgpu-submit-oom] dropped bytes=${d.byteLength} chunks=${d.chunks} droppedBytes=${d.droppedBytes} wasmMemBytes=${d.wasmMemBytes}${d.reason ? ` reason=${d.reason}` : ''}`); },
     wgpuSubmit: (bytes, meta) => {
       const hasRecyclableMeta = Boolean(meta && meta.recycleBuffer === true && isTransferableArrayBuffer(meta.cmdBuffer) && typeof meta.byteLength === 'number' && cmdBufferPool.isEligibleSize(meta.cmdBuffer.byteLength));
       const cmdBuffer = hasRecyclableMeta ? meta.cmdBuffer : toTransferableArrayBuffer(bytes);
@@ -3708,6 +3842,10 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     }
     if (msg.__playgta6_tx_port) {
       attachTxPort(msg.__playgta6_tx_port);
+      handled = true;
+    }
+    if (msg.__playgta6_gpu_ring_sab) {
+      hostImports.setGpuRing(msg.__playgta6_gpu_ring_sab, msg.__playgta6_gpu_ring_lock_sab || null);
       handled = true;
     }
     if (msg.__playgta6_shared_modules) {
@@ -3826,6 +3964,7 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     getHttpfsSabs: () => (attachedHttpfsSabs ? attachedHttpfsSabs.slice() : attachedHttpfsSab ? [attachedHttpfsSab] : []),
     getHttpfsClient: () => pthreadHttpfsClient,
     attachTxPort, hasTxPort: () => Boolean(txPort && !txPortClosed),
+    attachGpuRing: (r, l) => hostImports.setGpuRing(r, l), hasGpuRing: () => Boolean(hostImports.getGpuRing()),
     getLastFaultRecord: () => (lastPthreadFaultRecord ? cloneFaultRecord(lastPthreadFaultRecord) : null),
     getSharedModules: () => pthreadSharedModulesList.slice(),
     getSharedModuleByName: (name) => pthreadSharedModulesByName.get(normalizeSharedModuleName(name)) || null,
@@ -3833,10 +3972,12 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     getSharedModuleDirectHits: () => pthreadSharedModuleDirectHits,
     getSharedModuleMisses: () => pthreadSharedModuleMisses,
     getWgpuSubmitStats: () => hostImports.getWgpuSubmitStats(),
-    cmdBufferPool,
+    cmdBufferPool, fallbackChunkPool: hostImports.fallbackChunkPool,
     channels: { progress: null, wgpu: null, get httpfs() { return httpfsChannel; }, get txPort() { return txPort; } },
     cleanup() {
       restoreWasmInstance(); closeTxPort(); cmdBufferPool.clear();
+      if (hostImports && hostImports.fallbackChunkPool) hostImports.fallbackChunkPool.clear();
+      if (hostImports && typeof hostImports.setGpuRing === 'function') hostImports.setGpuRing(null);
       pthreadSharedModulesByName.clear(); pthreadSharedModulesSet.clear(); pthreadSharedModulesList.length = 0;
       safeDestroyHttpfsClient(pthreadHttpfsClient);
       attachedHttpfsSab = null; attachedHttpfsSabs = null; attachedHttpfsPreferredLane = 0; pthreadHttpfsClient = null;
@@ -4478,7 +4619,7 @@ function isPthreadPostLoadMessage(msg) {
 }
 
 function isPthreadBootstrapControlMessage(msg) {
-  if (msg && typeof msg === 'object' && (msg.__playgta6_httpfs_sabs || msg.__playgta6_httpfs_lane_sab)) return true;
+  if (msg && typeof msg === 'object' && (msg.__playgta6_httpfs_sabs || msg.__playgta6_httpfs_lane_sab || msg.__playgta6_gpu_ring_sab || msg.__playgta6_gpu_ring_lock_sab)) return true;
   return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadBootstrapControlMessage(msg) : false;
 }
 
@@ -4514,6 +4655,7 @@ function createPthreadPoolCoordinator(options = {}) {
     isActiveTxPort: () => false,
     getWorkerHttpfsLane: () => null,
     resetHttpfsLaneCursor() {},
+    broadcastGpuRing: () => 0,
   };
 }
 
@@ -5146,6 +5288,9 @@ function handlePthreadWgpuSubmit(data, options = {}) {
       _inFlightGpuPresents += 1;
     }
     try {
+      if (coordinatorGpuRingAttached && coordinatorGpuRing && coordinatorGpuRing.availableBytes() > 0) {
+        gpuWorker.postMessage({ type: 'drain-ring' });
+      }
       gpuWorker.postMessage(gpuMsg, [transferBuf]);
     } catch (err) {
       if (batchInfo.hasPresent) {
@@ -5167,6 +5312,21 @@ function handlePthreadTxMessage(data, _workerName, sourcePort) {
   }
   if (data.type === PTHREAD_TX_MSG_WGPU_SUBMIT) {
     return handlePthreadWgpuSubmit(data, { ownedArrayBuffer: true, sourcePort });
+  }
+  if (data.type === PTHREAD_TX_MSG_WGPU_RING_DRAIN) {
+    if (data.hasPresent === true && !coordinatorFirstPresentEmitted) {
+      coordinatorFirstPresentEmitted = true;
+      if (activeCoordinatorModuleConfig && typeof activeCoordinatorModuleConfig.notifyGuestMilestone === 'function') {
+        try { activeCoordinatorModuleConfig.notifyGuestMilestone('first_present'); } catch {}
+      }
+      report('[boot] FIRST_PRESENT');
+    }
+    if (gpuWorker && typeof gpuWorker.postMessage === 'function') {
+      attachActiveCoordinatorGuestMemory();
+      try { gpuWorker.postMessage({ type: 'drain-ring' }); } catch {}
+      return true;
+    }
+    return false;
   }
   if (data.type === PTHREAD_TX_MSG_FAULT_RECORD) {
     const rawLine =
@@ -5259,6 +5419,8 @@ function emitPthreadTelemetry(force = false, telemetryOverride = null, hydrated 
 const coordinatorPthreadPool = createPthreadPoolCoordinator({
   getHttpfsMailboxSab: () => httpfsMailboxSab,
   getHttpfsMailboxSabs: () => httpfsMailboxSabs,
+  getGpuRingSab: () => (coordinatorGpuRingAttached ? coordinatorGpuRingSab : null),
+  getGpuRingLockSab: () => (coordinatorGpuRingAttached ? coordinatorGpuRingLockSab : null),
   getSharedModules: () => coordinatorSharedWasmModules.getSharedModulesArray(),
   getSharedModuleNames: () => coordinatorSharedWasmModules.getSharedModuleNames(),
   onPthreadTxMessage: handlePthreadTxMessage,
@@ -6302,179 +6464,71 @@ if (typeof self !== 'undefined') {
       return;
     }
     if (
-      (msg.attachRing ||
-        msg.drainRing ||
-        msg.type === 'attach-ring' ||
-        msg.type === 'drain-ring') &&
-      gpuWorker &&
-      typeof gpuWorker.postMessage === 'function'
+      (msg.attachRing || msg.drainRing || msg.type === 'attach-ring' || msg.type === 'drain-ring') &&
+      gpuWorker && typeof gpuWorker.postMessage === 'function'
     ) {
+      if ((msg.attachRing || msg.type === 'attach-ring') && isSharedArrayBuffer(msg.ringSab)) {
+        const extProd = createSabGpuRingProducer(msg.ringSab, msg.lockSab || null);
+        if (extProd) { coordinatorGpuRingSab = msg.ringSab; coordinatorGpuRingLockSab = msg.lockSab || null; coordinatorGpuRing = extProd; }
+      }
       attachActiveCoordinatorGuestMemory();
       gpuWorker.postMessage(msg);
       return;
     }
 
     if (!msg.canvas) {
-      if (msg.type === 'audio-teardown') {
-        teardownCoordinatorAudioWorker({ sendStop: true, terminate: true, destroyBridge: false });
-        return;
-      }
+      if (msg.type === 'audio-teardown') { teardownCoordinatorAudioWorker({ sendStop: true, terminate: true, destroyBridge: false }); return; }
       if (msg.type === 'teardown' || msg.type === 'destroy') {
-        stopWasmLinearMemoryHeartbeat();
-        restoreCoordinatorSharedModuleShim();
-        resetGpuPresentBackpressure({ resetCounters: true });
-        if (activeCoordinatorPipelineDumpSyncer) {
-          try {
-            activeCoordinatorPipelineDumpSyncer.stop().catch(() => {});
-          } catch {
-            // Ignore pipeline dump syncer teardown errors.
-          }
-          activeCoordinatorPipelineDumpSyncer = null;
-        }
-        if (activeCoordinatorSaveSyncController) {
-          try {
-            activeCoordinatorSaveSyncController.stop().catch(() => {});
-          } catch {
-            // Ignore save sync teardown errors.
-          }
-          activeCoordinatorSaveSyncController = null;
-        }
-        coordinatorPthreadPool.closeTxPorts();
-        coordinatorActivePthreadWorkers.clear();
-        releasePreloadedWireBytes();
-        resetPthreadTelemetryEmitter();
-        coordinatorSharedWasmModules.clear();
-        if (activeCoordinatorInputBridge) {
-          try {
-            activeCoordinatorInputBridge.stop();
-          } catch {
-            // Ignore input bridge teardown errors.
-          }
-          activeCoordinatorInputBridge = null;
-        }
+        stopWasmLinearMemoryHeartbeat(); restoreCoordinatorSharedModuleShim(); resetGpuPresentBackpressure({ resetCounters: true }); shutdownCoordinatorGpuRing();
+        if (activeCoordinatorPipelineDumpSyncer) { try { activeCoordinatorPipelineDumpSyncer.stop().catch(() => {}); } catch {} activeCoordinatorPipelineDumpSyncer = null; }
+        if (activeCoordinatorSaveSyncController) { try { activeCoordinatorSaveSyncController.stop().catch(() => {}); } catch {} activeCoordinatorSaveSyncController = null; }
+        coordinatorPthreadPool.closeTxPorts(); coordinatorActivePthreadWorkers.clear(); releasePreloadedWireBytes(); resetPthreadTelemetryEmitter(); coordinatorSharedWasmModules.clear();
+        if (activeCoordinatorInputBridge) { try { activeCoordinatorInputBridge.stop(); } catch {} activeCoordinatorInputBridge = null; }
         if (activeCoordinatorModuleConfig) {
-          try {
-            if (typeof activeCoordinatorModuleConfig.destroy === 'function') {
-              activeCoordinatorModuleConfig.destroy();
-            } else if (typeof activeCoordinatorModuleConfig.resetAudioRingAttachment === 'function') {
-              activeCoordinatorModuleConfig.resetAudioRingAttachment();
-            }
-          } catch {
-            // Ignore module config teardown errors.
-          }
+          try { if (typeof activeCoordinatorModuleConfig.destroy === 'function') activeCoordinatorModuleConfig.destroy(); else if (typeof activeCoordinatorModuleConfig.resetAudioRingAttachment === 'function') activeCoordinatorModuleConfig.resetAudioRingAttachment(); } catch {}
         }
-        activeCoordinatorRuntimeModule = null;
-        activeCoordinatorModuleConfig = null;
-        configuredBcpackTables = null;
-        pendingBcpackTablesBytes = null;
-        safeDestroyHttpfsClient(httpfsClient);
-        httpfsClient = null;
-        httpfsMailboxSab = null;
-        httpfsMailboxSabs = [];
-        nextHttpfsBroadcastLane = 0;
-        ioWorkerMailboxAttached = false;
-        ioWorkerMailboxLanes = 0;
-        lastIoWorkerStats = null;
-        lastIoStatsPollMs = 0;
-        teardownCoordinatorAudioWorker({
-          sendStop: true,
-          terminate: true,
-          destroyBridge: msg.type === 'destroy',
-        });
+        activeCoordinatorRuntimeModule = null; activeCoordinatorModuleConfig = null; configuredBcpackTables = null; pendingBcpackTablesBytes = null;
+        safeDestroyHttpfsClient(httpfsClient); httpfsClient = null; httpfsMailboxSab = null; httpfsMailboxSabs = []; nextHttpfsBroadcastLane = 0;
+        ioWorkerMailboxAttached = false; ioWorkerMailboxLanes = 0; lastIoWorkerStats = null; lastIoStatsPollMs = 0;
+        teardownCoordinatorAudioWorker({ sendStop: true, terminate: true, destroyBridge: msg.type === 'destroy' });
         return;
       }
-      if (isAudioContextStateMessage(msg)) {
-        coordinatorAudioBridge.handleAudioContextState(msg);
-        return;
-      }
-      if (isAudioRingSabMessage(msg)) {
-        coordinatorAudioBridge.handleAttachRingSab(msg);
-        return;
-      }
+      if (isAudioContextStateMessage(msg)) { coordinatorAudioBridge.handleAudioContextState(msg); return; }
+      if (isAudioRingSabMessage(msg)) { coordinatorAudioBridge.handleAttachRingSab(msg); return; }
       return;
     }
-    resetLastFaultRecord();
-    stopWasmLinearMemoryHeartbeat();
-    restoreCoordinatorSharedModuleShim();
-    resetGpuPresentBackpressure({
-      resetCounters: true,
-      maxInFlightPresents:
-        msg.maxInFlightPresents !== undefined
-          ? msg.maxInFlightPresents
-          : DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS,
-    });
-    coordinatorPthreadPool.closeTxPorts();
-    resetPthreadTelemetryEmitter();
-    if (activeCoordinatorInputBridge) {
-      try {
-        activeCoordinatorInputBridge.stop();
-      } catch {
-        // Ignore teardown errors when re-initializing workers.
-      }
-      activeCoordinatorInputBridge = null;
-    }
+    resetLastFaultRecord(); stopWasmLinearMemoryHeartbeat(); restoreCoordinatorSharedModuleShim(); shutdownCoordinatorGpuRing();
+    resetGpuPresentBackpressure({ resetCounters: true, maxInFlightPresents: msg.maxInFlightPresents !== undefined ? msg.maxInFlightPresents : DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS });
+    coordinatorPthreadPool.closeTxPorts(); resetPthreadTelemetryEmitter();
+    if (activeCoordinatorInputBridge) { try { activeCoordinatorInputBridge.stop(); } catch {} activeCoordinatorInputBridge = null; }
     if (activeCoordinatorModuleConfig) {
-      try {
-        if (typeof activeCoordinatorModuleConfig.destroy === 'function') {
-          activeCoordinatorModuleConfig.destroy();
-        } else if (typeof activeCoordinatorModuleConfig.resetAudioRingAttachment === 'function') {
-          activeCoordinatorModuleConfig.resetAudioRingAttachment();
-        }
-      } catch {
-        // Ignore audio ring teardown errors when re-initializing workers.
-      }
+      try { if (typeof activeCoordinatorModuleConfig.destroy === 'function') activeCoordinatorModuleConfig.destroy(); else if (typeof activeCoordinatorModuleConfig.resetAudioRingAttachment === 'function') activeCoordinatorModuleConfig.resetAudioRingAttachment(); } catch {}
     }
-    activeCoordinatorRuntimeModule = null;
-    activeCoordinatorModuleConfig = null;
-    if (audioWorker) {
-      teardownCoordinatorAudioWorker({ sendStop: true, terminate: true, destroyBridge: false });
-    } else {
-      audioWorkerReady = false;
-    }
-    if (activeCoordinatorPipelineDumpSyncer) {
-      try {
-        activeCoordinatorPipelineDumpSyncer.stop().catch(() => {});
-      } catch {
-        // Ignore pipeline dump syncer teardown errors when re-initializing workers.
-      }
-      activeCoordinatorPipelineDumpSyncer = null;
-    }
-    if (activeCoordinatorSaveSyncController) {
-      try {
-        activeCoordinatorSaveSyncController.stop().catch(() => {});
-      } catch {
-        // Ignore save sync teardown errors when re-initializing workers.
-      }
-      activeCoordinatorSaveSyncController = null;
-    }
+    activeCoordinatorRuntimeModule = null; activeCoordinatorModuleConfig = null;
+    if (audioWorker) teardownCoordinatorAudioWorker({ sendStop: true, terminate: true, destroyBridge: false }); else audioWorkerReady = false;
+    if (activeCoordinatorPipelineDumpSyncer) { try { activeCoordinatorPipelineDumpSyncer.stop().catch(() => {}); } catch {} activeCoordinatorPipelineDumpSyncer = null; }
+    if (activeCoordinatorSaveSyncController) { try { activeCoordinatorSaveSyncController.stop().catch(() => {}); } catch {} activeCoordinatorSaveSyncController = null; }
     inputSab = msg.inputSab || null;
-    configuredDumpPipelines =
-      typeof msg.dumpPipelines === 'boolean' ? msg.dumpPipelines : undefined;
+    configuredDumpPipelines = typeof msg.dumpPipelines === 'boolean' ? msg.dumpPipelines : undefined;
     configuredDumpDir = typeof msg.dumpDir === 'string' ? msg.dumpDir : undefined;
-    configuredDumpEndpoint =
-      typeof msg.dumpEndpoint === 'string' ? msg.dumpEndpoint : undefined;
-    configuredDumpIntervalMs =
-      typeof msg.dumpIntervalMs === 'number' ? msg.dumpIntervalMs : undefined;
-    configuredDumpMaxConcurrentUploads =
-      typeof msg.dumpMaxConcurrentUploads === 'number' ? msg.dumpMaxConcurrentUploads : undefined;
+    configuredDumpEndpoint = typeof msg.dumpEndpoint === 'string' ? msg.dumpEndpoint : undefined;
+    configuredDumpIntervalMs = typeof msg.dumpIntervalMs === 'number' ? msg.dumpIntervalMs : undefined;
+    configuredDumpMaxConcurrentUploads = typeof msg.dumpMaxConcurrentUploads === 'number' ? msg.dumpMaxConcurrentUploads : undefined;
     configuredBcpackTables = parseBcpackTablesConfig(msg.bcpackTables);
     pendingBcpackTablesBytes = coerceBcpackBytes(msg.bcpackTablesBuffer);
-    if (msg.bcpackTablesBuffer !== undefined && isWritableOwnProp(msg, 'bcpackTablesBuffer')) {
-      msg.bcpackTablesBuffer = null;
-    }
+    if (msg.bcpackTablesBuffer !== undefined && isWritableOwnProp(msg, 'bcpackTablesBuffer')) msg.bcpackTablesBuffer = null;
     configuredSideModuleUrls = Array.isArray(msg.sideModuleUrls) ? msg.sideModuleUrls : null;
-    configuredDynamicLibraries = Array.isArray(msg.dynamicLibraries)
-      ? msg.dynamicLibraries
-      : null;
-    configuredGuestManifest =
-      msg.guestManifest !== undefined ? msg.guestManifest : msg.manifest !== undefined ? msg.manifest : null;
-    configuredGuestManifestUrl =
-      typeof msg.guestManifestUrl === 'string' && msg.guestManifestUrl.trim().length > 0
-        ? msg.guestManifestUrl.trim()
-        : null;
+    configuredDynamicLibraries = Array.isArray(msg.dynamicLibraries) ? msg.dynamicLibraries : null;
+    configuredGuestManifest = msg.guestManifest !== undefined ? msg.guestManifest : msg.manifest !== undefined ? msg.manifest : null;
+    configuredGuestManifestUrl = typeof msg.guestManifestUrl === 'string' && msg.guestManifestUrl.trim().length > 0 ? msg.guestManifestUrl.trim() : null;
     configuredMaxConcurrentPthreadLoads = toOptionalNonNegativeInt(msg.maxConcurrentPthreadLoads);
-    if (configuredMaxConcurrentPthreadLoads !== null) {
-      coordinatorPthreadPool.setMaxConcurrentPthreadLoads(configuredMaxConcurrentPthreadLoads);
+    if (configuredMaxConcurrentPthreadLoads !== null) coordinatorPthreadPool.setMaxConcurrentPthreadLoads(configuredMaxConcurrentPthreadLoads);
+    if (msg.disableGpuRing !== true) {
+      const allocGpuRing = initGpuRingSab(msg.gpuRingCapacityBytes);
+      if (allocGpuRing) {
+        coordinatorGpuRingSab = allocGpuRing.sab; coordinatorGpuRingLockSab = allocGpuRing.lockSab;
+        coordinatorGpuRing = allocGpuRing.producer; coordinatorGpuRingAttached = false;
+      }
     }
 
     safeDestroyHttpfsClient(httpfsClient);
@@ -6533,6 +6587,7 @@ if (typeof self !== 'undefined') {
       });
     };
     gpuWorker.onerror = () => {
+      shutdownCoordinatorGpuRing();
       resetGpuPresentBackpressure();
     };
     gpuWorker.onmessage = (e) => {
@@ -6563,6 +6618,21 @@ if (typeof self !== 'undefined') {
       }
       if (data.ringAttached) {
         attachActiveCoordinatorGuestMemory();
+        if (coordinatorGpuRingSab) {
+          coordinatorGpuRingAttached = true;
+          if (typeof coordinatorPthreadPool.broadcastGpuRing === 'function') {
+            coordinatorPthreadPool.broadcastGpuRing(coordinatorGpuRingSab, coordinatorGpuRingLockSab);
+          }
+          if (activeCoordinatorModuleConfig && activeCoordinatorModuleConfig.hostImports && typeof activeCoordinatorModuleConfig.hostImports.setGpuRing === 'function') {
+            activeCoordinatorModuleConfig.hostImports.setGpuRing(coordinatorGpuRing, coordinatorGpuRingLockSab);
+          }
+          if (coordinatorGpuRing && coordinatorGpuRing.availableBytes() > 0 && gpuWorker && typeof gpuWorker.postMessage === 'function') {
+            gpuWorker.postMessage({ type: 'drain-ring' });
+          }
+        }
+      }
+      if (data.type === 'device-lost' || data.deviceLost === true) {
+        shutdownCoordinatorGpuRing();
       }
       if (data.type === 'first-visible-frame' || data.type === 'visible-frame') {
         attachActiveCoordinatorGuestMemory();
@@ -6668,108 +6738,54 @@ if (typeof self !== 'undefined') {
       recordTransferredArrayBuffers(workerInits.transferredArrayBufferCount);
     }
 
-    // Consume any preloaded Wasm binary / side-module wire buffers from `msg` and immediately
-    // null out all raw binary properties on `msg` so `self.onmessage`'s closure retains 0 bytes.
+    // Consume preloaded Wasm binary / side-module wire buffers from `msg` and immediately null them.
     coordinatorSharedWasmModules.clear();
-    pendingPreloadedWasmBinary =
-      msg.wasmBinary !== undefined && msg.wasmBinary !== null ? msg.wasmBinary : null;
-    if (msg.wasmBinary !== undefined && isWritableOwnProp(msg, 'wasmBinary')) {
-      msg.wasmBinary = null;
-    }
+    pendingPreloadedWasmBinary = msg.wasmBinary !== undefined && msg.wasmBinary !== null ? msg.wasmBinary : null;
+    if (msg.wasmBinary !== undefined && isWritableOwnProp(msg, 'wasmBinary')) msg.wasmBinary = null;
     if (Array.isArray(msg.sharedModules)) {
       stripWireBytesFromSharedModules(msg.sharedModules);
       scrubEmscriptenModuleWireBytes(msg.sharedModules, { recordTelemetry: true });
       for (let i = 0; i < msg.sharedModules.length; i += 1) {
         const entry = msg.sharedModules[i];
-        if (isCompiledWasmModule(entry)) {
-          coordinatorSharedWasmModules.setModule(`shared_${i}.wasm`, entry);
-        } else if (entry && typeof entry === 'object' && isCompiledWasmModule(entry.module)) {
-          const entryName =
-            typeof entry.name === 'string' && entry.name.trim()
-              ? entry.name.trim()
-              : `shared_${i}.wasm`;
-          coordinatorSharedWasmModules.setModule(entryName, entry.module);
+        if (isCompiledWasmModule(entry)) coordinatorSharedWasmModules.setModule(`shared_${i}.wasm`, entry);
+        else if (entry && typeof entry === 'object' && isCompiledWasmModule(entry.module)) {
+          coordinatorSharedWasmModules.setModule(typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : `shared_${i}.wasm`, entry.module);
         }
       }
-      if (isWritableOwnProp(msg, 'sharedModules')) {
-        msg.sharedModules = null;
-      }
+      if (isWritableOwnProp(msg, 'sharedModules')) msg.sharedModules = null;
     }
     if (msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') {
       scrubEmscriptenModuleWireBytes(msg.sharedModulesByName, { recordTelemetry: true, mapLike: true });
-      if (msg.sharedModulesByName instanceof Map) {
-        msg.sharedModulesByName.forEach((val, key) => {
-          const mod = isCompiledWasmModule(val)
-            ? val
-            : val && typeof val === 'object' && isCompiledWasmModule(val.module)
-              ? val.module
-              : null;
-          if (mod) {
-            coordinatorSharedWasmModules.setModule(String(key), mod);
-          }
-        });
-      } else {
-        const keys = Object.keys(msg.sharedModulesByName);
-        for (let i = 0; i < keys.length; i += 1) {
-          const val = msg.sharedModulesByName[keys[i]];
-          const mod = isCompiledWasmModule(val)
-            ? val
-            : val && typeof val === 'object' && isCompiledWasmModule(val.module)
-              ? val.module
-              : null;
-          if (mod) {
-            coordinatorSharedWasmModules.setModule(keys[i], mod);
-          }
-        }
-      }
-      if (isWritableOwnProp(msg, 'sharedModulesByName')) {
-        msg.sharedModulesByName = null;
-      }
+      const addMod = (val, key) => {
+        const mod = isCompiledWasmModule(val) ? val : (val && typeof val === 'object' && isCompiledWasmModule(val.module)) ? val.module : null;
+        if (mod) coordinatorSharedWasmModules.setModule(String(key), mod);
+      };
+      if (msg.sharedModulesByName instanceof Map) msg.sharedModulesByName.forEach(addMod);
+      else { const keys = Object.keys(msg.sharedModulesByName); for (let i = 0; i < keys.length; i += 1) addMod(msg.sharedModulesByName[keys[i]], keys[i]); }
+      if (isWritableOwnProp(msg, 'sharedModulesByName')) msg.sharedModulesByName = null;
     }
     pendingPreloadedGuestBuffers = null;
-    if (msg.guestModuleBytes && typeof msg.guestModuleBytes === 'object') {
-      pendingPreloadedGuestBuffers = msg.guestModuleBytes;
-      if (isWritableOwnProp(msg, 'guestModuleBytes')) {
-        msg.guestModuleBytes = null;
-      }
-    } else if (msg.sideModuleBytes && typeof msg.sideModuleBytes === 'object') {
-      pendingPreloadedGuestBuffers = msg.sideModuleBytes;
-      if (isWritableOwnProp(msg, 'sideModuleBytes')) {
-        msg.sideModuleBytes = null;
-      }
-    } else if (msg.preloadedBuffers && typeof msg.preloadedBuffers === 'object') {
-      pendingPreloadedGuestBuffers = msg.preloadedBuffers;
-      if (isWritableOwnProp(msg, 'preloadedBuffers')) {
-        msg.preloadedBuffers = null;
+    for (const k of ['guestModuleBytes', 'sideModuleBytes', 'preloadedBuffers']) {
+      if (msg[k] && typeof msg[k] === 'object') {
+        pendingPreloadedGuestBuffers = msg[k];
+        if (isWritableOwnProp(msg, k)) msg[k] = null;
+        break;
       }
     }
-
-    if (workerInits.ioTransferList.length > 0) {
-      ioWorker.postMessage(workerInits.ioInit, workerInits.ioTransferList);
-    } else {
-      ioWorker.postMessage(workerInits.ioInit);
-    }
+    if (workerInits.ioTransferList.length > 0) ioWorker.postMessage(workerInits.ioInit, workerInits.ioTransferList);
+    else ioWorker.postMessage(workerInits.ioInit);
     if (httpfsMailboxSab) {
       const attachMailboxMsg = { attachMailbox: true, sab: httpfsMailboxSab };
-      if (httpfsMailboxSabs.length > 0) {
-        attachMailboxMsg.sabs = httpfsMailboxSabs.slice();
-      }
+      if (httpfsMailboxSabs.length > 0) attachMailboxMsg.sabs = httpfsMailboxSabs.slice();
       ioWorker.postMessage(attachMailboxMsg);
     }
-    if (workerInits.gpuTransferList.length > 0) {
-      gpuWorker.postMessage(workerInits.gpuInit, workerInits.gpuTransferList);
-    } else {
-      gpuWorker.postMessage(workerInits.gpuInit, [msg.canvas]);
-    }
+    if (workerInits.gpuTransferList.length > 0) gpuWorker.postMessage(workerInits.gpuInit, workerInits.gpuTransferList);
+    else gpuWorker.postMessage(workerInits.gpuInit, [msg.canvas]);
+    if (coordinatorGpuRingSab) gpuWorker.postMessage({ attachRing: true, ringSab: coordinatorGpuRingSab });
     coordinatorAudioBridge.initWorker(audioWorker, msg);
-
-    // Clear all binary buffer references from `msg` and `workerInits` immediately after handoff.
     releaseWireBytesFromObject(msg, { recordTelemetry: false });
     scrubEmscriptenModuleWireBytes(msg, { recordTelemetry: false });
-    workerInits.ioInit = null;
-    workerInits.gpuInit = null;
-    workerInits.ioTransferList = null;
-    workerInits.gpuTransferList = null;
+    workerInits.ioInit = null; workerInits.gpuInit = null; workerInits.ioTransferList = null; workerInits.gpuTransferList = null;
   };
 }
 
@@ -6780,6 +6796,7 @@ const exportedApi = {
   PTHREAD_WGPU_CHANNEL_NAME,
   PTHREAD_HTTPFS_SAB_CHANNEL_NAME,
   PTHREAD_TX_MSG_WGPU_SUBMIT,
+  PTHREAD_TX_MSG_WGPU_RING_DRAIN,
   PTHREAD_TX_MSG_PROGRESS,
   PTHREAD_TX_MSG_RECYCLE_CMD_BUFFER,
   PTHREAD_TX_MSG_FAULT_RECORD,
@@ -6792,32 +6809,29 @@ const exportedApi = {
   USERDATA_FLUSHED_MESSAGE_TYPE,
   DEFAULT_SAVE_SYNC_INTERVAL_MS,
   DEFAULT_SAVE_ROOT,
-  isFaultRecordLine: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.isFaultRecordLine
-    : isFaultRecordLine,
-  parseFaultRecordLine: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.parseFaultRecordLine
-    : parseFaultRecordLine,
-  getLastFaultRecord,
-  resetLastFaultRecord,
+  isFaultRecordLine: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.isFaultRecordLine : isFaultRecordLine,
+  parseFaultRecordLine: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.parseFaultRecordLine : parseFaultRecordLine,
+  getLastFaultRecord, resetLastFaultRecord,
   flushPipelineDump: flushActiveCoordinatorPipelineDumps,
   flushPipelineDumps: flushActiveCoordinatorPipelineDumps,
   flushUserdata: flushActiveCoordinatorUserdata,
-  readWasmCString: loaderAssetManifestApi
-    ? loaderAssetManifestApi.readWasmCString
-    : readWasmCString,
-  createSaveSyncController: loaderAssetManifestApi
-    ? loaderAssetManifestApi.createSaveSyncController
-    : createSaveSyncController,
+  readWasmCString: loaderAssetManifestApi ? loaderAssetManifestApi.readWasmCString : readWasmCString,
+  createSaveSyncController: loaderAssetManifestApi ? loaderAssetManifestApi.createSaveSyncController : createSaveSyncController,
   WGPU_CMD_POOL_MIN_BYTES,
   WGPU_CMD_POOL_MAX_BYTES,
   WGPU_CMD_POOL_MAX_BUFFERS,
   WGPU_CMD_POOL_MAX_TOTAL_BYTES,
   WGPU_CMD_OOM_CHUNK_BYTES,
+  WGPU_CMD_FALLBACK_CHUNK_POOL_BYTES,
+  WGPU_CMD_FALLBACK_CHUNK_POOL_MAX_BUFFERS,
   WGPU_CMD_PROACTIVE_SPLIT_BYTES,
-  createWarmCmdBufferPool: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createWarmCmdBufferPool
-    : createWarmCmdBufferPool,
+  WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES,
+  WGPU_CMD_SAB_RING_WAIT_STEP_MS,
+  WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS,
+  createWarmCmdBufferPool: loaderWasmImportsApi ? loaderWasmImportsApi.createWarmCmdBufferPool : createWarmCmdBufferPool,
+  createBoundedFallbackChunkPool: loaderWasmImportsApi ? loaderWasmImportsApi.createBoundedFallbackChunkPool : createBoundedFallbackChunkPool,
+  createSabGpuRingProducer: loaderWasmImportsApi ? loaderWasmImportsApi.createSabGpuRingProducer : createSabGpuRingProducer,
+  initGpuRingSab: loaderWasmImportsApi ? loaderWasmImportsApi.initGpuRingSab : initGpuRingSab,
   PTHREAD_CMD_LOAD,
   PTHREAD_CMD_LOADED,
   PTHREAD_CMD_RUN,
@@ -6851,30 +6865,14 @@ const exportedApi = {
   DEFAULT_MEMFS_PIPELINE_DUMP_INTERVAL_MS,
   DEFAULT_MEMFS_PIPELINE_DUMP_MAX_CONCURRENT_UPLOADS,
   BOOT_INIT_FORWARD_KEYS,
-  isEmscriptenPthreadWorkerName: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.isEmscriptenPthreadWorkerName
-    : isEmscriptenPthreadWorkerName,
-  isEmscriptenPthreadWorker: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.isEmscriptenPthreadWorker
-    : isEmscriptenPthreadWorker,
-  normalizeHttpfsMailboxLanes: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeHttpfsMailboxLanes
-    : normalizeHttpfsMailboxLanes,
-  allocateHttpfsMailboxPool: loaderAssetManifestApi
-    ? loaderAssetManifestApi.allocateHttpfsMailboxPool
-    : allocateHttpfsMailboxPool,
-  createPatchedPthreadEnv: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createPatchedPthreadEnv
-    : createPatchedPthreadEnv,
-  buildSharedWasmModuleDylinkStub: loaderWasmImportsApi
-    ? loaderWasmImportsApi.buildSharedWasmModuleDylinkStub
-    : buildSharedWasmModuleDylinkStub,
-  extractSharedWasmStubKey: loaderWasmImportsApi
-    ? loaderWasmImportsApi.extractSharedWasmStubKey
-    : extractSharedWasmStubKey,
-  installSharedWasmModuleShim: loaderWasmImportsApi
-    ? loaderWasmImportsApi.installSharedWasmModuleShim
-    : installSharedWasmModuleShim,
+  isEmscriptenPthreadWorkerName: loaderEnvHelpersApi ? loaderEnvHelpersApi.isEmscriptenPthreadWorkerName : isEmscriptenPthreadWorkerName,
+  isEmscriptenPthreadWorker: loaderEnvHelpersApi ? loaderEnvHelpersApi.isEmscriptenPthreadWorker : isEmscriptenPthreadWorker,
+  normalizeHttpfsMailboxLanes: loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeHttpfsMailboxLanes : normalizeHttpfsMailboxLanes,
+  allocateHttpfsMailboxPool: loaderAssetManifestApi ? loaderAssetManifestApi.allocateHttpfsMailboxPool : allocateHttpfsMailboxPool,
+  createPatchedPthreadEnv: loaderWasmImportsApi ? loaderWasmImportsApi.createPatchedPthreadEnv : createPatchedPthreadEnv,
+  buildSharedWasmModuleDylinkStub: loaderWasmImportsApi ? loaderWasmImportsApi.buildSharedWasmModuleDylinkStub : buildSharedWasmModuleDylinkStub,
+  extractSharedWasmStubKey: loaderWasmImportsApi ? loaderWasmImportsApi.extractSharedWasmStubKey : extractSharedWasmStubKey,
+  installSharedWasmModuleShim: loaderWasmImportsApi ? loaderWasmImportsApi.installSharedWasmModuleShim : installSharedWasmModuleShim,
   installCoordinatorSharedWasmGuard,
   formatPthreadWorkerErrorEvent: loaderWasmImportsApi ? loaderWasmImportsApi.formatPthreadWorkerErrorEvent : formatPthreadWorkerErrorEvent,
   readLiveWasmMemoryBytes: loaderWasmImportsApi ? loaderWasmImportsApi.readLiveWasmMemoryBytes : readLiveWasmMemoryBytes,
@@ -6946,27 +6944,15 @@ const exportedApi = {
   resolveRuntimeScriptUrl: loaderEnvHelpersApi ? loaderEnvHelpersApi.resolveRuntimeScriptUrl : resolveRuntimeScriptUrl,
   resolveSideModuleUrl: loaderEnvHelpersApi ? loaderEnvHelpersApi.resolveSideModuleUrl : resolveSideModuleUrl,
   sanitizeSideModuleUrls: loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeSideModuleUrls : sanitizeSideModuleUrls,
-  buildRuntimeModuleConfig: loaderWasmImportsApi
-    ? loaderWasmImportsApi.buildRuntimeModuleConfig
-    : buildRuntimeModuleConfig,
-  createRuntimeModuleOptions: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createRuntimeModuleOptions
-    : createRuntimeModuleOptions,
-  encodeTestFramePacket: loaderWasmImportsApi
-    ? loaderWasmImportsApi.encodeTestFramePacket
-    : encodeTestFramePacket,
-  postBroadcastOnce: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.postBroadcastOnce
-    : postBroadcastOnce,
-  toTransferableArrayBuffer: loaderWasmImportsApi
-    ? loaderWasmImportsApi.toTransferableArrayBuffer
-    : toTransferableArrayBuffer,
+  buildRuntimeModuleConfig: loaderWasmImportsApi ? loaderWasmImportsApi.buildRuntimeModuleConfig : buildRuntimeModuleConfig,
+  createRuntimeModuleOptions: loaderWasmImportsApi ? loaderWasmImportsApi.createRuntimeModuleOptions : createRuntimeModuleOptions,
+  encodeTestFramePacket: loaderWasmImportsApi ? loaderWasmImportsApi.encodeTestFramePacket : encodeTestFramePacket,
+  postBroadcastOnce: loaderEnvHelpersApi ? loaderEnvHelpersApi.postBroadcastOnce : postBroadcastOnce,
+  toTransferableArrayBuffer: loaderWasmImportsApi ? loaderWasmImportsApi.toTransferableArrayBuffer : toTransferableArrayBuffer,
   ptrToNumber: loaderEnvHelpersApi ? loaderEnvHelpersApi.ptrToNumber : ptrToNumber,
   RELAUNCH_SELF_EXIT_CODE,
   GUEST_RELAUNCH_MESSAGE_TYPE,
-  guestRelaunchPayload: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.guestRelaunchPayload
-    : guestRelaunchPayload,
+  guestRelaunchPayload: loaderEnvHelpersApi ? loaderEnvHelpersApi.guestRelaunchPayload : guestRelaunchPayload,
 };
 
 if (typeof globalThis !== 'undefined') {
