@@ -2,15 +2,20 @@
 """Cut a browser-loadable WGPK v1 pack (+ `.reflect.json` sidecar) out of a larger (v1 or v2) pack.
 
     python tools/subset_wgsl_pack.py std.wgsl.pack --out browser.wgsl.pack \
-        [--max-wgsl-bytes 262144] [--max-total-bytes 1600000000] \
+        [--max-wgsl-bytes 4194304] [--max-total-bytes 4294967295] \
         [--priority-pack splash.wgsl.pack ...] [--priority-hashes hashes.txt ...] \
         [--minify-wgsl] [--minify-mode {line,compact,aggressive}] [--json]
 
-The web preloader (web/runtime/pgim_preloader.js) only parses WGPK v1 and holds the whole pack in
-memory, so the output is always v1 (u32 offsets) and bounded by --max-total-bytes. Stages over
---max-wgsl-bytes are dropped (same cap as `pack-rdna2 --max-wgsl-bytes`). Selection order under the
-total budget: stages named by --priority-pack / --priority-hashes first (still subject to the per
-shader cap), then all other stages by ascending size. The sidecar keeps only the selected stages.
+The output is always WGPK v1 (u32 offsets): the in-memory preloader (web/runtime/pgim_preloader.js)
+parses v1 only. It holds a pack in memory only up to its stream threshold (64 MiB); a larger pack is
+Range-streamed per shader (web/workers/wgsl_pack_loader.js keeps the table, not the payload), so pack
+size costs disk, not browser memory. The defaults therefore keep every stage the browser can use:
+--max-wgsl-bytes is the runtime's own per-shader compile cap (4 MiB, DEFAULT_MAX_WGSL_COMPILE_BYTES in
+web/workers/wgpu_resource_ops.js rejects bigger modules before createShaderModule) and
+--max-total-bytes is the v1 u32 offset limit. Lower both for a pack that must stay under 64 MiB.
+Selection order under the total budget: stages named by --priority-pack / --priority-hashes first
+(still subject to the per shader cap), then all other stages by ascending size. The sidecar keeps
+only the selected stages.
 Output is ascending hash order. Streamed, so the source may be many GiB. Pure stdlib.
 Never commit the result: it is derived from the title's shaders.
 """
@@ -32,8 +37,8 @@ ENTRY_V2 = struct.Struct("<QB3sIQ")
 U32_MAX = 0xFFFFFFFF
 CHUNK = 8 * 1024 * 1024
 TOC_CHUNK_ENTRIES = 4096
-DEFAULT_MAX_WGSL_BYTES = 262144
-DEFAULT_MAX_TOTAL_BYTES = 1_600_000_000
+DEFAULT_MAX_WGSL_BYTES = 4 * 1024 * 1024  # runtime per-shader compile cap (wgpu_resource_ops.js)
+DEFAULT_MAX_TOTAL_BYTES = U32_MAX  # WGPK v1 offset limit; main() subtracts the header + table
 WGSL_MINIFY_MODES: tuple[str, ...] = ("line", "compact", "aggressive")
 
 
@@ -233,7 +238,9 @@ def main(argv: list[str] | None = None) -> int:
             priority.update(e[0] for e in read_toc(p))
         for p in a.priority_hashes:
             priority |= load_hashes(p)
-        chosen, total, npri = select(toc, a.max_wgsl_bytes, a.max_total_bytes, priority)
+        # v1 offsets are u32 and include the header + table, so never budget past what fits.
+        budget = min(a.max_total_bytes, U32_MAX - HEADER.size - ENTRY_V1.size * len(toc))
+        chosen, total, npri = select(toc, a.max_wgsl_bytes, budget, priority)
         size = write_pack(a.pack, chosen, a.out, minify_mode=minify_mode)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -265,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_wgsl_bytes": a.max_wgsl_bytes,
         "reflect_stages": kept_reflect,
         "dropped_over_cap": sum(1 for e in toc if e[2] > a.max_wgsl_bytes),
+        "dropped_over_budget": sum(1 for e in toc if 0 < e[2] <= a.max_wgsl_bytes) - len(chosen),
     }
     if minify_mode is not None:
         rep["minify_mode"] = minify_mode

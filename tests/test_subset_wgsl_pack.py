@@ -69,6 +69,18 @@ class SubsetTest(unittest.TestCase):
             side = json.loads((out.parent / "sub.wgsl.pack.reflect.json").read_text(encoding="utf-8"))
             self.assertEqual(list(side["stages"].keys()), ["0x0000000000000001"])
 
+    def test_defaults_keep_stages_up_to_the_runtime_compile_cap(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            ents = [(1, 1, b"x" * (300 * 1024)), (2, 3, b"y" * (4 * 1024 * 1024)), (3, 3, b"z" * (4 * 1024 * 1024 + 1))]
+            (d / "a.wgsl.pack").write_bytes(wgpk.build_wgpk(ents, version=2))
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(sp.main([str(d / "a.wgsl.pack"), "--out", str(d / "o.wgsl.pack"), "--json"]), 0)
+            rep = json.loads(stdout.getvalue())
+            self.assertEqual({e[0] for e in sp.read_toc(d / "o.wgsl.pack")}, {1, 2})
+            self.assertEqual((rep["dropped_over_cap"], rep["dropped_over_budget"]), (1, 0))
+
     def test_read_toc_rejects_corrupt_header_and_out_of_bounds_entry(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)

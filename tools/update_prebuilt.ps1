@@ -47,9 +47,9 @@ if ($Web) {
     $PrebuiltDir = if ($PSBoundParameters.ContainsKey("Dir")) { $Dir } else { $env:PLAYGTA6_PREBUILT_WEB_DIR }
     if (-not $PrebuiltDir) { $PrebuiltDir = Get-Pg6DataDir "prebuilt-web" }
     if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
-    # Browser pack: explicit -ShaderPack wins. Else derive one from the full native (std) pack: same stages, v1 (the web
-    # preloader reads v1 only and holds the pack in memory), per-shader cap 256 KiB, total cap 1.6 GB, stages of the
-    # PLAYGTA6_SHADER_PACK pack kept first. Cached in work/web-pack/ (rebuilt when the std pack changes).
+    # Browser pack: explicit -ShaderPack wins. Else derive one from the full native (std) pack: same stages, v1 (a pack
+    # over 64 MiB is Range-streamed, not held in memory), per-shader cap 4 MiB (the runtime's compile cap), total cap the
+    # v1 u32 limit, stages of the PLAYGTA6_SHADER_PACK pack kept first. Cached in work/web-pack/ (rebuilt when the std pack changes).
     if (-not $PSBoundParameters.ContainsKey("ShaderPack") -and $StdPack -and (Test-Path -LiteralPath $StdPack)) {
         $outDir = Join-Path $repo "work/web-pack"
         New-Item -ItemType Directory -Force -Path $outDir | Out-Null
