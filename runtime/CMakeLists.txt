@@ -151,6 +151,10 @@ add_library(playgta6_core STATIC
     os/audio_downmix.cpp
     os/xapu_opus.cpp
 )
+if(EMSCRIPTEN)
+    # Only reached through -Wl,--wrap=emscripten_futex_wait (browser runtime link, tools/build_guest_wasm.py).
+    target_sources(playgta6_core PRIVATE os/thread_state_futex_wrap.cpp)
+endif()
 target_include_directories(playgta6_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -264,7 +268,7 @@ set_source_files_properties(wasm_boot.cpp PROPERTIES COMPILE_DEFINITIONS
 option(PLAYGTA6_WASM_TESTS "Build the CTest executables as wasm64 + pthreads Node tests (Emscripten only)" OFF)
 
 if(EMSCRIPTEN AND NOT PLAYGTA6_WASM_TESTS)
-    add_executable(runtime main.cpp os/thread_state_futex_wrap.cpp)
+    add_executable(runtime main.cpp)
     target_link_libraries(runtime PRIVATE playgta6_core)
     set_target_properties(runtime PROPERTIES
         OUTPUT_NAME "runtime"

@@ -138,6 +138,8 @@ LINK_FLAGS: tuple[str, ...] = (
     # [4 GiB, 16 GiB), runtime heap fenced below it.
     "-sMAXIMUM_MEMORY=16GB",
     "-Wl,--wrap=sbrk",
+    # Stall poller (runtime/os/thread_state_table.h): which address each thread blocks on.
+    "-Wl,--wrap=emscripten_futex_wait",
     "-sENVIRONMENT=worker",
     "-sERROR_ON_UNDEFINED_SYMBOLS=0",
     "-lexports.js",
