@@ -158,6 +158,23 @@
   ]);
 
   const DEFAULT_CLEAR_COLOR = Object.freeze({ r: 0.05, g: 0.07, b: 0.11, a: 1.0 });
+  const OVER_LIMIT_BG_META = Object.freeze({ overLimits: true });
+  const FORCED_ASPECT_DEPTH_ONLY = Object.freeze({ aspect: 'depth-only' });
+  const FORCED_ASPECT_STENCIL_ONLY = Object.freeze({ aspect: 'stencil-only' });
+  const MAX_SCISSOR_UINT32 = 0xffffffff;
+  const MAX_BATCH_SLICE_POOL_SIZE = 64;
+
+  function writeIndirectCheckResult(out, valid, reason, requiredBytes, usage, bufferSize) {
+    if (out) {
+      out.valid = valid;
+      out.reason = reason;
+      out.requiredBytes = requiredBytes;
+      out.usage = usage;
+      out.bufferSize = bufferSize;
+      return out;
+    }
+    return { valid, reason, requiredBytes, usage, bufferSize };
+  }
 
   /**
    * Pure, zero-alloc validator for WebGPU indirect draw/dispatch commands:
@@ -173,19 +190,8 @@
         : kind === 'dispatchIndirect'
           ? INDIRECT_DISPATCH_BYTES
           : INDIRECT_DRAW_BYTES;
-    const finish = (valid, reason, usage, bufferSize) => {
-      if (out) {
-        out.valid = valid;
-        out.reason = reason;
-        out.requiredBytes = requiredBytes;
-        out.usage = usage;
-        out.bufferSize = bufferSize;
-        return out;
-      }
-      return { valid, reason, requiredBytes, usage, bufferSize };
-    };
     if (!buffer || buffer.destroyed === true) {
-      return finish(false, 'missing-or-destroyed', null, null);
+      return writeIndirectCheckResult(out, false, 'missing-or-destroyed', requiredBytes, null, null);
     }
     let usage = null;
     if (typeof buffer.usage === 'number') {
@@ -196,7 +202,7 @@
       usage = buffer.desc.usage;
     }
     if (usage !== null && (usage !== 0 || bufMeta !== null) && (usage & BUFFER_USAGE_INDIRECT) === 0) {
-      return finish(false, 'missing-indirect-usage', usage, null);
+      return writeIndirectCheckResult(out, false, 'missing-indirect-usage', requiredBytes, usage, null);
     }
     if (
       typeof offset !== 'number' ||
@@ -205,7 +211,7 @@
       offset < 0 ||
       offset % 4 !== 0
     ) {
-      return finish(false, 'unaligned-or-invalid-offset', usage, null);
+      return writeIndirectCheckResult(out, false, 'unaligned-or-invalid-offset', requiredBytes, usage, null);
     }
     let bufferSize = null;
     if (typeof buffer.size === 'number' && Number.isFinite(buffer.size) && buffer.size >= 0) {
@@ -226,9 +232,9 @@
       bufferSize = buffer.desc.size;
     }
     if (bufferSize !== null && offset + requiredBytes > bufferSize) {
-      return finish(false, 'offset-out-of-bounds', usage, bufferSize);
+      return writeIndirectCheckResult(out, false, 'offset-out-of-bounds', requiredBytes, usage, bufferSize);
     }
-    return finish(true, null, usage, bufferSize);
+    return writeIndirectCheckResult(out, true, null, requiredBytes, usage, bufferSize);
   }
 
   function resolveMaxBindGroups(deviceOrLimits) {
@@ -249,6 +255,17 @@
     return null;
   }
 
+  function writeBindGroupCheckResult(out, valid, reason, maxBindGroups, badOffsetIndex) {
+    if (out) {
+      out.valid = valid;
+      out.reason = reason;
+      out.maxBindGroups = maxBindGroups;
+      out.badOffsetIndex = badOffsetIndex;
+      return out;
+    }
+    return { valid, reason, maxBindGroups, badOffsetIndex };
+  }
+
   /**
    * Pure, zero-alloc validator for bind-group slot index against `device.limits.maxBindGroups`
    * (supporting groups 0..3 when `maxBindGroups >= 4`, including group-3 `{rt_arena, ro_pack,
@@ -256,21 +273,11 @@
    */
   function validateBindGroupSlotAndOffsets(slot, dynamicOffsets, deviceOrLimits = null, out = null) {
     const maxBindGroups = resolveMaxBindGroups(deviceOrLimits);
-    const finish = (valid, reason, badOffsetIndex = -1) => {
-      if (out) {
-        out.valid = valid;
-        out.reason = reason;
-        out.maxBindGroups = maxBindGroups;
-        out.badOffsetIndex = badOffsetIndex;
-        return out;
-      }
-      return { valid, reason, maxBindGroups, badOffsetIndex };
-    };
     if (typeof slot !== 'number' || !Number.isFinite(slot) || !Number.isInteger(slot) || slot < 0) {
-      return finish(false, 'invalid-group-index');
+      return writeBindGroupCheckResult(out, false, 'invalid-group-index', maxBindGroups, -1);
     }
     if (maxBindGroups !== null && slot >= maxBindGroups) {
-      return finish(false, 'group-index-exceeds-limit');
+      return writeBindGroupCheckResult(out, false, 'group-index-exceeds-limit', maxBindGroups, -1);
     }
     if (
       dynamicOffsets !== undefined &&
@@ -286,11 +293,150 @@
           off < 0 ||
           off > 0xffffffff
         ) {
-          return finish(false, 'invalid-dynamic-offset', i);
+          return writeBindGroupCheckResult(out, false, 'invalid-dynamic-offset', maxBindGroups, i);
         }
       }
     }
-    return finish(true, null);
+    return writeBindGroupCheckResult(out, true, null, maxBindGroups, -1);
+  }
+
+  function finiteNumberOr(value, fallback) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  }
+
+  function clampViewportValues(x, y, w, h, minDepth, maxDepth, targetSize, out) {
+    const rawX = finiteNumberOr(x, 0);
+    const rawY = finiteNumberOr(y, 0);
+    const rawW = finiteNumberOr(w, 0);
+    const rawH = finiteNumberOr(h, 0);
+
+    let minD = Math.min(1, Math.max(0, finiteNumberOr(minDepth, 0)));
+    let maxD = Math.min(1, Math.max(0, finiteNumberOr(maxDepth, 1)));
+    if (minD > maxD) {
+      const tmp = minD;
+      minD = maxD;
+      maxD = tmp;
+    }
+    minD = minD || 0;
+    maxD = maxD || 0;
+
+    const hasTarget = Boolean(
+      targetSize &&
+        typeof targetSize.width === 'number' &&
+        typeof targetSize.height === 'number' &&
+        Number.isFinite(targetSize.width) &&
+        Number.isFinite(targetSize.height) &&
+        targetSize.width >= 1 &&
+        targetSize.height >= 1
+    );
+    if (!hasTarget) {
+      out.x = Number.isFinite(Math.fround(rawX)) ? Math.max(0, rawX) || 0 : 0;
+      out.y = Number.isFinite(Math.fround(rawY)) ? Math.max(0, rawY) || 0 : 0;
+      out.width = Number.isFinite(Math.fround(rawW)) ? Math.max(0, rawW) || 0 : 0;
+      out.height = Number.isFinite(Math.fround(rawH)) ? Math.max(0, rawH) || 0 : 0;
+      out.minDepth = minD;
+      out.maxDepth = maxD;
+      return out;
+    }
+
+    const targetW = Math.floor(targetSize.width);
+    const targetH = Math.floor(targetSize.height);
+    const f32X = Math.fround(rawX);
+    const f32Y = Math.fround(rawY);
+    const f32W = Math.fround(rawW);
+    const f32H = Math.fround(rawH);
+    if (
+      rawX >= 0 &&
+      rawY >= 0 &&
+      rawW >= 0 &&
+      rawH >= 0 &&
+      rawX + rawW <= targetW &&
+      rawY + rawH <= targetH &&
+      f32X + f32W <= targetW &&
+      f32Y + f32H <= targetH &&
+      Math.fround(f32X + f32W) <= targetW &&
+      Math.fround(f32Y + f32H) <= targetH
+    ) {
+      out.x = rawX || 0;
+      out.y = rawY || 0;
+      out.width = rawW || 0;
+      out.height = rawH || 0;
+      out.minDepth = minD;
+      out.maxDepth = maxD;
+      return out;
+    }
+
+    let cx = Math.min(Math.max(0, rawX), targetW) || 0;
+    if (Math.fround(cx) > targetW) {
+      cx = targetW;
+    }
+    let cy = Math.min(Math.max(0, rawY), targetH) || 0;
+    if (Math.fround(cy) > targetH) {
+      cy = targetH;
+    }
+    let cw = Math.min(Math.max(0, rawW), targetW - cx) || 0;
+    let ch = Math.min(Math.max(0, rawH), targetH - cy) || 0;
+    if (
+      cx + cw > targetW ||
+      Math.fround(cx) + Math.fround(cw) > targetW ||
+      Math.fround(Math.fround(cx) + Math.fround(cw)) > targetW
+    ) {
+      cw = Math.max(0, Math.floor(targetW - Math.fround(cx))) || 0;
+    }
+    if (
+      cy + ch > targetH ||
+      Math.fround(cy) + Math.fround(ch) > targetH ||
+      Math.fround(Math.fround(cy) + Math.fround(ch)) > targetH
+    ) {
+      ch = Math.max(0, Math.floor(targetH - Math.fround(cy))) || 0;
+    }
+    out.x = cx;
+    out.y = cy;
+    out.width = cw;
+    out.height = ch;
+    out.minDepth = minD;
+    out.maxDepth = maxD;
+    return out;
+  }
+
+  function clampScissorValues(x, y, w, h, targetSize, out) {
+    const rawX = Math.min(MAX_SCISSOR_UINT32, Math.max(0, Math.floor(finiteNumberOr(x, 0)))) || 0;
+    const rawY = Math.min(MAX_SCISSOR_UINT32, Math.max(0, Math.floor(finiteNumberOr(y, 0)))) || 0;
+    const rawW = Math.min(MAX_SCISSOR_UINT32, Math.max(0, Math.floor(finiteNumberOr(w, 0)))) || 0;
+    const rawH = Math.min(MAX_SCISSOR_UINT32, Math.max(0, Math.floor(finiteNumberOr(h, 0)))) || 0;
+
+    const hasTarget = Boolean(
+      targetSize &&
+        typeof targetSize.width === 'number' &&
+        typeof targetSize.height === 'number' &&
+        Number.isFinite(targetSize.width) &&
+        Number.isFinite(targetSize.height) &&
+        targetSize.width >= 1 &&
+        targetSize.height >= 1
+    );
+    if (!hasTarget) {
+      out.x = rawX;
+      out.y = rawY;
+      out.width = rawW;
+      out.height = rawH;
+      return out;
+    }
+    const targetW = Math.floor(targetSize.width);
+    const targetH = Math.floor(targetSize.height);
+    if (rawX + rawW <= targetW && rawY + rawH <= targetH) {
+      out.x = rawX;
+      out.y = rawY;
+      out.width = rawW;
+      out.height = rawH;
+      return out;
+    }
+    const cx = Math.min(rawX, targetW) || 0;
+    const cy = Math.min(rawY, targetH) || 0;
+    out.x = cx;
+    out.y = cy;
+    out.width = Math.min(rawW, targetW - cx) || 0;
+    out.height = Math.min(rawH, targetH - cy) || 0;
+    return out;
   }
 
   const MAX_PASS_COMMAND_POOL_SIZE = 16384;
@@ -530,11 +676,18 @@
 
   /**
    * Resolve an ArrayBuffer, SharedArrayBuffer, DataView, or TypedArray into { view, startOffset, endOffset }.
+   * When `out` is supplied, writes directly into `out` with zero heap allocations.
    */
-  function resolveCommandInputSlice(input, byteLengthOpt, getCachedDataView = null) {
+  function resolveCommandInputSlice(input, byteLengthOpt, getCachedDataView = null, out = null) {
     const makeView =
       typeof getCachedDataView === 'function' ? getCachedDataView : (buf) => new DataView(buf);
     if (input instanceof DataView) {
+      if (out) {
+        out.view = input;
+        out.startOffset = 0;
+        out.endOffset = input.byteLength;
+        return out;
+      }
       return { view: input, startOffset: 0, endOffset: input.byteLength };
     }
     if (
@@ -547,12 +700,25 @@
         optLen >= 0 && optLen <= input.byteLength && Number.isInteger(optLen)
           ? optLen
           : input.byteLength;
+      if (out) {
+        out.view = view;
+        out.startOffset = 0;
+        out.endOffset = endOffset;
+        return out;
+      }
       return { view, startOffset: 0, endOffset };
     }
     if (ArrayBuffer.isView(input)) {
       const view = makeView(input.buffer);
       const startOffset = input.byteOffset;
-      return { view, startOffset, endOffset: startOffset + input.byteLength };
+      const endOffset = startOffset + input.byteLength;
+      if (out) {
+        out.view = view;
+        out.startOffset = startOffset;
+        out.endOffset = endOffset;
+        return out;
+      }
+      return { view, startOffset, endOffset };
     }
     return null;
   }
@@ -655,7 +821,26 @@
               throw new Error('GpuRingBuffer unavailable');
             };
       this._fallbackProfile = opts.FALLBACK_PROFILE || DEFAULT_FALLBACK_PROFILE;
+      this._reusePassDescScratch = opts.reusePassDescriptorScratch === true;
       this._blendConstantScratch = { r: 0, g: 0, b: 0, a: 0 };
+      this._scratchSwapchainAttachment = {
+        view: null,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: undefined,
+      };
+      this._scratchSwapchainAttachments = [this._scratchSwapchainAttachment];
+      this._scratchSwapchainPassDesc = {
+        colorAttachments: this._scratchSwapchainAttachments,
+        timestampWrites: undefined,
+      };
+      this._scratchComputePassDesc = {
+        timestampWrites: undefined,
+      };
+      this._scratchTargetSize = { width: 0, height: 0 };
+      this._scratchViewport = { x: 0, y: 0, width: 0, height: 0, minDepth: 0, maxDepth: 1 };
+      this._scratchScissor = { x: 0, y: 0, width: 0, height: 0 };
+      this._batchSlicePool = [];
       this._dummyViewCachesByDevice = new WeakMap();
       this._viewDimGuardTracker = {
         viewDimDummySubstitutions: 0,
@@ -701,6 +886,95 @@
       this._overLimitDispatchSkips = 0;
       this._indirectValidationSkips = 0;
       this._bindGroupValidationSkips = 0;
+    }
+
+    _canReusePassDescScratch(encoder) {
+      if (this._reusePassDescScratch) return true;
+      if (!encoder || typeof encoder !== 'object') return false;
+      if (encoder._noRetainPassDescriptor === true) return true;
+      return typeof GPUCommandEncoder !== 'undefined' && encoder instanceof GPUCommandEncoder;
+    }
+
+    _resolveActivePassTargetSize(processor, pass, out) {
+      if (!processor) return null;
+      const rsExt =
+        typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : processor.extension || null;
+      if (rsExt && rsExt._activePass !== null && rsExt._activePass === pass) {
+        const ts = rsExt._activePassTargetSize;
+        if (
+          ts &&
+          typeof ts.width === 'number' &&
+          typeof ts.height === 'number' &&
+          Number.isFinite(ts.width) &&
+          Number.isFinite(ts.height) &&
+          ts.width >= 1 &&
+          ts.height >= 1
+        ) {
+          out.width = Math.floor(ts.width);
+          out.height = Math.floor(ts.height);
+          return out;
+        }
+      }
+      const ps = processor._presentState;
+      if (ps) {
+        const tex = ps.swapchainTexture;
+        if (
+          tex &&
+          typeof tex.width === 'number' &&
+          typeof tex.height === 'number' &&
+          Number.isFinite(tex.width) &&
+          Number.isFinite(tex.height) &&
+          tex.width >= 1 &&
+          tex.height >= 1
+        ) {
+          out.width = Math.floor(tex.width);
+          out.height = Math.floor(tex.height);
+          return out;
+        }
+        const sw = ps.activeSwapchain;
+        if (
+          sw &&
+          typeof sw.width === 'number' &&
+          typeof sw.height === 'number' &&
+          Number.isFinite(sw.width) &&
+          Number.isFinite(sw.height) &&
+          sw.width >= 1 &&
+          sw.height >= 1
+        ) {
+          out.width = Math.floor(sw.width);
+          out.height = Math.floor(sw.height);
+          return out;
+        }
+      }
+      if (
+        typeof processor._viewportWidth === 'number' &&
+        typeof processor._viewportHeight === 'number' &&
+        Number.isFinite(processor._viewportWidth) &&
+        Number.isFinite(processor._viewportHeight) &&
+        processor._viewportWidth >= 1 &&
+        processor._viewportHeight >= 1
+      ) {
+        out.width = Math.floor(processor._viewportWidth);
+        out.height = Math.floor(processor._viewportHeight);
+        return out;
+      }
+      const canvas = processor.ctx && processor.ctx.canvas ? processor.ctx.canvas : processor.canvas;
+      if (
+        canvas &&
+        typeof canvas.width === 'number' &&
+        typeof canvas.height === 'number' &&
+        Number.isFinite(canvas.width) &&
+        Number.isFinite(canvas.height) &&
+        canvas.width >= 1 &&
+        canvas.height >= 1
+      ) {
+        out.width = Math.floor(canvas.width);
+        out.height = Math.floor(canvas.height);
+        return out;
+      }
+      return null;
     }
 
     _getDummyViewCacheForDevice(device) {
@@ -840,7 +1114,21 @@
       if (texObj && typeof texObj.createView === 'function') {
         try {
           if (forcedAspect !== null) {
-            return texObj.createView({ ...(viewDesc || {}), aspect: forcedAspect });
+            if (!viewDesc || typeof viewDesc !== 'object') {
+              return texObj.createView(
+                forcedAspect === 'stencil-only' ? FORCED_ASPECT_STENCIL_ONLY : FORCED_ASPECT_DEPTH_ONLY
+              );
+            }
+            const aspectDesc = { aspect: forcedAspect };
+            if (viewDesc.label !== undefined) aspectDesc.label = viewDesc.label;
+            if (viewDesc.format !== undefined) aspectDesc.format = viewDesc.format;
+            if (viewDesc.dimension !== undefined) aspectDesc.dimension = viewDesc.dimension;
+            if (viewDesc.baseMipLevel !== undefined) aspectDesc.baseMipLevel = viewDesc.baseMipLevel;
+            if (viewDesc.mipLevelCount !== undefined) aspectDesc.mipLevelCount = viewDesc.mipLevelCount;
+            if (viewDesc.baseArrayLayer !== undefined) aspectDesc.baseArrayLayer = viewDesc.baseArrayLayer;
+            if (viewDesc.arrayLayerCount !== undefined) aspectDesc.arrayLayerCount = viewDesc.arrayLayerCount;
+            if (viewDesc.usage !== undefined) aspectDesc.usage = viewDesc.usage;
+            return texObj.createView(aspectDesc);
           }
           return viewDesc ? texObj.createView(viewDesc) : texObj.createView();
         } catch (_err) {
@@ -859,9 +1147,113 @@
       if (device && typeof device === 'object') {
         const cache = this._dummyViewCachesByDevice.get(device);
         if (cache) {
-          cache.destroy();
+          try {
+            cache.destroy();
+          } catch (_) {
+            // Ignore teardown errors on a lost/mock device.
+          }
           this._dummyViewCachesByDevice.delete(device);
         }
+      }
+    }
+
+    reset(processor) {
+      this._scratchSwapchainAttachment.view = null;
+      this._scratchSwapchainAttachment.clearValue = undefined;
+      this._scratchSwapchainPassDesc.timestampWrites = undefined;
+      this._scratchComputePassDesc.timestampWrites = undefined;
+      for (let i = 0; i < this._batchSlicePool.length; i += 1) {
+        this._batchSlicePool[i].view = null;
+      }
+      if (!processor || typeof processor !== 'object') {
+        return;
+      }
+      const ps = processor._presentState;
+      if (ps) {
+        ps.encoder = null;
+        ps.activeSwapchain = null;
+        ps.swapchainTexture = null;
+        ps.swapchainView = null;
+        ps.activePass = null;
+        ps.activePassKind = null;
+        ps.renderPassOpened = false;
+        ps.renderPassIdx = 0;
+        ps.computePassIdx = 0;
+        ps.activePipelineId = null;
+        ps.activePipeline = null;
+        ps.activePipelineMeta = null;
+        ps.group0Entry = null;
+        ps.activeComputePipelineId = null;
+        ps.specializedActiveKey = null;
+        ps.cachedFrameSummary = null;
+        ps.overLimitGroupsMask = 0;
+      }
+      const pc = processor._passControl;
+      if (pc) {
+        pc.encoder = null;
+        pc.swapchainTexture = null;
+        pc.swapchainView = null;
+      }
+      if (processor._activePassState) {
+        this.resetActivePassState(processor);
+      }
+      if (processor._boundBindGroups || processor._boundVertexBuffers) {
+        this.clearPresentPassBindings(processor);
+      }
+      if (processor._boundBindGroupSlots && processor._boundBindGroupSlots.size > 0) {
+        for (const entry of processor._boundBindGroupSlots.values()) {
+          if (entry) {
+            entry.bindGroup = null;
+            entry.meta = null;
+            entry.entries = null;
+            entry.desc = null;
+          }
+        }
+      }
+      if (processor._boundVertexBufferSlots && processor._boundVertexBufferSlots.size > 0) {
+        for (const entry of processor._boundVertexBufferSlots.values()) {
+          if (entry) {
+            entry.buffer = null;
+          }
+        }
+      }
+      if (Array.isArray(processor._passCommandPool)) {
+        this.clearPassCommands(processor);
+      }
+    }
+
+    onDeviceLost(processorOrDevice) {
+      this.invalidateDeviceGuards(processorOrDevice);
+      const isProcessor = Boolean(
+        processorOrDevice &&
+          typeof processorOrDevice === 'object' &&
+          (processorOrDevice._presentState ||
+            processorOrDevice._activePassState ||
+            Array.isArray(processorOrDevice._passCommandPool))
+      );
+      if (!isProcessor) {
+        this.reset(null);
+        return;
+      }
+      const processor = processorOrDevice;
+      this.reset(processor);
+      processor._pendingEncoder = null;
+      processor._hasPendingUploadCommands = false;
+      processor._hasPendingGpuDetile = false;
+      processor._cachedCmdBuffer = null;
+      processor._cachedCmdView = null;
+      let ext = processor.extension;
+      while (ext) {
+        try {
+          if (typeof ext.onDeviceLost === 'function') {
+            ext.onDeviceLost();
+          } else if (typeof ext.reset === 'function') {
+            ext.reset();
+          }
+        } catch (_) {
+          // Device-lost cleanup must never throw.
+        }
+        ext = ext.next || null;
       }
     }
 
@@ -978,6 +1370,9 @@
       }
       processor._reusablePassCommands.length = 0;
       if (processor._passCommands !== processor._reusablePassCommands) {
+        if (Array.isArray(processor._passCommands)) {
+          processor._passCommands.length = 0;
+        }
         processor._passCommands = processor._reusablePassCommands;
       }
       let ext = processor.extension;
@@ -1816,7 +2211,7 @@
 
     passSetPipeline(processor, pass, pipeline) {
       const s = processor._activePassState;
-      if (s.pipeline === pipeline) {
+      if (s.pipeline === pipeline && (!pipeline || pipeline.destroyed !== true)) {
         processor._redundantStateCallsSkipped += 1;
         processor._redundantStateSkippedBreakdown.pipeline += 1;
         return false;
@@ -1828,6 +2223,7 @@
 
     passSetBindGroup(processor, pass, slot, bindGroup, dynamicOffsets) {
       const s = processor._activePassState;
+      const isLiveBg = !bindGroup || bindGroup.destroyed !== true;
       const hasDyn =
         dynamicOffsets !== undefined &&
         dynamicOffsets !== null &&
@@ -1837,7 +2233,7 @@
       if (slot >= 0 && slot < 4) {
         const prevBg = s.bindGroups[slot];
         const prevDyn = s.bindGroupDynamicOffsets[slot];
-        if (prevBg === bindGroup && prevDyn.count === dynLen) {
+        if (isLiveBg && prevBg === bindGroup && prevDyn.count === dynLen) {
           let sameOffsets = true;
           for (let k = 0; k < dynLen; k += 1) {
             if (prevDyn.values[k] !== (dynamicOffsets[k] >>> 0)) {
@@ -1865,7 +2261,7 @@
       }
 
       let extra = s.extraBindGroups.get(slot);
-      if (extra && extra.bindGroup === bindGroup && extra.count === dynLen) {
+      if (isLiveBg && extra && extra.bindGroup === bindGroup && extra.count === dynLen) {
         let sameOffsets = true;
         for (let k = 0; k < dynLen; k += 1) {
           if (extra.values[k] !== (dynamicOffsets[k] >>> 0)) {
@@ -1908,7 +2304,13 @@
           s.extraVertexBuffers.set(slot, vb);
         }
       }
-      if (vb.valid && vb.buffer === buffer && vb.offset === offset && vb.size === size) {
+      if (
+        vb.valid &&
+        vb.buffer === buffer &&
+        (!buffer || buffer.destroyed !== true) &&
+        vb.offset === offset &&
+        vb.size === size
+      ) {
         processor._redundantStateCallsSkipped += 1;
         processor._redundantStateSkippedBreakdown.vertexBuffer += 1;
         return false;
@@ -1930,6 +2332,7 @@
       if (
         ib.valid &&
         ib.buffer === buffer &&
+        (!buffer || buffer.destroyed !== true) &&
         ib.format === format &&
         ib.offset === offset &&
         ib.size === size
@@ -1952,44 +2355,58 @@
     }
 
     passSetViewport(processor, pass, x, y, w, h, minDepth, maxDepth) {
+      const targetSize = this._resolveActivePassTargetSize(processor, pass, this._scratchTargetSize);
+      const clamped = clampViewportValues(x, y, w, h, minDepth, maxDepth, targetSize, this._scratchViewport);
+      const cx = clamped.x;
+      const cy = clamped.y;
+      const cw = clamped.width;
+      const ch = clamped.height;
+      const cMinD = clamped.minDepth;
+      const cMaxD = clamped.maxDepth;
       const vp = processor._activePassState.viewport;
       if (
         vp.valid &&
-        vp.x === x &&
-        vp.y === y &&
-        vp.w === w &&
-        vp.h === h &&
-        vp.minDepth === minDepth &&
-        vp.maxDepth === maxDepth
+        vp.x === cx &&
+        vp.y === cy &&
+        vp.w === cw &&
+        vp.h === ch &&
+        vp.minDepth === cMinD &&
+        vp.maxDepth === cMaxD
       ) {
         processor._redundantStateCallsSkipped += 1;
         processor._redundantStateSkippedBreakdown.viewport += 1;
         return false;
       }
-      pass.setViewport(x, y, w, h, minDepth, maxDepth);
+      pass.setViewport(cx, cy, cw, ch, cMinD, cMaxD);
       vp.valid = true;
-      vp.x = x;
-      vp.y = y;
-      vp.w = w;
-      vp.h = h;
-      vp.minDepth = minDepth;
-      vp.maxDepth = maxDepth;
+      vp.x = cx;
+      vp.y = cy;
+      vp.w = cw;
+      vp.h = ch;
+      vp.minDepth = cMinD;
+      vp.maxDepth = cMaxD;
       return true;
     }
 
     passSetScissorRect(processor, pass, x, y, w, h) {
+      const targetSize = this._resolveActivePassTargetSize(processor, pass, this._scratchTargetSize);
+      const clamped = clampScissorValues(x, y, w, h, targetSize, this._scratchScissor);
+      const cx = clamped.x;
+      const cy = clamped.y;
+      const cw = clamped.width;
+      const ch = clamped.height;
       const sc = processor._activePassState.scissor;
-      if (sc.valid && sc.x === x && sc.y === y && sc.w === w && sc.h === h) {
+      if (sc.valid && sc.x === cx && sc.y === cy && sc.w === cw && sc.h === ch) {
         processor._redundantStateCallsSkipped += 1;
         processor._redundantStateSkippedBreakdown.scissor += 1;
         return false;
       }
-      pass.setScissorRect(x, y, w, h);
+      pass.setScissorRect(cx, cy, cw, ch);
       sc.valid = true;
-      sc.x = x;
-      sc.y = y;
-      sc.w = w;
-      sc.h = h;
+      sc.x = cx;
+      sc.y = cy;
+      sc.w = cw;
+      sc.h = ch;
       return true;
     }
 
@@ -2122,12 +2539,15 @@
 
     endPresentActivePass(processor) {
       const ps = processor._presentState;
-      if (ps.activePass) {
+      if (ps.activePass || ps.activePassKind !== null) {
+        const activePass = ps.activePass;
         const wasRender = ps.activePassKind === 'render';
-        try {
-          ps.activePass.end();
-        } catch (err) {
-          processor._recordOpValidationError('EndRenderPass', err);
+        if (activePass) {
+          try {
+            activePass.end();
+          } catch (err) {
+            processor._recordOpValidationError('EndRenderPass', err);
+          }
         }
         ps.activePass = null;
         ps.activePassKind = null;
@@ -2138,7 +2558,11 @@
         }
         if (wasRender && ps.encoder) {
           if (rsExt && typeof rsExt._flushActivePassProxies === 'function') {
-            rsExt._flushActivePassProxies(ps.encoder);
+            try {
+              rsExt._flushActivePassProxies(ps.encoder);
+            } catch (err) {
+              processor._recordOpValidationError('EndRenderPass', err);
+            }
           }
         }
       }
@@ -2146,19 +2570,32 @@
 
     ensurePresentRenderPass(processor, pipelineIdHint = null) {
       const ps = processor._presentState;
-      if (ps.activePassKind === 'render') return ps.activePass;
+      if (ps.activePassKind === 'render' && ps.activePass) return ps.activePass;
       processor._endPresentActivePass();
-      const attachment = {
-        view: ps.swapchainView,
-        loadOp: ps.renderPassOpened ? 'load' : 'clear',
-        storeOp: 'store',
-      };
-      if (!ps.renderPassOpened) {
-        attachment.clearValue = processor._clearColor;
+      const reuseScratch = this._canReusePassDescScratch(ps.encoder);
+      let attachment;
+      let passDesc;
+      if (reuseScratch) {
+        attachment = this._scratchSwapchainAttachment;
+        attachment.view = ps.swapchainView;
+        attachment.loadOp = ps.renderPassOpened ? 'load' : 'clear';
+        attachment.storeOp = 'store';
+        attachment.clearValue = ps.renderPassOpened ? undefined : processor._clearColor;
+        passDesc = this._scratchSwapchainPassDesc;
+        passDesc.timestampWrites = undefined;
+      } else {
+        attachment = {
+          view: ps.swapchainView,
+          loadOp: ps.renderPassOpened ? 'load' : 'clear',
+          storeOp: 'store',
+        };
+        if (!ps.renderPassOpened) {
+          attachment.clearValue = processor._clearColor;
+        }
+        passDesc = {
+          colorAttachments: [attachment],
+        };
       }
-      const passDesc = {
-        colorAttachments: [attachment],
-      };
       if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
         const pid = pipelineIdHint !== null ? pipelineIdHint : ps.activePipelineId;
         const shaderHash = processor._resolveShaderHashForPipeline(pid, 'render');
@@ -2172,7 +2609,23 @@
         }
       }
       ps.renderPassIdx += 1;
-      ps.activePass = ps.encoder.beginRenderPass(passDesc);
+      let pass = null;
+      try {
+        pass = ps.encoder.beginRenderPass(passDesc);
+      } finally {
+        if (reuseScratch) {
+          attachment.view = null;
+          attachment.clearValue = undefined;
+          passDesc.timestampWrites = undefined;
+        }
+      }
+      if (!pass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = pass;
       ps.activePassKind = 'render';
       ps.renderPassOpened = true;
       processor._resetActivePassState();
@@ -2181,8 +2634,10 @@
 
     ensurePresentComputePass(processor, pipelineIdHint = null) {
       const ps = processor._presentState;
-      if (ps.activePassKind === 'compute') return ps.activePass;
+      if (ps.activePassKind === 'compute' && ps.activePass) return ps.activePass;
       processor._endPresentActivePass();
+      const reuseScratch = this._canReusePassDescScratch(ps.encoder);
+      let pass = null;
       if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
         const pid = pipelineIdHint !== null ? pipelineIdHint : ps.activeComputePipelineId;
         const shaderHash = processor._resolveShaderHashForPipeline(pid, 'compute');
@@ -2192,13 +2647,32 @@
           shaderHash
         );
         ps.computePassIdx += 1;
-        ps.activePass = tsWrites
-          ? ps.encoder.beginComputePass({ timestampWrites: tsWrites })
-          : ps.encoder.beginComputePass();
+        if (tsWrites) {
+          if (reuseScratch) {
+            const cDesc = this._scratchComputePassDesc;
+            cDesc.timestampWrites = tsWrites;
+            try {
+              pass = ps.encoder.beginComputePass(cDesc);
+            } finally {
+              cDesc.timestampWrites = undefined;
+            }
+          } else {
+            pass = ps.encoder.beginComputePass({ timestampWrites: tsWrites });
+          }
+        } else {
+          pass = ps.encoder.beginComputePass();
+        }
       } else {
         ps.computePassIdx += 1;
-        ps.activePass = ps.encoder.beginComputePass();
+        pass = ps.encoder.beginComputePass();
       }
+      if (!pass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = pass;
       ps.activePassKind = 'compute';
       processor._resetActivePassState();
       return ps.activePass;
@@ -2226,13 +2700,21 @@
         }
       }
       ps.renderPassIdx += 1;
+      let pass = null;
       try {
-        ps.activePass = ps.encoder.beginRenderPass(descriptor);
+        pass = ps.encoder.beginRenderPass(descriptor);
       } finally {
         if (appliedScratchTsWrites) {
           descriptor.timestampWrites = undefined;
         }
       }
+      if (!pass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = pass;
       ps.activePassKind = 'render';
       ps.renderPassOpened = true;
       processor._resetActivePassState();
@@ -2503,6 +2985,12 @@
       passControl.swapchainHeight =
         activeSwapchain && activeSwapchain.height > 0 ? activeSwapchain.height : undefined;
 
+      let submitted = false;
+      let timerResolved = false;
+      let presentSceneTransition = false;
+      let presentResolutionChanged = false;
+      let presentIsIdleFrame = false;
+      try {
       const cmdsStartMs = profilePresent ? processor._getNowMs() : 0;
       const rsExt = processor._getRenderStateExtension();
       const hasRsPipelineLayoutHook = Boolean(
@@ -2822,7 +3310,7 @@
                     meta.groupIndex,
                     meta.bindGroupId,
                     isOverLimitBg ? null : bg || SENTINEL_BOUND_BIND_GROUP,
-                    isOverLimitBg ? bgMeta || { overLimits: true } : bgMeta
+                    isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
                   );
                 }
               } catch (err) {
@@ -2936,7 +3424,6 @@
         }
       }
 
-      let timerResolved = false;
       if (!readbackOnly && ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
         timerResolved = Boolean(processor.passTimer.resolveFrame(encoder));
       }
@@ -2961,7 +3448,6 @@
 
       // W99: guard encoder.finish() and queue.submit() separately so a torn-down WebGPU instance
       // (`OperationError`) is recorded as a sanitized Present event without crashing the worker.
-      let submitted = false;
       let commandBuffer = null;
       const finishStartMs = profilePresent ? processor._getNowMs() : 0;
       try {
@@ -3006,21 +3492,9 @@
       }
       processor._startRecordedReadbacks(submitted);
       if (readbackOnly) {
-        ps.encoder = null;
-        ps.activeSwapchain = null;
-        ps.swapchainTexture = null;
-        ps.swapchainView = null;
-        ps.cachedFrameSummary = null;
-        passControl.encoder = null;
-        passControl.swapchainTexture = null;
-        passControl.swapchainView = null;
         if (submitted && needsSwapchainTarget) processor._earlyFlushedThisFrame = true;
         return;
       }
-
-      let presentSceneTransition = false;
-      let presentResolutionChanged = false;
-      let presentIsIdleFrame = false;
 
       if (submitted) {
         const presentTs = processor._getNowMs();
@@ -3257,15 +3731,24 @@
         processor._frameStartMs = null;
       }
 
-      // Release per-frame GPU object references held by presentState / passControl before returning.
-      ps.encoder = null;
-      ps.activeSwapchain = null;
-      ps.swapchainTexture = null;
-      ps.swapchainView = null;
-      ps.cachedFrameSummary = null;
-      passControl.encoder = null;
-      passControl.swapchainTexture = null;
-      passControl.swapchainView = null;
+      } finally {
+        // Release per-frame GPU object references held by presentState / passControl even on error.
+        if (ps.activePass || ps.activePassKind !== null) {
+          processor._endPresentActivePass();
+        } else {
+          processor._clearPresentPassBindings();
+        }
+        ps.encoder = null;
+        ps.activeSwapchain = null;
+        ps.swapchainTexture = null;
+        ps.swapchainView = null;
+        ps.activePass = null;
+        ps.activePassKind = null;
+        ps.cachedFrameSummary = null;
+        passControl.encoder = null;
+        passControl.swapchainTexture = null;
+        passControl.swapchainView = null;
+      }
 
       const hasDeferredDestroys = processor._deferredGpuDestroys.length > 0;
       const needsWorkDoneFence =
@@ -4044,7 +4527,7 @@
                           meta.groupIndex,
                           meta.bindGroupId,
                           isOverLimitBg ? null : bg || SENTINEL_BOUND_BIND_GROUP,
-                          isOverLimitBg ? bgMeta || { overLimits: true } : bgMeta
+                          isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
                         );
                       }
                     } catch (err) {
@@ -4080,7 +4563,7 @@
                     meta.groupIndex,
                     meta.bindGroupId,
                     isOverLimitBg ? null : bg || SENTINEL_BOUND_BIND_GROUP,
-                    isOverLimitBg ? bgMeta || { overLimits: true } : bgMeta
+                    isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
                   );
                 }
               } catch (err) {
@@ -4137,6 +4620,28 @@
           }
         } catch (err) {
           processor._notePresentSubmitFailure(err);
+        } finally {
+          const ps = processor._presentState;
+          const passControl = processor._passControl;
+          if (ps && (ps.activePass || ps.activePassKind !== null)) {
+            processor._endPresentActivePass();
+          } else {
+            processor._clearPresentPassBindings();
+          }
+          if (ps) {
+            ps.encoder = null;
+            ps.activeSwapchain = null;
+            ps.swapchainTexture = null;
+            ps.swapchainView = null;
+            ps.activePass = null;
+            ps.activePassKind = null;
+            ps.cachedFrameSummary = null;
+          }
+          if (passControl) {
+            passControl.encoder = null;
+            passControl.swapchainTexture = null;
+            passControl.swapchainView = null;
+          }
         }
       }
 
@@ -4312,8 +4817,14 @@
       return presents;
     }
 
-    resolveCommandInputSlice(processor, input, byteLengthOpt) {
+    resolveCommandInputSlice(processor, input, byteLengthOpt, out = null) {
       if (input instanceof DataView) {
+        if (out) {
+          out.view = input;
+          out.startOffset = 0;
+          out.endOffset = input.byteLength;
+          return out;
+        }
         return { view: input, startOffset: 0, endOffset: input.byteLength };
       }
       if (
@@ -4326,12 +4837,25 @@
           optLen >= 0 && optLen <= input.byteLength && Number.isInteger(optLen)
             ? optLen
             : input.byteLength;
+        if (out) {
+          out.view = view;
+          out.startOffset = 0;
+          out.endOffset = endOffset;
+          return out;
+        }
         return { view, startOffset: 0, endOffset };
       }
       if (ArrayBuffer.isView(input)) {
         const view = processor._getCachedDataView(input.buffer);
         const startOffset = input.byteOffset;
-        return { view, startOffset, endOffset: startOffset + input.byteLength };
+        const endOffset = startOffset + input.byteLength;
+        if (out) {
+          out.view = view;
+          out.startOffset = startOffset;
+          out.endOffset = endOffset;
+          return out;
+        }
+        return { view, startOffset, endOffset };
       }
       return null;
     }
@@ -4461,47 +4985,89 @@
           : processor._coalescePresentsEnabled !== false;
       const beforeCoalesced = processor._coalescedPresents;
 
-      const slices = new Array(batches.length);
+      const batchCount = batches.length;
+      const pool = this._batchSlicePool;
+      const slices = batchCount <= MAX_BATCH_SLICE_POOL_SIZE ? pool : new Array(batchCount);
+      while (pool.length < Math.min(batchCount, MAX_BATCH_SLICE_POOL_SIZE)) {
+        pool.push({ view: null, startOffset: 0, endOffset: 0 });
+      }
+      const useOwnResolver =
+        processor._resolveCommandInputSlice ===
+        (this._processorProto
+          ? this._processorProto._resolveCommandInputSlice
+          : Object.getPrototypeOf(processor)._resolveCommandInputSlice);
       let lastPresentBatchIdx = -1;
-      for (let i = 0; i < batches.length; i += 1) {
-        const item = batches[i];
-        const raw =
-          item && typeof item === 'object' && !(item instanceof ArrayBuffer) && !ArrayBuffer.isView(item)
-            ? item.cmdBuffer || item.buffer || item.commands || item.data || null
-            : item;
-        const byteLen =
-          item && typeof item === 'object' && typeof item.byteLength === 'number'
-            ? item.byteLength
-            : -1;
-        const resolved = raw ? processor._resolveCommandInputSlice(raw, byteLen) : null;
-        slices[i] = resolved;
-        if (coalesce && resolved && resolved.view) {
-          const scan = processor._scanCommandViewPresents(
-            resolved.view,
-            resolved.startOffset,
-            resolved.endOffset
-          );
-          if (scan.count > 0) {
-            lastPresentBatchIdx = i;
+      let totalPresents = 0;
+      try {
+        for (let i = 0; i < batchCount; i += 1) {
+          const item = batches[i];
+          const raw =
+            item && typeof item === 'object' && !(item instanceof ArrayBuffer) && !ArrayBuffer.isView(item)
+              ? item.cmdBuffer || item.buffer || item.commands || item.data || null
+              : item;
+          const byteLen =
+            item && typeof item === 'object' && typeof item.byteLength === 'number'
+              ? item.byteLength
+              : -1;
+          let resolved = null;
+          if (raw) {
+            if (useOwnResolver && i < pool.length) {
+              resolved = this.resolveCommandInputSlice(processor, raw, byteLen, pool[i]);
+              if (!resolved) {
+                pool[i].view = null;
+              }
+            } else {
+              resolved = processor._resolveCommandInputSlice(raw, byteLen);
+              if (slices === pool) {
+                if (resolved) {
+                  pool[i].view = resolved.view;
+                  pool[i].startOffset = resolved.startOffset;
+                  pool[i].endOffset = resolved.endOffset;
+                  resolved = pool[i];
+                } else {
+                  pool[i].view = null;
+                }
+              } else {
+                slices[i] = resolved;
+              }
+            }
+          } else if (slices === pool) {
+            pool[i].view = null;
+          } else {
+            slices[i] = null;
+          }
+          if (coalesce && resolved && resolved.view) {
+            const scan = processor._scanCommandViewPresents(
+              resolved.view,
+              resolved.startOffset,
+              resolved.endOffset
+            );
+            if (scan.count > 0) {
+              lastPresentBatchIdx = i;
+            }
           }
         }
-      }
 
-      let totalPresents = 0;
-      for (let i = 0; i < slices.length; i += 1) {
-        const s = slices[i];
-        if (!s || !s.view) {
-          continue;
+        for (let i = 0; i < batchCount; i += 1) {
+          const s = slices[i];
+          if (!s || !s.view) {
+            continue;
+          }
+          const deferFinal = coalesce && lastPresentBatchIdx >= 0 && i < lastPresentBatchIdx;
+          const coalesceInternal = coalesce && lastPresentBatchIdx >= 0 && i <= lastPresentBatchIdx;
+          totalPresents += processor._executeCommandView(
+            s.view,
+            s.startOffset,
+            s.endOffset,
+            coalesceInternal,
+            deferFinal
+          );
         }
-        const deferFinal = coalesce && lastPresentBatchIdx >= 0 && i < lastPresentBatchIdx;
-        const coalesceInternal = coalesce && lastPresentBatchIdx >= 0 && i <= lastPresentBatchIdx;
-        totalPresents += processor._executeCommandView(
-          s.view,
-          s.startOffset,
-          s.endOffset,
-          coalesceInternal,
-          deferFinal
-        );
+      } finally {
+        const clearLimit = Math.min(batchCount, pool.length);
+        for (let i = 0; i < clearLimit; i += 1) {
+          pool[i].view = null;
+        }
       }
 
       return {
@@ -4922,6 +5488,8 @@
     DEFAULT_MAX_BIND_GROUPS,
     validateIndirectBufferCommand,
     validateBindGroupSlotAndOffsets,
+    clampViewportValues,
+    clampScissorValues,
   };
 
   if (root && typeof root === 'object') {

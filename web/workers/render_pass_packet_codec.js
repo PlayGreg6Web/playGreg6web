@@ -1128,20 +1128,20 @@
       return { width: w, height: h };
     }
     if (view.texture && typeof view.texture === 'object') {
-      const descSize =
-        view.texture.desc && view.texture.desc.size && typeof view.texture.desc.size === 'object'
-          ? view.texture.desc.size
-          : null;
-      const rawTexW = isValidTargetDims(view.texture.width, view.texture.height)
-        ? view.texture.width
-        : descSize && isValidTargetDims(descSize.width, descSize.height)
-          ? descSize.width
-          : 0;
-      const rawTexH = isValidTargetDims(view.texture.width, view.texture.height)
-        ? view.texture.height
-        : descSize && isValidTargetDims(descSize.width, descSize.height)
-          ? descSize.height
-          : 0;
+      const tex = view.texture;
+      let rawTexW = 0;
+      let rawTexH = 0;
+      if (isValidTargetDims(tex.width, tex.height)) {
+        rawTexW = tex.width;
+        rawTexH = tex.height;
+      } else {
+        const descSize =
+          tex.desc && tex.desc.size && typeof tex.desc.size === 'object' ? tex.desc.size : null;
+        if (descSize && isValidTargetDims(descSize.width, descSize.height)) {
+          rawTexW = descSize.width;
+          rawTexH = descSize.height;
+        }
+      }
       if (rawTexW > 0 && rawTexH > 0) {
         const texW = Math.floor(rawTexW);
         const texH = Math.floor(rawTexH);
@@ -1160,6 +1160,9 @@
           if (mip >= 31) {
             w = 1;
             h = 1;
+          } else if (texW <= 0x7fffffff && texH <= 0x7fffffff) {
+            w = Math.max(1, texW >>> mip);
+            h = Math.max(1, texH >>> mip);
           } else {
             const scale = Math.pow(2, mip);
             w = Math.max(1, Math.floor(texW / scale));
@@ -2237,10 +2240,10 @@
       targetOut = payloadBytes;
       explicitPayloadBytes = undefined;
     }
-    if (!view || offset < 0) return null;
+    if (!view || !(offset >= 0)) return null;
     const available =
       explicitPayloadBytes !== undefined ? explicitPayloadBytes : view.byteLength - offset;
-    if (available < COPY_TEXTURE_PAYLOAD_BYTES || offset + COPY_TEXTURE_PAYLOAD_BYTES > view.byteLength) {
+    if (!(available >= COPY_TEXTURE_PAYLOAD_BYTES) || !(offset + COPY_TEXTURE_PAYLOAD_BYTES <= view.byteLength)) {
       return null;
     }
     const dst = targetOut || {
@@ -2283,10 +2286,10 @@
       targetOut = payloadBytes;
       explicitPayloadBytes = undefined;
     }
-    if (!view || offset < 0) return null;
+    if (!view || !(offset >= 0)) return null;
     const available =
       explicitPayloadBytes !== undefined ? explicitPayloadBytes : view.byteLength - offset;
-    if (available < CLEAR_TEXTURE_PAYLOAD_BYTES || offset + CLEAR_TEXTURE_PAYLOAD_BYTES > view.byteLength) {
+    if (!(available >= CLEAR_TEXTURE_PAYLOAD_BYTES) || !(offset + CLEAR_TEXTURE_PAYLOAD_BYTES <= view.byteLength)) {
       return null;
     }
     const dst = targetOut || { textureId: 0, flags: 0 };
@@ -2298,7 +2301,7 @@
   // Decodes a 24-byte SET_VIEWPORT (opcode 28) payload.
   // Optionally writes into pre-allocated `out` and clamps to `targetSize` in-place.
   function decodeViewportPacket(view, offset = 0, out = null, targetSize = null) {
-    if (!view || offset < 0 || offset + VIEWPORT_PACKET_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + VIEWPORT_PACKET_BYTES <= view.byteLength)) {
       return null;
     }
     const dst = out || { x: 0, y: 0, width: 0, height: 0, minDepth: 0, maxDepth: 1 };
@@ -2317,7 +2320,7 @@
   // Decodes a 16-byte SET_SCISSOR_RECT (opcode 29) payload.
   // Optionally writes into pre-allocated `out` and clamps to `targetSize` in-place.
   function decodeScissorPacket(view, offset = 0, out = null, targetSize = null) {
-    if (!view || offset < 0 || offset + SCISSOR_PACKET_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + SCISSOR_PACKET_BYTES <= view.byteLength)) {
       return null;
     }
     const dst = out || { x: 0, y: 0, width: 0, height: 0 };
@@ -2333,7 +2336,7 @@
 
   // Decodes a 16-byte SET_BLEND_CONSTANT (opcode 30) payload with W266 NaN/Infinity/-0 sanitization.
   function decodeBlendConstantsPacket(view, offset = 0, out = null) {
-    if (!view || offset < 0 || offset + BLEND_CONSTANTS_PACKET_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + BLEND_CONSTANTS_PACKET_BYTES <= view.byteLength)) {
       return null;
     }
     const dst = out || { r: 0, g: 0, b: 0, a: 0 };
@@ -2346,7 +2349,7 @@
 
   // Decodes a 4-byte SET_STENCIL_REFERENCE (opcode 31) payload.
   function decodeStencilRefPacket(view, offset = 0, out = null) {
-    if (!view || offset < 0 || offset + STENCIL_REF_PACKET_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + STENCIL_REF_PACKET_BYTES <= view.byteLength)) {
       return null;
     }
     const dst = out || { reference: 0 };
@@ -2356,7 +2359,7 @@
 
   // Decodes the 5-byte primitive state block (topology, stripIndexFormat, frontFace, cullMode, unclippedDepth).
   function decodePrimitiveTopologyPacket(view, offset = 0, out = null) {
-    if (!view || offset < 0 || offset + PRIMITIVE_TOPOLOGY_PACKET_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + PRIMITIVE_TOPOLOGY_PACKET_BYTES <= view.byteLength)) {
       return null;
     }
     const topology = nameOf(PRIMITIVE_TOPOLOGY_NAMES, view.getUint8(offset)) || 'triangle-list';
@@ -2395,15 +2398,15 @@
       targetOut = payloadBytes;
       explicitPayloadBytes = undefined;
     }
-    if (!view || offset < 0) return null;
+    if (!view || !(offset >= 0)) return null;
     const available =
       explicitPayloadBytes !== undefined ? explicitPayloadBytes : view.byteLength - offset;
-    if (available < 16 || offset + 16 > view.byteLength) return null;
+    if (!(available >= 16) || !(offset + 16 <= view.byteLength)) return null;
     const groupIndex = view.getUint32(offset, true);
     const bindGroupId = view.getUint32(offset + 4, true);
     const count = view.getUint32(offset + 8, true);
     const required = 16 + count * 4;
-    if (required > available || offset + required > view.byteLength) return null;
+    if (!(required <= available) || !(offset + required <= view.byteLength)) return null;
     const dst = targetOut || {
       groupIndex: 0,
       bindGroupId: 0,
@@ -2493,7 +2496,7 @@
   }
 
   function decodeTextureViewDesc(view, offset = 0, out = null) {
-    if (!view || offset < 0 || offset + TEXTURE_VIEW_DESC_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + TEXTURE_VIEW_DESC_BYTES <= view.byteLength)) {
       return null;
     }
     // Fast path: all-zero 16-byte default view descriptor (most render pass attachments).
@@ -2945,7 +2948,7 @@
   }
 
   function decodeBeginRenderPass(view, offset = 0, out = null) {
-    if (!view || offset < 0 || offset + BEGIN_RENDER_PASS_BYTES > view.byteLength) {
+    if (!view || !(offset >= 0) || !(offset + BEGIN_RENDER_PASS_BYTES <= view.byteLength)) {
       return null;
     }
     let pool = out ? out._pool : null;

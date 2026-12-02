@@ -316,7 +316,7 @@ class SetViewportCommand {
     this.maxDepth = maxDepth;
   }
   run(ctl) {
-    if (ctl.passKind !== 'render') return;
+    if (!ctl || ctl.passKind !== 'render' || !ctl.pass) return;
     const h = this._handler;
     const targetSize = h._getActivePassTargetSize(ctl, h._scratch.targetSize);
     const raw = h._scratch.viewport;
@@ -330,13 +330,22 @@ class SetViewportCommand {
     const wasClamped = isViewportClamped(raw, vp);
     if (wasClamped) {
       h.telemetry.clampedViewports += 1;
-      const targetTag = targetSize ? `${targetSize.width}x${targetSize.height}` : 'unbounded';
-      h._recordTelemetryWarningOnce(
-        `clamp-viewport:${targetTag}`,
-        `clamped viewport (${raw.x},${raw.y},${raw.width}x${raw.height},d=${raw.minDepth}..${raw.maxDepth}) to (${vp.x},${vp.y},${vp.width}x${vp.height},d=${vp.minDepth}..${vp.maxDepth}) for target ${targetTag}`
-      );
+      const tw = targetSize ? targetSize.width : -2;
+      const th = targetSize ? targetSize.height : -2;
+      if (h._lastWarnedVpClampW !== tw || h._lastWarnedVpClampH !== th) {
+        h._lastWarnedVpClampW = tw;
+        h._lastWarnedVpClampH = th;
+        const targetTag = targetSize ? `${tw}x${th}` : 'unbounded';
+        const warnKey = `clamp-viewport:${targetTag}`;
+        if (!h._seenWarningKeys.has(warnKey)) {
+          h._recordTelemetryWarningOnce(
+            warnKey,
+            `clamped viewport (${raw.x},${raw.y},${raw.width}x${raw.height},d=${raw.minDepth}..${raw.maxDepth}) to (${vp.x},${vp.y},${vp.width}x${vp.height},d=${vp.minDepth}..${vp.maxDepth}) for target ${targetTag}`
+          );
+        }
+      }
     }
-    const ps = h._syncPassState(ctl.pass);
+    const ps = h._syncPassState(ctl.pass, 'render');
     if (
       h.elideRedundantState &&
       ps.hasViewport &&
@@ -384,7 +393,7 @@ class SetScissorRectCommand {
     this.height = height;
   }
   run(ctl) {
-    if (ctl.passKind !== 'render') return;
+    if (!ctl || ctl.passKind !== 'render' || !ctl.pass) return;
     const h = this._handler;
     const targetSize = h._getActivePassTargetSize(ctl, h._scratch.targetSize);
     const raw = h._scratch.scissor;
@@ -396,13 +405,22 @@ class SetScissorRectCommand {
     const wasClamped = isScissorClamped(raw, sc);
     if (wasClamped) {
       h.telemetry.clampedScissors += 1;
-      const targetTag = targetSize ? `${targetSize.width}x${targetSize.height}` : 'unbounded';
-      h._recordTelemetryWarningOnce(
-        `clamp-scissor:${targetTag}`,
-        `clamped scissor (${raw.x},${raw.y},${raw.width}x${raw.height}) to (${sc.x},${sc.y},${sc.width}x${sc.height}) for target ${targetTag}`
-      );
+      const tw = targetSize ? targetSize.width : -2;
+      const th = targetSize ? targetSize.height : -2;
+      if (h._lastWarnedScClampW !== tw || h._lastWarnedScClampH !== th) {
+        h._lastWarnedScClampW = tw;
+        h._lastWarnedScClampH = th;
+        const targetTag = targetSize ? `${tw}x${th}` : 'unbounded';
+        const warnKey = `clamp-scissor:${targetTag}`;
+        if (!h._seenWarningKeys.has(warnKey)) {
+          h._recordTelemetryWarningOnce(
+            warnKey,
+            `clamped scissor (${raw.x},${raw.y},${raw.width}x${raw.height}) to (${sc.x},${sc.y},${sc.width}x${sc.height}) for target ${targetTag}`
+          );
+        }
+      }
     }
-    const ps = h._syncPassState(ctl.pass);
+    const ps = h._syncPassState(ctl.pass, 'render');
     if (
       h.elideRedundantState &&
       ps.hasScissor &&
@@ -443,10 +461,10 @@ class SetBlendConstantCommand {
     this._color = { r, g, b, a };
   }
   run(ctl) {
-    if (ctl.passKind !== 'render') return;
+    if (!ctl || ctl.passKind !== 'render' || !ctl.pass) return;
     const h = this._handler;
     if (h) {
-      const ps = h._syncPassState(ctl.pass);
+      const ps = h._syncPassState(ctl.pass, 'render');
       if (
         h.elideRedundantState &&
         ps.hasBlend &&
@@ -487,10 +505,10 @@ class SetStencilReferenceCommand {
     this.reference = reference;
   }
   run(ctl) {
-    if (ctl.passKind !== 'render') return;
+    if (!ctl || ctl.passKind !== 'render' || !ctl.pass) return;
     const h = this._handler;
     if (h) {
-      const ps = h._syncPassState(ctl.pass);
+      const ps = h._syncPassState(ctl.pass, 'render');
       if (h.elideRedundantState && ps.hasStencil && ps.stencilRef === this.reference) {
         h.telemetry.elidedStencilRefSets += 1;
         return;
@@ -627,6 +645,10 @@ class BeginRenderPassCommand {
       ctl.endPass();
     }
     h._flushActivePassProxies(ctl && ctl.encoder);
+    h._activePass = null;
+    h._activePassTargetSize = null;
+    h._activePassRenderArea = null;
+    h._resetPassState(null);
     const desc = h.buildRenderPassDescriptor(this._decoded, this._resolvers, ctl);
     const refSize = h._lastPassReferenceSize;
     h._lastPassReferenceSize = null;
@@ -634,9 +656,6 @@ class BeginRenderPassCommand {
     const pendingRenderArea = h._pendingPassRenderArea;
     h._pendingPassProxies = null;
     h._pendingPassRenderArea = null;
-    h._activePass = null;
-    h._activePassTargetSize = null;
-    h._activePassRenderArea = null;
     let hasColor = false;
     const colorAtts = desc.colorAttachments;
     if (Array.isArray(colorAtts)) {
@@ -650,7 +669,10 @@ class BeginRenderPassCommand {
     }
     const hasDepthStencil = Boolean(desc.depthStencilAttachment && desc.depthStencilAttachment.view);
     if (!hasColor && !hasDepthStencil) {
-      if (ctl.passKind === 'render' && typeof ctl.endPass === 'function') {
+      if (desc === h._scratchRpDescriptor) {
+        h._clearScratchRenderPassDescriptor();
+      }
+      if (ctl && ctl.pass && typeof ctl.endPass === 'function') {
         ctl.endPass();
       }
       h._resetPassState(null);
@@ -660,12 +682,27 @@ class BeginRenderPassCommand {
       );
       return;
     }
-    const pass = ctl.beginRenderPass(desc);
-    const activePass = pass || ctl.pass || null;
+    let pass = null;
+    try {
+      pass = ctl.beginRenderPass(desc);
+    } finally {
+      if (desc === h._scratchRpDescriptor) {
+        h._clearScratchRenderPassDescriptor();
+      }
+    }
+    const activePass = pass || (ctl && ctl.pass) || null;
+    if (!activePass) {
+      h._activePass = null;
+      h._activePassProxies = null;
+      h._activePassRenderArea = null;
+      h._activePassTargetSize = null;
+      h._resetPassState(null);
+      return;
+    }
     h._activePass = activePass;
     h._activePassProxies = pendingProxies;
     h._activePassRenderArea = pendingRenderArea;
-    const ps = h._resetPassState(activePass);
+    const ps = h._resetPassState(activePass, 'render');
     const resolvedTargetSize =
       pendingRenderArea ||
       refSize ||
@@ -1082,6 +1119,11 @@ class RenderStatePackets {
       get: () => this._snapshotWarnings(),
     });
     this._seenWarningKeys = new Set();
+    this._lastWarnedVpClampW = -1;
+    this._lastWarnedVpClampH = -1;
+    this._lastWarnedScClampW = -1;
+    this._lastWarnedScClampH = -1;
+    this._swapchainFormatResolvers = new Map();
     this.lastError = null;
     this._packetError = null;
     // W104: 'gen:textureId' keys of missing render-pass attachments already reported once.
@@ -1092,20 +1134,50 @@ class RenderStatePackets {
     this._lastPassReferenceSize = null;
     // W302: pre-allocated scratch bag and reusable END_RENDER_PASS command for zero-alloc hot paths.
     this._scratch = createRenderStateScratch();
+    this._scratchSanitizeRpResult = this._scratch.sanitizeRenderPass;
     this._endRenderPassCmd = {
       type: 'renderState',
       _rsPassOp: 'endRenderPass',
       _wgpuMeta: { kind: 'endRenderPass' },
       run: (ctl) => {
-        if (ctl.passKind === 'render') ctl.endPass();
-        this._flushActivePassProxies(ctl && ctl.encoder);
-        this._activePass = null;
-        this._activePassTargetSize = null;
-        this._activePassRenderArea = null;
-        this._lastPassReferenceSize = null;
-        this._resetPassState(null);
+        try {
+          if (ctl && ctl.passKind === 'render' && typeof ctl.endPass === 'function') {
+            ctl.endPass();
+          }
+        } finally {
+          try {
+            this._flushActivePassProxies(ctl && ctl.encoder);
+          } finally {
+            this._activePass = null;
+            this._activePassTargetSize = null;
+            this._activePassRenderArea = null;
+            this._lastPassReferenceSize = null;
+            this._resetPassState(null);
+          }
+        }
       },
     };
+  }
+
+  _clearScratchRenderPassDescriptor() {
+    if (this._scratchRpColorAttachments) {
+      this._scratchRpColorAttachments.length = 0;
+    }
+    if (this._scratchRpColorSlots) {
+      for (let i = 0; i < this._scratchRpColorSlots.length; i += 1) {
+        const slot = this._scratchRpColorSlots[i];
+        slot.view = null;
+        slot.clearValue = undefined;
+        slot.depthSlice = undefined;
+      }
+    }
+    if (this._scratchRpDepthSlot) {
+      this._scratchRpDepthSlot.view = null;
+    }
+    if (this._scratchRpDescriptor) {
+      this._scratchRpDescriptor.depthStencilAttachment = undefined;
+      this._scratchRpDescriptor.timestampWrites = undefined;
+    }
   }
 
   _resetPassBindGroups(pass, passKind = null) {
@@ -1738,21 +1810,15 @@ class RenderStatePackets {
     this._scratchPresentXParams.pipeline = null;
     this._scratchPresentXResult.view = null;
     this._scratchPresentXResult.bindGroup = null;
-    if (this._scratchRpColorAttachments) this._scratchRpColorAttachments.length = 0;
-    if (this._scratchRpColorSlots) {
-      for (let i = 0; i < this._scratchRpColorSlots.length; i += 1) {
-        this._scratchRpColorSlots[i].view = null;
-        this._scratchRpColorSlots[i].clearValue = undefined;
-        this._scratchRpColorSlots[i].depthSlice = undefined;
-      }
-    }
-    if (this._scratchRpDepthSlot) {
-      this._scratchRpDepthSlot.view = null;
-    }
-    if (this._scratchRpDescriptor) {
-      this._scratchRpDescriptor.depthStencilAttachment = undefined;
-      this._scratchRpDescriptor.timestampWrites = undefined;
-    }
+    this._scratchLastRenderGroup0.bindGroupId = 0;
+    this._scratchLastRenderGroup0.bindGroupDesc = null;
+    this._scratchLastRenderGroup0.dynamicOffsets = EMPTY_DYNAMIC_OFFSETS;
+    this._scratchLastComputeGroup0.bindGroupId = 0;
+    this._scratchLastComputeGroup0.bindGroupDesc = null;
+    this._scratchLastComputeGroup0.dynamicOffsets = EMPTY_DYNAMIC_OFFSETS;
+    this._scratchRemapResult.status = 'empty';
+    this._scratchRemapResult.bindGroup = null;
+    this._clearScratchRenderPassDescriptor();
     if (this._vpCmdPool.length > MAX_FRAME_CMD_POOL) this._vpCmdPool.length = MAX_FRAME_CMD_POOL;
     if (this._scCmdPool.length > MAX_FRAME_CMD_POOL) this._scCmdPool.length = MAX_FRAME_CMD_POOL;
     if (this._bcCmdPool.length > MAX_FRAME_CMD_POOL) this._bcCmdPool.length = MAX_FRAME_CMD_POOL;
@@ -1998,12 +2064,74 @@ class RenderStatePackets {
     this.emptyFragment = null;
     this._activePass = null;
     this._activePassTargetSize = null;
+    this._activePassTargetSizeSlot.width = 0;
+    this._activePassTargetSizeSlot.height = 0;
     this._lastPassReferenceSize = null;
+    this._lastWarnedVpClampW = -1;
+    this._lastWarnedVpClampH = -1;
+    this._lastWarnedScClampW = -1;
+    this._lastWarnedScClampH = -1;
+    this._scratchAttachmentSizes.depthStencil = null;
+    this._scratchAttachmentSizes.depthSampleCount = null;
+    this._scratchAttachmentSizes.depthFormat = null;
+    this._scratchAttachmentSizes.depthUsage = null;
+    this._scratchAttachmentSizes.device = null;
     this._resetPassState(null);
+    if (this._passState && Array.isArray(this._passState.bgOffsetsOverflow)) {
+      this._passState.bgOffsetsOverflow.fill(null);
+    }
     if (this._deviceBufferLimitsCache) {
       this._deviceBufferLimitsCache.device = null;
       this._deviceBufferLimitsCache.deviceGeneration = -1;
       this._deviceBufferLimitsCache.limitsRef = null;
+    }
+  }
+
+  onDeviceLost(newDevice) {
+    this.reset();
+    if (this._attachmentProxyPlanner && typeof this._attachmentProxyPlanner.onDeviceLost === 'function') {
+      try {
+        this._attachmentProxyPlanner.onDeviceLost();
+      } catch (_) {
+        // Ignore teardown failures on a lost device.
+      }
+    }
+    this.layoutsByContent.clear();
+    this.bindGroupLayouts.clear();
+    this.pipelineLayouts.clear();
+    this.pipelineLayoutMeta.clear();
+    this.computePipelineMeta.clear();
+    this.renderPipelineAutoLayoutMeta.clear();
+    if (this.processor && typeof this.processor._unpinShaderModuleIds === 'function') {
+      for (const tok of this.pendingAsyncRenderPipelines.values()) {
+        if (tok) this.processor._unpinShaderModuleIds(tok.shaderIdA, tok.shaderIdB);
+      }
+      for (const tok of this.pendingAsyncComputePipelines.values()) {
+        if (tok) this.processor._unpinShaderModuleIds(tok.shaderIdA, tok.shaderIdB);
+      }
+    }
+    this.pendingAsyncRenderPipelines.clear();
+    this.pendingAsyncComputePipelines.clear();
+    this.bindGroupDescriptors.clear();
+    this.samplerMeta.clear();
+    this.textureMeta.clear();
+    this._reportedMissingTextures.clear();
+    if (arguments.length > 0 && newDevice && typeof newDevice === 'object') {
+      this.device = newDevice;
+      this._cachedDeviceGeneration =
+        this.processor && Number.isInteger(this.processor._deviceGeneration)
+          ? this.processor._deviceGeneration
+          : this._cachedDeviceGeneration;
+    } else {
+      this.device = null;
+      this._cachedDeviceGeneration = -1;
+    }
+    if (this.next && typeof this.next.onDeviceLost === 'function') {
+      try {
+        this.next.onDeviceLost(newDevice);
+      } catch (_) {
+        // Device-lost propagation must never throw.
+      }
     }
   }
 
@@ -2033,6 +2161,7 @@ class RenderStatePackets {
     this.textureMeta.clear();
     this._textureGenerations.clear();
     this._reportedMissingTextures.clear();
+    this._swapchainFormatResolvers.clear();
     this._vpCmdPool.length = 0;
     this._scCmdPool.length = 0;
     this._bcCmdPool.length = 0;
@@ -3001,6 +3130,14 @@ class RenderStatePackets {
     } else if (writeIdx !== cmdCount) {
       cmds.length = writeIdx;
     }
+    lastRenderGroup0.bindGroupId = 0;
+    lastRenderGroup0.bindGroupDesc = null;
+    lastRenderGroup0.dynamicOffsets = EMPTY_DYNAMIC_OFFSETS;
+    lastComputeGroup0.bindGroupId = 0;
+    lastComputeGroup0.bindGroupDesc = null;
+    lastComputeGroup0.dynamicOffsets = EMPTY_DYNAMIC_OFFSETS;
+    this._scratchRemapResult.status = 'empty';
+    this._scratchRemapResult.bindGroup = null;
   }
 
   // ---- Textures and views ----
@@ -3698,7 +3835,11 @@ class RenderStatePackets {
       if (!requestedFormat) {
         return SWAPCHAIN_VIEW_SENTINEL;
       }
-      return (ctl) => {
+      let cachedResolver = this._swapchainFormatResolvers.get(requestedFormat);
+      if (cachedResolver !== undefined) {
+        return cachedResolver;
+      }
+      cachedResolver = (ctl) => {
         if (
           ctl &&
           ctl.swapchainTexture &&
@@ -3723,6 +3864,14 @@ class RenderStatePackets {
         }
         return ctl.swapchainView;
       };
+      if (this._swapchainFormatResolvers.size >= 32) {
+        const oldestFmt = this._swapchainFormatResolvers.keys().next().value;
+        if (oldestFmt !== undefined) {
+          this._swapchainFormatResolvers.delete(oldestFmt);
+        }
+      }
+      this._swapchainFormatResolvers.set(requestedFormat, cachedResolver);
+      return cachedResolver;
     }
     const isDepthStencil = Boolean(options && options.isDepthStencil);
     const full = this._resolveTextureMetaFull(textureId, this._scratchTexMeta);
@@ -4192,32 +4341,39 @@ class RenderStatePackets {
     this._scratchAttachmentSizes.depthFormat = depthFormat;
     this._scratchAttachmentSizes.depthUsage = depthUsage;
     this._scratchAttachmentSizes.device = this.device;
-    const sanitized = sanitizeRenderPassAttachments(
-      descriptor,
-      this._scratchAttachmentSizes,
-      this._scratchSanitizeRpResult
-    );
-    colorSizes.length = 0;
-    colorSampleCounts.length = 0;
-    colorFormats.length = 0;
-    this._scratchAttachmentSizes.depthStencil = null;
-    this._scratchAttachmentSizes.depthSampleCount = null;
-    this._scratchAttachmentSizes.depthFormat = null;
-    this._scratchAttachmentSizes.depthUsage = null;
-    this._scratchAttachmentSizes.device = null;
-    this._lastPassReferenceSize = sanitized.referenceSize;
-    if (sanitized.sanitizedCount > 0) {
-      this.telemetry.sanitizedAttachments += sanitized.sanitizedCount;
-      for (let i = 0; i < sanitized.warnings.length; i += 1) {
-        const w = sanitized.warnings[i];
-        this._recordTelemetryWarningOnce(w.key, w.message);
+    let sanitized;
+    try {
+      sanitized = sanitizeRenderPassAttachments(
+        descriptor,
+        this._scratchAttachmentSizes,
+        this._scratchSanitizeRpResult
+      );
+      this._lastPassReferenceSize = sanitized.referenceSize;
+      if (sanitized.sanitizedCount > 0) {
+        this.telemetry.sanitizedAttachments += sanitized.sanitizedCount;
+        for (let i = 0; i < sanitized.warnings.length; i += 1) {
+          const w = sanitized.warnings[i];
+          this._recordTelemetryWarningOnce(w.key, w.message);
+        }
       }
+      return sanitized.descriptor;
+    } finally {
+      colorSizes.length = 0;
+      colorSampleCounts.length = 0;
+      colorFormats.length = 0;
+      this._scratchAttachmentSizes.depthStencil = null;
+      this._scratchAttachmentSizes.depthSampleCount = null;
+      this._scratchAttachmentSizes.depthFormat = null;
+      this._scratchAttachmentSizes.depthUsage = null;
+      this._scratchAttachmentSizes.device = null;
+      this._scratchTexMeta.texture = null;
+      this._scratchTexMeta.meta = null;
+      this._scratchTexMetaSize.texture = null;
+      this._scratchTexMetaSize.meta = null;
+      this._scratchSanitizeRpResult.descriptor = null;
+      this._scratchSanitizeRpResult.referenceSize = null;
+      this._scratchSanitizeRpResult.warnings = EMPTY_WARNINGS;
     }
-    const resultDesc = sanitized.descriptor;
-    sanitized.descriptor = null;
-    sanitized.referenceSize = null;
-    sanitized.warnings = EMPTY_WARNINGS;
-    return resultDesc;
   }
 
   // W104: report a missing render-pass attachment once per texture id and device generation
