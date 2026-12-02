@@ -14,7 +14,9 @@
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITES = 64;
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024; // 16 MiB strict RAM cap on queued OPFS L2 write-through payloads
   const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY = 4;
-  const DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS = 8; // Macrotask yield between trickled OPFS writes while live HTTPFS reads are busy
+  const DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS = 8; // Retained constant for backwards-compatible exports
+  const DEFAULT_OPFS_L2_WRITE_IDLE_DEBOUNCE_MS = 250; // Idle debounce before resuming OPFS L2 writes after live reads drop to 0
+  const DEFAULT_OPFS_L2_LOOPBACK_MIN_UNIT_BYTES = 512 * 1024; // 512 KiB: bypass small OPFS L2 IPC on loopback/localhost origins
   const DEFAULT_OPFS_L2_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB bounded OPFS L2 SSD cap (quota-clamped <= 25%)
   const DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB conservative cap when storage.estimate() is unavailable
   const DEFAULT_OPFS_L2_QUOTA_RATIO = 0.25; // Never exceed 25% of reported origin storage quota
@@ -30,6 +32,58 @@
   const HEX_LUT = new Array(256);
   for (let i = 0; i < 256; i += 1) {
     HEX_LUT[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+  }
+
+  function isLoopbackHostname(hostname) {
+    if (typeof hostname !== 'string' || hostname.length === 0) {
+      return false;
+    }
+    const h = hostname.trim().toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') {
+      return true;
+    }
+    if (h.startsWith('127.')) {
+      return /^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(h);
+    }
+    return false;
+  }
+
+  function extractHostnameFromHttpUrl(url) {
+    if (typeof url !== 'string' || url.length < 8) {
+      return null;
+    }
+    const match = /^https?:\/\/(\[[^\]]+\]|[^/?#:]+)/i.exec(url);
+    return match ? match[1] : null;
+  }
+
+  function detectOriginHostname(scope) {
+    try {
+      const loc =
+        (scope && scope.location) ||
+        (typeof globalThis !== 'undefined' && globalThis && globalThis.location) ||
+        (typeof location !== 'undefined' ? location : null);
+      if (!loc || typeof loc !== 'object') {
+        return '';
+      }
+      if (typeof loc.hostname === 'string' && loc.hostname.length > 0) {
+        return loc.hostname;
+      }
+      if (typeof loc.origin === 'string' && loc.origin.length > 0) {
+        const extracted = extractHostnameFromHttpUrl(loc.origin);
+        if (extracted) {
+          return extracted;
+        }
+      }
+      if (typeof loc.href === 'string' && loc.href.length > 0) {
+        const extracted = extractHostnameFromHttpUrl(loc.href);
+        if (extracted) {
+          return extracted;
+        }
+      }
+    } catch {
+      // Ignore restricted location accessors in sandboxed environments.
+    }
+    return '';
   }
 
   function basenameOfPath(posixPath) {
@@ -575,6 +629,8 @@
       opfsL2NegFilterHits: 0,
       opfsL2WritePacedYields: 0,
       opfsL2WriteCoalescedSkips: 0,
+      opfsL2WriteIdleDefers: 0,
+      opfsL2LoopbackBypasses: 0,
     };
   }
 
@@ -650,7 +706,38 @@
       if (this._stats.opfsL2WriteCoalescedSkips === undefined) {
         this._stats.opfsL2WriteCoalescedSkips = 0;
       }
+      if (this._stats.opfsL2WriteIdleDefers === undefined) {
+        this._stats.opfsL2WriteIdleDefers = 0;
+      }
+      if (this._stats.opfsL2LoopbackBypasses === undefined) {
+        this._stats.opfsL2LoopbackBypasses = 0;
+      }
       this._hitBuffers = opts.hitBuffers instanceof WeakSet ? opts.hitBuffers : new WeakSet();
+
+      this.syncHandleFlushOnWrite = opts.syncHandleFlushOnWrite === true;
+      this._originHostname =
+        typeof opts.originHostname === 'string'
+          ? opts.originHostname
+          : detectOriginHostname(globalScope);
+      this._isLoopbackOrigin =
+        typeof opts.isLoopbackOrigin === 'boolean'
+          ? opts.isLoopbackOrigin
+          : isLoopbackHostname(this._originHostname);
+      // Default true on loopback origins (127.0.0.1 / localhost / ::1) where local HTTP Range
+      // fetches serve from OS page cache (<0.3 ms) 20-100x faster than small Chrome OPFS IPC;
+      // default false on remote origins and Node tests without a browser location unless explicitly enabled.
+      this.bypassSmallL2OnLoopback =
+        opts.bypassSmallL2OnLoopback !== undefined
+          ? Boolean(opts.bypassSmallL2OnLoopback)
+          : this._isLoopbackOrigin;
+      const rawLoopbackMinBytes =
+        opts.loopbackMinUnitBytes !== undefined
+          ? opts.loopbackMinUnitBytes
+          : opts.opfsL2LoopbackMinUnitBytes;
+      this.loopbackMinUnitBytes =
+        Number.isFinite(rawLoopbackMinBytes) && rawLoopbackMinBytes >= 0
+          ? Math.floor(rawLoopbackMinBytes)
+          : DEFAULT_OPFS_L2_LOOPBACK_MIN_UNIT_BYTES;
 
       this._getFetchImpl =
         typeof opts.getFetchImpl === 'function'
@@ -674,6 +761,16 @@
         Number.isFinite(opts.busyWriteYieldMs) && opts.busyWriteYieldMs >= 0
           ? Math.floor(opts.busyWriteYieldMs)
           : DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS;
+      const rawIdleDebounceMs =
+        opts.writeIdleDebounceMs !== undefined
+          ? opts.writeIdleDebounceMs
+          : opts.opfsL2WriteIdleDebounceMs;
+      this._writeIdleDebounceMs =
+        Number.isFinite(rawIdleDebounceMs) && rawIdleDebounceMs >= 0
+          ? Math.floor(rawIdleDebounceMs)
+          : DEFAULT_OPFS_L2_WRITE_IDLE_DEBOUNCE_MS;
+      this._idleDebounceTimer = null;
+      this._idleDebouncePending = false;
       this._pumpYieldTimer = null;
       this._pumpYieldPending = false;
       this._getDefaultUnitBytes =
@@ -833,10 +930,22 @@
       const next = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
       const prev = this._activeReadCount;
       this._activeReadCount = next;
+      if (next > 0) {
+        this._cancelIdleDebounce();
+        this._cancelBusyPumpYield();
+        return;
+      }
       if (prev > 0 && next === 0 && !this.isReadBusy()) {
         this._cancelBusyPumpYield();
         if (this._opfsL2WriteQueue.size > 0) {
-          this.pumpWriteQueue();
+          if (this._writeIdleDebounceMs > 0 && this._opfsL2WriteWaiters.length === 0) {
+            this._scheduleIdleDebounce();
+          } else {
+            this._cancelIdleDebounce();
+            this.pumpWriteQueue();
+          }
+        } else {
+          this._cancelIdleDebounce();
         }
       }
     }
@@ -859,7 +968,52 @@
       }
       this._cancelBusyPumpYield();
       if (this._opfsL2WriteQueue.size > 0) {
-        this.pumpWriteQueue();
+        if (this._writeIdleDebounceMs > 0 && this._opfsL2WriteWaiters.length === 0) {
+          this._scheduleIdleDebounce();
+        } else {
+          this._cancelIdleDebounce();
+          this.pumpWriteQueue();
+        }
+      } else {
+        this._cancelIdleDebounce();
+      }
+    }
+
+    _cancelIdleDebounce() {
+      this._idleDebouncePending = false;
+      if (this._idleDebounceTimer !== null) {
+        if (typeof clearTimeout === 'function') {
+          clearTimeout(this._idleDebounceTimer);
+        }
+        this._idleDebounceTimer = null;
+      }
+    }
+
+    _scheduleIdleDebounce() {
+      if (this._opfsL2WriteQueue.size === 0) {
+        this._cancelIdleDebounce();
+        return;
+      }
+      this._cancelIdleDebounce();
+      this._idleDebouncePending = true;
+      this._stats.opfsL2WriteIdleDefers = (this._stats.opfsL2WriteIdleDefers || 0) + 1;
+      const resume = () => {
+        this._idleDebounceTimer = null;
+        this._idleDebouncePending = false;
+        if (this._opfsL2WriteQueue.size > 0 && !this.isReadBusy()) {
+          this.pumpWriteQueue();
+        }
+      };
+      if (typeof setTimeout === 'function') {
+        const timer = setTimeout(resume, this._writeIdleDebounceMs);
+        // Never keep Node 20/24 test event loops alive for background idle OPFS write-through;
+        // explicit flushWrites() cancels this timer and pumps synchronously with force=true.
+        if (timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+        this._idleDebounceTimer = timer;
+      } else {
+        Promise.resolve().then(resume);
       }
     }
 
@@ -887,10 +1041,30 @@
         }
       };
       if (typeof setTimeout === 'function') {
-        this._pumpYieldTimer = setTimeout(resume, this._busyWriteYieldMs);
+        const timer = setTimeout(resume, this._busyWriteYieldMs);
+        if (timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+        this._pumpYieldTimer = timer;
       } else {
         Promise.resolve().then(resume);
       }
+    }
+
+    _shouldBypassSmallLoopbackEntry(url, unitLength) {
+      if (!this.bypassSmallL2OnLoopback || this.loopbackMinUnitBytes <= 0) {
+        return false;
+      }
+      if (!Number.isFinite(unitLength) || unitLength >= this.loopbackMinUnitBytes) {
+        return false;
+      }
+      if (typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'))) {
+        const host = extractHostnameFromHttpUrl(url);
+        if (host !== null && !isLoopbackHostname(host)) {
+          return false;
+        }
+      }
+      return true;
     }
 
     isHitBuffer(buf) {
@@ -906,6 +1080,7 @@
     }
 
     _clearWriteQueue() {
+      this._cancelIdleDebounce();
       this._cancelBusyPumpYield();
       this._opfsL2WriteQueue.clear();
       this._opfsL2QueuedBytes = 0;
@@ -1474,7 +1649,11 @@
                 }
                 pos += step;
               }
-              if (typeof syncHandle.flush === 'function') {
+              // OPFS L2 is a rebuildable read-only cache validated by exact length + ETag
+              // fingerprint on read. Skip syncHandle.flush() by default to avoid a synchronous
+              // Windows NTFS FlushFileBuffers() fsync barrier per chunk/slab; syncHandle.close()
+              // flushes buffered bytes to the OS file cache cleanly.
+              if (this.syncHandleFlushOnWrite && typeof syncHandle.flush === 'function') {
                 await syncHandle.flush();
               }
             } finally {
@@ -1684,6 +1863,10 @@
     async tryRead(url, offset, unitLength, knownSize = null, overrideFp = null) {
       const backend = this.getBackend();
       if (!backend) {
+        return null;
+      }
+      if (this._shouldBypassSmallLoopbackEntry(url, unitLength)) {
+        this._stats.opfsL2LoopbackBypasses = (this._stats.opfsL2LoopbackBypasses || 0) + 1;
         return null;
       }
       const normPath = this._normalizePathCached(url);
@@ -2526,34 +2709,27 @@
 
     pumpWriteQueue(options = {}) {
       const force = Boolean((options && options.force) || this._opfsL2WriteWaiters.length > 0);
-      // Read-priority pacing: defer background OPFS L2 write-through while live HTTPFS reads
-      // are active, EXCEPT once the pending write queue reaches half capacity by count OR bytes
-      // (sustained boot/world streaming) where we trickle at most 1 write per macrotask tick with
-      // a short yield so SyncAccessHandle/NTFS writes never starve active DirectStorage reads.
+      // Strict read-priority gating: never start new background OPFS L2 writes while live
+      // HTTPFS / demand reads are active (or during the post-read idle debounce window).
+      // Queue overflow is handled cleanly via drop/coalesce in maybeWriteThrough() so NTFS
+      // writes never contend with active boot or world streaming.
       const readBusy = !force && this.isReadBusy();
-      if (force || !readBusy) {
+      if (force) {
+        this._cancelIdleDebounce();
         this._cancelBusyPumpYield();
-      } else if (this._pumpYieldPending) {
+      } else if (readBusy) {
+        this._cancelIdleDebounce();
+        this._cancelBusyPumpYield();
+        return;
+      } else if (this._idleDebouncePending) {
         return;
       }
-      const queuePressureThreshold = Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2));
-      const queueBytePressureThreshold =
-        this.maxPendingOpfsL2WriteBytes > 0
-          ? Math.floor(this.maxPendingOpfsL2WriteBytes / 2)
-          : Infinity;
-      const underQueuePressure =
-        this._opfsL2WriteQueue.size >= queuePressureThreshold ||
-        this._opfsL2QueuedBytes >= queueBytePressureThreshold;
-      const effectiveConcurrency = readBusy
-        ? underQueuePressure
-          ? 1
-          : 0
-        : this.maxOpfsL2WriteConcurrency;
+      const effectiveConcurrency = this.maxOpfsL2WriteConcurrency;
       if (effectiveConcurrency <= 0) {
         return;
       }
       let startedInCall = 0;
-      const maxStartsThisCall = readBusy ? 1 : effectiveConcurrency;
+      const maxStartsThisCall = effectiveConcurrency;
       while (
         startedInCall < maxStartsThisCall &&
         this._activeOpfsL2Writes.size < effectiveConcurrency &&
@@ -2594,14 +2770,10 @@
           this._activeOpfsL2Writes.delete(writePromise);
           const shouldForce = force || this._opfsL2WriteWaiters.length > 0;
           if (this._opfsL2WriteQueue.size > 0) {
-            if (!shouldForce && this.isReadBusy()) {
-              const stillPressured =
-                this._opfsL2WriteQueue.size >=
-                  Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2)) ||
-                (this.maxPendingOpfsL2WriteBytes > 0 &&
-                  this._opfsL2QueuedBytes >= Math.floor(this.maxPendingOpfsL2WriteBytes / 2));
-              if (stillPressured) {
-                this._scheduleBusyPumpYield();
+            if (!shouldForce && (this.isReadBusy() || this._idleDebouncePending)) {
+              if (this.isReadBusy()) {
+                this._cancelIdleDebounce();
+                this._cancelBusyPumpYield();
               }
             } else {
               this.pumpWriteQueue({ force: shouldForce });
@@ -2626,6 +2798,10 @@
     maybeWriteThrough(url, offset, unitLength, bytes, overrideFp = null) {
       const backend = this.getBackend();
       if (!backend || !(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+        return false;
+      }
+      if (this._shouldBypassSmallLoopbackEntry(url, unitLength)) {
+        this._stats.opfsL2LoopbackBypasses = (this._stats.opfsL2LoopbackBypasses || 0) + 1;
         return false;
       }
       if (this._quotaBudgetExhausted) {
@@ -2763,6 +2939,7 @@
     }
 
     async flushWrites() {
+      this._cancelIdleDebounce();
       while (this._activeOpfsL2Writes.size > 0 || this._opfsL2WriteQueue.size > 0) {
         this.pumpWriteQueue({ force: true });
         await new Promise((resolve) => {
@@ -2783,6 +2960,10 @@
           await backend.store.flush();
         }
       }
+    }
+
+    flushPendingWrites() {
+      return this.flushWrites();
     }
 
     clear() {
@@ -2827,6 +3008,8 @@
         opfsL2NegFilterHits: this._stats.opfsL2NegFilterHits || 0,
         opfsL2WritePacedYields: this._stats.opfsL2WritePacedYields || 0,
         opfsL2WriteCoalescedSkips: this._stats.opfsL2WriteCoalescedSkips || 0,
+        opfsL2WriteIdleDefers: this._stats.opfsL2WriteIdleDefers || 0,
+        opfsL2LoopbackBypasses: this._stats.opfsL2LoopbackBypasses || 0,
         opfsL2QueuedBytes: this._opfsL2QueuedBytes,
         opfsL2TotalBytes: this._opfsL2TotalBytes,
         opfsL2MaxBytes: this.opfsL2MaxBytes,
@@ -2842,12 +3025,15 @@
     DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES,
     DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY,
     DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS,
+    DEFAULT_OPFS_L2_WRITE_IDLE_DEBOUNCE_MS,
+    DEFAULT_OPFS_L2_LOOPBACK_MIN_UNIT_BYTES,
     DEFAULT_OPFS_L2_MAX_BYTES,
     DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES,
     DEFAULT_OPFS_L2_QUOTA_RATIO,
     MAX_OPFS_L2_TRACKED_ENTRIES,
     OPFS_L2_CHUNK_READ_CONCURRENCY,
     MAX_FILE_FINGERPRINTS,
+    isLoopbackHostname,
     isQuotaExceededError,
     isNotFoundError,
     isOpfsL2RangeFileName,

@@ -3088,9 +3088,13 @@ test('W298: cold boot populates OPFS L2 asynchronously (non-blocking) for hot RP
   assert.deepEqual(b0, bvhBytes.subarray(64, 320));
   assert.deepEqual(a0, audioBytes.subarray(0, 256));
 
-  // All reads completed IMMEDIATELY even while OPFS L2 writes remain gated!
+  // All reads completed IMMEDIATELY even while OPFS L2 writes remain gated/debounced!
   assert.equal(coldController.getStats().opfsL2Writes, 0);
-  assert.equal(l2Store.pendingWriteGateCount(), 3, 'Expected 2 shaders.rpf slabs + 1 core_bvh4.rpf slab queued');
+  assert.equal(
+    l2Store.pendingWriteGateCount() + coldController.immutableCache._opfsStore.pendingWriteCount,
+    3,
+    'Expected 2 shaders.rpf slabs + 1 core_bvh4.rpf slab queued/in-flight',
+  );
   assert.equal(coldFetch.requests.length - reqsAfterInit, 4);
 
   // Release write gates and drain background OPFS L2 queue.

@@ -564,20 +564,16 @@ test('world-streaming OPFS L2 caches all non-video .rpf archives, serves warm 64
   );
 });
 
-test('IoOpfsStore.pumpWriteQueue trickles 1 write under byte-cap pressure during active demand reads', async () => {
+test('IoOpfsStore.pumpWriteQueue defers background writes even under byte-cap pressure during active demand reads', async () => {
   let writesStarted = 0;
-  let releaseWrite;
   const store = new IoOpfsStore({
     isDemandReadActive: () => true,
     maxPendingOpfsL2Writes: 64,
-    maxPendingOpfsL2WriteBytes: 4 * 1024 * 1024, // 4 MiB byte cap -> half = 2 MiB
+    maxPendingOpfsL2WriteBytes: 4 * 1024 * 1024, // 4 MiB byte cap
     maxOpfsL2WriteConcurrency: 4,
     opfsDir: {
       async getFileHandle() {
         writesStarted += 1;
-        await new Promise((r) => {
-          releaseWrite = r;
-        });
         return {
           async createWritable() {
             return { async write() {}, async close() {} };
@@ -588,21 +584,22 @@ test('IoOpfsStore.pumpWriteQueue trickles 1 write under byte-cap pressure during
     getFileFingerprint: () => 'fp-1',
   });
 
-  // Queue just 2 x 1 MiB slabs (count = 2 << 32, but queuedBytes = 2 MiB >= 50% of 4 MiB byte cap!).
+  // Queue 2 x 1 MiB slabs (50% of 4 MiB byte cap) while demand reads are active -> ZERO background writes start!
   const slabA = new Uint8Array(1024 * 1024);
   const slabB = new Uint8Array(1024 * 1024);
   store.maybeWriteThrough('/game/shaders.rpf', 0, slabA.byteLength, slabA);
-  assert.equal(writesStarted, 0, '1 MiB < 2 MiB byte threshold defers cleanly during demand read');
+  assert.equal(writesStarted, 0, '1 MiB defers cleanly during demand read');
 
   store.maybeWriteThrough('/game/shaders.rpf', slabA.byteLength, slabB.byteLength, slabB);
   await Promise.resolve();
   assert.equal(
     writesStarted,
-    1,
-    'Reaching 50% of maxPendingOpfsL2WriteBytes must trickle 1 write even when entry count is small',
+    0,
+    'Background OPFS writes must never start during active demand reads even past 50% byte cap',
   );
-  if (releaseWrite) releaseWrite();
-  await new Promise((r) => setTimeout(r, 10));
+  await store.flushWrites();
+  assert.equal(writesStarted, 2, 'Explicit flushWrites() must drain deferred writes immediately');
+  store.destroy();
 });
 
 test('UMD classic Web Worker VM compatibility for io_adaptive_slab.js, io_opfs_store.js, and io_range_cache.js', () => {
@@ -828,7 +825,7 @@ test('IoOpfsStore and IoWorkerController pace OPFS writes behind live HTTPFS rea
     maxPendingOpfsL2Writes: 16,
     maxPendingOpfsL2WriteBytes: 16 * 1024 * 1024,
     maxOpfsL2WriteConcurrency: 4,
-    busyWriteYieldMs: 25,
+    writeIdleDebounceMs: 25,
     getFileFingerprint: () => 'fp-paced',
   });
   await store.warmIndex();
@@ -841,28 +838,29 @@ test('IoOpfsStore and IoWorkerController pace OPFS writes behind live HTTPFS rea
   }
   await Promise.resolve();
   await Promise.resolve();
-  assert.equal(writesCompleted, 0, 'Below queue pressure threshold, busy reads must defer all OPFS writes');
+  assert.equal(writesCompleted, 0, 'Busy reads must defer all OPFS writes');
   assert.equal(store.pendingWriteCount, 6);
 
-  // Push past 50% capacity (total 12 queued >= 8) while still busy: strictly 1 write runs in this macrotask tick!
+  // Even pushing past 50% capacity (total 12 queued >= 8) while busy starts ZERO contending writes!
   for (let i = 6; i < 12; i += 1) {
     store.maybeWriteThrough('/game/levels/city.rpf', i * 64 * 1024, 64 * 1024, fillExpected(i, 64 * 1024, 0x12));
   }
-  // Wait microtasks only (same macrotask window, well before busyWriteYieldMs=25ms).
   await new Promise((r) => setTimeout(r, 4));
   assert.equal(
     writesCompleted,
-    1,
-    `Expected strictly 1 trickled write before macrotask yield while busy, got ${writesCompleted}`,
+    0,
+    `Expected zero contending OPFS writes while reads are active, got ${writesCompleted}`,
   );
-  assert.equal(maxConcurrentWrites, 1, 'Busy trickling must never exceed concurrency 1');
-  assert.ok(store.getStats().opfsL2WritePacedYields >= 1, 'Expected macrotask yield telemetry while busy');
+  assert.equal(store.pendingWriteCount, 12);
 
-  // Once live reads go idle (setActiveReadCount(0)), queued writes immediately cancel the yield timer and burst-drain!
+  // Once live reads go idle (setActiveReadCount(0)), idle debounce holds writes across short gaps
+  // and explicit flushWrites() drains immediately with full multi-write concurrency!
   store.setActiveReadCount(0);
   assert.equal(store.isReadBusy(), false);
+  assert.equal(writesCompleted, 0, 'Short gap after setActiveReadCount(0) must stay debounced');
+  assert.ok(store.getStats().opfsL2WriteIdleDefers >= 1, 'Expected idle debounce defer telemetry');
   await store.flushWrites();
-  assert.equal(writesCompleted, 12, 'All 12 queued writes must drain once reads go idle');
+  assert.equal(writesCompleted, 12, 'All 12 queued writes must drain once flushed');
   assert.ok(maxConcurrentWrites >= 2, 'Idle burst should restore multi-write concurrency');
   store.destroy();
 
@@ -977,7 +975,7 @@ test('IoOpfsStore enforces strict <= 16 MiB default write-queue byte cap and pre
   await store.warmIndex();
 
   const slabSize = 2 * MiB;
-  // 1. Enqueue 4 hot shaders.rpf slabs (8 MiB = 50% of 16 MiB -> 1 starts trickling, 3 stay queued = 6 MiB).
+  // 1. Enqueue 4 hot shaders.rpf slabs (8 MiB <= 16 MiB -> all 4 stay queued while readBusy is true).
   for (let i = 0; i < 4; i += 1) {
     const buf = new Uint8Array(slabSize);
     buf[0] = 0xa0 + i;
@@ -989,7 +987,7 @@ test('IoOpfsStore enforces strict <= 16 MiB default write-queue byte cap and pre
   }
 
   // 2. Flood with 16 cold world-streaming slabs (32 MiB) -> queuedBytes MUST stay <= 16 MiB,
-  //    drops must occur, AND the 3 queued hot shaders.rpf slabs must NEVER be evicted by cold writes!
+  //    drops must occur, AND all 4 queued hot shaders.rpf slabs must NEVER be evicted by cold writes!
   for (let i = 0; i < 16; i += 1) {
     const buf = new Uint8Array(slabSize);
     buf[0] = 0x10 + i;
@@ -1005,8 +1003,8 @@ test('IoOpfsStore enforces strict <= 16 MiB default write-queue byte cap and pre
   const queuedHotCount = queuedKeys.filter((k) => k.startsWith('game/shaders.rpf::')).length;
   assert.equal(
     queuedHotCount,
-    3,
-    `All 3 queued hot shaders.rpf slabs must remain protected from cold flood, got ${queuedHotCount}`,
+    4,
+    `All 4 queued hot shaders.rpf slabs must remain protected from cold flood, got ${queuedHotCount}`,
   );
 
   // 3. Even a read of an un-evicted hot slab still succeeds from the pending queue before disk flush!

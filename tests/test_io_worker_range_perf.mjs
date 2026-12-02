@@ -988,7 +988,9 @@ test('OPFS L2 preserves warm slabs when HEAD omits ETag, prefers SyncAccessHandl
             flush() {
               files.set(name, buf.slice());
             },
-            close() {},
+            close() {
+              files.set(name, buf.slice());
+            },
           };
         },
       };

@@ -106,19 +106,16 @@ test('adaptiveSlabSizing cuts random .rpf read amplification by 32x while promot
   assert.ok(stats.adaptiveSlab.chunkOpenProbes >= 1);
 });
 
-test('IoOpfsStore.pumpWriteQueue defers small queues during demand reads and trickles 1 write under sustained queue pressure', async () => {
+test('IoOpfsStore.pumpWriteQueue strictly defers all background writes during active demand reads and drains on flushWrites', async () => {
   let writeStarted = 0;
-  let resolveWrite;
+  let demandActive = true;
   const store = new IoOpfsStore({
-    isDemandReadActive: () => true,
+    isDemandReadActive: () => demandActive,
     maxOpfsL2WriteConcurrency: 2,
     maxPendingOpfsL2Writes: 8,
     opfsDir: {
       async getFileHandle() {
         writeStarted += 1;
-        await new Promise((r) => {
-          resolveWrite = r;
-        });
         return {
           async createWritable() {
             return {
@@ -134,10 +131,10 @@ test('IoOpfsStore.pumpWriteQueue defers small queues during demand reads and tri
   for (let i = 0; i < 2; i += 1) {
     store._opfsL2WriteQueue.set(`k${i}`, {
       writeKey: `k${i}`,
-      normPath: 'shaders.rpf',
+      normalizedPath: 'shaders.rpf',
       offset: i * 65536,
       unitLength: 65536,
-      fp: 'fp1',
+      fileFingerprint: 'fp1',
       bytes: new Uint8Array(64),
     });
   }
@@ -145,23 +142,27 @@ test('IoOpfsStore.pumpWriteQueue defers small queues during demand reads and tri
   await Promise.resolve();
   assert.equal(writeStarted, 0, 'small write queue must defer while demand read is active');
 
-  // Under sustained streaming pressure (>= half capacity), trickle 1 concurrent write to prevent drops.
+  // Even at >= half capacity while demand reads are active, never start contending background OPFS writes.
   for (let i = 2; i < 4; i += 1) {
     store._opfsL2WriteQueue.set(`k${i}`, {
       writeKey: `k${i}`,
-      normPath: 'shaders.rpf',
+      normalizedPath: 'shaders.rpf',
       offset: i * 65536,
       unitLength: 65536,
-      fp: 'fp1',
+      fileFingerprint: 'fp1',
       bytes: new Uint8Array(64),
     });
   }
   store.pumpWriteQueue();
   await Promise.resolve();
-  assert.equal(writeStarted, 1, 'pumpWriteQueue must trickle 1 write under queue pressure during active demand reads');
-  assert.equal(store._opfsL2WriteQueue.size, 3, 'remaining writes wait while demand trickle concurrency is capped at 1');
-  if (resolveWrite) resolveWrite();
-  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(writeStarted, 0, 'pumpWriteQueue must never start background writes while demand reads are active');
+  assert.equal(store._opfsL2WriteQueue.size, 4, 'all queued writes stay deferred until reads go idle or flushWrites');
+
+  // Explicit flushWrites() drains immediately regardless of demand read state.
+  demandActive = false;
+  await store.flushWrites();
+  assert.equal(writeStarted, 4, 'flushWrites must drain all deferred writes');
+  store.destroy();
 });
 
 test('createWorkerBootInitPayloads enables adaptiveSlabSizing by default and allows opt-out', () => {
