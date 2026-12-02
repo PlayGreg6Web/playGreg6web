@@ -279,6 +279,9 @@ bool set_indirect_call_ic_enabled(bool enabled);
 uint64_t indirect_call_ic_misses();
 // Entries in use by the cache table (distinct cached targets).
 uint64_t indirect_call_ic_entries();
+// Call sites that stopped repointing (kIcMaxRepoints reached: several live targets). Counted per
+// counter slot, so sites sharing a slot count once.
+uint64_t indirect_call_ic_capped_sites();
 // Current registry generation: bumped after every registration and by reset_guest_runtime().
 uint64_t dispatch_cache_generation();
 

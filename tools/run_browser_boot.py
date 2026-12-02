@@ -2437,6 +2437,35 @@ def parse_and_validate_boot_options(
     return {key: validated[key] for key in sorted(validated)}
 
 
+def apply_split_guest_ic_default(
+    options: Mapping[str, Any] | None, out_dir: Path
+) -> dict[str, Any] | None:
+    """Boot options with `indirect_call_cache: false` when the built guest has several code parts.
+
+    The lifted indirect-call inline cache is only proven with the guest linked as one module (with
+    the old two-part link Chrome's renderer died, #2419). `guest_manifest.json`'s `codeParts` (from
+    tools/build_guest_wasm.py) says how the guest linked; an explicit `indirect_call_cache` wins.
+    """
+    if options is not None and "indirect_call_cache" in options:
+        return dict(options)
+    try:
+        manifest = json.loads((out_dir / "guest_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None if options is None else dict(options)
+    parts = manifest.get("codeParts") if isinstance(manifest, dict) else None
+    if not isinstance(parts, int) or isinstance(parts, bool) or parts <= 1:
+        return None if options is None else dict(options)
+    print(
+        f"[boot-options] guest has {parts} code parts: indirect_call_cache=false "
+        "(the inline cache is only proven with one part, #2419; pass it explicitly to override)",
+        file=sys.stderr,
+        flush=True,
+    )
+    merged = dict(options or {})
+    merged["indirect_call_cache"] = False
+    return merged
+
+
 def serialize_boot_options(options: Mapping[str, Any]) -> bytes:
     """Serialize validated boot options to deterministic UTF-8 JSON bytes."""
     return (json.dumps(dict(options), indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -9861,6 +9890,8 @@ def _run(
             prefer_in_place=prefer_in_place_shaders,
         )
 
+    if not args.smoke:
+        resolved_boot_options = apply_split_guest_ic_default(resolved_boot_options, out_dir)
     staged_boot_options: dict[str, Any] | None = None
     boot_options_backup: BootOptionsBackup | None = None
     shared_profile_dir: Path | None = None

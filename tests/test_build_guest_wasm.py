@@ -6236,6 +6236,9 @@ class TestAsymmetricSideModuleSplit(unittest.TestCase):
             self.assertEqual(gm["sideModuleSizes"][0]["estimatedBytes"], report.side_modules[0].estimated_bytes)
             self.assertEqual(gm["sideModuleSizes"][0]["sideModuleMode"], 2)
             self.assertEqual(gm["sideModuleSizes"][0]["wasmBytes"], report.side_modules[0].wasm_bytes)
+            # Two code parts: the indirect-call inline cache is flagged (#2419).
+            self.assertEqual(gm["codeParts"], 2)
+            self.assertTrue(any("indirect-call inline cache" in w for w in report.warnings), report.warnings)
 
             text = bgw.format_report_text(report, sanitize=True)
             self.assertIn("strategy=asymmetric, max_side=994MiB", text)

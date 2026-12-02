@@ -5506,6 +5506,20 @@ def cleanup_stale_side_modules(
     return removed
 
 
+# The lifted indirect-call inline cache was only proven with the guest linked as one module: with
+# the old two-part link Chrome's renderer died ~36 s into a boot (V8 cage pressure, #2419).
+INDIRECT_CALL_CACHE_SPLIT_WARNING = (
+    "guest linked into {parts} code parts: the indirect-call inline cache is only proven with one "
+    "part (#2419); run_browser_boot.py boots this build with boot option indirect_call_cache=false "
+    "(relift with --no-indirect-call-cache to drop it from the code)"
+)
+
+
+def guest_code_parts(side_modules: Sequence[SideModuleResult]) -> int:
+    """Number of shard side modules (guest code parts) of a build."""
+    return sum(1 for side in side_modules if side.role == "shards")
+
+
 def write_guest_manifest(
     output_dir: Path,
     *,
@@ -5552,6 +5566,9 @@ def write_guest_manifest(
     # Keep the legacy name list for loaders; also emit sized telemetry for each part.
     payload["sideModules"] = [side.name for side in side_modules]
     payload["sideModuleSizes"] = [side.to_manifest_dict() for side in side_modules]
+    # Guest code parts (shard side modules). More than one: run_browser_boot.py boots with the
+    # indirect-call inline cache off (see INDIRECT_CALL_CACHE_SPLIT_WARNING).
+    payload["codeParts"] = guest_code_parts(side_modules)
     if side_modules_fingerprint is not None:
         payload["sideModulesFingerprint"] = side_modules_fingerprint
     elif split_modules <= 1:
@@ -7183,6 +7200,9 @@ def run_build(
                 report.warnings.append(side_warning)
             any_exceeds = any_exceeds or side_exceeds
         report.exceeds_v8_1gib_limit = any_exceeds
+        code_parts = guest_code_parts(report.side_modules)
+        if code_parts > 1:
+            report.warnings.append(INDIRECT_CALL_CACHE_SPLIT_WARNING.format(parts=code_parts))
         report.removed_stale_side_modules = cleanup_stale_side_modules(
             output_dir,
             [side_result.name for side_result in report.side_modules],

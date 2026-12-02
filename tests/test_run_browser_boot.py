@@ -1661,6 +1661,25 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
             # Dry-run must never write boot-options.json to boot_dir
             self.assertFalse((fx.boot_dir / "boot-options.json").exists())
 
+    def test_split_guest_boots_with_indirect_call_cache_off(self):
+        # #2419: the inline cache is only proven with the guest linked as one code part.
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d)
+            self.assertIsNone(rbb.apply_split_guest_ic_default(None, out_dir))  # no manifest
+            (out_dir / "guest_manifest.json").write_text(json.dumps({"codeParts": 1}), encoding="utf-8")
+            self.assertIsNone(rbb.apply_split_guest_ic_default(None, out_dir))
+            self.assertEqual(rbb.apply_split_guest_ic_default({"max_wall_ms": 5}, out_dir), {"max_wall_ms": 5})
+            (out_dir / "guest_manifest.json").write_text(json.dumps({"codeParts": 2}), encoding="utf-8")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(rbb.apply_split_guest_ic_default(None, out_dir), {"indirect_call_cache": False})
+                self.assertEqual(
+                    rbb.apply_split_guest_ic_default({"max_wall_ms": 5}, out_dir),
+                    {"max_wall_ms": 5, "indirect_call_cache": False},
+                )
+            self.assertEqual(
+                rbb.apply_split_guest_ic_default({"indirect_call_cache": True}, out_dir), {"indirect_call_cache": True}
+            )
+
     def test_runtime_switch_boot_options_are_accepted(self):
         # #1336 runtime switches (runtime/guest/boot.cpp) must pass --boot-options validation.
         switches = {

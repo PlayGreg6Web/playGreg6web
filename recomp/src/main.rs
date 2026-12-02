@@ -325,6 +325,7 @@ fn parse_build_args(args: &[String]) -> Result<Command, String> {
                 indirect_dispatch = IndirectDispatch::from_name(value)?;
             }
             "--no-indirect-call-cache" => indirect_call_cache = false,
+            "--indirect-call-cache" => indirect_call_cache = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}' for 'build'"));
             }

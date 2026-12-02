@@ -249,6 +249,7 @@ pub fn parse_program_args(args: &[String]) -> Result<Option<ProgramArgs>, String
                     IndirectDispatch::from_name(&value(i, flag, "<mode>")?)?;
             }
             "--no-indirect-call-cache" => parsed.indirect_call_cache = false,
+            "--indirect-call-cache" => parsed.indirect_call_cache = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for 'build-program'"));
             }

@@ -396,6 +396,11 @@ constexpr uint32_t kIcIndexSize = kPg6IcCapacity * 2;  // open-addressed VA -> e
 constexpr uint32_t kIcIndexMask = kIcIndexSize - 1;
 constexpr uint32_t kIcMaxProbe = 32;
 constexpr uint32_t kIcMissBatch = 1024;  // per-thread misses added to the total at once
+// A site whose word already names another target of the current epoch is repointed at most this
+// many times; after that it keeps its entry (still hitting for that target) and other targets just
+// miss. Sites with several live targets otherwise repoint on most calls (#2419).
+constexpr uint32_t kIcMaxRepoints = 16;
+constexpr uint32_t kIcRepointSlots = 1u << 16;  // repoint counters, by site address (shared on collision)
 
 struct IcIndex {
     std::atomic<uint64_t> keys[kIcIndexSize];  // 0 = free; a key is published after its id
@@ -409,6 +414,8 @@ struct IcState {
     std::atomic<bool> enabled{true};
     std::atomic<bool> settled{false};  // refresh_ic_locked ran at least once
     std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> capped_sites{0};  // repoint counters that reached kIcMaxRepoints
+    std::atomic<uint8_t> repoints[kIcRepointSlots] = {};
 };
 
 IcState g_ic{};
@@ -451,6 +458,10 @@ void refresh_ic() {
 // Drops every entry (the registry they resolved against is gone). No guest code may run.
 void clear_ic() {
     std::lock_guard<std::mutex> lock(g_ic.mutex);
+    for (std::atomic<uint8_t>& r : g_ic.repoints) {
+        r.store(0, std::memory_order_relaxed);
+    }
+    g_ic.capped_sites.store(0, std::memory_order_relaxed);
     if (g_ic.table != nullptr) {
         std::memset(static_cast<void*>(g_ic.table->entries), 0, sizeof(g_ic.table->entries));
         g_ic.table->count = 0;
@@ -526,6 +537,19 @@ void ic_fill(Pg6IcTable& table, uint64_t target, uint64_t* site) {
         return;
     }
     const uint32_t epoch = std::atomic_ref<uint32_t>(table.epoch).load(std::memory_order_acquire);
+    const uint64_t word = std::atomic_ref<uint64_t>(*site).load(std::memory_order_relaxed);
+    if ((word >> 32) == epoch && static_cast<uint32_t>(word) != 0) {
+        // The site holds another target of this epoch: a repoint, capped per site.
+        const uintptr_t key = reinterpret_cast<uintptr_t>(site);
+        std::atomic<uint8_t>& repoints =
+            g_ic.repoints[static_cast<uint32_t>((key >> 3) ^ (key >> 19)) & (kIcRepointSlots - 1)];
+        if (repoints.load(std::memory_order_relaxed) >= kIcMaxRepoints) {
+            return;
+        }
+        if (repoints.fetch_add(1, std::memory_order_relaxed) + 1 == kIcMaxRepoints) {
+            g_ic.capped_sites.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (std::atomic_ref<uint32_t>(table.record).load(std::memory_order_relaxed) != 0) {
         const DispatchFilter* filter = g_hot.filter.load(std::memory_order_acquire);
         if (filter == nullptr || filter->watches(target)) {
@@ -950,6 +974,10 @@ uint64_t indirect_call_ic_misses() {
 uint64_t indirect_call_ic_entries() {
     std::lock_guard<std::mutex> lock(g_ic.mutex);
     return g_ic.table != nullptr ? g_ic.table->count : 0;
+}
+
+uint64_t indirect_call_ic_capped_sites() {
+    return g_ic.capped_sites.load(std::memory_order_relaxed);
 }
 
 uint32_t take_untold_dispatches() {

@@ -1183,6 +1183,17 @@ void test_indirect_call_ic() {
     g_indirect_call_ic(&state, kCacheBase + 0x7100, &site_a2);
     CHECK(t_last_kind == 2 && ic_entry(site_a2) != nullptr && ic_entry(site_a2)->va == kCacheBase + 0x7100);
 
+    // A site repointed 16 times keeps its entry: other targets then just miss.
+    uint64_t site_p = 0;
+    g_indirect_call_ic(&state, kCacheBase + 0x7000, &site_p);  // the first fill is no repoint
+    for (int i = 0; i < 16; ++i) {
+        g_indirect_call_ic(&state, (i & 1) != 0 ? kCacheBase + 0x7000 : kCacheBase + 0x7100, &site_p);
+    }
+    CHECK(indirect_call_ic_capped_sites() == 1);
+    CHECK(ic_entry(site_p) != nullptr && ic_entry(site_p)->va == kCacheBase + 0x7000);
+    g_indirect_call_ic(&state, kCacheBase + 0x7100, &site_p);
+    CHECK(t_last_kind == 2 && ic_entry(site_p) != nullptr && ic_entry(site_p)->va == kCacheBase + 0x7000);
+
     // An observer without a filter sees every call: no table; misses still dispatch.
     t_observer_calls = 0;
     CHECK(set_dispatch_observer(counting_observer) == nullptr);
@@ -1231,6 +1242,7 @@ void test_indirect_call_ic() {
     CHECK(set_dispatch_observer(nullptr) == counting_observer);
     reset_guest_runtime();
     CHECK(indirect_call_ic_entries() == 0);
+    CHECK(indirect_call_ic_capped_sites() == 0);
 }
 
 void test_describe_synthetic_bounds_and_concurrency() {
