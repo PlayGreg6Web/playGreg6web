@@ -127,6 +127,7 @@ Fixed thread bookkeeping (no switch): exact Wasm64-equivalent thread count with 
 | `PG6_WAIT_PROFILE=1` / `PG6_WAIT_PROFILE_MS=N` | off / 10000 | per-site `Sleep` / `WaitFor*` profile: overshoot, signal-to-wake latency, signaler site | #2529 | n/a |
 | `PG6_EVENT_TRACE=1` / `PG6_EVENT_TRACE_HANDLES=0x15f,...` | off / `0x15f` | trace SetEvent / ReleaseSemaphore / waits on the chosen handles with thread and guest caller | #663 | n/a |
 | boot options `section_open_va` / `section_close_va` / `section_report_ms` + build `--probe-functions` with both VAs | off / off / 30000 | watched sections: log opens / closes (thread, caller) and list sections open >= N ms in the report and `runtime_diagnostics.watched_sections` | #2419 | n/a |
+| `--wasm-symbols` (`tools/run_browser_boot.py`) | off (stripped) | link runtime.wasm with function names + `runtime.js.symbols` (same optimization) so a trap's `wasm-function[N]` frames in console.log are named; relinks a stripped build | #2419 | n/a |
 | `PG6_COM_TRACE=1` / `PG6_AUDIO_TRACE=1` / `PG6_XMA_DUMP=<dir>` | off | COM call trace / raw audio-parameter bytes and voice trace / XMA context + input dump | #663 | n/a |
 | `PG6_DUMP_PIPELINES=<dir>` / `--dump-pipelines <dir>` | off | dump the title's pipelines (dir outside the repo or under `work/`) | #663 | n/a |
 | `--import-trace <file>` / `--import-trace-limit N` | off / 200000 | names + arguments of every import call | #663 | n/a |

@@ -363,6 +363,29 @@ class DryRunAndStalenessTests(unittest.TestCase):
             ):
                 self.assertIn(expected_flag, wasm_cmd)
 
+    def test_wasm_symbols_keeps_names_and_relinks_a_stripped_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            kwargs = dict(
+                repo=fx.repo, build_dir=fx.build, boot_dir=fx.boot_dir, out_dir=fx.out_dir,
+                exe=fx.exe, game_dir=fx.game_dir, runtime_lib_override=None, jobs=2, force=False, smoke=False,
+            )
+            plan, _ = rbb.make_build_plan(**kwargs)
+            self.assertEqual(plan.steps, [])
+
+            plan, _ = rbb.make_build_plan(**kwargs, wasm_symbols=True)
+            self.assertEqual([s["stage"] for s in plan.steps], ["guest_wasm"])
+            self.assertIn("function names", plan.steps[0]["reason"])
+            cmd = plan.steps[0]["cmd"]
+            self.assertNotIn("--strip", cmd)
+            self.assertIn("--extra-link-flag=--profiling-funcs", cmd)
+            self.assertIn("--extra-link-flag=--emit-symbol-map", cmd)
+            self.assertIn("--no-link-opt", cmd)
+
+            touch(fx.out_dir / "runtime.js.symbols", fx.base + 900, "0:f\n")
+            plan, _ = rbb.make_build_plan(**kwargs, wasm_symbols=True)
+            self.assertEqual(plan.steps, [])
+
     def test_cascading_staleness_recomp_and_runtime(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))

@@ -1427,6 +1427,7 @@ def make_build_plan(
     pthread_pool_size: int | None = None,
     link_jobs: int | None = None,
     probe_functions: Path | None = None,
+    wasm_symbols: bool = False,
 ) -> tuple[Plan, Path]:
     """Compute the staleness build plan for browser Wasm64 artifacts.
 
@@ -1437,6 +1438,10 @@ def make_build_plan(
     unchanged shard from it (`build-program --lift-cache`) and trims it to `shard_cache_bytes`.
     With `probe_functions`, every listed function gets the lifter's entry / exit hook
     (`build-program --probe-functions`; the list's content is part of the lift cache key).
+    With `wasm_symbols`, runtime.wasm keeps its function names and gets a symbol map
+    (`runtime.js.symbols`) instead of being stripped, so a trap's `wasm-function[N]` frames are
+    named; optimization is unchanged. It relinks an up-to-date stripped build (no symbol map yet); a
+    named build stays in use until the next relink.
 
     Returns `(plan, runtime_lib_path)`.
     """
@@ -1593,6 +1598,9 @@ def make_build_plan(
     wasm_reason = stale(runtime_wasm, wasm_inputs) or stale(runtime_js, wasm_inputs)
     if wasm_reason is None and (plan.has("program") or plan.has("runtime_lib")):
         wasm_reason = "an upstream stage is rebuilt"
+    symbol_map = out_dir / "runtime.js.symbols"
+    if wasm_reason is None and wasm_symbols and not symbol_map.is_file():
+        wasm_reason = "function names requested (no runtime.js.symbols)"
     if wasm_reason:
         wasm_cmd = [
             sys.executable,
@@ -1615,9 +1623,12 @@ def make_build_plan(
             "--split-strategy",
             "capped",
             "--proxy-to-pthread",
-            "--strip",
             "--no-link-opt",
         ]
+        if wasm_symbols:
+            wasm_cmd += ["--extra-link-flag=--profiling-funcs", "--extra-link-flag=--emit-symbol-map"]
+        else:
+            wasm_cmd.append("--strip")
         effective_link_jobs = (
             link_jobs if link_jobs is not None else (LOW_RAM_MAX_LINK_JOBS if low_ram else None)
         )
@@ -8656,6 +8667,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="lift with an entry / exit hook in each function whose hex VA is listed in FILE (one per "
                         "line; keep the file outside git); e.g. the watched-section open / close functions of the "
                         "section_open_va / section_close_va boot options")
+    p.add_argument("--wasm-symbols", action="store_true",
+                   help="link runtime.wasm with its function names and a symbol map (runtime.js.symbols) instead of "
+                        "stripping it, so a trap's wasm-function[N] frames are named; same optimization, relinks a "
+                        "stripped build")
     p.add_argument("--rebuild", action="store_true", help="force rebuilding all real-game stages")
     p.add_argument("--no-build", action="store_true", help="fail instead of building any stale stage")
     p.add_argument("--dry-run", action="store_true", help="print sanitized build/launch plan as JSON and exit")
@@ -9102,6 +9117,7 @@ def _run(
             pthread_pool_size=effective_pthread_pool_size,
             link_jobs=effective_link_jobs,
             probe_functions=getattr(args, "probe_functions", None),
+            wasm_symbols=getattr(args, "wasm_symbols", False),
         )
 
     prefer_in_place_shaders = _should_prefer_in_place_shader_serving(shader_pack, stream_threshold_mb)
