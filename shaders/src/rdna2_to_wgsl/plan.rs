@@ -1464,67 +1464,95 @@ pub(super) fn plan_program(
                             }
                         }
                     } else {
-                        let key = desc_analysis
-                            .inst_tex_keys
-                            .get(&inst_idx)
-                            .copied()
-                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
-                        if is_reachable {
-                            tex_dims
-                                .entry(key)
-                                .and_modify(|d| *d = d.merge(tex_dim))
-                                .or_insert(tex_dim);
-                            if key.to_source().is_none()
-                                && let Some(&reason) =
-                                    desc_analysis.inst_tex_unresolved_reasons.get(&inst_idx)
-                            {
-                                tex_unresolved_reasons
-                                    .entry(key)
-                                    .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
-                                    .or_insert(reason);
-                            }
-                            if layout.is_load {
-                                tex_has_load.insert(key);
-                                tex_has_non_compare.insert(key);
+                        if layout.is_load
+                            && let Some(dispatch) =
+                                desc_analysis.inst_tex_dispatches.get(&inst_idx)
+                        {
+                            let target_tex = if is_reachable {
+                                &mut tex_dims
                             } else {
-                                let skey = desc_analysis
-                                    .inst_samp_keys
-                                    .get(&inst_idx)
-                                    .copied()
-                                    .unwrap_or(ResourceKey::RawSlot(*ssamp));
-                                samp_rsrc_set.insert(skey);
-                                if skey.to_source().is_none()
+                                &mut dead_tex_dims
+                            };
+                            let keys: &[ResourceKey] = match dispatch {
+                                StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
+                                StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
+                            };
+                            for &k in keys {
+                                target_tex
+                                    .entry(k)
+                                    .and_modify(|d| *d = d.merge(tex_dim))
+                                    .or_insert(tex_dim);
+                                if is_reachable {
+                                    tex_has_load.insert(k);
+                                    tex_has_non_compare.insert(k);
+                                }
+                            }
+                        } else {
+                            let key = desc_analysis
+                                .inst_tex_keys
+                                .get(&inst_idx)
+                                .copied()
+                                .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                            if is_reachable {
+                                tex_dims
+                                    .entry(key)
+                                    .and_modify(|d| *d = d.merge(tex_dim))
+                                    .or_insert(tex_dim);
+                                if key.to_source().is_none()
                                     && let Some(&reason) =
-                                        desc_analysis.inst_samp_unresolved_reasons.get(&inst_idx)
+                                        desc_analysis.inst_tex_unresolved_reasons.get(&inst_idx)
                                 {
-                                    samp_unresolved_reasons
-                                        .entry(skey)
+                                    tex_unresolved_reasons
+                                        .entry(key)
                                         .and_modify(|cur| {
                                             *cur = join_unresolved_reason(*cur, reason)
                                         })
                                         .or_insert(reason);
                                 }
-                                if layout.compare_off.is_some() {
-                                    tex_has_compare.insert(key);
-                                    samp_has_compare.insert(skey);
-                                    compare_tex_samp_pairs.insert((key, skey));
-                                } else {
+                                if layout.is_load {
+                                    tex_has_load.insert(key);
                                     tex_has_non_compare.insert(key);
-                                    samp_has_non_compare.insert(skey);
+                                } else {
+                                    let skey = desc_analysis
+                                        .inst_samp_keys
+                                        .get(&inst_idx)
+                                        .copied()
+                                        .unwrap_or(ResourceKey::RawSlot(*ssamp));
+                                    samp_rsrc_set.insert(skey);
+                                    if skey.to_source().is_none()
+                                        && let Some(&reason) = desc_analysis
+                                            .inst_samp_unresolved_reasons
+                                            .get(&inst_idx)
+                                    {
+                                        samp_unresolved_reasons
+                                            .entry(skey)
+                                            .and_modify(|cur| {
+                                                *cur = join_unresolved_reason(*cur, reason)
+                                            })
+                                            .or_insert(reason);
+                                    }
+                                    if layout.compare_off.is_some() {
+                                        tex_has_compare.insert(key);
+                                        samp_has_compare.insert(skey);
+                                        compare_tex_samp_pairs.insert((key, skey));
+                                    } else {
+                                        tex_has_non_compare.insert(key);
+                                        samp_has_non_compare.insert(skey);
+                                    }
                                 }
-                            }
-                        } else {
-                            dead_tex_dims
-                                .entry(key)
-                                .and_modify(|d| *d = d.merge(tex_dim))
-                                .or_insert(tex_dim);
-                            if !layout.is_load {
-                                let skey = desc_analysis
-                                    .inst_samp_keys
-                                    .get(&inst_idx)
-                                    .copied()
-                                    .unwrap_or(ResourceKey::RawSlot(*ssamp));
-                                dead_samp_rsrc_set.insert(skey);
+                            } else {
+                                dead_tex_dims
+                                    .entry(key)
+                                    .and_modify(|d| *d = d.merge(tex_dim))
+                                    .or_insert(tex_dim);
+                                if !layout.is_load {
+                                    let skey = desc_analysis
+                                        .inst_samp_keys
+                                        .get(&inst_idx)
+                                        .copied()
+                                        .unwrap_or(ResourceKey::RawSlot(*ssamp));
+                                    dead_samp_rsrc_set.insert(skey);
+                                }
                             }
                         }
                         for a in 0..addr_vgprs {
@@ -2602,6 +2630,7 @@ pub(super) fn plan_program(
     let mut inst_storage_tex_keys = desc_analysis.inst_storage_tex_keys;
     let mut inst_storage_buf_dispatches = desc_analysis.inst_storage_buf_dispatches;
     let mut inst_storage_tex_dispatches = desc_analysis.inst_storage_tex_dispatches;
+    let mut inst_tex_dispatches = desc_analysis.inst_tex_dispatches;
     let mut duplicate_bindings_folded = 0usize;
 
     // 1. Canonicalize CBV keys sharing an identical canonical `WgslBindingSource`.
@@ -2691,6 +2720,41 @@ pub(super) fn plan_program(
             .collect();
         for tk in inst_tex_keys.values_mut() {
             *tk = map_t(*tk);
+        }
+        for disp in inst_tex_dispatches.values_mut() {
+            match disp {
+                StorageDispatch::TwoWayChoice { keys, .. } => {
+                    keys[0] = map_t(keys[0]);
+                    keys[1] = map_t(keys[1]);
+                }
+                StorageDispatch::BoundedIndexed { keys, .. } => {
+                    for k in keys.iter_mut() {
+                        *k = map_t(*k);
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut collapsed_ro_tex_dispatches = Vec::new();
+        for (&inst_idx, disp) in &inst_tex_dispatches {
+            match disp {
+                StorageDispatch::TwoWayChoice { keys, .. } if keys[0] == keys[1] => {
+                    collapsed_ro_tex_dispatches.push((inst_idx, keys[0]));
+                }
+                StorageDispatch::BoundedIndexed { keys, .. } => {
+                    if let Some(&first) = keys.first()
+                        && keys.iter().all(|&k| k == first)
+                    {
+                        collapsed_ro_tex_dispatches.push((inst_idx, first));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (inst_idx, single_key) in collapsed_ro_tex_dispatches {
+            inst_tex_dispatches.remove(&inst_idx);
+            inst_tex_keys.insert(inst_idx, single_key);
         }
     }
 
@@ -3047,6 +3111,8 @@ pub(super) fn plan_program(
         inst_storage_tex_keys,
         inst_storage_buf_dispatches,
         inst_storage_tex_dispatches,
+        inst_tex_dispatches,
+        bounded_choice_shifted_by_2: desc_analysis.bounded_choice_shifted_by_2,
         choice_def_writes: desc_analysis.choice_def_writes,
         choice_count: desc_analysis.choice_count,
         tex_dims,

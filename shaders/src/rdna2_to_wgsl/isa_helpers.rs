@@ -815,6 +815,8 @@ pub(super) struct ProgramPlan {
     pub(super) inst_storage_tex_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_storage_buf_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_storage_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) inst_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) bounded_choice_shifted_by_2: BTreeSet<usize>,
     pub(super) choice_def_writes: BTreeMap<usize, Vec<(usize, ChoiceWrite)>>,
     pub(super) choice_count: usize,
     pub(super) tex_dims: BTreeMap<ResourceKey, TexDim>,

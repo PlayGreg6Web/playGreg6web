@@ -97,6 +97,240 @@ fn operand_u32_bound(state: &OriginState, src: u8, literal: Option<u32>) -> u8 {
     tighten_bound(from_reg, from_const)
 }
 
+/// Form a `BoundedByteOffset` (`idx * 4 + base_byte_offset`) when `idx_src` has a proven upper
+/// bound `1..=MAX_BOUNDED_CBV_HEAP_ELEMS`, supporting `Unknown`, `CbvDword`, 1/2-level CBV
+/// `TableDesc`, and in-place `s_lshl_b32 sR, sR, 2` (`idx_shifted_by_2: true` when `sdst == idx_src`).
+fn try_make_bounded_byte_offset(
+    sdst: u8,
+    idx_src: u8,
+    src_origin: SgprOrigin,
+    scaled_origin: SgprOrigin,
+    bound: u8,
+    base_byte_offset: u32,
+) -> Option<SgprOrigin> {
+    if bound == 0 || idx_src > MAX_TRACKED_SGPR || base_byte_offset % 4 != 0 {
+        return None;
+    }
+    let in_place = sdst == idx_src;
+    if in_place && base_byte_offset != 0 {
+        return None;
+    }
+    let eligible = matches!(scaled_origin, SgprOrigin::Unknown)
+        || matches!(
+            src_origin,
+            SgprOrigin::CbvDword { .. }
+                | SgprOrigin::TableDesc {
+                    cbv_dword: Some(_),
+                    addr_offset: 0,
+                    ..
+                }
+        )
+        || matches!(
+            src_origin,
+            SgprOrigin::UserTable {
+                user_sgpr,
+                byte_offset: 0
+            } if user_sgpr != u32::from(idx_src) || in_place
+        );
+    eligible.then_some(SgprOrigin::BoundedByteOffset {
+        idx_sgpr: idx_src,
+        base_byte_offset,
+        max_elems: bound,
+        idx_shifted_by_2: in_place,
+    })
+}
+
+/// Returns `true` when scalar operand `src` is provably all-ones (`-1`) for 32-bit or 64-bit
+/// `EXEC` writes (`s_mov_b32/b64 exec, -1` or `s_or_b32/b64 exec, ..., -1`).
+fn is_all_ones_exec_src(src: u8, literal: Option<u32>, is_64: bool, state: &OriginState) -> bool {
+    if is_64 {
+        src == 193
+            || (src <= MAX_TRACKED_SGPR_PAIR
+                && resolve_const_u32(src, None, &state.origins) == Some(u32::MAX)
+                && resolve_const_u32(src + 1, None, &state.origins) == Some(u32::MAX))
+    } else {
+        resolve_const_u32(src, literal, &state.origins) == Some(u32::MAX)
+    }
+}
+
+/// Update VGPR uniform/per-lane origins for `v_mov_b32` (`Vop1 0x01` / `Vop3 0x181`).
+/// When `state.exec_narrowed` is `true`, only active lanes are written, so we MUST join with
+/// the prior VGPR origin instead of unconditionally overwriting with `ConstImmediate` (prevents
+/// predicated `if/else` sentinel writes like `v_mov_b32 v8, -1` from clobbering per-lane `Unknown`).
+#[allow(clippy::too_many_arguments)]
+fn apply_v_mov_b32(
+    state: &mut OriginState,
+    aux: &mut LaneAuxState,
+    spill_map: &WritelaneSpillMap,
+    vdst: u8,
+    src0: u16,
+    literal: Option<u32>,
+    inst_idx: usize,
+    collector: &mut Option<&mut AnalysisCollector>,
+) {
+    if !state.exec_narrowed {
+        if src0 <= u16::from(MAX_TRACKED_SGPR) {
+            clear_vgpr_origins(state, vdst);
+            let s0 = state.sgpr_origin(src0 as u8);
+            state.set_vgpr_origin(vdst, s0);
+            aux.record_v_mov_sgpr(state, spill_map, vdst, src0 as u8);
+        } else if (256..=511).contains(&src0) {
+            let vsrc = (src0 - 256) as u8;
+            copy_vgpr_origins(state, vdst, vsrc);
+            aux.copy_vgpr(spill_map, vdst, vsrc);
+        } else if let Some(v) = decode_inline_u32_src(src0, literal) {
+            clear_vgpr_origins(state, vdst);
+            aux.clear_vgpr(spill_map, vdst);
+            state.set_vgpr_origin(
+                vdst,
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(v as u32),
+                },
+            );
+        } else if let Some(bits) = decode_inline_float_u32(src0) {
+            clear_vgpr_origins(state, vdst);
+            aux.clear_vgpr(spill_map, vdst);
+            state.set_vgpr_origin(
+                vdst,
+                SgprOrigin::ConstImmediate {
+                    def_inst_idx: inst_idx,
+                    value: Some(bits),
+                },
+            );
+        } else {
+            clear_vgpr_origins(state, vdst);
+            aux.clear_vgpr(spill_map, vdst);
+        }
+        return;
+    }
+
+    let prev_uniform = state.vgpr_origin(vdst);
+    let mov_origin = if src0 <= u16::from(MAX_TRACKED_SGPR) {
+        state.sgpr_origin(src0 as u8)
+    } else if (256..=511).contains(&src0) {
+        state.vgpr_origin((src0 - 256) as u8)
+    } else if let Some(v) = decode_inline_u32_src(src0, literal) {
+        SgprOrigin::ConstImmediate {
+            def_inst_idx: inst_idx,
+            value: Some(v as u32),
+        }
+    } else if let Some(bits) = decode_inline_float_u32(src0) {
+        SgprOrigin::ConstImmediate {
+            def_inst_idx: inst_idx,
+            value: Some(bits),
+        }
+    } else {
+        SgprOrigin::Unknown
+    };
+    let is_const_mov = matches!(mov_origin, SgprOrigin::ConstImmediate { .. });
+    // Under a narrowed EXEC mask, writing a constant into even a previously unwritten VGPR
+    // (which may be a live-on-entry thread/attribute input like v0..v7) does NOT prove all
+    // lanes hold that constant; keep Unknown instead of fabricating ConstImmediate.
+    let effective_prev = if prev_uniform == SgprOrigin::Unwritten && is_const_mov {
+        SgprOrigin::Unknown
+    } else {
+        prev_uniform
+    };
+    let (da, dda) = match collector.as_deref_mut() {
+        Some(c) => (Some(&mut c.def_aliases), Some(&mut c.divergent_def_aliases)),
+        None => (None, None),
+    };
+    let joined = join_cfg_origin(effective_prev, mov_origin, da, dda);
+    state.set_vgpr_origin(vdst, joined);
+
+    if prev_uniform == SgprOrigin::Unwritten && !is_const_mov && (256..=511).contains(&src0) {
+        let vsrc = (src0 - 256) as u8;
+        if vdst != vsrc
+            && !state.lane_origins.is_empty()
+            && state
+                .lane_origins
+                .range((vsrc, 0)..=(vsrc, u8::MAX))
+                .next()
+                .is_some()
+        {
+            let copied: Vec<(u8, SgprOrigin)> = state
+                .lane_origins
+                .range((vsrc, 0)..=(vsrc, u8::MAX))
+                .map(|(&(_, lane), &orig)| (lane, orig))
+                .collect();
+            for (lane, orig) in copied {
+                state.lane_origins.insert((vdst, lane), orig);
+            }
+        }
+    } else if !state.lane_origins.is_empty()
+        && state
+            .lane_origins
+            .range((vdst, 0)..=(vdst, u8::MAX))
+            .next()
+            .is_some()
+    {
+        state.lane_origins.retain(|&(v, _), orig| {
+            if v != vdst {
+                return true;
+            }
+            let (da, dda) = match collector.as_deref_mut() {
+                Some(c) => (Some(&mut c.def_aliases), Some(&mut c.divergent_def_aliases)),
+                None => (None, None),
+            };
+            let j = join_cfg_origin(*orig, mov_origin, da, dda);
+            if matches!(j, SgprOrigin::Unknown | SgprOrigin::Unwritten) {
+                false
+            } else {
+                *orig = j;
+                true
+            }
+        });
+    }
+
+    if prev_uniform == SgprOrigin::Unwritten && !is_const_mov {
+        if src0 <= u16::from(MAX_TRACKED_SGPR) {
+            aux.record_v_mov_sgpr(state, spill_map, vdst, src0 as u8);
+        } else if (256..=511).contains(&src0) {
+            aux.copy_vgpr(spill_map, vdst, (src0 - 256) as u8);
+        } else {
+            aux.clear_vgpr(spill_map, vdst);
+        }
+    } else {
+        aux.clear_vgpr(spill_map, vdst);
+    }
+}
+
+/// Update VGPR uniform/per-lane origins for `v_swap_b32` (`Vop1 0x65` / `Vop3 0x1E5`).
+fn apply_v_swap_b32(
+    state: &mut OriginState,
+    aux: &mut LaneAuxState,
+    spill_map: &WritelaneSpillMap,
+    vdst: u8,
+    src0: u16,
+    collector: &mut Option<&mut AnalysisCollector>,
+) {
+    if (256..=511).contains(&src0) {
+        let vsrc = (src0 - 256) as u8;
+        if !state.exec_narrowed {
+            swap_vgpr_origins(state, vdst, vsrc);
+            aux.swap_vgpr(spill_map, vdst, vsrc);
+        } else if vdst != vsrc {
+            let orig_a = state.vgpr_origin(vdst);
+            let orig_b = state.vgpr_origin(vsrc);
+            let (da, dda) = match collector.as_deref_mut() {
+                Some(c) => (Some(&mut c.def_aliases), Some(&mut c.divergent_def_aliases)),
+                None => (None, None),
+            };
+            let joined = join_cfg_origin(orig_a, orig_b, da, dda);
+            clear_vgpr_origins(state, vdst);
+            clear_vgpr_origins(state, vsrc);
+            state.set_vgpr_origin(vdst, joined);
+            state.set_vgpr_origin(vsrc, joined);
+            aux.clear_vgpr(spill_map, vdst);
+            aux.clear_vgpr(spill_map, vsrc);
+        }
+    } else {
+        clear_vgpr_origins(state, vdst);
+        aux.clear_vgpr(spill_map, vdst);
+    }
+}
+
 fn record_matching_desc_word_defs(
     origins: &[SgprOrigin; TRACKED_SGPR_COUNT],
     rsrc_sgpr: u8,
@@ -148,6 +382,7 @@ fn record_matching_desc_word_defs(
                     base_byte_offset: b0,
                     max_elems: m0,
                     shift: s0,
+                    idx_shifted_by_2: sh2_0,
                     ..
                 },
                 _,
@@ -160,7 +395,15 @@ fn record_matching_desc_word_defs(
                     base_byte_offset: b1,
                     max_elems: m1,
                     shift: s1,
-                } if l0 == l1 && i0 == i1 && c0 == c1 && b0 == b1 && m0 == m1 && s0 == s1 => {
+                    idx_shifted_by_2: sh2_1,
+                } if l0 == l1
+                    && i0 == i1
+                    && c0 == c1
+                    && b0 == b1
+                    && m0 == m1
+                    && s0 == s1
+                    && sh2_0 == sh2_1 =>
+                {
                     Some(def_inst_idx)
                 }
                 _ => None,
@@ -496,7 +739,12 @@ fn step_origin_state(
                 state.last_carry_lo_reg = None;
                 state.last_scc_bound = None;
             }
-            // Track `exec` mask updates for `s_cbranch_execz` fallthrough bound propagation.
+            // Snapshot EXEC narrowing state before modifying `exec_narrowed` or `origins`.
+            let was_exec_narrowed = state.exec_narrowed;
+            let src_was_full_exec =
+                *ssrc0 <= MAX_TRACKED_SGPR && state.is_full_exec_save(*ssrc0);
+            // Track `exec` mask updates for `s_cbranch_execz` fallthrough bound propagation
+            // and `exec_narrowed` tracking.
             if matches!(*op, 0x24 | 0x3C) {
                 // s_and_saveexec_b64 / s_and_saveexec_b32: `exec = exec & ssrc0`
                 if let Some((mask_reg, idx_sgpr, max_elems)) = state.last_scc_mask_bound
@@ -504,8 +752,10 @@ fn step_origin_state(
                 {
                     state.last_exec_bound = Some((idx_sgpr, max_elems));
                 }
+                state.exec_narrowed = true;
             } else if matches!(*op, 0x25..=0x2B | 0x37..=0x3A | 0x3D..=0x47) {
                 state.last_exec_bound = None;
+                state.exec_narrowed = true;
             } else if *sdst == 126 && matches!(*op, 0x03 | 0x04) {
                 // s_mov_b32/b64 exec, ssrc0
                 state.last_exec_bound = match state.last_scc_mask_bound {
@@ -514,8 +764,12 @@ fn step_origin_state(
                     }
                     _ => None,
                 };
+                let full_restore = src_was_full_exec
+                    || is_all_ones_exec_src(*ssrc0, *literal, *op == 0x04, state);
+                state.exec_narrowed = !full_restore;
             } else if *sdst == 126 || *sdst == 127 {
                 state.last_exec_bound = None;
+                state.exec_narrowed = true;
             }
             // Pure register copies, relative moves & conditional moves never taint descriptor provenance.
             let is_copy_or_cmov = matches!(*op, 0x03 | 0x04 | 0x05 | 0x06 | 0x2E..=0x31 | 0x49);
@@ -988,6 +1242,11 @@ fn step_origin_state(
                         cbv_byte_off.set(hi_reg, next_hi_cbv_off);
                         clear_pending_xor_if(state, hi_reg);
                     }
+                    if (*op == 0x04 && ((*ssrc0 == 126 && !was_exec_narrowed) || src_was_full_exec))
+                        || (matches!(*op, 0x24..=0x2B | 0x37..=0x38) && !was_exec_narrowed)
+                    {
+                        state.set_full_exec_save(*sdst, true);
+                    }
                     update_sop1_pair_lane_aux(
                         aux,
                         *op,
@@ -1269,6 +1528,11 @@ fn step_origin_state(
                 };
                 state.set_sgpr_origin_with_reason(*sdst, next, next_reason);
                 cbv_byte_off.set(*sdst, next_cbv_off);
+                if (*op == 0x03 && ((*ssrc0 == 126 && !was_exec_narrowed) || src_was_full_exec))
+                    || (matches!(*op, 0x3C..=0x45) && !was_exec_narrowed)
+                {
+                    state.set_full_exec_save(*sdst, true);
+                }
                 update_sop1_u32_lane_aux(
                     aux,
                     *op,
@@ -1415,20 +1679,35 @@ fn step_origin_state(
                         } else {
                             let scaled = scale_user_sgpr_by_mul(prev_origin, imm);
                             if imm == 4
-                                && matches!(scaled, SgprOrigin::Unknown)
-                                && prev_bound > 0
+                                && let Some(bounded) = try_make_bounded_byte_offset(
+                                    *sdst,
+                                    *sdst,
+                                    prev_origin,
+                                    scaled,
+                                    prev_bound,
+                                    0,
+                                )
                             {
-                                SgprOrigin::BoundedByteOffset {
-                                    idx_sgpr: *sdst,
-                                    base_byte_offset: 0,
-                                    max_elems: prev_bound,
-                                }
+                                bounded
                             } else {
                                 scaled
                             }
                         }
                     }
                     _ => SgprOrigin::Unknown,
+                };
+                let next_sopk = if matches!(
+                    next_sopk,
+                    SgprOrigin::BoundedByteOffset {
+                        idx_sgpr,
+                        base_byte_offset,
+                        idx_shifted_by_2: true,
+                        ..
+                    } if *sdst == idx_sgpr && base_byte_offset != 0
+                ) {
+                    SgprOrigin::Unknown
+                } else {
+                    next_sopk
                 };
                 let next_sopk =
                     promote_sopk_lane_aux(*op, prev_origin, prev_lane, imm, next_sopk);
@@ -1889,16 +2168,17 @@ fn step_origin_state(
                             } else if sh < 32 {
                                 let mut lo = scale_user_sgpr_by_shift(s0_lo, sh);
                                 if sh == 2
-                                    && matches!(lo, SgprOrigin::Unknown)
-                                    && *sdst != *ssrc0
                                     && *ssrc0 <= MAX_TRACKED_SGPR
-                                    && state.sgpr_bound(*ssrc0) > 0
+                                    && let Some(bounded) = try_make_bounded_byte_offset(
+                                        *sdst,
+                                        *ssrc0,
+                                        s0_lo,
+                                        lo,
+                                        state.sgpr_bound(*ssrc0),
+                                        0,
+                                    )
                                 {
-                                    lo = SgprOrigin::BoundedByteOffset {
-                                        idx_sgpr: *ssrc0,
-                                        base_byte_offset: 0,
-                                        max_elems: state.sgpr_bound(*ssrc0),
-                                    };
+                                    lo = bounded;
                                 }
                                 lo = promote_sop2_lshl_b64_lane_aux(s0_lo, s0_lo_lane, sh, lo);
                                 (lo, SgprOrigin::Unknown)
@@ -2741,23 +3021,17 @@ fn step_origin_state(
                             let sh = raw_shift & 31;
                             next_origin = scale_user_sgpr_by_shift(src0_origin, sh);
                             if sh == 2
-                                && *sdst != *ssrc0
                                 && *ssrc0 <= MAX_TRACKED_SGPR
-                                && state.sgpr_bound(*ssrc0) > 0
-                                && (matches!(next_origin, SgprOrigin::Unknown)
-                                    || matches!(
-                                        src0_origin,
-                                        SgprOrigin::UserTable {
-                                            user_sgpr,
-                                            byte_offset: 0
-                                        } if user_sgpr != u32::from(*ssrc0)
-                                    ))
+                                && let Some(bounded) = try_make_bounded_byte_offset(
+                                    *sdst,
+                                    *ssrc0,
+                                    src0_origin,
+                                    next_origin,
+                                    state.sgpr_bound(*ssrc0),
+                                    0,
+                                )
                             {
-                                next_origin = SgprOrigin::BoundedByteOffset {
-                                    idx_sgpr: *ssrc0,
-                                    base_byte_offset: 0,
-                                    max_elems: state.sgpr_bound(*ssrc0),
-                                };
+                                next_origin = bounded;
                             }
                         }
                     }
@@ -2832,44 +3106,32 @@ fn step_origin_state(
                         } else if let Some(imm) = c1 {
                             next_origin = scale_user_sgpr_by_mul(src0_origin, imm as i32);
                             if imm == 4
-                                && *sdst != *ssrc0
                                 && *ssrc0 <= MAX_TRACKED_SGPR
-                                && state.sgpr_bound(*ssrc0) > 0
-                                && (matches!(next_origin, SgprOrigin::Unknown)
-                                    || matches!(
-                                        src0_origin,
-                                        SgprOrigin::UserTable {
-                                            user_sgpr,
-                                            byte_offset: 0
-                                        } if user_sgpr != u32::from(*ssrc0)
-                                    ))
+                                && let Some(bounded) = try_make_bounded_byte_offset(
+                                    *sdst,
+                                    *ssrc0,
+                                    src0_origin,
+                                    next_origin,
+                                    state.sgpr_bound(*ssrc0),
+                                    0,
+                                )
                             {
-                                next_origin = SgprOrigin::BoundedByteOffset {
-                                    idx_sgpr: *ssrc0,
-                                    base_byte_offset: 0,
-                                    max_elems: state.sgpr_bound(*ssrc0),
-                                };
+                                next_origin = bounded;
                             }
                         } else if let Some(imm) = c0 {
                             next_origin = scale_user_sgpr_by_mul(src1_origin, imm as i32);
                             if imm == 4
-                                && *sdst != *ssrc1
                                 && *ssrc1 <= MAX_TRACKED_SGPR
-                                && state.sgpr_bound(*ssrc1) > 0
-                                && (matches!(next_origin, SgprOrigin::Unknown)
-                                    || matches!(
-                                        src1_origin,
-                                        SgprOrigin::UserTable {
-                                            user_sgpr,
-                                            byte_offset: 0
-                                        } if user_sgpr != u32::from(*ssrc1)
-                                    ))
+                                && let Some(bounded) = try_make_bounded_byte_offset(
+                                    *sdst,
+                                    *ssrc1,
+                                    src1_origin,
+                                    next_origin,
+                                    state.sgpr_bound(*ssrc1),
+                                    0,
+                                )
                             {
-                                next_origin = SgprOrigin::BoundedByteOffset {
-                                    idx_sgpr: *ssrc1,
-                                    base_byte_offset: 0,
-                                    max_elems: state.sgpr_bound(*ssrc1),
-                                };
+                                next_origin = bounded;
                             }
                         }
                     }
@@ -2922,17 +3184,18 @@ fn step_origin_state(
                             {
                                 next_origin = combined;
                             } else if shift == 2
-                                && *sdst != *ssrc0
                                 && *ssrc0 <= MAX_TRACKED_SGPR
-                                && state.sgpr_bound(*ssrc0) > 0
                                 && let Some(base) = c1
-                                && base % 4 == 0
+                                && let Some(bounded) = try_make_bounded_byte_offset(
+                                    *sdst,
+                                    *ssrc0,
+                                    src0_origin,
+                                    SgprOrigin::Unknown,
+                                    state.sgpr_bound(*ssrc0),
+                                    base,
+                                )
                             {
-                                next_origin = SgprOrigin::BoundedByteOffset {
-                                    idx_sgpr: *ssrc0,
-                                    base_byte_offset: base,
-                                    max_elems: state.sgpr_bound(*ssrc0),
-                                };
+                                next_origin = bounded;
                             } else if let Some((def_inst_idx, base)) =
                                 patched_desc_word_of(src1_origin)
                             {
@@ -3224,6 +3487,17 @@ fn step_origin_state(
                         UnresolvedReason::UnsupportedSaluOp,
                     )
                 };
+                if matches!(
+                    next_origin,
+                    SgprOrigin::BoundedByteOffset {
+                        idx_sgpr,
+                        base_byte_offset,
+                        idx_shifted_by_2: true,
+                        ..
+                    } if *sdst == idx_sgpr && base_byte_offset != 0
+                ) {
+                    next_origin = SgprOrigin::Unknown;
+                }
                 state.set_sgpr_origin_with_reason(*sdst, next_origin, sop2_reason);
                 cbv_byte_off.set(*sdst, next_cbv_off);
                 update_sop2_u32_lane_aux(
@@ -3256,8 +3530,19 @@ fn step_origin_state(
                     } else if *ssrc0 != 126 && *ssrc1 != 126 {
                         state.last_exec_bound = None;
                     }
+                    state.exec_narrowed = true;
+                } else if *sdst == 126 && matches!(*op, 0x10 | 0x11) {
+                    // s_or_b32/b64 exec, ssrc0, ssrc1
+                    state.last_exec_bound = None;
+                    let is_64 = *op == 0x11;
+                    let full_restore = (*ssrc0 <= MAX_TRACKED_SGPR && state.is_full_exec_save(*ssrc0))
+                        || (*ssrc1 <= MAX_TRACKED_SGPR && state.is_full_exec_save(*ssrc1))
+                        || is_all_ones_exec_src(*ssrc0, *literal, is_64, state)
+                        || is_all_ones_exec_src(*ssrc1, *literal, is_64, state);
+                    state.exec_narrowed = !full_restore;
                 } else if *sdst == 126 || *sdst == 127 {
                     state.last_exec_bound = None;
+                    state.exec_narrowed = true;
                 }
                 if !matches!(*op, 0x0A | 0x0B | 0x26 | 0x32..=0x36) {
                     state.last_carry_lo_reg = None;
@@ -3718,7 +4003,8 @@ fn step_origin_state(
                             idx_sgpr,
                             base_byte_offset,
                             max_elems,
-                        } => Some((idx_sgpr, base_byte_offset, max_elems)),
+                            idx_shifted_by_2,
+                        } => Some((idx_sgpr, base_byte_offset, max_elems, idx_shifted_by_2)),
                         SgprOrigin::ScaledUserSgpr {
                             user_sgpr,
                             stride: 4,
@@ -3727,7 +4013,7 @@ fn step_origin_state(
                         } if user_sgpr <= u32::from(MAX_TRACKED_SGPR)
                             && state.sgpr_bound(user_sgpr as u8) > 0 =>
                         {
-                            Some((user_sgpr as u8, 0, state.sgpr_bound(user_sgpr as u8)))
+                            Some((user_sgpr as u8, 0, state.sgpr_bound(user_sgpr as u8), false))
                         }
                         _ => None,
                     };
@@ -3805,6 +4091,7 @@ fn step_origin_state(
                                 max_elems,
                                 shift,
                                 slot_byte_offset,
+                                idx_shifted_by_2,
                             } if matches!(*op, 0x0A | 0x0B)
                                 && shift >= 4
                                 && load_fits_in_heap_slot(
@@ -3822,6 +4109,7 @@ fn step_origin_state(
                                     base_byte_offset,
                                     max_elems,
                                     shift,
+                                    idx_shifted_by_2,
                                 })
                             }
                             _ => None,
@@ -3832,7 +4120,8 @@ fn step_origin_state(
                     let bounded_cbv = if loaded_cbv.is_none()
                         && count == 1
                         && let Some((cbv, base_off)) = resolved_cbv_base
-                        && let Some((idx_sgpr, base_byte_offset, max_elems)) = bounded_offset
+                        && let Some((idx_sgpr, base_byte_offset, max_elems, idx_shifted_by_2)) =
+                            bounded_offset
                     {
                         let eff_base = base_off.saturating_add(*offset);
                         if eff_base >= 0 && eff_base % 4 == 0 {
@@ -3843,6 +4132,7 @@ fn step_origin_state(
                                     cbv,
                                     base_byte_offset: total_base,
                                     max_elems,
+                                    idx_shifted_by_2,
                                 }
                             })
                         } else {
@@ -4689,6 +4979,7 @@ fn step_origin_state(
                                 max_elems,
                                 shift,
                                 slot_byte_offset,
+                                idx_shifted_by_2,
                             } if matches!(*op, 0x02 | 0x03)
                                 && load_fits_in_heap_slot(
                                     slot_byte_offset,
@@ -4709,6 +5000,7 @@ fn step_origin_state(
                                                 base_byte_offset,
                                                 max_elems,
                                                 shift,
+                                                idx_shifted_by_2,
                                             },
                                         );
                                     }
@@ -5023,6 +5315,7 @@ fn step_origin_state(
                             max_elems,
                             shift,
                             slot_byte_offset,
+                            idx_shifted_by_2,
                         } = soffset_origin
                         && shift > 0
                         && load_fits_in_heap_slot(
@@ -5044,6 +5337,7 @@ fn step_origin_state(
                                         base_byte_offset,
                                         max_elems,
                                         shift,
+                                        idx_shifted_by_2,
                                     },
                                 );
                             }
@@ -5194,40 +5488,19 @@ fn step_origin_state(
             if !matches!(op, 0x00 | 0x1B | 0x41) {
                 match *op {
                     0x01 => {
-                        // v_mov_b32: preserve uniform SGPR/VGPR origin (e.g. uniform SGPR spill).
-                        if *src0 <= u16::from(MAX_TRACKED_SGPR) {
-                            clear_vgpr_origins(state, *vdst);
-                            let s0 = state.sgpr_origin(*src0 as u8);
-                            state.set_vgpr_origin(*vdst, s0);
-                            aux.record_v_mov_sgpr(state, spill_map, *vdst, *src0 as u8);
-                        } else if (256..=511).contains(src0) {
-                            let vsrc = (*src0 - 256) as u8;
-                            copy_vgpr_origins(state, *vdst, vsrc);
-                            aux.copy_vgpr(spill_map, *vdst, vsrc);
-                        } else if let Some(v) = decode_inline_u32_src(*src0, *literal) {
-                            clear_vgpr_origins(state, *vdst);
-                            aux.clear_vgpr(spill_map, *vdst);
-                            state.set_vgpr_origin(
-                                *vdst,
-                                SgprOrigin::ConstImmediate {
-                                    def_inst_idx: inst_idx,
-                                    value: Some(v as u32),
-                                },
-                            );
-                        } else if let Some(bits) = decode_inline_float_u32(*src0) {
-                            clear_vgpr_origins(state, *vdst);
-                            aux.clear_vgpr(spill_map, *vdst);
-                            state.set_vgpr_origin(
-                                *vdst,
-                                SgprOrigin::ConstImmediate {
-                                    def_inst_idx: inst_idx,
-                                    value: Some(bits),
-                                },
-                            );
-                        } else {
-                            clear_vgpr_origins(state, *vdst);
-                            aux.clear_vgpr(spill_map, *vdst);
-                        }
+                        // v_mov_b32: preserve uniform SGPR/VGPR origin (joining with prior origin
+                        // when `state.exec_narrowed` is set so predicated writes never clobber
+                        // per-lane VGPRs with ConstImmediate).
+                        apply_v_mov_b32(
+                            state,
+                            aux,
+                            spill_map,
+                            *vdst,
+                            *src0,
+                            *literal,
+                            inst_idx,
+                            &mut collector,
+                        );
                     }
                     0x02 => {
                         // v_readfirstlane_b32 sdst, src0: restore lane 0 / uniform VGPR spill, or
@@ -5248,14 +5521,7 @@ fn step_origin_state(
                     }
                     0x65 => {
                         // v_swap_b32 vdst, vsrc0: preserve & swap both uniform and per-lane origins.
-                        if (256..=511).contains(src0) {
-                            let vsrc = (*src0 - 256) as u8;
-                            swap_vgpr_origins(state, *vdst, vsrc);
-                            aux.swap_vgpr(spill_map, *vdst, vsrc);
-                        } else {
-                            clear_vgpr_origins(state, *vdst);
-                            aux.clear_vgpr(spill_map, *vdst);
-                        }
+                        apply_v_swap_b32(state, aux, spill_map, *vdst, *src0, &mut collector);
                     }
                     _ => {
                         taint_sgpr_if_loaded(&mut collector, &state.origins, *src0);
@@ -5274,11 +5540,16 @@ fn step_origin_state(
             if !is_waterfall_desc_cmp(state, u16::from(*op), *src0, 256 + u16::from(*vsrc1)) {
                 taint_sgpr_if_loaded(&mut collector, &state.origins, *src0);
             }
-            if (*op & 0x10) == 0 {
+            if (*op & 0x10) != 0 {
+                // v_cmpx_* updates EXEC directly, narrowing active lanes.
+                state.exec_narrowed = true;
+            } else {
                 // GFX10.3 `VOP_SDWAB` (`src0 == 0xF9`, `w1[15] == 1`) writes `sdst = w1[14:8]`
                 // instead of `vcc`; standard VOPC writes `vcc` (`106` in Wave32, `106..=107` Wave64).
                 let dst = vopc_sdwab_sdst(*op, *src0, *literal).unwrap_or(106);
-                if dst <= MAX_TRACKED_SGPR {
+                if dst == 126 || dst == 127 {
+                    state.exec_narrowed = true;
+                } else if dst <= MAX_TRACKED_SGPR {
                     state.set_sgpr_origin(dst, SgprOrigin::Unknown);
                     aux.clear(dst);
                     cbv_byte_off.clear(dst);
@@ -5407,59 +5678,36 @@ fn step_origin_state(
                 }
             }
             if *op <= 0xFF {
-                if (*op & 0x10) == 0 {
-                    let sd = *vdst & 0x7F;
-                    if sd <= MAX_TRACKED_SGPR {
-                        state.set_sgpr_origin(sd, SgprOrigin::Unknown);
-                        aux.clear(sd);
-                        cbv_byte_off.clear(sd);
-                        clear_pending_xor_if(state, sd);
-                        if !is_wave32
-                            && sd % 2 == 0
-                            && let Some(hi) = checked_tracked_sgpr_reg(sd, 1)
-                        {
-                            state.set_sgpr_origin(hi, SgprOrigin::Unknown);
-                            aux.clear(hi);
-                            cbv_byte_off.clear(hi);
-                            clear_pending_xor_if(state, hi);
-                        }
+                let sd = *vdst & 0x7F;
+                if (*op & 0x10) != 0 || sd == 126 || sd == 127 {
+                    state.exec_narrowed = true;
+                } else if sd <= MAX_TRACKED_SGPR {
+                    state.set_sgpr_origin(sd, SgprOrigin::Unknown);
+                    aux.clear(sd);
+                    cbv_byte_off.clear(sd);
+                    clear_pending_xor_if(state, sd);
+                    if !is_wave32
+                        && sd % 2 == 0
+                        && let Some(hi) = checked_tracked_sgpr_reg(sd, 1)
+                    {
+                        state.set_sgpr_origin(hi, SgprOrigin::Unknown);
+                        aux.clear(hi);
+                        cbv_byte_off.clear(hi);
+                        clear_pending_xor_if(state, hi);
                     }
                 }
             } else if *op == 0x181 {
                 // v_mov_b32_e64
-                if *src0 <= u16::from(MAX_TRACKED_SGPR) {
-                    clear_vgpr_origins(state, *vdst);
-                    let s0 = state.sgpr_origin(*src0 as u8);
-                    state.set_vgpr_origin(*vdst, s0);
-                    aux.record_v_mov_sgpr(state, spill_map, *vdst, *src0 as u8);
-                } else if (256..=511).contains(src0) {
-                    let vsrc = (*src0 - 256) as u8;
-                    copy_vgpr_origins(state, *vdst, vsrc);
-                    aux.copy_vgpr(spill_map, *vdst, vsrc);
-                } else if let Some(v) = decode_inline_u32_src(*src0, *literal) {
-                    clear_vgpr_origins(state, *vdst);
-                    aux.clear_vgpr(spill_map, *vdst);
-                    state.set_vgpr_origin(
-                        *vdst,
-                        SgprOrigin::ConstImmediate {
-                            def_inst_idx: inst_idx,
-                            value: Some(v as u32),
-                        },
-                    );
-                } else if let Some(bits) = decode_inline_float_u32(*src0) {
-                    clear_vgpr_origins(state, *vdst);
-                    aux.clear_vgpr(spill_map, *vdst);
-                    state.set_vgpr_origin(
-                        *vdst,
-                        SgprOrigin::ConstImmediate {
-                            def_inst_idx: inst_idx,
-                            value: Some(bits),
-                        },
-                    );
-                } else {
-                    clear_vgpr_origins(state, *vdst);
-                    aux.clear_vgpr(spill_map, *vdst);
-                }
+                apply_v_mov_b32(
+                    state,
+                    aux,
+                    spill_map,
+                    *vdst,
+                    *src0,
+                    *literal,
+                    inst_idx,
+                    &mut collector,
+                );
             } else if *op == 0x182 {
                 // v_readfirstlane_b32_e64
                 let sd = *vdst & 0x7F;
@@ -5477,14 +5725,7 @@ fn step_origin_state(
                 }
             } else if *op == 0x1E5 {
                 // v_swap_b32_e64
-                if (256..=511).contains(src0) {
-                    let vsrc = (*src0 - 256) as u8;
-                    swap_vgpr_origins(state, *vdst, vsrc);
-                    aux.swap_vgpr(spill_map, *vdst, vsrc);
-                } else {
-                    clear_vgpr_origins(state, *vdst);
-                    aux.clear_vgpr(spill_map, *vdst);
-                }
+                apply_v_swap_b32(state, aux, spill_map, *vdst, *src0, &mut collector);
             } else if *op == 0x361 {
                 // v_writelane_b32 vdst, ssrc0, lane: preserve spilled SGPR origin per (vgpr, lane)
                 let lane_opt =
@@ -5765,13 +6006,18 @@ fn step_origin_state(
                             base_byte_offset,
                             max_elems,
                             shift,
-                        } if layout.is_store
+                            idx_shifted_by_2,
+                        } if (layout.is_store || layout.is_load)
                             && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems)
                             && shift < 32 =>
                         {
                             col.direct_descriptor_defs.insert(def_inst_idx);
                             let stride = 1u32 << shift;
-                            let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr);
+                            let choice_id = col.alloc_bounded_choice(
+                                load_inst_idx,
+                                idx_sgpr,
+                                idx_shifted_by_2,
+                            );
                             let mut keys = Vec::with_capacity(usize::from(max_elems));
                             for k in 0..u32::from(max_elems) {
                                 keys.push(ResourceKey::CbvIndexedResourceHeap(
@@ -5786,10 +6032,17 @@ fn step_origin_state(
                                     },
                                 ));
                             }
-                            col.out.inst_storage_tex_dispatches.insert(
-                                inst_idx,
-                                StorageDispatch::BoundedIndexed { choice_id, keys },
-                            );
+                            if layout.is_store {
+                                col.out.inst_storage_tex_dispatches.insert(
+                                    inst_idx,
+                                    StorageDispatch::BoundedIndexed { choice_id, keys },
+                                );
+                            } else {
+                                col.out.inst_tex_dispatches.insert(
+                                    inst_idx,
+                                    StorageDispatch::BoundedIndexed { choice_id, keys },
+                                );
+                            }
                         }
                         SgprOrigin::TableDescChoice { def_insts, .. } => {
                             col.raw_descriptor_defs.insert(def_insts[0]);
@@ -6223,6 +6476,7 @@ fn step_origin_state(
                         base_byte_offset,
                         max_elems,
                         shift,
+                        idx_shifted_by_2: false,
                     } if stage != ShaderStage::Vertex
                         && (mubuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store)
                             || mubuf_is_atomic(*op))
@@ -6231,7 +6485,7 @@ fn step_origin_state(
                     {
                         col.direct_descriptor_defs.insert(def_inst_idx);
                         let stride = 1u32 << shift;
-                        let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr);
+                        let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr, false);
                         let mut keys = Vec::with_capacity(usize::from(max_elems));
                         for k in 0..u32::from(max_elems) {
                             keys.push(ResourceKey::CbvIndexedResourceHeap(
@@ -6549,6 +6803,7 @@ fn step_origin_state(
                         base_byte_offset,
                         max_elems,
                         shift,
+                        idx_shifted_by_2: false,
                     } if stage != ShaderStage::Vertex
                         && mtbuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store)
                         && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems)
@@ -6556,7 +6811,7 @@ fn step_origin_state(
                     {
                         col.direct_descriptor_defs.insert(def_inst_idx);
                         let stride = 1u32 << shift;
-                        let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr);
+                        let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr, false);
                         let mut keys = Vec::with_capacity(usize::from(max_elems));
                         for k in 0..u32::from(max_elems) {
                             keys.push(ResourceKey::CbvIndexedResourceHeap(

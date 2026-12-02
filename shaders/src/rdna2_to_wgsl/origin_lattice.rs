@@ -238,10 +238,14 @@ pub(super) enum SgprOrigin {
     },
     /// Bounded dynamic CBV byte offset `idx * 4 + base_byte_offset` where `idx_sgpr < max_elems`
     /// (`max_elems` in `1..=8`, statically proven by a dominating `s_cmp_*` + `s_cbranch_scc*`).
+    /// When `idx_shifted_by_2` is `true`, `idx_sgpr` was shifted in-place (`s_lshl_b32 sR, sR, 2` /
+    /// `s_mul_i32 sR, sR, 4` / `s_mulk_i32 sR, 4`) so `s[idx_sgpr]` holds `idx << 2` at
+    /// `load_inst_idx` and the bounded `switch` shifts `selector >> 2u`.
     BoundedByteOffset {
         idx_sgpr: u8,
         base_byte_offset: u32,
         max_elems: u8,
+        idx_shifted_by_2: bool,
     },
     /// Heap index dword loaded via `s_buffer_load_dword` from a known CBV at a `BoundedByteOffset`.
     BoundedCbvDword {
@@ -250,6 +254,7 @@ pub(super) enum SgprOrigin {
         cbv: CbvRefSource,
         base_byte_offset: u32,
         max_elems: u8,
+        idx_shifted_by_2: bool,
     },
     /// Shifted `BoundedCbvDword` (`<< shift`, e.g. `<< 5` for 32-byte T# stride).
     BoundedScaledCbvDword {
@@ -260,6 +265,7 @@ pub(super) enum SgprOrigin {
         max_elems: u8,
         shift: u8,
         slot_byte_offset: u8,
+        idx_shifted_by_2: bool,
     },
     /// 32-bit GPUVA pointer formed by adding a descriptor-heap base and a `BoundedScaledCbvDword`.
     BoundedCbvIndexedHeapPtr {
@@ -270,6 +276,7 @@ pub(super) enum SgprOrigin {
         max_elems: u8,
         shift: u8,
         slot_byte_offset: u8,
+        idx_shifted_by_2: bool,
     },
     /// Descriptor loaded from an SM 6.6 heap via `BoundedScaledCbvDword` or
     /// `BoundedCbvIndexedHeapPtr`, lowered to a bounded `switch` over `max_elems`
@@ -282,6 +289,7 @@ pub(super) enum SgprOrigin {
         base_byte_offset: u32,
         max_elems: u8,
         shift: u8,
+        idx_shifted_by_2: bool,
     },
     /// Hardware vertex-buffer table pointer (`s[0:1]` in vertex stages), optionally offset by bytes.
     VbTablePtr { byte_offset: i32 },
@@ -427,6 +435,8 @@ pub(super) struct DescriptorAnalysis {
     pub(super) inst_storage_tex_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_storage_buf_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_storage_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) inst_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) bounded_choice_shifted_by_2: BTreeSet<usize>,
     pub(super) choice_def_writes: BTreeMap<usize, Vec<(usize, ChoiceWrite)>>,
     pub(super) choice_count: usize,
     pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
@@ -493,6 +503,16 @@ pub(super) struct OriginState {
     /// `true` once a non-vertex shader executes `s_swappc_b64` or `s_call_b64` along a reaching
     /// path, allowing unwritten/unknown descriptor SGPRs to report `shader_call_clobber`.
     pub(super) has_seen_shader_call: bool,
+    /// `true` when `EXEC` has been narrowed or inverted along a reaching path (`v_cmpx_*`,
+    /// `s_*_saveexec_*`, `s_and*_b{32,64} exec*`, `s_andn2_b{32,64} exec*`, etc.) and has not
+    /// been provably restored to the full wave mask (`-1` or an unmodified saved full mask).
+    /// While `true`, `v_mov_b32` writes only active lanes and must join with the prior VGPR
+    /// origin instead of overwriting per-lane `Unknown` with `ConstImmediate`.
+    pub(super) exec_narrowed: bool,
+    /// Bitmask of tracked SGPRs (`0..=MAX_TRACKED_SGPR`) provably holding an unmodified copy of
+    /// the full (unnarrowed) wave `EXEC` mask (captured via `s_mov_b{32,64} s, exec` or
+    /// `s_*_saveexec_b{32,64}` while `!exec_narrowed`).
+    pub(super) full_exec_save_sgprs: u128,
 }
 
 impl OriginState {
@@ -523,6 +543,9 @@ impl OriginState {
     pub(super) fn set_sgpr_origin(&mut self, reg: u8, origin: SgprOrigin) {
         if let Some(slot) = self.origins.get_mut(usize::from(reg)) {
             *slot = origin;
+        }
+        if reg <= MAX_TRACKED_SGPR {
+            self.full_exec_save_sgprs &= !(1u128 << reg);
         }
         if let Some(b) = self.bounded_sgprs.get_mut(usize::from(reg)) {
             *b = 0;
@@ -576,6 +599,22 @@ impl OriginState {
     #[inline]
     pub(super) fn sgpr_bound(&self, reg: u8) -> u8 {
         self.bounded_sgprs.get(usize::from(reg)).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn is_full_exec_save(&self, reg: u8) -> bool {
+        reg <= MAX_TRACKED_SGPR && ((self.full_exec_save_sgprs >> reg) & 1) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_full_exec_save(&mut self, reg: u8, is_full: bool) {
+        if reg <= MAX_TRACKED_SGPR {
+            if is_full {
+                self.full_exec_save_sgprs |= 1u128 << reg;
+            } else {
+                self.full_exec_save_sgprs &= !(1u128 << reg);
+            }
+        }
     }
 
     #[inline]
@@ -659,6 +698,8 @@ impl OriginState {
             m0_const: None,
             unknown_reasons,
             has_seen_shader_call: false,
+            exec_narrowed: false,
+            full_exec_save_sgprs: 0,
         }
     }
 
@@ -770,8 +811,21 @@ impl OriginState {
                 let dst = &mut self.vgpr_uniform_origins[idx];
                 let src = other.vgpr_uniform_origins[idx];
                 if *dst != src {
-                    let joined =
-                        join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases));
+                    let joined = match (*dst, src) {
+                        // Never preserve a per-lane shift across an `s_cbranch_execz` VGPR merge
+                        // (e.g. `v_lshlrev_b32 v8, 2, v8` inside a guarded block leaking `shift=2`
+                        // into a downstream `s_lshl_b32 << 5` -> `stride=128 > 64`).
+                        (SgprOrigin::ExeczScratch, SgprOrigin::ScaledLaneIndex(_))
+                        | (SgprOrigin::ScaledLaneIndex(_), SgprOrigin::ExeczScratch) => {
+                            SgprOrigin::Unknown
+                        }
+                        _ => join_cfg_origin(
+                            *dst,
+                            src,
+                            Some(def_aliases),
+                            Some(divergent_def_aliases),
+                        ),
+                    };
                     if joined != *dst {
                         *dst = joined;
                         if joined != SgprOrigin::Unwritten {
@@ -833,6 +887,15 @@ impl OriginState {
             self.has_seen_shader_call = true;
             changed = true;
         }
+        if !self.exec_narrowed && other.exec_narrowed {
+            self.exec_narrowed = true;
+            changed = true;
+        }
+        let next_full_exec = self.full_exec_save_sgprs & other.full_exec_save_sgprs;
+        if next_full_exec != self.full_exec_save_sgprs {
+            self.full_exec_save_sgprs = next_full_exec;
+            changed = true;
+        }
         changed
     }
 }
@@ -881,7 +944,7 @@ pub(super) struct AnalysisCollector {
     pub(super) next_static_sampler_index: u32,
     pub(super) static_sampler_by_def: BTreeMap<usize, u32>,
     pub(super) two_way_choice_ids: BTreeMap<(u32, [u32; 2], [usize; 2]), usize>,
-    pub(super) bounded_choice_ids: BTreeMap<(usize, u8), usize>,
+    pub(super) bounded_choice_ids: BTreeMap<(usize, u8, bool), usize>,
 }
 
 impl AnalysisCollector {
@@ -931,14 +994,22 @@ impl AnalysisCollector {
         id
     }
 
-    pub(super) fn alloc_bounded_choice(&mut self, load_inst_idx: usize, idx_sgpr: u8) -> usize {
-        let key = (load_inst_idx, idx_sgpr);
+    pub(super) fn alloc_bounded_choice(
+        &mut self,
+        load_inst_idx: usize,
+        idx_sgpr: u8,
+        idx_shifted_by_2: bool,
+    ) -> usize {
+        let key = (load_inst_idx, idx_sgpr, idx_shifted_by_2);
         if let Some(&id) = self.bounded_choice_ids.get(&key) {
             return id;
         }
         let id = self.out.choice_count;
         self.out.choice_count += 1;
         self.bounded_choice_ids.insert(key, id);
+        if idx_shifted_by_2 {
+            self.out.bounded_choice_shifted_by_2.insert(id);
+        }
         let entry = self.out.choice_def_writes.entry(load_inst_idx).or_default();
         let write = (id, ChoiceWrite::CopySgpr(idx_sgpr));
         if !entry.contains(&write) {
@@ -1919,6 +1990,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 max_elems,
                 shift,
                 slot_byte_offset,
+                idx_shifted_by_2,
             },
         )
         | (
@@ -1930,6 +2002,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 max_elems,
                 shift,
                 slot_byte_offset,
+                idx_shifted_by_2,
             },
             SgprOrigin::UserTable { byte_offset: 0, .. }
             | SgprOrigin::TableDesc { .. }
@@ -1943,6 +2016,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
             max_elems,
             shift,
             slot_byte_offset,
+            idx_shifted_by_2,
         }),
         (
             SgprOrigin::UserTable { byte_offset: 0, .. },
@@ -2063,6 +2137,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 cbv: c0,
                 base_byte_offset: b0,
                 max_elems: m0,
+                idx_shifted_by_2: sh2_0,
             },
             SgprOrigin::BoundedCbvDword {
                 load_inst_idx: l1,
@@ -2070,8 +2145,9 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 cbv: c1,
                 base_byte_offset: b1,
                 max_elems: m1,
+                idx_shifted_by_2: sh2_1,
             },
-        ) if l0 == l1 && i0 == i1 && c0 == c1 && b0 == b1 && m0 == m1 => {
+        ) if l0 == l1 && i0 == i1 && c0 == c1 && b0 == b1 && m0 == m1 && sh2_0 == sh2_1 => {
             Some(SgprOrigin::BoundedScaledCbvDword {
                 load_inst_idx: l0,
                 idx_sgpr: i0,
@@ -2080,6 +2156,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 max_elems: m0,
                 shift: 1,
                 slot_byte_offset: 0,
+                idx_shifted_by_2: sh2_0,
             })
         }
         (
@@ -2091,6 +2168,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 max_elems: m0,
                 shift: sh0,
                 slot_byte_offset: 0,
+                idx_shifted_by_2: sh2_0,
             },
             SgprOrigin::BoundedScaledCbvDword {
                 load_inst_idx: l1,
@@ -2100,8 +2178,17 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 max_elems: m1,
                 shift: sh1,
                 slot_byte_offset: 0,
+                idx_shifted_by_2: sh2_1,
             },
-        ) if l0 == l1 && i0 == i1 && c0 == c1 && b0 == b1 && m0 == m1 && sh0 == sh1 && sh0 < 31 => {
+        ) if l0 == l1
+            && i0 == i1
+            && c0 == c1
+            && b0 == b1
+            && m0 == m1
+            && sh0 == sh1
+            && sh0 < 31
+            && sh2_0 == sh2_1 =>
+        {
             Some(SgprOrigin::BoundedScaledCbvDword {
                 load_inst_idx: l0,
                 idx_sgpr: i0,
@@ -2110,6 +2197,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 max_elems: m0,
                 shift: sh0 + 1,
                 slot_byte_offset: 0,
+                idx_shifted_by_2: sh2_0,
             })
         }
         (SgprOrigin::ScaledCbvDword(h0), SgprOrigin::ScaledCbvDword(h1))
@@ -2501,6 +2589,7 @@ pub(super) fn join_cfg_origin(
                 base_byte_offset: b1,
                 max_elems: m1,
                 shift: sh1,
+                idx_shifted_by_2: sh2_1,
             },
             SgprOrigin::BoundedCbvIndexedHeapDesc {
                 def_inst_idx: d2,
@@ -2510,8 +2599,16 @@ pub(super) fn join_cfg_origin(
                 base_byte_offset: b2,
                 max_elems: m2,
                 shift: sh2,
+                idx_shifted_by_2: sh2_2,
             },
-        ) if l1 == l2 && i1 == i2 && c1 == c2 && b1 == b2 && m1 == m2 && sh1 == sh2 => {
+        ) if l1 == l2
+            && i1 == i2
+            && c1 == c2
+            && b1 == b2
+            && m1 == m2
+            && sh1 == sh2
+            && sh2_1 == sh2_2 =>
+        {
             record_def_alias(def_aliases, d1, d2);
             SgprOrigin::BoundedCbvIndexedHeapDesc {
                 def_inst_idx: d1.min(d2),
@@ -2521,6 +2618,7 @@ pub(super) fn join_cfg_origin(
                 base_byte_offset: b1,
                 max_elems: m1,
                 shift: sh1,
+                idx_shifted_by_2: sh2_1,
             }
         }
         (
@@ -2874,6 +2972,7 @@ pub(super) fn merge_select_origin(
                 base_byte_offset: b1,
                 max_elems: m1,
                 shift: sh1,
+                idx_shifted_by_2: sh2_1,
             },
             SgprOrigin::BoundedCbvIndexedHeapDesc {
                 def_inst_idx: d2,
@@ -2883,8 +2982,16 @@ pub(super) fn merge_select_origin(
                 base_byte_offset: b2,
                 max_elems: m2,
                 shift: sh2,
+                idx_shifted_by_2: sh2_2,
             },
-        ) if l1 == l2 && i1 == i2 && c1 == c2 && b1 == b2 && m1 == m2 && sh1 == sh2 => {
+        ) if l1 == l2
+            && i1 == i2
+            && c1 == c2
+            && b1 == b2
+            && m1 == m2
+            && sh1 == sh2
+            && sh2_1 == sh2_2 =>
+        {
             record_def_alias(def_aliases, d1, d2);
             SgprOrigin::BoundedCbvIndexedHeapDesc {
                 def_inst_idx: d1.min(d2),
@@ -2894,6 +3001,7 @@ pub(super) fn merge_select_origin(
                 base_byte_offset: b1,
                 max_elems: m1,
                 shift: sh1,
+                idx_shifted_by_2: sh2_1,
             }
         }
         (
@@ -3092,12 +3200,14 @@ pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
             idx_sgpr,
             base_byte_offset,
             max_elems,
+            idx_shifted_by_2,
         } if delta >= 0 && delta % 4 == 0 => {
             if let Some(next_off) = base_byte_offset.checked_add(delta as u32) {
                 SgprOrigin::BoundedByteOffset {
                     idx_sgpr,
                     base_byte_offset: next_off,
                     max_elems,
+                    idx_shifted_by_2,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -3187,6 +3297,7 @@ pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
             max_elems,
             shift,
             slot_byte_offset,
+            idx_shifted_by_2,
         } => {
             let eff_stride = effective_heap_stride(0, u32::from(shift));
             if let Some(next_slot) = add_in_slot_offset(slot_byte_offset, delta, eff_stride) {
@@ -3198,6 +3309,7 @@ pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
                     max_elems,
                     shift,
                     slot_byte_offset: next_slot,
+                    idx_shifted_by_2,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -3211,6 +3323,7 @@ pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
             max_elems,
             shift,
             slot_byte_offset,
+            idx_shifted_by_2,
         } => {
             let eff_stride = effective_heap_stride(0, u32::from(shift));
             if let Some(next_slot) = add_in_slot_offset(slot_byte_offset, delta, eff_stride) {
@@ -3222,6 +3335,7 @@ pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
                     max_elems,
                     shift,
                     slot_byte_offset: next_slot,
+                    idx_shifted_by_2,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -3406,6 +3520,7 @@ pub(super) fn apply_or_const(origin: SgprOrigin, imm: u32, inst_idx: usize) -> S
             max_elems,
             shift,
             slot_byte_offset,
+            idx_shifted_by_2,
         } => {
             let eff_stride = effective_heap_stride(0, u32::from(shift));
             if let Some(next_slot) = or_in_slot_offset(slot_byte_offset, imm, eff_stride) {
@@ -3417,6 +3532,7 @@ pub(super) fn apply_or_const(origin: SgprOrigin, imm: u32, inst_idx: usize) -> S
                     max_elems,
                     shift,
                     slot_byte_offset: next_slot,
+                    idx_shifted_by_2,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -3430,6 +3546,7 @@ pub(super) fn apply_or_const(origin: SgprOrigin, imm: u32, inst_idx: usize) -> S
             max_elems,
             shift,
             slot_byte_offset,
+            idx_shifted_by_2,
         } => {
             let eff_stride = effective_heap_stride(0, u32::from(shift));
             if let Some(next_slot) = or_in_slot_offset(slot_byte_offset, imm, eff_stride) {
@@ -3441,6 +3558,7 @@ pub(super) fn apply_or_const(origin: SgprOrigin, imm: u32, inst_idx: usize) -> S
                     max_elems,
                     shift,
                     slot_byte_offset: next_slot,
+                    idx_shifted_by_2,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -4246,6 +4364,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             cbv,
             base_byte_offset,
             max_elems,
+            idx_shifted_by_2,
         } => SgprOrigin::BoundedScaledCbvDword {
             load_inst_idx,
             idx_sgpr,
@@ -4254,6 +4373,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             max_elems,
             shift: shift as u8,
             slot_byte_offset: 0,
+            idx_shifted_by_2,
         },
         SgprOrigin::BoundedScaledCbvDword {
             load_inst_idx,
@@ -4263,6 +4383,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             max_elems,
             shift: prev_shift,
             slot_byte_offset: 0,
+            idx_shifted_by_2,
         } => match u32::from(prev_shift).checked_add(shift) {
             Some(new_shift) if new_shift < 32 => SgprOrigin::BoundedScaledCbvDword {
                 load_inst_idx,
@@ -4272,6 +4393,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
                 max_elems,
                 shift: new_shift as u8,
                 slot_byte_offset: 0,
+                idx_shifted_by_2,
             },
             _ => SgprOrigin::Unknown,
         },
@@ -5802,6 +5924,7 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
                             base_byte_offset: b0,
                             max_elems: m0,
                             shift: sh0,
+                            idx_shifted_by_2: sh2_0,
                         },
                         SgprOrigin::BoundedCbvIndexedHeapDesc {
                             def_inst_idx: d1,
@@ -5811,13 +5934,15 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
                             base_byte_offset: b1,
                             max_elems: m1,
                             shift: sh1,
+                            idx_shifted_by_2: sh2_1,
                         },
                     ) if l0 == l1
                         && i0 == i1
                         && c0 == c1
                         && b0 == b1
                         && m0 == m1
-                        && sh0 == sh1 =>
+                        && sh0 == sh1
+                        && sh2_0 == sh2_1 =>
                     {
                         SgprOrigin::BoundedCbvIndexedHeapDesc {
                             def_inst_idx: d0.min(d1),
@@ -5827,6 +5952,7 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
                             base_byte_offset: b0,
                             max_elems: m0,
                             shift: sh0,
+                            idx_shifted_by_2: sh2_0,
                         }
                     }
                     (
@@ -7140,6 +7266,57 @@ mod tests {
                 value: Some(0),
             })
         );
+    }
+
+    #[test]
+    fn origin_state_join_exec_narrowed_monotonic_and_execz_scratch_drops_scaled_lane_vgpr() {
+        let unused = [false; MAX_USER_DATA_SGPR_LIMIT];
+        let mut a = OriginState::initial(ShaderStage::Fragment, false, &unused);
+        let mut b = OriginState::initial(ShaderStage::Fragment, false, &unused);
+
+        a.set_full_exec_save(20, true);
+        a.set_full_exec_save(21, true);
+        b.set_full_exec_save(20, true);
+        b.exec_narrowed = true;
+
+        let scaled_lane = SgprOrigin::ScaledLaneIndex(HeapOffset::new(LaneIndexedHeapSource {
+            max_count: DEFAULT_LANE_INDEXED_WINDOW,
+            shift: 2,
+            stride: 4,
+            window_base: None,
+        }));
+        let table_desc = SgprOrigin::TableDesc {
+            def_inst_idx: 3,
+            user_sgpr: 8,
+            table_byte_offset: 0x20,
+            addr_offset: 0,
+            cbv_dword: None,
+        };
+        a.set_vgpr_origin(8, SgprOrigin::ExeczScratch);
+        b.set_vgpr_origin(8, scaled_lane);
+        a.set_vgpr_origin(9, scaled_lane);
+        b.set_vgpr_origin(9, SgprOrigin::ExeczScratch);
+        a.set_vgpr_origin(10, SgprOrigin::ExeczScratch);
+        b.set_vgpr_origin(10, table_desc);
+
+        let mut aliases = BTreeMap::new();
+        let mut div_aliases = BTreeMap::new();
+        assert!(a.join_from(&b, &mut aliases, &mut div_aliases));
+
+        // `exec_narrowed` joins monotonically (`false | true = true`), `full_exec_save_sgprs`
+        // intersects (`{20, 21} & {20} = {20}`).
+        assert!(a.exec_narrowed);
+        assert!(a.is_full_exec_save(20));
+        assert!(!a.is_full_exec_save(21));
+
+        // VGPR `ExeczScratch ⊔ ScaledLaneIndex` MUST drop to `Unknown` in both operand orders,
+        // while `ExeczScratch ⊔ TableDesc` still preserves uniform descriptor spills.
+        assert_eq!(a.vgpr_origin(8), SgprOrigin::Unknown);
+        assert_eq!(a.vgpr_origin(9), SgprOrigin::Unknown);
+        assert_eq!(a.vgpr_origin(10), table_desc);
+
+        // Idempotence: joining the same state again reports no change.
+        assert!(!a.join_from(&b, &mut aliases, &mut div_aliases));
     }
 }
 

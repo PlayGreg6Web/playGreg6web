@@ -894,7 +894,13 @@ impl IrEmitter {
                 );
             } else if let Some((choice_id, len)) = stex_bounded {
                 let sel_local = self.choice_sel_locals[choice_id];
-                let selector = self.load_local(sel_local);
+                let raw_sel = self.load_local(sel_local);
+                let selector = if self.bounded_choice_shifted_by_2.contains(&choice_id) {
+                    let two = self.lit_u32(2);
+                    self.emit_bin(BinaryOperator::ShiftRight, raw_sel, two)
+                } else {
+                    raw_sel
+                };
                 let mut cases = Vec::with_capacity(len + 1);
                 for k in 0..len {
                     let key = match &self.inst_storage_tex_dispatches[&inst_idx] {
@@ -945,26 +951,21 @@ impl IrEmitter {
             return true;
         }
 
-        let key = self
-            .inst_tex_keys
-            .get(&inst_idx)
-            .copied()
-            .unwrap_or(ResourceKey::RawSlot(srsrc));
-        let Some(&(tex_global, tex_dim, tex_is_depth)) = self.tex_globals.get(&key) else {
-            return false;
+        let bounded_ro_load = if layout.is_load {
+            match self.inst_tex_dispatches.get(&inst_idx) {
+                Some(StorageDispatch::BoundedIndexed { choice_id, keys })
+                    if self.choice_sel_locals.get(*choice_id).is_some()
+                        && keys.iter().any(|k| self.tex_globals.contains_key(k)) =>
+                {
+                    Some((*choice_id, keys.len()))
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
-        let image = self.raw_expr(Expression::GlobalVariable(tex_global));
-        // On AMD GFX10.3 (RDNA2), `image_sample_d*`/`image_sample_cd*` gradient VGPR count depends
-        // on the instruction's `dim`:
-        //   - `1D` / `1DArray` (`dim: 0 | 4`): 2 gradient VGPRs (`du/dx, du/dy`) -> -2 vs 2D base
-        //   - `2D` / `2DArray` / `Cube` / `CubeArray` (`dim: 1 | 3 | 5 | 6 | 7`): 4 gradient VGPRs
-        //   - `3D` (`dim: 2`): 6 gradient VGPRs (`du/dx, dv/dx, dw/dx, du/dy, dv/dy, dw/dy`) -> +2
-        let inst_has_1d_grad = matches!(raw_dim, 0 | 4);
-        let inst_has_3d_grad = raw_dim == 2;
 
-        let sampled = if layout.is_load {
-            // image_load / image_load_mip: coordinate is vec2<i32> (2D/2DArray) or
-            // vec3<i32> (3D), array_index is Some(i32) iff D2Array, and level is Some(i32).
+        let sampled = if let Some((choice_id, len)) = bounded_ro_load {
             let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
                 dim,
                 layout.uv_off,
@@ -974,51 +975,179 @@ impl IrEmitter {
                 vaddr,
                 nsa_vaddrs,
             );
-            let (coord, array_index) = match tex_dim {
-                TexDim::D3 => {
-                    let iz = z_or_arr.unwrap_or_else(|| self.lit_i32(0));
-                    (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_i32_ty,
-                            components: vec![ix, iy, iz],
-                        }),
-                        None,
-                    )
-                }
-                TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
-                    let arr = z_or_arr.unwrap_or_else(|| self.lit_i32(0));
-                    (
+            let res_local = self.func.local_variables.append(
+                naga::LocalVariable {
+                    name: Some(format!("_btex_load_{}", self.cf_local_counter)),
+                    ty: self.types.vec4_f32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            );
+            self.cf_local_counter += 1;
+            let zero_f = self.lit_f32(0.0);
+            let zero_vec4 = self.emit_expr(Expression::Compose {
+                ty: self.types.vec4_f32_ty,
+                components: vec![zero_f, zero_f, zero_f, zero_f],
+            });
+            self.store_local(res_local, zero_vec4);
+
+            let sel_local = self.choice_sel_locals[choice_id];
+            let raw_sel = self.load_local(sel_local);
+            let selector = if self.bounded_choice_shifted_by_2.contains(&choice_id) {
+                let two = self.lit_u32(2);
+                self.emit_bin(BinaryOperator::ShiftRight, raw_sel, two)
+            } else {
+                raw_sel
+            };
+
+            let mut cases = Vec::with_capacity(len + 1);
+            for k in 0..len {
+                let arm_key = match &self.inst_tex_dispatches[&inst_idx] {
+                    StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
+                    _ => unreachable!(),
+                };
+                let case_body = if let Some(&(arm_global, arm_dim, arm_is_depth)) =
+                    self.tex_globals.get(&arm_key)
+                {
+                    self.lower_nested(|s| {
+                        let (coord, array_index) = match arm_dim {
+                            TexDim::D3 => {
+                                let iz = z_or_arr.unwrap_or_else(|| s.lit_i32(0));
+                                (
+                                    s.emit_expr(Expression::Compose {
+                                        ty: s.types.vec3_i32_ty,
+                                        components: vec![ix, iy, iz],
+                                    }),
+                                    None,
+                                )
+                            }
+                            TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
+                                let arr = z_or_arr.unwrap_or_else(|| s.lit_i32(0));
+                                (
+                                    s.emit_expr(Expression::Compose {
+                                        ty: s.types.vec2_i32_ty,
+                                        components: vec![ix, iy],
+                                    }),
+                                    Some(arr),
+                                )
+                            }
+                            TexDim::D2 => (
+                                s.emit_expr(Expression::Compose {
+                                    ty: s.types.vec2_i32_ty,
+                                    components: vec![ix, iy],
+                                }),
+                                None,
+                            ),
+                        };
+                        let arm_img = s.raw_expr(Expression::GlobalVariable(arm_global));
+                        let loaded = s.emit_expr(Expression::ImageLoad {
+                            image: arm_img,
+                            coordinate: coord,
+                            array_index,
+                            sample: None,
+                            level: Some(level_val),
+                        });
+                        let loaded_vec4 = if arm_is_depth {
+                            s.emit_expr(Expression::Splat {
+                                size: VectorSize::Quad,
+                                value: loaded,
+                            })
+                        } else {
+                            loaded
+                        };
+                        s.store_local(res_local, loaded_vec4);
+                    })
+                } else {
+                    naga::Block::new()
+                };
+                cases.push(SwitchCase {
+                    value: SwitchValue::U32(k as u32),
+                    body: case_body,
+                    fall_through: false,
+                });
+            }
+            cases.push(SwitchCase {
+                value: SwitchValue::Default,
+                body: naga::Block::new(),
+                fall_through: false,
+            });
+            self.push_stmt(Statement::Switch { selector, cases });
+            self.load_local(res_local)
+        } else {
+            let key = self
+                .inst_tex_keys
+                .get(&inst_idx)
+                .copied()
+                .unwrap_or(ResourceKey::RawSlot(srsrc));
+            let Some(&(tex_global, tex_dim, tex_is_depth)) = self.tex_globals.get(&key) else {
+                return false;
+            };
+            let image = self.raw_expr(Expression::GlobalVariable(tex_global));
+            // On AMD GFX10.3 (RDNA2), `image_sample_d*`/`image_sample_cd*` gradient VGPR count depends
+            // on the instruction's `dim`:
+            //   - `1D` / `1DArray` (`dim: 0 | 4`): 2 gradient VGPRs (`du/dx, du/dy`) -> -2 vs 2D base
+            //   - `2D` / `2DArray` / `Cube` / `CubeArray` (`dim: 1 | 3 | 5 | 6 | 7`): 4 gradient VGPRs
+            //   - `3D` (`dim: 2`): 6 gradient VGPRs (`du/dx, dv/dx, dw/dx, du/dy, dv/dy, dw/dy`) -> +2
+            let inst_has_1d_grad = matches!(raw_dim, 0 | 4);
+            let inst_has_3d_grad = raw_dim == 2;
+
+            if layout.is_load {
+                // image_load / image_load_mip: coordinate is vec2<i32> (2D/2DArray) or
+                // vec3<i32> (3D), array_index is Some(i32) iff D2Array, and level is Some(i32).
+                let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
+                    dim,
+                    layout.uv_off,
+                    layout.lod_off.is_some(),
+                    a16,
+                    nsize,
+                    vaddr,
+                    nsa_vaddrs,
+                );
+                let (coord, array_index) = match tex_dim {
+                    TexDim::D3 => {
+                        let iz = z_or_arr.unwrap_or_else(|| self.lit_i32(0));
+                        (
+                            self.emit_expr(Expression::Compose {
+                                ty: self.types.vec3_i32_ty,
+                                components: vec![ix, iy, iz],
+                            }),
+                            None,
+                        )
+                    }
+                    TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
+                        let arr = z_or_arr.unwrap_or_else(|| self.lit_i32(0));
+                        (
+                            self.emit_expr(Expression::Compose {
+                                ty: self.types.vec2_i32_ty,
+                                components: vec![ix, iy],
+                            }),
+                            Some(arr),
+                        )
+                    }
+                    TexDim::D2 => (
                         self.emit_expr(Expression::Compose {
                             ty: self.types.vec2_i32_ty,
                             components: vec![ix, iy],
                         }),
-                        Some(arr),
-                    )
+                        None,
+                    ),
+                };
+                let loaded = self.emit_expr(Expression::ImageLoad {
+                    image,
+                    coordinate: coord,
+                    array_index,
+                    sample: None,
+                    level: Some(level_val),
+                });
+                if tex_is_depth {
+                    self.emit_expr(Expression::Splat {
+                        size: VectorSize::Quad,
+                        value: loaded,
+                    })
+                } else {
+                    loaded
                 }
-                TexDim::D2 => (
-                    self.emit_expr(Expression::Compose {
-                        ty: self.types.vec2_i32_ty,
-                        components: vec![ix, iy],
-                    }),
-                    None,
-                ),
-            };
-            let loaded = self.emit_expr(Expression::ImageLoad {
-                image,
-                coordinate: coord,
-                array_index,
-                sample: None,
-                level: Some(level_val),
-            });
-            if tex_is_depth {
-                self.emit_expr(Expression::Splat {
-                    size: VectorSize::Quad,
-                    value: loaded,
-                })
             } else {
-                loaded
-            }
-        } else {
             // image_sample* / image_gather4* across 1D/1D-Array, 2D, 2D-Array, Cube, Cube-Array, and 3D
             let skey = self
                 .inst_samp_keys
@@ -1509,6 +1638,7 @@ impl IrEmitter {
                 } else {
                     raw_sample
                 }
+            }
             }
         };
 
