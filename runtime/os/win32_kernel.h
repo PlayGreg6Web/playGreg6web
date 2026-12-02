@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "os/httpfs_mailbox.h"
+#include "os/thread_state_table.h"
 #include "os/threading.h"
 #include "os/vmem.h"
 
@@ -429,12 +430,13 @@ int64_t GuestClockNsAtForTesting(int64_t raw_ns);
 // RAII: one host GPU wait (see BeginHostGpuWait).
 class HostGpuWaitScope {
 public:
-    HostGpuWaitScope() : token_(BeginHostGpuWait()) {}
+    HostGpuWaitScope() : state_(thread_state::State::GpuWait, "gpu_wait", 0), token_(BeginHostGpuWait()) {}
     ~HostGpuWaitScope() { EndHostGpuWait(token_); }
     HostGpuWaitScope(const HostGpuWaitScope&) = delete;
     HostGpuWaitScope& operator=(const HostGpuWaitScope&) = delete;
 
 private:
+    const thread_state::Scope state_;  // the stall poller's thread table (os/thread_state_table.h)
     int64_t token_;
 };
 

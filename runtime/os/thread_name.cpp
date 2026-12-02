@@ -1,5 +1,7 @@
 #include "os/thread_name.h"
 
+#include "os/thread_state_table.h"
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -15,9 +17,12 @@ namespace playgta6::os {
 void name_this_thread(const wchar_t* name) {
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), name);
-#else
-    (void)name;
 #endif
+    char narrow[thread_state::kNameBytes] = {};
+    for (size_t i = 0; name != nullptr && name[i] != 0 && i + 1 < sizeof(narrow); ++i) {
+        narrow[i] = static_cast<uint32_t>(name[i]) < 0x80u ? static_cast<char>(name[i]) : '?';
+    }
+    thread_state::set_name(narrow);
 }
 
 #ifdef _WIN32

@@ -75,11 +75,12 @@ inline BlockedSyncTable& blocked_sync_table() noexcept {
 // ("cs", "srw_excl", "srw_shared", "cv_cs", "cv_srw", "init_once").
 class ScopedBlockedSync {
 public:
-    ScopedBlockedSync(uint32_t tid, const char* kind, uint64_t key) noexcept : wait_(kind) {
+    ScopedBlockedSync(uint32_t tid, const char* kind, uint64_t key) noexcept
+        : caller_(kind != nullptr ? guest_wait_caller() : 0), wait_(kind, key, caller_) {
         if (kind == nullptr) {
             return;
         }
-        const uint64_t caller = guest_wait_caller();
+        const uint64_t caller = caller_;
         auto& slots = detail::blocked_sync_table().slots;
         const size_t start = static_cast<size_t>((tid >> 2) & (detail::kBlockedSyncMaxSlots - 1));
         for (size_t i = 0; i < detail::kBlockedSyncMaxSlots; ++i) {
@@ -121,6 +122,7 @@ public:
     ScopedBlockedSync& operator=(const ScopedBlockedSync&) = delete;
 
 private:
+    const uint64_t caller_;
     ScopedThreadWait wait_;  // thread inventory: what this thread is parked on and for how long
     size_t slot_index_ = detail::kBlockedSyncInvalidSlot;
 };

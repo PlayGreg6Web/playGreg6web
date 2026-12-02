@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 
+#include "os/thread_state_table.h"
+
 namespace playgta6::os::win32 {
 
 struct ThreadWaitStats {
@@ -27,10 +29,12 @@ inline int64_t thread_wait_now_ns() noexcept {
 }
 
 // `kind` must be a static string ("event", "semaphore", "mutex", "thread", "cs", "srw_excl", "srw_shared",
-// "cv_cs", "cv_srw", "init_once", "addr", "sleep", "pool_work").
+// "cv_cs", "cv_srw", "init_once", "addr", "sleep", "pool_work"). `object` / `caller` (the waited key or
+// handle, the guest return address) only feed the stall poller's thread table (os/thread_state_table.h).
 class ScopedThreadWait {
 public:
-    explicit ScopedThreadWait(const char* kind) noexcept : stats_(t_wait_stats) {
+    explicit ScopedThreadWait(const char* kind, uint64_t object = 0, uint64_t caller = 0) noexcept
+        : state_(thread_state::State::Wait, kind, object, caller), stats_(t_wait_stats) {
         if (stats_ == nullptr || kind == nullptr) {
             stats_ = nullptr;
             return;
@@ -57,6 +61,7 @@ public:
     ScopedThreadWait& operator=(const ScopedThreadWait&) = delete;
 
 private:
+    const thread_state::Scope state_;
     ThreadWaitStats* stats_;
 };
 

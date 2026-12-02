@@ -299,6 +299,7 @@ let activeCoordinatorRuntimeModule = null;
 let activeCoordinatorModuleConfig = null;
 let coordinatorPostToMain = null;
 let wasmLinearMemoryHeartbeatTimer = null;
+let threadStateTable = null, threadStateHeartbeatTimer = null;  // stall poller, see attachThreadStateTable
 let lastEmittedWasmLinearMemoryBytes = null;
 let lastCoordinatorFaultRecord = null;
 let lastCoordinatorFaultRecordLine = null;
@@ -4549,6 +4550,41 @@ function stopWasmLinearMemoryHeartbeat() {
     wasmLinearMemoryHeartbeatTimer = null;
   }
   lastEmittedWasmLinearMemoryBytes = null;
+  if (threadStateHeartbeatTimer !== null) {
+    try { clearInterval(threadStateHeartbeatTimer); } catch {}
+    threadStateHeartbeatTimer = null;
+  }
+  threadStateTable = null;
+}
+// Stall poller (runtime/os/thread_state_table.h, web/telemetry/thread_state_poller.js, #2419): the page
+// reads the runtime's per-thread table straight from shared memory, so it still reports while this
+// worker is blocked. The coordinator only posts the table address and stamps its heartbeat (header
+// offset 32) and current runtime call (offsets 40/48) there; a stale heartbeat means this worker is stuck.
+function attachThreadStateTable(runtimeMod) {
+  try {
+    const fn = runtimeMod && typeof runtimeMod._playgta6_thread_state_table === 'function' ? runtimeMod._playgta6_thread_state_table : null;
+    const buffer = runtimeMod && runtimeMod.HEAPU8 ? runtimeMod.HEAPU8.buffer : runtimeMod && runtimeMod.wasmMemory ? runtimeMod.wasmMemory.buffer : null;
+    if (!fn || !isSharedArrayBuffer(buffer)) return;
+    const raw = fn(), ptr = typeof raw === 'bigint' ? Number(raw) : raw;
+    if (!Number.isSafeInteger(ptr) || ptr <= 0 || ptr + 128 > buffer.byteLength) return;
+    threadStateTable = { buffer, ptr, header: new DataView(buffer, ptr, 128), postedRing: undefined };
+  } catch { return; }
+  const beat = () => {
+    const t = threadStateTable;
+    if (!t) return;
+    try { t.header.setFloat64(32, Date.now(), true); } catch {}
+    const ring = coordinatorGpuRingAttached ? coordinatorGpuRingSab : null;
+    if (t.postedRing !== ring && typeof coordinatorPostToMain === 'function') {
+      try { coordinatorPostToMain({ type: 'thread-state-table', buffer: t.buffer, ptr: t.ptr, gpuRingSab: ring }); t.postedRing = ring; } catch {}
+    }
+  };
+  beat();
+  if (typeof setInterval === 'function') threadStateHeartbeatTimer = setInterval(beat, 500);
+}
+function markThreadStateActivity(code) {
+  const t = threadStateTable;
+  if (!t) return;
+  try { t.header.setFloat64(48, Date.now(), true); t.header.setUint32(40, code, true); } catch {}
 }
 function startWasmLinearMemoryHeartbeat() {
   stopWasmLinearMemoryHeartbeat();
@@ -5279,9 +5315,13 @@ function savePrewarmWarmList(moduleOrExports, options = {}) {
 }
 
 function readRuntimeDiagnostics(moduleOrExports) {
-  return loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.readRuntimeDiagnostics(moduleOrExports)
-    : null;
+  if (!loaderFaultDiagnosticsApi) return null;
+  markThreadStateActivity(1);  // 'runtime_diagnostics' in the stall poller
+  try {
+    return loaderFaultDiagnosticsApi.readRuntimeDiagnostics(moduleOrExports);
+  } finally {
+    markThreadStateActivity(0);
+  }
 }
 
 function handleIoWorkerMessage(data, hooks = {}) {
@@ -5781,6 +5821,7 @@ async function tryBootWasmRuntime() {
         moduleConfig.attachGuestMemory(runtimeMod);
       }
       startWasmLinearMemoryHeartbeat();
+      attachThreadStateTable(runtimeMod);
       if (typeof moduleConfig.attachSaveSyncController === 'function') {
         moduleConfig.attachSaveSyncController(runtimeMod);
       }

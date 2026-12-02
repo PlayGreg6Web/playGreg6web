@@ -6,6 +6,7 @@
 #include <shared_mutex>
 
 #include "os/httpfs_mailbox.h"
+#include "os/thread_state_table.h"
 #include "os/threading.h"
 #include "os/win32_kernel.h"
 
@@ -124,6 +125,7 @@ int32_t httpfs_open(std::string_view rel_path) {
 }
 
 int64_t httpfs_read(int32_t handle, uint64_t offset, void* dst, size_t len) {
+    const thread_state::Scope io_state(thread_state::State::HostIo, "read", offset);
     if (auto lease = acquire_httpfs_client(); lease.client != nullptr) {
         return lease.client->read(handle, offset, dst, len);
     }
@@ -142,6 +144,7 @@ bool httpfs_readv(HttpfsReadvItem* items, size_t n) {
     if (n == 0 || n > kHttpfsMaxReadv) {
         return false;
     }
+    const thread_state::Scope io_state(thread_state::State::HostIo, "readv", n);
     if (auto lease = acquire_httpfs_client(); lease.client != nullptr) {
         lease.client->readv(items, n);
         return true;
@@ -214,6 +217,7 @@ void wgpu_submit(const uint8_t* data, size_t len) {
 #ifdef __EMSCRIPTEN__
     // Blocks on packet-ring backpressure while the GPU worker is behind (#2419): host time only.
     win32::HostGpuWaitScope gpu_wait;
+    const thread_state::Scope ring_state(thread_state::State::GpuSubmit, "wgpu_submit", len);
     host_wgpu_submit(data, len);
 #else
     (void)data;

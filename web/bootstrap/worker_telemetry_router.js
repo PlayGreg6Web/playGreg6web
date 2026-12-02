@@ -4,6 +4,7 @@
 // Pure ES module compatible with Browser and Node.js.
 
 import { PERF_PHASES } from '../telemetry/perf_monitor.js';
+import { THREAD_STATE_TABLE_MESSAGE_TYPE, startThreadStatePoller } from '../telemetry/thread_state_poller.js';
 import {
   AUDIO_RING_ATTACHED_LOG_RE,
   AUDIO_RING_ATTEMPTS_LOG_RE,
@@ -1494,6 +1495,10 @@ export function createWorkerTelemetryRouter({
     }
     if (data.type === 'runtime-diagnostics') {
       return ingestIoWorkerTelemetry(data);
+    }
+    if (data.type === THREAD_STATE_TABLE_MESSAGE_TYPE) {
+      startThreadStatePoller(data);
+      return true;
     }
     if (data.type === GUEST_RELAUNCH_MESSAGE_TYPE) {
       // XLaunchNewGame of the running title: reload the page, i.e. boot again with the same URL.

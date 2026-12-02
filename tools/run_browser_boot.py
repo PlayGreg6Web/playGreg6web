@@ -108,6 +108,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_boot_reports  # noqa: E402
 import browser_boot_diagnostics  # noqa: E402
 import browser_screenshots  # noqa: E402
+import browser_thread_state_poll  # noqa: E402
 import browser_cpu_profile  # noqa: E402
 import browser_gpu_trace  # noqa: E402
 import chrome_host_memory  # noqa: E402
@@ -8159,6 +8160,9 @@ def build_boot_report(
         report["boot_options"] = dict(effective_boot_options)
     if effective_runtime_diagnostics is not None:
         report["runtime_diagnostics"] = effective_runtime_diagnostics
+    thread_state_poll = browser_thread_state_poll.extract_thread_state_poll(session.console_lines)
+    if thread_state_poll is not None:
+        report["thread_state_poll"] = thread_state_poll
     if isinstance(session.host_memory, Mapping) and session.host_memory:
         report["host_memory"] = dict(session.host_memory)
         summary["host_memory"] = dict(session.host_memory)
@@ -8964,6 +8968,7 @@ def digest(
     runtime_diagnostics = report.get("runtime_diagnostics")
     if isinstance(runtime_diagnostics, Mapping) and runtime_diagnostics:
         lines.extend(browser_boot_diagnostics.format_runtime_diagnostics_digest(runtime_diagnostics))
+    lines.extend(browser_thread_state_poll.format_thread_state_poll_digest(report.get("thread_state_poll")))
 
     frame_breakdown = report.get("frame_breakdown") if isinstance(report.get("frame_breakdown"), Mapping) else (
         summary.get("frame_breakdown") if isinstance(summary.get("frame_breakdown"), Mapping) else None

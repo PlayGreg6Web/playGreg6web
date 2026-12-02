@@ -1,6 +1,7 @@
 #include "gpu/d3d12_readback.h"
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
+#include "os/thread_state_table.h"
 
 #include <limits>
 #include <string>
@@ -119,6 +120,7 @@ ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, Re
         const uint64_t done = completed_locked(st);
         const uint64_t seq = ++st.issued_;
         st.fast_issued_.store(seq, std::memory_order_release);
+        playgta6::os::thread_state::note_readback_issued(seq, &st.done_.count);
         st.bytes_ = saturating_add_u64(st.bytes_, bytes);
         const size_t kidx = kind_index(kind);
         ++st.issued_by_kind_[kidx];

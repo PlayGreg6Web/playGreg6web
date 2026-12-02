@@ -731,7 +731,7 @@ void pg6_win32_sleep(uint32_t milliseconds) {
     const playgta6::os::guest_window::ScopedSuspendWritePins suspend_pins;
     const win32::ScopedParkableWait parkable(milliseconds);
     playgta6::os::win32::GetCurrentThreadId();  // binds the thread's wait tracking before it parks
-    const playgta6::os::win32::ScopedThreadWait thread_wait("sleep");
+    const playgta6::os::win32::ScopedThreadWait thread_wait("sleep", milliseconds);
     if (milliseconds == 0xFFFFFFFFu) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::hours(1));

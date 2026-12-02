@@ -326,6 +326,7 @@ void register_thread_info(const std::shared_ptr<ThreadInfo>& info) {
 // Called on the thread that owns `info`: wait tracking and a CPU-time probe other threads can read.
 void bind_thread_info(ThreadInfo& info) {
     t_wait_stats = &info.wait;
+    thread_state::set_identity(info.id, info.entry.load(std::memory_order_relaxed));
     if (info.cpu_probe.load(std::memory_order_relaxed) == 0) {
         info.cpu_probe.store(open_this_thread_cpu_probe(), std::memory_order_relaxed);
     }
@@ -1200,7 +1201,9 @@ public:
     ScopedBlockedWait(uint32_t thread_id, const WaitBlock& block, const Handle* handles,
                       const std::shared_ptr<DispatcherObject>* objects, uint32_t count, bool wait_all,
                       uint32_t timeout_ms)
-        : thread_wait_(count != 0 ? object_type_name(objects[0]->type) : nullptr),
+        : caller_(current_guest_caller()),
+          thread_wait_(count != 0 ? object_type_name(objects[0]->type) : nullptr, count != 0 ? handles[0] : 0,
+                       caller_),
           record_(current_thread_blocked_wait(thread_id)),
           parkable_(timeout_ms) {
         std::lock_guard<std::mutex> guard(record_.mutex);
@@ -1210,7 +1213,7 @@ public:
         w.wait_all = wait_all;
         w.timeout_ms = timeout_ms;
         w.since_ns = steady_ns();
-        w.caller = current_guest_caller();
+        w.caller = caller_;
         w.since_ms = guest_wait_clock_ms();
         for (uint32_t i = 0; i < count && i < kCensusObjects; ++i) {
             w.handles[i] = handles[i];
@@ -1237,6 +1240,7 @@ public:
     ScopedBlockedWait& operator=(const ScopedBlockedWait&) = delete;
 
 private:
+    const uint64_t caller_;
     ScopedThreadWait thread_wait_;  // thread inventory: the kind of the first object waited on
     BlockedWaitRecord& record_;
     const ScopedParkableWait parkable_;
