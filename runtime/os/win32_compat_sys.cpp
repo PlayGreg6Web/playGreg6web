@@ -742,7 +742,11 @@ void pg6_win32_sleep(uint32_t milliseconds) {
     const playgta6::os::ThreadSpan frame_span(playgta6::os::SpanKind::Sleep);
     const auto requested = std::chrono::milliseconds(milliseconds);
     const auto t0 = std::chrono::steady_clock::now();
+    const win32::GuestTimeout guest_timeout(milliseconds);  // #2419: lasts `milliseconds` of guest time
     playgta6::os::host_sleep::sleep_for(requested);
+    for (uint32_t ms = 0; (ms = guest_timeout.remaining_ms()) != 0;) {
+        playgta6::os::host_sleep::sleep_for(std::chrono::milliseconds(ms));
+    }
     playgta6::os::host_sleep::record_guest_sleep(requested, std::chrono::steady_clock::now() - t0);
     playgta6::os::win32::wait_profile_sleep(milliseconds, t0);
 }

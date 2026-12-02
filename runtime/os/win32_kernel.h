@@ -438,6 +438,33 @@ private:
     int64_t token_;
 };
 
+// Guest Sleep in guest time (#2419): a guest Sleep of at least kGuestTimeoutMinMs lasts until the
+// guest clock has advanced its duration, so it does not run out while the clock is held (GPU-wait
+// freeze or stall floor). The title's watchdog counts Sleep(1000) ticks against a heartbeat the main
+// loop stamps with QueryPerformanceCounter: with wall-clock sleeps a hold of ~30 s tripped it even
+// though the main loop was alive. The extension is bounded by the GPU-wait max freeze, so a GPU that
+// never answers still trips the watchdog. Shorter sleeps (polls, frame pacing) and timed waits stay
+// in host time, so a thread the held GPU wait depends on is never parked behind the hold.
+constexpr uint32_t kGuestTimeoutMinMs = 100;
+// Host ns still to wait for a guest timeout of `requested_ns` that has run `host_elapsed_ns` of
+// host time and `guest_elapsed_ns` of guest time (0: over). Pure, for Sleep and unit tests.
+int64_t GuestTimeoutRemainingNs(int64_t requested_ns,
+                                int64_t guest_elapsed_ns,
+                                int64_t host_elapsed_ns,
+                                int64_t max_extension_ns);
+
+class GuestTimeout {
+public:
+    explicit GuestTimeout(uint32_t timeout_ms);
+    // Host ms to sleep again after the host sleep for the timeout ran out (0: the timeout is over).
+    uint32_t remaining_ms() const;
+
+private:
+    int64_t requested_ns_ = 0;  // 0: not tracked (short, zero or infinite timeout)
+    int64_t guest_start_ns_ = 0;
+    int64_t host_start_ns_ = 0;
+};
+
 uint32_t GetLastError();
 void SetLastError(uint32_t error_code);
 

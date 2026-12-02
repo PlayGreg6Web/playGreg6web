@@ -1684,6 +1684,62 @@ static void test_gpu_wait_clock_freeze() {
     ResetHostStallForTesting();
 }
 
+// #2419: a guest Sleep of >= kGuestTimeoutMinMs lasts its duration in guest time, so a clock hold
+// pauses a Sleep(1000) watchdog tick instead of letting it count wall seconds.
+static void test_guest_timeouts_in_guest_time() {
+    using namespace playgta6::os::win32;
+    constexpr int64_t ms = 1'000'000LL;
+    // Pure rule: owed guest time, bounded by the extension cap past the host-time timeout.
+    CHECK(GuestTimeoutRemainingNs(1000 * ms, 1000 * ms, 1000 * ms, 180'000 * ms) == 0);
+    CHECK(GuestTimeoutRemainingNs(1000 * ms, 1200 * ms, 1000 * ms, 180'000 * ms) == 0);
+    CHECK(GuestTimeoutRemainingNs(1000 * ms, 100 * ms, 1000 * ms, 180'000 * ms) == 900 * ms);
+    CHECK(GuestTimeoutRemainingNs(1000 * ms, 100 * ms, 30'000 * ms, 180'000 * ms) == 900 * ms);
+    CHECK(GuestTimeoutRemainingNs(1000 * ms, 100 * ms, 180'800 * ms, 180'000 * ms) == 200 * ms);
+    CHECK(GuestTimeoutRemainingNs(1000 * ms, 100 * ms, 181'000 * ms, 180'000 * ms) == 0);
+    // Short and infinite timeouts are not tracked.
+    CHECK(GuestTimeout(kGuestTimeoutMinMs - 1).remaining_ms() == 0);
+    CHECK(GuestTimeout(0xFFFFFFFFu).remaining_ms() == 0);
+
+    // Live: while a GPU wait holds the clock, a Sleep(100) does not finish (it finishes ~100 ms of
+    // guest time after the hold ends); a 100 ms timed wait still times out in host time, so a thread
+    // the held wait depends on keeps running.
+    ResetHostStallForTesting();
+    SetHostGpuWaitCompensation(1 * ms, kHostGpuWaitMaxFreezeNs);
+    const Handle ev = CreateEventW(nullptr, true, false, nullptr);
+    std::atomic<bool> slept{false};
+    std::atomic<uint32_t> wait_result{0xDEADu};
+    const int64_t hold = BeginHostGpuWait();
+    CHECK(hold >= 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));  // past the threshold: clock held
+    std::thread sleeper([&] {
+        pg6_win32_sleep(100);
+        slept.store(true);
+    });
+    std::thread waiter([&] { wait_result.store(pg6_win32_wait_for_single_object(ev, 100)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    waiter.join();
+    CHECK(!slept.load());
+    CHECK(wait_result.load() == WAIT_TIMEOUT);
+    const auto released = std::chrono::steady_clock::now();
+    EndHostGpuWait(hold);
+    sleeper.join();
+    const auto after_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - released)
+                              .count();
+    CHECK(slept.load());
+    CHECK(after_ms >= 80);
+    CloseHandle(ev);
+    // A short sleep is a poll: it runs in host time even while the clock is held.
+    const int64_t hold2 = BeginHostGpuWait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto t0 = std::chrono::steady_clock::now();
+    pg6_win32_sleep(10);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+    EndHostGpuWait(hold2);
+    SetHostGpuWaitCompensation(kHostGpuWaitThresholdNs, kHostGpuWaitMaxFreezeNs);
+    ResetHostStallForTesting();
+}
+
 static void test_httpfs_stat_cache_and_invalidation() {
     using playgta6::os::HttpfsMailbox;
     using playgta6::os::HttpfsMailboxClient;
@@ -2291,6 +2347,7 @@ static void test_perf_hotpaths_and_concurrency() {
 int main() {
     test_stall_compensation();
     test_gpu_wait_clock_freeze();
+    test_guest_timeouts_in_guest_time();
     test_httpfs_size_cache();
     test_httpfs_stat_cache_and_invalidation();
     test_concurrent_handles_and_spin_cs();

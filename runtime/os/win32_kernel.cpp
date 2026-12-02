@@ -3120,6 +3120,40 @@ int64_t GuestClockNsAtForTesting(int64_t raw_ns) {
     return ns < floor_ns ? floor_ns : ns;
 }
 
+int64_t GuestTimeoutRemainingNs(int64_t requested_ns,
+                                int64_t guest_elapsed_ns,
+                                int64_t host_elapsed_ns,
+                                int64_t max_extension_ns) {
+    if (guest_elapsed_ns >= requested_ns) {
+        return 0;
+    }
+    // Bound: never more than max_extension_ns past the host-time timeout.
+    const int64_t cap_left = requested_ns + max_extension_ns - host_elapsed_ns;
+    if (cap_left <= 0) {
+        return 0;
+    }
+    const int64_t owed = requested_ns - guest_elapsed_ns;
+    return owed < cap_left ? owed : cap_left;
+}
+
+GuestTimeout::GuestTimeout(uint32_t timeout_ms) {
+    if (timeout_ms >= kGuestTimeoutMinMs && timeout_ms != 0xFFFFFFFFu) {
+        requested_ns_ = static_cast<int64_t>(timeout_ms) * 1'000'000LL;
+        guest_start_ns_ = guest_clock_ns();
+        host_start_ns_ = raw_elapsed_ns();
+    }
+}
+
+uint32_t GuestTimeout::remaining_ms() const {
+    if (requested_ns_ == 0) {
+        return 0;
+    }
+    const int64_t ns = GuestTimeoutRemainingNs(requested_ns_, guest_clock_ns() - guest_start_ns_,
+                                               raw_elapsed_ns() - host_start_ns_,
+                                               stall_clock().max_freeze_ns.load(std::memory_order_relaxed));
+    return ns > 0 ? static_cast<uint32_t>((ns + 999'999) / 1'000'000) : 0;
+}
+
 void ResetHostStallForTesting() {
     StallClockState& sc = stall_clock();
     std::lock_guard<std::mutex> guard(sc.write_mutex);
