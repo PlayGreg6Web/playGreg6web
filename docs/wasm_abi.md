@@ -40,7 +40,8 @@ Lifted x86-64 functions (`recomp/src/lift`) run on a guest CPU state matching `p
 | `160` | `16 × 16` | `xmm0..xmm15` = bits `0..127` of `ymm0..ymm15` (low qword first) |
 | `416` | `16 × 16` | `ymm_hi`: bits `128..255` of `ymm0..ymm15` (low qword first) |
 | `672` | `4` | `mxcsr` (initialise to `0x1F80`, `kGuestMxcsrDefault`) |
-| `676` | `12` | reserved (zero) |
+| `676` | `4` | reserved (zero) |
+| `680` | `8` | `dispatch_ring`: the runtime's `Pg6DispatchRing*` for the thread running the state, or null (set by the runtime; see [Indirect-call inline cache](#indirect-call-inline-cache)) |
 | `688` | `8` | `resume_rip`: where a pending context restore continues |
 | `696` | `1` | `unwind_pending`: `1` while a context restore (exception unwind, `longjmp`) propagates |
 | `697` | `7` | reserved (zero) |
@@ -61,6 +62,8 @@ Runtime helpers (C linkage, defined by the runtime, all take the state pointer f
 | `__playgta6_trap` | `(state: ptr, va: i64) -> !` | Trap instruction, invalid/unmapped code, or code after an assumed non-returning call at `va`. |
 | `__playgta6_unimplemented` | `(state: ptr, va: i64) -> !` | The instruction at `va` could not be lifted. |
 | `__playgta6_divide_error` | `(state: ptr, va: i64) -> !` | `#DE` from `div`/`idiv` at `va`. |
+| `__playgta6_indirect_call_ic` | `(state: ptr, target: i64, site: ptr) -> ()` | Miss path of an inline-cached call site: as `__playgta6_indirect_call`, and repoints the site word when `target` may be cached. |
+| `__playgta6_ic_tick` | `(state: ptr, target: i64) -> ()` | A cache hit made the ring's `untold` reach 256: hands the batch to the dispatch filter's tick (may leave like the observer). |
 
 CPU identification helpers take only the state pointer, `(state: ptr) -> ()`. Lifted code stores its registers and flags to the state before the call and reloads them after; the helper touches only the GPR slots and stores 32-bit results zero-extended.
 
@@ -82,6 +85,13 @@ To eliminate per-function `wasmTable` slots and function-pointer relocations, `r
 - `Pg6ShardDispatchTable` (32 bytes on 64-bit targets, 8-byte aligned): `version` (`uint32_t`, offset `0`), `shard_count` (`uint32_t`, offset `4`), `entry_count` (`uint64_t`, offset `8`), `shards` (`const Pg6ShardDispatchFn*`, offset `16`), `entries` (`const Pg6ShardFunctionEntry*`, offset `24`).
 - `playgta6::guest::ShardDispatchRegistry` (`runtime/guest/shard_dispatch.h`) validates and merges per-module tables (`game.exe`, guest DLLs), remaps each table's local `shard_idx` into a unified dispatcher vector, and serves lock-free O(log N) binary-search `lookup()` / `dispatch()` after registration.
 - Both dispatch modes sit behind the same per-thread direct-mapped cache in `__playgta6_indirect_call` (guest VA -> `LiftedFn` or dispatcher + `local_idx`, 4096 entries per thread). A registry generation bumped after every registration invalidates it; misses and synthetic addresses are never cached, so unknown targets fault as before. `tests/bench_indirect_call.cpp` measures it.
+
+### Indirect-call inline cache
+Modules lifted with the inline cache (the `build`/`build-program` default; `--no-indirect-call-cache` turns it off) give every indirect `call`/`jmp` an 8-byte site word (internal, zero-initialised) and route it through a module-internal `__pg6_ic_dispatch(state, target, site, return_address)` instead of calling `__playgta6_indirect_call` directly (`recomp/src/lift/mod.rs`, "Indirect-call inline cache"):
+- The runtime publishes `Pg6IcTable* __playgta6_ic_table` (`runtime/abi/playgta6_abi.h`): `epoch` (`u32`, offset `0`), `record` (`u32`, offset `4`), `count` (`u64`, offset `8`), then `kPg6IcCapacity` entries of 24 bytes from offset `16`: `va` (`u64`), `fn` (`LiftedFn` or `Pg6ShardDispatchFn`), `local_idx` (`u32`), `kind` (`u32`: `1` lifted, `2` shard). It is null while the dispatch cache or the inline cache is off and while a dispatch observer without a filter needs every call.
+- A site word is `(epoch << 32) | id`, read in one aligned 8-byte atomic load. A hit needs the table's current `epoch` and `entries[id].va == target`; it stores `rip`, records the dispatch when `record` is set and calls `fn` directly. Anything else calls `__playgta6_indirect_call_ic`, which dispatches as usual and, for a lifted target the filter does not watch, writes the site word (after the entry). Entries are written once and never change while guest code runs (a lifted VA always resolves to the same function); a change of what may be cached only bumps `epoch`. A racing update can therefore make a site miss, never call another target's function.
+- Recording (`record`, set while a dispatch filter is installed) keeps the fault record's entry ring exact: a hit writes `{target, return address at [rsp], rcx, rdx}` to `Pg6DispatchRing` at `GuestState::dispatch_ring` (`count` at offset `0`, `untold` at `8`, 64 entries of 32 bytes from `16`) and counts `untold`; at 256 it calls `__playgta6_ic_tick`. The ring is the same per-thread ring `__playgta6_indirect_call` fills for filtered dispatches; the runtime points `dispatch_ring` at it on every `call_guest` and on every miss, and never frees it.
+- The boot report's `counters.ic_misses` / `counters.ic_entries` count misses and cached targets (hit rate = 1 - `ic_misses` / `dispatches` while a filter counts every dispatch).
 
 ## Guest Address Space
 Guest virtual addresses (VAs) reach host memory through **one** translation, shared by lifted code, the import bridge (`pg6_guest_seam.h`, `pg6_seam_host_ptr` / `pg6_seam_guest_addr`) and the runtime (`VirtualMemoryArena`, the image loader, guest stacks, heaps):

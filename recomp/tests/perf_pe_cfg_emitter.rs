@@ -1049,6 +1049,7 @@ fn pipeline_end_to_end_determinism_streaming_hash_and_native_retarget() {
         memory: &Default::default(),
         dispatch: None,
         probes: &probes,
+        options: Default::default(),
     };
     assert_eq!(
         pipeline::shard_lift::shard_key(&ctx, &funcs, &keys_a),

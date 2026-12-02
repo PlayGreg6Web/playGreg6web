@@ -312,6 +312,9 @@ pub struct PipelineOptions {
     pub memory: MemoryModel,
     /// How indirect calls reach lifted functions ([`IndirectDispatch::Table`] by default).
     pub indirect_dispatch: IndirectDispatch,
+    /// Per-call-site inline cache in front of `__playgta6_indirect_call` (on by default;
+    /// `--no-indirect-call-cache`; see [`lift::LiftOptions::indirect_call_cache`]).
+    pub indirect_call_cache: bool,
     /// Shard lift cache directory (`--lift-cache`, see [`shard_lift`]): shards whose key is
     /// there are linked in instead of lifted. Never affects the outputs.
     pub lift_cache: Option<PathBuf>,
@@ -372,6 +375,7 @@ impl PipelineOptions {
             target: LiftTarget::Wasm64,
             memory: MemoryModel::default(),
             indirect_dispatch: IndirectDispatch::default(),
+            indirect_call_cache: true,
             lift_cache: None,
             discovery_cache: None,
             verify_discovery_cache: false,
@@ -818,6 +822,7 @@ pub fn lift_shards_with_dispatch(
         module,
         indirect_dispatch,
         probes,
+        lift::LiftOptions::default(),
         None,
         functions,
         shards,
@@ -837,6 +842,7 @@ pub fn lift_shards_cached(
     module: &str,
     indirect_dispatch: IndirectDispatch,
     probes: &BTreeSet<u64>,
+    lift_options: lift::LiftOptions,
     cache: Option<&shard_lift::ShardCache>,
     functions: &[&Function],
     shards: &[Range<usize>],
@@ -877,6 +883,7 @@ pub fn lift_shards_cached(
                         memory,
                         dispatch,
                         probes,
+                        options: lift_options,
                     };
                     let result = shard_lift::lift_shard(
                         &context,
@@ -1897,6 +1904,9 @@ pub fn run_module(
         &options.module,
         options.indirect_dispatch,
         &options.probe_functions,
+        lift::LiftOptions {
+            indirect_call_cache: options.indirect_call_cache,
+        },
         cache.as_ref(),
         &functions,
         &shard_ranges,

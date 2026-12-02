@@ -1893,6 +1893,13 @@ const instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync
     if (!fn) fail('no registered function for', target);
     fn(state);
   },
+  // Inline-cache miss path: no cache table here (it reads as null), so every site misses.
+  __playgta6_indirect_call_ic(state, target, site) {
+    const fn = byVa.get(BigInt(target));
+    if (!fn) fail('no registered function for', target);
+    fn(state);
+  },
+  __playgta6_ic_tick(state, target) {},
   __playgta6_unimplemented(state, va) { fail('unimplemented', va); },
   __playgta6_divide_error(state, va) { fail('divide error', va); },
   __playgta6_trap(state, va) { fail('trap', va); },

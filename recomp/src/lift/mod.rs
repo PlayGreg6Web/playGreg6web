@@ -18,7 +18,8 @@
 //! | [`STATE_XMM_OFFSET`] (160) | 16 x 16 | `xmm0..xmm15` (bits 0..127 of `ymm0..15`) |
 //! | [`STATE_YMM_HI_OFFSET`] (416) | 16 x 16 | bits 128..255 of `ymm0..15` |
 //! | [`STATE_MXCSR_OFFSET`] (672) | 4 | MXCSR (the runtime initialises it to [`MXCSR_DEFAULT`]) |
-//! | 676 | 12 | reserved (zero) |
+//! | 676 | 4 | reserved (zero) |
+//! | [`STATE_DISPATCH_RING_OFFSET`] (680) | 8 | runtime dispatch ring pointer (see "Indirect-call inline cache") |
 //! | [`STATE_RESUME_RIP_OFFSET`] (688) | 8 | `rip` a pending context restore continues at |
 //! | [`STATE_UNWIND_PENDING_OFFSET`] (696) | 1 | 1 while a context restore propagates (exception unwind, `longjmp`) |
 //! | 697 | 7 | reserved (zero) |
@@ -136,10 +137,29 @@
 //!   return address, exactly like on hardware).
 //! - indirect `call`/`jmp` (register or memory, e.g. `call [rip+iat]`): same as above, but the
 //!   target is dispatched at run time through [`HELPER_INDIRECT_CALL`].
+//!   With [`LiftOptions::indirect_call_cache`] the call goes through a per-site inline cache
+//!   first (see "Indirect-call inline cache" below).
 //! - a switch `jmp` whose table discovery resolved (successors are
 //!   [`Edge::JumpTable`](crate::cfg::Edge::JumpTable)) becomes an LLVM `switch` on the computed
 //!   guest target over the case blocks; the default arm (a value outside the proven targets) is the
 //!   dispatcher path above, so an incomplete table proof stays correct.
+//!
+//! # Indirect-call inline cache
+//! With [`LiftOptions::indirect_call_cache`], every indirect `call`/`jmp` that would call
+//! [`HELPER_INDIRECT_CALL`] owns an 8-byte site word (`@__pg6_ic.<symbol>.<n>`, internal, zero)
+//! and calls the module's internal [`IC_DISPATCH`] with the state, the target, the site word and
+//! the guest return address at `[rsp]` (the pushed `next_ip` for a `call`, a stack load for a
+//! `jmp`). [`IC_DISPATCH`] stores `rip`, then reads the runtime's [`IC_TABLE_SYMBOL`]
+//! (`Pg6IcTable*`, null while every call must reach the runtime) and the site word
+//! `(epoch << 32) | id` in one atomic load. It hits when the word's epoch is the table's and entry
+//! `id` holds the target: while the table says so it records the dispatch in the ring at
+//! [`STATE_DISPATCH_RING_OFFSET`] (target, return address, `rcx`, `rdx`; the ring's `untold` count
+//! reaching 256 calls [`HELPER_IC_TICK`]), then calls the entry's lifted function or shard
+//! dispatcher directly. Anything else calls [`HELPER_INDIRECT_CALL_IC`], which dispatches like
+//! [`HELPER_INDIRECT_CALL`] and repoints the site word. Entries are written before any site word
+//! names them and never change while guest code runs, and the site word is one aligned 8-byte
+//! atomic, so a racing update can make a site miss but never pair a target with another
+//! function (see `runtime/abi/playgta6_abi.h`, `docs/wasm_abi.md`).
 //!
 //! # Control flow
 //! Intra-function control flow comes from each block's [`Terminator`](crate::cfg::Terminator) and
@@ -268,6 +288,9 @@ pub const STATE_YMM_HI_OFFSET: u64 = 416;
 pub const STATE_YMM_HI_STRIDE: u64 = 16;
 /// Byte offset of the 32-bit MXCSR in the guest state.
 pub const STATE_MXCSR_OFFSET: u64 = 672;
+/// Byte offset of the runtime's dispatch ring pointer (`Pg6DispatchRing*`, may be null) that the
+/// indirect-call inline cache records hits into.
+pub const STATE_DISPATCH_RING_OFFSET: u64 = 680;
 /// Byte offset of the `rip` a pending context restore continues at.
 pub const STATE_RESUME_RIP_OFFSET: u64 = 688;
 /// Byte offset of the byte that is 1 while a context restore propagates down the host stack.
@@ -283,6 +306,15 @@ pub const CALLEE_STACK_ARG_OFFSET: u64 = 8 + 32;
 
 /// Runtime helper for indirect calls and jumps: `void (ptr state, i64 target)`.
 pub const HELPER_INDIRECT_CALL: &str = "__playgta6_indirect_call";
+/// Miss path of the indirect-call inline cache: `void (ptr state, i64 target, ptr site)`.
+pub const HELPER_INDIRECT_CALL_IC: &str = "__playgta6_indirect_call_ic";
+/// Batch hand-over of the dispatches inline-cache hits recorded: `void (ptr state, i64 target)`.
+pub const HELPER_IC_TICK: &str = "__playgta6_ic_tick";
+/// Runtime-defined `Pg6IcTable*` global of the indirect-call inline cache (null: always miss).
+pub const IC_TABLE_SYMBOL: &str = "__playgta6_ic_table";
+/// Internal per-module function behind every inline-cached indirect call site:
+/// `void (ptr state, i64 target, ptr site, i64 return_address)`.
+pub const IC_DISPATCH: &str = "__pg6_ic_dispatch";
 /// Runtime trap for instructions the lifter does not support: `void (ptr state, i64 va)`.
 pub const HELPER_UNIMPLEMENTED: &str = "__playgta6_unimplemented";
 /// Runtime trap for the x86 divide error (`#DE`): `void (ptr state, i64 va)`.
@@ -318,6 +350,104 @@ pub const CMPXCHG16B_LOCKS: &str = "__playgta6_cmpxchg16b_locks";
 /// Runtime-defined `i64` global holding the guest -> host translation base
 /// (`host = __playgta6_guest_base + guest VA`, see `docs/wasm_abi.md` "Guest Address Space").
 pub const GUEST_BASE_SYMBOL: &str = "__playgta6_guest_base";
+
+/// Code generation choices besides the memory model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LiftOptions {
+    /// Indirect calls and jumps go through a per-site inline cache before
+    /// [`HELPER_INDIRECT_CALL`] (see "Indirect-call inline cache" in the module docs). The module
+    /// then needs the runtime's [`HELPER_INDIRECT_CALL_IC`], [`HELPER_IC_TICK`] and
+    /// [`IC_TABLE_SYMBOL`].
+    pub indirect_call_cache: bool,
+}
+
+/// Symbol of the site word of indirect call site `site` in the function `symbol`.
+pub fn ic_site_symbol(symbol: &str, site: u32) -> String {
+    format!("__pg6_ic.{symbol}.{site}")
+}
+
+/// The module's [`IC_DISPATCH`] definition (byte offsets of `Pg6IcTable`, `Pg6IcEntry` and
+/// `Pg6DispatchRing` in `runtime/abi/playgta6_abi.h`).
+const IC_DISPATCH_IR: &str = "define internal void @__pg6_ic_dispatch(ptr noundef %state, i64 noundef %target, ptr noundef %site, i64 noundef %ret) noinline {
+entry:
+  %rip = getelementptr inbounds i8, ptr %state, i64 128
+  store i64 %target, ptr %rip, align 8
+  %table = load atomic ptr, ptr @__playgta6_ic_table acquire, align 8
+  %active = icmp ne ptr %table, null
+  br i1 %active, label %ic_probe, label %ic_miss
+ic_probe:
+  %word = load atomic i64, ptr %site acquire, align 8
+  %epoch = load atomic i32, ptr %table monotonic, align 8
+  %word_epoch = lshr i64 %word, 32
+  %epoch64 = zext i32 %epoch to i64
+  %same = icmp eq i64 %word_epoch, %epoch64
+  br i1 %same, label %ic_check, label %ic_miss
+ic_check:
+  %id = and i64 %word, 4294967295
+  %id_offset = mul i64 %id, 24
+  %entry_offset = add i64 %id_offset, 16
+  %ic_entry = getelementptr inbounds i8, ptr %table, i64 %entry_offset
+  %va = load i64, ptr %ic_entry, align 8
+  %match = icmp eq i64 %va, %target
+  br i1 %match, label %ic_hit, label %ic_miss
+ic_hit:
+  %record_ptr = getelementptr inbounds i8, ptr %table, i64 4
+  %record = load atomic i32, ptr %record_ptr monotonic, align 4
+  %recording = icmp ne i32 %record, 0
+  br i1 %recording, label %ic_ring, label %ic_call
+ic_ring:
+  %ring_slot = getelementptr inbounds i8, ptr %state, i64 680
+  %ring = load ptr, ptr %ring_slot, align 8
+  %no_ring = icmp eq ptr %ring, null
+  br i1 %no_ring, label %ic_miss, label %ic_record
+ic_record:
+  %count = load i64, ptr %ring, align 8
+  %count1 = add i64 %count, 1
+  store i64 %count1, ptr %ring, align 8
+  %index = and i64 %count, 63
+  %index_offset = shl i64 %index, 5
+  %ring_offset = add i64 %index_offset, 16
+  %slot = getelementptr inbounds i8, ptr %ring, i64 %ring_offset
+  store i64 %target, ptr %slot, align 8
+  %slot_ret = getelementptr inbounds i8, ptr %slot, i64 8
+  store i64 %ret, ptr %slot_ret, align 8
+  %rcx_ptr = getelementptr inbounds i8, ptr %state, i64 8
+  %rcx = load i64, ptr %rcx_ptr, align 8
+  %slot_rcx = getelementptr inbounds i8, ptr %slot, i64 16
+  store i64 %rcx, ptr %slot_rcx, align 8
+  %rdx_ptr = getelementptr inbounds i8, ptr %state, i64 16
+  %rdx = load i64, ptr %rdx_ptr, align 8
+  %slot_rdx = getelementptr inbounds i8, ptr %slot, i64 24
+  store i64 %rdx, ptr %slot_rdx, align 8
+  %untold_ptr = getelementptr inbounds i8, ptr %ring, i64 8
+  %untold = load i32, ptr %untold_ptr, align 8
+  %untold1 = add i32 %untold, 1
+  store i32 %untold1, ptr %untold_ptr, align 8
+  %tick = icmp uge i32 %untold1, 256
+  br i1 %tick, label %ic_tick_batch, label %ic_call
+ic_tick_batch:
+  call void @__playgta6_ic_tick(ptr %state, i64 %target)
+  br label %ic_call
+ic_call:
+  %fn_ptr = getelementptr inbounds i8, ptr %ic_entry, i64 8
+  %fn = load ptr, ptr %fn_ptr, align 8
+  %kind_ptr = getelementptr inbounds i8, ptr %ic_entry, i64 20
+  %kind = load i32, ptr %kind_ptr, align 4
+  %is_shard = icmp eq i32 %kind, 2
+  br i1 %is_shard, label %ic_call_shard, label %ic_call_lifted
+ic_call_shard:
+  %local_ptr = getelementptr inbounds i8, ptr %ic_entry, i64 16
+  %local = load i32, ptr %local_ptr, align 8
+  tail call void %fn(i32 %local, ptr %state)
+  ret void
+ic_call_lifted:
+  tail call void %fn(ptr %state)
+  ret void
+ic_miss:
+  tail call void @__playgta6_indirect_call_ic(ptr %state, i64 %target, ptr %site)
+  ret void
+}
+";
 
 /// How lifted code translates guest addresses (see "Guest memory" in the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -409,6 +539,8 @@ pub struct LiftedFunction {
     pub ir: String,
     /// Guest addresses this function calls or tail-calls directly.
     pub callees: BTreeSet<u64>,
+    /// Indirect call sites with an inline-cache site word ([`ic_site_symbol`] `0..ic_sites`).
+    pub ic_sites: u32,
     /// Instructions replaced by [`HELPER_UNIMPLEMENTED`] traps, in address order.
     pub unsupported: Vec<UnsupportedInstruction>,
     support: BTreeSet<Support>,
@@ -459,6 +591,7 @@ impl LiftedFunction {
             }
             prev_tail = if t.starts_with("  tail call void @sub_")
                 || t.starts_with(&format!("  tail call void @{HELPER_INDIRECT_CALL}("))
+                || t.starts_with(&format!("  tail call void @{IC_DISPATCH}("))
             {
                 Some(out.len() + 2)
             } else {
@@ -508,6 +641,8 @@ enum Support {
     Probe,
     /// The [`HELPER_PROBE_EXIT`] declaration.
     ProbeExit,
+    /// The indirect-call inline cache: [`IC_DISPATCH`] and the runtime symbols it uses.
+    IndirectCallCache,
     /// R19 memory models ([`memory`]): a delta table or a guest-memory runtime helper.
     Memory(memory::Decl),
 }
@@ -573,7 +708,7 @@ pub fn lift_function_with(
     func: &cfg::Function,
     model: impl Into<MemoryModel>,
 ) -> Result<LiftedFunction, LiftError> {
-    function::lift(func, model.into(), None)
+    function::lift(func, model.into(), None, LiftOptions::default())
 }
 
 /// [`lift_function_with`] knowing which flags each function of the program may observe on
@@ -585,7 +720,22 @@ pub fn lift_function_in(
     model: impl Into<MemoryModel>,
     flag_summaries: &FlagSummaries,
 ) -> Result<LiftedFunction, LiftError> {
-    function::lift(func, model.into(), Some(flag_summaries))
+    function::lift(
+        func,
+        model.into(),
+        Some(flag_summaries),
+        LiftOptions::default(),
+    )
+}
+
+/// [`lift_function_in`] with explicit [`LiftOptions`].
+pub fn lift_function_with_options(
+    func: &cfg::Function,
+    model: impl Into<MemoryModel>,
+    flag_summaries: &FlagSummaries,
+    options: LiftOptions,
+) -> Result<LiftedFunction, LiftError> {
+    function::lift(func, model.into(), Some(flag_summaries), options)
 }
 
 /// Lifts a set of functions into one deterministic module (see [`emit_module`]). Calls between
@@ -726,6 +876,15 @@ pub fn emit_module_with_dispatch(
     for va in &external {
         let _ = writeln!(out, "declare void @{}(ptr noundef)", function_symbol(*va));
     }
+    for func in &sorted {
+        for site in 0..func.ic_sites {
+            let _ = writeln!(
+                out,
+                "@{} = internal global i64 0, align 8",
+                ic_site_symbol(&func.symbol, site)
+            );
+        }
+    }
     for item in &support {
         match item {
             Support::Ctpop8 => out.push_str("declare i8 @llvm.ctpop.i8(i8)\n"),
@@ -773,6 +932,17 @@ pub fn emit_module_with_dispatch(
             Support::GuestBase => {
                 let _ = writeln!(out, "@{GUEST_BASE_SYMBOL} = external global i64, align 8");
             }
+            Support::IndirectCallCache => {
+                let _ = writeln!(out, "@{IC_TABLE_SYMBOL} = external global ptr, align 8");
+                let _ = writeln!(
+                    out,
+                    "declare void @{HELPER_INDIRECT_CALL_IC}(ptr noundef, i64 noundef, ptr noundef)"
+                );
+                let _ = writeln!(
+                    out,
+                    "declare void @{HELPER_IC_TICK}(ptr noundef, i64 noundef)"
+                );
+            }
             Support::Memory(decl) => out.push_str(&decl.declaration()),
             Support::Umul128
             | Support::Udiv128
@@ -818,6 +988,10 @@ pub fn emit_module_with_dispatch(
             Support::Crc32cWide => {
                 out.push('\n');
                 out.push_str(&function::crc32c_wide_ir());
+            }
+            Support::IndirectCallCache => {
+                out.push('\n');
+                out.push_str(IC_DISPATCH_IR);
             }
             _ => {}
         }

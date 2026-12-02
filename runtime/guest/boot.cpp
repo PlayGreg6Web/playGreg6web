@@ -3310,6 +3310,8 @@ std::string build_report() {
     // Counters.
     t_observer.flush_dispatches();
     o += "  \"counters\": {\"dispatches\": " + std::to_string(current_dispatches(b)) +
+         ", \"ic_misses\": " + std::to_string(indirect_call_ic_misses()) +
+         ", \"ic_entries\": " + std::to_string(indirect_call_ic_entries()) +
          ", \"import_calls\": " + std::to_string(b.import_calls.load()) + ", \"imports\": [";
     std::vector<std::pair<uint64_t, size_t>> called;
     for (size_t i = 0; i < b.imports.size(); ++i) {

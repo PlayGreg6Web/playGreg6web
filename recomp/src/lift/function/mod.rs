@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use iced_x86::{FlowControl, Instruction, OpKind, Register, RflagsBits};
 
 use super::{
-    HELPER_DIVIDE_ERROR, HELPER_TRAP, HELPER_UNIMPLEMENTED, LiftError, MemoryModel, Support,
-    UnsupportedInstruction,
+    HELPER_DIVIDE_ERROR, HELPER_TRAP, HELPER_UNIMPLEMENTED, LiftError, LiftOptions, MemoryModel,
+    Support, UnsupportedInstruction,
 };
 use crate::cfg::{self, Terminator};
 
@@ -348,6 +348,10 @@ struct FunctionLifter<'a> {
     ea: Option<String>,
     /// Guest -> host address translation (`memory_access.rs`).
     memory: MemoryModel,
+    /// Code generation choices besides the memory model.
+    options: LiftOptions,
+    /// Inline-cache site words allocated so far ([`crate::lift::ic_site_symbol`]).
+    ic_sites: u32,
     /// SSA values known to be stack-pointer-relative guest addresses -> proven displacement
     /// bound from `rsp` / `entry_rsp` (table models with `stack_flat` only).
     stack_values: BTreeMap<String, memory_access::StackDisp>,

@@ -162,21 +162,27 @@ static_assert(std::is_trivially_destructible_v<DispatchL1Cache>, "safe during th
 
 thread_local DispatchL1Cache t_l1_dispatch_cache;
 
-// Entry ring and untold count a dispatch filter keeps per thread (see DispatchFilter).
-struct DispatchEntryRing {
-    uint64_t count;    // dispatches written since the last restart
-    uint32_t untold;   // unobserved lifted dispatches not yet handed to the filter's tick
-    DispatchEntry entries[kDispatchEntryRing];
-};
+// Entry ring and untold count a dispatch filter keeps per thread (see DispatchFilter). Allocated
+// on first use and never freed: a GuestState::dispatch_ring that lifted call-site caches record
+// into may still name it after its thread exited.
 static_assert((kDispatchEntryRing & (kDispatchEntryRing - 1)) == 0, "ring index is a mask");
-static_assert(std::is_trivially_destructible_v<DispatchEntryRing>, "safe during thread exit");
 
-thread_local DispatchEntryRing t_dispatch_entries;
+thread_local Pg6DispatchRing* t_dispatch_ring = nullptr;
+
+PG6_NOINLINE Pg6DispatchRing& allocate_dispatch_ring() {
+    t_dispatch_ring = new Pg6DispatchRing{};
+    return *t_dispatch_ring;
+}
+
+inline Pg6DispatchRing& dispatch_ring() {
+    Pg6DispatchRing* ring = t_dispatch_ring;
+    return ring != nullptr ? *ring : allocate_dispatch_ring();
+}
 
 // The filtered dispatch: records the entry, then true when the observer can be skipped (a lifted
 // target that is not watched). The return address is read like the callee's `ret` reads it.
 inline bool filter_dispatch(const DispatchFilter& filter, const GuestState* state, uint64_t target) {
-    DispatchEntryRing& ring = t_dispatch_entries;
+    Pg6DispatchRing& ring = dispatch_ring();
     DispatchEntry& e = ring.entries[ring.count++ & (kDispatchEntryRing - 1)];
     e.target = target;
     e.rcx = state->gpr[GuestReg::Rcx];
@@ -376,6 +382,163 @@ void publish_synthetic_locked(Registry& reg) {
     const uint64_t new_count = ++reg.synthetic_count;
     reg.synthetic_snapshots.push_back(SyntheticSnapshot{reg.synthetic_entries, new_count});
     g_hot.synthetic_snapshot.store(&reg.synthetic_snapshots.back(), std::memory_order_release);
+}
+
+// ---- Indirect-call inline cache (lifted call sites, __playgta6_ic_table) ------------------------
+// Lifted code keeps one word per indirect call site naming an entry of the table; a hit calls the
+// entry's function without entering __playgta6_indirect_call. An entry maps a lifted VA to how it
+// runs, which never changes once resolved (table ranges never overlap), so entries are written once
+// and stay valid; changes to what may be cached (observer, filter, cache switches) only bump the
+// table epoch, which makes every site word miss once. Only reset_guest_runtime (no guest code
+// running) clears entries.
+
+constexpr uint32_t kIcIndexSize = kPg6IcCapacity * 2;  // open-addressed VA -> entry id
+constexpr uint32_t kIcIndexMask = kIcIndexSize - 1;
+constexpr uint32_t kIcMaxProbe = 32;
+constexpr uint32_t kIcMissBatch = 1024;  // per-thread misses added to the total at once
+
+struct IcIndex {
+    std::atomic<uint64_t> keys[kIcIndexSize];  // 0 = free; a key is published after its id
+    std::atomic<uint32_t> ids[kIcIndexSize];
+};
+
+struct IcState {
+    std::mutex mutex;             // entry inserts, table allocation and refresh
+    Pg6IcTable* table = nullptr;  // allocated on first activation, never freed
+    IcIndex* index = nullptr;
+    std::atomic<bool> enabled{true};
+    std::atomic<bool> settled{false};  // refresh_ic_locked ran at least once
+    std::atomic<uint64_t> misses{0};
+};
+
+IcState g_ic{};
+thread_local uint32_t t_ic_misses = 0;
+
+inline uint32_t ic_index_slot(uint64_t va) noexcept {
+    return static_cast<uint32_t>((va * 0x9E3779B97F4A7C15ULL) >> 40) & kIcIndexMask;
+}
+
+// Publishes the table lifted code reads (null: every site misses). Called with g_ic.mutex held.
+void refresh_ic_locked() {
+    const bool observer = g_hot.observer.load(std::memory_order_acquire) != nullptr;
+    const bool filter = g_hot.filter.load(std::memory_order_acquire) != nullptr;
+    const bool active = g_ic.enabled.load(std::memory_order_relaxed) &&
+                        g_hot.cache_enabled.load(std::memory_order_relaxed) && (!observer || filter);
+    g_ic.settled.store(true, std::memory_order_release);
+    if (active && g_ic.table == nullptr) {
+        g_ic.table = new (std::nothrow) Pg6IcTable{};
+        g_ic.index = g_ic.table != nullptr ? new (std::nothrow) IcIndex{} : nullptr;
+        if (g_ic.index == nullptr) {
+            delete g_ic.table;
+            g_ic.table = nullptr;
+        }
+    }
+    std::atomic_ref<Pg6IcTable*> published(__playgta6_ic_table);
+    if (!active || g_ic.table == nullptr) {
+        published.store(nullptr, std::memory_order_release);
+        return;
+    }
+    std::atomic_ref<uint32_t>(g_ic.table->record).store(observer ? 1u : 0u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(g_ic.table->epoch).fetch_add(1, std::memory_order_release);
+    published.store(g_ic.table, std::memory_order_release);
+}
+
+void refresh_ic() {
+    std::lock_guard<std::mutex> lock(g_ic.mutex);
+    refresh_ic_locked();
+}
+
+// Drops every entry (the registry they resolved against is gone). No guest code may run.
+void clear_ic() {
+    std::lock_guard<std::mutex> lock(g_ic.mutex);
+    if (g_ic.table != nullptr) {
+        std::memset(static_cast<void*>(g_ic.table->entries), 0, sizeof(g_ic.table->entries));
+        g_ic.table->count = 0;
+        for (uint32_t i = 0; i < kIcIndexSize; ++i) {
+            g_ic.index->keys[i].store(0, std::memory_order_relaxed);
+            g_ic.index->ids[i].store(0, std::memory_order_relaxed);
+        }
+    }
+    refresh_ic_locked();
+}
+
+// Entry id of `va`, or 0 when it has none yet.
+uint32_t ic_lookup(const IcIndex& index, uint64_t va) {
+    uint32_t slot = ic_index_slot(va);
+    for (uint32_t probe = 0; probe < kIcMaxProbe; ++probe, slot = (slot + 1) & kIcIndexMask) {
+        const uint64_t key = index.keys[slot].load(std::memory_order_acquire);
+        if (key == va) {
+            return index.ids[slot].load(std::memory_order_relaxed);
+        }
+        if (key == 0) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Adds the entry for the lifted `va`; 0 if it is not a lifted function or the table is full.
+uint32_t ic_insert(Pg6IcTable& table, IcIndex& index, uint64_t va) {
+    std::lock_guard<std::mutex> lock(g_ic.mutex);
+    if (const uint32_t id = ic_lookup(index, va)) {
+        return id;
+    }
+    void* fn = nullptr;
+    uint32_t local_idx = 0;
+    uint32_t kind = kPg6IcEntryLifted;
+    if (LiftedFn lifted = find_lifted_function(va)) {
+        fn = reinterpret_cast<void*>(lifted);
+    } else {
+        ResolvedShardTarget shard{};
+        if (!find_shard_dispatch_target(va, shard) || shard.dispatcher == nullptr) {
+            return 0;
+        }
+        fn = reinterpret_cast<void*>(shard.dispatcher);
+        local_idx = shard.local_idx;
+        kind = kPg6IcEntryShard;
+    }
+    if (table.count + 1 >= kPg6IcCapacity) {
+        return 0;
+    }
+    uint32_t slot = ic_index_slot(va);
+    for (uint32_t probe = 0; index.keys[slot].load(std::memory_order_relaxed) != 0;
+         slot = (slot + 1) & kIcIndexMask) {
+        if (++probe == kIcMaxProbe) {
+            return 0;
+        }
+    }
+    const uint32_t id = static_cast<uint32_t>(++table.count);
+    Pg6IcEntry& e = table.entries[id];
+    e.fn = fn;
+    e.local_idx = local_idx;
+    e.kind = kind;
+    std::atomic_ref<uint64_t>(e.va).store(va, std::memory_order_release);
+    index.ids[slot].store(id, std::memory_order_relaxed);
+    index.keys[slot].store(va, std::memory_order_release);
+    return id;
+}
+
+// Points `site` at the entry of `target` when a hit may skip __playgta6_indirect_call for it: a
+// lifted target that, while hits record, the filter does not watch. The word is written in one
+// atomic store after the entry, so a reader never pairs a target with another entry's function.
+void ic_fill(Pg6IcTable& table, uint64_t target, uint64_t* site) {
+    if (is_synthetic_address(target)) {
+        return;
+    }
+    const uint32_t epoch = std::atomic_ref<uint32_t>(table.epoch).load(std::memory_order_acquire);
+    if (std::atomic_ref<uint32_t>(table.record).load(std::memory_order_relaxed) != 0) {
+        const DispatchFilter* filter = g_hot.filter.load(std::memory_order_acquire);
+        if (filter == nullptr || filter->watches(target)) {
+            return;
+        }
+    }
+    uint32_t id = ic_lookup(*g_ic.index, target);
+    if (id == 0) {
+        id = ic_insert(table, *g_ic.index, target);
+    }
+    if (id != 0) {
+        std::atomic_ref<uint64_t>(*site).store((uint64_t{epoch} << 32) | id, std::memory_order_release);
+    }
 }
 
 PG6_NOINLINE void indirect_call_slow(GuestState* state, uint64_t target, uint64_t generation) {
@@ -763,22 +926,41 @@ size_t format_fault(const FaultInfo& info, char* buffer, size_t size) {
 }
 
 DispatchObserver set_dispatch_observer(DispatchObserver observer) {
-    return g_hot.observer.exchange(observer, std::memory_order_acq_rel);
+    const DispatchObserver previous = g_hot.observer.exchange(observer, std::memory_order_acq_rel);
+    refresh_ic();
+    return previous;
 }
 
 const DispatchFilter* set_dispatch_filter(const DispatchFilter* filter) {
-    return g_hot.filter.exchange(filter, std::memory_order_acq_rel);
+    const DispatchFilter* previous = g_hot.filter.exchange(filter, std::memory_order_acq_rel);
+    refresh_ic();
+    return previous;
+}
+
+bool set_indirect_call_ic_enabled(bool enabled) {
+    const bool previous = g_ic.enabled.exchange(enabled, std::memory_order_acq_rel);
+    refresh_ic();
+    return previous;
+}
+
+uint64_t indirect_call_ic_misses() {
+    return g_ic.misses.load(std::memory_order_relaxed) + t_ic_misses;
+}
+
+uint64_t indirect_call_ic_entries() {
+    std::lock_guard<std::mutex> lock(g_ic.mutex);
+    return g_ic.table != nullptr ? g_ic.table->count : 0;
 }
 
 uint32_t take_untold_dispatches() {
-    DispatchEntryRing& ring = t_dispatch_entries;
+    Pg6DispatchRing& ring = dispatch_ring();
     const uint32_t n = ring.untold;
     ring.untold = 0;
     return n;
 }
 
 size_t recent_dispatch_entries(DispatchEntry* out) {
-    const DispatchEntryRing& ring = t_dispatch_entries;
+    const Pg6DispatchRing& ring = dispatch_ring();
     const uint64_t n = std::min<uint64_t>(ring.count, kDispatchEntryRing);
     for (uint64_t k = ring.count - n; k < ring.count; ++k) {
         *out++ = ring.entries[k & (kDispatchEntryRing - 1)];
@@ -787,7 +969,7 @@ size_t recent_dispatch_entries(DispatchEntry* out) {
 }
 
 void restart_dispatch_entries(bool keep_latest) {
-    DispatchEntryRing& ring = t_dispatch_entries;
+    Pg6DispatchRing& ring = dispatch_ring();
     if (keep_latest && ring.count != 0) {
         ring.entries[0] = ring.entries[(ring.count - 1) & (kDispatchEntryRing - 1)];
         ring.count = 1;
@@ -799,6 +981,7 @@ void restart_dispatch_entries(bool keep_latest) {
 bool set_dispatch_cache_enabled(bool enabled) {
     const bool previous = g_hot.cache_enabled.exchange(enabled, std::memory_order_acq_rel);
     invalidate_dispatch_caches();  // a disabled cache must not keep serving old fills
+    refresh_ic();
     return previous;
 }
 
@@ -889,6 +1072,7 @@ uint64_t call_guest_tagged(os::VirtualMemoryArena& arena,
                                              GuestReg::R9};
     const uint64_t saved_rsp = state.gpr[GuestReg::Rsp];
     const size_t stack_args = args.size() > 4 ? args.size() - 4 : 0;
+    state.dispatch_ring = &dispatch_ring();  // where call-site cache hits on this thread record
     // [return address][32-byte shadow space][stack arguments]
     const uint64_t frame_bytes = kGuestStackArgOffset + 8 * stack_args;
     if (saved_rsp < frame_bytes + 16) {
@@ -969,6 +1153,7 @@ void reset_guest_runtime() {
     g_hot.observer.store(nullptr, std::memory_order_release);
     g_hot.filter.store(nullptr, std::memory_order_release);
     invalidate_dispatch_caches();
+    clear_ic();
 }
 
 }  // namespace playgta6::guest
@@ -989,9 +1174,9 @@ PG6_GUEST_HELPER void __playgta6_indirect_call(GuestState* state, uint64_t targe
         const guest::DispatchFilter* filter = guest::g_hot.filter.load(std::memory_order_acquire);
         if (filter == nullptr || !guest::filter_dispatch(*filter, state, target)) {
             observer(state, target);
-        } else if (++guest::t_dispatch_entries.untold >= guest::kDispatchTickBatch) {
-            const uint32_t n = guest::t_dispatch_entries.untold;
-            guest::t_dispatch_entries.untold = 0;
+        } else if (Pg6DispatchRing& ring = guest::dispatch_ring(); ++ring.untold >= guest::kDispatchTickBatch) {
+            const uint32_t n = ring.untold;
+            ring.untold = 0;
             filter->tick(state, target, n);
         }
     }
@@ -1016,6 +1201,35 @@ PG6_GUEST_HELPER void __playgta6_indirect_call(GuestState* state, uint64_t targe
         }
     }
     guest::indirect_call_slow(state, target, generation);
+}
+
+PG6_GUEST_HELPER Pg6IcTable* __playgta6_ic_table = nullptr;
+
+PG6_GUEST_HELPER void __playgta6_indirect_call_ic(GuestState* state, uint64_t target, uint64_t* site) {
+    if (++guest::t_ic_misses == guest::kIcMissBatch) [[unlikely]] {
+        guest::g_ic.misses.fetch_add(guest::t_ic_misses, std::memory_order_relaxed);
+        guest::t_ic_misses = 0;
+    }
+    Pg6IcTable* table = std::atomic_ref<Pg6IcTable*>(__playgta6_ic_table).load(std::memory_order_acquire);
+    if (table == nullptr && !guest::g_ic.settled.load(std::memory_order_acquire)) [[unlikely]] {
+        guest::refresh_ic();
+        table = std::atomic_ref<Pg6IcTable*>(__playgta6_ic_table).load(std::memory_order_acquire);
+    }
+    if (table != nullptr) {
+        state->dispatch_ring = &guest::dispatch_ring();
+        guest::ic_fill(*table, target, site);
+    }
+    __playgta6_indirect_call(state, target);
+}
+
+PG6_GUEST_HELPER void __playgta6_ic_tick(GuestState* state, uint64_t target) {
+    Pg6DispatchRing& ring = *static_cast<Pg6DispatchRing*>(state->dispatch_ring);
+    const uint32_t n = ring.untold;
+    ring.untold = 0;
+    const guest::DispatchFilter* filter = guest::g_hot.filter.load(std::memory_order_acquire);
+    if (filter != nullptr && n != 0 && guest::g_hot.observer.load(std::memory_order_acquire) != nullptr) {
+        filter->tick(state, target, n);
+    }
 }
 
 PG6_GUEST_HELPER void __playgta6_trap(GuestState* state, uint64_t va) {

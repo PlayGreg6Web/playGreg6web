@@ -36,6 +36,7 @@ mod host_diff_strcmp;
 mod hyper_bitops_and_flag_fusion;
 mod hyper_mem_and_int_opts;
 mod hyper_simd_string_opts;
+mod indirect_call_cache;
 mod ir;
 mod ir_budget;
 mod ir_integer;

@@ -232,15 +232,11 @@ using DispatchObserver = void (*)(GuestState* state, uint64_t target);
 DispatchObserver set_dispatch_observer(DispatchObserver observer);
 
 // One dispatch of the entry ring a dispatch filter keeps: target, the guest return address read
-// at [rsp], and rcx / rdx.
-struct DispatchEntry {
-    uint64_t target = 0;
-    uint64_t return_address = 0;
-    uint64_t rcx = 0;
-    uint64_t rdx = 0;
-};
-constexpr size_t kDispatchEntryRing = 64;   // entries kept per thread
-constexpr uint32_t kDispatchTickBatch = 256;  // unobserved lifted dispatches per tick
+// at [rsp], and rcx / rdx. The ring is the ABI's Pg6DispatchRing, so lifted call-site cache hits
+// record into it as well (GuestState::dispatch_ring).
+using DispatchEntry = Pg6DispatchEntry;
+constexpr size_t kDispatchEntryRing = kPg6DispatchRingEntries;  // entries kept per thread
+constexpr uint32_t kDispatchTickBatch = kPg6DispatchTickBatch;  // unobserved lifted dispatches per tick
 
 // Optional filter in front of the observer, for observers that look at a few lifted addresses,
 // not at every call. With a filter set, __playgta6_indirect_call writes each dispatch into the
@@ -271,6 +267,18 @@ void restart_dispatch_entries(bool keep_latest);
 // Per-thread dispatch cache (see "Dispatch" above). On by default; turning it off (benchmarks,
 // A/B runs) invalidates every thread's entries and stops new fills. Returns the previous setting.
 bool set_dispatch_cache_enabled(bool enabled);
+
+// Inline cache of lifted indirect call sites (__playgta6_ic_table, docs/wasm_abi.md). On by
+// default, but active only while the dispatch cache is on and no observer needs every dispatch (no
+// observer, or one behind a filter: then a hit records into the entry ring and counts toward
+// `tick` like a filtered dispatch; watched and synthetic targets are never cached). Turning it off
+// makes every site miss. Returns the previous setting.
+bool set_indirect_call_ic_enabled(bool enabled);
+// Site misses (__playgta6_indirect_call_ic calls) so far, all threads; approximate while guest
+// threads run (each thread adds its count in batches).
+uint64_t indirect_call_ic_misses();
+// Entries in use by the cache table (distinct cached targets).
+uint64_t indirect_call_ic_entries();
 // Current registry generation: bumped after every registration and by reset_guest_runtime().
 uint64_t dispatch_cache_generation();
 

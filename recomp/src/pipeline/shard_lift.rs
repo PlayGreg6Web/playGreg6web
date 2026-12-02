@@ -165,6 +165,7 @@ pub struct ShardContext<'a> {
     pub memory: &'a MemoryModel,
     pub dispatch: Option<ShardDispatch<'a>>,
     pub probes: &'a BTreeSet<u64>,
+    pub options: lift::LiftOptions,
 }
 
 /// Cache key of a shard: [`LIFT_CODEGEN`], the context, and per function (in order) its
@@ -174,10 +175,11 @@ pub fn shard_key(context: &ShardContext<'_>, functions: &[&Function], keys: &[u1
     let mut h = Fnv128::new();
     let _ = write!(
         h,
-        "playgta6-shard-lift v{SHARD_CACHE_VERSION}\ncodegen {LIFT_CODEGEN}\ntarget {:?}\nmemory {:?}\ndispatch {:?}\n",
+        "playgta6-shard-lift v{SHARD_CACHE_VERSION}\ncodegen {LIFT_CODEGEN}\ntarget {:?}\nmemory {:?}\ndispatch {:?}\noptions {:?}\n",
         context.target,
         context.memory,
-        context.dispatch.map(|d| d.dispatcher_symbol)
+        context.dispatch.map(|d| d.dispatcher_symbol),
+        context.options
     );
     for (f, key) in functions.iter().zip(keys) {
         let probe = context.probes.contains(&f.entry);
@@ -457,13 +459,16 @@ fn lift_and_write(
 ) -> Result<(OutputFile, BTreeMap<String, usize>), PipelineError> {
     let mut lifted = Vec::with_capacity(functions.len());
     for function in functions {
-        let mut one =
-            lift::lift_function_in(function, *context.memory, flag_summaries).map_err(|error| {
-                PipelineError::Lift {
-                    entry: function.entry,
-                    error,
-                }
-            })?;
+        let mut one = lift::lift_function_with_options(
+            function,
+            *context.memory,
+            flag_summaries,
+            context.options,
+        )
+        .map_err(|error| PipelineError::Lift {
+            entry: function.entry,
+            error,
+        })?;
         if context.probes.contains(&function.entry) {
             one.insert_entry_probe();
             one.insert_exit_probe();

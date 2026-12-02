@@ -72,6 +72,7 @@ struct BuildArgs {
     codegen: LiftTarget,
     memory: MemoryModel,
     indirect_dispatch: IndirectDispatch,
+    indirect_call_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +167,9 @@ fn print_usage() {
         eprintln!("                           {name:<12} {what}");
     }
     eprintln!("  --indirect-dispatch <m> build, build-program: indirect-call dispatch table: table (default, per-function pointers) or shard (one dispatcher per shard)");
+    eprintln!(
+        "  --no-indirect-call-cache build, build-program: indirect calls go straight to __playgta6_indirect_call (no per-site inline cache)"
+    );
     for line in program_cmd::OPTIONS {
         eprintln!("{line}");
     }
@@ -229,6 +233,7 @@ fn parse_build_args(args: &[String]) -> Result<Command, String> {
     let mut target_cpu: Option<String> = None;
     let mut memory = MemoryModel::default();
     let mut indirect_dispatch = IndirectDispatch::default();
+    let mut indirect_call_cache = true;
 
     let count = |flag: &str, value: Option<&String>| -> Result<usize, String> {
         value
@@ -319,6 +324,7 @@ fn parse_build_args(args: &[String]) -> Result<Command, String> {
                 };
                 indirect_dispatch = IndirectDispatch::from_name(value)?;
             }
+            "--no-indirect-call-cache" => indirect_call_cache = false,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}' for 'build'"));
             }
@@ -366,6 +372,7 @@ fn parse_build_args(args: &[String]) -> Result<Command, String> {
         codegen,
         memory,
         indirect_dispatch,
+        indirect_call_cache,
     }))
 }
 
@@ -965,6 +972,7 @@ fn run_build(args: &BuildArgs) -> Result<String, String> {
     options.target = args.codegen.clone();
     options.memory = args.memory;
     options.indirect_dispatch = args.indirect_dispatch;
+    options.indirect_call_cache = args.indirect_call_cache;
     if let Some(jobs) = args.jobs {
         options.jobs = jobs;
     }
@@ -1554,6 +1562,7 @@ GTA6_GAME_DIR=\"C:/Games/GTA6\"
                 codegen: LiftTarget::Wasm64,
                 memory: MemoryModel::default(),
                 indirect_dispatch: IndirectDispatch::Table,
+                indirect_call_cache: true,
             }))
         );
         assert_eq!(
@@ -1571,6 +1580,7 @@ GTA6_GAME_DIR=\"C:/Games/GTA6\"
                 codegen: LiftTarget::Wasm64,
                 memory: MemoryModel::default(),
                 indirect_dispatch: IndirectDispatch::Table,
+                indirect_call_cache: true,
             }))
         );
         assert!(parse_cli(&vec_s(&["build", "game.exe"])).is_err(), "--out is required");
@@ -1659,6 +1669,7 @@ GTA6_GAME_DIR=\"C:/Games/GTA6\"
             codegen: LiftTarget::Wasm64,
             memory: MemoryModel::default(),
             indirect_dispatch: IndirectDispatch::Table,
+            indirect_call_cache: true,
         })
         .expect("run_build should succeed");
         assert!(report.starts_with("playgta6-recomp build report: module main\n"), "{report}");

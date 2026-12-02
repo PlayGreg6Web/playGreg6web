@@ -9,8 +9,8 @@ use iced_x86::{
 
 use crate::cfg::{self, CallTarget, DiagnosticKind, Edge, Terminator};
 use crate::lift::{
-    GUEST_BASE_SYMBOL, LiftError, LiftedFunction, MemoryModel, Support, UnsupportedInstruction,
-    function_symbol,
+    GUEST_BASE_SYMBOL, LiftError, LiftOptions, LiftedFunction, MemoryModel, Support,
+    UnsupportedInstruction, function_symbol,
 };
 
 use super::dataflow::compute_block_entry_gpr_facts;
@@ -29,6 +29,7 @@ pub(in crate::lift) fn lift(
     func: &cfg::Function,
     memory: MemoryModel,
     flag_summaries: Option<&FlagSummaries>,
+    options: LiftOptions,
 ) -> Result<LiftedFunction, LiftError> {
     if !func.blocks.contains_key(&func.entry) {
         return Err(LiftError::MissingEntryBlock { entry: func.entry });
@@ -133,6 +134,8 @@ pub(in crate::lift) fn lift(
         unsupported: Vec::new(),
         ea: None,
         memory,
+        options,
+        ic_sites: 0,
         stack_values: BTreeMap::new(),
         window_load_cache: Vec::new(),
         window_test_cache: Vec::new(),
@@ -451,6 +454,7 @@ impl FunctionLifter<'_> {
             symbol,
             ir,
             callees: self.callees.iter().copied().collect(),
+            ic_sites: self.ic_sites,
             unsupported,
             support: std::mem::take(&mut self.support),
             tiny_leaf,

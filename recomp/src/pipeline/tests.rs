@@ -1258,6 +1258,13 @@ const instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync
     if (!fn) fail('no registered function for', target);
     fn(state);
   },
+  // Inline-cache miss path: no cache table here (it reads as null), so every site misses.
+  __playgta6_indirect_call_ic(state, target, site) {
+    const fn = byVa.get(BigInt(target));
+    if (!fn) fail('no registered function for', target);
+    fn(state);
+  },
+  __playgta6_ic_tick(state, target) {},
   __playgta6_unimplemented(state, va) { fail('unimplemented', va); },
   __playgta6_divide_error(state, va) { fail('divide error', va); },
   __playgta6_trap(state, va) { fail('trap', va); },
@@ -1694,6 +1701,13 @@ const instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync
     if (!entry) fail('no shard entry for', target);
     dispatchers[entry.shardIdx](entry.localIdx, state);
   },
+  // Inline-cache miss path: no cache table here (it reads as null), so every site misses.
+  __playgta6_indirect_call_ic(state, target, site) {
+    const entry = byVa.get(BigInt(target));
+    if (!entry) fail('no shard entry for', target);
+    dispatchers[entry.shardIdx](entry.localIdx, state);
+  },
+  __playgta6_ic_tick(state, target) {},
   __playgta6_unimplemented(state, va) { fail('unimplemented', va); },
   __playgta6_divide_error(state, va) { fail('divide error', va); },
   __playgta6_trap(state, va) { fail('trap', va); },
@@ -2084,6 +2098,7 @@ fn shard_keys_cover_the_lifter_context() {
         memory: &memory,
         dispatch: None,
         probes,
+        options: lift::LiftOptions::default(),
     };
     let base = shard_lift::shard_key(&ctx(&wasm, &none), &functions, &keys);
     assert_eq!(
@@ -2114,6 +2129,13 @@ fn shard_keys_cover_the_lifter_context() {
         base,
         shard_lift::shard_key(&with_dispatch, &functions, &keys)
     );
+    let with_cache = shard_lift::ShardContext {
+        options: lift::LiftOptions {
+            indirect_call_cache: true,
+        },
+        ..ctx(&wasm, &none)
+    };
+    assert_ne!(base, shard_lift::shard_key(&with_cache, &functions, &keys));
     assert_eq!(shard_lift::LIFT_CODEGEN.len(), 32);
 }
 

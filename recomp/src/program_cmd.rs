@@ -32,6 +32,8 @@ pub struct ProgramArgs {
     pub memory: MemoryModel,
     /// Indirect-call dispatch mode of every module (`--indirect-dispatch`).
     pub indirect_dispatch: IndirectDispatch,
+    /// Per-call-site indirect-call inline cache (`--no-indirect-call-cache` turns it off).
+    pub indirect_call_cache: bool,
     /// Recorded indirect-call targets to seed (`--seed-targets`) and the report file (`--seed-report`).
     pub seed_targets: Option<PathBuf>,
     pub seed_report: Option<PathBuf>,
@@ -58,12 +60,13 @@ impl ProgramArgs {
     }
 }
 
-pub const USAGE: &str = "  playgta6-recomp build-program <exe> --out <dir> [--dll <file>]... [--dll-dir <dir>]... [--guest-dll <name>]... [--host-dll <name>]... [--bind <dll>!<symbol>=guest|host|prefer-host]... [--policy <file>]... [--allow-allocator-split] [--address-pool <lo>-<hi>] [--shims <header>...] [--emit-obj] [--jobs N] [--shard-size N] [--shard-instructions N] [--target wasm64|native|native:<triple>] [--target-cpu <cpu>] [--memory-model <m>] [--indirect-dispatch table|shard] [--seed-targets <file>] [--seed-report <file>] [--probe-functions <file>] [--lift-cache <dir>] [--discovery-cache <dir>|off] [--verify-discovery-cache] [--timings]";
+pub const USAGE: &str = "  playgta6-recomp build-program <exe> --out <dir> [--dll <file>]... [--dll-dir <dir>]... [--guest-dll <name>]... [--host-dll <name>]... [--bind <dll>!<symbol>=guest|host|prefer-host]... [--policy <file>]... [--allow-allocator-split] [--address-pool <lo>-<hi>] [--shims <header>...] [--emit-obj] [--jobs N] [--shard-size N] [--shard-instructions N] [--target wasm64|native|native:<triple>] [--target-cpu <cpu>] [--memory-model <m>] [--indirect-dispatch table|shard] [--no-indirect-call-cache] [--seed-targets <file>] [--seed-report <file>] [--probe-functions <file>] [--lift-cache <dir>] [--discovery-cache <dir>|off] [--verify-discovery-cache] [--timings]";
 
 pub const OPTIONS: &[&str] = &[
     "  --target <t> / --target-cpu <cpu> build-program: code-generation target of every module (as for build)",
     "  --memory-model <m>     build-program: memory model of every module (as for build), recorded in pg6_program.cpp",
     "  --indirect-dispatch <m> build-program: indirect-call dispatch mode of every module (table|shard), wired in pg6_program.cpp",
+    "  --no-indirect-call-cache build-program: no per-site inline cache in front of __playgta6_indirect_call",
     "  --dll <file>           build-program: offer a DLL as a guest module (used when the program imports it)",
     "  --dll-dir <dir>        build-program: offer every *.dll in <dir>",
     "  --guest-dll <name>     build-program: build <name> as a guest module even if host-only by default or unreferenced",
@@ -102,6 +105,7 @@ pub fn parse_program_args(args: &[String]) -> Result<Option<ProgramArgs>, String
         codegen: LiftTarget::Wasm64,
         memory: MemoryModel::default(),
         indirect_dispatch: IndirectDispatch::default(),
+        indirect_call_cache: true,
         seed_targets: None,
         seed_report: None,
         probe_functions: None,
@@ -244,6 +248,7 @@ pub fn parse_program_args(args: &[String]) -> Result<Option<ProgramArgs>, String
                 parsed.indirect_dispatch =
                     IndirectDispatch::from_name(&value(i, flag, "<mode>")?)?;
             }
+            "--no-indirect-call-cache" => parsed.indirect_call_cache = false,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for 'build-program'"));
             }
@@ -303,6 +308,7 @@ pub fn run_program(args: &ProgramArgs) -> Result<String, String> {
     build.target = args.codegen.clone();
     build.memory = args.memory;
     build.indirect_dispatch = args.indirect_dispatch;
+    build.indirect_call_cache = args.indirect_call_cache;
     if let Some(jobs) = args.jobs {
         build.jobs = jobs;
     }

@@ -26,10 +26,10 @@ const F: u64 = 0x1_4000_1000;
 const G: u64 = 0x1_4000_1100;
 const TEB_SELF: u64 = 0x1234;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -181,7 +181,7 @@ entry:
 }
 
 /// Links `objects` into an executable, or explains why no host linker is available.
-fn link(dir: &Path, objects: &[PathBuf], triple: &str) -> Result<PathBuf, String> {
+pub(super) fn link(dir: &Path, objects: &[PathBuf], triple: &str) -> Result<PathBuf, String> {
     let exe = dir.join(if triple.contains("windows") {
         "native.exe"
     } else {

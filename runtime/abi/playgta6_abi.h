@@ -370,7 +370,10 @@ struct GuestState {
     uint64_t xmm[16][2];     // xmm0..xmm15 (bits 0..127 of ymm0..ymm15), low qword first
     uint64_t ymm_hi[16][2];  // bits 128..255 of ymm0..ymm15, low qword first
     uint32_t mxcsr;          // SSE control/status register; initialise to kGuestMxcsrDefault
-    uint32_t reserved[3];    // zero; keeps the size a multiple of 16
+    uint32_t reserved;       // zero
+    // Runtime-owned Pg6DispatchRing of the thread running this state (or null): the per-site
+    // indirect-call caches of lifted code record their hits there. Set by the runtime only.
+    void* dispatch_ring;
     // Pending context restore (exception unwind, longjmp; runtime/guest/guest_exceptions.h). While
     // `unwind_pending` is nonzero, the registers above hold the restored context and every lifted
     // activation returns to its caller without touching the state, until the activation that owns
@@ -390,6 +393,7 @@ inline constexpr uint64_t kGuestStateXmmStride = 16;
 inline constexpr uint64_t kGuestStateYmmHiOffset = 416;
 inline constexpr uint64_t kGuestStateYmmHiStride = 16;
 inline constexpr uint64_t kGuestStateMxcsrOffset = 672;
+inline constexpr uint64_t kGuestStateDispatchRingOffset = 680;
 inline constexpr uint64_t kGuestStateResumeRipOffset = 688;
 inline constexpr uint64_t kGuestStateUnwindPendingOffset = 696;
 inline constexpr uint64_t kGuestStateSize = 704;
@@ -410,6 +414,8 @@ static_assert(sizeof(GuestState::xmm) == 16 * kGuestStateXmmStride, "GuestState:
 static_assert(offsetof(GuestState, ymm_hi) == kGuestStateYmmHiOffset, "GuestState::ymm_hi offset");
 static_assert(sizeof(GuestState::ymm_hi) == 16 * kGuestStateYmmHiStride, "GuestState::ymm_hi stride");
 static_assert(offsetof(GuestState, mxcsr) == kGuestStateMxcsrOffset, "GuestState::mxcsr offset");
+static_assert(offsetof(GuestState, dispatch_ring) == kGuestStateDispatchRingOffset,
+              "GuestState::dispatch_ring offset");
 static_assert(offsetof(GuestState, resume_rip) == kGuestStateResumeRipOffset,
               "GuestState::resume_rip offset");
 static_assert(offsetof(GuestState, unwind_pending) == kGuestStateUnwindPendingOffset,
@@ -1060,6 +1066,13 @@ void __playgta6_guest_memset(uint64_t dst, uint8_t value, uint64_t n);
 // Run the guest code at `target` as if called; the caller already pushed the return address.
 // Returns when that code executes its `ret`.
 void __playgta6_indirect_call(playgta6::GuestState* state, uint64_t target);
+// Per-call-site indirect-call cache (docs/wasm_abi.md "Indirect-call inline cache"): the miss
+// path of a lifted call site that owns the 8-byte `site` word. Dispatches like
+// __playgta6_indirect_call and, when the target may be cached, points `site` at its table entry.
+void __playgta6_indirect_call_ic(playgta6::GuestState* state, uint64_t target, uint64_t* site);
+// Called by a cache hit whose recording made the ring's `untold` reach kPg6DispatchTickBatch:
+// hands the batch to the dispatch filter's tick. May leave like the dispatch observer.
+void __playgta6_ic_tick(playgta6::GuestState* state, uint64_t target);
 // Guest trap (int3/ud2/__fastfail/hlt), invalid or unmapped code, or a call that was assumed
 // never to return, at guest address `va`.
 [[noreturn]] void __playgta6_trap(playgta6::GuestState* state, uint64_t va);
@@ -1092,6 +1105,50 @@ using Pg6GuestState = playgta6::GuestState;
 extern "C" {
 
 typedef void (*Pg6ShardDispatchFn)(uint32_t local_idx, Pg6GuestState* state);
+
+// Recent guest dispatches of one thread (fault records): written by __playgta6_indirect_call while
+// a dispatch filter is set, and by lifted call-site cache hits through GuestState::dispatch_ring.
+inline constexpr uint32_t kPg6DispatchRingEntries = 64;   // power of two
+inline constexpr uint32_t kPg6DispatchTickBatch = 256;    // uncounted lifted dispatches per tick
+struct Pg6DispatchEntry {
+    uint64_t target;
+    uint64_t return_address;  // the guest return address at [rsp]
+    uint64_t rcx;
+    uint64_t rdx;
+};
+struct Pg6DispatchRing {
+    uint64_t count;    // dispatches written since the last restart; entry = count % entries
+    uint32_t untold;   // unobserved lifted dispatches not yet handed to the filter's tick
+    uint32_t reserved;
+    Pg6DispatchEntry entries[kPg6DispatchRingEntries];
+};
+
+// Indirect-call inline cache (docs/wasm_abi.md). Each lifted indirect call site owns one 8-byte
+// word `(epoch << 32) | id`; a hit needs `epoch == table->epoch` and `entries[id].va == target`.
+// Entries are written once (before any site word names them) and never change while guest code
+// runs, so a site word read in one atomic load can never pair a target with another function.
+inline constexpr uint32_t kPg6IcEntryLifted = 1;  // fn is a LiftedFn: fn(state)
+inline constexpr uint32_t kPg6IcEntryShard = 2;   // fn is a Pg6ShardDispatchFn: fn(local_idx, state)
+inline constexpr uint32_t kPg6IcCapacity = 1u << 17;  // entries per table (id 0 is never used)
+struct Pg6IcEntry {
+    uint64_t va;
+    void* fn;
+    uint32_t local_idx;
+    uint32_t kind;
+};
+struct Pg6IcTable {
+    uint32_t epoch;   // site words of other epochs miss (bumped when the cacheable set changes)
+    uint32_t record;  // nonzero: a hit writes GuestState::dispatch_ring like a filtered dispatch
+    uint64_t count;   // entries in use
+    Pg6IcEntry entries[kPg6IcCapacity];
+};
+static_assert(sizeof(Pg6IcEntry) == 24 && offsetof(Pg6IcTable, entries) == 16,
+              "lifted code indexes the inline-cache table by these offsets");
+static_assert(sizeof(Pg6DispatchEntry) == 32 && offsetof(Pg6DispatchRing, entries) == 16,
+              "lifted code writes the dispatch ring by these offsets");
+// The active table, or null while no call may skip __playgta6_indirect_call (cache disabled, or a
+// dispatch observer without a filter needs every call).
+extern Pg6IcTable* __playgta6_ic_table;
 
 struct Pg6ShardFunctionEntry {
     uint64_t guest_va;

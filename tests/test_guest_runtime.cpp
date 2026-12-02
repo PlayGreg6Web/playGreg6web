@@ -1124,6 +1124,115 @@ void test_dispatch_filter() {
     reset_guest_runtime();
 }
 
+// Inline cache of lifted indirect call sites: the miss helper dispatches like
+// __playgta6_indirect_call and points the site word at a write-once entry of the published table;
+// the table is withdrawn while an unfiltered observer needs every call, and recording follows the
+// filter.
+void (*volatile g_indirect_call_ic)(GuestState*, uint64_t, uint64_t*) = __playgta6_indirect_call_ic;
+
+const Pg6IcEntry* ic_entry(uint64_t word) {
+    const Pg6IcTable* table = __playgta6_ic_table;
+    if (table == nullptr || word == 0 || (word >> 32) != table->epoch) {
+        return nullptr;
+    }
+    return &table->entries[static_cast<uint32_t>(word)];
+}
+
+void test_indirect_call_ic() {
+    reset_guest_runtime();
+    set_fault_handler(throwing_handler);
+    static const LiftedFunctionEntry table[] = {{kCacheBase + 0x7000, cache_fn_a}, {kCacheBase + 0x7100, cache_fn_b}};
+    CHECK(register_lifted_functions(table));
+    static const Pg6ShardDispatchFn shards[] = {cache_shard};
+    static const Pg6ShardFunctionEntry shard_entries[] = {{kCacheBase + 0x8000, 0, 3}};
+    CHECK(register_shard_table(shard_entries, 1, shards, 1));
+    const uint64_t host_va = register_host_callable(cache_thunk, "ic_host");
+    CHECK(host_va != 0);
+    const uint64_t misses_before = indirect_call_ic_misses();
+
+    // No observer: lifted and shard targets are cached, synthetic and unknown ones are not.
+    GuestState state{};
+    uint64_t site_a = 0;
+    uint64_t site_a2 = 0;
+    uint64_t site_s = 0;
+    uint64_t site_h = 0;
+    uint64_t site_x = 0;
+    g_indirect_call_ic(&state, kCacheBase + 0x7000, &site_a);
+    CHECK(t_last_kind == 1 && state.rip == kCacheBase + 0x7000);
+    CHECK(__playgta6_ic_table != nullptr && __playgta6_ic_table->record == 0);
+    const Pg6IcEntry* a = ic_entry(site_a);
+    CHECK(a != nullptr && a->va == kCacheBase + 0x7000 && a->kind == kPg6IcEntryLifted);
+    CHECK(a != nullptr && a->fn == reinterpret_cast<void*>(&cache_fn_a));
+    CHECK(state.dispatch_ring != nullptr);
+    g_indirect_call_ic(&state, kCacheBase + 0x7000, &site_a2);
+    CHECK(site_a2 == site_a);  // one entry per target
+    g_indirect_call_ic(&state, kCacheBase + 0x8000, &site_s);
+    CHECK(t_last_kind == 13);
+    const Pg6IcEntry* s = ic_entry(site_s);
+    CHECK(s != nullptr && s->kind == kPg6IcEntryShard && s->local_idx == 3);
+    CHECK(s != nullptr && s->fn == reinterpret_cast<void*>(&cache_shard));
+    g_indirect_call_ic(&state, host_va, &site_h);
+    CHECK(t_last_kind == 100 && site_h == 0);
+    GuestFault fault{};
+    CHECK(expect_fault([&] { g_indirect_call_ic(&state, kCacheBase + 0x7008, &site_x); }, &fault));
+    CHECK(static_cast<FaultKind>(fault.info.kind) == FaultKind::UnknownTarget && site_x == 0);
+    CHECK(indirect_call_ic_entries() == 2);
+    CHECK(indirect_call_ic_misses() - misses_before == 5);
+
+    // A site moves to the latest target.
+    g_indirect_call_ic(&state, kCacheBase + 0x7100, &site_a2);
+    CHECK(t_last_kind == 2 && ic_entry(site_a2) != nullptr && ic_entry(site_a2)->va == kCacheBase + 0x7100);
+
+    // An observer without a filter sees every call: no table; misses still dispatch.
+    t_observer_calls = 0;
+    CHECK(set_dispatch_observer(counting_observer) == nullptr);
+    CHECK(__playgta6_ic_table == nullptr);
+    uint64_t site_o = 0;
+    g_indirect_call_ic(&state, kCacheBase + 0x7000, &site_o);
+    CHECK(t_last_kind == 1 && t_observer_calls == 1 && site_o == 0);
+
+    // Behind a filter, hits record: the old site words are stale (new epoch), watched targets are
+    // never cached, and the tick hands over the batch the hits counted.
+    static DispatchFilter filter;
+    filter = DispatchFilter{};
+    filter.tick = counting_tick;
+    filter.add_watch(kCacheBase + 0x7100);
+    CHECK(set_dispatch_filter(&filter) == nullptr);
+    CHECK(__playgta6_ic_table != nullptr && __playgta6_ic_table->record == 1);
+    CHECK(ic_entry(site_a) == nullptr);
+    restart_dispatch_entries(false);
+    (void)take_untold_dispatches();
+    t_tick_calls = 0;
+    t_tick_dispatches = 0;
+    g_indirect_call_ic(&state, kCacheBase + 0x7000, &site_a);
+    CHECK(ic_entry(site_a) != nullptr && ic_entry(site_a)->va == kCacheBase + 0x7000);
+    uint64_t site_w = 0;
+    g_indirect_call_ic(&state, kCacheBase + 0x7100, &site_w);
+    CHECK(t_last_kind == 2 && site_w == 0);
+    DispatchEntry entries[kDispatchEntryRing];
+    CHECK(recent_dispatch_entries(entries) == 2 && entries[1].target == kCacheBase + 0x7100);
+    auto* ring = static_cast<Pg6DispatchRing*>(state.dispatch_ring);
+    CHECK(ring != nullptr && ring->count == 2);
+    ring->untold = kDispatchTickBatch;  // as the lifted hit path leaves it
+    __playgta6_ic_tick(&state, kCacheBase + 0x7000);
+    CHECK(t_tick_calls == 1 && t_tick_dispatches == kDispatchTickBatch && ring->untold == 0);
+
+    // Switching the dispatch cache or the inline cache off withdraws the table.
+    CHECK(set_dispatch_cache_enabled(false));
+    CHECK(__playgta6_ic_table == nullptr);
+    CHECK(!set_dispatch_cache_enabled(true));
+    CHECK(__playgta6_ic_table != nullptr);
+    CHECK(set_indirect_call_ic_enabled(false));
+    CHECK(__playgta6_ic_table == nullptr);
+    CHECK(!set_indirect_call_ic_enabled(true));
+    CHECK(__playgta6_ic_table != nullptr);
+
+    CHECK(set_dispatch_filter(nullptr) == &filter);
+    CHECK(set_dispatch_observer(nullptr) == counting_observer);
+    reset_guest_runtime();
+    CHECK(indirect_call_ic_entries() == 0);
+}
+
 void test_describe_synthetic_bounds_and_concurrency() {
     reset_guest_runtime();
     set_fault_handler(throwing_handler);
@@ -1346,6 +1455,7 @@ int main() {
     test_dispatch_cache_concurrent_invalidation();
     test_l1_dispatch_cache_and_observer();
     test_dispatch_filter();
+    test_indirect_call_ic();
     test_describe_synthetic_bounds_and_concurrency();
     test_call_guest_inline_and_overflow_stack_args();
 

@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 use iced_x86::{Code, Instruction, OpKind};
 
 use crate::cfg::{self, Edge, Terminator};
-use crate::lift::{HELPER_INDIRECT_CALL, LiftError, function_symbol};
+use crate::lift::{
+    HELPER_INDIRECT_CALL, IC_DISPATCH, LiftError, Support, function_symbol, ic_site_symbol,
+};
 
 use super::flag_liveness::{ALL_FLAGS, ALL_STATE};
 use super::{
@@ -105,6 +107,21 @@ impl FunctionLifter<'_> {
 
     // ----- control flow --------------------------------------------------------------------------
 
+    /// The call into the runtime dispatcher for an indirect `call`/`jmp` to `target` whose guest
+    /// return address (the value at `[rsp]`) is `return_address`: through this site's inline cache
+    /// when [`crate::lift::LiftOptions::indirect_call_cache`] is set.
+    fn dispatch_call(&mut self, target: &str, return_address: &str) -> String {
+        if !self.options.indirect_call_cache {
+            return format!("call void @{HELPER_INDIRECT_CALL}(ptr %state, i64 {target})");
+        }
+        let site = ic_site_symbol(&function_symbol(self.func.entry), self.ic_sites);
+        self.ic_sites += 1;
+        self.support.insert(Support::IndirectCallCache);
+        format!(
+            "call void @{IC_DISPATCH}(ptr %state, i64 {target}, ptr @{site}, i64 {return_address})"
+        )
+    }
+
     /// Reads the 64-bit target of an indirect `call`/`jmp`.
     fn indirect_target(&mut self, ins: &Instruction) -> R<String> {
         if self.op_bits(ins, 0)? != 64 {
@@ -187,9 +204,8 @@ impl FunctionLifter<'_> {
             let target = self.indirect_target(ins)?;
             self.push(&return_address, 64)?;
             self.sync_out();
-            self.guest_call(&format!(
-                "call void @{HELPER_INDIRECT_CALL}(ptr %state, i64 {target})"
-            ));
+            let call = self.dispatch_call(&target, &return_address);
+            self.guest_call(&call);
             self.sync_in_parts(ALL_STATE, live_flags_after);
         }
         Ok(())
@@ -278,9 +294,14 @@ impl FunctionLifter<'_> {
             self.start_block(&dispatch);
         }
         self.sync_out();
-        self.emit(&format!(
-            "tail call void @{HELPER_INDIRECT_CALL}(ptr %state, i64 {target})"
-        ));
+        let return_address = if self.options.indirect_call_cache {
+            let rsp = self.load_gpr(RSP)?;
+            self.load_mem(&rsp, 64)
+        } else {
+            String::new()
+        };
+        let call = self.dispatch_call(&target, &return_address);
+        self.emit(&format!("tail {call}"));
         self.emit("ret void");
         Ok(())
     }
