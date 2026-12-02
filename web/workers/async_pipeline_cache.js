@@ -724,6 +724,28 @@ function isCriticalMegaJob(job) {
   );
 }
 
+function isDemandJob(job) {
+  return job.drawn === true || job.priority >= PIPELINE_PRIORITY_LANE.HIGH;
+}
+
+function normalizeMaxSpeculativeConcurrent(value) {
+  if (value === undefined || value === null || value === 0 || value === Infinity) {
+    return Infinity;
+  }
+  const n = Number(value);
+  if (Number.isInteger(n) && n >= MIN_CONCURRENT_COMPILES) {
+    return Math.min(MAX_CONCURRENT_COMPILES, n);
+  }
+  return Infinity;
+}
+
+function normalizePacingMs(value, fallback) {
+  if (value === undefined || value === null) return fallback;
+  const n = Number(value);
+  if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  return fallback;
+}
+
 function isFairComputeJob(job) {
   return (
     !job.isMegaShader &&
@@ -773,6 +795,12 @@ class AsyncPipelineCache {
     maxConsecutiveRendersBeforeCompute,
     computeStarvationMs,
     megaShaderWgslBytes,
+    maxSpeculativeConcurrent,
+    interCompileYieldMs,
+    slowCompileYieldMs,
+    slowCompileThresholdMs,
+    setTimeoutFn = null,
+    clearTimeoutFn = null,
     coalesceByDescriptor = false,
     stallThresholdMs = DEFAULT_COMPILE_STALL_THRESHOLD_MS,
     compileLatencyRingSize,
@@ -814,6 +842,16 @@ class AsyncPipelineCache {
     this._maxConsecutiveRendersBeforeCompute = normalizeFairRenderQuota(maxConsecutiveRendersBeforeCompute);
     this._computeStarvationMs = normalizeComputeStarvationMs(computeStarvationMs);
     this.megaShaderWgslBytes = normalizeMegaShaderWgslBytes(megaShaderWgslBytes);
+    this._maxSpeculativeConcurrent = normalizeMaxSpeculativeConcurrent(maxSpeculativeConcurrent);
+    this._interCompileYieldMs = normalizePacingMs(interCompileYieldMs, 0);
+    this._slowCompileYieldMs = normalizePacingMs(slowCompileYieldMs, 0);
+    this._slowCompileThresholdMs = normalizePacingMs(slowCompileThresholdMs, 100);
+    this._setTimeoutFn = typeof setTimeoutFn === 'function'
+      ? setTimeoutFn
+      : (typeof setTimeout === 'function' ? setTimeout : null);
+    this._clearTimeoutFn = typeof clearTimeoutFn === 'function'
+      ? clearTimeoutFn
+      : (typeof clearTimeout === 'function' ? clearTimeout : null);
     this.coalesceByDescriptor = coalesceByDescriptor === true;
     this.stallThresholdMs = normalizeStallThresholdMs(stallThresholdMs);
     this._latencyRingSize = normalizeLatencyRingSize(
@@ -869,10 +907,14 @@ class AsyncPipelineCache {
     this._queuedTierCounts = createEmptyTierCounts();
     this._queuedFairComputeCount = 0;
     this._queuedMegaCount = 0;
+    this._queuedDemandCount = 0;
     this._consecutiveRenderDispatches = 0;
     this._nextSeq = 0;
     this._inFlight = 0;
     this._megaInFlight = 0;
+    this._speculativeInFlight = 0;
+    this._pumpTimer = null;
+    this._pacingUntilMs = 0;
     this._idleWaiters = [];
 
     this._stats = {
@@ -898,6 +940,7 @@ class AsyncPipelineCache {
     this._drawPreemptions = 0;
     this._computeStarvationBoosts = 0;
     this._megaShaderCompiles = 0;
+    this._interCompileYields = 0;
     this._dedupedCount = 0;
     this._inFlightDedupedCount = 0;
     this._queuedDedupedCount = 0;
@@ -945,7 +988,11 @@ class AsyncPipelineCache {
     const entry = this._entries.get(idOrKey);
     if (entry && entry.state === PIPELINE_STATUS.PENDING && entry.job && !entry.job.started) {
       if (kind !== null && entry.kind !== kind) return false;
-      return this._promoteQueuedJob(entry.job, targetPriority);
+      const promoted = this._promoteQueuedJob(entry.job, targetPriority);
+      if (promoted && this._inFlight < this._concurrencyLimit) {
+        this._pump();
+      }
+      return promoted;
     }
 
     const canonicalKey = canonicalizePipelineKey(idOrKey);
@@ -965,6 +1012,9 @@ class AsyncPipelineCache {
         if (sharedC && !sharedC.done && !sharedC.started && this._promoteQueuedJob(sharedC, targetPriority)) {
           promoted = true;
         }
+      }
+      if (promoted && this._inFlight < this._concurrencyLimit) {
+        this._pump();
       }
       return promoted;
     }
@@ -998,10 +1048,16 @@ class AsyncPipelineCache {
     const entry = this._entries.get(idOrKey);
     if (entry && entry.state === PIPELINE_STATUS.PENDING && entry.job) {
       if (kind !== null && entry.kind !== kind) return false;
-      entry.job.drawn = true;
+      this._markQueuedJobDrawn(entry.job);
       if (!entry.job.started && this._promoteQueuedJob(entry.job, PIPELINE_PRIORITY_LANE.DEMAND)) {
         this._drawPreemptions += 1;
+        if (this._inFlight < this._concurrencyLimit) {
+          this._pump();
+        }
         return true;
+      }
+      if (!entry.job.started && this._inFlight < this._concurrencyLimit) {
+        this._pump();
       }
       return false;
     }
@@ -1009,10 +1065,12 @@ class AsyncPipelineCache {
     const canonicalKey = canonicalizePipelineKey(idOrKey);
     if (canonicalKey !== null) {
       let promoted = false;
+      let markedQueued = false;
       if (kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE) {
         const shared = this._dedupe.get(makeDedupeMapKey(kind, canonicalKey));
         if (shared && !shared.done) {
-          shared.drawn = true;
+          this._markQueuedJobDrawn(shared);
+          if (!shared.started) markedQueued = true;
           if (!shared.started && this._promoteQueuedJob(shared, PIPELINE_PRIORITY_LANE.DEMAND)) {
             this._drawPreemptions += 1;
             promoted = true;
@@ -1021,7 +1079,8 @@ class AsyncPipelineCache {
       } else {
         const sharedR = this._dedupe.get(makeDedupeMapKey(PIPELINE_KIND.RENDER, canonicalKey));
         if (sharedR && !sharedR.done) {
-          sharedR.drawn = true;
+          this._markQueuedJobDrawn(sharedR);
+          if (!sharedR.started) markedQueued = true;
           if (!sharedR.started && this._promoteQueuedJob(sharedR, PIPELINE_PRIORITY_LANE.DEMAND)) {
             this._drawPreemptions += 1;
             promoted = true;
@@ -1029,12 +1088,16 @@ class AsyncPipelineCache {
         }
         const sharedC = this._dedupe.get(makeDedupeMapKey(PIPELINE_KIND.COMPUTE, canonicalKey));
         if (sharedC && !sharedC.done) {
-          sharedC.drawn = true;
+          this._markQueuedJobDrawn(sharedC);
+          if (!sharedC.started) markedQueued = true;
           if (!sharedC.started && this._promoteQueuedJob(sharedC, PIPELINE_PRIORITY_LANE.DEMAND)) {
             this._drawPreemptions += 1;
             promoted = true;
           }
         }
+      }
+      if ((promoted || markedQueued) && this._inFlight < this._concurrencyLimit) {
+        this._pump();
       }
       return promoted;
     }
@@ -1262,7 +1325,12 @@ class AsyncPipelineCache {
 
   /** @returns {boolean} whether the active compile slots are currently full. */
   isAtCapacity() {
-    return this._inFlight >= this._concurrencyLimit || this._megaInFlight > 0;
+    return (
+      this._inFlight >= this._concurrencyLimit ||
+      this._megaInFlight > 0 ||
+      this._speculativeInFlight >= this._maxSpeculativeConcurrent ||
+      this._pumpTimer !== null
+    );
   }
 
   /**
@@ -1373,9 +1441,12 @@ class AsyncPipelineCache {
     this._queuedTierCounts = createEmptyTierCounts();
     this._queuedFairComputeCount = 0;
     this._queuedMegaCount = 0;
+    this._queuedDemandCount = 0;
     this._consecutiveRenderDispatches = 0;
     this._inFlight = 0;
     this._megaInFlight = 0;
+    this._speculativeInFlight = 0;
+    this._clearPumpTimer();
     this.device = newDevice;
     for (const job of jobsToFinish) {
       this._finishJobLifecycle(job);
@@ -1445,6 +1516,7 @@ class AsyncPipelineCache {
     this._drawPreemptions = 0;
     this._computeStarvationBoosts = 0;
     this._megaShaderCompiles = 0;
+    this._interCompileYields = 0;
     this._dedupedCount = 0;
     this._inFlightDedupedCount = 0;
     this._queuedDedupedCount = 0;
@@ -1509,6 +1581,10 @@ class AsyncPipelineCache {
       megaInFlight: { value: this._megaInFlight, enumerable: false, configurable: true },
       queuedMegaCount: { value: this._queuedMegaCount, enumerable: false, configurable: true },
       megaShaderCompiles: { value: this._megaShaderCompiles, enumerable: false, configurable: true },
+      maxSpeculativeConcurrent: { value: this._maxSpeculativeConcurrent, enumerable: false, configurable: true },
+      speculativeInFlight: { value: this._speculativeInFlight, enumerable: false, configurable: true },
+      interCompileYieldMs: { value: this._interCompileYieldMs, enumerable: false, configurable: true },
+      interCompileYields: { value: this._interCompileYields, enumerable: false, configurable: true },
       dedupedCount: { value: this._dedupedCount, enumerable: false, configurable: true },
       completedCount: { value: this._stats.compiled, enumerable: false, configurable: true },
       failedCount: { value: this._stats.failed, enumerable: false, configurable: true },
@@ -1565,6 +1641,10 @@ class AsyncPipelineCache {
       megaInFlight: this._megaInFlight,
       queuedMegaCount: this._queuedMegaCount,
       megaShaderCompiles: this._megaShaderCompiles,
+      maxSpeculativeConcurrent: this._maxSpeculativeConcurrent,
+      speculativeInFlight: this._speculativeInFlight,
+      interCompileYieldMs: this._interCompileYieldMs,
+      interCompileYields: this._interCompileYields,
       dedupedCount: this._dedupedCount,
       coalescedCompiles: this._coalescedCompiles,
       inFlightDedupedCount: this._inFlightDedupedCount,
@@ -1750,7 +1830,7 @@ class AsyncPipelineCache {
       this._coalescedCompiles += 1;
       this._queuedDedupedCount += 1;
       if (existing.job) {
-        if (isDrawnDemand) existing.job.drawn = true;
+        if (isDrawnDemand) this._markQueuedJobDrawn(existing.job);
         if (!existing.job.started && isMegaShader && !existing.job.isMegaShader) {
           this._markQueuedJobMega(existing.job, estimatedWgslBytes);
         }
@@ -1761,6 +1841,9 @@ class AsyncPipelineCache {
           if (this._promoteQueuedJob(existing.job, priority) && isDrawnDemand) {
             this._drawPreemptions += 1;
           }
+        }
+        if (!existing.job.started && isDemandJob(existing.job) && this._inFlight < this._concurrencyLimit) {
+          this._pump();
         }
       }
       return existing.promise;
@@ -1818,7 +1901,7 @@ class AsyncPipelineCache {
           this._coalescedCompiles += 1;
           entry.job = shared;
           shared.ids.add(id);
-          if (isDrawnDemand) shared.drawn = true;
+          if (isDrawnDemand) this._markQueuedJobDrawn(shared);
           if (shared.started) {
             this._inFlightDedupedCount += 1;
           } else {
@@ -1842,6 +1925,9 @@ class AsyncPipelineCache {
             }
             if (this._promoteQueuedJob(shared, priority) && isDrawnDemand) {
               this._drawPreemptions += 1;
+            }
+            if (isDemandJob(shared) && this._inFlight < this._concurrencyLimit) {
+              this._pump();
             }
           }
         }
@@ -1872,6 +1958,7 @@ class AsyncPipelineCache {
       _waiterSpecs: null,
       _lifecycleFinished: false,
       _countedMegaInFlight: false,
+      _countedSpeculativeInFlight: false,
       _heapIndex: -1,
     };
     entry.job = job;
@@ -2008,6 +2095,9 @@ class AsyncPipelineCache {
     if (top.isMegaShader && this._queuedMegaCount > 0) {
       this._queuedMegaCount -= 1;
     }
+    if (isDemandJob(top) && this._queuedDemandCount > 0) {
+      this._queuedDemandCount -= 1;
+    }
     if (heap.length === 0) {
       this._minPriorityHeap.length = 0;
     }
@@ -2037,6 +2127,9 @@ class AsyncPipelineCache {
     if (job.isMegaShader && this._queuedMegaCount > 0) {
       this._queuedMegaCount -= 1;
     }
+    if (isDemandJob(job) && this._queuedDemandCount > 0) {
+      this._queuedDemandCount -= 1;
+    }
     if (heap.length === 0) {
       this._minPriorityHeap.length = 0;
     }
@@ -2056,6 +2149,9 @@ class AsyncPipelineCache {
     if (job.isMegaShader) {
       this._queuedMegaCount += 1;
     }
+    if (isDemandJob(job)) {
+      this._queuedDemandCount += 1;
+    }
     if (promotedAhead) {
       this._priorityPromotions += 1;
       if (job.drawn) {
@@ -2064,6 +2160,21 @@ class AsyncPipelineCache {
     }
     if (this._queue.length > this._stats.peakQueueDepth) {
       this._stats.peakQueueDepth = this._queue.length;
+    }
+  }
+
+  _markQueuedJobDrawn(job) {
+    if (!job || job.drawn === true) return;
+    const wasDemand = isDemandJob(job);
+    job.drawn = true;
+    if (
+      !wasDemand &&
+      !job.started &&
+      job._heapIndex >= 0 &&
+      job._heapIndex < this._queue.length &&
+      this._queue[job._heapIndex] === job
+    ) {
+      this._queuedDemandCount += 1;
     }
   }
 
@@ -2087,6 +2198,7 @@ class AsyncPipelineCache {
     const currentIndex = job._heapIndex;
     if (currentIndex < 0 || currentIndex >= this._queue.length || this._queue[currentIndex] !== job) return false;
     const wasFairCompute = isFairComputeJob(job);
+    const wasDemand = isDemandJob(job);
     this._trackQueuedPriorityRemove(job.priority);
     job.priority = newPriority;
     this._trackQueuedPriorityAdd(newPriority);
@@ -2094,6 +2206,11 @@ class AsyncPipelineCache {
     if (wasFairCompute !== isNowFairCompute) {
       this._queuedFairComputeCount += isNowFairCompute ? 1 : -1;
       if (this._queuedFairComputeCount < 0) this._queuedFairComputeCount = 0;
+    }
+    const isNowDemand = isDemandJob(job);
+    if (wasDemand !== isNowDemand) {
+      this._queuedDemandCount += isNowDemand ? 1 : -1;
+      if (this._queuedDemandCount < 0) this._queuedDemandCount = 0;
     }
     this._heapSiftUp(currentIndex);
     this._priorityPromotions += 1;
@@ -2166,9 +2283,34 @@ class AsyncPipelineCache {
     return bestNonMega;
   }
 
+  _pickBestDemandJob(heap) {
+    let bestDemand = null;
+    for (let i = 0; i < heap.length; i += 1) {
+      const cand = heap[i];
+      if (!isDemandJob(cand)) continue;
+      if (cand.isMegaShader && this._inFlight > 0) continue;
+      if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) {
+        bestDemand = cand;
+      }
+    }
+    if (bestDemand === null) return null;
+    this._removeQueuedJob(bestDemand);
+    this._updateFairRenderCounter(bestDemand);
+    return bestDemand;
+  }
+
   _pickNextJob() {
     const heap = this._queue;
     if (heap.length === 0) return null;
+
+    if (this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
+      if (this._queuedDemandCount <= 0) return null;
+      const top = heap[0];
+      if (this._inFlight > 0 && top && isCriticalMegaJob(top)) {
+        return null;
+      }
+      return this._pickBestDemandJob(heap);
+    }
 
     if (this._queuedMegaCount > 0) {
       const top = heap[0];
@@ -2334,6 +2476,7 @@ class AsyncPipelineCache {
     if (!job || job._lifecycleFinished) return;
     job._lifecycleFinished = true;
     job._countedMegaInFlight = false;
+    job._countedSpeculativeInFlight = false;
     job.descriptor = null;
     job.fallbackDescriptor = null;
     job._waiterSpecs = null;
@@ -2414,7 +2557,54 @@ class AsyncPipelineCache {
     }
   }
 
+  _clearPumpTimer() {
+    if (this._pumpTimer !== null) {
+      const timer = this._pumpTimer;
+      this._pumpTimer = null;
+      if (typeof this._clearTimeoutFn === 'function') {
+        try {
+          this._clearTimeoutFn(timer);
+        } catch (_) {
+          // Ignore timer cancellation errors on shutdown.
+        }
+      }
+    }
+    this._pacingUntilMs = 0;
+  }
+
+  _computeInterCompileDelayMs(elapsedMs) {
+    const base = this._interCompileYieldMs;
+    const slow = this._slowCompileYieldMs;
+    if (base <= 0 && slow <= 0) return 0;
+    if (slow > base && elapsedMs >= this._slowCompileThresholdMs) {
+      return slow;
+    }
+    return base;
+  }
+
+  _schedulePacedPump(elapsedMs) {
+    const delayMs = this._computeInterCompileDelayMs(elapsedMs);
+    if (delayMs <= 0 || typeof this._setTimeoutFn !== 'function') {
+      this._pump();
+      return;
+    }
+    if (this._pumpTimer !== null) {
+      return;
+    }
+    const gen = this.generation;
+    this._pacingUntilMs = this._now() + delayMs;
+    this._interCompileYields += 1;
+    this._pumpTimer = this._setTimeoutFn(() => {
+      this._pumpTimer = null;
+      this._pacingUntilMs = 0;
+      if (gen !== this.generation) return;
+      this._pump();
+      this._checkIdle();
+    }, delayMs);
+  }
+
   _pump() {
+    if (this._pumpTimer !== null) return;
     while (this._inFlight < this._concurrencyLimit && this._megaInFlight === 0 && this._queue.length > 0) {
       const job = this._pickNextJob();
       if (!job) break;
@@ -2427,6 +2617,10 @@ class AsyncPipelineCache {
         this._maxQueueWaitMs = queueWaitMs;
       }
       this._inFlight += 1;
+      if (!isDemandJob(job)) {
+        job._countedSpeculativeInFlight = true;
+        this._speculativeInFlight += 1;
+      }
       if (job.isMegaShader) {
         job._countedMegaInFlight = true;
         this._megaInFlight += 1;
@@ -2509,6 +2703,12 @@ class AsyncPipelineCache {
         job._countedMegaInFlight = false;
         if (this._megaInFlight > 0) {
           this._megaInFlight -= 1;
+        }
+      }
+      if (job._countedSpeculativeInFlight) {
+        job._countedSpeculativeInFlight = false;
+        if (this._speculativeInFlight > 0) {
+          this._speculativeInFlight -= 1;
         }
       }
     }
@@ -2626,8 +2826,10 @@ class AsyncPipelineCache {
     }
 
     let slotReleased = false;
+    let settledElapsedMs = 0;
     try {
       const elapsedMs = Math.max(0, this._now() - job.startedAtMs);
+      settledElapsedMs = elapsedMs;
       this._lastCompileMs = elapsedMs;
       this._asyncCompileCount += 1;
       this._asyncCompileTotalMs += elapsedMs;
@@ -2673,6 +2875,12 @@ class AsyncPipelineCache {
             this._megaInFlight -= 1;
           }
         }
+        if (job._countedSpeculativeInFlight) {
+          job._countedSpeculativeInFlight = false;
+          if (this._speculativeInFlight > 0) {
+            this._speculativeInFlight -= 1;
+          }
+        }
       }
       if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
         if (error || job.ids.size === 0) this._dedupe.delete(job.dedupeMapKey);
@@ -2704,10 +2912,20 @@ class AsyncPipelineCache {
             this._megaInFlight -= 1;
           }
         }
+        if (job._countedSpeculativeInFlight) {
+          job._countedSpeculativeInFlight = false;
+          if (this._speculativeInFlight > 0) {
+            this._speculativeInFlight -= 1;
+          }
+        }
       }
       this._finishJobLifecycle(job);
       if (job.generation === this.generation) {
-        this._pump();
+        if (this._queue.length > 0 && this._computeInterCompileDelayMs(settledElapsedMs) > 0) {
+          this._schedulePacedPump(settledElapsedMs);
+        } else {
+          this._pump();
+        }
         this._checkIdle();
       }
     }

@@ -22,6 +22,10 @@
   const DEFAULT_MAX_FORCED_HEADROOM = 1;
   const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
   const DEFAULT_COMPUTE_STARVATION_MS = 500;
+  const DEFAULT_BROWSER_MAX_SPECULATIVE_CONCURRENT = 1;
+  const DEFAULT_BROWSER_INTER_COMPILE_YIELD_MS = 16;
+  const DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS = 48;
+  const DEFAULT_BROWSER_SLOW_COMPILE_THRESHOLD_MS = 100;
 
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
@@ -1156,6 +1160,41 @@
   }
 
   /**
+   * Apply browser-worker inter-compile macrotask pacing and speculative concurrency defaults
+   * onto `asyncCacheOpts` so 3D shader bursts leave Chrome's GPU process clean breathing windows
+   * to drain Present and mapAsync readbacks (preventing title watchdog 0x142215c40 traps) while
+   * keeping Node unit tests fast and synchronous unless explicitly overridden.
+   */
+  function applyWorkerAsyncCachePacing(asyncCacheOpts, options) {
+    if (!asyncCacheOpts || typeof asyncCacheOpts !== 'object') {
+      return asyncCacheOpts;
+    }
+    const opts = options && typeof options === 'object' ? options : null;
+    const isBrowser = !isNodeNonBrowserRuntime();
+    if (opts && opts.maxSpeculativeConcurrent !== undefined) {
+      asyncCacheOpts.maxSpeculativeConcurrent = opts.maxSpeculativeConcurrent;
+    } else if (isBrowser) {
+      asyncCacheOpts.maxSpeculativeConcurrent = DEFAULT_BROWSER_MAX_SPECULATIVE_CONCURRENT;
+    }
+    if (opts && opts.interCompileYieldMs !== undefined) {
+      asyncCacheOpts.interCompileYieldMs = opts.interCompileYieldMs;
+    } else if (isBrowser) {
+      asyncCacheOpts.interCompileYieldMs = DEFAULT_BROWSER_INTER_COMPILE_YIELD_MS;
+    }
+    if (opts && opts.slowCompileYieldMs !== undefined) {
+      asyncCacheOpts.slowCompileYieldMs = opts.slowCompileYieldMs;
+    } else if (isBrowser) {
+      asyncCacheOpts.slowCompileYieldMs = DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS;
+    }
+    if (opts && opts.slowCompileThresholdMs !== undefined) {
+      asyncCacheOpts.slowCompileThresholdMs = opts.slowCompileThresholdMs;
+    } else if (isBrowser) {
+      asyncCacheOpts.slowCompileThresholdMs = DEFAULT_BROWSER_SLOW_COMPILE_THRESHOLD_MS;
+    }
+    return asyncCacheOpts;
+  }
+
+  /**
    * Extract sanitized compile-gate telemetry from a processor or stats snapshot, or null.
    */
   function extractSanitizedCompileGateStats(processor, stats) {
@@ -1203,6 +1242,7 @@
     resolveCompileCapPolicy,
     resolveWorkerCompileCap,
     buildPipelineCacheInitOptions,
+    applyWorkerAsyncCachePacing,
     extractSanitizedCompileGateStats,
     CompileConcurrencyGate,
     createCompileConcurrencyGate,

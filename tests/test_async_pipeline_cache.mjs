@@ -1771,3 +1771,134 @@ test('#2419/#663: mega-shader (>= 512 KiB) deprioritization and strict two-way s
 
   assert.deepEqual(unhandledRejections, []);
 });
+
+test('AsyncPipelineCache: maxSpeculativeConcurrent caps speculative compiles while reserving slots for DEMAND/drawn pipelines', async () => {
+  const dev = createManualDevice('spec-cap');
+  const cache = new AsyncPipelineCache({
+    device: dev,
+    maxConcurrentCompiles: 3,
+    maxSpeculativeConcurrent: 1,
+  });
+
+  const p1 = cache.compileRenderPipeline('spec_1', { label: 'spec_1' });
+  const p2 = cache.compileRenderPipeline('spec_2', { label: 'spec_2' });
+  const p3 = cache.compileComputePipeline('spec_3', { label: 'spec_3' });
+
+  // Only 1 speculative compile runs at a time even though maxConcurrent is 3.
+  assert.equal(dev.calls.length, 1);
+  assert.equal(dev.calls[0].descriptor.label, 'spec_1');
+  assert.equal(cache.isAtCapacity(), true);
+  assert.equal(cache.getTelemetry().speculativeInFlight, 1);
+  assert.equal(cache.getTelemetry().maxSpeculativeConcurrent, 1);
+
+  // Promoting spec_2 on active draw immediately uses a reserved demand slot.
+  assert.equal(cache.promoteOnDraw('spec_2', 'render'), true);
+  assert.equal(dev.calls.length, 2);
+  assert.equal(dev.calls[1].descriptor.label, 'spec_2');
+  assert.equal(cache.getTelemetry().inFlightCount, 2);
+  assert.equal(cache.getTelemetry().speculativeInFlight, 1);
+
+  // Promoting actively-dispatched compute to HIGH (20) also uses the remaining demand slot.
+  assert.equal(cache.promote('spec_3', 20, 'compute'), true);
+  assert.equal(dev.calls.length, 3);
+  assert.equal(dev.calls[2].descriptor.label, 'spec_3');
+  assert.equal(cache.getTelemetry().inFlightCount, 3);
+
+  // Settle all three and verify speculative counter drains cleanly to 0.
+  dev.calls[0].resolve();
+  dev.calls[1].resolve();
+  dev.calls[2].resolve();
+  const res = await Promise.all([p1, p2, p3]);
+  assert.ok(res.every((r) => r.status === PIPELINE_STATUS.READY));
+  assert.equal(cache.getTelemetry().speculativeInFlight, 0);
+  assert.equal(cache.isAtCapacity(), false);
+  await cache.whenIdle();
+});
+
+test('AsyncPipelineCache: macrotask inter-compile pacing yields between compiles and cleans up timers on reset', async () => {
+  let fakeNow = 1000;
+  let nextTimerId = 1;
+  const scheduled = [];
+  const cleared = [];
+  const dev = createManualDevice('paced');
+  const cache = new AsyncPipelineCache({
+    device: dev,
+    maxConcurrentCompiles: 2,
+    maxSpeculativeConcurrent: 1,
+    interCompileYieldMs: 16,
+    slowCompileThresholdMs: 100,
+    slowCompileYieldMs: 48,
+    nowFn: () => fakeNow,
+    setTimeoutFn: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduled.push({ id, fn, ms, cancelled: false });
+      return id;
+    },
+    clearTimeoutFn: (id) => {
+      cleared.push(id);
+      const rec = scheduled.find((t) => t.id === id);
+      if (rec) rec.cancelled = true;
+    },
+  });
+
+  const p1 = cache.compileRenderPipeline('fast_1', { label: 'fast_1' });
+  const p2 = cache.compileRenderPipeline('slow_2', { label: 'slow_2' });
+  const p3 = cache.compileRenderPipeline('tail_3', { label: 'tail_3' });
+
+  assert.equal(dev.calls.length, 1);
+  // Fast compile (20 ms < 100 ms threshold) -> yields 16 ms instead of pumping synchronously.
+  fakeNow += 20;
+  dev.calls[0].resolve();
+  await p1;
+  await tick();
+
+  assert.equal(dev.calls.length, 1, 'next queued compile must wait for macrotask pacing timer');
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 16);
+  assert.equal(cache.isAtCapacity(), true);
+  assert.equal(cache.getTelemetry().interCompileYields, 1);
+
+  // Fire timer -> launches slow_2.
+  fakeNow += 16;
+  scheduled[0].fn();
+  assert.equal(dev.calls.length, 2);
+  assert.equal(dev.calls[1].descriptor.label, 'slow_2');
+
+  // Slow compile (250 ms >= 100 ms threshold) -> yields 48 ms.
+  fakeNow += 250;
+  dev.calls[1].resolve();
+  await p2;
+  await tick();
+
+  assert.equal(dev.calls.length, 2);
+  assert.equal(scheduled.length, 2);
+  assert.equal(scheduled[1].ms, 48);
+  assert.equal(cache.getTelemetry().interCompileYields, 2);
+
+  // reset() while pacing timer is pending must cancel timer cleanly and mark tail_3 stale.
+  cache.reset(null);
+  assert.deepEqual(cleared, [scheduled[1].id]);
+  assert.equal((await p3).status, PIPELINE_STATUS.STALE);
+  // Firing stale timer callback after reset is a safe no-op.
+  scheduled[1].fn();
+  assert.equal(dev.calls.length, 2);
+  await cache.whenIdle();
+});
+
+test('compile_concurrency_gate.applyWorkerAsyncCachePacing honors explicit overrides in Node', async () => {
+  const { default: gateMod } = await import('../web/workers/compile_concurrency_gate.js');
+  const defaultOpts = gateMod.applyWorkerAsyncCachePacing({}, {});
+  assert.equal(defaultOpts.interCompileYieldMs, undefined, 'Node tests keep synchronous default when unset');
+  assert.equal(defaultOpts.maxSpeculativeConcurrent, undefined);
+
+  const explicitOpts = gateMod.applyWorkerAsyncCachePacing({}, {
+    maxSpeculativeConcurrent: 1,
+    interCompileYieldMs: 16,
+    slowCompileYieldMs: 48,
+    slowCompileThresholdMs: 100,
+  });
+  assert.equal(explicitOpts.maxSpeculativeConcurrent, 1);
+  assert.equal(explicitOpts.interCompileYieldMs, 16);
+  assert.equal(explicitOpts.slowCompileYieldMs, 48);
+  assert.equal(explicitOpts.slowCompileThresholdMs, 100);
+});
