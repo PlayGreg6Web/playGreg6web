@@ -2106,7 +2106,7 @@ class WgpuCommandProcessor {
             }
             this._logDiagnostic(
               'warn',
-              `[wgpu_worker] GPU stall: op=asyncPipeline(${ev.kind}) durationMs=${Math.round(ev.elapsedMs)} id=${ev.id} failed=${Boolean(ev.failed)} retried=${Boolean(ev.retried)} frame=${this.frameCount}`
+              `[wgpu_worker] GPU stall: op=asyncPipeline(${ev.kind}) durationMs=${Math.round(ev.elapsedMs)} id=${ev.id} failed=${Boolean(ev.failed)} retried=${Boolean(ev.retried)} frame=${this.frameCount} shaders=${ev.shaders || '?'} wgslBytes=${ev.wgslBytes ?? '?'}`
             );
           },
         };

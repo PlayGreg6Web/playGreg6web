@@ -1982,6 +1982,15 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
                 bounded_threads, drain_json, gw_enabled, gw_pins, gpu_snap,
                 /*gpu_max_table_entries=*/4u);
         }
+        // GPU read-back gate (#2419): issued / completed / timed-out releases and ring positions.
+        if (const auto dev = playgta6::gpu::d3d12_xs_exports::current_device()) {
+            if (!json.empty() && json.back() == '}') {
+                json.pop_back();
+                json.append(",\"gpu_readback\":");
+                json.append(playgta6::gpu::d3d12_guest::readback_stats_json(dev->readbacks().stats()));
+                json.push_back('}');
+            }
+        }
         // Watched sections (BootConfig::section_open_va, #2419): only when configured; at most 64 rows.
         if (const std::string sections_raw = playgta6::guest::watched_sections_json();
             !sections_raw.empty() && !json.empty() && json.back() == '}') {

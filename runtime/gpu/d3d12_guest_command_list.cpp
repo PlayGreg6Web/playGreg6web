@@ -108,6 +108,7 @@ const char* work_name(Work w) {
     case Work::ReadbacksCompleted: return "readbacks_completed";
     case Work::ReadbackSignalsHeld: return "readback_signals_held";
     case Work::ReadbackTimeouts: return "readback_timeouts";
+    case Work::ReadbackTimeoutsReleased: return "readback_timeouts_released";
     case Work::MipClampedBinds: return "mip_clamped_binds";
     case Work::StorageViewsDepthUntwinned: return "storage_views_depth_untwinned";
     case Work::DepthTwinBindings: return "depth_twin_bindings";

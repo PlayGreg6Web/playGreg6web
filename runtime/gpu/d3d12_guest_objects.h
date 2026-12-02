@@ -694,14 +694,22 @@ struct DeviceOptions {
     bool defer_gpu_objects = true;
     // GPU -> CPU read-back (G66, d3d12_readback.h): copies into CPU-visible memory become
     // ReadbackBuffer / ReadbackTexture packets either way. With `gpu_readback_hold` a queue Signal
-    // issued after one is held until the consumer reports the bytes written (never released early;
-    // `gpu_readback_timeout_ms` only logs a warning per held signal). Default: on where a consumer answers (the browser build).
+    // issued after one is held until the consumer reports the bytes written or
+    // `gpu_readback_release_ms` passed (`gpu_readback_timeout_ms` only logs a warning per held signal). Default: on where a consumer answers (the browser build).
 #ifdef __EMSCRIPTEN__
     bool gpu_readback_hold = true;
 #else
     bool gpu_readback_hold = false;
 #endif
     uint32_t gpu_readback_timeout_ms = 250;
+    // #2419: a held signal still waiting after this long is released anyway (the title sees the
+    // bytes present so far) so a read-back the consumer never answers cannot park the title's render
+    // thread forever. 0: never (held until the consumer answers). PG6_READBACK_RELEASE_MS overrides.
+#ifdef __EMSCRIPTEN__
+    uint32_t gpu_readback_release_ms = 2000;
+#else
+    uint32_t gpu_readback_release_ms = 0;
+#endif
 };
 
 // One PresentX plane of the plain canvas composition (Device::present): its texture and the host
@@ -2149,6 +2157,7 @@ enum class Work : size_t {
     ReadbacksCompleted,
     ReadbackSignalsHeld,
     ReadbackTimeouts,
+    ReadbackTimeoutsReleased,  // held signals released after gpu_readback_release_ms without their bytes
     // G66 partly-held mip chains: sampled texture bindings emitted with their base mip level raised
     // to the first level the title holds (streamed in / mapped) or to the view's min-LOD clamp.
     MipClampedBinds,

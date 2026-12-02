@@ -25,10 +25,15 @@
 // not reported yet. A later read-back finishing first no longer completes (and frees the scratch
 // of) an earlier one whose copy is still in flight. Count-only consumers keep the old meaning.
 //
-// A held signal is only ever released by the consumer's completion: nothing is published before the
-// bytes landed. `timeout` is a diagnostic: a signal held longer logs a loud warning once and is
-// counted (ReadbackTimeouts), but stays held. Builds without a consumer construct the gate with
-// hold = false, so they never park.
+// By default a held signal is only ever released by the consumer's completion: nothing is published
+// before the bytes landed. `timeout` is a diagnostic: a signal held longer logs a loud warning once and
+// is counted (ReadbackTimeouts), but stays held. With set_release_on_timeout a signal held past the
+// release timeout is released anyway (#2419: a read-back the browser never answers parked the title's
+// render thread forever): the read-backs up to the one it waited for are written off (`abandoned`, a
+// seq watermark), so the signals behind them do not each wait the timeout again. Only the release
+// decision uses the watermark: ranges stay pending and their scratch alive until the consumer reports
+// each seq itself (per seq, #2419), so a late copy never lands in a freed buffer. Builds without a
+// consumer construct the gate with hold = false, so they never park.
 
 #include <algorithm>
 #include <array>
@@ -40,6 +45,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -111,6 +117,9 @@ public:
         uint64_t ranges_evicted = 0;       // oldest pending ranges dropped to enforce memory bounds
         uint64_t parked_overflows = 0;     // oldest parked signals released/dropped at max_parked_signals
         uint64_t timed_out_releases = 0;   // parked signals released after timeout (when release_on_timeout is on)
+        uint64_t abandoned = 0;            // read-backs written off by timed-out releases (total)
+        uint64_t abandoned_outstanding = 0;  // written off and still not reported by the consumer
+        uint64_t release_after_ms = 0;     // release timeout (0: release_on_timeout off)
         uint64_t clamped_ranges = 0;       // readback guest ranges clamped to prevent VA + bytes overflow
         bool per_seq = false;              // the consumer reports seqs (completion matched per seq)
         uint64_t reported_ahead = 0;       // counted completions not yet done because an earlier seq is outstanding
@@ -166,9 +175,10 @@ public:
     bool wait_for_slot(uint64_t seq, std::chrono::milliseconds max_wait, ReadbackSlot* out = nullptr);
 
     // When enabled (e.g. on Wasm64 where a stalled/lost GPU worker must not hang the guest render
-    // thread forever), parked signals exceeding `timeout` are released cleanly after logging.
-    // Default is false (diagnostic-only timeout).
-    void set_release_on_timeout(bool enabled);
+    // thread forever), parked signals held longer than `after` (<= 0: the diagnostic `timeout`) are
+    // released after logging, writing off the read-backs they waited for. Default is false
+    // (diagnostic-only timeout).
+    void set_release_on_timeout(bool enabled, std::chrono::milliseconds after = std::chrono::milliseconds(0));
     bool release_on_timeout() const;
 
     // Configures bounded pending-range count, pending byte budget, and parked signal cap
@@ -245,6 +255,11 @@ private:
         bool poller_running_ = false;
         bool release_on_timeout_ = false;
         bool per_seq_ = false;  // latched once the consumer set done_.consumer_reports_seq
+        std::chrono::milliseconds release_after_{0};
+        // Highest seq written off by a timed-out release: signals waiting only for read-backs up to
+        // it are released without the consumer's report (effective_done_locked). Never frees a range.
+        uint64_t abandoned_to_ = 0;
+        uint64_t abandoned_ = 0;
         std::chrono::milliseconds poller_idle_retire_timeout_{kDefaultPollerIdleRetireTimeout};
         uint64_t poller_timeout_gen_ = 0;
         uint64_t reset_gen_ = 0;
@@ -302,6 +317,9 @@ private:
     static uint64_t seq_prefix_locked(const State& st, uint64_t from);
     static void reset_seq_slots_locked(State& st, uint64_t base_seq);
     static uint64_t completed_locked(State& st);
+    // The consumer's `done`, or the write-off watermark when that is higher: what a signal's release
+    // is decided against. Never used to complete ranges.
+    static uint64_t effective_done_locked(State& st, uint64_t done);
     static size_t poll_state(State& st);
     // Ensures a live poller thread is running. Returns any previously retired poller thread handle
     // so the caller can join it outside state_->mutex_.
@@ -313,5 +331,8 @@ private:
     std::shared_ptr<State> state_;
     std::thread poller_;
 };
+
+// The gate's counters and ring positions as a JSON object (runtime diagnostics / boot report).
+std::string readback_stats_json(const ReadbackGate::Stats& s);
 
 }  // namespace playgta6::gpu::d3d12_guest

@@ -62,6 +62,7 @@ _SECTION_KEYS: frozenset[str] = frozenset(
         "live_threads",
         "worker_error",
         "workerError",
+        "gpu_readback",
         *_GPU_SECTION_KEYS,
     }
 )
@@ -541,6 +542,42 @@ def _summarize_blocked_sync(raw: Any) -> dict[str, Any] | None:
     if len(entries) > MAX_BLOCKED_SYNC:
         out["all"] = entries[:MAX_BLOCKED_ALL]
     return out
+
+
+_GPU_READBACK_KEYS: tuple[str, ...] = (
+    "issued",
+    "completed",
+    "pending",
+    "pending_high_water",
+    "signals_held",
+    "signals_pending",
+    "timeouts",
+    "readback_timeouts_released",
+    "abandoned",
+    "abandoned_outstanding",
+    "release_after_ms",
+    "ring_capacity",
+    "ring_issue_slot",
+    "ring_done_slot",
+    "ring_overflows",
+    "ranges_evicted",
+    "parked_overflows",
+)
+
+
+def _summarize_gpu_readback(raw: Any) -> dict[str, Any] | None:
+    """GPU read-back gate (runtime `gpu_readback`, #2419): counters, timed-out releases, ring positions."""
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    for key in _GPU_READBACK_KEYS:
+        val = _coerce_non_neg_int(raw.get(key))
+        if val is not None:
+            out[key] = val
+    holding = _coerce_bool(raw.get("holding"))
+    if holding is not None:
+        out["holding"] = holding
+    return out or None
 
 
 def _summarize_watched_sections(raw: Any) -> dict[str, Any] | None:
@@ -1559,6 +1596,10 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
         if watched_sections is not None:
             summary["watched_sections"] = watched_sections
 
+        gpu_readback = _summarize_gpu_readback(raw.get("gpu_readback"))
+        if gpu_readback is not None:
+            summary["gpu_readback"] = gpu_readback
+
         raw_live = raw.get("live_threads")
         if raw_live is None and isinstance(raw.get("threads"), list):
             raw_live = raw.get("threads")
@@ -1732,6 +1773,18 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
                 body.append(f"  blocked_sync: total={total}")
         else:
             body.append(f"  blocked_sync: total={total}")
+
+    rb = summary.get("gpu_readback")
+    if isinstance(rb, Mapping) and rb:
+        body.append(
+            "  gpu_readback: "
+            f"issued={rb.get('issued', 0)}, completed={rb.get('completed', 0)}, "
+            f"pending={rb.get('pending', 0)} (peak {rb.get('pending_high_water', 0)}), "
+            f"signals_pending={rb.get('signals_pending', 0)}, timeouts={rb.get('timeouts', 0)}, "
+            f"readback_timeouts_released={rb.get('readback_timeouts_released', 0)}, "
+            f"abandoned={rb.get('abandoned', 0)} (outstanding {rb.get('abandoned_outstanding', 0)}), "
+            f"ring={rb.get('ring_done_slot', 0)}..{rb.get('ring_issue_slot', 0)}/{rb.get('ring_capacity', 0)}"
+        )
 
     ws = summary.get("watched_sections")
     if isinstance(ws, Mapping) and ws:

@@ -251,6 +251,13 @@ std::u16string PrivateData::name() const {
 Device::Device(DeviceOptions options) : options_(std::move(options)) {
     readback_gate_ = std::make_unique<ReadbackGate>(options_.gpu_readback_hold,
                                                     std::chrono::milliseconds(options_.gpu_readback_timeout_ms));
+    uint32_t readback_release_ms = options_.gpu_readback_release_ms;
+    if (const char* env = std::getenv("PG6_READBACK_RELEASE_MS"); env != nullptr && env[0] != '\0') {
+        readback_release_ms = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+    }
+    if (readback_release_ms != 0) {
+        readback_gate_->set_release_on_timeout(true, std::chrono::milliseconds(readback_release_ms));
+    }
     // The title creates constant-buffer views at 16-byte aligned addresses and sizes (Xbox; PC
     // D3D12 requires 256).
     heaps_.set_cbv_alignment(16);

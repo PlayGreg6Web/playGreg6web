@@ -448,6 +448,28 @@ class TestBlockedWaitOriginAndWatchedSections(unittest.TestCase):
         self.assertIn("long_open=[tid=72 291000ms from sub_140CC44B0+0x60]", digest)
 
 
+class TestGpuReadbackSection(unittest.TestCase):
+    """#2419: the runtime's read-back gate counters reach the summary and the digest."""
+
+    def test_gpu_readback_summary_and_digest(self):
+        diag = {
+            "gpu_readback": {
+                "issued": 900, "completed": 897, "pending": 3, "pending_high_water": 12,
+                "signals_pending": 0, "timeouts": 4, "readback_timeouts_released": 1, "abandoned": 2,
+                "abandoned_outstanding": 2, "release_after_ms": 2000, "ring_capacity": 256,
+                "ring_issue_slot": 132, "ring_done_slot": 129, "holding": True, "junk": "x",
+            },
+        }
+        summary = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": diag})
+        rb = summary["gpu_readback"]
+        self.assertEqual(rb["readback_timeouts_released"], 1)
+        self.assertTrue(rb["holding"])
+        self.assertNotIn("junk", rb)
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("gpu_readback: issued=900, completed=897, pending=3 (peak 12)", digest)
+        self.assertIn("readback_timeouts_released=1, abandoned=2 (outstanding 2), ring=129..132/256", digest)
+
+
 class TestStrictSanitization(unittest.TestCase):
     def test_host_paths_unc_posix_and_username_redacted_in_summary_and_digest(self):
         fake_user = "secretdeveloper42"

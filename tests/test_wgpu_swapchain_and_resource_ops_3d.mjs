@@ -1089,6 +1089,7 @@ test('onDeviceLost(), reset(), recover(), and throwing destroy() release all GPU
     textures: new Map(),
     _recordedReadbacks: [],
     readbackStats: { requested: 0, delivered: 0, failed: 0, bytes: 0 },
+    _guestMemory: new ArrayBuffer(64),
   };
   const pc = { encoder: createMockEncoder(), endPass() {} };
   for (let i = 0; i < MAX_PENDING_READBACKS + 5; i += 1) {
@@ -1103,6 +1104,10 @@ test('onDeviceLost(), reset(), recover(), and throwing destroy() release all GPU
     });
   }
   assert.equal(fakeHost._recordedReadbacks.length, MAX_PENDING_READBACKS);
+  // #2419: an evicted read-back still advances its completion counter (as a failed one).
+  assert.equal(new Uint32Array(fakeHost._guestMemory, 0, 1)[0], 5);
+  assert.equal(fakeHost.readbackStats.failed, 5);
+  assert.equal(fakeHost.readbackStats.evicted, 5);
 
   // Populate probe buffer + scratch refs and call onDeviceLost()
   const probeBuf = surface.ensureSwapchainProbeBuffer(surface);

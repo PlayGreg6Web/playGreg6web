@@ -309,6 +309,12 @@ uint64_t ReadbackGate::completed_locked(State& st) {
     return done;
 }
 
+uint64_t ReadbackGate::effective_done_locked(State& st, uint64_t done) {
+    // A watermark, not a count: with per-seq completion `done` can jump over several late seqs at
+    // once, which must not push the release decision past what was actually written off.
+    return std::max(done, st.abandoned_to_);
+}
+
 bool ReadbackGate::is_complete(uint64_t seq) const {
     if (seq == 0) {
         return true;
@@ -405,11 +411,12 @@ bool ReadbackGate::wait_for_slot(uint64_t seq, std::chrono::milliseconds max_wai
     }
 }
 
-void ReadbackGate::set_release_on_timeout(bool enabled) {
+void ReadbackGate::set_release_on_timeout(bool enabled, std::chrono::milliseconds after) {
     State& st = *state_;
     {
         std::lock_guard<std::mutex> lock(st.mutex_);
         st.release_on_timeout_ = enabled;
+        st.release_after_ = after.count() > 0 ? after : std::chrono::milliseconds(0);
         ++st.wake_gen_;
     }
     st.cv_.notify_all();
@@ -447,6 +454,7 @@ size_t ReadbackGate::reset(bool release_parked) {
         st.seen_ = 0;
         st.reported_seen_ = 0;
         st.pending_bytes_ = 0;
+        st.abandoned_to_ = 0;
         st.fast_done_last_.store(0u, std::memory_order_release);
         st.fast_issued_.store(0u, std::memory_order_release);
         st.fast_reconciled_.store(0u, std::memory_order_release);
@@ -560,7 +568,7 @@ bool ReadbackGate::park(std::function<void()> release) {
         // Preserve strict global FIFO signal order: if another thread (or an outer frame) is still
         // invoking earlier released callbacks, park behind it so the active drainer runs this signal
         // strictly after the earlier callbacks complete.
-        if (!st.releasing_ && st.parked_.empty() && completed_locked(st) >= st.issued_) {
+        if (!st.releasing_ && st.parked_.empty() && effective_done_locked(st, completed_locked(st)) >= st.issued_) {
             return false;
         }
         // Bound parked signal queue memory under extreme stalls by releasing the oldest parked
@@ -615,7 +623,10 @@ size_t ReadbackGate::poll_state(State& st) {
         ready.clear();
         bool log_timeout = false;
         bool released_on_timeout = false;
-        const uint64_t done = completed_locked(st);
+        uint64_t written_off = 0;
+        const uint64_t consumer_done = completed_locked(st);
+        uint64_t done = effective_done_locked(st, consumer_done);
+        const auto release_after = st.release_after_.count() > 0 ? st.release_after_ : st.timeout_;
         if (!st.parked_.empty()) {
             const auto now = std::chrono::steady_clock::now();
             while (!st.parked_.empty()) {
@@ -628,10 +639,17 @@ size_t ReadbackGate::poll_state(State& st) {
                         count_work(Work::ReadbackTimeouts);
                         log_timeout = true;
                     }
-                    if (st.release_on_timeout_ && timed_out) {
+                    if (st.release_on_timeout_ && timeout_elapsed(now, p.at, release_after)) {
+                        // Write off the read-backs this signal waits for: the signals queued behind
+                        // the same read-backs follow at once instead of each waiting the timeout.
+                        written_off += p.needed - done;
+                        st.abandoned_to_ = std::max(st.abandoned_to_, p.needed);
+                        st.abandoned_ += p.needed - done;
+                        done = p.needed;
                         ready.push_back(std::move(p.release));
                         st.parked_.pop_front();
                         ++st.timed_out_releases_;
+                        count_work(Work::ReadbackTimeoutsReleased);
                         released_on_timeout = true;
                         continue;
                     }
@@ -651,15 +669,28 @@ size_t ReadbackGate::poll_state(State& st) {
             break;
         }
         const int64_t timeout_ms = st.timeout_.count();
+        const int64_t release_ms = release_after.count();
+        const bool release_armed = st.release_on_timeout_;
+        const uint64_t issued_now = st.issued_;
+        const uint64_t ring_capacity = st.ring_capacity_;
+        const uint64_t abandoned_total = st.abandoned_;
+        const uint64_t released_total = st.timed_out_releases_;
         lock.unlock();
-        if (log_timeout) {
-            if (released_on_timeout) {
-                os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(timeout_ms) +
-                        " ms; releasing guarding fence to prevent guest render thread hang");
-            } else {
-                os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(timeout_ms) +
-                        " ms; the guarding fence stays unsignalled (consumer stalled or present-bound?)");
-            }
+        if (log_timeout && !released_on_timeout) {
+            os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(timeout_ms) + " ms; " +
+                    (release_armed ? "the guarding fence is released after " + std::to_string(release_ms) +
+                                         " ms if it stays missing"
+                                   : std::string("the guarding fence stays unsignalled (consumer stalled or present-bound?)")) +
+                    " (issued " + std::to_string(issued_now) + ", consumer completed " +
+                    std::to_string(consumer_done) + ")");
+        }
+        if (released_on_timeout) {
+            os::log("d3d12_xs: WARNING GPU read-back not completed after " + std::to_string(release_ms) +
+                    " ms; released the guarding fence with the bytes present so far (" + std::to_string(written_off) +
+                    " read-backs written off; issued " + std::to_string(issued_now) + ", consumer completed " +
+                    std::to_string(consumer_done) + ", ring slot " + std::to_string(issued_now % ring_capacity) + "/" +
+                    std::to_string(ring_capacity) + ", readback_timeouts_released " + std::to_string(released_total) +
+                    ", abandoned " + std::to_string(abandoned_total) + ")");
         }
         for (auto& r : ready) {
             if (r) {
@@ -810,6 +841,12 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.ranges_evicted = st.ranges_evicted_;
     s.parked_overflows = st.parked_overflows_;
     s.timed_out_releases = st.timed_out_releases_;
+    s.abandoned = st.abandoned_;
+    s.abandoned_outstanding = st.abandoned_to_ > done ? (st.abandoned_to_ - done) : 0u;
+    s.release_after_ms =
+        st.release_on_timeout_
+            ? static_cast<uint64_t>((st.release_after_.count() > 0 ? st.release_after_ : st.timeout_).count())
+            : 0u;
     s.clamped_ranges = st.clamped_ranges_;
     s.per_seq = st.per_seq_;
     const uint64_t counted =
@@ -820,6 +857,43 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.completed_by_kind = st.completed_by_kind_;
     s.bytes_by_kind = st.bytes_by_kind_;
     return s;
+}
+
+std::string readback_stats_json(const ReadbackGate::Stats& s) {
+    std::string out;
+    out.reserve(512);
+    auto field = [&out](const char* name, uint64_t v) {
+        if (out.size() > 1) {
+            out.push_back(',');
+        }
+        out.push_back('"');
+        out.append(name);
+        out.append("\":");
+        out.append(std::to_string(v));
+    };
+    out.push_back('{');
+    field("issued", s.issued);
+    field("completed", s.completed);
+    field("pending", s.pending);
+    field("pending_high_water", s.pending_high_water);
+    field("bytes", s.bytes);
+    field("signals_held", s.signals_held);
+    field("signals_pending", s.signals_pending);
+    field("timeouts", s.timeouts);
+    field("readback_timeouts_released", s.timed_out_releases);
+    field("abandoned", s.abandoned);
+    field("abandoned_outstanding", s.abandoned_outstanding);
+    field("release_after_ms", s.release_after_ms);
+    field("ring_capacity", s.ring_capacity);
+    field("ring_issue_slot", s.ring_capacity != 0 ? s.issued % s.ring_capacity : 0u);
+    field("ring_done_slot", s.ring_capacity != 0 ? s.completed % s.ring_capacity : 0u);
+    field("ring_overflows", s.ring_overflows);
+    field("ranges_evicted", s.ranges_evicted);
+    field("parked_overflows", s.parked_overflows);
+    out.append(",\"holding\":");
+    out.append(s.holding ? "true" : "false");
+    out.push_back('}');
+    return out;
 }
 
 bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {

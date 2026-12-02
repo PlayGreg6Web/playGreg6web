@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -510,6 +511,85 @@ void test_readback_bounds_timeout_and_reset_safety() {
         CHECK(gate.stats().signals_pending == 0);
     }
 }
+
+// #2419: a read-back the consumer never answers must not park the title's fence forever. With a
+// release timeout the held signal is released, the read-backs it waited for are written off (the
+// signals behind them follow without another timeout), the write-off shrinks as late completions
+// arrive, and a read-back answered in time keeps the normal path (no timed-out release).
+void test_readback_release_after_timeout_writes_off() {
+    auto wait_until = [](auto pred, std::chrono::milliseconds limit = std::chrono::milliseconds(3000)) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5));
+    gate.set_release_on_timeout(true, std::chrono::milliseconds(40));
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+
+    // Normal path: answered within the release timeout -> released by completion.
+    gate.issue64(0, 8);
+    std::atomic<int> normal{0};
+    CHECK(gate.park([&] { normal.fetch_add(1); }));
+    done->fetch_add(1, std::memory_order_release);
+    gate.notify();
+    CHECK(wait_until([&] { return normal.load() == 1; }));
+    CHECK(gate.stats().timed_out_releases == 0);
+
+    // Two read-backs never answered: the signal is released after ~40 ms, not before.
+    gate.issue64(0, 8);
+    gate.issue64(0, 8);
+    std::atomic<int> stuck{0};
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(gate.park([&] { stuck.fetch_add(1); }));
+    CHECK(wait_until([&] { return stuck.load() == 1; }));
+    const auto held_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(held_ms >= 30);
+    d3d12_guest::ReadbackGate::Stats st = gate.stats();
+    CHECK(st.timed_out_releases == 1);
+    CHECK(st.abandoned == 2);
+    CHECK(st.abandoned_outstanding == 2);
+    CHECK(st.release_after_ms == 40);
+    CHECK(st.signals_pending == 0);
+    // A later signal behind the same written-off read-backs is not held again.
+    CHECK(!gate.park([] {}));
+
+    // A new read-back still holds its signal until it is answered itself: the written-off ones
+    // landing late (counted first, stream order) do not release it.
+    gate.issue64(0, 8);
+    std::atomic<int> fresh{0};
+    CHECK(gate.park([&] { fresh.fetch_add(1); }));
+    done->fetch_add(2, std::memory_order_release);
+    gate.notify();
+    gate.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(fresh.load() == 0);
+    CHECK(gate.stats().abandoned_outstanding == 0);
+    done->fetch_add(1, std::memory_order_release);
+    gate.notify();
+    CHECK(wait_until([&] { return fresh.load() == 1; }));
+
+    CHECK(gate.completed_count() == 4);
+    gate.poll();
+    st = gate.stats();
+    CHECK(st.pending == 0);
+    CHECK(st.timed_out_releases == 1);
+
+    const std::string json = d3d12_guest::readback_stats_json(st);
+    CHECK(json.find("\"readback_timeouts_released\":1") != std::string::npos);
+    CHECK(json.find("\"issued\":4") != std::string::npos);
+    CHECK(json.find("\"ring_issue_slot\":4") != std::string::npos);
+    CHECK(json.front() == '{' && json.back() == '}');
+
+    // reset() clears the write-off.
+    gate.reset();
+    CHECK(gate.stats().abandoned_outstanding == 0);
+}
 }  // namespace
 
 int main() {
@@ -521,6 +601,7 @@ int main() {
     test_readback_gate_fast_paths_and_ring_wrap();
     test_readback_poller_idle_retirement();
     test_readback_bounds_timeout_and_reset_safety();
+    test_readback_release_after_timeout_writes_off();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -612,6 +612,30 @@ function defaultNow() {
  * @param {unknown} err
  * @returns {Error}
  */
+/**
+ * #2419: names the shaders of a pipeline descriptor for compile-stall logs, as
+ * `vs=<hash>:<wgslBytes>,fs=...` from the `__pg6Shader` tag the worker puts on pack shader modules
+ * ('?' when untagged), plus their total WGSL size.
+ */
+function describeDescriptorShaders(descriptor) {
+  if (!descriptor || typeof descriptor !== 'object') return { shaders: null, wgslBytes: null };
+  const parts = [];
+  let wgslBytes = 0;
+  let known = false;
+  for (const [stage, key] of [['vs', 'vertex'], ['fs', 'fragment'], ['cs', 'compute']]) {
+    const mod = descriptor[key] && descriptor[key].module;
+    if (!mod) continue;
+    const tag = mod.__pg6Shader;
+    const bytes = tag && Number.isFinite(tag.bytes) ? tag.bytes : null;
+    if (bytes !== null) {
+      wgslBytes += bytes;
+      known = true;
+    }
+    parts.push(`${stage}=${(tag && tag.hash) || '?'}:${bytes !== null ? bytes : '?'}`);
+  }
+  return { shaders: parts.length ? parts.join(',') : null, wgslBytes: known ? wgslBytes : null };
+}
+
 function toError(err) {
   if (err instanceof Error) return err;
   if (err && typeof err === 'object' && typeof err.message === 'string') {
@@ -2199,6 +2223,9 @@ class AsyncPipelineCache {
 
   _issue(job, descriptor) {
     const device = this.device;
+    const described = describeDescriptorShaders(descriptor);
+    job.shaders = described.shaders;
+    job.wgslBytes = described.wgslBytes;
     const method = DEVICE_METHODS[job.kind].async;
     let promise;
     if (!device || typeof device[method] !== 'function') {
@@ -2268,6 +2295,8 @@ class AsyncPipelineCache {
           retried: job.retried,
           failed: !!error,
           generation: this.generation,
+          shaders: job.shaders || null,
+          wgslBytes: job.wgslBytes ?? null,
         });
       }
       if (job.generation !== this.generation) {

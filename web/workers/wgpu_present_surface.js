@@ -2661,16 +2661,19 @@
     recordReadbackCopy(host, pc, req) {
       pc.endPass();
       if (host._recordedReadbacks.length >= MAX_PENDING_READBACKS) {
+        // #2419: the runtime counts every read-back; one dropped without its completion would park
+        // the fence behind it until the runtime's release timeout. Complete it as failed instead.
         const evicted = host._recordedReadbacks.shift();
-        if (evicted && evicted.staging) {
-          defaultSafeDestroy(evicted.staging);
-          evicted.staging = null;
-          evicted.layout = null;
-        }
-        // Never mapped, so nothing writes it any more: report it done (failed).
         if (evicted) {
-          deliverReadback(host._guestMemory, evicted.req, null);
-          host.readbackStats.failed += 1;
+          if (evicted.staging) {
+            defaultSafeDestroy(evicted.staging);
+            evicted.staging = null;
+            evicted.layout = null;
+          }
+          this.failReadback(host, evicted.req);
+          if (host.readbackStats) {
+            host.readbackStats.evicted = (host.readbackStats.evicted || 0) + 1;
+          }
         }
       }
       const entry = { req, staging: null, layout: null };
@@ -2720,7 +2723,13 @@
         const finish = (pieces) => {
           if (finished) return;
           finished = true;
-          const ok = deliverReadback(host._guestMemory, entry.req, pieces);
+          let ok = false;
+          try {
+            ok = deliverReadback(host._guestMemory, entry.req, pieces);
+          } catch (_) {
+            // A bad destination must still advance the completion counter.
+            deliverReadback(host._guestMemory, entry.req, null);
+          }
           if (ok) {
             host.readbackStats.delivered += 1;
             host.readbackStats.bytes += entry.req.size;
@@ -2751,7 +2760,7 @@
               if (typeof host._recordOpValidationError === 'function') {
                 host._recordOpValidationError('Readback', err);
               }
-              if (pieces === null) finish(null);
+              finish(null);
             }
             try {
               staging.unmap();
@@ -2774,12 +2783,27 @@
       }
     }
 
+    /** #2419: completes a read-back that will never be copied (no bytes) so its count advances. */
+    failReadback(host, req) {
+      if (!req) return;
+      try {
+        deliverReadback(host && host._guestMemory, req, null);
+      } catch (_) {
+        // Memory gone (teardown): nothing waits any more.
+      }
+      if (host && host.readbackStats) {
+        host.readbackStats.failed += 1;
+      }
+    }
+
     destroyPendingReadbacks(host, safeDestroy = defaultSafeDestroy) {
       const target = host || this;
       const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
       if (Array.isArray(target._recordedReadbacks) && target._recordedReadbacks.length > 0) {
         for (let i = 0; i < target._recordedReadbacks.length; i += 1) {
-          destroyFn(target._recordedReadbacks[i] && target._recordedReadbacks[i].staging);
+          const entry = target._recordedReadbacks[i];
+          destroyFn(entry && entry.staging);
+          if (entry) this.failReadback(target, entry.req);
         }
         target._recordedReadbacks = [];
       }

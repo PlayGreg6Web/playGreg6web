@@ -4361,6 +4361,17 @@
         if (processor._gpuStallWarnMs > 0) {
           processor._maybeWarnGpuStall('createShaderModule', shaderStallStartMs, shaderStallHash);
         }
+        // #2419: pipeline compile stalls name the shaders (pack hash + WGSL size) they waited on.
+        if (module && typeof module === 'object') {
+          try {
+            Object.defineProperty(module, '__pg6Shader', {
+              value: { hash: shaderStallHash, bytes: codeBytes },
+              configurable: true,
+            });
+          } catch (_) {
+            // Non-extensible module objects (test doubles): stall logs show '?'.
+          }
+        }
         const isPrevalidatedShader =
           entry.source === 'pack' || entry.source === 'builtin' || entry.source === 'fallback';
         const shouldInspectCompilationInfo =
