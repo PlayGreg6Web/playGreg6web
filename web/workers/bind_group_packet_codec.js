@@ -2084,7 +2084,7 @@
         remappedAliasDesc = buildRemappedAliasDesc(effectiveBgId, autoBgl, wgslBindings, entries, false);
       }
     } catch (err) {
-      handler.telemetry.bindGroupValidationFallbacks += 1;
+      countBindGroupFallback(handler, 'remap_create_failed');
       usedDummy = true;
       usedAllDummyFallback = true;
       const errDetail =
@@ -2992,7 +2992,7 @@
         remappedAliasDesc = buildRemappedAliasDesc(effectiveBgId, autoBgl, resolvedBindings, entries, false);
       }
     } catch (err) {
-      handler.telemetry.bindGroupValidationFallbacks += 1;
+      countBindGroupFallback(handler, 'remap_create_failed');
       usedDummy = true;
       usedAllDummyFallback = true;
       const errDetail =
@@ -3251,7 +3251,7 @@
             );
             return { buffer: paddedBuf, offset: 0, size: neededMin };
           }
-          handler.telemetry.bindGroupValidationFallbacks += 1;
+          countBindGroupFallback(handler, 'remap_buffer_undersized');
           handler._remapLastUsedDummy = true;
           handler._recordTelemetryWarningOnce(
             `remap-buffer-undersized:${effectiveBgId}:${r.binding}:${neededMin}`,
@@ -3766,6 +3766,14 @@
     }
   }
 
+  // bindGroupValidationFallbacks with a per-cause breakdown (#2419: which substitutions dominate a run).
+  function countBindGroupFallback(handler, reason) {
+    const t = handler.telemetry;
+    t.bindGroupValidationFallbacks += 1;
+    if (!t.bindGroupValidationFallbackReasons) t.bindGroupValidationFallbackReasons = Object.create(null);
+    t.bindGroupValidationFallbackReasons[reason] = (t.bindGroupValidationFallbackReasons[reason] || 0) + 1;
+  }
+
   function dummyResource(handler, layoutEntry, ownerKey = '') {
     if (layoutEntry.buffer) {
       const rawMin =
@@ -3785,7 +3793,9 @@
       // #1977/#1892 parity: split writable 'storage' dummy buffers from read-only/uniform dummy
       // buffers so null RT arena slots (17..19) or SM 6.6 UAVs never alias read-only/uniform
       // bindings in the same pass (which Dawn rejects as a buffer usage-scope conflict).
-      const accessTag = isWritableStorage ? 'rw' : 'ro';
+      // Writable dummies are also keyed by binding: two null UAVs of one group sharing a buffer are
+      // writable storage aliasing (Dawn rejects the dispatch and the whole submit).
+      const accessTag = isWritableStorage ? `rw:${layoutEntry.binding}` : 'ro';
       const key = `buffer:${accessTag}:${size}`;
       let entry = handler.dummies.get(key);
       if (entry && (!entry.buffer || entry.buffer.destroyed === true)) {
@@ -4275,7 +4285,7 @@
         }
       }
       if (!layoutEntry && Array.isArray(record.entries)) {
-        handler.telemetry.bindGroupValidationFallbacks += 1;
+        countBindGroupFallback(handler, 'extra_binding');
         handler._recordTelemetryWarningOnce(
           `bg-extra-binding:${layoutId}:${effectiveBinding}`,
           `bind group ${id}: skipping binding ${effectiveBinding} not declared in layout ${layoutId}`
@@ -4285,7 +4295,7 @@
       if (isBindingArrayBg && layoutEntry) {
         const maxArraySize = layoutEntry.bindingArraySize >= 1 ? layoutEntry.bindingArraySize : 1;
         if (arrayIndex >= maxArraySize) {
-          handler.telemetry.bindGroupValidationFallbacks += 1;
+          countBindGroupFallback(handler, 'array_oob');
           handler._recordTelemetryWarningOnce(
             `bg-array-oob:${layoutId}:${binding}:${arrayIndex}`,
             `bind group ${id}: skipping binding ${binding} arrayIndex ${arrayIndex} >= bindingArraySize ${maxArraySize}`
@@ -4430,7 +4440,7 @@
             offsetAlignment > 1 &&
             bufOffset % offsetAlignment !== 0
           ) {
-            handler.telemetry.bindGroupValidationFallbacks += 1;
+            countBindGroupFallback(handler, 'buffer_unaligned_offset');
             handler._recordTelemetryWarningOnce(
               `bg-buffer-unaligned-offset:${layoutId}:${effectiveBinding}:${offsetAlignment}`,
               `bind group ${id}: binding ${effectiveBinding} offset ${bufOffset} not aligned to ${offsetAlignment}B; using dummy buffer`
@@ -4439,7 +4449,7 @@
             entryUsedDummy = true;
           } else if (bufferSize !== null && bufOffset >= bufferSize) {
             if (layoutEntry) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'buffer_oob');
               handler._recordTelemetryWarningOnce(
                 `bg-buffer-oob:${layoutId}:${binding}`,
                 `bind group ${id}: binding ${binding} offset ${bufOffset} exceeds buffer size ${bufferSize}; using dummy buffer`
@@ -4539,7 +4549,7 @@
               }
             }
             if (undersizedForLayout) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'buffer_undersized');
               entryResource = handler._dummyResource(layoutEntry);
               entryUsedDummy = true;
             } else if (zeroPaddedBuffer) {
@@ -4561,7 +4571,7 @@
                 entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry, false);
                 entryUsedDummy = true;
               } else if (bufferUsageMismatch) {
-                handler.telemetry.bindGroupValidationFallbacks += 1;
+                countBindGroupFallback(handler, 'buffer_usage_mismatch');
                 handler._recordTelemetryWarningOnce(
                   `bg-buffer-usage-mismatch:${layoutId}:${binding}:${bufLayoutType}`,
                   `bind group ${id}: binding ${binding} buffer usage 0x${bufferUsage.toString(16)} lacks required ${bufLayoutType} usage; using dummy buffer`
@@ -4689,7 +4699,7 @@
               resolvedStorage &&
               (!resolvedStorage.supportsStorageBinding || !resolvedStorage.storageFormat)
             ) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'storage_format_unsupported');
               handler._recordTelemetryWarningOnce(
                 `bg-storage-format-unsupported:${texFormat}:${binding}`,
                 `bind group ${id}: binding ${binding} storageTexture format ${texFormat} unsupported${
@@ -4699,7 +4709,7 @@
               entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             } else if (textureMultisampled === true) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'storage_multisampled');
               handler._recordTelemetryWarningOnce(
                 `bg-storage-multisampled:${layoutId}:${effectiveBinding}`,
                 `bind group ${id}: binding ${effectiveBinding} multisampled texture cannot bind as storageTexture; substituting dummy storage texture`
@@ -4710,7 +4720,7 @@
               textureUsage !== null &&
               (textureUsage & GPU_TEXTURE_USAGE_STORAGE_BINDING) === 0
             ) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'storage_usage_mismatch');
               handler._recordTelemetryWarningOnce(
                 `bg-storage-usage-mismatch:${layoutId}:${effectiveBinding}`,
                 `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks STORAGE_BINDING; substituting dummy storage texture`
@@ -4726,7 +4736,7 @@
                 effectiveStorageFormat &&
                 effectiveStorageFormat !== expectedStorageFormat
               ) {
-                handler.telemetry.bindGroupValidationFallbacks += 1;
+                countBindGroupFallback(handler, 'storage_format_mismatch');
                 handler._recordTelemetryWarningOnce(
                   `bg-storage-format-mismatch:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageFormat}`,
                   `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} mismatches layout ${expectedStorageFormat}; substituting dummy storage texture`
@@ -4737,7 +4747,7 @@
                 effectiveStorageFormat &&
                 !isStorageAccessCompatible(effectiveStorageFormat, expectedStorageAccess, handler.device)
               ) {
-                handler.telemetry.bindGroupValidationFallbacks += 1;
+                countBindGroupFallback(handler, 'storage_access_unsupported');
                 handler._recordTelemetryWarningOnce(
                   `bg-storage-access-unsupported:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageAccess}`,
                   `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} unsupported for ${expectedStorageAccess}; substituting dummy storage texture`
@@ -4835,7 +4845,7 @@
                       storageMismatchKind || `${textureViewDimension || texDimForCheck}->${expectedStorageDim}`
                     );
                   }
-                  handler.telemetry.bindGroupValidationFallbacks += 1;
+                  countBindGroupFallback(handler, 'storage_dim_mismatch');
                   handler._recordTelemetryWarningOnce(
                     `bg-storage-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedStorageDim}`,
                     `bind group ${id}: binding ${effectiveBinding} storageTexture dimension ${textureViewDimension} mismatches layout ${expectedStorageDim}; substituting dummy storage texture`
@@ -4863,7 +4873,7 @@
                     }
                   } else {
                     handler._packetError = null;
-                    handler.telemetry.bindGroupValidationFallbacks += 1;
+                    countBindGroupFallback(handler, 'storage_view_fallback');
                     handler._recordTelemetryWarningOnce(
                       resolvedStorage && resolvedStorage.needsLinearSiblingView
                         ? `bg-storage-linear-view-fallback:${texFormat}:${binding}`
@@ -4907,7 +4917,7 @@
               textureUsage !== null &&
               (textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0
             ) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'texture_usage_mismatch');
               handler._recordTelemetryWarningOnce(
                 `bg-texture-usage-mismatch:${layoutId}:${effectiveBinding}`,
                 `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks TEXTURE_BINDING; substituting dummy texture`
@@ -4925,7 +4935,7 @@
               } else {
                 handler._packetError = null;
               }
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'texture_multisample_mismatch');
               handler._recordTelemetryWarningOnce(
                 `bg-texture-multisample-mismatch:${layoutId}:${effectiveBinding}:${textureMultisampled}:${expectedMultisampled}`,
                 `bind group ${id}: binding ${effectiveBinding} texture multisampled=${textureMultisampled} mismatches layout multisampled=${expectedMultisampled}; substituting dummy texture`
@@ -4960,7 +4970,7 @@
               } else {
                 handler._packetError = null;
               }
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'sample_type_mismatch');
               handler._recordTelemetryWarningOnce(
                 `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
                 `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
@@ -5128,7 +5138,7 @@
                     sampledMismatchKind || `${textureViewDimension || texDimForCheck}->${expectedDim}`
                   );
                 }
-                handler.telemetry.bindGroupValidationFallbacks += 1;
+                countBindGroupFallback(handler, 'texture_dim_mismatch');
                 handler._recordTelemetryWarningOnce(
                   `bg-texture-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedDim}`,
                   `bind group ${id}: binding ${effectiveBinding} texture viewDimension ${textureViewDimension} (layers=${baseLayers}) incompatible with layout ${expectedDim}; substituting dummy texture`
@@ -5156,7 +5166,7 @@
                   } else {
                     handler._packetError = null;
                   }
-                  handler.telemetry.bindGroupValidationFallbacks += 1;
+                  countBindGroupFallback(handler, 'sample_type_mismatch');
                   handler._recordTelemetryWarningOnce(
                     `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
                     `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
@@ -5172,7 +5182,7 @@
                   textureViewDescUsed = sampledViewDesc;
                 } else {
                   handler._packetError = null;
-                  handler.telemetry.bindGroupValidationFallbacks += 1;
+                  countBindGroupFallback(handler, 'texture_view_fallback');
                   handler._recordTelemetryWarningOnce(
                     `bg-texture-view-fallback:${layoutId}:${effectiveBinding}:${resourceId}`,
                     `bind group ${id}: binding ${effectiveBinding} texture ${resourceId} createView failed; substituting dummy texture`
@@ -5220,7 +5230,7 @@
             const filteringMismatch =
               expectedSamplerType === 'non-filtering' && samplerFiltering === true;
             if (comparisonMismatch || filteringMismatch) {
-              handler.telemetry.bindGroupValidationFallbacks += 1;
+              countBindGroupFallback(handler, 'sampler_type_mismatch');
               handler._recordTelemetryWarningOnce(
                 `bg-sampler-type-mismatch:${layoutId}:${effectiveBinding}:${expectedSamplerType}`,
                 `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} incompatible with layout type ${expectedSamplerType}; substituting default sampler`
@@ -5583,7 +5593,7 @@
             descObj.entryUsedDummy = true;
             if (le.sampler) descObj.comparison = le.sampler.type === 'comparison';
             descriptorResources.push(descObj);
-            handler.telemetry.bindGroupValidationFallbacks += 1;
+            countBindGroupFallback(handler, 'omitted_array_slot');
             handler._recordTelemetryWarningOnce(
               `bg-omitted-array-slot:${layoutId}:${slot}`,
               `bind group ${id}: omitted binding-array slot ${slot}; synthesized dummy resource`
@@ -5608,7 +5618,7 @@
           if (fallbackSampler) {
             handler.telemetry.fallbackSamplersBound += 1;
           } else {
-            handler.telemetry.bindGroupValidationFallbacks += 1;
+            countBindGroupFallback(handler, 'omitted_sampler');
           }
           handler._recordTelemetryWarningOnce(
             `bg-omitted-sampler:${layoutId}:${le.binding}`,
@@ -5640,7 +5650,7 @@
           descObj.boundResource = fallbackRes;
           descObj.entryUsedDummy = true;
           descriptorResources.push(descObj);
-          handler.telemetry.bindGroupValidationFallbacks += 1;
+          countBindGroupFallback(handler, 'omitted_binding');
           handler._recordTelemetryWarningOnce(
             `bg-omitted-binding:${layoutId}:${le.binding}`,
             `bind group ${id}: omitted ${kind} binding ${le.binding}; synthesized dummy resource`
@@ -5872,7 +5882,7 @@
                 if (dynamicSlotMeta[di]) dynamicSlotMeta[di].isDummy = true;
               }
             }
-            handler.telemetry.bindGroupValidationFallbacks += 1;
+            countBindGroupFallback(handler, 'create_retry_dummy');
             handler._recordTelemetryWarningOnce(
               `bg-create-retry-dummy:${layoutId}`,
               `bind group ${id}: createBindGroup threw (${String(

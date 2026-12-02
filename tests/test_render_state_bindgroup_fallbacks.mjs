@@ -783,10 +783,20 @@ test('Orch-02: buffer alignment, maxBindingSize clamp, and storage 4B alignment 
   assert.equal(bg.desc.entries[4].resource.buffer, processor.buffers.get(5), 'valid 16B uniform buffer preserved');
   assert.equal(bg.desc.entries[4].resource.size, 16);
   assert.equal(handler.getStats().bindGroupValidationFallbacks, 2);
+  // #2419: the fallbacks are broken down by cause.
+  assert.deepEqual(handler.getStats().bindGroupValidationFallbackReasons, {
+    buffer_unaligned_offset: 1,
+    buffer_undersized: 1,
+  });
 
   // Also verify _dummyResource handles undefined minBindingSize without NaN!
   const dummyBuf = handler._dummyResource({ buffer: { type: 'uniform' } });
   assert.equal(dummyBuf.buffer.size, 256);
+  // Writable dummies of different bindings never share a buffer (writable storage aliasing).
+  const rw3 = handler._dummyResource({ binding: 3, buffer: { type: 'storage' } });
+  const rw4 = handler._dummyResource({ binding: 4, buffer: { type: 'storage' } });
+  assert.notEqual(rw3.buffer, rw4.buffer);
+  assert.equal(handler._dummyResource({ binding: 3, buffer: { type: 'storage' } }).buffer, rw3.buffer);
 });
 
 test('Orch-02: sampled & storage texture sampleType/aspect/dimension/multisample/usage/format guards (incl. PR #1868 disjoint @binding(64+))', () => {

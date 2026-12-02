@@ -1441,6 +1441,7 @@ class RenderStatePackets {
       rtArenaGroup3Binds: this.telemetry.rtArenaGroup3Binds,
       missingResourceFallbacks: this.telemetry.missingResourceFallbacks,
       bindGroupValidationFallbacks: this.telemetry.bindGroupValidationFallbacks,
+      bindGroupValidationFallbackReasons: this._snapshotFallbackReasons(),
       viewDimDummySubstitutions: this.telemetry.viewDimDummySubstitutions,
       viewDimCoercions: this.telemetry.viewDimCoercions,
       viewDimUnfixableKinds: this._snapshotViewDimUnfixableKinds(),
@@ -1503,6 +1504,7 @@ class RenderStatePackets {
       rtArenaGroup3Binds: this.telemetry.rtArenaGroup3Binds,
       missingResourceFallbacks: this.telemetry.missingResourceFallbacks,
       bindGroupValidationFallbacks: this.telemetry.bindGroupValidationFallbacks,
+      bindGroupValidationFallbackReasons: this._snapshotFallbackReasons(),
       viewDimDummySubstitutions: this.telemetry.viewDimDummySubstitutions,
       viewDimCoercions: this.telemetry.viewDimCoercions,
       viewDimUnfixableKinds: this._snapshotViewDimUnfixableKinds(),
@@ -1522,6 +1524,11 @@ class RenderStatePackets {
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
       warnings: this._snapshotWarnings(),
     };
+  }
+
+  _snapshotFallbackReasons() {
+    const src = this.telemetry && this.telemetry.bindGroupValidationFallbackReasons;
+    return src ? Object.assign({}, src) : {};
   }
 
   _snapshotViewDimUnfixableKinds() {

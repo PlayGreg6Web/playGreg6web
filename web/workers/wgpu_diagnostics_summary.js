@@ -150,6 +150,14 @@
       const k = FULL_RENDER_STATE_INT_KEYS[i];
       out[k] = src ? toNonNegInt(src[k], 0) : 0;
     }
+    const reasons = src && src.bindGroupValidationFallbackReasons;
+    if (reasons && typeof reasons === 'object') {
+      const outReasons = {};
+      for (const k of Object.keys(reasons)) {
+        if (/^[a-z0-9_]{1,48}$/.test(k)) outReasons[k] = toNonNegInt(reasons[k], 0);
+      }
+      out.bindGroupValidationFallbackReasons = outReasons;
+    }
     const rawWarnings = src && Array.isArray(src.warnings) ? src.warnings : null;
     if (rawWarnings && rawWarnings.length > 0) {
       const warnings = [];
