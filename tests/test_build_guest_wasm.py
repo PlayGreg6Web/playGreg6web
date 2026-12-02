@@ -4408,6 +4408,7 @@ var PThread = {
                 "pthread_cmd_load_throttle": True,
                 "pthread_cmd_loaded_dispatch": True,
                 "pthread_idle_worker_reclaim": False,
+                "lazy_got_functions": False,
             },
         )
         self.assertIn(bgw.SPLIT_PTHREAD_OPT_MARKER, patched)
@@ -4857,6 +4858,7 @@ console.log(JSON.stringify({ logs, errEventCaught, innerErrCaught, rejCaught }))
                     "pthread_cmd_load_throttle": True,
                     "pthread_cmd_loaded_dispatch": True,
                     "pthread_idle_worker_reclaim": False,
+                    "lazy_got_functions": False,
                 },
             )
             patched_text = (dist_split / bgw.RUNTIME_JS).read_text(encoding="utf-8")
@@ -5050,6 +5052,173 @@ var PThread = {
         self.assertEqual(res["loadingTerminatedWhileInFlight"], 0)
         self.assertEqual(res["loadingTerminatedAfterLoaded"], 1)
         self.assertEqual(res["aliasedTerminated"], 0)
+
+    # Emscripten 4.x dylink GOT/table helpers, verbatim apart from wasm32 (no BigInt) table indices.
+    EMSCRIPTEN_UPDATE_GOT_FIXTURE = r"""
+var UNDEFINED_ADDR = -1;
+var GOT = {};
+var GOTHandler = {
+  get(weakImports, symName) {
+    var rtn = GOT[symName];
+    if (!rtn) {
+      rtn = GOT[symName] = new WebAssembly.Global({
+        "value": "i32",
+        "mutable": true
+      }, UNDEFINED_ADDR);
+    }
+    if (!weakImports.has(symName)) {
+      rtn.required = true;
+    }
+    return rtn;
+  }
+};
+var wasmTable = new WebAssembly.Table({ initial: 1, element: "anyfunc" });
+var wasmTableMirror = [];
+var getWasmTableEntry = funcPtr => {
+  var func = wasmTableMirror[funcPtr];
+  if (!func) {
+    wasmTableMirror[funcPtr] = func = wasmTable.get(funcPtr);
+  }
+  return func;
+};
+var functionsInTableMap;
+var freeTableIndexes = [];
+var getEmptyTableSlot = () => {
+  if (freeTableIndexes.length) {
+    return freeTableIndexes.pop();
+  }
+  return wasmTable["grow"](1);
+};
+var updateTableMap = (offset, count) => {
+  if (functionsInTableMap) {
+    for (var i = offset; i < offset + count; i++) {
+      var item = getWasmTableEntry(i);
+      if (item) {
+        functionsInTableMap.set(item, i);
+      }
+    }
+  }
+};
+var getFunctionAddress = func => {
+  if (!functionsInTableMap) {
+    functionsInTableMap = new WeakMap;
+    updateTableMap(0, wasmTable.length);
+  }
+  return functionsInTableMap.get(func) || 0;
+};
+var setWasmTableEntry = (idx, func) => {
+  wasmTable.set(idx, func);
+  wasmTableMirror[idx] = wasmTable.get(idx);
+};
+var addFunctionInternal = (func, sig) => {
+  var rtn = getFunctionAddress(func);
+  if (rtn) {
+    return rtn;
+  }
+  var ret = getEmptyTableSlot();
+  setWasmTableEntry(ret, func);
+  functionsInTableMap.set(func, ret);
+  return ret;
+};
+var isInternalSym = symName => [ "memory", "__memory_base", "__table_base" ].includes(symName);
+/** @param {boolean=} replace */ var updateGOT = (exports, replace) => {
+  for (var symName in exports) {
+    if (isInternalSym(symName)) {
+      continue;
+    }
+    var value = exports[symName];
+    var existingEntry = GOT[symName] && GOT[symName].value != UNDEFINED_ADDR;
+    if (replace || !existingEntry) {
+      var newValue;
+      if (typeof value === "function") {
+        newValue = addFunctionInternal(value);
+      } else if (typeof value.value === "number") {
+        newValue = value;
+      } else {
+        continue;
+      }
+      GOT[symName] ??= new WebAssembly.Global({
+        "value": "i32",
+        "mutable": true
+      });
+      GOT[symName].value = newValue;
+    }
+  }
+};
+var wasmImports = {};
+var reportUndefinedSymbols = () => {
+  for (var [symName, entry] of Object.entries(GOT)) {
+    if (entry.value == UNDEFINED_ADDR) {
+      var value = wasmImports[symName];
+      if (!value && !entry.required) {
+        entry.value = 0;
+        continue;
+      }
+      if (typeof value === "function") {
+        entry.value = addFunctionInternal(value, value.sig);
+      } else if (typeof value === "number") {
+        entry.value = value;
+      } else if (typeof value.value === "number") {
+        entry.value = value;
+      }
+    }
+  }
+};
+"""
+
+    def test_optimize_split_runtime_js_lazy_got_skips_unreferenced_function_exports(self) -> None:
+        patched, status = bgw.optimize_split_runtime_js(self.EMSCRIPTEN_UPDATE_GOT_FIXTURE)
+        self.assertTrue(status["lazy_got_functions"])
+        self.assertIn("if (!replace && !GOT[symName] && typeof value === 'function') continue;", patched)
+        self._run_node_check(patched)
+        patched_twice, status2 = bgw.optimize_split_runtime_js(patched)
+        self.assertEqual(patched_twice, patched)
+        self.assertTrue(status2["already_patched"])
+
+        harness_body = r"""
+// Module with 5 exported () -> () functions.
+var bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 6, 5, 0, 0, 0, 0, 0,
+  7, 21, 5, 1, 97, 0, 0, 1, 98, 0, 1, 1, 99, 0, 2, 1, 100, 0, 3, 1, 101, 0, 4,
+  10, 16, 5, 2, 0, 11, 2, 0, 11, 2, 0, 11, 2, 0, 11, 2, 0, 11]);
+var ex = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
+var tableStart = wasmTable.length;
+// The main module imports GOT.func `main_fn` before its exports are processed.
+var gotProxy = new Proxy(new Set([]), GOTHandler);
+gotProxy.main_fn;
+updateGOT({ main_fn: ex.a, memory: {}, data_x: new WebAssembly.Global({ value: "i32" }, 64) });
+// Side part: cross-part function exports and one data export; nothing imports them via GOT yet.
+var part = { sub_82000000: ex.b, sub_82000010: ex.c, dispatch_0: ex.d, data_y: new WebAssembly.Global({ value: "i32" }, 128) };
+updateGOT(part);
+for (var k in part) wasmImports[k] = part[k];
+var afterPartLoad = { tableGrowth: wasmTable.length - tableStart, gotKeys: Object.keys(GOT).sort() };
+// A later part imports `dispatch_0` via GOT.func; it is resolved at the end of loading.
+gotProxy.dispatch_0;
+reportUndefinedSymbols();
+var dispatchIdx = GOT.dispatch_0.value;
+// TLS-style replace=true updates still assign function entries.
+updateGOT({ tls_fn: ex.e }, true);
+console.log(JSON.stringify({
+  afterPartLoad,
+  mainFnResolved: wasmTable.get(GOT.main_fn.value) === ex.a,
+  dispatchResolved: dispatchIdx > 0 && wasmTable.get(dispatchIdx) === ex.d,
+  dataY: GOT.data_y.value,
+  tlsResolved: wasmTable.get(GOT.tls_fn.value) === ex.e,
+  finalTableGrowth: wasmTable.length - tableStart,
+}));
+"""
+        res = self._run_node_script(patched + harness_body)
+        self.assertEqual(res["afterPartLoad"]["tableGrowth"], 1)  # main_fn only
+        self.assertEqual(res["afterPartLoad"]["gotKeys"], ["data_x", "data_y", "main_fn"])
+        self.assertTrue(res["mainFnResolved"])
+        self.assertTrue(res["dispatchResolved"])
+        self.assertEqual(res["dataY"], 128)
+        self.assertTrue(res["tlsResolved"])
+        self.assertEqual(res["finalTableGrowth"], 3)
+
+        # Stock Emscripten gives every exported function a table slot and a GOT entry.
+        stock = self._run_node_script(self.EMSCRIPTEN_UPDATE_GOT_FIXTURE + harness_body)
+        self.assertEqual(stock["afterPartLoad"]["tableGrowth"], 4)
+        self.assertTrue(stock["dispatchResolved"])
 
     def test_optimize_split_runtime_js_reclaims_idle_workers_minified_and_method_variants(
         self,
@@ -8867,6 +9036,7 @@ async function finishBoot() {
                 "pthread_cmd_load_throttle": False,
                 "pthread_cmd_loaded_dispatch": False,
                 "pthread_idle_worker_reclaim": False,
+                "lazy_got_functions": False,
             },
         )
         self.assertIn(bgw.SPLIT_PTHREAD_OPT_MARKER, patched)

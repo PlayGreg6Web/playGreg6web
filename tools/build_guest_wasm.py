@@ -244,7 +244,9 @@ DEFAULT_CAPPED_SIDE_MODULE_MIB = 900
 MAX_SIDE_MODULE_MIB_LIMIT = V8_MAX_WASM_MODULE_BYTES // (1024 * 1024)
 DEFAULT_SPLIT_NODE_MAX_OLD_SPACE_MB = 16384
 PROXY_TO_PTHREAD_FLAG = "-sPROXY_TO_PTHREAD=1"
-DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 16
+# Each in-flight CMD_LOAD instantiates the guest parts in a new isolate; all isolates share V8's 4 GiB
+# pointer-compression cage. 8 survives warm relaunches with lazy GOT entries (#2419); 16 overflowed it before them.
+DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 8
 DEFAULT_MAX_IDLE_PTHREAD_WORKERS = 4
 SPLIT_PTHREAD_OPT_MARKER = "/* __playgta6_split_pthread_opt_v1__ */"
 
@@ -3773,6 +3775,15 @@ _MODULE_EXPORTS_DECL_RE = re.compile(r"\b((?:var|let)\s+moduleExports\s*;)")
 
 _AWAIT_LOAD_DYLIBS_RE = re.compile(r"\bawait\s+loadDylibs\s*\(\s*\)\s*;")
 
+# Emscripten's `updateGOT(exports, replace)` loop head, up to `var value = exports[symName];`.
+_UPDATE_GOT_LOOP_RE = re.compile(
+    r"(?P<head>(?:\bfunction\s+updateGOT\s*|\bupdateGOT\s*=\s*(?:function\s*)?)"
+    r"\(\s*(?P<exports>[A-Za-z_$][\w$]*)\s*,\s*(?P<replace>[A-Za-z_$][\w$]*)\s*\)\s*(?:=>\s*)?\{\s*"
+    r"for\s*\(\s*(?:var|let|const)\s+(?P<sym>[A-Za-z_$][\w$]*)\s+in\s+(?P=exports)\s*\)\s*\{\s*"
+    r"if\s*\(\s*isInternalSym\s*\(\s*(?P=sym)\s*\)\s*\)\s*(?:\{\s*continue\s*;?\s*\}|continue\s*;)\s*"
+    r"(?:var|let|const)\s+(?P<value>[A-Za-z_$][\w$]*)\s*=\s*(?P=exports)\s*\[\s*(?P=sym)\s*\]\s*;)"
+)
+
 _WORKER_POST_MESSAGE_OBJ_RE = re.compile(
     r"(?P<worker>[A-Za-z_$][\w$]*)\s*\.\s*postMessage\s*\(\s*\{"
 )
@@ -4101,6 +4112,14 @@ def optimize_split_runtime_js(
       - Caps `PThread.unusedWorkers` to `max_idle_pthread_workers` (default 4) inside
         `returnWorkerToPool(worker)` by terminating excess exited workers instead of retaining
         unbounded idle V8 Isolates + side-module instances.
+
+    Patch 4 (Lazy GOT function entries, #2419):
+      - Stock `updateGOT` gives EVERY exported function a `WebAssembly.Global`, a new table slot and a
+        `wasmTableMirror` entry, in every isolate. The guest parts cross-export ~88k functions, but only
+        ~850 are imported through `GOT.func`, so each loading pthread made ~70 MB of cage garbage.
+      - Function exports now only fill GOT entries that already exist. Entries for later `GOT.func`
+        imports are created by `GOTHandler` and filled by `reportUndefinedSymbols`, on every thread in the
+        same order, so table indices still match across threads.
     """
     max_loads = parse_max_concurrent_pthread_loads(max_concurrent_pthread_loads)
     max_idle = parse_max_idle_pthread_workers(max_idle_pthread_workers)
@@ -4112,6 +4131,7 @@ def optimize_split_runtime_js(
         "pthread_cmd_load_throttle": False,
         "pthread_cmd_loaded_dispatch": False,
         "pthread_idle_worker_reclaim": False,
+        "lazy_got_functions": False,
     }
     if SPLIT_PTHREAD_OPT_MARKER in js_text:
         status["already_patched"] = True
@@ -4241,6 +4261,16 @@ def optimize_split_runtime_js(
         )
         status["pthread_idle_worker_reclaim"] = reclaim_ok
 
+    # Patch 4: only fill GOT entries for functions something imports via `GOT.func`.
+    def _skip_unreferenced_got_function(match: re.Match[str]) -> str:
+        return (
+            f"{match.group('head')} if (!{match.group('replace')} && !GOT[{match.group('sym')}]"
+            f" && typeof {match.group('value')} === 'function') continue;"
+        )
+
+    updated, lazy_got_count = _UPDATE_GOT_LOOP_RE.subn(_skip_unreferenced_got_function, updated)
+    status["lazy_got_functions"] = lazy_got_count > 0
+
     # Harden Emscripten `worker.onerror = (e) => { ... throw e; }` so Chrome surfaces an
     # informative Error message/location instead of opaque `Uncaught [object ErrorEvent]`.
     def _wrap_worker_onerror_throw(match: re.Match[str]) -> str:
@@ -4284,6 +4314,7 @@ def patch_split_runtime_js_file(
             "pthread_cmd_load_throttle": False,
             "pthread_cmd_loaded_dispatch": False,
             "pthread_idle_worker_reclaim": False,
+            "lazy_got_functions": False,
         }
     original = runtime_js_path.read_text(encoding="utf-8")
     patched, status = optimize_split_runtime_js(
