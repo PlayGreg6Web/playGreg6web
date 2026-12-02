@@ -104,6 +104,20 @@
     ])
   );
 
+  const PURE_DEPTH_FORMATS = Object.freeze(
+    new Set(['depth16unorm', 'depth24plus', 'depth32float'])
+  );
+
+  const COPYABLE_DEPTH_FORMATS = Object.freeze(
+    new Set([
+      'depth16unorm',
+      'depth24plus',
+      'depth24plus-stencil8',
+      'depth32float',
+      'depth32float-stencil8',
+    ])
+  );
+
   const VALID_VIEW_DIMENSIONS = Object.freeze(
     new Set(['1d', '2d', '2d-array', 'cube', 'cube-array', '3d'])
   );
@@ -114,11 +128,13 @@
     r8snorm: 1,
     r8uint: 1,
     r8sint: 1,
+    stencil8: 1,
     r16unorm: 2,
     r16snorm: 2,
     r16uint: 2,
     r16sint: 2,
     r16float: 2,
+    depth16unorm: 2,
     rg8unorm: 2,
     rg8snorm: 2,
     rg8uint: 2,
@@ -126,6 +142,10 @@
     r32uint: 4,
     r32sint: 4,
     r32float: 4,
+    depth24plus: 4,
+    'depth24plus-stencil8': 4,
+    depth32float: 4,
+    'depth32float-stencil8': 8,
     rg16unorm: 4,
     rg16snorm: 4,
     rg16uint: 4,
@@ -394,51 +414,263 @@
     return null;
   }
 
-  function resolveTextureMeta(texObj, texMeta, viewDesc, resource) {
+  function isWritableRenderAttachment(att) {
+    return Boolean(
+      att && (att.isColor === true || att.writableDepth === true || att.writableStencil === true)
+    );
+  }
+
+  function resolveRenderAttachmentRange(att) {
+    return {
+      baseMip: nonNegativeIntOr(att.baseMipLevel, 0),
+      mipCount: positiveIntOr(att.mipLevelCount, null, null, 1),
+      baseLayer: nonNegativeIntOr(att.baseArrayLayer, 0),
+      layerCount: positiveIntOr(att.arrayLayerCount, null, null, 1),
+    };
+  }
+
+  /**
+   * Lightweight zero-allocation fast-check for render pass attachment vs bound texture conflicts.
+   * Returns true iff any non-dummy texture binding in `groupDescriptors` references the same
+   * texture (by object identity or positive `textureId`) with overlapping mip/layer range as a
+   * writable render pass attachment (`isColor || writableDepth || writableStencil`).
+   */
+  function hasRenderAttachmentTextureConflict(groupDescriptors, renderPassAttachments) {
+    if (
+      !Array.isArray(groupDescriptors) ||
+      groupDescriptors.length === 0 ||
+      !Array.isArray(renderPassAttachments) ||
+      renderPassAttachments.length === 0
+    ) {
+      return false;
+    }
+
+    const attLen = renderPassAttachments.length;
+    const groupLen = groupDescriptors.length;
+
+    let anyWritableAtt = false;
+    for (let a = 0; a < attLen; a += 1) {
+      const att = renderPassAttachments[a];
+      if (!isWritableRenderAttachment(att)) continue;
+      const attTex = att.texture && typeof att.texture === 'object' ? att.texture : null;
+      const attTid = normalizeAliasResourceId(att.textureId);
+      if (attTex !== null || attTid !== null) {
+        anyWritableAtt = true;
+        break;
+      }
+    }
+    if (!anyWritableAtt) return false;
+
+    for (let g = 0; g < groupLen; g += 1) {
+      const gd = groupDescriptors[g];
+      if (!gd) continue;
+      const entries = Array.isArray(gd.entries)
+        ? gd.entries
+        : Array.isArray(gd.resources)
+          ? gd.resources
+          : null;
+      if (!entries) continue;
+      for (let i = 0, len = entries.length; i < len; i += 1) {
+        const e = entries[i];
+        if (!e || isEntryAliasDetached(e)) continue;
+        if (e.isWritableTexture === false && e.isSampledTexture === false) continue;
+        const wTex = isEntryWritableTexture(e);
+        const sTex = isEntrySampledTexture(e);
+        const tex = extractTextureObject(e);
+        const tid = normalizeAliasResourceId(e.textureId);
+        if (!wTex && !sTex && tex === null && tid === null) continue;
+        if (tex === null && tid === null) continue;
+
+        for (let a = 0; a < attLen; a += 1) {
+          const att = renderPassAttachments[a];
+          if (!isWritableRenderAttachment(att)) continue;
+          const attTex = att.texture && typeof att.texture === 'object' ? att.texture : null;
+          const attTid = normalizeAliasResourceId(att.textureId);
+          if (
+            !(
+              (attTex !== null && tex === attTex) ||
+              (attTid !== null && tid === attTid)
+            )
+          ) {
+            continue;
+          }
+
+          const boundRes = e.boundResource !== undefined ? e.boundResource : e.resource;
+          const vd = e.viewDesc || (boundRes && boundRes.viewDesc) || null;
+          const texObj = tex || attTex;
+          const texMeta = e.textureMeta || null;
+          const descSize = texObj && texObj.desc && texObj.desc.size ? texObj.desc.size : null;
+
+          const rawDim =
+            (texMeta && typeof texMeta.dimension === 'string' && texMeta.dimension) ||
+            (texObj && typeof texObj.dimension === 'string' && texObj.dimension) ||
+            (texObj &&
+              texObj.desc &&
+              typeof texObj.desc.dimension === 'string' &&
+              texObj.desc.dimension) ||
+            '2d';
+          const is3d = rawDim === '3d' || rawDim === '3D';
+          const is1d = rawDim === '1d' || rawDim === '1D';
+
+          const totalMips = positiveIntOr(
+            texMeta && texMeta.mipLevelCount,
+            texObj && texObj.mipLevelCount,
+            texObj && texObj.desc && texObj.desc.mipLevelCount,
+            0
+          );
+          const attBaseMip = nonNegativeIntOr(att.baseMipLevel, 0);
+          const attMipCount = positiveIntOr(att.mipLevelCount, null, null, 1);
+
+          const rawBaseMip = nonNegativeIntOr(
+            vd ? vd.baseMipLevel : boundRes ? boundRes.baseMipLevel : 0,
+            0
+          );
+          const effTotalMips =
+            totalMips > 0 ? totalMips : Math.max(rawBaseMip + 1, attBaseMip + attMipCount);
+          const eBaseMip = rawBaseMip < effTotalMips ? rawBaseMip : effTotalMips - 1;
+          const rawMipCount = nonNegativeIntOr(
+            vd ? vd.mipLevelCount : boundRes ? boundRes.mipLevelCount : 0,
+            0
+          );
+          const availMips = effTotalMips - eBaseMip;
+          const eMipCount = rawMipCount > 0 ? Math.min(rawMipCount, availMips) : availMips;
+
+          if (!(eBaseMip < attBaseMip + attMipCount && attBaseMip < eBaseMip + eMipCount)) {
+            continue;
+          }
+
+          const attBaseLayer = nonNegativeIntOr(att.baseArrayLayer, 0);
+          const attLayerCount = positiveIntOr(att.arrayLayerCount, null, null, 1);
+          let eBaseLayer = 0;
+          let eLayerCount = 1;
+          if (!is3d && !is1d) {
+            const rawLayers = positiveIntOr(
+              texMeta && texMeta.depthOrArrayLayers,
+              texObj && texObj.depthOrArrayLayers,
+              descSize && descSize.depthOrArrayLayers,
+              0
+            );
+            const maxLayers =
+              rawLayers > 0
+                ? rawLayers
+                : positiveIntOr(
+                    att.depthOrArrayLayers,
+                    null,
+                    null,
+                    Math.max(1, attBaseLayer + attLayerCount)
+                  );
+            const rawBaseLayer = nonNegativeIntOr(
+              vd ? vd.baseArrayLayer : boundRes ? boundRes.baseArrayLayer : 0,
+              0
+            );
+            eBaseLayer = rawBaseLayer < maxLayers ? rawBaseLayer : maxLayers - 1;
+            const availLayers = maxLayers - eBaseLayer;
+            const rawLayerCount = nonNegativeIntOr(
+              vd ? vd.arrayLayerCount : boundRes ? boundRes.arrayLayerCount : 0,
+              0
+            );
+            const rawViewDim =
+              (vd &&
+                typeof vd.dimension === 'string' &&
+                VALID_VIEW_DIMENSIONS.has(vd.dimension) &&
+                vd.dimension) ||
+              (boundRes &&
+                typeof boundRes.dimension === 'string' &&
+                VALID_VIEW_DIMENSIONS.has(boundRes.dimension) &&
+                boundRes.dimension) ||
+              null;
+            const viewDim = rawViewDim || (maxLayers > 1 ? '2d-array' : '2d');
+            if (rawLayerCount > 0) {
+              eLayerCount = Math.min(rawLayerCount, availLayers);
+            } else if (viewDim === '2d-array' || viewDim === 'cube-array') {
+              eLayerCount = availLayers;
+            } else if (viewDim === 'cube') {
+              eLayerCount = Math.min(6, availLayers);
+            } else {
+              eLayerCount = 1;
+            }
+          }
+
+          if (eBaseLayer < attBaseLayer + attLayerCount && attBaseLayer < eBaseLayer + eLayerCount) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function resolveTextureMeta(texObj, texMeta, viewDesc, resource, fallbackMeta = null) {
     const descSize = texObj && texObj.desc && texObj.desc.size ? texObj.desc.size : null;
-    const width = positiveIntOr(
+    const rawW = positiveIntOr(
       texMeta && texMeta.width,
       texObj && texObj.width,
       descSize && descSize.width,
-      1
+      0
     );
-    const height = positiveIntOr(
+    const fallbackW = positiveIntOr(fallbackMeta && fallbackMeta.width, null, null, 0);
+    const width = rawW > 0 ? rawW : fallbackW > 0 ? fallbackW : 1;
+    const rawH = positiveIntOr(
       texMeta && texMeta.height,
       texObj && texObj.height,
       descSize && descSize.height,
-      1
+      0
     );
-    const depthOrArrayLayers = positiveIntOr(
+    const fallbackH = positiveIntOr(fallbackMeta && fallbackMeta.height, null, null, 0);
+    const height = rawH > 0 ? rawH : fallbackH > 0 ? fallbackH : 1;
+    const hasKnownDims = (rawW > 0 || fallbackW > 0) && (rawH > 0 || fallbackH > 0);
+    const rawDepth = positiveIntOr(
       texMeta && texMeta.depthOrArrayLayers,
       texObj && texObj.depthOrArrayLayers,
       descSize && descSize.depthOrArrayLayers,
-      1
+      0
     );
-    const mipLevelCount = positiveIntOr(
+    const depthOrArrayLayers =
+      rawDepth > 0
+        ? rawDepth
+        : positiveIntOr(fallbackMeta && fallbackMeta.depthOrArrayLayers, null, null, 1);
+    const rawMips = positiveIntOr(
       texMeta && texMeta.mipLevelCount,
       texObj && texObj.mipLevelCount,
       texObj && texObj.desc && texObj.desc.mipLevelCount,
-      1
+      0
     );
-    const sampleCount = positiveIntOr(
+    const mipLevelCount =
+      rawMips > 0
+        ? rawMips
+        : fallbackMeta
+          ? Math.max(
+              1,
+              nonNegativeIntOr(fallbackMeta.baseMipLevel, 0) +
+                positiveIntOr(fallbackMeta.mipLevelCount, null, null, 1)
+            )
+          : 1;
+    const rawSamples = positiveIntOr(
       texMeta && texMeta.sampleCount,
       texObj && texObj.sampleCount,
       texObj && texObj.desc && texObj.desc.sampleCount,
-      1
+      0
     );
+    const sampleCount =
+      rawSamples > 0
+        ? rawSamples
+        : positiveIntOr(fallbackMeta && fallbackMeta.sampleCount, null, null, 1);
     const rawDim =
       (texMeta && typeof texMeta.dimension === 'string' && texMeta.dimension) ||
       (texObj && typeof texObj.dimension === 'string' && texObj.dimension) ||
       (texObj && texObj.desc && typeof texObj.desc.dimension === 'string' && texObj.desc.dimension) ||
       '2d';
     const dimension = rawDim === '3d' || rawDim === '3D' ? '3d' : rawDim === '1d' || rawDim === '1D' ? '1d' : '2d';
-    const format =
+    const explicitFormat =
       (texMeta && typeof texMeta.format === 'string' && texMeta.format) ||
       (texObj && typeof texObj.format === 'string' && texObj.format) ||
       (texObj && texObj.desc && typeof texObj.desc.format === 'string' && texObj.desc.format) ||
+      (fallbackMeta && typeof fallbackMeta.format === 'string' && fallbackMeta.format) ||
       (viewDesc && typeof viewDesc.format === 'string' && viewDesc.format) ||
       (resource && typeof resource.format === 'string' && resource.format) ||
-      'rgba8unorm';
+      '';
+    const format = explicitFormat || 'rgba8unorm';
+    const hasKnownFormat = explicitFormat.length > 0;
     const usage =
       texMeta && typeof texMeta.usage === 'number'
         ? texMeta.usage
@@ -521,6 +753,8 @@
       mipCount,
       baseLayer,
       layerCount,
+      hasKnownDims,
+      hasKnownFormat,
     };
   }
 
@@ -861,7 +1095,12 @@
     }
 
     acquire(meta, currentFrame, createFn) {
-      const needsViewFmt = meta.viewFormat && meta.viewFormat !== meta.format ? meta.viewFormat : '';
+      const needsViewFmt =
+        !isDepthOrStencilFormat(meta.format) &&
+        meta.viewFormat &&
+        meta.viewFormat !== meta.format
+          ? meta.viewFormat
+          : '';
       const key = `${meta.format}|${needsViewFmt}|${meta.dimension}|${meta.width}x${meta.height}x${meta.depthOrArrayLayers}|m${meta.mipLevelCount}`;
       let bucket = this._pools.get(key);
       if (!bucket) {
@@ -1243,7 +1482,12 @@
      * (or `null` if all detected duplicate usages turned out to be non-conflicting, e.g.,
      * disjoint writable buffer byte ranges or disjoint texture subresources).
      */
-    resolvePassAliases(encoder, activeGroupDescs, dynamicOffsetsByGroup = null) {
+    resolvePassAliases(
+      encoder,
+      activeGroupDescs,
+      dynamicOffsetsByGroup = null,
+      renderPassAttachments = null
+    ) {
       if (this._destroyed || !this._device || !encoder || !Array.isArray(activeGroupDescs)) {
         return null;
       }
@@ -1265,6 +1509,7 @@
       let hasDuplicateBuf = false;
       let hasWritableTex = false;
       let hasDuplicateTex = false;
+      let hasAttachmentTexConflict = false;
 
       for (let g = 0; g < groupLen; g += 1) {
         const gd = activeGroupDescs[g];
@@ -1325,6 +1570,27 @@
         }
       }
 
+      const attLen = Array.isArray(renderPassAttachments) ? renderPassAttachments.length : 0;
+      if (attLen > 0 && texCount > 0) {
+        for (let a = 0; a < attLen; a += 1) {
+          const att = renderPassAttachments[a];
+          if (!isWritableRenderAttachment(att)) continue;
+          const attTex = att.texture && typeof att.texture === 'object' ? att.texture : null;
+          const attTid = normalizeAliasResourceId(att.textureId);
+          if (attTex === null && attTid === null) continue;
+          for (let k = 0; k < texCount; k += 1) {
+            if (
+              (attTex !== null && scanTexs[k] === attTex) ||
+              (attTid !== null && scanTexIds[k] === attTid)
+            ) {
+              hasAttachmentTexConflict = true;
+              break;
+            }
+          }
+          if (hasAttachmentTexConflict) break;
+        }
+      }
+
       // Clear references so GC can collect destroyed GPU objects between passes.
       for (let k = 0; k < bufCount; k += 1) {
         scanBufs[k] = null;
@@ -1336,7 +1602,7 @@
       }
 
       const checkBufs = hasWritableBuf && hasDuplicateBuf;
-      const checkTexs = hasWritableTex && hasDuplicateTex;
+      const checkTexs = (hasWritableTex && hasDuplicateTex) || hasAttachmentTexConflict;
       if (!checkBufs && !checkTexs) {
         this._stats.fastPathHits += 1;
         return null;
@@ -1517,8 +1783,8 @@
       // ---- Plan texture conflicts ----
       // WebGPU validates texture usage scopes per subresource (mip + layer).
       const texCopyIndices = [];
+      const texMarked = texBindings.length > 0 ? new Uint8Array(texBindings.length) : null;
       if (texBindings.length > 1) {
-        const texMarked = new Uint8Array(texBindings.length);
         for (let i = 0; i < texBindings.length; i += 1) {
           const a = texBindings[i];
           for (let j = i + 1; j < texBindings.length; j += 1) {
@@ -1533,6 +1799,57 @@
             if (!texMarked[roIdx]) {
               texMarked[roIdx] = 1;
               texCopyIndices.push(roIdx);
+            }
+          }
+        }
+      }
+
+      if (hasAttachmentTexConflict && texBindings.length > 0) {
+        for (let a = 0; a < attLen; a += 1) {
+          const att = renderPassAttachments[a];
+          if (!isWritableRenderAttachment(att)) continue;
+          const attTex = att.texture && typeof att.texture === 'object' ? att.texture : null;
+          const attTid = normalizeAliasResourceId(att.textureId);
+          if (attTex === null && attTid === null) continue;
+          const attRange = resolveRenderAttachmentRange(att);
+          for (let i = 0; i < texBindings.length; i += 1) {
+            const tb = texBindings[i];
+            const matches =
+              (attTex !== null && tb.texture === attTex) ||
+              (attTid !== null && tb.textureId === attTid);
+            if (!matches) continue;
+            if (!tb.texture && attTex) {
+              tb.texture = attTex;
+            }
+            if (
+              !tb.meta.hasKnownDims ||
+              !tb.meta.hasKnownFormat ||
+              (typeof att.sampleCount === 'number' && att.sampleCount > tb.meta.sampleCount)
+            ) {
+              const boundRes =
+                tb.entry.boundResource !== undefined ? tb.entry.boundResource : tb.entry.resource;
+              tb.meta = resolveTextureMeta(
+                tb.texture,
+                tb.entry.textureMeta,
+                tb.entry.viewDesc,
+                boundRes,
+                att
+              );
+            }
+            if (!texRangesOverlap(tb.meta, attRange)) continue;
+            if (tb.writable) {
+              this._stats.unfixableTexWriters += 1;
+              continue;
+            }
+            if (att.writableDepth === true || att.writableStencil === true) {
+              tb.aliasedByWritableDepthAttachment = true;
+            }
+            if (!tb.attFallback) {
+              tb.attFallback = att;
+            }
+            if (!texMarked[i]) {
+              texMarked[i] = 1;
+              texCopyIndices.push(i);
             }
           }
         }
@@ -1791,21 +2108,63 @@
 
         for (let k = 0; k < texCopyIndices.length; k += 1) {
           const tb = texBindings[texCopyIndices[k]];
-          const srcTex = tb.texture;
+          const srcTex = tb.texture || (tb.attFallback && tb.attFallback.texture) || null;
           const m = tb.meta;
           if (!srcTex || srcTex.destroyed === true) continue;
-          if (m.sampleCount > 1) {
+          const effSampleCount = Math.max(
+            m.sampleCount,
+            positiveIntOr(tb.attFallback && tb.attFallback.sampleCount, null, null, 1)
+          );
+          if (effSampleCount > 1) {
             this._stats.unfixableTexMs += 1;
             continue;
           }
-          if (
-            isDepthOrStencilFormat(m.format) ||
-            isDepthOrStencilFormat(m.viewFormat) ||
+          const normFmt = normalizeFormat(m.format);
+          const normViewFmt = normalizeFormat(m.viewFormat);
+          const isDepthOrStencil =
+            isDepthOrStencilFormat(normFmt) ||
+            isDepthOrStencilFormat(normViewFmt) ||
             m.aspect === 'depth-only' ||
-            m.aspect === 'stencil-only'
-          ) {
-            this._stats.unfixableTexDepth += 1;
-            continue;
+            m.aspect === 'stencil-only';
+          if (isDepthOrStencil) {
+            const srcW = positiveIntOr(
+              srcTex.width,
+              srcTex.desc && srcTex.desc.size && srcTex.desc.size.width,
+              null,
+              0
+            );
+            const srcH = positiveIntOr(
+              srcTex.height,
+              srcTex.desc && srcTex.desc.size && srcTex.desc.size.height,
+              null,
+              0
+            );
+            const isWholeMipExtent =
+              m.hasKnownDims &&
+              (srcW === 0 || m.width === srcW) &&
+              (srcH === 0 || m.height === srcH) &&
+              !(
+                tb.entry &&
+                (tb.entry.partialMip === true ||
+                  tb.entry.copyOriginX > 0 ||
+                  tb.entry.copyOriginY > 0)
+              );
+            const aspectAllowed =
+              m.aspect === 'depth-only' ||
+              (m.aspect === 'all' && PURE_DEPTH_FORMATS.has(normFmt));
+            const canCopyDepth =
+              tb.aliasedByWritableDepthAttachment === true &&
+              effSampleCount === 1 &&
+              m.dimension === '2d' &&
+              COPYABLE_DEPTH_FORMATS.has(normFmt) &&
+              normViewFmt !== 'stencil8' &&
+              m.aspect !== 'stencil-only' &&
+              aspectAllowed &&
+              isWholeMipExtent;
+            if (!canCopyDepth) {
+              this._stats.unfixableTexDepth += 1;
+              continue;
+            }
           }
           if (isCompressedFormat(m.format) || isCompressedFormat(m.viewFormat)) {
             this._stats.unfixableTexCompressed += 1;
@@ -1852,8 +2211,14 @@
             this._stats.texCopies += 1;
           }
 
+          const resolvedViewFormat =
+            m.aspect === 'depth-only' && normFmt === 'depth24plus-stencil8'
+              ? 'depth24plus'
+              : m.aspect === 'depth-only' && normFmt === 'depth32float-stencil8'
+                ? 'depth32float'
+                : m.viewFormat;
           const viewDesc = {
-            format: m.viewFormat,
+            format: resolvedViewFormat,
             dimension: m.viewDim,
             aspect: m.aspect,
             baseMipLevel: m.baseMip,
@@ -2150,6 +2515,7 @@
     PassAliasResolver,
     AliasBufferScratchPool,
     AliasTextureScratchPool,
+    hasRenderAttachmentTextureConflict,
     classifyScratchSize,
     computeMergeDispatchDims,
     rangesOverlap,

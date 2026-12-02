@@ -3633,9 +3633,15 @@
             if (!liveTex || liveTex.destroyed === true) continue;
             liveTexForDep = liveTex;
             if (r.textureObj && liveTex !== r.textureObj) {
+              const refreshViewDesc =
+                r.viewDesc && r.viewDesc.mipLevelCount === 1
+                  ? r.viewDesc
+                  : copyViewDescWithOverrides(r.viewDesc || EMPTY_TEXTURE_VIEW_DESC, {
+                      mipLevelCount: 1,
+                    });
               const refreshedView = handler._textureView(
                 r.planeTextureId,
-                r.viewDesc || EMPTY_TEXTURE_VIEW_DESC
+                refreshViewDesc
               );
               if (!refreshedView || refreshedView.destroyed === true) {
                 handler._packetError = null;
@@ -5321,7 +5327,9 @@
           const boundSize =
             !entryUsedDummy && entryResource && typeof entryResource.size === 'number'
               ? entryResource.size
-              : layoutEntry.buffer.minBindingSize || 0;
+              : !entryUsedDummy && bufferSizeKnown !== null
+                ? Math.max(0, bufferSizeKnown - boundBaseOffset)
+                : layoutEntry.buffer.minBindingSize || 0;
           dynamicSlotMeta[dynIdx] = {
             type: layoutEntry.buffer.type || 'uniform',
             baseOffset: boundBaseOffset,
@@ -6305,6 +6313,8 @@
             if (leTex && liveFmt && isCombinedDepthStencilFormat(liveFmt) && effAspect === 'all') {
               effAspect = expectedSampleType === 'uint' ? 'stencil-only' : 'depth-only';
               effViewDesc = copyViewDescWithOverrides(effViewDesc, { aspect: effAspect });
+            } else if (le && le.storageTexture && effViewDesc.mipLevelCount !== 1) {
+              effViewDesc = copyViewDescWithOverrides(effViewDesc, { mipLevelCount: 1 });
             }
             const effectiveLiveFmt = resolveEffectiveViewFormat(liveFmt, effAspect);
             const sampleTypeIncompatible = Boolean(
@@ -6448,7 +6458,12 @@
               !r.entryUsedDummy && r.boundResource && typeof r.boundResource.offset === 'number'
                 ? r.boundResource.offset
                 : 0;
-            if (liveSize === null || prevOff < liveSize) {
+            const requiredBufUsage = isStorageBufLayout
+              ? GPU_BUFFER_USAGE_STORAGE
+              : GPU_BUFFER_USAGE_UNIFORM;
+            const liveUsageOk =
+              typeof liveUsage !== 'number' || (liveUsage & requiredBufUsage) !== 0;
+            if (liveUsageOk && (liveSize === null || prevOff < liveSize)) {
               const remaining = liveSize !== null ? liveSize - prevOff : null;
               let effSize =
                 !r.entryUsedDummy && r.boundResource && typeof r.boundResource.size === 'number'
@@ -6530,6 +6545,37 @@
                 r.entryUsedDummy = false;
                 r.isWritableBuffer = bufLayoutType === 'storage';
                 r.isReadOnlyBuffer = !r.isWritableBuffer;
+                if (typeof liveUsage === 'number') {
+                  r.bufferUsage = liveUsage;
+                }
+                if (dynamicSlotMeta && Number.isInteger(r.dynamicOffsetIndex)) {
+                  const resolvedBufSize =
+                    typeof r.bufferSize === 'number' && Number.isFinite(r.bufferSize)
+                      ? r.bufferSize
+                      : null;
+                  const resolvedBindingSize =
+                    typeof bindingObj.size === 'number'
+                      ? bindingObj.size
+                      : resolvedBufSize !== null
+                        ? Math.max(0, resolvedBufSize - bindingObj.offset)
+                        : rawMinBinding;
+                  const slot = dynamicSlotMeta[r.dynamicOffsetIndex];
+                  if (slot) {
+                    slot.type = bufLayoutType;
+                    slot.baseOffset = bindingObj.offset;
+                    slot.bindingSize = resolvedBindingSize;
+                    slot.bufferSize = resolvedBufSize;
+                    slot.isDummy = false;
+                  } else if (r.dynamicOffsetIndex >= 0) {
+                    dynamicSlotMeta[r.dynamicOffsetIndex] = {
+                      type: bufLayoutType,
+                      baseOffset: bindingObj.offset,
+                      bindingSize: resolvedBindingSize,
+                      bufferSize: resolvedBufSize,
+                      isDummy: false,
+                    };
+                  }
+                }
               }
             }
           }
