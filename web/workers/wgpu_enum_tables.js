@@ -298,6 +298,8 @@
     new Set(['rgb9e5ufloat', 'r8snorm', 'rg8snorm', 'rgba8snorm'])
   );
 
+  const TIER1_SNORM8_FORMATS = Object.freeze(new Set(['r8snorm', 'rg8snorm', 'rgba8snorm']));
+
   const TIER1_RENDERABLE_FORMATS = Object.freeze(
     new Set(['r16unorm', 'r16snorm', 'rg16unorm', 'rg16snorm', 'rgba16unorm', 'rgba16snorm'])
   );
@@ -329,7 +331,6 @@
       'rgba32uint',
       'rgba32sint',
       'rgba32float',
-      'rgb10a2uint',
     ])
   );
 
@@ -413,6 +414,7 @@
       !isBc &&
       !NON_RENDERABLE_CORE_FORMATS.has(fmt) &&
       fmt !== 'rg11b10ufloat' &&
+      fmt !== 'depth32float-stencil8' &&
       !TIER1_RENDERABLE_FORMATS.has(fmt)
     ) {
       ALWAYS_RENDERABLE_CORE_FORMATS.add(fmt);
@@ -709,6 +711,313 @@
       : undefined;
   }
 
+  // ---- D3D12 / DXGI -> WebGPU enum lookup tables (parity with runtime/gpu/pso_cache.{h,cpp}) ----
+
+  // Indexed by D3D12_BLEND (1..11, 14..21).
+  const D3D12_BLEND_TO_WGPU = Object.freeze([
+    undefined,
+    'zero',                  // 1: D3D12_BLEND_ZERO
+    'one',                   // 2: D3D12_BLEND_ONE
+    'src',                   // 3: D3D12_BLEND_SRC_COLOR
+    'one-minus-src',         // 4: D3D12_BLEND_INV_SRC_COLOR
+    'src-alpha',             // 5: D3D12_BLEND_SRC_ALPHA
+    'one-minus-src-alpha',   // 6: D3D12_BLEND_INV_SRC_ALPHA
+    'dst-alpha',             // 7: D3D12_BLEND_DEST_ALPHA
+    'one-minus-dst-alpha',   // 8: D3D12_BLEND_INV_DEST_ALPHA
+    'dst',                   // 9: D3D12_BLEND_DEST_COLOR
+    'one-minus-dst',         // 10: D3D12_BLEND_INV_DEST_COLOR
+    'src-alpha-saturated',   // 11: D3D12_BLEND_SRC_ALPHA_SAT
+    undefined,               // 12 (unused)
+    undefined,               // 13 (unused)
+    'constant',              // 14: D3D12_BLEND_BLEND_FACTOR
+    'one-minus-constant',    // 15: D3D12_BLEND_INV_BLEND_FACTOR
+    'src1',                  // 16: D3D12_BLEND_SRC1_COLOR
+    'one-minus-src1',        // 17: D3D12_BLEND_INV_SRC1_COLOR
+    'src1-alpha',            // 18: D3D12_BLEND_SRC1_ALPHA
+    'one-minus-src1-alpha',  // 19: D3D12_BLEND_INV_SRC1_ALPHA
+    'constant',              // 20: D3D12_BLEND_ALPHA_FACTOR
+    'one-minus-constant',    // 21: D3D12_BLEND_INV_ALPHA_FACTOR
+  ]);
+
+  // Indexed by D3D12_BLEND_OP (1..5).
+  const D3D12_BLEND_OP_TO_WGPU = Object.freeze([
+    undefined,
+    'add',              // 1: D3D12_BLEND_OP_ADD
+    'subtract',         // 2: D3D12_BLEND_OP_SUBTRACT
+    'reverse-subtract', // 3: D3D12_BLEND_OP_REV_SUBTRACT
+    'min',              // 4: D3D12_BLEND_OP_MIN
+    'max',              // 5: D3D12_BLEND_OP_MAX
+  ]);
+
+  // Indexed by D3D12_COMPARISON_FUNC (1..8).
+  const D3D12_COMPARISON_FUNC_TO_WGPU = Object.freeze([
+    undefined,
+    'never',          // 1: D3D12_COMPARISON_FUNC_NEVER
+    'less',           // 2: D3D12_COMPARISON_FUNC_LESS
+    'equal',          // 3: D3D12_COMPARISON_FUNC_EQUAL
+    'less-equal',     // 4: D3D12_COMPARISON_FUNC_LESS_EQUAL
+    'greater',        // 5: D3D12_COMPARISON_FUNC_GREATER
+    'not-equal',      // 6: D3D12_COMPARISON_FUNC_NOT_EQUAL
+    'greater-equal',  // 7: D3D12_COMPARISON_FUNC_GREATER_EQUAL
+    'always',         // 8: D3D12_COMPARISON_FUNC_ALWAYS
+  ]);
+
+  // Indexed by D3D12_CULL_MODE (1..3).
+  const D3D12_CULL_MODE_TO_WGPU = Object.freeze([
+    undefined,
+    'none',   // 1: D3D12_CULL_MODE_NONE
+    'front',  // 2: D3D12_CULL_MODE_FRONT
+    'back',   // 3: D3D12_CULL_MODE_BACK
+  ]);
+
+  // Indexed by D3D12_STENCIL_OP (1..8).
+  const D3D12_STENCIL_OP_TO_WGPU = Object.freeze([
+    undefined,
+    'keep',             // 1: D3D12_STENCIL_OP_KEEP
+    'zero',             // 2: D3D12_STENCIL_OP_ZERO
+    'replace',          // 3: D3D12_STENCIL_OP_REPLACE
+    'increment-clamp',  // 4: D3D12_STENCIL_OP_INCR_SAT
+    'decrement-clamp',  // 5: D3D12_STENCIL_OP_DECR_SAT
+    'invert',           // 6: D3D12_STENCIL_OP_INVERT
+    'increment-wrap',   // 7: D3D12_STENCIL_OP_INCR
+    'decrement-wrap',   // 8: D3D12_STENCIL_OP_DECR
+  ]);
+
+  // Indexed by D3D12_TEXTURE_ADDRESS_MODE (1..5).
+  const D3D12_ADDRESS_MODE_TO_WGPU = Object.freeze([
+    undefined,
+    'repeat',         // 1: D3D12_TEXTURE_ADDRESS_MODE_WRAP
+    'mirror-repeat',  // 2: D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+    'clamp-to-edge',  // 3: D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+    'clamp-to-edge',  // 4: D3D12_TEXTURE_ADDRESS_MODE_BORDER (WebGPU fallback)
+    'mirror-repeat',  // 5: D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE (WebGPU fallback)
+  ]);
+
+  // Pre-frozen filter decode descriptors indexed by (comparison << 4) | (anisotropic << 3) | (min << 2) | (mag << 1) | mip.
+  const D3D12_FILTER_RESULT_CACHE = (() => {
+    const arr = new Array(32);
+    for (let idx = 0; idx < 32; idx += 1) {
+      const comparison = (idx & 16) !== 0;
+      const anisotropic = (idx & 8) !== 0;
+      const minFilter = anisotropic || (idx & 4) !== 0 ? 'linear' : 'nearest';
+      const magFilter = anisotropic || (idx & 2) !== 0 ? 'linear' : 'nearest';
+      const mipmapFilter = anisotropic || (idx & 1) !== 0 ? 'linear' : 'nearest';
+      arr[idx] = Object.freeze({
+        minFilter,
+        magFilter,
+        mipmapFilter,
+        comparison,
+        anisotropic,
+      });
+    }
+    return Object.freeze(arr);
+  })();
+
+  // Valid D3D12_FILTER base patterns (low 7 bits: mip bit 0, mag bit 2, min bit 4, aniso bit 6;
+  // reduction bits 7..8: 0=standard, 1=comparison, 2=minimum, 3=maximum).
+  const VALID_D3D12_FILTER_BASE_BITS = new Set([0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x55]);
+
+  // Dense DXGI_FORMAT (0..120) -> canonical WebGPU GPUTextureFormat table matching pso_cache.cpp::describe_dxgi.
+  const DXGI_FORMAT_TO_WGPU = Object.freeze([
+    undefined,               // 0: UNKNOWN
+    'rgba32float',           // 1: R32G32B32A32_TYPELESS
+    'rgba32float',           // 2: R32G32B32A32_FLOAT
+    'rgba32uint',            // 3: R32G32B32A32_UINT
+    'rgba32sint',            // 4: R32G32B32A32_SINT
+    undefined,               // 5: R32G32B32_TYPELESS (no 3-ch 32-bit texture format)
+    undefined,               // 6: R32G32B32_FLOAT
+    undefined,               // 7: R32G32B32_UINT
+    undefined,               // 8: R32G32B32_SINT
+    'rgba16float',           // 9: R16G16B16A16_TYPELESS
+    'rgba16float',           // 10: R16G16B16A16_FLOAT
+    'rgba16unorm',           // 11: R16G16B16A16_UNORM
+    'rgba16uint',            // 12: R16G16B16A16_UINT
+    'rgba16snorm',           // 13: R16G16B16A16_SNORM
+    'rgba16sint',            // 14: R16G16B16A16_SINT
+    'rg32float',             // 15: R32G32_TYPELESS
+    'rg32float',             // 16: R32G32_FLOAT
+    'rg32uint',              // 17: R32G32_UINT
+    'rg32sint',              // 18: R32G32_SINT
+    'depth32float-stencil8', // 19: R32G8X24_TYPELESS
+    'depth32float-stencil8', // 20: D32_FLOAT_S8X24_UINT
+    'depth32float-stencil8', // 21: R32_FLOAT_X8X24_TYPELESS
+    'depth32float-stencil8', // 22: X32_TYPELESS_G8X24_UINT
+    'rgb10a2unorm',          // 23: R10G10B10A2_TYPELESS
+    'rgb10a2unorm',          // 24: R10G10B10A2_UNORM
+    'rgb10a2uint',           // 25: R10G10B10A2_UINT
+    'rg11b10ufloat',         // 26: R11G11B10_FLOAT
+    'rgba8unorm',            // 27: R8G8B8A8_TYPELESS
+    'rgba8unorm',            // 28: R8G8B8A8_UNORM
+    'rgba8unorm-srgb',       // 29: R8G8B8A8_UNORM_SRGB
+    'rgba8uint',             // 30: R8G8B8A8_UINT
+    'rgba8snorm',            // 31: R8G8B8A8_SNORM
+    'rgba8sint',             // 32: R8G8B8A8_SINT
+    'rg16float',             // 33: R16G16_TYPELESS
+    'rg16float',             // 34: R16G16_FLOAT
+    'rg16unorm',             // 35: R16G16_UNORM
+    'rg16uint',              // 36: R16G16_UINT
+    'rg16snorm',             // 37: R16G16_SNORM
+    'rg16sint',              // 38: R16G16_SINT
+    'r32float',              // 39: R32_TYPELESS (depth usage -> depth32float)
+    'depth32float',          // 40: D32_FLOAT
+    'r32float',              // 41: R32_FLOAT
+    'r32uint',               // 42: R32_UINT
+    'r32sint',               // 43: R32_SINT
+    'depth24plus-stencil8',  // 44: R24G8_TYPELESS
+    'depth24plus-stencil8',  // 45: D24_UNORM_S8_UINT
+    'depth24plus-stencil8',  // 46: R24_UNORM_X8_TYPELESS
+    'depth24plus-stencil8',  // 47: X24_TYPELESS_G8_UINT
+    'rg8unorm',              // 48: R8G8_TYPELESS
+    'rg8unorm',              // 49: R8G8_UNORM
+    'rg8uint',               // 50: R8G8_UINT
+    'rg8snorm',              // 51: R8G8_SNORM
+    'rg8sint',               // 52: R8G8_SINT
+    'r16float',              // 53: R16_TYPELESS (depth usage -> depth16unorm)
+    'r16float',              // 54: R16_FLOAT
+    'depth16unorm',          // 55: D16_UNORM
+    'r16unorm',              // 56: R16_UNORM
+    'r16uint',               // 57: R16_UINT
+    'r16snorm',              // 58: R16_SNORM
+    'r16sint',               // 59: R16_SINT
+    'r8unorm',               // 60: R8_TYPELESS
+    'r8unorm',               // 61: R8_UNORM
+    'r8uint',                // 62: R8_UINT
+    'r8snorm',               // 63: R8_SNORM
+    'r8sint',                // 64: R8_SINT
+    'rgba8unorm',            // 65: A8_UNORM (widened to rgba8unorm alpha channel)
+    undefined,               // 66: R1_UNORM
+    'rgb9e5ufloat',          // 67: R9G9B9E5_SHAREDEXP
+    undefined,               // 68: R8G8_B8G8_UNORM
+    undefined,               // 69: G8R8_G8B8_UNORM
+    'bc1-rgba-unorm',        // 70: BC1_TYPELESS
+    'bc1-rgba-unorm',        // 71: BC1_UNORM
+    'bc1-rgba-unorm-srgb',   // 72: BC1_UNORM_SRGB
+    'bc2-rgba-unorm',        // 73: BC2_TYPELESS
+    'bc2-rgba-unorm',        // 74: BC2_UNORM
+    'bc2-rgba-unorm-srgb',   // 75: BC2_UNORM_SRGB
+    'bc3-rgba-unorm',        // 76: BC3_TYPELESS
+    'bc3-rgba-unorm',        // 77: BC3_UNORM
+    'bc3-rgba-unorm-srgb',   // 78: BC3_UNORM_SRGB
+    'bc4-r-unorm',           // 79: BC4_TYPELESS
+    'bc4-r-unorm',           // 80: BC4_UNORM
+    'bc4-r-snorm',           // 81: BC4_SNORM
+    'bc5-rg-unorm',          // 82: BC5_TYPELESS
+    'bc5-rg-unorm',          // 83: BC5_UNORM
+    'bc5-rg-snorm',          // 84: BC5_SNORM
+    undefined,               // 85: B5G6R5_UNORM
+    'rgba8unorm',            // 86: B5G5R5A1_UNORM (promoted to rgba8unorm)
+    'bgra8unorm',            // 87: B8G8R8A8_UNORM
+    'bgra8unorm',            // 88: B8G8R8X8_UNORM
+    undefined,               // 89: R10G10B10_XR_BIAS_A2_UNORM
+    'bgra8unorm',            // 90: B8G8R8A8_TYPELESS
+    'bgra8unorm-srgb',       // 91: B8G8R8A8_UNORM_SRGB
+    'bgra8unorm',            // 92: B8G8R8X8_TYPELESS
+    'bgra8unorm-srgb',       // 93: B8G8R8X8_UNORM_SRGB
+    'bc6h-rgb-ufloat',       // 94: BC6H_TYPELESS
+    'bc6h-rgb-ufloat',       // 95: BC6H_UF16
+    'bc6h-rgb-float',        // 96: BC6H_SF16
+    'bc7-rgba-unorm',        // 97: BC7_TYPELESS
+    'bc7-rgba-unorm',        // 98: BC7_UNORM
+    'bc7-rgba-unorm-srgb',   // 99: BC7_UNORM_SRGB
+    undefined, undefined, undefined, undefined, undefined, // 100..104
+    undefined, undefined, undefined, undefined, undefined, // 105..109
+    undefined, undefined, undefined, undefined, undefined, // 110..114
+    'rgba8unorm',            // 115: B4G4R4A4_UNORM (promoted to rgba8unorm)
+    'rgba16float',           // 116: R10G10B10_7E3_A2_FLOAT (Xbox HDR promoted to rgba16float)
+    'rgba16float',           // 117: R10G10B10_6E4_A2_FLOAT (Xbox HDR promoted to rgba16float)
+    'depth24plus-stencil8',  // 118: D16_UNORM_S8_UINT (Xbox promoted to depth24plus-stencil8)
+    'depth24plus-stencil8',  // 119: R16_UNORM_X8_TYPELESS
+    'depth24plus-stencil8',  // 120: X16_TYPELESS_G8_UINT
+  ]);
+
+  function decodeD3D12BlendFactor(code) {
+    return typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < D3D12_BLEND_TO_WGPU.length
+      ? D3D12_BLEND_TO_WGPU[code]
+      : undefined;
+  }
+
+  function decodeD3D12BlendOp(code) {
+    return typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < D3D12_BLEND_OP_TO_WGPU.length
+      ? D3D12_BLEND_OP_TO_WGPU[code]
+      : undefined;
+  }
+
+  function decodeD3D12CompareFunction(code) {
+    return typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < D3D12_COMPARISON_FUNC_TO_WGPU.length
+      ? D3D12_COMPARISON_FUNC_TO_WGPU[code]
+      : undefined;
+  }
+
+  function decodeD3D12CullMode(code) {
+    return typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < D3D12_CULL_MODE_TO_WGPU.length
+      ? D3D12_CULL_MODE_TO_WGPU[code]
+      : undefined;
+  }
+
+  function decodeD3D12StencilOp(code) {
+    return typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < D3D12_STENCIL_OP_TO_WGPU.length
+      ? D3D12_STENCIL_OP_TO_WGPU[code]
+      : undefined;
+  }
+
+  function decodeD3D12AddressMode(code) {
+    return typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < D3D12_ADDRESS_MODE_TO_WGPU.length
+      ? D3D12_ADDRESS_MODE_TO_WGPU[code]
+      : undefined;
+  }
+
+  function decodeD3D12Filter(code) {
+    if (typeof code !== 'number' || (code | 0) !== code || code < 0 || code > 0x1ff) {
+      return undefined;
+    }
+    const baseBits = code & 0x7f;
+    if (!VALID_D3D12_FILTER_BASE_BITS.has(baseBits)) {
+      return undefined;
+    }
+    const reduction = (code >> 7) & 0x3;
+    const comparison = reduction === 1 ? 1 : 0;
+    const anisotropic = (baseBits & 0x40) !== 0 ? 1 : 0;
+    const minLinear = (baseBits & 0x10) !== 0 ? 1 : 0;
+    const magLinear = (baseBits & 0x04) !== 0 ? 1 : 0;
+    const mipLinear = (baseBits & 0x01) !== 0 ? 1 : 0;
+    const idx = (comparison << 4) | (anisotropic << 3) | (minLinear << 2) | (magLinear << 1) | mipLinear;
+    return D3D12_FILTER_RESULT_CACHE[idx];
+  }
+
+  function decodeDxgiFormat(code, options = null) {
+    if (
+      typeof code !== 'number' ||
+      (code | 0) !== code ||
+      code < 0 ||
+      code >= DXGI_FORMAT_TO_WGPU.length
+    ) {
+      return undefined;
+    }
+    if (options && (options.depth === true || options.usage === 'depth')) {
+      if (code === 39) return 'depth32float'; // R32_TYPELESS as depth
+      if (code === 53) return 'depth16unorm'; // R16_TYPELESS as depth
+    }
+    return DXGI_FORMAT_TO_WGPU[code];
+  }
+
   // ---- Pure scalar / target dimension helpers ----
 
   function finiteOr(value, fallback) {
@@ -822,15 +1131,26 @@
   }
 
   function isDepthTextureFormat(format) {
-    return typeof format === 'string' && DEPTH_TEXTURE_FORMATS.has(format);
+    if (typeof format !== 'string' || format.length === 0) return false;
+    if (DEPTH_TEXTURE_FORMATS.has(format)) return true;
+    if (CANONICAL_TEXTURE_FORMATS.has(format) || format === 'undefined') return false;
+    return DEPTH_TEXTURE_FORMATS.has(normalizeFormatFast(format));
   }
 
   function isCombinedDepthStencilFormat(format) {
-    return format === 'depth24plus-stencil8' || format === 'depth32float-stencil8';
+    if (format === 'depth24plus-stencil8' || format === 'depth32float-stencil8') return true;
+    if (typeof format !== 'string' || format.length === 0 || CANONICAL_TEXTURE_FORMATS.has(format)) {
+      return false;
+    }
+    const normalized = normalizeFormatFast(format);
+    return normalized === 'depth24plus-stencil8' || normalized === 'depth32float-stencil8';
   }
 
   function isDepthOrStencilTextureFormat(format) {
-    return typeof format === 'string' && DEPTH_OR_STENCIL_FORMATS.has(format);
+    if (typeof format !== 'string' || format.length === 0) return false;
+    if (DEPTH_OR_STENCIL_FORMATS.has(format)) return true;
+    if (CANONICAL_TEXTURE_FORMATS.has(format) || format === 'undefined') return false;
+    return DEPTH_OR_STENCIL_FORMATS.has(normalizeFormatFast(format));
   }
 
   function hasDepthAspect(format) {
@@ -838,7 +1158,17 @@
   }
 
   function hasStencilAspect(format) {
-    return typeof format === 'string' && (format === 'stencil8' || isCombinedDepthStencilFormat(format));
+    if (typeof format !== 'string' || format.length === 0) return false;
+    if (format === 'stencil8' || format === 'depth24plus-stencil8' || format === 'depth32float-stencil8') {
+      return true;
+    }
+    if (CANONICAL_TEXTURE_FORMATS.has(format) || format === 'undefined') return false;
+    const normalized = normalizeFormatFast(format);
+    return (
+      normalized === 'stencil8' ||
+      normalized === 'depth24plus-stencil8' ||
+      normalized === 'depth32float-stencil8'
+    );
   }
 
   function isBcCompressedFormat(format) {
@@ -944,7 +1274,10 @@
   }
 
   function isFloat32TextureFormat(format) {
-    return typeof format === 'string' && FLOAT32_TEXTURE_FORMATS.has(format);
+    if (typeof format !== 'string' || format.length === 0) return false;
+    if (FLOAT32_TEXTURE_FORMATS.has(format)) return true;
+    if (CANONICAL_TEXTURE_FORMATS.has(format) || format === 'undefined') return false;
+    return FLOAT32_TEXTURE_FORMATS.has(normalizeFormatFast(format));
   }
 
   function isIntegerTextureFormat(format) {
@@ -968,7 +1301,7 @@
     if (normalized === 'rg11b10ufloat') {
       return deviceHasFeature(device, 'rg11b10ufloat-renderable');
     }
-    if (TIER1_RENDERABLE_FORMATS.has(normalized)) {
+    if (TIER1_RENDERABLE_FORMATS.has(normalized) || TIER1_SNORM8_FORMATS.has(normalized)) {
       return deviceHasFeature(device, 'texture-formats-tier1');
     }
     return false;
@@ -1065,19 +1398,30 @@
   function isRenderAttachmentSupported(format, device) {
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
     if (ALWAYS_RENDERABLE_CORE_FORMATS.has(format)) return true;
-    if (isBcCompressedFormat(format) || NON_RENDERABLE_CORE_FORMATS.has(format)) return false;
-    if (format === 'rg11b10ufloat') return deviceHasFeature(device, 'rg11b10ufloat-renderable');
-    if (TIER1_RENDERABLE_FORMATS.has(format)) {
+    const normalized = normalizeFormatFast(format);
+    if (ALWAYS_RENDERABLE_CORE_FORMATS.has(normalized)) return true;
+    if (normalized === 'rg11b10ufloat') {
+      return deviceHasFeature(device, 'rg11b10ufloat-renderable');
+    }
+    if (normalized === 'depth32float-stencil8') {
+      return deviceHasFeature(device, 'depth32float-stencil8');
+    }
+    if (TIER1_RENDERABLE_FORMATS.has(normalized) || TIER1_SNORM8_FORMATS.has(normalized)) {
       return deviceHasFeature(device, 'texture-formats-tier1');
     }
-    return true;
+    if (isBcCompressedFormat(normalized) || NON_RENDERABLE_CORE_FORMATS.has(normalized)) {
+      return false;
+    }
+    return CANONICAL_TEXTURE_FORMATS.has(normalized);
   }
 
   function isMultisampleSupported(format, device) {
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
     if (ALWAYS_MULTISAMPLEABLE_CORE_FORMATS.has(format)) return true;
-    if (!isRenderAttachmentSupported(format, device)) return false;
-    if (NON_MULTISAMPLEABLE_CORE_FORMATS.has(format)) return false;
+    const normalized = normalizeFormatFast(format);
+    if (ALWAYS_MULTISAMPLEABLE_CORE_FORMATS.has(normalized)) return true;
+    if (!isRenderAttachmentSupported(normalized, device)) return false;
+    if (NON_MULTISAMPLEABLE_CORE_FORMATS.has(normalized)) return false;
     return true;
   }
 
@@ -1087,21 +1431,25 @@
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return 'float';
     const staticType = STATIC_TEXTURE_SAMPLE_TYPES.get(format);
     if (staticType !== undefined) return staticType;
-    if (FLOAT32_TEXTURE_FORMATS.has(format)) {
+    const normalized = normalizeFormatFast(format);
+    const normStatic = STATIC_TEXTURE_SAMPLE_TYPES.get(normalized);
+    if (normStatic !== undefined) return normStatic;
+    if (FLOAT32_TEXTURE_FORMATS.has(normalized)) {
       return deviceHasFeature(device, 'float32-filterable') ? 'float' : 'unfilterable-float';
     }
-    if (format.endsWith('uint')) return 'uint';
-    if (format.endsWith('sint')) return 'sint';
+    if (normalized.endsWith('uint')) return 'uint';
+    if (normalized.endsWith('sint')) return 'sint';
     return 'float';
   }
 
   function resolveEffectiveViewFormat(format, aspect) {
     if (typeof format !== 'string' || format.length === 0) return format;
+    const normalized = CANONICAL_TEXTURE_FORMATS.has(format) ? format : normalizeFormatFast(format);
     if (aspect === 'depth-only') {
-      if (format === 'depth32float-stencil8') return 'depth32float';
-      if (format === 'depth24plus-stencil8') return 'depth24plus';
+      if (normalized === 'depth32float-stencil8') return 'depth32float';
+      if (normalized === 'depth24plus-stencil8') return 'depth24plus';
     } else if (aspect === 'stencil-only') {
-      if (format === 'depth32float-stencil8' || format === 'depth24plus-stencil8') return 'stencil8';
+      if (normalized === 'depth32float-stencil8' || normalized === 'depth24plus-stencil8') return 'stencil8';
     }
     return format;
   }
@@ -1240,10 +1588,27 @@
     CORE_STORAGE_TEXTURE_FORMATS,
     TIER1_STORAGE_TEXTURE_FORMATS,
     NON_RENDERABLE_CORE_FORMATS,
+    TIER1_SNORM8_FORMATS,
     TIER1_RENDERABLE_FORMATS,
     BLENDABLE_CORE_FORMATS,
     NON_MULTISAMPLEABLE_CORE_FORMATS,
     VERTEX_FORMAT_BYTE_SIZES,
+    // D3D12 / DXGI -> WebGPU frozen lookup tables & decoders
+    D3D12_BLEND_TO_WGPU,
+    D3D12_BLEND_OP_TO_WGPU,
+    D3D12_COMPARISON_FUNC_TO_WGPU,
+    D3D12_CULL_MODE_TO_WGPU,
+    D3D12_STENCIL_OP_TO_WGPU,
+    D3D12_ADDRESS_MODE_TO_WGPU,
+    DXGI_FORMAT_TO_WGPU,
+    decodeD3D12BlendFactor,
+    decodeD3D12BlendOp,
+    decodeD3D12CompareFunction,
+    decodeD3D12CullMode,
+    decodeD3D12StencilOp,
+    decodeD3D12AddressMode,
+    decodeD3D12Filter,
+    decodeDxgiFormat,
     // Pure enum-decoding validators
     nameOf,
     decodeEnumName,

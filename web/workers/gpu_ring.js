@@ -12,6 +12,57 @@
   const GPU_PACKET_HEADER_BYTES = 8;
   const DEFAULT_BATCH_MAX_PACKETS = 256;
   const DEFAULT_WRAP_SCRATCH_BYTES = 65536;
+  const WAIT_ASYNC_PROMISE_OK = Promise.resolve('ok');
+  const WAIT_ASYNC_PROMISE_NOT_EQUAL = Promise.resolve('not-equal');
+  const WAIT_ASYNC_PROMISE_TIMED_OUT = Promise.resolve('timed-out');
+  const WAIT_ASYNC_PROMISE_UNSUPPORTED = Promise.resolve('unsupported');
+
+  // Keeps the event loop alive while a finite Atomics.waitAsync() is pending (fixes
+  // Node.js 20 where V8's waitAsync timer is unreffed and would otherwise allow the
+  // process/worker loop to exit prematurely), while clearing immediately on wakeup.
+  function awaitWaitAsyncPromise(promise, boundedTimeout, onSettled) {
+    if (typeof setTimeout !== 'function' || typeof clearTimeout !== 'function') {
+      if (!onSettled) {
+        return promise;
+      }
+      return promise.then((status) => {
+        onSettled(status);
+        return status;
+      });
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const graceMs = Math.min(2147483647, Math.ceil(boundedTimeout) + 25);
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          if (onSettled) {
+            onSettled('timed-out');
+          }
+          resolve('timed-out');
+        }
+      }, graceMs);
+      promise.then(
+        (status) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            if (onSettled) {
+              onSettled(status);
+            }
+            resolve(status);
+          }
+        },
+        (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        }
+      );
+    });
+  }
 
   // 32-bit word indices within the 64-byte header (offsets 0..64).
   const HEADER_INDEX = Object.freeze({
@@ -659,6 +710,9 @@
      * @returns {'ok'|'not-equal'|'timed-out'|'unsupported'}
      */
     waitForData(timeoutMs = 4) {
+      if (this._destroyed) {
+        return 'unsupported';
+      }
       const seq = Atomics.load(this._headerI32, HEADER_INDEX.NOTIFY_SEQ);
       const readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
       const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
@@ -681,6 +735,54 @@
     }
 
     /**
+     * Non-blocking, race-free async consumer wait using `Atomics.waitAsync` on NOTIFY_SEQ.
+     * Returns a cached resolved Promise (zero allocations) whenever data is already queued
+     * or `Atomics.waitAsync` completes synchronously.
+     *
+     * @param {number} [timeoutMs=4]
+     * @returns {Promise<'ok'|'not-equal'|'timed-out'|'unsupported'>}
+     */
+    waitForDataAsync(timeoutMs = 4) {
+      if (this._destroyed) {
+        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      }
+      const seq = Atomics.load(this._headerI32, HEADER_INDEX.NOTIFY_SEQ);
+      const readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
+      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+      const avail = (writePos - readPos) >>> 0;
+      if (avail > 0 && avail <= this._capacityBytes) {
+        return WAIT_ASYNC_PROMISE_OK;
+      }
+      if (typeof Atomics.waitAsync !== 'function') {
+        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      }
+      const boundedTimeout =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
+          ? timeoutMs
+          : 4;
+      try {
+        const res = Atomics.waitAsync(
+          this._headerI32,
+          HEADER_INDEX.NOTIFY_SEQ,
+          seq,
+          boundedTimeout
+        );
+        if (!res) {
+          return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+        }
+        if (res.async === false) {
+          if (res.value === 'not-equal') return WAIT_ASYNC_PROMISE_NOT_EQUAL;
+          if (res.value === 'timed-out') return WAIT_ASYNC_PROMISE_TIMED_OUT;
+          if (res.value === 'ok') return WAIT_ASYNC_PROMISE_OK;
+          return Promise.resolve(res.value);
+        }
+        return awaitWaitAsyncPromise(res.value, boundedTimeout, null);
+      } catch (_err) {
+        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      }
+    }
+
+    /**
      * Race-free producer wait until at least `requiredBytes` are free in the ring.
      *
      * @param {number} [requiredBytes=1]
@@ -688,6 +790,9 @@
      * @returns {'ok'|'not-equal'|'timed-out'|'unsupported'}
      */
     waitForSpace(requiredBytes = 1, timeoutMs = 4) {
+      if (this._destroyed) {
+        return 'unsupported';
+      }
       const req = sanitizeNonNegInt(requiredBytes);
       if (req === 0) {
         return 'ok';
@@ -717,6 +822,70 @@
         return res;
       } catch (_err) {
         return 'unsupported';
+      }
+    }
+
+    /**
+     * Non-blocking, race-free async producer wait using `Atomics.waitAsync` on READ_POS.
+     *
+     * @param {number} [requiredBytes=1]
+     * @param {number} [timeoutMs=4]
+     * @returns {Promise<'ok'|'not-equal'|'timed-out'|'unsupported'>}
+     */
+    waitForSpaceAsync(requiredBytes = 1, timeoutMs = 4) {
+      if (this._destroyed) {
+        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      }
+      const req = sanitizeNonNegInt(requiredBytes);
+      if (req === 0) {
+        return WAIT_ASYNC_PROMISE_OK;
+      }
+      if (req > this._capacityBytes) {
+        return WAIT_ASYNC_PROMISE_TIMED_OUT;
+      }
+      const readPos = Atomics.load(this._headerI32, HEADER_INDEX.READ_POS);
+      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+      const used = (writePos - (readPos >>> 0)) >>> 0;
+      const free = used >= this._capacityBytes ? 0 : this._capacityBytes - used;
+      if (free >= req) {
+        return WAIT_ASYNC_PROMISE_OK;
+      }
+      if (typeof Atomics.waitAsync !== 'function') {
+        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      }
+      const boundedTimeout =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
+          ? timeoutMs
+          : 4;
+      try {
+        const res = Atomics.waitAsync(
+          this._headerI32,
+          HEADER_INDEX.READ_POS,
+          readPos,
+          boundedTimeout
+        );
+        if (!res) {
+          return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+        }
+        if (res.async === false) {
+          if (res.value === 'not-equal') return WAIT_ASYNC_PROMISE_NOT_EQUAL;
+          if (res.value === 'timed-out') {
+            this.recordBackpressureWait(1);
+            return WAIT_ASYNC_PROMISE_TIMED_OUT;
+          }
+          if (res.value === 'ok') {
+            this.recordBackpressureWait(1);
+            return WAIT_ASYNC_PROMISE_OK;
+          }
+          return Promise.resolve(res.value);
+        }
+        return awaitWaitAsyncPromise(res.value, boundedTimeout, (status) => {
+          if (status === 'ok' || status === 'timed-out') {
+            this.recordBackpressureWait(1);
+          }
+        });
+      } catch (_err) {
+        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
       }
     }
 
@@ -908,9 +1077,20 @@
         throw new TypeError('GpuRingBuffer.drainTo requires a callback function');
       }
 
-      const readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
-      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
-      const avail = (writePos - readPos) >>> 0;
+      const cap = this._capacityBytes;
+      let readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
+      let writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+      let avail = (writePos - readPos) >>> 0;
+      if (avail > cap) {
+        for (let attempt = 0; attempt < 2 && avail > cap; attempt++) {
+          readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
+          writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+          avail = (writePos - readPos) >>> 0;
+        }
+        if (avail > 0x80000000) {
+          avail = 0;
+        }
+      }
       const curDrainCalls = this._drainCalls;
       this._drainCalls = curDrainCalls >= 0 && curDrainCalls < Infinity ? curDrainCalls + 1 : 1;
       if (avail === 0) {
@@ -918,7 +1098,6 @@
         this._emptyDrains = curEmpty >= 0 && curEmpty < Infinity ? curEmpty + 1 : 1;
         return 0;
       }
-      const cap = this._capacityBytes;
       const boundedAvail = avail > cap ? cap : avail;
       this._recordOccupancy(boundedAvail);
 
@@ -1052,9 +1231,19 @@
       const hdrI32 = this._headerI32;
       const cap = this._capacityBytes;
       const mask = this._mask;
-      const readPos = Atomics.load(hdrU32, HEADER_INDEX.READ_POS);
-      const writePos = Atomics.load(hdrU32, HEADER_INDEX.WRITE_POS);
-      const avail = (writePos - readPos) >>> 0;
+      let readPos = Atomics.load(hdrU32, HEADER_INDEX.READ_POS);
+      let writePos = Atomics.load(hdrU32, HEADER_INDEX.WRITE_POS);
+      let avail = (writePos - readPos) >>> 0;
+      if (avail > cap) {
+        for (let attempt = 0; attempt < 2 && avail > cap; attempt++) {
+          readPos = Atomics.load(hdrU32, HEADER_INDEX.READ_POS);
+          writePos = Atomics.load(hdrU32, HEADER_INDEX.WRITE_POS);
+          avail = (writePos - readPos) >>> 0;
+        }
+        if (avail > 0x80000000) {
+          avail = 0;
+        }
+      }
       const curDrainCalls = this._drainCalls;
       this._drainCalls = curDrainCalls >= 0 && curDrainCalls < Infinity ? curDrainCalls + 1 : 1;
       if (avail === 0) {
@@ -1085,6 +1274,7 @@
       let completedPackets = 0;
       let completedBytes = 0;
       let committedBytes = 0;
+      let discardedCorruptBytes = 0;
 
       try {
         while (completedPackets < limit) {
@@ -1119,6 +1309,8 @@
             if (payloadBytes > cap - GPU_PACKET_HEADER_BYTES) {
               const curCorrupt = this._corruptHeaders;
               this._corruptHeaders = curCorrupt >= 0 && curCorrupt < Infinity ? curCorrupt + 1 : 1;
+              Atomics.add(hdrU32, HEADER_INDEX.DROPPED_PACKETS, 1);
+              discardedCorruptBytes = remaining;
             }
             break;
           }
@@ -1187,12 +1379,13 @@
           }
         }
       } finally {
+        const advanceBytes = completedBytes + discardedCorruptBytes;
+        if (advanceBytes > committedBytes) {
+          const nextRead = (readPos + advanceBytes) >>> 0;
+          Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
+          Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+        }
         if (completedBytes > 0) {
-          if (committedBytes < completedBytes) {
-            const nextRead = (readPos + completedBytes) >>> 0;
-            Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
-            Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
-          }
           const curTotal = this._totalBytesDrained;
           this._totalBytesDrained =
             (curTotal >= 0 && curTotal < Infinity ? curTotal : 0) + completedBytes;
@@ -1231,7 +1424,7 @@
       }
 
       const batchWrapped = completedBytes > 0 && startOffset + completedBytes > cap;
-      const remainingBytes = boundedAvail - completedBytes;
+      const remainingBytes = boundedAvail - completedBytes - discardedCorruptBytes;
 
       if (reuseResult) {
         const out = this._reusableBatchResult;
@@ -1330,9 +1523,19 @@
       const hdrI32 = this._headerI32;
       const cap = this._capacityBytes;
       const mask = this._mask;
-      const readPos = Atomics.load(hdrU32, HEADER_INDEX.READ_POS);
-      const writePos = Atomics.load(hdrU32, HEADER_INDEX.WRITE_POS);
-      const avail = (writePos - readPos) >>> 0;
+      let readPos = Atomics.load(hdrU32, HEADER_INDEX.READ_POS);
+      let writePos = Atomics.load(hdrU32, HEADER_INDEX.WRITE_POS);
+      let avail = (writePos - readPos) >>> 0;
+      if (avail > cap) {
+        for (let attempt = 0; attempt < 2 && avail > cap; attempt++) {
+          readPos = Atomics.load(hdrU32, HEADER_INDEX.READ_POS);
+          writePos = Atomics.load(hdrU32, HEADER_INDEX.WRITE_POS);
+          avail = (writePos - readPos) >>> 0;
+        }
+        if (avail > 0x80000000) {
+          avail = 0;
+        }
+      }
       const curDrainCalls = this._drainCalls;
       this._drainCalls = curDrainCalls >= 0 && curDrainCalls < Infinity ? curDrainCalls + 1 : 1;
 
@@ -1364,6 +1567,7 @@
       let completedPackets = 0;
       let completedBytes = 0;
       let committedBytes = 0;
+      let discardedCorruptBytes = 0;
       let anyPacketWrapped = false;
 
       try {
@@ -1399,6 +1603,8 @@
             if (payloadBytes > cap - GPU_PACKET_HEADER_BYTES) {
               const curCorrupt = this._corruptHeaders;
               this._corruptHeaders = curCorrupt >= 0 && curCorrupt < Infinity ? curCorrupt + 1 : 1;
+              Atomics.add(hdrU32, HEADER_INDEX.DROPPED_PACKETS, 1);
+              discardedCorruptBytes = remaining;
             }
             break;
           }
@@ -1462,12 +1668,13 @@
           }
         }
       } finally {
+        const advanceBytes = completedBytes + discardedCorruptBytes;
+        if (advanceBytes > committedBytes) {
+          const nextRead = (readPos + advanceBytes) >>> 0;
+          Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
+          Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+        }
         if (completedBytes > 0) {
-          if (committedBytes < completedBytes) {
-            const nextRead = (readPos + completedBytes) >>> 0;
-            Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
-            Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
-          }
           const curTotal = this._totalBytesDrained;
           this._totalBytesDrained =
             (curTotal >= 0 && curTotal < Infinity ? curTotal : 0) + completedBytes;
@@ -1509,7 +1716,7 @@
 
       const batchWrapped = completedBytes > 0 && startOffset + completedBytes > cap;
       const zeroCopy = completedBytes > 0 && !anyPacketWrapped;
-      const remainingBytes = boundedAvail - completedBytes;
+      const remainingBytes = boundedAvail - completedBytes - discardedCorruptBytes;
 
       if (reuseResult) {
         const out = this._reusableDrainResult;
@@ -1613,9 +1820,20 @@
         }
       }
 
-      const readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
-      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
-      const avail = (writePos - readPos) >>> 0;
+      const cap = this._capacityBytes;
+      let readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
+      let writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+      let avail = (writePos - readPos) >>> 0;
+      if (avail > cap) {
+        for (let attempt = 0; attempt < 2 && avail > cap; attempt++) {
+          readPos = Atomics.load(this._headerU32, HEADER_INDEX.READ_POS);
+          writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+          avail = (writePos - readPos) >>> 0;
+        }
+        if (avail > 0x80000000) {
+          avail = 0;
+        }
+      }
       const curDrainCalls = this._drainCalls;
       this._drainCalls = curDrainCalls >= 0 && curDrainCalls < Infinity ? curDrainCalls + 1 : 1;
 
@@ -1633,10 +1851,9 @@
         return { packets: 0, bytes: 0, remainingBytes: 0, wrapped: false, zeroCopy: false };
       }
 
-      const boundedAvail = avail > this._capacityBytes ? this._capacityBytes : avail;
+      const boundedAvail = avail > cap ? cap : avail;
       this._recordOccupancy(boundedAvail);
 
-      const cap = this._capacityBytes;
       const mask = this._mask;
       const data = this._data;
       const dataView = this._dataView;
@@ -1645,6 +1862,7 @@
       const startOffset = readPos & mask;
       let spanBytes = 0;
       let packetCount = 0;
+      let discardedCorruptBytes = 0;
 
       if (framed) {
         while (packetCount < maxPackets) {
@@ -1672,6 +1890,8 @@
             if (payloadBytes > cap - GPU_PACKET_HEADER_BYTES) {
               const curCorrupt = this._corruptHeaders;
               this._corruptHeaders = curCorrupt >= 0 && curCorrupt < Infinity ? curCorrupt + 1 : 1;
+              Atomics.add(this._headerU32, HEADER_INDEX.DROPPED_PACKETS, 1);
+              discardedCorruptBytes = remaining;
             }
             break;
           }
@@ -1694,12 +1914,18 @@
       }
 
       if (spanBytes === 0) {
+        if (discardedCorruptBytes > 0) {
+          const nextRead = (readPos + discardedCorruptBytes) >>> 0;
+          Atomics.store(this._headerU32, HEADER_INDEX.READ_POS, nextRead);
+          Atomics.notify(this._headerI32, HEADER_INDEX.READ_POS, 1);
+        }
+        const remainingAfterDiscard = boundedAvail - discardedCorruptBytes;
         const curEmpty = this._emptyDrains;
         this._emptyDrains = curEmpty >= 0 && curEmpty < Infinity ? curEmpty + 1 : 1;
         if (reuseResult) {
           this._reusableDrainResult.packets = 0;
           this._reusableDrainResult.bytes = 0;
-          this._reusableDrainResult.remainingBytes = boundedAvail;
+          this._reusableDrainResult.remainingBytes = remainingAfterDiscard;
           this._reusableDrainResult.wrapped = false;
           this._reusableDrainResult.zeroCopy = false;
           return this._reusableDrainResult;
@@ -1707,7 +1933,7 @@
         return {
           packets: 0,
           bytes: 0,
-          remainingBytes: boundedAvail,
+          remainingBytes: remainingAfterDiscard,
           wrapped: false,
           zeroCopy: false,
         };
@@ -1758,7 +1984,7 @@
       // Only advance READ_POS and telemetry if handler succeeds without throwing.
       handler(bytesView, viewOffset, spanBytes, span);
 
-      const nextRead = (readPos + spanBytes) >>> 0;
+      const nextRead = (readPos + spanBytes + discardedCorruptBytes) >>> 0;
       Atomics.store(this._headerU32, HEADER_INDEX.READ_POS, nextRead);
       Atomics.notify(this._headerI32, HEADER_INDEX.READ_POS, 1);
 
@@ -1794,7 +2020,7 @@
         }
       }
 
-      const remainingBytes = boundedAvail - spanBytes;
+      const remainingBytes = boundedAvail - spanBytes - discardedCorruptBytes;
       if (reuseResult) {
         this._reusableDrainResult.packets = packetCount;
         this._reusableDrainResult.bytes = spanBytes;

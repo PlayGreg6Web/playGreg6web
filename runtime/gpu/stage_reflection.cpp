@@ -15,7 +15,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 
 namespace playgta6::gpu {
 
@@ -1892,7 +1891,6 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                             uint32_t slot_val = 0;
                                             bool slot_ok = false;
                                             bool kind_ok = false;
-                                            std::string bad_kind;
                                             uint32_t min_sz = 0;
                                             bool min_sz_ok = true;
                                             bool has_source_field = false;
@@ -1916,8 +1914,6 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                                             }
                                                             if (binding_kind_from_name(kv, &entry.kind)) {
                                                                 kind_ok = true;
-                                                            } else {
-                                                                bad_kind.assign(kv);
                                                             }
                                                             return true;
                                                         }
@@ -2716,11 +2712,8 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
     out->vs_outputs.assign_exact(st_scratch.vs_outputs.data(), st_scratch.vs_outputs.size());
     out->ps_inputs.assign_exact(st_scratch.ps_inputs.data(), st_scratch.ps_inputs.size());
     out->address_sources.assign_exact(st_scratch.address_sources.data(), st_scratch.address_sources.size());
-    if (!st_scratch.ro_pack_entries.empty()) {
-        out->set_ro_pack_entries(st_scratch.ro_pack_entries);
-    }
-    if (!st_scratch.st_spill_entries.empty()) {
-        out->set_st_spill_entries(st_scratch.st_spill_entries);
+    if (!st_scratch.ro_pack_entries.empty() || !st_scratch.st_spill_entries.empty()) {
+        out->set_pack_entries(st_scratch.ro_pack_entries, st_scratch.st_spill_entries);
     }
     return true;
 }
@@ -3232,14 +3225,15 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     *cb_index_param_out = d3d::kNoIndex;
     *cb_index_dword_out = 0;
     *cb_index_stride_out = 0;
-    const uint32_t b_cb_byte_offset = b.cb_byte_offset();
-    const uint32_t b_cb_bit_offset = b.cb_bit_offset();
-    const uint32_t b_cb_mask = b.cb_mask();
-    const uint32_t b_cb_index_stride = b.cb_index_stride();
-    const uint32_t b_cb_index_user_sgpr = b.cb_index_user_sgpr();
-    const uint32_t b_user_sgpr = b.user_sgpr();
-    const uint32_t b_table_byte_offset = b.table_byte_offset();
-    const ReflectedCbv b_cbv = b.cbv();
+    const ReflectedBindingExt* ext = b.extended();
+    const uint32_t b_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
+    const uint32_t b_cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
+    const uint32_t b_cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
+    const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
+    const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
+    const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
+    const uint32_t b_table_byte_offset = ext != nullptr ? ext->table_byte_offset : b.table_byte_offset();
+    const ReflectedCbv b_cbv = ext != nullptr ? ext->cbv : ReflectedCbv::RootDescriptor;
     if (b_cb_byte_offset % 4 != 0) {
         *why = "byte offset " + std::to_string(b_cb_byte_offset) + " is not dword-aligned";
         return false;
@@ -3385,34 +3379,45 @@ struct StageJoinedBinding {
 // Candidate GFX10.3 shifted user-data bases for a graphics stage whose user SGPRs fall past the
 // default s8 range: try canonical NGG/merged (s16) and 4-SGPR-shifted (s12) bases first, then
 // bases derived by aligning the stage's minimum user SGPR with each root parameter (even bases
-// first, bounded to valid graphics user SGPR bases <= 24).
-std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDesc& rs, const StageReflection& refl) {
+// first, bounded to valid graphics user SGPR bases <= 24). Stored inline on the stack (at most 16
+// possible values in 9..24; zero heap allocations).
+struct ShiftedBaseCandidates {
+    std::array<uint32_t, 16> data{};
+    uint32_t count = 0;
+
+    const uint32_t* begin() const noexcept { return data.data(); }
+    const uint32_t* end() const noexcept { return data.data() + count; }
+};
+
+ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDesc& rs,
+                                                      const StageReflection& refl) noexcept {
     constexpr uint32_t kMaxShiftedUserDataBase = 24;
     uint32_t min_sgpr = UINT32_MAX;
-    auto scan_binding = [&](const ReflectedBinding& b) {
+    auto scan_binding = [&](const ReflectedBinding& b) noexcept {
+        const ReflectedBindingExt* ext = b.extended();
         switch (b.source) {
             case ReflectedSource::Table:
             case ReflectedSource::RootConstants:
             case ReflectedSource::RootDescriptor:
             case ReflectedSource::CbvIndexedSamplerHeap:
             case ReflectedSource::CbvIndexedResourceHeap:
-                min_sgpr = std::min(min_sgpr, b.user_sgpr());
-                if (b.cb_index_stride() != 0) {
-                    min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr());
+                min_sgpr = std::min(min_sgpr, ext != nullptr ? ext->user_sgpr : b.user_sgpr());
+                if (ext != nullptr && ext->cb_index_stride != 0) {
+                    min_sgpr = std::min(min_sgpr, ext->cb_index_user_sgpr);
                 }
                 break;
             case ReflectedSource::LaneIndexedSamplerHeap:
             case ReflectedSource::LaneIndexedResourceHeap:
-                if (b.lane_has_window_base()) {
-                    min_sgpr = std::min(min_sgpr, b.user_sgpr());
-                    if (b.cb_index_stride() != 0) {
-                        min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr());
+                if (ext != nullptr && ext->lane_has_window_base) {
+                    min_sgpr = std::min(min_sgpr, ext->user_sgpr);
+                    if (ext->cb_index_stride != 0) {
+                        min_sgpr = std::min(min_sgpr, ext->cb_index_user_sgpr);
                     }
                 }
                 break;
             case ReflectedSource::SamplerHeap:
             case ReflectedSource::ResourceHeap:
-                min_sgpr = std::min(min_sgpr, b.heap_index_sgpr());
+                min_sgpr = std::min(min_sgpr, ext != nullptr ? ext->heap_index_sgpr : 0u);
                 break;
             case ReflectedSource::StaticSampler:
             case ReflectedSource::InlineSampler:
@@ -3429,20 +3434,41 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
     for (const ReflectedBinding& b : refl.st_spill_entries()) {
         scan_binding(b);
     }
-    std::vector<uint32_t> candidates;
-    auto add_unique = [&](uint32_t base) {
+    ShiftedBaseCandidates candidates{};
+    uint32_t seen_mask = 0;
+    auto add_unique = [&](uint32_t base) noexcept {
         if (base <= kGraphicsUserDataBase || base > kMaxShiftedUserDataBase) {
             return;
         }
-        if (std::find(candidates.begin(), candidates.end(), base) == candidates.end()) {
-            candidates.push_back(base);
+        const uint32_t bit = 1u << (base - kGraphicsUserDataBase - 1u);
+        if ((seen_mask & bit) == 0u) {
+            seen_mask |= bit;
+            candidates.data[candidates.count++] = base;
         }
     };
     add_unique(kMeshUserDataBase);  // 16: NGG / merged VS
     add_unique(12);                 // 12: 4-SGPR-shifted VS
     if (min_sgpr != UINT32_MAX) {
-        std::vector<uint32_t> even_derived;
-        std::vector<uint32_t> odd_derived;
+        std::array<uint32_t, 16> even_derived{};
+        std::array<uint32_t, 16> odd_derived{};
+        uint32_t even_count = 0;
+        uint32_t odd_count = 0;
+        uint32_t derived_mask = 0;
+        auto record_derived = [&](uint32_t cand) noexcept {
+            if (cand <= kGraphicsUserDataBase || cand > kMaxShiftedUserDataBase) {
+                return;
+            }
+            const uint32_t bit = 1u << (cand - kGraphicsUserDataBase - 1u);
+            if ((derived_mask & bit) != 0u) {
+                return;
+            }
+            derived_mask |= bit;
+            if ((cand % 2u) == 0u) {
+                even_derived[even_count++] = cand;
+            } else {
+                odd_derived[odd_count++] = cand;
+            }
+        };
         uint32_t param_off = 0;
         for (const d3d::RootParameterDesc& p : rs.parameters) {
             const uint32_t dwords = parameter_dwords(p);
@@ -3450,34 +3476,27 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
             for (uint32_t d = 0; d < span; ++d) {
                 const uint32_t off = param_off + d;
                 if (min_sgpr >= off) {
-                    const uint32_t cand = min_sgpr - off;
-                    if (cand > kGraphicsUserDataBase && cand <= kMaxShiftedUserDataBase) {
-                        ((cand % 2u == 0) ? even_derived : odd_derived).push_back(cand);
-                    }
+                    record_derived(min_sgpr - off);
                 }
             }
             param_off += dwords;
         }
-        auto note_implicit_off = [&](uint32_t off) {
-            if (min_sgpr >= off) {
-                const uint32_t cand = min_sgpr - off;
-                if (cand > kGraphicsUserDataBase && cand <= kMaxShiftedUserDataBase) {
-                    ((cand % 2u == 0) ? even_derived : odd_derived).push_back(cand);
-                }
-            }
-        };
         if ((rs.flags & d3d::RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed) != 0) {
-            note_implicit_off(param_off);
+            if (min_sgpr >= param_off) {
+                record_derived(min_sgpr - param_off);
+            }
             ++param_off;
         }
         if ((rs.flags & d3d::RootSignatureFlags::SamplerHeapDirectlyIndexed) != 0) {
-            note_implicit_off(param_off);
+            if (min_sgpr >= param_off) {
+                record_derived(min_sgpr - param_off);
+            }
         }
-        for (uint32_t b : even_derived) {
-            add_unique(b);
+        for (uint32_t i = 0; i < even_count; ++i) {
+            add_unique(even_derived[i]);
         }
-        for (uint32_t b : odd_derived) {
-            add_unique(b);
+        for (uint32_t i = 0; i < odd_count; ++i) {
+            add_unique(odd_derived[i]);
         }
     }
     return candidates;
@@ -3514,10 +3533,11 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
         d3d::DescriptorRangeType cls = d3d::DescriptorRangeType::Srv;
         uint32_t reg = 0, space = 0;
         if (b.source == ReflectedSource::SamplerHeap || b.source == ReflectedSource::ResourceHeap) {
-            const uint32_t b_heap_shift = b.heap_shift();
-            const uint32_t b_heap_stride = b.heap_stride();
-            const uint32_t b_heap_index_sgpr = b.heap_index_sgpr();
-            const uint32_t b_heap_base_sgpr = b.heap_base_sgpr();
+            const ReflectedBindingExt* ext = b.extended();
+            const uint32_t b_heap_shift = ext != nullptr ? ext->heap_shift : 0u;
+            const uint32_t b_heap_stride = ext != nullptr ? ext->heap_stride : 0u;
+            const uint32_t b_heap_index_sgpr = ext != nullptr ? ext->heap_index_sgpr : 0u;
+            const uint32_t b_heap_base_sgpr = ext != nullptr ? ext->heap_base_sgpr : 0u;
             if (b_heap_shift >= 32) {
                 fail(b, "heap shift " + std::to_string(b_heap_shift) + " must be < 32");
                 continue;
@@ -3565,11 +3585,12 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             }
         } else if (b.source == ReflectedSource::CbvIndexedSamplerHeap ||
                    b.source == ReflectedSource::CbvIndexedResourceHeap) {
-            const uint32_t b_heap_shift = b.heap_shift();
-            const uint32_t b_heap_stride = b.heap_stride();
-            const uint32_t b_user_sgpr = b.user_sgpr();
-            const uint32_t b_cb_index_stride = b.cb_index_stride();
-            const uint32_t b_cb_index_user_sgpr = b.cb_index_user_sgpr();
+            const ReflectedBindingExt* ext = b.extended();
+            const uint32_t b_heap_shift = ext != nullptr ? ext->heap_shift : 0u;
+            const uint32_t b_heap_stride = ext != nullptr ? ext->heap_stride : 0u;
+            const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
+            const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
+            const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
             if (b_heap_shift >= 32) {
                 fail(b, "heap shift " + std::to_string(b_heap_shift) + " must be < 32");
                 continue;
@@ -3578,7 +3599,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             // from it at draw time, the class follows the kind.
             int pi = -1;
             d3d::HeapIndexSource from = d3d::HeapIndexSource::CbRootDescriptor;
-            uint32_t eff_cb_byte_offset = b.cb_byte_offset();
+            uint32_t eff_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
             uint32_t cb_idx_param = d3d::kNoIndex;
             uint32_t cb_idx_dword = 0;
             uint32_t cb_idx_stride = 0;
@@ -3614,20 +3635,21 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 lb.join.heap_stride = b_heap_stride;
             }
             lb.join.cb_byte_offset = eff_cb_byte_offset;
-            lb.join.cb_bit_offset = b.cb_bit_offset();
-            lb.join.cb_mask = b.cb_mask();
+            lb.join.cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
+            lb.join.cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
             lb.join.cb_index_parameter = cb_idx_param;
             lb.join.cb_index_dword = cb_idx_dword;
             lb.join.cb_index_stride = cb_idx_stride;
         } else if (b.source == ReflectedSource::LaneIndexedSamplerHeap ||
                    b.source == ReflectedSource::LaneIndexedResourceHeap) {
-            const uint32_t b_lane_max_count = b.lane_max_count();
-            const uint32_t b_heap_shift = b.heap_shift();
-            const uint32_t b_heap_stride = b.heap_stride();
-            const bool b_lane_has_window_base = b.lane_has_window_base();
-            const uint32_t b_user_sgpr = b.user_sgpr();
-            const uint32_t b_cb_index_stride = b.cb_index_stride();
-            const uint32_t b_cb_index_user_sgpr = b.cb_index_user_sgpr();
+            const ReflectedBindingExt* ext = b.extended();
+            const uint32_t b_lane_max_count = ext != nullptr ? ext->lane_max_count : 0u;
+            const uint32_t b_heap_shift = ext != nullptr ? ext->heap_shift : 0u;
+            const uint32_t b_heap_stride = ext != nullptr ? ext->heap_stride : 0u;
+            const bool b_lane_has_window_base = ext != nullptr ? ext->lane_has_window_base : false;
+            const uint32_t b_user_sgpr = ext != nullptr ? ext->user_sgpr : b.user_sgpr();
+            const uint32_t b_cb_index_stride = ext != nullptr ? ext->cb_index_stride : 0u;
+            const uint32_t b_cb_index_user_sgpr = ext != nullptr ? ext->cb_index_user_sgpr : 0u;
             if (b_lane_max_count == 0 || b_lane_max_count > kMaxLaneIndexedWindow || b_heap_shift >= 32) {
                 fail(b, "lane-indexed heap needs max_count in 1.." + std::to_string(kMaxLaneIndexedWindow) +
                             " and shift < 32");
@@ -3649,7 +3671,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             int pi = -1;
             d3d::HeapIndexSource from = d3d::HeapIndexSource::Constant;
             uint32_t slot = 0;
-            uint32_t eff_cb_byte_offset = b.cb_byte_offset();
+            uint32_t eff_cb_byte_offset = ext != nullptr ? ext->cb_byte_offset : 0u;
             uint32_t cb_idx_param = d3d::kNoIndex;
             uint32_t cb_idx_dword = 0;
             uint32_t cb_idx_stride = 0;
@@ -3685,8 +3707,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 lb.join.heap_index_parameter = pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(pi);
                 lb.join.cb_table_slot = slot;
                 lb.join.cb_byte_offset = eff_cb_byte_offset;
-                lb.join.cb_bit_offset = b.cb_bit_offset();
-                lb.join.cb_mask = b.cb_mask();
+                lb.join.cb_bit_offset = ext != nullptr ? ext->cb_bit_offset : 0u;
+                lb.join.cb_mask = ext != nullptr ? ext->cb_mask : 0xffffffffu;
                 lb.join.cb_index_parameter = cb_idx_param;
                 lb.join.cb_index_dword = cb_idx_dword;
                 lb.join.cb_index_stride = cb_idx_stride;
@@ -4109,6 +4131,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         *report += binding_key(b) + ": " + why + "\n";
         ok = false;
     };
+    std::vector<StageJoinedBinding> stage_bindings;
+    std::vector<StageJoinedBinding> stage_ro_pack;
+    std::vector<StageJoinedBinding> stage_st_spill;
+    std::string stage_report;
     for (const ReflectedStageRef& st : stages) {
         if (st.reflection == nullptr) {
             continue;
@@ -4153,10 +4179,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
 
         const uint32_t explicit_base = st.user_data_base != 0 ? st.user_data_base : options.user_data_base;
-        std::vector<StageJoinedBinding> stage_bindings;
-        std::vector<StageJoinedBinding> stage_ro_pack;
-        std::vector<StageJoinedBinding> stage_st_spill;
-        std::string stage_report;
+        stage_bindings.clear();
+        stage_ro_pack.clear();
+        stage_st_spill.clear();
+        stage_report.clear();
         bool had_uncovered_user_sgpr = false;
         uint64_t root_table_coercions = 0;
         bool stage_ok =
@@ -4179,37 +4205,41 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         bool allow_covered_shift = false;
         if (!stage_ok && !had_uncovered_user_sgpr && explicit_base == 0 && is_vertex_stage && has_rs_sgprs) {
             uint32_t min_sgpr = UINT32_MAX;
-            std::vector<uint32_t> distinct_sgprs;
-            auto note_sgpr = [&](uint32_t sgpr) {
+            uint32_t first_sgpr = UINT32_MAX;
+            bool has_two_distinct_sgprs = false;
+            auto note_sgpr = [&](uint32_t sgpr) noexcept {
                 min_sgpr = std::min(min_sgpr, sgpr);
-                if (std::find(distinct_sgprs.begin(), distinct_sgprs.end(), sgpr) == distinct_sgprs.end()) {
-                    distinct_sgprs.push_back(sgpr);
+                if (first_sgpr == UINT32_MAX) {
+                    first_sgpr = sgpr;
+                } else if (first_sgpr != sgpr) {
+                    has_two_distinct_sgprs = true;
                 }
             };
-            auto scan_for_shift = [&](const ReflectedBinding& b) {
+            auto scan_for_shift = [&](const ReflectedBinding& b) noexcept {
+                const ReflectedBindingExt* ext = b.extended();
                 switch (b.source) {
                     case ReflectedSource::Table:
                     case ReflectedSource::RootConstants:
                     case ReflectedSource::RootDescriptor:
                     case ReflectedSource::CbvIndexedSamplerHeap:
                     case ReflectedSource::CbvIndexedResourceHeap:
-                        note_sgpr(b.user_sgpr());
-                        if (b.cb_index_stride() != 0) {
-                            note_sgpr(b.cb_index_user_sgpr());
+                        note_sgpr(ext != nullptr ? ext->user_sgpr : b.user_sgpr());
+                        if (ext != nullptr && ext->cb_index_stride != 0) {
+                            note_sgpr(ext->cb_index_user_sgpr);
                         }
                         break;
                     case ReflectedSource::LaneIndexedSamplerHeap:
                     case ReflectedSource::LaneIndexedResourceHeap:
-                        if (b.lane_has_window_base()) {
-                            note_sgpr(b.user_sgpr());
-                            if (b.cb_index_stride() != 0) {
-                                note_sgpr(b.cb_index_user_sgpr());
+                        if (ext != nullptr && ext->lane_has_window_base) {
+                            note_sgpr(ext->user_sgpr);
+                            if (ext->cb_index_stride != 0) {
+                                note_sgpr(ext->cb_index_user_sgpr);
                             }
                         }
                         break;
                     case ReflectedSource::SamplerHeap:
                     case ReflectedSource::ResourceHeap:
-                        note_sgpr(b.heap_index_sgpr());
+                        note_sgpr(ext != nullptr ? ext->heap_index_sgpr : 0u);
                         break;
                     case ReflectedSource::StaticSampler:
                     case ReflectedSource::InlineSampler:
@@ -4227,7 +4257,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                 scan_for_shift(b);
             }
             allow_covered_shift =
-                min_sgpr != UINT32_MAX && (min_sgpr >= kMeshUserDataBase || distinct_sgprs.size() >= 2u);
+                min_sgpr != UINT32_MAX && (min_sgpr >= kMeshUserDataBase || has_two_distinct_sgprs);
         }
         if (!stage_ok && (had_uncovered_user_sgpr || allow_covered_shift) && explicit_base == 0 &&
             is_non_compute_stage && has_rs_sgprs) {
@@ -4477,6 +4507,16 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             ++lane_indexed;
         }
     }
+    for (const JoinedBinding& jb : ro_pack_joined) {
+        if (jb.lane_scalar) {
+            ++lane_indexed;
+        }
+    }
+    for (const JoinedBinding& jb : st_spill_joined) {
+        if (jb.lane_scalar) {
+            ++lane_indexed;
+        }
+    }
     if (stats != nullptr) {
         stats->lane_indexed_bindings += lane_indexed;
     }
@@ -4565,7 +4605,11 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             }
             for (const JoinedBinding& jb : ro_pack_joined) {
                 const uint32_t slot = static_cast<uint32_t>(jb.packed_key & 0xffffffffu);
-                layout.ro_pack_entries[slot] = jb.lb;
+                bridge::LayoutBinding lb = jb.lb;
+                if (jb.unresolved) {
+                    lb.join.unresolved_reason = static_cast<uint8_t>(jb.unresolved_reason);
+                }
+                layout.ro_pack_entries[slot] = lb;
                 if (jb.outside_rs) {
                     ++outside_rs;
                 }
@@ -4620,7 +4664,11 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             }
             for (const JoinedBinding& jb : st_spill_joined) {
                 const uint32_t slot = static_cast<uint32_t>(jb.packed_key & 0xffffffffu);
-                layout.st_spill_entries[slot] = jb.lb;
+                bridge::LayoutBinding lb = jb.lb;
+                if (jb.unresolved) {
+                    lb.join.unresolved_reason = static_cast<uint8_t>(jb.unresolved_reason);
+                }
+                layout.st_spill_entries[slot] = lb;
                 if (jb.outside_rs) {
                     ++outside_rs;
                 }
@@ -5122,7 +5170,9 @@ namespace {
 
 // Lock-free-read, mutex-deduplicated chunked interning pool for rare/extended binding payloads.
 // Chunks are never moved or reallocated once published via release-store, so concurrent lookups
-// from any thread are lock-free O(1) array loads with acquire semantics.
+// from any thread are lock-free O(1) array loads with acquire semantics. The write-side dedup
+// table stores only 4-byte 1-based pool IDs in a flat open-addressed vector (zero duplicate
+// copies of T, zero std::unordered_map node allocations, and zero-alloc view lookups on hits).
 template <typename T, typename HashFn, uint32_t kChunkBits, uint32_t kMaxChunks>
 class DeduplicatedChunkPool {
 public:
@@ -5147,29 +5197,66 @@ public:
         }
     }
 
-    uint32_t intern(const T& value) noexcept {
+    template <typename ViewT, typename ViewHashFn, typename ViewEqFn, typename MaterializeFn>
+    uint32_t intern_with(const ViewT& view, const ViewHashFn& view_hash, const ViewEqFn& view_eq,
+                         const MaterializeFn& materialize) noexcept {
+        const size_t h = view_hash(view);
         std::lock_guard<std::mutex> lock(mu_);
-        const auto it = dedup_.find(value);
-        if (it != dedup_.end()) {
-            return it->second;
+        if (!hash_table_.empty()) {
+            const size_t mask = hash_table_.size() - 1u;
+            size_t pos = h & mask;
+            for (;;) {
+                const uint32_t id = hash_table_[pos];
+                if (id == 0u) {
+                    break;
+                }
+                if (view_eq(item_unlocked(id - 1u), view)) {
+                    return id;
+                }
+                pos = (pos + 1u) & mask;
+            }
         }
         const uint32_t idx = count_.load(std::memory_order_relaxed);
         if (idx >= kMaxEntries) {
             return 0;  // bounded cap guard (never reached in practice)
         }
-        const uint32_t ci = idx >> kChunkBits;
-        const uint32_t slot = idx & kChunkMask;
-        Chunk* chunk = chunks_[ci].load(std::memory_order_relaxed);
-        if (chunk == nullptr) {
-            chunk = new Chunk{};
-            chunks_[ci].store(chunk, std::memory_order_release);
-            chunk_count_.store(ci + 1u, std::memory_order_release);
+        try {
+            if (hash_table_.empty()) {
+                hash_table_.assign(64u, 0u);
+            } else if ((static_cast<size_t>(idx) + 1u) * 10u >= hash_table_.size() * 7u) {
+                rehash_unlocked(hash_table_.size() * 2u);
+            }
+            const uint32_t ci = idx >> kChunkBits;
+            const uint32_t slot = idx & kChunkMask;
+            Chunk* chunk = chunks_[ci].load(std::memory_order_relaxed);
+            if (chunk == nullptr) {
+                chunk = new (std::nothrow) Chunk{};
+                if (chunk == nullptr) {
+                    return 0;
+                }
+                chunks_[ci].store(chunk, std::memory_order_release);
+                chunk_count_.store(ci + 1u, std::memory_order_release);
+            }
+            chunk->items[slot] = materialize(view);
+            const uint32_t id = idx + 1u;  // 1-based id; 0 = default
+            const size_t mask = hash_table_.size() - 1u;
+            size_t pos = h & mask;
+            while (hash_table_[pos] != 0u) {
+                pos = (pos + 1u) & mask;
+            }
+            hash_table_[pos] = id;
+            count_.store(id, std::memory_order_release);
+            return id;
+        } catch (...) {
+            return 0;
         }
-        chunk->items[slot] = value;
-        const uint32_t id = idx + 1u;  // 1-based id; 0 = default
-        count_.store(id, std::memory_order_release);
-        dedup_.emplace(value, id);
-        return id;
+    }
+
+    uint32_t intern(const T& value) noexcept {
+        return intern_with(
+            value, HashFn{},
+            [](const T& a, const T& b) noexcept { return a == b; },
+            [](const T& v) { return v; });
     }
 
     const T* lookup(uint32_t id) const noexcept {
@@ -5194,11 +5281,33 @@ public:
     }
 
 private:
+    const T& item_unlocked(uint32_t idx) const noexcept {
+        const Chunk* chunk = chunks_[idx >> kChunkBits].load(std::memory_order_relaxed);
+        return chunk->items[idx & kChunkMask];
+    }
+
+    void rehash_unlocked(size_t new_cap) {
+        std::vector<uint32_t> next(new_cap, 0u);
+        const size_t mask = new_cap - 1u;
+        const HashFn hasher{};
+        for (const uint32_t id : hash_table_) {
+            if (id == 0u) {
+                continue;
+            }
+            size_t pos = hasher(item_unlocked(id - 1u)) & mask;
+            while (next[pos] != 0u) {
+                pos = (pos + 1u) & mask;
+            }
+            next[pos] = id;
+        }
+        hash_table_ = std::move(next);
+    }
+
     std::array<std::atomic<Chunk*>, kMaxChunks> chunks_{};
     std::atomic<uint32_t> chunk_count_{0};
     std::atomic<uint32_t> count_{0};
     std::mutex mu_;
-    std::unordered_map<T, uint32_t, HashFn> dedup_;
+    std::vector<uint32_t> hash_table_;
 };
 
 struct InlineSamplerKey {
@@ -5254,25 +5363,36 @@ struct StagePackEntryList {
     }
 };
 
+struct StagePackEntryView {
+    std::span<const ReflectedBinding> ro_pack;
+    std::span<const ReflectedBinding> st_spill;
+};
+
+size_t hash_stage_pack_spans(std::span<const ReflectedBinding> ro_pack,
+                             std::span<const ReflectedBinding> st_spill) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix_bytes = [&](std::span<const ReflectedBinding> v) noexcept {
+        const uint64_t sz = v.size();
+        for (size_t i = 0; i < sizeof(sz); ++i) {
+            h ^= static_cast<uint8_t>((sz >> (i * 8u)) & 0xffu);
+            h *= 0x100000001b3ull;
+        }
+        const auto* bytes = reinterpret_cast<const uint8_t*>(v.data());
+        const size_t n = v.size() * sizeof(ReflectedBinding);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= bytes[i];
+            h *= 0x100000001b3ull;
+        }
+    };
+    mix_bytes(ro_pack);
+    mix_bytes(st_spill);
+    return static_cast<size_t>(h ^ (h >> 33));
+}
+
 struct StagePackEntryListHash {
     size_t operator()(const StagePackEntryList& list) const noexcept {
-        uint64_t h = 0xcbf29ce484222325ull;
-        auto mix_bytes = [&](const CompactVector<ReflectedBinding>& v) {
-            const uint64_t sz = v.size();
-            for (size_t i = 0; i < sizeof(sz); ++i) {
-                h ^= static_cast<uint8_t>((sz >> (i * 8u)) & 0xffu);
-                h *= 0x100000001b3ull;
-            }
-            const auto* bytes = reinterpret_cast<const uint8_t*>(v.data());
-            const size_t n = v.size() * sizeof(ReflectedBinding);
-            for (size_t i = 0; i < n; ++i) {
-                h ^= bytes[i];
-                h *= 0x100000001b3ull;
-            }
-        };
-        mix_bytes(list.ro_pack);
-        mix_bytes(list.st_spill);
-        return static_cast<size_t>(h ^ (h >> 33));
+        return hash_stage_pack_spans(std::span<const ReflectedBinding>(list.ro_pack.data(), list.ro_pack.size()),
+                                     std::span<const ReflectedBinding>(list.st_spill.data(), list.st_spill.size()));
     }
 };
 
@@ -5332,14 +5452,33 @@ uint16_t intern_stage_pack_entries(std::span<const ReflectedBinding> ro_pack,
     if (ro_pack.empty() && st_spill.empty()) {
         return 0;
     }
-    StagePackEntryList list;
-    if (!ro_pack.empty()) {
-        list.ro_pack.assign_exact(ro_pack.data(), ro_pack.size());
-    }
-    if (!st_spill.empty()) {
-        list.st_spill.assign_exact(st_spill.data(), st_spill.size());
-    }
-    const uint32_t id = stage_pack_entries_pool().intern(list);
+    const StagePackEntryView view{ro_pack, st_spill};
+    const uint32_t id = stage_pack_entries_pool().intern_with(
+        view,
+        [](const StagePackEntryView& v) noexcept { return hash_stage_pack_spans(v.ro_pack, v.st_spill); },
+        [](const StagePackEntryList& stored, const StagePackEntryView& v) noexcept {
+            if (stored.ro_pack.size() != v.ro_pack.size() || stored.st_spill.size() != v.st_spill.size()) {
+                return false;
+            }
+            const bool ro_same =
+                v.ro_pack.empty() ||
+                std::memcmp(stored.ro_pack.data(), v.ro_pack.data(), v.ro_pack.size() * sizeof(ReflectedBinding)) == 0;
+            const bool st_same =
+                v.st_spill.empty() ||
+                std::memcmp(stored.st_spill.data(), v.st_spill.data(), v.st_spill.size() * sizeof(ReflectedBinding)) ==
+                    0;
+            return ro_same && st_same;
+        },
+        [](const StagePackEntryView& v) {
+            StagePackEntryList list;
+            if (!v.ro_pack.empty()) {
+                list.ro_pack.assign_exact(v.ro_pack.data(), v.ro_pack.size());
+            }
+            if (!v.st_spill.empty()) {
+                list.st_spill.assign_exact(v.st_spill.data(), v.st_spill.size());
+            }
+            return list;
+        });
     return id <= 0xffffu ? static_cast<uint16_t>(id) : 0u;
 }
 

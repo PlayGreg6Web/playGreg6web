@@ -36,9 +36,11 @@
   }
 
   function sanitizeNonNegativeInt(value, fallback) {
-    return typeof value === 'number' && Number.isFinite(value) && value >= 0
-      ? Math.floor(value)
-      : fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      return fallback;
+    }
+    const floored = Math.floor(value);
+    return Number.isSafeInteger(floored) ? floored : fallback;
   }
 
   function isSharedArrayBuffer(buf) {
@@ -57,12 +59,35 @@
     );
   }
 
+  function isPlainUint8Array(val) {
+    if (!val || typeof val !== 'object') return false;
+    return (
+      val instanceof Uint8Array ||
+      (ArrayBuffer.isView(val) && Object.prototype.toString.call(val) === '[object Uint8Array]')
+    );
+  }
+
   function isDetachedBuffer(buf) {
     if (!isPlainArrayBuffer(buf)) return true;
     if (typeof buf.detached === 'boolean') {
       return buf.detached === true;
     }
-    return false;
+    if (buf.byteLength !== 0) {
+      return false;
+    }
+    try {
+      new DataView(buf);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  function isEntryBufferDetachedOrAltered(rec) {
+    if (!rec || !rec.bytes) return true;
+    const buf = rec.bytes.buffer;
+    if (isDetachedBuffer(buf)) return true;
+    return rec.bytes.byteLength !== rec.size || buf.byteLength !== rec.size;
   }
 
   function resolveDefaultBaseHref(baseHrefOverride) {
@@ -156,7 +181,8 @@
    * @returns {boolean}
    */
   function isValidPgimHeaderPrefix(bytes) {
-    if (!(bytes instanceof Uint8Array)) return false;
+    if (!isPlainUint8Array(bytes)) return false;
+    if (!bytes.buffer || bytes.buffer.detached === true) return false;
     const len = bytes.byteLength;
     if (len < PGIM_HEADER_BYTES) return false;
     if (
@@ -167,20 +193,24 @@
     ) {
       return false;
     }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, PGIM_HEADER_BYTES);
-    if (view.getUint32(4, true) !== PGIM_VERSION) return false;
-    if (view.getUint32(8, true) !== PGIM_HEADER_BYTES) return false;
-    if (view.getUint32(12, true) !== PGIM_SECTION_ENTRY_BYTES) return false;
-    if (view.getUint32(20, true) !== PGIM_PAGE_SIZE) return false;
-    const sectionCount = view.getUint32(44, true);
-    const dir64Count = view.getUint32(48, true);
-    const highlowCount = view.getUint32(52, true);
-    const fileSizeBig = view.getBigUint64(56, true);
-    if (fileSizeBig !== BigInt(len)) return false;
-    const tablesEnd =
-      PGIM_HEADER_BYTES + sectionCount * PGIM_SECTION_ENTRY_BYTES + (dir64Count + highlowCount) * 4;
-    if (tablesEnd > len) return false;
-    return true;
+    try {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, PGIM_HEADER_BYTES);
+      if (view.getUint32(4, true) !== PGIM_VERSION) return false;
+      if (view.getUint32(8, true) !== PGIM_HEADER_BYTES) return false;
+      if (view.getUint32(12, true) !== PGIM_SECTION_ENTRY_BYTES) return false;
+      if (view.getUint32(20, true) !== PGIM_PAGE_SIZE) return false;
+      const sectionCount = view.getUint32(44, true);
+      const dir64Count = view.getUint32(48, true);
+      const highlowCount = view.getUint32(52, true);
+      const fileSizeBig = view.getBigUint64(56, true);
+      if (fileSizeBig !== BigInt(len)) return false;
+      const tablesEnd =
+        PGIM_HEADER_BYTES + sectionCount * PGIM_SECTION_ENTRY_BYTES + (dir64Count + highlowCount) * 4;
+      if (tablesEnd > len) return false;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -192,9 +222,14 @@
     if (!rawBuffer || typeof rawBuffer !== 'object') return null;
     if (isPlainArrayBuffer(rawBuffer)) {
       if (isDetachedBuffer(rawBuffer) || rawBuffer.byteLength <= 0) return null;
-      return new Uint8Array(rawBuffer);
+      try {
+        const view = new Uint8Array(rawBuffer);
+        return view.byteLength > 0 ? view : null;
+      } catch {
+        return null;
+      }
     }
-    if (rawBuffer instanceof Uint8Array) {
+    if (isPlainUint8Array(rawBuffer)) {
       const buf = rawBuffer.buffer;
       if (
         !isPlainArrayBuffer(buf) ||
@@ -271,11 +306,59 @@
       this._cancelExpiry();
       this._expiryRetryMs = 0;
       this._pruneExpired(readClock(this._nowFn));
+      this._enforceBounds();
       this._scheduleExpiry();
     }
 
+    _enforceBounds() {
+      if (this._entries.size === 0) return 0;
+      if (this._maxEntryBytes <= 0 || this._maxTotalBytes <= 0) {
+        let removed = 0;
+        for (const rec of this._entries.values()) {
+          if (rec) rec.bytes = null;
+          removed += 1;
+        }
+        this._entries.clear();
+        this._activeBytes = 0;
+        if (removed > 0) this._stats.cleared += removed;
+        return removed;
+      }
+      let removed = 0;
+      for (const [key, rec] of this._entries.entries()) {
+        if (!rec || rec.size > this._maxEntryBytes) {
+          this._entries.delete(key);
+          if (rec && rec.size > 0) {
+            this._activeBytes = Math.max(0, this._activeBytes - rec.size);
+          }
+          if (rec) rec.bytes = null;
+          removed += 1;
+        }
+      }
+      while (this._entries.size > this._maxEntries || this._activeBytes > this._maxTotalBytes) {
+        const oldest = this._entries.entries().next();
+        if (oldest.done) break;
+        const [key, rec] = oldest.value;
+        this._entries.delete(key);
+        if (rec && rec.size > 0) {
+          this._activeBytes = Math.max(0, this._activeBytes - rec.size);
+        }
+        if (rec) rec.bytes = null;
+        removed += 1;
+      }
+      if (removed > 0) {
+        this._stats.cleared += removed;
+      }
+      return removed;
+    }
+
     _cancelExpiry() {
-      if (this._expiryTimer !== null) clearTimeout(this._expiryTimer);
+      if (this._expiryTimer !== null && typeof clearTimeout === 'function') {
+        try {
+          clearTimeout(this._expiryTimer);
+        } catch {
+          // Ignore timer cancellation errors.
+        }
+      }
       this._expiryTimer = null;
       this._expiryDeadlineMs = 0;
     }
@@ -293,6 +376,11 @@
       for (const rec of this._entries.values()) {
         deadlineMs = Math.min(deadlineMs, rec.seededAtMs + this._ttlMs);
       }
+      if (!Number.isFinite(deadlineMs)) {
+        this._cancelExpiry();
+        this._expiryRetryMs = 0;
+        return;
+      }
       // An earlier timer is harmless after a consume/replacement; let it fire
       // and reschedule rather than allocate a new timer for each seed.
       if (this._expiryTimer !== null && this._expiryDeadlineMs <= deadlineMs) return;
@@ -300,21 +388,26 @@
       this._cancelExpiry();
       const delayMs = Math.min(0x7fffffff, Math.max(1, this._expiryRetryMs, Math.floor(deadlineMs - nowMs) + 1));
       this._expiryDeadlineMs = deadlineMs;
-      this._expiryTimer = setTimeout(() => {
+      try {
+        this._expiryTimer = setTimeout(() => {
+          this._expiryTimer = null;
+          this._expiryDeadlineMs = 0;
+          const firedNowMs = readClock(this._nowFn);
+          // A frozen or coarse injected clock must not turn the strict > TTL
+          // boundary into a 1 ms polling loop. Cleanup can be delayed by at most
+          // this bounded backoff once the clock resumes (plus timer throttling).
+          this._expiryRetryMs = firedNowMs <= nowMs
+            ? Math.min(1000, this._expiryRetryMs ? this._expiryRetryMs * 2 : 16)
+            : 0;
+          this._pruneExpired(firedNowMs);
+          this._scheduleExpiry();
+        }, delayMs);
+        // Do not keep Node-based tooling alive solely for optional handoff data.
+        if (this._expiryTimer && typeof this._expiryTimer.unref === 'function') this._expiryTimer.unref();
+      } catch {
         this._expiryTimer = null;
         this._expiryDeadlineMs = 0;
-        const firedNowMs = readClock(this._nowFn);
-        // A frozen or coarse injected clock must not turn the strict > TTL
-        // boundary into a 1 ms polling loop. Cleanup can be delayed by at most
-        // this bounded backoff once the clock resumes (plus timer throttling).
-        this._expiryRetryMs = firedNowMs <= nowMs
-          ? Math.min(1000, this._expiryRetryMs ? this._expiryRetryMs * 2 : 16)
-          : 0;
-        this._pruneExpired(firedNowMs);
-        this._scheduleExpiry();
-      }, delayMs);
-      // Do not keep Node-based tooling alive solely for optional handoff data.
-      if (this._expiryTimer && typeof this._expiryTimer.unref === 'function') this._expiryTimer.unref();
+      }
     }
 
     _isExpired(rec, nowMs) {
@@ -328,7 +421,7 @@
       if (this._entries.size === 0) return 0;
       let removed = 0;
       for (const [key, rec] of this._entries.entries()) {
-        const detached = !rec || !rec.bytes || isDetachedBuffer(rec.bytes.buffer);
+        const detached = isEntryBufferDetachedOrAltered(rec);
         if (detached || this._isExpired(rec, nowMs)) {
           this._entries.delete(key);
           if (rec && rec.size > 0) {
@@ -456,7 +549,7 @@
       const rec = this._entries.get(canonicalUrl);
       if (!rec) return null;
       const nowMs = readClock(this._nowFn);
-      if (!rec.bytes || isDetachedBuffer(rec.bytes.buffer) || this._isExpired(rec, nowMs)) {
+      if (isEntryBufferDetachedOrAltered(rec) || this._isExpired(rec, nowMs)) {
         this._entries.delete(canonicalUrl);
         this._activeBytes = Math.max(0, this._activeBytes - rec.size);
         rec.bytes = null;
@@ -484,7 +577,7 @@
       this._activeBytes = Math.max(0, this._activeBytes - rec.size);
       this._scheduleExpiry();
       const nowMs = readClock(this._nowFn);
-      if (!rec.bytes || isDetachedBuffer(rec.bytes.buffer) || this._isExpired(rec, nowMs)) {
+      if (isEntryBufferDetachedOrAltered(rec) || this._isExpired(rec, nowMs)) {
         rec.bytes = null;
         this._stats.expired += 1;
         return null;
@@ -518,6 +611,21 @@
       if (hadEntries > 0) {
         this._stats.cleared += hadEntries;
       }
+      return bytesFreed;
+    }
+
+    reset() {
+      const bytesFreed = this.clear();
+      this._cancelExpiry();
+      this._expiryRetryMs = 0;
+      this.resetStats();
+      return bytesFreed;
+    }
+
+    destroy() {
+      const bytesFreed = this.clear();
+      this._cancelExpiry();
+      this._expiryRetryMs = 0;
       return bytesFreed;
     }
 

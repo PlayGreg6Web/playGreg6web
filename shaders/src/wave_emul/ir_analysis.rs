@@ -447,6 +447,88 @@ fn merge_opt_locals(
     }
 }
 
+/// Removes every function-scope `LocalVariable` that may be written, passed to a call, or
+/// accessed by an atomic/ray-query anywhere inside `block`.
+fn invalidate_mutated_locals(
+    function: &Function,
+    block: &Block,
+    uniform_locals: &mut BTreeSet<Handle<naga::LocalVariable>>,
+) {
+    for statement in block.iter() {
+        match *statement {
+            Statement::Store { pointer, .. } => {
+                if let Some(local) = root_local(function, pointer) {
+                    uniform_locals.remove(&local);
+                }
+            }
+            Statement::Call { ref arguments, .. } => {
+                for &arg in arguments {
+                    if let Some(local) = root_local(function, arg) {
+                        uniform_locals.remove(&local);
+                    }
+                }
+            }
+            Statement::Atomic { pointer, .. } => {
+                if let Some(local) = root_local(function, pointer) {
+                    uniform_locals.remove(&local);
+                }
+            }
+            Statement::RayQuery { query, .. } => {
+                if let Some(local) = root_local(function, query) {
+                    uniform_locals.remove(&local);
+                }
+            }
+            Statement::Block(ref inner) => {
+                invalidate_mutated_locals(function, inner, uniform_locals);
+            }
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                invalidate_mutated_locals(function, accept, uniform_locals);
+                invalidate_mutated_locals(function, reject, uniform_locals);
+            }
+            Statement::Switch { ref cases, .. } => {
+                for case in cases {
+                    invalidate_mutated_locals(function, &case.body, uniform_locals);
+                }
+            }
+            Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                invalidate_mutated_locals(function, body, uniform_locals);
+                invalidate_mutated_locals(function, continuing, uniform_locals);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns `true` if `block` syntactically contains any `Return` or `Kill` statement.
+fn block_has_return_or_kill(block: &Block) -> bool {
+    block.iter().any(|statement| match *statement {
+        Statement::Return { .. } | Statement::Kill => true,
+        Statement::Block(ref inner) => block_has_return_or_kill(inner),
+        Statement::If {
+            ref accept,
+            ref reject,
+            ..
+        } => block_has_return_or_kill(accept) || block_has_return_or_kill(reject),
+        Statement::Switch { ref cases, .. } => {
+            cases.iter().any(|c| block_has_return_or_kill(&c.body))
+        }
+        Statement::Loop {
+            ref body,
+            ref continuing,
+            ..
+        } => block_has_return_or_kill(body) || block_has_return_or_kill(continuing),
+        _ => false,
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 struct WalkOutcome {
     /// Non-uniform `return` or `kill` occurred.
@@ -455,8 +537,6 @@ struct WalkOutcome {
     left_break: bool,
     /// Non-uniform `continue` targeting the nearest enclosing `loop`.
     left_continue: bool,
-    /// Encountered a `loop` whose uniformity could not be proven.
-    saw_loop: bool,
     /// Every path through this block unconditionally exits (`return`/`kill`/`break`/`continue`).
     terminated: bool,
 }
@@ -467,8 +547,10 @@ struct WalkOutcome {
 ///
 /// Tracks read-only `var<storage, read>` loads (with uniform indices), `arrayLength`, `ImageQuery`,
 /// flow-sensitive function-scope `LocalVariable` uniformity (whole-variable vs. partial stores,
-/// `Emit`-site SSA capture, call/atomic pointer invalidation), and greatest-fixed-point uniform
-/// loop invariants (including structured CFG `loop { ... switch pc { ... } }` dispatchers).
+/// `Emit`-site SSA capture, call/atomic pointer invalidation), greatest-fixed-point uniform loop
+/// invariants (including structured CFG `loop { ... switch pc { ... } }` dispatchers), and WGSL
+/// §15.1 / Tint reconvergence after return-free non-uniform loops (while poisoning barriers inside
+/// the loop and any locals mutated by it).
 struct BarrierWalker<'a> {
     oracle: UniformityOracle<'a>,
     /// One entry per barrier, in the DFS order of [`retain_barriers`].
@@ -610,7 +692,6 @@ impl<'a> BarrierWalker<'a> {
                         out.left_function |= o.left_function;
                         out.left_break |= o.left_break;
                         out.left_continue |= o.left_continue;
-                        out.saw_loop |= o.saw_loop;
                         out.terminated |= o.terminated;
                     }
                 }
@@ -632,7 +713,6 @@ impl<'a> BarrierWalker<'a> {
                         out.left_function |= o.left_function;
                         out.left_break |= o.left_break;
                         out.left_continue |= o.left_continue;
-                        out.saw_loop |= o.saw_loop;
                         out.terminated |= o.terminated;
                     }
                 }
@@ -651,7 +731,6 @@ impl<'a> BarrierWalker<'a> {
                     if !out.terminated {
                         out.left_function |= o.left_function;
                         out.left_continue |= o.left_continue;
-                        out.saw_loop |= o.saw_loop;
                         out.terminated |= o.terminated;
                     }
                 }
@@ -671,7 +750,6 @@ impl<'a> BarrierWalker<'a> {
                     );
                     if !out.terminated {
                         out.left_function |= o.left_function;
-                        out.saw_loop |= o.saw_loop;
                     }
                 }
                 Statement::Return { .. } | Statement::Kill => {
@@ -696,7 +774,7 @@ impl<'a> BarrierWalker<'a> {
                 }
                 _ => {}
             }
-            if out.left_function || out.left_break || out.left_continue || out.saw_loop {
+            if out.left_function || out.left_break || out.left_continue {
                 uniform = false;
             }
         }
@@ -759,7 +837,6 @@ impl<'a> BarrierWalker<'a> {
             left_function: o1.left_function | o2.left_function,
             left_break: o1.left_break | o2.left_break,
             left_continue: o1.left_continue | o2.left_continue,
-            saw_loop: o1.saw_loop | o2.saw_loop,
             terminated: o1.terminated && o2.terminated,
         }
     }
@@ -781,7 +858,6 @@ impl<'a> BarrierWalker<'a> {
         let mut fallthrough_uniform = branch;
         let mut switch_left_function = false;
         let mut switch_left_continue = false;
-        let mut switch_saw_loop = false;
         let mut has_default = false;
         let mut all_terminated_without_break = true;
 
@@ -801,7 +877,6 @@ impl<'a> BarrierWalker<'a> {
             let case_break_locals = self.break_locals_stack.pop().flatten();
             switch_left_function |= o.left_function;
             switch_left_continue |= o.left_continue;
-            switch_saw_loop |= o.saw_loop;
             if case_break_locals.is_some() {
                 all_terminated_without_break = false;
                 merge_opt_locals(&mut exit_locals, case_break_locals);
@@ -809,11 +884,8 @@ impl<'a> BarrierWalker<'a> {
             if !o.terminated {
                 if case.fall_through {
                     fallthrough_locals = Some(self.oracle.uniform_locals.clone());
-                    fallthrough_uniform = case_uniform
-                        && !o.left_function
-                        && !o.left_break
-                        && !o.left_continue
-                        && !o.saw_loop;
+                    fallthrough_uniform =
+                        case_uniform && !o.left_function && !o.left_break && !o.left_continue;
                 } else {
                     all_terminated_without_break = false;
                     merge_opt_locals(&mut exit_locals, Some(self.oracle.uniform_locals.clone()));
@@ -835,7 +907,6 @@ impl<'a> BarrierWalker<'a> {
             // non-continuing lanes reconverge at the `switch` merge.
             left_break: false,
             left_continue: switch_left_continue,
-            saw_loop: switch_saw_loop,
             terminated: !outer_terminated && has_default && all_terminated_without_break,
         }
     }
@@ -868,7 +939,7 @@ impl<'a> BarrierWalker<'a> {
                 let ob = self.walk(body, true, false, loop_depth + 1);
                 let mut loop_exit = self.break_locals_stack.pop().flatten();
                 let mut cont_entry = self.continue_locals_stack.pop().flatten();
-                if ob.left_function || ob.left_break || ob.left_continue || ob.saw_loop {
+                if ob.left_function || ob.left_break || ob.left_continue {
                     break;
                 }
                 if !ob.terminated {
@@ -881,7 +952,7 @@ impl<'a> BarrierWalker<'a> {
                     let oc = self.walk(continuing, true, false, loop_depth + 1);
                     let _ = self.break_locals_stack.pop();
                     let _ = self.continue_locals_stack.pop();
-                    if oc.left_function || oc.left_break || oc.left_continue || oc.saw_loop {
+                    if oc.left_function || oc.left_break || oc.left_continue {
                         break;
                     }
                     if let Some(bif) = break_if {
@@ -930,18 +1001,31 @@ impl<'a> BarrierWalker<'a> {
             self.oracle.uniform_locals = final_exit;
             WalkOutcome::default()
         } else {
-            self.oracle.uniform_locals = pre_loop_locals;
+            self.oracle.uniform_locals = pre_loop_locals.clone();
             self.break_locals_stack.push(None);
             self.continue_locals_stack.push(None);
             let ob = self.walk(body, false, record, loop_depth + 1);
             let oc = self.walk(continuing, false, record, loop_depth + 1);
             let _ = self.break_locals_stack.pop();
             let _ = self.continue_locals_stack.pop();
+
+            // Per WGSL §15.1 / Tint uniformity analysis, all invocations entering a return-free
+            // loop reconverge after the loop exits, while any local mutated anywhere inside the
+            // non-uniform loop loses uniformity.
+            let mut post_locals = pre_loop_locals;
+            invalidate_mutated_locals(self.oracle.function, body, &mut post_locals);
+            invalidate_mutated_locals(self.oracle.function, continuing, &mut post_locals);
+            self.oracle.uniform_locals = post_locals;
+
+            let left_function = ob.left_function
+                || oc.left_function
+                || block_has_return_or_kill(body)
+                || block_has_return_or_kill(continuing);
             WalkOutcome {
-                left_function: ob.left_function | oc.left_function,
+                left_function,
+                // `break` and `continue` inside a loop target only this loop.
                 left_break: false,
                 left_continue: false,
-                saw_loop: true,
                 terminated: false,
             }
         }
@@ -1293,7 +1377,7 @@ mod barrier_tests {
             ("if (lane < 4u) { return; } workgroupBarrier();", false),
             (
                 "loop { if (lane < 4u) { break; } } workgroupBarrier();",
-                false,
+                true,
             ),
             (
                 "loop { if (lane < 4u) { return; } break; } workgroupBarrier();",
@@ -1364,10 +1448,30 @@ mod barrier_tests {
             0
         );
         assert!(barriers_are_workgroup_uniform(&module));
-        let bad = "var x: u32; storageBarrier(); loop { storageBarrier(); x = x + 1u; if (lane < 4u) { break; } } storageBarrier();";
-        let mut module = naga::front::wgsl::parse_str(&format!("{prefix}{bad} }}")).unwrap();
-        // The varying break rejects loop uniformity and conservatively drops barriers inside and
-        // after the unproven loop.
+        let return_free_bad = "var x: u32; storageBarrier(); loop { storageBarrier(); x = x + 1u; if (lane < 4u) { break; } } storageBarrier();";
+        let mut module =
+            naga::front::wgsl::parse_str(&format!("{prefix}{return_free_bad} }}")).unwrap();
+        // The varying break rejects loop uniformity so the in-loop barrier is dropped, while the
+        // return-free loop reconverges and preserves the post-loop barrier.
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            vec![true, false, true]
+        );
+        assert_eq!(
+            drop_unproven_barriers(&mut module, naga::Barrier::STORAGE),
+            1
+        );
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            vec![true, true]
+        );
+        assert!(barriers_are_workgroup_uniform(&module));
+
+        let returning_bad = "var x: u32; storageBarrier(); loop { storageBarrier(); if (lane < 4u) { return; } x = x + 1u; if (x >= 4u) { break; } } storageBarrier();";
+        let mut module =
+            naga::front::wgsl::parse_str(&format!("{prefix}{returning_bad} }}")).unwrap();
+        // A non-uniform `return` inside the loop prevents post-loop reconvergence, dropping both
+        // the in-loop and post-loop barriers while retaining the pre-loop barrier.
         assert_eq!(
             BarrierWalker::run(&module, &module.entry_points[0].function, true),
             vec![true, false, false]

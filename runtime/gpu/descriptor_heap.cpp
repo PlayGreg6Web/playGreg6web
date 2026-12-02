@@ -662,6 +662,27 @@ bool DescriptorHeap::range_changed_since(uint32_t first, uint32_t count, uint64_
     return false;
 }
 
+bool DescriptorHeap::slot_changed_since(uint32_t index, uint64_t since) const noexcept {
+    if (index >= capacity() || generation() <= since) {
+        return false;
+    }
+    const uint32_t p = index >> kDescriptorPageShift;
+    const uint32_t off = index & kDescriptorPageMask;
+    const uint32_t b = off / kGenerationBlockSize;
+    if (is_sampler_heap(desc_.type)) {
+        const SamplerPage* page = sampler_pages_[p].load(std::memory_order_acquire);
+        if (page == nullptr || page->block_generations[b].load(std::memory_order_acquire) <= since) {
+            return false;
+        }
+        return page->slot_generations[off].load(std::memory_order_acquire) > since;
+    }
+    const ViewPage* page = view_pages_[p].load(std::memory_order_acquire);
+    if (page == nullptr || page->block_generations[b].load(std::memory_order_acquire) <= since) {
+        return false;
+    }
+    return page->slot_generations[off].load(std::memory_order_acquire) > since;
+}
+
 // ===========================================================================
 // DescriptorHeapRegistry
 // ===========================================================================
@@ -899,8 +920,35 @@ Status DescriptorHeapRegistry::resolve_locked(uint64_t ptr, uint32_t tag, Resolv
 }
 
 Status DescriptorHeapRegistry::resolve(uint64_t ptr, uint32_t tag, ResolvedDescriptor* out) const noexcept {
+    if (ptr == 0) {
+        return Status::InvalidHandle;
+    }
+    if (tag == kGpuTag && (static_cast<uint32_t>(ptr >> 32) & kTagMask) != kGpuTag) {
+        return Status::InvalidHandle;
+    }
     std::shared_lock<std::shared_mutex> placed_lock(placed_mutex_);
     return resolve_locked(ptr, tag, out);
+}
+
+void DescriptorHeapRegistry::resolve_gpu_batch(
+    std::span<const uint64_t> handle_ptrs,
+    ResolvedDescriptor* out,
+    uint8_t* ok_out) const noexcept {
+    if (handle_ptrs.empty()) {
+        return;
+    }
+    std::shared_lock<std::shared_mutex> placed_lock(placed_mutex_);
+    for (size_t i = 0; i < handle_ptrs.size(); ++i) {
+        const uint64_t ptr = handle_ptrs[i];
+        ResolvedDescriptor r{};
+        const bool ok = ptr != 0 && resolve_locked(ptr, kGpuTag, &r) == Status::Ok;
+        if (out != nullptr) {
+            out[i] = r;
+        }
+        if (ok_out != nullptr) {
+            ok_out[i] = ok ? 1u : 0u;
+        }
+    }
 }
 
 Status DescriptorHeapRegistry::resolve_cpu(CpuDescriptorHandle handle, ResolvedDescriptor* out) const noexcept {
@@ -2523,6 +2571,9 @@ BindGroupPlan BindGroupPlan::build(
                 if (e.root_parameter_index != kNoIndex) {
                     plan.parameter_mask_ |= 1ull << e.root_parameter_index;
                 }
+                // Note: cb_index_parameter is intentionally omitted from parameter_mask_ so an
+                // unset index_offset root constant degrades gracefully to a counted CB miss
+                // (Status::Ok + Null entry) rather than failing the draw with RootArgumentNotSet.
             } else {
                 note_unresolved(b, "heap index source not in the root signature");
             }
@@ -2662,11 +2713,30 @@ BindGroupPlan BindGroupPlan::build(
 
 namespace {
 
+// Stack-allocated memoization across entries of a single BindGroupCache::get_or_build call:
+// eliminates redundant CbTable CBV descriptor decodes (`source->view`) and redundant guest-memory
+// CB dword reads (`source->read_gpu_memory`) for LaneIndexed*Heap binding arrays (up to 256
+// elements sharing one window_base dword) and bitfield-packed CbvIndexed*Heap bindings.
+struct CbvReadMemo {
+    bool has_table_cbv = false;
+    uint32_t table_param = kNoIndex;
+    uint32_t table_offset = 0;
+    ViewDescriptor table_cbv{};
+
+    bool has_dword = false;
+    HeapIndexSource dword_source = HeapIndexSource::RootConstantIndex;
+    uint32_t dword_param = kNoIndex;
+    uint32_t dword_table_offset = 0;
+    uint64_t dword_eff_offset = 0;
+    bool dword_ok = false;
+    uint32_t dword_val = 0;
+};
+
 // The 32-bit index dword of a CB-indexed plan entry (HeapIndexSource) under the current arguments:
 // read from the root constants, or from guest memory at the root CBV / the table slot's CBV address
 // through `source`. False when there is no such dword (no CBV, unreadable, offset outside the CBV).
 bool cb_index_dword(const RootArgumentState& state, BindPoint bind_point, const PlanEntry& p,
-                    const DescriptorSlotSource* source, uint32_t* dword) {
+                    const DescriptorSlotSource* source, uint32_t* dword, CbvReadMemo* memo = nullptr) {
     uint64_t eff_byte_offset = p.cb_byte_offset;
     if (p.cb_index_stride != 0) {
         const RootArgument& idx_arg = state.argument(bind_point, p.cb_index_parameter);
@@ -2705,42 +2775,92 @@ bool cb_index_dword(const RootArgumentState& state, BindPoint bind_point, const 
         return true;
     }
     case HeapIndexSource::CbRootDescriptor: {
+        if (memo != nullptr && memo->has_dword && memo->dword_source == HeapIndexSource::CbRootDescriptor &&
+            memo->dword_param == p.root_parameter_index && memo->dword_eff_offset == eff_byte_offset) {
+            *dword = memo->dword_val;
+            return memo->dword_ok;
+        }
         const RootArgument& arg = state.argument(bind_point, p.root_parameter_index);
-        return arg.is_set && arg.gpu_address != 0 && source != nullptr &&
-               eff_byte_offset <= UINT64_MAX - arg.gpu_address &&
-               source->read_gpu_memory(arg.gpu_address + eff_byte_offset, dword, 4);
+        uint32_t val = 0;
+        const bool ok = arg.is_set && arg.gpu_address != 0 && source != nullptr &&
+                        eff_byte_offset <= UINT64_MAX - arg.gpu_address &&
+                        source->read_gpu_memory(arg.gpu_address + eff_byte_offset, &val, 4);
+        if (memo != nullptr) {
+            memo->has_dword = true;
+            memo->dword_source = HeapIndexSource::CbRootDescriptor;
+            memo->dword_param = p.root_parameter_index;
+            memo->dword_table_offset = 0;
+            memo->dword_eff_offset = eff_byte_offset;
+            memo->dword_ok = ok;
+            memo->dword_val = val;
+        }
+        if (ok) {
+            *dword = val;
+        }
+        return ok;
     }
     case HeapIndexSource::CbTable: {
-        const DescriptorHeap* heap = nullptr;
-        uint64_t slot = p.table_offset;
-        if (p.root_parameter_index == kNoIndex) {
-            heap = state.bound_heap(DescriptorHeapType::CbvSrvUav);
-            if (heap == nullptr) {
-                return false;
-            }
+        if (memo != nullptr && memo->has_dword && memo->dword_source == HeapIndexSource::CbTable &&
+            memo->dword_param == p.root_parameter_index && memo->dword_table_offset == p.table_offset &&
+            memo->dword_eff_offset == eff_byte_offset) {
+            *dword = memo->dword_val;
+            return memo->dword_ok;
+        }
+        ViewDescriptor v{};
+        if (memo != nullptr && memo->has_table_cbv && memo->table_param == p.root_parameter_index &&
+            memo->table_offset == p.table_offset) {
+            v = memo->table_cbv;
         } else {
-            const RootArgument& arg = state.argument(bind_point, p.root_parameter_index);
-            if (!arg.is_set || arg.heap == nullptr) {
-                return false;
+            const DescriptorHeap* heap = nullptr;
+            uint64_t slot = p.table_offset;
+            bool slot_valid = true;
+            if (p.root_parameter_index == kNoIndex) {
+                heap = state.bound_heap(DescriptorHeapType::CbvSrvUav);
+                if (heap == nullptr) {
+                    slot_valid = false;
+                }
+            } else {
+                const RootArgument& arg = state.argument(bind_point, p.root_parameter_index);
+                if (!arg.is_set || arg.heap == nullptr) {
+                    slot_valid = false;
+                } else {
+                    heap = arg.heap;
+                    slot += static_cast<uint64_t>(arg.base_index);
+                }
             }
-            heap = arg.heap;
-            slot += static_cast<uint64_t>(arg.base_index);
+            if (slot_valid && slot < heap->capacity()) {
+                if (source != nullptr && source->reads(*heap)) {
+                    v = source->view(*heap, static_cast<uint32_t>(slot), DescriptorRangeType::Cbv);
+                } else if (const ViewDescriptor* r = heap->view(static_cast<uint32_t>(slot))) {
+                    v = *r;
+                }
+            }
+            if (memo != nullptr) {
+                memo->has_table_cbv = true;
+                memo->table_param = p.root_parameter_index;
+                memo->table_offset = p.table_offset;
+                memo->table_cbv = v;
+            }
         }
-        if (slot >= heap->capacity()) {
-            return false;
+        uint32_t val = 0;
+        const bool ok = v.kind == DescriptorKind::Cbv && v.first_element_or_address != 0 &&
+                        (v.num_elements_or_size == 0 || eff_byte_offset + 4u <= v.num_elements_or_size) &&
+                        eff_byte_offset <= UINT64_MAX - v.first_element_or_address &&
+                        source != nullptr &&
+                        source->read_gpu_memory(v.first_element_or_address + eff_byte_offset, &val, 4);
+        if (memo != nullptr) {
+            memo->has_dword = true;
+            memo->dword_source = HeapIndexSource::CbTable;
+            memo->dword_param = p.root_parameter_index;
+            memo->dword_table_offset = p.table_offset;
+            memo->dword_eff_offset = eff_byte_offset;
+            memo->dword_ok = ok;
+            memo->dword_val = val;
         }
-        ViewDescriptor v;
-        if (source != nullptr && source->reads(*heap)) {
-            v = source->view(*heap, static_cast<uint32_t>(slot), DescriptorRangeType::Cbv);
-        } else if (const ViewDescriptor* r = heap->view(static_cast<uint32_t>(slot))) {
-            v = *r;
+        if (ok) {
+            *dword = val;
         }
-        if (v.kind != DescriptorKind::Cbv || v.first_element_or_address == 0 ||
-            (v.num_elements_or_size != 0 && eff_byte_offset + 4u > v.num_elements_or_size) ||
-            eff_byte_offset > UINT64_MAX - v.first_element_or_address) {
-            return false;
-        }
-        return source != nullptr && source->read_gpu_memory(v.first_element_or_address + eff_byte_offset, dword, 4);
+        return ok;
     }
     }
     return false;
@@ -2754,7 +2874,8 @@ uint32_t scaled_heap_index(const PlanEntry& p, uint32_t index) {
 }
 
 bool heap_byte_offset(const RootArgumentState& state, BindPoint bind_point, const PlanEntry& p,
-                      const DescriptorSlotSource* source, uint64_t* byte_offset, bool* cb_miss = nullptr) {
+                      const DescriptorSlotSource* source, uint64_t* byte_offset, bool* cb_miss = nullptr,
+                      CbvReadMemo* memo = nullptr) {
     if (p.heap_index_source == HeapIndexSource::RootConstantIndex) {
         const std::span<const uint32_t> values = state.root_constants(bind_point, p.root_parameter_index);
         if (p.heap_dword >= values.size()) {
@@ -2764,7 +2885,7 @@ bool heap_byte_offset(const RootArgumentState& state, BindPoint bind_point, cons
         return true;
     }
     uint32_t dword = 0;
-    if (!cb_index_dword(state, bind_point, p, source, &dword)) {
+    if (!cb_index_dword(state, bind_point, p, source, &dword, memo)) {
         if (cb_miss != nullptr) {
             *cb_miss = true;
         }
@@ -2821,6 +2942,18 @@ void BindGroupCache::recycle_entry(std::unique_ptr<CachedBindGroup> entry) {
         }
         if (entry->built_words.capacity() > kMaxRecycledWordBytes) {
             std::vector<uint8_t>().swap(entry->built_words);
+        }
+        if (entry->key.capacity() > kMaxRecycledEntryCapacity * 2) {
+            std::vector<uint64_t>().swap(entry->key);
+        }
+        if (entry->heap_slots.capacity() > kMaxRecycledEntryCapacity) {
+            std::vector<CachedBindGroup::HeapSlot>().swap(entry->heap_slots);
+        }
+        if (entry->relocations.capacity() > kMaxRecycledEntryCapacity) {
+            std::vector<CachedBindGroup::Relocation>().swap(entry->relocations);
+        }
+        if (entry->view_ids.capacity() > kMaxRecycledEntryCapacity) {
+            std::vector<uint32_t>().swap(entry->view_ids);
         }
         entry->layout_key = 0;
         entry->entries.clear();
@@ -3167,6 +3300,7 @@ BindGroupLookup BindGroupCache::get_or_build(
     // selects. Resolved slots are stashed in scratch_heap_slots_ to avoid redundant CB memory reads.
     scratch_heap_slots_.clear();
     if (plan.has_heap_indexed()) {
+        CbvReadMemo cb_memo{};
         for (const PlanEntry& p : plan.entries()) {
             if (p.source != PlanSource::HeapIndexed) {
                 continue;
@@ -3175,7 +3309,8 @@ BindGroupLookup BindGroupCache::get_or_build(
                 p.register_class == DescriptorRangeType::Sampler ? DescriptorHeapType::Sampler : DescriptorHeapType::CbvSrvUav);
             uint64_t byte_offset = 0;
             bool cb_miss = false;
-            const bool has_offset = heap_byte_offset(state, bind_point, p, slot_source_, &byte_offset, &cb_miss);
+            const bool has_offset =
+                heap_byte_offset(state, bind_point, p, slot_source_, &byte_offset, &cb_miss, &cb_memo);
             scratch_key_.push_back(heap != nullptr ? (uint64_t{1} << 32) | heap->serial() : 0ull);
             scratch_key_.push_back(has_offset ? byte_offset : ~0ull);
             ResolvedHeapSlot rs{};
@@ -3238,9 +3373,21 @@ BindGroupLookup BindGroupCache::get_or_build(
             }
         }
         bool changed = source_changed;
+        const DescriptorHeap* last_reads_heap = nullptr;
+        bool last_reads_val = false;
+        auto source_reads_heap = [&](const DescriptorHeap& h) noexcept -> bool {
+            if (slot_source_ == nullptr) {
+                return false;
+            }
+            if (&h != last_reads_heap) {
+                last_reads_heap = &h;
+                last_reads_val = slot_source_->reads(h);
+            }
+            return last_reads_val;
+        };
         for (size_t t = 0; t < runs.size() && !changed; ++t) {
             const RootArgument& arg = state.argument(bind_point, runs[t].parameter_index);
-            if (cached.from_memory && slot_source_ != nullptr && slot_source_->reads(*arg.heap)) {
+            if (cached.from_memory && source_reads_heap(*arg.heap)) {
                 continue;  // memory-backed heap: verified by memory_words() below
             }
             const uint64_t first = static_cast<uint64_t>(arg.base_index) + runs[t].first_offset;
@@ -3253,10 +3400,10 @@ BindGroupLookup BindGroupCache::get_or_build(
             const CachedBindGroup::HeapSlot& s = cached.heap_slots[hi];
             if (s.gpu_handle != 0 && hi < scratch_heap_slots_.size() && scratch_heap_slots_[hi].valid) {
                 DescriptorHeap* hh = scratch_heap_slots_[hi].heap;
-                if (cached.from_memory && slot_source_ != nullptr && slot_source_->reads(*hh)) {
+                if (cached.from_memory && source_reads_heap(*hh)) {
                     continue;  // memory-backed heap: verified by memory_words() below
                 }
-                changed = hh->range_changed_since(scratch_heap_slots_[hi].index, 1, s.generation);
+                changed = hh->slot_changed_since(scratch_heap_slots_[hi].index, s.generation);
             }
         }
         bool have_words = false;
@@ -3430,9 +3577,18 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
     }
     scratch_batch_.clear();
     size_t total_bytes = 0;
+    const DescriptorHeap* last_reads_heap = nullptr;
+    bool last_reads_val = false;
+    auto source_reads_heap = [&](const DescriptorHeap& h) noexcept -> bool {
+        if (&h != last_reads_heap) {
+            last_reads_heap = &h;
+            last_reads_val = slot_source_->reads(h);
+        }
+        return last_reads_val;
+    };
     for (const BindGroupPlan::TableWindow& w : plan.table_runs()) {
         const RootArgument& arg = state.argument(bind_point, w.parameter_index);
-        if (arg.heap == nullptr || !slot_source_->reads(*arg.heap)) {
+        if (arg.heap == nullptr || !source_reads_heap(*arg.heap)) {
             continue;
         }
         const uint64_t first = static_cast<uint64_t>(arg.base_index) + w.first_offset;
@@ -3452,7 +3608,7 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
     // Heap-indexed slots the title writes itself, after the table runs.
     if (plan.has_heap_indexed()) {
         for (const ResolvedHeapSlot& rs : scratch_heap_slots_) {
-            if (!rs.valid || !slot_source_->reads(*rs.heap)) {
+            if (!rs.valid || !source_reads_heap(*rs.heap)) {
                 continue;
             }
             SlotWindowBatch::Read r;
@@ -3504,12 +3660,17 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
 }
 
 void DescriptorSlotSource::snapshot_batch(SlotWindowBatch* batch) const {
-    std::vector<uint8_t> window;
+    thread_local std::vector<uint8_t> window;
+    window.clear();
     for (SlotWindowBatch::Read& r : batch->reads) {
         r.ok = snapshot(*r.heap, r.first, r.count, &window) && window.size() == r.size;
         if (r.ok && r.size != 0) {
             std::memcpy(batch->bytes.data() + r.offset, window.data(), r.size);
         }
+    }
+    constexpr size_t kMaxScratchWindowBytes = 64u * 1024u;
+    if (window.capacity() > kMaxScratchWindowBytes) {
+        std::vector<uint8_t>().swap(window);
     }
 }
 
@@ -3517,7 +3678,8 @@ namespace {
 
 // The runs refresh_table_entries reads for `group`, in its order: fn(heap, first, count) per
 // contiguous table run (by its re-resolved base), then the heap-indexed slots. Also fills the
-// resolved bases (once per unique parameter) / heap slots when asked.
+// resolved bases (once per unique parameter) / heap slots when asked. Resolves all table-base and
+// heap-indexed GPU handles under a single DescriptorHeapRegistry shared_lock before invoking `fn`.
 template <typename Fn>
 void for_each_table_read(const DescriptorHeapRegistry& heaps,
                          const DescriptorSlotSource& source,
@@ -3526,21 +3688,58 @@ void for_each_table_read(const DescriptorHeapRegistry& heaps,
                          std::vector<std::pair<uint32_t, ResolvedDescriptor>>* bases,
                          std::vector<std::pair<uint32_t, ResolvedDescriptor>>* heap_slots,
                          Fn&& fn) {
+    thread_local std::vector<uint64_t> batch_handles;
+    thread_local std::vector<ResolvedDescriptor> batch_resolved;
+    thread_local std::vector<uint8_t> batch_ok;
+    batch_handles.clear();
+
+    const size_t n_table = group.table_bases.size();
+    const size_t n_heap = group.heap_slots.size();
+    const size_t total = n_table + n_heap;
+    if (total != 0u) {
+        batch_handles.reserve(total);
+        for (const auto& b : group.table_bases) {
+            batch_handles.push_back(b.second);
+        }
+        for (const CachedBindGroup::HeapSlot& s : group.heap_slots) {
+            batch_handles.push_back(s.gpu_handle);
+        }
+        batch_resolved.resize(total);
+        batch_ok.resize(total);
+        heaps.resolve_gpu_batch(batch_handles, batch_resolved.data(), batch_ok.data());
+    }
+
+    const DescriptorHeap* last_reads_heap = nullptr;
+    bool last_reads_val = false;
+    auto source_reads_heap = [&](const DescriptorHeap& h) noexcept -> bool {
+        if (&h != last_reads_heap) {
+            last_reads_heap = &h;
+            last_reads_val = source.reads(h);
+        }
+        return last_reads_val;
+    };
+
     uint32_t last_param = kNoIndex;
     bool last_ok = false;
     ResolvedDescriptor last_resolved{};
     for (const BindGroupPlan::TableWindow& w : plan.table_runs()) {
         if (w.parameter_index != last_param) {
             last_param = w.parameter_index;
-            auto it = std::find_if(group.table_bases.begin(), group.table_bases.end(),
-                                   [&](const auto& b) { return b.first == w.parameter_index; });
-            last_ok = it != group.table_bases.end() &&
-                      heaps.resolve_gpu(GpuDescriptorHandle{it->second}, &last_resolved) == Status::Ok;
-            if (last_ok && bases != nullptr) {
-                bases->emplace_back(w.parameter_index, last_resolved);
+            last_ok = false;
+            for (size_t bi = 0; bi < n_table; ++bi) {
+                if (group.table_bases[bi].first == w.parameter_index) {
+                    if (batch_ok[bi] != 0u) {
+                        last_ok = true;
+                        last_resolved = batch_resolved[bi];
+                        if (bases != nullptr) {
+                            bases->emplace_back(w.parameter_index, last_resolved);
+                        }
+                    }
+                    break;
+                }
             }
         }
-        if (!last_ok || !source.reads(*last_resolved.heap)) {
+        if (!last_ok || !source_reads_heap(*last_resolved.heap)) {
             continue;
         }
         const uint64_t first = static_cast<uint64_t>(last_resolved.index) + w.first_offset;
@@ -3552,15 +3751,15 @@ void for_each_table_read(const DescriptorHeapRegistry& heaps,
         fn(*last_resolved.heap, static_cast<uint32_t>(first), count);
     }
     // Heap-indexed slots, by the handle read at the build (the root constants are part of the key).
-    for (const CachedBindGroup::HeapSlot& s : group.heap_slots) {
-        ResolvedDescriptor r;
-        if (s.gpu_handle == 0 || heaps.resolve_gpu(GpuDescriptorHandle{s.gpu_handle}, &r) != Status::Ok) {
+    for (size_t hi = 0; hi < n_heap; ++hi) {
+        if (batch_ok[n_table + hi] == 0u) {
             continue;
         }
+        const ResolvedDescriptor& r = batch_resolved[n_table + hi];
         if (heap_slots != nullptr) {
-            heap_slots->emplace_back(s.entry, r);
+            heap_slots->emplace_back(group.heap_slots[hi].entry, r);
         }
-        if (source.reads(*r.heap)) {
+        if (source_reads_heap(*r.heap)) {
             fn(*r.heap, r.index, 1u);
         }
     }
@@ -3740,14 +3939,16 @@ void BindGroupCache::clear(std::vector<uint32_t>* retired) {
     last_layout_key_ = 0;
     last_entry_ = nullptr;
     if (last_hash_size_ != 0) {
-        for (LayoutHashSlot& s : last_hash_table_) {
-            s.occupied = false;
+        if (last_hash_table_.size() > 1024u) {
+            std::vector<LayoutHashSlot>().swap(last_hash_table_);
+        } else {
+            for (LayoutHashSlot& s : last_hash_table_) {
+                s.occupied = false;
+            }
         }
         last_hash_size_ = 0;
     }
-    std::fill(id_filter_.begin(), id_filter_.end(), uint64_t{0});
-    id_index_.clear();
-    filter_notes_ = 0;
+    reset_id_tracking();
     track_size();
 }
 
@@ -3788,6 +3989,9 @@ uint32_t BindGroupCache::erase(const CachedBindGroup* group) {
         s->state = kBindSlotTombstone;
         --size_;
         ++tombstones_;
+        if (size_ == 0) {
+            reset_id_tracking();
+        }
         track_size();
         return id;
     }
@@ -3801,15 +4005,23 @@ size_t BindGroupCache::evict_resource(uint32_t resource_id, std::vector<uint32_t
     return evict_resources_and_views(std::span<const uint32_t>(&resource_id, 1), {}, retired);
 }
 
+void BindGroupCache::reset_id_tracking() noexcept {
+    if (!id_filter_.empty()) {
+        std::fill(id_filter_.begin(), id_filter_.end(), uint64_t{0});
+    }
+    id_index_.clear();
+    filter_notes_ = 0;
+}
+
 void BindGroupCache::note_group_ids(const CachedBindGroup& g) {
     auto set = [this, &g](uint32_t id, bool view) {
         if (id != 0) {
+            if (id_filter_.empty()) {
+                id_filter_.assign(kIdFilterBits / 64, 0);
+            }
             const size_t b = id_filter_bit(id, view);
             id_filter_[b >> 6] |= uint64_t{1} << (b & 63);
-            std::vector<uint64_t>& hashes = id_index_[id_index_key(id, view)];
-            if (hashes.empty() || hashes.back() != g.key_hash) {
-                hashes.push_back(g.key_hash);
-            }
+            id_index_[id_index_key(id, view)].add(g.key_hash);
         }
     };
     for (const BindGroupEntry& e : g.entries) {
@@ -3834,12 +4046,12 @@ void BindGroupCache::note_group_bridge_ids(const CachedBindGroup& g) {
     }
     auto set = [this, &g](uint32_t id, bool view) {
         if (id != 0) {
+            if (id_filter_.empty()) {
+                id_filter_.assign(kIdFilterBits / 64, 0);
+            }
             const size_t b = id_filter_bit(id, view);
             id_filter_[b >> 6] |= uint64_t{1} << (b & 63);
-            std::vector<uint64_t>& hashes = id_index_[id_index_key(id, view)];
-            if (hashes.empty() || hashes.back() != g.key_hash) {
-                hashes.push_back(g.key_hash);
-            }
+            id_index_[id_index_key(id, view)].add(g.key_hash);
         }
     };
     for (const CachedBindGroup::Relocation& r : g.relocations) {
@@ -3852,8 +4064,10 @@ void BindGroupCache::note_group_bridge_ids(const CachedBindGroup& g) {
 }
 
 void BindGroupCache::rebuild_id_filter() {
-    std::fill(id_filter_.begin(), id_filter_.end(), uint64_t{0});
-    id_index_.clear();
+    reset_id_tracking();
+    if (size_ == 0) {
+        return;
+    }
     for (const Slot& s : table_) {
         if (s.state == kBindSlotOccupied) {
             note_group_ids(*s.entry);
@@ -3958,7 +4172,13 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
         if (it == id_index_.end()) {
             return;
         }
-        for (const uint64_t h : it->second) {
+        const IdHashList& list = it->second;
+        for (uint32_t i = 0; i < list.small_count; ++i) {
+            if (Slot* s = find_slot(list.small[i])) {
+                candidates.push_back(s);
+            }
+        }
+        for (const uint64_t h : list.overflow) {
             if (Slot* s = find_slot(h)) {
                 candidates.push_back(s);
             }
@@ -3995,16 +4215,19 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
             ++dropped;
         }
     }
-    if (size_ == 0 && tombstones_ > 0) {
-        for (Slot& s : table_) {
-            s.state = kBindSlotEmpty;
-            s.hash = 0;
+    if (size_ == 0) {
+        if (tombstones_ > 0) {
+            for (Slot& s : table_) {
+                s.state = kBindSlotEmpty;
+                s.hash = 0;
+            }
+            tombstones_ = 0;
         }
-        tombstones_ = 0;
+        reset_id_tracking();
     } else if (tombstones_ > size_ && !table_.empty() && (size_ + tombstones_) * 10 >= table_.size() * 7) {
         rehash(table_.size());
     }
-    if (dropped != 0 && filter_notes_ > 2 * size_ + 256) {
+    if (size_ != 0 && dropped != 0 && filter_notes_ > 2 * size_ + 256) {
         rebuild_id_filter();  // the dropped groups' bits are stale
     }
     track_size();
@@ -4057,16 +4280,19 @@ size_t BindGroupCache::evict_gpu_ids(std::span<const uint32_t> gpu_ids,
             ++dropped;
         }
     }
-    if (size_ == 0 && tombstones_ > 0) {
-        for (Slot& s : table_) {
-            s.state = kBindSlotEmpty;
-            s.hash = 0;
+    if (size_ == 0) {
+        if (tombstones_ > 0) {
+            for (Slot& s : table_) {
+                s.state = kBindSlotEmpty;
+                s.hash = 0;
+            }
+            tombstones_ = 0;
         }
-        tombstones_ = 0;
+        reset_id_tracking();
     } else if (tombstones_ > size_ && !table_.empty() && (size_ + tombstones_) * 10 >= table_.size() * 7) {
         rehash(table_.size());
     }
-    if (dropped != 0 && filter_notes_ > 2 * size_ + 256) {
+    if (size_ != 0 && dropped != 0 && filter_notes_ > 2 * size_ + 256) {
         rebuild_id_filter();
     }
     track_size();
@@ -4137,8 +4363,22 @@ size_t BindGroupCache::end_epoch(size_t max_entries, std::vector<uint32_t>* reti
             rehash(table_.size());
         }
     }
-    if (filter_notes_ > 2 * size_ + 256) {
+    if (size_ == 0) {
+        reset_id_tracking();
+    } else if (filter_notes_ > 2 * size_ + 256) {
         rebuild_id_filter();
+    }
+    const size_t max_last_hashes =
+        max_entries >= (SIZE_MAX / 2u) ? SIZE_MAX : std::max<size_t>(max_entries * 2u, 256u);
+    if (last_hash_size_ != 0 && (size_ == 0 || last_hash_size_ > max_last_hashes)) {
+        if (size_ == 0 && last_hash_table_.size() > 1024u) {
+            std::vector<LayoutHashSlot>().swap(last_hash_table_);
+        } else {
+            for (LayoutHashSlot& s : last_hash_table_) {
+                s.occupied = false;
+            }
+        }
+        last_hash_size_ = 0;
     }
     track_size();
     peak_epoch_entries_ = size_;  // the next epoch's peak starts from what survived
@@ -4722,9 +4962,15 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
         r.first_slice = first;
         r.slice_count = count;
     };
+    const auto array_slices = [](uint32_t array_size) noexcept -> uint32_t {
+        return (array_size == 0u || array_size == 0xffffffffu) ? kAllMips : array_size;
+    };
+    const auto cube_array_slices = [](uint32_t num_cubes) noexcept -> uint32_t {
+        return (num_cubes == 0u || num_cubes > kAllMips / 6u) ? kAllMips : num_cubes * 6u;
+    };
     switch (view.kind) {
     case DescriptorKind::Srv: {
-        const uint32_t mip_count = view.mip_levels == 0xffffu ? kAllMips : view.mip_levels;
+        const uint32_t mip_count = (view.mip_levels == 0u || view.mip_levels == 0xffffu) ? kAllMips : view.mip_levels;
         switch (dim) {
         case ViewDimension::Texture1D:
         case ViewDimension::Texture2D:
@@ -4736,7 +4982,7 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
         case ViewDimension::Texture1DArray:
         case ViewDimension::Texture2DArray:
             mips(view.first_mip, mip_count);
-            slices(view.first_array_slice, view.array_size);
+            slices(view.first_array_slice, array_slices(view.array_size));
             r.first_plane = view.plane_slice;
             r.plane_count = 1;
             break;
@@ -4746,7 +4992,7 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
             break;
         case ViewDimension::Texture2DMsArray:
             mips(0, 1);
-            slices(view.first_array_slice, view.array_size);
+            slices(view.first_array_slice, array_slices(view.array_size));
             break;
         case ViewDimension::Texture3D:
             mips(view.first_mip, mip_count);
@@ -4757,8 +5003,7 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
             break;
         case ViewDimension::TextureCubeArray:
             mips(view.first_mip, mip_count);
-            slices(view.first_array_slice,
-                   view.array_size >= kAllMips / 6 ? kAllMips : view.array_size * 6);
+            slices(view.first_array_slice, cube_array_slices(view.array_size));
             break;
         default:
             break;
@@ -4778,7 +5023,7 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
         case ViewDimension::Texture1DArray:
         case ViewDimension::Texture2DArray:
             mips(view.first_mip, 1);
-            slices(view.first_array_slice, view.array_size);
+            slices(view.first_array_slice, array_slices(view.array_size));
             r.first_plane = view.plane_slice;
             r.plane_count = 1;
             break;
@@ -4788,10 +5033,20 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
             break;
         case ViewDimension::Texture2DMsArray:
             mips(0, 1);
-            slices(view.first_array_slice, view.array_size);
+            slices(view.first_array_slice, array_slices(view.array_size));
             break;
         case ViewDimension::Texture3D:
             mips(view.first_mip, 1);
+            break;
+        case ViewDimension::TextureCube:
+            // GFX10 T# descriptors decoded as cubemap UAVs (descriptor_words.cpp) target one mip
+            // across all 6 faces; keep first_mip exact for UsageScope and mip-write tracking.
+            mips(view.first_mip, 1);
+            slices(0, 6);
+            break;
+        case ViewDimension::TextureCubeArray:
+            mips(view.first_mip, 1);
+            slices(view.first_array_slice, cube_array_slices(view.array_size));
             break;
         default:
             break;
@@ -4807,7 +5062,7 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
         case DsvDimension::Texture1DArray:
         case DsvDimension::Texture2DArray:
             mips(view.first_mip, 1);
-            slices(view.first_array_slice, view.array_size);
+            slices(view.first_array_slice, array_slices(view.array_size));
             break;
         case DsvDimension::Texture2DMs:
             mips(0, 1);
@@ -4815,7 +5070,7 @@ SubresourceRange view_subresource_range(const ViewDescriptor& view) noexcept {
             break;
         case DsvDimension::Texture2DMsArray:
             mips(0, 1);
-            slices(view.first_array_slice, view.array_size);
+            slices(view.first_array_slice, array_slices(view.array_size));
             break;
         default:
             break;
@@ -4846,6 +5101,9 @@ void UsageScope::add(uint32_t resource_id, const SubresourceRange& range, Resour
 }
 
 size_t UsageScope::find_conflicts(std::vector<UsageConflict>* out) {
+    if (usages_.size() <= 1u) {
+        return 0;
+    }
     sorted_ = usages_;
     std::sort(sorted_.begin(), sorted_.end(), [](const Usage& a, const Usage& b) {
         return a.resource_id != b.resource_id ? a.resource_id < b.resource_id : a.index < b.index;
