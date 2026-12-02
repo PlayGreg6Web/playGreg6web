@@ -757,6 +757,11 @@ void test_boot_fault_record_emission() {
     cfg.fault_record = true;
 
     const BootResult result = run_boot(cfg);
+    if (result.report_json.find("\"kind\": \"browser_parity_limit\"") == std::string::npos) {
+        // A different fault won the race: show which one, so a CI flake is diagnosable from the log.
+        std::fprintf(stderr, "parity fault record missing; summary: %s\nreport: %.4000s\n",
+                     result.summary.c_str(), result.report_json.c_str());
+    }
     CHECK(result.status == BootStatus::Fault);
     CHECK(result.report_json.find("\"status\": \"fault\"") != std::string::npos);
     CHECK(result.report_json.find("\"kind\": \"browser_parity_limit\"") != std::string::npos);

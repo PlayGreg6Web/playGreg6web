@@ -52,7 +52,14 @@ constexpr uint32_t kDefaultStagingBufferSize = 32u * 1024u * 1024u;
 constexpr uint32_t kMinStagingBufferSize = 64u * 1024u;
 constexpr uint32_t kMaxStagingBufferSize = 256u * 1024u * 1024u;
 
+// Non-zero replaces the retirement-grace clock (xmem_set_retire_clock_for_testing).
+std::atomic<uint64_t> g_frozen_clock_us{0};
+
 uint64_t steady_microseconds() {
+    const uint64_t frozen = g_frozen_clock_us.load(std::memory_order_relaxed);
+    if (frozen != 0) {
+        return frozen;
+    }
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(now).count());
@@ -4653,6 +4660,10 @@ void xmem_reset_for_testing() {
 void xmem_set_defer_pool_view_commit_for_testing(bool enabled) {
     g_defer_pool_view_commit.store(enabled, std::memory_order_relaxed);
     g_defer_pool_view_commit_force_small.store(enabled, std::memory_order_relaxed);
+}
+
+void xmem_set_retire_clock_for_testing(uint64_t us) {
+    g_frozen_clock_us.store(us, std::memory_order_relaxed);
 }
 
 void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes) {

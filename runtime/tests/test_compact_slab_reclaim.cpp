@@ -25,6 +25,7 @@ using playgta6::os::scarlett::xmem_virtual_free;
 namespace playgta6::os::scarlett {
 void xmem_set_defer_pool_view_commit_for_testing(bool enabled);
 void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes);
+void xmem_set_retire_clock_for_testing(uint64_t us);
 uint64_t xmem_compact_slab_bytes_for_testing();
 size_t xmem_compact_slab_count_for_testing();
 uint64_t xmem_compact_slab_max_va_for_testing();
@@ -44,6 +45,7 @@ using playgta6::os::scarlett::xmem_retired_store_count_for_testing;
 using playgta6::os::scarlett::xmem_retired_stores_reclaimed_for_testing;
 using playgta6::os::scarlett::xmem_set_compact_slab_reclaim_threshold_for_testing;
 using playgta6::os::scarlett::xmem_set_defer_pool_view_commit_for_testing;
+using playgta6::os::scarlett::xmem_set_retire_clock_for_testing;
 using playgta6::os::scarlett::xmem_verify_compact_slab_invariants_for_testing;
 
 namespace {
@@ -86,6 +88,7 @@ struct DeferredPoolFixture {
 
     bool init(size_t pool_pages, uint64_t pool_view_bytes = 2 * GiB) {
         xmem_reset_for_testing();
+        xmem_set_retire_clock_for_testing(0);
         gw::reset_for_testing();
         gw::set_enabled(true);
         xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
@@ -302,6 +305,9 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
 
     // Set threshold to 16 MiB (2 x 8 MiB slabs).
     xmem_set_compact_slab_reclaim_threshold_for_testing(16 * MiB);
+    // Pin the 20 ms retired-frame grace clock so a descheduled CI thread cannot age the retired
+    // frames out before they are counted (epoch aging stays active).
+    xmem_set_retire_clock_for_testing(1'000'000);
 
     // Fill 2 slabs (16 MiB total) by mapping two 80-page (5 MiB) runs -> reaches 16 MiB threshold.
     const uint64_t run_a = W + 64 * k64K;
@@ -368,6 +374,7 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
     verify_run_stamps(run_a, 104, 0x31000000u);
     verify_run_stamps(run_b, 80, 0x32000000u);
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    xmem_set_retire_clock_for_testing(0);
 }
 
 // 4. Tighter 20 ms / 32-epoch retired-frame grace window reclaims mapped retired frames promptly.
@@ -377,6 +384,7 @@ void test_retired_frame_tight_grace_window() {
 
     // Create a run and force a relocation so its old slab frames enter retired_frames while its
     // window slots remain mapped.
+    xmem_set_retire_clock_for_testing(1'000'000);  // deterministic grace clock, advanced below
     const uint64_t run_base = W + 64 * k64K;
     map_run_and_stamp(fx.pfn, 0, run_base, 24, 0x61000000u);
     // Map a second run right next to it in slab space to block rightward growth, then extend
@@ -391,9 +399,10 @@ void test_retired_frame_tight_grace_window() {
     }
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
 
-    // Wait 30 ms (> 20 ms kRetiredFrameMappedGraceUs), then trigger a small unmap/relocation:
-    // every previously retired frame must age out and be reclaimed (previously took 250 ms!).
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    // Advance the clock 30 ms (> 20 ms kRetiredFrameMappedGraceUs), then trigger a small
+    // unmap/relocation: every previously retired frame must age out and be reclaimed
+    // (previously took 250 ms!).
+    xmem_set_retire_clock_for_testing(1'030'000);
     unmap_run(blocker, 100);
     // Trigger a small run placement to sweep retired frames if any remained.
     const uint64_t probe = W + 1024 * k64K;
@@ -403,6 +412,7 @@ void test_retired_frame_tight_grace_window() {
     CHECK(xmem_retired_frame_count_for_testing() == 0);
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
     verify_run_stamps(run_base, 64, 0x61000000u);
+    xmem_set_retire_clock_for_testing(0);
 }
 
 // 5. Sustained streaming stress: 40 cycles of interleaved map / grow / relocate / unmap (>200 MiB
