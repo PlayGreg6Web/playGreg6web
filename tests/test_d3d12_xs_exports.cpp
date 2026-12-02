@@ -4187,8 +4187,11 @@ void test_stage_reflection_join() {
     dg::DeviceOptions options;
     options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
     options.shader_pack = index;
-    options.stage_reflection = reflection;
+    // Handed over as the wasm boot does: still pending when the device options are set.
+    std::promise<std::shared_ptr<const playgta6::gpu::StageReflectionIndex>> parsed;
+    options.pending_stage_reflection = parsed.get_future().share();
     dx::set_device_options(options);
+    parsed.set_value(reflection);
     Scene scene(fx, /*register_shaders=*/false);
     dg::Device* dev = host_device(scene.device);
     int32_t result = -1;

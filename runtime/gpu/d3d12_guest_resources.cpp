@@ -6624,7 +6624,7 @@ uint32_t Device::module_locked(uint64_t key, GpuShaderStage stage, const std::st
 }
 
 uint32_t Device::pack_binding_shift(uint64_t key) const {
-    const StageReflectionIndex* refl = options_.stage_reflection.get();
+    const StageReflectionIndex* refl = stage_reflection();
     if (refl == nullptr) {
         return 0;
     }
@@ -6668,7 +6668,7 @@ bridge::PrewarmPipelineResult Device::prewarm_pipeline(uint32_t task_id, uint32_
     if (kind != kPrewarmKindCompute && key1 != 0 && pack_binding_shift(key1) != 0 && desc.has_layout) {
         // A warm list recorded before the fragment stage was renumbered holds a layout for the old
         // numbers: leave that pipeline to the title's own (reflected) request.
-        const StageReflection& ps = options_.stage_reflection->at(key1);
+        const StageReflection& ps = stage_reflection()->at(key1);
         for (const ReflectedBinding& b : ps.bindings) {
             if (b.group != 0) {
                 continue;
@@ -6734,7 +6734,7 @@ bool Device::resolve_with_pack(GraphicsPsoSource& src, uint64_t* vs_key, uint64_
     }
     // Reflection join (G62): when every stage has reflection, the vertex attributes and the
     // pipeline layout come from it; a pipeline that cannot be joined is not resolved.
-    const StageReflectionIndex* refl = options_.stage_reflection.get();
+    const StageReflectionIndex* refl = stage_reflection();
     const StageReflection* vs_refl = nullptr;
     const StageReflection* ps_refl = nullptr;
     if (refl != nullptr) {
@@ -6839,7 +6839,7 @@ HResult Device::create_graphics_pso_from(GraphicsPsoSource source, const Guid& r
 bool Device::mesh_pipelines_possible() const {
     std::call_once(mesh_possible_once_, [this] {
         const ShaderPackIndex* pack = options_.shader_pack.get();
-        const StageReflectionIndex* refl = options_.stage_reflection.get();
+        const StageReflectionIndex* refl = stage_reflection();
         if (pack == nullptr || refl == nullptr) {
             return;
         }
@@ -6867,7 +6867,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         return placeholder("amplification shaders");
     }
     const ShaderPackIndex* pack = options_.shader_pack.get();
-    const StageReflectionIndex* refl = options_.stage_reflection.get();
+    const StageReflectionIndex* refl = stage_reflection();
     com::Ref<RootSignature> rs = root_signature_ref(g.pRootSignature);
     if (pack == nullptr || refl == nullptr || !rs || g.NumRenderTargets > 8) {
         return placeholder("mesh shaders (no shader pack, reflection or root signature)");
@@ -7214,7 +7214,7 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
         // Reflection join (G62) for the compute stage.
         bridge::PipelineLayoutDesc reflected_layout;
         bool reflected = false;
-        if (const StageReflectionIndex* refl = options_.stage_reflection.get(); refl != nullptr && pack_key != 0) {
+        if (const StageReflectionIndex* refl = stage_reflection(); refl != nullptr && pack_key != 0) {
             if (auto rit = refl->find(pack_key); rit != refl->end()) {
                 std::string report;
                 JoinStats join_stats;

@@ -63,6 +63,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <list>
 #include <map>
 #include <memory>
@@ -657,6 +658,9 @@ struct DeviceOptions {
     // joined stays unresolved (its draws are skipped), with one report per pipeline. Stages without
     // an entry keep layout_from_root_signature and element i -> @location(i).
     std::shared_ptr<const StageReflectionIndex> stage_reflection;
+    // The same, still being read and parsed off the boot thread (wasm boot: the sidecar is
+    // ~145 MB). Used when stage_reflection is null; the first pipeline that needs it waits.
+    std::shared_future<std::shared_ptr<const StageReflectionIndex>> pending_stage_reflection;
     // Optional detiling hook for tiled console layouts (layout >= 0x101).
     DetileFn detile_texture;
     // Fence completion latency (R40, #663 / #1500): by default (`fence_publish_lag = false`) a
@@ -1270,6 +1274,14 @@ public:
 
 private:
     HResult create_queue(const GuestCommandQueueDesc* desc, const Guid& riid, OutPtr out);
+    // options_.stage_reflection, or the pending one once it is parsed (waits for it).
+    const StageReflectionIndex* stage_reflection() const {
+        if (options_.stage_reflection) {
+            return options_.stage_reflection.get();
+        }
+        return options_.pending_stage_reflection.valid() ? options_.pending_stage_reflection.get().get()
+                                                         : nullptr;
+    }
 
     DeviceOptions options_;
     d3d::DescriptorHeapRegistry heaps_;

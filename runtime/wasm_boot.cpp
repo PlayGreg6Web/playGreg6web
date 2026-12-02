@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -1384,9 +1385,16 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
     }
 
     // Stage reflection sidecar (G62/G63): `<pack>.reflect.json` next to the pack that loaded.
-    std::shared_ptr<gpu::StageReflectionIndex> stage_reflection;
+    // Read and parsed on its own thread (~1-3 s for the full pack) while the guest starts; the
+    // device waits for it at the first pipeline that needs it.
+    std::shared_future<std::shared_ptr<const gpu::StageReflectionIndex>> stage_reflection;
     if (shader_pack && !loaded_pack_path.empty()) {
-        (void)try_load_stage_reflection(cfg, loaded_pack_path, stage_reflection);
+        auto load = [cfg, loaded_pack_path]() -> std::shared_ptr<const gpu::StageReflectionIndex> {
+            std::shared_ptr<gpu::StageReflectionIndex> reflection;
+            (void)try_load_stage_reflection(cfg, loaded_pack_path, reflection);
+            return reflection;
+        };
+        stage_reflection = std::async(std::launch::async, std::move(load)).share();
     }
 
     const std::string dump_dir = resolve_pipeline_dump_dir(cfg);
@@ -1397,7 +1405,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
     gpu::d3d12_guest::DeviceOptions device_options;
     gpu::pipeline_prewarm().set_pack_index(shader_pack);
     device_options.shader_pack = std::move(shader_pack);
-    device_options.stage_reflection = std::move(stage_reflection);
+    device_options.pending_stage_reflection = std::move(stage_reflection);
     device_options.dump_dir = dump_dir;
     device_options.bridge.features = cfg.wgpu_features;
     device_options_guard.install(std::move(device_options));
