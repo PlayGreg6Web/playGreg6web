@@ -192,6 +192,30 @@
       this._inFlightByKey = new Map();
       this._generation = 0;
       this._pumping = false;
+      this._destroyed = false;
+      this._device = opts.device && typeof opts.device === 'object' ? opts.device : null;
+      this._attachDeviceLost(this._device);
+    }
+
+    _attachDeviceLost(device) {
+      if (!device || !device.lost || typeof device.lost.then !== 'function') {
+        return;
+      }
+      const onLost = () => {
+        if (!this._destroyed && this._device === device) {
+          this.onDeviceLost();
+        }
+      };
+      device.lost.then(onLost, onLost);
+    }
+
+    setDevice(device) {
+      const next = device && typeof device === 'object' ? device : null;
+      if (this._device !== next) {
+        this.reset();
+        this._device = next;
+        this._attachDeviceLost(next);
+      }
     }
 
     get cap() {
@@ -264,6 +288,9 @@
     run(key, taskFn, options = null) {
       if (typeof taskFn !== 'function') {
         return Promise.reject(new TypeError('CompileConcurrencyGate.run requires a task function'));
+      }
+      if (this._destroyed) {
+        return Promise.resolve(null);
       }
 
       const lookupKey = resolveGateLookupKey(key, options);
@@ -402,6 +429,8 @@
     }
 
     destroy() {
+      this._destroyed = true;
+      this._device = null;
       this.reset();
     }
 

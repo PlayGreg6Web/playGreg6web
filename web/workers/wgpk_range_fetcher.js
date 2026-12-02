@@ -221,6 +221,13 @@
   /** Default maximum byte span for a single coalesced WGPK HTTP 206 Range fetch (2 MiB). */
   const DEFAULT_MAX_COALESCE_SPAN_BYTES = 2 * 1024 * 1024;
 
+  /** Default per-request HTTP 206 Range chunk cap (4 MiB; 0 = unlimited) so multi-MiB
+   * un-collapsed 3D compute shaders stream in bounded slices without huge single-request buffers. */
+  const DEFAULT_MAX_RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
+
+  /** Upper safety bound on HTTP 206 continuation chunks assembled for a single span. */
+  const DEFAULT_MAX_CONTINUATION_CHUNKS = 4096;
+
   // ---- HTTP Range Header & Request Helpers ----
 
   const hasOwn = Object.prototype.hasOwnProperty;
@@ -653,6 +660,16 @@
     return value;
   }
 
+  function validateMaxRangeChunkBytes(value, defaultValue = DEFAULT_MAX_RANGE_CHUNK_BYTES) {
+    if (value === undefined || value === null) {
+      return defaultValue;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`maxRangeChunkBytes must be a non-negative integer, got: ${value}`);
+    }
+    return value;
+  }
+
   function validateMaxConcurrentRangeFetches(
     value,
     defaultValue = DEFAULT_MAX_CONCURRENT_RANGE_FETCHES
@@ -941,27 +958,56 @@
     return err;
   }
 
-  function defaultSleep(ms, signal = null) {
+  function defaultSleep(ms, signal = null, secondarySignal = null) {
     if (signal && signal.aborted) {
       return Promise.reject(createAbortError(signal));
+    }
+    if (secondarySignal && secondarySignal.aborted) {
+      return Promise.reject(createAbortError(secondarySignal));
     }
     if (ms <= 0) {
       return Promise.resolve();
     }
     return new Promise((resolve, reject) => {
-      let onAbort = null;
-      const timer = setTimeout(() => {
-        if (signal && onAbort && typeof signal.removeEventListener === 'function') {
-          signal.removeEventListener('abort', onAbort);
+      let onAbortPrimary = null;
+      let onAbortSecondary = null;
+      const cleanup = () => {
+        if (signal && onAbortPrimary && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbortPrimary);
         }
+        if (
+          secondarySignal &&
+          onAbortSecondary &&
+          typeof secondarySignal.removeEventListener === 'function'
+        ) {
+          secondarySignal.removeEventListener('abort', onAbortSecondary);
+        }
+        onAbortPrimary = null;
+        onAbortSecondary = null;
+      };
+      const timer = setTimeout(() => {
+        cleanup();
         resolve();
       }, ms);
       if (signal && typeof signal.addEventListener === 'function') {
-        onAbort = () => {
+        onAbortPrimary = () => {
           clearTimeout(timer);
+          cleanup();
           reject(createAbortError(signal));
         };
-        signal.addEventListener('abort', onAbort, { once: true });
+        signal.addEventListener('abort', onAbortPrimary, { once: true });
+      }
+      if (
+        secondarySignal &&
+        secondarySignal !== signal &&
+        typeof secondarySignal.addEventListener === 'function'
+      ) {
+        onAbortSecondary = () => {
+          clearTimeout(timer);
+          cleanup();
+          reject(createAbortError(secondarySignal));
+        };
+        secondarySignal.addEventListener('abort', onAbortSecondary, { once: true });
       }
     });
   }
@@ -1012,8 +1058,13 @@
       throw new RangeError(`Invalid HTTP byte range: bytes=${safeStart}-${safeEnd}`);
     }
     const callerSignal = fetchInit && fetchInit.signal ? fetchInit.signal : null;
+    const lifecycleSignal =
+      rangeOptions && rangeOptions.lifecycleSignal ? rangeOptions.lifecycleSignal : null;
     if (callerSignal && callerSignal.aborted) {
       throw createAbortError(callerSignal);
+    }
+    if (lifecycleSignal && lifecycleSignal.aborted) {
+      throw createAbortError(lifecycleSignal);
     }
     const rangeHeader = `bytes=${safeStart}-${safeEnd}`;
     const timeoutMs =
@@ -1027,6 +1078,7 @@
     let timeoutId = null;
     let timeoutController = null;
     let onCallerAbort = null;
+    let onLifecycleAbort = null;
     let requestInit = mergeRequestInit(fetchInit, {
       cache: 'no-store',
       headers: { Range: rangeHeader },
@@ -1189,6 +1241,54 @@
     };
 
     if (timeoutMs <= 0) {
+      if (!lifecycleSignal) {
+        return runFetch();
+      }
+      if (!callerSignal) {
+        requestInit = { ...requestInit, signal: lifecycleSignal };
+        return runFetch();
+      }
+      if (typeof AbortController === 'function') {
+        const combinedController = new AbortController();
+        onCallerAbort = () => {
+          try {
+            combinedController.abort(callerSignal.reason);
+          } catch (_) {
+            combinedController.abort();
+          }
+        };
+        onLifecycleAbort = () => {
+          try {
+            combinedController.abort(lifecycleSignal.reason);
+          } catch (_) {
+            combinedController.abort();
+          }
+        };
+        if (typeof callerSignal.addEventListener === 'function') {
+          callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+        if (
+          lifecycleSignal !== callerSignal &&
+          typeof lifecycleSignal.addEventListener === 'function'
+        ) {
+          lifecycleSignal.addEventListener('abort', onLifecycleAbort, { once: true });
+        }
+        requestInit = { ...requestInit, signal: combinedController.signal };
+        try {
+          return await runFetch();
+        } finally {
+          if (callerSignal && onCallerAbort && typeof callerSignal.removeEventListener === 'function') {
+            callerSignal.removeEventListener('abort', onCallerAbort);
+          }
+          if (
+            lifecycleSignal &&
+            onLifecycleAbort &&
+            typeof lifecycleSignal.removeEventListener === 'function'
+          ) {
+            lifecycleSignal.removeEventListener('abort', onLifecycleAbort);
+          }
+        }
+      }
       return runFetch();
     }
 
@@ -1203,6 +1303,20 @@
           }
         };
         callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      if (
+        lifecycleSignal &&
+        lifecycleSignal !== callerSignal &&
+        typeof lifecycleSignal.addEventListener === 'function'
+      ) {
+        onLifecycleAbort = () => {
+          try {
+            timeoutController.abort(lifecycleSignal.reason);
+          } catch (_) {
+            timeoutController.abort();
+          }
+        };
+        lifecycleSignal.addEventListener('abort', onLifecycleAbort, { once: true });
       }
       requestInit = { ...requestInit, signal: timeoutController.signal };
     }
@@ -1234,7 +1348,11 @@
     try {
       return await Promise.race([fetchExecution, timeoutPromise]);
     } catch (err) {
-      if (timedOut && (!callerSignal || !callerSignal.aborted)) {
+      if (
+        timedOut &&
+        (!callerSignal || !callerSignal.aborted) &&
+        (!lifecycleSignal || !lifecycleSignal.aborted)
+      ) {
         const timeoutErr = new Error(
           `WGSL pack range request (${rangeHeader}) from "${url}" timed out after ${timeoutMs}ms`
         );
@@ -1250,6 +1368,13 @@
       }
       if (callerSignal && onCallerAbort && typeof callerSignal.removeEventListener === 'function') {
         callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+      if (
+        lifecycleSignal &&
+        onLifecycleAbort &&
+        typeof lifecycleSignal.removeEventListener === 'function'
+      ) {
+        lifecycleSignal.removeEventListener('abort', onLifecycleAbort);
       }
     }
   }
@@ -1938,11 +2063,16 @@
   // ---- Bounded Pack Range Fetch, Stale-Index Reload, getWgslAsync & prefetchHashes ----
 
   async function fetchRangeChunkBoundedOnPack(pack, fetcher, start, end, opts = null) {
+    if (pack._destroyed) {
+      throw pack._resetReason || createAbortError(null);
+    }
     const maxRetries = pack._maxRangeFetchRetries ?? 0;
     const baseDelayMs = pack._rangeRetryDelayMs ?? DEFAULT_RANGE_RETRY_DELAY_MS;
     const customSleep = pack._sleepFn || null;
     const priority = Boolean(opts && opts.priority === true);
     const signal = pack._fetchInit && pack._fetchInit.signal ? pack._fetchInit.signal : null;
+    const lifecycleSignal =
+      pack._abortController && pack._abortController.signal ? pack._abortController.signal : null;
     const resetGenBefore = pack._resetGeneration || 0;
     const maxFullFallbackBytes =
       typeof pack._maxFullFallbackBytes === 'number'
@@ -1962,6 +2092,7 @@
     const rangeOptions = {
       maxFullFallbackBytes,
       requirePartialContent,
+      lifecycleSignal,
       timeoutMs:
         typeof pack._rangeFetchTimeoutMs === 'number'
           ? pack._rangeFetchTimeoutMs
@@ -1970,20 +2101,26 @@
 
     let attempt = 0;
     for (;;) {
-      if ((pack._resetGeneration || 0) !== resetGenBefore) {
+      if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
         throw pack._resetReason || createAbortError(null);
       }
       if (signal && signal.aborted) {
         throw createAbortError(signal);
       }
+      if (lifecycleSignal && lifecycleSignal.aborted) {
+        throw createAbortError(lifecycleSignal);
+      }
       try {
         return await pack._withRangeFetchSlot(
           () => {
-            if ((pack._resetGeneration || 0) !== resetGenBefore) {
+            if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
               throw pack._resetReason || createAbortError(null);
             }
             if (signal && signal.aborted) {
               throw createAbortError(signal);
+            }
+            if (lifecycleSignal && lifecycleSignal.aborted) {
+              throw createAbortError(lifecycleSignal);
             }
             pack._rangeFetches += 1;
             pack._statsVersion += 1;
@@ -1992,8 +2129,11 @@
           { priority, signal }
         );
       } catch (err) {
-        if ((pack._resetGeneration || 0) !== resetGenBefore) {
+        if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
           throw pack._resetReason || err;
+        }
+        if (lifecycleSignal && lifecycleSignal.aborted) {
+          throw createAbortError(lifecycleSignal);
         }
         if (attempt >= maxRetries || !isRetryableRangeFetchError(err, pack._fetchInit)) {
           throw err;
@@ -2005,13 +2145,16 @@
         if (customSleep) {
           await customSleep(delayMs);
         } else {
-          await defaultSleep(delayMs, signal);
+          await defaultSleep(delayMs, signal, lifecycleSignal);
         }
-        if ((pack._resetGeneration || 0) !== resetGenBefore) {
+        if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
           throw pack._resetReason || createAbortError(null);
         }
         if (signal && signal.aborted) {
           throw createAbortError(signal);
+        }
+        if (lifecycleSignal && lifecycleSignal.aborted) {
+          throw createAbortError(lifecycleSignal);
         }
       }
     }
@@ -2038,26 +2181,38 @@
       throw new RangeError(`Invalid HTTP byte range span: bytes=${safeStart}-${safeEnd}`);
     }
 
+    const chunkLimit =
+      typeof pack._maxRangeChunkBytes === 'number' && pack._maxRangeChunkBytes > 0
+        ? pack._maxRangeChunkBytes
+        : 0;
+    const maxContinuationChunks =
+      typeof pack._maxContinuationChunks === 'number' && pack._maxContinuationChunks > 0
+        ? pack._maxContinuationChunks
+        : DEFAULT_MAX_CONTINUATION_CHUNKS;
+
     const resetGenBefore = pack._resetGeneration || 0;
-    const firstChunk = await pack._fetchRangeChunkBounded(fetcher, safeStart, safeEnd, opts);
+    const firstReqEnd =
+      chunkLimit > 0 && expectedBytes > chunkLimit ? safeStart + chunkLimit - 1 : safeEnd;
+    const proactivelyChunked = firstReqEnd < safeEnd;
+    const firstChunk = await pack._fetchRangeChunkBounded(fetcher, safeStart, firstReqEnd, opts);
     if (firstChunk.status !== 206 || firstChunk.bytes.byteLength >= expectedBytes) {
       return firstChunk;
     }
 
     const firstRange = firstChunk.contentRange;
     if (
-      !firstRange ||
-      firstRange.start !== safeStart ||
       firstChunk.bytes.byteLength === 0 ||
-      firstChunk.bytes.byteLength !== firstRange.end - firstRange.start + 1 ||
-      firstRange.end >= safeEnd ||
-      (firstRange.total !== null && firstRange.end + 1 >= firstRange.total) ||
-      pack._detectChunkStaleReason(firstChunk) !== null
+      pack._detectChunkStaleReason(firstChunk) !== null ||
+      (firstRange &&
+        (firstRange.start !== safeStart ||
+          firstChunk.bytes.byteLength !== firstRange.end - firstRange.start + 1 ||
+          (firstRange.total !== null && firstRange.end + 1 >= firstRange.total))) ||
+      (!proactivelyChunked && (!firstRange || firstRange.end >= safeEnd))
     ) {
       return firstChunk;
     }
 
-    // Valid server-capped 206 prefix before EOF: assemble remaining chunks cleanly.
+    // Valid bounded/server-capped 206 prefix before EOF: assemble remaining chunks cleanly.
     const combined = new Uint8Array(expectedBytes);
     combined.set(firstChunk.bytes, 0);
     let filled = firstChunk.bytes.byteLength;
@@ -2065,13 +2220,22 @@
     let etag = firstChunk.etag;
     let lastModified = firstChunk.lastModified;
     let totalSize = firstChunk.totalSize;
+    let continuationChunks = 0;
 
     while (filled < expectedBytes) {
-      if ((pack._resetGeneration || 0) !== resetGenBefore) {
+      if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
         throw pack._resetReason || createAbortError(null);
       }
-      const next = await pack._fetchRangeChunkBounded(fetcher, have, safeEnd, opts);
-      if ((pack._resetGeneration || 0) !== resetGenBefore) {
+      continuationChunks += 1;
+      if (continuationChunks > maxContinuationChunks) {
+        throw new Error(
+          `WGPK ranged continuation exceeded maximum chunk count (${maxContinuationChunks}) for bytes=${safeStart}-${safeEnd}`
+        );
+      }
+      const nextReqEnd =
+        chunkLimit > 0 ? Math.min(safeEnd, have + chunkLimit - 1) : safeEnd;
+      const next = await pack._fetchRangeChunkBounded(fetcher, have, nextReqEnd, opts);
+      if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
         throw pack._resetReason || createAbortError(null);
       }
 
@@ -2220,8 +2384,12 @@
     }
 
     const bin = getBinaryFormatOrThrow();
+    const resetGenBefore = pack._resetGeneration || 0;
 
     const reloadPromise = (async () => {
+      if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
+        throw pack._resetReason || createAbortError(null);
+      }
       // Immediately drop stale cached WGSL payloads (preserving _pinnedHashes so hot hashes
       // re-pin automatically once re-fetched from the refreshed offsets).
       pack.clearWgslCache({ keepPinned: false });
@@ -2343,6 +2511,10 @@
         totalBytes
       );
 
+      if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
+        throw pack._resetReason || createAbortError(null);
+      }
+
       pack.version = header.version;
       pack.entryBytes = header.entryBytes;
       pack.flags = header.flags;
@@ -2379,8 +2551,14 @@
   }
 
   async function getWgslAsyncOnPack(pack, hash) {
+    if (pack._destroyed) {
+      throw pack._resetReason || createAbortError(null);
+    }
     if (pack._indexReloadPromise !== null) {
       await pack._indexReloadPromise;
+      if (pack._destroyed) {
+        throw pack._resetReason || createAbortError(null);
+      }
     }
 
     let key;
@@ -2677,8 +2855,15 @@
       throw new TypeError('hashes must be an iterable of shader hashes');
     }
 
+    if (pack._destroyed) {
+      throw pack._resetReason || createAbortError(null);
+    }
+
     if (pack._indexReloadPromise !== null) {
       await pack._indexReloadPromise;
+      if (pack._destroyed) {
+        throw pack._resetReason || createAbortError(null);
+      }
     }
 
     const seen = new Set();
@@ -3442,6 +3627,9 @@
     const maxFullFallbackBytes = validateMaxFullFallbackBytes(
       options ? options.maxFullFallbackBytes : undefined
     );
+    const maxRangeChunkBytes = validateMaxRangeChunkBytes(
+      options ? options.maxRangeChunkBytes : undefined
+    );
 
     // If the server returned 200 OK instead of 206 Partial Content, fall back seamlessly to buffer mode.
     if (initialChunk.status !== 206) {
@@ -3585,6 +3773,7 @@
       lastModified,
       initialRangeBytes,
       maxFullFallbackBytes,
+      maxRangeChunkBytes,
       fetch: fetcher,
       fetchInit: options.fetchInit,
       maxCachedWgslBytes,
@@ -3613,6 +3802,7 @@
 
     const initialRangeBytes = validateInitialRangeBytes(options.initialRangeBytes);
     const maxFullFallbackBytes = validateMaxFullFallbackBytes(options.maxFullFallbackBytes);
+    validateMaxRangeChunkBytes(options.maxRangeChunkBytes);
     resolveMaxCacheBytes(options);
     validateMaxCacheEntries(options.maxCacheEntries, null);
     validateMaxConcurrentRangeFetches(options.maxConcurrentRangeFetches);
@@ -3675,6 +3865,7 @@
     if (streamThresholdBytes > 0) {
       const initialRangeBytes = validateInitialRangeBytes(options.initialRangeBytes);
       const maxFullFallbackBytes = validateMaxFullFallbackBytes(options.maxFullFallbackBytes);
+      validateMaxRangeChunkBytes(options.maxRangeChunkBytes);
       resolveMaxCacheBytes(options);
       validateMaxCacheEntries(options.maxCacheEntries, null);
       validateMaxConcurrentRangeFetches(options.maxConcurrentRangeFetches);
@@ -3810,6 +4001,8 @@
     DEFAULT_PREFETCH_MAX_SPAN_BYTES,
     DEFAULT_MAX_COALESCE_GAP_BYTES,
     DEFAULT_MAX_COALESCE_SPAN_BYTES,
+    DEFAULT_MAX_RANGE_CHUNK_BYTES,
+    DEFAULT_MAX_CONTINUATION_CHUNKS,
     getResponseHeader,
     normalizeHeaderString,
     parseNonNegativeInt,
@@ -3825,6 +4018,7 @@
     validateInitialRangeBytes,
     validateStreamThresholdBytes,
     validateMaxFullFallbackBytes,
+    validateMaxRangeChunkBytes,
     validateMaxConcurrentRangeFetches,
     validateMaxRangeFetchRetries,
     validateRangeRetryDelayMs,

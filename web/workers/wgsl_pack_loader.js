@@ -92,6 +92,8 @@ const {
   validateInitialRangeBytes,
   validateStreamThresholdBytes,
   validateMaxFullFallbackBytes,
+  validateMaxRangeChunkBytes,
+  DEFAULT_MAX_RANGE_CHUNK_BYTES,
   validateMaxConcurrentRangeFetches,
   validateMaxRangeFetchRetries,
   validateRangeRetryDelayMs,
@@ -165,6 +167,7 @@ export class WgslPack {
     initialRangeFetchRetries = 0,
     initialRangeBytes = DEFAULT_INITIAL_RANGE_BYTES,
     maxFullFallbackBytes = DEFAULT_MAX_FULL_FALLBACK_BYTES,
+    maxRangeChunkBytes = DEFAULT_MAX_RANGE_CHUNK_BYTES,
     etag = null,
     lastModified = null,
     totalSize = null,
@@ -210,6 +213,11 @@ export class WgslPack {
       mode === 'ranged' ? validateInitialRangeBytes(initialRangeBytes) : null;
     this._maxFullFallbackBytes =
       mode === 'ranged' ? validateMaxFullFallbackBytes(maxFullFallbackBytes) : null;
+    this._maxRangeChunkBytes =
+      mode === 'ranged' ? validateMaxRangeChunkBytes(maxRangeChunkBytes) : null;
+    this._destroyed = false;
+    this._abortController =
+      mode === 'ranged' && typeof AbortController === 'function' ? new AbortController() : null;
     this._maxCachedWgslBytes =
       mode === 'ranged'
         ? resolveMaxCacheBytes({ maxCacheBytes, maxCachedWgslBytes })
@@ -571,6 +579,17 @@ export class WgslPack {
         : createAbortError(options && options.reason !== undefined ? { reason: options.reason } : null);
     this._resetGeneration = (this._resetGeneration || 0) + 1;
     this._resetReason = resetErr;
+    if (this._abortController && typeof this._abortController.abort === 'function') {
+      try {
+        this._abortController.abort(resetErr);
+      } catch (_) {
+        // Best-effort abort of in-flight range fetches and retry timers.
+      }
+      this._abortController =
+        !this._destroyed && this.mode === 'ranged' && typeof AbortController === 'function'
+          ? new AbortController()
+          : null;
+    }
     abortQueuedRangeFetchesOnPack(this, resetErr);
     this._activeRangeFetches = 0;
     this.clearWgslCache({ keepPinned });
@@ -587,6 +606,7 @@ export class WgslPack {
   }
 
   destroy(options = {}) {
+    this._destroyed = true;
     this._onIndexReloaded = null;
     this.reset(options);
     if (this._bufferTextState) {
@@ -704,6 +724,9 @@ export function parseWgslPackIndex(indexBuffer, options = {}) {
   const maxFullFallbackBytes = validateMaxFullFallbackBytes(
     options ? options.maxFullFallbackBytes : undefined
   );
+  const maxRangeChunkBytes = validateMaxRangeChunkBytes(
+    options ? options.maxRangeChunkBytes : undefined
+  );
   const initialRangeFetches = sanitizeNonNegativeInt(
     options ? options.initialRangeFetches : 0,
     0
@@ -747,6 +770,7 @@ export function parseWgslPackIndex(indexBuffer, options = {}) {
     prefetchMaxSpanBytes,
     initialRangeBytes,
     maxFullFallbackBytes,
+    maxRangeChunkBytes,
     initialRangeFetches,
     initialRangeBytesFetched,
     initialRangeFetchRetries,
@@ -817,6 +841,7 @@ export class WgslPackCache {
     this._maxCacheEntries = validateMaxCacheEntries(options.maxCacheEntries, null);
     this._initialRangeBytes = validateInitialRangeBytes(options.initialRangeBytes);
     this._maxFullFallbackBytes = validateMaxFullFallbackBytes(options.maxFullFallbackBytes);
+    this._maxRangeChunkBytes = validateMaxRangeChunkBytes(options.maxRangeChunkBytes);
     this._streamThresholdBytes = validateStreamThresholdBytes(options.streamThresholdBytes, 0);
     this._maxConcurrentRangeFetches = validateMaxConcurrentRangeFetches(
       options.maxConcurrentRangeFetches
@@ -1079,6 +1104,7 @@ export class WgslPackCache {
       fetchInit: options.fetchInit,
       initialRangeBytes: options.initialRangeBytes ?? this._initialRangeBytes,
       maxFullFallbackBytes: options.maxFullFallbackBytes ?? this._maxFullFallbackBytes,
+      maxRangeChunkBytes: options.maxRangeChunkBytes ?? this._maxRangeChunkBytes,
       requirePartialContent: options.requirePartialContent,
       maxCachedWgslBytes: resolveMaxCacheBytes(options, this._maxCachedWgslBytes),
       maxCacheEntries:
@@ -1189,6 +1215,7 @@ export class WgslPackCache {
         streamThresholdBytes,
         initialRangeBytes: options.initialRangeBytes ?? this._initialRangeBytes,
         maxFullFallbackBytes: options.maxFullFallbackBytes ?? this._maxFullFallbackBytes,
+        maxRangeChunkBytes: options.maxRangeChunkBytes ?? this._maxRangeChunkBytes,
         requirePartialContent: options.requirePartialContent,
         maxCachedWgslBytes: resolveMaxCacheBytes(options, this._maxCachedWgslBytes),
         maxCacheEntries:
@@ -2281,12 +2308,17 @@ export class WgslPackCache {
     }
 
     const modules = new Map();
+    const startGen = this._generation;
+    const signal = options && options.signal ? options.signal : null;
     let compiled = 0;
     let cached = 0;
     let cursor = 0;
 
     const worker = async () => {
       while (cursor < uniqueHashes.length) {
+        if (this._generation !== startGen || (signal && signal.aborted)) {
+          break;
+        }
         const hash = uniqueHashes[cursor++];
         const alreadyCached = this._hasCachedModule(device, hash);
         const record = this._shaderEntries.get(hash);
@@ -2295,9 +2327,20 @@ export class WgslPackCache {
           !this._dynamicEntries.has(hash) &&
           record &&
           record.pack.mode === 'ranged';
-        const mod = useAsync
-          ? await this.getOrCreateShaderModuleAsync(device, hash, labelPrefix)
-          : this.getOrCreateShaderModule(device, hash, labelPrefix);
+        let mod;
+        try {
+          mod = useAsync
+            ? await this.getOrCreateShaderModuleAsync(device, hash, labelPrefix)
+            : this.getOrCreateShaderModule(device, hash, labelPrefix);
+        } catch (err) {
+          if (this._generation !== startGen || (signal && signal.aborted)) {
+            break;
+          }
+          throw err;
+        }
+        if (this._generation !== startGen || (signal && signal.aborted)) {
+          break;
+        }
         modules.set(hash, mod);
         if (alreadyCached) {
           cached += 1;

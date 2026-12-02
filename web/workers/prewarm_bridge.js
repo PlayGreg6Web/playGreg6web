@@ -1504,6 +1504,14 @@
     if (processor._hasPendingUploadCommands) {
       return false;
     }
+    if (
+      processor._inRenderPass === true ||
+      processor._presentPending === true ||
+      processor._activePresent === true ||
+      processor._inFrame === true
+    ) {
+      return false;
+    }
     if (Array.isArray(processor._passCommands) && processor._passCommands.length > 0) {
       return false;
     }
@@ -1708,13 +1716,12 @@
       if (detached || retryTimer !== null || !scheduleTimeout) {
         return;
       }
+      // Do NOT call .unref() on retryTimer: it directly backs awaited executeTask() promises
+      // while yielding behind active rendering, and is always cleared in drain()/reset()/detach().
       retryTimer = scheduleTimeout(() => {
         retryTimer = null;
         drain();
       }, retryDelayMs);
-      if (retryTimer && typeof retryTimer.unref === 'function') {
-        retryTimer.unref();
-      }
     }
 
     function drain() {
@@ -1886,11 +1893,31 @@
           yieldMs: liveYieldMs,
         };
       },
-      reset() {
+      reset(reason = 'prewarm bridge reset') {
         epoch += 1;
         closeYieldWindow();
         clearRetryTimer();
-        cancelPendingWork('prewarm bridge reset');
+        cancelPendingWork(typeof reason === 'string' && reason.length > 0 ? reason : 'prewarm bridge reset');
+        if (qBuf.length > 16) {
+          qBuf = new Array(16);
+          qMask = 15;
+          qHead = 0;
+          qTail = 0;
+          qSize = 0;
+        }
+      },
+      onDeviceLost() {
+        epoch += 1;
+        closeYieldWindow();
+        clearRetryTimer();
+        cancelPendingWork('prewarm device lost');
+        if (qBuf.length > 16) {
+          qBuf = new Array(16);
+          qMask = 15;
+          qHead = 0;
+          qTail = 0;
+          qSize = 0;
+        }
       },
       detach() {
         detached = true;
@@ -1898,6 +1925,27 @@
         closeYieldWindow();
         clearRetryTimer();
         cancelPendingWork('prewarm bridge detached');
+        if (qBuf.length > 16) {
+          qBuf = new Array(16);
+          qMask = 15;
+          qHead = 0;
+          qTail = 0;
+          qSize = 0;
+        }
+      },
+      destroy() {
+        detached = true;
+        epoch += 1;
+        closeYieldWindow();
+        clearRetryTimer();
+        cancelPendingWork('prewarm bridge destroyed');
+        if (qBuf.length > 16) {
+          qBuf = new Array(16);
+          qMask = 15;
+          qHead = 0;
+          qTail = 0;
+          qSize = 0;
+        }
       },
     };
   }
@@ -2261,6 +2309,8 @@
         const startedAtMs = this._now();
         const entry = { task, startedAtMs, epoch: dispatchEpoch, timer: null };
         if (this._taskTimeoutMs > 0 && this._setTimeout) {
+          // Do NOT call .unref() on per-task timeout timers: they back awaited task completion
+          // and are always cleared in _finishTask()/reset()/destroy().
           entry.timer = this._setTimeout(() => {
             entry.timer = null;
             if (this._destroyed || this._epoch !== dispatchEpoch) {
@@ -2274,9 +2324,6 @@
             const elapsedNs = Math.max(0, Math.round((this._now() - startedAtMs) * NS_PER_MS));
             this._finishTask(task.id, false, elapsedNs, 'prewarm task timed out');
           }, this._taskTimeoutMs);
-          if (entry.timer && typeof entry.timer.unref === 'function') {
-            entry.timer.unref();
-          }
         }
         this._inFlight.set(task.id, entry);
         this._tasksTaken += 1;
@@ -2505,6 +2552,10 @@
       }
       this._inFlight.clear();
       this._lastError = null;
+    }
+
+    onDeviceLost() {
+      this.reset();
     }
 
     destroy() {

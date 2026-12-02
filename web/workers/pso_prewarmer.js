@@ -1685,7 +1685,34 @@
       this._isCached = typeof opts.isCached === 'function' ? opts.isCached : null;
       this._onCompiled = typeof opts.onCompiled === 'function' ? opts.onCompiled : null;
       this._compile = typeof opts.compile === 'function' ? opts.compile : null;
+      this._isIdle = typeof opts.isIdle === 'function' ? opts.isIdle : null;
+      this._yieldRetryMs =
+        typeof opts.yieldRetryMs === 'number' &&
+        Number.isFinite(opts.yieldRetryMs) &&
+        opts.yieldRetryMs >= 1
+          ? Math.floor(opts.yieldRetryMs)
+          : 16;
+      this._setTimeout =
+        typeof opts.setTimeout === 'function'
+          ? opts.setTimeout
+          : typeof setTimeout === 'function'
+            ? setTimeout
+            : null;
+      this._clearTimeout =
+        typeof opts.clearTimeout === 'function'
+          ? opts.clearTimeout
+          : typeof clearTimeout === 'function'
+            ? clearTimeout
+            : null;
       this._now = typeof opts.now === 'function' ? opts.now : defaultNow;
+
+      const rawMaxQueue =
+        opts.maxQueueSize !== undefined
+          ? opts.maxQueueSize
+          : opts.maxQueuedCompiles !== undefined
+            ? opts.maxQueuedCompiles
+            : Math.max(DEFAULT_MAX_MANIFEST_ENTRIES, this._maxEntries);
+      this._maxQueueSize = validatePositiveInt(rawMaxQueue, 'maxQueueSize');
 
       // key -> { recipe, useCount, lastSeq }
       this._manifest = new Map();
@@ -1701,11 +1728,14 @@
 
       // Bounded-concurrency & epoch cancellation state.
       this._epoch = 0;
+      this._destroyed = false;
       this._cancelSignal = createCancelSignal();
       this._activeCompiles = 0;
       this._peakActiveCompiles = 0;
       this._slotWaiters = [];
       this._slotWaiterHead = 0;
+      this._queuedWaitersCount = 0;
+      this._yieldTimers = new Set();
       this._inFlight = new Map();
       this._pendingByKey = new Map();
 
@@ -1719,6 +1749,32 @@
         prewarmDeduped: 0,
         evictions: 0,
       };
+      this._lostDeviceHandled = null;
+      this._attachDeviceLost(this._device);
+    }
+
+    _attachDeviceLost(device) {
+      if (!device || !device.lost || typeof device.lost.then !== 'function') {
+        return;
+      }
+      const onLost = () => {
+        const epochWhenLost = this._epoch;
+        // Defer by one microtask so an owning WebGpuPipelineCache's own device.lost
+        // handler (which calls prewarmer.cancelAll()) runs first without double-bumping
+        // the epoch, while standalone PsoPrewarmer instances still auto-cancel cleanly.
+        Promise.resolve().then(() => {
+          if (
+            !this._destroyed &&
+            this._device === device &&
+            this._lostDeviceHandled !== device &&
+            this._epoch === epochWhenLost
+          ) {
+            this._lostDeviceHandled = device;
+            this.cancelAll();
+          }
+        });
+      };
+      device.lost.then(onLost, onLost);
     }
 
     _recordSanitized(sanitized, returnClone) {
@@ -2015,13 +2071,13 @@
           manifestSize: this._manifest.size,
         };
       }
-      if (raw === null || raw === undefined || raw === '') {
+      if (this._destroyed || raw === null || raw === undefined || raw === '') {
         return {
-          ok: true,
+          ok: !this._destroyed,
           loaded: false,
           imported: 0,
           rejected: 0,
-          error: null,
+          error: this._destroyed ? 'prewarmer_destroyed' : null,
           manifestSize: this._manifest.size,
         };
       }
@@ -2081,7 +2137,26 @@
       if (prevSignal && typeof prevSignal.trigger === 'function') {
         prevSignal.trigger();
       }
+      if (this._yieldTimers.size > 0) {
+        const pendingYields = Array.from(this._yieldTimers);
+        this._yieldTimers.clear();
+        for (let i = 0; i < pendingYields.length; i += 1) {
+          const entry = pendingYields[i];
+          if (entry.timer !== null && this._clearTimeout) {
+            try {
+              this._clearTimeout(entry.timer);
+            } catch (_err) {
+              // Ignore clearTimeout errors on teardown.
+            }
+            entry.timer = null;
+          }
+          if (typeof entry.resolve === 'function') {
+            entry.resolve(false);
+          }
+        }
+      }
       const len = this._slotWaiters.length;
+      this._queuedWaitersCount = 0;
       if (this._slotWaiterHead < len) {
         const start = this._slotWaiterHead;
         const waiters = this._slotWaiters.slice(start);
@@ -2100,6 +2175,19 @@
     }
 
     onDeviceLost() {
+      if (
+        this._device &&
+        this._lostDeviceHandled === this._device &&
+        this._inFlight.size === 0 &&
+        this._pendingByKey.size === 0 &&
+        this._yieldTimers.size === 0 &&
+        this._compiledCache.size === 0
+      ) {
+        return this._epoch;
+      }
+      if (this._device) {
+        this._lostDeviceHandled = this._device;
+      }
       return this.cancelAll();
     }
 
@@ -2130,11 +2218,17 @@
      * @returns {number} New epoch counter
      */
     destroy(options = {}) {
+      this._destroyed = true;
       const epoch = this.cancelAll();
       this._manifest.clear();
       this._manifestMruKey = undefined;
       this._device = null;
+      this._lostDeviceHandled = null;
       this._storageAdapter = null;
+      this._isCached = null;
+      this._onCompiled = null;
+      this._compile = null;
+      this._isIdle = null;
       if (options && options.resetStats === true) {
         this.resetStats();
       }
@@ -2145,24 +2239,78 @@
       if (device !== null && device !== undefined && typeof device !== 'object') {
         throw new TypeError('setDevice requires a valid GPUDevice object or null');
       }
-      this._device = device || null;
+      const nextDevice = device || null;
+      if (this._device !== nextDevice) {
+        this._lostDeviceHandled = null;
+      }
+      this._device = nextDevice;
       if (!options || options.cancel !== false) {
         this.cancelAll();
       }
+      this._attachDeviceLost(this._device);
       return this._epoch;
     }
 
-    _acquireSlot(runEpoch, maxConcurrency) {
-      if (this._epoch !== runEpoch) {
+    _waitForIdle(runEpoch, isIdleFn, yieldRetryMs) {
+      if (typeof isIdleFn !== 'function') {
+        return Promise.resolve(true);
+      }
+      const checkIdle = () => {
+        try {
+          return Boolean(isIdleFn());
+        } catch (_err) {
+          return false;
+        }
+      };
+      if (this._destroyed || this._epoch !== runEpoch) {
         return Promise.resolve(false);
+      }
+      if (checkIdle()) {
+        return Promise.resolve(true);
+      }
+      if (!this._setTimeout) {
+        return Promise.resolve(false);
+      }
+      return new Promise((resolve) => {
+        const entry = { timer: null, resolve };
+        const schedule = () => {
+          if (this._destroyed || this._epoch !== runEpoch) {
+            this._yieldTimers.delete(entry);
+            resolve(false);
+            return;
+          }
+          if (checkIdle()) {
+            this._yieldTimers.delete(entry);
+            resolve(true);
+            return;
+          }
+          // Do NOT call .unref() on yield timers: they directly back awaited prewarm() promises
+          // and are deterministically cleared on cancelAll()/onDeviceLost()/destroy().
+          entry.timer = this._setTimeout(() => {
+            entry.timer = null;
+            schedule();
+          }, yieldRetryMs);
+        };
+        this._yieldTimers.add(entry);
+        schedule();
+      });
+    }
+
+    _acquireSlot(runEpoch, maxConcurrency, maxQueueSize = this._maxQueueSize) {
+      if (this._destroyed || this._epoch !== runEpoch) {
+        return Promise.resolve('cancelled');
       }
       if (this._activeCompiles < maxConcurrency) {
         this._activeCompiles += 1;
         if (this._activeCompiles > this._peakActiveCompiles) {
           this._peakActiveCompiles = this._activeCompiles;
         }
-        return Promise.resolve(true);
+        return Promise.resolve('acquired');
       }
+      if (this._queuedWaitersCount >= maxQueueSize) {
+        return Promise.resolve('queue_full');
+      }
+      this._queuedWaitersCount += 1;
       return new Promise((resolve) => {
         this._slotWaiters.push({ runEpoch, maxConcurrency, resolve });
       });
@@ -2189,15 +2337,17 @@
         }
         if (next.runEpoch !== this._epoch) {
           waiters[i] = undefined;
+          if (this._queuedWaitersCount > 0) this._queuedWaitersCount -= 1;
           if (i === this._slotWaiterHead) {
             this._slotWaiterHead += 1;
           }
-          next.resolve(false);
+          next.resolve('cancelled');
           i += 1;
           continue;
         }
         if (this._activeCompiles < next.maxConcurrency) {
           waiters[i] = undefined;
+          if (this._queuedWaitersCount > 0) this._queuedWaitersCount -= 1;
           if (i === this._slotWaiterHead) {
             this._slotWaiterHead += 1;
           }
@@ -2205,7 +2355,7 @@
           if (this._activeCompiles > this._peakActiveCompiles) {
             this._peakActiveCompiles = this._activeCompiles;
           }
-          next.resolve(true);
+          next.resolve('acquired');
           i += 1;
           continue;
         }
@@ -2321,6 +2471,37 @@
       const customOnCompiled =
         typeof opts.onCompiled === 'function' ? opts.onCompiled : this._onCompiled;
       const customCompile = typeof opts.compile === 'function' ? opts.compile : this._compile;
+      const isIdleFn = typeof opts.isIdle === 'function' ? opts.isIdle : this._isIdle;
+      const yieldRetryMs =
+        typeof opts.yieldRetryMs === 'number' &&
+        Number.isFinite(opts.yieldRetryMs) &&
+        opts.yieldRetryMs >= 1
+          ? Math.floor(opts.yieldRetryMs)
+          : this._yieldRetryMs;
+      const maxQueueSize =
+        opts.maxQueueSize !== undefined
+          ? validatePositiveInt(opts.maxQueueSize, 'maxQueueSize')
+          : opts.maxQueuedCompiles !== undefined
+            ? validatePositiveInt(opts.maxQueuedCompiles, 'maxQueuedCompiles')
+            : this._maxQueueSize;
+
+      const runEpoch = this._epoch;
+      if (this._destroyed) {
+        return {
+          ok: false,
+          error: 'prewarmer_destroyed',
+          epoch: runEpoch,
+          cancelled: true,
+          total: 0,
+          attempted: 0,
+          succeeded: 0,
+          skippedCached: 0,
+          deduped: 0,
+          failed: 0,
+          cancelledCount: 0,
+          results: [],
+        };
+      }
 
       const isCachedFn = (key, kind, recipe) => {
         if (customIsCached) {
@@ -2334,7 +2515,6 @@
       };
 
       const parsed = this._normalizePrewarmInput(recipesOrManifest);
-      const runEpoch = this._epoch;
       const cancelPromise = this._cancelSignal.promise;
 
       if (!parsed.ok) {
@@ -2364,7 +2544,7 @@
       let cancelledCount = 0;
 
       const runSingleRecipe = async (recipe, inflightKey, pendingEntry) => {
-        if (this._epoch !== runEpoch) {
+        if (this._destroyed || this._epoch !== runEpoch) {
           if (this._pendingByKey.get(inflightKey) === pendingEntry) {
             this._pendingByKey.delete(inflightKey);
           }
@@ -2372,8 +2552,20 @@
           return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
         }
 
-        const acquired = await this._acquireSlot(runEpoch, maxConcurrency);
-        if (!acquired || this._epoch !== runEpoch) {
+        const slotStatus = await this._acquireSlot(runEpoch, maxConcurrency, maxQueueSize);
+        if (slotStatus === 'queue_full') {
+          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+            this._pendingByKey.delete(inflightKey);
+          }
+          this._stats.prewarmFailed += 1;
+          return {
+            key: recipe.key,
+            kind: recipe.kind,
+            status: 'failed',
+            error: 'prewarm_queue_full',
+          };
+        }
+        if (slotStatus !== 'acquired' || this._destroyed || this._epoch !== runEpoch) {
           if (this._pendingByKey.get(inflightKey) === pendingEntry) {
             this._pendingByKey.delete(inflightKey);
           }
@@ -2385,6 +2577,14 @@
         this._inFlight.set(inflightKey, inFlightEntry);
 
         try {
+          if (isIdleFn) {
+            const idleOk = await this._waitForIdle(runEpoch, isIdleFn, yieldRetryMs);
+            if (!idleOk || this._destroyed || this._epoch !== runEpoch) {
+              this._stats.prewarmCancelled += 1;
+              return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
+            }
+          }
+
           if (isCachedFn(recipe.key, recipe.kind, recipe)) {
             this._stats.prewarmSkippedCached += 1;
             return { key: recipe.key, kind: recipe.kind, status: 'cached' };

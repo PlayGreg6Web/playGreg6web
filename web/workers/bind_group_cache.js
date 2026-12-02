@@ -162,6 +162,19 @@
       this.lastLookupHit = false;
       this._destroyed = false;
       this._stats = createZeroedStats();
+      this._attachDeviceLost(this._device);
+    }
+
+    _attachDeviceLost(device) {
+      if (!device || !device.lost || typeof device.lost.then !== 'function') {
+        return;
+      }
+      const onLost = () => {
+        if (!this._destroyed && this._device === device) {
+          this.onDeviceLost();
+        }
+      };
+      device.lost.then(onLost, onLost);
     }
 
     get size() {
@@ -194,8 +207,11 @@
       if (this._device !== next) {
         this.clear();
         this._pipelineLayoutCache = new WeakMap();
+        this._device = next;
+        this._attachDeviceLost(next);
+      } else {
+        this._device = next;
       }
-      this._device = next;
     }
 
     /**
@@ -1414,6 +1430,11 @@
       s.errors = 0;
     }
 
+    onDeviceLost() {
+      this.clear();
+      this._clearScratchRefs(MAX_FAST_BIND_GROUP_ENTRIES);
+    }
+
     /**
      * Clear cached entries, pipeline layout cache, and telemetry; optionally rebind to a
      * new `GPUDevice` (e.g. after device-lost recovery).
@@ -1428,6 +1449,7 @@
       if (arguments.length > 0) {
         this._device = newDevice !== undefined ? newDevice : null;
         this._destroyed = false;
+        this._attachDeviceLost(this._device);
       }
     }
 

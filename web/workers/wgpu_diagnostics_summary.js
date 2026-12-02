@@ -345,6 +345,7 @@
       this._layoutOverLimitRows = new Map();
       this._layoutOverLimitPipelines = 0;
       this._overLimitBindGroupLayouts = 0;
+      this._overLimitPipelineLayouts = 0;
       this._layoutOverLimitRowsDropped = 0;
       this._seenBglOverLimitIds = new Set();
       this._seenRemapWarningKeys = new Set();
@@ -620,15 +621,21 @@
       if (!resourceType) resourceType = 'unknown';
 
       const isBgl = entry.isBindGroupLayout === true;
+      const isPl = entry.isPipelineLayout === true;
       const hasExplicitPipelines = entry.pipelines !== undefined && entry.pipelines !== null;
       const pipelineInc = hasExplicitPipelines
         ? toNonNegInt(entry.pipelines, 0)
-        : isBgl
+        : isBgl || isPl
           ? 0
           : 1;
       const counterInc = pipelineInc > 0 ? pipelineInc : 1;
       if (isBgl) {
         this._overLimitBindGroupLayouts += counterInc;
+      } else if (isPl) {
+        this._overLimitPipelineLayouts += counterInc;
+        if (pipelineInc > 0) {
+          this._layoutOverLimitPipelines += pipelineInc;
+        }
       } else {
         this._layoutOverLimitPipelines += counterInc;
       }
@@ -792,9 +799,8 @@
           if (!m) continue;
           const warnKey = `${m[1]}|${m[2]}`;
           if (this._seenRemapWarningKeys.has(warnKey)) continue;
-          if (this._seenRemapWarningKeys.size < MAX_SEEN_REMAP_WARNING_KEYS) {
-            this._seenRemapWarningKeys.add(warnKey);
-          }
+          if (this._seenRemapWarningKeys.size >= MAX_SEEN_REMAP_WARNING_KEYS) continue;
+          this._seenRemapWarningKeys.add(warnKey);
           const hashes = this._resolvePipelineHashesByKey(proc, rs, m[1]);
           this.recordLayoutOverLimit({
             vsHash: hashes.vsHash,
@@ -808,9 +814,8 @@
         for (const [bglId, rec] of rs.bindGroupLayouts.entries()) {
           if (!rec || rec.overLimits !== true) continue;
           if (this._seenBglOverLimitIds.has(bglId)) continue;
-          if (this._seenBglOverLimitIds.size < MAX_SEEN_BGL_OVER_LIMIT_IDS) {
-            this._seenBglOverLimitIds.add(bglId);
-          }
+          if (this._seenBglOverLimitIds.size >= MAX_SEEN_BGL_OVER_LIMIT_IDS) continue;
+          this._seenBglOverLimitIds.add(bglId);
           const parsed = parseOverLimitReason(rec.overLimitsReason, this._reasonScratch);
           const stage = parsed ? parsed.stage : 'unknown';
           const resourceType = parsed ? parsed.resourceType : 'unknown';
@@ -859,7 +864,7 @@
       const rsRemapSkips = rsTelemetry ? toNonNegInt(rsTelemetry.remapOverLimitSkips, 0) : 0;
 
       const overLimitBindGroupLayouts = Math.max(this._overLimitBindGroupLayouts, rsBgl + cacheBgl);
-      const overLimitPipelineLayouts = rsPl + cachePl;
+      const overLimitPipelineLayouts = Math.max(this._overLimitPipelineLayouts, rsPl + cachePl);
       const layoutOverLimitPipelines = Math.max(
         this._layoutOverLimitPipelines,
         overLimitPipelineLayouts + rsRemapOver
@@ -970,11 +975,21 @@
       this._seenRemapWarningKeys.clear();
       this._layoutOverLimitPipelines = 0;
       this._overLimitBindGroupLayouts = 0;
+      this._overLimitPipelineLayouts = 0;
       this._layoutOverLimitRowsDropped = 0;
       this._activeComputePipelineId = null;
       if (this._quarantine) {
         this._quarantine.resetRuntimeState();
       }
+    }
+
+    onDeviceLost() {
+      this.reset();
+    }
+
+    destroy() {
+      this.reset();
+      this._processor = null;
     }
 
     buildSummary(options = {}) {
