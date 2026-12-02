@@ -67,6 +67,30 @@
     './bind_group_v2_fastpath.js'
   );
 
+  let sampleTypeHintsMod = resolveSiblingModule(
+    'PlayGta6SampleTypeHints',
+    './sample_type_hints.js'
+  );
+
+  function classifyIntegerTextureSampleType(format) {
+    if (!sampleTypeHintsMod) {
+      if (typeof globalThis !== 'undefined' && globalThis.PlayGta6SampleTypeHints) {
+        sampleTypeHintsMod = globalThis.PlayGta6SampleTypeHints;
+      } else if (globalScope && globalScope.PlayGta6SampleTypeHints) {
+        sampleTypeHintsMod = globalScope.PlayGta6SampleTypeHints;
+      }
+    }
+    if (sampleTypeHintsMod && typeof sampleTypeHintsMod.integerSampleTypeOf === 'function') {
+      return sampleTypeHintsMod.integerSampleTypeOf(format);
+    }
+    if (typeof format !== 'string' || format.length === 0) return null;
+    const fmt = format.trim().toLowerCase();
+    if (fmt.length === 0 || fmt === 'undefined' || fmt.startsWith('depth')) return null;
+    if (fmt === 'stencil8' || fmt.endsWith('uint')) return 'uint';
+    if (fmt.endsWith('sint')) return 'sint';
+    return null;
+  }
+
   function getLayoutGuards() {
     if (layoutGuards) return layoutGuards;
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
@@ -2002,6 +2026,7 @@
 
     handler._remapLastUsedDummy = false;
     handler._remapLastUsedZeroPad = false;
+    handler._remapDummyFloatTexBindings = null;
     const remapDeps = {
       device: handler.device || null,
       deviceGen:
@@ -2025,6 +2050,7 @@
     let entries;
     let createDesc;
     let pickedOk = false;
+    let remapSampleTypeDummies = null;
     try {
       if (entryPool) {
         pooledBatch = entryPool.acquire(wgslBindings.length);
@@ -2063,9 +2089,19 @@
         }
         createDesc = { layout: autoBgl, entries };
       }
+      if (handler._remapDummyFloatTexBindings !== null) {
+        remapSampleTypeDummies = collectRemapSampleTypeDummies(
+          handler,
+          handler._remapDummyFloatTexBindings,
+          available,
+          usedIndices,
+          false
+        );
+      }
       pickedOk = true;
     } finally {
       handler._activeRemapDeps = prevActiveRemapDeps;
+      handler._remapDummyFloatTexBindings = null;
       usedIndices.clear();
       if (!pickedOk && pooledBatch && entryPool) {
         entryPool.release(pooledBatch, null);
@@ -2145,9 +2181,13 @@
     if (remapped && typeof remapped === 'object') {
       if (usedDummy) remapped._hasDummyBindings = true;
       if (usedZeroPad) remapped._hasZeroPadCbv = true;
+      if (remapSampleTypeDummies) remapped._sampleTypeDummies = remapSampleTypeDummies;
       remapped._aliasDesc =
         remappedAliasDesc ||
         buildRemappedAliasDesc(effectiveBgId, autoBgl, wgslBindings, null, true);
+      if (remapSampleTypeDummies && remapped._aliasDesc) {
+        remapped._aliasDesc.sampleTypeDummies = remapSampleTypeDummies;
+      }
     }
     const diagTracker = handler.processor && handler.processor._diagnosticsTracker;
     if (
@@ -2909,6 +2949,7 @@
     usedIndices.clear();
     handler._remapLastUsedDummy = false;
     handler._remapLastUsedZeroPad = false;
+    handler._remapDummyFloatTexBindings = null;
     const remapDeps = {
       device: handler.device || null,
       deviceGen:
@@ -2932,6 +2973,7 @@
     let entries;
     let createDesc;
     let pickedOk = false;
+    let remapSampleTypeDummies = null;
     try {
       if (entryPool) {
         pooledBatch = entryPool.acquire(resolvedBindings.length);
@@ -2971,9 +3013,19 @@
         }
         createDesc = { layout: autoBgl, entries };
       }
+      if (handler._remapDummyFloatTexBindings !== null) {
+        remapSampleTypeDummies = collectRemapSampleTypeDummies(
+          handler,
+          handler._remapDummyFloatTexBindings,
+          available,
+          usedIndices,
+          true
+        );
+      }
       pickedOk = true;
     } finally {
       handler._activeRemapDeps = prevActiveRemapDeps;
+      handler._remapDummyFloatTexBindings = null;
       usedIndices.clear();
       if (!pickedOk && pooledBatch && entryPool) {
         entryPool.release(pooledBatch, null);
@@ -3050,9 +3102,13 @@
     if (remapped && typeof remapped === 'object') {
       if (usedDummy) remapped._hasDummyBindings = true;
       if (usedZeroPad) remapped._hasZeroPadCbv = true;
+      if (remapSampleTypeDummies) remapped._sampleTypeDummies = remapSampleTypeDummies;
       remapped._aliasDesc =
         remappedAliasDesc ||
         buildRemappedAliasDesc(effectiveBgId, autoBgl, resolvedBindings, null, true);
+      if (remapSampleTypeDummies && remapped._aliasDesc) {
+        remapped._aliasDesc.sampleTypeDummies = remapSampleTypeDummies;
+      }
     }
 
     if (isLiveDesc) {
@@ -3357,6 +3413,9 @@
     const proc = handler.processor || null;
     const activeDeps = handler._activeRemapDeps || null;
     let rejectedUnfixableViewDimKind = null;
+    let rejectedIntCandIdx = -1;
+    let rejectedIntCandFormat = null;
+    let rejectedIntCandSampleType = null;
     let exactIdx = -1;
     if (preferExactBinding && Number.isInteger(b.binding)) {
       for (let k = 0; k < available.length; k += 1) {
@@ -3588,10 +3647,36 @@
                   if (twinView && twinView.destroyed !== true) {
                     chosenView = twinView;
                   } else {
+                    if (
+                      rejectedIntCandIdx < 0 &&
+                      expectedSampleType !== 'uint' &&
+                      expectedSampleType !== 'sint' &&
+                      expectedSampleType !== 'depth'
+                    ) {
+                      const intSampleType = classifyIntegerTextureSampleType(effectiveCandFormat);
+                      if (intSampleType) {
+                        rejectedIntCandIdx = i;
+                        rejectedIntCandFormat = effectiveCandFormat;
+                        rejectedIntCandSampleType = intSampleType;
+                      }
+                    }
                     continue;
                   }
                 }
               } else {
+                if (
+                  rejectedIntCandIdx < 0 &&
+                  expectedSampleType !== 'uint' &&
+                  expectedSampleType !== 'sint' &&
+                  expectedSampleType !== 'depth'
+                ) {
+                  const intSampleType = classifyIntegerTextureSampleType(effectiveCandFormat);
+                  if (intSampleType) {
+                    rejectedIntCandIdx = i;
+                    rejectedIntCandFormat = effectiveCandFormat;
+                    rejectedIntCandSampleType = intSampleType;
+                  }
+                }
                 continue;
               }
             } else if (
@@ -3748,8 +3833,82 @@
     if (rejectedUnfixableViewDimKind && guards && handler.telemetry) {
       guards.recordViewDimUnfixable(handler.telemetry, rejectedUnfixableViewDimKind);
     }
+    if (rejectedIntCandIdx >= 0 && rejectedIntCandSampleType) {
+      if (!handler._remapDummyFloatTexBindings) {
+        handler._remapDummyFloatTexBindings = [];
+      }
+      handler._remapDummyFloatTexBindings.push(b);
+    }
     handler._remapLastUsedDummy = true;
     return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+  }
+
+  // Post-pick pass (after all explicit uint/sint bindings have claimed their real integer views):
+  // pair any remaining dummy float texture slots with still-unused integer textures in `available`
+  // so auto-layout remaps record sample-type hints without stealing integer views from uint/sint slots.
+  function collectRemapSampleTypeDummies(
+    handler,
+    dummyFloatBindings,
+    available,
+    usedIndices,
+    preferExactBinding
+  ) {
+    if (!dummyFloatBindings || dummyFloatBindings.length === 0 || !available || available.length === 0) {
+      return null;
+    }
+    let out = null;
+    const scanLen = available.length;
+    for (let bi = 0; bi < dummyFloatBindings.length; bi += 1) {
+      const b = dummyFloatBindings[bi];
+      if (!b || b.kind !== 'texture') continue;
+      const expectedDim = b.viewDimension || '2d';
+      let exactIdx = -1;
+      if (preferExactBinding && Number.isInteger(b.binding)) {
+        for (let k = 0; k < scanLen; k += 1) {
+          if (!usedIndices.has(k) && available[k] && available[k].binding === b.binding) {
+            exactIdx = k;
+            break;
+          }
+        }
+      }
+      for (let step = 0; step < scanLen; step += 1) {
+        const i = exactIdx >= 0 ? (step === 0 ? exactIdx : step <= exactIdx ? step - 1 : step) : step;
+        if (usedIndices.has(i)) continue;
+        const r = available[i];
+        if (!r || !r.resource || r.isDummy || r.resource.destroyed === true) continue;
+        if (r.kind !== 'texture' || !r.textureFormat) continue;
+        if (
+          r.textureUsage !== null &&
+          r.textureUsage !== undefined &&
+          (r.textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0
+        ) {
+          continue;
+        }
+        const candViewDim =
+          r.viewDimension || (r.resource.viewDesc && r.resource.viewDesc.dimension) || null;
+        if (candViewDim && candViewDim !== expectedDim) continue;
+        if (
+          r.multisampled !== undefined &&
+          r.multisampled !== null &&
+          Boolean(r.multisampled) !== Boolean(b.multisampled)
+        ) {
+          continue;
+        }
+        const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
+        const effectiveCandFormat = resolveEffectiveViewFormat(r.textureFormat, candAspect);
+        const intSampleType = classifyIntegerTextureSampleType(effectiveCandFormat);
+        if (!intSampleType) continue;
+        usedIndices.add(i);
+        if (out === null) out = [];
+        out.push({
+          binding: b.binding,
+          format: effectiveCandFormat,
+          sampleType: intSampleType,
+        });
+        break;
+      }
+    }
+    return out;
   }
 
   // ---- Dummy / fallback resource synthesis ----
@@ -4265,6 +4424,7 @@
     let hasReadOnlyBuffer = false;
     let hasSampledTexture = false;
     let writableStorageTexIds = null;
+    let sampleTypeDummies = null;
     const textureTwins = resolveTextureTwins(handler);
     const entryByBinding = record.entryByBinding || null;
     try {
@@ -4981,6 +5141,15 @@
                 handler._packetError = null;
               }
               countBindGroupFallback(handler, 'sample_type_mismatch');
+              const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
+              if (actualSampleType) {
+                if (sampleTypeDummies === null) sampleTypeDummies = [];
+                sampleTypeDummies.push({
+                  binding: effectiveBinding,
+                  format: effectiveTexFormat,
+                  sampleType: actualSampleType,
+                });
+              }
               handler._recordTelemetryWarningOnce(
                 `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
                 `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
@@ -5177,6 +5346,15 @@
                     handler._packetError = null;
                   }
                   countBindGroupFallback(handler, 'sample_type_mismatch');
+                  const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
+                  if (actualSampleType) {
+                    if (sampleTypeDummies === null) sampleTypeDummies = [];
+                    sampleTypeDummies.push({
+                      binding: effectiveBinding,
+                      format: effectiveTexFormat,
+                      sampleType: actualSampleType,
+                    });
+                  }
                   handler._recordTelemetryWarningOnce(
                     `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
                     `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
@@ -5736,6 +5914,7 @@
         hasWritableTexture,
         hasReadOnlyBuffer,
         hasSampledTexture,
+        sampleTypeDummies,
         overLimits: true,
       });
       if (isBindingArrayBg && handler.telemetry) handler.telemetry.bindingArrayBindGroups += 1;
@@ -6029,6 +6208,7 @@
       hasWritableTexture,
       hasReadOnlyBuffer,
       hasSampledTexture,
+      sampleTypeDummies,
     });
     if (
       handler.processor._diagnosticsTracker &&
@@ -6279,6 +6459,7 @@
     let pooledBatch = entryPool ? entryPool.acquire(resources.length) : null;
     const entries = pooledBatch ? pooledBatch.entries : new Array(resources.length);
     const dynamicSlotMeta = bindGroupDesc.dynamicSlotMeta || null;
+    let rebuiltSampleTypeDummies = null;
     let builtEntriesOk = false;
     try {
     for (let i = 0; i < resources.length; i += 1) {
@@ -6287,6 +6468,7 @@
       let nextRes = null;
       if (Number.isInteger(r.planeTextureId) && r.planeTextureId > 0) {
         const liveTex = proc.textures ? proc.textures.get(r.planeTextureId) : null;
+        let sampleTypeFallbackFmt = null;
         if (liveTex && liveTex.destroyed !== true) {
           if (
             liveTex === r.textureObj &&
@@ -6295,6 +6477,20 @@
             !isMarkedDestroyedObject(handler, r.boundResource)
           ) {
             nextRes = r.boundResource;
+            if (r.entryUsedDummy && le && le.texture && r.textureFormat) {
+              const expSt = le.texture.sampleType || 'float';
+              if (!isTextureSampleTypeCompatible(r.textureFormat, expSt, handler.device)) {
+                const intSt = classifyIntegerTextureSampleType(r.textureFormat);
+                if (intSt) {
+                  if (rebuiltSampleTypeDummies === null) rebuiltSampleTypeDummies = [];
+                  rebuiltSampleTypeDummies.push({
+                    binding: r.binding,
+                    format: r.textureFormat,
+                    sampleType: intSt,
+                  });
+                }
+              }
+            }
           } else {
             const twins = resolveTextureTwins(handler);
             const leTex = le && le.texture ? le.texture : null;
@@ -6370,10 +6566,24 @@
               );
             } else {
               handler._packetError = null;
+              if (sampleTypeIncompatible && effectiveLiveFmt) {
+                sampleTypeFallbackFmt = effectiveLiveFmt;
+              }
             }
           }
         }
         if (!nextRes && le) {
+          if (sampleTypeFallbackFmt) {
+            const intSt = classifyIntegerTextureSampleType(sampleTypeFallbackFmt);
+            if (intSt) {
+              if (rebuiltSampleTypeDummies === null) rebuiltSampleTypeDummies = [];
+              rebuiltSampleTypeDummies.push({
+                binding: r.binding,
+                format: sampleTypeFallbackFmt,
+                sampleType: intSt,
+              });
+            }
+          }
           nextRes = handler._fallbackResourceForLayoutEntry(le, true, r.binding);
           // Keep textureObj === null only when the texture is currently evicted so re-materialization
           // can automatically rebind it; if a live texture failed createView, set undefined to avoid churn.
@@ -6684,6 +6894,7 @@
     bindGroupDesc.device = handler.device || null;
     bindGroupDesc.deviceGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
+    bindGroupDesc.sampleTypeDummies = rebuiltSampleTypeDummies;
     handler._invalidateRemappedBindGroupsForBindGroup(bindGroupId);
     if (handler.telemetry) {
       handler.telemetry.staleBindGroupRebuilds =

@@ -2219,6 +2219,15 @@
       this._scratchAutoRemapResult = { status: 'empty', bindGroup: null };
       this._scratchDeferredBindResolve = { bindGroup: null, bindGroupDesc: null, dynamicOffsets: null };
       this._scratchReopenResult = { pass: null, aliasRes: null };
+      this._scratchSampleTypeStageInfo = {
+        isCompute: false,
+        csHash: null,
+        csGroup0Shift: 0,
+        vsHash: null,
+        fsHash: null,
+        vsGroup0Shift: 0,
+        fsGroup0Shift: 0,
+      };
       this._reopenSavedVbs = Array.from({ length: 8 }, () => ({
         slot: 0,
         buffer: null,
@@ -7100,6 +7109,9 @@
       }
       processor._drawCallCount += 1;
       processor._frameDrawsThisFrame += 1;
+      if (ps.specializedActiveKey === null && activePipelineId !== null) {
+        this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
+      }
       if (
         processor._diagnosticsTracker &&
         typeof processor._diagnosticsTracker.recordDraw === 'function' &&
@@ -7130,6 +7142,152 @@
       }
       if (!isClearPipe) {
         processor._frameNonClearDrawsThisFrame += 1;
+      }
+    }
+
+    _noteSampleTypeHintsForActivePass(processor, isCompute, pipelineId, rsExt) {
+      if (!rsExt || pipelineId === null || pipelineId === undefined) return;
+      const hints =
+        rsExt.sampleTypeHints ||
+        (typeof rsExt.getSampleTypeHints === 'function' ? rsExt.getSampleTypeHints() : null);
+      if (!hints || typeof hints.noteFromBindGroup !== 'function' || hints.size >= hints.maxHints) {
+        return;
+      }
+      const ps = processor._presentState;
+      if (!ps) return;
+      const bgs = ps.activeGroupBindGroups;
+      const rawDescs = ps.activeGroupDescs;
+      const activeIds = ps.activeGroupIds;
+      const passBgs = processor._activePassState ? processor._activePassState.bindGroups : null;
+      if (!bgs && !rawDescs && !passBgs) return;
+      const autoMask = ps.autoLayoutBoundGroupsMask || 0;
+      const descMap = rsExt.bindGroupDescriptors || null;
+
+      // Zero-alloc hot-path fast scan: exit immediately when no active group has sampleTypeDummies.
+      let anyDummies = false;
+      for (let g = 0; g < 4; g += 1) {
+        const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
+        if (!bg && (autoMask & (1 << g)) !== 0) continue;
+        if (bg && (bg._remappedForPipeline || bg._aliasDesc)) {
+          if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
+            anyDummies = true;
+            break;
+          }
+          continue;
+        }
+        const desc =
+          (rawDescs && rawDescs[g]) ||
+          (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
+        if (desc && desc.sampleTypeDummies && desc.sampleTypeDummies.length > 0) {
+          anyDummies = true;
+          break;
+        }
+      }
+      if (!anyDummies) return;
+
+      const stageInfo = this._scratchSampleTypeStageInfo;
+      const shaderModules = processor.shaderModules || null;
+      const diagTracker = processor._diagnosticsTracker || null;
+      if (isCompute) {
+        let csHash = null;
+        let csShift = 0;
+        const cMeta = rsExt.computePipelineMeta ? rsExt.computePipelineMeta.get(pipelineId) || null : null;
+        if (cMeta) {
+          if (cMeta.csHash) csHash = cMeta.csHash;
+          if (typeof cMeta.csGroup0Shift === 'number' && cMeta.csGroup0Shift > 0) {
+            csShift = cMeta.csGroup0Shift;
+          } else if (typeof cMeta.group0Shift === 'number' && cMeta.group0Shift > 0) {
+            csShift = cMeta.group0Shift;
+          }
+          if ((!csHash || csShift === 0) && cMeta.csId && shaderModules) {
+            const csMod = shaderModules.get(cMeta.csId) || null;
+            if (csMod) {
+              if (!csHash) csHash = csMod.resolvedHash || csMod.requestedHash || csMod.hashHex || null;
+              if (csShift === 0) {
+                const s = csMod.group0Shift || csMod.group0_binding_shift || 0;
+                if (typeof s === 'number' && s > 0) csShift = s;
+              }
+            }
+          }
+        }
+        if (!csHash && diagTracker && diagTracker._computePipelines) {
+          const diagRec = diagTracker._computePipelines.get(pipelineId) || null;
+          if (diagRec && diagRec.csHash) csHash = diagRec.csHash;
+        }
+        if (!csHash) return;
+        stageInfo.isCompute = true;
+        stageInfo.csHash = csHash;
+        stageInfo.csGroup0Shift = csShift;
+        stageInfo.vsHash = null;
+        stageInfo.fsHash = null;
+        stageInfo.vsGroup0Shift = 0;
+        stageInfo.fsGroup0Shift = 0;
+      } else {
+        let vsHash = null;
+        let fsHash = null;
+        let vsShift = 0;
+        let fsShift = 0;
+        const pMeta = processor._pipelineMeta ? processor._pipelineMeta.get(pipelineId) || null : null;
+        if (pMeta) {
+          if (pMeta.vsHash) vsHash = pMeta.vsHash;
+          if (pMeta.fsHash) fsHash = pMeta.fsHash;
+          if (typeof pMeta.vsGroup0Shift === 'number' && pMeta.vsGroup0Shift > 0) vsShift = pMeta.vsGroup0Shift;
+          if (typeof pMeta.fsGroup0Shift === 'number' && pMeta.fsGroup0Shift > 0) fsShift = pMeta.fsGroup0Shift;
+          if (shaderModules) {
+            if ((!vsHash || vsShift === 0) && pMeta.vsShaderId) {
+              const vsMod = shaderModules.get(pMeta.vsShaderId) || null;
+              if (vsMod) {
+                if (!vsHash) vsHash = vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex || null;
+                if (vsShift === 0) {
+                  const s = vsMod.group0Shift || vsMod.group0_binding_shift || 0;
+                  if (typeof s === 'number' && s > 0) vsShift = s;
+                }
+              }
+            }
+            if ((!fsHash || fsShift === 0) && pMeta.fsShaderId) {
+              const fsMod = shaderModules.get(pMeta.fsShaderId) || null;
+              if (fsMod) {
+                if (!fsHash) fsHash = fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex || null;
+                if (fsShift === 0) {
+                  const s = fsMod.group0Shift || fsMod.group0_binding_shift || 0;
+                  if (typeof s === 'number' && s > 0) fsShift = s;
+                }
+              }
+            }
+          }
+        }
+        if ((!vsHash || !fsHash) && diagTracker && diagTracker._renderPipelines) {
+          const diagRec = diagTracker._renderPipelines.get(pipelineId) || null;
+          if (diagRec) {
+            if (!vsHash && diagRec.vsHash) vsHash = diagRec.vsHash;
+            if (!fsHash && diagRec.fsHash) fsHash = diagRec.fsHash;
+          }
+        }
+        if (!vsHash && !fsHash) return;
+        stageInfo.isCompute = false;
+        stageInfo.csHash = null;
+        stageInfo.csGroup0Shift = 0;
+        stageInfo.vsHash = vsHash;
+        stageInfo.fsHash = fsHash;
+        stageInfo.vsGroup0Shift = vsShift;
+        stageInfo.fsGroup0Shift = fsShift;
+      }
+
+      for (let g = 0; g < 4; g += 1) {
+        const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
+        if (!bg && (autoMask & (1 << g)) !== 0) continue;
+        let dummies = null;
+        if (bg && (bg._remappedForPipeline || bg._aliasDesc)) {
+          dummies = bg._sampleTypeDummies || null;
+        } else {
+          const desc =
+            (rawDescs && rawDescs[g]) ||
+            (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
+          dummies = desc ? desc.sampleTypeDummies || null : null;
+        }
+        if (dummies && dummies.length > 0) {
+          hints.noteFromBindGroup(dummies, g, stageInfo);
+        }
       }
     }
 
@@ -7594,6 +7752,7 @@
             try {
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
               processor._computeDispatchCount += 1;
+              this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchCompute', err);
             }
@@ -7677,6 +7836,7 @@
             try {
               pass.dispatchWorkgroupsIndirect(buffer, cmd.offset);
               processor._computeDispatchCount += 1;
+              this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchIndirect', err);
             }
@@ -9002,6 +9162,7 @@
                 try {
                   pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
                   processor._computeDispatchCount += 1;
+                  this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
                 } catch (err) {
                   processor._recordOpValidationError('DispatchCompute', err);
                 }
@@ -9062,6 +9223,7 @@
                 try {
                   pass.dispatchWorkgroupsIndirect(buf, cmd.offset);
                   processor._computeDispatchCount += 1;
+                  this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
                 } catch (err) {
                   processor._recordOpValidationError('DispatchIndirect', err);
                 }

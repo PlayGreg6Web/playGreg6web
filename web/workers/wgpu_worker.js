@@ -6452,10 +6452,8 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
       0
     ),
   };
-  const renderStateDiagnostics =
-    renderStateTelemetry && typeof extractFullRenderStateStats === 'function'
-      ? extractFullRenderStateStats(renderStateTelemetry)
-      : null;
+  const renderStateDiagnostics = renderStateTelemetry && typeof extractFullRenderStateStats === 'function' ? extractFullRenderStateStats(renderStateTelemetry) : null;
+  if (renderStateDiagnostics && renderStateTelemetry && typeof renderStateTelemetry.sampleTypeHintsCount === 'number') { renderStateDiagnostics.sampleTypeHintsCount = toNonNegativeInt(renderStateTelemetry.sampleTypeHintsCount, 0); if (Array.isArray(renderStateTelemetry.sampleTypeHints) && renderStateTelemetry.sampleTypeHints.length > 0) renderStateDiagnostics.sampleTypeHints = renderStateTelemetry.sampleTypeHints; }
   const pipelineDiagnostics =
     processor &&
     processor._diagnosticsTracker &&
@@ -7909,7 +7907,7 @@ function createWgpuWorkerHandler(options = {}) {
           ? globalThis.PlayGta6RenderState
           : null;
       if (!renderStateApi && typeof importScripts === 'function') {
-        importScripts('./bind_group_v2_fastpath.js');
+        importScripts('./bind_group_v2_fastpath.js', './sample_type_hints.js');
         importScripts('./render_state_packets.js');
         renderStateApi =
           typeof globalThis !== 'undefined' && globalThis.PlayGta6RenderState

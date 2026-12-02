@@ -64,6 +64,7 @@
   const bindGroupCodec = resolveSiblingModule('PlayGta6BindGroupPacketCodec', './bind_group_packet_codec.js') || {};
   const bindGroupFastpath = resolveSiblingModule('PlayGta6BindGroupV2Fastpath', './bind_group_v2_fastpath.js') || null;
   const attachmentProxyMod = resolveSiblingModule('PlayGta6AttachmentProxyPlanner', './attachment_proxy_planner.js') || null;
+  let sampleTypeHintsMod = resolveSiblingModule('PlayGta6SampleTypeHints', './sample_type_hints.js') || null;
 
   // Authoritative post-rewrite GPUTextureView format (e.g. -srgb views rewritten to linear
   // sibling on STORAGE_BINDING textures, BC/depth/norm16 fallbacks, or attachment proxies).
@@ -956,6 +957,7 @@ class RenderStatePackets {
     this.computePipelineMeta = new Map(); // id -> { id, csId, layoutId, entryPoint, hasComputeAttr, autoLayoutRemap, wgslBindings }
     this.renderPipelineAutoLayoutMeta = new Map(); // id -> { id, layoutId, autoLayoutRemap, wgslBindings }
     this.bindGroupDescriptors = new Map(); // id -> { id, layoutId, resources }
+    this.sampleTypeHints = this._createSampleTypeHints(options);
     this.samplerMeta = new Map(); // id -> { comparison, filtering }
     // 'c|r:<pipeId>:<bgId>' (+ '@<dynOffsets>' when root-constant dynamic offsets are non-zero)
     // -> GPUBindGroup | null. LRU-bounded by remappedBindGroupCacheLimit.
@@ -1619,11 +1621,37 @@ class RenderStatePackets {
       writeMasksCleared: this.telemetry.writeMasksCleared,
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
+      sampleTypeHintsCount: this.sampleTypeHints ? this.sampleTypeHints.size : 0,
     };
   }
 
+  _createSampleTypeHints(options = null) {
+    if (options && options.sampleTypeHints && typeof options.sampleTypeHints.noteFromBindGroup === 'function') {
+      return options.sampleTypeHints;
+    }
+    if (!sampleTypeHintsMod) {
+      sampleTypeHintsMod =
+        (typeof globalThis !== 'undefined' && globalThis.PlayGta6SampleTypeHints) ||
+        (globalScope && globalScope.PlayGta6SampleTypeHints) ||
+        null;
+    }
+    if (sampleTypeHintsMod && typeof sampleTypeHintsMod.createSampleTypeHints === 'function') {
+      return sampleTypeHintsMod.createSampleTypeHints();
+    }
+    return null;
+  }
+
+  getSampleTypeHints() {
+    if (!this.sampleTypeHints) {
+      this.sampleTypeHints = this._createSampleTypeHints(null);
+    }
+    return this.sampleTypeHints;
+  }
+
   getTelemetry() {
-    return {
+    const hintsRecorder = this.sampleTypeHints;
+    const hintsCount = hintsRecorder ? hintsRecorder.size : 0;
+    const out = {
       legacyEntryPointRemaps: this.telemetry.legacyEntryPointRemaps,
       depthCompareDefaults: this.telemetry.depthCompareDefaults,
       rootSigGroup0Layouts: this.telemetry.rootSigGroup0Layouts,
@@ -1682,8 +1710,13 @@ class RenderStatePackets {
       writeMasksCleared: this.telemetry.writeMasksCleared,
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
+      sampleTypeHintsCount: hintsCount,
       warnings: this._snapshotWarnings(),
     };
+    if (hintsCount > 0 && hintsRecorder && typeof hintsRecorder.toArray === 'function') {
+      out.sampleTypeHints = hintsRecorder.toArray();
+    }
+    return out;
   }
 
   _snapshotFallbackReasons() {
