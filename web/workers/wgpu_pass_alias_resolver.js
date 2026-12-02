@@ -345,18 +345,31 @@
     return false;
   }
 
+  function isEntryAliasDetached(e) {
+    return e.entryUsedDummy === true || e.isDummy === true || e.isTwinView === true;
+  }
+
+  function normalizeAliasResourceId(id) {
+    if (typeof id === 'number') {
+      return Number.isFinite(id) && id > 0 ? id : null;
+    }
+    return id !== undefined && id !== null ? id : null;
+  }
+
   function extractBufferObject(e) {
     if (e.buffer && typeof e.buffer === 'object') return e.buffer;
-    if (e.resource && typeof e.resource === 'object' && e.resource.buffer && typeof e.resource.buffer === 'object') {
-      return e.resource.buffer;
+    const res = e.boundResource !== undefined ? e.boundResource : e.resource;
+    if (res && typeof res === 'object' && res.buffer && typeof res.buffer === 'object') {
+      return res.buffer;
     }
     return null;
   }
 
   function extractTextureObject(e) {
     if (e.texture && typeof e.texture === 'object') return e.texture;
-    if (e.resource && typeof e.resource === 'object' && e.resource.texture && typeof e.resource.texture === 'object') {
-      return e.resource.texture;
+    const res = e.boundResource !== undefined ? e.boundResource : e.resource;
+    if (res && typeof res === 'object' && res.texture && typeof res.texture === 'object') {
+      return res.texture;
     }
     return null;
   }
@@ -1259,13 +1272,14 @@
         const entries = gd.entries;
         for (let i = 0, len = entries.length; i < len; i += 1) {
           const e = entries[i];
-          if (!e) continue;
-          const wBuf = isEntryWritableBuffer(e);
-          const rBuf = isEntryReadOnlyBuffer(e);
-          const buf = extractBufferObject(e);
-          if (wBuf || rBuf || buf !== null) {
-            if (buf === null && (e.bufferId === undefined || e.bufferId === null)) continue;
-            const bid = e.bufferId !== undefined && e.bufferId !== null ? e.bufferId : null;
+          if (!e || isEntryAliasDetached(e)) continue;
+          const explicitNonBuf = e.isWritableBuffer === false && e.isReadOnlyBuffer === false;
+          const wBuf = !explicitNonBuf && isEntryWritableBuffer(e);
+          const rBuf = !explicitNonBuf && isEntryReadOnlyBuffer(e);
+          const buf = explicitNonBuf ? null : extractBufferObject(e);
+          if (!explicitNonBuf && (wBuf || rBuf || buf !== null)) {
+            const bid = normalizeAliasResourceId(e.bufferId);
+            if (buf === null && bid === null) continue;
             if (wBuf) hasWritableBuf = true;
             if (!hasDuplicateBuf) {
               for (let k = 0; k < bufCount; k += 1) {
@@ -1284,10 +1298,12 @@
             continue;
           }
 
+          const explicitNonTex = e.isWritableTexture === false && e.isSampledTexture === false;
+          if (explicitNonTex) continue;
           const wTex = isEntryWritableTexture(e);
           const sTex = isEntrySampledTexture(e);
           const tex = extractTextureObject(e);
-          const tid = e.textureId !== undefined && e.textureId !== null ? e.textureId : null;
+          const tid = normalizeAliasResourceId(e.textureId);
           if (wTex || sTex || tex !== null || tid !== null) {
             if (tex === null && tid === null) continue;
             if (wTex) hasWritableTex = true;
@@ -1345,11 +1361,22 @@
         for (let i = 0, len = entries.length; i < len; i += 1) {
           const e = entries[i];
           if (!e) continue;
+          if (isEntryAliasDetached(e)) {
+            if (
+              e.hasDynamicOffset === true &&
+              !(typeof e.dynamicOffsetIndex === 'number' && e.dynamicOffsetIndex >= 0) &&
+              !(typeof e.dynRank === 'number' && e.dynRank >= 0)
+            ) {
+              nextImplicitDyn += 1;
+            }
+            continue;
+          }
 
-          const wBuf = isEntryWritableBuffer(e);
-          const rBuf = isEntryReadOnlyBuffer(e);
-          const buf = extractBufferObject(e);
-          if (wBuf || rBuf || buf !== null) {
+          const explicitNonBuf = e.isWritableBuffer === false && e.isReadOnlyBuffer === false;
+          const wBuf = !explicitNonBuf && isEntryWritableBuffer(e);
+          const rBuf = !explicitNonBuf && isEntryReadOnlyBuffer(e);
+          const buf = explicitNonBuf ? null : extractBufferObject(e);
+          if (!explicitNonBuf && (wBuf || rBuf || buf !== null)) {
             let dynIndex = -1;
             if (typeof e.dynamicOffsetIndex === 'number' && e.dynamicOffsetIndex >= 0) {
               dynIndex = Math.floor(e.dynamicOffsetIndex);
@@ -1359,12 +1386,13 @@
               dynIndex = nextImplicitDyn++;
             }
 
-            if (!checkBufs || (buf === null && (e.bufferId === undefined || e.bufferId === null))) {
+            const bid = normalizeAliasResourceId(e.bufferId);
+            if (!checkBufs || (buf === null && bid === null)) {
               continue;
             }
-            const bid = e.bufferId !== undefined && e.bufferId !== null ? e.bufferId : null;
+            const boundRes = e.boundResource !== undefined ? e.boundResource : e.resource;
             const baseOffset = nonNegativeIntOr(
-              e.offset !== undefined ? e.offset : e.resource ? e.resource.offset : 0,
+              e.offset !== undefined ? e.offset : boundRes ? boundRes.offset : 0,
               0
             );
             const dynDelta =
@@ -1374,7 +1402,7 @@
             const effOffset = baseOffset + dynDelta;
             const totalBufSize = resolveBufferSize(buf, e);
             const rawSize = nonNegativeIntOr(
-              e.size !== undefined ? e.size : e.resource ? e.resource.size : 0,
+              e.size !== undefined ? e.size : boundRes ? boundRes.size : 0,
               0
             );
             let effSize;
@@ -1406,14 +1434,17 @@
           }
 
           if (!checkTexs) continue;
+          const explicitNonTex = e.isWritableTexture === false && e.isSampledTexture === false;
+          if (explicitNonTex) continue;
           const wTex = isEntryWritableTexture(e);
           const sTex = isEntrySampledTexture(e);
           const tex = extractTextureObject(e);
-          const tid = e.textureId !== undefined && e.textureId !== null ? e.textureId : null;
+          const tid = normalizeAliasResourceId(e.textureId);
           if (!wTex && !sTex && tex === null && tid === null) continue;
           if (tex === null && tid === null) continue;
 
-          const meta = resolveTextureMeta(tex, e.textureMeta, e.viewDesc, e.resource);
+          const boundRes = e.boundResource !== undefined ? e.boundResource : e.resource;
+          const meta = resolveTextureMeta(tex, e.textureMeta, e.viewDesc, boundRes);
           texBindings.push({
             group: g,
             entryIdx: i,
@@ -1767,11 +1798,16 @@
             this._stats.unfixableTexMs += 1;
             continue;
           }
-          if (isDepthOrStencilFormat(m.format)) {
+          if (
+            isDepthOrStencilFormat(m.format) ||
+            isDepthOrStencilFormat(m.viewFormat) ||
+            m.aspect === 'depth-only' ||
+            m.aspect === 'stencil-only'
+          ) {
             this._stats.unfixableTexDepth += 1;
             continue;
           }
-          if (isCompressedFormat(m.format)) {
+          if (isCompressedFormat(m.format) || isCompressedFormat(m.viewFormat)) {
             this._stats.unfixableTexCompressed += 1;
             continue;
           }
@@ -1876,6 +1912,8 @@
           const replaced = swapByIdx.get(i);
           if (replaced !== undefined) {
             newEntries[i] = { binding: orig.binding, resource: replaced };
+          } else if (orig.boundResource !== undefined) {
+            newEntries[i] = { binding: orig.binding, resource: orig.boundResource };
           } else if (orig.resource !== undefined) {
             newEntries[i] = { binding: orig.binding, resource: orig.resource };
           } else if (orig.buffer) {

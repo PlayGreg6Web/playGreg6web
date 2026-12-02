@@ -3553,8 +3553,10 @@
           }
           if (r.textureFormat) {
             const expectedSampleType = b.sampleType || 'float';
+            const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
+            const effectiveCandFormat = resolveEffectiveViewFormat(r.textureFormat, candAspect);
             const twins = resolveTextureTwins(handler);
-            if (!isTextureSampleTypeCompatible(r.textureFormat, expectedSampleType, handler.device)) {
+            if (!isTextureSampleTypeCompatible(effectiveCandFormat, expectedSampleType, handler.device)) {
               if (
                 twins &&
                 expectedSampleType === 'float' &&
@@ -3562,7 +3564,7 @@
                 Number.isInteger(r.planeTextureId) &&
                 r.planeTextureId > 0 &&
                 liveTexForDep &&
-                twins.canCreateTwinForFormat(r.textureFormat, r.textureFormat, expectedSampleType)
+                twins.canCreateTwinForFormat(r.textureFormat, effectiveCandFormat, expectedSampleType)
               ) {
                 if (
                   r.isTwinView &&
@@ -3593,12 +3595,14 @@
                 continue;
               }
             } else if (
-              r.isTwinView &&
               expectedSampleType === 'depth' &&
               Number.isInteger(r.planeTextureId) &&
-              r.planeTextureId > 0
+              r.planeTextureId > 0 &&
+              (r.isTwinView ||
+                (isCombinedDepthStencilFormat(r.textureFormat) && candAspect === 'all'))
             ) {
-              // Source was originally bound as a float twin, now remapped to a depth slot: bind the real depth view.
+              // Source was originally bound as a float twin or combined depth-stencil 'all' view;
+              // bind a clean depth-only view for the depth slot.
               let depthViewDesc = r.viewDesc || EMPTY_TEXTURE_VIEW_DESC;
               if (isCombinedDepthStencilFormat(r.textureFormat) && (!depthViewDesc.aspect || depthViewDesc.aspect === 'all')) {
                 depthViewDesc = copyViewDescWithOverrides(depthViewDesc, { aspect: 'depth-only' });
@@ -5497,7 +5501,7 @@
             !entryUsedDummy &&
               (resourceKind === 'uniform' || resourceKind === 'read-only-storage')
           );
-          descEntry.buffer = boundBufObj;
+          descEntry.buffer = entryUsedDummy ? null : boundBufObj;
           descEntry.offset = boundOff;
           descEntry.size = boundSz;
           descEntry.isWritableBuffer = isWritableBuf;
@@ -5520,25 +5524,35 @@
                   handler.processor._textureMeta.get(texIdNorm)) ||
                 null
               : null;
+          // Dummy fallback views and depth/norm16 twin views live on separate internal GPUTextures
+          // that cannot alias the guest's source texture; keep `planeTextureId` & `textureObj`
+          // intact for auto-layout remapping / liveness checks while detaching alias-tracking fields.
+          const aliasDetached = Boolean(entryUsedDummy || entryUsedTwin);
           const isWritableTex = Boolean(
-            !entryUsedDummy &&
+            !aliasDetached &&
               resourceKind === 'storage-texture' &&
               (!layoutEntry ||
                 !layoutEntry.storageTexture ||
                 layoutEntry.storageTexture.access !== 'read-only')
           );
           const isSampledTex = Boolean(
-            !entryUsedDummy &&
+            !aliasDetached &&
               (resourceKind === 'texture' ||
                 (resourceKind === 'storage-texture' &&
                   layoutEntry &&
                   layoutEntry.storageTexture &&
                   layoutEntry.storageTexture.access === 'read-only'))
           );
-          descEntry.texture = resolvedTextureObj || null;
-          descEntry.textureId = texIdNorm;
+          if (aliasDetached) {
+            descEntry.texture = null;
+            descEntry.textureId = 0;
+            descEntry.textureMeta = null;
+          } else {
+            descEntry.texture = resolvedTextureObj || null;
+            descEntry.textureId = texIdNorm;
+            descEntry.textureMeta = texMetaNorm;
+          }
           if (!descEntry.viewDesc) descEntry.viewDesc = EMPTY_TEXTURE_VIEW_DESC;
-          descEntry.textureMeta = texMetaNorm;
           descEntry.isWritableTexture = isWritableTex;
           descEntry.isSampledTexture = isSampledTex;
           descEntry.isWritableBuffer = false;
@@ -5581,6 +5595,13 @@
             const descObj = createBindGroupDescEntry(slot, kind, fallbackRes, true);
             descObj.boundResource = fallbackRes;
             descObj.entryUsedDummy = true;
+            descObj.buffer = null;
+            descObj.texture = null;
+            descObj.textureId = 0;
+            descObj.isWritableBuffer = false;
+            descObj.isReadOnlyBuffer = false;
+            descObj.isWritableTexture = false;
+            descObj.isSampledTexture = false;
             if (le.sampler) descObj.comparison = le.sampler.type === 'comparison';
             descriptorResources.push(descObj);
             handler.telemetry.bindGroupValidationFallbacks += 1;
@@ -5603,6 +5624,13 @@
           const descObj = createBindGroupDescEntry(le.binding, 'sampler', samplerRes, true);
           descObj.boundResource = samplerRes;
           descObj.entryUsedDummy = true;
+          descObj.buffer = null;
+          descObj.texture = null;
+          descObj.textureId = 0;
+          descObj.isWritableBuffer = false;
+          descObj.isReadOnlyBuffer = false;
+          descObj.isWritableTexture = false;
+          descObj.isSampledTexture = false;
           descObj.comparison = samplerKind === 'comparison';
           descriptorResources.push(descObj);
           if (fallbackSampler) {
@@ -5639,6 +5667,13 @@
           const descObj = createBindGroupDescEntry(le.binding, kind, fallbackRes, true);
           descObj.boundResource = fallbackRes;
           descObj.entryUsedDummy = true;
+          descObj.buffer = null;
+          descObj.texture = null;
+          descObj.textureId = 0;
+          descObj.isWritableBuffer = false;
+          descObj.isReadOnlyBuffer = false;
+          descObj.isWritableTexture = false;
+          descObj.isSampledTexture = false;
           descriptorResources.push(descObj);
           handler.telemetry.bindGroupValidationFallbacks += 1;
           handler._recordTelemetryWarningOnce(
@@ -6255,32 +6290,50 @@
               (liveTex && liveTex.format) ||
               r.textureFormat ||
               null;
+            let effViewDesc = r.viewDesc || EMPTY_TEXTURE_VIEW_DESC;
+            let effAspect = (effViewDesc && effViewDesc.aspect) || 'all';
+            if (leTex && liveFmt && isCombinedDepthStencilFormat(liveFmt) && effAspect === 'all') {
+              effAspect = expectedSampleType === 'uint' ? 'stencil-only' : 'depth-only';
+              effViewDesc = copyViewDescWithOverrides(effViewDesc, { aspect: effAspect });
+            }
+            const effectiveLiveFmt = resolveEffectiveViewFormat(liveFmt, effAspect);
+            const sampleTypeIncompatible = Boolean(
+              leTex &&
+                effectiveLiveFmt &&
+                !isTextureSampleTypeCompatible(effectiveLiveFmt, expectedSampleType, handler.device)
+            );
             const rebuildNeedsTwin = Boolean(
-              twins &&
+              sampleTypeIncompatible &&
+                twins &&
                 leTex &&
                 !leTex.multisampled &&
                 expectedSampleType === 'float' &&
                 liveFmt &&
-                twins.canCreateTwinForFormat(liveFmt, liveFmt, expectedSampleType)
+                twins.canCreateTwinForFormat(liveFmt, effectiveLiveFmt, expectedSampleType)
             );
             const view = rebuildNeedsTwin
               ? twins.getOrCreateTwinView(
                   r.planeTextureId,
                   liveTex,
                   liveMeta,
-                  r.viewDesc || EMPTY_TEXTURE_VIEW_DESC,
+                  effViewDesc,
                   expectedSampleType
                 )
-              : handler._textureView(
-                  r.planeTextureId,
-                  r.viewDesc || EMPTY_TEXTURE_VIEW_DESC
-                );
+              : sampleTypeIncompatible
+                ? null
+                : handler._textureView(r.planeTextureId, effViewDesc);
             if (view && view.destroyed !== true) {
               nextRes = view;
               r.textureObj = liveTex;
-              r.texture = liveTex;
-              r.textureId = r.planeTextureId;
-              r.textureMeta = liveMeta;
+              if (rebuildNeedsTwin) {
+                r.texture = null;
+                r.textureId = 0;
+                r.textureMeta = null;
+              } else {
+                r.texture = liveTex;
+                r.textureId = r.planeTextureId;
+                r.textureMeta = liveMeta;
+              }
               r.resource = view;
               r.boundResource = view;
               r.layout = layoutRec.layout;
@@ -6288,10 +6341,12 @@
               r.entryUsedDummy = false;
               r.isTwinView = rebuildNeedsTwin ? true : undefined;
               r.isWritableTexture = Boolean(
-                le && le.storageTexture && le.storageTexture.access !== 'read-only'
+                !rebuildNeedsTwin && le && le.storageTexture && le.storageTexture.access !== 'read-only'
               );
               r.isSampledTexture = Boolean(
-                !r.isWritableTexture && (le ? Boolean(le.texture || le.storageTexture) : r.kind === 'texture')
+                !rebuildNeedsTwin &&
+                  !r.isWritableTexture &&
+                  (le ? Boolean(le.texture || le.storageTexture) : r.kind === 'texture')
               );
             } else {
               handler._packetError = null;
@@ -6304,11 +6359,14 @@
           // can automatically rebind it; if a live texture failed createView, set undefined to avoid churn.
           r.textureObj = liveTex && liveTex.destroyed !== true ? undefined : null;
           r.texture = null;
+          r.textureId = 0;
+          r.textureMeta = null;
           r.resource = nextRes;
           r.boundResource = nextRes;
           r.layout = layoutRec.layout;
           r.isDummy = true;
           r.entryUsedDummy = true;
+          r.isTwinView = undefined;
           r.isWritableTexture = false;
           r.isSampledTexture = false;
         }
@@ -6469,7 +6527,7 @@
         if (!nextRes && le) {
           nextRes = handler._fallbackResourceForLayoutEntry(le, true, r.binding);
           r.bufferObj = liveBuf && liveBuf.destroyed !== true ? undefined : null;
-          r.buffer = nextRes && nextRes.buffer ? nextRes.buffer : null;
+          r.buffer = null;
           r.offset = 0;
           r.size = nextRes && nextRes.buffer && typeof nextRes.buffer.size === 'number' ? nextRes.buffer.size : undefined;
           r.resource = nextRes;

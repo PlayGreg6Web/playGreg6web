@@ -133,6 +133,9 @@ function createBindGroup2Packet(id, layoutId, entries) {
       v.setUint32(eo + 8, e.id ?? 0, true);
       v.setBigUint64(eo + 16, BigInt(e.offset ?? 0), true);
       v.setBigUint64(eo + 24, BigInt(e.size ?? 0), true);
+      if (e.viewFormatCode) v.setUint8(eo + 32, e.viewFormatCode);
+      if (e.viewDimCode) v.setUint8(eo + 33, e.viewDimCode);
+      if (e.viewAspectCode) v.setUint8(eo + 34, e.viewAspectCode);
     }
   });
 }
@@ -287,7 +290,7 @@ function createStrictMockWebGpu(opts = {}) {
       maxStorageBufferBindingSize: 134217728,
       maxComputeWorkgroupsPerDimension: 65535,
     },
-    features: new Set(),
+    features: new Set(Array.isArray(opts.features) ? opts.features : []),
     createBuffer(desc) {
       const buf = {
         kind: 'GPUBuffer',
@@ -363,6 +366,29 @@ function createStrictMockWebGpu(opts = {}) {
                 : entry.resource.buffer.size - off;
             if (boundSize < le.buffer.minBindingSize) {
               const msg = `Binding size (${boundSize}) of [Buffer] is smaller than the minimum binding size (${le.buffer.minBindingSize})`;
+              validationErrors.push(msg);
+              throw new Error(msg);
+            }
+          }
+          if (le && le.texture && entry.resource && entry.resource.kind === 'GPUTextureView') {
+            const expectedSampleType = le.texture.sampleType || 'float';
+            const texFmt = (entry.resource.texture && entry.resource.texture.format) || entry.resource.format || '';
+            const aspect = (entry.resource.viewDesc && entry.resource.viewDesc.aspect) || 'all';
+            const isStencil = texFmt === 'stencil8' || (texFmt.endsWith('-stencil8') && aspect === 'stencil-only');
+            const isDepth =
+              !isStencil &&
+              (texFmt === 'depth16unorm' ||
+                texFmt === 'depth24plus' ||
+                texFmt === 'depth24plus-stencil8' ||
+                texFmt === 'depth32float' ||
+                texFmt === 'depth32float-stencil8');
+            if (expectedSampleType === 'float' && isStencil) {
+              const msg = `None of the supported sample types (Uint) of [Texture (${texFmt})] match the expected sample types (Float) while validating ${desc.label || 'BindGroup'} entries[${entry.binding}]`;
+              validationErrors.push(msg);
+              throw new Error(msg);
+            }
+            if (expectedSampleType === 'float' && isDepth) {
+              const msg = `None of the supported sample types (Depth) of [Texture (${texFmt})] match the expected sample types (Float) while validating ${desc.label || 'BindGroup'} entries[${entry.binding}]`;
               validationErrors.push(msg);
               throw new Error(msg);
             }
@@ -1376,6 +1402,119 @@ test('9. Real end-to-end integration with PassAliasResolver (buffer RO+RW & RW+R
     'swapped variant target format must match swapchain bgra8unorm'
   );
   assert.ok(proc._passDispatch.getGuardStats().passCompatPipelineSwaps >= 1);
+
+  handler.destroy();
+  proc.destroy();
+});
+
+test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r32float depth twin in Float compute slot survive playgta6-pass-alias-bg-g0 rebuild', () => {
+  const { PassAliasResolver } = require('../web/workers/wgpu_pass_alias_resolver.js');
+  const { TextureTwinManager } = require('../web/workers/wgpu_texture_twins.js');
+  const gpu = createStrictMockWebGpu({
+    swapchainFormat: 'bgra8unorm',
+    features: ['float32-filterable'],
+  });
+  const proc = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    requireNonBlackFrame: false,
+  });
+  const handler = installRenderStatePackets(proc);
+  assert.ok(proc._passAliasResolver instanceof PassAliasResolver);
+  if (!proc._textureTwins) {
+    proc._textureTwins = new TextureTwinManager(gpu.device);
+  }
+  handler._textureTwins = proc._textureTwins;
+
+  const csWgsl = `
+    @group(0) @binding(0) var<uniform> cb0: vec4<f32>;
+    @group(0) @binding(1) var t_in: texture_2d<f32>;
+    @group(0) @binding(2) var<storage, read_write> rw_out: array<vec4<f32>, 16>;
+    @compute @workgroup_size(1) fn cs_main() {
+      rw_out[0] = cb0 + textureLoad(t_in, vec2<i32>(0, 0), 0);
+    }
+  `;
+
+  // Format code 49 = depth32float-stencil8; viewAspectCode 2 = stencil-only, 0 = all (depth-only -> r32float twin)
+  const stream = concat(
+    createBufferPacket(960, 0x80 | 0x40 | 0x08 | 0x04, 1024),
+    createTexture2Packet(961, {
+      width: 128,
+      height: 128,
+      formatCode: 49, // depth32float-stencil8
+      usage: 0x04 | 0x10 | 0x01, // TEXTURE_BINDING | RENDER_ATTACHMENT | COPY_SRC
+    }),
+    createShaderPacket(962, 2, csWgsl),
+    createBindGroupLayoutPacket(963, [
+      { binding: 0, visibility: 4, type: 0, subtype: 0, minBindingSize: 16 }, // uniform
+      { binding: 1, visibility: 4, type: 2, subtype: 0 }, // texture sampleType: float, 2d
+      { binding: 2, visibility: 4, type: 0, subtype: 1, minBindingSize: 16 }, // storage (writable)
+    ]),
+    createPipelineLayoutPacket(964, [963]),
+    // Bind group 965: Depth32FloatStencil8 with stencil-only (Uint) aspect in Float slot -> dummy rgba8unorm
+    createBindGroup2Packet(965, 963, [
+      { binding: 0, type: 0, id: 960, offset: 0, size: 64 },
+      { binding: 1, type: 1, id: 961, viewAspectCode: 2 },
+      { binding: 2, type: 0, id: 960, offset: 256, size: 512 },
+    ]),
+    // Bind group 966: Depth32FloatStencil8 with default aspect in Float slot -> r32float depth twin
+    createBindGroup2Packet(966, 963, [
+      { binding: 0, type: 0, id: 960, offset: 0, size: 64 },
+      { binding: 1, type: 1, id: 961 },
+      { binding: 2, type: 0, id: 960, offset: 256, size: 512 },
+    ]),
+    createComputePipeline2Packet(967, 962, 964),
+    packet(OPCODES.BEGIN_FRAME),
+    setComputePipelinePacket(967),
+    // Dispatch 1: triggers PassAliasResolver rebuild on bind group 965 (dummy fallback at binding 1)
+    setBindGroup2Packet(0, 965),
+    dispatchComputePacket(1, 1, 1),
+    // Dispatch 2: triggers PassAliasResolver rebuild on bind group 966 (r32float depth twin at binding 1)
+    setBindGroup2Packet(0, 966),
+    dispatchComputePacket(1, 1, 1),
+    packet(OPCODES.PRESENT)
+  );
+
+  proc.executeCommandBuffer(stream);
+  assert.equal(gpu.validationErrors.length, 0, gpu.validationErrors.join('; '));
+
+  // Verify descriptor alias-tracking fields for dummy fallback entry (965)
+  const desc965 = handler.bindGroupDescriptors.get(965);
+  assert.ok(desc965);
+  const dummySlot = desc965.resources.find((r) => r.binding === 1);
+  assert.equal(dummySlot.entryUsedDummy, true);
+  assert.equal(dummySlot.isSampledTexture, false);
+  assert.equal(dummySlot.isWritableTexture, false);
+  assert.equal(dummySlot.texture, null);
+  assert.equal(dummySlot.textureId, 0);
+  assert.equal(dummySlot.planeTextureId, 961, 'planeTextureId must stay intact for auto-layout remapping');
+  assert.equal(dummySlot.textureObj, proc.textures.get(961), 'textureObj must stay intact for auto-layout remapping');
+  assert.equal(dummySlot.boundResource.format, 'rgba8unorm');
+
+  // Verify descriptor alias-tracking fields for depth twin entry (966)
+  const desc966 = handler.bindGroupDescriptors.get(966);
+  assert.ok(desc966);
+  const twinSlot = desc966.resources.find((r) => r.binding === 1);
+  assert.equal(twinSlot.isTwinView, true);
+  assert.equal(twinSlot.isSampledTexture, false);
+  assert.equal(twinSlot.isWritableTexture, false);
+  assert.equal(twinSlot.texture, null);
+  assert.equal(twinSlot.textureId, 0);
+  assert.equal(twinSlot.planeTextureId, 961);
+  assert.equal(twinSlot.textureObj, proc.textures.get(961));
+  assert.equal(twinSlot.boundResource.format, 'r32float');
+
+  // Verify BOTH rebuilt playgta6-pass-alias-bg-g0 bind groups were created and preserved valid Float views!
+  const aliasBgs = gpu.createdBindGroups.filter(
+    (bg) => bg.desc && bg.desc.label === 'playgta6-pass-alias-bg-g0'
+  );
+  assert.equal(aliasBgs.length, 2, 'PassAliasResolver must rebuild group 0 for both aliased dispatches');
+  const bg1Slot1 = aliasBgs[0].desc.entries.find((e) => e.binding === 1).resource;
+  const bg2Slot1 = aliasBgs[1].desc.entries.find((e) => e.binding === 1).resource;
+  assert.equal(bg1Slot1, dummySlot.boundResource, 'rebuilt BG 1 must bind dummy rgba8unorm view, never raw Depth32FloatStencil8 Uint view');
+  assert.equal(bg1Slot1.format, 'rgba8unorm');
+  assert.equal(bg2Slot1, twinSlot.boundResource, 'rebuilt BG 2 must preserve r32float depth twin view verbatim');
+  assert.equal(bg2Slot1.format, 'r32float');
 
   handler.destroy();
   proc.destroy();

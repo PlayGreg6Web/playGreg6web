@@ -258,6 +258,28 @@ function createStrictAliasMockGpu(opts = {}) {
           if (res.destroyed || (res.texture && res.texture.destroyed)) {
             fail(`createBindGroup binding ${entry.binding}: destroyed texture/view`);
           }
+          if (le && le.texture) {
+            const expectedSampleType = le.texture.sampleType || 'float';
+            const texFmt = (res.texture && res.texture.format) || res.format || '';
+            const aspect = res.aspect || (res.viewDesc && res.viewDesc.aspect) || 'all';
+            const isStencil = texFmt === 'stencil8' || (texFmt.endsWith('-stencil8') && aspect === 'stencil-only');
+            const isDepth =
+              !isStencil &&
+              (texFmt === 'depth16unorm' ||
+                texFmt === 'depth24plus' ||
+                texFmt === 'depth24plus-stencil8' ||
+                texFmt === 'depth32float' ||
+                texFmt === 'depth32float-stencil8');
+            if (expectedSampleType === 'float' && isStencil) {
+              fail(
+                `None of the supported sample types (Uint) of [Texture (${texFmt})] match the expected sample types (Float) at binding ${entry.binding}`
+              );
+            } else if (expectedSampleType === 'float' && isDepth) {
+              fail(
+                `None of the supported sample types (Depth) of [Texture (${texFmt})] match the expected sample types (Float) at binding ${entry.binding}`
+              );
+            }
+          }
         }
       }
       const bg = {
@@ -1305,6 +1327,218 @@ test('Texture aliasing guardrails: uncopyable formats / missing COPY_SRC / dual 
   ]);
   assert.equal(res2, null);
   assert.equal(resolver.getStats().unfixableTexWriters, 1);
+  assert.deepEqual(gpu.validationErrors, []);
+});
+
+test('Chrome Iter 11 regression: Depth32FloatStencil8 dummy/twin view in Float compute slot preserved verbatim on playgta6-pass-alias-bg-g0', () => {
+  const gpu = createStrictAliasMockGpu();
+  const resolver = new PassAliasResolver(gpu.device);
+  const enc = gpu.device.createCommandEncoder();
+
+  const sharedBuf = gpu.device.createBuffer({
+    size: 1024,
+    usage: BUF_UNIFORM | BUF_STORAGE | BUF_COPY_SRC | BUF_COPY_DST,
+  });
+  const d32s8Tex = gpu.device.createTexture({
+    size: { width: 128, height: 128, depthOrArrayLayers: 1 },
+    format: 'depth32float-stencil8',
+    usage: TEX_TEXTURE_BINDING | TEX_COPY_SRC,
+  });
+  const rawStencilView = d32s8Tex.createView({ aspect: 'stencil-only', dimension: '2d' });
+  const dummyFloatTex = gpu.device.createTexture({
+    size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+    format: 'rgba8unorm',
+    usage: TEX_TEXTURE_BINDING,
+  });
+  const dummyFloatView = dummyFloatTex.createView({ dimension: '2d' });
+  const twinFloatTex = gpu.device.createTexture({
+    size: { width: 128, height: 128, depthOrArrayLayers: 1 },
+    format: 'r32float',
+    usage: TEX_TEXTURE_BINDING,
+  });
+  const twinFloatView = twinFloatTex.createView({ dimension: '2d' });
+
+  const bgl = gpu.device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: 4, texture: { sampleType: 'float', viewDimension: '2d', multisampled: false } },
+      { binding: 2, visibility: 4, buffer: { type: 'storage' } },
+    ],
+  });
+
+  // Case A: binding 1 fell back to dummy rgba8unorm view (`boundResource`) while `resource` still holds
+  // the raw Depth32FloatStencil8 stencil-only (Uint) view saved for auto-layout remapping!
+  const dummyGroups = [
+    {
+      groupIndex: 0,
+      layout: bgl,
+      entries: [
+        {
+          binding: 0,
+          kind: 'uniform',
+          buffer: sharedBuf,
+          offset: 0,
+          size: 256,
+          resource: { buffer: sharedBuf, offset: 0, size: 256 },
+          boundResource: { buffer: sharedBuf, offset: 0, size: 256 },
+          isReadOnlyBuffer: true,
+          isWritableBuffer: false,
+        },
+        {
+          binding: 1,
+          kind: 'texture',
+          resource: rawStencilView,
+          boundResource: dummyFloatView,
+          entryUsedDummy: true,
+          isDummy: false,
+          planeTextureId: 77,
+          textureObj: d32s8Tex,
+          texture: null,
+          textureId: 0,
+          viewDesc: { aspect: 'stencil-only' },
+          isSampledTexture: false,
+          isWritableTexture: false,
+        },
+        {
+          binding: 2,
+          kind: 'storage',
+          buffer: sharedBuf,
+          offset: 256,
+          size: 768,
+          resource: { buffer: sharedBuf, offset: 256, size: 768 },
+          boundResource: { buffer: sharedBuf, offset: 256, size: 768 },
+          isReadOnlyBuffer: false,
+          isWritableBuffer: true,
+        },
+      ],
+    },
+    null,
+    null,
+    null,
+  ];
+
+  const resDummy = resolver.resolvePassAliases(enc, dummyGroups);
+  assert.ok(resDummy && resDummy.remappedBindGroups[0], 'group 0 must rebuild for buffer alias');
+  assert.equal(resDummy.remappedBindGroups[0].label, 'playgta6-pass-alias-bg-g0');
+  assert.equal(
+    resDummy.remappedBindGroups[0].entries[1].resource,
+    dummyFloatView,
+    'non-aliased binding 1 must preserve valid dummy boundResource, NEVER raw Depth32FloatStencil8 Uint view'
+  );
+  assert.deepEqual(gpu.validationErrors, []);
+
+  // Case B: binding 1 uses a depth twin (`r32float`) — must preserve twinView verbatim with 0 texture copies!
+  const enc2 = gpu.device.createCommandEncoder();
+  const twinGroups = [
+    {
+      groupIndex: 0,
+      layout: bgl,
+      entries: [
+        dummyGroups[0].entries[0],
+        {
+          binding: 1,
+          kind: 'texture',
+          resource: twinFloatView,
+          boundResource: twinFloatView,
+          entryUsedDummy: false,
+          isDummy: false,
+          isTwinView: true,
+          planeTextureId: 77,
+          textureObj: d32s8Tex,
+          texture: null,
+          textureId: 0,
+          viewDesc: { aspect: 'depth-only' },
+          isSampledTexture: false,
+          isWritableTexture: false,
+        },
+        dummyGroups[0].entries[2],
+      ],
+    },
+    null,
+    null,
+    null,
+  ];
+
+  const resTwin = resolver.resolvePassAliases(enc2, twinGroups);
+  assert.ok(resTwin && resTwin.remappedBindGroups[0]);
+  assert.equal(
+    resTwin.remappedBindGroups[0].entries[1].resource,
+    twinFloatView,
+    'rebuilt bind group must preserve r32float depth twin view verbatim'
+  );
+  assert.equal(enc2.ops.filter((o) => o.op === 'copyTextureToTexture').length, 0);
+  assert.deepEqual(gpu.validationErrors, []);
+
+  // Case C: numeric textureId=0 on dummy/v1 entries must NEVER false-collide (`0 === 0`),
+  // and depth/stencil aspect views must NEVER trigger a depth/stencil scratch texture copy!
+  const enc3 = gpu.device.createCommandEncoder();
+  const writableColorTex = gpu.device.createTexture({
+    size: { width: 16, height: 16, depthOrArrayLayers: 1 },
+    format: 'rgba8unorm',
+    usage: TEX_STORAGE_BINDING | TEX_COPY_SRC,
+  });
+  const resZeroId = resolver.resolvePassAliases(enc3, [
+    {
+      groupIndex: 0,
+      layout: bgl,
+      entries: [
+        {
+          binding: 0,
+          kind: 'texture',
+          texture: null,
+          textureId: 0,
+          resource: dummyFloatView,
+          boundResource: dummyFloatView,
+          entryUsedDummy: true,
+          isSampledTexture: false,
+          isWritableTexture: false,
+        },
+        {
+          binding: 1,
+          kind: 'storage-texture',
+          texture: writableColorTex,
+          textureId: 0,
+          resource: writableColorTex.createView(),
+          boundResource: writableColorTex.createView(),
+          isSampledTexture: false,
+          isWritableTexture: true,
+        },
+      ],
+    },
+  ]);
+  assert.equal(resZeroId, null, 'textureId=0 must never false-alias with another textureId=0 entry');
+
+  const enc4 = gpu.device.createCommandEncoder();
+  const depthBefore = resolver.getStats().unfixableTexDepth;
+  const resDepth = resolver.resolvePassAliases(enc4, [
+    {
+      groupIndex: 0,
+      layout: bgl,
+      entries: [
+        {
+          binding: 0,
+          type: 'texture',
+          texture: d32s8Tex,
+          textureId: 88,
+          resource: rawStencilView,
+          boundResource: rawStencilView,
+          viewDesc: { aspect: 'stencil-only', dimension: '2d' },
+          isSampledTexture: true,
+        },
+        {
+          binding: 1,
+          type: 'storage-texture',
+          texture: d32s8Tex,
+          textureId: 88,
+          resource: d32s8Tex.createView({ aspect: 'depth-only', dimension: '2d' }),
+          isWritableTexture: true,
+        },
+      ],
+    },
+  ]);
+  assert.equal(resDepth, null, 'depth32float-stencil8 texture must never be scratch-copied');
+  assert.equal(resolver.getStats().unfixableTexDepth, depthBefore + 1);
+  assert.equal(enc4.ops.filter((o) => o.op === 'copyTextureToTexture').length, 0);
   assert.deepEqual(gpu.validationErrors, []);
 });
 
