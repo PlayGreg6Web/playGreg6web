@@ -987,3 +987,61 @@ test('Classic Web Worker VM + Node CJS dual compatibility and zero unhandled rej
   assert.equal(smoke.hashOk, true);
   assert.deepEqual(unhandledRejections, [], 'zero unhandled rejections across entire 3D-world test suite');
 });
+
+test('#2419/#663 CompileConcurrencyGate: GATE_PRIORITY.COMPUTE matches RENDER/NORMAL and low-priority compute is never starved', async () => {
+  assert.equal(GATE_PRIORITY.COMPUTE, GATE_PRIORITY.NORMAL);
+  assert.equal(GATE_PRIORITY.COMPUTE, GATE_PRIORITY.RENDER);
+
+  // Even when a caller passes explicit priority=0 (LOW) with kind='compute', anti-starvation
+  // interleaving prevents permanent starvation behind normal render compiles while DEMAND/drawn still wins.
+  let now = 100;
+  const gate = new CompileConcurrencyGate({
+    maxConcurrentCompiles: 1,
+    strictCap: true,
+    maxConsecutiveRendersBeforeCompute: 4,
+    computeStarvationMs: 500,
+    nowFn: () => now,
+  });
+  const started = [];
+  const deferreds = new Map();
+  const makeTask = (id) => () => {
+    started.push(id);
+    const d = createDeferred();
+    deferreds.set(id, d);
+    return d.promise;
+  };
+
+  const pInit = gate.run('init', makeTask('init'), { kind: 'render' });
+  const pComp0 = gate.run('cs_0', makeTask('cs_0'), { kind: 'compute', priority: GATE_PRIORITY.LOW });
+  const pComp1 = gate.run('cs_1', makeTask('cs_1'), { kind: 'compute', priority: GATE_PRIORITY.LOW });
+  const renders = [];
+  for (let i = 0; i < 6; i += 1) {
+    renders.push(gate.run(`rs_${i}`, makeTask(`rs_${i}`), { kind: 'render', priority: 'normal' }));
+  }
+  const pDrawn = gate.run('draw_urgent', makeTask('draw_urgent'), { kind: 'render', drawn: true });
+
+  const settle = async (id, dt = 50) => {
+    now += dt;
+    deferreds.get(id).resolve(id);
+    await flushMicrotasks(4);
+  };
+
+  // After 600ms (> 500ms), draw_urgent STILL preempts aged compute; then cs_0 preempts remaining renders!
+  await settle('init', 600);
+  assert.equal(started[1], 'draw_urgent', 'drawn/critical compile must preempt aged compute');
+  await settle('draw_urgent', 10);
+  assert.equal(started[2], 'cs_0', 'aged compute compile must preempt normal renders');
+  await settle('cs_0', 10);
+  assert.equal(started[3], 'cs_1', 'second aged compute compile must not starve behind normal renders');
+
+  for (let i = 0; i < 6; i += 1) {
+    const cur = started[started.length - 1];
+    await settle(cur, 10);
+  }
+  await settle(started[started.length - 1], 10);
+  await Promise.all([pInit, pComp0, pComp1, pDrawn, ...renders]);
+  assert.equal(gate.inFlight, 0);
+  assert.equal(gate.queuedCount, 0);
+  assert.ok(gate.getStats().computeStarvationBoosts >= 2);
+  assert.deepEqual(unhandledRejections, []);
+});

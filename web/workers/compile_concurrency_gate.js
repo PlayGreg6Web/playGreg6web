@@ -20,6 +20,8 @@
   const DEFAULT_MAX_QUEUE_SIZE = 2048;
   const MAX_HARD_CONCURRENT = 16;
   const DEFAULT_MAX_FORCED_HEADROOM = 1;
+  const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
+  const DEFAULT_COMPUTE_STARVATION_MS = 500;
 
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
@@ -27,7 +29,7 @@
     WARMUP: -10,
     SPECULATIVE: -10,
     LOW: 0,
-    COMPUTE: 0,
+    COMPUTE: 10,
     NORMAL: 10,
     RENDER: 10,
     HIGH: 20,
@@ -107,6 +109,21 @@
       return a.priority > b.priority;
     }
     return a.seq < b.seq;
+  }
+
+  function isFairComputeEntry(entry) {
+    return (
+      entry.kind === 'compute' &&
+      entry.priority >= GATE_PRIORITY.LOW &&
+      entry.priority < GATE_PRIORITY.NORMAL
+    );
+  }
+
+  function defaultGateNow() {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      return performance.now();
+    }
+    return Date.now();
   }
 
   function toFinitePositiveNumber(value) {
@@ -348,9 +365,27 @@
       this._compileCoalesced = 0;
       this._priorityPromotions = 0;
       this._prewarmDropped = 0;
+      this._computeStarvationBoosts = 0;
+      const rawRenderQuota = opts.maxConsecutiveRendersBeforeCompute;
+      this._maxConsecutiveRendersBeforeCompute =
+        rawRenderQuota === 0
+          ? 0
+          : typeof rawRenderQuota === 'number' && Number.isInteger(rawRenderQuota) && rawRenderQuota >= 1
+            ? rawRenderQuota
+            : DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE;
+      const rawStarvationMs = opts.computeStarvationMs;
+      this._computeStarvationMs =
+        rawStarvationMs === 0
+          ? 0
+          : typeof rawStarvationMs === 'number' && Number.isFinite(rawStarvationMs) && rawStarvationMs > 0
+            ? rawStarvationMs
+            : DEFAULT_COMPUTE_STARVATION_MS;
+      this._nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : defaultGateNow;
       /** Indexed binary max-heap ordered by (priority DESC, seq ASC) with O(log N) ops */
       this._queue = [];
       this._queuedCount = 0;
+      this._queuedFairComputeCount = 0;
+      this._consecutiveNonComputeDispatches = 0;
       this._nextSeq = 0;
       this._queuedByKey = new Map();
       this._inFlightByKey = new Map();
@@ -538,9 +573,14 @@
         resolveFn = resolve;
         rejectFn = reject;
       });
+      const entryKind =
+        options && typeof options === 'object' && typeof options.kind === 'string' && options.kind.length > 0
+          ? options.kind
+          : null;
       const entry = {
         key: lookupKey,
         coalesceKey: allowCoalesce ? lookupKey : null,
+        kind: entryKind,
         taskFn,
         resolve: resolveFn,
         reject: rejectFn,
@@ -548,6 +588,7 @@
         generation,
         priority,
         forced: force,
+        enqueuedAtMs: this._now(),
         seq: (this._nextSeq += 1),
         state: 'queued',
         heapIndex: -1,
@@ -615,6 +656,8 @@
       const q = this._queue;
       this._queue = [];
       this._queuedCount = 0;
+      this._queuedFairComputeCount = 0;
+      this._consecutiveNonComputeDispatches = 0;
       this._queuedByKey.clear();
       this._inFlightByKey.clear();
 
@@ -652,6 +695,7 @@
       this._compileCoalesced = 0;
       this._priorityPromotions = 0;
       this._prewarmDropped = 0;
+      this._computeStarvationBoosts = 0;
       this._inFlightMax = this._inFlight;
     }
 
@@ -670,9 +714,19 @@
         compileCoalesced: this._compileCoalesced,
         priorityPromotions: this._priorityPromotions,
         prewarmDropped: this._prewarmDropped,
+        computeStarvationBoosts: this._computeStarvationBoosts,
         compileInflightMax: this._inFlightMax,
         maxQueueSize: this._maxQueueSize,
       };
+    }
+
+    _now() {
+      try {
+        const value = Number(this._nowFn());
+        return Number.isFinite(value) ? value : 0;
+      } catch (_) {
+        return 0;
+      }
     }
 
     _heapSiftUp(idx) {
@@ -717,6 +771,9 @@
       this._queue.push(entry);
       entry.heapIndex = idx;
       this._queuedCount = this._queue.length;
+      if (isFairComputeEntry(entry)) {
+        this._queuedFairComputeCount += 1;
+      }
       this._heapSiftUp(idx);
     }
 
@@ -736,6 +793,9 @@
         this._heapSiftDown(0);
       }
       this._queuedCount = heap.length;
+      if (isFairComputeEntry(top) && this._queuedFairComputeCount > 0) {
+        this._queuedFairComputeCount -= 1;
+      }
       return top;
     }
 
@@ -758,6 +818,9 @@
         }
       }
       this._queuedCount = heap.length;
+      if (isFairComputeEntry(entry) && this._queuedFairComputeCount > 0) {
+        this._queuedFairComputeCount -= 1;
+      }
       return true;
     }
 
@@ -769,7 +832,13 @@
       if (idx < 0 || idx >= this._queue.length || this._queue[idx] !== entry) {
         return false;
       }
+      const wasFairCompute = isFairComputeEntry(entry);
       entry.priority = newPriority;
+      const isNowFairCompute = isFairComputeEntry(entry);
+      if (wasFairCompute !== isNowFairCompute) {
+        this._queuedFairComputeCount += isNowFairCompute ? 1 : -1;
+        if (this._queuedFairComputeCount < 0) this._queuedFairComputeCount = 0;
+      }
       this._heapSiftUp(idx);
       this._priorityPromotions += 1;
       return true;
@@ -936,6 +1005,37 @@
       return true;
     }
 
+    _pickStarvedComputeEntry() {
+      const heap = this._queue;
+      const quotaReached =
+        this._maxConsecutiveRendersBeforeCompute > 0 &&
+        this._consecutiveNonComputeDispatches >= this._maxConsecutiveRendersBeforeCompute;
+      const canAgeBoost = !quotaReached && this._computeStarvationMs > 0;
+      if (!quotaReached && !canAgeBoost) {
+        return null;
+      }
+      const now = canAgeBoost ? this._now() : 0;
+      let best = null;
+      for (let i = 0; i < heap.length; i += 1) {
+        const cand = heap[i];
+        if (!cand || cand.state !== 'queued' || !isFairComputeEntry(cand)) {
+          continue;
+        }
+        if (!quotaReached && (now - cand.enqueuedAtMs) < this._computeStarvationMs) {
+          continue;
+        }
+        if (best === null || entryHasHigherPriority(cand, best)) {
+          best = cand;
+        }
+      }
+      if (best !== null) {
+        this._heapRemove(best);
+        this._consecutiveNonComputeDispatches = 0;
+        this._computeStarvationBoosts += 1;
+      }
+      return best;
+    }
+
     _pump() {
       if (this._pumping || this._destroyed || this._queuedCount === 0) {
         return;
@@ -948,6 +1048,7 @@
           if (!top) {
             this._queue.length = 0;
             this._queuedCount = 0;
+            this._queuedFairComputeCount = 0;
             break;
           }
           const underCap = this._cap === 0 || this._inFlight < this._cap;
@@ -956,7 +1057,30 @@
           if (!underCap && !canForceStart) {
             break;
           }
-          const entry = this._heapPop();
+          let entry = null;
+          if (
+            underCap &&
+            this._queuedFairComputeCount > 0 &&
+            !top.forced &&
+            top.kind !== 'compute' &&
+            top.priority <= GATE_PRIORITY.NORMAL
+          ) {
+            entry = this._pickStarvedComputeEntry();
+          }
+          if (entry === null) {
+            entry = this._heapPop();
+            if (entry) {
+              if (entry.kind === 'compute') {
+                this._consecutiveNonComputeDispatches = 0;
+              } else if (
+                this._queuedFairComputeCount > 0 &&
+                !entry.forced &&
+                entry.priority <= GATE_PRIORITY.NORMAL
+              ) {
+                this._consecutiveNonComputeDispatches += 1;
+              }
+            }
+          }
           if (!entry || entry.state !== 'queued') {
             continue;
           }

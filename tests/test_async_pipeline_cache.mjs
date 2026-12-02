@@ -1435,3 +1435,176 @@ test('W379: sanitized failure-reason classification, quarantine short-circuiting
   assert.equal(typeof umd.AsyncPipelineCache.prototype.getQuarantineSummary, 'function');
   assert.deepEqual(unhandledRejections, []);
 });
+
+test('#2419/#663: compute pipelines are never starved behind render bursts (quota interleaving & time aging) while DEMAND/HIGH still preempt', async () => {
+  // 1) Quota-based interleaving: 3 queued compute jobs + 12 default render jobs under maxConcurrentCompiles=1.
+  //    First 4 renders run ahead of compute (preserving short UI bursts), then compute interleaves every 4 renders!
+  const devQuota = createManualDevice('quota');
+  let nowQuota = 0;
+  const cacheQuota = new AsyncPipelineCache({
+    device: devQuota,
+    maxConcurrentCompiles: 1,
+    prioritizeGraphics: true,
+    maxConsecutiveRendersBeforeCompute: 4,
+    computeStarvationMs: 10000, // isolate count quota
+    nowFn: () => nowQuota,
+  });
+
+  const pActive = cacheQuota.compileRenderPipeline('active', { label: 'active' });
+  const cPromises = [
+    cacheQuota.compileComputePipeline('c0', { label: 'c0' }),
+    cacheQuota.compileComputePipeline('c1', { label: 'c1' }),
+    cacheQuota.compileComputePipeline('c2', { label: 'c2' }),
+  ];
+  const rPromises = [];
+  for (let i = 0; i < 12; i += 1) {
+    rPromises.push(cacheQuota.compileRenderPipeline(`r${i}`, { label: `r${i}` }));
+  }
+
+  for (let i = 0; i < 16; i += 1) {
+    devQuota.calls[i].resolve();
+    await tick();
+  }
+  await Promise.all([pActive, ...cPromises, ...rPromises]);
+  await cacheQuota.whenIdle();
+
+  const labels = devQuota.calls.map((c) => c.descriptor.label);
+  assert.deepEqual(
+    labels,
+    ['active', 'r0', 'r1', 'r2', 'r3', 'c0', 'r4', 'r5', 'r6', 'r7', 'c1', 'r8', 'r9', 'r10', 'r11', 'c2'],
+    'compute pipelines must interleave after every 4 default renders instead of waiting behind all 12',
+  );
+  assert.equal(cacheQuota.getTelemetry().computeStarvationBoosts, 2);
+  assert.equal(cacheQuota.getStats().computeStarvationBoosts, 2);
+
+  // 2) Time-based aging: slow renders (>= 500ms) immediately yield next freed slot to waiting compute,
+  //    while DEMAND/HIGH render pipelines still preempt aged compute and BACKGROUND compute does NOT preempt NORMAL render.
+  const devAge = createManualDevice('age');
+  let nowAge = 1000;
+  const cacheAge = new AsyncPipelineCache({
+    device: devAge,
+    maxConcurrentCompiles: 1,
+    prioritizeGraphics: true,
+    maxConsecutiveRendersBeforeCompute: 100, // isolate time-based aging
+    computeStarvationMs: 500,
+    nowFn: () => nowAge,
+  });
+
+  const a0 = cacheAge.compileRenderPipeline('a0', { label: 'a0' });
+  const cBg = cacheAge.compileComputePipeline('c_bg', { label: 'c_bg' }, { priority: 'background' });
+  const cWait = cacheAge.compileComputePipeline('c_wait', { label: 'c_wait' });
+  const rNorm0 = cacheAge.compileRenderPipeline('r_norm0', { label: 'r_norm0' });
+  const rNorm1 = cacheAge.compileRenderPipeline('r_norm1', { label: 'r_norm1' });
+  const rDemand = cacheAge.compileOnDraw('r_demand', { label: 'r_demand' });
+
+  // Advance clock by 600ms (> 500ms starvation threshold): DEMAND still dispatches FIRST!
+  nowAge = 1600;
+  devAge.calls[0].resolve(); // finish a0
+  await tick();
+  assert.equal(devAge.calls[1].descriptor.label, 'r_demand', 'DEMAND render must still preempt aged compute');
+
+  // Next slot freed at t=1700ms: aged normal compute c_wait MUST preempt r_norm0/r_norm1!
+  nowAge = 1700;
+  devAge.calls[1].resolve(); // finish r_demand
+  await tick();
+  assert.equal(devAge.calls[2].descriptor.label, 'c_wait', 'aged compute must preempt normal renders after 500ms');
+
+  // Remaining queue has r_norm0, r_norm1, and c_bg (BACKGROUND): normal renders MUST run ahead of BACKGROUND compute!
+  nowAge = 3000;
+  devAge.calls[2].resolve(); // finish c_wait
+  await tick();
+  assert.equal(devAge.calls[3].descriptor.label, 'r_norm0');
+  devAge.calls[3].resolve();
+  await tick();
+  assert.equal(devAge.calls[4].descriptor.label, 'r_norm1');
+  devAge.calls[4].resolve();
+  await tick();
+  assert.equal(devAge.calls[5].descriptor.label, 'c_bg');
+  devAge.calls[5].resolve();
+  await Promise.all([a0, cBg, cWait, rNorm0, rNorm1, rDemand]);
+  assert.equal(cacheAge.getTelemetry().computeStarvationBoosts, 1);
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test('#2419/#663: dedupeKey coalescing propagates retried flag after completion and preserves onStart/onSettle across owner deletion', async () => {
+  const device = createManualDevice('dedupe-lifecycle');
+  const cache = new AsyncPipelineCache({ device, maxConcurrentCompiles: 1 });
+
+  // Part A: Primary fails, fallback succeeds (retried=true) -> BOTH in-flight waiter B and post-completion waiter C receive retried=true!
+  const pA = cache.compileRenderPipeline(
+    'retry_a',
+    { label: 'primary_explicit' },
+    { dedupeKey: 'k-retry', fallbackDescriptor: { label: 'fallback_auto' } },
+  );
+  const pB = cache.compileRenderPipeline(
+    'retry_b',
+    { label: 'primary_explicit_b' },
+    { dedupeKey: 'k-retry', fallbackDescriptor: { label: 'fallback_auto_b' } },
+  );
+  assert.equal(device.calls.length, 1);
+  device.calls[0].reject(new Error('explicit layout rejected'));
+  await tick();
+  assert.equal(device.calls.length, 2);
+  assert.equal(device.calls[1].descriptor.label, 'fallback_auto');
+  device.calls[1].resolve({ tag: 'shared-auto-pipeline' });
+
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(resA.status, PIPELINE_STATUS.READY);
+  assert.equal(resA.retried, true);
+  assert.equal(resB.status, PIPELINE_STATUS.READY);
+  assert.equal(resB.dedupe, true);
+  assert.equal(resB.retried, true);
+  assert.strictEqual(resB.pipeline, resA.pipeline);
+
+  // Waiter C arrives AFTER completion -> completed dedupe hit MUST still propagate retried=true with zero extra compiles!
+  const resC = await cache.compileRenderPipeline(
+    'retry_c',
+    { label: 'primary_explicit_c' },
+    { dedupeKey: 'k-retry', fallbackDescriptor: { label: 'fallback_auto_c' } },
+  );
+  assert.equal(device.calls.length, 2, 'completed dedupe hit must not recompile');
+  assert.equal(resC.status, PIPELINE_STATUS.READY);
+  assert.equal(resC.dedupe, true);
+  assert.equal(resC.retried, true, 'completed dedupe hit must propagate retried=true from fallback compile');
+  assert.strictEqual(resC.pipeline, resA.pipeline);
+
+  // Part B: Queued owner A with onStart/onSettle is deleted while coalesced waiter B is still waiting ->
+  // ownership transfers cleanly to B's onStart/onSettle instead of cancelling B!
+  const blocker = cache.compileRenderPipeline('blocker', { label: 'blocker' });
+  const events = [];
+  const qA = cache.compileRenderPipeline('q_a', null, {
+    dedupeKey: 'k-xfer',
+    onStart: (ownerId) => {
+      events.push(`startA:${ownerId}`);
+      return { descriptor: { label: 'built_by_a' } };
+    },
+    onSettle: (ownerId) => events.push(`settleA:${ownerId}`),
+  });
+  const qB = cache.compileRenderPipeline('q_b', null, {
+    dedupeKey: 'k-xfer',
+    onStart: (ownerId) => {
+      events.push(`startB:${ownerId}`);
+      return { descriptor: { label: 'built_by_b' } };
+    },
+    onSettle: (ownerId) => events.push(`settleB:${ownerId}`),
+  });
+
+  // Delete owner q_a BEFORE blocker finishes.
+  assert.equal(cache.delete('q_a'), true);
+  assert.equal((await qA).status, PIPELINE_STATUS.DELETED);
+
+  // Finish blocker -> q_b's onStart must run and compile once!
+  device.calls[2].resolve();
+  await tick();
+  assert.equal(device.calls.length, 4);
+  assert.equal(device.calls[3].descriptor.label, 'built_by_b');
+  device.calls[3].resolve({ tag: 'compiled-by-b' });
+  const resQB = await qB;
+  await blocker;
+  await cache.whenIdle();
+
+  assert.equal(resQB.status, PIPELINE_STATUS.READY);
+  assert.equal(resQB.pipeline.tag, 'compiled-by-b');
+  assert.deepEqual(events, ['startB:q_b', 'settleB:q_b']);
+  assert.deepEqual(unhandledRejections, []);
+});

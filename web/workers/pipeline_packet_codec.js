@@ -119,6 +119,13 @@
   // Auto-GC'd per-GPURenderPipeline attachment/template sidecar so sync CreateRenderPipeline2
   // calls survive downstream _pipelineMeta overwrites in wgpu_pass_dispatch.js (#2419, #663).
   const _renderPipelineTemplateByObj = new WeakMap();
+  // Auto-GC'd lightweight install metadata sidecars so coalesced deferred waiters can install
+  // every guest pipelineId without re-materializing shaders or retaining pack GPUShaderModules.
+  const _renderPipelineInstallMetaByObj = new WeakMap();
+  const _computePipelineInstallMetaByObj = new WeakMap();
+  // Auto-GC'd opaque object identity table for zero-alloc structural pipeline dedupe keys.
+  const _dedupeWeakIds = new WeakMap();
+  let _nextDedupeWeakId = 1;
 
   // Reusable scratch structs for zero-alloc hot-path binary packet header decoding.
   const _scratchRenderHeader = { id: 0, vsId: 0, fsId: 0, layoutId: 0, keyOffset: 0 };
@@ -3103,6 +3110,277 @@
     }
   }
 
+  function getDedupeWeakId(obj) {
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return 0;
+    let id = _dedupeWeakIds.get(obj);
+    if (id === undefined) {
+      id = _nextDedupeWeakId;
+      _nextDedupeWeakId += 1;
+      _dedupeWeakIds.set(obj, id);
+    }
+    return id;
+  }
+
+  function encodeLayoutDedupeKey(layout) {
+    if (!layout || layout === 'auto') return 'auto';
+    if (typeof layout === 'object') return `L${getDedupeWeakId(layout)}`;
+    return String(layout);
+  }
+
+  function isAutoDedupeShaderEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    if (entry.source === 'pack' || entry.source === 'builtin' || entry.source === 'fallback') {
+      return true;
+    }
+    return isSynthesizedMeshDrawVertexShader(entry, null);
+  }
+
+  function shouldAutoDedupePipeline(handler, asyncCache, kind, shaderIdA, shaderIdB) {
+    if (asyncCache && asyncCache.coalesceByDescriptor === true) return true;
+    const proc = handler && handler.processor;
+    const shaderMap = proc && proc.shaderModules;
+    if (!shaderMap || typeof shaderMap.get !== 'function') return false;
+    const entryA = shaderIdA ? shaderMap.get(shaderIdA) || null : null;
+    if (isAutoDedupeShaderEntry(entryA)) return true;
+    if (kind !== 'compute' && shaderIdB) {
+      const entryB = shaderMap.get(shaderIdB) || null;
+      if (isAutoDedupeShaderEntry(entryB)) return true;
+    }
+    return false;
+  }
+
+  function encodeStageShaderDedupeKey(handler, proc, shaderId, stageModule, entryPoint, stageName) {
+    const defaultEp = DEFAULT_ENTRY_POINTS[stageName] || 'vs_main';
+    if (!shaderId) {
+      if (!stageModule) return '0';
+      if (handler && stageModule === handler.emptyFragment) {
+        return `empty:${entryPoint || DEFAULT_ENTRY_POINTS.fragment}`;
+      }
+      return `M${getDedupeWeakId(stageModule)}:${entryPoint || defaultEp}`;
+    }
+    const entry = proc && proc.shaderModules ? proc.shaderModules.get(shaderId) || null : null;
+    const ep =
+      (typeof entryPoint === 'string' && entryPoint.length > 0 ? entryPoint : null) ||
+      normalizeEntryPointName(entry && entry.entryPoint) ||
+      normalizeEntryPointName(entry && entry.entry_point) ||
+      defaultEp;
+    if (stageModule && (!entry || (entry.module && stageModule !== entry.module))) {
+      return `M${getDedupeWeakId(stageModule)}:${ep}`;
+    }
+    if (entry) {
+      if (
+        entry.source === 'pack' &&
+        !entry.pendingRanged &&
+        !entry.lazyRanged &&
+        !entry.oversizedRejected &&
+        !entry.rangedFailed
+      ) {
+        const packHash =
+          (typeof entry.resolvedHash === 'string' && entry.resolvedHash) ||
+          (typeof entry.hashHex === 'string' && entry.hashHex) ||
+          (typeof entry.requestedHash === 'string' && entry.requestedHash) ||
+          '';
+        if (packHash.length > 0) {
+          return `P:${packHash}:${ep}`;
+        }
+      }
+      if (entry.module) {
+        return `M${getDedupeWeakId(entry.module)}:${ep}`;
+      }
+      return `E${getDedupeWeakId(entry)}:${ep}`;
+    }
+    return `ID${shaderId}:${ep}`;
+  }
+
+  function encodeFloatDedupeVal(v) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v === 0) return '0';
+    return String(v);
+  }
+
+  function encodeStencilFaceDedupe(face) {
+    if (!face || typeof face !== 'object') return 'always/keep/keep/keep';
+    return (
+      `${face.compare || 'always'}/` +
+      `${face.failOp || 'keep'}/` +
+      `${face.depthFailOp || 'keep'}/` +
+      `${face.passOp || 'keep'}`
+    );
+  }
+
+  function encodeRenderPipelineStateDedupeKey(primitive, depthStencil, multisample, targets, buffers) {
+    let key =
+      `|p:${(primitive && primitive.topology) || 'triangle-list'},` +
+      `${(primitive && primitive.stripIndexFormat) || ''},` +
+      `${(primitive && primitive.frontFace) || 'ccw'},` +
+      `${(primitive && primitive.cullMode) || 'none'},` +
+      `${primitive && primitive.unclippedDepth ? '1' : '0'}`;
+
+    if (!depthStencil) {
+      key += '|ds:0';
+    } else {
+      const readMask =
+        depthStencil.stencilReadMask !== undefined ? depthStencil.stencilReadMask >>> 0 : 0xffffffff;
+      const writeMask =
+        depthStencil.stencilWriteMask !== undefined ? depthStencil.stencilWriteMask >>> 0 : 0xffffffff;
+      key +=
+        `|ds:${depthStencil.format || ''},` +
+        `${depthStencil.depthWriteEnabled ? '1' : '0'},` +
+        `${depthStencil.depthCompare || ''},` +
+        `${depthStencil.depthBias || 0},` +
+        `${encodeFloatDedupeVal(depthStencil.depthBiasSlopeScale)},` +
+        `${encodeFloatDedupeVal(depthStencil.depthBiasClamp)},` +
+        `${readMask},${writeMask},` +
+        `${encodeStencilFaceDedupe(depthStencil.stencilFront)},` +
+        `${encodeStencilFaceDedupe(depthStencil.stencilBack)}`;
+    }
+
+    const msCount = (multisample && multisample.count) || 1;
+    const msMask =
+      multisample && multisample.mask !== undefined ? multisample.mask >>> 0 : 0xffffffff;
+    const msA2c = multisample && multisample.alphaToCoverageEnabled ? '1' : '0';
+    key += `|ms:${msCount},${msMask},${msA2c}`;
+
+    const targetCount = Array.isArray(targets) ? targets.length : 0;
+    key += `|t:${targetCount}`;
+    for (let i = 0; i < targetCount; i += 1) {
+      const t = targets[i];
+      if (!t) {
+        key += ';null';
+        continue;
+      }
+      const wm = t.writeMask !== undefined ? t.writeMask & 0xf : 0xf;
+      key += `;${t.format || ''},${wm},`;
+      const b = t.blend;
+      if (!b || typeof b !== 'object') {
+        key += '0';
+      } else {
+        const c = b.color;
+        const a = b.alpha;
+        key +=
+          `${(c && c.operation) || 'add'}/${(c && c.srcFactor) || 'one'}/${(c && c.dstFactor) || 'zero'}+` +
+          `${(a && a.operation) || 'add'}/${(a && a.srcFactor) || 'one'}/${(a && a.dstFactor) || 'zero'}`;
+      }
+    }
+
+    const bufCount = Array.isArray(buffers) ? buffers.length : 0;
+    key += `|vb:${bufCount}`;
+    for (let i = 0; i < bufCount; i += 1) {
+      const vb = buffers[i];
+      if (!vb) {
+        key += ';null';
+        continue;
+      }
+      const attrs = Array.isArray(vb.attributes) ? vb.attributes : null;
+      const attrCount = attrs ? attrs.length : 0;
+      key += `;${vb.arrayStride || 0},${vb.stepMode || 'vertex'},${attrCount}`;
+      for (let j = 0; j < attrCount; j += 1) {
+        const a = attrs[j];
+        if (!a) {
+          key += ',null';
+          continue;
+        }
+        key += `,${a.shaderLocation}@${a.offset}:${a.format}`;
+      }
+    }
+
+    return key;
+  }
+
+  function buildRenderPipelineDedupeKey(handler, descriptor, vsId = 0, fsId = 0) {
+    if (!descriptor || typeof descriptor !== 'object') return null;
+    const proc = handler && handler.processor;
+    const layoutKey = encodeLayoutDedupeKey(descriptor.layout);
+    const vsMod = descriptor.vertex ? descriptor.vertex.module || null : null;
+    const vsEp = descriptor.vertex ? descriptor.vertex.entryPoint || null : null;
+    const vsKey = encodeStageShaderDedupeKey(handler, proc, vsId, vsMod, vsEp, 'vertex');
+    let fsKey = '0';
+    let targets = null;
+    if (descriptor.fragment && typeof descriptor.fragment === 'object') {
+      fsKey = encodeStageShaderDedupeKey(
+        handler,
+        proc,
+        fsId,
+        descriptor.fragment.module || null,
+        descriptor.fragment.entryPoint || null,
+        'fragment'
+      );
+      targets = descriptor.fragment.targets || null;
+    }
+    const buffers = descriptor.vertex ? descriptor.vertex.buffers || null : null;
+    return (
+      `r|${layoutKey}|vs:${vsKey}|fs:${fsKey}` +
+      encodeRenderPipelineStateDedupeKey(
+        descriptor.primitive,
+        descriptor.depthStencil,
+        descriptor.multisample,
+        targets,
+        buffers
+      )
+    );
+  }
+
+  function buildDeferredRenderPipelineDedupeKey(handler, layout, vsId, fsId, key) {
+    if (!key || typeof key !== 'object') return null;
+    const proc = handler && handler.processor;
+    const device = handler && handler.device;
+    const layoutKey = encodeLayoutDedupeKey(layout);
+    const vsKey = encodeStageShaderDedupeKey(handler, proc, vsId, null, null, 'vertex');
+    let fsKey = '0';
+    let targets = null;
+    if (fsId !== 0) {
+      fsKey = encodeStageShaderDedupeKey(handler, proc, fsId, null, null, 'fragment');
+      if (Array.isArray(key.targets) && key.targets.length > 0) {
+        const targetCount = key.targets.length;
+        targets = new Array(targetCount);
+        for (let i = 0; i < targetCount; i += 1) {
+          const t = key.targets[i];
+          if (!t) {
+            targets[i] = null;
+          } else {
+            const checked = sanitizeColorTargetBlendState(t, device, targetCount);
+            targets[i] = checked ? checked.target : t;
+          }
+        }
+      } else {
+        targets = key.targets || null;
+      }
+    } else if (key.colorTargetCount > 0 && Array.isArray(key.targets)) {
+      fsKey = `empty:${DEFAULT_ENTRY_POINTS.fragment}`;
+      targets = new Array(key.targets.length);
+      for (let i = 0; i < key.targets.length; i += 1) {
+        const t = key.targets[i];
+        targets[i] = t ? { format: t.format, writeMask: 0 } : null;
+      }
+    }
+    const primitive = key.primitive
+      ? sanitizeRenderPipelinePrimitive({ ...key.primitive }, device, 0, null)
+      : { topology: 'triangle-list' };
+    const depthStencil = sanitizeRenderPipelineDepthStencil(
+      key.depthStencil,
+      primitive.topology || 'triangle-list',
+      device,
+      0,
+      null
+    );
+    const multisample = sanitizeRenderPipelineMultisample(
+      key.multisample,
+      targets,
+      depthStencil,
+      device
+    );
+    return (
+      `r|${layoutKey}|vs:${vsKey}|fs:${fsKey}` +
+      encodeRenderPipelineStateDedupeKey(primitive, depthStencil, multisample, targets, key.buffers)
+    );
+  }
+
+  function buildComputePipelineDedupeKey(handler, layout, csId = 0, stageModule = null, entryPoint = null) {
+    const proc = handler && handler.processor;
+    const layoutKey = encodeLayoutDedupeKey(layout);
+    const csKey = encodeStageShaderDedupeKey(handler, proc, csId, stageModule, entryPoint, 'compute');
+    return `c|${layoutKey}|cs:${csKey}`;
+  }
+
   function isDeferredLazyPackShaderEntry(entry) {
     return Boolean(
       entry &&
@@ -3182,8 +3460,12 @@
           view.byteOffset + offset,
           CREATE_RENDER_PIPELINE2_MIN_BYTES
         ).slice();
+        const deferredDedupeKey = shouldAutoDedupePipeline(handler, asyncCache, 'render', vsId, fsId)
+          ? buildDeferredRenderPipelineDedupeKey(handler, layout, vsId, fsId, key)
+          : null;
         const deferredState = { descriptor: null, fallbackDescriptor: null, info: null };
         const deferredDescriptor = {
+          _dedupeKey: deferredDedupeKey,
           _deferredBuild: () => {
             const copyView = new DataView(payloadCopy.buffer, payloadCopy.byteOffset, payloadCopy.byteLength);
             const builtDesc = handler.buildRenderPipelineDescriptor(copyView, 0);
@@ -3221,10 +3503,42 @@
           deferredDescriptor,
           null,
           (pipeline, retried) => {
-            const d = deferredState.descriptor;
-            const fb = deferredState.fallbackDescriptor;
-            const inf = deferredState.info;
-            if (!d || !inf) return;
+            let d = deferredState.descriptor;
+            let fb = deferredState.fallbackDescriptor;
+            let inf = deferredState.info;
+            if (!d || !inf) {
+              const sharedMeta =
+                pipeline && typeof pipeline === 'object'
+                  ? _renderPipelineInstallMetaByObj.get(pipeline) || null
+                  : null;
+              if (sharedMeta && sharedMeta.descriptorTemplate) {
+                const usedFallback = Boolean(retried && layoutId !== 0);
+                if (usedFallback) {
+                  handler.telemetry.autoLayoutFallbacks += 1;
+                  handler._recordTelemetryWarningOnce(
+                    `async-auto-layout:render:${id}:${layoutId}`,
+                    `render pipeline ${id}: explicit layout ${layoutId} rejected by async compile; using layout:'auto'`
+                  );
+                }
+                handler._installRenderPipeline(id, pipeline, sharedMeta.descriptorTemplate, {
+                  vsId,
+                  fsId,
+                  layoutId,
+                  autoLayoutRemap: Boolean(sharedMeta.autoLayoutRemap || usedFallback),
+                  interstagePatched: Boolean(sharedMeta.interstagePatched),
+                  wgslBindings: Array.isArray(sharedMeta.wgslBindings)
+                    ? sharedMeta.wgslBindings
+                    : [],
+                });
+                return;
+              }
+              const builtNow = deferredDescriptor._deferredBuild();
+              if (!builtNow || builtNow.cancel === true) return;
+              d = deferredState.descriptor;
+              fb = deferredState.fallbackDescriptor;
+              inf = deferredState.info;
+              if (!d || !inf) return;
+            }
             const usedFallback = retried && fb !== null;
             if (usedFallback) {
               handler.telemetry.autoLayoutFallbacks += 1;
@@ -3414,13 +3728,31 @@
     const proc = handler.processor;
     const supportsLifecycle = Boolean(asyncCache && asyncCache._supportsCompileLifecycleHooks === true);
     const compile = isCompute ? asyncCache.compileComputePipeline : asyncCache.compileRenderPipeline;
-    let compileOpts = { fallbackDescriptor };
+    const hasDeferredBuild = Boolean(
+      descriptor && typeof descriptor === 'object' && typeof descriptor._deferredBuild === 'function'
+    );
+    let dedupeKey = null;
+    if (hasDeferredBuild) {
+      if (typeof descriptor._dedupeKey === 'string' && descriptor._dedupeKey.length > 0) {
+        dedupeKey = descriptor._dedupeKey;
+      }
+    } else if (shouldAutoDedupePipeline(handler, asyncCache, kind, shaderIdA, shaderIdB)) {
+      if (isCompute) {
+        dedupeKey = buildComputePipelineDedupeKey(
+          handler,
+          descriptor && descriptor.layout,
+          shaderIdA,
+          descriptor && descriptor.compute ? descriptor.compute.module || null : null,
+          descriptor && descriptor.compute ? descriptor.compute.entryPoint || null : null
+        );
+      } else {
+        dedupeKey = buildRenderPipelineDedupeKey(handler, descriptor, shaderIdA, shaderIdB);
+      }
+    }
+    let compileOpts = dedupeKey !== null ? { fallbackDescriptor, dedupeKey } : { fallbackDescriptor };
     let detachedAny = false;
 
     if (supportsLifecycle) {
-      const hasDeferredBuild = Boolean(
-        descriptor && typeof descriptor === 'object' && typeof descriptor._deferredBuild === 'function'
-      );
       if (hasDeferredBuild) {
         const buildFn = descriptor._deferredBuild;
         if (typeof descriptor._clearDeferredState === 'function') {
@@ -3428,13 +3760,16 @@
         }
         compileOpts = {
           fallbackDescriptor: null,
-          onStart: () => {
-            if (pending.get(id) !== token) return { cancel: true };
+          onStart: (_ownerId, waiterCount) => {
+            const isOwnerAlive = pending.get(id) === token;
+            if (!isOwnerAlive && !(waiterCount > 1)) return { cancel: true };
             const built = buildFn();
             if (!built || built.cancel === true || !built.descriptor) {
               return { cancel: true };
             }
-            pinTokenForActiveCompile(handler, token);
+            if (isOwnerAlive) {
+              pinTokenForActiveCompile(handler, token);
+            }
             return built;
           },
           onSettle: () => {
@@ -3444,6 +3779,9 @@
             }
           },
         };
+        if (dedupeKey !== null) {
+          compileOpts.dedupeKey = dedupeKey;
+        }
       } else {
         // When queued behind active compiles, detach evictable pack GPUShaderModule handles from
         // the queued descriptor so ShaderModuleLru can evict cold modules down to <= 32 / <= 8 MB
@@ -3500,8 +3838,9 @@
 
         compileOpts = {
           fallbackDescriptor,
-          onStart: () => {
-            if (pending.get(id) !== token) return { cancel: true };
+          onStart: (_ownerId, waiterCount) => {
+            const isOwnerAlive = pending.get(id) === token;
+            if (!isOwnerAlive && !(waiterCount > 1)) return { cancel: true };
             if (detachedAny) {
               let waitA = null;
               let waitB = null;
@@ -3534,15 +3873,20 @@
               }
               if (waitA || waitB) {
                 return Promise.all([waitA || true, waitB || true]).then(([okA, okB]) => {
-                  if (!okA || !okB || pending.get(id) !== token) {
+                  const stillOwner = pending.get(id) === token;
+                  if (!okA || !okB || (!stillOwner && !(waiterCount > 1))) {
                     return { cancel: true };
                   }
-                  pinTokenForActiveCompile(handler, token);
+                  if (stillOwner) {
+                    pinTokenForActiveCompile(handler, token);
+                  }
                   return { descriptor, fallbackDescriptor };
                 });
               }
             }
-            pinTokenForActiveCompile(handler, token);
+            if (isOwnerAlive) {
+              pinTokenForActiveCompile(handler, token);
+            }
             return undefined;
           },
           onSettle: () => {
@@ -3552,6 +3896,9 @@
             }
           },
         };
+        if (dedupeKey !== null) {
+          compileOpts.dedupeKey = dedupeKey;
+        }
       }
     } else {
       // Legacy / custom mock asyncPipelineCache without lifecycle hooks: pin up front and unpin in
@@ -3792,6 +4139,12 @@
           stripIndexFormat,
           descriptorTemplate,
         });
+        _renderPipelineInstallMetaByObj.set(pipeline, {
+          descriptorTemplate,
+          autoLayoutRemap: Boolean(info.autoLayoutRemap),
+          interstagePatched: Boolean(info.interstagePatched),
+          wgslBindings: Array.isArray(info.wgslBindings) ? info.wgslBindings : [],
+        });
       }
       const pipeMetaEntry = {
         id,
@@ -3962,8 +4315,12 @@
       if (isDeferredLazyPackShaderEntry(csEntry)) {
         const layout = handler._layoutFor(layoutId);
         if (!layout) return false;
+        const deferredDedupeKey = shouldAutoDedupePipeline(handler, asyncCache, 'compute', csId, 0)
+          ? buildComputePipelineDedupeKey(handler, layout, csId, null, null)
+          : null;
         const deferredState = { fallbackDescriptor: null, info: null };
         const deferredDescriptor = {
+          _dedupeKey: deferredDedupeKey,
           _deferredBuild: () => {
             const built = buildComputePipelineState(handler, id, csId, layoutId);
             if (!built) return { cancel: true };
@@ -3987,8 +4344,38 @@
           deferredDescriptor,
           null,
           (pipeline, retried) => {
-            const inf = deferredState.info;
-            if (!inf) return;
+            let inf = deferredState.info;
+            if (!inf) {
+              const sharedMeta =
+                pipeline && typeof pipeline === 'object'
+                  ? _computePipelineInstallMetaByObj.get(pipeline) || null
+                  : null;
+              if (sharedMeta) {
+                const usedFallback = Boolean(retried && layoutId !== 0);
+                if (usedFallback) {
+                  handler._recordTelemetryWarningOnce(
+                    `async-auto-layout:compute:${id}:${layoutId}`,
+                    `compute pipeline ${id}: explicit layout ${layoutId} rejected by async compile; using layout:'auto'`
+                  );
+                }
+                handler._installComputePipeline(id, pipeline, {
+                  csId,
+                  layoutId,
+                  entryPoint: sharedMeta.entryPoint || DEFAULT_ENTRY_POINTS.compute,
+                  hasComputeAttr: Boolean(sharedMeta.hasComputeAttr),
+                  autoLayoutRemap: Boolean(sharedMeta.autoLayoutRemap || usedFallback),
+                  wgslBindings: Array.isArray(sharedMeta.wgslBindings)
+                    ? sharedMeta.wgslBindings
+                    : [],
+                  isSingleGroup0Layout: Boolean(sharedMeta.isSingleGroup0Layout),
+                });
+                return;
+              }
+              const builtNow = deferredDescriptor._deferredBuild();
+              if (!builtNow || builtNow.cancel === true) return;
+              inf = deferredState.info;
+              if (!inf) return;
+            }
             const usedFallback = retried && deferredState.fallbackDescriptor !== null;
             if (usedFallback) {
               handler._recordTelemetryWarningOnce(
@@ -4061,6 +4448,15 @@
       handler.telemetry.rootSigGroup0Layouts += 1;
     }
     handler.processor.computePipelines.set(id, pipeline);
+    if (pipeline && typeof pipeline === 'object') {
+      _computePipelineInstallMetaByObj.set(pipeline, {
+        entryPoint: info.entryPoint,
+        hasComputeAttr: Boolean(info.hasComputeAttr),
+        autoLayoutRemap: Boolean(info.autoLayoutRemap),
+        wgslBindings: Array.isArray(info.wgslBindings) ? info.wgslBindings : [],
+        isSingleGroup0Layout: Boolean(info.isSingleGroup0Layout),
+      });
+    }
     handler._invalidateRemappedBindGroupsForPipeline(id, true);
     handler.computePipelineMeta.set(id, {
       id,
@@ -4252,6 +4648,9 @@
     resolveShaderEntryPoint,
     ensureShaderModule,
     buildRenderPipelineDescriptor,
+    buildRenderPipelineDedupeKey,
+    buildDeferredRenderPipelineDedupeKey,
+    buildComputePipelineDedupeKey,
     hasNonKeepStencilOps,
     doesDepthStencilWriteStencil,
     buildVertexSlotMeta,

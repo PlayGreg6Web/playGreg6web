@@ -32,6 +32,8 @@ const DEFAULT_COMPILE_LATENCY_RING_SIZE = 128;
 const DEFAULT_MAX_QUARANTINED_PIPELINES = 512;
 const DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES = 4096;
 const DEFAULT_MAX_CACHED_PIPELINES = 2048;
+const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
+const DEFAULT_COMPUTE_STARVATION_MS = 500;
 const IGNORE_TOP_LEVEL_LABEL_OPTS = Object.freeze({ ignoreTopLevelLabel: true });
 
 const PIPELINE_FAILURE_REASON = Object.freeze({
@@ -658,6 +660,26 @@ function jobHasHigherPriority(a, b) {
   return a.priority > b.priority || (a.priority === b.priority && a.seq < b.seq);
 }
 
+function isFairComputeJob(job) {
+  return (
+    job.kind === PIPELINE_KIND.COMPUTE &&
+    job.priority >= DEFAULT_PIPELINE_PRIORITY.compute &&
+    job.priority < DEFAULT_PIPELINE_PRIORITY.render
+  );
+}
+
+function normalizeFairRenderQuota(value) {
+  if (value === 0) return 0;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE;
+}
+
+function normalizeComputeStarvationMs(value) {
+  if (value === 0) return 0;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_COMPUTE_STARVATION_MS;
+}
+
 class AsyncPipelineCache {
   /**
    * @param {{
@@ -665,6 +687,8 @@ class AsyncPipelineCache {
    *   maxConcurrent?: number,
    *   maxConcurrentCompiles?: number,
    *   prioritizeGraphics?: boolean,
+   *   maxConsecutiveRendersBeforeCompute?: number,
+   *   computeStarvationMs?: number,
    *   coalesceByDescriptor?: boolean,
    *   stallThresholdMs?: number,
    *   compileLatencyRingSize?: number,
@@ -681,6 +705,8 @@ class AsyncPipelineCache {
     maxConcurrent,
     maxConcurrentCompiles,
     prioritizeGraphics = true,
+    maxConsecutiveRendersBeforeCompute,
+    computeStarvationMs,
     coalesceByDescriptor = false,
     stallThresholdMs = DEFAULT_COMPILE_STALL_THRESHOLD_MS,
     compileLatencyRingSize,
@@ -719,6 +745,8 @@ class AsyncPipelineCache {
     }
     this._concurrencyLimit = this.maxConcurrent > 0 ? this.maxConcurrent : Infinity;
     this.prioritizeGraphics = prioritizeGraphics !== false;
+    this._maxConsecutiveRendersBeforeCompute = normalizeFairRenderQuota(maxConsecutiveRendersBeforeCompute);
+    this._computeStarvationMs = normalizeComputeStarvationMs(computeStarvationMs);
     this.coalesceByDescriptor = coalesceByDescriptor === true;
     this.stallThresholdMs = normalizeStallThresholdMs(stallThresholdMs);
     this._latencyRingSize = normalizeLatencyRingSize(
@@ -772,6 +800,8 @@ class AsyncPipelineCache {
     this._minPriorityHeap = [];
     this._queuedLaneCounts = createEmptyLaneCounts();
     this._queuedTierCounts = createEmptyTierCounts();
+    this._queuedFairComputeCount = 0;
+    this._consecutiveRenderDispatches = 0;
     this._nextSeq = 0;
     this._inFlight = 0;
     this._idleWaiters = [];
@@ -797,6 +827,7 @@ class AsyncPipelineCache {
     this._priorityPromotions = 0;
     this._queuedPromotions = 0;
     this._drawPreemptions = 0;
+    this._computeStarvationBoosts = 0;
     this._dedupedCount = 0;
     this._inFlightDedupedCount = 0;
     this._queuedDedupedCount = 0;
@@ -1186,6 +1217,9 @@ class AsyncPipelineCache {
     const job = entry.job;
     if (job) {
       job.ids.delete(id);
+      if (job._waiterSpecs !== null) {
+        job._waiterSpecs.delete(id);
+      }
       if (job.ids.size === 0 && !job.started) {
         this._removeQueuedJob(job);
         if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
@@ -1193,6 +1227,21 @@ class AsyncPipelineCache {
         }
         this._finishJobLifecycle(job);
         this._checkIdle();
+      } else if (job.ids.size > 0 && !job.started && job.ownerId === id) {
+        const nextOwnerId = job.ids.values().next().value;
+        job.ownerId = nextOwnerId;
+        if (job._waiterSpecs !== null) {
+          const nextSpec = job._waiterSpecs.get(nextOwnerId);
+          job._waiterSpecs.delete(nextOwnerId);
+          if (nextSpec) {
+            job.descriptor = nextSpec.descriptor;
+            if (nextSpec.fallbackDescriptor) {
+              job.fallbackDescriptor = nextSpec.fallbackDescriptor;
+            }
+            job.onStart = nextSpec.onStart;
+            job.onSettle = nextSpec.onSettle;
+          }
+        }
       }
     }
     if (entry.state === PIPELINE_STATUS.PENDING) {
@@ -1239,6 +1288,8 @@ class AsyncPipelineCache {
     this._minPriorityHeap.length = 0;
     this._queuedLaneCounts = createEmptyLaneCounts();
     this._queuedTierCounts = createEmptyTierCounts();
+    this._queuedFairComputeCount = 0;
+    this._consecutiveRenderDispatches = 0;
     this._inFlight = 0;
     this.device = newDevice;
     for (const job of jobsToFinish) {
@@ -1307,6 +1358,7 @@ class AsyncPipelineCache {
     this._priorityPromotions = 0;
     this._queuedPromotions = 0;
     this._drawPreemptions = 0;
+    this._computeStarvationBoosts = 0;
     this._dedupedCount = 0;
     this._inFlightDedupedCount = 0;
     this._queuedDedupedCount = 0;
@@ -1366,6 +1418,7 @@ class AsyncPipelineCache {
       compileStallCount: { value: this._stallCount, enumerable: false, configurable: true },
       promotedCount: { value: this._queuedPromotions, enumerable: false, configurable: true },
       drawPreemptions: { value: this._drawPreemptions, enumerable: false, configurable: true },
+      computeStarvationBoosts: { value: this._computeStarvationBoosts, enumerable: false, configurable: true },
       dedupedCount: { value: this._dedupedCount, enumerable: false, configurable: true },
       completedCount: { value: this._stats.compiled, enumerable: false, configurable: true },
       failedCount: { value: this._stats.failed, enumerable: false, configurable: true },
@@ -1417,6 +1470,7 @@ class AsyncPipelineCache {
       promotedCount: this._queuedPromotions,
       priorityPromotions: this._priorityPromotions,
       drawPreemptions: this._drawPreemptions,
+      computeStarvationBoosts: this._computeStarvationBoosts,
       dedupedCount: this._dedupedCount,
       coalescedCompiles: this._coalescedCompiles,
       inFlightDedupedCount: this._inFlightDedupedCount,
@@ -1657,7 +1711,7 @@ class AsyncPipelineCache {
         this._dedupedCount += 1;
         if (shared.done) {
           this._touchCompletedDedupe(dedupeMapKey);
-          this._finishReady(entry, shared.pipeline, true, false, false);
+          this._finishReady(entry, shared.pipeline, true, false, Boolean(shared.retried));
         } else {
           this._coalescedCompiles += 1;
           entry.job = shared;
@@ -1669,6 +1723,17 @@ class AsyncPipelineCache {
             this._queuedDedupedCount += 1;
             if (!shared.fallbackDescriptor && fallbackDescriptor) {
               shared.fallbackDescriptor = fallbackDescriptor;
+            }
+            if (descriptor || fallbackDescriptor || onStart || onSettle) {
+              if (shared._waiterSpecs === null) {
+                shared._waiterSpecs = new Map();
+              }
+              shared._waiterSpecs.set(id, {
+                descriptor,
+                fallbackDescriptor,
+                onStart,
+                onSettle,
+              });
             }
             if (this._promoteQueuedJob(shared, priority) && isDrawnDemand) {
               this._drawPreemptions += 1;
@@ -1697,6 +1762,7 @@ class AsyncPipelineCache {
       retried: false,
       onStart,
       onSettle,
+      _waiterSpecs: null,
       _lifecycleFinished: false,
       _heapIndex: -1,
     };
@@ -1828,6 +1894,9 @@ class AsyncPipelineCache {
       this._heapSiftDown(0);
     }
     this._trackQueuedPriorityRemove(top.priority);
+    if (isFairComputeJob(top) && this._queuedFairComputeCount > 0) {
+      this._queuedFairComputeCount -= 1;
+    }
     if (heap.length === 0) {
       this._minPriorityHeap.length = 0;
     }
@@ -1851,6 +1920,9 @@ class AsyncPipelineCache {
       }
     }
     this._trackQueuedPriorityRemove(job.priority);
+    if (isFairComputeJob(job) && this._queuedFairComputeCount > 0) {
+      this._queuedFairComputeCount -= 1;
+    }
     if (heap.length === 0) {
       this._minPriorityHeap.length = 0;
     }
@@ -1864,6 +1936,9 @@ class AsyncPipelineCache {
     job._heapIndex = idx;
     this._heapSiftUp(idx);
     this._trackQueuedPriorityAdd(job.priority);
+    if (isFairComputeJob(job)) {
+      this._queuedFairComputeCount += 1;
+    }
     if (promotedAhead) {
       this._priorityPromotions += 1;
       if (job.drawn) {
@@ -1879,13 +1954,71 @@ class AsyncPipelineCache {
     if (!job || job.started || !hasFinitePriority(newPriority) || newPriority <= job.priority) return false;
     const currentIndex = job._heapIndex;
     if (currentIndex < 0 || currentIndex >= this._queue.length || this._queue[currentIndex] !== job) return false;
+    const wasFairCompute = isFairComputeJob(job);
     this._trackQueuedPriorityRemove(job.priority);
     job.priority = newPriority;
     this._trackQueuedPriorityAdd(newPriority);
+    const isNowFairCompute = isFairComputeJob(job);
+    if (wasFairCompute !== isNowFairCompute) {
+      this._queuedFairComputeCount += isNowFairCompute ? 1 : -1;
+      if (this._queuedFairComputeCount < 0) this._queuedFairComputeCount = 0;
+    }
     this._heapSiftUp(currentIndex);
     this._priorityPromotions += 1;
     this._queuedPromotions += 1;
     return true;
+  }
+
+  _pickNextJob() {
+    const heap = this._queue;
+    if (heap.length === 0) return null;
+    if (this.prioritizeGraphics && this._queuedFairComputeCount > 0) {
+      const top = heap[0];
+      if (
+        top &&
+        top.kind === PIPELINE_KIND.RENDER &&
+        top.priority <= DEFAULT_PIPELINE_PRIORITY.render
+      ) {
+        const quotaReached =
+          this._maxConsecutiveRendersBeforeCompute > 0 &&
+          this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute;
+        const canAgeBoost = !quotaReached && this._computeStarvationMs > 0;
+        if (quotaReached || canAgeBoost) {
+          const now = canAgeBoost ? this._now() : 0;
+          let bestCompute = null;
+          for (let i = 0; i < heap.length; i += 1) {
+            const cand = heap[i];
+            if (!isFairComputeJob(cand)) continue;
+            if (!quotaReached && (now - cand.enqueuedAtMs) < this._computeStarvationMs) {
+              continue;
+            }
+            if (bestCompute === null || jobHasHigherPriority(cand, bestCompute)) {
+              bestCompute = cand;
+            }
+          }
+          if (bestCompute !== null) {
+            this._removeQueuedJob(bestCompute);
+            this._consecutiveRenderDispatches = 0;
+            this._computeStarvationBoosts += 1;
+            return bestCompute;
+          }
+        }
+      }
+    }
+    const job = this._heapPop();
+    if (job) {
+      if (job.kind === PIPELINE_KIND.COMPUTE) {
+        this._consecutiveRenderDispatches = 0;
+      } else if (
+        this.prioritizeGraphics &&
+        this._queuedFairComputeCount > 0 &&
+        job.kind === PIPELINE_KIND.RENDER &&
+        job.priority <= DEFAULT_PIPELINE_PRIORITY.render
+      ) {
+        this._consecutiveRenderDispatches += 1;
+      }
+    }
+    return job;
   }
 
   _getQueuedLaneBreakdown() {
@@ -1977,7 +2110,7 @@ class AsyncPipelineCache {
     }
   }
 
-  _setCompletedDedupe(dedupeMapKey, kind, pipeline) {
+  _setCompletedDedupe(dedupeMapKey, kind, pipeline, retried = false) {
     if (this._maxCompletedDedupeEntries === 0) {
       const existing = this._dedupe.get(dedupeMapKey);
       if (existing && !existing.done) {
@@ -1985,7 +2118,7 @@ class AsyncPipelineCache {
       }
       return;
     }
-    this._dedupe.set(dedupeMapKey, { kind, done: true, pipeline, refCount: 0 });
+    this._dedupe.set(dedupeMapKey, { kind, done: true, pipeline, retried: Boolean(retried), refCount: 0 });
     if (this._completedDedupeMruKey !== dedupeMapKey) {
       this._completedDedupeKeys.delete(dedupeMapKey);
       this._completedDedupeKeys.add(dedupeMapKey);
@@ -2011,6 +2144,7 @@ class AsyncPipelineCache {
     job._lifecycleFinished = true;
     job.descriptor = null;
     job.fallbackDescriptor = null;
+    job._waiterSpecs = null;
     const onSettle = job.onSettle;
     job.onStart = null;
     job.onSettle = null;
@@ -2038,7 +2172,7 @@ class AsyncPipelineCache {
         job.onStart = null;
         let startRes;
         try {
-          startRes = startHook(job.ownerId);
+          startRes = startHook(job.ownerId, job.ids.size);
         } catch (err) {
           this._completeJob(job, null, toError(err), true);
           return;
@@ -2080,7 +2214,7 @@ class AsyncPipelineCache {
         error = new Error(`AsyncPipelineCache: ${methods.sync} returned no pipeline`);
       }
       if (!error && job.dedupeMapKey !== null) {
-        this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline);
+        this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline, job.retried);
       }
       this._completeJob(job, pipeline, error, true);
     } finally {
@@ -2090,7 +2224,8 @@ class AsyncPipelineCache {
 
   _pump() {
     while (this._inFlight < this._concurrencyLimit && this._queue.length > 0) {
-      const job = this._heapPop();
+      const job = this._pickNextJob();
+      if (!job) break;
       job.started = true;
       job.startedAtMs = this._now();
       const queueWaitMs = Math.max(0, job.startedAtMs - job.enqueuedAtMs);
@@ -2108,7 +2243,7 @@ class AsyncPipelineCache {
         job.onStart = null;
         let startRes;
         try {
-          startRes = startHook(job.ownerId);
+          startRes = startHook(job.ownerId, job.ids.size);
         } catch (err) {
           this._onSettled(job, null, toError(err));
           continue;
@@ -2316,7 +2451,7 @@ class AsyncPipelineCache {
       }
       if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
         if (error || job.ids.size === 0) this._dedupe.delete(job.dedupeMapKey);
-        else this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline);
+        else this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline, job.retried);
       }
       this._completeJob(job, pipeline, error, false);
     } catch (err) {
@@ -2672,6 +2807,8 @@ const exportedApi = {
   DEFAULT_MAX_QUARANTINED_PIPELINES,
   DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES,
   DEFAULT_MAX_CACHED_PIPELINES,
+  DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE,
+  DEFAULT_COMPUTE_STARVATION_MS,
   PIPELINE_KIND,
   PIPELINE_PRIORITY_LANE,
   PIPELINE_PRIORITY_TIER,

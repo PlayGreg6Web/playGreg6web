@@ -1149,4 +1149,269 @@ test('#2419/#663 Dual compatibility: classic Web Worker VM exposes new pass-comp
   assert.equal(ctx.PlayGta6PipelinePacketCodec.MAX_PASS_COMPATIBLE_PIPELINE_VARIANTS, 256);
   assert.equal(ctx.PlayGta6AsyncPipelineCache.AsyncPipelineCache.prototype._supportsCompileLifecycleHooks, true);
   assert.equal(typeof ctx.PlayGta6ShaderModuleLru.pinProcessorShaderIds, 'function');
+  assert.equal(typeof ctx.PlayGta6PipelinePacketCodec.buildRenderPipelineDedupeKey, 'function');
+  assert.equal(typeof ctx.PlayGta6PipelinePacketCodec.buildDeferredRenderPipelineDedupeKey, 'function');
+  assert.equal(typeof ctx.PlayGta6PipelinePacketCodec.buildComputePipelineDedupeKey, 'function');
+});
+
+// =============================================================================
+// 8. Chrome Iter 18 (#2419/#663): Structural dedupeKey eliminates 58x duplicate depth-only compiles
+//    across eager + deferred + post-completion phases, propagates fallback retried flag, and is zero-alloc
+// =============================================================================
+
+test('#2419/#663 Chrome Iter 18 dedupe: 58 duplicate depth-only pack render pipelines (32x + 18x + 8x) compile ONLY 3 times and install every guest ID', async () => {
+  const HASH_A = 0xaa24f48bea396751n;
+  const HASH_B = 0x9e9ed8a186a9c572n;
+  const HASH_C = 0xdfa62d57cf177929n;
+  const makeDepthVs = (tag) =>
+    `@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i + ${tag}u), 0.0, 0.0, 1.0); }\n`;
+
+  const packCache = new WgslPackCache();
+  packCache.loadPackBuffer(
+    buildWgslPackBuffer([
+      { hash: HASH_A, stage: SHADER_STAGE.VERTEX, wgsl: makeDepthVs(1) },
+      { hash: HASH_B, stage: SHADER_STAGE.VERTEX, wgsl: makeDepthVs(2) },
+      { hash: HASH_C, stage: SHADER_STAGE.VERTEX, wgsl: makeDepthVs(3) },
+    ]),
+    'iter18-depth-only.wgsl.pack'
+  );
+
+  const gpu = createMockWebGpu({ asyncControlled: true });
+  const asyncCache = new AsyncPipelineCache({ device: gpu.device, maxConcurrentCompiles: 2 });
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'rgba8unorm',
+    wgslPackCache: packCache,
+    asyncPipelineCache: asyncCache,
+    lazyShaderCompile: 'pack',
+    maxLivePackShaderModules: 32,
+  });
+  const handler = installRenderStatePackets(processor);
+
+  // Register shader IDs (including TWO distinct guest shader IDs pointing to HASH_A to verify hash-level dedupe!).
+  const pkts = [
+    createShaderPacket(101, 0, formatHashHex(HASH_A)),
+    createShaderPacket(102, 0, formatHashHex(HASH_A)),
+    createShaderPacket(103, 0, formatHashHex(HASH_B)),
+    createShaderPacket(104, 0, formatHashHex(HASH_C)),
+  ];
+
+  // Submit 32x HASH_A (alternating shader IDs 101 and 102), 18x HASH_B, 8x HASH_C = 58 depth-only pipelines.
+  const idsA = [];
+  const idsB = [];
+  const idsC = [];
+  let nextPipeId = 1000;
+  for (let i = 0; i < 32; i += 1) {
+    const pid = nextPipeId++;
+    idsA.push(pid);
+    pkts.push(
+      createRenderPipeline2Packet({
+        id: pid,
+        vsId: i % 2 === 0 ? 101 : 102,
+        fsId: 0,
+        layoutId: 0,
+        targets: [],
+        depthFormat: FMT.DEPTH32_FLOAT,
+        depthWrite: true,
+        depthCompare: 2, // less
+      })
+    );
+  }
+  for (let i = 0; i < 18; i += 1) {
+    const pid = nextPipeId++;
+    idsB.push(pid);
+    pkts.push(
+      createRenderPipeline2Packet({
+        id: pid,
+        vsId: 103,
+        fsId: 0,
+        layoutId: 0,
+        targets: [],
+        depthFormat: FMT.DEPTH32_FLOAT,
+        depthWrite: true,
+        depthCompare: 2,
+      })
+    );
+  }
+  for (let i = 0; i < 8; i += 1) {
+    const pid = nextPipeId++;
+    idsC.push(pid);
+    pkts.push(
+      createRenderPipeline2Packet({
+        id: pid,
+        vsId: 104,
+        fsId: 0,
+        layoutId: 0,
+        targets: [],
+        depthFormat: FMT.DEPTH32_FLOAT,
+        depthWrite: true,
+        depthCompare: 2,
+      })
+    );
+  }
+  // Plus 1 structurally DIFFERENT depth-only pipeline (different depthCompare = 6 'greater-equal') -> must NOT collide!
+  const distinctId = nextPipeId++;
+  pkts.push(
+    createRenderPipeline2Packet({
+      id: distinctId,
+      vsId: 101,
+      fsId: 0,
+      layoutId: 0,
+      targets: [],
+      depthFormat: FMT.DEPTH32_FLOAT,
+      depthWrite: true,
+      depthCompare: 6,
+    })
+  );
+
+  // Spy on JSON.stringify and Object.keys during packet execution to enforce zero-alloc structural dedupeKey!
+  const origStringify = JSON.stringify;
+  const origKeys = Object.keys;
+  let stringifyCalls = 0;
+  let keysCalls = 0;
+  JSON.stringify = (...args) => {
+    stringifyCalls += 1;
+    return origStringify(...args);
+  };
+  Object.keys = (...args) => {
+    keysCalls += 1;
+    return origKeys(...args);
+  };
+  try {
+    processor.executeCommandBuffer(concat(...pkts));
+  } finally {
+    JSON.stringify = origStringify;
+    Object.keys = origKeys;
+  }
+  assert.equal(handler.stats.errors, 0, handler.lastError);
+  assert.equal(stringifyCalls, 0, 'structural dedupeKey construction must not call JSON.stringify');
+  assert.equal(keysCalls, 0, 'structural dedupeKey construction must not call Object.keys');
+
+  // Drain all async compiles cleanly (cap=2: 2 in flight + 2 queued = 4 total compiles instead of 59!).
+  let idx = 0;
+  while (idx < gpu.pendingAsync.length) {
+    const end = gpu.pendingAsync.length;
+    for (let i = idx; i < end; i += 1) {
+      gpu.pendingAsync[i].resolve(gpu.pendingAsync[i].pipeline);
+    }
+    idx = end;
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  await asyncCache.whenIdle();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(
+    gpu.calls.createRenderPipelineAsync.length,
+    4,
+    '58 duplicate depth-only pipelines + 1 distinct variant must compile ONLY 4 times total'
+  );
+  assert.equal(processor.pipelines.size, 59, 'every single guest pipelineId must be installed');
+
+  // Verify shared GPURenderPipeline object identity per group and distinctness across groups.
+  const pipeA = processor.pipelines.get(idsA[0]);
+  const pipeB = processor.pipelines.get(idsB[0]);
+  const pipeC = processor.pipelines.get(idsC[0]);
+  const pipeDistinct = processor.pipelines.get(distinctId);
+  assert.ok(pipeA && pipeB && pipeC && pipeDistinct);
+  assert.notStrictEqual(pipeA, pipeB);
+  assert.notStrictEqual(pipeB, pipeC);
+  assert.notStrictEqual(pipeA, pipeDistinct, 'different depthCompare must never collide');
+
+  for (const pid of idsA) {
+    assert.strictEqual(processor.pipelines.get(pid), pipeA);
+    assert.ok(processor._pipelineMeta.has(pid));
+  }
+  for (const pid of idsB) {
+    assert.strictEqual(processor.pipelines.get(pid), pipeB);
+    assert.ok(processor._pipelineMeta.has(pid));
+  }
+  for (const pid of idsC) {
+    assert.strictEqual(processor.pipelines.get(pid), pipeC);
+    assert.ok(processor._pipelineMeta.has(pid));
+  }
+
+  // Post-completion duplicate arrives later -> reuses pipeA synchronously with ZERO extra compiles!
+  const lateId = nextPipeId++;
+  processor.executeCommandBuffer(
+    createRenderPipeline2Packet({
+      id: lateId,
+      vsId: 102,
+      fsId: 0,
+      layoutId: 0,
+      targets: [],
+      depthFormat: FMT.DEPTH32_FLOAT,
+      depthWrite: true,
+      depthCompare: 2,
+    })
+  );
+  await asyncCache.whenIdle();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(gpu.calls.createRenderPipelineAsync.length, 4, 'post-completion duplicate must not recompile');
+  assert.strictEqual(processor.pipelines.get(lateId), pipeA);
+  assert.ok(processor._pipelineMeta.has(lateId));
+  assert.equal(processor.getShaderModuleLruStats().pinnedCount, 0);
+
+  processor.destroy();
+});
+
+test('#2419/#663 Coalesced pack compute pipelines: deferred waiters + post-completion hits share 1 compile and propagate layout:auto retry', async () => {
+  const HASH_CS = 0x2a1ffadf3d3ca3a7n;
+  const CS_WGSL = `@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n@compute @workgroup_size(1) fn cs_main() { b[0] = 7u; }\n`;
+
+  const packCache = new WgslPackCache();
+  packCache.loadPackBuffer(
+    buildWgslPackBuffer([{ hash: HASH_CS, stage: SHADER_STAGE.COMPUTE, wgsl: CS_WGSL }]),
+    'iter18-compute-dedupe.wgsl.pack'
+  );
+
+  const gpu = createMockWebGpu({ asyncControlled: true });
+  const asyncCache = new AsyncPipelineCache({ device: gpu.device, maxConcurrentCompiles: 1 });
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'rgba8unorm',
+    wgslPackCache: packCache,
+    asyncPipelineCache: asyncCache,
+    lazyShaderCompile: 'pack',
+  });
+  const handler = installRenderStatePackets(processor);
+
+  // Submit 4 identical pack compute pipelines with explicit layoutId=2 (1 in-flight + 3 coalesced).
+  processor.executeCommandBuffer(
+    concat(
+      bindGroupLayoutPacket(1, [{ binding: 0, visibility: 4, type: 0, subtype: 1 }]),
+      pipelineLayoutPacket(2, [1]),
+      createShaderPacket(50, 2, formatHashHex(HASH_CS)),
+      createComputePipeline2Packet(500, 50, 2),
+      createComputePipeline2Packet(501, 50, 2),
+      createComputePipeline2Packet(502, 50, 2),
+      createComputePipeline2Packet(503, 50, 2)
+    )
+  );
+  assert.equal(handler.stats.errors, 0, handler.lastError);
+  assert.equal(gpu.calls.createComputePipelineAsync.length, 1, '4 identical compute pipelines must launch 1 compile');
+
+  // Reject explicit layout -> AsyncPipelineCache retries ONCE with layout:'auto'!
+  gpu.pendingAsync[0].reject(new Error('GPUValidationError: explicit layout mismatch'));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(gpu.calls.createComputePipelineAsync.length, 2);
+  assert.equal(gpu.calls.createComputePipelineAsync[1].desc.layout, 'auto');
+
+  gpu.pendingAsync[1].resolve(gpu.pendingAsync[1].pipeline);
+  await asyncCache.whenIdle();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Late 5th identical compute pipeline arrives AFTER completion -> must reuse & propagate autoLayoutRemap!
+  processor.executeCommandBuffer(createComputePipeline2Packet(504, 50, 2));
+  await asyncCache.whenIdle();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(gpu.calls.createComputePipelineAsync.length, 2, 'zero extra compiles for all 5 identical compute pipelines');
+  const sharedPipe = gpu.pendingAsync[1].pipeline;
+  for (const pid of [500, 501, 502, 503, 504]) {
+    assert.strictEqual(processor.computePipelines.get(pid), sharedPipe);
+    const meta = handler.computePipelineMeta.get(pid);
+    assert.ok(meta, `computePipelineMeta must be recorded for ${pid}`);
+    assert.equal(meta.autoLayoutRemap, true, `retried layout:auto flag must propagate to coalesced waiter ${pid}`);
+  }
+  assert.equal(processor.getShaderModuleLruStats().pinnedCount, 0);
+
+  processor.destroy();
 });
