@@ -163,7 +163,11 @@ int main() {
         if (t != nullptr) {
             const size_t audio = static_cast<size_t>(HostAllocTag::Audio);
             const int64_t before = t->tag_totals(audio).live;
+            // The vector's own buffer is allocated before the scope: grown inside it, the live (capacity-16) buffer
+            // is an Audio-tagged allocation that the sampler records about once per 1000 runs, and it outlives
+            // blocks.clear(), so the "freed blocks leave the tag" check saw its weight.
             std::vector<std::unique_ptr<char[]>> blocks;
+            blocks.reserve(16);
             {
                 HostAllocTagScope scope(HostAllocTag::Audio);
                 for (int i = 0; i < 16; ++i) blocks.emplace_back(new char[size_t{4} << 20]);  // above the sampling gap: all recorded

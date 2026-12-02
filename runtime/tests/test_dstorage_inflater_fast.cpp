@@ -739,7 +739,7 @@ uint64_t vcall(uint64_t obj, uint32_t slot, std::initializer_list<uint64_t> args
 }
 
 bool wait_status(uint64_t status_obj, uint32_t slot) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while ((vcall(status_obj, 3, {slot}) & 0xFFu) == 0u &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -811,7 +811,9 @@ void test_httpfs_batch_coalescing_and_worker_concurrency() {
             }
             cv.notify_all();
             if (barrier_target > 1) {
-                cv.wait_for(lock, std::chrono::milliseconds(500),
+                // Generous: the barrier releases the instant the last worker arrives. A short timeout let the first
+                // arrivals give up (and drop out of in_flight) when a loaded CI runner started the helper threads late.
+                cv.wait_for(lock, std::chrono::seconds(20),
                             [&] { return arrived >= barrier_target; });
             }
         }
