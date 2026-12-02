@@ -226,6 +226,11 @@ Each run gets a unique name (`play-local-YYYYMMDD-HHMMSS`, override with `-Name`
   work/splash.wgsl.pack`) and pass `-ShaderPack` or set `PLAYGTA6_SHADER_PACK`.
 - The title waits on its first (calibration) screen and the keyboard may not get past it. Keep the default
   `-InputScript calibration-skip` (do not pass `-InputScript none`).
+- Stuck on the COPYRIGHT text page (BACK (B) in the corner, 60 fps, nothing else moves): `calibration-skip` only
+  presses A. On a profile without a save (fresh or new `--user-data-dir`), the setup screens and LEGAL NOTICES
+  appear, A opens the Copyright row and only B leaves it. A profile whose IndexedDB `/userdata` save has already
+  accepted the terms skips these screens, which is why the same command reaches the world on one machine and not on
+  another. On a fresh profile use `-InputScript chrome-to-ingame`.
 
 A shader pack is required to see anything: without a pack the panel shows "Shader Packs: 0 packs" and every draw is dropped.
 Build one with `playgta6-shaders pack-rdna2 --max-wgsl-bytes 262144` plus `tools/stage_reflection_sidecar.py` (see the build recipe below); the `.reflect.json` sidecar is staged next to the pack.
