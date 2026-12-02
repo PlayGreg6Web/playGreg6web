@@ -8,6 +8,7 @@
 
 import { formatBytes, SNAPSHOT_FORMAT } from '../storage/storage_manager.js';
 import { SESSION_STATE } from '../runtime/session_controller.js';
+import { ViewportUxController } from './viewport_ux.js';
 import {
   AUDIO_OUTPUT_STATE,
   BOOT_MODE,
@@ -576,6 +577,11 @@ export class HudController {
       staleBuildBadge = null,
       staleBuildBadgeEl = null,
       visible = true,
+      collapsed = false,
+      skipHiddenDomWrites = false,
+      viewport = null,
+      viewportCanvas = null,
+      viewportOptions = null,
       scriptedInputPreset = null,
       staleBuildWarning = null,
       gpuAdapter = null,
@@ -657,6 +663,9 @@ export class HudController {
       shaderPackStaleWarning: null,
     });
     this._visible = visible !== undefined ? Boolean(visible) : true;
+    this._collapsed = Boolean(collapsed);
+    this._skipHiddenDomWrites = Boolean(skipHiddenDomWrites);
+    this._viewportUx = null;
     this._scriptedInputPreset = sanitizeScriptedInputPreset(scriptedInputPreset);
     this._toggleKeyBinding = null;
     this._exportingMissingShaders = false;
@@ -772,6 +781,7 @@ export class HudController {
     this._lastRenderTimestampMs = null;
     this._renderDirty = false;
     this._hiddenRenderDeferred = false;
+    this._collapsedRenderDeferred = false;
     this._diagnosticsRenderDeferred = false;
     this._renderCount = 0;
     this._throttledRenders = 0;
@@ -818,6 +828,13 @@ export class HudController {
     this._attachHudLogObserver();
     this._attachHudMetricsObserver();
     this._attachHudStatusObserver();
+
+    const initialViewportCanvas =
+      (viewportCanvas && typeof viewportCanvas === 'object' ? viewportCanvas : null) ||
+      (viewport && typeof viewport === 'object' ? viewport : null);
+    if (initialViewportCanvas) {
+      this.bindViewport(initialViewportCanvas, isPlainObject(viewportOptions) ? viewportOptions : {});
+    }
   }
 
   get isExportingMissingShaders() {
@@ -3488,11 +3505,17 @@ export class HudController {
       }
     }
 
-    this._renderBootDiagnostics({
-      updateHudStatus: false,
-      force: true,
-      recordRenderTimestamp: false,
-    });
+    if (!this._visible && this._skipHiddenDomWrites) {
+      this._renderVisibility();
+      this._hiddenRenderDeferred = true;
+      this._renderDirty = true;
+    } else {
+      this._renderBootDiagnostics({
+        updateHudStatus: false,
+        force: true,
+        recordRenderTimestamp: false,
+      });
+    }
 
     let active = true;
     return () => {
@@ -3835,6 +3858,13 @@ export class HudController {
     const skipStatusReturn = opts.skipStatusReturn === true;
     const nowMs = this._safeNowMs();
     const hidden = !this._visible;
+    if (hidden && this._skipHiddenDomWrites && !force) {
+      this._renderDirty = true;
+      this._hiddenRenderDeferred = true;
+      this._throttledRenders += 1;
+      return skipStatusReturn ? null : this.getBootStatus();
+    }
+
     const effectiveMinIntervalMs = hidden
       ? Math.max(this._minRenderIntervalMs, HIDDEN_HUD_MIN_RENDER_INTERVAL_MS)
       : this._minRenderIntervalMs;
@@ -3866,6 +3896,11 @@ export class HudController {
     const domStats = this._domWriteStats;
 
     if (hidden) {
+      if (this._skipHiddenDomWrites) {
+        this._hiddenRenderDeferred = true;
+        this._renderVisibility();
+        return status;
+      }
       // HUD is hidden (e.g. ?hideHud=1 or F3): skip visual-only DOM sections/tooltips and
       // update only the core telemetry text/data attributes inspected by run_browser_boot.py.
       this._hiddenRenderDeferred = true;
@@ -3931,6 +3966,36 @@ export class HudController {
     }
 
     this._hiddenRenderDeferred = false;
+
+    const collapsed = this._isHudCollapsed();
+    if (collapsed && !force) {
+      // HUD is collapsed (#hud.collapsed hides #hud-body via display:none):
+      // update only the visible header-bar pills and skip ~35 hidden #hud-body DOM writes.
+      this._collapsedRenderDeferred = true;
+      if (els.bootModeBadge) {
+        safeSetText(els.bootModeBadge, status.badgeText, domStats);
+        safeSetDataset(els.bootModeBadge, 'bootMode', status.bootMode, domStats);
+        safeSetDataset(els.bootModeBadge, 'state', status.badgeState, domStats);
+        safeSetTitle(els.bootModeBadge, status.statusText, domStats);
+        safeSetAttribute(els.bootModeBadge, 'aria-label', `Boot mode: ${status.badgeText}`, domStats);
+      }
+      if (els.pillFpsEl) {
+        safeSetText(els.pillFpsEl, `${formatFpsDisplay(status.fps)} fps`, domStats);
+      }
+      this._renderVisibility();
+      this._renderScriptedInputBadge();
+      this._renderStaleBuildBadge();
+      if (
+        opts.updateHudStatus === true &&
+        this._hud &&
+        typeof this._hud.setStatus === 'function'
+      ) {
+        this._setHudStatus(status.statusText, status.statusLevel);
+      }
+      return status;
+    }
+
+    this._collapsedRenderDeferred = false;
 
     if (els.bootModeBadge) {
       safeSetText(els.bootModeBadge, status.badgeText, domStats);
@@ -4856,7 +4921,12 @@ export class HudController {
       wasmStaleWarning: wasmWarn,
       shaderPackStaleWarning: shaderWarn,
     });
-    this._renderStaleBuildBadge();
+    if (!this._visible) {
+      this._hiddenRenderDeferred = true;
+      this._renderDirty = true;
+    } else {
+      this._renderStaleBuildBadge();
+    }
     return this.getStaleBuildStatus();
   }
 
@@ -4977,6 +5047,7 @@ export class HudController {
         }
       }
       if (becameVisible && (this._hiddenRenderDeferred || this._renderDirty)) {
+        this._renderStaleBuildBadge();
         this._renderBootDiagnostics({ updateHudStatus: false, force: true, skipStatusReturn: true });
       }
       if (this._hud && typeof this._hud.setVisible === 'function') {
@@ -5011,6 +5082,218 @@ export class HudController {
    */
   toggleVisibility() {
     return this.toggleVisible();
+  }
+
+  /**
+   * Zero-layout-read check for whether `#hud` is currently collapsed (`#hud.collapsed`).
+   *
+   * @returns {boolean}
+   */
+  _isHudCollapsed() {
+    if (this._collapsed) {
+      return true;
+    }
+    const rootEl = this._getHudRootElement();
+    if (!rootEl || typeof rootEl !== 'object') {
+      return false;
+    }
+    try {
+      if (rootEl.classList && typeof rootEl.classList.contains === 'function') {
+        return Boolean(rootEl.classList.contains('collapsed'));
+      }
+      if (typeof rootEl.className === 'string' && rootEl.className.length > 0) {
+        return /(?:^|\s)collapsed(?:\s|$)/.test(rootEl.className);
+      }
+    } catch {
+      // Ignore read errors on mock elements.
+    }
+    return false;
+  }
+
+  /**
+   * Returns whether the HUD panel is currently collapsed.
+   *
+   * @returns {boolean}
+   */
+  isCollapsed() {
+    return this._isHudCollapsed();
+  }
+
+  /**
+   * Sets collapsed HUD state (hiding `#hud-body` while keeping header pills live).
+   * Uncollapsing flushes any deferred `#hud-body` telemetry writes immediately.
+   *
+   * @param {boolean} collapsed
+   * @returns {boolean}
+   */
+  setCollapsed(collapsed) {
+    if (this._destroyed) {
+      return this._isHudCollapsed();
+    }
+    const nextCollapsed = Boolean(collapsed);
+    const wasCollapsed = this._isHudCollapsed();
+    this._collapsed = nextCollapsed;
+    const rootEl = this._getHudRootElement();
+    if (rootEl && rootEl.classList && typeof rootEl.classList.toggle === 'function') {
+      try {
+        rootEl.classList.toggle('collapsed', nextCollapsed);
+      } catch {
+        // Ignore mock classList errors.
+      }
+    }
+    if (!nextCollapsed && (wasCollapsed || this._collapsedRenderDeferred || this._renderDirty)) {
+      this._collapsedRenderDeferred = false;
+      if (this._visible) {
+        this._renderBootDiagnostics({ updateHudStatus: false, force: true, skipStatusReturn: true });
+      }
+    }
+    return this._isHudCollapsed();
+  }
+
+  /**
+   * Returns whether strict zero-DOM-write capture mode is active while hidden (`?hud=0`).
+   *
+   * @returns {boolean}
+   */
+  getSkipHiddenDomWrites() {
+    return this._skipHiddenDomWrites;
+  }
+
+  /**
+   * Enables or disables strict zero-DOM-write mode while hidden (e.g. `?hud=0` capture).
+   *
+   * @param {boolean} skip
+   * @returns {boolean}
+   */
+  setSkipHiddenDomWrites(skip) {
+    this._skipHiddenDomWrites = Boolean(skip);
+    return this._skipHiddenDomWrites;
+  }
+
+  /**
+   * Binds a 3D gameplay `<canvas>` viewport to `ViewportUxController` for safe
+   * user-gesture AudioContext unlock, Pointer Lock camera look (never swallowing Escape),
+   * and Fullscreen transitions without ever modifying canvas resolution or DPR.
+   *
+   * @param {object} canvas
+   * @param {object} [options]
+   * @returns {() => void} Idempotent unbind function.
+   */
+  bindViewport(canvas, options = {}) {
+    if (this._destroyed || !canvas || typeof canvas !== 'object') {
+      return () => {};
+    }
+    this.unbindViewport();
+    const opts = isPlainObject(options) ? options : {};
+    const appUnlock =
+      !opts.unlockAudio && this._app && typeof this._app.unlockAudio === 'function'
+        ? (source) => this._app.unlockAudio(source)
+        : opts.unlockAudio || null;
+    const ux = new ViewportUxController({
+      ...opts,
+      canvas,
+      unlockAudio: appUnlock,
+      now: opts.now || this._now,
+    });
+    this._viewportUx = ux;
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (this._viewportUx === ux) {
+        this.unbindViewport();
+      }
+    };
+  }
+
+  /**
+   * Detaches any active `ViewportUxController` cleanly. Idempotent.
+   */
+  unbindViewport() {
+    const ux = this._viewportUx;
+    this._viewportUx = null;
+    if (ux && typeof ux.destroy === 'function') {
+      try {
+        ux.destroy();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
+
+  /**
+   * Resumes a suspended AudioContext cleanly via the bound viewport controller or app.
+   *
+   * @param {string} [source='hud']
+   */
+  async unlockAudio(source = 'hud') {
+    if (this._destroyed) {
+      return { ok: false, unlocked: false, state: 'destroyed', source, error: 'HudController destroyed' };
+    }
+    if (this._viewportUx) {
+      return this._viewportUx.unlockAudio(source);
+    }
+    if (this._app && typeof this._app.unlockAudio === 'function') {
+      try {
+        await this._app.unlockAudio(source);
+        return { ok: true, unlocked: true, state: 'running', source, error: null };
+      } catch (err) {
+        return {
+          ok: false,
+          unlocked: false,
+          state: 'suspended',
+          source,
+          error: toErrorMessage(err, 'Audio unlock failed'),
+        };
+      }
+    }
+    return { ok: false, unlocked: false, state: 'unknown', source, error: 'No audio target bound' };
+  }
+
+  async requestPointerLock(options = {}) {
+    if (!this._viewportUx) {
+      return { ok: false, locked: false, error: 'No viewport bound' };
+    }
+    return this._viewportUx.requestPointerLock(options);
+  }
+
+  async exitPointerLock() {
+    if (!this._viewportUx) {
+      return { ok: true, locked: false, error: null };
+    }
+    return this._viewportUx.exitPointerLock();
+  }
+
+  async togglePointerLock(options = {}) {
+    if (!this._viewportUx) {
+      return { ok: false, locked: false, error: 'No viewport bound' };
+    }
+    return this._viewportUx.togglePointerLock(options);
+  }
+
+  async requestFullscreen() {
+    if (!this._viewportUx) {
+      return { ok: false, fullscreen: false, error: 'No viewport bound' };
+    }
+    return this._viewportUx.requestFullscreen();
+  }
+
+  async exitFullscreen() {
+    if (!this._viewportUx) {
+      return { ok: true, fullscreen: false, error: null };
+    }
+    return this._viewportUx.exitFullscreen();
+  }
+
+  async toggleFullscreen() {
+    if (!this._viewportUx) {
+      return { ok: false, fullscreen: false, error: 'No viewport bound' };
+    }
+    return this._viewportUx.toggleFullscreen();
+  }
+
+  getViewportState() {
+    return this._viewportUx ? this._viewportUx.getState() : null;
   }
 
   /**
@@ -5152,6 +5435,11 @@ export class HudController {
     }
     const opts = isPlainObject(options) ? options : {};
     this._scriptedInputPreset = sanitizeScriptedInputPreset(presetOrNull);
+    if (!this._visible && this._skipHiddenDomWrites && opts.force !== true) {
+      this._hiddenRenderDeferred = true;
+      this._renderDirty = true;
+      return this._scriptedInputPreset;
+    }
     this._renderScriptedInputBadge();
     this._renderBootDiagnostics({
       updateHudStatus: opts.updateHudStatus !== false,
@@ -5575,6 +5863,7 @@ export class HudController {
     this._detachHudMetricsObserver();
     this._detachHudStatusObserver();
     this.unbindToggleKey();
+    this.unbindViewport();
     this.unbindButtons();
     this.unbindDisplayElements();
     this._unbindDiagnosticsDisclosureToggle();
@@ -5586,6 +5875,7 @@ export class HudController {
     this._staleBuildBadgeEl = null;
     this._renderDirty = false;
     this._hiddenRenderDeferred = false;
+    this._collapsedRenderDeferred = false;
     this._diagnosticsRenderDeferred = false;
     this._lastRenderTimestampMs = null;
     this._destroyed = true;

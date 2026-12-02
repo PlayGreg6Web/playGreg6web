@@ -1533,6 +1533,30 @@ body {
 }
 
 /* ============================================================================
+ * 3D Gameplay Viewport UX: Pointer Lock, Fullscreen & Hidden HUD Isolation
+ * ========================================================================== */
+
+#viewport[data-pointer-locked="true"],
+canvas[data-pointer-locked="true"] {
+  cursor: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#viewport:fullscreen,
+#viewport[data-fullscreen="true"] {
+  width: 100%;
+  height: 100%;
+  background: #000000;
+}
+
+#hud[data-hud-visible="false"],
+#hud[hidden] {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+/* ============================================================================
  * Reduced Motion & Instant HUD / Splash Hiding (W226 / W330)
  * ========================================================================== */
 

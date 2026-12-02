@@ -33,6 +33,15 @@
     DESTROYED: 'DESTROYED',
   });
 
+  /** Monotonic gameplay boot milestone progression (IDLE -> PGIM_LOAD -> FIRST_PRESENT -> FIRST_VISIBLE_FRAME -> INGAME). */
+  const BOOT_MILESTONE_STATE = Object.freeze({
+    IDLE: 'IDLE',
+    PGIM_LOAD: 'PGIM_LOAD',
+    FIRST_PRESENT: 'FIRST_PRESENT',
+    FIRST_VISIBLE_FRAME: 'FIRST_VISIBLE_FRAME',
+    INGAME: 'INGAME',
+  });
+
   /** Active boot pipeline phases tracked for duration and stall watchdog detection. */
   const WATCHED_BOOT_PHASES = Object.freeze(
     new Set([
@@ -1575,6 +1584,9 @@
         onFallbackSmokeDemo = null,
         onPhaseChange = null,
         onFirstPresent = null,
+        onFirstVisibleFrame = null,
+        onInGame = null,
+        onIngame = null,
         onStageStall = null,
         nowFn = null,
         stageTimeoutMs = DEFAULT_STAGE_TIMEOUT_MS,
@@ -1620,6 +1632,8 @@
       this._onFallbackSmokeDemo = optionalFn(onFallbackSmokeDemo, 'onFallbackSmokeDemo');
       this._onPhaseChange = optionalFn(onPhaseChange, 'onPhaseChange');
       this._onFirstPresent = optionalFn(onFirstPresent, 'onFirstPresent');
+      this._onFirstVisibleFrame = optionalFn(onFirstVisibleFrame, 'onFirstVisibleFrame');
+      this._onInGame = optionalFn(onInGame !== null ? onInGame : onIngame, 'onInGame');
       this._onStageStall = optionalFn(onStageStall, 'onStageStall');
       this._nowFn = resolvedNowFn;
       this._stageTimeoutMs = resolvedStageTimeoutMs;
@@ -1651,6 +1665,11 @@
       this._error = null;
       this._firstPresent = false;
       this._firstPresentSource = null;
+      this._firstVisibleFrame = false;
+      this._firstVisibleFrameAtMs = null;
+      this._inGame = false;
+      this._inGameAtMs = null;
+      this._milestoneState = BOOT_MILESTONE_STATE.IDLE;
       this._destroyed = false;
       this._aborted = false;
       this._pgimLoadMarked = false;
@@ -1839,6 +1858,9 @@
         bootMode: this._bootMode,
         firstPresent: this._firstPresent,
         firstPresentSource: this._firstPresentSource,
+        firstVisibleFrame: this._firstVisibleFrame,
+        inGame: this._inGame,
+        milestoneState: this._milestoneState,
         parallelPreload: this._parallelPreload,
         parallelPreloadEnabled: this._parallelPreload,
         preloadConcurrency: this._preloadConcurrency,
@@ -1919,9 +1941,11 @@
      *
      * @returns {{ releasedFields: string[], releasedBytes: number }}
      */
-    _discardPgimHandoffChannel() {
-      const ch = this._activePgimHandoffChannel;
-      this._activePgimHandoffChannel = null;
+    _discardPgimHandoffChannel(expectedChannel = null) {
+      const ch = expectedChannel || this._activePgimHandoffChannel;
+      if (!expectedChannel || this._activePgimHandoffChannel === expectedChannel) {
+        this._activePgimHandoffChannel = null;
+      }
       if (ch && typeof ch.discard === 'function') {
         try {
           ch.discard();
@@ -2118,6 +2142,9 @@
         error: this._error ? this._error.message : null,
         firstPresent: this._firstPresent,
         firstPresentSource: this._firstPresentSource,
+        firstVisibleFrame: this._firstVisibleFrame,
+        inGame: this._inGame,
+        milestoneState: this._milestoneState,
         destroyed: this._destroyed,
         aborted: this._aborted,
         parallelPreload: this._parallelPreload,
@@ -2159,6 +2186,9 @@
         bootMode: this._bootMode,
         firstPresent: this._firstPresent,
         firstPresentSource: this._firstPresentSource,
+        firstVisibleFrame: this._firstVisibleFrame,
+        inGame: this._inGame,
+        milestoneState: this._milestoneState,
         destroyed: this._destroyed,
         aborted: this._aborted,
         parallelPreload: this._parallelPreload,
@@ -2306,15 +2336,20 @@
       const completedPgim =
         (this._progress.asset === 'pgim' || this._progress.asset === 'bundle') &&
         this._progress.phase === 'complete';
-      if (completedPgim && !this._pgimLoadMarked && this._bootTracer && typeof this._bootTracer.markMilestone === 'function') {
+      if (completedPgim && !this._pgimLoadMarked) {
         this._pgimLoadMarked = true;
-        try {
-          this._bootTracer.markMilestone('PGIM_LOAD', {
-            loadedBytes: this._progress.loadedBytes,
-            totalBytes: this._progress.totalBytes,
-          });
-        } catch {
-          // Milestone names are fixed; ignore tracer validation errors.
+        if (this._milestoneState === BOOT_MILESTONE_STATE.IDLE) {
+          this._milestoneState = BOOT_MILESTONE_STATE.PGIM_LOAD;
+        }
+        if (this._bootTracer && typeof this._bootTracer.markMilestone === 'function') {
+          try {
+            this._bootTracer.markMilestone('PGIM_LOAD', {
+              loadedBytes: this._progress.loadedBytes,
+              totalBytes: this._progress.totalBytes,
+            });
+          } catch {
+            // Milestone names are fixed; ignore tracer validation errors.
+          }
         }
       }
 
@@ -2327,7 +2362,7 @@
       });
     }
 
-    async _fetchStatus(signal) {
+    async _fetchStatus(signal, sessionToken = this._sessionToken) {
       if (!this._fetchImpl) {
         throw new Error(`Unable to fetch ${this._statusUrl}: fetch API is unavailable`);
       }
@@ -2342,7 +2377,10 @@
         err.status = response.status ?? null;
         throw err;
       }
-      this._statusResponseHasHeaders = Boolean(response.headers && typeof response.headers.get === 'function');
+      const hasHeaders = Boolean(response.headers && typeof response.headers.get === 'function');
+      if (sessionToken === this._sessionToken) {
+        this._statusResponseHasHeaders = hasHeaders;
+      }
       const payload = await response.json();
       throwIfAborted(signal);
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -2467,7 +2505,8 @@
       }
     }
 
-    async _preloadBundle(assets, signal, handoffToken = null) {
+    async _preloadBundle(assets, signal, handoffToken = null, sessionToken = this._sessionToken) {
+      const isCurrentSession = () => !this._destroyed && sessionToken === this._sessionToken;
       const preloader = this._preloader;
       const shaderPackIndexLoader = this._resolveShaderPackHeaderLoader();
       const reflectionSidecarLoader = this._resolveReflectionSidecarLoader();
@@ -2511,8 +2550,13 @@
         throw new Error('Boot artifacts are present but no preloader is configured');
       }
 
-      const onProgress = (event) => this._forwardProgress(event);
+      const onProgress = (event) => {
+        if (isCurrentSession()) {
+          this._forwardProgress(event);
+        }
+      };
       const forwardFor = (asset) => (event) => {
+        if (!isCurrentSession()) return;
         const safeEvent = event && typeof event === 'object' ? event : {};
         this._forwardProgress({ ...safeEvent, asset: safeEvent.asset || asset });
       };
@@ -2742,6 +2786,7 @@
         signal,
         nowFn: () => this._readNow(),
         onOptionalMissing: ({ task }) => {
+          if (!isCurrentSession()) return;
           this._forwardProgress({
             phase: 'optional-missing',
             asset: task.asset,
@@ -2751,7 +2796,9 @@
           });
         },
         onComplete: (stats) => {
-          this._preloadStats = stats;
+          if (isCurrentSession()) {
+            this._preloadStats = stats;
+          }
         },
         throwOnError: true,
       });
@@ -2981,12 +3028,13 @@
       this._progress = null;
       this._aborted = false;
       this._pgimLoadMarked = false;
+      this._milestoneState = BOOT_MILESTONE_STATE.IDLE;
       this._resetTimingTelemetry();
 
       try {
         throwIfAborted(signal);
         this._setPhase(BOOT_PHASE.DISCOVERING);
-        const status = await this._fetchStatus(signal);
+        const status = await this._fetchStatus(signal, token);
         if (token !== this._sessionToken) {
           return { ok: false, aborted: true, phase: this._phase, bootMode: this._bootMode };
         }
@@ -3029,17 +3077,28 @@
           hasOpfsProbe ||
           this._preloadTasks.length > 0
         );
+        let loadedBundle = null;
+        let sessionHandoffChannel = null;
         if (shouldPreload) {
           this._setPhase(BOOT_PHASE.PRELOADING);
           const handoffToken = this._createPgimHandoffToken();
-          this._bundle = (await this._preloadBundle(this._assets, signal, handoffToken)) || null;
+          sessionHandoffChannel = this._activePgimHandoffChannel;
+          loadedBundle = (await this._preloadBundle(this._assets, signal, handoffToken, token)) || null;
         }
 
-        throwIfAborted(signal);
-        if (token !== this._sessionToken) {
-          this._discardPgimHandoffChannel();
-          return { ok: false, aborted: true, phase: this._phase, bootMode: this._bootMode };
+        if (this._destroyed || token !== this._sessionToken || (signal && signal.aborted)) {
+          if (loadedBundle) {
+            releaseBootBundleBytes(loadedBundle);
+          }
+          if (sessionHandoffChannel) {
+            this._discardPgimHandoffChannel(sessionHandoffChannel);
+          }
+          if (token !== this._sessionToken) {
+            return { ok: false, aborted: true, phase: this._phase, bootMode: this._bootMode };
+          }
+          throwIfAborted(signal);
         }
+        this._bundle = loadedBundle;
 
         const canLaunch =
           this._assets.runtimeWasmAvailable &&
@@ -3063,7 +3122,11 @@
           try {
             await invokeQuietAsync(this._onLaunchRuntime, launchPayload);
           } finally {
-            this._discardPgimHandoffChannel();
+            if (sessionHandoffChannel) {
+              this._discardPgimHandoffChannel(sessionHandoffChannel);
+            } else if (token === this._sessionToken) {
+              this._discardPgimHandoffChannel();
+            }
           }
           if (this._destroyed) {
             this.releasePreloadBuffers();
@@ -3220,12 +3283,25 @@
       if (tracer && tracer.readyForSplash === true) {
         this.notifyFirstPresent({ source: 'bootTracer', tracer, ingested });
       }
+      const milestoneName =
+        (ingested && typeof ingested === 'object' && typeof ingested.milestone === 'string'
+          ? ingested.milestone
+          : tracer && typeof tracer.stage === 'string'
+            ? tracer.stage
+            : ''
+        ).toUpperCase();
+      if (milestoneName === 'FIRST_VISIBLE_FRAME') {
+        this.notifyFirstVisibleFrame({ source: 'bootTracer', tracer, ingested });
+      } else if (milestoneName === 'IN_GAME' || milestoneName === 'INGAME') {
+        this.notifyInGame({ source: 'bootTracer', tracer, ingested });
+      }
       return ingested;
     }
 
     /**
-     * Transition to PRESENTING, dismiss splash, record `firstPresentSource`
-     * (`'wasm-guest'` vs `'smoke-demo'`), and fire `onFirstPresent` once.
+     * Transition to PRESENTING, dismiss splash (or defer when `holdUntilVisible` is
+     * enabled on the splash overlay), record `firstPresentSource` (`'wasm-guest'` vs
+     * `'smoke-demo'`), and fire `onFirstPresent` once.
      *
      * @param {object} [meta]
      */
@@ -3250,6 +3326,12 @@
 
       this._firstPresent = true;
       this._firstPresentSource = firstPresentSource;
+      if (
+        this._milestoneState === BOOT_MILESTONE_STATE.IDLE ||
+        this._milestoneState === BOOT_MILESTONE_STATE.PGIM_LOAD
+      ) {
+        this._milestoneState = BOOT_MILESTONE_STATE.FIRST_PRESENT;
+      }
       if (this._releasePreloadBuffers && this._bundle) {
         this.releasePreloadBuffers();
       }
@@ -3267,10 +3349,27 @@
         meta: enrichedMeta,
         firstPresentSource: this._firstPresentSource,
       });
-      if (this._splashOverlay && typeof this._splashOverlay.dismiss === 'function') {
-        callQuiet(this._splashOverlay, 'dismiss', enrichedMeta);
-      } else {
-        callQuiet(this._splashOverlay, 'hide', enrichedMeta);
+      let overlayHeldUntilVisible = false;
+      if (this._splashOverlay && typeof this._splashOverlay.onFirstPresent === 'function') {
+        try {
+          const overlayState =
+            typeof this._splashOverlay.getState === 'function'
+              ? this._splashOverlay.getState()
+              : null;
+          if (overlayState && overlayState.holdUntilVisible === true) {
+            overlayHeldUntilVisible = true;
+            callQuiet(this._splashOverlay, 'onFirstPresent', enrichedMeta);
+          }
+        } catch {
+          overlayHeldUntilVisible = false;
+        }
+      }
+      if (!overlayHeldUntilVisible) {
+        if (this._splashOverlay && typeof this._splashOverlay.dismiss === 'function') {
+          callQuiet(this._splashOverlay, 'dismiss', enrichedMeta);
+        } else {
+          callQuiet(this._splashOverlay, 'hide', enrichedMeta);
+        }
       }
       invokeQuiet(this._onFirstPresent, {
         ...enrichedMeta,
@@ -3295,6 +3394,138 @@
      */
     markFirstPresent(meta = {}) {
       return this.notifyFirstPresent(meta);
+    }
+
+    /**
+     * Mark FIRST_VISIBLE_FRAME monotonically (advancing through FIRST_PRESENT if needed),
+     * release any splash `holdUntilVisible` lock cleanly, and fire `onFirstVisibleFrame` once.
+     *
+     * @param {object} [meta]
+     */
+    notifyFirstVisibleFrame(meta = {}) {
+      if (this._destroyed || this._firstVisibleFrame) {
+        return {
+          ok: true,
+          alreadyVisible: true,
+          phase: this._phase,
+          milestoneState: this._milestoneState,
+          bootMode: this._bootMode,
+          firstPresent: this._firstPresent,
+          firstVisibleFrame: this._firstVisibleFrame,
+          inGame: this._inGame,
+        };
+      }
+      const safeMeta = meta && typeof meta === 'object' ? meta : {};
+      if (!this._firstPresent) {
+        this.notifyFirstPresent(safeMeta);
+      }
+      const enrichedMeta = {
+        ...safeMeta,
+        bootMode: this._bootMode,
+        firstPresentSource: this._firstPresentSource,
+        isRealGuestBoot: this.isRealGuestBoot(),
+      };
+      this._firstVisibleFrame = true;
+      this._firstVisibleFrameAtMs = this._readNow();
+      if (this._milestoneState !== BOOT_MILESTONE_STATE.INGAME) {
+        this._milestoneState = BOOT_MILESTONE_STATE.FIRST_VISIBLE_FRAME;
+      }
+      if (this._bootTracer && typeof this._bootTracer.markMilestone === 'function') {
+        try {
+          this._bootTracer.markMilestone('FIRST_VISIBLE_FRAME', enrichedMeta);
+        } catch {
+          // Ignore unknown-milestone errors from stub tracers.
+        }
+      }
+      if (this._splashOverlay) {
+        if (typeof this._splashOverlay.notifyFirstVisibleFrame === 'function') {
+          callQuiet(this._splashOverlay, 'notifyFirstVisibleFrame', enrichedMeta);
+        } else if (typeof this._splashOverlay.dismiss === 'function') {
+          callQuiet(this._splashOverlay, 'dismiss', enrichedMeta);
+        } else {
+          callQuiet(this._splashOverlay, 'hide', enrichedMeta);
+        }
+      }
+      invokeQuiet(this._onFirstVisibleFrame, {
+        ...enrichedMeta,
+        phase: this._phase,
+        status: this._status,
+        assets: this._assets,
+        tracer: tracerSnapshot(this._bootTracer),
+      });
+      return {
+        ok: true,
+        alreadyVisible: false,
+        phase: this._phase,
+        bootMode: this._bootMode,
+        firstPresent: this._firstPresent,
+        firstVisibleFrame: this._firstVisibleFrame,
+        inGame: this._inGame,
+      };
+    }
+
+    /**
+     * Transition cleanly into `BOOT_PHASE.INGAME` monotonically (advancing through
+     * FIRST_PRESENT and FIRST_VISIBLE_FRAME if not yet reached) and fire `onInGame` once.
+     *
+     * @param {object} [meta]
+     */
+    notifyInGame(meta = {}) {
+      if (this._destroyed || this._inGame) {
+        return {
+          ok: true,
+          alreadyInGame: true,
+          phase: this._phase,
+          milestoneState: this._milestoneState,
+          bootMode: this._bootMode,
+          firstPresent: this._firstPresent,
+          firstVisibleFrame: this._firstVisibleFrame,
+          inGame: this._inGame,
+        };
+      }
+      const safeMeta = meta && typeof meta === 'object' ? meta : {};
+      if (!this._firstVisibleFrame) {
+        this.notifyFirstVisibleFrame(safeMeta);
+      }
+      const enrichedMeta = {
+        ...safeMeta,
+        bootMode: this._bootMode,
+        firstPresentSource: this._firstPresentSource,
+        isRealGuestBoot: this.isRealGuestBoot(),
+      };
+      this._inGame = true;
+      this._inGameAtMs = this._readNow();
+      this._milestoneState = BOOT_MILESTONE_STATE.INGAME;
+      if (this._bootTracer && typeof this._bootTracer.markMilestone === 'function') {
+        try {
+          this._bootTracer.markMilestone('IN_GAME', enrichedMeta);
+        } catch {
+          // Ignore unknown-milestone errors from stub tracers.
+        }
+      }
+      invokeQuiet(this._onInGame, {
+        ...enrichedMeta,
+        phase: this._phase,
+        milestoneState: this._milestoneState,
+        status: this._status,
+        assets: this._assets,
+        tracer: tracerSnapshot(this._bootTracer),
+      });
+      return {
+        ok: true,
+        alreadyInGame: false,
+        phase: this._phase,
+        milestoneState: this._milestoneState,
+        bootMode: this._bootMode,
+        firstPresent: this._firstPresent,
+        firstVisibleFrame: this._firstVisibleFrame,
+        inGame: this._inGame,
+      };
+    }
+
+    /** Alias for `notifyInGame(meta)`. */
+    notifyIngame(meta = {}) {
+      return this.notifyInGame(meta);
     }
 
     /**
@@ -3338,6 +3569,11 @@
       this._error = null;
       this._firstPresent = false;
       this._firstPresentSource = null;
+      this._firstVisibleFrame = false;
+      this._firstVisibleFrameAtMs = null;
+      this._inGame = false;
+      this._inGameAtMs = null;
+      this._milestoneState = BOOT_MILESTONE_STATE.IDLE;
       this._aborted = false;
       this._pgimLoadMarked = false;
       this._activeStartStreamConfig = null;
@@ -3393,6 +3629,7 @@
 
   const exportedApi = Object.freeze({
     BOOT_PHASE,
+    BOOT_MILESTONE_STATE,
     BOOT_MODE,
     DEFAULT_STATUS_URL,
     DEFAULT_STAGE_TIMEOUT_MS,

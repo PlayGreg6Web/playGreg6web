@@ -3112,6 +3112,9 @@
   }
 
   _beginAbortScope(signal) {
+    if (this._disposed) {
+      throw createAbortError('PgimPreloader has been disposed');
+    }
     const { controller, unlink } = linkSignal(signal);
     this._activeControllers.add(controller);
     return {
@@ -3122,6 +3125,20 @@
         unlink();
       },
     };
+  }
+
+  _cancelResponseBodyQuiet(response) {
+    if (!response || !response.body || typeof response.body.cancel !== 'function') {
+      return;
+    }
+    try {
+      const p = response.body.cancel();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch {
+      // Ignore cancel errors on already-closed or mock streams.
+    }
   }
 
   /** Abort in-flight preloads, release all tracked buffers, and clear instance buffer references. */
@@ -3276,6 +3293,7 @@
       let response = await this._request(ctx, { method: 'GET', credentials: 'same-origin' });
       if (!response || !response.ok) {
         const status = response ? response.status : 0;
+        this._cancelResponseBodyQuiet(response);
         response = null;
         throw httpError(url, status, 'Wasm module');
       }
@@ -3729,6 +3747,7 @@
   }
 
   _scheduleOpfsWrite(run, { url, etag, lastModified = null, bytes, totalBytes, provenance = null }) {
+    if (this._disposed) return;
     const store = this._opfsStore;
     if (!store || !bytes || !(totalBytes > 0)) return;
     if (bytes.byteLength !== totalBytes || (bytes.buffer && bytes.buffer.detached)) return;
@@ -3851,6 +3870,7 @@
   }
 
   _scheduleManifestOpfsWrite(run, { url, etag, lastModified = null, bytes }) {
+    if (this._disposed) return;
     const store = this._opfsStore;
     if (!store || !bytes || !(bytes.byteLength > 0)) return;
     if (bytes.buffer && bytes.buffer.detached) return;
@@ -5256,16 +5276,36 @@
       ];
 
       let results;
+      const fulfilledValues = new Array(tasks.length).fill(null);
       try {
         results = await Promise.all(
-          tasks.map((task) =>
-            task.catch((err) => {
-              controller.abort(err);
-              throw err;
-            })
+          tasks.map((task, idx) =>
+            task.then(
+              (val) => {
+                fulfilledValues[idx] = val;
+                return val;
+              },
+              (err) => {
+                controller.abort(err);
+                throw err;
+              }
+            )
           )
         );
       } catch (err) {
+        // Release any already-fulfilled binary payloads (e.g. PGIM or WGPK) so a
+        // partial bundle failure never retains large ArrayBuffers on the heap.
+        for (let i = 0; i < fulfilledValues.length; i += 1) {
+          const val = fulfilledValues[i];
+          fulfilledValues[i] = null;
+          if (val !== null && val !== undefined) {
+            try {
+              this.releaseBuffer(val);
+            } catch {
+              // Ignore cleanup errors on partial values.
+            }
+          }
+        }
         throwIfAborted(outerSignal);
         throw err;
       } finally {
@@ -5899,7 +5939,10 @@
 
     async _fetchFullCoherent(ctx, probe) {
       const response = await this._request(ctx, { method: 'GET' });
-      if (!response.ok) throw httpError(ctx.url, response.status, ctx.what || 'PGIM image');
+      if (!response.ok) {
+        this._cancelResponseBodyQuiet(response);
+        throw httpError(ctx.url, response.status, ctx.what || 'PGIM image');
+      }
       const responseEtag = normalizeEtag(headerValue(response, 'etag'));
       const responseLastModified = normalizeLastModified(headerValue(response, 'last-modified'));
       const rotatedSinceHead =
@@ -6522,6 +6565,7 @@
       let response = await this._request(ctx, { method: 'GET' });
       if (!response.ok) {
         const status = response.status;
+        this._cancelResponseBodyQuiet(response);
         response = null;
         throw httpError(url, status, what);
       }

@@ -2112,6 +2112,9 @@
           reason: DISMISS_REASONS.HOLD_FALLBACK_TIMEOUT,
         });
       }, this._holdFallbackTimeoutMs);
+      if (this._holdFallbackTimer && typeof this._holdFallbackTimer.unref === 'function') {
+        this._holdFallbackTimer.unref();
+      }
     }
 
     _fireDismiss() {
@@ -2319,7 +2322,9 @@
         return this.getState();
       }
       this._scriptedInputPreset = sanitizeScriptedInputPreset(presetOrNull);
-      this._syncChrome();
+      if (this._visible || this._fading) {
+        this._syncChrome();
+      }
       return this.getState();
     }
 
@@ -2748,6 +2753,9 @@
         }
         this._completeDismiss(effectiveFadeMs, startedAtMs, resolvedReason);
       }, effectiveFadeMs);
+      if (this._fadeTimer && typeof this._fadeTimer.unref === 'function') {
+        this._fadeTimer.unref();
+      }
 
       return this.getState();
     }
@@ -2880,6 +2888,9 @@
           this._fadeOutCompleted = true;
           this._applyVisibility(false);
         }, effectiveFadeMs);
+        if (this._fadeTimer && typeof this._fadeTimer.unref === 'function') {
+          this._fadeTimer.unref();
+        }
         return this.getState();
       }
 
