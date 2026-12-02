@@ -2748,6 +2748,15 @@
           ) {
             host.asyncPipelineCache.notifyExternalReady();
           }
+          if (
+            !(host._inFlightReadbackMaps > 0) &&
+            host._rangedShaderWaitingForReadbacks === true &&
+            typeof host._scheduleRangedShaderCompilePump === 'function'
+          ) {
+            host._rangedShaderWaitingForReadbacks = false;
+            host._rangedShaderReadbackYieldStartMs = 0;
+            host._scheduleRangedShaderCompilePump(true, 0);
+          }
         };
         const staging = entry.staging;
         entry.staging = null;
