@@ -114,6 +114,13 @@
     return pipelineCodecRef;
   }
 
+  let wgslCompatRef = null;
+  function getWgslCompat() {
+    if (wgslCompatRef) return wgslCompatRef;
+    wgslCompatRef = resolveSiblingModule('PlayGta6WgslCompat', './wgsl_compat.js');
+    return wgslCompatRef;
+  }
+
   const {
     BIND_RESOURCE_TYPE,
     SWAPCHAIN_TEXTURE_ID,
@@ -537,11 +544,38 @@
     return binding >= RT_ARENA_BINDING_MIN && binding <= RT_ARENA_BINDING_MAX;
   }
 
+  function extractBindingMinSize(entry) {
+    if (!entry || typeof entry !== 'object') return 0;
+    let best = 0;
+    const e0 = entry.minBindingSize;
+    const e1 = entry.minBindingSizeBytes;
+    const e2 = entry.min_binding_size_bytes;
+    const e3 = entry.min_binding_size;
+    if (typeof e0 === 'number' && Number.isFinite(e0) && e0 > best) best = Math.floor(e0);
+    if (typeof e1 === 'number' && Number.isFinite(e1) && e1 > best) best = Math.floor(e1);
+    if (typeof e2 === 'number' && Number.isFinite(e2) && e2 > best) best = Math.floor(e2);
+    if (typeof e3 === 'number' && Number.isFinite(e3) && e3 > best) best = Math.floor(e3);
+    const buf = entry.buffer;
+    if (buf && typeof buf === 'object') {
+      const b0 = buf.minBindingSize;
+      const b1 = buf.minBindingSizeBytes;
+      const b2 = buf.min_binding_size_bytes;
+      const b3 = buf.min_binding_size;
+      if (typeof b0 === 'number' && Number.isFinite(b0) && b0 > best) best = Math.floor(b0);
+      if (typeof b1 === 'number' && Number.isFinite(b1) && b1 > best) best = Math.floor(b1);
+      if (typeof b2 === 'number' && Number.isFinite(b2) && b2 > best) best = Math.floor(b2);
+      if (typeof b3 === 'number' && Number.isFinite(b3) && b3 > best) best = Math.floor(b3);
+    }
+    return best;
+  }
+
   function synthLayoutEntryForWgslBinding(b) {
     if (!b) return null;
+    const parsedMin = extractBindingMinSize(b);
+    const align = b.kind === 'uniform' ? 16 : 4;
     const minBuf =
-      typeof b.minBindingSize === 'number' && Number.isFinite(b.minBindingSize) && b.minBindingSize > 4096
-        ? Math.ceil(b.minBindingSize / 16) * 16
+      parsedMin > 4096
+        ? Math.ceil(parsedMin / align) * align
         : 4096;
     if (b.kind === 'uniform') {
       return {
@@ -571,7 +605,7 @@
       return {
         binding: b.binding,
         storageTexture: {
-          access: 'write-only',
+          access: b.storageAccess || b.access || 'write-only',
           format: b.storageFormat || 'rgba8unorm',
           viewDimension: b.viewDimension || '2d',
         },
@@ -1738,13 +1772,47 @@
       }
       return { status: 'unsupported', bindGroup: null };
     }
-    if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) {
-      if (out) {
-        out.status = 'empty';
-        out.bindGroup = null;
-        return out;
+    const passedWgslBindings = Array.isArray(wgslBindings) ? wgslBindings : null;
+    let filteredToEmpty = false;
+    let pipelineMeta = null;
+    if (pipelineId > 0) {
+      pipelineMeta = resolvePipelineMetaRecord(handler, isCompute, pipelineId);
+      if (pipelineMeta) {
+        const refinedGroup0 = resolvePipelineWgslBindingsForGroup(handler, isCompute, pipelineId, 0);
+        if (pipelineMeta._wgslBindingsFromSource === true && Array.isArray(refinedGroup0)) {
+          wgslBindings =
+            passedWgslBindings && passedWgslBindings.length > 0 && refinedGroup0.length > 0
+              ? mergeMetaMinSizesIntoBindings(refinedGroup0, passedWgslBindings)
+              : refinedGroup0;
+          if (
+            wgslBindings.length === 0 &&
+            ((passedWgslBindings && passedWgslBindings.length > 0) ||
+              (pipelineMeta._wgslHadDeadDeclsByGroup &&
+                pipelineMeta._wgslHadDeadDeclsByGroup.has(0)))
+          ) {
+            filteredToEmpty = true;
+          }
+        }
       }
-      return { status: 'empty', bindGroup: null };
+    }
+    const effectiveBgId = bindGroupId || 0;
+    if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) {
+      const hasHigherGroups = Boolean(
+        pipelineMeta &&
+          typeof pipelineMeta._wgslMaxReachableGroup === 'number' &&
+          pipelineMeta._wgslMaxReachableGroup > 0
+      );
+      const shouldTryEmptyBg =
+        filteredToEmpty || effectiveBgId > 0 || Boolean(bindGroupDesc) || hasHigherGroups;
+      if (!shouldTryEmptyBg) {
+        if (out) {
+          out.status = 'empty';
+          out.bindGroup = null;
+          return out;
+        }
+        return { status: 'empty', bindGroup: null };
+      }
+      wgslBindings = EMPTY_DYNAMIC_OFFSETS;
     }
 
     const available =
@@ -1866,7 +1934,6 @@
       }
     }
 
-    const effectiveBgId = bindGroupId || 0;
     const isLiveDesc =
       effectiveBgId === 0 ||
       (bindGroupDesc && handler.bindGroupDescriptors.get(effectiveBgId) === bindGroupDesc);
@@ -2016,6 +2083,22 @@
         return out;
       }
       return { status: 'empty', bindGroup: null };
+    }
+
+    wgslBindings = refineBindingsAgainstAutoBgl(wgslBindings, autoBgl);
+    if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) {
+      const emptyRemapped = createEmptyAutoBindGroup(handler, autoBgl, effectiveBgId);
+      if (isLiveDesc) {
+        handler._cacheRemappedBindGroup(cacheKey, emptyRemapped, pipelineKey, effectiveBgId);
+      }
+      if (out) {
+        out.status = emptyRemapped ? 'ok' : 'empty';
+        out.bindGroup = emptyRemapped || null;
+        return out;
+      }
+      return emptyRemapped
+        ? { status: 'ok', bindGroup: emptyRemapped }
+        : { status: 'empty', bindGroup: null };
     }
 
     const dynOffsets = hasAnyNonZeroDyn
@@ -2278,10 +2361,8 @@
           if (!le || !Number.isInteger(le.binding)) continue;
           const buf = le.buffer;
           if (!buf || typeof buf !== 'object') continue;
-          const rawMin =
-            buf.minBindingSize !== undefined ? buf.minBindingSize : buf.min_binding_size;
-          if (typeof rawMin === 'number' && Number.isFinite(rawMin) && rawMin > 0) {
-            const minBytes = Math.floor(rawMin);
+          const minBytes = extractBindingMinSize(le);
+          if (minBytes > 0) {
             const prev = outMap.get(le.binding) || 0;
             if (minBytes > prev) outMap.set(le.binding, minBytes);
           }
@@ -2294,16 +2375,8 @@
         if (!b || !Number.isInteger(b.binding)) continue;
         const g = b.group !== undefined ? b.group : 0;
         if (g !== targetGroup) continue;
-        const rawMin =
-          b.minBindingSizeBytes !== undefined
-            ? b.minBindingSizeBytes
-            : b.min_binding_size_bytes !== undefined
-              ? b.min_binding_size_bytes
-              : b.minBindingSize !== undefined
-                ? b.minBindingSize
-                : b.min_binding_size;
-        if (typeof rawMin === 'number' && Number.isFinite(rawMin) && rawMin > 0) {
-          const minBytes = Math.floor(rawMin);
+        const minBytes = extractBindingMinSize(b);
+        if (minBytes > 0) {
           const prev = outMap.get(b.binding) || 0;
           if (minBytes > prev) outMap.set(b.binding, minBytes);
         }
@@ -2311,130 +2384,1148 @@
     }
   }
 
-  // Lightweight WGSL type-size estimator for @group(N) uniform/storage bindings (N >= 0).
-  function estimateWgslTypeMinBytes(typeRaw, structMap, depth) {
-    if (!typeRaw || depth > 8) return 0;
-    const t = typeRaw.trim();
-    if (!t) return 0;
-    if (t === 'f32' || t === 'i32' || t === 'u32' || t === 'atomic<u32>' || t === 'atomic<i32>') {
-      return 4;
+  // ---- WGSL comment/string stripping, type layout sizing, & entry-point static reachability ----
+
+  const MAX_WGSL_ANALYSIS_CACHE_ENTRIES = 256;
+  const MAX_WGSL_ANALYSIS_CACHE_CHARS = 262144;
+  const _wgslModuleInfoCache = new Map();
+  const _wgslReachableCache = new Map();
+  const _wgslMinSizesByGroupCache = new Map();
+
+  function _getBoundedWgslCache(cache, key) {
+    if (!cache.has(key)) return undefined;
+    const val = cache.get(key);
+    if (cache.size > 1) {
+      cache.delete(key);
+      cache.set(key, val);
     }
-    if (t === 'f16') return 2;
-    if (t.startsWith('vec2')) return t.includes('f16') ? 4 : 8;
-    if (t.startsWith('vec3')) return t.includes('f16') ? 6 : 12;
-    if (t.startsWith('vec4')) return t.includes('f16') ? 8 : 16;
-    if (t.startsWith('mat2x2')) return 16;
-    if (t.startsWith('mat2x3') || t.startsWith('mat2x4')) return 32;
-    if (t.startsWith('mat3x2')) return 24;
-    if (t.startsWith('mat3x3') || t.startsWith('mat3x4')) return 48;
-    if (t.startsWith('mat4x2')) return 32;
-    if (t.startsWith('mat4x3') || t.startsWith('mat4x4')) return 64;
-    if (t.startsWith('array<') && t.endsWith('>')) {
-      const inner = t.slice(6, -1).trim();
-      let angleDepth = 0;
-      let commaIdx = -1;
-      for (let i = 0; i < inner.length; i += 1) {
-        const ch = inner.charCodeAt(i);
-        if (ch === 60) angleDepth += 1;
-        else if (ch === 62) angleDepth -= 1;
-        else if (ch === 44 && angleDepth === 0) {
-          commaIdx = i;
-          break;
+    return val;
+  }
+
+  function _setBoundedWgslCache(cache, key, val) {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, val);
+    while (cache.size > MAX_WGSL_ANALYSIS_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+
+  function isWgslWsCode(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+  }
+
+  function isWgslDigitCode(c) {
+    return c >= 48 && c <= 57;
+  }
+
+  function isWgslIdentStartCode(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+  }
+
+  function isWgslIdentCharCode(c) {
+    return (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95
+    );
+  }
+
+  function skipWgslWs(src, pos, len) {
+    let i = pos;
+    while (i < len && isWgslWsCode(src.charCodeAt(i))) i += 1;
+    return i;
+  }
+
+  function skipWgslBalanced(src, openIdx, openCode, closeCode) {
+    const len = src.length;
+    if (openIdx < 0 || openIdx >= len || src.charCodeAt(openIdx) !== openCode) return -1;
+    let depth = 1;
+    let i = openIdx + 1;
+    while (i < len && depth > 0) {
+      const c = src.charCodeAt(i);
+      if (c === openCode) depth += 1;
+      else if (c === closeCode) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+
+  // Strips // line comments, nested /* ... */ block comments, and "..." / '...' string literals
+  // in a single linear O(N) pass so comments/strings never create false binding or call references.
+  function stripWgslCommentsAndStrings(src) {
+    if (typeof src !== 'string' || src.length === 0) return '';
+    if (src.indexOf('/') === -1 && src.indexOf('"') === -1 && src.indexOf("'") === -1) {
+      return src;
+    }
+    const len = src.length;
+    let out = '';
+    let chunkStart = 0;
+    let i = 0;
+    while (i < len) {
+      const c = src.charCodeAt(i);
+      if (c === 47 /* '/' */ && i + 1 < len) {
+        const next = src.charCodeAt(i + 1);
+        if (next === 47 /* '//' */) {
+          if (i > chunkStart) out += src.slice(chunkStart, i);
+          i += 2;
+          while (i < len && src.charCodeAt(i) !== 10 /* '\n' */) i += 1;
+          out += ' ';
+          chunkStart = i;
+          continue;
+        }
+        if (next === 42 /* '/*' */) {
+          if (i > chunkStart) out += src.slice(chunkStart, i);
+          let depth = 1;
+          i += 2;
+          while (i < len && depth > 0) {
+            const a = src.charCodeAt(i);
+            if (a === 47 && i + 1 < len && src.charCodeAt(i + 1) === 42) {
+              depth += 1;
+              i += 2;
+              continue;
+            }
+            if (a === 42 && i + 1 < len && src.charCodeAt(i + 1) === 47) {
+              depth -= 1;
+              i += 2;
+              continue;
+            }
+            i += 1;
+          }
+          out += ' ';
+          chunkStart = i;
+          continue;
+        }
+      } else if (c === 34 /* '"' */ || c === 39 /* "'" */) {
+        const quote = c;
+        if (i > chunkStart) out += src.slice(chunkStart, i);
+        i += 1;
+        while (i < len) {
+          const ch = src.charCodeAt(i);
+          if (ch === 92 /* '\\' */ && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (ch === quote) {
+            i += 1;
+            break;
+          }
+          if (ch === 10 /* '\n' */) break;
+          i += 1;
+        }
+        out += ' ';
+        chunkStart = i;
+        continue;
+      }
+      i += 1;
+    }
+    if (chunkStart === 0) return src;
+    if (chunkStart < len) out += src.slice(chunkStart);
+    return out;
+  }
+
+  function roundUpWgslAlign(val, align) {
+    if (align <= 1) return val;
+    const rem = val % align;
+    return rem === 0 ? val : val + (align - rem);
+  }
+
+  function splitWgslTopLevelCommas(text) {
+    const parts = [];
+    let angle = 0;
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let start = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const c = text.charCodeAt(i);
+      if (c === 60) angle += 1;
+      else if (c === 62) { if (angle > 0) angle -= 1; }
+      else if (c === 40) paren += 1;
+      else if (c === 41) { if (paren > 0) paren -= 1; }
+      else if (c === 91) bracket += 1;
+      else if (c === 93) { if (bracket > 0) bracket -= 1; }
+      else if (c === 123) brace += 1;
+      else if (c === 125) { if (brace > 0) brace -= 1; }
+      else if (c === 44 && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+        parts.push(text.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    const tail = text.slice(start).trim();
+    if (tail.length > 0) parts.push(tail);
+    return parts;
+  }
+
+  function parseWgslIntExpr(expr, constMap, depth) {
+    if (depth > 8 || typeof expr !== 'string') return null;
+    let s = expr.trim();
+    if (!s) return null;
+    while (s.startsWith('(') && s.endsWith(')') && skipWgslBalanced(s, 0, 40, 41) === s.length - 1) {
+      s = s.slice(1, -1).trim();
+    }
+    if (!s) return null;
+    const litMatch = /^(?:0[xX]([0-9a-fA-F]+)|(\d+))[ui]?$/.exec(s);
+    if (litMatch) {
+      const val =
+        litMatch[1] !== undefined ? parseInt(litMatch[1], 16) : parseInt(litMatch[2], 10);
+      return Number.isSafeInteger(val) ? val : null;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+      if (constMap && constMap.has(s)) {
+        return parseWgslIntExpr(constMap.get(s), constMap, depth + 1);
+      }
+      return null;
+    }
+    // Simple top-level binary integer expressions: + / - then * / / then << / >>.
+    let paren = 0;
+    let addIdx = -1;
+    let addOp = '';
+    let mulIdx = -1;
+    let mulOp = '';
+    let shiftIdx = -1;
+    let shiftOp = '';
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s.charCodeAt(i);
+      if (ch === 40) paren += 1;
+      else if (ch === 41) { if (paren > 0) paren -= 1; }
+      else if (paren === 0 && i > 0) {
+        if (ch === 43 || ch === 45) {
+          addIdx = i;
+          addOp = s[i];
+        } else if (ch === 42 || ch === 47) {
+          mulIdx = i;
+          mulOp = s[i];
+        } else if ((ch === 60 || ch === 62) && i + 1 < s.length && s.charCodeAt(i + 1) === ch) {
+          shiftIdx = i;
+          shiftOp = s.slice(i, i + 2);
+          i += 1;
         }
       }
-      if (commaIdx === -1) {
-        const elemSize = estimateWgslTypeMinBytes(inner, structMap, depth + 1);
-        return elemSize > 0 ? Math.max(4, elemSize) : 0;
+    }
+    if (addIdx > 0) {
+      const l = parseWgslIntExpr(s.slice(0, addIdx), constMap, depth + 1);
+      const r = parseWgslIntExpr(s.slice(addIdx + 1), constMap, depth + 1);
+      if (l === null || r === null) return null;
+      return addOp === '+' ? l + r : l - r;
+    }
+    if (shiftIdx > 0) {
+      const l = parseWgslIntExpr(s.slice(0, shiftIdx), constMap, depth + 1);
+      const r = parseWgslIntExpr(s.slice(shiftIdx + 2), constMap, depth + 1);
+      if (l === null || r === null || r < 0 || r > 30) return null;
+      return shiftOp === '<<' ? l * Math.pow(2, r) : Math.floor(l / Math.pow(2, r));
+    }
+    if (mulIdx > 0) {
+      const l = parseWgslIntExpr(s.slice(0, mulIdx), constMap, depth + 1);
+      const r = parseWgslIntExpr(s.slice(mulIdx + 1), constMap, depth + 1);
+      if (l === null || r === null) return null;
+      if (mulOp === '*') return l * r;
+      return r !== 0 ? Math.trunc(l / r) : null;
+    }
+    return null;
+  }
+
+  // Accurate WGSL type { size, align } resolver supporting scalars, vectors (including vec3
+  // align=16 and shorthand vec4f/u/i/h), matrices, nested structs with @align/@size,
+  // fixed/runtime arrays with balanced comma splitting, alias chains, and const lengths.
+  function resolveWgslTypeLayout(typeRaw, structMap, aliasMap, constMap, depth, inUniformSpace) {
+    if (depth > 16 || typeof typeRaw !== 'string') return null;
+    const t = typeRaw.trim();
+    if (!t) return null;
+    if (
+      t === 'f32' ||
+      t === 'i32' ||
+      t === 'u32' ||
+      t === 'bool' ||
+      t === 'atomic<u32>' ||
+      t === 'atomic<i32>'
+    ) {
+      return { size: 4, align: 4 };
+    }
+    if (t === 'f16') return { size: 2, align: 2 };
+    const vecMatch = /^vec([234])(?:<\s*(f32|i32|u32|f16)\s*>|([fiu]|h))?$/.exec(t);
+    if (vecMatch) {
+      const lanes = parseInt(vecMatch[1], 10);
+      const scalar = vecMatch[2] || vecMatch[3] || 'f32';
+      const elem = scalar === 'f16' || scalar === 'h' ? 2 : 4;
+      const align = lanes === 2 ? elem * 2 : elem * 4;
+      return { size: lanes * elem, align };
+    }
+    const matMatch = /^mat([234])x([234])(?:<\s*(f32|f16)\s*>|([fh]))?$/.exec(t);
+    if (matMatch) {
+      const cols = parseInt(matMatch[1], 10);
+      const rows = parseInt(matMatch[2], 10);
+      const scalar = matMatch[3] || matMatch[4] || 'f32';
+      const elem = scalar === 'f16' || scalar === 'h' ? 2 : 4;
+      const colAlign = rows === 2 ? elem * 2 : elem * 4;
+      return { size: cols * colAlign, align: colAlign };
+    }
+    if (t.startsWith('array<') && t.endsWith('>')) {
+      const inner = t.slice(6, -1).trim();
+      const args = splitWgslTopLevelCommas(inner);
+      if (args.length === 0) return null;
+      const elemLayout = resolveWgslTypeLayout(
+        args[0],
+        structMap,
+        aliasMap,
+        constMap,
+        depth + 1,
+        inUniformSpace
+      );
+      if (!elemLayout || elemLayout.size <= 0) return null;
+      const rawStride = roundUpWgslAlign(elemLayout.size, elemLayout.align);
+      const stride = inUniformSpace ? roundUpWgslAlign(rawStride, 16) : rawStride;
+      const arrAlign = inUniformSpace ? roundUpWgslAlign(elemLayout.align, 16) : elemLayout.align;
+      if (args.length >= 2) {
+        const count = parseWgslIntExpr(args[1], constMap, 0);
+        if (count === null || !Number.isSafeInteger(count) || count <= 0) return null;
+        const totalSize = stride * count;
+        if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return null;
+        return { size: totalSize, align: arrAlign };
       }
-      const elemType = inner.slice(0, commaIdx).trim();
-      const countStr = inner.slice(commaIdx + 1).trim();
-      const count = parseInt(countStr, 10);
-      const elemSize = estimateWgslTypeMinBytes(elemType, structMap, depth + 1);
-      if (elemSize > 0 && Number.isFinite(count) && count > 0) {
-        const stride = elemSize >= 16 ? Math.ceil(elemSize / 16) * 16 : elemSize;
-        return stride * count;
-      }
-      return elemSize;
+      return { size: Math.max(4, stride), align: arrAlign };
+    }
+    if (aliasMap && aliasMap.has(t)) {
+      return resolveWgslTypeLayout(
+        aliasMap.get(t),
+        structMap,
+        aliasMap,
+        constMap,
+        depth + 1,
+        inUniformSpace
+      );
     }
     if (structMap && structMap.has(t)) {
       const body = structMap.get(t);
-      const fields = body.split(',');
+      const fields = splitWgslTopLevelCommas(body);
       let offset = 0;
-      let maxAlign = 4;
+      let maxAlign = 1;
       for (let i = 0; i < fields.length; i += 1) {
-        const f = fields[i].trim();
+        const f = fields[i];
         if (!f) continue;
         const colon = f.indexOf(':');
         if (colon < 0) continue;
         const prefix = f.slice(0, colon);
         const fType = f.slice(colon + 1).trim();
-        const fSize = estimateWgslTypeMinBytes(fType, structMap, depth + 1);
-        let align = fSize >= 16 ? 16 : fSize >= 8 ? 8 : 4;
-        const alignMatch = /@align\(\s*(\d+)\s*\)/.exec(prefix);
+        const layout = resolveWgslTypeLayout(
+          fType,
+          structMap,
+          aliasMap,
+          constMap,
+          depth + 1,
+          inUniformSpace
+        );
+        if (!layout) return null;
+        let fieldAlign = layout.align;
+        let fieldSize = layout.size;
+        const isNestedStruct = Boolean(
+          (structMap && structMap.has(fType)) ||
+            (aliasMap && aliasMap.has(fType) && structMap && structMap.has(aliasMap.get(fType).trim()))
+        );
+        if (inUniformSpace && isNestedStruct) {
+          fieldAlign = roundUpWgslAlign(fieldAlign, 16);
+          fieldSize = roundUpWgslAlign(fieldSize, 16);
+        }
+        const alignMatch = /@align\s*\(\s*([^)]+)\)/.exec(prefix);
         if (alignMatch) {
-          const explicit = parseInt(alignMatch[1], 10);
-          if (explicit > align) align = explicit;
+          const explicitAlign = parseWgslIntExpr(alignMatch[1], constMap, 0);
+          if (explicitAlign && explicitAlign > fieldAlign) fieldAlign = explicitAlign;
         }
-        let size = fSize;
-        const sizeMatch = /@size\(\s*(\d+)\s*\)/.exec(prefix);
+        const sizeMatch = /@size\s*\(\s*([^)]+)\)/.exec(prefix);
         if (sizeMatch) {
-          const explicitSz = parseInt(sizeMatch[1], 10);
-          if (explicitSz > size) size = explicitSz;
+          const explicitSz = parseWgslIntExpr(sizeMatch[1], constMap, 0);
+          if (explicitSz && explicitSz > fieldSize) fieldSize = explicitSz;
         }
-        if (align > maxAlign) maxAlign = align;
-        offset = Math.ceil(offset / align) * align;
-        offset += size > 0 ? size : 4;
+        if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+        offset = roundUpWgslAlign(offset, fieldAlign) + fieldSize;
       }
-      return offset > 0 ? Math.ceil(offset / maxAlign) * maxAlign : 0;
+      if (offset <= 0) return null;
+      return { size: roundUpWgslAlign(offset, maxAlign), align: maxAlign };
     }
-    return 0;
+    return null;
+  }
+
+  function parseWgslAttrUintArg(src, pos, len) {
+    let i = skipWgslWs(src, pos, len);
+    if (i >= len || src.charCodeAt(i) !== 40 /* '(' */) return null;
+    i = skipWgslWs(src, i + 1, len);
+    let val = 0;
+    if (
+      i + 2 <= len &&
+      src.charCodeAt(i) === 48 &&
+      (src.charCodeAt(i + 1) === 120 || src.charCodeAt(i + 1) === 88)
+    ) {
+      i += 2;
+      const h0 = i;
+      while (i < len) {
+        const c = src.charCodeAt(i);
+        let d = -1;
+        if (c >= 48 && c <= 57) d = c - 48;
+        else if (c >= 97 && c <= 102) d = c - 87;
+        else if (c >= 65 && c <= 70) d = c - 55;
+        else break;
+        val = val * 16 + d;
+        if (val > 0xffffffff) return null;
+        i += 1;
+      }
+      if (i === h0) return null;
+    } else {
+      const d0 = i;
+      while (i < len && isWgslDigitCode(src.charCodeAt(i))) {
+        val = val * 10 + (src.charCodeAt(i) - 48);
+        if (val > 0xffffffff) return null;
+        i += 1;
+      }
+      if (i === d0) return null;
+    }
+    if (i < len) {
+      const suf = src.charCodeAt(i);
+      if (suf === 117 || suf === 105) i += 1;
+    }
+    i = skipWgslWs(src, i, len);
+    if (i < len && src.charCodeAt(i) === 44 /* ',' */) {
+      i = skipWgslWs(src, i + 1, len);
+    }
+    if (i >= len || src.charCodeAt(i) !== 41 /* ')' */) return null;
+    return { value: val, end: i + 1 };
+  }
+
+  function matchWgslGroupBindingVarDecl(src, atIdx, len) {
+    let p = atIdx;
+    let group = -1;
+    let binding = -1;
+    while (p < len && src.charCodeAt(p) === 64 /* '@' */) {
+      const nameStart = p + 1;
+      let q = nameStart;
+      while (q < len && isWgslIdentCharCode(src.charCodeAt(q))) q += 1;
+      const attrName = src.slice(nameStart, q);
+      if (attrName === 'group') {
+        const res = parseWgslAttrUintArg(src, q, len);
+        if (!res) return null;
+        group = res.value;
+        p = skipWgslWs(src, res.end, len);
+      } else if (attrName === 'binding') {
+        const res = parseWgslAttrUintArg(src, q, len);
+        if (!res) return null;
+        binding = res.value;
+        p = skipWgslWs(src, res.end, len);
+      } else {
+        const ws = skipWgslWs(src, q, len);
+        if (ws < len && src.charCodeAt(ws) === 40 /* '(' */) {
+          const closeP = skipWgslBalanced(src, ws, 40, 41);
+          if (closeP === -1) return null;
+          p = skipWgslWs(src, closeP + 1, len);
+        } else {
+          p = ws;
+        }
+      }
+    }
+    if (group < 0 || binding < 0) return null;
+    if (
+      !src.startsWith('var', p) ||
+      (p + 3 < len && isWgslIdentCharCode(src.charCodeAt(p + 3)))
+    ) {
+      return null;
+    }
+    p += 3;
+    let addrRaw = '';
+    let hasAddr = false;
+    const afterVarWs = skipWgslWs(src, p, len);
+    if (afterVarWs < len && src.charCodeAt(afterVarWs) === 60 /* '<' */) {
+      const closeAngle = src.indexOf('>', afterVarWs + 1);
+      if (closeAngle === -1) return null;
+      addrRaw = src.slice(afterVarWs + 1, closeAngle).trim();
+      if (addrRaw.length === 0) return null;
+      hasAddr = true;
+      p = closeAngle + 1;
+    }
+    const wsStart = p;
+    p = skipWgslWs(src, p, len);
+    if (!hasAddr && p === wsStart) return null;
+    if (p >= len || !isWgslIdentStartCode(src.charCodeAt(p))) return null;
+    const varNameStart = p;
+    p += 1;
+    while (p < len && isWgslIdentCharCode(src.charCodeAt(p))) p += 1;
+    const varName = src.slice(varNameStart, p);
+    p = skipWgslWs(src, p, len);
+    if (p >= len || src.charCodeAt(p) !== 58 /* ':' */) return null;
+    p = skipWgslWs(src, p + 1, len);
+    const semiIdx = src.indexOf(';', p);
+    if (semiIdx === -1 || semiIdx === p) return null;
+    const typeRaw = src.slice(p, semiIdx).trim();
+    if (typeRaw.length === 0) return null;
+    return {
+      group,
+      binding,
+      addrRaw,
+      varName,
+      typeRaw,
+      end: semiIdx + 1,
+    };
+  }
+
+  function parseWgslParamNames(paramText) {
+    if (!paramText || paramText.trim().length === 0) return null;
+    const parts = splitWgslTopLevelCommas(paramText);
+    let names = null;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) continue;
+      const colonIdx = part.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const head = part.slice(0, colonIdx).trim();
+      let end = head.length;
+      while (end > 0 && isWgslIdentCharCode(head.charCodeAt(end - 1))) end -= 1;
+      const name = head.slice(end);
+      if (name.length > 0 && isWgslIdentStartCode(name.charCodeAt(0))) {
+        if (!names) names = new Set();
+        names.add(name);
+      }
+    }
+    return names;
+  }
+
+  function classifyWgslTextureDimLocal(prefix) {
+    if (prefix.endsWith('_cube_array')) return 'cube-array';
+    if (prefix.endsWith('_cube')) return 'cube';
+    if (prefix.endsWith('_2d_array')) return '2d-array';
+    if (prefix.endsWith('_3d')) return '3d';
+    if (prefix.endsWith('_1d')) return '1d';
+    return '2d';
+  }
+
+  function classifyWgslVarDeclLocal(m) {
+    if (m.addrRaw.length > 0) {
+      const commaIdx = m.addrRaw.indexOf(',');
+      const space = (commaIdx === -1 ? m.addrRaw : m.addrRaw.slice(0, commaIdx))
+        .trim()
+        .toLowerCase();
+      if (space === 'uniform') {
+        return { binding: m.binding, kind: 'uniform' };
+      }
+      if (space === 'storage') {
+        let access = '';
+        if (commaIdx !== -1) {
+          const nextComma = m.addrRaw.indexOf(',', commaIdx + 1);
+          access = (
+            nextComma === -1
+              ? m.addrRaw.slice(commaIdx + 1)
+              : m.addrRaw.slice(commaIdx + 1, nextComma)
+          )
+            .trim()
+            .toLowerCase();
+        }
+        return {
+          binding: m.binding,
+          kind: access === 'read_write' || access === 'write' ? 'storage' : 'read-only-storage',
+        };
+      }
+      return null;
+    }
+    if (
+      m.typeRaw.startsWith('sampler_comparison') &&
+      (m.typeRaw.length === 18 || !isWgslIdentCharCode(m.typeRaw.charCodeAt(18)))
+    ) {
+      return { binding: m.binding, kind: 'sampler', comparison: true };
+    }
+    if (
+      m.typeRaw.startsWith('sampler') &&
+      (m.typeRaw.length === 7 || !isWgslIdentCharCode(m.typeRaw.charCodeAt(7)))
+    ) {
+      return { binding: m.binding, kind: 'sampler' };
+    }
+    if (m.typeRaw.startsWith('texture_storage_')) {
+      let pEnd = 16;
+      while (pEnd < m.typeRaw.length && isWgslIdentCharCode(m.typeRaw.charCodeAt(pEnd))) pEnd += 1;
+      const prefix = m.typeRaw.slice(0, pEnd);
+      const entry = {
+        binding: m.binding,
+        kind: 'storage-texture',
+        viewDimension: classifyWgslTextureDimLocal(prefix),
+      };
+      const ltIdx = m.typeRaw.indexOf('<', pEnd);
+      const gtIdx = ltIdx !== -1 ? m.typeRaw.indexOf('>', ltIdx + 1) : -1;
+      if (ltIdx !== -1 && gtIdx > ltIdx + 1) {
+        const inner = m.typeRaw.slice(ltIdx + 1, gtIdx);
+        const commaIdx = inner.indexOf(',');
+        const fmt = (commaIdx === -1 ? inner : inner.slice(0, commaIdx)).trim();
+        if (fmt.length > 0) entry.storageFormat = fmt;
+        if (commaIdx !== -1) {
+          const nextComma = inner.indexOf(',', commaIdx + 1);
+          const rawAccess = (
+            nextComma === -1 ? inner.slice(commaIdx + 1) : inner.slice(commaIdx + 1, nextComma)
+          )
+            .trim()
+            .toLowerCase();
+          if (rawAccess === 'read_write') entry.storageAccess = 'read-write';
+          else if (rawAccess === 'read') entry.storageAccess = 'read-only';
+        }
+      }
+      return entry;
+    }
+    if (m.typeRaw.startsWith('texture_')) {
+      let pEnd = 8;
+      while (pEnd < m.typeRaw.length && isWgslIdentCharCode(m.typeRaw.charCodeAt(pEnd))) pEnd += 1;
+      const prefix = m.typeRaw.slice(0, pEnd);
+      const entry = {
+        binding: m.binding,
+        kind: 'texture',
+        viewDimension: classifyWgslTextureDimLocal(prefix),
+      };
+      if (prefix.includes('_multisampled_')) entry.multisampled = true;
+      if (prefix.startsWith('texture_depth_')) {
+        entry.sampleType = 'depth';
+      } else {
+        const ltIdx = m.typeRaw.indexOf('<', pEnd);
+        const gtIdx = ltIdx !== -1 ? m.typeRaw.indexOf('>', ltIdx + 1) : -1;
+        if (ltIdx !== -1 && gtIdx > ltIdx + 1) {
+          let genericRaw = m.typeRaw.slice(ltIdx + 1, gtIdx).trim();
+          const commaIdx = genericRaw.indexOf(',');
+          if (commaIdx !== -1) genericRaw = genericRaw.slice(0, commaIdx).trim();
+          if (genericRaw === 'u32') entry.sampleType = 'uint';
+          else if (genericRaw === 'i32') entry.sampleType = 'sint';
+        }
+      }
+      return entry;
+    }
+    return null;
+  }
+
+  function scanWgslModuleInfo(wgslSource) {
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
+    const cacheable = wgslSource.length <= MAX_WGSL_ANALYSIS_CACHE_CHARS;
+    if (cacheable) {
+      const cached = _getBoundedWgslCache(_wgslModuleInfoCache, wgslSource);
+      if (cached !== undefined) return cached;
+    }
+    const cleaned = stripWgslCommentsAndStrings(wgslSource);
+    const len = cleaned.length;
+    const varDecls = [];
+    const fnMap = new Map();
+    const fnList = [];
+    let structMap = null;
+    let aliasMap = null;
+    let constMap = null;
+    let pendingStage = null;
+    let i = 0;
+    while (i < len) {
+      const c = cleaned.charCodeAt(i);
+      if (isWgslWsCode(c)) {
+        i += 1;
+        continue;
+      }
+      if (c === 64 /* '@' */) {
+        const m = matchWgslGroupBindingVarDecl(cleaned, i, len);
+        if (m) {
+          varDecls.push(m);
+          pendingStage = null;
+          i = m.end;
+          continue;
+        }
+        let q = i + 1;
+        while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+        const attrName = cleaned.slice(i + 1, q);
+        if (attrName === 'compute' || attrName === 'vertex' || attrName === 'fragment') {
+          pendingStage = attrName;
+        }
+        const ws = skipWgslWs(cleaned, q, len);
+        if (ws < len && cleaned.charCodeAt(ws) === 40 /* '(' */) {
+          const closeP = skipWgslBalanced(cleaned, ws, 40, 41);
+          i = closeP !== -1 ? closeP + 1 : ws + 1;
+        } else {
+          i = q > i + 1 ? q : i + 1;
+        }
+        continue;
+      }
+      if (
+        c === 102 /* 'f' */ &&
+        i + 2 < len &&
+        cleaned.charCodeAt(i + 1) === 110 /* 'n' */ &&
+        isWgslWsCode(cleaned.charCodeAt(i + 2)) &&
+        (i === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(i - 1)))
+      ) {
+        let q = skipWgslWs(cleaned, i + 2, len);
+        if (q < len && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+          const nameStart = q;
+          q += 1;
+          while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+          const fnName = cleaned.slice(nameStart, q);
+          q = skipWgslWs(cleaned, q, len);
+          if (q < len && cleaned.charCodeAt(q) === 40 /* '(' */) {
+            const closeParen = skipWgslBalanced(cleaned, q, 40, 41);
+            if (closeParen !== -1) {
+              let braceIdx = closeParen + 1;
+              while (braceIdx < len) {
+                const bc = cleaned.charCodeAt(braceIdx);
+                if (bc === 123 /* '{' */ || bc === 59 /* ';' */) break;
+                braceIdx += 1;
+              }
+              if (braceIdx < len && cleaned.charCodeAt(braceIdx) === 123 /* '{' */) {
+                const closeBrace = skipWgslBalanced(cleaned, braceIdx, 123, 125);
+                if (closeBrace !== -1) {
+                  const fnRec = {
+                    name: fnName,
+                    stage: pendingStage,
+                    bodyStart: braceIdx + 1,
+                    bodyEnd: closeBrace,
+                    paramNames: parseWgslParamNames(cleaned.slice(q + 1, closeParen)),
+                  };
+                  fnMap.set(fnName, fnRec);
+                  fnList.push(fnRec);
+                  pendingStage = null;
+                  i = closeBrace + 1;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+        pendingStage = null;
+        i += 2;
+        continue;
+      }
+      if (
+        c === 115 /* 's' */ &&
+        cleaned.startsWith('struct', i) &&
+        (i === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(i - 1))) &&
+        i + 6 < len &&
+        isWgslWsCode(cleaned.charCodeAt(i + 6))
+      ) {
+        pendingStage = null;
+        let q = skipWgslWs(cleaned, i + 6, len);
+        if (q < len && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+          const nameStart = q;
+          q += 1;
+          while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+          const sName = cleaned.slice(nameStart, q);
+          const openBrace = skipWgslWs(cleaned, q, len);
+          if (openBrace < len && cleaned.charCodeAt(openBrace) === 123 /* '{' */) {
+            const closeBrace = skipWgslBalanced(cleaned, openBrace, 123, 125);
+            if (closeBrace !== -1) {
+              if (!structMap) structMap = new Map();
+              structMap.set(sName, cleaned.slice(openBrace + 1, closeBrace));
+              i = closeBrace + 1;
+              continue;
+            }
+          }
+        }
+        i += 6;
+        continue;
+      }
+      if (
+        c === 97 /* 'a' */ &&
+        cleaned.startsWith('alias', i) &&
+        (i === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(i - 1))) &&
+        i + 5 < len &&
+        isWgslWsCode(cleaned.charCodeAt(i + 5))
+      ) {
+        pendingStage = null;
+        let q = skipWgslWs(cleaned, i + 5, len);
+        if (q < len && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+          const nameStart = q;
+          q += 1;
+          while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+          const aName = cleaned.slice(nameStart, q);
+          q = skipWgslWs(cleaned, q, len);
+          if (q < len && cleaned.charCodeAt(q) === 61 /* '=' */) {
+            const semiIdx = cleaned.indexOf(';', q + 1);
+            if (semiIdx !== -1) {
+              const target = cleaned.slice(q + 1, semiIdx).trim();
+              if (target.length > 0) {
+                if (!aliasMap) aliasMap = new Map();
+                aliasMap.set(aName, target);
+              }
+              i = semiIdx + 1;
+              continue;
+            }
+          }
+        }
+        i += 5;
+        continue;
+      }
+      if (
+        ((c === 99 /* 'c' */ && cleaned.startsWith('const', i) && i + 5 < len && isWgslWsCode(cleaned.charCodeAt(i + 5))) ||
+          (c === 111 /* 'o' */ &&
+            cleaned.startsWith('override', i) &&
+            i + 8 < len &&
+            isWgslWsCode(cleaned.charCodeAt(i + 8)))) &&
+        (i === 0 || !isWgslIdentCharCode(cleaned.charCodeAt(i - 1)))
+      ) {
+        pendingStage = null;
+        const kwLen = c === 99 ? 5 : 8;
+        let q = skipWgslWs(cleaned, i + kwLen, len);
+        if (q < len && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+          const nameStart = q;
+          q += 1;
+          while (q < len && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+          const cName = cleaned.slice(nameStart, q);
+          const semiIdx = cleaned.indexOf(';', q);
+          if (semiIdx !== -1) {
+            const eqIdx = cleaned.indexOf('=', q);
+            if (eqIdx !== -1 && eqIdx < semiIdx) {
+              const expr = cleaned.slice(eqIdx + 1, semiIdx).trim();
+              if (expr.length > 0) {
+                if (!constMap) constMap = new Map();
+                constMap.set(cName, expr);
+              }
+            }
+            i = semiIdx + 1;
+            continue;
+          }
+        }
+        i += kwLen;
+        continue;
+      }
+      if (c === 123 /* '{' */) {
+        pendingStage = null;
+        const closeBrace = skipWgslBalanced(cleaned, i, 123, 125);
+        i = closeBrace === -1 ? len : closeBrace + 1;
+        continue;
+      }
+      if (c === 59 /* ';' */) {
+        pendingStage = null;
+      }
+      i += 1;
+    }
+    const info = { cleaned, varDecls, fnMap, fnList, structMap, aliasMap, constMap };
+    if (cacheable) _setBoundedWgslCache(_wgslModuleInfoCache, wgslSource, info);
+    return info;
+  }
+
+  const WGSL_NON_REF_KEYWORDS = new Set([
+    'if',
+    'else',
+    'for',
+    'while',
+    'loop',
+    'switch',
+    'case',
+    'default',
+    'break',
+    'continue',
+    'continuing',
+    'return',
+    'discard',
+    'true',
+    'false',
+    'struct',
+    'alias',
+    'fn',
+    'enable',
+    'requires',
+    'diagnostic',
+  ]);
+
+  function isIdentShadowedInScopes(scopes, ident) {
+    for (let s = scopes.length - 1; s >= 0; s -= 1) {
+      const set = scopes[s];
+      if (set && set.has(ident)) return true;
+    }
+    return false;
+  }
+
+  // Traces the static call graph starting from `roots` (entry point + transitively called helper
+  // functions), collecting every unshadowed, non-field identifier referenced inside reachable bodies.
+  function collectReachableWgslIdents(cleaned, fnMap, roots) {
+    const reachableIdents = new Set();
+    const visitedFns = new Set();
+    const queue = [];
+    for (let r = 0; r < roots.length; r += 1) {
+      const fn = roots[r];
+      if (fn && !visitedFns.has(fn.name)) {
+        visitedFns.add(fn.name);
+        queue.push(fn);
+      }
+    }
+    while (queue.length > 0) {
+      const fn = queue.shift();
+      const start = fn.bodyStart;
+      const end = fn.bodyEnd;
+      const scopes = [fn.paramNames || null, null];
+      let pendingLocalName = null;
+      let i = start;
+      while (i < end) {
+        const c = cleaned.charCodeAt(i);
+        if (c === 123 /* '{' */) {
+          scopes.push(null);
+          i += 1;
+          continue;
+        }
+        if (c === 125 /* '}' */) {
+          if (scopes.length > 1) scopes.pop();
+          pendingLocalName = null;
+          i += 1;
+          continue;
+        }
+        if (c === 59 /* ';' */) {
+          if (pendingLocalName !== null) {
+            const topIdx = scopes.length - 1;
+            let topSet = scopes[topIdx];
+            if (!topSet) {
+              topSet = new Set();
+              scopes[topIdx] = topSet;
+            }
+            topSet.add(pendingLocalName);
+            pendingLocalName = null;
+          }
+          i += 1;
+          continue;
+        }
+        if (isWgslIdentStartCode(c)) {
+          const prevChar = i > start ? cleaned.charCodeAt(i - 1) : 0;
+          const tokStart = i;
+          i += 1;
+          while (i < end && isWgslIdentCharCode(cleaned.charCodeAt(i))) i += 1;
+          if (prevChar === 46 /* '.' */) continue;
+          const tok = cleaned.slice(tokStart, i);
+          if (tok === 'let' || tok === 'const' || tok === 'var') {
+            let q = skipWgslWs(cleaned, i, end);
+            if (tok === 'var' && q < end && cleaned.charCodeAt(q) === 60 /* '<' */) {
+              const closeA = cleaned.indexOf('>', q + 1);
+              if (closeA !== -1 && closeA < end) {
+                q = skipWgslWs(cleaned, closeA + 1, end);
+              }
+            }
+            if (q < end && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
+              const localStart = q;
+              q += 1;
+              while (q < end && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
+              pendingLocalName = cleaned.slice(localStart, q);
+              i = q;
+            }
+            continue;
+          }
+          if (WGSL_NON_REF_KEYWORDS.has(tok)) continue;
+          if (isIdentShadowedInScopes(scopes, tok)) continue;
+          reachableIdents.add(tok);
+          const targetFn = fnMap.get(tok);
+          if (targetFn && !visitedFns.has(tok)) {
+            const afterWs = skipWgslWs(cleaned, i, end);
+            if (afterWs < end && cleaned.charCodeAt(afterWs) === 40 /* '(' */) {
+              visitedFns.add(tok);
+              queue.push(targetFn);
+            }
+          }
+          continue;
+        }
+        i += 1;
+      }
+    }
+    return reachableIdents;
+  }
+
+  // Parses statically reachable `@group(G) @binding(B)` declarations from the active entry point
+  // (`stage` / `entryPoint`) + transitively called helpers, computing accurate `minBindingSize`
+  // for every uniform/storage buffer binding.
+  function parseWgslStaticReachableBindings(wgslSource, stage = null, entryPoint = null) {
+    const emptyRes = {
+      byGroup: new Map(),
+      maxReachableGroup: -1,
+      hadDeadDeclsByGroup: new Set(),
+      hasFunctions: false,
+    };
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return emptyRes;
+    if (wgslSource.indexOf('@group') === -1 && wgslSource.indexOf('@binding') === -1) {
+      return emptyRes;
+    }
+    const cacheable = wgslSource.length <= MAX_WGSL_ANALYSIS_CACHE_CHARS;
+    const epKey = `${stage || ''}|${entryPoint || ''}`;
+    if (cacheable) {
+      const perSrc = _getBoundedWgslCache(_wgslReachableCache, wgslSource);
+      if (perSrc && perSrc.has(epKey)) return perSrc.get(epKey);
+    }
+    const info = scanWgslModuleInfo(wgslSource);
+    if (!info || info.varDecls.length === 0) {
+      if (cacheable) {
+        let perSrc = _wgslReachableCache.get(wgslSource);
+        if (!perSrc) {
+          perSrc = new Map();
+          _setBoundedWgslCache(_wgslReachableCache, wgslSource, perSrc);
+        }
+        perSrc.set(epKey, emptyRes);
+      }
+      return emptyRes;
+    }
+
+    const hasFunctions = info.fnList.length > 0;
+    let reachableIdents = null;
+    if (hasFunctions) {
+      const roots = [];
+      if (typeof entryPoint === 'string' && entryPoint.length > 0 && info.fnMap.has(entryPoint)) {
+        roots.push(info.fnMap.get(entryPoint));
+      } else if (stage === 'compute' || stage === 'vertex' || stage === 'fragment') {
+        for (let i = 0; i < info.fnList.length; i += 1) {
+          if (info.fnList[i].stage === stage) roots.push(info.fnList[i]);
+        }
+        if (roots.length === 0) {
+          const defName =
+            stage === 'compute' ? 'cs_main' : stage === 'fragment' ? 'fs_main' : 'vs_main';
+          if (info.fnMap.has(defName)) roots.push(info.fnMap.get(defName));
+        }
+      } else {
+        for (let i = 0; i < info.fnList.length; i += 1) {
+          if (info.fnList[i].stage !== null) roots.push(info.fnList[i]);
+        }
+        if (roots.length === 0) {
+          for (let i = 0; i < info.fnList.length; i += 1) roots.push(info.fnList[i]);
+        }
+      }
+      reachableIdents = collectReachableWgslIdents(info.cleaned, info.fnMap, roots);
+    }
+
+    const byGroupMap = new Map();
+    const hadDeadDeclsByGroup = new Set();
+    let maxReachableGroup = -1;
+    for (let i = 0; i < info.varDecls.length; i += 1) {
+      const m = info.varDecls[i];
+      if (hasFunctions && !reachableIdents.has(m.varName)) {
+        hadDeadDeclsByGroup.add(m.group);
+        continue;
+      }
+      const entry = classifyWgslVarDeclLocal(m);
+      if (!entry) continue;
+      if (
+        entry.kind === 'uniform' ||
+        entry.kind === 'storage' ||
+        entry.kind === 'read-only-storage'
+      ) {
+        const isUniform = entry.kind === 'uniform';
+        const layout = resolveWgslTypeLayout(
+          m.typeRaw,
+          info.structMap,
+          info.aliasMap,
+          info.constMap,
+          0,
+          isUniform
+        );
+        if (layout && layout.size > 0) {
+          entry.minBindingSize = isUniform
+            ? layout.size
+            : roundUpWgslAlign(layout.size, 4);
+        }
+      }
+      let gMap = byGroupMap.get(m.group);
+      if (!gMap) {
+        gMap = new Map();
+        byGroupMap.set(m.group, gMap);
+      }
+      if (!gMap.has(m.binding)) {
+        gMap.set(m.binding, entry);
+        if (m.group > maxReachableGroup) maxReachableGroup = m.group;
+      }
+    }
+
+    const byGroup = new Map();
+    for (const [gIdx, bindingMap] of byGroupMap.entries()) {
+      byGroup.set(
+        gIdx,
+        Array.from(bindingMap.values()).sort((a, b) => a.binding - b.binding)
+      );
+    }
+    const result = { byGroup, maxReachableGroup, hadDeadDeclsByGroup, hasFunctions };
+    if (cacheable) {
+      let perSrc = _wgslReachableCache.get(wgslSource);
+      if (!perSrc) {
+        perSrc = new Map();
+        _setBoundedWgslCache(_wgslReachableCache, wgslSource, perSrc);
+      }
+      perSrc.set(epKey, result);
+    }
+    return result;
+  }
+
+  function mergeReachableBindingLists(listA, listB) {
+    if (!Array.isArray(listA) || listA.length === 0) return Array.isArray(listB) ? listB : EMPTY_DYNAMIC_OFFSETS;
+    if (!Array.isArray(listB) || listB.length === 0) return listA;
+    const byBinding = new Map();
+    for (let i = 0; i < listA.length; i += 1) {
+      byBinding.set(listA[i].binding, listA[i]);
+    }
+    for (let i = 0; i < listB.length; i += 1) {
+      const fb = listB[i];
+      const existing = byBinding.get(fb.binding);
+      if (!existing) {
+        byBinding.set(fb.binding, fb);
+      } else {
+        const minA = extractBindingMinSize(existing);
+        const minB = extractBindingMinSize(fb);
+        const maxMin = minB > minA ? minB : minA;
+        if (existing.kind === 'read-only-storage' && fb.kind === 'storage') {
+          byBinding.set(fb.binding, maxMin > minB ? { ...fb, minBindingSize: maxMin } : fb);
+        } else if (maxMin > minA) {
+          byBinding.set(fb.binding, { ...existing, minBindingSize: maxMin });
+        }
+      }
+    }
+    return Array.from(byBinding.values()).sort((a, b) => a.binding - b.binding);
   }
 
   function parseWgslGroupBufferMinBindingSizes(wgslSource, targetGroup) {
     if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
+    if (wgslSource.indexOf('@group') === -1 && wgslSource.indexOf('@binding') === -1) return null;
+    const cacheable = wgslSource.length <= MAX_WGSL_ANALYSIS_CACHE_CHARS;
+    if (cacheable) {
+      const perSrc = _getBoundedWgslCache(_wgslMinSizesByGroupCache, wgslSource);
+      if (perSrc && perSrc.has(targetGroup)) return perSrc.get(targetGroup);
+    }
+    let out = null;
+    const info = scanWgslModuleInfo(wgslSource);
+    if (info && info.varDecls.length > 0) {
+      for (let i = 0; i < info.varDecls.length; i += 1) {
+        const m = info.varDecls[i];
+        if (m.group !== targetGroup || m.addrRaw.length === 0) continue;
+        const commaIdx = m.addrRaw.indexOf(',');
+        const addrKind = (commaIdx === -1 ? m.addrRaw : m.addrRaw.slice(0, commaIdx))
+          .trim()
+          .toLowerCase();
+        if (addrKind !== 'uniform' && addrKind !== 'storage') continue;
+        const isUniform = addrKind === 'uniform';
+        const layout = resolveWgslTypeLayout(
+          m.typeRaw,
+          info.structMap,
+          info.aliasMap,
+          info.constMap,
+          0,
+          isUniform
+        );
+        if (!layout || layout.size <= 0) continue;
+        const minBytes = isUniform ? layout.size : roundUpWgslAlign(layout.size, 4);
+        if (!out) out = new Map();
+        const prev = out.get(m.binding) || 0;
+        if (minBytes > prev) out.set(m.binding, minBytes);
+      }
+    }
     if (targetGroup === 0) {
       const pc = getPipelineCodec();
       if (pc && typeof pc.parseWgslBufferMinBindingSizes === 'function') {
-        return pc.parseWgslBufferMinBindingSizes(wgslSource);
+        const pcMap = pc.parseWgslBufferMinBindingSizes(wgslSource);
+        if (pcMap && pcMap.size > 0) {
+          if (!out) out = new Map();
+          for (const [binding, minBytes] of pcMap.entries()) {
+            const prev = out.get(binding) || 0;
+            if (minBytes > prev) out.set(binding, minBytes);
+          }
+        }
       }
     }
-    if (wgslSource.indexOf('@group') === -1 || wgslSource.indexOf('@binding') === -1) return null;
-    const pc = getPipelineCodec();
-    const cleaned =
-      pc && typeof pc.stripWgslComments === 'function' ? pc.stripWgslComments(wgslSource) : wgslSource;
-    const structMap = new Map();
-    const structRe = /\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}/g;
-    let sm;
-    while ((sm = structRe.exec(cleaned)) !== null) {
-      structMap.set(sm[1], sm[2]);
-    }
-    let out = null;
-    const varRe =
-      /(?:@group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\)|@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))\s*var<\s*(uniform|storage)(?:\s*,\s*[a-z_]+)?\s*>\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*([^;=]+);/g;
-    let vm;
-    while ((vm = varRe.exec(cleaned)) !== null) {
-      const grp = vm[1] !== undefined ? parseInt(vm[1], 10) : parseInt(vm[4], 10);
-      if (grp !== targetGroup) continue;
-      const binding = vm[2] !== undefined ? parseInt(vm[2], 10) : parseInt(vm[3], 10);
-      const addrKind = vm[5];
-      const rawBytes = estimateWgslTypeMinBytes(vm[6], structMap, 0);
-      if (rawBytes <= 0) continue;
-      const minBytes = addrKind === 'storage' ? Math.ceil(rawBytes / 4) * 4 : rawBytes;
-      if (!out) out = new Map();
-      const prev = out.get(binding) || 0;
-      if (minBytes > prev) out.set(binding, minBytes);
+    if (cacheable) {
+      let perSrc = _wgslMinSizesByGroupCache.get(wgslSource);
+      if (!perSrc) {
+        perSrc = new Map();
+        _setBoundedWgslCache(_wgslMinSizesByGroupCache, wgslSource, perSrc);
+      }
+      perSrc.set(targetGroup, out);
     }
     return out;
   }
 
   function fillGroupRemapMinBindingSizes(bindings, targetGroup, stageReflections, wgslSources) {
     if (!Array.isArray(bindings) || bindings.length === 0) return bindings;
-    if (targetGroup === 0) {
-      const pc = getPipelineCodec();
-      if (pc && typeof pc.fillRemapMinBindingSizes === 'function') {
-        return pc.fillRemapMinBindingSizes(bindings, stageReflections, wgslSources);
-      }
-    }
     let hasBuffer = false;
     for (let i = 0; i < bindings.length; i += 1) {
       const k = bindings[i] && bindings[i].kind;
@@ -2462,19 +3553,19 @@
         }
       }
     }
-    if (minByBinding.size === 0) return bindings;
     let mutated = false;
     const out = new Array(bindings.length);
     for (let i = 0; i < bindings.length; i += 1) {
       const b = bindings[i];
       if (b && (b.kind === 'uniform' || b.kind === 'read-only-storage' || b.kind === 'storage')) {
         const hinted = minByBinding.get(b.binding) || 0;
-        const existing =
+        const existing = extractBindingMinSize(b);
+        const eff = hinted > existing ? hinted : existing;
+        const curProp =
           typeof b.minBindingSize === 'number' && Number.isFinite(b.minBindingSize)
             ? b.minBindingSize
             : 0;
-        const eff = hinted > existing ? hinted : existing;
-        if (eff > 0 && eff !== existing) {
+        if (eff > 0 && eff !== curProp) {
           out[i] = { ...b, minBindingSize: eff };
           mutated = true;
           continue;
@@ -2485,95 +3576,363 @@
     return mutated ? out : bindings;
   }
 
-  function resolveShaderSourceForModule(pc, mod) {
+  function resolveShaderHashKey(mod) {
+    if (!mod || typeof mod !== 'object') return null;
+    if (typeof mod.resolvedHash === 'string' && mod.resolvedHash.length > 0) return mod.resolvedHash;
+    if (typeof mod.requestedHash === 'string' && mod.requestedHash.length > 0) return mod.requestedHash;
+    if (typeof mod.hashHex === 'string' && mod.hashHex.length > 0) return mod.hashHex;
+    return null;
+  }
+
+  function resolveShaderSourceForModule(pc, mod, proc = null, stageName = null) {
     if (!mod) return '';
     if (pc && typeof pc.getShaderSourceText === 'function') {
       const src = pc.getShaderSourceText(mod);
       if (typeof src === 'string' && src.length > 0) return src;
     }
+    if (typeof mod._interstageCode === 'string' && mod._interstageCode.length > 0) {
+      return mod._interstageCode;
+    }
     if (typeof mod.code === 'string' && mod.code.length > 0) return mod.code;
     if (typeof mod.wgsl === 'string' && mod.wgsl.length > 0) return mod.wgsl;
+    const compat = getWgslCompat();
+    if (compat && typeof compat.getRegisteredShaderModuleSource === 'function' && mod.module) {
+      const regSrc = compat.getRegisteredShaderModuleSource(mod.module);
+      if (typeof regSrc === 'string' && regSrc.length > 0) return regSrc;
+    }
+    const hashKey = resolveShaderHashKey(mod);
+    if (hashKey && proc && proc.wgslPackCache && typeof proc.wgslPackCache.getWgsl === 'function') {
+      try {
+        const packSrc =
+          (stageName && proc.wgslPackCache.getWgsl(hashKey, stageName)) ||
+          proc.wgslPackCache.getWgsl(hashKey);
+        if (typeof packSrc === 'string' && packSrc.length > 0) return packSrc;
+      } catch (_) {
+        // Non-fatal: fall through to reflection or empty source.
+      }
+    }
     return '';
+  }
+
+  function resolveStageReflectionForModule(proc, mod, stageName = null) {
+    if (!mod) return null;
+    if (mod.reflection && typeof mod.reflection === 'object') return mod.reflection;
+    if (!proc) return null;
+    if (typeof proc._resolveShaderReflection === 'function') {
+      try {
+        const direct = proc._resolveShaderReflection(0, mod, stageName);
+        if (direct && typeof direct === 'object') return direct;
+      } catch (_) {
+        // Non-fatal.
+      }
+    }
+    const reg = proc.reflectionRegistry;
+    if (!reg || typeof reg !== 'object') return null;
+    const hashKey = resolveShaderHashKey(mod);
+    if (!hashKey) return null;
+    try {
+      if (typeof reg.getStageReflection === 'function') return reg.getStageReflection(hashKey) || null;
+      if (typeof reg.getStage === 'function') return reg.getStage(hashKey) || null;
+      if (typeof reg.getShaderReflection === 'function') return reg.getShaderReflection(hashKey) || null;
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function extractReflectionBindingsByGroup(stageReflections) {
+    if (!Array.isArray(stageReflections) || stageReflections.length === 0) return null;
+    let sawSchema = false;
+    const byGroupMap = new Map();
+    const addEntry = (gIdx, entry) => {
+      if (!entry || !Number.isInteger(entry.binding)) return;
+      let gMap = byGroupMap.get(gIdx);
+      if (!gMap) {
+        gMap = new Map();
+        byGroupMap.set(gIdx, gMap);
+      }
+      const existing = gMap.get(entry.binding);
+      if (!existing) {
+        gMap.set(entry.binding, entry);
+      } else {
+        const minA = extractBindingMinSize(existing);
+        const minB = extractBindingMinSize(entry);
+        const maxMin = minB > minA ? minB : minA;
+        if (existing.kind === 'read-only-storage' && entry.kind === 'storage') {
+          gMap.set(entry.binding, maxMin > minB ? { ...entry, minBindingSize: maxMin } : entry);
+        } else if (maxMin > minA) {
+          gMap.set(entry.binding, { ...existing, minBindingSize: maxMin });
+        }
+      }
+    };
+    for (let si = 0; si < stageReflections.length; si += 1) {
+      const stageRefl = stageReflections[si];
+      if (!stageRefl || typeof stageRefl !== 'object') continue;
+      const groupLists =
+        (Array.isArray(stageRefl.bindGroupLayouts) && stageRefl.bindGroupLayouts) ||
+        (Array.isArray(stageRefl.groupLayouts) && stageRefl.groupLayouts) ||
+        (Array.isArray(stageRefl.group_layouts) && stageRefl.group_layouts) ||
+        null;
+      if (groupLists) {
+        sawSchema = true;
+        for (let i = 0; i < groupLists.length; i += 1) {
+          const item = groupLists[i];
+          const gIdx = item && typeof item === 'object' && Number.isInteger(item.group) ? item.group : i;
+          const entries = Array.isArray(item) ? item : item && Array.isArray(item.entries) ? item.entries : null;
+          if (!entries) continue;
+          for (let j = 0; j < entries.length; j += 1) {
+            const le = entries[j];
+            if (!le || !Number.isInteger(le.binding)) continue;
+            if (le.buffer) {
+              const bType = le.buffer.type || 'uniform';
+              const e = {
+                binding: le.binding,
+                kind: bType === 'storage' || bType === 'read-only-storage' ? bType : 'uniform',
+              };
+              const minSz = extractBindingMinSize(le);
+              if (minSz > 0) e.minBindingSize = minSz;
+              addEntry(gIdx, e);
+            } else if (le.storageTexture) {
+              addEntry(gIdx, {
+                binding: le.binding,
+                kind: 'storage-texture',
+                storageFormat: le.storageTexture.format || 'rgba8unorm',
+                viewDimension: le.storageTexture.viewDimension || '2d',
+                storageAccess: le.storageTexture.access || 'write-only',
+              });
+            } else if (le.texture) {
+              addEntry(gIdx, {
+                binding: le.binding,
+                kind: 'texture',
+                sampleType: le.texture.sampleType || 'float',
+                viewDimension: le.texture.viewDimension || '2d',
+                multisampled: Boolean(le.texture.multisampled),
+              });
+            } else if (le.sampler) {
+              addEntry(gIdx, {
+                binding: le.binding,
+                kind: 'sampler',
+                comparison: le.sampler.type === 'comparison',
+              });
+            }
+          }
+        }
+      }
+      if (Array.isArray(stageRefl.bindings)) {
+        sawSchema = true;
+        for (let i = 0; i < stageRefl.bindings.length; i += 1) {
+          const b = stageRefl.bindings[i];
+          if (!b || !Number.isInteger(b.binding)) continue;
+          const gIdx = Number.isInteger(b.group) ? b.group : 0;
+          const rawKind = typeof b.kind === 'string' ? b.kind.toLowerCase() : '';
+          let kind = null;
+          if (rawKind === 'uniform' || rawKind === 'uniform_buffer') kind = 'uniform';
+          else if (rawKind === 'storage' || rawKind === 'storage_buffer') kind = 'storage';
+          else if (rawKind === 'read-only-storage' || rawKind === 'read_only_storage') kind = 'read-only-storage';
+          else if (rawKind === 'sampler' || rawKind === 'comparison_sampler') kind = 'sampler';
+          else if (rawKind === 'storage-texture' || rawKind === 'storage_texture') kind = 'storage-texture';
+          else if (rawKind === 'texture' || rawKind === 'sampled_texture' || rawKind === 'depth_texture') kind = 'texture';
+          if (!kind) continue;
+          const e = { binding: b.binding, kind };
+          const minSz = extractBindingMinSize(b);
+          if (minSz > 0) e.minBindingSize = minSz;
+          if (kind === 'sampler') e.comparison = Boolean(b.comparison || rawKind === 'comparison_sampler');
+          if (kind === 'texture') {
+            if (b.sampleType || b.sample_type) e.sampleType = b.sampleType || b.sample_type;
+            if (b.viewDimension || b.view_dimension) e.viewDimension = b.viewDimension || b.view_dimension;
+            if (b.multisampled) e.multisampled = true;
+          }
+          if (kind === 'storage-texture') {
+            if (b.storageFormat || b.storage_format || b.format) {
+              e.storageFormat = b.storageFormat || b.storage_format || b.format;
+            }
+            if (b.viewDimension || b.view_dimension) e.viewDimension = b.viewDimension || b.view_dimension;
+            if (b.storageAccess || b.access) e.storageAccess = b.storageAccess || b.access;
+          }
+          addEntry(gIdx, e);
+        }
+      }
+    }
+    if (!sawSchema) return null;
+    const out = new Map();
+    for (const [gIdx, gMap] of byGroupMap.entries()) {
+      out.set(gIdx, Array.from(gMap.values()).sort((a, b) => a.binding - b.binding));
+    }
+    return out;
+  }
+
+  function resolvePipelineMetaRecord(handler, isCompute, pipelineId) {
+    if (!handler || !pipelineId) return null;
+    if (isCompute) {
+      return (handler.computePipelineMeta && handler.computePipelineMeta.get(pipelineId)) || null;
+    }
+    const proc = handler.processor || null;
+    return (
+      (handler.renderPipelineAutoLayoutMeta && handler.renderPipelineAutoLayoutMeta.get(pipelineId)) ||
+      (proc && proc._pipelineMeta && proc._pipelineMeta.get(pipelineId)) ||
+      null
+    );
+  }
+
+  function mergeMetaMinSizesIntoBindings(bindings, metaBindings) {
+    if (!Array.isArray(bindings) || bindings.length === 0) return bindings;
+    if (!Array.isArray(metaBindings) || metaBindings.length === 0) return bindings;
+    let mutated = false;
+    let out = null;
+    for (let i = 0; i < bindings.length; i += 1) {
+      const b = bindings[i];
+      if (!b || (b.kind !== 'uniform' && b.kind !== 'storage' && b.kind !== 'read-only-storage')) {
+        continue;
+      }
+      let metaMin = 0;
+      for (let j = 0; j < metaBindings.length; j += 1) {
+        const mb = metaBindings[j];
+        if (mb && mb.binding === b.binding) {
+          const m = extractBindingMinSize(mb);
+          if (m > metaMin) metaMin = m;
+        }
+      }
+      const curMin = extractBindingMinSize(b);
+      if (metaMin > curMin) {
+        if (!out) out = bindings.slice();
+        out[i] = { ...b, minBindingSize: metaMin };
+        mutated = true;
+      }
+    }
+    return mutated ? out : bindings;
   }
 
   function resolvePipelineWgslBindingsForGroup(handler, isCompute, pipelineId, groupIndex) {
     if (!handler || !pipelineId || !Number.isInteger(groupIndex) || groupIndex < 0) return null;
     const proc = handler.processor || null;
-    const meta = isCompute
-      ? handler.computePipelineMeta && handler.computePipelineMeta.get(pipelineId)
-      : (handler.renderPipelineAutoLayoutMeta && handler.renderPipelineAutoLayoutMeta.get(pipelineId)) ||
-        (proc && proc._pipelineMeta && proc._pipelineMeta.get(pipelineId)) ||
-        null;
+    const meta = resolvePipelineMetaRecord(handler, isCompute, pipelineId);
     if (meta && meta._wgslBindingsByGroup instanceof Map) {
       return meta._wgslBindingsByGroup.get(groupIndex) || EMPTY_DYNAMIC_OFFSETS;
     }
-    if (groupIndex === 0 && meta && Array.isArray(meta.wgslBindings) && meta.wgslBindings.length > 0) {
-      return meta.wgslBindings;
-    }
     const pc = getPipelineCodec();
-    if (!pc || typeof pc.parseWgslBindingsByGroup !== 'function') {
-      return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings) ? meta.wgslBindings : null;
-    }
     const shaderModules = proc && proc.shaderModules;
     if (!shaderModules) {
-      return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings) ? meta.wgslBindings : null;
+      return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings)
+        ? fillGroupRemapMinBindingSizes(meta.wgslBindings, 0, null, null)
+        : null;
     }
     const wgslSources = [];
     const stageReflections = [];
     let mergedByGroup = null;
+    let maxReachableGroup = -1;
+    let hadDeadDeclsByGroup = null;
+    let resolvedFromSource = false;
+
     if (isCompute) {
       const csId = meta && meta.csId ? meta.csId : 0;
       const csMod = csId ? shaderModules.get(csId) : null;
-      const csSrc = resolveShaderSourceForModule(pc, csMod);
-      if (!csSrc) {
-        return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings) ? meta.wgslBindings : null;
+      const csSrc = resolveShaderSourceForModule(pc, csMod, proc, 'compute');
+      const csRefl = resolveStageReflectionForModule(proc, csMod, 'compute');
+      if (csRefl) stageReflections.push(csRefl);
+      if (csSrc) {
+        wgslSources.push(csSrc);
+        const csEntryPoint = (meta && meta.entryPoint) || null;
+        const parsed = parseWgslStaticReachableBindings(csSrc, 'compute', csEntryPoint);
+        mergedByGroup = parsed.byGroup;
+        maxReachableGroup = parsed.maxReachableGroup;
+        hadDeadDeclsByGroup = parsed.hadDeadDeclsByGroup;
+        resolvedFromSource = true;
+      } else if (stageReflections.length > 0) {
+        mergedByGroup = extractReflectionBindingsByGroup(stageReflections);
+        if (mergedByGroup) {
+          for (const [gIdx, list] of mergedByGroup.entries()) {
+            if (list.length > 0 && gIdx > maxReachableGroup) maxReachableGroup = gIdx;
+          }
+          resolvedFromSource = true;
+        }
       }
-      wgslSources.push(csSrc);
-      if (csMod && csMod.reflection) stageReflections.push(csMod.reflection);
-      mergedByGroup = pc.parseWgslBindingsByGroup(csSrc);
+      if (!mergedByGroup) {
+        return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings)
+          ? fillGroupRemapMinBindingSizes(meta.wgslBindings, 0, stageReflections, null)
+          : null;
+      }
     } else {
       const pMeta = proc && proc._pipelineMeta ? proc._pipelineMeta.get(pipelineId) || null : null;
       const vsId = (pMeta && pMeta.vsShaderId) || (meta && meta.vsId) || 0;
       const fsId = (pMeta && pMeta.fsShaderId) || (meta && meta.fsId) || 0;
       const vsMod = vsId ? shaderModules.get(vsId) : null;
       const fsMod = fsId ? shaderModules.get(fsId) : null;
-      const vsSrc = resolveShaderSourceForModule(pc, vsMod);
-      const fsSrc = resolveShaderSourceForModule(pc, fsMod);
-      if (!vsSrc && !fsSrc) {
-        return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings) ? meta.wgslBindings : null;
+      const vsSrc = resolveShaderSourceForModule(pc, vsMod, proc, 'vertex');
+      const fsSrc = resolveShaderSourceForModule(pc, fsMod, proc, 'fragment');
+      const vsRefl = resolveStageReflectionForModule(proc, vsMod, 'vertex');
+      const fsRefl = resolveStageReflectionForModule(proc, fsMod, 'fragment');
+      if (vsRefl) stageReflections.push(vsRefl);
+      if (fsRefl) stageReflections.push(fsRefl);
+      if (vsSrc || fsSrc) {
+        if (vsSrc) wgslSources.push(vsSrc);
+        if (fsSrc) wgslSources.push(fsSrc);
+        const vsEp = (pMeta && pMeta.vsEntryPoint) || (meta && meta.vsEntryPoint) || null;
+        const fsEp = (pMeta && pMeta.fsEntryPoint) || (meta && meta.fsEntryPoint) || null;
+        const vsParsed = vsSrc ? parseWgslStaticReachableBindings(vsSrc, 'vertex', vsEp) : null;
+        const fsParsed = fsSrc ? parseWgslStaticReachableBindings(fsSrc, 'fragment', fsEp) : null;
+        mergedByGroup = new Map();
+        hadDeadDeclsByGroup = new Set();
+        if (vsParsed) {
+          if (vsParsed.maxReachableGroup > maxReachableGroup) {
+            maxReachableGroup = vsParsed.maxReachableGroup;
+          }
+          for (const dg of vsParsed.hadDeadDeclsByGroup) hadDeadDeclsByGroup.add(dg);
+          for (const [gIdx, list] of vsParsed.byGroup.entries()) {
+            if (list.length > 0) mergedByGroup.set(gIdx, list);
+          }
+        }
+        if (fsParsed) {
+          if (fsParsed.maxReachableGroup > maxReachableGroup) {
+            maxReachableGroup = fsParsed.maxReachableGroup;
+          }
+          for (const dg of fsParsed.hadDeadDeclsByGroup) hadDeadDeclsByGroup.add(dg);
+          for (const [gIdx, list] of fsParsed.byGroup.entries()) {
+            if (list.length === 0) continue;
+            const prev = mergedByGroup.get(gIdx);
+            mergedByGroup.set(gIdx, prev ? mergeReachableBindingLists(prev, list) : list);
+          }
+        }
+        resolvedFromSource = true;
+      } else if (stageReflections.length > 0) {
+        mergedByGroup = extractReflectionBindingsByGroup(stageReflections);
+        if (mergedByGroup) {
+          for (const [gIdx, list] of mergedByGroup.entries()) {
+            if (list.length > 0 && gIdx > maxReachableGroup) maxReachableGroup = gIdx;
+          }
+          resolvedFromSource = true;
+        }
       }
-      if (vsSrc) wgslSources.push(vsSrc);
-      if (fsSrc) wgslSources.push(fsSrc);
-      if (vsMod && vsMod.reflection) stageReflections.push(vsMod.reflection);
-      if (fsMod && fsMod.reflection) stageReflections.push(fsMod.reflection);
-      const vsBy = vsSrc ? pc.parseWgslBindingsByGroup(vsSrc) : null;
-      const fsBy = fsSrc ? pc.parseWgslBindingsByGroup(fsSrc) : null;
-      mergedByGroup =
-        typeof pc.mergeWgslBindingsByGroup === 'function'
-          ? pc.mergeWgslBindingsByGroup(vsBy, fsBy)
-          : vsBy || fsBy || new Map();
+      if (!mergedByGroup) {
+        return groupIndex === 0 && meta && Array.isArray(meta.wgslBindings)
+          ? fillGroupRemapMinBindingSizes(meta.wgslBindings, 0, stageReflections, null)
+          : null;
+      }
     }
+
     const filledByGroup = new Map();
     if (mergedByGroup) {
       for (const [gIdx, list] of mergedByGroup.entries()) {
+        let filled = fillGroupRemapMinBindingSizes(list, gIdx, stageReflections, wgslSources);
         if (gIdx === 0 && meta && Array.isArray(meta.wgslBindings) && meta.wgslBindings.length > 0) {
-          filledByGroup.set(0, meta.wgslBindings);
-        } else {
-          filledByGroup.set(
-            gIdx,
-            fillGroupRemapMinBindingSizes(list, gIdx, stageReflections, wgslSources)
-          );
+          filled = mergeMetaMinSizesIntoBindings(filled, meta.wgslBindings);
         }
+        filledByGroup.set(gIdx, filled);
       }
     }
     if (meta && typeof meta === 'object') {
       meta._wgslBindingsByGroup = filledByGroup;
+      meta._wgslBindingsFromSource = resolvedFromSource;
+      meta._wgslMaxReachableGroup = maxReachableGroup;
+      meta._wgslHadDeadDeclsByGroup = hadDeadDeclsByGroup;
     }
     return filledByGroup.get(groupIndex) || EMPTY_DYNAMIC_OFFSETS;
   }
 
-  function synthesizeWgslBindingsFromAutoBgl(autoBgl, available) {
-    if (autoBgl && Array.isArray(autoBgl.entries) && autoBgl.entries.length > 0) {
+  function synthesizeWgslBindingsFromAutoBgl(autoBgl, available, allowAvailableFallback = true) {
+    if (autoBgl && Array.isArray(autoBgl.entries)) {
+      // Explicit autoBgl.entries is authoritative (including an empty [] layout — never fall
+      // through to `available` and inject dead bindings that aren't in the BGL!).
+      if (autoBgl.entries.length === 0) return EMPTY_DYNAMIC_OFFSETS;
       const out = [];
       for (let i = 0; i < autoBgl.entries.length; i += 1) {
         const le = autoBgl.entries[i];
@@ -2585,9 +3944,8 @@
             kind:
               bType === 'storage' || bType === 'read-only-storage' ? bType : 'uniform',
           };
-          if (typeof le.buffer.minBindingSize === 'number' && le.buffer.minBindingSize > 0) {
-            entry.minBindingSize = le.buffer.minBindingSize;
-          }
+          const minSz = extractBindingMinSize(le);
+          if (minSz > 0) entry.minBindingSize = minSz;
           out.push(entry);
         } else if (le.storageTexture) {
           out.push({
@@ -2613,17 +3971,16 @@
           });
         }
       }
-      if (out.length > 0) return out;
+      return out;
     }
-    if (Array.isArray(available) && available.length > 0) {
+    if (allowAvailableFallback && Array.isArray(available) && available.length > 0) {
       const out = [];
       for (let i = 0; i < available.length; i += 1) {
         const r = available[i];
         if (!r || !Number.isInteger(r.binding) || !r.kind) continue;
         const entry = { binding: r.binding, kind: r.kind };
-        if (typeof r.minBindingSize === 'number' && r.minBindingSize > 0) {
-          entry.minBindingSize = r.minBindingSize;
-        }
+        const minSz = extractBindingMinSize(r);
+        if (minSz > 0) entry.minBindingSize = minSz;
         if (r.kind === 'sampler') entry.comparison = Boolean(r.comparison);
         if (r.kind === 'texture') {
           entry.viewDimension = r.viewDimension || '2d';
@@ -2638,6 +3995,72 @@
       if (out.length > 0) return out;
     }
     return null;
+  }
+
+  // Filters `bindings` against an auto-layout BGL when `autoBgl.entries` is introspectable,
+  // dropping any binding not present in the BGL and raising `minBindingSize` to match the BGL.
+  function refineBindingsAgainstAutoBgl(bindings, autoBgl) {
+    if (!Array.isArray(bindings) || !autoBgl || !Array.isArray(autoBgl.entries)) {
+      return bindings;
+    }
+    if (autoBgl.entries.length === 0) return EMPTY_DYNAMIC_OFFSETS;
+    let out = null;
+    for (let i = 0; i < bindings.length; i += 1) {
+      const b = bindings[i];
+      if (!b || !Number.isInteger(b.binding)) {
+        if (!out) out = bindings.slice(0, i);
+        continue;
+      }
+      let matchLe = null;
+      for (let j = 0; j < autoBgl.entries.length; j += 1) {
+        const le = autoBgl.entries[j];
+        if (le && le.binding === b.binding) {
+          matchLe = le;
+          break;
+        }
+      }
+      if (!matchLe) {
+        if (!out) out = bindings.slice(0, i);
+        continue;
+      }
+      let eff = b;
+      if (b.kind === 'uniform' || b.kind === 'storage' || b.kind === 'read-only-storage') {
+        const bglMin = extractBindingMinSize(matchLe);
+        const curMin = extractBindingMinSize(b);
+        if (bglMin > curMin) {
+          eff = { ...b, minBindingSize: bglMin };
+          if (!out) out = bindings.slice(0, i);
+        }
+      }
+      if (out) out.push(eff);
+    }
+    return out || bindings;
+  }
+
+  // Creates an empty GPUBindGroup (`entries: []`) against an already-obtained empty `autoBgl`
+  // cleanly without passing any dead/unreferenced bindings.
+  function createEmptyAutoBindGroup(handler, autoBgl, effectiveBgId) {
+    if (!handler || !handler.device || typeof handler.device.createBindGroup !== 'function' || !autoBgl) {
+      return null;
+    }
+    try {
+      const remapped = handler.device.createBindGroup({
+        layout: autoBgl,
+        entries: EMPTY_DYNAMIC_OFFSETS,
+      });
+      if (remapped && typeof remapped === 'object') {
+        remapped._aliasDesc = buildRemappedAliasDesc(
+          effectiveBgId,
+          autoBgl,
+          EMPTY_DYNAMIC_OFFSETS,
+          EMPTY_DYNAMIC_OFFSETS,
+          false
+        );
+      }
+      return remapped || null;
+    } catch (_) {
+      return null;
+    }
   }
 
   // Builds a normalized PassAliasResolver descriptor for an auto-layout remapped GPUBindGroup
@@ -2772,17 +4195,51 @@
       return { status: 'unsupported', bindGroup: null };
     }
 
+    const effectiveBgId = bindGroupId || 0;
+    const passedGroupBindings = Array.isArray(wgslBindings) ? wgslBindings : null;
     let resolvedBindings = wgslBindings;
-    if (resolvedBindings === undefined) {
-      resolvedBindings = resolvePipelineWgslBindingsForGroup(handler, isCompute, pipelineId, gIdx);
+    let filteredToEmpty = false;
+    let pipelineMeta = null;
+    if (pipelineId > 0) {
+      pipelineMeta = resolvePipelineMetaRecord(handler, isCompute, pipelineId);
+      if (resolvedBindings === undefined || pipelineMeta) {
+        const refinedGroup = resolvePipelineWgslBindingsForGroup(handler, isCompute, pipelineId, gIdx);
+        if (resolvedBindings === undefined) {
+          resolvedBindings = refinedGroup;
+        } else if (pipelineMeta && pipelineMeta._wgslBindingsFromSource === true && Array.isArray(refinedGroup)) {
+          resolvedBindings =
+            passedGroupBindings && passedGroupBindings.length > 0 && refinedGroup.length > 0
+              ? mergeMetaMinSizesIntoBindings(refinedGroup, passedGroupBindings)
+              : refinedGroup;
+        }
+        if (
+          Array.isArray(resolvedBindings) &&
+          resolvedBindings.length === 0 &&
+          ((passedGroupBindings && passedGroupBindings.length > 0) ||
+            (pipelineMeta &&
+              pipelineMeta._wgslHadDeadDeclsByGroup &&
+              pipelineMeta._wgslHadDeadDeclsByGroup.has(gIdx)))
+        ) {
+          filteredToEmpty = true;
+        }
+      }
     }
     if (Array.isArray(resolvedBindings) && resolvedBindings.length === 0) {
-      if (out) {
-        out.status = 'empty';
-        out.bindGroup = null;
-        return out;
+      const hasHigherGroups = Boolean(
+        pipelineMeta &&
+          typeof pipelineMeta._wgslMaxReachableGroup === 'number' &&
+          pipelineMeta._wgslMaxReachableGroup > gIdx
+      );
+      const shouldTryEmptyBg =
+        filteredToEmpty || effectiveBgId > 0 || Boolean(bindGroupDesc) || hasHigherGroups;
+      if (!shouldTryEmptyBg) {
+        if (out) {
+          out.status = 'empty';
+          out.bindGroup = null;
+          return out;
+        }
+        return { status: 'empty', bindGroup: null };
       }
-      return { status: 'empty', bindGroup: null };
     }
 
     const available =
@@ -2825,7 +4282,6 @@
       }
     }
 
-    const effectiveBgId = bindGroupId || 0;
     const isLiveDesc =
       effectiveBgId === 0 ||
       (bindGroupDesc && handler.bindGroupDescriptors.get(effectiveBgId) === bindGroupDesc);
@@ -2889,16 +4345,23 @@
     }
 
     if (!Array.isArray(resolvedBindings)) {
-      resolvedBindings = synthesizeWgslBindingsFromAutoBgl(autoBgl, available);
-      if (!resolvedBindings || resolvedBindings.length === 0) {
-        if (isLiveDesc) handler._cacheRemappedBindGroup(cacheKey, null, pipelineKey, effectiveBgId);
-        if (out) {
-          out.status = 'empty';
-          out.bindGroup = null;
-          return out;
-        }
-        return { status: 'empty', bindGroup: null };
+      resolvedBindings =
+        synthesizeWgslBindingsFromAutoBgl(autoBgl, available, false) || EMPTY_DYNAMIC_OFFSETS;
+    }
+    resolvedBindings = refineBindingsAgainstAutoBgl(resolvedBindings, autoBgl);
+    if (!Array.isArray(resolvedBindings) || resolvedBindings.length === 0) {
+      const emptyRemapped = createEmptyAutoBindGroup(handler, autoBgl, effectiveBgId);
+      if (isLiveDesc) {
+        handler._cacheRemappedBindGroup(cacheKey, emptyRemapped, pipelineKey, effectiveBgId);
       }
+      if (out) {
+        out.status = emptyRemapped ? 'ok' : 'empty';
+        out.bindGroup = emptyRemapped || null;
+        return out;
+      }
+      return emptyRemapped
+        ? { status: 'ok', bindGroup: emptyRemapped }
+        : { status: 'empty', bindGroup: null };
     }
 
     const guards = getLayoutGuards();
@@ -3162,19 +4625,13 @@
     const base = r.resource;
     if (!base || !base.buffer || base.buffer.destroyed === true) {
       handler._remapLastUsedDummy = true;
-      return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+      return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
     }
     const dIdx = r && r.hasDynamicOffset ? r.dynamicOffsetIndex : -1;
     const dyn =
       Number.isInteger(dIdx) && dIdx >= 0 && dIdx < dynOffsets.length ? dynOffsets[dIdx] : 0;
     const isUniform = b.kind === 'uniform';
-    const rawMinBinding =
-      b &&
-      typeof b.minBindingSize === 'number' &&
-      Number.isFinite(b.minBindingSize) &&
-      b.minBindingSize > 0
-        ? Math.floor(b.minBindingSize)
-        : 0;
+    const rawMinBinding = extractBindingMinSize(b);
     const neededMin =
       rawMinBinding > 0
         ? isUniform
@@ -3196,7 +4653,7 @@
         `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} offset ${effectiveOffset} not aligned to ${explicitAlign}B; using dummy buffer`
       );
       handler._remapLastUsedDummy = true;
-      return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+      return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
     }
     const procBufMeta =
       Number.isInteger(r.bufferId) &&
@@ -3207,10 +4664,10 @@
         ? handler.processor._bufferMeta.get(r.bufferId)
         : null;
     const bufferSize =
-      typeof r.bufferSize === 'number' && Number.isFinite(r.bufferSize) && r.bufferSize > 0
-        ? r.bufferSize
-        : base.buffer && typeof base.buffer.size === 'number' && base.buffer.size > 0
-          ? base.buffer.size
+      base.buffer && typeof base.buffer.size === 'number' && Number.isFinite(base.buffer.size) && base.buffer.size > 0
+        ? base.buffer.size
+        : typeof r.bufferSize === 'number' && Number.isFinite(r.bufferSize) && r.bufferSize > 0
+          ? r.bufferSize
           : procBufMeta && typeof procBufMeta.byteSize === 'number' && procBufMeta.byteSize > 0
             ? procBufMeta.byteSize
             : base.buffer &&
@@ -3238,7 +4695,7 @@
           `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} dynamic offset ${dyn} exceeds buffer size ${bufferSize}; using dummy buffer`
         );
         handler._remapLastUsedDummy = true;
-        return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+        return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
       }
       remaining = bufferSize - effectiveOffset;
       if (size !== null && size > remaining) {
@@ -3257,7 +4714,7 @@
         const storageBound = size !== null ? size : remaining;
         if (storageBound < 4 && neededMin <= 0) {
           handler._remapLastUsedDummy = true;
-          return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+          return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
         }
         if (storageBound >= 4 && storageBound % 4 !== 0) {
           size = Math.floor(storageBound / 4) * 4;
@@ -3313,7 +4770,7 @@
             `remap-buffer-undersized:${effectiveBgId}:${r.binding}:${neededMin}`,
             `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} buffer (${currentBound}B) smaller than minBindingSize ${neededMin}B; using dummy buffer`
           );
-          return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+          return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
         }
       }
     }
@@ -3322,7 +4779,7 @@
       const finalStorageBound = size !== null ? size : remaining;
       if (finalStorageBound !== null && finalStorageBound < 4) {
         handler._remapLastUsedDummy = true;
-        return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+        return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
       }
     }
 
@@ -3945,12 +5402,7 @@
 
   function dummyResource(handler, layoutEntry, ownerKey = '') {
     if (layoutEntry.buffer) {
-      const rawMin =
-        typeof layoutEntry.buffer.minBindingSize === 'number' &&
-        Number.isFinite(layoutEntry.buffer.minBindingSize) &&
-        layoutEntry.buffer.minBindingSize > 0
-          ? layoutEntry.buffer.minBindingSize
-          : 0;
+      const rawMin = extractBindingMinSize(layoutEntry);
       const bufType = layoutEntry.buffer.type || 'uniform';
       const isUniform = bufType === 'uniform';
       const isWritableStorage = bufType === 'storage';
@@ -3958,16 +5410,28 @@
       const maxBindingSize = isUniform
         ? cachedLimits.maxUniformBindingSize
         : cachedLimits.maxStorageBindingSize;
-      const size = Math.min(maxBindingSize, Math.max(256, Math.ceil(rawMin / 4) * 4));
+      const align = isUniform ? 16 : 4;
+      const cappedMax = Math.max(align, Math.floor(maxBindingSize / align) * align);
+      const alignedMin = rawMin > 0 ? Math.ceil(rawMin / align) * align : 0;
+      const size = Math.min(cappedMax, Math.max(256, alignedMin));
       // #1977/#1892 parity: split writable 'storage' dummy buffers from read-only/uniform dummy
       // buffers so null RT arena slots (17..19) or SM 6.6 UAVs never alias read-only/uniform
       // bindings in the same pass (which Dawn rejects as a buffer usage-scope conflict).
       // Writable dummies are also keyed by binding: two null UAVs of one group sharing a buffer are
       // writable storage aliasing (Dawn rejects the dispatch and the whole submit).
-      const accessTag = isWritableStorage ? `rw:${layoutEntry.binding}` : 'ro';
+      const rwSlot =
+        ownerKey !== '' && ownerKey !== undefined && ownerKey !== null
+          ? ownerKey
+          : layoutEntry.binding;
+      const accessTag = isWritableStorage ? `rw:${rwSlot}` : 'ro';
       const key = `buffer:${accessTag}:${size}`;
       let entry = handler.dummies.get(key);
-      if (entry && (!entry.buffer || entry.buffer.destroyed === true)) {
+      if (
+        entry &&
+        (!entry.buffer ||
+          entry.buffer.destroyed === true ||
+          (typeof entry.buffer.size === 'number' && entry.buffer.size < size))
+      ) {
         handler.dummies.delete(key);
         entry = undefined;
       }
@@ -3978,6 +5442,9 @@
           usage: GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST,
         });
         entry = { buffer };
+        handler.dummies.set(key, entry);
+      } else if (handler.dummies.size > 1) {
+        handler.dummies.delete(key);
         handler.dummies.set(key, entry);
       }
       return { buffer: entry.buffer };
@@ -4580,12 +6047,7 @@
             requiredBufferUsage !== 0 &&
             (bufferUsage & requiredBufferUsage) === 0;
           const minBindingSize =
-            layoutExpectsBuffer &&
-            !bufferUsageMismatch &&
-            typeof layoutEntry.buffer.minBindingSize === 'number' &&
-            layoutEntry.buffer.minBindingSize > 0
-              ? layoutEntry.buffer.minBindingSize
-              : 0;
+            layoutExpectsBuffer && !bufferUsageMismatch ? extractBindingMinSize(layoutEntry) : 0;
           if (cachedLimits === null && (bufLayoutType === 'uniform' || isStorageBufLayout)) {
             cachedLimits = getCachedDeviceBufferLimits(handler);
           }
@@ -4615,7 +6077,7 @@
               `bg-buffer-unaligned-offset:${layoutId}:${effectiveBinding}:${offsetAlignment}`,
               `bind group ${id}: binding ${effectiveBinding} offset ${bufOffset} not aligned to ${offsetAlignment}B; using dummy buffer`
             );
-            entryResource = handler._dummyResource(layoutEntry);
+            entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
             entryUsedDummy = true;
           } else if (bufferSize !== null && bufOffset >= bufferSize) {
             if (layoutEntry) {
@@ -4624,7 +6086,7 @@
                 `bg-buffer-oob:${layoutId}:${binding}`,
                 `bind group ${id}: binding ${binding} offset ${bufOffset} exceeds buffer size ${bufferSize}; using dummy buffer`
               );
-              entryResource = handler._dummyResource(layoutEntry);
+              entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             }
           } else {
@@ -4720,7 +6182,7 @@
             }
             if (undersizedForLayout) {
               countBindGroupFallback(handler, 'buffer_undersized');
-              entryResource = handler._dummyResource(layoutEntry);
+              entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             } else if (zeroPaddedBuffer) {
               realResource = { buffer: zeroPaddedBuffer, offset: 0, size: effectiveSize };
@@ -4738,7 +6200,7 @@
                   `bg-kind-mismatch:${layoutId}:${binding}:buffer`,
                   `bind group ${id}: binding ${binding} buffer resource mismatches layout entry; substituting dummy resource`
                 );
-                entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry, false);
+                entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry, false, effectiveBinding);
                 entryUsedDummy = true;
               } else if (bufferUsageMismatch) {
                 countBindGroupFallback(handler, 'buffer_usage_mismatch');
@@ -4746,7 +6208,7 @@
                   `bg-buffer-usage-mismatch:${layoutId}:${binding}:${bufLayoutType}`,
                   `bind group ${id}: binding ${binding} buffer usage 0x${bufferUsage.toString(16)} lacks required ${bufLayoutType} usage; using dummy buffer`
                 );
-                entryResource = handler._dummyResource(layoutEntry);
+                entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
                 entryUsedDummy = true;
               } else {
                 entryResource = realResource;
@@ -6607,12 +8069,9 @@
           const bufLayoutType = leBuf ? leBuf.type || 'uniform' : r.kind || 'uniform';
           const isStorageBufLayout =
             bufLayoutType === 'storage' || bufLayoutType === 'read-only-storage';
-          const rawMinBinding =
-            leBuf && typeof leBuf.minBindingSize === 'number' && leBuf.minBindingSize > 0
-              ? Math.floor(leBuf.minBindingSize)
-              : typeof r.minBindingSize === 'number' && r.minBindingSize > 0
-                ? Math.floor(r.minBindingSize)
-                : 0;
+          const leMin = extractBindingMinSize(le);
+          const rMin = extractBindingMinSize(r);
+          const rawMinBinding = leMin > rMin ? leMin : rMin;
           const neededMin =
             rawMinBinding > 0
               ? isStorageBufLayout
@@ -7084,8 +8543,14 @@
     resolveBindGroupDescriptor,
     getOrCreateRemappedBindGroup,
     isPipelineAutoLayout,
+    extractBindingMinSize,
+    stripWgslCommentsAndStrings,
+    resolveWgslTypeLayout,
+    parseWgslStaticReachableBindings,
     parseWgslGroupBufferMinBindingSizes,
     resolvePipelineWgslBindingsForGroup,
+    synthesizeWgslBindingsFromAutoBgl,
+    refineBindingsAgainstAutoBgl,
     remapBindGroupForAutoLayout,
     remapComputeBindGroupForAutoLayout,
     remapBufferResourceWithDynamicOffset,
