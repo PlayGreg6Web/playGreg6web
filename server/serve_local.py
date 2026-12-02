@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import ctypes
 import errno
 import http.client
 import importlib.util
@@ -46,7 +47,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import _SocketWriter
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -94,12 +95,47 @@ def _import_range_stream_cache() -> Any:
 
 _range_cache = _import_range_stream_cache()
 
-CACHEABLE_IMMUTABLE_SUFFIXES = _range_cache.CACHEABLE_IMMUTABLE_SUFFIXES
-DEFAULT_FILE_HANDLE_CACHE_SIZE = _range_cache.DEFAULT_FILE_HANDLE_CACHE_SIZE
+_EXTRA_CACHEABLE_SUFFIXES = (
+    ".xvc",
+    ".xvd",
+    ".rpf7",
+    ".rpf8",
+    ".wgpk",
+    ".bin",
+    ".dat",
+    ".img",
+    ".pak",
+    ".srl",
+    ".idx",
+    ".xex",
+    ".exe",
+    ".dll",
+    ".ydd",
+    ".ydr",
+    ".ytd",
+    ".yft",
+    ".ymap",
+    ".ytyp",
+    ".ybn",
+    ".ymt",
+    ".ycd",
+    ".ynd",
+    ".ynv",
+    ".ymf",
+)
+CACHEABLE_IMMUTABLE_SUFFIXES = _range_cache.CACHEABLE_IMMUTABLE_SUFFIXES + tuple(
+    suffix
+    for suffix in _EXTRA_CACHEABLE_SUFFIXES
+    if suffix not in _range_cache.CACHEABLE_IMMUTABLE_SUFFIXES
+)
+DEFAULT_FILE_HANDLE_CACHE_SIZE = 128  # Avoid LRU thrash across 64-128 streamed 3D-world archives
 DEFAULT_CONCURRENT_FD_POOL_SIZE = _range_cache.DEFAULT_CONCURRENT_FD_POOL_SIZE
-DEFAULT_MAX_TOTAL_OPEN_FDS = _range_cache.DEFAULT_MAX_TOTAL_OPEN_FDS
+DEFAULT_MAX_TOTAL_OPEN_FDS = 384  # Global FD budget safely below default Windows 512 UCRT stdio cap
+DEFAULT_THREAD_LOCAL_FD_CACHE_SIZE = 16  # Per-worker bounded LRU for non-suffixed 206 Range assets
+DEFAULT_CONN_PATH_CACHE_SIZE = 64  # Per-connection zero-lock resolved-path cache bound
 DEFAULT_RESOLVED_PATH_CACHE_SIZE = _range_cache.DEFAULT_RESOLVED_PATH_CACHE_SIZE
 SOCKET_SNDBUF_BYTES = _range_cache.SOCKET_SNDBUF_BYTES
+SOCKET_RCVBUF_BYTES = 256 * 1024  # 256 KiB TCP receive buffer hint for keep-alive Range bursts
 FastHTTPHeaders = _range_cache.FastHTTPHeaders
 ReadOnlyFileHandleCache = _range_cache.ReadOnlyFileHandleCache
 _ResolvedPathCache = _range_cache.ResolvedPathCache
@@ -118,7 +154,582 @@ _format_mtime_http_date = _range_cache.format_mtime_http_date
 _get_cached_stat_metadata = _range_cache.get_cached_stat_metadata
 _configure_socket_low_latency = _range_cache.configure_socket_low_latency
 _parse_http_headers_fast = _range_cache.parse_http_headers_fast
-is_cacheable_file_path = _range_cache.is_cacheable_file_path
+
+
+def is_cacheable_file_path(path: Path) -> bool:
+    """Return True for large immutable archive/asset suffixes eligible for FD caching."""
+    return path.name.lower().endswith(CACHEABLE_IMMUTABLE_SUFFIXES)
+
+
+_WINDOWS_MAXSTDIO_LOCK = threading.Lock()
+_WINDOWS_MAXSTDIO_RAISED = False
+_WINDOWS_MIN_MAXSTDIO = 2048
+
+
+def _ensure_windows_maxstdio(min_fds: int = _WINDOWS_MIN_MAXSTDIO) -> int | None:
+    """Best-effort raise of Windows UCRT `_setmaxstdio` so large archive FD pools never hit 512."""
+    global _WINDOWS_MAXSTDIO_RAISED
+    if os.name != "nt":
+        return None
+    if _WINDOWS_MAXSTDIO_RAISED:
+        return None
+    with _WINDOWS_MAXSTDIO_LOCK:
+        if _WINDOWS_MAXSTDIO_RAISED:
+            return None
+        _WINDOWS_MAXSTDIO_RAISED = True
+        try:
+            ucrt = ctypes.CDLL("ucrtbase")
+            ucrt._getmaxstdio.restype = ctypes.c_int
+            ucrt._setmaxstdio.argtypes = [ctypes.c_int]
+            ucrt._setmaxstdio.restype = ctypes.c_int
+            current = int(ucrt._getmaxstdio())
+            target = max(current, min(int(min_fds), 8192))
+            if target > current:
+                updated = int(ucrt._setmaxstdio(target))
+                return updated if updated > 0 else current
+            return current
+        except (OSError, AttributeError, ValueError):
+            return None
+
+
+_THREAD_STREAM_VIEWS = threading.local()
+
+
+def _get_thread_stream_buffer_and_view(chunk_bytes: int) -> tuple[bytearray, memoryview]:
+    """Return a reusable per-thread `(bytearray, memoryview)` pair with zero per-request alloc."""
+    buf = _get_thread_stream_buffer(chunk_bytes)
+    cached_buf: bytearray | None = getattr(_THREAD_STREAM_VIEWS, "buf", None)
+    cached_mv: memoryview | None = getattr(_THREAD_STREAM_VIEWS, "mv", None)
+    if cached_buf is buf and cached_mv is not None:
+        return buf, cached_mv
+    mv = memoryview(buf)
+    _THREAD_STREAM_VIEWS.buf = buf
+    _THREAD_STREAM_VIEWS.mv = mv
+    return buf, mv
+
+
+_MAX_HEADER_LINE = getattr(http.client, "_MAXLINE", 65536)
+_MAX_HEADERS = getattr(http.client, "_MAXHEADERS", 100)
+_HOT_HEADER_BYTES_TO_STR: dict[bytes, str] = {
+    b"range": "range",
+    b"Range": "range",
+    b"connection": "connection",
+    b"Connection": "connection",
+    b"if-match": "if-match",
+    b"If-Match": "if-match",
+    b"if-none-match": "if-none-match",
+    b"If-None-Match": "if-none-match",
+    b"if-modified-since": "if-modified-since",
+    b"If-Modified-Since": "if-modified-since",
+    b"if-range": "if-range",
+    b"If-Range": "if-range",
+    b"content-length": "content-length",
+    b"Content-Length": "content-length",
+    b"transfer-encoding": "transfer-encoding",
+    b"Transfer-Encoding": "transfer-encoding",
+    b"expect": "expect",
+    b"Expect": "expect",
+}
+_HOT_HEADER_FIRST_BYTES = frozenset(k[0] for k in _HOT_HEADER_BYTES_TO_STR)
+_HOT_HEADER_NAMES_STR = frozenset(_HOT_HEADER_BYTES_TO_STR.values())
+
+
+class _LazyFastHTTPHeaders:
+    """Zero-waste HTTP/1.1 header container decoding only hot Range/framing headers eagerly.
+
+    Unused browser headers (`User-Agent`, `Sec-Fetch-*`, `Referer`, `Accept-*`, etc.) remain as
+    unparsed raw byte slices unless explicitly requested, cutting per-request GIL overhead while
+    preserving 100% `FastHTTPHeaders` / `http.client.HTTPMessage` read parity.
+    """
+
+    __slots__ = ("_hot", "_hot_multi", "_raw_lines", "_materialized")
+
+    def __init__(
+        self,
+        hot: dict[str, str],
+        hot_multi: dict[str, list[str]] | None,
+        raw_lines: list[bytes],
+    ) -> None:
+        self._hot = hot
+        self._hot_multi = hot_multi
+        self._raw_lines = raw_lines
+        self._materialized: Any | None = None
+
+    def _materialize(self) -> Any:
+        mat = self._materialized
+        if mat is not None:
+            return mat
+        headers = FastHTTPHeaders()
+        for line in self._raw_lines:
+            colon = line.find(b":")
+            if colon <= 0:
+                continue
+            name = line[:colon].decode("iso-8859-1")
+            val = line[colon + 1 :].decode("iso-8859-1").strip(" \t\r\n")
+            headers.add(name, val)
+        self._materialized = headers
+        return headers
+
+    def get(self, name: str, failobj: Any = None) -> Any:
+        mat = self._materialized
+        if mat is not None:
+            return mat.get(name, failobj)
+        low = name.lower()
+        if low in _HOT_HEADER_NAMES_STR:
+            val = self._hot.get(low)
+            return failobj if val is None else val
+        return self._materialize().get(name, failobj)
+
+    def get_combined(self, name: str) -> str | None:
+        mat = self._materialized
+        if mat is not None:
+            return mat.get_combined(name)
+        low = name.lower()
+        if low in _HOT_HEADER_NAMES_STR:
+            if self._hot_multi is not None:
+                bucket = self._hot_multi.get(low)
+                if bucket is not None:
+                    return ", ".join(bucket)
+            return self._hot.get(low)
+        return self._materialize().get_combined(name)
+
+    def get_all(self, name: str, failobj: Any = None) -> list[str] | Any:
+        mat = self._materialized
+        if mat is not None:
+            return mat.get_all(name, failobj)
+        low = name.lower()
+        if low in _HOT_HEADER_NAMES_STR:
+            if self._hot_multi is not None:
+                bucket = self._hot_multi.get(low)
+                if bucket is not None:
+                    return list(bucket)
+            val = self._hot.get(low)
+            return [val] if val is not None else failobj
+        return self._materialize().get_all(name, failobj)
+
+    def __getitem__(self, name: str) -> str | None:
+        return self.get(name)
+
+    def __contains__(self, name: object) -> bool:
+        if not isinstance(name, str):
+            return False
+        mat = self._materialized
+        if mat is not None:
+            return name in mat
+        low = name.lower()
+        if low in _HOT_HEADER_NAMES_STR:
+            return low in self._hot
+        return name in self._materialize()
+
+    def __len__(self) -> int:
+        return len(self._materialize())
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._materialize())
+
+    def keys(self) -> list[str]:
+        return self._materialize().keys()
+
+    def values(self) -> list[str]:
+        return self._materialize().values()
+
+    def items(self) -> list[tuple[str, str]]:
+        return self._materialize().items()
+
+
+def _parse_http_headers_buffered(
+    fp: Any,
+    *,
+    message_class: type = http.client.HTTPMessage,
+) -> _LazyFastHTTPHeaders | Any:
+    """Single-shot buffered HTTP/1.1 header parser with exact fallback to `_parse_http_headers_fast`."""
+    peek = getattr(fp, "peek", None)
+    if peek is None:
+        return _parse_http_headers_fast(fp, message_class=message_class)
+    peeked = peek(1)
+    if not peeked:
+        return _LazyFastHTTPHeaders({}, None, [])
+    if peeked[:2] == b"\r\n":
+        fp.read(2)
+        return _LazyFastHTTPHeaders({}, None, [])
+    if peeked[0] in (10, 32, 9):
+        return _parse_http_headers_fast(fp, message_class=message_class)
+    end_idx = peeked.find(b"\r\n\r\n")
+    if end_idx <= 0 or end_idx > _MAX_HEADER_LINE - 2:
+        return _parse_http_headers_fast(fp, message_class=message_class)
+    block = peeked[:end_idx]
+    # Reject bare LF (mixed line endings or LF-only terminator) or obs-fold; fall back cleanly.
+    crlf_count = block.count(b"\r\n")
+    if block.count(b"\n") != crlf_count:
+        return _parse_http_headers_fast(fp, message_class=message_class)
+    if crlf_count + 1 > _MAX_HEADERS:
+        return _parse_http_headers_fast(fp, message_class=message_class)
+
+    lines = block.split(b"\r\n")
+    hot: dict[str, str] = {}
+    hot_multi: dict[str, list[str]] | None = None
+    hot_lookup = _HOT_HEADER_BYTES_TO_STR.get
+    hot_first = _HOT_HEADER_FIRST_BYTES
+    for line in lines:
+        if not line or line[0] in (32, 9):
+            return _parse_http_headers_fast(fp, message_class=message_class)
+        colon = line.find(b":")
+        if colon <= 0:
+            return _parse_http_headers_fast(fp, message_class=message_class)
+        name_b = line[:colon]
+        if b" " in name_b or b"\t" in name_b:
+            return _parse_http_headers_fast(fp, message_class=message_class)
+        if name_b[0] in hot_first and colon <= 17:
+            hot_key = hot_lookup(name_b)
+            if hot_key is None:
+                hot_key = hot_lookup(name_b.lower())
+            if hot_key is not None:
+                val = line[colon + 1 :].decode("iso-8859-1").strip(" \t")
+                existing = hot.get(hot_key)
+                if existing is None:
+                    hot[hot_key] = val
+                else:
+                    if hot_multi is None:
+                        hot_multi = {hot_key: [existing, val]}
+                    else:
+                        bucket = hot_multi.get(hot_key)
+                        if bucket is None:
+                            hot_multi[hot_key] = [existing, val]
+                        else:
+                            bucket.append(val)
+
+    # All header lines validated cleanly; consume the exact header block + CRLFCRLF terminator.
+    fp.read(end_idx + 4)
+    return _LazyFastHTTPHeaders(hot, hot_multi, lines)
+
+
+class _ThreadLocalFDEntry:
+    """Single read-only FD entry owned by one worker thread's bounded `ThreadLocalFileHandleCache`."""
+
+    __slots__ = ("realpath", "identity", "fd", "fileio", "cursor", "in_use", "retired")
+
+    def __init__(
+        self,
+        realpath: str,
+        identity: tuple[int, int, int, int, int],
+        fd: int,
+        fileio: io.FileIO | None,
+    ) -> None:
+        self.realpath = realpath
+        self.identity = identity
+        self.fd = fd
+        self.fileio = fileio
+        self.cursor: int | None = 0
+        self.in_use = 1
+        self.retired = False
+
+    def readinto_at(self, offset: int, mv: memoryview) -> int:
+        if _HAS_PREAD and _HAS_PREADV:
+            return int(os.preadv(self.fd, (mv,), offset))
+        fio = self.fileio
+        if fio is None:
+            chunk = self.read_at(offset, len(mv))
+            n = len(chunk)
+            if n:
+                mv[:n] = chunk
+            return n
+        if self.cursor != offset:
+            os.lseek(self.fd, offset, os.SEEK_SET)
+        try:
+            n = fio.readinto(mv)
+        except OSError:
+            self.cursor = None
+            raise
+        n_int = int(n or 0)
+        self.cursor = offset + n_int
+        return n_int
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        if _HAS_PREAD:
+            return os.pread(self.fd, size, offset)
+        if self.cursor != offset:
+            os.lseek(self.fd, offset, os.SEEK_SET)
+        try:
+            chunk = os.read(self.fd, size)
+        except OSError:
+            self.cursor = None
+            raise
+        self.cursor = offset + len(chunk)
+        return chunk
+
+
+def _close_thread_local_entry_fds(
+    fios: list[io.FileIO],
+    fds: list[int],
+) -> None:
+    for fio in fios:
+        try:
+            fio.close()
+        except OSError:
+            pass
+    for fd in fds:
+        _close_fd_safely(fd)
+
+
+class ThreadLocalFileHandleCache:
+    """Per-worker-thread bounded LRU cache of open read-only FDs for HTTP 206 Range streaming.
+
+    Eliminates repeated Windows `CreateFileW`/`CloseHandle` + Defender scan latency for any
+    ranged file not covered by the global archive suffix table, while keeping strict
+    `(realpath, file_identity)` freshness validation and deterministic zero-leak cleanup on
+    eviction, worker exit, dump writes, and server shutdown.
+    """
+
+    __slots__ = (
+        "_max_entries",
+        "_lock",
+        "_entries",
+        "_closed",
+        "_hits",
+        "_misses",
+        "_evictions",
+        "_invalidations",
+        "_open_handles",
+    )
+
+    def __init__(self, max_entries: int = DEFAULT_THREAD_LOCAL_FD_CACHE_SIZE) -> None:
+        if max_entries < 0:
+            raise ValueError("max_entries must be >= 0")
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, _ThreadLocalFDEntry] = OrderedDict()
+        self._closed = False
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
+        self._invalidations = 0
+        self._open_handles = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def _retire_locked(
+        self,
+        entry: _ThreadLocalFDEntry,
+        fios: list[io.FileIO],
+        fds: list[int],
+    ) -> None:
+        entry.retired = True
+        if entry.in_use <= 0 and entry.fd >= 0:
+            if entry.fileio is not None:
+                fios.append(entry.fileio)
+                entry.fileio = None
+            fds.append(entry.fd)
+            entry.fd = -1
+            self._open_handles -= 1
+
+    def acquire(
+        self,
+        path: Path,
+        st: os.stat_result,
+        *,
+        realpath: str | None = None,
+    ) -> _ThreadLocalFDEntry | None:
+        if self._max_entries <= 0:
+            return None
+        if realpath is None:
+            try:
+                realpath = os.path.realpath(path)
+            except OSError:
+                return None
+        expected_identity = _range_cache.file_identity(st)
+        stale_fios: list[io.FileIO] = []
+        stale_fds: list[int] = []
+
+        with self._lock:
+            if self._closed:
+                return None
+            existing = self._entries.get(realpath)
+            if existing is not None:
+                if existing.identity == expected_identity and existing.fd >= 0 and not existing.retired:
+                    self._entries.move_to_end(realpath)
+                    existing.in_use += 1
+                    self._hits += 1
+                    return existing
+                self._entries.pop(realpath, None)
+                self._invalidations += 1
+                self._retire_locked(existing, stale_fios, stale_fds)
+
+        if stale_fios or stale_fds:
+            _close_thread_local_entry_fds(stale_fios, stale_fds)
+
+        try:
+            fd = _open_readonly_fd(path)
+        except OSError:
+            return None
+        try:
+            fstat = os.fstat(fd)
+        except OSError:
+            _close_fd_safely(fd)
+            return None
+        if not stat.S_ISREG(fstat.st_mode) or _range_cache.file_identity(fstat) != expected_identity:
+            _close_fd_safely(fd)
+            return None
+        try:
+            fio: io.FileIO | None = io.FileIO(fd, "rb", closefd=False)
+        except OSError:
+            fio = None
+
+        fios_to_close: list[io.FileIO] = []
+        fds_to_close: list[int] = []
+        entry: _ThreadLocalFDEntry | None = None
+        with self._lock:
+            if self._closed:
+                if fio is not None:
+                    fios_to_close.append(fio)
+                fds_to_close.append(fd)
+            else:
+                prev = self._entries.pop(realpath, None)
+                if prev is not None:
+                    self._invalidations += 1
+                    self._retire_locked(prev, fios_to_close, fds_to_close)
+                entry = _ThreadLocalFDEntry(realpath, expected_identity, fd, fio)
+                self._entries[realpath] = entry
+                self._open_handles += 1
+                self._misses += 1
+                while len(self._entries) > self._max_entries:
+                    _, evicted = self._entries.popitem(last=False)
+                    self._evictions += 1
+                    self._retire_locked(evicted, fios_to_close, fds_to_close)
+
+        if fios_to_close or fds_to_close:
+            _close_thread_local_entry_fds(fios_to_close, fds_to_close)
+        return entry
+
+    def release(self, entry: _ThreadLocalFDEntry) -> None:
+        fios: list[io.FileIO] = []
+        fds: list[int] = []
+        with self._lock:
+            entry.in_use -= 1
+            if entry.retired and entry.in_use <= 0 and entry.fd >= 0:
+                if entry.fileio is not None:
+                    fios.append(entry.fileio)
+                    entry.fileio = None
+                fds.append(entry.fd)
+                entry.fd = -1
+                self._open_handles -= 1
+        if fios or fds:
+            _close_thread_local_entry_fds(fios, fds)
+
+    def invalidate(self, path: Path, *, realpath: str | None = None) -> None:
+        if realpath is None:
+            try:
+                realpath = os.path.realpath(path)
+            except OSError:
+                return
+        fios: list[io.FileIO] = []
+        fds: list[int] = []
+        with self._lock:
+            existing = self._entries.pop(realpath, None)
+            if existing is not None:
+                self._invalidations += 1
+                self._retire_locked(existing, fios, fds)
+        if fios or fds:
+            _close_thread_local_entry_fds(fios, fds)
+
+    def invalidate_entry(self, entry: _ThreadLocalFDEntry) -> None:
+        fios: list[io.FileIO] = []
+        fds: list[int] = []
+        with self._lock:
+            if self._entries.get(entry.realpath) is entry:
+                self._entries.pop(entry.realpath, None)
+                self._invalidations += 1
+            self._retire_locked(entry, fios, fds)
+        if fios or fds:
+            _close_thread_local_entry_fds(fios, fds)
+
+    def close_all(self) -> None:
+        fios: list[io.FileIO] = []
+        fds: list[int] = []
+        with self._lock:
+            self._closed = True
+            while self._entries:
+                _, entry = self._entries.popitem(last=False)
+                self._retire_locked(entry, fios, fds)
+        if fios or fds:
+            _close_thread_local_entry_fds(fios, fds)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "invalidations": self._invalidations,
+                "open_handles": self._open_handles,
+            }
+
+
+class _ThreadLocalFDRegistry:
+    """Server-owned tracker for active worker-thread FD caches ensuring zero-leak shutdown."""
+
+    __slots__ = ("_lock", "_caches", "_closed")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._caches: set[ThreadLocalFileHandleCache] = set()
+        self._closed = False
+
+    def register(self, cache: ThreadLocalFileHandleCache) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._caches.add(cache)
+            return True
+
+    def unregister(self, cache: ThreadLocalFileHandleCache) -> None:
+        with self._lock:
+            self._caches.discard(cache)
+
+    def invalidate(self, path: Path, *, realpath: str | None = None) -> None:
+        if realpath is None:
+            try:
+                realpath = os.path.realpath(path)
+            except OSError:
+                return
+        with self._lock:
+            snapshot = list(self._caches)
+        for cache in snapshot:
+            cache.invalidate(path, realpath=realpath)
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            snapshot = list(self._caches)
+            self._caches.clear()
+        for cache in snapshot:
+            cache.close_all()
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            snapshot = list(self._caches)
+        totals = {
+            "active_workers": len(snapshot),
+            "entries": 0,
+            "open_handles": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "invalidations": 0,
+        }
+        for cache in snapshot:
+            st = cache.stats()
+            totals["entries"] += st["entries"]
+            totals["open_handles"] += st["open_handles"]
+            totals["hits"] += st["hits"]
+            totals["misses"] += st["misses"]
+            totals["evictions"] += st["evictions"]
+            totals["invalidations"] += st["invalidations"]
+        return totals
+
 
 if __name__ in ("serve_local", "server.serve_local"):
     _range_cache.bind_runtime_hooks(
@@ -1199,6 +1810,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
     default_request_version = "HTTP/1.1"
     timeout = KEEP_ALIVE_TIMEOUT
     disable_nagle_algorithm = True
+    rbufsize = 16384
 
     def __init__(
         self,
@@ -1386,13 +1998,48 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             self.wfile = _SocketWriter(self.connection)
         else:
             self.wfile = self.connection.makefile("wb", self.wbufsize)
+        self._conn_path_cache: dict[str, tuple[Path, str, str, tuple[str, str], bool]] = {}
+        self._conn_path_cache_epoch = -1
+        self._conn_fd_cache: ThreadLocalFileHandleCache | None = None
+        server = getattr(self, "server", None)
+        if server is not None:
+            tl_limit = int(
+                getattr(server, "thread_local_fd_cache_size", DEFAULT_THREAD_LOCAL_FD_CACHE_SIZE)
+            )
+            if tl_limit > 0 and getattr(server, "file_handle_cache", None) is not None:
+                tl_cache = ThreadLocalFileHandleCache(max_entries=tl_limit)
+                registry = getattr(server, "thread_local_fd_registry", None)
+                if registry is None or registry.register(tl_cache):
+                    self._conn_fd_cache = tl_cache
+                else:
+                    tl_cache.close_all()
+
+    def finish(self) -> None:
+        conn_fd_cache = getattr(self, "_conn_fd_cache", None)
+        if conn_fd_cache is not None:
+            self._conn_fd_cache = None
+            server = getattr(self, "server", None)
+            registry = getattr(server, "thread_local_fd_registry", None) if server is not None else None
+            if registry is not None:
+                registry.unregister(conn_fd_cache)
+            conn_fd_cache.close_all()
+        conn_path_cache = getattr(self, "_conn_path_cache", None)
+        if conn_path_cache is not None:
+            conn_path_cache.clear()
+        super().finish()
 
     def _configure_client_socket(self) -> None:
+        conn = getattr(self, "connection", None)
         _configure_socket_low_latency(
-            getattr(self, "connection", None),
+            conn,
             enable_nodelay=bool(getattr(self, "disable_nagle_algorithm", True)),
             sndbuf_bytes=SOCKET_SNDBUF_BYTES,
         )
+        if conn is not None and SOCKET_RCVBUF_BYTES > 0 and hasattr(conn, "setsockopt"):
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_RCVBUF_BYTES)
+            except OSError:
+                pass
 
     def _get_stream_chunk_bytes(self) -> int:
         configured = getattr(self, "_stream_chunk_bytes", None)
@@ -1412,11 +2059,18 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         return RANGE_STREAM_CHUNK_BYTES
 
     def _request_has_unconsumed_body(self) -> bool:
-        if not hasattr(self, "headers") or self.headers is None:
+        headers = getattr(self, "headers", None)
+        if headers is None:
             return False
-        if self.headers.get("Transfer-Encoding"):
-            return True
-        raw_length = self.headers.get("Content-Length")
+        if type(headers) is _LazyFastHTTPHeaders:
+            hot = headers._hot
+            if hot.get("transfer-encoding"):
+                return True
+            raw_length = hot.get("content-length")
+        else:
+            if headers.get("Transfer-Encoding"):
+                return True
+            raw_length = headers.get("Content-Length")
         if not raw_length:
             return False
         try:
@@ -1484,7 +2138,9 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self.command, self.path = command, path
 
         try:
-            self.headers = _parse_http_headers_fast(self.rfile, message_class=self.MessageClass)
+            self.headers = _parse_http_headers_buffered(
+                self.rfile, message_class=self.MessageClass
+            )
         except http.client.LineTooLong as err:
             self.send_error(
                 HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
@@ -1500,7 +2156,27 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             )
             return False
 
-        conn_combined = self._get_combined_header("Connection")
+        headers_obj = self.headers
+        if type(headers_obj) is _LazyFastHTTPHeaders:
+            hot = headers_obj._hot
+            if headers_obj._hot_multi is not None and "connection" in headers_obj._hot_multi:
+                conn_combined: str | None = ", ".join(headers_obj._hot_multi["connection"])
+            else:
+                conn_combined = hot.get("connection")
+            has_unconsumed = bool(hot.get("transfer-encoding"))
+            if not has_unconsumed:
+                raw_cl = hot.get("content-length")
+                if raw_cl:
+                    try:
+                        has_unconsumed = int(raw_cl.strip()) > 0
+                    except ValueError:
+                        has_unconsumed = True
+            expect = hot.get("expect")
+        else:
+            conn_combined = self._get_combined_header("Connection")
+            has_unconsumed = self._request_has_unconsumed_body()
+            expect = headers_obj.get("Expect")
+
         if conn_combined:
             conn_low = conn_combined.lower()
             if "," not in conn_low:
@@ -1520,12 +2196,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             and self.protocol_version >= "HTTP/1.1"
             and (self.request_version >= "HTTP/1.1" or want_keep_alive)
         )
-        if self._client_requested_close or self._request_has_unconsumed_body():
+        if self._client_requested_close or has_unconsumed:
             self.close_connection = True
         elif want_keep_alive and self.protocol_version >= "HTTP/1.1":
             self.close_connection = False
 
-        expect = self.headers.get("Expect")
         if (
             expect
             and expect.lower() == "100-continue"
@@ -1566,42 +2241,60 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         """Assemble standard 200/206 file headers in one string encode (byte-identical to send_header)."""
         self.log_request(status)
         self._connection_header_sent = True
-        server_hdr = getattr(self, "_cached_server_hdr", None)
-        if server_hdr is None:
-            server_hdr = f"Server: {self.version_string()}\r\n"
-            self._cached_server_hdr = server_hdr
         if self.close_connection:
-            conn_tail = "Connection: close\r\n\r\n"
+            static_tail = getattr(self, "_cached_static_tail_close", None)
+            if static_tail is None:
+                static_tail = (
+                    "\r\nCross-Origin-Opener-Policy: same-origin\r\n"
+                    "Cross-Origin-Embedder-Policy: require-corp\r\n"
+                    "Cross-Origin-Resource-Policy: same-origin\r\n"
+                    "Accept-Ranges: bytes\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                self._cached_static_tail_close = static_tail
         else:
-            keep_alive_hdr = getattr(self, "_cached_keep_alive_tail", None)
-            if keep_alive_hdr is None:
+            static_tail = getattr(self, "_cached_static_tail_keepalive", None)
+            if static_tail is None:
                 if isinstance(self.timeout, (int, float)) and self.timeout > 0:
-                    keep_alive_hdr = (
+                    conn_part = (
                         f"Connection: keep-alive\r\n"
                         f"Keep-Alive: timeout={max(1, int(self.timeout))}\r\n\r\n"
                     )
                 else:
-                    keep_alive_hdr = "Connection: keep-alive\r\n\r\n"
-                self._cached_keep_alive_tail = keep_alive_hdr
-            conn_tail = keep_alive_hdr
+                    conn_part = "Connection: keep-alive\r\n\r\n"
+                static_tail = (
+                    "\r\nCross-Origin-Opener-Policy: same-origin\r\n"
+                    "Cross-Origin-Embedder-Policy: require-corp\r\n"
+                    "Cross-Origin-Resource-Policy: same-origin\r\n"
+                    "Accept-Ranges: bytes\r\n"
+                    f"{conn_part}"
+                )
+                self._cached_static_tail_keepalive = static_tail
 
         if status == HTTPStatus.PARTIAL_CONTENT:
+            prefix_206 = getattr(self, "_cached_206_prefix", None)
+            if prefix_206 is None:
+                prefix_206 = (
+                    f"{self.protocol_version} 206 Partial Content\r\n"
+                    f"Server: {self.version_string()}\r\n"
+                    "Date: "
+                )
+                self._cached_206_prefix = prefix_206
             return (
-                f"{self.protocol_version} 206 Partial Content\r\n"
-                f"{server_hdr}"
-                f"Date: {_cached_http_date_now()}\r\n"
+                f"{prefix_206}{_cached_http_date_now()}\r\n"
                 f"Content-Type: {content_type}\r\n"
                 f"Content-Length: {length}\r\n"
                 f"ETag: {etag}\r\n"
                 f"Last-Modified: {last_modified}\r\n"
                 f"Cache-Control: no-cache\r\n"
-                f"Content-Range: bytes {start}-{end}/{file_size}\r\n"
-                f"Cross-Origin-Opener-Policy: same-origin\r\n"
-                f"Cross-Origin-Embedder-Policy: require-corp\r\n"
-                f"Cross-Origin-Resource-Policy: same-origin\r\n"
-                f"Accept-Ranges: bytes\r\n"
-                f"{conn_tail}"
+                f"Content-Range: bytes {start}-{end}/{file_size}"
+                f"{static_tail}"
             ).encode("latin-1", "strict")
+
+        server_hdr = getattr(self, "_cached_server_hdr", None)
+        if server_hdr is None:
+            server_hdr = f"Server: {self.version_string()}\r\n"
+            self._cached_server_hdr = server_hdr
         return (
             f"{self.protocol_version} {status.value} {status.phrase}\r\n"
             f"{server_hdr}"
@@ -1610,12 +2303,8 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             f"Content-Length: {length}\r\n"
             f"ETag: {etag}\r\n"
             f"Last-Modified: {last_modified}\r\n"
-            f"Cache-Control: no-cache\r\n"
-            f"Cross-Origin-Opener-Policy: same-origin\r\n"
-            f"Cross-Origin-Embedder-Policy: require-corp\r\n"
-            f"Cross-Origin-Resource-Policy: same-origin\r\n"
-            f"Accept-Ranges: bytes\r\n"
-            f"{conn_tail}"
+            f"Cache-Control: no-cache"
+            f"{static_tail}"
         ).encode("latin-1", "strict")
 
     def send_header(self, keyword: str, value: str) -> None:
@@ -1795,7 +2484,9 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 return
             method = getattr(self, mname)
             method()
-            self.wfile.flush()
+            wfile = self.wfile
+            if type(wfile) is not _SocketWriter or "flush" in wfile.__dict__:
+                wfile.flush()
         except OSError as exc:
             self.close_connection = True
             if _is_client_disconnect_error(exc):
@@ -2213,7 +2904,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         )
         offset = start
         remaining = length
-        write = self.wfile.write
+        wfile = self.wfile
+        if type(wfile) is _SocketWriter and "write" not in wfile.__dict__:
+            write = wfile._sock.sendall
+        else:
+            write = wfile.write
         headers_to_send = pending_headers
         with entry.borrow_fd(hint_offset=start) as reader:
             orig_readers = (
@@ -2237,12 +2932,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             use_readinto = (
                 orig_readers
                 and reader.can_readinto()
-                and hasattr(self.wfile, "_sock")
+                and hasattr(wfile, "_sock")
             )
             if use_readinto:
                 header_len = len(headers_to_send) if headers_to_send else 0
-                buf = _get_thread_stream_buffer(header_len + effective_chunk)
-                mv = memoryview(buf)
+                buf, mv = _get_thread_stream_buffer_and_view(header_len + effective_chunk)
                 while remaining > 0:
                     to_read = effective_chunk if remaining > effective_chunk else remaining
                     if headers_to_send is not None:
@@ -2305,6 +2999,106 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 else:
                     write(chunk)
 
+    def _stream_thread_local_file_range(
+        self,
+        entry: _ThreadLocalFDEntry,
+        start: int,
+        length: int,
+        tl_cache: ThreadLocalFileHandleCache,
+        *,
+        chunk_bytes: int | None = None,
+        pending_headers: bytes | None = None,
+    ) -> None:
+        effective_chunk = max(
+            1,
+            chunk_bytes if chunk_bytes is not None else self._get_range_stream_chunk_bytes(),
+        )
+        offset = start
+        remaining = length
+        wfile = self.wfile
+        if type(wfile) is _SocketWriter and "write" not in wfile.__dict__:
+            write = wfile._sock.sendall
+        else:
+            write = wfile.write
+        headers_to_send = pending_headers
+
+        if remaining > effective_chunk and getattr(os, "sendfile", None) is not None and entry.fd >= 0:
+            sf_done, sf_hdrs_sent = self._try_sendfile_range(
+                entry.fd,
+                start,
+                length,
+                pending_headers=headers_to_send,
+                cache=tl_cache,  # type: ignore[arg-type]
+                entry=entry,  # type: ignore[arg-type]
+            )
+            if sf_done:
+                return
+            if sf_hdrs_sent:
+                headers_to_send = None
+
+        if hasattr(wfile, "_sock") and ((_HAS_PREAD and _HAS_PREADV) or entry.fileio is not None):
+            header_len = len(headers_to_send) if headers_to_send else 0
+            buf, mv = _get_thread_stream_buffer_and_view(header_len + effective_chunk)
+            while remaining > 0:
+                to_read = effective_chunk if remaining > effective_chunk else remaining
+                if headers_to_send is not None:
+                    hdr_len = len(headers_to_send)
+                    buf[:hdr_len] = headers_to_send
+                    try:
+                        n = entry.readinto_at(offset, mv[hdr_len : hdr_len + to_read])
+                    except OSError:
+                        tl_cache.invalidate_entry(entry)
+                        raise
+                    self._headers_sent = True
+                    headers_to_send = None
+                    if not n:
+                        tl_cache.invalidate_entry(entry)
+                        self.close_connection = True
+                        write(mv[:hdr_len])
+                        break
+                    offset += n
+                    remaining -= n
+                    write(mv[: hdr_len + n])
+                else:
+                    try:
+                        n = entry.readinto_at(offset, mv[:to_read])
+                    except OSError:
+                        tl_cache.invalidate_entry(entry)
+                        raise
+                    if not n:
+                        tl_cache.invalidate_entry(entry)
+                        self.close_connection = True
+                        break
+                    offset += n
+                    remaining -= n
+                    write(mv[:n])
+            return
+
+        while remaining > 0:
+            to_read = effective_chunk if remaining > effective_chunk else remaining
+            try:
+                chunk = entry.read_at(offset, to_read)
+            except OSError:
+                tl_cache.invalidate_entry(entry)
+                raise
+            if not chunk:
+                tl_cache.invalidate_entry(entry)
+                self.close_connection = True
+                if headers_to_send is not None:
+                    self._headers_sent = True
+                    write(headers_to_send)
+                    headers_to_send = None
+                break
+            chunk_len = len(chunk)
+            offset += chunk_len
+            remaining -= chunk_len
+            if headers_to_send is not None:
+                self._headers_sent = True
+                write(headers_to_send + chunk)
+                headers_to_send = None
+            else:
+                write(chunk)
+
     def _stream_file_range(
         self,
         f: Any,
@@ -2319,6 +3113,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             chunk_bytes if chunk_bytes is not None else self._get_stream_chunk_bytes(),
         )
         headers_to_send = pending_headers
+        wfile = self.wfile
+        if type(wfile) is _SocketWriter and "write" not in wfile.__dict__:
+            write = wfile._sock.sendall
+        else:
+            write = wfile.write
 
         if start_offset is not None and length > effective_chunk and getattr(os, "sendfile", None) is not None:
             fileno_fn = getattr(f, "fileno", None)
@@ -2341,13 +3140,12 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                         headers_to_send = None
 
         readinto = getattr(f, "readinto", None)
-        use_fast_buffer = callable(readinto) and hasattr(self.wfile, "_sock")
+        use_fast_buffer = callable(readinto) and hasattr(wfile, "_sock")
 
         remaining = length
         if use_fast_buffer:
             header_len = len(headers_to_send) if headers_to_send else 0
-            buf = _get_thread_stream_buffer(header_len + effective_chunk)
-            mv = memoryview(buf)
+            buf, mv = _get_thread_stream_buffer_and_view(header_len + effective_chunk)
             while remaining > 0:
                 to_read = effective_chunk if remaining > effective_chunk else remaining
                 if headers_to_send is not None:
@@ -2358,12 +3156,12 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     headers_to_send = None
                     if not n:
                         self.close_connection = True
-                        self.wfile.write(mv[:hdr_len])
+                        write(mv[:hdr_len])
                         break
                     remaining -= n
                     if remaining == 0:
                         f.close()
-                    self.wfile.write(mv[: hdr_len + n])
+                    write(mv[: hdr_len + n])
                 else:
                     n = readinto(mv[:to_read])
                     if not n:
@@ -2377,7 +3175,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                         # response is complete the file can be replaced or deleted (Windows
                         # refuses to delete a file that is still open).
                         f.close()
-                    self.wfile.write(mv[:n])
+                    write(mv[:n])
             return
 
         while remaining > 0:
@@ -2388,7 +3186,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 if headers_to_send is not None:
                     self._headers_sent = True
-                    self.wfile.write(headers_to_send)
+                    write(headers_to_send)
                     headers_to_send = None
                 break
             remaining -= len(chunk)
@@ -2399,10 +3197,10 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 f.close()
             if headers_to_send is not None:
                 self._headers_sent = True
-                self.wfile.write(headers_to_send + chunk)
+                write(headers_to_send + chunk)
                 headers_to_send = None
             else:
-                self.wfile.write(chunk)
+                write(chunk)
 
     @staticmethod
     def _evaluate_file_request(
@@ -2514,16 +3312,48 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             type(self)._resolve_target is PlayGta6Handler._resolve_target
             and "_resolve_target" not in self.__dict__
         )
+        conn_path_cache = getattr(self, "_conn_path_cache", None) if path_cache is not None else None
+        if conn_path_cache is not None:
+            server = getattr(self, "server", None)
+            server_epoch = getattr(server, "_resolved_path_cache_epoch", 0) if server is not None else 0
+            if getattr(self, "_conn_path_cache_epoch", -1) != server_epoch:
+                conn_path_cache.clear()
+                self._conn_path_cache_epoch = server_epoch
+
         if use_fast_resolve:
-            (
-                target,
-                target_realpath,
-                content_type,
-                path_cache_key,
-                from_path_cache,
-                err_status,
-                is_cacheable,
-            ) = self._resolve_target_fast(url_path)
+            conn_hit = conn_path_cache.get(url_path) if conn_path_cache is not None else None
+            if conn_hit is not None:
+                target, target_realpath, content_type, path_cache_key, is_cacheable = conn_hit
+                from_path_cache = True
+                err_status = None
+            else:
+                (
+                    target,
+                    target_realpath,
+                    content_type,
+                    path_cache_key,
+                    from_path_cache,
+                    err_status,
+                    is_cacheable,
+                ) = self._resolve_target_fast(url_path)
+                if (
+                    from_path_cache
+                    and conn_path_cache is not None
+                    and target is not None
+                    and target_realpath is not None
+                    and content_type is not None
+                    and path_cache_key is not None
+                    and is_cacheable is not None
+                ):
+                    if len(conn_path_cache) >= DEFAULT_CONN_PATH_CACHE_SIZE:
+                        conn_path_cache.clear()
+                    conn_path_cache[url_path] = (
+                        target,
+                        target_realpath,
+                        content_type,
+                        path_cache_key,
+                        is_cacheable,
+                    )
         else:
             resolved = self._resolve_target(url_path)
             if isinstance(resolved, tuple):
@@ -2554,16 +3384,21 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             return
 
         cache = self._get_file_handle_cache()
+        conn_fd_cache = getattr(self, "_conn_fd_cache", None)
         st: os.stat_result | None = None
         if from_path_cache:
             try:
                 st = os.lstat(target_realpath if target_realpath is not None else target)
                 if stat.S_ISLNK(st.st_mode):
                     # File was replaced by a symlink; evict cached path and re-resolve fully.
+                    if conn_path_cache is not None:
+                        conn_path_cache.pop(url_path, None)
                     if path_cache is not None and path_cache_key is not None:
                         path_cache.invalidate(path_cache_key)
                     if cache is not None and isinstance(target, Path):
                         cache.invalidate(target, realpath=target_realpath)
+                    if conn_fd_cache is not None and isinstance(target, Path):
+                        conn_fd_cache.invalidate(target, realpath=target_realpath)
                     st = None
                     from_path_cache = False
                     resolved = self._resolve_target(url_path)
@@ -2582,10 +3417,14 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     is_cacheable = is_cacheable_file_path(target) if isinstance(target, Path) else False
                     path_cache_key = None
             except OSError:
+                if conn_path_cache is not None:
+                    conn_path_cache.pop(url_path, None)
                 if path_cache is not None and path_cache_key is not None:
                     path_cache.invalidate(path_cache_key)
                 if cache is not None and isinstance(target, Path):
                     cache.invalidate(target, realpath=target_realpath)
+                if conn_fd_cache is not None and isinstance(target, Path):
+                    conn_fd_cache.invalidate(target, realpath=target_realpath)
                 if self._try_serve_dynamic_interstage(url_path, send_body):
                     return
                 self._send_empty(HTTPStatus.NOT_FOUND)
@@ -2595,18 +3434,26 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             try:
                 st = target.stat()
             except OSError:
+                if conn_path_cache is not None:
+                    conn_path_cache.pop(url_path, None)
                 if cache is not None and isinstance(target, Path):
                     cache.invalidate(target, realpath=target_realpath)
+                if conn_fd_cache is not None and isinstance(target, Path):
+                    conn_fd_cache.invalidate(target, realpath=target_realpath)
                 if self._try_serve_dynamic_interstage(url_path, send_body):
                     return
                 self._send_empty(HTTPStatus.NOT_FOUND)
                 return
 
         if not stat.S_ISREG(st.st_mode):
+            if conn_path_cache is not None:
+                conn_path_cache.pop(url_path, None)
             if from_path_cache and path_cache is not None and path_cache_key is not None:
                 path_cache.invalidate(path_cache_key)
             if cache is not None and isinstance(target, Path):
                 cache.invalidate(target, realpath=target_realpath)
+            if conn_fd_cache is not None and isinstance(target, Path):
+                conn_fd_cache.invalidate(target, realpath=target_realpath)
             self._send_empty(HTTPStatus.NOT_FOUND)
             return
 
@@ -2624,20 +3471,50 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 content_type,
                 is_cacheable=is_cacheable,
             )
+            if conn_path_cache is not None and is_cacheable is not None:
+                if len(conn_path_cache) >= DEFAULT_CONN_PATH_CACHE_SIZE:
+                    conn_path_cache.clear()
+                conn_path_cache[url_path] = (
+                    target,
+                    target_realpath,
+                    content_type,
+                    path_cache_key,
+                    is_cacheable,
+                )
 
         if content_type is None:
             content_type, _ = mimetypes.guess_type(target_realpath or str(target))
             content_type = content_type or "application/octet-stream"
 
-        if_match = self._get_combined_header("If-Match")
-        range_header = self.headers.get("Range")
-        if_none_match = self._get_combined_header("If-None-Match") if not range_header else None
-        if_modified_since = (
-            self.headers.get("If-Modified-Since")
-            if (not range_header and not if_none_match)
-            else None
-        )
-        if_range_header = self.headers.get("If-Range")
+        headers_obj = self.headers
+        if type(headers_obj) is _LazyFastHTTPHeaders:
+            hot = headers_obj._hot
+            hot_multi = headers_obj._hot_multi
+            if hot_multi is not None and "if-match" in hot_multi:
+                if_match: str | None = ", ".join(hot_multi["if-match"])
+            else:
+                if_match = hot.get("if-match")
+            range_header = hot.get("range")
+            if not range_header:
+                if hot_multi is not None and "if-none-match" in hot_multi:
+                    if_none_match: str | None = ", ".join(hot_multi["if-none-match"])
+                else:
+                    if_none_match = hot.get("if-none-match")
+                if_modified_since = hot.get("if-modified-since") if not if_none_match else None
+            else:
+                if_none_match = None
+                if_modified_since = None
+            if_range_header = hot.get("if-range")
+        else:
+            if_match = self._get_combined_header("If-Match")
+            range_header = headers_obj.get("Range")
+            if_none_match = self._get_combined_header("If-None-Match") if not range_header else None
+            if_modified_since = (
+                headers_obj.get("If-Modified-Since")
+                if (not range_header and not if_none_match)
+                else None
+            )
+            if_range_header = headers_obj.get("If-Range")
 
         action, file_size, etag, last_modified, start, end, length, status = (
             self._evaluate_file_request(
@@ -2688,11 +3565,12 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             else self._get_stream_chunk_bytes()
         )
 
-        if (
-            cache is not None
-            and isinstance(target, Path)
-            and (is_cacheable if is_cacheable is not None else is_cacheable_file_path(target))
-        ):
+        target_is_cacheable = (
+            (is_cacheable if is_cacheable is not None else is_cacheable_file_path(target))
+            if isinstance(target, Path)
+            else False
+        )
+        if cache is not None and isinstance(target, Path) and target_is_cacheable:
             cached_entry = cache.acquire(target, st, realpath=target_realpath)
             if cached_entry is not None:
                 try:
@@ -2726,6 +3604,47 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     raise
                 finally:
                     cache.release(cached_entry)
+                return
+        elif (
+            status == HTTPStatus.PARTIAL_CONTENT
+            and cache is not None
+            and conn_fd_cache is not None
+            and isinstance(target, Path)
+            and not target_is_cacheable
+        ):
+            tl_entry = conn_fd_cache.acquire(target, st, realpath=target_realpath)
+            if tl_entry is not None:
+                try:
+                    pending_hdrs = self._emit_file_headers(
+                        status,
+                        content_type,
+                        length,
+                        etag,
+                        last_modified,
+                        start,
+                        end,
+                        file_size,
+                        use_fast_headers=use_fast_headers,
+                        buffered=can_coalesce_headers,
+                    )
+                    self._stream_thread_local_file_range(
+                        tl_entry,
+                        start,
+                        length,
+                        conn_fd_cache,
+                        chunk_bytes=chunk_bytes,
+                        pending_headers=pending_hdrs,
+                    )
+                except OSError as exc:
+                    self.close_connection = True
+                    if _is_client_disconnect_error(exc):
+                        return
+                    raise
+                except Exception:
+                    self.close_connection = True
+                    raise
+                finally:
+                    conn_fd_cache.release(tl_entry)
                 return
 
         try:
@@ -2990,9 +3909,15 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 cache = self._get_file_handle_cache()
                 if cache is not None:
                     cache.invalidate(target)
+                server = getattr(self, "server", None)
+                registry = getattr(server, "thread_local_fd_registry", None) if server is not None else None
+                if registry is not None:
+                    registry.invalidate(target)
                 path_cache = self._get_resolved_path_cache()
                 if path_cache is not None:
                     path_cache.clear()
+                if server is not None and hasattr(server, "_resolved_path_cache_epoch"):
+                    server._resolved_path_cache_epoch += 1
 
                 if append_mode:
                     current_size = target.stat().st_size if target.exists() else 0
@@ -3084,6 +4009,7 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
         file_handle_cache_size: int = DEFAULT_FILE_HANDLE_CACHE_SIZE,
         max_concurrent_fds_per_file: int = DEFAULT_CONCURRENT_FD_POOL_SIZE,
         max_total_open_fds: int | None = DEFAULT_MAX_TOTAL_OPEN_FDS,
+        thread_local_fd_cache_size: int = DEFAULT_THREAD_LOCAL_FD_CACHE_SIZE,
         resolved_path_cache_size: int = DEFAULT_RESOLVED_PATH_CACHE_SIZE,
         quiet: bool = False,
         quiet_range: bool = False,
@@ -3095,15 +4021,22 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
             raise ValueError("max_concurrent_fds_per_file must be >= 1")
         if max_total_open_fds is not None and max_total_open_fds < 1:
             raise ValueError("max_total_open_fds must be >= 1")
+        if thread_local_fd_cache_size < 0:
+            raise ValueError("thread_local_fd_cache_size must be >= 0")
         if resolved_path_cache_size < 0:
             raise ValueError("resolved_path_cache_size must be >= 0")
         if range_log_interval_seconds < 0:
             raise ValueError("range_log_interval_seconds must be >= 0")
+        if file_handle_cache_size > 0:
+            _ensure_windows_maxstdio()
         self.quiet = bool(quiet)
         self.quiet_range = bool(quiet_range)
         self.range_log_interval_seconds = float(range_log_interval_seconds)
         self._range_log_last_ts = 0.0
         self._range_log_suppressed = 0
+        self._resolved_path_cache_epoch = 0
+        self.thread_local_fd_cache_size = int(thread_local_fd_cache_size)
+        self.thread_local_fd_registry = _ThreadLocalFDRegistry()
         self.file_handle_cache: ReadOnlyFileHandleCache | None = (
             ReadOnlyFileHandleCache(
                 max_entries=file_handle_cache_size,
@@ -3136,12 +4069,17 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
     def server_close(self) -> None:
+        registry = getattr(self, "thread_local_fd_registry", None)
+        if registry is not None:
+            registry.close_all()
         cache = getattr(self, "file_handle_cache", None)
         if cache is not None:
             cache.close_all()
         path_cache = getattr(self, "resolved_path_cache", None)
         if path_cache is not None:
             path_cache.clear()
+        if hasattr(self, "_resolved_path_cache_epoch"):
+            self._resolved_path_cache_epoch += 1
         interstage_cache = getattr(self, "interstage_sidecar_cache", None)
         if interstage_cache is not None:
             interstage_cache.clear()
@@ -3175,6 +4113,7 @@ def create_server(
     file_handle_cache_size: int = DEFAULT_FILE_HANDLE_CACHE_SIZE,
     max_concurrent_fds_per_file: int = DEFAULT_CONCURRENT_FD_POOL_SIZE,
     max_total_open_fds: int | None = DEFAULT_MAX_TOTAL_OPEN_FDS,
+    thread_local_fd_cache_size: int = DEFAULT_THREAD_LOCAL_FD_CACHE_SIZE,
     resolved_path_cache_size: int = DEFAULT_RESOLVED_PATH_CACHE_SIZE,
     quiet: bool = False,
     quiet_range: bool = False,
@@ -3194,6 +4133,8 @@ def create_server(
         raise ValueError("max_concurrent_fds_per_file must be >= 1")
     if max_total_open_fds is not None and max_total_open_fds < 1:
         raise ValueError("max_total_open_fds must be >= 1")
+    if thread_local_fd_cache_size < 0:
+        raise ValueError("thread_local_fd_cache_size must be >= 0")
     if resolved_path_cache_size < 0:
         raise ValueError("resolved_path_cache_size must be >= 0")
     if range_log_interval_seconds < 0:
@@ -3236,6 +4177,7 @@ def create_server(
         file_handle_cache_size=file_handle_cache_size,
         max_concurrent_fds_per_file=max_concurrent_fds_per_file,
         max_total_open_fds=max_total_open_fds,
+        thread_local_fd_cache_size=thread_local_fd_cache_size,
         resolved_path_cache_size=resolved_path_cache_size,
         quiet=quiet,
         quiet_range=quiet_range,
