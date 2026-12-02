@@ -31,11 +31,35 @@
   const DEFAULT_MAX_CONCURRENCY = 6;
   const DEFAULT_MAX_RETRIES = 2;
   const DEFAULT_BASE_RETRY_DELAY_MS = 50;
+  const DEFAULT_MAX_RETRY_DELAY_MS = 30000;
+  const DEFAULT_READ_TIMEOUT_MS = 0;
   const DEFAULT_AGING_THRESHOLD_MS = 0;
   const DEFAULT_AGING_INTERVAL_MS = 0;
   const DEFAULT_AGING_WINDOW_MS = 2000;
   const DEFAULT_DEDUPE_IN_FLIGHT = true;
   const MAX_PATH_INFO_CACHE = 2048;
+
+  function isUint8ArrayView(val) {
+    if (!val || typeof val !== 'object') {
+      return false;
+    }
+    return (
+      val instanceof Uint8Array ||
+      (ArrayBuffer.isView(val) && Object.prototype.toString.call(val) === '[object Uint8Array]')
+    );
+  }
+
+  function isDetachedDst(dst) {
+    return Boolean(!dst || !dst.buffer || dst.buffer.detached === true);
+  }
+
+  function createTimeoutError(timeoutMs) {
+    const err = new Error(`I/O read timed out after ${timeoutMs}ms`);
+    err.name = 'TimeoutError';
+    err.code = 'ETIMEDOUT';
+    err.retryable = true;
+    return err;
+  }
 
   // Intrusive O(1) doubly-linked queue for scheduled I/O tasks.
   // Eliminates O(N) Array.shift()/indexOf()/splice() churn under 100k+ queued reads
@@ -53,6 +77,9 @@
     }
 
     push(task) {
+      if (task._queue !== null) {
+        task._queue.remove(task);
+      }
       const prevTail = this.tail;
       if (prevTail !== null && task.seq < prevTail.seq) {
         this.hasOutOfOrderSeq = true;
@@ -119,6 +146,9 @@
 
     // Insert preserving (enqueuedAtMs, seq) ascending order so head stays the oldest task.
     insertOrdered(task) {
+      if (task._queue !== null) {
+        task._queue.remove(task);
+      }
       if (this.tail === null) {
         this.push(task);
         return;
@@ -227,7 +257,12 @@
   ]);
 
   function defaultSleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      if (timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+    });
   }
 
   function defaultNow() {
@@ -598,11 +633,14 @@
   }
 
   function validateOffsetLength(offset, length) {
-    if (!Number.isInteger(offset) || offset < 0) {
+    if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new RangeError(`Invalid read offset: ${offset}`);
     }
-    if (!Number.isInteger(length) || length < 0) {
+    if (!Number.isSafeInteger(length) || length < 0) {
       throw new RangeError(`Invalid read length: ${length}`);
+    }
+    if (offset > Number.MAX_SAFE_INTEGER - length) {
+      throw new RangeError(`Read range overflows safe integer bounds: ${offset} + ${length}`);
     }
   }
 
@@ -682,6 +720,14 @@
         Number.isFinite(options.baseRetryDelayMs) && options.baseRetryDelayMs >= 0
           ? options.baseRetryDelayMs
           : DEFAULT_BASE_RETRY_DELAY_MS;
+      this.maxRetryDelayMs =
+        Number.isFinite(options.maxRetryDelayMs) && options.maxRetryDelayMs >= 0
+          ? Math.min(0x7fffffff, Math.floor(options.maxRetryDelayMs))
+          : DEFAULT_MAX_RETRY_DELAY_MS;
+      this.readTimeoutMs =
+        Number.isFinite(options.readTimeoutMs) && options.readTimeoutMs > 0
+          ? Math.min(0x7fffffff, Math.floor(options.readTimeoutMs))
+          : DEFAULT_READ_TIMEOUT_MS;
       this.agingThresholdMs =
         Number.isFinite(options.agingThresholdMs) && options.agingThresholdMs > 0
           ? options.agingThresholdMs
@@ -731,6 +777,7 @@
         failed: 0,
         cancelled: 0,
         retries: 0,
+        readTimeouts: 0,
         deduped: 0,
         agedPromotions: 0,
         totalQueueWaitMs: 0,
@@ -949,10 +996,13 @@
             ? IO_PRIORITY.PREFETCH
             : pathInfo.defaultPriority;
         validateOffsetLength(offset, length);
-        if (!(dst instanceof Uint8Array)) {
+        if (!isUint8ArrayView(dst)) {
           throw new TypeError('IoPriorityScheduler.scheduleReadInto requires a Uint8Array dst');
         }
-        if (!Number.isInteger(dstOffset) || dstOffset < 0 || dstOffset > dst.byteLength) {
+        if (isDetachedDst(dst)) {
+          throw new TypeError('IoPriorityScheduler.scheduleReadInto dst buffer is detached');
+        }
+        if (!Number.isSafeInteger(dstOffset) || dstOffset < 0 || dstOffset > dst.byteLength) {
           throw new RangeError(`Invalid dstOffset: ${dstOffset}`);
         }
       } catch (err) {
@@ -1009,22 +1059,33 @@
               priority,
               signal,
               resolve: (bytes) => {
-                if (bytes instanceof Uint8Array) {
-                  const copyLen = Math.min(bytes.byteLength, effectiveLen);
-                  if (copyLen > 0) {
-                    if (copyLen <= 64) {
-                      for (let i = 0; i < copyLen; i += 1) {
-                        dst[dstOffset + i] = bytes[i];
-                      }
-                    } else if (copyLen === bytes.byteLength) {
-                      dst.set(bytes, dstOffset);
-                    } else {
-                      dst.set(bytes.subarray(0, copyLen), dstOffset);
-                    }
+                try {
+                  if (isDetachedDst(dst)) {
+                    reject(
+                      new TypeError('IoPriorityScheduler.scheduleReadInto dst buffer is detached')
+                    );
+                    return;
                   }
-                  resolve(copyLen);
-                } else {
-                  resolve(0);
+                  if (isUint8ArrayView(bytes)) {
+                    const availDst = dst.byteLength - dstOffset;
+                    const copyLen = Math.min(bytes.byteLength, effectiveLen, availDst);
+                    if (copyLen > 0) {
+                      if (copyLen <= 64) {
+                        for (let i = 0; i < copyLen; i += 1) {
+                          dst[dstOffset + i] = bytes[i];
+                        }
+                      } else if (copyLen === bytes.byteLength) {
+                        dst.set(bytes, dstOffset);
+                      } else {
+                        dst.set(bytes.subarray(0, copyLen), dstOffset);
+                      }
+                    }
+                    resolve(copyLen > 0 ? copyLen : 0);
+                  } else {
+                    resolve(0);
+                  }
+                } catch (copyErr) {
+                  reject(copyErr);
                 }
               },
               reject,
@@ -1107,9 +1168,16 @@
         if (!entry || typeof entry.path !== 'string' || entry.path.length === 0) {
           continue;
         }
-        const offset = Number.isInteger(entry.offset) && entry.offset >= 0 ? entry.offset : 0;
-        const length = Number.isInteger(entry.length) && entry.length >= 0 ? entry.length : 0;
-        if (length === 0) {
+        let offset = 0;
+        if (entry.offset !== undefined) {
+          if (!Number.isSafeInteger(entry.offset) || entry.offset < 0) {
+            continue;
+          }
+          offset = entry.offset;
+        }
+        const length =
+          Number.isSafeInteger(entry.length) && entry.length >= 0 ? entry.length : 0;
+        if (length === 0 || offset > Number.MAX_SAFE_INTEGER - length) {
           continue;
         }
         promises.push(
@@ -1270,6 +1338,7 @@
         failed: this._stats.failed,
         cancelled: this._stats.cancelled,
         retries: this._stats.retries,
+        readTimeouts: this._stats.readTimeouts,
         deduped: this._stats.deduped,
         agedPromotions: this._stats.agedPromotions,
         promotions: this._stats.agedPromotions,
@@ -1340,6 +1409,7 @@
       this._stats.failed = 0;
       this._stats.cancelled = 0;
       this._stats.retries = 0;
+      this._stats.readTimeouts = 0;
       this._stats.deduped = 0;
       this._stats.agedPromotions = 0;
       this._stats.totalQueueWaitMs = 0;
@@ -1466,9 +1536,41 @@
       if (task.state === 'settled') return;
       task.state = 'settled';
       this._deleteActiveKey(task);
-      const waiters = task.waiters.splice(0, task.waiters.length);
+      const waiterList = task.waiters;
+      const waiterCount = waiterList.length;
+      if (waiterCount === 0) {
+        return;
+      }
+      if (waiterCount === 1) {
+        const waiter = waiterList[0];
+        waiterList.length = 0;
+        this._detachWaiterAbortListener(waiter);
+        if (waiter.settled) return;
+        if (waiter.signal && waiter.signal.aborted) {
+          waiter.settled = true;
+          this._stats.cancelled += 1;
+          this._byPriority[waiter.priority].cancelled += 1;
+          try {
+            waiter.reject(createAbortError(waiter.signal.reason));
+          } catch {
+            // Isolate waiter rejection errors.
+          }
+          return;
+        }
+        waiter.settled = true;
+        this._stats.completed += 1;
+        this._byPriority[task.priority].completed += 1;
+        try {
+          waiter.resolve(value);
+        } catch {
+          // Isolate waiter callback errors.
+        }
+        return;
+      }
+      const waiters = waiterList;
+      task.waiters = [];
       let resolvedAny = false;
-      for (let i = 0; i < waiters.length; i += 1) {
+      for (let i = 0; i < waiterCount; i += 1) {
         const waiter = waiters[i];
         this._detachWaiterAbortListener(waiter);
         if (waiter.settled) continue;
@@ -1476,12 +1578,20 @@
           waiter.settled = true;
           this._stats.cancelled += 1;
           this._byPriority[waiter.priority].cancelled += 1;
-          waiter.reject(createAbortError(waiter.signal.reason));
+          try {
+            waiter.reject(createAbortError(waiter.signal.reason));
+          } catch {
+            // Isolate waiter rejection errors.
+          }
           continue;
         }
         waiter.settled = true;
         resolvedAny = true;
-        waiter.resolve(value);
+        try {
+          waiter.resolve(value);
+        } catch {
+          // Isolate a single throwing waiter so remaining coalesced callers never hang.
+        }
       }
       if (resolvedAny) {
         this._stats.completed += 1;
@@ -1493,15 +1603,40 @@
       if (task.state === 'settled') return;
       task.state = 'settled';
       this._deleteActiveKey(task);
-      const waiters = task.waiters.splice(0, task.waiters.length);
+      const waiterList = task.waiters;
+      const waiterCount = waiterList.length;
+      if (waiterCount === 0) {
+        return;
+      }
+      if (waiterCount === 1) {
+        const waiter = waiterList[0];
+        waiterList.length = 0;
+        this._detachWaiterAbortListener(waiter);
+        if (waiter.settled) return;
+        waiter.settled = true;
+        this._stats.failed += 1;
+        this._byPriority[task.priority].failed += 1;
+        try {
+          waiter.reject(err);
+        } catch {
+          // Isolate waiter rejection errors.
+        }
+        return;
+      }
+      const waiters = waiterList;
+      task.waiters = [];
       let failedAny = false;
-      for (let i = 0; i < waiters.length; i += 1) {
+      for (let i = 0; i < waiterCount; i += 1) {
         const waiter = waiters[i];
         this._detachWaiterAbortListener(waiter);
         if (waiter.settled) continue;
         waiter.settled = true;
         failedAny = true;
-        waiter.reject(err);
+        try {
+          waiter.reject(err);
+        } catch {
+          // Isolate a single throwing waiter so remaining coalesced callers never hang.
+        }
       }
       if (failedAny) {
         this._stats.failed += 1;
@@ -1513,16 +1648,41 @@
       if (task.state === 'settled') return 0;
       task.state = 'settled';
       this._deleteActiveKey(task);
-      const waiters = task.waiters.splice(0, task.waiters.length);
+      const waiterList = task.waiters;
+      const waiterCount = waiterList.length;
+      if (waiterCount === 0) {
+        return 0;
+      }
+      if (waiterCount === 1) {
+        const waiter = waiterList[0];
+        waiterList.length = 0;
+        this._detachWaiterAbortListener(waiter);
+        if (waiter.settled) return 0;
+        waiter.settled = true;
+        this._stats.cancelled += 1;
+        this._byPriority[waiter.priority].cancelled += 1;
+        try {
+          waiter.reject(err);
+        } catch {
+          // Isolate waiter rejection errors.
+        }
+        return 1;
+      }
+      const waiters = waiterList;
+      task.waiters = [];
       let count = 0;
-      for (let i = 0; i < waiters.length; i += 1) {
+      for (let i = 0; i < waiterCount; i += 1) {
         const waiter = waiters[i];
         this._detachWaiterAbortListener(waiter);
         if (waiter.settled) continue;
         waiter.settled = true;
         this._stats.cancelled += 1;
         this._byPriority[waiter.priority].cancelled += 1;
-        waiter.reject(err);
+        try {
+          waiter.reject(err);
+        } catch {
+          // Isolate a single throwing waiter so remaining coalesced callers never hang.
+        }
         count += 1;
       }
       return count;
@@ -1560,6 +1720,8 @@
     _dequeueNext(nowMs) {
       this._lastDequeuedPromoted = false;
       const prefetchAllowed = this._canDispatchPrefetch(false);
+      const prefetchHardCapped =
+        this._byPriority[IO_PRIORITY.PREFETCH].inFlight >= this.maxPrefetchConcurrency;
       let rawStrictLevel = -1;
       let eligibleStrictLevel = -1;
       for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
@@ -1584,6 +1746,9 @@
 
         for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
           const level = PRIORITY_LEVELS[i];
+          if (level === IO_PRIORITY.PREFETCH && prefetchHardCapped) {
+            continue;
+          }
           const head = this._queues[level].head;
           if (head === null) {
             continue;
@@ -1618,6 +1783,9 @@
 
         for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
           const level = PRIORITY_LEVELS[i];
+          if (level === IO_PRIORITY.PREFETCH && prefetchHardCapped) {
+            continue;
+          }
           const head = this._queues[level].head;
           if (head === null) {
             continue;
@@ -1669,6 +1837,9 @@
         for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
           const level = PRIORITY_LEVELS[i];
           if (level === IO_PRIORITY.CRITICAL) {
+            continue;
+          }
+          if (level === IO_PRIORITY.PREFETCH && prefetchHardCapped) {
             continue;
           }
           const head = this._queues[level].head;
@@ -1783,37 +1954,52 @@
       }
     }
 
-    _awaitTaskOrAbort(promise, task) {
+    _awaitTaskOrAbort(promise, task, timeoutMs = 0, onCleanup = null) {
       if (task.allWaitersCancelled) {
         promise.catch(() => {});
+        if (typeof onCleanup === 'function') {
+          onCleanup();
+        }
         return Promise.reject(task.cancelError || createAbortError('The operation was aborted'));
       }
       return new Promise((resolve, reject) => {
         let done = false;
-        const onTaskCancel = (err) => {
+        let timeoutTimer = null;
+        const finish = (cb, arg) => {
           if (done) return;
           done = true;
+          if (timeoutTimer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+          }
+          if (task.onAllCancelled === onTaskCancel) {
+            task.onAllCancelled = null;
+          }
+          if (typeof onCleanup === 'function') {
+            onCleanup();
+          }
+          cb(arg);
+        };
+        const onTaskCancel = (err) => {
+          if (done) return;
           promise.catch(() => {});
-          reject(err);
+          finish(reject, err);
         };
         task.onAllCancelled = onTaskCancel;
-        promise.then(
-          (val) => {
+        if (timeoutMs > 0 && typeof setTimeout === 'function') {
+          timeoutTimer = setTimeout(() => {
+            timeoutTimer = null;
             if (done) return;
-            done = true;
-            if (task.onAllCancelled === onTaskCancel) {
-              task.onAllCancelled = null;
-            }
-            resolve(val);
-          },
-          (err) => {
-            if (done) return;
-            done = true;
-            if (task.onAllCancelled === onTaskCancel) {
-              task.onAllCancelled = null;
-            }
-            reject(err);
+            promise.catch(() => {});
+            finish(reject, createTimeoutError(timeoutMs));
+          }, timeoutMs);
+          if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
+            timeoutTimer.unref();
           }
+        }
+        promise.then(
+          (val) => finish(resolve, val),
+          (err) => finish(reject, err)
         );
       });
     }
@@ -1823,10 +2009,24 @@
       const prioStats = this._byPriority[priority];
       let attempt = 0;
       let pendingReadPromise = null;
+      let slotReleased = false;
+      let slotFallbackTimer = null;
 
       const releaseSlot = () => {
-        this._inFlight -= 1;
-        prioStats.inFlight -= 1;
+        if (slotReleased) {
+          return;
+        }
+        slotReleased = true;
+        if (slotFallbackTimer !== null && typeof clearTimeout === 'function') {
+          clearTimeout(slotFallbackTimer);
+          slotFallbackTimer = null;
+        }
+        if (this._inFlight > 0) {
+          this._inFlight -= 1;
+        }
+        if (prioStats.inFlight > 0) {
+          prioStats.inFlight -= 1;
+        }
         this._drain();
       };
 
@@ -1846,7 +2046,11 @@
           let readPromise;
           try {
             if (task.isReadInto) {
-              if (typeof this.rangeCache.readInto === 'function') {
+              if (isDetachedDst(task.dst)) {
+                readPromise = Promise.reject(
+                  new TypeError('IoPriorityScheduler.scheduleReadInto dst buffer is detached')
+                );
+              } else if (typeof this.rangeCache.readInto === 'function') {
                 readPromise = Promise.resolve(
                   this.rangeCache.readInto(path, offset, length, task.dst, task.dstOffset)
                 );
@@ -1855,7 +2059,12 @@
                 const dstOffset = task.dstOffset;
                 readPromise = Promise.resolve(this.rangeCache.read(path, offset, length)).then(
                   (bytes) => {
-                    if (!(bytes instanceof Uint8Array)) {
+                    if (isDetachedDst(dst)) {
+                      throw new TypeError(
+                        'IoPriorityScheduler.scheduleReadInto dst buffer is detached'
+                      );
+                    }
+                    if (!isUint8ArrayView(bytes)) {
                       return 0;
                     }
                     const copyLen = Math.min(bytes.byteLength, length, dst.byteLength - dstOffset);
@@ -1883,7 +2092,8 @@
 
           let readSettled = false;
           let awaitTarget;
-          if (task.hasSignal) {
+          const useTimeout = this.readTimeoutMs > 0;
+          if (task.hasSignal || useTimeout) {
             const trackedRead = readPromise.then(
               (val) => {
                 readSettled = true;
@@ -1894,7 +2104,7 @@
                 throw err;
               }
             );
-            awaitTarget = this._awaitTaskOrAbort(trackedRead, task);
+            awaitTarget = this._awaitTaskOrAbort(trackedRead, task, this.readTimeoutMs);
             pendingReadPromise = trackedRead;
           } else {
             awaitTarget = readPromise;
@@ -1911,15 +2121,22 @@
             this._completeTask(task, bytes);
             return;
           } catch (err) {
-            if (task.hasSignal && !readSettled) {
+            const timedOut = Boolean(err && err.name === 'TimeoutError' && !readSettled);
+            if (timedOut) {
+              this._stats.readTimeouts += 1;
+              // Do not hold the concurrency slot on a timed-out underlying read forever;
+              // drop pendingReadPromise so retries or other lanes can make progress cleanly.
+              pendingReadPromise = null;
+            } else if (task.hasSignal && !readSettled) {
               // All waiters aborted while underlying rangeCache.read() is still running.
               // Waiters were already rejected immediately; hold the concurrency slot until
               // the underlying read actually settles so maxConcurrency is preserved.
               this._deleteActiveKey(task);
               task.state = 'settled';
               return;
+            } else {
+              pendingReadPromise = null;
             }
-            pendingReadPromise = null;
 
             if (task.allWaitersCancelled || task.waiters.length === 0) {
               this._deleteActiveKey(task);
@@ -1937,21 +2154,47 @@
               return;
             }
 
-            const delayMs = this.baseRetryDelayMs * Math.pow(2, attempt);
+            const rawDelayMs = this.baseRetryDelayMs * Math.pow(2, Math.min(attempt, 30));
+            const delayMs =
+              this.maxRetryDelayMs >= 0
+                ? Math.min(this.maxRetryDelayMs, rawDelayMs)
+                : Math.min(0x7fffffff, rawDelayMs);
             attempt += 1;
 
             let sleepPromise;
+            let cancelSleepTimer = null;
             try {
-              sleepPromise = Promise.resolve(this.sleep(delayMs));
+              if (this.sleep === defaultSleep && typeof setTimeout === 'function') {
+                sleepPromise = new Promise((resolve) => {
+                  let timer = setTimeout(() => {
+                    timer = null;
+                    resolve();
+                  }, delayMs);
+                  if (timer && typeof timer.unref === 'function') {
+                    timer.unref();
+                  }
+                  cancelSleepTimer = () => {
+                    if (timer !== null && typeof clearTimeout === 'function') {
+                      clearTimeout(timer);
+                      timer = null;
+                    }
+                  };
+                });
+              } else {
+                sleepPromise = Promise.resolve(this.sleep(delayMs));
+              }
             } catch (syncSleepErr) {
               sleepPromise = Promise.reject(syncSleepErr);
             }
 
             try {
               await (task.hasSignal
-                ? this._awaitTaskOrAbort(sleepPromise, task)
+                ? this._awaitTaskOrAbort(sleepPromise, task, 0, cancelSleepTimer)
                 : sleepPromise);
             } catch (sleepErr) {
+              if (cancelSleepTimer !== null) {
+                cancelSleepTimer();
+              }
               if (task.allWaitersCancelled || task.waiters.length === 0) {
                 this._deleteActiveKey(task);
                 task.state = 'settled';
@@ -1976,6 +2219,12 @@
         task.onAllCancelled = null;
         this._deleteActiveKey(task);
         if (pendingReadPromise) {
+          if (this.readTimeoutMs > 0 && typeof setTimeout === 'function') {
+            slotFallbackTimer = setTimeout(releaseSlot, this.readTimeoutMs);
+            if (slotFallbackTimer && typeof slotFallbackTimer.unref === 'function') {
+              slotFallbackTimer.unref();
+            }
+          }
           pendingReadPromise.then(releaseSlot, releaseSlot);
         } else {
           releaseSlot();
@@ -1990,6 +2239,8 @@
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_RETRIES,
     DEFAULT_BASE_RETRY_DELAY_MS,
+    DEFAULT_MAX_RETRY_DELAY_MS,
+    DEFAULT_READ_TIMEOUT_MS,
     DEFAULT_AGING_THRESHOLD_MS,
     DEFAULT_AGING_INTERVAL_MS,
     DEFAULT_AGING_WINDOW_MS,

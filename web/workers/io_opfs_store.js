@@ -164,6 +164,48 @@
     );
   }
 
+  function isOpfsLockError(err) {
+    return Boolean(
+      err &&
+        (err.name === 'NoModificationAllowedError' ||
+          err.name === 'InvalidStateError' ||
+          err.code === 'EBUSY' ||
+          /access\s*handle|already\s*open|locked|no\s*modification\s*allowed/i.test(
+            String(err.message || ''),
+          )),
+    );
+  }
+
+  function isValidOffsetLength(offset, unitLength) {
+    return (
+      typeof offset === 'number' &&
+      typeof unitLength === 'number' &&
+      Number.isSafeInteger(offset) &&
+      Number.isSafeInteger(unitLength) &&
+      offset >= 0 &&
+      unitLength > 0 &&
+      offset <= Number.MAX_SAFE_INTEGER - unitLength
+    );
+  }
+
+  function isDetachedUint8Array(bytes) {
+    return Boolean(
+      !(bytes instanceof Uint8Array) || !bytes.buffer || bytes.buffer.detached === true,
+    );
+  }
+
+  function setBoundedMapEntry(map, key, value, maxSize) {
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) {
+        map.delete(oldest);
+      }
+    }
+    map.set(key, value);
+  }
+
   function utf8ToHex(str) {
     const bytes = utf8Encoder.encode(str);
     let hex = '';
@@ -548,9 +590,14 @@
     if (!match) {
       return null;
     }
+    const offset = Number(match[1]);
+    const unitLength = Number(match[2]);
+    if (!isValidOffsetLength(offset, unitLength)) {
+      return null;
+    }
     return {
-      offset: Number(match[1]),
-      unitLength: Number(match[2]),
+      offset,
+      unitLength,
       pathToken: match[3],
       fp: match[4],
     };
@@ -800,7 +847,10 @@
       this._activeOpfsL2Writes = new Set(); // Set<Promise>
       this._inFlightOpfsL2WriteKeys = new Set(); // Set<writeKey> preventing concurrent SyncAccessHandle lock collisions
       this._inFlightOpfsL2FileNames = new Map(); // fileName -> refcount preventing eviction of actively written files
+      this._inFlightOpfsL2ReadFileNames = new Map(); // fileName -> refcount preventing eviction/deletion of actively read files
       this._inFlightOpfsL2WritePayloads = new Map(); // writeKey -> Uint8Array (serves hot RAM-evicted reads before disk flush)
+      this._lifecycleGen = 0;
+      this._destroyed = false;
       this._quotaBudgetExhausted = false;
       this._opfsL2WriteWaiters = [];
       this._opfsL2Entries = new Map(); // fileName -> { normalizedPath, offset, unitLength, byteLength }
@@ -1076,7 +1126,7 @@
     }
 
     markValidatedFingerprint(pathKey, fp) {
-      this._opfsL2ValidatedFingerprints.set(pathKey, fp);
+      setBoundedMapEntry(this._opfsL2ValidatedFingerprints, pathKey, fp, MAX_FILE_FINGERPRINTS);
     }
 
     _clearWriteQueue() {
@@ -1271,6 +1321,9 @@
     }
 
     warmIndex() {
+      if (this._destroyed) {
+        return Promise.resolve(null);
+      }
       const backend = this.getBackend();
       if (!backend || backend.kind !== 'opfsDir' || !this.supportsDirIndex(backend.store)) {
         return Promise.resolve(null);
@@ -1281,6 +1334,7 @@
     setOpfsL2(store) {
       const next = store || null;
       if (next !== this.opfsL2) {
+        this._lifecycleGen += 1;
         this._clearWriteQueue();
         this._opfsL2Entries.clear();
         this._opfsL2TotalBytes = 0;
@@ -1293,6 +1347,7 @@
     setOpfsCache(opfsCache) {
       const next = opfsCache || null;
       if (next !== this.opfsCache) {
+        this._lifecycleGen += 1;
         this._clearWriteQueue();
         this._opfsL2ValidatedFingerprints.clear();
         this._resetDirIndex();
@@ -1303,6 +1358,7 @@
     setOpfsDir(opfsDir) {
       const next = opfsDir || null;
       if (next !== this.opfsDir) {
+        this._lifecycleGen += 1;
         this._clearWriteQueue();
         this._opfsL2Entries.clear();
         this._opfsL2TotalBytes = 0;
@@ -1501,7 +1557,12 @@
         const knownFiles = await this.ensureDirIndex(store);
         if (knownFiles !== null) {
           if (specificPrefix === null && expectedFp) {
-            this._opfsL2CheckedFingerprints.set(normalizedPath.toLowerCase(), expectedFp);
+            setBoundedMapEntry(
+              this._opfsL2CheckedFingerprints,
+              normalizedPath.toLowerCase(),
+              expectedFp,
+              MAX_FILE_FINGERPRINTS,
+            );
           }
           for (const fileName of this._opfsL2Entries.keys()) {
             if (isStaleMatch(fileName)) {
@@ -1552,6 +1613,9 @@
     }
 
     async evictDirForQuota(store, excludeFileName, targetBytes) {
+      if (!store || !Number.isFinite(targetBytes) || targetBytes <= 0) {
+        return 0;
+      }
       let freedBytes = 0;
       const evicted = new Set();
       if (excludeFileName) {
@@ -1569,7 +1633,12 @@
           if (freedBytes >= targetBytes) break;
           if (evicted.has(fileName)) continue;
           if (!isOpfsL2RangeFileName(fileName)) continue;
-          if (this._inFlightOpfsL2FileNames.has(fileName)) continue;
+          if (
+            this._inFlightOpfsL2FileNames.has(fileName) ||
+            this._inFlightOpfsL2ReadFileNames.has(fileName)
+          ) {
+            continue;
+          }
           if (!allowHot && isHotEntryMeta(meta)) continue;
           this._untrackEntry(fileName);
           evicted.add(fileName);
@@ -1591,7 +1660,12 @@
           for (let i = 0; i < dirNames.length && freedBytes < targetBytes; i += 1) {
             const name = dirNames[i];
             if (evicted.has(name) || !isOpfsL2RangeFileName(name)) continue;
-            if (this._inFlightOpfsL2FileNames.has(name)) continue;
+            if (
+              this._inFlightOpfsL2FileNames.has(name) ||
+              this._inFlightOpfsL2ReadFileNames.has(name)
+            ) {
+              continue;
+            }
             const parsed = parseOpfsL2RangeFileMeta(name);
             if (!allowHot && parsed && isHotOpfsPathToken(parsed.pathToken)) continue;
             evicted.add(name);
@@ -1624,30 +1698,57 @@
     }
 
     async writeDirOnce(store, fileName, bytes) {
+      if (isDetachedUint8Array(bytes) || bytes.byteLength === 0) {
+        throw new TypeError('Invalid or detached OPFS write payload');
+      }
+      const startGen = this._lifecycleGen;
       const writeBuf =
         typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer
           ? bytes.slice()
           : bytes;
+      const isStoreStillCurrent = () =>
+        !this._destroyed && this._lifecycleGen === startGen;
       if (typeof store.getFileHandle === 'function') {
         const handle = await store.getFileHandle(fileName, { create: true });
         if (typeof handle.createSyncAccessHandle === 'function') {
+          let fileModified = false;
           try {
             const syncHandle = await handle.createSyncAccessHandle();
+            let writeCompleted = false;
+            let primaryErr = null;
             try {
               if (typeof syncHandle.truncate === 'function') {
+                fileModified = true;
                 await syncHandle.truncate(0);
               }
               let pos = 0;
+              let sawNonNumericWrite = false;
               while (pos < writeBuf.byteLength) {
                 const view = pos === 0 ? writeBuf : writeBuf.subarray(pos);
+                fileModified = true;
                 const step = await syncHandle.write(view, { at: pos });
                 if (typeof step !== 'number') {
+                  sawNonNumericWrite = true;
                   break;
                 }
-                if (!Number.isFinite(step) || step <= 0) {
+                if (!Number.isFinite(step) || step <= 0 || step > view.byteLength) {
                   throw new Error(`Short OPFS sync write (${pos}/${writeBuf.byteLength})`);
                 }
                 pos += step;
+              }
+              if (sawNonNumericWrite) {
+                if (typeof syncHandle.getSize === 'function') {
+                  const writtenSize = await syncHandle.getSize();
+                  if (
+                    typeof writtenSize === 'number' &&
+                    Number.isFinite(writtenSize) &&
+                    writtenSize !== writeBuf.byteLength
+                  ) {
+                    throw new Error(`Partial OPFS sync write (${writtenSize}/${writeBuf.byteLength})`);
+                  }
+                }
+              } else if (pos !== writeBuf.byteLength) {
+                throw new Error(`Partial OPFS sync write (${pos}/${writeBuf.byteLength})`);
               }
               // OPFS L2 is a rebuildable read-only cache validated by exact length + ETag
               // fingerprint on read. Skip syncHandle.flush() by default to avoid a synchronous
@@ -1656,18 +1757,44 @@
               if (this.syncHandleFlushOnWrite && typeof syncHandle.flush === 'function') {
                 await syncHandle.flush();
               }
+              writeCompleted = true;
+            } catch (writeErr) {
+              primaryErr = writeErr;
+              throw writeErr;
             } finally {
+              if (!writeCompleted && fileModified && typeof syncHandle.truncate === 'function') {
+                try {
+                  await syncHandle.truncate(0);
+                } catch {
+                  // Ignore truncate cleanup errors so primaryErr (e.g. QuotaExceededError) is preserved.
+                }
+              }
               if (typeof syncHandle.close === 'function') {
-                await syncHandle.close();
+                try {
+                  await syncHandle.close();
+                } catch (closeErr) {
+                  if (primaryErr === null) {
+                    throw closeErr;
+                  }
+                }
               }
             }
-            this._setCachedFileHandle(store, fileName, handle);
-            if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
-              this._recordDirFileName(fileName);
+            if (isStoreStillCurrent()) {
+              this._setCachedFileHandle(store, fileName, handle);
+              if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
+                this._recordDirFileName(fileName);
+              }
             }
             return true;
           } catch (err) {
             this._evictCachedFileHandle(store, fileName);
+            if (err && typeof err === 'object') {
+              try {
+                err._opfsFileModified = fileModified;
+              } catch {
+                // Ignore non-extensible error objects.
+              }
+            }
             if (isQuotaExceededError(err) || typeof handle.createWritable !== 'function') {
               throw err;
             }
@@ -1675,12 +1802,21 @@
           }
         }
         if (typeof handle.createWritable === 'function') {
+          let writableModified = false;
           const writable = await handle.createWritable();
           try {
+            writableModified = true;
             await writable.write(writeBuf);
             await writable.close();
           } catch (err) {
             this._evictCachedFileHandle(store, fileName);
+            if (err && typeof err === 'object') {
+              try {
+                err._opfsFileModified = writableModified;
+              } catch {
+                // Ignore non-extensible error objects.
+              }
+            }
             if (typeof writable.abort === 'function') {
               try {
                 await writable.abort();
@@ -1690,9 +1826,11 @@
             }
             throw err;
           }
-          this._setCachedFileHandle(store, fileName, handle);
-          if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
-            this._recordDirFileName(fileName);
+          if (isStoreStillCurrent()) {
+            this._setCachedFileHandle(store, fileName, handle);
+            if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
+              this._recordDirFileName(fileName);
+            }
           }
           return true;
         }
@@ -1861,10 +1999,29 @@
     }
 
     async tryRead(url, offset, unitLength, knownSize = null, overrideFp = null) {
+      if (this._destroyed) {
+        return null;
+      }
       const backend = this.getBackend();
       if (!backend) {
         return null;
       }
+      if (!isValidOffsetLength(offset, unitLength)) {
+        return null;
+      }
+      const validKnownSize =
+        knownSize === null || knownSize === undefined
+          ? null
+          : Number.isSafeInteger(knownSize) && knownSize >= 0
+            ? knownSize
+            : null;
+      if (knownSize !== null && knownSize !== undefined && validKnownSize === null) {
+        return null;
+      }
+      if (validKnownSize !== null && offset >= validKnownSize) {
+        return null;
+      }
+      const readGen = this._lifecycleGen;
       if (this._shouldBypassSmallLoopbackEntry(url, unitLength)) {
         this._stats.opfsL2LoopbackBypasses = (this._stats.opfsL2LoopbackBypasses || 0) + 1;
         return null;
@@ -1997,7 +2154,12 @@
               knownFiles = await this.ensureDirIndex(backend.store);
             }
             if (knownFiles !== null && knownFiles.size === 0) {
-              this._opfsL2CheckedFingerprints.set(pathKey, fp);
+              setBoundedMapEntry(
+                this._opfsL2CheckedFingerprints,
+                pathKey,
+                fp,
+                MAX_FILE_FINGERPRINTS,
+              );
               this._stats.opfsL2NegFilterHits = (this._stats.opfsL2NegFilterHits || 0) + 1;
               this._stats.opfsL2Misses += 1;
               return null;
@@ -2024,7 +2186,7 @@
                 const slabFileName = fp ? `${slabPrefix}_fp_${fp}.bin` : `${slabPrefix}.bin`;
                 if (knownFiles.has(slabFileName)) {
                   const fileTotal =
-                    knownSize !== null ? knownSize : parseSizeFromFingerprint(fp);
+                    validKnownSize !== null ? validKnownSize : parseSizeFromFingerprint(fp);
                   fileName = slabFileName;
                   readSliceOffset = offset - slabStart;
                   readSliceLength = unitLength;
@@ -2056,7 +2218,12 @@
                       this._stats.opfsL2Invalidations += inv;
                     }
                   } else {
-                    this._opfsL2CheckedFingerprints.set(pathKey, fp);
+                    setBoundedMapEntry(
+                      this._opfsL2CheckedFingerprints,
+                      pathKey,
+                      fp,
+                      MAX_FILE_FINGERPRINTS,
+                    );
                   }
                 }
                 this._stats.opfsL2NegFilterHits = (this._stats.opfsL2NegFilterHits || 0) + 1;
@@ -2066,101 +2233,151 @@
             }
             const readFromHandle = async (h) => {
               let outBytes = null;
-              // Prefer FileSystemSyncAccessHandle in DedicatedWorker contexts before getFile()
-              // to avoid Blob/File allocation and IPC overhead on warm slab/chunk reads.
-              if (typeof h.createSyncAccessHandle === 'function') {
-                try {
-                  const syncHandle = await h.createSyncAccessHandle();
+              let corruptSize = false;
+              let syncLockedOrFailed = false;
+              const prevReadRef = this._inFlightOpfsL2ReadFileNames.get(fileName) || 0;
+              this._inFlightOpfsL2ReadFileNames.set(fileName, prevReadRef + 1);
+              try {
+                // Prefer FileSystemSyncAccessHandle in DedicatedWorker contexts before getFile()
+                // to avoid Blob/File allocation and IPC overhead on warm slab/chunk reads.
+                if (typeof h.createSyncAccessHandle === 'function') {
                   try {
-                    const sz =
-                      typeof syncHandle.getSize === 'function' ? await syncHandle.getSize() : 0;
-                    const readSyncSlice = async (targetLen, baseOffset) => {
-                      const out = new Uint8Array(targetLen);
-                      let pos = 0;
-                      while (pos < targetLen) {
-                        const view = pos === 0 ? out : out.subarray(pos);
-                        const step = await syncHandle.read(view, { at: baseOffset + pos });
-                        if (typeof step !== 'number' || !Number.isFinite(step) || step <= 0) {
-                          break;
+                    const syncHandle = await h.createSyncAccessHandle();
+                    try {
+                      const canSyncRead =
+                        typeof syncHandle.getSize === 'function' &&
+                        typeof syncHandle.read === 'function';
+                      if (canSyncRead) {
+                        const sz = await syncHandle.getSize();
+                        const readSyncSlice = async (targetLen, baseOffset) => {
+                          const out = new Uint8Array(targetLen);
+                          let pos = 0;
+                          while (pos < targetLen) {
+                            const view = pos === 0 ? out : out.subarray(pos);
+                            const step = await syncHandle.read(view, { at: baseOffset + pos });
+                            if (
+                              typeof step !== 'number' ||
+                              !Number.isFinite(step) ||
+                              step <= 0 ||
+                              step > view.byteLength
+                            ) {
+                              break;
+                            }
+                            pos += step;
+                          }
+                          return pos === targetLen ? out : null;
+                        };
+                        if (!Number.isSafeInteger(sz) || sz <= 0) {
+                          corruptSize = true;
+                        } else if (isCoveringSlabRead) {
+                          if (
+                            (expectedSlabFileSize !== null && sz !== expectedSlabFileSize) ||
+                            readSliceOffset >= sz
+                          ) {
+                            corruptSize = true;
+                          } else {
+                            const take = Math.min(readSliceLength, sz - readSliceOffset);
+                            if (take > 0) {
+                              outBytes = await readSyncSlice(take, readSliceOffset);
+                              if (outBytes === null) {
+                                corruptSize = true;
+                              }
+                            }
+                          }
+                        } else if (sz > unitLength) {
+                          // Guard against allocating an oversized buffer on a corrupt/oversized file.
+                          corruptSize = true;
+                        } else {
+                          outBytes = await readSyncSlice(sz, 0);
+                          if (outBytes === null) {
+                            corruptSize = true;
+                          }
                         }
-                        pos += step;
                       }
-                      return pos === targetLen ? out : out.slice(0, pos);
-                    };
-                    if (isCoveringSlabRead) {
-                      if (
-                        sz > 0 &&
-                        (expectedSlabFileSize === null || sz === expectedSlabFileSize) &&
-                        readSliceOffset < sz
-                      ) {
-                        const take = Math.min(readSliceLength, sz - readSliceOffset);
-                        if (take > 0) {
-                          outBytes = await readSyncSlice(take, readSliceOffset);
+                    } finally {
+                      if (typeof syncHandle.close === 'function') {
+                        try {
+                          await syncHandle.close();
+                        } catch {
+                          // Ignore close errors after read completion or error.
                         }
                       }
-                    } else if (sz > 0) {
-                      outBytes = await readSyncSlice(sz, 0);
                     }
-                  } finally {
-                    if (typeof syncHandle.close === 'function') {
-                      await syncHandle.close();
-                    }
+                  } catch {
+                    syncLockedOrFailed = true;
+                    // Fall back to handle.getFile() when SyncAccessHandle is locked or unsupported.
                   }
-                } catch {
-                  // Fall back to handle.getFile() when SyncAccessHandle is locked or unsupported.
                 }
-              }
-              if (outBytes === null && typeof h.getFile === 'function') {
-                const file = await h.getFile();
-                if (isCoveringSlabRead) {
+                if (outBytes === null && !corruptSize && typeof h.getFile === 'function') {
+                  const file = await h.getFile();
                   const fileSize =
                     typeof file.size === 'number' && Number.isFinite(file.size) ? file.size : null;
-                  if (
-                    fileSize !== null &&
-                    expectedSlabFileSize !== null &&
-                    fileSize !== expectedSlabFileSize
-                  ) {
-                    return null;
-                  }
-                  if (fileSize !== null && typeof file.slice === 'function') {
-                    if (readSliceOffset < fileSize) {
+                  if (isCoveringSlabRead) {
+                    if (
+                      fileSize !== null &&
+                      (fileSize <= 0 ||
+                        (expectedSlabFileSize !== null && fileSize !== expectedSlabFileSize) ||
+                        readSliceOffset >= fileSize)
+                    ) {
+                      corruptSize = true;
+                    } else if (fileSize !== null && typeof file.slice === 'function') {
                       const take = Math.min(readSliceLength, fileSize - readSliceOffset);
                       if (take > 0) {
                         const buf = await file
                           .slice(readSliceOffset, readSliceOffset + take)
                           .arrayBuffer();
                         outBytes = new Uint8Array(buf);
+                        if (outBytes.byteLength !== take) {
+                          outBytes = null;
+                          corruptSize = true;
+                        }
+                      }
+                    } else {
+                      const buf = await file.arrayBuffer();
+                      const full = new Uint8Array(buf);
+                      if (
+                        full.byteLength <= 0 ||
+                        (expectedSlabFileSize !== null && full.byteLength !== expectedSlabFileSize) ||
+                        readSliceOffset >= full.byteLength
+                      ) {
+                        corruptSize = true;
+                      } else {
+                        const take = Math.min(readSliceLength, full.byteLength - readSliceOffset);
+                        outBytes = take > 0 ? full.slice(readSliceOffset, readSliceOffset + take) : null;
                       }
                     }
+                  } else if (fileSize !== null && (fileSize <= 0 || fileSize > unitLength)) {
+                    corruptSize = true;
                   } else {
                     const buf = await file.arrayBuffer();
-                    const full = new Uint8Array(buf);
-                    if (
-                      (expectedSlabFileSize === null || full.byteLength === expectedSlabFileSize) &&
-                      readSliceOffset < full.byteLength
-                    ) {
-                      const take = Math.min(readSliceLength, full.byteLength - readSliceOffset);
-                      outBytes = take > 0 ? full.slice(readSliceOffset, readSliceOffset + take) : null;
-                    }
+                    outBytes = new Uint8Array(buf);
                   }
+                }
+                return { bytes: outBytes, corrupt: corruptSize, transientError: syncLockedOrFailed && outBytes === null && !corruptSize };
+              } finally {
+                const curReadRef = this._inFlightOpfsL2ReadFileNames.get(fileName) || 0;
+                if (curReadRef <= 1) {
+                  this._inFlightOpfsL2ReadFileNames.delete(fileName);
                 } else {
-                  const buf = await file.arrayBuffer();
-                  outBytes = new Uint8Array(buf);
+                  this._inFlightOpfsL2ReadFileNames.set(fileName, curReadRef - 1);
                 }
               }
-              return outBytes;
             };
             let handle = this._getCachedFileHandle(backend.store, fileName);
             const usedCachedHandle = handle !== null;
+            let cachedReadCorrupt = false;
             if (usedCachedHandle) {
               try {
-                rawBytes = await readFromHandle(handle);
+                const readRes = await readFromHandle(handle);
+                rawBytes = readRes.bytes;
+                cachedReadCorrupt = readRes.corrupt;
               } catch {
                 rawBytes = null;
+                cachedReadCorrupt = false;
               }
               if (rawBytes === null || rawBytes.byteLength === 0) {
                 this._evictCachedFileHandle(backend.store, fileName);
-                if (isCoveringSlabRead) {
+                if (isCoveringSlabRead && cachedReadCorrupt) {
                   this._removeDirFileName(fileName);
                   this._untrackEntry(fileName);
                   await this.deleteDirEntry(backend.store, fileName);
@@ -2170,7 +2387,7 @@
                 rawBytes = null;
               }
             }
-            if (handle === null && !(isCoveringSlabRead && usedCachedHandle)) {
+            if (handle === null && !(isCoveringSlabRead && usedCachedHandle && cachedReadCorrupt)) {
               try {
                 handle = await backend.store.getFileHandle(fileName, { create: false });
               } catch (err) {
@@ -2205,10 +2422,13 @@
                 }
                 throw err;
               }
-              rawBytes = await readFromHandle(handle);
+              const freshReadRes = await readFromHandle(handle);
+              rawBytes = freshReadRes.bytes;
               if (rawBytes instanceof Uint8Array && rawBytes.byteLength > 0) {
-                this._setCachedFileHandle(backend.store, fileName, handle);
-              } else if (isCoveringSlabRead) {
+                if (!this._destroyed && this._lifecycleGen === readGen) {
+                  this._setCachedFileHandle(backend.store, fileName, handle);
+                }
+              } else if (isCoveringSlabRead && freshReadRes.corrupt) {
                 this._evictCachedFileHandle(backend.store, fileName);
                 this._removeDirFileName(fileName);
                 this._untrackEntry(fileName);
@@ -2221,21 +2441,23 @@
               this._stats.opfsL2Misses += 1;
               return null;
             }
-            if (knownFiles !== null) {
-              this._recordDirFileName(fileName);
-            }
-            if (this._opfsL2Entries.has(fileName)) {
-              const meta = this._opfsL2Entries.get(fileName);
-              this._opfsL2Entries.delete(fileName);
-              this._opfsL2Entries.set(fileName, meta);
-            } else if (!isCoveringSlabRead && rawBytes instanceof Uint8Array) {
-              this._trackEntry(fileName, {
-                normalizedPath: normPath,
-                offset,
-                unitLength,
-                byteLength: rawBytes.byteLength,
-                isHot: isHotNormalizedOpfsL2Path(normPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
-              });
+            if (!this._destroyed && this._lifecycleGen === readGen) {
+              if (knownFiles !== null) {
+                this._recordDirFileName(fileName);
+              }
+              if (this._opfsL2Entries.has(fileName)) {
+                const meta = this._opfsL2Entries.get(fileName);
+                this._opfsL2Entries.delete(fileName);
+                this._opfsL2Entries.set(fileName, meta);
+              } else if (!isCoveringSlabRead && rawBytes instanceof Uint8Array) {
+                this._trackEntry(fileName, {
+                  normalizedPath: normPath,
+                  offset,
+                  unitLength,
+                  byteLength: rawBytes.byteLength,
+                  isHot: isHotNormalizedOpfsL2Path(normPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
+                });
+              }
             }
           } else if (typeof backend.store.get === 'function') {
             const pathToken = this._getPathTokenCached(pathKey);
@@ -2280,8 +2502,8 @@
       }
 
       const expectedSize =
-        knownSize !== null
-          ? knownSize
+        validKnownSize !== null
+          ? validKnownSize
           : reportedSize !== null
             ? reportedSize
             : parseSizeFromFingerprint(fp);
@@ -2295,7 +2517,14 @@
       }
 
       this._stats.opfsL2Hits += 1;
-      this._opfsL2ValidatedFingerprints.set(pathKey, fp);
+      if (!this._destroyed && this._lifecycleGen === readGen) {
+        setBoundedMapEntry(
+          this._opfsL2ValidatedFingerprints,
+          pathKey,
+          fp,
+          MAX_FILE_FINGERPRINTS,
+        );
+      }
       this._hitBuffers.add(rawBytes);
 
       if (this._setFileMetadata && this._getFileSize(url) === null) {
@@ -2314,11 +2543,19 @@
     }
 
     async writeTask(task) {
+      if (this._destroyed) {
+        return false;
+      }
       const backend = this.getBackend();
       if (!backend) {
         return false;
       }
+      const startGen = this._lifecycleGen;
       const { normalizedPath, offset, unitLength, bytes, fileFingerprint } = task;
+      if (!isValidOffsetLength(offset, unitLength) || isDetachedUint8Array(bytes) || bytes.byteLength === 0 || bytes.byteLength > unitLength) {
+        this._stats.opfsL2WriteErrors += 1;
+        return false;
+      }
       try {
         if (backend.kind === 'range') {
           if (typeof backend.store.writeRange !== 'function') {
@@ -2367,6 +2604,9 @@
             ? `r_${offset}_${unitLength}_${pathToken}_fp_${fpToken}.bin`
             : `r_${offset}_${unitLength}_${pathToken}.bin`;
           const isSameStoreActive = () => {
+            if (this._destroyed || this._lifecycleGen !== startGen) {
+              return false;
+            }
             const cur = this.getBackend();
             return Boolean(cur && cur.kind === 'opfsDir' && cur.store === backend.store);
           };
@@ -2418,9 +2658,20 @@
             this._stats.opfsL2WriteErrors += 1;
             return false;
           } catch (err) {
-            this._untrackEntry(fileName);
-            await this.deleteDirEntry(backend.store, fileName);
+            const lockWithoutModify =
+              isOpfsLockError(err) &&
+              (!err || err._opfsFileModified !== true) &&
+              (this._opfsL2Entries.has(fileName) ||
+                this._inFlightOpfsL2ReadFileNames.has(fileName));
+            if (!lockWithoutModify) {
+              this._untrackEntry(fileName);
+              await this.deleteDirEntry(backend.store, fileName);
+            }
             if (!isQuotaExceededError(err)) {
+              this._stats.opfsL2WriteErrors += 1;
+              return false;
+            }
+            if (this._destroyed || this._lifecycleGen !== startGen) {
               this._stats.opfsL2WriteErrors += 1;
               return false;
             }
@@ -2504,7 +2755,7 @@
     }
 
     async refreshQuotaBudget(estimateOverride = null) {
-      if (!this.opfsL2Enabled) {
+      if (this._destroyed || !this.opfsL2Enabled) {
         return null;
       }
       const backend = this.getBackend();
@@ -2514,6 +2765,7 @@
       if (!estimateOverride && this._quotaRefreshInFlight) {
         return this._quotaRefreshInFlight;
       }
+      const startGen = this._lifecycleGen;
       const run = async () => {
         let estimate = estimateOverride;
         if (!estimate) {
@@ -2531,6 +2783,9 @@
           } catch {
             estimate = null;
           }
+        }
+        if (this._destroyed || this._lifecycleGen !== startGen) {
+          return null;
         }
         const computed = computeOpfsL2BudgetFromQuota(estimate, {
           maxBudgetBytes: this._opfsL2CeilingBytes,
@@ -2708,6 +2963,10 @@
     }
 
     pumpWriteQueue(options = {}) {
+      if (this._destroyed) {
+        this._clearWriteQueue();
+        return;
+      }
       const force = Boolean((options && options.force) || this._opfsL2WriteWaiters.length > 0);
       // Strict read-priority gating: never start new background OPFS L2 writes while live
       // HTTPFS / demand reads are active (or during the post-read idle debounce window).
@@ -2796,8 +3055,17 @@
     }
 
     maybeWriteThrough(url, offset, unitLength, bytes, overrideFp = null) {
+      if (this._destroyed) {
+        return false;
+      }
       const backend = this.getBackend();
-      if (!backend || !(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+      if (
+        !backend ||
+        isDetachedUint8Array(bytes) ||
+        bytes.byteLength === 0 ||
+        !isValidOffsetLength(offset, unitLength) ||
+        bytes.byteLength > unitLength
+      ) {
         return false;
       }
       if (this._shouldBypassSmallLoopbackEntry(url, unitLength)) {
@@ -2923,32 +3191,46 @@
       if (!this._evictQueuedWritesForCapacity(bytes.byteLength, incomingIsHot)) {
         return false;
       }
-      // `bytes` is an immutable owned Uint8Array stored in RAM LRU; avoid a redundant 2 MiB slice copy.
+      // `bytes` is an immutable owned Uint8Array stored in RAM LRU; avoid a redundant 2 MiB slice copy,
+      // EXCEPT when backed by SharedArrayBuffer where concurrent Wasm64 writes could tear queued data.
+      const queuedBytes =
+        typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer
+          ? bytes.slice()
+          : bytes;
       this._opfsL2WriteQueue.set(writeKey, {
         pathKey,
         normalizedPath: normPath,
         offset,
         unitLength,
-        bytes,
+        bytes: queuedBytes,
         fileFingerprint: fp,
         isHot: incomingIsHot,
       });
-      this._opfsL2QueuedBytes += bytes.byteLength;
+      this._opfsL2QueuedBytes += queuedBytes.byteLength;
       this.pumpWriteQueue();
       return true;
     }
 
     async flushWrites() {
       this._cancelIdleDebounce();
-      while (this._activeOpfsL2Writes.size > 0 || this._opfsL2WriteQueue.size > 0) {
+      while (
+        !this._destroyed &&
+        (this._activeOpfsL2Writes.size > 0 || this._opfsL2WriteQueue.size > 0)
+      ) {
         this.pumpWriteQueue({ force: true });
         await new Promise((resolve) => {
-          if (this._activeOpfsL2Writes.size === 0 && this._opfsL2WriteQueue.size === 0) {
+          if (
+            this._destroyed ||
+            (this._activeOpfsL2Writes.size === 0 && this._opfsL2WriteQueue.size === 0)
+          ) {
             resolve();
             return;
           }
           this._opfsL2WriteWaiters.push(resolve);
         });
+      }
+      if (this._destroyed) {
+        return;
       }
       const backend = this.getBackend();
       if (backend && backend.store) {
@@ -2967,6 +3249,7 @@
     }
 
     clear() {
+      this._lifecycleGen += 1;
       this._clearWriteQueue();
       // Preserve _inFlightOpfsL2WriteKeys so active SyncAccessHandle writes cannot be collided
       // with if a concurrent write for the same key arrives immediately after clear().
@@ -2981,6 +3264,9 @@
 
     close() {
       this.clear();
+      this._activeReadCount = 0;
+      this._quotaRefreshInFlight = null;
+      this._writesSinceQuotaRefresh = 0;
       if (this._opfsL2WriteWaiters.length > 0) {
         const waiters = this._opfsL2WriteWaiters.splice(0, this._opfsL2WriteWaiters.length);
         for (let i = 0; i < waiters.length; i += 1) {
@@ -2990,7 +3276,9 @@
     }
 
     destroy() {
+      this._destroyed = true;
       this.close();
+      this._lastQuotaBudget = null;
       this.opfsL2 = null;
       this.opfsCache = null;
       this.opfsDir = null;
@@ -3036,6 +3324,8 @@
     isLoopbackHostname,
     isQuotaExceededError,
     isNotFoundError,
+    isOpfsLockError,
+    isValidOffsetLength,
     isOpfsL2RangeFileName,
     utf8ToHex,
     fnv1a128Hex,

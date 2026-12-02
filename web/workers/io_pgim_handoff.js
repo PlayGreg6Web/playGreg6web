@@ -11,7 +11,10 @@
   const PGIM_HEADER_BYTES = 64;
   const PGIM_SECTION_ENTRY_BYTES = 64;
   const PGIM_PAGE_SIZE = 4096;
+  const PGIM_PAGE_MASK_BIG = 4095n;
   const PGIM_VERSION = 1;
+  const MAX_PGIM_SECTION_COUNT = 4096;
+  const MAX_PGIM_URL_LENGTH = 4096;
 
   const DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MiB
   const DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES = 256 * 1024 * 1024; // 256 MiB
@@ -83,10 +86,14 @@
     }
   }
 
+  function isResizableBuffer(buf) {
+    return Boolean(buf && typeof buf === 'object' && buf.resizable === true);
+  }
+
   function isEntryBufferDetachedOrAltered(rec) {
     if (!rec || !rec.bytes) return true;
     const buf = rec.bytes.buffer;
-    if (isDetachedBuffer(buf)) return true;
+    if (isDetachedBuffer(buf) || isResizableBuffer(buf)) return true;
     return rec.bytes.byteLength !== rec.size || buf.byteLength !== rec.size;
   }
 
@@ -146,7 +153,9 @@
   function normalizePgimHandoffUrl(rawUrl, baseHref = null) {
     if (typeof rawUrl !== 'string') return null;
     const trimmed = rawUrl.trim();
-    if (!trimmed || hasRawTraversalSegment(trimmed)) return null;
+    if (!trimmed || trimmed.length > MAX_PGIM_URL_LENGTH || hasRawTraversalSegment(trimmed)) {
+      return null;
+    }
 
     // Reject explicit non-http(s) schemes (e.g. data:, blob:, javascript:, rpf:, file:).
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
@@ -167,6 +176,9 @@
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
     if (!/\.pgim$/i.test(parsed.pathname)) {
       return null;
     }
@@ -175,16 +187,20 @@
   }
 
   /**
-   * O(1) validation of a PGIM v1 container header against its exact buffer length.
+   * O(sections) validation of a PGIM v1 container header, table bounds, and 4 KiB section
+   * payload alignment against its exact non-SAB, non-detached buffer length.
    *
    * @param {Uint8Array} bytes
    * @returns {boolean}
    */
   function isValidPgimHeaderPrefix(bytes) {
     if (!isPlainUint8Array(bytes)) return false;
-    if (!bytes.buffer || bytes.buffer.detached === true) return false;
+    const buf = bytes.buffer;
+    if (!isPlainArrayBuffer(buf) || isDetachedBuffer(buf) || isResizableBuffer(buf)) {
+      return false;
+    }
     const len = bytes.byteLength;
-    if (len < PGIM_HEADER_BYTES) return false;
+    if (len < PGIM_HEADER_BYTES || !Number.isSafeInteger(len)) return false;
     if (
       bytes[0] !== 0x50 || // 'P'
       bytes[1] !== 0x47 || // 'G'
@@ -194,19 +210,46 @@
       return false;
     }
     try {
-      const view = new DataView(bytes.buffer, bytes.byteOffset, PGIM_HEADER_BYTES);
+      const view = new DataView(buf, bytes.byteOffset, PGIM_HEADER_BYTES);
       if (view.getUint32(4, true) !== PGIM_VERSION) return false;
       if (view.getUint32(8, true) !== PGIM_HEADER_BYTES) return false;
       if (view.getUint32(12, true) !== PGIM_SECTION_ENTRY_BYTES) return false;
       if (view.getUint32(20, true) !== PGIM_PAGE_SIZE) return false;
+      const sectionAlignment = view.getUint32(36, true);
+      if (
+        sectionAlignment !== 0 &&
+        (sectionAlignment < PGIM_PAGE_SIZE || (sectionAlignment & (sectionAlignment - 1)) !== 0)
+      ) {
+        return false;
+      }
       const sectionCount = view.getUint32(44, true);
+      if (sectionCount > MAX_PGIM_SECTION_COUNT) return false;
       const dir64Count = view.getUint32(48, true);
       const highlowCount = view.getUint32(52, true);
       const fileSizeBig = view.getBigUint64(56, true);
-      if (fileSizeBig !== BigInt(len)) return false;
-      const tablesEnd =
-        PGIM_HEADER_BYTES + sectionCount * PGIM_SECTION_ENTRY_BYTES + (dir64Count + highlowCount) * 4;
-      if (tablesEnd > len) return false;
+      const lenBig = BigInt(len);
+      if (fileSizeBig !== lenBig) return false;
+      const tablesEndBig =
+        BigInt(PGIM_HEADER_BYTES) +
+        BigInt(sectionCount) * BigInt(PGIM_SECTION_ENTRY_BYTES) +
+        BigInt(dir64Count + highlowCount) * 4n;
+      if (tablesEndBig > lenBig) return false;
+      if (sectionCount > 0) {
+        const secTableEnd = PGIM_HEADER_BYTES + sectionCount * PGIM_SECTION_ENTRY_BYTES;
+        const secView = new DataView(buf, bytes.byteOffset, secTableEnd);
+        for (let i = 0; i < sectionCount; i += 1) {
+          const at = PGIM_HEADER_BYTES + i * PGIM_SECTION_ENTRY_BYTES;
+          const payloadOffset = secView.getBigUint64(at + 32, true);
+          const payloadLength = secView.getBigUint64(at + 40, true);
+          if (payloadLength > 0n) {
+            if (payloadOffset < tablesEndBig) return false;
+            if ((payloadOffset & PGIM_PAGE_MASK_BIG) !== 0n) return false;
+            if (payloadOffset > lenBig || payloadLength > lenBig - payloadOffset) return false;
+          } else if (payloadOffset > lenBig) {
+            return false;
+          }
+        }
+      }
       return true;
     } catch {
       return false;
@@ -214,14 +257,21 @@
   }
 
   /**
-   * Extract an owned, non-SAB, non-detached Uint8Array from an ArrayBuffer or Uint8Array.
-   * Rejects SharedArrayBuffer, detached buffers, empty buffers, and subviews that do not
-   * exclusively own their backing ArrayBuffer.
+   * Extract an owned, non-SAB, non-resizable, non-detached Uint8Array from an ArrayBuffer or Uint8Array.
+   * Rejects SharedArrayBuffer, resizable ArrayBuffer, detached buffers, empty buffers, and subviews
+   * that do not exclusively own their backing ArrayBuffer.
    */
   function extractExclusiveBytes(rawBuffer) {
     if (!rawBuffer || typeof rawBuffer !== 'object') return null;
     if (isPlainArrayBuffer(rawBuffer)) {
-      if (isDetachedBuffer(rawBuffer) || rawBuffer.byteLength <= 0) return null;
+      if (
+        isDetachedBuffer(rawBuffer) ||
+        isResizableBuffer(rawBuffer) ||
+        rawBuffer.byteLength <= 0 ||
+        !Number.isSafeInteger(rawBuffer.byteLength)
+      ) {
+        return null;
+      }
       try {
         const view = new Uint8Array(rawBuffer);
         return view.byteLength > 0 ? view : null;
@@ -234,7 +284,9 @@
       if (
         !isPlainArrayBuffer(buf) ||
         isDetachedBuffer(buf) ||
+        isResizableBuffer(buf) ||
         rawBuffer.byteLength <= 0 ||
+        !Number.isSafeInteger(rawBuffer.byteLength) ||
         rawBuffer.byteOffset !== 0 ||
         rawBuffer.byteLength !== buf.byteLength
       ) {
@@ -264,6 +316,7 @@
       this._nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : defaultNow;
       this._entries = new Map(); // canonicalUrl -> { url, rawUrl, bytes, size, etag, lastModified, seededAtMs }
       this._activeBytes = 0;
+      this._destroyed = false;
       this._expiryTimer = null;
       this._expiryDeadlineMs = 0;
       this._expiryRetryMs = 0;
@@ -280,6 +333,7 @@
     }
 
     configure(options = {}) {
+      if (this._destroyed) return;
       const opts = options && typeof options === 'object' ? options : {};
       if (opts.maxEntryBytes !== undefined) {
         this._maxEntryBytes = sanitizeNonNegativeInt(
@@ -435,7 +489,11 @@
       return removed;
     }
 
-    _seedOne(entry, { baseHref = null, requireVersionVerified = true } = {}) {
+    _seedOne(entry, { baseHref = null, requireVersionVerified = true, signal = null } = {}) {
+      if (this._destroyed || (signal && signal.aborted)) {
+        this._stats.rejected += 1;
+        return false;
+      }
       if (!entry || typeof entry !== 'object') {
         this._stats.rejected += 1;
         return false;
@@ -515,12 +573,18 @@
         return 0;
       }
       const opts = options && typeof options === 'object' ? options : {};
+      const signal = opts.signal || null;
+      if (this._destroyed || (signal && signal.aborted)) {
+        this._stats.rejected += entries.length;
+        return 0;
+      }
       let seededCount = 0;
       for (let i = 0; i < entries.length; i += 1) {
         if (
           this._seedOne(entries[i], {
             baseHref: opts.baseHref || null,
             requireVersionVerified: opts.requireVersionVerified !== false,
+            signal,
           })
         ) {
           seededCount += 1;
@@ -538,7 +602,24 @@
       return this._seedOne(descriptor, {
         baseHref: opts.baseHref || null,
         requireVersionVerified: false,
+        signal: opts.signal || null,
       });
+    }
+
+    cancel(rawUrl, options = {}) {
+      if (this._entries.size === 0) return 0;
+      const opts = options && typeof options === 'object' ? options : {};
+      const canonicalUrl = normalizePgimHandoffUrl(rawUrl, opts.baseHref || null);
+      if (!canonicalUrl) return 0;
+      const rec = this._entries.get(canonicalUrl);
+      if (!rec) return 0;
+      this._entries.delete(canonicalUrl);
+      const freed = rec.size > 0 ? rec.size : 0;
+      this._activeBytes = Math.max(0, this._activeBytes - freed);
+      rec.bytes = null;
+      this._stats.cleared += 1;
+      this._scheduleExpiry();
+      return freed;
     }
 
     peekSize(rawUrl, options = {}) {
@@ -563,6 +644,9 @@
     consume(rawUrl, options = {}) {
       if (this._entries.size === 0) return null;
       const opts = options && typeof options === 'object' ? options : {};
+      if (opts.signal && opts.signal.aborted) {
+        return null;
+      }
       const canonicalUrl = normalizePgimHandoffUrl(rawUrl, opts.baseHref || null);
       if (!canonicalUrl) {
         this._stats.misses += 1;
@@ -577,7 +661,11 @@
       this._activeBytes = Math.max(0, this._activeBytes - rec.size);
       this._scheduleExpiry();
       const nowMs = readClock(this._nowFn);
-      if (isEntryBufferDetachedOrAltered(rec) || this._isExpired(rec, nowMs)) {
+      if (
+        isEntryBufferDetachedOrAltered(rec) ||
+        this._isExpired(rec, nowMs) ||
+        !isValidPgimHeaderPrefix(rec.bytes)
+      ) {
         rec.bytes = null;
         this._stats.expired += 1;
         return null;
@@ -615,6 +703,7 @@
     }
 
     reset() {
+      this._destroyed = false;
       const bytesFreed = this.clear();
       this._cancelExpiry();
       this._expiryRetryMs = 0;
@@ -623,6 +712,7 @@
     }
 
     destroy() {
+      this._destroyed = true;
       const bytesFreed = this.clear();
       this._cancelExpiry();
       this._expiryRetryMs = 0;
