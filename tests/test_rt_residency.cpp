@@ -1,10 +1,12 @@
 // Unit tests for gpu/rt_residency.h: address_sources parsing, dispatch residency planning (root
 // params / root constants / user data, BVH roots through a TLAS), the structures_unavailable gate and
 // the fault tracker.
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/gfx10_descriptors.h"
@@ -270,6 +272,314 @@ void test_faults() {
     CHECK(t.stats().pages_unserviceable > 0);  // the 16-page arena cannot hold them
     CHECK(t.json().find("\"pages_serviced\"") != std::string::npos);
 }
+
+void test_40bit_overflow_and_bounded_walk() {
+    // 1) parse_address_sources rejects null output pointer and negative/out-of-range numeric indices.
+    std::string err;
+    CHECK(!parse_address_sources("[]", nullptr, &err));
+    std::vector<AddressSource> parsed;
+    CHECK(!parse_address_sources(R"([{"kind":"root_param","index":-1}])", &parsed, &err));
+    CHECK(!parse_address_sources(R"([{"kind":"root_param","index":5000000000}])", &parsed, &err));
+    CHECK(!parse_address_sources(R"([{"kind":"root_constants","index":0,"dword":-2}])", &parsed, &err));
+
+    // 2) 40-bit boundary wrap guard in Walker::gpu_owned() and Walker::walk().
+    constexpr uint64_t kNearTop = 0xFFFFFFFC00ull;  // 1 KiB below 40-bit ceiling
+    Guest g;
+    g.dw[kNearTop] = rt_bvh::kHeaderVersion | rt_bvh::kHeaderFlagBottomLevel;
+    g.dw[kNearTop + 4] = 64;  // 4 KiB -> overflows 40-bit address space!
+
+    std::vector<AddressSource> src;
+    CHECK(parse_address_sources(R"([{"kind":"root_param","index":0,"bvh_root":true}])", &src, &err));
+
+    DispatchInputs in;
+    in.root_param = [](uint32_t i, uint64_t* va) {
+        if (i == 0) { *va = kNearTop; return true; }
+        return false;
+    };
+    in.read_guest = [&g](uint64_t a, void* d, size_t n) { return g.read(a, d, n); };
+
+    // When the near-top page is GPU-owned, gpu_owned() must detect it instead of wrapping to page 0.
+    rt_arena::Arena arena(1, 32);
+    const uint64_t top_page = rt_arena::page_of(kNearTop);
+    CHECK(arena.ensure_page(top_page) == rt_arena::Ensure::Uploaded);
+    arena.mark_gpu_written(top_page);
+    Plan p_gpu;
+    const Outcome o_gpu = prepare_dispatch(arena, src, in, &p_gpu);
+    CHECK(!o_gpu.ok && o_gpu.reason == rt_arena::SkipReason::StructuresUnavailable);
+
+    // When NOT GPU-owned, the 40-bit overflowing structure size is flagged as a bad header cleanly.
+    rt_arena::Arena arena2(1, 32);
+    Plan p_overflow;
+    plan_dispatch_into(src, in, &arena2, &p_overflow);
+    CHECK(p_overflow.bad_headers == 1u && p_overflow.structures == 0u);
+
+    // 3) Corrupted TLAS with instance offset < 64 (overlapping header) is flagged as bad header.
+    constexpr uint64_t kBadTlas = 0x400000ull;
+    g.dw[kBadTlas] = rt_bvh::kHeaderVersion;
+    g.dw[kBadTlas + 4] = 16;   // 1 KiB
+    g.dw[kBadTlas + 12] = 2;   // 2 instances
+    g.dw[kBadTlas + 13 * 4] = 16;  // overlaps header (< 64)
+    in.root_param = [](uint32_t i, uint64_t* va) {
+        if (i == 0) { *va = kBadTlas; return true; }
+        return false;
+    };
+    Plan p_bad_off;
+    plan_dispatch_into(src, in, nullptr, &p_bad_off);
+    CHECK(p_bad_off.bad_headers == 1u);
+
+    // 4) Zero-alloc steady-state PlanScratch + bounded walk_truncated on large TLAS (> inline 16 cap).
+    constexpr uint64_t kBigTlas = 0x800000ull;
+    constexpr uint32_t kNumBlas = 40u;
+    g.dw[kBigTlas] = rt_bvh::kHeaderVersion;
+    g.dw[kBigTlas + 4] = 1u + kNumBlas;
+    g.dw[kBigTlas + 12] = kNumBlas;
+    g.dw[kBigTlas + 13 * 4] = 64u;
+    for (uint32_t i = 0; i < kNumBlas; ++i) {
+        const uint64_t baddr = 0x1000000ull + uint64_t{i} * 0x10000ull;
+        g.dw[baddr] = rt_bvh::kHeaderVersion | rt_bvh::kHeaderFlagBottomLevel;
+        g.dw[baddr + 4] = 16;  // 1 KiB
+        const uint64_t iat = kBigTlas + 64u + uint64_t{i} * 64u;
+        g.dw[iat + 14 * 4] = static_cast<uint32_t>(baddr >> 8);
+        g.dw[iat + 15 * 4] = 5u;
+    }
+    in.root_param = [](uint32_t i, uint64_t* va) {
+        if (i == 0) { *va = kBigTlas; return true; }
+        return false;
+    };
+
+    PlanScratch scratch;
+    Plan reusable_plan;
+    plan_dispatch_into(src, in, nullptr, &reusable_plan, &scratch);
+    CHECK(reusable_plan.structures == 1u + kNumBlas);
+    CHECK(!reusable_plan.walk_truncated);
+    const size_t steady_scratch_bytes = scratch.bytes_allocated();
+    const size_t steady_ranges_cap = reusable_plan.ranges.capacity();
+    CHECK(steady_scratch_bytes > 0u);
+    for (int iter = 0; iter < 10; ++iter) {
+        plan_dispatch_into(src, in, nullptr, &reusable_plan, &scratch);
+        CHECK(reusable_plan.structures == 1u + kNumBlas);
+        CHECK(scratch.bytes_allocated() == steady_scratch_bytes);
+        CHECK(reusable_plan.ranges.capacity() == steady_ranges_cap);
+    }
+
+    // Tight max_walked_structures ceiling truncates cleanly and sets walk_truncated.
+    scratch.max_walked_structures = 20u;
+    plan_dispatch_into(src, in, nullptr, &reusable_plan, &scratch);
+    CHECK(reusable_plan.walk_truncated);
+    CHECK(reusable_plan.structures == 20u);
+
+    scratch.reset();
+    CHECK(scratch.bytes_allocated() == 0u);
+}
+
+void test_fault_tracker_reset_and_zero_slot() {
+    rt_arena::Arena arena(1, 16);
+    FaultTracker t;
+    uint32_t w[kStatsWords] = {};
+    w[0] = 4;
+    w[1] = 3;
+    w[2] = 50 + 1;
+    w[3] = 0;  // reserved slot not yet visible -> skipped safely without underflowing page index
+    w[4] = 60 + 1;
+    CHECK(t.consume(w, kStatsWords, arena));
+    CHECK(t.stats().faults == 4u);
+    CHECK(t.stats().pages_serviced == 2u);
+    CHECK(t.stats().pages_unserviceable == 0u);
+
+    // Device teardown reset: GPU pg6_rt_stats restarts at 0; must NOT wrap around to ~4B faults.
+    t.reset();
+    CHECK(t.stats().faults == 0u && t.stats().readbacks == 0u && t.stats().pages_serviced == 0u);
+    std::memset(w, 0, sizeof(w));
+    CHECK(!t.consume(w, kStatsWords, arena));
+    CHECK(t.stats().faults == 0u && t.stats().readbacks == 1u);
+    w[0] = 2;
+    w[1] = 1;
+    w[2] = 70 + 1;
+    CHECK(t.consume(w, kStatsWords, arena));
+    CHECK(t.stats().faults == 2u && t.stats().pages_serviced == 1u);
+}
+
+void test_bounded_streaming_residency_and_teardown() {
+    // 24-page arena, residency cache capped to 16 pinned pages and 12 live structures.
+    rt_arena::Arena arena(1, 24);
+    StructureResidencyCache cache(16u, 12u);
+
+    // Reject invalid addresses / sizes (null, misaligned, >40-bit, too small, 40-bit overflow).
+    CHECK(cache.pin_or_touch(arena, 0ull, 4096u, false) == rt_arena::Ensure::OutOfRange);
+    CHECK(cache.pin_or_touch(arena, 0x10040ull, 4096u, false) == rt_arena::Ensure::OutOfRange);
+    CHECK(cache.pin_or_touch(arena, (1ull << 40) | 0x10000ull, 4096u, false) == rt_arena::Ensure::OutOfRange);
+    CHECK(cache.pin_or_touch(arena, 0x10000ull, 32u, false) == rt_arena::Ensure::OutOfRange);
+    CHECK(cache.pin_or_touch(arena, 0xFFFFFFF000ull, 0x2000u, false) == rt_arena::Ensure::OutOfRange);
+    CHECK(cache.stats().rejected_invalid == 5u);
+
+    // Sustained 3D-world streaming: 1 live TLAS (1 page) + sliding window of 6 BLASes (2 pages each = 12 pages)
+    // across 100 frames (100 unique BLAS addresses streaming past).
+    constexpr uint64_t kTlasAddr = 0x100000ull;
+    constexpr uint64_t kBlasStride = 0x40000ull;  // 256 KiB apart
+    constexpr uint64_t kBlasSize = 2u * rt_arena::kPageBytes;
+    constexpr uint64_t kTlasSize = rt_arena::kPageBytes;
+
+    CHECK(cache.pin_or_touch(arena, kTlasAddr, kTlasSize, true, 1u) == rt_arena::Ensure::Uploaded);
+    std::vector<uint64_t> active_blases;
+    for (uint32_t frame = 0; frame < 100u; ++frame) {
+        arena.begin_frame();
+        arena.begin_dispatch();
+        cache.begin_frame();
+        active_blases.clear();
+        for (uint32_t w = 0; w < 6u; ++w) {
+            const uint64_t baddr = 0x1000000ull + uint64_t{frame + w} * kBlasStride;
+            const auto res = cache.pin_or_touch(arena, baddr, kBlasSize, false, frame + 1u);
+            CHECK(res == rt_arena::Ensure::Uploaded || res == rt_arena::Ensure::Resident);
+            active_blases.push_back(baddr);
+        }
+        // Include duplicate BLAS entry + non-resident address to verify dedup & safety.
+        active_blases.push_back(active_blases[0]);
+        active_blases.push_back(0x99990000ull);
+        CHECK(cache.set_tlas_references(kTlasAddr, active_blases.data(), active_blases.size()));
+
+        const ResidencyStats st = cache.stats();
+        CHECK(st.pinned_pages <= 16u);
+        CHECK(st.live_structures <= 12u);
+        CHECK(st.referenced_blas == 6u);
+        CHECK(arena.stats().pinned == st.pinned_pages);
+
+        // Every active BLAS referenced by the live TLAS must stay resident (zero dangling refs).
+        for (uint32_t w = 0; w < 6u; ++w) {
+            StructureEntry e;
+            CHECK(cache.lookup(active_blases[w], &e));
+            CHECK(e.tlas_refs == 1u && !e.is_tlas);
+            CHECK(arena.is_resident(rt_arena::page_of(active_blases[w])));
+        }
+    }
+    CHECK(cache.stats().evictions >= 90u);
+
+    // Releasing a BLAS that is still referenced by the live TLAS must be refused (force=false).
+    CHECK(!cache.release(arena, active_blases[0], false));
+    CHECK(cache.contains(active_blases[0]));
+
+    // Updating TLAS to empty reference list drops BLAS refs cleanly so stale eviction reclaims them.
+    CHECK(cache.set_tlas_references(kTlasAddr, nullptr, 0u));
+    CHECK(cache.stats().referenced_blas == 0u);
+    for (int i = 0; i < 4; ++i) {
+        arena.begin_frame();
+        arena.begin_dispatch();
+        cache.begin_frame();
+    }
+    const uint32_t stale_evicted = cache.evict_stale(arena, 2u);
+    CHECK(stale_evicted > 0u);
+    CHECK(cache.stats().live_structures == 0u);
+    CHECK(cache.stats().pinned_pages == 0u);
+    CHECK(arena.stats().pinned == 0u);
+
+    // Re-populate and verify complete device teardown reset.
+    arena.begin_frame();
+    arena.begin_dispatch();
+    CHECK(cache.pin_or_touch(arena, kTlasAddr, kTlasSize, true, 1u) != rt_arena::Ensure::ArenaFull);
+    CHECK(cache.pin_or_touch(arena, 0x2000000ull, kBlasSize, false, 1u) != rt_arena::Ensure::ArenaFull);
+    const uint64_t ref_one[1] = {0x2000000ull};
+    CHECK(cache.set_tlas_references(kTlasAddr, ref_one, 1u));
+    CHECK(arena.stats().pinned == 3u);
+
+    cache.reset(&arena);
+    const ResidencyStats after_reset = cache.stats();
+    CHECK(after_reset.live_structures == 0u && after_reset.live_tlas == 0u && after_reset.live_blas == 0u);
+    CHECK(after_reset.referenced_blas == 0u && after_reset.pinned_pages == 0u && after_reset.resets == 1u);
+    CHECK(arena.stats().pinned == 0u);
+    CHECK(!cache.contains(kTlasAddr) && !cache.contains(0x2000000ull));
+}
+
+void test_concurrent_residency_and_fault_reads() {
+    rt_arena::Arena arena(1, 32);
+    StructureResidencyCache cache(16u, 12u);
+    FaultTracker tracker;
+
+    constexpr uint64_t kTlasAddr = 0x100000ull;
+    constexpr uint64_t kBlasBase = 0x2000000ull;
+    constexpr uint64_t kBlasStride = 0x20000ull;
+
+    std::atomic<int> readers_ready{0};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reader_checks{0};
+    std::atomic<uint32_t> reader_violations{0};
+
+    constexpr int kReaderThreads = 4;
+    std::vector<std::thread> readers;
+    for (int t = 0; t < kReaderThreads; ++t) {
+        readers.emplace_back([&, t]() {
+            readers_ready.fetch_add(1, std::memory_order_release);
+            uint32_t iter = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t addr = kBlasBase + uint64_t{(iter + static_cast<uint32_t>(t)) % 32u} * kBlasStride;
+                StructureEntry entry;
+                if (cache.lookup(addr, &entry)) {
+                    if (entry.gpu_addr != addr || entry.page_count == 0u) {
+                        reader_violations.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+                (void)cache.contains(kTlasAddr);
+                const ResidencyStats st = cache.stats();
+                if (st.pinned_pages > 16u || st.live_structures > 12u) {
+                    reader_violations.fetch_add(1u, std::memory_order_relaxed);
+                }
+                const FaultStats fs = tracker.stats();
+                if (fs.pages_serviced > fs.faults + 1000u) {
+                    reader_violations.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if ((iter & 31u) == 0u) {
+                    const std::string j = tracker.json();
+                    if (j.find("rt_fault") == std::string::npos) {
+                        reader_violations.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+                reader_checks.fetch_add(1u, std::memory_order_relaxed);
+                ++iter;
+            }
+        });
+    }
+
+    while (readers_ready.load(std::memory_order_acquire) < kReaderThreads) {
+        std::this_thread::yield();
+    }
+
+    // Writer thread streams updates, evictions, fault readbacks, and a mid-run reset.
+    uint32_t fault_words[kStatsWords] = {};
+    uint32_t fault_counter = 0;
+    for (uint32_t step = 0; step < 200u; ++step) {
+        if (step == 100u) {
+            cache.reset(&arena);
+            tracker.reset();
+            fault_counter = 0;
+            continue;
+        }
+        arena.begin_frame();
+        arena.begin_dispatch();
+        cache.begin_frame();
+        (void)cache.pin_or_touch(arena, kTlasAddr, rt_arena::kPageBytes, true, step);
+        uint64_t refs[4];
+        for (uint32_t k = 0; k < 4u; ++k) {
+            refs[k] = kBlasBase + uint64_t{(step + k) % 32u} * kBlasStride;
+            (void)cache.pin_or_touch(arena, refs[k], rt_arena::kPageBytes, false, step);
+        }
+        (void)cache.set_tlas_references(kTlasAddr, refs, 4u);
+        if ((step % 5u) == 0u) {
+            (void)cache.evict_stale(arena, 3u);
+        }
+        std::memset(fault_words, 0, sizeof(fault_words));
+        fault_counter += 1u;
+        fault_words[0] = fault_counter;
+        fault_words[1] = 1u;
+        fault_words[2] = 500u + (step % 8u) + 1u;
+        (void)tracker.consume(fault_words, kStatsWords, arena);
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+
+    CHECK(reader_checks.load() > 0u);
+    CHECK(reader_violations.load() == 0u);
+    cache.reset(&arena);
+    CHECK(arena.stats().pinned == 0u);
+}
 }  // namespace
 
 int main() {
@@ -280,6 +590,10 @@ int main() {
     test_unavailable_and_bad();
     test_arena_full();
     test_faults();
+    test_40bit_overflow_and_bounded_walk();
+    test_fault_tracker_reset_and_zero_slot();
+    test_bounded_streaming_residency_and_teardown();
+    test_concurrent_residency_and_fault_reads();
     if (g_failures == 0) std::printf("test_rt_residency: OK\n");
     return g_failures == 0 ? 0 : 1;
 }

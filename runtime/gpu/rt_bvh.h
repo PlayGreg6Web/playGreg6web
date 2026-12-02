@@ -29,6 +29,11 @@ constexpr uint32_t kPreludeVersion = 1;
 constexpr uint32_t kNoChild = 0xFFFFFFFFu;
 constexpr uint64_t kAddressMask = (1ull << 40) - 1;
 
+// Hard ceilings on CPU reference traversal to prevent infinite loops or unbounded stack growth
+// when walking corrupted, unmapped, or cyclic guest BVH memory.
+constexpr uint32_t kMaxTraversalSteps = 1u << 18;  // 262,144 node visits per ray
+constexpr uint32_t kMaxTraversalStack = 4096u;     // max queued nodes per traversal stack
+
 // Native console node / structure constants (docs/RAYTRACING_DESIGN.md section 2).
 constexpr uint32_t kNodeGranularityBytes = 64;
 constexpr uint32_t kNodeGranularityDwords = 16;
@@ -130,7 +135,7 @@ struct Aabb {
     }
 
     Vec3 centroid() const {
-        return {0.5f * (min.x + max.x), 0.5f * (min.y + max.y), 0.5f * (min.z + max.z)};
+        return {0.5f * min.x + 0.5f * max.x, 0.5f * min.y + 0.5f * max.y, 0.5f * min.z + 0.5f * max.z};
     }
 
     Vec3 extent() const {
@@ -311,6 +316,7 @@ struct BuildScratch {
     void set_budget_bytes(size_t bytes);
     size_t bytes_allocated() const;
     void trim_to_budget();
+    void reset();
 };
 
 // Bounded reusable scratch memory for in-place bottom-up BLAS/TLAS refit (zero steady-state allocs).
@@ -327,6 +333,7 @@ struct RefitScratch {
     void set_budget_bytes(size_t bytes);
     size_t bytes_allocated() const;
     void trim_to_budget();
+    void reset();
 };
 
 // Builds a 4-wide BLAS over `triangles` into `out` using `scratch`. Reuses `out.dwords` capacity.

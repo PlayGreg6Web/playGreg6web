@@ -181,6 +181,11 @@ inline uint64_t align_up(uint64_t v, uint64_t align) {
 
 inline float safe_inv(float d) { return d == 0.0f ? INFINITY : 1.0f / d; }
 
+inline bool aabb_has_nan(const Aabb& b) {
+    return isnan_(b.min.x) || isnan_(b.min.y) || isnan_(b.min.z) || isnan_(b.max.x) || isnan_(b.max.y) ||
+           isnan_(b.max.z);
+}
+
 inline Aabb sanitize_aabb(const Aabb& b) {
     if (b.is_empty() || !isfinite_vec3(b.min) || !isfinite_vec3(b.max)) {
         return Aabb::empty();
@@ -205,7 +210,7 @@ inline Aabb triangle_aabb(const Triangle& t) {
 }
 
 inline Aabb instance_world_aabb(const InstanceDesc& inst) {
-    if (inst.instance_mask == 0 || inst.blas_root_node == kNoChild) {
+    if (inst.instance_mask == 0 || inst.blas_root_node == kNoChild || (inst.blas_address & kAddressMask) == 0u) {
         return Aabb::empty();
     }
     if (!inst.world_bounds.is_empty()) {
@@ -409,12 +414,12 @@ template <typename PackLeaf>
 bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t leaf_kind,
                         BuildScratch& scratch, BvhStructure& out, PackLeaf&& pack_leaf) {
     ++scratch.reuse_count;
-    out.is_tlas = is_tlas;
-    out.box_format = format;
-    out.element_count = count;
-    out.generation = 1u;
 
     if (count == 0u) {
+        out.is_tlas = is_tlas;
+        out.box_format = format;
+        out.element_count = 0u;
+        out.generation = 1u;
         const size_t min_dwords = kStructureAlignment / 4u;
         out.dwords.assign(min_dwords, 0u);
         out.root_node = kNoChild;
@@ -449,10 +454,6 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
     // Reuse collapse_stack as a flat BFS queue of binary roots -> 4-wide box indices.
     scratch.collapse_stack.clear();
     scratch.collapse_stack.push_back({bin_root, 0u});
-    // Temporarily store collapsed 4-wide descriptors in a local vector? NO — keep steady-state
-    // allocation-free! We can determine exact box_count first, lay out `out.dwords` directly, and
-    // fill box nodes in a single BFS pass using `collapse_stack` + `parent_ptrs`!
-    // Wait: let's do a 2-step pass using ONLY `scratch.collapse_stack` & `scratch.parent_ptrs`!
     // Step A: count total 4-wide box nodes by running the exact same BFS expansion.
     uint32_t q_head = 0;
     while (q_head < static_cast<uint32_t>(scratch.collapse_stack.size())) {
@@ -494,8 +495,12 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
     const uint64_t box_slot_base64 = 1ull;  // slot 0 = 64-byte header
     const uint64_t elements_slot_base64 = box_slot_base64 + static_cast<uint64_t>(box_count) * box_slots;
     const uint64_t parent_slot_base64 = elements_slot_base64 + count;
-    // 32-bit node pointers encode (slot64 << 3) | kind, so total slots must stay < 2^29.
-    if (parent_slot_base64 >= (1ull << 29)) {
+    // Header byte offsets (elements_offset_bytes, parent_table_offset_bytes) are uint32_t in
+    // 64-byte slot units, so total node slots must stay strictly < 2^26 (4 GiB) and aligned_bytes
+    // must fit in uint32_t without wrapping.
+    if (parent_slot_base64 >= (1ull << 26)) {
+        scratch.peak_bytes = std::max(scratch.peak_bytes, scratch.bytes_allocated());
+        scratch.trim_to_budget();
         return false;
     }
     const uint32_t box_slot_base = static_cast<uint32_t>(box_slot_base64);
@@ -507,8 +512,17 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
         static_cast<uint64_t>(parent_slot_base) * kNodeGranularityBytes +
         static_cast<uint64_t>(parent_table_dwords) * 4u;
     const uint64_t aligned_bytes = align_up(raw_bytes, kStructureAlignment);
+    if (aligned_bytes > 0xFFFFFFFFull) {
+        scratch.peak_bytes = std::max(scratch.peak_bytes, scratch.bytes_allocated());
+        scratch.trim_to_budget();
+        return false;
+    }
     const size_t total_dwords = static_cast<size_t>(aligned_bytes / 4u);
 
+    out.is_tlas = is_tlas;
+    out.box_format = format;
+    out.element_count = count;
+    out.generation = 1u;
     out.dwords.resize(total_dwords);
     out.box_count = box_count;
     out.box_offset_dwords = box_slot_base * kNodeGranularityDwords;
@@ -653,8 +667,32 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
     return true;
 }
 
-bool refit_4wide_common(uint32_t count, bool is_tlas, RefitScratch& scratch, BvhStructure& bvh) {
+bool validate_refit_layout(uint32_t count, bool is_tlas, const BvhStructure& bvh) {
     if (bvh.is_tlas != is_tlas || bvh.element_count != count) {
+        return false;
+    }
+    if (count == 0u) {
+        return true;
+    }
+    if (bvh.box_count == 0u || bvh.dwords.size() < kNodeGranularityDwords) {
+        return false;
+    }
+    if ((bvh.box_offset_dwords % kNodeGranularityDwords) != 0u ||
+        (bvh.elements_offset_dwords % kNodeGranularityDwords) != 0u) {
+        return false;
+    }
+    const uint32_t box_dwords = (bvh.box_format == BoxFormat::Box32) ? kBox32NodeDwords : kBox16NodeDwords;
+    if (static_cast<uint64_t>(bvh.box_offset_dwords) + static_cast<uint64_t>(bvh.box_count) * box_dwords >
+            bvh.dwords.size() ||
+        static_cast<uint64_t>(bvh.elements_offset_dwords) + static_cast<uint64_t>(count) * kNodeGranularityDwords >
+            bvh.dwords.size()) {
+        return false;
+    }
+    return true;
+}
+
+bool refit_4wide_common(uint32_t count, bool is_tlas, RefitScratch& scratch, BvhStructure& bvh) {
+    if (!validate_refit_layout(count, is_tlas, bvh)) {
         return false;
     }
     ++scratch.reuse_count;
@@ -668,21 +706,12 @@ bool refit_4wide_common(uint32_t count, bool is_tlas, RefitScratch& scratch, Bvh
         scratch.trim_to_budget();
         return true;
     }
-    if (bvh.box_count == 0u || bvh.dwords.empty()) {
-        return false;
-    }
 
     const uint32_t box_kind = static_cast<uint32_t>(bvh.box_format);
     const uint32_t box_dwords = (bvh.box_format == BoxFormat::Box32) ? kBox32NodeDwords : kBox16NodeDwords;
     const uint32_t box_slots = box_dwords / kNodeGranularityDwords;
     const uint32_t box_slot_base = bvh.box_offset_dwords / kNodeGranularityDwords;
     const uint32_t elements_slot_base = bvh.elements_offset_dwords / kNodeGranularityDwords;
-    if (static_cast<uint64_t>(bvh.box_offset_dwords) + static_cast<uint64_t>(bvh.box_count) * box_dwords >
-            bvh.dwords.size() ||
-        static_cast<uint64_t>(bvh.elements_offset_dwords) + static_cast<uint64_t>(count) * kNodeGranularityDwords >
-            bvh.dwords.size()) {
-        return false;
-    }
 
     scratch.box_aabbs.resize(bvh.box_count);
 
@@ -704,10 +733,19 @@ bool refit_4wide_common(uint32_t count, bool is_tlas, RefitScratch& scratch, Bvh
             const uint32_t c_kind = node_ptr_kind(child_ptrs[k]);
             const uint32_t c_slot = node_ptr_slot(child_ptrs[k]);
             if (c_kind == box_kind) {
+                if (c_slot < box_slot_base || ((c_slot - box_slot_base) % box_slots) != 0u) {
+                    return false;
+                }
                 const uint32_t c_box = (c_slot - box_slot_base) / box_slots;
-                if (c_box >= bvh.box_count) return false;
+                if (c_box >= bvh.box_count || c_box <= static_cast<uint32_t>(bi)) {
+                    return false;
+                }
                 child_bounds[k] = scratch.box_aabbs[c_box];
             } else {
+                const bool valid_leaf = is_tlas ? (c_kind == kNodeKindInstance) : (c_kind < 4u);
+                if (!valid_leaf || c_slot < elements_slot_base) {
+                    return false;
+                }
                 const uint32_t orig_idx = c_slot - elements_slot_base;
                 if (orig_idx >= count) return false;
                 child_bounds[k] = scratch.leaf_aabbs[orig_idx];
@@ -742,6 +780,15 @@ bool refit_4wide_common(uint32_t count, bool is_tlas, RefitScratch& scratch, Bvh
 Result intersect(const uint32_t desc[4], uint64_t node, float extent, Vec3 origin, Vec3 dir, Vec3 inv_dir,
                  const LoadU32& load) {
     const uint32_t kind = static_cast<uint32_t>(node & 7u);
+    if (kind >= 6) {
+        return miss_triangle();
+    }
+    if (desc == nullptr || !load) {
+        if (kind < 4) {
+            return miss_triangle();
+        }
+        return {{kNoChild, kNoChild, kNoChild, kNoChild}};
+    }
     const float o[3] = {origin.x, origin.y, origin.z};
     const float d[3] = {dir.x, dir.y, dir.z};
     const float inv[3] = {inv_dir.x, inv_dir.y, inv_dir.z};
@@ -751,9 +798,6 @@ Result intersect(const uint32_t desc[4], uint64_t node, float extent, Vec3 origi
     const uint64_t addr = (base + ((node >> 3) << 6)) & kAddressMask;
     const bool sort = (desc[1] >> 31) != 0;
 
-    if (kind >= 6) {
-        return miss_triangle();
-    }
     if (kind < 4) {
         if (nan_ray) {
             return miss_triangle();
@@ -1224,7 +1268,8 @@ void pack_triangle_node_multi(const Vec3 verts[5], uint32_t selector, uint32_t o
 void pack_box32_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], uint32_t out_dwords[32]) {
     for (uint32_t i = 0; i < 4u; ++i) {
         out_dwords[i] = child_ptrs[i];
-        const bool active = child_ptrs[i] != kNoChild && !child_bounds[i].is_empty();
+        const bool active =
+            child_ptrs[i] != kNoChild && !child_bounds[i].is_empty() && !aabb_has_nan(child_bounds[i]);
         const float mn[3] = {
             active ? child_bounds[i].min.x : 1.0f,
             active ? child_bounds[i].min.y : 1.0f,
@@ -1250,7 +1295,8 @@ void pack_box16_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], u
                      Aabb quantized_out[4]) {
     for (uint32_t i = 0; i < 4u; ++i) {
         out_dwords[i] = child_ptrs[i];
-        const bool active = child_ptrs[i] != kNoChild && !child_bounds[i].is_empty();
+        const bool active =
+            child_ptrs[i] != kNoChild && !child_bounds[i].is_empty() && !aabb_has_nan(child_bounds[i]);
         uint16_t h_mn[3];
         uint16_t h_mx[3];
         if (active) {
@@ -1390,21 +1436,27 @@ size_t BuildScratch::bytes_allocated() const {
 
 void BuildScratch::trim_to_budget() {
     if (budget_bytes == 0 || bytes_allocated() <= budget_bytes) return;
-    prim_aabbs.clear();
-    prim_aabbs.shrink_to_fit();
-    prim_centroids.clear();
-    prim_centroids.shrink_to_fit();
-    prim_indices.clear();
-    prim_indices.shrink_to_fit();
-    bin_nodes.clear();
-    bin_nodes.shrink_to_fit();
-    build_stack.clear();
-    build_stack.shrink_to_fit();
-    collapse_stack.clear();
-    collapse_stack.shrink_to_fit();
-    parent_ptrs.clear();
-    parent_ptrs.shrink_to_fit();
+    std::vector<Aabb>().swap(prim_aabbs);
+    std::vector<Vec3>().swap(prim_centroids);
+    std::vector<uint32_t>().swap(prim_indices);
+    std::vector<BinNode>().swap(bin_nodes);
+    std::vector<BuildTask>().swap(build_stack);
+    std::vector<CollapseTask>().swap(collapse_stack);
+    std::vector<uint32_t>().swap(parent_ptrs);
     ++budget_trims;
+}
+
+void BuildScratch::reset() {
+    std::vector<Aabb>().swap(prim_aabbs);
+    std::vector<Vec3>().swap(prim_centroids);
+    std::vector<uint32_t>().swap(prim_indices);
+    std::vector<BinNode>().swap(bin_nodes);
+    std::vector<BuildTask>().swap(build_stack);
+    std::vector<CollapseTask>().swap(collapse_stack);
+    std::vector<uint32_t>().swap(parent_ptrs);
+    peak_bytes = 0;
+    reuse_count = 0;
+    budget_trims = 0;
 }
 
 void RefitScratch::reserve(uint32_t max_primitives, uint32_t max_boxes) {
@@ -1424,11 +1476,17 @@ size_t RefitScratch::bytes_allocated() const {
 
 void RefitScratch::trim_to_budget() {
     if (budget_bytes == 0 || bytes_allocated() <= budget_bytes) return;
-    leaf_aabbs.clear();
-    leaf_aabbs.shrink_to_fit();
-    box_aabbs.clear();
-    box_aabbs.shrink_to_fit();
+    std::vector<Aabb>().swap(leaf_aabbs);
+    std::vector<Aabb>().swap(box_aabbs);
     ++budget_trims;
+}
+
+void RefitScratch::reset() {
+    std::vector<Aabb>().swap(leaf_aabbs);
+    std::vector<Aabb>().swap(box_aabbs);
+    peak_bytes = 0;
+    reuse_count = 0;
+    budget_trims = 0;
 }
 
 bool build_blas(const Triangle* triangles, uint32_t count, BoxFormat format, BuildScratch& scratch,
@@ -1447,12 +1505,7 @@ bool build_blas(const Triangle* triangles, uint32_t count, BoxFormat format, Bui
 
 bool refit_blas(const Triangle* triangles, uint32_t count, RefitScratch& scratch, BvhStructure& blas) {
     if (count > 0u && triangles == nullptr) return false;
-    if (blas.is_tlas || blas.element_count != count) return false;
-    if (count > 0u &&
-        static_cast<uint64_t>(blas.elements_offset_dwords) + static_cast<uint64_t>(count) * kNodeGranularityDwords >
-            blas.dwords.size()) {
-        return false;
-    }
+    if (!validate_refit_layout(count, false, blas)) return false;
     scratch.leaf_aabbs.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
         scratch.leaf_aabbs[i] = triangle_aabb(triangles[i]);
@@ -1488,12 +1541,7 @@ bool build_tlas(const InstanceDesc* instances, uint32_t count, BoxFormat format,
 
 bool refit_tlas(const InstanceDesc* instances, uint32_t count, RefitScratch& scratch, BvhStructure& tlas) {
     if (count > 0u && instances == nullptr) return false;
-    if (!tlas.is_tlas || tlas.element_count != count) return false;
-    if (count > 0u &&
-        static_cast<uint64_t>(tlas.elements_offset_dwords) + static_cast<uint64_t>(count) * kNodeGranularityDwords >
-            tlas.dwords.size()) {
-        return false;
-    }
+    if (!validate_refit_layout(count, true, tlas)) return false;
     scratch.leaf_aabbs.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t* dst =
@@ -1509,11 +1557,26 @@ bool refit_tlas(const InstanceDesc* instances, uint32_t count, RefitScratch& scr
 
 namespace {
 
+inline bool is_valid_ray(Vec3 origin, Vec3 dir, float t_min, float t_max) {
+    if (!std::isfinite(t_min) || isnan_(t_max) || t_max < 0.0f || !(t_min <= t_max)) {
+        return false;
+    }
+    if (!isfinite_vec3(origin) || !isfinite_vec3(dir)) {
+        return false;
+    }
+    if (dir.x == 0.0f && dir.y == 0.0f && dir.z == 0.0f) {
+        return false;
+    }
+    return true;
+}
+
 TraceHit trace_blas_impl(uint64_t base_addr, uint32_t root_node, Vec3 origin, Vec3 dir, float t_min, float t_max,
-                         const LoadU32& load, bool sort_boxes, bool cull_back_faces, bool flip_winding) {
+                         const LoadU32& load, bool sort_boxes, bool cull_back_faces, bool flip_winding,
+                         uint32_t max_steps) {
     TraceHit best{};
     best.t = t_max;
-    if (root_node == kNoChild || !(t_min <= t_max)) {
+    if (!load || root_node == kNoChild || max_steps == 0u || node_ptr_kind(root_node) >= 6u ||
+        !is_valid_ray(origin, dir, t_min, t_max)) {
         return best;
     }
 
@@ -1534,7 +1597,9 @@ TraceHit trace_blas_impl(uint64_t base_addr, uint32_t root_node, Vec3 origin, Ve
                 overflow_stack.assign(inline_stack, inline_stack + sp);
                 sp = 0;
             }
-            overflow_stack.push_back(n);
+            if (overflow_stack.size() < kMaxTraversalStack) {
+                overflow_stack.push_back(n);
+            }
         }
     };
     auto pop_node = [&]() -> uint32_t {
@@ -1549,7 +1614,7 @@ TraceHit trace_blas_impl(uint64_t base_addr, uint32_t root_node, Vec3 origin, Ve
 
     push_node(root_node);
 
-    while (!stack_empty()) {
+    while (!stack_empty() && best.nodes_visited < max_steps) {
         const uint32_t node = pop_node();
         ++best.nodes_visited;
         const uint32_t kind = node_ptr_kind(node);
@@ -1557,7 +1622,7 @@ TraceHit trace_blas_impl(uint64_t base_addr, uint32_t root_node, Vec3 origin, Ve
         if (kind == kNodeKindBox16 || kind == kNodeKindBox32) {
             // Push far-to-near so nearest child is popped first when sort_boxes is true.
             for (int i = 3; i >= 0; --i) {
-                if (r.w[i] != kNoChild) {
+                if (r.w[i] != kNoChild && r.w[i] != node) {
                     push_node(r.w[i]);
                 }
             }
@@ -1588,7 +1653,8 @@ TraceHit trace_blas_impl(uint64_t base_addr, uint32_t root_node, Vec3 origin, Ve
 
 TraceHit trace_blas(uint64_t base_addr, uint32_t root_node, Vec3 origin, Vec3 dir, float t_min, float t_max,
                     const LoadU32& load, bool sort_boxes, bool cull_back_faces) {
-    return trace_blas_impl(base_addr, root_node, origin, dir, t_min, t_max, load, sort_boxes, cull_back_faces, false);
+    return trace_blas_impl(base_addr, root_node, origin, dir, t_min, t_max, load, sort_boxes, cull_back_faces, false,
+                           kMaxTraversalSteps);
 }
 
 TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origin, Vec3 dir, float t_min,
@@ -1596,7 +1662,7 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
                     bool cull_back_faces) {
     TraceHit best{};
     best.t = t_max;
-    if (tlas_root_node == kNoChild || !(t_min <= t_max)) {
+    if (!load || tlas_root_node == kNoChild || ray_mask == 0u || !is_valid_ray(origin, dir, t_min, t_max)) {
         return best;
     }
 
@@ -1621,7 +1687,9 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
                 overflow_stack.assign(inline_stack, inline_stack + sp);
                 sp = 0;
             }
-            overflow_stack.push_back(n);
+            if (overflow_stack.size() < kMaxTraversalStack) {
+                overflow_stack.push_back(n);
+            }
         }
     };
     auto pop_node = [&]() -> uint32_t {
@@ -1636,14 +1704,14 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
 
     push_node(tlas_root_node);
 
-    while (!stack_empty()) {
+    while (!stack_empty() && best.nodes_visited < kMaxTraversalSteps) {
         const uint32_t node = pop_node();
         ++best.nodes_visited;
         const uint32_t kind = node_ptr_kind(node);
         if (kind == kNodeKindBox16 || kind == kNodeKindBox32) {
             const Result r = intersect(desc, node, best.t, origin, dir, inv_dir, load);
             for (int i = 3; i >= 0; --i) {
-                if (r.w[i] != kNoChild) {
+                if (r.w[i] != kNoChild && r.w[i] != node) {
                     push_node(r.w[i]);
                 }
             }
@@ -1656,16 +1724,22 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
                 words[i] = load((inst_addr + 4ull * i) & kAddressMask);
             }
             const PackedInstanceView inst = unpack_instance_node(words);
-            if ((inst.instance_mask & ray_mask) == 0u || inst.blas_root_node == kNoChild) {
+            if ((inst.instance_mask & ray_mask) == 0u || inst.blas_root_node == kNoChild ||
+                (inst.blas_address & kAddressMask) == 0u || !isfinite_3x4(inst.inv_transform)) {
                 continue;
             }
             const Vec3 local_o = transform_point_3x4(inst.inv_transform, origin);
             const Vec3 local_d = transform_vector_3x4(inst.inv_transform, dir);
+            if (!is_valid_ray(local_o, local_d, t_min, best.t)) {
+                continue;
+            }
             const bool cull_back = cull_back_faces && ((inst.flags & InstanceFlags::TriangleCullDisable) == 0u);
             const bool flip_winding = (inst.flags & InstanceFlags::TriangleFrontCounterclockwise) != 0u;
+            const uint32_t rem_steps =
+                best.nodes_visited < kMaxTraversalSteps ? (kMaxTraversalSteps - best.nodes_visited) : 0u;
             const TraceHit sub =
                 trace_blas_impl(inst.blas_address, inst.blas_root_node, local_o, local_d, t_min, best.t, load,
-                                sort_boxes, cull_back, flip_winding);
+                                sort_boxes, cull_back, flip_winding, rem_steps);
             best.nodes_visited += sub.nodes_visited;
             if (sub.hit && (sub.t < best.t || (!best.hit && sub.t <= best.t))) {
                 best.hit = true;

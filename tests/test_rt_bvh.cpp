@@ -589,6 +589,142 @@ void test_tlas_cached_inversion_and_padding_zeros() {
     }
 }
 
+void test_empty_tlas_unmapped_blas_and_degenerate_rays() {
+    BuildScratch bs;
+    BvhStructure empty_tlas;
+    CHECK(build_tlas(nullptr, 0u, BoxFormat::Box32, bs, empty_tlas));
+    CHECK(empty_tlas.empty() && empty_tlas.is_tlas && empty_tlas.byte_size() == kStructureAlignment);
+
+    const LoadU32 zero_load = [](uint64_t) -> uint32_t { return 0u; };
+    const TraceHit empty_hit =
+        trace_tlas(0x100000ull, empty_tlas.root_node, {0, 0, 0}, {0, 0, 1}, 0.0f, 100.0f, 0xFFu, zero_load);
+    CHECK(!empty_hit.hit && empty_hit.nodes_visited == 0u);
+
+    // Null desc / empty load in intersect() must return clean misses without crashing.
+    const Result null_box = intersect(nullptr, make_node_ptr(0u, kNodeKindBox32), 10.0f, {0, 0, 0}, {0, 0, 1},
+                                      {INFINITY, INFINITY, 1.0f}, zero_load);
+    CHECK(null_box.w[0] == kNoChild && null_box.w[1] == kNoChild && null_box.w[2] == kNoChild &&
+          null_box.w[3] == kNoChild);
+    uint32_t valid_desc[4];
+    make_bvh_desc(0x10000ull, false, valid_desc);
+    const Result empty_fn_tri =
+        intersect(valid_desc, make_node_ptr(0u, kNodeKindTri0), 10.0f, {0, 0, 0}, {0, 0, 1}, {INFINITY, INFINITY, 1.0f},
+                  LoadU32{});
+    float miss_t = 0.0f, miss_den = 0.0f;
+    std::memcpy(&miss_t, &empty_fn_tri.w[0], 4);
+    std::memcpy(&miss_den, &empty_fn_tri.w[1], 4);
+    CHECK(std::isinf(miss_t) && miss_den == 1.0f);
+
+    // pack_box32_node and pack_box16_node must sanitize NaN AABBs to finite inverted empty bounds.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const uint32_t ptrs[4] = {make_node_ptr(1u, kNodeKindTri0), kNoChild, kNoChild, kNoChild};
+    const Aabb nan_bounds[4] = {{{qnan, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}}, Aabb::empty(), Aabb::empty(), Aabb::empty()};
+    uint32_t b32[32] = {};
+    pack_box32_node(ptrs, nan_bounds, b32);
+    float b32_min0 = 0.0f, b32_max0 = 0.0f;
+    std::memcpy(&b32_min0, &b32[4], 4);
+    std::memcpy(&b32_max0, &b32[7], 4);
+    CHECK(std::isfinite(b32_min0) && std::isfinite(b32_max0) && b32_min0 > b32_max0);
+
+    uint32_t b16[16] = {};
+    Aabb qout[4];
+    pack_box16_node(ptrs, nan_bounds, b16, qout);
+    CHECK(qout[0].is_empty());
+
+    // TLAS with null BLAS address (0) and unmapped BLAS address (page fault in arena -> reads 0).
+    constexpr uint64_t kTlasAddr = 0x200000ull;
+    constexpr uint64_t kUnmappedBlasAddr = 0x900000ull;
+    InstanceDesc insts[2]{};
+    insts[0].blas_address = 0ull;  // null BLAS -> treated as empty AABB and skipped
+    insts[0].blas_root_node = make_node_ptr(1u, kNodeKindBox32);
+    insts[0].instance_mask = 0xFFu;
+    insts[0].local_bounds = {{-1, -1, 1}, {1, 1, 2}};
+
+    insts[1].blas_address = kUnmappedBlasAddr;
+    insts[1].blas_root_node = make_node_ptr(1u, kNodeKindBox32);
+    insts[1].instance_mask = 0xFFu;
+    insts[1].local_bounds = {{-1, -1, 2}, {1, 1, 4}};
+
+    BvhStructure tlas;
+    CHECK(build_tlas(insts, 2u, BoxFormat::Box32, bs, tlas));
+    const LoadU32 tlas_only_load = [&](uint64_t addr) -> uint32_t {
+        if (addr >= kTlasAddr && addr < kTlasAddr + tlas.byte_size()) {
+            return tlas.dwords[static_cast<size_t>((addr - kTlasAddr) / 4u)];
+        }
+        return 0u;  // unmapped BLAS reads 0
+    };
+    const TraceHit unmapped_hit =
+        trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, 1}, 0.01f, 50.0f, 0xFFu, tlas_only_load);
+    CHECK(!unmapped_hit.hit);
+
+    // Degenerate rays (zero dir, NaN/Inf origin/dir, negative t_max, ray_mask=0, empty load) all miss with 0 visits.
+    const float pinf = std::numeric_limits<float>::infinity();
+    CHECK(!trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, 0}, 0.0f, 10.0f, 0xFFu, tlas_only_load).hit);
+    CHECK(trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, 0}, 0.0f, 10.0f, 0xFFu, tlas_only_load).nodes_visited == 0u);
+    CHECK(trace_tlas(kTlasAddr, tlas.root_node, {qnan, 0, 0}, {0, 0, 1}, 0.0f, 10.0f, 0xFFu, tlas_only_load).nodes_visited == 0u);
+    CHECK(trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, pinf}, 0.0f, 10.0f, 0xFFu, tlas_only_load).nodes_visited == 0u);
+    CHECK(trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, 1}, -5.0f, -1.0f, 0xFFu, tlas_only_load).nodes_visited == 0u);
+    CHECK(trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, 1}, 0.0f, 10.0f, 0x00u, tlas_only_load).nodes_visited == 0u);
+    CHECK(trace_tlas(kTlasAddr, tlas.root_node, {0, 0, 0}, {0, 0, 1}, 0.0f, 10.0f, 0xFFu, LoadU32{}).nodes_visited == 0u);
+}
+
+void test_cyclic_bvh_and_refit_corruption_safety() {
+    // 1) Self-loop box node (slot 1 -> slot 1) and 2-node cycle (slot 1 <-> slot 3) must terminate cleanly.
+    constexpr uint64_t kBase = 0x40000ull;
+    std::vector<uint32_t> cyclic(16u * 8u, 0u);
+    const Aabb huge{{-10.0f, -10.0f, -10.0f}, {10.0f, 10.0f, 10.0f}};
+    const Aabb box_bounds[4] = {huge, huge, Aabb::empty(), Aabb::empty()};
+
+    // Box at slot 1 (dwords 16..47) points to itself (slot 1) AND box at slot 3 (dwords 48..79).
+    const uint32_t ptr_box1 = make_node_ptr(1u, kNodeKindBox32);
+    const uint32_t ptr_box3 = make_node_ptr(3u, kNodeKindBox32);
+    const uint32_t c1[4] = {ptr_box1, ptr_box3, kNoChild, kNoChild};
+    const uint32_t c3[4] = {ptr_box1, kNoChild, kNoChild, kNoChild};
+    pack_box32_node(c1, box_bounds, &cyclic[16]);
+    pack_box32_node(c3, box_bounds, &cyclic[48]);
+
+    const LoadU32 load_cyclic = [&](uint64_t addr) -> uint32_t {
+        if (addr < kBase) return 0u;
+        const uint64_t idx = (addr - kBase) / 4u;
+        return idx < cyclic.size() ? cyclic[static_cast<size_t>(idx)] : 0u;
+    };
+    const TraceHit cyc_blas = trace_blas(kBase, ptr_box1, {0, 0, 0}, {0, 0, 1}, 0.0f, 100.0f, load_cyclic);
+    CHECK(!cyc_blas.hit && cyc_blas.nodes_visited == kMaxTraversalSteps);
+    const TraceHit cyc_tlas = trace_tlas(kBase, ptr_box1, {0, 0, 0}, {0, 0, 1}, 0.0f, 100.0f, 0xFFu, load_cyclic);
+    CHECK(!cyc_tlas.hit && cyc_tlas.nodes_visited == kMaxTraversalSteps);
+
+    // 2) Refit rejects corrupted child pointers (header slot 0, topological cycle, wrong leaf kind).
+    auto tris = make_test_scene(3, 5.0f);  // 18 triangles -> multiple boxes
+    BuildScratch bs;
+    RefitScratch rs;
+    BvhStructure blas;
+    CHECK(build_blas(tris.data(), static_cast<uint32_t>(tris.size()), BoxFormat::Box32, bs, blas));
+    CHECK(blas.box_count >= 2u);
+
+    // Corrupt box 1 to point back to parent box 0 (topological cycle).
+    BvhStructure bad_cycle = blas;
+    const size_t box1_off = bad_cycle.box_offset_dwords + kBox32NodeDwords;
+    bad_cycle.dwords[box1_off] = make_node_ptr(1u, kNodeKindBox32);  // box 0 slot
+    CHECK(!refit_blas(tris.data(), static_cast<uint32_t>(tris.size()), rs, bad_cycle));
+
+    // Corrupt box 0 child to point to header slot 0 (underflow guard).
+    BvhStructure bad_header_ptr = blas;
+    bad_header_ptr.dwords[bad_header_ptr.box_offset_dwords] = make_node_ptr(0u, kNodeKindBox32);
+    CHECK(!refit_blas(tris.data(), static_cast<uint32_t>(tris.size()), rs, bad_header_ptr));
+
+    // Corrupt box 0 child to an instance kind inside a BLAS (wrong leaf kind).
+    BvhStructure bad_kind = blas;
+    bad_kind.dwords[bad_kind.box_offset_dwords] =
+        make_node_ptr(bad_kind.elements_offset_dwords / kNodeGranularityDwords, kNodeKindInstance);
+    CHECK(!refit_blas(tris.data(), static_cast<uint32_t>(tris.size()), rs, bad_kind));
+
+    // Scratch reset releases all allocated capacity cleanly.
+    bs.reset();
+    rs.reset();
+    CHECK(bs.bytes_allocated() == 0u && bs.reuse_count == 0u);
+    CHECK(rs.bytes_allocated() == 0u && rs.reuse_count == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -632,6 +768,8 @@ int main() {
     test_bounded_scratch_zero_alloc_steady_state();
     test_hardening_nan_winding_and_bounds();
     test_tlas_cached_inversion_and_padding_zeros();
+    test_empty_tlas_unmapped_blas_and_degenerate_rays();
+    test_cyclic_bvh_and_refit_corruption_safety();
 
     if (g_failures == 0) std::printf("test_rt_bvh: OK (%zu vectors + BLAS/TLAS/refit/arena)\n", vectors.size());
     return g_failures == 0 ? 0 : 1;
