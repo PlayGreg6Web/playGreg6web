@@ -2803,7 +2803,7 @@ test('W97 render pipeline: RS-4 mismatch falls back to layout:auto and remaps gr
 
   const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'rgba8unorm' });
   const handler = installRenderStatePackets(processor);
-  const key = buildFrame1PipelineKey();
+  const key = buildFrame1PipelineKey({ depthFormat: 0 });
 
   const vsWgsl = [
     'struct Rdna2Cbv { m: vec4<f32> };',
@@ -3245,7 +3245,7 @@ function w101RenderSetup({ ringSize = 1024, bindingSize = 256, options = {} } = 
   };
   const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'rgba8unorm' });
   const handler = installRenderStatePackets(processor, options);
-  const key = buildFrame1PipelineKey();
+  const key = buildFrame1PipelineKey({ depthFormat: 0 });
   processor.executeCommandBuffer(
     concat(
       new Stream()

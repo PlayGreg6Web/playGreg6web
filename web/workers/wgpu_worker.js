@@ -95,6 +95,7 @@ const textureCopyTranscodeMod =
   resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
 const wgpuTextureTwinsMod =
   resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
+const wgpuPassAliasResolverMod = resolveWgpuSiblingModule('PlayGta6WgpuPassAliasResolver', './wgpu_pass_alias_resolver.js') || {};
 const wgpuPassDispatchMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
 resolveWgpuSiblingModule('PlayGta6WgpuFrameBreakdown', './wgpu_frame_breakdown.js');
@@ -1970,6 +1971,8 @@ class WgpuCommandProcessor {
       : (typeof TextureClearTracker === 'function' ? new TextureClearTracker({ skipCleanClears: this._skipCleanTextureClears, fullSubresourceElisionOnly: options.fullSubresourceClearElisionOnly !== false }) : null);
     this.textureClearTracker = this._textureClearTracker;
     if (typeof attachTextureTwinsToProcessor === 'function') attachTextureTwinsToProcessor(this, options);
+    const _PassAliasResolver = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasResolver && globalThis.PlayGta6WgpuPassAliasResolver.PassAliasResolver) || wgpuPassAliasResolverMod.PassAliasResolver || null;
+    this._passAliasResolver = (options.passAliasResolver && typeof options.passAliasResolver === 'object') ? options.passAliasResolver : (typeof _PassAliasResolver === 'function' ? new _PassAliasResolver(this.device) : null);
 
     // W342: Mid-frame deferred GPU destroy queue (drained after queue.submit / onSubmittedWorkDone)
     // and 1D -> 2D LUT texture promotion (enabled by default; opt-out via options.promote1DTo2D === false).
@@ -4102,6 +4105,7 @@ class WgpuCommandProcessor {
   }
 
   _resetDeviceResources() {
+    if (this._passAliasResolver && typeof this._passAliasResolver.onDeviceLost === 'function') { try { this._passAliasResolver.onDeviceLost(); } catch (_) {} }
     return this._deviceRecovery.resetDeviceResources(this);
   }
 
@@ -4150,7 +4154,7 @@ class WgpuCommandProcessor {
   }
 
   rebindDevice(newDevice, newCtx, opts = {}) {
-    return this._deviceRecovery.rebindDevice(this, newDevice, newCtx, opts);
+    const _rebound = this._deviceRecovery.rebindDevice(this, newDevice, newCtx, opts); if (this._passAliasResolver && typeof this._passAliasResolver.setDevice === 'function') { try { this._passAliasResolver.setDevice(newDevice); } catch (_) {} } return _rebound;
   }
 
   /**
@@ -5739,6 +5743,7 @@ class WgpuCommandProcessor {
       this._transcodeScratchPool = null;
     }
     if (typeof destroyTextureTwinsForProcessor === 'function') destroyTextureTwinsForProcessor(this);
+    if (this._passAliasResolver && typeof this._passAliasResolver.destroy === 'function') { try { this._passAliasResolver.destroy(); } catch (_) {} this._passAliasResolver = null; }
     this._hasPendingGpuDetile = false;
     if (this._gpuDetiler) {
       if (typeof this._gpuDetiler.destroy === 'function') {

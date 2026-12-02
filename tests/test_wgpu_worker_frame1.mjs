@@ -92,6 +92,28 @@ class PacketBuilder {
     return this;
   }
 
+  createTexture2(
+    id,
+    width,
+    height,
+    formatCode = 22,
+    usage = TEXTURE_USAGE.RENDER_ATTACHMENT
+  ) {
+    const buf = new ArrayBuffer(40);
+    const view = new DataView(buf);
+    view.setUint32(0, id, true);
+    view.setUint32(4, width, true);
+    view.setUint32(8, height, true);
+    view.setUint32(12, 1, true);
+    view.setUint32(16, 1, true);
+    view.setUint32(20, 1, true);
+    view.setUint32(24, usage, true);
+    view.setUint8(28, 1); // 2d
+    view.setUint8(29, formatCode);
+    this._push(OPCODES.CREATE_TEXTURE2, new Uint8Array(buf));
+    return this;
+  }
+
   createSampler(id) {
     const buf = new ArrayBuffer(32);
     const view = new DataView(buf);
@@ -1367,7 +1389,7 @@ test('W83 single-batch real-pack CreateShaderModule -> CreateBindGroupLayout -> 
     .createBuffer(1, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST, 256)
     .createBuffer(2, BUFFER_USAGE.VERTEX | BUFFER_USAGE.COPY_DST, 24 * 6)
     .createTexture(3, 64, 64, TEXTURE_FORMAT.RGBA8_UNORM, TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.COPY_DST)
-    .createTexture(4, 1280, 720, TEXTURE_FORMAT.DEPTH24_PLUS, TEXTURE_USAGE.RENDER_ATTACHMENT)
+    .createTexture2(4, 1280, 720, 47, TEXTURE_USAGE.RENDER_ATTACHMENT) // depth24plus-stencil8 matches pipelineKey
     .createSampler(5)
     .createShaderModule(10, SHADER_STAGE.VERTEX, vsHash)
     .createShaderModule(11, SHADER_STAGE.FRAGMENT, fsHash)
