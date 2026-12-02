@@ -3584,11 +3584,13 @@ def resolve_side_module_link_flags(
     no_link_opt: bool = False,
     wasm_exceptions: bool = False,
     pruned: bool = False,
+    profiling_funcs: bool = False,
 ) -> tuple[str, ...]:
     """Compute em++ linker flags for a guest shard side module.
 
     Uses `-sSIDE_MODULE=1` by default. When `pruned=True` (asymmetric browser split), uses
-    `-sSIDE_MODULE=2` so Emscripten drops unused internal `sub_*` exports.
+    `-sSIDE_MODULE=2` so Emscripten drops unused internal `sub_*` exports. `profiling_funcs`
+    keeps the name section (`--profiling-funcs`), so profiles and traps name guest `sub_*` frames.
     """
     flags: list[str] = list(
         SIDE_MODULE_PRUNED_LINK_FLAGS if pruned else SIDE_MODULE_LINK_FLAGS
@@ -3599,6 +3601,8 @@ def resolve_side_module_link_flags(
             flags.append(opt_flag)
     if wasm_exceptions and WASM_EXCEPTIONS_FLAG not in flags:
         flags.append(WASM_EXCEPTIONS_FLAG)
+    if profiling_funcs and not strip:
+        flags.append("--profiling-funcs")
     if strip and "-Wl,--strip-all" not in flags:
         flags.append("-Wl,--strip-all")
     return tuple(flags)
@@ -6737,6 +6741,8 @@ def run_build(
             no_link_opt=no_link_opt,
             wasm_exceptions=wasm_exceptions,
             pruned=use_pruned_side,
+            # run_browser_boot.py --wasm-symbols names the runtime link; name the guest parts too.
+            profiling_funcs="--profiling-funcs" in extra_link_flags,
         )
         side_plans: list[
             tuple[SideModuleResult, Path, list[Path], Path | None, Path | None, tuple[str, ...]]

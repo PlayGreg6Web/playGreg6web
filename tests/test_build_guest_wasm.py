@@ -5837,6 +5837,9 @@ class TestAsymmetricSideModuleSplit(unittest.TestCase):
         self.assertNotIn(bgw.SIDE_MODULE_FLAG, pruned)
         self.assertIn(bgw.SIDE_MODULE_FLAG, legacy)
         self.assertNotIn(bgw.SIDE_MODULE_PRUNED_FLAG, legacy)
+        self.assertNotIn("--profiling-funcs", legacy)
+        self.assertIn("--profiling-funcs", bgw.resolve_side_module_link_flags(profiling_funcs=True))
+        self.assertNotIn("--profiling-funcs", bgw.resolve_side_module_link_flags(profiling_funcs=True, strip=True))
 
     def test_capped_partition_auto_n_balanced_and_deterministic(self) -> None:
         sizes = [300, 250, 200, 250, 300, 200, 100]  # 1600 total, cap 900 -> 2 parts

@@ -9067,7 +9067,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "line; keep the file outside git); e.g. the watched-section open / close functions of the "
                         "section_open_va / section_close_va boot options")
     p.add_argument("--wasm-symbols", action="store_true",
-                   help="link runtime.wasm with its function names and a symbol map (runtime.js.symbols) instead of "
+                   help="link runtime.wasm and the guest parts with their function names and a symbol map (runtime.js.symbols) instead of "
                         "stripping it, so a trap's wasm-function[N] frames are named; same optimization, relinks a "
                         "stripped build")
     p.add_argument("--cpu-profile", metavar="START-END", type=_cpu_profile_window_arg,
