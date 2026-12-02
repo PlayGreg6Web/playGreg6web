@@ -9,6 +9,14 @@
   const DEFAULT_FRAME_BUDGET_MS = 16.67;
   const DEFAULT_PASS_BUDGET_MS = 33.333;
   const DEFAULT_30FPS_BUDGET_MS = DEFAULT_PASS_BUDGET_MS;
+  const MAX_QUERY_SET_COUNT = 4096; // WebGPU spec hard limit on GPUQuerySet.count
+  const MAX_PASSES_PER_FRAME = 2048;
+  const MAX_READBACK_SLOTS = 16;
+  const MAX_QUERY_RING_SLOTS = 64;
+  const MAX_HISTORY_SIZE = 4096;
+  const MAX_PASS_HISTORIES = 2048;
+  const MAX_COMPLETE_LISTENERS = 32;
+  const MAX_GPU_TIME_KEYS = 4096;
   const TIMESTAMP_BYTE_SIZE = 8;
   const NS_PER_MS = 1e6;
   const PASS_KIND_UNKNOWN = 0;
@@ -27,6 +35,29 @@
   const HEX_16_RE = /^[0-9a-f]{16}$/i;
   const MAX_PERCENTILES_SCRATCH = 4096;
   let _percentilesScratch = new Float64Array(DEFAULT_HISTORY_SIZE);
+
+  function compactNonNull(list) {
+    let write = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] !== null) {
+        if (write !== i) {
+          list[write] = list[i];
+        }
+        write += 1;
+      }
+    }
+    list.length = write;
+  }
+
+  function countNonNull(list) {
+    let count = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i] !== null) {
+        count += 1;
+      }
+    }
+    return count;
+  }
 
   /**
    * Zero-allocation in-place ascending sort of `buf[0..count-1]` for finite Float64 values.
@@ -196,7 +227,12 @@
   class GpuTimeTable {
     constructor(options = {}) {
       const opts = options && typeof options === 'object' ? options : {};
-      this._maxKeys = normalizePositiveInt(opts.maxKeys, GPU_TIME_MAX_KEYS, 'maxKeys');
+      this._maxKeys = normalizeBoundedPositiveInt(
+        opts.maxKeys,
+        GPU_TIME_MAX_KEYS,
+        MAX_GPU_TIME_KEYS,
+        'maxKeys'
+      );
       this._support = GPU_TIME_SUPPORT.UNKNOWN;
       this._reason = '';
       // Per-kind Map<bigint, Entry> eliminates per-pass `${hash}:${kind}` string allocations.
@@ -243,7 +279,7 @@
       const hashBig = typeof hash === 'bigint' ? (hash >= 0n ? hash & U64_MASK : 0n) : normalizeShaderHash(hash);
       const kindCode =
         typeof kind === 'number'
-          ? kind >= PASS_KIND_UNKNOWN && kind <= PASS_KIND_COPY
+          ? (kind | 0) === kind && kind >= PASS_KIND_UNKNOWN && kind <= PASS_KIND_COPY
             ? kind
             : PASS_KIND_UNKNOWN
           : normalizePassKindCode(kind);
@@ -421,6 +457,11 @@
       throw new RangeError(`${name} must be a positive integer, got ${value}`);
     }
     return value;
+  }
+
+  function normalizeBoundedPositiveInt(value, fallback, max, name) {
+    const n = normalizePositiveInt(value, fallback, name);
+    return n > max ? max : n;
   }
 
   function normalizePositiveNumber(value, fallback, name) {
@@ -657,30 +698,46 @@
       const opts = options && typeof options === 'object' ? options : {};
       const device = opts.device || null;
 
-      this._maxPassesPerFrame = normalizePositiveInt(
+      this._maxPassesPerFrame = normalizeBoundedPositiveInt(
         opts.maxPassesPerFrame,
         DEFAULT_MAX_PASSES_PER_FRAME,
+        MAX_PASSES_PER_FRAME,
         'maxPassesPerFrame'
       );
-      this._readbackSlotCount = normalizePositiveInt(
+      this._readbackSlotCount = normalizeBoundedPositiveInt(
         opts.readbackSlots,
         DEFAULT_READBACK_SLOTS,
+        MAX_READBACK_SLOTS,
         'readbackSlots'
       );
-      this._queryRingSlots = normalizePositiveInt(
+      const requestedQueryRingSlots = normalizeBoundedPositiveInt(
         opts.queryRingSlots,
         DEFAULT_QUERY_RING_SLOTS,
+        MAX_QUERY_RING_SLOTS,
         'queryRingSlots'
       );
-      this._historySize = normalizePositiveInt(
+      const maxRingSlotsForQueryLimit = Math.max(
+        1,
+        Math.floor(MAX_QUERY_SET_COUNT / (this._maxPassesPerFrame * 2))
+      );
+      this._queryRingSlots = Math.min(requestedQueryRingSlots, maxRingSlotsForQueryLimit);
+      this._historySize = normalizeBoundedPositiveInt(
         opts.historySize,
         DEFAULT_HISTORY_SIZE,
+        MAX_HISTORY_SIZE,
         'historySize'
       );
-      this._maxPassHistories = normalizePositiveInt(
+      this._maxPassHistories = normalizeBoundedPositiveInt(
         opts.maxPassHistories,
         DEFAULT_MAX_PASS_HISTORIES,
+        MAX_PASS_HISTORIES,
         'maxPassHistories'
+      );
+      this._maxCompleteListeners = normalizeBoundedPositiveInt(
+        opts.maxCompleteListeners,
+        MAX_COMPLETE_LISTENERS,
+        MAX_COMPLETE_LISTENERS,
+        'maxCompleteListeners'
       );
       this._frameBudgetMs = normalizePositiveNumber(
         opts.frameBudgetMs,
@@ -704,9 +761,13 @@
         'timestampPeriodNs'
       );
       this._now = opts.now || defaultNowMs;
-      this._completeListeners = new Set();
+      this._completeListeners = [];
+      this._completeDispatchDepth = 0;
+      this._completeListenersDirty = false;
+      this._listenerErrors = 0;
+      this._rejectedListeners = 0;
       if (typeof opts.onComplete === 'function') {
-        this._completeListeners.add(opts.onComplete);
+        this._completeListeners.push(opts.onComplete);
       }
       this._gpuTimeTable = new GpuTimeTable({ maxKeys: opts.maxGpuTimeKeys });
 
@@ -809,6 +870,7 @@
       this._mapErrors = 0;
       this._passesOverBudget = 0;
       this._lastFrameGpuMs = 0;
+      this._worstFrameGpuMs = 0;
       this._resetGeneration = 0;
       this._passHistories = new Map();
       this._passEntries = [];
@@ -896,7 +958,11 @@
         this._supported = true;
 
         if (device && device.lost && typeof device.lost.then === 'function') {
+          const boundDevice = device;
           const handleDeviceLost = () => {
+            if (this._destroyed || this._device !== boundDevice) {
+              return;
+            }
             try {
               this.onDeviceLost();
             } catch (_) {
@@ -969,6 +1035,8 @@
         slot.state = slotTerminalState;
         slot.passCount = 0;
         slot.passNames.fill(undefined);
+        slot.passBeginIdx.fill(0);
+        slot.passEndIdx.fill(0);
         slot.passKinds.fill(PASS_KIND_UNKNOWN);
         slot.passHashes.fill(0n);
         slot.queryCount = 0;
@@ -976,16 +1044,19 @@
       }
       this._readbackSlots = [];
       this._timestampWriteDescriptors = [];
+      this._queryRingSliceUsed.fill(0);
     }
 
     /**
      * Idempotently marks the timer's device as lost, flushes any queued readback slots,
-     * and destroys the dead `GPUQuerySet`, resolve buffer, and readback buffers so stale
-     * GPU objects are never handed to encoders or mapped after device loss.
+     * releases the dead GPUDevice reference, and destroys the dead `GPUQuerySet`, resolve
+     * buffer, and readback buffers so stale GPU objects are never handed to encoders or
+     * mapped after device loss.
      */
     onDeviceLost() {
       const firstLoss = !this._deviceLost;
       this._deviceLost = true;
+      this._device = null;
       if (this._destroyed) {
         return;
       }
@@ -998,6 +1069,8 @@
           slot.state = 'idle';
           slot.passCount = 0;
           slot.passNames.fill(undefined);
+          slot.passBeginIdx.fill(0);
+          slot.passEndIdx.fill(0);
           slot.passKinds.fill(PASS_KIND_UNKNOWN);
           slot.passHashes.fill(0n);
           slot.queryCount = 0;
@@ -1013,8 +1086,53 @@
         this._destroyGpuResources('lost');
       }
       this._framePassCount = 0;
+      this._framePassNames.fill(undefined);
+      this._framePassKinds.fill(PASS_KIND_UNKNOWN);
+      this._framePassHashes.fill(0n);
       this._queryCursor = 0;
       this._activePassDepth = 0;
+      this._activePassLabels.fill(undefined);
+      this._activePassKinds.fill(PASS_KIND_UNKNOWN);
+    }
+
+    /**
+     * Rebind the timer to a newly recovered GPUDevice after `onDeviceLost()` (or degrade
+     * cleanly to CPU fallback mode if the new device lacks `'timestamp-query'`).
+     *
+     * @param {GPUDevice | null} device
+     * @returns {boolean} True if GPU `'timestamp-query'` is active on the rebound device.
+     */
+    rebindDevice(device) {
+      if (this._destroyed) {
+        return false;
+      }
+      this._resetGeneration += 1;
+      this._pendingRing.fill(null);
+      this._pendingHead = 0;
+      this._pendingTail = 0;
+      this._pendingCount = 0;
+      this._destroyGpuResources('destroyed');
+      this._device = device || null;
+      this._deviceLost = false;
+      this._supported = false;
+      this._framePassCount = 0;
+      this._lostFramePassAttempts = 0;
+      this._queryCursor = 0;
+      this._activePassDepth = 0;
+      this._activeQueryRingSlice = 0;
+
+      if (hasTimestampQueryFeature(this._device)) {
+        this._initGpuResources(this._device);
+      }
+      if (this._supported) {
+        this._gpuTimeTable.setSupport(GPU_TIME_SUPPORT.AVAILABLE);
+      } else {
+        this._gpuTimeTable.setSupport(
+          GPU_TIME_SUPPORT.UNAVAILABLE,
+          this._device ? 'adapter lacks timestamp-query' : 'no GPU device'
+        );
+      }
+      return this._supported;
     }
 
     get supported() {
@@ -1061,39 +1179,102 @@
       return this._gpuTimeTable;
     }
 
+    get worstFrameGpuMs() {
+      return this._worstFrameGpuMs;
+    }
+
+    get listenerCount() {
+      return countNonNull(this._completeListeners);
+    }
+
+    get listenerErrors() {
+      return this._listenerErrors;
+    }
+
+    get rejectedListeners() {
+      return this._rejectedListeners;
+    }
+
     /**
-     * Register a completion callback invoked asynchronously whenever GPU timestamp readbacks
-     * resolve (or when `complete()` is called directly). Returns an unsubscribe function.
+     * Register a bounded completion callback invoked asynchronously whenever GPU timestamp
+     * readbacks resolve (or when `complete()` is called directly). Returns an idempotent
+     * unsubscribe function, or `null` if the timer is destroyed or at `maxCompleteListeners`.
      *
      * @param {(result: object) => void} callback
-     * @returns {() => void}
+     * @returns {(() => boolean) | null}
      */
     onComplete(callback) {
       if (typeof callback !== 'function') {
         throw new TypeError('onComplete callback must be a function');
       }
-      this._completeListeners.add(callback);
-      return () => {
-        this._completeListeners.delete(callback);
-      };
+      if (this._destroyed) {
+        return null;
+      }
+      const list = this._completeListeners;
+      const existingIdx = list.indexOf(callback);
+      if (existingIdx !== -1) {
+        return () => this._removeCompleteListener(callback);
+      }
+      if (countNonNull(list) >= this._maxCompleteListeners) {
+        this._rejectedListeners += 1;
+        return null;
+      }
+      list.push(callback);
+      return () => this._removeCompleteListener(callback);
+    }
+
+    _removeCompleteListener(callback) {
+      const list = this._completeListeners;
+      const idx = list.indexOf(callback);
+      if (idx === -1) {
+        return false;
+      }
+      if (this._completeDispatchDepth > 0) {
+        list[idx] = null;
+        this._completeListenersDirty = true;
+      } else {
+        list.splice(idx, 1);
+      }
+      return true;
     }
 
     setOnComplete(callback) {
-      this._completeListeners.clear();
-      if (typeof callback === 'function') {
-        this._completeListeners.add(callback);
+      if (this._completeDispatchDepth > 0) {
+        this._completeListeners.fill(null);
+        this._completeListenersDirty = true;
+      } else {
+        this._completeListeners.length = 0;
+      }
+      if (!this._destroyed && typeof callback === 'function') {
+        this._completeListeners.push(callback);
       }
     }
 
     _emitComplete(payload) {
-      if (this._completeListeners.size === 0) {
+      const list = this._completeListeners;
+      if (list.length === 0) {
         return;
       }
-      for (const listener of this._completeListeners) {
-        try {
-          listener(payload);
-        } catch (_) {
-          // Telemetry callbacks must never interrupt rendering or readback cleanup.
+      this._completeDispatchDepth += 1;
+      try {
+        const len = list.length;
+        for (let i = 0; i < len; i += 1) {
+          const listener = list[i];
+          if (listener === null) {
+            continue;
+          }
+          try {
+            listener(payload);
+          } catch (_) {
+            this._listenerErrors += 1;
+            // Telemetry callbacks must never interrupt rendering or readback cleanup.
+          }
+        }
+      } finally {
+        this._completeDispatchDepth -= 1;
+        if (this._completeDispatchDepth === 0 && this._completeListenersDirty) {
+          compactNonNull(list);
+          this._completeListenersDirty = false;
         }
       }
     }
@@ -1157,6 +1338,9 @@
     _recordFrameTotal(totalMs, frameSeq, renderMs = 0, computeMs = 0, otherMs = 0) {
       const safeTotalMs =
         typeof totalMs === 'number' && Number.isFinite(totalMs) && totalMs >= 0 ? totalMs : 0;
+      if (safeTotalMs > this._worstFrameGpuMs) {
+        this._worstFrameGpuMs = safeTotalMs;
+      }
       const idx = this._frameTotalWriteIdx;
       this._frameTotals[idx] = safeTotalMs;
       this._frameTotalSeqs[idx] = frameSeq;
@@ -1658,10 +1842,13 @@
      * Asynchronously maps the oldest submitted readback buffer, converts `BigUint64Array`
      * nanosecond timestamps to milliseconds, updates per-pass rolling stats, unmaps the
      * buffer, and returns the frame's pass timings.
+     * Pass an optional reusable `out` object to reuse `out.passes` entries in-place with
+     * zero per-readback pass object allocations.
      *
+     * @param {object} [out]
      * @returns {Promise<{ totalGpuMs: number, passes: Array<{ name: string, durationMs: number }> } | null>}
      */
-    async collectCompletedReadback() {
+    async collectCompletedReadback(out) {
       if (!this._supported || this._destroyed || this._deviceLost) {
         return null;
       }
@@ -1728,8 +1915,17 @@
         let computeMs = 0;
         let otherMs = 0;
         let skippedPasses = 0;
-        const hasListeners = this._completeListeners.size > 0;
-        const passes = new Array(passCount);
+        const hasListeners = countNonNull(this._completeListeners) > 0;
+        const reuseOut = out && typeof out === 'object' ? out : null;
+        let passes;
+        if (reuseOut !== null) {
+          passes = Array.isArray(reuseOut.passes) ? reuseOut.passes : (reuseOut.passes = []);
+          if (passes.length > passCount) {
+            passes.length = passCount;
+          }
+        } else {
+          passes = new Array(passCount);
+        }
         const detailedPasses = hasListeners ? new Array(passCount) : null;
         const periodNs = this._timestampPeriodNs;
 
@@ -1762,7 +1958,18 @@
           } else {
             skippedPasses += 1;
           }
-          passes[i] = { name: passName, durationMs };
+          if (reuseOut !== null) {
+            let entry = passes[i];
+            if (!entry || typeof entry !== 'object') {
+              entry = { name: passName, durationMs };
+              passes[i] = entry;
+            } else {
+              entry.name = passName;
+              entry.durationMs = durationMs;
+            }
+          } else {
+            passes[i] = { name: passName, durationMs };
+          }
           if (detailedPasses !== null) {
             detailedPasses[i] = {
               name: passName,
@@ -1814,6 +2021,11 @@
           });
         }
 
+        if (reuseOut !== null) {
+          reuseOut.totalGpuMs = totalGpuMs;
+          reuseOut.passes = passes;
+          return reuseOut;
+        }
         return { totalGpuMs, passes };
       } catch (_) {
         if (!this._destroyed && slotGeneration === this._resetGeneration) {
@@ -2274,6 +2486,7 @@
       this._mapErrors = 0;
       this._passesOverBudget = 0;
       this._lastFrameGpuMs = 0;
+      this._worstFrameGpuMs = 0;
       this._lastFrameRenderMs = 0;
       this._lastFrameComputeMs = 0;
       this._lastFrameOtherMs = 0;
@@ -2344,6 +2557,8 @@
       if (options && typeof options === 'object' && options.destroyGpuResources === true) {
         this._destroyGpuResources('destroyed');
         this._supported = false;
+        this._device = null;
+        this._gpuTimeTable.setSupport(GPU_TIME_SUPPORT.UNAVAILABLE, 'gpu resources destroyed');
       }
     }
 
@@ -2516,6 +2731,7 @@
       target.mapErrors = this._mapErrors;
       target.pendingReadbacks = this._pendingCount;
       target.lastFrameGpuMs = this._lastFrameGpuMs;
+      target.worstFrameGpuMs = this._worstFrameGpuMs;
       target.lastFrameRenderMs = this._lastFrameRenderMs;
       target.lastFrameComputeMs = this._lastFrameComputeMs;
       target.lastFrameOtherMs = this._lastFrameOtherMs;
@@ -2636,14 +2852,19 @@
       this._pendingHead = 0;
       this._pendingTail = 0;
       this._pendingCount = 0;
-      this._completeListeners.clear();
+      if (this._completeDispatchDepth > 0) {
+        this._completeListeners.fill(null);
+        this._completeListenersDirty = true;
+      } else {
+        this._completeListeners.length = 0;
+      }
       this.reset();
       this._gpuTimeTable.destroy();
       this._device = null;
     }
   }
 
-  const exportedApi = {
+  const exportedApi = Object.freeze({
     DEFAULT_MAX_PASSES_PER_FRAME,
     DEFAULT_READBACK_SLOTS,
     DEFAULT_QUERY_RING_SLOTS,
@@ -2652,6 +2873,14 @@
     DEFAULT_FRAME_BUDGET_MS,
     DEFAULT_PASS_BUDGET_MS,
     DEFAULT_30FPS_BUDGET_MS,
+    MAX_QUERY_SET_COUNT,
+    MAX_PASSES_PER_FRAME,
+    MAX_READBACK_SLOTS,
+    MAX_QUERY_RING_SLOTS,
+    MAX_HISTORY_SIZE,
+    MAX_PASS_HISTORIES,
+    MAX_COMPLETE_LISTENERS,
+    MAX_GPU_TIME_KEYS,
     TIMESTAMP_BYTE_SIZE,
     PASS_KINDS,
     GPU_TIME_MAX_KEYS,
@@ -2663,7 +2892,7 @@
     computePercentiles,
     GpuTimeTable,
     GpuPassTimer,
-  };
+  });
 
   if (typeof globalThis !== 'undefined') {
     globalThis.PlayGta6GpuTimer = exportedApi;

@@ -46,16 +46,22 @@
     Object.assign(Object.create(null), {
       packetDecodeMs: PHASE_PACKET_DECODE,
       packetDecode: PHASE_PACKET_DECODE,
+      decode: PHASE_PACKET_DECODE,
       bindGroupsMs: PHASE_BIND_GROUPS,
       bindGroups: PHASE_BIND_GROUPS,
+      bg: PHASE_BIND_GROUPS,
       uploadsAndClearsMs: PHASE_UPLOADS_AND_CLEARS,
       uploadsAndClears: PHASE_UPLOADS_AND_CLEARS,
+      upload: PHASE_UPLOADS_AND_CLEARS,
       passEncodeMs: PHASE_PASS_ENCODE,
       passEncode: PHASE_PASS_ENCODE,
+      encode: PHASE_PASS_ENCODE,
       presentAcquireMs: PHASE_PRESENT_ACQUIRE,
       presentAcquire: PHASE_PRESENT_ACQUIRE,
+      present: PHASE_PRESENT_ACQUIRE,
       queueSubmitMs: PHASE_QUEUE_SUBMIT,
       queueSubmit: PHASE_QUEUE_SUBMIT,
+      submit: PHASE_QUEUE_SUBMIT,
     })
   );
 
@@ -374,6 +380,14 @@
       this._quarantinedComputePipelines.clear();
     }
 
+    onDeviceLost() {
+      this.resetRuntimeState();
+    }
+
+    destroy() {
+      this.clear();
+    }
+
     resetCounters() {
       this._drawsSkipped = 0;
       this._dispatchesSkipped = 0;
@@ -576,7 +590,16 @@
       this._ringDispatches = new Float64Array(this._rollingCap);
       this._ringPhases = new Float64Array(this._rollingCap * PHASE_COUNT);
 
+      this._destroyed = false;
       this.reset();
+    }
+
+    get destroyed() {
+      return this._destroyed;
+    }
+
+    get abortedFrames() {
+      return this._abortedFrames;
     }
 
     reset() {
@@ -593,6 +616,7 @@
       this._ringPhases.fill(0);
 
       this._frameCount = 0;
+      this._abortedFrames = 0;
       this._cumTotalMs = 0;
       this._curFrameIndex = 0;
       this._hasCurFrameIndex = false;
@@ -617,8 +641,43 @@
       this._ringLen = 0;
     }
 
+    // Zero-alloc discard of an in-progress frame (e.g. device loss or aborted frame).
+    abortFrame() {
+      const cur = this._curPhases;
+      for (let i = 0; i < PHASE_COUNT; i += 1) {
+        cur[i] = 0;
+      }
+      if (this._frameActive) {
+        this._abortedFrames += 1;
+      }
+      this._frameActive = false;
+      this._hasCurFrameIndex = false;
+      this._curFrameStartMs = -1;
+      this._curDraws = 0;
+      this._curDispatches = 0;
+    }
+
+    onDeviceLost(options = null) {
+      if (options && typeof options === 'object' && options.reset === true) {
+        this.reset();
+        return;
+      }
+      this.abortFrame();
+    }
+
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this.reset();
+    }
+
     // Zero-alloc hot path.
     recordPhase(phase, durationMs) {
+      if (this._destroyed) {
+        return;
+      }
       if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs <= 0) {
         return;
       }
@@ -627,11 +686,13 @@
         return;
       }
       this._curPhases[idx] += durationMs;
-      this._cumPhases[idx] += durationMs;
     }
 
     // Zero-alloc hot path.
     recordPassCmd(kind, durationMs, count = 1) {
+      if (this._destroyed) {
+        return;
+      }
       const idx = typeof kind === 'number' ? kind : PASS_CMD_NAME_TO_INDEX[kind];
       if (typeof idx !== 'number' || (idx | 0) !== idx || idx < 0 || idx >= PASS_CMD_COUNT) {
         return;
@@ -654,14 +715,12 @@
 
     // Zero-alloc hot path.
     beginFrame(frameIndex, nowMs = -1) {
+      if (this._destroyed) {
+        return;
+      }
       if (this._frameActive) {
         // Discard incomplete in-progress frame accumulators when a previous frame was aborted.
-        const cur = this._curPhases;
-        for (let i = 0; i < PHASE_COUNT; i += 1) {
-          cur[i] = 0;
-        }
-        this._curDraws = 0;
-        this._curDispatches = 0;
+        this.abortFrame();
       }
       this._frameActive = true;
       this._hasCurFrameIndex = frameIndex !== undefined && frameIndex !== null;
@@ -669,8 +728,11 @@
       this._curFrameStartMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : -1;
     }
 
-    // Zero-alloc hot path: rolls current accumulators into lastFrame, worstFrame, and bounded rolling ring.
+    // Zero-alloc hot path: rolls current accumulators into cumulative, lastFrame, worstFrame, and bounded rolling ring.
     endFrame(frameIndex = null, nowMs = -1, draws = null, dispatches = null) {
+      if (this._destroyed) {
+        return;
+      }
       const resolvedFrame =
         frameIndex !== null && frameIndex !== undefined
           ? toNonNegInt(frameIndex, this._frameCount + 1)
@@ -704,8 +766,12 @@
       this._lastTotalMs = totalMs;
       this._lastDraws = frameDraws;
       this._lastDispatches = frameDispatches;
+      const cum = this._cumPhases;
+      const last = this._lastPhases;
       for (let i = 0; i < PHASE_COUNT; i += 1) {
-        this._lastPhases[i] = cur[i];
+        const v = cur[i];
+        cum[i] += v;
+        last[i] = v;
       }
 
       if (!this._hasWorstFrame || totalMs > this._worstTotalMs) {
@@ -744,75 +810,148 @@
       this._curDispatches = 0;
     }
 
-    _formatFrameSnapshot(frameIndex, totalMs, phasesArr, baseOffset, draws, dispatches) {
-      return {
-        frame: toNonNegInt(frameIndex, 0),
-        totalMs: roundMs(totalMs),
-        packetDecodeMs: roundMs(phasesArr[baseOffset + PHASE_PACKET_DECODE]),
-        bindGroupsMs: roundMs(phasesArr[baseOffset + PHASE_BIND_GROUPS]),
-        uploadsAndClearsMs: roundMs(phasesArr[baseOffset + PHASE_UPLOADS_AND_CLEARS]),
-        passEncodeMs: roundMs(phasesArr[baseOffset + PHASE_PASS_ENCODE]),
-        presentAcquireMs: roundMs(phasesArr[baseOffset + PHASE_PRESENT_ACQUIRE]),
-        queueSubmitMs: roundMs(phasesArr[baseOffset + PHASE_QUEUE_SUBMIT]),
-        draws: toNonNegInt(draws, 0),
-        dispatches: toNonNegInt(dispatches, 0),
-      };
+    _fillFrameSnapshot(target, frameIndex, totalMs, phasesArr, baseOffset, draws, dispatches) {
+      target.frame = toNonNegInt(frameIndex, 0);
+      target.totalMs = roundMs(totalMs);
+      target.packetDecodeMs = roundMs(phasesArr[baseOffset + PHASE_PACKET_DECODE]);
+      target.bindGroupsMs = roundMs(phasesArr[baseOffset + PHASE_BIND_GROUPS]);
+      target.uploadsAndClearsMs = roundMs(phasesArr[baseOffset + PHASE_UPLOADS_AND_CLEARS]);
+      target.passEncodeMs = roundMs(phasesArr[baseOffset + PHASE_PASS_ENCODE]);
+      target.presentAcquireMs = roundMs(phasesArr[baseOffset + PHASE_PRESENT_ACQUIRE]);
+      target.queueSubmitMs = roundMs(phasesArr[baseOffset + PHASE_QUEUE_SUBMIT]);
+      target.draws = toNonNegInt(draws, 0);
+      target.dispatches = toNonNegInt(dispatches, 0);
+      return target;
     }
 
-    getFrameBreakdownSummary() {
+    _findRollingWorstSlot() {
+      if (this._ringLen === 0) {
+        return -1;
+      }
+      let bestSlot = 0;
+      let bestMs = -1;
+      const ringTotal = this._ringTotalMs;
+      for (let i = 0; i < this._ringLen; i += 1) {
+        if (ringTotal[i] > bestMs) {
+          bestMs = ringTotal[i];
+          bestSlot = i;
+        }
+      }
+      return bestSlot;
+    }
+
+    /**
+     * Populate a compact zero-allocation HUD readout (`bg_ms`, `upload_ms`, `encode_ms`,
+     * `worst_ms`, `rolling_worst_ms`) into optional reusable `out`.
+     */
+    getCompactBreakdown(out) {
+      const target = out && typeof out === 'object' ? out : {};
       const frames = this._frameCount;
-      const cumPhaseSum =
-        this._cumPhases[0] +
-        this._cumPhases[1] +
-        this._cumPhases[2] +
-        this._cumPhases[3] +
-        this._cumPhases[4] +
-        this._cumPhases[5];
+      const cum = this._cumPhases;
+      const cumPhaseSum = cum[0] + cum[1] + cum[2] + cum[3] + cum[4] + cum[5];
+      const effectiveCumTotal = Math.max(this._cumTotalMs, cumPhaseSum);
+      const worstSlot = this._findRollingWorstSlot();
+
+      target.frames = frames;
+      target.decode_ms = frames > 0 ? roundMs(this._lastPhases[PHASE_PACKET_DECODE]) : 0;
+      target.bg_ms = frames > 0 ? roundMs(this._lastPhases[PHASE_BIND_GROUPS]) : 0;
+      target.upload_ms = frames > 0 ? roundMs(this._lastPhases[PHASE_UPLOADS_AND_CLEARS]) : 0;
+      target.encode_ms = frames > 0 ? roundMs(this._lastPhases[PHASE_PASS_ENCODE]) : 0;
+      target.present_ms = frames > 0 ? roundMs(this._lastPhases[PHASE_PRESENT_ACQUIRE]) : 0;
+      target.submit_ms = frames > 0 ? roundMs(this._lastPhases[PHASE_QUEUE_SUBMIT]) : 0;
+      target.last_ms = this._hasLastFrame ? roundMs(this._lastTotalMs) : 0;
+      target.avg_ms = frames > 0 ? roundMs(effectiveCumTotal / frames) : 0;
+      target.worst_ms = this._hasWorstFrame ? roundMs(this._worstTotalMs) : 0;
+      target.rolling_worst_ms = worstSlot >= 0 ? roundMs(this._ringTotalMs[worstSlot]) : 0;
+      return target;
+    }
+
+    /**
+     * Return frame breakdown summary. Pass a reusable `out` object for zero-allocation steady-state
+     * telemetry reads.
+     */
+    getFrameBreakdownSummary(out) {
+      const target = out && typeof out === 'object' ? out : {};
+      const frames = this._frameCount;
+      const cum = this._cumPhases;
+      const cumPhaseSum = cum[0] + cum[1] + cum[2] + cum[3] + cum[4] + cum[5];
       const effectiveCumTotal = Math.max(this._cumTotalMs, cumPhaseSum);
       const denom = frames > 0 ? frames : 1;
 
-      const cumulativeMs = {
-        totalMs: roundMs(effectiveCumTotal),
-        packetDecodeMs: roundMs(this._cumPhases[PHASE_PACKET_DECODE]),
-        bindGroupsMs: roundMs(this._cumPhases[PHASE_BIND_GROUPS]),
-        uploadsAndClearsMs: roundMs(this._cumPhases[PHASE_UPLOADS_AND_CLEARS]),
-        passEncodeMs: roundMs(this._cumPhases[PHASE_PASS_ENCODE]),
-        presentAcquireMs: roundMs(this._cumPhases[PHASE_PRESENT_ACQUIRE]),
-        queueSubmitMs: roundMs(this._cumPhases[PHASE_QUEUE_SUBMIT]),
-      };
+      const cumulativeMs =
+        target.cumulativeMs && typeof target.cumulativeMs === 'object'
+          ? target.cumulativeMs
+          : (target.cumulativeMs = {});
+      cumulativeMs.totalMs = roundMs(effectiveCumTotal);
+      cumulativeMs.packetDecodeMs = roundMs(cum[PHASE_PACKET_DECODE]);
+      cumulativeMs.bindGroupsMs = roundMs(cum[PHASE_BIND_GROUPS]);
+      cumulativeMs.uploadsAndClearsMs = roundMs(cum[PHASE_UPLOADS_AND_CLEARS]);
+      cumulativeMs.passEncodeMs = roundMs(cum[PHASE_PASS_ENCODE]);
+      cumulativeMs.presentAcquireMs = roundMs(cum[PHASE_PRESENT_ACQUIRE]);
+      cumulativeMs.queueSubmitMs = roundMs(cum[PHASE_QUEUE_SUBMIT]);
 
       const avgPerFrameMs =
-        frames > 0
-          ? {
-              totalMs: roundMs(effectiveCumTotal / denom),
-              packetDecodeMs: roundMs(this._cumPhases[PHASE_PACKET_DECODE] / denom),
-              bindGroupsMs: roundMs(this._cumPhases[PHASE_BIND_GROUPS] / denom),
-              uploadsAndClearsMs: roundMs(this._cumPhases[PHASE_UPLOADS_AND_CLEARS] / denom),
-              passEncodeMs: roundMs(this._cumPhases[PHASE_PASS_ENCODE] / denom),
-              presentAcquireMs: roundMs(this._cumPhases[PHASE_PRESENT_ACQUIRE] / denom),
-              queueSubmitMs: roundMs(this._cumPhases[PHASE_QUEUE_SUBMIT] / denom),
-            }
-          : {
-              totalMs: 0,
-              packetDecodeMs: 0,
-              bindGroupsMs: 0,
-              uploadsAndClearsMs: 0,
-              passEncodeMs: 0,
-              presentAcquireMs: 0,
-              queueSubmitMs: 0,
-            };
+        target.avgPerFrameMs && typeof target.avgPerFrameMs === 'object'
+          ? target.avgPerFrameMs
+          : (target.avgPerFrameMs = {});
+      if (frames > 0) {
+        avgPerFrameMs.totalMs = roundMs(effectiveCumTotal / denom);
+        avgPerFrameMs.packetDecodeMs = roundMs(cum[PHASE_PACKET_DECODE] / denom);
+        avgPerFrameMs.bindGroupsMs = roundMs(cum[PHASE_BIND_GROUPS] / denom);
+        avgPerFrameMs.uploadsAndClearsMs = roundMs(cum[PHASE_UPLOADS_AND_CLEARS] / denom);
+        avgPerFrameMs.passEncodeMs = roundMs(cum[PHASE_PASS_ENCODE] / denom);
+        avgPerFrameMs.presentAcquireMs = roundMs(cum[PHASE_PRESENT_ACQUIRE] / denom);
+        avgPerFrameMs.queueSubmitMs = roundMs(cum[PHASE_QUEUE_SUBMIT] / denom);
+      } else {
+        avgPerFrameMs.totalMs = 0;
+        avgPerFrameMs.packetDecodeMs = 0;
+        avgPerFrameMs.bindGroupsMs = 0;
+        avgPerFrameMs.uploadsAndClearsMs = 0;
+        avgPerFrameMs.passEncodeMs = 0;
+        avgPerFrameMs.presentAcquireMs = 0;
+        avgPerFrameMs.queueSubmitMs = 0;
+      }
 
-      let rollingWorstFrame = null;
-      if (this._ringLen > 0) {
-        let bestSlot = 0;
-        let bestMs = -1;
-        for (let i = 0; i < this._ringLen; i += 1) {
-          if (this._ringTotalMs[i] > bestMs) {
-            bestMs = this._ringTotalMs[i];
-            bestSlot = i;
-          }
-        }
-        rollingWorstFrame = this._formatFrameSnapshot(
+      if (this._hasLastFrame) {
+        const lastTarget =
+          target.lastFrame && typeof target.lastFrame === 'object' ? target.lastFrame : {};
+        target.lastFrame = this._fillFrameSnapshot(
+          lastTarget,
+          this._lastFrameIndex,
+          this._lastTotalMs,
+          this._lastPhases,
+          0,
+          this._lastDraws,
+          this._lastDispatches
+        );
+      } else {
+        target.lastFrame = null;
+      }
+
+      if (this._hasWorstFrame) {
+        const worstTarget =
+          target.worstFrame && typeof target.worstFrame === 'object' ? target.worstFrame : {};
+        target.worstFrame = this._fillFrameSnapshot(
+          worstTarget,
+          this._worstFrameIndex,
+          this._worstTotalMs,
+          this._worstPhases,
+          0,
+          this._worstDraws,
+          this._worstDispatches
+        );
+      } else {
+        target.worstFrame = null;
+      }
+
+      const bestSlot = this._findRollingWorstSlot();
+      if (bestSlot >= 0) {
+        const rollingTarget =
+          target.rollingWorstFrame && typeof target.rollingWorstFrame === 'object'
+            ? target.rollingWorstFrame
+            : {};
+        target.rollingWorstFrame = this._fillFrameSnapshot(
+          rollingTarget,
           this._ringFrame[bestSlot],
           this._ringTotalMs[bestSlot],
           this._ringPhases,
@@ -820,58 +959,41 @@
           this._ringDraws[bestSlot],
           this._ringDispatches[bestSlot]
         );
+      } else {
+        target.rollingWorstFrame = null;
       }
 
-      return {
-        frames,
-        cumulativeMs,
-        avgPerFrameMs,
-        lastFrame: this._hasLastFrame
-          ? this._formatFrameSnapshot(
-              this._lastFrameIndex,
-              this._lastTotalMs,
-              this._lastPhases,
-              0,
-              this._lastDraws,
-              this._lastDispatches
-            )
-          : null,
-        worstFrame: this._hasWorstFrame
-          ? this._formatFrameSnapshot(
-              this._worstFrameIndex,
-              this._worstTotalMs,
-              this._worstPhases,
-              0,
-              this._worstDraws,
-              this._worstDispatches
-            )
-          : null,
-        rollingWorstFrame,
-        rollingWindowFrames: this._ringLen,
-      };
+      target.frames = frames;
+      target.rollingWindowFrames = this._ringLen;
+      return target;
     }
 
-    getPassCmdSummary() {
+    /**
+     * Return pass command timing summary. Pass a reusable `out` object for zero-allocation
+     * steady-state telemetry reads.
+     */
+    getPassCmdSummary(out) {
       let totalMs = 0;
       let totalCount = 0;
-      const out = {
-        totalMs: 0,
-        totalCount: 0,
-      };
+      const target = out && typeof out === 'object' ? out : {};
       for (let i = 0; i < PASS_CMD_COUNT; i += 1) {
         const ms = this._passCmdMs[i];
         const count = toNonNegInt(this._passCmdCounts[i], 0);
         totalMs += ms;
         totalCount += count;
-        out[PASS_CMD_NAMES[i]] = {
-          totalMs: roundMs(ms),
-          count,
-          avgMs: count > 0 ? roundMs(ms / count) : 0,
-        };
+        const name = PASS_CMD_NAMES[i];
+        let slot = target[name];
+        if (!slot || typeof slot !== 'object') {
+          slot = {};
+          target[name] = slot;
+        }
+        slot.totalMs = roundMs(ms);
+        slot.count = count;
+        slot.avgMs = count > 0 ? roundMs(ms / count) : 0;
       }
-      out.totalMs = roundMs(totalMs);
-      out.totalCount = totalCount;
-      return out;
+      target.totalMs = roundMs(totalMs);
+      target.totalCount = totalCount;
+      return target;
     }
   }
 
@@ -908,13 +1030,61 @@
           ? 0
           : toNonNegInt(options.frameStride, DEFAULT_MEMORY_TIMELINE_FRAME_STRIDE) ||
             DEFAULT_MEMORY_TIMELINE_FRAME_STRIDE;
-      this._samples = [];
+
+      // Pre-allocated typed-array columns for zero-alloc periodic sample recording & in-place thinning.
+      this._colTMs = new Float64Array(this._capacity);
+      this._colFrame = new Float64Array(this._capacity);
+      this._colBindGroups = new Float64Array(this._capacity);
+      this._colTextures = new Float64Array(this._capacity);
+      this._colBuffers = new Float64Array(this._capacity);
+      this._colViews = new Float64Array(this._capacity);
+      this._colDummies = new Float64Array(this._capacity);
+      this._colVramBytes = new Float64Array(this._capacity);
+      this._colJsHeapBytes = new Float64Array(this._capacity);
+
+      this._peakRecord = {
+        tMs: 0,
+        frame: 0,
+        liveBindGroups: 0,
+        liveTextures: 0,
+        liveBuffers: 0,
+        liveViews: 0,
+        liveDummies: 0,
+        vramBytes: 0,
+        jsHeapUsedBytes: 0,
+      };
+      this._latestRecord = {
+        tMs: 0,
+        frame: 0,
+        liveBindGroups: 0,
+        liveTextures: 0,
+        liveBuffers: 0,
+        liveViews: 0,
+        liveDummies: 0,
+        vramBytes: 0,
+        jsHeapUsedBytes: 0,
+      };
+      this._latestTag = null;
       this._tagged = [];
+      this._destroyed = false;
       this.reset();
     }
 
+    get destroyed() {
+      return this._destroyed;
+    }
+
     reset() {
-      this._samples.length = 0;
+      this._colTMs.fill(0);
+      this._colFrame.fill(0);
+      this._colBindGroups.fill(0);
+      this._colTextures.fill(0);
+      this._colBuffers.fill(0);
+      this._colViews.fill(0);
+      this._colDummies.fill(0);
+      this._colVramBytes.fill(0);
+      this._colJsHeapBytes.fill(0);
+      this._sampleLen = 0;
       this._tagged.length = 0;
       this._intervalMs = this._initialIntervalMs;
       this._frameStride = this._initialFrameStride;
@@ -922,8 +1092,23 @@
       this._lastSampleFrame = -Infinity;
       this._totalRecorded = 0;
       this._thinnedCount = 0;
-      this._peak = null;
-      this._latest = null;
+      this._hasPeak = false;
+      this._hasLatest = false;
+      this._latestTag = null;
+    }
+
+    onDeviceLost(options = null) {
+      if (options && typeof options === 'object' && options.reset === true) {
+        this.reset();
+      }
+    }
+
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this.reset();
     }
 
     get capacity() {
@@ -931,7 +1116,7 @@
     }
 
     get length() {
-      return this._samples.length;
+      return this._sampleLen;
     }
 
     get intervalMs() {
@@ -944,7 +1129,8 @@
 
     // Zero-alloc gate checked on every frame.
     shouldSample(frame, tMs) {
-      if (this._samples.length === 0) return true;
+      if (this._destroyed) return false;
+      if (this._sampleLen === 0) return true;
       if (typeof tMs === 'number' && Number.isFinite(tMs) && tMs - this._lastSampleTMs >= this._intervalMs) {
         return true;
       }
@@ -959,57 +1145,124 @@
       return false;
     }
 
-    _notePeak(sample) {
+    _notePeakRaw(
+      tMs,
+      frame,
+      liveBindGroups,
+      liveTextures,
+      liveBuffers,
+      liveViews,
+      liveDummies,
+      vramBytes,
+      jsHeapUsedBytes
+    ) {
       if (
-        !this._peak ||
-        sample.vramBytes > this._peak.vramBytes ||
-        (sample.vramBytes === this._peak.vramBytes &&
-          sample.jsHeapUsedBytes > this._peak.jsHeapUsedBytes)
+        !this._hasPeak ||
+        vramBytes > this._peakRecord.vramBytes ||
+        (vramBytes === this._peakRecord.vramBytes &&
+          jsHeapUsedBytes > this._peakRecord.jsHeapUsedBytes)
       ) {
-        this._peak = {
-          tMs: sample.tMs,
-          frame: sample.frame,
-          liveBindGroups: sample.liveBindGroups,
-          liveTextures: sample.liveTextures,
-          liveBuffers: sample.liveBuffers,
-          liveViews: sample.liveViews,
-          liveDummies: sample.liveDummies,
-          vramBytes: sample.vramBytes,
-          jsHeapUsedBytes: sample.jsHeapUsedBytes,
-        };
+        this._hasPeak = true;
+        const p = this._peakRecord;
+        p.tMs = tMs;
+        p.frame = frame;
+        p.liveBindGroups = liveBindGroups;
+        p.liveTextures = liveTextures;
+        p.liveBuffers = liveBuffers;
+        p.liveViews = liveViews;
+        p.liveDummies = liveDummies;
+        p.vramBytes = vramBytes;
+        p.jsHeapUsedBytes = jsHeapUsedBytes;
       }
     }
 
+    // Zero-alloc for periodic samples; tagged samples are strictly capped at MAX_TAGGED_MEMORY_SAMPLES.
     recordSample(rawSample, options = null) {
+      if (this._destroyed) {
+        return false;
+      }
       const tag =
         options && typeof options.tag === 'string' && options.tag.trim().length > 0
           ? options.tag.trim().slice(0, 32)
           : null;
-      const sample = sanitizeMemorySample(rawSample, tag);
+      const src = rawSample && typeof rawSample === 'object' ? rawSample : null;
+      const tMs = src ? toNonNegInt(src.tMs, 0) : 0;
+      const frame = src ? toNonNegInt(src.frame, 0) : 0;
+      const liveBindGroups = src ? toNonNegInt(src.liveBindGroups, 0) : 0;
+      const liveTextures = src ? toNonNegInt(src.liveTextures, 0) : 0;
+      const liveBuffers = src ? toNonNegInt(src.liveBuffers, 0) : 0;
+      const liveViews = src ? toNonNegInt(src.liveViews, 0) : 0;
+      const liveDummies = src ? toNonNegInt(src.liveDummies, 0) : 0;
+      const vramBytes = src ? toNonNegInt(src.vramBytes, 0) : 0;
+      const jsHeapUsedBytes = src ? toNonNegInt(src.jsHeapUsedBytes, 0) : 0;
+
       this._totalRecorded += 1;
-      this._latest = sample;
-      this._notePeak(sample);
+      this._hasLatest = true;
+      const latest = this._latestRecord;
+      latest.tMs = tMs;
+      latest.frame = frame;
+      latest.liveBindGroups = liveBindGroups;
+      latest.liveTextures = liveTextures;
+      latest.liveBuffers = liveBuffers;
+      latest.liveViews = liveViews;
+      latest.liveDummies = liveDummies;
+      latest.vramBytes = vramBytes;
+      latest.jsHeapUsedBytes = jsHeapUsedBytes;
+      this._latestTag = tag;
+
+      this._notePeakRaw(
+        tMs,
+        frame,
+        liveBindGroups,
+        liveTextures,
+        liveBuffers,
+        liveViews,
+        liveDummies,
+        vramBytes,
+        jsHeapUsedBytes
+      );
 
       if (tag) {
         if (this._tagged.length < MAX_TAGGED_MEMORY_SAMPLES) {
-          this._tagged.push(sample);
+          this._tagged.push(sanitizeMemorySample(rawSample, tag));
         }
         return true;
       }
 
-      this._lastSampleTMs = sample.tMs;
-      this._lastSampleFrame = sample.frame;
-      this._samples.push(sample);
+      this._lastSampleTMs = tMs;
+      this._lastSampleFrame = frame;
+
+      const idx = this._sampleLen;
+      this._colTMs[idx] = tMs;
+      this._colFrame[idx] = frame;
+      this._colBindGroups[idx] = liveBindGroups;
+      this._colTextures[idx] = liveTextures;
+      this._colBuffers[idx] = liveBuffers;
+      this._colViews[idx] = liveViews;
+      this._colDummies[idx] = liveDummies;
+      this._colVramBytes[idx] = vramBytes;
+      this._colJsHeapBytes[idx] = jsHeapUsedBytes;
+      this._sampleLen = idx + 1;
 
       // Even thinning matching runtime/gpu/native_exec/memory_model.h:
       // when full, keep every second sample in-place and double intervals so length never exceeds capacity.
-      if (this._samples.length >= this._capacity) {
+      if (this._sampleLen >= this._capacity) {
         let writeIdx = 0;
-        for (let i = 0; i < this._samples.length; i += 2) {
-          this._samples[writeIdx] = this._samples[i];
+        for (let i = 0; i < this._sampleLen; i += 2) {
+          if (writeIdx !== i) {
+            this._colTMs[writeIdx] = this._colTMs[i];
+            this._colFrame[writeIdx] = this._colFrame[i];
+            this._colBindGroups[writeIdx] = this._colBindGroups[i];
+            this._colTextures[writeIdx] = this._colTextures[i];
+            this._colBuffers[writeIdx] = this._colBuffers[i];
+            this._colViews[writeIdx] = this._colViews[i];
+            this._colDummies[writeIdx] = this._colDummies[i];
+            this._colVramBytes[writeIdx] = this._colVramBytes[i];
+            this._colJsHeapBytes[writeIdx] = this._colJsHeapBytes[i];
+          }
           writeIdx += 1;
         }
-        this._samples.length = writeIdx;
+        this._sampleLen = writeIdx;
         if (this._intervalMs < Number.MAX_SAFE_INTEGER / 2) {
           this._intervalMs *= 2;
         }
@@ -1034,16 +1287,48 @@
     }
 
     getSummary() {
+      const len = this._sampleLen;
+      const samples = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        samples[i] = {
+          tMs: this._colTMs[i],
+          frame: this._colFrame[i],
+          liveBindGroups: this._colBindGroups[i],
+          liveTextures: this._colTextures[i],
+          liveBuffers: this._colBuffers[i],
+          liveViews: this._colViews[i],
+          liveDummies: this._colDummies[i],
+          vramBytes: this._colVramBytes[i],
+          jsHeapUsedBytes: this._colJsHeapBytes[i],
+        };
+      }
+      let latest = null;
+      if (this._hasLatest) {
+        latest = {
+          tMs: this._latestRecord.tMs,
+          frame: this._latestRecord.frame,
+          liveBindGroups: this._latestRecord.liveBindGroups,
+          liveTextures: this._latestRecord.liveTextures,
+          liveBuffers: this._latestRecord.liveBuffers,
+          liveViews: this._latestRecord.liveViews,
+          liveDummies: this._latestRecord.liveDummies,
+          vramBytes: this._latestRecord.vramBytes,
+          jsHeapUsedBytes: this._latestRecord.jsHeapUsedBytes,
+        };
+        if (this._latestTag !== null) {
+          latest.tag = this._latestTag;
+        }
+      }
       const summary = {
         capacity: this._capacity,
-        sampleCount: this._samples.length,
+        sampleCount: len,
         totalSamplesRecorded: this._totalRecorded,
         thinnedCount: this._thinnedCount,
         intervalMs: this._intervalMs,
         frameStride: this._frameStride,
-        peak: this._peak ? { ...this._peak } : null,
-        latest: this._latest ? { ...this._latest } : null,
-        samples: this._samples.map((s) => ({ ...s })),
+        peak: this._hasPeak ? { ...this._peakRecord } : null,
+        latest,
+        samples,
       };
       if (this._tagged.length > 0) {
         summary.taggedSamples = this._tagged.map((s) => ({ ...s }));
@@ -1055,8 +1340,9 @@
   /**
    * Read live GPU resource counts and memory usage from a WgpuCommandProcessor instance
    * (only called when MemoryTimeline.shouldSample() returns true).
+   * Pass an optional reusable `out` object to populate in-place with zero allocations.
    */
-  function sampleProcessorMemory(processor, frame, tMs) {
+  function sampleProcessorMemory(processor, frame, tMs, out) {
     let gpuMem = null;
     if (processor && typeof processor.getGpuMemoryStats === 'function') {
       try {
@@ -1114,17 +1400,17 @@
       jsHeapUsedBytes = 0;
     }
 
-    return {
-      tMs: toNonNegInt(tMs, 0),
-      frame: toNonNegInt(frame, 0),
-      liveBindGroups,
-      liveTextures,
-      liveBuffers,
-      liveViews,
-      liveDummies,
-      vramBytes,
-      jsHeapUsedBytes,
-    };
+    const target = out && typeof out === 'object' ? out : {};
+    target.tMs = toNonNegInt(tMs, 0);
+    target.frame = toNonNegInt(frame, 0);
+    target.liveBindGroups = liveBindGroups;
+    target.liveTextures = liveTextures;
+    target.liveBuffers = liveBuffers;
+    target.liveViews = liveViews;
+    target.liveDummies = liveDummies;
+    target.vramBytes = vramBytes;
+    target.jsHeapUsedBytes = jsHeapUsedBytes;
+    return target;
   }
 
   const exportedApi = Object.freeze({
