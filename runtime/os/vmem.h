@@ -139,6 +139,7 @@ inline constexpr uint32_t kMemDecommit = 0x00004000u;
 inline constexpr uint32_t kMemRelease = 0x00008000u;
 inline constexpr uint32_t kMemFree = 0x00010000u;
 inline constexpr uint32_t kMemReset = 0x00080000u;
+inline constexpr uint32_t kMemTopDown = 0x00100000u;
 inline constexpr uint32_t kMemResetUndo = 0x01000000u;
 // Placeholders (VirtualAlloc2 / VirtualFree, Windows 10 1803+; the Xbox OS takes the same flags):
 // a placeholder is a no-access reservation that can only be split, coalesced, replaced by a
@@ -230,10 +231,24 @@ public:
 
     // Reserve a 64 KiB-aligned virtual address range (size rounded up to 4 KiB pages).
     // A non-zero hint is honoured exactly (rounded down to 64 KiB) or the call fails.
+    // When `hint_addr == 0` and `top_down` is true, picks the highest fitting 64 KiB-aligned gap.
     // Returns the reserved base VA on success, or 0 on failure.
     uint64_t reserve(uint64_t hint_addr,
                      uint64_t size,
-                     PageProtect allocation_protect = PageProtect::NoAccess);
+                     PageProtect allocation_protect = PageProtect::NoAccess,
+                     bool top_down = false);
+
+    // Places uncommitted virtual_alloc reservations (reserve-only / placeholder without commit)
+    // top-down from the upper end of the arena when requested size >= min_size, while keeping
+    // committed allocations bottom-up. On Wasm64 (__EMSCRIPTEN__), linear memory grows
+    // monotonically to the highest committed address and cannot shrink, so keeping large
+    // uncommitted holes above committed memory avoids growing linear memory across empty gaps.
+    // Defaults to enabled (min_size = kDefaultWasmTopDownMinSize) on __EMSCRIPTEN__, disabled on
+    // native hosts.
+    static constexpr uint64_t kDefaultWasmTopDownMinSize = uint64_t{256} << 20;
+    void set_top_down_uncommitted(bool enabled, uint64_t min_size = 0);
+    bool top_down_uncommitted() const;
+    uint64_t top_down_uncommitted_min_size() const;
 
     // Commit a 4 KiB page-aligned sub-range inside an existing reservation.
     // Newly committed pages are zero-initialized; already committed pages retain data
@@ -513,7 +528,8 @@ private:
     uint64_t reserve_locked(uint64_t hint_addr,
                             uint64_t size,
                             PageProtect allocation_protect,
-                            bool placeholder = false);
+                            bool placeholder = false,
+                            bool top_down = false);
     bool commit_locked(uint64_t addr, uint64_t size, PageProtect protect, uint64_t* newly_committed = nullptr);
     bool decommit_locked(uint64_t addr, uint64_t size, uint64_t* newly_decommitted = nullptr);
     bool release_locked(uint64_t base_addr);
@@ -529,6 +545,7 @@ private:
     bool pages_allow_locked(uint64_t addr, size_t len, bool need_write) const;
     bool range_overlaps_locked(uint64_t start, uint64_t end) const;
     uint64_t find_free_va_locked(uint64_t granularity_size);
+    uint64_t find_free_va_top_down_locked(uint64_t granularity_size) const;
 
     static bool is_valid_protect(PageProtect protect);
 
@@ -561,6 +578,13 @@ private:
     std::atomic<uint64_t> decommitted_bytes_total_{0};
     std::atomic<uint64_t> reclaimed_pages_reused_{0};
     std::atomic<size_t> reservation_count_{0};
+#ifdef __EMSCRIPTEN__
+    std::atomic<bool> top_down_uncommitted_{true};
+    std::atomic<uint64_t> top_down_uncommitted_min_size_{kDefaultWasmTopDownMinSize};
+#else
+    std::atomic<bool> top_down_uncommitted_{false};
+    std::atomic<uint64_t> top_down_uncommitted_min_size_{0};
+#endif
 };
 
 // #1077: Windows lazy commit (commit-on-first-touch via leaf-locked VEH). Enabled by default on

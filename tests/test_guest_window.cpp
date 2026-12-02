@@ -18,6 +18,7 @@
 
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
+#include "os/guest_heap.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
@@ -25,6 +26,13 @@
 #include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
 #include "os/xmem_windows.h"
+
+namespace playgta6::os::scarlett {
+void xmem_set_defer_pool_view_commit_for_testing(bool enabled);
+size_t xmem_retired_store_count_for_testing();
+uint64_t xmem_retired_stores_reclaimed_for_testing();
+uint64_t xmem_compact_slab_bytes_for_testing();
+}  // namespace playgta6::os::scarlett
 
 extern "C" {
 void* __playgta6_guest_read(uint64_t va, uint64_t n);
@@ -2861,6 +2869,227 @@ void test_diagnostic_reads_do_not_block_on_a_held_arena_lock() {
     CHECK(!VirtualMemoryArena::DiagnosticReads::active());
 }
 
+// Memory PR 2: Wasm64 deferred pool-view commit + top-down placement + bottom-up CompactSlabs.
+// Verifies that:
+//  1) The streaming pool view lands top-down and commits 0 bytes on bulk XMemMapPhysicalPages.
+//  2) Subsequent mirrored CPU windows (GPU buffer sub-allocators) stay bottom-up.
+//  3) Isolated CPU-window pages use bottom-up GuestHeap stores (0 CompactSlab bytes).
+//  4) Multi-page contiguous CPU-window runs allocate bottom-up CompactSlabs (strictly below the
+//     uncommitted top-down pool view), maintain split_pairs == 0, and preserve 100% of bytes.
+//  5) Unmapping a mirrored-window alias never touches the uncommitted deferred pool view.
+//  6) Freeing the deferred pool view evacuates live CompactSlab pages to GuestHeap stores and
+//     retargets live translated-window slots cleanly with zero data loss.
+void test_xmem_deferred_pool_view_compact_slabs_and_evacuation() {
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    gw::set_contiguous_runs_required(true, &record_violation);
+    g_violation = 0;
+
+    const bool prev_td = arena().top_down_uncommitted();
+    const uint64_t prev_min = arena().top_down_uncommitted_min_size();
+    arena().set_top_down_uncommitted(true, 0);
+    xmem_set_defer_pool_view_commit_for_testing(true);
+
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* pool = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kWindowType, 0x23u, kCpuProtect);
+    void* gpu_buf_win = pg6_xbox_XMemVirtualAlloc(nullptr, 1 * GiB, kWindowType, 0x21u, kCpuProtect);
+    CHECK(cpu != nullptr && pool != nullptr && gpu_buf_win != nullptr);
+
+    const uint64_t pool_va = reinterpret_cast<uint64_t>(pool) - arena().guest_base();
+    const uint64_t gpu_buf_arena_va =
+        reinterpret_cast<uint64_t>(gw::runtime_range_host(
+            reinterpret_cast<uint64_t>(gpu_buf_win) - arena().guest_base())) -
+        arena().guest_base();
+    // Pool view went top-down above bottom-up mirrored CPU window.
+    CHECK(pool_va > gpu_buf_arena_va + 1 * GiB);
+
+    constexpr size_t kPool = 256;  // 16 MiB of physical pages
+    size_t count = kPool;
+    std::vector<uint64_t> pfn(kPool, 0);
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn.data()) == 1 && count == kPool);
+
+    const uint64_t committed_before_pool_map = arena().committed_bytes();
+    CHECK(pg6_xbox_XMemMapPhysicalPages(pool, kPool, pfn.data()) == pool);
+    // Deferred pool view commits ZERO bytes on bulk map!
+    CHECK(arena().committed_bytes() == committed_before_pool_map);
+    CHECK(xmem_compact_slab_bytes_for_testing() == 0);
+
+    // Isolated CPU-window slots materialize into bottom-up GuestHeap stores (0 compact slab bytes).
+    const uint64_t iso_a = W + 10 * k64K;
+    const uint64_t iso_b = W + 20 * k64K;
+    const uint64_t iso_vas[] = {iso_a, iso_b};
+    const uint64_t iso_pgs[] = {pfn[3], pfn[9]};
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(iso_vas, 2, iso_pgs) == 1);
+    CHECK(xmem_compact_slab_bytes_for_testing() == 0);
+    const uint64_t iso_a_host_va =
+        reinterpret_cast<uint64_t>(gw::slot_host(iso_a)) - arena().guest_base();
+    CHECK(iso_a_host_va < pool_va);
+
+    std::vector<uint8_t> pat_a(k64K, 0x3Au);
+    std::vector<uint8_t> pat_b(k64K, 0x7Bu);
+    CHECK(gw::copy_to_guest(iso_a, pat_a.data(), k64K));
+    CHECK(gw::copy_to_guest(iso_b, pat_b.data(), k64K));
+
+    // Map a 4-page run out of order (0, 2, 3, then bridge 1) to force relocate_run_locked ->
+    // allocates a bottom-up CompactSlab strictly below `pool_va`.
+    const uint64_t run_va = W + 64 * k64K;
+    const uint64_t r0 = run_va;
+    const uint64_t r1 = run_va + k64K;
+    const uint64_t r2 = run_va + 2 * k64K;
+    const uint64_t r3 = run_va + 3 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&r0, 1, &pfn[20]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&r2, 1, &pfn[40]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&r3, 1, &pfn[41]) == 1);
+    std::vector<uint8_t> p0(k64K, 0x11u), p1(k64K, 0x22u), p2(k64K, 0x33u), p3(k64K, 0x44u);
+    CHECK(gw::copy_to_guest(r0, p0.data(), k64K));
+    CHECK(gw::copy_to_guest(r2, p2.data(), k64K));
+    CHECK(gw::copy_to_guest(r3, p3.data(), k64K));
+
+    // Bridge slot 1: merges r0 + r1 + r2 + r3 into one contiguous 4-page CompactSlab span!
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&r1, 1, &pfn[30]) == 1);
+    CHECK(gw::copy_to_guest(r1, p1.data(), k64K));
+    CHECK(xmem_compact_slab_bytes_for_testing() > 0);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+
+    // Every frame of the relocated run must be host-contiguous AND strictly below `pool_va`.
+    const uint8_t* h0 = static_cast<const uint8_t*>(gw::slot_host(r0));
+    CHECK(h0 != nullptr);
+    for (uint64_t i = 0; i < 4; ++i) {
+        const uint8_t* hi = static_cast<const uint8_t*>(gw::slot_host(run_va + i * k64K));
+        CHECK(hi == h0 + i * k64K);
+        CHECK(reinterpret_cast<uint64_t>(hi) - arena().guest_base() < pool_va);
+    }
+
+    // Verify all 4 pages' bytes survived relocation intact.
+    std::vector<uint8_t> got(k64K, 0);
+    CHECK(gw::copy_from_guest(got.data(), r0, k64K) && got == p0);
+    CHECK(gw::copy_from_guest(got.data(), r1, k64K) && got == p1);
+    CHECK(gw::copy_from_guest(got.data(), r2, k64K) && got == p2);
+    CHECK(gw::copy_from_guest(got.data(), r3, k64K) && got == p3);
+
+    // Map a physical page into the mirrored 2nd CPU window, write bytes, and unmap it:
+    // unmap_slot must NOT touch the uncommitted deferred pool view; bytes save to store cleanly.
+    const uint64_t m_va = reinterpret_cast<uint64_t>(gpu_buf_win) - arena().guest_base();
+    CHECK(pg6_xbox_XMemMapPhysicalPages(gpu_buf_win, 1, &pfn[55]) == gpu_buf_win);
+    std::vector<uint8_t> m_pat(k64K, 0x9Du);
+    CHECK(gw::copy_to_guest(m_va, m_pat.data(), k64K));
+    const uint64_t unmap_zero = 0;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&m_va, 1, &unmap_zero) == 1);
+    // Remap pfn[55] into the translated window and confirm its bytes survived via store!
+    const uint64_t check_va = W + 120 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&check_va, 1, &pfn[55]) == 1);
+    CHECK(gw::copy_from_guest(got.data(), check_va, k64K) && got == m_pat);
+
+    // Freeing the deferred pool view while translated-window slots are still live must evacuate
+    // CompactSlab pages to GuestHeap stores, retarget live window slots, and release all slabs.
+    CHECK(xmem_virtual_free(pool));
+    CHECK(xmem_compact_slab_bytes_for_testing() == 0);
+    CHECK(gw::copy_from_guest(got.data(), r0, k64K) && got == p0);
+    CHECK(gw::copy_from_guest(got.data(), r1, k64K) && got == p1);
+    CHECK(gw::copy_from_guest(got.data(), r2, k64K) && got == p2);
+    CHECK(gw::copy_from_guest(got.data(), r3, k64K) && got == p3);
+    CHECK(gw::copy_from_guest(got.data(), iso_a, k64K) && got == pat_a);
+    CHECK(gw::copy_from_guest(got.data(), iso_b, k64K) && got == pat_b);
+
+    gw::set_contiguous_runs_required(false);
+    CHECK(xmem_virtual_free(gpu_buf_win));
+    CHECK(xmem_virtual_free(cpu));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn.data()) == 1);
+    arena().set_top_down_uncommitted(prev_td, prev_min);
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
+// Memory PR 2: epoch reclamation of retired GuestHeap stores + periodic empty-segment reclaim.
+// Repeatedly retires hundreds of GuestHeap stores during run relocations under concurrent readers
+// and verifies retired_stores stays bounded, active reclamation happens, and zero torn reads occur.
+void test_xmem_retired_store_reclamation_bounded_and_safe() {
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    gw::set_contiguous_runs_required(true, &record_violation);
+    g_violation = 0;
+
+    xmem_set_defer_pool_view_commit_for_testing(true);
+
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* pool = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kWindowType, 0x23u, kCpuProtect);
+    CHECK(cpu != nullptr && pool != nullptr);
+
+    constexpr size_t kPool = 400;
+    size_t count = kPool;
+    std::vector<uint64_t> pfn(kPool, 0);
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn.data()) == 1 && count == kPool);
+    CHECK(pg6_xbox_XMemMapPhysicalPages(pool, kPool, pfn.data()) == pool);
+
+    // Set up a stable slot that we periodically relocate while a reader scans it, plus churn slots
+    // that map isolated pages (allocating GuestHeap stores), merge into 2-page runs (retiring the
+    // isolated store into st.retired_stores!), and unmap so epoch advances and stores reclaim.
+    const uint64_t stable_va = W + 8 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&stable_va, 1, &pfn[0]) == 1);
+    std::vector<uint8_t> stable_pat(k64K, 0x5Cu);
+    CHECK(gw::copy_to_guest(stable_va, stable_pat.data(), k64K));
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reader_errors{0};
+    std::atomic<uint64_t> reader_scans{0};
+    std::thread reader([&] {
+        std::vector<uint8_t> buf(k64K);
+        while (!stop.load(std::memory_order_acquire)) {
+            if (gw::copy_from_guest(buf.data(), stable_va, k64K)) {
+                if (buf[0] != 0x5Cu || buf[k64K - 1] != 0x5Cu) {
+                    reader_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                reader_scans.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    const uint64_t unmap_two[2] = {0, 0};
+    for (int iter = 0; iter < 180; ++iter) {
+        const size_t p_idx = 2 + static_cast<size_t>(iter) * 2;
+        const uint64_t slot0 = W + (32 + static_cast<uint64_t>(iter % 16) * 4) * k64K;
+        const uint64_t slot1 = slot0 + k64K;
+        // Map slot1 first -> allocates a GuestHeap store at S. Write non-zero bytes.
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slot1, 1, &pfn[p_idx]) == 1);
+        const uint8_t tag = static_cast<uint8_t>(1 + (iter & 0x7Fu));
+        uint8_t word[8];
+        std::memset(word, tag, sizeof(word));
+        CHECK(gw::copy_to_guest(slot1, word, sizeof(word)));
+        // Map slot0 (left of slot1) -> its store lands at S + 64 KiB (not S - 64 KiB), so
+        // keep_window_run_locked deterministically relocates [slot0, slot1] into CompactSlab and
+        // retires slot1's live GuestHeap store into st.retired_stores!
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slot0, 1, &pfn[p_idx + 1]) == 1);
+        uint8_t got[8] = {};
+        CHECK(gw::copy_from_guest(got, slot1, sizeof(got)) && std::memcmp(got, word, sizeof(word)) == 0);
+        // Unmap both slots -> advances retire_epoch and makes slot1 unmapped for safe reclamation.
+        const uint64_t both[2] = {slot0, slot1};
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(both, 2, unmap_two) == 1);
+    }
+
+    stop.store(true, std::memory_order_release);
+    reader.join();
+
+    CHECK(reader_errors.load() == 0);
+    CHECK(reader_scans.load() > 0);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    // Retired stores were actively reclaimed and stayed strictly bounded (never leaked permanently).
+    CHECK(xmem_retired_stores_reclaimed_for_testing() >= 150);
+    CHECK(xmem_retired_store_count_for_testing() <= 32);
+
+    gw::set_contiguous_runs_required(false);
+    CHECK(xmem_virtual_free(pool));
+    CHECK(xmem_virtual_free(cpu));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn.data()) == 1);
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
 int main() {
     std::printf("test_guest_window\n");
     test_table_translation_and_copies();
@@ -2889,6 +3118,8 @@ int main() {
     test_slot_index_stress_and_parity();
     test_string_window_fast_path_and_bounce();
     test_numeric_string_window_and_perf();
+    test_xmem_deferred_pool_view_compact_slabs_and_evacuation();
+    test_xmem_retired_store_reclamation_bounded_and_safe();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_window: %d failure(s)\n", g_failures);
         return 1;

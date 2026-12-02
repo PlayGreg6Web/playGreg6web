@@ -1874,6 +1874,162 @@ void test_rw_lock_chunk_counters_and_arena_reuse() {
     }
 }
 
+// Memory PR 2: Wasm64 linear-memory compaction — uncommitted reservations (reserve-only /
+// placeholders / explicit kMemTopDown) placed top-down from the upper end of the arena while
+// committed allocations stay strictly bottom-up, honoring min_size threshold, fixed hints,
+// subsequent commit/decommit, placeholder split/replace/coalesce, shared_zone bounds, and reuse.
+void test_top_down_uncommitted_placement() {
+    constexpr uint64_t gran = kAllocationGranularity;
+
+    // 1. Bottom-up committed vs top-down uncommitted & placeholders, commit-in-place, reuse, exhaustion.
+    {
+        constexpr uint64_t kSlots = 64;
+        VirtualMemoryArena arena(kDefaultArenaBase, kSlots * gran);
+        CHECK(arena.valid());
+#ifndef __EMSCRIPTEN__
+        CHECK(!arena.top_down_uncommitted());
+#endif
+        arena.set_top_down_uncommitted(true, 0);
+        CHECK(arena.top_down_uncommitted());
+        CHECK(arena.top_down_uncommitted_min_size() == 0);
+
+        const uint64_t space_end = arena.space_base() + arena.space_size();
+
+        // First committed allocation goes to the very bottom.
+        const uint64_t c0 =
+            arena.virtual_alloc(0, 2 * gran, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+        CHECK(c0 == kDefaultArenaBase);
+
+        // Uncommitted reserve goes to the very top, 64 KiB aligned.
+        const uint64_t u0 = arena.virtual_alloc(0, 4 * gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(u0 == space_end - 4 * gran);
+        CHECK((u0 % gran) == 0);
+
+        // Uncommitted placeholder goes directly below u0.
+        const uint64_t ph0 = arena.virtual_alloc(0, 4 * gran, kMemReserve | kMemReservePlaceholder,
+                                                 PageProtect::NoAccess);
+        CHECK(ph0 == u0 - 4 * gran);
+
+        // Subsequent committed allocation STILL packs bottom-up right above c0 (never above u0/ph0).
+        const uint64_t c1 =
+            arena.virtual_alloc(0, 3 * gran, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+        CHECK(c1 == c0 + 2 * gran);
+        CHECK(c1 + 3 * gran < ph0);
+
+        // Fixed hint address is honored verbatim even with top-down enabled.
+        const uint64_t hinted_va = kDefaultArenaBase + 10 * gran;
+        const uint64_t h0 =
+            arena.virtual_alloc(hinted_va, 2 * gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(h0 == hinted_va);
+
+        // Commit/write/read/decommit/recommit on a previously top-down reserved region works seamlessly.
+        CHECK(arena.commit(u0 + gran, gran, PageProtect::ReadWrite));
+        const uint32_t magic = 0xCAFEBABEu;
+        CHECK(arena.write(u0 + gran, &magic, sizeof(magic)));
+        uint32_t read_back = 0;
+        CHECK(arena.read(u0 + gran, &read_back, sizeof(read_back)) && read_back == magic);
+        CHECK(arena.decommit(u0 + gran, gran));
+        CHECK(arena.commit(u0 + gran, gran, PageProtect::ReadWrite));
+        CHECK(arena.read(u0 + gran, &read_back, sizeof(read_back)) && read_back == 0);
+
+        // Placeholder split, replace-with-commit, and coalesce work seamlessly on top-down placeholders.
+        CHECK(arena.virtual_free(ph0, 2 * gran, kMemRelease | kMemPreservePlaceholder));
+        const uint64_t repl = arena.virtual_alloc(
+            ph0, 2 * gran, kMemReserve | kMemCommit | kMemReplacePlaceholder, PageProtect::ReadWrite);
+        CHECK(repl == ph0);
+        CHECK(arena.write(ph0, &magic, sizeof(magic)));
+        CHECK(arena.virtual_free(ph0, 2 * gran, kMemRelease | kMemPreservePlaceholder));
+        CHECK(arena.virtual_free(ph0, 4 * gran, kMemRelease | kMemCoalescePlaceholders));
+        CHECK(arena.virtual_free(ph0, 0, kMemRelease));
+
+        // Freeing u0 frees the highest slot; next top-down reserve reuses the very top.
+        CHECK(arena.release(u0));
+        const uint64_t u1 = arena.virtual_alloc(0, 2 * gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(u1 == space_end - 2 * gran);
+
+        // Invalid flag combinations with kMemTopDown are rejected.
+        CHECK(arena.virtual_alloc(0, gran, kMemTopDown, PageProtect::ReadWrite) == 0);
+        CHECK(arena.virtual_alloc(c0, gran, kMemReset | kMemTopDown, PageProtect::NoAccess) == 0);
+
+        CHECK(arena.release(u1));
+        CHECK(arena.release(h0));
+        CHECK(arena.release(c1));
+        CHECK(arena.release(c0));
+        CHECK(arena.reservation_count() == 0);
+        CHECK(arena.committed_bytes() == 0);
+    }
+
+    // 2. min_size threshold + explicit kMemTopDown override + shared_zone boundary.
+    {
+        constexpr uint64_t kTotalSlots = 40;
+        constexpr uint64_t kSharedSlots = 8;
+        VirtualMemoryArena arena(kDefaultArenaBase, kTotalSlots * gran, ArenaPlacement::Anywhere,
+                                 kSharedSlots * gran);
+        CHECK(arena.valid());
+        const uint64_t normal_end =
+            arena.has_shared_zone() ? (arena.space_base() + (kTotalSlots - kSharedSlots) * gran)
+                                    : (arena.space_base() + kTotalSlots * gran);
+
+        // With min_size = 4*gran: smaller reserves stay bottom-up, >= 4*gran go top-down.
+        arena.set_top_down_uncommitted(true, 4 * gran);
+        const uint64_t small_res = arena.virtual_alloc(0, 2 * gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(small_res == kDefaultArenaBase);
+        const uint64_t large_res = arena.virtual_alloc(0, 4 * gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(large_res == normal_end - 4 * gran);
+
+        // Explicit kMemTopDown works even below min_size and even when auto top-down is disabled.
+        arena.set_top_down_uncommitted(false, 0);
+        const uint64_t explicit_td =
+            arena.virtual_alloc(0, gran, kMemReserve | kMemTopDown, PageProtect::NoAccess);
+        CHECK(explicit_td == large_res - gran);
+
+        // Direct reserve(..., /*top_down=*/false) stays bottom-up; top_down=true goes top-down.
+        const uint64_t direct_bu = arena.reserve(0, gran, PageProtect::NoAccess, /*top_down=*/false);
+        CHECK(direct_bu == small_res + 2 * gran);
+        const uint64_t direct_td = arena.reserve(0, gran, PageProtect::NoAccess, /*top_down=*/true);
+        CHECK(direct_td == explicit_td - gran);
+
+        CHECK(arena.release(direct_td));
+        CHECK(arena.release(direct_bu));
+        CHECK(arena.release(explicit_td));
+        CHECK(arena.release(large_res));
+        CHECK(arena.release(small_res));
+        CHECK(arena.reservation_count() == 0);
+    }
+
+    // 3. Exhaustion and meeting in the middle (bottom-up committed + top-down uncommitted).
+    {
+        constexpr uint64_t kSlots = 16;
+        VirtualMemoryArena arena(kDefaultArenaBase, kSlots * gran);
+        CHECK(arena.valid());
+        arena.set_top_down_uncommitted(true, 0);
+
+        std::vector<uint64_t> committed_vas;
+        std::vector<uint64_t> reserved_vas;
+        for (int i = 0; i < 8; ++i) {
+            const uint64_t c =
+                arena.virtual_alloc(0, gran, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+            const uint64_t r = arena.virtual_alloc(0, gran, kMemReserve, PageProtect::NoAccess);
+            CHECK(c == kDefaultArenaBase + static_cast<uint64_t>(i) * gran);
+            CHECK(r == kDefaultArenaBase + (kSlots - 1 - static_cast<uint64_t>(i)) * gran);
+            committed_vas.push_back(c);
+            reserved_vas.push_back(r);
+        }
+        // Arena is completely full: both bottom-up and top-down fail cleanly.
+        CHECK(arena.virtual_alloc(0, gran, kMemReserve | kMemCommit, PageProtect::ReadWrite) == 0);
+        CHECK(arena.virtual_alloc(0, gran, kMemReserve, PageProtect::NoAccess) == 0);
+        // Freeing one slot in the middle lets either direction claim it cleanly.
+        CHECK(arena.release(reserved_vas.back()));
+        reserved_vas.pop_back();
+        const uint64_t reuse = arena.virtual_alloc(0, gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(reuse == kDefaultArenaBase + 8 * gran);
+        CHECK(arena.release(reuse));
+        for (uint64_t va : committed_vas) CHECK(arena.release(va));
+        for (uint64_t va : reserved_vas) CHECK(arena.release(va));
+        CHECK(arena.reservation_count() == 0);
+    }
+}
+
 int main() {
     std::printf("test_vmem_contiguous\n");
     test_translation_and_contiguity();
@@ -1900,6 +2056,7 @@ int main() {
     test_lazy_commit_savings_and_first_touch();
     test_lazy_commit_concurrent_stress();
     test_rw_lock_chunk_counters_and_arena_reuse();
+    test_top_down_uncommitted_placement();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_vmem_contiguous: %d failure(s)\n", g_failures);
         return 1;

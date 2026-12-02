@@ -389,9 +389,11 @@ uint64_t GuestHeap::reserve_large(uint64_t size, uint64_t alignment) {
     if (alignment <= kAllocationGranularity) {
         return arena_alloc(arena_, 0, rounded);
     }
-    // Alignment above the reservation granularity: find an aligned hole and take it exactly.
+    // Alignment above the reservation granularity: find an aligned hole bottom-up (committed large
+    // heap blocks must stay at the low end of Wasm64 linear memory) and take it exactly.
     for (int attempt = 0; attempt < 8; ++attempt) {
-        const uint64_t probe = arena_.reserve(0, rounded + alignment, PageProtect::NoAccess);
+        const uint64_t probe =
+            arena_.reserve(0, rounded + alignment, PageProtect::NoAccess, /*top_down=*/false);
         if (probe == 0) {
             return 0;
         }

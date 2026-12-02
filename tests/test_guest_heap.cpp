@@ -1161,6 +1161,64 @@ void test_flat_map_churn_and_unlocked_zero_concurrency() {
     CHECK(arena.committed_bytes() == 0);
 }
 
+// Memory PR 2: over-aligned large GuestHeap blocks (> 64 KiB alignment) must probe bottom-up even
+// when top_down_uncommitted is enabled on the arena, so committed heap blocks never jump to the
+// top of Wasm64 linear memory; freeing 64 KiB store-sized blocks + reclaim_empty_segments returns
+// empty segments to the arena cleanly.
+void test_large_aligned_bottom_up_and_segment_reclaim() {
+    VirtualMemoryArena arena(kDefaultArenaBase, 64 * kMiB, ArenaPlacement::Anywhere);
+    CHECK(arena.valid());
+    arena.set_top_down_uncommitted(true, 0);
+
+    // Put a 16 MiB uncommitted reservation at the top of the arena.
+    const uint64_t top_uncommitted =
+        arena.virtual_alloc(0, 16 * kMiB, kMemReserve, PageProtect::NoAccess);
+    CHECK(top_uncommitted == arena.space_base() + 48 * kMiB);
+
+    GuestHeap heap(arena);
+    // Over-aligned large blocks (256 KiB and 2 MiB alignment) must land bottom-up, well below
+    // `top_uncommitted`.
+    const uint64_t a256k = heap.alloc(256 * kKiB, 256 * kKiB, HeapFamily::XMem, kHeapZeroMemory);
+    CHECK(a256k != 0 && (a256k & ((256 * kKiB) - 1)) == 0);
+    CHECK(a256k + 256 * kKiB < top_uncommitted);
+    CHECK(a256k < arena.space_base() + 8 * kMiB);
+
+    const uint64_t a2m = heap.alloc(256 * kKiB, 2 * kMiB, HeapFamily::XMem, kHeapZeroMemory);
+    CHECK(a2m != 0 && (a2m & ((2 * kMiB) - 1)) == 0);
+    CHECK(a2m + 256 * kKiB < top_uncommitted);
+    CHECK(a2m < arena.space_base() + 8 * kMiB);
+
+    std::memset(heap.to_host(a256k), 0xA5, 256 * kKiB);
+    std::memset(heap.to_host(a2m), 0x5A, 256 * kKiB);
+    CHECK(heap.to_host(a256k)[256 * kKiB - 1] == 0xA5);
+    CHECK(heap.to_host(a2m)[256 * kKiB - 1] == 0x5A);
+    CHECK(heap.free(a256k));
+    CHECK(heap.free(a2m));
+
+    // Churn 64 KiB store-sized blocks across multiple 2 MiB segments, free them, and reclaim.
+    std::vector<uint64_t> stores;
+    for (int i = 0; i < 96; ++i) {
+        const uint64_t va = heap.alloc(64 * kKiB, 64 * kKiB, HeapFamily::XMem);
+        CHECK(va != 0 && va + 64 * kKiB < top_uncommitted);
+        stores.push_back(va);
+    }
+    const GuestHeapStats peak = heap.stats();
+    CHECK(peak.active_segments >= 3);
+    for (uint64_t va : stores) {
+        CHECK(heap.free(va));
+    }
+    const uint64_t reclaimed = heap.reclaim_empty_segments();
+    CHECK(reclaimed >= 2 * kMiB);
+    const GuestHeapStats after = heap.stats();
+    CHECK(after.active_segments == 0);
+    CHECK(after.segments_reclaimed >= 3);
+    CHECK(after.reclaimed_bytes >= 6 * kMiB);
+    CHECK(after.committed_bytes == 0);
+    CHECK(arena.committed_bytes() == 0);
+
+    CHECK(arena.release(top_uncommitted));
+}
+
 }  // namespace
 
 int main() {
@@ -1169,6 +1227,7 @@ int main() {
     test_core_on_offset_arena();
     test_city_block_churn_and_reclaim();
     test_flat_map_churn_and_unlocked_zero_concurrency();
+    test_large_aligned_bottom_up_and_segment_reclaim();
     test_crt_family();
     test_crt_on_offset_arena();
     test_xmem_attributes_and_family();

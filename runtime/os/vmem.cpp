@@ -718,10 +718,39 @@ uint64_t VirtualMemoryArena::find_free_va_locked(uint64_t granularity_size) {
     return candidate;
 }
 
+uint64_t VirtualMemoryArena::find_free_va_top_down_locked(uint64_t granularity_size) const {
+    const uint64_t space_end = shared_zone_size_ != 0 ? shared_zone_base_ : space_base_ + space_size_;
+    if (granularity_size == 0 || space_end < space_base_ || granularity_size > space_end - space_base_) {
+        return 0;
+    }
+    uint64_t gap_end = space_end;
+    size_t idx = reservations_.size();
+    if (shared_zone_size_ != 0) {
+        auto it = std::lower_bound(res_bases_.begin(), res_bases_.end(), space_end);
+        idx = static_cast<size_t>(it - res_bases_.begin());
+    }
+    while (idx > 0) {
+        --idx;
+        const Reservation& res = *reservations_[idx];
+        const uint64_t res_end = res.base + res.granularity_size;
+        if (res_end < gap_end && gap_end - res_end >= granularity_size) {
+            return gap_end - granularity_size;
+        }
+        if (res.base < gap_end) {
+            gap_end = res.base;
+        }
+    }
+    if (gap_end >= space_base_ && gap_end - space_base_ >= granularity_size) {
+        return gap_end - granularity_size;
+    }
+    return 0;  // address space exhausted
+}
+
 uint64_t VirtualMemoryArena::reserve_locked(uint64_t hint_addr,
                                             uint64_t size,
                                             PageProtect allocation_protect,
-                                            bool placeholder) {
+                                            bool placeholder,
+                                            bool top_down) {
     if (size == 0 || !is_valid_protect(allocation_protect) || !valid()) {
         return 0;
     }
@@ -768,7 +797,7 @@ uint64_t VirtualMemoryArena::reserve_locked(uint64_t hint_addr,
         if (!align_up_checked(res_size, kAllocationGranularity, gran_size)) {
             return 0;
         }
-        base = find_free_va_locked(gran_size);
+        base = top_down ? find_free_va_top_down_locked(gran_size) : find_free_va_locked(gran_size);
         if (base == 0) {
             return 0;
         }
@@ -1255,11 +1284,25 @@ bool VirtualMemoryArena::is_shared(uint64_t va) const {
 
 uint64_t VirtualMemoryArena::reserve(uint64_t hint_addr,
                                      uint64_t size,
-                                     PageProtect allocation_protect) {
+                                     PageProtect allocation_protect,
+                                     bool top_down) {
     ExclusiveLockGuard lock(*this);
-    const uint64_t base = reserve_locked(hint_addr, size, allocation_protect);
+    const uint64_t base = reserve_locked(hint_addr, size, allocation_protect, /*placeholder=*/false, top_down);
     notify(*this, ArenaEvent::Reserve, base != 0 ? base : hint_addr, size, allocation_protect, base != 0);
     return base;
+}
+
+void VirtualMemoryArena::set_top_down_uncommitted(bool enabled, uint64_t min_size) {
+    top_down_uncommitted_min_size_.store(min_size, std::memory_order_release);
+    top_down_uncommitted_.store(enabled, std::memory_order_release);
+}
+
+bool VirtualMemoryArena::top_down_uncommitted() const {
+    return top_down_uncommitted_.load(std::memory_order_acquire);
+}
+
+uint64_t VirtualMemoryArena::top_down_uncommitted_min_size() const {
+    return top_down_uncommitted_min_size_.load(std::memory_order_acquire);
 }
 
 bool VirtualMemoryArena::commit(uint64_t addr, uint64_t size, PageProtect protect, uint64_t* newly_committed) {
@@ -1424,8 +1467,10 @@ uint64_t VirtualMemoryArena::virtual_alloc(uint64_t addr,
                                            uint32_t alloc_type,
                                            PageProtect protect) {
     constexpr uint32_t kAllowed = kMemReserve | kMemCommit | kMemReservePlaceholder |
-                                  kMemReplacePlaceholder | kMemReset | kMemResetUndo;
-    if (size == 0 || alloc_type == 0 || (alloc_type & ~kAllowed) != 0) {
+                                  kMemReplacePlaceholder | kMemReset | kMemResetUndo | kMemTopDown;
+    const bool want_top_down = (alloc_type & kMemTopDown) != 0;
+    const uint32_t effective_type = alloc_type & ~kMemTopDown;
+    if (size == 0 || effective_type == 0 || (alloc_type & ~kAllowed) != 0) {
         return 0;
     }
     if (!is_valid_protect(protect)) {
@@ -1485,19 +1530,24 @@ uint64_t VirtualMemoryArena::virtual_alloc(uint64_t addr,
         return ok ? start : 0;
     }
 
-    if ((alloc_type & kMemReservePlaceholder) != 0) {
+    const bool auto_top_down =
+        top_down_uncommitted_.load(std::memory_order_acquire) &&
+        size >= top_down_uncommitted_min_size_.load(std::memory_order_acquire);
+
+    if ((effective_type & kMemReservePlaceholder) != 0) {
         // A new placeholder: reserve only, no access, allocation-granularity aligned.
-        if (alloc_type != (kMemReserve | kMemReservePlaceholder) || protect != PageProtect::NoAccess ||
+        if (effective_type != (kMemReserve | kMemReservePlaceholder) || protect != PageProtect::NoAccess ||
             (addr % kAllocationGranularity) != 0 || (size % kAllocationGranularity) != 0) {
             return 0;
         }
-        const uint64_t base = reserve_locked(addr, size, protect, /*placeholder=*/true);
+        const bool top_down = want_top_down || auto_top_down;
+        const uint64_t base = reserve_locked(addr, size, protect, /*placeholder=*/true, top_down);
         notify(*this, ArenaEvent::Reserve, base != 0 ? base : addr, size, protect, base != 0);
         return base;
     }
-    if ((alloc_type & kMemReplacePlaceholder) != 0) {
+    if ((effective_type & kMemReplacePlaceholder) != 0) {
         // Exactly one placeholder becomes a normal reservation (address space is unchanged).
-        if ((alloc_type & kMemReserve) == 0 || addr == 0) {
+        if ((effective_type & kMemReserve) == 0 || addr == 0) {
             return 0;
         }
         const size_t idx = find_exact_reservation_index_locked(addr);
@@ -1508,7 +1558,7 @@ uint64_t VirtualMemoryArena::virtual_alloc(uint64_t addr,
         res.placeholder = false;
         res.replaced_placeholder = true;
         res.allocation_protect = protect;
-        if ((alloc_type & kMemCommit) != 0) {
+        if ((effective_type & kMemCommit) != 0) {
             const bool ok = commit_locked(addr, size, protect);
             notify(*this, ArenaEvent::Commit, addr, size, protect, ok);
             if (!ok) {
@@ -1521,11 +1571,12 @@ uint64_t VirtualMemoryArena::virtual_alloc(uint64_t addr,
         return addr;
     }
 
-    const bool do_reserve = (alloc_type & kMemReserve) != 0 || addr == 0;
-    const bool do_commit = (alloc_type & kMemCommit) != 0;
+    const bool do_reserve = (effective_type & kMemReserve) != 0 || addr == 0;
+    const bool do_commit = (effective_type & kMemCommit) != 0;
 
     if (do_reserve) {
-        const uint64_t base = reserve_locked(addr, size, protect);
+        const bool top_down = want_top_down || (!do_commit && auto_top_down);
+        const uint64_t base = reserve_locked(addr, size, protect, /*placeholder=*/false, top_down);
         notify(*this, ArenaEvent::Reserve, base != 0 ? base : addr, size, protect, base != 0);
         if (base == 0) {
             return 0;
