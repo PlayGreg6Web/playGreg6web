@@ -736,7 +736,7 @@ test('#2419/#663 executePresentRenderDraw promotes skipped pending render pipeli
   proc.destroy();
 });
 
-test('#2419/#663 render draw fallback calls promote(id, "critical", "render") and compute dispatch calls promote(id, 20, "compute")', () => {
+test('#2419/#663 render draw and compute dispatch both promote pending pipelines to DEMAND/CRITICAL', () => {
   const promoteCalls = [];
   const mock = createMockWebGpu();
   const customCache = {
@@ -777,7 +777,7 @@ test('#2419/#663 render draw fallback calls promote(id, "critical", "render") an
 
   assert.deepEqual(promoteCalls, [
     { id: 301, priority: 'critical', kind: 'render' },
-    { id: 302, priority: 20, kind: 'compute' },
+    { id: 302, priority: 'critical', kind: 'compute' },
   ]);
 
   // Also verify direct wgpu_pass_dispatch.executePresentRenderDraw path (without render_state_packets pre-pass).
@@ -806,7 +806,7 @@ test('#2419/#663 render draw fallback calls promote(id, "critical", "render") an
   assert.equal(directProc._pendingAsyncPipelineSkips, 2, 'Direct pass dispatch increments _pendingAsyncPipelineSkips');
   assert.deepEqual(directPromoteCalls, [
     { id: 401, priority: 'critical', kind: 'render' },
-    { id: 402, priority: 20, kind: 'compute' },
+    { id: 402, priority: 'critical', kind: 'compute' },
   ]);
 
   directProc.destroy();

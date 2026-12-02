@@ -750,9 +750,12 @@ function isFairComputeJob(job) {
   return (
     !job.isMegaShader &&
     job.kind === PIPELINE_KIND.COMPUTE &&
-    job.priority >= DEFAULT_PIPELINE_PRIORITY.compute &&
-    job.priority < DEFAULT_PIPELINE_PRIORITY.render
+    job.priority >= DEFAULT_PIPELINE_PRIORITY.compute
   );
+}
+
+function isDemandFairComputeJob(job) {
+  return isFairComputeJob(job) && isDemandJob(job);
 }
 
 function normalizeFairRenderQuota(value) {
@@ -912,6 +915,7 @@ class AsyncPipelineCache {
     this._queuedLaneCounts = createEmptyLaneCounts();
     this._queuedTierCounts = createEmptyTierCounts();
     this._queuedFairComputeCount = 0;
+    this._queuedDemandFairComputeCount = 0;
     this._queuedMegaCount = 0;
     this._queuedDemandCount = 0;
     this._consecutiveRenderDispatches = 0;
@@ -1449,6 +1453,7 @@ class AsyncPipelineCache {
     this._queuedLaneCounts = createEmptyLaneCounts();
     this._queuedTierCounts = createEmptyTierCounts();
     this._queuedFairComputeCount = 0;
+    this._queuedDemandFairComputeCount = 0;
     this._queuedMegaCount = 0;
     this._queuedDemandCount = 0;
     this._consecutiveRenderDispatches = 0;
@@ -2104,6 +2109,9 @@ class AsyncPipelineCache {
     if (isFairComputeJob(top) && this._queuedFairComputeCount > 0) {
       this._queuedFairComputeCount -= 1;
     }
+    if (isDemandFairComputeJob(top) && this._queuedDemandFairComputeCount > 0) {
+      this._queuedDemandFairComputeCount -= 1;
+    }
     if (top.isMegaShader && this._queuedMegaCount > 0) {
       this._queuedMegaCount -= 1;
     }
@@ -2136,6 +2144,9 @@ class AsyncPipelineCache {
     if (isFairComputeJob(job) && this._queuedFairComputeCount > 0) {
       this._queuedFairComputeCount -= 1;
     }
+    if (isDemandFairComputeJob(job) && this._queuedDemandFairComputeCount > 0) {
+      this._queuedDemandFairComputeCount -= 1;
+    }
     if (job.isMegaShader && this._queuedMegaCount > 0) {
       this._queuedMegaCount -= 1;
     }
@@ -2158,6 +2169,9 @@ class AsyncPipelineCache {
     if (isFairComputeJob(job)) {
       this._queuedFairComputeCount += 1;
     }
+    if (isDemandFairComputeJob(job)) {
+      this._queuedDemandFairComputeCount += 1;
+    }
     if (job.isMegaShader) {
       this._queuedMegaCount += 1;
     }
@@ -2178,21 +2192,27 @@ class AsyncPipelineCache {
   _markQueuedJobDrawn(job) {
     if (!job || job.drawn === true) return;
     const wasDemand = isDemandJob(job);
+    const wasDemandFairCompute = isDemandFairComputeJob(job);
     job.drawn = true;
     if (
-      !wasDemand &&
       !job.started &&
       job._heapIndex >= 0 &&
       job._heapIndex < this._queue.length &&
       this._queue[job._heapIndex] === job
     ) {
-      this._queuedDemandCount += 1;
+      if (!wasDemand) {
+        this._queuedDemandCount += 1;
+      }
+      if (!wasDemandFairCompute && isDemandFairComputeJob(job)) {
+        this._queuedDemandFairComputeCount += 1;
+      }
     }
   }
 
   _markQueuedJobMega(job, wgslBytes) {
     if (!job || job.started || job.isMegaShader) return;
     const wasFairCompute = isFairComputeJob(job);
+    const wasDemandFairCompute = isDemandFairComputeJob(job);
     job.isMegaShader = true;
     if (wgslBytes !== null) {
       job.wgslBytes = wgslBytes;
@@ -2202,6 +2222,9 @@ class AsyncPipelineCache {
       if (wasFairCompute && this._queuedFairComputeCount > 0) {
         this._queuedFairComputeCount -= 1;
       }
+      if (wasDemandFairCompute && this._queuedDemandFairComputeCount > 0) {
+        this._queuedDemandFairComputeCount -= 1;
+      }
     }
   }
 
@@ -2210,6 +2233,7 @@ class AsyncPipelineCache {
     const currentIndex = job._heapIndex;
     if (currentIndex < 0 || currentIndex >= this._queue.length || this._queue[currentIndex] !== job) return false;
     const wasFairCompute = isFairComputeJob(job);
+    const wasDemandFairCompute = isDemandFairComputeJob(job);
     const wasDemand = isDemandJob(job);
     this._trackQueuedPriorityRemove(job.priority);
     job.priority = newPriority;
@@ -2218,6 +2242,11 @@ class AsyncPipelineCache {
     if (wasFairCompute !== isNowFairCompute) {
       this._queuedFairComputeCount += isNowFairCompute ? 1 : -1;
       if (this._queuedFairComputeCount < 0) this._queuedFairComputeCount = 0;
+    }
+    const isNowDemandFairCompute = isDemandFairComputeJob(job);
+    if (wasDemandFairCompute !== isNowDemandFairCompute) {
+      this._queuedDemandFairComputeCount += isNowDemandFairCompute ? 1 : -1;
+      if (this._queuedDemandFairComputeCount < 0) this._queuedDemandFairComputeCount = 0;
     }
     const isNowDemand = isDemandJob(job);
     if (wasDemand !== isNowDemand) {
@@ -2230,7 +2259,17 @@ class AsyncPipelineCache {
     return true;
   }
 
-  _pickFairComputeCandidate(heap) {
+  _hasEligibleFairComputeForRenderPriority(renderPriority) {
+    if (renderPriority > DEFAULT_PIPELINE_PRIORITY.render) {
+      return this._queuedDemandFairComputeCount > 0;
+    }
+    return this._queuedFairComputeCount > 0;
+  }
+
+  _pickFairComputeCandidate(heap, renderPriority = DEFAULT_PIPELINE_PRIORITY.render) {
+    const requireDemandCompute = renderPriority > DEFAULT_PIPELINE_PRIORITY.render;
+    if (requireDemandCompute && this._queuedDemandFairComputeCount <= 0) return null;
+    if (!requireDemandCompute && this._queuedFairComputeCount <= 0) return null;
     const quotaReached =
       this._maxConsecutiveRendersBeforeCompute > 0 &&
       this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute;
@@ -2241,6 +2280,7 @@ class AsyncPipelineCache {
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
       if (!isFairComputeJob(cand)) continue;
+      if (requireDemandCompute && !isDemandJob(cand)) continue;
       if (!quotaReached && (now - cand.enqueuedAtMs) < this._computeStarvationMs) {
         continue;
       }
@@ -2258,9 +2298,8 @@ class AsyncPipelineCache {
     } else if (
       !job.isMegaShader &&
       this.prioritizeGraphics &&
-      this._queuedFairComputeCount > 0 &&
       job.kind === PIPELINE_KIND.RENDER &&
-      job.priority <= DEFAULT_PIPELINE_PRIORITY.render
+      this._hasEligibleFairComputeForRenderPriority(job.priority)
     ) {
       this._consecutiveRenderDispatches += 1;
     }
@@ -2278,11 +2317,10 @@ class AsyncPipelineCache {
     if (bestNonMega === null) return null;
     if (
       this.prioritizeGraphics &&
-      this._queuedFairComputeCount > 0 &&
       bestNonMega.kind === PIPELINE_KIND.RENDER &&
-      bestNonMega.priority <= DEFAULT_PIPELINE_PRIORITY.render
+      this._hasEligibleFairComputeForRenderPriority(bestNonMega.priority)
     ) {
-      const bestCompute = this._pickFairComputeCandidate(heap);
+      const bestCompute = this._pickFairComputeCandidate(heap, bestNonMega.priority);
       if (bestCompute !== null) {
         this._removeQueuedJob(bestCompute);
         this._consecutiveRenderDispatches = 0;
@@ -2306,6 +2344,20 @@ class AsyncPipelineCache {
       }
     }
     if (bestDemand === null) return null;
+    if (
+      this.prioritizeGraphics &&
+      !bestDemand.isMegaShader &&
+      bestDemand.kind === PIPELINE_KIND.RENDER &&
+      this._hasEligibleFairComputeForRenderPriority(bestDemand.priority)
+    ) {
+      const bestCompute = this._pickFairComputeCandidate(heap, bestDemand.priority);
+      if (bestCompute !== null) {
+        this._removeQueuedJob(bestCompute);
+        this._consecutiveRenderDispatches = 0;
+        this._computeStarvationBoosts += 1;
+        return bestCompute;
+      }
+    }
     this._removeQueuedJob(bestDemand);
     this._updateFairRenderCounter(bestDemand);
     return bestDemand;
@@ -2350,9 +2402,9 @@ class AsyncPipelineCache {
         top &&
         !top.isMegaShader &&
         top.kind === PIPELINE_KIND.RENDER &&
-        top.priority <= DEFAULT_PIPELINE_PRIORITY.render
+        this._hasEligibleFairComputeForRenderPriority(top.priority)
       ) {
-        const bestCompute = this._pickFairComputeCandidate(heap);
+        const bestCompute = this._pickFairComputeCandidate(heap, top.priority);
         if (bestCompute !== null) {
           this._removeQueuedJob(bestCompute);
           this._consecutiveRenderDispatches = 0;

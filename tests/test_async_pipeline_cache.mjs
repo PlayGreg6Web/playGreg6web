@@ -1968,3 +1968,43 @@ test('AsyncPipelineCache: shouldDeferStart pauses compile starts during in-fligh
   assert.equal((await p2).status, PIPELINE_STATUS.READY);
   await cache.whenIdle();
 });
+
+test('#2419/#663: DEMAND/HIGH compute pipelines interleave every 4 DEMAND renders without starving behind 3D material bursts', async () => {
+  const dev = createManualDevice('demand-compute-fairness');
+  let now = 1000;
+  const cache = new AsyncPipelineCache({
+    device: dev,
+    maxConcurrentCompiles: 1,
+    prioritizeGraphics: true,
+    maxConsecutiveRendersBeforeCompute: 4,
+    computeStarvationMs: 10000, // isolate count quota
+    nowFn: () => now,
+  });
+
+  const pActive = cache.compileRenderPipeline('active', { label: 'active' });
+  const rPromises = [];
+  for (let i = 0; i < 10; i += 1) {
+    rPromises.push(cache.compileRenderPipeline(`r${i}`, { label: `r${i}` }));
+    cache.promoteOnDraw(`r${i}`, 'render');
+  }
+  const cDemand = cache.compileComputePipeline('c_demand', { label: 'c_demand' });
+  cache.promoteOnDraw('c_demand', 'compute');
+  const cHigh = cache.compileComputePipeline('c_high', { label: 'c_high' });
+  cache.promote('c_high', 20, 'compute');
+  const cNormal = cache.compileComputePipeline('c_normal', { label: 'c_normal' });
+
+  for (let i = 0; i < 14; i += 1) {
+    dev.calls[i].resolve();
+    await tick();
+  }
+  await Promise.all([pActive, ...rPromises, cDemand, cHigh, cNormal]);
+  await cache.whenIdle();
+
+  const labels = dev.calls.map((c) => c.descriptor.label);
+  assert.deepEqual(
+    labels,
+    ['active', 'r0', 'r1', 'r2', 'r3', 'c_demand', 'r4', 'r5', 'r6', 'r7', 'c_high', 'r8', 'r9', 'c_normal'],
+    'DEMAND and HIGH compute must interleave every 4 DEMAND renders, while NORMAL compute stays after DEMAND renders',
+  );
+  assert.equal(cache.getTelemetry().computeStarvationBoosts, 2);
+});

@@ -7293,15 +7293,14 @@
       if (!asyncCache) {
         return;
       }
-      if (kind === 'render') {
-        if (typeof asyncCache.promoteOnDraw === 'function') {
-          asyncCache.promoteOnDraw(pipelineId, 'render');
-        } else if (typeof asyncCache.promote === 'function') {
-          asyncCache.promote(pipelineId, 'critical', 'render');
-        }
+      const targetKind = kind === 'compute' ? 'compute' : 'render';
+      // Elevate actively-dispatched compute pipelines (deferred lighting, visibility buffer,
+      // tonemapping) to the same DEMAND/CRITICAL priority as actively-drawn render pipelines
+      // so 3D compute passes never starve behind hundreds of DEMAND material render pipelines.
+      if (typeof asyncCache.promoteOnDraw === 'function') {
+        asyncCache.promoteOnDraw(pipelineId, targetKind);
       } else if (typeof asyncCache.promote === 'function') {
-        // Elevate actively-dispatched compute to HIGH (20), strictly below CRITICAL render (100).
-        asyncCache.promote(pipelineId, 20, 'compute');
+        asyncCache.promote(pipelineId, 'critical', targetKind);
       }
     }
 

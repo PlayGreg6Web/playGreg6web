@@ -139,3 +139,44 @@ test('ranged mega-shaders (>= 256 KiB) serialize strictly and await getCompilati
   assert.equal(peakMega, 1, 'mega-shaders must never overlap in Dawn Tint parser');
   proc.destroy();
 });
+
+test('dequeueNextRangedShaderCompileJob interleaves non-mega compute shaders after 4 graphics shaders without promoting mega compute', () => {
+  const device = createMockDevice();
+  const proc = new WgpuCommandProcessor(device, createMockCtx(), {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    maxConcurrentShaderCompiles: 1,
+  });
+
+  // Populate queue directly to test pure dequeue order deterministically.
+  proc._rangedShaderCompileQueue = [];
+  for (let i = 0; i < 10; i += 1) {
+    proc._rangedShaderCompileQueue.push({
+      id: `g${i}`,
+      isGraphics: true,
+      byteLength: 10000 + i * 100,
+      seq: i + 1,
+    });
+  }
+  proc._rangedShaderCompileQueue.push(
+    { id: 'c_mega', isGraphics: false, byteLength: 400 * 1024, seq: 20 },
+    { id: 'c_visbuf', isGraphics: false, byteLength: 57 * 1024, seq: 21 },
+    { id: 'c_lighting', isGraphics: false, byteLength: 67 * 1024, seq: 22 },
+  );
+
+  const order = [];
+  while (proc._rangedShaderCompileQueue.length > 0) {
+    const next = proc._dequeueNextRangedShaderCompileJob();
+    order.push(next.id);
+  }
+
+  assert.deepEqual(order, [
+    'g0', 'g1', 'g2', 'g3',
+    'c_visbuf',
+    'g4', 'g5', 'g6', 'g7',
+    'c_lighting',
+    'g8', 'g9',
+    'c_mega',
+  ]);
+  proc.destroy();
+});

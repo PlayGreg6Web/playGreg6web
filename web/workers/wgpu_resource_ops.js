@@ -221,6 +221,7 @@
   const DEFAULT_MEGA_SHADER_COOLDOWN_MS = 300;
   const DEFAULT_READBACK_DEFER_MAX_MS = 250;
   const DEFAULT_MEGA_PIPELINE_DEFER_MAX_MS = 2000;
+  const DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS = 4;
   const MAX_SYNC_RANGED_SHADERS_PER_SLICE = 2;
 
   function isNodeNonBrowserRuntimeLocal() {
@@ -3783,6 +3784,7 @@
       processor._rangedShaderCompileYielding = false;
       processor._rangedShaderWaitingForReadbacks = false;
       processor._rangedShaderReadbackYieldStartMs = 0;
+      processor._consecutiveGraphicsRangedCompiles = 0;
       processor._rangedShaderMegaInFlight = false;
       processor._rangedShaderWaitingForPipelineIdle = false;
       processor._rangedShaderPipelineYieldStartMs = 0;
@@ -3896,15 +3898,41 @@
       });
     }
 
-    dequeueNextRangedShaderCompileJob(processor) {
-      const q = processor._rangedShaderCompileQueue;
-      const len = q.length;
-      if (len === 0) {
-        return null;
+    _selectNextRangedShaderIndex(processor) {
+      const q = processor && processor._rangedShaderCompileQueue;
+      const len = Array.isArray(q) ? q.length : 0;
+      if (len === 0) return -1;
+      if (len === 1) return 0;
+
+      const consecutiveGraphics = processor._consecutiveGraphicsRangedCompiles || 0;
+      const quotaReached = consecutiveGraphics >= DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS;
+
+      if (quotaReached) {
+        let bestComputeIdx = -1;
+        let bestComputeBytes = Number.MAX_SAFE_INTEGER;
+        let bestComputeSeq = Number.MAX_SAFE_INTEGER;
+        for (let i = 0; i < len; i += 1) {
+          const cand = q[i];
+          if (!cand || cand.isGraphics !== false) continue;
+          const candBytes =
+            typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+          if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+          const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
+          if (
+            bestComputeIdx === -1 ||
+            candBytes < bestComputeBytes ||
+            (candBytes === bestComputeBytes && candSeq < bestComputeSeq)
+          ) {
+            bestComputeIdx = i;
+            bestComputeBytes = candBytes;
+            bestComputeSeq = candSeq;
+          }
+        }
+        if (bestComputeIdx !== -1) {
+          return bestComputeIdx;
+        }
       }
-      if (len === 1) {
-        return q.pop();
-      }
+
       let bestIdx = 0;
       let best = q[0];
       for (let i = 1; i < len; i += 1) {
@@ -3926,9 +3954,40 @@
           best = cand;
         }
       }
+      return bestIdx;
+    }
+
+    dequeueNextRangedShaderCompileJob(processor) {
+      const q = processor._rangedShaderCompileQueue;
+      const len = q.length;
+      if (len === 0) {
+        return null;
+      }
+      const bestIdx = this._selectNextRangedShaderIndex(processor);
+      const best = q[bestIdx];
       const last = q.pop();
       if (bestIdx < q.length) {
         q[bestIdx] = last;
+      }
+      if (best && best.isGraphics === false) {
+        processor._consecutiveGraphicsRangedCompiles = 0;
+      } else if (best) {
+        let hasWaitingNonMegaCompute = false;
+        for (let i = 0; i < q.length; i += 1) {
+          const item = q[i];
+          if (
+            item &&
+            item.isGraphics === false &&
+            typeof item.byteLength === 'number' &&
+            item.byteLength < DEFAULT_MEGA_SHADER_COMPILE_BYTES
+          ) {
+            hasWaitingNonMegaCompute = true;
+            break;
+          }
+        }
+        processor._consecutiveGraphicsRangedCompiles = hasWaitingNonMegaCompute
+          ? (processor._consecutiveGraphicsRangedCompiles || 0) + 1
+          : 0;
       }
       return best;
     }
@@ -3956,21 +4015,9 @@
     }
 
     _peekNextRangedShaderByteLength(processor) {
-      const q = processor && processor._rangedShaderCompileQueue;
-      if (!Array.isArray(q) || q.length === 0) return 0;
-      let best = q[0];
-      for (let i = 1; i < q.length; i += 1) {
-        const cand = q[i];
-        const candGraphics = cand && cand.isGraphics !== false;
-        const bestGraphics = best && best.isGraphics !== false;
-        const candBytes =
-          cand && typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
-        const bestBytes =
-          best && typeof best.byteLength === 'number' ? best.byteLength : Number.MAX_SAFE_INTEGER;
-        if ((candGraphics && !bestGraphics) || (candGraphics === bestGraphics && candBytes < bestBytes)) {
-          best = cand;
-        }
-      }
+      const bestIdx = this._selectNextRangedShaderIndex(processor);
+      if (bestIdx < 0) return 0;
+      const best = processor._rangedShaderCompileQueue[bestIdx];
       return best && typeof best.byteLength === 'number' && Number.isFinite(best.byteLength)
         ? best.byteLength
         : 0;
