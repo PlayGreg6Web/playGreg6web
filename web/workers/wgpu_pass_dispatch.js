@@ -495,6 +495,10 @@
   const WGPU_META_BEGIN_RENDER_PASS = Object.freeze({ kind: 'beginRenderPass' });
   const WGPU_META_END_RENDER_PASS = Object.freeze({ kind: 'endRenderPass' });
   const SENTINEL_BOUND_BIND_GROUP = Object.freeze({ bound: true });
+
+  function isLiveBindGroup(bg) {
+    return Boolean(bg && bg !== SENTINEL_BOUND_BIND_GROUP && bg.destroyed !== true);
+  }
   const DRAIN_DEFERRED_OPTS_IMMEDIATE = Object.freeze({ immediate: true });
   const DRAIN_DEFERRED_OPTS_DEFERRED = Object.freeze({ immediate: false });
   const DRAIN_RING_REUSE_OPTS = Object.freeze({ reuseResult: true });
@@ -1240,6 +1244,11 @@
       activeGroupIds: [0, 0, 0, 0],
       activeGroupBindGroups: [null, null, null, null],
       activeGroupDynamicOffsets: [null, null, null, null],
+      frameGroupIds: [0, 0, 0, 0],
+      frameGroupBindGroups: [null, null, null, null],
+      frameGroupDescs: [null, null, null, null],
+      frameGroupDynamicOffsets: [null, null, null, null],
+      frameGroupPassKinds: [null, null, null, null],
       autoLayoutBoundGroupsMask: 0,
       deferredRenderBindGroupsMask: 0,
       deferredRenderBindGroupFromV2Mask: 0,
@@ -1758,6 +1767,17 @@
     ps.deferredRenderBindGroupsMask = 0;
     ps.deferredRenderBindGroupFromV2Mask = 0;
     ps.deferredRenderBindGroupIsRemappedMask = 0;
+  }
+
+  function clearFrameGroupBindings(ps) {
+    if (!ps || !ps.frameGroupIds) return;
+    for (let g = 0; g < 4; g += 1) {
+      ps.frameGroupIds[g] = 0;
+      ps.frameGroupBindGroups[g] = null;
+      ps.frameGroupDescs[g] = null;
+      ps.frameGroupDynamicOffsets[g] = null;
+      ps.frameGroupPassKinds[g] = null;
+    }
   }
 
   function dynamicOffsetsEqual(a, b) {
@@ -2609,6 +2629,7 @@
             ps.activeGroupDynamicOffsets[g] = null;
           }
         }
+        clearFrameGroupBindings(ps);
       }
       const pc = processor._passControl;
       if (pc) {
@@ -4245,6 +4266,18 @@
         ps.activeGroupBindGroups[groupIndex] = bindGroup || null;
         ps.activeGroupDescs[groupIndex] = resolvedDesc || null;
         ps.activeGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
+        if (
+          ps.frameGroupIds &&
+          isLiveBindGroup(bindGroup) &&
+          !bindGroup._remappedForPipeline &&
+          !bindGroup._aliasDesc
+        ) {
+          ps.frameGroupIds[groupIndex] = bindGroupId || 0;
+          ps.frameGroupBindGroups[groupIndex] = bindGroup;
+          ps.frameGroupDescs[groupIndex] = resolvedDesc || null;
+          ps.frameGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
+          ps.frameGroupPassKinds[groupIndex] = ps.activePassKind || 'prepass';
+        }
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
       }
@@ -4753,6 +4786,432 @@
       return rawBg;
     }
 
+    _resolveExplicitRequiredGroupsMask(processor, isCompute, activeId, activePipe, rsExt) {
+      let mask = 0;
+      const plMeta = rsExt
+        ? this._resolveExplicitPipelineLayoutMeta(processor, isCompute, activeId, rsExt)
+        : null;
+      if (plMeta) {
+        const groupBglIds = Array.isArray(plMeta.groupBglIds) ? plMeta.groupBglIds : null;
+        const reqMask = typeof plMeta.requiredGroupsMask === 'number' ? plMeta.requiredGroupsMask : 0;
+        const bglMap = rsExt && rsExt.bindGroupLayouts ? rsExt.bindGroupLayouts : null;
+        const maxGroup = groupBglIds ? Math.min(4, groupBglIds.length) : 4;
+        for (let g = 0; g < maxGroup; g += 1) {
+          const expectedBglId = groupBglIds && g < groupBglIds.length ? groupBglIds[g] || 0 : 0;
+          const bglRec = expectedBglId > 0 && bglMap ? bglMap.get(expectedBglId) || null : null;
+          const isEmptyBgl = Boolean(
+            bglRec && Array.isArray(bglRec.entries) && bglRec.entries.length === 0
+          );
+          if ((reqMask & (1 << g)) !== 0 || (expectedBglId > 0 && !isEmptyBgl)) {
+            mask |= 1 << g;
+          }
+        }
+        return mask;
+      }
+      const bgls =
+        activePipe &&
+        activePipe.desc &&
+        activePipe.desc.layout &&
+        Array.isArray(activePipe.desc.layout.bindGroupLayouts)
+          ? activePipe.desc.layout.bindGroupLayouts
+          : null;
+      if (bgls) {
+        const maxGroup = Math.min(4, bgls.length);
+        for (let g = 0; g < maxGroup; g += 1) {
+          const bgl = bgls[g];
+          if (bgl && Array.isArray(bgl.entries) && bgl.entries.length > 0) {
+            mask |= 1 << g;
+          }
+        }
+      }
+      return mask;
+    }
+
+    _resolveAutoComputeRequiredGroupsMask(processor, activeId, activePipe, rsExt) {
+      let mask = 0;
+      const bgCodec = resolveBindGroupCodec();
+      const cMeta =
+        rsExt && rsExt.computePipelineMeta && activeId !== null && activeId !== undefined
+          ? rsExt.computePipelineMeta.get(activeId) || null
+          : null;
+      const origPlMeta =
+        cMeta &&
+        typeof cMeta.layoutId === 'number' &&
+        cMeta.layoutId > 0 &&
+        rsExt &&
+        rsExt.pipelineLayoutMeta
+          ? rsExt.pipelineLayoutMeta.get(cMeta.layoutId) || null
+          : null;
+      for (let g = 0; g < 4; g += 1) {
+        const wgslBindings =
+          bgCodec && rsExt && typeof bgCodec.resolvePipelineWgslBindingsForGroup === 'function'
+            ? bgCodec.resolvePipelineWgslBindingsForGroup(rsExt, true, activeId, g)
+            : null;
+        if (Array.isArray(wgslBindings)) {
+          if (wgslBindings.length > 0) {
+            mask |= 1 << g;
+          }
+          continue;
+        }
+        if (origPlMeta && ((origPlMeta.requiredGroupsMask || 0) & (1 << g)) !== 0) {
+          mask |= 1 << g;
+          continue;
+        }
+        if (activePipe && typeof activePipe.getBindGroupLayout === 'function') {
+          try {
+            const bgl = activePipe.getBindGroupLayout(g);
+            if (bgl && Array.isArray(bgl.entries) && bgl.entries.length > 0) {
+              mask |= 1 << g;
+            }
+          } catch (_) {
+            // Unused group on layout:'auto' pipeline.
+          }
+        }
+      }
+      return mask;
+    }
+
+    _bindExplicitGroupOnPass(processor, pass, groupIndex, bg, bgId, bgDesc, rsExt, isCompute) {
+      if (!pass || !isLiveBindGroup(bg) || bg._remappedForPipeline || bg._aliasDesc) {
+        return false;
+      }
+      const ps = processor._presentState;
+      let dyn =
+        ps && ps.activeGroupDynamicOffsets && groupIndex >= 0 && groupIndex < 4
+          ? ps.activeGroupDynamicOffsets[groupIndex]
+          : null;
+      const requiredDynCount =
+        bgDesc && Array.isArray(bgDesc.dynamicSlotMeta) ? bgDesc.dynamicSlotMeta.length : 0;
+      if (requiredDynCount > 0) {
+        if (!dyn || dyn.length !== requiredDynCount) {
+          return false;
+        }
+        dyn = this._sanitizeDynamicOffsetsForGroup(
+          processor,
+          rsExt,
+          bgId || 0,
+          bgDesc,
+          dyn,
+          SKIP_TELEMETRY_SANITIZE_OPTS
+        );
+      } else if (bgDesc && Array.isArray(bgDesc.dynamicSlotMeta)) {
+        dyn = null;
+      }
+      try {
+        processor._passSetBindGroup(pass, groupIndex, bg, dyn);
+      } catch (err) {
+        processor._recordOpValidationError('SetBindGroup', err);
+        return false;
+      }
+      if (ps && ps.activeGroupBindGroups && groupIndex >= 0 && groupIndex < 4) {
+        ps.activeGroupBindGroups[groupIndex] = bg;
+        if (bgDesc) ps.activeGroupDescs[groupIndex] = bgDesc;
+        ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
+        ps.passHasAppliedAliasRemap = false;
+      }
+      if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+        rsExt._recordPassBindGroup(pass, groupIndex, bg, dyn, isCompute ? 'compute' : 'render');
+      }
+      this._explicitBgRebinds += 1;
+      return true;
+    }
+
+    _rebindActiveComputeBindGroups(
+      processor,
+      pass,
+      rsExt,
+      remapped = null,
+      remappedDyn = null,
+      pipelineIdHint = null
+    ) {
+      const ps = processor._presentState;
+      if (!ps || !pass) return;
+      const targetPipeId =
+        pipelineIdHint !== null && pipelineIdHint !== undefined
+          ? pipelineIdHint
+          : ps.activeComputePipelineId;
+      const targetPipe =
+        targetPipeId !== null && targetPipeId !== undefined
+          ? ps.activeComputePipelineId === targetPipeId && ps.activeComputePipeline
+            ? ps.activeComputePipeline
+            : processor.computePipelines
+              ? processor.computePipelines.get(targetPipeId) || null
+              : null
+          : null;
+      const bgCodec = resolveBindGroupCodec();
+      const isAuto = Boolean(
+        targetPipe &&
+          rsExt &&
+          bgCodec &&
+          typeof bgCodec.isPipelineAutoLayout === 'function' &&
+          bgCodec.isPipelineAutoLayout(rsExt, true, targetPipeId, targetPipe)
+      );
+      const plMeta =
+        targetPipe && !isAuto && rsExt
+          ? this._resolveExplicitPipelineLayoutMeta(processor, true, targetPipeId, rsExt)
+          : null;
+      const groupBglIds = plMeta && Array.isArray(plMeta.groupBglIds) ? plMeta.groupBglIds : null;
+      const requiredMask =
+        plMeta && typeof plMeta.requiredGroupsMask === 'number' ? plMeta.requiredGroupsMask : 0;
+      const bglMap = rsExt && rsExt.bindGroupLayouts ? rsExt.bindGroupLayouts : null;
+
+      for (let g = 0; g < 4; g += 1) {
+        const remappedBg = getRemappedBgForSlot(remapped, g);
+        const origBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
+        let gId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
+        let gDesc =
+          (ps.activeGroupDescs ? ps.activeGroupDescs[g] : null) ||
+          (rsExt && rsExt.bindGroupDescriptors && gId > 0
+            ? rsExt.bindGroupDescriptors.get(gId) || null
+            : null);
+        let fallbackFrameBg = null;
+        let fallbackFrameDyn = null;
+        if (
+          !isLiveBindGroup(origBg) &&
+          gId === 0 &&
+          g > 0 &&
+          ps.frameGroupBindGroups
+        ) {
+          const fBg = ps.frameGroupBindGroups[g];
+          if (isLiveBindGroup(fBg) && !fBg._remappedForPipeline && !fBg._aliasDesc) {
+            fallbackFrameBg = fBg;
+            gId = ps.frameGroupIds ? ps.frameGroupIds[g] : 0;
+            gDesc =
+              (ps.frameGroupDescs ? ps.frameGroupDescs[g] : null) ||
+              (rsExt && rsExt.bindGroupDescriptors && gId > 0
+                ? rsExt.bindGroupDescriptors.get(gId) || null
+                : null);
+            fallbackFrameDyn = ps.frameGroupDynamicOffsets ? ps.frameGroupDynamicOffsets[g] : null;
+          }
+        }
+
+        let bg = null;
+        let isAutoRemapped = false;
+        let usedRemapped = false;
+
+        if (isLiveBindGroup(remappedBg)) {
+          const origIsAuto = Boolean(origBg && (origBg._aliasDesc || origBg._remappedForPipeline));
+          if (!targetPipe || isAuto === origIsAuto || (!isAuto && !origIsAuto)) {
+            bg = remappedBg;
+            isAutoRemapped = origIsAuto;
+            usedRemapped = true;
+          }
+        }
+
+        if (!bg && targetPipe) {
+          if (isAuto) {
+            if (
+              isLiveBindGroup(origBg) &&
+              (origBg._remappedForPipeline === targetPipe || origBg._v1DirectForPipeline === targetPipe)
+            ) {
+              bg = origBg;
+              isAutoRemapped = Boolean(origBg._remappedForPipeline === targetPipe);
+            }
+          } else {
+            const expectedBglId = groupBglIds && g < groupBglIds.length ? groupBglIds[g] || 0 : 0;
+            const bglRec = expectedBglId > 0 && bglMap ? bglMap.get(expectedBglId) || null : null;
+            const isEmptyBgl = Boolean(
+              bglRec && Array.isArray(bglRec.entries) && bglRec.entries.length === 0
+            );
+            const isRequired =
+              (requiredMask & (1 << g)) !== 0 || (expectedBglId > 0 && !isEmptyBgl);
+            if (!plMeta || isRequired || expectedBglId > 0) {
+              let cand =
+                isLiveBindGroup(origBg) && !origBg._remappedForPipeline && !origBg._aliasDesc
+                  ? origBg
+                  : fallbackFrameBg;
+              if (!cand && gId > 0 && processor.bindGroups) {
+                const rawBg = processor.bindGroups.get(gId) || null;
+                if (isLiveBindGroup(rawBg) && !rawBg._remappedForPipeline && !rawBg._aliasDesc) {
+                  cand = rawBg;
+                }
+              }
+              if (cand) {
+                let compat = true;
+                if (expectedBglId > 0) {
+                  const actualBglId =
+                    gDesc && typeof gDesc.layoutId === 'number' ? gDesc.layoutId : 0;
+                  if (actualBglId > 0 && !areBglEntriesCompatible(rsExt, actualBglId, expectedBglId)) {
+                    compat = false;
+                  }
+                }
+                if (compat) {
+                  bg = cand;
+                }
+              }
+            }
+          }
+        }
+
+        if (!bg) continue;
+
+        let dyn = isAutoRemapped
+          ? null
+          : getRemappedBgForSlot(remappedDyn, g) ||
+            (fallbackFrameBg && bg === fallbackFrameBg
+              ? fallbackFrameDyn
+              : ps.activeGroupDynamicOffsets
+                ? ps.activeGroupDynamicOffsets[g]
+                : null);
+        if (!isAutoRemapped) {
+          const requiredDynCount =
+            gDesc && Array.isArray(gDesc.dynamicSlotMeta) ? gDesc.dynamicSlotMeta.length : 0;
+          if (requiredDynCount > 0) {
+            if (!dyn || dyn.length !== requiredDynCount) {
+              continue;
+            }
+            dyn = this._sanitizeDynamicOffsetsForGroup(
+              processor,
+              rsExt,
+              gId,
+              gDesc,
+              dyn,
+              SKIP_TELEMETRY_SANITIZE_OPTS
+            );
+          } else if (gDesc && Array.isArray(gDesc.dynamicSlotMeta)) {
+            dyn = null;
+          } else if (dyn && dyn.length > 0 && gDesc) {
+            dyn = this._sanitizeDynamicOffsetsForGroup(
+              processor,
+              rsExt,
+              gId,
+              gDesc,
+              dyn,
+              SKIP_TELEMETRY_SANITIZE_OPTS
+            );
+          }
+        }
+        try {
+          processor._passSetBindGroup(pass, g, bg, dyn);
+          if (usedRemapped) {
+            ps.passHasAppliedAliasRemap = true;
+          } else if (ps.activeGroupBindGroups && !isLiveBindGroup(ps.activeGroupBindGroups[g])) {
+            ps.activeGroupBindGroups[g] = bg;
+            if (gId > 0 && ps.activeGroupIds && !ps.activeGroupIds[g]) {
+              ps.activeGroupIds[g] = gId;
+            }
+            if (gDesc && ps.activeGroupDescs && !ps.activeGroupDescs[g]) {
+              ps.activeGroupDescs[g] = gDesc;
+            }
+            if (dyn && ps.activeGroupDynamicOffsets && !ps.activeGroupDynamicOffsets[g]) {
+              ps.activeGroupDynamicOffsets[g] = dyn;
+            }
+          }
+          if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+            rsExt._recordPassBindGroup(pass, g, bg, dyn, 'compute');
+          }
+        } catch (err) {
+          processor._recordOpValidationError('SetBindGroup', err);
+        }
+      }
+    }
+
+    _verifyComputePassBindGroupsBeforeDispatch(processor, pass, activeComputeId, opName, rsExt) {
+      const ps = processor._presentState;
+      if (!ps || !pass) return false;
+      const activePipe =
+        ps.activeComputePipeline ||
+        (activeComputeId !== null && activeComputeId !== undefined && processor.computePipelines
+          ? processor.computePipelines.get(activeComputeId) || null
+          : null);
+      if (!activePipe || activePipe.destroyed === true) return false;
+
+      const bgCodec = resolveBindGroupCodec();
+      const isAuto = Boolean(
+        rsExt &&
+          bgCodec &&
+          typeof bgCodec.isPipelineAutoLayout === 'function' &&
+          bgCodec.isPipelineAutoLayout(rsExt, true, activeComputeId, activePipe)
+      );
+      const requiredMask = isAuto
+        ? this._resolveAutoComputeRequiredGroupsMask(processor, activeComputeId, activePipe, rsExt)
+        : this._resolveExplicitRequiredGroupsMask(
+            processor,
+            true,
+            activeComputeId,
+            activePipe,
+            rsExt
+          );
+      if (requiredMask === 0) return true;
+
+      const passBgs = processor._activePassState ? processor._activePassState.bindGroups : null;
+      const plMeta =
+        !isAuto && rsExt
+          ? this._resolveExplicitPipelineLayoutMeta(processor, true, activeComputeId, rsExt)
+          : null;
+      const groupBglIds = plMeta && Array.isArray(plMeta.groupBglIds) ? plMeta.groupBglIds : null;
+
+      for (let g = 0; g < 4; g += 1) {
+        if ((requiredMask & (1 << g)) === 0) continue;
+        const curPassBg = passBgs ? passBgs[g] : null;
+        if (isLiveBindGroup(curPassBg)) continue;
+
+        // Last-chance physical recovery onto `pass` for slot `g`.
+        if (!isAuto) {
+          const expectedBglId = groupBglIds && g < groupBglIds.length ? groupBglIds[g] || 0 : 0;
+          const curActiveBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
+          const bgId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
+          const bgDesc =
+            (ps.activeGroupDescs ? ps.activeGroupDescs[g] : null) ||
+            (rsExt && rsExt.bindGroupDescriptors && bgId > 0
+              ? rsExt.bindGroupDescriptors.get(bgId) || null
+              : null);
+          let bound = false;
+          if (isLiveBindGroup(curActiveBg) && !curActiveBg._remappedForPipeline && !curActiveBg._aliasDesc) {
+            const actualBglId = bgDesc && typeof bgDesc.layoutId === 'number' ? bgDesc.layoutId : 0;
+            if (
+              expectedBglId === 0 ||
+              actualBglId === 0 ||
+              areBglEntriesCompatible(rsExt, actualBglId, expectedBglId)
+            ) {
+              bound = this._bindExplicitGroupOnPass(
+                processor,
+                pass,
+                g,
+                curActiveBg,
+                bgId,
+                bgDesc,
+                rsExt,
+                true
+              );
+            }
+          }
+          if (!bound && bgId > 0) {
+            bound = Boolean(
+              this._tryRebindRawExplicitBindGroup(
+                processor,
+                pass,
+                g,
+                bgId,
+                expectedBglId,
+                rsExt,
+                false
+              )
+            );
+          }
+        } else {
+          ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask & ~(1 << g)) >>> 0;
+          this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt, false);
+        }
+
+        const verifiedBg = passBgs
+          ? passBgs[g]
+          : ps.activeGroupBindGroups
+            ? ps.activeGroupBindGroups[g]
+            : null;
+        if (!isLiveBindGroup(verifiedBg)) {
+          this._bglMismatchDispatchSkips += 1;
+          processor._unboundBindGroupCount += 1;
+          processor._recordOpValidationError(
+            opName,
+            `skipped ${opName} on compute pipeline ${activeComputeId}: required @group(${g}) bind group is not bound on active compute pass`
+          );
+          return false;
+        }
+      }
+      return true;
+    }
+
     _ensureExplicitLayoutGroupsCompatible(processor, pass, isCompute, rsExt, deferBind = false) {
       const ps = processor._presentState;
       const bgCodec = resolveBindGroupCodec();
@@ -4773,12 +5232,18 @@
       const plMeta = this._resolveExplicitPipelineLayoutMeta(processor, isCompute, activeId, rsExt);
       const groupBglIds = plMeta && Array.isArray(plMeta.groupBglIds) ? plMeta.groupBglIds : null;
       const requiredMask = plMeta && typeof plMeta.requiredGroupsMask === 'number' ? plMeta.requiredGroupsMask : 0;
+      const bglMap = rsExt.bindGroupLayouts || null;
       const maxGroup = groupBglIds ? Math.min(4, groupBglIds.length) : 4;
       const passBgs = processor._activePassState ? processor._activePassState.bindGroups : null;
 
       for (let g = 0; g < maxGroup; g += 1) {
         const expectedBglId = groupBglIds && g < groupBglIds.length ? groupBglIds[g] || 0 : 0;
-        const isRequired = (requiredMask & (1 << g)) !== 0 || expectedBglId > 0;
+        const bglRec = expectedBglId > 0 && bglMap ? bglMap.get(expectedBglId) || null : null;
+        const isEmptyExplicitBgl = Boolean(
+          bglRec && Array.isArray(bglRec.entries) && bglRec.entries.length === 0
+        );
+        const isRequired =
+          (requiredMask & (1 << g)) !== 0 || (expectedBglId > 0 && !isEmptyExplicitBgl);
         const isDeferredSlot = Boolean(!isCompute && (ps.deferredRenderBindGroupsMask & (1 << g)) !== 0);
         const curPassBg = passBgs ? passBgs[g] : null;
         const curActiveBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
@@ -4805,6 +5270,7 @@
             continue;
           }
           if (isRequired || !plMeta) {
+            if (isCompute) processor._unboundBindGroupCount += 1;
             return false;
           }
           continue;
@@ -4826,6 +5292,90 @@
               continue;
             }
             return false;
+          }
+        }
+
+        // For compute dispatches, every required group 0..3 MUST be physically bound on `pass`
+        // (`processor._activePassState.bindGroups[g]`). Bind compatible `ps.activeGroupBindGroups[g]`
+        // or recover from `processor.bindGroups` if missing; otherwise skip cleanly so Dawn never
+        // encodes `No bind group set at group index g`.
+        if (isCompute && isRequired) {
+          const boundOnPass = passBgs ? isLiveBindGroup(passBgs[g]) : isLiveBindGroup(effectiveBg);
+          if (!boundOnPass) {
+            let recovered = false;
+            if (isLiveBindGroup(curActiveBg) && !curActiveBg._remappedForPipeline && !curActiveBg._aliasDesc) {
+              recovered = this._bindExplicitGroupOnPass(
+                processor,
+                pass,
+                g,
+                curActiveBg,
+                bgId,
+                bgDesc,
+                rsExt,
+                true
+              );
+            }
+            if (!recovered && bgId > 0) {
+              recovered = Boolean(
+                this._tryRebindRawExplicitBindGroup(
+                  processor,
+                  pass,
+                  g,
+                  bgId,
+                  expectedBglId,
+                  rsExt,
+                  false
+                )
+              );
+            }
+            if (
+              !recovered &&
+              ps.frameGroupBindGroups &&
+              (g > 0 ||
+                (ps.frameGroupPassKinds &&
+                  (ps.frameGroupPassKinds[0] === 'compute' ||
+                    ps.frameGroupPassKinds[0] === 'prepass')))
+            ) {
+              const fBg = ps.frameGroupBindGroups[g];
+              const fId = ps.frameGroupIds ? ps.frameGroupIds[g] : 0;
+              const fDesc =
+                (ps.frameGroupDescs ? ps.frameGroupDescs[g] : null) ||
+                (rsExt.bindGroupDescriptors && fId > 0
+                  ? rsExt.bindGroupDescriptors.get(fId) || null
+                  : null);
+              if (isLiveBindGroup(fBg) && !fBg._remappedForPipeline && !fBg._aliasDesc) {
+                const fLayoutId = fDesc && typeof fDesc.layoutId === 'number' ? fDesc.layoutId : 0;
+                if (
+                  expectedBglId === 0 ||
+                  fLayoutId === 0 ||
+                  areBglEntriesCompatible(rsExt, fLayoutId, expectedBglId)
+                ) {
+                  if (ps.activeGroupDynamicOffsets && ps.frameGroupDynamicOffsets) {
+                    ps.activeGroupDynamicOffsets[g] = ps.frameGroupDynamicOffsets[g];
+                  }
+                  recovered = this._bindExplicitGroupOnPass(
+                    processor,
+                    pass,
+                    g,
+                    fBg,
+                    fId,
+                    fDesc,
+                    rsExt,
+                    true
+                  );
+                  if (recovered && fId > 0 && ps.activeGroupIds) {
+                    ps.activeGroupIds[g] = fId;
+                  }
+                }
+              }
+            }
+            const nowBound = passBgs
+              ? isLiveBindGroup(passBgs[g])
+              : isLiveBindGroup(ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null);
+            if (!nowBound) {
+              processor._unboundBindGroupCount += 1;
+              return false;
+            }
           }
         }
       }
@@ -5245,28 +5795,71 @@
       if (!activePipe || !bgCodec.isPipelineAutoLayout(rsExt, isCompute, activeId, activePipe)) {
         return true;
       }
+      const passBgs = processor._activePassState ? processor._activePassState.bindGroups : null;
+      const autoReqMask = isCompute
+        ? this._resolveAutoComputeRequiredGroupsMask(processor, activeId, activePipe, rsExt)
+        : 0;
       for (let g = 0; g < 4; g += 1) {
         const bit = 1 << g;
+        const groupRequired = isCompute && (autoReqMask & bit) !== 0;
         const curBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
-        if (
-          (ps.autoLayoutBoundGroupsMask & bit) !== 0 &&
-          (!curBg || curBg._remappedForPipeline === activePipe || curBg._v1DirectForPipeline === activePipe)
-        ) {
-          continue;
+        const curPassBg = passBgs ? passBgs[g] : null;
+        if ((ps.autoLayoutBoundGroupsMask & bit) !== 0) {
+          if (isCompute) {
+            if (
+              isLiveBindGroup(curBg) &&
+              (curBg._remappedForPipeline === activePipe || curBg._v1DirectForPipeline === activePipe)
+            ) {
+              if (passBgs && curPassBg !== curBg) {
+                const rebindDyn =
+                  curBg._v1DirectForPipeline === activePipe && ps.activeGroupDynamicOffsets
+                    ? ps.activeGroupDynamicOffsets[g]
+                    : null;
+                processor._passSetBindGroup(pass, g, curBg, rebindDyn);
+                if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+                  rsExt._recordPassBindGroup(pass, g, curBg, rebindDyn, 'compute');
+                }
+              }
+              continue;
+            }
+            if (!curBg && !groupRequired) {
+              continue;
+            }
+          } else if (
+            !curBg ||
+            curBg._remappedForPipeline === activePipe ||
+            curBg._v1DirectForPipeline === activePipe
+          ) {
+            continue;
+          }
         }
-        const bgId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
-        const bgDesc = ps.activeGroupDescs ? ps.activeGroupDescs[g] : null;
-        const dynOff = ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null;
+        let bgId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
+        let bgDesc = ps.activeGroupDescs ? ps.activeGroupDescs[g] : null;
+        let dynOff = ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null;
+        if (
+          isCompute &&
+          !bgId &&
+          !bgDesc &&
+          ps.frameGroupIds &&
+          (g > 0 ||
+            (ps.frameGroupPassKinds &&
+              (ps.frameGroupPassKinds[0] === 'compute' ||
+                ps.frameGroupPassKinds[0] === 'prepass')))
+        ) {
+          bgId = ps.frameGroupIds[g] || 0;
+          bgDesc = ps.frameGroupDescs ? ps.frameGroupDescs[g] : null;
+          dynOff = ps.frameGroupDynamicOffsets ? ps.frameGroupDynamicOffsets[g] : null;
+        }
         const wgslBindings =
           typeof bgCodec.resolvePipelineWgslBindingsForGroup === 'function'
             ? bgCodec.resolvePipelineWgslBindingsForGroup(rsExt, isCompute, activeId, g)
             : null;
-        const shaderUsesGroup = Array.isArray(wgslBindings) && wgslBindings.length > 0;
+        const shaderUsesGroup = (Array.isArray(wgslBindings) && wgslBindings.length > 0) || groupRequired;
         if (!shaderUsesGroup && !bgId && !bgDesc) {
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
           continue;
         }
-        if (Array.isArray(wgslBindings) && wgslBindings.length === 0) {
+        if (Array.isArray(wgslBindings) && wgslBindings.length === 0 && !groupRequired) {
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
           continue;
         }
@@ -5286,8 +5879,9 @@
           ps.overLimitGroupsMask = (ps.overLimitGroupsMask | bit) >>> 0;
           return false;
         }
-        if (res.status === 'ok' && res.bindGroup) {
+        if (res.status === 'ok' && isLiveBindGroup(res.bindGroup)) {
           res.bindGroup._remappedForPipeline = activePipe;
+          const changed = res.bindGroup !== curBg;
           if (ps.activeGroupBindGroups) ps.activeGroupBindGroups[g] = res.bindGroup;
           if (deferBind && !isCompute) {
             ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | bit) >>> 0;
@@ -5297,9 +5891,61 @@
             ps.passHasAppliedAliasRemap = false;
           } else {
             processor._passSetBindGroup(pass, g, res.bindGroup, null);
+            if (isCompute && changed) {
+              ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
+              ps.passHasAppliedAliasRemap = false;
+            }
             if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
               rsExt._recordPassBindGroup(pass, g, res.bindGroup, null, isCompute ? 'compute' : 'render');
             }
+          }
+          ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
+          continue;
+        }
+        if (isCompute && groupRequired) {
+          // Check if a compatible direct bind group already matches pipeline.getBindGroupLayout(g).
+          let matchedDirect = false;
+          const candBg =
+            isLiveBindGroup(curBg)
+              ? curBg
+              : bgId > 0 && processor.bindGroups
+                ? processor.bindGroups.get(bgId) || null
+                : null;
+          if (isLiveBindGroup(candBg)) {
+            let bgl = null;
+            try {
+              bgl = typeof activePipe.getBindGroupLayout === 'function' ? activePipe.getBindGroupLayout(g) : null;
+            } catch (_) {
+              bgl = null;
+            }
+            const candLayout =
+              (candBg.desc && candBg.desc.layout) ||
+              candBg.layout ||
+              (bgDesc && bgDesc.layout) ||
+              null;
+            if (
+              candBg._remappedForPipeline === activePipe ||
+              candBg._v1DirectForPipeline === activePipe ||
+              (bgl && candLayout === bgl)
+            ) {
+              if (bgl && candLayout === bgl && !candBg._remappedForPipeline) {
+                candBg._v1DirectForPipeline = activePipe;
+              }
+              const useDyn = candBg._remappedForPipeline === activePipe ? null : dynOff;
+              try {
+                processor._passSetBindGroup(pass, g, candBg, useDyn);
+                if (ps.activeGroupBindGroups) ps.activeGroupBindGroups[g] = candBg;
+                if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+                  rsExt._recordPassBindGroup(pass, g, candBg, useDyn, 'compute');
+                }
+                matchedDirect = true;
+              } catch (err) {
+                processor._recordOpValidationError('SetBindGroup', err);
+              }
+            }
+          }
+          if (!matchedDirect) {
+            return false;
           }
         }
         ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
@@ -5556,30 +6202,7 @@
           : null;
       const remapped = aliasRes && aliasRes.remappedBindGroups ? aliasRes.remappedBindGroups : null;
       const remappedDyn = aliasRes && aliasRes.remappedDynamicOffsets ? aliasRes.remappedDynamicOffsets : null;
-      for (let g = 0; g < 4; g += 1) {
-        const origBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
-        const bg = getRemappedBgForSlot(remapped, g) || origBg;
-        if (!bg) continue;
-        const isAutoRemapped = Boolean(origBg && (origBg._aliasDesc || origBg._remappedForPipeline));
-        let dyn = isAutoRemapped
-          ? null
-          : getRemappedBgForSlot(remappedDyn, g) ||
-            (ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null);
-        if (!isAutoRemapped && dyn && dyn.length > 0) {
-          const gId = ps.activeGroupIds ? ps.activeGroupIds[g] : 0;
-          const gDesc =
-            (ps.activeGroupDescs ? ps.activeGroupDescs[g] : null) ||
-            (rsExt && rsExt.bindGroupDescriptors && gId
-              ? rsExt.bindGroupDescriptors.get(gId) || null
-              : null);
-          dyn = this._sanitizeDynamicOffsetsForGroup(processor, rsExt, gId, gDesc, dyn);
-        }
-        try {
-          processor._passSetBindGroup(newPass, g, bg, dyn);
-        } catch (err) {
-          processor._recordOpValidationError('SetBindGroup', err);
-        }
-      }
+      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, remapped, remappedDyn, savedPipeId);
       return newPass;
     }
 
@@ -6514,7 +7137,22 @@
       this._computePassHasPipeline = false;
       ps.computePassHasPipeline = false;
       processor._resetActivePassState();
-      this._applyPendingAliasRemappedBindGroups(processor, pass);
+      const pendingRemapped = ps.pendingAliasRemappedBindGroups || null;
+      const pendingRemappedDyn = ps.pendingAliasRemappedDynamicOffsets || null;
+      ps.pendingAliasRemappedBindGroups = null;
+      ps.pendingAliasRemappedDynamicOffsets = null;
+      const rsExt =
+        processor && typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : null;
+      this._rebindActiveComputeBindGroups(
+        processor,
+        pass,
+        rsExt,
+        pendingRemapped,
+        pendingRemappedDyn,
+        pipelineIdHint
+      );
       return ps.activePass;
     }
 
@@ -7450,6 +8088,7 @@
       ps.activeComputePipelineId = null;
       ps.specializedActiveKey = null;
       ps.cachedFrameSummary = null;
+      clearFrameGroupBindings(ps);
       processor._clearPresentPassBindings();
 
       const passControl = processor._passControl;
@@ -7768,7 +8407,12 @@
               break;
             }
             if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
-              this._overLimitDispatchSkips += 1;
+              if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
+                this._overLimitDispatchSkips += 1;
+              } else {
+                this._bglMismatchDispatchSkips += 1;
+                processor._unboundBindGroupCount += 1;
+              }
               break;
             }
             if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
@@ -7779,6 +8423,17 @@
             if (aliasedComputePass) pass = aliasedComputePass;
             if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
               this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            if (
+              !this._verifyComputePassBindGroupsBeforeDispatch(
+                processor,
+                pass,
+                activeComputeId,
+                'DispatchCompute',
+                rsExt
+              )
+            ) {
               break;
             }
             try {
@@ -7852,7 +8507,12 @@
               break;
             }
             if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
-              this._overLimitDispatchSkips += 1;
+              if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
+                this._overLimitDispatchSkips += 1;
+              } else {
+                this._bglMismatchDispatchSkips += 1;
+                processor._unboundBindGroupCount += 1;
+              }
               break;
             }
             if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
@@ -7863,6 +8523,17 @@
             if (aliasedIndPass) pass = aliasedIndPass;
             if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
               this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            if (
+              !this._verifyComputePassBindGroupsBeforeDispatch(
+                processor,
+                pass,
+                activeComputeId,
+                'DispatchIndirect',
+                rsExt
+              )
+            ) {
               break;
             }
             try {
@@ -8999,6 +9670,7 @@
           ps.activeComputePipelineId = null;
           ps.specializedActiveKey = null;
           ps.cachedFrameSummary = null;
+          clearFrameGroupBindings(ps);
           processor._clearPresentPassBindings();
 
           passControl.encoder = encoder;
@@ -9178,7 +9850,12 @@
                   continue;
                 }
                 if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, renderStateExt)) {
-                  this._overLimitDispatchSkips += 1;
+                  if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
+                    this._overLimitDispatchSkips += 1;
+                  } else {
+                    this._bglMismatchDispatchSkips += 1;
+                    processor._unboundBindGroupCount += 1;
+                  }
                   continue;
                 }
                 if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, renderStateExt)) {
@@ -9189,6 +9866,17 @@
                 if (aliasedPass) pass = aliasedPass;
                 if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
                   this._noPipelineDispatchSkips += 1;
+                  continue;
+                }
+                if (
+                  !this._verifyComputePassBindGroupsBeforeDispatch(
+                    processor,
+                    pass,
+                    activeComputeId,
+                    'DispatchCompute',
+                    renderStateExt
+                  )
+                ) {
                   continue;
                 }
                 try {
@@ -9239,7 +9927,12 @@
                   continue;
                 }
                 if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, renderStateExt)) {
-                  this._overLimitDispatchSkips += 1;
+                  if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
+                    this._overLimitDispatchSkips += 1;
+                  } else {
+                    this._bglMismatchDispatchSkips += 1;
+                    processor._unboundBindGroupCount += 1;
+                  }
                   continue;
                 }
                 if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, renderStateExt)) {
@@ -9250,6 +9943,17 @@
                 if (aliasedPass) pass = aliasedPass;
                 if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
                   this._noPipelineDispatchSkips += 1;
+                  continue;
+                }
+                if (
+                  !this._verifyComputePassBindGroupsBeforeDispatch(
+                    processor,
+                    pass,
+                    activeComputeId,
+                    'DispatchIndirect',
+                    renderStateExt
+                  )
+                ) {
                   continue;
                 }
                 try {
@@ -9383,6 +10087,20 @@
                   processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bg || null, bgMeta);
                 }
                 if (cmd.groupIndex >= 0 && cmd.groupIndex < 4) {
+                  if (bg && !isOverLimitBg) {
+                    const extBgDesc =
+                      renderStateExt && renderStateExt.bindGroupDescriptors
+                        ? renderStateExt.bindGroupDescriptors.get(cmd.bindGroupId) || null
+                        : null;
+                    this._recordActiveGroupSlot(
+                      processor,
+                      cmd.groupIndex,
+                      cmd.bindGroupId,
+                      bg,
+                      extBgDesc,
+                      cmd.dynamicOffsets || null
+                    );
+                  }
                   const slot = this._coalescePrePassBgs[cmd.groupIndex];
                   slot.kind = 1;
                   slot.groupIndex = cmd.groupIndex;
@@ -9716,6 +10434,23 @@
               if (typeof cmd.run === 'function') {
                 const meta = cmd._wgpuMeta || null;
                 if (meta && meta.kind === 'setBindGroup2' && meta.groupIndex >= 0 && meta.groupIndex < 4) {
+                  if (!cmd._isNoopBindGroup) {
+                    const preBg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
+                    const preBgDesc =
+                      cmd.bindGroupDesc ||
+                      (renderStateExt && renderStateExt.bindGroupDescriptors
+                        ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
+                        : null);
+                    this._recordActiveGroupSlot(
+                      processor,
+                      meta.groupIndex,
+                      meta.bindGroupId,
+                      preBg,
+                      preBgDesc,
+                      cmd.offsets || null,
+                      SKIP_TELEMETRY_SANITIZE_OPTS
+                    );
+                  }
                   const slot = this._coalescePrePassBgs[meta.groupIndex];
                   slot.kind = 2;
                   slot.groupIndex = meta.groupIndex;

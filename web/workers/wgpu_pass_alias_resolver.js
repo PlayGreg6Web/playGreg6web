@@ -50,6 +50,11 @@
   const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
   const GPU_TEXTURE_USAGE_STORAGE_BINDING = 0x08;
   const SCRATCH_TEXTURE_USAGE = GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST;
+  const SCRATCH_STORAGE_TEXTURE_USAGE =
+    GPU_TEXTURE_USAGE_STORAGE_BINDING |
+    GPU_TEXTURE_USAGE_COPY_SRC |
+    GPU_TEXTURE_USAGE_COPY_DST |
+    GPU_TEXTURE_USAGE_TEXTURE_BINDING;
 
   // WebGPU GPUShaderStage.COMPUTE = 0x4.
   const GPU_SHADER_STAGE_COMPUTE = 0x4;
@@ -387,9 +392,16 @@
 
   function extractTextureObject(e) {
     if (e.texture && typeof e.texture === 'object') return e.texture;
-    const res = e.boundResource !== undefined ? e.boundResource : e.resource;
-    if (res && typeof res === 'object' && res.texture && typeof res.texture === 'object') {
-      return res.texture;
+    if (e.textureObj && typeof e.textureObj === 'object') return e.textureObj;
+    const br = e.boundResource;
+    if (br && typeof br === 'object') {
+      if (br.texture && typeof br.texture === 'object') return br.texture;
+      if (br._wgpuOwnerTexture && typeof br._wgpuOwnerTexture === 'object') return br._wgpuOwnerTexture;
+    }
+    const res = e.resource;
+    if (res && typeof res === 'object') {
+      if (res.texture && typeof res.texture === 'object') return res.texture;
+      if (res._wgpuOwnerTexture && typeof res._wgpuOwnerTexture === 'object') return res._wgpuOwnerTexture;
     }
     return null;
   }
@@ -496,7 +508,10 @@
           }
 
           const boundRes = e.boundResource !== undefined ? e.boundResource : e.resource;
-          const vd = e.viewDesc || (boundRes && boundRes.viewDesc) || null;
+          const vd =
+            e.viewDesc ||
+            (boundRes && (boundRes.viewDesc || boundRes._wgpuViewDesc || boundRes.desc)) ||
+            null;
           const texObj = tex || attTex;
           const texMeta = e.textureMeta || null;
           const descSize = texObj && texObj.desc && texObj.desc.size ? texObj.desc.size : null;
@@ -681,7 +696,10 @@
             : null;
 
     // Resolve view subresource range (matching usage_scope_model.h::resolve_view_range).
-    const vd = viewDesc || (resource && resource.viewDesc) || null;
+    const vd =
+      viewDesc ||
+      (resource && (resource.viewDesc || resource._wgpuViewDesc || resource.desc)) ||
+      null;
     const is3d = dimension === '3d';
     const is1d = dimension === '1d';
     const maxLayers = is3d || is1d ? 1 : depthOrArrayLayers;
@@ -1094,14 +1112,14 @@
       this.beginPass();
     }
 
-    acquire(meta, currentFrame, createFn) {
+    acquire(meta, currentFrame, createFn, usageKey = '') {
       const needsViewFmt =
         !isDepthOrStencilFormat(meta.format) &&
         meta.viewFormat &&
         meta.viewFormat !== meta.format
           ? meta.viewFormat
           : '';
-      const key = `${meta.format}|${needsViewFmt}|${meta.dimension}|${meta.width}x${meta.height}x${meta.depthOrArrayLayers}|m${meta.mipLevelCount}`;
+      const key = `${meta.format}|${needsViewFmt}|${meta.dimension}|${meta.width}x${meta.height}x${meta.depthOrArrayLayers}|m${meta.mipLevelCount}${usageKey ? `|${usageKey}` : ''}`;
       let bucket = this._pools.get(key);
       if (!bucket) {
         bucket = { entries: [], used: 0 };
@@ -1324,6 +1342,7 @@
         postPassMergeChunks: 0,
         postPassMergeBytes: 0,
         texAliases: 0,
+        rwTexAliases: 0,
         texCopies: 0,
         texSharedReuses: 0,
         remappedBindGroupsCreated: 0,
@@ -1467,6 +1486,39 @@
           return null;
         }
       });
+    }
+
+    _acquireScratchStorageTexture(meta) {
+      const device = this._device;
+      if (!device || typeof device.createTexture !== 'function') return null;
+      return this._texturePool.acquire(
+        meta,
+        this._frameCount,
+        (m, needsViewFmt) => {
+          try {
+            const desc = {
+              label: 'playgta6-alias-scratch-rw-tex',
+              dimension: m.dimension,
+              size: {
+                width: m.width,
+                height: m.dimension === '1d' ? 1 : m.height,
+                depthOrArrayLayers: m.dimension === '1d' ? 1 : m.depthOrArrayLayers,
+              },
+              mipLevelCount: 1,
+              sampleCount: 1,
+              format: m.format,
+              usage: SCRATCH_STORAGE_TEXTURE_USAGE,
+            };
+            if (needsViewFmt) {
+              desc.viewFormats = [needsViewFmt];
+            }
+            return device.createTexture(desc);
+          } catch (_) {
+            return null;
+          }
+        },
+        'rw'
+      );
     }
 
     /**
@@ -1782,19 +1834,51 @@
 
       // ---- Plan texture conflicts ----
       // WebGPU validates texture usage scopes per subresource (mip + layer).
+      // 1) Read-only (sampled) + writable on overlapping subresource: copy sampled subresource to
+      //    pooled scratch texture (`texCopyIndices`).
+      // 2) Writable + writable storage-texture on overlapping subresource (within the same bind
+      //    group or across groups): keep the first non-overlapping writable binding direct on the
+      //    source texture and redirect subsequent overlapping writable bindings to distinct pooled
+      //    writable storage scratch textures (`rwTexTwinIndices`).
       const texCopyIndices = [];
+      const rwTexTwinIndices = [];
       const texMarked = texBindings.length > 0 ? new Uint8Array(texBindings.length) : null;
+      const rwTexMarked = texBindings.length > 0 ? new Uint8Array(texBindings.length) : null;
       if (texBindings.length > 1) {
+        const directTexWriters = [];
         for (let i = 0; i < texBindings.length; i += 1) {
           const a = texBindings[i];
+          if (a.writable) {
+            let overlapsDirect = false;
+            for (let d = 0; d < directTexWriters.length; d += 1) {
+              const w = texBindings[directTexWriters[d]];
+              if (sameTex(w, a) && texRangesOverlap(w.meta, a.meta)) {
+                if (!a.texture && w.texture) {
+                  a.texture = w.texture;
+                  if (!a.meta.hasKnownDims || !a.meta.hasKnownFormat) {
+                    const boundRes =
+                      a.entry.boundResource !== undefined ? a.entry.boundResource : a.entry.resource;
+                    a.meta = resolveTextureMeta(a.texture, a.entry.textureMeta, a.entry.viewDesc, boundRes);
+                  }
+                }
+                overlapsDirect = true;
+                break;
+              }
+            }
+            if (overlapsDirect) {
+              if (!rwTexMarked[i]) {
+                rwTexMarked[i] = 1;
+                rwTexTwinIndices.push(i);
+              }
+            } else {
+              directTexWriters.push(i);
+            }
+          }
           for (let j = i + 1; j < texBindings.length; j += 1) {
             const b = texBindings[j];
             if (!a.writable && !b.writable) continue;
+            if (a.writable && b.writable) continue;
             if (!sameTex(a, b) || !texRangesOverlap(a.meta, b.meta)) continue;
-            if (a.writable && b.writable) {
-              this._stats.unfixableTexWriters += 1;
-              continue;
-            }
             const roIdx = a.writable ? j : i;
             if (!texMarked[roIdx]) {
               texMarked[roIdx] = 1;
@@ -1838,7 +1922,13 @@
             }
             if (!texRangesOverlap(tb.meta, attRange)) continue;
             if (tb.writable) {
-              this._stats.unfixableTexWriters += 1;
+              if (!tb.attFallback) {
+                tb.attFallback = att;
+              }
+              if (!rwTexMarked[i]) {
+                rwTexMarked[i] = 1;
+                rwTexTwinIndices.push(i);
+              }
               continue;
             }
             if (att.writableDepth === true || att.writableStencil === true) {
@@ -1855,7 +1945,12 @@
         }
       }
 
-      if (roCopyIndices.length === 0 && rwTwinIndices.length === 0 && texCopyIndices.length === 0) {
+      if (
+        roCopyIndices.length === 0 &&
+        rwTwinIndices.length === 0 &&
+        texCopyIndices.length === 0 &&
+        rwTexTwinIndices.length === 0
+      ) {
         // E.g. non-overlapping writable buffer ranges or disjoint texture mips -> zero false positives!
         this._stats.fastPathHits += 1;
         return null;
@@ -2241,6 +2336,125 @@
         }
       }
 
+      // 4. Writable + Writable Storage Texture Subresource Aliasing (pooled storage scratch texture).
+      if (rwTexTwinIndices.length > 0) {
+        for (let k = 0; k < rwTexTwinIndices.length; k += 1) {
+          const tb = texBindings[rwTexTwinIndices[k]];
+          const srcTex = tb.texture || (tb.attFallback && tb.attFallback.texture) || null;
+          const m = tb.meta;
+          if (!srcTex || srcTex.destroyed === true) {
+            this._stats.unfixableTexWriters += 1;
+            continue;
+          }
+          const effSampleCount = Math.max(
+            m.sampleCount,
+            positiveIntOr(tb.attFallback && tb.attFallback.sampleCount, null, null, 1)
+          );
+          if (effSampleCount > 1) {
+            this._stats.unfixableTexMs += 1;
+            this._stats.unfixableTexWriters += 1;
+            continue;
+          }
+          const storageFormat = m.viewFormat || m.format || 'rgba8unorm';
+          const normFmt = normalizeFormat(m.format);
+          const normStorageFmt = normalizeFormat(storageFormat);
+          if (
+            isDepthOrStencilFormat(normStorageFmt) ||
+            m.aspect === 'depth-only' ||
+            m.aspect === 'stencil-only'
+          ) {
+            this._stats.unfixableTexDepth += 1;
+            this._stats.unfixableTexWriters += 1;
+            continue;
+          }
+          if (isCompressedFormat(normStorageFmt) || isCompressedFormat(normFmt)) {
+            this._stats.unfixableTexCompressed += 1;
+            this._stats.unfixableTexWriters += 1;
+            continue;
+          }
+
+          const is3d = m.dimension === '3d';
+          const is1d = m.dimension === '1d';
+          const mipWidth = Math.max(1, m.width >>> m.baseMip);
+          const mipHeight = is1d ? 1 : Math.max(1, m.height >>> m.baseMip);
+          const mipDepthOrLayers = is1d
+            ? 1
+            : is3d
+              ? Math.max(1, m.depthOrArrayLayers >>> m.baseMip)
+              : Math.max(1, m.layerCount);
+
+          const scratchMeta = {
+            width: mipWidth,
+            height: mipHeight,
+            depthOrArrayLayers: mipDepthOrLayers,
+            mipLevelCount: 1,
+            dimension: m.dimension,
+            format: storageFormat,
+            viewFormat: storageFormat,
+          };
+          const scratchTex = this._acquireScratchStorageTexture(scratchMeta);
+          if (!scratchTex) {
+            this._stats.unfixableTexWriters += 1;
+            continue;
+          }
+
+          const srcHasCopySrc =
+            m.usage === null || m.usage === 0 || (m.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0;
+          if (
+            srcHasCopySrc &&
+            normFmt === normStorageFmt &&
+            typeof encoder.copyTextureToTexture === 'function'
+          ) {
+            const originZ = is3d || is1d ? 0 : m.baseLayer;
+            const copyExtent = {
+              width: mipWidth,
+              height: mipHeight,
+              depthOrArrayLayers: mipDepthOrLayers,
+            };
+            encoder.copyTextureToTexture(
+              { texture: srcTex, mipLevel: m.baseMip, origin: { x: 0, y: 0, z: originZ } },
+              { texture: scratchTex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+              copyExtent
+            );
+            this._stats.texCopies += 1;
+          }
+
+          const scratchViewDim = is3d
+            ? '3d'
+            : is1d
+              ? '1d'
+              : m.viewDim === '2d-array'
+                ? '2d-array'
+                : '2d';
+          const scratchViewDesc = {
+            format: storageFormat,
+            dimension: scratchViewDim,
+            aspect: 'all',
+            baseMipLevel: 0,
+            mipLevelCount: 1,
+          };
+          if (!is3d && !is1d) {
+            scratchViewDesc.baseArrayLayer = 0;
+            scratchViewDesc.arrayLayerCount =
+              scratchViewDim === '2d-array' ? mipDepthOrLayers : 1;
+          }
+          let scratchView = null;
+          try {
+            scratchView = scratchTex.createView(scratchViewDesc);
+          } catch (_) {
+            scratchView = null;
+          }
+          if (!scratchView) {
+            this._stats.unfixableTexWriters += 1;
+            continue;
+          }
+
+          addSwap(tb.group, tb.entryIdx, -1, scratchView);
+          this._stats.rwTexAliases += 1;
+          this._stats.texAliases += 1;
+        }
+      }
+
       // ---- Rebuild only bind groups that have at least one swapped slot ----
       const outLen = Math.max(4, groupLen);
       const remappedBindGroups = new Array(outLen).fill(null);
@@ -2494,6 +2708,7 @@
         postPassMergeChunks: this._stats.postPassMergeChunks,
         postPassMergeBytes: this._stats.postPassMergeBytes,
         texAliases: this._stats.texAliases,
+        rwTexAliases: this._stats.rwTexAliases,
         texCopies: this._stats.texCopies,
         texSharedReuses: this._stats.texSharedReuses,
         remappedBindGroupsCreated: this._stats.remappedBindGroupsCreated,
@@ -2526,6 +2741,7 @@
     MERGE_KERNEL_WGSL,
     SCRATCH_BUFFER_USAGE,
     SCRATCH_TEXTURE_USAGE,
+    SCRATCH_STORAGE_TEXTURE_USAGE,
     DEFAULT_BUFFER_SOFT_BUDGET_BYTES,
     DEFAULT_TEXTURE_SOFT_BUDGET_BYTES,
     DEFAULT_IDLE_FRAMES,

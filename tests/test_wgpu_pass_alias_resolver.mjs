@@ -1315,7 +1315,7 @@ test('Texture aliasing guardrails: uncopyable formats / missing COPY_SRC / dual 
     format: 'rgba8unorm',
     usage: TEX_STORAGE_BINDING | TEX_COPY_SRC,
   });
-  const res2 = resolver.resolvePassAliases(enc, [
+  const dualGroups = [
     {
       groupIndex: 0,
       layout: bgl,
@@ -1324,8 +1324,31 @@ test('Texture aliasing guardrails: uncopyable formats / missing COPY_SRC / dual 
         { binding: 1, texture: texDualWrite, resource: texDualWrite.createView(), isWritableTexture: true },
       ],
     },
+  ];
+  const res2 = resolver.resolvePassAliases(enc, dualGroups);
+  assert.ok(res2 && res2.remappedBindGroups[0], 'dual writable rgba8unorm storage texture is now resolved via scratch storage texture');
+  assert.equal(resolver.getStats().rwTexAliases, 1);
+  assert.deepEqual(validateFinalPassScope(dualGroups, res2), []);
+  assert.deepEqual(gpu.validationErrors, []);
+
+  // Truly unfixable dual-writable texture (e.g. multisampled sampleCount: 4) still handled safely.
+  const texDualMs = gpu.device.createTexture({
+    size: { width: 32, height: 32, depthOrArrayLayers: 1 },
+    format: 'rgba8unorm',
+    sampleCount: 4,
+    usage: TEX_STORAGE_BINDING | TEX_COPY_SRC,
+  });
+  const res3 = resolver.resolvePassAliases(enc, [
+    {
+      groupIndex: 0,
+      layout: bgl,
+      entries: [
+        { binding: 0, texture: texDualMs, resource: texDualMs.createView(), isWritableTexture: true },
+        { binding: 1, texture: texDualMs, resource: texDualMs.createView(), isWritableTexture: true },
+      ],
+    },
   ]);
-  assert.equal(res2, null);
+  assert.equal(res3, null);
   assert.equal(resolver.getStats().unfixableTexWriters, 1);
   assert.deepEqual(gpu.validationErrors, []);
 });
