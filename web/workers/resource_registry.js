@@ -19,6 +19,8 @@
   const DEFAULT_MAX_CACHED_VIEWS_PER_TEXTURE = 16;
   const FAST_HANDLE_LIMIT = 65536;
   const DEFAULT_MAX_STALE_HANDLE_HISTORY = 16384;
+  const DEFAULT_MAX_TEXTURE_GENERATION_HISTORY = 16384;
+  const EMPTY_ARRAY = Object.freeze([]);
 
   const VRAM_PRESSURE_TIER = Object.freeze({
     NORMAL: 'normal',
@@ -1689,6 +1691,7 @@
         includeSrgbSiblingViewFormat = false,
         maxCachedViewsPerTexture = DEFAULT_MAX_CACHED_VIEWS_PER_TEXTURE,
         maxStaleHandleHistory = DEFAULT_MAX_STALE_HANDLE_HISTORY,
+        maxTextureGenerationHistory = DEFAULT_MAX_TEXTURE_GENERATION_HISTORY,
         onBudgetWarning = null,
         onPressureChange = null,
         onDestroyError = null,
@@ -1733,6 +1736,7 @@
       assertPositiveInteger(framesInFlight, 'framesInFlight');
       assertPositiveInteger(maxCachedViewsPerTexture, 'maxCachedViewsPerTexture');
       assertPositiveInteger(maxStaleHandleHistory, 'maxStaleHandleHistory');
+      assertPositiveInteger(maxTextureGenerationHistory, 'maxTextureGenerationHistory');
       assertUnitRatio(vramReclaimTriggerRatio, 'vramReclaimTriggerRatio');
       assertUnitRatio(vramReclaimTargetRatio, 'vramReclaimTargetRatio');
 
@@ -1780,6 +1784,9 @@
       this.includeSrgbSiblingViewFormat = Boolean(includeSrgbSiblingViewFormat);
       this.maxCachedViewsPerTexture = maxCachedViewsPerTexture;
       this._maxStaleHandleHistory = maxStaleHandleHistory;
+      this._maxTextureGenerationHistory = maxTextureGenerationHistory;
+      this._textureGenerationFloor = 0;
+      this._deviceLostCount = 0;
       this._onBudgetWarning = onBudgetWarning;
       this._onPressureChange = onPressureChange;
       this._onDestroyError = onDestroyError;
@@ -1852,8 +1859,12 @@
       this._textureMeta = new Map();
 
       // Per-texture generation counters and cached GPUTextureView tracking (W178).
+      // `_inactiveTextureGeneration` is strictly bounded to `_maxTextureGenerationHistory`
+      // with monotonic `_textureGenerationFloor` so retired/evicted handles never alias stale views.
       /** @type {Map<number, number>} */
-      this._textureGenerationByHandle = new Map();
+      this._inactiveTextureGeneration = new Map();
+      /** @type {Map<number, number>} */
+      this._textureGenerationByHandle = this._inactiveTextureGeneration;
       /** @type {Map<number, number>} */
       this._activeTextureGeneration = new Map();
       /** @type {Map<number, Map<string, object>>} */
@@ -2430,12 +2441,36 @@
       }
     }
 
+    _archiveInactiveTextureGeneration(handle, gen) {
+      if (typeof gen !== 'number' || gen < 1) {
+        return;
+      }
+      const map = this._inactiveTextureGeneration;
+      if (map.has(handle)) {
+        map.delete(handle);
+      } else if (map.size >= this._maxTextureGenerationHistory) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldestGen = map.get(oldestKey) || 0;
+          if (oldestGen > this._textureGenerationFloor) {
+            this._textureGenerationFloor = oldestGen;
+          }
+          map.delete(oldestKey);
+        }
+      }
+      map.set(handle, gen);
+    }
+
     _cleanupKindMetadata(kind, handle, entry, reason = 'retire') {
       if (kind === RESOURCE_KIND.BUFFER) {
         this._bufferMeta.delete(handle);
       } else if (kind === RESOURCE_KIND.TEXTURE) {
         this._textureMeta.delete(handle);
-        this._activeTextureGeneration.delete(handle);
+        const activeGen = this._activeTextureGeneration.get(handle);
+        if (activeGen !== undefined) {
+          this._activeTextureGeneration.delete(handle);
+          this._archiveInactiveTextureGeneration(handle, activeGen);
+        }
         this._invalidateTextureViews(handle, { retireLinkedTableViews: true });
       } else if (kind === RESOURCE_KIND.TEXTURE_VIEW) {
         if (entry.textureId !== undefined && entry.textureId !== null) {
@@ -2641,15 +2676,23 @@
 
     _sealUnsealedRetirements() {
       const pending = this._pendingRetire;
-      const batch = [];
-      for (let i = 0; i < pending.length; i += 1) {
+      const len = pending.length;
+      if (len === 0) {
+        return EMPTY_ARRAY;
+      }
+      let batch = null;
+      for (let i = 0; i < len; i += 1) {
         const entry = pending[i];
         if (!entry.sealed) {
           entry.sealed = true;
-          batch.push(entry);
+          if (batch === null) {
+            batch = [entry];
+          } else {
+            batch.push(entry);
+          }
         }
       }
-      return batch;
+      return batch !== null ? batch : EMPTY_ARRAY;
     }
 
     _destroyEntry(entry) {
@@ -2665,7 +2708,7 @@
       if (resource && typeof resource === 'object' && !this._destroyedResources.has(resource)) {
         this._destroyedResources.add(resource);
         this._hasDestroyedResources = true;
-        if (typeof resource.destroy === 'function') {
+        if (resource.destroyed !== true && typeof resource.destroy === 'function') {
           try {
             resource.destroy();
           } catch (err) {
@@ -3000,6 +3043,8 @@
             if (autoMeta) {
               this._textureMeta.set(handle, autoMeta);
             }
+          } else if (kind === RESOURCE_KIND.BIND_GROUP && Array.isArray(meta.dependencies)) {
+            this.trackBindGroupDependencies(handle, meta.dependencies);
           }
 
           this._updateVramPeaks(vramKind);
@@ -3013,10 +3058,14 @@
 
       let textureGeneration = 0;
       if (kind === RESOURCE_KIND.TEXTURE) {
-        const prevGen = this._textureGenerationByHandle.get(handle) || 0;
-        const isRecreation = prevGen > 0;
-        textureGeneration = prevGen + 1;
-        this._textureGenerationByHandle.set(handle, textureGeneration);
+        const prevInactive = this._inactiveTextureGeneration.get(handle);
+        if (prevInactive !== undefined) {
+          this._inactiveTextureGeneration.delete(handle);
+        }
+        const prevGen = prevInactive !== undefined ? prevInactive : 0;
+        const isRecreation = prevInactive !== undefined || this._retiredTextures.has(handle);
+        const baseGen = prevGen > this._textureGenerationFloor ? prevGen : this._textureGenerationFloor;
+        textureGeneration = baseGen + 1;
         this._activeTextureGeneration.set(handle, textureGeneration);
         if (isRecreation) {
           this._textureRecreations += 1;
@@ -3235,6 +3284,13 @@
       if (!buffer) {
         return false;
       }
+      if (
+        buffer.destroyed === true ||
+        (this._hasDestroyedResources && this._destroyedResources.has(buffer))
+      ) {
+        this._staleLookupMisses += 1;
+        return false;
+      }
 
       const device = this._resolveDevice(options && options.device, 'writeBuffer');
       const dstOffset = Math.max(0, Math.floor(Number(bufferOffset) || 0));
@@ -3399,7 +3455,13 @@
         texture &&
         typeof texture.createView === 'function'
       ) {
-        const textureView = texture.createView();
+        let textureView;
+        try {
+          textureView = texture.createView();
+        } catch (err) {
+          this.destroy(RESOURCE_KIND.TEXTURE, handle);
+          throw err;
+        }
         this.register(RESOURCE_KIND.TEXTURE_VIEW, handle, textureView, {
           byteSize: 0,
           label: `textureView:${handle}`,
@@ -4300,15 +4362,33 @@
     }
 
     /**
+     * O(1) alias for `retire(kind, handle)` removing `(kind, handle)` from active tables
+     * and enqueuing deferred GPU destruction.
+     *
+     * @param {string} kind
+     * @param {number} handle
+     * @returns {boolean} True if an active resource was retired, false otherwise
+     */
+    delete(kind, handle) {
+      return this.retire(kind, handle);
+    }
+
+    /**
      * Immediately remove and destroy a single active resource `(kind, handle)`,
      * reclaiming its per-kind VRAM bytes and recording eviction telemetry
      * (`evictedCount`, `evictedBytes`) without waiting for `framesInFlight`.
      *
-     * @param {string} kind
-     * @param {number} handle
-     * @returns {boolean} True if an active resource was destroyed, false otherwise
+     * When invoked with zero arguments (`registry.destroy()`), idempotently destroys
+     * all active and deferred resources (equivalent to `destroyAll()`).
+     *
+     * @param {string} [kind]
+     * @param {number} [handle]
+     * @returns {boolean | { destroyedCount: number, freedBytes: number }}
      */
     destroy(kind, handle) {
+      if (kind === undefined && handle === undefined) {
+        return this.destroyAll();
+      }
       assertValidKind(kind);
       assertValidHandle(handle);
 
@@ -4473,7 +4553,7 @@
 
       const batch = this._sealUnsealedRetirements();
 
-      if (fencePromise && typeof fencePromise.then === 'function') {
+      if (batch.length > 0 && fencePromise && typeof fencePromise.then === 'function') {
         const generation = this._generation;
         for (let i = 0; i < batch.length; i += 1) {
           batch[i].hasFence = true;
@@ -4581,6 +4661,12 @@
         }
       }
 
+      if (pending.length > len) {
+        for (let i = len; i < pending.length; i += 1) {
+          pending[writeIdx] = pending[i];
+          writeIdx += 1;
+        }
+      }
       pending.length = writeIdx;
       this._hasFenceDonePending = false;
       if (destroyedCount > 0 || freedBytes > 0) {
@@ -4652,6 +4738,12 @@
         }
       }
 
+      if (pending.length > len) {
+        for (let i = len; i < pending.length; i += 1) {
+          pending[writeIdx] = pending[i];
+          writeIdx += 1;
+        }
+      }
       pending.length = writeIdx;
       this._hasFenceDonePending = false;
       if (destroyedCount > 0 || freedBytes > 0) {
@@ -4709,6 +4801,12 @@
             if (writeIdx !== i) {
               pending[writeIdx] = entry;
             }
+            writeIdx += 1;
+          }
+        }
+        if (pending.length > len) {
+          for (let i = len; i < pending.length; i += 1) {
+            pending[writeIdx] = pending[i];
             writeIdx += 1;
           }
         }
@@ -4974,6 +5072,8 @@
         rgba8unormTextures: sanitizeNonNegativeCounter(this._rgba8unormTextures),
         cachedViewCount,
         prunedBindGroups: sanitizeNonNegativeCounter(this._prunedBindGroups),
+        deviceLostCount: sanitizeNonNegativeCounter(this._deviceLostCount),
+        textureGenerationHistorySize: this._inactiveTextureGeneration.size,
       };
     }
 
@@ -5088,6 +5188,9 @@
       this._textureViewCache.clear();
       this._defaultTextureViews.clear();
       this._linkedViewHandlesByTexture.clear();
+      for (const [texHandle, texGen] of this._activeTextureGeneration.entries()) {
+        this._archiveInactiveTextureGeneration(texHandle, texGen);
+      }
       this._activeTextureGeneration.clear();
       this._bgToDepKeys.clear();
       this._depKeyToBgHandles.clear();
@@ -5133,6 +5236,7 @@
       this._pendingRetireBytes = 0;
       this._hasFenceDonePending = false;
       this._budgetExceeded = false;
+      this._lastPressureTier = VRAM_PRESSURE_TIER.NORMAL;
 
       let destroyedCount = 0;
       let freedBytes = 0;
@@ -5173,6 +5277,31 @@
     reset() {
       return this.destroyAll();
     }
+
+    /**
+     * Idempotent WebGPU `device.lost` handler: destroys all active and deferred GPU
+     * resources without double-destroy, invalidates all cached views and attached bind-group
+     * caches, resets VRAM pressure tier to normal, and detaches (or rebinds if `options.device`
+     * is supplied) the `GPUDevice`.
+     *
+     * @param {{ device?: object | null, keepDevice?: boolean }} [options]
+     * @returns {{ destroyedCount: number, freedBytes: number, deviceLostCount: number }}
+     */
+    onDeviceLost(options = EMPTY_OBJ) {
+      const opts = options && typeof options === 'object' ? options : EMPTY_OBJ;
+      this._deviceLostCount += 1;
+      const result = this.destroyAll();
+      if (opts.device !== undefined) {
+        this.setDevice(opts.device);
+      } else if (opts.keepDevice !== true) {
+        this.device = null;
+      }
+      return {
+        destroyedCount: result.destroyedCount,
+        freedBytes: result.freedBytes,
+        deviceLostCount: this._deviceLostCount,
+      };
+    }
   }
 
   const exportsObj = Object.freeze({
@@ -5183,6 +5312,7 @@
     DEFAULT_MAX_CACHED_VIEWS_PER_TEXTURE,
     FAST_HANDLE_LIMIT,
     DEFAULT_MAX_STALE_HANDLE_HISTORY,
+    DEFAULT_MAX_TEXTURE_GENERATION_HISTORY,
     CREATE_TEXTURE2_OPCODE,
     CREATE_TEXTURE2_PAYLOAD_BYTES,
     MAX_TEXTURE_VIEW_FORMATS,
@@ -5243,6 +5373,7 @@
       DEFAULT_MAX_CACHED_VIEWS_PER_TEXTURE,
       FAST_HANDLE_LIMIT,
       DEFAULT_MAX_STALE_HANDLE_HISTORY,
+      DEFAULT_MAX_TEXTURE_GENERATION_HISTORY,
       CREATE_TEXTURE2_OPCODE,
       CREATE_TEXTURE2_PAYLOAD_BYTES,
       MAX_TEXTURE_VIEW_FORMATS,

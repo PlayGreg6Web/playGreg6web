@@ -716,6 +716,7 @@ class HttpfsLruChunkCache {
     this._mruKey = null;
     this._mruEntry = null;
     this._generation = 0;
+    this._destroyed = false;
     this._inFlight = new Map();
     this._pendingPrefetches = new Set();
     this._activePrefetchCount = 0;
@@ -833,6 +834,7 @@ class HttpfsLruChunkCache {
   }
 
   destroy() {
+    this._destroyed = true;
     this.clear({ clearFileSizes: true });
     this._inFlight.clear();
     this._pendingPrefetches.clear();
@@ -1025,11 +1027,18 @@ class HttpfsLruChunkCache {
     if (maxRetries <= 0) {
       return this._fetchRawRangeOnce(url, start, end);
     }
+    const generation = this._generation;
     let attempt = 0;
     while (true) {
+      if (this._destroyed || this._generation !== generation) {
+        throw new Error('HTTPFS range request aborted');
+      }
       try {
         return await this._fetchRawRangeOnce(url, start, end);
       } catch (err) {
+        if (this._destroyed || this._generation !== generation) {
+          throw err;
+        }
         const status = err && typeof err.status === 'number' ? err.status : null;
         const retryable = status === null || isRetryableHttpStatus(status);
         if (!retryable || attempt >= maxRetries) {
@@ -1043,6 +1052,9 @@ class HttpfsLruChunkCache {
         this._stats.retryAttempts += 1;
         if (delayMs > 0 && typeof setTimeout === 'function') {
           await new Promise((r) => setTimeout(r, delayMs));
+        }
+        if (this._destroyed || this._generation !== generation) {
+          throw err;
         }
       }
     }
@@ -2295,6 +2307,7 @@ class HttpfsMailboxHost {
     this._pendingReadReqLen = 0;
     this._pendingReadProvisionalNext = 0;
     this._running = false;
+    this._destroyed = false;
     this._loopPromise = null;
     this._pollTimer = null;
     this._pollResolve = null;
@@ -2595,12 +2608,36 @@ class HttpfsMailboxHost {
     if (this._hasPendingFinalize) {
       this._finalizeTiming();
     }
-    writeInt64LE(this._headerView, HttpfsOffsets.RESULT, result);
-    Atomics.store(this._statusView, 0, status);
-    if (this._isShared) {
-      // Wake all waiters on statusView[0] so the active lane owner wakes even when
-      // contending pthreads are also sleeping on this shared lane.
+    if (!this._isShared) {
+      if (this._statusView[0] === HttpfsStatus.Shutdown && status !== HttpfsStatus.Shutdown) {
+        return;
+      }
+      writeInt64LE(this._headerView, HttpfsOffsets.RESULT, result);
+      this._statusView[0] = status;
+      return;
+    }
+    if (status === HttpfsStatus.Shutdown) {
+      writeInt64LE(this._headerView, HttpfsOffsets.RESULT, result);
+      Atomics.store(this._statusView, 0, HttpfsStatus.Shutdown);
       Atomics.notify(this._statusView, 0);
+      return;
+    }
+    if (Atomics.load(this._statusView, 0) === HttpfsStatus.Shutdown) {
+      return;
+    }
+    writeInt64LE(this._headerView, HttpfsOffsets.RESULT, result);
+    // Atomically publish response without ever overwriting a concurrent Shutdown signal.
+    for (;;) {
+      const cur = Atomics.load(this._statusView, 0);
+      if (cur === HttpfsStatus.Shutdown) {
+        return;
+      }
+      if (Atomics.compareExchange(this._statusView, 0, cur, status) === cur) {
+        // Wake all waiters on statusView[0] so the active lane owner wakes even when
+        // contending pthreads are also sleeping on this shared lane.
+        Atomics.notify(this._statusView, 0);
+        return;
+      }
     }
   }
 
@@ -2982,6 +3019,10 @@ class HttpfsMailboxHost {
 
     const offset = Number(offsetBig);
     const reqLen = lengthBig > BigInt(cap) ? cap : Number(lengthBig);
+    if (offset > Number.MAX_SAFE_INTEGER - reqLen) {
+      this.completeResponse(-22, HttpfsStatus.Error);
+      return;
+    }
     return this._handleReadValidated(handle, offset, reqLen);
   }
 
@@ -3481,7 +3522,7 @@ class HttpfsMailboxHost {
   }
 
   _dispatchOnce() {
-    if (this._inFlight) {
+    if (this._destroyed || this._inFlight) {
       return false;
     }
     const status = Atomics.load(this._statusView, 0);
@@ -3534,7 +3575,11 @@ class HttpfsMailboxHost {
             const lengthHi = header.getUint32(HttpfsOffsets.LENGTH + 4, true);
             const offset = offsetHi === 0 ? offsetLo : offsetHi * TWO_POW_32 + offsetLo;
             const reqLen = lengthHi !== 0 || lengthLo > cap ? cap : lengthLo;
-            pending = this._handleReadValidated(handle, offset, reqLen);
+            if (offset > Number.MAX_SAFE_INTEGER - reqLen) {
+              this.completeResponse(-22, HttpfsStatus.Error);
+            } else {
+              pending = this._handleReadValidated(handle, offset, reqLen);
+            }
           }
         } else {
           const offsetBig = header.getBigUint64(HttpfsOffsets.OFFSET, true);
@@ -3672,6 +3717,9 @@ class HttpfsMailboxHost {
   }
 
   start() {
+    if (this._destroyed) {
+      return Promise.resolve();
+    }
     if (this._running && this._loopPromise) {
       return this._loopPromise;
     }
@@ -3794,7 +3842,16 @@ class HttpfsMailboxHost {
     return pending || Promise.resolve();
   }
 
+  abort() {
+    return this.stop();
+  }
+
+  onDeviceLost() {
+    return this.stop();
+  }
+
   destroy() {
+    this._destroyed = true;
     const stopPromise = this.stop();
     this._reqHandleRec = null;
     this._pendingReadRec = null;
@@ -3834,6 +3891,15 @@ function normalizePreferredLane(preferredLane, laneCount) {
   }
   const n = Math.floor(preferredLane);
   return ((n % laneCount) + laneCount) % laneCount;
+}
+
+function isValidMailboxHandle(handle) {
+  return (
+    typeof handle === 'number' &&
+    Number.isInteger(handle) &&
+    handle >= 0 &&
+    handle <= 0x7fffffff
+  );
 }
 
 function validateReadOffset(offset) {
@@ -3891,6 +3957,7 @@ class HttpfsMailboxClient {
     this._lastSubarrayLen = -1;
     this._lastSubarrayView = null;
     this._payloadViewCache = null;
+    this._destroyed = false;
   }
 
   setResponder(responder) {
@@ -3901,7 +3968,21 @@ class HttpfsMailboxClient {
     return effectivePayloadCapacity(this._headerView, this._payloadView.byteLength);
   }
 
+  shutdown() {
+    if (this._statusView) {
+      Atomics.store(this._statusView, 0, HttpfsStatus.Shutdown);
+      if (this._isShared) {
+        Atomics.notify(this._statusView, 0);
+      }
+    }
+  }
+
+  abort() {
+    this.shutdown();
+  }
+
   destroy() {
+    this._destroyed = true;
     this._responder = null;
     this._encodeScratch = null;
     this._lastSubarrayLen = -1;
@@ -4118,18 +4199,32 @@ class HttpfsMailboxClient {
         }
       }
     }
-    while (cur === HttpfsStatus.RequestReady) {
-      const waitResult = Atomics.wait(
-        this._statusView,
-        0,
-        HttpfsStatus.RequestReady,
-        this._timeoutMs,
-      );
-      cur = Atomics.load(this._statusView, 0);
-      if (waitResult === 'timed-out' && cur === HttpfsStatus.RequestReady) {
-        this._lastStatus = HttpfsStatus.Error;
-        this._lastResultNum = -110;
-        return;
+    if (cur === HttpfsStatus.RequestReady) {
+      const deadline = defaultNowMs() + this._timeoutMs;
+      while (cur === HttpfsStatus.RequestReady) {
+        if (this._destroyed) {
+          this._lastStatus = HttpfsStatus.Shutdown;
+          this._lastResultNum = -1;
+          return;
+        }
+        const remaining = deadline - defaultNowMs();
+        if (remaining <= 0) {
+          this._lastStatus = HttpfsStatus.Error;
+          this._lastResultNum = -110;
+          return;
+        }
+        const waitResult = Atomics.wait(
+          this._statusView,
+          0,
+          HttpfsStatus.RequestReady,
+          remaining,
+        );
+        cur = Atomics.load(this._statusView, 0);
+        if (waitResult === 'timed-out' && cur === HttpfsStatus.RequestReady) {
+          this._lastStatus = HttpfsStatus.Error;
+          this._lastResultNum = -110;
+          return;
+        }
       }
     }
 
@@ -4173,24 +4268,38 @@ class HttpfsMailboxClient {
       return;
     }
 
-    while (cur === HttpfsStatus.RequestReady) {
-      if (typeof Atomics.waitAsync === 'function') {
-        const waitObj = Atomics.waitAsync(
-          this._statusView,
-          0,
-          HttpfsStatus.RequestReady,
-          this._timeoutMs,
-        );
-        const waitResult = waitObj.async ? await waitObj.value : waitObj.value;
-        cur = Atomics.load(this._statusView, 0);
-        if (waitResult === 'timed-out' && cur === HttpfsStatus.RequestReady) {
+    if (cur === HttpfsStatus.RequestReady) {
+      const deadline = defaultNowMs() + this._timeoutMs;
+      while (cur === HttpfsStatus.RequestReady) {
+        if (this._destroyed) {
+          this._lastStatus = HttpfsStatus.Shutdown;
+          this._lastResultNum = -1;
+          return;
+        }
+        const remaining = deadline - defaultNowMs();
+        if (remaining <= 0) {
           this._lastStatus = HttpfsStatus.Error;
           this._lastResultNum = -110;
           return;
         }
-      } else {
-        await new Promise((r) => setTimeout(r, 1));
-        cur = Atomics.load(this._statusView, 0);
+        if (typeof Atomics.waitAsync === 'function') {
+          const waitObj = Atomics.waitAsync(
+            this._statusView,
+            0,
+            HttpfsStatus.RequestReady,
+            remaining,
+          );
+          const waitResult = waitObj.async ? await waitObj.value : waitObj.value;
+          cur = Atomics.load(this._statusView, 0);
+          if (waitResult === 'timed-out' && cur === HttpfsStatus.RequestReady) {
+            this._lastStatus = HttpfsStatus.Error;
+            this._lastResultNum = -110;
+            return;
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 1));
+          cur = Atomics.load(this._statusView, 0);
+        }
       }
     }
 
@@ -4375,7 +4484,7 @@ class HttpfsMailboxClient {
   }
 
   open(relPath) {
-    if (typeof relPath !== 'string' || relPath.length === 0) {
+    if (this._destroyed || typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
     }
     const cap = this.payloadCapacity;
@@ -4394,7 +4503,7 @@ class HttpfsMailboxClient {
   }
 
   async openAsync(relPath) {
-    if (typeof relPath !== 'string' || relPath.length === 0) {
+    if (this._destroyed || typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
     }
     const cap = this.payloadCapacity;
@@ -4464,8 +4573,13 @@ class HttpfsMailboxClient {
         const status = this._lastStatus;
         const result = this._lastResultNum;
         lastStatus = status;
-        if (status !== HttpfsStatus.ResponseReady || result < 0 || result > chunk) {
-          return result < 0 ? result : -1;
+        if (
+          status !== HttpfsStatus.ResponseReady ||
+          !Number.isSafeInteger(result) ||
+          result < 0 ||
+          result > chunk
+        ) {
+          return Number.isFinite(result) && result < 0 ? result : -1;
         }
 
         const got = result;
@@ -4539,8 +4653,13 @@ class HttpfsMailboxClient {
         const status = this._lastStatus;
         const result = this._lastResultNum;
         lastStatus = status;
-        if (status !== HttpfsStatus.ResponseReady || result < 0 || result > chunk) {
-          return result < 0 ? result : -1;
+        if (
+          status !== HttpfsStatus.ResponseReady ||
+          !Number.isSafeInteger(result) ||
+          result < 0 ||
+          result > chunk
+        ) {
+          return Number.isFinite(result) && result < 0 ? result : -1;
         }
 
         const got = result;
@@ -4569,8 +4688,8 @@ class HttpfsMailboxClient {
   }
 
   read(handle, offset, dst, len) {
-    const h = Number(handle) | 0;
-    if (h < 0) return -1;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return -1;
+    const h = handle | 0;
     if (!(dst instanceof Uint8Array)) return -1;
     const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
     if (reqLen === 0) return 0;
@@ -4586,8 +4705,8 @@ class HttpfsMailboxClient {
   }
 
   async readAsync(handle, offset, dst, len) {
-    const h = Number(handle) | 0;
-    if (h < 0) return -1;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return -1;
+    const h = handle | 0;
     if (!(dst instanceof Uint8Array)) return -1;
     const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
     if (reqLen === 0) return 0;
@@ -4653,8 +4772,8 @@ class HttpfsMailboxClient {
   }
 
   close(handle) {
-    const h = Number(handle) | 0;
-    if (h < 0) return false;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return false;
+    const h = handle | 0;
     if (!this._acquireLaneSync()) {
       return false;
     }
@@ -4662,8 +4781,8 @@ class HttpfsMailboxClient {
   }
 
   async closeAsync(handle) {
-    const h = Number(handle) | 0;
-    if (h < 0) return false;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return false;
+    const h = handle | 0;
     const fast = this._tryAcquireLaneImmediate();
     if (fast === HttpfsStatus.Shutdown) {
       return false;
@@ -4717,6 +4836,9 @@ class HttpfsMailboxClient {
   }
 
   stat(relPath) {
+    if (this._destroyed) {
+      return -1;
+    }
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
     }
@@ -4736,6 +4858,9 @@ class HttpfsMailboxClient {
   }
 
   async statAsync(relPath) {
+    if (this._destroyed) {
+      return -1;
+    }
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
     }
@@ -4828,6 +4953,7 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
     this._waitCount = 0;
     this._lastLaneIndex = -1;
     this._acquiresByLane = new Uint32Array(count);
+    this._destroyed = false;
   }
 
   get laneCount() {
@@ -4880,7 +5006,19 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
     this._acquiresByLane.fill(0);
   }
 
+  shutdown() {
+    const lanes = this._lanes;
+    for (let i = 0; i < lanes.length; i += 1) {
+      lanes[i].shutdown();
+    }
+  }
+
+  abort() {
+    this.shutdown();
+  }
+
   destroy() {
+    this._destroyed = true;
     this._responder = null;
     const lanes = this._lanes;
     for (let i = 0; i < lanes.length; i += 1) {
@@ -5116,7 +5254,7 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   open(relPath) {
-    if (typeof relPath !== 'string' || relPath.length === 0) {
+    if (this._destroyed || typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
     }
     const maxCap = this._maxPayloadCapacity;
@@ -5136,7 +5274,7 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   async openAsync(relPath) {
-    if (typeof relPath !== 'string' || relPath.length === 0) {
+    if (this._destroyed || typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
     }
     const maxCap = this._maxPayloadCapacity;
@@ -5164,8 +5302,8 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   read(handle, offset, dst, len) {
-    const h = Number(handle) | 0;
-    if (h < 0) return -1;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return -1;
+    const h = handle | 0;
     if (!(dst instanceof Uint8Array)) return -1;
     const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
     if (reqLen === 0) return 0;
@@ -5182,8 +5320,8 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   async readAsync(handle, offset, dst, len) {
-    const h = Number(handle) | 0;
-    if (h < 0) return -1;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return -1;
+    const h = handle | 0;
     if (!(dst instanceof Uint8Array)) return -1;
     const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
     if (reqLen === 0) return 0;
@@ -5208,8 +5346,8 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   close(handle) {
-    const h = Number(handle) | 0;
-    if (h < 0) return false;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return false;
+    const h = handle | 0;
     const laneIdx = this._acquireLaneSync();
     if (laneIdx < 0) {
       return false;
@@ -5218,8 +5356,8 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   async closeAsync(handle) {
-    const h = Number(handle) | 0;
-    if (h < 0) return false;
+    if (this._destroyed || !isValidMailboxHandle(handle)) return false;
+    const h = handle | 0;
     let laneIdx = this._tryAcquireAnyLaneImmediate();
     if (laneIdx === -2) {
       return false;
@@ -5236,6 +5374,9 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   stat(relPath) {
+    if (this._destroyed) {
+      return -1;
+    }
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
     }
@@ -5256,6 +5397,9 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
   }
 
   async statAsync(relPath) {
+    if (this._destroyed) {
+      return -1;
+    }
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
     }
@@ -5329,6 +5473,7 @@ class HttpfsMailboxPoolHost {
     this._pollCursor = 0;
     this._pollResults = new Array(slotBuffers.length).fill(false);
     this._slotPromises = new Array(slotBuffers.length);
+    this._destroyed = false;
   }
 
   _syncSlotLaneIndices() {
@@ -5467,6 +5612,9 @@ class HttpfsMailboxPoolHost {
    * round-robin cursor past the last dispatched lane so no lane can starve siblings.
    */
   pollOnce(maxDispatches) {
+    if (this._destroyed) {
+      return 0;
+    }
     this._syncSlotLaneIndices();
     const slots = this._slots;
     const count = slots.length;
@@ -5500,6 +5648,9 @@ class HttpfsMailboxPoolHost {
   }
 
   processOnce() {
+    if (this._destroyed) {
+      return Promise.resolve(new Array(this._slots.length).fill(false));
+    }
     this._syncSlotLaneIndices();
     const slots = this._slots;
     const count = slots.length;
@@ -5533,6 +5684,9 @@ class HttpfsMailboxPoolHost {
   }
 
   start() {
+    if (this._destroyed) {
+      return Promise.resolve([]);
+    }
     this._syncSlotLaneIndices();
     const slots = this._slots;
     const count = slots.length;
@@ -5568,7 +5722,16 @@ class HttpfsMailboxPoolHost {
     return done;
   }
 
+  abort() {
+    return this.stop();
+  }
+
+  onDeviceLost() {
+    return this.stop();
+  }
+
   destroy() {
+    this._destroyed = true;
     const stopPromise = this.stop();
     const slots = this._slots;
     for (let i = 0; i < slots.length; i += 1) {
@@ -5810,6 +5973,19 @@ class HttpfsMailboxPoolClient {
     } finally {
       this._endSlotStats(startMs, slotIdx);
     }
+  }
+
+  shutdown() {
+    for (let i = 0; i < this._clients.length; i += 1) {
+      if (typeof this._clients[i].shutdown === 'function') {
+        this._clients[i].shutdown();
+      }
+    }
+    this.destroy();
+  }
+
+  abort() {
+    this.shutdown();
   }
 
   destroy() {
