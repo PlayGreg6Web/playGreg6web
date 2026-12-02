@@ -8,6 +8,11 @@
 // Zero external dependencies; UMD dual-compatible for classic Web Workers
 // (importScripts + globalThis.PlayGta6CompileConcurrencyGate) and Node CommonJS (module.exports).
 (function (root) {
+  const RAM_LOW_GIB_THRESHOLD = 4;
+  const CHROMIUM_DEVICE_MEMORY_PRIVACY_CAP_GIB = 8;
+  const LOW_HARDWARE_CONCURRENCY_THRESHOLD = 4;
+  const HIGH_HARDWARE_CONCURRENCY_THRESHOLD = 8;
+  const RAM_LOW_CAP = 2;
   const RAM_16GIB_CAP = 2;
   const RAM_32GIB_CAP = 4;
   const RAM_HIGH_CAP = 6;
@@ -119,6 +124,14 @@
     return value;
   }
 
+  function isNodeNonBrowserRuntime() {
+    return (
+      typeof process !== 'undefined' &&
+      Boolean(process.versions && process.versions.node) &&
+      typeof window === 'undefined'
+    );
+  }
+
   function readRuntimeDeviceMemoryGiB(options) {
     if (options && typeof options === 'object') {
       const explicitGiB = toFinitePositiveNumber(
@@ -138,6 +151,12 @@
       ) {
         return null;
       }
+      if (options.navigator !== undefined) {
+        if (options.navigator && typeof options.navigator.deviceMemory === 'number') {
+          return toFinitePositiveNumber(options.navigator.deviceMemory);
+        }
+        return null;
+      }
     }
     if (
       typeof navigator !== 'undefined' &&
@@ -149,20 +168,66 @@
     return null;
   }
 
+  function readRuntimeHardwareConcurrency(options) {
+    if (options && typeof options === 'object') {
+      if (options.hardwareConcurrency !== undefined) {
+        return toFinitePositiveNumber(options.hardwareConcurrency);
+      }
+      if (options.navigator !== undefined) {
+        if (options.navigator && typeof options.navigator.hardwareConcurrency === 'number') {
+          return toFinitePositiveNumber(options.navigator.hardwareConcurrency);
+        }
+        return null;
+      }
+    }
+    if (
+      !isNodeNonBrowserRuntime() &&
+      typeof navigator !== 'undefined' &&
+      navigator &&
+      typeof navigator.hardwareConcurrency === 'number'
+    ) {
+      return toFinitePositiveNumber(navigator.hardwareConcurrency);
+    }
+    return null;
+  }
+
   /**
-   * Resolve the default browser async pipeline compile cap from available RAM (GiB):
-   *   <= 16 GiB -> 2
+   * Resolve the default browser async pipeline compile cap from available RAM (GiB)
+   * and optional CPU logical core count (`hardwareConcurrency`):
+   *   <= 4 GiB  -> 2 (truly low-RAM)
+   *   == 8 GiB  -> Chromium privacy ceiling (all 8/16/32/64/128 GB desktops):
+   *                <= 4 cores -> 2
+   *                >= 8 cores -> clamp(floor(cores / 4), 4, 6)
+   *                otherwise  -> 4
+   *   <= 16 GiB -> 2 (explicit non-capped 16 GiB host, matching #2629)
    *   <= 32 GiB -> 4
    *   >  32 GiB -> 6 (still bounded in browser to protect Chrome GPU process)
-   *   unknown   -> 4
+   *   unknown   -> 2 when cores <= 4, else 4
    *
    * @param {number | null | undefined} deviceMemoryGiB
+   * @param {number | null | undefined} [hardwareConcurrency]
    * @returns {number}
    */
-  function resolveDefaultCompileCap(deviceMemoryGiB) {
+  function resolveDefaultCompileCap(deviceMemoryGiB, hardwareConcurrency) {
     const mem = toFinitePositiveNumber(deviceMemoryGiB);
+    const cores = toFinitePositiveNumber(hardwareConcurrency);
     if (mem === null) {
+      if (cores !== null && cores <= LOW_HARDWARE_CONCURRENCY_THRESHOLD) {
+        return RAM_LOW_CAP;
+      }
       return DEFAULT_UNKNOWN_RAM_COMPILE_CAP;
+    }
+    if (mem <= RAM_LOW_GIB_THRESHOLD) {
+      return RAM_LOW_CAP;
+    }
+    if (mem === CHROMIUM_DEVICE_MEMORY_PRIVACY_CAP_GIB) {
+      if (cores !== null && cores <= LOW_HARDWARE_CONCURRENCY_THRESHOLD) {
+        return RAM_LOW_CAP;
+      }
+      if (cores !== null && cores >= HIGH_HARDWARE_CONCURRENCY_THRESHOLD) {
+        return Math.min(RAM_HIGH_CAP, Math.max(RAM_32GIB_CAP, Math.floor(cores / 4)));
+      }
+      return RAM_32GIB_CAP;
     }
     if (mem <= 16) {
       return RAM_16GIB_CAP;
@@ -182,6 +247,7 @@
   function resolveCompileCapPolicy(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const deviceMemoryGiB = readRuntimeDeviceMemoryGiB(opts);
+    const hardwareConcurrency = readRuntimeHardwareConcurrency(opts);
 
     const explicitRaw =
       opts.maxConcurrentCompiles !== undefined
@@ -202,14 +268,14 @@
 
     if (deviceMemoryGiB !== null) {
       return {
-        cap: resolveDefaultCompileCap(deviceMemoryGiB),
+        cap: resolveDefaultCompileCap(deviceMemoryGiB, hardwareConcurrency),
         source: 'ram',
         deviceMemoryGiB,
       };
     }
 
     return {
-      cap: DEFAULT_UNKNOWN_RAM_COMPILE_CAP,
+      cap: resolveDefaultCompileCap(null, hardwareConcurrency),
       source: 'unknown_ram',
       deviceMemoryGiB: null,
     };
@@ -924,21 +990,29 @@
       }
     }
     const mem = readRuntimeDeviceMemoryGiB(opts);
+    const cores = readRuntimeHardwareConcurrency(opts);
     if (mem !== null) {
-      return resolveDefaultCompileCap(mem);
+      return resolveDefaultCompileCap(mem, cores);
+    }
+    if (cores !== null && cores <= LOW_HARDWARE_CONCURRENCY_THRESHOLD) {
+      return RAM_LOW_CAP;
     }
     return fallbackCap;
   }
 
   /**
-   * Merge `deviceMemory` and explicit `maxConcurrentCompiles` from processor options into
-   * `WebGpuPipelineCache` constructor options without mutating the caller object.
+   * Merge `deviceMemory`, `hardwareConcurrency`, and explicit `maxConcurrentCompiles`
+   * from processor options into `WebGpuPipelineCache` constructor options without
+   * mutating the caller object.
    */
   function buildPipelineCacheInitOptions(options, device) {
     const opts = options && typeof options === 'object' ? options : {};
     const out = { ...(opts.pipelineCacheOptions || {}), device };
     if (out.deviceMemory === undefined && opts.deviceMemory !== undefined) {
       out.deviceMemory = opts.deviceMemory;
+    }
+    if (out.hardwareConcurrency === undefined && opts.hardwareConcurrency !== undefined) {
+      out.hardwareConcurrency = opts.hardwareConcurrency;
     }
     if (
       out.maxConcurrentCompiles === undefined &&

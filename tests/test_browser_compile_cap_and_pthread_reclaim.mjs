@@ -44,21 +44,34 @@ function flushMicrotasks(turns = 6) {
   return p;
 }
 
-test('CompileConcurrencyGate RAM policy matches #2629 (8/16->2, 32->4, 64->6, unknown->4, explicit override)', () => {
+test('CompileConcurrencyGate RAM policy matches #2629 with Chromium deviceMemory=8 privacy-cap handling', () => {
   assert.equal(RAM_16GIB_CAP, 2);
   assert.equal(RAM_32GIB_CAP, 4);
   assert.equal(RAM_HIGH_CAP, 6);
   assert.equal(DEFAULT_UNKNOWN_RAM_COMPILE_CAP, 4);
 
-  assert.equal(resolveDefaultCompileCap(8), 2);
+  assert.equal(resolveDefaultCompileCap(4), 2);
+  assert.equal(resolveDefaultCompileCap(8), 4);
+  assert.equal(resolveDefaultCompileCap(8, 4), 2);
+  assert.equal(resolveDefaultCompileCap(8, 16), 4);
+  assert.equal(resolveDefaultCompileCap(8, 24), 6);
   assert.equal(resolveDefaultCompileCap(16), 2);
   assert.equal(resolveDefaultCompileCap(32), 4);
   assert.equal(resolveDefaultCompileCap(64), 6);
   assert.equal(resolveDefaultCompileCap(null), 4);
   assert.equal(resolveDefaultCompileCap(undefined), 4);
 
+  const p4 = resolveCompileCapPolicy({ deviceMemory: 4 });
+  assert.deepEqual(p4, { cap: 2, source: 'ram', deviceMemoryGiB: 4 });
+
   const p8 = resolveCompileCapPolicy({ deviceMemory: 8 });
-  assert.deepEqual(p8, { cap: 2, source: 'ram', deviceMemoryGiB: 8 });
+  assert.deepEqual(p8, { cap: 4, source: 'ram', deviceMemoryGiB: 8 });
+
+  const p8LowCore = resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 4 });
+  assert.deepEqual(p8LowCore, { cap: 2, source: 'ram', deviceMemoryGiB: 8 });
+
+  const p8HighCore = resolveCompileCapPolicy({ deviceMemory: 8, hardwareConcurrency: 24 });
+  assert.deepEqual(p8HighCore, { cap: 6, source: 'ram', deviceMemoryGiB: 8 });
 
   const p16 = resolveCompileCapPolicy({ deviceMemory: 16 });
   assert.deepEqual(p16, { cap: 2, source: 'ram', deviceMemoryGiB: 16 });
@@ -337,9 +350,9 @@ test('CompileConcurrencyGate + WebGpuPipelineCache dual-compatible in classic We
     'PlayGta6PipelineWgslCompat',
   ]);
 
-  // navigator.deviceMemory = 8 -> cap = 2 automatically inside the classic Worker VM.
+  // navigator.deviceMemory = 8 (Chromium privacy cap) -> cap = 4 automatically inside the classic Worker VM.
   const gate = new sandbox.PlayGta6CompileConcurrencyGate.CompileConcurrencyGate();
-  assert.equal(gate.cap, 2);
+  assert.equal(gate.cap, 4);
   assert.equal(gate.capSource, 'ram');
   assert.equal(gate.deviceMemoryGiB, 8);
 
@@ -347,7 +360,7 @@ test('CompileConcurrencyGate + WebGpuPipelineCache dual-compatible in classic We
     createRenderPipelineAsync: async (desc) => ({ kind: 'GPURenderPipeline', label: desc.label }),
   };
   const cache = new sandbox.PlayGta6PipelineCache.WebGpuPipelineCache({ device });
-  assert.equal(cache.getCompileGateStats().compileCap, 2);
+  assert.equal(cache.getCompileGateStats().compileCap, 4);
   assert.equal(cache.getCompileGateStats().compileCapSource, 'ram');
 });
 

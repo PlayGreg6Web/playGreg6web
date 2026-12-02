@@ -527,6 +527,30 @@
     return null;
   }
 
+  // Matches the runtime-synthesized mesh-emulation vertex shader emitted by
+  // `bridge::mesh_draw_vertex_wgsl` (`runtime/gpu/state_bridge.cpp`), which reads
+  // meshlet vertex/index records from `@group(3) @binding(0) var<storage, read> ms_out: array<u32>`.
+  const MESH_DRAW_VS_MS_OUT_RE =
+    /@group\s*\(\s*\d+\s*\)\s*@binding\s*\(\s*0\s*\)\s*var\s*<\s*storage\s*,\s*read\s*>\s*ms_out\s*:\s*array\s*<\s*u32\s*>/;
+
+  function isSynthesizedMeshDrawVertexShader(vs, vsCode) {
+    if (!vs || typeof vs !== 'object' || vs.source !== 'inline') {
+      return false;
+    }
+    if (vs.isMeshDraw === true || vs.isMeshDrawVertex === true) {
+      return true;
+    }
+    const primary = typeof vsCode === 'string' && vsCode.length > 0 ? vsCode : getShaderSourceText(vs);
+    if (primary && primary.indexOf('ms_out') !== -1 && MESH_DRAW_VS_MS_OUT_RE.test(primary)) {
+      return true;
+    }
+    const interstage = typeof vs._interstageCode === 'string' ? vs._interstageCode : null;
+    if (interstage && interstage.indexOf('ms_out') !== -1 && MESH_DRAW_VS_MS_OUT_RE.test(interstage)) {
+      return true;
+    }
+    return false;
+  }
+
   function wgslDeclaresGroup0(code) {
     if (typeof code !== 'string' || code.length === 0 || code.indexOf('@group') === -1) {
       return false;
@@ -2729,6 +2753,8 @@
     if (handler.processor._pipelineMeta && typeof handler.processor._pipelineMeta.set === 'function') {
       const vs = handler.processor.shaderModules.get(vsId) || null;
       const fs = fsId !== 0 ? handler.processor.shaderModules.get(fsId) || null : null;
+      const vsCode = getShaderSourceText(vs);
+      const fsCode = getShaderSourceText(fs);
       const isFallback = Boolean(
         (vs && vs.source === 'builtin') || (fs && fs.source === 'builtin')
       );
@@ -2736,11 +2762,14 @@
         (vs && (vs.source === 'builtin' || vs.source === 'fallback')) ||
           (fs && (fs.source === 'builtin' || fs.source === 'fallback'))
       );
+      const isMeshDraw = isSynthesizedMeshDrawVertexShader(vs, vsCode);
       const isRealPack = Boolean(
-        vs && vs.source === 'pack' && (fsId === 0 || (fs && fs.source === 'pack'))
+        vs &&
+          (vs.source === 'pack' || isMeshDraw) &&
+          (fsId === 0 || (fs && fs.source === 'pack'))
       );
       let expectsGroup0 = Boolean(
-        wgslDeclaresGroup0(getShaderSourceText(vs)) || wgslDeclaresGroup0(getShaderSourceText(fs))
+        wgslDeclaresGroup0(vsCode) || wgslDeclaresGroup0(fsCode)
       );
       if (!expectsGroup0 && layoutId !== 0) {
         const layoutMeta = handler.pipelineLayoutMeta.get(layoutId);
@@ -2781,6 +2810,9 @@
         expectsGroup0,
         fallbackProfile: effectiveFallbackProfile,
       };
+      if (isMeshDraw) {
+        pipeMetaEntry.isMeshDraw = true;
+      }
       if (info.interstagePatched) {
         pipeMetaEntry.interstagePatched = true;
       }
@@ -2799,6 +2831,7 @@
           vsHash: (vs && (vs.requestedHash || vs.hashHex)) || null,
           fsHash: (fs && (fs.requestedHash || fs.hashHex)) || null,
           isRealPack,
+          isMeshDraw,
           isFallback,
           fallbackProfile: effectiveFallbackProfile,
           autoLayoutRemap: Boolean(info.autoLayoutRemap),
@@ -3103,6 +3136,7 @@
     parseWgslFragmentOutputLocations,
     normalizeEntryPointName,
     getShaderSourceText,
+    isSynthesizedMeshDrawVertexShader,
     wgslDeclaresGroup0,
     classifyWgslTextureDim,
     extractWgslFunctionBodies,

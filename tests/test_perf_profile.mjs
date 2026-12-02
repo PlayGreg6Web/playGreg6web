@@ -351,7 +351,7 @@ test('computeDisplayNativeBounds computes exact physical monitor pixels and resp
 // ---------------------------------------------------------------------------
 
 test('auto detection classifies low-end laptop, mid-range PC, and high-end workstation accurately', () => {
-  // Low-end laptop: 4 cores / 8 GB RAM
+  // Low-end laptop: 4 cores / 8 GB RAM (Chromium privacy ceiling -> low driven by hardwareConcurrency<=4)
   const lowLaptop = resolvePerfProfile({
     preset: 'auto',
     deviceMemoryGb: 8,
@@ -363,8 +363,18 @@ test('auto detection classifies low-end laptop, mid-range PC, and high-end works
   assert.equal(lowLaptop.rtPoolMaxBytes, 128 * MiB);
   assert.equal(lowLaptop.ioSlabCacheBytes, 64 * MiB);
   assert.equal(lowLaptop.ioMaxConcurrentLanes, 4);
-  assert.ok(lowLaptop.reasons.includes('deviceMemoryGb<=8'));
+  assert.ok(!lowLaptop.reasons.includes('deviceMemoryGb<=8'));
   assert.ok(lowLaptop.reasons.includes('hardwareConcurrency<=4'));
+
+  // Low-RAM laptop: 4 GB RAM triggers deviceMemoryGb<=4 even with 8 threads
+  const lowRamLaptop = resolvePerfProfile({
+    preset: 'auto',
+    deviceMemoryGb: 4,
+    hardwareConcurrency: 8,
+    adapterLimits: { maxBufferSize: 1 * GiB, maxTextureDimension2D: 8192 },
+  });
+  assert.equal(lowRamLaptop.name, 'low');
+  assert.ok(lowRamLaptop.reasons.includes('deviceMemoryGb<=4'));
 
   // Software / SwiftShader adapter forces low even on a high-core/high-RAM host
   const swiftShader = resolvePerfProfile({

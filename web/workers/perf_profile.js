@@ -14,7 +14,8 @@
   const VALID_PRESET_INPUTS = Object.freeze(['low', 'balanced', 'high', 'auto']);
 
   const AUTO_THRESHOLDS = Object.freeze({
-    lowMaxDeviceMemoryGb: 8,
+    lowMaxDeviceMemoryGb: 4,
+    deviceMemoryPrivacyCapGb: 8,
     lowMaxHardwareConcurrency: 4,
     lowMaxBufferSizeBytes: 256 * MiB,
     lowMaxTextureDimension2D: 4096,
@@ -616,12 +617,29 @@
       return { preset: 'low', reasons: Object.freeze(lowReasons) };
     }
 
+    // Chromium caps navigator.deviceMemory at 8 GiB on all 8/16/32/64/128 GB desktops
+    // for fingerprinting privacy. When deviceMemoryGb === 8 and other hardware signals
+    // (CPU cores, WebGPU limits, adapter class) are available, let those signals decide
+    // between 'balanced' and 'high' rather than penalizing high-spec Chrome desktops.
+    const isPrivacyCappedDeviceMemory =
+      hw.deviceMemoryGb === AUTO_THRESHOLDS.deviceMemoryPrivacyCapGb;
+    const hasNonMemorySignal =
+      hw.hardwareConcurrency !== null ||
+      hw.maxBufferSize !== null ||
+      hw.maxStorageBufferBindingSize !== null ||
+      hw.maxTextureDimension2D !== null;
+
     let balancedReasons = null;
     if (
       hw.deviceMemoryGb !== null &&
-      hw.deviceMemoryGb <= AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb
+      hw.deviceMemoryGb <= AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb &&
+      !(isPrivacyCappedDeviceMemory && hasNonMemorySignal)
     ) {
-      balancedReasons = [`deviceMemoryGb<=${AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb}`];
+      balancedReasons = [
+        isPrivacyCappedDeviceMemory
+          ? 'deviceMemoryGb==8:privacyCapFallback'
+          : `deviceMemoryGb<=${AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb}`,
+      ];
     }
     if (
       hw.hardwareConcurrency !== null &&
@@ -646,12 +664,7 @@
       return { preset: 'balanced', reasons: Object.freeze(balancedReasons) };
     }
 
-    const hasAnySignal =
-      hw.deviceMemoryGb !== null ||
-      hw.hardwareConcurrency !== null ||
-      hw.maxBufferSize !== null ||
-      hw.maxStorageBufferBindingSize !== null ||
-      hw.maxTextureDimension2D !== null;
+    const hasAnySignal = hw.deviceMemoryGb !== null || hasNonMemorySignal;
 
     if (!hasAnySignal) {
       return { preset: 'balanced', reasons: NO_HW_REASONS };
