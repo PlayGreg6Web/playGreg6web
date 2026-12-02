@@ -3087,8 +3087,7 @@ int64_t BeginHostGpuWait() {
 
 void EndHostGpuWait(int64_t token) {
     if (const int64_t hidden = end_gpu_wait(token, -1); hidden >= 1'000'000'000LL) {
-        std::fprintf(stderr, "[gpu-wait] guest clock held %.1f s for a host GPU wait (total %.1f s)
-",
+        std::fprintf(stderr, "[gpu-wait] guest clock held %.1f s for a host GPU wait (total %.1f s)\n",
                      static_cast<double>(hidden) / 1e9, static_cast<double>(TotalHostGpuWaitNs()) / 1e9);
     }
 }

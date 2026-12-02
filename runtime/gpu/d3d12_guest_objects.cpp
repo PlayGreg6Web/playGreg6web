@@ -259,7 +259,7 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
         readback_gate_->set_release_on_timeout(true, std::chrono::milliseconds(readback_release_ms));
     }
     // #2419: guest waits on host GPU work past this freeze the guest clock (0: off).
-    if (const char* env = std::getenv("PG6_GPU_WAIT_STALL_MS"); env != nullptr && env[0] != ' ') {
+    if (const char* env = std::getenv("PG6_GPU_WAIT_STALL_MS"); env != nullptr && env[0] != '\0') {
         os::win32::SetHostGpuWaitCompensation(
             static_cast<int64_t>(std::strtoull(env, nullptr, 10)) * 1'000'000LL, os::win32::kHostGpuWaitMaxFreezeNs);
     }
