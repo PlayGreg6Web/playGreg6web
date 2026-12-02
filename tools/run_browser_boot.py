@@ -6594,6 +6594,12 @@ def run_browser_session(
             cdp.send("Runtime.enable")
             cdp.send("Log.enable")
             cdp.send("Page.enable")
+            # Inspector.targetCrashed is only delivered once the Inspector domain is enabled; without it a
+            # renderer OOM/crash looked like a silent stall (probes time out, status "ok").
+            try:
+                cdp.send("Inspector.enable")
+            except (CdpError, TimeoutError, OSError):
+                pass
             if headless:
                 try:
                     cdp.send(
