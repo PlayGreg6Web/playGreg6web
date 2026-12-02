@@ -893,11 +893,18 @@
     res.expectedSampleType = null;
     res.sampleTypeMismatchKind = null;
 
-    if (texSampleCount > 0 || (textureInfo && typeof textureInfo.multisampled === 'boolean')) {
+    if (
+      texSampleCount > 0 ||
+      (textureInfo && typeof textureInfo.multisampled === 'boolean') ||
+      (texMeta && typeof texMeta.multisampled === 'boolean')
+    ) {
       if (isStorageTexture && texIsMultisampled) {
         res.fit = VIEW_FIT.UNFIXABLE;
         res.compatible = false;
         res.useDummy = true;
+        res.coercedDimension = null;
+        res.coercedBaseArrayLayer = null;
+        res.coercedArrayLayerCount = null;
         if (!res.mismatchKind) {
           res.mismatchKind = 'ms->storage';
         }
@@ -907,6 +914,9 @@
         res.fit = VIEW_FIT.UNFIXABLE;
         res.compatible = false;
         res.useDummy = true;
+        res.coercedDimension = null;
+        res.coercedBaseArrayLayer = null;
+        res.coercedArrayLayerCount = null;
         if (!res.mismatchKind) {
           res.mismatchKind = texIsMultisampled ? 'ms->1x' : '1x->ms';
         }
@@ -979,6 +989,50 @@
     out = null
   ) {
     return isTextureViewCompatibleWithEntry(textureInfo, viewDesc, layoutEntry, out, deviceOrFeatures);
+  }
+
+  const DUMMY_VIEW_DIM_CODE = Object.freeze({
+    '1d': 1,
+    '2d': 2,
+    '2d-array': 3,
+    cube: 4,
+    'cube-array': 5,
+    '3d': 6,
+  });
+  const DUMMY_SAMPLE_TYPE_CODE = Object.freeze({
+    float: 1,
+    'unfilterable-float': 2,
+    depth: 3,
+    sint: 4,
+    uint: 5,
+    storage: 6,
+  });
+  const _dummyStorageFormatIds = new Map();
+  let _nextDummyStorageFormatId = 1;
+
+  function getDummyStorageFormatId(format) {
+    let id = _dummyStorageFormatIds.get(format);
+    if (id !== undefined) return id;
+    if (_nextDummyStorageFormatId <= 255) {
+      id = _nextDummyStorageFormatId;
+      _nextDummyStorageFormatId += 1;
+      _dummyStorageFormatIds.set(format, id);
+      return id;
+    }
+    return -1;
+  }
+
+  function packDummyViewCacheKey(effViewDim, effSampleType, effFormat, isMs, isStorage) {
+    const dimCode = DUMMY_VIEW_DIM_CODE[effViewDim] || 0;
+    const stCode = DUMMY_SAMPLE_TYPE_CODE[effSampleType] || 0;
+    if (!isStorage) {
+      return dimCode | (stCode << 3) | (isMs ? 64 : 0);
+    }
+    const fmtId = getDummyStorageFormatId(effFormat);
+    if (fmtId > 0) {
+      return dimCode | (stCode << 3) | 128 | (fmtId << 8);
+    }
+    return `${effViewDim}|${effSampleType}|${effFormat}|0|1`;
   }
 
   function destroyTextureSafe(tex) {
@@ -1093,7 +1147,7 @@
         effFormat = SAMPLE_TYPE_DUMMY_FORMAT[effSampleType] || 'rgba8unorm';
       }
 
-      const key = `${effViewDim}|${effSampleType}|${effFormat}|${isMs ? 1 : 0}|${isStorage ? 1 : 0}`;
+      const key = packDummyViewCacheKey(effViewDim, effSampleType, effFormat, isMs, isStorage);
       const existing = this._entries.get(key);
       if (existing !== undefined) {
         if (
@@ -1746,6 +1800,518 @@
     };
   }
 
+  // ---- Buffer binding type & dynamic offset compatibility guards (zero-alloc) ----
+
+  const GPU_BUF_USAGE_UNIFORM = 0x0040;
+  const GPU_BUF_USAGE_STORAGE = 0x0080;
+  const DEFAULT_MIN_UNIFORM_ALIGN = 256;
+  const DEFAULT_MIN_STORAGE_ALIGN = 256;
+  const DEFAULT_MAX_UNIFORM_BINDING_SIZE = 65536;
+  const DEFAULT_MAX_STORAGE_BINDING_SIZE = 134217728;
+  const MAX_SCRATCH_DYN_SLOTS = 32;
+  const _scratchDynBindings = new Int32Array(MAX_SCRATCH_DYN_SLOTS);
+  const _scratchDynTypes = new Uint8Array(MAX_SCRATCH_DYN_SLOTS); // 0 = uniform, 1 = storage
+
+  function normalizeBufferBindingType(rawType) {
+    if (rawType === 'uniform' || rawType === 'storage' || rawType === 'read-only-storage') {
+      return rawType;
+    }
+    if (rawType === 'read_only_storage' || rawType === 'ro_pack') return 'read-only-storage';
+    if (rawType === 'st_spill') return 'storage';
+    if (typeof rawType === 'number' && Number.isInteger(rawType)) {
+      if (rawType === 0) return 'uniform';
+      if (rawType === 1) return 'storage';
+      if (rawType === 2) return 'read-only-storage';
+    }
+    return null;
+  }
+
+  function extractLayoutBufferType(layoutEntry) {
+    if (!layoutEntry || typeof layoutEntry !== 'object') return null;
+    if (layoutEntry.buffer && typeof layoutEntry.buffer === 'object') {
+      return normalizeBufferBindingType(layoutEntry.buffer.type) || 'uniform';
+    }
+    if (layoutEntry.kind !== undefined) {
+      return normalizeBufferBindingType(layoutEntry.kind);
+    }
+    if (layoutEntry.type !== undefined) {
+      return normalizeBufferBindingType(layoutEntry.type);
+    }
+    return null;
+  }
+
+  function extractLayoutBufferMinBindingSize(layoutEntry) {
+    if (!layoutEntry || typeof layoutEntry !== 'object') return 0;
+    const raw =
+      layoutEntry.buffer && typeof layoutEntry.buffer.minBindingSize === 'number'
+        ? layoutEntry.buffer.minBindingSize
+        : typeof layoutEntry.minBindingSize === 'number'
+          ? layoutEntry.minBindingSize
+          : 0;
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  }
+
+  function writeBufferCompatResult(out, compatible, useDummy, mismatchKind, bindingType, reason) {
+    const target = out || {
+      compatible: true,
+      useDummy: false,
+      mismatchKind: null,
+      bindingType: null,
+      reason: null,
+    };
+    target.compatible = compatible;
+    target.useDummy = useDummy;
+    target.mismatchKind = mismatchKind;
+    target.bindingType = bindingType;
+    target.reason = reason;
+    return target;
+  }
+
+  /**
+   * Pure WebGPU buffer binding compatibility evaluator checking buffer liveness,
+   * GPUBufferUsage vs binding type (uniform / storage / read-only-storage), offset alignment,
+   * range bounds, maxBindingSize, storage 4-byte size alignment, and layout minBindingSize.
+   * Zero-alloc when `out` scratch object is supplied; zero false positives when optional metadata is omitted.
+   */
+  function evaluateBufferBindingCompatibility(bufferInfo, layoutEntry, deviceOrLimits = null, out = null) {
+    const bindingType = extractLayoutBufferType(layoutEntry);
+    if (!bindingType) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'not-buffer-layout',
+        null,
+        'layout entry is not a buffer binding'
+      );
+    }
+    if (!bufferInfo || typeof bufferInfo !== 'object') {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'missing-buffer',
+        bindingType,
+        'missing buffer binding resource'
+      );
+    }
+    const bufObj = bufferInfo.buffer && typeof bufferInfo.buffer === 'object' ? bufferInfo.buffer : bufferInfo;
+    if (bufferInfo.destroyed === true || bufObj.destroyed === true) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'destroyed-buffer',
+        bindingType,
+        'buffer is destroyed'
+      );
+    }
+
+    const usage =
+      typeof bufferInfo.usage === 'number'
+        ? bufferInfo.usage
+        : typeof bufferInfo.bufferUsage === 'number'
+          ? bufferInfo.bufferUsage
+          : typeof bufObj.usage === 'number'
+            ? bufObj.usage
+            : bufObj.desc && typeof bufObj.desc.usage === 'number'
+              ? bufObj.desc.usage
+              : null;
+    const isUniform = bindingType === 'uniform';
+    const requiredUsage = isUniform ? GPU_BUF_USAGE_UNIFORM : GPU_BUF_USAGE_STORAGE;
+    if (usage !== null && (usage & requiredUsage) === 0) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'usage-mismatch',
+        bindingType,
+        isUniform
+          ? 'buffer usage lacks UNIFORM flag'
+          : 'buffer usage lacks STORAGE flag'
+      );
+    }
+
+    const rawOffset = bufferInfo.offset !== undefined && bufferInfo.offset !== null ? bufferInfo.offset : 0;
+    if (typeof rawOffset !== 'number' || !Number.isFinite(rawOffset) || rawOffset < 0 || rawOffset !== Math.floor(rawOffset)) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'invalid-offset',
+        bindingType,
+        'buffer offset must be a non-negative integer'
+      );
+    }
+
+    const rawSize =
+      bufferInfo.size !== undefined && bufferInfo.size !== null && bufferInfo.buffer !== undefined
+        ? bufferInfo.size
+        : bufferInfo.bindingSize !== undefined && bufferInfo.bindingSize !== null
+          ? bufferInfo.bindingSize
+          : null;
+    if (rawSize !== null && (typeof rawSize !== 'number' || !Number.isFinite(rawSize) || rawSize < 0)) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'invalid-size',
+        bindingType,
+        'buffer binding size must be a non-negative finite number'
+      );
+    }
+
+    const src =
+      deviceOrLimits && typeof deviceOrLimits === 'object' && deviceOrLimits.limits
+        ? deviceOrLimits.limits
+        : deviceOrLimits;
+    const minAlign = isUniform
+      ? pickPositiveLimit(src, 'minUniformBufferOffsetAlignment', 'minUniformAlign', DEFAULT_MIN_UNIFORM_ALIGN)
+      : pickPositiveLimit(src, 'minStorageBufferOffsetAlignment', 'minStorageAlign', DEFAULT_MIN_STORAGE_ALIGN);
+    if (rawOffset > 0 && minAlign > 1 && rawOffset % minAlign !== 0) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'unaligned-offset',
+        bindingType,
+        'buffer offset not aligned to device minimum'
+      );
+    }
+
+    const bufferSize =
+      typeof bufferInfo.bufferSize === 'number' && Number.isFinite(bufferInfo.bufferSize) && bufferInfo.bufferSize >= 0
+        ? bufferInfo.bufferSize
+        : typeof bufObj.size === 'number' && Number.isFinite(bufObj.size) && bufObj.size >= 0
+          ? bufObj.size
+          : bufObj.desc && typeof bufObj.desc.size === 'number' && Number.isFinite(bufObj.desc.size) && bufObj.desc.size >= 0
+            ? bufObj.desc.size
+            : null;
+    if (bufferSize !== null) {
+      if (rawOffset >= bufferSize) {
+        return writeBufferCompatResult(
+          out,
+          false,
+          true,
+          'oob-range',
+          bindingType,
+          'buffer offset exceeds buffer size'
+        );
+      }
+      if (rawSize !== null && rawSize > 0 && rawOffset + rawSize > bufferSize) {
+        return writeBufferCompatResult(
+          out,
+          false,
+          true,
+          'oob-range',
+          bindingType,
+          'buffer offset + size exceeds buffer size'
+        );
+      }
+    }
+
+    const effectiveBoundSize =
+      rawSize !== null && rawSize > 0
+        ? rawSize
+        : bufferSize !== null
+          ? bufferSize - rawOffset
+          : null;
+    const maxBindingSize = isUniform
+      ? pickPositiveLimit(src, 'maxUniformBufferBindingSize', 'maxUniformBindingSize', DEFAULT_MAX_UNIFORM_BINDING_SIZE)
+      : pickPositiveLimit(src, 'maxStorageBufferBindingSize', 'maxStorageBindingSize', DEFAULT_MAX_STORAGE_BINDING_SIZE);
+    if (effectiveBoundSize !== null && effectiveBoundSize > maxBindingSize) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'exceeds-max-binding-size',
+        bindingType,
+        'bound buffer range exceeds device max binding size'
+      );
+    }
+    if (!isUniform && effectiveBoundSize !== null) {
+      if (effectiveBoundSize < 4) {
+        return writeBufferCompatResult(
+          out,
+          false,
+          true,
+          'storage-size-too-small',
+          bindingType,
+          'storage buffer binding size must be >= 4 bytes'
+        );
+      }
+      if (effectiveBoundSize % 4 !== 0) {
+        return writeBufferCompatResult(
+          out,
+          false,
+          true,
+          'storage-size-unaligned',
+          bindingType,
+          'storage buffer binding size must be 4-byte aligned'
+        );
+      }
+    }
+
+    const minBindingSize = extractLayoutBufferMinBindingSize(layoutEntry);
+    if (minBindingSize > 0 && effectiveBoundSize !== null && effectiveBoundSize < minBindingSize) {
+      return writeBufferCompatResult(
+        out,
+        false,
+        true,
+        'below-min-binding-size',
+        bindingType,
+        'bound buffer range smaller than layout minBindingSize'
+      );
+    }
+
+    return writeBufferCompatResult(out, true, false, null, bindingType, null);
+  }
+
+  function writeDynamicOffsetsResult(out, ok, mismatchKind, failingIndex, expectedCount, actualCount, reason) {
+    const target = out || {
+      ok: true,
+      mismatchKind: null,
+      failingIndex: -1,
+      expectedCount: 0,
+      actualCount: 0,
+      reason: null,
+    };
+    target.ok = ok;
+    target.mismatchKind = mismatchKind;
+    target.failingIndex = failingIndex;
+    target.expectedCount = expectedCount;
+    target.actualCount = actualCount;
+    target.reason = reason;
+    return target;
+  }
+
+  /**
+   * Pure WebGPU dynamic-offset validator accepting either `dynamicSlotMeta` entries
+   * (`[{ type, baseOffset, bindingSize, bufferSize, isDummy }]`) or raw `GPUBindGroupLayoutEntry[]`.
+   * Checks exact count, non-negative integer values, alignment (uniform/storage), dummy-slot zeroing,
+   * and buffer bounds when `bufferSize` is known. Zero-alloc when `out` is supplied.
+   */
+  function evaluateDynamicOffsetsCompatibility(
+    dynamicOffsets,
+    dynamicSlotsOrLayoutEntries,
+    deviceOrLimits = null,
+    out = null
+  ) {
+    const offsets =
+      dynamicOffsets !== null &&
+      dynamicOffsets !== undefined &&
+      (Array.isArray(dynamicOffsets) || ArrayBuffer.isView(dynamicOffsets))
+        ? dynamicOffsets
+        : null;
+    const actualCount = offsets ? offsets.length : 0;
+
+    if (!Array.isArray(dynamicSlotsOrLayoutEntries) || dynamicSlotsOrLayoutEntries.length === 0) {
+      if (actualCount !== 0) {
+        return writeDynamicOffsetsResult(
+          out,
+          false,
+          'count-mismatch',
+          0,
+          0,
+          actualCount,
+          'unexpected dynamic offsets for layout with no dynamic buffers'
+        );
+      }
+      return writeDynamicOffsetsResult(out, true, null, -1, 0, 0, null);
+    }
+
+    const src =
+      deviceOrLimits && typeof deviceOrLimits === 'object' && deviceOrLimits.limits
+        ? deviceOrLimits.limits
+        : deviceOrLimits;
+    const uniformAlign = pickPositiveLimit(
+      src,
+      'minUniformBufferOffsetAlignment',
+      'minUniformAlign',
+      DEFAULT_MIN_UNIFORM_ALIGN
+    );
+    const storageAlign = pickPositiveLimit(
+      src,
+      'minStorageBufferOffsetAlignment',
+      'minStorageAlign',
+      DEFAULT_MIN_STORAGE_ALIGN
+    );
+
+    // Detect whether input is GPUBindGroupLayoutEntry[] (has `.buffer` or `.texture` or `.sampler` or `.storageTexture`)
+    // vs pre-ordered dynamicSlotMeta[] (`{ type, baseOffset, bindingSize, bufferSize, isDummy }`).
+    let isLayoutEntries = false;
+    for (let i = 0; i < dynamicSlotsOrLayoutEntries.length; i += 1) {
+      const item = dynamicSlotsOrLayoutEntries[i];
+      if (!item || typeof item !== 'object') continue;
+      if (
+        item.buffer !== undefined ||
+        item.texture !== undefined ||
+        item.sampler !== undefined ||
+        item.storageTexture !== undefined
+      ) {
+        isLayoutEntries = true;
+      }
+      break;
+    }
+
+    if (isLayoutEntries) {
+      // Extract dynamic buffer entries in ascending binding order (WebGPU spec), zero-alloc up to 32 slots.
+      let dynCount = 0;
+      let overflowSlots = null;
+      for (let i = 0; i < dynamicSlotsOrLayoutEntries.length; i += 1) {
+        const le = dynamicSlotsOrLayoutEntries[i];
+        if (!le || !le.buffer || le.buffer.hasDynamicOffset !== true) continue;
+        const bNum = typeof le.binding === 'number' ? le.binding | 0 : i;
+        const isStorage = (le.buffer.type || 'uniform') !== 'uniform' ? 1 : 0;
+        if (dynCount < MAX_SCRATCH_DYN_SLOTS && overflowSlots === null) {
+          _scratchDynBindings[dynCount] = bNum;
+          _scratchDynTypes[dynCount] = isStorage;
+          dynCount += 1;
+        } else {
+          if (overflowSlots === null) {
+            overflowSlots = new Array(dynCount);
+            for (let k = 0; k < dynCount; k += 1) {
+              overflowSlots[k] = { binding: _scratchDynBindings[k], isStorage: _scratchDynTypes[k] };
+            }
+          }
+          overflowSlots.push({ binding: bNum, isStorage });
+          dynCount += 1;
+        }
+      }
+      if (actualCount !== dynCount) {
+        return writeDynamicOffsetsResult(
+          out,
+          false,
+          'count-mismatch',
+          0,
+          dynCount,
+          actualCount,
+          'dynamic offset count does not match layout dynamic buffer count'
+        );
+      }
+      if (dynCount === 0) {
+        return writeDynamicOffsetsResult(out, true, null, -1, 0, 0, null);
+      }
+      if (overflowSlots === null) {
+        // Insertion sort by ascending binding number in place (zero allocations).
+        for (let i = 1; i < dynCount; i += 1) {
+          const kb = _scratchDynBindings[i];
+          const kt = _scratchDynTypes[i];
+          let j = i - 1;
+          while (j >= 0 && _scratchDynBindings[j] > kb) {
+            _scratchDynBindings[j + 1] = _scratchDynBindings[j];
+            _scratchDynTypes[j + 1] = _scratchDynTypes[j];
+            j -= 1;
+          }
+          _scratchDynBindings[j + 1] = kb;
+          _scratchDynTypes[j + 1] = kt;
+        }
+      } else {
+        overflowSlots.sort((a, b) => a.binding - b.binding);
+      }
+      for (let i = 0; i < dynCount; i += 1) {
+        const off = offsets[i];
+        if (typeof off !== 'number' || !Number.isFinite(off) || off < 0 || off !== Math.floor(off)) {
+          return writeDynamicOffsetsResult(
+            out,
+            false,
+            'invalid-offset',
+            i,
+            dynCount,
+            actualCount,
+            'dynamic offset must be a non-negative integer'
+          );
+        }
+        const isStorage = overflowSlots === null ? _scratchDynTypes[i] === 1 : overflowSlots[i].isStorage === 1;
+        const align = isStorage ? storageAlign : uniformAlign;
+        if (off > 0 && align > 1 && off % align !== 0) {
+          return writeDynamicOffsetsResult(
+            out,
+            false,
+            'unaligned-offset',
+            i,
+            dynCount,
+            actualCount,
+            'dynamic offset not aligned to device minimum'
+          );
+        }
+      }
+      return writeDynamicOffsetsResult(out, true, null, -1, dynCount, actualCount, null);
+    }
+
+    // dynamicSlotMeta[] path
+    const expectedCount = dynamicSlotsOrLayoutEntries.length;
+    if (actualCount !== expectedCount) {
+      return writeDynamicOffsetsResult(
+        out,
+        false,
+        'count-mismatch',
+        0,
+        expectedCount,
+        actualCount,
+        'dynamic offset count does not match bind group dynamic slot count'
+      );
+    }
+    for (let i = 0; i < expectedCount; i += 1) {
+      const slot = dynamicSlotsOrLayoutEntries[i];
+      const off = offsets[i];
+      if (typeof off !== 'number' || !Number.isFinite(off) || off < 0 || off !== Math.floor(off)) {
+        return writeDynamicOffsetsResult(
+          out,
+          false,
+          'invalid-offset',
+          i,
+          expectedCount,
+          actualCount,
+          'dynamic offset must be a non-negative integer'
+        );
+      }
+      if (!slot) continue;
+      if (slot.isDummy === true) {
+        if (off !== 0) {
+          return writeDynamicOffsetsResult(
+            out,
+            false,
+            'dummy-nonzero-offset',
+            i,
+            expectedCount,
+            actualCount,
+            'non-zero dynamic offset targeting dummy fallback buffer'
+          );
+        }
+        continue;
+      }
+      const align = (slot.type || 'uniform') === 'uniform' ? uniformAlign : storageAlign;
+      if (off > 0 && align > 1 && off % align !== 0) {
+        return writeDynamicOffsetsResult(
+          out,
+          false,
+          'unaligned-offset',
+          i,
+          expectedCount,
+          actualCount,
+          'dynamic offset not aligned to device minimum'
+        );
+      }
+      if (typeof slot.bufferSize === 'number' && Number.isFinite(slot.bufferSize)) {
+        const baseOffset = typeof slot.baseOffset === 'number' && Number.isFinite(slot.baseOffset) ? slot.baseOffset : 0;
+        const bindingSize = typeof slot.bindingSize === 'number' && Number.isFinite(slot.bindingSize) ? slot.bindingSize : 0;
+        if (baseOffset + off + bindingSize > slot.bufferSize || baseOffset + off >= slot.bufferSize) {
+          return writeDynamicOffsetsResult(
+            out,
+            false,
+            'oob-offset',
+            i,
+            expectedCount,
+            actualCount,
+            'dynamic offset exceeds backing buffer bounds'
+          );
+        }
+      }
+    }
+    return writeDynamicOffsetsResult(out, true, null, -1, expectedCount, actualCount, null);
+  }
+
   const exportedApi = Object.freeze({
     MAX_VIEW_DIM_UNFIXABLE_KINDS,
     MAX_STAGE_LIMIT_OVERFLOW_KINDS,
@@ -1763,6 +2329,8 @@
     evaluateViewDimensionCompatibility,
     isTextureViewCompatibleWithEntry,
     evaluateTextureBindingCompatibility,
+    evaluateBufferBindingCompatibility,
+    evaluateDynamicOffsetsCompatibility,
     DummyTextureViewCache,
     createDummyTextureViewCache,
     createViewDimGuardTracker,

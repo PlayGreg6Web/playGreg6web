@@ -11,6 +11,7 @@
 (function (root) {
   const DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES = 2048;
   const MAX_FAST_BIND_GROUP_ENTRIES = 8;
+  const MAX_SCRATCH_BIND_GROUP_ENTRIES = 64;
   const MAX_FAST_PIPELINE_GROUPS = 8;
 
   const BG_OWNER_LAYOUT = 1;
@@ -145,24 +146,50 @@
       this._bindGroupMeta = new WeakMap();
       this._deviceEpoch = 1;
 
-      // Preallocated flat typed scratch slots for 1..8 entry zero-allocation steady-state lookups.
-      this._scratchBindings = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchKinds = new Uint8Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchResA = new Array(MAX_FAST_BIND_GROUP_ENTRIES).fill(null);
-      this._scratchResB = new Array(MAX_FAST_BIND_GROUP_ENTRIES).fill(null);
-      this._scratchIdA = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchIdB = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchIntGenA = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchIntGenB = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchExtGenA = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchExtGenB = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchOff = new Float64Array(MAX_FAST_BIND_GROUP_ENTRIES);
-      this._scratchSize = new Float64Array(MAX_FAST_BIND_GROUP_ENTRIES);
+      // Preallocated flat typed scratch slots for 1..64 entry zero-allocation steady-state lookups
+      // (starts at 8, grows lazily on demand up to MAX_SCRATCH_BIND_GROUP_ENTRIES).
+      this._scratchCap = MAX_FAST_BIND_GROUP_ENTRIES;
+      this._allocScratch(this._scratchCap);
+      this._scratchCreateDesc = { label: '', layout: null, entries: null };
 
       this.lastLookupHit = false;
       this._destroyed = false;
       this._stats = createZeroedStats();
       this._attachDeviceLost(this._device);
+    }
+
+    _allocScratch(cap) {
+      this._scratchCap = cap;
+      this._scratchBindings = new Int32Array(cap);
+      this._scratchKinds = new Uint8Array(cap);
+      this._scratchResA = new Array(cap).fill(null);
+      this._scratchResB = new Array(cap).fill(null);
+      this._scratchIdA = new Int32Array(cap);
+      this._scratchIdB = new Int32Array(cap);
+      this._scratchIntGenA = new Int32Array(cap);
+      this._scratchIntGenB = new Int32Array(cap);
+      this._scratchExtGenA = new Int32Array(cap);
+      this._scratchExtGenB = new Int32Array(cap);
+      this._scratchOff = new Float64Array(cap);
+      this._scratchSize = new Float64Array(cap);
+    }
+
+    _ensureScratchCapacity(count) {
+      if (count <= this._scratchCap) {
+        return true;
+      }
+      if (count > MAX_SCRATCH_BIND_GROUP_ENTRIES) {
+        return false;
+      }
+      let nextCap = this._scratchCap;
+      while (nextCap < count) {
+        nextCap <<= 1;
+      }
+      if (nextCap > MAX_SCRATCH_BIND_GROUP_ENTRIES) {
+        nextCap = MAX_SCRATCH_BIND_GROUP_ENTRIES;
+      }
+      this._allocScratch(nextCap);
+      return true;
     }
 
     _attachDeviceLost(device) {
@@ -264,30 +291,65 @@
       let slotCache = this._pipelineLayoutCache.get(pipeline);
       if (groupIndex >= 0 && groupIndex < MAX_FAST_PIPELINE_GROUPS) {
         if (slotCache !== undefined && slotCache.fast[groupIndex] !== undefined) {
-          return slotCache.fast[groupIndex];
+          const cached = slotCache.fast[groupIndex];
+          if (
+            cached &&
+            cached.destroyed !== true &&
+            this.getResourceGeneration(cached) === slotCache.fastIntGen[groupIndex] &&
+            getExternalGeneration(cached) === slotCache.fastExtGen[groupIndex]
+          ) {
+            return cached;
+          }
+          slotCache.fast[groupIndex] = undefined;
         }
         const layout = pipeline.getBindGroupLayout(groupIndex);
-        if (layout) {
+        if (layout && layout.destroyed !== true) {
           if (slotCache === undefined) {
-            slotCache = { fast: new Array(MAX_FAST_PIPELINE_GROUPS), overflow: null };
+            slotCache = {
+              fast: new Array(MAX_FAST_PIPELINE_GROUPS),
+              fastIntGen: new Int32Array(MAX_FAST_PIPELINE_GROUPS),
+              fastExtGen: new Int32Array(MAX_FAST_PIPELINE_GROUPS),
+              overflow: null,
+            };
             this._pipelineLayoutCache.set(pipeline, slotCache);
           }
           slotCache.fast[groupIndex] = layout;
+          slotCache.fastIntGen[groupIndex] = this.getResourceGeneration(layout);
+          slotCache.fastExtGen[groupIndex] = getExternalGeneration(layout);
         }
         return layout;
       }
       if (slotCache !== undefined && slotCache.overflow !== null && slotCache.overflow.has(groupIndex)) {
-        return slotCache.overflow.get(groupIndex);
+        const rec = slotCache.overflow.get(groupIndex);
+        if (
+          rec &&
+          rec.layout &&
+          rec.layout.destroyed !== true &&
+          this.getResourceGeneration(rec.layout) === rec.intGen &&
+          getExternalGeneration(rec.layout) === rec.extGen
+        ) {
+          return rec.layout;
+        }
+        slotCache.overflow.delete(groupIndex);
       }
       const layout = pipeline.getBindGroupLayout(groupIndex);
-      if (layout) {
+      if (layout && layout.destroyed !== true) {
         if (slotCache === undefined) {
-          slotCache = { fast: new Array(MAX_FAST_PIPELINE_GROUPS), overflow: new Map() };
+          slotCache = {
+            fast: new Array(MAX_FAST_PIPELINE_GROUPS),
+            fastIntGen: new Int32Array(MAX_FAST_PIPELINE_GROUPS),
+            fastExtGen: new Int32Array(MAX_FAST_PIPELINE_GROUPS),
+            overflow: new Map(),
+          };
           this._pipelineLayoutCache.set(pipeline, slotCache);
         } else if (slotCache.overflow === null) {
           slotCache.overflow = new Map();
         }
-        slotCache.overflow.set(groupIndex, layout);
+        slotCache.overflow.set(groupIndex, {
+          layout,
+          intGen: this.getResourceGeneration(layout),
+          extGen: getExternalGeneration(layout),
+        });
       }
       return layout;
     }
@@ -882,7 +944,7 @@
       const ownerExtGen = getExternalGeneration(owner);
 
       const count = entries.length;
-      const useScratch = count <= MAX_FAST_BIND_GROUP_ENTRIES;
+      const useScratch = this._ensureScratchCapacity(count);
       const bindings = useScratch ? this._scratchBindings : new Int32Array(count);
       const kinds = useScratch ? this._scratchKinds : new Uint8Array(count);
       const resA = useScratch ? this._scratchResA : new Array(count);
@@ -900,7 +962,7 @@
       let anyTextureResolved = false;
 
       // Pass 1: validate entries, optionally resolve GPUTexture -> GPUTextureView, and
-      // populate flat typed slots with zero string/array/object allocations on 1..8 entries.
+      // populate flat typed slots with zero string/array/object allocations up to 64 entries.
       for (let i = 0; i < count; i += 1) {
         const entry = entries[i];
         if (!entry || typeof entry !== 'object') {
@@ -926,6 +988,16 @@
           }
           const rawOff = res.offset !== undefined && res.offset !== null ? res.offset : 0;
           const rawSz = res.size !== undefined && res.size !== null ? res.size : -1;
+          if (
+            typeof rawOff !== 'number' ||
+            !Number.isFinite(rawOff) ||
+            rawOff < 0 ||
+            (rawSz !== -1 && (typeof rawSz !== 'number' || !Number.isFinite(rawSz) || rawSz < 0))
+          ) {
+            if (useScratch) this._clearScratchRefs(i);
+            this._stats.errors += 1;
+            return null;
+          }
           kinds[i] = BG_ENTRY_KIND_BUFFER;
           resA[i] = buf;
           resB[i] = null;
@@ -1168,17 +1240,17 @@
         const k = kinds[i];
         const ra = resA[i];
         if (k === BG_ENTRY_KIND_BUFFER) {
-          trackedResources.push(ra);
+          if (trackedResources.indexOf(ra) === -1) trackedResources.push(ra);
         } else if (k === BG_ENTRY_KIND_TEXTURE) {
-          trackedResources.push(ra);
+          if (trackedResources.indexOf(ra) === -1) trackedResources.push(ra);
           const rb = resB[i];
-          if (rb && rb !== ra) {
+          if (rb && rb !== ra && trackedResources.indexOf(rb) === -1) {
             trackedResources.push(rb);
           }
         } else if (ra) {
-          trackedResources.push(ra);
+          if (trackedResources.indexOf(ra) === -1) trackedResources.push(ra);
           const rb = resB[i];
-          if (rb && rb !== ra) {
+          if (rb && rb !== ra && trackedResources.indexOf(rb) === -1) {
             trackedResources.push(rb);
           }
         }
@@ -1208,11 +1280,37 @@
           ownerKind === BG_OWNER_LAYOUT
             ? owner
             : this._resolvePipelineLayout(owner, groupIndex);
-        const bindGroup = device.createBindGroup({
-          label: effectiveLabel,
-          layout,
-          entries: createEntries,
-        });
+        if (!layout || layout.destroyed === true) {
+          if (layout && layout.destroyed === true && this._resourceIndex.has(layout)) {
+            this._stats.staleRejects += 1;
+          }
+          if (useScratch) this._clearScratchRefs(count);
+          this._stats.errors += 1;
+          return null;
+        }
+        // Track resolved pipeline bind-group layout in reverse index & generation table
+        // so invalidateResource(layout) or layout.destroyed immediately evicts pipeline-owned entries.
+        if (
+          ownerKind !== BG_OWNER_LAYOUT &&
+          layout !== owner &&
+          isTrackableObject(layout) &&
+          trackedResources.indexOf(layout) === -1
+        ) {
+          trackedResources.push(layout);
+        }
+        const desc = this._scratchCreateDesc;
+        desc.label = effectiveLabel;
+        desc.layout = layout;
+        desc.entries = createEntries;
+        const bindGroup = device.createBindGroup(desc);
+        if (bindGroup && typeof bindGroup === 'object' && bindGroup.desc === desc) {
+          // Mock WebGPU retained descriptor by reference; allocate a fresh scratch object.
+          this._scratchCreateDesc = { label: '', layout: null, entries: null };
+        } else {
+          desc.label = '';
+          desc.layout = null;
+          desc.entries = null;
+        }
         this._stats.creates += 1;
         this._storeNode(
           device,
@@ -1241,6 +1339,10 @@
         this.lastLookupHit = false;
         return bindGroup;
       } catch (err) {
+        const desc = this._scratchCreateDesc;
+        desc.label = '';
+        desc.layout = null;
+        desc.entries = null;
         if (useScratch) this._clearScratchRefs(count);
         this._stats.errors += 1;
         this._warn('BindGroupCache.createBindGroup failed', {
@@ -1395,7 +1497,17 @@
         return 0;
       }
 
-      return this._evictNodesForResource(resource);
+      let evicted = this._evictNodesForResource(resource);
+      const bgNode = this._bindGroupMeta.get(resource);
+      if (bgNode !== undefined) {
+        if (bgNode.inCache) {
+          this._unlinkNode(bgNode);
+          this._stats.evictions += 1;
+          evicted += 1;
+        }
+        this._releaseInvalidatedNode(bgNode);
+      }
+      return evicted;
     }
 
     /**
@@ -1484,6 +1596,12 @@
       this._size = 0;
       this._resourceIndex = new WeakMap();
       this._pipelineLayoutCache = new WeakMap();
+      this._clearScratchRefs(this._scratchCap);
+      if (this._scratchCreateDesc) {
+        this._scratchCreateDesc.label = '';
+        this._scratchCreateDesc.layout = null;
+        this._scratchCreateDesc.entries = null;
+      }
       let nextEpoch = (this._deviceEpoch + 1) | 0;
       if (nextEpoch === 0) nextEpoch = 1;
       this._deviceEpoch = nextEpoch;
@@ -1522,7 +1640,6 @@
 
     onDeviceLost() {
       this.clear();
-      this._clearScratchRefs(MAX_FAST_BIND_GROUP_ENTRIES);
     }
 
     /**
@@ -1533,7 +1650,6 @@
      */
     reset(newDevice) {
       this.clear();
-      this._clearScratchRefs(MAX_FAST_BIND_GROUP_ENTRIES);
       this._pipelineLayoutCache = new WeakMap();
       this.resetStats();
       if (arguments.length > 0) {
@@ -1549,7 +1665,6 @@
     destroy() {
       this._destroyed = true;
       this.clear();
-      this._clearScratchRefs(MAX_FAST_BIND_GROUP_ENTRIES);
       this._pipelineLayoutCache = new WeakMap();
       this._device = null;
     }

@@ -55,6 +55,14 @@
   // ---- 1. Zero-BigInt u64 offset & size readers ----
 
   function readU64Offset(view, offset) {
+    if (
+      !view ||
+      typeof view.getUint32 !== 'function' ||
+      offset < 0 ||
+      offset + 8 > view.byteLength
+    ) {
+      return 0;
+    }
     const lo = view.getUint32(offset, true);
     const hi = view.getUint32(offset + 4, true);
     return hi === 0 ? lo : lo + hi * U32_SHIFT;
@@ -65,6 +73,14 @@
   //     ? 0 : Number(requestedSizeBig)
   // without allocating any BigInt objects.
   function readU64SizeClamped(view, offset) {
+    if (
+      !view ||
+      typeof view.getUint32 !== 'function' ||
+      offset < 0 ||
+      offset + 8 > view.byteLength
+    ) {
+      return 0;
+    }
     const lo = view.getUint32(offset, true);
     const hi = view.getUint32(offset + 4, true);
     if (hi === 0) return lo;
@@ -86,11 +102,19 @@
     if (dimCode === undefined) return -1;
     const aspectCode = aspect ? VIEW_ASPECT_CODES[aspect] : 0;
     if (aspectCode === undefined) return -1;
-    const bMip = baseMip || 0;
-    const mCnt = mipCount || 0;
-    const bLay = baseLayer || 0;
-    const lCnt = layerCount || 0;
+    const bMip = baseMip === undefined || baseMip === null ? 0 : baseMip;
+    const mCnt = mipCount === undefined || mipCount === null ? 0 : mipCount;
+    const bLay = baseLayer === undefined || baseLayer === null ? 0 : baseLayer;
+    const lCnt = layerCount === undefined || layerCount === null ? 0 : layerCount;
     if (
+      typeof bMip !== 'number' ||
+      typeof mCnt !== 'number' ||
+      typeof bLay !== 'number' ||
+      typeof lCnt !== 'number' ||
+      bMip !== (bMip | 0) ||
+      mCnt !== (mCnt | 0) ||
+      bLay !== (bLay | 0) ||
+      lCnt !== (lCnt | 0) ||
       bMip < 0 ||
       bMip >= 32 ||
       mCnt < 0 ||
@@ -132,7 +156,13 @@
       const lookupKey = packedKey >= 0 ? packedKey : fallbackKey;
       const cached = record.overflow.get(lookupKey);
       if (!cached) return null;
-      if (isTextureViewLive(cached)) return cached;
+      if (isTextureViewLive(cached)) {
+        if (record.overflow.size > 1) {
+          record.overflow.delete(lookupKey);
+          record.overflow.set(lookupKey, cached);
+        }
+        return cached;
+      }
       record.overflow.delete(lookupKey);
       return null;
     }
@@ -169,6 +199,12 @@
     maxViewsPerTexture = MAX_VIEWS_PER_TEXTURE_DEFAULT
   ) {
     if (!record || !isTextureViewLive(view)) return;
+    const maxCap =
+      typeof maxViewsPerTexture === 'number' &&
+      Number.isInteger(maxViewsPerTexture) &&
+      maxViewsPerTexture >= 1
+        ? maxViewsPerTexture
+        : MAX_VIEWS_PER_TEXTURE_DEFAULT;
     if (packedKey >= 0 && record.overflow == null) {
       let keys = record.flatKeys || null;
       let views = record.flatViews || null;
@@ -227,9 +263,12 @@
       record.overflow = overflow;
     }
     const storeKey = packedKey >= 0 ? packedKey : fallbackKey;
-    if (!overflow.has(storeKey) && overflow.size >= maxViewsPerTexture) {
-      const oldestKey = overflow.keys().next().value;
-      if (oldestKey !== undefined) {
+    if (overflow.has(storeKey)) {
+      overflow.delete(storeKey);
+    } else {
+      while (overflow.size >= maxCap) {
+        const oldestKey = overflow.keys().next().value;
+        if (oldestKey === undefined) break;
         overflow.delete(oldestKey);
       }
     }
@@ -256,19 +295,19 @@
       out.aspect = viewDesc.aspect;
       hasAny = true;
     }
-    if (typeof viewDesc.baseMipLevel === 'number') {
+    if (typeof viewDesc.baseMipLevel === 'number' && Number.isFinite(viewDesc.baseMipLevel)) {
       out.baseMipLevel = viewDesc.baseMipLevel;
       hasAny = true;
     }
-    if (typeof viewDesc.mipLevelCount === 'number') {
+    if (typeof viewDesc.mipLevelCount === 'number' && Number.isFinite(viewDesc.mipLevelCount)) {
       out.mipLevelCount = viewDesc.mipLevelCount;
       hasAny = true;
     }
-    if (typeof viewDesc.baseArrayLayer === 'number') {
+    if (typeof viewDesc.baseArrayLayer === 'number' && Number.isFinite(viewDesc.baseArrayLayer)) {
       out.baseArrayLayer = viewDesc.baseArrayLayer;
       hasAny = true;
     }
-    if (typeof viewDesc.arrayLayerCount === 'number') {
+    if (typeof viewDesc.arrayLayerCount === 'number' && Number.isFinite(viewDesc.arrayLayerCount)) {
       out.arrayLayerCount = viewDesc.arrayLayerCount;
       hasAny = true;
     }
@@ -280,10 +319,10 @@
     const fmt = typeof viewDesc.format === 'string' && viewDesc.format !== 'undefined' ? viewDesc.format : '';
     const dim = typeof viewDesc.dimension === 'string' && viewDesc.dimension !== 'undefined' ? viewDesc.dimension : '';
     const asp = typeof viewDesc.aspect === 'string' && viewDesc.aspect !== 'undefined' ? viewDesc.aspect : '';
-    const hasBMip = typeof viewDesc.baseMipLevel === 'number';
-    const hasMCnt = typeof viewDesc.mipLevelCount === 'number';
-    const hasBLay = typeof viewDesc.baseArrayLayer === 'number';
-    const hasLCnt = typeof viewDesc.arrayLayerCount === 'number';
+    const hasBMip = typeof viewDesc.baseMipLevel === 'number' && Number.isFinite(viewDesc.baseMipLevel);
+    const hasMCnt = typeof viewDesc.mipLevelCount === 'number' && Number.isFinite(viewDesc.mipLevelCount);
+    const hasBLay = typeof viewDesc.baseArrayLayer === 'number' && Number.isFinite(viewDesc.baseArrayLayer);
+    const hasLCnt = typeof viewDesc.arrayLayerCount === 'number' && Number.isFinite(viewDesc.arrayLayerCount);
     if (!fmt && !dim && !asp && !hasBMip && !hasMCnt && !hasBLay && !hasLCnt) {
       return EMPTY_FROZEN_VIEW_DESC;
     }
@@ -297,36 +336,20 @@
       hasLCnt ? viewDesc.arrayLayerCount : 0
     );
     // Distinguish explicit 0 vs omitted numeric fields via a 4-bit presence mask so interned
-    // descriptors stay 100% lossless even when baseMipLevel: 0 or baseArrayLayer: 0 is explicit.
+    // descriptors stay 100% lossless and bijective (never colliding between presenceMask=0 and !=0).
     const presenceMask =
       (hasBMip ? 1 : 0) | (hasMCnt ? 2 : 0) | (hasBLay ? 4 : 0) | (hasLCnt ? 8 : 0);
-    if (packed >= 0 && presenceMask === 0) {
-      const hit = _internedViewDescs.get(packed);
+    if (packed >= 0 && packed < 562949953421312) {
+      const key = packed * 16 + presenceMask;
+      const hit = _internedViewDescs.get(key);
       if (hit !== undefined) return hit;
       const frozen = cloneCleanViewDesc(viewDesc);
       if (_internedViewDescs.size >= MAX_INTERNED_VIEW_DESCS) {
         const oldest = _internedViewDescs.keys().next().value;
         if (oldest !== undefined) _internedViewDescs.delete(oldest);
       }
-      _internedViewDescs.set(packed, frozen);
+      _internedViewDescs.set(key, frozen);
       return frozen;
-    }
-    if (packed >= 0) {
-      // Combine presenceMask with packed key only when exactness is preserved (< 2^53).
-      // Since packed <= 2^51 - 1, use negative keys or string key for non-zero presenceMask
-      // if packed >= 2^49; most descriptors have packed << 2^49.
-      const key = packed < 562949953421312 ? packed * 16 + presenceMask : null;
-      if (key !== null) {
-        const hit = _internedViewDescs.get(key);
-        if (hit !== undefined) return hit;
-        const frozen = cloneCleanViewDesc(viewDesc);
-        if (_internedViewDescs.size >= MAX_INTERNED_VIEW_DESCS) {
-          const oldest = _internedViewDescs.keys().next().value;
-          if (oldest !== undefined) _internedViewDescs.delete(oldest);
-        }
-        _internedViewDescs.set(key, frozen);
-        return frozen;
-      }
     }
     return cloneCleanViewDesc(viewDesc);
   }
@@ -389,8 +412,8 @@
       };
     }
 
-    // Recycles the pooled batch back unless a mock WebGPU implementation retained `desc.entries`
-    // by reference on the returned object (real WebIDL GPUBindGroup never exposes `.desc`).
+    // Recycles the pooled batch back unless a mock WebGPU implementation retained `desc` or
+    // `desc.entries` by reference on the returned object (real WebIDL GPUBindGroup never exposes `.desc`).
     release(batch, createdBindGroup) {
       if (!batch || !batch.entries) return false;
       const entries = batch.entries;
@@ -400,11 +423,14 @@
         createdBindGroup &&
         typeof createdBindGroup === 'object' &&
         createdBindGroup.desc &&
-        createdBindGroup.desc.entries === entries
+        (createdBindGroup.desc === batch.desc || createdBindGroup.desc.entries === entries)
       ) {
         return false;
       }
       batch.desc.layout = null;
+      if (batch.desc.label !== undefined) {
+        batch.desc.label = undefined;
+      }
       for (let i = 0; i < len; i += 1) {
         entries[i].binding = 0;
         entries[i].resource = null;
@@ -423,6 +449,14 @@
 
     clear() {
       this._byLength.clear();
+    }
+
+    onDeviceLost() {
+      this.clear();
+    }
+
+    destroy() {
+      this.clear();
     }
   }
 
@@ -481,7 +515,7 @@
       const c0 = cacheKey.charCodeAt(0);
       if ((c0 !== 114 && c0 !== 99) || cacheKey.charCodeAt(1) !== 58) return false; // 'r:' or 'c:'
       const secondColon = cacheKey.indexOf(':', 2);
-      if (secondColon <= 2) return false;
+      if (secondColon <= 2 || secondColon + 1 >= cacheKey.length) return false;
       const pipelineId = Number(cacheKey.slice(2, secondColon));
       const bindGroupId = Number(cacheKey.slice(secondColon + 1));
       if (!Number.isFinite(pipelineId) || !Number.isFinite(bindGroupId)) return false;
@@ -491,6 +525,14 @@
     clear() {
       this.render.clear();
       this.compute.clear();
+    }
+
+    onDeviceLost() {
+      this.clear();
+    }
+
+    destroy() {
+      this.clear();
     }
   }
 
@@ -564,14 +606,31 @@
 
   // ---- 5. Bounded LRU v2 bind-group dedup cache ----
 
+  function dedupHashMixInt32(h, v) {
+    return Math.imul((h ^ (v | 0)) | 0, 0x01000193) | 0;
+  }
+
+  function dedupHashMixNum(h, n) {
+    if (n === 0) return dedupHashMixInt32(h, 0);
+    const lo = n | 0;
+    if (lo === n) return dedupHashMixInt32(h, lo);
+    const hi = Math.floor(n / U32_SHIFT) | 0;
+    return dedupHashMixInt32(dedupHashMixInt32(h, lo), hi);
+  }
+
   class BindGroupV2DedupCache {
     constructor(maxEntries = DEFAULT_V2_BG_DEDUP_LIMIT) {
       this.maxEntries =
         Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
-      this._entries = new Map(); // dedupKey -> { bindGroup, device, deviceGen, layout, resources, extraResources, resourceIds }
-      this._byResourceId = new Map(); // resourceId -> Set<dedupKey>
-      this._byGpuObject = new WeakMap(); // GPUObject -> Set<dedupKey> (O(k) object-level invalidation)
-      this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> dedupKey (O(1) budget eviction)
+      this._entries = new Map(); // key -> rec
+      this._hashBuckets = new Map(); // int32 hash -> Array<rec> (O(1) zero-alloc lookup)
+      this._byResourceId = new Map(); // resourceId -> Set<key>
+      this._byGpuObject = new WeakMap(); // GPUObject -> Set<key> (O(k) object-level invalidation)
+      this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> key (O(1) budget eviction)
+      this._localObjIds = new WeakMap();
+      this._nextLocalObjId = 1;
+      this._nextAutoKey = 1;
+      this._destroyed = false;
       this.hits = 0;
       this.misses = 0;
       this.evictions = 0;
@@ -579,6 +638,332 @@
 
     get size() {
       return this._entries.size;
+    }
+
+    _objId(obj, gpuObjectIdFn) {
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return 0;
+      if (typeof gpuObjectIdFn === 'function') {
+        return gpuObjectIdFn(obj) | 0;
+      }
+      let id = this._localObjIds.get(obj);
+      if (id === undefined) {
+        id = this._nextLocalObjId;
+        this._nextLocalObjId += 1;
+        this._localObjIds.set(obj, id);
+      }
+      return id;
+    }
+
+    _computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn) {
+      if (!layout || typeof layout !== 'object' || layout.destroyed === true || count <= 0) {
+        return null;
+      }
+      const layoutId = this._objId(layout, gpuObjectIdFn);
+      if (!layoutId) return null;
+      let h = -2128831035 | 0;
+      h = dedupHashMixInt32(h, layoutId);
+      h = dedupHashMixInt32(h, count);
+      for (let i = 0; i < count; i += 1) {
+        const r = entryResources[i];
+        if (!r || typeof r !== 'object') return null;
+        h = dedupHashMixInt32(h, bindings[i] | 0);
+        if (r.buffer) {
+          if (r.buffer.destroyed === true) return null;
+          const bId = this._objId(r.buffer, gpuObjectIdFn);
+          if (!bId) return null;
+          const off = r.offset === undefined ? 0 : r.offset;
+          const sz = r.size === undefined ? -1 : r.size;
+          if (
+            typeof off !== 'number' ||
+            !Number.isFinite(off) ||
+            off < 0 ||
+            (sz !== -1 && (typeof sz !== 'number' || !Number.isFinite(sz) || sz < 0))
+          ) {
+            return null;
+          }
+          h = dedupHashMixInt32(h, 1);
+          h = dedupHashMixInt32(h, bId);
+          h = dedupHashMixNum(h, off);
+          h = dedupHashMixNum(h, sz);
+        } else {
+          if (r.destroyed === true || (r.texture && r.texture.destroyed === true)) return null;
+          const oId = this._objId(r, gpuObjectIdFn);
+          if (!oId) return null;
+          h = dedupHashMixInt32(h, 2);
+          h = dedupHashMixInt32(h, oId);
+        }
+      }
+      return h;
+    }
+
+    _computeHashEntries(layout, entries, gpuObjectIdFn) {
+      if (
+        !layout ||
+        typeof layout !== 'object' ||
+        layout.destroyed === true ||
+        !Array.isArray(entries) ||
+        entries.length === 0
+      ) {
+        return null;
+      }
+      const layoutId = this._objId(layout, gpuObjectIdFn);
+      if (!layoutId) return null;
+      const count = entries.length;
+      let h = -2128831035 | 0;
+      h = dedupHashMixInt32(h, layoutId);
+      h = dedupHashMixInt32(h, count);
+      for (let i = 0; i < count; i += 1) {
+        const e = entries[i];
+        if (!e || !e.resource || typeof e.resource !== 'object') return null;
+        const r = e.resource;
+        h = dedupHashMixInt32(h, e.binding | 0);
+        if (r.buffer) {
+          if (r.buffer.destroyed === true) return null;
+          const bId = this._objId(r.buffer, gpuObjectIdFn);
+          if (!bId) return null;
+          const off = r.offset === undefined ? 0 : r.offset;
+          const sz = r.size === undefined ? -1 : r.size;
+          if (
+            typeof off !== 'number' ||
+            !Number.isFinite(off) ||
+            off < 0 ||
+            (sz !== -1 && (typeof sz !== 'number' || !Number.isFinite(sz) || sz < 0))
+          ) {
+            return null;
+          }
+          h = dedupHashMixInt32(h, 1);
+          h = dedupHashMixInt32(h, bId);
+          h = dedupHashMixNum(h, off);
+          h = dedupHashMixNum(h, sz);
+        } else {
+          if (r.destroyed === true || (r.texture && r.texture.destroyed === true)) return null;
+          const oId = this._objId(r, gpuObjectIdFn);
+          if (!oId) return null;
+          h = dedupHashMixInt32(h, 2);
+          h = dedupHashMixInt32(h, oId);
+        }
+      }
+      return h;
+    }
+
+    _isRecResourcesLive(rec) {
+      if (
+        !rec ||
+        !rec.bindGroup ||
+        rec.bindGroup.destroyed === true ||
+        !rec.layout ||
+        rec.layout.destroyed === true
+      ) {
+        return false;
+      }
+      const resList = rec.resources;
+      for (let i = 0; i < resList.length; i += 1) {
+        const obj = resList[i];
+        if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
+          return false;
+        }
+      }
+      const extraList = rec.extraResources;
+      if (extraList !== null) {
+        for (let i = 0; i < extraList.length; i += 1) {
+          const obj = extraList[i];
+          if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    _matchesParallel(rec, layout, bindings, entryResources, count) {
+      if (rec.layout !== layout || rec.entryCount !== count || !rec.bindings) return false;
+      const rb = rec.bindings;
+      const rr = rec.resources;
+      const ro = rec.bufOffs;
+      const rs = rec.bufSizes;
+      for (let i = 0; i < count; i += 1) {
+        if (rb[i] !== (bindings[i] | 0)) return false;
+        const r = entryResources[i];
+        if (r.buffer) {
+          if (rr[i] !== r.buffer || ro === null) return false;
+          const off = r.offset === undefined ? 0 : r.offset;
+          const sz = r.size === undefined ? -1 : r.size;
+          if (ro[i] !== off || rs[i] !== sz) return false;
+        } else {
+          if (rr[i] !== r) return false;
+          if (ro !== null && ro[i] !== -1) return false;
+        }
+      }
+      return true;
+    }
+
+    _matchesEntries(rec, layout, entries) {
+      const count = entries.length;
+      if (rec.layout !== layout || rec.entryCount !== count || !rec.bindings) return false;
+      const rb = rec.bindings;
+      const rr = rec.resources;
+      const ro = rec.bufOffs;
+      const rs = rec.bufSizes;
+      for (let i = 0; i < count; i += 1) {
+        const e = entries[i];
+        if (rb[i] !== (e.binding | 0)) return false;
+        const r = e.resource;
+        if (r.buffer) {
+          if (rr[i] !== r.buffer || ro === null) return false;
+          const off = r.offset === undefined ? 0 : r.offset;
+          const sz = r.size === undefined ? -1 : r.size;
+          if (ro[i] !== off || rs[i] !== sz) return false;
+        } else {
+          if (rr[i] !== r) return false;
+          if (ro !== null && ro[i] !== -1) return false;
+        }
+      }
+      return true;
+    }
+
+    // Zero-alloc O(1) lookup from parallel (bindings, entryResources, count) arrays.
+    lookupParallel(layout, bindings, entryResources, count, device, deviceGen, gpuObjectIdFn) {
+      if (this._destroyed || this._entries.size === 0 || count <= 0) return null;
+      const hash = this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
+      if (hash === null) return null;
+      const bucket = this._hashBuckets.get(hash);
+      if (!bucket) return null;
+      for (let i = 0; i < bucket.length; i += 1) {
+        const rec = bucket[i];
+        if (
+          rec.device === device &&
+          rec.deviceGen === deviceGen &&
+          this._matchesParallel(rec, layout, bindings, entryResources, count)
+        ) {
+          if (!this._isRecResourcesLive(rec)) {
+            this._deleteEntry(rec.key, rec, -1, null);
+            return null;
+          }
+          // O(1) LRU refresh.
+          this._entries.delete(rec.key);
+          this._entries.set(rec.key, rec);
+          this.hits += 1;
+          return rec.bindGroup;
+        }
+      }
+      return null;
+    }
+
+    // Zero-alloc O(1) lookup from an entries array `[{ binding, resource }, ...]`.
+    lookup(layout, entries, device, deviceGen, gpuObjectIdFn) {
+      if (this._destroyed || this._entries.size === 0 || !Array.isArray(entries) || entries.length === 0) {
+        return null;
+      }
+      const hash = this._computeHashEntries(layout, entries, gpuObjectIdFn);
+      if (hash === null) return null;
+      const bucket = this._hashBuckets.get(hash);
+      if (!bucket) return null;
+      for (let i = 0; i < bucket.length; i += 1) {
+        const rec = bucket[i];
+        if (
+          rec.device === device &&
+          rec.deviceGen === deviceGen &&
+          this._matchesEntries(rec, layout, entries)
+        ) {
+          if (!this._isRecResourcesLive(rec)) {
+            this._deleteEntry(rec.key, rec, -1, null);
+            return null;
+          }
+          this._entries.delete(rec.key);
+          this._entries.set(rec.key, rec);
+          this.hits += 1;
+          return rec.bindGroup;
+        }
+      }
+      return null;
+    }
+
+    // Store bindGroup using parallel (bindings, entryResources, count) with zero string key allocation.
+    storeParallel(
+      layout,
+      bindings,
+      entryResources,
+      count,
+      bindGroup,
+      device,
+      deviceGen,
+      resourceIds,
+      extraResources = null,
+      gpuObjectIdFn = null
+    ) {
+      if (
+        this._destroyed ||
+        !bindGroup ||
+        typeof bindGroup !== 'object' ||
+        !layout ||
+        typeof layout !== 'object' ||
+        layout.destroyed === true ||
+        count <= 0
+      ) {
+        return;
+      }
+      const hash = this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
+      if (hash === null) return;
+      const existingBucket = this._hashBuckets.get(hash);
+      if (existingBucket) {
+        for (let i = 0; i < existingBucket.length; i += 1) {
+          const prev = existingBucket[i];
+          if (
+            prev.device === device &&
+            prev.deviceGen === deviceGen &&
+            this._matchesParallel(prev, layout, bindings, entryResources, count)
+          ) {
+            this._deleteEntry(prev.key, prev, -1, null);
+            break;
+          }
+        }
+      }
+      const key = this._nextAutoKey;
+      this._nextAutoKey += 1;
+      const bArr = new Int32Array(count);
+      const resources = new Array(count);
+      let hasBuffer = false;
+      for (let i = 0; i < count; i += 1) {
+        bArr[i] = bindings[i] | 0;
+        const r = entryResources[i];
+        if (r && r.buffer) {
+          resources[i] = r.buffer;
+          hasBuffer = true;
+        } else {
+          resources[i] = r;
+        }
+      }
+      let bufOffs = null;
+      let bufSizes = null;
+      if (hasBuffer) {
+        bufOffs = new Float64Array(count);
+        bufSizes = new Float64Array(count);
+        for (let i = 0; i < count; i += 1) {
+          const r = entryResources[i];
+          if (r && r.buffer) {
+            bufOffs[i] = r.offset === undefined ? 0 : r.offset;
+            bufSizes[i] = r.size === undefined ? -1 : r.size;
+          } else {
+            bufOffs[i] = -1;
+            bufSizes[i] = -1;
+          }
+        }
+      }
+      this._insertRecord(
+        key,
+        hash,
+        bindGroup,
+        device,
+        deviceGen,
+        layout,
+        count,
+        bArr,
+        resources,
+        bufOffs,
+        bufSizes,
+        resourceIds,
+        extraResources
+      );
     }
 
     buildKey(layoutObjId, entries, gpuObjectIdFn) {
@@ -592,8 +977,16 @@
           if (r.buffer.destroyed === true) return null;
           const bId = gpuObjectIdFn(r.buffer);
           if (!bId) return null;
-          const off = typeof r.offset === 'number' ? r.offset : 0;
-          const sz = typeof r.size === 'number' ? r.size : 0;
+          const off = r.offset === undefined ? 0 : r.offset;
+          const sz = r.size === undefined ? -1 : r.size;
+          if (
+            typeof off !== 'number' ||
+            !Number.isFinite(off) ||
+            off < 0 ||
+            (sz !== -1 && (typeof sz !== 'number' || !Number.isFinite(sz) || sz < 0))
+          ) {
+            return null;
+          }
           key += `|${e.binding}:b${bId}:${off}:${sz}`;
         } else {
           if (r.destroyed === true || (r.texture && r.texture.destroyed === true)) return null;
@@ -606,36 +999,17 @@
     }
 
     get(key, device, deviceGen, layout) {
-      if (!key) return null;
+      if (this._destroyed || !key) return null;
       const rec = this._entries.get(key);
       if (!rec) return null;
       if (
         rec.device !== device ||
         rec.deviceGen !== deviceGen ||
         rec.layout !== layout ||
-        !rec.bindGroup ||
-        rec.bindGroup.destroyed === true
+        !this._isRecResourcesLive(rec)
       ) {
         this._deleteEntry(key, rec, -1, null);
         return null;
-      }
-      const resList = rec.resources;
-      for (let i = 0; i < resList.length; i += 1) {
-        const obj = resList[i];
-        if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
-          this._deleteEntry(key, rec, -1, null);
-          return null;
-        }
-      }
-      const extraList = rec.extraResources;
-      if (extraList !== null) {
-        for (let i = 0; i < extraList.length; i += 1) {
-          const obj = extraList[i];
-          if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
-            this._deleteEntry(key, rec, -1, null);
-            return null;
-          }
-        }
       }
       // LRU refresh on hit.
       this._entries.delete(key);
@@ -645,16 +1019,74 @@
     }
 
     set(key, bindGroup, device, deviceGen, layout, entries, resourceIds, extraResources = null) {
-      if (!key || !bindGroup || typeof bindGroup !== 'object') return;
+      if (this._destroyed || !key || !bindGroup || typeof bindGroup !== 'object') return;
       const prev = this._entries.get(key);
       if (prev) {
         this._deleteEntry(key, prev, -1, null);
       }
-      const resources = new Array(entries.length);
-      for (let i = 0; i < entries.length; i += 1) {
+      const count = Array.isArray(entries) ? entries.length : 0;
+      const bArr = new Int32Array(count);
+      const resources = new Array(count);
+      let hasBuffer = false;
+      for (let i = 0; i < count; i += 1) {
+        bArr[i] = entries[i].binding | 0;
         const r = entries[i].resource;
-        resources[i] = r && r.buffer ? r.buffer : r;
+        if (r && r.buffer) {
+          resources[i] = r.buffer;
+          hasBuffer = true;
+        } else {
+          resources[i] = r;
+        }
       }
+      let bufOffs = null;
+      let bufSizes = null;
+      if (hasBuffer) {
+        bufOffs = new Float64Array(count);
+        bufSizes = new Float64Array(count);
+        for (let i = 0; i < count; i += 1) {
+          const r = entries[i].resource;
+          if (r && r.buffer) {
+            bufOffs[i] = r.offset === undefined ? 0 : r.offset;
+            bufSizes[i] = r.size === undefined ? -1 : r.size;
+          } else {
+            bufOffs[i] = -1;
+            bufSizes[i] = -1;
+          }
+        }
+      }
+      const hash = this._computeHashEntries(layout, entries, null);
+      this._insertRecord(
+        key,
+        hash,
+        bindGroup,
+        device,
+        deviceGen,
+        layout,
+        count,
+        bArr,
+        resources,
+        bufOffs,
+        bufSizes,
+        resourceIds,
+        extraResources
+      );
+    }
+
+    _insertRecord(
+      key,
+      hash,
+      bindGroup,
+      device,
+      deviceGen,
+      layout,
+      entryCount,
+      bindings,
+      resources,
+      bufOffs,
+      bufSizes,
+      resourceIds,
+      extraResources
+    ) {
       let trackedIds = null;
       if (Array.isArray(resourceIds) && resourceIds.length > 0) {
         trackedIds = [];
@@ -677,15 +1109,30 @@
         if (trackedExtras.length === 0) trackedExtras = null;
       }
       const rec = {
+        key,
+        hash,
         bindGroup,
         device,
         deviceGen,
         layout,
+        entryCount,
+        bindings,
         resources,
+        bufOffs,
+        bufSizes,
         extraResources: trackedExtras,
         resourceIds: trackedIds,
       };
       this._entries.set(key, rec);
+      if (hash !== null) {
+        let bucket = this._hashBuckets.get(hash);
+        if (!bucket) {
+          bucket = [rec];
+          this._hashBuckets.set(hash, bucket);
+        } else {
+          bucket.push(rec);
+        }
+      }
       this._keyByBindGroup.set(bindGroup, key);
       if (trackedIds) {
         for (let i = 0; i < trackedIds.length; i += 1) {
@@ -698,6 +1145,7 @@
           set.add(key);
         }
       }
+      this._linkSingleGpuObject(key, layout);
       this._linkGpuObjects(key, resources);
       if (trackedExtras) {
         this._linkGpuObjects(key, trackedExtras);
@@ -755,30 +1203,66 @@
       return true;
     }
 
+    pruneDestroyed() {
+      if (this._entries.size === 0) return 0;
+      let removed = 0;
+      for (const [key, rec] of this._entries) {
+        if (!this._isRecResourcesLive(rec)) {
+          this._deleteEntry(key, rec, -1, null);
+          this.evictions += 1;
+          removed += 1;
+        }
+      }
+      return removed;
+    }
+
     clear() {
       this._entries.clear();
+      this._hashBuckets.clear();
       this._byResourceId.clear();
       this._byGpuObject = new WeakMap();
       this._keyByBindGroup = new WeakMap();
+    }
+
+    onDeviceLost() {
+      this.clear();
+    }
+
+    destroy() {
+      this._destroyed = true;
+      this.clear();
+    }
+
+    _linkSingleGpuObject(key, obj) {
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
+      let set = this._byGpuObject.get(obj);
+      if (!set) {
+        set = new Set();
+        this._byGpuObject.set(obj, set);
+      }
+      set.add(key);
+    }
+
+    _unlinkSingleGpuObject(key, obj, skipObj) {
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || obj === skipObj) {
+        return;
+      }
+      const set = this._byGpuObject.get(obj);
+      if (set) {
+        set.delete(key);
+        if (set.size === 0) {
+          this._byGpuObject.delete(obj);
+        }
+      }
     }
 
     _linkGpuObjects(key, list) {
       for (let i = 0; i < list.length; i += 1) {
         const obj = list[i];
         if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
-        let set = this._byGpuObject.get(obj);
-        if (!set) {
-          set = new Set();
-          this._byGpuObject.set(obj, set);
-        }
-        set.add(key);
+        this._linkSingleGpuObject(key, obj);
         if (obj.texture && typeof obj.texture === 'object' && obj.texture !== obj) {
-          let tSet = this._byGpuObject.get(obj.texture);
-          if (!tSet) {
-            tSet = new Set();
-            this._byGpuObject.set(obj.texture, tSet);
-          }
-          tSet.add(key);
+          this._linkSingleGpuObject(key, obj.texture);
         }
       }
     }
@@ -788,24 +1272,27 @@
       for (let i = 0; i < list.length; i += 1) {
         const obj = list[i];
         if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
-        if (obj !== skipObj) {
-          const set = this._byGpuObject.get(obj);
-          if (set) {
-            set.delete(key);
-            if (set.size === 0) {
-              this._byGpuObject.delete(obj);
-            }
-          }
-        }
+        this._unlinkSingleGpuObject(key, obj, skipObj);
         const parentTex = obj.texture;
-        if (parentTex && typeof parentTex === 'object' && parentTex !== obj && parentTex !== skipObj) {
-          const tSet = this._byGpuObject.get(parentTex);
-          if (tSet) {
-            tSet.delete(key);
-            if (tSet.size === 0) {
-              this._byGpuObject.delete(parentTex);
-            }
-          }
+        if (parentTex && typeof parentTex === 'object' && parentTex !== obj) {
+          this._unlinkSingleGpuObject(key, parentTex, skipObj);
+        }
+      }
+    }
+
+    _unlinkFromHashBucket(rec) {
+      if (!rec || rec.hash === null || rec.hash === undefined) return;
+      const bucket = this._hashBuckets.get(rec.hash);
+      if (!bucket) return;
+      const idx = bucket.indexOf(rec);
+      if (idx >= 0) {
+        const last = bucket.length - 1;
+        if (idx !== last) {
+          bucket[idx] = bucket[last];
+        }
+        bucket.length = last;
+        if (last === 0) {
+          this._hashBuckets.delete(rec.hash);
         }
       }
     }
@@ -813,10 +1300,12 @@
     _deleteEntry(key, rec, skipResourceId = -1, skipGpuObj = null) {
       this._entries.delete(key);
       if (rec) {
+        this._unlinkFromHashBucket(rec);
         if (rec.bindGroup && typeof rec.bindGroup === 'object') {
           this._keyByBindGroup.delete(rec.bindGroup);
         }
         this._unlinkResourceIds(key, rec, skipResourceId);
+        this._unlinkSingleGpuObject(key, rec.layout, skipGpuObj);
         this._unlinkGpuObjects(key, rec.resources, skipGpuObj);
         this._unlinkGpuObjects(key, rec.extraResources, skipGpuObj);
       }
