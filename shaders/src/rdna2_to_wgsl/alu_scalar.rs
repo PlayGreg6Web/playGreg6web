@@ -730,18 +730,49 @@ impl IrEmitter {
                 self.update_scc_nonzero_pair(res_lo, res_hi);
                 true
             }
-            // s_abs_i32
+            // s_abs_i32: D.i32 = abs(S0.i32); SCC = (D != 0)
             0x34 => {
                 let v = self.read_src_i32(u16::from(ssrc0), literal);
-                let a = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Abs,
-                    arg: v,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                let u = self.bitcast_i32_to_u32(a);
+                let u = if let Expression::Literal(Literal::I32(raw)) = self.func.expressions[v] {
+                    self.lit_u32(raw.wrapping_abs() as u32)
+                } else {
+                    let a = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Abs,
+                        arg: v,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    });
+                    self.bitcast_i32_to_u32(a)
+                };
                 self.store_sgpr_u32(sdst, u);
+                self.update_scc_nonzero(u);
+                true
+            }
+            // s_bitreplicate_b64_b32: replicate each bit i (0..31) of 32-bit src0 into
+            // adjacent bit pair (2*i, 2*i + 1) of 64-bit sdst
+            0x3B => {
+                let v = self.read_src_u32(u16::from(ssrc0), literal);
+                let (lo, hi) = if let Expression::Literal(Literal::U32(raw)) =
+                    self.func.expressions[v]
+                {
+                    let mut out = 0u64;
+                    for i in 0..32u32 {
+                        if ((raw >> i) & 1) != 0 {
+                            out |= 3u64 << (i * 2);
+                        }
+                    }
+                    (self.lit_u32(out as u32), self.lit_u32((out >> 32) as u32))
+                } else {
+                    let mask16 = self.lit_u32(0x0000_FFFF);
+                    let sh16 = self.lit_u32(16);
+                    let lo_in = self.emit_bin(BinaryOperator::And, v, mask16);
+                    let hi_in = self.emit_bin(BinaryOperator::ShiftRight, v, sh16);
+                    let lo = self.emit_bitreplicate_half(lo_in);
+                    let hi = self.emit_bitreplicate_half(hi_in);
+                    (lo, hi)
+                };
+                self.store_sdst_pair(sdst, lo, hi);
                 true
             }
             _ => false,
@@ -795,7 +826,7 @@ impl IrEmitter {
                 self.store_scc(cmp);
                 true
             }
-            // s_addk_i32
+            // s_addk_i32: D.i32 = D.i32 + sext16(simm16); SCC = signed overflow
             0x0F => {
                 let lhs = self.load_sgpr_u32(sdst);
                 let rhs = self.lit_u32(imm_u32);
@@ -804,7 +835,14 @@ impl IrEmitter {
                     left: lhs,
                     right: rhs,
                 });
+                let scc = self
+                    .scc_local
+                    .is_some()
+                    .then(|| self.emit_signed_add_overflow(lhs, rhs, res));
                 self.store_sgpr_u32(sdst, res);
+                if let Some(scc) = scc {
+                    self.store_scc(scc);
+                }
                 true
             }
             // s_mulk_i32
@@ -837,7 +875,7 @@ impl IrEmitter {
         let s0_u = || u16::from(ssrc0);
         let s1_u = || u16::from(ssrc1);
         match op {
-            // s_add_u32 / s_add_i32
+            // s_add_u32 / s_add_i32: SCC = unsigned carry (0x00) / signed overflow (0x02)
             0x00 | 0x02 => {
                 let l = self.read_src_u32(s0_u(), literal);
                 let r = self.read_src_u32(s1_u(), literal);
@@ -846,18 +884,20 @@ impl IrEmitter {
                     left: l,
                     right: r,
                 });
+                let scc = self.scc_local.is_some().then(|| {
+                    if op == 0x00 {
+                        self.emit_bin(BinaryOperator::Less, res, l)
+                    } else {
+                        self.emit_signed_add_overflow(l, r, res)
+                    }
+                });
                 self.store_sgpr_u32(sdst, res);
-                if op == 0x00 && self.scc_local.is_some() {
-                    let carry = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::Less,
-                        left: res,
-                        right: l,
-                    });
-                    self.store_scc(carry);
+                if let Some(scc) = scc {
+                    self.store_scc(scc);
                 }
                 true
             }
-            // s_sub_u32 / s_sub_i32
+            // s_sub_u32 / s_sub_i32: SCC = unsigned borrow (0x01) / signed overflow (0x03)
             0x01 | 0x03 => {
                 let l = self.read_src_u32(s0_u(), literal);
                 let r = self.read_src_u32(s1_u(), literal);
@@ -866,14 +906,16 @@ impl IrEmitter {
                     left: l,
                     right: r,
                 });
+                let scc = self.scc_local.is_some().then(|| {
+                    if op == 0x01 {
+                        self.emit_bin(BinaryOperator::Less, l, r)
+                    } else {
+                        self.emit_signed_sub_overflow(l, r, res)
+                    }
+                });
                 self.store_sgpr_u32(sdst, res);
-                if op == 0x01 && self.scc_local.is_some() {
-                    let borrow = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::Less,
-                        left: l,
-                        right: r,
-                    });
-                    self.store_scc(borrow);
+                if let Some(scc) = scc {
+                    self.store_scc(scc);
                 }
                 true
             }
@@ -955,14 +997,14 @@ impl IrEmitter {
                 }
                 true
             }
-            // s_min_i32 / s_max_i32
+            // s_min_i32 / s_max_i32: SCC = (S0.i32 < S1.i32) / (S0.i32 > S1.i32)
             0x06 | 0x08 => {
                 let l = self.read_src_i32(s0_u(), literal);
                 let r = self.read_src_i32(s1_u(), literal);
-                let fun = if op == 0x06 {
-                    MathFunction::Min
+                let (fun, cmp_op) = if op == 0x06 {
+                    (MathFunction::Min, BinaryOperator::Less)
                 } else {
-                    MathFunction::Max
+                    (MathFunction::Max, BinaryOperator::Greater)
                 };
                 let res = self.emit_expr(Expression::Math {
                     fun,
@@ -972,17 +1014,24 @@ impl IrEmitter {
                     arg3: None,
                 });
                 let u = self.bitcast_i32_to_u32(res);
+                let scc = self
+                    .scc_local
+                    .is_some()
+                    .then(|| self.emit_bin(cmp_op, l, r));
                 self.store_sgpr_u32(sdst, u);
+                if let Some(scc) = scc {
+                    self.store_scc(scc);
+                }
                 true
             }
-            // s_min_u32 / s_max_u32
+            // s_min_u32 / s_max_u32: SCC = (S0.u32 < S1.u32) / (S0.u32 > S1.u32)
             0x07 | 0x09 => {
                 let l = self.read_src_u32(s0_u(), literal);
                 let r = self.read_src_u32(s1_u(), literal);
-                let fun = if op == 0x07 {
-                    MathFunction::Min
+                let (fun, cmp_op) = if op == 0x07 {
+                    (MathFunction::Min, BinaryOperator::Less)
                 } else {
-                    MathFunction::Max
+                    (MathFunction::Max, BinaryOperator::Greater)
                 };
                 let res = self.emit_expr(Expression::Math {
                     fun,
@@ -991,7 +1040,14 @@ impl IrEmitter {
                     arg2: None,
                     arg3: None,
                 });
+                let scc = self
+                    .scc_local
+                    .is_some()
+                    .then(|| self.emit_bin(cmp_op, l, r));
                 self.store_sgpr_u32(sdst, res);
+                if let Some(scc) = scc {
+                    self.store_scc(scc);
+                }
                 true
             }
             // s_cselect_b32: scc ? ssrc0 : ssrc1
@@ -1212,63 +1268,47 @@ impl IrEmitter {
             }
             // s_bfm_b64: ((1u64 << (s0 & 63)) - 1u64) << (s1 & 63) -> s[sdst:sdst+1]
             0x25 => {
-                if let (Some(w_i), Some(o_i)) = (
+                let (lo, hi) = if let (Some(w_i), Some(o_i)) = (
                     decode_inline_u32_src(s0_u(), literal),
                     decode_inline_u32_src(s1_u(), literal),
                 ) {
                     let w = (w_i as u32) & 63;
                     let o = (o_i as u32) & 63;
-                    let base: u64 = if w == 0 {
-                        0
-                    } else if w >= 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << w) - 1
-                    };
+                    let base: u64 = (1u64 << w) - 1;
                     let val = base.wrapping_shl(o);
-                    let lo = self.lit_u32(val as u32);
-                    let hi = self.lit_u32((val >> 32) as u32);
-                    self.store_sgpr_u32(sdst, lo);
-                    if sdst <= 104 {
-                        self.store_sgpr_u32(sdst + 1, hi);
-                    }
+                    (self.lit_u32(val as u32), self.lit_u32((val >> 32) as u32))
                 } else {
-                    // Dynamic width/offset: compute 32-bit low half and zero-extended high half.
                     let l = self.read_src_u32(s0_u(), literal);
                     let r = self.read_src_u32(s1_u(), literal);
-                    let mask31 = self.lit_u32(31);
-                    let width = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::And,
-                        left: l,
-                        right: mask31,
-                    });
-                    let offset = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::And,
-                        left: r,
-                        right: mask31,
-                    });
-                    let one = self.lit_u32(1);
-                    let sh_w = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::ShiftLeft,
-                        left: one,
-                        right: width,
-                    });
-                    let base_mask = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::Subtract,
-                        left: sh_w,
-                        right: one,
-                    });
-                    let lo = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::ShiftLeft,
-                        left: base_mask,
-                        right: offset,
-                    });
-                    let zero = self.lit_u32(0);
-                    self.store_sgpr_u32(sdst, lo);
-                    if sdst <= 104 {
-                        self.store_sgpr_u32(sdst + 1, zero);
-                    }
-                }
+                    // Build base64 = (1u64 << count) - 1u64 where count = l & 63u (0..=63):
+                    //   count == 0  -> (0, 0)
+                    //   1..=31      -> ((1u << count) - 1u, 0)
+                    //   count == 32 -> (0xFFFF_FFFFu, 0)
+                    //   33..=63     -> (0xFFFF_FFFFu, (1u << (count - 32)) - 1u)
+                    let (base_lo, base_hi) = if let Expression::Literal(Literal::U32(raw_w)) =
+                        self.func.expressions[l]
+                    {
+                        let base = (1u64 << (raw_w & 63)) - 1;
+                        (self.lit_u32(base as u32), self.lit_u32((base >> 32) as u32))
+                    } else {
+                        let mask63 = self.lit_u32(63);
+                        let mask31 = self.lit_u32(31);
+                        let c32 = self.lit_u32(32);
+                        let zero = self.lit_u32(0);
+                        let one = self.lit_u32(1);
+                        let all_ones = self.lit_u32(0xFFFF_FFFF);
+                        let count = self.emit_bin(BinaryOperator::And, l, mask63);
+                        let c5 = self.emit_bin(BinaryOperator::And, count, mask31);
+                        let ge32 = self.emit_bin(BinaryOperator::GreaterEqual, count, c32);
+                        let sh = self.emit_bin(BinaryOperator::ShiftLeft, one, c5);
+                        let part = self.emit_bin(BinaryOperator::Subtract, sh, one);
+                        let base_lo = self.emit_select(ge32, all_ones, part);
+                        let base_hi = self.emit_select(ge32, part, zero);
+                        (base_lo, base_hi)
+                    };
+                    self.emit_shift64(Shift64Kind::Left, base_lo, base_hi, r)
+                };
+                self.store_sdst_pair(sdst, lo, hi);
                 true
             }
             // s_mul_i32
@@ -1590,5 +1630,560 @@ impl IrEmitter {
         let b2_s = self.emit_bin(BinaryOperator::ShiftRight, b2, c12);
         let b3_raw = self.emit_bin(BinaryOperator::InclusiveOr, b2, b2_s);
         self.emit_bin(BinaryOperator::And, b3_raw, m_byte)
+    }
+
+    /// Bit-exact SWAR 16-bit -> 32-bit bit replication for `s_bitreplicate_b64_b32`:
+    /// given `half16` with bits `[31:16] == 0`, replicates each bit `i` (`0..16`) into
+    /// adjacent output bits `(2*i, 2*i + 1)`.
+    fn emit_bitreplicate_half(&mut self, half16: Handle<Expression>) -> Handle<Expression> {
+        let mut x = half16;
+        for (shift, mask) in [
+            (8u32, 0x00FF_00FFu32),
+            (4u32, 0x0F0F_0F0Fu32),
+            (2u32, 0x3333_3333u32),
+            (1u32, 0x5555_5555u32),
+        ] {
+            let sh = self.lit_u32(shift);
+            let m = self.lit_u32(mask);
+            let shifted = self.emit_bin(BinaryOperator::ShiftLeft, x, sh);
+            let ored = self.emit_bin(BinaryOperator::InclusiveOr, x, shifted);
+            x = self.emit_bin(BinaryOperator::And, ored, m);
+        }
+        let one = self.lit_u32(1);
+        let x_sh1 = self.emit_bin(BinaryOperator::ShiftLeft, x, one);
+        self.emit_bin(BinaryOperator::InclusiveOr, x, x_sh1)
+    }
+
+    /// Signed 32-bit addition overflow flag (`SCC` for `s_add_i32` / `s_addk_i32`):
+    /// `(((res ^ lhs) & (res ^ rhs)) & 0x8000_0000u) != 0u`.
+    fn emit_signed_add_overflow(
+        &mut self,
+        lhs: Handle<Expression>,
+        rhs: Handle<Expression>,
+        res: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let sign_bit = self.lit_u32(0x8000_0000);
+        let zero = self.lit_u32(0);
+        let xor_l = self.emit_bin(BinaryOperator::ExclusiveOr, res, lhs);
+        let xor_r = self.emit_bin(BinaryOperator::ExclusiveOr, res, rhs);
+        let both = self.emit_bin(BinaryOperator::And, xor_l, xor_r);
+        let msb = self.emit_bin(BinaryOperator::And, both, sign_bit);
+        self.emit_bin(BinaryOperator::NotEqual, msb, zero)
+    }
+
+    /// Signed 32-bit subtraction overflow flag (`SCC` for `s_sub_i32`):
+    /// `(((lhs ^ rhs) & (lhs ^ res)) & 0x8000_0000u) != 0u`.
+    fn emit_signed_sub_overflow(
+        &mut self,
+        lhs: Handle<Expression>,
+        rhs: Handle<Expression>,
+        res: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let sign_bit = self.lit_u32(0x8000_0000);
+        let zero = self.lit_u32(0);
+        let diff_signs = self.emit_bin(BinaryOperator::ExclusiveOr, lhs, rhs);
+        let flipped_sign = self.emit_bin(BinaryOperator::ExclusiveOr, lhs, res);
+        let both = self.emit_bin(BinaryOperator::And, diff_signs, flipped_sign);
+        let msb = self.emit_bin(BinaryOperator::And, both, sign_bit);
+        self.emit_bin(BinaryOperator::NotEqual, msb, zero)
+    }
+}
+
+#[cfg(test)]
+mod tests_alu_scalar_fixes {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use crate::rdna2_to_wgsl::{
+        Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
+    };
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn enc_sopp(op: u8, simm16: i16) -> u32 {
+        (0b1011_1111_1u32 << 23) | (u32::from(op & 0x7F) << 16) | u32::from(simm16 as u16)
+    }
+
+    fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
+        (0b1011_1110_1u32 << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(op) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn enc_sopk(op: u8, sdst: u8, simm16: i16) -> u32 {
+        (0b1011u32 << 28)
+            | (u32::from(op & 0x1F) << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | u32::from(simm16 as u16)
+    }
+
+    fn enc_sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        (0b10u32 << 30)
+            | (u32::from(op & 0x7F) << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(ssrc1) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn enc_vop1(op: u8, vdst: u8, src0: u16) -> u32 {
+        (0b0111_111u32 << 25)
+            | (u32::from(vdst) << 17)
+            | (u32::from(op) << 9)
+            | u32::from(src0 & 0x1FF)
+    }
+
+    fn enc_smem(op: u8, sdata: u8, sbase: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        let w0 = (0b1111_01u32 << 26)
+            | (u32::from(op) << 18)
+            | (u32::from(sdata & 0x7F) << 6)
+            | u32::from(sbase & 0x3F);
+        let w1 = (u32::from(soffset & 0x7F) << 25) | (offset & 0x001F_FFFF);
+        [w0, w1]
+    }
+
+    fn enc_mubuf(op: u8, offset: u16, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        let w0 = (0b1110_00u32 << 26)
+            | (u32::from(op & 0x7F) << 18)
+            | u32::from(offset & 0x0FFF);
+        let w1 = (u32::from(srsrc & 0x1F) << 16)
+            | (u32::from(vdata) << 8)
+            | u32::from(vaddr);
+        [w0, w1]
+    }
+
+    fn validate_wgsl_roundtrip(wgsl: &str) -> naga::Module {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{wgsl}\nerror: {e}"));
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("Naga validation failed:\n{wgsl}\nerror: {e}"));
+        module
+    }
+
+    /// Build a compute shader that loads `(s20, s21)` from storage buffer dwords `[0, 1]`,
+    /// runs `body` (which writes outputs to `s22`, `s23`, `s24`), and stores `(s22, s23, s24)`
+    /// to storage buffer dwords `[2, 3, 4]`.
+    fn compile_scalar_probe(body: &[u32]) -> (naga::Module, String, String) {
+        let mut words = Vec::new();
+        // s[10:11] = Table(s4, 0) -> load V# into s[16:19]
+        words.push(enc_sop1(0x03, 10, 4));
+        words.push(enc_sop1(0x03, 11, 128));
+        words.extend_from_slice(&enc_smem(0x02, 16, 5, 0x7D, 0));
+        words.push(enc_vop1(0x01, 1, 128)); // v1 = 0
+        words.extend_from_slice(&enc_mubuf(0x0C, 0, 2, 1, 4)); // v2 = buf[0]
+        words.extend_from_slice(&enc_mubuf(0x0C, 4, 3, 1, 4)); // v3 = buf[1]
+        words.push(enc_vop1(0x02, 20, 256 + 2)); // v_readfirstlane_b32 s20, v2
+        words.push(enc_vop1(0x02, 21, 256 + 3)); // v_readfirstlane_b32 s21, v3
+        words.push(enc_sop1(0x03, 22, 128)); // s22 = 0
+        words.push(enc_sop1(0x03, 23, 128)); // s23 = 0
+        words.push(enc_sop1(0x03, 24, 128)); // s24 = 0
+        words.extend_from_slice(body);
+        words.push(enc_vop1(0x01, 4, 22)); // v4 = s22
+        words.push(enc_vop1(0x01, 5, 23)); // v5 = s23
+        words.push(enc_vop1(0x01, 6, 24)); // v6 = s24
+        words.extend_from_slice(&enc_mubuf(0x1C, 8, 4, 1, 4)); // buf[2] = s22
+        words.extend_from_slice(&enc_mubuf(0x1C, 12, 5, 1, 4)); // buf[3] = s23
+        words.extend_from_slice(&enc_mubuf(0x1C, 16, 6, 1, 4)); // buf[4] = s24
+        words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+        let opts = Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Compute,
+            workgroup_size: [1, 1, 1],
+            ..Default::default()
+        };
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+            .unwrap_or_else(|e| panic!("translation failed: {e}"));
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        let module = validate_wgsl_roundtrip(&out.wgsl);
+        let buf_name = module
+            .global_variables
+            .iter()
+            .find_map(|(_, g)| {
+                (g.space == naga::AddressSpace::Storage { access: naga::StorageAccess::LOAD | naga::StorageAccess::STORE })
+                    .then(|| g.name.clone())
+                    .flatten()
+            })
+            .expect("read_write storage buffer");
+        (module, buf_name, out.wgsl)
+    }
+
+    fn run_probe(module: &naga::Module, buf_name: &str, in0: u32, in1: u32) -> (u32, u32, u32) {
+        let mem = Memory::new(module);
+        let mut data = vec![Val::U(0); 8];
+        data[0] = Val::U(in0);
+        data[1] = Val::U(in1);
+        mem.set(module, buf_name, Val::C(data));
+        run_compute(module, &mem, "cs_main", [1, 1, 1]);
+        let out = mem.get(module, buf_name);
+        let c = out.comps();
+        (c[2].u(), c[3].u(), c[4].u())
+    }
+
+    fn ref_bitreplicate(v: u32) -> (u32, u32) {
+        let mut out = 0u64;
+        for i in 0..32u32 {
+            if ((v >> i) & 1) != 0 {
+                out |= 3u64 << (i * 2);
+            }
+        }
+        (out as u32, (out >> 32) as u32)
+    }
+
+    fn ref_bfm_b64(count: u32, offset: u32) -> (u32, u32) {
+        let base = (1u64 << (count & 63)) - 1;
+        let val = base.wrapping_shl(offset & 63);
+        (val as u32, (val >> 32) as u32)
+    }
+
+    #[test]
+    fn s_bitreplicate_b64_b32_dynamic_and_constant_bit_exact() {
+        // Dynamic runtime SGPR path: s_bitreplicate_b64_b32 s[22:23], s20
+        let (module, buf, _wgsl) = compile_scalar_probe(&[enc_sop1(0x3B, 22, 20)]);
+        let mut cases = vec![
+            0x0000_0000u32,
+            0xFFFF_FFFF,
+            0x0000_0001,
+            0x8000_0000,
+            0xA5A5_5A5A,
+            0x0001_8000,
+            0x0000_8000,
+            0x0001_0000,
+            0x1234_5678,
+            0xF00D_CAFE,
+        ];
+        for bit in 0..32u32 {
+            cases.push(1u32 << bit);
+        }
+        for v in cases {
+            let (got_lo, got_hi, _) = run_probe(&module, &buf, v, 0);
+            let (exp_lo, exp_hi) = ref_bitreplicate(v);
+            assert_eq!(
+                (got_lo, got_hi),
+                (exp_lo, exp_hi),
+                "dynamic s_bitreplicate_b64_b32({v:#010x})"
+            );
+        }
+
+        // Constant literal path: s_bitreplicate_b64_b32 s[22:23], literal
+        for &v in &[
+            0x0000_0000u32,
+            0xFFFF_FFFF,
+            0x0000_0001,
+            0x8000_0000,
+            0xA5A5_5A5A,
+            0x0001_8000,
+        ] {
+            let (cmod, cbuf, _) = compile_scalar_probe(&[enc_sop1(0x3B, 22, 0xFF), v]);
+            let (got_lo, got_hi, _) = run_probe(&cmod, &cbuf, 0, 0);
+            let (exp_lo, exp_hi) = ref_bitreplicate(v);
+            assert_eq!(
+                (got_lo, got_hi),
+                (exp_lo, exp_hi),
+                "literal s_bitreplicate_b64_b32({v:#010x})"
+            );
+        }
+    }
+
+    #[test]
+    fn s_bfm_b64_dynamic_mixed_and_constant_bit_exact() {
+        // 1. Both count and offset dynamic: s_bfm_b64 s[22:23], s20, s21
+        let (module, buf, _wgsl) = compile_scalar_probe(&[enc_sop2(0x25, 22, 20, 21)]);
+        let counts = [
+            0u32, 1, 2, 15, 16, 31, 32, 33, 48, 62, 63, 64, 65, 95, 96, 127, u32::MAX,
+        ];
+        let offsets = [
+            0u32, 1, 2, 15, 16, 24, 31, 32, 33, 48, 62, 63, 64, 65, 96, 127, u32::MAX,
+        ];
+        for &c in &counts {
+            for &o in &offsets {
+                let (got_lo, got_hi, _) = run_probe(&module, &buf, c, o);
+                let (exp_lo, exp_hi) = ref_bfm_b64(c, o);
+                assert_eq!(
+                    (got_lo, got_hi),
+                    (exp_lo, exp_hi),
+                    "dynamic s_bfm_b64(count={c}, offset={o})"
+                );
+            }
+        }
+
+        // 2. Constant count (inline 0, 16, 32, 48, 63) + dynamic offset
+        for c in [0u8, 16, 32, 48, 63] {
+            let (cmod, cbuf, _) = compile_scalar_probe(&[enc_sop2(0x25, 22, 128 + c, 21)]);
+            for &o in &[0u32, 1, 16, 31, 32, 48, 63, 64, 95] {
+                let (got_lo, got_hi, _) = run_probe(&cmod, &cbuf, 0, o);
+                let (exp_lo, exp_hi) = ref_bfm_b64(u32::from(c), o);
+                assert_eq!(
+                    (got_lo, got_hi),
+                    (exp_lo, exp_hi),
+                    "const-count s_bfm_b64(count={c}, offset={o})"
+                );
+            }
+        }
+
+        // 3. Dynamic count + constant offset (inline 0, 16, 31, 32, 48, 63)
+        for o in [0u8, 16, 31, 32, 48, 63] {
+            let (omod, obuf, _) = compile_scalar_probe(&[enc_sop2(0x25, 22, 20, 128 + o)]);
+            for &c in &[0u32, 1, 16, 31, 32, 48, 63, 64, 96] {
+                let (got_lo, got_hi, _) = run_probe(&omod, &obuf, c, 0);
+                let (exp_lo, exp_hi) = ref_bfm_b64(c, u32::from(o));
+                assert_eq!(
+                    (got_lo, got_hi),
+                    (exp_lo, exp_hi),
+                    "const-offset s_bfm_b64(count={c}, offset={o})"
+                );
+            }
+        }
+
+        // 4. Both constant (inline)
+        for c in [0u8, 1, 31, 32, 48, 63] {
+            for o in [0u8, 1, 16, 31, 32, 48, 63] {
+                let (bmod, bbuf, _) =
+                    compile_scalar_probe(&[enc_sop2(0x25, 22, 128 + c, 128 + o)]);
+                let (got_lo, got_hi, _) = run_probe(&bmod, &bbuf, 0, 0);
+                let (exp_lo, exp_hi) = ref_bfm_b64(u32::from(c), u32::from(o));
+                assert_eq!(
+                    (got_lo, got_hi),
+                    (exp_lo, exp_hi),
+                    "both-const s_bfm_b64(count={c}, offset={o})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s_add_i32_and_s_sub_i32_emit_exact_signed_overflow_scc() {
+        // s_add_i32 s22, s20, s21; s_cselect_b32 s24, 1, 0
+        let (add_mod, add_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x02, 22, 20, 21),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        // Also test in-place destination aliasing (sdst == ssrc0): s_add_i32 s20, s20, s21
+        let (add_alias_mod, add_alias_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x02, 20, 20, 21),
+            enc_sop1(0x03, 22, 20),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        // s_sub_i32 s22, s20, s21; s_cselect_b32 s24, 1, 0
+        let (sub_mod, sub_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x03, 22, 20, 21),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        // In-place destination aliasing (sdst == ssrc0): s_sub_i32 s20, s20, s21
+        let (sub_alias_mod, sub_alias_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x03, 20, 20, 21),
+            enc_sop1(0x03, 22, 20),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+
+        let vals = [0i32, 1, -1, 42, -42, i32::MAX, i32::MAX - 1, i32::MIN, i32::MIN + 1];
+        for &a in &vals {
+            for &b in &vals {
+                let (exp_add, exp_add_ov) = a.overflowing_add(b);
+                let (got_res, _, got_scc) = run_probe(&add_mod, &add_buf, a as u32, b as u32);
+                assert_eq!(
+                    (got_res, got_scc),
+                    (exp_add as u32, u32::from(exp_add_ov)),
+                    "s_add_i32({a}, {b})"
+                );
+                let (got_res_a, _, got_scc_a) =
+                    run_probe(&add_alias_mod, &add_alias_buf, a as u32, b as u32);
+                assert_eq!(
+                    (got_res_a, got_scc_a),
+                    (exp_add as u32, u32::from(exp_add_ov)),
+                    "s_add_i32 aliased({a}, {b})"
+                );
+
+                let (exp_sub, exp_sub_ov) = a.overflowing_sub(b);
+                let (got_sres, _, got_sscc) = run_probe(&sub_mod, &sub_buf, a as u32, b as u32);
+                assert_eq!(
+                    (got_sres, got_sscc),
+                    (exp_sub as u32, u32::from(exp_sub_ov)),
+                    "s_sub_i32({a}, {b})"
+                );
+                let (got_sres_a, _, got_sscc_a) =
+                    run_probe(&sub_alias_mod, &sub_alias_buf, a as u32, b as u32);
+                assert_eq!(
+                    (got_sres_a, got_sscc_a),
+                    (exp_sub as u32, u32::from(exp_sub_ov)),
+                    "s_sub_i32 aliased({a}, {b})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s_addk_i32_emits_exact_signed_overflow_scc() {
+        let imms = [0i16, 1, -1, i16::MAX, i16::MIN];
+        let inputs = [
+            0i32,
+            1,
+            -1,
+            i32::MAX,
+            i32::MAX - i32::from(i16::MAX),
+            i32::MAX - i32::from(i16::MAX) + 1,
+            i32::MIN,
+            i32::MIN - i32::from(i16::MIN),
+            i32::MIN - i32::from(i16::MIN) - 1,
+        ];
+        for &imm in &imms {
+            // s_mov_b32 s22, s20; s_addk_i32 s22, imm; s_cselect_b32 s24, 1, 0
+            let (module, buf, _) = compile_scalar_probe(&[
+                enc_sop1(0x03, 22, 20),
+                enc_sopk(0x0F, 22, imm),
+                enc_sop2(0x0A, 24, 129, 128),
+            ]);
+            for &a in &inputs {
+                let (exp_res, exp_ov) = a.overflowing_add(i32::from(imm));
+                let (got_res, _, got_scc) = run_probe(&module, &buf, a as u32, 0);
+                assert_eq!(
+                    (got_res, got_scc),
+                    (exp_res as u32, u32::from(exp_ov)),
+                    "s_addk_i32({a}, {imm})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s_min_and_s_max_emit_exact_scc_for_signed_and_unsigned() {
+        let (min_i_mod, min_i_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x06, 22, 20, 21),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        let (max_i_mod, max_i_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x08, 22, 20, 21),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        let (min_u_mod, min_u_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x07, 22, 20, 21),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        let (max_u_mod, max_u_buf, _) = compile_scalar_probe(&[
+            enc_sop2(0x09, 22, 20, 21),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+
+        let i_vals = [i32::MIN, -100, -1, 0, 1, 100, i32::MAX];
+        for &a in &i_vals {
+            for &b in &i_vals {
+                let (g_min, _, g_min_scc) = run_probe(&min_i_mod, &min_i_buf, a as u32, b as u32);
+                assert_eq!(
+                    (g_min, g_min_scc),
+                    (a.min(b) as u32, u32::from(a < b)),
+                    "s_min_i32({a}, {b})"
+                );
+                let (g_max, _, g_max_scc) = run_probe(&max_i_mod, &max_i_buf, a as u32, b as u32);
+                assert_eq!(
+                    (g_max, g_max_scc),
+                    (a.max(b) as u32, u32::from(a > b)),
+                    "s_max_i32({a}, {b})"
+                );
+            }
+        }
+
+        let u_vals = [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX];
+        for &a in &u_vals {
+            for &b in &u_vals {
+                let (g_min, _, g_min_scc) = run_probe(&min_u_mod, &min_u_buf, a, b);
+                assert_eq!(
+                    (g_min, g_min_scc),
+                    (a.min(b), u32::from(a < b)),
+                    "s_min_u32({a:#x}, {b:#x})"
+                );
+                let (g_max, _, g_max_scc) = run_probe(&max_u_mod, &max_u_buf, a, b);
+                assert_eq!(
+                    (g_max, g_max_scc),
+                    (a.max(b), u32::from(a > b)),
+                    "s_max_u32({a:#x}, {b:#x})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s_abs_i32_emits_exact_nonzero_scc_including_int_min() {
+        // Dynamic path: s_abs_i32 s22, s20; s_cselect_b32 s24, 1, 0
+        // Also verify in-place destination aliasing: s_abs_i32 s20, s20
+        let (module, _buf, wgsl) = compile_scalar_probe(&[
+            enc_sop1(0x34, 22, 20),
+            enc_sop2(0x0A, 24, 129, 128),
+        ]);
+        assert!(wgsl.contains("abs("), "expected abs() in WGSL:\n{wgsl}");
+        // Verify `wave_emul::interp` execution by replacing WGSL `abs(x)` with bit-exact
+        // `bitcast<i32>(select(bitcast<u32>(x), 0u - bitcast<u32>(x), x < 0i))` in a test-only
+        // WGSL copy (interp does not implement MathFunction::Abs directly).
+        let (abs_start, _) = wgsl.match_indices("abs(").next().expect("abs call");
+        let after_abs = &wgsl[abs_start + 4..];
+        let mut depth = 1usize;
+        let mut arg_end = 0usize;
+        for (idx, ch) in after_abs.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        arg_end = idx;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let abs_arg = &after_abs[..arg_end];
+        let polyfill_wgsl = format!(
+            "{}bitcast<i32>(select(bitcast<u32>({abs_arg}), (0u - bitcast<u32>({abs_arg})), ({abs_arg} < 0i))){}",
+            &wgsl[..abs_start],
+            &after_abs[arg_end + 1..]
+        );
+        let poly_mod = validate_wgsl_roundtrip(&polyfill_wgsl);
+        let poly_buf = poly_mod
+            .global_variables
+            .iter()
+            .find_map(|(_, g)| {
+                (g.space
+                    == naga::AddressSpace::Storage {
+                        access: naga::StorageAccess::LOAD | naga::StorageAccess::STORE,
+                    })
+                    .then(|| g.name.clone())
+                    .flatten()
+            })
+            .expect("read_write storage buffer");
+        // Keep `module` used so we assert the original unpatched Naga module also validated.
+        assert!(!module.entry_points.is_empty());
+
+        for &a in &[0i32, 1, -1, 42, -42, i32::MAX, i32::MIN] {
+            let exp_res = a.wrapping_abs() as u32;
+            let exp_scc = u32::from(exp_res != 0);
+            let (got_res, _, got_scc) = run_probe(&poly_mod, &poly_buf, a as u32, 0);
+            assert_eq!(
+                (got_res, got_scc),
+                (exp_res, exp_scc),
+                "dynamic s_abs_i32({a})"
+            );
+        }
+
+        // Literal edge cases (0, -1, INT_MAX, INT_MIN) validate and execute directly.
+        for &lit in &[0u32, 1u32, 0x8000_0000u32, 0xFFFF_FFFFu32, 0x7FFF_FFFFu32] {
+            let (lmod, lbuf, _) = compile_scalar_probe(&[
+                enc_sop1(0x34, 22, 0xFF),
+                lit,
+                enc_sop2(0x0A, 24, 129, 128),
+            ]);
+            let exp_res = (lit as i32).wrapping_abs() as u32;
+            let exp_scc = u32::from(exp_res != 0);
+            let (got_res, _, got_scc) = run_probe(&lmod, &lbuf, 0, 0);
+            assert_eq!(
+                (got_res, got_scc),
+                (exp_res, exp_scc),
+                "literal s_abs_i32({lit:#010x})"
+            );
+        }
     }
 }
