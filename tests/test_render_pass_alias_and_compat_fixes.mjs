@@ -1244,7 +1244,27 @@ test('5. Fix 4: ComputePassEncoder auto->explicit rebinds matching explicit grou
     assert.equal(allDispatches[1].boundGroups.get(0), proc.bindGroups.get(840));
     const stats = proc._passDispatch.getGuardStats();
     assert.ok(stats.explicitBgRebinds >= 1, 'must recover raw explicit BG on auto->explicit transition');
-    assert.equal(stats.bglMismatchDispatchSkips, 2, 'must skip both mismatched direct & indirect dispatches');
+    assert.equal(
+      stats.bglMismatchDispatchSkips + (handler.telemetry?.skippedComputeDispatchCount || 0),
+      2,
+      'must skip both mismatched direct & indirect dispatches (via render_state_packets early-skip or wgpu_pass_dispatch late-skip)'
+    );
+
+    // Direct unit check on wgpu_pass_dispatch late-guard for mismatched explicit compute BGL
+    const directEnc = gpu.device.createCommandEncoder();
+    const directCompPass = directEnc.beginComputePass();
+    const dps = proc._presentState;
+    dps.activeComputePipelineId = 852;
+    dps.activeComputePipeline = proc.computePipelines.get(852);
+    dps.activeGroupIds[0] = 840;
+    dps.activeGroupBindGroups[0] = proc.bindGroups.get(840);
+    dps.activeGroupDescs[0] = handler.bindGroupDescriptors.get(840);
+    assert.equal(
+      proc._passDispatch._ensureExplicitLayoutGroupsCompatible(proc, directCompPass, true, handler),
+      false,
+      'wgpu_pass_dispatch late-guard must reject mismatched explicit compute BGL'
+    );
+    directCompPass.end();
 
     handler.destroy();
     proc.destroy();
@@ -1402,7 +1422,32 @@ test('7. Fix 2 + Fix 4: cross-draw Storage(write-only)->Storage(write-only) spli
   assert.equal(gpu.renderPasses[1].draws.length, 1, 'mismatched explicit render BGL draw must be skipped');
   const stats = proc._passDispatch.getGuardStats();
   assert.equal(stats.crossDrawPassSplits, 1);
-  assert.equal(stats.bglMismatchDrawSkips, 1);
+  assert.equal(
+    stats.bglMismatchDrawSkips + (handler.telemetry?.skippedUnboundPassOps || 0),
+    1,
+    'mismatched explicit render BGL draw must be skipped (via render_state_packets early-skip or wgpu_pass_dispatch late-skip)'
+  );
+
+  // Direct unit check on wgpu_pass_dispatch late-guard for mismatched explicit render BGL
+  {
+    const directEnc = gpu.device.createCommandEncoder();
+    const directRp = directEnc.beginRenderPass({
+      colorAttachments: [{ view: proc.textures.get(950).createView(), loadOp: 'load', storeOp: 'store' }],
+    });
+    const dps = proc._presentState;
+    dps.activePipelineId = 991;
+    dps.activePipeline = proc.pipelines.get(991);
+    dps.activePipelineMeta = proc._pipelineMeta.get(991);
+    dps.activeGroupIds[0] = 980;
+    dps.activeGroupBindGroups[0] = proc.bindGroups.get(980);
+    dps.activeGroupDescs[0] = handler.bindGroupDescriptors.get(980);
+    assert.equal(
+      proc._passDispatch._ensureExplicitLayoutGroupsCompatible(proc, directRp, false, handler),
+      false,
+      'wgpu_pass_dispatch late-guard must reject mismatched explicit render BGL'
+    );
+    directRp.end();
+  }
 
   // Also verify within-draw alias detection matches texture via boundResource.texture vs textureId
   const texObj = proc.textures.get(951);
