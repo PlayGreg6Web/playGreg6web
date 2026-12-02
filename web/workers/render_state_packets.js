@@ -531,6 +531,77 @@ class SetStencilReferenceCommand {
   }
 }
 
+// Zero-alloc sync of processor._activePassState when SetBindGroup2Command / RemappedSetBindGroupCommand
+// executes directly (bypassing processor._passSetBindGroup) so _activePassState.bindGroups[slot]
+// always matches what is actually bound on the GPU pass encoder.
+function recordActivePassBindGroup(aps, slot, bindGroup, dynamicOffsets) {
+  if (!aps) return;
+  const hasDyn =
+    dynamicOffsets !== undefined &&
+    dynamicOffsets !== null &&
+    (Array.isArray(dynamicOffsets) || ArrayBuffer.isView(dynamicOffsets));
+  const dynLen = hasDyn ? dynamicOffsets.length : 0;
+  if (slot >= 0 && slot < 4) {
+    aps.bindGroups[slot] = bindGroup;
+    const prevDyn = aps.bindGroupDynamicOffsets && aps.bindGroupDynamicOffsets[slot];
+    if (prevDyn) {
+      prevDyn.count = dynLen;
+      for (let k = 0; k < dynLen; k += 1) {
+        prevDyn.values[k] = dynamicOffsets[k] >>> 0;
+      }
+    }
+    return;
+  }
+  if (!aps.extraBindGroups) return;
+  let extra = aps.extraBindGroups.get(slot);
+  if (!extra) {
+    extra = { bindGroup: null, count: 0, values: [] };
+    aps.extraBindGroups.set(slot, extra);
+  }
+  extra.bindGroup = bindGroup;
+  extra.count = dynLen;
+  for (let k = 0; k < dynLen; k += 1) {
+    extra.values[k] = dynamicOffsets[k] >>> 0;
+  }
+}
+
+// Attach non-enumerable owner texture metadata to GPUTextureView instances when absent so
+// PassAliasResolver, buildRemappedAliasDesc, and render-pass usage tracking can always recover
+// the owning GPUTexture on native Chrome WebGPU views (which expose texture.width > 0).
+function attachTextureViewOwner(view, texture, viewDesc = null) {
+  if (!view || typeof view !== 'object' || !texture || typeof texture !== 'object') return;
+  try {
+    if (view._wgpuOwnerTexture === undefined) {
+      Object.defineProperty(view, '_wgpuOwnerTexture', {
+        value: texture,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+    if (typeof texture.width === 'number' && texture.width > 0) {
+      if (view.texture === undefined) {
+        Object.defineProperty(view, 'texture', {
+          value: texture,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      }
+      if (viewDesc && typeof viewDesc === 'object' && view.viewDesc === undefined) {
+        Object.defineProperty(view, 'viewDesc', {
+          value: viewDesc,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      }
+    }
+  } catch (_) {
+    // Non-extensible / frozen mock view.
+  }
+}
+
 // W354: monomorphic SetBindGroup2 command (self-serves _rsSetBindGroup & _wgpuMeta without extra objects).
 class SetBindGroup2Command {
   constructor(handler, groupIndex, bindGroupId, bindGroup, bindGroupDesc, offsets) {
@@ -565,11 +636,18 @@ class SetBindGroup2Command {
       );
     }
     const isElidablePass = ctl.passKind === 'render' || ctl.passKind === 'compute';
+    const aps = h && h.processor ? h.processor._activePassState : null;
+    const apsMatches =
+      !aps ||
+      (this.groupIndex >= 0 && this.groupIndex < 4
+        ? aps.bindGroups[this.groupIndex] === this.bindGroup
+        : true);
     if (
       h &&
       isElidablePass &&
       h.elideRedundantState &&
       !h._flushHasV1BindGroup &&
+      apsMatches &&
       h._isPassBindGroupRedundant(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets, ctl.passKind)
     ) {
       h.telemetry.elidedBindGroupSets += 1;
@@ -578,6 +656,9 @@ class SetBindGroup2Command {
     ctl.pass.setBindGroup(this.groupIndex, this.bindGroup, effectiveOffsets);
     if (h && isElidablePass) {
       h._recordPassBindGroup(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets, ctl.passKind);
+    }
+    if (aps) {
+      recordActivePassBindGroup(aps, this.groupIndex, this.bindGroup, effectiveOffsets);
     }
     const writableTexIds = this.bindGroupDesc && this.bindGroupDesc.writableStorageTexIds;
     if (writableTexIds && h) {
@@ -629,12 +710,15 @@ class RemappedSetBindGroupCommand {
     if (!ctl.pass || !this.bindGroup) return;
     const h = this._handler;
     const isElidablePass = ctl.passKind === 'render' || ctl.passKind === 'compute';
+    const aps = h && h.processor ? h.processor._activePassState : null;
+    const apsMatches = !aps || aps.bindGroups[0] === this.bindGroup;
     if (
       h &&
       isElidablePass &&
       h.elideRedundantState &&
       h.elideRemappedBindGroups &&
       !h._flushHasV1BindGroup &&
+      apsMatches &&
       h._isPassBindGroupRedundant(ctl.pass, 0, this.bindGroup, null, ctl.passKind)
     ) {
       h.telemetry.elidedBindGroupSets += 1;
@@ -643,6 +727,9 @@ class RemappedSetBindGroupCommand {
     ctl.pass.setBindGroup(0, this.bindGroup);
     if (h && isElidablePass) {
       h._recordPassBindGroup(ctl.pass, 0, this.bindGroup, null, ctl.passKind);
+    }
+    if (aps) {
+      recordActivePassBindGroup(aps, 0, this.bindGroup, null);
     }
     if (h && this.bindGroupId > 0) {
       const twins = h._textureTwins || (h.processor && h.processor._textureTwins) || null;
@@ -3457,6 +3544,17 @@ class RenderStatePackets {
       this.device,
       this._textureFormatsOptions
     );
+    // Always include GPUTextureUsage.COPY_SRC (0x01) on STORAGE_BINDING (0x08) or
+    // RENDER_ATTACHMENT (0x10) textures so PassAliasResolver can scratch-copy aliased
+    // TextureBinding|Storage(write-only) textures cleanly without hitting unfixableTexCopySrc.
+    if (
+      sanitized.descriptor &&
+      typeof sanitized.descriptor.usage === 'number' &&
+      (sanitized.descriptor.usage & (0x08 | 0x10)) !== 0 &&
+      (sanitized.descriptor.usage & 0x01) === 0
+    ) {
+      sanitized.descriptor.usage = (sanitized.descriptor.usage | 0x01) >>> 0;
+    }
     for (let i = 0; i < sanitized.warnings.length; i += 1) {
       const w = sanitized.warnings[i];
       this._recordTelemetryWarningOnce(w.key, w.message);
@@ -3502,8 +3600,11 @@ class RenderStatePackets {
       } catch (_) {
         defaultView = null;
       }
-      if (defaultView && typeof defaultView === 'object' && sanitized.descriptor && typeof sanitized.descriptor.format === 'string') {
-        _effectiveViewFormatByView.set(defaultView, sanitized.descriptor.format);
+      if (defaultView && typeof defaultView === 'object') {
+        attachTextureViewOwner(defaultView, texture);
+        if (sanitized.descriptor && typeof sanitized.descriptor.format === 'string') {
+          _effectiveViewFormatByView.set(defaultView, sanitized.descriptor.format);
+        }
       }
       if (defaultView && this.processor.textureViews) {
         this.processor.textureViews.set(id, defaultView);
@@ -3748,6 +3849,7 @@ class RenderStatePackets {
         return null;
       }
       if (defaultView && typeof defaultView === 'object') {
+        attachTextureViewOwner(defaultView, texture);
         const defaultTexFmt =
           (meta && typeof meta.format === 'string' ? meta.format : null) ||
           (typeof texture.format === 'string' ? texture.format : null) ||
@@ -4032,6 +4134,7 @@ class RenderStatePackets {
         return null;
       }
       if (view && typeof view === 'object') {
+        attachTextureViewOwner(view, texture);
         if (actualTexFormat) {
           _effectiveViewFormatByView.set(view, actualTexFormat);
         }
@@ -4102,6 +4205,7 @@ class RenderStatePackets {
       return null;
     }
     if (textureView && typeof textureView === 'object') {
+      attachTextureViewOwner(textureView, texture, createDesc);
       const recordedFmt =
         effFormat ||
         (actualTexFormat

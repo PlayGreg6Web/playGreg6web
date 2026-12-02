@@ -5624,6 +5624,32 @@
         }
         processor._textureViewCacheMisses += 1;
         const defaultView = texture.createView();
+        if (defaultView && typeof defaultView === 'object') {
+          try {
+            if (defaultView._wgpuOwnerTexture === undefined) {
+              Object.defineProperty(defaultView, '_wgpuOwnerTexture', {
+                value: texture,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            }
+            if (
+              typeof texture.width === 'number' &&
+              texture.width > 0 &&
+              defaultView.texture === undefined
+            ) {
+              Object.defineProperty(defaultView, 'texture', {
+                value: texture,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            }
+          } catch (_) {
+            // Non-extensible / frozen mock view.
+          }
+        }
         if (defaultView && processor._textureViewCache) {
           if (!perTex) {
             perTex = new Map();
@@ -5893,6 +5919,7 @@
 
       processor._textureViewCacheMisses += 1;
       let createdView;
+      let effectiveViewDesc = viewDescriptor;
       if (!needsRewrite) {
         createdView = texture.createView(viewDescriptor);
       } else {
@@ -5907,7 +5934,40 @@
           safeDesc.arrayLayerCount = rewrittenLayerCount;
         }
         if (rewrittenMipCount !== undefined) safeDesc.mipLevelCount = rewrittenMipCount;
+        effectiveViewDesc = safeDesc;
         createdView = texture.createView(safeDesc);
+      }
+      if (createdView && typeof createdView === 'object') {
+        try {
+          if (createdView._wgpuOwnerTexture === undefined) {
+            Object.defineProperty(createdView, '_wgpuOwnerTexture', {
+              value: texture,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+          }
+          if (typeof texture.width === 'number' && texture.width > 0) {
+            if (createdView.texture === undefined) {
+              Object.defineProperty(createdView, 'texture', {
+                value: texture,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            }
+            if (effectiveViewDesc && typeof effectiveViewDesc === 'object' && createdView.viewDesc === undefined) {
+              Object.defineProperty(createdView, 'viewDesc', {
+                value: effectiveViewDesc,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            }
+          }
+        } catch (_) {
+          // Non-extensible / frozen mock view.
+        }
       }
       if (createdView && processor._textureViewCache) {
         if (!perTex) {
@@ -5925,7 +5985,21 @@
     }
 
     createTrackedTexture(processor, id, descriptor, was1D = false) {
-      const effectiveDescriptor = processor._normalizeTextureDescriptor(descriptor);
+      let effectiveDescriptor = processor._normalizeTextureDescriptor(descriptor);
+      // Always include GPUTextureUsage.COPY_SRC (0x01) on STORAGE_BINDING (0x08) or
+      // RENDER_ATTACHMENT (0x10) textures so PassAliasResolver can scratch-copy aliased
+      // TextureBinding|Storage(write-only) textures cleanly without hitting unfixableTexCopySrc.
+      if (
+        effectiveDescriptor &&
+        typeof effectiveDescriptor.usage === 'number' &&
+        (effectiveDescriptor.usage & (0x08 | 0x10)) !== 0 &&
+        (effectiveDescriptor.usage & 0x01) === 0
+      ) {
+        effectiveDescriptor = {
+          ...effectiveDescriptor,
+          usage: (effectiveDescriptor.usage | 0x01) >>> 0,
+        };
+      }
       const promotedFrom1D = Boolean(was1D && effectiveDescriptor.dimension === '2d');
 
       processor._destroyTextureIfPresent(id);

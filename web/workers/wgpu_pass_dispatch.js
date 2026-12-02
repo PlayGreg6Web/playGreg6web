@@ -1519,9 +1519,15 @@
     if (e.texture && typeof e.texture === 'object') return e.texture;
     if (e.textureObj && typeof e.textureObj === 'object') return e.textureObj;
     const br = e.boundResource;
-    if (br && typeof br === 'object' && br.texture && typeof br.texture === 'object') return br.texture;
+    if (br && typeof br === 'object') {
+      if (br.texture && typeof br.texture === 'object') return br.texture;
+      if (br._wgpuOwnerTexture && typeof br._wgpuOwnerTexture === 'object') return br._wgpuOwnerTexture;
+    }
     const res = e.resource;
-    if (res && typeof res === 'object' && res.texture && typeof res.texture === 'object') return res.texture;
+    if (res && typeof res === 'object') {
+      if (res.texture && typeof res.texture === 'object') return res.texture;
+      if (res._wgpuOwnerTexture && typeof res._wgpuOwnerTexture === 'object') return res._wgpuOwnerTexture;
+    }
     return null;
   }
 
@@ -1782,8 +1788,12 @@
     outPair.texObj = null;
     outPair.texId = 0;
     if (!viewRes || typeof viewRes !== 'object') return false;
-    if (viewRes.texture && typeof viewRes.texture === 'object') {
-      outPair.texObj = viewRes.texture;
+    const ownerTex =
+      (viewRes.texture && typeof viewRes.texture === 'object' && viewRes.texture) ||
+      (viewRes._wgpuOwnerTexture && typeof viewRes._wgpuOwnerTexture === 'object' && viewRes._wgpuOwnerTexture) ||
+      null;
+    if (ownerTex) {
+      outPair.texObj = ownerTex;
       if (Number.isInteger(viewRes.textureId) && viewRes.textureId > 0) {
         outPair.texId = viewRes.textureId;
       }
@@ -1901,12 +1911,38 @@
       if (!e || e.entryUsedDummy === true || e.isDummy === true) continue;
       if (isEntryWritableTex(e) || isEntryWritableBuf(e)) return false;
       if (e.isTwinView !== true) {
-        const texId = extractEntryTextureId(e);
+        let texId = extractEntryTextureId(e);
         let texObj = extractEntryTextureObj(e);
         if (!texObj && texId > 0 && texMap) {
           texObj = texMap.get(texId) || null;
         }
-        if (texObj || texId > 0) {
+        const isTextureEntry = Boolean(
+          texObj ||
+            texId > 0 ||
+            e.isSampledTexture === true ||
+            e.isWritableTexture === true ||
+            e.type === 'texture' ||
+            e.type === 'sampled-texture' ||
+            e.type === 'storage-texture' ||
+            e.type === 'read-only-storage-texture' ||
+            e.kind === 'texture' ||
+            e.kind === 'storage-texture' ||
+            e.texture ||
+            e.textureObj
+        );
+        if (isTextureEntry) {
+          if (!texObj && texId === 0) {
+            const viewCand = e.boundResource || e.resource || null;
+            if (viewCand && resolveV1TextureViewOwner(processor, viewCand, _scratchV1TexOwner)) {
+              texObj = _scratchV1TexOwner.texObj;
+              texId = _scratchV1TexOwner.texId;
+              _scratchV1TexOwner.texObj = null;
+              _scratchV1TexOwner.texId = 0;
+            }
+            if (!texObj && texId === 0) {
+              return false;
+            }
+          }
           const tm = e.textureMeta || (texId > 0 && texMetaMap ? texMetaMap.get(texId) || null : null);
           const usage =
             texObj && typeof texObj.usage === 'number'
@@ -2172,6 +2208,8 @@
       this._bglMismatchDrawSkips = 0;
       this._explicitBgRebinds = 0;
       this._lastRenderDrawAliasApplied = false;
+      this._warnedUnfixableTexMask = 0;
+      this._scratchUnfixableBefore = new Int32Array(5);
       this._scratchSanitizeHandler = {
         device: null,
         processor: null,
@@ -4215,6 +4253,7 @@
         processor && typeof processor._getRenderStateExtension === 'function'
           ? processor._getRenderStateExtension()
           : null;
+      let boundAny = false;
       for (let g = 0; g < 4; g += 1) {
         const bg = getRemappedBgForSlot(remapped, g);
         if (!bg) continue;
@@ -4236,9 +4275,16 @@
         try {
           processor._passSetBindGroup(pass, g, bg, dyn);
           ps.passHasAppliedAliasRemap = true;
+          boundAny = true;
+          if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+            rsExt._recordPassBindGroup(pass, g, bg, dyn, ps.activePassKind || null);
+          }
         } catch (err) {
           processor._recordOpValidationError('SetBindGroup', err);
         }
+      }
+      if (boundAny && ps.activePassKind === 'render') {
+        this._recordDrawPassResourceUsages(processor, populateActiveAliasGroupDescs(ps), true);
       }
     }
 
@@ -4794,7 +4840,7 @@
     ) {
       const ps = processor._presentState;
       if (deferRenderCmd && deferRenderCmd._isNoopBindGroup === true) {
-        return { handled: true, remappedBg: null, overLimits: false };
+        return { handled: true, remappedBg: null, overLimits: false, isNoop: true };
       }
       const isRenderDeferSlot = Boolean(
         !isCompute && pass && ps && Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 4
@@ -4909,12 +4955,22 @@
             isRenderDeferSlot
           );
           if (recovered) {
-            if (isRenderDeferSlot && isFromV2) {
-              ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask | prevBit) >>> 0;
+            if (isRenderDeferSlot) {
+              if (isFromV2) {
+                ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask | prevBit) >>> 0;
+              } else {
+                ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+              }
             }
             return { handled: true, remappedBg: recovered, overLimits: false, deferred: isRenderDeferSlot };
           }
-          return { handled: true, remappedBg: null, overLimits: false };
+          if (isRenderDeferSlot) {
+            ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+            ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+            ps.deferredRenderBindGroupIsRemappedMask =
+              (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
+          }
+          return { handled: true, remappedBg: null, overLimits: false, unbound: true };
         }
         const effectiveDesc =
           (bindGroup && bindGroup._aliasDesc) ||
@@ -4940,8 +4996,21 @@
           runCmdFn(passControl);
         } else if (pass && bindGroup) {
           processor._passSetBindGroup(pass, groupIndex, bindGroup, sanitizedOffsets);
+          if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+            rsExt._recordPassBindGroup(
+              pass,
+              groupIndex,
+              bindGroup,
+              sanitizedOffsets,
+              isCompute ? 'compute' : 'render'
+            );
+          }
         }
         if (isRenderDeferSlot) {
+          ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupIsRemappedMask =
+            (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
         }
         return { handled: true, remappedBg: bindGroup, overLimits: false };
@@ -4974,8 +5043,15 @@
           runCmdFn(passControl);
         } else if (pass && bindGroup) {
           processor._passSetBindGroup(pass, groupIndex, bindGroup, null);
+          if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+            rsExt._recordPassBindGroup(pass, groupIndex, bindGroup, null, isCompute ? 'compute' : 'render');
+          }
         }
         if (isRenderDeferSlot) {
+          ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupIsRemappedMask =
+            (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
         }
         return { handled: true, remappedBg: bindGroup, overLimits: false };
@@ -5024,8 +5100,21 @@
             runCmdFn(passControl);
           } else if (pass) {
             processor._passSetBindGroup(pass, 0, bindGroup, sanitizedOffsets);
+            if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+              rsExt._recordPassBindGroup(
+                pass,
+                0,
+                bindGroup,
+                sanitizedOffsets,
+                isCompute ? 'compute' : 'render'
+              );
+            }
           }
           if (isRenderDeferSlot) {
+            ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+            ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+            ps.deferredRenderBindGroupIsRemappedMask =
+              (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
             recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
           }
           return { handled: true, remappedBg: bindGroup, overLimits: false };
@@ -5070,13 +5159,32 @@
         }
         if (pass) {
           processor._passSetBindGroup(pass, groupIndex, remapRes.bindGroup, null);
+          if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+            rsExt._recordPassBindGroup(
+              pass,
+              groupIndex,
+              remapRes.bindGroup,
+              null,
+              isCompute ? 'compute' : 'render'
+            );
+          }
         }
         if (isRenderDeferSlot) {
+          ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupIsRemappedMask =
+            (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
         }
         return { handled: true, remappedBg: remapRes.bindGroup, overLimits: false };
       }
       if (remapRes.status === 'over_limit') {
+        if (isRenderDeferSlot) {
+          ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+          ps.deferredRenderBindGroupIsRemappedMask =
+            (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
+        }
         if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 31) {
           ps.overLimitGroupsMask = (ps.overLimitGroupsMask | (1 << groupIndex)) >>> 0;
         }
@@ -5102,6 +5210,9 @@
         } catch (_) {
           processor._activePassState.bindGroups[groupIndex] = null;
         }
+        if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+          rsExt._recordPassBindGroup(pass, groupIndex, null, null, isCompute ? 'compute' : 'render');
+        }
       }
       if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 31) {
         ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | (1 << groupIndex)) >>> 0;
@@ -5109,7 +5220,7 @@
           ps.activeGroupBindGroups[groupIndex] = null;
         }
       }
-      return { handled: true, remappedBg: null, overLimits: false };
+      return { handled: true, remappedBg: null, overLimits: false, unbound: true };
     }
 
     _ensureAutoLayoutGroupsBound(processor, pass, isCompute, rsExt, deferBind = false) {
@@ -5177,11 +5288,98 @@
             ps.passHasAppliedAliasRemap = false;
           } else {
             processor._passSetBindGroup(pass, g, res.bindGroup, null);
+            if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+              rsExt._recordPassBindGroup(pass, g, res.bindGroup, null, isCompute ? 'compute' : 'render');
+            }
           }
         }
         ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
       }
       return true;
+    }
+
+    _activePassBindGroupMatches(processor, slot, bg, dyn) {
+      const aps = processor && processor._activePassState;
+      if (!aps) return true;
+      const hasDyn =
+        dyn !== undefined && dyn !== null && (Array.isArray(dyn) || ArrayBuffer.isView(dyn));
+      const dynLen = hasDyn ? dyn.length : 0;
+      if (slot >= 0 && slot < 4) {
+        if (aps.bindGroups[slot] !== bg) return false;
+        const prevDyn = aps.bindGroupDynamicOffsets && aps.bindGroupDynamicOffsets[slot];
+        if (!prevDyn || prevDyn.count !== dynLen) return false;
+        for (let k = 0; k < dynLen; k += 1) {
+          if (prevDyn.values[k] !== (dyn[k] >>> 0)) return false;
+        }
+        return true;
+      }
+      const extra = aps.extraBindGroups ? aps.extraBindGroups.get(slot) : null;
+      if (!extra || extra.bindGroup !== bg || extra.count !== dynLen) return false;
+      for (let k = 0; k < dynLen; k += 1) {
+        if (extra.values[k] !== (dyn[k] >>> 0)) return false;
+      }
+      return true;
+    }
+
+    _captureUnfixableTexCounts(resolver) {
+      const buf = this._scratchUnfixableBefore;
+      const st = resolver && (resolver._stats || (typeof resolver.getStats === 'function' ? resolver.getStats() : null));
+      if (!st) {
+        buf[0] = 0;
+        buf[1] = 0;
+        buf[2] = 0;
+        buf[3] = 0;
+        buf[4] = 0;
+        return false;
+      }
+      buf[0] = st.unfixableTexWriters || 0;
+      buf[1] = st.unfixableTexCopySrc || 0;
+      buf[2] = st.unfixableTexMs || 0;
+      buf[3] = st.unfixableTexDepth || 0;
+      buf[4] = st.unfixableTexCompressed || 0;
+      return true;
+    }
+
+    _warnUnfixableTexAliases(processor, resolver, hadTexAlias, aliasRes, hadBefore) {
+      if (!processor || typeof processor._logDiagnostic !== 'function' || !resolver) return;
+      const st = resolver._stats || (typeof resolver.getStats === 'function' ? resolver.getStats() : null);
+      const before = this._scratchUnfixableBefore;
+      let newReasonsMask = 0;
+      if (hadBefore && st) {
+        if ((st.unfixableTexWriters || 0) > before[0]) newReasonsMask |= 1;
+        if ((st.unfixableTexCopySrc || 0) > before[1]) newReasonsMask |= 2;
+        if ((st.unfixableTexMs || 0) > before[2]) newReasonsMask |= 4;
+        if ((st.unfixableTexDepth || 0) > before[3]) newReasonsMask |= 8;
+        if ((st.unfixableTexCompressed || 0) > before[4]) newReasonsMask |= 16;
+      }
+      if (newReasonsMask === 0 && hadTexAlias && !aliasRes) {
+        newReasonsMask |= 32;
+      }
+      const unwarned = newReasonsMask & ~this._warnedUnfixableTexMask;
+      if (unwarned === 0) return;
+      this._warnedUnfixableTexMask = (this._warnedUnfixableTexMask | unwarned) >>> 0;
+      const reasons = [];
+      if ((unwarned & 1) !== 0) reasons.push('unfixableTexWriters');
+      if ((unwarned & 2) !== 0) reasons.push('unfixableTexCopySrc');
+      if ((unwarned & 4) !== 0) reasons.push('unfixableTexMs');
+      if ((unwarned & 8) !== 0) reasons.push('unfixableTexDepth');
+      if ((unwarned & 16) !== 0) reasons.push('unfixableTexCompressed');
+      if ((unwarned & 32) !== 0) reasons.push('nullAliasResult');
+      let statsSummary = '';
+      if (typeof resolver.getStats === 'function') {
+        try {
+          const full = resolver.getStats();
+          if (full && typeof full === 'object') {
+            statsSummary = ` stats={writers:${full.unfixableTexWriters || 0},copySrc:${full.unfixableTexCopySrc || 0},ms:${full.unfixableTexMs || 0},depth:${full.unfixableTexDepth || 0},compressed:${full.unfixableTexCompressed || 0},texCopies:${full.texCopies || 0},remapped:${full.remappedBindGroups || 0}}`;
+          }
+        } catch (_) {
+          statsSummary = '';
+        }
+      }
+      processor._logDiagnostic(
+        'warn',
+        `[wgpu_pass_dispatch] PassAliasResolver could not fix render-pass texture alias (${reasons.join(',')})${statsSummary}`
+      );
     }
 
     _flushDeferredRenderBindGroups(processor, pass, rsExt) {
@@ -5239,7 +5437,8 @@
           if (
             allowElide &&
             typeof rsExt._isPassBindGroupRedundant === 'function' &&
-            rsExt._isPassBindGroupRedundant(pass, g, bg, dyn, 'render')
+            rsExt._isPassBindGroupRedundant(pass, g, bg, dyn, 'render') &&
+            this._activePassBindGroupMatches(processor, g, bg, dyn)
           ) {
             rsExt.telemetry.elidedBindGroupSets += 1;
             continue;
@@ -5702,12 +5901,18 @@
 
       let aliasRes = null;
       if (resolveAliases && processor._passAliasResolver && typeof processor._passAliasResolver.resolvePassAliases === 'function') {
+        const resolver = processor._passAliasResolver;
+        const hadBefore = this._captureUnfixableTexCounts(resolver);
+        const activeAtts =
+          ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
+            ? ps.activeRenderPassAttachments
+            : null;
+        const hadTexAlias = Boolean(
+          (detectPotentialPassAliasMask(aliasDescs) & 2) !== 0 ||
+            hasRenderAttachmentTextureConflictSafe(aliasDescs, activeAtts)
+        );
         try {
-          const activeAtts =
-            ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
-              ? ps.activeRenderPassAttachments
-              : null;
-          aliasRes = processor._passAliasResolver.resolvePassAliases(
+          aliasRes = resolver.resolvePassAliases(
             ps.encoder,
             aliasDescs,
             ps.activeGroupDynamicOffsets,
@@ -5717,6 +5922,7 @@
         } catch (err) {
           processor._recordOpValidationError('PassAliasResolve', err);
         }
+        this._warnUnfixableTexAliases(processor, resolver, hadTexAlias, aliasRes, hadBefore);
         ps.aliasResolvedGen = ps.bindGroupStateGen;
         if (aliasRes && aliasRes.postPassMerges) {
           ps.pendingPostPassMerges = aliasRes.postPassMerges;
@@ -5913,6 +6119,11 @@
         }
       }
       clearDeferredRenderBindGroups(ps);
+      this._recordDrawPassResourceUsages(
+        processor,
+        populateActiveAliasGroupDescs(ps),
+        Boolean(aliasRes)
+      );
       out.pass = newPass;
       out.aliasRes = aliasRes;
       return out;
@@ -6078,12 +6289,15 @@
             hasAttConflict
           )
         ) {
+          const resolver = processor._passAliasResolver;
+          const hadBefore = this._captureUnfixableTexCounts(resolver);
+          let aliasRes = null;
           try {
             const activeAtts =
               ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
                 ? ps.activeRenderPassAttachments
                 : null;
-            const aliasRes = processor._passAliasResolver.resolvePassAliases(
+            aliasRes = resolver.resolvePassAliases(
               ps.encoder,
               aliasDescs,
               ps.activeGroupDynamicOffsets,
@@ -6101,6 +6315,13 @@
           } catch (err) {
             processor._recordOpValidationError('PassAliasResolve', err);
           }
+          this._warnUnfixableTexAliases(
+            processor,
+            resolver,
+            Boolean((aliasMask & 2) !== 0 || hasAttConflict),
+            aliasRes,
+            hadBefore
+          );
         }
       }
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);
@@ -6315,12 +6536,15 @@
             hasAttConflict
           )
         ) {
+          const resolver = processor._passAliasResolver;
+          const hadBefore = this._captureUnfixableTexCounts(resolver);
+          let aliasRes = null;
           try {
             const activeAtts =
               ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
                 ? ps.activeRenderPassAttachments
                 : null;
-            const aliasRes = processor._passAliasResolver.resolvePassAliases(
+            aliasRes = resolver.resolvePassAliases(
               ps.encoder,
               aliasDescs,
               ps.activeGroupDynamicOffsets,
@@ -6338,6 +6562,13 @@
           } catch (err) {
             processor._recordOpValidationError('PassAliasResolve', err);
           }
+          this._warnUnfixableTexAliases(
+            processor,
+            resolver,
+            Boolean((aliasMask & 2) !== 0 || hasAttConflict),
+            aliasRes,
+            hadBefore
+          );
         }
       }
       let appliedScratchTsWrites = false;
@@ -6704,6 +6935,135 @@
         return;
       }
       this._flushDeferredRenderBindGroups(processor, pass, rsExt);
+      // Hard pre-draw @group(0) verification: guarantee slot 0 is physically bound on `pass`
+      // before Draw / DrawIndexed / DrawIndirect / DrawIndexedIndirect, or cleanly skip if
+      // the active render pipeline expects @group(0) and no compatible bind group is available.
+      if (processor._activePassState && !processor._activePassState.bindGroups[0]) {
+        const bg0 = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[0] : null;
+        const activePipeForCheck =
+          activePipeline ||
+          (activePipelineId !== null
+            ? ps.activePipeline || (processor.pipelines ? processor.pipelines.get(activePipelineId) || null : null)
+            : null);
+        const bgCodec = resolveBindGroupCodec();
+        const isAutoForCheck = Boolean(
+          bgCodec &&
+            typeof bgCodec.isPipelineAutoLayout === 'function' &&
+            activePipeForCheck &&
+            bgCodec.isPipelineAutoLayout(rsExt, false, activePipelineId, activePipeForCheck)
+        );
+        const plMetaForCheck =
+          !isAutoForCheck && activePipelineId !== null && rsExt
+            ? this._resolveExplicitPipelineLayoutMeta(processor, false, activePipelineId, rsExt)
+            : null;
+        if (
+          bg0 &&
+          bg0 !== SENTINEL_BOUND_BIND_GROUP &&
+          bg0.destroyed !== true &&
+          ps.specializedActiveKey === null
+        ) {
+          let bg0Compat = false;
+          if (isAutoForCheck) {
+            bg0Compat = Boolean(
+              bg0._remappedForPipeline === activePipeForCheck ||
+                bg0._v1DirectForPipeline === activePipeForCheck
+            );
+          } else {
+            bg0Compat = Boolean(!bg0._remappedForPipeline && !bg0._aliasDesc);
+            if (
+              bg0Compat &&
+              plMetaForCheck &&
+              Array.isArray(plMetaForCheck.groupBglIds) &&
+              plMetaForCheck.groupBglIds[0] > 0
+            ) {
+              const g0Id = ps.activeGroupIds ? ps.activeGroupIds[0] : 0;
+              const g0Desc =
+                (ps.activeGroupDescs ? ps.activeGroupDescs[0] : null) ||
+                (rsExt && rsExt.bindGroupDescriptors && g0Id > 0
+                  ? rsExt.bindGroupDescriptors.get(g0Id) || null
+                  : null);
+              const actualBglId = g0Desc && typeof g0Desc.layoutId === 'number' ? g0Desc.layoutId : 0;
+              if (actualBglId > 0 && !areBglEntriesCompatible(rsExt, actualBglId, plMetaForCheck.groupBglIds[0])) {
+                bg0Compat = false;
+              }
+            }
+          }
+          if (bg0Compat) {
+            const isAutoRemapped0 = Boolean(bg0._aliasDesc || bg0._remappedForPipeline);
+            let dyn0 = isAutoRemapped0
+              ? null
+              : ps.activeGroupDynamicOffsets
+                ? ps.activeGroupDynamicOffsets[0]
+                : null;
+            if (!isAutoRemapped0 && dyn0 && dyn0.length > 0) {
+              const g0Id = ps.activeGroupIds ? ps.activeGroupIds[0] : 0;
+              const g0Desc =
+                (ps.activeGroupDescs ? ps.activeGroupDescs[0] : null) ||
+                (rsExt && rsExt.bindGroupDescriptors && g0Id > 0
+                  ? rsExt.bindGroupDescriptors.get(g0Id) || null
+                  : null);
+              if (g0Desc && g0Desc.dynamicSlotMeta) {
+                dyn0 = this._sanitizeDynamicOffsetsForGroup(
+                  processor,
+                  rsExt,
+                  g0Id,
+                  g0Desc,
+                  dyn0,
+                  SKIP_TELEMETRY_SANITIZE_OPTS
+                );
+              }
+            }
+            try {
+              processor._passSetBindGroup(pass, 0, bg0, dyn0);
+              if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+                rsExt._recordPassBindGroup(pass, 0, bg0, dyn0, 'render');
+              }
+            } catch (err) {
+              processor._recordOpValidationError('SetBindGroup', err);
+            }
+          }
+        }
+        if (
+          !processor._activePassState.bindGroups[0] &&
+          requireBoundRenderPipeline &&
+          ps.specializedActiveKey === null
+        ) {
+          const autoMeta =
+            rsExt && rsExt.renderPipelineAutoLayoutMeta && activePipelineId !== null
+              ? rsExt.renderPipelineAutoLayoutMeta.get(activePipelineId) || null
+              : null;
+          const autoExpectsG0 = Boolean(
+            autoMeta &&
+              autoMeta.expectsGroup0 !== false &&
+              (autoMeta.expectsGroup0 === true ||
+                !Array.isArray(autoMeta.wgslBindings) ||
+                autoMeta.wgslBindings.length > 0 ||
+                (autoMeta._wgslBindingsByGroup instanceof Map &&
+                  Array.isArray(autoMeta._wgslBindingsByGroup.get(0)) &&
+                  autoMeta._wgslBindingsByGroup.get(0).length > 0))
+          );
+          const explicitExpectsG0 = Boolean(
+            plMetaForCheck &&
+              Array.isArray(plMetaForCheck.groupBglIds) &&
+              plMetaForCheck.groupBglIds[0] > 0
+          );
+          const expectsG0 = Boolean(
+            (pipeMeta && pipeMeta.expectsGroup0) || explicitExpectsG0 || autoExpectsG0
+          );
+          if (expectsG0) {
+            processor._unboundBindGroupCount += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName} on pipeline ${activePipelineId}: @group(0) bind group is not bound on active render pass`
+            );
+            return;
+          }
+        }
+      }
       this._recordDrawPassResourceUsages(
         processor,
         populateActiveAliasGroupDescs(ps),
@@ -7355,22 +7715,25 @@
                     cmd
                   );
                   if (ps.activePass) {
-                    if (ranDirectly) {
+                    if (ranDirectly && !cmd.bindGroup) {
                       processor._invalidateActivePassBindGroup(meta.groupIndex);
                     }
-                    const effectiveBg = bgRes.remappedBg || bg;
-                    const isOverLimitBg = Boolean(
-                      bgRes.overLimits ||
-                        (!effectiveBg &&
-                          ((bgMeta && bgMeta.overLimits === true) ||
-                            (extBgDesc && extBgDesc.overLimits === true)))
-                    );
-                    processor._bindPresentBindGroup(
-                      meta.groupIndex,
-                      meta.bindGroupId,
-                      isOverLimitBg ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
-                      isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
-                    );
+                    if (!bgRes.isNoop) {
+                      const effectiveBg = bgRes.unbound ? null : bgRes.remappedBg || bg;
+                      const isOverLimitBg = Boolean(
+                        bgRes.overLimits ||
+                          (!effectiveBg &&
+                            !bgRes.unbound &&
+                            ((bgMeta && bgMeta.overLimits === true) ||
+                              (extBgDesc && extBgDesc.overLimits === true)))
+                      );
+                      processor._bindPresentBindGroup(
+                        meta.groupIndex,
+                        meta.bindGroupId,
+                        isOverLimitBg || bgRes.unbound ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
+                        isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
+                      );
+                    }
                   }
                 } else {
                   cmd.run(passControl);
@@ -8308,22 +8671,25 @@
                 passControl,
                 cmd
               );
-              if (ranDirectly) {
+              if (ranDirectly && !cmd.bindGroup) {
                 processor._invalidateActivePassBindGroup(meta.groupIndex);
               }
-              const effectiveBg = bgRes.remappedBg || bg;
-              const isOverLimitBg = Boolean(
-                bgRes.overLimits ||
-                  (!effectiveBg &&
-                    ((bgMeta && bgMeta.overLimits === true) ||
-                      (extBgDesc && extBgDesc.overLimits === true)))
-              );
-              processor._bindPresentBindGroup(
-                meta.groupIndex,
-                meta.bindGroupId,
-                isOverLimitBg ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
-                isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
-              );
+              if (!bgRes.isNoop) {
+                const effectiveBg = bgRes.unbound ? null : bgRes.remappedBg || bg;
+                const isOverLimitBg = Boolean(
+                  bgRes.overLimits ||
+                    (!effectiveBg &&
+                      !bgRes.unbound &&
+                      ((bgMeta && bgMeta.overLimits === true) ||
+                        (extBgDesc && extBgDesc.overLimits === true)))
+                );
+                processor._bindPresentBindGroup(
+                  meta.groupIndex,
+                  meta.bindGroupId,
+                  isOverLimitBg || bgRes.unbound ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
+                  isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
+                );
+              }
             } catch (err) {
               processor._recordOpValidationError('setBindGroup2', err);
             }
@@ -8978,22 +9344,25 @@
                           passControl,
                           cmd
                         );
-                        if (ranDirectly) {
+                        if (ranDirectly && !cmd.bindGroup) {
                           processor._invalidateActivePassBindGroup(meta.groupIndex);
                         }
-                        const effectiveBg = bgRes.remappedBg || bg;
-                        const isOverLimitBg = Boolean(
-                          bgRes.overLimits ||
-                            (!effectiveBg &&
-                              ((bgMeta && bgMeta.overLimits === true) ||
-                                (extBgDesc && extBgDesc.overLimits === true)))
-                        );
-                        processor._bindPresentBindGroup(
-                          meta.groupIndex,
-                          meta.bindGroupId,
-                          isOverLimitBg ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
-                          isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
-                        );
+                        if (!bgRes.isNoop) {
+                          const effectiveBg = bgRes.unbound ? null : bgRes.remappedBg || bg;
+                          const isOverLimitBg = Boolean(
+                            bgRes.overLimits ||
+                              (!effectiveBg &&
+                                !bgRes.unbound &&
+                                ((bgMeta && bgMeta.overLimits === true) ||
+                                  (extBgDesc && extBgDesc.overLimits === true)))
+                          );
+                          processor._bindPresentBindGroup(
+                            meta.groupIndex,
+                            meta.bindGroupId,
+                            isOverLimitBg || bgRes.unbound ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
+                            isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
+                          );
+                        }
                       } else {
                         cmd.run(passControl);
                       }
@@ -9040,22 +9409,25 @@
                     passControl,
                     cmd
                   );
-                  if (ranDirectly) {
+                  if (ranDirectly && !cmd.bindGroup) {
                     processor._invalidateActivePassBindGroup(meta.groupIndex);
                   }
-                  const effectiveBg = bgRes.remappedBg || bg;
-                  const isOverLimitBg = Boolean(
-                    bgRes.overLimits ||
-                      (!effectiveBg &&
-                        ((bgMeta && bgMeta.overLimits === true) ||
-                          (extBgDesc && extBgDesc.overLimits === true)))
-                  );
-                  processor._bindPresentBindGroup(
-                    meta.groupIndex,
-                    meta.bindGroupId,
-                    isOverLimitBg ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
-                    isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
-                  );
+                  if (!bgRes.isNoop) {
+                    const effectiveBg = bgRes.unbound ? null : bgRes.remappedBg || bg;
+                    const isOverLimitBg = Boolean(
+                      bgRes.overLimits ||
+                        (!effectiveBg &&
+                          !bgRes.unbound &&
+                          ((bgMeta && bgMeta.overLimits === true) ||
+                            (extBgDesc && extBgDesc.overLimits === true)))
+                    );
+                    processor._bindPresentBindGroup(
+                      meta.groupIndex,
+                      meta.bindGroupId,
+                      isOverLimitBg || bgRes.unbound ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
+                      isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
+                    );
+                  }
                 } else {
                   cmd.run(passControl);
                 }

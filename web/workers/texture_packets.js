@@ -5675,6 +5675,26 @@
         effectiveDescriptor.viewFormats = effectiveDescriptor.viewFormats.slice();
       }
 
+      // Always include GPUTextureUsage.COPY_SRC (0x01) on STORAGE_BINDING (0x08) or
+      // RENDER_ATTACHMENT (0x10) textures so PassAliasResolver can scratch-copy aliased
+      // TextureBinding|Storage(write-only) textures cleanly without hitting unfixableTexCopySrc.
+      if (
+        effectiveDescriptor &&
+        typeof effectiveDescriptor.usage === 'number' &&
+        (effectiveDescriptor.usage & (0x08 | 0x10)) !== 0 &&
+        (effectiveDescriptor.usage & 0x01) === 0
+      ) {
+        if (!canMutateDescriptor && !isReusableDecodeDesc) {
+          effectiveDescriptor = {
+            ...effectiveDescriptor,
+            usage: (effectiveDescriptor.usage | 0x01) >>> 0,
+          };
+          canMutateDescriptor = true;
+        } else {
+          effectiveDescriptor.usage = (effectiveDescriptor.usage | 0x01) >>> 0;
+        }
+      }
+
       let texture;
       try {
         texture = p.device.createTexture(effectiveDescriptor);
@@ -5759,6 +5779,32 @@
       let textureView = null;
       if (texture && typeof texture.createView === 'function') {
         textureView = texture.createView();
+        if (textureView && typeof textureView === 'object') {
+          try {
+            if (textureView._wgpuOwnerTexture === undefined) {
+              Object.defineProperty(textureView, '_wgpuOwnerTexture', {
+                value: texture,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            }
+            if (
+              typeof texture.width === 'number' &&
+              texture.width > 0 &&
+              textureView.texture === undefined
+            ) {
+              Object.defineProperty(textureView, 'texture', {
+                value: texture,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            }
+          } catch (_) {
+            // Non-extensible / frozen mock view.
+          }
+        }
         p.textureViews.set(id, textureView);
       }
       if (p.resourceRegistry && typeof p.resourceRegistry.register === 'function') {
