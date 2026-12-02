@@ -314,16 +314,8 @@ fn parse_dxil_osg1_mrt_types(bytes: &[u8]) -> BTreeMap<u8, MrtOutputType> {
 /// Infer per-MRT fragment output component types (`Float`/`Uint`/`Sint`) for every pixel shader
 /// in a `playgta6-pipeline-dump` manifest from `pipelines[].rtv_formats`, falling back to the
 /// paired DXIL container's `OSG1` `SV_TargetN` signature when `rtv_formats` is absent, `UNKNOWN`,
-/// or mixed across pipelines (`#2340`, Refs `#663`).
-pub(super) fn infer_manifest_ps_mrt_types(
-    manifest: &PipelineDumpManifest,
-    canonical_parent: &Path,
-) -> BTreeMap<u64, BTreeMap<u8, MrtOutputType>> {
-    infer_manifest_ps_mrt_types_filtered(manifest, canonical_parent, None)
-}
-
-/// Same as [`infer_manifest_ps_mrt_types`], optionally restricting DXIL fallback disk reads and
-/// output entries to pixel shaders whose `code_identity` is in `only_ps_ids`.
+/// or mixed across pipelines (`#2340`, Refs `#663`), optionally restricting DXIL fallback disk
+/// reads and output entries to pixel shaders whose `code_identity` is in `only_ps_ids`.
 pub(super) fn infer_manifest_ps_mrt_types_filtered(
     manifest: &PipelineDumpManifest,
     canonical_parent: &Path,
@@ -333,6 +325,10 @@ pub(super) fn infer_manifest_ps_mrt_types_filtered(
     enum Agg {
         Same(MrtOutputType),
         Mixed,
+    }
+
+    if only_ps_ids.is_some_and(BTreeSet::is_empty) {
+        return BTreeMap::new();
     }
 
     let mut rtv_agg: BTreeMap<u64, BTreeMap<u8, Agg>> = BTreeMap::new();
@@ -369,11 +365,7 @@ pub(super) fn infer_manifest_ps_mrt_types_filtered(
         }
     }
 
-    let dxil_file_by_id: HashMap<u64, &str> = manifest
-        .dxil
-        .iter()
-        .map(|d| (d.identity, d.file.as_str()))
-        .collect();
+    let mut dxil_file_by_id: Option<HashMap<u64, &str>> = None;
     let mut dxil_osg_cache: HashMap<u64, BTreeMap<u8, MrtOutputType>> = HashMap::new();
 
     let mut result: BTreeMap<u64, BTreeMap<u8, MrtOutputType>> = BTreeMap::new();
@@ -408,9 +400,16 @@ pub(super) fn infer_manifest_ps_mrt_types_filtered(
         if (need_dxil_fallback || rtv_agg.get(&ps_code_id).is_none_or(|m| m.is_empty()))
             && let Some(dxil_ids) = ps_dxil_ids.get(&ps_code_id)
         {
+            let dxil_files = dxil_file_by_id.get_or_insert_with(|| {
+                manifest
+                    .dxil
+                    .iter()
+                    .map(|d| (d.identity, d.file.as_str()))
+                    .collect()
+            });
             for &dxil_id in dxil_ids {
                 let osg_types = dxil_osg_cache.entry(dxil_id).or_insert_with(|| {
-                    let Some(&rel_str) = dxil_file_by_id.get(&dxil_id) else {
+                    let Some(&rel_str) = dxil_files.get(&dxil_id) else {
                         return BTreeMap::new();
                     };
                     let Ok(rel_path) = validate_manifest_relative_path(rel_str) else {

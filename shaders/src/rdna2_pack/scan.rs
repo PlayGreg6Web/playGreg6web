@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::convert::ShaderStage;
+use crate::convert::{ShaderStage, fnv1a_64};
 use crate::dxil_reflect::sanitize_source_path;
 use crate::rdna2_to_wgsl::{Rdna2StageOverride, parse_fssm_stage_metadata};
 
+use super::batch::matches_only_hashes;
 use super::types::{
     Rdna2BlobInput, Rdna2FilenameHint, Rdna2PackError, SUPPORTED_RDNA2_EXTENSIONS,
 };
@@ -373,21 +374,80 @@ fn collect_rdna2_blob_paths(input_dir: &Path) -> Result<Vec<(String, PathBuf)>, 
     Ok(files)
 }
 
-pub(super) fn collect_directory_blobs(
+pub(super) fn collect_directory_blobs_filtered(
     input_dir: &Path,
+    only_hashes: Option<&BTreeSet<u64>>,
+    default_stage: Rdna2StageOverride,
 ) -> Result<(Vec<Rdna2BlobInput>, usize), Rdna2PackError> {
+    if let Some(only) = only_hashes
+        && only.is_empty()
+    {
+        // Still validate that `input_dir` exists and is a readable directory, then skip scanning.
+        let meta = fs::metadata(input_dir).map_err(|_| {
+            Rdna2PackError::InvalidInputDir(format!(
+                "directory '{}' does not exist or is unreadable",
+                sanitize_source_path(input_dir, None)
+            ))
+        })?;
+        if !meta.is_dir() {
+            return Err(Rdna2PackError::InvalidInputDir(format!(
+                "'{}' is not a directory",
+                sanitize_source_path(input_dir, None)
+            )));
+        }
+        let _ = fs::canonicalize(input_dir).map_err(|_| {
+            Rdna2PackError::InvalidInputDir(format!(
+                "failed to resolve directory '{}'",
+                sanitize_source_path(input_dir, None)
+            ))
+        })?;
+        return Ok((Vec::new(), 0));
+    }
+
     let file_paths = collect_rdna2_blob_paths(input_dir)?;
 
-    let mut blobs = Vec::with_capacity(file_paths.len());
+    let initial_cap = match only_hashes {
+        Some(only) => file_paths.len().min(only.len()),
+        None => file_paths.len(),
+    };
+    let mut blobs = Vec::with_capacity(initial_cap);
     let mut read_failures = 0usize;
 
     for (rel_key, path) in &file_paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel_key.clone());
+
+        let (stage_for_filter, hint_hash) = if only_hashes.is_some() {
+            let hint = parse_filename_hint(&name);
+            let stage = if hint.stage != Rdna2StageOverride::Auto {
+                hint.stage
+            } else {
+                default_stage
+            };
+            (stage, hint.hash)
+        } else {
+            (default_stage, None)
+        };
+
+        // Fast early-skip before touching disk whenever the filename already carries a 64-bit hash
+        // hint that cannot match `--only-hashes-file`.
+        if let Some(only) = only_hashes
+            && let Some(h) = hint_hash
+            && !matches_only_hashes(only, h, stage_for_filter)
+        {
+            continue;
+        }
+
         match fs::read(path) {
             Ok(bytes) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| rel_key.clone());
+                if let Some(only) = only_hashes
+                    && hint_hash.is_none()
+                    && !matches_only_hashes(only, fnv1a_64(&bytes), stage_for_filter)
+                {
+                    continue;
+                }
                 let mut blob = Rdna2BlobInput::new(name, bytes);
                 let meta_path = path.with_extension("meta");
                 if let Ok(sm) = fs::symlink_metadata(&meta_path)

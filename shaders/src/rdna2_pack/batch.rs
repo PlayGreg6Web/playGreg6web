@@ -28,8 +28,8 @@ use super::manifest::{
     prepare_manifest_stages, reject_missing_vs_output_pairs, translate_manifest_stage,
 };
 use super::scan::{
-    collect_directory_blobs, load_priority_hashes_file, override_to_stage, parse_filename_hint,
-    stage_override_key,
+    collect_directory_blobs_filtered, load_priority_hashes_file, override_to_stage,
+    parse_filename_hint, stage_override_key,
 };
 use super::summary::barrier_totals;
 use super::types::{
@@ -100,19 +100,20 @@ pub(super) fn validate_wgpk_v1_size(
         .and_then(|table_bytes| (PACK_HEADER_BYTES as u64).checked_add(table_bytes))
         .and_then(|data_start| data_start.checked_add(total_wgsl_bytes));
 
-    let fits_u32 = u32::try_from(entry_count).is_ok()
-        && projected_total.is_some_and(|total| total <= u64::from(u32::MAX));
-    if !fits_u32 {
-        let total_desc = projected_total
-            .map(|n| format!("{n} bytes"))
-            .unwrap_or_else(|| "> u64::MAX bytes".to_string());
-        return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
-            "WGPK v1 pack size ({total_desc} across {entry_count} stages; total_wgsl_bytes={total_wgsl_bytes}, largest_wgsl_bytes={largest_wgsl_bytes}) exceeds u32::MAX ({} bytes); re-run with --pack-version 2 (or auto), --max-wgsl-bytes <N>, and/or --max-pack-bytes <N>",
-            u32::MAX
-        ))));
+    if let Some(total) = projected_total
+        && u32::try_from(entry_count).is_ok()
+        && total <= u64::from(u32::MAX)
+    {
+        return Ok(total);
     }
 
-    Ok(projected_total.unwrap())
+    let total_desc = projected_total
+        .map(|n| format!("{n} bytes"))
+        .unwrap_or_else(|| "> u64::MAX bytes".to_string());
+    Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+        "WGPK v1 pack size ({total_desc} across {entry_count} stages; total_wgsl_bytes={total_wgsl_bytes}, largest_wgsl_bytes={largest_wgsl_bytes}) exceeds u32::MAX ({} bytes); re-run with --pack-version 2 (or auto), --max-wgsl-bytes <N>, and/or --max-pack-bytes <N>",
+        u32::MAX
+    ))))
 }
 
 pub(super) fn validate_wgpk_size(
@@ -234,10 +235,13 @@ fn build_pack_result(
             // A priority shader that exceeds remaining budget is skipped without halting smaller
             // subsequent priority or non-priority shaders.
             for (_rank, hash, _source_order, entry, summary) in priority_candidates {
-                let entry_cost = entry_record_bytes.saturating_add(entry.wgsl.len() as u64);
-                let projected = current_pack_bytes.saturating_add(entry_cost);
-                if projected <= effective_budget {
-                    current_pack_bytes = projected;
+                let projected = entry_record_bytes
+                    .checked_add(entry.wgsl.len() as u64)
+                    .and_then(|cost| current_pack_bytes.checked_add(cost));
+                if let Some(next_bytes) = projected
+                    && next_bytes <= effective_budget
+                {
+                    current_pack_bytes = next_bytes;
                     selected.insert(hash, (entry, summary));
                 } else {
                     state.skipped_budget += 1;
@@ -248,10 +252,14 @@ fn build_pack_result(
             // Phase 2: fill remaining budget with non-priority shaders according to `budget_order`.
             let mut budget_exhausted = false;
             for (hash, _source_order, entry, summary) in regular_candidates {
-                let entry_cost = entry_record_bytes.saturating_add(entry.wgsl.len() as u64);
-                let projected = current_pack_bytes.saturating_add(entry_cost);
-                if !budget_exhausted && projected <= effective_budget {
-                    current_pack_bytes = projected;
+                let projected = entry_record_bytes
+                    .checked_add(entry.wgsl.len() as u64)
+                    .and_then(|cost| current_pack_bytes.checked_add(cost));
+                if !budget_exhausted
+                    && let Some(next_bytes) = projected
+                    && next_bytes <= effective_budget
+                {
+                    current_pack_bytes = next_bytes;
                     selected.insert(hash, (entry, summary));
                 } else {
                     // `HashOrder` stops at the first candidate exceeding the budget to preserve
@@ -319,7 +327,13 @@ fn build_pack_result(
         if wgsl_len > largest_wgsl_bytes {
             largest_wgsl_bytes = wgsl_len;
         }
-        total_wgsl_bytes = total_wgsl_bytes.saturating_add(wgsl_len as u64);
+        total_wgsl_bytes = total_wgsl_bytes
+            .checked_add(wgsl_len as u64)
+            .ok_or_else(|| {
+                Rdna2PackError::Pack(PackError::Overflow(
+                    "total WGSL payload bytes overflows u64".to_string(),
+                ))
+            })?;
     }
 
     let expected_pack_bytes = validate_wgpk_size(
@@ -513,6 +527,37 @@ impl TranslatedStageData {
         };
         (entry, summary)
     }
+
+    /// Build a sanitized entry summary by cloning only small reflection metadata fields
+    /// (never clones the potentially multi-MiB `wgsl` payload `String`).
+    pub(super) fn to_entry_summary(&self, hash: u64) -> Rdna2PackEntrySummary {
+        Rdna2PackEntrySummary {
+            hash_fnv1a64: hash,
+            stage: self.stage,
+            entry_point: self.entry_point.clone(),
+            naga_validated: self.naga_validated,
+            translated_op_count: self.translated_op_count,
+            unsupported_op_count: self.unsupported_op_count,
+            wgsl_byte_len: self.wgsl.len(),
+            vertex_input_mode: self.vertex_input_mode.clone(),
+            bindings: self.bindings.clone(),
+            vertex_inputs: self.vertex_inputs.clone(),
+            vs_outputs: self.vs_outputs.clone(),
+            ps_inputs: self.ps_inputs.clone(),
+            mesh_output: self.mesh_output,
+            rt_arena: self.rt_arena,
+            ro_pack: self.ro_pack.clone(),
+            st_spill: self.st_spill.clone(),
+            rt_prelude_version: self.rt_prelude_version,
+            bvh_ops: self.bvh_ops,
+            raw_address: self.raw_address,
+            atomic64: self.atomic64,
+            rect_list_expanded: self.rect_list_expanded,
+            binding_pack: self.binding_pack,
+            barriers_split: self.barriers_split,
+            barriers_dropped: self.barriers_dropped,
+        }
+    }
 }
 
 pub(super) enum TranslatedStageOutcome {
@@ -618,7 +663,6 @@ pub(super) struct BlobCandidate<'a> {
     pub(super) stage: Rdna2StageOverride,
     pub(super) explicit_hash: Option<u64>,
     pub(super) base_hash: u64,
-    pub(super) work_idx: Option<usize>,
 }
 
 impl BlobCandidate<'_> {
@@ -700,7 +744,11 @@ pub fn load_only_hashes_file(path: &Path) -> Result<BTreeSet<u64>, Rdna2PackErro
     load_priority_hashes_file(path).map(|hashes| hashes.into_iter().collect())
 }
 
-fn matches_only_hashes(only: &BTreeSet<u64>, base_hash: u64, stage: Rdna2StageOverride) -> bool {
+pub(super) fn matches_only_hashes(
+    only: &BTreeSet<u64>,
+    base_hash: u64,
+    stage: Rdna2StageOverride,
+) -> bool {
     if only.contains(&base_hash) {
         return true;
     }
@@ -710,8 +758,8 @@ fn matches_only_hashes(only: &BTreeSet<u64>, base_hash: u64, stage: Rdna2StageOv
     false
 }
 
-fn find_already_packed_key(
-    candidates_by_hash: &BTreeMap<u64, (usize, PackEntry, Rdna2PackEntrySummary)>,
+pub(super) fn find_already_packed_key<V>(
+    candidates_by_hash: &BTreeMap<u64, V>,
     bytes: &[u8],
     stage: Rdna2StageOverride,
     base_hash: u64,
@@ -745,10 +793,49 @@ fn find_already_packed_key(
     }
 }
 
-enum BlobWorkKind {
+pub(super) enum BlobWorkKind {
     TooShort,
     AlreadyPacked(u64),
     Translate(usize),
+}
+
+/// Filter `blobs` against `options.only_hashes` (without hashing blobs that already carry an
+/// explicit/filename hash) and sort the surviving indices deterministically by
+/// `(name, bytes.len(), bytes)`.
+pub(super) fn collect_sorted_matching_blob_indices(
+    blobs: &[Rdna2BlobInput],
+    options: &Rdna2PackOptions,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = match options.only_hashes.as_ref() {
+        Some(only) if only.is_empty() => return Vec::new(),
+        Some(only) => (0..blobs.len())
+            .filter(|&idx| {
+                let blob = &blobs[idx];
+                let hint = parse_filename_hint(&blob.name);
+                let stage = if blob.stage_override != Rdna2StageOverride::Auto {
+                    blob.stage_override
+                } else if hint.stage != Rdna2StageOverride::Auto {
+                    hint.stage
+                } else {
+                    options.translate.stage
+                };
+                let base_hash = blob
+                    .hash_override
+                    .or(hint.hash)
+                    .unwrap_or_else(|| fnv1a_64(&blob.bytes));
+                matches_only_hashes(only, base_hash, stage)
+            })
+            .collect(),
+        None => (0..blobs.len()).collect(),
+    };
+    order.sort_unstable_by(|&a, &b| {
+        blobs[a]
+            .name
+            .cmp(&blobs[b].name)
+            .then_with(|| blobs[a].bytes.len().cmp(&blobs[b].bytes.len()))
+            .then_with(|| blobs[a].bytes.cmp(&blobs[b].bytes))
+    });
+    order
 }
 
 fn pack_blobs_into_map(
@@ -759,16 +846,12 @@ fn pack_blobs_into_map(
     let source_order_base = state.next_source_order;
     state.next_source_order = state.next_source_order.saturating_add(blobs.len());
 
-    // Sort a view of indices deterministically by blob name then raw content length/bytes
-    // so duplicate-hash tie-breaking is independent of caller slice order.
-    let mut order: Vec<usize> = (0..blobs.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
-        blobs[a]
-            .name
-            .cmp(&blobs[b].name)
-            .then_with(|| blobs[a].bytes.len().cmp(&blobs[b].bytes.len()))
-            .then_with(|| blobs[a].bytes.cmp(&blobs[b].bytes))
-    });
+    // Filter against `--only-hashes-file` before sorting so non-matching blobs skip sorting and
+    // redundant FNV-1a hashing while keeping deterministic tie-breaking and `source_order`.
+    let order = collect_sorted_matching_blob_indices(blobs, options);
+    if order.is_empty() {
+        return;
+    }
 
     // Collect candidates in deterministic order and deduplicate identical `(bytes, stage)`
     // translation inputs so duplicate shader blobs are translated at most once.
@@ -788,14 +871,15 @@ fn pack_blobs_into_map(
             options.translate.stage
         };
         let explicit_hash = blob.hash_override.or(hint.hash);
-        let content_hash = fnv1a_64(&blob.bytes);
-        let base_hash = explicit_hash.unwrap_or(content_hash);
-
-        if let Some(ref only) = options.only_hashes
-            && !matches_only_hashes(only, base_hash, stage)
-        {
-            continue;
-        }
+        let mut cached_content_hash: Option<u64> = None;
+        let base_hash = match explicit_hash {
+            Some(h) => h,
+            None => {
+                let h = fnv1a_64(&blob.bytes);
+                cached_content_hash = Some(h);
+                h
+            }
+        };
 
         let work = if blob.bytes.len() < MIN_RDNA2_BLOB_BYTES {
             BlobWorkKind::TooShort
@@ -805,6 +889,7 @@ fn pack_blobs_into_map(
             // Already translated and packed with manifest precedence: avoid redundant re-translation.
             BlobWorkKind::AlreadyPacked(existing_key)
         } else {
+            let content_hash = cached_content_hash.unwrap_or_else(|| fnv1a_64(&blob.bytes));
             let key = (content_hash, stage_override_key(stage));
             let bucket = dedup_map.entry(key).or_default();
             let existing = bucket.iter().copied().find(|&task_idx| {
@@ -834,11 +919,6 @@ fn pack_blobs_into_map(
             BlobWorkKind::Translate(assigned)
         };
 
-        let work_idx = match work {
-            BlobWorkKind::Translate(i) => Some(i),
-            BlobWorkKind::TooShort | BlobWorkKind::AlreadyPacked(_) => None,
-        };
-
         candidates.push((
             BlobCandidate {
                 blob,
@@ -846,7 +926,6 @@ fn pack_blobs_into_map(
                 stage,
                 explicit_hash,
                 base_hash,
-                work_idx,
             },
             work,
         ));
@@ -967,7 +1046,11 @@ pub fn pack_rdna2_directory(
     input_dir: &Path,
     options: &Rdna2PackOptions,
 ) -> Result<Rdna2PackResult, Rdna2PackError> {
-    let (blobs, read_failures) = collect_directory_blobs(input_dir)?;
+    let (blobs, read_failures) = collect_directory_blobs_filtered(
+        input_dir,
+        options.only_hashes.as_ref(),
+        options.translate.stage,
+    )?;
 
     let mut result = pack_rdna2_blobs(&blobs, options)?;
     if read_failures > 0 {
@@ -1250,7 +1333,11 @@ pub fn pack_rdna2_sources(
     }
 
     if let Some(dir) = input_dir {
-        let (blobs, read_failures) = collect_directory_blobs(dir)?;
+        let (blobs, read_failures) = collect_directory_blobs_filtered(
+            dir,
+            options.only_hashes.as_ref(),
+            options.translate.stage,
+        )?;
         state.total_blobs += read_failures;
         state.skipped_or_failed += read_failures;
         state.failed += read_failures;

@@ -1606,3 +1606,6 @@ mod parallel_priority;
 
 #[path = "tests_fast_pack.rs"]
 mod fast_pack;
+
+#[path = "tests_hardening.rs"]
+mod hardening;

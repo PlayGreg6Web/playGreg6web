@@ -1,6 +1,10 @@
 use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write as _};
+use std::path::Path;
 
-use crate::convert::{ShaderStage, format_shader_hash};
+use crate::convert::ShaderStage;
+use crate::dxil_reflect::sanitize_source_path;
 use crate::pack::{PACK_VERSION_V1, PACK_VERSION_V2, write_json_string};
 use crate::rdna2_to_wgsl::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
@@ -8,7 +12,10 @@ use crate::rdna2_to_wgsl::{
 };
 use crate::reflect::{SidecarBuildOptions, SidecarStageInput, StageReflectionSidecar};
 
-use super::types::{Rdna2PackEntrySummary, Rdna2PackSummary};
+use super::types::{
+    Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary, Rdna2PackSummary,
+};
+use super::wgpk_stream::STREAMING_COPY_BUF_BYTES;
 
 /// `(stages with split barriers, stages with skipped unproven barriers, skipped barriers)`.
 pub(super) fn barrier_totals(entries: &[Rdna2PackEntrySummary]) -> (usize, usize, usize) {
@@ -23,6 +30,189 @@ pub(super) fn barrier_totals(entries: &[Rdna2PackEntrySummary]) -> (usize, usize
         })
 }
 
+fn write_summary_header_json(out: &mut String, summary: &Rdna2PackSummary) {
+    let format_tag = if summary.resolved_pack_version() == PACK_VERSION_V2 {
+        "wgpk_v2"
+    } else {
+        "wgpk_v1"
+    };
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"format\": \"{format_tag}\",");
+    out.push_str("  \"isa\": \"rdna2_gfx10_3\",\n");
+    let _ = writeln!(out, "  \"total_blobs\": {},", summary.total_blobs);
+    let _ = writeln!(out, "  \"translated_ok\": {},", summary.translated_ok);
+    let _ = writeln!(
+        out,
+        "  \"skipped_or_failed\": {},",
+        summary.skipped_or_failed
+    );
+    let _ = writeln!(out, "  \"failed\": {},", summary.failed);
+    let _ = writeln!(
+        out,
+        "  \"manifest_duplicates_skipped\": {},",
+        summary.manifest_duplicates_skipped
+    );
+    out.push_str("  \"budget_order\": ");
+    write_json_string(out, summary.budget_order.as_str());
+    out.push_str(",\n");
+    let _ = writeln!(out, "  \"skipped_oversize\": {},", summary.skipped_oversize);
+    let _ = writeln!(out, "  \"skipped_budget\": {},", summary.skipped_budget);
+    let _ = writeln!(
+        out,
+        "  \"omitted_by_budget\": {},",
+        summary.omitted_by_budget
+    );
+    let _ = writeln!(
+        out,
+        "  \"priority_hashes_requested\": {},",
+        summary.priority_hashes_requested
+    );
+    let _ = writeln!(
+        out,
+        "  \"priority_hashes_packed\": {},",
+        summary.priority_hashes_packed
+    );
+    let _ = writeln!(
+        out,
+        "  \"largest_wgsl_bytes\": {},",
+        summary.largest_wgsl_bytes
+    );
+    let _ = writeln!(out, "  \"total_wgsl_bytes\": {},", summary.total_wgsl_bytes);
+    let _ = writeln!(out, "  \"vertex_count\": {},", summary.vertex_count);
+    let _ = writeln!(out, "  \"pixel_count\": {},", summary.pixel_count);
+    let _ = writeln!(out, "  \"compute_count\": {},", summary.compute_count);
+    let _ = writeln!(out, "  \"vertex_packed\": {},", summary.vertex_packed);
+    let _ = writeln!(out, "  \"fragment_packed\": {},", summary.fragment_packed);
+    let _ = writeln!(out, "  \"compute_packed\": {},", summary.compute_packed);
+    let _ = writeln!(
+        out,
+        "  \"mesh_compute_packed\": {},",
+        summary.mesh_compute_packed
+    );
+    let _ = writeln!(
+        out,
+        "  \"barrier_split_stages\": {},",
+        summary.barrier_split_stages
+    );
+    let _ = writeln!(
+        out,
+        "  \"barrier_unproven_stages\": {},",
+        summary.barrier_unproven_stages
+    );
+    let _ = writeln!(out, "  \"barriers_dropped\": {},", summary.barriers_dropped);
+    let _ = writeln!(out, "  \"pack_bytes\": {},", summary.pack_bytes);
+    out.push_str("  \"binding_limits\": ");
+    summary.binding_limits.write_json(out, "  ");
+    out.push_str(",\n");
+}
+
+fn write_entry_json(out: &mut String, entry: &Rdna2PackEntrySummary, trailing_comma: bool) {
+    out.push_str("    {\n");
+    let _ = writeln!(out, "      \"hash_fnv1a64\": \"0x{:016x}\",", entry.hash_fnv1a64);
+    out.push_str("      \"stage\": ");
+    write_json_string(out, entry.stage.as_str());
+    out.push_str(",\n");
+    out.push_str("      \"entry_point\": ");
+    write_json_string(out, &entry.entry_point);
+    out.push_str(",\n");
+    let _ = writeln!(out, "      \"naga_validated\": {},", entry.naga_validated);
+    let _ = writeln!(
+        out,
+        "      \"translated_op_count\": {},",
+        entry.translated_op_count
+    );
+    let _ = writeln!(
+        out,
+        "      \"unsupported_op_count\": {},",
+        entry.unsupported_op_count
+    );
+    let _ = writeln!(out, "      \"wgsl_byte_len\": {},", entry.wgsl_byte_len);
+    out.push_str("      \"bindings\": ");
+    write_wgsl_bindings_json(out, &entry.bindings, "      ");
+    out.push_str(",\n");
+    out.push_str("      \"binding_summary\": {\"vertex_input_mode\": ");
+    write_json_string(out, &entry.vertex_input_mode);
+    out.push('}');
+    if !entry.vertex_inputs.is_empty() {
+        out.push_str(",\n      \"vertex_inputs\": ");
+        write_wgsl_vertex_inputs_json(out, &entry.vertex_inputs, "      ");
+    }
+    if !entry.vs_outputs.is_empty() {
+        out.push_str(",\n      \"vs_outputs\": ");
+        write_wgsl_stage_params_json(out, &entry.vs_outputs, "      ");
+    }
+    if !entry.ps_inputs.is_empty() {
+        out.push_str(",\n      \"ps_inputs\": ");
+        write_wgsl_stage_params_json(out, &entry.ps_inputs, "      ");
+    }
+    if let Some(mesh_output) = entry.mesh_output {
+        out.push_str(",\n      \"mesh_output\": ");
+        write_mesh_output_json(out, mesh_output);
+    }
+    if entry.barriers_split > 0 || entry.barriers_dropped > 0 {
+        let _ = write!(
+            out,
+            ",\n      \"barriers\": {{\"split\": {}, \"dropped_unproven\": {}}}",
+            entry.barriers_split, entry.barriers_dropped
+        );
+    }
+    if entry.rt_arena {
+        out.push_str(",\n      \"rt_arena\": true");
+    }
+    if let Some(ver) = entry.rt_prelude_version {
+        let _ = write!(out, ",\n      \"rt_prelude_version\": {ver}");
+    }
+    if entry.bvh_ops > 0 {
+        let _ = write!(out, ",\n      \"bvh_ops\": {}", entry.bvh_ops);
+    }
+    if entry.raw_address {
+        out.push_str(",\n      \"raw_address\": true");
+    }
+    if entry.atomic64 {
+        out.push_str(",\n      \"atomic64\": true");
+    }
+    if entry.rect_list_expanded {
+        out.push_str(",\n      \"rect_list_expanded\": true");
+    }
+    if let Some(ref rp) = entry.ro_pack
+        && !rp.entries.is_empty()
+    {
+        out.push_str(",\n      \"ro_pack\": ");
+        rp.write_json(out, "      ");
+    }
+    if let Some(ref sp) = entry.st_spill
+        && !sp.entries.is_empty()
+    {
+        out.push_str(",\n      \"st_spill\": ");
+        sp.write_json(out, "      ");
+    }
+    out.push('\n');
+    if trailing_comma {
+        out.push_str("    },\n");
+    } else {
+        out.push_str("    }\n");
+    }
+}
+
+fn write_failure_json(out: &mut String, failure: &Rdna2PackFailureSummary, trailing_comma: bool) {
+    out.push_str("    {");
+    if let Some(id) = failure.code_identity {
+        let _ = write!(out, "\"code_identity\": \"0x{id:016x}\", ");
+    }
+    if let Some(stage) = failure.stage {
+        out.push_str("\"stage\": ");
+        write_json_string(out, stage.as_str());
+        out.push_str(", ");
+    }
+    out.push_str("\"reason\": ");
+    write_json_string(out, &failure.reason);
+    if trailing_comma {
+        out.push_str("},\n");
+    } else {
+        out.push_str("}\n");
+    }
+}
+
 impl Rdna2PackSummary {
     fn resolved_pack_version(&self) -> u32 {
         if self.pack_version == PACK_VERSION_V2 {
@@ -34,165 +224,17 @@ impl Rdna2PackSummary {
 
     /// Render a strictly sanitized deterministic JSON summary.
     pub fn to_json(&self) -> String {
-        let format_tag = if self.resolved_pack_version() == PACK_VERSION_V2 {
-            "wgpk_v2"
-        } else {
-            "wgpk_v1"
-        };
         let estimated_cap = 512usize
             .saturating_add(self.entries.len().saturating_mul(384))
             .saturating_add(self.failures.len().saturating_mul(128));
         let mut out = String::with_capacity(estimated_cap);
-        out.push_str("{\n");
-        let _ = writeln!(out, "  \"format\": \"{format_tag}\",");
-        out.push_str("  \"isa\": \"rdna2_gfx10_3\",\n");
-        let _ = writeln!(out, "  \"total_blobs\": {},", self.total_blobs);
-        let _ = writeln!(out, "  \"translated_ok\": {},", self.translated_ok);
-        let _ = writeln!(out, "  \"skipped_or_failed\": {},", self.skipped_or_failed);
-        let _ = writeln!(out, "  \"failed\": {},", self.failed);
-        let _ = writeln!(
-            out,
-            "  \"manifest_duplicates_skipped\": {},",
-            self.manifest_duplicates_skipped
-        );
-        out.push_str("  \"budget_order\": ");
-        write_json_string(&mut out, self.budget_order.as_str());
-        out.push_str(",\n");
-        let _ = writeln!(out, "  \"skipped_oversize\": {},", self.skipped_oversize);
-        let _ = writeln!(out, "  \"skipped_budget\": {},", self.skipped_budget);
-        let _ = writeln!(out, "  \"omitted_by_budget\": {},", self.omitted_by_budget);
-        let _ = writeln!(
-            out,
-            "  \"priority_hashes_requested\": {},",
-            self.priority_hashes_requested
-        );
-        let _ = writeln!(
-            out,
-            "  \"priority_hashes_packed\": {},",
-            self.priority_hashes_packed
-        );
-        let _ = writeln!(
-            out,
-            "  \"largest_wgsl_bytes\": {},",
-            self.largest_wgsl_bytes
-        );
-        let _ = writeln!(out, "  \"total_wgsl_bytes\": {},", self.total_wgsl_bytes);
-        let _ = writeln!(out, "  \"vertex_count\": {},", self.vertex_count);
-        let _ = writeln!(out, "  \"pixel_count\": {},", self.pixel_count);
-        let _ = writeln!(out, "  \"compute_count\": {},", self.compute_count);
-        let _ = writeln!(out, "  \"vertex_packed\": {},", self.vertex_packed);
-        let _ = writeln!(out, "  \"fragment_packed\": {},", self.fragment_packed);
-        let _ = writeln!(out, "  \"compute_packed\": {},", self.compute_packed);
-        let _ = writeln!(
-            out,
-            "  \"mesh_compute_packed\": {},",
-            self.mesh_compute_packed
-        );
-        let _ = writeln!(
-            out,
-            "  \"barrier_split_stages\": {},",
-            self.barrier_split_stages
-        );
-        let _ = writeln!(
-            out,
-            "  \"barrier_unproven_stages\": {},",
-            self.barrier_unproven_stages
-        );
-        let _ = writeln!(out, "  \"barriers_dropped\": {},", self.barriers_dropped);
-        let _ = writeln!(out, "  \"pack_bytes\": {},", self.pack_bytes);
-        out.push_str("  \"binding_limits\": ");
-        self.binding_limits.write_json(&mut out, "  ");
-        out.push_str(",\n");
+        write_summary_header_json(&mut out, self);
         if self.entries.is_empty() {
             out.push_str("  \"entries\": [],\n");
         } else {
             out.push_str("  \"entries\": [\n");
             for (i, entry) in self.entries.iter().enumerate() {
-                out.push_str("    {\n");
-                let _ = writeln!(out, "      \"hash_fnv1a64\": \"0x{:016x}\",", entry.hash_fnv1a64);
-                out.push_str("      \"stage\": ");
-                write_json_string(&mut out, entry.stage.as_str());
-                out.push_str(",\n");
-                out.push_str("      \"entry_point\": ");
-                write_json_string(&mut out, &entry.entry_point);
-                out.push_str(",\n");
-                let _ = writeln!(out, "      \"naga_validated\": {},", entry.naga_validated);
-                let _ = writeln!(
-                    out,
-                    "      \"translated_op_count\": {},",
-                    entry.translated_op_count
-                );
-                let _ = writeln!(
-                    out,
-                    "      \"unsupported_op_count\": {},",
-                    entry.unsupported_op_count
-                );
-                let _ = writeln!(out, "      \"wgsl_byte_len\": {},", entry.wgsl_byte_len);
-                out.push_str("      \"bindings\": ");
-                write_wgsl_bindings_json(&mut out, &entry.bindings, "      ");
-                out.push_str(",\n");
-                out.push_str("      \"binding_summary\": {\"vertex_input_mode\": ");
-                write_json_string(&mut out, &entry.vertex_input_mode);
-                out.push('}');
-                if !entry.vertex_inputs.is_empty() {
-                    out.push_str(",\n      \"vertex_inputs\": ");
-                    write_wgsl_vertex_inputs_json(&mut out, &entry.vertex_inputs, "      ");
-                }
-                if !entry.vs_outputs.is_empty() {
-                    out.push_str(",\n      \"vs_outputs\": ");
-                    write_wgsl_stage_params_json(&mut out, &entry.vs_outputs, "      ");
-                }
-                if !entry.ps_inputs.is_empty() {
-                    out.push_str(",\n      \"ps_inputs\": ");
-                    write_wgsl_stage_params_json(&mut out, &entry.ps_inputs, "      ");
-                }
-                if let Some(mesh_output) = entry.mesh_output {
-                    out.push_str(",\n      \"mesh_output\": ");
-                    write_mesh_output_json(&mut out, mesh_output);
-                }
-                if entry.barriers_split > 0 || entry.barriers_dropped > 0 {
-                    let _ = write!(
-                        out,
-                        ",\n      \"barriers\": {{\"split\": {}, \"dropped_unproven\": {}}}",
-                        entry.barriers_split, entry.barriers_dropped
-                    );
-                }
-                if entry.rt_arena {
-                    out.push_str(",\n      \"rt_arena\": true");
-                }
-                if let Some(ver) = entry.rt_prelude_version {
-                    let _ = write!(out, ",\n      \"rt_prelude_version\": {ver}");
-                }
-                if entry.bvh_ops > 0 {
-                    let _ = write!(out, ",\n      \"bvh_ops\": {}", entry.bvh_ops);
-                }
-                if entry.raw_address {
-                    out.push_str(",\n      \"raw_address\": true");
-                }
-                if entry.atomic64 {
-                    out.push_str(",\n      \"atomic64\": true");
-                }
-                if entry.rect_list_expanded {
-                    out.push_str(",\n      \"rect_list_expanded\": true");
-                }
-                if let Some(ref rp) = entry.ro_pack
-                    && !rp.entries.is_empty()
-                {
-                    out.push_str(",\n      \"ro_pack\": ");
-                    rp.write_json(&mut out, "      ");
-                }
-                if let Some(ref sp) = entry.st_spill
-                    && !sp.entries.is_empty()
-                {
-                    out.push_str(",\n      \"st_spill\": ");
-                    sp.write_json(&mut out, "      ");
-                }
-                out.push('\n');
-                if i + 1 < self.entries.len() {
-                    out.push_str("    },\n");
-                } else {
-                    out.push_str("    }\n");
-                }
+                write_entry_json(&mut out, entry, i + 1 < self.entries.len());
             }
             out.push_str("  ],\n");
         }
@@ -201,27 +243,82 @@ impl Rdna2PackSummary {
         } else {
             out.push_str("  \"failures\": [\n");
             for (i, failure) in self.failures.iter().enumerate() {
-                out.push_str("    {");
-                if let Some(id) = failure.code_identity {
-                    let _ = write!(out, "\"code_identity\": \"0x{id:016x}\", ");
-                }
-                if let Some(stage) = failure.stage {
-                    out.push_str("\"stage\": ");
-                    write_json_string(&mut out, stage.as_str());
-                    out.push_str(", ");
-                }
-                out.push_str("\"reason\": ");
-                write_json_string(&mut out, &failure.reason);
-                if i + 1 < self.failures.len() {
-                    out.push_str("},\n");
-                } else {
-                    out.push_str("}\n");
-                }
+                write_failure_json(&mut out, failure, i + 1 < self.failures.len());
             }
             out.push_str("  ]\n");
         }
         out.push_str("}\n");
         out
+    }
+
+    /// Stream the strictly sanitized deterministic JSON summary directly to any [`io::Write`]
+    /// sink using a single reusable scratch buffer (O(1) peak memory and zero per-entry heap
+    /// churn even for 30,000+ shader summaries). Byte-for-byte identical to [`Self::to_json`].
+    pub fn write_json_to<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        let mut scratch = String::with_capacity(1024);
+        write_summary_header_json(&mut scratch, self);
+        writer.write_all(scratch.as_bytes())?;
+
+        if self.entries.is_empty() {
+            writer.write_all(b"  \"entries\": [],\n")?;
+        } else {
+            writer.write_all(b"  \"entries\": [\n")?;
+            for (i, entry) in self.entries.iter().enumerate() {
+                scratch.clear();
+                write_entry_json(&mut scratch, entry, i + 1 < self.entries.len());
+                writer.write_all(scratch.as_bytes())?;
+            }
+            writer.write_all(b"  ],\n")?;
+        }
+
+        if self.failures.is_empty() {
+            writer.write_all(b"  \"failures\": []\n}\n")?;
+        } else {
+            writer.write_all(b"  \"failures\": [\n")?;
+            for (i, failure) in self.failures.iter().enumerate() {
+                scratch.clear();
+                write_failure_json(&mut scratch, failure, i + 1 < self.failures.len());
+                writer.write_all(scratch.as_bytes())?;
+            }
+            writer.write_all(b"  ]\n}\n")?;
+        }
+
+        Ok(())
+    }
+
+    /// Stream the strictly sanitized deterministic JSON summary to `out_path` via a buffered
+    /// writer, creating parent directories if needed and never leaking host paths in errors.
+    pub fn write_json_to_file(&self, out_path: &Path) -> Result<(), Rdna2PackError> {
+        let out_label = sanitize_source_path(out_path, None);
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                Rdna2PackError::Io(format!(
+                    "failed to create output directory for '{out_label}': {}",
+                    err.kind()
+                ))
+            })?;
+        }
+        let file = File::create(out_path).map_err(|err| {
+            Rdna2PackError::Io(format!(
+                "failed to create pack summary '{out_label}': {}",
+                err.kind()
+            ))
+        })?;
+        let mut writer = BufWriter::with_capacity(STREAMING_COPY_BUF_BYTES, file);
+        self.write_json_to(&mut writer).map_err(|err| {
+            Rdna2PackError::Io(format!(
+                "failed to write pack summary '{out_label}': {}",
+                err.kind()
+            ))
+        })?;
+        writer.flush().map_err(|err| {
+            Rdna2PackError::Io(format!(
+                "failed to flush pack summary '{out_label}': {}",
+                err.kind()
+            ))
+        })
     }
 
     /// Render a strictly sanitized deterministic plain-text summary.
@@ -281,15 +378,18 @@ impl Rdna2PackSummary {
         if !self.failures.is_empty() {
             let _ = writeln!(out, "  failures ({}):", self.failures.len());
             for failure in &self.failures {
-                let id_str = failure
-                    .code_identity
-                    .map(format_shader_hash)
-                    .unwrap_or_else(|| "<unknown>".to_string());
                 let stage_str = failure
                     .stage
                     .map(ShaderStage::as_str)
                     .unwrap_or("unknown");
-                let _ = writeln!(out, "    - {id_str} ({stage_str}): {}", failure.reason);
+                match failure.code_identity {
+                    Some(id) => {
+                        let _ = writeln!(out, "    - 0x{id:016x} ({stage_str}): {}", failure.reason);
+                    }
+                    None => {
+                        let _ = writeln!(out, "    - <unknown> ({stage_str}): {}", failure.reason);
+                    }
+                }
             }
         }
         out

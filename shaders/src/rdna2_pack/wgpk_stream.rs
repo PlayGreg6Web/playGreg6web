@@ -6,7 +6,7 @@ use crate::convert::ShaderStage;
 use crate::pack::{
     PACK_ENTRY_BYTES, PACK_HEADER_BYTES, PACK_VERSION_V1, PackEntry, PackError, PackVersion,
     ResolvedPackLayout, TocEntry, checked_table_data_start_for_version, encode_pack_toc,
-    resolve_pack_layout,
+    pack_entry_bytes, resolve_pack_layout,
 };
 
 use super::types::Rdna2PackError;
@@ -18,9 +18,84 @@ pub const DEFAULT_AUTO_V2_THRESHOLD_BYTES: u64 = u32::MAX as u64;
 /// packing multi-GB shader archives.
 pub const DEFAULT_AUTO_V2_SAFETY_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Fixed streaming I/O copy buffer size (64 KiB) used when flushing spilled WGSL payloads to disk
-/// so peak RAM stays O(1) during final archive assembly even for 8+ GiB packs.
-pub(super) const STREAMING_COPY_BUF_BYTES: usize = 64 * 1024;
+/// Fixed streaming I/O buffer size (256 KiB) used when flushing spilled WGSL payloads to disk
+/// so peak RAM stays O(1) while minimizing read/write syscalls even on 4+ GiB packs.
+pub(super) const STREAMING_COPY_BUF_BYTES: usize = 256 * 1024;
+
+/// Fixed zero-fill buffer size (16 KiB) used to reserve the header + TOC region up front.
+const STREAMING_ZERO_RESERVE_BYTES: usize = 16 * 1024;
+
+/// Zero-allocation incremental UTF-8 validator for streamed WGSL payloads across arbitrary chunk
+/// boundaries (handles multi-byte code points split between `read_exact` chunks).
+struct StreamingUtf8Validator {
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl StreamingUtf8Validator {
+    const fn new() -> Self {
+        Self {
+            carry: [0u8; 4],
+            carry_len: 0,
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.carry_len > 0 {
+            let needed = (4 - self.carry_len).min(chunk.len());
+            self.carry[self.carry_len..self.carry_len + needed].copy_from_slice(&chunk[..needed]);
+            let combined_len = self.carry_len + needed;
+            match std::str::from_utf8(&self.carry[..combined_len]) {
+                Ok(_) => {
+                    self.carry_len = 0;
+                    chunk = &chunk[needed..];
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if let Some(consumed_from_chunk) =
+                        (valid > 0).then(|| valid.checked_sub(self.carry_len)).flatten()
+                    {
+                        self.carry_len = 0;
+                        chunk = &chunk[consumed_from_chunk..];
+                    } else if err.error_len().is_some() {
+                        return Err(err.to_string());
+                    } else {
+                        self.carry_len = combined_len;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        match std::str::from_utf8(chunk) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if err.error_len().is_some() {
+                    Err(err.to_string())
+                } else {
+                    let tail = &chunk[err.valid_up_to()..];
+                    self.carry[..tail.len()].copy_from_slice(tail);
+                    self.carry_len = tail.len();
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.carry_len == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "incomplete UTF-8 sequence at end of payload ({} trailing byte(s))",
+                self.carry_len
+            ))
+        }
+    }
+}
 
 /// Configurable threshold and margin controlling automatic WGPK v1 -> v2 upgrade when
 /// `PackVersion::Auto` is selected.
@@ -156,6 +231,16 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
         layout: ResolvedPackLayout,
         expected_entries: usize,
     ) -> Result<Self, Rdna2PackError> {
+        let expected_entry_bytes = pack_entry_bytes(layout.version)
+            .ok_or(Rdna2PackError::Pack(PackError::UnsupportedVersion(
+                layout.version,
+            )))?;
+        if layout.entry_bytes != expected_entry_bytes {
+            return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+                "layout entry_bytes mismatch for WGPK v{}: expected {expected_entry_bytes}, got {}",
+                layout.version, layout.entry_bytes
+            ))));
+        }
         let data_start = checked_table_data_start_for_version(layout.version, expected_entries)
             .map_err(Rdna2PackError::Pack)?;
         if data_start != layout.data_start {
@@ -164,12 +249,25 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                 layout.data_start
             ))));
         }
+        if layout.total_size < layout.data_start {
+            return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+                "layout total_size {} is smaller than data_start {}",
+                layout.total_size, layout.data_start
+            ))));
+        }
+        if layout.version == PACK_VERSION_V1 && layout.total_size > u64::from(u32::MAX) {
+            return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+                "WGPK v1 layout total_size {} exceeds u32::MAX ({})",
+                layout.total_size,
+                u32::MAX
+            ))));
+        }
 
         // Reserve header + TOC bytes sequentially using a small fixed zero buffer.
         writer
             .seek(SeekFrom::Start(0))
             .map_err(|e| Rdna2PackError::Io(format!("failed to seek stream start: {}", e.kind())))?;
-        let zero_chunk = [0u8; 4096];
+        let zero_chunk = [0u8; STREAMING_ZERO_RESERVE_BYTES];
         let mut remaining = data_start;
         while remaining > 0 {
             let n = remaining.min(zero_chunk.len() as u64) as usize;
@@ -284,6 +382,15 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
             ))));
         }
 
+        let next_total_payload = self
+            .total_payload_bytes
+            .checked_add(u64::from(length))
+            .ok_or_else(|| {
+                Rdna2PackError::Pack(PackError::Overflow(format!(
+                    "entry {entry_index} total payload size overflows u64"
+                )))
+            })?;
+
         self.writer.write_all(wgsl_bytes).map_err(|e| {
             Rdna2PackError::Io(format!(
                 "failed to stream WGSL payload for entry {entry_index}: {}",
@@ -300,12 +407,13 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
         self.toc_entries.push(toc);
         self.prev_hash = Some(hash);
         self.current_offset = next_offset;
-        self.total_payload_bytes = self.total_payload_bytes.saturating_add(u64::from(length));
+        self.total_payload_bytes = next_total_payload;
         Ok(toc)
     }
 
     /// Stream one shader payload from any [`Read`] source of exact byte length `length` using a
-    /// fixed 64 KiB stack/heap copy buffer (never allocates a full-entry buffer for huge payloads).
+    /// fixed 256 KiB reusable copy buffer (never allocates a full-entry buffer for huge payloads)
+    /// while validating UTF-8 incrementally across chunk boundaries.
     pub fn write_entry_from_reader<R: Read>(
         &mut self,
         hash: u64,
@@ -348,13 +456,22 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                 "WGPK v1 entry {entry_index} payload [{offset}..+{length}] exceeds u32::MAX"
             ))));
         }
+        let next_total_payload = self
+            .total_payload_bytes
+            .checked_add(u64::from(length))
+            .ok_or_else(|| {
+                Rdna2PackError::Pack(PackError::Overflow(format!(
+                    "entry {entry_index} total payload size overflows u64"
+                )))
+            })?;
 
         if self.copy_buf.is_empty() {
             self.copy_buf.resize(STREAMING_COPY_BUF_BYTES, 0);
         }
-        let mut remaining = length as usize;
+        let mut utf8 = StreamingUtf8Validator::new();
+        let mut remaining = u64::from(length);
         while remaining > 0 {
-            let chunk_len = remaining.min(self.copy_buf.len());
+            let chunk_len = remaining.min(self.copy_buf.len() as u64) as usize;
             reader
                 .read_exact(&mut self.copy_buf[..chunk_len])
                 .map_err(|e| {
@@ -363,6 +480,12 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                         e.kind()
                     ))
                 })?;
+            if let Err(detail) = utf8.push(&self.copy_buf[..chunk_len]) {
+                return Err(Rdna2PackError::Pack(PackError::InvalidUtf8 {
+                    entry_index,
+                    detail,
+                }));
+            }
             self.writer
                 .write_all(&self.copy_buf[..chunk_len])
                 .map_err(|e| {
@@ -371,7 +494,13 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                         e.kind()
                     ))
                 })?;
-            remaining -= chunk_len;
+            remaining -= chunk_len as u64;
+        }
+        if let Err(detail) = utf8.finish() {
+            return Err(Rdna2PackError::Pack(PackError::InvalidUtf8 {
+                entry_index,
+                detail,
+            }));
         }
 
         let toc = TocEntry {
@@ -383,7 +512,7 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
         self.toc_entries.push(toc);
         self.prev_hash = Some(hash);
         self.current_offset = next_offset;
-        self.total_payload_bytes = self.total_payload_bytes.saturating_add(u64::from(length));
+        self.total_payload_bytes = next_total_payload;
         Ok(toc)
     }
 
@@ -396,10 +525,37 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                 self.expected_entries
             ))));
         }
+        if self.version == PACK_VERSION_V1 && self.current_offset > u64::from(u32::MAX) {
+            return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+                "WGPK v1 stream total size {} exceeds u32::MAX ({})",
+                self.current_offset,
+                u32::MAX
+            ))));
+        }
+        let expected_offset = self
+            .data_start
+            .checked_add(self.total_payload_bytes)
+            .ok_or_else(|| {
+                Rdna2PackError::Pack(PackError::Overflow(
+                    "finalized WGPK stream size overflows u64".to_string(),
+                ))
+            })?;
+        if self.current_offset != expected_offset {
+            return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+                "streaming writer offset invariant mismatch: expected {expected_offset}, got {}",
+                self.current_offset
+            ))));
+        }
 
         let toc_bytes = encode_pack_toc(self.version, self.flags, &self.toc_entries)
             .map_err(Rdna2PackError::Pack)?;
-        debug_assert_eq!(toc_bytes.len() as u64, self.data_start);
+        if toc_bytes.len() as u64 != self.data_start {
+            return Err(Rdna2PackError::Pack(PackError::Overflow(format!(
+                "encoded WGPK TOC length {} does not match reserved data_start {}",
+                toc_bytes.len(),
+                self.data_start
+            ))));
+        }
 
         self.writer.seek(SeekFrom::Start(0)).map_err(|e| {
             Rdna2PackError::Io(format!("failed to seek to WGPK header: {}", e.kind()))
