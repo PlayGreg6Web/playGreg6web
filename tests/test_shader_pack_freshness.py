@@ -161,13 +161,81 @@ class GitAncestryTests(unittest.TestCase):
             text=True,
             check=True,
         ).stdout.strip()
+        is_shallow = (
+            subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--is-shallow-repository"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            == "true"
+        )
+        all_fixes_present = all(
+            subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{sha}^{{commit}}"],
+                capture_output=True,
+            ).returncode
+            == 0
+            for sha, _ in spf.REQUIRED_FIXES
+        )
         with tempfile.TemporaryDirectory() as t:
             pack = Path(t) / "merged.wgsl.pack"
             pack.write_bytes(b"WGPK")
             Path(f"{pack}.stamp.json").write_text(json.dumps({"schema_version": 1, "git_head": head}), encoding="utf-8")
             info = spf.check_pack(pack, REPO_ROOT)
-            self.assertEqual((info["status"], info["stale"], info["missing"]), ("fresh", False, []))
-            self.assertIsNone(spf.warning_line(info))
+            self.assertFalse(info["stale"])
+            self.assertEqual(info["missing"], [])
+            if is_shallow and not all_fixes_present:
+                self.assertEqual(info["status"], "unknown")
+                line = spf.warning_line(info)
+                self.assertIsNotNone(line)
+                self.assertNotIn("WARNING", line)
+            else:
+                self.assertEqual(info["status"], "fresh")
+                self.assertIsNone(spf.warning_line(info))
+
+    def test_shallow_clone_reports_unknown_not_stale(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            origin = root / "origin"
+            shallow = root / "shallow"
+            origin.mkdir()
+
+            def git(repo: Path, *a: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+
+            git(origin, "init", "-q")
+            (origin / "f").write_text("1", encoding="utf-8")
+            git(origin, "add", "f")
+            git(origin, "commit", "-q", "-m", "one")
+            first = git(origin, "rev-parse", "HEAD")
+            (origin / "f").write_text("2", encoding="utf-8")
+            git(origin, "commit", "-q", "-am", "two")
+            second = git(origin, "rev-parse", "HEAD")
+
+            subprocess.run(
+                ["git", "clone", "-q", "--depth", "1", "--no-local", str(origin), str(shallow)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(git(shallow, "rev-parse", "--is-shallow-repository"), "true")
+            self.assertIsNone(spf.git_is_ancestor(shallow, first, second))
+
+            pack = root / "merged.wgsl.pack"
+            pack.write_bytes(b"WGPK")
+            Path(f"{pack}.stamp.json").write_text(json.dumps({"git_head": second}), encoding="utf-8")
+            info = spf.check_pack(pack, shallow, requirements=((first, "#1 historical fix"),))
+            self.assertEqual((info["status"], info["stale"], info["missing"]), ("unknown", False, []))
+            line = spf.warning_line(info)
+            self.assertIsNotNone(line)
+            self.assertNotIn("WARNING", line)
+
     def test_real_repo_ancestry(self):
         with tempfile.TemporaryDirectory() as t:
             repo = Path(t)
