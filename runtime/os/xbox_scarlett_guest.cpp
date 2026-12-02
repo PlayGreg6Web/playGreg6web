@@ -160,7 +160,7 @@ bool read_guest_string(uint64_t va, size_t max_chars, std::basic_string<Ch>* out
 
 constexpr uint32_t kDefaultDStorageMaxWorkers =
 #ifdef __EMSCRIPTEN__
-    6u;
+    8u;
 #else
     16u;
 #endif
@@ -170,25 +170,40 @@ constexpr uint32_t kDefaultBurstWorkerLimit =
 #else
     0u;
 #endif
+// Allow up to 12 live runtime helper threads during streaming bursts under __EMSCRIPTEN__
+// (6 DStorage workers + up to 6 non-DStorage helpers such as XMA/MMDevice/fence/XTaskQueue)
+// so steady-state audio/GPU runtime helpers do not starve DStorage burst scaling.
 constexpr uint32_t kDefaultBurstRuntimeThreadCeiling =
 #ifdef __EMSCRIPTEN__
-    8u;
+    12u;
 #else
     0u;
 #endif
 // Total Wasm64-equivalent thread safety ceiling for burst scaling (#2419, #663): burst workers
 // above configured_worker_limit() only spawn while total live threads (1 main + live guest
-// CreateThread + live runtime helpers + pending spawns) remain below 60 (keeping >= 4 threads
-// headroom below Chrome's 64-pthread wall).
-constexpr uint32_t kBurstTotalWasmThreadSafeCeiling = 60u;
+// CreateThread + live runtime helpers + pending spawns) remain below 64 (matching
+// BrowserParityLimits::kMaxThreads = 64, keeping 3 threads headroom below Chrome's 67-pthread
+// crash wall while letting Iter 8's 62-thread workload burst from 4 -> 6 DStorage workers).
+constexpr uint32_t kBurstTotalWasmThreadSafeCeiling = 64u;
 constexpr size_t kDefaultMaxBatchRequests = 64u;
 constexpr uint64_t kDefaultMaxBatchSourceBytes = 8ull * 1024ull * 1024ull;
+// Under HTTPFS (__EMSCRIPTEN__ or active HTTPFS client), allow larger per-slice request and
+// source-byte caps (128 requests / 16 MiB) so nearby archive ranges sort and coalesce across a
+// wider window before hitting the file layer, while each coalesced ReadSpan remains capped at
+// max_span (4 MiB) so per-worker staging buffers stay strictly bounded.
+constexpr size_t kHttpfsDefaultMaxBatchRequests = 128u;
+constexpr uint64_t kHttpfsDefaultMaxBatchSourceBytes = 16ull * 1024ull * 1024ull;
 // Default coalescing gap: 128 KiB on native local storage; under active HTTPFS transports, scales
-// adaptively as clamp(payload_capacity / 4, 64 KiB, 256 KiB) — yielding 256 KiB on 1 MiB SAB /
-// 4 MiB ScopedWin32HttpfsBridge transports while keeping 64 KiB on smaller 64..256 KiB backends.
+// adaptively up to 512 KiB on Wasm64 (__EMSCRIPTEN__, where HTTPFS range round-trips dominate)
+// and 256 KiB on native HTTPFS harnesses, while keeping 64 KiB on smaller 64..256 KiB backends.
 constexpr uint64_t kDefaultMaxGapBytes = 128ull * 1024ull;
 constexpr uint64_t kMinHttpfsAdaptiveMaxGapBytes = 64ull * 1024ull;
-constexpr uint64_t kMaxHttpfsAdaptiveMaxGapBytes = 256ull * 1024ull;
+constexpr uint64_t kMaxHttpfsAdaptiveMaxGapBytes =
+#ifdef __EMSCRIPTEN__
+    512ull * 1024ull;
+#else
+    256ull * 1024ull;
+#endif
 // Minimum single contiguous read size to split into parallel 1 MiB sub-range reads across the
 // worker pool (1 MiB aligns with kHttpfsPayloadBytes so each sub-range fills one full SAB
 // transfer without 4x redundant 256 KiB round-trips). Adapts down when an active HTTPFS client
@@ -215,7 +230,9 @@ struct Counters {
     std::atomic<uint32_t> burst_worker_limit{kDefaultBurstWorkerLimit};
     std::atomic<uint32_t> burst_runtime_thread_ceiling{kDefaultBurstRuntimeThreadCeiling};
     std::atomic<size_t> max_batch_requests{kDefaultMaxBatchRequests};
+    std::atomic<bool> max_batch_requests_explicit{false};
     std::atomic<uint64_t> max_batch_source_bytes{kDefaultMaxBatchSourceBytes};
+    std::atomic<bool> max_batch_source_bytes_explicit{false};
     std::atomic<uint64_t> max_gap{kDefaultMaxGapBytes};
     std::atomic<bool> max_gap_explicit{false};
     std::atomic<uint64_t> max_span{4 * 1024 * 1024};
@@ -224,6 +241,30 @@ struct Counters {
 Counters& counters() {
     static Counters c;
     return c;
+}
+
+bool httpfs_coalescing_active() noexcept {
+#ifdef __EMSCRIPTEN__
+    return true;
+#else
+    return win32::get_httpfs_client() != nullptr;
+#endif
+}
+
+size_t effective_max_batch_requests() noexcept {
+    const Counters& c = counters();
+    if (!c.max_batch_requests_explicit.load(std::memory_order_relaxed) && httpfs_coalescing_active()) {
+        return kHttpfsDefaultMaxBatchRequests;
+    }
+    return c.max_batch_requests.load(std::memory_order_relaxed);
+}
+
+uint64_t effective_max_batch_source_bytes() noexcept {
+    const Counters& c = counters();
+    if (!c.max_batch_source_bytes_explicit.load(std::memory_order_relaxed) && httpfs_coalescing_active()) {
+        return kHttpfsDefaultMaxBatchSourceBytes;
+    }
+    return c.max_batch_source_bytes.load(std::memory_order_relaxed);
 }
 
 // Live status arrays and queues, for dstorage_debug_state() (what a stalled load waits on).
@@ -397,11 +438,192 @@ struct HuffmanTable {
     }
 };
 
-// Per-worker reusable inflate tables (~4 KiB, zero heap allocations, no per-block stack zeroing).
+// Packed 32-bit 2-level Huffman LUT entries (primary + subtable, fits cleanly in L1 cache).
+//
+// LitLenEntry (uint32_t):
+//   bits  0.. 7: code_len (1..10 primary, 1..5 subtable) OR subtable_bits (1..5) if kLitFlagSubtable
+//   bits  8..15: extra_bits (0..5 for length, 0 otherwise)
+//   bits 16..27: literal byte (0..255), length base (3..258), or subtable offset (0..kLitSubtableCap-1)
+//   bits 28..31: kind flags (0 = invalid/unused code)
+constexpr uint32_t kLitFlagLiteral = 1u << 28;
+constexpr uint32_t kLitFlagLength = 1u << 29;
+constexpr uint32_t kLitFlagEob = 1u << 30;
+constexpr uint32_t kLitFlagSubtable = 1u << 31;
+
+// DistEntry (uint32_t):
+//   bits  0.. 7: code_len (1..9 primary, 1..6 subtable) OR subtable_bits (1..6) if kDistFlagSubtable
+//   bits  8..15: extra_bits (0..13 for valid distance, 0 otherwise)
+//   bits 16..30: dist_base (1..24577) or subtable offset (0..kDistSubtableCap-1)
+//   bit  31    : kDistFlagSubtable (entry == 0 means invalid/unused code)
+constexpr uint32_t kDistFlagSubtable = 1u << 31;
+
+struct LitLenEntryMaker {
+    static constexpr uint32_t make_leaf(uint16_t sym, int code_len) noexcept {
+        if (sym < 256u) {
+            return kLitFlagLiteral | (static_cast<uint32_t>(sym) << 16) | static_cast<uint32_t>(code_len);
+        }
+        if (sym == 256u) {
+            return kLitFlagEob | static_cast<uint32_t>(code_len);
+        }
+        if (sym <= 285u) {
+            const uint32_t idx = static_cast<uint32_t>(sym - 257u);
+            return kLitFlagLength | (static_cast<uint32_t>(kLengthBase[idx]) << 16) |
+                   (static_cast<uint32_t>(kLengthExtra[idx]) << 8) | static_cast<uint32_t>(code_len);
+        }
+        return 0u;  // symbols 286..287 are invalid per RFC 1951
+    }
+
+    static constexpr uint32_t make_subtable(uint32_t sub_off, uint32_t sub_bits) noexcept {
+        return kLitFlagSubtable | (sub_off << 16) | sub_bits;
+    }
+};
+
+struct DistEntryMaker {
+    static constexpr uint32_t make_leaf(uint16_t sym, int code_len) noexcept {
+        if (sym < 30u) {
+            return (static_cast<uint32_t>(kDistBase[sym]) << 16) |
+                   (static_cast<uint32_t>(kDistExtra[sym]) << 8) | static_cast<uint32_t>(code_len);
+        }
+        return 0u;  // symbols 30..31 are invalid per RFC 1951
+    }
+
+    static constexpr uint32_t make_subtable(uint32_t sub_off, uint32_t sub_bits) noexcept {
+        return kDistFlagSubtable | (sub_off << 16) | sub_bits;
+    }
+};
+
+template <int PrimaryBits, int MaxSyms, uint32_t SubtableCap, typename EntryMaker>
+struct TwoLevelHuffmanTable {
+    static constexpr int kPrimaryBits = PrimaryBits;
+    static constexpr uint32_t kPrimarySize = 1u << PrimaryBits;
+    static constexpr uint32_t kPrimaryMask = kPrimarySize - 1u;
+    static constexpr uint32_t kSubtableCap = SubtableCap;
+
+    uint16_t count[16];
+    uint16_t symbol[MaxSyms];
+    uint32_t table[kPrimarySize];
+    uint32_t subtable[SubtableCap];
+    uint32_t sub_used = 0u;
+    bool overflowed_subtable = false;
+
+    // false for an over-subscribed set of lengths (incomplete sets decode until an unused code).
+    bool build(const uint8_t* lengths, int n) {
+        std::memset(count, 0, sizeof(count));
+        std::memset(table, 0, sizeof(table));
+        sub_used = 0u;
+        overflowed_subtable = false;
+        for (int i = 0; i < n; ++i) {
+            ++count[lengths[i]];
+        }
+        if (count[0] == n) {
+            return true;  // no codes: decoding anything fails
+        }
+        int left = 1;
+        for (int len = 1; len <= 15; ++len) {
+            left <<= 1;
+            left -= count[len];
+            if (left < 0) {
+                return false;
+            }
+        }
+        uint16_t offs[16]{};
+        for (int len = 1; len < 15; ++len) {
+            offs[len + 1] = static_cast<uint16_t>(offs[len] + count[len]);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] != 0) {
+                symbol[offs[lengths[i]]++] = static_cast<uint16_t>(i);
+            }
+        }
+        // Level 1: canonical codes with length <= kPrimaryBits.
+        uint32_t code = 0;
+        int index = 0;
+        for (int len = 1; len <= kPrimaryBits; ++len) {
+            const uint32_t step = 1u << len;
+            const int shift = 16 - len;
+            for (int k = 0; k < count[len]; ++k, ++code, ++index) {
+                const uint32_t rev16 = (static_cast<uint32_t>(kByteReverse[code & 0xFFu]) << 8) |
+                                       static_cast<uint32_t>(kByteReverse[(code >> 8) & 0xFFu]);
+                const uint32_t rev = rev16 >> shift;
+                const uint32_t entry = EntryMaker::make_leaf(symbol[index], len);
+                if (entry != 0u) {
+                    for (uint32_t fill = rev; fill < kPrimarySize; fill += step) {
+                        table[fill] = entry;
+                    }
+                }
+            }
+            code <<= 1;
+        }
+        // Level 2: canonical codes with length in [kPrimaryBits + 1, 15].
+        // Because canonical (code >> (len - kPrimaryBits)) is monotonically non-decreasing across
+        // increasing lengths, codes sharing a primary prefix form contiguous runs in `longs`.
+        struct LongCode {
+            uint16_t sym;
+            uint16_t prefix;
+            uint16_t rev;
+            uint8_t len;
+        };
+        LongCode longs[MaxSyms];
+        int long_count = 0;
+        for (int len = kPrimaryBits + 1; len <= 15; ++len) {
+            const int shift = 16 - len;
+            const int sub_shift = len - kPrimaryBits;
+            for (int k = 0; k < count[len]; ++k, ++code, ++index) {
+                const uint32_t rev16 = (static_cast<uint32_t>(kByteReverse[code & 0xFFu]) << 8) |
+                                       static_cast<uint32_t>(kByteReverse[(code >> 8) & 0xFFu]);
+                longs[long_count++] = LongCode{
+                    symbol[index],
+                    static_cast<uint16_t>(code >> sub_shift),
+                    static_cast<uint16_t>(rev16 >> shift),
+                    static_cast<uint8_t>(len),
+                };
+            }
+            code <<= 1;
+        }
+        int i = 0;
+        while (i < long_count) {
+            const uint16_t pfx = longs[i].prefix;
+            int j = i + 1;
+            while (j < long_count && longs[j].prefix == pfx) {
+                ++j;
+            }
+            const uint32_t sub_bits = static_cast<uint32_t>(longs[j - 1].len - kPrimaryBits);
+            const uint32_t sub_size = 1u << sub_bits;
+            const uint32_t rev_primary = static_cast<uint32_t>(longs[i].rev) & kPrimaryMask;
+            if (sub_used + sub_size > kSubtableCap) {
+                overflowed_subtable = true;
+                i = j;
+                continue;
+            }
+            const uint32_t sub_off = sub_used;
+            sub_used += sub_size;
+            std::memset(subtable + sub_off, 0, sub_size * sizeof(uint32_t));
+            table[rev_primary] = EntryMaker::make_subtable(sub_off, sub_bits);
+            for (int m = i; m < j; ++m) {
+                const int sub_len = static_cast<int>(longs[m].len) - kPrimaryBits;
+                const uint32_t entry = EntryMaker::make_leaf(longs[m].sym, sub_len);
+                if (entry != 0u) {
+                    const uint32_t sub_rev = static_cast<uint32_t>(longs[m].rev) >> kPrimaryBits;
+                    const uint32_t sub_step = 1u << sub_len;
+                    for (uint32_t fill = sub_rev; fill < sub_size; fill += sub_step) {
+                        subtable[sub_off + fill] = entry;
+                    }
+                }
+            }
+            i = j;
+        }
+        return true;
+    }
+};
+
+using LitLenTable = TwoLevelHuffmanTable<10, 288, 1024u, LitLenEntryMaker>;
+using DistTable = TwoLevelHuffmanTable<9, 32, 512u, DistEntryMaker>;
+
+// Per-worker reusable inflate tables (~13.5 KiB, fits cleanly in L1 cache, zero heap allocations).
 struct InflateWorkspace {
     HuffmanTable<7, 19> lencode;
-    HuffmanTable<10, 288> lit;
-    HuffmanTable<9, 32> dist;
+    LitLenTable lit;
+    DistTable dist;
     uint8_t lengths[320];
 
     void reset() noexcept { std::memset(lengths, 0, sizeof(lengths)); }
@@ -557,8 +779,7 @@ private:
         return InflateStatus::Ok;
     }
 
-    template <typename LitTable, typename DistTable>
-    InflateStatus codes(const LitTable& lit, const DistTable& dist) {
+    InflateStatus codes(const LitLenTable& lit, const DistTable& dist) {
         // Hoist bit-stream and output cursors into locals so writes through uint8_t* dst do not
         // force strict-aliasing reloads of member fields on every decoded symbol.
         const uint8_t* const src = src_;
@@ -579,7 +800,7 @@ private:
 
         auto refill = [&] {
             if constexpr (std::endian::native == std::endian::little) {
-                if (bitcnt < 56 && pos + 8 <= len) [[likely]] {
+                if (bitcnt < 56 && len - pos >= 8u) [[likely]] {
                     uint64_t w = 0;
                     std::memcpy(&w, src + pos, sizeof(w));
                     const int bytes = (63 - bitcnt) >> 3;
@@ -624,77 +845,349 @@ private:
             return -2;
         };
 
+        // Fast loop: branchless 64-bit bit-buffer refill, 2-level packed uint32_t Huffman LUT,
+        // multi-literal burst decode per refill, and 8-byte unrolled match copy.
+        // Guarded by >= 16 input bytes (2 safe 8-byte refills) and >= 272 output bytes
+        // (up to 3 literals + 258-byte max match + 8-byte unrolled write slop).
+        if constexpr (std::endian::native == std::endian::little) {
+            if (!lit.overflowed_subtable && !dist.overflowed_subtable && bitcnt < 64) {
+                while (len - pos >= 16u && cap - out >= 272u) {
+                    {
+                        uint64_t w;
+                        std::memcpy(&w, src + pos, sizeof(w));
+                        bitbuf |= w << bitcnt;
+                        pos += static_cast<size_t>((63 - bitcnt) >> 3);
+                        bitcnt |= 56;
+                    }
+
+                    uint32_t entry = lit.table[bitbuf & LitLenTable::kPrimaryMask];
+
+                    // Decode up to 4 consecutive primary literals from a single 56-bit refill
+                    // (4 * 10 = 40 <= 56 bits; 4 literals stay well inside the 272-byte margin).
+                    if (entry & kLitFlagLiteral) [[likely]] {
+                        dst[out++] = static_cast<uint8_t>(entry >> 16);
+                        const int n0 = static_cast<int>(entry & 0xFFu);
+                        bitbuf >>= n0;
+                        bitcnt -= n0;
+                        entry = lit.table[bitbuf & LitLenTable::kPrimaryMask];
+                        if (entry & kLitFlagLiteral) {
+                            dst[out++] = static_cast<uint8_t>(entry >> 16);
+                            const int n1 = static_cast<int>(entry & 0xFFu);
+                            bitbuf >>= n1;
+                            bitcnt -= n1;
+                            entry = lit.table[bitbuf & LitLenTable::kPrimaryMask];
+                            if (entry & kLitFlagLiteral) {
+                                dst[out++] = static_cast<uint8_t>(entry >> 16);
+                                const int n2 = static_cast<int>(entry & 0xFFu);
+                                bitbuf >>= n2;
+                                bitcnt -= n2;
+                                entry = lit.table[bitbuf & LitLenTable::kPrimaryMask];
+                                if (entry & kLitFlagLiteral) {
+                                    dst[out++] = static_cast<uint8_t>(entry >> 16);
+                                    const int n3 = static_cast<int>(entry & 0xFFu);
+                                    bitbuf >>= n3;
+                                    bitcnt -= n3;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    // Level-2 subtable lookup for 11..15-bit literal/length codes (bitcnt >= 26 >= 15).
+                    if (entry & kLitFlagSubtable) [[unlikely]] {
+                        bitbuf >>= LitLenTable::kPrimaryBits;
+                        bitcnt -= LitLenTable::kPrimaryBits;
+                        const uint32_t sub_off = (entry >> 16) & 0xFFFu;
+                        const uint32_t sub_mask = (1u << (entry & 0xFFu)) - 1u;
+                        entry = lit.subtable[sub_off + (bitbuf & sub_mask)];
+                        if (entry & kLitFlagLiteral) {
+                            dst[out++] = static_cast<uint8_t>(entry >> 16);
+                            const int ns = static_cast<int>(entry & 0xFFu);
+                            bitbuf >>= ns;
+                            bitcnt -= ns;
+                            continue;
+                        }
+                    }
+
+                    if (entry & kLitFlagLength) [[likely]] {
+                        // Need at most 10 (llen) + 5 (lextra) + 15 (dist) + 13 (dextra) = 43 bits.
+                        // Top-of-loop refill advanced pos by <= 7 bytes, so len - pos >= 9 >= 8.
+                        if (bitcnt < 44) {
+                            uint64_t w;
+                            std::memcpy(&w, src + pos, sizeof(w));
+                            bitbuf |= w << bitcnt;
+                            pos += static_cast<size_t>((63 - bitcnt) >> 3);
+                            bitcnt |= 56;
+                        }
+                        const int llen = static_cast<int>(entry & 0xFFu);
+                        const int lextra = static_cast<int>((entry >> 8) & 0xFFu);
+                        const size_t length =
+                            static_cast<size_t>((entry >> 16) & 0xFFFu) +
+                            static_cast<size_t>((bitbuf >> llen) & ((uint64_t{1} << lextra) - 1u));
+                        const int ltotal = llen + lextra;
+                        bitbuf >>= ltotal;
+                        bitcnt -= ltotal;
+
+                        uint32_t de = dist.table[bitbuf & DistTable::kPrimaryMask];
+                        if (de & kDistFlagSubtable) [[unlikely]] {
+                            bitbuf >>= DistTable::kPrimaryBits;
+                            bitcnt -= DistTable::kPrimaryBits;
+                            const uint32_t dsub_off = (de >> 16) & 0x7FFFu;
+                            const uint32_t dsub_mask = (1u << (de & 0xFFu)) - 1u;
+                            de = dist.subtable[dsub_off + (bitbuf & dsub_mask)];
+                        }
+                        if (de == 0u) [[unlikely]] {
+                            bitbuf &= (uint64_t{1} << bitcnt) - 1u;
+                            commit();
+                            return InflateStatus::BadData;
+                        }
+                        const int dlen = static_cast<int>(de & 0xFFu);
+                        const int dextra = static_cast<int>((de >> 8) & 0xFFu);
+                        const size_t distance =
+                            static_cast<size_t>((de >> 16) & 0x7FFFu) +
+                            static_cast<size_t>((bitbuf >> dlen) & ((uint64_t{1} << dextra) - 1u));
+                        const int dtotal = dlen + dextra;
+                        bitbuf >>= dtotal;
+                        bitcnt -= dtotal;
+
+                        if (distance > out) [[unlikely]] {
+                            bitbuf &= (uint64_t{1} << bitcnt) - 1u;
+                            commit();
+                            return InflateStatus::BadData;
+                        }
+
+                        uint8_t* d = dst + out;
+                        const uint8_t* s = d - distance;
+                        out += length;
+                        if (distance >= 8u) [[likely]] {
+                            uint64_t v;
+                            std::memcpy(&v, s, 8);
+                            std::memcpy(d, &v, 8);
+                            if (length > 8u) {
+                                uint8_t* const end = d + length;
+                                d += 8;
+                                s += 8;
+                                do {
+                                    std::memcpy(&v, s, 8);
+                                    std::memcpy(d, &v, 8);
+                                    d += 8;
+                                    s += 8;
+                                } while (d < end);
+                            }
+                        } else if (distance == 1u) {
+                            if (length <= 16u) {
+                                const uint64_t fill = static_cast<uint64_t>(s[0]) * 0x0101010101010101ull;
+                                std::memcpy(d, &fill, 8);
+                                if (length > 8u) {
+                                    std::memcpy(d + 8, &fill, 8);
+                                }
+                            } else {
+                                std::memset(d, s[0], length);
+                            }
+                        } else if (distance == 2u) {
+                            uint16_t p16;
+                            std::memcpy(&p16, s, 2);
+                            const uint64_t fill = static_cast<uint64_t>(p16) * 0x0001000100010001ull;
+                            uint8_t* const end = d + length;
+                            do {
+                                std::memcpy(d, &fill, 8);
+                                d += 8;
+                            } while (d < end);
+                        } else if (distance == 4u) {
+                            uint32_t p32;
+                            std::memcpy(&p32, s, 4);
+                            const uint64_t fill =
+                                static_cast<uint64_t>(p32) | (static_cast<uint64_t>(p32) << 32);
+                            uint8_t* const end = d + length;
+                            do {
+                                std::memcpy(d, &fill, 8);
+                                d += 8;
+                            } while (d < end);
+                        } else {
+                            // distance in {3, 5, 6, 7}: seed >= 8 bytes of repeating pattern, then 8-byte copy.
+                            size_t step = distance;
+                            for (size_t k = 0; k < step; ++k) {
+                                d[k] = s[k];
+                            }
+                            while (step < 8u && step < length) {
+                                for (size_t k = 0; k < distance; ++k) {
+                                    d[step + k] = d[k];
+                                }
+                                step += distance;
+                            }
+                            if (step < length) {
+                                uint8_t* p = d + step;
+                                uint8_t* const end = d + length;
+                                const uint8_t* src_p = d;
+                                do {
+                                    uint64_t v;
+                                    std::memcpy(&v, src_p, 8);
+                                    std::memcpy(p, &v, 8);
+                                    p += 8;
+                                    src_p += 8;
+                                } while (p < end);
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (entry & kLitFlagEob) {
+                        const int ne = static_cast<int>(entry & 0xFFu);
+                        bitbuf >>= ne;
+                        bitcnt -= ne;
+                        bitbuf &= (uint64_t{1} << bitcnt) - 1u;
+                        commit();
+                        return InflateStatus::Ok;
+                    }
+
+                    // Invalid/unused Huffman code (entry == 0).
+                    bitbuf &= (uint64_t{1} << bitcnt) - 1u;
+                    commit();
+                    return InflateStatus::BadData;
+                }
+
+                // Clear any loaded bits above bitcnt before handing off to the exact tail loop.
+                if (bitcnt < 64) {
+                    bitbuf &= (uint64_t{1} << bitcnt) - 1u;
+                }
+            }
+        }
+
+        // Exact tail loop (handles final < 16 input bytes, final < 272 output bytes, truncation,
+        // exact buffer bounds without any write overshoot, and big-endian hosts).
         for (;;) {
-            if (bitcnt < LitTable::kFastBits) {
+            if (bitcnt < 15) {
                 refill();
             }
-            int sym;
-            const uint16_t le = lit.fast[bitbuf & LitTable::kFastMask];
-            const int llen = le & 15;
-            if (le != 0 && llen <= bitcnt) [[likely]] {
-                bitbuf >>= llen;
-                bitcnt -= llen;
-                sym = le >> 4;
+            uint32_t lentry = lit.table[bitbuf & LitLenTable::kPrimaryMask];
+            bool decoded_fast = false;
+            if (lentry != 0u) {
+                if (!(lentry & kLitFlagSubtable)) {
+                    const int nbits = static_cast<int>(lentry & 0xFFu);
+                    if (nbits <= bitcnt) [[likely]] {
+                        bitbuf >>= nbits;
+                        bitcnt -= nbits;
+                        decoded_fast = true;
+                    }
+                } else if (bitcnt > LitLenTable::kPrimaryBits) {
+                    const uint32_t sub_off = (lentry >> 16) & 0xFFFu;
+                    const uint32_t sub_mask = (1u << (lentry & 0xFFu)) - 1u;
+                    const uint32_t sub_e =
+                        lit.subtable[sub_off + ((bitbuf >> LitLenTable::kPrimaryBits) & sub_mask)];
+                    const int sub_bits = static_cast<int>(sub_e & 0xFFu);
+                    const int total_bits = LitLenTable::kPrimaryBits + sub_bits;
+                    if (sub_e != 0u && total_bits <= bitcnt) {
+                        bitbuf >>= total_bits;
+                        bitcnt -= total_bits;
+                        lentry = sub_e;
+                        decoded_fast = true;
+                    }
+                }
+            }
+
+            size_t length_base = 0;
+            int lextra = 0;
+            if (decoded_fast) {
+                if (lentry & kLitFlagLiteral) [[likely]] {
+                    if (out == cap) [[unlikely]] {
+                        commit();
+                        return InflateStatus::OutputTooSmall;
+                    }
+                    dst[out++] = static_cast<uint8_t>(lentry >> 16);
+                    continue;
+                }
+                if (lentry & kLitFlagEob) {
+                    commit();
+                    return InflateStatus::Ok;
+                }
+                length_base = static_cast<size_t>((lentry >> 16) & 0xFFFu);
+                lextra = static_cast<int>((lentry >> 8) & 0xFFu);
             } else {
-                sym = decode_slow(lit);
+                const int sym = decode_slow(lit);
                 if (sym < 0) {
                     commit();
                     return sym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
                 }
-            }
-
-            if (sym < 256) [[likely]] {
-                if (out == cap) [[unlikely]] {
-                    commit();
-                    return InflateStatus::OutputTooSmall;
+                if (sym < 256) {
+                    if (out == cap) [[unlikely]] {
+                        commit();
+                        return InflateStatus::OutputTooSmall;
+                    }
+                    dst[out++] = static_cast<uint8_t>(sym);
+                    continue;
                 }
-                dst[out++] = static_cast<uint8_t>(sym);
-                continue;
-            }
-            if (sym == 256) [[unlikely]] {
-                commit();
-                return InflateStatus::Ok;
-            }
-            sym -= 257;
-            if (sym >= 29) [[unlikely]] {
-                commit();
-                return InflateStatus::BadData;
+                if (sym == 256) {
+                    commit();
+                    return InflateStatus::Ok;
+                }
+                const int lidx = sym - 257;
+                if (lidx >= 29) [[unlikely]] {
+                    commit();
+                    return InflateStatus::BadData;
+                }
+                length_base = kLengthBase[lidx];
+                lextra = kLengthExtra[lidx];
             }
 
-            // One refill guarantees >= 56 bits when pos + 8 <= len, covering length extra (<=5),
-            // distance fast lookup (<=9), and distance extra (<=13) without another refill.
-            if (bitcnt < 27) {
+            if (bitcnt < 28) {
                 refill();
             }
-            const int lextra = kLengthExtra[sym];
             if (bitcnt < lextra) [[unlikely]] {
                 commit();
                 return InflateStatus::Truncated;
             }
-            const size_t length = kLengthBase[sym] + static_cast<size_t>(bitbuf & ((uint64_t{1} << lextra) - 1u));
+            const size_t length = length_base + static_cast<size_t>(bitbuf & ((uint64_t{1} << lextra) - 1u));
             bitbuf >>= lextra;
             bitcnt -= lextra;
 
-            int dsym;
-            const uint16_t de = dist.fast[bitbuf & DistTable::kFastMask];
-            const int dlen = de & 15;
-            if (de != 0 && dlen <= bitcnt) [[likely]] {
-                bitbuf >>= dlen;
-                bitcnt -= dlen;
-                dsym = de >> 4;
+            if (bitcnt < 15) {
+                refill();
+            }
+            uint32_t dentry = dist.table[bitbuf & DistTable::kPrimaryMask];
+            bool dist_fast = false;
+            if (dentry != 0u) {
+                if (!(dentry & kDistFlagSubtable)) {
+                    const int dlen = static_cast<int>(dentry & 0xFFu);
+                    if (dlen <= bitcnt) [[likely]] {
+                        bitbuf >>= dlen;
+                        bitcnt -= dlen;
+                        dist_fast = true;
+                    }
+                } else if (bitcnt > DistTable::kPrimaryBits) {
+                    const uint32_t dsub_off = (dentry >> 16) & 0x7FFFu;
+                    const uint32_t dsub_mask = (1u << (dentry & 0xFFu)) - 1u;
+                    const uint32_t sub_de =
+                        dist.subtable[dsub_off + ((bitbuf >> DistTable::kPrimaryBits) & dsub_mask)];
+                    const int dsub_bits = static_cast<int>(sub_de & 0xFFu);
+                    const int total_dbits = DistTable::kPrimaryBits + dsub_bits;
+                    if (sub_de != 0u && total_dbits <= bitcnt) {
+                        bitbuf >>= total_dbits;
+                        bitcnt -= total_dbits;
+                        dentry = sub_de;
+                        dist_fast = true;
+                    }
+                }
+            }
+
+            size_t dist_base = 0;
+            int dextra = 0;
+            if (dist_fast) {
+                dist_base = static_cast<size_t>((dentry >> 16) & 0x7FFFu);
+                dextra = static_cast<int>((dentry >> 8) & 0xFFu);
             } else {
-                dsym = decode_slow(dist);
+                const int dsym = decode_slow(dist);
                 if (dsym < 0) {
                     commit();
                     return dsym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
                 }
-            }
-            if (dsym >= 30) [[unlikely]] {
-                commit();
-                return InflateStatus::BadData;
+                if (dsym >= 30) [[unlikely]] {
+                    commit();
+                    return InflateStatus::BadData;
+                }
+                dist_base = kDistBase[dsym];
+                dextra = kDistExtra[dsym];
             }
 
-            const int dextra = kDistExtra[dsym];
             if (bitcnt < dextra) {
                 refill();
                 if (bitcnt < dextra) [[unlikely]] {
@@ -702,7 +1195,7 @@ private:
                     return InflateStatus::Truncated;
                 }
             }
-            const size_t distance = kDistBase[dsym] + static_cast<size_t>(bitbuf & ((uint64_t{1} << dextra) - 1u));
+            const size_t distance = dist_base + static_cast<size_t>(bitbuf & ((uint64_t{1} << dextra) - 1u));
             bitbuf >>= dextra;
             bitcnt -= dextra;
 
@@ -747,7 +1240,7 @@ private:
 
     InflateStatus fixed() {
         static const auto tables = [] {
-            std::pair<HuffmanTable<10, 288>, HuffmanTable<9, 32>> t{};
+            std::pair<LitLenTable, DistTable> t{};
             uint8_t lengths[288];
             int i = 0;
             for (; i < 144; ++i) lengths[i] = 8;
@@ -1454,7 +1947,7 @@ public:
 
     DStorageQueue(const DStorageQueueDesc& desc, std::string name) : desc_(desc), name_(std::move(name)) {
         capacity_ = desc.capacity;
-        const size_t initial_reserve = std::min<size_t>(capacity_, 64u);
+        const size_t initial_reserve = std::min<size_t>(capacity_, kHttpfsDefaultMaxBatchRequests);
         pending_.reserve(initial_reserve);
         batch_.reserve(initial_reserve);
         counters().live_queues.fetch_add(1, std::memory_order_relaxed);
@@ -1779,8 +2272,8 @@ uint32_t Scheduler::effective_worker_limit_locked(bool allow_burst) const noexce
             std::min<size_t>(burst_cap, threads_.size() + static_cast<size_t>(headroom)));
         allowed = std::min(allowed, max_by_runtime);
     }
-    // Preserve Chrome's 64-pthread wall using live guest + runtime thread counts so burst workers
-    // only scale above `base` when total Wasm64-equivalent threads stay strictly below 60.
+    // Preserve Chrome's 64-pthread browser-parity ceiling using live guest + runtime thread counts
+    // so burst workers only scale above `base` while total Wasm64-equivalent threads stay <= 64.
     const uint32_t live_guest = playgta6::os::win32::live_guest_thread_count();
     const uint32_t total_wasm =
         playgta6::os::exact_wasm_equivalent_threads(live_guest) + pending_spawns_;
@@ -1811,7 +2304,7 @@ com::Ref<DStorageQueue> Scheduler::pop_ready_locked() {
         return q;
     }
     const size_t n = ready_.size();
-    const size_t max_reqs = counters().max_batch_requests.load(std::memory_order_relaxed);
+    const size_t max_reqs = effective_max_batch_requests();
     int8_t best_prio = std::numeric_limits<int8_t>::min();
     for (size_t i = 0; i < n; ++i) {
         best_prio = std::max(best_prio, ready_.at(i)->priority());
@@ -2164,8 +2657,8 @@ void Scheduler::shutdown() {
 bool DStorageQueue::run_batch(HostReader& reader) {
     std::vector<Item>& batch = batch_;
     batch.clear();
-    const size_t max_reqs = counters().max_batch_requests.load(std::memory_order_relaxed);
-    const uint64_t max_bytes = counters().max_batch_source_bytes.load(std::memory_order_relaxed);
+    const size_t max_reqs = effective_max_batch_requests();
+    const uint64_t max_bytes = effective_max_batch_source_bytes();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         size_t req_count = 0u;
@@ -2500,8 +2993,16 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
         const size_t httpfs_payload_cap = httpfs_client != nullptr ? httpfs_client->payload_capacity() : 0u;
         uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
         if (!counters().max_gap_explicit.load(std::memory_order_relaxed) && httpfs_client != nullptr) {
-            max_gap = std::clamp<uint64_t>(static_cast<uint64_t>(httpfs_payload_cap) / 4ull,
-                                           kMinHttpfsAdaptiveMaxGapBytes, kMaxHttpfsAdaptiveMaxGapBytes);
+#ifdef __EMSCRIPTEN__
+            // Under Wasm64 HTTPFS, allow gaps up to 512 KiB (payload_cap / 2, clamped to
+            // [64 KiB, 512 KiB]) so both 1 MiB SAB mailboxes and 4 MiB ScopedWin32HttpfsBridge
+            // coalesce nearby archive ranges instead of fragmenting into tiny range reads.
+            const uint64_t scaled_gap = static_cast<uint64_t>(httpfs_payload_cap) / 2ull;
+#else
+            const uint64_t scaled_gap = static_cast<uint64_t>(httpfs_payload_cap) / 4ull;
+#endif
+            max_gap = std::clamp<uint64_t>(scaled_gap, kMinHttpfsAdaptiveMaxGapBytes,
+                                           kMaxHttpfsAdaptiveMaxGapBytes);
         }
         const uint64_t max_span = std::min(counters().max_span.load(std::memory_order_relaxed),
                                            counters().staging_size.load(std::memory_order_relaxed));
@@ -2981,8 +3482,10 @@ void set_dstorage_burst_worker_threads(uint32_t max_total_workers, uint32_t runt
 void set_dstorage_batch_limits(size_t max_requests, uint64_t max_source_bytes) {
     counters().max_batch_requests.store(max_requests != 0u ? max_requests : kDefaultMaxBatchRequests,
                                         std::memory_order_relaxed);
+    counters().max_batch_requests_explicit.store(max_requests != 0u, std::memory_order_relaxed);
     counters().max_batch_source_bytes.store(
         max_source_bytes != 0u ? max_source_bytes : kDefaultMaxBatchSourceBytes, std::memory_order_relaxed);
+    counters().max_batch_source_bytes_explicit.store(max_source_bytes != 0u, std::memory_order_relaxed);
 }
 
 void dstorage_parallel_for_tests(size_t count, void (*fn)(size_t index)) {
@@ -3061,7 +3564,9 @@ void reset_xbox_scarlett_guest() {
     c.burst_worker_limit = kDefaultBurstWorkerLimit;
     c.burst_runtime_thread_ceiling = kDefaultBurstRuntimeThreadCeiling;
     c.max_batch_requests = kDefaultMaxBatchRequests;
+    c.max_batch_requests_explicit = false;
     c.max_batch_source_bytes = kDefaultMaxBatchSourceBytes;
+    c.max_batch_source_bytes_explicit = false;
     c.max_gap = kDefaultMaxGapBytes;
     c.max_gap_explicit = false;
     c.max_span = 4 * 1024 * 1024;

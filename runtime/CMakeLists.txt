@@ -762,6 +762,10 @@ else()
     target_link_libraries(test_wasm_boot PRIVATE playgta6_core)
     add_test(NAME test_wasm_boot COMMAND test_wasm_boot)
 
+    add_executable(test_dstorage_inflater_fast tests/test_dstorage_inflater_fast.cpp)
+    target_link_libraries(test_dstorage_inflater_fast PRIVATE playgta6_core)
+    add_test(NAME test_dstorage_inflater_fast COMMAND test_dstorage_inflater_fast)
+
     add_executable(test_httpfs_pgim_reader ../tests/test_httpfs_pgim_reader.cpp)
     target_link_libraries(test_httpfs_pgim_reader PRIVATE playgta6_core)
     add_test(NAME playgta6_httpfs_pgim_reader_tests COMMAND test_httpfs_pgim_reader)
