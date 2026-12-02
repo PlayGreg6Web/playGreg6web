@@ -191,7 +191,7 @@
       '        vec2<f32>(3.0, -1.0),',
       '        vec2<f32>(-1.0, 3.0),',
       '    );',
-      '    let p = positions[vertex_index % 3u];',
+      '    let p = positions[vertex_index];',
       '    return vec4<f32>(p, 0.0, 1.0);',
       '}',
       '',

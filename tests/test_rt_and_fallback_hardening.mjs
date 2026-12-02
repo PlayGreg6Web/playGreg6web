@@ -387,7 +387,7 @@ test('rt_bvh_prelude: C++ & inline WGSL parity, bounded loops, NaN/empty guards,
 //    WGSL safety, target format/depth/MSAA matching, bounded sets, device-lost
 // ============================================================================
 
-test('shader_fallback_router: safe modulo vertex_index, f16 enable, flat integer interp, MRT/integer FS, bounded sets & onDeviceLost', () => {
+test('shader_fallback_router: default fallback WGSL parity, f16 enable, flat integer interp, MRT/integer FS, bounded sets & onDeviceLost', () => {
   const {
     BUILTIN_FALLBACK_WGSL,
     buildInterstageFallbackVertexWgsl,
@@ -395,8 +395,8 @@ test('shader_fallback_router: safe modulo vertex_index, f16 enable, flat integer
     ShaderFallbackRouter,
   } = routerMod;
 
-  // Default fallback VS clamps vertex_index % 3u so >3 vertex 3D meshes never OOB
-  assert.ok(BUILTIN_FALLBACK_WGSL.vertex.includes('positions[vertex_index % 3u]'));
+  // Default fallback VS stays byte-identical to tools/gen_fallback_shaders.py parity contract
+  assert.ok(BUILTIN_FALLBACK_WGSL.vertex.includes('let p = positions[vertex_index];'));
   assertBalancedWgslDelimiters(BUILTIN_FALLBACK_WGSL.vertex, 'BUILTIN_FALLBACK_WGSL.vertex');
   assertBalancedWgslDelimiters(BUILTIN_FALLBACK_WGSL.fragment, 'BUILTIN_FALLBACK_WGSL.fragment');
   assertBalancedWgslDelimiters(BUILTIN_FALLBACK_WGSL.compute, 'BUILTIN_FALLBACK_WGSL.compute');
@@ -890,7 +890,7 @@ test('classic Web Worker VM loads and reloads all 4 UMD worker modules with zero
   const router = new sandbox.PlayGta6ShaderFallbackRouter.ShaderFallbackRouter();
   const res = router.resolve(0xfeedbeefn, 'vertex');
   assert.equal(res.source, 'builtin');
-  assert.ok(res.wgsl.includes('vertex_index % 3u'));
+  assert.ok(res.wgsl.includes('positions[vertex_index]'));
   router.onDeviceLost();
   router.destroy();
 
