@@ -5108,6 +5108,278 @@ console.log(JSON.stringify({
             self.assertEqual(res["terminated"], 2, f"variant {idx}: {res}")
             self.assertEqual(res["freedLen"], 6, f"variant {idx}: {res}")
 
+    def test_optimize_split_runtime_js_cmd_loaded_numeric_3_removes_listeners_and_prevents_double_decrement(
+        self,
+    ) -> None:
+        """Emscripten 7.0.1 numeric CMD_LOADED = 3 settles _onLoadMsg, removes listeners, and prevents error double-decrement."""
+        em701_numeric_js = r"""
+const CMD_LOAD = 1;
+const CMD_RUN = 2;
+const CMD_LOADED = 3;
+var PThread = {
+  loadWasmModuleToWorker: worker => new Promise(onFinishedLoading => {
+    worker.onmessage = e => {
+      var d = e.data;
+      switch (d.cmd) {
+        case CMD_LOADED:
+          onFinishedLoading(worker);
+          break;
+      }
+    };
+    worker.postMessage({ cmd: CMD_LOAD, wasmMemory: {} });
+  }),
+};
+"""
+        patched, status = bgw.optimize_split_runtime_js(
+            em701_numeric_js,
+            max_concurrent_pthread_loads=1,
+            max_idle_pthread_workers=0,
+        )
+        self.assertTrue(status["pthread_cmd_load_throttle"])
+        self.assertTrue(status["pthread_cmd_loaded_dispatch"])
+        self._run_node_check(patched)
+
+        harness = patched + r"""
+(async () => {
+  function makeEventWorker(id) {
+    const listeners = { error: [], message: [] };
+    const captured = { error: [], message: [] };
+    let removedErrorCount = 0;
+    let removedMessageCount = 0;
+    const posted = [];
+    return {
+      id,
+      onmessage: null,
+      listeners,
+      captured,
+      posted,
+      get removedErrorCount() { return removedErrorCount; },
+      get removedMessageCount() { return removedMessageCount; },
+      addEventListener(type, fn) {
+        if (!listeners[type]) listeners[type] = [];
+        if (!captured[type]) captured[type] = [];
+        listeners[type].push(fn);
+        captured[type].push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners[type]) return;
+        const idx = listeners[type].indexOf(fn);
+        if (idx !== -1) {
+          listeners[type].splice(idx, 1);
+          if (type === 'error') removedErrorCount++;
+          if (type === 'message') removedMessageCount++;
+        }
+      },
+      postMessage(msg) {
+        posted.push(msg);
+      },
+      emitMessage(data) {
+        const ev = { data };
+        if (typeof this.onmessage === 'function') this.onmessage(ev);
+        for (const fn of listeners.message.slice()) fn(ev);
+      },
+      emitError(err) {
+        const ev = err || { message: 'boom' };
+        for (const fn of listeners.error.slice()) fn(ev);
+      },
+    };
+  }
+
+  const w0 = makeEventWorker(0);
+  const w1 = makeEventWorker(1);
+  const w2 = makeEventWorker(2);
+
+  const p0 = PThread.loadWasmModuleToWorker(w0);
+  const p1 = PThread.loadWasmModuleToWorker(w1);
+  const p2 = PThread.loadWasmModuleToWorker(w2);
+
+  const beforeW0Loaded = {
+    activeLoads: PThread._activeLoads,
+    queueLen: PThread._loadQueue.length,
+    w0InFlight: Boolean(w0.__pg6LoadInFlight),
+    w0ErrListeners: w0.listeners.error.length,
+    w0MsgListeners: w0.listeners.message.length,
+    w1Posted: w1.posted.length,
+    w2Posted: w2.posted.length,
+  };
+
+  // Deliver Emscripten 7.0.1 numeric CMD_LOADED = 3 on w0.
+  w0.emitMessage({ cmd: 3 });
+  await p0;
+
+  const afterW0Loaded = {
+    activeLoads: PThread._activeLoads,
+    queueLen: PThread._loadQueue.length,
+    w0InFlight: Boolean(w0.__pg6LoadInFlight),
+    w0ErrListeners: w0.listeners.error.length,
+    w0MsgListeners: w0.listeners.message.length,
+    w0RemovedErr: w0.removedErrorCount,
+    w0RemovedMsg: w0.removedMessageCount,
+    w1Posted: w1.posted.length,
+    w1InFlight: Boolean(w1.__pg6LoadInFlight),
+    w2Posted: w2.posted.length,
+  };
+
+  // A later 'error' event on already-loaded w0 (and even a direct call to the saved _onLoadErr
+  // closure) MUST NOT double-decrement PThread._activeLoads or prematurely dispatch w2.
+  w0.emitError({ message: 'late runtime error' });
+  for (const savedErrFn of w0.captured.error) {
+    savedErrFn({ message: 'direct _onLoadErr call after settle' });
+  }
+
+  const afterLateW0Error = {
+    activeLoads: PThread._activeLoads,
+    queueLen: PThread._loadQueue.length,
+    w2Posted: w2.posted.length,
+  };
+
+  // If w1 fails BEFORE CMD_LOADED, _onLoadErr settles it, removes both listeners, and dispatches w2.
+  w1.emitError({ message: 'w1 load failed' });
+
+  const afterW1LoadError = {
+    activeLoads: PThread._activeLoads,
+    queueLen: PThread._loadQueue.length,
+    w1InFlight: Boolean(w1.__pg6LoadInFlight),
+    w1ErrListeners: w1.listeners.error.length,
+    w1MsgListeners: w1.listeners.message.length,
+    w2Posted: w2.posted.length,
+  };
+
+  // Complete w2 with numeric { cmd: 3 } and verify clean final state.
+  w2.emitMessage({ cmd: 3 });
+  await p2;
+
+  const finalState = {
+    activeLoads: PThread._activeLoads,
+    queueLen: PThread._loadQueue.length,
+    w2InFlight: Boolean(w2.__pg6LoadInFlight),
+    w2ErrListeners: w2.listeners.error.length,
+    w2MsgListeners: w2.listeners.message.length,
+    w2RemovedErr: w2.removedErrorCount,
+    w2RemovedMsg: w2.removedMessageCount,
+  };
+
+  console.log(JSON.stringify({
+    beforeW0Loaded,
+    afterW0Loaded,
+    afterLateW0Error,
+    afterW1LoadError,
+    finalState,
+  }));
+})();
+"""
+        res = self._run_node_script(harness)
+        self.assertEqual(
+            res["beforeW0Loaded"],
+            {
+                "activeLoads": 1,
+                "queueLen": 2,
+                "w0InFlight": True,
+                "w0ErrListeners": 1,
+                "w0MsgListeners": 1,
+                "w1Posted": 0,
+                "w2Posted": 0,
+            },
+        )
+        self.assertEqual(
+            res["afterW0Loaded"],
+            {
+                "activeLoads": 1,
+                "queueLen": 1,
+                "w0InFlight": False,
+                "w0ErrListeners": 0,
+                "w0MsgListeners": 0,
+                "w0RemovedErr": 1,
+                "w0RemovedMsg": 1,
+                "w1Posted": 1,
+                "w1InFlight": True,
+                "w2Posted": 0,
+            },
+        )
+        self.assertEqual(
+            res["afterLateW0Error"],
+            {
+                "activeLoads": 1,
+                "queueLen": 1,
+                "w2Posted": 0,
+            },
+        )
+        self.assertEqual(
+            res["afterW1LoadError"],
+            {
+                "activeLoads": 1,
+                "queueLen": 0,
+                "w1InFlight": False,
+                "w1ErrListeners": 0,
+                "w1MsgListeners": 0,
+                "w2Posted": 1,
+            },
+        )
+        self.assertEqual(
+            res["finalState"],
+            {
+                "activeLoads": 0,
+                "queueLen": 0,
+                "w2InFlight": False,
+                "w2ErrListeners": 0,
+                "w2MsgListeners": 0,
+                "w2RemovedErr": 1,
+                "w2RemovedMsg": 1,
+            },
+        )
+
+        # Also verify `{ cmd: 3 }` settles cleanly even when `CMD_LOADED` is NOT declared in scope.
+        no_const_js = r"""
+var PThread = {
+  loadWasmModuleToWorker(w) {
+    w.onmessage = (e) => {
+      if (e.data.cmd === 'loaded') {
+        w.done = true;
+      }
+    };
+    w.postMessage({ cmd: 'load' });
+  }
+};
+"""
+        patched_no_const, status_no_const = bgw.optimize_split_runtime_js(
+            no_const_js,
+            max_concurrent_pthread_loads=1,
+            max_idle_pthread_workers=0,
+        )
+        self.assertTrue(status_no_const["pthread_cmd_load_throttle"])
+        self._run_node_check(patched_no_const)
+        res_no_const = self._run_node_script(
+            patched_no_const
+            + r"""
+const listeners = { error: [], message: [] };
+const savedErrors = [];
+const w = {
+  onmessage: null,
+  addEventListener(t, fn) { listeners[t].push(fn); if (t === 'error') savedErrors.push(fn); },
+  removeEventListener(t, fn) {
+    const i = listeners[t].indexOf(fn);
+    if (i !== -1) listeners[t].splice(i, 1);
+  },
+  postMessage() {},
+};
+PThread.loadWasmModuleToWorker(w);
+for (const fn of listeners.message.slice()) fn({ data: { cmd: 3 } });
+const activeAfterMsg = PThread._activeLoads;
+for (const fn of savedErrors) fn({ message: 'late error' });
+console.log(JSON.stringify({
+  errListeners: listeners.error.length,
+  msgListeners: listeners.message.length,
+  inFlight: Boolean(w.__pg6LoadInFlight),
+  activeAfterMsg,
+  activeAfterLateErr: PThread._activeLoads,
+}));
+"""
+        )
+        self.assertEqual(res_no_const["errListeners"], 0)
+        self.assertEqual(res_no_const["msgListeners"], 0)
+        self.assertFalse(res_no_const["inFlight"])
+        self.assertEqual(res_no_const["activeAfterLateErr"], res_no_const["activeAfterMsg"])
+
 
 class TestContiguousSplitBucketing(unittest.TestCase):
     """R35: Contiguous VA-order split-module bucketing (--split-strategy contiguous)."""
