@@ -1006,6 +1006,8 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         0x0D => "ds_write_b32",
         0x0E => "ds_write2_b32",
         0x0F => "ds_write2st64_b32",
+        0x14 => "ds_nop",
+        0x15 => "ds_add_f32",
         0x1E => "ds_write_b8",
         0x1F => "ds_write_b16",
         0x20 => "ds_add_rtn_u32",
@@ -1031,8 +1033,25 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         0x3A => "ds_read_u8",
         0x3B => "ds_read_i16",
         0x3C => "ds_read_u16",
+        0x3E => "ds_append",
+        0x3F => "ds_ordered_count",
         0x4D => "ds_write_b64",
+        0x4E => "ds_write2_b64",
+        0x4F => "ds_write2st64_b64",
+        0x55 => "ds_add_rtn_f32",
         0x76 => "ds_read_b64",
+        0x77 => "ds_read2_b64",
+        0x78 => "ds_read2st64_b64",
+        0xA0 => "ds_write_b8_d16_hi",
+        0xA1 => "ds_write_b16_d16_hi",
+        0xA2 => "ds_read_u8_d16",
+        0xA3 => "ds_read_u8_d16_hi",
+        0xA4 => "ds_read_i8_d16",
+        0xA5 => "ds_read_i8_d16_hi",
+        0xA6 => "ds_read_u16_d16",
+        0xA7 => "ds_read_u16_d16_hi",
+        0xB0 => "ds_write_addtid_b32",
+        0xB1 => "ds_read_addtid_b32",
         // 0xB2 / 0xB3 are the canonical GFX10.3 opcodes for `ds_permute_b32` / `ds_bpermute_b32`;
         // 0xB6 / 0xB5 are kept as backwards-compatible aliases.
         0xB2 | 0xB6 => "ds_permute_b32",
@@ -1081,6 +1100,42 @@ mod tests {
         for &(op, name, srcs, is_b) in expected {
             assert_eq!(vop3_info(op), (name.to_string(), srcs, is_b), "op {op:#05x}");
             assert_eq!(vop3_meta(op), (srcs, is_b), "meta {op:#05x}");
+        }
+    }
+
+    #[test]
+    fn ds_gfx10_wave2_opcodes_decode_exact_mnemonics() {
+        let expected: &[(u8, &str)] = &[
+            (0x05, "ds_min_i32"),
+            (0x06, "ds_max_i32"),
+            (0x07, "ds_min_u32"),
+            (0x08, "ds_max_u32"),
+            (0x14, "ds_nop"),
+            (0x15, "ds_add_f32"),
+            (0x25, "ds_min_rtn_i32"),
+            (0x26, "ds_max_rtn_i32"),
+            (0x27, "ds_min_rtn_u32"),
+            (0x28, "ds_max_rtn_u32"),
+            (0x3E, "ds_append"),
+            (0x3F, "ds_ordered_count"),
+            (0x4E, "ds_write2_b64"),
+            (0x4F, "ds_write2st64_b64"),
+            (0x55, "ds_add_rtn_f32"),
+            (0x77, "ds_read2_b64"),
+            (0x78, "ds_read2st64_b64"),
+            (0xA0, "ds_write_b8_d16_hi"),
+            (0xA1, "ds_write_b16_d16_hi"),
+            (0xA2, "ds_read_u8_d16"),
+            (0xA3, "ds_read_u8_d16_hi"),
+            (0xA4, "ds_read_i8_d16"),
+            (0xA5, "ds_read_i8_d16_hi"),
+            (0xA6, "ds_read_u16_d16"),
+            (0xA7, "ds_read_u16_d16_hi"),
+            (0xB0, "ds_write_addtid_b32"),
+            (0xB1, "ds_read_addtid_b32"),
+        ];
+        for &(op, name) in expected {
+            assert_eq!(ds_mnemonic(op), name, "DS op {op:#04x}");
         }
     }
 }

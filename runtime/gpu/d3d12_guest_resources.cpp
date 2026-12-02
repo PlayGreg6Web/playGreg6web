@@ -1170,58 +1170,53 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     uint64_t fast_size = 0;
     os::WriteCursor fast_cursor{};
     {
-        ReadbackOwned owned{};
-        bool is_owned = false;
-        {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::mutex> lock(tracked_textures_mutex_);
+        if (!readback_owned_.empty()) {
             const auto ro = readback_owned_.find(resource_id);
             if (ro != readback_owned_.end()) {
-                is_owned = true;
-                owned = ro->second;
-            }
-        }
-        if (is_owned) {
-            if (!owned.valid) {
-                return false;  // the first read-back is still in flight
-            }
-            count_work(Work::TextureSyncOwnedChecks);
-            const void* host = com::guest_to_host(owned.va, owned.bytes);
-            if (host != nullptr) {
-                // No page written since the last take before a matching hash: still the same bytes, no
-                // hash. Otherwise hash; on a match the cursor of this take (made before the hash) is kept.
-                os::WriteCursor cursor = owned.cursor;
-                cursor.peek_watch = true;
-                thread_local std::vector<uint64_t> owned_pages;
-                owned_pages.clear();
-                const bool tracked = os::take_written_pages(host, owned.bytes, &cursor, &owned_pages);
-                const bool unwritten = tracked && owned.cursor_primed && owned_pages.empty();
-                if (unwritten || content_hash(host, owned.bytes) == owned.hash) {
-                    if (unwritten) {
-                        count_work(Work::TextureSyncOwnedHashSkips);
+                const ReadbackOwned owned = ro->second;
+                lock.unlock();
+                if (!owned.valid) {
+                    return false;  // the first read-back is still in flight
+                }
+                count_work(Work::TextureSyncOwnedChecks);
+                const void* host = com::guest_to_host(owned.va, owned.bytes);
+                if (host != nullptr) {
+                    // No page written since the last take before a matching hash: still the same bytes, no
+                    // hash. Otherwise hash; on a match the cursor of this take (made before the hash) is kept.
+                    os::WriteCursor cursor = owned.cursor;
+                    cursor.peek_watch = true;
+                    thread_local std::vector<uint64_t> owned_pages;
+                    owned_pages.clear();
+                    const bool tracked = os::take_written_pages(host, owned.bytes, &cursor, &owned_pages);
+                    const bool unwritten = tracked && owned.cursor_primed && owned_pages.empty();
+                    if (unwritten || content_hash(host, owned.bytes) == owned.hash) {
+                        if (unwritten) {
+                            count_work(Work::TextureSyncOwnedHashSkips);
+                        }
+                        lock.lock();
+                        const auto ro2 = readback_owned_.find(resource_id);
+                        // Only onto the same re-tile's entry (an older cursor would only report more).
+                        if (ro2 != readback_owned_.end() && ro2->second.valid && ro2->second.hash == owned.hash &&
+                            ro2->second.va == owned.va && ro2->second.bytes == owned.bytes) {
+                            ro2->second.cursor = cursor;
+                            ro2->second.cursor_primed = tracked;
+                        }
+                        return false;  // still the bytes our own re-tile wrote: the GPU copy is current
                     }
-                    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-                    const auto ro = readback_owned_.find(resource_id);
-                    // Only onto the same re-tile's entry (an older cursor would only report more).
-                    if (ro != readback_owned_.end() && ro->second.valid && ro->second.hash == owned.hash &&
-                        ro->second.va == owned.va && ro->second.bytes == owned.bytes) {
-                        ro->second.cursor = cursor;
-                        ro->second.cursor_primed = tracked;
-                    }
-                    return false;  // still the bytes our own re-tile wrote: the GPU copy is current
+                }
+                // A genuine guest write since the re-tile: the guest owns the texels again.
+                lock.lock();
+                readback_owned_.erase(resource_id);
+                if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
+                    it->second.window_dirty = true;
+                    it->second.window_checked = false;
+                    it->second.view_checked = false;
+                    it->second.last_upload_hash = 0;
                 }
             }
-            // A genuine guest write since the re-tile: the guest owns the texels again.
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-            readback_owned_.erase(resource_id);
-            if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-                it->second.window_dirty = true;
-                it->second.window_checked = false;
-                it->second.view_checked = false;
-                it->second.last_upload_hash = 0;
-            }
         }
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-        if (copy_destinations_.count(resource_id) != 0) {
+        if (!copy_destinations_.empty() && copy_destinations_.count(resource_id) != 0) {
             return false;  // a recorded copy defines the texels (note_texture_copy_destination)
         }
         const auto it = tracked_textures_.find(resource_id);
@@ -1420,7 +1415,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             tmp.Dimension = tt.dimension;
             tmp.Width = w;
             tmp.Height = h;
-            tmp.DepthOrArraySize = static_cast<uint16_t>(std::min<uint32_t>(d, 0xFFFFu));
+            tmp.DepthOrArraySize = static_cast<uint16_t>(
+                std::min<uint32_t>(tt.dimension == ResourceDimension::Texture3D ? d : layers, 0xFFFFu));
             tmp.MipLevels = 1;
             tmp.Format = tt.dxgi_format;
             tmp.SampleCount = 1;
@@ -2416,6 +2412,32 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
             }
         }
     }
+}
+
+void Device::reset_evicted_texture_upload_state(uint32_t resource_id) {
+    if (resource_id == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+    const auto it = tracked_textures_.find(resource_id);
+    if (it == tracked_textures_.end()) {
+        return;
+    }
+    TrackedTexture& tt = it->second;
+    if (!tt.evictable_placed || tt.host_evicted) {
+        return;
+    }
+    tt.host_evicted = true;
+    tt.ever_uploaded = false;
+    tt.last_upload_hash = 0;
+    tt.cap_floor_applied = 0;
+    tt.synced_submission = 0;
+    tt.subresource_hashes.clear();
+    tt.subresource_bands.clear();
+    tt.window_checked = false;
+    tt.window_dirty = true;
+    tt.streaming_full_frames = 0;
+    tt.view_checked = false;
 }
 
 bool Device::reclaim_texture_budget_after_materialize(MaterializedIds& materialized, bool flush_now) {
@@ -4513,7 +4535,7 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
                        [ids](uint32_t id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); }),
         storage_relocation_buffers_.end());
     {
-        std::lock_guard<std::mutex> id_lock(storage_home_ids_mutex_);
+        std::unique_lock<std::shared_mutex> id_lock(storage_home_ids_mutex_);
         for (const uint32_t id : ids) {
             storage_home_ids_.erase(id);
         }
@@ -4532,12 +4554,12 @@ size_t Device::relocated_storage_chunk_count() const {
 }
 
 bool Device::storage_relocation_home(uint32_t buffer_id) const {
-    std::lock_guard<std::mutex> lock(storage_home_ids_mutex_);
+    std::shared_lock<std::shared_mutex> lock(storage_home_ids_mutex_);
     return storage_home_ids_.count(buffer_id) != 0;
 }
 
 void Device::note_storage_home_buffer(uint32_t buffer_id, bool live) {
-    std::lock_guard<std::mutex> lock(storage_home_ids_mutex_);
+    std::unique_lock<std::shared_mutex> lock(storage_home_ids_mutex_);
     if (live) {
         storage_home_ids_.insert(buffer_id);
     } else {
@@ -5052,12 +5074,16 @@ bool Resource::initialize() {
             info.depth_stencil = depth || bridge::is_depth_stencil_dxgi_format(info.format);
             info.created_format = create_format;
             const DxgiFormatLayout bl = dxgi_format_layout(desc_.Format);
+            const DxgiFormatLayout host_bl = wgpu_format_block_layout(create_format);
+            const DxgiFormatLayout& budget_bl = (host_bl.known && host_bl.block_bytes != 0) ? host_bl : bl;
             bool evictable_placed = false;
-            if (bl.known && bl.block_bytes != 0) {
+            if (budget_bl.known && budget_bl.block_bytes != 0) {
                 const bool is3d = desc_.Dimension == ResourceDimension::Texture3D;
+                const uint64_t samples = std::max<uint64_t>(p.sample_count, 1u);
                 budget_bytes_ = texture_chain_bytes(p.width, p.height, is3d ? p.depth_or_layers : 1u, mips_,
-                                                    bl.block_width, bl.block_height, bl.block_bytes, 0u,
-                                                    is3d ? 1u : p.depth_or_layers);
+                                                    budget_bl.block_width, budget_bl.block_height,
+                                                    budget_bl.block_bytes, 0u, is3d ? 1u : p.depth_or_layers) *
+                                samples;
                 // Cold read-only guest-VA-backed textures (> 64 KiB) can be losslessly evicted from
                 // host VRAM under budget pressure and transparently re-materialized at 100% full
                 // resolution from guest virtual memory on their next bind (#2419, #663).
@@ -5065,7 +5091,7 @@ bool Resource::initialize() {
                     gpu_va_ != 0 && gpu_va_ < Device::kFakeGpuVaBase && !rt && !depth && !allow_uav &&
                     !back_buffer_.load() && !info.depth_stencil && !info.render_target && !info.storage &&
                     (p.usage_flags & (GpuTextureUsage::RenderAttachment | GpuTextureUsage::StorageBinding)) == 0 &&
-                    p.sample_count == 1u && bl.planes == 1u && budget_bytes_ > kSmallTextureMaxBytes;
+                    p.sample_count == 1u && bl.known && bl.planes == 1u && budget_bytes_ > kSmallTextureMaxBytes;
             }
             if (gpu_va_ != 0 && gpu_va_ < Device::kFakeGpuVaBase) {
                 TrackedTexture tt{};
@@ -5095,7 +5121,7 @@ bool Resource::initialize() {
                 texture_tracked_ = true;
                 evictable_placed_ = evictable_placed;
             }
-            if (bl.known && bl.block_bytes != 0) {
+            if (budget_bytes_ != 0) {
                 // Not resident while the create packet is held: never-used textures cost no host memory.
                 // Register before publishing to state_bridge() so concurrent materialization always
                 // finds this id in texture_budget() and tracked_textures_.

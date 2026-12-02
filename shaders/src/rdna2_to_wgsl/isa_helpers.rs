@@ -252,8 +252,9 @@ pub(super) fn classify_swappc_vgpr_reads(
                     | 0x187..=0x191
                     | 0x19E..=0x1B5
                     | 0x34B
+                    | 0x357
                     | 0x364
-                    | 0x367..=0x368 => ReadKind::Float,
+                    | 0x367..=0x369 => ReadKind::Float,
                     0x111..=0x112
                     | 0x118
                     | 0x142
@@ -288,7 +289,9 @@ pub(super) fn classify_swappc_vgpr_reads(
                     | 0x340
                     | 0x344..=0x347
                     | 0x360
-                    | 0x36D..=0x372 => ReadKind::Uint,
+                    | 0x363
+                    | 0x36A
+                    | 0x36D..=0x373 => ReadKind::Uint,
                     _ => ReadKind::Neutral,
                 };
                 note_read(&written, *src0, kind);
@@ -304,7 +307,7 @@ pub(super) fn classify_swappc_vgpr_reads(
                         | 0x16D..=0x171
                         | 0x178
                         | 0x340..=0x35F
-                        | 0x36D..=0x372
+                        | 0x36D..=0x373
                         | 0x377
                         | 0x378
                 ) {
@@ -1444,6 +1447,22 @@ pub(super) const fn mubuf_is_atomic(op: u8) -> bool {
     matches!(op, 0x30..=0x3D)
 }
 
+/// Returns `true` when an `MUBUF` opcode is a buffer store (`buffer_store_format_*` `0x04..=0x07`,
+/// `buffer_store_byte` `0x18`, `buffer_store_short` `0x1A`, `buffer_store_dword*` `0x1C..=0x1F`
+/// including `0x1F` `buffer_store_dwordx3`). Stores can never be input-assembler vertex-attribute
+/// fetches and must always be classified as storage-buffer ops in vertex stages.
+#[inline]
+pub(super) const fn mubuf_is_store(op: u8) -> bool {
+    matches!(op, 0x04..=0x07 | 0x18 | 0x1A | 0x1C..=0x1F)
+}
+
+/// Returns `true` when an `MTBUF` opcode is a buffer store (`tbuffer_store_format_*` `0x04..=0x07`,
+/// `tbuffer_store_format_d16_*` `0x0C..=0x0F`).
+#[inline]
+pub(super) const fn mtbuf_is_store(op: u8) -> bool {
+    matches!(op, 0x04..=0x07 | 0x0C..=0x0F)
+}
+
 pub(super) fn mtbuf_storage_op(op: u8) -> Option<StorageBufOpKind> {
     match op {
         0x00 => Some(StorageBufOpKind::LoadDwords(1)),
@@ -1472,6 +1491,28 @@ pub(super) enum DsAtomicOp {
     Dec,
 }
 
+/// Signed 32-bit integer LDS min/max atomics (`ds_min_i32`, `ds_max_i32`,
+/// `ds_min_rtn_i32`, `ds_max_rtn_i32`). Kept strictly separate from unsigned
+/// [`DsAtomicOp::UMin`]/[`DsAtomicOp::UMax`] so `mem_buffer_lds.rs` never
+/// silently lowers signed min/max to unsigned `atomicMin`/`atomicMax` on
+/// `array<atomic<u32>>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DsSignedAtomicOp {
+    SMin,
+    SMax,
+}
+
+#[inline]
+pub(super) const fn ds_signed_atomic_op(op: u8) -> Option<(DsSignedAtomicOp, bool)> {
+    match op {
+        0x05 => Some((DsSignedAtomicOp::SMin, false)),
+        0x06 => Some((DsSignedAtomicOp::SMax, false)),
+        0x25 => Some((DsSignedAtomicOp::SMin, true)),
+        0x26 => Some((DsSignedAtomicOp::SMax, true)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DsLdsOp {
     ReadContiguous(u8),
@@ -1486,13 +1527,15 @@ pub(super) enum DsLdsOp {
 
 pub(super) fn ds_lds_op(op: u8) -> Option<DsLdsOp> {
     match op {
-        // Non-returning 32-bit LDS atomics
+        // Non-returning 32-bit unsigned/bitwise LDS atomics
         0x00 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Add, returns_value: false }),
         0x01 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Sub, returns_value: false }),
         0x03 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Inc, returns_value: false }),
         0x04 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Dec, returns_value: false }),
-        0x05 | 0x07 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMin, returns_value: false }),
-        0x06 | 0x08 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMax, returns_value: false }),
+        // Note: 0x05 (`ds_min_i32`) and 0x06 (`ds_max_i32`) are signed i32 atomics; see
+        // `ds_signed_atomic_op` / `ds_plan_op` so they are never misclassified as UMin/UMax.
+        0x07 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMin, returns_value: false }),
+        0x08 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMax, returns_value: false }),
         0x09 => Some(DsLdsOp::Atomic { op: DsAtomicOp::And, returns_value: false }),
         0x0A => Some(DsLdsOp::Atomic { op: DsAtomicOp::Or, returns_value: false }),
         0x0B => Some(DsLdsOp::Atomic { op: DsAtomicOp::Xor, returns_value: false }),
@@ -1501,13 +1544,15 @@ pub(super) fn ds_lds_op(op: u8) -> Option<DsLdsOp> {
         0x0E => Some(DsLdsOp::Write2 { stride_bytes: 4 }),
         0x0F => Some(DsLdsOp::Write2 { stride_bytes: 256 }),
         0x1E | 0x1F => Some(DsLdsOp::WriteContiguous(1)),
-        // Returning 32-bit LDS atomics
+        // Returning 32-bit unsigned/bitwise LDS atomics
         0x20 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Add, returns_value: true }),
         0x21 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Sub, returns_value: true }),
         0x23 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Inc, returns_value: true }),
         0x24 => Some(DsLdsOp::Atomic { op: DsAtomicOp::Dec, returns_value: true }),
-        0x25 | 0x27 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMin, returns_value: true }),
-        0x26 | 0x28 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMax, returns_value: true }),
+        // Note: 0x25 (`ds_min_rtn_i32`) and 0x26 (`ds_max_rtn_i32`) are signed i32 atomics;
+        // see `ds_signed_atomic_op` / `ds_plan_op`.
+        0x27 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMin, returns_value: true }),
+        0x28 => Some(DsLdsOp::Atomic { op: DsAtomicOp::UMax, returns_value: true }),
         0x29 => Some(DsLdsOp::Atomic { op: DsAtomicOp::And, returns_value: true }),
         0x2A => Some(DsLdsOp::Atomic { op: DsAtomicOp::Or, returns_value: true }),
         0x2B => Some(DsLdsOp::Atomic { op: DsAtomicOp::Xor, returns_value: true }),
@@ -1527,6 +1572,66 @@ pub(super) fn ds_lds_op(op: u8) -> Option<DsLdsOp> {
         0xDF => Some(DsLdsOp::WriteContiguous(4)),
         0xFE => Some(DsLdsOp::ReadContiguous(3)),
         0xFF => Some(DsLdsOp::ReadContiguous(4)),
+        _ => None,
+    }
+}
+
+/// Complete GFX10.3 DS instruction classification used by `plan.rs` for accurate LDS usage,
+/// LDS-atomic tracking, and VGPR read/write planning.
+///
+/// Superset of lowerable [`DsLdsOp`] that also covers signed LDS min/max atomics
+/// (`0x05`/`0x06`/`0x25`/`0x26`), 64-bit dual transfers (`0x4E`/`0x4F`/`0x77`/`0x78`),
+/// packed D16 transfers (`0xA0..=0xA7`), and M0-based LDS ops (`0x3E`/`0x3F`/`0xB0`/`0xB1`)
+/// without breaking exhaustive [`DsLdsOp`]/[`DsAtomicOp`] matches in `mem_buffer_lds.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DsPlanOp {
+    Lowerable(DsLdsOp),
+    SignedAtomic {
+        #[allow(dead_code)]
+        op: DsSignedAtomicOp,
+        returns_value: bool,
+    },
+    Write2B64 {
+        #[allow(dead_code)]
+        stride_bytes: u32,
+    },
+    Read2B64 {
+        #[allow(dead_code)]
+        stride_bytes: u32,
+    },
+    WriteD16Hi,
+    ReadD16 {
+        #[allow(dead_code)]
+        high: bool,
+    },
+    Append,
+    OrderedCount,
+    WriteAddTid,
+    ReadAddTid,
+}
+
+pub(super) fn ds_plan_op(op: u8) -> Option<DsPlanOp> {
+    if let Some(lds_op) = ds_lds_op(op) {
+        return Some(DsPlanOp::Lowerable(lds_op));
+    }
+    if let Some((signed_op, returns_value)) = ds_signed_atomic_op(op) {
+        return Some(DsPlanOp::SignedAtomic {
+            op: signed_op,
+            returns_value,
+        });
+    }
+    match op {
+        0x3E => Some(DsPlanOp::Append),
+        0x3F => Some(DsPlanOp::OrderedCount),
+        0x4E => Some(DsPlanOp::Write2B64 { stride_bytes: 8 }),
+        0x4F => Some(DsPlanOp::Write2B64 { stride_bytes: 512 }),
+        0x77 => Some(DsPlanOp::Read2B64 { stride_bytes: 8 }),
+        0x78 => Some(DsPlanOp::Read2B64 { stride_bytes: 512 }),
+        0xA0 | 0xA1 => Some(DsPlanOp::WriteD16Hi),
+        0xA2 | 0xA4 | 0xA6 => Some(DsPlanOp::ReadD16 { high: false }),
+        0xA3 | 0xA5 | 0xA7 => Some(DsPlanOp::ReadD16 { high: true }),
+        0xB0 => Some(DsPlanOp::WriteAddTid),
+        0xB1 => Some(DsPlanOp::ReadAddTid),
         _ => None,
     }
 }
@@ -1586,6 +1691,138 @@ pub(super) fn record_src_usage(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2::decode_program;
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
+        (0b1011_1110_1u32 << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(op) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn enc_vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        let w0 = (0b1101_01u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(vdst);
+        let w1 = u32::from(src0 & 0x1FF)
+            | (u32::from(src1 & 0x1FF) << 9)
+            | (u32::from(src2 & 0x1FF) << 18);
+        [w0, w1]
+    }
+
+    #[test]
+    fn swappc_vgpr_reads_tracks_vop3_0x373_src2_as_uint() {
+        // s_swappc_b64 s[4:5], s[4:5] followed by v_mad_u32_u16 v10, 1, 2, v8
+        // where v8 is ONLY read via src2 of VOP3 0x373.
+        let mut words = vec![enc_sop1(0x21, 4, 4)];
+        words.extend_from_slice(&enc_vop3(0x373, 10, 129, 130, 256 + 8));
+        let bytes = words_to_bytes(&words);
+        let insts = decode_program(&bytes);
+        let (rbw, as_float, as_uint, as_sint) = classify_swappc_vgpr_reads(&insts, 0);
+        assert!(rbw.contains(&8), "v8 from src2 must be in rbw: {rbw:?}");
+        assert!(as_uint.contains(&8), "v8 from 0x373 src2 must be classified as Uint: {as_uint:?}");
+        assert!(!as_float.contains(&8));
+        assert!(!as_sint.contains(&8));
+    }
+
+    #[test]
+    fn ds_atomic_classification_splits_signed_and_unsigned_min_max() {
+        // Signed i32 min/max must NOT be misclassified as unsigned UMin/UMax in ds_lds_op.
+        for op in [0x05u8, 0x06, 0x25, 0x26] {
+            assert_eq!(ds_lds_op(op), None, "signed op {op:#04x} must not lower via UMin/UMax");
+        }
+        assert_eq!(ds_signed_atomic_op(0x05), Some((DsSignedAtomicOp::SMin, false)));
+        assert_eq!(ds_signed_atomic_op(0x06), Some((DsSignedAtomicOp::SMax, false)));
+        assert_eq!(ds_signed_atomic_op(0x25), Some((DsSignedAtomicOp::SMin, true)));
+        assert_eq!(ds_signed_atomic_op(0x26), Some((DsSignedAtomicOp::SMax, true)));
+
+        // Unsigned u32 min/max remain lowerable via ds_lds_op and are NOT signed.
+        for op in [0x07u8, 0x08, 0x27, 0x28] {
+            assert_eq!(ds_signed_atomic_op(op), None, "unsigned op {op:#04x} must not be signed");
+        }
+        assert_eq!(
+            ds_lds_op(0x07),
+            Some(DsLdsOp::Atomic {
+                op: DsAtomicOp::UMin,
+                returns_value: false,
+            })
+        );
+        assert_eq!(
+            ds_lds_op(0x08),
+            Some(DsLdsOp::Atomic {
+                op: DsAtomicOp::UMax,
+                returns_value: false,
+            })
+        );
+        assert_eq!(
+            ds_lds_op(0x27),
+            Some(DsLdsOp::Atomic {
+                op: DsAtomicOp::UMin,
+                returns_value: true,
+            })
+        );
+        assert_eq!(
+            ds_lds_op(0x28),
+            Some(DsLdsOp::Atomic {
+                op: DsAtomicOp::UMax,
+                returns_value: true,
+            })
+        );
+    }
+
+    #[test]
+    fn ds_plan_op_covers_wave2_ds_opcodes_without_altering_lowerable_set() {
+        assert_eq!(ds_plan_op(0x4E), Some(DsPlanOp::Write2B64 { stride_bytes: 8 }));
+        assert_eq!(ds_plan_op(0x4F), Some(DsPlanOp::Write2B64 { stride_bytes: 512 }));
+        assert_eq!(ds_plan_op(0x77), Some(DsPlanOp::Read2B64 { stride_bytes: 8 }));
+        assert_eq!(ds_plan_op(0x78), Some(DsPlanOp::Read2B64 { stride_bytes: 512 }));
+        assert_eq!(ds_plan_op(0x3E), Some(DsPlanOp::Append));
+        assert_eq!(ds_plan_op(0x3F), Some(DsPlanOp::OrderedCount));
+        assert_eq!(ds_plan_op(0xA0), Some(DsPlanOp::WriteD16Hi));
+        assert_eq!(ds_plan_op(0xA1), Some(DsPlanOp::WriteD16Hi));
+        assert_eq!(ds_plan_op(0xA2), Some(DsPlanOp::ReadD16 { high: false }));
+        assert_eq!(ds_plan_op(0xA3), Some(DsPlanOp::ReadD16 { high: true }));
+        assert_eq!(ds_plan_op(0xA4), Some(DsPlanOp::ReadD16 { high: false }));
+        assert_eq!(ds_plan_op(0xA5), Some(DsPlanOp::ReadD16 { high: true }));
+        assert_eq!(ds_plan_op(0xA6), Some(DsPlanOp::ReadD16 { high: false }));
+        assert_eq!(ds_plan_op(0xA7), Some(DsPlanOp::ReadD16 { high: true }));
+        assert_eq!(ds_plan_op(0xB0), Some(DsPlanOp::WriteAddTid));
+        assert_eq!(ds_plan_op(0xB1), Some(DsPlanOp::ReadAddTid));
+
+        // None of the unlowered Wave-2 DS opcodes should leak into `ds_lds_op`.
+        for op in [0x3Eu8, 0x3F, 0x4E, 0x4F, 0x77, 0x78, 0xA0, 0xA1, 0xA6, 0xA7, 0xB0, 0xB1] {
+            assert_eq!(ds_lds_op(op), None, "op {op:#04x} should not be in ds_lds_op");
+        }
+    }
+
+    #[test]
+    fn mubuf_and_mtbuf_store_predicates_match_isa() {
+        for op in [0x04u8, 0x05, 0x06, 0x07, 0x18, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F] {
+            assert!(mubuf_is_store(op), "mubuf op {op:#04x} must be store");
+            assert_eq!(mubuf_load_components(op), None);
+        }
+        for op in [0x00u8, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F] {
+            assert!(!mubuf_is_store(op), "mubuf op {op:#04x} must not be store");
+        }
+        for op in [0x04u8, 0x05, 0x06, 0x07, 0x0C, 0x0D, 0x0E, 0x0F] {
+            assert!(mtbuf_is_store(op), "mtbuf op {op:#04x} must be store");
+            assert_eq!(mtbuf_load_components(op), None);
+        }
+        for op in 0x00u8..=0x03 {
+            assert!(!mtbuf_is_store(op));
+        }
     }
 }
 

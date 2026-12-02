@@ -1415,16 +1415,22 @@
     if (openIdx < 0 || openIdx >= len || str.charCodeAt(openIdx) !== openCode) {
       return -1;
     }
-    let depth = 0;
-    for (let i = openIdx; i < len; i += 1) {
-      const c = str.charCodeAt(i);
-      if (c === openCode) {
+    const openCh = String.fromCharCode(openCode);
+    const closeCh = String.fromCharCode(closeCode);
+    let depth = 1;
+    let pos = openIdx + 1;
+    let nextOpen = str.indexOf(openCh, pos);
+    let nextClose = str.indexOf(closeCh, pos);
+    while (nextClose !== -1) {
+      if (nextOpen !== -1 && nextOpen < nextClose) {
         depth += 1;
-      } else if (c === closeCode) {
+        nextOpen = str.indexOf(openCh, nextOpen + 1);
+      } else {
         depth -= 1;
         if (depth === 0) {
-          return i;
+          return nextClose;
         }
+        nextClose = str.indexOf(closeCh, nextClose + 1);
       }
     }
     return -1;
@@ -2094,6 +2100,7 @@
     const missingLocations = [];
     const typeMismatches = [];
     const integerFlatFixes = [];
+    const psIntegerFlatFixes = [];
 
     if (!vsInterface || !psInterface) {
       return {
@@ -2105,6 +2112,7 @@
         missingLocations,
         typeMismatches,
         integerFlatFixes,
+        psIntegerFlatFixes,
         vsInterface,
         psInterface,
       };
@@ -2118,6 +2126,17 @@
       const psLoc = psInterface.locations.get(loc);
       const targetInterp = resolveEffectiveTargetInterpolate(psLoc);
       const psTypeCanonical = psLoc.typeInfo ? psLoc.typeInfo.canonical : psLoc.rawType;
+      const psTypeInfo = psLoc.typeInfo;
+
+      // Per WGSL spec §12.3.1, integer user-defined fragment inputs MUST specify @interpolate(flat).
+      if (psTypeInfo && psTypeInfo.isInteger && (!psLoc.interpolate || psLoc.interpolate.type !== 'flat')) {
+        psIntegerFlatFixes.push({
+          location: loc,
+          psType: psTypeCanonical,
+          psInterpolate: psLoc.interpolate || WGSL_DEFAULT_INTERPOLATE_PERSPECTIVE,
+        });
+      }
+
       const vsLoc = vsInterface.locations.get(loc);
 
       if (!vsLoc) {
@@ -2131,7 +2150,6 @@
       }
 
       const vsTypeInfo = vsLoc.typeInfo;
-      const psTypeInfo = psLoc.typeInfo;
       const vsTypeCanonical = vsTypeInfo ? vsTypeInfo.canonical : vsLoc.rawType;
       if (
         vsTypeInfo &&
@@ -2212,11 +2230,12 @@
       }
     }
 
-    const needsPatch =
+    const needsVsPatch =
       interpolateMismatches.length > 0 ||
       missingLocations.length > 0 ||
       typeMismatches.length > 0 ||
       integerFlatFixes.length > 0;
+    const needsPatch = needsVsPatch || psIntegerFlatFixes.length > 0;
 
     let patchSignature = null;
     if (needsPatch) {
@@ -2233,6 +2252,10 @@
         const m = typeMismatches[i];
         sigParts.push(`t:${m.location}=${m.psType}:${m.targetInterpolate.wgslAttr || 'default'}`);
       }
+      for (let i = 0; i < psIntegerFlatFixes.length; i += 1) {
+        const m = psIntegerFlatFixes[i];
+        sigParts.push(`pf:${m.location}=@interpolate(flat)`);
+      }
       sigParts.sort();
       patchSignature = sigParts.join(';');
     }
@@ -2240,12 +2263,14 @@
     return {
       compatible: !needsPatch,
       needsPatch,
+      needsVsPatch,
       patchSignature,
       flatMismatches,
       interpolateMismatches,
       missingLocations,
       typeMismatches,
       integerFlatFixes,
+      psIntegerFlatFixes,
       vsInterface,
       psInterface,
     };
@@ -3309,11 +3334,21 @@
     let missingLocationFixes = 0;
     let typeFixes = 0;
     let integerFlatFixes = 0;
+    let psIntegerFlatFixesCount = 0;
     let vsPatchSignature = null;
 
-    if (
+    const needsVsPatch = Boolean(
       analysis &&
-      analysis.needsPatch &&
+        (analysis.needsVsPatch !== undefined
+          ? analysis.needsVsPatch
+          : analysis.interpolateMismatches.length > 0 ||
+            analysis.missingLocations.length > 0 ||
+            analysis.typeMismatches.length > 0 ||
+            analysis.integerFlatFixes.length > 0)
+    );
+
+    if (
+      needsVsPatch &&
       analysis.vsInterface &&
       analysis.vsInterface.returnKind !== 'void' &&
       analysis.vsInterface.returnKind !== 'unknown'
@@ -3351,7 +3386,30 @@
       }
     }
 
-    const psPatched = psRemap.patched;
+    let finalPsCode = effectivePsCode;
+    let psFlatPatched = false;
+    if (
+      analysis &&
+      Array.isArray(analysis.psIntegerFlatFixes) &&
+      analysis.psIntegerFlatFixes.length > 0 &&
+      analysis.psInterface &&
+      typeof effectivePsCode === 'string' &&
+      effectivePsCode.length > 0
+    ) {
+      const candidatePsCode = patchPsIntegerFlatInPlace(
+        effectivePsCode,
+        analysis.psInterface,
+        analysis
+      );
+      if (candidatePsCode !== effectivePsCode) {
+        finalPsCode = candidatePsCode;
+        psFlatPatched = true;
+        psIntegerFlatFixesCount = analysis.psIntegerFlatFixes.length;
+        integerFlatFixes += psIntegerFlatFixesCount;
+      }
+    }
+
+    const psPatched = psRemap.patched || psFlatPatched;
     const patched = vsPatched || psPatched;
     if (!patched) {
       return {
@@ -3364,6 +3422,7 @@
         missingLocationFixes: 0,
         typeFixes: 0,
         integerFlatFixes: 0,
+        psIntegerFlatFixes: 0,
         locationRemapFixes: 0,
         locationRemaps: [],
         patchSignature: null,
@@ -3371,26 +3430,662 @@
       };
     }
 
+    const analysisSig = vsPatchSignature || (psFlatPatched ? analysis.patchSignature : null);
     const combinedSignature =
-      psPatched && vsPatchSignature
-        ? `${psRemap.remapSignature}|${vsPatchSignature}`
-        : psPatched
+      psRemap.patched && analysisSig
+        ? `${psRemap.remapSignature}|${analysisSig}`
+        : psRemap.patched
           ? psRemap.remapSignature
-          : vsPatchSignature;
+          : analysisSig;
 
     return {
       patched: true,
       vsCode: patchedVsCode,
-      psCode: effectivePsCode,
+      psCode: finalPsCode,
       patchedStage: vsPatched && psPatched ? 'both' : vsPatched ? 'vertex' : 'fragment',
       flatFixes,
       interpolateFixes,
       missingLocationFixes,
       typeFixes,
       integerFlatFixes,
+      psIntegerFlatFixes: psIntegerFlatFixesCount,
       locationRemapFixes: psRemap.locationRemapFixes,
       locationRemaps: psRemap.remapsApplied,
       patchSignature: combinedSignature,
+      analysis,
+    };
+  }
+
+  function patchPsIntegerFlatInPlace(psWgsl, psInterface, analysis) {
+    if (
+      typeof psWgsl !== 'string' ||
+      psWgsl.length === 0 ||
+      !psInterface ||
+      !(psInterface.locations instanceof Map) ||
+      !analysis ||
+      !Array.isArray(analysis.psIntegerFlatFixes) ||
+      analysis.psIntegerFlatFixes.length === 0
+    ) {
+      return psWgsl;
+    }
+    const edits = [];
+    for (let i = 0; i < analysis.psIntegerFlatFixes.length; i += 1) {
+      const fix = analysis.psIntegerFlatFixes[i];
+      const entry = psInterface.locations.get(fix.location);
+      if (!entry) continue;
+      if (entry.interpolateAttrSpan) {
+        edits.push({
+          start: entry.interpolateAttrSpan.start,
+          end: entry.interpolateAttrSpan.end,
+          text: '@interpolate(flat)',
+        });
+      } else if (entry.locationAttrSpan) {
+        edits.push({
+          start: entry.locationAttrSpan.end,
+          end: entry.locationAttrSpan.end,
+          text: ' @interpolate(flat)',
+        });
+      }
+    }
+    return applyTextEditsDescending(psWgsl, edits);
+  }
+
+  // --- Fragment MRT Output <-> Color Target Compatibility Analyzer & Patcher (#2419, #663) ---
+  // Validates WebGPU fragment output types (`vec4<f32>`/`vec4<u32>`/`vec4<i32>` & component
+  // counts) against render pipeline color target formats (including `rgba*uint`, `rgba*sint`,
+  // `r32uint`, `rg16sint`, `rgb10a2uint`, and sparse MRT target arrays with `null` holes), and
+  // losslessly adapts mismatched MRT outputs via 32-bit `bitcast<>` / component widening.
+
+  const MRT_SPEC_F32_1 = Object.freeze({ scalar: 'f32', minComponents: 1 });
+  const MRT_SPEC_F32_2 = Object.freeze({ scalar: 'f32', minComponents: 2 });
+  const MRT_SPEC_F32_3 = Object.freeze({ scalar: 'f32', minComponents: 3 });
+  const MRT_SPEC_F32_4 = Object.freeze({ scalar: 'f32', minComponents: 4 });
+  const MRT_SPEC_U32_1 = Object.freeze({ scalar: 'u32', minComponents: 1 });
+  const MRT_SPEC_U32_2 = Object.freeze({ scalar: 'u32', minComponents: 2 });
+  const MRT_SPEC_U32_4 = Object.freeze({ scalar: 'u32', minComponents: 4 });
+  const MRT_SPEC_I32_1 = Object.freeze({ scalar: 'i32', minComponents: 1 });
+  const MRT_SPEC_I32_2 = Object.freeze({ scalar: 'i32', minComponents: 2 });
+  const MRT_SPEC_I32_4 = Object.freeze({ scalar: 'i32', minComponents: 4 });
+
+  const COLOR_TARGET_OUTPUT_SPECS = Object.freeze({
+    r8unorm: MRT_SPEC_F32_1,
+    r8snorm: MRT_SPEC_F32_1,
+    r16unorm: MRT_SPEC_F32_1,
+    r16snorm: MRT_SPEC_F32_1,
+    r16float: MRT_SPEC_F32_1,
+    r32float: MRT_SPEC_F32_1,
+    rg8unorm: MRT_SPEC_F32_2,
+    rg8snorm: MRT_SPEC_F32_2,
+    rg16unorm: MRT_SPEC_F32_2,
+    rg16snorm: MRT_SPEC_F32_2,
+    rg16float: MRT_SPEC_F32_2,
+    rg32float: MRT_SPEC_F32_2,
+    rg11b10ufloat: MRT_SPEC_F32_3,
+    rgba8unorm: MRT_SPEC_F32_4,
+    'rgba8unorm-srgb': MRT_SPEC_F32_4,
+    rgba8snorm: MRT_SPEC_F32_4,
+    bgra8unorm: MRT_SPEC_F32_4,
+    'bgra8unorm-srgb': MRT_SPEC_F32_4,
+    rgb10a2unorm: MRT_SPEC_F32_4,
+    rgba16unorm: MRT_SPEC_F32_4,
+    rgba16snorm: MRT_SPEC_F32_4,
+    rgba16float: MRT_SPEC_F32_4,
+    rgba32float: MRT_SPEC_F32_4,
+    r8uint: MRT_SPEC_U32_1,
+    r16uint: MRT_SPEC_U32_1,
+    r32uint: MRT_SPEC_U32_1,
+    rg8uint: MRT_SPEC_U32_2,
+    rg16uint: MRT_SPEC_U32_2,
+    rg32uint: MRT_SPEC_U32_2,
+    rgba8uint: MRT_SPEC_U32_4,
+    rgba16uint: MRT_SPEC_U32_4,
+    rgba32uint: MRT_SPEC_U32_4,
+    rgb10a2uint: MRT_SPEC_U32_4,
+    r8sint: MRT_SPEC_I32_1,
+    r16sint: MRT_SPEC_I32_1,
+    r32sint: MRT_SPEC_I32_1,
+    rg8sint: MRT_SPEC_I32_2,
+    rg16sint: MRT_SPEC_I32_2,
+    rg32sint: MRT_SPEC_I32_2,
+    rgba8sint: MRT_SPEC_I32_4,
+    rgba16sint: MRT_SPEC_I32_4,
+    rgba32sint: MRT_SPEC_I32_4,
+  });
+
+  function getColorTargetExpectedOutput(format) {
+    if (typeof format !== 'string' || format.length === 0) return null;
+    if (Object.prototype.hasOwnProperty.call(COLOR_TARGET_OUTPUT_SPECS, format)) {
+      return COLOR_TARGET_OUTPUT_SPECS[format];
+    }
+    const lower = format.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(COLOR_TARGET_OUTPUT_SPECS, lower)
+      ? COLOR_TARGET_OUTPUT_SPECS[lower]
+      : null;
+  }
+
+  /**
+   * Parse the `@location(N)` and `@builtin(...)` outputs returned by a `@fragment` entry point.
+   *
+   * @param {string} wgslCode
+   * @param {string | null | undefined} [entryPoint]
+   * @returns {object | null}
+   */
+  function parseFragmentOutputs(wgslCode, entryPoint) {
+    if (typeof wgslCode !== 'string' || wgslCode.length === 0) {
+      return null;
+    }
+    if (wgslCode.indexOf('@fragment') === -1) {
+      return null;
+    }
+    const requestedEp =
+      typeof entryPoint === 'string' && entryPoint.length > 0 ? entryPoint : null;
+    const stripped = stripWgslCommentsPreservingLength(wgslCode);
+    const ep = findStageEntryPoint(stripped, 'fragment', requestedEp);
+    if (!ep) {
+      return null;
+    }
+
+    const paramsText = stripped.slice(ep.openParen + 1, ep.closeParen);
+    const rawParams = splitTopLevelCommas(paramsText, ep.openParen + 1);
+    const params = [];
+    for (let i = 0; i < rawParams.length; i += 1) {
+      const seg = rawParams[i];
+      const parsedAttrs = parseIoAttributes(seg.text, seg.start);
+      const colonIdx = parsedAttrs.remainder.indexOf(':');
+      if (colonIdx === -1) continue;
+      const paramName = parsedAttrs.remainder.slice(0, colonIdx).trim();
+      const rawType = parsedAttrs.remainder.slice(colonIdx + 1).trim();
+      params.push({
+        name: paramName,
+        rawType,
+        typeInfo: parseWgslIoType(rawType),
+        location: parsedAttrs.location,
+        locationAttrSpan: parsedAttrs.locationAttrSpan,
+        interpolate: parsedAttrs.interpolate,
+        interpolateAttrSpan: parsedAttrs.interpolateAttrSpan,
+        builtin: parsedAttrs.builtin,
+        builtinAttrSpan: parsedAttrs.builtinAttrSpan,
+        attrs: parsedAttrs.attrs,
+        spanStart: seg.start,
+        spanEnd: seg.end,
+      });
+    }
+
+    const locations = new Map();
+    const builtins = [];
+
+    if (!ep.returnTypeText) {
+      return {
+        stage: 'fragment',
+        entryPoint: ep.entryPoint,
+        ep,
+        params,
+        returnKind: 'void',
+        structName: null,
+        structInfo: null,
+        directReturn: null,
+        locations,
+        builtins,
+      };
+    }
+
+    const retAttrs = parseIoAttributes(ep.returnTypeText, ep.returnTypeStart);
+    if (retAttrs.builtin !== null || retAttrs.location !== null) {
+      const directTypeInfo = parseWgslIoType(retAttrs.remainder);
+      const directEntry = {
+        name: retAttrs.builtin || '_pg6_mrt_ret',
+        rawType: retAttrs.remainder,
+        typeInfo: directTypeInfo,
+        location: retAttrs.location,
+        locationAttrSpan: retAttrs.locationAttrSpan,
+        interpolate: retAttrs.interpolate,
+        interpolateAttrSpan: retAttrs.interpolateAttrSpan,
+        builtin: retAttrs.builtin,
+        builtinAttrSpan: retAttrs.builtinAttrSpan,
+        attrs: retAttrs.attrs,
+        spanStart: ep.returnTypeStart,
+        spanEnd: ep.returnTypeEnd,
+      };
+      if (directEntry.location !== null) {
+        locations.set(directEntry.location, directEntry);
+      }
+      if (directEntry.builtin !== null) {
+        builtins.push(directEntry);
+      }
+      return {
+        stage: 'fragment',
+        entryPoint: ep.entryPoint,
+        ep,
+        params,
+        returnKind: 'direct',
+        structName: null,
+        structInfo: null,
+        directReturn: directEntry,
+        locations,
+        builtins,
+      };
+    }
+
+    const structName = retAttrs.remainder;
+    const structInfo = findWgslStruct(stripped, structName);
+    if (structInfo) {
+      for (const [loc, member] of structInfo.locations.entries()) {
+        locations.set(loc, member);
+      }
+      for (let i = 0; i < structInfo.builtins.length; i += 1) {
+        builtins.push(structInfo.builtins[i]);
+      }
+    }
+
+    return {
+      stage: 'fragment',
+      entryPoint: ep.entryPoint,
+      ep,
+      params,
+      returnKind: structInfo ? 'struct' : 'unknown',
+      structName: structInfo ? structName : null,
+      structInfo,
+      directReturn: null,
+      locations,
+      builtins,
+    };
+  }
+
+  /**
+   * Analyze compatibility between a fragment shader's `@location(N)` outputs and a render
+   * pipeline's `targets` array (supporting `rgba*uint`/`rgba*sint` targets and sparse `null` holes).
+   *
+   * @param {string | object | null | undefined} fsWgslOrOutputs
+   * @param {Array<object | null | undefined> | null | undefined} targets
+   * @param {{ psEntryPoint?: string }} [options]
+   * @returns {object}
+   */
+  function analyzeFragmentTargetCompatibility(fsWgslOrOutputs, targets, options = {}) {
+    const unwrittenTargets = [];
+    const typeMismatches = [];
+
+    if (!Array.isArray(targets) || targets.length === 0) {
+      return {
+        compatible: true,
+        needsPatch: false,
+        patchSignature: null,
+        unwrittenTargets,
+        typeMismatches,
+        fsOutputs: null,
+      };
+    }
+
+    let fsOutputs = null;
+    if (
+      fsWgslOrOutputs &&
+      typeof fsWgslOrOutputs === 'object' &&
+      fsWgslOrOutputs.locations instanceof Map
+    ) {
+      fsOutputs = fsWgslOrOutputs;
+    } else if (typeof fsWgslOrOutputs === 'string' && fsWgslOrOutputs.length > 0) {
+      const opts = options && typeof options === 'object' ? options : {};
+      fsOutputs = parseFragmentOutputs(fsWgslOrOutputs, opts.psEntryPoint);
+    }
+
+    if (!fsOutputs || fsOutputs.returnKind === 'unknown') {
+      return {
+        compatible: true,
+        needsPatch: false,
+        patchSignature: null,
+        unwrittenTargets,
+        typeMismatches,
+        fsOutputs,
+      };
+    }
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const t = targets[i];
+      if (!t || typeof t !== 'object') {
+        // Sparse MRT hole (`null` / `undefined`) is valid regardless of shader output.
+        continue;
+      }
+      const fsOut = fsOutputs.locations.get(i);
+      const writeMask = t.writeMask !== undefined ? t.writeMask : 0xf;
+      if (!fsOut) {
+        if (writeMask !== 0) {
+          unwrittenTargets.push({
+            location: i,
+            format: t.format || null,
+            reason: 'unwritten',
+          });
+        }
+        continue;
+      }
+
+      const expected = getColorTargetExpectedOutput(t.format);
+      if (!expected || !fsOut.typeInfo) {
+        continue;
+      }
+
+      const outType = fsOut.typeInfo;
+      const scalarOk =
+        expected.scalar === 'f32'
+          ? outType.scalar === 'f32' || outType.scalar === 'f16'
+          : outType.scalar === expected.scalar;
+      const componentsOk = outType.components >= expected.minComponents;
+      if (!scalarOk || !componentsOk) {
+        const targetComponents = Math.max(outType.components, expected.minComponents);
+        const targetScalar = scalarOk ? outType.scalar : expected.scalar;
+        const targetCanonical =
+          targetComponents === 1 ? targetScalar : `vec${targetComponents}<${targetScalar}>`;
+        const targetTypeInfo = parseWgslIoType(targetCanonical);
+        typeMismatches.push({
+          location: i,
+          format: t.format,
+          fsType: outType.canonical,
+          fsTypeInfo: outType,
+          targetType: targetTypeInfo ? targetTypeInfo.canonical : targetCanonical,
+          targetTypeInfo,
+          expectedScalar: expected.scalar,
+          minComponents: expected.minComponents,
+        });
+      }
+    }
+
+    const needsPatch = typeMismatches.length > 0;
+    const compatible = typeMismatches.length === 0 && unwrittenTargets.length === 0;
+    let patchSignature = null;
+    if (needsPatch) {
+      const sigParts = [];
+      for (let i = 0; i < typeMismatches.length; i += 1) {
+        const m = typeMismatches[i];
+        sigParts.push(`mrt:${m.location}=${m.targetType}`);
+      }
+      patchSignature = sigParts.join(';');
+    }
+
+    return {
+      compatible,
+      needsPatch,
+      patchSignature,
+      unwrittenTargets,
+      typeMismatches,
+      fsOutputs,
+    };
+  }
+
+  function extractEarlyDepthTestAttr(fsWgsl, ep) {
+    // Check both immediately after `@fragment` (before `fn`) and immediately before `@fragment`.
+    const between = fsWgsl.slice(ep.stageAttrEnd, ep.fnStart);
+    const afterMatch = /@early_depth_test\s*\([^)]*\)/.exec(between);
+    if (afterMatch) {
+      return {
+        raw: afterMatch[0],
+        start: ep.stageAttrEnd + afterMatch.index,
+        end: ep.stageAttrEnd + afterMatch.index + afterMatch[0].length,
+      };
+    }
+    const lookbackStart = Math.max(0, ep.stageAttrStart - 96);
+    const before = fsWgsl.slice(lookbackStart, ep.stageAttrStart);
+    const beforeMatch = /@early_depth_test\s*\([^)]*\)\s*$/.exec(before);
+    if (beforeMatch) {
+      const attrText = /@early_depth_test\s*\([^)]*\)/.exec(beforeMatch[0])[0];
+      return {
+        raw: attrText,
+        start: lookbackStart + beforeMatch.index,
+        end: lookbackStart + beforeMatch.index + attrText.length,
+      };
+    }
+    return null;
+  }
+
+  function patchFsTargetsWithWrapperEntryPoint(fsWgsl, fsOutputs, analysis) {
+    const ep = fsOutputs.ep;
+    const mismatchByLoc = new Map();
+    for (let i = 0; i < analysis.typeMismatches.length; i += 1) {
+      const m = analysis.typeMismatches[i];
+      mismatchByLoc.set(m.location, m);
+    }
+
+    const origHelperName = pickUniqueWgslIdent(fsWgsl, `_pg6_orig_${ep.entryPoint}`);
+    const wrapperStructName = pickUniqueWgslIdent(fsWgsl, '_Pg6MrtPsOut');
+    const rawVarName = pickUniqueWgslIdent(fsWgsl, '_pg6_raw');
+    const outVarName = pickUniqueWgslIdent(fsWgsl, '_pg6_out');
+
+    const edits = [];
+    const earlyDepth = extractEarlyDepthTestAttr(fsWgsl, ep);
+
+    // 1. Remove `@fragment` (and any `@early_depth_test(...)`) from original entry point.
+    let attrStart = ep.stageAttrStart;
+    let attrEnd = ep.stageAttrEnd;
+    while (attrEnd < ep.fnStart && (fsWgsl[attrEnd] === ' ' || fsWgsl[attrEnd] === '\t')) {
+      attrEnd += 1;
+    }
+    edits.push({ start: attrStart, end: attrEnd, text: '' });
+    if (earlyDepth) {
+      let edEnd = earlyDepth.end;
+      while (edEnd < fsWgsl.length && (fsWgsl[edEnd] === ' ' || fsWgsl[edEnd] === '\t')) {
+        edEnd += 1;
+      }
+      edits.push({ start: earlyDepth.start, end: edEnd, text: '' });
+    }
+
+    // 2. Rename original entry point function.
+    edits.push({ start: ep.fnNameStart, end: ep.fnNameEnd, text: origHelperName });
+
+    // 3. Strip IO attributes from direct parameters of the helper function.
+    for (let i = 0; i < fsOutputs.params.length; i += 1) {
+      const p = fsOutputs.params[i];
+      for (let j = 0; j < p.attrs.length; j += 1) {
+        const a = p.attrs[j];
+        if (
+          a.name === 'location' ||
+          a.name === 'builtin' ||
+          a.name === 'interpolate' ||
+          a.name === 'invariant'
+        ) {
+          let s = a.start;
+          let e = a.end;
+          if (e < p.spanEnd && fsWgsl[e] === ' ') e += 1;
+          edits.push({ start: s, end: e, text: '' });
+        }
+      }
+    }
+
+    // 4. Strip IO attributes from direct return type OR from original output struct members.
+    if (fsOutputs.returnKind === 'direct' && fsOutputs.directReturn) {
+      const dr = fsOutputs.directReturn;
+      for (let j = 0; j < dr.attrs.length; j += 1) {
+        const a = dr.attrs[j];
+        if (
+          a.name === 'location' ||
+          a.name === 'builtin' ||
+          a.name === 'interpolate' ||
+          a.name === 'invariant' ||
+          a.name === 'blend_src'
+        ) {
+          let s = a.start;
+          let e = a.end;
+          if (e < dr.spanEnd && fsWgsl[e] === ' ') e += 1;
+          edits.push({ start: s, end: e, text: '' });
+        }
+      }
+    } else if (fsOutputs.returnKind === 'struct' && fsOutputs.structInfo) {
+      const members = fsOutputs.structInfo.members;
+      for (let i = 0; i < members.length; i += 1) {
+        const m = members[i];
+        for (let j = 0; j < m.attrs.length; j += 1) {
+          const a = m.attrs[j];
+          if (
+            a.name === 'location' ||
+            a.name === 'builtin' ||
+            a.name === 'interpolate' ||
+            a.name === 'invariant' ||
+            a.name === 'blend_src'
+          ) {
+            let s = a.start;
+            let e = a.end;
+            if (e < m.spanEnd && fsWgsl[e] === ' ') e += 1;
+            edits.push({ start: s, end: e, text: '' });
+          }
+        }
+      }
+    }
+
+    const transformedBase = applyTextEditsDescending(fsWgsl, edits);
+    const originalParamsVerbatim = fsWgsl.slice(ep.openParen + 1, ep.closeParen);
+    const callArgs = fsOutputs.params.map((p) => p.name).join(', ');
+    const stageHeader = earlyDepth ? `@fragment\n${earlyDepth.raw}` : '@fragment';
+
+    const formatBlendSrcAttr = (attrs) => {
+      if (!Array.isArray(attrs)) return '';
+      for (let i = 0; i < attrs.length; i += 1) {
+        if (attrs[i].name === 'blend_src' && attrs[i].args !== null) {
+          return ` @blend_src(${attrs[i].args})`;
+        }
+      }
+      return '';
+    };
+
+    if (fsOutputs.returnKind === 'direct' && fsOutputs.directReturn) {
+      const dr = fsOutputs.directReturn;
+      const mm = dr.location !== null ? mismatchByLoc.get(dr.location) : null;
+      const targetTypeInfo = mm && mm.targetTypeInfo ? mm.targetTypeInfo : dr.typeInfo;
+      const targetType = targetTypeInfo ? targetTypeInfo.canonical : dr.rawType;
+      const blendAttr = formatBlendSrcAttr(dr.attrs);
+      const adapted = emitWgslTypeAdapter(rawVarName, dr.typeInfo, targetTypeInfo);
+      const wrapperBlock = [
+        '',
+        stageHeader,
+        `fn ${ep.entryPoint}(${originalParamsVerbatim}) -> @location(${dr.location})${blendAttr} ${targetType} {`,
+        `    let ${rawVarName} = ${origHelperName}(${callArgs});`,
+        `    return ${adapted};`,
+        '}',
+        '',
+      ].join('\n');
+      return `${transformedBase.trimEnd()}\n${wrapperBlock}`;
+    }
+
+    const structLines = [];
+    const assignLines = [];
+    const usedFieldNames = new Set();
+    const reserveName = (preferred) => {
+      let name = preferred;
+      let idx = 1;
+      while (usedFieldNames.has(name)) {
+        name = `${preferred}_${idx}`;
+        idx += 1;
+      }
+      usedFieldNames.add(name);
+      return name;
+    };
+
+    const members = fsOutputs.structInfo ? fsOutputs.structInfo.members : [];
+    for (let i = 0; i < members.length; i += 1) {
+      const m = members[i];
+      if (m.builtin !== null) {
+        const bName = reserveName(m.name);
+        const bType = m.typeInfo ? m.typeInfo.canonical : m.rawType;
+        structLines.push(`    @builtin(${m.builtin}) ${bName}: ${bType},`);
+        assignLines.push(`    ${outVarName}.${bName} = ${rawVarName}.${m.name};`);
+      } else if (m.location !== null) {
+        const mm = mismatchByLoc.get(m.location);
+        const targetTypeInfo = mm && mm.targetTypeInfo ? mm.targetTypeInfo : m.typeInfo;
+        const targetType = targetTypeInfo ? targetTypeInfo.canonical : m.rawType;
+        const blendAttr = formatBlendSrcAttr(m.attrs);
+        const fName = reserveName(m.name);
+        structLines.push(`    @location(${m.location})${blendAttr} ${fName}: ${targetType},`);
+        assignLines.push(
+          `    ${outVarName}.${fName} = ${emitWgslTypeAdapter(`${rawVarName}.${m.name}`, m.typeInfo, targetTypeInfo)};`
+        );
+      }
+    }
+
+    const wrapperBlock = [
+      '',
+      `struct ${wrapperStructName} {`,
+      ...structLines,
+      '}',
+      '',
+      stageHeader,
+      `fn ${ep.entryPoint}(${originalParamsVerbatim}) -> ${wrapperStructName} {`,
+      `    let ${rawVarName} = ${origHelperName}(${callArgs});`,
+      `    var ${outVarName}: ${wrapperStructName};`,
+      ...assignLines,
+      `    return ${outVarName};`,
+      '}',
+      '',
+    ].join('\n');
+
+    return `${transformedBase.trimEnd()}\n${wrapperBlock}`;
+  }
+
+  /**
+   * Patch a fragment shader's `@location(N)` MRT output types so they match the pipeline's
+   * color target formats (`rgba*uint`, `rgba*sint`, `rgba*float`/`unorm`, sparse MRT arrays)
+   * using lossless 32-bit `bitcast<>` / component widening. Zero-overhead passthrough when valid.
+   *
+   * @param {string} fsWgsl
+   * @param {Array<object | null | undefined>} targets
+   * @param {{ psEntryPoint?: string, analysis?: object }} [options]
+   * @returns {{
+   *   patched: boolean,
+   *   psCode: string,
+   *   targetTypeFixes: number,
+   *   patchSignature: string | null,
+   *   analysis: object,
+   * }}
+   */
+  function patchFragmentTargetsWgsl(fsWgsl, targets, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    if (typeof fsWgsl !== 'string' || fsWgsl.length === 0 || !Array.isArray(targets) || targets.length === 0) {
+      return {
+        patched: false,
+        psCode: fsWgsl,
+        targetTypeFixes: 0,
+        patchSignature: null,
+        analysis: {
+          compatible: true,
+          needsPatch: false,
+          patchSignature: null,
+          unwrittenTargets: [],
+          typeMismatches: [],
+          fsOutputs: null,
+        },
+      };
+    }
+
+    const analysis =
+      opts.analysis && typeof opts.analysis === 'object'
+        ? opts.analysis
+        : analyzeFragmentTargetCompatibility(fsWgsl, targets, { psEntryPoint: opts.psEntryPoint });
+
+    if (
+      !analysis ||
+      !analysis.needsPatch ||
+      !analysis.fsOutputs ||
+      (analysis.fsOutputs.returnKind !== 'direct' && analysis.fsOutputs.returnKind !== 'struct')
+    ) {
+      return {
+        patched: false,
+        psCode: fsWgsl,
+        targetTypeFixes: 0,
+        patchSignature: null,
+        analysis,
+      };
+    }
+
+    const patchedPsCode = patchFsTargetsWithWrapperEntryPoint(fsWgsl, analysis.fsOutputs, analysis);
+    if (patchedPsCode === fsWgsl) {
+      return {
+        patched: false,
+        psCode: fsWgsl,
+        targetTypeFixes: 0,
+        patchSignature: null,
+        analysis,
+      };
+    }
+
+    return {
+      patched: true,
+      psCode: patchedPsCode,
+      targetTypeFixes: analysis.typeMismatches.length,
+      patchSignature: analysis.patchSignature,
       analysis,
     };
   }
@@ -3441,6 +4136,10 @@
     buildSyntheticFullscreenVertexWgsl,
     analyzeInterstageCompatibility,
     patchInterstageWgsl,
+    getColorTargetExpectedOutput,
+    parseFragmentOutputs,
+    analyzeFragmentTargetCompatibility,
+    patchFragmentTargetsWgsl,
     resetCompatCaches,
     reset: resetCompatCaches,
     destroy: resetCompatCaches,

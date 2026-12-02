@@ -16,10 +16,29 @@
   const DEFAULT_LARGE_READ_SLAB_BYTES = 1024 * 1024;
   const DEFAULT_CONTIGUOUS_GAP_BYTES = 64 * 1024;
   const DEFAULT_MAX_ONE_SHOT_SLAB_AMP = 1.5;
+  const MAX_SEQ_BYTES_TRACKED = 64 * 1024 * 1024;
   const VIDEO_STREAM_RE = /\.(?:bk2|bik)(?:[?#].*)?$/i;
 
   function toPosInt(value, fallback) {
-    return Number.isInteger(value) && value > 0 ? value : fallback;
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+      ? value
+      : fallback;
+  }
+
+  function sanitizeOptSize(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
+  }
+
+  function isSafeRange(offset, length) {
+    return (
+      typeof offset === 'number' &&
+      typeof length === 'number' &&
+      Number.isSafeInteger(offset) &&
+      Number.isSafeInteger(length) &&
+      offset >= 0 &&
+      length > 0 &&
+      offset <= Number.MAX_SAFE_INTEGER - length
+    );
   }
 
   function isVideoStreamUrl(url) {
@@ -28,30 +47,33 @@
 
   class AdaptiveSlabPolicy {
     constructor(options = {}) {
-      this._maxTrackedUrls = toPosInt(options.maxTrackedUrls, DEFAULT_MAX_TRACKED_URLS);
+      const opts = options && typeof options === 'object' ? options : {};
+      this._maxTrackedUrls = toPosInt(opts.maxTrackedUrls, DEFAULT_MAX_TRACKED_URLS);
       this._promoteThreshold = toPosInt(
-        options.promoteSequentialReads,
+        opts.promoteSequentialReads,
         DEFAULT_PROMOTE_SEQUENTIAL_READS,
       );
       this._promoteSequentialBytes = toPosInt(
-        options.promoteSequentialBytes,
+        opts.promoteSequentialBytes,
         DEFAULT_PROMOTE_SEQUENTIAL_BYTES,
       );
       this._demoteThreshold = toPosInt(
-        options.demoteRandomReads,
+        opts.demoteRandomReads,
         DEFAULT_DEMOTE_RANDOM_READS,
       );
       this._largeReadSlabBytes = toPosInt(
-        options.largeReadSlabBytes,
+        opts.largeReadSlabBytes,
         DEFAULT_LARGE_READ_SLAB_BYTES,
       );
       this._contiguousGapBytes = toPosInt(
-        options.contiguousGapBytes,
+        opts.contiguousGapBytes,
         DEFAULT_CONTIGUOUS_GAP_BYTES,
       );
 
+      // O(1) bounded LRU map:
       // url -> { tier: 0|1, lastOffset, lastEndOffset, frontierEndOffset, seqCount, seqBytes, randCount }
       this._urls = new Map();
+      this._mruUrl = undefined;
       this._stats = {
         chunkRoutedReads: 0,
         slabRoutedReads: 0,
@@ -61,18 +83,29 @@
         videoFastPathReads: 0,
         largeReadPromotions: 0,
         chunkOpenProbes: 0,
+        evictions: 0,
+        invalidRangeReads: 0,
       };
     }
 
     _getOrCreateState(url) {
       let st = this._urls.get(url);
       if (st !== undefined) {
+        if (url !== this._mruUrl) {
+          this._urls.delete(url);
+          this._urls.set(url, st);
+          this._mruUrl = url;
+        }
         return st;
       }
       while (this._urls.size >= this._maxTrackedUrls) {
         const oldest = this._urls.keys().next().value;
         if (oldest === undefined) break;
         this._urls.delete(oldest);
+        if (this._mruUrl === oldest) {
+          this._mruUrl = undefined;
+        }
+        this._stats.evictions += 1;
       }
       st = {
         tier: 0,
@@ -84,6 +117,7 @@
         randCount: 0,
       };
       this._urls.set(url, st);
+      this._mruUrl = url;
       return st;
     }
 
@@ -99,6 +133,9 @@
       if (isVideoStreamUrl(url)) {
         return true;
       }
+      if (typeof url !== 'string' || url.length === 0) {
+        return false;
+      }
       const st = this._urls.get(url);
       return Boolean(st && st.tier === 1);
     }
@@ -111,16 +148,25 @@
       if (st.lastEndOffset >= 0) {
         const frontier = st.frontierEndOffset >= 0 ? st.frontierEndOffset : st.lastEndOffset;
         const backwardJitter = Math.min(8 * Math.max(effChunk, 64 * 1024), effSlab);
+        const minContiguousOffset = frontier > backwardJitter ? frontier - backwardJitter : 0;
+        const maxContiguousOffset =
+          frontier <= Number.MAX_SAFE_INTEGER - gapLimit
+            ? frontier + gapLimit
+            : Number.MAX_SAFE_INTEGER;
+        const maxLastEndGap =
+          st.lastEndOffset <= Number.MAX_SAFE_INTEGER - gapLimit
+            ? st.lastEndOffset + gapLimit
+            : Number.MAX_SAFE_INTEGER;
         const isContiguous =
           st.tier === 1 || st.seqCount > 0
-            ? offset >= Math.max(0, frontier - backwardJitter) && offset <= frontier + gapLimit
-            : offset >= st.lastOffset && offset <= st.lastEndOffset + gapLimit;
+            ? offset >= minContiguousOffset && offset <= maxContiguousOffset
+            : offset >= st.lastOffset && offset <= maxLastEndGap;
         if (isContiguous) {
           const forwardAdvance = endOffset > frontier ? endOffset - frontier : 0;
           if (forwardAdvance > 0 || offset !== st.lastOffset) {
             st.seqCount = Math.min(st.seqCount + 1, 1024);
           }
-          st.seqBytes = Math.min(st.seqBytes + forwardAdvance, 64 * 1024 * 1024);
+          st.seqBytes = Math.min(st.seqBytes + forwardAdvance, MAX_SEQ_BYTES_TRACKED);
           if (endOffset > frontier) {
             st.frontierEndOffset = endOffset;
           }
@@ -132,20 +178,24 @@
                   Math.max(effChunk * 2, Math.floor(slabSize / 4)),
                 )
               : this._promoteSequentialBytes;
-          if (
-            st.tier === 0 &&
-            st.seqCount >= this._promoteThreshold &&
-            st.seqBytes >= minSeqBytes
-          ) {
+          const largeSequentialThreshold = Math.max(effSlab, this._largeReadSlabBytes);
+          const shouldPromote =
+            (st.seqCount >= this._promoteThreshold && st.seqBytes >= minSeqBytes) ||
+            (st.seqCount >= 1 && forwardAdvance > 0 && st.seqBytes >= largeSequentialThreshold);
+          if (st.tier === 0 && shouldPromote) {
             st.tier = 1;
             this._stats.sequentialPromotions += 1;
           }
         } else {
-          const isDistantSeek =
-            offset < frontier - effSlab || offset > frontier + effSlab;
+          const lowerBound = frontier > effSlab ? frontier - effSlab : 0;
+          const upperBound =
+            frontier <= Number.MAX_SAFE_INTEGER - effSlab
+              ? frontier + effSlab
+              : Number.MAX_SAFE_INTEGER;
+          const isDistantSeek = offset < lowerBound || offset > upperBound;
           st.randCount += 1;
           st.seqCount = 0;
-          st.seqBytes = length;
+          st.seqBytes = Math.min(length, MAX_SEQ_BYTES_TRACKED);
           st.frontierEndOffset = endOffset;
           if (st.tier === 1 && (isDistantSeek || st.randCount >= this._demoteThreshold)) {
             st.tier = 0;
@@ -156,7 +206,7 @@
           }
         }
       } else {
-        st.seqBytes = length;
+        st.seqBytes = Math.min(length, MAX_SEQ_BYTES_TRACKED);
         st.frontierEndOffset = endOffset;
       }
       st.lastOffset = offset;
@@ -169,11 +219,18 @@
      * across cached chunks/slabs without false jump demotions at slab boundaries.
      */
     observeHit(url, offset, length, chunkSize, slabSize = 0) {
-      if (typeof url !== 'string' || length <= 0 || isVideoStreamUrl(url)) {
+      if (
+        typeof url !== 'string' ||
+        url.length === 0 ||
+        !isSafeRange(offset, length) ||
+        isVideoStreamUrl(url)
+      ) {
         return;
       }
-      const gap = Math.max(this._contiguousGapBytes, chunkSize || 0);
-      this._updatePattern(url, offset, length, gap, slabSize, chunkSize);
+      const safeChunk = sanitizeOptSize(chunkSize);
+      const safeSlab = sanitizeOptSize(slabSize);
+      const gap = Math.max(this._contiguousGapBytes, safeChunk);
+      this._updatePattern(url, offset, length, gap, safeSlab, safeChunk);
     }
 
     /**
@@ -185,14 +242,21 @@
         this._stats.slabRoutedReads += 1;
         return 'slab';
       }
-      const gap = Math.max(this._contiguousGapBytes, chunkSize || 0);
-      const st = this._updatePattern(url, offset, length, gap, slabSize, chunkSize);
+      if (typeof url !== 'string' || url.length === 0 || !isSafeRange(offset, length)) {
+        this._stats.invalidRangeReads += 1;
+        this._stats.chunkRoutedReads += 1;
+        return 'chunk';
+      }
+      const safeSlab = sanitizeOptSize(slabSize);
+      const safeChunk = sanitizeOptSize(chunkSize);
+      const gap = Math.max(this._contiguousGapBytes, safeChunk);
+      const st = this._updatePattern(url, offset, length, gap, safeSlab, safeChunk);
       if (st.tier === 1) {
         this._stats.slabRoutedReads += 1;
         return 'slab';
       }
       const largeThreshold = Math.min(
-        slabSize > 0 ? slabSize : this._largeReadSlabBytes,
+        safeSlab > 0 ? safeSlab : this._largeReadSlabBytes,
         this._largeReadSlabBytes,
       );
       if (length >= largeThreshold) {
@@ -200,10 +264,10 @@
         // keeps read amplification <= 1.5x; otherwise coalesced aligned chunks fetch the exact
         // range in 1 HTTP 206 request without wasting 2-4 MiB or latching tier=1 on random seeks.
         let lowAmpForSlab = true;
-        if (slabSize > 0) {
-          const firstSlab = Math.floor(offset / slabSize);
-          const lastSlab = Math.floor((offset + length - 1) / slabSize);
-          const slabSpan = (lastSlab - firstSlab + 1) * slabSize;
+        if (safeSlab > 0) {
+          const firstSlab = Math.floor(offset / safeSlab);
+          const lastSlab = Math.floor((offset + length - 1) / safeSlab);
+          const slabSpan = (lastSlab - firstSlab + 1) * safeSlab;
           lowAmpForSlab = slabSpan <= length * DEFAULT_MAX_ONE_SHOT_SLAB_AMP;
         }
         if (lowAmpForSlab) {
@@ -216,13 +280,35 @@
       return 'chunk';
     }
 
+    delete(url) {
+      if (this._mruUrl === url) {
+        this._mruUrl = undefined;
+      }
+      return this._urls.delete(url);
+    }
+
     clear() {
       this._urls.clear();
+      this._mruUrl = undefined;
+    }
+
+    resetStats() {
+      this._stats.chunkRoutedReads = 0;
+      this._stats.slabRoutedReads = 0;
+      this._stats.sequentialPromotions = 0;
+      this._stats.randomDemotions = 0;
+      this._stats.distantSeekDemotions = 0;
+      this._stats.videoFastPathReads = 0;
+      this._stats.largeReadPromotions = 0;
+      this._stats.chunkOpenProbes = 0;
+      this._stats.evictions = 0;
+      this._stats.invalidRangeReads = 0;
     }
 
     getStats() {
       return {
         trackedUrls: this._urls.size,
+        maxTrackedUrls: this._maxTrackedUrls,
         chunkRoutedReads: this._stats.chunkRoutedReads,
         slabRoutedReads: this._stats.slabRoutedReads,
         sequentialPromotions: this._stats.sequentialPromotions,
@@ -231,11 +317,14 @@
         videoFastPathReads: this._stats.videoFastPathReads,
         largeReadPromotions: this._stats.largeReadPromotions,
         chunkOpenProbes: this._stats.chunkOpenProbes,
+        evictions: this._stats.evictions,
+        invalidRangeReads: this._stats.invalidRangeReads,
       };
     }
   }
 
   const exportedApi = Object.freeze({
+    DEFAULT_MAX_TRACKED_URLS,
     DEFAULT_PROMOTE_SEQUENTIAL_READS,
     DEFAULT_PROMOTE_SEQUENTIAL_BYTES,
     DEFAULT_DEMOTE_RANDOM_READS,
