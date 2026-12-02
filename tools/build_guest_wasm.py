@@ -239,8 +239,12 @@ SPLIT_STRATEGIES: frozenset[str] = frozenset({"balanced", "contiguous", "asymmet
 DEFAULT_SPLIT_STRATEGY = "balanced"
 # Proven Chrome two-part ceiling: pack part_0 up to ~994 MiB so part_1 lands near ~171 MiB.
 DEFAULT_MAX_SIDE_MODULE_MIB = 994
-# `capped` strategy: every part stays <= this (leaves ~124 MiB margin under the loader/V8 1024 MiB cap).
-DEFAULT_CAPPED_SIDE_MODULE_MIB = 900
+# `capped` strategy: every part stays <= this many MiB of `.o` estimate (#2419). Sized so the whole
+# guest fits ONE code part: cross-part calls then stay internal instead of needing ~88k exported
+# JSFunctions per pthread isolate in V8's shared 4 GiB cage (per-pthread heap ~46 -> ~12 MB). The
+# `.o` estimate runs ~7% above the linked size (968 MiB -> 905 MiB at -O1), so a part at the cap
+# links to ~935 MiB, under the loader/V8 1024 MiB limit; a larger guest splits into 2 parts again.
+DEFAULT_CAPPED_SIDE_MODULE_MIB = 1000
 MAX_SIDE_MODULE_MIB_LIMIT = V8_MAX_WASM_MODULE_BYTES // (1024 * 1024)
 DEFAULT_SPLIT_NODE_MAX_OLD_SPACE_MB = 16384
 PROXY_TO_PTHREAD_FLAG = "-sPROXY_TO_PTHREAD=1"

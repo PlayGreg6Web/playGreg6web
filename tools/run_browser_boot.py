@@ -1377,7 +1377,7 @@ DEV_GUEST_WASM_OPT = "O1"
 
 def _guest_wasm_opt() -> str:
     """Guest shard optimization level of the local dev pipeline: -O1 compiles a changed shard ~35%
-    faster than -O2 for ~9% more wasm (still well under the 900 MiB part cap). PLAYGTA6_WASM_OPT
+    faster than -O2 for ~9% more wasm (still under the 1000 MiB part cap). PLAYGTA6_WASM_OPT
     (O0/O1/O2/O3/Os/Oz) overrides; release builds call tools/build_guest_wasm.py directly (default O2)."""
     value = os.environ.get("PLAYGTA6_WASM_OPT", "").strip().lstrip("-")
     return value if value in {"O0", "O1", "O2", "O3", "Os", "Oz"} else DEV_GUEST_WASM_OPT

@@ -5863,6 +5863,17 @@ class TestAsymmetricSideModuleSplit(unittest.TestCase):
         for p in parts:
             self.assertLessEqual(sum(bgw._partition_weight(x) for x in p), 900)
 
+    def test_capped_default_keeps_current_guest_in_one_code_part(self) -> None:
+        # #2419: the -O1 game guest is ~968 MiB of objects; one code part means no cross-part
+        # exported-function wrappers per pthread. Past the cap it splits into 2 parts again.
+        mib = 1024 * 1024
+        self.assertEqual(bgw.DEFAULT_CAPPED_SIDE_MODULE_MIB, 1000)
+        self.assertLess(bgw.DEFAULT_CAPPED_SIDE_MODULE_MIB, bgw.MAX_SIDE_MODULE_MIB_LIMIT)
+        guest = [self._fake_item(f"lift/shard-{i:05d}.ll", 121 * mib) for i in range(8)]  # 968 MiB
+        self.assertEqual(len(bgw.partition_shard_units(guest, 2, strategy="capped")), 1)
+        grown = guest + [self._fake_item("lift/shard-00008.ll", 40 * mib)]  # 1008 MiB
+        self.assertEqual(len(bgw.partition_shard_units(grown, 2, strategy="capped")), 2)
+
     def test_capped_partition_errors_instead_of_over_cap(self) -> None:
         items = [self._fake_item(f"lift/shard-{i:05d}.ll", 100) for i in range(30)]
         with self.assertRaisesRegex(bgw.BuildGuestWasmError, "raise --split-modules"):
