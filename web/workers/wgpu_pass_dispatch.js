@@ -1137,11 +1137,51 @@
       this._indirectValidationSkips = 0;
       this._bindGroupValidationSkips = 0;
       this._computePassHasPipeline = false;
+      this._inCoalescedPresent = false;
       this._noPipelineDispatchSkips = 0;
+      this._noPipelineDrawSkips = 0;
       this._passCompatPipelineSwaps = 0;
       this._passCompatPendingSkips = 0;
       this._passAliasResolutions = 0;
       this._scratchAutoRemapResult = { status: 'empty', bindGroup: null };
+      this._coalescePrePassVbs = Array.from({ length: 8 }, () => ({
+        valid: false,
+        bufferId: 0,
+        offset: 0,
+        size: undefined,
+      }));
+      this._coalescePrePassIb = {
+        valid: false,
+        bufferId: 0,
+        indexFormat: 'uint16',
+        offset: 0,
+        size: undefined,
+      };
+      this._coalescePrePassBgs = Array.from({ length: 4 }, () => ({
+        kind: 0,
+        groupIndex: 0,
+        bindGroupId: 0,
+        bindGroup: null,
+        dynamicOffsets: null,
+        cmd: null,
+      }));
+      this._coalescePrePassViewport = {
+        valid: false,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        minDepth: 0,
+        maxDepth: 1,
+      };
+      this._coalescePrePassScissor = {
+        valid: false,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+      };
+      this._coalescePrePassRunCmds = [];
     }
 
     _canReusePassDescScratch(encoder) {
@@ -1422,6 +1462,8 @@
         this._batchSlicePool[i].view = null;
       }
       this._computePassHasPipeline = false;
+      this._inCoalescedPresent = false;
+      this._clearCoalescePrePassState();
       if (!processor || typeof processor !== 'object') {
         return;
       }
@@ -1561,6 +1603,7 @@
         indirectValidationSkips: this._indirectValidationSkips,
         bindGroupValidationSkips: this._bindGroupValidationSkips,
         noPipelineDispatchSkips: this._noPipelineDispatchSkips,
+        noPipelineDrawSkips: this._noPipelineDrawSkips,
         passCompatPipelineSwaps: this._passCompatPipelineSwaps,
         passCompatPendingSkips: this._passCompatPendingSkips,
         passAliasResolutions: this._passAliasResolutions,
@@ -3007,6 +3050,7 @@
       scratch.depthFormat = depthFormat;
       scratch.sampleCount = sampleCount;
       ps.activePassFormats = scratch;
+      ps.activePipelinePassFormatsChecked = null;
       return scratch;
     }
 
@@ -3068,6 +3112,7 @@
       }
       scratch.sampleCount = sampleCount;
       ps.activePassFormats = scratch;
+      ps.activePipelinePassFormatsChecked = null;
     }
 
     _resolvePassCompatibleRenderPipeline(processor, pipelineId, basePipeline, rsExt) {
@@ -3717,6 +3762,7 @@
       fmtScratch.depthFormat = null;
       fmtScratch.sampleCount = 1;
       ps.activePassFormats = fmtScratch;
+      ps.activePipelinePassFormatsChecked = null;
       processor._resetActivePassState();
       this._applyPendingAliasRemappedBindGroups(processor, pass);
       return ps.activePass;
@@ -3984,9 +4030,15 @@
           }
           ps.activePipelinePassPending = false;
           ps.activePipelinePassIncompatible = false;
-          if (compatRes.pipeline !== ps.activePipeline) {
+          const activePassState = processor._activePassState || null;
+          if (
+            compatRes.pipeline !== ps.activePipeline ||
+            (activePassState && activePassState.pipeline !== compatRes.pipeline)
+          ) {
             try {
-              processor._passSetPipeline(pass, compatRes.pipeline);
+              if (typeof processor._passSetPipeline === 'function') {
+                processor._passSetPipeline(pass, compatRes.pipeline);
+              }
               ps.activePipeline = compatRes.pipeline;
               activePipeline = compatRes.pipeline;
               ps.autoLayoutBoundGroupsMask = 0;
@@ -3997,6 +4049,39 @@
             }
           }
         }
+      }
+      if (
+        activePipeline &&
+        activePipeline.destroyed !== true &&
+        ps.specializedActiveKey === null &&
+        processor._activePassState &&
+        processor._activePassState.pipeline !== activePipeline &&
+        typeof processor._passSetPipeline === 'function'
+      ) {
+        try {
+          processor._passSetPipeline(pass, activePipeline);
+          ps.activePipeline = activePipeline;
+        } catch (err) {
+          ps.activePipeline = null;
+          processor._recordOpValidationError('SetPipeline', err);
+          return;
+        }
+      }
+      const requireBoundRenderPipeline = Boolean(
+        (typeof GPUDevice !== 'undefined' && processor.device instanceof GPUDevice) ||
+          this._inCoalescedPresent ||
+          rsExt !== null ||
+          ps.activeRenderPassDesc !== null ||
+          (processor.pipelines && processor.pipelines.size > 0) ||
+          (processor._pipelineMeta && processor._pipelineMeta.size > 0)
+      );
+      if (requireBoundRenderPipeline && activePipelineId === null && ps.specializedActiveKey === null) {
+        this._noPipelineDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(null, true, 0);
+        }
+        return;
       }
       if (activePipelineId !== null && !activePipeline && ps.specializedActiveKey === null) {
         if (ps.activePipelinePassPending || processor.isAsyncPipelinePending(activePipelineId)) {
@@ -4050,6 +4135,19 @@
           drawOpName,
           `skipped draw on pipeline ${activePipelineId}: expected @group(0) bind group is not bound`
         );
+        return;
+      }
+      if (
+        requireBoundRenderPipeline &&
+        ps.specializedActiveKey === null &&
+        processor._activePassState &&
+        !processor._activePassState.pipeline
+      ) {
+        this._noPipelineDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
         return;
       }
       try {
@@ -5438,6 +5536,233 @@
       return out;
     }
 
+    _clearCoalescePrePassState() {
+      const vbs = this._coalescePrePassVbs;
+      for (let s = 0; s < 8; s += 1) {
+        vbs[s].valid = false;
+      }
+      this._coalescePrePassIb.valid = false;
+      const bgs = this._coalescePrePassBgs;
+      for (let g = 0; g < 4; g += 1) {
+        bgs[g].kind = 0;
+        bgs[g].bindGroup = null;
+        bgs[g].dynamicOffsets = null;
+        bgs[g].cmd = null;
+      }
+      this._coalescePrePassViewport.valid = false;
+      this._coalescePrePassScissor.valid = false;
+      this._coalescePrePassRunCmds.length = 0;
+    }
+
+    _bindRenderPipelineOnPass(processor, pass, pipelineId, fallbackPipeline, renderStateExt) {
+      const ps = processor._presentState;
+      ps.activePipelineId = pipelineId;
+      ps.activePipelineMeta = processor._pipelineMeta.get(pipelineId) || null;
+      ps.specializedActiveKey = null;
+      ps.autoLayoutBoundGroupsMask = 0;
+      ps.activePipelinePassPending = false;
+      ps.activePipelinePassIncompatible = false;
+      ps.activePipelinePassFormatsChecked = null;
+      if (renderStateExt && typeof renderStateExt._onPassPipelineLayoutChange === 'function') {
+        const isAutoRender = Boolean(
+          renderStateExt.renderPipelineAutoLayoutMeta &&
+            renderStateExt.renderPipelineAutoLayoutMeta.has(pipelineId)
+        );
+        const rLayoutId =
+          !isAutoRender && ps.activePipelineMeta && ps.activePipelineMeta.layoutId
+            ? ps.activePipelineMeta.layoutId
+            : 0;
+        renderStateExt._onPassPipelineLayoutChange(
+          pass,
+          rLayoutId > 0 ? rLayoutId : -(pipelineId || 1),
+          'render'
+        );
+      }
+      const basePipeline = processor.pipelines.get(pipelineId) || fallbackPipeline || null;
+      if (basePipeline) {
+        const compatRes = this._resolvePassCompatibleRenderPipeline(
+          processor,
+          pipelineId,
+          basePipeline,
+          renderStateExt
+        );
+        ps.activePipelinePassFormatsChecked = ps.activePassFormats;
+        if (compatRes.status === 'pending') {
+          ps.activePipeline = null;
+          ps.activePipelinePassPending = true;
+        } else if (compatRes.status === 'incompatible' || !compatRes.pipeline) {
+          ps.activePipeline = null;
+          ps.activePipelinePassIncompatible = true;
+        } else {
+          try {
+            processor._passSetPipeline(pass, compatRes.pipeline);
+            ps.activePipeline = compatRes.pipeline;
+          } catch (err) {
+            ps.activePipeline = null;
+            processor._recordOpValidationError('SetPipeline', err);
+          }
+        }
+      } else {
+        ps.activePipeline = null;
+      }
+    }
+
+    _applyCoalescePrePassState(processor, pass, renderStateExt, passControl) {
+      const vbs = this._coalescePrePassVbs;
+      for (let s = 0; s < 8; s += 1) {
+        const slot = vbs[s];
+        if (!slot.valid) continue;
+        const buffer = processor.buffers.get(slot.bufferId);
+        if (buffer) {
+          processor._bindPresentVertexBuffer(s, slot.bufferId, buffer, slot.offset);
+          try {
+            processor._passSetVertexBuffer(pass, s, buffer, slot.offset, slot.size);
+          } catch (err) {
+            processor._recordOpValidationError('SetVertexBuffer', err);
+          }
+        }
+      }
+      const ib = this._coalescePrePassIb;
+      if (ib.valid) {
+        const buffer = processor.buffers.get(ib.bufferId);
+        if (buffer) {
+          try {
+            processor._passSetIndexBuffer(pass, buffer, ib.indexFormat, ib.offset, ib.size);
+          } catch (err) {
+            processor._recordOpValidationError('SetIndexBuffer', err);
+          }
+        }
+      }
+      const vp = this._coalescePrePassViewport;
+      if (vp.valid) {
+        try {
+          processor._passSetViewport(pass, vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth);
+        } catch (err) {
+          processor._recordOpValidationError('SetViewport', err);
+        }
+      }
+      const sc = this._coalescePrePassScissor;
+      if (sc.valid) {
+        try {
+          processor._passSetScissorRect(pass, sc.x, sc.y, sc.width, sc.height);
+        } catch (err) {
+          processor._recordOpValidationError('SetScissorRect', err);
+        }
+      }
+      const runCmds = this._coalescePrePassRunCmds;
+      for (let r = 0, rLen = runCmds.length; r < rLen; r += 1) {
+        const rCmd = runCmds[r];
+        if (!rCmd || typeof rCmd.run !== 'function') continue;
+        try {
+          rCmd.run(passControl);
+        } catch (err) {
+          const rMeta = rCmd._wgpuMeta || null;
+          processor._recordOpValidationError(
+            rMeta && rMeta.kind ? rMeta.kind : 'RenderStatePassCommand',
+            err
+          );
+        }
+      }
+      const bgs = this._coalescePrePassBgs;
+      for (let g = 0; g < 4; g += 1) {
+        const slot = bgs[g];
+        if (slot.kind === 1) {
+          const bg = processor.bindGroups.get(slot.bindGroupId) || slot.bindGroup || null;
+          const bgMeta = processor._bindGroupMeta.get(slot.bindGroupId) || null;
+          const isOverLimitBg = Boolean(
+            (bgMeta && bgMeta.overLimits === true) || (bg && bg.overLimits === true)
+          );
+          if (isOverLimitBg && !bg) {
+            processor._bindPresentBindGroup(slot.groupIndex, slot.bindGroupId, null, bgMeta);
+            continue;
+          }
+          if (bg || bgMeta) {
+            processor._bindPresentBindGroup(slot.groupIndex, slot.bindGroupId, bg || null, bgMeta);
+          }
+          if (bg && !isOverLimitBg) {
+            const extBgDesc =
+              renderStateExt && renderStateExt.bindGroupDescriptors
+                ? renderStateExt.bindGroupDescriptors.get(slot.bindGroupId) || null
+                : null;
+            try {
+              const bgRes = this._applyBindGroupWithAutoLayoutGuard(
+                processor,
+                pass,
+                false,
+                slot.groupIndex,
+                slot.bindGroupId,
+                bg,
+                extBgDesc,
+                slot.dynamicOffsets,
+                false,
+                renderStateExt,
+                null,
+                passControl
+              );
+              if (bgRes.overLimits) {
+                processor._bindPresentBindGroup(slot.groupIndex, slot.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
+              } else if (bgRes.remappedBg && bgRes.remappedBg !== bg) {
+                processor._bindPresentBindGroup(slot.groupIndex, slot.bindGroupId, bgRes.remappedBg, bgMeta);
+              }
+            } catch (err) {
+              processor._recordOpValidationError('SetBindGroup', err);
+            }
+          }
+        } else if (slot.kind === 2 && slot.cmd && typeof slot.cmd.run === 'function') {
+          const cmd = slot.cmd;
+          const meta = cmd._wgpuMeta || null;
+          if (meta && meta.kind === 'setBindGroup2') {
+            const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
+            const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
+            const extBgDesc =
+              cmd.bindGroupDesc ||
+              (renderStateExt && renderStateExt.bindGroupDescriptors
+                ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
+                : null);
+            const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
+            let ranDirectly = false;
+            try {
+              const bgRes = this._applyBindGroupWithAutoLayoutGuard(
+                processor,
+                pass,
+                false,
+                meta.groupIndex,
+                meta.bindGroupId,
+                bg,
+                extBgDesc,
+                cmd.offsets || null,
+                isAlreadyRemapped,
+                renderStateExt,
+                (ctl) => {
+                  ranDirectly = true;
+                  cmd.run(ctl);
+                },
+                passControl
+              );
+              if (ranDirectly) {
+                processor._invalidateActivePassBindGroup(meta.groupIndex);
+              }
+              const effectiveBg = bgRes.remappedBg || bg;
+              const isOverLimitBg = Boolean(
+                bgRes.overLimits ||
+                  (!effectiveBg &&
+                    ((bgMeta && bgMeta.overLimits === true) ||
+                      (extBgDesc && extBgDesc.overLimits === true)))
+              );
+              processor._bindPresentBindGroup(
+                meta.groupIndex,
+                meta.bindGroupId,
+                isOverLimitBg ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
+                isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
+              );
+            } catch (err) {
+              processor._recordOpValidationError('setBindGroup2', err);
+            }
+          }
+        }
+      }
+    }
+
     /**
      * Wave-4 (#663) + Render-Parity Fix A: Coalesce a superseded intermediate Present without
      * acquiring the swapchain texture or issuing a redundant swapchain blit. Preserves all staging
@@ -5560,6 +5885,12 @@
           passControl.swapchainHeight = undefined;
 
           let inOffscreenRenderPass = false;
+          let inSwapchainRenderPass = false;
+          let pendingPrePassPipelineId = null;
+          let pendingPrePassPipeline = null;
+          let hasPrePassState = false;
+          this._inCoalescedPresent = true;
+          this._clearCoalescePrePassState();
           for (let i = 0, n = cmds.length; i < n; i += 1) {
             const cmd = cmds[i];
             if (!cmd) continue;
@@ -5569,20 +5900,49 @@
               if (isSwapchainBeginRenderPass(cmd)) {
                 processor._endPresentActivePass();
                 inOffscreenRenderPass = false;
+                inSwapchainRenderPass = true;
+                pendingPrePassPipelineId = null;
+                pendingPrePassPipeline = null;
+                if (hasPrePassState) {
+                  this._clearCoalescePrePassState();
+                  hasPrePassState = false;
+                }
                 continue;
               }
+              inSwapchainRenderPass = false;
               inOffscreenRenderPass = false;
+              const prePassPipelineId = pendingPrePassPipelineId;
+              const prePassPipeline = pendingPrePassPipeline;
+              const replayPrePassState = hasPrePassState;
+              pendingPrePassPipelineId = null;
+              pendingPrePassPipeline = null;
+              hasPrePassState = false;
               if (typeof cmd.run === 'function') {
                 try {
                   cmd.run(passControl);
                   inOffscreenRenderPass = ps.activePassKind === 'render' && ps.activePass !== null;
                   if (inOffscreenRenderPass) {
                     this._updatePassFormatsFromDecodedBeginRenderPass(processor, cmd._decoded);
+                    if (prePassPipelineId !== null) {
+                      this._bindRenderPipelineOnPass(
+                        processor,
+                        ps.activePass,
+                        prePassPipelineId,
+                        prePassPipeline,
+                        renderStateExt
+                      );
+                    }
+                    if (replayPrePassState) {
+                      this._applyCoalescePrePassState(processor, ps.activePass, renderStateExt, passControl);
+                    }
                   }
                 } catch (err) {
                   processor._recordOpValidationError('BeginRenderPass', err);
                   inOffscreenRenderPass = false;
                 }
+              }
+              if (replayPrePassState) {
+                this._clearCoalescePrePassState();
               }
               continue;
             }
@@ -5600,12 +5960,20 @@
                 }
                 inOffscreenRenderPass = false;
               }
+              inSwapchainRenderPass = false;
+              pendingPrePassPipelineId = null;
+              pendingPrePassPipeline = null;
+              if (hasPrePassState) {
+                this._clearCoalescePrePassState();
+                hasPrePassState = false;
+              }
               continue;
             }
 
             if (cmd.type === 'copyTexture' && cmd.copyParams) {
               processor._endPresentActivePass();
               inOffscreenRenderPass = false;
+              inSwapchainRenderPass = false;
               processor._encodeCopyTextureOnEncoder(encoder, cmd.copyParams);
               continue;
             }
@@ -5613,12 +5981,14 @@
             if (cmd.type === 'copyBufferToTexture' && typeof cmd.run === 'function') {
               processor._endPresentActivePass();
               inOffscreenRenderPass = false;
+              inSwapchainRenderPass = false;
               cmd.run(passControl);
               continue;
             }
 
             if (cmd.type === 'setComputePipeline') {
               inOffscreenRenderPass = false;
+              inSwapchainRenderPass = false;
               const pass = processor._ensurePresentComputePass(cmd.pipelineId);
               ps.activeComputePipelineId = cmd.pipelineId;
               ps.activeComputePipeline = null;
@@ -5864,6 +6234,27 @@
                     processor._recordOpValidationError('SetBindGroup', err);
                   }
                 }
+              } else if (!inSwapchainRenderPass) {
+                const bg = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
+                const bgMeta = processor._bindGroupMeta.get(cmd.bindGroupId) || null;
+                const isOverLimitBg = Boolean(
+                  (bgMeta && bgMeta.overLimits === true) || (bg && bg.overLimits === true)
+                );
+                if (isOverLimitBg && !bg) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta);
+                } else if (bg || bgMeta) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bg || null, bgMeta);
+                }
+                if (cmd.groupIndex >= 0 && cmd.groupIndex < 4) {
+                  const slot = this._coalescePrePassBgs[cmd.groupIndex];
+                  slot.kind = 1;
+                  slot.groupIndex = cmd.groupIndex;
+                  slot.bindGroupId = cmd.bindGroupId;
+                  slot.bindGroup = cmd.bindGroup || null;
+                  slot.dynamicOffsets = cmd.dynamicOffsets || null;
+                  slot.cmd = null;
+                  hasPrePassState = true;
+                }
               }
               continue;
             }
@@ -5871,55 +6262,13 @@
             if (inOffscreenRenderPass && ps.activePassKind === 'render' && ps.activePass) {
               switch (cmd.type) {
                 case 'setPipeline': {
-                  ps.activePipelineId = cmd.pipelineId;
-                  ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
-                  ps.specializedActiveKey = null;
-                  ps.autoLayoutBoundGroupsMask = 0;
-                  ps.activePipelinePassPending = false;
-                  ps.activePipelinePassIncompatible = false;
-                  ps.activePipelinePassFormatsChecked = null;
-                  if (renderStateExt && typeof renderStateExt._onPassPipelineLayoutChange === 'function') {
-                    const isAutoRender = Boolean(
-                      renderStateExt.renderPipelineAutoLayoutMeta &&
-                        renderStateExt.renderPipelineAutoLayoutMeta.has(cmd.pipelineId)
-                    );
-                    const rLayoutId =
-                      !isAutoRender && ps.activePipelineMeta && ps.activePipelineMeta.layoutId
-                        ? ps.activePipelineMeta.layoutId
-                        : 0;
-                    renderStateExt._onPassPipelineLayoutChange(
-                      ps.activePass,
-                      rLayoutId > 0 ? rLayoutId : -(cmd.pipelineId || 1),
-                      'render'
-                    );
-                  }
-                  const basePipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
-                  if (basePipeline) {
-                    const compatRes = this._resolvePassCompatibleRenderPipeline(
-                      processor,
-                      cmd.pipelineId,
-                      basePipeline,
-                      renderStateExt
-                    );
-                    ps.activePipelinePassFormatsChecked = ps.activePassFormats;
-                    if (compatRes.status === 'pending') {
-                      ps.activePipeline = null;
-                      ps.activePipelinePassPending = true;
-                    } else if (compatRes.status === 'incompatible' || !compatRes.pipeline) {
-                      ps.activePipeline = null;
-                      ps.activePipelinePassIncompatible = true;
-                    } else {
-                      try {
-                        processor._passSetPipeline(ps.activePass, compatRes.pipeline);
-                        ps.activePipeline = compatRes.pipeline;
-                      } catch (err) {
-                        ps.activePipeline = null;
-                        processor._recordOpValidationError('SetPipeline', err);
-                      }
-                    }
-                  } else {
-                    ps.activePipeline = null;
-                  }
+                  this._bindRenderPipelineOnPass(
+                    processor,
+                    ps.activePass,
+                    cmd.pipelineId,
+                    cmd.pipeline || null,
+                    renderStateExt
+                  );
                   break;
                 }
                 case 'setVertexBuffer': {
@@ -6137,6 +6486,104 @@
                   err
                 );
               }
+              continue;
+            }
+
+            if (!inSwapchainRenderPass) {
+              if (cmd.type === 'setPipeline') {
+                if (ps.activePassKind === 'compute') {
+                  processor._endPresentActivePass();
+                }
+                pendingPrePassPipelineId = cmd.pipelineId;
+                pendingPrePassPipeline = cmd.pipeline || null;
+                ps.activePipelineId = cmd.pipelineId;
+                ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
+                ps.activePipeline = null;
+                ps.specializedActiveKey = null;
+                ps.autoLayoutBoundGroupsMask = 0;
+                ps.activePipelinePassPending = false;
+                ps.activePipelinePassIncompatible = false;
+                ps.activePipelinePassFormatsChecked = null;
+                continue;
+              }
+              if (cmd.type === 'setVertexBuffer') {
+                const buffer = processor.buffers.get(cmd.bufferId);
+                if (buffer) {
+                  processor._bindPresentVertexBuffer(cmd.slot, cmd.bufferId, buffer, cmd.offset);
+                  if (cmd.slot >= 0 && cmd.slot < 8) {
+                    const slot = this._coalescePrePassVbs[cmd.slot];
+                    slot.valid = true;
+                    slot.bufferId = cmd.bufferId;
+                    slot.offset = cmd.offset;
+                    slot.size = cmd.size;
+                    hasPrePassState = true;
+                  }
+                }
+                continue;
+              }
+              if (cmd.type === 'setIndexBuffer') {
+                const buffer = processor.buffers.get(cmd.bufferId);
+                if (buffer) {
+                  const ib = this._coalescePrePassIb;
+                  ib.valid = true;
+                  ib.bufferId = cmd.bufferId;
+                  ib.indexFormat = cmd.indexFormat;
+                  ib.offset = cmd.offset;
+                  ib.size = cmd.size;
+                  hasPrePassState = true;
+                }
+                continue;
+              }
+              if (cmd.type === 'setViewport') {
+                const vp = this._coalescePrePassViewport;
+                vp.valid = true;
+                vp.x = cmd.x;
+                vp.y = cmd.y;
+                vp.width = cmd.width;
+                vp.height = cmd.height;
+                vp.minDepth = cmd.minDepth;
+                vp.maxDepth = cmd.maxDepth;
+                hasPrePassState = true;
+                continue;
+              }
+              if (cmd.type === 'setScissorRect') {
+                const sc = this._coalescePrePassScissor;
+                sc.valid = true;
+                sc.x = cmd.x;
+                sc.y = cmd.y;
+                sc.width = cmd.width;
+                sc.height = cmd.height;
+                hasPrePassState = true;
+                continue;
+              }
+              if (
+                cmd.type === 'draw' ||
+                cmd.type === 'drawIndexed' ||
+                cmd.type === 'drawIndirect' ||
+                cmd.type === 'drawIndexedIndirect'
+              ) {
+                if (hasPrePassState) {
+                  this._clearCoalescePrePassState();
+                  hasPrePassState = false;
+                }
+                continue;
+              }
+              if (typeof cmd.run === 'function') {
+                const meta = cmd._wgpuMeta || null;
+                if (meta && meta.kind === 'setBindGroup2' && meta.groupIndex >= 0 && meta.groupIndex < 4) {
+                  const slot = this._coalescePrePassBgs[meta.groupIndex];
+                  slot.kind = 2;
+                  slot.groupIndex = meta.groupIndex;
+                  slot.bindGroupId = meta.bindGroupId;
+                  slot.bindGroup = null;
+                  slot.dynamicOffsets = null;
+                  slot.cmd = cmd;
+                  hasPrePassState = true;
+                } else if (!meta && cmd.type === 'renderState' && this._coalescePrePassRunCmds.length < 16) {
+                  this._coalescePrePassRunCmds.push(cmd);
+                  hasPrePassState = true;
+                }
+              }
             }
           }
 
@@ -6207,6 +6654,8 @@
             passControl.swapchainTexture = null;
             passControl.swapchainView = null;
           }
+          this._inCoalescedPresent = false;
+          this._clearCoalescePrePassState();
         }
       }
 
