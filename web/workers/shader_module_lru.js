@@ -4,9 +4,10 @@
 // Ports Native Dawn PR #2709 (runtime/gpu/native_exec/shader_module_lru.h) to Chrome Wasm64.
 //
 // In Chrome/Dawn, every live GPUShaderModule retains its full parsed Tint AST (~2-15 MiB each).
-// Bounding live pack-backed GPUShaderModule handles (default 32) and releasing cold handles after
-// pipelines have been built keeps worker/GPU-process RAM bounded while preserving all lightweight
-// WGSL scan/reflection metadata on shader entries for transparent on-demand re-materialization.
+// Bounding live pack-backed GPUShaderModule handles (default 64, 24 MiB WGSL) and releasing cold
+// handles after pipelines have been built keeps worker/GPU-process RAM bounded without thrashing
+// 3D-frame shaders, while preserving all lightweight WGSL scan/reflection metadata on shader
+// entries for transparent on-demand re-materialization.
 //
 // Zero external dependencies; UMD export for classic Web Workers
 // (importScripts + globalThis.PlayGta6ShaderModuleLru) and Node.js CommonJS (module.exports),
@@ -25,8 +26,8 @@
     return;
   }
 
-  const DEFAULT_MAX_LIVE_SHADER_MODULES = 32;
-  const DEFAULT_MAX_WGSL_BYTES = 8 * 1024 * 1024;
+  const DEFAULT_MAX_LIVE_SHADER_MODULES = 64;
+  const DEFAULT_MAX_WGSL_BYTES = 24 * 1024 * 1024;
   const ESTIMATED_SHADER_MODULE_AST_BYTES = 4 * 1024 * 1024;
   const MAX_TRACKED_EVICTED_IDS = 16384;
 

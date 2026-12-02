@@ -64,6 +64,15 @@
     QUERY_RESOLVE: 0x0200,
   });
 
+  const PROMOTABLE_SHADER_GEOMETRY_BUFFER_USAGE =
+    BUFFER_USAGE.VERTEX |
+    BUFFER_USAGE.INDEX |
+    BUFFER_USAGE.UNIFORM |
+    BUFFER_USAGE.STORAGE |
+    BUFFER_USAGE.INDIRECT;
+  const PROMOTED_SHADER_BUFFER_USAGE =
+    BUFFER_USAGE.STORAGE | BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_SRC;
+
   const TEXTURE_USAGE = Object.freeze({
     COPY_SRC: 0x0001,
     COPY_DST: 0x0002,
@@ -3559,12 +3568,18 @@
       let effectiveUsage = normalizeGuestBufferUsage(usage);
       const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
       const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
-      // Mirror Native Dawn #2227/#2226 when enabled on the live browser worker: non-mappable
-      // STORAGE buffers gain UNIFORM|COPY_SRC and UNIFORM buffers gain COPY_SRC so storage-backed
-      // CBVs bind cleanly and undersized CBVs can be zero-pad copied instead of all-zero dummies.
+      // Mirror Native Dawn #2227/#2226 and D3D12/Xbox Series aliasing (#2419, #663) when enabled
+      // on the live browser worker: any non-mappable shader/geometry buffer (VERTEX, INDEX, UNIFORM,
+      // STORAGE, INDIRECT) gains STORAGE | UNIFORM | COPY_SRC so vertex-pulling / skinning /
+      // relocation / CBV shaders bind real buffers cleanly and undersized buffers can be zero-pad
+      // copied instead of falling back to all-zero dummies (buffer_usage_mismatch).
       // normalizeGuestBufferUsage already covers the STORAGE case unconditionally.
-      if (processor._promoteStorageBufferUniform === true && (usage & 0x03) === 0 && (usage & 0x40) !== 0) {
-        effectiveUsage = (effectiveUsage | 0x04) >>> 0;
+      if (
+        processor._promoteStorageBufferUniform === true &&
+        (usage & (BUFFER_USAGE.MAP_READ | BUFFER_USAGE.MAP_WRITE)) === 0 &&
+        (usage & PROMOTABLE_SHADER_GEOMETRY_BUFFER_USAGE) !== 0
+      ) {
+        effectiveUsage = (effectiveUsage | PROMOTED_SHADER_BUFFER_USAGE) >>> 0;
       }
       processor._destroyBufferIfPresent(id);
       const buffer = processor.device.createBuffer({

@@ -590,3 +590,95 @@ test('classic Web Worker importScripts exposes normalizeGuestBufferUsage on glob
   assert.equal(sandbox.PlayGta6WgpuResourceOps.normalizeGuestBufferUsage(0x09), 0x09);
   assert.equal(sandbox.PlayGta6WgpuResourceOps.normalizeGuestBufferUsage(0x06), 0x06);
 });
+
+test('promoteStorageBufferUniform promotes VERTEX|INDEX|COPY_DST (0x38), VERTEX|COPY_DST (0x28), UNIFORM|COPY_DST (0x48), and INDIRECT|COPY_DST (0x108) to STORAGE|UNIFORM|COPY_SRC while never corrupting MAP_READ/MAP_WRITE (#2419, #663)', () => {
+  const gpu = createStrictWebGpuMock();
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'bgra8unorm',
+    promoteStorageBufferUniform: true,
+  });
+  const handler = installRenderStatePackets(processor);
+
+  const stream = new Stream()
+    .buffer(1, 0x38, 4096) // VERTEX | INDEX | COPY_DST -> 0xFC
+    .buffer(2, 0x28, 2048) // VERTEX | COPY_DST -> 0xEC
+    .buffer(3, 0x48, 1024) // UNIFORM | COPY_DST -> 0xCC
+    .buffer(4, 0x108, 1024) // INDIRECT | COPY_DST -> 0x1CC
+    .buffer(5, 0x88, 1024) // STORAGE | COPY_DST -> 0xCC
+    .buffer(6, 0x09, 512) // MAP_READ | COPY_DST -> 0x09 (must never change)
+    .buffer(7, 0x06, 512) // MAP_WRITE | COPY_SRC -> 0x06 (must never change)
+    .buffer(8, 0x204, 256) // QUERY_RESOLVE | COPY_SRC -> 0x204 (no shader/geometry bit)
+    .bytes();
+
+  processor.executeCommandBuffer(stream);
+  assert.deepEqual(gpu.validationErrors, [], 'zero createBuffer validation errors');
+
+  assert.equal(processor.buffers.get(1).usage, 0xfc, '0x38 VERTEX|INDEX|COPY_DST must gain STORAGE|UNIFORM|COPY_SRC (0xFC)');
+  assert.equal(processor.buffers.get(2).usage, 0xec, '0x28 VERTEX|COPY_DST must gain STORAGE|UNIFORM|COPY_SRC (0xEC)');
+  assert.equal(processor.buffers.get(3).usage, 0xcc, '0x48 UNIFORM|COPY_DST must gain STORAGE|COPY_SRC (0xCC)');
+  assert.equal(processor.buffers.get(4).usage, 0x1cc, '0x108 INDIRECT|COPY_DST must gain STORAGE|UNIFORM|COPY_SRC (0x1CC)');
+  assert.equal(processor.buffers.get(5).usage, 0xcc, '0x88 STORAGE|COPY_DST must be 0xCC');
+  assert.equal(processor.buffers.get(6).usage, 0x09, 'MAP_READ|COPY_DST must NEVER be corrupted');
+  assert.equal(processor.buffers.get(7).usage, 0x06, 'MAP_WRITE|COPY_SRC must NEVER be corrupted');
+  assert.equal(processor.buffers.get(8).usage, 0x204, 'QUERY_RESOLVE|COPY_SRC must stay untouched');
+
+  assert.deepEqual(processor._bufferMeta.get(1), { usage: 0xfc, requestedUsage: 0x38, byteSize: 4096 });
+  assert.deepEqual(processor._bufferMeta.get(3), { usage: 0xcc, requestedUsage: 0x48, byteSize: 1024 });
+  assert.deepEqual(processor._bufferMeta.get(6), { usage: 0x09, requestedUsage: 0x09, byteSize: 512 });
+
+  // Bind 0x38 (VB/IB), 0x28 (VB), and 0x48 (relocation/CBV) buffers as read-only-storage, storage, and uniform
+  // in CreateBindGroup2 -> zero buffer_usage_mismatch fallbacks and real buffers bound directly!
+  const bglEntries = [
+    { binding: 0, visibility: 7, type: 0, subtype: 2, minBindingSize: 256 }, // read-only-storage (vertex pulling)
+    { binding: 1, visibility: 7, type: 0, subtype: 1, minBindingSize: 256 }, // storage (skinning)
+    { binding: 2, visibility: 7, type: 0, subtype: 2, minBindingSize: 256 }, // read-only-storage (relocation buffer)
+    { binding: 3, visibility: 7, type: 0, subtype: 0, minBindingSize: 256 }, // uniform (VB bound as CBV)
+  ];
+  const bgStream = concat(
+    bindGroupLayoutPacket(50, bglEntries),
+    bindGroup2Packet(51, 50, [
+      { binding: 0, type: 0, id: 1, offset: 0, size: 1024 },
+      { binding: 1, type: 0, id: 2, offset: 0, size: 1024 },
+      { binding: 2, type: 0, id: 3, offset: 0, size: 512 },
+      { binding: 3, type: 0, id: 1, offset: 256, size: 512 },
+    ])
+  );
+  processor.executeCommandBuffer(bgStream);
+
+  assert.equal(handler.stats.errors, 0, handler.lastError);
+  assert.deepEqual(gpu.validationErrors, [], 'zero WebGPU validation errors binding promoted buffers');
+  assert.equal(
+    handler.telemetry.bindGroupValidationFallbacks,
+    0,
+    'promoted 0x38/0x28/0x48 buffers must incur 0 buffer_usage_mismatch fallbacks'
+  );
+  const [bgCall] = gpu.results('createBindGroup');
+  assert.ok(bgCall, 'expected createBindGroup call');
+  assert.equal(bgCall.desc.entries[0].resource.buffer, processor.buffers.get(1));
+  assert.equal(bgCall.desc.entries[1].resource.buffer, processor.buffers.get(2));
+  assert.equal(bgCall.desc.entries[2].resource.buffer, processor.buffers.get(3));
+  assert.equal(bgCall.desc.entries[3].resource.buffer, processor.buffers.get(1));
+
+  // Verify device-lost replay under promoteStorageBufferUniform: true preserves promoted usages and keeps MAP_READ/MAP_WRITE untouched.
+  const gpuReplay1 = createStrictWebGpuMock();
+  const replayProc = new WgpuCommandProcessor(gpuReplay1.device, gpuReplay1.ctx, {
+    format: 'bgra8unorm',
+    promoteStorageBufferUniform: true,
+  });
+  replayProc.executeCommandBuffer(stream);
+  assert.deepEqual(gpuReplay1.validationErrors, []);
+
+  const gpuReplay2 = createStrictWebGpuMock();
+  replayProc.rebindDevice(gpuReplay2.device, gpuReplay2.ctx, { format: 'bgra8unorm' });
+  const summary = replayProc.replayRecordedResources();
+  assert.equal(summary.replayedResources, 8);
+  assert.equal(summary.failedResources, 0);
+  assert.deepEqual(gpuReplay2.validationErrors, []);
+  assert.equal(replayProc.buffers.get(1).usage, 0xfc);
+  assert.equal(replayProc.buffers.get(2).usage, 0xec);
+  assert.equal(replayProc.buffers.get(3).usage, 0xcc);
+  assert.equal(replayProc.buffers.get(4).usage, 0x1cc);
+  assert.equal(replayProc.buffers.get(6).usage, 0x09);
+  assert.equal(replayProc.buffers.get(7).usage, 0x06);
+  assert.equal(replayProc.buffers.get(8).usage, 0x204);
+});
