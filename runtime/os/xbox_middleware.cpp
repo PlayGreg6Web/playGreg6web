@@ -21,6 +21,7 @@
 
 #include "os/guest_heap.h"
 #include "os/os_shim.h"
+#include "os/threading.h"
 #include "os/win32_loader.h"
 #include "os/xasync_provider.h"
 
@@ -342,7 +343,7 @@ constexpr Pg6ApuAddress kApuBaseAddr = 0x10000000u;
 constexpr uint64_t kApuLimitAddr = 0xFFFF0000ULL;
 
 struct ApuGlobals {
-    std::shared_mutex mutex;
+    playgta6::os::SrwLock mutex;
     bool heap_created = false;
     uint32_t cached_heap_size = 0;
     uint32_t non_cached_heap_size = 0;
@@ -350,10 +351,24 @@ struct ApuGlobals {
     std::vector<uint64_t> shape_context_arrays;  // guest heap blocks handed out by AllocateShapeContexts
     uint64_t xma_contexts = 0;                   // the kind-4 (XMA) array of the live allocation
     uint32_t xma_context_count = 0;
+    // Seqlock-protected snapshot for lock-free pg6_mw_xma_contexts() polling on the 2 ms XMA pump.
+    std::atomic<uint32_t> xma_seq{0};
+    std::atomic<uint64_t> xma_contexts_snapshot{0};
+    std::atomic<uint32_t> xma_context_count_snapshot{0};
     Pg6ApuAddress next_apu_addr = kApuBaseAddr;
     std::vector<ApuBlock> blocks_by_apu;       // sorted by apu_addr for O(log N) lookup
     std::vector<ApuHostEntry> blocks_by_host;  // sorted by host_start for O(log N) lookup
     std::vector<ApuFreeRange> free_ranges;     // sorted, coalesced freed APU intervals
+
+    void publish_xma_contexts_locked(uint64_t va, uint32_t count) noexcept {
+        xma_contexts = va;
+        xma_context_count = count;
+        const uint32_t seq = xma_seq.load(std::memory_order_relaxed);
+        xma_seq.store(seq + 1u, std::memory_order_release);
+        xma_contexts_snapshot.store(va, std::memory_order_relaxed);
+        xma_context_count_snapshot.store(count, std::memory_order_relaxed);
+        xma_seq.store(seq + 2u, std::memory_order_release);
+    }
 };
 
 void insert_free_range_locked(ApuGlobals& g, uint64_t start, uint64_t size) {
@@ -1866,7 +1881,7 @@ Pg6HResult pg6_mw_acp_hal_allocate_shape_contexts(void* contexts) {
         }
     }
     auto& g = mw::apu_globals();
-    std::unique_lock<std::shared_mutex> lock(g.mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(g.mutex);
     playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
     const uint64_t prev_xma_contexts = g.xma_contexts;
     const uint32_t prev_xma_count = g.xma_context_count;
@@ -1885,16 +1900,14 @@ Pg6HResult pg6_mw_acp_hal_allocate_shape_contexts(void* contexts) {
                     request.arrays[k] = 0;
                 }
             }
-            g.xma_contexts = prev_xma_contexts;
-            g.xma_context_count = prev_xma_count;
+            g.publish_xma_contexts_locked(prev_xma_contexts, prev_xma_count);
             std::memcpy(contexts, &request, sizeof(request));
             return gdk::E_OUTOFMEMORY_HR;
         }
         request.arrays[kind] = va;
         g.shape_context_arrays.push_back(va);
         if (kind == kShapeContextKindXma) {
-            g.xma_contexts = va;
-            g.xma_context_count = request.counts[kind];
+            g.publish_xma_contexts_locked(va, request.counts[kind]);
         }
     }
     std::memcpy(contexts, &request, sizeof(request));
@@ -1914,10 +1927,9 @@ Pg6HResult pg6_mw_acp_hal_release_shape_contexts(void) {
     std::vector<uint64_t> to_free;
     {
         auto& g = mw::apu_globals();
-        std::unique_lock<std::shared_mutex> lock(g.mutex);
+        std::unique_lock<playgta6::os::SrwLock> lock(g.mutex);
         to_free.swap(g.shape_context_arrays);
-        g.xma_contexts = 0;
-        g.xma_context_count = 0;
+        g.publish_xma_contexts_locked(0, 0);
         if (g.shape_context_allocs > 0) {
             --g.shape_context_allocs;
         }
@@ -1934,17 +1946,27 @@ Pg6HResult pg6_mw_acp_hal_release_shape_contexts(void) {
 
 uint64_t pg6_mw_xma_contexts(uint32_t* count) {
     auto& g = mw::apu_globals();
-    std::shared_lock<std::shared_mutex> lock(g.mutex);
-    if (count != nullptr) {
-        *count = g.xma_context_count;
+    for (;;) {
+        const uint32_t seq1 = g.xma_seq.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0u) [[unlikely]] {
+            continue;
+        }
+        const uint64_t va = g.xma_contexts_snapshot.load(std::memory_order_relaxed);
+        const uint32_t n = g.xma_context_count_snapshot.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g.xma_seq.load(std::memory_order_relaxed) == seq1) [[likely]] {
+            if (count != nullptr) {
+                *count = n;
+            }
+            return va;
+        }
     }
-    return g.xma_contexts;
 }
 
 Pg6XmaContextCensus pg6_mw_xma_context_census(void) {
     Pg6XmaContextCensus c;
     auto& g = mw::apu_globals();
-    std::shared_lock<std::shared_mutex> lock(g.mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(g.mutex);
     if (g.xma_contexts == 0) {
         return c;
     }
@@ -1988,7 +2010,7 @@ Pg6XmaContextCensus pg6_mw_xma_context_census(void) {
 Pg6HResult pg6_mw_apu_create_heap(uint32_t cached_size_in_bytes,
                                   uint32_t non_cached_size_in_bytes) {
     auto& g = mw::apu_globals();
-    std::unique_lock<std::shared_mutex> lock(g.mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(g.mutex);
     g.heap_created = true;
     g.cached_heap_size = cached_size_in_bytes;
     g.non_cached_heap_size = non_cached_size_in_bytes;
@@ -2015,7 +2037,7 @@ Pg6HResult pg6_mw_apu_alloc(void** virtual_address,
     }
 
     auto& g = mw::apu_globals();
-    std::unique_lock<std::shared_mutex> lock(g.mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(g.mutex);
 
     // Prefer reusing a coalesced freed APU interval before advancing next_apu_addr.
     size_t free_idx = g.free_ranges.size();
@@ -2118,28 +2140,33 @@ Pg6HResult pg6_mw_apu_free(void* virtual_address) {
         return gdk::S_OK_HR;
     }
     const uintptr_t query = reinterpret_cast<uintptr_t>(virtual_address);
-    auto& g = mw::apu_globals();
-    std::unique_lock<std::shared_mutex> lock(g.mutex);
-    auto host_it = std::lower_bound(
-        g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
-        [](const mw::ApuHostEntry& e, uintptr_t s) { return e.host_start < s; });
-    if (host_it == g.blocks_by_host.end() || host_it->host_start != query) {
-        return gdk::E_INVALIDARG_HR;
-    }
-    const uint64_t va = host_it->va;
-    const Pg6ApuAddress apu_addr = host_it->apu_addr;
-    const uint32_t size = host_it->size;
-    g.blocks_by_host.erase(host_it);
+    uint64_t va_to_free = 0;
+    {
+        auto& g = mw::apu_globals();
+        std::unique_lock<playgta6::os::SrwLock> lock(g.mutex);
+        auto host_it = std::lower_bound(
+            g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
+            [](const mw::ApuHostEntry& e, uintptr_t s) { return e.host_start < s; });
+        if (host_it == g.blocks_by_host.end() || host_it->host_start != query) {
+            return gdk::E_INVALIDARG_HR;
+        }
+        va_to_free = host_it->va;
+        const Pg6ApuAddress apu_addr = host_it->apu_addr;
+        const uint32_t size = host_it->size;
+        g.blocks_by_host.erase(host_it);
 
-    auto apu_it = std::lower_bound(
-        g.blocks_by_apu.begin(), g.blocks_by_apu.end(), apu_addr,
-        [](const mw::ApuBlock& b, Pg6ApuAddress a) { return b.apu_addr < a; });
-    if (apu_it != g.blocks_by_apu.end() && apu_it->apu_addr == apu_addr) {
-        g.blocks_by_apu.erase(apu_it);
-    }
+        auto apu_it = std::lower_bound(
+            g.blocks_by_apu.begin(), g.blocks_by_apu.end(), apu_addr,
+            [](const mw::ApuBlock& b, Pg6ApuAddress a) { return b.apu_addr < a; });
+        if (apu_it != g.blocks_by_apu.end() && apu_it->apu_addr == apu_addr) {
+            g.blocks_by_apu.erase(apu_it);
+        }
 
-    playgta6::os::default_guest_heap().free(va);
-    mw::insert_free_range_locked(g, apu_addr, size);
+        mw::insert_free_range_locked(g, apu_addr, size);
+    }
+    // Free guest heap memory outside the APU table lock so concurrent APU address mappings
+    // (XMA/Opus decoder lookups) never stall on GuestHeap's internal lock.
+    playgta6::os::default_guest_heap().free(va_to_free);
     return gdk::S_OK_HR;
 }
 
@@ -2150,7 +2177,7 @@ int32_t pg6_mw_apu_is_virtual_address_valid(const void* virtual_address,
     }
     const uintptr_t query = reinterpret_cast<uintptr_t>(virtual_address);
     auto& g = mw::apu_globals();
-    std::shared_lock<std::shared_mutex> lock(g.mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(g.mutex);
     auto it = std::upper_bound(
         g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
         [](uintptr_t q, const mw::ApuHostEntry& e) { return q < e.host_start; });
@@ -2176,7 +2203,7 @@ void* pg6_mw_apu_map_apu_range(Pg6ApuAddress apu_address, size_t bytes) {
         return nullptr;
     }
     auto& g = mw::apu_globals();
-    std::shared_lock<std::shared_mutex> lock(g.mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(g.mutex);
     auto it = std::upper_bound(
         g.blocks_by_apu.begin(), g.blocks_by_apu.end(), apu_address,
         [](Pg6ApuAddress q, const mw::ApuBlock& b) { return q < b.apu_addr; });
@@ -2197,7 +2224,7 @@ Pg6ApuAddress pg6_mw_apu_map_virtual_address(const void* virtual_address) {
     }
     const uintptr_t query = reinterpret_cast<uintptr_t>(virtual_address);
     auto& g = mw::apu_globals();
-    std::shared_lock<std::shared_mutex> lock(g.mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(g.mutex);
     auto it = std::upper_bound(
         g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
         [](uintptr_t q, const mw::ApuHostEntry& e) { return q < e.host_start; });

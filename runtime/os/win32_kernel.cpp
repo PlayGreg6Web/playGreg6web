@@ -21,7 +21,13 @@
 #include <set>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 #include "os/thread_spans.h"
+#include "os/threading.h"
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <immintrin.h>
@@ -39,10 +45,28 @@ thread_local uint32_t g_last_error = ERROR_SUCCESS;
 // When a guest thread runs on this host thread, its TEB LastErrorValue (see SetThreadLastErrorSlot).
 thread_local uint32_t* g_last_error_slot = nullptr;
 
+#ifdef __EMSCRIPTEN__
+double process_start_ms() {
+    static const double kStartMs = emscripten_get_now();
+    return kStartMs;
+}
+
+int64_t raw_elapsed_ns() {
+    const double elapsed_ms = emscripten_get_now() - process_start_ms();
+    return elapsed_ms > 0.0 ? static_cast<int64_t>(elapsed_ms * 1'000'000.0) : 0;
+}
+#else
 const std::chrono::steady_clock::time_point& process_start_time() {
     static const auto kStart = std::chrono::steady_clock::now();
     return kStart;
 }
+
+int64_t raw_elapsed_ns() {
+    const auto elapsed = std::chrono::steady_clock::now() - process_start_time();
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    return ns > 0 ? ns : 0;
+}
+#endif
 
 // Read-only-on-hot-path seqlock for host stall compensation.
 // QueryPerformanceCounter / GetTickCount64 never write to shared memory (zero cache-line bouncing
@@ -69,39 +93,36 @@ StallClockState& stall_clock() {
     return state;
 }
 
-int64_t raw_elapsed_ns() {
-    const auto elapsed = std::chrono::steady_clock::now() - process_start_time();
-    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-    return ns > 0 ? ns : 0;
+inline void clock_retry_pause() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+    __yield();
+#else
+    __asm__ __volatile__("yield");
+#endif
+#endif
 }
 
 // Guest-visible nanoseconds since process start, minus compensated host stalls; never regresses.
 int64_t guest_clock_ns() {
     StallClockState& sc = stall_clock();
-    // Ultra-fast path when no host stall has ever been reported (seq == 0).
-    if (sc.seq.load(std::memory_order_acquire) == 0) [[likely]] {
-        const int64_t elapsed = raw_elapsed_ns();
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (sc.seq.load(std::memory_order_relaxed) == 0) [[likely]] {
-            return elapsed;
-        }
-    }
-
     for (;;) {
         const uint64_t seq1 = sc.seq.load(std::memory_order_acquire);
-        if ((seq1 & 1u) != 0u) {
+        if ((seq1 & 1u) != 0u) [[unlikely]] {
+            clock_retry_pause();
             continue;
         }
         const int64_t stall_ns = sc.stall_ns.load(std::memory_order_relaxed);
         const int64_t floor_ns = sc.floor_ns.load(std::memory_order_relaxed);
         const int64_t elapsed = raw_elapsed_ns();
         std::atomic_thread_fence(std::memory_order_acquire);
-        if (sc.seq.load(std::memory_order_relaxed) == seq1) {
-            int64_t ns = elapsed - stall_ns;
-            if (ns < floor_ns) {
-                ns = floor_ns;
-            }
-            return ns;
+        if (sc.seq.load(std::memory_order_relaxed) == seq1) [[likely]] {
+            const int64_t ns = elapsed - stall_ns;
+            return ns < floor_ns ? floor_ns : ns;
         }
     }
 }
@@ -161,31 +182,8 @@ enum class KernelObjectKind : uint8_t {
     Opaque,  // O15: find handles, registry keys, ... owned by os/win32_compat
 };
 
-struct KernelObject {
-    explicit KernelObject(KernelObjectKind k) : kind(k) {}
-    virtual ~KernelObject() = default;
-    KernelObjectKind kind;
-};
-
-struct DispatcherEntry final : KernelObject {
-    explicit DispatcherEntry(std::shared_ptr<DispatcherObject> obj)
-        : KernelObject(KernelObjectKind::Dispatcher), object(std::move(obj)) {}
-
-    std::shared_ptr<DispatcherObject> object;
-};
-
-struct OpaqueEntry final : KernelObject {
-    OpaqueEntry(uint32_t t, std::shared_ptr<void> p)
-        : KernelObject(KernelObjectKind::Opaque), tag(t), payload(std::move(p)) {}
-
-    uint32_t tag;
-    std::shared_ptr<void> payload;
-};
-
-struct FileObject final : KernelObject {
-    FileObject() : KernelObject(KernelObjectKind::File) {}
-
-    std::shared_mutex mutex;
+struct FileObject {
+    playgta6::os::SrwLock mutex;
     bool is_userdata = false;
     bool is_overlapped = false;
     uint32_t desired_access = 0;
@@ -198,23 +196,135 @@ struct FileObject final : KernelObject {
     uint64_t cached_size = 0;
 };
 
+struct KernelHandleEntry {
+    KernelObjectKind kind = KernelObjectKind::Dispatcher;
+    uint32_t opaque_tag = 0;
+    std::shared_ptr<void> object;
+};
+
+// Sharded flat open-addressed handle table backed by lock-free 64-bit SrwLock (zero pthread_mutex
+// overhead on Emscripten libc++ reads, zero wrapper heap allocations, single shared_ptr refcount
+// bump on WaitForSingleObject / SetEvent / ReleaseSemaphore / ReadFile).
 struct KernelHandleTable {
     static constexpr size_t kNumShards = 64;
+    static constexpr size_t kInitialShardCap = 16;
 
-    struct alignas(64) Shard {
-        std::shared_mutex mutex;
-        std::unordered_map<Handle, std::shared_ptr<KernelObject>> objects;
+    struct Slot {
+        Handle handle = kNullHandle;
+        KernelObjectKind kind = KernelObjectKind::Dispatcher;
+        uint32_t opaque_tag = 0;
+        std::shared_ptr<void> object;
     };
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+    struct alignas(64) Shard {
+        playgta6::os::SrwLock mutex;
+        std::vector<Slot> slots;
+        size_t mask = 0;
+        size_t count = 0;
+
+        static size_t hash_handle(Handle h, size_t m) noexcept {
+            uint64_t x = static_cast<uint64_t>(h) >> 8;
+            x ^= x >> 16;
+            x *= 0x9E3779B97F4A7C15ULL;
+            x ^= x >> 32;
+            return static_cast<size_t>(x) & m;
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<Slot> next(new_cap);
+            const size_t new_mask = new_cap - 1u;
+            for (Slot& s : slots) {
+                if (s.handle == kNullHandle) {
+                    continue;
+                }
+                size_t idx = hash_handle(s.handle, new_mask);
+                while (next[idx].handle != kNullHandle) {
+                    idx = (idx + 1u) & new_mask;
+                }
+                next[idx] = std::move(s);
+            }
+            slots.swap(next);
+            mask = new_mask;
+        }
+
+        const Slot* find_locked(Handle h) const noexcept {
+            if (count == 0u || slots.empty()) {
+                return nullptr;
+            }
+            const size_t m = mask;
+            size_t idx = hash_handle(h, m);
+            for (;;) {
+                const Slot& s = slots[idx];
+                if (s.handle == h) {
+                    return &s;
+                }
+                if (s.handle == kNullHandle) {
+                    return nullptr;
+                }
+                idx = (idx + 1u) & m;
+            }
+        }
+
+        bool insert_locked(Handle h, KernelObjectKind kind, uint32_t tag, std::shared_ptr<void>& obj) {
+            if (slots.empty()) {
+                rehash(kInitialShardCap);
+            } else if ((count + 1u) * 3u > slots.size() * 2u) {
+                rehash(slots.size() * 2u);
+            }
+            const size_t m = mask;
+            size_t idx = hash_handle(h, m);
+            for (;;) {
+                Slot& s = slots[idx];
+                if (s.handle == kNullHandle) {
+                    s.handle = h;
+                    s.kind = kind;
+                    s.opaque_tag = tag;
+                    s.object = std::move(obj);
+                    ++count;
+                    return true;
+                }
+                if (s.handle == h) {
+                    return false;
+                }
+                idx = (idx + 1u) & m;
+            }
+        }
+
+        void erase_at_locked(size_t idx) noexcept {
+            const size_t m = mask;
+            size_t hole = idx;
+            size_t cur = (hole + 1u) & m;
+            while (slots[cur].handle != kNullHandle) {
+                const size_t home = hash_handle(slots[cur].handle, m);
+                if (((hole - home) & m) < ((cur - home) & m)) {
+                    slots[hole] = std::move(slots[cur]);
+                    slots[cur].handle = kNullHandle;
+                    hole = cur;
+                }
+                cur = (cur + 1u) & m;
+            }
+            slots[hole].handle = kNullHandle;
+            slots[hole].object.reset();
+            --count;
+        }
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     // Step by 4 like Windows kernel handles so bit 0 is always 0 (safe for OVERLAPPED::hEvent | 1).
     std::atomic<Handle> next_handle{4};
     std::array<Shard, kNumShards> shards;
 
-    static size_t shard_index(Handle h) {
+    static size_t shard_index(Handle h) noexcept {
         return static_cast<size_t>((h >> 2) & (kNumShards - 1));
     }
 
-    Handle allocate_candidate() {
+    Handle allocate_candidate() noexcept {
         for (;;) {
             const Handle h = next_handle.fetch_add(4, std::memory_order_relaxed);
             if (h != kNullHandle && h != INVALID_HANDLE_VALUE) {
@@ -223,60 +333,97 @@ struct KernelHandleTable {
         }
     }
 
-    Handle insert(std::shared_ptr<KernelObject> obj) {
+    Handle insert(KernelObjectKind kind, std::shared_ptr<void> obj, uint32_t opaque_tag = 0) {
         for (;;) {
             const Handle h = allocate_candidate();
             Shard& shard = shards[shard_index(h)];
-            std::unique_lock<std::shared_mutex> lock(shard.mutex);
-            if (shard.objects.find(h) == shard.objects.end()) {
-                shard.objects.emplace(h, std::move(obj));
+            std::unique_lock<playgta6::os::SrwLock> lock(shard.mutex);
+            if (shard.insert_locked(h, kind, opaque_tag, obj)) {
                 return h;
             }
         }
     }
 
-    std::shared_ptr<KernelObject> lookup(Handle h) {
-        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) {
+    template <typename T>
+    std::shared_ptr<T> lookup_typed(Handle h, KernelObjectKind expected_kind) {
+        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) [[unlikely]] {
             return nullptr;
         }
         Shard& shard = shards[shard_index(h)];
-        std::shared_lock<std::shared_mutex> lock(shard.mutex);
-        auto it = shard.objects.find(h);
-        if (it == shard.objects.end()) {
+        std::shared_lock<playgta6::os::SrwLock> lock(shard.mutex);
+        const Slot* slot = shard.find_locked(h);
+        if (slot == nullptr || slot->kind != expected_kind) {
             return nullptr;
         }
-        return it->second;
+        return std::static_pointer_cast<T>(slot->object);
     }
 
-    std::shared_ptr<KernelObject> remove(Handle h) {
-        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) {
+    std::shared_ptr<void> lookup_opaque(Handle h, uint32_t tag) {
+        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) [[unlikely]] {
             return nullptr;
         }
         Shard& shard = shards[shard_index(h)];
-        std::unique_lock<std::shared_mutex> lock(shard.mutex);
-        auto it = shard.objects.find(h);
-        if (it == shard.objects.end()) {
+        std::shared_lock<playgta6::os::SrwLock> lock(shard.mutex);
+        const Slot* slot = shard.find_locked(h);
+        if (slot == nullptr || slot->kind != KernelObjectKind::Opaque || slot->opaque_tag != tag) {
             return nullptr;
         }
-        auto obj = std::move(it->second);
-        shard.objects.erase(it);
-        return obj;
+        return slot->object;
     }
 
-    template <typename Pred>
-    std::shared_ptr<KernelObject> remove_if(Handle h, Pred&& pred) {
-        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) {
+    bool remove(Handle h, KernelHandleEntry& out) {
+        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) [[unlikely]] {
+            return false;
+        }
+        Shard& shard = shards[shard_index(h)];
+        std::unique_lock<playgta6::os::SrwLock> lock(shard.mutex);
+        if (shard.count == 0u || shard.slots.empty()) {
+            return false;
+        }
+        const size_t m = shard.mask;
+        size_t idx = Shard::hash_handle(h, m);
+        for (;;) {
+            Slot& s = shard.slots[idx];
+            if (s.handle == h) {
+                out.kind = s.kind;
+                out.opaque_tag = s.opaque_tag;
+                out.object = std::move(s.object);
+                shard.erase_at_locked(idx);
+                return true;
+            }
+            if (s.handle == kNullHandle) {
+                return false;
+            }
+            idx = (idx + 1u) & m;
+        }
+    }
+
+    std::shared_ptr<void> remove_opaque(Handle h, uint32_t tag) {
+        if (h == kNullHandle || h == INVALID_HANDLE_VALUE) [[unlikely]] {
             return nullptr;
         }
         Shard& shard = shards[shard_index(h)];
-        std::unique_lock<std::shared_mutex> lock(shard.mutex);
-        auto it = shard.objects.find(h);
-        if (it == shard.objects.end() || !pred(*it->second)) {
+        std::unique_lock<playgta6::os::SrwLock> lock(shard.mutex);
+        if (shard.count == 0u || shard.slots.empty()) {
             return nullptr;
         }
-        auto obj = std::move(it->second);
-        shard.objects.erase(it);
-        return obj;
+        const size_t m = shard.mask;
+        size_t idx = Shard::hash_handle(h, m);
+        for (;;) {
+            Slot& s = shard.slots[idx];
+            if (s.handle == h) {
+                if (s.kind != KernelObjectKind::Opaque || s.opaque_tag != tag) {
+                    return nullptr;
+                }
+                std::shared_ptr<void> payload = std::move(s.object);
+                shard.erase_at_locked(idx);
+                return payload;
+            }
+            if (s.handle == kNullHandle) {
+                return nullptr;
+            }
+            idx = (idx + 1u) & m;
+        }
     }
 };
 
@@ -291,9 +438,15 @@ KernelHandleCounts live_kernel_handles() {
     KernelHandleTable& t = handle_table();
     KernelHandleCounts c;
     for (auto& shard : t.shards) {
-        std::shared_lock<std::shared_mutex> lock(shard.mutex);
-        for (const auto& [handle, object] : shard.objects) {
-            switch (object->kind) {
+        std::shared_lock<playgta6::os::SrwLock> lock(shard.mutex);
+        if (shard.count == 0u) {
+            continue;
+        }
+        for (const auto& slot : shard.slots) {
+            if (slot.handle == kNullHandle) {
+                continue;
+            }
+            switch (slot.kind) {
                 case KernelObjectKind::Dispatcher:
                     ++c.dispatcher;
                     break;
@@ -418,7 +571,7 @@ bool equals_ascii_ci(std::string_view a, std::string_view b) {
 // asks again for every handle (GetFileAttributes* / GetFileSizeEx open, probe and close the
 // file each time), so a file's size is resolved once per client. Cleared when the client changes.
 struct HttpfsSizeCache {
-    std::shared_mutex mutex;
+    playgta6::os::SrwLock mutex;
     std::unordered_map<std::string, uint64_t> sizes;
 };
 
@@ -429,7 +582,7 @@ HttpfsSizeCache& httpfs_size_cache() {
 
 bool lookup_httpfs_size(const std::string& key, uint64_t& out_size) {
     HttpfsSizeCache& cache = httpfs_size_cache();
-    std::shared_lock<std::shared_mutex> lock(cache.mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(cache.mutex);
     const auto it = cache.sizes.find(key);
     if (it == cache.sizes.end()) {
         return false;
@@ -443,7 +596,7 @@ void remember_httpfs_size(const FileObject& file, uint64_t size) {
         return;
     }
     HttpfsSizeCache& cache = httpfs_size_cache();
-    std::unique_lock<std::shared_mutex> lock(cache.mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(cache.mutex);
     cache.sizes[file.httpfs_key] = size;
 }
 
@@ -615,7 +768,7 @@ Handle create_file_impl_inner(std::string_view raw_path,
         file->is_overlapped = (flags_and_attributes & FILE_FLAG_OVERLAPPED) != 0u;
         file->desired_access = desired_access;
         file->userdata_key = normalized;
-        return handle_table().insert(std::move(file));
+        return handle_table().insert(KernelObjectKind::File, std::move(file));
     }
 
     // Read-only HTTPFS asset path.
@@ -652,7 +805,7 @@ Handle create_file_impl_inner(std::string_view raw_path,
     file->httpfs_handle = hfs_handle;
     file->httpfs_key = normalized;
     SetLastError(ERROR_SUCCESS);
-    return handle_table().insert(std::move(file));
+    return handle_table().insert(KernelObjectKind::File, std::move(file));
 }
 
 bool audio_trace_enabled();
@@ -734,7 +887,7 @@ TlsTable* get_tls_table() {
 
 void set_httpfs_client(HttpfsMailboxClient* client) {
     HttpfsSizeCache& cache = httpfs_size_cache();
-    std::unique_lock<std::shared_mutex> lock(cache.mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(cache.mutex);
     // Seqlock-style generation: odd during transition, even once the new client is visible.
     g_httpfs_client_generation.fetch_add(1, std::memory_order_acq_rel);
     cache.sizes.clear();
@@ -754,38 +907,23 @@ Handle insert_dispatcher_object(std::shared_ptr<DispatcherObject> object) {
     if (!object) {
         return kNullHandle;
     }
-    return handle_table().insert(std::make_shared<DispatcherEntry>(std::move(object)));
+    return handle_table().insert(KernelObjectKind::Dispatcher, std::move(object));
 }
 
 Handle insert_opaque_object(uint32_t tag, std::shared_ptr<void> payload) {
-    return handle_table().insert(std::make_shared<OpaqueEntry>(tag, std::move(payload)));
+    return handle_table().insert(KernelObjectKind::Opaque, std::move(payload), tag);
 }
 
 std::shared_ptr<void> lookup_opaque_object(Handle handle, uint32_t tag) {
-    auto obj = handle_table().lookup(handle);
-    if (!obj || obj->kind != KernelObjectKind::Opaque) {
-        return nullptr;
-    }
-    auto* entry = static_cast<OpaqueEntry*>(obj.get());
-    return entry->tag == tag ? entry->payload : nullptr;
+    return handle_table().lookup_opaque(handle, tag);
 }
 
 std::shared_ptr<void> remove_opaque_object(Handle handle, uint32_t tag) {
-    auto obj = handle_table().remove_if(handle, [tag](const KernelObject& o) {
-        return o.kind == KernelObjectKind::Opaque && static_cast<const OpaqueEntry&>(o).tag == tag;
-    });
-    if (!obj) {
-        return nullptr;
-    }
-    return static_cast<OpaqueEntry*>(obj.get())->payload;
+    return handle_table().remove_opaque(handle, tag);
 }
 
 std::shared_ptr<DispatcherObject> lookup_dispatcher_object(Handle handle) {
-    auto obj = handle_table().lookup(handle);
-    if (!obj || obj->kind != KernelObjectKind::Dispatcher) {
-        return nullptr;
-    }
-    return static_cast<DispatcherEntry*>(obj.get())->object;
+    return handle_table().lookup_typed<DispatcherObject>(handle, KernelObjectKind::Dispatcher);
 }
 
 void clear_userdata_overlay() {
@@ -1218,13 +1356,12 @@ bool query_file_handle(Handle handle, FileHandleInfo* out) {
         return false;
     }
     *out = FileHandleInfo{};
-    auto obj = handle_table().lookup(handle);
-    if (!obj || obj->kind != KernelObjectKind::File) {
+    auto file = handle_table().lookup_typed<FileObject>(handle, KernelObjectKind::File);
+    if (!file) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
-    auto* file = static_cast<FileObject*>(obj.get());
-    std::shared_lock<std::shared_mutex> lock(file->mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(file->mutex);
     out->is_userdata = file->is_userdata;
     out->desired_access = file->desired_access;
     out->cursor = file->cursor.load(std::memory_order_relaxed);
@@ -1233,13 +1370,12 @@ bool query_file_handle(Handle handle, FileHandleInfo* out) {
 }
 
 bool set_end_of_file_at_cursor(Handle handle) {
-    auto obj = handle_table().lookup(handle);
-    if (!obj || obj->kind != KernelObjectKind::File) {
+    auto file = handle_table().lookup_typed<FileObject>(handle, KernelObjectKind::File);
+    if (!file) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
-    auto* file = static_cast<FileObject*>(obj.get());
-    std::unique_lock<std::shared_mutex> lock(file->mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(file->mutex);
     if (!file->is_userdata || !has_write_access(file->desired_access)) {
         SetLastError(ERROR_ACCESS_DENIED);
         return false;
@@ -2417,19 +2553,17 @@ bool read_file_at(Handle file_handle,
                   uint32_t bytes_to_read,
                   uint32_t* bytes_read,
                   const uint64_t* start) {
-    auto obj = handle_table().lookup(file_handle);
-    if (!obj || obj->kind != KernelObjectKind::File) {
+    auto file = handle_table().lookup_typed<FileObject>(file_handle, KernelObjectKind::File);
+    if (!file) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
-
-    auto* file = static_cast<FileObject*>(obj.get());
 
     // Fast concurrent path: OVERLAPPED reads on immutable HTTPFS handles take a shared lock so
     // multiple threads reading from the same archive execute concurrently across 8-lane HTTPFS,
     // while CloseHandle (unique_lock) still waits for in-flight reads to drain.
     if (start != nullptr && !file->is_userdata) {
-        std::shared_lock<std::shared_mutex> lock(file->mutex);
+        std::shared_lock<playgta6::os::SrwLock> lock(file->mutex);
         const uint64_t offset = *start;
         if (!file->is_overlapped) {
             file->cursor.store(offset, std::memory_order_relaxed);
@@ -2472,7 +2606,7 @@ bool read_file_at(Handle file_handle,
         return true;
     }
 
-    std::unique_lock<std::shared_mutex> lock(file->mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(file->mutex);
     uint64_t cursor = start != nullptr ? *start : file->cursor.load(std::memory_order_relaxed);
     if (start != nullptr && !file->is_overlapped) {
         file->cursor.store(cursor, std::memory_order_relaxed);
@@ -2550,14 +2684,13 @@ bool write_file_at(Handle file_handle,
                    uint32_t bytes_to_write,
                    uint32_t* bytes_written,
                    const uint64_t* start) {
-    auto obj = handle_table().lookup(file_handle);
-    if (!obj || obj->kind != KernelObjectKind::File) {
+    auto file = handle_table().lookup_typed<FileObject>(file_handle, KernelObjectKind::File);
+    if (!file) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
 
-    auto* file = static_cast<FileObject*>(obj.get());
-    std::unique_lock<std::shared_mutex> lock(file->mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(file->mutex);
     uint64_t cursor = start != nullptr ? *start : file->cursor.load(std::memory_order_relaxed);
     if (start != nullptr && !file->is_overlapped) {
         file->cursor.store(cursor, std::memory_order_relaxed);
@@ -2664,14 +2797,13 @@ bool SetFilePointerEx(Handle file_handle,
                       int64_t distance_to_move,
                       int64_t* new_file_pointer,
                       uint32_t move_method) {
-    auto obj = handle_table().lookup(file_handle);
-    if (!obj || obj->kind != KernelObjectKind::File) {
+    auto file = handle_table().lookup_typed<FileObject>(file_handle, KernelObjectKind::File);
+    if (!file) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
 
-    auto* file = static_cast<FileObject*>(obj.get());
-    std::unique_lock<std::shared_mutex> lock(file->mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(file->mutex);
 
     int64_t base = 0;
     switch (move_method) {
@@ -2746,21 +2878,20 @@ bool GetFileSizeEx(Handle file_handle, int64_t* file_size) {
         return false;
     }
 
-    auto obj = handle_table().lookup(file_handle);
-    if (!obj || obj->kind != KernelObjectKind::File) {
+    auto file = handle_table().lookup_typed<FileObject>(file_handle, KernelObjectKind::File);
+    if (!file) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
 
-    auto* file = static_cast<FileObject*>(obj.get());
     if (!file->is_userdata) {
-        std::shared_lock<std::shared_mutex> rlock(file->mutex);
+        std::shared_lock<playgta6::os::SrwLock> rlock(file->mutex);
         if (file->has_cached_size) {
             *file_size = static_cast<int64_t>(file->cached_size);
             return true;
         }
     }
-    std::unique_lock<std::shared_mutex> lock(file->mutex);
+    std::unique_lock<playgta6::os::SrwLock> lock(file->mutex);
 
     uint64_t size = 0;
     if (file->is_userdata) {
@@ -2784,15 +2915,15 @@ bool GetFileSizeEx(Handle file_handle, int64_t* file_size) {
 }
 
 bool CloseHandle(Handle handle) {
-    auto obj = handle_table().remove(handle);
-    if (!obj) {
+    KernelHandleEntry entry;
+    if (!handle_table().remove(handle, entry)) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
 
-    if (obj->kind == KernelObjectKind::File) {
-        auto* file = static_cast<FileObject*>(obj.get());
-        std::unique_lock<std::shared_mutex> lock(file->mutex);
+    if (entry.kind == KernelObjectKind::File) {
+        auto* file = static_cast<FileObject*>(entry.object.get());
+        std::unique_lock<playgta6::os::SrwLock> lock(file->mutex);
         if (!file->is_userdata && file->httpfs_client != nullptr && file->httpfs_handle >= 0) {
             file->httpfs_client->close(file->httpfs_handle);
             file->httpfs_handle = -1;

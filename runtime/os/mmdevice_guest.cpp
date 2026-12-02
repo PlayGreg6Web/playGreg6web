@@ -244,12 +244,13 @@ void add_pending_passes(StreamClock& c, uint32_t count) {
     }
 }
 
-bool consume_pending_pass(StreamClock& c) {
+bool consume_pending_pass(StreamClock& c, uint32_t count = 1u) {
     uint32_t cur = c.pending_passes.load(std::memory_order_acquire);
     while (cur > 0) {
-        if (c.pending_passes.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+        const uint32_t next = (cur > count) ? (cur - count) : 0u;
+        if (c.pending_passes.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                                    std::memory_order_acquire)) {
-            return (cur - 1) > 0;
+            return next > 0;
         }
     }
     return false;
@@ -283,6 +284,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             clocks_.push_back(clock);
+            recount_started_streams_locked();
             // Defer starting the real-time pacer thread until a stream actually calls Start(), so
             // initialized-but-unstarted audio clients consume 0 OS/pthread worker threads.
             need_start = !manual_ && clock->started.load(std::memory_order_acquire) && !thread_.joinable();
@@ -300,6 +302,7 @@ public:
         bool need_start = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            recount_started_streams_locked();
             need_start = !manual_ && !thread_.joinable();
             if (!need_start) {
                 cv_.notify_all();
@@ -308,6 +311,11 @@ public:
         if (need_start) {
             start_thread_holding_lifecycle();
         }
+    }
+
+    void on_stream_stopped() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        recount_started_streams_locked();
     }
 
     // One period for every started stream (tests call it directly).
@@ -377,10 +385,13 @@ public:
             active_started_streams_.load(std::memory_order_acquire) != 1) {
             return;
         }
-        if (flush_deficit_.load(std::memory_order_acquire) == 0) {
-            return;
-        }
-        if (audio_downmix::flush_period(kPeriodFrames) > 0) {
+        for (uint32_t p = 0; p < kAudioMaxCatchupPeriods; ++p) {
+            if (flush_deficit_.load(std::memory_order_acquire) == 0) {
+                return;
+            }
+            if (audio_downmix::flush_period(kPeriodFrames) == 0) {
+                return;
+            }
             sub_flush_deficit(1);
         }
     }
@@ -449,6 +460,16 @@ private:
             thread_ = std::thread([this] { run(); });
             cv_.notify_all();
         }
+    }
+
+    void recount_started_streams_locked() {
+        uint32_t started = 0;
+        for (const auto& w : clocks_) {
+            if (auto c = w.lock(); c && c->started.load(std::memory_order_acquire)) {
+                ++started;
+            }
+        }
+        active_started_streams_.store(started, std::memory_order_release);
     }
 
     void add_flush_deficit(uint32_t delta) {
@@ -826,8 +847,11 @@ public:
         if (!initialized_) {
             return kNotInitialized;
         }
-        const bool was = clock_->started.exchange(false);
+        const bool was = clock_->started.exchange(false, std::memory_order_acq_rel);
         clock_->pending_passes.store(0, std::memory_order_release);
+        if (was) {
+            engine().on_stream_stopped();
+        }
         return was ? kOk : kSFalse;
     }
     HResult Reset() {  // 12
@@ -851,7 +875,10 @@ public:
         if (event == 0) {
             return com::E_INVALIDARG_HR;
         }
-        clock_->event = event;
+        {
+            std::lock_guard<std::mutex> ev_lock(clock_->event_mutex);
+            clock_->event.store(event, std::memory_order_release);
+        }
         return kOk;
     }
     HResult GetService(const com::Guid& iid, OutPtr out);  // 14
@@ -884,6 +911,8 @@ public:
     }
     HResult release_buffer(uint32_t frames, uint32_t flags) {
         uint64_t buffer = 0;
+        bool event_driven = false;
+        bool has_buffer_room = false;
         const bool silent = (flags & 0x2u) != 0;  // AUDCLNT_BUFFERFLAGS_SILENT
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -899,6 +928,8 @@ public:
             }
             written_ += frames;
             buffer = silent ? 0 : buffer_;
+            event_driven = event_driven_;
+            has_buffer_room = padding_locked() < kRenderBufferFrames;
         }
         if (silent) {
             g_render_silent_releases.fetch_add(1, std::memory_order_relaxed);
@@ -916,11 +947,12 @@ public:
                 }
                 stereo = stereo_scratch_.data();
             }
+            bool pushed = false;
             if (silent) {
                 std::memset(stereo, 0, samples * sizeof(float));
                 audio_report::windows().record(frames, false);
                 audio_downmix::push_render_stereo(stereo, frames);
-                engine().on_stream_data_pushed();
+                pushed = true;
             } else if (buffer != 0 && com::read_guest(buffer, stereo, samples * sizeof(float))) {
                 forward_samples(0, stereo, frames, 2);
                 const bool nonzero = any_nonzero(stereo, samples, nullptr);
@@ -929,14 +961,30 @@ public:
                 }
                 audio_report::windows().record(frames, nonzero);
                 audio_downmix::push_render_stereo(stereo, frames);
+                pushed = true;
+            }
+            if (scratch_lock.owns_lock()) {
+                scratch_lock.unlock();
+            }
+            if (pushed) {
                 engine().on_stream_data_pushed();
+            }
+            if (event_driven && clock_->started.load(std::memory_order_acquire)) {
+                const uint32_t completed_periods = std::max<uint32_t>(1u, frames / kPeriodFrames);
+                if (consume_pending_pass(*clock_, completed_periods) && has_buffer_room &&
+                    clock_->started.load(std::memory_order_acquire)) {
+                    signal_clock_event(*clock_);
+                }
             }
         }
         return kOk;
     }
 
     ~AudioClientObj() override {
+        clock_->started.store(false, std::memory_order_release);
+        clock_->pending_passes.store(0, std::memory_order_release);
         clear_clock_event(*clock_);
+        engine().on_stream_stopped();
         if (buffer_ != 0) {
             com::guest_free(buffer_);
         }
@@ -1080,7 +1128,10 @@ public:
         engine().add(clock_);
     }
     ~SpatialStreamObj() override {
+        clock_->started.store(false, std::memory_order_release);
+        clock_->pending_passes.store(0, std::memory_order_release);
         clear_clock_event(*clock_);
+        engine().on_stream_stopped();
         {
             std::lock_guard<std::mutex> glock(guard_->mutex);
             guard_->stream = nullptr;
@@ -1112,8 +1163,11 @@ public:
         return kOk;
     }
     HResult Stop() {  // 6
-        clock_->started.store(false, std::memory_order_release);
+        const bool was = clock_->started.exchange(false, std::memory_order_acq_rel);
         clock_->pending_passes.store(0, std::memory_order_release);
+        if (was) {
+            engine().on_stream_stopped();
+        }
         return kOk;
     }
     HResult Reset() {  // 7
@@ -1284,8 +1338,10 @@ public:
             audio_report::windows().record(kPeriodFrames, pass_nonzero);
             if (valid_count != 0) {
                 audio_downmix::push_spatial_pass(types_data, ptrs_data, valid_count, kPeriodFrames);
-                engine().on_stream_data_pushed();
             }
+        }
+        if (valid_count != 0) {
+            engine().on_stream_data_pushed();
         }
         // Consume one pending period credit; if catch-up periods are still owed on this started
         // stream, immediately re-signal the auto-reset event so the guest renders them back-to-back

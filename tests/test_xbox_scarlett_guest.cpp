@@ -3000,6 +3000,91 @@ void audio_client_underrun_recovery_and_silent_release(AudioFixture& fx) {
     }
 }
 
+// Event-driven IAudioClient multi-period catch-up: when jitter causes 3 periods to tick at once,
+// ReleaseBuffer(480) re-signals the auto-reset event while buffer room & catch-up credits remain,
+// ReleaseBuffer(960) consumes 2 period credits without spurious re-signaling, full buffer suppresses
+// re-signaling, and Stop clears remaining catch-up credits.
+void audio_client_event_catchup_and_multi_period_release(AudioFixture& fx) {
+    namespace ad = playgta6::os::audio_downmix;
+    const uint64_t dev = fx.default_endpoint(fx.enumerator());
+    const uint64_t client = fx.activate(dev, kIidAudioClient);
+    const uint64_t out = fx.out_slot();
+    const uint64_t u32 = com::guest_alloc(8);
+
+    CHECK(as_hr(fx.vcall(client, 8, {I(out)})) == 0);  // GetMixFormat
+    const uint64_t fmt = load64(out);
+    // Initialize(shared, EVENTCALLBACK, 0, 0, mix format, NULL)
+    CHECK(as_hr(fx.vcall(client, 3, {I(0), I(0x00040000u), I(0), I(0), I(fmt), I(0)})) == 0);
+    pg6_win32_co_task_mem_free(fmt);
+    CHECK(as_hr(fx.vcall(client, 4, {I(u32)})) == 0);
+    const uint32_t buffer_frames = load32(u32);
+    CHECK(buffer_frames == 960);
+
+    const win32::Handle event = win32::CreateEventW(nullptr, false, false, nullptr);
+    CHECK(as_hr(fx.vcall(client, 13, {I(event)})) == 0);  // SetEventHandle
+    CHECK(as_hr(fx.vcall(client, 14, {I(fx.guid(kIidAudioRenderClient)), I(out)})) == 0);
+    const uint64_t render = load64(out);
+    CHECK(as_hr(fx.vcall(client, 10)) == 0);  // Start
+
+    // Simulate a 30 ms jitter burst (3 periods due at once).
+    ga::audio_engine_tick_periods(3);
+    CHECK(win32::WaitForSingleObject(event, 0) == 0);
+
+    // Pass 0 writes 480 frames (1 period): 2 catch-up credits remain and padding (480) < 960,
+    // so ReleaseBuffer immediately re-signals the auto-reset event for the next catch-up pass.
+    CHECK(as_hr(fx.vcall(render, 3, {I(480), I(out)})) == 0);
+    std::vector<float> p0(480 * 2, 0.15f);
+    CHECK(com::write_guest(load64(out), p0.data(), p0.size() * sizeof(float)));
+    CHECK(as_hr(fx.vcall(render, 4, {I(480), I(0)})) == 0);
+    CHECK(win32::WaitForSingleObject(event, 0) == 0);
+
+    // Pass 1 writes 480 more frames: padding reaches buffer_frames (960), so even though 1 catch-up
+    // credit remains, the full-buffer guard suppresses re-signaling until playout frees room.
+    CHECK(as_hr(fx.vcall(render, 3, {I(480), I(out)})) == 0);
+    std::vector<float> p1(480 * 2, 0.35f);
+    CHECK(com::write_guest(load64(out), p1.data(), p1.size() * sizeof(float)));
+    CHECK(as_hr(fx.vcall(render, 4, {I(480), I(0)})) == 0);
+    CHECK(win32::WaitForSingleObject(event, 0) != 0);
+
+    // One engine tick flushes both staged periods (960 frames) bit-exact into playgta6_audio_ring.
+    ga::audio_engine_tick();
+    CHECK(win32::WaitForSingleObject(event, 0) == 0);  // clear signal from flush tick
+    std::vector<float> pcm(960 * 2);
+    CHECK(ad::ring_pop(ad::runtime_ring(), pcm.data(), pcm.size()) == pcm.size());
+    CHECK(std::fabs(pcm[0] - 0.15f) < 1e-5f && std::fabs(pcm[480 * 2 - 1] - 0.15f) < 1e-5f);
+    CHECK(std::fabs(pcm[480 * 2] - 0.35f) < 1e-5f && std::fabs(pcm[960 * 2 - 1] - 0.35f) < 1e-5f);
+
+    // Multi-period ReleaseBuffer(960): advance 2 periods so padding is 0 and 2 credits are pending,
+    // then ReleaseBuffer(960) consumes both period credits cleanly without spurious re-signaling.
+    ga::audio_engine_tick_periods(2);
+    CHECK(win32::WaitForSingleObject(event, 0) == 0);
+    CHECK(as_hr(fx.vcall(client, 6, {I(u32)})) == 0 && load32(u32) == 0);
+    CHECK(as_hr(fx.vcall(render, 3, {I(960), I(out)})) == 0);
+    std::vector<float> p2(960 * 2, 0.5f);
+    CHECK(com::write_guest(load64(out), p2.data(), p2.size() * sizeof(float)));
+    CHECK(as_hr(fx.vcall(render, 4, {I(960), I(0)})) == 0);
+    CHECK(win32::WaitForSingleObject(event, 0) != 0);
+
+    ga::audio_engine_tick();
+    CHECK(win32::WaitForSingleObject(event, 0) == 0);
+    CHECK(ad::ring_pop(ad::runtime_ring(), pcm.data(), pcm.size()) == pcm.size());
+    CHECK(std::fabs(pcm[0] - 0.5f) < 1e-5f && std::fabs(pcm[960 * 2 - 1] - 0.5f) < 1e-5f);
+
+    // Stop clears remaining credits so ReleaseBuffer on a stopped client never re-signals.
+    ga::audio_engine_tick_periods(3);
+    CHECK(win32::WaitForSingleObject(event, 0) == 0);
+    CHECK(as_hr(fx.vcall(client, 11)) == 0);  // Stop
+    CHECK(as_hr(fx.vcall(client, 12)) == 0);  // Reset
+    CHECK(as_hr(fx.vcall(render, 3, {I(480), I(out)})) == 0);
+    CHECK(as_hr(fx.vcall(render, 4, {I(480), I(0x2)})) == 0);
+    CHECK(win32::WaitForSingleObject(event, 0) != 0);
+
+    for (const uint64_t o : {render, client, dev}) {
+        fx.vcall(o, 2);
+    }
+    win32::CloseHandle(event);
+}
+
 void test_mmdevice() {
     audio_pacer_drift_and_stall_bounds();
     AudioFixture fx;
@@ -3014,6 +3099,8 @@ void test_mmdevice() {
     spatial_audio_catchup_and_flush_backlog(fx);
     fx.next_case();
     audio_client_underrun_recovery_and_silent_release(fx);
+    fx.next_case();
+    audio_client_event_catchup_and_multi_period_release(fx);
 }
 
 // chad.dll XDsp in the executable's call shapes: connect hands out an opaque handle, activation

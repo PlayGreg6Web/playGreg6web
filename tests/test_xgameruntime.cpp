@@ -1035,6 +1035,42 @@ void test_o52_handle_lifecycle_and_zero_leak() {
         CHECK(open_xuser_count() == base_users);
     }
 
+    // Concurrent lock-free XGameRuntimeIsInitialized() reads under nested Initialize/Uninitialize.
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<int> reader_errors{0};
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 8; ++r) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_acquire)) {
+                    if (!XGameRuntimeIsInitialized()) {
+                        reader_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        std::vector<std::thread> togglers;
+        for (int t = 0; t < 4; ++t) {
+            togglers.emplace_back([&]() {
+                for (int i = 0; i < 200; ++i) {
+                    if (XGameRuntimeInitialize() != S_OK_HR) {
+                        reader_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    XGameRuntimeUninitialize();
+                }
+            });
+        }
+        for (auto& th : togglers) {
+            th.join();
+        }
+        stop.store(true, std::memory_order_release);
+        for (auto& rd : readers) {
+            rd.join();
+        }
+        CHECK(reader_errors.load() == 0);
+        CHECK(XGameRuntimeIsInitialized());
+    }
+
     XGameRuntimeUninitialize();
     CHECK(!XGameRuntimeIsInitialized());
 }

@@ -21,6 +21,7 @@
 #include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
+#include "os/win32_compat_internal.h"
 #include "os/win32_loader.h"
 #include "os/win32_sync.h"
 
@@ -811,7 +812,7 @@ uint16_t QueryDepthSList(const SListHeader* head) {
 }
 
 bool SwitchToThread() {
-    std::this_thread::yield();
+    compat_detail::cooperative_yield_for_spin();
     return true;
 }
 

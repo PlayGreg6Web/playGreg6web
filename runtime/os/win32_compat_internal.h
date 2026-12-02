@@ -9,30 +9,132 @@
 #include <string_view>
 #include <thread>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
+
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
 
 namespace playgta6::os::win32::compat_detail {
 
-// Starvation-free atomic reader-writer lock (zero std::mutex overhead on uncontended reads,
-// avoiding Emscripten libc++ std::shared_mutex reader serialization across 52+ pthreads).
+// Starvation-free, futex-backed atomic reader-writer lock (zero std::mutex overhead on
+// uncontended reads, avoiding Emscripten libc++ std::shared_mutex reader serialization across
+// 52+ pthreads, and parking contended waiters with C++20 atomic::wait instead of burning CPU in
+// sched_yield loops).
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
 class AtomicRwLock {
 public:
     void lock_shared() noexcept {
-        const uint32_t prev = state_.fetch_add(1u, std::memory_order_acquire);
-        if ((prev & kWriterMask) == 0u) [[likely]] {
-            return;
+        uint32_t s = state_.load(std::memory_order_relaxed);
+        if ((s & kWriterMask) == 0u && (s & kReaderMask) < kReaderMask) [[likely]] {
+            if (state_.compare_exchange_weak(s, s + 1u, std::memory_order_acquire,
+                                             std::memory_order_relaxed)) [[likely]] {
+                return;
+            }
         }
-        state_.fetch_sub(1u, std::memory_order_relaxed);
         lock_shared_slow();
     }
 
-    void unlock_shared() noexcept { state_.fetch_sub(1u, std::memory_order_release); }
+    void unlock_shared() noexcept {
+        const uint32_t prev = state_.fetch_sub(1u, std::memory_order_release);
+        if ((prev & kReaderMask) == 1u && (prev & kWaiters) != 0u) [[unlikely]] {
+            state_.fetch_and(~kWaiters, std::memory_order_release);
+            state_.notify_all();
+        }
+    }
 
     void lock_exclusive() noexcept {
-        uint32_t s = state_.fetch_add(kWriterWaitUnit, std::memory_order_relaxed) + kWriterWaitUnit;
-        uint32_t spins = 0;
+        uint32_t expected = 0u;
+        if (state_.compare_exchange_strong(expected, kWriterActive, std::memory_order_acquire,
+                                           std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        lock_exclusive_slow();
+    }
+
+    void unlock_exclusive() noexcept {
+        uint32_t expected = kWriterActive;
+        if (state_.compare_exchange_strong(expected, 0u, std::memory_order_release,
+                                           std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        if ((state_.fetch_and(~(kWriterActive | kWaiters), std::memory_order_release) & kWaiters) != 0u) {
+            state_.notify_all();
+        }
+    }
+
+private:
+    static constexpr uint32_t kWriterActive = 1u << 31;
+    static constexpr uint32_t kWaiters = 1u << 30;
+    static constexpr uint32_t kWriterWaitUnit = 1u << 16;
+    static constexpr uint32_t kWriterWaitMask = 0x3FFF'0000u;
+    static constexpr uint32_t kWriterMask = kWriterActive | kWriterWaitMask;
+    static constexpr uint32_t kReaderMask = 0x0000'FFFFu;
+    static constexpr uint32_t kSpinIters = 32u;
+
+    static void cpu_pause() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_pause();
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+        __yield();
+#else
+        __asm__ __volatile__("yield");
+#endif
+#endif
+    }
+
+    void lock_shared_slow() noexcept {
+        for (uint32_t spin = 0; spin < kSpinIters; ++spin) {
+            uint32_t s = state_.load(std::memory_order_relaxed);
+            if ((s & kWriterMask) == 0u && (s & kReaderMask) < kReaderMask) {
+                if (state_.compare_exchange_weak(s, s + 1u, std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+            cpu_pause();
+        }
         for (;;) {
+            uint32_t s = state_.load(std::memory_order_acquire);
+            if ((s & kWriterMask) == 0u && (s & kReaderMask) < kReaderMask) {
+                if (state_.compare_exchange_weak(s, s + 1u, std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+                    return;
+                }
+                continue;
+            }
+            if ((s & kWaiters) == 0u) {
+                if (!state_.compare_exchange_weak(s, s | kWaiters, std::memory_order_relaxed,
+                                                  std::memory_order_relaxed)) {
+                    continue;
+                }
+                s |= kWaiters;
+            }
+            state_.wait(s, std::memory_order_acquire);
+        }
+    }
+
+    void lock_exclusive_slow() noexcept {
+        for (uint32_t spin = 0; spin < kSpinIters; ++spin) {
+            uint32_t s = state_.load(std::memory_order_relaxed);
+            if ((s & (kWriterActive | kReaderMask)) == 0u) {
+                if (state_.compare_exchange_weak(s, s | kWriterActive, std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+            cpu_pause();
+        }
+        state_.fetch_add(kWriterWaitUnit, std::memory_order_relaxed);
+        for (;;) {
+            uint32_t s = state_.load(std::memory_order_acquire);
             if ((s & (kWriterActive | kReaderMask)) == 0u) {
                 const uint32_t desired = (s - kWriterWaitUnit) | kWriterActive;
                 if (state_.compare_exchange_weak(s, desired, std::memory_order_acquire,
@@ -41,46 +143,22 @@ public:
                 }
                 continue;
             }
-            backoff(spins);
-            s = state_.load(std::memory_order_relaxed);
-        }
-    }
-
-    void unlock_exclusive() noexcept { state_.fetch_sub(kWriterActive, std::memory_order_release); }
-
-private:
-    static constexpr uint32_t kWriterActive = 1u << 31;
-    static constexpr uint32_t kWriterWaitUnit = 1u << 16;
-    static constexpr uint32_t kWriterWaitMask = 0x7FFF'0000u;
-    static constexpr uint32_t kWriterMask = kWriterActive | kWriterWaitMask;
-    static constexpr uint32_t kReaderMask = 0x0000'FFFFu;
-
-    static void backoff(uint32_t& spins) noexcept {
-        if (spins < 64u) {
-            ++spins;
-        } else {
-            std::this_thread::yield();
-        }
-    }
-
-    void lock_shared_slow() noexcept {
-        uint32_t spins = 0;
-        uint32_t s = state_.load(std::memory_order_relaxed);
-        for (;;) {
-            if ((s & kWriterMask) == 0u) {
-                if (state_.compare_exchange_weak(s, s + 1u, std::memory_order_acquire,
-                                                 std::memory_order_relaxed)) {
-                    return;
+            if ((s & kWaiters) == 0u) {
+                if (!state_.compare_exchange_weak(s, s | kWaiters, std::memory_order_relaxed,
+                                                  std::memory_order_relaxed)) {
+                    continue;
                 }
-                continue;
+                s |= kWaiters;
             }
-            backoff(spins);
-            s = state_.load(std::memory_order_relaxed);
+            state_.wait(s, std::memory_order_acquire);
         }
     }
 
     alignas(64) std::atomic<uint32_t> state_{0};
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 class SharedRwGuard {
 public:
@@ -174,5 +252,15 @@ bool system_time_to_ticks(const Pg6SystemTime& st, uint64_t* out);
 
 // Fills `size` bytes from the platform CSPRNG (std::random_device). False if unavailable.
 bool secure_random(void* dst, size_t size);
+
+// Adaptive cooperative yield for Sleep(0) / SwitchToThread() spin loops.
+// Under Emscripten Wasm64, std::this_thread::yield() / sched_yield() is a no-op, so tight
+// busy-spin loops starve Chrome's pthread pool, audio pacer, and GPU workers. Detects sustained
+// tight yield bursts on the calling thread and returns a bounded sub-millisecond pause (in us)
+// so Wasm64 can briefly park via Atomics.wait while single/periodic yields stay zero-overhead.
+uint32_t compute_spin_yield_pause_us(uint32_t& streak,
+                                     int64_t& window_start_ns,
+                                     int64_t now_ns) noexcept;
+void cooperative_yield_for_spin() noexcept;
 
 }  // namespace playgta6::os::win32::compat_detail

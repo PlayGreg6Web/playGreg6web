@@ -631,7 +631,11 @@ public:
     void wake_waiters_locked() {
         // Lets a spinning waiter (see wait_for_objects) notice a state change without the lock.
         signal_seq.fetch_add(1, std::memory_order_release);
-        note_signal();
+        const bool had_waiters = !waiters.empty();
+        note_signal(had_waiters);
+        if (!had_waiters) {
+            return;
+        }
         for (size_t i = 0; i < waiters.size();) {
             WaitBlock* block = waiters[i].block;
             if (!is_signaled_for(block->thread_id)) {
@@ -653,14 +657,30 @@ public:
             const AcquireOutcome outcome = acquire(block->thread_id);
             block->publish_satisfied(index, outcome.abandoned, outcome.newly_owned);
         }
+        sync_waiters_flag();
+    }
+
+    void add_waiter_locked(WaiterLink link) {
+        waiters.push_back(link);
+        has_waiters.store(true, std::memory_order_release);
+    }
+
+    void erase_waiter_locked(const WaitBlock* block) {
+        std::erase_if(waiters, [block](const WaiterLink& link) { return link.block == block; });
+        sync_waiters_flag();
+    }
+
+    void sync_waiters_flag() noexcept {
+        has_waiters.store(!waiters.empty(), std::memory_order_release);
     }
 
     // Who signaled last and when (blocked_waits_json): set by every wake_waiters_locked().
-    void note_signal();
+    void note_signal(bool had_waiters);
 
     const Type type;
     std::mutex lock;
     std::vector<WaiterLink> waiters;  // FIFO
+    std::atomic<bool> has_waiters{false};
     std::atomic<uint32_t> signal_seq{0};
     std::atomic<int64_t> last_signal_ns{0};  // steady clock, 0 = never
     std::atomic<uint32_t> last_signal_tid{0};
@@ -674,32 +694,46 @@ using ObjectType = DispatcherObject::Type;
 class EventObject final : public DispatcherObject {
 public:
     EventObject(bool manual, bool initial)
-        : DispatcherObject(ObjectType::Event), manual_reset(manual), signaled(initial) {}
+        : DispatcherObject(ObjectType::Event),
+          manual_reset(manual),
+          signaled(initial),
+          signaled_atomic(initial) {}
 
     bool is_signaled_for(uint32_t) const override { return signaled; }
     AcquireOutcome acquire(uint32_t) override {
         if (!manual_reset) {
-            signaled = false;
+            set_signaled_locked(false);
         }
         return {};
     }
 
+    void set_signaled_locked(bool value) noexcept {
+        signaled = value;
+        signaled_atomic.store(value, std::memory_order_release);
+    }
+
     const bool manual_reset;
     bool signaled;
+    std::atomic<bool> signaled_atomic;
 };
 
 class SemaphoreObject final : public DispatcherObject {
 public:
     SemaphoreObject(int32_t initial, int32_t maximum_count)
-        : DispatcherObject(ObjectType::Semaphore), count(initial), maximum(maximum_count) {}
+        : DispatcherObject(ObjectType::Semaphore),
+          count(initial),
+          count_atomic(initial),
+          maximum(maximum_count) {}
 
     bool is_signaled_for(uint32_t) const override { return count > 0; }
     AcquireOutcome acquire(uint32_t) override {
         --count;
+        count_atomic.store(count, std::memory_order_release);
         return {};
     }
 
     int32_t count;
+    std::atomic<int32_t> count_atomic;
     const int32_t maximum;
 };
 
@@ -750,6 +784,7 @@ public:
     const Pg6ThreadStartRoutine start;
     void* const parameter;
     bool exited = false;
+    std::atomic<bool> exited_atomic{false};
     bool host_started = false;
     uint32_t exit_code = STILL_ACTIVE;
     uint32_t suspend_count;
@@ -884,8 +919,10 @@ int64_t steady_ns() {
 
 }  // namespace
 
-void DispatcherObject::note_signal() {
-    last_signal_ns.store(steady_ns(), std::memory_order_relaxed);
+void DispatcherObject::note_signal(bool had_waiters) {
+    if (had_waiters || wait_profile_on()) {
+        last_signal_ns.store(steady_ns(), std::memory_order_relaxed);
+    }
     last_signal_tid.store(fast_current_thread_id(), std::memory_order_relaxed);
     last_signal_caller.store(current_guest_caller(), std::memory_order_relaxed);
 }
@@ -1019,22 +1056,38 @@ private:
 
 using ObjectArray = std::array<std::shared_ptr<DispatcherObject>, MAXIMUM_WAIT_OBJECTS>;
 
-// Upper bound of the spin phase before a blocking wait parks the thread.
+// Upper bound of the spin phase before a blocking wait parks the thread (native only).
 constexpr auto kWaitSpinWindow = std::chrono::microseconds(20);
 
 // Short bounded spin before parking: producer/consumer pairs (render thread, Bink workers)
 // usually signal within microseconds, and a futex sleep + wake costs far more. Only a
 // wake_waiters_locked() on one of the objects ends the spin early; the caller then re-checks the
 // state under the object locks, so no wait is ever skipped.
+//
+// Under Emscripten Wasm64, cpu_pause() and std::this_thread::yield() are no-ops and Clock::now()
+// crosses Wasm->JS, so spinning for 20 us wastes hundreds of JS calls and starves Chrome's
+// pthread pool (including audio/GPU workers). Do a tiny pure-atomic poll and park immediately.
 void spin_for_single_signal(const DispatcherObject& object,
                             uint32_t seen,
                             bool infinite,
+                            Clock::time_point now,
                             Clock::time_point deadline) {
     if (object.signal_seq.load(std::memory_order_acquire) != seen) {
         return;
     }
-    const Clock::time_point now = Clock::now();
-    if (!infinite && now >= deadline) {
+#ifdef __EMSCRIPTEN__
+    (void)infinite;
+    (void)now;
+    (void)deadline;
+    for (uint32_t iter = 0; iter < 32u; ++iter) {
+        if (object.signal_seq.load(std::memory_order_acquire) != seen) {
+            return;
+        }
+    }
+#else
+    if (infinite) {
+        now = Clock::now();
+    } else if (now >= deadline) {
         return;
     }
     const Clock::time_point window_end = now + kWaitSpinWindow;
@@ -1052,18 +1105,33 @@ void spin_for_single_signal(const DispatcherObject& object,
             std::this_thread::yield();
         }
     }
+#endif
 }
 
 void spin_for_signal(const ObjectArray& objects,
                      uint32_t count,
                      bool infinite,
+                     Clock::time_point now,
                      Clock::time_point deadline) {
     std::array<uint32_t, MAXIMUM_WAIT_OBJECTS> seen{};
     for (uint32_t i = 0; i < count; ++i) {
         seen[i] = objects[i]->signal_seq.load(std::memory_order_acquire);
     }
-    const Clock::time_point now = Clock::now();
-    if (!infinite && now >= deadline) {
+#ifdef __EMSCRIPTEN__
+    (void)infinite;
+    (void)now;
+    (void)deadline;
+    for (uint32_t iter = 0; iter < 32u; ++iter) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (objects[i]->signal_seq.load(std::memory_order_acquire) != seen[i]) {
+                return;
+            }
+        }
+    }
+#else
+    if (infinite) {
+        now = Clock::now();
+    } else if (now >= deadline) {
         return;
     }
     const Clock::time_point window_end = now + kWaitSpinWindow;
@@ -1083,6 +1151,7 @@ void spin_for_signal(const ObjectArray& objects,
             std::this_thread::yield();
         }
     }
+#endif
 }
 
 // Wait-any, one object lock at a time in index order (so the lowest signaled index wins among
@@ -1110,7 +1179,7 @@ bool try_wait_any(const ObjectArray& objects, uint32_t count, WaitBlock& block, 
             if (block.state.load(std::memory_order_acquire) != WaitBlock::kWaiting) {
                 return true;  // handed off through an object queued earlier in this pass
             }
-            object.waiters.push_back({&block, i});
+            object.add_waiter_locked({&block, i});
             registered = i + 1;
         }
     }
@@ -1121,7 +1190,7 @@ void unregister_wait_block(const ObjectArray& objects, uint32_t registered, Wait
     for (uint32_t i = 0; i < registered; ++i) {
         DispatcherObject& object = *objects[i];
         std::lock_guard<std::mutex> guard(object.lock);
-        std::erase_if(object.waiters, [&](const WaiterLink& link) { return link.block == &block; });
+        object.erase_waiter_locked(&block);
     }
 }
 
@@ -1152,7 +1221,7 @@ bool try_wait_all(const ObjectArray& objects,
         result = first_abandoned < count ? WAIT_ABANDONED_0 + first_abandoned : WAIT_OBJECT_0;
     } else if (enqueue) {
         for (uint32_t i = 0; i < count; ++i) {
-            objects[i]->waiters.push_back({&block, i});
+            objects[i]->add_waiter_locked({&block, i});
         }
     }
     for (uint32_t k = count; k-- > 0;) {
@@ -1169,6 +1238,42 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
     if (!object) {
         SetLastError(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
+    }
+
+    // Lock-free fast paths for sticky signaled states (manual-reset event, exited thread) and
+    // zero-timeout polls on unsignaled events, semaphores, and running threads.
+    switch (object->type) {
+        case ObjectType::Event: {
+            const auto& ev = static_cast<const EventObject&>(*object);
+            const bool sig = ev.signaled_atomic.load(std::memory_order_acquire);
+            if (ev.manual_reset && sig) {
+                return WAIT_OBJECT_0;
+            }
+            if (timeout_ms == 0 && !sig) {
+                return WAIT_TIMEOUT;
+            }
+            break;
+        }
+        case ObjectType::Semaphore: {
+            if (timeout_ms == 0 &&
+                static_cast<const SemaphoreObject&>(*object).count_atomic.load(std::memory_order_acquire) <= 0) {
+                return WAIT_TIMEOUT;
+            }
+            break;
+        }
+        case ObjectType::Thread: {
+            const bool exited =
+                static_cast<const ThreadObject&>(*object).exited_atomic.load(std::memory_order_acquire);
+            if (exited) {
+                return WAIT_OBJECT_0;
+            }
+            if (timeout_ms == 0) {
+                return WAIT_TIMEOUT;
+            }
+            break;
+        }
+        case ObjectType::Mutex:
+            break;
     }
 
     const uint32_t thread_id = fast_current_thread_id();
@@ -1195,10 +1300,11 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
     }
 
     const bool infinite = timeout_ms == INFINITE_TIMEOUT;
+    const Clock::time_point now = infinite ? Clock::time_point{} : Clock::now();
     const Clock::time_point deadline =
-        infinite ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(timeout_ms);
+        infinite ? Clock::time_point::max() : now + std::chrono::milliseconds(timeout_ms);
 
-    spin_for_single_signal(*object, initial_seq, infinite, deadline);
+    spin_for_single_signal(*object, initial_seq, infinite, now, deadline);
 
     ScopedWaitBlock scoped_block(thread_id, false);
     WaitBlock& block = scoped_block.get();
@@ -1212,7 +1318,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
                 outcome = object->acquire(thread_id);
                 acquired = true;
             } else if (infinite || Clock::now() < deadline) {
-                object->waiters.push_back({&block, 0});
+                object->add_waiter_locked({&block, 0});
                 enqueued = true;
             }
         }
@@ -1247,7 +1353,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
 
     if (block.state.load(std::memory_order_acquire) != WaitBlock::kSatisfied) {
         std::lock_guard<std::mutex> guard(object->lock);
-        std::erase_if(object->waiters, [&](const WaiterLink& link) { return link.block == &block; });
+        object->erase_waiter_locked(&block);
         return WAIT_TIMEOUT;
     }
     note_parked_wake(block);
@@ -1256,7 +1362,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
 }
 
 uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t count, uint32_t thread_id,
-                  uint32_t timeout_ms, bool infinite, Clock::time_point deadline) {
+                  uint32_t timeout_ms, bool infinite, Clock::time_point now, Clock::time_point deadline) {
     ScopedWaitBlock scoped_block(thread_id, false);
     WaitBlock& block = scoped_block.get();
     uint32_t registered = 0;
@@ -1269,7 +1375,7 @@ uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t co
         return WAIT_TIMEOUT;
     }
 
-    spin_for_signal(objects, count, infinite, deadline);
+    spin_for_signal(objects, count, infinite, now, deadline);
     claimed = try_wait_any(objects, count, block, false, registered);
     if (claimed) {
         note_acquired(*objects[block.index], {block.abandoned, block.newly_owned});
@@ -1313,7 +1419,7 @@ uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t co
 }
 
 uint32_t wait_all(const ObjectArray& objects, const Handle* handles, uint32_t count, uint32_t thread_id,
-                  uint32_t timeout_ms, bool infinite, Clock::time_point deadline) {
+                  uint32_t timeout_ms, bool infinite, Clock::time_point now, Clock::time_point deadline) {
     std::array<uint32_t, MAXIMUM_WAIT_OBJECTS> lock_order{};
     for (uint32_t i = 0; i < count; ++i) {
         lock_order[i] = i;
@@ -1344,7 +1450,7 @@ uint32_t wait_all(const ObjectArray& objects, const Handle* handles, uint32_t co
         }
         if (!spun) {
             spun = true;
-            spin_for_signal(objects, count, infinite, deadline);
+            spin_for_signal(objects, count, infinite, now, deadline);
             continue;
         }
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, true, timeout_ms);
@@ -1398,11 +1504,13 @@ uint32_t wait_for_objects(uint32_t count,
 
     const uint32_t thread_id = fast_current_thread_id();
     const bool infinite = timeout_ms == INFINITE_TIMEOUT;
+    const Clock::time_point now = (infinite || timeout_ms == 0) ? Clock::time_point{} : Clock::now();
     const Clock::time_point deadline =
         (infinite || timeout_ms == 0) ? Clock::time_point::min()
-                                      : Clock::now() + std::chrono::milliseconds(timeout_ms);
-    return wait_all_objects ? wait_all(objects, handles, count, thread_id, timeout_ms, infinite, deadline)
-                            : wait_any(objects, handles, count, thread_id, timeout_ms, infinite, deadline);
+                                      : now + std::chrono::milliseconds(timeout_ms);
+    return wait_all_objects
+               ? wait_all(objects, handles, count, thread_id, timeout_ms, infinite, now, deadline)
+               : wait_any(objects, handles, count, thread_id, timeout_ms, infinite, now, deadline);
 }
 
 // ---------------------------------------------------------------------------
@@ -1835,6 +1943,7 @@ void thread_trampoline(std::shared_ptr<ThreadObject> self) {
     std::lock_guard<std::mutex> lock(self->lock);
     self->exit_code = exit_code;
     self->exited = true;
+    self->exited_atomic.store(true, std::memory_order_release);
     self->wake_waiters_locked();
 }
 
@@ -2051,8 +2160,13 @@ bool SetEvent(Handle event_handle) {
     if (event_traced(event_handle)) {
         event_trace_line("set", event_handle, "");
     }
+    if (event->manual_reset &&
+        event->signaled_atomic.load(std::memory_order_acquire) &&
+        !event->has_waiters.load(std::memory_order_acquire)) {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(event->lock);
-    event->signaled = true;
+    event->set_signaled_locked(true);
     event->wake_waiters_locked();
     return true;
 }
@@ -2066,8 +2180,11 @@ bool ResetEvent(Handle event_handle) {
     if (event_traced(event_handle)) {
         event_trace_line("reset", event_handle, "");
     }
+    if (!event->signaled_atomic.load(std::memory_order_acquire)) {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(event->lock);
-    event->signaled = false;
+    event->set_signaled_locked(false);
     return true;
 }
 
@@ -2110,6 +2227,7 @@ bool ReleaseSemaphore(Handle semaphore, int32_t release_count, int32_t* previous
         *previous_count = sem->count;
     }
     sem->count += release_count;
+    sem->count_atomic.store(sem->count, std::memory_order_release);
     sem->wake_waiters_locked();
     if (event_traced(semaphore)) {
         char detail[48];

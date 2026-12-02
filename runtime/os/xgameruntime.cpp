@@ -115,7 +115,7 @@ bool map_dispatch_mode(XTaskQueueDispatchMode mode,
 
 struct RuntimeState {
     std::mutex mutex;
-    uint32_t init_count = 0;
+    std::atomic<uint32_t> init_count{0};
     Pg6XTaskQueue* process_queue = nullptr;
 
     ~RuntimeState() {
@@ -145,7 +145,8 @@ RuntimeState& runtime_state() {
 HResult XGameRuntimeInitialize() {
     auto& state = runtime_state();
     std::lock_guard<std::mutex> lock(state.mutex);
-    ++state.init_count;
+    state.init_count.store(state.init_count.load(std::memory_order_relaxed) + 1u,
+                           std::memory_order_release);
     return S_OK_HR;
 }
 
@@ -154,11 +155,13 @@ void XGameRuntimeUninitialize() {
     {
         auto& state = runtime_state();
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.init_count == 0) {
+        const uint32_t cur = state.init_count.load(std::memory_order_relaxed);
+        if (cur == 0u) {
             return;
         }
-        --state.init_count;
-        if (state.init_count == 0) {
+        const uint32_t next = cur - 1u;
+        state.init_count.store(next, std::memory_order_release);
+        if (next == 0u) {
             queue_to_release = state.process_queue;
             state.process_queue = nullptr;
         }
@@ -170,9 +173,7 @@ void XGameRuntimeUninitialize() {
 }
 
 bool XGameRuntimeIsInitialized() {
-    auto& state = runtime_state();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    return state.init_count > 0;
+    return runtime_state().init_count.load(std::memory_order_acquire) > 0u;
 }
 
 // ---------------------------------------------------------------------------

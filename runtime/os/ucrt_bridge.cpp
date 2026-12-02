@@ -65,29 +65,33 @@ const char kProgName[] = "game_scarlett_master.exe";
 // the argv array (an array of guest VAs); g_cmdline_va the guest VA of the command line string.
 // __p___argv returns the address of g_argv itself, which the import bridge round-trips.
 std::mutex g_guest_state_mutex;
-playgta6::os::GuestHeap* g_guest_state_heap = nullptr;
+std::atomic<playgta6::os::GuestHeap*> g_guest_state_heap{nullptr};
 char** g_argv = nullptr;
 uint64_t g_cmdline_va = 0;
 
 void ensure_guest_crt_state() {
     playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
-    std::lock_guard<std::mutex> lock(g_guest_state_mutex);
-    if (g_guest_state_heap == &heap) {
+    if (g_guest_state_heap.load(std::memory_order_acquire) == &heap) [[likely]] {
         return;
     }
-    g_guest_state_heap = &heap;
+    std::lock_guard<std::mutex> lock(g_guest_state_mutex);
+    if (g_guest_state_heap.load(std::memory_order_relaxed) == &heap) {
+        return;
+    }
     using playgta6::os::HeapFamily;
     const uint64_t name_va = heap.alloc(sizeof(kProgName), 16, HeapFamily::Crt);
     const uint64_t argv_va = heap.alloc(2 * sizeof(uint64_t), 16, HeapFamily::Crt);
     g_cmdline_va = heap.alloc(1, 16, HeapFamily::Crt, playgta6::os::kHeapZeroMemory);
     if (name_va == 0 || argv_va == 0 || g_cmdline_va == 0) {
         g_argv = nullptr;
+        g_guest_state_heap.store(&heap, std::memory_order_release);
         return;
     }
     std::memcpy(heap.to_host(name_va), kProgName, sizeof(kProgName));
     const uint64_t table[2] = {name_va, 0};
     std::memcpy(heap.to_host(argv_va), table, sizeof(table));
     g_argv = reinterpret_cast<char**>(static_cast<uintptr_t>(argv_va));
+    g_guest_state_heap.store(&heap, std::memory_order_release);
 }
 
 // Static "C" locale struct matching Win64 UCRT `struct lconv`.

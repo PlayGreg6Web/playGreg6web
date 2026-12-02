@@ -18,6 +18,8 @@
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/threading.h"
+#include "os/win32_compat.h"
+#include "os/win32_compat_internal.h"
 #include "os/win32_kernel.h"
 #include "os/win32_rtl.h"
 #include "os/win32_sync.h"
@@ -1311,6 +1313,295 @@ void test_guest_window_sync_bounce_and_relocation() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 11. Sharded flat KernelHandleTable churn, rehash growth & backward-shift delete stress
+// ---------------------------------------------------------------------------
+
+void test_kernel_handle_table_sharded_churn_stress() {
+    using namespace playgta6::os::win32;
+
+    const KernelHandleCounts base = live_kernel_handles();
+
+    constexpr size_t kPinned = 64;
+    std::vector<Handle> pinned;
+    pinned.reserve(kPinned);
+    for (size_t i = 0; i < kPinned; ++i) {
+        const Handle ev = CreateEventW(nullptr, true, true, nullptr);
+        CHECK(ev != kNullHandle && ev != INVALID_HANDLE_VALUE);
+        pinned.push_back(ev);
+    }
+
+    constexpr int kReaders = 12;
+    constexpr int kChurners = 4;
+    constexpr int kChurnIters = 1500;
+    std::atomic<bool> stop_readers{false};
+    std::atomic<int> errors{0};
+
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&, r]() {
+            size_t idx = static_cast<size_t>(r);
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                const Handle h = pinned[idx & (kPinned - 1)];
+                if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0 || !SetEvent(h)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                ++idx;
+            }
+        });
+    }
+
+    // Churn threads hold small batches of ephemeral handles so shard tables grow past initial
+    // capacity (16) and heavily exercise backward-shift deletion under concurrent readers.
+    std::vector<std::thread> churners;
+    churners.reserve(kChurners);
+    for (int c = 0; c < kChurners; ++c) {
+        churners.emplace_back([&]() {
+            constexpr size_t kBatch = 16;
+            std::array<Handle, kBatch> batch{};
+            for (int iter = 0; iter < kChurnIters / static_cast<int>(kBatch); ++iter) {
+                for (size_t b = 0; b < kBatch; ++b) {
+                    const Handle h = ((b & 1u) == 0u)
+                                         ? CreateEventW(nullptr, false, true, nullptr)
+                                         : CreateSemaphoreA(nullptr, 1, 4, nullptr);
+                    if (h == kNullHandle || h == INVALID_HANDLE_VALUE) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                        batch[b] = kNullHandle;
+                        continue;
+                    }
+                    batch[b] = h;
+                    if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0 ||
+                        WaitForSingleObject(h, 0) != WAIT_TIMEOUT) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                // Close in scrambled order to maximize backward-shift probe-chain repairs.
+                for (size_t b = 0; b < kBatch; ++b) {
+                    const Handle h = batch[(b * 5u + 3u) % kBatch];
+                    if (h != kNullHandle && !CloseHandle(h)) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    for (auto& ch : churners) {
+        ch.join();
+    }
+    stop_readers.store(true, std::memory_order_release);
+    for (auto& rd : readers) {
+        rd.join();
+    }
+
+    CHECK(errors.load() == 0);
+    for (Handle h : pinned) {
+        CHECK(WaitForSingleObject(h, 0) == WAIT_OBJECT_0);
+        CHECK(CloseHandle(h));
+        CHECK(WaitForSingleObject(h, 0) == WAIT_FAILED);
+    }
+    const KernelHandleCounts after = live_kernel_handles();
+    CHECK(after.dispatcher == base.dispatcher);
+    CHECK(after.file == base.file);
+    CHECK(after.opaque == base.opaque);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Futex-backed AtomicRwLock writer-fairness & mutual-exclusion stress
+// ---------------------------------------------------------------------------
+
+void test_atomic_rwlock_futex_stress() {
+    using namespace playgta6::os::win32::compat_detail;
+
+    AtomicRwLock lock;
+    uint64_t a = 0;
+    uint64_t b = 0;
+    std::atomic<bool> stop{false};
+    std::atomic<int> breaks{0};
+    std::atomic<uint64_t> total_reads{0};
+
+    constexpr int kReaders = 12;
+    constexpr int kWriters = 4;
+    constexpr uint64_t kWritesPerWriter = 3000;
+
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&]() {
+            uint64_t reads = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                SharedRwGuard guard(lock);
+                if (a != b * 7u) {
+                    breaks.fetch_add(1, std::memory_order_relaxed);
+                }
+                ++reads;
+            }
+            total_reads.fetch_add(reads, std::memory_order_relaxed);
+        });
+    }
+
+    std::vector<std::thread> writers;
+    writers.reserve(kWriters);
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&]() {
+            for (uint64_t i = 0; i < kWritesPerWriter; ++i) {
+                UniqueRwGuard guard(lock);
+                ++b;
+                a = b * 7u;
+            }
+        });
+    }
+
+    for (auto& w : writers) {
+        w.join();
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& r : readers) {
+        r.join();
+    }
+
+    CHECK(breaks.load() == 0);
+    CHECK(b == static_cast<uint64_t>(kWriters) * kWritesPerWriter);
+    CHECK(a == b * 7u);
+    CHECK(total_reads.load() > 0u);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Lock-free wait/event/thread fast paths & adaptive spin-yield policy
+// ---------------------------------------------------------------------------
+
+void test_sync_lockfree_fast_paths_and_spin_yield_policy() {
+    using namespace playgta6::os::win32;
+
+    // 13a. Manual-reset event fast paths + concurrent parked waiter wakeups.
+    {
+        const Handle ev = CreateEventW(nullptr, true, false, nullptr);
+        CHECK(ev != kNullHandle && ev != INVALID_HANDLE_VALUE);
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+        CHECK(ResetEvent(ev));  // already unsignaled lock-free no-op
+        CHECK(SetEvent(ev));
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        CHECK(SetEvent(ev));  // already signaled with no waiters lock-free fast path
+        CHECK(ResetEvent(ev));
+        CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+
+        // Verify parked waiters are never missed when toggling SetEvent/ResetEvent across threads.
+        constexpr int kWaiters = 8;
+        constexpr int kRounds = 120;
+        std::atomic<int> arrived{0};
+        std::atomic<int> woke{0};
+        std::atomic<int> timeouts{0};
+        const Handle gate = CreateEventW(nullptr, true, false, nullptr);
+        CHECK(gate != kNullHandle);
+
+        std::vector<std::thread> waiters;
+        waiters.reserve(kWaiters);
+        for (int i = 0; i < kWaiters; ++i) {
+            waiters.emplace_back([&]() {
+                for (int r = 0; r < kRounds; ++r) {
+                    arrived.fetch_add(1, std::memory_order_acq_rel);
+                    if (WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0) {
+                        timeouts.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    woke.fetch_add(1, std::memory_order_acq_rel);
+                    if (WaitForSingleObject(gate, 5000) != WAIT_OBJECT_0) {
+                        timeouts.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+
+        for (int r = 1; r <= kRounds; ++r) {
+            while (arrived.load(std::memory_order_acquire) < r * kWaiters) {
+                std::this_thread::yield();
+            }
+            CHECK(ResetEvent(gate));
+            CHECK(SetEvent(ev));
+            while (woke.load(std::memory_order_acquire) < r * kWaiters) {
+                std::this_thread::yield();
+            }
+            CHECK(ResetEvent(ev));
+            CHECK(SetEvent(gate));
+        }
+
+        for (auto& w : waiters) {
+            w.join();
+        }
+        CHECK(timeouts.load() == 0);
+        CHECK(woke.load() == kRounds * kWaiters);
+        CHECK(CloseHandle(gate));
+        CHECK(CloseHandle(ev));
+    }
+
+    // 13b. Semaphore zero-timeout atomic poll + exited thread handle fast path.
+    {
+        const Handle sem = CreateSemaphoreA(nullptr, 0, 4, nullptr);
+        CHECK(sem != kNullHandle);
+        CHECK(WaitForSingleObject(sem, 0) == WAIT_TIMEOUT);
+        int32_t prev = -1;
+        CHECK(ReleaseSemaphore(sem, 2, &prev) && prev == 0);
+        CHECK(WaitForSingleObject(sem, 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(sem, 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(sem, 0) == WAIT_TIMEOUT);
+        CHECK(CloseHandle(sem));
+
+        std::atomic<bool> release_worker{false};
+        const Handle th = CreateThread(
+            nullptr, 0,
+            [](void* param) -> uint32_t {
+                auto* flag = static_cast<std::atomic<bool>*>(param);
+                while (!flag->load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return 0x42u;
+            },
+            &release_worker, 0, nullptr);
+        CHECK(th != kNullHandle);
+        CHECK(WaitForSingleObject(th, 0) == WAIT_TIMEOUT);
+        release_worker.store(true, std::memory_order_release);
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        // Repeated zero-timeout waits hit the exited_atomic lock-free fast path.
+        CHECK(WaitForSingleObject(th, 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(th, 0) == WAIT_OBJECT_0);
+        CHECK(CloseHandle(th));
+    }
+
+    // 13c. Adaptive spin-yield backoff policy (used by Sleep(0) / SwitchToThread on Wasm64).
+    {
+        uint32_t streak = 0;
+        int64_t window_start_ns = 0;
+        constexpr int64_t kMs = 1'000'000;
+
+        // First probe initializes the window and does not pause.
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 10 * kMs) == 0u);
+        CHECK(streak == 0u);
+
+        // Occasional yields (> 2 ms apart) never trigger a pause.
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 13 * kMs) == 0u);
+        CHECK(streak == 0u);
+
+        // Sustained tight spin (< 2 ms between 16-call probes) ramps 50 -> 100 -> 250 -> 500 -> 500 us.
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 13 * kMs + 200'000) == 50u);
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 13 * kMs + 400'000) == 100u);
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 13 * kMs + 600'000) == 250u);
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 13 * kMs + 800'000) == 500u);
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 14 * kMs) == 500u);
+        CHECK(streak == 4u);
+
+        // Any quiet gap > 2 ms immediately resets the streak so normal scheduling stays zero-latency.
+        CHECK(compat_detail::compute_spin_yield_pause_us(streak, window_start_ns, 17 * kMs) == 0u);
+        CHECK(streak == 0u);
+
+        // Smoke-check Sleep(0) and SwitchToThread() return cleanly.
+        pg6_win32_sleep(0);
+        CHECK(SwitchToThread());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1324,10 +1615,13 @@ int main() {
     test_qpc_monotonicity_under_stalls();
     test_httpfs_fair_mutex_stress();
     test_guest_window_sync_bounce_and_relocation();
+    test_kernel_handle_table_sharded_churn_stress();
+    test_atomic_rwlock_futex_stress();
+    test_sync_lockfree_fast_paths_and_spin_yield_policy();
 
     const int fails = g_failures.load();
     if (fails == 0) {
-        std::printf("PASS: test_os_sync_stress (all 10 multi-threaded stress suites passed)\n");
+        std::printf("PASS: test_os_sync_stress (all 13 multi-threaded stress suites passed)\n");
         return 0;
     }
     std::fprintf(stderr, "FAILED: test_os_sync_stress (%d failures)\n", fails);

@@ -21,6 +21,7 @@
 #include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/os_shim.h"
+#include "os/threading.h"
 #include "os/win32_compat.h"
 #include "os/win32_compat_internal.h"
 #include "os/win32_loader.h"
@@ -63,46 +64,8 @@ thread_local uint64_t t_stack_high = 0;
 thread_local int32_t t_current_priority = 0;
 thread_local uint8_t t_ideal_processor = 0;
 
-// Writer-fair RW lock (avoids Linux glibc pthread_rwlock_t reader-preferring writer starvation).
-class FairRwLock {
-public:
-    void lock_shared() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [&] { return !writer_active_ && waiting_writers_ == 0; });
-        ++active_readers_;
-    }
-
-    void unlock_shared() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (--active_readers_ == 0 && waiting_writers_ > 0) {
-            cv_.notify_all();
-        }
-    }
-
-    void lock() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        ++waiting_writers_;
-        cv_.wait(lock, [&] { return !writer_active_ && active_readers_ == 0; });
-        --waiting_writers_;
-        writer_active_ = true;
-    }
-
-    void unlock() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        writer_active_ = false;
-        cv_.notify_all();
-    }
-
-private:
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    size_t active_readers_ = 0;
-    size_t waiting_writers_ = 0;
-    bool writer_active_ = false;
-};
-
 struct PriorityTable {
-    mutable FairRwLock mutex;
+    mutable playgta6::os::SrwLock mutex;
     std::unordered_map<Handle, int32_t> by_handle;
     std::atomic<size_t> count{0};
 };
@@ -483,6 +446,55 @@ bool system_time_to_ticks(const Pg6SystemTime& st, uint64_t* out) {
     return true;
 }
 
+uint32_t compute_spin_yield_pause_us(uint32_t& streak,
+                                     int64_t& window_start_ns,
+                                     int64_t now_ns) noexcept {
+    constexpr int64_t kSpinWindowNs = 2'000'000;  // 2 ms
+    if (window_start_ns == 0 || now_ns < window_start_ns ||
+        (now_ns - window_start_ns) > kSpinWindowNs) {
+        window_start_ns = now_ns;
+        streak = 0;
+        return 0u;
+    }
+    window_start_ns = now_ns;
+    if (streak < 4u) {
+        ++streak;
+    }
+    switch (streak) {
+        case 1u: return 50u;
+        case 2u: return 100u;
+        case 3u: return 250u;
+        default: return 500u;
+    }
+}
+
+void cooperative_yield_for_spin() noexcept {
+#ifdef __EMSCRIPTEN__
+    struct SpinYieldState {
+        uint32_t calls_since_probe = 0;
+        uint32_t streak = 0;
+        int64_t window_start_ns = 0;
+    };
+    thread_local SpinYieldState st;
+    if (++st.calls_since_probe < 16u) [[likely]] {
+        std::this_thread::yield();
+        return;
+    }
+    st.calls_since_probe = 0;
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    const uint32_t pause_us = compute_spin_yield_pause_us(st.streak, st.window_start_ns, now_ns);
+    if (pause_us != 0u) {
+        std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
+    } else {
+        std::this_thread::yield();
+    }
+#else
+    std::this_thread::yield();
+#endif
+}
+
 }  // namespace compat_detail
 
 }  // namespace playgta6::os::win32
@@ -531,7 +543,7 @@ int32_t pg6_win32_get_thread_priority(Pg6Handle thread) {
     if (t.count.load(std::memory_order_acquire) == 0) {
         return 0;
     }
-    std::shared_lock<win32::FairRwLock> lock(t.mutex);
+    std::shared_lock<playgta6::os::SrwLock> lock(t.mutex);
     auto it = t.by_handle.find(thread);
     return it == t.by_handle.end() ? 0 : it->second;
 }
@@ -551,7 +563,7 @@ int32_t pg6_win32_set_thread_priority(Pg6Handle thread, int32_t priority) {
         win32::t_current_priority = priority;
     } else {
         auto& t = win32::priorities();
-        std::unique_lock<win32::FairRwLock> lock(t.mutex);
+        std::unique_lock<playgta6::os::SrwLock> lock(t.mutex);
         t.by_handle[thread] = priority;
         t.count.store(t.by_handle.size(), std::memory_order_release);
     }
@@ -713,7 +725,7 @@ char* pg6_win32_get_command_line_a(void) {
 
 void pg6_win32_sleep(uint32_t milliseconds) {
     if (milliseconds == 0) {
-        std::this_thread::yield();
+        cd::cooperative_yield_for_spin();
         return;
     }
     const playgta6::os::guest_window::ScopedSuspendWritePins suspend_pins;

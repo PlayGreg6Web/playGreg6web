@@ -1064,6 +1064,58 @@ void test_bink_apu_xapu_concurrency_and_wrap() {
     CHECK(pg6_mw_xapu_get_result_count(xapu, &remaining) == S_OK_HR);
     CHECK(remaining == 10u);
     CHECK(pg6_mw_xapu_disconnect(xapu) == S_OK_HR);
+
+    // 4. Lock-free pg6_mw_xma_contexts seqlock consistency under concurrent shape context alloc/release.
+    {
+        struct ShapeContexts {
+            uint32_t counts[6];
+            uint64_t arrays[6];
+        };
+        std::atomic<bool> xma_stop{false};
+        std::atomic<int> xma_ready{0};
+        std::atomic<uint64_t> torn_reads{0};
+        std::atomic<uint64_t> total_reads{0};
+        std::vector<std::thread> xma_readers;
+        for (int t = 0; t < 4; ++t) {
+            xma_readers.emplace_back([&]() {
+                xma_ready.fetch_add(1, std::memory_order_release);
+                uint64_t local_reads = 0;
+                while (!xma_stop.load(std::memory_order_acquire)) {
+                    uint32_t n = 0xDEADBEEFu;
+                    const uint64_t va = pg6_mw_xma_contexts(&n);
+                    if (va == 0u) {
+                        if (n != 0u) {
+                            torn_reads.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (n != 8u && n != 16u) {
+                        torn_reads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++local_reads;
+                }
+                total_reads.fetch_add(local_reads, std::memory_order_relaxed);
+            });
+        }
+        while (xma_ready.load(std::memory_order_acquire) < 4) {
+            std::this_thread::yield();
+        }
+        for (uint32_t iter = 0; iter < 150u; ++iter) {
+            ShapeContexts shape{};
+            shape.counts[4] = (iter & 1u) == 0u ? 8u : 16u;
+            CHECK(pg6_mw_acp_hal_allocate_shape_contexts(&shape) == S_OK_HR);
+            uint32_t n = 0;
+            const uint64_t va = pg6_mw_xma_contexts(&n);
+            CHECK(va == shape.arrays[4] && n == shape.counts[4]);
+            CHECK(pg6_mw_acp_hal_release_shape_contexts() == S_OK_HR);
+        }
+        xma_stop.store(true, std::memory_order_release);
+        for (auto& th : xma_readers) {
+            th.join();
+        }
+        CHECK(torn_reads.load() == 0u);
+        CHECK(total_reads.load() > 0u);
+        uint32_t final_n = 99u;
+        CHECK(pg6_mw_xma_contexts(&final_n) == 0u && final_n == 0u);
+    }
 }
 
 }  // namespace
