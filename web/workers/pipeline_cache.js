@@ -373,6 +373,10 @@
   const buildSyntheticFullscreenVertexWgsl = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'buildSyntheticFullscreenVertexWgsl');
   const analyzeInterstageCompatibility = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'analyzeInterstageCompatibility');
   const patchInterstageWgsl = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'patchInterstageWgsl');
+  const getColorTargetExpectedOutput = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'getColorTargetExpectedOutput');
+  const parseFragmentOutputs = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'parseFragmentOutputs');
+  const analyzeFragmentTargetCompatibility = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'analyzeFragmentTargetCompatibility');
+  const patchFragmentTargetsWgsl = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'patchFragmentTargetsWgsl');
 
   const PIPELINE_PRIORITY_TIERS = Object.freeze({
     CRITICAL: 'critical',
@@ -1787,8 +1791,21 @@
       let nextVsModule = vsModule;
       let vsPatched = false;
       let cachedVsMod = null;
+      let psIntegerFlatFixes = 0;
 
-      if (analysis.needsPatch) {
+      const needsVsPatch = Boolean(
+        analysis &&
+          (analysis.needsVsPatch !== undefined
+            ? analysis.needsVsPatch
+            : analysis.needsPatch)
+      );
+      const needsPsFlatPatch = Boolean(
+        analysis &&
+          Array.isArray(analysis.psIntegerFlatFixes) &&
+          analysis.psIntegerFlatFixes.length > 0
+      );
+
+      if (needsVsPatch) {
         const vsSummary = getRegisteredShaderModuleSummary(vsModule);
         const vsToken =
           resolveGpuHandleToken(vsModule) ||
@@ -1817,7 +1834,7 @@
               psEntryPoint: fsEntryPoint,
               analysis,
             });
-            if (patchResult.patched) {
+            if (patchResult.patched && patchResult.vsCode !== vsCode) {
               const baseLabel =
                 typeof vsModule.label === 'string' && vsModule.label.length > 0
                   ? vsModule.label
@@ -1864,6 +1881,64 @@
         }
       }
 
+      if (needsPsFlatPatch && typeof this._device.createShaderModule === 'function') {
+        if (!effectivePsCode) {
+          effectivePsCode = this._resolveStageWgslSource('fragment', fsModule, rawDescriptor, opts, {
+            allowLazyProvider: true,
+          });
+        }
+        if (effectivePsCode) {
+          const fsSummary = getRegisteredShaderModuleSummary(fsModule);
+          const fsToken =
+            resolveGpuHandleToken(nextFsModule) ||
+            (fsSummary && fsSummary.wgslHash ? `wgsl:${fsSummary.wgslHash}` : null) ||
+            `wgsl:${fnv1a64Hex(effectivePsCode)}`;
+          const psFlatKey = `psflat:${fsToken}|${effectivePsIface.entryPoint || 'fs_main'}|${analysis.patchSignature}`;
+          let cachedPsFlat = this._interstagePatchedModules.get(psFlatKey);
+          if (cachedPsFlat !== undefined) {
+            this._touchPatchedInterstageModule(psFlatKey, cachedPsFlat);
+          } else {
+            const psFlatResult = patchInterstageWgsl('', effectivePsCode, {
+              vsEntryPoint,
+              psEntryPoint: fsEntryPoint,
+              analysis: { ...analysis, needsVsPatch: false },
+            });
+            if (psFlatResult.patched && psFlatResult.psCode !== effectivePsCode) {
+              const baseFsLabel =
+                typeof fsModule.label === 'string' && fsModule.label.length > 0
+                  ? fsModule.label
+                  : fsToken;
+              let patchedPsFlatMod = null;
+              try {
+                patchedPsFlatMod = this._device.createShaderModule({
+                  label: `${baseFsLabel}:interstage-flat`,
+                  code: psFlatResult.psCode,
+                });
+              } catch (_psFlatErr) {
+                patchedPsFlatMod = null;
+              }
+              if (
+                patchedPsFlatMod &&
+                (typeof patchedPsFlatMod === 'object' || typeof patchedPsFlatMod === 'function')
+              ) {
+                setRegisteredObjectIdDirect(patchedPsFlatMod, `interstage:${psFlatKey}`);
+                cachedPsFlat = {
+                  module: patchedPsFlatMod,
+                  psIntegerFlatFixes: psFlatResult.psIntegerFlatFixes || analysis.psIntegerFlatFixes.length,
+                  patchSignature: psFlatResult.patchSignature,
+                };
+                this._cachePatchedInterstageModule(psFlatKey, cachedPsFlat);
+              }
+            }
+          }
+          if (cachedPsFlat !== undefined) {
+            nextFsModule = cachedPsFlat.module;
+            psPatched = true;
+            psIntegerFlatFixes = cachedPsFlat.psIntegerFlatFixes || 0;
+          }
+        }
+      }
+
       if (!vsPatched && !psPatched) {
         return { descriptor: effectiveDescriptor, patched: false };
       }
@@ -1871,6 +1946,9 @@
       this._stats.interstagePatchedPipelines += 1;
       if (psPatched) {
         this._stats.interstageLocationRemapFixes += locationRemapFixes;
+        if (psIntegerFlatFixes > 0) {
+          this._stats.interstageIntegerFlatFixes += psIntegerFlatFixes;
+        }
       }
       if (vsPatched && cachedVsMod) {
         this._stats.interstageFlatFixes += cachedVsMod.flatFixes;
@@ -6018,6 +6096,10 @@
     buildSyntheticFullscreenVertexWgsl,
     analyzeInterstageCompatibility,
     patchInterstageWgsl,
+    getColorTargetExpectedOutput,
+    parseFragmentOutputs,
+    analyzeFragmentTargetCompatibility,
+    patchFragmentTargetsWgsl,
     normalizeVisibility,
     normalizeFallbackProfile,
     normalizePipelinePriority,

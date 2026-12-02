@@ -76,8 +76,8 @@ constexpr uint32_t bpp_to_log2(uint32_t bytes_per_block) noexcept {
     }
 }
 
-constexpr std::array<FormatGeometry, 128> build_format_geometry_table() noexcept {
-    std::array<FormatGeometry, 128> t{};
+constexpr std::array<FormatGeometry, 192> build_format_geometry_table() noexcept {
+    std::array<FormatGeometry, 192> t{};
     auto set = [&](std::initializer_list<uint32_t> fmts, FormatGeometry g) {
         for (uint32_t f : fmts) {
             t[f] = g;
@@ -87,14 +87,14 @@ constexpr std::array<FormatGeometry, 128> build_format_geometry_table() noexcept
     set({1, 2, 3, 4}, {1, 1, 16, false, true});
     // 8 bytes per pixel (64-bit)
     set({9, 10, 11, 12, 13, 14, 15, 16, 17, 18}, {1, 1, 8, false, true});
-    // 4 bytes per pixel (32-bit)
+    // 4 bytes per pixel (32-bit, including XR_BIAS 89 and Xbox 116/117/189)
     set({23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-         39, 40, 41, 42, 43, 67, 87, 88, 90, 91, 92, 93, 116, 117},
+         39, 40, 41, 42, 43, 67, 87, 88, 89, 90, 91, 92, 93, 116, 117, 189},
         {1, 1, 4, false, true});
     // 2 bytes per pixel (16-bit)
     set({48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 85, 86, 115}, {1, 1, 2, false, true});
-    // 1 byte per pixel (8-bit)
-    set({60, 61, 62, 63, 64, 65}, {1, 1, 1, false, true});
+    // 1 byte per pixel (8-bit, including Xbox R4G4_UNORM 190)
+    set({60, 61, 62, 63, 64, 65, 190}, {1, 1, 1, false, true});
     // Block-compressed 4x4, 8 bytes per block (BC1, BC4)
     set({70, 71, 72, 79, 80, 81}, {4, 4, 8, true, true});
     // Block-compressed 4x4, 16 bytes per block (BC2, BC3, BC5, BC6H, BC7)
@@ -474,6 +474,10 @@ SubresourcePlan plan_subresource(const TextureLayoutDesc& desc, uint32_t mip) no
 
     if (desc.width == 0 || desc.height == 0 || desc.depth == 0) {
         p.error = "invalid texture dimensions (width, height, and depth must be non-zero)";
+        return p;
+    }
+    if (desc.depth > 1u && desc.array_size > 1u) {
+        p.error = "3D textures have no array slices";
         return p;
     }
 
@@ -1419,7 +1423,21 @@ TileMap tile_map(const TextureLayoutDesc& desc) noexcept {
         ++t.standard_mips;
     }
     t.packed_mips = t.mips - t.standard_mips;
-    t.tail_tiles = t.packed_mips != 0u ? 1u : 0u;
+    if (t.packed_mips != 0u) {
+        if (c.shape.thick_3d) {
+            const uint32_t tail_depth = shift_ceil(desc.depth, t.standard_mips);
+            uint64_t pad_tail_d = 0;
+            if (!checked_align_pow2_u64(tail_depth, c.bd, &pad_tail_d) ||
+                (pad_tail_d / c.bd) > std::numeric_limits<uint32_t>::max()) {
+                return TileMap{};
+            }
+            t.tail_tiles = static_cast<uint32_t>(pad_tail_d / c.bd);
+        } else {
+            t.tail_tiles = 1u;
+        }
+    } else {
+        t.tail_tiles = 0u;
+    }
     t.tail_start_tile = t.packed_mips != 0u ? c.macro_offset[t.standard_mips] / t.block_bytes : 0u;
     t.total_tiles = c.total_bytes / t.block_bytes;
     t.slice_tiles = (c.shape.thick_3d || desc.array_size <= 1u) ? t.total_tiles : t.total_tiles / desc.array_size;
@@ -1620,6 +1638,10 @@ DetileResult detile_linear(const TextureLayoutDesc& desc, uint32_t mip, uint32_t
         return res;
     }
     const uint32_t layers = std::max(desc.array_size, 1u);
+    if (desc.depth > 1u && layers > 1u) {
+        res.error = "3D textures have no array slices";
+        return res;
+    }
     const bool all = array_slice == kAllSlices;
     if (!all && array_slice >= layers) {
         res.error = "array slice out of range";
@@ -1846,7 +1868,7 @@ uint32_t suggest_swizzle_mode(const SuggestSwizzleDesc& s) noexcept {
     }
     int pick = -1;
     for (int i = 2; i >= 0 && pick < 0; --i) {
-        if (pad[i] != 0u && pad[i] <= 2u * best) {
+        if (pad[i] != 0u && (best > std::numeric_limits<uint64_t>::max() / 2u || pad[i] <= 2u * best)) {
             pick = i;
         }
     }

@@ -34,6 +34,7 @@ const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_FILE_COUNT = 4096;
 const TEMP_SUFFIX = '.tmp';
+const OPFS_SWAP_SUFFIX = '.pgud.swap';
 const QUARANTINE_PREFIX = '__quarantine__/';
 const DEFAULT_MAX_QUARANTINE_FILES = 32;
 const DEFAULT_MAX_QUARANTINE_BYTES = 8 * 1024 * 1024;
@@ -1171,6 +1172,19 @@ function createMemoryUserdataBackend(initialRecords = []) {
   return new InMemoryUserdataBackend(initialRecords);
 }
 
+function isOpfsWriteCapabilityError(err) {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  return Boolean(
+    err.code === 'OPFS_WRITE_UNSUPPORTED' ||
+      err.code === 'OPFS_UNAVAILABLE' ||
+      err.name === 'SecurityError' ||
+      err.name === 'NotSupportedError' ||
+      err.name === 'NotAllowedError',
+  );
+}
+
 class OpfsUserdataBackend {
   constructor(options = {}) {
     this.kind = BACKEND_KINDS.OPFS;
@@ -1182,6 +1196,7 @@ class OpfsUserdataBackend {
     this._dirHandle = null;
     this._dirPromise = null;
     this._closed = false;
+    this._supportsAtomicMove = null;
     this._corruptFileMap = new Map();
     this._ioMode = 'auto';
     this._stats = {
@@ -1189,6 +1204,7 @@ class OpfsUserdataBackend {
       writableWrites: 0,
       syncReads: 0,
       fileReads: 0,
+      atomicMoves: 0,
       corruptFilesDetected: 0,
     };
   }
@@ -1207,6 +1223,7 @@ class OpfsUserdataBackend {
       writableWrites: this._stats.writableWrites,
       syncReads: this._stats.syncReads,
       fileReads: this._stats.fileReads,
+      atomicMoves: this._stats.atomicMoves,
       corruptFilesDetected: this._stats.corruptFilesDetected,
     };
   }
@@ -1237,7 +1254,23 @@ class OpfsUserdataBackend {
     return this._dirPromise;
   }
 
+  async _removeEntryBestEffort(dir, fileName) {
+    if (!dir || !fileName || typeof dir.removeEntry !== 'function') {
+      return;
+    }
+    try {
+      await dir.removeEntry(fileName);
+    } catch {
+      // Best-effort cleanup of staging/swap artifacts.
+    }
+  }
+
   async _writeFileHandle(fileHandle, bytes) {
+    const writeBytes =
+      typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer
+        ? bytes.slice()
+        : bytes;
+
     if (this._useSyncAccessHandle && typeof fileHandle.createSyncAccessHandle === 'function') {
       let syncHandle = null;
       let syncAcquired = false;
@@ -1247,10 +1280,20 @@ class OpfsUserdataBackend {
         if (typeof syncHandle.truncate === 'function') {
           await syncHandle.truncate(0);
         }
-        if (bytes.byteLength > 0) {
-          const written = await syncHandle.write(bytes, { at: 0 });
-          if (typeof written === 'number' && written !== bytes.byteLength) {
-            throw new Error(`Short OPFS sync write: wrote ${written} of ${bytes.byteLength} bytes`);
+        if (writeBytes.byteLength > 0) {
+          let offset = 0;
+          while (offset < writeBytes.byteLength) {
+            const view = offset === 0 ? writeBytes : writeBytes.subarray(offset);
+            const written = await syncHandle.write(view, { at: offset });
+            if (typeof written !== 'number') {
+              break;
+            }
+            if (!Number.isFinite(written) || written <= 0) {
+              throw new Error(
+                `Short OPFS sync write: wrote ${offset} of ${writeBytes.byteLength} bytes`,
+              );
+            }
+            offset += written;
           }
         }
         if (typeof syncHandle.flush === 'function') {
@@ -1281,7 +1324,7 @@ class OpfsUserdataBackend {
     if (typeof fileHandle.createWritable === 'function') {
       const writable = await fileHandle.createWritable();
       try {
-        await writable.write(bytes);
+        await writable.write(writeBytes);
         await writable.close();
         this._stats.writableWrites += 1;
         this._ioMode = 'writable';
@@ -1298,7 +1341,11 @@ class OpfsUserdataBackend {
       }
     }
 
-    throw new Error('OPFS FileSystemFileHandle supports neither createSyncAccessHandle nor createWritable');
+    const err = new Error(
+      'OPFS FileSystemFileHandle supports neither createSyncAccessHandle nor createWritable',
+    );
+    err.code = 'OPFS_WRITE_UNSUPPORTED';
+    throw err;
   }
 
   async _readFileHandle(fileHandle) {
@@ -1399,6 +1446,53 @@ class OpfsUserdataBackend {
     const fileName = encodeOpfsKeyFilename(record.path);
     const encoded = encodeOpfsRecord(record);
     const dir = await this._getDirHandle();
+
+    // For live userdata records, prefer atomic temp-swap + FileSystemFileHandle.move()
+    // (Chrome 111+ OPFS) so overwriting an existing save never truncates the committed
+    // file in place if a crash, tab close, or QuotaExceededError happens mid-write.
+    if (fileName.startsWith('u_') && this._supportsAtomicMove !== false) {
+      const swapName = `a_${fileName.slice(2, -5)}${OPFS_SWAP_SUFFIX}`;
+      let swapHandle = null;
+      let moveAvailable = false;
+      try {
+        swapHandle = await dir.getFileHandle(swapName, { create: true });
+        moveAvailable = Boolean(swapHandle && typeof swapHandle.move === 'function');
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          throw err;
+        }
+        moveAvailable = false;
+      }
+
+      if (moveAvailable) {
+        try {
+          await this._writeFileHandle(swapHandle, encoded);
+        } catch (writeErr) {
+          await this._removeEntryBestEffort(dir, swapName);
+          throw writeErr;
+        }
+        try {
+          await swapHandle.move(fileName);
+          this._supportsAtomicMove = true;
+          this._stats.atomicMoves += 1;
+          this._corruptFileMap.delete(record.path);
+          return;
+        } catch (moveErr) {
+          await this._removeEntryBestEffort(dir, swapName);
+          if (isQuotaExceededError(moveErr)) {
+            throw moveErr;
+          }
+          // Platform/mock does not support move(): fall back to direct write cleanly.
+          this._supportsAtomicMove = false;
+        }
+      } else {
+        this._supportsAtomicMove = false;
+        if (swapHandle) {
+          await this._removeEntryBestEffort(dir, swapName);
+        }
+      }
+    }
+
     const fileHandle = await dir.getFileHandle(fileName, { create: true });
     await this._writeFileHandle(fileHandle, encoded);
     this._corruptFileMap.delete(record.path);
@@ -1461,6 +1555,10 @@ class OpfsUserdataBackend {
         this._corruptFileMap.delete(key);
       }
     }
+    if (fileName.startsWith('u_') && this._supportsAtomicMove !== false) {
+      const swapName = `a_${fileName.slice(2, -5)}${OPFS_SWAP_SUFFIX}`;
+      await this._removeEntryBestEffort(dir, swapName);
+    }
   }
 
   async getAll() {
@@ -1470,7 +1568,15 @@ class OpfsUserdataBackend {
 
     for (let i = 0; i < files.length; i += 1) {
       const { name, handle } = files[i];
-      if (!name || (!name.endsWith('.pgud') && !name.endsWith('.pgud.tmp'))) {
+      if (!name) {
+        continue;
+      }
+      if (name.endsWith(OPFS_SWAP_SUFFIX)) {
+        // Reclaim orphaned atomic-move swap artifacts from interrupted writes.
+        await this._removeEntryBestEffort(dir, name);
+        continue;
+      }
+      if (!name.endsWith('.pgud') && !name.endsWith('.pgud.tmp')) {
         continue;
       }
       let rawBytes;
@@ -1480,8 +1586,25 @@ class OpfsUserdataBackend {
         if (isNotFoundError(err)) {
           continue;
         }
-        this._stats.corruptFilesDetected += 1;
-        rawBytes = new Uint8Array(0);
+        // Never misclassify a transient SyncAccessHandle lock as file corruption.
+        if (err && err.name === 'NoModificationAllowedError') {
+          await Promise.resolve();
+          try {
+            rawBytes = await this._readFileHandle(handle);
+          } catch (retryErr) {
+            if (
+              isNotFoundError(retryErr) ||
+              (retryErr && retryErr.name === 'NoModificationAllowedError')
+            ) {
+              continue;
+            }
+            this._stats.corruptFilesDetected += 1;
+            rawBytes = new Uint8Array(0);
+          }
+        } else {
+          this._stats.corruptFilesDetected += 1;
+          rawBytes = new Uint8Array(0);
+        }
       }
 
       const decoded = decodeOpfsRecord(rawBytes);
@@ -1560,6 +1683,7 @@ class OpfsUserdataBackend {
     this._closed = true;
     this._dirHandle = null;
     this._dirPromise = null;
+    this._supportsAtomicMove = null;
     this._corruptFileMap.clear();
   }
 }
@@ -1960,6 +2084,55 @@ class UserdataStore {
     }
   }
 
+  async _waitForPendingPath(validPath) {
+    const debounced = this._debouncedWrites.get(validPath);
+    if (debounced) {
+      this._enqueueDebouncedEntry(debounced);
+    }
+    while (
+      this._activeMutations > 0 ||
+      this._pendingWrites.has(validPath) ||
+      this._debouncedWrites.has(validPath)
+    ) {
+      const nextDebounced = this._debouncedWrites.get(validPath);
+      if (nextDebounced) {
+        this._enqueueDebouncedEntry(nextDebounced);
+      }
+      await this._mutationTail;
+    }
+  }
+
+  async _waitForPendingPrefix(normalizedPrefix) {
+    const flushMatchingDebounced = () => {
+      if (this._debouncedWrites.size === 0) {
+        return;
+      }
+      for (const [key, entry] of Array.from(this._debouncedWrites.entries())) {
+        if (key.startsWith(normalizedPrefix)) {
+          this._enqueueDebouncedEntry(entry);
+        }
+      }
+    };
+    const hasPendingForPrefix = () => {
+      for (const key of this._pendingWrites.keys()) {
+        if (key.startsWith(normalizedPrefix)) {
+          return true;
+        }
+      }
+      for (const key of this._debouncedWrites.keys()) {
+        if (key.startsWith(normalizedPrefix)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    flushMatchingDebounced();
+    while (this._activeMutations > 0 || hasPendingForPrefix()) {
+      flushMatchingDebounced();
+      await this._mutationTail;
+    }
+  }
+
   _clearIndexMaps() {
     this._metaIndex.clear();
     this._dirIndex.clear();
@@ -2225,7 +2398,12 @@ class UserdataStore {
 
     const deltaBytes = projectedBytes - baseBytes;
     if (deltaBytes > 0 && typeof this.storageEstimate === 'function') {
-      const estimate = await this.storageEstimate();
+      let estimate = null;
+      try {
+        estimate = await this.storageEstimate();
+      } catch {
+        estimate = null;
+      }
       if (
         estimate &&
         typeof estimate === 'object' &&
@@ -2639,8 +2817,30 @@ class UserdataStore {
   async _putRawRecord(record) {
     await this._ensureBackendReady();
     if (this.backend) {
-      await this.backend.put(record);
-      return;
+      try {
+        await this.backend.put(record);
+        return;
+      } catch (err) {
+        // If OPFS directory creation succeeded (e.g. main-thread browser without
+        // SyncAccessHandle or createWritable) and no OPFS write has ever succeeded,
+        // fall back cleanly to IndexedDB or in-memory storage and retry.
+        if (
+          this._activeBackendKind === BACKEND_KINDS.OPFS &&
+          this._opfsBackend &&
+          this._opfsBackend._stats.syncWrites === 0 &&
+          this._opfsBackend._stats.writableWrites === 0 &&
+          isOpfsWriteCapabilityError(err)
+        ) {
+          this._activateFallbackSync(err);
+          if (this.backend) {
+            await this.backend.put(record);
+            return;
+          }
+          await this._runTransaction('readwrite', (store) => store.put(record));
+          return;
+        }
+        throw err;
+      }
     }
     await this._runTransaction('readwrite', (store) => store.put(record));
   }
@@ -2970,6 +3170,17 @@ class UserdataStore {
       const restoredEntries = [];
       const startEpoch = this._indexEpoch;
       try {
+        if (this._activeMutations > 0 || this._pendingWrites.size > 0 || this._debouncedWrites.size > 0) {
+          await this.flushPendingWrites();
+          if (timedOut) {
+            return {
+              restored: 0,
+              skipped: 0,
+              timedOut: true,
+              error: `IndexedDB restore timed out after ${timeoutMs}ms`,
+            };
+          }
+        }
         const records = await this._getAllRecords();
         if (timedOut) {
           return {
@@ -3290,13 +3501,7 @@ class UserdataStore {
     });
   }
 
-  async getFile(path) {
-    const validPath = validateUserdataPath(path);
-    const debounced = this._debouncedWrites.get(validPath);
-    if (debounced) {
-      this._enqueueDebouncedEntry(debounced);
-      await this._mutationTail;
-    }
+  async _getFileUnlocked(validPath) {
     this._stats.reads += 1;
 
     if (this._indexReady && !this._metaIndex.has(validPath)) {
@@ -3327,6 +3532,12 @@ class UserdataStore {
       data: checked.data,
       mtime: checked.mtime,
     };
+  }
+
+  async getFile(path) {
+    const validPath = validateUserdataPath(path);
+    await this._waitForPendingPath(validPath);
+    return this._getFileUnlocked(validPath);
   }
 
   async _deleteFileUnlocked(validPath) {
@@ -3362,10 +3573,7 @@ class UserdataStore {
     return this._withMutationLock(() => this._deleteFileUnlocked(validPath));
   }
 
-  async listFiles() {
-    if (this._debouncedWrites.size > 0) {
-      await this.flushPendingWrites();
-    }
+  async _listFilesUnlocked() {
     const startEpoch = this._indexEpoch;
     const records = await this._getAllRecords();
     const out = [];
@@ -3405,12 +3613,17 @@ class UserdataStore {
     return out;
   }
 
+  async listFiles() {
+    await this.flushPendingWrites();
+    return this._listFilesUnlocked();
+  }
+
   async _listByPrefixUnlocked(normalizedPrefix) {
     const indexed = await this._ensureIndex({ countHit: true });
     if (indexed) {
       return this._getSortedPathsForPrefix(normalizedPrefix);
     }
-    const files = await this.listFiles();
+    const files = await this._listFilesUnlocked();
     const paths = [];
     for (const file of files) {
       if (file.path.startsWith(normalizedPrefix)) {
@@ -3423,18 +3636,7 @@ class UserdataStore {
 
   async listByPrefix(prefix) {
     const normalizedPrefix = validateUserdataPrefix(prefix);
-    if (this._debouncedWrites.size > 0) {
-      let needsFlush = false;
-      for (const [key, entry] of Array.from(this._debouncedWrites.entries())) {
-        if (key.startsWith(normalizedPrefix)) {
-          this._enqueueDebouncedEntry(entry);
-          needsFlush = true;
-        }
-      }
-      if (needsFlush) {
-        await this._mutationTail;
-      }
-    }
+    await this._waitForPendingPrefix(normalizedPrefix);
     return this._listByPrefixUnlocked(normalizedPrefix);
   }
 
@@ -3488,7 +3690,7 @@ class UserdataStore {
       const deleted = await this._deletePrefixUnlocked(USERDATA_PREFIX);
       let quarantinedRemoved = 0;
       if (includeQuarantine) {
-        const entries = await this.listQuarantined();
+        const entries = await this._listQuarantinedUnlocked();
         for (let i = 0; i < entries.length; i += 1) {
           await this._deleteRawRecord(entries[i].quarantineKey);
           quarantinedRemoved += 1;
@@ -3505,17 +3707,13 @@ class UserdataStore {
 
   async getMetadata(path) {
     const validPath = validateUserdataPath(path);
-    const debounced = this._debouncedWrites.get(validPath);
-    if (debounced) {
-      this._enqueueDebouncedEntry(debounced);
-      await this._mutationTail;
-    }
+    await this._waitForPendingPath(validPath);
     const indexed = await this._ensureIndex({ countHit: true });
     if (indexed) {
       const meta = this._metaIndex.get(validPath);
       return meta ? cloneMetadataEntry(meta) : null;
     }
-    const file = await this.getFile(validPath);
+    const file = await this._getFileUnlocked(validPath);
     if (!file) return null;
     return buildMetadataEntry(file.path, file.data.byteLength, file.mtime);
   }
@@ -3531,6 +3729,7 @@ class UserdataStore {
 
   async listMetadataByPrefix(prefix) {
     const normalizedPrefix = validateUserdataPrefix(prefix);
+    await this._waitForPendingPrefix(normalizedPrefix);
     const indexed = await this._ensureIndex({ countHit: true });
     if (indexed) {
       const sortedPaths = this._getSortedPathsForPrefix(normalizedPrefix);
@@ -3547,7 +3746,7 @@ class UserdataStore {
       return out;
     }
 
-    const files = await this.listFiles();
+    const files = await this._listFilesUnlocked();
     const out = [];
     for (const file of files) {
       if (file.path.startsWith(normalizedPrefix)) {
@@ -3575,6 +3774,7 @@ class UserdataStore {
       namePrefix = options.namePrefix;
     }
 
+    await this._waitForPendingPrefix(normalizedRoot);
     const indexed = await this._ensureIndex({ countHit: true });
     const cacheKey = `${normalizedRoot}\0${namePrefix}`;
     if (indexed) {
@@ -3629,7 +3829,7 @@ class UserdataStore {
         }
       }
     } else {
-      const files = await this.listFiles();
+      const files = await this._listFilesUnlocked();
       for (const file of files) {
         if (file.path.startsWith(normalizedRoot)) {
           accumulate(file.path, file.data.byteLength, file.mtime);
@@ -3729,6 +3929,7 @@ class UserdataStore {
   }
 
   async getQuotaInfo() {
+    await this.flushPendingWrites();
     const indexed = await this._ensureIndex({ countHit: true });
     let usedBytes = 0;
     let fileCount = 0;
@@ -3736,7 +3937,7 @@ class UserdataStore {
       usedBytes = this._indexedTotalBytes;
       fileCount = this._metaIndex.size;
     } else {
-      const usage = await this.getUsageStats();
+      const usage = await this._getUsageStatsUnlocked();
       usedBytes = usage.totalBytes;
       fileCount = usage.fileCount;
     }
@@ -3753,7 +3954,7 @@ class UserdataStore {
     };
   }
 
-  async listQuarantined() {
+  async _listQuarantinedUnlocked() {
     const records = await this._getAllRecords();
     const out = [];
     for (let i = 0; i < records.length; i += 1) {
@@ -3770,9 +3971,14 @@ class UserdataStore {
     return out;
   }
 
+  async listQuarantined() {
+    await this.flushPendingWrites();
+    return this._listQuarantinedUnlocked();
+  }
+
   async purgeQuarantine() {
     return this._withMutationLock(async () => {
-      const entries = await this.listQuarantined();
+      const entries = await this._listQuarantinedUnlocked();
       let removed = 0;
       let reclaimedBytes = 0;
       for (let i = 0; i < entries.length; i += 1) {
@@ -3821,6 +4027,7 @@ class UserdataStore {
       backendFallbacks: this._stats.backendFallbacks,
       opfsSyncWrites: opfsStats ? opfsStats.syncWrites : 0,
       opfsWritableWrites: opfsStats ? opfsStats.writableWrites : 0,
+      opfsAtomicMoves: opfsStats ? opfsStats.atomicMoves : 0,
       lastWriteDurationMs: this._stats.lastWriteDurationMs,
       indexReady: this._indexReady,
       indexedFiles: this._metaIndex.size,
@@ -3854,7 +4061,7 @@ class UserdataStore {
     this._stats.lastWriteDurationMs = 0;
   }
 
-  async getUsageStats() {
+  async _getUsageStatsUnlocked() {
     const indexed = await this._ensureIndex({ countHit: true });
     if (indexed) {
       const sortedKeys = Array.from(this._containerBuckets.keys()).sort(compareAscii);
@@ -3873,7 +4080,7 @@ class UserdataStore {
       };
     }
 
-    const files = await this.listFiles();
+    const files = await this._listFilesUnlocked();
     let totalBytes = 0;
     const prefixMap = new Map();
 
@@ -3907,15 +4114,25 @@ class UserdataStore {
     };
   }
 
+  async getUsageStats() {
+    await this.flushPendingWrites();
+    return this._getUsageStatsUnlocked();
+  }
+
   async exportArchive(options = {}) {
     const filterPrefix =
       options && options.prefix !== undefined ? validateUserdataPrefix(options.prefix) : null;
+    if (filterPrefix) {
+      await this._waitForPendingPrefix(filterPrefix);
+    } else {
+      await this.flushPendingWrites();
+    }
     const entries = [];
 
     if (filterPrefix && this._indexReady) {
       const paths = await this._listByPrefixUnlocked(filterPrefix);
       for (let i = 0; i < paths.length; i += 1) {
-        const file = await this.getFile(paths[i]);
+        const file = await this._getFileUnlocked(paths[i]);
         if (!file) continue;
         entries.push({
           path: file.path,
@@ -3925,7 +4142,7 @@ class UserdataStore {
         });
       }
     } else {
-      const files = await this.listFiles();
+      const files = await this._listFilesUnlocked();
       for (const file of files) {
         const validPath = validateUserdataPath(file.path);
         if (filterPrefix && !validPath.startsWith(filterPrefix)) {

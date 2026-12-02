@@ -464,6 +464,8 @@ public:
     // O(1) when nothing in the heap changed, otherwise skips unallocated pages and
     // checks at most O(count / kGenerationBlockSize + 2 * kGenerationBlockSize).
     bool range_changed_since(uint32_t first, uint32_t count, uint64_t since) const noexcept;
+    // O(1) single-slot fast path for HeapIndexed hit validation.
+    bool slot_changed_since(uint32_t index, uint64_t since) const noexcept;
 
     // Index-based writes (callers validate the index). Return true if content changed.
     bool write_view(uint32_t index, const ViewDescriptor& record) noexcept;
@@ -601,6 +603,13 @@ public:
     static uint32_t handle_serial(uint64_t handle_ptr) noexcept {
         return static_cast<uint32_t>(handle_ptr >> 32) & 0x3fffffffu;
     }
+
+    // Resolves a batch of GPU descriptor handles under a single shared lock acquisition
+    // (avoiding per-slot shared_mutex contention when refreshing bindless/memory-backed groups).
+    void resolve_gpu_batch(
+        std::span<const uint64_t> handle_ptrs,
+        ResolvedDescriptor* out,
+        uint8_t* ok_out) const noexcept;
 
 private:
     Status resolve_locked(uint64_t ptr, uint32_t tag, ResolvedDescriptor* out) const noexcept;
@@ -1399,11 +1408,15 @@ private:
         return static_cast<size_t>(((id + (view ? 0x5bd1e995u : 0u)) * 0x9E3779B1u) >> 16) & (kIdFilterBits - 1);
     }
     bool filter_may_hold(uint32_t id, bool view) const noexcept {
+        if (id_filter_.empty()) {
+            return false;
+        }
         const size_t b = id_filter_bit(id, view);
         return ((id_filter_[b >> 6] >> (b & 63)) & 1u) != 0;
     }
     void rebuild_id_filter();
-    std::vector<uint64_t> id_filter_ = std::vector<uint64_t>(kIdFilterBits / 64, 0);
+    void reset_id_tracking() noexcept;
+    std::vector<uint64_t> id_filter_;  // lazily allocated (8 KiB) on first noted non-zero id
     size_t filter_notes_ = 0;  // note_group_ids calls since the filter was last rebuilt
     // Exact eviction index next to the filter: (view flag << 32 | id) -> key hashes of the groups
     // noted with that id. Same invariant as the filter (every id a cached group references was noted
@@ -1411,11 +1424,32 @@ private:
     // the filter saturates (a large cache sets most of its bits). Entries of dropped or rebuilt groups
     // go stale and are verified against the group (references_any) before an evict; the index is
     // rebuilt with the filter. Keys retired by an evict are erased (no cached group references them
-    // afterwards).
+    // afterwards). Up to 4 hashes stay inline to avoid per-resource heap allocations on misses.
+    struct IdHashList {
+        static constexpr uint32_t kInlineCap = 4;
+        std::array<uint64_t, kInlineCap> small{};
+        uint32_t small_count = 0;
+        std::vector<uint64_t> overflow;
+
+        void add(uint64_t h) {
+            for (uint32_t i = 0; i < small_count; ++i) {
+                if (small[i] == h) {
+                    return;
+                }
+            }
+            if (small_count < kInlineCap) {
+                small[small_count++] = h;
+                return;
+            }
+            if (overflow.empty() || overflow.back() != h) {
+                overflow.push_back(h);
+            }
+        }
+    };
     static uint64_t id_index_key(uint32_t id, bool view) noexcept {
         return (view ? uint64_t{1} << 32 : 0u) | id;
     }
-    std::unordered_map<uint64_t, std::vector<uint64_t>> id_index_;
+    std::unordered_map<uint64_t, IdHashList> id_index_;
 
     struct ResolvedHeapSlot {
         DescriptorHeap* heap = nullptr;
