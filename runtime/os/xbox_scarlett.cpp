@@ -1250,10 +1250,14 @@ size_t release_empty_compact_slabs_locked(XMemState& st) {
             if (abort_release) {
                 continue;
             }
-            // Avoid spiking GuestHeap / Wasm64 linear memory by copying a mostly-full slab of live
-            // non-zero unmapped pool pages into GuestHeap segments; those frames stay reusable in
-            // place until their pages are remapped elsewhere or freed.
-            if (non_zero_to_evacuate.size() * kXMemPageSize64K > slab.size / 2) {
+            // Avoid spiking GuestHeap / fragmenting freed 8 MiB arena holes with 2 MiB GuestHeap
+            // segments by copying substantial live non-zero unmapped pages out of a slab. Release
+            // immediately when 0 non-zero pages remain (relocated away, freed, or all-zero) or
+            // when only a tiny stray tail (<= min(slab.size / 16, 512 KiB)) is pinning the slab;
+            // larger non-zero unmapped sets stay reusable in place until remapped or freed.
+            const uint64_t max_evacuate_non_zero_bytes =
+                std::min<uint64_t>(slab.size / 16, uint64_t{512} << 10);
+            if (non_zero_to_evacuate.size() * kXMemPageSize64K > max_evacuate_non_zero_bytes) {
                 continue;
             }
             std::vector<uint64_t> new_stores;
@@ -4639,6 +4643,16 @@ size_t xmem_compact_slab_count_for_testing() {
     auto& st = xmem_state();
     std::lock_guard<std::mutex> lock(st.mutex);
     return st.compact_slabs.size();
+}
+
+uint64_t xmem_compact_slab_max_va_for_testing() {
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.compact_slabs.empty()) {
+        return 0;
+    }
+    const auto& last = st.compact_slabs.back();
+    return last.base + last.size;
 }
 
 uint64_t xmem_compact_slabs_released_for_testing() {

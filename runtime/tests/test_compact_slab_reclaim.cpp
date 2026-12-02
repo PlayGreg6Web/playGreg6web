@@ -27,6 +27,7 @@ void xmem_set_defer_pool_view_commit_for_testing(bool enabled);
 void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes);
 uint64_t xmem_compact_slab_bytes_for_testing();
 size_t xmem_compact_slab_count_for_testing();
+uint64_t xmem_compact_slab_max_va_for_testing();
 uint64_t xmem_compact_slabs_released_for_testing();
 size_t xmem_retired_frame_count_for_testing();
 size_t xmem_retired_store_count_for_testing();
@@ -36,6 +37,7 @@ bool xmem_verify_compact_slab_invariants_for_testing();
 
 using playgta6::os::scarlett::xmem_compact_slab_bytes_for_testing;
 using playgta6::os::scarlett::xmem_compact_slab_count_for_testing;
+using playgta6::os::scarlett::xmem_compact_slab_max_va_for_testing;
 using playgta6::os::scarlett::xmem_compact_slabs_released_for_testing;
 using playgta6::os::scarlett::xmem_retired_frame_count_for_testing;
 using playgta6::os::scarlett::xmem_retired_store_count_for_testing;
@@ -210,11 +212,11 @@ void test_empty_slab_release_and_lower_va_reuse() {
     CHECK(fx.init(1024));
 
     // Create 4 separate 96-page (6 MiB) runs -> forces >= 3 distinct 8 MiB slabs (24-32 MiB).
-    // Stamp only the first 16 pages of runs 1..3 (1 MiB non-zero, 5 MiB zero) so unmapping leaves
-    // sparse unmapped data (<= 50% of slab) that evacuates cleanly while releasing the slabs.
+    // Stamp only the first 8 pages of runs 1..3 (512 KiB non-zero, 5.5 MiB zero) so unmapping
+    // leaves a sparse stray tail (<= 512 KiB) that evacuates cleanly while releasing the slabs.
     constexpr size_t kRuns = 4;
     constexpr size_t kRunPages = 96;
-    constexpr size_t kStampedTail = 16;
+    constexpr size_t kStampedTail = 8;
     uint64_t max_initial_va = 0;
     for (size_t r = 0; r < kRuns; ++r) {
         const uint64_t slot_base = W + (128 + r * 256) * k64K;
@@ -450,11 +452,11 @@ void test_stress_streaming_cycles_bounded_va_and_data_integrity() {
             const uint32_t tag = static_cast<uint32_t>(((c * 4 + r + 1) & 0xFFu) << 24);
             map_run_and_stamp(fx.pfn, pfn_off, base, kRunLen, tag);
             verify_run_stamps(base, kRunLen, tag);
-            const uint64_t end_va = host_va_of_slot(base + (kRunLen - 1) * k64K) + k64K;
+            const uint64_t slab_hi = xmem_compact_slab_max_va_for_testing();
             if (c < 6) {
-                warmup_max_va = std::max(warmup_max_va, end_va);
+                warmup_max_va = std::max(warmup_max_va, slab_hi);
             } else {
-                late_max_va = std::max(late_max_va, end_va);
+                late_max_va = std::max(late_max_va, slab_hi);
             }
         }
         peak_slab_bytes = std::max(peak_slab_bytes, xmem_compact_slab_bytes_for_testing());
@@ -479,7 +481,23 @@ void test_stress_streaming_cycles_bounded_va_and_data_integrity() {
     CHECK(elapsed_ms < 10000);
     // Peak compact slab footprint must stay bounded to a tiny fraction of the 240 MiB streamed.
     CHECK(peak_slab_bytes <= 32 * MiB);
-    // Late cycles (cycles 6..39, >200 MiB streamed) must reuse lower VAs with zero monotonic climb.
+    // Late cycles (cycles 6..39, >200 MiB streamed) must reuse existing/released lower slab VAs
+    // without monotonic VA climbing.
+    if (!(late_max_va <= warmup_max_va + 8 * MiB)) {
+        const auto gs = playgta6::os::default_guest_heap().stats();
+        std::fprintf(
+            stderr,
+            "  [diag] elapsed_ms=%lld peak_slab=%llu MiB slabs=%zu warmup_max_va=0x%llx "
+            "late_max_va=0x%llx released=%llu heap_segs=%llu heap_reclaimed=%llu\n",
+            static_cast<long long>(elapsed_ms),
+            static_cast<unsigned long long>(peak_slab_bytes >> 20),
+            xmem_compact_slab_count_for_testing(),
+            static_cast<unsigned long long>(warmup_max_va),
+            static_cast<unsigned long long>(late_max_va),
+            static_cast<unsigned long long>(xmem_compact_slabs_released_for_testing()),
+            static_cast<unsigned long long>(gs.active_segments),
+            static_cast<unsigned long long>(gs.segments_reclaimed));
+    }
     CHECK(late_max_va <= warmup_max_va + 8 * MiB);
     // Retired GuestHeap stores drained cleanly without pinning segments.
     CHECK(xmem_retired_stores_reclaimed_for_testing() > 0);
