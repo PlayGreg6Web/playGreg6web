@@ -144,6 +144,7 @@
       get capacityFrames() { return this._capacityFrames; }
       get fastCosineRamps() { return this._fastCosineRamps; }
       resetFadeState() {}
+      destroy() { this._sab = null; this._data = null; this._readCtrl = null; this._writeCtrl = null; }
       availableFrames() {
         const w = Atomics.load(this._writeCtrl, 0) >>> 0;
         const r = Atomics.load(this._readCtrl, 0) >>> 0;
@@ -225,7 +226,8 @@
         Atomics.store(this._ctrl, 1, (r + d) % this._modulus);
         return d;
       }
-      reset() { Atomics.store(this._ctrl, 0, 0); Atomics.store(this._ctrl, 1, 0); }
+      reset() { if (this._ctrl) { Atomics.store(this._ctrl, 0, 0); Atomics.store(this._ctrl, 1, 0); } }
+      destroy() { this.reset(); this._samples = null; this._ctrl = null; this._sab = null; }
       getStats() {
         const av = this.availableFrames();
         return { capacityFrames: this._capacityFrames, channels: this._channels, availableFrames: av, freeFrames: this._capacityFrames - av, bufferFillPct: 0, volume: 1, muted: false, effectiveGain: 1, underruns: 0, underrunCount: 0, underrunFrames: 0, underrunRecoveries: 0, fadeOutCount: 0, fadeInCount: 0, fastCosineRamps: 0, scratchBufferReuses: 0, peakFillFrames: 0, minFillFrames: 0, avgFillRatio: 0, overflows: 0, overruns: 0, droppedFrames: 0 };
@@ -937,6 +939,18 @@
       this._activeTimerIntervalMs = null;
     }
 
+    _resetDirectResampleState() {
+      this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
+    }
+
     setSampleRate(sampleRate) {
       if (
         typeof sampleRate !== 'number' ||
@@ -957,15 +971,7 @@
       }
       if (nextRate !== this.sampleRate) {
         this.sampleRate = nextRate;
-        this._guestResamplerState.phase = 0.0;
-      this._directResampleFadeOutPos = 0;
-      this._directResampleFadeOutTotal = 0;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
+        this._resetDirectResampleState();
         this._resamplerState.phase = 0.0;
         this._lastResampleSrcRate = null;
         if (this._guestRing && this._guestRing.sampleRate !== nextRate) {
@@ -1070,15 +1076,7 @@
         (prevState !== OUTPUT_STATES.ACTIVE || opts.resyncBacklog === true) &&
         this._guestRing
       ) {
-        this._guestResamplerState.phase = 0.0;
-      this._directResampleFadeOutPos = 0;
-      this._directResampleFadeOutTotal = 0;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
+        this._resetDirectResampleState();
         this._trimGuestBacklog(
           this._guestResumeHighWatermarkFrames,
           this._guestResumeTargetWatermarkFrames,
@@ -1156,15 +1154,7 @@
         (prevState !== OUTPUT_STATES.ACTIVE || resyncRequested) &&
         this._guestRing
       ) {
-        this._guestResamplerState.phase = 0.0;
-      this._directResampleFadeOutPos = 0;
-      this._directResampleFadeOutTotal = 0;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
+        this._resetDirectResampleState();
         this._trimGuestBacklog(
           this._guestResumeHighWatermarkFrames,
           this._guestResumeTargetWatermarkFrames,
@@ -1340,7 +1330,9 @@
         maxFillFrames !== undefined
           ? Math.max(0, maxFillFrames - currentUsed)
           : this.ring.freeFrames();
-      const curRead = Atomics.load(this.ring._ctrl, HDR_READ_CURSOR);
+      const curRead = this.ring._ctrl
+        ? Atomics.load(this.ring._ctrl, HDR_READ_CURSOR)
+        : null;
       if (free <= 0) {
         let shouldEvictOldest = false;
         if (this._overflowPolicy === OVERFLOW_POLICIES.DROP_OLDEST) {
@@ -1376,7 +1368,9 @@
         const evicted = this.ring.discardFrames(outputStep);
         if (evicted > 0) {
           this.framesDrained += evicted;
-          this._lastObservedReadCursor = Atomics.load(this.ring._ctrl, HDR_READ_CURSOR);
+          this._lastObservedReadCursor = this.ring._ctrl
+            ? Atomics.load(this.ring._ctrl, HDR_READ_CURSOR)
+            : null;
         }
         const nextUsed = this.ring.availableFrames();
         free =
@@ -1749,15 +1743,7 @@
       if (descriptor.fadeCurve !== undefined) {
         this._guestFadeCurve = sanitizeFadeCurve(descriptor.fadeCurve, this._guestFadeCurve);
       }
-      this._guestResamplerState.phase = 0.0;
-      this._directResampleFadeOutPos = 0;
-      this._directResampleFadeOutTotal = 0;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
+      this._resetDirectResampleState();
 
       if (descriptor.resetStats === true) {
         this._guestFramesDrained = 0;
@@ -1829,23 +1815,19 @@
      * Detaches the currently attached guest PCM ring, releasing SAB views cleanly.
      */
     detachGuestPcmRing() {
-      const wasAttached = this._guestRing !== null;
+      const prevGuestRing = this._guestRing;
+      const wasAttached = prevGuestRing !== null;
       this._guestRing = null;
+      if (prevGuestRing && typeof prevGuestRing.destroy === 'function') {
+        prevGuestRing.destroy();
+      }
       this._guestHighWatermarkFrames = 0;
       this._guestTargetWatermarkFrames = 0;
       this._guestResumeHighWatermarkFrames = 0;
       this._guestResumeTargetWatermarkFrames = 0;
       this._guestRingExplicitQuantum = false;
       this._guestRingAutoPump = false;
-      this._guestResamplerState.phase = 0.0;
-      this._directResampleFadeOutPos = 0;
-      this._directResampleFadeOutTotal = 0;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
+      this._resetDirectResampleState();
       if (!this._shouldRunTimer()) {
         this._stopDrainTimer();
       }
@@ -2136,7 +2118,12 @@
             resampledFrames <= requestedFrames ? resampledFrames : requestedFrames;
           const samplesToCopy = outFramesWritten * GUEST_PCM_RING_CHANNELS;
           for (let i = 0; i < samplesToCopy; i++) {
-            const v = resampled[i];
+            let v = resampled[i];
+            if (v - v !== 0) {
+              v = 0.0;
+              totalSanitized += 1;
+              this._sanitizedSamples += 1;
+            }
             output[i] = v;
             const absV = v < 0 ? -v : v;
             if (absV > peakLevel) {
@@ -2545,15 +2532,7 @@
       this._stalledFullTicks = 0;
       this._stalledFullSinceMs = null;
       this._lastObservedReadCursor = null;
-      this._guestResamplerState.phase = 0.0;
-      this._directResampleFadeOutPos = 0;
-      this._directResampleFadeOutTotal = 0;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
+      this._resetDirectResampleState();
       this._guestFramesDrained = 0;
       this._guestUnderruns = 0;
       this._guestUnderrunFrames = 0;
@@ -2603,11 +2582,24 @@
         this._publishAudioStatsInternal(true, false, this._now());
       }
       this.detachGuestPcmRing();
+      const prevRing = this.ring;
+      this.ring = null;
+      this.initialized = false;
+      this._hasExternalRingSab = false;
+      if (prevRing) {
+        if (typeof prevRing.destroy === 'function') {
+          prevRing.destroy();
+        } else if (typeof prevRing.reset === 'function') {
+          prevRing.reset();
+        }
+      }
       this._closeTelemetryChannel();
+      this._resetTelemetryAndCounters();
       this._extractResult.pcm = null;
       this._pullPlanarResult.framesRead = 0;
       this._pullPlanarResult.frameCount = 0;
       this._pullPlanarResult.channels = EMPTY_CHANNELS_ARRAY;
+      this._statsScratch = null;
       if (this._scratchPool && typeof this._scratchPool.clear === 'function') {
         this._scratchPool.clear();
       }
@@ -3177,24 +3169,47 @@
             }
             this._sanitizedSamples += dmStats.nanSanitizedSamples;
           } else if (msg.softClip === true || (msg.softClip === undefined && this._softClip)) {
-            const knee =
+            const rawKnee =
               msg.limiterKnee !== undefined
                 ? msg.limiterKnee
                 : msg.softClipKnee !== undefined
                   ? msg.softClipKnee
                   : this._limiterKnee;
+            const knee =
+              typeof rawKnee === 'number' &&
+              Number.isFinite(rawKnee) &&
+              rawKnee >= 0 &&
+              rawKnee < 1.0
+                ? rawKnee
+                : this._limiterKnee;
+            const negKnee = -knee;
+            const headroom = 1.0 - knee;
             const sampleCount = pcmFrames * this.channels;
             const limited = this._scratchPool.acquireFloat32Backing('limit', sampleCount);
             let clipped = 0;
+            let sanitized = 0;
             for (let i = 0; i < sampleCount; i++) {
               const v = pcm[i];
-              if (v > knee || v < -knee) {
+              if (v - v !== 0) {
+                limited[i] = 0.0;
+                sanitized += 1;
+              } else if (v > knee) {
                 clipped += 1;
+                const c = knee + headroom * Math.tanh((v - knee) / headroom);
+                limited[i] = c > 1.0 ? 1.0 : c;
+              } else if (v < negKnee) {
+                clipped += 1;
+                const c = knee + headroom * Math.tanh((-v - knee) / headroom);
+                limited[i] = c > 1.0 ? -1.0 : -c;
+              } else {
+                limited[i] = v;
               }
-              limited[i] = softClipSample(v, knee);
             }
             this._clippedSamples += clipped;
             this._softClippedSamples += clipped;
+            if (sanitized > 0) {
+              this._sanitizedSamples += sanitized;
+            }
             pcm = limited;
           }
 
@@ -3562,7 +3577,20 @@
           return;
         }
 
-        if (msg.stop || msg.destroy || msg.type === 'stop') {
+        if (msg.destroy || msg.type === 'destroy') {
+          this.destroy();
+          if (safeId !== undefined) {
+            this._safePostMessage({
+              id: safeId,
+              stopped: true,
+              destroyed: true,
+              outputState: this.outputState,
+            });
+          }
+          return;
+        }
+
+        if (msg.stop || msg.type === 'stop') {
           this.stop();
           if (safeId !== undefined) {
             this._safePostMessage({

@@ -8,8 +8,10 @@
   const DEFAULT_MAX_RESAMPLE_FRAMES = 524288;
   const DEFAULT_CHANNELS = 2;
   const DEFAULT_MAX_VOICES = 64;
+  const MAX_VOICES_LIMIT = 4096;
   const DEFAULT_QUANTUM_FRAMES = 128;
   const DEFAULT_INITIAL_BUFFER_FRAMES = 1024;
+  const DEFAULT_MAX_SCRATCH_FRAMES = 65536;
   const DEFAULT_GAIN_RAMP_FRAMES = 64;
   const DEFAULT_UNDERRUN_RAMP_FRAMES = 64;
   const DEFAULT_SOFT_CLIP_KNEE = 0.95;
@@ -68,14 +70,42 @@
     return value > 1.0 ? 1.0 : value;
   }
 
+  function isSharedArrayBuffer(buf) {
+    return typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer;
+  }
+
+  function isDetachedArrayBuffer(buf) {
+    if (!(buf instanceof ArrayBuffer)) {
+      return false;
+    }
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached;
+    }
+    try {
+      void buf.byteLength;
+      return false;
+    } catch (_err) {
+      return true;
+    }
+  }
+
   function toUint8Array(input) {
     if (input instanceof Uint8Array) {
+      if (!isSharedArrayBuffer(input.buffer) && isDetachedArrayBuffer(input.buffer)) {
+        throw new TypeError('Input TypedArray backing ArrayBuffer is detached');
+      }
       return input;
     }
     if (input instanceof ArrayBuffer) {
+      if (isDetachedArrayBuffer(input)) {
+        throw new TypeError('Input ArrayBuffer is detached');
+      }
       return new Uint8Array(input);
     }
     if (ArrayBuffer.isView(input)) {
+      if (!isSharedArrayBuffer(input.buffer) && isDetachedArrayBuffer(input.buffer)) {
+        throw new TypeError('Input TypedArray backing ArrayBuffer is detached');
+      }
       return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     }
     if (Array.isArray(input)) {
@@ -86,15 +116,24 @@
 
   function toFloat32Samples(samples) {
     if (samples instanceof Float32Array) {
+      if (!isSharedArrayBuffer(samples.buffer) && isDetachedArrayBuffer(samples.buffer)) {
+        throw new TypeError('Voice Float32Array backing ArrayBuffer is detached');
+      }
       return samples;
     }
     if (Array.isArray(samples)) {
       return Float32Array.from(samples);
     }
     if (samples instanceof ArrayBuffer) {
+      if (isDetachedArrayBuffer(samples)) {
+        throw new TypeError('Voice ArrayBuffer is detached');
+      }
       return new Float32Array(samples);
     }
     if (ArrayBuffer.isView(samples)) {
+      if (!isSharedArrayBuffer(samples.buffer) && isDetachedArrayBuffer(samples.buffer)) {
+        throw new TypeError('Voice TypedArray backing ArrayBuffer is detached');
+      }
       return new Float32Array(
         samples.buffer,
         samples.byteOffset,
@@ -895,8 +934,10 @@
       else if (g <= 0.0 || g - g !== 0) g = 0.0;
       this._gain = g;
 
-      const outL = g === 1.0 ? l : l * g;
-      const outR = g === 1.0 ? r : r * g;
+      let outL = g === 1.0 ? l : l * g;
+      let outR = g === 1.0 ? r : r * g;
+      if (outL - outL !== 0) outL = 0.0;
+      if (outR - outR !== 0) outR = 0.0;
 
       if (g < 1.0 || peak > knee) {
         this._engagedCount += 1;
@@ -1157,20 +1198,20 @@
       this._frameOutR = 0.0;
     }
 
-    getStats() {
-      return {
-        sampleRate: this.sampleRate,
-        knee: this.knee,
-        ceiling: this.ceiling,
-        attackMs: this.attackMs,
-        releaseMs: this.releaseMs,
-        currentGain: sanitizeUnitLevel(this._gain),
-        peakLimiterGainReduction: sanitizeUnitLevel(this._minGain),
-        peakLimiterEngagedCount: sanitizeCount(this._engagedCount),
-        clippedSamples: sanitizeCount(this._clippedSamples),
-        nonFiniteSanitized: sanitizeCount(this._nonFiniteSanitized),
-        peakOutputLevel: sanitizeUnitLevel(this._peakOutputLevel),
-      };
+    getStats(out = null) {
+      const target = out && typeof out === 'object' ? out : {};
+      target.sampleRate = this.sampleRate;
+      target.knee = this.knee;
+      target.ceiling = this.ceiling;
+      target.attackMs = this.attackMs;
+      target.releaseMs = this.releaseMs;
+      target.currentGain = sanitizeUnitLevel(this._gain);
+      target.peakLimiterGainReduction = sanitizeUnitLevel(this._minGain);
+      target.peakLimiterEngagedCount = sanitizeCount(this._engagedCount);
+      target.clippedSamples = sanitizeCount(this._clippedSamples);
+      target.nonFiniteSanitized = sanitizeCount(this._nonFiniteSanitized);
+      target.peakOutputLevel = sanitizeUnitLevel(this._peakOutputLevel);
+      return target;
     }
   }
 
@@ -1682,7 +1723,20 @@
         );
       }
       const totalSamples = srcFrames * channels;
-      const out = new Float32Array(totalSamples);
+      let out;
+      if (opts.out !== undefined && opts.out !== null) {
+        if (!(opts.out instanceof Float32Array)) {
+          throw new TypeError('resampleLinear options.out must be a Float32Array');
+        }
+        if (opts.out.length < totalSamples) {
+          throw new RangeError(
+            `resampleLinear options.out length (${opts.out.length}) is smaller than required ${totalSamples} samples`
+          );
+        }
+        out = opts.out;
+      } else {
+        out = new Float32Array(totalSamples);
+      }
       if (softClip) {
         for (let i = 0; i < totalSamples; i++) {
           let v = src[i];
@@ -1717,7 +1771,7 @@
         opts.stats.nanSanitizedSamples = (opts.stats.nanSanitizedSamples || 0) + nanSanitized;
         opts.stats.clippedSamples = (opts.stats.clippedSamples || 0) + clipped;
       }
-      return out;
+      return out.length === totalSamples ? out : out.subarray(0, totalSamples);
     }
 
     const step = srcSampleRate / dstSampleRate;
@@ -1736,7 +1790,21 @@
       );
     }
 
-    const out = new Float32Array(outFrames * channels);
+    const outSamples = outFrames * channels;
+    let out;
+    if (opts.out !== undefined && opts.out !== null) {
+      if (!(opts.out instanceof Float32Array)) {
+        throw new TypeError('resampleLinear options.out must be a Float32Array');
+      }
+      if (opts.out.length < outSamples) {
+        throw new RangeError(
+          `resampleLinear options.out length (${opts.out.length}) is smaller than required ${outSamples} samples`
+        );
+      }
+      out = opts.out;
+    } else {
+      out = new Float32Array(outSamples);
+    }
     const lastFrame = srcFrames - 1;
 
     if (channels === 2) {
@@ -1935,7 +2003,7 @@
       opts.stats.clippedSamples = (opts.stats.clippedSamples || 0) + clipped;
     }
 
-    return out;
+    return out.length === outSamples ? out : out.subarray(0, outSamples);
   }
 
   /**
@@ -1955,8 +2023,18 @@
 
       const maxVoices =
         options.maxVoices !== undefined ? options.maxVoices : DEFAULT_MAX_VOICES;
-      if (!Number.isInteger(maxVoices) || maxVoices <= 0) {
-        throw new RangeError(`maxVoices must be a positive integer, got ${maxVoices}`);
+      if (!Number.isInteger(maxVoices) || maxVoices <= 0 || maxVoices > MAX_VOICES_LIMIT) {
+        throw new RangeError(
+          `maxVoices must be a positive integer in [1, ${MAX_VOICES_LIMIT}], got ${maxVoices}`
+        );
+      }
+
+      const voiceStealingOpt = options.voiceStealing;
+      let voiceStealing = false;
+      if (voiceStealingOpt === 'oldest' || voiceStealingOpt === 'quietest') {
+        voiceStealing = voiceStealingOpt;
+      } else if (voiceStealingOpt === true) {
+        voiceStealing = 'oldest';
       }
 
       const masterGain =
@@ -2066,9 +2144,29 @@
             ? options.limiterReleaseMs
             : DEFAULT_PEAK_LIMITER_RELEASE_MS;
 
+      const defaultMaxScratch =
+        initialBufferFrames > DEFAULT_MAX_SCRATCH_FRAMES
+          ? initialBufferFrames
+          : DEFAULT_MAX_SCRATCH_FRAMES;
+      const rawMaxScratch =
+        options.maxScratchFrames !== undefined
+          ? options.maxScratchFrames
+          : defaultMaxScratch;
+      if (
+        !Number.isInteger(rawMaxScratch) ||
+        rawMaxScratch < initialBufferFrames ||
+        rawMaxScratch > DEFAULT_MAX_RESAMPLE_FRAMES
+      ) {
+        throw new RangeError(
+          `maxScratchFrames must be an integer in [${initialBufferFrames}, ${DEFAULT_MAX_RESAMPLE_FRAMES}], got ${rawMaxScratch}`
+        );
+      }
+
       this.sampleRate = sampleRate;
       this.channels = DEFAULT_CHANNELS;
       this.maxVoices = maxVoices;
+      this._voiceStealing = voiceStealing;
+      this._maxScratchFrames = rawMaxScratch;
       this._muted = muted;
       this._masterGainUnmuted = masterGain;
       this._masterGain = initialEffectiveGain;
@@ -2092,8 +2190,11 @@
 
       this._voices = new Map();
       this._voiceList = [];
+      this._voicePool = [];
       this._finishedIds = [];
       this._nextVoiceId = 1;
+      this._voicePoolReuses = 0;
+      this._voicesStolen = 0;
 
       // Pre-allocated Float32Array stereo bus accumulation & scratch output buffers
       // so hot mix passes perform zero per-quantum heap allocations in steady state.
@@ -2165,12 +2266,24 @@
       if (sampleCount <= this._mixScratch.length) {
         return;
       }
+      const maxSamples = this._maxScratchFrames * DEFAULT_CHANNELS;
+      if (sampleCount > maxSamples) {
+        throw new RangeError(
+          `Mix scratch request (${sampleCount >>> 1} frames) exceeds maxScratchFrames (${this._maxScratchFrames})`
+        );
+      }
       let nextSamples =
         this._mixScratch.length > 0
           ? this._mixScratch.length
           : DEFAULT_QUANTUM_FRAMES * DEFAULT_CHANNELS;
-      while (nextSamples < sampleCount) {
+      while (nextSamples < sampleCount && nextSamples < maxSamples) {
         nextSamples *= 2;
+      }
+      if (nextSamples > maxSamples) {
+        nextSamples = maxSamples;
+      }
+      if (nextSamples < sampleCount) {
+        nextSamples = sampleCount;
       }
       const nextFrames = nextSamples >>> 1;
       this._mixScratch = new Float32Array(nextSamples);
@@ -2182,6 +2295,36 @@
       this._outputScratchViewCache = Object.create(null);
       this._outputScratchViewCache[nextSamples] = this._outputScratch;
       this._outputScratchViewCacheSize = 1;
+      this._scratchReallocations += 1;
+    }
+
+    _ensureMonoScratchCapacity(frameCount) {
+      if (frameCount <= this._monoScratch.length) {
+        return;
+      }
+      const maxFrames = this._maxScratchFrames;
+      if (frameCount > maxFrames) {
+        throw new RangeError(
+          `Mono scratch request (${frameCount} frames) exceeds maxScratchFrames (${maxFrames})`
+        );
+      }
+      let nextFrames =
+        this._monoScratch.length > 0 ? this._monoScratch.length : DEFAULT_QUANTUM_FRAMES;
+      while (nextFrames < frameCount && nextFrames < maxFrames) {
+        nextFrames *= 2;
+      }
+      if (nextFrames > maxFrames) {
+        nextFrames = maxFrames;
+      }
+      if (nextFrames < frameCount) {
+        nextFrames = frameCount;
+      }
+      this._monoScratch = new Float32Array(nextFrames);
+      this._monoScratchView = this._monoScratch;
+      this._monoScratchViewLen = nextFrames;
+      this._monoScratchViewCache = Object.create(null);
+      this._monoScratchViewCache[nextFrames] = this._monoScratch;
+      this._monoScratchViewCacheSize = 1;
       this._scratchReallocations += 1;
     }
 
@@ -2219,20 +2362,7 @@
       if (frameCount === 0) {
         return this._emptyFloat32;
       }
-      if (frameCount > this._monoScratch.length) {
-        let nextFrames =
-          this._monoScratch.length > 0 ? this._monoScratch.length : DEFAULT_QUANTUM_FRAMES;
-        while (nextFrames < frameCount) {
-          nextFrames *= 2;
-        }
-        this._monoScratch = new Float32Array(nextFrames);
-        this._monoScratchView = this._monoScratch;
-        this._monoScratchViewLen = nextFrames;
-        this._monoScratchViewCache = Object.create(null);
-        this._monoScratchViewCache[nextFrames] = this._monoScratch;
-        this._monoScratchViewCacheSize = 1;
-        this._scratchReallocations += 1;
-      }
+      this._ensureMonoScratchCapacity(frameCount);
       if (
         this._monoScratchViewLen === frameCount &&
         this._monoScratchView.buffer === this._monoScratch.buffer
@@ -2256,6 +2386,58 @@
       this._monoScratchView = view;
       this._monoScratchViewLen = frameCount;
       return view;
+    }
+
+    _recycleVoice(voice) {
+      if (!voice) return;
+      voice.samples = null;
+      voice.pendingAction = null;
+      voice.stopped = true;
+      voice.finished = true;
+      if (this._voicePool.length < this.maxVoices) {
+        this._voicePool.push(voice);
+      }
+    }
+
+    _evictVoiceForStealing() {
+      const list = this._voiceList;
+      if (list.length === 0) {
+        return false;
+      }
+      let victimIdx = -1;
+      // Prefer already stopped or finished voices first.
+      for (let i = 0; i < list.length; i++) {
+        const v = list[i];
+        if (v.stopped || v.finished) {
+          victimIdx = i;
+          break;
+        }
+      }
+      if (victimIdx === -1) {
+        if (this._voiceStealing === 'quietest') {
+          let minGain = Infinity;
+          for (let i = 0; i < list.length; i++) {
+            const v = list[i];
+            const eff = v.muted || v.paused ? 0.0 : v.currentGain;
+            if (eff < minGain) {
+              minGain = eff;
+              victimIdx = i;
+            }
+          }
+        } else {
+          // 'oldest' (index 0 in FIFO voice list)
+          victimIdx = 0;
+        }
+      }
+      if (victimIdx < 0) {
+        return false;
+      }
+      const victim = list[victimIdx];
+      list.splice(victimIdx, 1);
+      this._voices.delete(victim.id);
+      this._recycleVoice(victim);
+      this._voicesStolen += 1;
+      return true;
     }
 
     _countActiveVoices() {
@@ -2459,7 +2641,9 @@
         throw new TypeError('createVoice requires a configuration object');
       }
       if (this._voices.size >= this.maxVoices) {
-        throw new RangeError(`Max voice limit (${this.maxVoices}) reached`);
+        if (!this._voiceStealing || !this._evictVoiceForStealing()) {
+          throw new RangeError(`Max voice limit (${this.maxVoices}) reached`);
+        }
       }
 
       const samples = toFloat32Samples(config.samples);
@@ -2563,38 +2747,74 @@
       const effectiveRampRemaining = voiceMuted ? 0 : initRampRemaining;
       const effectiveRampStep = voiceMuted ? 0.0 : initRampStep;
 
-      const voice = {
-        id: voiceId,
-        samples,
-        frameCount,
-        sampleRate,
-        channels,
-        centerGain,
-        surroundGain,
-        lfeGain,
-        gain,
-        unmutedGain: gain,
-        muted: voiceMuted,
-        currentGain: effectiveStartGain,
-        targetGain: effectiveTargetGain,
-        gainRampRemaining: effectiveRampRemaining,
-        gainRampStep: effectiveRampStep,
-        gainRampFrames: voiceGainRampFrames,
-        pan,
-        panL: Math.SQRT1_2,
-        panR: Math.SQRT1_2,
-        panLL: 1.0,
-        panLR: 0.0,
-        panRL: 0.0,
-        panRR: 1.0,
-        loop,
-        pitch,
-        position: 0.0,
-        paused: false,
-        stopped: false,
-        finished: false,
-        pendingAction: null,
-      };
+      let voice;
+      if (this._voicePool.length > 0) {
+        voice = this._voicePool.pop();
+        voice.id = voiceId;
+        voice.samples = samples;
+        voice.frameCount = frameCount;
+        voice.sampleRate = sampleRate;
+        voice.channels = channels;
+        voice.centerGain = centerGain;
+        voice.surroundGain = surroundGain;
+        voice.lfeGain = lfeGain;
+        voice.gain = gain;
+        voice.unmutedGain = gain;
+        voice.muted = voiceMuted;
+        voice.currentGain = effectiveStartGain;
+        voice.targetGain = effectiveTargetGain;
+        voice.gainRampRemaining = effectiveRampRemaining;
+        voice.gainRampStep = effectiveRampStep;
+        voice.gainRampFrames = voiceGainRampFrames;
+        voice.pan = pan;
+        voice.panL = Math.SQRT1_2;
+        voice.panR = Math.SQRT1_2;
+        voice.panLL = 1.0;
+        voice.panLR = 0.0;
+        voice.panRL = 0.0;
+        voice.panRR = 1.0;
+        voice.loop = loop;
+        voice.pitch = pitch;
+        voice.position = 0.0;
+        voice.paused = false;
+        voice.stopped = false;
+        voice.finished = false;
+        voice.pendingAction = null;
+        this._voicePoolReuses += 1;
+      } else {
+        voice = {
+          id: voiceId,
+          samples,
+          frameCount,
+          sampleRate,
+          channels,
+          centerGain,
+          surroundGain,
+          lfeGain,
+          gain,
+          unmutedGain: gain,
+          muted: voiceMuted,
+          currentGain: effectiveStartGain,
+          targetGain: effectiveTargetGain,
+          gainRampRemaining: effectiveRampRemaining,
+          gainRampStep: effectiveRampStep,
+          gainRampFrames: voiceGainRampFrames,
+          pan,
+          panL: Math.SQRT1_2,
+          panR: Math.SQRT1_2,
+          panLL: 1.0,
+          panLR: 0.0,
+          panRL: 0.0,
+          panRR: 1.0,
+          loop,
+          pitch,
+          position: 0.0,
+          paused: false,
+          stopped: false,
+          finished: false,
+          pendingAction: null,
+        };
+      }
       updateVoicePanGains(voice);
 
       this._voices.set(voiceId, voice);
@@ -2797,17 +3017,20 @@
     }
 
     destroyVoice(voiceId) {
-      const deleted = this._voices.delete(voiceId);
-      if (deleted) {
-        const list = this._voiceList;
-        for (let i = 0; i < list.length; i++) {
-          if (list[i].id === voiceId) {
-            list.splice(i, 1);
-            break;
-          }
+      const voice = this._voices.get(voiceId);
+      if (!voice) {
+        return false;
+      }
+      this._voices.delete(voiceId);
+      const list = this._voiceList;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id === voiceId) {
+          list.splice(i, 1);
+          break;
         }
       }
-      return deleted;
+      this._recycleVoice(voice);
+      return true;
     }
 
     /**
@@ -2932,13 +3155,21 @@
       }
 
       const rampTotal = this._underrunRampFrames;
+      const safeLastL =
+        this._lastOutL - this._lastOutL === 0
+          ? clamp(this._lastOutL, -1.0, 1.0)
+          : 0.0;
+      const safeLastR =
+        this._lastOutR - this._lastOutR === 0
+          ? clamp(this._lastOutR, -1.0, 1.0)
+          : 0.0;
       if (
         this._underrunFadeOutTotal === 0 &&
         rampTotal > 0 &&
-        (this._lastOutL !== 0.0 || this._lastOutR !== 0.0)
+        (safeLastL !== 0.0 || safeLastR !== 0.0)
       ) {
-        this._underrunFadeStartL = this._lastOutL;
-        this._underrunFadeStartR = this._lastOutR;
+        this._underrunFadeStartL = safeLastL;
+        this._underrunFadeStartR = safeLastR;
         this._underrunFadeOutPos = 0;
         this._underrunFadeOutTotal = rampTotal;
         this._underrunFadeOuts += 1;
@@ -3161,15 +3392,15 @@
         }
 
         const srcFrames = voice.frameCount;
-        if (srcFrames <= 0) {
-          if (!voice.loop) {
+        const src = voice.samples;
+        if (srcFrames <= 0 || !src || src.length < srcFrames * voice.channels) {
+          if (!voice.loop || !src || src.length < srcFrames * voice.channels) {
             voice.finished = true;
             finishedIds.push(voice.id);
           }
           continue;
         }
 
-        const src = voice.samples;
         const step = (voice.sampleRate * voice.pitch) / outSampleRate;
         const isResampling = voice.sampleRate !== outSampleRate || voice.pitch !== 1.0;
         const loop = voice.loop;
@@ -3942,7 +4173,8 @@
         this._activeVoicePeak = activeVoices;
       }
 
-      // Automatically reap finished non-looping voices without allocating.
+      // Automatically reap finished non-looping voices without allocating and
+      // recycle voice objects into the bounded voice pool (dropping PCM refs).
       if (finishedIds.length > 0) {
         for (let i = 0; i < finishedIds.length; i++) {
           this._voices.delete(finishedIds[i]);
@@ -3952,6 +4184,8 @@
           const voice = voiceList[i];
           if (!voice.finished) {
             voiceList[writeIdx++] = voice;
+          } else {
+            this._recycleVoice(voice);
           }
         }
         voiceList.length = writeIdx;
@@ -4380,12 +4614,16 @@
       }
 
       if (isPlanar) {
-        this._lastOutL = leftOut[frameCount - 1];
-        this._lastOutR = rightOut[frameCount - 1];
+        const lastL = leftOut[frameCount - 1];
+        const lastR = rightOut[frameCount - 1];
+        this._lastOutL = lastL - lastL === 0 ? lastL : 0.0;
+        this._lastOutR = lastR - lastR === 0 ? lastR : 0.0;
       } else {
         const lastBase = (frameCount - 1) * 2;
-        this._lastOutL = interleavedOut[lastBase];
-        this._lastOutR = interleavedOut[lastBase + 1];
+        const lastL = interleavedOut[lastBase];
+        const lastR = interleavedOut[lastBase + 1];
+        this._lastOutL = lastL - lastL === 0 ? lastL : 0.0;
+        this._lastOutR = lastR - lastR === 0 ? lastR : 0.0;
       }
 
       const clipped = clippedL + clippedR;
@@ -4440,6 +4678,12 @@
       if (!(leftBuffer instanceof Float32Array) || !(rightBuffer instanceof Float32Array)) {
         throw new TypeError('leftBuffer and rightBuffer must be Float32Array instances');
       }
+      if (
+        (!isSharedArrayBuffer(leftBuffer.buffer) && isDetachedArrayBuffer(leftBuffer.buffer)) ||
+        (!isSharedArrayBuffer(rightBuffer.buffer) && isDetachedArrayBuffer(rightBuffer.buffer))
+      ) {
+        throw new TypeError('Planar output Float32Array backing ArrayBuffer is detached');
+      }
       const maxFrames =
         leftBuffer.length < rightBuffer.length ? leftBuffer.length : rightBuffer.length;
       const frames = frameCount !== undefined ? frameCount : maxFrames;
@@ -4465,6 +4709,9 @@
     mixInto(targetBuffer, frameCount) {
       if (!(targetBuffer instanceof Float32Array)) {
         throw new TypeError('targetBuffer must be a Float32Array');
+      }
+      if (!isSharedArrayBuffer(targetBuffer.buffer) && isDetachedArrayBuffer(targetBuffer.buffer)) {
+        throw new TypeError('targetBuffer backing ArrayBuffer is detached');
       }
       const frames =
         frameCount !== undefined ? frameCount : Math.floor(targetBuffer.length / 2);
@@ -4654,38 +4901,77 @@
         throw new RangeError(`Unsupported audioRingBuffer channel count: ${ringChannels}`);
       }
 
-      const reallocsBefore = this._scratchReallocations;
-      const outView = this._getScratchOutputView(framesToRender * 2);
-      const monoView = ringChannels === 1 ? this._getMonoScratchView(framesToRender) : null;
-      this._mixIntoBuffer(outView, framesToRender, reallocsBefore);
+      const canPushWithFrameCount =
+        hasPushSamples && audioRingBuffer.pushSamples.length >= 2;
+      const chunkCap = this._maxScratchFrames;
+      let totalWritten = 0;
+      let remaining = framesToRender;
 
-      if (this._pumpRecoveryFadeRemaining > 0) {
-        const total = this._pumpRecoveryFadeTotal;
-        const startPos = total - this._pumpRecoveryFadeRemaining;
-        const applied = this._applyCosineFadeInChunk(outView, framesToRender, startPos, total);
-        this._pumpRecoveryFadeRemaining -= applied;
-        if (this._pumpRecoveryFadeRemaining <= 0) {
-          this._pumpRecoveryFadeRemaining = 0;
-          this._pumpRecoveryFadeTotal = 0;
+      while (remaining > 0) {
+        const chunkFrames = remaining <= chunkCap ? remaining : chunkCap;
+        const reallocsBefore = this._scratchReallocations;
+        let outBuf;
+        if (canPushWithFrameCount) {
+          this._ensureScratchCapacity(chunkFrames * 2);
+          outBuf = this._outputScratch;
+        } else {
+          outBuf = this._getScratchOutputView(chunkFrames * 2);
         }
-        const lastBase = (framesToRender - 1) * 2;
-        this._lastOutL = outView[lastBase];
-        this._lastOutR = outView[lastBase + 1];
+        let monoBuf = null;
+        if (ringChannels === 1) {
+          if (canPushWithFrameCount) {
+            this._ensureMonoScratchCapacity(chunkFrames);
+            monoBuf = this._monoScratch;
+          } else {
+            monoBuf = this._getMonoScratchView(chunkFrames);
+          }
+        }
+
+        this._mixIntoBuffer(outBuf, chunkFrames, reallocsBefore);
+
+        if (this._pumpRecoveryFadeRemaining > 0) {
+          const total = this._pumpRecoveryFadeTotal;
+          const startPos = total - this._pumpRecoveryFadeRemaining;
+          const applied = this._applyCosineFadeInChunk(outBuf, chunkFrames, startPos, total);
+          this._pumpRecoveryFadeRemaining -= applied;
+          if (this._pumpRecoveryFadeRemaining <= 0) {
+            this._pumpRecoveryFadeRemaining = 0;
+            this._pumpRecoveryFadeTotal = 0;
+          }
+          const lastBase = (chunkFrames - 1) * 2;
+          const lastL = outBuf[lastBase];
+          const lastR = outBuf[lastBase + 1];
+          this._lastOutL = lastL - lastL === 0 ? lastL : 0.0;
+          this._lastOutR = lastR - lastR === 0 ? lastR : 0.0;
+        }
+
+        let written;
+        if (ringChannels === 2) {
+          written = canPushWithFrameCount
+            ? audioRingBuffer.pushSamples(outBuf, chunkFrames)
+            : hasPushSamples
+              ? audioRingBuffer.pushSamples(outBuf)
+              : audioRingBuffer.write(outBuf);
+        } else {
+          for (let f = 0; f < chunkFrames; f++) {
+            const base = f * 2;
+            monoBuf[f] = (outBuf[base] + outBuf[base + 1]) * 0.5;
+          }
+          written = canPushWithFrameCount
+            ? audioRingBuffer.pushSamples(monoBuf, chunkFrames)
+            : hasPushSamples
+              ? audioRingBuffer.pushSamples(monoBuf)
+              : audioRingBuffer.write(monoBuf);
+        }
+
+        totalWritten += written;
+        remaining -= chunkFrames;
+        if (written < chunkFrames) {
+          break;
+        }
       }
 
-      if (ringChannels === 2) {
-        return hasPushSamples
-          ? audioRingBuffer.pushSamples(outView)
-          : audioRingBuffer.write(outView);
-      }
-
-      for (let f = 0; f < framesToRender; f++) {
-        const base = f * 2;
-        monoView[f] = (outView[base] + outView[base + 1]) * 0.5;
-      }
-      return hasPushSamples
-        ? audioRingBuffer.pushSamples(monoView)
-        : audioRingBuffer.write(monoView);
+      return totalWritten;
     }
 
     /**
@@ -4722,6 +5008,8 @@
       this._sanitizedNonFiniteSamples = 0;
       this._scratchReallocations = 0;
       this._gainRampsStarted = 0;
+      this._voicePoolReuses = 0;
+      this._voicesStolen = 0;
       this._activeVoicePeak = this._countActiveVoices();
     }
 
@@ -4736,6 +5024,10 @@
       const clearVoices =
         options && options.clearVoices !== undefined ? Boolean(options.clearVoices) : true;
       if (clearVoices) {
+        const list = this._voiceList;
+        for (let i = 0; i < list.length; i++) {
+          this._recycleVoice(list[i]);
+        }
         this._voices.clear();
         this._voiceList.length = 0;
       }
@@ -4770,35 +5062,36 @@
     }
 
     /**
-     * Tears down voices, cached scratch subarray views, and limiter/ramp state.
-     * Safe to call multiple times (idempotent) on worker shutdown or device loss.
+     * Tears down voices, pooled voice objects, scratch backing buffers, cached
+     * subarray views, and limiter/ramp state. Safe to call multiple times
+     * (idempotent) on worker shutdown or device loss.
      */
     destroy() {
       this.reset({ clearVoices: true });
+      this._voicePool.length = 0;
+      this._mixScratch = this._emptyFloat32;
+      this._busLeftScratch = this._emptyFloat32;
+      this._busRightScratch = this._emptyFloat32;
+      this._outputScratch = this._emptyFloat32;
+      this._outputScratchView = this._emptyFloat32;
+      this._outputScratchViewLen = 0;
       this._outputScratchViewCache = Object.create(null);
-      if (this._outputScratch.length > 0) {
-        this._outputScratchViewCache[this._outputScratch.length] = this._outputScratch;
-        this._outputScratchViewCacheSize = 1;
-      } else {
-        this._outputScratchViewCacheSize = 0;
-      }
-      this._outputScratchView = this._outputScratch;
-      this._outputScratchViewLen = this._outputScratch.length;
+      this._outputScratchViewCacheSize = 0;
+      this._monoScratch = this._emptyFloat32;
+      this._monoScratchView = this._emptyFloat32;
+      this._monoScratchViewLen = 0;
       this._monoScratchViewCache = Object.create(null);
-      if (this._monoScratch.length > 0) {
-        this._monoScratchViewCache[this._monoScratch.length] = this._monoScratch;
-        this._monoScratchViewCacheSize = 1;
-      } else {
-        this._monoScratchViewCacheSize = 0;
-      }
-      this._monoScratchView = this._monoScratch;
-      this._monoScratchViewLen = this._monoScratch.length;
+      this._monoScratchViewCacheSize = 0;
     }
 
     /**
      * Returns sanitized mixer diagnostics and per-bus peak/RMS/clip telemetry.
+     * Pass an optional `out` object to populate in place with zero allocations.
+     *
+     * @param {object} [out]
      */
-    getStats() {
+    getStats(out = null) {
+      const target = out && typeof out === 'object' ? out : {};
       let activeVoices = 0;
       let playingVoices = 0;
       let pausedVoices = 0;
@@ -4853,60 +5146,62 @@
             : this._peakLimiterCurrentGain
           : 1.0;
 
-      return {
-        activeVoices,
-        playingVoices,
-        pausedVoices,
-        totalVoices: this._voices.size,
-        maxVoices: this.maxVoices,
-        sampleRate: this.sampleRate,
-        channels: this.channels,
-        masterGain: effectiveGain,
-        masterGainTarget: sanitizeFiniteNonNeg(this._masterGainTarget),
-        volume: sanitizeFiniteNonNeg(this._masterGainUnmuted),
-        muted: Boolean(this._muted),
-        effectiveGain,
-        gainRampActive: this._masterGainRampRemaining > 0,
-        gainRampsStarted: sanitizeCount(this._gainRampsStarted),
-        softClip: this._softClip,
-        limiterKnee: this._peakLimiterEnabled ? this._peakLimiter.knee : this._limiterKnee,
-        peakLimiterEnabled: Boolean(this._peakLimiterEnabled),
-        peakLimiterCeiling: this._peakLimiterEnabled ? this._peakLimiter.ceiling : 1.0,
-        peakLimiterGainReduction,
-        peakLimiterCurrentGain,
-        peakLimiterEngagedCount: sanitizeCount(this._peakLimiterEngagedCount),
-        gainRampFrames: this._defaultGainRampFrames,
-        volumeRampFrames: this._volumeRampFrames,
-        underrunRampFrames: this._underrunRampFrames,
-        framesMixed: renderedFrames,
-        renderedFrames,
-        quantaMixed: sanitizeCount(this._quantaMixed),
-        zeroAllocMixQuanta: sanitizeCount(this._zeroAllocMixQuanta),
-        downmixedFrames: sanitizeCount(this._downmixedFrames),
-        resampledFrames: sanitizeCount(this._resampledFrames),
-        underrunQuanta: totalUnderruns,
-        underrunCount: totalUnderruns,
-        underrunFadeOuts: sanitizeCount(this._underrunFadeOuts),
-        recoveryFadeIns: sanitizeCount(this._recoveryFadeIns),
-        resumeFadeIns: sanitizeCount(this._resumeFadeIns),
-        peakLeft,
-        peakRight,
-        rmsLeft,
-        rmsRight,
-        peakLevel,
-        peakOutputLevel: peakLevel,
-        clippedLeft,
-        clippedRight,
-        clippedSamples,
-        softClippedSamples,
-        sanitizedNonFiniteSamples,
-        nanSanitizedSamples: sanitizedNonFiniteSamples,
-        nonFiniteSanitized: sanitizedNonFiniteSamples,
-        peakVoices: activeVoicePeak,
-        activeVoicePeak,
-        scratchCapacityFrames: this._mixScratch.length >>> 1,
-        scratchReallocations: sanitizeCount(this._scratchReallocations),
-      };
+      target.activeVoices = activeVoices;
+      target.playingVoices = playingVoices;
+      target.pausedVoices = pausedVoices;
+      target.totalVoices = this._voices.size;
+      target.maxVoices = this.maxVoices;
+      target.voicePoolReuses = sanitizeCount(this._voicePoolReuses);
+      target.voicesStolen = sanitizeCount(this._voicesStolen);
+      target.sampleRate = this.sampleRate;
+      target.channels = this.channels;
+      target.masterGain = effectiveGain;
+      target.masterGainTarget = sanitizeFiniteNonNeg(this._masterGainTarget);
+      target.volume = sanitizeFiniteNonNeg(this._masterGainUnmuted);
+      target.muted = Boolean(this._muted);
+      target.effectiveGain = effectiveGain;
+      target.gainRampActive = this._masterGainRampRemaining > 0;
+      target.gainRampsStarted = sanitizeCount(this._gainRampsStarted);
+      target.softClip = this._softClip;
+      target.limiterKnee = this._peakLimiterEnabled ? this._peakLimiter.knee : this._limiterKnee;
+      target.peakLimiterEnabled = Boolean(this._peakLimiterEnabled);
+      target.peakLimiterCeiling = this._peakLimiterEnabled ? this._peakLimiter.ceiling : 1.0;
+      target.peakLimiterGainReduction = peakLimiterGainReduction;
+      target.peakLimiterCurrentGain = peakLimiterCurrentGain;
+      target.peakLimiterEngagedCount = sanitizeCount(this._peakLimiterEngagedCount);
+      target.gainRampFrames = this._defaultGainRampFrames;
+      target.volumeRampFrames = this._volumeRampFrames;
+      target.underrunRampFrames = this._underrunRampFrames;
+      target.framesMixed = renderedFrames;
+      target.renderedFrames = renderedFrames;
+      target.quantaMixed = sanitizeCount(this._quantaMixed);
+      target.zeroAllocMixQuanta = sanitizeCount(this._zeroAllocMixQuanta);
+      target.downmixedFrames = sanitizeCount(this._downmixedFrames);
+      target.resampledFrames = sanitizeCount(this._resampledFrames);
+      target.underrunQuanta = totalUnderruns;
+      target.underrunCount = totalUnderruns;
+      target.underrunFadeOuts = sanitizeCount(this._underrunFadeOuts);
+      target.recoveryFadeIns = sanitizeCount(this._recoveryFadeIns);
+      target.resumeFadeIns = sanitizeCount(this._resumeFadeIns);
+      target.peakLeft = peakLeft;
+      target.peakRight = peakRight;
+      target.rmsLeft = rmsLeft;
+      target.rmsRight = rmsRight;
+      target.peakLevel = peakLevel;
+      target.peakOutputLevel = peakLevel;
+      target.clippedLeft = clippedLeft;
+      target.clippedRight = clippedRight;
+      target.clippedSamples = clippedSamples;
+      target.softClippedSamples = softClippedSamples;
+      target.sanitizedNonFiniteSamples = sanitizedNonFiniteSamples;
+      target.nanSanitizedSamples = sanitizedNonFiniteSamples;
+      target.nonFiniteSanitized = sanitizedNonFiniteSamples;
+      target.peakVoices = activeVoicePeak;
+      target.activeVoicePeak = activeVoicePeak;
+      target.scratchCapacityFrames = this._mixScratch.length >>> 1;
+      target.maxScratchFrames = this._maxScratchFrames;
+      target.scratchReallocations = sanitizeCount(this._scratchReallocations);
+      return target;
     }
   }
 
@@ -4929,8 +5224,10 @@
     DEFAULT_MAX_RESAMPLE_FRAMES,
     DEFAULT_CHANNELS,
     DEFAULT_MAX_VOICES,
+    MAX_VOICES_LIMIT,
     DEFAULT_QUANTUM_FRAMES,
     DEFAULT_INITIAL_BUFFER_FRAMES,
+    DEFAULT_MAX_SCRATCH_FRAMES,
     DEFAULT_GAIN_RAMP_FRAMES,
     DEFAULT_UNDERRUN_RAMP_FRAMES,
     DEFAULT_SOFT_CLIP_KNEE,

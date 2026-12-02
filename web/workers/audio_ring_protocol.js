@@ -135,6 +135,7 @@
   // Ring buffer capacity defaults.
   const DEFAULT_CAPACITY_FRAMES = 16384; // ~341 ms @ 48 kHz for jitter/hitch absorption
   const MAX_CAPACITY_FRAMES = 1048576;
+  const MAX_PULL_SCRATCH_FRAMES = 65536; // Bounded planar-pull scratch cap (~512 KiB stereo)
 
   // Bounded headless/suspended drain defaults (48 kHz real-time paced)
   // and active-mode guest PCM pump cadence (well above Chrome's 4 ms timer clamp).
@@ -773,10 +774,15 @@
     if (msg.setOutputState || msg.type === 'output-state' || msg.type === 'audio-context-state') {
       return 'set-output-state';
     }
-    if (msg.setVolume) return 'set-volume';
-    if (msg.setMute) return 'set-mute';
+    if (msg.setVolume || msg.type === 'setVolume' || msg.type === 'setMasterGain') {
+      return 'set-volume';
+    }
+    if (msg.setMute || msg.type === 'setMuted' || msg.type === 'setMute') {
+      return 'set-mute';
+    }
     if (msg.reset || msg.type === 'reset') return 'reset';
-    if (msg.stop || msg.destroy || msg.type === 'stop') return 'stop';
+    if (msg.destroy || msg.type === 'destroy') return 'destroy';
+    if (msg.stop || msg.type === 'stop') return 'stop';
     if (msg.stats || msg.type === 'audio-stats' || msg.type === 'request-audio-stats') {
       return 'stats';
     }
@@ -954,6 +960,7 @@
       this._underrunFadeCount = 0;
       this._recoveryFadeCount = 0;
       this._fastCosineRamps = 0;
+      this._destroyed = false;
       this._reusableResult = {
         framesRead: 0,
         underrun: false,
@@ -967,6 +974,10 @@
         recoveryFade: false,
         peakLevel: 0.0,
       };
+    }
+
+    get destroyed() {
+      return this._destroyed;
     }
 
     get underrunFadeCount() {
@@ -993,6 +1004,22 @@
       this._underrunFadeCount = 0;
       this._recoveryFadeCount = 0;
       this._fastCosineRamps = 0;
+    }
+
+    /**
+     * Idempotent teardown: zeroes local fade/crossfade scratch and releases
+     * SharedArrayBuffer views without clobbering the C++ producer's cursors.
+     */
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this.resetFadeState();
+      this._sab = null;
+      this._data = null;
+      this._readCtrl = null;
+      this._writeCtrl = null;
+      this._destroyed = true;
     }
 
     get sab() {
@@ -1028,20 +1055,24 @@
     }
 
     readCursor() {
+      if (this._destroyed || !this._readCtrl) return 0;
       return Atomics.load(this._readCtrl, 0) >>> 0;
     }
 
     writeCursor() {
+      if (this._destroyed || !this._writeCtrl) return 0;
       return Atomics.load(this._writeCtrl, 0) >>> 0;
     }
 
     readableSamples() {
+      if (this._destroyed || !this._readCtrl || !this._writeCtrl) return 0;
       const write = Atomics.load(this._writeCtrl, 0) >>> 0;
       const read = Atomics.load(this._readCtrl, 0) >>> 0;
       return (write - read) >>> 0;
     }
 
     availableFrames() {
+      if (this._destroyed) return 0;
       const readable = this.readableSamples();
       if (readable >= 0x80000000) {
         return 0;
@@ -1054,14 +1085,18 @@
      * Lock-free, zero-allocation SPSC consumer-side backlog trim.
      * Advances `_readCtrl` to leave at most `targetFrames` queued in the guest
      * ring. When `crossfadeFrames > 0` and audio is active, captures the old
-     * head frames into `_trimXfadeSamples` so the next `readInto()` splices
-     * across the jump with a click-free half-cosine crossfade.
+     * head frames into `_trimXfadeSamples` (sanitized and soft-clipped into
+     * `[-1, 1]`) so the next `readInto()` splices across the jump with a
+     * click-free half-cosine crossfade.
      *
      * @param {number} targetFrames
      * @param {number} [crossfadeFrames=GUEST_TRIM_CROSSFADE_FRAMES]
      * @returns {number} Number of stale frames trimmed.
      */
     trimToFrames(targetFrames, crossfadeFrames = GUEST_TRIM_CROSSFADE_FRAMES) {
+      if (this._destroyed || !this._readCtrl || !this._writeCtrl || !this._data) {
+        return 0;
+      }
       const target = sanitizeNonNegInt(targetFrames, 0);
       let read = Atomics.load(this._readCtrl, 0) >>> 0;
       const write = Atomics.load(this._writeCtrl, 0) >>> 0;
@@ -1096,13 +1131,34 @@
         const secondSamples = xfSamples - firstSamples;
         const ringData = this._data;
         const dst = this._trimXfadeSamples;
+        const xKnee = DEFAULT_SOFT_CLIP_KNEE;
+        const negXKnee = -xKnee;
+        const xHeadroom = 1.0 - xKnee;
         for (let i = 0; i < firstSamples; i++) {
-          const v = ringData[startSlot + i];
-          dst[i] = v - v === 0 ? v : 0.0;
+          let v = ringData[startSlot + i];
+          if (v - v !== 0) {
+            v = 0.0;
+          } else if (v > xKnee) {
+            const c = xKnee + xHeadroom * Math.tanh((v - xKnee) / xHeadroom);
+            v = c > 1.0 ? 1.0 : c;
+          } else if (v < negXKnee) {
+            const c = xKnee + xHeadroom * Math.tanh((-v - xKnee) / xHeadroom);
+            v = c > 1.0 ? -1.0 : -c;
+          }
+          dst[i] = v;
         }
         for (let i = 0; i < secondSamples; i++) {
-          const v = ringData[i];
-          dst[firstSamples + i] = v - v === 0 ? v : 0.0;
+          let v = ringData[i];
+          if (v - v !== 0) {
+            v = 0.0;
+          } else if (v > xKnee) {
+            const c = xKnee + xHeadroom * Math.tanh((v - xKnee) / xHeadroom);
+            v = c > 1.0 ? 1.0 : c;
+          } else if (v < negXKnee) {
+            const c = xKnee + xHeadroom * Math.tanh((-v - xKnee) / xHeadroom);
+            v = c > 1.0 ? -1.0 : -c;
+          }
+          dst[firstSamples + i] = v;
         }
         this._pendingTrimXfadeFrames = xf;
       } else if (requestedXfade === 0) {
@@ -1154,6 +1210,15 @@
       }
 
       const opts = options && typeof options === 'object' ? options : null;
+      const fillSilence = opts && opts.fillSilence !== undefined ? Boolean(opts.fillSilence) : true;
+      if (this._destroyed || !this._data || !this._readCtrl || !this._writeCtrl) {
+        if (fillSilence) {
+          output.fill(0, 0, reqFrames * GUEST_PCM_RING_CHANNELS);
+        }
+        res.underrun = true;
+        res.underrunFrames = reqFrames;
+        return res;
+      }
       const softClip = opts && opts.softClip !== undefined ? Boolean(opts.softClip) : true;
       const rawKnee = opts && opts.limiterKnee !== undefined ? opts.limiterKnee : DEFAULT_SOFT_CLIP_KNEE;
       const knee =
@@ -1162,7 +1227,6 @@
           : DEFAULT_SOFT_CLIP_KNEE;
       const negKnee = -knee;
       const headroom = 1.0 - knee;
-      const fillSilence = opts && opts.fillSilence !== undefined ? Boolean(opts.fillSilence) : true;
       const declickFrames =
         opts && opts.declickFrames !== undefined
           ? sanitizeDeclickFrames(opts.declickFrames, 0)
@@ -1308,13 +1372,31 @@
           this._pendingTrimXfadeFrames < framesToRead
             ? this._pendingTrimXfadeFrames
             : framesToRead;
-        peakLevel = kernels.applyHalfCosineStereoCrossfade(
-          output,
-          this._trimXfadeSamples,
-          xfFrames,
-          peakLevel
-        );
-        this._fastCosineRamps += 1;
+        if (kernels && typeof kernels.applyHalfCosineStereoCrossfade === 'function') {
+          peakLevel = kernels.applyHalfCosineStereoCrossfade(
+            output,
+            this._trimXfadeSamples,
+            xfFrames,
+            peakLevel
+          );
+          this._fastCosineRamps += 1;
+        } else {
+          const oldBuf = this._trimXfadeSamples;
+          const denom = xfFrames + 1;
+          for (let f = 0; f < xfFrames; f++) {
+            const wNew = (f + 1) / denom;
+            const wOld = 1.0 - wNew;
+            const base = f << 1;
+            const l = oldBuf[base] * wOld + output[base] * wNew;
+            const r = oldBuf[base + 1] * wOld + output[base + 1] * wNew;
+            output[base] = l;
+            output[base + 1] = r;
+            const aL = l < 0 ? -l : l;
+            const aR = r < 0 ? -r : r;
+            if (aL > peakLevel) peakLevel = aL;
+            if (aR > peakLevel) peakLevel = aR;
+          }
+        }
         this._pendingTrimXfadeFrames = 0;
       }
 
@@ -1332,11 +1414,20 @@
           const rampCount = framesToRead < remaining ? framesToRead : remaining;
           const total = this._fadeInTotal;
           const startPos = this._fadeInPos;
-          if (useCosine) {
-            kernels.applyHalfCosineFadeIn(output, GUEST_PCM_RING_CHANNELS, rampCount, startPos, total);
-            this._fastCosineRamps += 1;
+          if (kernels) {
+            if (useCosine) {
+              kernels.applyHalfCosineFadeIn(output, GUEST_PCM_RING_CHANNELS, rampCount, startPos, total);
+              this._fastCosineRamps += 1;
+            } else {
+              kernels.applyLinearFadeIn(output, GUEST_PCM_RING_CHANNELS, rampCount, startPos, total);
+            }
           } else {
-            kernels.applyLinearFadeIn(output, GUEST_PCM_RING_CHANNELS, rampCount, startPos, total);
+            for (let i = 0; i < rampCount; i++) {
+              const g = (startPos + i) / total;
+              const base = i << 1;
+              output[base] *= g;
+              output[base + 1] *= g;
+            }
           }
           this._fadeInPos += rampCount;
           if (this._fadeInPos >= this._fadeInTotal) {
@@ -1359,21 +1450,30 @@
             ) {
               const fadeFrames = declickFrames < framesToRead ? declickFrames : framesToRead;
               const fadeStart = framesToRead - fadeFrames;
-              if (useCosine) {
-                kernels.applyHalfCosineFadeOutInPlace(
-                  output,
-                  GUEST_PCM_RING_CHANNELS,
-                  fadeStart,
-                  fadeFrames
-                );
-                this._fastCosineRamps += 1;
+              if (kernels) {
+                if (useCosine) {
+                  kernels.applyHalfCosineFadeOutInPlace(
+                    output,
+                    GUEST_PCM_RING_CHANNELS,
+                    fadeStart,
+                    fadeFrames
+                  );
+                  this._fastCosineRamps += 1;
+                } else {
+                  kernels.applyLinearFadeOutInPlace(
+                    output,
+                    GUEST_PCM_RING_CHANNELS,
+                    fadeStart,
+                    fadeFrames
+                  );
+                }
               } else {
-                kernels.applyLinearFadeOutInPlace(
-                  output,
-                  GUEST_PCM_RING_CHANNELS,
-                  fadeStart,
-                  fadeFrames
-                );
+                for (let i = 0; i < fadeFrames; i++) {
+                  const g = (fadeFrames - 1 - i) / fadeFrames;
+                  const base = (fadeStart + i) << 1;
+                  output[base] *= g;
+                  output[base + 1] *= g;
+                }
               }
               output.fill(0, samplesToRead, reqFrames * GUEST_PCM_RING_CHANNELS);
             } else {
@@ -1383,25 +1483,36 @@
                 this._lastStereoFrame[1] = output[lastBase + 1];
               }
               const fadeFrames = declickFrames < missingFrames ? declickFrames : missingFrames;
-              if (useCosine) {
-                kernels.applyHalfCosineTailFadeOut(
-                  output,
-                  GUEST_PCM_RING_CHANNELS,
-                  framesToRead,
-                  fadeFrames,
-                  this._lastStereoFrame,
-                  false
-                );
-                this._fastCosineRamps += 1;
+              if (kernels) {
+                if (useCosine) {
+                  kernels.applyHalfCosineTailFadeOut(
+                    output,
+                    GUEST_PCM_RING_CHANNELS,
+                    framesToRead,
+                    fadeFrames,
+                    this._lastStereoFrame,
+                    false
+                  );
+                  this._fastCosineRamps += 1;
+                } else {
+                  kernels.applyLinearTailFadeOut(
+                    output,
+                    GUEST_PCM_RING_CHANNELS,
+                    framesToRead,
+                    fadeFrames,
+                    this._lastStereoFrame,
+                    false
+                  );
+                }
               } else {
-                kernels.applyLinearTailFadeOut(
-                  output,
-                  GUEST_PCM_RING_CHANNELS,
-                  framesToRead,
-                  fadeFrames,
-                  this._lastStereoFrame,
-                  false
-                );
+                const l0 = this._lastStereoFrame[0];
+                const r0 = this._lastStereoFrame[1];
+                for (let i = 0; i < fadeFrames; i++) {
+                  const g = (fadeFrames - 1 - i) / fadeFrames;
+                  const base = (framesToRead + i) << 1;
+                  output[base] = l0 * g;
+                  output[base + 1] = r0 * g;
+                }
               }
               if (framesToRead + fadeFrames < reqFrames) {
                 output.fill(
@@ -1427,8 +1538,10 @@
         res.underrunFrames = missingFrames;
       } else if (framesToRead > 0) {
         const lastBase = (framesToRead - 1) * GUEST_PCM_RING_CHANNELS;
-        this._lastStereoFrame[0] = output[lastBase];
-        this._lastStereoFrame[1] = output[lastBase + 1];
+        const lastL = output[lastBase];
+        const lastR = output[lastBase + 1];
+        this._lastStereoFrame[0] = lastL - lastL === 0 ? lastL : 0.0;
+        this._lastStereoFrame[1] = lastR - lastR === 0 ? lastR : 0.0;
         this._hasActiveAudio = true;
       }
 
@@ -1586,14 +1699,22 @@
       this._lastPushDroppedFrames = 0;
       this._lastPushOverflowed = false;
       this._fastCosineRamps = 0;
+      this._sanitizedNonFiniteSamples = 0;
+      this._destroyed = false;
       this._pushScratch = null;
       this._pushExtractResult = null;
       this._pushExtractOpts = null;
       this._pullScratch = null;
-      this._pullScratchView = null;
-      this._pullScratchViewLen = 0;
       this._pullScratchAllocations = 0;
       this._pullScratchReuses = 0;
+    }
+
+    get destroyed() {
+      return this._destroyed;
+    }
+
+    get sanitizedNonFiniteSamples() {
+      return this._sanitizedNonFiniteSamples;
     }
 
     get sab() {
@@ -1637,6 +1758,7 @@
     }
 
     get underruns() {
+      if (this._destroyed || !this._ctrl) return 0;
       return Atomics.load(this._ctrl, HDR_UNDERRUNS) >>> 0;
     }
 
@@ -1645,6 +1767,7 @@
     }
 
     get underrunFrames() {
+      if (this._destroyed || !this._ctrl) return 0;
       return Atomics.load(this._ctrl, HDR_UNDERRUN_FRAMES) >>> 0;
     }
 
@@ -1701,6 +1824,7 @@
     }
 
     get overflows() {
+      if (this._destroyed || !this._ctrl) return 0;
       return Atomics.load(this._ctrl, HDR_OVERFLOWS) >>> 0;
     }
 
@@ -1709,6 +1833,7 @@
     }
 
     get droppedFrames() {
+      if (this._destroyed || !this._ctrl) return 0;
       return Atomics.load(this._ctrl, HDR_DROPPED_FRAMES) >>> 0;
     }
 
@@ -1807,6 +1932,9 @@
     }
 
     availableFrames() {
+      if (this._destroyed || !this._ctrl) {
+        return 0;
+      }
       return computeRingUsedFrames(
         Atomics.load(this._ctrl, HDR_WRITE_CURSOR),
         Atomics.load(this._ctrl, HDR_READ_CURSOR),
@@ -1816,6 +1944,9 @@
     }
 
     freeFrames() {
+      if (this._destroyed || !this._ctrl) {
+        return 0;
+      }
       return this._capacityFrames - this.availableFrames();
     }
 
@@ -1831,6 +1962,11 @@
      * @returns {number} Number of complete frames written.
      */
     pushSamples(samples, optionsOrFrameCount) {
+      if (this._destroyed || !this._ctrl || !this._samples) {
+        this._lastPushDroppedFrames = 0;
+        this._lastPushOverflowed = false;
+        return 0;
+      }
       let pcm;
       if (samples instanceof Float32Array && !isSharedArrayBuffer(samples.buffer)) {
         if (isDetachedArrayBuffer(samples.buffer)) {
@@ -1945,13 +2081,50 @@
           framesToWrite = inputFrames;
         }
         if (toEvict > 0) {
-          let nextRead = read + toEvict;
-          if (nextRead >= this._modulus) {
-            nextRead -= this._modulus;
+          // Bounded CAS eviction so a concurrent SPSC consumer advancing
+          // HDR_READ_CURSOR is never rolled backwards.
+          let expectedRead = read;
+          let actualEvicted = 0;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            let curUsed = write - expectedRead;
+            if (curUsed < 0) curUsed += this._modulus;
+            if (curUsed > cap) curUsed = cap;
+            const need = inputFrames >= maxFillFrames
+              ? curUsed
+              : Math.max(0, curUsed + inputFrames - maxFillFrames);
+            const evictNow = need > curUsed ? curUsed : need;
+            if (evictNow <= 0) {
+              read = expectedRead;
+              used = curUsed;
+              actualEvicted = 0;
+              break;
+            }
+            let nextRead = expectedRead + evictNow;
+            if (nextRead >= this._modulus) {
+              nextRead -= this._modulus;
+            }
+            const observed = Atomics.compareExchange(
+              this._ctrl,
+              HDR_READ_CURSOR,
+              expectedRead,
+              nextRead
+            );
+            if (observed === expectedRead) {
+              read = nextRead;
+              used = curUsed - evictNow;
+              actualEvicted = evictNow;
+              break;
+            }
+            expectedRead = this._normalizeCursor(observed);
           }
-          Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
-          read = nextRead;
-          used -= toEvict;
+          toEvict = actualEvicted;
+          const availNow = maxFillFrames > used ? maxFillFrames - used : 0;
+          if (framesToWrite > availNow) {
+            const extraTrim = framesToWrite - availNow;
+            srcFrameOffset += extraTrim;
+            trimmedInput += extraTrim;
+            framesToWrite = availNow;
+          }
         }
         droppedFrames = toEvict + trimmedInput;
       } else {
@@ -1970,18 +2143,33 @@
         const srcBase = srcFrameOffset * channels;
         const dstBase = writeSlot * channels;
         const ringSamples = this._samples;
+        let sanitizedWrite = 0;
 
         for (let i = 0; i < firstSampleCount; i++) {
           const v = pcm[srcBase + i];
-          ringSamples[dstBase + i] = v - v === 0 ? v : 0.0;
+          if (v - v === 0) {
+            ringSamples[dstBase + i] = v;
+          } else {
+            ringSamples[dstBase + i] = 0.0;
+            sanitizedWrite += 1;
+          }
         }
 
         if (secondSampleCount > 0) {
           const srcSecondBase = srcBase + firstSampleCount;
           for (let i = 0; i < secondSampleCount; i++) {
             const v = pcm[srcSecondBase + i];
-            ringSamples[i] = v - v === 0 ? v : 0.0;
+            if (v - v === 0) {
+              ringSamples[i] = v;
+            } else {
+              ringSamples[i] = 0.0;
+              sanitizedWrite += 1;
+            }
           }
+        }
+
+        if (sanitizedWrite > 0) {
+          this._sanitizedNonFiniteSamples += sanitizedWrite;
         }
 
         let nextWrite = write + framesToWrite;
@@ -2036,6 +2224,11 @@
         return 0;
       }
 
+      if (this._destroyed || !this._ctrl || !this._samples) {
+        output.fill(0, 0, requestedFrames * channels);
+        return 0;
+      }
+
       const cap = this._capacityFrames;
       const read = this._normalizeCursor(Atomics.load(this._ctrl, HDR_READ_CURSOR));
       const write = this._normalizeCursor(Atomics.load(this._ctrl, HDR_WRITE_CURSOR));
@@ -2077,23 +2270,54 @@
         const secondSamples = secondFrames * channels;
         const ringSamples = this._samples;
         const srcBase = readSlot * channels;
+        let sanitizedRead = 0;
 
         if (gain === 0.0) {
           output.fill(0, 0, framesToRead * channels);
         } else if (gain === 1.0) {
           for (let i = 0; i < firstSamples; i++) {
-            output[i] = ringSamples[srcBase + i];
+            const s = ringSamples[srcBase + i];
+            if (s - s === 0) {
+              output[i] = s;
+            } else {
+              output[i] = 0.0;
+              sanitizedRead += 1;
+            }
           }
           for (let i = 0; i < secondSamples; i++) {
-            output[firstSamples + i] = ringSamples[i];
+            const s = ringSamples[i];
+            if (s - s === 0) {
+              output[firstSamples + i] = s;
+            } else {
+              output[firstSamples + i] = 0.0;
+              sanitizedRead += 1;
+            }
           }
         } else {
           for (let i = 0; i < firstSamples; i++) {
-            output[i] = ringSamples[srcBase + i] * gain;
+            const s = ringSamples[srcBase + i];
+            if (s - s === 0) {
+              const scaled = s * gain;
+              output[i] = scaled - scaled === 0 ? scaled : 0.0;
+            } else {
+              output[i] = 0.0;
+              sanitizedRead += 1;
+            }
           }
           for (let i = 0; i < secondSamples; i++) {
-            output[firstSamples + i] = ringSamples[i] * gain;
+            const s = ringSamples[i];
+            if (s - s === 0) {
+              const scaled = s * gain;
+              output[firstSamples + i] = scaled - scaled === 0 ? scaled : 0.0;
+            } else {
+              output[firstSamples + i] = 0.0;
+              sanitizedRead += 1;
+            }
           }
+        }
+
+        if (sanitizedRead > 0) {
+          this._sanitizedNonFiniteSamples += sanitizedRead;
         }
 
         let nextRead = read + framesToRead;
@@ -2127,11 +2351,21 @@
           const rampCount = framesToRead < remaining ? framesToRead : remaining;
           const total = this._fadeInTotal;
           const startPos = this._fadeInPos;
-          if (useCosine) {
-            kernels.applyHalfCosineFadeIn(output, channels, rampCount, startPos, total);
-            this._fastCosineRamps += 1;
+          if (kernels) {
+            if (useCosine) {
+              kernels.applyHalfCosineFadeIn(output, channels, rampCount, startPos, total);
+              this._fastCosineRamps += 1;
+            } else {
+              kernels.applyLinearFadeIn(output, channels, rampCount, startPos, total);
+            }
           } else {
-            kernels.applyLinearFadeIn(output, channels, rampCount, startPos, total);
+            for (let i = 0; i < rampCount; i++) {
+              const g = (startPos + i) / total;
+              const base = i * channels;
+              for (let c = 0; c < channels; c++) {
+                output[base + c] *= g;
+              }
+            }
           }
           this._fadeInPos += rampCount;
           if (this._fadeInPos >= this._fadeInTotal) {
@@ -2159,11 +2393,21 @@
               const fadeFrames =
                 declickFrames < framesToRead ? declickFrames : framesToRead;
               const fadeStart = framesToRead - fadeFrames;
-              if (useCosine) {
-                kernels.applyHalfCosineFadeOutInPlace(output, channels, fadeStart, fadeFrames);
-                this._fastCosineRamps += 1;
+              if (kernels) {
+                if (useCosine) {
+                  kernels.applyHalfCosineFadeOutInPlace(output, channels, fadeStart, fadeFrames);
+                  this._fastCosineRamps += 1;
+                } else {
+                  kernels.applyLinearFadeOutInPlace(output, channels, fadeStart, fadeFrames);
+                }
               } else {
-                kernels.applyLinearFadeOutInPlace(output, channels, fadeStart, fadeFrames);
+                for (let i = 0; i < fadeFrames; i++) {
+                  const g = (fadeFrames - 1 - i) / fadeFrames;
+                  const base = (fadeStart + i) * channels;
+                  for (let c = 0; c < channels; c++) {
+                    output[base + c] *= g;
+                  }
+                }
               }
               output.fill(0, framesToRead * channels, requestedFrames * channels);
             } else {
@@ -2171,33 +2415,44 @@
               if (framesToRead > 0) {
                 const lastBase = (framesToRead - 1) * channels;
                 for (let c = 0; c < channels; c++) {
-                  this._lastOutputFrame[c] = output[lastBase + c];
+                  const v = output[lastBase + c];
+                  this._lastOutputFrame[c] = v - v === 0 ? v : 0.0;
                 }
               }
               const fadeFrames =
                 declickFrames < missingFrames ? declickFrames : missingFrames;
-              if (useCosine) {
-                if (
-                  kernels.applyHalfCosineTailFadeOut(
+              if (kernels) {
+                if (useCosine) {
+                  if (
+                    kernels.applyHalfCosineTailFadeOut(
+                      output,
+                      channels,
+                      framesToRead,
+                      fadeFrames,
+                      this._lastOutputFrame,
+                      true
+                    )
+                  ) {
+                    this._fastCosineRamps += 1;
+                  }
+                } else {
+                  kernels.applyLinearTailFadeOut(
                     output,
                     channels,
                     framesToRead,
                     fadeFrames,
                     this._lastOutputFrame,
                     true
-                  )
-                ) {
-                  this._fastCosineRamps += 1;
+                  );
                 }
               } else {
-                kernels.applyLinearTailFadeOut(
-                  output,
-                  channels,
-                  framesToRead,
-                  fadeFrames,
-                  this._lastOutputFrame,
-                  true
-                );
+                for (let i = 0; i < fadeFrames; i++) {
+                  const g = (fadeFrames - 1 - i) / fadeFrames;
+                  const base = (framesToRead + i) * channels;
+                  for (let c = 0; c < channels; c++) {
+                    output[base + c] = this._lastOutputFrame[c] * g;
+                  }
+                }
               }
               if (framesToRead + fadeFrames < requestedFrames) {
                 output.fill(
@@ -2230,7 +2485,8 @@
         this._consecutiveUnderruns = 0;
         const lastBase = (requestedFrames - 1) * channels;
         for (let c = 0; c < channels; c++) {
-          this._lastOutputFrame[c] = output[lastBase + c];
+          const v = output[lastBase + c];
+          this._lastOutputFrame[c] = v - v === 0 ? v : 0.0;
         }
         this._hasActiveAudio = true;
       }
@@ -2239,9 +2495,10 @@
     }
 
     /**
-     * Pulls interleaved ring audio through an internal reusable scratch buffer
-     * and de-interleaves directly into caller-provided planar channel buffers
-     * (`Float32Array[]`) with zero per-call TypedArray allocations in steady state.
+     * Pulls interleaved ring audio through an internal reusable bounded scratch
+     * buffer and de-interleaves directly into caller-provided planar channel
+     * buffers (`Float32Array[]`) with zero per-call TypedArray allocations in
+     * steady state.
      *
      * @param {Float32Array[]} planarOutputs One Float32Array per channel.
      * @param {number} [frameCount]
@@ -2273,20 +2530,81 @@
         return 0;
       }
 
-      const neededSamples = requestedFrames * channels;
+      if (this._destroyed || !this._ctrl || !this._samples) {
+        for (let c = 0; c < channels; c++) {
+          planarOutputs[c].fill(0, 0, requestedFrames);
+        }
+        return 0;
+      }
+
+      const maxChunkFrames = MAX_PULL_SCRATCH_FRAMES;
+      const chunkFrames =
+        requestedFrames <= maxChunkFrames ? requestedFrames : maxChunkFrames;
+      const neededSamples = chunkFrames * channels;
       if (!this._pullScratch || this._pullScratch.length < neededSamples) {
         this._pullScratch = new Float32Array(neededSamples);
-        this._pullScratchView = this._pullScratch;
-        this._pullScratchViewLen = neededSamples;
         this._pullScratchAllocations += 1;
       } else {
         this._pullScratchReuses += 1;
       }
 
-      const framesRead = this.pullSamples(this._pullScratch, gainOverride, requestedFrames);
-      const kernels = resolveLiveDsp();
-      kernels.deinterleavePcm(this._pullScratch, channels, requestedFrames, planarOutputs);
-      return framesRead;
+      const scratch = this._pullScratch;
+      if (requestedFrames <= maxChunkFrames) {
+        const framesRead = this.pullSamples(scratch, gainOverride, requestedFrames);
+        const kernels = resolveLiveDsp();
+        if (kernels && typeof kernels.deinterleavePcm === 'function') {
+          kernels.deinterleavePcm(scratch, channels, requestedFrames, planarOutputs);
+        } else if (channels === 2) {
+          const outL = planarOutputs[0];
+          const outR = planarOutputs[1];
+          for (let f = 0; f < requestedFrames; f++) {
+            const idx = f << 1;
+            const l = scratch[idx];
+            const r = scratch[idx + 1];
+            outL[f] = l - l === 0 ? l : 0.0;
+            outR[f] = r - r === 0 ? r : 0.0;
+          }
+        } else {
+          for (let f = 0; f < requestedFrames; f++) {
+            const base = f * channels;
+            for (let c = 0; c < channels; c++) {
+              const v = scratch[base + c];
+              planarOutputs[c][f] = v - v === 0 ? v : 0.0;
+            }
+          }
+        }
+        return framesRead;
+      }
+
+      // Bounded chunked planar pull for oversized requests (zero subarray allocations).
+      let totalFramesRead = 0;
+      let offset = 0;
+      while (offset < requestedFrames) {
+        const rem = requestedFrames - offset;
+        const step = rem <= maxChunkFrames ? rem : maxChunkFrames;
+        totalFramesRead += this.pullSamples(scratch, gainOverride, step);
+        if (channels === 2) {
+          const outL = planarOutputs[0];
+          const outR = planarOutputs[1];
+          for (let f = 0; f < step; f++) {
+            const idx = f << 1;
+            const l = scratch[idx];
+            const r = scratch[idx + 1];
+            outL[offset + f] = l - l === 0 ? l : 0.0;
+            outR[offset + f] = r - r === 0 ? r : 0.0;
+          }
+        } else {
+          for (let f = 0; f < step; f++) {
+            const base = f * channels;
+            for (let c = 0; c < channels; c++) {
+              const v = scratch[base + c];
+              planarOutputs[c][offset + f] = v - v === 0 ? v : 0.0;
+            }
+          }
+        }
+        offset += step;
+      }
+      return totalFramesRead;
     }
 
     /**
@@ -2298,6 +2616,9 @@
      * @returns {number} Actual number of frames discarded.
      */
     discardFrames(maxFrames) {
+      if (this._destroyed || !this._ctrl) {
+        return 0;
+      }
       const cap = this._capacityFrames;
       if (cap <= 0) {
         return 0;
@@ -2338,7 +2659,9 @@
     }
 
     reset() {
-      resetAudioRingHeaderCounters(this._ctrl);
+      if (this._ctrl) {
+        resetAudioRingHeaderCounters(this._ctrl);
+      }
       this._lastOutputFrame.fill(0);
       this._hasActiveAudio = false;
       this._inUnderrun = false;
@@ -2360,13 +2683,39 @@
       this._lastPushDroppedFrames = 0;
       this._lastPushOverflowed = false;
       this._fastCosineRamps = 0;
+      this._sanitizedNonFiniteSamples = 0;
       this._pullScratchReuses = 0;
       if (this._pushScratch) {
         this._pushScratch.resetStats();
       }
     }
 
-    getStats() {
+    /**
+     * Idempotent teardown: zeroes ring cursors/counters in the SAB header,
+     * releases internal scratch buffers, and drops SharedArrayBuffer views.
+     */
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this.reset();
+      if (this._pushScratch && typeof this._pushScratch.clear === 'function') {
+        this._pushScratch.clear();
+      }
+      this._pushScratch = null;
+      this._pushExtractResult = null;
+      this._pushExtractOpts = null;
+      this._pullScratch = null;
+      this._pullScratchAllocations = 0;
+      this._pullScratchReuses = 0;
+      this._samples = null;
+      this._ctrl = null;
+      this._sab = null;
+      this._destroyed = true;
+    }
+
+    getStats(out = null) {
+      const target = out && typeof out === 'object' ? out : {};
       const overflows = this.overflows;
       const underruns = this.underruns;
       const availableFrames = this.availableFrames();
@@ -2374,47 +2723,48 @@
         this._capacityFrames > 0
           ? Math.min(100, Math.max(0, (availableFrames / this._capacityFrames) * 100))
           : 0.0;
-      return {
-        capacityFrames: this._capacityFrames,
-        channels: this._channels,
-        availableFrames,
-        freeFrames: this._capacityFrames - availableFrames,
-        bufferFillPct,
-        volume: this._volume,
-        muted: this._muted,
-        effectiveGain: this.effectiveGain(),
-        declickFrames: this._declickFrames,
-        fadeCurve: this._fadeCurve,
-        overflowPolicy: this._overflowPolicy,
-        maxFillRatio: this._maxFillRatio,
-        underrunRecoveryFrames: this._underrunRecoveryFrames,
-        packetsReceived: this._packetsReceived,
-        framesDecoded: this._framesDecoded,
-        droppedPackets: this._droppedPackets,
-        underruns,
-        underrunCount: underruns,
-        underrunFrames: this.underrunFrames,
-        underrunRecoveries: this._underrunRecoveries,
-        consecutiveUnderruns: this._consecutiveUnderruns,
-        maxConsecutiveUnderruns: this._maxConsecutiveUnderruns,
-        fadeOutCount: this._fadeOutCount,
-        fadeInCount: this._fadeInCount,
-        fastCosineRamps: this._fastCosineRamps,
-        scratchBufferReuses:
-          this._pullScratchReuses + (this._pushScratch ? this._pushScratch.reuses : 0),
-        peakFillFrames: this.peakFillFrames,
-        minFillFrames: this.minFillFrames,
-        avgFillRatio: this.avgFillRatio,
-        overflows,
-        overruns: overflows,
-        droppedFrames: this.droppedFrames,
-      };
+      target.capacityFrames = this._destroyed ? 0 : this._capacityFrames;
+      target.channels = this._channels;
+      target.availableFrames = availableFrames;
+      target.freeFrames = this._destroyed ? 0 : this._capacityFrames - availableFrames;
+      target.bufferFillPct = bufferFillPct;
+      target.volume = this._volume;
+      target.muted = this._muted;
+      target.effectiveGain = this.effectiveGain();
+      target.declickFrames = this._declickFrames;
+      target.fadeCurve = this._fadeCurve;
+      target.overflowPolicy = this._overflowPolicy;
+      target.maxFillRatio = this._maxFillRatio;
+      target.underrunRecoveryFrames = this._underrunRecoveryFrames;
+      target.packetsReceived = this._packetsReceived;
+      target.framesDecoded = this._framesDecoded;
+      target.droppedPackets = this._droppedPackets;
+      target.underruns = underruns;
+      target.underrunCount = underruns;
+      target.underrunFrames = this.underrunFrames;
+      target.underrunRecoveries = this._underrunRecoveries;
+      target.consecutiveUnderruns = this._consecutiveUnderruns;
+      target.maxConsecutiveUnderruns = this._maxConsecutiveUnderruns;
+      target.fadeOutCount = this._fadeOutCount;
+      target.fadeInCount = this._fadeInCount;
+      target.fastCosineRamps = this._fastCosineRamps;
+      target.sanitizedNonFiniteSamples = this._sanitizedNonFiniteSamples;
+      target.scratchBufferReuses =
+        this._pullScratchReuses + (this._pushScratch ? this._pushScratch.reuses : 0);
+      target.peakFillFrames = this.peakFillFrames;
+      target.minFillFrames = this.minFillFrames;
+      target.avgFillRatio = this.avgFillRatio;
+      target.overflows = overflows;
+      target.overruns = overflows;
+      target.droppedFrames = this.droppedFrames;
+      return target;
     }
   }
 
   const api = {
     DEFAULT_CAPACITY_FRAMES,
     MAX_CAPACITY_FRAMES,
+    MAX_PULL_SCRATCH_FRAMES,
     DEFAULT_DRAIN_INTERVAL_MS,
     DEFAULT_ACTIVE_PUMP_INTERVAL_MS,
     MIN_DRAIN_INTERVAL_MS,
