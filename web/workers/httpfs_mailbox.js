@@ -5,7 +5,7 @@
 (function initPlayGta6HttpfsMailbox() {
 const HTTPFS_MAILBOX_VERSION = 1;
 const HTTPFS_HEADER_BYTES = 40;
-const HTTPFS_PAYLOAD_BYTES = 64 * 1024; // 64 KiB default fixed transfer buffer
+const HTTPFS_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB default fixed transfer buffer
 const HTTPFS_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB bounded upper cap for large multi-MiB SAB lanes
 const HTTPFS_MAILBOX_BYTES = HTTPFS_HEADER_BYTES + HTTPFS_PAYLOAD_BYTES;
 

@@ -13,7 +13,7 @@ namespace playgta6::os {
 
 inline constexpr uint32_t kHttpfsMailboxVersion = 1;
 inline constexpr size_t kHttpfsHeaderBytes = 40;
-inline constexpr size_t kHttpfsPayloadBytes = 64 * 1024;  // 64 KiB fixed transfer buffer
+inline constexpr size_t kHttpfsPayloadBytes = 1024 * 1024;  // 1 MiB fixed transfer buffer
 
 // Mailbox state machine transitions for Atomics.wait / Atomics.notify:
 //   Idle -> RequestReady (client) -> ResponseReady / Error (worker) -> Idle (client)

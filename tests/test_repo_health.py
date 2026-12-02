@@ -78,7 +78,7 @@ class TestRepoHealthRealRepo(unittest.TestCase):
         self.assertTrue(httpfs["ok"])
         self.assertEqual(httpfs["cpp_constants"]["mailbox_version"], 1)
         self.assertEqual(httpfs["cpp_constants"]["header_bytes"], 40)
-        self.assertEqual(httpfs["cpp_constants"]["payload_bytes"], 65536)
+        self.assertEqual(httpfs["cpp_constants"]["payload_bytes"], 1048576)
         self.assertEqual(httpfs["cpp_offsets"], httpfs["js_offsets"])
 
         hyg = checks["tracked_hygiene"]
@@ -253,7 +253,7 @@ class TestRepoHealthSyntheticDrift(unittest.TestCase):
             js_path = repo / repo_health.HTTPFS_JS_REL
             text = js_path.read_text(encoding="utf-8")
             mutated = (
-                text.replace("const HTTPFS_PAYLOAD_BYTES = 64 * 1024;", "const HTTPFS_PAYLOAD_BYTES = 32 * 1024;")
+                text.replace("const HTTPFS_PAYLOAD_BYTES = 1024 * 1024;", "const HTTPFS_PAYLOAD_BYTES = 32 * 1024;")
                 .replace("RESULT: 32,", "RESULT: 36,")
                 .replace("ResponseReady: 2,", "ResponseReady: 7,")
             )

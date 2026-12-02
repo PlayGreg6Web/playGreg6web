@@ -1119,9 +1119,9 @@ void test_buffered_virtual_file_and_concurrency() {
     std::atomic<int> stat_calls{0};
     std::atomic<int> open_calls{0};
     std::atomic<int> read_calls{0};
-    playgta6::os::HttpfsMailbox mailbox{};
-    playgta6::os::HttpfsMailboxClient::init_mailbox(mailbox);
-    playgta6::os::HttpfsMailboxClient client(&mailbox, [&](playgta6::os::HttpfsMailbox& mb) {
+    auto mailbox = std::make_unique<playgta6::os::HttpfsMailbox>();
+    playgta6::os::HttpfsMailboxClient::init_mailbox(*mailbox);
+    playgta6::os::HttpfsMailboxClient client(mailbox.get(), [&](playgta6::os::HttpfsMailbox& mb) {
         if (mb.op == static_cast<uint32_t>(playgta6::os::HttpfsOp::Stat)) {
             const std::string p(reinterpret_cast<const char*>(mb.payload),
                                 static_cast<size_t>(mb.length));

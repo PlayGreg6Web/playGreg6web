@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -320,8 +321,10 @@ void test_direct_max_chunk_bytes_and_retries() {
         CHECK(full_ok);
     }
 
-    // 3b. Default max_chunk_bytes (64 KiB) splits a 256 KiB read into 4 x 64 KiB calls.
+    // 3b. Default max_chunk_bytes (1 MiB) completes a 256 KiB read in 1 call and splits a 4 MiB
+    //     read into 4 x 1 MiB calls (16x fewer round-trips than 64 KiB).
     {
+        CHECK(kHttpfsPayloadBytes == 1024 * 1024);
         std::vector<size_t> default_chunks;
         HttpfsDirectBackend backend;
         backend.open = [](std::string_view) { return 3; };
@@ -334,8 +337,17 @@ void test_direct_max_chunk_bytes_and_retries() {
 
         HttpfsMailboxClient client(std::move(backend));
         CHECK(client.payload_capacity() == kHttpfsPayloadBytes);
-        std::vector<uint8_t> buf(kCustomChunk, 0);
-        CHECK(client.read(3, 0, buf.data(), buf.size()) == static_cast<int64_t>(kCustomChunk));
+
+        std::vector<uint8_t> small_buf(kCustomChunk, 0);
+        CHECK(client.read(3, 0, small_buf.data(), small_buf.size()) ==
+              static_cast<int64_t>(kCustomChunk));
+        CHECK(default_chunks.size() == 1);
+        CHECK(default_chunks[0] == kCustomChunk);
+
+        default_chunks.clear();
+        constexpr size_t kFourMiB = 4 * kHttpfsPayloadBytes;
+        std::vector<uint8_t> big_buf(kFourMiB, 0);
+        CHECK(client.read(3, 0, big_buf.data(), big_buf.size()) == static_cast<int64_t>(kFourMiB));
         CHECK(default_chunks.size() == 4);
         for (size_t sz : default_chunks) {
             CHECK(sz == kHttpfsPayloadBytes);
@@ -612,11 +624,11 @@ void test_stat_mailbox_and_direct() {
     using namespace playgta6::os;
 
     // 5a. Shared-memory mailbox mode.
-    HttpfsMailbox mailbox{};
-    HttpfsMailboxClient::init_mailbox(mailbox);
+    auto mailbox = std::make_unique<HttpfsMailbox>();
+    HttpfsMailboxClient::init_mailbox(*mailbox);
     std::atomic<int> stat_calls{0};
     std::atomic<int> read_calls{0};
-    HttpfsMailboxClient mb_client(&mailbox, [&](HttpfsMailbox& mb) {
+    HttpfsMailboxClient mb_client(mailbox.get(), [&](HttpfsMailbox& mb) {
         const auto op = static_cast<HttpfsOp>(mb.op);
         if (op == HttpfsOp::Stat) {
             stat_calls.fetch_add(1, std::memory_order_relaxed);
@@ -661,6 +673,106 @@ void test_stat_mailbox_and_direct() {
     CHECK(legacy_client.stat("update/dlc.rpf") == -38LL);
 }
 
+// ---------------------------------------------------------------------------
+// 6. Default 1 MiB mailbox round-trips & dynamic smaller custom capacities
+// ---------------------------------------------------------------------------
+
+void test_mailbox_1mb_default_and_custom_smaller_capacities() {
+    using namespace playgta6::os;
+
+    // 6a. Default 1 MiB payload transfers a 4 MiB read in exactly 4 SAB round-trips.
+    {
+        auto mb = std::make_unique<HttpfsMailbox>();
+        HttpfsMailboxClient::init_mailbox(*mb);
+        CHECK(mb->payload_capacity == 1024u * 1024u);
+
+        constexpr size_t kTotalBytes = 4u * 1024u * 1024u;
+        int read_roundtrips = 0;
+        HttpfsMailboxClient client(mb.get(), [&](HttpfsMailbox& box) {
+            const auto op = static_cast<HttpfsOp>(box.op);
+            if (op == HttpfsOp::Open) {
+                HttpfsMailboxClient::complete_response(box, 1);
+            } else if (op == HttpfsOp::Read) {
+                ++read_roundtrips;
+                const size_t n = static_cast<size_t>(box.length);
+                for (size_t i = 0; i < n; ++i) {
+                    box.payload[i] = pattern_byte(1, box.offset + i);
+                }
+                HttpfsMailboxClient::complete_response(box, static_cast<int64_t>(n));
+            } else if (op == HttpfsOp::Close) {
+                HttpfsMailboxClient::complete_response(box, 0);
+            } else {
+                HttpfsMailboxClient::complete_response(box, -38, HttpfsStatus::Error);
+            }
+        });
+
+        CHECK(client.payload_capacity() == 1024u * 1024u);
+        const int32_t h = client.open("game/stream_4mb.rpf");
+        CHECK(h == 1);
+        std::vector<uint8_t> out(kTotalBytes, 0);
+        CHECK(client.read(h, 0, out.data(), out.size()) == static_cast<int64_t>(kTotalBytes));
+        CHECK(read_roundtrips == 4);
+        CHECK(out[0] == pattern_byte(1, 0));
+        CHECK(out[1024 * 1024] == pattern_byte(1, 1024 * 1024));
+        CHECK(out[kTotalBytes - 1] == pattern_byte(1, kTotalBytes - 1));
+        CHECK(client.close(h));
+    }
+
+    // 6b. Smaller custom payload_capacity (4 KiB and 64 KiB) dynamically chunks without overflow.
+    for (const uint32_t custom_cap : {4096u, 65536u}) {
+        auto mb = std::make_unique<HttpfsMailbox>();
+        HttpfsMailboxClient::init_mailbox(*mb, custom_cap);
+        CHECK(mb->payload_capacity == custom_cap);
+        constexpr uint8_t kCanary = 0xD7u;
+        std::memset(mb->payload + custom_cap, kCanary, kHttpfsPayloadBytes - custom_cap);
+
+        const size_t read_len = static_cast<size_t>(custom_cap) * 3u + 137u;
+        int read_roundtrips = 0;
+        size_t max_req = 0;
+        HttpfsMailboxClient client(mb.get(), [&](HttpfsMailbox& box) {
+            const auto op = static_cast<HttpfsOp>(box.op);
+            if (op == HttpfsOp::Open) {
+                HttpfsMailboxClient::complete_response(box, 2);
+            } else if (op == HttpfsOp::Read) {
+                ++read_roundtrips;
+                const size_t n = static_cast<size_t>(box.length);
+                max_req = std::max(max_req, n);
+                if (n > custom_cap) {
+                    HttpfsMailboxClient::complete_response(box, -22, HttpfsStatus::Error);
+                    return;
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    box.payload[i] = pattern_byte(2, box.offset + i);
+                }
+                HttpfsMailboxClient::complete_response(box, static_cast<int64_t>(n));
+            } else if (op == HttpfsOp::Close) {
+                HttpfsMailboxClient::complete_response(box, 0);
+            } else {
+                HttpfsMailboxClient::complete_response(box, -38, HttpfsStatus::Error);
+            }
+        });
+
+        CHECK(client.payload_capacity() == custom_cap);
+        const int32_t h = client.open("game/custom_cap.rpf");
+        CHECK(h == 2);
+        std::vector<uint8_t> out(read_len, 0);
+        CHECK(client.read(h, 0, out.data(), out.size()) == static_cast<int64_t>(read_len));
+        CHECK(read_roundtrips == 4);
+        CHECK(max_req == custom_cap);
+        bool match = true;
+        for (size_t i = 0; i < read_len; ++i) {
+            if (out[i] != pattern_byte(2, i)) {
+                match = false;
+                break;
+            }
+        }
+        CHECK(match);
+        CHECK(mb->payload[custom_cap] == kCanary);
+        CHECK(mb->payload[kHttpfsPayloadBytes - 1] == kCanary);
+        CHECK(client.close(h));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -669,6 +781,7 @@ int main() {
     test_direct_max_chunk_bytes_and_retries();
     test_concurrent_direct_retries_multithreaded();
     test_stat_mailbox_and_direct();
+    test_mailbox_1mb_default_and_custom_smaller_capacities();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

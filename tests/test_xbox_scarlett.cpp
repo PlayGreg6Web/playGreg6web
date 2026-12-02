@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -528,10 +529,10 @@ void test_dstorage_virtual_and_httpfs() {
     CHECK(err.first_failure_offset == 1000u);
 
     // Also test HTTPFS mailbox backing end-to-end.
-    HttpfsMailbox mailbox{};
-    HttpfsMailboxClient::init_mailbox(mailbox);
+    auto mailbox = std::make_unique<HttpfsMailbox>();
+    HttpfsMailboxClient::init_mailbox(*mailbox);
     const std::string httpfs_data = "HTTPFS-STREAMED-ASSET-BLOCK-9999";
-    HttpfsMailboxClient client(&mailbox, [&](HttpfsMailbox& mb) {
+    HttpfsMailboxClient client(mailbox.get(), [&](HttpfsMailbox& mb) {
         if (mb.op == static_cast<uint32_t>(HttpfsOp::Open)) {
             const std::string req_path(reinterpret_cast<const char*>(mb.payload),
                                        static_cast<size_t>(mb.length));
@@ -589,9 +590,9 @@ void test_dstorage_virtual_and_httpfs() {
         CHECK(dstorage_file_read_at(nullptr, 0, direct_out, 4) == E_INVALIDARG_HR);
 
         std::atomic<int> other_closes{0};
-        HttpfsMailbox other_mb{};
-        HttpfsMailboxClient::init_mailbox(other_mb);
-        HttpfsMailboxClient other_client(&other_mb, [&](HttpfsMailbox& mb) {
+        auto other_mb = std::make_unique<HttpfsMailbox>();
+        HttpfsMailboxClient::init_mailbox(*other_mb);
+        HttpfsMailboxClient other_client(other_mb.get(), [&](HttpfsMailbox& mb) {
             if (mb.op == static_cast<uint32_t>(HttpfsOp::Close)) {
                 other_closes.fetch_add(1, std::memory_order_relaxed);
             }

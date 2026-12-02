@@ -243,14 +243,22 @@ function createGatedRangeFetch(fileMap, options = {}) {
 
 test('HTTPFS mailbox supports multi-MiB lane payload capacity up to 16 MiB without 64 KiB clamping', async () => {
   assert.equal(HTTPFS_HEADER_BYTES, 40);
-  assert.equal(HTTPFS_PAYLOAD_BYTES, 64 * 1024);
+  assert.equal(HTTPFS_PAYLOAD_BYTES, 1024 * 1024);
   assert.equal(HTTPFS_MAX_PAYLOAD_BYTES, 16 * 1024 * 1024);
-  assert.equal(HTTPFS_MAILBOX_BYTES, 40 + 64 * 1024);
+  assert.equal(HTTPFS_MAILBOX_BYTES, 40 + 1024 * 1024);
 
-  // Default allocation still uses 64 KiB for backward compatibility.
+  // Default allocation uses 1 MiB per lane (~8.03 MiB across 8 lanes).
   const defaultSab = createHttpfsMailboxBuffer();
-  assert.equal(defaultSab.byteLength, 40 + 64 * 1024);
-  assert.equal(new HttpfsMailboxClient(defaultSab).payloadCapacity, 64 * 1024);
+  assert.equal(defaultSab.byteLength, 40 + 1024 * 1024);
+  assert.equal(new HttpfsMailboxClient(defaultSab).payloadCapacity, 1024 * 1024);
+
+  // Smaller custom buffer capacities (e.g. 4 KiB / 64 KiB) continue to work dynamically.
+  const custom64kSab = createHttpfsMailboxBuffer(64 * 1024);
+  assert.equal(custom64kSab.byteLength, HTTPFS_HEADER_BYTES + 64 * 1024);
+  assert.equal(new HttpfsMailboxClient(custom64kSab).payloadCapacity, 64 * 1024);
+  const custom4kSab = createHttpfsMailboxBuffer(4096);
+  assert.equal(custom4kSab.byteLength, HTTPFS_HEADER_BYTES + 4096);
+  assert.equal(new HttpfsMailboxClient(custom4kSab).payloadCapacity, 4096);
 
   // 2 MiB lane buffer honors full 2 MiB payload capacity.
   const twoMiB = 2 * 1024 * 1024;

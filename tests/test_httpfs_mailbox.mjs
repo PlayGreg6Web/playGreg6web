@@ -155,7 +155,7 @@ function createMockRangeFetch(urlBytesMap, options = {}) {
 test('exports cache defaults, immutable URL classification, and HTTPFS URL routing', () => {
   assert.equal(HTTPFS_MAILBOX_VERSION, 1);
   assert.equal(HTTPFS_HEADER_BYTES, 40);
-  assert.equal(HTTPFS_PAYLOAD_BYTES, 64 * 1024);
+  assert.equal(HTTPFS_PAYLOAD_BYTES, 1024 * 1024);
   assert.equal(HTTPFS_DEFAULT_CACHE_MAX_BYTES, 32 * 1024 * 1024);
   assert.equal(HTTPFS_DEFAULT_CACHE_CHUNK_SIZE, 256 * 1024);
   assert.equal(HTTPFS_DEFAULT_READAHEAD_CHUNKS, 2);
