@@ -1332,15 +1332,13 @@
               demoteRandomReads: options.adaptiveDemoteRandomReads,
             })
           : null;
-      if (this._adaptiveSlabPolicy && this._isSlabModeEnabled()) {
-        // Split RAM cleanly between random chunks and sequential slabs within the slabMaxBytes cap.
-        const totalCap = Math.max(this.chunkSize * 4, this.slabMaxBytes);
-        if (!this._explicitChunkMaxBytes) {
-          const chunkShare = Math.min(64 * 1024 * 1024, Math.max(this.chunkSize * 4, Math.floor(totalCap / 3)));
-          this.maxBytes = chunkShare;
-          this.slabMaxBytes = Math.max(this.slabSize * 2, totalCap - chunkShare);
-        }
+      if (this._adaptiveSlabPolicy && this._isSlabModeEnabled() && !this._explicitChunkMaxBytes) {
+        // Compute nominal per-tier floors within the shared total RAM budget (maxBytes + slabMaxBytes).
+        // Both tiers dynamically borrow unused headroom from each other up to the combined budget.
+        this._applyAdaptiveTierBudgets(this.slabMaxBytes);
       }
+      this._explicitOpfsL2WriteChunks =
+        options.opfsL2WriteChunks !== undefined ? Boolean(options.opfsL2WriteChunks) : null;
       this.negativeCacheTtlMs =
         Number.isFinite(options.negativeCacheTtlMs) && options.negativeCacheTtlMs >= 0
           ? Math.floor(options.negativeCacheTtlMs)
@@ -1478,7 +1476,10 @@
               isDemandReadActive: () => this._activeDemandSlabFetches > 0,
               getDefaultUnitBytes: () => this.slabSize || this.chunkSize,
               getCoveringSlabSize: () => (this._isSlabModeEnabled() ? this.slabSize : 0),
-              getQuotaScaleBytes: () => this.slabMaxBytes || this.maxBytes,
+              getQuotaScaleBytes: () =>
+                this._isSharedBudgetActive()
+                  ? this._getSharedRamBudgetBytes()
+                  : this.slabMaxBytes || this.maxBytes,
             })
           : null;
 
@@ -1663,6 +1664,50 @@
 
     _isSlabModeEnabled() {
       return this.slabSize > 0 && this.slabMaxBytes >= this.slabSize;
+    }
+
+    _applyAdaptiveTierBudgets(rawTotalCap) {
+      const totalCap = Math.max(this.chunkSize * 4, rawTotalCap);
+      const minSlabReserve = Math.min(
+        totalCap,
+        totalCap >= this.slabSize * 4 ? this.slabSize * 2 : this.slabSize,
+      );
+      const maxChunkShare = Math.max(0, totalCap - minSlabReserve);
+      const desiredChunkShare = Math.min(
+        64 * 1024 * 1024,
+        Math.max(this.chunkSize * 4, Math.floor(totalCap / 3)),
+      );
+      const chunkShare =
+        maxChunkShare >= this.chunkSize * 4
+          ? Math.min(maxChunkShare, desiredChunkShare)
+          : maxChunkShare;
+      this.maxBytes = chunkShare;
+      this.slabMaxBytes = Math.max(this.slabSize, totalCap - chunkShare);
+    }
+
+    _isSharedBudgetActive() {
+      return Boolean(
+        this._adaptiveSlabPolicy &&
+          this._isSlabModeEnabled() &&
+          this.maxBytes > 0 &&
+          this.slabMaxBytes >= this.slabSize,
+      );
+    }
+
+    _getSharedRamBudgetBytes() {
+      return this.maxBytes + this.slabMaxBytes;
+    }
+
+    _shouldWriteThroughChunkOpfsL2() {
+      if (this._explicitOpfsL2WriteChunks !== null) {
+        return this._explicitOpfsL2WriteChunks;
+      }
+      // When slab mode is active (including adaptiveSlabSizing), only persist coarse slabs
+      // (e.g. 2 MiB) to OPFS L2 so random 64 KiB chunk reads do not create thousands of tiny
+      // NTFS files with per-file FlushFileBuffers(). Warm 64 KiB reads still hit persisted
+      // covering 2 MiB slabs via _tryReadOpfsL2. Chunk-only caches (slabCacheEnabled: false)
+      // continue persisting chunks normally.
+      return !this._isSlabModeEnabled();
     }
 
     _isSlruEnabled() {
@@ -2112,6 +2157,23 @@
       return this._touchChunkHit(key, bytes);
     }
 
+    _evictOneChunk() {
+      const oldestKey = this._chunks.keys().next().value;
+      if (oldestKey === undefined) {
+        return 0;
+      }
+      const oldestBytes = this._chunks.get(oldestKey);
+      this._chunks.delete(oldestKey);
+      if (this._chunkMruKey === oldestKey) {
+        this._chunkMruKey = null;
+      }
+      this._unindexChunkKey(oldestKey);
+      const len = oldestBytes ? oldestBytes.byteLength : 0;
+      this._bytesCached = Math.max(0, this._bytesCached - len);
+      this._stats.evictions += 1;
+      return len;
+    }
+
     _putChunk(key, bytes) {
       if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
         return;
@@ -2133,20 +2195,32 @@
         this._unindexChunkKey(key);
       }
 
-      if (this.maxBytes <= 0 || owned.byteLength > this.maxBytes) {
+      const sharedBudget = this._isSharedBudgetActive() ? this._getSharedRamBudgetBytes() : 0;
+      const effectiveChunkCap = sharedBudget > 0 ? sharedBudget : this.maxBytes;
+      if (this.maxBytes <= 0 || owned.byteLength > effectiveChunkCap) {
         return;
       }
 
-      while (this._bytesCached + owned.byteLength > this.maxBytes && this._chunks.size > 0) {
-        const oldestKey = this._chunks.keys().next().value;
-        const oldestBytes = this._chunks.get(oldestKey);
-        this._chunks.delete(oldestKey);
-        if (this._chunkMruKey === oldestKey) {
-          this._chunkMruKey = null;
+      if (sharedBudget > 0) {
+        while (this._bytesCached + this._slabBytesCached + owned.byteLength > sharedBudget) {
+          if (this._slabBytesCached > this.slabMaxBytes && this._slabs.size > 0) {
+            const freed = this._evictOneSlab();
+            if (freed <= 0) break;
+          } else if (this._chunks.size > 0) {
+            const freed = this._evictOneChunk();
+            if (freed <= 0) break;
+          } else if (this._slabs.size > 0) {
+            const freed = this._evictOneSlab();
+            if (freed <= 0) break;
+          } else {
+            break;
+          }
         }
-        this._unindexChunkKey(oldestKey);
-        this._bytesCached -= oldestBytes.byteLength;
-        this._stats.evictions += 1;
+      } else {
+        while (this._bytesCached + owned.byteLength > this.maxBytes && this._chunks.size > 0) {
+          const freed = this._evictOneChunk();
+          if (freed <= 0) break;
+        }
       }
 
       this._chunks.set(key, owned);
@@ -2350,16 +2424,35 @@
         this._deleteSlabInternal(key, false);
       }
 
-      if (this.slabMaxBytes <= 0 || owned.byteLength > this.slabMaxBytes) {
+      const sharedBudget = this._isSharedBudgetActive() ? this._getSharedRamBudgetBytes() : 0;
+      const effectiveSlabCap = sharedBudget > 0 ? sharedBudget : this.slabMaxBytes;
+      if (this.slabMaxBytes <= 0 || owned.byteLength > effectiveSlabCap) {
         return;
       }
 
-      while (
-        this._slabBytesCached + owned.byteLength > this.slabMaxBytes &&
-        this._slabs.size > 0
-      ) {
-        const freed = this._evictOneSlab();
-        if (freed <= 0) break;
+      if (sharedBudget > 0) {
+        while (this._bytesCached + this._slabBytesCached + owned.byteLength > sharedBudget) {
+          if (this._bytesCached > this.maxBytes && this._chunks.size > 0) {
+            const freed = this._evictOneChunk();
+            if (freed <= 0) break;
+          } else if (this._slabs.size > 0) {
+            const freed = this._evictOneSlab();
+            if (freed <= 0) break;
+          } else if (this._chunks.size > 0) {
+            const freed = this._evictOneChunk();
+            if (freed <= 0) break;
+          } else {
+            break;
+          }
+        }
+      } else {
+        while (
+          this._slabBytesCached + owned.byteLength > this.slabMaxBytes &&
+          this._slabs.size > 0
+        ) {
+          const freed = this._evictOneSlab();
+          if (freed <= 0) break;
+        }
       }
 
       if (!isPrefetch && key !== this._lastAccessedSlabKey) {
@@ -2421,20 +2514,12 @@
         slabsEvicted += 1;
       }
 
-      // 3. Optionally trim legacy chunk cache when present.
+      // 3. Optionally trim legacy / adaptive chunk cache when present.
       if (trimChunks && this._chunks.size > 0) {
         const chunkTarget = target === 0 ? 0 : Math.min(this._bytesCached, target);
         while (this._bytesCached > chunkTarget && this._chunks.size > 0) {
-          const oldestKey = this._chunks.keys().next().value;
-          const oldestBytes = this._chunks.get(oldestKey);
-          this._chunks.delete(oldestKey);
-          if (this._chunkMruKey === oldestKey) {
-            this._chunkMruKey = null;
-          }
-          this._unindexChunkKey(oldestKey);
-          const len = oldestBytes ? oldestBytes.byteLength : 0;
-          this._bytesCached = Math.max(0, this._bytesCached - len);
-          this._stats.evictions += 1;
+          const len = this._evictOneChunk();
+          if (len <= 0) break;
           bytesFreed += len;
           chunksEvicted += 1;
         }
@@ -2469,12 +2554,14 @@
         Number.isFinite(opts.fraction) && opts.fraction >= 0 && opts.fraction <= 1
           ? opts.fraction
           : 0.5;
+      const baseReclaimBytes =
+        this._slabBytesCached > 0 ? this._slabBytesCached : this._bytesCached;
       const targetSlabBytes =
         Number.isFinite(opts.targetSlabBytes) && opts.targetSlabBytes >= 0
           ? Math.floor(opts.targetSlabBytes)
           : Number.isFinite(opts.targetBytes) && opts.targetBytes >= 0
             ? Math.floor(opts.targetBytes)
-            : Math.floor(this._slabBytesCached * (1 - fraction));
+            : Math.floor(baseReclaimBytes * (1 - fraction));
       return this.trimToBytes(targetSlabBytes, {
         dropQueuedOpfsWrites: Boolean(opts.dropQueuedOpfsWrites || targetSlabBytes === 0),
         trimChunks: opts.trimChunks !== false,
@@ -2713,7 +2800,9 @@
                       : fetched.bytes.slice(relStart, relStart + takeLen);
                   if (chunkBytes.byteLength > 0) {
                     this._putChunk(item.key, chunkBytes);
-                    this._maybeWriteThroughOpfsL2(url, cStart, this.chunkSize, chunkBytes);
+                    if (this._shouldWriteThroughChunkOpfsL2()) {
+                      this._maybeWriteThroughOpfsL2(url, cStart, this.chunkSize, chunkBytes);
+                    }
                   }
                   item.resolve(chunkBytes);
                   continue;
@@ -2761,7 +2850,9 @@
                       : single.bytes.slice(relStart, relStart + takeLen);
                   if (chunkBytes.byteLength > 0) {
                     this._putChunk(item.key, chunkBytes);
-                    this._maybeWriteThroughOpfsL2(url, cStart, this.chunkSize, chunkBytes);
+                    if (this._shouldWriteThroughChunkOpfsL2()) {
+                      this._maybeWriteThroughOpfsL2(url, cStart, this.chunkSize, chunkBytes);
+                    }
                   }
                   item.resolve(chunkBytes);
                 }
@@ -3484,6 +3575,10 @@
     }
 
     tuneSlabCache(profileOrOptions = 'video4k') {
+      const currentSlabBudgetDefault =
+        this._isSharedBudgetActive() && !this._explicitChunkMaxBytes
+          ? this._getSharedRamBudgetBytes()
+          : this.slabMaxBytes;
       const merged =
         typeof profileOrOptions === 'string'
           ? createSlabCacheTuningProfile({ profile: profileOrOptions })
@@ -3491,7 +3586,7 @@
               Object.assign(
                 {
                   slabSize: this.slabSize || DEFAULT_SLAB_SIZE,
-                  slabMaxBytes: this.slabMaxBytes || DEFAULT_SLAB_MAX_BYTES,
+                  slabMaxBytes: currentSlabBudgetDefault || DEFAULT_SLAB_MAX_BYTES,
                   prefetchAheadSlabs: this.prefetchAheadSlabs,
                   maxConcurrentSlabFetches: this.maxConcurrentSlabFetches,
                   sequentialThresholdReads: this.sequentialThresholdReads,
@@ -3510,24 +3605,7 @@
       // Preserve combined RAM budget (chunks + slabs <= totalCap) in adaptive mode across
       // perf-profile / slab-tuning updates so total worker RAM never grows above budget (#1077).
       if (this._adaptiveSlabPolicy && this._isSlabModeEnabled() && !this._explicitChunkMaxBytes) {
-        const totalCap = Math.max(this.chunkSize * 4, merged.slabMaxBytes);
-        const chunkShare = Math.min(
-          64 * 1024 * 1024,
-          Math.max(this.chunkSize * 4, Math.floor(totalCap / 3)),
-        );
-        this.maxBytes = chunkShare;
-        this.slabMaxBytes = Math.max(this.slabSize * 2, totalCap - chunkShare);
-        while (this._bytesCached > this.maxBytes && this._chunks.size > 0) {
-          const oldestKey = this._chunks.keys().next().value;
-          const oldestBytes = this._chunks.get(oldestKey);
-          this._chunks.delete(oldestKey);
-          if (this._chunkMruKey === oldestKey) {
-            this._chunkMruKey = null;
-          }
-          this._unindexChunkKey(oldestKey);
-          this._bytesCached = Math.max(0, this._bytesCached - (oldestBytes ? oldestBytes.byteLength : 0));
-          this._stats.evictions += 1;
-        }
+        this._applyAdaptiveTierBudgets(merged.slabMaxBytes);
       }
 
       if (prevSlabSize !== this.slabSize || !this._isSlabModeEnabled()) {
@@ -3547,10 +3625,36 @@
         this._streamTrackers.clear();
         this._streamTrackerMruUrl = null;
         this._urlPrefetchBackoff.clear();
+        const chunkCap = this._isSharedBudgetActive()
+          ? this._getSharedRamBudgetBytes()
+          : this.maxBytes;
+        while (this._bytesCached > chunkCap && this._chunks.size > 0) {
+          if (this._evictOneChunk() <= 0) break;
+        }
+      } else if (this._isSharedBudgetActive()) {
+        const sharedBudget = this._getSharedRamBudgetBytes();
+        while (this._bytesCached + this._slabBytesCached > sharedBudget) {
+          if (this._slabBytesCached > this.slabMaxBytes && this._slabs.size > 0) {
+            if (this._evictOneSlab() <= 0) break;
+          } else if (this._bytesCached > this.maxBytes && this._chunks.size > 0) {
+            if (this._evictOneChunk() <= 0) break;
+          } else if (this._slabs.size > 0) {
+            if (this._evictOneSlab() <= 0) break;
+          } else if (this._chunks.size > 0) {
+            if (this._evictOneChunk() <= 0) break;
+          } else {
+            break;
+          }
+        }
       } else {
         while (this._slabBytesCached > this.slabMaxBytes && this._slabs.size > 0) {
           const freed = this._evictOneSlab();
           if (freed <= 0) break;
+        }
+        if (this._adaptiveSlabPolicy && this._chunks.size > 0) {
+          while (this._bytesCached > this.maxBytes && this._chunks.size > 0) {
+            if (this._evictOneChunk() <= 0) break;
+          }
         }
       }
       // Clear dormant legacy chunk pool when fixed slab mode is active to prevent dual-pool RAM bloat.
@@ -3693,182 +3797,203 @@
 
     _tryReadIntoSyncResolved(url, offset, effectiveLen, dst, dstOffset) {
       if (this._isSlabModeEnabled() && this._slabs.size > 0) {
-        const slabSize = this.slabSize;
-        const firstSlab = Math.floor(offset / slabSize);
-        const lastSlab = Math.floor((offset + effectiveLen - 1) / slabSize);
-        if (firstSlab === lastSlab) {
-          const key = this._slabKey(url, firstSlab);
-          const slab = this._touchSlab(key);
-          if (slab === null) {
-            return -1;
-          }
-          this._stats.slabHits += 1;
-          if (this._prefetchedSlabKeys.delete(key)) {
-            this._stats.prefetchHits += 1;
-            this._recordPrefetchConsumed(key);
-          }
-          const slabStart = firstSlab * slabSize;
-          const sliceStart = offset - slabStart;
-          const sliceEnd = Math.min(slab.byteLength, sliceStart + effectiveLen);
-          const written = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
-          if (written > 0) {
-            if (sliceStart === 0 && sliceEnd === slab.byteLength) {
-              dst.set(slab, dstOffset);
-            } else if (written <= 64) {
-              for (let j = 0; j < written; j += 1) {
-                dst[dstOffset + j] = slab[sliceStart + j];
+        const urlSlabKeys = this._urlSlabKeys.get(url);
+        if (urlSlabKeys !== undefined) {
+          const slabSize = this.slabSize;
+          const firstSlab = Math.floor(offset / slabSize);
+          const lastSlab = Math.floor((offset + effectiveLen - 1) / slabSize);
+          if (firstSlab === lastSlab) {
+            const key = urlSlabKeys.get(firstSlab);
+            const slab = key !== undefined ? this._touchSlab(key) : null;
+            if (slab !== null) {
+              this._stats.slabHits += 1;
+              if (this._prefetchedSlabKeys.delete(key)) {
+                this._stats.prefetchHits += 1;
+                this._recordPrefetchConsumed(key);
               }
-            } else {
-              dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset);
-            }
-            this._stats.bytesServedFromCache += written;
-          }
-          if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
-          }
-          if (this.prefetchAheadSlabs > 0) {
-            this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
-          }
-          return written;
-        }
-
-        const keysBuf = this._scratchKeys;
-        const bufsBuf = this._scratchBufs;
-        keysBuf.length = 0;
-        bufsBuf.length = 0;
-        try {
-          for (let s = firstSlab; s <= lastSlab; s += 1) {
-            const key = this._slabKey(url, s);
-            const slab = this._slabs.get(key);
-            if (slab === undefined) {
-              return -1;
-            }
-            keysBuf.push(key);
-            bufsBuf.push(slab);
-          }
-          let totalWritten = 0;
-          const count = bufsBuf.length;
-          for (let i = 0; i < count; i += 1) {
-            const s = firstSlab + i;
-            const key = keysBuf[i];
-            const slab = this._touchSlabHit(key, bufsBuf[i]);
-            this._stats.slabHits += 1;
-            if (this._prefetchedSlabKeys.delete(key)) {
-              this._stats.prefetchHits += 1;
-              this._recordPrefetchConsumed(key);
-            }
-            if (!slab || slab.byteLength === 0) {
-              break;
-            }
-            const slabStart = s * slabSize;
-            const sliceStart = Math.max(0, offset - slabStart);
-            const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
-            if (sliceEnd > sliceStart) {
-              const len = sliceEnd - sliceStart;
-              if (sliceStart === 0 && sliceEnd === slab.byteLength) {
-                dst.set(slab, dstOffset + totalWritten);
-              } else {
-                dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+              const slabStart = firstSlab * slabSize;
+              const sliceStart = offset - slabStart;
+              const sliceEnd = Math.min(slab.byteLength, sliceStart + effectiveLen);
+              const written = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
+              if (written > 0) {
+                if (sliceStart === 0 && sliceEnd === slab.byteLength) {
+                  dst.set(slab, dstOffset);
+                } else if (written <= 64) {
+                  for (let j = 0; j < written; j += 1) {
+                    dst[dstOffset + j] = slab[sliceStart + j];
+                  }
+                } else {
+                  dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset);
+                }
+                this._stats.bytesServedFromCache += written;
               }
-              totalWritten += len;
+              if (this._adaptiveSlabPolicy) {
+                this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+              }
+              if (this.prefetchAheadSlabs > 0) {
+                this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
+              }
+              return written;
             }
-            if (slab.byteLength < slabSize) {
-              break;
+          } else {
+            const keysBuf = this._scratchKeys;
+            const bufsBuf = this._scratchBufs;
+            keysBuf.length = 0;
+            bufsBuf.length = 0;
+            try {
+              let allSlabsPresent = true;
+              for (let s = firstSlab; s <= lastSlab; s += 1) {
+                const key = urlSlabKeys.get(s);
+                const slab = key !== undefined ? this._slabs.get(key) : undefined;
+                if (slab === undefined) {
+                  allSlabsPresent = false;
+                  break;
+                }
+                keysBuf.push(key);
+                bufsBuf.push(slab);
+              }
+              if (allSlabsPresent) {
+                let totalWritten = 0;
+                const count = bufsBuf.length;
+                for (let i = 0; i < count; i += 1) {
+                  const s = firstSlab + i;
+                  const key = keysBuf[i];
+                  const slab = this._touchSlabHit(key, bufsBuf[i]);
+                  this._stats.slabHits += 1;
+                  if (this._prefetchedSlabKeys.delete(key)) {
+                    this._stats.prefetchHits += 1;
+                    this._recordPrefetchConsumed(key);
+                  }
+                  if (!slab || slab.byteLength === 0) {
+                    break;
+                  }
+                  const slabStart = s * slabSize;
+                  const sliceStart = Math.max(0, offset - slabStart);
+                  const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
+                  if (sliceEnd > sliceStart) {
+                    const len = sliceEnd - sliceStart;
+                    if (sliceStart === 0 && sliceEnd === slab.byteLength) {
+                      dst.set(slab, dstOffset + totalWritten);
+                    } else if (len <= 64) {
+                      for (let j = 0; j < len; j += 1) {
+                        dst[dstOffset + totalWritten + j] = slab[sliceStart + j];
+                      }
+                    } else {
+                      dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+                    }
+                    totalWritten += len;
+                  }
+                  if (slab.byteLength < slabSize) {
+                    break;
+                  }
+                }
+                if (totalWritten > 0) {
+                  this._stats.bytesServedFromCache += totalWritten;
+                }
+                if (this._adaptiveSlabPolicy) {
+                  this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+                }
+                if (this.prefetchAheadSlabs > 0) {
+                  this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
+                }
+                return totalWritten;
+              }
+            } finally {
+              keysBuf.length = 0;
+              bufsBuf.length = 0;
             }
           }
-          if (totalWritten > 0) {
-            this._stats.bytesServedFromCache += totalWritten;
-          }
-          if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
-          }
-          if (this.prefetchAheadSlabs > 0) {
-            this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
-          }
-          return totalWritten;
-        } finally {
-          keysBuf.length = 0;
-          bufsBuf.length = 0;
         }
       }
 
       if (this._chunks.size > 0) {
-        const chunkSize = this.chunkSize;
-        const firstChunk = Math.floor(offset / chunkSize);
-        const lastChunk = Math.floor((offset + effectiveLen - 1) / chunkSize);
-        if (firstChunk === lastChunk) {
-          const key = this._chunkKey(url, firstChunk);
-          const chunk = this._touchChunk(key);
-          if (chunk === null) {
-            return -1;
-          }
-          this._stats.chunkHits += 1;
-          const chunkStart = firstChunk * chunkSize;
-          const sliceStart = offset - chunkStart;
-          const sliceEnd = Math.min(chunk.byteLength, sliceStart + effectiveLen);
-          const written = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
-          if (written > 0) {
-            if (sliceStart === 0 && sliceEnd === chunk.byteLength) {
-              dst.set(chunk, dstOffset);
-            } else {
-              dst.set(chunk.subarray(sliceStart, sliceEnd), dstOffset);
-            }
-            this._stats.bytesServedFromCache += written;
-          }
-          if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
-          }
-          return written;
-        }
-        const keysBuf = this._scratchKeys;
-        const bufsBuf = this._scratchBufs;
-        keysBuf.length = 0;
-        bufsBuf.length = 0;
-        try {
-          for (let c = firstChunk; c <= lastChunk; c += 1) {
-            const key = this._chunkKey(url, c);
-            const chunk = this._chunks.get(key);
-            if (chunk === undefined) {
+        const urlChunkKeys = this._urlChunkKeys.get(url);
+        if (urlChunkKeys !== undefined) {
+          const chunkSize = this.chunkSize;
+          const firstChunk = Math.floor(offset / chunkSize);
+          const lastChunk = Math.floor((offset + effectiveLen - 1) / chunkSize);
+          if (firstChunk === lastChunk) {
+            const key = urlChunkKeys.get(firstChunk);
+            const chunk = key !== undefined ? this._touchChunk(key) : null;
+            if (chunk === null) {
               return -1;
             }
-            keysBuf.push(key);
-            bufsBuf.push(chunk);
-          }
-          let totalWritten = 0;
-          const count = bufsBuf.length;
-          for (let i = 0; i < count; i += 1) {
-            const c = firstChunk + i;
-            const chunk = this._touchChunkHit(keysBuf[i], bufsBuf[i]);
             this._stats.chunkHits += 1;
-            if (!chunk || chunk.byteLength === 0) {
-              break;
-            }
-            const chunkStart = c * chunkSize;
-            const sliceStart = Math.max(0, offset - chunkStart);
-            const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
-            if (sliceEnd > sliceStart) {
-              const len = sliceEnd - sliceStart;
+            const chunkStart = firstChunk * chunkSize;
+            const sliceStart = offset - chunkStart;
+            const sliceEnd = Math.min(chunk.byteLength, sliceStart + effectiveLen);
+            const written = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
+            if (written > 0) {
               if (sliceStart === 0 && sliceEnd === chunk.byteLength) {
-                dst.set(chunk, dstOffset + totalWritten);
+                dst.set(chunk, dstOffset);
+              } else if (written <= 64) {
+                for (let j = 0; j < written; j += 1) {
+                  dst[dstOffset + j] = chunk[sliceStart + j];
+                }
               } else {
-                dst.set(chunk.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+                dst.set(chunk.subarray(sliceStart, sliceEnd), dstOffset);
               }
-              totalWritten += len;
+              this._stats.bytesServedFromCache += written;
             }
-            if (chunk.byteLength < chunkSize) {
-              break;
+            if (this._adaptiveSlabPolicy) {
+              this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
             }
+            return written;
           }
-          if (totalWritten > 0) {
-            this._stats.bytesServedFromCache += totalWritten;
-          }
-          if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
-          }
-          return totalWritten;
-        } finally {
+          const keysBuf = this._scratchKeys;
+          const bufsBuf = this._scratchBufs;
           keysBuf.length = 0;
           bufsBuf.length = 0;
+          try {
+            for (let c = firstChunk; c <= lastChunk; c += 1) {
+              const key = urlChunkKeys.get(c);
+              const chunk = key !== undefined ? this._chunks.get(key) : undefined;
+              if (chunk === undefined) {
+                return -1;
+              }
+              keysBuf.push(key);
+              bufsBuf.push(chunk);
+            }
+            let totalWritten = 0;
+            const count = bufsBuf.length;
+            for (let i = 0; i < count; i += 1) {
+              const c = firstChunk + i;
+              const chunk = this._touchChunkHit(keysBuf[i], bufsBuf[i]);
+              this._stats.chunkHits += 1;
+              if (!chunk || chunk.byteLength === 0) {
+                break;
+              }
+              const chunkStart = c * chunkSize;
+              const sliceStart = Math.max(0, offset - chunkStart);
+              const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
+              if (sliceEnd > sliceStart) {
+                const len = sliceEnd - sliceStart;
+                if (sliceStart === 0 && sliceEnd === chunk.byteLength) {
+                  dst.set(chunk, dstOffset + totalWritten);
+                } else if (len <= 64) {
+                  for (let j = 0; j < len; j += 1) {
+                    dst[dstOffset + totalWritten + j] = chunk[sliceStart + j];
+                  }
+                } else {
+                  dst.set(chunk.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+                }
+                totalWritten += len;
+              }
+              if (chunk.byteLength < chunkSize) {
+                break;
+              }
+            }
+            if (totalWritten > 0) {
+              this._stats.bytesServedFromCache += totalWritten;
+            }
+            if (this._adaptiveSlabPolicy) {
+              this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
+            }
+            return totalWritten;
+          } finally {
+            keysBuf.length = 0;
+            bufsBuf.length = 0;
+          }
         }
       }
 
@@ -4125,222 +4250,227 @@
 
     _tryReadSyncResolved(url, offset, effectiveLen, copy) {
       if (this._isSlabModeEnabled() && this._slabs.size > 0) {
-        const slabSize = this.slabSize;
-        const firstSlab = Math.floor(offset / slabSize);
-        const lastSlab = Math.floor((offset + effectiveLen - 1) / slabSize);
-        if (firstSlab === lastSlab) {
-          const key = this._slabKey(url, firstSlab);
-          const slab = this._touchSlab(key);
-          if (slab === null) {
-            return null;
-          }
-          this._stats.slabHits += 1;
-          if (this._prefetchedSlabKeys.delete(key)) {
-            this._stats.prefetchHits += 1;
-            this._recordPrefetchConsumed(key);
-          }
-          const slabStart = firstSlab * slabSize;
-          const sliceStart = offset - slabStart;
-          const sliceEnd = Math.min(slab.byteLength, sliceStart + effectiveLen);
-          const byteLen = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
-          if (byteLen > 0) {
-            this._stats.bytesServedFromCache += byteLen;
-          }
-          if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
-          }
-          if (this.prefetchAheadSlabs > 0) {
-            this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
-          }
-          if (byteLen === 0) {
-            return new Uint8Array(0);
-          }
-          return copy ? slab.slice(sliceStart, sliceEnd) : slab.subarray(sliceStart, sliceEnd);
-        }
-
-        const keysBuf = this._scratchKeys;
-        const bufsBuf = this._scratchBufs;
-        keysBuf.length = 0;
-        bufsBuf.length = 0;
-        try {
-          let allSlabsPresent = true;
-          for (let s = firstSlab; s <= lastSlab; s += 1) {
-            const key = this._slabKey(url, s);
-            const slab = this._slabs.get(key);
-            if (slab === undefined) {
-              allSlabsPresent = false;
-              break;
-            }
-            keysBuf.push(key);
-            bufsBuf.push(slab);
-          }
-          if (allSlabsPresent) {
-            let totalBytes = 0;
-            let usedCount = 0;
-            const count = bufsBuf.length;
-            for (let i = 0; i < count; i += 1) {
-              const s = firstSlab + i;
-              const key = keysBuf[i];
-              const slab = this._touchSlabHit(key, bufsBuf[i]);
+        const urlSlabKeys = this._urlSlabKeys.get(url);
+        if (urlSlabKeys !== undefined) {
+          const slabSize = this.slabSize;
+          const firstSlab = Math.floor(offset / slabSize);
+          const lastSlab = Math.floor((offset + effectiveLen - 1) / slabSize);
+          if (firstSlab === lastSlab) {
+            const key = urlSlabKeys.get(firstSlab);
+            const slab = key !== undefined ? this._touchSlab(key) : null;
+            if (slab !== null) {
               this._stats.slabHits += 1;
               if (this._prefetchedSlabKeys.delete(key)) {
                 this._stats.prefetchHits += 1;
                 this._recordPrefetchConsumed(key);
               }
-              if (!slab || slab.byteLength === 0) {
-                break;
-              }
-              const slabStart = s * slabSize;
-              const sliceStart = Math.max(0, offset - slabStart);
-              const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
-              if (sliceEnd > sliceStart) {
-                totalBytes += sliceEnd - sliceStart;
-              }
-              usedCount = i + 1;
-              if (slab.byteLength < slabSize) {
-                break;
-              }
-            }
-            if (totalBytes > 0) {
-              this._stats.bytesServedFromCache += totalBytes;
-            }
-            if (this._adaptiveSlabPolicy) {
-              this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
-            }
-            if (this.prefetchAheadSlabs > 0) {
-              this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
-            }
-            if (!copy && usedCount === 1) {
-              const slab = bufsBuf[0];
               const slabStart = firstSlab * slabSize;
-              const sliceStart = Math.max(0, offset - slabStart);
-              const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
-              return sliceEnd > sliceStart ? slab.subarray(sliceStart, sliceEnd) : new Uint8Array(0);
-            }
-            const out = new Uint8Array(totalBytes);
-            let cursor = 0;
-            for (let i = 0; i < usedCount; i += 1) {
-              const slab = bufsBuf[i];
-              const slabStart = (firstSlab + i) * slabSize;
-              const sliceStart = Math.max(0, offset - slabStart);
-              const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
-              const len = sliceEnd - sliceStart;
-              if (len > 0) {
-                if (sliceStart === 0 && sliceEnd === slab.byteLength) {
-                  out.set(slab, cursor);
-                } else {
-                  out.set(slab.subarray(sliceStart, sliceEnd), cursor);
-                }
-                cursor += len;
+              const sliceStart = offset - slabStart;
+              const sliceEnd = Math.min(slab.byteLength, sliceStart + effectiveLen);
+              const byteLen = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
+              if (byteLen > 0) {
+                this._stats.bytesServedFromCache += byteLen;
               }
+              if (this._adaptiveSlabPolicy) {
+                this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+              }
+              if (this.prefetchAheadSlabs > 0) {
+                this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
+              }
+              if (byteLen === 0) {
+                return new Uint8Array(0);
+              }
+              return copy ? slab.slice(sliceStart, sliceEnd) : slab.subarray(sliceStart, sliceEnd);
             }
-            return out;
+          } else {
+            const keysBuf = this._scratchKeys;
+            const bufsBuf = this._scratchBufs;
+            keysBuf.length = 0;
+            bufsBuf.length = 0;
+            try {
+              let allSlabsPresent = true;
+              for (let s = firstSlab; s <= lastSlab; s += 1) {
+                const key = urlSlabKeys.get(s);
+                const slab = key !== undefined ? this._slabs.get(key) : undefined;
+                if (slab === undefined) {
+                  allSlabsPresent = false;
+                  break;
+                }
+                keysBuf.push(key);
+                bufsBuf.push(slab);
+              }
+              if (allSlabsPresent) {
+                let totalBytes = 0;
+                let usedCount = 0;
+                const count = bufsBuf.length;
+                for (let i = 0; i < count; i += 1) {
+                  const s = firstSlab + i;
+                  const key = keysBuf[i];
+                  const slab = this._touchSlabHit(key, bufsBuf[i]);
+                  this._stats.slabHits += 1;
+                  if (this._prefetchedSlabKeys.delete(key)) {
+                    this._stats.prefetchHits += 1;
+                    this._recordPrefetchConsumed(key);
+                  }
+                  if (!slab || slab.byteLength === 0) {
+                    break;
+                  }
+                  const slabStart = s * slabSize;
+                  const sliceStart = Math.max(0, offset - slabStart);
+                  const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
+                  if (sliceEnd > sliceStart) {
+                    totalBytes += sliceEnd - sliceStart;
+                  }
+                  usedCount = i + 1;
+                  if (slab.byteLength < slabSize) {
+                    break;
+                  }
+                }
+                if (totalBytes > 0) {
+                  this._stats.bytesServedFromCache += totalBytes;
+                }
+                if (this._adaptiveSlabPolicy) {
+                  this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+                }
+                if (this.prefetchAheadSlabs > 0) {
+                  this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
+                }
+                if (!copy && usedCount === 1) {
+                  const slab = bufsBuf[0];
+                  const slabStart = firstSlab * slabSize;
+                  const sliceStart = Math.max(0, offset - slabStart);
+                  const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
+                  return sliceEnd > sliceStart ? slab.subarray(sliceStart, sliceEnd) : new Uint8Array(0);
+                }
+                const out = new Uint8Array(totalBytes);
+                let cursor = 0;
+                for (let i = 0; i < usedCount; i += 1) {
+                  const slab = bufsBuf[i];
+                  const slabStart = (firstSlab + i) * slabSize;
+                  const sliceStart = Math.max(0, offset - slabStart);
+                  const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
+                  const len = sliceEnd - sliceStart;
+                  if (len > 0) {
+                    if (sliceStart === 0 && sliceEnd === slab.byteLength) {
+                      out.set(slab, cursor);
+                    } else {
+                      out.set(slab.subarray(sliceStart, sliceEnd), cursor);
+                    }
+                    cursor += len;
+                  }
+                }
+                return out;
+              }
+            } finally {
+              keysBuf.length = 0;
+              bufsBuf.length = 0;
+            }
           }
-        } finally {
-          keysBuf.length = 0;
-          bufsBuf.length = 0;
         }
       }
 
       if (this._chunks.size > 0) {
-        const chunkSize = this.chunkSize;
-        const firstChunk = Math.floor(offset / chunkSize);
-        const lastChunk = Math.floor((offset + effectiveLen - 1) / chunkSize);
-        if (firstChunk === lastChunk) {
-          const key = this._chunkKey(url, firstChunk);
-          const chunk = this._touchChunk(key);
-          if (chunk === null) {
-            return null;
-          }
-          this._stats.chunkHits += 1;
-          const chunkStart = firstChunk * chunkSize;
-          const sliceStart = offset - chunkStart;
-          const sliceEnd = Math.min(chunk.byteLength, sliceStart + effectiveLen);
-          const byteLen = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
-          if (byteLen > 0) {
-            this._stats.bytesServedFromCache += byteLen;
-          }
-          if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
-          }
-          if (byteLen === 0) {
-            return new Uint8Array(0);
-          }
-          return copy ? chunk.slice(sliceStart, sliceEnd) : chunk.subarray(sliceStart, sliceEnd);
-        }
-        const keysBuf = this._scratchKeys;
-        const bufsBuf = this._scratchBufs;
-        keysBuf.length = 0;
-        bufsBuf.length = 0;
-        try {
-          let allChunksPresent = true;
-          for (let c = firstChunk; c <= lastChunk; c += 1) {
-            const key = this._chunkKey(url, c);
-            const chunk = this._chunks.get(key);
-            if (chunk === undefined) {
-              allChunksPresent = false;
-              break;
+        const urlChunkKeys = this._urlChunkKeys.get(url);
+        if (urlChunkKeys !== undefined) {
+          const chunkSize = this.chunkSize;
+          const firstChunk = Math.floor(offset / chunkSize);
+          const lastChunk = Math.floor((offset + effectiveLen - 1) / chunkSize);
+          if (firstChunk === lastChunk) {
+            const key = urlChunkKeys.get(firstChunk);
+            const chunk = key !== undefined ? this._touchChunk(key) : null;
+            if (chunk === null) {
+              return null;
             }
-            keysBuf.push(key);
-            bufsBuf.push(chunk);
-          }
-          if (allChunksPresent) {
-            let totalBytes = 0;
-            let usedCount = 0;
-            const count = bufsBuf.length;
-            for (let i = 0; i < count; i += 1) {
-              const c = firstChunk + i;
-              const chunk = this._touchChunkHit(keysBuf[i], bufsBuf[i]);
-              this._stats.chunkHits += 1;
-              if (!chunk || chunk.byteLength === 0) {
-                break;
-              }
-              const chunkStart = c * chunkSize;
-              const sliceStart = Math.max(0, offset - chunkStart);
-              const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
-              if (sliceEnd > sliceStart) {
-                totalBytes += sliceEnd - sliceStart;
-              }
-              usedCount = i + 1;
-              if (chunk.byteLength < chunkSize) {
-                break;
-              }
-            }
-            if (totalBytes > 0) {
-              this._stats.bytesServedFromCache += totalBytes;
+            this._stats.chunkHits += 1;
+            const chunkStart = firstChunk * chunkSize;
+            const sliceStart = offset - chunkStart;
+            const sliceEnd = Math.min(chunk.byteLength, sliceStart + effectiveLen);
+            const byteLen = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
+            if (byteLen > 0) {
+              this._stats.bytesServedFromCache += byteLen;
             }
             if (this._adaptiveSlabPolicy) {
               this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
             }
-            if (!copy && usedCount === 1) {
-              const chunk = bufsBuf[0];
-              const chunkStart = firstChunk * chunkSize;
-              const sliceStart = Math.max(0, offset - chunkStart);
-              const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
-              return sliceEnd > sliceStart ? chunk.subarray(sliceStart, sliceEnd) : new Uint8Array(0);
+            if (byteLen === 0) {
+              return new Uint8Array(0);
             }
-            const out = new Uint8Array(totalBytes);
-            let cursor = 0;
-            for (let i = 0; i < usedCount; i += 1) {
-              const chunk = bufsBuf[i];
-              const chunkStart = (firstChunk + i) * chunkSize;
-              const sliceStart = Math.max(0, offset - chunkStart);
-              const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
-              const len = sliceEnd - sliceStart;
-              if (len > 0) {
-                if (sliceStart === 0 && sliceEnd === chunk.byteLength) {
-                  out.set(chunk, cursor);
-                } else {
-                  out.set(chunk.subarray(sliceStart, sliceEnd), cursor);
-                }
-                cursor += len;
-              }
-            }
-            return out;
+            return copy ? chunk.slice(sliceStart, sliceEnd) : chunk.subarray(sliceStart, sliceEnd);
           }
-        } finally {
+          const keysBuf = this._scratchKeys;
+          const bufsBuf = this._scratchBufs;
           keysBuf.length = 0;
           bufsBuf.length = 0;
+          try {
+            let allChunksPresent = true;
+            for (let c = firstChunk; c <= lastChunk; c += 1) {
+              const key = urlChunkKeys.get(c);
+              const chunk = key !== undefined ? this._chunks.get(key) : undefined;
+              if (chunk === undefined) {
+                allChunksPresent = false;
+                break;
+              }
+              keysBuf.push(key);
+              bufsBuf.push(chunk);
+            }
+            if (allChunksPresent) {
+              let totalBytes = 0;
+              let usedCount = 0;
+              const count = bufsBuf.length;
+              for (let i = 0; i < count; i += 1) {
+                const c = firstChunk + i;
+                const chunk = this._touchChunkHit(keysBuf[i], bufsBuf[i]);
+                this._stats.chunkHits += 1;
+                if (!chunk || chunk.byteLength === 0) {
+                  break;
+                }
+                const chunkStart = c * chunkSize;
+                const sliceStart = Math.max(0, offset - chunkStart);
+                const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
+                if (sliceEnd > sliceStart) {
+                  totalBytes += sliceEnd - sliceStart;
+                }
+                usedCount = i + 1;
+                if (chunk.byteLength < chunkSize) {
+                  break;
+                }
+              }
+              if (totalBytes > 0) {
+                this._stats.bytesServedFromCache += totalBytes;
+              }
+              if (this._adaptiveSlabPolicy) {
+                this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
+              }
+              if (!copy && usedCount === 1) {
+                const chunk = bufsBuf[0];
+                const chunkStart = firstChunk * chunkSize;
+                const sliceStart = Math.max(0, offset - chunkStart);
+                const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
+                return sliceEnd > sliceStart ? chunk.subarray(sliceStart, sliceEnd) : new Uint8Array(0);
+              }
+              const out = new Uint8Array(totalBytes);
+              let cursor = 0;
+              for (let i = 0; i < usedCount; i += 1) {
+                const chunk = bufsBuf[i];
+                const chunkStart = (firstChunk + i) * chunkSize;
+                const sliceStart = Math.max(0, offset - chunkStart);
+                const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
+                const len = sliceEnd - sliceStart;
+                if (len > 0) {
+                  if (sliceStart === 0 && sliceEnd === chunk.byteLength) {
+                    out.set(chunk, cursor);
+                  } else {
+                    out.set(chunk.subarray(sliceStart, sliceEnd), cursor);
+                  }
+                  cursor += len;
+                }
+              }
+              return out;
+            }
+          } finally {
+            keysBuf.length = 0;
+            bufsBuf.length = 0;
+          }
         }
       }
 
@@ -4706,6 +4836,8 @@
         bytesReclaimed: this._stats.bytesReclaimed,
         bytesCached: this._bytesCached,
         maxBytes: this.maxBytes,
+        sharedRamBudgetBytes: this._isSharedBudgetActive() ? this._getSharedRamBudgetBytes() : 0,
+        totalBytesCached: this._bytesCached + this._slabBytesCached,
         chunkSize: this.chunkSize,
         entries: this._chunks.size,
         filesIndexed: this._fileMeta.size,
