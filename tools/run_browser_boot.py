@@ -482,6 +482,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "xmem_shared_pages",
         "present_frame_waits",
         "audio_endpoint",
+        "indirect_call_cache",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
