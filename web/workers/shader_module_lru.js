@@ -1127,13 +1127,17 @@
 
   function pinProcessorShaderIds(processor, idA, idB) {
     const lru = processor && processor._shaderModuleLru;
-    if (!lru) return;
-    if (typeof idA === 'number' && idA !== 0) {
+    if (!lru) return 0;
+    let mask = 0;
+    if (typeof idA === 'number' && idA !== 0 && lru.has(idA)) {
       lru.pin(idA);
+      mask |= 1;
     }
-    if (typeof idB === 'number' && idB !== 0 && idB !== idA) {
+    if (typeof idB === 'number' && idB !== 0 && idB !== idA && lru.has(idB)) {
       lru.pin(idB);
+      mask |= 2;
     }
+    return mask;
   }
 
   function unpinProcessorShaderIds(processor, idA, idB) {

@@ -1122,6 +1122,11 @@ class AsyncPipelineCache {
     return !!entry && entry.state === PIPELINE_STATUS.FAILED;
   }
 
+  /** @returns {boolean} whether the active compile slots are currently full. */
+  isAtCapacity() {
+    return this._inFlight >= this._concurrencyLimit;
+  }
+
   /**
    * Forget `id`. A queued compilation that no other id is waiting on is dropped from the queue;
    * an in-flight one still finishes (it holds a GPU slot) but no longer writes into `id`.
@@ -1162,6 +1167,7 @@ class AsyncPipelineCache {
         if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
           this._dedupe.delete(job.dedupeMapKey);
         }
+        this._finishJobLifecycle(job);
         this._checkIdle();
       }
     }
@@ -1182,8 +1188,12 @@ class AsyncPipelineCache {
   reset(newDevice = null) {
     this.generation += 1;
     const pending = [];
+    const jobsToFinish = new Set();
     for (const entry of this._entries.values()) {
-      if (entry.state === PIPELINE_STATUS.PENDING) pending.push(entry);
+      if (entry.state === PIPELINE_STATUS.PENDING) {
+        pending.push(entry);
+        if (entry.job) jobsToFinish.add(entry.job);
+      }
     }
     this._entries.clear();
     this._readyLruIds.clear();
@@ -1198,6 +1208,7 @@ class AsyncPipelineCache {
     this._quarantinedByReason = createEmptyReasonCounts();
     for (let i = 0; i < this._queue.length; i += 1) {
       this._queue[i]._heapIndex = -1;
+      jobsToFinish.add(this._queue[i]);
     }
     this._queue.length = 0;
     this._priorityCounts.clear();
@@ -1206,6 +1217,9 @@ class AsyncPipelineCache {
     this._queuedTierCounts = createEmptyTierCounts();
     this._inFlight = 0;
     this.device = newDevice;
+    for (const job of jobsToFinish) {
+      this._finishJobLifecycle(job);
+    }
     for (let i = 0; i < pending.length; i += 1) {
       const entry = pending[i];
       const resolve = entry.resolve;
@@ -1549,6 +1563,10 @@ class AsyncPipelineCache {
       || null;
     const bypassQuarantine = (opts && opts.bypassQuarantine === true)
       || (fb && fb.bypassQuarantine === true);
+    const onStart = (opts && typeof opts.onStart === 'function' ? opts.onStart : null)
+      || (fb && typeof fb.onStart === 'function' ? fb.onStart : null);
+    const onSettle = (opts && typeof opts.onSettle === 'function' ? opts.onSettle : null)
+      || (fb && typeof fb.onSettle === 'function' ? fb.onSettle : null);
 
     if (existing && existing.state === PIPELINE_STATUS.PENDING) {
       this._dedupedCount += 1;
@@ -1653,6 +1671,9 @@ class AsyncPipelineCache {
       enqueuedAtMs: this._now(),
       startedAtMs: 0,
       retried: false,
+      onStart,
+      onSettle,
+      _lifecycleFinished: false,
       _heapIndex: -1,
     };
     entry.job = job;
@@ -1961,46 +1982,86 @@ class AsyncPipelineCache {
     }
   }
 
-  _compileSync(job, device, methods, allowSyncFallback) {
-    if (!device || !allowSyncFallback || typeof device[methods.sync] !== 'function') {
-      const reason = !device
-        ? 'AsyncPipelineCache: no GPU device'
-        : `AsyncPipelineCache: device has no ${methods.async}` +
-          (allowSyncFallback ? ` or ${methods.sync}` : ' and allowSyncFallback is false');
-      this._completeJob(job, null, new Error(reason), false);
-      return;
+  _finishJobLifecycle(job) {
+    if (!job || job._lifecycleFinished) return;
+    job._lifecycleFinished = true;
+    job.descriptor = null;
+    job.fallbackDescriptor = null;
+    const onSettle = job.onSettle;
+    job.onStart = null;
+    job.onSettle = null;
+    if (typeof onSettle === 'function') {
+      try {
+        onSettle(job.ownerId);
+      } catch (_) {
+        // Lifecycle cleanup callback must never break the compile pump.
+      }
     }
-    this._stats.syncFallbacks += 1;
-    let pipeline = null;
-    let error = null;
+  }
+
+  _compileSync(job, device, methods, allowSyncFallback) {
     try {
-      pipeline = device[methods.sync](job.descriptor);
-    } catch (err) {
-      error = toError(err);
-      const deviceLost = isDeviceLostError(error);
-      if (deviceLost) {
-        this._deviceLostRejections += 1;
-      } else if (job.fallbackDescriptor) {
-        job.retried = true;
-        this._stats.autoLayoutRetries += 1;
+      if (!device || !allowSyncFallback || typeof device[methods.sync] !== 'function') {
+        const reason = !device
+          ? 'AsyncPipelineCache: no GPU device'
+          : `AsyncPipelineCache: device has no ${methods.async}` +
+            (allowSyncFallback ? ` or ${methods.sync}` : ' and allowSyncFallback is false');
+        this._completeJob(job, null, new Error(reason), false);
+        return;
+      }
+      if (typeof job.onStart === 'function') {
+        const startHook = job.onStart;
+        job.onStart = null;
+        let startRes;
         try {
-          pipeline = device[methods.sync](job.fallbackDescriptor);
-          error = null;
-        } catch (retryErr) {
-          error = toError(retryErr);
-          if (isDeviceLostError(error)) {
-            this._deviceLostRejections += 1;
+          startRes = startHook(job.ownerId);
+        } catch (err) {
+          this._completeJob(job, null, toError(err), true);
+          return;
+        }
+        if (startRes && typeof startRes === 'object') {
+          if (startRes.cancel === true) {
+            this._completeJob(job, null, new Error('AsyncPipelineCache: pipeline compile cancelled'), true);
+            return;
+          }
+          if (startRes.descriptor !== undefined) job.descriptor = startRes.descriptor;
+          if (startRes.fallbackDescriptor !== undefined) job.fallbackDescriptor = startRes.fallbackDescriptor;
+        }
+      }
+      this._stats.syncFallbacks += 1;
+      let pipeline = null;
+      let error = null;
+      try {
+        pipeline = device[methods.sync](job.descriptor);
+      } catch (err) {
+        error = toError(err);
+        const deviceLost = isDeviceLostError(error);
+        if (deviceLost) {
+          this._deviceLostRejections += 1;
+        } else if (job.fallbackDescriptor) {
+          job.retried = true;
+          this._stats.autoLayoutRetries += 1;
+          try {
+            pipeline = device[methods.sync](job.fallbackDescriptor);
+            error = null;
+          } catch (retryErr) {
+            error = toError(retryErr);
+            if (isDeviceLostError(error)) {
+              this._deviceLostRejections += 1;
+            }
           }
         }
       }
+      if (!error && (pipeline === null || pipeline === undefined)) {
+        error = new Error(`AsyncPipelineCache: ${methods.sync} returned no pipeline`);
+      }
+      if (!error && job.dedupeMapKey !== null) {
+        this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline);
+      }
+      this._completeJob(job, pipeline, error, true);
+    } finally {
+      this._finishJobLifecycle(job);
     }
-    if (!error && (pipeline === null || pipeline === undefined)) {
-      error = new Error(`AsyncPipelineCache: ${methods.sync} returned no pipeline`);
-    }
-    if (!error && job.dedupeMapKey !== null) {
-      this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline);
-    }
-    this._completeJob(job, pipeline, error, true);
   }
 
   _pump() {
@@ -2018,7 +2079,94 @@ class AsyncPipelineCache {
       if (this._inFlight > this._peakInFlightCompiles) {
         this._peakInFlightCompiles = this._inFlight;
       }
+      if (typeof job.onStart === 'function') {
+        const startHook = job.onStart;
+        job.onStart = null;
+        let startRes;
+        try {
+          startRes = startHook(job.ownerId);
+        } catch (err) {
+          this._onSettled(job, null, toError(err));
+          continue;
+        }
+        if (startRes && typeof startRes.then === 'function') {
+          startRes.then(
+            (resolved) => {
+              if (job.generation !== this.generation || job._lifecycleFinished) {
+                if (job.generation !== this.generation) {
+                  this._stats.discardedStale += 1;
+                }
+                this._finishJobLifecycle(job);
+                return;
+              }
+              if (job.ids.size === 0) {
+                this._abortStartedJob(job);
+                return;
+              }
+              if (resolved && typeof resolved === 'object') {
+                if (resolved.cancel === true) {
+                  this._abortStartedJob(job);
+                  return;
+                }
+                if (resolved.descriptor !== undefined) job.descriptor = resolved.descriptor;
+                if (resolved.fallbackDescriptor !== undefined) {
+                  job.fallbackDescriptor = resolved.fallbackDescriptor;
+                }
+              }
+              if (!job.descriptor) {
+                this._abortStartedJob(job);
+                return;
+              }
+              this._issue(job, job.descriptor);
+            },
+            (err) => {
+              this._onSettled(job, null, toError(err));
+            },
+          );
+          continue;
+        }
+        if (startRes && typeof startRes === 'object') {
+          if (startRes.cancel === true) {
+            this._abortStartedJob(job);
+            continue;
+          }
+          if (startRes.descriptor !== undefined) job.descriptor = startRes.descriptor;
+          if (startRes.fallbackDescriptor !== undefined) {
+            job.fallbackDescriptor = startRes.fallbackDescriptor;
+          }
+        }
+        if (!job.descriptor) {
+          this._abortStartedJob(job);
+          continue;
+        }
+      }
       this._issue(job, job.descriptor);
+    }
+  }
+
+  _abortStartedJob(job) {
+    if (job.generation === this.generation && this._inFlight > 0) {
+      this._inFlight -= 1;
+    }
+    if (job.generation === this.generation) {
+      if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
+        this._dedupe.delete(job.dedupeMapKey);
+      }
+      for (const id of job.ids) {
+        const entry = this._entries.get(id);
+        if (entry && entry.job === job && entry.state === PIPELINE_STATUS.PENDING) {
+          this._entries.delete(id);
+          entry.job = null;
+          const resolve = entry.resolve;
+          entry.resolve = null;
+          if (resolve) resolve({ id, status: PIPELINE_STATUS.DELETED });
+        }
+      }
+    }
+    this._finishJobLifecycle(job);
+    if (job.generation === this.generation) {
+      this._pump();
+      this._checkIdle();
     }
   }
 
@@ -2071,6 +2219,7 @@ class AsyncPipelineCache {
   _onSettled(job, pipeline, error) {
     if (job.generation !== this.generation) {
       this._stats.discardedStale += 1;
+      this._finishJobLifecycle(job);
       this._log('debug', 'discarded pipeline compile from a previous device generation', {
         kind: job.kind,
         generation: job.generation,
@@ -2087,6 +2236,7 @@ class AsyncPipelineCache {
 
     if (error && job.fallbackDescriptor && !job.retried && !deviceLost) {
       job.retried = true;
+      job.descriptor = null;
       this._stats.autoLayoutRetries += 1;
       this._log('warn', 'pipeline compile rejected; retrying with fallbackDescriptor', {
         kind: job.kind,
@@ -2158,6 +2308,7 @@ class AsyncPipelineCache {
       if (!slotReleased && job.generation === this.generation && this._inFlight > 0) {
         this._inFlight -= 1;
       }
+      this._finishJobLifecycle(job);
       if (job.generation === this.generation) {
         this._pump();
         this._checkIdle();
@@ -2478,6 +2629,8 @@ class AsyncPipelineCache {
     }
   }
 }
+
+AsyncPipelineCache.prototype._supportsCompileLifecycleHooks = true;
 
 const exportedApi = {
   AsyncPipelineCache,

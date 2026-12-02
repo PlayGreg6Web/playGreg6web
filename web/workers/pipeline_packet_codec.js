@@ -82,10 +82,12 @@
   const MAX_INTERSTAGE_FS_MODULES = 256;
   const MAX_INTERSTAGE_COMPAT_MODULES = 256;
   const MAX_INTERSTAGE_COMPAT_CODE_BYTES = 4 * 1024 * 1024;
+  const MAX_PASS_COMPATIBLE_PIPELINE_VARIANTS = 256;
   const CREATE_RENDER_PIPELINE2_MIN_BYTES = KEY_OFFSET + KEY_SIZE;
   const CREATE_COMPUTE_PIPELINE2_MIN_BYTES = 12;
   const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
   const EMPTY_ENTRY_POINTS = Object.freeze([]);
+  const EMPTY_COLOR_FORMATS = Object.freeze([]);
   const VALID_WGSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const WGSL_GROUP0_RE = /@group\s*\(\s*(?:0|0[xX]0+)[ui]?\s*,?\s*\)/;
   const RE_STAGE_ENTRY_VERTEX =
@@ -112,6 +114,9 @@
   const _parsedWgslStageEntriesCache = new Map();
   const _parsedWgslMinSizesCache = new Map();
   const _parsedWgslFragOutLocsCache = new Map();
+  // Auto-GC'd per-GPURenderPipeline attachment/template sidecar so sync CreateRenderPipeline2
+  // calls survive downstream _pipelineMeta overwrites in wgpu_pass_dispatch.js (#2419, #663).
+  const _renderPipelineTemplateByObj = new WeakMap();
 
   // Reusable scratch structs for zero-alloc hot-path binary packet header decoding.
   const _scratchRenderHeader = { id: 0, vsId: 0, fsId: 0, layoutId: 0, keyOffset: 0 };
@@ -2526,6 +2531,491 @@
     return descriptor;
   }
 
+  // ---- Pass-compatible render pipeline descriptor templates & bounded 256-entry LRU (#2419, #663) ----
+
+  function cloneBlendComponent(comp) {
+    if (!comp || typeof comp !== 'object') return undefined;
+    return {
+      operation: comp.operation,
+      srcFactor: comp.srcFactor,
+      dstFactor: comp.dstFactor,
+    };
+  }
+
+  function cloneColorTargetDescriptor(target, overrideFormat) {
+    if (!target || typeof target !== 'object') return null;
+    const out = {
+      format: overrideFormat !== undefined ? overrideFormat : target.format,
+    };
+    if (target.writeMask !== undefined) {
+      out.writeMask = target.writeMask;
+    }
+    if (target.blend && typeof target.blend === 'object') {
+      const blend = {};
+      if (target.blend.color) blend.color = cloneBlendComponent(target.blend.color);
+      if (target.blend.alpha) blend.alpha = cloneBlendComponent(target.blend.alpha);
+      out.blend = blend;
+    }
+    return out;
+  }
+
+  function cloneStencilFace(face) {
+    if (!face || typeof face !== 'object') return undefined;
+    return {
+      compare: face.compare,
+      failOp: face.failOp,
+      depthFailOp: face.depthFailOp,
+      passOp: face.passOp,
+    };
+  }
+
+  function cloneDepthStencilDescriptor(ds, overrideFormat) {
+    if (!ds || typeof ds !== 'object') return null;
+    const out = {
+      format: overrideFormat !== undefined ? overrideFormat : ds.format,
+    };
+    if (ds.depthWriteEnabled !== undefined) out.depthWriteEnabled = ds.depthWriteEnabled;
+    if (ds.depthCompare !== undefined) out.depthCompare = ds.depthCompare;
+    if (ds.stencilFront) out.stencilFront = cloneStencilFace(ds.stencilFront);
+    if (ds.stencilBack) out.stencilBack = cloneStencilFace(ds.stencilBack);
+    if (ds.stencilReadMask !== undefined) out.stencilReadMask = ds.stencilReadMask;
+    if (ds.stencilWriteMask !== undefined) out.stencilWriteMask = ds.stencilWriteMask;
+    if (ds.depthBias !== undefined) out.depthBias = ds.depthBias;
+    if (ds.depthBiasSlopeScale !== undefined) out.depthBiasSlopeScale = ds.depthBiasSlopeScale;
+    if (ds.depthBiasClamp !== undefined) out.depthBiasClamp = ds.depthBiasClamp;
+    return out;
+  }
+
+  function isLruManagedPackShaderModule(proc, shaderId, shaderEntry, stageModule) {
+    return Boolean(
+      shaderId !== 0 &&
+        shaderEntry &&
+        shaderEntry.source === 'pack' &&
+        stageModule &&
+        shaderEntry.module === stageModule &&
+        proc &&
+        proc._shaderModuleLru &&
+        typeof proc._shaderModuleLru.has === 'function' &&
+        proc._shaderModuleLru.has(shaderId)
+    );
+  }
+
+  function buildRenderPipelineDescriptorTemplate(proc, descriptor, vsId, fsId, vs, fs) {
+    if (!descriptor || typeof descriptor !== 'object' || !descriptor.vertex) return null;
+    const vsModule = descriptor.vertex.module || null;
+    const retainVsModule = !isLruManagedPackShaderModule(proc, vsId, vs, vsModule);
+    const tpl = {
+      layout: descriptor.layout,
+      vertex: {
+        module: retainVsModule ? vsModule : null,
+        entryPoint: descriptor.vertex.entryPoint,
+        buffers: descriptor.vertex.buffers,
+      },
+      primitive: descriptor.primitive ? { ...descriptor.primitive } : { topology: 'triangle-list' },
+      multisample: descriptor.multisample
+        ? { ...descriptor.multisample }
+        : { count: 1, mask: 0xffffffff, alphaToCoverageEnabled: false },
+      depthStencil: descriptor.depthStencil
+        ? cloneDepthStencilDescriptor(descriptor.depthStencil)
+        : null,
+      fragment: null,
+    };
+    if (descriptor.fragment && typeof descriptor.fragment === 'object') {
+      const fsModule = descriptor.fragment.module || null;
+      const retainFsModule = !isLruManagedPackShaderModule(proc, fsId, fs, fsModule);
+      const srcTargets = Array.isArray(descriptor.fragment.targets) ? descriptor.fragment.targets : [];
+      const clonedTargets = new Array(srcTargets.length);
+      for (let i = 0; i < srcTargets.length; i += 1) {
+        clonedTargets[i] = srcTargets[i] ? cloneColorTargetDescriptor(srcTargets[i]) : null;
+      }
+      tpl.fragment = {
+        module: retainFsModule ? fsModule : null,
+        entryPoint: descriptor.fragment.entryPoint || DEFAULT_ENTRY_POINTS.fragment,
+        targets: clonedTargets,
+      };
+    }
+    return tpl;
+  }
+
+  function getPassCompatibleVariantCache(handlerOrProc, device, createIfMissing) {
+    const owner = (handlerOrProc && handlerOrProc.processor) || handlerOrProc;
+    if (!owner || typeof owner !== 'object') return null;
+    let cache = owner._passCompatibleRenderPipelines;
+    if (!cache) {
+      if (!createIfMissing) return null;
+      cache = {
+        device: device || null,
+        entries: new Map(),
+        byPipelineId: new Map(),
+      };
+      owner._passCompatibleRenderPipelines = cache;
+      return cache;
+    }
+    if (device && cache.device !== device) {
+      cache.entries.clear();
+      cache.byPipelineId.clear();
+      cache.device = device;
+    }
+    return cache;
+  }
+
+  function invalidatePassCompatibleRenderPipelines(handlerOrProc, pipelineId) {
+    const cache = getPassCompatibleVariantCache(handlerOrProc, null, false);
+    if (!cache || cache.entries.size === 0) return 0;
+    const keys = cache.byPipelineId.get(pipelineId);
+    if (!keys || keys.size === 0) return 0;
+    let removed = 0;
+    for (const k of keys) {
+      if (cache.entries.delete(k)) removed += 1;
+    }
+    cache.byPipelineId.delete(pipelineId);
+    return removed;
+  }
+
+  function clearPassCompatibleRenderPipelines(handlerOrProc) {
+    const cache = getPassCompatibleVariantCache(handlerOrProc, null, false);
+    if (!cache) return;
+    cache.entries.clear();
+    cache.byPipelineId.clear();
+    cache.device = null;
+  }
+
+  function setPassCompatibleVariantEntry(cache, pipelineId, variantKey, record) {
+    if (cache.entries.has(variantKey)) {
+      cache.entries.delete(variantKey);
+    } else {
+      while (cache.entries.size >= MAX_PASS_COMPATIBLE_PIPELINE_VARIANTS) {
+        const oldestKey = cache.entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestRec = cache.entries.get(oldestKey);
+        cache.entries.delete(oldestKey);
+        if (oldestRec) {
+          const oldSet = cache.byPipelineId.get(oldestRec.pipelineId);
+          if (oldSet) {
+            oldSet.delete(oldestKey);
+            if (oldSet.size === 0) cache.byPipelineId.delete(oldestRec.pipelineId);
+          }
+        }
+      }
+    }
+    cache.entries.set(variantKey, record);
+    let keySet = cache.byPipelineId.get(pipelineId);
+    if (!keySet) {
+      keySet = new Set();
+      cache.byPipelineId.set(pipelineId, keySet);
+    }
+    keySet.add(variantKey);
+  }
+
+  function resolveStageModuleForVariant(handler, proc, cachedModule, shaderId, touchedPackState) {
+    if (cachedModule) return cachedModule;
+    if (!shaderId) return null;
+    const entry = ensureShaderModule(handler && handler.processor ? handler : { processor: proc }, shaderId);
+    if (!entry || !entry.module) return null;
+    if (entry.source === 'pack') {
+      touchedPackState.touched = true;
+    }
+    return entry.module;
+  }
+
+  function getOrCreatePassCompatibleRenderPipeline(
+    handler,
+    pipelineId,
+    passColorFormats,
+    passDepthFormat = null,
+    passSampleCount = 1
+  ) {
+    if (!handler) return null;
+    const proc = handler.processor || handler;
+    const pipelines = proc && proc.pipelines;
+    const basePipeline = pipelines && typeof pipelines.get === 'function' ? pipelines.get(pipelineId) : null;
+    if (!basePipeline) return null;
+
+    const metaMap = proc && proc._pipelineMeta;
+    const meta = metaMap && typeof metaMap.get === 'function' ? metaMap.get(pipelineId) : null;
+    const sidecar =
+      typeof basePipeline === 'object' ? _renderPipelineTemplateByObj.get(basePipeline) || null : null;
+    if (!meta && !sidecar) return basePipeline;
+
+    const passColorCount = Array.isArray(passColorFormats) ? passColorFormats.length : 0;
+    const normDepth =
+      typeof passDepthFormat === 'string' && passDepthFormat.length > 0 ? passDepthFormat : null;
+    const normSamples =
+      typeof passSampleCount === 'number' && Number.isFinite(passSampleCount) && passSampleCount >= 1
+        ? Math.floor(passSampleCount)
+        : 1;
+
+    // Zero-alloc O(1) fast path when attachment formats, depth format, and sampleCount already match.
+    const metaColors =
+      meta && Array.isArray(meta.colorFormats)
+        ? meta.colorFormats
+        : sidecar && Array.isArray(sidecar.colorFormats)
+          ? sidecar.colorFormats
+          : null;
+    const metaDepth =
+      meta && 'depthFormat' in meta
+        ? meta.depthFormat || null
+        : sidecar
+          ? sidecar.depthFormat || null
+          : null;
+    const metaSamples =
+      meta && typeof meta.sampleCount === 'number' && meta.sampleCount >= 1
+        ? meta.sampleCount
+        : sidecar && typeof sidecar.sampleCount === 'number' && sidecar.sampleCount >= 1
+          ? sidecar.sampleCount
+          : 1;
+    if (
+      metaDepth === normDepth &&
+      metaSamples === normSamples &&
+      Array.isArray(metaColors) &&
+      metaColors.length === passColorCount
+    ) {
+      let allMatch = true;
+      for (let i = 0; i < passColorCount; i += 1) {
+        const pf = passColorFormats[i] || null;
+        const mf = metaColors[i] || null;
+        if (pf !== mf) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) return basePipeline;
+    }
+
+    // Mismatch: NEVER return the incompatible basePipeline.
+    const device = handler.device || (proc && proc.device) || null;
+    const tpl =
+      meta && 'descriptorTemplate' in meta
+        ? meta.descriptorTemplate
+        : sidecar
+          ? sidecar.descriptorTemplate
+          : null;
+    if (!tpl || !device) return null;
+
+    let colorSig = '';
+    for (let i = 0; i < passColorCount; i += 1) {
+      if (i > 0) colorSig += ',';
+      colorSig += passColorFormats[i] || '_';
+    }
+    const variantKey = `${pipelineId}|${colorSig}|d:${normDepth || ''}|s:${normSamples}`;
+    const cache = getPassCompatibleVariantCache(handler, device, true);
+    if (!cache) return null;
+
+    const existing = cache.entries.get(variantKey);
+    if (existing) {
+      if (existing.basePipeline !== basePipeline) {
+        invalidatePassCompatibleRenderPipelines(handler, pipelineId);
+      } else {
+        if (cache.entries.size > 1) {
+          cache.entries.delete(variantKey);
+          cache.entries.set(variantKey, existing);
+        }
+        if (existing.failed || existing.pending) return null;
+        return existing.pipeline || null;
+      }
+    }
+
+    const vsShaderId = (meta && meta.vsShaderId) || (sidecar && sidecar.vsShaderId) || 0;
+    const fsShaderId = (meta && meta.fsShaderId) || (sidecar && sidecar.fsShaderId) || 0;
+    const touchedPackState = { touched: false };
+    const vsModule = resolveStageModuleForVariant(
+      handler,
+      proc,
+      tpl.vertex ? tpl.vertex.module : null,
+      vsShaderId,
+      touchedPackState
+    );
+    if (!vsModule) return null;
+
+    let fsModule = null;
+    let fsEntryPoint = DEFAULT_ENTRY_POINTS.fragment;
+    if (tpl.fragment) {
+      fsModule = resolveStageModuleForVariant(
+        handler,
+        proc,
+        tpl.fragment.module,
+        fsShaderId,
+        touchedPackState
+      );
+      if (!fsModule) return null;
+      fsEntryPoint = tpl.fragment.entryPoint || DEFAULT_ENTRY_POINTS.fragment;
+    } else if (passColorCount > 0) {
+      if (!handler.emptyFragment && typeof device.createShaderModule === 'function') {
+        handler.emptyFragment = device.createShaderModule({ code: EMPTY_FRAGMENT_WGSL });
+      }
+      fsModule = handler.emptyFragment || null;
+      if (!fsModule) return null;
+    }
+
+    let patchedTargets = null;
+    if (passColorCount > 0) {
+      const tplTargets =
+        tpl.fragment && Array.isArray(tpl.fragment.targets) ? tpl.fragment.targets : null;
+      patchedTargets = new Array(passColorCount);
+      for (let i = 0; i < passColorCount; i += 1) {
+        const pf = passColorFormats[i] || null;
+        if (!pf) {
+          patchedTargets[i] = null;
+          continue;
+        }
+        const orig = tplTargets && i < tplTargets.length ? tplTargets[i] : null;
+        if (orig) {
+          const cloned = cloneColorTargetDescriptor(orig, pf);
+          const checked = sanitizeColorTargetBlendState(cloned, device, passColorCount);
+          patchedTargets[i] = checked ? checked.target : cloned;
+        } else {
+          patchedTargets[i] = { format: pf, writeMask: 0 };
+        }
+      }
+    } else if (fsModule) {
+      patchedTargets = [];
+    }
+
+    const topology = (tpl.primitive && tpl.primitive.topology) || 'triangle-list';
+    let patchedDepthStencil = undefined;
+    if (normDepth) {
+      const rawDs = tpl.depthStencil
+        ? cloneDepthStencilDescriptor(tpl.depthStencil, normDepth)
+        : { format: normDepth, depthWriteEnabled: false, depthCompare: 'always' };
+      patchedDepthStencil = sanitizeRenderPipelineDepthStencil(
+        rawDs,
+        topology,
+        device,
+        pipelineId,
+        null
+      );
+      if (!patchedDepthStencil) return null;
+    }
+
+    const patchedMultisample = tpl.multisample
+      ? { ...tpl.multisample, count: normSamples }
+      : { count: normSamples, mask: 0xffffffff, alphaToCoverageEnabled: false };
+    if (patchedMultisample.alphaToCoverageEnabled) {
+      const target0 =
+        Array.isArray(patchedTargets) && patchedTargets.length > 0 ? patchedTargets[0] : null;
+      if (patchedMultisample.count <= 1 || !target0 || ALPHA_LESS_COLOR_FORMATS.has(target0.format)) {
+        patchedMultisample.alphaToCoverageEnabled = false;
+      }
+    }
+
+    const patchedDesc = {
+      layout: tpl.layout,
+      vertex: {
+        module: vsModule,
+        entryPoint: tpl.vertex.entryPoint,
+        buffers: tpl.vertex.buffers,
+      },
+      primitive: tpl.primitive ? { ...tpl.primitive } : { topology: 'triangle-list' },
+      multisample: patchedMultisample,
+    };
+    if (patchedDepthStencil) {
+      patchedDesc.depthStencil = patchedDepthStencil;
+    }
+    if (fsModule && patchedTargets !== null) {
+      patchedDesc.fragment = {
+        module: fsModule,
+        entryPoint: fsEntryPoint,
+        targets: patchedTargets,
+      };
+    }
+
+    try {
+      if (typeof device.createRenderPipeline === 'function') {
+        let variant = null;
+        try {
+          variant = device.createRenderPipeline(patchedDesc);
+        } catch (err) {
+          if (passColorCount === 0 && normDepth && patchedDesc.fragment) {
+            const depthOnlyDesc = { ...patchedDesc };
+            delete depthOnlyDesc.fragment;
+            try {
+              variant = device.createRenderPipeline(depthOnlyDesc);
+            } catch (_) {
+              variant = null;
+            }
+          } else {
+            variant = null;
+          }
+        }
+        if (!variant) {
+          setPassCompatibleVariantEntry(cache, pipelineId, variantKey, {
+            pipelineId,
+            basePipeline,
+            pipeline: null,
+            failed: true,
+            pending: false,
+          });
+          return null;
+        }
+        setPassCompatibleVariantEntry(cache, pipelineId, variantKey, {
+          pipelineId,
+          basePipeline,
+          pipeline: variant,
+          failed: false,
+          pending: false,
+        });
+        return variant;
+      }
+
+      if (typeof device.createRenderPipelineAsync === 'function') {
+        const pendingRec = {
+          pipelineId,
+          basePipeline,
+          pipeline: null,
+          failed: false,
+          pending: true,
+        };
+        setPassCompatibleVariantEntry(cache, pipelineId, variantKey, pendingRec);
+        Promise.resolve(device.createRenderPipelineAsync(patchedDesc)).then(
+          (variant) => {
+            if (cache.device !== device || cache.entries.get(variantKey) !== pendingRec) return;
+            if (variant) {
+              pendingRec.pipeline = variant;
+              pendingRec.pending = false;
+            } else {
+              pendingRec.failed = true;
+              pendingRec.pending = false;
+            }
+          },
+          () => {
+            if (cache.device !== device || cache.entries.get(variantKey) !== pendingRec) return;
+            pendingRec.failed = true;
+            pendingRec.pending = false;
+          }
+        );
+        return null;
+      }
+
+      return null;
+    } finally {
+      if (touchedPackState.touched && proc && typeof proc._evictColdShaderModules === 'function') {
+        proc._evictColdShaderModules();
+      }
+    }
+  }
+
+  function isDeferredLazyPackShaderEntry(entry) {
+    return Boolean(
+      entry &&
+        !entry.module &&
+        entry.source === 'pack' &&
+        !entry.pendingRanged &&
+        !entry.lazyRanged &&
+        !entry.oversizedRejected &&
+        !entry.rangedFailed
+    );
+  }
+
+  function canDeferQueuedShaderMaterialization(asyncCache) {
+    return Boolean(
+      asyncCache &&
+        asyncCache._supportsCompileLifecycleHooks === true &&
+        asyncCache.coalesceByDescriptor !== true &&
+        typeof asyncCache.isAtCapacity === 'function' &&
+        asyncCache.isAtCapacity()
+    );
+  }
+
   function createRenderPipeline(handler, view, offset) {
     const hdr = decodeCreateRenderPipeline2Header(view, offset, _scratchRenderHeader);
     if (!hdr) {
@@ -2536,6 +3026,115 @@
     const vsId = hdr.vsId;
     const fsId = hdr.fsId;
     const layoutId = hdr.layoutId;
+    const asyncCache = handler._asyncPipelineCacheFor('render');
+
+    // When AsyncPipelineCache is already at concurrency capacity and at least one shader is still
+    // a lazy uncompiled pack shader, validate packet structure synchronously and defer
+    // GPUShaderModule compilation until AsyncPipelineCache._pump() starts this job so queued
+    // pipelines never materialize or pin hundreds of cold Tint ASTs up front (#2419, #663).
+    if (canDeferQueuedShaderMaterialization(asyncCache)) {
+      const proc = handler.processor;
+      const shaderMap = proc && proc.shaderModules;
+      const vsEntry = shaderMap ? shaderMap.get(vsId) || null : null;
+      const fsEntry = fsId !== 0 && shaderMap ? shaderMap.get(fsId) || null : null;
+      if (
+        vsEntry &&
+        (fsId === 0 || fsEntry) &&
+        (isDeferredLazyPackShaderEntry(vsEntry) || isDeferredLazyPackShaderEntry(fsEntry))
+      ) {
+        const layout = handler._layoutFor(layoutId);
+        if (!layout) return false;
+        const keyBase = hdr.keyOffset;
+        const key = decodeRenderPipelineKey(view, keyBase);
+        const vertexCheck = validateVertexBufferLayouts(key.buffers, handler.device);
+        if (!vertexCheck.valid) {
+          handler._packetError = `render pipeline vertex layout invalid: ${vertexCheck.error}`;
+          return false;
+        }
+        const expectedAttrs = Math.min(view.getUint32(keyBase + 176, true), 16);
+        let attachedAttrs = 0;
+        for (let i = 0; i < key.buffers.length; i += 1) {
+          const b = key.buffers[i];
+          if (b) attachedAttrs += b.attributes.length;
+        }
+        if (attachedAttrs !== expectedAttrs) {
+          handler._packetError = `render pipeline vertex layout dropped attributes (${attachedAttrs}/${expectedAttrs})`;
+          return false;
+        }
+        for (let i = 0; i < key.targets.length; i += 1) {
+          const target = key.targets[i];
+          if (target && (!target.format || target.format === 'undefined')) {
+            handler._packetError = `render pipeline target ${i}: invalid texture format`;
+            return false;
+          }
+        }
+        const payloadCopy = new Uint8Array(
+          view.buffer,
+          view.byteOffset + offset,
+          CREATE_RENDER_PIPELINE2_MIN_BYTES
+        ).slice();
+        const deferredState = { descriptor: null, fallbackDescriptor: null, info: null };
+        const deferredDescriptor = {
+          _deferredBuild: () => {
+            const copyView = new DataView(payloadCopy.buffer, payloadCopy.byteOffset, payloadCopy.byteLength);
+            const builtDesc = handler.buildRenderPipelineDescriptor(copyView, 0);
+            if (!builtDesc) return { cancel: true };
+            const autoInfo = handler._lastBuiltRenderPipelineAutoLayout;
+            handler._lastBuiltRenderPipelineAutoLayout = null;
+            const builtInfo = {
+              vsId,
+              fsId,
+              layoutId,
+              autoLayoutRemap: Boolean(autoInfo && autoInfo.autoLayoutRemap),
+              interstagePatched: Boolean(autoInfo && autoInfo.interstagePatched),
+              wgslBindings:
+                autoInfo && Array.isArray(autoInfo.wgslBindings) ? autoInfo.wgslBindings : [],
+            };
+            const builtFallback =
+              !builtInfo.autoLayoutRemap && builtDesc.layout !== 'auto'
+                ? { ...builtDesc, layout: 'auto' }
+                : null;
+            deferredState.descriptor = builtDesc;
+            deferredState.fallbackDescriptor = builtFallback;
+            deferredState.info = builtInfo;
+            return { descriptor: builtDesc, fallbackDescriptor: builtFallback };
+          },
+          _clearDeferredState: () => {
+            deferredState.descriptor = null;
+            deferredState.fallbackDescriptor = null;
+            deferredState.info = null;
+          },
+        };
+        return handler._compilePipelineAsync(
+          asyncCache,
+          'render',
+          id,
+          deferredDescriptor,
+          null,
+          (pipeline, retried) => {
+            const d = deferredState.descriptor;
+            const fb = deferredState.fallbackDescriptor;
+            const inf = deferredState.info;
+            if (!d || !inf) return;
+            const usedFallback = retried && fb !== null;
+            if (usedFallback) {
+              handler.telemetry.autoLayoutFallbacks += 1;
+              handler._recordTelemetryWarningOnce(
+                `async-auto-layout:render:${id}:${inf.layoutId}`,
+                `render pipeline ${id}: explicit layout ${inf.layoutId} rejected by async compile; using layout:'auto'`
+              );
+            }
+            handler._installRenderPipeline(id, pipeline, usedFallback ? fb : d, {
+              ...inf,
+              autoLayoutRemap: inf.autoLayoutRemap || usedFallback,
+            });
+          },
+          vsId,
+          fsId
+        );
+      }
+    }
+
     const descriptor = handler.buildRenderPipelineDescriptor(view, offset);
     if (!descriptor) return false;
     const autoLayoutInfo = handler._lastBuiltRenderPipelineAutoLayout;
@@ -2549,7 +3148,6 @@
       wgslBindings:
         autoLayoutInfo && Array.isArray(autoLayoutInfo.wgslBindings) ? autoLayoutInfo.wgslBindings : [],
     };
-    const asyncCache = handler._asyncPipelineCacheFor('render');
     if (asyncCache) {
       return handler._compileRenderPipelineAsync(asyncCache, id, descriptor, info);
     }
@@ -2560,6 +3158,9 @@
       handler._packetError = `render pipeline ${id}: ${String(
         err && err.message ? err.message : err
       )}`;
+      if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
+        handler.processor._evictColdShaderModules();
+      }
       return false;
     }
     handler._installRenderPipeline(id, pipeline, descriptor, info);
@@ -2601,6 +3202,70 @@
     return false;
   }
 
+  function pinTokenForActiveCompile(handler, token) {
+    if (!token || token._pinned) return;
+    const proc = handler && handler.processor;
+    if (!proc || typeof proc._pinShaderModuleIds !== 'function') return;
+    const rawA = token._rawShaderIdA || 0;
+    const rawB = token._rawShaderIdB && token._rawShaderIdB !== rawA ? token._rawShaderIdB : 0;
+    const lru = proc._shaderModuleLru;
+    let pinA = rawA;
+    let pinB = rawB;
+    if (lru && typeof lru.has === 'function') {
+      pinA = rawA && lru.has(rawA) ? rawA : 0;
+      pinB = rawB && lru.has(rawB) ? rawB : 0;
+    }
+    if (pinA || pinB) {
+      proc._pinShaderModuleIds(pinA, pinB);
+      token.shaderIdA = pinA;
+      token.shaderIdB = pinB;
+      token._pinned = true;
+    }
+  }
+
+  function unpinTokenIfOwned(handler, pending, id, token) {
+    if (!token) return;
+    const isCurrentOwner = pending && pending.get(id) === token;
+    const hadPin = Boolean(token._pinned || token.shaderIdA || token.shaderIdB);
+    const idA = token.shaderIdA;
+    const idB = token.shaderIdB;
+    token.shaderIdA = 0;
+    token.shaderIdB = 0;
+    token._pinned = false;
+    if (
+      isCurrentOwner &&
+      hadPin &&
+      handler &&
+      handler.processor &&
+      typeof handler.processor._unpinShaderModuleIds === 'function'
+    ) {
+      handler.processor._unpinShaderModuleIds(idA, idB);
+    }
+  }
+
+  function reattachDetachedStageModule(handler, proc, shaderId, assignFn) {
+    const entry = ensureShaderModule(handler, shaderId);
+    if (entry && entry.module) {
+      assignFn(entry.module);
+      return null;
+    }
+    const inFlight =
+      proc && proc._inFlightRangedShaders && typeof proc._inFlightRangedShaders.get === 'function'
+        ? proc._inFlightRangedShaders.get(shaderId)
+        : null;
+    if (inFlight && inFlight.promise && typeof inFlight.promise.then === 'function') {
+      return Promise.resolve(inFlight.promise).then(() => {
+        const refreshed = proc && proc.shaderModules ? proc.shaderModules.get(shaderId) : null;
+        if (refreshed && refreshed.module) {
+          assignFn(refreshed.module);
+          return true;
+        }
+        return false;
+      });
+    }
+    return false;
+  }
+
   function compilePipelineAsync(
     handler,
     asyncCache,
@@ -2617,30 +3282,192 @@
     const live = isCompute ? handler.processor.computePipelines : handler.processor.pipelines;
     // A re-created id must never draw with its previous pipeline or receive an older compile.
     const prevToken = pending.get(id);
-    if (
-      prevToken &&
-      handler.processor &&
-      typeof handler.processor._unpinShaderModuleIds === 'function'
-    ) {
-      handler.processor._unpinShaderModuleIds(prevToken.shaderIdA, prevToken.shaderIdB);
+    if (prevToken) {
+      unpinTokenIfOwned(handler, pending, id, prevToken);
+    }
+    if (!isCompute) {
+      invalidatePassCompatibleRenderPipelines(handler, id);
     }
     if (typeof asyncCache.delete === 'function') asyncCache.delete(id);
     if (live && typeof live.delete === 'function') live.delete(id);
-    const token = { shaderIdA: shaderIdA || 0, shaderIdB: shaderIdB || 0 };
-    if (
-      handler.processor &&
-      typeof handler.processor._pinShaderModuleIds === 'function'
-    ) {
-      handler.processor._pinShaderModuleIds(token.shaderIdA, token.shaderIdB);
-    }
+
+    const token = {
+      shaderIdA: 0,
+      shaderIdB: 0,
+      _rawShaderIdA: shaderIdA || 0,
+      _rawShaderIdB: shaderIdB || 0,
+      _pinned: false,
+      _onFinallyCleanup: null,
+    };
     pending.set(id, token);
     handler.telemetry.asyncPipelineCompiles += 1;
+
+    const proc = handler.processor;
+    const supportsLifecycle = Boolean(asyncCache && asyncCache._supportsCompileLifecycleHooks === true);
     const compile = isCompute ? asyncCache.compileComputePipeline : asyncCache.compileRenderPipeline;
+    let compileOpts = { fallbackDescriptor };
+    let detachedAny = false;
+
+    if (supportsLifecycle) {
+      const hasDeferredBuild = Boolean(
+        descriptor && typeof descriptor === 'object' && typeof descriptor._deferredBuild === 'function'
+      );
+      if (hasDeferredBuild) {
+        const buildFn = descriptor._deferredBuild;
+        if (typeof descriptor._clearDeferredState === 'function') {
+          token._onFinallyCleanup = descriptor._clearDeferredState;
+        }
+        compileOpts = {
+          fallbackDescriptor: null,
+          onStart: () => {
+            if (pending.get(id) !== token) return { cancel: true };
+            const built = buildFn();
+            if (!built || built.cancel === true || !built.descriptor) {
+              return { cancel: true };
+            }
+            pinTokenForActiveCompile(handler, token);
+            return built;
+          },
+          onSettle: () => {
+            unpinTokenIfOwned(handler, pending, id, token);
+            if (proc && typeof proc._evictColdShaderModules === 'function') {
+              proc._evictColdShaderModules();
+            }
+          },
+        };
+      } else {
+        // When queued behind active compiles, detach evictable pack GPUShaderModule handles from
+        // the queued descriptor so ShaderModuleLru can evict cold modules down to <= 32 / <= 8 MB
+        // without V8 retaining hundreds of Tint ASTs in AsyncPipelineCache._queue (#2419, #663).
+        let detachA = false;
+        let detachB = false;
+        if (
+          asyncCache.coalesceByDescriptor !== true &&
+          typeof asyncCache.isAtCapacity === 'function' &&
+          asyncCache.isAtCapacity() &&
+          descriptor &&
+          typeof descriptor === 'object' &&
+          proc &&
+          proc.shaderModules
+        ) {
+          if (isCompute) {
+            const csEntry = shaderIdA ? proc.shaderModules.get(shaderIdA) : null;
+            if (
+              descriptor.compute &&
+              isLruManagedPackShaderModule(proc, shaderIdA, csEntry, descriptor.compute.module)
+            ) {
+              detachA = true;
+              descriptor.compute.module = null;
+              if (fallbackDescriptor && fallbackDescriptor.compute) {
+                fallbackDescriptor.compute.module = null;
+              }
+            }
+          } else {
+            const vsEntry = shaderIdA ? proc.shaderModules.get(shaderIdA) : null;
+            if (
+              descriptor.vertex &&
+              isLruManagedPackShaderModule(proc, shaderIdA, vsEntry, descriptor.vertex.module)
+            ) {
+              detachA = true;
+              descriptor.vertex.module = null;
+              if (fallbackDescriptor && fallbackDescriptor.vertex) {
+                fallbackDescriptor.vertex.module = null;
+              }
+            }
+            const fsEntry = shaderIdB ? proc.shaderModules.get(shaderIdB) : null;
+            if (
+              descriptor.fragment &&
+              isLruManagedPackShaderModule(proc, shaderIdB, fsEntry, descriptor.fragment.module)
+            ) {
+              detachB = true;
+              descriptor.fragment.module = null;
+              if (fallbackDescriptor && fallbackDescriptor.fragment) {
+                fallbackDescriptor.fragment.module = null;
+              }
+            }
+          }
+          detachedAny = detachA || detachB;
+        }
+
+        compileOpts = {
+          fallbackDescriptor,
+          onStart: () => {
+            if (pending.get(id) !== token) return { cancel: true };
+            if (detachedAny) {
+              let waitA = null;
+              let waitB = null;
+              if (detachA) {
+                const resA = reattachDetachedStageModule(handler, proc, shaderIdA, (mod) => {
+                  if (isCompute) {
+                    if (descriptor.compute) descriptor.compute.module = mod;
+                    if (fallbackDescriptor && fallbackDescriptor.compute) {
+                      fallbackDescriptor.compute.module = mod;
+                    }
+                  } else {
+                    if (descriptor.vertex) descriptor.vertex.module = mod;
+                    if (fallbackDescriptor && fallbackDescriptor.vertex) {
+                      fallbackDescriptor.vertex.module = mod;
+                    }
+                  }
+                });
+                if (resA === false) return { cancel: true };
+                if (resA) waitA = resA;
+              }
+              if (detachB) {
+                const resB = reattachDetachedStageModule(handler, proc, shaderIdB, (mod) => {
+                  if (descriptor.fragment) descriptor.fragment.module = mod;
+                  if (fallbackDescriptor && fallbackDescriptor.fragment) {
+                    fallbackDescriptor.fragment.module = mod;
+                  }
+                });
+                if (resB === false) return { cancel: true };
+                if (resB) waitB = resB;
+              }
+              if (waitA || waitB) {
+                return Promise.all([waitA || true, waitB || true]).then(([okA, okB]) => {
+                  if (!okA || !okB || pending.get(id) !== token) {
+                    return { cancel: true };
+                  }
+                  pinTokenForActiveCompile(handler, token);
+                  return { descriptor, fallbackDescriptor };
+                });
+              }
+            }
+            pinTokenForActiveCompile(handler, token);
+            return undefined;
+          },
+          onSettle: () => {
+            unpinTokenIfOwned(handler, pending, id, token);
+            if (proc && typeof proc._evictColdShaderModules === 'function') {
+              proc._evictColdShaderModules();
+            }
+          },
+        };
+      }
+    } else {
+      // Legacy / custom mock asyncPipelineCache without lifecycle hooks: pin up front and unpin in
+      // onAsyncPipelineSettled's finally block.
+      pinTokenForActiveCompile(handler, token);
+    }
+
     let promise;
     try {
-      promise = Promise.resolve(compile.call(asyncCache, id, descriptor, { fallbackDescriptor }));
+      promise = Promise.resolve(
+        compile.call(
+          asyncCache,
+          id,
+          supportsLifecycle && descriptor && typeof descriptor._deferredBuild === 'function'
+            ? null
+            : descriptor,
+          compileOpts
+        )
+      );
     } catch (err) {
+      unpinTokenIfOwned(handler, pending, id, token);
       promise = Promise.resolve({ id, status: 'failed', error: err });
+    }
+    if (detachedAny && !token._pinned && proc && typeof proc._evictColdShaderModules === 'function') {
+      proc._evictColdShaderModules();
     }
     promise.then(
       (result) => handler._onAsyncPipelineSettled(kind, id, token, result, install),
@@ -2652,44 +3479,53 @@
   function onAsyncPipelineSettled(handler, kind, id, token, result, install) {
     const pending =
       kind === 'compute' ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines;
-    if (pending.get(id) !== token) return; // destroyed or re-created meanwhile
-    pending.delete(id);
-    if (
-      handler.processor &&
-      typeof handler.processor._unpinShaderModuleIds === 'function'
-    ) {
-      handler.processor._unpinShaderModuleIds(token.shaderIdA, token.shaderIdB);
-    }
-    const status = result && result.status;
-    if (status === 'stale' || status === 'deleted') {
+    const isOwner = pending.get(id) === token;
+    try {
+      if (!isOwner) {
+        if (token) {
+          token.shaderIdA = 0;
+          token.shaderIdB = 0;
+          token._pinned = false;
+        }
+        return; // destroyed or re-created meanwhile (already unpinned)
+      }
+      unpinTokenIfOwned(handler, pending, id, token);
+      pending.delete(id);
+      const status = result && result.status;
+      if (status === 'stale' || status === 'deleted') {
+        return; // device reset / resource destroyed
+      }
+      if (status === 'ready' && result.pipeline) {
+        try {
+          install(result.pipeline, Boolean(result.retried));
+        } catch (err) {
+          handler._recordAsyncPipelineFailure(kind, id, err);
+        }
+        return;
+      }
+      if (
+        handler.processor &&
+        handler.processor._pendingRangedPipelines &&
+        handler.processor._pendingRangedPipelines.has(id)
+      ) {
+        // Temporary fallback compile failed while real ranged shaders are still streaming in;
+        // wait cleanly for the ranged shader settlement to materialize the real pipeline.
+        return;
+      }
+      handler._recordAsyncPipelineFailure(kind, id, result && result.error);
+    } finally {
+      if (token && typeof token._onFinallyCleanup === 'function') {
+        const cleanup = token._onFinallyCleanup;
+        token._onFinallyCleanup = null;
+        try {
+          cleanup();
+        } catch (_) {
+          // Cleanup must never throw.
+        }
+      }
       if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
         handler.processor._evictColdShaderModules();
       }
-      return; // device reset / resource destroyed
-    }
-    if (status === 'ready' && result.pipeline) {
-      try {
-        install(result.pipeline, Boolean(result.retried));
-      } catch (err) {
-        handler._recordAsyncPipelineFailure(kind, id, err);
-      }
-      if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
-        handler.processor._evictColdShaderModules();
-      }
-      return;
-    }
-    if (
-      handler.processor &&
-      handler.processor._pendingRangedPipelines &&
-      handler.processor._pendingRangedPipelines.has(id)
-    ) {
-      // Temporary fallback compile failed while real ranged shaders are still streaming in;
-      // wait cleanly for the ranged shader settlement to materialize the real pipeline.
-      return;
-    }
-    handler._recordAsyncPipelineFailure(kind, id, result && result.error);
-    if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
-      handler.processor._evictColdShaderModules();
     }
   }
 
@@ -2738,6 +3574,7 @@
   function installRenderPipeline(handler, id, pipeline, descriptor, info) {
     const { vsId, fsId, layoutId } = info;
     handler.processor.pipelines.set(id, pipeline);
+    invalidatePassCompatibleRenderPipelines(handler, id);
     handler._invalidateRemappedBindGroupsForPipeline(id, false);
     handler._invalidatePresentXCacheForResource(id);
     if (info.autoLayoutRemap) {
@@ -2795,6 +3632,45 @@
         firstBuffer && typeof firstBuffer.arrayStride === 'number' ? firstBuffer.arrayStride : 0;
       const topology =
         (descriptor.primitive && descriptor.primitive.topology) || 'triangle-list';
+      const fragTargets =
+        descriptor.fragment && Array.isArray(descriptor.fragment.targets)
+          ? descriptor.fragment.targets
+          : null;
+      let colorFormats = EMPTY_COLOR_FORMATS;
+      if (fragTargets && fragTargets.length > 0) {
+        colorFormats = new Array(fragTargets.length);
+        for (let i = 0; i < fragTargets.length; i += 1) {
+          colorFormats[i] = fragTargets[i] && fragTargets[i].format ? fragTargets[i].format : null;
+        }
+      }
+      const depthFormat =
+        descriptor.depthStencil && descriptor.depthStencil.format
+          ? descriptor.depthStencil.format
+          : null;
+      const sampleCount =
+        descriptor.multisample &&
+        typeof descriptor.multisample.count === 'number' &&
+        descriptor.multisample.count >= 1
+          ? descriptor.multisample.count
+          : 1;
+      const descriptorTemplate = buildRenderPipelineDescriptorTemplate(
+        handler.processor,
+        descriptor,
+        vsId,
+        fsId,
+        vs,
+        fs
+      );
+      if (pipeline && typeof pipeline === 'object') {
+        _renderPipelineTemplateByObj.set(pipeline, {
+          vsShaderId: vsId,
+          fsShaderId: fsId,
+          colorFormats,
+          depthFormat,
+          sampleCount,
+          descriptorTemplate,
+        });
+      }
       const pipeMetaEntry = {
         id,
         vsShaderId: vsId,
@@ -2810,6 +3686,21 @@
         expectsGroup0,
         fallbackProfile: effectiveFallbackProfile,
       };
+      // Additive attachment/template metadata attached as non-enumerable properties so legacy
+      // deepEqual _pipelineMeta snapshots keep their exact own-enumerable shape while callers
+      // reading meta.colorFormats / meta.depthFormat / meta.sampleCount / meta.descriptorTemplate
+      // work seamlessly (#2419, #663).
+      Object.defineProperties(pipeMetaEntry, {
+        colorFormats: { value: colorFormats, enumerable: false, configurable: true, writable: true },
+        depthFormat: { value: depthFormat, enumerable: false, configurable: true, writable: true },
+        sampleCount: { value: sampleCount, enumerable: false, configurable: true, writable: true },
+        descriptorTemplate: {
+          value: descriptorTemplate,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        },
+      });
       if (isMeshDraw) {
         pipeMetaEntry.isMeshDraw = true;
       }
@@ -2821,10 +3712,6 @@
         handler.processor._diagnosticsTracker &&
         typeof handler.processor._diagnosticsTracker.recordRenderPipeline === 'function'
       ) {
-        const fragTargets =
-          descriptor.fragment && Array.isArray(descriptor.fragment.targets)
-            ? descriptor.fragment.targets
-            : null;
         const format0 =
           fragTargets && fragTargets[0] && fragTargets[0].format ? fragTargets[0].format : null;
         handler.processor._diagnosticsTracker.recordRenderPipeline(id, {
@@ -2866,20 +3753,12 @@
     return { entryPoint: csEntryPoint, hasComputeAttr };
   }
 
-  function createComputePipeline(handler, view, offset) {
-    const hdr = decodeCreateComputePipeline2Header(view, offset, _scratchComputeHeader);
-    if (!hdr) {
-      handler._packetError = 'truncated or invalid CreateComputePipeline2 packet';
-      return false;
-    }
-    const id = hdr.id;
-    const csId = hdr.csId;
-    const layoutId = hdr.layoutId;
+  function buildComputePipelineState(handler, id, csId, layoutId) {
     let layout = handler._layoutFor(layoutId);
     const cs = handler._ensureShaderModule(csId);
     if (!cs || !layout) {
       if (!cs) handler._packetError = `unknown compute shader module ${csId}`;
-      return false;
+      return null;
     }
     const { entryPoint: csEntryPoint, hasComputeAttr } = handler._inspectComputeShaderEntryPoint(cs, csId);
     const csSource = getShaderSourceText(cs);
@@ -2914,10 +3793,79 @@
       wgslBindings,
       isSingleGroup0Layout: Boolean(layoutMeta && layoutMeta.isSingleGroup0),
     };
+    return { descriptor, info };
+  }
+
+  function createComputePipeline(handler, view, offset) {
+    const hdr = decodeCreateComputePipeline2Header(view, offset, _scratchComputeHeader);
+    if (!hdr) {
+      handler._packetError = 'truncated or invalid CreateComputePipeline2 packet';
+      return false;
+    }
+    const id = hdr.id;
+    const csId = hdr.csId;
+    const layoutId = hdr.layoutId;
     const asyncCache = handler._asyncPipelineCacheFor('compute');
+
+    // Defer lazy pack compute shader compilation when AsyncPipelineCache is already at capacity
+    // so queued compute pipelines never compile or pin hundreds of Tint ASTs up front (#2419, #663).
+    if (canDeferQueuedShaderMaterialization(asyncCache)) {
+      const proc = handler.processor;
+      const csEntry = proc && proc.shaderModules ? proc.shaderModules.get(csId) || null : null;
+      if (isDeferredLazyPackShaderEntry(csEntry)) {
+        const layout = handler._layoutFor(layoutId);
+        if (!layout) return false;
+        const deferredState = { fallbackDescriptor: null, info: null };
+        const deferredDescriptor = {
+          _deferredBuild: () => {
+            const built = buildComputePipelineState(handler, id, csId, layoutId);
+            if (!built) return { cancel: true };
+            const builtFallback =
+              !built.info.autoLayoutRemap && built.descriptor.layout !== 'auto'
+                ? { ...built.descriptor, layout: 'auto' }
+                : null;
+            deferredState.fallbackDescriptor = builtFallback;
+            deferredState.info = built.info;
+            return { descriptor: built.descriptor, fallbackDescriptor: builtFallback };
+          },
+          _clearDeferredState: () => {
+            deferredState.fallbackDescriptor = null;
+            deferredState.info = null;
+          },
+        };
+        return handler._compilePipelineAsync(
+          asyncCache,
+          'compute',
+          id,
+          deferredDescriptor,
+          null,
+          (pipeline, retried) => {
+            const inf = deferredState.info;
+            if (!inf) return;
+            const usedFallback = retried && deferredState.fallbackDescriptor !== null;
+            if (usedFallback) {
+              handler._recordTelemetryWarningOnce(
+                `async-auto-layout:compute:${id}:${layoutId}`,
+                `compute pipeline ${id}: explicit layout ${layoutId} rejected by async compile; using layout:'auto'`
+              );
+            }
+            handler._installComputePipeline(id, pipeline, {
+              ...inf,
+              autoLayoutRemap: inf.autoLayoutRemap || usedFallback,
+            });
+          },
+          csId,
+          0
+        );
+      }
+    }
+
+    const built = buildComputePipelineState(handler, id, csId, layoutId);
+    if (!built) return false;
+    const { descriptor, info } = built;
     if (asyncCache) {
       const fallbackDescriptor =
-        !autoLayoutRemap && layout !== 'auto'
+        !info.autoLayoutRemap && descriptor.layout !== 'auto'
           ? { ...descriptor, layout: 'auto' }
           : null;
       return handler._compilePipelineAsync(
@@ -2936,7 +3884,7 @@
           }
           handler._installComputePipeline(id, pipeline, {
             ...info,
-            autoLayoutRemap: autoLayoutRemap || usedFallback,
+            autoLayoutRemap: info.autoLayoutRemap || usedFallback,
           });
         },
         csId,
@@ -2950,6 +3898,9 @@
       handler._packetError = `compute pipeline ${id}: ${String(
         err && err.message ? err.message : err
       )}`;
+      if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
+        handler.processor._evictColdShaderModules();
+      }
       return false;
     }
     handler._installComputePipeline(id, pipeline, info);
@@ -3119,6 +4070,7 @@
   const exportedApi = Object.freeze({
     KEY_OFFSET,
     KEY_SIZE,
+    MAX_PASS_COMPATIBLE_PIPELINE_VARIANTS,
     CREATE_RENDER_PIPELINE2_MIN_BYTES,
     CREATE_COMPUTE_PIPELINE2_MIN_BYTES,
     EMPTY_FRAGMENT_WGSL,
@@ -3153,6 +4105,9 @@
     resolveShaderEntryPoint,
     ensureShaderModule,
     buildRenderPipelineDescriptor,
+    getOrCreatePassCompatibleRenderPipeline,
+    invalidatePassCompatibleRenderPipelines,
+    clearPassCompatibleRenderPipelines,
     createRenderPipeline,
     asyncPipelineCacheFor,
     isAsyncPipelinePending,
