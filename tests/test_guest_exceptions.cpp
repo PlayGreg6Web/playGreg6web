@@ -1119,7 +1119,14 @@ void test_unknown_resume_targets_fault() {
     GuestState& s = fx2.thread.state;
     s.gpr[GuestReg::R13] = fx2.thread.stack_top + 0x100;
     s.gpr[GuestReg::R14] = va(kMain + 0x10);
-    CHECK(fx2.run(kRestoreFn) == static_cast<uint32_t>(FaultKind::UnknownResumeTarget));
+    const uint32_t kind2 = fx2.run(kRestoreFn);
+    if (kind2 != static_cast<uint32_t>(FaultKind::UnknownResumeTarget)) {
+        std::fprintf(stderr, "restore above the stack: fault kind %u, va 0x%llx, detail 0x%llx, stack_top 0x%llx\n",
+                     kind2, static_cast<unsigned long long>(fx2.last_fault.va),
+                     static_cast<unsigned long long>(fx2.last_fault.detail),
+                     static_cast<unsigned long long>(fx2.thread.stack_top));
+    }
+    CHECK(kind2 == static_cast<uint32_t>(FaultKind::UnknownResumeTarget));
     CHECK(fx2.last_fault.detail == fx2.thread.stack_top + 0x100);
 }
 
