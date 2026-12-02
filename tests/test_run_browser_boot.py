@@ -6083,5 +6083,235 @@ class ProcessTreeGuardTests(unittest.TestCase):
         finally:
             rbb.signal.signal(sig, old)
 
+    def test_v8_wasm_memory_saver_default_on_and_opt_out_in_build_chrome_args(self):
+        profile = Path("prof")
+        expected_flag = (
+            "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"
+        )
+        # Default (low_ram=False) enables V8 Wasm memory-saver flags unconditionally.
+        with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+            cmd_default = rbb.build_chrome_args(
+                Path("chrome"), user_data_dir=profile, cdp_port=9222, headless=True, low_ram=False
+            )
+        self.assertIn(expected_flag, cmd_default)
+        self.assertEqual(
+            rbb.extract_chrome_js_flags(cmd_default),
+            list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+        )
+        self.assertEqual(cmd_default[-1], "about:blank")
+
+        # Explicit wasm_memory_saver=False opts out cleanly (even if low_ram=True).
+        with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+            cmd_eager = rbb.build_chrome_args(
+                Path("chrome"),
+                user_data_dir=profile,
+                cdp_port=9222,
+                headless=True,
+                low_ram=True,
+                wasm_memory_saver=False,
+            )
+        self.assertFalse(any(a.startswith("--js-flags") for a in cmd_eager))
+        self.assertEqual(rbb.extract_chrome_js_flags(cmd_eager), [])
+
+        # Consolidates PLAYGTA6_CHROME_ARGS --js-flags without duplicating tokens.
+        with mock.patch.dict(
+            os.environ,
+            {"PLAYGTA6_CHROME_ARGS": "--js-flags=--expose-gc --wasm-lazy-compilation --foo=1"},
+        ):
+            cmd_env = rbb.build_chrome_args(
+                Path("chrome"), user_data_dir=profile, cdp_port=9222, headless=True
+            )
+        js_args = [a for a in cmd_env if a.startswith("--js-flags")]
+        self.assertEqual(
+            js_args,
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up --expose-gc"],
+        )
+        self.assertEqual(cmd_env[-2:], ["--foo=1", "about:blank"])
+
+    def test_v8_wasm_memory_saver_cli_dry_run_command_json_and_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+
+            # 1) Default high-RAM run keeps V8 Wasm memory-saver ON.
+            code, out, err, _, _ = fx.run_cli("--dry-run", "--trust-build", "--name", "wms-default")
+            self.assertEqual(code, 0, err)
+            payload_default = json.loads(out)
+            self.assertTrue(payload_default["wasm_memory_saver"])
+            self.assertEqual(
+                payload_default["chrome_js_flags"],
+                list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+            )
+
+            # 2) Explicit --no-low-ram still keeps V8 Wasm memory-saver ON.
+            code_nlr, out_nlr, err_nlr, _, _ = fx.run_cli(
+                "--dry-run", "--trust-build", "--no-low-ram", "--name", "wms-nolowram"
+            )
+            self.assertEqual(code_nlr, 0, err_nlr)
+            payload_nlr = json.loads(out_nlr)
+            self.assertFalse(payload_nlr["low_ram"])
+            self.assertTrue(payload_nlr["wasm_memory_saver"])
+            self.assertEqual(
+                payload_nlr["chrome_js_flags"],
+                list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+            )
+
+            # 3) Explicit --no-wasm-memory-saver and --eager-wasm-tier-up opt out.
+            for opt_out_flag in ("--no-wasm-memory-saver", "--eager-wasm-tier-up"):
+                code_off, out_off, err_off, _, _ = fx.run_cli(
+                    "--dry-run", "--trust-build", opt_out_flag, "--name", f"wms-{opt_out_flag.strip('-')}"
+                )
+                self.assertEqual(code_off, 0, err_off)
+                payload_off = json.loads(out_off)
+                self.assertFalse(payload_off["wasm_memory_saver"])
+                self.assertEqual(payload_off["chrome_js_flags"], [])
+
+            # 4) Mutually exclusive flags fail with exit code 2.
+            for bad_pair in (
+                ("--wasm-memory-saver", "--no-wasm-memory-saver"),
+                ("--wasm-memory-saver", "--eager-wasm-tier-up"),
+            ):
+                code_bad, _, err_bad, _, _ = fx.run_cli(
+                    "--smoke", "--dry-run", *bad_pair
+                )
+                self.assertEqual(code_bad, 2, err_bad)
+
+            # 5) Live CLI session records chrome_js_flags in command.json & boot-report.json.
+            captured_kwargs: list[dict[str, Any]] = []
+
+            def fake_session(**kw: Any) -> rbb.BrowserSessionResult:
+                captured_kwargs.append(dict(kw))
+                res = make_fake_session_result()
+                res.wasm_memory_saver = bool(kw.get("wasm_memory_saver", True))
+                res.chrome_js_flags = list(
+                    rbb.resolve_chrome_js_flags(wasm_memory_saver=res.wasm_memory_saver)
+                )
+                return res
+
+            code_live, _, err_live, _, _ = fx.run_cli(
+                "--trust-build", "--no-low-ram", "--name", "wms-live-default",
+                session_runner=fake_session,
+            )
+            self.assertEqual(code_live, 0, err_live)
+            self.assertTrue(captured_kwargs[-1]["wasm_memory_saver"])
+            run_dir = fx.build / "runs" / "wms-live-default"
+            cmd_meta = json.loads((run_dir / "command.json").read_text(encoding="utf-8"))
+            report_meta = json.loads((run_dir / "boot-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(cmd_meta["wasm_memory_saver"])
+            self.assertEqual(
+                cmd_meta["chrome_js_flags"],
+                list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+            )
+            self.assertEqual(
+                report_meta["chrome_js_flags"],
+                list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+            )
+
+            # 6) Live CLI session with --eager-wasm-tier-up records empty chrome_js_flags.
+            code_eager, _, err_eager, _, _ = fx.run_cli(
+                "--trust-build", "--eager-wasm-tier-up", "--name", "wms-live-eager",
+                session_runner=fake_session,
+            )
+            self.assertEqual(code_eager, 0, err_eager)
+            self.assertFalse(captured_kwargs[-1]["wasm_memory_saver"])
+            eager_dir = fx.build / "runs" / "wms-live-eager"
+            eager_cmd = json.loads((eager_dir / "command.json").read_text(encoding="utf-8"))
+            eager_rep = json.loads((eager_dir / "boot-report.json").read_text(encoding="utf-8"))
+            self.assertFalse(eager_cmd["wasm_memory_saver"])
+            self.assertEqual(eager_cmd["chrome_js_flags"], [])
+            self.assertNotIn("chrome_js_flags", eager_rep)
+
+    def test_run_browser_session_passes_v8_wasm_memory_saver_by_default_and_respects_opt_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+
+            class FakeProc:
+                returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            class FakeCdp:
+                def __init__(self, _ws_url: str) -> None:
+                    pass
+
+                def connect(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+                def drain_events(self, timeout: float = 0.0) -> list[dict[str, Any]]:
+                    return []
+
+                def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
+                    if method == "Runtime.evaluate":
+                        return {
+                            "result": {
+                                "value": {
+                                    "state": "running_wasm",
+                                    "bootMode": "real-wasm64",
+                                    "presentCount": 1,
+                                    "hud": {"logLines": []},
+                                }
+                            }
+                        }
+                    return {}
+
+            for tag, wms_flag in (("default-on", True), ("opt-out", False)):
+                run_dir = fx.build / "runs" / f"sess-wms-{tag}"
+                run_dir.mkdir(parents=True)
+                spawned_cmds: list[list[str]] = []
+
+                def fake_popen(cmd: list[str], **_kw: Any) -> FakeProc:
+                    spawned_cmds.append(list(cmd))
+                    return FakeProc()
+
+                with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+                    res = rbb.run_browser_session(
+                        repo=fx.repo,
+                        run_dir=run_dir,
+                        chrome_path=fx.chrome,
+                        port=0,
+                        boot_dir=fx.boot_dir,
+                        game_dir=fx.game_dir,
+                        shaders_dir=None,
+                        duration_s=0.05,
+                        headless=True,
+                        smoke=False,
+                        send_input=False,
+                        capture_frames=False,
+                        frame_interval_s=1.0,
+                        encode_mp4=False,
+                        low_ram=False,
+                        wasm_memory_saver=wms_flag,
+                        popen_fn=fake_popen,
+                        cdp_factory=FakeCdp,
+                        wait_server_fn=lambda *a, **k: {"status_code": 200},
+                        wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1",
+                    )
+                chrome_cmd = spawned_cmds[1]
+                expected_arg = (
+                    "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"
+                )
+                if wms_flag:
+                    self.assertIn(expected_arg, chrome_cmd)
+                    self.assertEqual(
+                        res.chrome_js_flags,
+                        list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS),
+                    )
+                else:
+                    self.assertFalse(any(a.startswith("--js-flags") for a in chrome_cmd))
+                    self.assertEqual(res.chrome_js_flags, [])
+
 if __name__ == "__main__":
     unittest.main()

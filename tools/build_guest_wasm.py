@@ -199,9 +199,11 @@ MAIN_MODULE_FLAG = "-sMAIN_MODULE=1"
 SIDE_MODULE_FLAG = "-sSIDE_MODULE=1"
 SIDE_MODULE_PRUNED_FLAG = "-sSIDE_MODULE=2"
 SPLIT_DEFAULT_INITIAL_MEMORY = "64MB"
-# Pre-warm enough em-pthread workers for the game's 43+ guest threads so split-module
-# browser builds avoid cold worker spawns and side-module re-instantiation boot timeouts.
-SPLIT_DEFAULT_PTHREAD_POOL_SIZE = 48
+# Pre-warm 16 em-pthread workers for split-module browser builds instead of 48: each
+# pre-spawned V8 Isolate consumes ~100-150 MiB of Chrome private commit immediately at boot
+# (48 workers = ~5-7 GiB upfront), while Emscripten spawns additional workers on demand for
+# 43+ guest threads. Callers can still override via --pthread-pool-size N.
+SPLIT_DEFAULT_PTHREAD_POOL_SIZE = 16
 SPLIT_RUNTIME_ARCHIVE_EXCLUDES: tuple[str, ...] = ("wasm_boot.cpp.o", "main.cpp.o")
 SIDE_MODULE_CTOR_EXPORT_FLAG = "-Wl,--export-if-defined=__wasm_call_ctors"
 SIDE_MODULE_LINK_FLAGS: tuple[str, ...] = (

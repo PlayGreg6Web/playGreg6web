@@ -275,8 +275,22 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
 
     def test_build_chrome_args_low_ram_and_extra_js_flags(self) -> None:
         profile = Path("prof")
+        # Default Chrome launch keeps V8 Wasm memory-saver flags ON even when low_ram=False;
+        # opt out explicitly with wasm_memory_saver=False.
         std = rbb.build_chrome_args(Path("chrome.exe"), user_data_dir=profile, cdp_port=9222, headless=True)
-        self.assertFalse(any(a.startswith("--js-flags") for a in std))
+        self.assertEqual(
+            [a for a in std if a.startswith("--js-flags=")],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"],
+        )
+
+        eager = rbb.build_chrome_args(
+            Path("chrome.exe"),
+            user_data_dir=profile,
+            cdp_port=9222,
+            headless=True,
+            wasm_memory_saver=False,
+        )
+        self.assertFalse(any(a.startswith("--js-flags") for a in eager))
 
         low = rbb.build_chrome_args(
             Path("chrome.exe"),
@@ -398,7 +412,7 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
             self.assertIn("--link-jobs", wasm_step)
             self.assertEqual(wasm_step[wasm_step.index("--link-jobs") + 1], "1")
 
-            # 2) Explicit --no-low-ram disables low-RAM mode on 16 GB host
+            # 2) Explicit --no-low-ram disables low-RAM mode on 16 GB host (while keeping default V8 Wasm memory-saver ON)
             payload_off, stderr_off = run_dry(
                 "--exe", str(fx["exe"]), "--game-dir", str(fx["game_dir"]), "--shader-pack", str(v2_pack),
                 "--no-low-ram",
@@ -407,7 +421,8 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
             self.assertFalse(payload_off["low_ram"])
             self.assertIsNone(payload_off["pthread_pool_size"])
             self.assertNotIn("stream_shaders", payload_off)
-            self.assertEqual(payload_off["chrome_js_flags"], [])
+            self.assertTrue(payload_off["wasm_memory_saver"])
+            self.assertEqual(payload_off["chrome_js_flags"], list(rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS))
             self.assertNotIn("ramProfile=low", payload_off["url"])
             self.assertNotIn("[low-ram]", stderr_off)
 
@@ -628,6 +643,14 @@ class PlayLocalPs1LowRamTests(unittest.TestCase):
         proc_bad = self._run_play_local("-LowRam", "-NoLowRam", expect_ok=False)
         self.assertNotEqual(proc_bad.returncode, 0)
         self.assertIn("exclusive", proc_bad.stdout + proc_bad.stderr)
+
+        # 6) -NoWasmMemorySaver / -EagerWasmTierUp forward --no-wasm-memory-saver (omitted by default)
+        self.assertNotIn("--no-wasm-memory-saver", out_auto_64)
+        self.assertNotIn("--no-wasm-memory-saver", out_force_off)
+        out_no_wms = self._run_play_local("-NoWasmMemorySaver", PLAYGTA6_HOST_RAM_GB="64").stdout
+        self.assertIn("--no-wasm-memory-saver", out_no_wms)
+        out_eager = self._run_play_local("-EagerWasmTierUp", PLAYGTA6_HOST_RAM_GB="64").stdout
+        self.assertIn("--no-wasm-memory-saver", out_eager)
 
 
 if __name__ == "__main__":
