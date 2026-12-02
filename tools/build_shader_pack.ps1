@@ -27,7 +27,7 @@
                `boot.log` files, or run directories; extracts active shader hashes via `tools/extract_active_shader_hashes.py`
                and passes them to `pack-rdna2 --only-hashes-file`.
   -SampleTypeHints  a run's `sample_type_hints.json` (native executor or browser HUD: integer views bound as a dummy on a
-               `texture_*<f32>` slot), passed to `pack-rdna2 --sample-type-hints`: those load-only slots become
+               `texture_*<f32>` slot), passed to `pack-rdna2 --sample-type-hints`: those slots become
                `texture_*<u32|i32>` (#663). Several runs: merge them first (tools/merge_sample_type_hints.py).
                When omitted, automatically uses `work/sample_type_hints.json` if present (pass `-NoSampleTypeHints` to skip).
   -NoSampleTypeHints  skip auto-discovering `work/sample_type_hints.json` when `-SampleTypeHints` is not set.

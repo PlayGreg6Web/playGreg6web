@@ -51,8 +51,9 @@ python tools/merge_sample_type_hints.py <run dir> <run dir> ... -o H:\pg6-hints\
 
 Browser hints: add `--reflect <merge-with pack>.reflect.json`. The browser recorder keys some fragment slots without the
 128 group-0 shift and, without known shifts, names a draw's slots under both the vertex and the fragment hash; the flag
-moves those onto the pack's texture bindings and drops the rest (`reflect: kept/shifted/dropped/unknown_stage`). A hint
-on a sampled slot is still a no-op: the translator only retypes load-only textures.
+moves those onto the pack's texture bindings and drops the rest (`reflect: kept/shifted/dropped/unknown_stage`). A hinted
+sampled slot is retyped too: each sample / gather of it becomes the `textureLoad` of the texel(s) point filtering hits
+(clamp addressing, explicit LOD rounded to a mip, level 0 otherwise). Depth / compare and sampled cube slots stay `f32`.
 
 Keep real hints files out of the repo (they name the title's shader hashes).
 

@@ -916,7 +916,7 @@ pub(super) struct ProgramPlan {
     pub(super) choice_count: usize,
     pub(super) tex_dims: BTreeMap<ResourceKey, TexDim>,
     pub(super) tex_is_depth: BTreeSet<ResourceKey>,
-    /// Load-only textures declared `texture_*<u32|i32>` (from `tex_component_types`).
+    /// Textures declared `texture_*<u32|i32>` (from `tex_component_types`).
     pub(super) tex_int_types: BTreeMap<ResourceKey, MrtOutputType>,
     pub(super) samp_is_comparison: BTreeSet<ResourceKey>,
     pub(super) storage_tex_dims: BTreeMap<ResourceKey, TexDim>,

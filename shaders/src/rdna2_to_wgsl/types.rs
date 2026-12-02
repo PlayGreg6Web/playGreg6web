@@ -441,7 +441,8 @@ pub struct Rdna2TranslateOptions {
     /// Component types (`Uint`/`Sint`) of integer SRV textures keyed by their descriptor-table
     /// source `(user_sgpr, table_byte_offset)`, from the runtime's sample-type hints
     /// (`pack-rdna2 --sample-type-hints`, Refs `#663`). Such a texture is declared `texture_*<u32>` /
-    /// `<i32>` when the stage only `image_load`s it; absent keys stay `f32`.
+    /// `<i32>`; its samples / gathers become point-filtered `textureLoad`s. Depth / compare and
+    /// sampled cube textures, and absent keys, stay `f32`.
     pub tex_component_types: BTreeMap<(u32, u32), MrtOutputType>,
     /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
     /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).

@@ -6,14 +6,15 @@
 //! `(stage hash, group, binding)` that met such a view in `sample_type_hints.json`:
 //!
 //! ```json
-//! {"version": 1, "hints": [{"hash": "0x…", "stage": "compute", "group": 0, "binding": 12,
+//! {"version": 1, "hints": [{"hash": "0xâ€¦", "stage": "compute", "group": 0, "binding": 12,
 //!   "sample_type": "uint", "format": "rg32uint"}]}
 //! ```
 //!
 //! A hinted stage is translated once to learn which descriptor-table slot
 //! `(user_sgpr, table_byte_offset)` its `(group, binding)` reads, then again with that slot in
-//! [`Rdna2TranslateOptions::tex_component_types`]. Only load-only textures change type (sampled
-//! and depth textures stay `f32`), so a hint the stage cannot honor is a no-op.
+//! [`Rdna2TranslateOptions::tex_component_types`]. Loads are bitcast and samples / gathers become
+//! point-filtered loads; depth / compare and sampled cube textures stay `f32`, so a hint the stage
+//! cannot honor is a no-op.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -297,5 +298,120 @@ mod tests {
         let mut json = String::new();
         crate::rdna2_to_wgsl::write_wgsl_bindings_json(&mut json, &hinted.bindings, "");
         assert!(json.contains("\"sample_type\": \"uint\""), "{json}");
+    }
+
+    /// A compute stage that samples one SRV (table slot 0x40) with one sampler (slot 0x80)
+    /// through `sample_op` / `dim` and `image_store`s the result to a UAV (slot 0x00).
+    fn sampled_srv_program(sample_op: u8, dim: u8) -> Vec<u8> {
+        let mut words = vec![enc_sop1(0x03, 20, 4), enc_sop1(0x03, 21, 0x80)]; // s[20:21] = table
+        words.extend_from_slice(&enc_smem(0x03, 40, 10, 0x7D, 0x40, false, false)); // SRV T#
+        words.extend_from_slice(&enc_smem(0x02, 48, 10, 0x7D, 0x80, false, false)); // S#
+        words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x00, false, false)); // UAV T#
+        words.extend_from_slice(&enc_mimg(sample_op, 0xF, dim, 0, 8, 10, 12)); // sample v[8:11]
+        words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0)); // image_store v[8:11]
+        words.push(enc_sopp(0x01, 0));
+        words_to_bytes(&words)
+    }
+
+    /// Translates `bytes` plain, then with its one sampled texture hinted `uint`; returns the
+    /// plain texture kind and the hinted output.
+    fn hint_sampled_texture(bytes: &[u8]) -> (&'static str, Rdna2WgslOutput) {
+        let opts = compute_options();
+        let plain = translate_with_sample_type_hints(bytes, &opts, None).expect("translates");
+        assert!(plain.naga_validated, "WGSL:\n{}", plain.wgsl);
+        let tex = plain
+            .bindings
+            .iter()
+            .find(|b| b.kind.starts_with("texture_") && b.storage_format.is_none())
+            .expect("one sampled-texture binding");
+        let mut slots = BTreeMap::new();
+        slots.insert((tex.group, tex.binding), MrtOutputType::Uint);
+        let hinted = translate_with_sample_type_hints(bytes, &opts, Some(&slots)).unwrap();
+        assert!(hinted.naga_validated, "WGSL:\n{}", hinted.wgsl);
+        (tex.kind, hinted)
+    }
+
+    fn assert_point_loaded(out: &Rdna2WgslOutput, ty: &str, loads: usize) {
+        assert!(
+            out.wgsl.contains(&format!("{ty}<u32>")),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        assert!(!out.wgsl.contains("textureSample"), "WGSL:\n{}", out.wgsl);
+        assert!(!out.wgsl.contains("textureGather"), "WGSL:\n{}", out.wgsl);
+        assert_eq!(
+            out.wgsl.matches("textureLoad(").count(),
+            loads,
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("bitcast<vec4<f32>>"),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("textureDimensions("),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+        let tex = out
+            .bindings
+            .iter()
+            .find(|b| b.kind == ty)
+            .expect("texture binding");
+        assert_eq!(tex.sample_type, Some("uint"));
+    }
+
+    #[test]
+    fn hinted_sampled_2d_texture_becomes_uint_with_point_load() {
+        let (kind, out) = hint_sampled_texture(&sampled_srv_program(0x27, 1)); // image_sample_lz
+        assert_eq!(kind, "texture_2d");
+        assert_point_loaded(&out, "texture_2d", 1);
+        assert!(
+            !out.wgsl.contains("textureNumLevels"),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn hinted_sampled_2d_array_texture_clamps_the_layer() {
+        let (kind, out) = hint_sampled_texture(&sampled_srv_program(0x27, 5)); // 2D-array
+        assert_eq!(kind, "texture_2d_array");
+        assert_point_loaded(&out, "texture_2d_array", 1);
+        assert!(
+            out.wgsl.contains("textureNumLayers("),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn hinted_explicit_lod_sample_loads_the_rounded_clamped_mip() {
+        let (_, out) = hint_sampled_texture(&sampled_srv_program(0x24, 1)); // image_sample_l
+        assert_point_loaded(&out, "texture_2d", 1);
+        assert!(
+            out.wgsl.contains("textureNumLevels("),
+            "WGSL:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn hinted_gather_loads_the_2x2_footprint() {
+        let (_, out) = hint_sampled_texture(&sampled_srv_program(0x47, 1)); // image_gather4_lz
+        assert_point_loaded(&out, "texture_2d", 4);
+    }
+
+    #[test]
+    fn hinted_compare_sample_stays_f32() {
+        let (_, out) = hint_sampled_texture(&sampled_srv_program(0x2F, 1)); // image_sample_c_lz
+        assert!(!out.wgsl.contains("texture_2d<u32>"), "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.bindings
+                .iter()
+                .all(|b| !matches!(b.sample_type, Some("uint" | "sint")))
+        );
     }
 }

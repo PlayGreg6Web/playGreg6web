@@ -165,6 +165,180 @@ impl IrEmitter {
         }
     }
 
+    fn emit_math(
+        &mut self,
+        fun: MathFunction,
+        arg: Handle<Expression>,
+        arg1: Option<Handle<Expression>>,
+        arg2: Option<Handle<Expression>>,
+    ) -> Handle<Expression> {
+        self.emit_expr(Expression::Math {
+            fun,
+            arg,
+            arg1,
+            arg2,
+            arg3: None,
+        })
+    }
+
+    /// `floor(coord)` clamped to `[0, max_texel]` per component, as `vecN<i32>` texel coords.
+    fn clamp_texel_coord(
+        &mut self,
+        coord_f: Handle<Expression>,
+        max_texel: Handle<Expression>,
+        size: VectorSize,
+    ) -> Handle<Expression> {
+        let zero = self.lit_f32(0.0);
+        let zero_vec = self.emit_expr(Expression::Splat { size, value: zero });
+        let floored = self.emit_math(MathFunction::Floor, coord_f, None, None);
+        let upper = self.emit_math(MathFunction::Min, floored, Some(max_texel), None);
+        let clamped = self.emit_math(MathFunction::Max, upper, Some(zero_vec), None);
+        self.emit_expr(Expression::As {
+            expr: clamped,
+            kind: ScalarKind::Sint,
+            convert: Some(4),
+        })
+    }
+
+    /// WGSL cannot sample a `texture_*<u32|i32>`, so an `image_sample*` / `image_gather4*` of a
+    /// hinted integer SRV becomes the `textureLoad`(s) of the texel(s) point filtering hits:
+    /// `floor(uv * textureDimensions(level))` (gather: the 2x2 footprint at `uv * dims - 0.5`),
+    /// clamp addressing, the slice clamped to the layer count, and the mip `round(lod)` for
+    /// explicit-LOD forms (level 0 otherwise). The texels' bits land in `vec4<f32>` registers
+    /// exactly as a load of the integer format.
+    pub(super) fn int_tex_point_sample(
+        &mut self,
+        image: Handle<Expression>,
+        tex_dim: TexDim,
+        coord: Handle<Expression>,
+        array_index: Option<Handle<Expression>>,
+        explicit_lod: Option<Handle<Expression>>,
+        gather: Option<SwizzleComponent>,
+    ) -> Handle<Expression> {
+        let (size, vec_f_ty) = if tex_dim == TexDim::D3 {
+            (VectorSize::Tri, self.types.vec3_f32_ty)
+        } else {
+            (VectorSize::Bi, self.types.vec2_f32_ty)
+        };
+        let level = match explicit_lod.filter(|_| gather.is_none()) {
+            Some(lod) => {
+                let num_levels = self.emit_expr(Expression::ImageQuery {
+                    image,
+                    query: ImageQuery::NumLevels,
+                });
+                let num_levels_f = self.emit_expr(Expression::As {
+                    expr: num_levels,
+                    kind: ScalarKind::Float,
+                    convert: Some(4),
+                });
+                let one = self.lit_f32(1.0);
+                let max_level = self.emit_bin(BinaryOperator::Subtract, num_levels_f, one);
+                let half = self.lit_f32(0.5);
+                let biased = self.emit_bin(BinaryOperator::Add, lod, half);
+                let rounded = self.emit_math(MathFunction::Floor, biased, None, None);
+                let upper = self.emit_math(MathFunction::Min, rounded, Some(max_level), None);
+                let zero = self.lit_f32(0.0);
+                let clamped = self.emit_math(MathFunction::Max, upper, Some(zero), None);
+                self.emit_expr(Expression::As {
+                    expr: clamped,
+                    kind: ScalarKind::Sint,
+                    convert: Some(4),
+                })
+            }
+            None => self.lit_i32(0),
+        };
+        let array_index = array_index.map(|arr| {
+            let layers = self.emit_expr(Expression::ImageQuery {
+                image,
+                query: ImageQuery::NumLayers,
+            });
+            let layers_i = self.emit_expr(Expression::As {
+                expr: layers,
+                kind: ScalarKind::Sint,
+                convert: Some(4),
+            });
+            let one = self.lit_i32(1);
+            let last = self.emit_bin(BinaryOperator::Subtract, layers_i, one);
+            let upper = self.emit_math(MathFunction::Min, arr, Some(last), None);
+            let zero = self.lit_i32(0);
+            self.emit_math(MathFunction::Max, upper, Some(zero), None)
+        });
+        let dims_u = self.emit_expr(Expression::ImageQuery {
+            image,
+            query: ImageQuery::Size { level: Some(level) },
+        });
+        let dims_f = self.emit_expr(Expression::As {
+            expr: dims_u,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let one = self.lit_f32(1.0);
+        let one_vec = self.emit_expr(Expression::Splat { size, value: one });
+        let max_texel = self.emit_bin(BinaryOperator::Subtract, dims_f, one_vec);
+        let scaled = self.emit_bin(BinaryOperator::Multiply, coord, dims_f);
+        let load_at = |s: &mut Self, texel: Handle<Expression>| -> Handle<Expression> {
+            let loaded = s.emit_expr(Expression::ImageLoad {
+                image,
+                coordinate: texel,
+                array_index,
+                sample: None,
+                level: Some(level),
+            });
+            s.emit_expr(Expression::As {
+                expr: loaded,
+                kind: ScalarKind::Float,
+                convert: None,
+            })
+        };
+        match gather {
+            Some(comp) if tex_dim.supports_gather() => {
+                // `textureGather` tap order: (i0, j1), (i1, j1), (i1, j0), (i0, j0).
+                let half = self.lit_f32(0.5);
+                let half_vec = self.emit_expr(Expression::Splat { size, value: half });
+                let base = self.emit_bin(BinaryOperator::Subtract, scaled, half_vec);
+                let base = self.emit_math(MathFunction::Floor, base, None, None);
+                let mut taps = Vec::with_capacity(4);
+                for (dx, dy) in [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+                    let dx = self.lit_f32(dx);
+                    let dy = self.lit_f32(dy);
+                    let off = self.emit_expr(Expression::Compose {
+                        ty: vec_f_ty,
+                        components: vec![dx, dy],
+                    });
+                    let tap = self.emit_bin(BinaryOperator::Add, base, off);
+                    let texel = self.clamp_texel_coord(tap, max_texel, size);
+                    let texel_val = load_at(self, texel);
+                    taps.push(self.emit_expr(Expression::AccessIndex {
+                        base: texel_val,
+                        index: comp as u32,
+                    }));
+                }
+                self.emit_expr(Expression::Compose {
+                    ty: self.types.vec4_f32_ty,
+                    components: taps,
+                })
+            }
+            _ => {
+                let texel = self.clamp_texel_coord(scaled, max_texel, size);
+                let texel_val = load_at(self, texel);
+                match gather {
+                    // 3D gather: the selected channel of the one point-sampled texel, splatted.
+                    Some(comp) => {
+                        let ch = self.emit_expr(Expression::AccessIndex {
+                            base: texel_val,
+                            index: comp as u32,
+                        });
+                        self.emit_expr(Expression::Splat {
+                            size: VectorSize::Quad,
+                            value: ch,
+                        })
+                    }
+                    None => texel_val,
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn unpack_mimg_int_coords(
         &mut self,
@@ -1523,6 +1697,15 @@ impl IrEmitter {
                 });
                 let uv_delta = emitter.emit_bin(BinaryOperator::Divide, off_vec, safe_dims);
                 coord = emitter.emit_bin(BinaryOperator::Add, coord, uv_delta);
+            }
+
+            if emitter.int_tex_globals.contains(&tex_global)
+                && matches!(tex_dim, TexDim::D2 | TexDim::D2Array | TexDim::D3)
+            {
+                let lod = explicit_lod.filter(|_| layout.lod_off.is_some() && !layout.is_zero_lod);
+                let gather = layout.is_gather4.then(|| gather_component_from_dmask(dmask));
+                return emitter
+                    .int_tex_point_sample(image, tex_dim, coord, array_index, lod, gather);
             }
 
             let allow_implicit_deriv =

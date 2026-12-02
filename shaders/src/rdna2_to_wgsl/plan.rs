@@ -3022,8 +3022,9 @@ pub(super) fn plan_program(
     }
 
     // Integer SRVs (the runtime's sample-type hints, mapped to their table slot by the packer):
-    // `texture_*<u32|i32>` when the stage only loads them. WGSL cannot sample an integer texture,
-    // and a 3D/array load of one is fine, so only sampled and depth textures stay `f32`.
+    // `texture_*<u32|i32>`. WGSL cannot sample an integer texture, so the emitter lowers each
+    // sample / gather of one to point-filtered `textureLoad`s. Depth / compare textures and
+    // sampled cubes (no `textureLoad` on cubes) stay `f32`.
     let tex_int_types: BTreeMap<ResourceKey, MrtOutputType> = if options
         .tex_component_types
         .is_empty()
@@ -3031,8 +3032,12 @@ pub(super) fn plan_program(
         BTreeMap::new()
     } else {
         tex_has_load
-            .iter()
-            .filter(|k| !tex_has_sample.contains(k) && !tex_is_depth.contains(k))
+            .union(&tex_has_sample)
+            .filter(|k| !tex_is_depth.contains(k) && !tex_has_compare.contains(k))
+            .filter(|k| {
+                !tex_has_sample.contains(k)
+                    || !matches!(tex_dims.get(k), Some(TexDim::Cube | TexDim::CubeArray))
+            })
             .filter_map(|&k| {
                 let table_key = match k {
                     ResourceKey::Table {

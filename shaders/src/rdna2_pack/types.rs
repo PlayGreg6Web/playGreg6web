@@ -240,7 +240,7 @@ pub struct Rdna2PackOptions {
     /// Values `< 1` are clamped to `1`. Use `Some(1)` for single-threaded execution.
     pub jobs: Option<usize>,
     /// Integer texture slots the runtime recorded (`--sample-type-hints`, Refs `#663`): a hinted
-    /// stage's load-only texture at that `(group, binding)` is declared `texture_*<u32|i32>`.
+    /// stage's texture at that `(group, binding)` is declared `texture_*<u32|i32>`.
     pub sample_type_hints: super::sample_type_hints::SampleTypeHints,
 }
 
