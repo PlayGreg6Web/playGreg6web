@@ -427,6 +427,10 @@ else()
         PG6_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures")
     add_test(NAME state_bridge_tests COMMAND test_state_bridge)
 
+    add_executable(test_state_bridge_indirect_redirects tests/test_state_bridge_indirect_redirects.cpp)
+    target_link_libraries(test_state_bridge_indirect_redirects PRIVATE playgta6_core)
+    add_test(NAME test_state_bridge_indirect_redirects COMMAND test_state_bridge_indirect_redirects)
+
     add_executable(test_win32_compat ../tests/test_win32_compat.cpp)
     target_link_libraries(test_win32_compat PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_compat_tests COMMAND test_win32_compat)
