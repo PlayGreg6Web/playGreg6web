@@ -26,6 +26,7 @@
 #include "guest/audio_probes.h"
 #include "guest/browser_parity_limit.h"
 #include "guest/browser_parity_peaks.h"
+#include "guest/budget_series.h"
 #include "guest/fault_gate.h"
 #include "guest/guest_probe.h"
 #include "guest/hash_registry_scan.h"
@@ -48,6 +49,7 @@
 #include "gpu/present_samples.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_texture_census.h"
+#include "gpu/gpu_heap_probe.h"
 #include "gpu/texture_budget.h"
 #include "os/guest_heap.h"
 #include "os/memory_budget.h"
@@ -116,6 +118,7 @@ std::atomic<const char*> g_stop_fault_kind{nullptr};  // request_boot_stop_fault
 std::mutex g_stop_fault_mutex;
 std::string g_stop_fault_message;  // under g_stop_fault_mutex
 BrowserParityPeakTracker g_parity_peaks;  // browser-parity running peaks (reporting only)
+BudgetSeries g_budget_series;  // GPU memory budget time series (reporting only)
 
 #ifndef __EMSCRIPTEN__
 // Lock-free running peak of exact Chrome Wasm64 em-pthread-equivalent threads across the boot
@@ -3659,6 +3662,7 @@ std::string build_report() {
     }
 #ifndef __EMSCRIPTEN__
     o += "  \"browser_parity\": {\"peaks\": " + g_parity_peaks.json() + "},\n";
+    o += "  \"budget_series\": " + g_budget_series.json() + ",\n";
     o += "  \"wasm_threads\": " + g_wasm_thread_peaks.json() + ",\n";
     if (os::win32::park_probe_min_timeout_ms() != 0) {
         o += "  \"park_probe\": " + g_park_probe.json() + ",\n";
@@ -4122,6 +4126,7 @@ class BrowserParityMonitor {
 public:
     BrowserParityMonitor() {
         g_parity_peaks.reset();
+        g_budget_series.reset();
         g_wasm_thread_peaks.reset();
         if (const char* probe = std::getenv("PG6_PARK_PROBE"); probe != nullptr && probe[0] != '\0') {
             os::win32::set_park_probe_min_timeout_ms(static_cast<uint32_t>(std::strtoul(probe, nullptr, 0)));
@@ -4156,6 +4161,27 @@ private:
         g_wasm_thread_peaks.observe(1u + live_guest_spawned, runtime_live, exact_wasm);
     }
 
+    // One row of the budget time series: the texture budget's counters, the executor's published Dawn
+    // allocator and buffer bytes, and the GPU local usage of this sample. Reads only.
+    static void observe_budget_series(const os::HostMemorySample& mem) {
+        const gpu::TextureBudgetStats tb = gpu::texture_budget().stats();
+        gpu::GpuHeapProbe& probe = gpu::gpu_heap_probe();
+        BudgetSeriesSample row;
+        row.t_ms = elapsed_ms();
+        row.tex_used = tb.used_bytes;
+        row.tex_budget = tb.budget_bytes;
+        row.tex_pending = tb.pending_bytes;
+        row.pinned = tb.pinned_bytes;
+        row.non_evictable = tb.non_evictable_unpinned_bytes;
+        row.evictable = tb.evictable_bytes;
+        row.buffers = probe.buffer_bytes.load(std::memory_order_relaxed);
+        row.dawn_allocated = probe.dawn_allocated.load(std::memory_order_relaxed);
+        row.dawn_used = probe.dawn_used.load(std::memory_order_relaxed);
+        row.gpu_local = mem.have_gpu ? mem.gpu_local_usage : 0ULL;
+        row.lru_evictions = tb.lru_evictions;
+        g_budget_series.observe(row);
+    }
+
     void run() {
         os::name_this_thread(L"pg6-native-parity");
         std::unique_lock<std::mutex> lock(mutex_);
@@ -4176,6 +4202,7 @@ private:
             }
             const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage, exact_wasm);
             g_parity_peaks.observe(sample, elapsed_ms(), current_milestone_name());
+            observe_budget_series(mem);
             const BrowserParityBreach breach = check_browser_parity_limits(sample);
             if (breach.exceeded) {
                 os::log(breach.message);

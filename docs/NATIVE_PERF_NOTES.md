@@ -413,6 +413,11 @@ passes still shows how close it came. Warn levels in `tools/browser_parity_guard
 8 compiles in flight, texture churn > 2x. The live stop checks the four ceilings above once a second; the guard reads the finished
 report (also WebGPU validation and binding-limit errors, HTTPFS read amplification > 2x).
 
+**Budget time series (#2419).** `budget_series` in a native boot report (columns + rows, one row a second from the same monitor
+thread as the peaks, in bytes) shows how the GPU memory moves up to a stop: texture budget use / cap / pending, the pinned, non-evictable and
+evictable split, executor buffer bytes, Dawn allocator heaps allocated / used, GPU local usage, and LRU evictions since the previous row.
+Reporting only: it reads the budget's and the executor's counters and changes no budget or eviction decision.
+
 **Other open items on the same loop:** unresolved bindings (shaders side, Marc): 50,547 after #2638; #2654 (lossless per-stage binding
 compaction) landed. A cold Dawn cache adds ~9 GiB of private memory outside the live-stop window (#2629 bounds the compile burst).
 

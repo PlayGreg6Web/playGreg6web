@@ -38,6 +38,7 @@
 
 #include "abi/playgta6_abi.h"
 #include "gpu/drop_table.h"
+#include "gpu/gpu_heap_probe.h"
 #include "gpu/gpu_time.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_pending_table.h"
@@ -5170,12 +5171,28 @@ struct NativeExecutor::Impl {
         }
         playgta6::os::host_memory_set_owner_bytes(HostOwner::kReplayText, replay);
     }
+    // About once a second: Dawn's allocator heaps and the live buffer bytes for the boot report's budget time
+    // series (guest/budget_series.h), read from the monitor thread. Reporting only.
+    uint64_t probe_next_ms = 0;
+    void publish_gpu_heap_probe() {
+        const uint64_t t_ms = (now_ns() - mem_t0_ns) / 1000000ull;
+        if (t_ms < probe_next_ms || !device || lost) return;
+        probe_next_ms = t_ms + 1000;
+        const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
+        uint64_t buffer_bytes = 0;
+        for (const auto& kv : buffers) buffer_bytes += kv.second.size;
+        playgta6::gpu::GpuHeapProbe& probe = playgta6::gpu::gpu_heap_probe();
+        probe.dawn_allocated.store(am.totalAllocatedMemory, std::memory_order_relaxed);
+        probe.dawn_used.store(am.totalUsedMemory, std::memory_order_relaxed);
+        probe.buffer_bytes.store(buffer_bytes, std::memory_order_relaxed);
+    }
     void sample_memory(const char* tag = "") {
         playgta6::os::host_memory_compile_observe(compiles_in_flight());  // every frame: bursts are short
         if (trim_credit.open() && device && !lost) {  // a trim's heaps leave the counter within a few ticks
             const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
             credit_dawn_trim(am.totalAllocatedMemory, am.totalUsedMemory);
         }
+        publish_gpu_heap_probe();
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
         playgta6::os::host_memory_set_journal_bytes(journal_bytes_now());
         note_host_owners();
