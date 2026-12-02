@@ -140,6 +140,9 @@
   }
 
   function mipDim(dim, mip) {
+    if (mip >= 32) {
+      return 1;
+    }
     return Math.max(1, dim >>> mip);
   }
 
@@ -176,6 +179,9 @@
       };
     }
 
+    const dstFmtLower = typeof dstInfo.format === 'string' ? dstInfo.format.toLowerCase() : '';
+    const srcFmtLower = typeof srcInfo.format === 'string' ? srcInfo.format.toLowerCase() : '';
+
     if (
       dstInfo.dimension !== '2d' ||
       srcInfo.dimension !== '2d' ||
@@ -185,8 +191,8 @@
       srcInfo.bc3dFallback ||
       dstInfo.sampleCount !== 1 ||
       srcInfo.sampleCount !== 1 ||
-      TRANSCODE_DEPTH_STENCIL_FORMATS.has(dstInfo.format) ||
-      TRANSCODE_DEPTH_STENCIL_FORMATS.has(srcInfo.format)
+      TRANSCODE_DEPTH_STENCIL_FORMATS.has(dstFmtLower) ||
+      TRANSCODE_DEPTH_STENCIL_FORMATS.has(srcFmtLower)
     ) {
       return {
         status: 'invalid',
@@ -194,8 +200,8 @@
       };
     }
 
-    const sf = getTextureCopyFormatMetrics(srcInfo.format);
-    const df = getTextureCopyFormatMetrics(dstInfo.format);
+    const sf = getTextureCopyFormatMetrics(srcFmtLower);
+    const df = getTextureCopyFormatMetrics(dstFmtLower);
     if (
       !sf ||
       !df ||
@@ -396,30 +402,39 @@
       if (!device || typeof device.createBuffer !== 'function') {
         throw new Error('device lacks createBuffer');
       }
+      if (typeof requiredBytes !== 'number' || !Number.isFinite(requiredBytes) || requiredBytes <= 0) {
+        throw new RangeError(
+          `TextureCopyTranscodeScratchPool.acquire: requiredBytes must be a positive finite number, got ${requiredBytes}`
+        );
+      }
       const need = alignUp(Math.max(TRANSCODE_BYTES_PER_ROW_ALIGNMENT, Math.ceil(requiredBytes)), 4);
       if (this._device !== null && this._device !== device) {
         this.reset();
       }
       this._device = device;
 
-      // Best-fit search across bounded entries (zero allocations).
+      // Best-fit search across bounded entries (zero allocations), pruning any externally destroyed buffer.
       const entries = this._entries;
-      let bestIdx = -1;
+      let bestEntry = null;
       let bestSize = Infinity;
-      for (let i = 0; i < entries.length; i += 1) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i];
+        if (!entry.buffer || entry.buffer.destroyed === true) {
+          this._totalBytes -= entry.size;
+          entries.splice(i, 1);
+          continue;
+        }
         if (entry.size >= need && entry.size < bestSize) {
-          bestIdx = i;
+          bestEntry = entry;
           bestSize = entry.size;
         }
       }
 
-      if (bestIdx >= 0) {
-        const hit = entries[bestIdx];
-        hit.lastUsedSeq = ++this._seq;
+      if (bestEntry !== null) {
+        bestEntry.lastUsedSeq = ++this._seq;
         this._hits += 1;
-        this._acquireResult.buffer = hit.buffer;
-        this._acquireResult.size = hit.size;
+        this._acquireResult.buffer = bestEntry.buffer;
+        this._acquireResult.size = bestEntry.size;
         this._acquireResult.pooled = true;
         return this._acquireResult;
       }
@@ -563,11 +578,29 @@
       pooled = false;
     }
 
+    if (
+      !Number.isInteger(copyParams.bytesPerRow) ||
+      copyParams.bytesPerRow <= 0 ||
+      copyParams.bytesPerRow % TRANSCODE_BYTES_PER_ROW_ALIGNMENT !== 0
+    ) {
+      throw new RangeError(
+        `encodeTextureCopyTranscodeOnEncoder: bytesPerRow must be a positive multiple of ${TRANSCODE_BYTES_PER_ROW_ALIGNMENT}, got ${copyParams.bytesPerRow}`
+      );
+    }
+    const effectiveRowsPerImage =
+      Number.isInteger(copyParams.rowsPerImage) && copyParams.rowsPerImage > 0
+        ? copyParams.rowsPerImage
+        : 1;
+    const effectiveDepthOrLayers =
+      Number.isInteger(copyParams.depthOrArrayLayers) && copyParams.depthOrArrayLayers > 0
+        ? copyParams.depthOrArrayLayers
+        : 1;
+
     const bufCopy = {
       buffer: scratchBuffer,
       offset: 0,
       bytesPerRow: copyParams.bytesPerRow,
-      rowsPerImage: copyParams.rowsPerImage,
+      rowsPerImage: effectiveRowsPerImage,
     };
 
     encoder.copyTextureToBuffer(
@@ -581,7 +614,7 @@
       {
         width: copyParams.width,
         height: copyParams.height,
-        depthOrArrayLayers: copyParams.depthOrArrayLayers,
+        depthOrArrayLayers: effectiveDepthOrLayers,
       }
     );
 
@@ -596,7 +629,7 @@
       {
         width: copyParams.dstWidth,
         height: copyParams.dstHeight,
-        depthOrArrayLayers: copyParams.depthOrArrayLayers,
+        depthOrArrayLayers: effectiveDepthOrLayers,
       }
     );
 

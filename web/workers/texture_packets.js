@@ -93,6 +93,8 @@
   const BC_SLICED_3D_FEATURE = 'texture-compression-bc-sliced-3d';
   const BGRA8_STORAGE_FEATURE = 'bgra8unorm-storage';
   const RG11B10_RENDERABLE_FEATURE = 'rg11b10ufloat-renderable';
+  const TEXTURE_FORMATS_TIER1_FEATURE = 'texture-formats-tier1';
+  const CHROMIUM_UNORM16_FEATURE = 'chromium-experimental-unorm16-texture-formats';
   const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
   const GPU_TEXTURE_USAGE_STORAGE_BINDING = 0x08;
   const GPU_TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
@@ -506,15 +508,8 @@
     );
   }
 
-  function formatSupportsStorageBinding(format, device) {
-    if (typeof format !== 'string' || !format) {
-      return false;
-    }
-    if (
-      format.endsWith('-srgb') ||
-      isBcCompressedFormat(format) ||
-      isDepthOrStencilFormat(format) ||
-      format === 'rgb9e5ufloat' ||
+  function isTier1StorageFormat(format) {
+    return (
       format === 'rg11b10ufloat' ||
       format === 'rgb10a2unorm' ||
       format === 'rgb10a2uint' ||
@@ -538,8 +533,31 @@
       format === 'rg16float' ||
       format === 'rgba16unorm' ||
       format === 'rgba16snorm'
+    );
+  }
+
+  function isUnorm16Format(format) {
+    return format === 'r16unorm' || format === 'rg16unorm' || format === 'rgba16unorm';
+  }
+
+  function isSnorm16Format(format) {
+    return format === 'r16snorm' || format === 'rg16snorm' || format === 'rgba16snorm';
+  }
+
+  function formatSupportsStorageBinding(format, device) {
+    if (typeof format !== 'string' || !format) {
+      return false;
+    }
+    if (
+      format.endsWith('-srgb') ||
+      isBcCompressedFormat(format) ||
+      isDepthOrStencilFormat(format) ||
+      format === 'rgb9e5ufloat'
     ) {
       return false;
+    }
+    if (isTier1StorageFormat(format)) {
+      return Boolean(device && device.features && deviceHasFeature(device, TEXTURE_FORMATS_TIER1_FEATURE));
     }
     if (format === 'bgra8unorm') {
       return device && device.features ? deviceHasFeature(device, BGRA8_STORAGE_FEATURE) : true;
@@ -556,12 +574,18 @@
       format === 'rgb9e5ufloat' ||
       format === 'r8snorm' ||
       format === 'rg8snorm' ||
-      format === 'rgba8snorm' ||
-      format === 'r16snorm' ||
-      format === 'rg16snorm' ||
-      format === 'rgba16snorm'
+      format === 'rgba8snorm'
     ) {
       return false;
+    }
+    if (isSnorm16Format(format)) {
+      return Boolean(device && device.features && deviceHasFeature(device, TEXTURE_FORMATS_TIER1_FEATURE));
+    }
+    if (isUnorm16Format(format)) {
+      return device && device.features
+        ? deviceHasFeature(device, TEXTURE_FORMATS_TIER1_FEATURE) ||
+            deviceHasFeature(device, CHROMIUM_UNORM16_FEATURE)
+        : true;
     }
     if (format === 'rg11b10ufloat') {
       return device && device.features ? deviceHasFeature(device, RG11B10_RENDERABLE_FEATURE) : true;
@@ -576,6 +600,7 @@
     if (
       format === 'r32uint' ||
       format === 'r32sint' ||
+      format === 'r32float' ||
       format === 'rg32uint' ||
       format === 'rg32sint' ||
       format === 'rg32float' ||
@@ -584,6 +609,11 @@
       format === 'rgba32float'
     ) {
       return false;
+    }
+    if (isUnorm16Format(format) || isSnorm16Format(format)) {
+      return device && device.features
+        ? deviceHasFeature(device, TEXTURE_FORMATS_TIER1_FEATURE)
+        : true;
     }
     return true;
   }
@@ -1195,14 +1225,13 @@
       return;
     }
 
-    const lastRowIndex = totalRows - 1;
     if (bytesPerRow <= 64) {
       for (let row = 0; row < totalRows; row += 1) {
         const relSrc = row * bytesPerRow;
         const srcOffset = srcBaseOffset + relSrc;
         const dstOffset = row * alignedBytesPerRow;
         const copyLen =
-          row === lastRowIndex ? Math.min(bytesPerRow, Math.max(0, srcLen - relSrc)) : bytesPerRow;
+          relSrc >= srcLen ? 0 : relSrc + bytesPerRow <= srcLen ? bytesPerRow : srcLen - relSrc;
         for (let i = 0; i < copyLen; i += 1) {
           dst[dstOffset + i] = srcBytes[srcOffset + i];
         }
@@ -1235,14 +1264,13 @@
           ? dstU32
           : new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >>> 2);
       const dstWordBase = dU32.byteOffset === dst.byteOffset ? 0 : dst.byteOffset >>> 2;
-      const srcRowWords = bytesPerRow >>> 2;
       const dstRowWords = alignedBytesPerRow >>> 2;
 
       for (let row = 0; row < totalRows; row += 1) {
         const relSrc = row * bytesPerRow;
         const dstOffset = row * alignedBytesPerRow;
         const copyLen =
-          row === lastRowIndex ? Math.min(bytesPerRow, Math.max(0, srcLen - relSrc)) : bytesPerRow;
+          relSrc >= srcLen ? 0 : relSrc + bytesPerRow <= srcLen ? bytesPerRow : srcLen - relSrc;
         const copyWords = copyLen >>> 2;
         const sBase = srcWordBase + (relSrc >>> 2);
         const dBase = dstWordBase + row * dstRowWords;
@@ -1276,7 +1304,7 @@
       const srcOffset = srcBaseOffset + relSrc;
       const dstOffset = row * alignedBytesPerRow;
       const copyLen =
-        row === lastRowIndex ? Math.min(bytesPerRow, Math.max(0, srcLen - relSrc)) : bytesPerRow;
+        relSrc >= srcLen ? 0 : relSrc + bytesPerRow <= srcLen ? bytesPerRow : srcLen - relSrc;
       if (copyLen > 0) {
         dst.set(srcBytes.subarray(srcOffset, srcOffset + copyLen), dstOffset);
       }
@@ -1341,6 +1369,12 @@
       scratchOrOptions.lastRowBytes > 0
         ? Math.min(bytesPerRow, scratchOrOptions.lastRowBytes)
         : bytesPerRow;
+    const optRowsInSlice =
+      isOptsObj &&
+      Number.isInteger(scratchOrOptions.rowsInSlice) &&
+      scratchOrOptions.rowsInSlice > 0
+        ? Math.min(rowCount, scratchOrOptions.rowsInSlice)
+        : rowCount;
 
     if (totalRows === 0) {
       if (outTarget !== null) {
@@ -1365,7 +1399,13 @@
     }
 
     const fullSrcBytes = bytesPerRow * totalRows;
-    const minRequiredSrcBytes = (totalRows - 1) * bytesPerRow + optLastRowBytes;
+    const minRequiredSrcBytes = calcMinTexelCopyBytes(
+      bytesPerRow,
+      rowCount,
+      optRowsInSlice,
+      depthOrLayers,
+      optLastRowBytes
+    );
     if (src.byteLength < minRequiredSrcBytes) {
       throw new RangeError(
         `repackRowsTo256: srcBytes too small (${src.byteLength} bytes; need at least ${minRequiredSrcBytes} bytes for ${totalRows} rows of ${bytesPerRow} bytes)`
@@ -3119,7 +3159,8 @@
       bytesPerRow,
       rowCount,
       depthOrLayers,
-      lastRowBytes
+      lastRowBytes,
+      rowsInSlice = rowCount
     ) {
       const totalRows = rowCount * depthOrLayers;
       const alignedBytesPerRow = alignBytesPerRow256(bytesPerRow);
@@ -3141,8 +3182,18 @@
         Number.isInteger(lastRowBytes) && lastRowBytes > 0
           ? Math.min(bytesPerRow, lastRowBytes)
           : bytesPerRow;
+      const effRowsInSlice =
+        Number.isInteger(rowsInSlice) && rowsInSlice > 0
+          ? Math.min(rowCount, rowsInSlice)
+          : rowCount;
       const fullSrcBytes = bytesPerRow * totalRows;
-      const minRequiredSrcBytes = (totalRows - 1) * bytesPerRow + effLastRowBytes;
+      const minRequiredSrcBytes = calcMinTexelCopyBytes(
+        bytesPerRow,
+        rowCount,
+        effRowsInSlice,
+        depthOrLayers,
+        effLastRowBytes
+      );
       if (srcLen < minRequiredSrcBytes) {
         throw new RangeError(
           `repackRowsTo256: srcBytes too small (${srcLen} bytes; need at least ${minRequiredSrcBytes} bytes for ${totalRows} rows of ${bytesPerRow} bytes)`
@@ -3227,7 +3278,8 @@
       bytesPerRow,
       rowCount,
       depthOrLayers = 1,
-      lastRowBytes = bytesPerRow
+      lastRowBytes = bytesPerRow,
+      rowsInSlice = rowCount
     ) {
       const src = toUint8Array(srcBytes, 'repackRowsTo256');
       if (!Number.isInteger(bytesPerRow) || bytesPerRow < 1) {
@@ -3254,7 +3306,8 @@
         bytesPerRow,
         rowCount,
         depthOrLayers,
-        lastRowBytes
+        lastRowBytes,
+        rowsInSlice
       );
     }
 
@@ -3857,10 +3910,45 @@
         effH = clamped.height;
         effD = clamped.depthOrArrayLayers;
 
-        if (effD === 1 && layoutRowsPerImage !== undefined) {
-          const bh = blockInfo && blockInfo.isCompressed ? blockInfo.blockHeight : 1;
-          const clampedBlocksY = Math.ceil(effH / bh);
-          if (layoutRowsPerImage > clampedBlocksY) {
+        const bh = blockInfo && blockInfo.isCompressed ? blockInfo.blockHeight : 1;
+        const clampedBlocksY = Math.ceil(effH / bh);
+        if (effD === 1) {
+          if (layoutRowsPerImage !== undefined && layoutRowsPerImage > clampedBlocksY) {
+            layoutRowsPerImage = clampedBlocksY;
+          }
+        } else {
+          // WebGPU §19.2 / §22.5.1 requires rowsPerImage >= copyHeightInBlocks whenever depthOrArrayLayers > 1.
+          if (!Number.isInteger(layoutRowsPerImage) || layoutRowsPerImage <= 0) {
+            layoutRowsPerImage = clampedBlocksY;
+          } else if (
+            blockInfo &&
+            blockInfo.isCompressed &&
+            layoutRowsPerImage === rawH &&
+            layoutRowsPerImage > clampedBlocksY &&
+            layoutBytesPerRow > 0
+          ) {
+            const bw = blockInfo.blockWidth;
+            const blocksX = Math.ceil(effW / bw);
+            const minRowBytes = blocksX * blockInfo.bytesPerBlock;
+            const availBytes =
+              data && typeof data.byteLength === 'number'
+                ? Math.max(0, data.byteLength - layoutOffset)
+                : 0;
+            const minBlocksBytes = calcMinTexelCopyBytes(
+              layoutBytesPerRow,
+              clampedBlocksY,
+              clampedBlocksY,
+              effD,
+              minRowBytes
+            );
+            if (
+              availBytes < layoutBytesPerRow * layoutRowsPerImage * effD &&
+              availBytes >= minBlocksBytes
+            ) {
+              layoutRowsPerImage = clampedBlocksY;
+            }
+          }
+          if (layoutRowsPerImage < clampedBlocksY) {
             layoutRowsPerImage = clampedBlocksY;
           }
         }
@@ -4496,7 +4584,8 @@
           rawBytesPerRow,
           rowsPerImage,
           effD,
-          tightLastRowBytes
+          tightLastRowBytes,
+          blocksY
         );
         if (packed.repacked) {
           this.stats.rowPitchRepackCount += 1;
@@ -4682,7 +4771,7 @@
           srcBuffer,
           srcOffset,
           srcBytesPerRow,
-          srcRowsPerImage !== undefined ? rowsPerImage : undefined
+          srcRowsPerImage !== undefined || effD > 1 ? rowsPerImage : undefined
         );
         const reusedDest = this._fillCopyTexture(
           dstTexture,
@@ -4749,8 +4838,11 @@
             : Infinity;
         for (let row = 0; row < totalRows; row += 1) {
           const rowSrcOff = srcOffset + row * rawBytesPerRow;
+          if (rowSrcOff >= srcBufSize) {
+            break;
+          }
           let copySize = rawBytesPerRow;
-          if (row === totalRows - 1 && rowSrcOff + copySize > srcBufSize) {
+          if (rowSrcOff + copySize > srcBufSize) {
             const avail = Math.max(0, srcBufSize - rowSrcOff);
             copySize = Math.floor(avail / 4) * 4;
           }
@@ -4958,6 +5050,18 @@
         );
         return;
       }
+      if (
+        !isCompressed &&
+        blockInfo &&
+        effectiveBytesPerRow > 0 &&
+        (clampedBlocksY > 1 || effDepth > 1) &&
+        effectiveBytesPerRow < clampedBlocksX * blockInfo.bytesPerBlock
+      ) {
+        this._error(
+          `WriteTexture ${textureId}: bytesPerRow ${effectiveBytesPerRow} < row bytes ${clampedBlocksX * blockInfo.bytesPerBlock}`
+        );
+        return;
+      }
 
       const isRowAligned256 =
         effectiveBytesPerRow > 0 &&
@@ -5028,7 +5132,8 @@
               effectiveBytesPerRow,
               effectiveRowsPerImage,
               effDepth,
-              tightLastRowBytes
+              tightLastRowBytes,
+              clampedBlocksY
             );
             if (packed.repacked) {
               this.stats.rowPitchRepackCount += 1;
@@ -5159,10 +5264,15 @@
           effectiveDescriptor.format = fallbackFormat;
         }
         if (Array.isArray(descriptor.viewFormats)) {
+          const fallbackSibling = getSrgbSiblingFormat(fallbackFormat);
           const filteredViewFormats = [];
           for (let i = 0; i < descriptor.viewFormats.length; i += 1) {
             const vf = descriptor.viewFormats[i];
-            if (!isBcCompressedFormat(vf)) {
+            if (
+              typeof vf === 'string' &&
+              (vf === fallbackFormat || (fallbackSibling !== null && vf === fallbackSibling)) &&
+              !filteredViewFormats.includes(vf)
+            ) {
               filteredViewFormats.push(vf);
             }
           }
@@ -5174,15 +5284,18 @@
         }
       }
 
-      // Sanitize usage before resolving viewFormats so STORAGE_BINDING compatibility is exact
-      // (WebGPU forbids `-srgb` entries in `viewFormats` when STORAGE_BINDING is present), and
-      // include COPY_SRC on every created texture so CopyTexture (opcode 62) can copy from any texture.
+      // Sanitize usage & sampleCount before resolving viewFormats so STORAGE_BINDING compatibility
+      // is exact (WebGPU forbids `-srgb` entries in `viewFormats` when STORAGE_BINDING is present,
+      // and forbids MSAA on non-multisampleable formats or with STORAGE_BINDING), and include
+      // COPY_SRC on every created texture so CopyTexture (opcode 62) can copy from any texture.
       if (
         effectiveDescriptor &&
         typeof effectiveDescriptor.format === 'string' &&
         typeof effectiveDescriptor.usage === 'number'
       ) {
         let sanitizedUsage = (effectiveDescriptor.usage >>> 0) | GPU_TEXTURE_USAGE_COPY_SRC;
+        let sanitizedSamples =
+          effectiveDescriptor.sampleCount !== undefined ? effectiveDescriptor.sampleCount : 1;
         const fmt = effectiveDescriptor.format;
         const dev = p && p.device ? p.device : null;
         if (
@@ -5197,16 +5310,45 @@
         ) {
           sanitizedUsage &= ~GPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
         }
-        if (sanitizedUsage !== effectiveDescriptor.usage) {
+        if (sanitizedSamples > 1) {
+          const dim = effectiveDescriptor.dimension || '2d';
+          const mips = effectiveDescriptor.mipLevelCount || 1;
+          const layers =
+            effectiveDescriptor.size && effectiveDescriptor.size.depthOrArrayLayers !== undefined
+              ? effectiveDescriptor.size.depthOrArrayLayers
+              : 1;
+          if (dim !== '2d' || mips > 1 || layers > 1) {
+            sanitizedSamples = 1;
+          } else if (isBcCompressedFormat(fmt)) {
+            const label = isV2 ? 'CreateTexture2' : 'CreateTexture';
+            this._error(`${label} ${id}: format ${fmt} is not multisampleable`);
+            return;
+          } else if (!formatSupportsMultisample(fmt, dev)) {
+            sanitizedSamples = 1;
+          } else {
+            sanitizedUsage |= GPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
+            sanitizedUsage &= ~GPU_TEXTURE_USAGE_STORAGE_BINDING;
+          }
+        }
+        const samplesChanged =
+          effectiveDescriptor.sampleCount !== undefined &&
+          sanitizedSamples !== effectiveDescriptor.sampleCount;
+        if (sanitizedUsage !== effectiveDescriptor.usage || samplesChanged) {
           if (!canMutateDescriptor) {
             effectiveDescriptor = {
               ...effectiveDescriptor,
               size: effectiveDescriptor.size ? { ...effectiveDescriptor.size } : effectiveDescriptor.size,
               usage: sanitizedUsage,
             };
+            if (samplesChanged) {
+              effectiveDescriptor.sampleCount = sanitizedSamples;
+            }
             canMutateDescriptor = true;
           } else {
             effectiveDescriptor.usage = sanitizedUsage;
+            if (samplesChanged) {
+              effectiveDescriptor.sampleCount = sanitizedSamples;
+            }
           }
         }
       }
