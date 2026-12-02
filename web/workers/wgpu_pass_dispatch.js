@@ -2572,6 +2572,12 @@
       const ps = processor._presentState;
       if (ps.activePassKind === 'render' && ps.activePass) return ps.activePass;
       processor._endPresentActivePass();
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.refreshPendingTwins === 'function'
+      ) {
+        processor._textureTwins.refreshPendingTwins(ps.encoder);
+      }
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);
       let attachment;
       let passDesc;
@@ -2636,6 +2642,12 @@
       const ps = processor._presentState;
       if (ps.activePassKind === 'compute' && ps.activePass) return ps.activePass;
       processor._endPresentActivePass();
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.refreshPendingTwins === 'function'
+      ) {
+        processor._textureTwins.refreshPendingTwins(ps.encoder);
+      }
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);
       let pass = null;
       if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
@@ -2681,6 +2693,10 @@
     beginExtensionRenderPass(processor, descriptor) {
       const ps = processor._presentState;
       processor._endPresentActivePass();
+      const twins = processor._textureTwins || null;
+      if (twins && typeof twins.refreshPendingTwins === 'function') {
+        twins.refreshPendingTwins(ps.encoder);
+      }
       let appliedScratchTsWrites = false;
       if (
         ps.timerSupported &&
@@ -2717,6 +2733,28 @@
       ps.activePass = pass;
       ps.activePassKind = 'render';
       ps.renderPassOpened = true;
+      if (twins && descriptor && typeof twins.hasAnyTwins === 'function' && twins.hasAnyTwins()) {
+        const colors = descriptor.colorAttachments;
+        if (Array.isArray(colors)) {
+          for (let i = 0; i < colors.length; i += 1) {
+            const att = colors[i];
+            if (!att || !att.view) continue;
+            if (Number.isInteger(att.textureId) && att.textureId > 0) {
+              twins.markTextureWritten(att.textureId);
+            } else if (att.view.texture && typeof twins.markTextureObjectWritten === 'function') {
+              twins.markTextureObjectWritten(att.view.texture);
+            }
+          }
+        }
+        const ds = descriptor.depthStencilAttachment;
+        if (ds && ds.view && !ds.depthReadOnly && ds.depthLoadOp !== undefined) {
+          if (Number.isInteger(ds.textureId) && ds.textureId > 0) {
+            twins.markTextureWritten(ds.textureId);
+          } else if (ds.view.texture && typeof twins.markTextureObjectWritten === 'function') {
+            twins.markTextureObjectWritten(ds.view.texture);
+          }
+        }
+      }
       processor._resetActivePassState();
       return ps.activePass;
     }

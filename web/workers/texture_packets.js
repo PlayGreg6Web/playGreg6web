@@ -3637,6 +3637,17 @@
      * textures copy through the bounded reusable scratch buffer without giant
      * transient allocations.
      */
+    _markTwinWritten(textureId, texture) {
+      const p = this.processor;
+      const twins = p && p._textureTwins;
+      if (!twins) return;
+      if (Number.isInteger(textureId) && textureId > 0 && typeof twins.markTextureWritten === 'function') {
+        twins.markTextureWritten(textureId);
+      } else if (texture && typeof twins.markTextureObjectWritten === 'function') {
+        twins.markTextureObjectWritten(texture);
+      }
+    }
+
     _dispatchDirectWriteTexture(
       queue,
       texture,
@@ -4133,6 +4144,7 @@
         hasSize,
         size
       );
+      this._markTwinWritten(textureId, texture);
 
       if (outTarget !== null) {
         outTarget.uploaded = true;
@@ -4785,6 +4797,7 @@
           const packedBpr = packed.bytesPerRow;
           packed.data = null;
           p.stagingPool.stageTextureUpload(encoder, dstTexture, packedData, stageLayout);
+          this._markTwinWritten(0, dstTexture);
           if (p._pendingEncoder && encoder === p._pendingEncoder) {
             this._recordPendingStagedTexture(encoder, dstTexture);
           }
@@ -4834,6 +4847,7 @@
           );
           const reusedSize = this._fillCopySize(effW, effH, effD);
           encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
+          this._markTwinWritten(0, dstTexture);
           this.stats.reusedDescriptorCount += 1;
           this._recordUploadCount();
           this._recordUploadBytes(packedLen);
@@ -4902,6 +4916,7 @@
         );
         const reusedSize = this._fillCopySize(effW, effH, effD);
         encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
+        this._markTwinWritten(0, dstTexture);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         this._recordUploadBytes(packedLen);
@@ -4943,6 +4958,7 @@
         );
         const reusedSize = this._fillCopySize(effW, effH, effD);
         encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
+        this._markTwinWritten(0, dstTexture);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         if (rawBytesPerRow > 0) {
@@ -5032,6 +5048,7 @@
         );
         const reusedSize = this._fillCopySize(effW, effH, effD);
         encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
+        this._markTwinWritten(0, dstTexture);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         this.stats.rowPitchRepackCount += 1;
@@ -5253,6 +5270,7 @@
           copyHeight,
           effDepth
         );
+        this._markTwinWritten(textureId, texture);
         return;
       }
 
@@ -5324,6 +5342,7 @@
             p.stagingPool.stageTextureUpload(encoder, texture, packedData, stageLayout);
             p._hasPendingUploadCommands = true;
             this._recordPendingStagedTexture(encoder, texture);
+            this._markTwinWritten(textureId, texture);
             this.stats.reusedDescriptorCount += 1;
             this._recordUploadCount();
             this._recordUploadBytes(packedLen);
@@ -5371,6 +5390,7 @@
         copyHeight,
         effDepth
       );
+      this._markTwinWritten(textureId, texture);
     }
 
     _create(id, descriptor, isV2 = true) {

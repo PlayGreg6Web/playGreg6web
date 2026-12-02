@@ -570,6 +570,15 @@ class SetBindGroup2Command {
     if (h && isElidablePass) {
       h._recordPassBindGroup(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets, ctl.passKind);
     }
+    const writableTexIds = this.bindGroupDesc && this.bindGroupDesc.writableStorageTexIds;
+    if (writableTexIds && h) {
+      const twins = h._textureTwins || (h.processor && h.processor._textureTwins) || null;
+      if (twins && typeof twins.markTextureWritten === 'function') {
+        for (let i = 0; i < writableTexIds.length; i += 1) {
+          twins.markTextureWritten(writableTexIds[i]);
+        }
+      }
+    }
   }
 }
 
@@ -601,6 +610,18 @@ class RemappedSetBindGroupCommand {
     ctl.pass.setBindGroup(0, this.bindGroup);
     if (h && isElidablePass) {
       h._recordPassBindGroup(ctl.pass, 0, this.bindGroup, null, ctl.passKind);
+    }
+    if (h && this.bindGroupId > 0) {
+      const twins = h._textureTwins || (h.processor && h.processor._textureTwins) || null;
+      if (twins && typeof twins.hasAnyTwins === 'function' && twins.hasAnyTwins()) {
+        const bgDesc = h.bindGroupDescriptors ? h.bindGroupDescriptors.get(this.bindGroupId) : null;
+        const writableTexIds = bgDesc && bgDesc.writableStorageTexIds;
+        if (writableTexIds) {
+          for (let i = 0; i < writableTexIds.length; i += 1) {
+            twins.markTextureWritten(writableTexIds[i]);
+          }
+        }
+      }
     }
   }
 }
@@ -668,6 +689,11 @@ class BeginRenderPassCommand {
       }
     }
     const hasDepthStencil = Boolean(desc.depthStencilAttachment && desc.depthStencilAttachment.view);
+    const hasWritableDepth = Boolean(
+      hasDepthStencil &&
+        !desc.depthStencilAttachment.depthReadOnly &&
+        desc.depthStencilAttachment.depthLoadOp !== undefined
+    );
     if (!hasColor && !hasDepthStencil) {
       if (desc === h._scratchRpDescriptor) {
         h._clearScratchRenderPassDescriptor();
@@ -682,9 +708,30 @@ class BeginRenderPassCommand {
       );
       return;
     }
+    const twins = h._textureTwins || (h.processor && h.processor._textureTwins) || null;
+    const trackTwinWrites = Boolean(
+      twins &&
+        typeof twins.markTextureWritten === 'function' &&
+        (typeof twins.hasAnyTwins !== 'function' || twins.hasAnyTwins())
+    );
     let pass = null;
     try {
       pass = ctl.beginRenderPass(desc);
+      if (pass && trackTwinWrites) {
+        const decodedColors = this._decoded && this._decoded.colors;
+        if (Array.isArray(decodedColors) && Array.isArray(colorAtts)) {
+          for (let i = 0; i < decodedColors.length; i += 1) {
+            const dc = decodedColors[i];
+            if (dc && dc.textureId && dc.textureId !== SWAPCHAIN_TEXTURE_ID && colorAtts[i] && colorAtts[i].view) {
+              twins.markTextureWritten(dc.textureId);
+            }
+          }
+        }
+        const decodedDs = this._decoded && this._decoded.depthStencil;
+        if (hasWritableDepth && decodedDs && decodedDs.textureId && decodedDs.textureId !== SWAPCHAIN_TEXTURE_ID) {
+          twins.markTextureWritten(decodedDs.textureId);
+        }
+      }
     } finally {
       if (desc === h._scratchRpDescriptor) {
         h._clearScratchRenderPassDescriptor();
@@ -752,6 +799,12 @@ class RenderStatePackets {
     // W167/W186: optional pipelineCache override (falls back to processor.pipelineCache).
     this.pipelineCache =
       options.pipelineCache && typeof options.pipelineCache === 'object' ? options.pipelineCache : null;
+    this._textureTwins =
+      options.textureTwins && typeof options.textureTwins === 'object'
+        ? options.textureTwins
+        : processor && processor._textureTwins && typeof processor._textureTwins === 'object'
+          ? processor._textureTwins
+          : null;
     // W163/W186: optional textureFormats / resolveStorageCompatibleFormat override.
     this._textureFormatsOptions =
       typeof options.resolveStorageCompatibleFormat === 'function' ||

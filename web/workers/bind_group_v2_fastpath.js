@@ -384,6 +384,7 @@
       bufferObj: undefined,
       boundResource: undefined,
       entryUsedDummy: undefined,
+      isTwinView: undefined,
     };
   }
 

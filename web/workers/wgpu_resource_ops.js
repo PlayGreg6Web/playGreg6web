@@ -1366,6 +1366,12 @@
             typeof pc.encoder.copyBufferToTexture === 'function'
           ) {
             pc.encoder.copyBufferToTexture(copySrc, copyDst, copySize);
+            if (
+              processor._textureTwins &&
+              typeof processor._textureTwins.markTextureObjectWritten === 'function'
+            ) {
+              processor._textureTwins.markTextureObjectWritten(texture);
+            }
           }
         },
       });
@@ -3397,6 +3403,12 @@
         typeof processor._textureClearTracker.deleteTexture === 'function'
       ) {
         processor._textureClearTracker.deleteTexture(id);
+      }
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.destroyTexture === 'function'
+      ) {
+        processor._textureTwins.destroyTexture(id);
       }
       this._cleanupOptionalTextureTwins(processor, id);
       if (destroyedAny) {
@@ -6047,6 +6059,12 @@
       params.bytesPerRow = bytesPerRow;
       params.rowsPerImage = rowsPerImage;
       processor._stagingHelper.writeTexture(processor, texture, textureId, data, params);
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.markTextureWritten === 'function'
+      ) {
+        processor._textureTwins.markTextureWritten(textureId);
+      }
     }
 
     getGpuDetilerApi(processor) {
@@ -6679,6 +6697,12 @@
       const result = processor._clearTextureById(textureId);
       if (result.status === 'invalid' && result.error) {
         processor._recordOpValidationError('ClearTexture', result.error);
+      } else if (
+        result.status === 'cleared' &&
+        processor._textureTwins &&
+        typeof processor._textureTwins.markTextureWritten === 'function'
+      ) {
+        processor._textureTwins.markTextureWritten(textureId);
       }
     }
 
@@ -6794,7 +6818,7 @@
           }
           scratchPool = processor._transcodeScratchPool || null;
         }
-        return transcodeApi.encodeTextureCopyTranscodeOnEncoder(
+        const res = transcodeApi.encodeTextureCopyTranscodeOnEncoder(
           encoder,
           device,
           copyParams,
@@ -6803,6 +6827,14 @@
             ? (buf, bytes) => this._deferTranscodeScratchDestroy(processor, buf, bytes)
             : null
         );
+        if (processor && processor._textureTwins) {
+          if (Number.isInteger(copyParams.dstTextureId) && copyParams.dstTextureId > 0) {
+            processor._textureTwins.markTextureWritten(copyParams.dstTextureId);
+          } else if (copyParams.dstTexture) {
+            processor._textureTwins.markTextureObjectWritten(copyParams.dstTexture);
+          }
+        }
+        return res;
       }
       if (!encoder || typeof encoder.copyTextureToTexture !== 'function') {
         throw new Error('encoder lacks copyTextureToTexture');
@@ -6826,6 +6858,13 @@
           depthOrArrayLayers: copyParams.depthOrArrayLayers,
         }
       );
+      if (processor && processor._textureTwins) {
+        if (Number.isInteger(copyParams.dstTextureId) && copyParams.dstTextureId > 0) {
+          processor._textureTwins.markTextureWritten(copyParams.dstTextureId);
+        } else if (copyParams.dstTexture) {
+          processor._textureTwins.markTextureObjectWritten(copyParams.dstTexture);
+        }
+      }
     }
 
     /**
@@ -6929,6 +6968,7 @@
           transcode: true,
           srcTexture: srcInfo.texture,
           dstTexture: dstInfo.texture,
+          dstTextureId: dstId,
           srcMip,
           dstMip,
           srcX,
@@ -7082,6 +7122,7 @@
         copyParams = {
           srcTexture: srcInfo.texture,
           dstTexture: dstInfo.texture,
+          dstTextureId: dstId,
           srcMip,
           dstMip,
           srcX,

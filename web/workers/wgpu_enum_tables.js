@@ -244,6 +244,11 @@
     new Set(['r32float', 'rg32float', 'rgba32float'])
   );
 
+  // 16-bit normalized formats are always 'unfilterable-float' in WebGPU (even with texture-formats-tier1).
+  const NORM16_TEXTURE_FORMATS = Object.freeze(
+    new Set(['r16unorm', 'rg16unorm', 'rgba16unorm', 'r16snorm', 'rg16snorm', 'rgba16snorm'])
+  );
+
   // Core WebGPU storage-compatible texture formats ("Texture Format Capabilities").
   const CORE_STORAGE_TEXTURE_FORMATS = Object.freeze(
     new Set([
@@ -406,6 +411,8 @@
       STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'uint');
     } else if (fmt.endsWith('sint')) {
       STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'sint');
+    } else if (NORM16_TEXTURE_FORMATS.has(fmt)) {
+      STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'unfilterable-float');
     } else if (!FLOAT32_TEXTURE_FORMATS.has(fmt)) {
       STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'float');
     }
@@ -1585,6 +1592,7 @@
     TIER2_READ_WRITE_STORAGE_FORMATS,
     DEPTH_TEXTURE_FORMATS,
     FLOAT32_TEXTURE_FORMATS,
+    NORM16_TEXTURE_FORMATS,
     CORE_STORAGE_TEXTURE_FORMATS,
     TIER1_STORAGE_TEXTURE_FORMATS,
     NON_RENDERABLE_CORE_FORMATS,

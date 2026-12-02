@@ -1299,6 +1299,7 @@
       const le = findLayoutEntryForBindingInRecord(layoutRec, r.binding);
       let nextRes = null;
       let isDummy = false;
+      let isTwinView = false;
       let texObj = undefined;
       let bufObj = undefined;
       let liveBufSize = null;
@@ -1306,11 +1307,44 @@
       if (r.planeTextureId > 0) {
         const liveTex = processor.textures ? processor.textures.get(r.planeTextureId) : null;
         if (liveTex && liveTex.destroyed !== true && typeof rs._textureView === 'function') {
-          const view = rs._textureView(r.planeTextureId, r.viewDesc || undefined);
+          const twins =
+            (rs && rs._textureTwins) ||
+            (processor && processor._textureTwins) ||
+            null;
+          const leTex = le && le.texture ? le.texture : null;
+          const expectedSampleType = (leTex && leTex.sampleType) || 'float';
+          const liveMeta =
+            (rs && rs.textureMeta && rs.textureMeta.get(r.planeTextureId)) ||
+            (processor._textureMeta && processor._textureMeta.get(r.planeTextureId)) ||
+            null;
+          const liveFmt =
+            (liveMeta && liveMeta.format) ||
+            (liveTex && liveTex.format) ||
+            r.textureFormat ||
+            null;
+          const rebuildNeedsTwin = Boolean(
+            twins &&
+              typeof twins.getOrCreateTwinView === 'function' &&
+              leTex &&
+              !leTex.multisampled &&
+              expectedSampleType === 'float' &&
+              liveFmt &&
+              twins.canCreateTwinForFormat(liveFmt, liveFmt, expectedSampleType)
+          );
+          const view = rebuildNeedsTwin
+            ? twins.getOrCreateTwinView(
+                r.planeTextureId,
+                liveTex,
+                liveMeta,
+                r.viewDesc || undefined,
+                expectedSampleType
+              )
+            : rs._textureView(r.planeTextureId, r.viewDesc || undefined);
           if (view && view.destroyed !== true) {
             nextRes = view;
             texObj = liveTex;
             isDummy = false;
+            isTwinView = rebuildNeedsTwin;
           } else {
             rs._packetError = null;
           }
@@ -1388,6 +1422,7 @@
         descEntry.planeTextureId = r.planeTextureId;
         descEntry.textureObj = texObj;
         if (r.viewDesc) descEntry.viewDesc = r.viewDesc;
+        if (isTwinView) descEntry.isTwinView = true;
       }
       if (r.bufferId > 0) {
         descEntry.bufferId = r.bufferId;

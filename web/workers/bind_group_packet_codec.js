@@ -2297,6 +2297,18 @@
     }
   }
 
+  function resolveTextureTwins(handler) {
+    if (!handler) return null;
+    if (handler._textureTwins && typeof handler._textureTwins.getOrCreateTwinView === 'function') {
+      return handler._textureTwins;
+    }
+    const proc = handler.processor;
+    if (proc && proc._textureTwins && typeof proc._textureTwins.getOrCreateTwinView === 'function') {
+      return proc._textureTwins;
+    }
+    return null;
+  }
+
   function remapPickResourceForBinding(handler, b, available, usedIndices, dynOffsets, effectiveBgId) {
     const guards = getLayoutGuards();
     const proc = handler.processor || null;
@@ -2481,8 +2493,62 @@
           }
           if (r.textureFormat) {
             const expectedSampleType = b.sampleType || 'float';
+            const twins = resolveTextureTwins(handler);
             if (!isTextureSampleTypeCompatible(r.textureFormat, expectedSampleType, handler.device)) {
-              continue;
+              if (
+                twins &&
+                expectedSampleType === 'float' &&
+                !b.multisampled &&
+                Number.isInteger(r.planeTextureId) &&
+                r.planeTextureId > 0 &&
+                liveTexForDep &&
+                twins.canCreateTwinForFormat(r.textureFormat, r.textureFormat, expectedSampleType)
+              ) {
+                if (
+                  r.isTwinView &&
+                  r.textureObj === liveTexForDep &&
+                  chosenView &&
+                  chosenView.destroyed !== true
+                ) {
+                  // Reuse the already-created live twin view directly.
+                } else {
+                  const texMeta =
+                    (handler.textureMeta && handler.textureMeta.get(r.planeTextureId)) ||
+                    (proc && proc._textureMeta && proc._textureMeta.get(r.planeTextureId)) ||
+                    null;
+                  const twinView = twins.getOrCreateTwinView(
+                    r.planeTextureId,
+                    liveTexForDep,
+                    texMeta,
+                    r.viewDesc || EMPTY_TEXTURE_VIEW_DESC,
+                    expectedSampleType
+                  );
+                  if (twinView && twinView.destroyed !== true) {
+                    chosenView = twinView;
+                  } else {
+                    continue;
+                  }
+                }
+              } else {
+                continue;
+              }
+            } else if (
+              r.isTwinView &&
+              expectedSampleType === 'depth' &&
+              Number.isInteger(r.planeTextureId) &&
+              r.planeTextureId > 0
+            ) {
+              // Source was originally bound as a float twin, now remapped to a depth slot: bind the real depth view.
+              let depthViewDesc = r.viewDesc || EMPTY_TEXTURE_VIEW_DESC;
+              if (isCombinedDepthStencilFormat(r.textureFormat) && (!depthViewDesc.aspect || depthViewDesc.aspect === 'all')) {
+                depthViewDesc = copyViewDescWithOverrides(depthViewDesc, { aspect: 'depth-only' });
+              }
+              const rawDepthView = handler._textureView(r.planeTextureId, depthViewDesc);
+              if (!rawDepthView || rawDepthView.destroyed === true) {
+                handler._packetError = null;
+                continue;
+              }
+              chosenView = rawDepthView;
             }
           }
           usedIndices.add(i);
@@ -2562,6 +2628,16 @@
           usedIndices.add(i);
           if (activeDeps && Number.isInteger(r.planeTextureId) && r.planeTextureId > 0 && liveTexForDep) {
             recordRemapTextureDep(activeDeps, r.planeTextureId, liveTexForDep);
+          }
+          if (
+            b.access !== 'read-only' &&
+            Number.isInteger(r.planeTextureId) &&
+            r.planeTextureId > 0
+          ) {
+            const twins = resolveTextureTwins(handler);
+            if (twins && typeof twins.markTextureWritten === 'function') {
+              twins.markTextureWritten(r.planeTextureId);
+            }
           }
           return chosenView;
         }
@@ -3058,6 +3134,8 @@
     let hasCbv = false;
     let hasTexture = false;
     let hasSampler = false;
+    let writableStorageTexIds = null;
+    const textureTwins = resolveTextureTwins(handler);
     const entryByBinding = record.entryByBinding || null;
     try {
     for (let i = 0; i < count; i++) {
@@ -3125,6 +3203,7 @@
       let realResource = null;
       let entryResource = null;
       let entryUsedDummy = false;
+      let entryUsedTwin = false;
       let resolvedBufferObj = null;
       let resolvedTextureObj = null;
       let bufferUsage = null;
@@ -3662,6 +3741,16 @@
                       textureFormat = resolvedStorage.storageFormat;
                     }
                     textureViewDescUsed = storageViewDesc;
+                    if (expectedStorageAccess !== 'read-only' && resourceId !== 0) {
+                      if (writableStorageTexIds === null) {
+                        writableStorageTexIds = [resourceId];
+                      } else if (!writableStorageTexIds.includes(resourceId)) {
+                        writableStorageTexIds.push(resourceId);
+                      }
+                      if (textureTwins && typeof textureTwins.markTextureWritten === 'function') {
+                        textureTwins.markTextureWritten(resourceId);
+                      }
+                    }
                   } else {
                     handler._packetError = null;
                     handler.telemetry.bindGroupValidationFallbacks += 1;
@@ -3691,6 +3780,18 @@
             }
             const effectiveTexFormat = resolveEffectiveViewFormat(texFormat, effectiveAspect);
             if (effectiveTexFormat) textureFormat = effectiveTexFormat;
+
+            const sampleTypeIncompatible = Boolean(
+              effectiveTexFormat &&
+                !isTextureSampleTypeCompatible(effectiveTexFormat, expectedSampleType, handler.device)
+            );
+            const needsTwin = Boolean(
+              sampleTypeIncompatible &&
+                textureTwins &&
+                expectedSampleType === 'float' &&
+                !expectedMultisampled &&
+                textureTwins.canCreateTwinForFormat(texFormat, effectiveTexFormat, expectedSampleType)
+            );
 
             if (
               textureUsage !== null &&
@@ -3727,10 +3828,7 @@
               );
               entryResource = handler._dummyResource(layoutEntry);
               entryUsedDummy = true;
-            } else if (
-              effectiveTexFormat &&
-              !isTextureSampleTypeCompatible(effectiveTexFormat, expectedSampleType, handler.device)
-            ) {
+            } else if (sampleTypeIncompatible && !needsTwin) {
               handler.telemetry.bindGroupValidationFallbacks += 1;
               handler._recordTelemetryWarningOnce(
                 `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
@@ -3906,6 +4004,28 @@
                 );
                 entryResource = handler._dummyResource(layoutEntry);
                 entryUsedDummy = true;
+              } else if (needsTwin) {
+                const twinView = textureTwins.getOrCreateTwinView(
+                  resourceId,
+                  texObj,
+                  texMeta,
+                  sampledViewDesc,
+                  expectedSampleType
+                );
+                if (twinView) {
+                  realResource = twinView;
+                  entryResource = twinView;
+                  textureViewDescUsed = sampledViewDesc;
+                  entryUsedTwin = true;
+                } else {
+                  handler.telemetry.bindGroupValidationFallbacks += 1;
+                  handler._recordTelemetryWarningOnce(
+                    `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
+                    `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
+                  );
+                  entryResource = handler._dummyResource(layoutEntry);
+                  entryUsedDummy = true;
+                }
               } else {
                 const resolvedView = handler._textureView(resourceId, sampledViewDesc);
                 if (resolvedView) {
@@ -4209,6 +4329,7 @@
         }
         descEntry.boundResource = entryResource;
         descEntry.entryUsedDummy = entryUsedDummy;
+        if (entryUsedTwin) descEntry.isTwinView = true;
         descriptorResources.push(descEntry);
       }
     }
@@ -4621,6 +4742,7 @@
       resources: descriptorResources,
       hasRtArenaBindings: Boolean(record.hasRtArenaBindings),
       dynamicSlotMeta,
+      writableStorageTexIds,
     });
     if (
       handler.processor._diagnosticsTracker &&
@@ -4888,10 +5010,38 @@
           ) {
             nextRes = r.boundResource;
           } else {
-            const view = handler._textureView(
-              r.planeTextureId,
-              r.viewDesc || EMPTY_TEXTURE_VIEW_DESC
+            const twins = resolveTextureTwins(handler);
+            const leTex = le && le.texture ? le.texture : null;
+            const expectedSampleType = (leTex && leTex.sampleType) || 'float';
+            const liveMeta =
+              (handler.textureMeta && handler.textureMeta.get(r.planeTextureId)) ||
+              (proc._textureMeta && proc._textureMeta.get(r.planeTextureId)) ||
+              null;
+            const liveFmt =
+              (liveMeta && liveMeta.format) ||
+              (liveTex && liveTex.format) ||
+              r.textureFormat ||
+              null;
+            const rebuildNeedsTwin = Boolean(
+              twins &&
+                leTex &&
+                !leTex.multisampled &&
+                expectedSampleType === 'float' &&
+                liveFmt &&
+                twins.canCreateTwinForFormat(liveFmt, liveFmt, expectedSampleType)
             );
+            const view = rebuildNeedsTwin
+              ? twins.getOrCreateTwinView(
+                  r.planeTextureId,
+                  liveTex,
+                  liveMeta,
+                  r.viewDesc || EMPTY_TEXTURE_VIEW_DESC,
+                  expectedSampleType
+                )
+              : handler._textureView(
+                  r.planeTextureId,
+                  r.viewDesc || EMPTY_TEXTURE_VIEW_DESC
+                );
             if (view && view.destroyed !== true) {
               nextRes = view;
               r.textureObj = liveTex;
@@ -4899,6 +5049,7 @@
               r.boundResource = view;
               r.isDummy = false;
               r.entryUsedDummy = false;
+              r.isTwinView = rebuildNeedsTwin ? true : undefined;
             } else {
               handler._packetError = null;
             }

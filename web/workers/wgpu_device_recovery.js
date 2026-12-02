@@ -1696,6 +1696,16 @@
       ) {
         processor._textureClearTracker.reset();
       }
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.onDeviceLost === 'function'
+      ) {
+        try {
+          processor._textureTwins.onDeviceLost();
+        } catch (_) {
+          // Ignore twin teardown errors during device loss.
+        }
+      }
       processor._clearPassCommands();
       return true;
     }
@@ -2728,6 +2738,16 @@
       ) {
         processor._textureClearTracker.reset();
       }
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.onDeviceLost === 'function'
+      ) {
+        try {
+          processor._textureTwins.onDeviceLost();
+        } catch (_) {
+          // Ignore twin teardown errors during device reset.
+        }
+      }
       processor._clearPassCommands();
       processor._clearPresentPassBindings();
       processor._frameBegunForIndex = -1;
@@ -2930,6 +2950,13 @@
       processor._deviceGeneration += 1;
       processor._resetDeviceResources();
       // W167: update pipelineCache device so cached fallback samplers/layouts are invalidated cleanly.
+      if (processor._textureTwins && typeof processor._textureTwins.setDevice === 'function') {
+        try {
+          processor._textureTwins.setDevice(newDevice);
+        } catch (_) {
+          // Ignore textureTwins device swap errors on custom mocks.
+        }
+      }
       if (processor.pipelineCache && typeof processor.pipelineCache.setDevice === 'function') {
         try {
           processor.pipelineCache.setDevice(newDevice);
