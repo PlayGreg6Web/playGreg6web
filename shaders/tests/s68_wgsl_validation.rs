@@ -488,8 +488,10 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_suppresses_workgroup_barri
         ps_out.wgsl
     );
 
-    // 2. Compute shader with a structured loop followed by `s_barrier` (SOPP 0x0A):
-    //    `workgroupBarrier()` MUST NOT be emitted in non-uniform post-loop control flow.
+    // 2. Compute shader with a return-free structured loop followed by `s_barrier` (SOPP 0x0A):
+    //    Per WGSL §15.1 / Tint uniformity analysis, all invocations reconverge after a
+    //    return-free loop exits, so post-loop `workgroupBarrier()` IS workgroup-uniform and
+    //    preserved (even in strict mode).
     let mut cs_words = Vec::new();
     let cs_loop_idx = cs_words.len();
     cs_words.push(enc_vop2(0x03, 1, 256 + 1, 0)); // v1 += v0
@@ -497,7 +499,7 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_suppresses_workgroup_barri
     let cs_back_idx = cs_words.len();
     let cs_rel = (cs_loop_idx as i32) - (cs_back_idx as i32) - 1;
     cs_words.push(enc_sopp(0x07, (cs_rel as i16) as u16)); // s_cbranch_vccnz cs_loop
-    cs_words.push(enc_sopp(0x0A, 0)); // s_barrier after loop!
+    cs_words.push(enc_sopp(0x0A, 0)); // s_barrier after return-free loop
     cs_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 1, 10, 0x80));
     cs_words.push(enc_sopp(0x01, 0));
 
@@ -508,19 +510,53 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_suppresses_workgroup_barri
         cs_out.wgsl
     );
     assert!(
-        !cs_out.wgsl.contains("workgroupBarrier()"),
-        "post-loop s_barrier must not emit workgroupBarrier() in non-uniform CF:\n{}",
+        cs_out.wgsl.contains("workgroupBarrier()"),
+        "post-loop s_barrier after a return-free loop must emit workgroupBarrier():\n{}",
         cs_out.wgsl
     );
-    assert_eq!(cs_out.barriers_dropped, 1);
+    assert_eq!(cs_out.barriers_dropped, 0);
 
-    // Strict mode rejects the unproven post-loop barrier instead of skipping it.
     let strict = Rdna2TranslateOptions {
         stage: Rdna2StageOverride::Compute,
         strict_barrier_uniformity: true,
         ..Default::default()
     };
-    let err = translate_rdna2_to_wgsl(&words_to_bytes(&cs_words), &strict).unwrap_err();
+    let cs_strict_out = translate_rdna2_to_wgsl(&words_to_bytes(&cs_words), &strict)
+        .expect("return-free post-loop barrier must pass strict barrier uniformity");
+    assert_eq!(cs_strict_out.barriers_dropped, 0);
+    assert!(cs_strict_out.wgsl.contains("workgroupBarrier()"));
+
+    // 3. Compute shader with a non-uniform loop containing a non-uniform early `s_endpgm`
+    //    (`return`) followed by `s_barrier`: lanes that return never reconverge, so post-loop
+    //    `workgroupBarrier()` MUST STILL be stripped and rejected in strict mode.
+    let mut cs_ret_words = Vec::new();
+    let cs_ret_loop_idx = cs_ret_words.len();
+    cs_ret_words.push(enc_vop2(0x03, 1, 256 + 1, 0)); // v1 += v0
+    cs_ret_words.push(enc_vopc(0x01, 256 + 1, 0)); // v_cmp_lt_f32 vcc, v1, v0
+    cs_ret_words.push(enc_sopp(0x06, 1)); // s_cbranch_vccz +1 (skip s_endpgm)
+    cs_ret_words.push(enc_sopp(0x01, 0)); // s_endpgm (non-uniform return inside loop!)
+    cs_ret_words.push(enc_vopc(0x04, 256 + 1, 0)); // v_cmp_gt_f32 vcc, v1, v0
+    let cs_ret_back_idx = cs_ret_words.len();
+    let cs_ret_rel = (cs_ret_loop_idx as i32) - (cs_ret_back_idx as i32) - 1;
+    cs_ret_words.push(enc_sopp(0x07, (cs_ret_rel as i16) as u16)); // s_cbranch_vccnz cs_ret_loop
+    cs_ret_words.push(enc_sopp(0x0A, 0)); // s_barrier after returning loop!
+    cs_ret_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 1, 10, 0x80));
+    cs_ret_words.push(enc_sopp(0x01, 0));
+
+    let cs_ret_out = translate_and_validate(&cs_ret_words, Rdna2StageOverride::Compute);
+    assert!(
+        cs_ret_out.wgsl.contains("loop {"),
+        "expected structured loop in returning compute WGSL:\n{}",
+        cs_ret_out.wgsl
+    );
+    assert!(
+        !cs_ret_out.wgsl.contains("workgroupBarrier()"),
+        "post-loop s_barrier after a loop with non-uniform return must not emit workgroupBarrier():\n{}",
+        cs_ret_out.wgsl
+    );
+    assert_eq!(cs_ret_out.barriers_dropped, 1);
+
+    let err = translate_rdna2_to_wgsl(&words_to_bytes(&cs_ret_words), &strict).unwrap_err();
     assert!(
         err.to_string().contains("not proven workgroup-uniform"),
         "{err}"
