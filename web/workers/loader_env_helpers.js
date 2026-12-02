@@ -96,6 +96,10 @@
   const PTHREAD_CMD_LOADED = 'loaded';
   const PTHREAD_CMD_RUN = 'run';
   const PTHREAD_CMD_OBJECT_TRANSFER = 'objectTransfer';
+  // Emscripten 7.0.1 numeric pthread command ids (dist/runtime.js: CMD_LOAD=1, CMD_RUN=2, CMD_LOADED=3).
+  const PTHREAD_CMD_LOAD_NUMERIC = 1;
+  const PTHREAD_CMD_RUN_NUMERIC = 2;
+  const PTHREAD_CMD_LOADED_NUMERIC = 3;
   const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2;
   const DEFAULT_HTTPFS_MAILBOX_LANES = 8;
   const DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS = 4;
@@ -172,7 +176,9 @@
     return Boolean(
       msg &&
         typeof msg === 'object' &&
-        (msg.cmd === PTHREAD_CMD_LOAD || msg.cmd === 'CMD_LOAD'),
+        (msg.cmd === PTHREAD_CMD_LOAD_NUMERIC ||
+          msg.cmd === PTHREAD_CMD_LOAD ||
+          msg.cmd === 'CMD_LOAD'),
     );
   }
 
@@ -180,7 +186,9 @@
     return Boolean(
       msg &&
         typeof msg === 'object' &&
-        (msg.cmd === PTHREAD_CMD_LOADED || msg.cmd === 'CMD_LOADED'),
+        (msg.cmd === PTHREAD_CMD_LOADED_NUMERIC ||
+          msg.cmd === PTHREAD_CMD_LOADED ||
+          msg.cmd === 'CMD_LOADED'),
     );
   }
 
@@ -188,7 +196,8 @@
     return Boolean(
       msg &&
         typeof msg === 'object' &&
-        (msg.cmd === PTHREAD_CMD_RUN ||
+        (msg.cmd === PTHREAD_CMD_RUN_NUMERIC ||
+          msg.cmd === PTHREAD_CMD_RUN ||
           msg.cmd === 'CMD_RUN' ||
           msg.cmd === PTHREAD_CMD_OBJECT_TRANSFER ||
           msg.cmd === 'CMD_OBJECT_TRANSFER'),
@@ -199,7 +208,10 @@
     return Boolean(
       msg &&
         typeof msg === 'object' &&
-        (msg.__playgta6_httpfs_sab || msg.__playgta6_tx_port),
+        (msg.__playgta6_httpfs_sab ||
+          msg.__playgta6_httpfs_sabs ||
+          msg.__playgta6_httpfs_lane_sab ||
+          msg.__playgta6_tx_port),
     );
   }
 
@@ -1624,6 +1636,9 @@
     PTHREAD_CMD_LOADED,
     PTHREAD_CMD_RUN,
     PTHREAD_CMD_OBJECT_TRANSFER,
+    PTHREAD_CMD_LOAD_NUMERIC,
+    PTHREAD_CMD_RUN_NUMERIC,
+    PTHREAD_CMD_LOADED_NUMERIC,
     DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
     DEFAULT_HTTPFS_MAILBOX_LANES,
     DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS,
