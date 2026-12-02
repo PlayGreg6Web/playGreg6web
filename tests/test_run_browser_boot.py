@@ -6313,5 +6313,178 @@ class ProcessTreeGuardTests(unittest.TestCase):
                     self.assertFalse(any(a.startswith("--js-flags") for a in chrome_cmd))
                     self.assertEqual(res.chrome_js_flags, [])
 
+
+class WorkerErrorStopAndWasmMemDigestTests(unittest.TestCase):
+    def test_digest_stop_line_uses_format_stop_line_for_worker_error_oom_and_preserves_traps(self):
+        # 1. Mid-run "Worker error" without a guest trap -> stop: WORKER_ERROR (Worker error)
+        worker_err_report = {
+            "status": "ok",
+            "phase": "FIRST_PRESENT",
+            "mode": "real-wasm64",
+            "exit_code": 0,
+            "elapsed_ms": 529890.0,
+            "message": "Worker error",
+            "fault": None,
+            "milestones": [],
+            "presents": [],
+            "counters": {},
+            "summary": {},
+        }
+        dig_msg_only = rbb.digest(worker_err_report, 0)
+        self.assertNotIn("stop: no fault", dig_msg_only)
+        self.assertTrue(
+            dig_msg_only.endswith("stop: WORKER_ERROR (Worker error)"),
+            dig_msg_only,
+        )
+
+        # 2. Mid-run OOM in boot_log_lines -> stop: WORKER_ERROR (RangeError: Array buffer allocation failed)
+        oom_boot_log = [
+            "[pg6-boot] [boot] FIRST_PRESENT",
+            "[pg6-boot] 529.89s Uncaught RangeError: Array buffer allocation failed",
+        ]
+        dig_oom = rbb.digest(worker_err_report, 0, boot_log_lines=oom_boot_log)
+        self.assertNotIn("stop: no fault", dig_oom)
+        self.assertTrue(
+            dig_oom.endswith("stop: WORKER_ERROR (RangeError: Array buffer allocation failed)"),
+            dig_oom,
+        )
+
+        # 3. Built report from session whose console_lines captured OOM + HUD status "Worker error"
+        probe = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+        probe["hud"] = {"stage": "FIRST_PRESENT", "status": "Worker error", "logLines": []}
+        sess = make_fake_session_result(
+            probe=probe,
+            console_lines=[
+                "[ 529.89s] [console.error] loader worker error: RangeError: Array buffer allocation failed",
+            ],
+        )
+        sess.message = ""
+        built_rep = rbb.build_boot_report(sess, smoke=False, preset="start-screen")
+        self.assertEqual(
+            built_rep["runtime_diagnostics"]["worker_error"]["detail"],
+            "RangeError: Array buffer allocation failed",
+        )
+        dig_built = rbb.digest(built_rep, 0)
+        self.assertNotIn("stop: no fault", dig_built)
+        self.assertTrue(
+            dig_built.endswith("stop: WORKER_ERROR (RangeError: Array buffer allocation failed)"),
+            dig_built,
+        )
+
+        # 4. Healthy run preserves exact "stop: no fault"
+        healthy_rep = rbb.build_boot_report(make_fake_session_result(), smoke=False, preset="smoke")
+        dig_healthy = rbb.digest(healthy_rep, 0)
+        self.assertTrue(dig_healthy.endswith("stop: no fault"), dig_healthy)
+
+        # 5. Existing WASM_TRAP and trap faults preserve exact "stop: <kind> at <va> (<detail>)"
+        wasm_trap_rep = dict(worker_err_report)
+        wasm_trap_rep["status"] = "fault"
+        wasm_trap_rep["fault"] = {
+            "kind": "WASM_TRAP",
+            "va": "0x140001234",
+            "detail": "unreachable executed",
+        }
+        dig_wasm_trap = rbb.digest(wasm_trap_rep, 1, boot_log_lines=oom_boot_log)
+        self.assertTrue(
+            dig_wasm_trap.endswith("stop: WASM_TRAP at 0x140001234 (unreachable executed)"),
+            dig_wasm_trap,
+        )
+
+        guest_trap_rep = dict(worker_err_report)
+        guest_trap_rep["status"] = "fault"
+        guest_trap_rep["fault"] = {
+            "kind": "trap",
+            "va": "0x140009999",
+            "detail": "INDIRECT_CALL_MISS",
+        }
+        dig_guest_trap = rbb.digest(guest_trap_rep, 1)
+        self.assertTrue(
+            dig_guest_trap.endswith("stop: trap at 0x140009999 (INDIRECT_CALL_MISS)"),
+            dig_guest_trap,
+        )
+
+    def test_wasm_linear_memory_from_diagnostics_gpu_memory_and_digest_rendering(self):
+        # Probe JS must inspect diagnostics.gpuMemory.wasmLinearMemoryBytes as well.
+        self.assertIn("diagnostics.gpuMemory.wasmLinearMemoryBytes", rbb.TELEMETRY_PROBE_JS)
+
+        wasm_bytes = int(12438.5 * 1024 * 1024)
+        probe = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+        probe["diagnostics"] = {
+            "framesPresented": 120,
+            "gpuMemory": {
+                "liveBufferBytes": 64 * 1024 * 1024,
+                "liveTextureBytes": 128 * 1024 * 1024,
+                "wasmLinearMemoryBytes": wasm_bytes,
+            },
+        }
+        host_mem = {
+            "available": True,
+            "sample_count": 3,
+            "current": {
+                "private_mb": 14102.3,
+                "working_set_mb": 13800.0,
+                "process_count": 6,
+                "by_role": {
+                    "browser": {"private_mb": 210.0, "working_set_mb": 190.0, "process_count": 1},
+                    "renderer": {"private_mb": 13200.0, "working_set_mb": 12950.0, "process_count": 3},
+                    "gpu_process": {"private_mb": 692.3, "working_set_mb": 660.0, "process_count": 2},
+                },
+                "gpu": {"available": False},
+            },
+            "peak": {
+                "private_mb": 14510.2,
+                "working_set_mb": 14120.5,
+                "process_count": 6,
+                "gpu": {"available": False},
+            },
+        }
+        sess = make_fake_session_result(probe=probe)
+        sess.host_memory = host_mem
+
+        rep = rbb.build_boot_report(sess, smoke=False, preset="long")
+        tel = rbb.build_telemetry_payload(sess, smoke=False, preset="long", headless=True)
+
+        # boot-report.json & telemetry.json summary carry wasm_linear_memory_mb
+        self.assertEqual(rep["summary"]["wasm_linear_memory_mb"], 12438.5)
+        self.assertEqual(tel["summary"]["wasm_linear_memory_mb"], 12438.5)
+        self.assertEqual(rep["renderer_memory"]["wasmLinearMemoryBytes"], wasm_bytes)
+        self.assertEqual(rep["memory_stats"]["wasmLinearMemoryBytes"], wasm_bytes)
+
+        # With available chrome_host_memory: wasm_mem=XXXX.XMB appears right on the chrome_host_memory line
+        dig_with_hm = rbb.digest(rep, 0)
+        hm_lines = [line for line in dig_with_hm.splitlines() if line.startswith("chrome_host_memory:")]
+        self.assertEqual(len(hm_lines), 1)
+        self.assertIn("private=14102.3MB (peak 14510.2MB)", hm_lines[0])
+        self.assertIn("wasm_mem=12438.5MB", hm_lines[0])
+
+        # With unavailable chrome_host_memory: emits dedicated wasm_linear_memory line
+        rep_unavail = dict(rep)
+        rep_unavail["host_memory"] = {"available": False, "sample_count": 0}
+        dig_unavail = rbb.digest(rep_unavail, 0)
+        self.assertIn("chrome_host_memory: unavailable", dig_unavail)
+        self.assertIn("wasm_linear_memory: wasm_mem=12438.5MB", dig_unavail)
+
+        # Without host_memory: still emits dedicated wasm_linear_memory line
+        rep_no_hm = {k: v for k, v in rep.items() if k != "host_memory"}
+        rep_no_hm["summary"] = {k: v for k, v in rep["summary"].items() if k != "host_memory"}
+        dig_no_hm = rbb.digest(rep_no_hm, 0)
+        self.assertIn("wasm_linear_memory: wasm_mem=12438.5MB", dig_no_hm)
+
+        # Zero wasmLinearMemoryBytes: summary records 0.0, digest omits wasm_mem=
+        probe_zero = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+        probe_zero["diagnostics"] = {"gpuMemory": {"wasmLinearMemoryBytes": 0}}
+        sess_zero = make_fake_session_result(probe=probe_zero)
+        sess_zero.host_memory = host_mem
+        rep_zero = rbb.build_boot_report(sess_zero, smoke=False, preset="smoke")
+        self.assertEqual(rep_zero["summary"]["wasm_linear_memory_mb"], 0.0)
+        dig_zero = rbb.digest(rep_zero, 0)
+        self.assertNotIn("wasm_mem=", dig_zero)
+
+        # Absent wasmLinearMemoryBytes: omitted from summary and digest
+        rep_absent = rbb.build_boot_report(make_fake_session_result(), smoke=False, preset="smoke")
+        self.assertNotIn("wasm_linear_memory_mb", rep_absent["summary"])
+        self.assertNotIn("wasm_mem=", rbb.digest(rep_absent, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

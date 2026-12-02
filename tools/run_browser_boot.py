@@ -3159,17 +3159,25 @@ TELEMETRY_PROBE_JS = r"""(() => {
     if (typeof sharedPthreads === 'number' && Number.isFinite(sharedPthreads) && sharedPthreads >= 0) {
       rm.sharedModulesDeliveredToPthreads = Math.floor(sharedPthreads);
     }
-    const wasmBytes =
-      (loaderStats && loaderStats.wasmLinearMemoryBytes) ??
-      (bootState && bootState.wasmLinearMemoryBytes) ??
-      (bootState && bootState.memory && bootState.memory.wasmLinearMemoryBytes) ??
-      (diagnostics && diagnostics.wasmLinearMemoryBytes) ??
-      (diagnostics && diagnostics.memory && diagnostics.memory.wasmLinearMemoryBytes) ??
-      (sessStats && sessStats.wasmLinearMemoryBytes) ??
-      (app && app.wasmMemory && app.wasmMemory.buffer && app.wasmMemory.buffer.byteLength) ??
-      (window.Module && window.Module.HEAPU8 && window.Module.HEAPU8.buffer && window.Module.HEAPU8.buffer.byteLength);
-    if (typeof wasmBytes === 'number' && Number.isFinite(wasmBytes) && wasmBytes >= 0) {
-      rm.wasmLinearMemoryBytes = Math.floor(wasmBytes);
+    const wasmBytesCandidates = [
+      loaderStats && loaderStats.wasmLinearMemoryBytes,
+      bootState && bootState.wasmLinearMemoryBytes,
+      bootState && bootState.memory && bootState.memory.wasmLinearMemoryBytes,
+      bootState && bootState.gpuMemory && bootState.gpuMemory.wasmLinearMemoryBytes,
+      bootState && bootState.gpu && bootState.gpu.gpuMemory && bootState.gpu.gpuMemory.wasmLinearMemoryBytes,
+      bootState && bootState.gpu && bootState.gpu.frameStats && bootState.gpu.frameStats.wasmLinearMemoryBytes,
+      diagnostics && diagnostics.wasmLinearMemoryBytes,
+      diagnostics && diagnostics.memory && diagnostics.memory.wasmLinearMemoryBytes,
+      diagnostics && diagnostics.gpuMemory && diagnostics.gpuMemory.wasmLinearMemoryBytes,
+      diagnostics && diagnostics.gpu && diagnostics.gpu.gpuMemory && diagnostics.gpu.gpuMemory.wasmLinearMemoryBytes,
+      diagnostics && diagnostics.gpu && diagnostics.gpu.frameStats && diagnostics.gpu.frameStats.wasmLinearMemoryBytes,
+      gpuMemory && gpuMemory.wasmLinearMemoryBytes,
+      sessStats && sessStats.wasmLinearMemoryBytes,
+      app && app.wasmMemory && app.wasmMemory.buffer && app.wasmMemory.buffer.byteLength,
+      window.Module && window.Module.HEAPU8 && window.Module.HEAPU8.buffer && window.Module.HEAPU8.buffer.byteLength,
+    ].filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    if (wasmBytesCandidates.length > 0) {
+      rm.wasmLinearMemoryBytes = Math.floor(Math.max(...wasmBytesCandidates));
     }
     if (Object.keys(rm).length > 0) {
       rendererMemory = rm;
@@ -3591,7 +3599,11 @@ def _collect_live_milestones(
     return reached
 
 
-def _enrich_runtime_diagnostics_probe(probe: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+def _enrich_runtime_diagnostics_probe(
+    probe: Mapping[str, Any] | None,
+    *,
+    session: BrowserSessionResult | None = None,
+) -> Mapping[str, Any] | None:
     """Surface nested `pipelineDiagnostics` / `bridgeStats` / `renderStateStats` GPU fields for `browser_boot_diagnostics`."""
     if not isinstance(probe, Mapping):
         return probe
@@ -3613,15 +3625,27 @@ def _enrich_runtime_diagnostics_probe(probe: Mapping[str, Any] | None) -> Mappin
             if gpu_key not in surfaced and gpu_key in src and src[gpu_key] is not None:
                 surfaced[gpu_key] = src[gpu_key]
 
-    if not surfaced:
+    extra_logs: dict[str, Any] = {}
+    if session is not None:
+        if session.boot_log_lines and "boot_log" not in probe and "bootLog" not in probe:
+            extra_logs["boot_log"] = list(session.boot_log_lines)
+        if session.page_errors and "page_errors" not in probe and "pageErrors" not in probe:
+            extra_logs["page_errors"] = list(session.page_errors)
+        if session.console_lines and "console_lines" not in probe and "consoleLines" not in probe:
+            extra_logs["console_lines"] = list(session.console_lines)
+
+    if not surfaced and not extra_logs:
         return probe
 
     enriched = dict(probe)
-    existing_gpu = enriched.get("gpu")
-    merged_gpu = dict(existing_gpu) if isinstance(existing_gpu, Mapping) else {}
-    for k, v in surfaced.items():
-        merged_gpu.setdefault(k, v)
-    enriched["gpu"] = merged_gpu
+    if surfaced:
+        existing_gpu = enriched.get("gpu")
+        merged_gpu = dict(existing_gpu) if isinstance(existing_gpu, Mapping) else {}
+        for k, v in surfaced.items():
+            merged_gpu.setdefault(k, v)
+        enriched["gpu"] = merged_gpu
+    for k, v in extra_logs.items():
+        enriched[k] = v
     return enriched
 
 
@@ -5362,8 +5386,10 @@ def _extract_renderer_memory_stats(
     if not isinstance(raw_boot, Mapping):
         raw_boot = probe_map.get("boot_state")
     boot_state = raw_boot if isinstance(raw_boot, Mapping) else {}
+    boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
     loader = boot_state.get("loader") if isinstance(boot_state.get("loader"), Mapping) else {}
     diag = probe_map.get("diagnostics") if isinstance(probe_map.get("diagnostics"), Mapping) else {}
+    diag_gpu = diag.get("gpu") if isinstance(diag.get("gpu"), Mapping) else {}
 
     sources: list[Mapping[str, Any]] = []
     for candidate in (
@@ -5379,6 +5405,22 @@ def _extract_renderer_memory_stats(
     ):
         if isinstance(candidate, Mapping):
             sources.append(candidate)
+
+    wasm_mem_extra_sources: list[Mapping[str, Any]] = []
+    for candidate in (
+        diag.get("gpuMemory"),
+        diag_gpu.get("gpuMemory"),
+        diag_gpu.get("frameStats"),
+        diag.get("memory"),
+        boot_gpu.get("gpuMemory"),
+        boot_gpu.get("frameStats"),
+        boot_state.get("gpuMemory"),
+        boot_state.get("memory"),
+        probe_map.get("gpuMemory"),
+        session.gpu_memory,
+    ):
+        if isinstance(candidate, Mapping):
+            wasm_mem_extra_sources.append(candidate)
 
     used_mb = _sanitize_non_negative_float(js_heap_used_mb, digits=1)
     total_mb = _sanitize_non_negative_float(js_heap_total_mb, digits=1)
@@ -5448,6 +5490,13 @@ def _extract_renderer_memory_stats(
             val = _sanitize_non_negative_float(src.get(key), digits=1)
             if val is not None:
                 main_total_mb_vals.append(val)
+                break
+
+    for src in wasm_mem_extra_sources:
+        for key in ("wasmLinearMemoryBytes", "wasm_linear_memory_bytes"):
+            val = _sanitize_optional_non_negative_int(src.get(key))
+            if val is not None:
+                wasm_mem_vals.append(val)
                 break
 
     log_sources: list[Sequence[str]] = [session.console_lines]
@@ -5578,6 +5627,69 @@ def _build_memory_stats_summary(
             if val is not None:
                 out[key] = val
     return out or None
+
+
+def _extract_wasm_linear_memory_mb(
+    renderer_memory: Mapping[str, Any] | None,
+    memory_stats: Mapping[str, Any] | None = None,
+) -> float | None:
+    """Derive Wasm64 linear memory in MiB (rounded to 1 decimal) when byte/MiB telemetry is present."""
+    for src in (renderer_memory, memory_stats):
+        if not isinstance(src, Mapping):
+            continue
+        for key in ("wasmLinearMemoryBytes", "wasm_linear_memory_bytes"):
+            raw_bytes = _sanitize_optional_non_negative_int(src.get(key))
+            if raw_bytes is not None:
+                return sanitize_js_heap_mb_from_bytes(raw_bytes)
+        for key in ("wasm_linear_memory_mb", "wasmLinearMemoryMb"):
+            raw_mb = _sanitize_non_negative_float(src.get(key), digits=1)
+            if raw_mb is not None:
+                return raw_mb
+    return None
+
+
+def _resolve_wasm_linear_memory_mb_from_report(
+    report: Mapping[str, Any],
+    summary: Mapping[str, Any],
+) -> float | None:
+    """Resolve Wasm64 linear memory in MiB from a boot report or telemetry dict."""
+    for src in (summary, report):
+        for key in ("wasm_linear_memory_mb", "wasmLinearMemoryMb"):
+            val = _sanitize_non_negative_float(src.get(key), digits=1)
+            if val is not None:
+                return val
+
+    renderer_memory = (
+        report.get("renderer_memory")
+        if isinstance(report.get("renderer_memory"), Mapping)
+        else (summary.get("renderer_memory") if isinstance(summary.get("renderer_memory"), Mapping) else None)
+    )
+    memory_stats = (
+        report.get("memory_stats")
+        if isinstance(report.get("memory_stats"), Mapping)
+        else (summary.get("memory_stats") if isinstance(summary.get("memory_stats"), Mapping) else None)
+    )
+    derived = _extract_wasm_linear_memory_mb(renderer_memory, memory_stats)
+    if derived is not None:
+        return derived
+
+    diag = report.get("diagnostics") if isinstance(report.get("diagnostics"), Mapping) else {}
+    diag_gpu = diag.get("gpu") if isinstance(diag.get("gpu"), Mapping) else {}
+    for src in (
+        diag.get("gpuMemory"),
+        diag_gpu.get("gpuMemory"),
+        diag_gpu.get("frameStats"),
+        diag,
+        report.get("gpu_memory"),
+        summary.get("gpu_memory"),
+    ):
+        if not isinstance(src, Mapping):
+            continue
+        for key in ("wasmLinearMemoryBytes", "wasm_linear_memory_bytes"):
+            raw_bytes = _sanitize_optional_non_negative_int(src.get(key))
+            if raw_bytes is not None:
+                return sanitize_js_heap_mb_from_bytes(raw_bytes)
+    return None
 
 
 def _merge_gpu_memory_snapshots(
@@ -7090,6 +7202,10 @@ def build_boot_report(
         js_heap_total_mb=effective_js_heap_total_mb,
     )
     effective_memory_stats = _build_memory_stats_summary(effective_gpu_memory, effective_renderer_memory)
+    effective_wasm_linear_memory_mb = _extract_wasm_linear_memory_mb(
+        effective_renderer_memory,
+        effective_memory_stats,
+    )
     effective_input_diag = _extract_scripted_input_diagnostics(
         session,
         probe,
@@ -7103,7 +7219,7 @@ def build_boot_report(
     effective_swapchain_probe = _extract_swapchain_probe_stats(probe)
     effective_gpu_hang_recovery = _extract_gpu_hang_recovery_stats(session, probe)
     effective_runtime_diagnostics = browser_boot_diagnostics.summarize_runtime_diagnostics(
-        _enrich_runtime_diagnostics_probe(probe)
+        _enrich_runtime_diagnostics_probe(probe, session=session)
     )
 
     milestones: list[dict[str, Any]] = []
@@ -7252,6 +7368,8 @@ def build_boot_report(
         summary["renderer_memory"] = dict(effective_renderer_memory)
     if effective_memory_stats is not None:
         summary["memory_stats"] = dict(effective_memory_stats)
+    if effective_wasm_linear_memory_mb is not None:
+        summary["wasm_linear_memory_mb"] = effective_wasm_linear_memory_mb
     if effective_input_diag["scripted_inputs_sent"] > 0:
         summary["send_input"] = effective_input_diag["send_input"]
         summary["input_mode"] = effective_input_diag["input_mode"]
@@ -7475,6 +7593,10 @@ def build_telemetry_payload(
         js_heap_total_mb=effective_js_heap_total_mb,
     )
     effective_memory_stats = _build_memory_stats_summary(effective_gpu_memory, effective_renderer_memory)
+    effective_wasm_linear_memory_mb = _extract_wasm_linear_memory_mb(
+        effective_renderer_memory,
+        effective_memory_stats,
+    )
     effective_input_diag = _extract_scripted_input_diagnostics(
         session,
         probe,
@@ -7545,6 +7667,8 @@ def build_telemetry_payload(
         summary["renderer_memory"] = dict(effective_renderer_memory)
     if effective_memory_stats is not None:
         summary["memory_stats"] = dict(effective_memory_stats)
+    if effective_wasm_linear_memory_mb is not None:
+        summary["wasm_linear_memory_mb"] = effective_wasm_linear_memory_mb
     if effective_input_diag["scripted_inputs_sent"] > 0:
         summary["send_input"] = effective_input_diag["send_input"]
         summary["input_mode"] = effective_input_diag["input_mode"]
@@ -7675,7 +7799,7 @@ def build_telemetry_payload(
     if shader_quarantine is not None:
         telemetry_payload["shader_quarantine"] = shader_quarantine
     effective_runtime_diagnostics = browser_boot_diagnostics.summarize_runtime_diagnostics(
-        _enrich_runtime_diagnostics_probe(probe)
+        _enrich_runtime_diagnostics_probe(probe, session=session)
     )
     if effective_runtime_diagnostics is not None:
         telemetry_payload["runtime_diagnostics"] = effective_runtime_diagnostics
@@ -7699,7 +7823,13 @@ def load_report(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> str:
+def digest(
+    report: dict[str, Any],
+    exit_code: int,
+    max_counters: int = 12,
+    *,
+    boot_log_lines: Sequence[str] | str | None = None,
+) -> str:
     """Format a compact human-readable run digest (mirroring `run_native_boot.digest`)."""
     lines = [
         f"status: {report.get('status')} (phase {report.get('phase')}, mode {report.get('mode')}, "
@@ -8083,10 +8213,20 @@ def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> st
     host_memory = report.get("host_memory") if isinstance(report.get("host_memory"), Mapping) else (
         summary.get("host_memory") if isinstance(summary.get("host_memory"), Mapping) else None
     )
+    wasm_linear_mb = _resolve_wasm_linear_memory_mb_from_report(report, summary)
     if isinstance(host_memory, Mapping) and host_memory:
         hm_line = chrome_host_memory.format_host_memory_digest_line(host_memory)
         if hm_line:
-            lines.append(hm_line)
+            if wasm_linear_mb is not None and wasm_linear_mb > 0.0:
+                if hm_line == "chrome_host_memory: unavailable":
+                    lines.append(hm_line)
+                    lines.append(f"wasm_linear_memory: wasm_mem={wasm_linear_mb:.1f}MB")
+                else:
+                    lines.append(f"{hm_line}, wasm_mem={wasm_linear_mb:.1f}MB")
+            else:
+                lines.append(hm_line)
+    elif wasm_linear_mb is not None and wasm_linear_mb > 0.0:
+        lines.append(f"wasm_linear_memory: wasm_mem={wasm_linear_mb:.1f}MB")
     screenshots_summary = report.get("screenshots") if isinstance(report.get("screenshots"), Mapping) else (
         summary.get("screenshots") if isinstance(summary.get("screenshots"), Mapping) else None
     )
@@ -8183,11 +8323,12 @@ def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> st
             sq_parts.append(f"hashes={','.join(shown)}{suffix}")
         lines.append(f"shader_quarantine: {', '.join(sq_parts)}")
 
-    fault = report.get("fault")
-    if isinstance(fault, dict):
-        lines.append(f"stop: {fault.get('kind')} at {fault.get('va')} ({fault.get('detail')})")
-    else:
-        lines.append("stop: no fault")
+    lines.append(
+        browser_boot_diagnostics.format_stop_line(
+            report,
+            boot_log_lines=boot_log_lines,
+        )
+    )
     return "\n".join(lines)
 
 
@@ -9325,7 +9466,7 @@ def _run(
         )
         return 3
 
-    digest_text = digest(loaded_report, session.exit_code)
+    digest_text = digest(loaded_report, session.exit_code, boot_log_lines=boot_log_lines)
     (run_dir / "digest.txt").write_text(digest_text + "\n", encoding="utf-8")
     print(digest_text)
     stop_line = stop_message.select(loaded_report, HARD_STOPS_TEXT(), run_dir)

@@ -1007,12 +1007,18 @@ class TestWorkerErrorAndOomStopClassification(unittest.TestCase):
 
         base_digest = rbb.digest(report, 0)
         self.assertIn("status: ok (", base_digest)
-        self.assertIn("stop: no fault", base_digest)
+        self.assertIn("stop: WORKER_ERROR (Worker error)", base_digest)
 
         fixed_digest = bbd.format_digest(report, boot_log_lines=boot_log, base_digest=base_digest)
         self.assertIn("status: error (", fixed_digest)
         self.assertNotIn("stop: no fault", fixed_digest)
         self.assertIn("stop: WORKER_ERROR (RangeError: Array buffer allocation failed)", fixed_digest)
+
+        legacy_digest = base_digest.replace("stop: WORKER_ERROR (Worker error)", "stop: no fault")
+        legacy_fixed = bbd.format_digest(report, boot_log_lines=boot_log, base_digest=legacy_digest)
+        self.assertIn("status: error (", legacy_fixed)
+        self.assertNotIn("stop: no fault", legacy_fixed)
+        self.assertIn("stop: WORKER_ERROR (RangeError: Array buffer allocation failed)", legacy_fixed)
 
     def test_message_worker_error_alone_and_hud_worker_error_probe(self) -> None:
         # 1) message == "Worker error" without boot.log
