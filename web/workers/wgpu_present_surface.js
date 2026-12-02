@@ -616,10 +616,33 @@
     return pieces;
   }
 
+  // #2419: the runtime's ReadbackGate::DoneBlock at req.doneAddr: u32 count, magic, slot count,
+  // reports-seq flag, then the per-seq slots. The gate matches completions by seq, not by count.
+  const READBACK_DONE_SEQ_MAGIC = 0x51534252;
+
+  /** Stores req.seq in its DoneBlock slot (before the count is bumped). No-op for a bare counter. */
+  function reportReadbackSeq(memory, req, shared) {
+    if (!(req.doneAddr + 16 <= memory.byteLength)) return;
+    const head = new Uint32Array(memory, req.doneAddr, 4);
+    const slots = head[2];
+    if (head[1] !== READBACK_DONE_SEQ_MAGIC || !(slots > 0) || slots > 65536 || (slots & (slots - 1)) !== 0) return;
+    const slotAddr = req.doneAddr + 16 + ((req.seq >>> 0) & (slots - 1)) * 4;
+    if (slotAddr + 4 > memory.byteLength) return;
+    const slot = new Uint32Array(memory, slotAddr, 1);
+    if (shared) {
+      Atomics.store(head, 3, 1);
+      Atomics.store(slot, 0, req.seq >>> 0);
+    } else {
+      head[3] = 1;
+      slot[0] = req.seq >>> 0;
+    }
+  }
+
   /**
    * Writes the pieces into `memory` (the runtime's SharedArrayBuffer / ArrayBuffer) at req.dstAddr,
-   * then increments the u32 completion counter at req.doneAddr. `pieces` may be null (failed copy:
-   * the counter still advances). Returns true when the bytes were written.
+   * then reports req.seq done and increments the u32 completion counter at req.doneAddr. `pieces`
+   * may be null (failed copy: still reported done). Call once per request, only when nothing can
+   * write req.dstAddr for it afterwards. Returns true when the bytes were written.
    */
   function deliverReadback(memory, req, pieces) {
     if (!memory || typeof memory.byteLength !== 'number') return false;
@@ -633,7 +656,9 @@
     }
     if (req.doneAddr % 4 === 0 && req.doneAddr + 4 <= memory.byteLength) {
       const counter = new Uint32Array(memory, req.doneAddr, 1);
-      if (typeof SharedArrayBuffer !== 'undefined' && memory instanceof SharedArrayBuffer) {
+      const shared = typeof SharedArrayBuffer !== 'undefined' && memory instanceof SharedArrayBuffer;
+      reportReadbackSeq(memory, req, shared);
+      if (shared) {
         Atomics.add(counter, 0, 1);
         Atomics.notify(new Int32Array(memory, req.doneAddr, 1), 0);
       } else {
@@ -2642,6 +2667,11 @@
           evicted.staging = null;
           evicted.layout = null;
         }
+        // Never mapped, so nothing writes it any more: report it done (failed).
+        if (evicted) {
+          deliverReadback(host._guestMemory, evicted.req, null);
+          host.readbackStats.failed += 1;
+        }
       }
       const entry = { req, staging: null, layout: null };
       host._recordedReadbacks.push(entry);
@@ -2686,7 +2716,10 @@
       const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
+        let finished = false;
         const finish = (pieces) => {
+          if (finished) return;
+          finished = true;
           const ok = deliverReadback(host._guestMemory, entry.req, pieces);
           if (ok) {
             host.readbackStats.delivered += 1;

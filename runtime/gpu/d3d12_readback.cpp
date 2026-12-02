@@ -60,6 +60,11 @@ size_t safe_mark_written_span(uint64_t va, uint64_t bytes, bool* clamped_out) no
 
 }  // namespace
 
+static_assert(sizeof(ReadbackGate::DoneBlock) == 16 + 4 * ReadbackGate::kDoneSeqSlots,
+              "ReadbackGate::DoneBlock is shared with the consumer: count, magic, slot_count, flag, slots");
+static_assert((ReadbackGate::kDoneSeqSlots & (ReadbackGate::kDoneSeqSlots - 1)) == 0,
+              "kDoneSeqSlots must be a power of two (u32 seq wrap)");
+
 ReadbackGate::ReadbackGate(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
     : hold_(hold),
       state_(std::make_shared<State>(
@@ -75,12 +80,14 @@ ReadbackGate::~ReadbackGate() {
     // holds a shared_ptr<State> so it safely observes stop_ and exits without UAF.
     std::deque<Parked> dropped;
     std::deque<PendingRange> dropped_ranges;
+    std::deque<PendingRange> dropped_evicted;
     std::thread poller_to_finish;
     {
         std::lock_guard<std::mutex> lock(state_->mutex_);
         state_->stop_ = true;
         dropped.swap(state_->parked_);
         dropped_ranges.swap(state_->ranges_);
+        dropped_evicted.swap(state_->evicted_live_);
         state_->pending_bytes_ = 0;
         sync_parked_atomic_locked(*state_);
         if (poller_.joinable()) {
@@ -97,6 +104,7 @@ ReadbackGate::~ReadbackGate() {
     }
     dropped.clear();
     dropped_ranges.clear();
+    dropped_evicted.clear();
 }
 
 ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
@@ -147,6 +155,13 @@ ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, Re
             st.ranges_.pop_front();
             st.pending_bytes_ = old.bytes >= st.pending_bytes_ ? 0u : (st.pending_bytes_ - old.bytes);
             ++st.ranges_evicted_;
+            if (st.per_seq_ && old.on_complete && old.seq > done) {
+                // #2419: the consumer may still write this read-back's scratch (owned by the
+                // completion): keep it alive, never run, until its seq is reported done.
+                ++st.evicted_held_;
+                st.evicted_live_.push_back(std::move(old));
+                continue;
+            }
             evicted_ranges.push_back(std::move(old));
         }
 
@@ -195,21 +210,49 @@ ReadbackSlot ReadbackGate::issue_compute_readback(uint64_t guest_va, uint64_t by
     return issue_slot_impl(guest_va, bytes, ReadbackKind::ComputeReadback, tag);
 }
 
+uint64_t ReadbackGate::seq_prefix_locked(const State& st, uint64_t from) {
+    uint64_t p = from;
+    while (p < st.issued_) {
+        const uint64_t next = p + 1;
+        if (st.done_.slots[next & (kDoneSeqSlots - 1)].load(std::memory_order_acquire) != static_cast<uint32_t>(next)) {
+            break;
+        }
+        p = next;
+    }
+    return p;
+}
+
+void ReadbackGate::reset_seq_slots_locked(State& st, uint64_t base_seq) {
+    // A slot never holds a seq it waits for next: base_seq differs from base_seq + 1 .. + kDoneSeqSlots.
+    for (auto& slot : st.done_.slots) {
+        slot.store(static_cast<uint32_t>(base_seq), std::memory_order_relaxed);
+    }
+}
+
 uint64_t ReadbackGate::peek_completed_locked(const State& st) {
-    const uint32_t v = st.done_.load(std::memory_order_acquire);
+    const uint32_t v = st.done_.count.load(std::memory_order_acquire);
+    // The flag is stored before the count it precedes, so it is read after the count.
+    if (st.per_seq_ || st.done_.consumer_reports_seq.load(std::memory_order_acquire) != 0) {
+        return seq_prefix_locked(st, st.reported_seen_);
+    }
     const uint64_t wraps = st.done_wraps_ + (v < st.done_last_ ? 1ull : 0ull);
     const uint64_t raw = (wraps << 32) | static_cast<uint64_t>(v);
     return std::max(raw, st.reported_seen_);
 }
 
 uint64_t ReadbackGate::completed_locked(State& st) {
-    const uint32_t v = st.done_.load(std::memory_order_acquire);
+    const uint32_t v = st.done_.count.load(std::memory_order_acquire);
     if (v < st.done_last_) {
         ++st.done_wraps_;
     }
     st.done_last_ = v;
     st.fast_done_last_.store(v, std::memory_order_release);
-    const uint64_t reported = std::max((st.done_wraps_ << 32) | static_cast<uint64_t>(v), st.reported_seen_);
+    if (!st.per_seq_ && st.done_.consumer_reports_seq.load(std::memory_order_acquire) != 0) {
+        st.per_seq_ = true;
+    }
+    // Per-seq: done up to the first read-back not reported yet, however many later ones were counted.
+    const uint64_t reported = st.per_seq_ ? seq_prefix_locked(st, st.reported_seen_)
+                                          : std::max((st.done_wraps_ << 32) | static_cast<uint64_t>(v), st.reported_seen_);
     if (reported > st.reported_seen_) {
         count_work(Work::ReadbacksCompleted, reported - st.reported_seen_);
         st.reported_seen_ = reported;
@@ -255,6 +298,9 @@ uint64_t ReadbackGate::completed_locked(State& st) {
         st.completed_ring_[tail] = finished;
         ++st.completed_count_;
         st.seen_ = std::max(st.seen_, r.seq);
+    }
+    while (!st.evicted_live_.empty() && st.evicted_live_.front().seq <= done) {
+        st.evicted_live_.pop_front();  // its copy can no longer write: release the scratch (not run)
     }
     st.seen_ = std::max(st.seen_, done);
     const uint64_t reconciled =
@@ -387,11 +433,14 @@ size_t ReadbackGate::reset(bool release_parked) {
     State& st = *state_;
     std::deque<Parked> cleared_parked;
     std::deque<PendingRange> cleared_ranges;
+    std::deque<PendingRange> cleared_evicted;
     {
         std::lock_guard<std::mutex> lock(st.mutex_);
         cleared_parked.swap(st.parked_);
         cleared_ranges.swap(st.ranges_);
-        st.done_.store(0u, std::memory_order_release);
+        cleared_evicted.swap(st.evicted_live_);
+        reset_seq_slots_locked(st, 0);
+        st.done_.count.store(0u, std::memory_order_release);
         st.done_last_ = 0;
         st.done_wraps_ = 0;
         st.issued_ = 0;
@@ -424,6 +473,7 @@ size_t ReadbackGate::reset(bool release_parked) {
     }
     cleared_parked.clear();
     cleared_ranges.clear();
+    cleared_evicted.clear();
     return cleared_count;
 }
 
@@ -640,7 +690,7 @@ size_t ReadbackGate::poll() {
     if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0) {
         const uint64_t issued = st.fast_issued_.load(std::memory_order_acquire);
         const uint64_t reconciled = st.fast_reconciled_.load(std::memory_order_acquire);
-        const uint32_t done_now = st.done_.load(std::memory_order_acquire);
+        const uint32_t done_now = st.done_.count.load(std::memory_order_acquire);
         if (reconciled >= issued && done_now == st.fast_done_last_.load(std::memory_order_acquire) &&
             st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0 &&
             st.fast_issued_.load(std::memory_order_acquire) == issued) {
@@ -761,6 +811,11 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.parked_overflows = st.parked_overflows_;
     s.timed_out_releases = st.timed_out_releases_;
     s.clamped_ranges = st.clamped_ranges_;
+    s.per_seq = st.per_seq_;
+    const uint64_t counted =
+        (st.done_wraps_ << 32) | static_cast<uint64_t>(st.done_.count.load(std::memory_order_acquire));
+    s.reported_ahead = s.per_seq && counted > done ? counted - done : 0u;
+    s.evicted_held = st.evicted_held_;
     s.issued_by_kind = st.issued_by_kind_;
     s.completed_by_kind = st.completed_by_kind_;
     s.bytes_by_kind = st.bytes_by_kind_;
@@ -770,11 +825,12 @@ ReadbackGate::Stats ReadbackGate::stats() const {
 bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
     State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
-    if (!st.parked_.empty() || !st.ranges_.empty()) {
+    if (!st.parked_.empty() || !st.ranges_.empty() || !st.evicted_live_.empty()) {
         return false;
     }
     const uint32_t low = static_cast<uint32_t>(base_seq & 0xFFFFFFFFull);
-    st.done_.store(low, std::memory_order_release);
+    reset_seq_slots_locked(st, base_seq);
+    st.done_.count.store(low, std::memory_order_release);
     st.done_last_ = low;
     st.done_wraps_ = base_seq >> 32;
     st.issued_ = base_seq;

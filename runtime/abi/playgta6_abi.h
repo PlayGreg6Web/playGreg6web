@@ -913,8 +913,11 @@ static_assert(sizeof(GpuCreateTexture2Payload) == 40, "GpuCreateTexture2Payload 
 // Read-back (opcodes 39 / 40, G66). The consumer runs the copy in stream order (after every packet
 // before it), maps the staging buffer and writes the bytes to `dst_addr`, an address in the
 // producer's memory (the browser build: a wasm linear-memory offset). Only then does it atomically
-// add 1 to the u32 at `done_addr`, also when the copy failed (nothing written). Completions are
-// counted, not matched: the producer waits until the counter reaches the number it issued.
+// add 1 to the u32 at `done_addr`, also when the copy failed (nothing written). If the u32 at
+// `done_addr + 4` is 0x51534252 ('RBSQ'), `done_addr` is a ReadbackGate::DoneBlock (d3d12_readback.h):
+// before adding 1 the consumer stores 1 at `done_addr + 12` and `seq` in the u32 slot
+// `done_addr + 16 + (seq % slot_count) * 4` (slot_count at `done_addr + 8`), and the producer matches
+// completions per seq (#2419: they finish out of issue order). Otherwise completions are counted.
 struct GpuReadbackBufferPayload {
     uint32_t seq;        // 1-based issue number (diagnostics)
     uint32_t buffer_id;  // source buffer
