@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -268,6 +270,8 @@ class TestChromeHostMemorySampler(unittest.TestCase):
             self.assertEqual(chm.query_job_object_pids(12345), [])
             self.assertEqual(chm.enumerate_windows_parent_map(), ({}, {}))
             self.assertIsNone(chm.read_process_memory_bytes(1234))
+            self.assertIsNone(chm.read_process_command_line(1234))
+            self.assertEqual(chm.query_windows_process_command_lines_cim([1234]), {})
 
     def test_gpu_unavailable_still_reports_ram_and_marks_gpu_unavailable(self) -> None:
         sampler = chm.ChromeHostMemorySampler(
@@ -287,6 +291,195 @@ class TestChromeHostMemorySampler(unittest.TestCase):
     def test_format_host_memory_digest_line_empty_inputs(self) -> None:
         self.assertEqual(chm.format_host_memory_digest_line(None), "")
         self.assertEqual(chm.format_host_memory_digest_line({}), "")
+
+    def test_classify_chrome_role_handles_quoted_type_flags(self) -> None:
+        self.assertEqual(
+            chm.classify_chrome_role(201, command_line='chrome.exe --type="gpu-process" --use-gl=angle'),
+            "gpu_process",
+        )
+        self.assertEqual(
+            chm.classify_chrome_role(301, command_line="chrome.exe --type='renderer' --lang=en-US"),
+            "renderer",
+        )
+        self.assertEqual(
+            chm.classify_chrome_role(401, command_line='chrome.exe --type="utility" --utility-sub-type=network'),
+            "utility",
+        )
+
+    def test_parse_cim_process_command_lines_json_handles_dict_list_and_invalid(self) -> None:
+        # PowerShell 5.1 emits a single JSON object when only 1 process matches
+        single = json.dumps({"ProcessId": 4200, "CommandLine": "chrome.exe --type=gpu-process"})
+        self.assertEqual(
+            chm.parse_cim_process_command_lines_json(single),
+            {4200: "chrome.exe --type=gpu-process"},
+        )
+
+        # Multi-process JSON array
+        multi = json.dumps(
+            [
+                {"ProcessId": 1000, "CommandLine": "chrome.exe --remote-debugging-port=9222"},
+                {"ProcessId": 1001, "CommandLine": "chrome.exe --type=gpu-process"},
+                {"ProcessId": 1002, "CommandLine": "chrome.exe --type=renderer"},
+                {"ProcessId": 1003, "CommandLine": "chrome.exe --type=utility"},
+                {"ProcessId": 1004, "CommandLine": None},
+                {"ProcessId": -5, "CommandLine": "chrome.exe --type=renderer"},
+                {"ProcessId": True, "CommandLine": "chrome.exe --type=renderer"},
+                "not-a-dict",
+            ]
+        )
+        self.assertEqual(
+            chm.parse_cim_process_command_lines_json(multi),
+            {
+                1000: "chrome.exe --remote-debugging-port=9222",
+                1001: "chrome.exe --type=gpu-process",
+                1002: "chrome.exe --type=renderer",
+                1003: "chrome.exe --type=utility",
+            },
+        )
+        self.assertEqual(chm.parse_cim_process_command_lines_json(""), {})
+        self.assertEqual(chm.parse_cim_process_command_lines_json("not valid json"), {})
+        self.assertEqual(chm.parse_cim_process_command_lines_json("123"), {})
+
+    def test_query_windows_process_command_lines_cim_mocked(self) -> None:
+        fake_stdout = json.dumps(
+            [
+                {"ProcessId": 200, "CommandLine": "chrome.exe --type=gpu-process"},
+                {"ProcessId": 300, "CommandLine": "chrome.exe --type=renderer"},
+                {"ProcessId": 999, "CommandLine": "chrome.exe --type=utility"},
+            ]
+        )
+        fake_completed = mock.Mock(returncode=0, stdout=fake_stdout)
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            subprocess, "run", return_value=fake_completed
+        ) as run_mock:
+            res = chm.query_windows_process_command_lines_cim([200, 300], timeout_s=2.0)
+        self.assertEqual(
+            res,
+            {
+                200: "chrome.exe --type=gpu-process",
+                300: "chrome.exe --type=renderer",
+            },
+        )
+        cmd_arg = run_mock.call_args[0][0]
+        self.assertEqual(cmd_arg[0], "powershell")
+        self.assertIn("ProcessId=200 OR ProcessId=300", cmd_arg[-1])
+
+        # Timeout or non-zero exit returns {} cleanly
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="powershell", timeout=2.0)
+        ):
+            self.assertEqual(chm.query_windows_process_command_lines_cim([200]), {})
+
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(
+            subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")
+        ):
+            self.assertEqual(chm.query_windows_process_command_lines_cim([200]), {})
+
+    def test_sampler_auto_resolves_windows_roles_with_caching_pruning_and_cim_fallback(self) -> None:
+        # Step 0: browser + gpu + renderer + utility + crashpad, with NO role_map and NO initial cmdline_map
+        # Step 1: same PIDs (verifies cached cmdlines are not re-queried)
+        # Step 2: PID 102 exits; PID 106 spawns (verifies cache pruning and fresh lookup)
+        step = {"idx": 0}
+        pid_steps = [
+            [100, 101, 102, 103, 104],
+            [100, 101, 102, 103, 104],
+            [100, 101, 103, 106],
+        ]
+        mem_map = {
+            100: (100 * MIB, 140 * MIB),
+            101: (400 * MIB, 450 * MIB),
+            102: (3000 * MIB, 2000 * MIB),
+            103: (80 * MIB, 110 * MIB),
+            104: (10 * MIB, 15 * MIB),
+            106: (1500 * MIB, 1200 * MIB),
+        }
+        single_calls: list[int] = []
+        batch_calls: list[list[int]] = []
+        seen_gpu_pids: list[list[int]] = []
+
+        def fake_single_cmdline(pid: int) -> str | None:
+            single_calls.append(pid)
+            # Simulate NtQueryInformationProcess succeeding for 101, 102, 104, 106
+            # and returning None for 103 so batch CIM fallback resolves 103!
+            return {
+                101: "chrome.exe --type=gpu-process --use-gl=angle",
+                102: "chrome.exe --type=renderer --lang=en-US",
+                104: "chrome.exe --type=crashpad-handler",
+                106: "chrome.exe --type=renderer --site-per-process",
+            }.get(pid)
+
+        def fake_batch_cmdline(missing: list[int]) -> dict[int, str]:
+            batch_calls.append(list(missing))
+            return {
+                103: "chrome.exe --type=utility --utility-sub-type=network.mojom.NetworkService",
+            }
+
+        def fake_gpu(_target_pids, gpu_pids) -> dict:
+            seen_gpu_pids.append(list(gpu_pids))
+            return {"available": True, "gpu_local_mb": 256.0, "gpu_shared_mb": 32.0}
+
+        with chm.ChromeHostMemorySampler(
+            root_pid=100,
+            pid_provider=lambda: pid_steps[step["idx"]],
+            memory_reader=lambda pid: mem_map.get(pid),
+            gpu_reader=fake_gpu,
+            cmdline_reader=fake_single_cmdline,
+            cmdline_batch_reader=fake_batch_cmdline,
+        ) as sampler:
+            s0 = sampler.sample()
+            self.assertEqual(s0["by_role"]["browser"]["private_mb"], 100.0)
+            self.assertEqual(s0["by_role"]["gpu_process"]["private_mb"], 400.0)
+            self.assertEqual(s0["by_role"]["renderer"]["private_mb"], 3000.0)
+            self.assertEqual(s0["by_role"]["utility"]["private_mb"], 80.0)
+            self.assertEqual(s0["by_role"]["other"]["private_mb"], 10.0)
+            self.assertEqual(seen_gpu_pids[-1], [101])
+            self.assertEqual(single_calls, [101, 102, 103, 104])
+            self.assertEqual(batch_calls, [[103]])
+
+            # Step 1: all active PIDs are cached -> zero new lookups
+            step["idx"] = 1
+            sampler.sample()
+            self.assertEqual(single_calls, [101, 102, 103, 104])
+            self.assertEqual(batch_calls, [[103]])
+
+            # Step 2: 102 & 104 exited, 106 spawned -> only 106 queried, exited PIDs pruned
+            step["idx"] = 2
+            s2 = sampler.sample()
+            self.assertEqual(single_calls, [101, 102, 103, 104, 106])
+            self.assertEqual(batch_calls, [[103]])
+            self.assertEqual(s2["by_role"]["renderer"]["private_mb"], 1500.0)
+            self.assertNotIn(102, sampler._auto_cmdline_map)
+            self.assertNotIn(104, sampler._auto_cmdline_map)
+
+            line = sampler.format_digest_line()
+            self.assertIn("roles=[browser=100.0MB, renderer=1500.0MB, gpu_process=400.0MB, utility=80.0MB]", line)
+
+    def test_unresolvable_pid_attempts_batch_fallback_only_once(self) -> None:
+        batch_calls: list[list[int]] = []
+
+        with chm.ChromeHostMemorySampler(
+            root_pid=100,
+            pid_provider=lambda: [100, 999],
+            memory_reader=lambda pid: (50 * MIB, 60 * MIB),
+            gpu_reader=lambda _p, _g: {"available": False},
+            cmdline_reader=lambda _pid: None,
+            cmdline_batch_reader=lambda missing: (batch_calls.append(list(missing)) or {}),
+        ) as sampler:
+            sampler.sample()
+            sampler.sample()
+            sampler.sample()
+        self.assertEqual(batch_calls, [[999]])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only live OS command-line check")
+    def test_windows_live_read_process_command_line_on_self(self) -> None:
+        my_pid = os.getpid()
+        cmd = chm.read_process_command_line(my_pid)
+        self.assertIsInstance(cmd, str)
+        self.assertTrue(len(cmd or "") > 0)
+        self.assertIn("python", (cmd or "").lower())
+        self.assertIsNone(chm.read_process_command_line(0))
+        self.assertIsNone(chm.read_process_command_line(-1))
+        self.assertIsNone(chm.read_process_command_line(True))
 
 
 if __name__ == "__main__":

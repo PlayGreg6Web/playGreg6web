@@ -6087,14 +6087,14 @@ class ProcessTreeGuardTests(unittest.TestCase):
         profile = Path("prof")
         self.assertEqual(
             rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS,
-            ("--wasm-lazy-compilation", "--wasm-lazy-validation"),
+            ("--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc"),
         )
         self.assertNotIn("--no-wasm-tier-up", rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
         expected_default_flag = (
-            "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation"
+            "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc"
         )
         expected_no_tier_up_flag = (
-            "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up"
+            "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc --no-wasm-tier-up"
         )
         # Default (low_ram=False) enables lazy V8 Wasm memory-saver flags WITHOUT --no-wasm-tier-up
         # so hot functions still dynamically tier up to TurboFan.
@@ -6130,7 +6130,7 @@ class ProcessTreeGuardTests(unittest.TestCase):
         self.assertIn(expected_no_tier_up_flag, cmd_no_tier_up)
         self.assertEqual(
             rbb.extract_chrome_js_flags(cmd_no_tier_up),
-            ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+            ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc", "--no-wasm-tier-up"],
         )
 
         # Explicit wasm_memory_saver=False opts out cleanly (even if low_ram=True).
@@ -6157,7 +6157,7 @@ class ProcessTreeGuardTests(unittest.TestCase):
         js_args = [a for a in cmd_env if a.startswith("--js-flags")]
         self.assertEqual(
             js_args,
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --expose-gc"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc --expose-gc"],
         )
         self.assertEqual(cmd_env[-2:], ["--foo=1", "about:blank"])
 
@@ -6173,7 +6173,7 @@ class ProcessTreeGuardTests(unittest.TestCase):
             self.assertFalse(payload_default["wasm_no_tier_up"])
             self.assertEqual(
                 payload_default["chrome_js_flags"],
-                ["--wasm-lazy-compilation", "--wasm-lazy-validation"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc"],
             )
 
             # 2) Explicit --no-low-ram and --low-ram both keep lazy flags ON without --no-wasm-tier-up.
@@ -6200,7 +6200,7 @@ class ProcessTreeGuardTests(unittest.TestCase):
             self.assertFalse(payload_lr["wasm_no_tier_up"])
             self.assertEqual(
                 payload_lr["chrome_js_flags"],
-                ["--wasm-lazy-compilation", "--wasm-lazy-validation"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc"],
             )
 
             # 2b) Explicit --wasm-no-tier-up opts in to Liftoff-only --no-wasm-tier-up.
@@ -6213,7 +6213,7 @@ class ProcessTreeGuardTests(unittest.TestCase):
             self.assertTrue(payload_ntu["wasm_no_tier_up"])
             self.assertEqual(
                 payload_ntu["chrome_js_flags"],
-                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc", "--no-wasm-tier-up"],
             )
 
             # 3) Explicit --no-wasm-memory-saver and --eager-wasm-tier-up opt out.
@@ -6291,11 +6291,11 @@ class ProcessTreeGuardTests(unittest.TestCase):
             self.assertTrue(ntu_cmd["wasm_no_tier_up"])
             self.assertEqual(
                 ntu_cmd["chrome_js_flags"],
-                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc", "--no-wasm-tier-up"],
             )
             self.assertEqual(
                 ntu_rep["chrome_js_flags"],
-                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+                ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc", "--no-wasm-tier-up"],
             )
 
             # 6) Live CLI session with --eager-wasm-tier-up records empty chrome_js_flags.
@@ -6401,16 +6401,16 @@ class ProcessTreeGuardTests(unittest.TestCase):
                 chrome_cmd = spawned_cmds[1]
                 if wms_flag and no_tier_up_flag:
                     self.assertIn(
-                        "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up",
+                        "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc --no-wasm-tier-up",
                         chrome_cmd,
                     )
                     self.assertEqual(
                         res.chrome_js_flags,
-                        ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--no-wasm-tier-up"],
+                        ["--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc", "--no-wasm-tier-up"],
                     )
                 elif wms_flag:
                     self.assertIn(
-                        "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation",
+                        "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc",
                         chrome_cmd,
                     )
                     self.assertEqual(
@@ -6592,6 +6592,125 @@ class WorkerErrorStopAndWasmMemDigestTests(unittest.TestCase):
         rep_absent = rbb.build_boot_report(make_fake_session_result(), smoke=False, preset="smoke")
         self.assertNotIn("wasm_linear_memory_mb", rep_absent["summary"])
         self.assertNotIn("wasm_mem=", rbb.digest(rep_absent, 0))
+
+    def test_wasm_code_gc_and_opt_in_max_committed_code_mb_cli_and_args(self):
+        profile = Path("prof")
+        self.assertIn("--wasm-code-gc", rbb.DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
+
+        # Opt-in wasm_max_committed_code_mb appends --wasm-max-committed-code-mb=<MB>
+        with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+            cmd_cap = rbb.build_chrome_args(
+                Path("chrome"),
+                user_data_dir=profile,
+                cdp_port=9222,
+                headless=True,
+                wasm_max_committed_code_mb=1024,
+            )
+        self.assertEqual(
+            rbb.extract_chrome_js_flags(cmd_cap),
+            [
+                "--wasm-lazy-compilation",
+                "--wasm-lazy-validation",
+                "--wasm-code-gc",
+                "--wasm-max-committed-code-mb=1024",
+            ],
+        )
+
+        # Invalid cap values raise RunnerError
+        for bad_cap in (0, -64, True):
+            with self.assertRaises(rbb.RunnerError):
+                rbb.resolve_chrome_js_flags(wasm_max_committed_code_mb=bad_cap)
+
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            code, out, err, _, _ = fx.run_cli(
+                "--dry-run", "--trust-build", "--wasm-max-committed-code-mb", "1024", "--name", "cap-1024"
+            )
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["wasm_max_committed_code_mb"], 1024)
+            self.assertIn("--wasm-code-gc", payload["chrome_js_flags"])
+            self.assertIn("--wasm-max-committed-code-mb=1024", payload["chrome_js_flags"])
+
+            # Non-positive CLI value fails with exit code 2
+            code_bad, _, err_bad, _, _ = fx.run_cli(
+                "--dry-run", "--trust-build", "--wasm-max-committed-code-mb", "0", "--name", "cap-bad"
+            )
+            self.assertEqual(code_bad, 2, err_bad)
+
+    def test_memory_timeline_wasm_linear_memory_progression_in_report_and_digest(self):
+        mib = 1024 * 1024
+        # 1. Growing progression where latest == peak (1024 MB -> 2048 MB)
+        probe_grow = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+        probe_grow["diagnostics"] = {
+            "memory_timeline": {
+                "capacity": 256,
+                "sampleCount": 3,
+                "totalSamplesRecorded": 3,
+                "thinnedCount": 0,
+                "samples": [
+                    {"tMs": 1000, "vramBytes": 100 * mib, "jsHeapUsedBytes": 50 * mib, "wasmLinearMemoryBytes": 1024 * mib},
+                    {"tMs": 2000, "vramBytes": 150 * mib, "jsHeapUsedBytes": 60 * mib, "wasmLinearMemoryBytes": 1536 * mib},
+                    {"tMs": 3000, "vramBytes": 200 * mib, "jsHeapUsedBytes": 70 * mib, "wasmLinearMemoryBytes": 2048 * mib},
+                ],
+                "peak": {"vramBytes": 200 * mib, "jsHeapUsedBytes": 70 * mib, "wasmLinearMemoryBytes": 2048 * mib},
+                "latest": {"vramBytes": 200 * mib, "jsHeapUsedBytes": 70 * mib, "wasmLinearMemoryBytes": 2048 * mib, "liveBuffers": 42},
+            }
+        }
+        rep_grow = rbb.build_boot_report(make_fake_session_result(probe=probe_grow), smoke=False, preset="long")
+        mt_sum = rep_grow["summary"]["memory_timeline"]
+        self.assertEqual(mt_sum["wasmLinearMemoryStartMb"], 1024.0)
+        self.assertEqual(mt_sum["wasmLinearMemoryPeakMb"], 2048.0)
+        self.assertEqual(mt_sum["wasmLinearMemoryLatestMb"], 2048.0)
+        # Fallback also populates top-level summary wasm_linear_memory_mb
+        self.assertEqual(rep_grow["summary"]["wasm_linear_memory_mb"], 2048.0)
+        dig_grow = rbb.digest(rep_grow, 0)
+        mt_lines = [line for line in dig_grow.splitlines() if line.startswith("memory_timeline:")]
+        self.assertEqual(len(mt_lines), 1)
+        self.assertIn("wasm_mem=1024.0->2048.0MB", mt_lines[0])
+        self.assertNotIn("(peak ", mt_lines[0])
+
+        # 2. Progression where peak > latest (1024 MB -> 2560 MB peak -> 1536 MB latest)
+        probe_peak = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+        probe_peak["diagnostics"] = {
+            "memory_timeline": {
+                "capacity": 256,
+                "sampleCount": 3,
+                "samples": [
+                    {"tMs": 1000, "vramBytes": 100 * mib, "wasmLinearMemoryBytes": 1024 * mib},
+                    {"tMs": 2000, "vramBytes": 200 * mib, "wasmLinearMemoryBytes": 2560 * mib},
+                    {"tMs": 3000, "vramBytes": 180 * mib, "wasmLinearMemoryBytes": 1536 * mib},
+                ],
+                "peak": {"vramBytes": 200 * mib, "wasmLinearMemoryBytes": 2560 * mib},
+                "latest": {"vramBytes": 180 * mib, "wasmLinearMemoryBytes": 1536 * mib},
+            }
+        }
+        rep_peak = rbb.build_boot_report(make_fake_session_result(probe=probe_peak), smoke=False, preset="long")
+        dig_peak = rbb.digest(rep_peak, 0)
+        mt_lines_peak = [line for line in dig_peak.splitlines() if line.startswith("memory_timeline:")]
+        self.assertEqual(len(mt_lines_peak), 1)
+        self.assertIn("wasm_mem=1024.0->1536.0MB (peak 2560.0MB)", mt_lines_peak[0])
+
+        # 3. Backward-compatibility: memory_timeline without wasmLinearMemoryBytes leaves summary & digest unchanged
+        probe_legacy = make_sample_probe(boot_mode="real-wasm64", session_state="running_wasm")
+        probe_legacy["diagnostics"] = {
+            "memory_timeline": {
+                "capacity": 256,
+                "sampleCount": 2,
+                "samples": [
+                    {"tMs": 1000, "vramBytes": 100 * mib, "jsHeapUsedBytes": 50 * mib},
+                    {"tMs": 2000, "vramBytes": 150 * mib, "jsHeapUsedBytes": 60 * mib},
+                ],
+                "peak": {"vramBytes": 150 * mib, "jsHeapUsedBytes": 60 * mib},
+                "latest": {"vramBytes": 150 * mib, "jsHeapUsedBytes": 60 * mib},
+            }
+        }
+        rep_legacy = rbb.build_boot_report(make_fake_session_result(probe=probe_legacy), smoke=False, preset="long")
+        self.assertNotIn("wasmLinearMemoryStartMb", rep_legacy["summary"]["memory_timeline"])
+        dig_legacy = rbb.digest(rep_legacy, 0)
+        mt_lines_legacy = [line for line in dig_legacy.splitlines() if line.startswith("memory_timeline:")]
+        self.assertEqual(len(mt_lines_legacy), 1)
+        self.assertNotIn("wasm_mem", mt_lines_legacy[0])
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
         [--input-script PRESET] [--shader-stage-dir DIR]
         [--stream-threshold-mb MB] [--low-ram | --no-low-ram]
         [--wasm-memory-saver | --no-wasm-memory-saver | --eager-wasm-tier-up]
-        [--wasm-no-tier-up]
+        [--wasm-no-tier-up] [--wasm-max-committed-code-mb MB]
         [--pthread-pool-size N]
         [--safe-skips] [--skip-shader HASH]
         [--console-wasm-log | --no-console-wasm-log] [--screenshot-at SPEC]
@@ -157,8 +157,10 @@ TARGET_FPS_THRESHOLD = 30.0
 DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS: tuple[str, ...] = (
     "--wasm-lazy-compilation",
     "--wasm-lazy-validation",
+    "--wasm-code-gc",
 )
 V8_WASM_NO_TIER_UP_JS_FLAG: str = "--no-wasm-tier-up"
+V8_WASM_MAX_COMMITTED_CODE_MB_FLAG_PREFIX: str = "--wasm-max-committed-code-mb="
 LOW_RAM_THRESHOLD_GB = 20.0
 # Backwards-compatible alias for callers/tests; these V8 Wasm memory-saver flags are now
 # enabled by default for all Chrome runs regardless of host RAM / --no-low-ram unless
@@ -1259,6 +1261,7 @@ def resolve_chrome_js_flags(
     *,
     wasm_memory_saver: bool = True,
     wasm_no_tier_up: bool = False,
+    wasm_max_committed_code_mb: int | None = None,
     extra_js_flags: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """Return the deduplicated V8 `--js-flags` tokens active for Chrome launch."""
@@ -1267,6 +1270,16 @@ def resolve_chrome_js_flags(
         tokens.extend(DEFAULT_V8_WASM_MEMORY_SAVER_JS_FLAGS)
     if wasm_no_tier_up and V8_WASM_NO_TIER_UP_JS_FLAG not in tokens:
         tokens.append(V8_WASM_NO_TIER_UP_JS_FLAG)
+    if wasm_max_committed_code_mb is not None:
+        if (
+            isinstance(wasm_max_committed_code_mb, bool)
+            or not isinstance(wasm_max_committed_code_mb, int)
+            or wasm_max_committed_code_mb < 1
+        ):
+            raise RunnerError("--wasm-max-committed-code-mb must be a positive integer")
+        cap_flag = f"{V8_WASM_MAX_COMMITTED_CODE_MB_FLAG_PREFIX}{wasm_max_committed_code_mb}"
+        if cap_flag not in tokens:
+            tokens.append(cap_flag)
     for raw in extra_js_flags:
         for tok in str(raw).split():
             if tok and tok not in tokens:
@@ -2633,6 +2646,7 @@ def build_chrome_args(
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
     wasm_no_tier_up: bool = False,
+    wasm_max_committed_code_mb: int | None = None,
     extra_js_flags: Sequence[str] = (),
 ) -> list[str]:
     """Construct deterministic Chrome launch flags for WebGPU + CDP testing."""
@@ -2657,6 +2671,7 @@ def build_chrome_args(
         resolve_chrome_js_flags(
             wasm_memory_saver=bool(wasm_memory_saver),
             wasm_no_tier_up=bool(wasm_no_tier_up),
+            wasm_max_committed_code_mb=wasm_max_committed_code_mb,
             extra_js_flags=extra_js_flags,
         )
     )
@@ -3412,6 +3427,7 @@ class BrowserSessionResult:
     low_ram: bool = False
     wasm_memory_saver: bool = True
     wasm_no_tier_up: bool = False
+    wasm_max_committed_code_mb: int | None = None
     chrome_js_flags: list[str] = field(default_factory=list)
     safe_skips: bool = False
     skip_shaders: list[str] = field(default_factory=list)
@@ -5380,6 +5396,63 @@ def extract_renderer_memory_from_console_lines(lines: Sequence[str] | None) -> d
     return found
 
 
+def _summarize_memory_timeline_wasm_linear(memory_timeline: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Summarize Wasm linear memory progression (`start`/`peak`/`latest`) from `memory_timeline`."""
+    if not isinstance(memory_timeline, Mapping):
+        return None
+    sample_vals: list[int] = []
+    samples = memory_timeline.get("samples")
+    if isinstance(samples, list):
+        for entry in samples:
+            if not isinstance(entry, Mapping):
+                continue
+            for key in ("wasmLinearMemoryBytes", "wasm_linear_memory_bytes"):
+                val = _sanitize_optional_non_negative_int(entry.get(key))
+                if val is not None:
+                    sample_vals.append(val)
+                    break
+
+    peak_bytes: int | None = None
+    peak_entry = memory_timeline.get("peak")
+    if isinstance(peak_entry, Mapping):
+        for key in ("wasmLinearMemoryBytes", "wasm_linear_memory_bytes"):
+            val = _sanitize_optional_non_negative_int(peak_entry.get(key))
+            if val is not None:
+                peak_bytes = val
+                break
+
+    latest_bytes: int | None = None
+    latest_entry = memory_timeline.get("latest")
+    if isinstance(latest_entry, Mapping):
+        for key in ("wasmLinearMemoryBytes", "wasm_linear_memory_bytes"):
+            val = _sanitize_optional_non_negative_int(latest_entry.get(key))
+            if val is not None:
+                latest_bytes = val
+                break
+
+    all_vals = list(sample_vals)
+    if peak_bytes is not None:
+        all_vals.append(peak_bytes)
+    if latest_bytes is not None:
+        all_vals.append(latest_bytes)
+    if not all_vals:
+        return None
+
+    start_bytes = sample_vals[0] if sample_vals else (latest_bytes if latest_bytes is not None else peak_bytes)
+    eff_latest = latest_bytes if latest_bytes is not None else (sample_vals[-1] if sample_vals else peak_bytes)
+    eff_peak = max(all_vals)
+    assert start_bytes is not None and eff_latest is not None
+    mib = 1024.0 * 1024.0
+    return {
+        "start_bytes": start_bytes,
+        "peak_bytes": eff_peak,
+        "latest_bytes": eff_latest,
+        "start_mb": round(start_bytes / mib, 1),
+        "peak_mb": round(eff_peak / mib, 1),
+        "latest_mb": round(eff_latest / mib, 1),
+    }
+
+
 def _extract_renderer_memory_stats(
     session: BrowserSessionResult,
     probe: Mapping[str, Any] | None = None,
@@ -5507,6 +5580,17 @@ def _extract_renderer_memory_stats(
             if val is not None:
                 wasm_mem_vals.append(val)
                 break
+
+    for mt_candidate in (
+        diag.get("memory_timeline"),
+        diag_gpu.get("memory_timeline"),
+        boot_gpu.get("memory_timeline"),
+        boot_state.get("memory_timeline"),
+        probe_map.get("memory_timeline"),
+    ):
+        mt_wasm = _summarize_memory_timeline_wasm_linear(mt_candidate)
+        if mt_wasm is not None:
+            wasm_mem_vals.append(int(mt_wasm["peak_bytes"]))
 
     log_sources: list[Sequence[str]] = [session.console_lines]
     hud = probe_map.get("hud")
@@ -6217,6 +6301,7 @@ def run_browser_session(
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
     wasm_no_tier_up: bool = False,
+    wasm_max_committed_code_mb: int | None = None,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool | None = None,
@@ -6342,10 +6427,12 @@ def run_browser_session(
         low_ram=bool(low_ram),
         wasm_memory_saver=bool(wasm_memory_saver),
         wasm_no_tier_up=bool(wasm_no_tier_up),
+        wasm_max_committed_code_mb=wasm_max_committed_code_mb,
         chrome_js_flags=list(
             resolve_chrome_js_flags(
                 wasm_memory_saver=bool(wasm_memory_saver),
                 wasm_no_tier_up=bool(wasm_no_tier_up),
+                wasm_max_committed_code_mb=wasm_max_committed_code_mb,
             )
         ),
         safe_skips=effective_safe_skips,
@@ -6425,6 +6512,7 @@ def run_browser_session(
             low_ram=bool(low_ram),
             wasm_memory_saver=bool(wasm_memory_saver),
             wasm_no_tier_up=bool(wasm_no_tier_up),
+            wasm_max_committed_code_mb=wasm_max_committed_code_mb,
         )
         result.chrome_js_flags = extract_chrome_js_flags(chrome_cmd)
 
@@ -7185,6 +7273,7 @@ def build_boot_report(
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
     wasm_no_tier_up: bool = False,
+    wasm_max_committed_code_mb: int | None = None,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
@@ -7540,7 +7629,7 @@ def build_boot_report(
         report["pass_cmd_ms"] = pass_cmd_ms
     if memory_timeline is not None:
         report["memory_timeline"] = memory_timeline
-        summary["memory_timeline"] = {
+        mt_summary: dict[str, Any] = {
             "capacity": memory_timeline.get("capacity"),
             "sampleCount": memory_timeline.get("sampleCount"),
             "totalSamplesRecorded": memory_timeline.get("totalSamplesRecorded"),
@@ -7548,6 +7637,12 @@ def build_boot_report(
             "peak": memory_timeline.get("peak"),
             "latest": memory_timeline.get("latest"),
         }
+        mt_wasm_linear = _summarize_memory_timeline_wasm_linear(memory_timeline)
+        if mt_wasm_linear is not None:
+            mt_summary["wasmLinearMemoryStartMb"] = mt_wasm_linear["start_mb"]
+            mt_summary["wasmLinearMemoryPeakMb"] = mt_wasm_linear["peak_mb"]
+            mt_summary["wasmLinearMemoryLatestMb"] = mt_wasm_linear["latest_mb"]
+        summary["memory_timeline"] = mt_summary
     if shader_quarantine is not None:
         report["shader_quarantine"] = shader_quarantine
         summary["shader_quarantine"] = shader_quarantine
@@ -7555,11 +7650,17 @@ def build_boot_report(
     if not effective_chrome_js_flags:
         effective_wms = bool(wasm_memory_saver and session.wasm_memory_saver)
         effective_no_tier_up = bool(wasm_no_tier_up or session.wasm_no_tier_up)
-        if effective_wms or effective_no_tier_up:
+        effective_max_code_mb = (
+            wasm_max_committed_code_mb
+            if wasm_max_committed_code_mb is not None
+            else session.wasm_max_committed_code_mb
+        )
+        if effective_wms or effective_no_tier_up or effective_max_code_mb is not None:
             effective_chrome_js_flags = list(
                 resolve_chrome_js_flags(
                     wasm_memory_saver=effective_wms,
                     wasm_no_tier_up=effective_no_tier_up,
+                    wasm_max_committed_code_mb=effective_max_code_mb,
                 )
             )
     if effective_chrome_js_flags:
@@ -7578,6 +7679,7 @@ def build_telemetry_payload(
     low_ram: bool = False,
     wasm_memory_saver: bool = True,
     wasm_no_tier_up: bool = False,
+    wasm_max_committed_code_mb: int | None = None,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
@@ -8308,6 +8410,18 @@ def digest(
         peak_heap = _sanitize_optional_non_negative_int(mt_peak.get("jsHeapUsedBytes"))
         if peak_heap is not None and peak_heap > 0:
             mt_parts.append(f"peak_heap={round(peak_heap / (1024.0 * 1024.0), 1):.1f}MB")
+        mt_wasm_linear = _summarize_memory_timeline_wasm_linear(memory_timeline)
+        if mt_wasm_linear is not None and mt_wasm_linear["peak_mb"] > 0.0:
+            start_mb = float(mt_wasm_linear["start_mb"])
+            latest_mb = float(mt_wasm_linear["latest_mb"])
+            peak_mb = float(mt_wasm_linear["peak_mb"])
+            if start_mb != latest_mb or peak_mb > latest_mb:
+                if peak_mb > latest_mb:
+                    mt_parts.append(f"wasm_mem={start_mb:.1f}->{latest_mb:.1f}MB (peak {peak_mb:.1f}MB)")
+                else:
+                    mt_parts.append(f"wasm_mem={start_mb:.1f}->{latest_mb:.1f}MB")
+            else:
+                mt_parts.append(f"peak_wasm_mem={peak_mb:.1f}MB")
         mt_latest = memory_timeline.get("latest") if isinstance(memory_timeline.get("latest"), Mapping) else mt_peak
         if isinstance(mt_latest, Mapping) and mt_latest:
             live_bits: list[str] = []
@@ -8511,6 +8625,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"opt in to Liftoff-only Wasm execution by appending {V8_WASM_NO_TIER_UP_JS_FLAG} to Chrome "
             "--js-flags (useful on <= 20 GB RAM hosts to avoid TurboFan JIT memory overhead at the cost "
             "of ~1.7-2x slower hot guest CPU loops; cannot be combined with --no-wasm-memory-saver / --eager-wasm-tier-up)"
+        ),
+    )
+    p.add_argument(
+        "--wasm-max-committed-code-mb",
+        dest="wasm_max_committed_code_mb",
+        type=int,
+        default=None,
+        help=(
+            "optional positive MiB cap passed as --wasm-max-committed-code-mb=<MB> to Chrome --js-flags "
+            "to tighten V8 Wasm code GC pressure (opt-in; V8 default is 4095 MB and a too-low hard cap "
+            "can trigger V8 fatal OOM on large split Wasm64 modules)"
         ),
     )
     p.add_argument("--trust-build", action="store_true", help="skip build staleness checks and use existing artifacts")
@@ -8806,6 +8931,9 @@ def _run(
     )
     wasm_memory_saver_enabled = bool(args.wasm_memory_saver)
     wasm_no_tier_up_enabled = bool(args.wasm_no_tier_up)
+    wasm_max_committed_code_mb = args.wasm_max_committed_code_mb
+    if wasm_max_committed_code_mb is not None and wasm_max_committed_code_mb < 1:
+        raise RunnerError("--wasm-max-committed-code-mb must be >= 1")
     if not wasm_memory_saver_enabled and wasm_no_tier_up_enabled:
         raise RunnerError(
             "cannot combine --wasm-no-tier-up with --no-wasm-memory-saver / --eager-wasm-tier-up"
@@ -8814,6 +8942,7 @@ def _run(
         resolve_chrome_js_flags(
             wasm_memory_saver=wasm_memory_saver_enabled,
             wasm_no_tier_up=wasm_no_tier_up_enabled,
+            wasm_max_committed_code_mb=wasm_max_committed_code_mb,
         )
     )
     default_jobs = os.cpu_count() or 1
@@ -9075,6 +9204,7 @@ def _run(
                 "pthread_pool_size": effective_pthread_pool_size,
                 "wasm_memory_saver": wasm_memory_saver_enabled,
                 "wasm_no_tier_up": wasm_no_tier_up_enabled,
+                "wasm_max_committed_code_mb": wasm_max_committed_code_mb,
                 "chrome_js_flags": list(effective_chrome_js_flags),
                 "boot_options": resolved_boot_options,
                 "boot_options_staging": boot_options_staging_preview,
@@ -9227,6 +9357,7 @@ def _run(
             "low_ram": low_ram_enabled,
             "wasm_memory_saver": wasm_memory_saver_enabled,
             "wasm_no_tier_up": wasm_no_tier_up_enabled,
+            "wasm_max_committed_code_mb": wasm_max_committed_code_mb,
             "safe_skips": safe_skips,
             "skip_shaders": list(skip_shaders),
             "console_wasm_log": console_wasm_log,
@@ -9266,6 +9397,7 @@ def _run(
                 stream_threshold_mb=stream_threshold_mb,
                 wasm_memory_saver=wasm_memory_saver_enabled,
                 wasm_no_tier_up=wasm_no_tier_up_enabled,
+                wasm_max_committed_code_mb=wasm_max_committed_code_mb,
                 safe_skips=safe_skips,
                 skip_shaders=skip_shaders,
                 boot_options=resolved_boot_options,
@@ -9333,6 +9465,7 @@ def _run(
                 "low_ram": low_ram_enabled,
                 "wasm_memory_saver": wasm_memory_saver_enabled,
                 "wasm_no_tier_up": wasm_no_tier_up_enabled,
+                "wasm_max_committed_code_mb": wasm_max_committed_code_mb,
                 "safe_skips": safe_skips,
                 "skip_shaders": list(skip_shaders),
                 "console_wasm_log": console_wasm_log,
@@ -9383,6 +9516,7 @@ def _run(
                 stream_threshold_mb=stream_threshold_mb,
                 wasm_memory_saver=wasm_memory_saver_enabled,
                 wasm_no_tier_up=wasm_no_tier_up_enabled,
+                wasm_max_committed_code_mb=wasm_max_committed_code_mb,
                 safe_skips=safe_skips,
                 skip_shaders=skip_shaders,
                 boot_options=resolved_boot_options,
@@ -9469,9 +9603,15 @@ def _run(
             "pthread_pool_size": effective_pthread_pool_size,
             "wasm_memory_saver": wasm_memory_saver_enabled,
             "wasm_no_tier_up": wasm_no_tier_up_enabled,
+            "wasm_max_committed_code_mb": wasm_max_committed_code_mb,
             "chrome_js_flags": (
                 list(session.chrome_js_flags)
-                if session.chrome_js_flags or (not wasm_memory_saver_enabled and not wasm_no_tier_up_enabled)
+                if session.chrome_js_flags
+                or (
+                    not wasm_memory_saver_enabled
+                    and not wasm_no_tier_up_enabled
+                    and wasm_max_committed_code_mb is None
+                )
                 else list(effective_chrome_js_flags)
             ),
             "boot_options": resolved_boot_options,

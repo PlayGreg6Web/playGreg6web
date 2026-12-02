@@ -110,7 +110,7 @@ class HostRamDetectionTests(unittest.TestCase):
         self.assertEqual(rbb.LOW_RAM_PTHREAD_POOL_SIZE, 4)
         self.assertEqual(
             rbb.LOW_RAM_V8_JS_FLAGS,
-            ("--wasm-lazy-compilation", "--wasm-lazy-validation"),
+            ("--wasm-lazy-compilation", "--wasm-lazy-validation", "--wasm-code-gc"),
         )
         self.assertEqual(rbb.V8_WASM_NO_TIER_UP_JS_FLAG, "--no-wasm-tier-up")
 
@@ -241,7 +241,7 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags = [a for a in merged if a.startswith("--js-flags=")]
         self.assertEqual(
             js_flags,
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc"],
         )
 
         # Merging into an existing --js-flags= preserves order and avoids duplicates
@@ -255,7 +255,7 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags2 = [a for a in merged2 if a.startswith("--js-flags=")]
         self.assertEqual(
             js_flags2,
-            ["--js-flags=--expose-gc --wasm-lazy-compilation --wasm-lazy-validation"],
+            ["--js-flags=--expose-gc --wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc"],
         )
 
         # Two-token form + duplicate repeated --js-flags consolidated into one
@@ -270,7 +270,10 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags3 = [a for a in merged3 if a.startswith("--js-flags")]
         self.assertEqual(
             js_flags3,
-            ["--js-flags=--expose-gc --no-wasm-tier-up --wasm-lazy-validation --wasm-lazy-compilation"],
+            [
+                "--js-flags=--expose-gc --no-wasm-tier-up --wasm-lazy-validation "
+                "--wasm-lazy-compilation --wasm-code-gc"
+            ],
         )
         self.assertEqual(merged3[-1], "about:blank")
 
@@ -282,7 +285,7 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         std = rbb.build_chrome_args(Path("chrome.exe"), user_data_dir=profile, cdp_port=9222, headless=True)
         self.assertEqual(
             [a for a in std if a.startswith("--js-flags=")],
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc"],
         )
 
         eager = rbb.build_chrome_args(
@@ -306,7 +309,7 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         js_flags = [a for a in low if a.startswith("--js-flags=")]
         self.assertEqual(
             js_flags,
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --expose-gc"],
+            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc --expose-gc"],
         )
 
         no_tier_up = rbb.build_chrome_args(
@@ -320,7 +323,10 @@ class ChromeJsFlagsMergingTests(unittest.TestCase):
         )
         self.assertEqual(
             [a for a in no_tier_up if a.startswith("--js-flags=")],
-            ["--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --no-wasm-tier-up --expose-gc"],
+            [
+                "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation "
+                "--wasm-code-gc --no-wasm-tier-up --expose-gc"
+            ],
         )
 
 
@@ -556,7 +562,7 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
             self.assertEqual(len(spawned_cmds), 2)
             chrome_cmd = spawned_cmds[1]
             self.assertIn(
-                "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation",
+                "--js-flags=--wasm-lazy-compilation --wasm-lazy-validation --wasm-code-gc",
                 chrome_cmd,
             )
             self.assertEqual(len(navigated_urls), 1)

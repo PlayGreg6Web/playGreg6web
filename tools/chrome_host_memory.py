@@ -18,8 +18,10 @@ testable offline on any platform without spawning Chrome.
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Callable, Collection, Mapping, Sequence
@@ -45,7 +47,7 @@ _ROLE_ALIASES: dict[str, str] = {
     "other": "other",
 }
 
-_CMDLINE_TYPE_RE = re.compile(r"--type=([A-Za-z0-9_-]+)", re.IGNORECASE)
+_CMDLINE_TYPE_RE = re.compile(r'--type=["\']?([A-Za-z0-9_-]+)', re.IGNORECASE)
 _PDH_PID_RE = re.compile(r"^pid_(\d+)(?:_|$)", re.IGNORECASE)
 
 # Windows API constants
@@ -55,6 +57,13 @@ _PROCESS_QUERY_INFORMATION = 0x0400
 _PROCESS_VM_READ = 0x0010
 _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
 _ERROR_MORE_DATA = 234
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+_STATUS_SUCCESS = 0x00000000
+_STATUS_BUFFER_OVERFLOW = 0x80000005
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+_STATUS_BUFFER_TOO_SMALL = 0xC0000023
+_MAX_CMDLINE_BUFFER_BYTES = 1024 * 1024
+_WIN_CREATE_NO_WINDOW = 0x08000000
 
 # PDH constants (from Windows SDK pdh.h)
 _PDH_FMT_LONG = 0x00000100
@@ -666,6 +675,170 @@ def read_process_memory_bytes(pid: int) -> tuple[int, int] | None:
         return None
 
 
+def parse_cim_process_command_lines_json(raw_json: str | None) -> dict[int, str]:
+    """Parse JSON from PowerShell `Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine`."""
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return {}
+    entries: list[Any]
+    if isinstance(parsed, Mapping):
+        entries = [parsed]
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        return {}
+    out: dict[int, str] = {}
+    for item in entries:
+        if not isinstance(item, Mapping):
+            continue
+        raw_pid = item.get("ProcessId")
+        if raw_pid is None:
+            raw_pid = item.get("processId")
+        if isinstance(raw_pid, bool):
+            continue
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+        cmdline = item.get("CommandLine")
+        if cmdline is None:
+            cmdline = item.get("commandLine")
+        if isinstance(cmdline, str) and cmdline.strip():
+            out[pid] = cmdline
+    return out
+
+
+def read_process_command_line(pid: int) -> str | None:
+    """Read a Windows process's command line via `NtQueryInformationProcess(ProcessCommandLineInformation)`."""
+    if sys.platform != "win32" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _UNICODE_STRING(ctypes.Structure):
+            _fields_ = [
+                ("Length", wintypes.USHORT),
+                ("MaximumLength", wintypes.USHORT),
+                ("Buffer", ctypes.c_void_p),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        ntdll.NtQueryInformationProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            handle = k32.OpenProcess(_PROCESS_QUERY_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            ret_len = wintypes.ULONG(0)
+            buf_size = 512
+            for _ in range(4):
+                if buf_size <= 0 or buf_size > _MAX_CMDLINE_BUFFER_BYTES:
+                    return None
+                buf = (ctypes.c_ubyte * buf_size)()
+                status = ntdll.NtQueryInformationProcess(
+                    handle,
+                    _PROCESS_COMMAND_LINE_INFORMATION,
+                    ctypes.byref(buf),
+                    buf_size,
+                    ctypes.byref(ret_len),
+                )
+                ustatus = int(status) & 0xFFFFFFFF
+                if ustatus == _STATUS_SUCCESS:
+                    if buf_size < ctypes.sizeof(_UNICODE_STRING):
+                        return None
+                    us = _UNICODE_STRING.from_buffer(buf)
+                    byte_len = int(us.Length)
+                    buf_ptr = us.Buffer
+                    if not buf_ptr or byte_len <= 0:
+                        return ""
+                    base_addr = ctypes.addressof(buf)
+                    if buf_ptr < base_addr or (buf_ptr + byte_len) > (base_addr + buf_size):
+                        return None
+                    return ctypes.wstring_at(buf_ptr, byte_len // 2)
+                if ustatus in (
+                    _STATUS_INFO_LENGTH_MISMATCH,
+                    _STATUS_BUFFER_TOO_SMALL,
+                    _STATUS_BUFFER_OVERFLOW,
+                ):
+                    needed = int(ret_len.value)
+                    if needed <= buf_size:
+                        needed = buf_size * 2
+                    else:
+                        needed += 64
+                    buf_size = needed
+                    continue
+                return None
+        finally:
+            k32.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+    return None
+
+
+def query_windows_process_command_lines_cim(
+    pids: Collection[int] | None = None,
+    *,
+    timeout_s: float = 3.0,
+) -> dict[int, str]:
+    """Fallback batch Windows command-line lookup via PowerShell `Get-CimInstance Win32_Process`."""
+    if sys.platform != "win32":
+        return {}
+    clean_pids: list[int] | None = None
+    if pids is not None:
+        clean_pids = sorted(
+            {int(p) for p in pids if isinstance(p, int) and not isinstance(p, bool) and p > 0}
+        )
+        if not clean_pids:
+            return {}
+    if clean_pids is not None and len(clean_pids) <= 64:
+        wql_filter = " OR ".join(f"ProcessId={pid}" for pid in clean_pids)
+    else:
+        wql_filter = "Name='chrome.exe' OR Name='msedge.exe' OR Name='chromium.exe'"
+    ps_cmd = (
+        f"Get-CimInstance Win32_Process -Filter \"{wql_filter}\" "
+        "| Select-Object ProcessId,CommandLine "
+        "| ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=max(0.5, float(timeout_s)),
+            creationflags=_WIN_CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+    parsed = parse_cim_process_command_lines_json(proc.stdout)
+    if clean_pids is not None:
+        allowed = set(clean_pids)
+        return {pid: cmd for pid, cmd in parsed.items() if pid in allowed}
+    return parsed
+
+
 class _PdhGpuMemoryReader:
     """Guarded Windows `pdh.dll` reader for GPU Process Memory + GPU Adapter Memory."""
 
@@ -873,6 +1046,8 @@ class _PdhGpuMemoryReader:
 PidProvider = Callable[[], Sequence[int]]
 MemoryReader = Callable[[int], tuple[int, int] | None]
 GpuReader = Callable[[Collection[int], Collection[int]], Mapping[str, Any]]
+CmdlineReader = Callable[[int], str | None]
+CmdlineBatchReader = Callable[[Sequence[int]], Mapping[int, str]]
 
 
 class ChromeHostMemorySampler:
@@ -895,6 +1070,8 @@ class ChromeHostMemorySampler:
         pid_provider: PidProvider | None = None,
         memory_reader: MemoryReader | None = None,
         gpu_reader: GpuReader | None = None,
+        cmdline_reader: CmdlineReader | None = None,
+        cmdline_batch_reader: CmdlineBatchReader | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._job_handle = job_handle
@@ -903,9 +1080,13 @@ class ChromeHostMemorySampler:
         if role_map:
             self.update_role_map(role_map)
         self._cmdline_map: dict[int, str] = dict(cmdline_map) if cmdline_map else {}
+        self._auto_cmdline_map: dict[int, str] = {}
+        self._cmdline_fallback_attempted: set[int] = set()
         self._pid_provider = pid_provider
         self._memory_reader = memory_reader
         self._gpu_reader = gpu_reader
+        self._cmdline_reader = cmdline_reader
+        self._cmdline_batch_reader = cmdline_batch_reader
         self._pdh_reader: _PdhGpuMemoryReader | None = None
         self._clock = clock
 
@@ -999,12 +1180,90 @@ class ChromeHostMemorySampler:
             "adapter_shared_mb": res.get("adapter_shared_mb"),
         }
 
+    def _resolve_command_lines(self, pids: Sequence[int]) -> dict[int, str]:
+        """Resolve and cache command lines for active PIDs without unbounded cache growth."""
+        active_set = set(pids)
+        if self._auto_cmdline_map:
+            self._auto_cmdline_map = {
+                pid: cmd for pid, cmd in self._auto_cmdline_map.items() if pid in active_set
+            }
+        if self._cmdline_fallback_attempted:
+            self._cmdline_fallback_attempted.intersection_update(active_set)
+
+        missing_pids = [
+            pid
+            for pid in pids
+            if pid not in self._role_map
+            and pid not in self._cmdline_map
+            and pid not in self._auto_cmdline_map
+            and (self._root_pid is None or pid != self._root_pid)
+        ]
+
+        if missing_pids:
+            use_native_win32 = (
+                sys.platform == "win32"
+                and self._pid_provider is None
+                and self._cmdline_reader is None
+                and self._cmdline_batch_reader is None
+            )
+            single_reader: CmdlineReader | None = (
+                self._cmdline_reader
+                if self._cmdline_reader is not None
+                else (read_process_command_line if use_native_win32 else None)
+            )
+            still_missing: list[int] = []
+            if single_reader is not None:
+                for pid in missing_pids:
+                    try:
+                        cmd = single_reader(pid)
+                    except Exception:
+                        cmd = None
+                    if isinstance(cmd, str) and cmd.strip():
+                        self._auto_cmdline_map[pid] = cmd
+                    else:
+                        still_missing.append(pid)
+            else:
+                still_missing = list(missing_pids)
+
+            batch_missing = [pid for pid in still_missing if pid not in self._cmdline_fallback_attempted]
+            if batch_missing:
+                batch_reader: CmdlineBatchReader | None = (
+                    self._cmdline_batch_reader
+                    if self._cmdline_batch_reader is not None
+                    else (query_windows_process_command_lines_cim if use_native_win32 else None)
+                )
+                if batch_reader is not None:
+                    self._cmdline_fallback_attempted.update(batch_missing)
+                    try:
+                        batch_res = batch_reader(batch_missing)
+                    except Exception:
+                        batch_res = {}
+                    if isinstance(batch_res, Mapping):
+                        for pid, cmd in batch_res.items():
+                            if (
+                                isinstance(pid, int)
+                                and not isinstance(pid, bool)
+                                and pid in active_set
+                                and isinstance(cmd, str)
+                                and cmd.strip()
+                            ):
+                                self._auto_cmdline_map[pid] = cmd
+
+        if not self._auto_cmdline_map:
+            return self._cmdline_map
+        if not self._cmdline_map:
+            return self._auto_cmdline_map
+        merged = dict(self._auto_cmdline_map)
+        merged.update(self._cmdline_map)
+        return merged
+
     def sample(self) -> dict[str, Any]:
         """Take one process-tree RAM + GPU VRAM sample and update current/peak state."""
         if not self._available:
             return _empty_mem_snapshot()
 
         pids = self._collect_pids()
+        effective_cmdlines = self._resolve_command_lines(pids)
         reader = self._memory_reader or read_process_memory_bytes
         pid_mem: dict[int, tuple[int, int]] = {}
         gpu_pids: list[int] = []
@@ -1016,7 +1275,7 @@ class ChromeHostMemorySampler:
                 pid,
                 root_pid=self._root_pid,
                 role_map=self._role_map,
-                command_line=self._cmdline_map.get(pid),
+                command_line=effective_cmdlines.get(pid),
             )
             if role == "gpu_process":
                 gpu_pids.append(pid)
@@ -1025,7 +1284,7 @@ class ChromeHostMemorySampler:
             pid_mem,
             root_pid=self._root_pid,
             role_map=self._role_map,
-            cmdline_map=self._cmdline_map,
+            cmdline_map=effective_cmdlines,
         )
         agg["gpu"] = self._read_gpu(pids, gpu_pids)
 
