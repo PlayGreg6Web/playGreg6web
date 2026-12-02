@@ -122,6 +122,71 @@ test('deliverReadback writes the bytes before the completion counter, and counts
   assert.equal(Atomics.load(new Uint32Array(memory, 64, 1), 0), 2);
 });
 
+// #2419: with the runtime's DoneBlock (count, 'RBSQ' magic, slot count, flag, slots) at doneAddr, every
+// completion also stores its own seq in its slot before the count moves, so the runtime frees a
+// read-back's scratch only when that read-back finished, never because later ones did.
+test('deliverReadback reports its seq in the DoneBlock slot before counting, failures too', () => {
+  const memory = new SharedArrayBuffer(4096);
+  const head = new Uint32Array(memory, 64, 4);
+  head[1] = 0x51534252;
+  head[2] = 8;
+  const slots = new Uint32Array(memory, 64 + 16, 8);
+  deliverReadback(memory, { kind: 'buffer', seq: 6, size: 4, dstAddr: 100, doneAddr: 64 },
+    [{ offset: 0, bytes: new Uint8Array([9, 9, 9, 9]) }]);
+  assert.deepEqual([Atomics.load(head, 0), Atomics.load(head, 3), slots[6]], [1, 1, 6]);
+  deliverReadback(memory, { kind: 'buffer', seq: 13, size: 4, dstAddr: 100, doneAddr: 64 }, null);
+  assert.deepEqual([Atomics.load(head, 0), slots[5], slots[6]], [2, 13, 6]);  // 13 & 7 == 5
+  // A bare counter (no magic) is only counted: nothing past it is touched.
+  const bare = new SharedArrayBuffer(256);
+  deliverReadback(bare, { kind: 'buffer', seq: 3, size: 4, dstAddr: 128, doneAddr: 32 }, null);
+  assert.deepEqual([...new Uint32Array(bare, 32, 8)], [1, 0, 0, 0, 0, 0, 0, 0]);
+});
+
+test('out-of-order map completions each report their own seq; a recorded copy evicted unsubmitted is reported failed', async () => {
+  const { device, encoder } = mockDevice();
+  const resolvers = [];
+  const createBuffer = device.createBuffer;
+  device.createBuffer = (desc) => {
+    const b = createBuffer(desc);
+    b.mapAsync = () => new Promise((resolve, reject) => resolvers.push({ resolve, reject }));
+    return b;
+  };
+  const processor = new WgpuCommandProcessor(device, null, {});
+  const memory = new SharedArrayBuffer(8192);
+  processor.attachGuestMemory(memory);
+  const head = new Uint32Array(memory, 64, 4);
+  head[1] = 0x51534252;
+  head[2] = 16;
+  const slots = new Uint32Array(memory, 80, 16);
+  const src = device.createBuffer({ size: 64, usage: 0 });
+  processor.buffers.set(5, src);
+  for (const seq of [1, 2, 3]) {
+    processor._handleReadback(OPCODES.READBACK_BUFFER,
+      bufferPayload({ seq, bufferId: 5, srcOffset: 0, size: 4, dstAddr: 1000 + seq * 16, doneAddr: 64 }), 0, 40);
+  }
+  for (const c of processor._passCommands.filter((c) => c.type === 'readback')) c.run({ encoder, endPass: () => {} });
+  processor._startRecordedReadbacks(true);
+  resolvers[2].resolve();  // seq 3 maps first
+  resolvers[1].reject(new Error('lost'));  // seq 2 fails
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual([Atomics.load(head, 0), slots[1], slots[2], slots[3]], [2, 0, 2, 3]);  // seq 1 not reported
+  resolvers[0].resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual([Atomics.load(head, 0), slots[1]], [3, 1]);
+
+  // Recorded but never submitted: evicting it reports it done at once (nothing maps it any more).
+  processor._recordedReadbacks = Array.from({ length: 256 }, (_, i) => ({
+    req: { kind: 'buffer', seq: 100 + i, size: 4, dstAddr: 2000, doneAddr: 64 }, staging: null, layout: null,
+  }));
+  processor._handleReadback(OPCODES.READBACK_BUFFER,
+    bufferPayload({ seq: 400, bufferId: 5, srcOffset: 0, size: 4, dstAddr: 2000, doneAddr: 64 }), 0, 40);
+  for (const c of processor._passCommands.filter((c) => c.type === 'readback').slice(-1)) {
+    c.run({ encoder, endPass: () => {} });
+  }
+  assert.equal(slots[100 & 15], 100);
+  assert.equal(Atomics.load(head, 0), 4);
+});
+
 test('processor records the copy in stream order and delivers after the map', async () => {
   const { device, encoder, resolveMaps } = mockDevice();
   const processor = new WgpuCommandProcessor(device, null, {});

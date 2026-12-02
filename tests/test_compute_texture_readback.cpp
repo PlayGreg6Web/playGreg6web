@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -159,6 +160,93 @@ void test_gate_completion_callback() {
     CHECK(order.size() == 2 && order[1] == 2);
     gate.poll();
     CHECK(order.size() == 2);  // never run twice
+}
+
+// #2419: a consumer that reports seqs (DoneBlock slots) gets completions matched per seq. Later
+// read-backs finishing first must not complete (and free the scratch of) an earlier one still in
+// flight; an evicted range's scratch stays alive until its own seq is reported; u32 seq wrap works.
+void report_seq(d3d12_guest::ReadbackGate& gate, uint64_t seq) {
+    using Gate = d3d12_guest::ReadbackGate;
+    auto* block = reinterpret_cast<Gate::DoneBlock*>(gate.done_address());
+    block->consumer_reports_seq.store(1);
+    block->slots[seq & (Gate::kDoneSeqSlots - 1)].store(static_cast<uint32_t>(seq));
+    block->count.fetch_add(1);
+}
+
+void test_gate_per_seq_completion() {
+    using Gate = d3d12_guest::ReadbackGate;
+    {
+        Gate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+        const auto* raw = reinterpret_cast<const uint32_t*>(gate.done_address());
+        CHECK(raw[1] == Gate::kDoneSeqMagic && raw[2] == Gate::kDoneSeqSlots);  // what the worker looks for
+        std::vector<int> order;
+        std::vector<std::weak_ptr<int>> scratch;
+        for (int i = 1; i <= 4; ++i) {
+            auto buf = std::make_shared<int>(i);
+            scratch.push_back(buf);
+            gate.issue_with_completion(0, 0, d3d12_guest::ReadbackKind::Texture, 0, [buf, &order] { order.push_back(*buf); });
+        }
+        bool released = false;
+        CHECK(gate.park([&] { released = true; }));
+        report_seq(gate, 3);
+        report_seq(gate, 4);  // the counter is now 2: the old gate completed seq 1 and 2 here
+        gate.poll();
+        CHECK(order.empty());
+        CHECK(!gate.is_complete(1) && !gate.try_poll_slot(1));
+        CHECK(!scratch[0].expired() && !scratch[1].expired());
+        CHECK(gate.stats().per_seq && gate.stats().reported_ahead == 2 && gate.completed_count() == 0);
+        CHECK(!released);
+        report_seq(gate, 1);
+        CHECK(gate.try_poll_slot(1) && !gate.is_complete(2));
+        CHECK(order.size() == 1 && order[0] == 1 && scratch[0].expired() && !scratch[1].expired());
+        report_seq(gate, 2);
+        gate.poll();
+        CHECK(order.size() == 4 && order[1] == 2 && order[2] == 3 && order[3] == 4);
+        CHECK(released && gate.pending_count() == 0 && gate.stats().reported_ahead == 0);
+    }
+    {
+        Gate gate(/*hold=*/true, std::chrono::milliseconds(5000), /*ring_capacity=*/16);
+        gate.set_limits(/*max_pending_ranges=*/2, 0, 0);
+        report_seq(gate, 0);  // flag only (slot 0 is the base value): the consumer reports seqs
+        gate.poll();
+        CHECK(gate.stats().per_seq && gate.completed_count() == 0);
+        bool ran_evicted = false;
+        std::vector<std::weak_ptr<int>> scratch;
+        for (int i = 1; i <= 4; ++i) {
+            auto buf = std::make_shared<int>(i);
+            scratch.push_back(buf);
+            gate.issue_with_completion(0, 0, d3d12_guest::ReadbackKind::Texture, 0, [buf, i, &ran_evicted] {
+                if (i <= 2) ran_evicted = true;
+            });
+        }
+        CHECK(gate.stats().ranges_evicted == 2 && gate.stats().evicted_held == 2);
+        CHECK(!scratch[0].expired() && !scratch[1].expired());  // still owned: the copy may still land
+        report_seq(gate, 2);
+        gate.poll();
+        CHECK(!scratch[0].expired() && !scratch[1].expired());
+        report_seq(gate, 1);
+        gate.poll();
+        CHECK(scratch[0].expired() && scratch[1].expired() && !ran_evicted);
+        CHECK(!scratch[2].expired());
+    }
+    {
+        Gate gate(/*hold=*/false, std::chrono::milliseconds(5000));
+        CHECK(gate.seed_sequence_for_testing(0xFFFFFFFEull));
+        const uint64_t a = gate.issue64(0, 0);
+        const uint64_t b = gate.issue64(0, 0);  // u32 seq 0
+        const uint64_t c = gate.issue64(0, 0);
+        CHECK(a == 0xFFFFFFFFull && b == 0x100000000ull && c == 0x100000001ull);
+        report_seq(gate, c);
+        CHECK(!gate.try_poll_slot(a) && !gate.try_poll_slot(b));
+        report_seq(gate, a);
+        CHECK(gate.try_poll_slot(a) && !gate.try_poll_slot(b));
+        report_seq(gate, b);
+        CHECK(gate.try_poll_slot(c) && gate.pending_count() == 0);
+        CHECK(gate.reset() == 0);
+        CHECK(gate.issue64(0, 0) == 1 && !gate.try_poll_slot(1));  // reset clears the slots too
+        report_seq(gate, 1);
+        CHECK(gate.try_poll_slot(1));
+    }
 }
 
 // Exercises ReadbackGate lock-free idle park/poll/is_complete fast paths, fixed-size circular
@@ -429,6 +517,7 @@ int main() {
     test_plan_rejects();
     test_never_fabricated();
     test_gate_completion_callback();
+    test_gate_per_seq_completion();
     test_readback_gate_fast_paths_and_ring_wrap();
     test_readback_poller_idle_retirement();
     test_readback_bounds_timeout_and_reset_safety();

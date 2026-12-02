@@ -16,6 +16,7 @@
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
+#include "gpu/readback_scratch_guard.h"
 #include "os/guest_window.h"
 #include "os/os_shim.h"
 #include "os/thread_spans.h"
@@ -3509,19 +3510,36 @@ void CommandList::issue_readbacks() {
         // Backlog 8: the bytes land in a scratch buffer of this execution (pre-filled with a sentinel
         // so a read-back that never wrote is told apart); the completion re-tiles them into the guest
         // surface and marks it written. Nothing is written unless the GPU result arrived.
-        auto scratch = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(r.retile_plan.linear_bytes));
-        compute_readback::fill_sentinel(scratch->data(), scratch->size());
-        const uint64_t dst = reinterpret_cast<uintptr_t>(scratch->data());
+        // #2419: with the opt-in read-back guard (readback_scratch_guard.h) the scratch has canaries
+        // and is quarantined after release, so a late consumer write is reported, not a heap corruption.
+        const size_t scratch_bytes = static_cast<size_t>(r.retile_plan.linear_bytes);
+        readback_guard::Guard& guard = readback_guard::global();
+        uint64_t guard_gen = 0;
+        std::shared_ptr<uint8_t> scratch;
+        if (guard.enabled()) {
+            scratch = guard.allocate(scratch_bytes,
+                                     reinterpret_cast<const std::atomic<uint32_t>*>(device_->readbacks().done_address()),
+                                     &guard_gen);
+        }
+        if (!scratch) {
+            auto vec = std::make_shared<std::vector<uint8_t>>(scratch_bytes);
+            scratch = std::shared_ptr<uint8_t>(vec, vec->data());
+        }
+        compute_readback::fill_sentinel(scratch.get(), scratch_bytes);
+        const uint64_t dst = reinterpret_cast<uintptr_t>(scratch.get());
         encoder_.patch(r.seq_offset + offsetof(GpuReadbackTexturePayload, dst_addr), &dst, sizeof(dst));
         const compute_readback::Plan plan = r.retile_plan;
         const uint64_t cpu_va = r.retile_cpu_va;
         Device* const dev = device_.get();
         const uint32_t tex_id = r.retile_texture_id;
         const uint32_t seq = device_->readbacks().issue_with_completion(
-            0, 0, ReadbackKind::Texture, 0u, [scratch, plan, cpu_va, dev, tex_id]() {
+            0, 0, ReadbackKind::Texture, 0u, [scratch, scratch_bytes, guard_gen, plan, cpu_va, dev, tex_id]() {
+                if (guard_gen != 0) {
+                    readback_guard::global().note_completed(guard_gen);
+                }
                 void* host = com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes));
                 if (host != nullptr &&
-                    compute_readback::retile_into_guest(plan, scratch->data(), scratch->size(),
+                    compute_readback::retile_into_guest(plan, scratch.get(), scratch_bytes,
                                                         static_cast<uint8_t*>(host),
                                                         static_cast<size_t>(plan.surface_bytes))) {
                     os::guest_window::mark_written(cpu_va, static_cast<size_t>(plan.surface_bytes));
@@ -3533,6 +3551,12 @@ void CommandList::issue_readbacks() {
                 }
             });
         encoder_.patch(r.seq_offset, &seq, sizeof(seq));
+        if (guard_gen != 0) {
+            guard.set_seq(guard_gen, seq);
+        }
+    }
+    if (!readbacks_.empty()) {
+        readback_guard::global().sweep();
     }
 }
 

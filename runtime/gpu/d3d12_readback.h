@@ -18,6 +18,13 @@
 // (DeviceOptions::fence_publish_lag) apply unchanged afterwards: this is an extra hold in front of
 // them, not a change to them.
 //
+// #2419: completions are matched by seq, not by count. The consumer adds 1 to the counter for every
+// read-back it finishes, in whatever order they finish (mapAsync resolves out of issue order). A
+// consumer that sets DoneBlock::consumer_reports_seq also stores each finished read-back's seq in
+// its slot first; the gate then counts read-backs done only up to the first one whose own seq was
+// not reported yet. A later read-back finishing first no longer completes (and frees the scratch
+// of) an earlier one whose copy is still in flight. Count-only consumers keep the old meaning.
+//
 // A held signal is only ever released by the consumer's completion: nothing is published before the
 // bytes landed. `timeout` is a diagnostic: a signal held longer logs a loud warning once and is
 // counted (ReadbackTimeouts), but stays held. Builds without a consumer construct the gate with
@@ -71,6 +78,20 @@ public:
     static constexpr size_t kMinMaxPendingRanges = 256;
     // Default idle timeout after which an empty ReadbackGate poller thread retires cleanly (#2419, #663).
     static constexpr std::chrono::milliseconds kDefaultPollerIdleRetireTimeout{1000};
+    // #2419: per-seq completion slots after the counter at done_address() (see DoneBlock).
+    static constexpr uint32_t kDoneSeqMagic = 0x51534252u;  // 'RBSQ'
+    static constexpr uint32_t kDoneSeqSlots = 4096;         // power of two
+
+    // The block at done_address(), shared with the consumer (offsets are ABI: 0, 4, 8, 12, 16).
+    // The consumer finishing read-back `seq` (data written, or never to be written) stores 1 in
+    // consumer_reports_seq, then (uint32_t)seq in slots[seq % slot_count], then adds 1 to count.
+    struct DoneBlock {
+        std::atomic<uint32_t> count{0};
+        uint32_t magic = kDoneSeqMagic;
+        uint32_t slot_count = kDoneSeqSlots;
+        std::atomic<uint32_t> consumer_reports_seq{0};
+        std::array<std::atomic<uint32_t>, kDoneSeqSlots> slots{};
+    };
 
     struct Stats {
         uint64_t issued = 0;
@@ -91,6 +112,9 @@ public:
         uint64_t parked_overflows = 0;     // oldest parked signals released/dropped at max_parked_signals
         uint64_t timed_out_releases = 0;   // parked signals released after timeout (when release_on_timeout is on)
         uint64_t clamped_ranges = 0;       // readback guest ranges clamped to prevent VA + bytes overflow
+        bool per_seq = false;              // the consumer reports seqs (completion matched per seq)
+        uint64_t reported_ahead = 0;       // counted completions not yet done because an earlier seq is outstanding
+        uint64_t evicted_held = 0;         // evicted ranges whose completion stays alive until their seq is done
         std::array<uint64_t, kKindCount> issued_by_kind{};
         std::array<uint64_t, kKindCount> completed_by_kind{};
         std::array<uint64_t, kKindCount> bytes_by_kind{};
@@ -102,7 +126,7 @@ public:
     ReadbackGate(const ReadbackGate&) = delete;
     ReadbackGate& operator=(const ReadbackGate&) = delete;
 
-    // Host address of the u32 completion counter (the packets' done_addr).
+    // Host address of the DoneBlock (the packets' done_addr); its first u32 is the completion counter.
     uint64_t done_address() const { return reinterpret_cast<uintptr_t>(&state_->done_); }
 
     // Issues one read-back that will write `bytes` at guest address `guest_va`; returns its 1-based
@@ -209,7 +233,7 @@ private:
         const std::chrono::milliseconds timeout_;
         const size_t ring_capacity_;
         const bool hold_;
-        alignas(8) std::atomic<uint32_t> done_{0};
+        alignas(8) DoneBlock done_;
         // Lock-free mirrors of hot idle-check state (updated under mutex_, read on park/poll/is_complete).
         std::atomic<uint64_t> fast_issued_{0};
         std::atomic<uint64_t> fast_reconciled_{0};
@@ -220,6 +244,7 @@ private:
         bool stop_ = false;
         bool poller_running_ = false;
         bool release_on_timeout_ = false;
+        bool per_seq_ = false;  // latched once the consumer set done_.consumer_reports_seq
         std::chrono::milliseconds poller_idle_retire_timeout_{kDefaultPollerIdleRetireTimeout};
         uint64_t poller_timeout_gen_ = 0;
         uint64_t reset_gen_ = 0;
@@ -250,6 +275,10 @@ private:
         std::array<uint64_t, kKindCount> bytes_by_kind_{};
         std::vector<ReadbackSlot> ring_;            // fixed-size metadata ring indexed by seq % ring_capacity_
         std::deque<PendingRange> ranges_;           // issued, not yet marked written
+        // Ranges evicted while their read-back is still in flight (per-seq mode): their completion
+        // owns the scratch the consumer may still write, so it is kept (never run) until seq is done.
+        std::deque<PendingRange> evicted_live_;
+        uint64_t evicted_held_ = 0;
         std::vector<ReadbackSlot> completed_ring_;  // fixed-size circular FIFO for drain_completed_slots
         size_t completed_head_ = 0;
         size_t completed_count_ = 0;
@@ -269,6 +298,9 @@ private:
             std::memory_order_release);
     }
     static uint64_t peek_completed_locked(const State& st);
+    // Highest seq such that it and every seq before it were reported in the per-seq slots.
+    static uint64_t seq_prefix_locked(const State& st, uint64_t from);
+    static void reset_seq_slots_locked(State& st, uint64_t base_seq);
     static uint64_t completed_locked(State& st);
     static size_t poll_state(State& st);
     // Ensures a live poller thread is running. Returns any previously retired poller thread handle

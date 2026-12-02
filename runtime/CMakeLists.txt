@@ -101,6 +101,7 @@ add_library(playgta6_core STATIC
     gpu/gfx10_descriptors.cpp
     gpu/gfx10_detile.cpp
     gpu/compute_texture_readback.cpp
+    gpu/readback_scratch_guard.cpp
     gpu/descriptor_words.cpp
     gpu/frame_capture.cpp
     os/xmem_windows.cpp
@@ -375,6 +376,10 @@ else()
     add_executable(test_compute_texture_readback ../tests/test_compute_texture_readback.cpp)
     target_link_libraries(test_compute_texture_readback PRIVATE playgta6_core)
     add_test(NAME test_compute_texture_readback COMMAND test_compute_texture_readback)
+
+    add_executable(test_readback_scratch_guard ../tests/test_readback_scratch_guard.cpp)
+    target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)
+    add_test(NAME test_readback_scratch_guard COMMAND test_readback_scratch_guard)
 
     add_executable(test_console_layout_sizes ../tests/test_console_layout_sizes.cpp)
     target_link_libraries(test_console_layout_sizes PRIVATE playgta6_core)

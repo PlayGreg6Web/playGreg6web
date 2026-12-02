@@ -363,6 +363,29 @@ class DryRunAndStalenessTests(unittest.TestCase):
             ):
                 self.assertIn(expected_flag, wasm_cmd)
 
+    def test_wasm_symbols_keeps_names_and_relinks_a_stripped_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            kwargs = dict(
+                repo=fx.repo, build_dir=fx.build, boot_dir=fx.boot_dir, out_dir=fx.out_dir,
+                exe=fx.exe, game_dir=fx.game_dir, runtime_lib_override=None, jobs=2, force=False, smoke=False,
+            )
+            plan, _ = rbb.make_build_plan(**kwargs)
+            self.assertEqual(plan.steps, [])
+
+            plan, _ = rbb.make_build_plan(**kwargs, wasm_symbols=True)
+            self.assertEqual([s["stage"] for s in plan.steps], ["guest_wasm"])
+            self.assertIn("function names", plan.steps[0]["reason"])
+            cmd = plan.steps[0]["cmd"]
+            self.assertNotIn("--strip", cmd)
+            self.assertIn("--extra-link-flag=--profiling-funcs", cmd)
+            self.assertIn("--extra-link-flag=--emit-symbol-map", cmd)
+            self.assertIn("--no-link-opt", cmd)
+
+            touch(fx.out_dir / "runtime.js.symbols", fx.base + 900, "0:f\n")
+            plan, _ = rbb.make_build_plan(**kwargs, wasm_symbols=True)
+            self.assertEqual(plan.steps, [])
+
     def test_cascading_staleness_recomp_and_runtime(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))
@@ -1192,6 +1215,87 @@ class ServerAndCdpLifecycleTests(unittest.TestCase):
             self.assertTrue(all(p.terminated for p in procs))
             self.assertEqual(len(created_profiles), 1)
             self.assertFalse(created_profiles[0].exists())
+
+    def test_run_browser_session_reports_renderer_crash(self):
+        # Chrome only emits Inspector.targetCrashed after Inspector.enable; a renderer OOM must not read as a stall.
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            run_dir = fx.build / "runs" / "crash1"
+            run_dir.mkdir(parents=True)
+
+            class FakeProc:
+                def __init__(self, cmd):
+                    self.returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            class CrashingCdp:
+                def __init__(self, ws_url: str) -> None:
+                    self.methods: list[str] = []
+                    self.crash_sent = False
+
+                def connect(self):
+                    return None
+
+                def close(self):
+                    return None
+
+                def send(self, method: str, params: dict[str, Any] | None = None, timeout: float | None = None):
+                    self.methods.append(method)
+                    if method == "Runtime.evaluate":
+                        return {"result": {"value": make_sample_probe(presents=1)}}
+                    return {}
+
+                def drain_events(self, timeout: float = 0.0):
+                    if "Inspector.enable" in self.methods and not self.crash_sent:
+                        self.crash_sent = True
+                        return [{"method": "Inspector.targetCrashed", "params": {}}]
+                    return []
+
+            cdps: list[CrashingCdp] = []
+
+            def cdp_factory(ws_url: str):
+                inst = CrashingCdp(ws_url)
+                cdps.append(inst)
+                return inst
+
+            res = rbb.run_browser_session(
+                repo=fx.repo,
+                run_dir=run_dir,
+                chrome_path=fx.chrome,
+                port=0,
+                boot_dir=fx.boot_dir,
+                game_dir=None,
+                shaders_dir=None,
+                duration_s=0.35,
+                headless=True,
+                smoke=True,
+                send_input=False,
+                capture_frames=False,
+                frame_interval_s=0.1,
+                encode_mp4=False,
+                popen_fn=lambda cmd, **kwargs: FakeProc(cmd),
+                cdp_factory=cdp_factory,
+                wait_server_fn=lambda *a, **k: {"status_code": 200, "coop": "same-origin", "coep": "require-corp"},
+                wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1",
+                which_fn=lambda name: None,
+            )
+
+            self.assertIn("Inspector.enable", cdps[0].methods)
+            self.assertTrue(res.crashed)
+            self.assertEqual(res.status, "error")
+            self.assertEqual(res.message, "browser target crashed")
 
     def test_run_browser_session_cleans_up_on_keyboard_interrupt(self):
         with tempfile.TemporaryDirectory() as d:
