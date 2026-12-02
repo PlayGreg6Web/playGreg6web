@@ -88,10 +88,16 @@
     return Boolean(
       err &&
         (err.name === 'QuotaExceededError' ||
+          err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+          err.code === 'QUOTA_EXCEEDED' ||
           err.code === 22 ||
           err.code === 1014 ||
           /quota/i.test(String(err.message || ''))),
     );
+  }
+
+  function isOpfsL2RangeFileName(fileName) {
+    return typeof fileName === 'string' && /^r_\d+_\d+_.*\.bin$/.test(fileName);
   }
 
   function isNotFoundError(err) {
@@ -696,7 +702,9 @@
       this._opfsL2QueuedBytes = 0;
       this._activeOpfsL2Writes = new Set(); // Set<Promise>
       this._inFlightOpfsL2WriteKeys = new Set(); // Set<writeKey> preventing concurrent SyncAccessHandle lock collisions
+      this._inFlightOpfsL2FileNames = new Map(); // fileName -> refcount preventing eviction of actively written files
       this._inFlightOpfsL2WritePayloads = new Map(); // writeKey -> Uint8Array (serves hot RAM-evicted reads before disk flush)
+      this._quotaBudgetExhausted = false;
       this._opfsL2WriteWaiters = [];
       this._opfsL2Entries = new Map(); // fileName -> { normalizedPath, offset, unitLength, byteLength }
       this._opfsL2TotalBytes = 0;
@@ -982,7 +990,10 @@
       this._fileHandleCacheStore = null;
       this._inFlightFingerprintProbes.clear();
       this._opfsL2CheckedFingerprints.clear();
-      this._opfsL2TotalBytes = 0;
+      this._quotaBudgetExhausted = false;
+      if (this._opfsL2Entries.size === 0) {
+        this._opfsL2TotalBytes = 0;
+      }
     }
 
     _recordDirFileName(fileName) {
@@ -1291,7 +1302,7 @@
       const pathToken = this._getPathTokenCached(normalizedPath.toLowerCase());
       const expectedSuffix = expectedFp ? `_fp_${expectedFp}.bin` : '.bin';
       const isStaleMatch = (name) => {
-        if (typeof name !== 'string' || !name.endsWith('.bin')) {
+        if (!isOpfsL2RangeFileName(name)) {
           return false;
         }
         if (specificPrefix !== null) {
@@ -1372,21 +1383,28 @@
         evicted.add(excludeFileName);
       }
       const fallbackUnitBytes = this._getDefaultUnitBytes() || 64 * 1024;
-      // Pass 1: evict oldest non-hot streaming entries before touching protected hot boot archives
-      // (`shaders.rpf`, `core_bvh4.rpf`).
+      // Pass 1: evict oldest non-hot streaming range-cache entries before touching protected hot
+      // boot archives (`shaders.rpf`, `core_bvh4.rpf`). Strictly confined to `r_<off>_<len>_*.bin`
+      // cache files so userdata files (`*.pgud`, `playgta6-userdata`, etc.) can NEVER be touched.
+      const trackedSnapshot = Array.from(this._opfsL2Entries.entries());
       for (let pass = 0; pass < 2 && freedBytes < targetBytes; pass += 1) {
         const allowHot = pass === 1;
-        for (const [fileName, meta] of this._opfsL2Entries) {
+        for (let i = 0; i < trackedSnapshot.length; i += 1) {
+          const [fileName, meta] = trackedSnapshot[i];
           if (freedBytes >= targetBytes) break;
           if (evicted.has(fileName)) continue;
+          if (!isOpfsL2RangeFileName(fileName)) continue;
+          if (this._inFlightOpfsL2FileNames.has(fileName)) continue;
           if (!allowHot && isHotEntryMeta(meta)) continue;
           this._untrackEntry(fileName);
           evicted.add(fileName);
-          await this.deleteDirEntry(store, fileName);
-          freedBytes +=
-            meta && Number.isFinite(meta.byteLength) && meta.byteLength > 0
-              ? meta.byteLength
-              : fallbackUnitBytes;
+          const deleted = await this.deleteDirEntry(store, fileName);
+          if (deleted) {
+            freedBytes +=
+              meta && Number.isFinite(meta.byteLength) && meta.byteLength > 0
+                ? meta.byteLength
+                : fallbackUnitBytes;
+          }
         }
       }
       if (freedBytes < targetBytes) {
@@ -1397,12 +1415,13 @@
           const allowHot = pass === 1;
           for (let i = 0; i < dirNames.length && freedBytes < targetBytes; i += 1) {
             const name = dirNames[i];
-            if (evicted.has(name) || !/^r_\d+_\d+_.*\.bin$/.test(name)) continue;
+            if (evicted.has(name) || !isOpfsL2RangeFileName(name)) continue;
+            if (this._inFlightOpfsL2FileNames.has(name)) continue;
             const parsed = parseOpfsL2RangeFileMeta(name);
             if (!allowHot && parsed && isHotOpfsPathToken(parsed.pathToken)) continue;
             evicted.add(name);
             const wasTracked = this._untrackEntry(name);
-            await this.deleteDirEntry(store, name);
+            const deleted = await this.deleteDirEntry(store, name);
             const estBytes =
               parsed && Number.isFinite(parsed.unitLength) && parsed.unitLength > 0
                 ? parsed.unitLength
@@ -1410,7 +1429,9 @@
             if (!wasTracked) {
               this._opfsL2TotalBytes = Math.max(0, this._opfsL2TotalBytes - estBytes);
             }
-            freedBytes += estBytes;
+            if (deleted) {
+              freedBytes += estBytes;
+            }
           }
         }
       }
@@ -1428,6 +1449,10 @@
     }
 
     async writeDirOnce(store, fileName, bytes) {
+      const writeBuf =
+        typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer
+          ? bytes.slice()
+          : bytes;
       if (typeof store.getFileHandle === 'function') {
         const handle = await store.getFileHandle(fileName, { create: true });
         if (typeof handle.createSyncAccessHandle === 'function') {
@@ -1435,25 +1460,26 @@
             const syncHandle = await handle.createSyncAccessHandle();
             try {
               if (typeof syncHandle.truncate === 'function') {
-                syncHandle.truncate(0);
+                await syncHandle.truncate(0);
               }
-              const written = syncHandle.write(bytes, { at: 0 });
-              if (typeof written === 'number' && written < bytes.byteLength) {
-                let pos = written;
-                while (pos < bytes.byteLength) {
-                  const step = syncHandle.write(bytes.subarray(pos), { at: pos });
-                  if (typeof step !== 'number' || step <= 0) {
-                    throw new Error(`Short OPFS sync write (${pos}/${bytes.byteLength})`);
-                  }
-                  pos += step;
+              let pos = 0;
+              while (pos < writeBuf.byteLength) {
+                const view = pos === 0 ? writeBuf : writeBuf.subarray(pos);
+                const step = await syncHandle.write(view, { at: pos });
+                if (typeof step !== 'number') {
+                  break;
                 }
+                if (!Number.isFinite(step) || step <= 0) {
+                  throw new Error(`Short OPFS sync write (${pos}/${writeBuf.byteLength})`);
+                }
+                pos += step;
               }
               if (typeof syncHandle.flush === 'function') {
-                syncHandle.flush();
+                await syncHandle.flush();
               }
             } finally {
               if (typeof syncHandle.close === 'function') {
-                syncHandle.close();
+                await syncHandle.close();
               }
             }
             this._setCachedFileHandle(store, fileName, handle);
@@ -1472,7 +1498,7 @@
         if (typeof handle.createWritable === 'function') {
           const writable = await handle.createWritable();
           try {
-            await writable.write(bytes);
+            await writable.write(writeBuf);
             await writable.close();
           } catch (err) {
             this._evictCachedFileHandle(store, fileName);
@@ -1494,7 +1520,7 @@
         return false;
       }
       if (typeof store.set === 'function') {
-        await store.set(fileName, bytes.slice());
+        await store.set(fileName, writeBuf.slice());
         return true;
       }
       return false;
@@ -1863,7 +1889,21 @@
                 try {
                   const syncHandle = await h.createSyncAccessHandle();
                   try {
-                    const sz = typeof syncHandle.getSize === 'function' ? syncHandle.getSize() : 0;
+                    const sz =
+                      typeof syncHandle.getSize === 'function' ? await syncHandle.getSize() : 0;
+                    const readSyncSlice = async (targetLen, baseOffset) => {
+                      const out = new Uint8Array(targetLen);
+                      let pos = 0;
+                      while (pos < targetLen) {
+                        const view = pos === 0 ? out : out.subarray(pos);
+                        const step = await syncHandle.read(view, { at: baseOffset + pos });
+                        if (typeof step !== 'number' || !Number.isFinite(step) || step <= 0) {
+                          break;
+                        }
+                        pos += step;
+                      }
+                      return pos === targetLen ? out : out.slice(0, pos);
+                    };
                     if (isCoveringSlabRead) {
                       if (
                         sz > 0 &&
@@ -1872,19 +1912,15 @@
                       ) {
                         const take = Math.min(readSliceLength, sz - readSliceOffset);
                         if (take > 0) {
-                          const out = new Uint8Array(take);
-                          const readLen = syncHandle.read(out, { at: readSliceOffset });
-                          outBytes = readLen === take ? out : out.slice(0, Math.max(0, readLen));
+                          outBytes = await readSyncSlice(take, readSliceOffset);
                         }
                       }
                     } else if (sz > 0) {
-                      const out = new Uint8Array(sz);
-                      const readLen = syncHandle.read(out, { at: 0 });
-                      outBytes = readLen === sz ? out : out.slice(0, Math.max(0, readLen));
+                      outBytes = await readSyncSlice(sz, 0);
                     }
                   } finally {
                     if (typeof syncHandle.close === 'function') {
-                      syncHandle.close();
+                      await syncHandle.close();
                     }
                   }
                 } catch {
@@ -2147,7 +2183,14 @@
           const fileName = fpToken
             ? `r_${offset}_${unitLength}_${pathToken}_fp_${fpToken}.bin`
             : `r_${offset}_${unitLength}_${pathToken}.bin`;
+          const isSameStoreActive = () => {
+            const cur = this.getBackend();
+            return Boolean(cur && cur.kind === 'opfsDir' && cur.store === backend.store);
+          };
           const enforceProactiveDiskBudget = async () => {
+            if (!isSameStoreActive()) {
+              return;
+            }
             if (this.opfsL2MaxBytes > 0 && this._opfsL2TotalBytes > this.opfsL2MaxBytes) {
               const excess = this._opfsL2TotalBytes - this.opfsL2MaxBytes;
               const freed = await this.evictDirForQuotaSerialized(backend.store, fileName, excess);
@@ -2167,9 +2210,8 @@
               this.refreshQuotaBudget().catch(() => {});
             }
           };
-          try {
-            const wrote = await this.writeDirOnce(backend.store, fileName, bytes);
-            if (wrote) {
+          const recordSuccess = async () => {
+            if (isSameStoreActive()) {
               this._trackEntry(fileName, {
                 normalizedPath,
                 offset,
@@ -2177,9 +2219,17 @@
                 byteLength: bytes.byteLength,
                 isHot: isHotNormalizedOpfsL2Path(normalizedPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
               });
-              this._stats.opfsL2Writes += 1;
-              await enforceProactiveDiskBudget();
-              maybeTriggerPeriodicQuotaRefresh();
+            }
+            this._stats.opfsL2Writes += 1;
+            await enforceProactiveDiskBudget();
+            maybeTriggerPeriodicQuotaRefresh();
+          };
+          const prevRef = this._inFlightOpfsL2FileNames.get(fileName) || 0;
+          this._inFlightOpfsL2FileNames.set(fileName, prevRef + 1);
+          try {
+            const wrote = await this.writeDirOnce(backend.store, fileName, bytes);
+            if (wrote) {
+              await recordSuccess();
               return true;
             }
             this._stats.opfsL2WriteErrors += 1;
@@ -2195,33 +2245,61 @@
               this.refreshQuotaBudget().catch(() => {});
             }
             const scaleBytes = this._getQuotaScaleBytes();
-            const targetBytes = Math.max(
+            const round1Target = Math.max(
               bytes.byteLength,
               Math.ceil(Math.max(scaleBytes || bytes.byteLength, 1) * 0.25),
             );
-            await this.evictDirForQuotaSerialized(backend.store, fileName, targetBytes);
+            const freed1 = await this.evictDirForQuotaSerialized(
+              backend.store,
+              fileName,
+              round1Target,
+            );
             try {
               const retryWrote = await this.writeDirOnce(backend.store, fileName, bytes);
               if (retryWrote) {
-                this._trackEntry(fileName, {
-                  normalizedPath,
-                  offset,
-                  unitLength,
-                  byteLength: bytes.byteLength,
-                  isHot: isHotNormalizedOpfsL2Path(normalizedPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
-                });
-                this._stats.opfsL2Writes += 1;
-                await enforceProactiveDiskBudget();
-                maybeTriggerPeriodicQuotaRefresh();
+                await recordSuccess();
                 return true;
               }
               this._stats.opfsL2WriteErrors += 1;
               return false;
-            } catch {
+            } catch (retryErr) {
               this._untrackEntry(fileName);
               await this.deleteDirEntry(backend.store, fileName);
+              // Bounded Round-2 escalation: if Round 1 made progress but origin quota is still
+              // tight (e.g. userdata saves also occupy origin quota), evict up to 50% of remaining
+              // L2 cache to reclaim headroom and retry once more.
+              if (isQuotaExceededError(retryErr) && freed1 > 0) {
+                const round2Target = Math.max(
+                  round1Target * 2,
+                  Math.ceil(this._opfsL2TotalBytes * 0.5),
+                );
+                const freed2 = await this.evictDirForQuotaSerialized(
+                  backend.store,
+                  fileName,
+                  round2Target,
+                );
+                if (freed2 > 0) {
+                  try {
+                    const retry2Wrote = await this.writeDirOnce(backend.store, fileName, bytes);
+                    if (retry2Wrote) {
+                      await recordSuccess();
+                      return true;
+                    }
+                  } catch {
+                    this._untrackEntry(fileName);
+                    await this.deleteDirEntry(backend.store, fileName);
+                  }
+                }
+              }
               this._stats.opfsL2WriteErrors += 1;
               return false;
+            }
+          } finally {
+            const curRef = this._inFlightOpfsL2FileNames.get(fileName) || 0;
+            if (curRef <= 1) {
+              this._inFlightOpfsL2FileNames.delete(fileName);
+            } else {
+              this._inFlightOpfsL2FileNames.set(fileName, curRef - 1);
             }
           }
         }
@@ -2281,12 +2359,18 @@
             : this._opfsL2CeilingBytes
           : computed.maxBytes;
         this.opfsL2MaxBytes = nextBudget;
+        const quotaExhausted = Boolean(
+          computed.source === 'quota' &&
+            nextBudget === 0 &&
+            (this._opfsL2CeilingBytes > 0 || !this._explicitOpfsL2MaxBytes),
+        );
+        this._quotaBudgetExhausted = quotaExhausted;
         this._lastQuotaBudget = Object.assign({}, computed, { appliedMaxBytes: nextBudget });
         if (
           backend &&
           backend.kind === 'opfsDir' &&
           this._opfsL2TotalBytes > nextBudget &&
-          (nextBudget > 0 || computed.pressure === 'critical')
+          (nextBudget > 0 || computed.pressure === 'critical' || quotaExhausted)
         ) {
           const excess = this._opfsL2TotalBytes - nextBudget;
           if (excess > 0) {
@@ -2544,6 +2628,10 @@
       if (!backend || !(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
         return false;
       }
+      if (this._quotaBudgetExhausted) {
+        this._stats.opfsL2WriteDrops += 1;
+        return false;
+      }
       const normPath = this._normalizePathCached(url);
       if (!normPath || !isHotNormalizedOpfsL2Path(normPath, this.opfsL2Allowlist, url)) {
         return false;
@@ -2762,6 +2850,7 @@
     MAX_FILE_FINGERPRINTS,
     isQuotaExceededError,
     isNotFoundError,
+    isOpfsL2RangeFileName,
     utf8ToHex,
     fnv1a128Hex,
     buildFileFingerprint,

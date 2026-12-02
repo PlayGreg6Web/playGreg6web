@@ -12,6 +12,7 @@
   const DEFAULT_OVERSIZED_RECLAIM_IDLE_FRAMES = 2;
   const DEFAULT_MAX_TEXTURE_DIMENSION_2D = 8192;
   const DEFAULT_MAX_TEXTURE_ARRAY_LAYERS = 256;
+  const DEFAULT_MAX_CACHED_VIEWS_PER_TARGET = 64;
 
   const FALLBACK_RT_PERF_PROFILES = Object.freeze({
     low: Object.freeze({ name: 'low', rtPoolMaxBytes: 128 * 1024 * 1024, rtPoolMaxIdleFrames: 8 }),
@@ -131,52 +132,74 @@
    */
   const DXGI_FORMAT_ALIASES = Object.freeze({
     // 8-bit single-channel
+    r8_typeless: 'r8unorm',
     r8_unorm: 'r8unorm',
     r8_snorm: 'r8snorm',
     r8_uint: 'r8uint',
     r8_sint: 'r8sint',
+    a8_unorm: 'rgba8unorm',
 
     // 16-bit formats
+    r16_typeless: 'r16float',
     r16_float: 'r16float',
     r16_unorm: 'r16unorm',
     r16_snorm: 'r16snorm',
     r16_uint: 'r16uint',
     r16_sint: 'r16sint',
+    r8g8_typeless: 'rg8unorm',
     r8g8_unorm: 'rg8unorm',
     r8g8_snorm: 'rg8snorm',
     r8g8_uint: 'rg8uint',
     r8g8_sint: 'rg8sint',
     d16_unorm: 'depth16unorm',
+    b5g5r5a1_unorm: 'rgba8unorm',
+    b4g4r4a4_unorm: 'rgba8unorm',
 
     // 32-bit color & depth-stencil formats
+    r32_typeless: 'r32float',
     r32_float: 'r32float',
     r32_uint: 'r32uint',
     r32_sint: 'r32sint',
+    r16g16_typeless: 'rg16float',
     r16g16_float: 'rg16float',
     r16g16_unorm: 'rg16unorm',
     r16g16_snorm: 'rg16snorm',
     r16g16_uint: 'rg16uint',
     r16g16_sint: 'rg16sint',
+    r8g8b8a8_typeless: 'rgba8unorm',
     r8g8b8a8_unorm: 'rgba8unorm',
     r8g8b8a8_unorm_srgb: 'rgba8unorm-srgb',
     r8g8b8a8_snorm: 'rgba8snorm',
     r8g8b8a8_uint: 'rgba8uint',
     r8g8b8a8_sint: 'rgba8sint',
+    b8g8r8a8_typeless: 'bgra8unorm',
     b8g8r8a8_unorm: 'bgra8unorm',
     b8g8r8a8_unorm_srgb: 'bgra8unorm-srgb',
+    b8g8r8x8_typeless: 'bgra8unorm',
+    b8g8r8x8_unorm: 'bgra8unorm',
+    b8g8r8x8_unorm_srgb: 'bgra8unorm-srgb',
+    r10g10b10a2_typeless: 'rgb10a2unorm',
     r10g10b10a2_unorm: 'rgb10a2unorm',
     r10g10b10a2_uint: 'rgb10a2uint',
     r11g11b10_float: 'rg11b10ufloat',
     r9g9b9e5_sharedexp: 'rgb9e5ufloat',
+    r10g10b10_7e3_a2_float: 'rgba16float',
+    r10g10b10_6e4_a2_float: 'rgba16float',
     d32_float: 'depth32float',
     d24_unorm_s8_uint: 'depth24plus-stencil8',
     r24g8_typeless: 'depth24plus-stencil8',
+    r24_unorm_x8_typeless: 'depth24plus-stencil8',
     x24_typeless_g8_uint: 'depth24plus-stencil8',
+    d16_unorm_s8_uint: 'depth24plus-stencil8',
+    r16_unorm_x8_typeless: 'depth24plus-stencil8',
+    x16_typeless_g8_uint: 'depth24plus-stencil8',
 
     // 64-bit color & depth-stencil formats
+    r32g32_typeless: 'rg32float',
     r32g32_float: 'rg32float',
     r32g32_uint: 'rg32uint',
     r32g32_sint: 'rg32sint',
+    r16g16b16a16_typeless: 'rgba16float',
     r16g16b16a16_float: 'rgba16float',
     r16g16b16a16_unorm: 'rgba16unorm',
     r16g16b16a16_snorm: 'rgba16snorm',
@@ -184,9 +207,11 @@
     r16g16b16a16_sint: 'rgba16sint',
     d32_float_s8x24_uint: 'depth32float-stencil8',
     r32g8x24_typeless: 'depth32float-stencil8',
+    r32_float_x8x24_typeless: 'depth32float-stencil8',
     x32_typeless_g8x24_uint: 'depth32float-stencil8',
 
     // 128-bit color formats
+    r32g32b32a32_typeless: 'rgba32float',
     r32g32b32a32_float: 'rgba32float',
     r32g32b32a32_uint: 'rgba32uint',
     r32g32b32a32_sint: 'rgba32sint',
@@ -328,6 +353,18 @@
   ]);
 
   const SRGB_RENDER_TARGET_FORMATS = new Set(['rgba8unorm-srgb', 'bgra8unorm-srgb']);
+
+  const NON_MULTISAMPLEABLE_RT_FORMATS = new Set([
+    'r32uint',
+    'r32sint',
+    'r32float',
+    'rg32uint',
+    'rg32sint',
+    'rg32float',
+    'rgba32uint',
+    'rgba32sint',
+    'rgba32float',
+  ]);
 
   const EMPTY_VIEW_FORMATS = Object.freeze([]);
   const DEFAULT_TEXTURE_VIEW_RESULT = Object.freeze({
@@ -678,6 +715,26 @@
     }
 
     if (
+      requestedFormat === 'r8snorm' ||
+      requestedFormat === 'rg8snorm' ||
+      requestedFormat === 'rgba8snorm'
+    ) {
+      const wantsRenderAttachment = (usage & TEXTURE_USAGE.RENDER_ATTACHMENT) !== 0;
+      DEVICE_FORMAT_SCRATCH.requiredFeature = wantsRenderAttachment ? 'texture-formats-tier1' : null;
+      if (wantsRenderAttachment && !_hasDeviceFeature(features, 'texture-formats-tier1')) {
+        DEVICE_FORMAT_SCRATCH.format =
+          requestedFormat === 'rgba8snorm'
+            ? 'rgba16float'
+            : requestedFormat === 'rg8snorm'
+              ? 'rg16float'
+              : 'r16float';
+        DEVICE_FORMAT_SCRATCH.formatFallback = true;
+        DEVICE_FORMAT_SCRATCH.fallbackReason = 'missing-snorm8-renderable';
+      }
+      return DEVICE_FORMAT_SCRATCH;
+    }
+
+    if (
       requestedFormat === 'r16unorm' ||
       requestedFormat === 'r16snorm' ||
       requestedFormat === 'rg16unorm' ||
@@ -741,10 +798,20 @@
     return Array.isArray(compatible) && compatible.includes(vf);
   }
 
-  function _normalizeViewFormatsIntoScratch(rawViewFormats, baseFormat, filterIncompatible, includeSrgbSibling) {
+  function _normalizeViewFormatsIntoScratch(
+    rawViewFormats,
+    baseFormat,
+    filterIncompatible,
+    includeSrgbSibling,
+    forbidSrgb = false
+  ) {
     const compatibleList = COMPATIBLE_VIEW_FORMATS[baseFormat] || EMPTY_VIEW_FORMATS;
+    const allowSrgbSibling =
+      includeSrgbSibling &&
+      compatibleList.length > 0 &&
+      !(forbidSrgb && SRGB_RENDER_TARGET_FORMATS.has(compatibleList[0]));
     if (rawViewFormats === undefined || rawViewFormats === null) {
-      if (includeSrgbSibling && compatibleList.length > 0) {
+      if (allowSrgbSibling) {
         VIEW_FORMATS_SCRATCH.viewFormats = compatibleList;
         VIEW_FORMATS_SCRATCH.formatNormalized = false;
         VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
@@ -766,8 +833,7 @@
     if (Array.isArray(rawViewFormats)) {
       const len = rawViewFormats.length;
       if (len === 0) {
-        VIEW_FORMATS_SCRATCH.viewFormats =
-          includeSrgbSibling && compatibleList.length > 0 ? compatibleList : EMPTY_VIEW_FORMATS;
+        VIEW_FORMATS_SCRATCH.viewFormats = allowSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
         VIEW_FORMATS_SCRATCH.formatNormalized = false;
         VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
         return VIEW_FORMATS_SCRATCH;
@@ -777,19 +843,30 @@
         const vf = fmtRes.format;
         const fmtNorm = fmtRes.normalized;
         if (vf === compatibleList[0]) {
+          if (forbidSrgb && SRGB_RENDER_TARGET_FORMATS.has(vf)) {
+            if (filterIncompatible) {
+              VIEW_FORMATS_SCRATCH.viewFormats = EMPTY_VIEW_FORMATS;
+              VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
+              VIEW_FORMATS_SCRATCH.viewFormatsNormalized = true;
+              return VIEW_FORMATS_SCRATCH;
+            }
+            throw new RangeError(
+              `Incompatible sRGB viewFormat "${vf}" for STORAGE_BINDING texture "${baseFormat}"`
+            );
+          }
           VIEW_FORMATS_SCRATCH.viewFormats = compatibleList;
           VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
           VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
           return VIEW_FORMATS_SCRATCH;
         }
         if (vf === baseFormat) {
-          VIEW_FORMATS_SCRATCH.viewFormats = includeSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
+          VIEW_FORMATS_SCRATCH.viewFormats = allowSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
           VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
           VIEW_FORMATS_SCRATCH.viewFormatsNormalized = true;
           return VIEW_FORMATS_SCRATCH;
         }
         if (filterIncompatible) {
-          VIEW_FORMATS_SCRATCH.viewFormats = includeSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
+          VIEW_FORMATS_SCRATCH.viewFormats = allowSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
           VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
           VIEW_FORMATS_SCRATCH.viewFormatsNormalized = true;
           return VIEW_FORMATS_SCRATCH;
@@ -817,7 +894,7 @@
         viewFormatsNormalized = true;
         continue;
       }
-      if (!compatibleList.includes(vf)) {
+      if (!compatibleList.includes(vf) || (forbidSrgb && SRGB_RENDER_TARGET_FORMATS.has(vf))) {
         if (filterIncompatible) {
           viewFormatsNormalized = true;
           continue;
@@ -833,7 +910,7 @@
       unique.add(vf);
     }
 
-    if (includeSrgbSibling && compatibleList.length > 0) {
+    if (allowSrgbSibling) {
       unique.add(compatibleList[0]);
     }
 
@@ -863,7 +940,8 @@
       rawViewFormats,
       baseFormat,
       Boolean(options && options.filterIncompatible),
-      false
+      false,
+      Boolean(options && options.forbidSrgb)
     );
     return {
       viewFormats: res.viewFormats,
@@ -913,11 +991,13 @@
       context.depthOrArrayLayers !== undefined ? context.depthOrArrayLayers : 1;
     const usage = context.usage !== undefined ? context.usage : 0;
 
+    const format = context.format !== undefined ? context.format : null;
     const multisampleAllowed =
       mipLevelCount <= 1 &&
       dimension === '2d' &&
       depthOrArrayLayers === 1 &&
-      (usage & TEXTURE_USAGE.STORAGE_BINDING) === 0;
+      (usage & TEXTURE_USAGE.STORAGE_BINDING) === 0 &&
+      (format === null || !NON_MULTISAMPLEABLE_RT_FORMATS.has(format));
 
     const resolved = numeric >= 4 && multisampleAllowed ? 4 : 1;
     return {
@@ -1042,8 +1122,9 @@
     const resolvedFormat = deviceFormatResult.format;
 
     let rawViewFormats = desc.viewFormats;
+    const forbidSrgbViewFormats = (usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
     const includeSrgbSibling = Boolean(desc.includeSrgbSibling || options.includeSrgbSibling);
-    if (includeSrgbSibling) {
+    if (includeSrgbSibling && !forbidSrgbViewFormats) {
       const sibling = getCompatibleSrgbSiblingFormat(resolvedFormat);
       if (sibling) {
         if (rawViewFormats === undefined || rawViewFormats === null) {
@@ -1063,6 +1144,7 @@
 
     const viewFormatsResult = _normalizeViewFormatsWithMeta(rawViewFormats, resolvedFormat, {
       filterIncompatible: true,
+      forbidSrgb: forbidSrgbViewFormats,
     });
 
     const maxExtent =
@@ -1091,6 +1173,7 @@
       dimension,
       depthOrArrayLayers: depthResult.value,
       usage,
+      format: resolvedFormat,
     });
 
     return {
@@ -1480,6 +1563,16 @@
 
   const HANDLE_STATE = new WeakMap();
 
+  function _isHandleLeaseAlive(st) {
+    if (!st || !st.pool._isRecordTextureAlive(st.record)) {
+      return false;
+    }
+    if (st.record.active && st.record.leaseToken !== st.leaseToken) {
+      return false;
+    }
+    return true;
+  }
+
   class RenderTargetHandle {
     constructor(pool, record, reused, leaseToken) {
       this.id = record.id;
@@ -1503,11 +1596,17 @@
 
     getView(viewDesc) {
       const st = HANDLE_STATE.get(this);
+      if (!_isHandleLeaseAlive(st)) {
+        return null;
+      }
       return st.pool._getOrCreateRecordView(st.record, viewDesc);
     }
 
     getDepthView(viewDesc) {
       const st = HANDLE_STATE.get(this);
+      if (!_isHandleLeaseAlive(st)) {
+        return null;
+      }
       const opts =
         viewDesc && typeof viewDesc === 'object'
           ? { ...viewDesc, aspect: 'depth-only' }
@@ -1517,6 +1616,9 @@
 
     getStencilView(viewDesc) {
       const st = HANDLE_STATE.get(this);
+      if (!_isHandleLeaseAlive(st)) {
+        return null;
+      }
       const opts =
         viewDesc && typeof viewDesc === 'object'
           ? { ...viewDesc, aspect: 'stencil-only' }
@@ -1526,12 +1628,18 @@
 
     getSrgbView() {
       const st = HANDLE_STATE.get(this);
+      if (!_isHandleLeaseAlive(st)) {
+        return null;
+      }
       const sibling = getCompatibleSrgbSiblingFormat(st.record.desc.format);
       return st.pool._getOrCreateRecordView(st.record, sibling ? { format: sibling } : undefined);
     }
 
     getSliceView(baseArrayLayer = 0, mipLevel = 0, viewDimension) {
       const st = HANDLE_STATE.get(this);
+      if (!_isHandleLeaseAlive(st)) {
+        return null;
+      }
       const texDim = st.record.desc.dimension;
       const resolvedDim =
         viewDimension !== undefined
@@ -1580,6 +1688,7 @@
         strictBudget = true,
         autoReleaseLeaked = true,
         autoIncludeSrgbSibling = false,
+        maxCachedViewsPerTarget = DEFAULT_MAX_CACHED_VIEWS_PER_TARGET,
         deviceFeatures = null,
         onLeak = null,
         warn = null,
@@ -1629,6 +1738,7 @@
       if (oversizedIdleFrameTtl !== null && oversizedIdleFrameTtl !== undefined) {
         assertNonNegativeInteger(oversizedIdleFrameTtl, 'oversizedIdleFrameTtl');
       }
+      assertPositiveInteger(maxCachedViewsPerTarget, 'maxCachedViewsPerTarget');
 
       if (onLeak !== null && typeof onLeak !== 'function') {
         throw new TypeError('onLeak must be a function when provided');
@@ -1648,6 +1758,7 @@
       this._strictBudget = Boolean(strictBudget);
       this._autoReleaseLeaked = Boolean(autoReleaseLeaked);
       this._autoIncludeSrgbSibling = Boolean(autoIncludeSrgbSibling);
+      this._maxCachedViewsPerTarget = maxCachedViewsPerTarget;
       this._deviceFeatures = deviceFeatures || null;
       this._onLeak = onLeak;
       this._warn = warn;
@@ -1984,6 +2095,10 @@
       }
       const cached = record.viewCache.get(normalized.key);
       if (cached !== undefined) {
+        if (record.viewCache.size > 1) {
+          record.viewCache.delete(normalized.key);
+          record.viewCache.set(normalized.key, cached);
+        }
         this._viewCacheHits += 1;
         return cached;
       }
@@ -1993,6 +2108,12 @@
       const subView = record.texture.createView(normalized.descriptor);
       if (subView === null || subView === undefined) {
         return null;
+      }
+      if (record.viewCache.size >= this._maxCachedViewsPerTarget) {
+        const oldestKey = record.viewCache.keys().next().value;
+        if (oldestKey !== undefined && record.viewCache.delete(oldestKey)) {
+          this._viewsCached = Math.max(0, this._viewsCached - 1);
+        }
       }
       record.viewCache.set(normalized.key, subView);
       this._viewsCached += 1;
@@ -2556,12 +2677,14 @@
       const resolvedFormat = devFmtScratch.format;
       const formatFallback = devFmtScratch.formatFallback;
 
+      const forbidSrgbViewFormats = (usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
       const includeSrgbSibling = Boolean(desc.includeSrgbSibling || this._autoIncludeSrgbSibling);
       const vfScratch = _normalizeViewFormatsIntoScratch(
         desc.viewFormats,
         resolvedFormat,
         true,
-        includeSrgbSibling
+        includeSrgbSibling,
+        forbidSrgbViewFormats
       );
       const viewFormats = vfScratch.viewFormats;
       const formatNormalized =
@@ -2598,7 +2721,8 @@
             mipLevelCount <= 1 &&
             dimension === '2d' &&
             depthOrArrayLayers === 1 &&
-            (usage & TEXTURE_USAGE.STORAGE_BINDING) === 0;
+            (usage & TEXTURE_USAGE.STORAGE_BINDING) === 0 &&
+            !NON_MULTISAMPLEABLE_RT_FORMATS.has(resolvedFormat);
           sampleCount = numeric >= 4 && multisampleAllowed ? 4 : 1;
           sampleCountNormalized = sampleCount !== rawSample;
         }
@@ -3363,10 +3487,17 @@
         if (!opts.device || typeof opts.device.createTexture !== 'function') {
           throw new TypeError('reset({ device }) requires a WebGPU device with createTexture()');
         }
+        const prevDeviceFeatures = this._device && this._device.features ? this._device.features : null;
         this._device = opts.device;
         this._cachedLimitsObj = null;
         this._cachedLimits = resolveDeviceTextureLimits(opts.device);
         this._maxTextureDimension2D = this._cachedLimits.maxDim2D;
+        if (opts.deviceFeatures === undefined && this._deviceFeatures === prevDeviceFeatures) {
+          this._deviceFeatures = null;
+        }
+      }
+      if (opts.deviceFeatures !== undefined) {
+        this._deviceFeatures = opts.deviceFeatures || null;
       }
 
       let destroyedCount = 0;
@@ -3415,6 +3546,12 @@
       this._activeBytes = 0;
       this._idleBytes = 0;
       this._viewsCached = 0;
+      this._tmpResolvedId = 0;
+      this._tmpResolvedLeaseToken = null;
+      this._cachedLimitsObj = null;
+      this._deviceFeatures = null;
+      this._onLeak = null;
+      this._warn = null;
       this._device = null;
     }
   }
@@ -3424,6 +3561,7 @@
     DEFAULT_IDLE_FRAME_TTL,
     DEFAULT_OVERSIZED_TARGET_BYTES,
     DEFAULT_MAX_TEXTURE_DIMENSION_2D,
+    DEFAULT_MAX_CACHED_VIEWS_PER_TARGET,
     TEXTURE_USAGE,
     DEFAULT_TEXTURE_USAGE,
     FORMAT_BYTES_PER_PIXEL,

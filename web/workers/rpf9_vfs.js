@@ -94,7 +94,10 @@ function normalizeCacheCapacity(value, defaultCapacity) {
     return defaultCapacity;
   }
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return Math.floor(value);
+    const floored = Math.floor(value);
+    if (Number.isSafeInteger(floored)) {
+      return floored;
+    }
   }
   return defaultCapacity;
 }
@@ -765,14 +768,50 @@ class EncryptedArchiveError extends RpfFormatError {
   }
 }
 
+function isDetachedArrayBuffer(buf) {
+  if (!buf || typeof buf !== 'object') {
+    return false;
+  }
+  if (typeof buf.detached === 'boolean') {
+    return buf.detached === true;
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+    return false;
+  }
+  if (
+    buf instanceof ArrayBuffer ||
+    Object.prototype.toString.call(buf) === '[object ArrayBuffer]'
+  ) {
+    if (buf.byteLength !== 0) {
+      return false;
+    }
+    try {
+      new DataView(buf);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 function toUint8Array(input, label = 'bytes') {
   if (input instanceof Uint8Array) {
+    if (isDetachedArrayBuffer(input.buffer)) {
+      throw new RpfFormatError('DETACHED_BUFFER', `${label} backing ArrayBuffer is detached`);
+    }
     return input;
   }
   if (input instanceof ArrayBuffer) {
+    if (isDetachedArrayBuffer(input)) {
+      throw new RpfFormatError('DETACHED_BUFFER', `${label} ArrayBuffer is detached`);
+    }
     return new Uint8Array(input);
   }
   if (ArrayBuffer.isView(input)) {
+    if (isDetachedArrayBuffer(input.buffer)) {
+      throw new RpfFormatError('DETACHED_BUFFER', `${label} backing ArrayBuffer is detached`);
+    }
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
   throw new RpfFormatError('INVALID_BUFFER', `${label} must be a Uint8Array or ArrayBuffer`);
@@ -978,7 +1017,7 @@ function parseRpfHeader(bytes, totalSize = null) {
 }
 
 function readCString(namesBytes, nameOffset) {
-  if (!Number.isInteger(nameOffset) || nameOffset < 0) {
+  if (!Number.isSafeInteger(nameOffset) || nameOffset < 0) {
     throw new RpfFormatError('INVALID_TOC', `Invalid TOC nameOffset: ${nameOffset}`);
   }
   const tableLen = namesBytes.byteLength;
@@ -1026,10 +1065,11 @@ function readCString(namesBytes, nameOffset) {
 }
 
 function parseTocEntry(tocBytes, byteOffset, namesBytes, entryIndex = 0) {
-  const u8 = tocBytes instanceof Uint8Array ? tocBytes : toUint8Array(tocBytes, 'tocBytes');
+  const u8 = toUint8Array(tocBytes, 'tocBytes');
   if (
-    !Number.isInteger(byteOffset) ||
+    !Number.isSafeInteger(byteOffset) ||
     byteOffset < 0 ||
+    byteOffset > Number.MAX_SAFE_INTEGER - RPF9_ENTRY_STRIDE ||
     byteOffset + RPF9_ENTRY_STRIDE > u8.byteLength
   ) {
     throw new RpfFormatError(
@@ -1635,8 +1675,8 @@ class RpfArchiveVfs {
 
       const start = dirEntry.firstChildIndex;
       if (
-        !Number.isInteger(start) ||
-        !Number.isInteger(childCount) ||
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(childCount) ||
         start < 0 ||
         childCount < 0
       ) {
@@ -1781,6 +1821,7 @@ class RpfArchiveVfs {
    */
   static async open(rangeReader, totalSize = null, options = {}) {
     const readRange = wrapRangeReader(rangeReader);
+    const parsedTotalSize = parseTotalSizeSafeNumber(totalSize);
     const decryptBlock = typeof options.decryptBlock === 'function' ? options.decryptBlock : null;
     const tocCache =
       options && options.tocCache && typeof options.tocCache.get === 'function' && typeof options.tocCache.set === 'function'
@@ -1792,7 +1833,7 @@ class RpfArchiveVfs {
       if (typeof options.tocCacheKey === 'string' && options.tocCacheKey.length > 0) {
         tocCacheKey = options.tocCacheKey;
       } else if (typeof options.archivePath === 'string' && options.archivePath.length > 0) {
-        const sizeTag = totalSize === null || totalSize === undefined ? '' : String(totalSize);
+        const sizeTag = parsedTotalSize === null ? '' : String(parsedTotalSize);
         tocCacheKey = `${options.archivePath}\0${sizeTag}`;
       }
     }
@@ -1800,7 +1841,12 @@ class RpfArchiveVfs {
     const forceReload = Boolean(options && (options.reload || options.forceReload));
     if (tocCache && tocCacheKey && !forceReload) {
       const cachedToc = tocCache.get(tocCacheKey);
-      if (cachedToc) {
+      if (
+        cachedToc &&
+        (parsedTotalSize === null ||
+          cachedToc.header.totalSize === null ||
+          cachedToc.header.totalSize === parsedTotalSize)
+      ) {
         if (cachedToc.header.isEncrypted && !decryptBlock) {
           throw new EncryptedArchiveError(
             cachedToc.header.encryptionTag,
@@ -1820,7 +1866,7 @@ class RpfArchiveVfs {
     }
 
     const headerBytes = await readRange(0, RPF9_HEADER_SIZE);
-    const header = parseRpfHeader(headerBytes, totalSize);
+    const header = parseRpfHeader(headerBytes, parsedTotalSize);
 
     if (header.isEncrypted && !decryptBlock) {
       throw new EncryptedArchiveError(header.encryptionTag, header.encryptionLabel);
@@ -2317,11 +2363,45 @@ class RpfArchiveVfs {
       if (offset >= entry.uncompressedSize || length === 0) {
         return new Uint8Array(0);
       }
+      if ((this.header.isEncrypted || entry.isEncrypted) && !this._decryptBlock) {
+        throw new EncryptedArchiveError(this.header.encryptionTag, this.header.encryptionLabel);
+      }
+      const maxSafe = Number.MAX_SAFE_INTEGER;
+      if (
+        !Number.isSafeInteger(entry.dataOffset) ||
+        entry.dataOffset < 0 ||
+        !Number.isSafeInteger(entry.storedSize) ||
+        entry.storedSize < 0 ||
+        entry.dataOffset > maxSafe - entry.storedSize
+      ) {
+        throw new RpfFormatError(
+          'SIZE_OVERFLOW',
+          `Compressed file range read [${entry.dataOffset}..+${entry.storedSize}) overflows safe integer bounds`
+        );
+      }
+      const compressedEnd = entry.dataOffset + entry.storedSize;
+      if (this.header.totalSize !== null && compressedEnd > this.header.totalSize) {
+        throw new RpfFormatError(
+          'TRUNCATED_ARCHIVE',
+          `Compressed file range read [${entry.dataOffset}..${compressedEnd}) exceeds archive size ${this.header.totalSize}`
+        );
+      }
       let compressedBytes = await this._readRange(entry.dataOffset, entry.storedSize);
+      if (compressedBytes.byteLength < entry.storedSize) {
+        throw new RpfFormatError(
+          'TRUNCATED_ARCHIVE',
+          `Truncated compressed entry "${node.path}": expected ${entry.storedSize} bytes at offset ${entry.dataOffset}, got ${compressedBytes.byteLength} bytes`,
+          {
+            offset: entry.dataOffset,
+            expectedBytes: entry.storedSize,
+            actualBytes: compressedBytes.byteLength,
+          }
+        );
+      }
+      if (compressedBytes.byteLength > entry.storedSize) {
+        compressedBytes = compressedBytes.subarray(0, entry.storedSize);
+      }
       if (this.header.isEncrypted || entry.isEncrypted) {
-        if (!this._decryptBlock) {
-          throw new EncryptedArchiveError(this.header.encryptionTag, this.header.encryptionLabel);
-        }
         compressedBytes = toUint8Array(
           await this._decryptBlock(compressedBytes, {
             region: 'file',
@@ -2339,10 +2419,13 @@ class RpfArchiveVfs {
         await this._decompressEntry(compressedBytes, entry),
         'decompressEntry result'
       );
+      if (offset >= decompressed.byteLength) {
+        return new Uint8Array(0);
+      }
       const end =
         length === undefined || length === null
           ? decompressed.byteLength
-          : Math.min(decompressed.byteLength, offset + length);
+          : offset + Math.min(decompressed.byteLength - offset, length);
       const out = decompressed.slice(offset, end);
       this._stats.compressedEntriesRead += 1;
       this._stats.bytesRead += out.byteLength;
@@ -3705,7 +3788,7 @@ function buildSyntheticRpf9Buffer(files = [], options = {}) {
   const headerFlags = (options.flags ?? 0) >>> 0;
   const sectorAlign = Boolean(options.sectorAlign);
   const paddingAfterToc =
-    Number.isInteger(options.paddingAfterToc) && options.paddingAfterToc > 0
+    Number.isSafeInteger(options.paddingAfterToc) && options.paddingAfterToc > 0
       ? options.paddingAfterToc
       : 0;
   const encryptBlock = typeof options.encryptBlock === 'function' ? options.encryptBlock : null;
@@ -3713,7 +3796,7 @@ function buildSyntheticRpf9Buffer(files = [], options = {}) {
   let metadataBytes = new Uint8Array(0);
   if (options.metadata !== undefined && options.metadata !== null) {
     metadataBytes = toUint8Array(options.metadata, 'metadata');
-  } else if (Number.isInteger(options.metadataSize) && options.metadataSize > 0) {
+  } else if (Number.isSafeInteger(options.metadataSize) && options.metadataSize > 0) {
     metadataBytes = new Uint8Array(options.metadataSize);
   }
 
@@ -3903,15 +3986,32 @@ function buildSyntheticRpf9Buffer(files = [], options = {}) {
     } else {
       const useSector = (entry.flags & RPF_ENTRY_FLAG_OFFSET_SHIFT9) !== 0;
       const storedOffsetWord = useSector ? entry.dataOffset / RPF_SECTOR_SIZE : entry.dataOffset;
-      if (!Number.isInteger(storedOffsetWord) || storedOffsetWord > MAX_U32) {
+      if (
+        !Number.isSafeInteger(storedOffsetWord) ||
+        storedOffsetWord < 0 ||
+        storedOffsetWord > MAX_U32
+      ) {
         throw new RpfFormatError(
           'SIZE_OVERFLOW',
           `File offset ${entry.dataOffset} cannot be encoded in 32-bit TOC offset word`
         );
       }
-      tocView.setUint32(base + 4, storedOffsetWord >>> 0, true);
-      tocView.setUint32(base + 8, entry.uncompressedSize >>> 0, true);
-      tocView.setUint32(base + 12, entry.compressedSize >>> 0, true);
+      if (
+        !Number.isSafeInteger(entry.uncompressedSize) ||
+        entry.uncompressedSize < 0 ||
+        entry.uncompressedSize > MAX_U32 ||
+        !Number.isSafeInteger(entry.compressedSize) ||
+        entry.compressedSize < 0 ||
+        entry.compressedSize > MAX_U32
+      ) {
+        throw new RpfFormatError(
+          'SIZE_OVERFLOW',
+          `File sizes (${entry.uncompressedSize}, ${entry.compressedSize}) exceed 32-bit TOC limit`
+        );
+      }
+      tocView.setUint32(base + 4, storedOffsetWord, true);
+      tocView.setUint32(base + 8, entry.uncompressedSize, true);
+      tocView.setUint32(base + 12, entry.compressedSize, true);
     }
   }
 

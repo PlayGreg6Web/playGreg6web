@@ -29,6 +29,10 @@
   const PREWARM_MAX_DETAIL_BYTES = 1 << 20;
   const PREWARM_DEFAULT_POLL_INTERVAL_MS = 100;
   const PREWARM_DEFAULT_SAVE_INTERVAL_MS = 15000;
+  const PREWARM_DEFAULT_TASK_TIMEOUT_MS = 30000;
+  const PREWARM_DEFAULT_MAX_QUEUE_SIZE = 4096;
+  const PREWARM_DEFAULT_MAX_MEMORY_ENTRIES = 16;
+  const PREWARM_DEFAULT_MAX_MEMORY_BYTES = 16 * 1024 * 1024;
   const PREWARM_DEFAULT_STORE_KEY = 'default';
   const PREWARM_DEFAULT_DB_NAME = 'playgta6-prewarm';
   const PREWARM_DEFAULT_STORE_NAME = 'warm_lists';
@@ -49,18 +53,65 @@
     return Date.now();
   }
 
-  function toUint8View(input) {
-    if (input instanceof Uint8Array) {
-      return input;
+  function isDetachedArrayBuffer(buf) {
+    if (!buf || typeof buf !== 'object') {
+      return false;
+    }
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached === true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+      return false;
+    }
+    if (
+      buf instanceof ArrayBuffer ||
+      Object.prototype.toString.call(buf) === '[object ArrayBuffer]'
+    ) {
+      if (buf.byteLength !== 0) {
+        return false;
+      }
+      try {
+        new DataView(buf);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isDetachedInput(input) {
+    if (!input || typeof input !== 'object') {
+      return false;
     }
     if (ArrayBuffer.isView(input)) {
-      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      return isDetachedArrayBuffer(input.buffer);
     }
-    if (input instanceof ArrayBuffer) {
-      return new Uint8Array(input);
+    return isDetachedArrayBuffer(input);
+  }
+
+  function toUint8View(input) {
+    if (isDetachedInput(input)) {
+      return null;
     }
-    if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
-      return new Uint8Array(input);
+    try {
+      if (input instanceof Uint8Array) {
+        return input;
+      }
+      if (ArrayBuffer.isView(input)) {
+        return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      }
+      if (
+        input instanceof ArrayBuffer ||
+        Object.prototype.toString.call(input) === '[object ArrayBuffer]'
+      ) {
+        return new Uint8Array(input);
+      }
+      if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
+        return new Uint8Array(input);
+      }
+    } catch {
+      return null;
     }
     return null;
   }
@@ -187,6 +238,9 @@
    * @returns {{ ok: true, version: number, count: number, byteLength: number, entries: Array<{ kind: number, key0: bigint, key1: bigint, detail: Uint8Array | null }> } | { ok: false, error: string }}
    */
   function parseWarmList(input) {
+    if (isDetachedInput(input)) {
+      return { ok: false, error: 'warm list buffer detached' };
+    }
     const bytes = toUint8View(input);
     if (!bytes || bytes.byteLength < PREWARM_LIST_HEADER_BYTES) {
       return { ok: false, error: 'warm list too short' };
@@ -620,6 +674,9 @@
     }
 
     function withScratch(byteLength, fn) {
+      if (!Number.isSafeInteger(byteLength) || byteLength < 0) {
+        throw new RangeError(`invalid prewarm scratch size: ${byteLength}`);
+      }
       const size = Math.max(8, Math.ceil(byteLength / 8) * 8);
 
       if (mallocFn && freeFn) {
@@ -713,7 +770,9 @@
         if (!takeFn) {
           return [];
         }
-        const max = Math.max(1, Math.min(PREWARM_HARD_MAX_IN_FLIGHT, Math.floor(maxCount)));
+        const rawMax =
+          typeof maxCount === 'number' && Number.isFinite(maxCount) ? Math.floor(maxCount) : 1;
+        const max = Math.max(1, Math.min(PREWARM_HARD_MAX_IN_FLIGHT, rawMax));
         const outBytes = max * PREWARM_TASK_BYTES;
         return withScratch(outBytes, (ptr, offset) => {
           const rawCount = callU64_2(
@@ -858,8 +917,54 @@
       this._navigator = opts.navigator !== undefined ? opts.navigator : (typeof navigator !== 'undefined' ? navigator : null);
       this._indexedDB = opts.indexedDB !== undefined ? opts.indexedDB : (typeof indexedDB !== 'undefined' ? indexedDB : null);
       this._memory = new Map();
+      this._memoryBytes = 0;
+      this._maxMemoryEntries =
+        typeof opts.maxMemoryEntries === 'number' &&
+        Number.isSafeInteger(opts.maxMemoryEntries) &&
+        opts.maxMemoryEntries >= 1
+          ? opts.maxMemoryEntries
+          : PREWARM_DEFAULT_MAX_MEMORY_ENTRIES;
+      this._maxMemoryBytes =
+        typeof opts.maxMemoryBytes === 'number' &&
+        Number.isSafeInteger(opts.maxMemoryBytes) &&
+        opts.maxMemoryBytes >= 0
+          ? opts.maxMemoryBytes
+          : PREWARM_DEFAULT_MAX_MEMORY_BYTES;
       this._lastBackend = 'none';
       this._corruptReads = 0;
+    }
+
+    _setMemoryEntry(safeKey, bytes) {
+      const prev = this._memory.get(safeKey);
+      if (prev) {
+        this._memoryBytes = Math.max(0, this._memoryBytes - prev.byteLength);
+        this._memory.delete(safeKey);
+      }
+      if (this._maxMemoryBytes === 0 || bytes.byteLength > this._maxMemoryBytes) {
+        return;
+      }
+      while (
+        this._memory.size >= this._maxMemoryEntries ||
+        this._memoryBytes + bytes.byteLength > this._maxMemoryBytes
+      ) {
+        const oldestKey = this._memory.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestVal = this._memory.get(oldestKey);
+        this._memory.delete(oldestKey);
+        if (oldestVal) {
+          this._memoryBytes = Math.max(0, this._memoryBytes - oldestVal.byteLength);
+        }
+      }
+      this._memory.set(safeKey, bytes);
+      this._memoryBytes += bytes.byteLength;
+    }
+
+    _deleteMemoryEntry(safeKey) {
+      const prev = this._memory.get(safeKey);
+      if (prev) {
+        this._memoryBytes = Math.max(0, this._memoryBytes - prev.byteLength);
+        this._memory.delete(safeKey);
+      }
     }
 
     get lastBackend() {
@@ -899,8 +1004,19 @@
       const fileHandle = await dir.getFileHandle(`${safeKey}.pg6w`, { create: true });
       if (typeof fileHandle.createWritable === 'function') {
         const writable = await fileHandle.createWritable();
-        await writable.write(bytes);
-        await writable.close();
+        try {
+          await writable.write(bytes);
+          await writable.close();
+        } catch (err) {
+          if (typeof writable.abort === 'function') {
+            try {
+              await writable.abort();
+            } catch {
+              // Ignore secondary abort error.
+            }
+          }
+          throw err;
+        }
         return true;
       }
       if (typeof fileHandle.createSyncAccessHandle === 'function') {
@@ -968,6 +1084,7 @@
           const req = store.get(safeKey);
           req.onsuccess = () => resolve(req.result ?? null);
           req.onerror = () => reject(req.error || new Error('IndexedDB get failed'));
+          tx.onabort = () => reject(tx.error || new Error('IndexedDB get aborted'));
         });
         return { supported: true, bytes: value ? toUint8View(value)?.slice() || null : null };
       } finally {
@@ -1015,6 +1132,7 @@
           store.delete(safeKey);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error || new Error('IndexedDB delete failed'));
+          tx.onabort = () => reject(tx.error || new Error('IndexedDB delete aborted'));
         });
         return true;
       } finally {
@@ -1109,7 +1227,7 @@
       if (this._mode === 'auto' || this._mode === 'opfs') {
         try {
           if (await this._tryOpfsSave(safeKey, copy)) {
-            this._memory.set(safeKey, copy.slice());
+            this._setMemoryEntry(safeKey, copy.slice());
             this._lastBackend = 'opfs';
             return { ok: true, backend: 'opfs', byteLength: copy.byteLength };
           }
@@ -1121,7 +1239,7 @@
       if (this._mode === 'auto' || this._mode === 'indexeddb') {
         try {
           if (await this._tryIdbSave(safeKey, copy)) {
-            this._memory.set(safeKey, copy.slice());
+            this._setMemoryEntry(safeKey, copy.slice());
             this._lastBackend = 'indexeddb';
             return { ok: true, backend: 'indexeddb', byteLength: copy.byteLength };
           }
@@ -1130,14 +1248,14 @@
         }
       }
 
-      this._memory.set(safeKey, copy);
+      this._setMemoryEntry(safeKey, copy);
       this._lastBackend = 'memory';
       return { ok: true, backend: 'memory', byteLength: copy.byteLength };
     }
 
     async clear(key = PREWARM_DEFAULT_STORE_KEY) {
       const safeKey = sanitizeStoreKey(key);
-      this._memory.delete(safeKey);
+      this._deleteMemoryEntry(safeKey);
       if (this._storageAdapter && typeof this._storageAdapter.clear === 'function') {
         try {
           await this._storageAdapter.clear(safeKey);
@@ -1411,13 +1529,25 @@
    */
   function attachPrewarmBridge(processor, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
-    const maxInFlight = Math.max(
+    let maxInFlight = Math.max(
       1,
       Math.min(
         PREWARM_HARD_MAX_IN_FLIGHT,
         Number.isInteger(opts.maxInFlight) ? opts.maxInFlight : PREWARM_DEFAULT_MAX_IN_FLIGHT,
       ),
     );
+    const maxQueueSize =
+      typeof opts.maxQueueSize === 'number' &&
+      Number.isSafeInteger(opts.maxQueueSize) &&
+      opts.maxQueueSize >= 1
+        ? opts.maxQueueSize
+        : PREWARM_DEFAULT_MAX_QUEUE_SIZE;
+    const taskTimeoutMs =
+      typeof opts.taskTimeoutMs === 'number' &&
+      Number.isFinite(opts.taskTimeoutMs) &&
+      opts.taskTimeoutMs >= 0
+        ? Math.floor(opts.taskTimeoutMs)
+        : PREWARM_DEFAULT_TASK_TIMEOUT_MS;
     const defaultPost =
       typeof opts.postMessage === 'function' ? opts.postMessage : null;
     const isIdle =
@@ -1441,14 +1571,17 @@
           : null;
 
     let detached = false;
+    let epoch = 0;
     let inFlight = 0;
     let peakInFlight = 0;
     let completed = 0;
     let failed = 0;
+    let timedOut = 0;
     let yieldCount = 0;
     let yieldMs = 0;
     let yieldStartedAtMs = null;
     let retryTimer = null;
+    const activeTasks = new Set();
     // O(1) circular ring queue (avoids O(N) Array.shift() on prewarm bursts).
     let qBuf = new Array(16);
     let qMask = 15;
@@ -1487,13 +1620,71 @@
       return item;
     }
 
-    function queueClear() {
-      for (let i = 0; i < qSize; i += 1) {
-        qBuf[(qHead + i) & qMask] = null;
+    function cancelTimerSafe(timer) {
+      if (timer !== null && cancelTimeout) {
+        try {
+          cancelTimeout(timer);
+        } catch {
+          // Ignore clearTimeout errors.
+        }
       }
-      qHead = 0;
-      qTail = 0;
-      qSize = 0;
+    }
+
+    function sendReplySafe(item, result) {
+      const reply = item.replyFn || defaultPost;
+      if (!detached && typeof reply === 'function') {
+        try {
+          reply({
+            type: PREWARM_MSG_RESULT,
+            id: result.id,
+            ok: result.ok,
+            buildNs: result.buildNs,
+            error: result.error || null,
+          });
+        } catch {
+          // Non-fatal postMessage reply failure.
+        }
+      }
+    }
+
+    function cancelPendingWork(reason) {
+      // Settle any active in-flight tasks without leaking timers or promises.
+      if (activeTasks.size > 0) {
+        const toCancel = Array.from(activeTasks);
+        activeTasks.clear();
+        for (let i = 0; i < toCancel.length; i += 1) {
+          const active = toCancel[i];
+          if (active.settled) continue;
+          active.settled = true;
+          cancelTimerSafe(active.timer);
+          active.timer = null;
+          const result = {
+            id: Number(active.item.task && active.item.task.id) >>> 0,
+            ok: false,
+            buildNs: 0,
+            error: reason,
+          };
+          if (typeof active.item.resolve === 'function') {
+            active.item.resolve(result);
+          }
+        }
+      }
+      inFlight = 0;
+
+      // Drain and resolve all queued tasks so awaited executeTask() promises never leak.
+      while (qSize > 0) {
+        const item = queueShift();
+        if (!item) continue;
+        const result = {
+          id: Number(item.task && item.task.id) >>> 0,
+          ok: false,
+          buildNs: 0,
+          error: reason,
+        };
+        if (typeof item.resolve === 'function') {
+          item.resolve(result);
+        }
+      }
     }
 
     function closeYieldWindow() {
@@ -1508,11 +1699,7 @@
 
     function clearRetryTimer() {
       if (retryTimer !== null && cancelTimeout) {
-        try {
-          cancelTimeout(retryTimer);
-        } catch {
-          // Ignore clearTimeout errors.
-        }
+        cancelTimerSafe(retryTimer);
         retryTimer = null;
       }
     }
@@ -1549,58 +1736,75 @@
         closeYieldWindow();
         clearRetryTimer();
         const item = queueShift();
+        const taskEpoch = epoch;
+        const startedAtMs = nowMs();
         inFlight += 1;
         if (inFlight > peakInFlight) {
           peakInFlight = inFlight;
         }
-        executePrewarmTask(processor, item.task, opts)
-          .then((result) => {
-            inFlight -= 1;
+
+        const active = { item, settled: false, timer: null, taskEpoch };
+        activeTasks.add(active);
+
+        const settle = (result, isTimeout) => {
+          if (active.settled) {
+            return;
+          }
+          active.settled = true;
+          cancelTimerSafe(active.timer);
+          active.timer = null;
+          activeTasks.delete(active);
+
+          const isCurrentEpoch = active.taskEpoch === epoch;
+          if (isCurrentEpoch) {
+            inFlight = Math.max(0, inFlight - 1);
             completed += 1;
             if (!result.ok) {
               failed += 1;
             }
-            const reply = item.replyFn || defaultPost;
-            if (!detached && typeof reply === 'function') {
-              try {
-                reply({
-                  type: PREWARM_MSG_RESULT,
-                  id: result.id,
-                  ok: result.ok,
-                  buildNs: result.buildNs,
-                  error: result.error || null,
-                });
-              } catch {
-                // Non-fatal postMessage reply failure.
-              }
+            if (isTimeout) {
+              timedOut += 1;
             }
-            if (typeof item.resolve === 'function') {
-              item.resolve(result);
-            }
+            sendReplySafe(item, result);
+          }
+          if (typeof item.resolve === 'function') {
+            item.resolve(result);
+          }
+          if (isCurrentEpoch && !detached) {
             drain();
+          }
+        };
+
+        if (taskTimeoutMs > 0 && scheduleTimeout) {
+          active.timer = scheduleTimeout(() => {
+            const elapsedNs = Math.max(0, Math.round((nowMs() - startedAtMs) * NS_PER_MS));
+            settle(
+              {
+                id: Number(item.task && item.task.id) >>> 0,
+                ok: false,
+                buildNs: elapsedNs,
+                error: 'prewarm task timed out',
+              },
+              true,
+            );
+          }, taskTimeoutMs);
+        }
+
+        executePrewarmTask(processor, item.task, opts)
+          .then((result) => {
+            settle(result, false);
           })
           .catch((err) => {
-            inFlight -= 1;
-            completed += 1;
-            failed += 1;
-            const fallback = {
-              id: Number(item.task && item.task.id) >>> 0,
-              ok: false,
-              buildNs: 0,
-              error: err instanceof Error ? err.message : String(err),
-            };
-            const reply = item.replyFn || defaultPost;
-            if (!detached && typeof reply === 'function') {
-              try {
-                reply(Object.assign({ type: PREWARM_MSG_RESULT }, fallback));
-              } catch {
-                // Ignore reply failure.
-              }
-            }
-            if (typeof item.resolve === 'function') {
-              item.resolve(fallback);
-            }
-            drain();
+            const elapsedNs = Math.max(0, Math.round((nowMs() - startedAtMs) * NS_PER_MS));
+            settle(
+              {
+                id: Number(item.task && item.task.id) >>> 0,
+                ok: false,
+                buildNs: elapsedNs,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              false,
+            );
           });
       }
     }
@@ -1613,6 +1817,17 @@
           buildNs: 0,
           error: 'prewarm bridge detached',
         });
+      }
+      if (qSize >= maxQueueSize) {
+        failed += 1;
+        const overflow = {
+          id: Number(task && task.id) >>> 0,
+          ok: false,
+          buildNs: 0,
+          error: 'prewarm queue full',
+        };
+        sendReplySafe({ task, replyFn }, overflow);
+        return Promise.resolve(overflow);
       }
       return new Promise((resolve) => {
         queuePush({ task, replyFn, resolve });
@@ -1631,10 +1846,30 @@
       return false;
     }
 
+    function setMaxInFlight(nextMax) {
+      if (typeof nextMax !== 'number' || !Number.isFinite(nextMax) || nextMax < 1) {
+        return maxInFlight;
+      }
+      maxInFlight = Math.max(1, Math.min(PREWARM_HARD_MAX_IN_FLIGHT, Math.floor(nextMax)));
+      if (!detached) {
+        drain();
+      }
+      return maxInFlight;
+    }
+
+    function applyPerfProfile(profile) {
+      if (profile && typeof profile === 'object' && profile.prewarmMaxInFlight !== undefined) {
+        setMaxInFlight(profile.prewarmMaxInFlight);
+      }
+      return { maxInFlight };
+    }
+
     return {
       handleMessage,
       executeTask,
       pump: drain,
+      setMaxInFlight,
+      applyPerfProfile,
       getStats() {
         const liveYieldMs =
           yieldStartedAtMs !== null ? yieldMs + Math.max(0, nowMs() - yieldStartedAtMs) : yieldMs;
@@ -1646,20 +1881,23 @@
           peakInFlight,
           completed,
           failed,
+          timedOut,
           yieldCount,
           yieldMs: liveYieldMs,
         };
       },
       reset() {
+        epoch += 1;
         closeYieldWindow();
         clearRetryTimer();
-        queueClear();
+        cancelPendingWork('prewarm bridge reset');
       },
       detach() {
         detached = true;
+        epoch += 1;
         closeYieldWindow();
         clearRetryTimer();
-        queueClear();
+        cancelPendingWork('prewarm bridge detached');
       },
     };
   }
@@ -1691,6 +1929,12 @@
         opts.pollIntervalMs >= 1
           ? Math.floor(opts.pollIntervalMs)
           : PREWARM_DEFAULT_POLL_INTERVAL_MS;
+      this._taskTimeoutMs =
+        typeof opts.taskTimeoutMs === 'number' &&
+        Number.isFinite(opts.taskTimeoutMs) &&
+        opts.taskTimeoutMs >= 0
+          ? Math.floor(opts.taskTimeoutMs)
+          : PREWARM_DEFAULT_TASK_TIMEOUT_MS;
 
       this._now = typeof opts.now === 'function' ? opts.now : defaultNowMs;
       this._isIdle = typeof opts.isIdle === 'function' ? opts.isIdle : null;
@@ -1709,8 +1953,21 @@
           : typeof clearInterval === 'function'
             ? clearInterval
             : null;
+      this._setTimeout =
+        typeof opts.setTimeout === 'function'
+          ? opts.setTimeout
+          : typeof setTimeout === 'function'
+            ? setTimeout
+            : null;
+      this._clearTimeout =
+        typeof opts.clearTimeout === 'function'
+          ? opts.clearTimeout
+          : typeof clearTimeout === 'function'
+            ? clearTimeout
+            : null;
 
       this._inFlight = new Map();
+      this._epoch = 0;
       this._active = false;
       this._destroyed = false;
       this._pollTimer = null;
@@ -1720,6 +1977,7 @@
       this._tasksCompleted = 0;
       this._tasksSucceeded = 0;
       this._tasksFailed = 0;
+      this._tasksTimedOut = 0;
       this._yieldCount = 0;
       this._yieldMs = 0;
       this._yieldStartedAtMs = null;
@@ -1753,6 +2011,35 @@
 
     setGpuWorker(worker) {
       this._gpuWorker = worker || null;
+    }
+
+    setMaxInFlight(nextMax) {
+      if (typeof nextMax !== 'number' || !Number.isFinite(nextMax) || nextMax < 1) {
+        return this._maxInFlight;
+      }
+      this._maxInFlight = Math.max(1, Math.min(PREWARM_HARD_MAX_IN_FLIGHT, Math.floor(nextMax)));
+      if (this._active && !this._destroyed) {
+        this.pump();
+      }
+      return this._maxInFlight;
+    }
+
+    applyPerfProfile(profile) {
+      if (profile && typeof profile === 'object' && profile.prewarmMaxInFlight !== undefined) {
+        this.setMaxInFlight(profile.prewarmMaxInFlight);
+      }
+      return { maxInFlight: this._maxInFlight };
+    }
+
+    _clearEntryTimer(entry) {
+      if (entry && entry.timer !== null && entry.timer !== undefined && this._clearTimeout) {
+        try {
+          this._clearTimeout(entry.timer);
+        } catch {
+          // Ignore clearTimeout errors.
+        }
+        entry.timer = null;
+      }
     }
 
     /**
@@ -1860,6 +2147,7 @@
       if (!entry) {
         return false;
       }
+      this._clearEntryTimer(entry);
       this._inFlight.delete(taskId);
 
       const finalNs =
@@ -1960,6 +2248,7 @@
       }
 
       let dispatched = 0;
+      const dispatchEpoch = this._epoch;
       for (let i = 0; i < tasks.length; i += 1) {
         if (this._inFlight.size >= this._maxInFlight) {
           break;
@@ -1970,7 +2259,26 @@
         }
 
         const startedAtMs = this._now();
-        this._inFlight.set(task.id, { task, startedAtMs });
+        const entry = { task, startedAtMs, epoch: dispatchEpoch, timer: null };
+        if (this._taskTimeoutMs > 0 && this._setTimeout) {
+          entry.timer = this._setTimeout(() => {
+            entry.timer = null;
+            if (this._destroyed || this._epoch !== dispatchEpoch) {
+              return;
+            }
+            const cur = this._inFlight.get(task.id);
+            if (cur !== entry) {
+              return;
+            }
+            this._tasksTimedOut += 1;
+            const elapsedNs = Math.max(0, Math.round((this._now() - startedAtMs) * NS_PER_MS));
+            this._finishTask(task.id, false, elapsedNs, 'prewarm task timed out');
+          }, this._taskTimeoutMs);
+          if (entry.timer && typeof entry.timer.unref === 'function') {
+            entry.timer.unref();
+          }
+        }
+        this._inFlight.set(task.id, entry);
         this._tasksTaken += 1;
         dispatched += 1;
         if (this._inFlight.size > this._peakInFlight) {
@@ -1981,6 +2289,9 @@
           Promise.resolve()
             .then(() => this._buildTask(task))
             .then((res) => {
+              if (this._epoch !== dispatchEpoch) {
+                return;
+              }
               const elapsedNs = Math.max(0, Math.round((this._now() - startedAtMs) * NS_PER_MS));
               if (typeof res === 'boolean') {
                 this._finishTask(task.id, res, elapsedNs, res ? null : 'prewarm task returned false');
@@ -1998,6 +2309,9 @@
               this._finishTask(task.id, true, elapsedNs, null);
             })
             .catch((err) => {
+              if (this._epoch !== dispatchEpoch) {
+                return;
+              }
               const elapsedNs = Math.max(0, Math.round((this._now() - startedAtMs) * NS_PER_MS));
               this._finishTask(
                 task.id,
@@ -2170,6 +2484,7 @@
 
     reset() {
       this._active = false;
+      this._epoch += 1;
       if (this._yieldStartedAtMs !== null) {
         const delta = this._now() - this._yieldStartedAtMs;
         if (delta > 0) {
@@ -2184,6 +2499,9 @@
           // Ignore clearInterval error.
         }
         this._pollTimer = null;
+      }
+      for (const entry of this._inFlight.values()) {
+        this._clearEntryTimer(entry);
       }
       this._inFlight.clear();
       this._lastError = null;
@@ -2216,6 +2534,7 @@
         tasksCompleted: this._tasksCompleted,
         tasksSucceeded: this._tasksSucceeded,
         tasksFailed: this._tasksFailed,
+        tasksTimedOut: this._tasksTimedOut,
         yieldCount: this._yieldCount,
         yieldMs: liveYieldMs,
         listLoadedCount: this._listLoadedCount,
@@ -2247,6 +2566,8 @@
     PREWARM_MAX_DETAIL_BYTES,
     PREWARM_DEFAULT_POLL_INTERVAL_MS,
     PREWARM_DEFAULT_SAVE_INTERVAL_MS,
+    PREWARM_DEFAULT_TASK_TIMEOUT_MS,
+    PREWARM_DEFAULT_MAX_QUEUE_SIZE,
     PREWARM_DEFAULT_STORE_KEY,
     PREWARM_DEFAULT_DB_NAME,
     PREWARM_DEFAULT_STORE_NAME,

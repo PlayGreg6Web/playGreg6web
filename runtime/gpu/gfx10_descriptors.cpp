@@ -311,9 +311,9 @@ constexpr bool verify_format_luts() noexcept {
 }
 static_assert(verify_format_luts(), "GFX10 format LUT invariant failed");
 
-int32_t to_fixed(float v, float lo, float hi, float scale) noexcept {
+int32_t to_fixed(float v, float lo, float hi, float scale, float nan_default) noexcept {
     if (std::isnan(v)) {
-        v = lo;
+        v = nan_default;
     }
     v = std::clamp(v, lo, hi);
     return static_cast<int32_t>(std::lround(v * scale));
@@ -633,7 +633,7 @@ bool component_mapping_from(const Swizzle& format_swizzle, const Swizzle& dst_se
 // ---- Samplers ----
 
 uint32_t lod_to_u4_8(float lod) noexcept {
-    return static_cast<uint32_t>(to_fixed(lod, 0.0f, 4095.0f / 256.0f, 256.0f));
+    return static_cast<uint32_t>(to_fixed(lod, 0.0f, 4095.0f / 256.0f, 256.0f, 0.0f));
 }
 
 float u4_8_to_lod(uint32_t v) noexcept {
@@ -641,7 +641,7 @@ float u4_8_to_lod(uint32_t v) noexcept {
 }
 
 uint32_t bias_to_s6_8(float bias) noexcept {
-    return static_cast<uint32_t>(to_fixed(bias, -32.0f, 8191.0f / 256.0f, 256.0f)) & 0x3fffu;
+    return static_cast<uint32_t>(to_fixed(bias, -32.0f, 8191.0f / 256.0f, 256.0f, 0.0f)) & 0x3fffu;
 }
 
 float s6_8_to_bias(uint32_t v) noexcept {
@@ -728,8 +728,10 @@ DegammaOverride sampler_degamma_override(const SamplerState& s) noexcept {
 namespace {
 
 constexpr bool is_exact_clamp(uint32_t clamp) noexcept {
-    // Exact SQ_TEX_CLAMP values: 0, 1, 2, 3, 6 (bitmask 0x4F).
-    return clamp <= 6u && ((0x4Fu >> clamp) & 1u) != 0u;
+    // Exact SQ_TEX_CLAMP values: 0 (WRAP), 1 (MIRROR), 2 (CLAMP_LAST_TEXEL),
+    // 3 (MIRROR_ONCE_HALF_BORDER), 6 (CLAMP_BORDER), 7 (MIRROR_ONCE_LAST_TEXEL).
+    // Bitmask: (1<<0)|(1<<1)|(1<<2)|(1<<3)|(1<<6)|(1<<7) = 0xCF.
+    return clamp <= 7u && ((0xCFu >> clamp) & 1u) != 0u;
 }
 
 d3d12_state::SamplerDesc convert_sampler_to_d3d12(const SamplerState& s, bool has_comparison_hint,
@@ -789,10 +791,75 @@ d3d12_state::SamplerDesc d3d12_from_sampler_for_comparison(const SamplerState& s
 }
 
 uint32_t image_effective_depth(const ImageResource& d) noexcept {
-    if (d.sw_mode == 0 && (d.type == ImageType::Tex1D || d.type == ImageType::Tex2D)) {
+    switch (d.type) {
+    case ImageType::Tex1D:
+    case ImageType::Tex2D:
+    case ImageType::Tex2DMsaa:
+        return 1u;
+    case ImageType::Tex3D:
+        return d.depth == 0u ? 1u : (((d.depth - 1u) & 0x1fffu) + 1u);
+    case ImageType::Cube: {
+        const uint32_t base = d.base_array & 0x1fffu;
+        const uint32_t last = d.depth == 0u ? (base + 5u) : ((d.depth - 1u) & 0x1fffu);
+        return std::max(last + 1u, base + 6u);
+    }
+    case ImageType::Tex1DArray:
+    case ImageType::Tex2DArray:
+    case ImageType::Tex2DMsaaArray: {
+        const uint32_t base = d.base_array & 0x1fffu;
+        const uint32_t last = d.depth == 0u ? base : ((d.depth - 1u) & 0x1fffu);
+        return std::max(last, base) + 1u;
+    }
+    default:
+        return d.depth == 0u ? 1u : d.depth;
+    }
+}
+
+uint32_t image_array_layers(const ImageResource& d) noexcept {
+    switch (d.type) {
+    case ImageType::Tex1D:
+    case ImageType::Tex2D:
+    case ImageType::Tex2DMsaa:
+    case ImageType::Tex3D:
+        return 1u;
+    case ImageType::Cube: {
+        const uint32_t base = d.base_array & 0x1fffu;
+        const uint32_t last = d.depth == 0u ? (base + 5u) : ((d.depth - 1u) & 0x1fffu);
+        const uint32_t raw_layers = last >= base ? (last - base + 1u) : 6u;
+        const uint32_t cubes = std::max(1u, raw_layers / 6u);
+        return cubes * 6u;
+    }
+    case ImageType::Tex1DArray:
+    case ImageType::Tex2DArray:
+    case ImageType::Tex2DMsaaArray: {
+        const uint32_t base = d.base_array & 0x1fffu;
+        const uint32_t last = d.depth == 0u ? base : ((d.depth - 1u) & 0x1fffu);
+        return last >= base ? (last - base + 1u) : 1u;
+    }
+    default:
         return 1u;
     }
-    return d.depth == 0 ? 1u : d.depth;
+}
+
+bool image_is_cube_array(const ImageResource& d) noexcept {
+    if (d.type != ImageType::Cube) {
+        return false;
+    }
+    return (d.base_array & 0x1fffu) != 0u || image_array_layers(d) > 6u;
+}
+
+uint32_t image_mip_count(const ImageResource& d) noexcept {
+    if (d.type == ImageType::Tex2DMsaa || d.type == ImageType::Tex2DMsaaArray) {
+        return 1u;
+    }
+    return d.last_level >= d.base_level ? (d.last_level - d.base_level + 1u) : 1u;
+}
+
+uint32_t image_sample_count(const ImageResource& d) noexcept {
+    if (d.type == ImageType::Tex2DMsaa || d.type == ImageType::Tex2DMsaaArray) {
+        return 1u << std::min<uint32_t>(d.last_level, 4u);
+    }
+    return 1u;
 }
 
 uint32_t image_linear_pitch_texels(const ImageResource& d) noexcept {
@@ -801,6 +868,13 @@ uint32_t image_linear_pitch_texels(const ImageResource& d) noexcept {
         return ((d.depth - 1u) & 0x3fffu) + 1u;
     }
     return d.width == 0 ? 1u : d.width;
+}
+
+uint64_t buffer_byte_size(const BufferResource& b) noexcept {
+    if (b.stride != 0u && b.oob_select != Oob::Complete) {
+        return uint64_t{b.num_records} * uint64_t{b.stride};
+    }
+    return uint64_t{b.num_records};
 }
 
 }  // namespace playgta6::gpu::gfx10
