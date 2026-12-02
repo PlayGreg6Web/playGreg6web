@@ -23,6 +23,8 @@
   const MAX_MIP_LEVEL_COUNT = 32;
   const MAX_ARRAY_LAYERS = 16384;
   const MAX_STATE_POOL_SIZE = 64;
+  const MAX_PENDING_POOL_SIZE = 64;
+  const MAX_POOLED_COVERED_LEN = 256;
 
   // WebGPU GPUTextureUsage flags matching runtime/abi/playgta6_abi.h & WebGPU spec.
   const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
@@ -140,7 +142,10 @@
       const count = this.subresourceCount();
       this._subresourceCount = count;
       this._remainingSubresources = count;
-      if (this._covered.length < count) {
+      if (
+        this._covered.length < count ||
+        (this._covered.length > MAX_POOLED_COVERED_LEN && count <= MAX_POOLED_COVERED_LEN)
+      ) {
         this._covered = new Uint32Array(count);
       } else {
         this._covered.fill(0, 0, count);
@@ -220,17 +225,27 @@
         !Number.isFinite(ox) ||
         !Number.isFinite(oy) ||
         !Number.isFinite(oz) ||
+        !Number.isFinite(w) ||
+        !Number.isFinite(h) ||
+        !Number.isFinite(d) ||
         ox < 0 ||
         oy < 0 ||
         oz < 0
       ) {
         return false;
       }
+      const bw = this.blockW;
+      const bh = this.blockH;
+      if ((bw > 1 && ox % bw !== 0) || (bh > 1 && oy % bh !== 0)) {
+        return false;
+      }
+      const effW = bw > 1 ? roundUp(w, bw) : w;
+      const effH = bh > 1 ? roundUp(h, bh) : h;
       const startZ = Math.floor(oz);
       const mw = this.mipWidth(mip);
       const mh = this.mipHeight(mip);
       const md = this.mipDepth(mip);
-      const fullWidth = ox === 0 && w >= mw;
+      const fullWidth = ox === 0 && effW >= mw;
 
       if (this.is3D()) {
         const cov = this._covered[mip];
@@ -238,7 +253,7 @@
           return true;
         }
         const end = startZ + d;
-        const fullSlice = fullWidth && oy === 0 && h >= mh;
+        const fullSlice = fullWidth && oy === 0 && effH >= mh;
         if (fullSubresourceOnly) {
           if (fullSlice && startZ === 0 && end >= md) {
             this._covered[mip] = md;
@@ -261,7 +276,7 @@
       const layers = this.depthOrArrayLayers;
       const last = Math.min(layers, startZ + Math.ceil(d));
       if (fullSubresourceOnly) {
-        const full2D = fullWidth && oy === 0 && h >= mh;
+        const full2D = fullWidth && oy === 0 && effH >= mh;
         if (!full2D) {
           // If every targeted layer is already completely covered, no flush needed.
           for (let layer = startZ; layer < last; layer += 1) {
@@ -288,7 +303,7 @@
         if (cov >= mh) {
           continue;
         }
-        const end = oy + h;
+        const end = oy + effH;
         if (fullWidth && oy <= cov) {
           const nextCov = Math.min(mh, Math.max(cov, end));
           this._covered[idx] = nextCov;
@@ -362,6 +377,9 @@
      * @returns {{ copies: Array<object>, maxRequiredBytes: number, widestRow: number }}
      */
     planZeroCopies(maxZeroBytes = DEFAULT_ZERO_BUFFER_BYTES) {
+      if (this._remainingSubresources <= 0) {
+        return { copies: [], maxRequiredBytes: 0, widestRow: ZERO_COPY_ROW_ALIGN };
+      }
       const cap = Math.max(ZERO_COPY_ROW_ALIGN, Math.floor(Number(maxZeroBytes) || DEFAULT_ZERO_BUFFER_BYTES));
       const copies = [];
       let maxRequiredBytes = 0;
@@ -594,8 +612,10 @@
       this._states = new Map();
       // textureId -> PendingTextureClear
       this._pendingClears = new Map();
-      // Bounded recycle pool for small state records to eliminate churn on delete+create cycles.
+      // Bounded recycle pools to eliminate allocation churn across streaming delete+create / elision cycles.
       this._statePool = [];
+      this._pendingPool = [];
+      this._evalScratch = { skipped: false, bytesSkipped: 0, reason: '' };
 
       // Counters matching #2530 telemetry + bounded-cache/device-lost hardening.
       this._clearSkippedClean = 0;
@@ -629,6 +649,27 @@
         state.gpuWritable = false;
         state.dirtyBy = DIRTY_BY.NONE;
         this._statePool.push(state);
+      }
+    }
+
+    _acquirePendingClear(geometry) {
+      if (this._pendingPool.length > 0) {
+        const recycled = this._pendingPool.pop();
+        return recycled.reset(geometry);
+      }
+      return new PendingTextureClear(geometry);
+    }
+
+    _releasePendingClear(pending) {
+      if (!pending) {
+        return;
+      }
+      pending.info = null;
+      if (
+        this._pendingPool.length < MAX_PENDING_POOL_SIZE &&
+        pending._covered.length <= MAX_POOLED_COVERED_LEN
+      ) {
+        this._pendingPool.push(pending);
       }
     }
 
@@ -694,6 +735,11 @@
       this._pendingClears.clear();
       this._states.clear();
       this._statePool.length = 0;
+      this._pendingPool.length = 0;
+    }
+
+    get isDestroyed() {
+      return this._destroyed;
     }
 
     get skipCleanClears() {
@@ -748,8 +794,8 @@
       const gpuWritable = isGpuWritableUsage(usage);
       const stalePending = this._pendingClears.get(textureId);
       if (stalePending !== undefined) {
-        stalePending.info = null;
         this._pendingClears.delete(textureId);
+        this._releasePendingClear(stalePending);
       }
       const existing = this._states.get(textureId);
       if (existing !== undefined) {
@@ -778,8 +824,8 @@
       }
       const pending = this._pendingClears.get(textureId);
       if (pending !== undefined) {
-        pending.info = null;
         this._pendingClears.delete(textureId);
+        this._releasePendingClear(pending);
       }
     }
 
@@ -852,20 +898,12 @@
       return this._pendingClears.get(textureId) || null;
     }
 
-    /**
-     * Evaluate a `ClearTexture` request for `textureId`:
-     * - If clean (and clean-skip enabled), increments `clearSkippedClean` + `clearBytesSkipped`
-     *   and returns `{ skipped: true, bytesSkipped }`.
-     * - Otherwise updates reason counters, marks clean (for non-GPU-writable textures), and returns
-     *   `{ skipped: false, reason }`.
-     *
-     * @param {number} textureId
-     * @param {object} info
-     * @returns {{ skipped: boolean, bytesSkipped: number, reason: string }}
-     */
-    evaluateClear(textureId, info) {
+    _evaluateClearInto(out, textureId, info) {
       if (this._destroyed) {
-        return { skipped: false, bytesSkipped: 0, reason: 'destroyed' };
+        out.skipped = false;
+        out.bytesSkipped = 0;
+        out.reason = 'destroyed';
+        return out;
       }
       const usage = info && typeof info.usage === 'number' ? info.usage : 0;
       const gpuWritable = isGpuWritableUsage(usage);
@@ -882,7 +920,10 @@
         const bytesSkipped = computeTightTextureBytes(info);
         this._clearSkippedClean += 1;
         this._clearBytesSkipped += bytesSkipped;
-        return { skipped: true, bytesSkipped, reason: 'clean' };
+        out.skipped = true;
+        out.bytesSkipped = bytesSkipped;
+        out.reason = 'clean';
+        return out;
       }
 
       let reason = 'gpuWritable';
@@ -912,7 +953,34 @@
           this._acquireState(usage, gpuWritable, gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE)
         );
       }
-      return { skipped: false, bytesSkipped: 0, reason };
+      out.skipped = false;
+      out.bytesSkipped = 0;
+      out.reason = reason;
+      return out;
+    }
+
+    /**
+     * Evaluate a `ClearTexture` request for `textureId`:
+     * - If clean (and clean-skip enabled), increments `clearSkippedClean` + `clearBytesSkipped`
+     *   and returns `{ skipped: true, bytesSkipped }`.
+     * - Otherwise updates reason counters, marks clean (for non-GPU-writable textures), and returns
+     *   `{ skipped: false, reason }`.
+     *
+     * @param {number} textureId
+     * @param {object} info
+     * @param {object | null} [out=null]
+     * @returns {{ skipped: boolean, bytesSkipped: number, reason: string }}
+     */
+    evaluateClear(textureId, info, out = null) {
+      if (out && typeof out === 'object') {
+        return this._evaluateClearInto(out, textureId, info);
+      }
+      const res = this._evaluateClearInto(this._evalScratch, textureId, info);
+      return {
+        skipped: res.skipped,
+        bytesSkipped: res.bytesSkipped,
+        reason: res.reason,
+      };
     }
 
     /**
@@ -920,10 +988,20 @@
      *
      * @param {number} textureId
      * @param {object} geometry
+     * @param {object | null} [out=null]
      * @returns {{ skipped: boolean, scheduled: boolean, pending: PendingTextureClear | null, bytesSkipped: number, reason: string }}
      */
-    scheduleClear(textureId, geometry) {
+    scheduleClear(textureId, geometry, out = null) {
+      const targetOut = out && typeof out === 'object' ? out : null;
       if (this._destroyed) {
+        if (targetOut) {
+          targetOut.skipped = false;
+          targetOut.scheduled = false;
+          targetOut.pending = null;
+          targetOut.bytesSkipped = 0;
+          targetOut.reason = 'destroyed';
+          return targetOut;
+        }
         return {
           skipped: false,
           scheduled: false,
@@ -932,8 +1010,16 @@
           reason: 'destroyed',
         };
       }
-      const evalRes = this.evaluateClear(textureId, geometry);
+      const evalRes = this._evaluateClearInto(this._evalScratch, textureId, geometry);
       if (evalRes.skipped) {
+        if (targetOut) {
+          targetOut.skipped = true;
+          targetOut.scheduled = false;
+          targetOut.pending = null;
+          targetOut.bytesSkipped = evalRes.bytesSkipped;
+          targetOut.reason = evalRes.reason;
+          return targetOut;
+        }
         return {
           skipped: true,
           scheduled: false,
@@ -947,10 +1033,18 @@
         pending.reset(geometry);
       } else {
         this._evictOldestPendingClear();
-        pending = new PendingTextureClear(geometry);
+        pending = this._acquirePendingClear(geometry);
         this._pendingClears.set(textureId, pending);
       }
       this._clearsScheduled += 1;
+      if (targetOut) {
+        targetOut.skipped = false;
+        targetOut.scheduled = true;
+        targetOut.pending = pending;
+        targetOut.bytesSkipped = 0;
+        targetOut.reason = evalRes.reason;
+        return targetOut;
+      }
       return {
         skipped: false,
         scheduled: true,
@@ -1005,8 +1099,8 @@
         return WRITE_CLEAR_ACTION.NEEDS_FLUSH;
       }
       if (!pending.isPending()) {
-        pending.info = null;
         this._pendingClears.delete(textureId);
+        this._releasePendingClear(pending);
         this._clearsElidedByWrite += 1;
         return WRITE_CLEAR_ACTION.ELIDED_ALL;
       }
@@ -1122,6 +1216,9 @@
         trackedEvictions: this._trackedEvictions,
         pendingClearEvictions: this._pendingClearEvictions,
         deviceLostResets: this._deviceLostResets,
+        statePoolSize: this._statePool.length,
+        pendingPoolSize: this._pendingPool.length,
+        destroyed: this._destroyed,
       };
     }
 

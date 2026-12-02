@@ -44,6 +44,8 @@
   const DEFAULT_MAX_SCRATCH_BYTES = 16 * 1024 * 1024; // 16 MiB cap for persistent row-repack / SAB scratch
   const DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB strip cap (keeps 4K Bink2 Y 7.91 MiB single-call while chunking >=32 MiB 4K RGBA/array uploads)
   const DEFAULT_MAX_WRITE_BUFFER_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer fallback
+  const DEFAULT_MAX_TRACKED_TEXTURES = 16384; // Bounded ID-keyed texture metadata/format tracking cap
+  const DEFAULT_MAX_PENDING_STAGED_TEXTURES = 4096; // Bounded per-encoder staged texture set cap
   const GPU_BUFFER_USAGE_COPY_SRC_DST = 0x0004 | 0x0008;
   const EMPTY_UINT8 = new Uint8Array(0);
   const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
@@ -1251,19 +1253,28 @@
       (absSrcByteOffset & 3) === 0 &&
       (dst.byteOffset & 3) === 0
     ) {
-      const sU32 =
-        srcU32 !== null && srcU32.buffer === srcBytes.buffer
-          ? srcU32
-          : (srcBytes.byteOffset & 3) === 0 && (srcBytes.buffer.byteLength & 3) === 0
-            ? new Uint32Array(srcBytes.buffer, 0, srcBytes.buffer.byteLength >>> 2)
-            : new Uint32Array(srcBytes.buffer, absSrcByteOffset, srcLen >>> 2);
-      const srcWordBase =
-        sU32.byteOffset === 0 ? absSrcByteOffset >>> 2 : 0;
-      const dU32 =
-        dstU32 !== null && dstU32.buffer === dst.buffer
-          ? dstU32
-          : new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >>> 2);
-      const dstWordBase = dU32.byteOffset === dst.byteOffset ? 0 : dst.byteOffset >>> 2;
+      const srcWordsEnd = absSrcByteOffset + (srcLen & ~3);
+      const canReuseSrcU32 =
+        srcU32 !== null &&
+        srcU32.buffer === srcBytes.buffer &&
+        absSrcByteOffset >= srcU32.byteOffset &&
+        srcWordsEnd <= srcU32.byteOffset + srcU32.byteLength;
+      const sU32 = canReuseSrcU32
+        ? srcU32
+        : (srcBytes.byteOffset & 3) === 0 && (srcBytes.buffer.byteLength & 3) === 0
+          ? new Uint32Array(srcBytes.buffer, 0, srcBytes.buffer.byteLength >>> 2)
+          : new Uint32Array(srcBytes.buffer, absSrcByteOffset, srcLen >>> 2);
+      const srcWordBase = (absSrcByteOffset - sU32.byteOffset) >>> 2;
+      const dstWordsEnd = dst.byteOffset + (dst.byteLength & ~3);
+      const canReuseDstU32 =
+        dstU32 !== null &&
+        dstU32.buffer === dst.buffer &&
+        dst.byteOffset >= dstU32.byteOffset &&
+        dstWordsEnd <= dstU32.byteOffset + dstU32.byteLength;
+      const dU32 = canReuseDstU32
+        ? dstU32
+        : new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >>> 2);
+      const dstWordBase = (dst.byteOffset - dU32.byteOffset) >>> 2;
       const dstRowWords = alignedBytesPerRow >>> 2;
 
       for (let row = 0; row < totalRows; row += 1) {
@@ -2557,6 +2568,16 @@
         Number.isInteger(rawMaxWriteChunk) && rawMaxWriteChunk >= WEBGPU_BYTES_PER_ROW_ALIGNMENT
           ? rawMaxWriteChunk
           : DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES;
+      const rawMaxTracked = opts.maxTrackedTextures;
+      this._maxTrackedTextures =
+        Number.isInteger(rawMaxTracked) && rawMaxTracked >= 1
+          ? rawMaxTracked
+          : DEFAULT_MAX_TRACKED_TEXTURES;
+      const rawMaxPendingStaged = opts.maxPendingStagedTextures;
+      this._maxPendingStagedTextures =
+        Number.isInteger(rawMaxPendingStaged) && rawMaxPendingStaged >= 1
+          ? rawMaxPendingStaged
+          : DEFAULT_MAX_PENDING_STAGED_TEXTURES;
       this._scratchPool = new TextureScratchPool({ maxBytes: this._maxScratchBytes });
 
       // Pre-allocated WebGPU descriptor structs reused on hot writeTexture /
@@ -2677,7 +2698,24 @@
       this._reusableDecodeCreate2 = createTextureDecodeScratch(true);
       this._reusableViewFormatsResult = { viewFormats: undefined, siblingAdded: false };
       this._reusableViewFormatsArr = [];
+      this._reusableOrderedWriteOpts = {
+        mipLevel: 0,
+        originX: 0,
+        originY: 0,
+        originZ: 0,
+        width: 1,
+        height: 1,
+        depthOrArrayLayers: 1,
+        bytesPerRow: undefined,
+        rowsPerImage: undefined,
+        offset: 0,
+        aspect: undefined,
+        format: null,
+      };
       this._pendingStagedTextures = new Set();
+      this._pendingStagedEncoder = null;
+      this._evictedTextureMetaCount = 0;
+      this._deviceLostResets = 0;
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
 
@@ -2972,11 +3010,87 @@
       return this.getUploadStats();
     }
 
+    get maxTrackedTextures() {
+      return this._maxTrackedTextures;
+    }
+
+    get trackedTextureCount() {
+      return this._textureMeta.size;
+    }
+
+    get evictedTextureMetaCount() {
+      return this._evictedTextureMetaCount;
+    }
+
+    get deviceLostResets() {
+      return this._deviceLostResets;
+    }
+
     /**
-     * Reset all telemetry counters, cached texture format/fallback tracking, and
-     * release the persistent scratch buffer. Handler remains usable after reset().
+     * Sanitized snapshot of bounded metadata & staging-tracking cache state.
      */
-    reset() {
+    getCacheStats() {
+      return {
+        trackedTextures: this._textureMeta.size,
+        trackedFormats: this._textureFormats.size,
+        maxTrackedTextures: this._maxTrackedTextures,
+        evictedTextureMetaCount: toNonNegativeInt(this._evictedTextureMetaCount),
+        pendingStagedTextures: this._pendingStagedTextures.size,
+        maxPendingStagedTextures: this._maxPendingStagedTextures,
+        scratchViewCacheSize: this._cachedScratchViewMapSize,
+        maxScratchViewCacheSize: MAX_SCRATCH_VIEW_CACHE,
+        scratchBufferBytes: toNonNegativeInt(
+          this._scratchBuffer ? this._scratchBuffer.byteLength : 0
+        ),
+        maxScratchBytes: this._maxScratchBytes,
+        deviceLostResets: toNonNegativeInt(this._deviceLostResets),
+      };
+    }
+
+    _recordPendingStagedTexture(encoder, texture) {
+      if (!texture) {
+        return;
+      }
+      if (this._pendingStagedEncoder !== encoder) {
+        if (this._pendingStagedTextures.size > 0) {
+          this._pendingStagedTextures.clear();
+        }
+        this._pendingStagedEncoder = encoder || null;
+      }
+      if (
+        this._pendingStagedTextures.size >= this._maxPendingStagedTextures &&
+        !this._pendingStagedTextures.has(texture)
+      ) {
+        const oldest = this._pendingStagedTextures.values().next();
+        if (!oldest.done) {
+          this._pendingStagedTextures.delete(oldest.value);
+        }
+      }
+      this._pendingStagedTextures.add(texture);
+    }
+
+    _evictOldestTrackedTextureMeta() {
+      while (
+        this._textureMeta.size >= this._maxTrackedTextures ||
+        this._textureFormats.size >= this._maxTrackedTextures
+      ) {
+        const sourceMap =
+          this._textureMeta.size >= this._maxTrackedTextures
+            ? this._textureMeta
+            : this._textureFormats;
+        const oldest = sourceMap.keys().next();
+        if (oldest.done) {
+          break;
+        }
+        const victimId = oldest.value;
+        this._textureMeta.delete(victimId);
+        this._textureFormats.delete(victimId);
+        this._bc3dFallbackTextures.delete(victimId);
+        this._evictedTextureMetaCount += 1;
+      }
+    }
+
+    _releaseTrackedState() {
       this._bc3dFallbackTextures.clear();
       this._bc3dFallbackTextureObjs = new WeakSet();
       this._textureFormats.clear();
@@ -2984,12 +3098,42 @@
       this._textureMeta.clear();
       this._textureObjMeta = new WeakMap();
       this._pendingStagedTextures.clear();
+      this._pendingStagedEncoder = null;
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
-      this._scratchPool.reset();
       this._clearReusableDescriptorRefs();
-      this.stats = this._createEmptyStats();
       this.lastError = null;
+    }
+
+    /**
+     * Handle WebGPU `device.lost` recovery: discard all pre-loss texture metadata,
+     * pending staged texture references, cached views, and retained scratch buffers
+     * while keeping the handler alive for the replacement device.
+     *
+     * @param {{ resetCounters?: boolean } | null} [options]
+     */
+    onDeviceLost(options = null) {
+      this._releaseTrackedState();
+      this._scratchPool.reset();
+      if (options && typeof options === 'object' && options.resetCounters === true) {
+        this.stats = this._createEmptyStats();
+        this._evictedTextureMetaCount = 0;
+      }
+      this._deviceLostResets += 1;
+      if (this.next && typeof this.next.onDeviceLost === 'function') {
+        this.next.onDeviceLost(options);
+      }
+    }
+
+    /**
+     * Reset all telemetry counters, cached texture format/fallback tracking, and
+     * release the persistent scratch buffer. Handler remains usable after reset().
+     */
+    reset() {
+      this._releaseTrackedState();
+      this._scratchPool.reset();
+      this.stats = this._createEmptyStats();
+      this._evictedTextureMetaCount = 0;
       if (this.next && typeof this.next.reset === 'function') {
         this.next.reset();
       }
@@ -3000,19 +3144,10 @@
      * reset all telemetry counters. Idempotent.
      */
     destroy() {
-      this._bc3dFallbackTextures.clear();
-      this._bc3dFallbackTextureObjs = new WeakSet();
-      this._textureFormats.clear();
-      this._textureObjFormats = new WeakMap();
-      this._textureMeta.clear();
-      this._textureObjMeta = new WeakMap();
-      this._pendingStagedTextures.clear();
-      this._sharedDirectQueue = null;
-      this._sharedDirectSupported = null;
+      this._releaseTrackedState();
       this._scratchPool.destroy();
-      this._clearReusableDescriptorRefs();
       this.stats = this._createEmptyStats();
-      this.lastError = null;
+      this._evictedTextureMetaCount = 0;
       if (this.next && typeof this.next.destroy === 'function') {
         this.next.destroy();
       }
@@ -3452,6 +3587,14 @@
     }
 
     destroyResource(id) {
+      const p = this.processor;
+      const oldTex = p && p.textures && typeof p.textures.get === 'function' ? p.textures.get(id) : null;
+      if (oldTex) {
+        this._pendingStagedTextures.delete(oldTex);
+        if (this._reusableCopyTexture.texture === oldTex) {
+          this._reusableCopyTexture.texture = null;
+        }
+      }
       const hadTracked =
         this._textureMeta.has(id) ||
         this._textureFormats.has(id) ||
@@ -3520,11 +3663,20 @@
       // queue timeline order), while leaving unrelated textures batched without flushing.
       const proc = this.processor;
       if (proc) {
-        if (!proc._hasPendingUploadCommands) {
+        if (
+          !proc._hasPendingUploadCommands ||
+          (this._pendingStagedEncoder !== null && proc._pendingEncoder !== this._pendingStagedEncoder)
+        ) {
           if (this._pendingStagedTextures.size > 0) {
             this._pendingStagedTextures.clear();
           }
-        } else if (proc._pendingEncoder && typeof proc._flushPendingUploads === 'function') {
+          this._pendingStagedEncoder = null;
+        }
+        if (
+          proc._hasPendingUploadCommands &&
+          proc._pendingEncoder &&
+          typeof proc._flushPendingUploads === 'function'
+        ) {
           const pendingEnc = proc._pendingEncoder;
           const pendingForTex =
             this._pendingStagedTextures.has(texture) ||
@@ -3540,6 +3692,7 @@
             );
           if (pendingForTex) {
             this._pendingStagedTextures.clear();
+            this._pendingStagedEncoder = null;
             proc._flushPendingUploads(false);
           }
         }
@@ -3552,20 +3705,20 @@
           typeof proc._resourceOps.enqueueOrderedWriteTexture === 'function' &&
           hasSize
         ) {
-          const queued = proc._resourceOps.enqueueOrderedWriteTexture(proc, texture, src, {
-            mipLevel: effMipLevel,
-            originX: effOx,
-            originY: effOy,
-            originZ: effOz,
-            width: effW,
-            height: effH,
-            depthOrArrayLayers: effD,
-            bytesPerRow: layoutBytesPerRow,
-            rowsPerImage: layoutRowsPerImage,
-            offset: layoutOffset,
-            aspect: dstAspect,
-            format: textureFormat,
-          });
+          const orderedOpts = this._reusableOrderedWriteOpts;
+          orderedOpts.mipLevel = effMipLevel;
+          orderedOpts.originX = effOx;
+          orderedOpts.originY = effOy;
+          orderedOpts.originZ = effOz;
+          orderedOpts.width = effW;
+          orderedOpts.height = effH;
+          orderedOpts.depthOrArrayLayers = effD;
+          orderedOpts.bytesPerRow = layoutBytesPerRow;
+          orderedOpts.rowsPerImage = layoutRowsPerImage;
+          orderedOpts.offset = layoutOffset;
+          orderedOpts.aspect = dstAspect;
+          orderedOpts.format = textureFormat;
+          const queued = proc._resourceOps.enqueueOrderedWriteTexture(proc, texture, src, orderedOpts);
           if (queued) {
             this._recordUploadCount();
             this._recordUploadBytes(Math.max(0, src.byteLength - layoutOffset));
@@ -3601,12 +3754,18 @@
           : texMeta && Number.isInteger(texMeta.usage) ? texMeta.usage : texDesc && texDesc.usage;
         const samples = texture && Number.isInteger(texture.sampleCount) ? texture.sampleCount
           : texDesc && Number.isInteger(texDesc.sampleCount) ? texDesc.sampleCount : 1;
-        const physicalWidth = texMeta ? Math.ceil(Math.max(1, Math.floor(texMeta.width / 2 ** effMipLevel)) / bw) * bw : 0;
-        const physicalHeight = texMeta ? Math.ceil(Math.max(1, Math.floor(texMeta.height / 2 ** effMipLevel)) / bh) * bh : 0;
-        const physicalDepth = texMeta && texMeta.dimension === '3d'
-          ? Math.max(1, Math.floor(texMeta.depthOrArrayLayers / 2 ** effMipLevel))
-          : texMeta && texMeta.depthOrArrayLayers;
+        const physicalWidth = texMeta
+          ? Math.ceil(calcMipDimension(texMeta.width, effMipLevel) / bw) * bw
+          : 0;
+        const physicalHeight = texMeta
+          ? Math.ceil(calcMipDimension(texMeta.height, effMipLevel) / bh) * bh
+          : 0;
+        const physicalDepth =
+          texMeta && texMeta.dimension === '3d'
+            ? calcMipDimension(texMeta.depthOrArrayLayers, effMipLevel)
+            : texMeta && texMeta.depthOrArrayLayers;
         if (texMeta && Number.isInteger(usage) && (usage & 0x02) !== 0 && samples === 1 &&
+            typeof textureFormat === 'string' &&
             !textureFormat.startsWith('depth') && textureFormat !== 'stencil8' &&
             effMipLevel >= 0 && effMipLevel < texMeta.mipLevelCount &&
             effOx >= 0 && effOy >= 0 && effOz >= 0 &&
@@ -4220,6 +4379,7 @@
           expanded.data = null;
           p.stagingPool.stageTextureUpload(encoder, destination.texture, expandedData, stageLayout);
           p._hasPendingUploadCommands = true;
+          this._recordPendingStagedTexture(encoder, destination.texture);
           this.stats.reusedDescriptorCount += 1;
           this._recordUploadCount();
           this._recordUploadBytes(expandedLen);
@@ -4626,7 +4786,7 @@
           packed.data = null;
           p.stagingPool.stageTextureUpload(encoder, dstTexture, packedData, stageLayout);
           if (p._pendingEncoder && encoder === p._pendingEncoder) {
-            this._pendingStagedTextures.add(dstTexture);
+            this._recordPendingStagedTexture(encoder, dstTexture);
           }
           this.stats.reusedDescriptorCount += 1;
           this._recordUploadCount();
@@ -5163,7 +5323,7 @@
             packed.data = null;
             p.stagingPool.stageTextureUpload(encoder, texture, packedData, stageLayout);
             p._hasPendingUploadCommands = true;
-            this._pendingStagedTextures.add(texture);
+            this._recordPendingStagedTexture(encoder, texture);
             this.stats.reusedDescriptorCount += 1;
             this._recordUploadCount();
             this._recordUploadBytes(packedLen);
@@ -5215,7 +5375,14 @@
 
     _create(id, descriptor, isV2 = true) {
       const p = this.processor;
-      const hadExisting = Boolean(p.textures && p.textures.has(id));
+      const oldTex = p && p.textures && typeof p.textures.get === 'function' ? p.textures.get(id) : null;
+      const hadExisting = Boolean(oldTex || (p.textures && p.textures.has(id)));
+      if (oldTex) {
+        this._pendingStagedTextures.delete(oldTex);
+        if (this._reusableCopyTexture.texture === oldTex) {
+          this._reusableCopyTexture.texture = null;
+        }
+      }
       this._bc3dFallbackTextures.delete(id);
       this._textureFormats.delete(id);
       this._textureMeta.delete(id);
@@ -5497,6 +5664,7 @@
         return;
       }
       p.textures.set(id, texture);
+      this._evictOldestTrackedTextureMeta();
       if (effectiveDescriptor && typeof effectiveDescriptor.format === 'string') {
         this._textureFormats.set(id, effectiveDescriptor.format);
         if (texture && typeof texture === 'object') {
@@ -5684,6 +5852,8 @@
     DEFAULT_MAX_SCRATCH_BYTES,
     DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES,
     DEFAULT_MAX_WRITE_BUFFER_CHUNK_BYTES,
+    DEFAULT_MAX_TRACKED_TEXTURES,
+    DEFAULT_MAX_PENDING_STAGED_TEXTURES,
     BC_SLICED_3D_FEATURE,
     CREATE_TEXTURE,
     CREATE_TEXTURE_BYTES,

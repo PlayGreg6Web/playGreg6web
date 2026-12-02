@@ -1333,25 +1333,24 @@
           : defaultSliceStride;
       const tailX = params.tailX !== undefined ? params.tailX : 0;
       const tailY = params.tailY !== undefined ? params.tailY : 0;
+      const sliceParams = {
+        swizzleMode: mode,
+        blocksX,
+        blocksY,
+        bytesPerBlock,
+        pitchInBlocks,
+        pipeBankXor,
+        tailX,
+        tailY,
+        srcByteOffset,
+        srcByteLimit,
+        dstByteOffset,
+        dstRowPitchBytes,
+      };
       for (let z = 0; z < depth; z += 1) {
-        const res = detile2DReference(
-          {
-            swizzleMode: mode,
-            blocksX,
-            blocksY,
-            bytesPerBlock,
-            pitchInBlocks,
-            pipeBankXor,
-            tailX,
-            tailY,
-            srcByteOffset: srcByteOffset + z * srcSliceStride,
-            srcByteLimit,
-            dstByteOffset: dstByteOffset + z * dstSliceBytes,
-            dstRowPitchBytes,
-          },
-          src,
-          dst
-        );
+        sliceParams.srcByteOffset = srcByteOffset + z * srcSliceStride;
+        sliceParams.dstByteOffset = dstByteOffset + z * dstSliceBytes;
+        const res = detile2DReference(sliceParams, src, dst);
         if (!res.ok) {
           return { ok: false, error: res.error, bytesWritten: 0, rowPitchBytes: 0, rowsPerImage: 0, dstBytes: null };
         }
@@ -1514,22 +1513,21 @@
 
     if (isArray || !shape.thick3D) {
       const sliceFootprint = computeGfx10TiledFootprint2D(mode, blocksX, blocksY, bytesPerBlock, pitchInBlocks);
+      const sliceParams = {
+        swizzleMode: mode,
+        blocksX,
+        blocksY,
+        bytesPerBlock,
+        pitchInBlocks,
+        pipeBankXor,
+        linearRowPitchBytes,
+        linearByteOffset,
+        tiledByteOffset,
+      };
       for (let z = 0; z < depth; z += 1) {
-        const res = tile2DReference(
-          {
-            swizzleMode: mode,
-            blocksX,
-            blocksY,
-            bytesPerBlock,
-            pitchInBlocks,
-            pipeBankXor,
-            linearRowPitchBytes,
-            linearByteOffset: linearByteOffset + z * linSliceBytes,
-            tiledByteOffset: tiledByteOffset + z * sliceFootprint,
-          },
-          lin,
-          out
-        );
+        sliceParams.linearByteOffset = linearByteOffset + z * linSliceBytes;
+        sliceParams.tiledByteOffset = tiledByteOffset + z * sliceFootprint;
+        const res = tile2DReference(sliceParams, lin, out);
         if (!res.ok) {
           return { ok: false, error: res.error, tiledBytes: null, footprintBytes: 0 };
         }
@@ -2042,11 +2040,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         height: 0,
         depthOrArrayLayers: 1,
       };
+      this._dispatchScratch = {
+        ok: false,
+        fallback: false,
+        reason: null,
+        workgroupsX: 0,
+        workgroupsY: 0,
+        dstRowPitchBytes: 0,
+        srcByteLimit: 0,
+        bytesDetiled: 0,
+      };
 
       // Sanitized telemetry counters.
       this._gpuDetileDispatches = 0;
       this._gpuDetileBytes = 0;
       this._gpuDetileFallbackCount = 0;
+      this._bgCacheHits = 0;
+      this._bgCacheMisses = 0;
+      this._bgCacheEvictions = 0;
+      this._deviceLostResets = 0;
     }
 
     get isDestroyed() {
@@ -2407,29 +2419,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const nextArr = this._bgCacheNext;
 
       // Walk MRU->LRU chain (O(1) hit for recently used pairs, zero allocations).
+      // Opportunistically prune any dead entries whose buffers or bindGroup were destroyed.
       let idx = this._bgCacheHead;
       while (idx !== -1) {
         const next = nextArr[idx];
-        if (srcArr[idx] === srcBuffer && dstArr[idx] === dstBuffer) {
-          const cached = grpArr[idx];
-          if (cached !== null && cached.destroyed !== true) {
-            this._bgCachePromoteToHead(idx);
-            return cached;
-          }
+        const slotSrc = srcArr[idx];
+        const slotDst = dstArr[idx];
+        const cached = grpArr[idx];
+        if (
+          cached === null ||
+          cached.destroyed === true ||
+          (slotSrc && slotSrc.destroyed === true) ||
+          (slotDst && slotDst.destroyed === true)
+        ) {
           this._bgCacheUnlinkSlot(idx);
-          break;
+          idx = next;
+          continue;
+        }
+        if (slotSrc === srcBuffer && slotDst === dstBuffer) {
+          this._bgCachePromoteToHead(idx);
+          this._bgCacheHits += 1;
+          return cached;
         }
         idx = next;
       }
 
+      this._bgCacheMisses += 1;
       this._bgEntry1.resource.buffer = srcBuffer;
       this._bgEntry2.resource.buffer = dstBuffer;
-      let bindGroup;
+      let bindGroup = null;
       try {
         bindGroup = this._device.createBindGroup(this._bgDesc);
+      } catch (_) {
+        bindGroup = null;
       } finally {
         this._bgEntry1.resource.buffer = null;
         this._bgEntry2.resource.buffer = null;
+      }
+      if (!bindGroup) {
+        return null;
       }
 
       // Select slot: reuse free slot if below capacity, else evict LRU tail in O(1).
@@ -2446,6 +2474,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         slot = this._bgCacheTail;
         if (slot !== -1) {
           this._bgCacheUnlinkSlot(slot);
+          this._bgCacheEvictions += 1;
         }
       }
 
@@ -2474,11 +2503,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         this._device.limits.maxStorageBufferBindingSize > 0
           ? this._device.limits.maxStorageBufferBindingSize
           : 0;
-      const effectiveMaxStaging =
+      const rawMaxStaging =
         maxStorageSize > 0
           ? Math.min(this._maxStagingBytes, maxStorageSize)
           : this._maxStagingBytes;
-      if (requiredBytes > effectiveMaxStaging) {
+      const effectiveMaxStaging = Math.floor(rawMaxStaging / 4) * 4;
+      if (requiredBytes > effectiveMaxStaging || effectiveMaxStaging < 4) {
         return null;
       }
       if (
@@ -2496,11 +2526,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           this._stagingBufferSize * 2
         )
       );
-      const nextBuffer = this._device.createBuffer({
-        label: `${this._labelPrefix}-staging`,
-        size: nextSize,
-        usage: BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_SRC,
-      });
+      let nextBuffer = null;
+      try {
+        nextBuffer = this._device.createBuffer({
+          label: `${this._labelPrefix}-staging`,
+          size: nextSize,
+          usage: BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_SRC,
+        });
+      } catch (_) {
+        return null;
+      }
       if (!nextBuffer) {
         return null;
       }
@@ -2524,8 +2559,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       return nextBuffer;
     }
 
-    _recordFallback(reason) {
+    /**
+     * Release the internal staging buffer if its byte size exceeds `maxRetainedBytes` (default 0),
+     * pruning bind-group cache entries referencing it while keeping the compiled compute pipeline.
+     *
+     * @param {number} [maxRetainedBytes=0]
+     * @param {((buffer: object, size: number) => void) | null} [onRetireBuffer=null]
+     * @returns {number} Bytes reclaimed.
+     */
+    trimStaging(maxRetainedBytes = 0, onRetireBuffer = null) {
+      const cap =
+        Number.isInteger(maxRetainedBytes) && maxRetainedBytes >= 0 ? maxRetainedBytes : 0;
+      const prevStaging = this._stagingBuffer;
+      const prevSize = this._stagingBufferSize;
+      if (!prevStaging || prevSize <= cap) {
+        return 0;
+      }
+      this.invalidateBuffer(prevStaging);
+      this._stagingBuffer = null;
+      this._stagingBufferSize = 0;
+      const retireHook = typeof onRetireBuffer === 'function' ? onRetireBuffer : this._onRetireBuffer;
+      if (retireHook) {
+        retireHook(prevStaging, prevSize);
+      } else if (typeof prevStaging.destroy === 'function') {
+        try {
+          prevStaging.destroy();
+        } catch (_) {
+          // ignore cleanup error
+        }
+      }
+      return prevSize;
+    }
+
+    _recordFallbackInto(out, reason) {
       this._gpuDetileFallbackCount += 1;
+      if (out) {
+        out.ok = false;
+        out.fallback = true;
+        out.reason = reason;
+        return out;
+      }
       return {
         ok: false,
         fallback: true,
@@ -2533,36 +2606,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       };
     }
 
-    _detileBufferToBufferChecked(encoder, srcBuffer, dstBuffer, checked) {
+    _recordFallback(reason) {
+      return this._recordFallbackInto(null, reason);
+    }
+
+    _detileBufferToBufferCheckedInto(out, encoder, srcBuffer, dstBuffer, checked) {
       if (!srcBuffer || !dstBuffer) {
-        return this._recordFallback('missing srcBuffer or dstBuffer');
+        return this._recordFallbackInto(out, 'missing srcBuffer or dstBuffer');
       }
       if (srcBuffer.destroyed === true || dstBuffer.destroyed === true) {
         this.invalidateBuffer(srcBuffer);
         this.invalidateBuffer(dstBuffer);
-        return this._recordFallback('srcBuffer or dstBuffer is destroyed');
+        return this._recordFallbackInto(out, 'srcBuffer or dstBuffer is destroyed');
       }
 
       const dstRequiredSize = checked.dstByteOffset + checked.dstFootprintBytes;
       if (typeof srcBuffer.size === 'number' && srcBuffer.size < 4) {
-        return this._recordFallback('srcBuffer smaller than 4-byte WGSL storage minimum');
+        return this._recordFallbackInto(out, 'srcBuffer smaller than 4-byte WGSL storage minimum');
       }
       if (typeof dstBuffer.size === 'number' && (dstBuffer.size < 4 || dstBuffer.size < dstRequiredSize)) {
-        return this._recordFallback('dstBuffer smaller than required linear output footprint');
+        return this._recordFallbackInto(out, 'dstBuffer smaller than required linear output footprint');
       }
       if (
         typeof srcBuffer.usage === 'number' &&
         srcBuffer.usage !== 0 &&
         (srcBuffer.usage & BUFFER_USAGE.STORAGE) === 0
       ) {
-        return this._recordFallback('srcBuffer lacks STORAGE usage');
+        return this._recordFallbackInto(out, 'srcBuffer lacks STORAGE usage');
       }
       if (
         typeof dstBuffer.usage === 'number' &&
         dstBuffer.usage !== 0 &&
         (dstBuffer.usage & BUFFER_USAGE.STORAGE) === 0
       ) {
-        return this._recordFallback('dstBuffer lacks STORAGE usage');
+        return this._recordFallbackInto(out, 'dstBuffer lacks STORAGE usage');
       }
 
       const maxStorageSize =
@@ -2576,7 +2653,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           (typeof srcBuffer.size === 'number' && srcBuffer.size > maxStorageSize) ||
           (typeof dstBuffer.size === 'number' && dstBuffer.size > maxStorageSize)
         ) {
-          return this._recordFallback('buffer size exceeds maxStorageBufferBindingSize');
+          return this._recordFallbackInto(out, 'buffer size exceeds maxStorageBufferBindingSize');
         }
       }
 
@@ -2590,7 +2667,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           : srcBufferSize;
 
       if (!this._ensurePipeline()) {
-        return this._recordFallback('failed to compile WebGPU detile compute pipeline');
+        return this._recordFallbackInto(out, 'failed to compile WebGPU detile compute pipeline');
+      }
+
+      const bindGroup = this._getOrCreateBindGroup(srcBuffer, dstBuffer);
+      if (!bindGroup) {
+        return this._recordFallbackInto(out, 'failed to create detile bind group');
       }
 
       const u = this._uniformScratch;
@@ -2609,7 +2691,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       this._device.queue.writeBuffer(this._uniformBuffer, 0, u);
 
-      const bindGroup = this._getOrCreateBindGroup(srcBuffer, dstBuffer);
       const pass = encoder.beginComputePass(this._computePassDesc);
       pass.setPipeline(this._pipeline);
       pass.setBindGroup(0, bindGroup);
@@ -2619,6 +2700,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const bytesDetiled = checked.tightRowBytes * checked.blocksY;
       this._gpuDetileDispatches += 1;
       this._gpuDetileBytes += bytesDetiled;
+
+      if (out) {
+        out.ok = true;
+        out.fallback = false;
+        out.reason = null;
+        out.workgroupsX = checked.workgroupsX;
+        out.workgroupsY = checked.workgroupsY;
+        out.dstRowPitchBytes = checked.dstRowPitchBytes;
+        out.srcByteLimit = srcByteLimit;
+        out.bytesDetiled = bytesDetiled;
+        return out;
+      }
 
       return {
         ok: true,
@@ -2631,46 +2724,62 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       };
     }
 
+    _detileBufferToBufferChecked(encoder, srcBuffer, dstBuffer, checked) {
+      return this._detileBufferToBufferCheckedInto(null, encoder, srcBuffer, dstBuffer, checked);
+    }
+
     /**
      * Encode a GPU compute pass that detiles a 2D GFX10 tiled source buffer into a linear
-     * destination buffer. Zero steady-state allocations.
+     * destination buffer. Zero steady-state allocations (pass optional `out` to avoid return-object
+     * allocation).
      *
      * @param {GPUCommandEncoder} encoder
      * @param {object} params
+     * @param {object | null} [out=null]
      */
-    detileBufferToBuffer(encoder, params) {
+    detileBufferToBuffer(encoder, params, out = null) {
+      const targetOut = out && typeof out === 'object' ? out : null;
       if (!encoder || typeof encoder.beginComputePass !== 'function') {
-        return this._recordFallback('invalid GPUCommandEncoder');
+        return this._recordFallbackInto(targetOut, 'invalid GPUCommandEncoder');
       }
       const checked = this._checkedScratch;
       if (!this._validateDescInto(checked, params, true, false)) {
-        return this._recordFallback(checked.reason);
+        return this._recordFallbackInto(targetOut, checked.reason);
       }
-      return this._detileBufferToBufferChecked(encoder, params.srcBuffer, params.dstBuffer, checked);
+      return this._detileBufferToBufferCheckedInto(
+        targetOut,
+        encoder,
+        params.srcBuffer,
+        params.dstBuffer,
+        checked
+      );
     }
 
     /**
      * Dispatch compute detiling into a 256-byte-row-aligned linear staging buffer, and optionally
-     * encode `copyBufferToTexture` into `params.dstTexture`.
+     * encode `copyBufferToTexture` into `params.dstTexture`. Pass optional `out` for zero-alloc
+     * return writes.
      *
      * @param {GPUCommandEncoder} encoder
      * @param {object} params
+     * @param {object | null} [out=null]
      */
-    detileToTexture(encoder, params) {
+    detileToTexture(encoder, params, out = null) {
+      const targetOut = out && typeof out === 'object' ? out : null;
       if (!encoder || typeof encoder.beginComputePass !== 'function') {
-        return this._recordFallback('invalid GPUCommandEncoder');
+        return this._recordFallbackInto(targetOut, 'invalid GPUCommandEncoder');
       }
       const checked = this._checkedScratch;
       if (!this._validateDescInto(checked, params, true, true)) {
-        return this._recordFallback(checked.reason);
+        return this._recordFallbackInto(targetOut, checked.reason);
       }
       if (!params.srcBuffer) {
-        return this._recordFallback('missing srcBuffer');
+        return this._recordFallbackInto(targetOut, 'missing srcBuffer');
       }
 
       const dstTexture = params.dstTexture || null;
       if (dstTexture && typeof encoder.copyBufferToTexture !== 'function') {
-        return this._recordFallback('encoder lacks copyBufferToTexture');
+        return this._recordFallbackInto(targetOut, 'encoder lacks copyBufferToTexture');
       }
 
       let copyWidth = 0;
@@ -2702,7 +2811,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         copyHeight =
           blockHeight > 1 ? Math.ceil(rawCopyHeight / blockHeight) * blockHeight : rawCopyHeight;
         if (copyWidth > maxCopyWidth || copyHeight > maxCopyHeight) {
-          return this._recordFallback('copy extent exceeds detiled block dimensions');
+          return this._recordFallbackInto(targetOut, 'copy extent exceeds detiled block dimensions');
         }
         const origin = params.origin;
         copyOriginX = origin && Number.isInteger(origin.x) ? origin.x : 0;
@@ -2714,13 +2823,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
               ? params.arrayLayer
               : 0;
         if (copyOriginX < 0 || copyOriginY < 0 || copyOriginZ < 0) {
-          return this._recordFallback('negative texture copy origin');
+          return this._recordFallbackInto(targetOut, 'negative texture copy origin');
         }
         if (
           (blockWidth > 1 && copyOriginX % blockWidth !== 0) ||
           (blockHeight > 1 && copyOriginY % blockHeight !== 0)
         ) {
-          return this._recordFallback('compressed texture copy origin is not block aligned');
+          return this._recordFallbackInto(
+            targetOut,
+            'compressed texture copy origin is not block aligned'
+          );
         }
         copyMipLevel =
           Number.isInteger(params.mipLevel) && params.mipLevel >= 0 ? params.mipLevel : 0;
@@ -2732,26 +2844,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (stagingBuffer) {
         if (stagingBuffer.destroyed === true) {
           this.invalidateBuffer(stagingBuffer);
-          return this._recordFallback('provided stagingBuffer is destroyed');
+          return this._recordFallbackInto(targetOut, 'provided stagingBuffer is destroyed');
         }
         if (typeof stagingBuffer.size === 'number' && stagingBuffer.size < requiredStagingBytes) {
-          return this._recordFallback('provided stagingBuffer is too small');
+          return this._recordFallbackInto(targetOut, 'provided stagingBuffer is too small');
         }
       } else {
         stagingBuffer = this._ensureStagingBuffer(requiredStagingBytes, params.onRetireBuffer);
         if (!stagingBuffer) {
-          return this._recordFallback('failed to allocate internal staging buffer');
+          return this._recordFallbackInto(targetOut, 'failed to allocate internal staging buffer');
         }
       }
 
-      const dispatchRes = this._detileBufferToBufferChecked(
+      const dispatchRes = this._detileBufferToBufferCheckedInto(
+        this._dispatchScratch,
         encoder,
         params.srcBuffer,
         stagingBuffer,
         checked
       );
       if (!dispatchRes.ok) {
-        return dispatchRes;
+        if (targetOut) {
+          targetOut.ok = false;
+          targetOut.fallback = true;
+          targetOut.reason = dispatchRes.reason;
+          return targetOut;
+        }
+        return {
+          ok: false,
+          fallback: true,
+          reason: dispatchRes.reason,
+        };
       }
 
       let copiedToTexture = false;
@@ -2782,6 +2905,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         copiedToTexture = true;
       }
 
+      if (targetOut) {
+        targetOut.ok = true;
+        targetOut.fallback = false;
+        targetOut.reason = null;
+        targetOut.stagingBuffer = stagingBuffer;
+        targetOut.bytesPerRow = checked.dstRowPitchBytes;
+        targetOut.rowsPerImage = checked.blocksY;
+        targetOut.copiedToTexture = copiedToTexture;
+        targetOut.workgroupsX = dispatchRes.workgroupsX;
+        targetOut.workgroupsY = dispatchRes.workgroupsY;
+        targetOut.bytesDetiled = dispatchRes.bytesDetiled;
+        return targetOut;
+      }
+
       return {
         ok: true,
         fallback: false,
@@ -2805,6 +2942,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         gpuDetileFallbackCount: this._gpuDetileFallbackCount,
         pipelineCompiled: this._pipelineCompiled,
         stagingBufferBytes: this._stagingBufferSize,
+        maxStagingBytes: this._maxStagingBytes,
+        bindGroupCacheSize: this._bgCacheCount,
+        maxBindGroupCacheEntries: this._maxBindGroupCacheEntries,
+        bindGroupCacheHits: this._bgCacheHits,
+        bindGroupCacheMisses: this._bgCacheMisses,
+        bindGroupCacheEvictions: this._bgCacheEvictions,
+        deviceLostResets: this._deviceLostResets,
         destroyed: this._destroyed,
       };
     }
@@ -2816,6 +2960,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._gpuDetileDispatches = 0;
       this._gpuDetileBytes = 0;
       this._gpuDetileFallbackCount = 0;
+      this._bgCacheHits = 0;
+      this._bgCacheMisses = 0;
+      this._bgCacheEvictions = 0;
     }
 
     _releaseGpuResources() {
@@ -2849,6 +2996,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._bgDesc.layout = null;
       this._copySrcDesc.buffer = null;
       this._copyDstDesc.texture = null;
+    }
+
+    /**
+     * Handle WebGPU `device.lost` recovery: immediately release all pre-loss compute pipelines,
+     * uniform/staging GPU buffers, and cached bind groups while keeping the detiler alive.
+     * Optionally rebinds a replacement `GPUDevice` immediately.
+     *
+     * @param {GPUDevice | null} [newDevice]
+     */
+    onDeviceLost(newDevice) {
+      this._releaseGpuResources();
+      this._deviceLostResets += 1;
+      this._device = arguments.length > 0 ? newDevice || null : null;
+      this._destroyed = false;
     }
 
     /**
