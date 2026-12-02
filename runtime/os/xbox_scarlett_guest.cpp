@@ -21,14 +21,20 @@
 #include <utility>
 #include <vector>
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 #include "guest/guest_runtime.h"
 #include "os/bcpack.h"
+#include "os/httpfs_mailbox.h"
 #include "os/os_shim.h"
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
+#include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
 
 namespace playgta6::os::scarlett::guest_api {
@@ -154,28 +160,42 @@ bool read_guest_string(uint64_t va, size_t max_chars, std::basic_string<Ch>* out
 
 constexpr uint32_t kDefaultDStorageMaxWorkers =
 #ifdef __EMSCRIPTEN__
-    4u;
+    6u;
 #else
     16u;
 #endif
 constexpr uint32_t kDefaultBurstWorkerLimit =
 #ifdef __EMSCRIPTEN__
-    4u;
+    6u;
 #else
     0u;
 #endif
 constexpr uint32_t kDefaultBurstRuntimeThreadCeiling =
 #ifdef __EMSCRIPTEN__
-    6u;
+    8u;
 #else
     0u;
 #endif
+// Total Wasm64-equivalent thread safety ceiling for burst scaling (#2419, #663): burst workers
+// above configured_worker_limit() only spawn while total live threads (1 main + live guest
+// CreateThread + live runtime helpers + pending spawns) remain below 60 (keeping >= 4 threads
+// headroom below Chrome's 64-pthread wall).
+constexpr uint32_t kBurstTotalWasmThreadSafeCeiling = 60u;
 constexpr size_t kDefaultMaxBatchRequests = 64u;
 constexpr uint64_t kDefaultMaxBatchSourceBytes = 8ull * 1024ull * 1024ull;
-// Minimum single contiguous read size to split into parallel 256 KiB sub-range reads across the
-// worker pool (256 KiB matches ScopedWin32HttpfsBridge::max_chunk_bytes for zero extra crossings).
-constexpr uint64_t kParallelReadChunkBytes = 256ull * 1024ull;
-constexpr uint64_t kParallelReadMinBytes = 512ull * 1024ull;
+// Default coalescing gap: 128 KiB on native local storage; under active HTTPFS transports, scales
+// adaptively as clamp(payload_capacity / 4, 64 KiB, 256 KiB) — yielding 256 KiB on 1 MiB SAB /
+// 4 MiB ScopedWin32HttpfsBridge transports while keeping 64 KiB on smaller 64..256 KiB backends.
+constexpr uint64_t kDefaultMaxGapBytes = 128ull * 1024ull;
+constexpr uint64_t kMinHttpfsAdaptiveMaxGapBytes = 64ull * 1024ull;
+constexpr uint64_t kMaxHttpfsAdaptiveMaxGapBytes = 256ull * 1024ull;
+// Minimum single contiguous read size to split into parallel 1 MiB sub-range reads across the
+// worker pool (1 MiB aligns with kHttpfsPayloadBytes so each sub-range fills one full SAB
+// transfer without 4x redundant 256 KiB round-trips). Adapts down when an active HTTPFS client
+// exposes a smaller payload_capacity() (down to 64 KiB).
+constexpr uint64_t kParallelReadChunkBytes = 1024ull * 1024ull;
+constexpr uint64_t kParallelReadMinBytes = 2ull * 1024ull * 1024ull;
+constexpr uint64_t kMinAdaptiveParallelReadChunkBytes = 64ull * 1024ull;
 
 struct Counters {
     std::atomic<uint64_t> requests_completed{0};
@@ -196,7 +216,8 @@ struct Counters {
     std::atomic<uint32_t> burst_runtime_thread_ceiling{kDefaultBurstRuntimeThreadCeiling};
     std::atomic<size_t> max_batch_requests{kDefaultMaxBatchRequests};
     std::atomic<uint64_t> max_batch_source_bytes{kDefaultMaxBatchSourceBytes};
-    std::atomic<uint64_t> max_gap{64 * 1024};
+    std::atomic<uint64_t> max_gap{kDefaultMaxGapBytes};
+    std::atomic<bool> max_gap_explicit{false};
     std::atomic<uint64_t> max_span{4 * 1024 * 1024};
     std::atomic<uint64_t> staging_size{32 * 1024 * 1024};
 };
@@ -828,6 +849,58 @@ private:
 uint32_t adler32(const uint8_t* data, size_t len) {
     uint32_t a = 1;
     uint32_t b = 0;
+#if defined(__wasm_simd128__)
+    const v128_t kZero = wasm_i32x4_const_splat(0);
+    const v128_t kWeightsLo = wasm_i16x8_const(16, 15, 14, 13, 12, 11, 10, 9);
+    const v128_t kWeightsHi = wasm_i16x8_const(8, 7, 6, 5, 4, 3, 2, 1);
+    auto hsum_u32x4 = [](v128_t v) noexcept -> uint32_t {
+        const v128_t hi64 = wasm_i32x4_shuffle(v, v, 2, 3, 2, 3);
+        const v128_t sum2 = wasm_i32x4_add(v, hi64);
+        const v128_t hi32 = wasm_i32x4_shuffle(sum2, sum2, 1, 1, 1, 1);
+        const v128_t sum1 = wasm_i32x4_add(sum2, hi32);
+        return wasm_u32x4_extract_lane(sum1, 0);
+    };
+    while (len != 0) {
+        size_t n = std::min<size_t>(len, 5552u);
+        len -= n;
+        if (n >= 16u) {
+            const size_t blocks = n >> 4;
+            v128_t v_ps = kZero;
+            v128_t v_s1 = kZero;
+            v128_t v_s2 = kZero;
+            for (size_t blk = 0; blk < blocks; ++blk) {
+                const v128_t bytes = wasm_v128_load(data);
+                v_ps = wasm_i32x4_add(v_ps, v_s1);
+                const v128_t p16 = wasm_u16x8_extadd_pairwise_u8x16(bytes);
+                const v128_t s1_blk = wasm_u32x4_extadd_pairwise_u16x8(p16);
+                v_s1 = wasm_i32x4_add(v_s1, s1_blk);
+                const v128_t lo = wasm_u16x8_extend_low_u8x16(bytes);
+                const v128_t hi = wasm_u16x8_extend_high_u8x16(bytes);
+                v_s2 = wasm_i32x4_add(v_s2, wasm_i32x4_dot_i16x8(lo, kWeightsLo));
+                v_s2 = wasm_i32x4_add(v_s2, wasm_i32x4_dot_i16x8(hi, kWeightsHi));
+                data += 16;
+            }
+            n &= 15u;
+            const uint32_t s1_sum = hsum_u32x4(v_s1);
+            const uint32_t ps_sum = hsum_u32x4(v_ps);
+            const uint32_t s2_sum = hsum_u32x4(v_s2);
+            const uint64_t b_acc =
+                static_cast<uint64_t>(b) +
+                static_cast<uint64_t>(blocks * 16u) * static_cast<uint64_t>(a) +
+                (static_cast<uint64_t>(ps_sum) << 4) +
+                static_cast<uint64_t>(s2_sum);
+            a = (a + s1_sum) % 65521u;
+            b = static_cast<uint32_t>(b_acc % 65521u);
+        }
+        while (n != 0) {
+            a += *data++;
+            b += a;
+            --n;
+        }
+        a %= 65521u;
+        b %= 65521u;
+    }
+#else
     while (len != 0) {
         size_t n = std::min<size_t>(len, 5552);
         len -= n;
@@ -859,6 +932,7 @@ uint32_t adler32(const uint8_t* data, size_t len) {
         a %= 65521u;
         b %= 65521u;
     }
+#endif
     return (b << 16) | a;
 }
 
@@ -1266,7 +1340,7 @@ class DStorageQueue;
 // batch fan out across idle workers on the same pool).
 class Scheduler {
 public:
-    static constexpr uint32_t kDefaultIdleRetireTimeoutMs = 2000u;
+    static constexpr uint32_t kDefaultIdleRetireTimeoutMs = 10000u;
 
     void post(com::Ref<DStorageQueue> queue);
     void shutdown();
@@ -1696,15 +1770,26 @@ uint32_t Scheduler::effective_worker_limit_locked(bool allow_burst) const noexce
     if (burst_cap <= base) {
         return base;
     }
+    uint32_t allowed = burst_cap;
     const uint32_t ceiling = counters().burst_runtime_thread_ceiling.load(std::memory_order_relaxed);
     if (ceiling != 0u) {
         const uint32_t live = playgta6::os::live_runtime_wasm_thread_count() + pending_spawns_;
         const uint32_t headroom = ceiling > live ? (ceiling - live) : 0u;
-        const uint32_t max_by_budget = static_cast<uint32_t>(
+        const uint32_t max_by_runtime = static_cast<uint32_t>(
             std::min<size_t>(burst_cap, threads_.size() + static_cast<size_t>(headroom)));
-        return std::max(base, max_by_budget);
+        allowed = std::min(allowed, max_by_runtime);
     }
-    return burst_cap;
+    // Preserve Chrome's 64-pthread wall using live guest + runtime thread counts so burst workers
+    // only scale above `base` when total Wasm64-equivalent threads stay strictly below 60.
+    const uint32_t live_guest = playgta6::os::win32::live_guest_thread_count();
+    const uint32_t total_wasm =
+        playgta6::os::exact_wasm_equivalent_threads(live_guest) + pending_spawns_;
+    const uint32_t total_headroom =
+        kBurstTotalWasmThreadSafeCeiling > total_wasm ? (kBurstTotalWasmThreadSafeCeiling - total_wasm) : 0u;
+    const uint32_t max_by_total = static_cast<uint32_t>(
+        std::min<size_t>(burst_cap, threads_.size() + static_cast<size_t>(total_headroom)));
+    allowed = std::min(allowed, max_by_total);
+    return std::max(base, allowed);
 }
 
 void Scheduler::spawn_workers_locked(size_t target, uint32_t limit) {
@@ -2411,7 +2496,13 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             }
             return x.req.source_offset < y.req.source_offset;
         });
-        const uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
+        const os::HttpfsMailboxClient* const httpfs_client = win32::get_httpfs_client();
+        const size_t httpfs_payload_cap = httpfs_client != nullptr ? httpfs_client->payload_capacity() : 0u;
+        uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
+        if (!counters().max_gap_explicit.load(std::memory_order_relaxed) && httpfs_client != nullptr) {
+            max_gap = std::clamp<uint64_t>(static_cast<uint64_t>(httpfs_payload_cap) / 4ull,
+                                           kMinHttpfsAdaptiveMaxGapBytes, kMaxHttpfsAdaptiveMaxGapBytes);
+        }
         const uint64_t max_span = std::min(counters().max_span.load(std::memory_order_relaxed),
                                            counters().staging_size.load(std::memory_order_relaxed));
 
@@ -2438,23 +2529,37 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             g = h;
         }
 
-        // Fans out large contiguous file reads (>= 512 KiB) in 256 KiB parallel sub-range chunks
-        // across the worker pool so even a single multi-MiB span drives multiple HTTPFS lanes
-        // concurrently without extra host crossings. Level-2 leaf task (deadlock-free 2-level DAG).
+        // Fans out large contiguous file reads (>= 2 MiB) in 1 MiB parallel sub-range chunks
+        // across idle pool workers (adapting down only when an active HTTPFS transport advertises
+        // a smaller per-transfer payload_capacity). Skip Level-2 sub-range splitting whenever
+        // `spans.size() >= max_workers`, since all pool workers are already saturated by Level-1
+        // spans and chopping would only serialize extra reads on the same worker.
+        const uint32_t max_workers = scheduler().max_parallel_workers();
+        const bool allow_subrange_split =
+            max_workers > 1u && spans.size() < static_cast<size_t>(max_workers);
+        uint64_t parallel_chunk_bytes = kParallelReadChunkBytes;
+        if (allow_subrange_split && httpfs_payload_cap >= kMinAdaptiveParallelReadChunkBytes &&
+            httpfs_payload_cap < kParallelReadChunkBytes) {
+            parallel_chunk_bytes = static_cast<uint64_t>(httpfs_payload_cap);
+        }
+        const uint64_t parallel_min_bytes = parallel_chunk_bytes == kParallelReadChunkBytes
+                                                ? kParallelReadMinBytes
+                                                : (parallel_chunk_bytes * 2ull);
+
         auto read_range_maybe_parallel = [&](HostReader& worker_reader,
                                              Pg6IDStorageFile* file,
                                              uint64_t offset,
                                              uint8_t* dst,
                                              uint32_t size) -> HResult {
-            if (scheduler().max_parallel_workers() <= 1u || size < kParallelReadMinBytes) {
+            if (!allow_subrange_split || static_cast<uint64_t>(size) < parallel_min_bytes) {
                 return worker_reader.read(file, offset, dst, size);
             }
             const size_t chunk_count = static_cast<size_t>(
-                (static_cast<uint64_t>(size) + kParallelReadChunkBytes - 1ull) / kParallelReadChunkBytes);
+                (static_cast<uint64_t>(size) + parallel_chunk_bytes - 1ull) / parallel_chunk_bytes);
             if (chunk_count < 2u) {
                 return worker_reader.read(file, offset, dst, size);
             }
-            constexpr size_t kInlineChunks = 32u;  // zero-alloc up to 8 MiB spans
+            constexpr size_t kInlineChunks = 32u;  // zero-alloc up to 32 MiB spans (8 MiB at 256 KiB cap)
             std::array<HResult, kInlineChunks> inline_hrs{};
             std::vector<HResult> overflow_hrs;
             HResult* chunk_hrs = inline_hrs.data();
@@ -2473,9 +2578,9 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                     if (failed.load(std::memory_order_acquire)) {
                         return;
                     }
-                    const uint64_t rel = static_cast<uint64_t>(chunk_idx) * kParallelReadChunkBytes;
+                    const uint64_t rel = static_cast<uint64_t>(chunk_idx) * parallel_chunk_bytes;
                     const uint32_t chunk_len = static_cast<uint32_t>(
-                        std::min<uint64_t>(kParallelReadChunkBytes, static_cast<uint64_t>(size) - rel));
+                        std::min<uint64_t>(parallel_chunk_bytes, static_cast<uint64_t>(size) - rel));
                     const HResult hr = chunk_reader.read(file, offset + rel, dst + rel, chunk_len);
                     chunk_hrs[chunk_idx] = hr;
                     if (gdk::failed(hr)) {
@@ -2895,6 +3000,7 @@ void set_dstorage_idle_retire_timeout_ms_for_tests(uint32_t timeout_ms) {
 
 void set_dstorage_coalescing(uint64_t max_gap, uint64_t max_span) {
     counters().max_gap.store(max_gap, std::memory_order_relaxed);
+    counters().max_gap_explicit.store(true, std::memory_order_relaxed);
     counters().max_span.store(max_span, std::memory_order_relaxed);
 }
 
@@ -2956,7 +3062,8 @@ void reset_xbox_scarlett_guest() {
     c.burst_runtime_thread_ceiling = kDefaultBurstRuntimeThreadCeiling;
     c.max_batch_requests = kDefaultMaxBatchRequests;
     c.max_batch_source_bytes = kDefaultMaxBatchSourceBytes;
-    c.max_gap = 64 * 1024;
+    c.max_gap = kDefaultMaxGapBytes;
+    c.max_gap_explicit = false;
     c.max_span = 4 * 1024 * 1024;
     c.staging_size = 32 * 1024 * 1024;
     OnceFlags& f = once();

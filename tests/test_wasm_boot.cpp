@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,7 @@
 #include "os/httpfs_mailbox.h"
 #include "os/image_loader.h"
 #include "os/os_shim.h"
+#include "os/runtime_thread_counter.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
@@ -3899,6 +3901,449 @@ void test_runtime_diagnostics_json_gpu_sections() {
     }
 }
 
+void test_dstorage_scope_d_subranges_coalescing_burst_and_adler32() {
+    namespace com = playgta6::guest::com;
+    namespace ga = playgta6::os::scarlett::guest_api;
+    namespace os = playgta6::os;
+    namespace win32 = playgta6::os::win32;
+
+    // 1. Wasm64 DStorage worker cap allows 6 workers (base 4 + burst up to 6).
+    CHECK(playgta6::boot::kDefaultDStorageWorkerThreads == 4u);
+    CHECK(playgta6::boot::kMaxDStorageWorkerThreads >= 6u);
+    CHECK(playgta6::boot::clamp_dstorage_worker_threads(6u) == 6u);
+
+    // 2. Zlib / Adler-32 bit-exactness across boundary lengths (0..64, NMAX=5552 boundaries,
+    //    multi-chunk, all-0xFF, all-0x00, PRNG, unaligned offsets, and corruption detection).
+    {
+        auto build_zlib_stored = [](const uint8_t* raw, size_t len) -> std::vector<uint8_t> {
+            std::vector<uint8_t> z;
+            z.push_back(0x78);
+            z.push_back(0x01);
+            size_t pos = 0;
+            do {
+                const size_t chunk = std::min<size_t>(len - pos, 65535u);
+                const bool final_block = (pos + chunk == len);
+                z.push_back(final_block ? 0x01u : 0x00u);
+                const uint16_t n = static_cast<uint16_t>(chunk);
+                const uint16_t nlen = static_cast<uint16_t>(~n);
+                z.push_back(static_cast<uint8_t>(n & 0xFFu));
+                z.push_back(static_cast<uint8_t>((n >> 8) & 0xFFu));
+                z.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+                z.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFFu));
+                z.insert(z.end(), raw + pos, raw + pos + chunk);
+                pos += chunk;
+            } while (pos < len);
+            uint32_t a = 1u;
+            uint32_t b = 0u;
+            for (size_t i = 0; i < len; ++i) {
+                a = (a + raw[i]) % 65521u;
+                b = (b + a) % 65521u;
+            }
+            const uint32_t adler = (b << 16) | a;
+            z.push_back(static_cast<uint8_t>((adler >> 24) & 0xFFu));
+            z.push_back(static_cast<uint8_t>((adler >> 16) & 0xFFu));
+            z.push_back(static_cast<uint8_t>((adler >> 8) & 0xFFu));
+            z.push_back(static_cast<uint8_t>(adler & 0xFFu));
+            return z;
+        };
+
+        const size_t kTestLens[] = {
+            0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 255u,
+            5551u, 5552u, 5553u, 5567u, 5568u, 11103u, 11104u, 11121u
+        };
+        std::vector<uint8_t> out_buf(11200u);
+        for (size_t len : kTestLens) {
+            for (int pattern = 0; pattern < 3; ++pattern) {
+                std::vector<uint8_t> raw(len);
+                for (size_t i = 0; i < len; ++i) {
+                    if (pattern == 0) {
+                        raw[i] = 0xFFu;
+                    } else if (pattern == 1) {
+                        raw[i] = 0x00u;
+                    } else {
+                        raw[i] = static_cast<uint8_t>((i * 131u + 17u + (i >> 7)) & 0xFFu);
+                    }
+                }
+                std::vector<uint8_t> z = build_zlib_stored(raw.data(), raw.size());
+                // Exercise varying unaligned destination offsets (0..15) so SIMD loads test alignment.
+                const size_t align_off = (len + static_cast<size_t>(pattern) * 5u) & 15u;
+                size_t produced = 0;
+                const ga::InflateStatus st = ga::inflate_stream(
+                    z.data(), z.size(), out_buf.data() + align_off, len, &produced);
+                CHECK(st == ga::InflateStatus::Ok);
+                CHECK(produced == len);
+                if (len > 0u) {
+                    CHECK(std::memcmp(out_buf.data() + align_off, raw.data(), len) == 0);
+                }
+                // Corrupt 1 bit of the Adler-32 trailer -> ChecksumMismatch.
+                z.back() ^= 0x01u;
+                CHECK(ga::inflate_stream(z.data(), z.size(), out_buf.data() + align_off, len, &produced) ==
+                      ga::InflateStatus::ChecksumMismatch);
+            }
+        }
+    }
+
+    // 3. Scope D DirectStorage tests with a 4 MiB HTTPFS direct backend (matching ScopedWin32HttpfsBridge):
+    //    - 1 MiB sub-range chunk alignment & 2 MiB min threshold
+    //    - Skip Level-2 sub-range splitting when spans.size() >= max_parallel_workers()
+    //    - 256 KiB adaptive HTTPFS coalescing gap & explicit set_dstorage_coalescing() override
+    //    - Burst worker scaling 4 -> 6 with runtime-ceiling backoff & 250 ms fast retire
+    os::VirtualMemoryArena arena;
+    win32::set_vmem_arena(&arena);
+    com::reset_com_bridge();
+    ga::reset_xbox_scarlett_guest();
+    os::scarlett::reset_dstorage_for_testing();
+    win32::set_httpfs_client(nullptr);
+
+    // 10 MiB archive: enough for 4 x 2 MiB separated spans (> 256 KiB apart) + coalescing gap tests.
+    constexpr size_t kMiB = 1024u * 1024u;
+    constexpr size_t kArchiveBytes = 10u * kMiB;
+    std::vector<uint8_t> archive(kArchiveBytes);
+    for (size_t i = 0; i < kArchiveBytes; ++i) {
+        archive[i] = static_cast<uint8_t>((i * 29u + (i >> 10) * 7u + 3u) & 0xFFu);
+    }
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int in_flight = 0;
+    int max_in_flight = 0;
+    int arrived = 0;
+    int read_calls = 0;
+    int barrier_target = 1;
+    std::vector<size_t> read_lens;
+
+    auto reset_probe = [&](int target) {
+        std::lock_guard<std::mutex> lock(mu);
+        in_flight = 0;
+        max_in_flight = 0;
+        arrived = 0;
+        read_calls = 0;
+        barrier_target = target;
+        read_lens.clear();
+    };
+
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.max_chunk_bytes = playgta6::boot::kDefaultWin32HttpfsBridgeChunkBytes;  // 4 MiB
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        return rel_path == "data/scope_d.ttpf" ? 55 : -2;
+    };
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle != 55) {
+            return -1;
+        }
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            ++in_flight;
+            ++arrived;
+            ++read_calls;
+            read_lens.push_back(len);
+            if (in_flight > max_in_flight) {
+                max_in_flight = in_flight;
+            }
+            cv.notify_all();
+            if (barrier_target > 1) {
+                cv.wait_for(lock, std::chrono::milliseconds(500),
+                            [&] { return arrived >= barrier_target; });
+            }
+        }
+        const size_t n = offset >= archive.size() ? 0u : std::min<size_t>(len, archive.size() - offset);
+        if (n > 0u) {
+            std::memcpy(dst, archive.data() + offset, n);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            --in_flight;
+        }
+        return static_cast<int64_t>(n);
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 55; };
+
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    auto vcall = [](uint64_t obj, uint32_t slot, std::initializer_list<uint64_t> args) -> uint64_t {
+        uint64_t vtable = 0;
+        CHECK(com::read_guest(obj, &vtable, sizeof(vtable)));
+        uint64_t fn = 0;
+        CHECK(com::read_guest(vtable + static_cast<uint64_t>(slot) * 8u, &fn, sizeof(fn)));
+        playgta6::GuestState st{};
+        st.gpr[playgta6::GuestReg::Rcx] = obj;
+        const size_t kRegs[] = {playgta6::GuestReg::Rdx, playgta6::GuestReg::R8, playgta6::GuestReg::R9};
+        uint64_t stack_buf[12] = {};
+        const uint64_t rsp = com::guest_alloc(sizeof(stack_buf));
+        st.gpr[playgta6::GuestReg::Rsp] = rsp;
+        size_t idx = 0;
+        for (uint64_t a : args) {
+            if (idx < 3) {
+                st.gpr[kRegs[idx]] = a;
+            } else {
+                stack_buf[5 + (idx - 3)] = a;
+            }
+            ++idx;
+        }
+        CHECK(com::write_guest(rsp, stack_buf, sizeof(stack_buf)));
+        __playgta6_indirect_call(&st, fn);
+        com::guest_free(rsp);
+        return st.gpr[playgta6::GuestReg::Rax];
+    };
+
+    auto wait_status = [&](uint64_t status_obj, uint32_t slot) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((vcall(status_obj, 3, {slot}) & 0xFFu) == 0u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return (vcall(status_obj, 3, {slot}) & 0xFFu) != 0u;
+    };
+
+    const uint64_t factory_out = com::guest_alloc(8);
+    const uint64_t iid_factory = com::guest_alloc(sizeof(ga::kIidDStorageFactory));
+    const uint64_t iid_file = com::guest_alloc(sizeof(ga::kIidDStorageFile));
+    const uint64_t iid_queue = com::guest_alloc(sizeof(ga::kIidDStorageQueue));
+    const uint64_t iid_status = com::guest_alloc(sizeof(ga::kIidDStorageStatusArray));
+    CHECK(com::write_guest(iid_factory, &ga::kIidDStorageFactory, sizeof(ga::kIidDStorageFactory)));
+    CHECK(com::write_guest(iid_file, &ga::kIidDStorageFile, sizeof(ga::kIidDStorageFile)));
+    CHECK(com::write_guest(iid_queue, &ga::kIidDStorageQueue, sizeof(ga::kIidDStorageQueue)));
+    CHECK(com::write_guest(iid_status, &ga::kIidDStorageStatusArray, sizeof(ga::kIidDStorageStatusArray)));
+
+    {
+        playgta6::GuestState st{};
+        st.gpr[playgta6::GuestReg::Rcx] = iid_factory;
+        st.gpr[playgta6::GuestReg::Rdx] = factory_out;
+        pg6_gthunk_dstorage_get_factory(&st);
+        CHECK(static_cast<int32_t>(st.gpr[playgta6::GuestReg::Rax]) == 0);
+    }
+    uint64_t factory = 0;
+    CHECK(com::read_guest(factory_out, &factory, 8) && factory != 0);
+
+    const std::u16string path_w = u"G:\\data\\scope_d.ttpf";
+    const uint64_t path_va = com::guest_alloc((path_w.size() + 1u) * 2u);
+    CHECK(com::write_guest(path_va, path_w.data(), (path_w.size() + 1u) * 2u));
+    const uint64_t file_out = com::guest_alloc(8);
+    CHECK(static_cast<int32_t>(vcall(factory, 4, {path_va, iid_file, file_out})) == 0);
+    uint64_t file = 0;
+    CHECK(com::read_guest(file_out, &file, 8) && file != 0);
+
+    ga::DStorageQueueDesc qdesc{};
+    qdesc.source_type = 0;
+    qdesc.capacity = 64;
+    qdesc.device = 1;
+    const uint64_t qdesc_va = com::guest_alloc(sizeof(qdesc));
+    CHECK(com::write_guest(qdesc_va, &qdesc, sizeof(qdesc)));
+    const uint64_t queue_out = com::guest_alloc(8);
+    CHECK(static_cast<int32_t>(vcall(factory, 10, {qdesc_va, iid_queue, queue_out})) == 0);
+    uint64_t queue = 0;
+    CHECK(com::read_guest(queue_out, &queue, 8) && queue != 0);
+
+    const uint64_t status_out = com::guest_alloc(8);
+    CHECK(static_cast<int32_t>(vcall(factory, 5, {8, 0, iid_status, status_out})) == 0);
+    uint64_t status = 0;
+    CHECK(com::read_guest(status_out, &status, 8) && status != 0);
+
+    auto enqueue_plain = [&](uint64_t offset, uint32_t size, uint64_t dst) {
+        ga::DStorageRequest req{};
+        req.source = file;
+        req.source_offset = offset;
+        req.source_size = size;
+        req.destination = dst;
+        req.destination_size = size;
+        const uint64_t req_va = com::guest_alloc(sizeof(req));
+        CHECK(com::write_guest(req_va, &req, sizeof(req)));
+        vcall(queue, 3, {req_va});
+        com::guest_free(req_va);
+    };
+
+    ga::set_dstorage_worker_threads(4u);
+
+    // 3a. Lone 1.5 MiB read (< 2 MiB threshold): 1 single read call (no 256 KiB chopping!).
+    {
+        constexpr uint32_t kLen = 1536u * 1024u;
+        const uint64_t dst = com::guest_alloc(kLen);
+        reset_probe(1);
+        enqueue_plain(0u, kLen, dst);
+        vcall(queue, 4, {status, 0});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 0));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {0})) == 0);
+        CHECK(read_calls == 1);
+        CHECK(read_lens.size() == 1u && read_lens[0] == kLen);
+        std::vector<uint8_t> got(kLen);
+        CHECK(com::read_guest(dst, got.data(), kLen));
+        CHECK(std::memcmp(got.data(), archive.data(), kLen) == 0);
+        com::guest_free(dst);
+    }
+
+    // 3b. Lone 4 MiB read (>= 2 MiB, spans.size() == 1 < 4 workers): fans out into 4 x 1 MiB parallel reads!
+    {
+        constexpr uint32_t kLen = 4u * kMiB;
+        const uint64_t dst = com::guest_alloc(kLen);
+        reset_probe(4);
+        enqueue_plain(kMiB, kLen, dst);
+        vcall(queue, 4, {status, 1});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 1));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {1})) == 0);
+        CHECK(read_calls == 4);
+        CHECK(max_in_flight >= 3);
+        bool all_1mb = read_lens.size() == 4u;
+        for (size_t l : read_lens) {
+            if (l != kMiB) all_1mb = false;
+        }
+        CHECK(all_1mb);
+        std::vector<uint8_t> got(kLen);
+        CHECK(com::read_guest(dst, got.data(), kLen));
+        CHECK(std::memcmp(got.data(), archive.data() + kMiB, kLen) == 0);
+        com::guest_free(dst);
+    }
+
+    // 3c. 4 separate 2 MiB spans on 4 workers (spans.size() == 4 >= max_parallel_workers()):
+    //     Level-2 sub-range splitting is SKIPPED -> exactly 4 x 2 MiB reads (not 8 x 1 MiB)!
+    {
+        constexpr uint32_t kSpanLen = 2u * kMiB;
+        constexpr uint64_t kSpanStride = 2u * kMiB + 512u * 1024u;  // 512 KiB gap > 256 KiB max_gap
+        uint64_t dsts[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            dsts[i] = com::guest_alloc(kSpanLen);
+        }
+        reset_probe(4);
+        for (int i = 0; i < 4; ++i) {
+            enqueue_plain(static_cast<uint64_t>(i) * kSpanStride, kSpanLen, dsts[i]);
+        }
+        vcall(queue, 4, {status, 2});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 2));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {2})) == 0);
+        CHECK(read_calls == 4);
+        CHECK(max_in_flight == 4);
+        bool all_2mb = read_lens.size() == 4u;
+        for (size_t l : read_lens) {
+            if (l != kSpanLen) all_2mb = false;
+        }
+        CHECK(all_2mb);
+        std::vector<uint8_t> got(kSpanLen);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(com::read_guest(dsts[i], got.data(), kSpanLen));
+            CHECK(std::memcmp(got.data(), archive.data() + static_cast<size_t>(i) * kSpanStride, kSpanLen) == 0);
+            com::guest_free(dsts[i]);
+        }
+    }
+
+    // 3d. Adaptive 256 KiB HTTPFS coalescing gap + explicit set_dstorage_coalescing() override.
+    {
+        constexpr uint32_t kReqLen = 4096u;
+        const uint64_t dst0 = com::guest_alloc(kReqLen);
+        const uint64_t dst1 = com::guest_alloc(kReqLen);
+        // 200 KiB gap (< 256 KiB) coalesces into 1 read under 4 MiB HTTPFS transport.
+        reset_probe(1);
+        enqueue_plain(0u, kReqLen, dst0);
+        enqueue_plain(kReqLen + 200u * 1024u, kReqLen, dst1);
+        vcall(queue, 4, {status, 3});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 3));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {3})) == 0);
+        CHECK(read_calls == 1);
+
+        // 300 KiB gap (> 256 KiB) stays 2 separate reads.
+        reset_probe(1);
+        enqueue_plain(0u, kReqLen, dst0);
+        enqueue_plain(kReqLen + 300u * 1024u, kReqLen, dst1);
+        vcall(queue, 4, {status, 4});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 4));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {4})) == 0);
+        CHECK(read_calls == 2);
+
+        // Explicit set_dstorage_coalescing(64 KiB, 4 MiB) overrides adaptive HTTPFS gap cleanly.
+        ga::set_dstorage_coalescing(64u * 1024u, 4u * kMiB);
+        reset_probe(1);
+        enqueue_plain(0u, kReqLen, dst0);
+        enqueue_plain(kReqLen + 200u * 1024u, kReqLen, dst1);
+        vcall(queue, 4, {status, 5});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 5));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {5})) == 0);
+        CHECK(read_calls == 2);
+
+        com::guest_free(dst0);
+        com::guest_free(dst1);
+    }
+
+    // 3e. Burst worker scaling 4 -> 6 with runtime ceiling 8, 250 ms burst fast-retire back to <= 4,
+    //     base workers stay warm past 300 ms (10 s idle retire timeout), and ceiling backoff.
+    {
+        ga::set_dstorage_worker_threads(4u);
+        ga::set_dstorage_burst_worker_threads(6u, /*runtime_thread_ceiling=*/8u);
+        constexpr uint32_t kReqLen = 4096u;
+        constexpr uint64_t kStride = 512u * 1024u;
+        uint64_t dsts[6] = {};
+        for (int i = 0; i < 6; ++i) {
+            dsts[i] = com::guest_alloc(kReqLen);
+        }
+        reset_probe(6);
+        for (int i = 0; i < 6; ++i) {
+            enqueue_plain(static_cast<uint64_t>(i) * kStride, kReqLen, dsts[i]);
+        }
+        vcall(queue, 4, {status, 6});
+        vcall(queue, 6, {});
+        CHECK(wait_status(status, 6));
+        CHECK(static_cast<int32_t>(vcall(status, 4, {6})) == 0);
+        CHECK(max_in_flight == 6);
+        CHECK(ga::dstorage_active_worker_count() == 6u);
+
+        // Excess burst workers (5..6) fast-retire in ~250 ms while base 4 stay alive (10 s timeout).
+        bool retired_to_base = false;
+        for (int i = 0; i < 120; ++i) {
+            if (ga::dstorage_active_worker_count() <= 4u) {
+                retired_to_base = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(retired_to_base);
+        CHECK(ga::dstorage_active_worker_count() >= 1u);
+
+        // Saturating runtime ceiling (4 guards + 4 base == 8) prevents burst beyond base 4.
+        {
+            os::ScopedRuntimeWasmThread g0, g1, g2, g3;
+            reset_probe(4);
+            for (int i = 0; i < 6; ++i) {
+                enqueue_plain(static_cast<uint64_t>(i) * kStride, kReqLen, dsts[i]);
+            }
+            vcall(queue, 4, {status, 7});
+            vcall(queue, 6, {});
+            CHECK(wait_status(status, 7));
+            CHECK(ga::dstorage_active_worker_count() <= 4u);
+            CHECK(max_in_flight <= 4);
+        }
+        for (int i = 0; i < 6; ++i) {
+            com::guest_free(dsts[i]);
+        }
+    }
+
+    vcall(queue, 8, {});
+    vcall(status, 2, {});
+    vcall(queue, 2, {});
+    vcall(file, 3, {});
+    vcall(file, 2, {});
+    vcall(factory, 2, {});
+    com::guest_free(status_out);
+    com::guest_free(queue_out);
+    com::guest_free(qdesc_va);
+    com::guest_free(file_out);
+    com::guest_free(path_va);
+    com::guest_free(iid_status);
+    com::guest_free(iid_queue);
+    com::guest_free(iid_file);
+    com::guest_free(iid_factory);
+    com::guest_free(factory_out);
+    win32::set_httpfs_client(nullptr);
+    ga::reset_xbox_scarlett_guest();
+    os::scarlett::reset_dstorage_for_testing();
+    com::reset_com_bridge();
+    win32::set_vmem_arena(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -3940,6 +4385,7 @@ int main() {
     test_program_boot_streaming_pgim_with_stat();
     test_wasm_boot_bcpack_tables();
     test_runtime_diagnostics_json_gpu_sections();
+    test_dstorage_scope_d_subranges_coalescing_burst_and_adler32();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);

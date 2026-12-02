@@ -30,11 +30,12 @@ inline constexpr uint32_t kDefaultWasmWgpuFeatures =
     gpu::pso::WgpuFeature::Bgra8UnormStorage |
     gpu::pso::WgpuFeature::Float32Filterable;
 // DirectStorage worker thread bounds and browser default (#2419, #663).
-// 4 workers matches xbox_scarlett_guest.cpp's __EMSCRIPTEN__ kMaxWorkers cap, driving 4 of 8
-// HTTPFS mailbox lanes concurrently within Chrome's 48/64 pthread budget while idle-retiring to 0.
+// Base default is 4 workers (matching Chrome's steady-state budget) with budget-gated burst up to
+// 6 workers under __EMSCRIPTEN__ (driving 6 of 8 HTTPFS mailbox lanes concurrently when live guest
+// + runtime thread headroom safely stays below Chrome's 64-pthread ceiling).
 inline constexpr uint32_t kMinDStorageWorkerThreads = 1;
 #ifdef __EMSCRIPTEN__
-inline constexpr uint32_t kMaxDStorageWorkerThreads = 4;
+inline constexpr uint32_t kMaxDStorageWorkerThreads = 6;
 #else
 inline constexpr uint32_t kMaxDStorageWorkerThreads = 16;
 #endif
