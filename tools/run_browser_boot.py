@@ -2849,6 +2849,12 @@ class CdpClient:
         self._next_id = 1
         self._events: list[dict[str, Any]] = []
         self._closed = False
+        self._closed_locally = False
+
+    @property
+    def connection_lost(self) -> bool:
+        """True once the peer closed the socket (a crashed/closed page target) without close() being called."""
+        return self._closed and not self._closed_locally
 
     def connect(self) -> None:
         parsed = urlsplit(self.ws_url)
@@ -2911,6 +2917,7 @@ class CdpClient:
     def close(self) -> None:
         sock = self._sock
         self._sock = None
+        self._closed_locally = True
         if sock is None:
             return
         if not self._closed:
@@ -3077,6 +3084,87 @@ def wait_for_cdp_page_ws(
                 last_error = str(exc)
         time.sleep(0.15)
     raise RunnerError(f"Chrome CDP endpoint did not become ready within {timeout_s:.1f}s ({sanitize_text(last_error)})")
+
+
+# CDP events that mean the page's renderer is gone. Inspector.targetCrashed is the usual one (needs
+# Inspector.enable); Inspector.detached ("Render process gone.") and the Target.* pair cover the cases
+# where it never arrives.
+_CDP_CRASH_EVENTS = frozenset(
+    {"Inspector.targetCrashed", "Inspector.detached", "Target.targetCrashed", "Target.detachedFromTarget"}
+)
+_CDP_DETACH_BENIGN_REASONS = ("canceled_by_user", "replaced_with_devtools")
+
+
+def _cdp_crash_reason(method: str, params: Mapping[str, Any]) -> str | None:
+    """Human message when the event means the target crashed/vanished, None when it is benign."""
+    if method == "Inspector.targetCrashed":
+        return "browser target crashed"
+    if method == "Target.targetCrashed":
+        status = sanitize_text(str(params.get("status") or "crashed"))
+        return f"browser target crashed ({status})"
+    reason = str(params.get("reason") or "")
+    if method == "Inspector.detached":
+        if reason.lower().replace(" ", "_") in _CDP_DETACH_BENIGN_REASONS:
+            return None
+        return f"DevTools detached from the page ({sanitize_text(reason) or 'no reason'}): renderer gone"
+    if method == "Target.detachedFromTarget":
+        return "DevTools detached from the page target: renderer gone"
+    return None
+
+# Crash-dump fallback: a renderer/GPU process crash is not always visible over the page's DevTools
+# session (the socket can just close, or Inspector.targetCrashed never arrives), but Crashpad always
+# leaves a *.dmp behind. Scan the run's own crash dirs for dumps that did not exist before launch.
+CRASH_DUMP_SUFFIXES = (".dmp",)
+
+
+def crash_dump_dirs(chrome_args: Sequence[str], profile_dir: Path) -> list[Path]:
+    """Directories where Chrome's Crashpad writes this run's reports.
+
+    The profile's own `Crashpad/reports` (private to the run) plus an explicit `--crash-dumps-dir`
+    (also its `reports` subdirectory, where Crashpad keeps them when it owns the database).
+    """
+    bases: list[Path] = [Path(profile_dir) / "Crashpad"]
+    args_list = [str(a) for a in chrome_args]
+    for i, arg in enumerate(args_list):
+        value: str | None = None
+        if arg.startswith("--crash-dumps-dir="):
+            value = arg.split("=", 1)[1]
+        elif arg == "--crash-dumps-dir" and i + 1 < len(args_list):
+            value = args_list[i + 1]
+        if value:
+            bases.append(Path(value))
+    dirs: list[Path] = []
+    for base in bases:
+        for cand in (base, base / "reports"):
+            if cand not in dirs:
+                dirs.append(cand)
+    return dirs
+
+
+def snapshot_crash_dumps(dirs: Sequence[Path]) -> dict[str, tuple[int, int]]:
+    """Maps each existing dump file to (mtime_ns, size)."""
+    out: dict[str, tuple[int, int]] = {}
+    for d in dirs:
+        try:
+            entries = list(Path(d).iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            if p.suffix.lower() not in CRASH_DUMP_SUFFIXES:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if p.is_file():
+                out[str(p)] = (st.st_mtime_ns, st.st_size)
+    return out
+
+
+def find_new_crash_dumps(dirs: Sequence[Path], baseline: Mapping[str, tuple[int, int]]) -> list[str]:
+    """File names of dumps written (or rewritten) since `baseline`, sorted."""
+    now = snapshot_crash_dumps(dirs)
+    return sorted(Path(p).name for p, sig in now.items() if baseline.get(p) != sig)
 
 
 # ---------------------------------------------------------------------------
@@ -6434,6 +6522,8 @@ def run_browser_session(
     stale_dump_warning: str | None = None
     server_proc: Any = None
     chrome_proc: Any = None
+    crash_dirs: list[Path] = []
+    crash_dump_baseline: dict[str, tuple[int, int]] = {}
     proc_guard = ProcessTreeGuard()
     chrome_guard = ProcessTreeGuard()
     host_memory_sampler: Any = None
@@ -6564,6 +6654,8 @@ def run_browser_session(
             wait_for_chrome_profile_unlocked(profile_dir, timeout_s=10.0)
         chrome_log_fh = chrome_log_path.open("wb")
         boot_log_fh = boot_log_path.open("w", encoding="utf-8")
+        crash_dirs = crash_dump_dirs(chrome_cmd, profile_dir)
+        crash_dump_baseline = snapshot_crash_dumps(crash_dirs)
         chrome_proc = popen_fn(
             chrome_cmd,
             cwd=repo,
@@ -6802,11 +6894,14 @@ def run_browser_session(
                     adapter = extract_gpu_adapter_from_line(entry_line)
                     if adapter is not None:
                         result.gpu_adapter = adapter
-                elif method == "Inspector.targetCrashed":
+                elif method in _CDP_CRASH_EVENTS:
+                    reason = _cdp_crash_reason(method, params)
+                    if reason is None:
+                        continue
                     result.crashed = True
                     result.status = "error"
-                    result.message = "browser target crashed"
-                    write_boot_log_line(f"[{now_s:7.2f}s] [pageerror] browser target crashed")
+                    result.message = reason
+                    write_boot_log_line(f"[{now_s:7.2f}s] [pageerror] {reason}")
 
         def evaluate_probe() -> dict[str, Any]:
             assert cdp is not None
@@ -6831,6 +6926,16 @@ def run_browser_session(
             now = time.monotonic()
             sleep_for = min(0.15, max(0.0, end_time - now))
             process_events(cdp.drain_events(timeout=sleep_for))
+            if not result.crashed and getattr(cdp, "connection_lost", False):
+                # The page target went away under us (renderer crash/OOM, no Inspector event): from here
+                # drain_events() would return nothing forever and the run would end as "ok".
+                result.crashed = True
+                result.status = "error"
+                result.message = "page DevTools connection closed while Chrome was still running (renderer gone)"
+                write_boot_log_line(
+                    f"[{max(0.0, time.monotonic() - nav_start):7.2f}s] [pageerror] {result.message}"
+                )
+                break
             now = time.monotonic()
             elapsed_now_s = max(0.0, now - nav_start)
 
@@ -7071,6 +7176,19 @@ def run_browser_session(
             except Exception:
                 pass
         _close_chrome_gracefully_and_reap(cdp, chrome_proc, chrome_guard)
+        # Crashpad writes its dump a moment after the crash and finishes with the browser: only now is
+        # the dump dir complete. A crash that never showed up over CDP still must not read as "ok".
+        if crash_dirs:
+            new_dumps = find_new_crash_dumps(crash_dirs, crash_dump_baseline)
+            if new_dumps:
+                note = f"Chrome wrote {len(new_dumps)} new crash dump(s) during the run: {', '.join(new_dumps[:5])}"
+                result.warnings.append(note)
+                if not result.crashed:
+                    result.crashed = True
+                    result.ok = False
+                    result.exit_code = 1
+                    result.status = "error"
+                    result.message = note
         terminate_process(server_proc)
         proc_guard.close()
         if effective_dump_pipelines and effective_dump_dir is not None:

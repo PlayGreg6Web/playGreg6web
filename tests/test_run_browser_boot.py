@@ -1297,6 +1297,173 @@ class ServerAndCdpLifecycleTests(unittest.TestCase):
             self.assertEqual(res.status, "error")
             self.assertEqual(res.message, "browser target crashed")
 
+    def _run_crash_probe_session(self, cdp_cls, popen_fn=None, duration_s=0.5):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            run_dir = fx.build / "runs" / "crashx"
+            run_dir.mkdir(parents=True)
+
+            class FakeProc:
+                returncode = None
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self):
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    self.returncode = 0
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            return rbb.run_browser_session(
+                repo=fx.repo,
+                run_dir=run_dir,
+                chrome_path=fx.chrome,
+                port=0,
+                boot_dir=fx.boot_dir,
+                game_dir=None,
+                shaders_dir=None,
+                duration_s=duration_s,
+                headless=True,
+                smoke=True,
+                send_input=False,
+                capture_frames=False,
+                frame_interval_s=0.1,
+                encode_mp4=False,
+                popen_fn=popen_fn or (lambda cmd, **kwargs: FakeProc()),
+                cdp_factory=cdp_cls,
+                wait_server_fn=lambda *a, **k: {"status_code": 200, "coop": "same-origin", "coep": "require-corp"},
+                wait_cdp_fn=lambda *a, **k: "ws://127.0.0.1:9222/devtools/page/1",
+                which_fn=lambda name: None,
+            )
+
+    def _quiet_cdp(self, events=None, lost_after_drains=None):
+        class QuietCdp:
+            def __init__(self, ws_url: str) -> None:
+                self.drains = 0
+
+            def connect(self):
+                return None
+
+            def close(self):
+                return None
+
+            def send(self, method, params=None, timeout=None):
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": make_sample_probe(presents=1)}}
+                return {}
+
+            @property
+            def connection_lost(self):
+                return lost_after_drains is not None and self.drains >= lost_after_drains
+
+            def drain_events(self, timeout: float = 0.0):
+                self.drains += 1
+                if self.drains == 2 and events:
+                    return list(events)
+                return []
+
+        return QuietCdp
+
+    def test_run_browser_session_alternative_crash_events_mark_crashed(self):
+        for method, params, fragment in (
+            ("Inspector.detached", {"reason": "Render process gone."}, "Render process gone."),
+            ("Target.targetCrashed", {"targetId": "t", "status": "crashed", "errorCode": 1}, "crashed (crashed)"),
+            ("Target.detachedFromTarget", {"sessionId": "s"}, "detached from the page target"),
+        ):
+            with self.subTest(method=method):
+                res = self._run_crash_probe_session(self._quiet_cdp(events=[{"method": method, "params": params}]))
+                self.assertTrue(res.crashed)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.status, "error")
+                self.assertEqual(res.exit_code, 1)
+                self.assertIn(fragment, res.message)
+
+    def test_run_browser_session_ignores_user_cancelled_detach(self):
+        res = self._run_crash_probe_session(
+            self._quiet_cdp(events=[{"method": "Inspector.detached", "params": {"reason": "Canceled by user"}}])
+        )
+        self.assertFalse(res.crashed)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, "ok")
+
+    def test_run_browser_session_marks_closed_page_socket_crashed(self):
+        # No Inspector event at all: the page's websocket just closes while Chrome keeps running.
+        res = self._run_crash_probe_session(self._quiet_cdp(lost_after_drains=2), duration_s=5.0)
+        self.assertTrue(res.crashed)
+        self.assertEqual(res.status, "error")
+        self.assertFalse(res.ok)
+        self.assertIn("connection closed", res.message)
+        self.assertLess(res.elapsed_ms, 4000.0)
+
+    def test_run_browser_session_marks_new_crashpad_dump_crashed(self):
+        # The renderer dies without any CDP signal; only the Crashpad dump in the run's profile shows it.
+        class FakeProc:
+            returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
+            def kill(self):
+                self.returncode = -9
+
+        def popen(cmd, **kwargs):
+            for tok in cmd:
+                if isinstance(tok, str) and tok.startswith("--user-data-dir="):
+                    reports = Path(tok.split("=", 1)[1]) / "Crashpad" / "reports"
+                    reports.mkdir(parents=True, exist_ok=True)
+                    (reports / "abc123.dmp").write_bytes(b"MDMP")
+            return FakeProc()
+
+        res = self._run_crash_probe_session(self._quiet_cdp(), popen_fn=popen)
+        self.assertTrue(res.crashed)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.exit_code, 1)
+        self.assertIn("abc123.dmp", res.message)
+        self.assertTrue(any("crash dump" in w for w in res.warnings))
+
+    def test_crash_dump_scan_ignores_preexisting_dumps_and_reads_dumps_dir_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile = root / "profile"
+            shared = root / "dumps"
+            (shared / "reports").mkdir(parents=True)
+            (profile / "Crashpad" / "reports").mkdir(parents=True)
+            old = shared / "old.dmp"
+            old.write_bytes(b"MDMP")
+            (shared / "notes.txt").write_text("not a dump")
+            dirs = rbb.crash_dump_dirs(["chrome", f"--crash-dumps-dir={shared}"], profile)
+            self.assertIn(profile / "Crashpad" / "reports", dirs)
+            self.assertIn(shared, dirs)
+            self.assertIn(shared / "reports", dirs)
+            dirs_split = rbb.crash_dump_dirs(["chrome", "--crash-dumps-dir", str(shared)], profile)
+            self.assertIn(shared, dirs_split)
+            baseline = rbb.snapshot_crash_dumps(dirs)
+            self.assertEqual(rbb.find_new_crash_dumps(dirs, baseline), [])
+            (shared / "reports" / "new.dmp").write_bytes(b"MDMP")
+            (profile / "Crashpad" / "reports" / "p.dmp").write_bytes(b"MDMP")
+            self.assertEqual(rbb.find_new_crash_dumps(dirs, baseline), ["new.dmp", "p.dmp"])
+
+    def test_cdp_client_connection_lost_only_when_peer_closed(self):
+        cdp = rbb.CdpClient("ws://127.0.0.1:1/x")
+        self.assertFalse(cdp.connection_lost)
+        cdp._closed = True  # what _read_exact/_recv_message set when the peer closes
+        self.assertTrue(cdp.connection_lost)
+        cdp2 = rbb.CdpClient("ws://127.0.0.1:1/x")
+        cdp2.close()
+        self.assertFalse(cdp2.connection_lost)
     def test_run_browser_session_cleans_up_on_keyboard_interrupt(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))
