@@ -17,7 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
 
-use super::isa_helpers::{CbvKey, ResourceKey, StorageDispatch, checked_sgpr_reg};
+use super::isa_helpers::{
+    CbvKey, ResourceKey, StorageDispatch, checked_sgpr_reg, checked_vgpr_reg,
+    mtbuf_load_components, mubuf_load_components, smem_load_dword_count,
+};
 use super::types::{CbvRefSource, WgslBindingSource};
 
 const MAX_USER_DATA_TGID_SGPR: u8 = 31;
@@ -157,44 +160,198 @@ fn is_tgid_mul_const(val: u32) -> bool {
     (2..=1024).contains(&val)
 }
 
+/// Bitmask used by RDNA2 (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`) to extract `wave_id_in_tg * 64`
+/// from the hardware-seeded `TG_SIZE` SGPR (`bits [11:6]`) before `v_mbcnt_lo_u32_b32`.
+const TG_SIZE_WAVE_ID_MASK: u32 = 0x0000_0FC0;
+
+#[inline]
+fn is_all_ones_src(src: u16, literal: Option<u32>) -> bool {
+    src == 193 || (src == 255 && literal == Some(u32::MAX))
+}
+
+/// Detect the hardware-seeded RDNA2 compute `TG_SIZE` SGPR (`COMPUTE_PGM_RSRC2.TG_SIZE_EN = 1`),
+/// which hardware places immediately after the enabled `TGID` SGPRs and encodes
+/// `(wave_id_in_tg << 6)` in bits `[11:6]` (`0x0FC0`), consumed by `v_mbcnt_lo_u32_b32 vdst, -1, sX`
+/// to reconstruct `SV_GroupIndex` (`#663`, `#2419`).
+pub(super) fn detect_compute_tg_size_sgpr(
+    active: &[Rdna2Instruction],
+    occupied_user_mask: u32,
+) -> Option<u8> {
+    let mut sgpr_entry_origin: [Option<u8>; 106] = [None; 106];
+    for r in 0..=MAX_USER_DATA_TGID_SGPR {
+        if !user_mask_contains(occupied_user_mask, r) {
+            sgpr_entry_origin[usize::from(r)] = Some(r);
+        }
+    }
+    let mut sgpr_tg_size_masked: [Option<u8>; 106] = [None; 106];
+
+    for inst in active {
+        if inst.truncated {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sop1 {
+                op, sdst, ssrc0, ..
+            } => {
+                if *sdst <= 105 {
+                    let dst = usize::from(*sdst);
+                    if *op == 0x03 && *ssrc0 <= 105 {
+                        let src = usize::from(*ssrc0);
+                        sgpr_entry_origin[dst] = sgpr_entry_origin[src];
+                        sgpr_tg_size_masked[dst] = sgpr_tg_size_masked[src];
+                    } else if !matches!(*op, 0x20 | 0x22) {
+                        sgpr_entry_origin[dst] = None;
+                        sgpr_tg_size_masked[dst] = None;
+                    }
+                }
+            }
+            Rdna2Detail::Sopk { op, sdst, .. } => {
+                if *sdst <= 105 && !matches!(*op, 0x03..=0x0E | 0x12 | 0x13 | 0x17..=0x1A) {
+                    let dst = usize::from(*sdst);
+                    sgpr_entry_origin[dst] = None;
+                    sgpr_tg_size_masked[dst] = None;
+                }
+            }
+            Rdna2Detail::Sop2 {
+                op,
+                sdst,
+                ssrc0,
+                ssrc1,
+                literal,
+            } => {
+                if *sdst <= 105 {
+                    let dst = usize::from(*sdst);
+                    let mut next_masked = None;
+                    if *op == 0x0E {
+                        // s_and_b32 sdst, sEntry, 0x00000fc0
+                        if *ssrc0 <= 105
+                            && decode_small_const_u32(u16::from(*ssrc1), *literal)
+                                == Some(TG_SIZE_WAVE_ID_MASK)
+                        {
+                            next_masked = sgpr_entry_origin[usize::from(*ssrc0)];
+                        } else if *ssrc1 <= 105
+                            && decode_small_const_u32(u16::from(*ssrc0), *literal)
+                                == Some(TG_SIZE_WAVE_ID_MASK)
+                        {
+                            next_masked = sgpr_entry_origin[usize::from(*ssrc1)];
+                        }
+                    }
+                    sgpr_entry_origin[dst] = None;
+                    sgpr_tg_size_masked[dst] = next_masked;
+                }
+            }
+            Rdna2Detail::Smem { op, sdata, .. } => {
+                if let Some(count) = smem_load_dword_count(*op) {
+                    for k in 0..count {
+                        if let Some(r) = checked_sgpr_reg(*sdata, k) {
+                            sgpr_entry_origin[usize::from(r)] = None;
+                            sgpr_tg_size_masked[usize::from(r)] = None;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Vop1 { op, vdst, .. } if *op == 0x02 => {
+                let sd = *vdst & 0x7F;
+                if sd <= 105 {
+                    sgpr_entry_origin[usize::from(sd)] = None;
+                    sgpr_tg_size_masked[usize::from(sd)] = None;
+                }
+            }
+            Rdna2Detail::Vop3 {
+                op,
+                vdst,
+                src0,
+                src1,
+                literal,
+                ..
+            } => {
+                if *op == 0x365
+                    && is_all_ones_src(*src0, *literal)
+                    && *src1 <= 105
+                    && let Some(tg_size_reg) = sgpr_tg_size_masked[usize::from(*src1)]
+                {
+                    return Some(tg_size_reg);
+                }
+                if matches!(*op, 0x182 | 0x360) {
+                    let sd = *vdst & 0x7F;
+                    if sd <= 105 {
+                        sgpr_entry_origin[usize::from(sd)] = None;
+                        sgpr_tg_size_masked[usize::from(sd)] = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Detect an entry-live SGPR `sN` (`N <= 31`, read-before-written, not an occupied descriptor
 /// user SGPR) used in a compute global-thread-ID expression combining scaled `sN` with `local_id.x`
-/// (`v0`), such as `(sN << shift) + v0`, `(sN << shift) | v0`, or `(sN * wg_x) + v0`.
+/// (`v0`), such as:
+/// - Tier 1 (direct): `(sN << shift) + v0`, `(sN << shift) | v0`, `(sN * K) + v0`, masked sub-tile
+///   expressions like `((sN << 3) & 8) + v0`, or swizzled sub-tile `((sN & 3) << 3) + (tile_x + v0)`.
+/// - Tier 2 (indirect tile-table / swizzled local-ID fallback, only used when Tier 1 finds no
+///   direct match): per-workgroup tile buffer lookup indexed by `sN` (`buffer_load_format_x` or
+///   `s_buffer_load_dword*` with `soffset = sN << shift`) whose loaded tile coordinate is scaled
+///   and combined with `local_id` (`v0` / `v1` / `v_mbcnt` `SV_GroupIndex`), or scaled `sN`
+///   combined with Morton-unswizzled `local_id`.
 fn detect_compute_tgid_x_sgpr(
     active: &[Rdna2Instruction],
     read_before_write_sgprs: &BTreeSet<u8>,
     occupied_user_mask: u32,
+    tg_size_sgpr: Option<u8>,
 ) -> Option<u8> {
     let mut sgpr_entry_origin: [Option<u8>; 106] = [None; 106];
     for &r in read_before_write_sgprs {
-        if r <= MAX_USER_DATA_TGID_SGPR && !user_mask_contains(occupied_user_mask, r) {
+        if r <= MAX_USER_DATA_TGID_SGPR
+            && !user_mask_contains(occupied_user_mask, r)
+            && tg_size_sgpr != Some(r)
+        {
             sgpr_entry_origin[usize::from(r)] = Some(r);
         }
     }
     let mut sgpr_scaled_from: [Option<u8>; 106] = [None; 106];
+    let mut vgpr_entry_origin: [Option<u8>; 256] = [None; 256];
     let mut vgpr_scaled_from: [Option<u8>; 256] = [None; 256];
     let mut vgpr_is_v0: [bool; 256] = [false; 256];
     vgpr_is_v0[0] = true;
 
-    let resolve_entry_sgpr = |src: u16, entry: &[Option<u8>; 106]| -> Option<u8> {
+    // Tier 2 state: indirect workgroup tile-table lookups (`buf[TGID.x]`) and swizzled local IDs.
+    let mut sgpr_tile_from: [Option<u8>; 106] = [None; 106];
+    let mut sgpr_tile_scaled_from: [Option<u8>; 106] = [None; 106];
+    let mut vgpr_tile_from: [Option<u8>; 256] = [None; 256];
+    let mut vgpr_has_local_id: [bool; 256] = [false; 256];
+    vgpr_has_local_id[0] = true;
+    vgpr_has_local_id[1] = true;
+    let mut tier2_candidate: Option<u8> = None;
+
+    let resolve_sgpr = |src: u16, arr: &[Option<u8>; 106]| -> Option<u8> {
         if src <= 105 {
-            entry[usize::from(src)]
+            arr[usize::from(src)]
         } else {
             None
         }
     };
-    let resolve_scaled =
-        |src: u16, s_scaled: &[Option<u8>; 106], v_scaled: &[Option<u8>; 256]| -> Option<u8> {
+    let resolve_vgpr = |src: u16, arr: &[Option<u8>; 256]| -> Option<u8> {
+        if (256..=511).contains(&src) {
+            arr[usize::from(src - 256)]
+        } else {
+            None
+        }
+    };
+    let resolve_both =
+        |src: u16, s_arr: &[Option<u8>; 106], v_arr: &[Option<u8>; 256]| -> Option<u8> {
             if src <= 105 {
-                s_scaled[usize::from(src)]
+                s_arr[usize::from(src)]
             } else if (256..=511).contains(&src) {
-                v_scaled[usize::from(src - 256)]
+                v_arr[usize::from(src - 256)]
             } else {
                 None
             }
         };
-    let is_local_id_x = |src: u16, v_is_v0: &[bool; 256]| -> bool {
-        (256..=511).contains(&src) && v_is_v0[usize::from(src - 256)]
+    let is_vgpr_flag = |src: u16, flags: &[bool; 256]| -> bool {
+        (256..=511).contains(&src) && flags[usize::from(src - 256)]
     };
 
     for inst in active {
@@ -212,9 +369,13 @@ fn detect_compute_tgid_x_sgpr(
                         let src = usize::from(*ssrc0);
                         sgpr_entry_origin[dst] = sgpr_entry_origin[src];
                         sgpr_scaled_from[dst] = sgpr_scaled_from[src];
+                        sgpr_tile_from[dst] = sgpr_tile_from[src];
+                        sgpr_tile_scaled_from[dst] = sgpr_tile_scaled_from[src];
                     } else if !matches!(*op, 0x20 | 0x22) {
                         sgpr_entry_origin[dst] = None;
                         sgpr_scaled_from[dst] = None;
+                        sgpr_tile_from[dst] = None;
+                        sgpr_tile_scaled_from[dst] = None;
                     }
                 }
             }
@@ -227,10 +388,14 @@ fn detect_compute_tgid_x_sgpr(
                     if *op == 0x10 && imm > 0 && is_tgid_mul_const(imm as u32) {
                         // s_mulk_i32 sdst, K
                         sgpr_scaled_from[dst] = sgpr_entry_origin[dst];
+                        sgpr_tile_scaled_from[dst] = sgpr_tile_from[dst];
                         sgpr_entry_origin[dst] = None;
+                        sgpr_tile_from[dst] = None;
                     } else {
                         sgpr_entry_origin[dst] = None;
                         sgpr_scaled_from[dst] = None;
+                        sgpr_tile_from[dst] = None;
+                        sgpr_tile_scaled_from[dst] = None;
                     }
                 }
             }
@@ -243,46 +408,197 @@ fn detect_compute_tgid_x_sgpr(
             } => {
                 if *sdst <= 105 {
                     let dst = usize::from(*sdst);
+                    let s0 = u16::from(*ssrc0);
+                    let s1 = u16::from(*ssrc1);
+                    let e0 = resolve_sgpr(s0, &sgpr_entry_origin);
+                    let e1 = resolve_sgpr(s1, &sgpr_entry_origin);
+                    let sc0 = resolve_sgpr(s0, &sgpr_scaled_from);
+                    let sc1 = resolve_sgpr(s1, &sgpr_scaled_from);
+                    let t0 = resolve_sgpr(s0, &sgpr_tile_from);
+                    let t1 = resolve_sgpr(s1, &sgpr_tile_from);
+                    let ts0 = resolve_sgpr(s0, &sgpr_tile_scaled_from);
+                    let ts1 = resolve_sgpr(s1, &sgpr_tile_scaled_from);
+                    let c0 = decode_small_const_u32(s0, *literal);
+                    let c1 = decode_small_const_u32(s1, *literal);
+
+                    let mut next_entry = None;
                     let mut next_scaled = None;
+                    let mut next_tile = None;
+                    let mut next_tile_scaled = None;
+
                     match *op {
                         0x1E => {
                             // s_lshl_b32 sdst, ssrc0, shift
-                            if let (Some(base), Some(sh)) = (
-                                resolve_entry_sgpr(u16::from(*ssrc0), &sgpr_entry_origin),
-                                decode_small_const_u32(u16::from(*ssrc1), *literal),
-                            ) && is_tgid_shift_const(sh)
+                            if let Some(sh) = c1
+                                && is_tgid_shift_const(sh)
                             {
-                                next_scaled = Some(base);
+                                next_scaled = e0;
+                                next_tile_scaled = t0;
+                            }
+                        }
+                        0x20 => {
+                            // s_lshr_b32 sdst, ssrc0, shift_or_scc
+                            if c1.is_some_and(is_tgid_shift_const) || s1 == 253 {
+                                next_entry = e0;
+                                next_tile = t0;
+                            }
+                        }
+                        0x0E => {
+                            // s_and_b32 sdst, ssrc0, ssrc1
+                            let is_tg_size_mask = c0 == Some(TG_SIZE_WAVE_ID_MASK)
+                                || c1 == Some(TG_SIZE_WAVE_ID_MASK);
+                            if !is_tg_size_mask {
+                                if sc0.is_some() && c1.is_some_and(|m| m != 0) {
+                                    next_scaled = sc0;
+                                } else if sc1.is_some() && c0.is_some_and(|m| m != 0) {
+                                    next_scaled = sc1;
+                                } else if e0.is_some() && (e1.is_none() || e1 == e0) {
+                                    next_entry = e0;
+                                } else if e1.is_some() && e0.is_none() {
+                                    next_entry = e1;
+                                }
+                                if ts0.is_some() && c1.is_some_and(|m| m != 0) {
+                                    next_tile_scaled = ts0;
+                                } else if ts1.is_some() && c0.is_some_and(|m| m != 0) {
+                                    next_tile_scaled = ts1;
+                                } else if t0.is_some() && (t1.is_none() || t1 == t0) {
+                                    next_tile = t0;
+                                } else if t1.is_some() && t0.is_none() {
+                                    next_tile = t1;
+                                }
+                            }
+                        }
+                        0x0A => {
+                            // s_cselect_b32 sdst, ssrc0, ssrc1
+                            if e0.is_some() && (e0 == e1 || s1 == 128) {
+                                next_entry = e0;
+                            } else if e1.is_some() && s0 == 128 {
+                                next_entry = e1;
+                            }
+                            if t0.is_some() && (t0 == t1 || s1 == 128) {
+                                next_tile = t0;
+                            } else if t1.is_some() && s0 == 128 {
+                                next_tile = t1;
                             }
                         }
                         0x26 => {
                             // s_mul_i32 sdst, ssrc0, ssrc1
-                            if let (Some(base), Some(k)) = (
-                                resolve_entry_sgpr(u16::from(*ssrc0), &sgpr_entry_origin),
-                                decode_small_const_u32(u16::from(*ssrc1), *literal),
-                            ) && is_tgid_mul_const(k)
+                            if let Some(k) = c1
+                                && is_tgid_mul_const(k)
                             {
-                                next_scaled = Some(base);
-                            } else if let (Some(base), Some(k)) = (
-                                resolve_entry_sgpr(u16::from(*ssrc1), &sgpr_entry_origin),
-                                decode_small_const_u32(u16::from(*ssrc0), *literal),
-                            ) && is_tgid_mul_const(k)
+                                next_scaled = e0;
+                                next_tile_scaled = t0;
+                            } else if let Some(k) = c0
+                                && is_tgid_mul_const(k)
                             {
-                                next_scaled = Some(base);
+                                next_scaled = e1;
+                                next_tile_scaled = t1;
+                            } else if t0.is_some() && (t1.is_none() || t1 == t0) {
+                                next_tile = t0;
+                            } else if t1.is_some() && t0.is_none() {
+                                next_tile = t1;
+                            }
+                        }
+                        0x35 => {
+                            // s_mul_hi_u32 (used in tile_idx / grid_width reciprocal divmod)
+                            if t0.is_some() && (t1.is_none() || t1 == t0) {
+                                next_tile = t0;
+                            } else if t1.is_some() && t0.is_none() {
+                                next_tile = t1;
+                            }
+                        }
+                        0x00..=0x03 => {
+                            // s_add_u32 / s_sub_u32 / s_add_i32 / s_sub_i32 (divmod remainder or tile offset)
+                            if ts0.is_some() && ts1.is_none() {
+                                next_tile_scaled = ts0;
+                            } else if ts1.is_some() && ts0.is_none() {
+                                next_tile_scaled = ts1;
+                            } else if t0.is_some() && (t1.is_none() || t1 == t0) {
+                                next_tile = t0;
+                            } else if t1.is_some() && t0.is_none() {
+                                next_tile = t1;
                             }
                         }
                         _ => {}
                     }
-                    sgpr_entry_origin[dst] = None;
+                    sgpr_entry_origin[dst] = next_entry;
                     sgpr_scaled_from[dst] = next_scaled;
+                    sgpr_tile_from[dst] = next_tile;
+                    sgpr_tile_scaled_from[dst] = next_tile_scaled;
                 }
             }
-            Rdna2Detail::Smem { op, sdata, .. } => {
-                if let Some(count) = super::isa_helpers::smem_load_dword_count(*op) {
+            Rdna2Detail::Smem {
+                op, sdata, soffset, ..
+            } => {
+                if let Some(count) = smem_load_dword_count(*op) {
+                    let loaded_tile_from = if *soffset != 0x7D {
+                        let off = u16::from(*soffset);
+                        resolve_sgpr(off, &sgpr_scaled_from)
+                            .or_else(|| resolve_sgpr(off, &sgpr_entry_origin))
+                    } else {
+                        None
+                    };
                     for k in 0..count {
                         if let Some(r) = checked_sgpr_reg(*sdata, k) {
-                            sgpr_entry_origin[usize::from(r)] = None;
-                            sgpr_scaled_from[usize::from(r)] = None;
+                            let idx = usize::from(r);
+                            sgpr_entry_origin[idx] = None;
+                            sgpr_scaled_from[idx] = None;
+                            sgpr_tile_from[idx] = loaded_tile_from;
+                            sgpr_tile_scaled_from[idx] = None;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mubuf {
+                op,
+                idxen,
+                offen,
+                vaddr,
+                vdata,
+                ..
+            } => {
+                if let Some(comps) = mubuf_load_components(*op) {
+                    let loaded_tile_from = if *idxen || *offen {
+                        vgpr_entry_origin[usize::from(*vaddr)]
+                            .or_else(|| vgpr_scaled_from[usize::from(*vaddr)])
+                    } else {
+                        None
+                    };
+                    for d in 0..comps {
+                        if let Some(v) = checked_vgpr_reg(*vdata, d) {
+                            let idx = usize::from(v);
+                            vgpr_entry_origin[idx] = None;
+                            vgpr_scaled_from[idx] = None;
+                            vgpr_is_v0[idx] = false;
+                            vgpr_tile_from[idx] = loaded_tile_from;
+                            vgpr_has_local_id[idx] = false;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mtbuf {
+                op,
+                idxen,
+                offen,
+                vaddr,
+                vdata,
+                ..
+            } => {
+                if let Some(comps) = mtbuf_load_components(*op) {
+                    let loaded_tile_from = if *idxen || *offen {
+                        vgpr_entry_origin[usize::from(*vaddr)]
+                            .or_else(|| vgpr_scaled_from[usize::from(*vaddr)])
+                    } else {
+                        None
+                    };
+                    for d in 0..comps {
+                        if let Some(v) = checked_vgpr_reg(*vdata, d) {
+                            let idx = usize::from(v);
+                            vgpr_entry_origin[idx] = None;
+                            vgpr_scaled_from[idx] = None;
+                            vgpr_is_v0[idx] = false;
+                            vgpr_tile_from[idx] = loaded_tile_from;
+                            vgpr_has_local_id[idx] = false;
                         }
                     }
                 }
@@ -291,19 +607,30 @@ fn detect_compute_tgid_x_sgpr(
                 if *op == 0x01 {
                     // v_mov_b32
                     let dst = usize::from(*vdst);
-                    vgpr_is_v0[dst] = is_local_id_x(*src0, &vgpr_is_v0);
+                    vgpr_is_v0[dst] = is_vgpr_flag(*src0, &vgpr_is_v0);
+                    vgpr_has_local_id[dst] = is_vgpr_flag(*src0, &vgpr_has_local_id);
+                    vgpr_entry_origin[dst] =
+                        resolve_both(*src0, &sgpr_entry_origin, &vgpr_entry_origin);
                     vgpr_scaled_from[dst] =
-                        resolve_scaled(*src0, &sgpr_scaled_from, &vgpr_scaled_from);
+                        resolve_both(*src0, &sgpr_scaled_from, &vgpr_scaled_from);
+                    vgpr_tile_from[dst] = resolve_both(*src0, &sgpr_tile_from, &vgpr_tile_from);
                 } else if *op == 0x02 {
+                    // v_readfirstlane_b32 sdst, vsrc0
                     let sd = *vdst & 0x7F;
                     if sd <= 105 {
-                        sgpr_entry_origin[usize::from(sd)] = None;
-                        sgpr_scaled_from[usize::from(sd)] = None;
+                        let dst = usize::from(sd);
+                        sgpr_entry_origin[dst] = None;
+                        sgpr_scaled_from[dst] = None;
+                        sgpr_tile_from[dst] = resolve_vgpr(*src0, &vgpr_tile_from);
+                        sgpr_tile_scaled_from[dst] = None;
                     }
                 } else if !matches!(*op, 0x00 | 0x1B | 0x41) {
                     let dst = usize::from(*vdst);
                     vgpr_is_v0[dst] = false;
+                    vgpr_has_local_id[dst] = false;
+                    vgpr_entry_origin[dst] = None;
                     vgpr_scaled_from[dst] = None;
+                    vgpr_tile_from[dst] = None;
                 }
             }
             Rdna2Detail::Vop2 {
@@ -317,34 +644,64 @@ fn detect_compute_tgid_x_sgpr(
                 let dst = usize::from(*vdst);
                 let mut next_scaled = None;
                 let mut next_is_v0 = false;
+                let mut next_has_local = false;
                 match *op {
                     0x25 | 0x1C => {
                         // v_add_nc_u32 (0x25) / v_or_b32 (0x1C): scaled_tgid + local_id.x
-                        if let Some(tgid) = resolve_scaled(*src0, &sgpr_scaled_from, &vgpr_scaled_from)
-                            && is_local_id_x(s1, &vgpr_is_v0)
+                        if let Some(tgid) =
+                            resolve_both(*src0, &sgpr_scaled_from, &vgpr_scaled_from)
+                            && is_vgpr_flag(s1, &vgpr_is_v0)
                         {
                             return Some(tgid);
                         }
-                        if let Some(tgid) = resolve_scaled(s1, &sgpr_scaled_from, &vgpr_scaled_from)
-                            && is_local_id_x(*src0, &vgpr_is_v0)
+                        if let Some(tgid) = resolve_both(s1, &sgpr_scaled_from, &vgpr_scaled_from)
+                            && is_vgpr_flag(*src0, &vgpr_is_v0)
                         {
                             return Some(tgid);
+                        }
+                        // Tier 2: scaled indirect tile-table coord + local_id (e.g. v_mbcnt).
+                        if tier2_candidate.is_none() {
+                            if let Some(tgid) = resolve_sgpr(*src0, &sgpr_tile_scaled_from)
+                                && is_vgpr_flag(s1, &vgpr_has_local_id)
+                            {
+                                tier2_candidate = Some(tgid);
+                            } else if let Some(tgid) = resolve_sgpr(s1, &sgpr_tile_scaled_from)
+                                && is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            {
+                                tier2_candidate = Some(tgid);
+                            }
+                        }
+                        // Preserve `local_id.x` through `v_add_nc_u32 vdst, tile_base, v0`
+                        // (e.g. `v_add_nc_u32 v3, sdwa, v0` before `v_lshl_add_u32 v4, s20, 3, v3`).
+                        if *op == 0x25
+                            && ((is_vgpr_flag(s1, &vgpr_is_v0)
+                                && resolve_sgpr(*src0, &sgpr_entry_origin).is_none())
+                                || (is_vgpr_flag(*src0, &vgpr_is_v0)
+                                    && resolve_sgpr(s1, &sgpr_entry_origin).is_none()))
+                        {
+                            next_is_v0 = true;
+                        }
+                        if is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(s1, &vgpr_has_local_id)
+                        {
+                            next_has_local = true;
                         }
                     }
                     0x1A => {
                         // v_lshlrev_b32 vdst, shift, sN
                         if let (Some(sh), Some(base)) = (
                             decode_small_const_u32(*src0, *literal),
-                            resolve_entry_sgpr(s1, &sgpr_entry_origin),
+                            resolve_sgpr(s1, &sgpr_entry_origin),
                         ) && is_tgid_shift_const(sh)
                         {
                             next_scaled = Some(base);
                         }
+                        next_has_local = is_vgpr_flag(s1, &vgpr_has_local_id);
                     }
                     0x09 | 0x0B => {
                         // v_mul_i32_i24 / v_mul_u32_u24
                         if let (Some(base), Some(k)) = (
-                            resolve_entry_sgpr(*src0, &sgpr_entry_origin),
+                            resolve_sgpr(*src0, &sgpr_entry_origin),
                             decode_small_const_u32(s1, *literal),
                         ) && is_tgid_mul_const(k)
                         {
@@ -354,15 +711,24 @@ fn detect_compute_tgid_x_sgpr(
                     0x1B => {
                         // v_and_b32 vdst, mask, v0 (e.g. `v0 & 0x3ff` extracting local_id.x from packed v0)
                         if decode_small_const_u32(*src0, *literal).is_some()
-                            && is_local_id_x(s1, &vgpr_is_v0)
+                            && is_vgpr_flag(s1, &vgpr_is_v0)
                         {
                             next_is_v0 = true;
                         }
+                        next_has_local = is_vgpr_flag(s1, &vgpr_has_local_id);
+                    }
+                    0x12 | 0x16 | 0x26 => {
+                        // v_max_i32 / v_lshrrev_b32 / v_sub_nc_u32 (local-id divmod & unswizzle)
+                        next_has_local = is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(s1, &vgpr_has_local_id);
                     }
                     _ => {}
                 }
                 vgpr_is_v0[dst] = next_is_v0;
+                vgpr_has_local_id[dst] = next_has_local;
+                vgpr_entry_origin[dst] = None;
                 vgpr_scaled_from[dst] = next_scaled;
+                vgpr_tile_from[dst] = None;
             }
             Rdna2Detail::Vop3 {
                 op,
@@ -377,26 +743,52 @@ fn detect_compute_tgid_x_sgpr(
                     0x346 | 0x36F => {
                         // v_lshl_add_u32 (0x346) / v_lshl_or_b32 (0x36F): (src0 << src1) +/| src2
                         if let (Some(base), Some(sh)) = (
-                            resolve_entry_sgpr(*src0, &sgpr_entry_origin),
+                            resolve_sgpr(*src0, &sgpr_entry_origin),
                             decode_small_const_u32(*src1, *literal),
                         ) && is_tgid_shift_const(sh)
-                            && is_local_id_x(*src2, &vgpr_is_v0)
+                            && is_vgpr_flag(*src2, &vgpr_is_v0)
                         {
                             return Some(base);
                         }
+                        // Tier 2: (indirect_tile << shift) + v0  OR  (local_id_derived << shift) + scaled_tgid
+                        if tier2_candidate.is_none() {
+                            if let (Some(base), Some(sh)) = (
+                                resolve_sgpr(*src0, &sgpr_tile_from),
+                                decode_small_const_u32(*src1, *literal),
+                            ) && is_tgid_shift_const(sh)
+                                && is_vgpr_flag(*src2, &vgpr_has_local_id)
+                            {
+                                tier2_candidate = Some(base);
+                            } else if *op == 0x346
+                                && is_vgpr_flag(*src0, &vgpr_has_local_id)
+                                && decode_small_const_u32(*src1, *literal)
+                                    .is_some_and(is_tgid_shift_const)
+                                && let Some(base) = resolve_sgpr(*src2, &sgpr_scaled_from)
+                            {
+                                tier2_candidate = Some(base);
+                            }
+                        }
+                        let dst = usize::from(*vdst);
+                        vgpr_is_v0[dst] = false;
+                        vgpr_has_local_id[dst] = is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(*src2, &vgpr_has_local_id);
+                        vgpr_entry_origin[dst] = None;
+                        vgpr_scaled_from[dst] = None;
+                        vgpr_tile_from[dst] = None;
+                        continue;
                     }
                     0x142 | 0x143 | 0x340 => {
                         // v_mad_i32_i24 (0x142) / v_mad_u32_u24 (0x143) / v_mad_u16 (0x340)
-                        if is_local_id_x(*src2, &vgpr_is_v0) {
+                        if is_vgpr_flag(*src2, &vgpr_is_v0) {
                             if let (Some(base), Some(k)) = (
-                                resolve_entry_sgpr(*src0, &sgpr_entry_origin),
+                                resolve_sgpr(*src0, &sgpr_entry_origin),
                                 decode_small_const_u32(*src1, *literal),
                             ) && is_tgid_mul_const(k)
                             {
                                 return Some(base);
                             }
                             if let (Some(base), Some(k)) = (
-                                resolve_entry_sgpr(*src1, &sgpr_entry_origin),
+                                resolve_sgpr(*src1, &sgpr_entry_origin),
                                 decode_small_const_u32(*src0, *literal),
                             ) && is_tgid_mul_const(k)
                             {
@@ -407,25 +799,51 @@ fn detect_compute_tgid_x_sgpr(
                     0x125 | 0x11C | 0x30F => {
                         // VOP3-promoted v_add_nc_u32 / v_or_b32 / v_add_co_u32
                         if let Some(tgid) =
-                            resolve_scaled(*src0, &sgpr_scaled_from, &vgpr_scaled_from)
-                            && is_local_id_x(*src1, &vgpr_is_v0)
+                            resolve_both(*src0, &sgpr_scaled_from, &vgpr_scaled_from)
+                            && is_vgpr_flag(*src1, &vgpr_is_v0)
                         {
                             return Some(tgid);
                         }
                         if let Some(tgid) =
-                            resolve_scaled(*src1, &sgpr_scaled_from, &vgpr_scaled_from)
-                            && is_local_id_x(*src0, &vgpr_is_v0)
+                            resolve_both(*src1, &sgpr_scaled_from, &vgpr_scaled_from)
+                            && is_vgpr_flag(*src0, &vgpr_is_v0)
                         {
                             return Some(tgid);
                         }
+                        if tier2_candidate.is_none() {
+                            if let Some(tgid) = resolve_sgpr(*src0, &sgpr_tile_scaled_from)
+                                && is_vgpr_flag(*src1, &vgpr_has_local_id)
+                            {
+                                tier2_candidate = Some(tgid);
+                            } else if let Some(tgid) = resolve_sgpr(*src1, &sgpr_tile_scaled_from)
+                                && is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            {
+                                tier2_candidate = Some(tgid);
+                            }
+                        }
+                        let dst = usize::from(*vdst);
+                        vgpr_is_v0[dst] = *op == 0x125
+                            && ((is_vgpr_flag(*src1, &vgpr_is_v0)
+                                && resolve_sgpr(*src0, &sgpr_entry_origin).is_none())
+                                || (is_vgpr_flag(*src0, &vgpr_is_v0)
+                                    && resolve_sgpr(*src1, &sgpr_entry_origin).is_none()));
+                        vgpr_has_local_id[dst] = is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(*src1, &vgpr_has_local_id);
+                        vgpr_entry_origin[dst] = None;
+                        vgpr_scaled_from[dst] = None;
+                        vgpr_tile_from[dst] = None;
+                        continue;
                     }
                     0x11A => {
                         // VOP3 v_lshlrev_b32 vdst, shift, sN
                         let dst = usize::from(*vdst);
                         vgpr_is_v0[dst] = false;
+                        vgpr_has_local_id[dst] = is_vgpr_flag(*src1, &vgpr_has_local_id);
+                        vgpr_entry_origin[dst] = None;
+                        vgpr_tile_from[dst] = None;
                         vgpr_scaled_from[dst] = if let (Some(sh), Some(base)) = (
                             decode_small_const_u32(*src0, *literal),
-                            resolve_entry_sgpr(*src1, &sgpr_entry_origin),
+                            resolve_sgpr(*src1, &sgpr_entry_origin),
                         ) && is_tgid_shift_const(sh)
                         {
                             Some(base)
@@ -434,18 +852,24 @@ fn detect_compute_tgid_x_sgpr(
                         };
                         continue;
                     }
-                    0x109 | 0x10B | 0x169 => {
-                        // VOP3 v_mul_i32_i24 / v_mul_u32_u24 / v_mul_lo_u32
+                    0x109 | 0x10B | 0x169 | 0x16A => {
+                        // VOP3 v_mul_i32_i24 / v_mul_u32_u24 / v_mul_lo_u32 / v_mul_hi_u32
                         let dst = usize::from(*vdst);
                         vgpr_is_v0[dst] = false;
-                        vgpr_scaled_from[dst] = if let (Some(base), Some(k)) = (
-                            resolve_entry_sgpr(*src0, &sgpr_entry_origin),
+                        vgpr_has_local_id[dst] = is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(*src1, &vgpr_has_local_id);
+                        vgpr_entry_origin[dst] = None;
+                        vgpr_tile_from[dst] = None;
+                        vgpr_scaled_from[dst] = if *op == 0x16A {
+                            None
+                        } else if let (Some(base), Some(k)) = (
+                            resolve_sgpr(*src0, &sgpr_entry_origin),
                             decode_small_const_u32(*src1, *literal),
                         ) && is_tgid_mul_const(k)
                         {
                             Some(base)
                         } else if let (Some(base), Some(k)) = (
-                            resolve_entry_sgpr(*src1, &sgpr_entry_origin),
+                            resolve_sgpr(*src1, &sgpr_entry_origin),
                             decode_small_const_u32(*src0, *literal),
                         ) && is_tgid_mul_const(k)
                         {
@@ -458,18 +882,51 @@ fn detect_compute_tgid_x_sgpr(
                     0x11B => {
                         // VOP3 v_and_b32 vdst, mask, v0
                         let dst = usize::from(*vdst);
+                        vgpr_entry_origin[dst] = None;
                         vgpr_scaled_from[dst] = None;
+                        vgpr_tile_from[dst] = None;
                         vgpr_is_v0[dst] = (decode_small_const_u32(*src0, *literal).is_some()
-                            && is_local_id_x(*src1, &vgpr_is_v0))
+                            && is_vgpr_flag(*src1, &vgpr_is_v0))
                             || (decode_small_const_u32(*src1, *literal).is_some()
-                                && is_local_id_x(*src0, &vgpr_is_v0));
+                                && is_vgpr_flag(*src0, &vgpr_is_v0));
+                        vgpr_has_local_id[dst] = is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(*src1, &vgpr_has_local_id);
+                        continue;
+                    }
+                    0x365 | 0x366 => {
+                        // v_mbcnt_lo_u32_b32 / v_mbcnt_hi_u32_b32: constructs SV_GroupIndex / lane ID.
+                        let dst = usize::from(*vdst);
+                        vgpr_is_v0[dst] = false;
+                        vgpr_has_local_id[dst] = true;
+                        vgpr_entry_origin[dst] = None;
+                        vgpr_scaled_from[dst] = None;
+                        vgpr_tile_from[dst] = None;
+                        continue;
+                    }
+                    0x148 | 0x158 | 0x371 => {
+                        // v_bfe_u32 / v_med3_i32 / v_and_or_b32 (Morton/tile local-ID unswizzle)
+                        let dst = usize::from(*vdst);
+                        vgpr_is_v0[dst] = false;
+                        vgpr_has_local_id[dst] = is_vgpr_flag(*src0, &vgpr_has_local_id)
+                            || is_vgpr_flag(*src1, &vgpr_has_local_id)
+                            || is_vgpr_flag(*src2, &vgpr_has_local_id);
+                        vgpr_entry_origin[dst] = None;
+                        vgpr_scaled_from[dst] = None;
+                        vgpr_tile_from[dst] = None;
                         continue;
                     }
                     0x182 | 0x360 => {
                         let sd = *vdst & 0x7F;
                         if sd <= 105 {
-                            sgpr_entry_origin[usize::from(sd)] = None;
-                            sgpr_scaled_from[usize::from(sd)] = None;
+                            let dst = usize::from(sd);
+                            sgpr_entry_origin[dst] = None;
+                            sgpr_scaled_from[dst] = None;
+                            sgpr_tile_from[dst] = if *op == 0x182 {
+                                resolve_vgpr(*src0, &vgpr_tile_from)
+                            } else {
+                                None
+                            };
+                            sgpr_tile_scaled_from[dst] = None;
                         }
                         continue;
                     }
@@ -478,14 +935,17 @@ fn detect_compute_tgid_x_sgpr(
                 if *op > 0xFF {
                     let dst = usize::from(*vdst);
                     vgpr_is_v0[dst] = false;
+                    vgpr_has_local_id[dst] = false;
+                    vgpr_entry_origin[dst] = None;
                     vgpr_scaled_from[dst] = None;
+                    vgpr_tile_from[dst] = None;
                 }
             }
             _ => {}
         }
     }
 
-    None
+    tier2_candidate
 }
 
 /// Infer the `(sgpr_reg, wg_id_component)` pairs to seed from `@builtin(workgroup_id)` in a
@@ -562,12 +1022,41 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     } else {
         Some((31 - occupied_user_mask.leading_zeros()) as u8)
     };
-    let detected_tgid_x =
-        detect_compute_tgid_x_sgpr(active, read_before_write_sgprs, occupied_user_mask);
+    let detected_tg_size = detect_compute_tg_size_sgpr(active, occupied_user_mask)
+        .filter(|&r| read_before_write_sgprs.contains(&r) && max_occupied.is_none_or(|m| r > m));
+    let detected_tgid_x = detect_compute_tgid_x_sgpr(
+        active,
+        read_before_write_sgprs,
+        occupied_user_mask,
+        detected_tg_size,
+    );
+
+    // When `TG_SIZE` (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`) is detected at `sT` without an explicit
+    // `TGID.x` match, walk backward across the contiguous live-on-entry non-occupied SGPRs
+    // immediately preceding `sT` (up to 3 for `TGID.{x,y,z}`).
+    let tg_size_inferred_tgid_x = detected_tg_size.and_then(|tg_size_reg| {
+        let mut base = None;
+        for back in 1..=3u8 {
+            let Some(cand) = tg_size_reg.checked_sub(back) else {
+                break;
+            };
+            if max_occupied.is_some_and(|m| cand <= m)
+                || user_mask_contains(occupied_user_mask, cand)
+                || !read_before_write_sgprs.contains(&cand)
+            {
+                break;
+            }
+            base = Some(cand);
+        }
+        base
+    });
 
     let wg_base = if let Some(tgid_x) = detected_tgid_x
         && max_occupied.is_none_or(|m| tgid_x > m)
+        && detected_tg_size.is_none_or(|ts| tgid_x < ts)
     {
+        tgid_x
+    } else if let Some(tgid_x) = tg_size_inferred_tgid_x {
         tgid_x
     } else if let Some(max_u) = max_occupied {
         let mut base = max_u.saturating_add(1);
@@ -580,6 +1069,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
             && !written_sgprs.contains(&base)
             && read_before_write_sgprs.contains(&(base + 1))
             && !user_mask_contains(occupied_user_mask, base + 1)
+            && detected_tg_size != Some(base + 1)
         {
             base += 1;
         }
@@ -591,12 +1081,16 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     let collect_seeded = |base: u8| -> Vec<(u8, u32)> {
         let mut out = Vec::with_capacity(3);
         for c in 0..3u8 {
-            if let Some(reg) = checked_sgpr_reg(base, c)
-                && sgprs.contains(&reg)
-                && read_before_write_sgprs.contains(&reg)
-                && !user_mask_contains(occupied_user_mask, reg)
-            {
-                out.push((reg, u32::from(c)));
+            if let Some(reg) = checked_sgpr_reg(base, c) {
+                if detected_tg_size.is_some_and(|ts| reg >= ts) {
+                    break;
+                }
+                if sgprs.contains(&reg)
+                    && read_before_write_sgprs.contains(&reg)
+                    && !user_mask_contains(occupied_user_mask, reg)
+                {
+                    out.push((reg, u32::from(c)));
+                }
             }
         }
         out

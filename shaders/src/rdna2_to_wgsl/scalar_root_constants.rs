@@ -26,6 +26,7 @@ use crate::rdna2::{
 };
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, Terminator, classify_exec_mask_op};
 
+use super::compute_tgid::detect_compute_tg_size_sgpr;
 use super::isa_helpers::{
     CbvKey, MAX_SGPR_INDEX, ResourceKey, StorageDispatch, TexDim, checked_descriptor_sgpr,
     checked_sgpr_reg, checked_vgpr_reg, mimg_addr_layout, mtbuf_load_components, mtbuf_storage_op,
@@ -1716,12 +1717,21 @@ pub(super) fn infer_scalar_root_const_blocks(
     let user_base = initial_user_sgpr_base(stage, is_mesh) as u8;
     let mut user_limit = initial_user_sgpr_limit(is_mesh) as u8;
 
-    // On RDNA2 non-mesh compute stages, all user-data SGPRs strictly precede `TGID.x` (`s(USER_SGPR)`).
-    if stage == ShaderStage::Compute
-        && !is_mesh
-        && let Some(min_tgid) = compute_seed_wg_sgprs.iter().map(|&(r, _)| r).min()
-    {
-        user_limit = user_limit.min(min_tgid);
+    // On RDNA2 non-mesh compute stages, all user-data SGPRs strictly precede `TGID.x` (`s(USER_SGPR)`)
+    // and any hardware-seeded `TG_SIZE` (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`) SGPR.
+    if stage == ShaderStage::Compute && !is_mesh {
+        if let Some(min_tgid) = compute_seed_wg_sgprs.iter().map(|&(r, _)| r).min() {
+            user_limit = user_limit.min(min_tgid);
+        }
+        let mut smem_mask32: u32 = 0;
+        for &r in smem_rbw_base_sgprs {
+            if r < 32 {
+                smem_mask32 |= 1u32 << r;
+            }
+        }
+        if let Some(tg_size_sgpr) = detect_compute_tg_size_sgpr(active, smem_mask32) {
+            user_limit = user_limit.min(tg_size_sgpr);
+        }
     }
     if user_limit <= user_base {
         return Vec::new();

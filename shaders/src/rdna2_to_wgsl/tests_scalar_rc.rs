@@ -873,3 +873,161 @@ fn mesh_sm66_trailing_heap_sgpr_excludes_correlated_branch_scratch_s44_and_s47()
         "mesh SM 6.6 trailing heap ptr s23 must exclude correlated-branch scratch s44/s47 while preserving s21: {blocks:?}"
     );
 }
+
+#[test]
+fn compute_swizzled_and_masked_subtile_tgid_x_seeds_wg_id_and_excludes_root_constants() {
+    // Reproduces live Chrome Iter 5B compute clusters A & B (`0x9a531d94e1cba183`,
+    // `0x251f99d08e643727`, `0x1a89bf17dd23a373`, #663 / #2419):
+    //   s4, s5 = DescriptorTables 0 & 1
+    //   s6..s9 = unused 4-dword root constants (never read; s8..s9 overwritten as scratch)
+    //   s10    = hardware TGID.x (1D tiled dispatch)
+    //
+    // Case 1 (Cluster A): `s_lshl_b32 s18, s10, 3; s_and_b32 s18, s18, 8; v_add_nc_u32 v0, s18, v0`
+    let mut masked_words = Vec::new();
+    masked_words.push(enc_sop1(0x03, 8, 4));
+    masked_words.push(enc_sop1(0x03, 9, 128));
+    masked_words.push(enc_sop1(0x03, 16, 5));
+    masked_words.push(enc_sop1(0x03, 17, 128));
+    masked_words.extend_from_slice(&enc_smem(0x02, 20, 4, 0x7D, 0x00, false, false)); // table0 V# s[20:23]
+    masked_words.extend_from_slice(&enc_smem(0x02, 24, 8, 0x7D, 0x00, false, false)); // table1 V# s[24:27]
+    masked_words.push(enc_sop2(0x1E, 18, 10, 128 + 3)); // s_lshl_b32 s18, s10, 3
+    masked_words.push(enc_sop2(0x0E, 18, 18, 128 + 8)); // s_and_b32 s18, s18, 8
+    masked_words.push(enc_vop2(0x25, 0, 18, 0)); // v_add_nc_u32 v0, s18, v0
+    masked_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 0, 6, 0x80));
+    masked_words.push(enc_sopp(0x01, 0));
+
+    let masked_out = translate_as(&masked_words, Rdna2StageOverride::Compute);
+    assert!(masked_out.naga_validated, "WGSL:\n{}", masked_out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&masked_out.bindings),
+        Vec::<u32>::new(),
+        "masked sub-tile TGID.x s10 must NOT emit RootConstants: {:?}",
+        masked_out.bindings
+    );
+    assert!(
+        masked_out.wgsl.contains("wg_id.x"),
+        "masked sub-tile TGID.x s10 must bind to wg_id.x:\n{}",
+        masked_out.wgsl
+    );
+    assert_naga_wgsl_valid(&masked_out.wgsl);
+
+    // Case 2 (Cluster B): `s_and_b32 + s_cselect_b32 + s_and_b32` + `v_add_nc_u32 v3, v2, v0`
+    // followed by `v_lshl_add_u32 v4, s20, 3, v3` (sub-tile TGID.x at s11 with unused s6..s10).
+    let mut csel_words = Vec::new();
+    csel_words.push(enc_sop1(0x03, 8, 4));
+    csel_words.push(enc_sop1(0x03, 9, 128));
+    csel_words.extend_from_slice(&enc_smem(0x02, 24, 4, 0x7D, 0x00, false, false)); // table0 V# s[24:27]
+    csel_words.push(enc_sop1(0x03, 20, 128 + 1)); // mask reg s20 = 1
+    csel_words.push(enc_sop2(0x0E, 19, 11, 128 + 7)); // s_and_b32 s19, s11, 7
+    csel_words.push(enc_sop2(0x0E, 11, 11, 128 + 3)); // s_and_b32 s11, s11, 3
+    csel_words.push(enc_sop2(0x0A, 11, 128, 11)); // s_cselect_b32 s11, 0, s11
+    csel_words.push(enc_sop2(0x0E, 20, 11, 20)); // s_and_b32 s20, s11, s20
+    csel_words.push(enc_vop1(0x01, 2, 128 + 16)); // tile base v2 = 16
+    csel_words.push(enc_vop2(0x25, 3, 256 + 2, 0)); // v_add_nc_u32 v3, v2, v0
+    csel_words.extend_from_slice(&enc_vop3(0x346, 4, 20, 128 + 3, 256 + 3, false, 0, 0, 0)); // v_lshl_add_u32 v4, s20, 3, v3
+    csel_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 4, 4, 6, 0x80));
+    csel_words.push(enc_sopp(0x01, 0));
+
+    let csel_out = translate_as(&csel_words, Rdna2StageOverride::Compute);
+    assert!(csel_out.naga_validated, "WGSL:\n{}", csel_out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&csel_out.bindings),
+        Vec::<u32>::new(),
+        "cselect sub-tile TGID.x s11 must NOT emit RootConstants: {:?}",
+        csel_out.bindings
+    );
+    assert!(
+        csel_out.wgsl.contains("wg_id.x"),
+        "cselect sub-tile TGID.x s11 must bind to wg_id.x:\n{}",
+        csel_out.wgsl
+    );
+    assert_naga_wgsl_valid(&csel_out.wgsl);
+}
+
+#[test]
+fn compute_indirect_tile_buffer_tgid_x_seeds_wg_id_and_preserves_lower_root_constants() {
+    // Reproduces live Chrome Iter 5B compute cluster D (`0xc1514d933d2a1aed`, `0x4b34c739cf839d32`,
+    // `0x7aebc49685ba5971`, #663 / #2419):
+    //   s4, s5 = DescriptorTables 0 & 1
+    //   s6     = genuine 32-bit scalar root constant (MUST stay RootConstants { user_sgpr: 6 }!)
+    //   s7..s9 = unused root constant dwords
+    //   s10    = TGID.x indexing a per-workgroup tile buffer via `v_mov_b32 v2, s10;
+    //            buffer_load_format_x v2, v2, s[12:15], 0 idxen; v_readfirstlane_b32 s12, v2`
+    //            -> `v_lshl_add_u32 v4, s12, 3, v0`.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 8, 5));
+    words.push(enc_sop1(0x03, 9, 128));
+    words.push(enc_sop1(0x03, 16, 4));
+    words.push(enc_sop1(0x03, 17, 128));
+    words.extend_from_slice(&enc_smem(0x02, 12, 4, 0x7D, 0x00, false, false)); // tile buffer V# s[12:15]
+    words.extend_from_slice(&enc_smem(0x02, 24, 8, 0x7D, 0x00, false, false)); // output UAV V# s[24:27]
+    words.push(enc_vop1(0x01, 2, 10)); // v_mov_b32 v2, s10
+    words.extend_from_slice(&enc_mubuf(0x00, 0, 2, 2, 3, true)); // buffer_load_format_x v2, v2, s[12:15], 0 idxen
+    words.push(enc_vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+    words.push(enc_sop2(0x0E, 12, 12, 0xFF)); // s_and_b32 s12, s12, 0x000fffff
+    words.push(0x000F_FFFF);
+    words.extend_from_slice(&enc_vop3(0x346, 4, 12, 128 + 3, 256 + 0, false, 0, 0, 0)); // v_lshl_add_u32 v4, s12, 3, v0
+    words.push(enc_vop2(0x25, 5, 6, 4)); // genuine scalar root constant s6!
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 4, 5, 6, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&out.bindings),
+        vec![6],
+        "indirect tile-buffer TGID.x s10 must be excluded while preserving genuine RC s6: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.wgsl.contains("wg_id.x"),
+        "indirect tile-buffer TGID.x s10 must bind to wg_id.x:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn compute_smem_tile_table_tgid_x_and_tg_size_wave_id_excluded_from_root_constants() {
+    // Reproduces live Chrome Iter 5B compute cluster E (`0x056b0db873b891e1`,
+    // `0x5e1f0f6c811cea14`, #663 / #2419):
+    //   s4     = DescriptorTable 0
+    //   s5..s8 = unused 4-dword root constants
+    //   s9     = hardware TGID.x (`s_lshl_b32 s9, s9, 4; s_buffer_load_dwordx2 s[8:9], s[24:27], s9`)
+    //   s10    = hardware TG_SIZE (`s_and_b32 s10, s10, 0x00000fc0; v_mbcnt_lo_u32_b32 v3, -1, s10`)
+    // MUST seed s9 = wg_id.x, MUST NOT seed s10 as wg_id.y, and MUST emit ZERO RootConstants!
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 12, 4));
+    words.push(enc_sop1(0x03, 13, 128));
+    words.extend_from_slice(&enc_smem(0x02, 24, 6, 0x7D, 0x00, false, false)); // tile CBV V# s[24:27]
+    words.extend_from_slice(&enc_smem(0x02, 28, 6, 0x7D, 0x20, false, false)); // output UAV V# s[28:31]
+    words.push(enc_sop2(0x1E, 9, 9, 128 + 4)); // s_lshl_b32 s9, s9, 4
+    words.extend_from_slice(&enc_smem(0x09, 8, 12, 9, 0, false, false)); // s_buffer_load_dwordx2 s[8:9], s[24:27], s9
+    words.push(enc_sop2(0x0E, 10, 10, 0xFF)); // s_and_b32 s10, s10, 0x00000fc0
+    words.push(0x0000_0FC0);
+    words.extend_from_slice(&enc_vop3(0x365, 3, 193, 10, 0, false, 0, 0, 0)); // v_mbcnt_lo_u32_b32 v3, -1, s10
+    words.push(enc_sop2(0x1E, 8, 8, 128 + 4)); // s_lshl_b32 s8, s8, 4
+    words.push(enc_vop2(0x25, 6, 8, 3)); // v_add_nc_u32 v6, s8, v3
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 6, 6, 7, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&out.bindings),
+        Vec::<u32>::new(),
+        "SMEM tile-table TGID.x s9 and TG_SIZE s10 must NOT emit RootConstants: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.wgsl.contains("wg_id.x"),
+        "SMEM tile-table TGID.x s9 must bind to wg_id.x:\n{}",
+        out.wgsl
+    );
+    assert!(
+        !out.wgsl.contains("wg_id.y"),
+        "hardware TG_SIZE s10 must NOT be mis-seeded as wg_id.y:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
