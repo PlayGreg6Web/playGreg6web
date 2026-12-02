@@ -21,14 +21,25 @@
   const PTHREAD_CMD_LOADED = 'loaded';
   const PTHREAD_CMD_RUN = 'run';
   const PTHREAD_CMD_OBJECT_TRANSFER = 'objectTransfer';
+  // Emscripten 7.0.1 numeric pthread command ids (dist/runtime.js: CMD_LOAD=1, CMD_RUN=2, CMD_LOADED=3).
+  const PTHREAD_CMD_LOAD_NUMERIC = 1;
+  const PTHREAD_CMD_RUN_NUMERIC = 2;
+  const PTHREAD_CMD_LOADED_NUMERIC = 3;
   const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2;
   const DEFAULT_RUNTIME_SCRIPT_RELATIVE = './dist/runtime.js';
   const DEFAULT_RUNTIME_SCRIPT_FALLBACK = 'dist/runtime.js';
   const WGPU_CMD_POOL_MIN_BYTES = 256 * 1024;
-  const WGPU_CMD_POOL_MAX_BYTES = 32 * 1024 * 1024;
-  const WGPU_CMD_POOL_MAX_BUFFERS = 3;
-  const WGPU_CMD_POOL_MAX_SLACK_BYTES = 2 * 1024 * 1024;
+  const WGPU_CMD_POOL_MAX_BYTES = 2 * 1024 * 1024;
+  const WGPU_CMD_POOL_MAX_BUFFERS = 2;
+  const WGPU_CMD_POOL_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+  const WGPU_CMD_POOL_MAX_SLACK_BYTES = 512 * 1024;
+  const WGPU_CMD_OOM_CHUNK_BYTES = 512 * 1024;
+  const WGPU_CMD_OOM_MIN_CHUNK_BYTES = 16 * 1024;
+  const WGPU_CMD_PROACTIVE_SPLIT_BYTES = 2 * 1024 * 1024;
+  const WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS = 32;
   const GPU_PACKET_HEADER_BYTES = 8;
+  const GPU_OPCODE_WRITE_BUFFER = 4;
+  const GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES = 16;
   const GPU_OPCODE_PRESENT = 7;
   const GPU_PURE_PRESENT_OPCODE_MASK = (1 << 0) | (1 << 1) | (1 << 2) | (1 << GPU_OPCODE_PRESENT);
   const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -462,8 +473,8 @@
     if (q !== -1 && q < end) end = q;
     if (h !== -1 && h < end) end = h;
     const clean = end === value.length ? value : value.slice(0, end);
-    const idx = clean.lastIndexOf('/');
-    return idx >= 0 ? clean.slice(idx + 1) : clean;
+    const slashIdx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+    return slashIdx >= 0 ? clean.slice(slashIdx + 1) : clean;
   }
 
   function sanitizeSideModuleUrls(rawList) {
@@ -517,18 +528,21 @@
   }
 
   function isPthreadLoadMessage(msg) {
+    if (msg && typeof msg === 'object' && msg.cmd === PTHREAD_CMD_LOAD_NUMERIC) return true;
     const env = getEnvHelpers();
     if (env && typeof env.isPthreadLoadMessage === 'function') return env.isPthreadLoadMessage(msg);
     return Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_LOAD || msg.cmd === 'CMD_LOAD'));
   }
 
   function isPthreadLoadedMessage(msg) {
+    if (msg && typeof msg === 'object' && msg.cmd === PTHREAD_CMD_LOADED_NUMERIC) return true;
     const env = getEnvHelpers();
     if (env && typeof env.isPthreadLoadedMessage === 'function') return env.isPthreadLoadedMessage(msg);
     return Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_LOADED || msg.cmd === 'CMD_LOADED'));
   }
 
   function isPthreadPostLoadMessage(msg) {
+    if (msg && typeof msg === 'object' && msg.cmd === PTHREAD_CMD_RUN_NUMERIC) return true;
     const env = getEnvHelpers();
     if (env && typeof env.isPthreadPostLoadMessage === 'function') return env.isPthreadPostLoadMessage(msg);
     return Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_RUN || msg.cmd === 'CMD_RUN' || msg.cmd === PTHREAD_CMD_OBJECT_TRANSFER || msg.cmd === 'CMD_OBJECT_TRANSFER'));
@@ -1245,6 +1259,9 @@
       if (Number.isFinite(extra.sharedModuleHits)) {
         parts.push(`sharedHits=${Math.max(0, Math.floor(extra.sharedModuleHits))}`);
       }
+      if (Number.isFinite(extra.sharedModuleMisses) && extra.sharedModuleMisses > 0) {
+        parts.push(`sharedMisses=${Math.floor(extra.sharedModuleMisses)}`);
+      }
       if (Number.isFinite(extra.pthreadActiveCount)) {
         parts.push(`activePthreads=${Math.max(0, Math.floor(extra.pthreadActiveCount))}`);
       }
@@ -1363,18 +1380,71 @@
       Number.isInteger(options.maxSlackBytes) && options.maxSlackBytes >= 0
         ? options.maxSlackBytes
         : WGPU_CMD_POOL_MAX_SLACK_BYTES;
+    const defaultMaxTotalBytes =
+      Number.isInteger(options.maxBytes) && options.maxBytes > WGPU_CMD_POOL_MAX_TOTAL_BYTES
+        ? options.maxBytes
+        : Math.min(maxBytes * maxBuffers, WGPU_CMD_POOL_MAX_TOTAL_BYTES);
+    const maxTotalBytes =
+      Number.isInteger(options.maxTotalBytes) && options.maxTotalBytes >= minBytes
+        ? options.maxTotalBytes
+        : defaultMaxTotalBytes;
     const buffers = [];
+    let totalBytes = 0;
+
+    function pruneDetached() {
+      let writeIdx = 0;
+      let nextTotal = 0;
+      for (let i = 0; i < buffers.length; i += 1) {
+        const buf = buffers[i];
+        if (!isTransferableArrayBuffer(buf) || buf.detached || buf.byteLength === 0) {
+          continue;
+        }
+        if (writeIdx !== i) {
+          buffers[writeIdx] = buf;
+        }
+        nextTotal += buf.byteLength;
+        writeIdx += 1;
+      }
+      if (writeIdx !== buffers.length) {
+        buffers.length = writeIdx;
+      }
+      totalBytes = nextTotal;
+    }
+
+    function removeAt(idx) {
+      const removed = buffers[idx];
+      const lastIdx = buffers.length - 1;
+      for (let i = idx; i < lastIdx; i += 1) {
+        buffers[i] = buffers[i + 1];
+      }
+      buffers.length = lastIdx;
+      if (removed && typeof removed.byteLength === 'number') {
+        totalBytes = Math.max(0, totalBytes - removed.byteLength);
+      }
+      return removed;
+    }
 
     return {
       get size() {
         return buffers.length;
+      },
+      get totalBytes() {
+        pruneDetached();
+        return totalBytes;
+      },
+      get maxBytes() {
+        return maxBytes;
+      },
+      get maxTotalBytes() {
+        return maxTotalBytes;
       },
       isEligibleSize(byteLength) {
         return (
           typeof byteLength === 'number' &&
           Number.isInteger(byteLength) &&
           byteLength >= minBytes &&
-          byteLength <= maxBytes
+          byteLength <= maxBytes &&
+          byteLength <= maxTotalBytes
         );
       },
       acquire(byteLength) {
@@ -1384,52 +1454,55 @@
         const upperBound = Math.max(byteLength * 2, byteLength + maxSlackBytes);
         let bestIndex = -1;
         let bestSize = Infinity;
-        let writeIdx = 0;
+        pruneDetached();
         for (let i = 0; i < buffers.length; i += 1) {
-          const buf = buffers[i];
-          if (!isTransferableArrayBuffer(buf) || buf.detached || buf.byteLength === 0) {
-            continue;
-          }
-          if (writeIdx !== i) {
-            buffers[writeIdx] = buf;
-          }
-          const len = buf.byteLength;
+          const len = buffers[i].byteLength;
           if (len >= byteLength && len <= upperBound && len < bestSize) {
-            bestIndex = writeIdx;
+            bestIndex = i;
             bestSize = len;
           }
-          writeIdx += 1;
-        }
-        if (writeIdx !== buffers.length) {
-          buffers.length = writeIdx;
         }
         if (bestIndex < 0) {
           return null;
         }
-        const picked = buffers[bestIndex];
-        const lastIdx = buffers.length - 1;
-        for (let i = bestIndex; i < lastIdx; i += 1) {
-          buffers[i] = buffers[i + 1];
-        }
-        buffers.length = lastIdx;
-        return picked;
+        return removeAt(bestIndex);
       },
       recycle(buf) {
-        if (!isTransferableArrayBuffer(buf)) {
+        if (!isTransferableArrayBuffer(buf) || buf.detached) {
           return false;
         }
         const len = buf.byteLength;
-        if (len < minBytes || len > maxBytes) {
+        if (len < minBytes || len > maxBytes || len > maxTotalBytes) {
           return false;
         }
-        if (buffers.length >= maxBuffers) {
-          buffers.shift();
+        pruneDetached();
+        while (buffers.length > 0 && (buffers.length >= maxBuffers || totalBytes + len > maxTotalBytes)) {
+          removeAt(0);
         }
         buffers.push(buf);
+        totalBytes += len;
         return true;
+      },
+      trim(targetMaxBytes = 0) {
+        const cap = Number.isFinite(targetMaxBytes) && targetMaxBytes > 0 ? Math.floor(targetMaxBytes) : 0;
+        pruneDetached();
+        const before = totalBytes;
+        while (buffers.length > 0 && totalBytes > cap) {
+          let largestIdx = 0;
+          let largestLen = buffers[0].byteLength;
+          for (let i = 1; i < buffers.length; i += 1) {
+            if (buffers[i].byteLength > largestLen) {
+              largestLen = buffers[i].byteLength;
+              largestIdx = i;
+            }
+          }
+          removeAt(largestIdx);
+        }
+        return Math.max(0, before - totalBytes);
       },
       clear() {
         buffers.length = 0;
+        totalBytes = 0;
       },
     };
   }
@@ -1774,12 +1847,38 @@
       options.cmdBufferPool && typeof options.cmdBufferPool.acquire === 'function'
         ? options.cmdBufferPool
         : null;
+    const gpuRing =
+      options.gpuRing &&
+      typeof options.gpuRing === 'object' &&
+      (typeof options.gpuRing.writeBytes === 'function' ||
+        typeof options.gpuRing.tryWrite === 'function')
+        ? options.gpuRing
+        : null;
+    const maxSingleSubmitBytes =
+      Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes > 0
+        ? options.maxSingleSubmitBytes
+        : 0;
+    const oomChunkBytes =
+      Number.isInteger(options.oomChunkBytes) && options.oomChunkBytes >= WGPU_CMD_OOM_MIN_CHUNK_BYTES
+        ? options.oomChunkBytes
+        : WGPU_CMD_OOM_CHUNK_BYTES;
+    const throwOnUnrecoverableOom = options.throwOnUnrecoverableOom === true;
+    const onWgpuSubmitOom =
+      typeof options.onWgpuSubmitOom === 'function' ? options.onWgpuSubmitOom : null;
     let firstPresentEmitted = false;
     let cachedMemRaw = null;
     let cachedBuf = null;
     let cachedHeapU8 = null;
     let cachedBufIsShared = false;
     let utf8Scratch = null;
+    let oomPressureCooldown = 0;
+    let oomRecoveries = 0;
+    let chunkedSubmits = 0;
+    let chunksEmitted = 0;
+    let droppedSubmits = 0;
+    let droppedBytesTotal = 0;
+    let sabRingSubmits = 0;
+    let oomWarningsEmitted = 0;
     const presentInspectScratch = {
       packetCount: 0,
       hasPresent: false,
@@ -1924,93 +2023,476 @@
       }
     }
 
+    function isPoolEligibleSize(byteLength) {
+      if (!cmdBufferPool) return false;
+      return typeof cmdBufferPool.isEligibleSize === 'function'
+        ? cmdBufferPool.isEligibleSize(byteLength)
+        : byteLength >= WGPU_CMD_POOL_MIN_BYTES && byteLength <= WGPU_CMD_POOL_MAX_BYTES;
+    }
+
+    function readU16LE(u8, off) {
+      return u8[off] | (u8[off + 1] << 8);
+    }
+
+    function readU32LE(u8, off) {
+      return (u8[off] | (u8[off + 1] << 8) | (u8[off + 2] << 16) | (u8[off + 3] << 24)) >>> 0;
+    }
+
+    function writeU16LE(u8, off, v) {
+      u8[off] = v & 0xff;
+      u8[off + 1] = (v >>> 8) & 0xff;
+    }
+
+    function writeU32LE(u8, off, v) {
+      u8[off] = v & 0xff;
+      u8[off + 1] = (v >>> 8) & 0xff;
+      u8[off + 2] = (v >>> 16) & 0xff;
+      u8[off + 3] = (v >>> 24) & 0xff;
+    }
+
+    function canSplitPacketBatchInPlace(u8, start, len, chunkTarget) {
+      const end = start + len;
+      let cursor = start;
+      let pktCount = 0;
+      let firstOpcode = -1;
+      let firstPayload = 0;
+      while (cursor < end) {
+        if (cursor + GPU_PACKET_HEADER_BYTES > end) return false;
+        const opcode = readU16LE(u8, cursor);
+        const payloadBytes = readU32LE(u8, cursor + 4);
+        const next = cursor + GPU_PACKET_HEADER_BYTES + payloadBytes;
+        if (next > end) return false;
+        if (pktCount === 0) {
+          firstOpcode = opcode;
+          firstPayload = payloadBytes;
+        }
+        pktCount += 1;
+        cursor = next;
+      }
+      if (pktCount >= 2) return true;
+      if (
+        pktCount === 1 &&
+        firstOpcode === GPU_OPCODE_WRITE_BUFFER &&
+        firstPayload >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES
+      ) {
+        const dataLen = readU32LE(u8, start + GPU_PACKET_HEADER_BYTES + 8);
+        return (
+          GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + dataLen <= firstPayload &&
+          dataLen > chunkTarget
+        );
+      }
+      return false;
+    }
+
+    function dispatchChunkView(targetView, targetBuf, byteLength, usePoolMeta) {
+      if (!firstPresentEmitted) {
+        emitFirstPresent(
+          targetView,
+          inspectGpuPacketBatchForPresent(targetView, presentInspectScratch),
+        );
+      }
+      if (!wgpuSubmitFn) return;
+      if (usePoolMeta) {
+        submitMetaScratch.cmdBuffer = targetBuf;
+        submitMetaScratch.byteLength = byteLength;
+        submitMetaScratch.recycleBuffer = true;
+        try {
+          wgpuSubmitFn(targetView, submitMetaScratch);
+        } finally {
+          submitMetaScratch.cmdBuffer = null;
+          submitMetaScratch.byteLength = 0;
+        }
+      } else {
+        wgpuSubmitFn(targetView);
+      }
+    }
+
+    function allocChunkBuffer(size, allowPool, poolAlreadyCleared) {
+      const eligible = allowPool && isPoolEligibleSize(size);
+      if (eligible) {
+        const pooled = cmdBufferPool.acquire(size);
+        if (pooled) {
+          return { buf: pooled, pooled: true, cleared: poolAlreadyCleared };
+        }
+      }
+      try {
+        return { buf: new ArrayBuffer(size), pooled: eligible, cleared: poolAlreadyCleared };
+      } catch (err) {
+        if (!isRangeErrorLike(err)) throw err;
+        if (!poolAlreadyCleared && cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
+          cmdBufferPool.clear();
+          try {
+            return { buf: new ArrayBuffer(size), pooled: eligible, cleared: true };
+          } catch (retryErr) {
+            if (!isRangeErrorLike(retryErr)) throw retryErr;
+            return { buf: null, pooled: false, cleared: true, error: retryErr };
+          }
+        }
+        return { buf: null, pooled: false, cleared: poolAlreadyCleared, error: err };
+      }
+    }
+
+    function submitSplitWriteBufferPacket(u8, pktOffset, pktFlags, payloadBytes, initialChunkCap, allowPool, poolCleared) {
+      const pOff = pktOffset + GPU_PACKET_HEADER_BYTES;
+      const bufId = readU32LE(u8, pOff);
+      const baseDstOffset = readU32LE(u8, pOff + 4);
+      const totalDataLen = readU32LE(u8, pOff + 8);
+      const reserved = readU32LE(u8, pOff + 12);
+      if (GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + totalDataLen > payloadBytes) {
+        return { ok: false, chunks: 0, cleared: poolCleared, error: null };
+      }
+      const dataBase = pOff + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES;
+      const pktOverhead = GPU_PACKET_HEADER_BYTES + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES;
+      let maxDataPerChunk = Math.max(4096, (initialChunkCap - pktOverhead) & ~3);
+      let written = 0;
+      let chunks = 0;
+      let cleared = poolCleared;
+      let lastErr = null;
+      while (written < totalDataLen) {
+        const remaining = totalDataLen - written;
+        let subLen = remaining <= maxDataPerChunk ? remaining : maxDataPerChunk & ~3;
+        if (subLen <= 0) subLen = remaining;
+        const allocBytes = pktOverhead + subLen;
+        const alloc = allocChunkBuffer(allocBytes, allowPool, cleared);
+        cleared = alloc.cleared;
+        if (!alloc.buf) {
+          lastErr = alloc.error || lastErr;
+          if (maxDataPerChunk > 4096) {
+            maxDataPerChunk = Math.max(4096, (maxDataPerChunk >>> 1) & ~3);
+            continue;
+          }
+          return { ok: false, chunks, cleared, error: lastErr };
+        }
+        const view = new Uint8Array(alloc.buf, 0, allocBytes);
+        writeU16LE(view, 0, GPU_OPCODE_WRITE_BUFFER);
+        writeU16LE(view, 2, pktFlags);
+        writeU32LE(view, 4, GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + subLen);
+        writeU32LE(view, 8, bufId);
+        writeU32LE(view, 12, (baseDstOffset + written) >>> 0);
+        writeU32LE(view, 16, subLen);
+        writeU32LE(view, 20, reserved);
+        view.set(u8.subarray(dataBase + written, dataBase + written + subLen), pktOverhead);
+        dispatchChunkView(view, alloc.buf, allocBytes, alloc.pooled);
+        written += subLen;
+        chunks += 1;
+      }
+      return { ok: true, chunks, cleared, error: null };
+    }
+
+    function submitChunkedBatch(u8, start, totalLen, initialChunkCap, allowPool, poolAlreadyCleared) {
+      const end = start + totalLen;
+      let cursor = start;
+      let chunkLimit = Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, initialChunkCap);
+      let cleared = poolAlreadyCleared;
+      let chunks = 0;
+      let lastErr = null;
+      while (cursor < end) {
+        if (cursor + GPU_PACKET_HEADER_BYTES > end) {
+          const tailLen = end - cursor;
+          const tailAlloc = allocChunkBuffer(tailLen, false, cleared);
+          cleared = tailAlloc.cleared;
+          if (!tailAlloc.buf) {
+            return { ok: false, chunks, droppedBytes: tailLen, cleared, error: tailAlloc.error || lastErr };
+          }
+          const view = new Uint8Array(tailAlloc.buf, 0, tailLen);
+          view.set(u8.subarray(cursor, end));
+          dispatchChunkView(view, tailAlloc.buf, tailLen, false);
+          chunks += 1;
+          cursor = end;
+          break;
+        }
+        const opcode = readU16LE(u8, cursor);
+        const pktFlags = readU16LE(u8, cursor + 2);
+        const payloadBytes = readU32LE(u8, cursor + 4);
+        const pktTotal = GPU_PACKET_HEADER_BYTES + payloadBytes;
+        if (cursor + pktTotal > end) {
+          const remLen = end - cursor;
+          const remAlloc = allocChunkBuffer(remLen, false, cleared);
+          cleared = remAlloc.cleared;
+          if (!remAlloc.buf) {
+            return { ok: false, chunks, droppedBytes: remLen, cleared, error: remAlloc.error || lastErr };
+          }
+          const view = new Uint8Array(remAlloc.buf, 0, remLen);
+          view.set(u8.subarray(cursor, end));
+          dispatchChunkView(view, remAlloc.buf, remLen, false);
+          chunks += 1;
+          cursor = end;
+          break;
+        }
+        if (pktTotal > chunkLimit) {
+          if (
+            opcode === GPU_OPCODE_WRITE_BUFFER &&
+            payloadBytes >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES
+          ) {
+            const splitRes = submitSplitWriteBufferPacket(
+              u8,
+              cursor,
+              pktFlags,
+              payloadBytes,
+              chunkLimit,
+              allowPool,
+              cleared,
+            );
+            cleared = splitRes.cleared;
+            chunks += splitRes.chunks;
+            if (!splitRes.ok) {
+              return { ok: false, chunks, droppedBytes: end - cursor, cleared, error: splitRes.error || lastErr };
+            }
+            cursor += pktTotal;
+            continue;
+          }
+          const singleAlloc = allocChunkBuffer(pktTotal, false, cleared);
+          cleared = singleAlloc.cleared;
+          if (!singleAlloc.buf) {
+            return { ok: false, chunks, droppedBytes: end - cursor, cleared, error: singleAlloc.error || lastErr };
+          }
+          const view = new Uint8Array(singleAlloc.buf, 0, pktTotal);
+          view.set(u8.subarray(cursor, cursor + pktTotal));
+          dispatchChunkView(view, singleAlloc.buf, pktTotal, false);
+          chunks += 1;
+          cursor += pktTotal;
+          continue;
+        }
+        // Pack as many consecutive complete packets as fit within chunkLimit.
+        let groupEnd = cursor + pktTotal;
+        let groupPackets = 1;
+        while (groupEnd + GPU_PACKET_HEADER_BYTES <= end) {
+          const nextPayload = readU32LE(u8, groupEnd + 4);
+          const nextTotal = GPU_PACKET_HEADER_BYTES + nextPayload;
+          if (groupEnd + nextTotal > end || groupEnd - cursor + nextTotal > chunkLimit) {
+            break;
+          }
+          groupEnd += nextTotal;
+          groupPackets += 1;
+        }
+        const groupLen = groupEnd - cursor;
+        const grpAlloc = allocChunkBuffer(groupLen, allowPool, cleared);
+        cleared = grpAlloc.cleared;
+        if (!grpAlloc.buf) {
+          lastErr = grpAlloc.error || lastErr;
+          if (groupPackets > 1 || chunkLimit > WGPU_CMD_OOM_MIN_CHUNK_BYTES) {
+            chunkLimit = Math.max(
+              WGPU_CMD_OOM_MIN_CHUNK_BYTES,
+              Math.min(chunkLimit >>> 1, groupLen >>> 1),
+            );
+            if (groupPackets === 1 && groupLen <= WGPU_CMD_OOM_MIN_CHUNK_BYTES) {
+              return { ok: false, chunks, droppedBytes: end - cursor, cleared, error: lastErr };
+            }
+            continue;
+          }
+          if (
+            opcode === GPU_OPCODE_WRITE_BUFFER &&
+            payloadBytes > 4096 + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES
+          ) {
+            const splitRes = submitSplitWriteBufferPacket(
+              u8,
+              cursor,
+              pktFlags,
+              payloadBytes,
+              4096 + GPU_PACKET_HEADER_BYTES + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES,
+              false,
+              cleared,
+            );
+            cleared = splitRes.cleared;
+            chunks += splitRes.chunks;
+            if (splitRes.ok) {
+              cursor += pktTotal;
+              continue;
+            }
+            lastErr = splitRes.error || lastErr;
+          }
+          return { ok: false, chunks, droppedBytes: end - cursor, cleared, error: lastErr };
+        }
+        const view = new Uint8Array(grpAlloc.buf, 0, groupLen);
+        view.set(u8.subarray(cursor, groupEnd));
+        dispatchChunkView(view, grpAlloc.buf, groupLen, grpAlloc.pooled);
+        chunks += 1;
+        cursor = groupEnd;
+      }
+      return { ok: true, chunks, droppedBytes: 0, cleared, error: null };
+    }
+
+    function notifyWgpuSubmitOom(detail) {
+      if (onWgpuSubmitOom) {
+        try {
+          onWgpuSubmitOom(detail);
+        } catch {
+          // OOM telemetry callbacks must never crash host_wgpu_submit.
+        }
+      }
+      if (oomWarningsEmitted < 8) {
+        oomWarningsEmitted += 1;
+        try {
+          reportFn(
+            `[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}`,
+          );
+        } catch {
+          // Non-fatal report failure.
+        }
+      }
+    }
+
     function host_wgpu_submit(ptr, len) {
       const buf = activeBuffer();
       if (!buf) return;
-      if (cmdBufferPool) {
-        const byteOffset = ptrToNumber(ptr, 'ptr');
-        const byteLength = ptrToNumber(len, 'len');
-        if (byteOffset + byteLength > buf.byteLength) {
-          throw new RangeError(
-            `Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`,
-          );
+      const byteOffset = ptrToNumber(ptr, 'ptr');
+      const byteLength = ptrToNumber(len, 'len');
+      if (byteOffset + byteLength > buf.byteLength) {
+        throw new RangeError(
+          `Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`,
+        );
+      }
+      if (byteLength === 0) {
+        if (wgpuSubmitFn) {
+          wgpuSubmitFn(new Uint8Array(0));
         }
-        const isPoolEligible =
-          typeof cmdBufferPool.isEligibleSize === 'function'
-            ? cmdBufferPool.isEligibleSize(byteLength)
-            : byteLength >= WGPU_CMD_POOL_MIN_BYTES && byteLength <= WGPU_CMD_POOL_MAX_BYTES;
-        if (isPoolEligible) {
-          const pooled = cmdBufferPool.acquire(byteLength);
-          let targetBuf = pooled;
-          if (!targetBuf) {
-            try {
-              targetBuf = new ArrayBuffer(byteLength);
-            } catch (err) {
-              if (isRangeErrorLike(err) && typeof cmdBufferPool.clear === 'function') {
-                cmdBufferPool.clear();
-                try {
-                  targetBuf = new ArrayBuffer(byteLength);
-                } catch (retryErr) {
-                  rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength);
-                }
-              } else {
-                rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength);
-              }
-            }
-          }
-          const targetView = new Uint8Array(targetBuf, 0, byteLength);
-          if (byteLength > 0) {
-            const heapU8 = cachedHeapU8 && cachedHeapU8.buffer === buf ? cachedHeapU8 : new Uint8Array(buf);
-            targetView.set(heapU8.subarray(byteOffset, byteOffset + byteLength));
-          }
+        return;
+      }
+      const heapU8 = cachedHeapU8 && cachedHeapU8.buffer === buf ? cachedHeapU8 : new Uint8Array(buf);
+
+      // Tier 0: SAB-first zero-alloc GpuRing fast path when attached.
+      if (gpuRing) {
+        const sabSlice = heapU8.subarray(byteOffset, byteOffset + byteLength);
+        let ringOk = false;
+        try {
+          const res =
+            typeof gpuRing.writeBytes === 'function'
+              ? gpuRing.writeBytes(sabSlice)
+              : gpuRing.tryWrite(sabSlice);
+          ringOk = res === true || (typeof res === 'number' && res === byteLength);
+        } catch {
+          ringOk = false;
+        }
+        if (ringOk) {
+          sabRingSubmits += 1;
           if (!firstPresentEmitted) {
             emitFirstPresent(
-              targetView,
-              inspectGpuPacketBatchForPresent(targetView, presentInspectScratch),
+              sabSlice,
+              inspectGpuPacketBatchForPresent(sabSlice, presentInspectScratch),
             );
-          }
-          if (wgpuSubmitFn) {
-            submitMetaScratch.cmdBuffer = targetBuf;
-            submitMetaScratch.byteLength = byteLength;
-            submitMetaScratch.recycleBuffer = true;
-            try {
-              wgpuSubmitFn(targetView, submitMetaScratch);
-            } finally {
-              submitMetaScratch.cmdBuffer = null;
-              submitMetaScratch.byteLength = 0;
-            }
           }
           return;
         }
       }
-      let bytes;
-      try {
-        bytes = copyMemoryBytes(buf, ptr, len);
-      } catch (err) {
-        if (
-          isRangeErrorLike(err) &&
-          !/^Wasm memory read out of bounds/i.test(err.message || '')
-        ) {
-          const byteLength = ptrToNumber(len, 'len');
+
+      // Proactive chunking for large splittable batches (> maxSingleSubmitBytes) or active OOM cooldown.
+      const proactiveCap =
+        oomPressureCooldown > 0
+          ? oomChunkBytes
+          : maxSingleSubmitBytes > 0
+            ? maxSingleSubmitBytes
+            : 0;
+      if (
+        wgpuSubmitFn &&
+        proactiveCap > 0 &&
+        byteLength > proactiveCap &&
+        canSplitPacketBatchInPlace(heapU8, byteOffset, byteLength, oomChunkBytes)
+      ) {
+        const allowPoolForChunks = oomPressureCooldown === 0;
+        if (oomPressureCooldown > 0) {
+          oomPressureCooldown -= 1;
+        }
+        const splitRes = submitChunkedBatch(
+          heapU8,
+          byteOffset,
+          byteLength,
+          oomChunkBytes,
+          allowPoolForChunks,
+          false,
+        );
+        if (splitRes.ok) {
+          chunkedSubmits += 1;
+          chunksEmitted += splitRes.chunks;
+          return;
+        }
+        oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS;
+        droppedSubmits += 1;
+        droppedBytesTotal += splitRes.droppedBytes;
+        notifyWgpuSubmitOom({
+          recovered: false,
+          byteLength,
+          chunks: splitRes.chunks,
+          droppedBytes: splitRes.droppedBytes,
+          wasmMemBytes: buf.byteLength,
+        });
+        if (throwOnUnrecoverableOom && splitRes.error) {
+          rethrowArrayBufferOom(splitRes.error, 'host_wgpu_submit', byteLength, buf.byteLength);
+        }
+        return;
+      }
+
+      // Tier 1: Bounded warm pool + single-buffer copy fast path.
+      const isPoolEligible = isPoolEligibleSize(byteLength);
+      let targetBuf = isPoolEligible ? cmdBufferPool.acquire(byteLength) : null;
+      let oomErr = null;
+      let poolCleared = false;
+      if (!targetBuf) {
+        try {
+          targetBuf = isPoolEligible ? new ArrayBuffer(byteLength) : copyMemoryBytes(buf, byteOffset, byteLength).buffer;
+        } catch (err) {
+          if (!isRangeErrorLike(err) || /^Wasm memory read out of bounds/i.test(err.message || '')) {
+            throw err;
+          }
           if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
             cmdBufferPool.clear();
+            poolCleared = true;
             try {
-              bytes = copyMemoryBytes(buf, ptr, len);
+              targetBuf = isPoolEligible
+                ? new ArrayBuffer(byteLength)
+                : copyMemoryBytes(buf, byteOffset, byteLength).buffer;
             } catch (retryErr) {
-              rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+              if (!isRangeErrorLike(retryErr)) throw retryErr;
+              oomErr = retryErr;
             }
           } else {
-            rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength);
+            oomErr = err;
           }
-        } else {
-          throw err;
         }
       }
-      if (!firstPresentEmitted) {
-        emitFirstPresent(bytes, inspectGpuPacketBatchForPresent(bytes, presentInspectScratch));
+
+      if (targetBuf) {
+        const targetView = new Uint8Array(targetBuf, 0, byteLength);
+        if (isPoolEligible) {
+          targetView.set(heapU8.subarray(byteOffset, byteOffset + byteLength));
+        }
+        dispatchChunkView(targetView, targetBuf, byteLength, isPoolEligible);
+        return;
       }
-      if (wgpuSubmitFn) {
-        wgpuSubmitFn(bytes);
+
+      // Tier 2: Single-buffer allocation failed with RangeError even after pool clear.
+      // Preserve explicit rethrow contract when no submit sink exists or caller opted into fatal OOM.
+      if (!wgpuSubmitFn) {
+        rethrowArrayBufferOom(oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+      }
+
+      oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS;
+      const chunkTarget = Math.min(oomChunkBytes, Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, byteLength >>> 1));
+      const chunkRes = submitChunkedBatch(heapU8, byteOffset, byteLength, chunkTarget, false, poolCleared);
+      if (chunkRes.ok) {
+        oomRecoveries += 1;
+        chunkedSubmits += 1;
+        chunksEmitted += chunkRes.chunks;
+        notifyWgpuSubmitOom({
+          recovered: true,
+          byteLength,
+          chunks: chunkRes.chunks,
+          droppedBytes: 0,
+          wasmMemBytes: buf.byteLength,
+        });
+        return;
+      }
+
+      droppedSubmits += 1;
+      droppedBytesTotal += chunkRes.droppedBytes;
+      notifyWgpuSubmitOom({
+        recovered: false,
+        byteLength,
+        chunks: chunkRes.chunks,
+        droppedBytes: chunkRes.droppedBytes,
+        wasmMemBytes: buf.byteLength,
+      });
+      if (throwOnUnrecoverableOom) {
+        rethrowArrayBufferOom(chunkRes.error || oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
       }
     }
 
@@ -2131,6 +2613,9 @@
     return {
       env,
       userdata,
+      getMemory() {
+        return getMemory ? getMemory() || currentMemory : currentMemory;
+      },
       setMemory(mem) {
         currentMemory = mem || null;
         cachedMemRaw = null;
@@ -2140,6 +2625,17 @@
       },
       setHttpfsClient(client) {
         currentHttpfsClient = client || null;
+      },
+      getWgpuSubmitStats() {
+        return {
+          oomRecoveries,
+          chunkedSubmits,
+          chunksEmitted,
+          droppedSubmits,
+          droppedBytes: droppedBytesTotal,
+          sabRingSubmits,
+          oomPressureCooldown,
+        };
       },
     };
   }
@@ -2636,6 +3132,8 @@
         }
         resp.arrayBuffer = () => Promise.resolve(makeTaggedCopy().buffer);
         resp.bytes = () => Promise.resolve(makeTaggedCopy());
+        resp.clone = () =>
+          createSharedWasmStubResponse(url, stubBytes, cachedMod, stubBufferToModule, ResponseCtor);
         return resp;
       } catch {
         // Fall back to lightweight Response-like stub below.
@@ -2667,6 +3165,15 @@
         this.bodyUsed = true;
         return Promise.resolve(makeTaggedCopy());
       },
+      clone() {
+        return createSharedWasmStubResponse(
+          url,
+          stubBytes,
+          cachedMod,
+          stubBufferToModule,
+          ResponseCtor,
+        );
+      },
       body: {
         cancel() {
           return Promise.resolve();
@@ -2687,6 +3194,8 @@
       typeof safeOpts.resolveSharedModule === 'function' ? safeOpts.resolveSharedModule : null;
     const onModuleCompiled =
       typeof safeOpts.onModuleCompiled === 'function' ? safeOpts.onModuleCompiled : null;
+    const onSharedModuleMiss =
+      typeof safeOpts.onSharedModuleMiss === 'function' ? safeOpts.onSharedModuleMiss : null;
     if (!globalScope || (!resolveSharedModule && !onModuleCompiled)) {
       return function noopRestore() {};
     }
@@ -2702,6 +3211,8 @@
       (typeof Response === 'function' ? Response : null);
     const OriginalFetch =
       fetchScope && typeof fetchScope.fetch === 'function' ? fetchScope.fetch : null;
+    const OriginalXHR =
+      fetchScope && typeof fetchScope.XMLHttpRequest === 'function' ? fetchScope.XMLHttpRequest : null;
     const OriginalModule =
       wasmNs && typeof wasmNs.Module === 'function' ? wasmNs.Module : null;
     const OriginalCompile =
@@ -2720,6 +3231,7 @@
     const stubBufferToModule = new WeakMap();
     const stubResponseToModule = new WeakMap();
     const stubBytesByModule = new WeakMap();
+    const fetchedBufferToUrl = new WeakMap();
     const originalModuleNs = { Module: OriginalModule };
 
     const cancelResponseBodyQuietly = (resp) => {
@@ -2789,31 +3301,106 @@
       return null;
     };
 
+    const takeFetchedUrlForBytes = (source) => {
+      if (!onModuleCompiled || !source || typeof source !== 'object') return '';
+      const backing = ArrayBuffer.isView(source) ? source.buffer : source;
+      if (!backing || typeof backing !== 'object') return '';
+      const url = fetchedBufferToUrl.get(backing) || '';
+      if (url) fetchedBufferToUrl.delete(backing);
+      return url;
+    };
+
+    const notifyCompiledFromUrl = (url, compiledMod, streaming) => {
+      if (!isCompiledWasmModule(compiledMod, originalModuleNs)) return;
+      if (streaming) {
+        const base = extractWasmBasename(url);
+        if (base && GUEST_SIDE_MODULE_BASENAME_RE.test(base)) {
+          recordStreamingSideModuleCompile(1);
+        }
+      }
+      if (url && onModuleCompiled) {
+        try {
+          onModuleCompiled(url, compiledMod, { streaming: Boolean(streaming) });
+        } catch {
+          // Capture hook failures must never break compilation.
+        }
+      }
+    };
+
+    const maybeReportSideModuleMiss = (rawUrl) => {
+      if (!onSharedModuleMiss || !rawUrl) return;
+      const base = extractWasmBasename(rawUrl);
+      if (base && GUEST_SIDE_MODULE_BASENAME_RE.test(base)) {
+        try {
+          onSharedModuleMiss(rawUrl);
+        } catch {
+          // Ignore miss telemetry errors.
+        }
+      }
+    };
+
     let WrappedFetch = null;
-    if (OriginalFetch && resolveSharedModule) {
+    if (OriginalFetch && (resolveSharedModule || onModuleCompiled)) {
       WrappedFetch = function wrappedSharedWasmFetch(input, init) {
         const method = extractFetchRequestMethod(input, init);
-        if (method === 'GET') {
-          const rawUrl = extractFetchRequestUrl(input);
-          if (rawUrl) {
-            const cachedMod = resolveSharedModule(rawUrl);
-            if (isCompiledWasmModule(cachedMod, originalModuleNs)) {
-              const stubBytes = getOrBuildStubBytes(cachedMod, rawUrl);
-              const stubResp = createSharedWasmStubResponse(
-                rawUrl,
-                stubBytes,
-                cachedMod,
-                stubBufferToModule,
-                ResponseCtor,
-              );
-              if (stubResp && typeof stubResp === 'object') {
-                stubResponseToModule.set(stubResp, cachedMod);
-              }
-              return Promise.resolve(stubResp);
+        const rawUrl = method === 'GET' ? extractFetchRequestUrl(input) : '';
+        if (rawUrl && resolveSharedModule) {
+          const cachedMod = resolveSharedModule(rawUrl);
+          if (isCompiledWasmModule(cachedMod, originalModuleNs)) {
+            const stubBytes = getOrBuildStubBytes(cachedMod, rawUrl);
+            const stubResp = createSharedWasmStubResponse(
+              rawUrl,
+              stubBytes,
+              cachedMod,
+              stubBufferToModule,
+              ResponseCtor,
+            );
+            if (stubResp && typeof stubResp === 'object') {
+              stubResponseToModule.set(stubResp, cachedMod);
             }
+            return Promise.resolve(stubResp);
           }
+          maybeReportSideModuleMiss(rawUrl);
         }
-        return OriginalFetch.apply(this || fetchScope, arguments);
+        const fetchRes = OriginalFetch.apply(this || fetchScope, arguments);
+        if (
+          onModuleCompiled &&
+          rawUrl &&
+          GUEST_SIDE_MODULE_BASENAME_RE.test(extractWasmBasename(rawUrl)) &&
+          fetchRes &&
+          typeof fetchRes.then === 'function'
+        ) {
+          return fetchRes.then((resp) => {
+            if (resp && typeof resp === 'object') {
+              if (typeof resp.arrayBuffer === 'function') {
+                const origAb = resp.arrayBuffer;
+                try {
+                  resp.arrayBuffer = function trackedAb() {
+                    return Promise.resolve(origAb.apply(this, arguments)).then((b) => {
+                      if (b && typeof b === 'object') fetchedBufferToUrl.set(b, rawUrl);
+                      return b;
+                    });
+                  };
+                } catch {}
+              }
+              if (typeof resp.bytes === 'function') {
+                const origBytes = resp.bytes;
+                try {
+                  resp.bytes = function trackedBytes() {
+                    return Promise.resolve(origBytes.apply(this, arguments)).then((u8) => {
+                      if (u8 && u8.buffer && typeof u8.buffer === 'object') {
+                        fetchedBufferToUrl.set(u8.buffer, rawUrl);
+                      }
+                      return u8;
+                    });
+                  };
+                } catch {}
+              }
+            }
+            return resp;
+          });
+        }
+        return fetchRes;
       };
       try {
         fetchScope.fetch = WrappedFetch;
@@ -2822,18 +3409,82 @@
       }
     }
 
+    let WrappedXHR = null;
+    if (OriginalXHR && resolveSharedModule) {
+      WrappedXHR = function WrappedSharedWasmXHR() {
+        const xhr = new OriginalXHR();
+        const origOpen = typeof xhr.open === 'function' ? xhr.open.bind(xhr) : null;
+        const origSend = typeof xhr.send === 'function' ? xhr.send.bind(xhr) : null;
+        let hitUrl = '';
+        let hitAsync = true;
+        let hitMod = null;
+        if (origOpen && origSend) {
+          xhr.open = function wrappedXhrOpen(method, url, asyncFlag) {
+            hitUrl = extractFetchRequestUrl(url);
+            hitAsync = asyncFlag !== false;
+            hitMod = null;
+            if ((typeof method === 'string' ? method.trim().toUpperCase() : 'GET') === 'GET' && hitUrl) {
+              const candidate = resolveSharedModule(hitUrl);
+              if (isCompiledWasmModule(candidate, originalModuleNs)) {
+                hitMod = candidate;
+                return undefined;
+              }
+              maybeReportSideModuleMiss(hitUrl);
+            }
+            return origOpen.apply(xhr, arguments);
+          };
+          xhr.send = function wrappedXhrSend() {
+            if (hitMod) {
+              const copy = getOrBuildStubBytes(hitMod, hitUrl).slice();
+              stubBufferToModule.set(copy.buffer, hitMod);
+              const val = xhr.responseType === 'arraybuffer' ? copy.buffer : copy;
+              try {
+                Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+                Object.defineProperty(xhr, 'status', { value: 200, configurable: true });
+                Object.defineProperty(xhr, 'statusText', { value: 'OK', configurable: true });
+                Object.defineProperty(xhr, 'response', { value: val, configurable: true });
+                Object.defineProperty(xhr, 'responseURL', { value: hitUrl, configurable: true });
+              } catch {}
+              const fire = () => {
+                try {
+                  if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
+                } catch {}
+                try {
+                  if (typeof xhr.onload === 'function') xhr.onload();
+                } catch {}
+              };
+              if (hitAsync) Promise.resolve().then(fire);
+              else fire();
+              return undefined;
+            }
+            return origSend.apply(xhr, arguments);
+          };
+        }
+        return xhr;
+      };
+      try {
+        fetchScope.XMLHttpRequest = WrappedXHR;
+      } catch {
+        WrappedXHR = null;
+      }
+    }
+
     let WrappedModule = null;
-    if (OriginalModule && resolveSharedModule) {
+    if (OriginalModule && (resolveSharedModule || onModuleCompiled)) {
       WrappedModule = new Proxy(OriginalModule, {
         construct(target, args, newTarget) {
+          let fetchedUrl = '';
           if (args.length >= 1) {
             const cachedMod = resolveCachedModuleFromBytes(args[0]);
             if (cachedMod) {
               return cachedMod;
             }
+            fetchedUrl = takeFetchedUrlForBytes(args[0]);
           }
           const targetNew = newTarget === WrappedModule ? target : newTarget;
-          return Reflect.construct(target, args, targetNew);
+          const compiledMod = Reflect.construct(target, args, targetNew);
+          if (fetchedUrl) notifyCompiledFromUrl(fetchedUrl, compiledMod, false);
+          return compiledMod;
         },
       });
       try {
@@ -2844,16 +3495,22 @@
     }
 
     let WrappedCompile = null;
-    if (OriginalCompile && resolveSharedModule) {
+    if (OriginalCompile && (resolveSharedModule || onModuleCompiled)) {
       WrappedCompile = function wrappedSharedWasmCompile(bytes) {
         const cachedMod = resolveCachedModuleFromBytes(bytes);
         if (cachedMod) {
           bytes = null;
           return Promise.resolve(cachedMod);
         }
+        const fetchedUrl = takeFetchedUrlForBytes(bytes);
         const compilePromise = OriginalCompile.apply(wasmNs, arguments);
         bytes = null;
-        return compilePromise;
+        return fetchedUrl && compilePromise && typeof compilePromise.then === 'function'
+          ? compilePromise.then((m) => {
+              notifyCompiledFromUrl(fetchedUrl, m, false);
+              return m;
+            })
+          : compilePromise;
       };
       try {
         wasmNs.compile = WrappedCompile;
@@ -2863,7 +3520,7 @@
     }
 
     let WrappedInstantiate = null;
-    if (OriginalInstantiate && resolveSharedModule && safeOpts.wrapInstantiate !== false) {
+    if (OriginalInstantiate && (resolveSharedModule || onModuleCompiled) && safeOpts.wrapInstantiate !== false) {
       WrappedInstantiate = function wrappedSharedWasmInstantiate(moduleOrBytes, imports) {
         const cachedMod = resolveCachedModuleFromBytes(moduleOrBytes);
         if (cachedMod) {
@@ -2874,9 +3531,15 @@
               : OriginalInstantiate.call(wasmNs, cachedMod);
           return Promise.resolve(instPromise).then((instance) => ({ instance, module: cachedMod }));
         }
+        const fetchedUrl = takeFetchedUrlForBytes(moduleOrBytes);
         const instPromise = OriginalInstantiate.apply(wasmNs, arguments);
         moduleOrBytes = null;
-        return instPromise;
+        return fetchedUrl && instPromise && typeof instPromise.then === 'function'
+          ? instPromise.then((inst) => {
+              if (inst && inst.module) notifyCompiledFromUrl(fetchedUrl, inst.module, false);
+              return inst;
+            })
+          : instPromise;
       };
       try {
         wasmNs.instantiate = WrappedInstantiate;
@@ -2991,6 +3654,13 @@
           // Ignore restore failures on frozen scopes.
         }
       }
+      if (WrappedXHR && fetchScope && fetchScope.XMLHttpRequest === WrappedXHR) {
+        try {
+          fetchScope.XMLHttpRequest = OriginalXHR;
+        } catch {
+          // Ignore restore failures on frozen scopes.
+        }
+      }
       if (wasmNs) {
         if (WrappedModule && wasmNs.Module === WrappedModule) {
           wasmNs.Module = OriginalModule;
@@ -3049,6 +3719,14 @@
       shimOptions && typeof shimOptions.resolveSharedModule === 'function'
         ? shimOptions.resolveSharedModule
         : null;
+    const onSharedModuleInstantiated =
+      shimOptions && typeof shimOptions.onSharedModuleInstantiated === 'function'
+        ? shimOptions.onSharedModuleInstantiated
+        : null;
+    const onSharedModuleMiss =
+      shimOptions && typeof shimOptions.onSharedModuleMiss === 'function'
+        ? shimOptions.onSharedModuleMiss
+        : null;
     const fetchScope =
       shimOptions && shimOptions.fetchScope ? shimOptions.fetchScope : globalScope;
     const hostEnv =
@@ -3058,12 +3736,13 @@
           : hostImports
         : null;
 
-    // Install shared side-module fetch + compile + Module + compileStreaming interceptor first.
+    // Install shared side-module fetch + XHR + compile + Module + compileStreaming interceptor first.
     const restoreSharedShim = resolveSharedModule
       ? installSharedWasmModuleShim(globalScope, {
           fetchScope,
           wasmNs,
           resolveSharedModule,
+          onSharedModuleMiss,
           wrapInstantiate: false,
           wrapInstantiateStreaming: false,
         })
@@ -3107,6 +3786,11 @@
       construct(target, args, newTarget) {
         const rawImports = args.length >= 2 ? args[1] : undefined;
         let constructArgs = args;
+        if (onSharedModuleInstantiated && args.length >= 1 && isCompiledWasmModule(args[0], wasmNs)) {
+          try {
+            onSharedModuleInstantiated(args[0]);
+          } catch {}
+        }
 
         if (rawImports && typeof rawImports === 'object') {
           const patched = patchPthreadWasmImports(
@@ -3148,6 +3832,11 @@
             bindExportedMemoryIfNeeded(imports, instance);
             return { instance, module: cachedMod };
           });
+        }
+        if (onSharedModuleInstantiated && isCompiledWasmModule(moduleOrBytes, wasmNs)) {
+          try {
+            onSharedModuleInstantiated(moduleOrBytes);
+          } catch {}
         }
         const patchedImports =
           imports && typeof imports === 'object'
@@ -3471,6 +4160,8 @@
     const pthreadSharedModulesList = [];
     const pthreadSharedModulesSet = new Set();
     let pthreadSharedModuleHits = 0;
+    let pthreadSharedModuleDirectHits = 0;
+    let pthreadSharedModuleMisses = 0;
 
     const normalizeSharedModuleName = (rawName) => {
       if (typeof rawName !== 'string' || rawName.length === 0) {
@@ -3561,10 +4252,31 @@
         scope &&
         scope.Module &&
         typeof scope.Module === 'object' &&
-        pthreadSharedModulesList.length > 0 &&
-        (!Array.isArray(scope.Module.sharedModules) || scope.Module.sharedModules.length === 0)
+        pthreadSharedModulesList.length > 0
       ) {
-        scope.Module.sharedModules = pthreadSharedModulesList.slice();
+        const curShared = scope.Module.sharedModules;
+        const curIsDict = Boolean(
+          curShared && typeof curShared === 'object' && !Array.isArray(curShared),
+        );
+        const incomingIsDict = Boolean(
+          modules &&
+            typeof modules === 'object' &&
+            !Array.isArray(modules) &&
+            !(modules instanceof Map),
+        );
+        if (curIsDict || incomingIsDict) {
+          const targetDict = curIsDict ? curShared : (scope.Module.sharedModules = {});
+          pthreadSharedModulesByName.forEach((m, k) => {
+            if (!targetDict[k]) {
+              targetDict[k] = m;
+            }
+          });
+        } else if (
+          !Array.isArray(curShared) ||
+          curShared.length < pthreadSharedModulesList.length
+        ) {
+          scope.Module.sharedModules = pthreadSharedModulesList.slice();
+        }
       }
     };
 
@@ -3593,12 +4305,25 @@
       log: (msg) => pthreadReport(`[wasm] ${msg}`),
       report: () => {},
       cmdBufferPool,
+      gpuRing: options.gpuRing || null,
+      maxSingleSubmitBytes:
+        Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes >= 0
+          ? options.maxSingleSubmitBytes
+          : WGPU_CMD_PROACTIVE_SPLIT_BYTES,
+      onWgpuSubmitOom: (detail) => {
+        if (detail && !detail.recovered) {
+          pthreadReport(
+            `[wgpu-submit-oom] dropped bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}`,
+          );
+        }
+      },
       wgpuSubmit: (bytes, meta) => {
         const hasRecyclableMeta = Boolean(
           meta &&
             meta.recycleBuffer === true &&
             isTransferableArrayBuffer(meta.cmdBuffer) &&
-            typeof meta.byteLength === 'number',
+            typeof meta.byteLength === 'number' &&
+            cmdBufferPool.isEligibleSize(meta.cmdBuffer.byteLength),
         );
         const cmdBuffer = hasRecyclableMeta ? meta.cmdBuffer : toTransferableArrayBuffer(bytes);
         if (!cmdBuffer) {
@@ -3831,15 +4556,31 @@
         registerPthreadSharedModules(msg.__playgta6_shared_modules_by_name);
         handled = true;
       }
-      // Passively observe CMD_LOAD sharedModules / sharedModulesByName WITHOUT stopping propagation
+      // Passively observe sharedModules / sharedModulesByName WITHOUT stopping propagation
       // so Emscripten's own pthread message handler still receives CMD_LOAD intact.
-      if (isPthreadLoadMessage(msg)) {
+      if (msg.sharedModules || msg.sharedModulesByName) {
+        let inferredNames = msg.__playgta6_shared_module_names;
+        if (
+          (!Array.isArray(inferredNames) || inferredNames.length === 0) &&
+          Array.isArray(msg.sharedModules)
+        ) {
+          const dynLibs = Array.isArray(msg.dynamicLibraries)
+            ? msg.dynamicLibraries
+            : scope && scope.Module && Array.isArray(scope.Module.dynamicLibraries)
+              ? scope.Module.dynamicLibraries
+              : null;
+          if (dynLibs && dynLibs.length === msg.sharedModules.length) {
+            inferredNames = dynLibs;
+          }
+        }
         if (msg.sharedModules) {
-          registerPthreadSharedModules(msg.sharedModules, msg.__playgta6_shared_module_names);
+          registerPthreadSharedModules(msg.sharedModules, inferredNames);
         }
         if (msg.sharedModulesByName) {
           registerPthreadSharedModules(msg.sharedModulesByName);
         }
+      }
+      if (isPthreadLoadMessage(msg)) {
         if (msg.guestModuleBytes || msg.sideModuleBytes || msg.preloadedBuffers) {
           scrubEmscriptenModuleWireBytes(msg, { recordTelemetry: false });
         }
@@ -3862,6 +4603,7 @@
         {
           sharedModuleCount: pthreadSharedModulesByName.size,
           sharedModuleHits: pthreadSharedModuleHits,
+          sharedModuleMisses: pthreadSharedModuleMisses,
           wasmMemoryBytes: readLiveWasmMemoryBytes(scope, hostImports),
         },
       );
@@ -3930,9 +4672,21 @@
       }
       return hit;
     };
+    const recordDirectSharedModuleHit = (mod) => {
+      if (mod && pthreadSharedModulesSet.has(mod)) {
+        pthreadSharedModuleDirectHits += 1;
+        pthreadSharedModuleHits += 1;
+        return true;
+      }
+      return false;
+    };
     const restoreWasmInstance = installPthreadHostImportShim(wasmTargetScope, hostImports, {
       fetchScope: scope,
       resolveSharedModule: resolvePthreadSharedModule,
+      onSharedModuleInstantiated: recordDirectSharedModuleHit,
+      onSharedModuleMiss: () => {
+        pthreadSharedModuleMisses += 1;
+      },
     });
 
     if (importScriptsFn) {
@@ -3961,6 +4715,9 @@
       getSharedModuleByName: (name) =>
         pthreadSharedModulesByName.get(normalizeSharedModuleName(name)) || null,
       getSharedModuleHits: () => pthreadSharedModuleHits,
+      getSharedModuleDirectHits: () => pthreadSharedModuleDirectHits,
+      getSharedModuleMisses: () => pthreadSharedModuleMisses,
+      getWgpuSubmitStats: () => hostImports.getWgpuSubmitStats(),
       cmdBufferPool,
       channels: {
         progress: null,
@@ -8676,73 +9433,88 @@
                   }
                 }
                 const shared = getSharedModules ? getSharedModules() : null;
+                const incomingSharedIsDict = Boolean(
+                  (msg.sharedModules &&
+                    typeof msg.sharedModules === 'object' &&
+                    !Array.isArray(msg.sharedModules)) ||
+                    (msg.cmd === PTHREAD_CMD_LOAD_NUMERIC && !Array.isArray(msg.sharedModules)),
+                );
                 const hasIncomingShared =
                   (Array.isArray(msg.sharedModules) && msg.sharedModules.length > 0) ||
+                  Boolean(
+                    msg.sharedModules &&
+                      typeof msg.sharedModules === 'object' &&
+                      !Array.isArray(msg.sharedModules),
+                  ) ||
                   Boolean(msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') ||
                   (Array.isArray(shared) && shared.length > 0);
                 if (hasIncomingShared) {
                   const mergedModules = [];
                   const mergedNames = [];
+                  const mergedDict = {};
                   const seenModules = new Set();
+                  const seenDictNormNames = new Set();
                   let hasNonEmptyName = false;
+                  const addDictKey = (rawKey, mod) => {
+                    if (typeof rawKey !== 'string' || rawKey.length === 0 || !mod) return;
+                    const norm = (extractWasmBasename(rawKey) || rawKey.trim()).toLowerCase();
+                    if (!Object.prototype.hasOwnProperty.call(mergedDict, rawKey) && (!norm || !seenDictNormNames.has(norm))) {
+                      mergedDict[rawKey] = mod;
+                      if (norm) seenDictNormNames.add(norm);
+                    }
+                  };
+                  const recordMerged = (rawEntry, rawName) => {
+                    const m = isCompiledWasmModule(rawEntry)
+                      ? rawEntry
+                      : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
+                        ? rawEntry.module
+                        : null;
+                    if (!m) return;
+                    const nameStr =
+                      typeof rawName === 'string' && rawName.length > 0
+                        ? rawName
+                        : rawEntry && typeof rawEntry === 'object' && typeof rawEntry.name === 'string'
+                          ? rawEntry.name
+                          : '';
+                    if (nameStr.length > 0) {
+                      hasNonEmptyName = true;
+                      addDictKey(nameStr, m);
+                    }
+                    if (!seenModules.has(m)) {
+                      seenModules.add(m);
+                      mergedModules.push(m);
+                      mergedNames.push(nameStr);
+                    }
+                  };
                   if (Array.isArray(msg.sharedModules)) {
                     const msgNames = Array.isArray(msg.__playgta6_shared_module_names)
                       ? msg.__playgta6_shared_module_names
                       : null;
                     for (let i = 0; i < msg.sharedModules.length; i += 1) {
-                      const rawEntry = msg.sharedModules[i];
-                      const m = isCompiledWasmModule(rawEntry)
-                        ? rawEntry
-                        : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
-                          ? rawEntry.module
-                          : null;
-                      if (m && !seenModules.has(m)) {
-                        seenModules.add(m);
-                        mergedModules.push(m);
-                        const existingName =
-                          msgNames && typeof msgNames[i] === 'string'
-                            ? msgNames[i]
-                            : rawEntry && typeof rawEntry === 'object' && typeof rawEntry.name === 'string'
-                              ? rawEntry.name
-                              : '';
-                        if (existingName.length > 0) hasNonEmptyName = true;
-                        mergedNames.push(existingName);
+                      recordMerged(
+                        msg.sharedModules[i],
+                        msgNames && typeof msgNames[i] === 'string' ? msgNames[i] : '',
+                      );
+                    }
+                  } else if (msg.sharedModules && typeof msg.sharedModules === 'object') {
+                    if (msg.sharedModules instanceof Map) {
+                      msg.sharedModules.forEach((rawEntry, key) => recordMerged(rawEntry, String(key)));
+                    } else {
+                      for (const key in msg.sharedModules) {
+                        if (!Object.prototype.hasOwnProperty.call(msg.sharedModules, key)) continue;
+                        recordMerged(msg.sharedModules[key], key);
                       }
                     }
                   }
                   if (msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') {
                     if (msg.sharedModulesByName instanceof Map) {
-                      msg.sharedModulesByName.forEach((rawEntry, key) => {
-                        const m = isCompiledWasmModule(rawEntry)
-                          ? rawEntry
-                          : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
-                            ? rawEntry.module
-                            : null;
-                        if (m && !seenModules.has(m)) {
-                          seenModules.add(m);
-                          mergedModules.push(m);
-                          const nameStr = String(key);
-                          if (nameStr.length > 0) hasNonEmptyName = true;
-                          mergedNames.push(nameStr);
-                        }
-                      });
+                      msg.sharedModulesByName.forEach((rawEntry, key) => recordMerged(rawEntry, String(key)));
                     } else {
                       for (const key in msg.sharedModulesByName) {
                         if (!Object.prototype.hasOwnProperty.call(msg.sharedModulesByName, key)) {
                           continue;
                         }
-                        const rawEntry = msg.sharedModulesByName[key];
-                        const m = isCompiledWasmModule(rawEntry)
-                          ? rawEntry
-                          : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
-                            ? rawEntry.module
-                            : null;
-                        if (m && !seenModules.has(m)) {
-                          seenModules.add(m);
-                          mergedModules.push(m);
-                          if (key.length > 0) hasNonEmptyName = true;
-                          mergedNames.push(key);
-                        }
+                        recordMerged(msg.sharedModulesByName[key], key);
                       }
                     }
                   }
@@ -8751,20 +9523,20 @@
                     const hasNamesArr = Array.isArray(sharedNames);
                     for (let i = 0; i < shared.length; i += 1) {
                       const m = shared[i];
-                      if (isCompiledWasmModule(m) && !seenModules.has(m)) {
-                        seenModules.add(m);
-                        mergedModules.push(m);
-                        const name =
-                          hasNamesArr && typeof sharedNames[i] === 'string' ? sharedNames[i] : '';
-                        if (name.length > 0) hasNonEmptyName = true;
-                        mergedNames.push(name);
-                      }
+                      const name = hasNamesArr && typeof sharedNames[i] === 'string' ? sharedNames[i] : '';
+                      recordMerged(m, name);
                     }
                   }
                   if (mergedModules.length > 0) {
-                    msg.sharedModules = mergedModules;
-                    if (hasNonEmptyName) {
-                      msg.__playgta6_shared_module_names = mergedNames;
+                    if (incomingSharedIsDict) {
+                      // Preserve Emscripten 7.0.1's plain-object `{ [libName]: WebAssembly.Module }`
+                      // dictionary shape so `sharedModules[libName]` zero-copy lookup stays intact!
+                      msg.sharedModules = mergedDict;
+                    } else {
+                      msg.sharedModules = mergedModules;
+                      if (hasNonEmptyName) {
+                        msg.__playgta6_shared_module_names = mergedNames;
+                      }
                     }
                     pthreadSharedModulesDelivered += mergedModules.length;
                     recordSharedModulesDeliveredToPthreads(mergedModules.length);
@@ -8992,6 +9764,9 @@
     WGPU_CMD_POOL_MIN_BYTES,
     WGPU_CMD_POOL_MAX_BYTES,
     WGPU_CMD_POOL_MAX_BUFFERS,
+    WGPU_CMD_POOL_MAX_TOTAL_BYTES,
+    WGPU_CMD_OOM_CHUNK_BYTES,
+    WGPU_CMD_PROACTIVE_SPLIT_BYTES,
     FAST_BOOT_EXPORT_NAMES,
     HOST_ABI_IMPORT_NAMES,
     GPU_OPCODE_PRESENT,

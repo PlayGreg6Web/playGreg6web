@@ -24,13 +24,21 @@ const USERDATA_ROOT_PREFIX = '/userdata/';
 const MAX_SAVE_SYNC_WALK_DEPTH = 16;
 const MAX_WASM_CSTRING_BYTES = 1024 * 1024;
 const WGPU_CMD_POOL_MIN_BYTES = 256 * 1024;
-const WGPU_CMD_POOL_MAX_BYTES = 32 * 1024 * 1024;
-const WGPU_CMD_POOL_MAX_BUFFERS = 3;
-const WGPU_CMD_POOL_MAX_SLACK_BYTES = 2 * 1024 * 1024;
+const WGPU_CMD_POOL_MAX_BYTES = 2 * 1024 * 1024;
+const WGPU_CMD_POOL_MAX_BUFFERS = 2;
+const WGPU_CMD_POOL_MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+const WGPU_CMD_POOL_MAX_SLACK_BYTES = 512 * 1024;
+const WGPU_CMD_OOM_CHUNK_BYTES = 512 * 1024;
+const WGPU_CMD_OOM_MIN_CHUNK_BYTES = 16 * 1024;
+const WGPU_CMD_PROACTIVE_SPLIT_BYTES = 2 * 1024 * 1024;
+const WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS = 32;
 const PTHREAD_CMD_LOAD = 'load';
 const PTHREAD_CMD_LOADED = 'loaded';
 const PTHREAD_CMD_RUN = 'run';
 const PTHREAD_CMD_OBJECT_TRANSFER = 'objectTransfer';
+const PTHREAD_CMD_LOAD_NUMERIC = 1;
+const PTHREAD_CMD_RUN_NUMERIC = 2;
+const PTHREAD_CMD_LOADED_NUMERIC = 3;
 const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2;
 const DEFAULT_HTTPFS_MAILBOX_LANES = 8;
 const DEFAULT_GUEST_MANIFEST_RELATIVE = './dist/guest_manifest.json';
@@ -72,6 +80,8 @@ const DEFAULT_RUNTIME_SCRIPT_FALLBACK = 'dist/runtime.js';
 // GpuPacketHeader / GpuOpcode from runtime/abi/playgta6_abi.h and docs/gpu_commands.md.
 // Present is opcode 7 (ClearColor is 2). Detecting opcode 2 as Present would dismiss splash on clear.
 const GPU_PACKET_HEADER_BYTES = 8;
+const GPU_OPCODE_WRITE_BUFFER = 4;
+const GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES = 16;
 const GPU_OPCODE_PRESENT = 7;
 
 // playgta6::InputState (40 bytes = 10 x 32-bit words, runtime/abi/playgta6_abi.h & docs/wasm_abi.md).
@@ -635,81 +645,71 @@ function toTransferableArrayBuffer(bytes) {
  * faults when streaming 4K Bink2 texture uploads (~12 MiB/frame).
  */
 function createWarmCmdBufferPool(options = {}) {
-  const minBytes =
-    Number.isInteger(options.minBytes) && options.minBytes > 0
-      ? options.minBytes
-      : WGPU_CMD_POOL_MIN_BYTES;
-  const maxBytes =
-    Number.isInteger(options.maxBytes) && options.maxBytes >= minBytes
-      ? options.maxBytes
-      : WGPU_CMD_POOL_MAX_BYTES;
-  const maxBuffers =
-    Number.isInteger(options.maxBuffers) && options.maxBuffers > 0
-      ? options.maxBuffers
-      : WGPU_CMD_POOL_MAX_BUFFERS;
-  const maxSlackBytes =
-    Number.isInteger(options.maxSlackBytes) && options.maxSlackBytes >= 0
-      ? options.maxSlackBytes
-      : WGPU_CMD_POOL_MAX_SLACK_BYTES;
+  const minBytes = Number.isInteger(options.minBytes) && options.minBytes > 0 ? options.minBytes : WGPU_CMD_POOL_MIN_BYTES;
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes >= minBytes ? options.maxBytes : WGPU_CMD_POOL_MAX_BYTES;
+  const maxBuffers = Number.isInteger(options.maxBuffers) && options.maxBuffers > 0 ? options.maxBuffers : WGPU_CMD_POOL_MAX_BUFFERS;
+  const maxSlackBytes = Number.isInteger(options.maxSlackBytes) && options.maxSlackBytes >= 0 ? options.maxSlackBytes : WGPU_CMD_POOL_MAX_SLACK_BYTES;
+  const defaultTotal = Number.isInteger(options.maxBytes) && options.maxBytes > WGPU_CMD_POOL_MAX_TOTAL_BYTES ? options.maxBytes : Math.min(maxBytes * maxBuffers, WGPU_CMD_POOL_MAX_TOTAL_BYTES);
+  const maxTotalBytes = Number.isInteger(options.maxTotalBytes) && options.maxTotalBytes >= minBytes ? options.maxTotalBytes : defaultTotal;
   const buffers = [];
-
+  let totalBytes = 0;
+  const pruneDetached = () => {
+    let w = 0, nextTotal = 0;
+    for (let i = 0; i < buffers.length; i += 1) {
+      const b = buffers[i];
+      if (!isTransferableArrayBuffer(b) || b.detached || b.byteLength === 0) continue;
+      if (w !== i) buffers[w] = b;
+      nextTotal += b.byteLength;
+      w += 1;
+    }
+    if (w !== buffers.length) buffers.length = w;
+    totalBytes = nextTotal;
+  };
+  const removeAt = (idx) => {
+    const removed = buffers[idx];
+    buffers.splice(idx, 1);
+    if (removed && typeof removed.byteLength === 'number') totalBytes = Math.max(0, totalBytes - removed.byteLength);
+    return removed;
+  };
   return {
-    get size() {
-      return buffers.length;
-    },
-    isEligibleSize(byteLength) {
-      return (
-        typeof byteLength === 'number' &&
-        Number.isInteger(byteLength) &&
-        byteLength >= minBytes &&
-        byteLength <= maxBytes
-      );
-    },
+    get size() { return buffers.length; },
+    get totalBytes() { pruneDetached(); return totalBytes; },
+    get maxBytes() { return maxBytes; },
+    get maxTotalBytes() { return maxTotalBytes; },
+    isEligibleSize(n) { return typeof n === 'number' && Number.isInteger(n) && n >= minBytes && n <= maxBytes && n <= maxTotalBytes; },
     acquire(byteLength) {
-      if (!this.isEligibleSize(byteLength) || buffers.length === 0) {
-        return null;
-      }
+      if (!this.isEligibleSize(byteLength) || buffers.length === 0) return null;
       const upperBound = Math.max(byteLength * 2, byteLength + maxSlackBytes);
-      let bestIndex = -1;
-      let bestSize = Infinity;
-      for (let i = buffers.length - 1; i >= 0; i -= 1) {
-        const buf = buffers[i];
-        if (!isTransferableArrayBuffer(buf) || buf.byteLength === 0) {
-          buffers.splice(i, 1);
-          continue;
-        }
-      }
+      let bestIndex = -1, bestSize = Infinity;
+      pruneDetached();
       for (let i = 0; i < buffers.length; i += 1) {
-        const buf = buffers[i];
-        const len = buf.byteLength;
-        if (len >= byteLength && len <= upperBound && len < bestSize) {
-          bestIndex = i;
-          bestSize = len;
-        }
+        const len = buffers[i].byteLength;
+        if (len >= byteLength && len <= upperBound && len < bestSize) { bestIndex = i; bestSize = len; }
       }
-      if (bestIndex < 0) {
-        return null;
-      }
-      const [picked] = buffers.splice(bestIndex, 1);
-      return picked;
+      return bestIndex < 0 ? null : removeAt(bestIndex);
     },
     recycle(buf) {
-      if (!isTransferableArrayBuffer(buf)) {
-        return false;
-      }
+      if (!isTransferableArrayBuffer(buf) || buf.detached) return false;
       const len = buf.byteLength;
-      if (len < minBytes || len > maxBytes) {
-        return false;
-      }
-      if (buffers.length >= maxBuffers) {
-        buffers.shift();
-      }
+      if (len < minBytes || len > maxBytes || len > maxTotalBytes) return false;
+      pruneDetached();
+      while (buffers.length > 0 && (buffers.length >= maxBuffers || totalBytes + len > maxTotalBytes)) removeAt(0);
       buffers.push(buf);
+      totalBytes += len;
       return true;
     },
-    clear() {
-      buffers.length = 0;
+    trim(targetMaxBytes = 0) {
+      const cap = Number.isFinite(targetMaxBytes) && targetMaxBytes > 0 ? Math.floor(targetMaxBytes) : 0;
+      pruneDetached();
+      const before = totalBytes;
+      while (buffers.length > 0 && totalBytes > cap) {
+        let hi = 0;
+        for (let i = 1; i < buffers.length; i += 1) if (buffers[i].byteLength > buffers[hi].byteLength) hi = i;
+        removeAt(hi);
+      }
+      return Math.max(0, before - totalBytes);
     },
+    clear() { buffers.length = 0; totalBytes = 0; },
   };
 }
 
@@ -806,10 +806,8 @@ function ensureTrailingSlash(base) {
 }
 
 function basenameOfPath(posixPath) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.basenameOfPath(posixPath);
-  }
-  const slash = posixPath.lastIndexOf('/');
+  if (loaderEnvHelpersApi) return loaderEnvHelpersApi.basenameOfPath(posixPath);
+  const slash = Math.max(posixPath.lastIndexOf('/'), posixPath.lastIndexOf('\\'));
   return slash < 0 ? posixPath : posixPath.slice(slash + 1);
 }
 
@@ -1879,105 +1877,230 @@ function createHostImports(options = {}) {
   const getMemory = typeof options.getMemory === 'function' ? options.getMemory : null;
   const logFn = typeof options.log === 'function' ? options.log : (msg) => report(`[wasm] ${msg}`);
   const wgpuSubmitFn = typeof options.wgpuSubmit === 'function' ? options.wgpuSubmit : null;
-  const onFirstPresent =
-    typeof options.onFirstPresent === 'function' ? options.onFirstPresent : null;
+  const onFirstPresent = typeof options.onFirstPresent === 'function' ? options.onFirstPresent : null;
   const reportFn = typeof options.report === 'function' ? options.report : report;
   const emitFirstPresentLog = options.emitFirstPresentLog === true;
   let currentHttpfsClient = options.httpfsClient || null;
-  const getHttpfsClient =
-    typeof options.getHttpfsClient === 'function' ? options.getHttpfsClient : null;
+  const getHttpfsClient = typeof options.getHttpfsClient === 'function' ? options.getHttpfsClient : null;
   const store = options.userdataStore || null;
-  const cmdBufferPool =
-    options.cmdBufferPool && typeof options.cmdBufferPool.acquire === 'function'
-      ? options.cmdBufferPool
-      : null;
+  const cmdBufferPool = options.cmdBufferPool && typeof options.cmdBufferPool.acquire === 'function' ? options.cmdBufferPool : null;
+  const gpuRing = options.gpuRing && typeof options.gpuRing === 'object' && (typeof options.gpuRing.writeBytes === 'function' || typeof options.gpuRing.tryWrite === 'function') ? options.gpuRing : null;
+  const maxSingleSubmitBytes = Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes > 0 ? options.maxSingleSubmitBytes : 0;
+  const oomChunkBytes = Number.isInteger(options.oomChunkBytes) && options.oomChunkBytes >= WGPU_CMD_OOM_MIN_CHUNK_BYTES ? options.oomChunkBytes : WGPU_CMD_OOM_CHUNK_BYTES;
+  const throwOnUnrecoverableOom = options.throwOnUnrecoverableOom === true;
+  const onWgpuSubmitOom = typeof options.onWgpuSubmitOom === 'function' ? options.onWgpuSubmitOom : null;
   let firstPresentEmitted = false;
+  let oomPressureCooldown = 0, oomRecoveries = 0, chunkedSubmits = 0, chunksEmitted = 0, droppedSubmits = 0, droppedBytesTotal = 0, sabRingSubmits = 0, oomWarningsEmitted = 0;
 
-  function activeBuffer() {
-    const raw = getMemory ? getMemory() || currentMemory : currentMemory;
-    return resolveBuffer(raw);
-  }
-
-  function activeHttpfsClient() {
-    return getHttpfsClient ? getHttpfsClient() || currentHttpfsClient : currentHttpfsClient;
-  }
-
+  function activeBuffer() { return resolveBuffer(getMemory ? getMemory() || currentMemory : currentMemory); }
+  function activeHttpfsClient() { return getHttpfsClient ? getHttpfsClient() || currentHttpfsClient : currentHttpfsClient; }
   function host_log(ptr, len) {
     const buf = activeBuffer();
     if (!buf) return;
-    const bytes = copyMemoryBytes(buf, ptr, len);
-    logFn(utf8Decoder.decode(bytes));
+    logFn(utf8Decoder.decode(copyMemoryBytes(buf, ptr, len)));
   }
-
   function emitFirstPresent(bytes, info) {
-    if (firstPresentEmitted || !info || !info.hasPresent) {
-      return;
-    }
+    if (firstPresentEmitted || !info || !info.hasPresent) return;
     firstPresentEmitted = true;
-    const detail = {
-      packetCount: info.packetCount,
-      byteLength: bytes && typeof bytes.byteLength === 'number' ? bytes.byteLength : 0,
-    };
-    try {
-      if (onFirstPresent) {
-        onFirstPresent(detail);
-      }
-    } catch {
-      // First-present hooks must never break the GPU submit path.
+    const detail = { packetCount: info.packetCount, byteLength: bytes && typeof bytes.byteLength === 'number' ? bytes.byteLength : 0 };
+    try { if (onFirstPresent) onFirstPresent(detail); } catch {}
+    try { reportFn('[boot] FIRST_PRESENT'); } catch {}
+    if (emitFirstPresentLog) { try { logFn('[boot] FIRST_PRESENT'); } catch {} }
+  }
+  const rU16 = (u8, o) => u8[o] | (u8[o + 1] << 8);
+  const rU32 = (u8, o) => (u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16) | (u8[o + 3] << 24)) >>> 0;
+  const wU16 = (u8, o, v) => { u8[o] = v & 0xff; u8[o + 1] = (v >>> 8) & 0xff; };
+  const wU32 = (u8, o, v) => { u8[o] = v & 0xff; u8[o + 1] = (v >>> 8) & 0xff; u8[o + 2] = (v >>> 16) & 0xff; u8[o + 3] = (v >>> 24) & 0xff; };
+  const isPoolEligible = (n) => Boolean(cmdBufferPool && (typeof cmdBufferPool.isEligibleSize === 'function' ? cmdBufferPool.isEligibleSize(n) : n >= WGPU_CMD_POOL_MIN_BYTES && n <= WGPU_CMD_POOL_MAX_BYTES));
+  function canSplitBatch(u8, start, len, chunkTarget) {
+    const end = start + len;
+    let cur = start, cnt = 0, op0 = -1, pay0 = 0;
+    while (cur < end) {
+      if (cur + GPU_PACKET_HEADER_BYTES > end) return false;
+      const op = rU16(u8, cur), pay = rU32(u8, cur + 4), nxt = cur + GPU_PACKET_HEADER_BYTES + pay;
+      if (nxt > end) return false;
+      if (cnt === 0) { op0 = op; pay0 = pay; }
+      cnt += 1; cur = nxt;
     }
-    try {
-      reportFn('[boot] FIRST_PRESENT');
-    } catch {
-      // Progress channel failures are non-fatal.
+    if (cnt >= 2) return true;
+    if (cnt === 1 && op0 === GPU_OPCODE_WRITE_BUFFER && pay0 >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES) {
+      const dLen = rU32(u8, start + GPU_PACKET_HEADER_BYTES + 8);
+      return GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + dLen <= pay0 && dLen > chunkTarget;
     }
-    // Do not call host_log's logFn unless asked: existing Wasm64 tests treat `log` as host_log only.
-    if (emitFirstPresentLog) {
-      try {
-        logFn('[boot] FIRST_PRESENT');
-      } catch {
-        // Boot log failures are non-fatal.
+    return false;
+  }
+  function dispatchChunk(view, bufObj, byteLength, usePool) {
+    if (!firstPresentEmitted) emitFirstPresent(view, inspectGpuPacketBatchForPresent(view));
+    if (!wgpuSubmitFn) return;
+    if (usePool) wgpuSubmitFn(view, { cmdBuffer: bufObj, byteLength, recycleBuffer: true });
+    else wgpuSubmitFn(view);
+  }
+  function allocChunk(size, allowPool, cleared) {
+    const eligible = allowPool && isPoolEligible(size);
+    if (eligible) { const p = cmdBufferPool.acquire(size); if (p) return { buf: p, pooled: true, cleared }; }
+    try { return { buf: new ArrayBuffer(size), pooled: eligible, cleared }; } catch (err) {
+      if (!isRangeErrorLike(err)) throw err;
+      if (!cleared && cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
+        cmdBufferPool.clear();
+        try { return { buf: new ArrayBuffer(size), pooled: eligible, cleared: true }; } catch (retryErr) {
+          if (!isRangeErrorLike(retryErr)) throw retryErr;
+          return { buf: null, pooled: false, cleared: true, error: retryErr };
+        }
       }
+      return { buf: null, pooled: false, cleared, error: err };
     }
   }
-
+  function submitSplitWriteBuffer(u8, pktOff, pktFlags, payloadBytes, cap, allowPool, poolCleared) {
+    const pOff = pktOff + GPU_PACKET_HEADER_BYTES, id = rU32(u8, pOff), baseDst = rU32(u8, pOff + 4), totalData = rU32(u8, pOff + 8), rsv = rU32(u8, pOff + 12);
+    if (GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + totalData > payloadBytes) return { ok: false, chunks: 0, cleared: poolCleared, error: null };
+    const dataBase = pOff + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES, ovh = GPU_PACKET_HEADER_BYTES + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES;
+    let maxData = Math.max(4096, (cap - ovh) & ~3), written = 0, chunks = 0, cleared = poolCleared, lastErr = null;
+    while (written < totalData) {
+      const rem = totalData - written;
+      let sub = rem <= maxData ? rem : maxData & ~3;
+      if (sub <= 0) sub = rem;
+      const allocBytes = ovh + sub, alloc = allocChunk(allocBytes, allowPool, cleared);
+      cleared = alloc.cleared;
+      if (!alloc.buf) {
+        lastErr = alloc.error || lastErr;
+        if (maxData > 4096) { maxData = Math.max(4096, (maxData >>> 1) & ~3); continue; }
+        return { ok: false, chunks, cleared, error: lastErr };
+      }
+      const view = new Uint8Array(alloc.buf, 0, allocBytes);
+      wU16(view, 0, GPU_OPCODE_WRITE_BUFFER); wU16(view, 2, pktFlags); wU32(view, 4, GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES + sub);
+      wU32(view, 8, id); wU32(view, 12, (baseDst + written) >>> 0); wU32(view, 16, sub); wU32(view, 20, rsv);
+      view.set(u8.subarray(dataBase + written, dataBase + written + sub), ovh);
+      dispatchChunk(view, alloc.buf, allocBytes, alloc.pooled);
+      written += sub; chunks += 1;
+    }
+    return { ok: true, chunks, cleared, error: null };
+  }
+  function submitChunked(u8, start, totalLen, initialCap, allowPool, poolCleared) {
+    const end = start + totalLen;
+    let cur = start, lim = Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, initialCap), cleared = poolCleared, chunks = 0, lastErr = null;
+    while (cur < end) {
+      if (cur + GPU_PACKET_HEADER_BYTES > end) {
+        const tailLen = end - cur, a = allocChunk(tailLen, false, cleared);
+        cleared = a.cleared;
+        if (!a.buf) return { ok: false, chunks, droppedBytes: tailLen, cleared, error: a.error || lastErr };
+        const v = new Uint8Array(a.buf, 0, tailLen); v.set(u8.subarray(cur, end));
+        dispatchChunk(v, a.buf, tailLen, false); chunks += 1; cur = end; break;
+      }
+      const op = rU16(u8, cur), fl = rU16(u8, cur + 2), pay = rU32(u8, cur + 4), pktTot = GPU_PACKET_HEADER_BYTES + pay;
+      if (cur + pktTot > end) {
+        const remLen = end - cur, a = allocChunk(remLen, false, cleared);
+        cleared = a.cleared;
+        if (!a.buf) return { ok: false, chunks, droppedBytes: remLen, cleared, error: a.error || lastErr };
+        const v = new Uint8Array(a.buf, 0, remLen); v.set(u8.subarray(cur, end));
+        dispatchChunk(v, a.buf, remLen, false); chunks += 1; cur = end; break;
+      }
+      if (pktTot > lim) {
+        if (op === GPU_OPCODE_WRITE_BUFFER && pay >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES) {
+          const sp = submitSplitWriteBuffer(u8, cur, fl, pay, lim, allowPool, cleared);
+          cleared = sp.cleared; chunks += sp.chunks;
+          if (!sp.ok) return { ok: false, chunks, droppedBytes: end - cur, cleared, error: sp.error || lastErr };
+          cur += pktTot; continue;
+        }
+        const a = allocChunk(pktTot, false, cleared); cleared = a.cleared;
+        if (!a.buf) return { ok: false, chunks, droppedBytes: end - cur, cleared, error: a.error || lastErr };
+        const v = new Uint8Array(a.buf, 0, pktTot); v.set(u8.subarray(cur, cur + pktTot));
+        dispatchChunk(v, a.buf, pktTot, false); chunks += 1; cur += pktTot; continue;
+      }
+      let gEnd = cur + pktTot, gCnt = 1;
+      while (gEnd + GPU_PACKET_HEADER_BYTES <= end) {
+        const nTot = GPU_PACKET_HEADER_BYTES + rU32(u8, gEnd + 4);
+        if (gEnd + nTot > end || gEnd - cur + nTot > lim) break;
+        gEnd += nTot; gCnt += 1;
+      }
+      const gLen = gEnd - cur, a = allocChunk(gLen, allowPool, cleared); cleared = a.cleared;
+      if (!a.buf) {
+        lastErr = a.error || lastErr;
+        if (gCnt > 1 || lim > WGPU_CMD_OOM_MIN_CHUNK_BYTES) {
+          lim = Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, Math.min(lim >>> 1, gLen >>> 1));
+          if (gCnt === 1 && gLen <= WGPU_CMD_OOM_MIN_CHUNK_BYTES) return { ok: false, chunks, droppedBytes: end - cur, cleared, error: lastErr };
+          continue;
+        }
+        if (op === GPU_OPCODE_WRITE_BUFFER && pay > 4096 + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES) {
+          const sp = submitSplitWriteBuffer(u8, cur, fl, pay, 4096 + GPU_PACKET_HEADER_BYTES + GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES, false, cleared);
+          cleared = sp.cleared; chunks += sp.chunks;
+          if (sp.ok) { cur += pktTot; continue; }
+          lastErr = sp.error || lastErr;
+        }
+        return { ok: false, chunks, droppedBytes: end - cur, cleared, error: lastErr };
+      }
+      const v = new Uint8Array(a.buf, 0, gLen); v.set(u8.subarray(cur, gEnd));
+      dispatchChunk(v, a.buf, gLen, a.pooled); chunks += 1; cur = gEnd;
+    }
+    return { ok: true, chunks, droppedBytes: 0, cleared, error: null };
+  }
+  function notifyOom(detail) {
+    if (onWgpuSubmitOom) { try { onWgpuSubmitOom(detail); } catch {} }
+    if (oomWarningsEmitted < 8) {
+      oomWarningsEmitted += 1;
+      try { reportFn(`[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}`); } catch {}
+    }
+  }
   function host_wgpu_submit(ptr, len) {
     const buf = activeBuffer();
     if (!buf) return;
-    if (cmdBufferPool) {
-      const byteOffset = ptrToNumber(ptr, 'ptr');
-      const byteLength = ptrToNumber(len, 'len');
-      if (byteOffset + byteLength > buf.byteLength) {
-        throw new RangeError(`Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`);
-      }
-      if (byteLength >= WGPU_CMD_POOL_MIN_BYTES && byteLength <= WGPU_CMD_POOL_MAX_BYTES) {
-        let targetBuf = cmdBufferPool.acquire(byteLength);
-        if (!targetBuf) {
-          try { targetBuf = new ArrayBuffer(byteLength); } catch (err) {
-            if (isRangeErrorLike(err) && typeof cmdBufferPool.clear === 'function') {
-              cmdBufferPool.clear();
-              try { targetBuf = new ArrayBuffer(byteLength); } catch (retryErr) { rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength); }
-            } else { rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength); }
-          }
-        }
-        const targetView = new Uint8Array(targetBuf, 0, byteLength);
-        if (byteLength > 0) targetView.set(new Uint8Array(buf, byteOffset, byteLength));
-        if (!firstPresentEmitted) emitFirstPresent(targetView, inspectGpuPacketBatchForPresent(targetView));
-        if (wgpuSubmitFn) wgpuSubmitFn(targetView, { cmdBuffer: targetBuf, byteLength, recycleBuffer: true });
-        return;
-      }
+    const byteOffset = ptrToNumber(ptr, 'ptr'), byteLength = ptrToNumber(len, 'len');
+    if (byteOffset + byteLength > buf.byteLength) {
+      throw new RangeError(`Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`);
     }
-    let bytes;
-    try { bytes = copyMemoryBytes(buf, ptr, len); } catch (err) {
-      if (isRangeErrorLike(err) && !/^Wasm memory read out of bounds/i.test(err.message || '')) {
-        const byteLength = ptrToNumber(len, 'len');
+    if (byteLength === 0) { if (wgpuSubmitFn) wgpuSubmitFn(new Uint8Array(0)); return; }
+    const heapU8 = new Uint8Array(buf);
+    if (gpuRing) {
+      const slice = heapU8.subarray(byteOffset, byteOffset + byteLength);
+      let ok = false;
+      try {
+        const r = typeof gpuRing.writeBytes === 'function' ? gpuRing.writeBytes(slice) : gpuRing.tryWrite(slice);
+        ok = r === true || (typeof r === 'number' && r === byteLength);
+      } catch {}
+      if (ok) { sabRingSubmits += 1; if (!firstPresentEmitted) emitFirstPresent(slice, inspectGpuPacketBatchForPresent(slice)); return; }
+    }
+    const proactiveCap = oomPressureCooldown > 0 ? oomChunkBytes : maxSingleSubmitBytes;
+    if (wgpuSubmitFn && proactiveCap > 0 && byteLength > proactiveCap && canSplitBatch(heapU8, byteOffset, byteLength, oomChunkBytes)) {
+      const allowPool = oomPressureCooldown === 0;
+      if (oomPressureCooldown > 0) oomPressureCooldown -= 1;
+      const sp = submitChunked(heapU8, byteOffset, byteLength, oomChunkBytes, allowPool, false);
+      if (sp.ok) { chunkedSubmits += 1; chunksEmitted += sp.chunks; return; }
+      oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS; droppedSubmits += 1; droppedBytesTotal += sp.droppedBytes;
+      notifyOom({ recovered: false, byteLength, chunks: sp.chunks, droppedBytes: sp.droppedBytes, wasmMemBytes: buf.byteLength });
+      if (throwOnUnrecoverableOom && sp.error) rethrowArrayBufferOom(sp.error, 'host_wgpu_submit', byteLength, buf.byteLength);
+      return;
+    }
+    const eligible = isPoolEligible(byteLength);
+    let targetBuf = eligible ? cmdBufferPool.acquire(byteLength) : null, oomErr = null, poolCleared = false;
+    if (!targetBuf) {
+      try { targetBuf = eligible ? new ArrayBuffer(byteLength) : copyMemoryBytes(buf, byteOffset, byteLength).buffer; } catch (err) {
+        if (!isRangeErrorLike(err) || /^Wasm memory read out of bounds/i.test(err.message || '')) throw err;
         if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
-          cmdBufferPool.clear();
-          try { bytes = copyMemoryBytes(buf, ptr, len); } catch (retryErr) { rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength); }
-        } else { rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength); }
-      } else { throw err; }
+          cmdBufferPool.clear(); poolCleared = true;
+          try { targetBuf = eligible ? new ArrayBuffer(byteLength) : copyMemoryBytes(buf, byteOffset, byteLength).buffer; } catch (retryErr) {
+            if (!isRangeErrorLike(retryErr)) throw retryErr;
+            oomErr = retryErr;
+          }
+        } else { oomErr = err; }
+      }
     }
-    if (!firstPresentEmitted) emitFirstPresent(bytes, inspectGpuPacketBatchForPresent(bytes));
-    if (wgpuSubmitFn) wgpuSubmitFn(bytes);
+    if (targetBuf) {
+      const view = new Uint8Array(targetBuf, 0, byteLength);
+      if (eligible) view.set(heapU8.subarray(byteOffset, byteOffset + byteLength));
+      dispatchChunk(view, targetBuf, byteLength, eligible);
+      return;
+    }
+    if (!wgpuSubmitFn) rethrowArrayBufferOom(oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+    oomPressureCooldown = WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS;
+    const chunkTarget = Math.min(oomChunkBytes, Math.max(WGPU_CMD_OOM_MIN_CHUNK_BYTES, byteLength >>> 1));
+    const res = submitChunked(heapU8, byteOffset, byteLength, chunkTarget, false, poolCleared);
+    if (res.ok) {
+      oomRecoveries += 1; chunkedSubmits += 1; chunksEmitted += res.chunks;
+      notifyOom({ recovered: true, byteLength, chunks: res.chunks, droppedBytes: 0, wasmMemBytes: buf.byteLength });
+      return;
+    }
+    droppedSubmits += 1; droppedBytesTotal += res.droppedBytes;
+    notifyOom({ recovered: false, byteLength, chunks: res.chunks, droppedBytes: res.droppedBytes, wasmMemBytes: buf.byteLength });
+    if (throwOnUnrecoverableOom) rethrowArrayBufferOom(res.error || oomErr, 'host_wgpu_submit', byteLength, buf.byteLength);
   }
 
   function host_httpfs_open(ptr, len) {
@@ -2096,13 +2219,12 @@ function createHostImports(options = {}) {
   };
 
   return {
-    env,
-    userdata,
-    setMemory(mem) {
-      currentMemory = mem || null;
-    },
-    setHttpfsClient(client) {
-      currentHttpfsClient = client || null;
+    env, userdata,
+    getMemory() { return getMemory ? getMemory() || currentMemory : currentMemory; },
+    setMemory(mem) { currentMemory = mem || null; },
+    setHttpfsClient(client) { currentHttpfsClient = client || null; },
+    getWgpuSubmitStats() {
+      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, oomPressureCooldown };
     },
   };
 }
@@ -2696,6 +2818,7 @@ function formatPthreadWorkerErrorEvent(ev, workerName, extra = null) {
   if (extra && typeof extra === 'object') {
     if (Number.isFinite(extra.sharedModuleCount)) parts.push(`sharedModules=${Math.max(0, Math.floor(extra.sharedModuleCount))}`);
     if (Number.isFinite(extra.sharedModuleHits)) parts.push(`sharedHits=${Math.max(0, Math.floor(extra.sharedModuleHits))}`);
+    if (Number.isFinite(extra.sharedModuleMisses) && extra.sharedModuleMisses > 0) parts.push(`sharedMisses=${Math.floor(extra.sharedModuleMisses)}`);
     if (Number.isFinite(extra.pthreadActiveCount)) parts.push(`activePthreads=${Math.max(0, Math.floor(extra.pthreadActiveCount))}`);
     if (Number.isFinite(extra.wasmMemoryBytes) && extra.wasmMemoryBytes >= 0) {
       wasmMemoryBytes = Math.floor(extra.wasmMemoryBytes);
@@ -2756,6 +2879,7 @@ function installCoordinatorSharedWasmGuard(globalScope, options = {}) {
   const safeOpts = options && typeof options === 'object' ? options : {};
   const resolveSharedModule = typeof safeOpts.resolveSharedModule === 'function' ? safeOpts.resolveSharedModule : null;
   const onModuleCompiled = typeof safeOpts.onModuleCompiled === 'function' ? safeOpts.onModuleCompiled : null;
+  const onSharedModuleMiss = typeof safeOpts.onSharedModuleMiss === 'function' ? safeOpts.onSharedModuleMiss : null;
   if (!globalScope || (!resolveSharedModule && !onModuleCompiled)) {
     return function noopRestore() {};
   }
@@ -2841,6 +2965,9 @@ function installCoordinatorSharedWasmGuard(globalScope, options = {}) {
         if (isCompiledWasmModule(cachedMod, modCheckNs)) {
           return Promise.resolve(createSharedWasmStubResponse(rawUrl, getOrBuildStubBytes(cachedMod, rawUrl), cachedMod, stubBufferToModule, ResponseCtor));
         }
+        if (onSharedModuleMiss && GUEST_SIDE_MODULE_BASENAME_RE.test(extractWasmBasename(rawUrl))) {
+          try { onSharedModuleMiss(rawUrl); } catch {}
+        }
       }
       const fetchRes = OriginalFetch.apply(this || fetchScope, arguments);
       if (onModuleCompiled && rawUrl && GUEST_SIDE_MODULE_BASENAME_RE.test(extractWasmBasename(rawUrl)) && fetchRes && typeof fetchRes.then === 'function') {
@@ -2894,6 +3021,9 @@ function installCoordinatorSharedWasmGuard(globalScope, options = {}) {
           if ((typeof method === 'string' ? method.trim().toUpperCase() : 'GET') === 'GET' && hitUrl) {
             const candidate = resolveSharedModule(hitUrl);
             if (isCompiledWasmModule(candidate, modCheckNs)) { hitMod = candidate; return undefined; }
+            if (onSharedModuleMiss && GUEST_SIDE_MODULE_BASENAME_RE.test(extractWasmBasename(hitUrl))) {
+              try { onSharedModuleMiss(hitUrl); } catch {}
+            }
           }
           return origOpen.apply(xhr, arguments);
         };
@@ -3066,96 +3196,46 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
  * Returns an idempotent restore function.
  */
 function installPthreadHostImportShim(globalScope, hostImports, shimOptions = {}) {
-  if (
-    !globalScope ||
-    !globalScope.WebAssembly ||
-    typeof globalScope.WebAssembly.Instance !== 'function'
-  ) {
+  if (!globalScope || !globalScope.WebAssembly || typeof globalScope.WebAssembly.Instance !== 'function') {
     return function noopRestore() {};
   }
-
   const wasmNs = globalScope.WebAssembly;
   const OriginalInstance = wasmNs.Instance;
-  const OriginalInstantiate =
-    typeof wasmNs.instantiate === 'function' ? wasmNs.instantiate : null;
-  const OriginalInstantiateStreaming =
-    typeof wasmNs.instantiateStreaming === 'function' ? wasmNs.instantiateStreaming : null;
-  const resolveSharedModule =
-    shimOptions && typeof shimOptions.resolveSharedModule === 'function'
-      ? shimOptions.resolveSharedModule
-      : null;
-  const fetchScope =
-    shimOptions && shimOptions.fetchScope ? shimOptions.fetchScope : globalScope;
-  const hostEnv =
-    hostImports && typeof hostImports === 'object'
-      ? hostImports.env && typeof hostImports.env === 'object'
-        ? hostImports.env
-        : hostImports
-      : null;
+  const OriginalInstantiate = typeof wasmNs.instantiate === 'function' ? wasmNs.instantiate : null;
+  const OriginalInstantiateStreaming = typeof wasmNs.instantiateStreaming === 'function' ? wasmNs.instantiateStreaming : null;
+  const resolveSharedModule = shimOptions && typeof shimOptions.resolveSharedModule === 'function' ? shimOptions.resolveSharedModule : null;
+  const onSharedModuleInstantiated = shimOptions && typeof shimOptions.onSharedModuleInstantiated === 'function' ? shimOptions.onSharedModuleInstantiated : null;
+  const onSharedModuleMiss = shimOptions && typeof shimOptions.onSharedModuleMiss === 'function' ? shimOptions.onSharedModuleMiss : null;
+  const fetchScope = shimOptions && shimOptions.fetchScope ? shimOptions.fetchScope : globalScope;
+  const hostEnv = hostImports && typeof hostImports === 'object' ? (hostImports.env && typeof hostImports.env === 'object' ? hostImports.env : hostImports) : null;
 
-  // Install shared side-module fetch + XHR + compile + Module + compileStreaming guard first.
   const restoreSharedShim = resolveSharedModule
-    ? installCoordinatorSharedWasmGuard(globalScope, {
-        fetchScope,
-        wasmNs,
-        resolveSharedModule,
-        wrapInstantiate: false,
-        wrapInstantiateStreaming: false,
-      })
+    ? installCoordinatorSharedWasmGuard(globalScope, { fetchScope, wasmNs, resolveSharedModule, onSharedModuleMiss, wrapInstantiate: false, wrapInstantiateStreaming: false })
     : null;
-  const resolveCachedModuleFromBytes =
-    restoreSharedShim && typeof restoreSharedShim.resolveCachedModuleFromBytes === 'function'
-      ? restoreSharedShim.resolveCachedModuleFromBytes
-      : () => null;
-
+  const resolveCachedModuleFromBytes = restoreSharedShim && typeof restoreSharedShim.resolveCachedModuleFromBytes === 'function' ? restoreSharedShim.resolveCachedModuleFromBytes : () => null;
   const cancelResponseBodyQuietly = (resp) => {
-    try {
-      if (resp && resp.body && typeof resp.body.cancel === 'function' && !resp.bodyUsed) {
-        const p = resp.body.cancel();
-        if (p && typeof p.catch === 'function') {
-          p.catch(() => {});
-        }
-      }
-    } catch {
-      // Ignore body cancel errors on mock or already-consumed Response objects.
-    }
+    try { if (resp && resp.body && typeof resp.body.cancel === 'function' && !resp.bodyUsed) { const p = resp.body.cancel(); if (p && typeof p.catch === 'function') p.catch(() => {}); } } catch {}
   };
-
   const bindExportedMemoryIfNeeded = (rawImports, instance) => {
-    if (
-      (!rawImports || !extractMemoryFromImports(rawImports)) &&
-      instance &&
-      instance.exports &&
-      instance.exports.memory &&
-      hostImports &&
-      typeof hostImports.setMemory === 'function'
-    ) {
+    if ((!rawImports || !extractMemoryFromImports(rawImports)) && instance && instance.exports && instance.exports.memory && hostImports && typeof hostImports.setMemory === 'function') {
       hostImports.setMemory(instance.exports.memory);
     }
   };
-
   const WrappedInstance = new Proxy(OriginalInstance, {
     construct(target, args, newTarget) {
       const nextArgs = Array.prototype.slice.call(args);
       const rawImports = nextArgs.length >= 2 ? nextArgs[1] : undefined;
-
-      if (rawImports && typeof rawImports === 'object') {
-        nextArgs[1] = patchPthreadWasmImports(
-          nextArgs[0],
-          rawImports,
-          wasmNs,
-          hostImports,
-          hostEnv,
-        );
+      if (onSharedModuleInstantiated && nextArgs.length >= 1 && isCompiledWasmModule(nextArgs[0], wasmNs)) {
+        try { onSharedModuleInstantiated(nextArgs[0]); } catch {}
       }
-
-      const targetNew = newTarget === WrappedInstance ? target : newTarget;
-      const instance = Reflect.construct(target, nextArgs, targetNew);
+      if (rawImports && typeof rawImports === 'object') {
+        nextArgs[1] = patchPthreadWasmImports(nextArgs[0], rawImports, wasmNs, hostImports, hostEnv);
+      }
+      const instance = Reflect.construct(target, nextArgs, newTarget === WrappedInstance ? target : newTarget);
       bindExportedMemoryIfNeeded(rawImports, instance);
       return instance;
     },
   });
-
   wasmNs.Instance = WrappedInstance;
 
   let WrappedInstantiate = null;
@@ -3163,34 +3243,17 @@ function installPthreadHostImportShim(globalScope, hostImports, shimOptions = {}
     WrappedInstantiate = function wrappedWasmInstantiate(moduleOrBytes, imports) {
       const cachedMod = resolveCachedModuleFromBytes(moduleOrBytes);
       if (cachedMod) {
-        const patchedImports =
-          imports && typeof imports === 'object'
-            ? patchPthreadWasmImports(cachedMod, imports, wasmNs, hostImports, hostEnv)
-            : imports;
-        const res =
-          arguments.length >= 2
-            ? OriginalInstantiate.call(wasmNs, cachedMod, patchedImports)
-            : OriginalInstantiate.call(wasmNs, cachedMod);
-        return Promise.resolve(res).then((instance) => {
-          bindExportedMemoryIfNeeded(imports, instance);
-          return { instance, module: cachedMod };
-        });
+        const patchedImports = imports && typeof imports === 'object' ? patchPthreadWasmImports(cachedMod, imports, wasmNs, hostImports, hostEnv) : imports;
+        const res = arguments.length >= 2 ? OriginalInstantiate.call(wasmNs, cachedMod, patchedImports) : OriginalInstantiate.call(wasmNs, cachedMod);
+        return Promise.resolve(res).then((instance) => { bindExportedMemoryIfNeeded(imports, instance); return { instance, module: cachedMod }; });
       }
-      const patchedImports =
-        imports && typeof imports === 'object'
-          ? patchPthreadWasmImports(moduleOrBytes, imports, wasmNs, hostImports, hostEnv)
-          : imports;
-      const res =
-        arguments.length >= 2
-          ? OriginalInstantiate.call(wasmNs, moduleOrBytes, patchedImports)
-          : OriginalInstantiate.call(wasmNs, moduleOrBytes);
+      if (onSharedModuleInstantiated && isCompiledWasmModule(moduleOrBytes, wasmNs)) {
+        try { onSharedModuleInstantiated(moduleOrBytes); } catch {}
+      }
+      const patchedImports = imports && typeof imports === 'object' ? patchPthreadWasmImports(moduleOrBytes, imports, wasmNs, hostImports, hostEnv) : imports;
+      const res = arguments.length >= 2 ? OriginalInstantiate.call(wasmNs, moduleOrBytes, patchedImports) : OriginalInstantiate.call(wasmNs, moduleOrBytes);
       if (res && typeof res.then === 'function') {
-        return res.then((instantiated) => {
-          const instance =
-            instantiated && instantiated.instance ? instantiated.instance : instantiated;
-          bindExportedMemoryIfNeeded(imports, instance);
-          return instantiated;
-        });
+        return res.then((instantiated) => { bindExportedMemoryIfNeeded(imports, instantiated && instantiated.instance ? instantiated.instance : instantiated); return instantiated; });
       }
       return res;
     };
@@ -3206,33 +3269,20 @@ function installPthreadHostImportShim(globalScope, hostImports, shimOptions = {}
           const cachedMod = resolveSharedModule(respUrl);
           if (isCompiledWasmModule(cachedMod, wasmNs)) {
             cancelResponseBodyQuietly(resp);
-            const patchedImports =
-              imports && typeof imports === 'object'
-                ? patchPthreadWasmImports(cachedMod, imports, wasmNs, hostImports, hostEnv)
-                : imports;
+            const patchedImports = imports && typeof imports === 'object' ? patchPthreadWasmImports(cachedMod, imports, wasmNs, hostImports, hostEnv) : imports;
             if (OriginalInstantiate) {
-              return OriginalInstantiate.call(wasmNs, cachedMod, patchedImports).then((instance) => {
-                bindExportedMemoryIfNeeded(imports, instance);
-                return { instance, module: cachedMod };
-              });
+              return OriginalInstantiate.call(wasmNs, cachedMod, patchedImports).then((instance) => { bindExportedMemoryIfNeeded(imports, instance); return { instance, module: cachedMod }; });
             }
             const instance = new OriginalInstance(cachedMod, patchedImports);
             bindExportedMemoryIfNeeded(imports, instance);
             return { instance, module: cachedMod };
           }
         }
-        const patchedImports =
-          imports && typeof imports === 'object'
-            ? patchPthreadWasmImports(null, imports, wasmNs, hostImports, hostEnv)
-            : imports;
-        return OriginalInstantiateStreaming.call(wasmNs, Promise.resolve(resp), patchedImports).then(
-          (instantiated) => {
-            const instance =
-              instantiated && instantiated.instance ? instantiated.instance : instantiated;
-            bindExportedMemoryIfNeeded(imports, instance);
-            return instantiated;
-          },
-        );
+        const patchedImports = imports && typeof imports === 'object' ? patchPthreadWasmImports(null, imports, wasmNs, hostImports, hostEnv) : imports;
+        return OriginalInstantiateStreaming.call(wasmNs, Promise.resolve(resp), patchedImports).then((instantiated) => {
+          bindExportedMemoryIfNeeded(imports, instantiated && instantiated.instance ? instantiated.instance : instantiated);
+          return instantiated;
+        });
       });
     };
     wasmNs.instantiateStreaming = WrappedInstantiateStreaming;
@@ -3240,22 +3290,12 @@ function installPthreadHostImportShim(globalScope, hostImports, shimOptions = {}
 
   let restored = false;
   return function restorePthreadHostImportShim() {
-    if (restored) {
-      return;
-    }
+    if (restored) return;
     restored = true;
-    if (wasmNs.Instance === WrappedInstance) {
-      wasmNs.Instance = OriginalInstance;
-    }
-    if (OriginalInstantiate && wasmNs.instantiate === WrappedInstantiate) {
-      wasmNs.instantiate = OriginalInstantiate;
-    }
-    if (OriginalInstantiateStreaming && wasmNs.instantiateStreaming === WrappedInstantiateStreaming) {
-      wasmNs.instantiateStreaming = OriginalInstantiateStreaming;
-    }
-    if (restoreSharedShim) {
-      restoreSharedShim();
-    }
+    if (wasmNs.Instance === WrappedInstance) wasmNs.Instance = OriginalInstance;
+    if (OriginalInstantiate && wasmNs.instantiate === WrappedInstantiate) wasmNs.instantiate = OriginalInstantiate;
+    if (OriginalInstantiateStreaming && wasmNs.instantiateStreaming === WrappedInstantiateStreaming) wasmNs.instantiateStreaming = OriginalInstantiateStreaming;
+    if (restoreSharedShim) restoreSharedShim();
   };
 }
 
@@ -3524,101 +3564,67 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
   let attachedHttpfsPreferredLane = 0;
   let httpfsChannel = null;
 
-  // W371 (#1077): Track precompiled WebAssembly.Module side modules delivered via CMD_LOAD
-  // or options so pthreads reuse compiled modules without ever re-fetching or re-compiling.
   const pthreadSharedModulesByName = new Map();
   const pthreadSharedModulesList = [];
+  const pthreadSharedModulesSet = new Set();
   let pthreadSharedModuleHits = 0;
+  let pthreadSharedModuleDirectHits = 0;
+  let pthreadSharedModuleMisses = 0;
 
   const normalizeSharedModuleName = (rawName) => {
-    if (typeof rawName !== 'string' || rawName.length === 0) {
-      return '';
-    }
-    const base = extractWasmBasename(rawName) || rawName.trim();
-    return base.toLowerCase();
+    if (typeof rawName !== 'string' || rawName.length === 0) return '';
+    return (extractWasmBasename(rawName) || rawName.trim()).toLowerCase();
   };
+  const unwrapCompiledMod = (raw, wasmNs) =>
+    isCompiledWasmModule(raw, wasmNs) ? raw : raw && typeof raw === 'object' && isCompiledWasmModule(raw.module, wasmNs) ? raw.module : null;
 
   const registerPthreadSharedModules = (modules, names) => {
-    const targetWasmNs =
-      scope && scope.WebAssembly
-        ? scope.WebAssembly
-        : typeof globalThis !== 'undefined' && globalThis.WebAssembly
-          ? globalThis.WebAssembly
-          : null;
+    const targetWasmNs = (scope && scope.WebAssembly) || (typeof globalThis !== 'undefined' && globalThis.WebAssembly) || null;
+    const addMod = (mod, name) => {
+      if (!mod) return;
+      const norm = normalizeSharedModuleName(name);
+      if (norm) pthreadSharedModulesByName.set(norm, mod);
+      if (!pthreadSharedModulesSet.has(mod)) {
+        pthreadSharedModulesSet.add(mod);
+        pthreadSharedModulesList.push(mod);
+      }
+    };
     if (modules && typeof modules === 'object' && !Array.isArray(modules)) {
       if (modules instanceof Map) {
-        modules.forEach((mod, key) => {
-          if (isCompiledWasmModule(mod, targetWasmNs)) {
-            const norm = normalizeSharedModuleName(String(key));
-            if (norm) {
-              pthreadSharedModulesByName.set(norm, mod);
-            }
-            if (!pthreadSharedModulesList.includes(mod)) {
-              pthreadSharedModulesList.push(mod);
-            }
-          }
-        });
+        modules.forEach((raw, key) => addMod(unwrapCompiledMod(raw, targetWasmNs), String(key)));
       } else {
         const keys = Object.keys(modules);
-        for (let i = 0; i < keys.length; i += 1) {
-          const mod = modules[keys[i]];
-          if (isCompiledWasmModule(mod, targetWasmNs)) {
-            const norm = normalizeSharedModuleName(keys[i]);
-            if (norm) {
-              pthreadSharedModulesByName.set(norm, mod);
-            }
-            if (!pthreadSharedModulesList.includes(mod)) {
-              pthreadSharedModulesList.push(mod);
-            }
-          }
-        }
+        for (let i = 0; i < keys.length; i += 1) addMod(unwrapCompiledMod(modules[keys[i]], targetWasmNs), keys[i]);
       }
     } else if (Array.isArray(modules)) {
       stripWireBytesFromSharedModules(modules, { wasmApi: targetWasmNs, recordTelemetry: false });
       for (let i = 0; i < modules.length; i += 1) {
-        const mod = modules[i];
-        if (!isCompiledWasmModule(mod, targetWasmNs)) {
-          continue;
-        }
-        if (!pthreadSharedModulesList.includes(mod)) {
-          pthreadSharedModulesList.push(mod);
-        }
-        const rawName = Array.isArray(names) && typeof names[i] === 'string' ? names[i] : '';
-        const norm = normalizeSharedModuleName(rawName);
-        if (norm) {
-          pthreadSharedModulesByName.set(norm, mod);
-        }
+        const raw = modules[i];
+        const rawName = Array.isArray(names) && typeof names[i] === 'string' ? names[i] : raw && typeof raw === 'object' && typeof raw.name === 'string' ? raw.name : '';
+        addMod(unwrapCompiledMod(raw, targetWasmNs), rawName);
       }
     }
-    if (
-      scope &&
-      scope.Module &&
-      typeof scope.Module === 'object' &&
-      pthreadSharedModulesList.length > 0 &&
-      (!Array.isArray(scope.Module.sharedModules) || scope.Module.sharedModules.length === 0)
-    ) {
-      scope.Module.sharedModules = pthreadSharedModulesList.slice();
+    if (scope && scope.Module && typeof scope.Module === 'object' && pthreadSharedModulesList.length > 0) {
+      const curShared = scope.Module.sharedModules;
+      const curIsDict = Boolean(curShared && typeof curShared === 'object' && !Array.isArray(curShared));
+      const incomingIsDict = Boolean(modules && typeof modules === 'object' && !Array.isArray(modules) && !(modules instanceof Map));
+      if (curIsDict || incomingIsDict) {
+        const targetDict = curIsDict ? curShared : (scope.Module.sharedModules = {});
+        pthreadSharedModulesByName.forEach((m, k) => { if (!targetDict[k]) targetDict[k] = m; });
+      } else if (!Array.isArray(curShared) || curShared.length < pthreadSharedModulesList.length) {
+        scope.Module.sharedModules = pthreadSharedModulesList.slice();
+      }
     }
   };
 
-  if (options.sharedModulesByName) {
-    registerPthreadSharedModules(options.sharedModulesByName);
-  }
-  if (Array.isArray(options.sharedModules)) {
-    registerPthreadSharedModules(options.sharedModules, options.sharedModuleNames);
-  }
+  if (options.sharedModulesByName) registerPthreadSharedModules(options.sharedModulesByName);
+  if (Array.isArray(options.sharedModules)) registerPthreadSharedModules(options.sharedModules, options.sharedModuleNames);
 
   const closeHttpfsChannel = () => {
     const ch = httpfsChannel;
     httpfsChannel = null;
-    if (!ch) {
-      return;
-    }
-    try {
-      ch.onmessage = null;
-    } catch {
-      // Ignore errors clearing BroadcastChannel message handler.
-    }
+    if (!ch) return;
+    try { ch.onmessage = null; } catch {}
     closeBroadcastChannel(ch);
   };
 
@@ -3626,49 +3632,24 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     log: (msg) => pthreadReport(`[wasm] ${msg}`),
     report: () => {},
     cmdBufferPool,
+    gpuRing: options.gpuRing || null,
+    maxSingleSubmitBytes: Number.isInteger(options.maxSingleSubmitBytes) && options.maxSingleSubmitBytes >= 0 ? options.maxSingleSubmitBytes : WGPU_CMD_PROACTIVE_SPLIT_BYTES,
+    onWgpuSubmitOom: (d) => { if (d && !d.recovered) pthreadReport(`[wgpu-submit-oom] dropped bytes=${d.byteLength} chunks=${d.chunks} droppedBytes=${d.droppedBytes} wasmMemBytes=${d.wasmMemBytes}`); },
     wgpuSubmit: (bytes, meta) => {
-      const hasRecyclableMeta = Boolean(
-        meta &&
-          meta.recycleBuffer === true &&
-          isTransferableArrayBuffer(meta.cmdBuffer) &&
-          typeof meta.byteLength === 'number',
-      );
+      const hasRecyclableMeta = Boolean(meta && meta.recycleBuffer === true && isTransferableArrayBuffer(meta.cmdBuffer) && typeof meta.byteLength === 'number' && cmdBufferPool.isEligibleSize(meta.cmdBuffer.byteLength));
       const cmdBuffer = hasRecyclableMeta ? meta.cmdBuffer : toTransferableArrayBuffer(bytes);
-      if (!cmdBuffer) {
-        return;
-      }
+      if (!cmdBuffer) return;
       if (txPort && !txPortClosed) {
-        if (hasRecyclableMeta) {
-          armTxPortRecycle(txPort);
-        }
+        if (hasRecyclableMeta) armTxPortRecycle(txPort);
         const msg = hasRecyclableMeta
-          ? {
-              type: PTHREAD_TX_MSG_WGPU_SUBMIT,
-              cmdBuffer,
-              byteLength: meta.byteLength,
-              recycleBuffer: true,
-            }
+          ? { type: PTHREAD_TX_MSG_WGPU_SUBMIT, cmdBuffer, byteLength: meta.byteLength, recycleBuffer: true }
           : { type: PTHREAD_TX_MSG_WGPU_SUBMIT, cmdBuffer };
-        try {
-          txPort.postMessage(msg, [cmdBuffer]);
-          return;
-        } catch {
-          closeTxPort();
-        }
+        try { txPort.postMessage(msg, [cmdBuffer]); return; } catch { closeTxPort(); }
       }
-      if (typeof BroadcastChannelCtor !== 'function') {
-        return;
-      }
+      if (typeof BroadcastChannelCtor !== 'function') return;
       const bcMsg = hasRecyclableMeta
-        ? {
-            type: PTHREAD_TX_MSG_WGPU_SUBMIT,
-            cmdBuffer,
-            byteLength: meta.byteLength,
-          }
-        : {
-            type: PTHREAD_TX_MSG_WGPU_SUBMIT,
-            cmdBuffer,
-          };
+        ? { type: PTHREAD_TX_MSG_WGPU_SUBMIT, cmdBuffer, byteLength: meta.byteLength }
+        : { type: PTHREAD_TX_MSG_WGPU_SUBMIT, cmdBuffer };
       postBroadcastOnce(BroadcastChannelCtor, PTHREAD_WGPU_CHANNEL_NAME, bcMsg);
     },
     getHttpfsClient: () => pthreadHttpfsClient,
@@ -3767,6 +3748,7 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     const info = formatPthreadWorkerErrorEvent(ev && ev.reason !== undefined ? ev.reason : ev, pthreadWorkerName, {
       sharedModuleCount: pthreadSharedModulesByName.size,
       sharedModuleHits: pthreadSharedModuleHits,
+      sharedModuleMisses: pthreadSharedModuleMisses,
       wasmMemoryBytes: readLiveWasmMemoryBytes(scope, hostImports),
     });
     const line = `[pthread-unhandledrejection] ${info.formatted}`;
@@ -3812,111 +3794,66 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     }
   }
 
-  const wasmTargetScope =
-    scope && scope.WebAssembly
-      ? scope
-      : typeof globalThis !== 'undefined' && globalThis.WebAssembly
-        ? globalThis
-        : scope;
+  const wasmTargetScope = (scope && scope.WebAssembly) ? scope : (typeof globalThis !== 'undefined' && globalThis.WebAssembly) ? globalThis : scope;
   const resolvePthreadSharedModule = (urlOrName) => {
     const key = normalizeSharedModuleName(urlOrName);
-    if (!key) {
-      return null;
-    }
+    if (!key) return null;
     const hit = pthreadSharedModulesByName.get(key) || null;
-    if (hit) {
-      pthreadSharedModuleHits += 1;
-    }
+    if (hit) pthreadSharedModuleHits += 1;
     return hit;
+  };
+  const recordDirectSharedModuleHit = (mod) => {
+    if (mod && pthreadSharedModulesSet.has(mod)) {
+      pthreadSharedModuleDirectHits += 1;
+      pthreadSharedModuleHits += 1;
+      return true;
+    }
+    return false;
   };
   const restoreWasmInstance = installPthreadHostImportShim(wasmTargetScope, hostImports, {
     fetchScope: scope,
     resolveSharedModule: resolvePthreadSharedModule,
+    onSharedModuleInstantiated: recordDirectSharedModuleHit,
+    onSharedModuleMiss: () => { pthreadSharedModuleMisses += 1; },
   });
 
-  if (importScriptsFn) {
-    importScriptsFn(runtimeScriptUrl);
-  }
+  if (importScriptsFn) importScriptsFn(runtimeScriptUrl);
 
   return {
-    hostImports,
-    locateFile: pthreadLocateFile,
-    runtimeScriptUrl: resolvedRuntimeScriptUrl,
-    restoreWasmInstance,
-    attachHttpfsSab,
+    hostImports, locateFile: pthreadLocateFile, runtimeScriptUrl: resolvedRuntimeScriptUrl, restoreWasmInstance, attachHttpfsSab,
     hasHttpfsSab: () => Boolean(pthreadHttpfsClient),
     getHttpfsSab: () => attachedHttpfsSab,
     getHttpfsSabs: () => (attachedHttpfsSabs ? attachedHttpfsSabs.slice() : attachedHttpfsSab ? [attachedHttpfsSab] : []),
     getHttpfsClient: () => pthreadHttpfsClient,
-    attachTxPort,
-    hasTxPort: () => Boolean(txPort && !txPortClosed),
+    attachTxPort, hasTxPort: () => Boolean(txPort && !txPortClosed),
     getLastFaultRecord: () => (lastPthreadFaultRecord ? cloneFaultRecord(lastPthreadFaultRecord) : null),
     getSharedModules: () => pthreadSharedModulesList.slice(),
-    getSharedModuleByName: (name) =>
-      pthreadSharedModulesByName.get(normalizeSharedModuleName(name)) || null,
+    getSharedModuleByName: (name) => pthreadSharedModulesByName.get(normalizeSharedModuleName(name)) || null,
     getSharedModuleHits: () => pthreadSharedModuleHits,
+    getSharedModuleDirectHits: () => pthreadSharedModuleDirectHits,
+    getSharedModuleMisses: () => pthreadSharedModuleMisses,
+    getWgpuSubmitStats: () => hostImports.getWgpuSubmitStats(),
     cmdBufferPool,
-    channels: {
-      progress: null,
-      wgpu: null,
-      get httpfs() {
-        return httpfsChannel;
-      },
-      get txPort() {
-        return txPort;
-      },
-    },
+    channels: { progress: null, wgpu: null, get httpfs() { return httpfsChannel; }, get txPort() { return txPort; } },
     cleanup() {
-      restoreWasmInstance();
-      closeTxPort();
-      cmdBufferPool.clear();
-      pthreadSharedModulesByName.clear();
-      pthreadSharedModulesList.length = 0;
+      restoreWasmInstance(); closeTxPort(); cmdBufferPool.clear();
+      pthreadSharedModulesByName.clear(); pthreadSharedModulesSet.clear(); pthreadSharedModulesList.length = 0;
       safeDestroyHttpfsClient(pthreadHttpfsClient);
-      attachedHttpfsSab = null;
-      attachedHttpfsSabs = null;
-      attachedHttpfsPreferredLane = 0;
-      pthreadHttpfsClient = null;
-      if (hostImports && typeof hostImports.setHttpfsClient === 'function') {
-        hostImports.setHttpfsClient(null);
-      }
-      if (
-        installedBootstrapMessageListener &&
-        scope &&
-        typeof scope.removeEventListener === 'function'
-      ) {
-        try {
-          scope.removeEventListener('message', onPthreadBootstrapMessage);
-        } catch {
-          // Ignore removeEventListener errors during cleanup.
-        }
+      attachedHttpfsSab = null; attachedHttpfsSabs = null; attachedHttpfsPreferredLane = 0; pthreadHttpfsClient = null;
+      if (hostImports && typeof hostImports.setHttpfsClient === 'function') hostImports.setHttpfsClient(null);
+      if (installedBootstrapMessageListener && scope && typeof scope.removeEventListener === 'function') {
+        try { scope.removeEventListener('message', onPthreadBootstrapMessage); } catch {}
         installedBootstrapMessageListener = false;
       }
-      if (
-        installedUnhandledRejectionListener &&
-        scope &&
-        typeof scope.removeEventListener === 'function'
-      ) {
-        try {
-          scope.removeEventListener('unhandledrejection', onPthreadUnhandledRejection);
-        } catch {
-          // Ignore removeEventListener errors during cleanup.
-        }
+      if (installedUnhandledRejectionListener && scope && typeof scope.removeEventListener === 'function') {
+        try { scope.removeEventListener('unhandledrejection', onPthreadUnhandledRejection); } catch {}
         installedUnhandledRejectionListener = false;
       }
       if (scope && typeof scope === 'object') {
-        if (installedScopeModule) {
-          delete scope.Module;
-        } else if (scope.Module && typeof scope.Module === 'object') {
-          if (installedLocateFileOnModule && scope.Module.locateFile === pthreadLocateFile) {
-            delete scope.Module.locateFile;
-          }
-          if (
-            installedMainScriptOnModule &&
-            scope.Module.mainScriptUrlOrBlob === resolvedRuntimeScriptUrl
-          ) {
-            delete scope.Module.mainScriptUrlOrBlob;
-          }
+        if (installedScopeModule) delete scope.Module;
+        else if (scope.Module && typeof scope.Module === 'object') {
+          if (installedLocateFileOnModule && scope.Module.locateFile === pthreadLocateFile) delete scope.Module.locateFile;
+          if (installedMainScriptOnModule && scope.Module.mainScriptUrlOrBlob === resolvedRuntimeScriptUrl) delete scope.Module.mainScriptUrlOrBlob;
         }
       }
       closeHttpfsChannel();
@@ -4527,18 +4464,17 @@ function normalizeMaxConcurrentPthreadLoads(value, fallback = DEFAULT_MAX_CONCUR
 }
 
 function isPthreadLoadMessage(msg) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.isPthreadLoadMessage(msg);
-  }
+  if (msg && typeof msg === 'object' && msg.cmd === PTHREAD_CMD_LOAD_NUMERIC) return true;
+  if (loaderEnvHelpersApi) return loaderEnvHelpersApi.isPthreadLoadMessage(msg);
   return Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_LOAD || msg.cmd === 'CMD_LOAD'));
 }
-
 function isPthreadLoadedMessage(msg) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadLoadedMessage(msg) : false;
+  if (msg && typeof msg === 'object' && msg.cmd === PTHREAD_CMD_LOADED_NUMERIC) return true;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadLoadedMessage(msg) : Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_LOADED || msg.cmd === 'CMD_LOADED'));
 }
-
 function isPthreadPostLoadMessage(msg) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadPostLoadMessage(msg) : false;
+  if (msg && typeof msg === 'object' && msg.cmd === PTHREAD_CMD_RUN_NUMERIC) return true;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadPostLoadMessage(msg) : Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_RUN || msg.cmd === 'CMD_RUN' || msg.cmd === PTHREAD_CMD_OBJECT_TRANSFER || msg.cmd === 'CMD_OBJECT_TRANSFER'));
 }
 
 function isPthreadBootstrapControlMessage(msg) {
@@ -6809,6 +6745,9 @@ const exportedApi = {
   WGPU_CMD_POOL_MIN_BYTES,
   WGPU_CMD_POOL_MAX_BYTES,
   WGPU_CMD_POOL_MAX_BUFFERS,
+  WGPU_CMD_POOL_MAX_TOTAL_BYTES,
+  WGPU_CMD_OOM_CHUNK_BYTES,
+  WGPU_CMD_PROACTIVE_SPLIT_BYTES,
   createWarmCmdBufferPool: loaderWasmImportsApi
     ? loaderWasmImportsApi.createWarmCmdBufferPool
     : createWarmCmdBufferPool,
