@@ -183,6 +183,11 @@ class ExtractActiveShaderHashesTests(unittest.TestCase):
         self.assertNotIn(0x0000000147654321, hashes)
         self.assertNotIn(0xDEAD000000000001, hashes)
 
+    def test_extracts_mesh_join_failure_with_paired_ps_hash(self) -> None:
+        line = "d3d12_xs: mesh pipeline layout join failed (mesh 0x1122334455667788, ps 0x99aabbccddeeff00):"
+        found = extractor.extract_hashes_from_text_line(line)
+        self.assertEqual(found, {0x1122334455667788, 0x99AABBCCDDEEFF00})
+
     def test_extracts_boot_log_and_run_dir_and_cli_emits_sanitized_output(self) -> None:
         run_dir = self.tmp / "run_01"
         run_dir.mkdir()

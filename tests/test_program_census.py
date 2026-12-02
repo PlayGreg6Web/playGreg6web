@@ -113,6 +113,18 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(rt["boot_log"]["no_shader_module_programs"], {"compute": 1})
         self.assertIn("per_program_drop_counts", rt)
 
+        paired_mesh_log = [
+            "d3d12_xs: mesh pipeline layout join failed (mesh 0x0000000000000005, ps 0x0000000000000003):\n",
+            "g0 b133 (texture): no root parameter covers s12\n",
+        ]
+        parsed_paired = pc.parse_boot_log(paired_mesh_log)
+        self.assertEqual(parsed_paired["join_failure_events"]["mesh_layout_join"], 1)
+        self.assertEqual(parsed_paired["join_failed_hashes"], [h(3), h(5)])
+        self.assertEqual(
+            parsed_paired["join_failure_reasons"],
+            [{"reason": "no root parameter covers sN", "bindings": 1, "programs": 2}],
+        )
+
     def test_drop_counts_weighting(self):
         c = pc.build_census(pack_report=REPORT, drop_counts={h(2): 10, h(3): 5, h(5): 7, h(99): 3, h(1): 1})
         w = {r["reason"]: r["draws_lost"] for r in c["runtime"]["drops_weighted_by_reason"]}

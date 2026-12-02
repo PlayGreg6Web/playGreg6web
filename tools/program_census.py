@@ -249,7 +249,9 @@ def collect_stages(
 
 
 JOIN_HEAD = re.compile(r"reflection join failed \((vertex|compute) (0x[0-9a-fA-F]+)(?:, pixel (0x[0-9a-fA-F]+))?\)")
-MESH_HEAD = re.compile(r"mesh pipeline layout join failed \(mesh (0x[0-9a-fA-F]+)\)")
+MESH_HEAD = re.compile(
+    r"mesh pipeline layout join failed \((?:as (0x[0-9a-fA-F]+), )?mesh (0x[0-9a-fA-F]+)(?:, (?:ps|pixel) (0x[0-9a-fA-F]+))?\)"
+)
 NO_MODULE = re.compile(r"no shader module for DXIL identity (0x[0-9a-fA-F]+) \((vertex|pixel|compute) shader")
 
 
@@ -289,7 +291,7 @@ def parse_boot_log(lines: Iterable[str]) -> dict[str, Any]:
             mm = mesh_search(line)
             if mm:
                 heads["mesh_layout_join"] += 1
-                current = [_canon(mm.group(1))]
+                current = [_canon(g) for g in mm.groups() if g]
                 continue
         if current is not None:
             if not line.strip() or "d3d12_xs:" in line:

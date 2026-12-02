@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include "wasm_boot.h"
 #include "gpu/state_bridge.h"
 #include "guest/com_bridge.h"
+#include "os/os_shim.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 
@@ -10741,6 +10743,201 @@ void test_st_spill_group3_compositions_and_packets() {
     CHECK(pstats.buffers_created >= 1u);
 }
 
+// #2419: mesh pipeline layout join failure diagnostic must include both `mesh 0x<ms_key>` and
+// `ps 0x<ps_key>` for paired MS+PS pipelines (and omit `ps` for depth-only mesh pipelines), while
+// tracking and deduplicating failures per (ms_key, ps_key, rs_hash) in reflection_join_failures().
+void test_mesh_pso_layout_join_failure_logs_ps_key() {
+    namespace com = playgta6::guest::com;
+    namespace dg = playgta6::gpu::d3d12_guest;
+
+    static std::vector<std::string>* s_captured_logs = nullptr;
+    std::vector<std::string> logs;
+    s_captured_logs = &logs;
+    struct LogTapGuard {
+        ~LogTapGuard() {
+            os::set_log_tap(nullptr);
+            s_captured_logs = nullptr;
+        }
+    } log_guard;
+    os::set_log_tap([](std::string_view msg) {
+        if (s_captured_logs != nullptr) {
+            s_captured_logs->emplace_back(msg);
+        }
+    });
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        const uint64_t mem =
+            arena.virtual_alloc(0, 64u << 10, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+        CHECK(mem != 0);
+        const uint64_t out_slot = mem + 0x100;
+
+        const std::array<uint8_t, 16> ms_ok_bytes = {'M', 'S', 'O', 'K', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        const std::array<uint8_t, 16> ms_bad_bytes = {'M', 'S', 'B', 'D', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13};
+        const std::array<uint8_t, 16> ps1_bytes = {'P', 'S', 'F', '1', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14};
+        const std::array<uint8_t, 16> ps2_bytes = {'P', 'S', 'F', '2', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15};
+
+        const uint64_t ms_ok_va = mem + 0x1000;
+        const uint64_t ms_bad_va = mem + 0x1100;
+        const uint64_t ps1_va = mem + 0x1200;
+        const uint64_t ps2_va = mem + 0x1300;
+        CHECK(com::write_guest(ms_ok_va, ms_ok_bytes.data(), ms_ok_bytes.size()));
+        CHECK(com::write_guest(ms_bad_va, ms_bad_bytes.data(), ms_bad_bytes.size()));
+        CHECK(com::write_guest(ps1_va, ps1_bytes.data(), ps1_bytes.size()));
+        CHECK(com::write_guest(ps2_va, ps2_bytes.data(), ps2_bytes.size()));
+
+        const uint64_t ms_ok_id = dg::shader_identity(ms_ok_bytes.data(), ms_ok_bytes.size());
+        const uint64_t ms_bad_id = dg::shader_identity(ms_bad_bytes.data(), ms_bad_bytes.size());
+        const uint64_t ps1_id = dg::shader_identity(ps1_bytes.data(), ps1_bytes.size());
+        const uint64_t ps2_id = dg::shader_identity(ps2_bytes.data(), ps2_bytes.size());
+        const uint64_t ms_ok_key = bridge::mesh_compute_pack_key(ms_ok_id);
+        const uint64_t ms_bad_key = bridge::mesh_compute_pack_key(ms_bad_id);
+
+        auto pack = std::make_shared<gpu::ShaderPackIndex>();
+        pack->emplace(ms_ok_key, gpu::PackStage::Compute);
+        pack->emplace(ms_bad_key, gpu::PackStage::Compute);
+        pack->emplace(ps1_id, gpu::PackStage::Fragment);
+        pack->emplace(ps2_id, gpu::PackStage::Fragment);
+
+        auto refl = std::make_shared<gpu::StageReflectionIndex>();
+        gpu::StageReflection mr_ok{};
+        mr_ok.stage = gpu::ReflectedStage::Compute;
+        mr_ok.has_mesh_output = true;
+        mr_ok.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
+        refl->emplace(ms_ok_key, mr_ok);
+
+        gpu::ReflectedBinding bad_ms_binding{};
+        bad_ms_binding.group = 0;
+        bad_ms_binding.binding = 1;
+        bad_ms_binding.kind = gpu::ReflectedBindingKind::Uniform;
+        bad_ms_binding.source = gpu::ReflectedSource::Table;
+        bad_ms_binding.set_user_sgpr(9);
+        gpu::StageReflection mr_bad{};
+        mr_bad.stage = gpu::ReflectedStage::Compute;
+        mr_bad.has_mesh_output = true;
+        mr_bad.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
+        mr_bad.bindings.push_back(bad_ms_binding);
+        refl->emplace(ms_bad_key, mr_bad);
+
+        gpu::ReflectedBinding bad_ps_binding{};
+        bad_ps_binding.group = 0;
+        bad_ps_binding.binding = 133;  // >= 128 (FRAGMENT_REFLECTED_BINDING_OFFSET)
+        bad_ps_binding.kind = gpu::ReflectedBindingKind::Texture;
+        bad_ps_binding.source = gpu::ReflectedSource::Table;
+        bad_ps_binding.set_user_sgpr(12);
+        gpu::StageReflection pr1{};
+        pr1.stage = gpu::ReflectedStage::Fragment;
+        pr1.bindings.push_back(bad_ps_binding);
+        refl->emplace(ps1_id, pr1);
+
+        gpu::ReflectedBinding bad_ps2_binding = bad_ps_binding;
+        bad_ps2_binding.binding = 140;
+        gpu::StageReflection pr2{};
+        pr2.stage = gpu::ReflectedStage::Fragment;
+        pr2.bindings.push_back(bad_ps2_binding);
+        refl->emplace(ps2_id, pr2);
+
+        dg::DeviceOptions opts;
+        opts.shader_pack = pack;
+        opts.stage_reflection = refl;
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        device->initialize_guest_payload();
+
+        auto rs_obj = std::make_unique<d3d::RootSignature>();
+        CHECK(d3d::RootSignature::build(d3d::RootSignatureDesc{}, rs_obj.get()).ok());
+        auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                        dg::device_ref(device.get()), std::move(rs_obj));
+        CHECK(rs);
+
+        auto format_hex = [](uint64_t v) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "0x%016" PRIx64, v);
+            return std::string(buf);
+        };
+        auto find_mesh_join_logs = [&logs]() {
+            std::vector<std::string> out;
+            for (const std::string& s : logs) {
+                if (s.find("d3d12_xs: mesh pipeline layout join failed (") != std::string::npos) {
+                    out.push_back(s);
+                }
+            }
+            return out;
+        };
+
+        dg::GuestGraphicsPipelineStateDesc g{};
+        g.pRootSignature = rs->identity();
+        g.NumRenderTargets = 1;
+        g.RTVFormats[0] = 28;
+        g.SampleMask = 0xFFFFFFFFu;
+        g.SampleCount = 1;
+
+        auto create_and_expect_layout_placeholder = [&](const dg::GuestShaderBytecode& ms_code,
+                                                        const dg::GuestShaderBytecode& ps_code) {
+            g.PS = ps_code;
+            uint64_t pso_ptr = 0;
+            CHECK(com::write_guest(out_slot, pso_ptr));
+            CHECK(device->create_mesh_pso(g, ms_code, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) ==
+                  dg::kSOk);
+            CHECK(com::read_guest(out_slot, pso_ptr) && pso_ptr != 0);
+            com::detail::Resolved resolved{};
+            CHECK(com::detail::lookup_interface(pso_ptr, &resolved));
+            auto* ps_obj = static_cast<dg::PipelineState*>(resolved.object.get());
+            CHECK(ps_obj->unsupported_reason() == "mesh shaders (pipeline layout)");
+            resolved.object->release();
+        };
+
+        // 1) Paired MS+PS where MS joins cleanly and PS fails at @binding(133): log must include BOTH
+        //    `mesh 0x<ms_ok_key>` and `ps 0x<ps1_id>` and record the failure in reflection_join_failures().
+        create_and_expect_layout_placeholder({ms_ok_va, ms_ok_bytes.size()}, {ps1_va, ps1_bytes.size()});
+        CHECK(device->reflection_join_failures() == 1);
+        auto join_logs = find_mesh_join_logs();
+        CHECK(join_logs.size() == 1);
+        if (!join_logs.empty()) {
+            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " +
+                                              format_hex(ms_ok_key) + ", ps " + format_hex(ps1_id) + "):\n";
+            CHECK(join_logs[0].find(expected_head) == 0);
+            CHECK(join_logs[0].find("@group(0) @binding(133)") != std::string::npos);
+        }
+
+        // 2) Re-creating the identical failing (ms_ok, ps1, rs) pair is deduplicated.
+        create_and_expect_layout_placeholder({ms_ok_va, ms_ok_bytes.size()}, {ps1_va, ps1_bytes.size()});
+        CHECK(device->reflection_join_failures() == 1);
+        CHECK(find_mesh_join_logs().size() == 1);
+
+        // 3) Same MS paired with a DIFFERENT failing PS (ps2) must be logged and counted distinctly.
+        create_and_expect_layout_placeholder({ms_ok_va, ms_ok_bytes.size()}, {ps2_va, ps2_bytes.size()});
+        CHECK(device->reflection_join_failures() == 2);
+        join_logs = find_mesh_join_logs();
+        CHECK(join_logs.size() == 2);
+        if (join_logs.size() >= 2) {
+            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " +
+                                              format_hex(ms_ok_key) + ", ps " + format_hex(ps2_id) + "):\n";
+            CHECK(join_logs[1].find(expected_head) == 0);
+            CHECK(join_logs[1].find("@group(0) @binding(140)") != std::string::npos);
+        }
+
+        // 4) Depth-only mesh PSO (no PS) where MS fails keeps the `(mesh 0x<ms_bad_key>)` header without `ps`.
+        g.NumRenderTargets = 0;
+        create_and_expect_layout_placeholder({ms_bad_va, ms_bad_bytes.size()}, {0, 0});
+        CHECK(device->reflection_join_failures() == 3);
+        join_logs = find_mesh_join_logs();
+        CHECK(join_logs.size() == 3);
+        if (join_logs.size() >= 3) {
+            const std::string expected_head =
+                "d3d12_xs: mesh pipeline layout join failed (mesh " + format_hex(ms_bad_key) + "):\n";
+            CHECK(join_logs[2].find(expected_head) == 0);
+            CHECK(join_logs[2].find(", ps 0x") == std::string::npos);
+            CHECK(join_logs[2].find("@group(0) @binding(1)") != std::string::npos);
+        }
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 int main() {
     test_st_spill_plan_layout_and_pool();
     test_st_spill_group3_compositions_and_packets();
@@ -10823,6 +11020,7 @@ int main() {
     test_hotpath_ia_and_state_dedup_and_pass_reset();
     test_bind_group_plan_dedup_and_weak_expiration();
     test_lazy_mesh_pipeline_state_and_plan_sharing();
+    test_mesh_pso_layout_join_failure_logs_ps_key();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

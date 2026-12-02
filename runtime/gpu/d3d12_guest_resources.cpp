@@ -6922,27 +6922,55 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     // draw's from the pixel stage's reflection, or the root-signature convention without one.
     std::string report;
     bridge::PipelineLayoutDesc stage_layout;
-    bool ok = join_pipeline_layout(rs->signature().desc(), /*compute=*/false,
-                                   {{GpuShaderStageBits::Compute, &ms_refl->second}}, &stage_layout, &report, nullptr,
-                                   JoinOptions{options_.bridge.binding_arrays, kMeshUserDataBase});
+    const bool ms_ok = join_pipeline_layout(rs->signature().desc(), /*compute=*/false,
+                                            {{GpuShaderStageBits::Compute, &ms_refl->second}}, &stage_layout, &report,
+                                            nullptr, JoinOptions{options_.bridge.binding_arrays, kMeshUserDataBase});
     bridge::PipelineLayoutDesc draw_layout;
     const auto ps_refl = ps_key != 0 ? refl->find(ps_key) : refl->end();
-    if (ok && ps_id == 0) {
+    bool ps_ok = true;
+    if (ms_ok && ps_id == 0) {
         // Depth-only / shadow mesh pass: draw_vs only reads @group(3) mesh output and binds
         // nothing from the root signature (one empty group keeps plans_ non-empty for extend()).
         draw_layout.groups.resize(1);
-    } else if (ok && ps_refl != refl->end()) {
-        ok = join_pipeline_layout(rs->signature().desc(), /*compute=*/false,
-                                  {{GpuShaderStageBits::Fragment, &ps_refl->second}}, &draw_layout, &report, nullptr,
-                                  JoinOptions{options_.bridge.binding_arrays});
-    } else if (ok) {
+    } else if (ms_ok && ps_refl != refl->end()) {
+        ps_ok = join_pipeline_layout(rs->signature().desc(), /*compute=*/false,
+                                     {{GpuShaderStageBits::Fragment, &ps_refl->second}}, &draw_layout, &report, nullptr,
+                                     JoinOptions{options_.bridge.binding_arrays});
+    } else if (ms_ok) {
         draw_layout = layout_from_root_signature(rs->signature().desc());
     }
-    if (!ok || stage_layout.groups.size() > bridge::kMeshOutputGroup ||
-        draw_layout.groups.size() > bridge::kMeshOutputGroup) {
-        char head[96];
-        std::snprintf(head, sizeof(head), "d3d12_xs: mesh pipeline layout join failed (mesh 0x%016" PRIx64 "):\n", ms_key);
-        os::log(std::string(head) + report);
+    const bool stage_groups_overflow = stage_layout.groups.size() > bridge::kMeshOutputGroup;
+    const bool draw_groups_overflow = draw_layout.groups.size() > bridge::kMeshOutputGroup;
+    if (!ms_ok || !ps_ok || stage_groups_overflow || draw_groups_overflow) {
+        const uint64_t rs_hash = rs->signature().hash();
+        bool first_failure = false;
+        {
+            std::lock_guard<std::mutex> lock(pack_mutex_);
+            first_failure = reflection_failures_.insert({ms_key, ps_key, rs_hash}).second;
+        }
+        if (first_failure) {
+            char head[160];
+            if (ps_key != 0) {
+                std::snprintf(head, sizeof(head),
+                              "d3d12_xs: mesh pipeline layout join failed (mesh 0x%016" PRIx64
+                              ", ps 0x%016" PRIx64 "):\n",
+                              ms_key, ps_key);
+            } else {
+                std::snprintf(head, sizeof(head),
+                              "d3d12_xs: mesh pipeline layout join failed (mesh 0x%016" PRIx64 "):\n", ms_key);
+            }
+            if (report.empty() && (stage_groups_overflow || draw_groups_overflow)) {
+                if (stage_groups_overflow) {
+                    report += "mesh stage layout uses " + std::to_string(stage_layout.groups.size()) +
+                              " bind groups (max " + std::to_string(bridge::kMeshOutputGroup) + ")\n";
+                }
+                if (draw_groups_overflow) {
+                    report += "ps stage layout uses " + std::to_string(draw_layout.groups.size()) +
+                              " bind groups (max " + std::to_string(bridge::kMeshOutputGroup) + ")\n";
+                }
+            }
+            os::log(std::string(head) + report);
+        }
         return placeholder("mesh shaders (pipeline layout)");
     }
     const uint64_t stage_identity = bridge::mesh_compute_pack_key(ms_id);
