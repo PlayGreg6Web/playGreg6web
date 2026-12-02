@@ -4543,6 +4543,39 @@ function emitWasmLinearMemoryTelemetry(force = false, explicitBytes = null) {
   if (typeof coordinatorPostToMain === 'function') { try { coordinatorPostToMain(payload); return true; } catch {} }
   return postProgress(payload);
 }
+// io_worker stats + runtime diagnostics, at most every IO_STATS_POLL_INTERVAL_MS: on each presented
+// frame and from the memory heartbeat, so a title that stops presenting (a guest hang ending in its
+// watchdog trap, #2419) still leaves a snapshot from its last seconds in the report.
+function pollCoordinatorRuntimeStatus() {
+  const nowPollMs = Date.now();
+  if (
+    !ioWorker ||
+    typeof ioWorker.postMessage !== 'function' ||
+    nowPollMs - lastIoStatsPollMs < IO_STATS_POLL_INTERVAL_MS
+  ) {
+    return;
+  }
+  lastIoStatsPollMs = nowPollMs;
+  try {
+    ioWorker.postMessage({ stats: true });
+  } catch {
+    // Non-fatal periodic io_worker stats poll error.
+  }
+  const rtDiag = readRuntimeDiagnostics(activeCoordinatorRuntimeModule);
+  if (rtDiag && typeof coordinatorPostToMain === 'function') {
+    try {
+      coordinatorPostToMain({
+        type: 'loader-status',
+        mailboxAttached: Boolean(ioWorkerMailboxAttached),
+        ioWorkerStats: buildCoordinatorIoWorkerStats(),
+        runtimeDiagnostics: rtDiag,
+        timestamp: nowPollMs,
+      });
+    } catch {
+      // Non-fatal runtime diagnostics forward error.
+    }
+  }
+}
 function stopWasmLinearMemoryHeartbeat() {
   if (wasmLinearMemoryHeartbeatTimer !== null) {
     try { clearInterval(wasmLinearMemoryHeartbeatTimer); } catch {}
@@ -4554,7 +4587,10 @@ function startWasmLinearMemoryHeartbeat() {
   stopWasmLinearMemoryHeartbeat();
   emitWasmLinearMemoryTelemetry(true);
   if (typeof setInterval === 'function') {
-    wasmLinearMemoryHeartbeatTimer = setInterval(() => { emitWasmLinearMemoryTelemetry(false); }, 2000);
+    wasmLinearMemoryHeartbeatTimer = setInterval(() => {
+      emitWasmLinearMemoryTelemetry(false);
+      pollCoordinatorRuntimeStatus();
+    }, 2000);
     if (wasmLinearMemoryHeartbeatTimer && typeof wasmLinearMemoryHeartbeatTimer.unref === 'function') {
       try { wasmLinearMemoryHeartbeatTimer.unref(); } catch {}
     }
@@ -6407,33 +6443,7 @@ if (typeof self !== 'undefined') {
         ) {
           report(`WebGPU frame #${data.frame} presented`);
         }
-        const nowPollMs = Date.now();
-        if (
-          ioWorker &&
-          typeof ioWorker.postMessage === 'function' &&
-          nowPollMs - lastIoStatsPollMs >= IO_STATS_POLL_INTERVAL_MS
-        ) {
-          lastIoStatsPollMs = nowPollMs;
-          try {
-            ioWorker.postMessage({ stats: true });
-          } catch {
-            // Non-fatal periodic io_worker stats poll error.
-          }
-          const rtDiag = readRuntimeDiagnostics(activeCoordinatorRuntimeModule);
-          if (rtDiag && postToMain) {
-            try {
-              postToMain({
-                type: 'loader-status',
-                mailboxAttached: Boolean(ioWorkerMailboxAttached),
-                ioWorkerStats: buildCoordinatorIoWorkerStats(),
-                runtimeDiagnostics: rtDiag,
-                timestamp: nowPollMs,
-              });
-            } catch {
-              // Non-fatal runtime diagnostics forward error.
-            }
-          }
-        }
+        pollCoordinatorRuntimeStatus();
       } else if (data.error) {
         postProgress({ error: `wgpu_worker: ${formatGpuWorkerError(data.error)}` });
       }

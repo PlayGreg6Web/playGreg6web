@@ -355,6 +355,7 @@ test('W351 loader createWorkerBootInitPayloadsWithTransfers and VM self.onmessag
   const loaderSource = fs.readFileSync(loaderPath, 'utf8');
   const mainMessages = [];
   const workersByScript = new Map();
+  const intervalCallbacks = [];
   let capturedRuntimeConfig = null;
 
   class MockBroadcastChannel {
@@ -427,6 +428,11 @@ test('W351 loader createWorkerBootInitPayloadsWithTransfers and VM self.onmessag
     Proxy,
     setTimeout,
     clearTimeout,
+    setInterval(fn) {
+      intervalCallbacks.push(fn);
+      return {};
+    },
+    clearInterval() {},
     queueMicrotask,
     fetch: async (url, init) => {
       if (init && init.method === 'HEAD') {
@@ -442,7 +448,9 @@ test('W351 loader createWorkerBootInitPayloadsWithTransfers and VM self.onmessag
           await new Promise((resolve) => {
             cfg.instantiateWasm({ env: { memory } }, () => resolve());
           });
-          return { wasmMemory: memory };
+          const diagJson = new TextEncoder().encode('{"watched_sections":{"opens":1}} ');
+          new Uint8Array(memory.buffer).set(diagJson, 1024);
+          return { wasmMemory: memory, _playgta6_runtime_diagnostics_json: () => 1024 };
         };
         return;
       }
@@ -497,6 +505,15 @@ test('W351 loader createWorkerBootInitPayloadsWithTransfers and VM self.onmessag
   assert.equal(statusMsg.transferredArrayBuffers, 2);
   assert.equal(statusMsg.droppedWasmBuffers, 2);
   assert.equal(statusMsg.wireBytesReleased, part0Wire.byteLength + runtimeWire.byteLength);
+
+  // #2419: the runtime diagnostics snapshot is also refreshed from the heartbeat timer, so a title
+  // that stops presenting (a hang ending in its watchdog trap) still reports its last seconds.
+  assert.ok(intervalCallbacks.length > 0, 'the memory heartbeat timer should be running');
+  mainMessages.length = 0;
+  for (const fn of intervalCallbacks) fn();
+  const polled = mainMessages.find((m) => m.type === 'loader-status' && m.runtimeDiagnostics);
+  assert.ok(polled, 'heartbeat should post runtime diagnostics without a presented frame');
+  assert.equal(polled.runtimeDiagnostics.watched_sections.opens, 1);
 });
 
 test('W351 PgimPreloader compileWasmStreaming prefers streaming, falls back cleanly, and drops wire bytes', async () => {
