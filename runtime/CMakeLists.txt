@@ -5,6 +5,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Guest faults are C++ exceptions thrown through lifted code and the extern "C" guest helpers
+# (__playgta6_indirect_call). MSVC's default /EHsc assumes extern "C" functions never throw, so
+# once such a call is not inlined the unwind actions around it (BoundaryScope) are dropped and a
+# fault leaves stale per-thread state. /EHs: extern "C" functions may throw.
+if(MSVC)
+    string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+endif()
+
 # AddressSanitizer build of the whole native tree (runtime unit tests, the executor and its WARP suites).
 # MSVC: /fsanitize=address with the dynamic ASan runtime (run from a VS developer shell so
 # clang_rt.asan_dynamic-x86_64.dll is on PATH; the "C++ AddressSanitizer" VS component must be
