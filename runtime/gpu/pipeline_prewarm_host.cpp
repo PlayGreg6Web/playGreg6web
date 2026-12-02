@@ -223,7 +223,14 @@ std::string prewarm_host_report_json() {
         json += hex;
         first = false;
     }
-    json += "]}";
+    json += "], \"failed_by_cause\": {";
+    for (size_t i = 0; i < static_cast<size_t>(PrewarmFailCause::Count); ++i) {
+        char kv[48];
+        std::snprintf(kv, sizeof(kv), "%s\"%s\": %u", i != 0 ? ", " : "",
+                      prewarm_fail_cause_name(static_cast<PrewarmFailCause>(i)), d.fail_by_cause[i]);
+        json += kv;
+    }
+    json += "}}";
     return json;
 }
 

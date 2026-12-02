@@ -396,6 +396,24 @@ void PipelinePrewarm::note_unrecorded(PrewarmUnrecorded why, uint64_t key0, uint
     }
 }
 
+void PipelinePrewarm::note_fail_cause(PrewarmFailCause cause) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++fail_by_cause_[static_cast<size_t>(cause)];
+}
+
+const char* prewarm_fail_cause_name(PrewarmFailCause c) noexcept {
+    switch (c) {
+        case PrewarmFailCause::Desc: return "desc";
+        case PrewarmFailCause::LegacyLayout: return "legacy_layout";
+        case PrewarmFailCause::Pack: return "pack";
+        case PrewarmFailCause::Module: return "module";
+        case PrewarmFailCause::Layout: return "layout";
+        case PrewarmFailCause::Create: return "create";
+        case PrewarmFailCause::Count: break;
+    }
+    return "unknown";
+}
+
 void PipelinePrewarm::note_no_key(PrewarmNoKey cause, uint64_t identity) {
     std::lock_guard<std::mutex> lock(mu_);
     ++unrecorded_no_key_;
@@ -510,6 +528,7 @@ PrewarmDiagnostics PipelinePrewarm::diagnostics() const {
     d.unrecorded_no_key = unrecorded_no_key_;
     d.unrecorded_layout = unrecorded_layout_;
     for (size_t i = 0; i < 3; ++i) d.no_key_by_cause[i] = no_key_by_cause_[i];
+    for (size_t i = 0; i < static_cast<size_t>(PrewarmFailCause::Count); ++i) d.fail_by_cause[i] = fail_by_cause_[i];
     for (const Slot& s : slots_) d.kept_unreached += keep_unreached(s) ? 1u : 0u;
     d.builds_completed = builds_completed_;
     d.avg_build_ns = builds_completed_ != 0 ? (total_ns_ / builds_completed_) : 0;
@@ -544,6 +563,7 @@ void PipelinePrewarm::reset() {
     unrecorded_no_key_ = 0;
     unrecorded_layout_ = 0;
     for (uint32_t& n : no_key_by_cause_) n = 0;
+    for (uint32_t& n : fail_by_cause_) n = 0;
     no_key_identities_.clear();
     layout_unreplayable_.clear();
     builds_completed_ = 0;

@@ -546,6 +546,9 @@ enum class PrewarmPipelineResult : uint8_t {
     Built,   // created and emitted ahead of the title
     Lost,    // the title created (or is creating) it, or owns a layout packet still in its own list
     Failed,  // the description could not be replayed
+    FailedModule,  // a stage has no pack module
+    FailedLayout,  // the pipeline layout cannot be replayed
+    FailedCreate,  // the compute pipeline could not be acquired
 };
 
 class StateBridgeDevice final : public pso::DescriptorViewResolver {

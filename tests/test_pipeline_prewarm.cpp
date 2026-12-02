@@ -213,6 +213,7 @@ void test_file_roundtrip_and_ordering() {
     CHECK(u.prewarmed == 3 && u.hit == 2 && u.wasted == 1);
     CHECK(prewarm_host_save());
     CHECK(prewarm_host_report_json().find("\"hit_before_use\": 2") != std::string::npos);
+    CHECK(prewarm_host_report_json().find("\"failed_by_cause\": {\"desc\": 0, \"legacy_layout\": 0") != std::string::npos);
 
     // Corrupt file: ignored, queue stays empty.
     {
@@ -1268,6 +1269,18 @@ void test_provenance_of() {
     CHECK((idle.no_key_identities() == std::vector<uint64_t>{0xAA, 0xBB}));
     for (uint64_t i = 0; i < 2 * kNoKeyIdentities; ++i) idle.note_no_key(PrewarmNoKey::Runtime, 0x1000 + i);
     CHECK(idle.no_key_identities().size() == kNoKeyIdentities);
+
+    // Failed builds by cause: counted per cause and named in the report.
+    idle.note_fail_cause(PrewarmFailCause::LegacyLayout);
+    idle.note_fail_cause(PrewarmFailCause::LegacyLayout);
+    idle.note_fail_cause(PrewarmFailCause::Create);
+    const PrewarmDiagnostics fc = idle.diagnostics();
+    CHECK(fc.fail_by_cause[static_cast<size_t>(PrewarmFailCause::LegacyLayout)] == 2);
+    CHECK(fc.fail_by_cause[static_cast<size_t>(PrewarmFailCause::Create)] == 1);
+    CHECK(fc.fail_by_cause[static_cast<size_t>(PrewarmFailCause::Desc)] == 0);
+    CHECK(std::string(prewarm_fail_cause_name(PrewarmFailCause::Pack)) == "pack");
+    idle.reset();
+    CHECK(idle.diagnostics().fail_by_cause[static_cast<size_t>(PrewarmFailCause::Create)] == 0);
 }
 
 void test_pending_table() {

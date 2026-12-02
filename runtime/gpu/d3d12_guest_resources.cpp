@@ -6662,6 +6662,7 @@ bridge::PrewarmPipelineResult Device::prewarm_pipeline(uint32_t task_id, uint32_
     PrewarmPipelineDesc desc;
     if (!options_.shader_pack || !decode_prewarm_pipeline_desc(detail.data(), detail.size(), &desc) ||
         desc.kind != kind || desc.pack_key0 != key0 || desc.pack_key1 != key1) {
+        pipeline_prewarm().note_fail_cause(PrewarmFailCause::Desc);
         return Result::Failed;
     }
     if (kind != kPrewarmKindCompute && key1 != 0 && pack_binding_shift(key1) != 0 && desc.has_layout) {
@@ -6677,11 +6678,13 @@ bridge::PrewarmPipelineResult Device::prewarm_pipeline(uint32_t task_id, uint32_
                 std::any_of(desc.layout.groups[0].bindings.begin(), desc.layout.groups[0].bindings.end(),
                             [&](const bridge::LayoutBinding& lb) { return lb.entry.binding == b.binding; });
             if (!listed) {
+                pipeline_prewarm().note_fail_cause(PrewarmFailCause::LegacyLayout);
                 return Result::Failed;
             }
         }
     }
     if (!prewarm_pack_modules(kind, key0, key1)) {
+        pipeline_prewarm().note_fail_cause(PrewarmFailCause::Pack);
         return Result::Failed;
     }
     uint32_t vs_module = 0;
@@ -6693,7 +6696,15 @@ bridge::PrewarmPipelineResult Device::prewarm_pipeline(uint32_t task_id, uint32_
             fs_module = key1 != 0 ? pack_table_->id_of(key1) : 0;
         }
     }
-    return bridge_->prewarm_pipeline(desc, vs_module, fs_module, task_id, [this](CommandEncoder& enc) { submit(enc); });
+    const Result result =
+        bridge_->prewarm_pipeline(desc, vs_module, fs_module, task_id, [this](CommandEncoder& enc) { submit(enc); });
+    switch (result) {
+        case Result::FailedModule: pipeline_prewarm().note_fail_cause(PrewarmFailCause::Module); break;
+        case Result::FailedLayout: pipeline_prewarm().note_fail_cause(PrewarmFailCause::Layout); break;
+        case Result::FailedCreate: pipeline_prewarm().note_fail_cause(PrewarmFailCause::Create); break;
+        default: break;
+    }
+    return result;
 }
 
 bool Device::resolve_with_pack(GraphicsPsoSource& src, uint64_t* vs_key, uint64_t* ps_key) {

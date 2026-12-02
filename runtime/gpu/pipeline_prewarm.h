@@ -89,6 +89,20 @@ struct PrewarmUse {
     uint32_t pipelines_wasted = 0;
 };
 
+// Why a host build of a warm-list pipeline failed (boot report pipeline_prewarm.failed_by_cause).
+// Failures are rejects before anything is submitted: a WGSL compile or limit error surfaces later, in the
+// title's async pipeline counters, not here.
+enum class PrewarmFailCause : uint8_t {
+    Desc,          // the stored description does not decode, or its keys / kind differ from the list entry
+    LegacyLayout,  // layout recorded for the pre-renumbering fragment binding numbers (stale list vs runtime)
+    Pack,          // the pack cannot resolve a stage key of the entry
+    Module,        // the pack module of a stage could not be created
+    Layout,        // the pipeline layout cannot be replayed (binding arrays unsupported, group 3 owned by the runtime)
+    Create,        // the compute pipeline could not be acquired
+    Count
+};
+const char* prewarm_fail_cause_name(PrewarmFailCause c) noexcept;
+
 // Detailed diagnostics for prewarm queue efficiency and build latency distribution.
 struct PrewarmDiagnostics {
     uint32_t races_lost = 0;           // complete_lost() calls (title beat in-flight prewarm)
@@ -99,6 +113,7 @@ struct PrewarmDiagnostics {
     uint32_t unrecorded_no_key = 0;    // title pipelines left out of the warm list: a stage is not a pack module
     uint32_t unrecorded_layout = 0;    // ... : the layout cannot be replayed (runtime-owned group, missing join)
     uint32_t no_key_by_cause[3] = {};  // unrecorded_no_key by PrewarmNoKey: no module, mesh draw stage, other runtime stage
+    uint32_t fail_by_cause[static_cast<size_t>(PrewarmFailCause::Count)] = {};  // failed builds by PrewarmFailCause
     uint32_t kept_unreached = 0;       // warm-list entries of earlier runs this run never reached, kept by save
     uint32_t builds_completed = 0;     // complete() calls (ok or failed)
     uint64_t avg_build_ns = 0;         // total_ns / builds_completed (0 when none)
@@ -183,6 +198,8 @@ public:
 
     // The host finished (or failed) a taken task. False for an unknown id.
     bool complete(uint32_t id, bool ok, uint64_t build_ns);
+    // Why the build the host is about to report as failed failed (diagnostics only).
+    void note_fail_cause(PrewarmFailCause cause);
     // The host found the title had already created the pipeline when it came to build it: nothing was
     // built, the entry counts as skipped.
     bool complete_lost(uint32_t id);
@@ -256,6 +273,7 @@ private:
     uint32_t unrecorded_no_key_ = 0;
     uint32_t unrecorded_layout_ = 0;
     uint32_t no_key_by_cause_[3] = {};
+    uint32_t fail_by_cause_[static_cast<size_t>(PrewarmFailCause::Count)] = {};
     std::vector<uint64_t> no_key_identities_;
     uint32_t builds_completed_ = 0;
     uint32_t latency_buckets_[5] = {};

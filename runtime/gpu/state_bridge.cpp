@@ -2471,7 +2471,7 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
                                                           const std::function<void(CommandEncoder&)>& submit) {
     const bool compute = desc.kind == kPrewarmKindCompute;
     if (vs_module_id == 0 || (!compute && desc.pack_key1 != 0 && fs_module_id == 0)) {
-        return PrewarmPipelineResult::Failed;
+        return PrewarmPipelineResult::FailedModule;
     }
     // Held from the pipeline cache lookup to the submit of the creation packets: a title request that finds
     // the pipeline (or its layout) already there waits here first (prewarm_barrier / note_pipeline_reached).
@@ -2487,7 +2487,7 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
             layout = mesh_layout(layout, copy.mesh_visibility, copy.mesh_binding_type);  // takes the lock itself
         }
         if (layout == nullptr) {
-            return PrewarmPipelineResult::Failed;
+            return PrewarmPipelineResult::FailedLayout;
         }
         std::lock_guard lock(objects_mutex_);
         // A layout (or one of its groups) a title list already emitted may still sit unsubmitted in that
@@ -2504,7 +2504,7 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
         pipeline_id = pipeline_cache_->acquire(desc.compute).pipeline_id;
         std::lock_guard lock(objects_mutex_);
         if (pipeline_id == 0 || !emitted_compute_.insert(pipeline_id).second) {
-            return pipeline_id == 0 ? PrewarmPipelineResult::Failed : PrewarmPipelineResult::Lost;
+            return pipeline_id == 0 ? PrewarmPipelineResult::FailedCreate : PrewarmPipelineResult::Lost;
         }
     } else {
         const pso::CacheLookup lookup = pipeline_cache_->acquire(desc.graphics);
