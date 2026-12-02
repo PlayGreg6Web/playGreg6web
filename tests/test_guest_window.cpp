@@ -2902,7 +2902,8 @@ void test_xmem_deferred_pool_view_compact_slabs_and_evacuation() {
         reinterpret_cast<uint64_t>(gw::runtime_range_host(
             reinterpret_cast<uint64_t>(gpu_buf_win) - arena().guest_base())) -
         arena().guest_base();
-    // Pool view went top-down above bottom-up mirrored CPU window.
+    // Pool view lives in phantom VA space (above the arena and bottom-up mirrored CPU window).
+    CHECK(xw::is_phantom(pool_va, 2 * GiB));
     CHECK(pool_va > gpu_buf_arena_va + 1 * GiB);
 
     constexpr size_t kPool = 256;  // 16 MiB of physical pages
@@ -3307,6 +3308,164 @@ void test_xmem_deferred_pool_view_large_growth_reclaim_and_write_pin() {
     gw::reset_for_testing();
 }
 
+// Regression (#2419, #663): deferred 3.88 GiB streaming pool_view must live in the phantom VA
+// space (above 16 GiB via xmem_windows::reserve_phantom), consuming 0 bytes of xmem_arena() VA
+// space so GuestHeap + CompactSlabs can use the entire arena right up to its top without colliding
+// with pool_view; VirtualQuery reports MEM_RESERVE and VirtualFree(MEM_RELEASE) cleanly releases
+// the phantom pool_view and evacuates/frees CompactSlabs.
+void test_xmem_deferred_pool_view_phantom_zero_arena_va() {
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    gw::set_contiguous_runs_required(true, &record_violation);
+    g_violation = 0;
+
+    xmem_set_defer_pool_view_commit_for_testing(true);
+
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* gpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x3u, kGpuProtect);
+    CHECK(cpu != nullptr && gpu != nullptr);
+
+    const uint64_t arena_reserved_before = arena().reserved_bytes();
+    const uint64_t arena_committed_before = arena().committed_bytes();
+    const uint64_t arena_top = arena().space_base() + arena().space_size();
+    // Measure the exact top of xmem_arena()'s normal reservation space (below any native shared
+    // zone) before allocating the deferred 3.88 GiB pool_view.
+    const uint64_t top_probe_before =
+        arena().reserve(0, k64K, PageProtect::NoAccess, /*top_down=*/true);
+    CHECK(top_probe_before != 0);
+    const uint64_t usable_top = top_probe_before + k64K;
+    CHECK(arena().release(top_probe_before));
+
+    constexpr uint64_t kPoolViewBytes = 0xF890'0000ull;  // Series X 3.88 GiB streaming pool view
+    void* pool = pg6_xbox_XMemVirtualAlloc(nullptr, kPoolViewBytes, kWindowType, 0x23u, kCpuProtect);
+    CHECK(pool != nullptr);
+
+    const uint64_t pool_va = reinterpret_cast<uint64_t>(pool) - arena().guest_base();
+    // Placed in phantom space (outside xmem_arena()), consuming 0 bytes of arena VA or commit.
+    CHECK(pool_va >= xw::kPhantomBase && pool_va < xw::kPhantomLimit);
+    CHECK(pool_va >= arena_top);
+    CHECK(xw::is_phantom(pool_va, kPoolViewBytes));
+    CHECK(arena().reserved_bytes() == arena_reserved_before);
+    CHECK(arena().committed_bytes() == arena_committed_before);
+    CHECK(xmem_memory_summary().virtual_reserved_bytes == 0);
+
+    // Top of xmem_arena() is completely untouched (not occupied by a top-down 3.88 GiB pool_view).
+    const uint64_t top_probe_after =
+        arena().reserve(0, k64K, PageProtect::NoAccess, /*top_down=*/true);
+    CHECK(top_probe_after == top_probe_before);
+    CHECK(arena().release(top_probe_after));
+
+    // VirtualQuery on a phantom-backed deferred pool_view returns valid MEM_RESERVE metadata.
+    win32::MemoryBasicInformation mbi{};
+    CHECK(win32::VirtualQuery(pool_va + 64 * k64K, &mbi, sizeof(mbi)) == sizeof(mbi));
+    CHECK(mbi.state == win32::MEM_RESERVE);
+    CHECK(mbi.allocation_base == pool_va);
+    CHECK(mbi.base_address == pool_va + 64 * k64K);
+    CHECK(mbi.region_size == kPoolViewBytes - 64 * k64K);
+
+    // Commit-in-place / MEM_DECOMMIT on a phantom deferred pool_view must fail cleanly without
+    // touching xmem_arena().
+    CHECK(pg6_xbox_XMemVirtualAlloc(pool, k64K, kMemCommit, 0, kCpuProtect) == nullptr);
+    CHECK(!win32::VirtualFree(pool_va, k64K, win32::MEM_DECOMMIT));
+    CHECK(arena().committed_bytes() == arena_committed_before);
+
+    // Fill xmem_arena() bottom-up right up to within 128 MiB of `usable_top`, proving the full
+    // arena (including the upper 3.88 GiB that a top-down arena pool_view used to eat!) remains
+    // available for GuestHeap + CompactSlabs without colliding with `pool_view`.
+    std::vector<uint64_t> fillers;
+    uint64_t filler_bytes = 0;
+    const uint64_t usable_size = usable_top - arena().space_base();
+    const uint64_t leave_headroom = uint64_t{128} << 20;  // 128 MiB for GuestHeap + CompactSlab
+    const uint64_t target_fill =
+        usable_size > arena_reserved_before + leave_headroom
+            ? usable_size - arena_reserved_before - leave_headroom
+            : 0;
+    uint64_t remaining = target_fill;
+    for (uint64_t chunk = 1 * GiB; chunk >= (uint64_t{16} << 20) && remaining >= (uint64_t{16} << 20);
+         chunk >>= 1) {
+        while (remaining >= chunk) {
+            const uint64_t rva = arena().reserve(0, chunk, PageProtect::NoAccess, /*top_down=*/false);
+            if (rva == 0) {
+                break;
+            }
+            fillers.push_back(rva);
+            filler_bytes += chunk;
+            remaining -= chunk;
+        }
+    }
+    // We must have been able to consume well into the upper 3.88 GiB of usable arena VA space!
+    CHECK(target_fill < (uint64_t{16} << 20) || filler_bytes > 0);
+    CHECK(usable_size < kPoolViewBytes + leave_headroom ||
+          arena().reserved_bytes() > usable_size - kPoolViewBytes);
+
+    constexpr size_t kPool = 64;
+    size_t count = kPool;
+    std::vector<uint64_t> pfn(kPool, 0);
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn.data()) == 1 && count == kPool);
+    CHECK(pg6_xbox_XMemMapPhysicalPages(pool, kPool, pfn.data()) == pool);
+
+    // Map an isolated page (GuestHeap store) and a 4-page out-of-order run (CompactSlab) while
+    // xmem_arena() is filled to within 128 MiB of its top.
+    const uint64_t iso_slot = W + 8 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&iso_slot, 1, &pfn[0]) == 1);
+    std::vector<uint8_t> iso_pat(k64K, 0x4Du);
+    CHECK(gw::copy_to_guest(iso_slot, iso_pat.data(), k64K));
+
+    const uint64_t run_base = W + 64 * k64K;
+    const uint64_t s0 = run_base;
+    const uint64_t s1 = run_base + k64K;
+    const uint64_t s2 = run_base + 2 * k64K;
+    const uint64_t s3 = run_base + 3 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s0, 1, &pfn[10]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s2, 1, &pfn[12]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s3, 1, &pfn[13]) == 1);
+    std::vector<uint8_t> b0(k64K, 0xA1u), b1(k64K, 0xB2u), b2(k64K, 0xC3u), b3(k64K, 0xD4u);
+    CHECK(gw::copy_to_guest(s0, b0.data(), k64K));
+    CHECK(gw::copy_to_guest(s2, b2.data(), k64K));
+    CHECK(gw::copy_to_guest(s3, b3.data(), k64K));
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&s1, 1, &pfn[11]) == 1);
+    CHECK(gw::copy_to_guest(s1, b1.data(), k64K));
+
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(xmem_compact_slab_bytes_for_testing() > 0);
+    const uint8_t* h0 = static_cast<const uint8_t*>(gw::slot_host(s0));
+    CHECK(h0 != nullptr);
+    const uint64_t h0_va = reinterpret_cast<uint64_t>(h0) - arena().guest_base();
+    CHECK(h0_va >= arena().space_base() && h0_va < arena_top);
+    CHECK(static_cast<const uint8_t*>(gw::slot_host(s3)) == h0 + 3 * k64K);
+
+    for (const uint64_t rva : fillers) {
+        CHECK(arena().release(rva));
+    }
+    fillers.clear();
+
+    // VirtualFree(MEM_RELEASE) on the phantom pool_view must cleanly release phantom bookkeeping,
+    // evacuate CompactSlab pages to GuestHeap stores, and free all CompactSlabs.
+    CHECK(win32::VirtualFree(pool_va, 0, win32::MEM_RELEASE));
+    CHECK(!xw::is_phantom(pool_va));
+    CHECK(xmem_compact_slab_bytes_for_testing() == 0);
+    win32::MemoryBasicInformation mbi_after{};
+    CHECK(win32::VirtualQuery(pool_va, &mbi_after, sizeof(mbi_after)) == sizeof(mbi_after));
+    CHECK(mbi_after.state == win32::MEM_FREE);
+
+    std::vector<uint8_t> got(k64K, 0);
+    CHECK(gw::copy_from_guest(got.data(), iso_slot, k64K) && got == iso_pat);
+    CHECK(gw::copy_from_guest(got.data(), s0, k64K) && got == b0);
+    CHECK(gw::copy_from_guest(got.data(), s1, k64K) && got == b1);
+    CHECK(gw::copy_from_guest(got.data(), s2, k64K) && got == b2);
+    CHECK(gw::copy_from_guest(got.data(), s3, k64K) && got == b3);
+
+    gw::set_contiguous_runs_required(false);
+    CHECK(xmem_virtual_free(gpu));
+    CHECK(xmem_virtual_free(cpu));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn.data()) == 1);
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
 int main() {
     std::printf("test_guest_window\n");
     test_table_translation_and_copies();
@@ -3339,6 +3498,7 @@ int main() {
     test_xmem_retired_store_reclamation_bounded_and_safe();
     test_xmem_deferred_pool_view_mirrored_alias_and_relocation();
     test_xmem_deferred_pool_view_large_growth_reclaim_and_write_pin();
+    test_xmem_deferred_pool_view_phantom_zero_arena_va();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_window: %d failure(s)\n", g_failures);
         return 1;
