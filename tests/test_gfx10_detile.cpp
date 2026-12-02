@@ -1376,6 +1376,108 @@ void test_fast_detile_oracle_parity_and_xor_linearity() {
     }
 }
 
+// 3D-world detile hardening: extended Xbox/XR format geometry (89, 189, 190), small/odd BC1-BC7
+// tail-mip bounds safety (1x1, 2x2, 3x3, 5x3, 4x256, 256x4), deep thick 3D volumes (depth > bd)
+// tile_map tail_tiles parity, cubemap arrays, and consistent 3D + array_size > 1 rejection.
+void test_3d_world_detile_hardening() {
+    // 1. Extended single-plane DXGI formats present in gfx10_descriptors (89, 189, 190).
+    {
+        const FormatGeometry g89 = format_geometry(89u);    // R10G10B10_XR_BIAS_A2_UNORM (4B)
+        const FormatGeometry g189 = format_geometry(189u);  // R10G10B10_SNORM_A2_UNORM (4B)
+        const FormatGeometry g190 = format_geometry(190u);  // R4G4_UNORM (1B)
+        CHECK(g89.supported && !g89.compressed && g89.bytes_per_block == 4u);
+        CHECK(g189.supported && !g189.compressed && g189.bytes_per_block == 4u);
+        CHECK(g190.supported && !g190.compressed && g190.bytes_per_block == 1u);
+        CHECK(!format_geometry(191u).supported);
+        CHECK(!format_geometry(192u).supported);
+
+        verify_surface_round_trip({89u, 64u, 32u, 1u, 7u, 0x109u, 0u}, 31000u);
+        verify_surface_round_trip({189u, 64u, 32u, 1u, 7u, 0x10Au, 0u}, 31010u);
+        verify_surface_round_trip({190u, 64u, 32u, 1u, 7u, 0x105u, 0u}, 31020u);
+    }
+
+    // 2. Small & extreme-aspect BC1..BC7 tail-mip bounds safety (1x1, 2x2, 3x3, 5x3, 4x256, 256x4).
+    {
+        const uint32_t bc_formats[] = {71u, 74u, 77u, 80u, 83u, 95u, 96u, 98u, 99u};
+        const std::pair<uint32_t, uint32_t> small_dims[] = {
+            {1u, 1u}, {2u, 2u}, {3u, 3u}, {5u, 3u}, {7u, 13u}, {4u, 256u}, {256u, 4u},
+        };
+        uint32_t seed = 32000u;
+        for (const uint32_t fmt : bc_formats) {
+            for (const auto [w, h] : small_dims) {
+                uint32_t mips = 1u;
+                uint32_t m = std::max(w, h);
+                while (m > 1u) {
+                    m >>= 1;
+                    ++mips;
+                }
+                for (const uint32_t layout : {0x100u, 0x105u, 0x109u, 0x10Au, 0x119u, 0x11Bu}) {
+                    TextureLayoutDesc d{fmt, w, h, 1u, mips, layout, 0u, 1u, layout >= 0x119u ? 0x5Au : 0u};
+                    verify_surface_round_trip(d, seed++);
+                    verify_element_offsets(d, 1u, seed++);
+                    // Truncated 1-byte-short surface on the smallest 1x1 tail mip must fail cleanly.
+                    const size_t total = surface_bytes(d);
+                    CHECK(total > 0u);
+                    std::vector<uint8_t> short_buf(total - 1u, 0x55u);
+                    std::vector<uint8_t> out = {0xAAu};
+                    const DetileResult r =
+                        detile_surface_subresource(d, mips - 1u, 0u, short_buf.data(), short_buf.size(), out);
+                    CHECK(!r.ok && r.error != nullptr && out.empty());
+                }
+            }
+        }
+    }
+
+    // 3. Deep thick 3D volumes (depth > block_depth) with mip tails: verify tile_map tail_tiles
+    //    and full round-trip + element-offset parity across standard & tail mips.
+    {
+        // 64KB_S (0x109), 4B: block_depth = 16. 16x16x64 with 7 mips is all in tail -> 64/16 = 4 tail tiles.
+        const TextureLayoutDesc deep_tail_only{28u, 16u, 16u, 64u, 7u, 0x109u, 0u, 1u};
+        const TileMap tm_all = tile_map(deep_tail_only);
+        CHECK(tm_all.ok && tm_all.standard_mips == 0u && tm_all.packed_mips == 7u && tm_all.block_depth == 16u);
+        CHECK(tm_all.tail_tiles == 4u && tm_all.total_tiles == 4u && tm_all.slice_tiles == 4u);
+        verify_surface_round_trip(deep_tail_only, 33000u);
+        verify_element_offsets(deep_tail_only, 1u, 33010u);
+
+        // 4KB_S (0x105), 4B: block_depth = 8. 32x32x64 with 7 mips -> first_tail = 2 (tail_depth = 16 -> 2 tail tiles).
+        const TextureLayoutDesc deep_mixed{28u, 32u, 32u, 64u, 7u, 0x105u, 0u, 1u};
+        const TileMap tm_mix = tile_map(deep_mixed);
+        CHECK(tm_mix.ok && tm_mix.standard_mips == 2u && tm_mix.packed_mips == 5u && tm_mix.block_depth == 8u);
+        CHECK(tm_mix.tail_tiles == 2u);
+        verify_surface_round_trip(deep_mixed, 33020u);
+
+        // 64KB_S_X (0x119) with non-zero pipe_bank_xor on deep HDR 3D volume (R11G11B10_FLOAT).
+        TextureLayoutDesc deep_hdr{26u, 16u, 16u, 32u, 6u, 0x119u, 0u, 1u, 0x73u};
+        const TileMap tm_hdr = tile_map(deep_hdr);
+        CHECK(tm_hdr.ok && tm_hdr.tail_tiles == 2u && tm_hdr.total_tiles == 2u);
+        verify_surface_round_trip(deep_hdr, 33030u);
+        verify_element_offsets(deep_hdr, 1u, 33040u);
+    }
+
+    // 4. CubeArray (18 faces = 3 cubes) BC6H_UF16 & R11G11B10_FLOAT full mip chains across 64KB modes.
+    {
+        for (const uint32_t layout : {0x105u, 0x109u, 0x10Au, 0x119u, 0x11Au, 0x11Bu}) {
+            TextureLayoutDesc cube_bc6h{95u, 32u, 32u, 1u, 6u, layout, 0u, 18u, layout >= 0x119u ? 0x3Eu : 0u};
+            verify_subresource_round_trip(cube_bc6h, 18u, 34000u + layout);
+        }
+    }
+
+    // 5. Consistent 3D + array_size > 1 rejection across every linear & tiled entry point (including slice 0).
+    {
+        for (const uint32_t layout : {0u, 1u, 0x100u, 0x105u, 0x109u}) {
+            TextureLayoutDesc bad3d{28u, 16u, 16u, 4u, 1u, layout, 0u, 2u};
+            std::vector<uint8_t> buf(65536u, 0u);
+            std::vector<uint8_t> out = {1u};
+            CHECK(tiled_footprint_bytes(bad3d, 0u) == 0u);
+            CHECK(!detile_subresource(bad3d, 0u, buf.data(), buf.size(), out).ok && out.empty());
+            CHECK(!tile_subresource_for_test(bad3d, 0u, buf.data(), buf.size(), out));
+            CHECK(!detile_surface_subresource(bad3d, 0u, 0u, buf.data(), buf.size(), out).ok && out.empty());
+            CHECK(!detile_from_surface(bad3d, 0u, buf.data(), buf.size(), out).ok && out.empty());
+            CHECK(!mip_placement(bad3d, 0u).ok);
+        }
+    }
+}
+
 int main() {
     test_planes_and_suggest();
     test_decode_d3d12_layout();
@@ -1405,6 +1507,7 @@ int main() {
     test_pipe_bank_xor_modes();
     test_overflow_and_truncation_guards();
     test_fast_detile_oracle_parity_and_xor_linearity();
+    test_3d_world_detile_hardening();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_gfx10_detile: %d failure(s)\n", g_failures);

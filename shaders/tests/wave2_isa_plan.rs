@@ -212,7 +212,8 @@ fn ds_signed_min_max_atomics_do_not_mislower_as_unsigned_while_unsigned_lower_cl
     validate_wgsl_roundtrip(&unsigned_out.wgsl);
 
     // Signed min/max atomics (0x05/0x06/0x25/0x26) must NOT silently lower to unsigned
-    // `atomicMin`/`atomicMax` on `array<atomic<u32>>`, while still planning atomic LDS cleanly.
+    // `atomicMin`/`atomicMax` on `array<atomic<u32>>`; they lower via bit-exact signed
+    // `atomicCompareExchangeWeak` CAS loops comparing `bitcast<i32>` while planning atomic LDS.
     let mut signed_words = Vec::new();
     signed_words.push(enc_vop1(0x01, 1, 128 + 4));
     signed_words.push(enc_vop1(0x01, 2, 193)); // -1i32
@@ -233,8 +234,20 @@ fn ds_signed_min_max_atomics_do_not_mislower_as_unsigned_while_unsigned_lower_cl
     assert!(signed_out.naga_validated);
     assert!(signed_out.binding_summary.has_lds, "signed DS atomics must still plan LDS");
     assert_eq!(
-        signed_out.unsupported_op_count, 4,
-        "all 4 signed DS min/max ops must report unsupported instead of miscompiling as unsigned"
+        signed_out.unsupported_op_count, 0,
+        "all 4 signed DS min/max ops must lower via signed CAS:\n{}",
+        signed_out.wgsl
+    );
+    assert_eq!(
+        signed_out.wgsl.matches("atomicCompareExchangeWeak(").count(),
+        4,
+        "expected 4 signed CAS loops for 0x05/0x06/0x25/0x26:\n{}",
+        signed_out.wgsl
+    );
+    assert!(
+        signed_out.wgsl.contains("bitcast<i32>("),
+        "signed DS min/max CAS must compare bitcast<i32>:\n{}",
+        signed_out.wgsl
     );
     assert!(
         !signed_out.wgsl.contains("atomicMin") && !signed_out.wgsl.contains("atomicMax"),
