@@ -96,7 +96,7 @@ pub(super) const fn vop3_meta(op: u16) -> (u8, bool) {
         0x180..=0x1FF => (1, false),
         0x2FF..=0x301 => (2, false),
         0x30F | 0x310 | 0x319 => (2, true),
-        0x342 | 0x360 | 0x361 | 0x364..=0x368 => (2, false),
+        0x311 | 0x342 | 0x360..=0x36A => (2, false),
         _ => (3, false),
     }
 }
@@ -665,6 +665,7 @@ pub(super) fn vop3_info(op: u16) -> (String, u8, bool) {
         0x301 => ("v_ashrrev_i64".to_string(), 2, false),
         0x30F => ("v_add_co_u32".to_string(), 2, true),
         0x310 => ("v_sub_co_u32".to_string(), 2, true),
+        0x311 => ("v_pack_b32_f16".to_string(), 2, false),
         0x319 => ("v_subrev_co_u32".to_string(), 2, true),
         0x340 => ("v_mad_u16".to_string(), 3, false),
         0x342 => ("v_interp_p1ll_f16".to_string(), 2, false),
@@ -674,21 +675,27 @@ pub(super) fn vop3_info(op: u16) -> (String, u8, bool) {
         0x346 => ("v_lshl_add_u32".to_string(), 3, false),
         0x347 => ("v_add_lshl_u32".to_string(), 3, false),
         0x34B => ("v_fma_f16".to_string(), 3, false),
+        0x357 => ("v_med3_f16".to_string(), 3, false),
         0x35A => ("v_interp_p2_f16".to_string(), 3, false),
         0x35E => ("v_mad_i16".to_string(), 3, false),
         0x360 => ("v_readlane_b32".to_string(), 2, false),
         0x361 => ("v_writelane_b32".to_string(), 2, false),
+        0x362 => ("v_ldexp_f32".to_string(), 2, false),
+        0x363 => ("v_bfm_b32".to_string(), 2, false),
         0x364 => ("v_add_f64".to_string(), 2, false),
         0x365 => ("v_mbcnt_lo_u32_b32".to_string(), 2, false),
         0x366 => ("v_mbcnt_hi_u32_b32".to_string(), 2, false),
         0x367 => ("v_max_f64".to_string(), 2, false),
         0x368 => ("v_ldexp_f64".to_string(), 2, false),
+        0x369 => ("v_cvt_pknorm_u16_f32".to_string(), 2, false),
+        0x36A => ("v_cvt_pk_u16_u32".to_string(), 2, false),
         0x36D => ("v_add3_u32".to_string(), 3, false),
-        0x36E => ("v_lshl_or_b32".to_string(), 3, false),
-        0x36F => ("v_and_or_b32".to_string(), 3, false),
+        // GFX10.3 canonical opcode is 0x36F; 0x36E is retained as a legacy compat alias.
+        0x36E | 0x36F => ("v_lshl_or_b32".to_string(), 3, false),
         0x370 => ("v_or3_b32".to_string(), 3, false),
         0x371 => ("v_and_or_b32".to_string(), 3, false),
         0x372 => ("v_or3_b32".to_string(), 3, false),
+        0x373 => ("v_mad_u32_u16".to_string(), 3, false),
         0x377 => ("v_permlane16_b32".to_string(), 3, false),
         0x378 => ("v_permlanex16_b32".to_string(), 3, false),
         other => (format!("vop3_op_{other:#05x}"), 3, false),
@@ -1037,4 +1044,43 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         other => return format!("ds_op_{other:#04x}"),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vop3_meta_matches_vop3_info_for_all_opcodes() {
+        for op in 0..=0x3FFu16 {
+            let (meta_srcs, meta_vop3b) = vop3_meta(op);
+            let (mnemonic, info_srcs, info_vop3b) = vop3_info(op);
+            assert_eq!(
+                (meta_srcs, meta_vop3b),
+                (info_srcs, info_vop3b),
+                "vop3_meta/vop3_info mismatch for op {op:#05x} ({mnemonic})"
+            );
+        }
+    }
+
+    #[test]
+    fn vop3_gfx10_lshl_or_and_top_opcodes_decode_with_exact_arity() {
+        let expected: &[(u16, &str, u8, bool)] = &[
+            (0x311, "v_pack_b32_f16", 2, false),
+            (0x357, "v_med3_f16", 3, false),
+            (0x362, "v_ldexp_f32", 2, false),
+            (0x363, "v_bfm_b32", 2, false),
+            (0x369, "v_cvt_pknorm_u16_f32", 2, false),
+            (0x36A, "v_cvt_pk_u16_u32", 2, false),
+            (0x36E, "v_lshl_or_b32", 3, false),
+            (0x36F, "v_lshl_or_b32", 3, false),
+            (0x371, "v_and_or_b32", 3, false),
+            (0x372, "v_or3_b32", 3, false),
+            (0x373, "v_mad_u32_u16", 3, false),
+        ];
+        for &(op, name, srcs, is_b) in expected {
+            assert_eq!(vop3_info(op), (name.to_string(), srcs, is_b), "op {op:#05x}");
+            assert_eq!(vop3_meta(op), (srcs, is_b), "meta {op:#05x}");
+        }
+    }
 }

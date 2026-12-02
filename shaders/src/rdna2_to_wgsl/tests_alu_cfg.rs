@@ -3361,3 +3361,301 @@ fn single_lane_exec_and_vcc_64bit_bitwise_ops_clear_scc_without_upper_bit_pollut
     assert_eq!(comps[2].u(), 0, "s_not_b64 vcc must clear scc to false");
     assert_eq!(comps[3].u(), 1, "s_cmp_eq_u64 -1, exec must see lane 0 match");
 }
+
+#[allow(clippy::too_many_arguments)]
+fn enc_vop3_full(
+    op: u16,
+    vdst: u8,
+    src0: u16,
+    src1: u16,
+    src2: u16,
+    op_sel: u8,
+    clamp: bool,
+    omod: u8,
+    abs: u8,
+    neg: u8,
+) -> [u32; 2] {
+    let w0 = (0b110101u32 << 26)
+        | (u32::from(op & 0x3FF) << 16)
+        | (u32::from(clamp) << 15)
+        | (u32::from(op_sel & 0xF) << 11)
+        | (u32::from(abs & 0x7) << 8)
+        | u32::from(vdst);
+    let w1 = (u32::from(neg & 0x7) << 29)
+        | (u32::from(omod & 0x3) << 27)
+        | (u32::from(src2 & 0x1FF) << 18)
+        | (u32::from(src1 & 0x1FF) << 9)
+        | u32::from(src0 & 0x1FF);
+    [w0, w1]
+}
+
+#[test]
+fn vop3_0x36f_lshl_or_and_0x371_and_or_decode_and_execute_bit_exactly() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    // Verify disassembly & arity first: 0x36F must decode as v_lshl_or_b32 (NOT v_and_or_b32).
+    let mut disasm_words = Vec::new();
+    disasm_words.extend_from_slice(&enc_vop3(0x36F, 4, 256 + 1, 128 + 16, 256 + 2, false, 0, 0, 0));
+    disasm_words.extend_from_slice(&enc_vop3(0x371, 5, 256 + 1, 256 + 2, 256 + 3, false, 0, 0, 0));
+    disasm_words.push(enc_sopp(0x01, 0));
+    let insts = decode_program(&words_to_bytes(&disasm_words));
+    assert_eq!(insts[0].mnemonic, "v_lshl_or_b32");
+    assert_eq!(insts[0].format_text(), "v_lshl_or_b32 v4, v1, 16, v2");
+    assert_eq!(insts[1].mnemonic, "v_and_or_b32");
+    assert_eq!(insts[1].format_text(), "v_and_or_b32 v5, v1, v2, v3");
+
+    // Compute shader: read inputs from UAV buffer dwords 0..3, run 0x36F and 0x371, write dwords 4..7.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.extend_from_slice(&enc_smem(0x02, 20, 5, 0x7D, 0, false, false)); // UAV V# s[20:23] @ s4+0
+    words.push(enc_vop1(0x01, 1, 128)); // v1 = 0 (index)
+    words.extend_from_slice(&enc_mubuf(0x0E, 0, 4, 1, 5, false)); // load v[4:7] = buf[0..4]
+
+    // v8 = v_lshl_or_b32(v4, 16, v5) -> (0x0013 << 16) | 0x0042 = 0x0013_0042
+    // (Under the old P0 miscompile as v_and_or_b32, this silently produced (0x13 & 16) | 0x42 = 0x52!)
+    words.extend_from_slice(&enc_vop3(0x36F, 8, 256 + 4, 128 + 16, 256 + 5, false, 0, 0, 0));
+    // v9 = v_lshl_or_b32(v4, v6, v5) with runtime shift v6 = 36 -> (v6 & 31) = 4: (0x13 << 4) | 0x42 = 0x172
+    words.extend_from_slice(&enc_vop3(0x36F, 9, 256 + 4, 256 + 6, 256 + 5, false, 0, 0, 0));
+    // v10 = v_lshl_or_b32(v4, 32, v5) -> shift-by-32 masks to 0: (0x13 << 0) | 0x42 = 0x53 (no WGSL shift UB!)
+    words.extend_from_slice(&enc_vop3(0x36F, 10, 256 + 4, 128 + 32, 256 + 5, false, 0, 0, 0));
+    // v11 = v_and_or_b32(v7, 0x00FF_00FF, 0x1000_0000) via 0x371:
+    words.push(enc_vop1(0x01, 12, 255));
+    words.push(0x00FF_00FF);
+    words.push(enc_vop1(0x01, 13, 255));
+    words.push(0x1000_0000);
+    words.extend_from_slice(&enc_vop3(0x371, 11, 256 + 7, 256 + 12, 256 + 13, false, 0, 0, 0));
+
+    words.extend_from_slice(&enc_mubuf(0x1E, 16, 8, 1, 5, false)); // store v[8:11] -> buf[4..8]
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    let module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+    let buf_name = module
+        .global_variables
+        .iter()
+        .find_map(|(_, g)| g.binding.as_ref().and_then(|_| g.name.as_deref()))
+        .expect("storage binding");
+    let mem = Memory::new(&module);
+    let mut init = vec![Val::U(0); 8];
+    init[0] = Val::U(0x0000_0013); // v4
+    init[1] = Val::U(0x0000_0042); // v5
+    init[2] = Val::U(36); // v6 (36 & 31 = 4)
+    init[3] = Val::U(0xFF00_1234); // v7
+    mem.set(&module, buf_name, Val::C(init));
+    run_compute(&module, &mem, "cs_main", [1, 1, 1]);
+    let got = mem.get(&module, buf_name);
+    let comps = got.comps();
+    assert_eq!(comps[4].u(), 0x0013_0042, "0x36F v_lshl_or_b32 <<16");
+    assert_eq!(comps[5].u(), 0x0000_0172, "0x36F v_lshl_or_b32 runtime shift 36&31=4");
+    assert_eq!(comps[6].u(), 0x0000_0053, "0x36F v_lshl_or_b32 shift 32&31=0");
+    assert_eq!(comps[7].u(), 0x1000_0034, "0x371 v_and_or_b32");
+}
+
+#[test]
+fn vop3_0x373_mad_u32_u16_0x363_bfm_0x311_pack_f16_0x36a_cvt_pk_u16_execute_bit_exactly() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    // 1. Verify exact decoding & 2-src vs 3-src arity (no stray 3rd operand on 2-src ops).
+    let mut disasm_words = Vec::new();
+    disasm_words.extend_from_slice(&enc_vop3_full(0x373, 4, 256 + 1, 256 + 2, 256 + 3, 0b0011, true, 0, 0, 0));
+    disasm_words.extend_from_slice(&enc_vop3(0x363, 5, 256 + 1, 256 + 2, 0xFF, false, 0, 0, 0)); // unused src2=0xFF must NOT read literal
+    disasm_words.extend_from_slice(&enc_vop3_full(0x311, 6, 256 + 1, 256 + 2, 0, 0b0010, false, 0, 0b01, 0b10));
+    disasm_words.extend_from_slice(&enc_vop3(0x36A, 7, 256 + 1, 256 + 2, 0, false, 0, 0, 0));
+    disasm_words.push(enc_sopp(0x01, 0));
+    let insts = decode_program(&words_to_bytes(&disasm_words));
+    assert_eq!(insts[0].mnemonic, "v_mad_u32_u16");
+    assert_eq!(insts[0].format_text(), "v_mad_u32_u16 v4, v1, v2, v3 clamp");
+    assert_eq!(insts[1].mnemonic, "v_bfm_b32");
+    assert_eq!(insts[1].size, 8, "2-src v_bfm_b32 must not consume literal from unused src2");
+    assert_eq!(insts[1].format_text(), "v_bfm_b32 v5, v1, v2");
+    assert_eq!(insts[2].mnemonic, "v_pack_b32_f16");
+    assert_eq!(insts[2].format_text(), "v_pack_b32_f16 v6, |v1|, -v2");
+    assert_eq!(insts[3].mnemonic, "v_cvt_pk_u16_u32");
+    assert_eq!(insts[3].format_text(), "v_cvt_pk_u16_u32 v7, v1, v2");
+
+    // 2. Execute all 4 integer/bit-packing opcodes in Naga interpreter across edge cases.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.extend_from_slice(&enc_smem(0x02, 20, 5, 0x7D, 0, false, false)); // UAV V# s[20:23] @ s4+0
+    words.push(enc_vop1(0x01, 1, 128)); // v1 = 0
+    words.extend_from_slice(&enc_mubuf(0x0E, 0, 4, 1, 5, false)); // v[4:7] = buf[0..4]
+    words.extend_from_slice(&enc_mubuf(0x0E, 16, 8, 1, 5, false)); // v[8:11] = buf[4..8]
+
+    // --- 0x373 v_mad_u32_u16 ---
+    // v12: op_sel=0 (lo*lo + u32): 0x0003 * 0x0007 + 0x0001_0000 = 0x0001_0015
+    words.extend_from_slice(&enc_vop3_full(0x373, 12, 256 + 4, 256 + 5, 256 + 6, 0b0000, false, 0, 0, 0));
+    // v13: op_sel=3 (hi*hi + u32): 0x0004 * 0x0005 + 0x0001_0000 = 0x0001_0014
+    words.extend_from_slice(&enc_vop3_full(0x373, 13, 256 + 4, 256 + 5, 256 + 6, 0b0011, false, 0, 0, 0));
+    // v14: clamp=true saturation: 0xFFFF * 0xFFFF + 0x0003_0000 = 0xFFFE_0001 + 0x0003_0000 -> 0xFFFF_FFFF
+    words.extend_from_slice(&enc_vop3_full(0x373, 14, 256 + 7, 256 + 7, 256 + 8, 0b0000, true, 0, 0, 0));
+    // v15: clamp=false wraparound: 0xFFFF * 0xFFFF + 0x0003_0000 -> 0x0001_0001
+    words.extend_from_slice(&enc_vop3_full(0x373, 15, 256 + 7, 256 + 7, 256 + 8, 0b0000, false, 0, 0, 0));
+
+    // --- 0x363 v_bfm_b32 ---
+    // v16: runtime (w=5, o=3) -> ((1<<5)-1)<<3 = 0xF8
+    words.extend_from_slice(&enc_vop3(0x363, 16, 256 + 9, 256 + 10, 0, false, 0, 0, 0));
+    // v17: runtime (w=32, o=3) -> (32 & 31) = 0 -> 0
+    words.extend_from_slice(&enc_vop3(0x363, 17, 256 + 11, 256 + 10, 0, false, 0, 0, 0));
+    // v18: const-folded (w=31, o=1) -> 0xFFFF_FFFE
+    words.extend_from_slice(&enc_vop3(0x363, 18, 128 + 31, 128 + 1, 0, false, 0, 0, 0));
+    // v19: const-folded (w=32, o=0) -> 0 (and verify w=16, o=24 below)
+    words.extend_from_slice(&enc_vop3(0x363, 19, 128 + 32, 128 + 0, 0, false, 0, 0, 0));
+
+    // --- 0x311 v_pack_b32_f16 ---
+    // Load buf[8..12] into v[20:23] for f16/u32 packing inputs.
+    words.extend_from_slice(&enc_mubuf(0x0E, 32, 20, 1, 5, false));
+    // v24: op_sel=0b10 (src0.lo, src1.hi), abs0=true (clears bit15 of 0xC000 -> 0x4000),
+    //      neg1=true (flips bit15 of 0x0000 -> 0x8000 = -0.0) => 0x8000_4000
+    words.extend_from_slice(&enc_vop3_full(0x311, 24, 256 + 20, 256 + 21, 0, 0b0010, false, 0, 0b01, 0b10));
+    // v25: inline float constants src0=1.0 (242 -> 0x3C00), src1=-2.0 (245 -> 0xC000),
+    //      abs0=1, neg0=1 (-|1.0| = 0xBC00), abs1=1 (|-2.0| = 0x4000) => 0x4000_BC00
+    words.extend_from_slice(&enc_vop3_full(0x311, 25, 242, 245, 0, 0, false, 0, 0b11, 0b01));
+    // v26: raw bit-exact NaN/integer payload preserved when abs=0, neg=0: (0x7E01, 0xDEAD) => 0xDEAD_7E01
+    words.extend_from_slice(&enc_vop3_full(0x311, 26, 256 + 22, 256 + 22, 0, 0b0010, false, 0, 0, 0));
+
+    // --- 0x36A v_cvt_pk_u16_u32 ---
+    // v27: (v23 = 0x0002_0001 -> saturates to 0xFFFF, v4.raw -> 0x0004_0003 -> 0xFFFF) => test mixed too:
+    // Use v9=5 (fits in u16) and v23=0x0002_0001 (saturates to 0xFFFF) => 0x0005_FFFF
+    words.extend_from_slice(&enc_vop3(0x36A, 27, 256 + 23, 256 + 9, 0, false, 0, 0, 0));
+
+    // Store outputs: v[12:15] -> buf[12..16], v[16:19] -> buf[16..20], v[24:27] -> buf[20..24]
+    words.extend_from_slice(&enc_mubuf(0x1E, 48, 12, 1, 5, false));
+    words.extend_from_slice(&enc_mubuf(0x1E, 64, 16, 1, 5, false));
+    words.extend_from_slice(&enc_mubuf(0x1E, 80, 24, 1, 5, false));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    let module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+    let buf_name = module
+        .global_variables
+        .iter()
+        .find_map(|(_, g)| g.binding.as_ref().and_then(|_| g.name.as_deref()))
+        .expect("storage binding");
+    let mem = Memory::new(&module);
+    let mut init = vec![Val::U(0); 24];
+    init[0] = Val::U(0x0004_0003); // v4: lo=3, hi=4
+    init[1] = Val::U(0x0005_0007); // v5: lo=7, hi=5
+    init[2] = Val::U(0x0001_0000); // v6: addend
+    init[3] = Val::U(0x0000_FFFF); // v7: 0xFFFF
+    init[4] = Val::U(0x0003_0000); // v8: overflow addend
+    init[5] = Val::U(5); // v9: bfm width=5 / u16-safe value
+    init[6] = Val::U(3); // v10: bfm offset=3
+    init[7] = Val::U(32); // v11: bfm width=32 -> 0
+    init[8] = Val::U(0x1234_C000); // v20: lo=-2.0f16 (0xC000)
+    init[9] = Val::U(0x0000_3C00); // v21: hi=+0.0f16 (0x0000)
+    init[10] = Val::U(0xDEAD_7E01); // v22: lo=NaN(0x7E01), hi=0xDEAD
+    init[11] = Val::U(0x0002_0001); // v23: >0xFFFF for saturation test
+    mem.set(&module, buf_name, Val::C(init));
+    run_compute(&module, &mem, "cs_main", [1, 1, 1]);
+    let got = mem.get(&module, buf_name);
+    let c = got.comps();
+    assert_eq!(c[12].u(), 0x0001_0015, "v_mad_u32_u16 lo*lo+c");
+    assert_eq!(c[13].u(), 0x0001_0014, "v_mad_u32_u16 hi*hi+c (op_sel=3)");
+    assert_eq!(c[14].u(), 0xFFFF_FFFF, "v_mad_u32_u16 clamp saturation");
+    assert_eq!(c[15].u(), 0x0001_0001, "v_mad_u32_u16 unwrapped overflow");
+    assert_eq!(c[16].u(), 0x0000_00F8, "v_bfm_b32 runtime (5, 3)");
+    assert_eq!(c[17].u(), 0x0000_0000, "v_bfm_b32 runtime (32, 3) -> 0");
+    assert_eq!(c[18].u(), 0xFFFF_FFFE, "v_bfm_b32 const (31, 1)");
+    assert_eq!(c[19].u(), 0x0000_0000, "v_bfm_b32 const (32, 0) -> 0");
+    assert_eq!(c[20].u(), 0x8000_4000, "v_pack_b32_f16 op_sel+abs+neg (-0.0 hi)");
+    assert_eq!(c[21].u(), 0x4000_BC00, "v_pack_b32_f16 inline f16 consts + abs/neg");
+    assert_eq!(c[22].u(), 0xDEAD_7E01, "v_pack_b32_f16 bit-exact NaN/raw payload");
+    assert_eq!(c[23].u(), 0x0005_FFFF, "v_cvt_pk_u16_u32 saturate lo & preserve hi");
+}
+
+#[test]
+fn vop3_0x362_ldexp_f32_0x357_med3_f16_0x369_cvt_pknorm_u16_f32_lower_and_validate() {
+    // Verify decoding & arity first.
+    let mut disasm_words = Vec::new();
+    disasm_words.extend_from_slice(&enc_vop3(0x362, 4, 256 + 1, 256 + 2, 0, true, 1, 0b01, 0b01));
+    disasm_words.extend_from_slice(&enc_vop3_full(0x357, 5, 256 + 1, 256 + 2, 256 + 3, 0b1101, true, 0, 0b001, 0b010));
+    disasm_words.extend_from_slice(&enc_vop3(0x369, 6, 256 + 1, 256 + 2, 0, false, 0, 0b01, 0b10));
+    disasm_words.push(enc_sopp(0x01, 0));
+    let insts = decode_program(&words_to_bytes(&disasm_words));
+    assert_eq!(insts[0].mnemonic, "v_ldexp_f32");
+    assert_eq!(insts[0].format_text(), "v_ldexp_f32 v4, -|v1|, v2 clamp mul:2");
+    assert_eq!(insts[1].mnemonic, "v_med3_f16");
+    assert_eq!(insts[1].format_text(), "v_med3_f16 v5, |v1|, -v2, v3 clamp");
+    assert_eq!(insts[2].mnemonic, "v_cvt_pknorm_u16_f32");
+    assert_eq!(insts[2].format_text(), "v_cvt_pknorm_u16_f32 v6, |v1|, -v2");
+
+    // Fragment shader exercising all 3 float ops across edge cases:
+    //   - v_ldexp_f32: constant exponent in [-126,126], const float overflow guard (1e38 * 2^10),
+    //     runtime exponent (INT_MIN / INT_MAX / subnormal safe 3-step clamp), abs/neg/omod/clamp, -0.0 & NaN.
+    //   - v_med3_f16: op_sel lo/hi on all 3 srcs + dst lo & dst hi, abs/neg/omod/clamp, NaN-safe min/max.
+    //   - v_cvt_pknorm_u16_f32: runtime & constant f32 inputs, abs/neg, -0.0, NaN, out-of-range [-1.0, 2.0].
+    let mut words = Vec::new();
+    // Seed v0, v1, v2 from v_interp so inputs are runtime values, plus special literals in v3..v5.
+    words.push(enc_vintrp(0, 0, 0, 0, 0)); // v0 = interp attr0.x
+    words.push(enc_vintrp(2, 0, 0, 0, 0));
+    words.push(enc_vintrp(0, 1, 0, 1, 0)); // v1 = interp attr0.y
+    words.push(enc_vintrp(2, 1, 0, 1, 0));
+    words.push(enc_vintrp(0, 2, 0, 2, 0)); // v2 = interp attr0.z
+    words.push(enc_vintrp(2, 2, 0, 2, 0));
+    words.push(enc_vop1(0x01, 3, 255));
+    words.push(0x8000_0000); // v3 = -0.0f32
+    words.push(enc_vop1(0x01, 4, 255));
+    words.push(0x7FC0_0000); // v4 = qNaN
+    words.push(enc_vop1(0x01, 5, 255));
+    words.push(0x8000_0000); // v5 = INT_MIN as i32
+
+    // 0x362 v_ldexp_f32:
+    // 1) constant exponent = 2 with runtime float + abs/neg/clamp
+    words.extend_from_slice(&enc_vop3(0x362, 6, 256 + 0, 128 + 2, 0, true, 0, 0b01, 0b01));
+    // 2) const float (1e38) + const exp (10) -> MUST NOT trigger WGSL/Tint const-eval overflow!
+    words.extend_from_slice(&enc_vop3(0x362, 7, 255, 128 + 10, 0, false, 0, 0, 0));
+    words.push(1.0e38f32.to_bits());
+    // 3) runtime exponent (v5 = INT_MIN) + -0.0 (v3) and NaN (v4) + omod=mul:2
+    words.extend_from_slice(&enc_vop3(0x362, 8, 256 + 3, 256 + 5, 0, false, 1, 0, 0));
+    words.extend_from_slice(&enc_vop3(0x362, 9, 256 + 4, 256 + 1, 0, false, 0, 0, 0));
+    // 4) constant exponent outside [-126, 126] (lit = 200) -> 3-step clamp
+    words.extend_from_slice(&enc_vop3(0x362, 10, 256 + 0, 255, 0, false, 0, 0, 0));
+    words.push(200u32);
+
+    // 0x357 v_med3_f16:
+    // 1) dst lo (op_sel=0b0110: src0.lo, src1.hi, src2.hi -> dst.lo), abs0=1, neg1=1, clamp=true
+    words.extend_from_slice(&enc_vop3_full(0x357, 11, 256 + 0, 256 + 1, 256 + 2, 0b0110, true, 0, 0b001, 0b010));
+    // 2) dst hi (op_sel=0b1001: src0.hi, src1.lo, src2.lo -> dst.hi), omod=div:2
+    words.extend_from_slice(&enc_vop3_full(0x357, 11, 256 + 0, 256 + 1, 256 + 2, 0b1001, false, 3, 0, 0));
+
+    // 0x369 v_cvt_pknorm_u16_f32:
+    // 1) runtime inputs with abs0/neg1
+    words.extend_from_slice(&enc_vop3(0x369, 12, 256 + 0, 256 + 1, 0, false, 0, 0b01, 0b10));
+    // 2) edge cases: -0.0 and NaN
+    words.extend_from_slice(&enc_vop3(0x369, 13, 256 + 3, 256 + 4, 0, false, 0, 0, 0));
+    // 3) inline constants (-0.5, 2.0) -> clamped to [0, 1]
+    words.extend_from_slice(&enc_vop3(0x369, 14, 241, 244, 0, false, 0, 0, 0));
+
+    // Combine outputs so DCE keeps every op alive, then export MRT0.
+    words.push(enc_vop2(0x03, 6, 256 + 6, 7)); // v6 += v7
+    words.push(enc_vop2(0x03, 6, 256 + 6, 8)); // v6 += v8
+    words.push(enc_vop2(0x03, 6, 256 + 6, 9)); // v6 += v9
+    words.push(enc_vop2(0x03, 6, 256 + 6, 10)); // v6 += v10
+    words.push(enc_vop2(0x1C, 12, 256 + 12, 13)); // v12 |= v13
+    words.push(enc_vop2(0x1C, 12, 256 + 12, 14)); // v12 |= v14
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [6, 11, 12, 0]));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Pixel);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("ldexp("), "expected ldexp() in WGSL:\n{}", out.wgsl);
+    assert!(
+        out.wgsl.contains("pg6_runtime_float("),
+        "const ldexp overflow must use pg6_runtime_float:\n{}",
+        out.wgsl
+    );
+    assert!(out.wgsl.contains("unpack2x16float("), "v_med3_f16 must unpack f16:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("pack2x16float("), "v_med3_f16 must pack f16:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("round("), "v_cvt_pknorm_u16_f32 must emit round():\n{}", out.wgsl);
+    assert!(out.wgsl.contains("65535"), "v_cvt_pknorm_u16_f32 must scale by 65535.0:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("enable f16"), "must stay core WGSL without enable f16:\n{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+}
