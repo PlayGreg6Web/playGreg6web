@@ -1908,3 +1908,63 @@ test('compile_concurrency_gate.applyWorkerAsyncCachePacing honors explicit overr
   assert.equal(explicitOpts.slowCompileYieldMs, 48);
   assert.equal(explicitOpts.slowCompileThresholdMs, 100);
 });
+
+test('AsyncPipelineCache: shouldDeferStart pauses compile starts during in-flight readbacks, wakes on notifyExternalReady, and respects maxDeferStartMs', async () => {
+  let fakeNow = 2000;
+  let nextTimerId = 1;
+  const scheduled = [];
+  const cleared = [];
+  let readbacksInFlight = true;
+  const dev = createManualDevice('defer-readback');
+  const cache = new AsyncPipelineCache({
+    device: dev,
+    maxConcurrentCompiles: 1,
+    shouldDeferStart: () => readbacksInFlight,
+    deferStartRetryMs: 16,
+    maxDeferStartMs: 250,
+    nowFn: () => fakeNow,
+    setTimeoutFn: function (fn, ms) {
+      if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+      const id = nextTimerId++;
+      scheduled.push({ id, fn, ms });
+      return id;
+    },
+    clearTimeoutFn: function (id) {
+      if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+      cleared.push(id);
+    },
+  });
+
+  const p1 = cache.compileRenderPipeline('rb_1', { label: 'rb_1' });
+  const p2 = cache.compileRenderPipeline('rb_2', { label: 'rb_2' });
+
+  // While readback is in flight, no compile launches yet; retry timer is scheduled.
+  assert.equal(dev.calls.length, 0);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 16);
+  assert.equal(cache.getTelemetry().externalDeferYields, 1);
+
+  // Readback completes -> notifyExternalReady cancels defer timer and starts rb_1 immediately.
+  readbacksInFlight = false;
+  cache.notifyExternalReady();
+  assert.deepEqual(cleared, [scheduled[0].id]);
+  assert.equal(dev.calls.length, 1);
+  assert.equal(dev.calls[0].descriptor.label, 'rb_1');
+
+  // Re-engage stuck readback predicate before rb_1 finishes; verify maxDeferStartMs safety bound.
+  readbacksInFlight = true;
+  dev.calls[0].resolve();
+  await p1;
+  await tick();
+  assert.equal(dev.calls.length, 1, 'rb_2 defers while readbacksInFlight is true');
+  assert.equal(scheduled.length, 2);
+
+  // Advance clock past maxDeferStartMs (250 ms) and fire timer -> safety bound starts rb_2.
+  fakeNow += 260;
+  scheduled[1].fn();
+  assert.equal(dev.calls.length, 2);
+  assert.equal(dev.calls[1].descriptor.label, 'rb_2');
+  dev.calls[1].resolve();
+  assert.equal((await p2).status, PIPELINE_STATUS.READY);
+  await cache.whenIdle();
+});

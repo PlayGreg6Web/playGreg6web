@@ -2720,9 +2720,14 @@
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
         let finished = false;
+        let countedInFlight = false;
         const finish = (pieces) => {
           if (finished) return;
           finished = true;
+          if (countedInFlight) {
+            countedInFlight = false;
+            host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1);
+          }
           let ok = false;
           try {
             ok = deliverReadback(host._guestMemory, entry.req, pieces);
@@ -2735,6 +2740,13 @@
             host.readbackStats.bytes += entry.req.size;
           } else {
             host.readbackStats.failed += 1;
+          }
+          if (
+            !(host._inFlightReadbackMaps > 0) &&
+            host.asyncPipelineCache &&
+            typeof host.asyncPipelineCache.notifyExternalReady === 'function'
+          ) {
+            host.asyncPipelineCache.notifyExternalReady();
           }
         };
         const staging = entry.staging;
@@ -2749,7 +2761,23 @@
         }
         const layout = entry.layout;
         entry.layout = null;
-        staging.mapAsync(mapRead).then(
+        host._inFlightReadbackMaps = (host._inFlightReadbackMaps || 0) + 1;
+        countedInFlight = true;
+        let mapPromise;
+        try {
+          mapPromise = staging.mapAsync(mapRead);
+        } catch (_) {
+          try {
+            if (typeof staging.destroy === 'function') {
+              staging.destroy();
+            }
+          } catch (__) {
+            // Ignore teardown errors on failed readback staging buffers.
+          }
+          finish(null);
+          continue;
+        }
+        Promise.resolve(mapPromise).then(
           () => {
             let pieces = null;
             try {
@@ -2798,6 +2826,7 @@
 
     destroyPendingReadbacks(host, safeDestroy = defaultSafeDestroy) {
       const target = host || this;
+      target._inFlightReadbackMaps = 0;
       const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
       if (Array.isArray(target._recordedReadbacks) && target._recordedReadbacks.length > 0) {
         for (let i = 0; i < target._recordedReadbacks.length; i += 1) {

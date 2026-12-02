@@ -799,6 +799,9 @@ class AsyncPipelineCache {
     interCompileYieldMs,
     slowCompileYieldMs,
     slowCompileThresholdMs,
+    shouldDeferStart = null,
+    deferStartRetryMs,
+    maxDeferStartMs,
     setTimeoutFn = null,
     clearTimeoutFn = null,
     coalesceByDescriptor = false,
@@ -846,6 +849,9 @@ class AsyncPipelineCache {
     this._interCompileYieldMs = normalizePacingMs(interCompileYieldMs, 0);
     this._slowCompileYieldMs = normalizePacingMs(slowCompileYieldMs, 0);
     this._slowCompileThresholdMs = normalizePacingMs(slowCompileThresholdMs, 100);
+    this._shouldDeferStart = typeof shouldDeferStart === 'function' ? shouldDeferStart : null;
+    this._deferStartRetryMs = Math.max(1, normalizePacingMs(deferStartRetryMs, 16));
+    this._maxDeferStartMs = normalizePacingMs(maxDeferStartMs, 250);
     this._setTimeoutFn = typeof setTimeoutFn === 'function'
       ? setTimeoutFn
       : (typeof setTimeout === 'function' ? setTimeout : null);
@@ -914,7 +920,9 @@ class AsyncPipelineCache {
     this._megaInFlight = 0;
     this._speculativeInFlight = 0;
     this._pumpTimer = null;
+    this._pumpTimerIsDefer = false;
     this._pacingUntilMs = 0;
+    this._deferStartSinceMs = 0;
     this._idleWaiters = [];
 
     this._stats = {
@@ -941,6 +949,7 @@ class AsyncPipelineCache {
     this._computeStarvationBoosts = 0;
     this._megaShaderCompiles = 0;
     this._interCompileYields = 0;
+    this._externalDeferYields = 0;
     this._dedupedCount = 0;
     this._inFlightDedupedCount = 0;
     this._queuedDedupedCount = 0;
@@ -1517,6 +1526,7 @@ class AsyncPipelineCache {
     this._computeStarvationBoosts = 0;
     this._megaShaderCompiles = 0;
     this._interCompileYields = 0;
+    this._externalDeferYields = 0;
     this._dedupedCount = 0;
     this._inFlightDedupedCount = 0;
     this._queuedDedupedCount = 0;
@@ -1585,6 +1595,7 @@ class AsyncPipelineCache {
       speculativeInFlight: { value: this._speculativeInFlight, enumerable: false, configurable: true },
       interCompileYieldMs: { value: this._interCompileYieldMs, enumerable: false, configurable: true },
       interCompileYields: { value: this._interCompileYields, enumerable: false, configurable: true },
+      externalDeferYields: { value: this._externalDeferYields, enumerable: false, configurable: true },
       dedupedCount: { value: this._dedupedCount, enumerable: false, configurable: true },
       completedCount: { value: this._stats.compiled, enumerable: false, configurable: true },
       failedCount: { value: this._stats.failed, enumerable: false, configurable: true },
@@ -1645,6 +1656,7 @@ class AsyncPipelineCache {
       speculativeInFlight: this._speculativeInFlight,
       interCompileYieldMs: this._interCompileYieldMs,
       interCompileYields: this._interCompileYields,
+      externalDeferYields: this._externalDeferYields,
       dedupedCount: this._dedupedCount,
       coalescedCompiles: this._coalescedCompiles,
       inFlightDedupedCount: this._inFlightDedupedCount,
@@ -2557,10 +2569,20 @@ class AsyncPipelineCache {
     }
   }
 
+  notifyExternalReady() {
+    if (this._pumpTimer !== null && this._pumpTimerIsDefer && this._queue.length > 0) {
+      this._clearPumpTimer();
+      this._deferStartSinceMs = 0;
+      this._pump();
+      this._checkIdle();
+    }
+  }
+
   _clearPumpTimer() {
     if (this._pumpTimer !== null) {
       const timer = this._pumpTimer;
       this._pumpTimer = null;
+      this._pumpTimerIsDefer = false;
       const clearFn = this._clearTimeoutFn;
       if (typeof clearFn === 'function') {
         try {
@@ -2571,6 +2593,48 @@ class AsyncPipelineCache {
       }
     }
     this._pacingUntilMs = 0;
+    this._deferStartSinceMs = 0;
+  }
+
+  _shouldDeferCompileStart() {
+    const pred = this._shouldDeferStart;
+    if (typeof pred !== 'function') return false;
+    let defer = false;
+    try {
+      defer = Boolean(pred());
+    } catch (_) {
+      defer = false;
+    }
+    if (!defer) {
+      this._deferStartSinceMs = 0;
+      return false;
+    }
+    const now = this._now();
+    if (this._deferStartSinceMs === 0) {
+      this._deferStartSinceMs = now;
+    }
+    if (this._maxDeferStartMs > 0 && now - this._deferStartSinceMs >= this._maxDeferStartMs) {
+      // Safety bound: never starve pipeline compiles forever if an external predicate sticks.
+      this._deferStartSinceMs = 0;
+      return false;
+    }
+    return true;
+  }
+
+  _scheduleDeferRetryTimer() {
+    if (this._pumpTimer !== null) return;
+    const scheduleFn = this._setTimeoutFn;
+    if (typeof scheduleFn !== 'function') return;
+    const gen = this.generation;
+    this._pumpTimerIsDefer = true;
+    this._externalDeferYields += 1;
+    this._pumpTimer = scheduleFn(() => {
+      this._pumpTimer = null;
+      this._pumpTimerIsDefer = false;
+      if (gen !== this.generation) return;
+      this._pump();
+      this._checkIdle();
+    }, this._deferStartRetryMs);
   }
 
   _computeInterCompileDelayMs(elapsedMs) {
@@ -2595,11 +2659,13 @@ class AsyncPipelineCache {
     }
     const gen = this.generation;
     this._pacingUntilMs = this._now() + delayMs;
+    this._pumpTimerIsDefer = false;
     this._interCompileYields += 1;
     // Call scheduleFn unbound (not `this._setTimeoutFn(...)`) so Web Worker / Window
     // `setTimeout` never throws `TypeError: Illegal invocation`.
     this._pumpTimer = scheduleFn(() => {
       this._pumpTimer = null;
+      this._pumpTimerIsDefer = false;
       this._pacingUntilMs = 0;
       if (gen !== this.generation) return;
       this._pump();
@@ -2610,6 +2676,10 @@ class AsyncPipelineCache {
   _pump() {
     if (this._pumpTimer !== null) return;
     while (this._inFlight < this._concurrencyLimit && this._megaInFlight === 0 && this._queue.length > 0) {
+      if (this._shouldDeferCompileStart()) {
+        this._scheduleDeferRetryTimer();
+        break;
+      }
       const job = this._pickNextJob();
       if (!job) break;
       job.started = true;

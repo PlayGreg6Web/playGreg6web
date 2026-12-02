@@ -22,9 +22,10 @@
   const DEFAULT_MAX_FORCED_HEADROOM = 1;
   const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
   const DEFAULT_COMPUTE_STARVATION_MS = 500;
+  const DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES = 1;
   const DEFAULT_BROWSER_MAX_SPECULATIVE_CONCURRENT = 1;
   const DEFAULT_BROWSER_INTER_COMPILE_YIELD_MS = 16;
-  const DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS = 48;
+  const DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS = 96;
   const DEFAULT_BROWSER_SLOW_COMPILE_THRESHOLD_MS = 100;
   const DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES = 192 * 1024;
 
@@ -1166,12 +1167,22 @@
    * to drain Present and mapAsync readbacks (preventing title watchdog 0x142215c40 traps) while
    * keeping Node unit tests fast and synchronous unless explicitly overridden.
    */
-  function applyWorkerAsyncCachePacing(asyncCacheOpts, options) {
+  function applyWorkerAsyncCachePacing(asyncCacheOpts, options, host = null) {
     if (!asyncCacheOpts || typeof asyncCacheOpts !== 'object') {
       return asyncCacheOpts;
     }
     const opts = options && typeof options === 'object' ? options : null;
     const isBrowser = !isNodeNonBrowserRuntime();
+    const hasExplicitConcurrency = Boolean(
+      opts &&
+        (opts.maxConcurrentCompiles !== undefined ||
+          opts.maxConcurrentPipelineCompiles !== undefined ||
+          opts.maxConcurrent !== undefined)
+    );
+    if (isBrowser && !hasExplicitConcurrency) {
+      asyncCacheOpts.maxConcurrentCompiles = DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES;
+      asyncCacheOpts.maxConcurrent = DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES;
+    }
     if (opts && opts.maxSpeculativeConcurrent !== undefined) {
       asyncCacheOpts.maxSpeculativeConcurrent = opts.maxSpeculativeConcurrent;
     } else if (isBrowser) {
@@ -1196,6 +1207,16 @@
       asyncCacheOpts.megaShaderWgslBytes = opts.megaShaderWgslBytes;
     } else if (isBrowser) {
       asyncCacheOpts.megaShaderWgslBytes = DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES;
+    }
+    if (opts && typeof opts.shouldDeferStart === 'function') {
+      asyncCacheOpts.shouldDeferStart = opts.shouldDeferStart;
+    } else if (isBrowser && host && typeof host === 'object') {
+      asyncCacheOpts.shouldDeferStart = () =>
+        Boolean(
+          host._inFlightReadbackMaps > 0 ||
+            host._readbackFlushWanted === true ||
+            (Array.isArray(host._recordedReadbacks) && host._recordedReadbacks.length > 0)
+        );
     }
     return asyncCacheOpts;
   }

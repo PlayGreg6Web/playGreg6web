@@ -2116,7 +2116,7 @@ class WgpuCommandProcessor {
         if (typeof options.now === 'function') {
           asyncCacheOpts.nowFn = options.now;
         }
-        if (compileConcurrencyGateMod && typeof compileConcurrencyGateMod.applyWorkerAsyncCachePacing === 'function') compileConcurrencyGateMod.applyWorkerAsyncCachePacing(asyncCacheOpts, options);
+        if (compileConcurrencyGateMod && typeof compileConcurrencyGateMod.applyWorkerAsyncCachePacing === 'function') compileConcurrencyGateMod.applyWorkerAsyncCachePacing(asyncCacheOpts, options, this);
         this.asyncPipelineCache = new AsyncPipelineCacheCtor(asyncCacheOpts);
       }
     }
