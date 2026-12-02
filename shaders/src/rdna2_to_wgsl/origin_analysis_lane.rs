@@ -467,7 +467,10 @@ impl LaneAuxState {
 pub(super) const fn is_lane_origin(origin: SgprOrigin) -> bool {
     matches!(
         origin,
-        SgprOrigin::LaneIndex { .. } | SgprOrigin::ScaledLaneIndex(_)
+        SgprOrigin::LaneIndex { .. }
+            | SgprOrigin::ScaledLaneIndex(_)
+            | SgprOrigin::LaneIndexWithCbv2 { .. }
+            | SgprOrigin::ScaledLaneIndexWithCbv2 { .. }
     )
 }
 
@@ -488,8 +491,11 @@ pub(super) const fn is_lane_cbv_base_origin(base_origin: SgprOrigin) -> bool {
             | SgprOrigin::UserTable { .. }
             | SgprOrigin::DynamicHeapDesc { .. }
             | SgprOrigin::CbvIndexedHeapDesc { .. }
+            | SgprOrigin::Cbv2IndexedHeapDesc { .. }
             | SgprOrigin::LaneIndexedHeapDesc { .. }
+            | SgprOrigin::LaneIndexedHeapDescWithCbv2 { .. }
             | SgprOrigin::BoundedCbvIndexedHeapDesc { .. }
+            | SgprOrigin::CbvIndexedHeapDescChoice { .. }
     )
 }
 

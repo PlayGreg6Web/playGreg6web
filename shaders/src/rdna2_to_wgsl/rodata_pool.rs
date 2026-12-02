@@ -1074,14 +1074,7 @@ pub(super) fn prepare_dynamic_rodata_const_luts(
                 .indirect_smem_cbv_keys
                 .get(&load.inst_idx)
                 .copied()
-                .unwrap_or(CbvKey {
-                    base_sbase: *sbase,
-                    user_sgpr: None,
-                    table_offset: None,
-                    dynamic_heap: None,
-                    cbv_indexed_heap: None,
-                    lane_indexed_heap: None,
-                });
+                .unwrap_or(CbvKey::raw(*sbase));
             candidate_dead_cbv_keys.insert(key);
             for k in 0..load.dword_count {
                 if let Some(dst_reg) = checked_sgpr_reg(*sdata, k) {
@@ -1124,14 +1117,7 @@ pub(super) fn prepare_dynamic_rodata_const_luts(
                     .indirect_smem_cbv_keys
                     .get(&inst_idx)
                     .copied()
-                    .unwrap_or(CbvKey {
-                        base_sbase: *sbase,
-                        user_sgpr: None,
-                        table_offset: None,
-                        dynamic_heap: None,
-                        cbv_indexed_heap: None,
-                        lane_indexed_heap: None,
-                    });
+                    .unwrap_or(CbvKey::raw(*sbase));
                 candidate_dead_cbv_keys.remove(&key);
             }
         }

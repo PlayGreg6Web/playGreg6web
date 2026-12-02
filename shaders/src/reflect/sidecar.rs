@@ -239,8 +239,44 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             },
             WgslBindingSource::CbvIndexedResourceHeap(h) => Self::CbvIndexedResourceHeap(h),
             WgslBindingSource::CbvIndexedSamplerHeap(h) => Self::CbvIndexedSamplerHeap(h),
+            WgslBindingSource::Cbv2IndexedResourceHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Self::Cbv2IndexedResourceHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            },
+            WgslBindingSource::Cbv2IndexedSamplerHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Self::Cbv2IndexedSamplerHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            },
             WgslBindingSource::LaneIndexedResourceHeap(h) => Self::LaneIndexedResourceHeap(h),
             WgslBindingSource::LaneIndexedSamplerHeap(h) => Self::LaneIndexedSamplerHeap(h),
+            WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Self::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            },
+            WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Self::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            },
             WgslBindingSource::RoPack => Self::RoPack,
             WgslBindingSource::StSpill => Self::StSpill,
         }

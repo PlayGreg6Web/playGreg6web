@@ -254,6 +254,12 @@ impl IrEmitter {
                     let val = match write {
                         ChoiceWrite::Const(arm) => self.lit_u32(arm),
                         ChoiceWrite::CopySgpr(reg) => self.load_sgpr_u32(reg),
+                        ChoiceWrite::SelectFromScc => {
+                            let scc = self.load_scc();
+                            let zero = self.lit_u32(0);
+                            let one = self.lit_u32(1);
+                            self.emit_select(scc, zero, one)
+                        }
                     };
                     self.store_local(sel_local, val);
                 }
@@ -341,14 +347,7 @@ impl IrEmitter {
             .indirect_smem_cbv_keys
             .get(&inst_idx)
             .copied()
-            .unwrap_or(CbvKey {
-                base_sbase: sbase,
-                user_sgpr: None,
-                table_offset: None,
-                dynamic_heap: None,
-                cbv_indexed_heap: None,
-                lane_indexed_heap: None,
-            });
+            .unwrap_or(CbvKey::raw(sbase));
         let has_dynamic_offset = soffset <= 105 || soffset == 124;
         let cb_target = if has_dynamic_offset
             && let Some(&buf_global) = self.cb_dynamic_storage_globals.get(&cbv_key)

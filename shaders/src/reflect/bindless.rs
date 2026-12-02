@@ -415,7 +415,8 @@ pub fn validate_bindless_binding_strides(
                     None,
                 );
             }
-            WgslBindingSource::CbvIndexedSamplerHeap(h) => {
+            WgslBindingSource::CbvIndexedSamplerHeap(h)
+            | WgslBindingSource::Cbv2IndexedSamplerHeap { heap: h, .. } => {
                 push_heap_stride_check(
                     &mut specs,
                     &mut violations,
@@ -429,7 +430,8 @@ pub fn validate_bindless_binding_strides(
                     None,
                 );
             }
-            WgslBindingSource::CbvIndexedResourceHeap(h) => {
+            WgslBindingSource::CbvIndexedResourceHeap(h)
+            | WgslBindingSource::Cbv2IndexedResourceHeap { heap: h, .. } => {
                 push_heap_stride_check(
                     &mut specs,
                     &mut violations,
@@ -443,7 +445,8 @@ pub fn validate_bindless_binding_strides(
                     None,
                 );
             }
-            WgslBindingSource::LaneIndexedSamplerHeap(h) => {
+            WgslBindingSource::LaneIndexedSamplerHeap(h)
+            | WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset { heap: h, .. } => {
                 push_heap_stride_check(
                     &mut specs,
                     &mut violations,
@@ -457,7 +460,8 @@ pub fn validate_bindless_binding_strides(
                     Some(h.max_count),
                 );
             }
-            WgslBindingSource::LaneIndexedResourceHeap(h) => {
+            WgslBindingSource::LaneIndexedResourceHeap(h)
+            | WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset { heap: h, .. } => {
                 push_heap_stride_check(
                     &mut specs,
                     &mut violations,

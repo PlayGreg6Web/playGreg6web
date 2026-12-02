@@ -1,9 +1,9 @@
 
 use naga::{
-    BinaryOperator, Binding, BuiltIn, Expression, Function, FunctionArgument, FunctionResult,
-    GlobalVariable, Handle, ImageQuery, Literal, MathFunction, SampleLevel, Scalar, ScalarKind,
-    Span, Statement, SwitchCase, SwitchValue, SwizzleComponent, Type, TypeInner, UnaryOperator,
-    VectorSize,
+    BinaryOperator, Binding, BuiltIn, DerivativeAxis, DerivativeControl, Expression, Function,
+    FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageQuery, Literal, MathFunction,
+    SampleLevel, Scalar, ScalarKind, Span, Statement, SwitchCase, SwitchValue, SwizzleComponent,
+    Type, TypeInner, UnaryOperator, VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -951,7 +951,21 @@ impl IrEmitter {
             return true;
         }
 
-        let bounded_ro_load = if layout.is_load {
+        let two_way_ro_load = if layout.is_load {
+            match self.inst_tex_dispatches.get(&inst_idx) {
+                Some(&StorageDispatch::TwoWayChoice { choice_id, keys })
+                    if self.choice_sel_locals.get(choice_id).is_some()
+                        && self.tex_globals.contains_key(&keys[0])
+                        && self.tex_globals.contains_key(&keys[1]) =>
+                {
+                    Some((choice_id, keys))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let bounded_ro_load = if layout.is_load && two_way_ro_load.is_none() {
             match self.inst_tex_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::BoundedIndexed { choice_id, keys })
                     if self.choice_sel_locals.get(*choice_id).is_some()
@@ -965,7 +979,96 @@ impl IrEmitter {
             None
         };
 
-        let sampled = if let Some((choice_id, len)) = bounded_ro_load {
+        let sampled = if let Some((choice_id, keys)) = two_way_ro_load {
+            let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
+                dim,
+                layout.uv_off,
+                layout.lod_off.is_some(),
+                a16,
+                nsize,
+                vaddr,
+                nsa_vaddrs,
+            );
+            let res_local = self.func.local_variables.append(
+                naga::LocalVariable {
+                    name: Some(format!("_c5tex_load_{}", self.cf_local_counter)),
+                    ty: self.types.vec4_f32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            );
+            self.cf_local_counter += 1;
+            let zero_f = self.lit_f32(0.0);
+            let zero_vec4 = self.emit_expr(Expression::Compose {
+                ty: self.types.vec4_f32_ty,
+                components: vec![zero_f, zero_f, zero_f, zero_f],
+            });
+            self.store_local(res_local, zero_vec4);
+
+            let sel_local = self.choice_sel_locals[choice_id];
+            let sel = self.load_local(sel_local);
+            let zero_u = self.lit_u32(0);
+            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero_u);
+            let emit_load_arm = |emitter: &mut Self, arm_key: ResourceKey| -> naga::Block {
+                let &(arm_global, arm_dim, arm_is_depth) = &emitter.tex_globals[&arm_key];
+                emitter.lower_nested(|s| {
+                    let (coord, array_index) = match arm_dim {
+                        TexDim::D3 => {
+                            let iz = z_or_arr.unwrap_or_else(|| s.lit_i32(0));
+                            (
+                                s.emit_expr(Expression::Compose {
+                                    ty: s.types.vec3_i32_ty,
+                                    components: vec![ix, iy, iz],
+                                }),
+                                None,
+                            )
+                        }
+                        TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
+                            let arr = z_or_arr.unwrap_or_else(|| s.lit_i32(0));
+                            (
+                                s.emit_expr(Expression::Compose {
+                                    ty: s.types.vec2_i32_ty,
+                                    components: vec![ix, iy],
+                                }),
+                                Some(arr),
+                            )
+                        }
+                        TexDim::D2 => (
+                            s.emit_expr(Expression::Compose {
+                                ty: s.types.vec2_i32_ty,
+                                components: vec![ix, iy],
+                            }),
+                            None,
+                        ),
+                    };
+                    let arm_img = s.raw_expr(Expression::GlobalVariable(arm_global));
+                    let loaded = s.emit_expr(Expression::ImageLoad {
+                        image: arm_img,
+                        coordinate: coord,
+                        array_index,
+                        sample: None,
+                        level: Some(level_val),
+                    });
+                    let loaded_vec4 = if arm_is_depth {
+                        s.emit_expr(Expression::Splat {
+                            size: VectorSize::Quad,
+                            value: loaded,
+                        })
+                    } else {
+                        loaded
+                    };
+                    s.store_local(res_local, loaded_vec4);
+                })
+            };
+            let accept = emit_load_arm(self, keys[0]);
+            let reject = emit_load_arm(self, keys[1]);
+            self.push_stmt(Statement::If {
+                condition: cond,
+                accept,
+                reject,
+            });
+            self.load_local(res_local)
+        } else if let Some((choice_id, len)) = bounded_ro_load {
             let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
                 dim,
                 layout.uv_off,
@@ -1074,15 +1177,33 @@ impl IrEmitter {
             self.push_stmt(Statement::Switch { selector, cases });
             self.load_local(res_local)
         } else {
-            let key = self
-                .inst_tex_keys
-                .get(&inst_idx)
-                .copied()
-                .unwrap_or(ResourceKey::RawSlot(srsrc));
-            let Some(&(tex_global, tex_dim, tex_is_depth)) = self.tex_globals.get(&key) else {
-                return false;
+            let two_way_sample = if !layout.is_load {
+                match self.inst_tex_dispatches.get(&inst_idx) {
+                    Some(&StorageDispatch::TwoWayChoice { choice_id, keys })
+                        if self.choice_sel_locals.get(choice_id).is_some()
+                            && self.tex_globals.contains_key(&keys[0])
+                            && self.tex_globals.contains_key(&keys[1]) =>
+                    {
+                        Some((choice_id, keys))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
-            let image = self.raw_expr(Expression::GlobalVariable(tex_global));
+            let single_tex = if two_way_sample.is_none() {
+                let key = self
+                    .inst_tex_keys
+                    .get(&inst_idx)
+                    .copied()
+                    .unwrap_or(ResourceKey::RawSlot(srsrc));
+                let Some(&entry) = self.tex_globals.get(&key) else {
+                    return false;
+                };
+                Some(entry)
+            } else {
+                None
+            };
             // On AMD GFX10.3 (RDNA2), `image_sample_d*`/`image_sample_cd*` gradient VGPR count depends
             // on the instruction's `dim`:
             //   - `1D` / `1DArray` (`dim: 0 | 4`): 2 gradient VGPRs (`du/dx, du/dy`) -> -2 vs 2D base
@@ -1092,6 +1213,8 @@ impl IrEmitter {
             let inst_has_3d_grad = raw_dim == 2;
 
             if layout.is_load {
+                let (tex_global, tex_dim, tex_is_depth) = single_tex.unwrap();
+                let image = self.raw_expr(Expression::GlobalVariable(tex_global));
                 // image_load / image_load_mip: coordinate is vec2<i32> (2D/2DArray) or
                 // vec3<i32> (3D), array_index is Some(i32) iff D2Array, and level is Some(i32).
                 let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
@@ -1220,30 +1343,38 @@ impl IrEmitter {
                     }
                 }
             };
+            let emit_sample_for_tex =
+                |emitter: &mut Self,
+                 tex_global: Handle<GlobalVariable>,
+                 tex_dim: TexDim,
+                 tex_is_depth: bool,
+                 precomputed_grad: Option<(Handle<Expression>, Handle<Expression>)>|
+                 -> Handle<Expression> {
+            let image = emitter.raw_expr(Expression::GlobalVariable(tex_global));
             let mut cube_face_u: Option<Handle<Expression>> = None;
             let (mut coord, array_index) = match tex_dim {
                 TexDim::D3 => {
-                    let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
+                    let w = coord_w.unwrap_or_else(|| emitter.lit_f32(0.0));
                     (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_f32_ty,
+                        emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec3_f32_ty,
                             components: vec![u, v, w],
                         }),
                         None,
                     )
                 }
                 TexDim::Cube => {
-                    let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
-                    let (face_u, _) = self.emit_rdna2_cube_face_and_slice(w);
+                    let w = coord_w.unwrap_or_else(|| emitter.lit_f32(0.0));
+                    let (face_u, _) = emitter.emit_rdna2_cube_face_and_slice(w);
                     cube_face_u = Some(face_u);
-                    let dir = self.reconstruct_rdna2_cube_dir(u, v, face_u);
+                    let dir = emitter.reconstruct_rdna2_cube_dir(u, v, face_u);
                     (dir, None)
                 }
                 TexDim::CubeArray => {
-                    let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
-                    let (face_u, slice_i) = self.emit_rdna2_cube_face_and_slice(w);
+                    let w = coord_w.unwrap_or_else(|| emitter.lit_f32(0.0));
+                    let (face_u, slice_i) = emitter.emit_rdna2_cube_face_and_slice(w);
                     cube_face_u = Some(face_u);
-                    let dir = self.reconstruct_rdna2_cube_dir(u, v, face_u);
+                    let dir = emitter.reconstruct_rdna2_cube_dir(u, v, face_u);
                     (dir, Some(slice_i))
                 }
                 TexDim::D2Array => {
@@ -1251,43 +1382,43 @@ impl IrEmitter {
                     // (not truncation toward zero) so interpolated cascade/slice coords like `0.9999`
                     // select slice `1`, clamped to `[0, 16777215]` for safe WGSL float-to-int conversion.
                     let arr = if let Some(s) = coord_w {
-                        let half = self.lit_f32(0.5);
-                        let s_biased = self.emit_bin(BinaryOperator::Add, s, half);
-                        let s_floor = self.emit_expr(Expression::Math {
+                        let half = emitter.lit_f32(0.5);
+                        let s_biased = emitter.emit_bin(BinaryOperator::Add, s, half);
+                        let s_floor = emitter.emit_expr(Expression::Math {
                             fun: MathFunction::Floor,
                             arg: s_biased,
                             arg1: None,
                             arg2: None,
                             arg3: None,
                         });
-                        let lo = self.lit_f32(0.0);
-                        let hi = self.lit_f32(16_777_215.0);
-                        let s_clamped = self.emit_expr(Expression::Math {
+                        let lo = emitter.lit_f32(0.0);
+                        let hi = emitter.lit_f32(16_777_215.0);
+                        let s_clamped = emitter.emit_expr(Expression::Math {
                             fun: MathFunction::Clamp,
                             arg: s_floor,
                             arg1: Some(lo),
                             arg2: Some(hi),
                             arg3: None,
                         });
-                        self.emit_expr(Expression::As {
+                        emitter.emit_expr(Expression::As {
                             expr: s_clamped,
                             kind: ScalarKind::Sint,
                             convert: Some(4),
                         })
                     } else {
-                        self.lit_i32(0)
+                        emitter.lit_i32(0)
                     };
                     (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec2_f32_ty,
+                        emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec2_f32_ty,
                             components: vec![u, v],
                         }),
                         Some(arr),
                     )
                 }
                 TexDim::D2 => (
-                    self.emit_expr(Expression::Compose {
-                        ty: self.types.vec2_f32_ty,
+                    emitter.emit_expr(Expression::Compose {
+                        ty: emitter.types.vec2_f32_ty,
                         components: vec![u, v],
                     }),
                     None,
@@ -1300,88 +1431,89 @@ impl IrEmitter {
             if let Some(off_idx) = layout.offset_off
                 && tex_dim.supports_texel_offset()
             {
-                let raw_off_f = load_addr_f32(self, off_idx, 0);
-                let raw_off_u = self.bitcast_f32_to_u32(raw_off_f);
-                let sh26 = self.lit_u32(26);
-                let sh18 = self.lit_u32(18);
-                let dx_l = self.emit_bin(BinaryOperator::ShiftLeft, raw_off_u, sh26);
-                let dx_i = self.bitcast_u32_to_i32(dx_l);
-                let dx_s = self.emit_bin(BinaryOperator::ShiftRight, dx_i, sh26);
-                let dx_f = self.emit_expr(Expression::As {
+                let raw_off_f = load_addr_f32(emitter, off_idx, 0);
+                let raw_off_u = emitter.bitcast_f32_to_u32(raw_off_f);
+                let sh26 = emitter.lit_u32(26);
+                let sh18 = emitter.lit_u32(18);
+                let dx_l = emitter.emit_bin(BinaryOperator::ShiftLeft, raw_off_u, sh26);
+                let dx_i = emitter.bitcast_u32_to_i32(dx_l);
+                let dx_s = emitter.emit_bin(BinaryOperator::ShiftRight, dx_i, sh26);
+                let dx_f = emitter.emit_expr(Expression::As {
                     expr: dx_s,
                     kind: ScalarKind::Float,
                     convert: Some(4),
                 });
-                let dy_l = self.emit_bin(BinaryOperator::ShiftLeft, raw_off_u, sh18);
-                let dy_i = self.bitcast_u32_to_i32(dy_l);
-                let dy_s = self.emit_bin(BinaryOperator::ShiftRight, dy_i, sh26);
-                let dy_f = self.emit_expr(Expression::As {
+                let dy_l = emitter.emit_bin(BinaryOperator::ShiftLeft, raw_off_u, sh18);
+                let dy_i = emitter.bitcast_u32_to_i32(dy_l);
+                let dy_s = emitter.emit_bin(BinaryOperator::ShiftRight, dy_i, sh26);
+                let dy_f = emitter.emit_expr(Expression::As {
                     expr: dy_s,
                     kind: ScalarKind::Float,
                     convert: Some(4),
                 });
-                let dims_u = self.emit_expr(Expression::ImageQuery {
+                let dims_u = emitter.emit_expr(Expression::ImageQuery {
                     image,
                     query: ImageQuery::Size { level: None },
                 });
-                let dims_f = self.emit_expr(Expression::As {
+                let dims_f = emitter.emit_expr(Expression::As {
                     expr: dims_u,
                     kind: ScalarKind::Float,
                     convert: Some(4),
                 });
-                let one = self.lit_f32(1.0);
+                let one = emitter.lit_f32(1.0);
                 let (off_vec, one_vec) = if tex_dim == TexDim::D3 {
-                    let sh10 = self.lit_u32(10);
-                    let dz_l = self.emit_bin(BinaryOperator::ShiftLeft, raw_off_u, sh10);
-                    let dz_i = self.bitcast_u32_to_i32(dz_l);
-                    let dz_s = self.emit_bin(BinaryOperator::ShiftRight, dz_i, sh26);
-                    let dz_f = self.emit_expr(Expression::As {
+                    let sh10 = emitter.lit_u32(10);
+                    let dz_l = emitter.emit_bin(BinaryOperator::ShiftLeft, raw_off_u, sh10);
+                    let dz_i = emitter.bitcast_u32_to_i32(dz_l);
+                    let dz_s = emitter.emit_bin(BinaryOperator::ShiftRight, dz_i, sh26);
+                    let dz_f = emitter.emit_expr(Expression::As {
                         expr: dz_s,
                         kind: ScalarKind::Float,
                         convert: Some(4),
                     });
                     (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_f32_ty,
+                        emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec3_f32_ty,
                             components: vec![dx_f, dy_f, dz_f],
                         }),
-                        self.emit_expr(Expression::Splat {
+                        emitter.emit_expr(Expression::Splat {
                             size: VectorSize::Tri,
                             value: one,
                         }),
                     )
                 } else {
                     (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec2_f32_ty,
+                        emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec2_f32_ty,
                             components: vec![dx_f, dy_f],
                         }),
-                        self.emit_expr(Expression::Splat {
+                        emitter.emit_expr(Expression::Splat {
                             size: VectorSize::Bi,
                             value: one,
                         }),
                     )
                 };
-                let safe_dims = self.emit_expr(Expression::Math {
+                let safe_dims = emitter.emit_expr(Expression::Math {
                     fun: MathFunction::Max,
                     arg: dims_f,
                     arg1: Some(one_vec),
                     arg2: None,
                     arg3: None,
                 });
-                let uv_delta = self.emit_bin(BinaryOperator::Divide, off_vec, safe_dims);
-                coord = self.emit_bin(BinaryOperator::Add, coord, uv_delta);
+                let uv_delta = emitter.emit_bin(BinaryOperator::Divide, off_vec, safe_dims);
+                coord = emitter.emit_bin(BinaryOperator::Add, coord, uv_delta);
             }
 
-            let allow_implicit_deriv = self.stage == ShaderStage::Fragment && !self.in_nonuniform_cf();
+            let allow_implicit_deriv =
+                emitter.stage == ShaderStage::Fragment && !emitter.in_nonuniform_cf();
             let hw_depth_compare = layout.compare_off.is_some() && tex_is_depth && samp_is_cmp;
 
             if layout.is_gather4 {
                 let gather_comp = gather_component_from_dmask(dmask);
                 if hw_depth_compare {
                     // Hardware depth comparison gather: `textureGatherCompare` -> vec4<f32>.
-                    let z_ref = load_addr_f32(self, layout.compare_off.unwrap_or(0), 0);
-                    self.emit_expr(Expression::ImageSample {
+                    let z_ref = load_addr_f32(emitter, layout.compare_off.unwrap_or(0), 0);
+                    emitter.emit_expr(Expression::ImageSample {
                         image,
                         sampler,
                         gather: Some(SwizzleComponent::X),
@@ -1394,7 +1526,7 @@ impl IrEmitter {
                     })
                 } else if tex_dim.supports_gather() {
                     // Regular `textureGather(component, tex, sampler, ...)` -> vec4<f32>.
-                    let gathered = self.emit_expr(Expression::ImageSample {
+                    let gathered = emitter.emit_expr(Expression::ImageSample {
                         image,
                         sampler,
                         gather: Some(gather_comp),
@@ -1407,21 +1539,21 @@ impl IrEmitter {
                     });
                     if let Some(cmp_off) = layout.compare_off {
                         // Mixed-use texture/sampler fallback: compare all 4 gathered depth taps against z_ref.
-                        let z_ref = load_addr_f32(self, cmp_off, 0);
-                        let one = self.lit_f32(1.0);
-                        let zero = self.lit_f32(0.0);
+                        let z_ref = load_addr_f32(emitter, cmp_off, 0);
+                        let one = emitter.lit_f32(1.0);
+                        let zero = emitter.lit_f32(0.0);
                         let mut cmp_comps = Vec::with_capacity(4);
                         for ch in 0..4u32 {
-                            let tap = self.emit_expr(Expression::AccessIndex {
+                            let tap = emitter.emit_expr(Expression::AccessIndex {
                                 base: gathered,
                                 index: ch,
                             });
-                            let passed = self.emit_bin(BinaryOperator::LessEqual, z_ref, tap);
-                            let res = self.emit_select(passed, one, zero);
+                            let passed = emitter.emit_bin(BinaryOperator::LessEqual, z_ref, tap);
+                            let res = emitter.emit_select(passed, one, zero);
                             cmp_comps.push(res);
                         }
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec4_f32_ty,
+                        emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec4_f32_ty,
                             components: cmp_comps,
                         })
                     } else {
@@ -1430,8 +1562,8 @@ impl IrEmitter {
                 } else {
                     // WGSL has no `textureGather` on `texture_3d`; fall back to `textureSampleLevel(..., 0.0)`
                     // and splat the selected component (or compare result) across 4 lanes.
-                    let zero_lod = self.lit_f32(0.0);
-                    let raw_sample = self.emit_expr(Expression::ImageSample {
+                    let zero_lod = emitter.lit_f32(0.0);
+                    let raw_sample = emitter.emit_expr(Expression::ImageSample {
                         image,
                         sampler,
                         gather: None,
@@ -1448,20 +1580,20 @@ impl IrEmitter {
                         SwizzleComponent::Z => 2,
                         SwizzleComponent::W => 3,
                     };
-                    let val = self.emit_expr(Expression::AccessIndex {
+                    let val = emitter.emit_expr(Expression::AccessIndex {
                         base: raw_sample,
                         index: ch_idx,
                     });
                     let lane_val = if let Some(cmp_off) = layout.compare_off {
-                        let z_ref = load_addr_f32(self, cmp_off, 0);
-                        let passed = self.emit_bin(BinaryOperator::LessEqual, z_ref, val);
-                        let one = self.lit_f32(1.0);
-                        let zero = self.lit_f32(0.0);
-                        self.emit_select(passed, one, zero)
+                        let z_ref = load_addr_f32(emitter, cmp_off, 0);
+                        let passed = emitter.emit_bin(BinaryOperator::LessEqual, z_ref, val);
+                        let one = emitter.lit_f32(1.0);
+                        let zero = emitter.lit_f32(0.0);
+                        emitter.emit_select(passed, one, zero)
                     } else {
                         val
                     };
-                    self.emit_expr(Expression::Splat {
+                    emitter.emit_expr(Expression::Splat {
                         size: VectorSize::Quad,
                         value: lane_val,
                     })
@@ -1470,7 +1602,7 @@ impl IrEmitter {
                 // Hardware shadow PCF on `texture_depth_*` + `sampler_comparison`:
                 // WGSL allows `textureSampleCompare` (`Auto`, fragment uniform CF) or
                 // `textureSampleCompareLevel` (`Zero`, all stages & non-uniform CF; no arbitrary lod/grad/bias).
-                let z_ref = load_addr_f32(self, layout.compare_off.unwrap_or(0), 0);
+                let z_ref = load_addr_f32(emitter, layout.compare_off.unwrap_or(0), 0);
                 let cmp_level = if layout.is_zero_lod
                     || layout.lod_off.is_some()
                     || layout.grad_off.is_some()
@@ -1480,7 +1612,7 @@ impl IrEmitter {
                 } else {
                     SampleLevel::Auto
                 };
-                let cmp_f = self.emit_expr(Expression::ImageSample {
+                let cmp_f = emitter.emit_expr(Expression::ImageSample {
                     image,
                     sampler,
                     gather: None,
@@ -1491,7 +1623,7 @@ impl IrEmitter {
                     depth_ref: Some(z_ref),
                     clamp_to_edge: false,
                 });
-                self.emit_expr(Expression::Splat {
+                emitter.emit_expr(Expression::Splat {
                     size: VectorSize::Quad,
                     value: cmp_f,
                 })
@@ -1501,9 +1633,9 @@ impl IrEmitter {
                 // in Fragment shaders within uniform control flow; Vertex, Compute, and non-uniform
                 // Fragment branches must use explicit `textureSampleLevel` or `textureSampleGrad`.
                 let level = if layout.is_zero_lod {
-                    SampleLevel::Exact(self.lit_f32(0.0))
+                    SampleLevel::Exact(emitter.lit_f32(0.0))
                 } else if layout.lod_off.is_some() {
-                    let lod = explicit_lod.unwrap_or_else(|| self.lit_f32(0.0));
+                    let lod = explicit_lod.unwrap_or_else(|| emitter.lit_f32(0.0));
                     SampleLevel::Exact(lod)
                 } else if let Some(grad_off) = layout.grad_off {
                     let dy_base = if inst_has_3d_grad {
@@ -1513,68 +1645,70 @@ impl IrEmitter {
                     } else {
                         2u8
                     };
-                    let load_dv = |emitter: &mut Self, off: u8| -> Handle<Expression> {
+                    let load_dv = |em: &mut Self, off: u8| -> Handle<Expression> {
                         if inst_has_1d_grad {
-                            emitter.lit_f32(0.0)
+                            em.lit_f32(0.0)
                         } else {
-                            load_addr_f32(emitter, grad_off, off)
+                            load_addr_f32(em, grad_off, off)
                         }
                     };
                     if matches!(tex_dim, TexDim::Cube | TexDim::CubeArray) {
-                        let dudx = load_addr_f32(self, grad_off, 0);
-                        let dvdx = load_dv(self, 1);
-                        let dudy = load_addr_f32(self, grad_off, dy_base);
-                        let dvdy = load_dv(self, dy_base.saturating_add(1));
-                        let face_u = cube_face_u.unwrap_or_else(|| self.lit_u32(0));
-                        let x = self.reconstruct_rdna2_cube_grad(face_u, dudx, dvdx);
-                        let y = self.reconstruct_rdna2_cube_grad(face_u, dudy, dvdy);
+                        let dudx = load_addr_f32(emitter, grad_off, 0);
+                        let dvdx = load_dv(emitter, 1);
+                        let dudy = load_addr_f32(emitter, grad_off, dy_base);
+                        let dvdy = load_dv(emitter, dy_base.saturating_add(1));
+                        let face_u = cube_face_u.unwrap_or_else(|| emitter.lit_u32(0));
+                        let x = emitter.reconstruct_rdna2_cube_grad(face_u, dudx, dvdx);
+                        let y = emitter.reconstruct_rdna2_cube_grad(face_u, dudy, dvdy);
                         SampleLevel::Gradient { x, y }
                     } else if tex_dim.has_3d_grad() {
-                        let dudx = load_addr_f32(self, grad_off, 0);
-                        let dvdx = load_dv(self, 1);
+                        let dudx = load_addr_f32(emitter, grad_off, 0);
+                        let dvdx = load_dv(emitter, 1);
                         let dwdx = if inst_has_3d_grad {
-                            load_addr_f32(self, grad_off, 2)
+                            load_addr_f32(emitter, grad_off, 2)
                         } else {
-                            self.lit_f32(0.0)
+                            emitter.lit_f32(0.0)
                         };
-                        let dudy = load_addr_f32(self, grad_off, dy_base);
-                        let dvdy = load_dv(self, dy_base.saturating_add(1));
+                        let dudy = load_addr_f32(emitter, grad_off, dy_base);
+                        let dvdy = load_dv(emitter, dy_base.saturating_add(1));
                         let dwdy = if inst_has_3d_grad {
-                            load_addr_f32(self, grad_off, dy_base.saturating_add(2))
+                            load_addr_f32(emitter, grad_off, dy_base.saturating_add(2))
                         } else {
-                            self.lit_f32(0.0)
+                            emitter.lit_f32(0.0)
                         };
-                        let x = self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_f32_ty,
+                        let x = emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec3_f32_ty,
                             components: vec![dudx, dvdx, dwdx],
                         });
-                        let y = self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_f32_ty,
+                        let y = emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec3_f32_ty,
                             components: vec![dudy, dvdy, dwdy],
                         });
                         SampleLevel::Gradient { x, y }
                     } else {
-                        let dudx = load_addr_f32(self, grad_off, 0);
-                        let dvdx = load_dv(self, 1);
-                        let dudy = load_addr_f32(self, grad_off, dy_base);
-                        let dvdy = load_dv(self, dy_base.saturating_add(1));
-                        let x = self.emit_expr(Expression::Compose {
-                            ty: self.types.vec2_f32_ty,
+                        let dudx = load_addr_f32(emitter, grad_off, 0);
+                        let dvdx = load_dv(emitter, 1);
+                        let dudy = load_addr_f32(emitter, grad_off, dy_base);
+                        let dvdy = load_dv(emitter, dy_base.saturating_add(1));
+                        let x = emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec2_f32_ty,
                             components: vec![dudx, dvdx],
                         });
-                        let y = self.emit_expr(Expression::Compose {
-                            ty: self.types.vec2_f32_ty,
+                        let y = emitter.emit_expr(Expression::Compose {
+                            ty: emitter.types.vec2_f32_ty,
                             components: vec![dudy, dvdy],
                         });
                         SampleLevel::Gradient { x, y }
                     }
+                } else if let Some((x, y)) = precomputed_grad {
+                    SampleLevel::Gradient { x, y }
                 } else if let Some(bias_off) = layout.bias_off {
                     if allow_implicit_deriv {
-                        let raw_bias = load_addr_f32(self, bias_off, 0);
+                        let raw_bias = load_addr_f32(emitter, bias_off, 0);
                         // WGSL requires `textureSampleBias` bias within [-16.0, 15.99].
-                        let bias_lo = self.lit_f32(-16.0);
-                        let bias_hi = self.lit_f32(15.99);
-                        let clamped_bias = self.emit_expr(Expression::Math {
+                        let bias_lo = emitter.lit_f32(-16.0);
+                        let bias_hi = emitter.lit_f32(15.99);
+                        let clamped_bias = emitter.emit_expr(Expression::Math {
                             fun: MathFunction::Clamp,
                             arg: raw_bias,
                             arg1: Some(bias_lo),
@@ -1583,15 +1717,15 @@ impl IrEmitter {
                         });
                         SampleLevel::Bias(clamped_bias)
                     } else {
-                        SampleLevel::Exact(self.lit_f32(0.0))
+                        SampleLevel::Exact(emitter.lit_f32(0.0))
                     }
                 } else if allow_implicit_deriv {
                     SampleLevel::Auto
                 } else {
-                    SampleLevel::Exact(self.lit_f32(0.0))
+                    SampleLevel::Exact(emitter.lit_f32(0.0))
                 };
 
-                let raw_sample = self.emit_expr(Expression::ImageSample {
+                let raw_sample = emitter.emit_expr(Expression::ImageSample {
                     image,
                     sampler,
                     gather: None,
@@ -1605,39 +1739,153 @@ impl IrEmitter {
 
                 if let Some(cmp_off) = layout.compare_off {
                     // Mixed-use texture/sampler fallback: compare z_ref <= tex.x, splatted to vec4<f32>.
-                    let z_ref = load_addr_f32(self, cmp_off, 0);
+                    let z_ref = load_addr_f32(emitter, cmp_off, 0);
                     let depth_val = if tex_is_depth {
                         raw_sample
                     } else {
-                        self.emit_expr(Expression::AccessIndex {
+                        emitter.emit_expr(Expression::AccessIndex {
                             base: raw_sample,
                             index: 0,
                         })
                     };
-                    let passed = self.emit_expr(Expression::Binary {
+                    let passed = emitter.emit_expr(Expression::Binary {
                         op: BinaryOperator::LessEqual,
                         left: z_ref,
                         right: depth_val,
                     });
-                    let one = self.lit_f32(1.0);
-                    let zero = self.lit_f32(0.0);
-                    let cmp_f = self.emit_expr(Expression::Select {
+                    let one = emitter.lit_f32(1.0);
+                    let zero = emitter.lit_f32(0.0);
+                    let cmp_f = emitter.emit_expr(Expression::Select {
                         condition: passed,
                         accept: one,
                         reject: zero,
                     });
-                    self.emit_expr(Expression::Splat {
+                    emitter.emit_expr(Expression::Splat {
                         size: VectorSize::Quad,
                         value: cmp_f,
                     })
                 } else if tex_is_depth {
-                    self.emit_expr(Expression::Splat {
+                    emitter.emit_expr(Expression::Splat {
                         size: VectorSize::Quad,
                         value: raw_sample,
                     })
                 } else {
                     raw_sample
                 }
+            }
+            };
+
+            if let Some((choice_id, keys)) = two_way_sample {
+                let (g0, d0, is_depth0) = self.tex_globals[&keys[0]];
+                let (g1, d1, is_depth1) = self.tex_globals[&keys[1]];
+                // Preserve 100% lossless fragment implicit derivatives across the 2-way `if/else`
+                // by computing `dpdx`/`dpdy` at uniform control flow before branching (`SampleLevel::Gradient`).
+                let pre_grad = if self.stage == ShaderStage::Fragment
+                    && !self.in_nonuniform_cf()
+                    && !layout.is_gather4
+                    && layout.compare_off.is_none()
+                    && !layout.is_zero_lod
+                    && layout.lod_off.is_none()
+                    && layout.grad_off.is_none()
+                    && layout.offset_off.is_none()
+                    && d0 == d1
+                    && !is_depth0
+                    && !is_depth1
+                {
+                    let pre_coord = match d0 {
+                        TexDim::D3 => {
+                            let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
+                            self.emit_expr(Expression::Compose {
+                                ty: self.types.vec3_f32_ty,
+                                components: vec![u, v, w],
+                            })
+                        }
+                        TexDim::Cube | TexDim::CubeArray => {
+                            let w = coord_w.unwrap_or_else(|| self.lit_f32(0.0));
+                            let (face_u, _) = self.emit_rdna2_cube_face_and_slice(w);
+                            self.reconstruct_rdna2_cube_dir(u, v, face_u)
+                        }
+                        TexDim::D2 | TexDim::D2Array => self.emit_expr(Expression::Compose {
+                            ty: self.types.vec2_f32_ty,
+                            components: vec![u, v],
+                        }),
+                    };
+                    let mut ddx = self.emit_expr(Expression::Derivative {
+                        axis: DerivativeAxis::X,
+                        ctrl: DerivativeControl::None,
+                        expr: pre_coord,
+                    });
+                    let mut ddy = self.emit_expr(Expression::Derivative {
+                        axis: DerivativeAxis::Y,
+                        ctrl: DerivativeControl::None,
+                        expr: pre_coord,
+                    });
+                    if let Some(bias_off) = layout.bias_off {
+                        let raw_bias = load_addr_f32(self, bias_off, 0);
+                        let bias_lo = self.lit_f32(-16.0);
+                        let bias_hi = self.lit_f32(15.99);
+                        let clamped_bias = self.emit_expr(Expression::Math {
+                            fun: MathFunction::Clamp,
+                            arg: raw_bias,
+                            arg1: Some(bias_lo),
+                            arg2: Some(bias_hi),
+                            arg3: None,
+                        });
+                        let scale = self.emit_expr(Expression::Math {
+                            fun: MathFunction::Exp2,
+                            arg: clamped_bias,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        });
+                        let scale_vec = self.emit_expr(Expression::Splat {
+                            size: if matches!(d0, TexDim::D3 | TexDim::Cube | TexDim::CubeArray) {
+                                VectorSize::Tri
+                            } else {
+                                VectorSize::Bi
+                            },
+                            value: scale,
+                        });
+                        ddx = self.emit_bin(BinaryOperator::Multiply, ddx, scale_vec);
+                        ddy = self.emit_bin(BinaryOperator::Multiply, ddy, scale_vec);
+                    }
+                    Some((ddx, ddy))
+                } else {
+                    None
+                };
+                let res_local = self.func.local_variables.append(
+                    naga::LocalVariable {
+                        name: Some(format!("_c5tex_samp_{}", self.cf_local_counter)),
+                        ty: self.types.vec4_f32_ty,
+                        init: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                self.cf_local_counter += 1;
+                let sel_local = self.choice_sel_locals[choice_id];
+                let sel = self.load_local(sel_local);
+                let zero_u = self.lit_u32(0);
+                let cond = self.emit_bin(BinaryOperator::Equal, sel, zero_u);
+                let prev_nonuniform_return = self.cf_nonuniform_return;
+                self.cf_nonuniform_return = true;
+                let accept = self.lower_nested(|s| {
+                    let v0 = emit_sample_for_tex(s, g0, d0, is_depth0, pre_grad);
+                    s.store_local(res_local, v0);
+                });
+                let reject = self.lower_nested(|s| {
+                    let v1 = emit_sample_for_tex(s, g1, d1, is_depth1, pre_grad);
+                    s.store_local(res_local, v1);
+                });
+                self.cf_nonuniform_return = prev_nonuniform_return;
+                self.push_stmt(Statement::If {
+                    condition: cond,
+                    accept,
+                    reject,
+                });
+                self.load_local(res_local)
+            } else {
+                let (tex_global, tex_dim, tex_is_depth) = single_tex.unwrap();
+                emit_sample_for_tex(self, tex_global, tex_dim, tex_is_depth, None)
             }
             }
         };

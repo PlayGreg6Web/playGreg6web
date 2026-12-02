@@ -13,7 +13,7 @@ use super::rodata_pool::RodataPoolPlan;
 use super::scalar_root_constants::ScalarRootConstBlock;
 use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
 use super::types::{
-    CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
+    CbvDwordSource, CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
     Rdna2StageOverride, WgslBindingSource,
 };
 use super::unresolved_reason::UnresolvedReason;
@@ -505,6 +505,24 @@ pub(super) struct CbvKey {
     pub(super) cbv_indexed_heap: Option<CbvIndexedHeapSource>,
     /// `Some(origin)` for a coalesced SM 6.6 lane-indexed `ResourceDescriptorHeap` V# CBV entry (#1394).
     pub(super) lane_indexed_heap: Option<LaneIndexedHeapSource>,
+    /// Optional 2-level outer CBV offset `(cbv_index_offset, cbv_index_stride)` paired with
+    /// `cbv_indexed_heap` or `lane_indexed_heap` (#663, #2419).
+    pub(super) cbv2_outer: Option<(CbvDwordSource, u32)>,
+}
+
+impl CbvKey {
+    #[inline]
+    pub(super) const fn raw(base_sbase: u8) -> Self {
+        Self {
+            base_sbase,
+            user_sgpr: None,
+            table_offset: None,
+            dynamic_heap: None,
+            cbv_indexed_heap: None,
+            lane_indexed_heap: None,
+            cbv2_outer: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,8 +569,28 @@ pub(super) enum ResourceKey {
     },
     CbvIndexedSamplerHeap(CbvIndexedHeapSource),
     CbvIndexedResourceHeap(CbvIndexedHeapSource),
+    Cbv2IndexedSamplerHeap {
+        heap: CbvIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
+    Cbv2IndexedResourceHeap {
+        heap: CbvIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
     LaneIndexedSamplerHeap(LaneIndexedHeapSource),
     LaneIndexedResourceHeap(LaneIndexedHeapSource),
+    LaneIndexedSamplerHeapWithCbvOffset {
+        heap: LaneIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
+    LaneIndexedResourceHeapWithCbvOffset {
+        heap: LaneIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
     RawSlot(u8),
 }
 
@@ -599,8 +637,44 @@ impl ResourceKey {
             }),
             Self::CbvIndexedSamplerHeap(h) => Some(WgslBindingSource::CbvIndexedSamplerHeap(h)),
             Self::CbvIndexedResourceHeap(h) => Some(WgslBindingSource::CbvIndexedResourceHeap(h)),
+            Self::Cbv2IndexedSamplerHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Some(WgslBindingSource::Cbv2IndexedSamplerHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            }),
+            Self::Cbv2IndexedResourceHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Some(WgslBindingSource::Cbv2IndexedResourceHeap {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            }),
             Self::LaneIndexedSamplerHeap(h) => Some(WgslBindingSource::LaneIndexedSamplerHeap(h)),
             Self::LaneIndexedResourceHeap(h) => Some(WgslBindingSource::LaneIndexedResourceHeap(h)),
+            Self::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Some(WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            }),
+            Self::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            } => Some(WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            }),
             Self::RawSlot(_) => None,
         }
     }
@@ -765,6 +839,8 @@ pub(super) enum StorageDispatch {
 pub(super) enum ChoiceWrite {
     Const(u32),
     CopySgpr(u8),
+    /// Record `select(1u, 0u, scc)` at an `s_cselect_b32 sDst, sTrue, sFalse` instruction (C5).
+    SelectFromScc,
 }
 
 /// GFX10.3 `VOP_SDWAB` (64-bit VOPC with `src0 == 0xF9`): when `w1[15]` (`sd`) is set and the

@@ -38,52 +38,384 @@ use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, Terminator};
 use super::super::isa_helpers::vopc_sdwab_sdst;
 use super::super::origin_lattice::{MAX_TRACKED_SGPR, OriginState, SgprOrigin};
 
-/// Zero-alloc guard descriptor for a CFG merge block whose conditional branch provably skips
-/// `fallthrough` when a predecessor supplies a killing constant at entry to the block.
+/// Maximum number of proven SGPR equality constants carried in [`GuardFacts`].
+const MAX_GUARD_CONST_FACTS: usize = 4;
+
+/// Compact zero-alloc per-block proven-constant facts established by dominating `s_cmp_eq_*` /
+/// `s_cmp_lg_*` + `s_cbranch_scc0/scc1` guards without clobbering `OriginState::origins[reg]`
+/// (so a CBV-loaded or lane-loaded type/mode register retains its origin while also proving
+/// mutual exclusion across guarded branches, C7 / #663, #2419).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GuardFacts {
+    /// Active `(sgpr, value)` entries in `facts[0..len]`, sorted by ascending `sgpr`.
+    facts: [(u8, u32); MAX_GUARD_CONST_FACTS],
+    len: u8,
+    /// Pending equality comparison `(sgpr, value, eq_when_scc1)` from the most recent SCC-writing
+    /// `SOPC`/`SOPK` compare; cleared by any subsequent SCC modification.
+    pub(super) last_scc_eq: Option<(u8, u32, bool)>,
+}
+
+impl Default for GuardFacts {
+    fn default() -> Self {
+        Self {
+            facts: [(0, 0); MAX_GUARD_CONST_FACTS],
+            len: 0,
+            last_scc_eq: None,
+        }
+    }
+}
+
+impl GuardFacts {
+    #[inline]
+    pub(super) fn get_const(&self, reg: u8) -> Option<u32> {
+        for &(r, v) in &self.facts[..usize::from(self.len)] {
+            if r == reg {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn set_const(&mut self, reg: u8, val: u32) {
+        if reg > MAX_TRACKED_SGPR {
+            return;
+        }
+        let len = usize::from(self.len);
+        for slot in &mut self.facts[..len] {
+            if slot.0 == reg {
+                slot.1 = val;
+                return;
+            }
+        }
+        if len < MAX_GUARD_CONST_FACTS {
+            self.facts[len] = (reg, val);
+            self.len += 1;
+            self.facts[..usize::from(self.len)].sort_unstable_by_key(|&(r, _)| r);
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_reg(&mut self, reg: u8) {
+        let len = usize::from(self.len);
+        let mut i = 0;
+        while i < len {
+            if self.facts[i].0 == reg {
+                for j in i + 1..len {
+                    self.facts[j - 1] = self.facts[j];
+                }
+                self.len -= 1;
+                break;
+            }
+            i += 1;
+        }
+        if let Some((r, _, _)) = self.last_scc_eq
+            && r == reg
+        {
+            self.last_scc_eq = None;
+        }
+    }
+
+    #[inline]
+    fn clear_mask(&mut self, mask: u128) {
+        if mask == 0 {
+            return;
+        }
+        let mut out = 0usize;
+        let len = usize::from(self.len);
+        for i in 0..len {
+            let (r, v) = self.facts[i];
+            if r <= MAX_TRACKED_SGPR && ((mask >> r) & 1) == 0 {
+                self.facts[out] = (r, v);
+                out += 1;
+            }
+        }
+        self.len = out as u8;
+        if let Some((r, _, _)) = self.last_scc_eq
+            && r <= MAX_TRACKED_SGPR
+            && ((mask >> r) & 1) != 0
+        {
+            self.last_scc_eq = None;
+        }
+    }
+
+    /// Strictly monotonic CFG join (set intersection of proven `(reg, val)` facts).
+    /// Returns `true` iff `self` changed.
+    pub(super) fn join_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        let mut out = 0usize;
+        let len = usize::from(self.len);
+        for i in 0..len {
+            let (r, v) = self.facts[i];
+            if other.get_const(r) == Some(v) {
+                self.facts[out] = (r, v);
+                out += 1;
+            } else {
+                changed = true;
+            }
+        }
+        self.len = out as u8;
+        if self.last_scc_eq != other.last_scc_eq && self.last_scc_eq.is_some() {
+            self.last_scc_eq = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Update `GuardFacts` across one RDNA2 instruction.
+    pub(super) fn step_inst(&mut self, inst: &Rdna2Instruction) {
+        if inst.truncated {
+            *self = Self::default();
+            return;
+        }
+        if !inst_preserves_scc(inst) {
+            self.last_scc_eq = None;
+        }
+        match &inst.detail {
+            // `s_mov_b32 sdst, ssrc0`: copy proven constant fact (or inline literal).
+            Rdna2Detail::Sop1 {
+                op: 0x03,
+                sdst,
+                ssrc0,
+                literal,
+            } => {
+                let copied = decode_guard_const_u8(*ssrc0, *literal)
+                    .or_else(|| (*ssrc0 <= MAX_TRACKED_SGPR).then(|| self.get_const(*ssrc0)).flatten());
+                if let Some(v) = copied {
+                    self.set_const(*sdst, v);
+                } else {
+                    self.clear_reg(*sdst);
+                }
+                return;
+            }
+            // `s_movk_i32 sdst, simm16`
+            Rdna2Detail::Sopk {
+                op: 0x00,
+                sdst,
+                simm16,
+                ..
+            } => {
+                self.set_const(*sdst, i32::from(*simm16) as u32);
+                return;
+            }
+            // `s_cmp_eq_{i32,u32}` (0x00/0x06) and `s_cmp_lg_{i32,u32}` (0x01/0x07)
+            Rdna2Detail::Sopc {
+                op: op @ (0x00 | 0x01 | 0x06 | 0x07),
+                ssrc0,
+                ssrc1,
+                literal,
+            } => {
+                let eq_when_scc1 = matches!(*op, 0x00 | 0x06);
+                if *ssrc0 <= MAX_TRACKED_SGPR
+                    && let Some(k) = decode_guard_const_u8(*ssrc1, *literal)
+                {
+                    self.last_scc_eq = Some((*ssrc0, k, eq_when_scc1));
+                } else if *ssrc1 <= MAX_TRACKED_SGPR
+                    && let Some(k) = decode_guard_const_u8(*ssrc0, *literal)
+                {
+                    self.last_scc_eq = Some((*ssrc1, k, eq_when_scc1));
+                }
+                return;
+            }
+            // `s_cmpk_eq_{i32,u32}` (0x03/0x09) and `s_cmpk_lg_{i32,u32}` (0x04/0x0A)
+            Rdna2Detail::Sopk {
+                op: op @ (0x03 | 0x04 | 0x09 | 0x0A),
+                sdst,
+                simm16,
+                ..
+            } => {
+                if *sdst <= MAX_TRACKED_SGPR {
+                    let eq_when_scc1 = matches!(*op, 0x03 | 0x09);
+                    let k = if *op <= 0x04 {
+                        i32::from(*simm16) as u32
+                    } else {
+                        u32::from(*simm16 as u16)
+                    };
+                    self.last_scc_eq = Some((*sdst, k, eq_when_scc1));
+                }
+                return;
+            }
+            _ => {}
+        }
+        let written = inst_written_sgpr_mask(inst);
+        if written != 0 {
+            self.clear_mask(written);
+        }
+    }
+
+    /// Record the equality fact proven on a conditional `s_cbranch_scc0/scc1` outgoing edge.
+    #[inline]
+    pub(super) fn apply_scc_branch_edge(&mut self, kind: BranchKind, is_taken: bool) {
+        if let Some((reg, val, eq_when_scc1)) = self.last_scc_eq {
+            let scc_is_1 = match kind {
+                BranchKind::Scc1 => is_taken,
+                BranchKind::Scc0 => !is_taken,
+                _ => return,
+            };
+            if scc_is_1 == eq_when_scc1 {
+                self.set_const(reg, val);
+            }
+        }
+    }
+}
+
+/// Comparison operator for [`BlockGuardKind::SgprCmpConst`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardCmp {
+    Eq,
+    Ne,
+    GtI,
+    GeI,
+    LtI,
+    LeI,
+    GtU,
+    GeU,
+    LtU,
+    LeU,
+}
+
+impl GuardCmp {
+    #[inline]
+    const fn eval(self, lhs: u32, rhs: u32) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::GtI => (lhs as i32) > (rhs as i32),
+            Self::GeI => (lhs as i32) >= (rhs as i32),
+            Self::LtI => (lhs as i32) < (rhs as i32),
+            Self::LeI => (lhs as i32) <= (rhs as i32),
+            Self::GtU => lhs > rhs,
+            Self::GeU => lhs >= rhs,
+            Self::LtU => lhs < rhs,
+            Self::LeU => lhs <= rhs,
+        }
+    }
+
+    #[inline]
+    const fn swap_operands(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::GtI => Self::LtI,
+            Self::GeI => Self::LeI,
+            Self::LtI => Self::GtI,
+            Self::LeI => Self::GeI,
+            Self::GtU => Self::LtU,
+            Self::GeU => Self::LeU,
+            Self::LtU => Self::GtU,
+            Self::LeU => Self::GeU,
+        }
+    }
+}
+
+/// Zero-alloc guard descriptor for a CFG merge block whose conditional branch provably takes or
+/// skips `target`/`fallthrough` when a predecessor supplies a known constant at block entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BlockGuard {
+    pub(super) target: BlockId,
     pub(super) fallthrough: BlockId,
     pub(super) kind: BlockGuardKind,
-    /// Compact dense index into `guard_ft_in` (only allocated for merge blocks with a guard).
+    /// Compact dense index into `guard_ft_in` / `guard_taken_in`.
     pub(super) slot: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BlockGuardKind {
-    /// Any SGPR bit set in `zero_kill_sgprs` being `ConstImmediate(0)` at block entry forces the
-    /// terminator branch to jump to `target` (never `fallthrough`).
-    SgprZeroKillsFallthrough { zero_kill_sgprs: u128 },
+    /// Any SGPR bit set in `zero_kill_sgprs` being `0` at block entry forces the terminator
+    /// branch to be taken (`taken_when_zero == true`) or not taken (`taken_when_zero == false`).
+    SgprZeroKillsBranch {
+        zero_kill_sgprs: u128,
+        taken_when_zero: bool,
+    },
+    /// Entry SGPR `reg` compared against `rhs` (`scc = cmp(reg, rhs)`) before `s_cbranch_scc0`
+    /// (`branch_on_true == false`) or `s_cbranch_scc1` (`branch_on_true == true`).
+    SgprCmpConst {
+        reg: u8,
+        cmp: GuardCmp,
+        rhs: u32,
+        branch_on_true: bool,
+    },
+    /// Entry SGPR `reg` tested via `s_bitcmp0_b32` (`cmp_one == false`) or `s_bitcmp1_b32`
+    /// (`cmp_one == true`) on bit `bit` before `s_cbranch_scc0/scc1`.
+    SgprBitCmp {
+        reg: u8,
+        bit: u8,
+        cmp_one: bool,
+        branch_on_true: bool,
+    },
     /// Entry VGPR `vgpr` being `ConstImmediate(Some(c))` with `c != expected` forces
     /// `v_cmp_eq_u32 vcc, expected, vgpr` to `0` for all lanes, so `s_andn2_b32 vcc_lo, exec_lo,
     /// vcc_lo; s_cbranch_vccnz target` jumps to `target` whenever any lane is active.
     VgprNeConstKillsFallthrough { vgpr: u8, expected: u32 },
 }
 
+#[inline]
+fn known_sgpr_const(pred_exit: &OriginState, pred_facts: &GuardFacts, reg: u8) -> Option<u32> {
+    if reg > MAX_TRACKED_SGPR {
+        return None;
+    }
+    if let SgprOrigin::ConstImmediate { value: Some(v), .. } = pred_exit.sgpr_origin(reg) {
+        return Some(v);
+    }
+    pred_facts.get_const(reg)
+}
+
 impl BlockGuard {
-    /// Returns `true` iff `pred_exit` mathematically proves this edge cannot reach `fallthrough`.
+    /// Returns `Some(true)` iff `pred_exit`/`pred_facts` mathematically prove the branch is
+    /// ALWAYS TAKEN (`-> target`, killing `fallthrough`), `Some(false)` iff NEVER TAKEN
+    /// (`-> fallthrough`, killing `target`), or `None` if either direction is possible.
     #[inline]
-    pub(super) fn kills_fallthrough(&self, pred_exit: &OriginState) -> bool {
+    pub(super) fn eval_branch_taken(
+        &self,
+        pred_exit: &OriginState,
+        pred_facts: &GuardFacts,
+    ) -> Option<bool> {
         match self.kind {
-            BlockGuardKind::SgprZeroKillsFallthrough { zero_kill_sgprs } => {
+            BlockGuardKind::SgprZeroKillsBranch {
+                zero_kill_sgprs,
+                taken_when_zero,
+            } => {
                 let mut bits = zero_kill_sgprs;
                 while bits != 0 {
                     let reg = bits.trailing_zeros() as u8;
                     bits &= bits - 1;
-                    if reg <= MAX_TRACKED_SGPR
-                        && matches!(
-                            pred_exit.sgpr_origin(reg),
-                            SgprOrigin::ConstImmediate { value: Some(0), .. }
-                        )
-                    {
-                        return true;
+                    if known_sgpr_const(pred_exit, pred_facts, reg) == Some(0) {
+                        return Some(taken_when_zero);
                     }
                 }
-                false
+                None
             }
-            BlockGuardKind::VgprNeConstKillsFallthrough { vgpr, expected } => matches!(
-                pred_exit.vgpr_origin(vgpr),
-                SgprOrigin::ConstImmediate { value: Some(v), .. } if v != expected
-            ),
+            BlockGuardKind::SgprCmpConst {
+                reg,
+                cmp,
+                rhs,
+                branch_on_true,
+            } => {
+                let lhs = known_sgpr_const(pred_exit, pred_facts, reg)?;
+                let cond = cmp.eval(lhs, rhs);
+                Some(cond == branch_on_true)
+            }
+            BlockGuardKind::SgprBitCmp {
+                reg,
+                bit,
+                cmp_one,
+                branch_on_true,
+            } => {
+                let lhs = known_sgpr_const(pred_exit, pred_facts, reg)?;
+                let bit_set = ((lhs >> (bit & 31)) & 1) != 0;
+                let scc = bit_set == cmp_one;
+                Some(scc == branch_on_true)
+            }
+            BlockGuardKind::VgprNeConstKillsFallthrough { vgpr, expected } => {
+                if matches!(
+                    pred_exit.vgpr_origin(vgpr),
+                    SgprOrigin::ConstImmediate { value: Some(v), .. } if v != expected
+                ) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -115,14 +447,16 @@ pub(super) fn detect_block_guards(
         }
         let slice = &active[block.instr_range.clone()];
         let detected = match kind {
-            BranchKind::Scc0 => detect_scc0_zero_guard(slice),
-            BranchKind::Scc1 => detect_scc1_zero_guard(slice),
+            BranchKind::Scc0 => detect_scc_guard(slice, false),
+            BranchKind::Scc1 => detect_scc_guard(slice, true),
             BranchKind::Execz => detect_execz_zero_guard(slice),
+            BranchKind::Vccz => detect_vccz_zero_guard(slice),
             BranchKind::Vccnz => detect_vccnz_vgpr_guard(slice),
             _ => None,
         };
         if let Some(guard_kind) = detected {
             guards[bid] = Some(BlockGuard {
+                target,
                 fallthrough,
                 kind: guard_kind,
                 slot: slot_count,
@@ -135,8 +469,13 @@ pub(super) fn detect_block_guards(
 }
 
 #[inline]
-const fn is_inline_zero(src: u8, literal: Option<u32>) -> bool {
-    src == 128 || (src == 255 && matches!(literal, Some(0)))
+const fn decode_guard_const_u8(src: u8, literal: Option<u32>) -> Option<u32> {
+    match src {
+        128..=192 => Some((src - 128) as u32),
+        193..=208 => Some((-((src - 192) as i32)) as u32),
+        255 => literal,
+        _ => None,
+    }
 }
 
 #[inline]
@@ -373,8 +712,72 @@ fn backprop_zero_kill_sgprs(prefix: &[Rdna2Instruction], mut candidates: u128) -
     candidates
 }
 
-fn detect_scc0_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind> {
-    // Walk backward from before the terminator to find the last SCC-writing instruction.
+/// Trace a single SGPR backward through `s_mov_b32` copies inside `prefix`.
+/// Returns `None` if `reg` is modified by any other instruction before the guard.
+fn backprop_copy_sgpr(prefix: &[Rdna2Instruction], mut reg: u8) -> Option<u8> {
+    if reg > MAX_TRACKED_SGPR {
+        return None;
+    }
+    for inst in prefix.iter().rev() {
+        if inst.truncated {
+            return None;
+        }
+        let written = inst_written_sgpr_mask(inst);
+        if (written & sgpr_bit(reg)) == 0 {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sop1 {
+                op: 0x03,
+                sdst,
+                ssrc0,
+                ..
+            } if *sdst == reg && *ssrc0 <= MAX_TRACKED_SGPR => {
+                reg = *ssrc0;
+            }
+            _ => return None,
+        }
+    }
+    Some(reg)
+}
+
+fn sopc_to_guard_cmp(op: u8) -> Option<GuardCmp> {
+    match op {
+        0x00 => Some(GuardCmp::Eq),
+        0x01 => Some(GuardCmp::Ne),
+        0x02 => Some(GuardCmp::GtI),
+        0x03 => Some(GuardCmp::GeI),
+        0x04 => Some(GuardCmp::LtI),
+        0x05 => Some(GuardCmp::LeI),
+        0x06 => Some(GuardCmp::Eq),
+        0x07 => Some(GuardCmp::Ne),
+        0x08 => Some(GuardCmp::GtU),
+        0x09 => Some(GuardCmp::GeU),
+        0x0A => Some(GuardCmp::LtU),
+        0x0B => Some(GuardCmp::LeU),
+        _ => None,
+    }
+}
+
+fn sopk_to_guard_cmp(op: u8) -> Option<(GuardCmp, bool)> {
+    match op {
+        0x03 => Some((GuardCmp::Eq, true)),
+        0x04 => Some((GuardCmp::Ne, true)),
+        0x05 => Some((GuardCmp::GtI, true)),
+        0x06 => Some((GuardCmp::GeI, true)),
+        0x07 => Some((GuardCmp::LtI, true)),
+        0x08 => Some((GuardCmp::LeI, true)),
+        0x09 => Some((GuardCmp::Eq, false)),
+        0x0A => Some((GuardCmp::Ne, false)),
+        0x0B => Some((GuardCmp::GtU, false)),
+        0x0C => Some((GuardCmp::GeU, false)),
+        0x0D => Some((GuardCmp::LtU, false)),
+        0x0E => Some((GuardCmp::LeU, false)),
+        _ => None,
+    }
+}
+
+fn detect_scc_guard(slice: &[Rdna2Instruction], branch_on_scc1: bool) -> Option<BlockGuardKind> {
     for idx in (0..slice.len().saturating_sub(1)).rev() {
         let inst = &slice[idx];
         if inst.truncated {
@@ -383,93 +786,117 @@ fn detect_scc0_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind> 
         if inst_preserves_scc(inst) {
             continue;
         }
-        let initial = match &inst.detail {
+        let prefix = &slice[..idx];
+        match &inst.detail {
             // `s_and_b32 dst, a, b` -> scc = ((a & b) != 0); a==0 || b==0 => scc==0
             Rdna2Detail::Sop2 {
                 op: 0x0E,
                 ssrc0,
                 ssrc1,
                 ..
-            } => sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1),
+            } => {
+                let entry_mask =
+                    backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1));
+                return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: entry_mask,
+                    taken_when_zero: !branch_on_scc1,
+                });
+            }
             // `s_and_saveexec_b32 dst, ssrc0` -> scc = ((exec & ssrc0) != 0); ssrc0==0 => scc==0
             Rdna2Detail::Sop1 {
                 op: 0x3C, ssrc0, ..
-            } => sgpr_bit(*ssrc0),
-            // `s_cmp_lg_i32` / `s_cmp_lg_u32` / `s_cmp_gt_u32` against 0
+            } => {
+                let entry_mask = backprop_zero_kill_sgprs(prefix, sgpr_bit(*ssrc0));
+                return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                    zero_kill_sgprs: entry_mask,
+                    taken_when_zero: !branch_on_scc1,
+                });
+            }
+            // `s_bitcmp0_b32` (0x0C) / `s_bitcmp1_b32` (0x0D)
             Rdna2Detail::Sopc {
-                op: 0x01 | 0x07,
+                op: op @ (0x0C | 0x0D),
                 ssrc0,
                 ssrc1,
                 literal,
             } => {
-                if is_inline_zero(*ssrc1, *literal) {
-                    sgpr_bit(*ssrc0)
-                } else if is_inline_zero(*ssrc0, *literal) {
-                    sgpr_bit(*ssrc1)
-                } else {
-                    0
-                }
+                let bit = decode_guard_const_u8(*ssrc1, *literal)?;
+                let entry_reg = backprop_copy_sgpr(prefix, *ssrc0)?;
+                return Some(BlockGuardKind::SgprBitCmp {
+                    reg: entry_reg,
+                    bit: (bit & 31) as u8,
+                    cmp_one: *op == 0x0D,
+                    branch_on_true: branch_on_scc1,
+                });
             }
+            // All 12 SOPC scalar comparisons against any constant
             Rdna2Detail::Sopc {
-                op: 0x08,
-                ssrc0,
-                ssrc1,
-                literal,
-            } if is_inline_zero(*ssrc1, *literal) => sgpr_bit(*ssrc0),
-            // `s_cmpk_lg_i32` / `s_cmpk_lg_u32` / `s_cmpk_gt_u32` against 0
-            Rdna2Detail::Sopk {
-                op: 0x04 | 0x0A | 0x0B,
-                sdst,
-                simm16: 0,
-                ..
-            } => sgpr_bit(*sdst),
-            _ => 0,
-        };
-        let entry_mask = backprop_zero_kill_sgprs(&slice[..idx], initial);
-        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsFallthrough {
-            zero_kill_sgprs: entry_mask,
-        });
-    }
-    None
-}
-
-fn detect_scc1_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind> {
-    for idx in (0..slice.len().saturating_sub(1)).rev() {
-        let inst = &slice[idx];
-        if inst.truncated {
-            return None;
-        }
-        if inst_preserves_scc(inst) {
-            continue;
-        }
-        let initial = match &inst.detail {
-            // `s_cmp_eq_i32` / `s_cmp_eq_u32` against 0 -> g == 0 => scc == 1 => branch taken
-            Rdna2Detail::Sopc {
-                op: 0x00 | 0x06,
+                op,
                 ssrc0,
                 ssrc1,
                 literal,
             } => {
-                if is_inline_zero(*ssrc1, *literal) {
-                    sgpr_bit(*ssrc0)
-                } else if is_inline_zero(*ssrc0, *literal) {
-                    sgpr_bit(*ssrc1)
+                let cmp = sopc_to_guard_cmp(*op)?;
+                let (reg, eff_cmp, rhs) = if *ssrc0 <= MAX_TRACKED_SGPR
+                    && let Some(k) = decode_guard_const_u8(*ssrc1, *literal)
+                {
+                    (*ssrc0, cmp, k)
+                } else if *ssrc1 <= MAX_TRACKED_SGPR
+                    && let Some(k) = decode_guard_const_u8(*ssrc0, *literal)
+                {
+                    (*ssrc1, cmp.swap_operands(), k)
                 } else {
-                    0
+                    return None;
+                };
+                if let Some(entry_reg) = backprop_copy_sgpr(prefix, reg) {
+                    return Some(BlockGuardKind::SgprCmpConst {
+                        reg: entry_reg,
+                        cmp: eff_cmp,
+                        rhs,
+                        branch_on_true: branch_on_scc1,
+                    });
                 }
+                if rhs == 0
+                    && matches!(eff_cmp, GuardCmp::Eq | GuardCmp::Ne | GuardCmp::GtU)
+                {
+                    let entry_mask = backprop_zero_kill_sgprs(prefix, sgpr_bit(reg));
+                    let scc_when_zero = matches!(eff_cmp, GuardCmp::Eq);
+                    return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                        zero_kill_sgprs: entry_mask,
+                        taken_when_zero: scc_when_zero == branch_on_scc1,
+                    });
+                }
+                return None;
             }
+            // All 12 SOPK scalar comparisons against any 16-bit constant
             Rdna2Detail::Sopk {
-                op: 0x03 | 0x09,
-                sdst,
-                simm16: 0,
-                ..
-            } => sgpr_bit(*sdst),
-            _ => 0,
-        };
-        let entry_mask = backprop_zero_kill_sgprs(&slice[..idx], initial);
-        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsFallthrough {
-            zero_kill_sgprs: entry_mask,
-        });
+                op, sdst, simm16, ..
+            } => {
+                let (cmp, is_signed) = sopk_to_guard_cmp(*op)?;
+                let rhs = if is_signed {
+                    i32::from(*simm16) as u32
+                } else {
+                    u32::from(*simm16 as u16)
+                };
+                if let Some(entry_reg) = backprop_copy_sgpr(prefix, *sdst) {
+                    return Some(BlockGuardKind::SgprCmpConst {
+                        reg: entry_reg,
+                        cmp,
+                        rhs,
+                        branch_on_true: branch_on_scc1,
+                    });
+                }
+                if rhs == 0 && matches!(cmp, GuardCmp::Eq | GuardCmp::Ne | GuardCmp::GtU) {
+                    let entry_mask = backprop_zero_kill_sgprs(prefix, sgpr_bit(*sdst));
+                    let scc_when_zero = matches!(cmp, GuardCmp::Eq);
+                    return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+                        zero_kill_sgprs: entry_mask,
+                        taken_when_zero: scc_when_zero == branch_on_scc1,
+                    });
+                }
+                return None;
+            }
+            _ => return None,
+        }
     }
     None
 }
@@ -505,8 +932,44 @@ fn detect_execz_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind>
             _ => 0,
         };
         let entry_mask = backprop_zero_kill_sgprs(&slice[..idx], initial);
-        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsFallthrough {
+        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
             zero_kill_sgprs: entry_mask,
+            taken_when_zero: true,
+        });
+    }
+    None
+}
+
+fn detect_vccz_zero_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind> {
+    let vcc_mask = sgpr_bit(106) | sgpr_bit(107);
+    for idx in (0..slice.len().saturating_sub(1)).rev() {
+        let inst = &slice[idx];
+        if inst.truncated {
+            return None;
+        }
+        if (inst_written_sgpr_mask(inst) & vcc_mask) == 0 {
+            continue;
+        }
+        let initial = match &inst.detail {
+            Rdna2Detail::Sop2 {
+                op: 0x0E,
+                sdst: 106,
+                ssrc0,
+                ssrc1,
+                ..
+            } => sgpr_bit(*ssrc0) | sgpr_bit(*ssrc1),
+            Rdna2Detail::Sop1 {
+                op: 0x03,
+                sdst: 106,
+                ssrc0,
+                ..
+            } => sgpr_bit(*ssrc0),
+            _ => 0,
+        };
+        let entry_mask = backprop_zero_kill_sgprs(&slice[..idx], initial);
+        return (entry_mask != 0).then_some(BlockGuardKind::SgprZeroKillsBranch {
+            zero_kill_sgprs: entry_mask,
+            taken_when_zero: true,
         });
     }
     None

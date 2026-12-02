@@ -14,7 +14,7 @@ use crate::rdna2_cfg::{
 };
 
 use super::ir_state::IrEmitter;
-use super::isa_helpers::vopc_sdwab_sdst;
+use super::isa_helpers::{ChoiceWrite, vopc_sdwab_sdst};
 use super::types::WgslBindingInfo;
 
 impl IrEmitter {
@@ -65,7 +65,27 @@ impl IrEmitter {
                 ssrc0,
                 ssrc1,
                 literal,
-            } => self.translate_sop2(*op, *sdst, *ssrc0, *ssrc1, *literal),
+            } => {
+                if let Some(write_len) = self.choice_def_writes.get(&inst_idx).map(Vec::len) {
+                    for i in 0..write_len {
+                        let (choice_id, write) = self.choice_def_writes[&inst_idx][i];
+                        if let Some(&sel_local) = self.choice_sel_locals.get(choice_id) {
+                            let val = match write {
+                                ChoiceWrite::Const(arm) => self.lit_u32(arm),
+                                ChoiceWrite::CopySgpr(reg) => self.load_sgpr_u32(reg),
+                                ChoiceWrite::SelectFromScc => {
+                                    let scc = self.load_scc();
+                                    let zero = self.lit_u32(0);
+                                    let one = self.lit_u32(1);
+                                    self.emit_select(scc, zero, one)
+                                }
+                            };
+                            self.store_local(sel_local, val);
+                        }
+                    }
+                }
+                self.translate_sop2(*op, *sdst, *ssrc0, *ssrc1, *literal)
+            }
             Rdna2Detail::Smem {
                 op,
                 sdata,

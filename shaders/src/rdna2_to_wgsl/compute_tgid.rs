@@ -124,11 +124,51 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
         WgslBindingSource::CbvIndexedResourceHeap(h)
         | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
             record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied);
+            if let Some(idx_off) = h.index_offset {
+                mark_sgpr_if_user(idx_off.user_sgpr, occupied);
+            }
+        }
+        WgslBindingSource::Cbv2IndexedResourceHeap {
+            heap: h,
+            cbv_index_offset,
+            ..
+        }
+        | WgslBindingSource::Cbv2IndexedSamplerHeap {
+            heap: h,
+            cbv_index_offset,
+            ..
+        } => {
+            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied);
+            record_cbv_ref_user_sgprs(cbv_index_offset.cbv, smem_rbw_mask, occupied);
+            if let Some(idx_off) = cbv_index_offset.index_offset {
+                mark_sgpr_if_user(idx_off.user_sgpr, occupied);
+            }
         }
         WgslBindingSource::LaneIndexedResourceHeap(h)
         | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
             if let Some(wb) = h.window_base {
                 record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_mask, occupied);
+                if let Some(idx_off) = wb.index_offset {
+                    mark_sgpr_if_user(idx_off.user_sgpr, occupied);
+                }
+            }
+        }
+        WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap: h,
+            cbv_index_offset,
+            ..
+        }
+        | WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+            heap: h,
+            cbv_index_offset,
+            ..
+        } => {
+            if let Some(wb) = h.window_base {
+                record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_mask, occupied);
+            }
+            record_cbv_ref_user_sgprs(cbv_index_offset.cbv, smem_rbw_mask, occupied);
+            if let Some(idx_off) = cbv_index_offset.index_offset {
+                mark_sgpr_if_user(idx_off.user_sgpr, occupied);
             }
         }
         WgslBindingSource::StaticSampler { .. }
@@ -506,6 +546,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     inst_storage_tex_keys: &BTreeMap<usize, ResourceKey>,
     inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
 ) -> Vec<(u8, u32)> {
     let mut seeded = Vec::new();
     if let Some(wg_base) = explicit_wg_base {
@@ -541,6 +582,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     let dispatch_keys = inst_storage_buf_dispatches
         .values()
         .chain(inst_storage_tex_dispatches.values())
+        .chain(inst_tex_dispatches.values())
         .flat_map(|d| match d {
             StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
             StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),

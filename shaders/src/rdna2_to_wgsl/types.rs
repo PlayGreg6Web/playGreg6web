@@ -671,10 +671,38 @@ pub enum WgslBindingSource {
     CbvIndexedResourceHeap(CbvIndexedHeapSource),
     /// SM 6.6 `SamplerDescriptorHeap[cb[byte_offset]]` (G62 / #482 / #1383).
     CbvIndexedSamplerHeap(CbvIndexedHeapSource),
+    /// SM 6.6 2-level CBV-to-CBV indexed `ResourceDescriptorHeap` (`cbv_index_offset`, #663, #2419).
+    /// Mutually exclusive with `heap.index_offset`; strictly max depth 1.
+    Cbv2IndexedResourceHeap {
+        heap: CbvIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
+    /// SM 6.6 2-level CBV-to-CBV indexed `SamplerDescriptorHeap` (`cbv_index_offset`, #663, #2419).
+    /// Mutually exclusive with `heap.index_offset`; strictly max depth 1.
+    Cbv2IndexedSamplerHeap {
+        heap: CbvIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
     /// SM 6.6 `ResourceDescriptorHeap[NonUniformResourceIndex(i)]` (G62 / S63 / #482 / #1394).
     LaneIndexedResourceHeap(LaneIndexedHeapSource),
     /// SM 6.6 `SamplerDescriptorHeap[NonUniformResourceIndex(i)]` (G62 / S63 / #482 / #1394).
     LaneIndexedSamplerHeap(LaneIndexedHeapSource),
+    /// SM 6.6 per-lane `ResourceDescriptorHeap` whose `window_base` uses 2-level CBV-to-CBV
+    /// indirection (`cbv_index_offset`, #663, #2419).
+    LaneIndexedResourceHeapWithCbvOffset {
+        heap: LaneIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
+    /// SM 6.6 per-lane `SamplerDescriptorHeap` whose `window_base` uses 2-level CBV-to-CBV
+    /// indirection (`cbv_index_offset`, #663, #2419).
+    LaneIndexedSamplerHeapWithCbvOffset {
+        heap: LaneIndexedHeapSource,
+        cbv_index_offset: CbvDwordSource,
+        cbv_index_stride: u32,
+    },
     /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
     RoPack,
     /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
@@ -877,6 +905,42 @@ pub(crate) fn write_wgsl_bindings_json(
                     }
                     out.push_str("}}");
                 }
+                WgslBindingSource::Cbv2IndexedResourceHeap {
+                    heap: h,
+                    cbv_index_offset,
+                    cbv_index_stride,
+                }
+                | WgslBindingSource::Cbv2IndexedSamplerHeap {
+                    heap: h,
+                    cbv_index_offset,
+                    cbv_index_stride,
+                } => {
+                    let key_name = if matches!(src, WgslBindingSource::Cbv2IndexedSamplerHeap { .. })
+                    {
+                        "cbv_indexed_sampler_heap"
+                    } else {
+                        "cbv_indexed_resource_heap"
+                    };
+                    let _ = write!(out, "{{\"{key_name}\": {{\"cbv\": ");
+                    write_cbv_ref_json(out, h.cbv);
+                    let _ = write!(
+                        out,
+                        ", \"byte_offset\": {}, \"shift\": {}",
+                        h.byte_offset, h.shift
+                    );
+                    if h.bit_offset != 0 {
+                        let _ = write!(out, ", \"bit_offset\": {}", h.bit_offset);
+                    }
+                    if h.mask != u32::MAX {
+                        let _ = write!(out, ", \"mask\": {}", h.mask);
+                    }
+                    if h.stride != 0 {
+                        let _ = write!(out, ", \"stride\": {}", h.stride);
+                    }
+                    out.push_str(", \"cbv_index_offset\": ");
+                    cbv_index_offset.write_cbv_index_offset_json(out, cbv_index_stride);
+                    out.push_str("}}");
+                }
                 WgslBindingSource::LaneIndexedResourceHeap(h)
                 | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
                     let key_name = if matches!(src, WgslBindingSource::LaneIndexedSamplerHeap(_)) {
@@ -909,6 +973,48 @@ pub(crate) fn write_wgsl_bindings_json(
                                 idx_off.user_sgpr, idx_off.stride
                             );
                         }
+                        out.push('}');
+                    }
+                    out.push_str("}}");
+                }
+                WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                    heap: h,
+                    cbv_index_offset,
+                    cbv_index_stride,
+                }
+                | WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                    heap: h,
+                    cbv_index_offset,
+                    cbv_index_stride,
+                } => {
+                    let key_name = if matches!(
+                        src,
+                        WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset { .. }
+                    ) {
+                        "lane_indexed_sampler_heap"
+                    } else {
+                        "lane_indexed_resource_heap"
+                    };
+                    let _ = write!(
+                        out,
+                        "{{\"{key_name}\": {{\"max_count\": {}, \"shift\": {}",
+                        h.max_count, h.shift
+                    );
+                    if h.stride != 0 {
+                        let _ = write!(out, ", \"stride\": {}", h.stride);
+                    }
+                    if let Some(base) = h.window_base {
+                        out.push_str(", \"window_base\": {\"cbv\": ");
+                        write_cbv_ref_json(out, base.cbv);
+                        let _ = write!(out, ", \"byte_offset\": {}", base.byte_offset);
+                        if base.bit_offset != 0 {
+                            let _ = write!(out, ", \"bit_offset\": {}", base.bit_offset);
+                        }
+                        if base.mask != u32::MAX {
+                            let _ = write!(out, ", \"mask\": {}", base.mask);
+                        }
+                        out.push_str(", \"cbv_index_offset\": ");
+                        cbv_index_offset.write_cbv_index_offset_json(out, cbv_index_stride);
                         out.push('}');
                     }
                     out.push_str("}}");

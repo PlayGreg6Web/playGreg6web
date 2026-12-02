@@ -1481,7 +1481,10 @@ pub(super) fn pack_over_limit_readonly_buffers(
     ub_cands.sort_unstable_by_key(|c| {
         let is_lane = matches!(
             bindings[c.b_idx].source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+            Some(
+                WgslBindingSource::LaneIndexedResourceHeap(_)
+                    | WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset { .. }
+            )
         );
         (is_lane, c.min_binding_size_bytes, Reverse(c.slot_key))
     });
@@ -1490,7 +1493,10 @@ pub(super) fn pack_over_limit_readonly_buffers(
     sb_cands.sort_unstable_by_key(|c| {
         let is_lane = matches!(
             bindings[c.b_idx].source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+            Some(
+                WgslBindingSource::LaneIndexedResourceHeap(_)
+                    | WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset { .. }
+            )
         );
         let is_not_cbv = !matches!(c.shape, PackedBufShape::CbvVec4Struct(_));
         (is_lane, is_not_cbv, c.min_binding_size_bytes, Reverse(c.slot_key))

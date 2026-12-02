@@ -24,7 +24,7 @@ use super::origin_lattice::{
 };
 use super::rodata_pool::{RodataPoolPlan, RodataPoolSpec, extract_rodata_pool_dwords};
 use super::scalar_root_constants::{
-    detect_vs_uses_instance_index, infer_scalar_root_const_blocks,
+    detect_vs_uses_instance_index, infer_scalar_root_const_blocks_with_tex_dispatches,
 };
 use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
 use super::types::*;
@@ -1009,14 +1009,7 @@ pub(super) fn plan_program(
                     let cbv_key = indirect_smem_cbv_keys
                         .get(&inst_idx)
                         .copied()
-                        .unwrap_or(CbvKey {
-                            base_sbase: *sbase,
-                            user_sgpr: None,
-                            table_offset: None,
-                            dynamic_heap: None,
-                            cbv_indexed_heap: None,
-                            lane_indexed_heap: None,
-                        });
+                        .unwrap_or(CbvKey::raw(*sbase));
                     let target_cbv_usage = if is_reachable {
                         &mut cbv_usage
                     } else {
@@ -1464,9 +1457,11 @@ pub(super) fn plan_program(
                             }
                         }
                     } else {
-                        if layout.is_load
-                            && let Some(dispatch) =
-                                desc_analysis.inst_tex_dispatches.get(&inst_idx)
+                        if let Some(dispatch) =
+                            desc_analysis.inst_tex_dispatches.get(&inst_idx).filter(|d| {
+                                layout.is_load
+                                    || matches!(d, StorageDispatch::TwoWayChoice { .. })
+                            })
                         {
                             let target_tex = if is_reachable {
                                 &mut tex_dims
@@ -1483,8 +1478,46 @@ pub(super) fn plan_program(
                                     .and_modify(|d| *d = d.merge(tex_dim))
                                     .or_insert(tex_dim);
                                 if is_reachable {
-                                    tex_has_load.insert(k);
-                                    tex_has_non_compare.insert(k);
+                                    if layout.is_load {
+                                        tex_has_load.insert(k);
+                                        tex_has_non_compare.insert(k);
+                                    } else if layout.compare_off.is_some() {
+                                        tex_has_compare.insert(k);
+                                    } else {
+                                        tex_has_non_compare.insert(k);
+                                    }
+                                }
+                            }
+                            if !layout.is_load {
+                                let skey = desc_analysis
+                                    .inst_samp_keys
+                                    .get(&inst_idx)
+                                    .copied()
+                                    .unwrap_or(ResourceKey::RawSlot(*ssamp));
+                                if is_reachable {
+                                    samp_rsrc_set.insert(skey);
+                                    if skey.to_source().is_none()
+                                        && let Some(&reason) = desc_analysis
+                                            .inst_samp_unresolved_reasons
+                                            .get(&inst_idx)
+                                    {
+                                        samp_unresolved_reasons
+                                            .entry(skey)
+                                            .and_modify(|cur| {
+                                                *cur = join_unresolved_reason(*cur, reason)
+                                            })
+                                            .or_insert(reason);
+                                    }
+                                    if layout.compare_off.is_some() {
+                                        samp_has_compare.insert(skey);
+                                        for &k in keys {
+                                            compare_tex_samp_pairs.insert((k, skey));
+                                        }
+                                    } else {
+                                        samp_has_non_compare.insert(skey);
+                                    }
+                                } else {
+                                    dead_samp_rsrc_set.insert(skey);
                                 }
                             }
                         } else {
@@ -2569,6 +2602,7 @@ pub(super) fn plan_program(
             &desc_analysis.inst_storage_tex_keys,
             &desc_analysis.inst_storage_buf_dispatches,
             &desc_analysis.inst_storage_tex_dispatches,
+            &desc_analysis.inst_tex_dispatches,
         )
     } else {
         Vec::new()
@@ -3055,7 +3089,7 @@ pub(super) fn plan_program(
         FragInputPlan::default()
     };
 
-    let scalar_root_const_blocks = infer_scalar_root_const_blocks(
+    let scalar_root_const_blocks = infer_scalar_root_const_blocks_with_tex_dispatches(
         active,
         stage,
         is_mesh,
@@ -3073,6 +3107,7 @@ pub(super) fn plan_program(
         &inst_storage_tex_keys,
         &inst_storage_buf_dispatches,
         &inst_storage_tex_dispatches,
+        &inst_tex_dispatches,
     );
     for block in &scalar_root_const_blocks {
         for &(reg, _) in &block.seeded_sgprs {

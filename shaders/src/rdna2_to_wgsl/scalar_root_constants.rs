@@ -497,6 +497,29 @@ fn classify_binding_source_sgprs(
                 mark_u64(idx_off.user_sgpr, user_limit, known_rc_mask);
             }
         }
+        WgslBindingSource::Cbv2IndexedResourceHeap {
+            heap: h,
+            cbv_index_offset,
+            ..
+        }
+        | WgslBindingSource::Cbv2IndexedSamplerHeap {
+            heap: h,
+            cbv_index_offset,
+            ..
+        } => {
+            *has_sm66_implicit_heap = true;
+            classify_cbv_ref_sgprs(h.cbv, user_limit, smem_rbw_mask, non_rc_mask, known_rc_mask);
+            classify_cbv_ref_sgprs(
+                cbv_index_offset.cbv,
+                user_limit,
+                smem_rbw_mask,
+                non_rc_mask,
+                known_rc_mask,
+            );
+            if let Some(idx_off) = cbv_index_offset.index_offset {
+                mark_u64(idx_off.user_sgpr, user_limit, known_rc_mask);
+            }
+        }
         WgslBindingSource::LaneIndexedResourceHeap(h)
         | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
             *has_sm66_implicit_heap = true;
@@ -511,6 +534,37 @@ fn classify_binding_source_sgprs(
                 if let Some(idx_off) = wb.index_offset {
                     mark_u64(idx_off.user_sgpr, user_limit, known_rc_mask);
                 }
+            }
+        }
+        WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap: h,
+            cbv_index_offset,
+            ..
+        }
+        | WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+            heap: h,
+            cbv_index_offset,
+            ..
+        } => {
+            *has_sm66_implicit_heap = true;
+            if let Some(wb) = h.window_base {
+                classify_cbv_ref_sgprs(
+                    wb.cbv,
+                    user_limit,
+                    smem_rbw_mask,
+                    non_rc_mask,
+                    known_rc_mask,
+                );
+            }
+            classify_cbv_ref_sgprs(
+                cbv_index_offset.cbv,
+                user_limit,
+                smem_rbw_mask,
+                non_rc_mask,
+                known_rc_mask,
+            );
+            if let Some(idx_off) = cbv_index_offset.index_offset {
+                mark_u64(idx_off.user_sgpr, user_limit, known_rc_mask);
             }
         }
         WgslBindingSource::StaticSampler { .. }
@@ -1690,6 +1744,7 @@ fn detect_fragment_prim_mask_sgpr(
 /// `WgslBindingSource::RootConstants { user_sgpr }` bindings and seeded in the entry-point
 /// prologue.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn infer_scalar_root_const_blocks(
     active: &[Rdna2Instruction],
     stage: ShaderStage,
@@ -1708,6 +1763,50 @@ pub(super) fn infer_scalar_root_const_blocks(
     inst_storage_tex_keys: &BTreeMap<usize, ResourceKey>,
     inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+) -> Vec<ScalarRootConstBlock> {
+    static EMPTY_DISPATCHES: BTreeMap<usize, StorageDispatch> = BTreeMap::new();
+    infer_scalar_root_const_blocks_with_tex_dispatches(
+        active,
+        stage,
+        is_mesh,
+        vsharp_fetch_insts,
+        rodata_smem_const_loads,
+        rodata_smem_pool_loads,
+        rodata_buf_loads,
+        vertex_storage_buf_insts,
+        smem_rbw_base_sgprs,
+        compute_seed_wg_sgprs,
+        cbv_sources,
+        inst_tex_keys,
+        inst_samp_keys,
+        inst_storage_buf_keys,
+        inst_storage_tex_keys,
+        inst_storage_buf_dispatches,
+        inst_storage_tex_dispatches,
+        &EMPTY_DISPATCHES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn infer_scalar_root_const_blocks_with_tex_dispatches(
+    active: &[Rdna2Instruction],
+    stage: ShaderStage,
+    is_mesh: bool,
+    vsharp_fetch_insts: &BTreeSet<usize>,
+    rodata_smem_const_loads: &BTreeMap<usize, Vec<u32>>,
+    rodata_smem_pool_loads: &BTreeMap<usize, usize>,
+    rodata_buf_loads: &BTreeMap<usize, usize>,
+    vertex_storage_buf_insts: &BTreeSet<usize>,
+    smem_rbw_base_sgprs: &BTreeSet<u8>,
+    compute_seed_wg_sgprs: &[(u8, u32)],
+    cbv_sources: &BTreeMap<CbvKey, WgslBindingSource>,
+    inst_tex_keys: &BTreeMap<usize, ResourceKey>,
+    inst_samp_keys: &BTreeMap<usize, ResourceKey>,
+    inst_storage_buf_keys: &BTreeMap<usize, ResourceKey>,
+    inst_storage_tex_keys: &BTreeMap<usize, ResourceKey>,
+    inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
 ) -> Vec<ScalarRootConstBlock> {
     if active.is_empty() {
         return Vec::new();
@@ -1753,6 +1852,7 @@ pub(super) fn infer_scalar_root_const_blocks(
     let dispatch_keys = inst_storage_buf_dispatches
         .values()
         .chain(inst_storage_tex_dispatches.values())
+        .chain(inst_tex_dispatches.values())
         .flat_map(|d| match d {
             StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
             StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),

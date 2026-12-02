@@ -88,8 +88,11 @@ fn is_intact_loaded_desc_word(origin: SgprOrigin) -> bool {
         SgprOrigin::TableDesc { .. }
             | SgprOrigin::DynamicHeapDesc { .. }
             | SgprOrigin::CbvIndexedHeapDesc { .. }
+            | SgprOrigin::Cbv2IndexedHeapDesc { .. }
             | SgprOrigin::LaneIndexedHeapDesc { .. }
+            | SgprOrigin::LaneIndexedHeapDescWithCbv2 { .. }
             | SgprOrigin::BoundedCbvIndexedHeapDesc { .. }
+            | SgprOrigin::CbvIndexedHeapDescChoice { .. }
             | SgprOrigin::VbDesc { .. }
             | SgprOrigin::PatchedDescWord { .. }
     )
@@ -133,10 +136,17 @@ pub(super) fn classify_unresolved_descriptor(
     let w0_reason = state.sgpr_reason(rsrc_sgpr);
 
     match resolved_origin {
-        SgprOrigin::DivergentDesc { .. } | SgprOrigin::TableDescChoice { .. } => {
-            UnresolvedReason::CfgJoinConflict
-        }
-        SgprOrigin::CbvDword { .. } | SgprOrigin::BoundedCbvDword { .. } => {
+        SgprOrigin::DivergentDesc { .. }
+        | SgprOrigin::TableDescChoice { .. }
+        | SgprOrigin::CbvDwordChoice { .. }
+        | SgprOrigin::ScaledCbvDwordChoice { .. }
+        | SgprOrigin::CbvIndexedHeapPtrChoice { .. }
+        | SgprOrigin::CbvIndexedHeapDescChoice { .. } => UnresolvedReason::CfgJoinConflict,
+        SgprOrigin::CbvDword { .. }
+        | SgprOrigin::Cbv2Dword { .. }
+        | SgprOrigin::ExeczCbvDword { .. }
+        | SgprOrigin::ExeczCbv2Dword { .. }
+        | SgprOrigin::BoundedCbvDword { .. } => {
             UnresolvedReason::DescriptorLoadedFromCbvOrBuffer
         }
         SgprOrigin::RawTableDesc { is_dynamic, .. } => {
@@ -149,14 +159,22 @@ pub(super) fn classify_unresolved_descriptor(
             }
         }
         SgprOrigin::ScaledCbvDword(_)
+        | SgprOrigin::Cbv2ByteOffset { .. }
+        | SgprOrigin::Cbv2Ptr { .. }
+        | SgprOrigin::ScaledCbv2Dword { .. }
+        | SgprOrigin::Cbv2IndexedHeapPtr { .. }
         | SgprOrigin::ScaledUserSgpr { .. }
         | SgprOrigin::LaneIndex { .. }
+        | SgprOrigin::LaneIndexWithCbv2 { .. }
         | SgprOrigin::ScaledLaneIndex(_)
+        | SgprOrigin::ScaledLaneIndexWithCbv2 { .. }
+        | SgprOrigin::UnshiftedOrShifted { .. }
         | SgprOrigin::BoundedByteOffset { .. }
         | SgprOrigin::BoundedScaledCbvDword { .. }
         | SgprOrigin::DynamicHeapPtr(_)
         | SgprOrigin::CbvIndexedHeapPtr(_)
         | SgprOrigin::LaneIndexedHeapPtr(_)
+        | SgprOrigin::LaneIndexedHeapPtrWithCbv2 { .. }
         | SgprOrigin::BoundedCbvIndexedHeapPtr { .. }
         | SgprOrigin::IndexedCbvPtr { .. } => {
             if w0_reason == UnresolvedReason::DescriptorLoadedFromCbvOrBuffer {
@@ -260,7 +278,9 @@ pub(super) fn classify_unresolved_descriptor(
         SgprOrigin::TableDesc { .. }
         | SgprOrigin::DynamicHeapDesc { .. }
         | SgprOrigin::CbvIndexedHeapDesc { .. }
+        | SgprOrigin::Cbv2IndexedHeapDesc { .. }
         | SgprOrigin::LaneIndexedHeapDesc { .. }
+        | SgprOrigin::LaneIndexedHeapDescWithCbv2 { .. }
         | SgprOrigin::BoundedCbvIndexedHeapDesc { .. } => UnresolvedReason::UnknownOrigin,
     }
 }

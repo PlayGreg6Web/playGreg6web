@@ -30,8 +30,8 @@ use naga::{
 };
 
 use crate::rdna2_to_wgsl::{
-    CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT, WgslBindingInfo,
-    WgslBindingSource,
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT,
+    WgslBindingInfo, WgslBindingSource,
 };
 use crate::reflect::{SidecarBinding, SidecarBindingKind, StageRoPack, StageStSpill};
 
@@ -610,6 +610,25 @@ pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIn
     h
 }
 
+/// Canonicalize a [`CbvDwordSource`] (shared between `window_base` and `cbv_index_offset`).
+const fn canonicalize_cbv_dword(mut d: CbvDwordSource) -> CbvDwordSource {
+    d.mask = canonicalize_shift_mask(d.bit_offset, d.mask);
+    if let Some(idx) = d.index_offset {
+        if idx.stride == 0 {
+            d.index_offset = None;
+        }
+    }
+    if let CbvRefSource::RootConstants { user_sgpr } = d.cbv {
+        if d.byte_offset > 0 && d.byte_offset.is_multiple_of(4) {
+            if let Some(shifted) = user_sgpr.checked_add(d.byte_offset / 4) {
+                d.cbv = CbvRefSource::RootConstants { user_sgpr: shifted };
+                d.byte_offset = 0;
+            }
+        }
+    }
+    d
+}
+
 /// Canonicalize a [`LaneIndexedHeapSource`] for alias comparison.
 ///
 /// Matches `runtime/gpu/stage_reflection.cpp`:
@@ -674,11 +693,47 @@ impl KnownTableSgprs {
                     self.insert_sgpr(user_sgpr);
                 }
             }
+            WgslBindingSource::Cbv2IndexedResourceHeap {
+                heap: h,
+                cbv_index_offset,
+                ..
+            }
+            | WgslBindingSource::Cbv2IndexedSamplerHeap {
+                heap: h,
+                cbv_index_offset,
+                ..
+            } => {
+                if let CbvRefSource::Table { user_sgpr, .. } = h.cbv {
+                    self.insert_sgpr(user_sgpr);
+                }
+                if let CbvRefSource::Table { user_sgpr, .. } = cbv_index_offset.cbv {
+                    self.insert_sgpr(user_sgpr);
+                }
+            }
             WgslBindingSource::LaneIndexedResourceHeap(h)
             | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
                 if let Some(wb) = h.window_base
                     && let CbvRefSource::Table { user_sgpr, .. } = wb.cbv
                 {
+                    self.insert_sgpr(user_sgpr);
+                }
+            }
+            WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                heap: h,
+                cbv_index_offset,
+                ..
+            }
+            | WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                heap: h,
+                cbv_index_offset,
+                ..
+            } => {
+                if let Some(wb) = h.window_base
+                    && let CbvRefSource::Table { user_sgpr, .. } = wb.cbv
+                {
+                    self.insert_sgpr(user_sgpr);
+                }
+                if let CbvRefSource::Table { user_sgpr, .. } = cbv_index_offset.cbv {
                     self.insert_sgpr(user_sgpr);
                 }
             }
@@ -780,6 +835,36 @@ fn canonicalize_binding_source_with(
             h.cbv = canonicalize_cbv_ref_with(h.cbv, is_table_sgpr);
             WgslBindingSource::CbvIndexedSamplerHeap(h)
         }
+        WgslBindingSource::Cbv2IndexedResourceHeap {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            let mut heap = canonicalize_cbv_indexed_heap(heap);
+            heap.cbv = canonicalize_cbv_ref_with(heap.cbv, is_table_sgpr);
+            let mut outer = canonicalize_cbv_dword(cbv_index_offset);
+            outer.cbv = canonicalize_cbv_ref_with(outer.cbv, is_table_sgpr);
+            WgslBindingSource::Cbv2IndexedResourceHeap {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride,
+            }
+        }
+        WgslBindingSource::Cbv2IndexedSamplerHeap {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            let mut heap = canonicalize_cbv_indexed_heap(heap);
+            heap.cbv = canonicalize_cbv_ref_with(heap.cbv, is_table_sgpr);
+            let mut outer = canonicalize_cbv_dword(cbv_index_offset);
+            outer.cbv = canonicalize_cbv_ref_with(outer.cbv, is_table_sgpr);
+            WgslBindingSource::Cbv2IndexedSamplerHeap {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride,
+            }
+        }
         WgslBindingSource::LaneIndexedResourceHeap(h) => {
             let mut h = canonicalize_lane_indexed_heap(h);
             if let Some(ref mut wb) = h.window_base {
@@ -793,6 +878,40 @@ fn canonicalize_binding_source_with(
                 wb.cbv = canonicalize_cbv_ref_with(wb.cbv, is_table_sgpr);
             }
             WgslBindingSource::LaneIndexedSamplerHeap(h)
+        }
+        WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            let mut heap = canonicalize_lane_indexed_heap(heap);
+            if let Some(ref mut wb) = heap.window_base {
+                wb.cbv = canonicalize_cbv_ref_with(wb.cbv, is_table_sgpr);
+            }
+            let mut outer = canonicalize_cbv_dword(cbv_index_offset);
+            outer.cbv = canonicalize_cbv_ref_with(outer.cbv, is_table_sgpr);
+            WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride,
+            }
+        }
+        WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            let mut heap = canonicalize_lane_indexed_heap(heap);
+            if let Some(ref mut wb) = heap.window_base {
+                wb.cbv = canonicalize_cbv_ref_with(wb.cbv, is_table_sgpr);
+            }
+            let mut outer = canonicalize_cbv_dword(cbv_index_offset);
+            outer.cbv = canonicalize_cbv_ref_with(outer.cbv, is_table_sgpr);
+            WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride,
+            }
         }
         other => other,
     }
@@ -813,6 +932,14 @@ fn merge_lane_max_count(
         | (
             Some(WgslBindingSource::LaneIndexedSamplerHeap(p)),
             Some(WgslBindingSource::LaneIndexedSamplerHeap(d)),
+        )
+        | (
+            Some(WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset { heap: p, .. }),
+            Some(WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset { heap: d, .. }),
+        )
+        | (
+            Some(WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset { heap: p, .. }),
+            Some(WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset { heap: d, .. }),
         ) => {
             p.max_count = p.max_count.max(d.max_count);
         }
@@ -876,6 +1003,30 @@ fn dedup_alias_source(
             h.max_count = 0;
             WgslBindingSource::LaneIndexedSamplerHeap(h)
         }
+        WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            mut heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            heap.max_count = 0;
+            WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            }
+        }
+        WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+            mut heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            heap.max_count = 0;
+            WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+                heap,
+                cbv_index_offset,
+                cbv_index_stride,
+            }
+        }
         other => other,
     }
 }
@@ -919,11 +1070,47 @@ pub fn insert_known_table_sgpr(src: WgslBindingSource, set: &mut BTreeSet<u32>) 
                 set.insert(user_sgpr);
             }
         }
+        WgslBindingSource::Cbv2IndexedResourceHeap {
+            heap: h,
+            cbv_index_offset,
+            ..
+        }
+        | WgslBindingSource::Cbv2IndexedSamplerHeap {
+            heap: h,
+            cbv_index_offset,
+            ..
+        } => {
+            if let CbvRefSource::Table { user_sgpr, .. } = h.cbv {
+                set.insert(user_sgpr);
+            }
+            if let CbvRefSource::Table { user_sgpr, .. } = cbv_index_offset.cbv {
+                set.insert(user_sgpr);
+            }
+        }
         WgslBindingSource::LaneIndexedResourceHeap(h)
         | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
             if let Some(wb) = h.window_base
                 && let CbvRefSource::Table { user_sgpr, .. } = wb.cbv
             {
+                set.insert(user_sgpr);
+            }
+        }
+        WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap: h,
+            cbv_index_offset,
+            ..
+        }
+        | WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset {
+            heap: h,
+            cbv_index_offset,
+            ..
+        } => {
+            if let Some(wb) = h.window_base
+                && let CbvRefSource::Table { user_sgpr, .. } = wb.cbv
+            {
+                set.insert(user_sgpr);
+            }
+            if let CbvRefSource::Table { user_sgpr, .. } = cbv_index_offset.cbv {
                 set.insert(user_sgpr);
             }
         }

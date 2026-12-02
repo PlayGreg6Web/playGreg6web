@@ -25,6 +25,7 @@ mod isa_helpers;
 mod mem_buffer_lds;
 mod mem_image_exp;
 mod origin_analysis;
+mod origin_analysis_cbv2;
 mod origin_lattice;
 mod plan;
 mod rectlist_expand;
