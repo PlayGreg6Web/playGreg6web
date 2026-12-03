@@ -5048,6 +5048,23 @@
           }
         }
         if (!allShadersReady) {
+          // #2419: building an earlier pipeline of this batch can LRU-evict a shader this one
+          // needs; eviction re-arms it as lazy/pending ranged. Re-queue instead of dropping the
+          // pipeline (it would never be rebuilt: draws then hit "render pipeline N not found").
+          let requeue = false;
+          for (let j = 0; j < rec.shaderIds.length; j += 1) {
+            const sid = rec.shaderIds[j];
+            const entry = processor.shaderModules.get(sid);
+            if (entry && entry.lazyRanged) {
+              processor._triggerLazyRangedShaderResolve(sid, entry);
+            }
+            if (processor._isRangedShaderPending(sid)) {
+              requeue = true;
+            }
+          }
+          if (requeue) {
+            processor._pendingRangedPipelines.set(rec.id, rec);
+          }
           continue;
         }
         const view = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);

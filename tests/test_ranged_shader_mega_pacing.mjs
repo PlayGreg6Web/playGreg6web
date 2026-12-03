@@ -259,3 +259,54 @@ test('promoting a pending ranged compute pipeline prioritizes its shader and aut
   assert.deepEqual(promotedCalls, [{ id: 777, kind: 'compute' }]);
   proc.destroy();
 });
+
+test('a ranged pipeline whose shader is LRU-evicted while its batch builds is re-queued, not dropped', () => {
+  const device = createMockDevice();
+  const proc = new WgpuCommandProcessor(device, createMockCtx(), {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+  });
+  const rec = (id, shaderIds) => ({
+    id,
+    kind: 'render2',
+    opcode: 24, // CREATE_RENDER_PIPELINE2
+    shaderIds,
+    payload: new Uint8Array(392),
+    deviceGeneration: proc._deviceGeneration,
+    deferredOnly: true,
+    hadReadyShader: false,
+  });
+  proc._pendingRangedPipelines.set(900, rec(900, [601]));
+  proc._pendingRangedPipelines.set(901, rec(901, [601, 602]));
+  proc.shaderModules.set(601, { module: {}, pendingRanged: false });
+  const shared = { module: {}, pendingRanged: false };
+  proc.shaderModules.set(602, shared);
+
+  const built = [];
+  const triggered = [];
+  proc._dispatchExtensionPacket = (opcode, view) => {
+    built.push(built.length === 0 ? 900 : 901);
+    if (built.length === 1) {
+      // Building 900 evicts 602 from the shader module LRU, which re-arms it as lazy ranged.
+      shared.module = null;
+      shared.pendingRanged = true;
+      shared.lazyRanged = { stage: 'fragment' };
+    }
+  };
+  proc._triggerLazyRangedShaderResolve = (id, entry) => {
+    triggered.push(id);
+    entry.lazyRanged = null;
+  };
+
+  proc._onRangedShaderSettled(601, true);
+  assert.deepEqual(built, [900]);
+  assert.deepEqual(triggered, [602]);
+  assert.ok(proc._pendingRangedPipelines.has(901), 'pipeline 901 waits for the re-fetched shader');
+
+  shared.module = {};
+  shared.pendingRanged = false;
+  proc._onRangedShaderSettled(602, true);
+  assert.deepEqual(built, [900, 901]);
+  assert.equal(proc._pendingRangedPipelines.has(901), false);
+  proc.destroy();
+});
