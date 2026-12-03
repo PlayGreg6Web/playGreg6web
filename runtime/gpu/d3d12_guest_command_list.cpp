@@ -12,6 +12,7 @@
 #include <span>
 #include <unordered_set>
 
+#include "gpu/indirect_writer_trace.h"
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/bind_group_trace.h"
 #include "gpu/binding_fallbacks.h"
@@ -2973,6 +2974,18 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
     // Zero-byte copy is a valid D3D12 no-op.
     if (bytes == 0) {
         return;
+    }
+    if (writer_trace::global().enabled()) [[unlikely]] {
+        writer_trace::Write w;  // #2419: a copy into an ExecuteIndirect argument buffer (indirect_writer_trace.h)
+        w.resource_id = dst->id();
+        w.offset = dst_offset;
+        w.bytes = bytes;
+        const uint64_t base = device_->state_bridge().buffer_gpu_va(dst->id());
+        w.va = base != 0 ? base + dst_offset : 0;
+        w.shader = src->id();  // the copy source's resource id
+        w.kind = writer_trace::WriteKind::Copy;
+        w.emitted = src->cpu_address() != 0;  // GPU-only sources have no packet into a GPU buffer
+        writer_trace::global().note_write(w);
     }
     if (src->cpu_address() == 0 && dst->cpu_address() != 0) {
         // G66: GPU memory into CPU-visible memory (a readback heap): read back.

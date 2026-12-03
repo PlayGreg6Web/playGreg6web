@@ -70,6 +70,10 @@ namespace playgta6::gpu {
 struct PrewarmPipelineDesc;  // prewarm_pipeline_desc.h
 }
 
+namespace playgta6::gpu::writer_trace {
+struct WriterSample;
+}  // namespace playgta6::gpu::writer_trace
+
 namespace playgta6::gpu::bridge {
 
 namespace pso = playgta6::gpu::pso;
@@ -1954,6 +1958,13 @@ private:
         std::vector<uint32_t> heap_offsets;
         uint32_t null_write_entries = 0;  // writable storage bindings of the group bound null
         std::vector<WrittenTexture> written;  // textures a writable storage view of the group names
+        // #2419 writer trace only (indirect_writer_trace.h): writable storage buffer bindings.
+        struct WrittenBuffer {
+            uint32_t id = 0;
+            uint64_t offset = 0;
+            uint64_t bytes = 0;
+        };
+        std::vector<WrittenBuffer> written_buffers;
         // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
         // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
         // of its own (MemoryBindGroup::set_offsets).
@@ -2244,6 +2255,13 @@ private:
     std::unordered_set<uint32_t> null_storage_pipelines_;  // compute pipelines already counted
     // True (and counted) when a bound group has a null writable storage binding: the dispatch is dropped.
     bool drop_null_storage_dispatch(uint32_t pipeline_id);
+    // #2419 writer trace (indirect_writer_trace.h, opt-in): the bound compute groups' writable
+    // storage buffers of a dispatch of `state` (emitted or dropped), and an ExecuteIndirect's record
+    // read back before its clamp pass.
+    void trace_compute_writes(const ComputePipelineState* state, bool indirect, bool emitted);
+    void trace_writer_after();  // the "after" read-backs of the writer samples trace_compute_writes began
+    void trace_indirect_sample(const IndirectExecution& e);
+    std::vector<writer_trace::WriterSample*> pending_writer_samples_;
     // BridgeOptions::slot_trace_keys: set by prepare_render_draw for a traced draw; trace_slots logs
     // one bind group of it and keeps its table slots, compared again at refresh_memory_bind_groups.
     struct SlotTrace {

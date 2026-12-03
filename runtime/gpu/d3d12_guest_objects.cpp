@@ -20,6 +20,7 @@
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
+#include "gpu/indirect_writer_trace.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
 #include "os/win32_sync.h"
@@ -2220,6 +2221,9 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 uint64_t reloc_offset = 0;
                 if (device_.relocate_storage_buffer(b.base, byte_size, &reloc_id, &reloc_offset,
                                                     require_zero_offset)) {
+                    if (writer_trace::global().enabled()) {
+                        writer_trace::global().note_relocation(reloc_id, reloc_offset, b.base, byte_size);
+                    }
                     v = d3d::ViewDescriptor{};
                     v.kind = range == d3d::DescriptorRangeType::Uav ? d3d::DescriptorKind::Uav
                                                                     : d3d::DescriptorKind::Srv;

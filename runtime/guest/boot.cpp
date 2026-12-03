@@ -39,6 +39,7 @@
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/frame_breakdown.h"
+#include "gpu/indirect_writer_trace.h"
 #include "os/host_memory.h"
 #include "os/host_sleep.h"
 #include "os/runtime_thread_counter.h"
@@ -5001,6 +5002,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "readback_guard_ms", u32)) {
         config.readback_guard_ms = u32;
     }
+    if (json_uint32(json, "indirect_writer_trace", u32)) {
+        config.indirect_writer_trace = u32;
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5497,6 +5501,15 @@ BootResult run_boot(const BootConfig& config) {
         gpu::readback_guard::Options guard_options;
         guard_options.quarantine_ms = guard_ms;
         gpu::readback_guard::global().configure(guard_options, [](const std::string& line) { os::log(line); });
+    }
+    {
+        uint32_t samples = config.indirect_writer_trace;
+        if (const char* v = std::getenv("PG6_INDIRECT_WRITER_TRACE"); samples == 0 && v != nullptr) {
+            samples = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        }
+        if (samples != 0) {
+            gpu::writer_trace::global().configure(samples, [](const std::string& line) { os::log(line); });
+        }
     }
     if (config.wait_profile_ms != 0) {
         os::win32::wait_profile_keep_windows(config.wait_profile_ms);

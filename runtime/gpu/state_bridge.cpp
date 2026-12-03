@@ -15,6 +15,7 @@
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gfx10_descriptors.h"
+#include "gpu/indirect_writer_trace.h"
 
 namespace playgta6::gpu::bridge {
 
@@ -8143,6 +8144,23 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         BoundGroup& b = (*bound)[g];
         b.null_write_entries = cached != nullptr ? cached->null_write_entries : 0u;
         b.written.clear();
+        b.written_buffers.clear();
+        if (bind_point == d3d::BindPoint::Compute && cached != nullptr && writer_trace::global().enabled()) {
+            for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
+                const GpuBindGroupLayoutEntry& le = group.entries[i];
+                const d3d::BindGroupEntry& ce = cached->entries[i];
+                if (le.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
+                    le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage) &&
+                    ce.kind == d3d::BindResourceKind::Buffer && ce.resource_id != 0) {
+                    uint64_t bytes = ce.size;
+                    if (bytes == 0) {
+                        const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
+                        bytes = allocated > ce.offset ? allocated - ce.offset : 0;
+                    }
+                    b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
+                }
+            }
+        }
         if (bind_point == d3d::BindPoint::Compute && cached != nullptr) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
@@ -9244,6 +9262,34 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
     return true;
 }
 
+void CommandListBridge::trace_indirect_sample(const IndirectExecution& e) {
+    writer_trace::Trace& trace = writer_trace::global();
+    if (device_.options().present_count) {
+        trace.set_present_count(device_.options().present_count);
+    }
+    trace.poll();
+    // Type 105 is a dispatch record run with a compute PSO bound; mesh commands are type 10.
+    const uint32_t type = e.kind == IndirectKind::DispatchMesh ? 10u
+                          : e.kind == IndirectKind::Dispatch   ? 105u
+                          : e.kind == IndirectKind::DrawIndexed ? 1u
+                                                                : 0u;
+    const uint64_t args_offset = e.args_offset + uint64_t{e.work_word} * 4u;
+    const uint64_t base = device_.buffer_gpu_va(e.args_buffer);
+    const uint64_t shader = e.kind == IndirectKind::Dispatch && compute_pso_ != nullptr ? compute_pso_->key_.cs_shader : 0;
+    writer_trace::Sample* s = trace.begin_sample(type, e.args_buffer, args_offset, base != 0 ? base + args_offset : 0, shader);
+    if (s == nullptr) {
+        return;
+    }
+    GpuReadbackBufferPayload rb{};
+    rb.seq = 1;
+    rb.buffer_id = e.args_buffer;
+    rb.src_offset = args_offset;
+    rb.size = 12;
+    rb.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s->words));
+    rb.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&s->done[0]));
+    Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), e.args_buffer);
+}
+
 bool CommandListBridge::drop_null_storage_dispatch(uint32_t pipeline_id) {
     if (!device_.options().drop_null_storage_dispatch) {
         return false;
@@ -9350,6 +9396,57 @@ void emit_compute_redirects_out(const RedirectVec& active,
 
 }  // namespace
 
+void CommandListBridge::trace_compute_writes(const ComputePipelineState* state, bool indirect, bool emitted) {
+    writer_trace::Trace& trace = writer_trace::global();
+    if (!trace.enabled() || state == nullptr) {
+        return;
+    }
+    for (const BoundGroup& b : compute_groups_) {
+        for (const BoundGroup::WrittenBuffer& w : b.written_buffers) {
+            writer_trace::Write rec;
+            rec.resource_id = w.id;
+            rec.offset = w.offset;
+            rec.bytes = w.bytes;
+            const uint64_t base = device_.buffer_gpu_va(w.id);
+            rec.va = base != 0 ? base + w.offset : 0;
+            rec.shader = state->key_.cs_shader;
+            rec.kind = indirect ? writer_trace::WriteKind::DispatchIndirect : writer_trace::WriteKind::Dispatch;
+            rec.emitted = emitted;
+            trace.note_write(rec);
+            writer_trace::WriterSample* ws =
+                emitted ? trace.begin_writer_sample(w.id, w.offset, w.bytes, rec.shader, indirect) : nullptr;
+            if (ws != nullptr) {
+                GpuReadbackBufferPayload rb{};
+                rb.seq = 1;
+                rb.buffer_id = w.id;
+                rb.src_offset = w.offset;
+                rb.size = ws->bytes;
+                rb.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws->before));
+                rb.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ws->done_before[0]));
+                Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), w.id);
+                pending_writer_samples_.push_back(ws);
+            }
+        }
+    }
+    if (!pending_writer_samples_.empty()) {  // the read-back may split the pass: set the stage again
+        rebind_compute_pipeline_and_groups(encoder_, state->pipeline_id_, compute_groups_);
+    }
+}
+
+void CommandListBridge::trace_writer_after() {
+    for (writer_trace::WriterSample* ws : pending_writer_samples_) {
+        GpuReadbackBufferPayload rb{};
+        rb.seq = 1;
+        rb.buffer_id = ws->resource_id;
+        rb.src_offset = ws->offset;
+        rb.size = ws->bytes;
+        rb.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws->after));
+        rb.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ws->done_after[0]));
+        Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), ws->resource_id);
+    }
+    pending_writer_samples_.clear();
+}
+
 void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
                                  uint32_t thread_group_count_y,
                                  uint32_t thread_group_count_z) {
@@ -9362,8 +9459,10 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
     }
     if (drop_null_storage_dispatch(state->pipeline_id_)) {
         pending_st_spill_active_ = false;
+        trace_compute_writes(state, false, false);
         return;
     }
+    trace_compute_writes(state, false, true);
     // #482: storage bindings redirected to an intermediate texture. Dispatches in one compute pass
     // are separate usage scopes, so the conversions run as dispatches around the stage's.
     std::vector<StorageRedirect> active;
@@ -9380,6 +9479,9 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
     }
     encoder_.dispatch_compute(thread_group_count_x, thread_group_count_y, thread_group_count_z);
     ++stats_.dispatches;
+    if (!pending_writer_samples_.empty()) {
+        trace_writer_after();
+    }
     record_compute_written_textures(compute_groups_, &dispatch_written_);
     flush_st_spill();
     if (state->layout_ != nullptr && state->layout_->rt_arena && !state->layout_->rt_address_sources.empty()) {
@@ -9585,6 +9687,9 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         return skip(IndirectSkipReason::BridgeConstantsEmitFailed);
     }
     const bool rect_list_expand = e.kind == IndirectKind::Draw && is_rect_list_expanded_draw();
+    if (writer_trace::global().enabled()) {
+        trace_indirect_sample(e);
+    }
     emit_indirect_clamp(e, count, &ring, &base, rect_list_expand);
     if (e.kind == IndirectKind::DispatchMesh) {
         // Per command: the mesh stage as compute (dispatch record), then the draw over its output.
@@ -9626,8 +9731,10 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             if (drop_null_storage_dispatch(prepared_compute_state->pipeline_id_)) {
                 pending_st_spill_active_ = false;
                 prepare_failure = IndirectSkipReason::BridgeNullStorage;
+                trace_compute_writes(prepared_compute_state, true, false);
                 return false;
             }
+            trace_compute_writes(prepared_compute_state, true, true);
             // #482: storage bindings redirected to an intermediate texture (format conversion,
             // renderable color fallback, or depth/stencil twin). Copy in before DispatchIndirect
             // — including WriteOnly redirects, because GPU-driven indirect workgroup counts may be
@@ -9653,6 +9760,9 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         return true;
     };
     const auto finish_compute_dispatch = [&]() {
+        if (!pending_writer_samples_.empty()) {
+            trace_writer_after();
+        }
         record_compute_written_textures(compute_groups_, &dispatch_written_);
         flush_st_spill();
         if (prepared_compute_state != nullptr && prepared_compute_state->layout_ != nullptr &&

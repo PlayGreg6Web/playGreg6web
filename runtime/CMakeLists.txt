@@ -101,6 +101,7 @@ add_library(playgta6_core STATIC
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
     gpu/indirect_skip_table.cpp
+    gpu/indirect_writer_trace.cpp
     gpu/binding_fallbacks.cpp
     gpu/browser_diag_json.cpp
     gpu/rt_arena.cpp
@@ -443,6 +444,10 @@ else()
     add_executable(test_gpu_time ../tests/test_gpu_time.cpp)
     target_link_libraries(test_gpu_time PRIVATE playgta6_core)
     add_test(NAME test_gpu_time COMMAND test_gpu_time)
+
+    add_executable(test_indirect_writer_trace ../tests/test_indirect_writer_trace.cpp)
+    target_link_libraries(test_indirect_writer_trace PRIVATE playgta6_core)
+    add_test(NAME test_indirect_writer_trace COMMAND test_indirect_writer_trace)
 
     add_executable(test_gpu_va_watch ../tests/test_gpu_va_watch.cpp)
     target_link_libraries(test_gpu_va_watch PRIVATE playgta6_core)

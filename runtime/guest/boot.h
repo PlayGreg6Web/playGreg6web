@@ -542,6 +542,10 @@ struct BootConfig {
     // canaries, poison on release, logs out-of-order completions and late writes). 0 = off (default);
     // env PG6_READBACK_GUARD_MS sets it where no boot option does.
     uint32_t readback_guard_ms = 0;
+    // #2419 debug: ExecuteIndirect argument writer trace (gpu/indirect_writer_trace.h): N sampled
+    // commands get their record read back and classified against the writable bindings before
+    // them, logged as [i105w]. 0 = off (default); env PG6_INDIRECT_WRITER_TRACE where no option does.
+    uint32_t indirect_writer_trace = 0;
     // O36: runtime switches mirroring the playgta6_boot harness flags (A/B runs of a browser
     // regression without a rebuild). All on by default, except the fence publish lag (#663): queue
     // fence values publish at issue unless it is on; its frames / cap apply only then.

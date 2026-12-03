@@ -25,6 +25,7 @@
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/indirect_skip_table.h"
+#include "gpu/indirect_writer_trace.h"
 #include "gpu/present_pacing.h"
 #include "guest/boot.h"
 #include "os/os_shim.h"
@@ -1880,6 +1881,9 @@ void Device::view_at_address(bool uav, uint64_t resource_desc, const d3d::ViewDe
             uint64_t reloc_offset = 0;
             if (relocate_storage_buffer(view_va, byte_size, &reloc_id, &reloc_offset, require_zero_offset) &&
                 (elem == 0 || reloc_offset % elem == 0)) {
+                if (writer_trace::global().enabled()) {
+                    writer_trace::global().note_relocation(reloc_id, reloc_offset, view_va, byte_size);
+                }
                 id = reloc_id;
                 vd.first_element = elem != 0 ? reloc_offset / elem : uint64_t{0};
             } else if (resolved) {
