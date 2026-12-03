@@ -11,6 +11,79 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Changed Tracks
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      runtime: ${{ steps.filter.outputs.runtime }}
+      web_or_py: ${{ steps.filter.outputs.web_or_py }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: Classify changed files into CI tracks
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust="false"
+          runtime="false"
+          web_or_py="false"
+
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            rust="true"
+            runtime="true"
+            web_or_py="true"
+            echo "Non-PR event (${{ github.event_name }}): running all tracks."
+          else
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              FILES=$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD)
+            else
+              echo "HEAD is not a PR merge commit; falling back to running all tracks."
+              rust="true"
+              runtime="true"
+              web_or_py="true"
+              FILES=""
+            fi
+
+            count=0
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              count=$((count + 1))
+              case "$f" in
+                .github/workflows/*)
+                  rust="true"
+                  runtime="true"
+                  web_or_py="true"
+                  ;;
+              esac
+              case "$f" in
+                recomp/*|shaders/*|tools/*|Cargo.*|tests/fixtures/*|.github/workflows/*)
+                  rust="true"
+                  ;;
+              esac
+              case "$f" in
+                runtime/*|tests/*.cpp|tests/*.h|tests/native_exec_warp_smoke.py|tests/fixtures/*|tests/data/*|tools/wasm_test_support/*|tools/check_wasm_exports.py|tools/minidump_stack.py|tools/native_replay_compare.py|third_party/*|.github/workflows/*)
+                  runtime="true"
+                  ;;
+              esac
+              case "$f" in
+                web/*|server/*|tools/*|tests/*|docs/*|AGENTS.md|CLAUDE.md|GEMINI.md|README.md|CONTRIBUTING.md|runtime/abi/*|.github/workflows/*)
+                  web_or_py="true"
+                  ;;
+              esac
+            done <<< "$FILES"
+            echo "Classified ${count} changed file(s): rust=${rust}, runtime=${runtime}, web_or_py=${web_or_py}"
+          fi
+
+          {
+            echo "rust=${rust}"
+            echo "runtime=${runtime}"
+            echo "web_or_py=${web_or_py}"
+          } >> "$GITHUB_OUTPUT"
+
   hygiene:
     name: No Game Files Guard
     runs-on: ubuntu-latest
@@ -41,38 +114,64 @@ jobs:
 
   rust:
     name: Rust Pipelines (recomp, shaders, tools)
+    needs: changes
     runs-on: ubuntu-latest
     steps:
+      - name: Skip (no files changed in rust track)
+        if: needs.changes.outputs.rust != 'true'
+        run: echo "Skipped: no files changed in this track"
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.rust == 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.changes.outputs.rust == 'true'
+      - uses: taiki-e/install-action@nextest
+        if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.rust == 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Report LLVM tools (which llc/opt the recompiler will use)
+        if: needs.changes.outputs.rust == 'true'
         run: |
           which -a llc opt clang || true
           clang --version || true
           readlink -f /usr/bin/clang || true
           ls /usr/lib | grep -i llvm || true
-      - run: cargo test --workspace
+      - name: Run Rust workspace tests (nextest + doc tests)
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          cargo test --workspace --doc
 
   runtime-cpp:
     name: C++ Runtime ABI Tests
+    needs: changes
     runs-on: ubuntu-latest
     steps:
+      - name: Skip (no files changed in runtime track)
+        if: needs.changes.outputs.runtime != 'true'
+        run: echo "Skipped: no files changed in this track"
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.runtime == 'true'
       - uses: hendrikmuhs/ccache-action@v1.2
+        if: needs.changes.outputs.runtime == 'true'
         with:
           key: runtime-cpp
           save: ${{ github.ref == 'refs/heads/main' }}
-      - run: |
+      - name: Configure, build, and test C++ runtime
+        if: needs.changes.outputs.runtime == 'true'
+        run: |
           cmake -S runtime -B runtime/build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build runtime/build-host --parallel
           ctest --test-dir runtime/build-host --output-on-failure --parallel 4
 
   runtime-wasm64:
     name: Wasm64 Runtime Build (Emscripten)
+    needs: changes
+    if: needs.changes.outputs.runtime == 'true'
     runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: string:emsdk-7.0.1
     steps:
       - uses: actions/checkout@v4
       - uses: mymindstorm/setup-emsdk@v14
@@ -84,8 +183,6 @@ jobs:
           key: runtime-wasm64
           save: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure and build Wasm64 PIC playgta6_core
-        env:
-          CCACHE_COMPILERCHECK: string:emsdk-7.0.1
         run: |
           emcc --version
           emcmake cmake -S runtime -B runtime/build-wasm64 -G Ninja \
@@ -98,18 +195,30 @@ jobs:
       - name: Compile wasm_boot/main (PIC + wasm-exceptions) and verify Wasm64 link + ABI
         run: |
           mkdir -p runtime/build-wasm64/smoke
-          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+          pids=()
+          ccache em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
             -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -Iruntime \
-            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_linked.o
-          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_linked.o &
+          pids+=($!)
+          ccache em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
             -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -DPG6_BOOT_PROGRAM=1 -Iruntime \
-            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_program.o
-          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_program.o &
+          pids+=($!)
+          ccache em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
             -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -Iruntime \
-            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_linked.o
-          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_linked.o &
+          pids+=($!)
+          ccache em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
             -O2 -fPIC -fwasm-exceptions -Iruntime \
-            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_standalone.o
+            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_standalone.o &
+          pids+=($!)
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
           em++ runtime/build-wasm64/smoke/main_standalone.o \
             -Wl,--whole-archive runtime/build-wasm64/libplaygta6_core.a -Wl,--no-whole-archive \
             runtime/build-wasm64/_deps/opus-build/libopus.a \
@@ -139,33 +248,78 @@ jobs:
 
   native-executor-windows:
     name: Native Executor Build (Dawn, Windows)
+    needs: changes
+    if: needs.changes.outputs.runtime == 'true'
     runs-on: windows-latest
     env:
       # The runner has no GPU: every executor the tests create uses Dawn's WARP software adapter, explicitly.
       PG6_FORCE_WARP: "1"
+      SCCACHE_DIR: ${{ runner.temp }}/sccache
+      SCCACHE_CACHE_SIZE: "2G"
     steps:
       - uses: actions/checkout@v4
       - name: Check HTTP range cache replacement on Windows
         env:
           PG6_TEST_REQUIRE_FILE_ID: "1"
         run: python -m unittest tests.test_serve_local.TestServeLocalRangeFastpath.test_same_size_same_mtime_replacement_invalidates_cached_range tests.test_serve_local.TestServeLocalRangeFastpath.test_replaced_file_does_not_mix_old_and_new_pooled_readers tests.test_serve_local.TestServeLocalRangeFastpath.test_windows_ctime_disagreement_does_not_change_validator
+      - name: Set up MSVC developer environment (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Restore sccache
+        id: sccache-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-windows-${{ github.sha }}
+          restore-keys: |
+            sccache-windows-
       - name: Cache pinned Dawn + DXC prebuilts
         uses: actions/cache@v4
         with:
           path: .fc-cache
-          key: fc-dawn-7435fd87c506-dxc-1.9.2609-${{ github.event.repository.name }}
-      - name: Configure (PLAYGTA6_NATIVE_EXECUTOR=ON)
-        # The VS generator compiles one target's sources serially unless cl gets /MP (--parallel only fans out
-        # across targets): playgta6_core's ~70 TUs were a ~3 min serial stretch the other targets waited on.
-        env:
-          CXXFLAGS: /MP
-        run: cmake -S runtime -B build-native-exec -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_NATIVE_EXECUTOR=ON "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache"
+          key: fc-dawn-7435fd87c506-dxc-1.9.2609-ninja-${{ github.event.repository.name }}
+      - name: Configure (PLAYGTA6_NATIVE_EXECUTOR=ON, Ninja + sccache)
+        run: |
+          ninja --version
+          sccache --version
+          $cmakeArgs = @(
+            '-S', 'runtime',
+            '-B', 'build-native-exec',
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_C_COMPILER=cl',
+            '-DCMAKE_CXX_COMPILER=cl',
+            '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache',
+            '-DCMAKE_POLICY_DEFAULT_CMP0141=NEW',
+            '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded',
+            '-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON',
+            '-DPLAYGTA6_NATIVE_EXECUTOR=ON',
+            "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache"
+          )
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build everything (boot harness, executor, and all runtime unit tests)
-        run: cmake --build build-native-exec --config Release --parallel
+        run: cmake --build build-native-exec --parallel
+      - name: Show sccache stats and stop server
+        if: always()
+        run: |
+          try { sccache --show-stats } catch {}
+          try { sccache --stop-server } catch {}
+          $global:LASTEXITCODE = 0
+      - name: Save sccache (main only)
+        if: github.ref == 'refs/heads/main' && steps.sccache-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-windows-${{ github.sha }}
       # The Linux job skips every Windows-only branch (lazy commit, write tracking, the D3D12 export
       # surface, minidumps); the full suite runs here against the same build. GPU tests skip without an adapter.
       - name: Run all runtime unit tests (Windows paths) and executor tests
-        run: ctest --test-dir build-native-exec -C Release --output-on-failure --parallel 4 --timeout 300 -E "test_native_exec_(warp_correctness|gpu_stall|thread_budget)"
+        run: ctest --test-dir build-native-exec --output-on-failure --parallel 4 --timeout 300 -E "test_native_exec_(warp_correctness|gpu_stall|thread_budget)"
       # The WARP executor suites run one at a time (the stall watch is timing based) and a skip fails the step: they are the
       # regression net for the executor (pass splits, submit cuts, replay/join, alias sharing, byte-exact vs a CPU model;
       # GPU stall stop + recover; host thread budget under --browser-profile). This job is not a required check; making it one is a repository setting.
@@ -173,24 +327,35 @@ jobs:
         env:
           PG6_RUN_GPU_STALL_E2E: "1"
         run: |
-          ctest --test-dir build-native-exec -C Release --output-on-failure --timeout 240 -R "test_native_exec_(warp_correctness|gpu_stall|thread_budget)" | Tee-Object -Variable out
+          ctest --test-dir build-native-exec --output-on-failure --timeout 240 -R "test_native_exec_(warp_correctness|gpu_stall|thread_budget)" | Tee-Object -Variable out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (($out | Out-String) -match "Skipped|Not Run") { throw "a WARP executor suite was skipped" }
       - name: E2E smoke on the WARP software adapter (replay, digests, PNG dump, native_replay_compare --self-check)
-        run: python tests/native_exec_warp_smoke.py --exec build-native-exec/Release/pg6_native_exec.exe --gen build-native-exec/Release/gen_native_exec_trace.exe
+        run: python tests/native_exec_warp_smoke.py --exec build-native-exec/pg6_native_exec.exe --gen build-native-exec/gen_native_exec_trace.exe
 
   python-and-web:
     name: Server, Local Env & Web JS Checks
+    needs: changes
     runs-on: ubuntu-latest
     steps:
+      - name: Skip (no files changed in web_or_py track)
+        if: needs.changes.outputs.web_or_py != 'true'
+        run: echo "Skipped: no files changed in this track"
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.web_or_py == 'true'
       - uses: actions/setup-python@v5
+        if: needs.changes.outputs.web_or_py == 'true'
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
+        if: needs.changes.outputs.web_or_py == 'true'
         with:
           node-version: "22"
-      - run: python -m unittest discover -s tests -v
-      - run: |
-          for f in $(find web -name '*.js'); do node --check "$f"; done
+      - name: Run Python unit tests in parallel
+        if: needs.changes.outputs.web_or_py == 'true'
+        run: python tools/run_python_tests_parallel.py
+      - name: Syntax-check web JS in parallel and run Node tests
+        if: needs.changes.outputs.web_or_py == 'true'
+        run: |
+          find web -name '*.js' -print0 | xargs -0 -n 1 -P 4 node --check
           node --test tests/*.mjs
