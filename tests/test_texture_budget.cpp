@@ -2180,7 +2180,7 @@ void test_sync_copy_counters() {
 // unexecuted command list recorded it. That is a device-wide count lookup: the reclaim costs the same
 // with 2 or 256 open lists (it used to gather or search every list's recorded set, ~7 ms a walk in the
 // title, while every recording thread waited on the lock).
-double time_reclaim_with_open_lists(size_t list_count, uint32_t* evictions) {
+double time_reclaim_with_open_lists(size_t list_count, uint32_t* evictions, double* lookup_ms) {
     namespace dg = playgta6::gpu::d3d12_guest;
     namespace com = playgta6::guest::com;
     namespace os = playgta6::os;
@@ -2229,6 +2229,14 @@ double time_reclaim_with_open_lists(size_t list_count, uint32_t* evictions) {
                 device->state_bridge().note_encoder_resource_used(encoders[l], ids[i]);
             }
         }
+        // is_resource_recorded itself costs the same with 2 or 256 open lists (it locked and searched each).
+        uint32_t hits = 0;
+        const auto l0 = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < 102400u; ++i) {
+            hits += device->state_bridge().is_resource_recorded(0x40000000u + i % (2u * kIdsPerList)) ? 1u : 0u;
+        }
+        *lookup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
+        CHECK(hits == 102400u);
         // A 4 MiB texture crosses the trigger: the reclaim evicts cold textures down to the target.
         const auto t0 = std::chrono::steady_clock::now();
         CHECK(device->ensure_address_texture(va_base + 0x20000000ull, kFmtRgba8, 1024u, 1024u, 1u, 1u, 0u,
@@ -2249,14 +2257,21 @@ void test_reclaim_cost_independent_of_open_command_lists() {
     double many = 1e30;
     uint32_t few_evictions = 0;
     uint32_t many_evictions = 0;
+    double few_lookup = 1e30;
+    double many_lookup = 1e30;
     for (int rep = 0; rep < 3; ++rep) {
-        few = std::min(few, time_reclaim_with_open_lists(2, &few_evictions));
-        many = std::min(many, time_reclaim_with_open_lists(256, &many_evictions));
+        double lookup = 0.0;
+        few = std::min(few, time_reclaim_with_open_lists(2, &few_evictions, &lookup));
+        few_lookup = std::min(few_lookup, lookup);
+        many = std::min(many, time_reclaim_with_open_lists(256, &many_evictions, &lookup));
+        many_lookup = std::min(many_lookup, lookup);
     }
-    std::printf("reclaim with open lists: 2 lists %.3f ms, 256 lists %.3f ms (%u / %u evictions)\n", few, many,
-                few_evictions, many_evictions);
+    std::printf("reclaim with open lists: 2 lists %.3f ms, 256 lists %.3f ms (%u / %u evictions); "
+                "102400 recorded lookups %.2f / %.2f ms\n",
+                few, many, few_evictions, many_evictions, few_lookup, many_lookup);
     CHECK(few_evictions > 0u && few_evictions == many_evictions);
     CHECK(many <= few * 3.0 + 2.0);
+    CHECK(many_lookup <= few_lookup * 4.0 + 5.0);
 }
 }  // namespace
 

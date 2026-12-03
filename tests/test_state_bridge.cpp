@@ -2368,41 +2368,6 @@ void test_recorded_resource_counts_concurrent() {
     CHECK(dev.recorded_resource_ids() == base);
 }
 
-// is_resource_recorded costs the same with 2 or 256 open lists (it used to lock and search each one).
-void test_recorded_resource_lookup_independent_of_list_count() {
-    auto time_lookups = [](size_t list_count) {
-        Scene scene;
-        bridge::StateBridgeDevice& dev = scene.device;
-        constexpr uint32_t kIdsPerList = 256;
-        constexpr uint32_t kBase = 0x7400000u;
-        std::vector<gpu::CommandEncoder> encoders(list_count);
-        std::vector<std::unique_ptr<bridge::CommandListBridge>> lists;
-        for (size_t l = 0; l < list_count; ++l) {
-            lists.push_back(std::make_unique<bridge::CommandListBridge>(dev, encoders[l]));
-            for (uint32_t i = 0; i < kIdsPerList; ++i) {
-                dev.note_encoder_resource_used(encoders[l], kBase + static_cast<uint32_t>(l) * kIdsPerList + i);
-            }
-        }
-        double best = 1e30;
-        uint32_t hits = 0;
-        for (int rep = 0; rep < 3; ++rep) {
-            hits = 0;
-            const auto t0 = std::chrono::steady_clock::now();
-            for (uint32_t i = 0; i < 102400u; ++i) {  // 100 passes over 4 lists' ids
-                hits += dev.is_resource_recorded(kBase + i % (4u * kIdsPerList)) ? 1u : 0u;
-            }
-            best = std::min(best,
-                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        }
-        CHECK(hits == (list_count >= 4 ? 102400u : 51200u));
-        return best;
-    };
-    const double few = time_lookups(2);
-    const double many = time_lookups(256);
-    std::printf("recorded lookup: 2 lists %.2f ms, 256 lists %.2f ms (102400 lookups)\n", few, many);
-    CHECK(many <= few * 4.0 + 5.0);
-}
-
 // Several recording threads share one device: pipelines, layouts, samplers and the root constant ring
 // are created exactly once across all streams.
 void test_concurrent_command_lists() {
@@ -11303,7 +11268,6 @@ int main() {
     test_encoder_resource_use_waits_for_retire_lock_without_bridges_lock();
     test_recorded_resource_counts_follow_list_lifecycle();
     test_recorded_resource_counts_concurrent();
-    test_recorded_resource_lookup_independent_of_list_count();
     test_dirty_texture_memory_upload();
     test_all_subresource_uploads();
     test_banded_texture_upload();
