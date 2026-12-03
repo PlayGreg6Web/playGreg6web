@@ -928,6 +928,25 @@
     }
   }
 
+  function isSampleTypeMismatchDummyEntry(r) {
+    if (!r || !r.isDummy || r.kind !== 'texture') return false;
+    if (r.sampleTypeMismatch === true) {
+      return Boolean(r.sampleTypeMismatchFormat || r.textureFormat);
+    }
+    if (r.sampleTypeMismatchType === 'uint' || r.sampleTypeMismatchType === 'sint') {
+      return Boolean(r.sampleTypeMismatchFormat || r.textureFormat);
+    }
+    if (
+      r.textureFormat &&
+      Number.isInteger(r.planeTextureId) &&
+      r.planeTextureId > 0 &&
+      classifyIntegerTextureSampleType(r.textureFormat) !== null
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function remapPickResourceForBinding(
     handler,
     b,
@@ -965,7 +984,44 @@
         }
         if (usedIndices.has(i)) continue;
         const r = available[i];
-        if (!r || !r.resource || r.isDummy || r.resource.destroyed === true) continue;
+        if (!r) continue;
+        if (r.isDummy) {
+          if (
+            pass === 0 &&
+            b.kind === 'texture' &&
+            rejectedIntCandIdx < 0 &&
+            isSampleTypeMismatchDummyEntry(r)
+          ) {
+            const expSt = (b && b.sampleType) || 'float';
+            if (expSt !== 'uint' && expSt !== 'sint' && expSt !== 'depth') {
+              const expectedDim = b.viewDimension || '2d';
+              const candViewDim =
+                r.viewDimension || (r.resource && r.resource.viewDesc && r.resource.viewDesc.dimension) || null;
+              const usageOk =
+                r.textureUsage === null ||
+                r.textureUsage === undefined ||
+                (r.textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) !== 0;
+              const dimOk = !candViewDim || candViewDim === expectedDim;
+              const msOk =
+                r.multisampled === undefined ||
+                r.multisampled === null ||
+                Boolean(r.multisampled) === Boolean(b.multisampled);
+              if (usageOk && dimOk && msOk) {
+                const rawFmt = r.sampleTypeMismatchFormat || r.textureFormat;
+                const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
+                const effFmt = resolveEffectiveViewFormat(rawFmt, candAspect);
+                const intSt = r.sampleTypeMismatchType || classifyIntegerTextureSampleType(effFmt);
+                if (intSt) {
+                  rejectedIntCandIdx = i;
+                  rejectedIntCandFormat = effFmt;
+                  rejectedIntCandSampleType = intSt;
+                }
+              }
+            }
+          }
+          continue;
+        }
+        if (!r.resource || r.resource.destroyed === true) continue;
         if (isMarkedDestroyedObject(handler, r.resource)) continue;
         if (b.kind === 'uniform') {
           if (
@@ -1316,54 +1372,72 @@
     }
     let out = null;
     const scanLen = available.length;
-    for (let bi = 0; bi < dummyFloatBindings.length; bi += 1) {
-      const b = dummyFloatBindings[bi];
-      if (!b || b.kind !== 'texture') continue;
-      const expectedDim = b.viewDimension || '2d';
-      let exactIdx = -1;
-      if (preferExactBinding && Number.isInteger(b.binding)) {
-        for (let k = 0; k < scanLen; k += 1) {
-          if (!usedIndices.has(k) && available[k] && available[k].binding === b.binding) {
-            exactIdx = k;
-            break;
+    const matchedBindingCount = dummyFloatBindings.length;
+    const matchedBindings = preferExactBinding && matchedBindingCount > 1 ? new Uint8Array(matchedBindingCount) : null;
+    const passStart = matchedBindings ? 0 : 1;
+    for (let pass = passStart; pass < 2; pass += 1) {
+      const exactOnly = pass === 0;
+      for (let bi = 0; bi < matchedBindingCount; bi += 1) {
+        if (matchedBindings && matchedBindings[bi]) continue;
+        const b = dummyFloatBindings[bi];
+        if (!b || b.kind !== 'texture') continue;
+        const expectedDim = b.viewDimension || '2d';
+        let exactIdx = -1;
+        if (preferExactBinding && Number.isInteger(b.binding)) {
+          for (let k = 0; k < scanLen; k += 1) {
+            if (!usedIndices.has(k) && available[k] && available[k].binding === b.binding) {
+              exactIdx = k;
+              break;
+            }
           }
         }
-      }
-      for (let step = 0; step < scanLen; step += 1) {
-        const i = exactIdx >= 0 ? (step === 0 ? exactIdx : step <= exactIdx ? step - 1 : step) : step;
-        if (usedIndices.has(i)) continue;
-        const r = available[i];
-        if (!r || !r.resource || r.isDummy || r.resource.destroyed === true) continue;
-        if (r.kind !== 'texture' || !r.textureFormat) continue;
-        if (
-          r.textureUsage !== null &&
-          r.textureUsage !== undefined &&
-          (r.textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0
-        ) {
-          continue;
+        if (exactOnly && exactIdx < 0) continue;
+        const steps = exactOnly ? 1 : scanLen;
+        for (let step = 0; step < steps; step += 1) {
+          const i = exactIdx >= 0 ? (step === 0 ? exactIdx : step <= exactIdx ? step - 1 : step) : step;
+          if (usedIndices.has(i)) continue;
+          const r = available[i];
+          if (!r) continue;
+          const isMismatchDummy = isSampleTypeMismatchDummyEntry(r);
+          if (!isMismatchDummy && (!r.resource || r.isDummy || r.resource.destroyed === true)) continue;
+          if (r.kind !== 'texture') continue;
+          const rawFormat = isMismatchDummy
+            ? r.sampleTypeMismatchFormat || r.textureFormat
+            : r.textureFormat;
+          if (!rawFormat) continue;
+          if (
+            r.textureUsage !== null &&
+            r.textureUsage !== undefined &&
+            (r.textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0
+          ) {
+            continue;
+          }
+          const candViewDim =
+            r.viewDimension || (r.resource && r.resource.viewDesc && r.resource.viewDesc.dimension) || null;
+          if (candViewDim && candViewDim !== expectedDim) continue;
+          if (
+            r.multisampled !== undefined &&
+            r.multisampled !== null &&
+            Boolean(r.multisampled) !== Boolean(b.multisampled)
+          ) {
+            continue;
+          }
+          const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
+          const effectiveCandFormat = resolveEffectiveViewFormat(rawFormat, candAspect);
+          const intSampleType =
+            (isMismatchDummy && r.sampleTypeMismatchType) ||
+            classifyIntegerTextureSampleType(effectiveCandFormat);
+          if (!intSampleType) continue;
+          usedIndices.add(i);
+          if (matchedBindings) matchedBindings[bi] = 1;
+          if (out === null) out = [];
+          out.push({
+            binding: b.binding,
+            format: effectiveCandFormat,
+            sampleType: intSampleType,
+          });
+          break;
         }
-        const candViewDim =
-          r.viewDimension || (r.resource.viewDesc && r.resource.viewDesc.dimension) || null;
-        if (candViewDim && candViewDim !== expectedDim) continue;
-        if (
-          r.multisampled !== undefined &&
-          r.multisampled !== null &&
-          Boolean(r.multisampled) !== Boolean(b.multisampled)
-        ) {
-          continue;
-        }
-        const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
-        const effectiveCandFormat = resolveEffectiveViewFormat(r.textureFormat, candAspect);
-        const intSampleType = classifyIntegerTextureSampleType(effectiveCandFormat);
-        if (!intSampleType) continue;
-        usedIndices.add(i);
-        if (out === null) out = [];
-        out.push({
-          binding: b.binding,
-          format: effectiveCandFormat,
-          sampleType: intSampleType,
-        });
-        break;
       }
     }
     return out;

@@ -246,6 +246,8 @@
       textureMultisampled: null,
       textureViewDescUsed: null,
       samplerComparison: null,
+      sampleTypeMismatchFormat: null,
+      sampleTypeMismatchType: null,
     };
   }
 
@@ -269,6 +271,8 @@
     out.textureMultisampled = null;
     out.textureViewDescUsed = null;
     out.samplerComparison = null;
+    out.sampleTypeMismatchFormat = null;
+    out.sampleTypeMismatchType = null;
   }
 
   function clearBindGroupEntryScratch(ctx, out) {
@@ -614,6 +618,8 @@
     let textureLayersKnown = null;
     let textureMultisampled = null;
     let textureViewDescUsed = null;
+    let sampleTypeMismatchFormat = null;
+    let sampleTypeMismatchType = null;
     const viewDesc =
       (view.getUint32(o + 32, true) |
         view.getUint32(o + 36, true) |
@@ -1001,6 +1007,8 @@
           countBindGroupFallback(handler, 'sample_type_mismatch');
           const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
           if (actualSampleType) {
+            sampleTypeMismatchFormat = effectiveTexFormat;
+            sampleTypeMismatchType = actualSampleType;
             if (sampleTypeDummies === null) sampleTypeDummies = [];
             sampleTypeDummies.push({
               binding: effectiveBinding,
@@ -1226,6 +1234,8 @@
               countBindGroupFallback(handler, 'sample_type_mismatch');
               const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
               if (actualSampleType) {
+                sampleTypeMismatchFormat = effectiveTexFormat;
+                sampleTypeMismatchType = actualSampleType;
                 if (sampleTypeDummies === null) sampleTypeDummies = [];
                 sampleTypeDummies.push({
                   binding: effectiveBinding,
@@ -1282,6 +1292,8 @@
     out.textureLayersKnown = textureLayersKnown;
     out.textureMultisampled = textureMultisampled;
     out.textureViewDescUsed = textureViewDescUsed;
+    out.sampleTypeMismatchFormat = sampleTypeMismatchFormat;
+    out.sampleTypeMismatchType = sampleTypeMismatchType;
   }
 
   function resolveSamplerBindGroupEntry(ctx, out) {

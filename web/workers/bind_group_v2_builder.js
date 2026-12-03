@@ -316,6 +316,8 @@
       const textureMultisampled = entryOut.textureMultisampled;
       const textureViewDescUsed = entryOut.textureViewDescUsed;
       let samplerComparison = entryOut.samplerComparison;
+      const sampleTypeMismatchFormat = entryOut.sampleTypeMismatchFormat;
+      const sampleTypeMismatchType = entryOut.sampleTypeMismatchType;
       if (!entryResource && layoutEntry) {
         handler.telemetry.missingResourceFallbacks += 1;
         handler._recordTelemetryWarningOnce(
@@ -436,11 +438,19 @@
         const preserveLiveTextureMeta = Boolean(
           type === BIND_RESOURCE_TYPE.TEXTURE_VIEW &&
             resourceId !== 0 &&
-            resolvedTextureObj &&
+            (resolvedTextureObj || sampleTypeMismatchType) &&
             !kindMismatch
         );
         if (textureFormat !== null && (!descIsDummy || preserveLiveTextureMeta)) {
           descEntry.textureFormat = textureFormat;
+        }
+        if (sampleTypeMismatchType) {
+          descEntry.sampleTypeMismatch = true;
+          descEntry.sampleTypeMismatchFormat = sampleTypeMismatchFormat;
+          descEntry.sampleTypeMismatchType = sampleTypeMismatchType;
+          if (!descEntry.textureFormat && sampleTypeMismatchFormat) {
+            descEntry.textureFormat = sampleTypeMismatchFormat;
+          }
         }
         if (textureViewDimension !== null && (!descIsDummy || preserveLiveTextureMeta)) {
           descEntry.viewDimension = textureViewDimension;
@@ -743,6 +753,15 @@
     lastBgMeta.hasTexture = hasTexture;
     lastBgMeta.hasSampler = hasSampler;
 
+    let sampleTypeNonIntegers = null;
+    if (nonIntBindings && nonIntBindings.length > 0) {
+      sampleTypeNonIntegers = new Array(nonIntBindings.length);
+      for (let ni = 0; ni < nonIntBindings.length; ni += 1) {
+        const s = nonIntBindings[ni];
+        sampleTypeNonIntegers[ni] = { binding: s.binding, format: s.format };
+      }
+    }
+
     // #2331 parity: when the bind group layout exceeded device per-stage limits, never call
     // device.createBindGroup against a null/invalid layout; keep bindGroupDescriptors intact
     // so layout:'auto' remap pipelines with fewer bindings can still bind the real resources.
@@ -763,6 +782,7 @@
         hasReadOnlyBuffer,
         hasSampledTexture,
         sampleTypeDummies,
+        sampleTypeNonIntegers,
         overLimits: true,
       });
       flushSampleTypeHintsForLayout(
@@ -1063,6 +1083,7 @@
       hasReadOnlyBuffer,
       hasSampledTexture,
       sampleTypeDummies,
+      sampleTypeNonIntegers,
     });
     flushSampleTypeHintsForLayout(
       sampleTypeHints,

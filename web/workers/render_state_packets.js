@@ -2637,8 +2637,16 @@ class RenderStatePackets {
     if (isCompute) {
       hints.notePipelineLayout(layoutMeta.groupBglIds, { isCompute: true, csHash: a });
     } else {
-      const fsHash = stageHash(view.getUint32(offset + 8, true));
-      hints.notePipelineLayout(layoutMeta.groupBglIds, { isCompute: false, vsHash: a, fsHash });
+      const pipelineId = view.getUint32(offset, true);
+      const fsId = view.getUint32(offset + 8, true);
+      const fsMod = fsId !== 0 ? shaders.get(fsId) : null;
+      const fsHash = (fsMod && (fsMod.requestedHash || fsMod.resolvedHash || fsMod.hashHex)) || null;
+      const pMeta = this.processor._pipelineMeta ? this.processor._pipelineMeta.get(pipelineId) || null : null;
+      const fsGroup0Shift =
+        sampleTypeHintsMod && typeof sampleTypeHintsMod.resolveFsGroup0Shift === 'function'
+          ? sampleTypeHintsMod.resolveFsGroup0Shift(layoutMeta, pMeta, fsMod)
+          : layoutMeta.fsGroup0Shift || (pMeta && pMeta.fsGroup0Shift) || 0;
+      hints.notePipelineLayout(layoutMeta.groupBglIds, { isCompute: false, vsHash: a, fsHash, fsGroup0Shift });
     }
   }
 
@@ -3521,6 +3529,9 @@ class RenderStatePackets {
             continue;
           }
         }
+        if (!activeRenderAutoLayout && activeRenderPipelineId && hasLastRenderGroup0 && lastRenderGroup0.bindGroupDesc && lastRenderGroup0.bindGroupDesc.sampleTypeNonIntegers && sampleTypeHintsMod && typeof sampleTypeHintsMod.noteActivePipelineNonInteger === 'function') {
+          sampleTypeHintsMod.noteActivePipelineNonInteger(this, false, activeRenderPipelineId, 0, lastRenderGroup0.bindGroupDesc.sampleTypeNonIntegers);
+        }
         if (injectedRenderCmd !== null) {
           if (scratchOut !== null) {
             scratchOut.push(injectedRenderCmd, cmd);
@@ -3658,6 +3669,9 @@ class RenderStatePackets {
           activeComputePipelineId
         ) {
           this.processor._diagnosticsTracker.recordComputeDispatch(activeComputePipelineId, false);
+        }
+        if (!activeComputeAutoLayout && activeComputePipelineId && hasLastComputeGroup0 && lastComputeGroup0.bindGroupDesc && lastComputeGroup0.bindGroupDesc.sampleTypeNonIntegers && sampleTypeHintsMod && typeof sampleTypeHintsMod.noteActivePipelineNonInteger === 'function') {
+          sampleTypeHintsMod.noteActivePipelineNonInteger(this, true, activeComputePipelineId, 0, lastComputeGroup0.bindGroupDesc.sampleTypeNonIntegers);
         }
         if (injectedComputeCmd !== null) {
           if (scratchOut !== null) {

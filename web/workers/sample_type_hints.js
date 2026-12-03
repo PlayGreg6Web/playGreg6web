@@ -100,11 +100,16 @@
           : MAX_NON_INTEGER_SLOTS;
       this.maxNonIntegerSlots = rawMaxNonInt >= 0 ? rawMaxNonInt : MAX_NON_INTEGER_SLOTS;
       this._seen = new Set();
+      this._directHintSeen = new Set();
       this._list = [];
       // Slots observed receiving float/unorm/depth/compressed views: demote any recorded uint/sint
       // hint for the same `(hash, stage, group, binding)` and block future re-recording so
       // first-observation-wins cannot poison shared HDR/G-buffer slots.
+      // `_directNonIntegerSeen` tracks observations attributed to an exact shader (direct `noteNonInteger`
+      // or draw-time `noteNonIntegerFromBindGroup`), whereas `_nonIntegerSeen` also includes speculative
+      // shared-BGL observations that block speculative fan-out without poisoning a confirmed integer draw.
       this._nonIntegerSeen = new Set();
+      this._directNonIntegerSeen = new Set();
       this._nonIntegerList = [];
       this._demotedCount = 0;
       this._blockedCount = 0;
@@ -131,6 +136,7 @@
 
     _demoteHintKey(key, normHash, normStage, group, binding) {
       this._seen.delete(key);
+      this._directHintSeen.delete(key);
       for (let i = 0; i < this._list.length; i += 1) {
         const h = this._list[i];
         if (
@@ -146,13 +152,84 @@
       this._demotedCount += 1;
     }
 
-    _noteNonIntegerNormalized(normHash, normStage, group, binding, format) {
+    _removeSpeculativeNonIntegerKey(key, normHash, normStage, group, binding) {
+      if (!this._nonIntegerSeen.has(key) || this._directNonIntegerSeen.has(key)) return;
+      this._nonIntegerSeen.delete(key);
+      for (let i = 0; i < this._nonIntegerList.length; i += 1) {
+        const s = this._nonIntegerList[i];
+        if (
+          s.hash === normHash &&
+          s.stage === normStage &&
+          s.group === group &&
+          s.binding === binding
+        ) {
+          this._nonIntegerList.splice(i, 1);
+          break;
+        }
+      }
+    }
+
+    _hasMultipleDistinctShadersOnBgl(bglId, normStage, group, normHash) {
+      if (!bglId) return false;
+      const users = this._layoutUsers.get(bglId);
+      if (!users || users.length <= 1) return false;
+      for (let i = 0; i < users.length; i += 1) {
+        const u = users[i];
+        if (!u || u.group !== group) continue;
+        if (normStage === 'compute') {
+          if (u.isCompute) {
+            if (u.csHash && u.csHash !== normHash) return true;
+          } else if (u.vsHash || u.fsHash) {
+            return true;
+          }
+        } else if (normStage === 'vertex') {
+          if (!u.isCompute) {
+            if (u.vsHash && u.vsHash !== normHash) return true;
+          } else if (u.csHash) {
+            return true;
+          }
+        } else if (normStage === 'fragment') {
+          if (!u.isCompute) {
+            if (u.fsHash && u.fsHash !== normHash) return true;
+          } else if (u.csHash) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    _noteNonIntegerNormalized(
+      normHash,
+      normStage,
+      group,
+      binding,
+      format,
+      isDirect = true,
+      bglId = 0,
+      fromPipelineLayout = false
+    ) {
       const key = `${normHash}|${normStage}|${group}|${binding}`;
-      if (this._nonIntegerSeen.has(key)) return false;
+      if (this._directNonIntegerSeen.has(key)) return false;
 
       const normFormat = normalizeFormatName(format);
       if (normFormat.length > 0 && integerSampleTypeOf(normFormat) !== null) {
         return false;
+      }
+
+      if (!isDirect) {
+        // Speculative BGL-level non-integer observation must never demote or poison a confirmed
+        // direct (draw-time) integer hint when the BGL is shared across multiple pipelines/shaders
+        // (or during late pipeline registration).
+        if (
+          this._directHintSeen.has(key) &&
+          (fromPipelineLayout ||
+            !bglId ||
+            this._hasMultipleDistinctShadersOnBgl(bglId, normStage, group, normHash))
+        ) {
+          return false;
+        }
+        if (this._nonIntegerSeen.has(key)) return false;
       }
 
       let changed = false;
@@ -160,27 +237,29 @@
         this._demoteHintKey(key, normHash, normStage, group, binding);
         changed = true;
       }
-      if (this._nonIntegerSeen.size < this.maxNonIntegerSlots) {
-        this._nonIntegerSeen.add(key);
-        this._nonIntegerList.push({
-          hash: normHash,
-          stage: normStage,
-          group,
-          binding,
-          format: normFormat,
-        });
-        changed = true;
-      } else {
-        this._nonIntegerTruncated = true;
+      if (isDirect && this._directNonIntegerSeen.size < this.maxNonIntegerSlots) {
+        this._directNonIntegerSeen.add(key);
+      }
+      if (!this._nonIntegerSeen.has(key)) {
+        if (this._nonIntegerSeen.size < this.maxNonIntegerSlots) {
+          this._nonIntegerSeen.add(key);
+          this._nonIntegerList.push({
+            hash: normHash,
+            stage: normStage,
+            group,
+            binding,
+            format: normFormat,
+          });
+          changed = true;
+        } else {
+          this._nonIntegerTruncated = true;
+        }
       }
       return changed;
     }
 
-    // Record a single `(hash, stage, group, binding)` hint. Returns true iff a new hint was added.
-    // Deduplicates by `(hash, stage, group, binding)` (first integer view wins unless the slot has
-    // been observed with a non-integer view) and bounds at `maxHints`.
-    note(hash, stage, group, binding, format, sampleTypeFallback = null) {
-      if (this._list.length >= this.maxHints) return false;
+    _noteInternal(hash, stage, group, binding, format, sampleTypeFallback, isDirect) {
+      if (!isDirect && this._list.length >= this.maxHints) return false;
       const normHash = normalizeStageHash(hash);
       if (!normHash) return false;
       const normStage = normalizeStageName(stage);
@@ -197,12 +276,29 @@
       if (!sampleType) return false;
 
       const key = `${normHash}|${normStage}|${group}|${binding}`;
-      if (this._nonIntegerSeen.has(key)) {
+      if (this._directNonIntegerSeen.has(key)) {
         this._blockedCount += 1;
         return false;
       }
-      if (this._seen.has(key)) return false;
+      if (!isDirect && this._nonIntegerSeen.has(key)) {
+        this._blockedCount += 1;
+        return false;
+      }
+      if (this._seen.has(key)) {
+        if (isDirect) {
+          this._directHintSeen.add(key);
+        }
+        return false;
+      }
+      if (this._list.length >= this.maxHints) return false;
+      if (isDirect && this._nonIntegerSeen.has(key)) {
+        // Direct draw-time integer observation overrides a speculative shared-BGL non-integer mark.
+        this._removeSpeculativeNonIntegerKey(key, normHash, normStage, group, binding);
+      }
       this._seen.add(key);
+      if (isDirect) {
+        this._directHintSeen.add(key);
+      }
       this._list.push({
         hash: normHash,
         stage: normStage,
@@ -214,6 +310,13 @@
       return true;
     }
 
+    // Record a single `(hash, stage, group, binding)` hint. Returns true iff a new hint was added.
+    // Deduplicates by `(hash, stage, group, binding)` (first integer view wins unless the slot has
+    // been directly observed with a non-integer view) and bounds at `maxHints`.
+    note(hash, stage, group, binding, format, sampleTypeFallback = null) {
+      return this._noteInternal(hash, stage, group, binding, format, sampleTypeFallback, true);
+    }
+
     // Mark `(hash, stage, group, binding)` as having received a non-integer (float/unorm/depth/BC)
     // texture view. Immediately demotes any previously recorded uint/sint hint for that slot and
     // prevents future re-recording. Zero-alloc on steady state once the slot is known.
@@ -223,22 +326,14 @@
       const normStage = normalizeStageName(stage);
       if (!normStage) return false;
       if (!isValidUint32(group) || !isValidUint32(binding)) return false;
-      return this._noteNonIntegerNormalized(normHash, normStage, group, binding, format);
+      return this._noteNonIntegerNormalized(normHash, normStage, group, binding, format, true, 0, false);
     }
 
-    // Zero-alloc fast path when `dummies` is null/empty or the recorder is already at `maxHints`.
-    // Slots are keyed in pack numbering (#2419): the bind group's binding is the pack's binding, and in
-    // a render pipeline's group 0 the fragment stage owns bindings from `fsGroup0Shift` (128 when unset)
-    // up, the vertex stage the ones below. Group > 0 holds no pack textures; such a dummy is noted under
-    // both render stages (`merge_sample_type_hints.py --reflect` drops the wrong one).
-    // `stageInfo`:
-    //   - Compute: `{ isCompute: true, csHash }` (or `{ stage: 'compute', hash }`)
-    //   - Render:  `{ isCompute: false, vsHash?, fsHash?, fsGroup0Shift? }`
-    noteFromBindGroup(dummies, groupIndex, stageInfo) {
+    _noteFromBindGroupInternal(dummies, groupIndex, stageInfo, isDirect) {
       if (
         !dummies ||
         dummies.length === 0 ||
-        this._list.length >= this.maxHints ||
+        (!isDirect && this._list.length >= this.maxHints) ||
         !stageInfo ||
         !isValidUint32(groupIndex)
       ) {
@@ -256,9 +351,12 @@
         for (let i = 0; i < dummies.length; i += 1) {
           const d = dummies[i];
           if (!d || !isValidUint32(d.binding)) continue;
-          if (this.note(csHash, 'compute', groupIndex, d.binding, d.format, d.sampleType)) {
+          const ok = isDirect
+            ? this.note(csHash, 'compute', groupIndex, d.binding, d.format, d.sampleType)
+            : this._noteInternal(csHash, 'compute', groupIndex, d.binding, d.format, d.sampleType, false);
+          if (ok) {
             added += 1;
-            if (this._list.length >= this.maxHints) break;
+            if (!isDirect && this._list.length >= this.maxHints) break;
           }
         }
         return added;
@@ -278,25 +376,47 @@
         const isFragmentSlot = groupIndex === 0 && d.binding >= fsBase;
         const isVertexSlot = groupIndex === 0 && d.binding < fsBase;
         if (vsHash && !isFragmentSlot) {
-          if (this.note(vsHash, 'vertex', groupIndex, d.binding, d.format, d.sampleType)) {
+          const ok = isDirect
+            ? this.note(vsHash, 'vertex', groupIndex, d.binding, d.format, d.sampleType)
+            : this._noteInternal(vsHash, 'vertex', groupIndex, d.binding, d.format, d.sampleType, false);
+          if (ok) {
             added += 1;
-            if (this._list.length >= this.maxHints) break;
+            if (!isDirect && this._list.length >= this.maxHints) break;
           }
         }
         if (fsHash && !isVertexSlot) {
-          if (this.note(fsHash, 'fragment', groupIndex, d.binding, d.format, d.sampleType)) {
+          const ok = isDirect
+            ? this.note(fsHash, 'fragment', groupIndex, d.binding, d.format, d.sampleType)
+            : this._noteInternal(fsHash, 'fragment', groupIndex, d.binding, d.format, d.sampleType, false);
+          if (ok) {
             added += 1;
-            if (this._list.length >= this.maxHints) break;
+            if (!isDirect && this._list.length >= this.maxHints) break;
           }
         }
       }
       return added;
     }
 
-    // Mirror of `noteFromBindGroup` for non-integer texture bindings. Zero-alloc on steady state
-    // (already-known keys are skipped without allocating entry objects). Does not bail out when
-    // `_list.length >= maxHints` so poisoned hints can still be demoted.
-    noteNonIntegerFromBindGroup(bindings, groupIndex, stageInfo) {
+    // Zero-alloc fast path when `dummies` is null/empty or the recorder is already at `maxHints`.
+    // Slots are keyed in pack numbering (#2419): the bind group's binding is the pack's binding, and in
+    // a render pipeline's group 0 the fragment stage owns bindings from `fsGroup0Shift` (128 when unset)
+    // up, the vertex stage the ones below. Group > 0 holds no pack textures; such a dummy is noted under
+    // both render stages (`merge_sample_type_hints.py --reflect` drops the wrong one).
+    // `stageInfo`:
+    //   - Compute: `{ isCompute: true, csHash }` (or `{ stage: 'compute', hash }`)
+    //   - Render:  `{ isCompute: false, vsHash?, fsHash?, fsGroup0Shift? }`
+    noteFromBindGroup(dummies, groupIndex, stageInfo) {
+      return this._noteFromBindGroupInternal(dummies, groupIndex, stageInfo, true);
+    }
+
+    _noteNonIntegerFromBindGroupInternal(
+      bindings,
+      groupIndex,
+      stageInfo,
+      isDirect,
+      bglId = 0,
+      fromPipelineLayout = false
+    ) {
       if (!bindings || bindings.length === 0 || !stageInfo || !isValidUint32(groupIndex)) {
         return 0;
       }
@@ -317,7 +437,18 @@
           const d = bindings[i];
           if (!d || !isValidUint32(d.binding)) continue;
           if (d.sampleType === 'uint' || d.sampleType === 'sint') continue;
-          if (this._noteNonIntegerNormalized(csHash, 'compute', groupIndex, d.binding, d.format)) {
+          if (
+            this._noteNonIntegerNormalized(
+              csHash,
+              'compute',
+              groupIndex,
+              d.binding,
+              d.format,
+              isDirect,
+              bglId,
+              fromPipelineLayout
+            )
+          ) {
             noted += 1;
           }
         }
@@ -339,12 +470,34 @@
         const isFragmentSlot = groupIndex === 0 && d.binding >= fsBase;
         const isVertexSlot = groupIndex === 0 && d.binding < fsBase;
         if (vsHash && !isFragmentSlot) {
-          if (this._noteNonIntegerNormalized(vsHash, 'vertex', groupIndex, d.binding, d.format)) {
+          if (
+            this._noteNonIntegerNormalized(
+              vsHash,
+              'vertex',
+              groupIndex,
+              d.binding,
+              d.format,
+              isDirect,
+              bglId,
+              fromPipelineLayout
+            )
+          ) {
             noted += 1;
           }
         }
         if (fsHash && !isVertexSlot) {
-          if (this._noteNonIntegerNormalized(fsHash, 'fragment', groupIndex, d.binding, d.format)) {
+          if (
+            this._noteNonIntegerNormalized(
+              fsHash,
+              'fragment',
+              groupIndex,
+              d.binding,
+              d.format,
+              isDirect,
+              bglId,
+              fromPipelineLayout
+            )
+          ) {
             noted += 1;
           }
         }
@@ -352,11 +505,18 @@
       return noted;
     }
 
+    // Mirror of `noteFromBindGroup` for non-integer texture bindings. Zero-alloc on steady state
+    // (already-known keys are skipped without allocating entry objects). Does not bail out when
+    // `_list.length >= maxHints` so poisoned hints can still be demoted.
+    noteNonIntegerFromBindGroup(bindings, groupIndex, stageInfo) {
+      return this._noteNonIntegerFromBindGroupInternal(bindings, groupIndex, stageInfo, true, 0, false);
+    }
+
     // Bind-group-creation path (#2419). A draw whose pipeline is still compiling records nothing in
     // `noteFromBindGroup`, so the dummies are also noted when the bind group is created, under every
     // pipeline whose layout uses that bind group layout. Pipelines register at their create packet;
-    // a layout's dummies and non-integer bindings seen before a pipeline registers are applied when
-    // it does.
+    // a layout's dummies and non-integer bindings seen before a pipeline registers are applied
+    // speculatively when it does (without blocking future direct draw-time integer observations).
     notePipelineLayout(groupBglIds, stageInfo) {
       if (!groupBglIds || !stageInfo) return 0;
       const isCompute = Boolean(stageInfo.isCompute);
@@ -383,20 +543,21 @@
           this._layoutUserKeys.set(bglId, userKeys);
         }
         if (users.length >= MAX_PIPELINES_PER_LAYOUT) continue;
-        const key = `${g}|${csHash}|${vsHash}|${fsHash}`;
+        const key = `${g}|${csHash}|${vsHash}|${fsHash}|${fsGroup0Shift}`;
         if (userKeys.has(key)) continue;
         userKeys.add(key);
         const user = { key, isCompute, csHash, vsHash, fsHash, group: g, fsGroup0Shift };
         users.push(user);
-        // Apply pending non-integer observations first so conflicting integer dummies are blocked
-        // immediately rather than transiently recorded and spliced.
+        // Apply pending non-integer observations speculatively first so conflicting BGL-level
+        // integer dummies are blocked from poisoning unrelated pipelines on the shared BGL,
+        // while keeping direct draw-time observations unblocked.
         const pendingNonInt = this._layoutNonInteger.get(bglId);
         if (pendingNonInt) {
-          this.noteNonIntegerFromBindGroup(pendingNonInt.list, g, user);
+          this._noteNonIntegerFromBindGroupInternal(pendingNonInt.list, g, user, false, bglId, true);
         }
         const pending = this._layoutDummies.get(bglId);
         if (pending && this._list.length < this.maxHints) {
-          added += this.noteFromBindGroup(pending, g, user);
+          added += this._noteFromBindGroupInternal(pending, g, user, false);
         }
       }
       return added;
@@ -436,7 +597,7 @@
       if (!users) return 0;
       let added = 0;
       for (let i = 0; i < users.length; i += 1) {
-        added += this.noteFromBindGroup(fresh, users[i].group, users[i]);
+        added += this._noteFromBindGroupInternal(fresh, users[i].group, users[i], false);
       }
       return added;
     }
@@ -471,7 +632,14 @@
       if (!users) return 0;
       let noted = 0;
       for (let i = 0; i < users.length; i += 1) {
-        noted += this.noteNonIntegerFromBindGroup(fresh, users[i].group, users[i]);
+        noted += this._noteNonIntegerFromBindGroupInternal(
+          fresh,
+          users[i].group,
+          users[i],
+          false,
+          bglId,
+          false
+        );
       }
       return noted;
     }
@@ -580,8 +748,10 @@
 
     clear() {
       this._seen.clear();
+      this._directHintSeen.clear();
       this._list.length = 0;
       this._nonIntegerSeen.clear();
+      this._directNonIntegerSeen.clear();
       this._nonIntegerList.length = 0;
       this._demotedCount = 0;
       this._blockedCount = 0;
@@ -595,6 +765,69 @@
     reset() {
       this.clear();
     }
+  }
+
+  function resolveFsGroup0Shift(layoutMeta, pMeta, fsMod) {
+    if (layoutMeta && typeof layoutMeta.fsGroup0Shift === 'number' && layoutMeta.fsGroup0Shift > 0) {
+      return layoutMeta.fsGroup0Shift;
+    }
+    if (pMeta && typeof pMeta.fsGroup0Shift === 'number' && pMeta.fsGroup0Shift > 0) {
+      return pMeta.fsGroup0Shift;
+    }
+    const s = fsMod ? fsMod.fsGroup0Shift || fsMod.group0Shift || fsMod.group0_binding_shift || 0 : 0;
+    return typeof s === 'number' && s > 0 ? s : 0;
+  }
+
+  function noteActivePipelineNonInteger(handler, isCompute, pipelineId, groupIndex, nonIntBindings) {
+    if (!handler || !nonIntBindings || nonIntBindings.length === 0) return 0;
+    const hints = handler.sampleTypeHints;
+    if (!hints || typeof hints.noteNonIntegerFromBindGroup !== 'function') return 0;
+    const proc = handler.processor;
+    const shaders = proc && proc.shaderModules;
+    if (!shaders) return 0;
+    const info =
+      handler._scratchNonIntStageInfo ||
+      (handler._scratchNonIntStageInfo = {
+        isCompute: false,
+        csHash: null,
+        vsHash: null,
+        fsHash: null,
+        fsGroup0Shift: 0,
+      });
+    if (isCompute) {
+      const cMeta = handler.computePipelineMeta ? handler.computePipelineMeta.get(pipelineId) || null : null;
+      const csMod = cMeta && cMeta.csId ? shaders.get(cMeta.csId) || null : null;
+      const csHash =
+        (cMeta && cMeta.csHash) ||
+        (csMod && (csMod.resolvedHash || csMod.requestedHash || csMod.hashHex)) ||
+        null;
+      if (!csHash) return 0;
+      info.isCompute = true;
+      info.csHash = csHash;
+      info.vsHash = null;
+      info.fsHash = null;
+      info.fsGroup0Shift = 0;
+    } else {
+      const pMeta = proc._pipelineMeta ? proc._pipelineMeta.get(pipelineId) || null : null;
+      if (!pMeta) return 0;
+      const vsMod = pMeta.vsShaderId ? shaders.get(pMeta.vsShaderId) || null : null;
+      const fsMod = pMeta.fsShaderId ? shaders.get(pMeta.fsShaderId) || null : null;
+      const vsHash =
+        pMeta.vsHash || (vsMod && (vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex)) || null;
+      const fsHash =
+        pMeta.fsHash || (fsMod && (fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex)) || null;
+      if (!vsHash && !fsHash) return 0;
+      const layoutMeta =
+        pMeta.layoutId && handler.pipelineLayoutMeta
+          ? handler.pipelineLayoutMeta.get(pMeta.layoutId) || null
+          : null;
+      info.isCompute = false;
+      info.csHash = null;
+      info.vsHash = vsHash;
+      info.fsHash = fsHash;
+      info.fsGroup0Shift = resolveFsGroup0Shift(layoutMeta, pMeta, fsMod);
+    }
+    return hints.noteNonIntegerFromBindGroup(nonIntBindings, groupIndex, info);
   }
 
   function createSampleTypeHints(options = null) {
@@ -611,6 +844,8 @@
     integerSampleTypeOf,
     normalizeStageHash,
     normalizeStageName,
+    resolveFsGroup0Shift,
+    noteActivePipelineNonInteger,
     SampleTypeHintsRecorder,
     SampleTypeHints: SampleTypeHintsRecorder,
     createSampleTypeHints,
