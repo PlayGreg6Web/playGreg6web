@@ -3933,12 +3933,16 @@ void test_runtime_diagnostics_json_nonblocking_under_held_lock() {
     held.unlock();
     playgta6::boot::set_runtime_diagnostics_collect_hook(nullptr);
     playgta6::boot::set_runtime_diagnostics_wait_budget_ms(5000);
+    // The stuck collection is still finishing after the unlock, and get() does not wait while it runs, so
+    // poll against a deadline rather than a retry count (a tight loop ran out before a slow CI collector).
     std::string fresh;
-    for (int i = 0; i < 100; ++i) {
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    for (;;) {
         fresh = playgta6_runtime_diagnostics_json();
-        if (fresh.find("\"diagnostics_status\"") == std::string::npos) {
+        if (fresh.find("\"diagnostics_status\"") == std::string::npos || Clock::now() > deadline) {
             break;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     CHECK(fresh.find("\"diagnostics_status\"") == std::string::npos);
     CHECK(JsonValidator::is_valid(fresh));
