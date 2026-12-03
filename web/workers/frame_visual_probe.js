@@ -21,24 +21,37 @@
   const EMPTY_ARRAY = Object.freeze([]);
   const RESOLVED_EMPTY = Promise.resolve(EMPTY_ARRAY);
   const DEFAULT_HEAVY_FRAMES = Object.freeze([1, 10, 30, 55, 80]);
+  const DEFAULT_MAX_READBACK_BYTES = 128 * 1024 * 1024;
   const DEFAULT_CONFIG = Object.freeze({
     enabled: false,
     heavyFrames: DEFAULT_HEAVY_FRAMES,
     minDrawsForHeavy: 20,
     maxTexturesPerCapture: 32,
-    maxReadbackBytes: 16 * 1024 * 1024,
+    maxReadbackBytes: DEFAULT_MAX_READBACK_BYTES,
   });
 
   const FORMAT_BPP = Object.freeze({
     rgba8unorm: 4, 'rgba8unorm-srgb': 4, bgra8unorm: 4, 'bgra8unorm-srgb': 4,
-    rgb10a2unorm: 4, rg11b10ufloat: 4, r32float: 4, depth32float: 4, r32uint: 4,
+    rgb10a2unorm: 4, rg11b10ufloat: 4, r16float: 2, r32float: 4, depth32float: 4, r32uint: 4,
     rgba16float: 8, rg32float: 8, rg32uint: 8, rgba32float: 16,
   });
+  const UNCOPYABLE_DEPTH_FORMATS = Object.freeze({
+    depth32float: 1,
+    depth24plus: 1,
+    'depth24plus-stencil8': 1,
+    'depth32float-stencil8': 1,
+  });
+  const READABLE_FLOAT_TWIN_FORMATS = Object.freeze({ r32float: 1, r16float: 1 });
   const TIER0_EXPOSURE_FMTS = Object.freeze({ rgba32float: 1, r32float: 1, rgba16float: 1, rg32float: 1 });
   const TIER1_HDR_FMTS = Object.freeze({ rgba16float: 1, rg11b10ufloat: 1, rgba32float: 1 });
   const TIER2_DEPTH_VIS_FMTS = Object.freeze({
     depth32float: 1, 'depth32float-stencil8': 1, depth24plus: 1, 'depth24plus-stencil8': 1, r32uint: 1, rg32uint: 1,
   });
+
+  function isUncopyableDepthFormat(format) {
+    if (typeof format !== 'string' || !format) return false;
+    return Object.prototype.hasOwnProperty.call(UNCOPYABLE_DEPTH_FORMATS, format.toLowerCase());
+  }
 
   function defaultLogFn(line) {
     if (typeof console !== 'undefined' && typeof console.log === 'function') console.log(line);
@@ -122,12 +135,38 @@
     const usage = obj.usage !== undefined ? obj.usage : gpuTex && gpuTex.usage;
     const sampleCount = obj.sampleCount !== undefined ? obj.sampleCount : gpuTex && gpuTex.sampleCount;
     const label = typeof obj.label === 'string' ? obj.label : gpuTex && typeof gpuTex.label === 'string' ? gpuTex.label : null;
-    return {
+    const floatTwinTexture =
+      obj.floatTwinTexture && typeof obj.floatTwinTexture === 'object'
+        ? obj.floatTwinTexture
+        : obj.twinTexture && typeof obj.twinTexture === 'object'
+          ? obj.twinTexture
+          : null;
+    const floatTwinFormat =
+      typeof obj.floatTwinFormat === 'string' && obj.floatTwinFormat
+        ? obj.floatTwinFormat
+        : typeof obj.twinFormat === 'string' && obj.twinFormat
+          ? obj.twinFormat
+          : floatTwinTexture && typeof floatTwinTexture.format === 'string'
+            ? floatTwinTexture.format
+            : null;
+    const floatTwinUsage =
+      obj.floatTwinUsage !== undefined
+        ? obj.floatTwinUsage
+        : floatTwinTexture && floatTwinTexture.usage !== undefined
+          ? floatTwinTexture.usage
+          : undefined;
+    const out = {
       id, format: String(format), width, height, dimension, usage,
       sampleCount: sampleCount !== undefined ? sampleCount : 1,
       isSwapchain: Boolean(obj.isSwapchain), label,
       texture: gpuTex || (typeof obj.createView === 'function' ? obj : obj.texture || null),
     };
+    if (floatTwinTexture) {
+      out.floatTwinTexture = floatTwinTexture;
+      if (floatTwinFormat) out.floatTwinFormat = floatTwinFormat;
+      if (floatTwinUsage !== undefined) out.floatTwinUsage = floatTwinUsage;
+    }
+    return out;
   }
 
   function selectProbeTextures(texturesIterable, maxCount) {
@@ -214,6 +253,7 @@
     const isBgra = fmt === 'bgra8unorm' || fmt === 'bgra8unorm-srgb';
     const isRgba8 = fmt === 'rgba8unorm' || fmt === 'rgba8unorm-srgb' || isBgra;
     const isF16 = fmt === 'rgba16float';
+    const isR16F = fmt === 'r16float';
     const isRg11B10 = fmt === 'rg11b10ufloat';
     const isRgb10A2 = fmt === 'rgb10a2unorm';
     const isRgba32 = fmt === 'rgba32float';
@@ -258,6 +298,8 @@
           tmp[2] = view.getFloat32(off + 8, true); tmp[3] = view.getFloat32(off + 12, true);
         } else if (isRg32) {
           tmp[0] = view.getFloat32(off, true); tmp[1] = view.getFloat32(off + 4, true);
+        } else if (isR16F) {
+          tmp[0] = decodeHalfFloat(view.getUint16(off, true));
         } else {
           tmp[0] = view.getFloat32(off, true);
         }
@@ -387,40 +429,100 @@
     const jobs = [];
     let plannedBytes = 0;
     const hasErrorScope = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
-    if (hasErrorScope) device.pushErrorScope('validation');
-    try {
-      const encoder = device.createCommandEncoder({ label: 'frame_visual_probe_readback' });
-      for (let i = 0; i < selected.length && jobs.length < maxTextures; i++) {
-        const entry = selected[i];
-        if (!entry.texture || entry.sampleCount > 1) continue;
-        if (typeof entry.usage === 'number' && (entry.usage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) continue;
-        const bpp = bytesPerPixelForFormat(entry.format);
-        if (bpp <= 0) continue;
-        const bytesPerRow = alignBytesPerRow(entry.width * bpp);
-        const copyBytes = bytesPerRow * entry.height;
-        if (copyBytes <= 0 || plannedBytes + copyBytes > maxBytes) continue;
-        const stagingBuffer = device.createBuffer({
+    for (let i = 0; i < selected.length && jobs.length < maxTextures; i++) {
+      const entry = selected[i];
+      if (!entry.texture || entry.sampleCount > 1) continue;
+      const origFmt = typeof entry.format === 'string' ? entry.format.toLowerCase() : '';
+      let copyTexture = entry.texture;
+      let copyFormat = origFmt;
+      let copyUsage = entry.usage;
+      let sourceFormat = null;
+      let readVia = null;
+      if (isUncopyableDepthFormat(origFmt)) {
+        const twinTex = entry.floatTwinTexture || null;
+        const twinFmt =
+          typeof entry.floatTwinFormat === 'string' && entry.floatTwinFormat
+            ? entry.floatTwinFormat.toLowerCase()
+            : twinTex && typeof twinTex.format === 'string'
+              ? twinTex.format.toLowerCase()
+              : '';
+        if (!twinTex || twinTex.destroyed === true || !READABLE_FLOAT_TWIN_FORMATS[twinFmt]) {
+          continue;
+        }
+        copyTexture = twinTex;
+        copyFormat = twinFmt;
+        copyUsage =
+          twinTex.usage !== undefined
+            ? twinTex.usage
+            : entry.floatTwinUsage !== undefined
+              ? entry.floatTwinUsage
+              : undefined;
+        sourceFormat = origFmt;
+        readVia = twinFmt + '-twin';
+      }
+      if (!copyTexture || copyTexture.destroyed === true) continue;
+      if (typeof copyUsage === 'number' && (copyUsage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) continue;
+      const bpp = bytesPerPixelForFormat(copyFormat);
+      if (bpp <= 0) continue;
+      const bytesPerRow = alignBytesPerRow(entry.width * bpp);
+      const copyBytes = bytesPerRow * entry.height;
+      if (copyBytes <= 0 || plannedBytes + copyBytes > maxBytes) continue;
+
+      let stagingBuffer = null;
+      let scopePushed = false;
+      let scopePromise = null;
+      let submitted = false;
+      try {
+        if (hasErrorScope) {
+          device.pushErrorScope('validation');
+          scopePushed = true;
+        }
+        stagingBuffer = device.createBuffer({
           size: copyBytes, usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_MAP_READ, label: 'frame_visual_probe_staging',
         });
-        const aspect = entry.format.toLowerCase() === 'depth32float' ? 'depth-only' : 'all';
+        const encoder = device.createCommandEncoder({
+          label: 'frame_visual_probe_readback_' + String(entry.id),
+        });
         encoder.copyTextureToBuffer(
-          { texture: entry.texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 }, aspect },
+          { texture: copyTexture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 }, aspect: 'all' },
           { buffer: stagingBuffer, offset: 0, bytesPerRow, rowsPerImage: entry.height },
           { width: entry.width, height: entry.height, depthOrArrayLayers: 1 }
         );
-        plannedBytes += copyBytes;
-        jobs.push({
-          id: entry.id, tier: entry.tier, format: entry.format, width: entry.width, height: entry.height,
-          isSwapchain: entry.isSwapchain, label: entry.label, bytesPerRow, copyBytes, stagingBuffer, destroyed: false,
-        });
+        device.queue.submit([encoder.finish()]);
+        submitted = true;
+      } catch (_) {
+        submitted = false;
+      } finally {
+        if (scopePushed) {
+          try {
+            const popped = device.popErrorScope();
+            if (submitted) {
+              scopePromise =
+                popped && typeof popped.then === 'function'
+                  ? popped.then((err) => err || null, () => ({ message: 'popErrorScope rejected' }))
+                  : popped || null;
+            } else if (popped && typeof popped.catch === 'function') {
+              popped.catch(() => null);
+            }
+          } catch (_e) {
+            scopePromise = null;
+          }
+        }
       }
-      if (jobs.length > 0) device.queue.submit([encoder.finish()]);
-    } catch (_) {
-      destroyPendingJobs(jobs);
-      if (hasErrorScope) { try { await device.popErrorScope(); } catch (_e) {} }
-      return [];
+      if (!submitted) {
+        if (stagingBuffer && typeof stagingBuffer.destroy === 'function') {
+          try { stagingBuffer.destroy(); } catch (_e) {}
+        }
+        continue;
+      }
+      plannedBytes += copyBytes;
+      jobs.push({
+        id: entry.id, tier: entry.tier, format: copyFormat, sourceFormat, readVia,
+        width: entry.width, height: entry.height,
+        isSwapchain: entry.isSwapchain, label: entry.label,
+        bytesPerRow, copyBytes, stagingBuffer, scopePromise, destroyed: false,
+      });
     }
-    if (hasErrorScope) { try { await device.popErrorScope(); } catch (_) {} }
     if (jobs.length === 0) return [];
 
     const results = [];
@@ -430,15 +532,22 @@
         const job = jobs[i];
         let mapped = false;
         try {
+          if (job.scopePromise !== null && job.scopePromise !== undefined) {
+            const validationError = await job.scopePromise;
+            if (validationError) continue;
+          }
           await job.stagingBuffer.mapAsync(GPU_MAP_MODE_READ);
           mapped = true;
           const range = job.stagingBuffer.getMappedRange(0, job.copyBytes);
           const stats = summarizeTextureBytes(new Uint8Array(range), job.format, job.width, job.height, job.bytesPerRow);
           if (stats) {
             actualReadBytes += job.copyBytes;
-            results.push({
+            const item = {
               id: job.id, tier: job.tier, isSwapchain: job.isSwapchain, label: job.label, bytesRead: job.copyBytes, stats,
-            });
+            };
+            if (job.sourceFormat) item.sourceFormat = job.sourceFormat;
+            if (job.readVia) item.readVia = job.readVia;
+            results.push(item);
           }
         } catch (_) {
           // Non-fatal: individual staging buffer readback failed.
@@ -541,7 +650,8 @@
   }
 
   const exportedApi = Object.freeze({
-    DEFAULT_CONFIG, alignBytesPerRow, bytesPerPixelForFormat, decodeHalfFloat, decodeUnsignedSmallFloat,
+    DEFAULT_CONFIG, DEFAULT_MAX_READBACK_BYTES, alignBytesPerRow, bytesPerPixelForFormat,
+    isUncopyableDepthFormat, decodeHalfFloat, decodeUnsignedSmallFloat,
     classifyTextureTier, selectProbeTextures, summarizeTextureBytes, sanitizePassSummary,
     captureFrameTextures, createFrameVisualProbe,
   });

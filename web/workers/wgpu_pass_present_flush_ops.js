@@ -1325,11 +1325,27 @@
             texture: presentTex,
           });
         }
+        const depthTwinMap =
+          processor._textureTwins &&
+          processor._textureTwins._depthTwinSources &&
+          typeof processor._textureTwins._depthTwinSources.get === 'function'
+            ? processor._textureTwins._depthTwinSources
+            : null;
         if (processor.textures && typeof processor.textures.entries === 'function') {
           for (const [texId, tex] of processor.textures.entries()) {
             if (!tex || tex.destroyed === true) continue;
             const m = (tpMeta && tpMeta.get(texId)) || (procMeta && procMeta.get(texId)) || null;
-            candidates.push({
+            const twinEntry = depthTwinMap ? depthTwinMap.get(texId) : null;
+            const floatTwin =
+              twinEntry &&
+              !twinEntry.destroyed &&
+              twinEntry.kind === 'depth' &&
+              twinEntry.twinTexture &&
+              twinEntry.twinTexture.destroyed !== true &&
+              (twinEntry.twinFormat === 'r32float' || twinEntry.twinFormat === 'r16float')
+                ? twinEntry
+                : null;
+            const cand = {
               id: texId,
               format: (m && m.format) || tex.format || '',
               width: (m && m.width) || tex.width || 0,
@@ -1350,7 +1366,12 @@
                     ? m.label
                     : null,
               texture: tex,
-            });
+            };
+            if (floatTwin) {
+              cand.floatTwinTexture = floatTwin.twinTexture;
+              cand.floatTwinFormat = floatTwin.twinFormat;
+            }
+            candidates.push(cand);
           }
         }
         try {

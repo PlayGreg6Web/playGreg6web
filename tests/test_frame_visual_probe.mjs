@@ -75,7 +75,8 @@ test('configuration defaults and heavy-frame gating trigger on configured frames
   assert.deepEqual(probeMod.DEFAULT_CONFIG.heavyFrames, [1, 10, 30, 55, 80]);
   assert.equal(probeMod.DEFAULT_CONFIG.minDrawsForHeavy, 20);
   assert.equal(probeMod.DEFAULT_CONFIG.maxTexturesPerCapture, 32);
-  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 16 * 1024 * 1024);
+  assert.equal(probeMod.DEFAULT_MAX_READBACK_BYTES, 128 * 1024 * 1024);
+  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 128 * 1024 * 1024);
 
   const probe = probeMod.createFrameVisualProbe({
     enabled: true,
@@ -171,10 +172,17 @@ test('alignBytesPerRow and bytesPerPixelForFormat handle valid and unsupported f
   assert.equal(probeMod.bytesPerPixelForFormat('rgb10a2unorm'), 4);
   assert.equal(probeMod.bytesPerPixelForFormat('rgba32float'), 16);
   assert.equal(probeMod.bytesPerPixelForFormat('rg32float'), 8);
+  assert.equal(probeMod.bytesPerPixelForFormat('r16float'), 2);
   assert.equal(probeMod.bytesPerPixelForFormat('r32float'), 4);
   assert.equal(probeMod.bytesPerPixelForFormat('depth32float'), 4);
   assert.equal(probeMod.bytesPerPixelForFormat('r32uint'), 4);
   assert.equal(probeMod.bytesPerPixelForFormat('rg32uint'), 8);
+  assert.equal(probeMod.isUncopyableDepthFormat('depth32float'), true);
+  assert.equal(probeMod.isUncopyableDepthFormat('depth24plus'), true);
+  assert.equal(probeMod.isUncopyableDepthFormat('depth24plus-stencil8'), true);
+  assert.equal(probeMod.isUncopyableDepthFormat('depth32float-stencil8'), true);
+  assert.equal(probeMod.isUncopyableDepthFormat('r32float'), false);
+  assert.equal(probeMod.isUncopyableDepthFormat('rgba16float'), false);
 
   // Unsupported / compressed / non-copyable formats return 0.
   assert.equal(probeMod.bytesPerPixelForFormat('bc1-rgba-unorm'), 0);
@@ -342,22 +350,27 @@ test('recordPassSummary and formatPassReport preserve concrete pipeline state in
   assert.equal(p1.topology, 'triangle-strip');
 });
 
-test('captureFrameTextures bounds readback bytes, skips unsupported textures, cleans up staging buffers on error, and logs JSON', async () => {
+test('captureFrameTextures bounds readback bytes, skips raw uncopyable depth & unsupported textures, reads depth float twin, isolates encoders, and cleans up staging buffers', async () => {
   const logs = [];
   const createdBuffers = [];
   const copyCalls = [];
+  let encoderCount = 0;
   let submitCount = 0;
+  let scopePushCount = 0;
+  let scopePopCount = 0;
 
   // Prepare deterministic pixel payloads per mock texture
   const exposureBytes = new Uint8Array(256);
   new DataView(exposureBytes.buffer).setFloat32(0, 0.75, true);
-  const depthBytes = new Uint8Array(2 * 256);
-  new DataView(depthBytes.buffer).setFloat32(0, 0.25, true);
-  new DataView(depthBytes.buffer).setFloat32(256, 0.5, true);
+  const depthTwinBytes = new Uint8Array(2 * 256);
+  new DataView(depthTwinBytes.buffer).setFloat32(0, 0.25, true);
+  new DataView(depthTwinBytes.buffer).setFloat32(256, 0.5, true);
 
   const payloadByTex = new Map();
   const texExposure = { label: 'auto_exposure' };
-  const texDepth = { label: 'main_depth' };
+  const texRawDepth = { label: 'raw_depth32float_no_twin' };
+  const texDepthWithTwin = { label: 'main_depth_src' };
+  const texDepthTwinR32F = { label: 'main_depth_r32f_twin', format: 'r32float', usage: 0x15 };
   const texFailMap = { label: 'failing_map' };
   const texTooBig = { label: 'oversized_hdr' };
   const texBc7 = { label: 'world_bc7' };
@@ -365,11 +378,11 @@ test('captureFrameTextures bounds readback bytes, skips unsupported textures, cl
   const texNoCopySrc = { label: 'no_copy_src' };
 
   payloadByTex.set(texExposure, exposureBytes);
-  payloadByTex.set(texDepth, depthBytes);
+  payloadByTex.set(texDepthTwinR32F, depthTwinBytes);
 
   const mockDevice = {
-    pushErrorScope() {},
-    popErrorScope() { return Promise.resolve(null); },
+    pushErrorScope() { scopePushCount++; },
+    popErrorScope() { scopePopCount++; return Promise.resolve(null); },
     createBuffer(desc) {
       const buf = {
         desc,
@@ -393,6 +406,7 @@ test('captureFrameTextures bounds readback bytes, skips unsupported textures, cl
       return buf;
     },
     createCommandEncoder() {
+      encoderCount++;
       return {
         copyTextureToBuffer(src, dst, size) {
           dst.buffer.sourceTex = src.texture;
@@ -412,11 +426,22 @@ test('captureFrameTextures bounds readback bytes, skips unsupported textures, cl
     { id: 'no_copy', format: 'rgba8unorm', width: 4, height: 4, usage: 0x10, texture: texNoCopySrc },
     { id: 'oversized', format: 'rgba16float', width: 1920, height: 1080, usage: 0x05, texture: texTooBig },
     { id: 'exposure', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texExposure },
-    { id: 'depth', format: 'depth32float', width: 2, height: 2, usage: 0x05, texture: texDepth },
+    { id: 'raw_depth', format: 'depth32float', width: 2, height: 2, usage: 0x15, texture: texRawDepth },
+    { id: 'depth_d24', format: 'depth24plus', width: 2, height: 2, usage: 0x15, texture: { label: 'd24' } },
+    { id: 'depth_d32s8', format: 'depth32float-stencil8', width: 2, height: 2, usage: 0x15, texture: { label: 'd32s8' } },
+    {
+      id: 'depth_twinned',
+      format: 'depth32float',
+      width: 2,
+      height: 2,
+      usage: 0x15,
+      texture: texDepthWithTwin,
+      floatTwinTexture: texDepthTwinR32F,
+    },
     { id: 'fail_map', format: 'rgba8unorm', width: 2, height: 2, usage: 0x05, texture: texFailMap },
   ];
 
-  // Budget of 2048 bytes excludes 1920x1080 rgba16float (~16MB) but allows exposure (256B), depth (512B), fail_map (512B).
+  // Budget of 2048 bytes excludes 1920x1080 rgba16float (~16MB) but allows exposure (256B), depth_twinned (512B), fail_map (512B).
   const probe = probeMod.createFrameVisualProbe({
     enabled: true,
     maxTexturesPerCapture: 10,
@@ -426,15 +451,22 @@ test('captureFrameTextures bounds readback bytes, skips unsupported textures, cl
   probe.beginFrame(42, 30);
 
   const results = await probe.captureFrameTextures(mockDevice, textures);
-  assert.equal(submitCount, 1);
+  // Per-texture isolated encoder, submit, and validation error scope (3 copied textures).
+  assert.equal(encoderCount, 3);
+  assert.equal(submitCount, 3);
+  assert.equal(scopePushCount, 3);
+  assert.equal(scopePopCount, 3);
   assert.equal(copyCalls.length, 3);
+  assert.equal(copyCalls.some((c) => c.src.texture === texRawDepth), false, 'raw depth32float must never be copied');
+  assert.equal(copyCalls.some((c) => c.src.texture === texDepthWithTwin), false, 'depth32float source must not be copied directly');
   assert.equal(copyCalls[0].src.texture, texExposure);
   assert.equal(copyCalls[0].src.mipLevel, 0);
   assert.equal(copyCalls[0].src.origin.z, 0);
   assert.equal(copyCalls[0].src.aspect, 'all');
-  const depthCopy = copyCalls.find((c) => c.src.texture === texDepth);
-  assert.equal(depthCopy.src.aspect, 'depth-only');
-  assert.equal(depthCopy.dst.bytesPerRow, 256);
+  const depthTwinCopy = copyCalls.find((c) => c.src.texture === texDepthTwinR32F);
+  assert.ok(depthTwinCopy, 'depth32float with r32float twin must copy from the r32float twin');
+  assert.equal(depthTwinCopy.src.aspect, 'all');
+  assert.equal(depthTwinCopy.dst.bytesPerRow, 256);
 
   // Every staging buffer created MUST be destroyed (and mapped ones unmapped), including the failing one.
   assert.equal(createdBuffers.length, 3);
@@ -447,7 +479,9 @@ test('captureFrameTextures bounds readback bytes, skips unsupported textures, cl
   assert.equal(results.length, 2);
   assert.equal(results[0].id, 'exposure');
   assert.equal(results[0].stats.meanVal, 0.75);
-  assert.equal(results[1].id, 'depth');
+  assert.equal(results[1].id, 'depth_twinned');
+  assert.equal(results[1].sourceFormat, 'depth32float');
+  assert.equal(results[1].readVia, 'r32float-twin');
   assert.equal(results[1].stats.nonZeroPct, 50);
 
   assert.equal(logs.length, 1);
@@ -456,4 +490,131 @@ test('captureFrameTextures bounds readback bytes, skips unsupported textures, cl
   assert.equal(logged.frameIndex, 42);
   assert.equal(logged.textureCount, 2);
   assert.equal(logged.totalReadbackBytes, 256 + 512);
+});
+
+test('captureFrameTextures isolates per-texture encoder errors and validation error scopes without dropping sibling textures', async () => {
+  const goodBytes = new Uint8Array(256);
+  new DataView(goodBytes.buffer).setFloat32(0, 1.25, true);
+  const r16fTwinBytes = new Uint8Array(256);
+  new DataView(r16fTwinBytes.buffer).setUint16(0, 0x3c00, true); // 1.0 half-float
+
+  const texThrowCopy = { label: 'throws_in_copy' };
+  const texValidationErr = { label: 'dawn_validation_error' };
+  const texGood = { label: 'good_hdr_target' };
+  const texDepthR16Src = { label: 'depth_r16_src' };
+  const texDepthR16Twin = { label: 'depth_r16_twin', format: 'r16float', usage: 0x15 };
+  const texTwinNoCopySrc = { label: 'depth_twin_no_copy', format: 'r32float', usage: 0x14 };
+
+  const payloadByTex = new Map([
+    [texGood, goodBytes],
+    [texDepthR16Twin, r16fTwinBytes],
+  ]);
+
+  const createdBuffers = [];
+  const scopeResults = [];
+  let scopePushes = 0;
+  let scopePops = 0;
+  let lastCopiedTex = null;
+
+  const mockDevice = {
+    pushErrorScope(filter) {
+      assert.equal(filter, 'validation');
+      scopePushes++;
+      lastCopiedTex = null;
+    },
+    popErrorScope() {
+      scopePops++;
+      const err = lastCopiedTex === texValidationErr ? { message: 'mock GPUValidationError' } : null;
+      scopeResults.push(err);
+      return Promise.resolve(err);
+    },
+    createBuffer(desc) {
+      const buf = {
+        desc,
+        mapped: false,
+        unmapped: false,
+        destroyed: false,
+        sourceTex: null,
+        mapAsync() {
+          if (this.sourceTex === texValidationErr) {
+            throw new Error('mapAsync must not be called when validation error scope failed');
+          }
+          this.mapped = true;
+          return Promise.resolve();
+        },
+        getMappedRange(offset, size) {
+          const src = payloadByTex.get(this.sourceTex) || new Uint8Array(desc.size);
+          return src.buffer.slice(src.byteOffset + (offset || 0), src.byteOffset + (offset || 0) + (size || desc.size));
+        },
+        unmap() { this.unmapped = true; },
+        destroy() { this.destroyed = true; },
+      };
+      createdBuffers.push(buf);
+      return buf;
+    },
+    createCommandEncoder() {
+      return {
+        copyTextureToBuffer(src, dst) {
+          lastCopiedTex = src.texture;
+          dst.buffer.sourceTex = src.texture;
+          if (src.texture === texThrowCopy) {
+            throw new Error('synchronous copyTextureToBuffer failure');
+          }
+        },
+        finish() { return { cmdBuf: true }; },
+      };
+    },
+    queue: { submit() {} },
+  };
+
+  const results = await probeMod.captureFrameTextures(mockDevice, [
+    { id: 'a_throw', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texThrowCopy },
+    { id: 'b_valerr', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texValidationErr },
+    { id: 'c_good', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texGood },
+    {
+      id: 'd_r16_twin',
+      format: 'depth24plus-stencil8',
+      width: 1,
+      height: 1,
+      usage: 0x15,
+      texture: texDepthR16Src,
+      twinTexture: texDepthR16Twin,
+    },
+    {
+      id: 'e_twin_no_copy_src',
+      format: 'depth32float',
+      width: 1,
+      height: 1,
+      usage: 0x15,
+      texture: { label: 'depth_no_copy_twin_src' },
+      floatTwinTexture: texTwinNoCopySrc,
+    },
+  ], { logFn() {} });
+
+  assert.equal(scopePushes, 4);
+  assert.equal(scopePops, 4, 'pushErrorScope and popErrorScope must remain balanced even when copyTextureToBuffer throws');
+  assert.equal(results.length, 2);
+  assert.equal(results[0].id, 'c_good');
+  assert.equal(results[0].stats.meanVal, 1.25);
+  assert.equal(results[1].id, 'd_r16_twin');
+  assert.equal(results[1].sourceFormat, 'depth24plus-stencil8');
+  assert.equal(results[1].readVia, 'r16float-twin');
+  assert.equal(results[1].stats.meanVal, 1);
+
+  for (const buf of createdBuffers) {
+    assert.equal(buf.destroyed, true, 'every staging buffer must be destroyed');
+  }
+
+  // Also works when mock device omits pushErrorScope / popErrorScope entirely.
+  const noScopeDevice = {
+    createBuffer: mockDevice.createBuffer.bind(mockDevice),
+    createCommandEncoder: mockDevice.createCommandEncoder.bind(mockDevice),
+    queue: { submit() {} },
+  };
+  const noScopeRes = await probeMod.captureFrameTextures(noScopeDevice, [
+    { id: 'throw_no_scope', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texThrowCopy },
+    { id: 'good_no_scope', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texGood },
+  ], { logFn() {} });
+  assert.equal(noScopeRes.length, 1);
+  assert.equal(noScopeRes[0].id, 'good_no_scope');
 });

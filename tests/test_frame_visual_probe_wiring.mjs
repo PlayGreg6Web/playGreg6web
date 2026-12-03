@@ -7,6 +7,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { bootstrapPlayGta6App } from '../web/app_bootstrap.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -569,17 +570,209 @@ test('enabled (visualProbe: true) worker init records concrete pass metadata and
     assert.ok(capturedIds.includes('swapchain'), 'swapchain should be captured');
     assert.ok(capturedIds.includes(7313), 'auto-exposure 7313 should be captured');
     assert.ok(capturedIds.includes(298), 'HDR 298 should be captured');
-    assert.ok(capturedIds.includes(305), 'depth 305 should be captured');
+    assert.equal(capturedIds.includes(305), false, 'raw depth32float 305 without float twin must be skipped cleanly');
     assert.ok(capturedIds.includes(401), 'visbuffer 401 should be captured');
     assert.ok(capturedIds.includes(402), 'gbuffer 402 should be captured');
 
-    const depthCopy = harness.copyCalls.find((c) => c.src.texture === depth305);
-    assert.ok(depthCopy, 'depth 305 must be copied via copyTextureToBuffer');
-    assert.equal(depthCopy.src.aspect, 'depth-only');
+    const rawDepthCopy = harness.copyCalls.find((c) => c.src.texture === depth305);
+    assert.equal(rawDepthCopy, undefined, 'raw depth32float 305 must NEVER be passed to copyTextureToBuffer');
     for (const buf of harness.createdStagingBuffers) {
       assert.equal(buf.destroyed, true, 'every visual probe staging buffer must be destroyed');
     }
+
+    // Now attach an active r32float depth twin for depth 305 via processor._textureTwins and verify
+    // _emitVisualProbeFrame forwards floatTwinTexture so depth 305 is captured cleanly via its r32float twin.
+    const twinBytes = new Uint8Array(16 * 256);
+    new DataView(twinBytes.buffer).setFloat32(0, 0.75, true);
+    const depth305TwinTex = {
+      label: 'depth_305_r32f_twin',
+      format: 'r32float',
+      width: 16,
+      height: 16,
+      dimension: '2d',
+      usage: 0x10 | 0x04 | 0x01,
+      sampleCount: 1,
+      destroyed: false,
+    };
+    harness.payloadByTex.set(depth305TwinTex, twinBytes);
+    proc._textureTwins = {
+      _depthTwinSources: new Map([
+        [
+          305,
+          {
+            kind: 'depth',
+            texId: 305,
+            sourceTexture: depth305,
+            sourceFormat: 'depth32float',
+            twinTexture: depth305TwinTex,
+            twinFormat: 'r32float',
+            destroyed: false,
+          },
+        ],
+      ]),
+    };
+    proc._visualProbe.reset();
+    logs.length = 0;
+    harness.copyCalls.length = 0;
+    proc.executeCommandBuffer(heavyDraws.finish());
+    assert.ok(proc._lastVisualProbeCapturePromise);
+    await proc._lastVisualProbeCapturePromise;
+
+    const twinTexLog = logs.find((l) => typeof l === 'string' && l.startsWith('[visual_probe_textures] '));
+    assert.ok(twinTexLog, 'second heavy frame must emit [visual_probe_textures] log');
+    const twinTexJson = JSON.parse(twinTexLog.slice('[visual_probe_textures] '.length));
+    const depthEntry = twinTexJson.textures.find((t) => t.id === 305);
+    assert.ok(depthEntry, 'depth 305 with r32float twin should be captured');
+    assert.equal(depthEntry.sourceFormat, 'depth32float');
+    assert.equal(depthEntry.readVia, 'r32float-twin');
+    assert.ok(depthEntry.stats && depthEntry.stats.maxVal === 0.75);
+    assert.equal(
+      harness.copyCalls.some((c) => c.src.texture === depth305TwinTex && c.src.aspect === 'all'),
+      true,
+      'depth 305 must be copied from its r32float twin with aspect all'
+    );
+    assert.equal(
+      harness.copyCalls.some((c) => c.src.texture === depth305),
+      false,
+      'raw depth32float 305 must still never be copied directly'
+    );
   });
+});
+
+test('app_bootstrap.js forwards ?visualProbe=1 and ?visual_probe=1 into loader worker init and loader.js forwards into gpuInit', async () => {
+  const createEventTarget = (extra = {}) => {
+    const map = new Map();
+    return {
+      ...extra,
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, new Set());
+        map.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (map.has(type)) map.get(type).delete(fn);
+      },
+    };
+  };
+
+  const runBootstrapWithSearch = async (search) => {
+    const posted = [];
+    const mockWorker = createEventTarget({
+      postMessage(msg) {
+        posted.push(msg);
+      },
+      terminate() {},
+    });
+    const canvas = createEventTarget({
+      width: 1280,
+      height: 720,
+      style: {},
+      clientWidth: 1280,
+      clientHeight: 720,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      transferControlToOffscreen: () => ({ width: 1280, height: 720 }),
+      getContext: () => null,
+    });
+    const windowObj = createEventTarget({
+      crossOriginIsolated: true,
+      innerWidth: 1280,
+      innerHeight: 720,
+      devicePixelRatio: 1,
+      location: { origin: 'https://playgta6.local', search, href: `https://playgta6.local/${search}` },
+      SharedArrayBuffer,
+      WebAssembly,
+    });
+    const documentObj = createEventTarget({
+      visibilityState: 'visible',
+      hidden: false,
+      pointerLockElement: null,
+      getElementById: () => null,
+      querySelector: () => null,
+      createElement: () => canvas,
+    });
+    const navigatorObj = {
+      hardwareConcurrency: 8,
+      deviceMemory: 16,
+      userAgent: 'TestChrome/130',
+      gpu: {
+        async requestAdapter() {
+          return {
+            features: new Set(),
+            limits: {},
+            info: { vendor: 'mock', architecture: 'test', description: 'Mock GPU' },
+          };
+        },
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    };
+    const fetchImpl = async (url) => {
+      const s = String(url);
+      if (s.includes('/api/status')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            ok: true,
+            coopCoep: true,
+            hasWasmBinary: true,
+            runtimeWasm: '/dist/runtime.wasm',
+            gameDirConfigured: true,
+          }),
+        };
+      }
+      return { ok: false, status: 404, headers: { get: () => null }, json: async () => ({}) };
+    };
+    const hud = {
+      setStatus() {},
+      setPhase() {},
+      setProgress() {},
+      setDiagnostics() {},
+      setCapabilities() {},
+      appendLog() {},
+      showError() {},
+      hideError() {},
+      update() {},
+      destroy() {},
+    };
+    const app = bootstrapPlayGta6App({
+      windowObj,
+      documentObj,
+      navigatorObj,
+      fetchImpl,
+      canvas,
+      hud,
+      now: () => 1000,
+      raf: () => 1,
+      cancelRaf() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      enableBootOrchestrator: false,
+      createWasmWorker: () => mockWorker,
+    });
+    try {
+      const started = await app.start();
+      assert.equal(started.ok, true);
+      return posted[0];
+    } finally {
+      await app.destroy();
+    }
+  };
+
+  const defaultInit = await runBootstrapWithSearch('');
+  assert.equal('visualProbe' in defaultInit, false);
+  assert.equal('visualProbe' in loaderMod.applySkipShadersToGpuInit({}, defaultInit), false);
+
+  const disabledInit = await runBootstrapWithSearch('?visualProbe=0');
+  assert.equal('visualProbe' in disabledInit, false);
+  assert.equal('visualProbe' in loaderMod.applySkipShadersToGpuInit({}, disabledInit), false);
+
+  const camelInit = await runBootstrapWithSearch('?visualProbe=1');
+  assert.equal(camelInit.visualProbe, true);
+  assert.equal(loaderMod.applySkipShadersToGpuInit({}, camelInit).visualProbe, true);
+
+  const snakeInit = await runBootstrapWithSearch('?visual_probe=1');
+  assert.equal(snakeInit.visualProbe, true);
+  assert.equal(loaderMod.applySkipShadersToGpuInit({}, snakeInit).visualProbe, true);
 });
 
 test('classic Web Worker importScripts loads frame_visual_probe.js via wgpu_worker_init when visualProbe: true', async () => {

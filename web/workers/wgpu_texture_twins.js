@@ -25,6 +25,7 @@
   }
 
   // WebGPU GPUTextureUsage flags (spec §6.3 / playgta6_abi.h).
+  const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
   const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
   const GPU_TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
   const TWIN_TEXTURE_USAGE =
@@ -523,7 +524,7 @@
           mipLevelCount: geom.mipLevelCount,
           sampleCount: 1,
           format: twinFormat,
-          usage: TWIN_TEXTURE_USAGE,
+          usage: kind === 'depth' ? TWIN_TEXTURE_USAGE | GPU_TEXTURE_USAGE_COPY_SRC : TWIN_TEXTURE_USAGE,
         });
       } catch (_) {
         return null;
