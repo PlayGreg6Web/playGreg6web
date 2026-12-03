@@ -3073,7 +3073,8 @@ class TestSplitModules(unittest.TestCase):
 
             self.assertTrue(report_ok.ok, report_ok.errors)
             self.assertFalse(report_ok.exceeds_v8_1gib_limit)
-            self.assertEqual(report_ok.warnings, [])
+            # Only the multi-part indirect-call inline cache note (#2419); no V8 limit warning.
+            self.assertEqual(report_ok.warnings, [bgw.INDIRECT_CALL_CACHE_SPLIT_WARNING.format(parts=3)])
             self.assertEqual(report_ok.wasm_bytes, 500 * 1024 * 1024)
             self.assertTrue(all(not s.exceeds_v8_1gib_limit for s in report_ok.side_modules))
 
@@ -3115,7 +3116,9 @@ class TestSplitModules(unittest.TestCase):
                 [s.exceeds_v8_1gib_limit for s in report_side_over.side_modules],
                 [False, True, False, False],
             )
-            self.assertEqual(len(report_side_over.warnings), 1)
+            # The V8 limit warning, then the multi-part indirect-call inline cache note (#2419).
+            self.assertEqual(len(report_side_over.warnings), 2)
+            self.assertIn("indirect-call inline cache", report_side_over.warnings[1])
             self.assertIn("guest_part_1.wasm", report_side_over.warnings[0])
             self.assertIn(str(over_one), report_side_over.warnings[0])
             self.assertIn("1073741824", report_side_over.warnings[0])
@@ -3157,7 +3160,7 @@ class TestSplitModules(unittest.TestCase):
             self.assertTrue(report_main_over.ok, report_main_over.errors)
             self.assertTrue(report_main_over.exceeds_v8_1gib_limit)
             self.assertTrue(all(not s.exceeds_v8_1gib_limit for s in report_main_over.side_modules))
-            self.assertEqual(len(report_main_over.warnings), 1)
+            self.assertEqual(len(report_main_over.warnings), 2)  # + the inline cache note (#2419)
             self.assertIn("runtime.wasm", report_main_over.warnings[0])
 
     def test_split_modules_cli_dry_run_sanitization_and_invalid_values(self) -> None:
@@ -6816,7 +6819,7 @@ class TestWasmBinaryTelemetryAndShardBuilds(unittest.TestCase):
             self.assertEqual(report.wasm_metrics.total_table_size, 68)
             self.assertEqual(report.wasm_metrics.shard_dispatch_exports, 4)
             self.assertEqual(report.wasm_metrics.shard_table_exports, 1)
-            self.assertEqual(report.warnings, [])
+            self.assertEqual(report.warnings, [bgw.INDIRECT_CALL_CACHE_SPLIT_WARNING.format(parts=2)])
 
             # guest_manifest.json contains backwards-compatible sideModules + numeric wasmMetrics.
             gm_path = out_dir / bgw.GUEST_MANIFEST_FILE
