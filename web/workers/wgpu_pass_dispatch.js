@@ -6480,6 +6480,7 @@
       }
       if (chunkCb !== null) {
         try {
+          if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('chunk');
           device.queue.submit([chunkCb]);
           this._midFrameSubmitChunks += 1;
         } catch (err) {
@@ -8214,6 +8215,7 @@
       if (ps) {
         ps.chunkDrawCount = (ps.chunkDrawCount || 0) + 1;
       }
+      if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDraw(activePipelineId);
       if (ps.specializedActiveKey === null && activePipelineId !== null) {
         this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
       }
@@ -8913,6 +8915,7 @@
             try {
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
               processor._computeDispatchCount += 1;
+              if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
@@ -9027,6 +9030,7 @@
             try {
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
+              if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
@@ -9245,6 +9249,7 @@
       if (commandBuffer !== null) {
         const submitStartMs = processor._gpuStallWarnMs > 0 || profilePresent ? processor._getNowMs() : 0;
         try {
+          if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
           processor.device.queue.submit([commandBuffer]);
           submitted = true;
         } catch (err) {
@@ -10392,6 +10397,7 @@
                 try {
                   pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
                   processor._computeDispatchCount += 1;
+                  if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
                   this._noteComputeDispatchAndMaybeSplitPass(processor, renderStateExt);
                 } catch (err) {
@@ -10483,6 +10489,7 @@
                 try {
                   pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
                   processor._computeDispatchCount += 1;
+                  if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
                   this._noteComputeDispatchAndMaybeSplitPass(processor, renderStateExt);
                 } catch (err) {
@@ -11005,6 +11012,7 @@
           const cb = finalEncoder ? finalEncoder.finish() : null;
           if (cb && processor.device.queue && typeof processor.device.queue.submit === 'function') {
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
+            if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
             processor.device.queue.submit([cb]);
             if (processor._gpuStallWarnMs > 0) {
               processor._maybeWarnGpuStall(

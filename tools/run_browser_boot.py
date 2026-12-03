@@ -9480,6 +9480,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="opt-in lazy PSO compile (?lazyPso=1, web/workers/lazy_pso_compile.js; #2419)",
     )
     p.add_argument(
+        "--gpu-breadcrumbs",
+        nargs="?",
+        type=int,
+        const=1,
+        default=None,
+        metavar="N",
+        help="opt-in GPU submit breadcrumbs (?gpuBreadcrumbs=N, web/workers/gpu_submit_breadcrumbs.js): small "
+        "submits (N dispatches each, default 8); a device loss logs the unfinished ones as [gpu_breadcrumbs] (#2419)",
+    )
+    p.add_argument(
         "--quiet-server",
         action="store_true",
         help="pass --quiet to server/serve_local.py to suppress per-request access logs during long captures",
@@ -9650,6 +9660,8 @@ def _run(
     )
     if args.lazy_pso:
         pipeline_warm_query = [*pipeline_warm_query, ("lazyPso", "1")]
+    if args.gpu_breadcrumbs is not None:
+        pipeline_warm_query = [*pipeline_warm_query, ("gpuBreadcrumbs", str(max(1, args.gpu_breadcrumbs)))]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),
