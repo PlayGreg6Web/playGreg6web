@@ -697,6 +697,7 @@ test('loader.js coordinator VM handles flush-userdata message and replies with u
         return sharedStore;
       },
     },
+    PlayGta6LoaderBcpackTables: require('../web/workers/loader_bcpack_tables.js'),
     importScripts: () => {},
     fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
   };
