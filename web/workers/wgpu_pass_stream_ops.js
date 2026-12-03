@@ -683,6 +683,45 @@
     /**
      * Dispatch one packet of a command stream. Returns the number of presents (0 or 1).
      */
+    // #2419 computeNoSkip (opt-in, ?computeNoSkip=1): a compute pipeline still compiling is built
+    // synchronously at SetComputePipeline instead of its dispatches being skipped. A skipped
+    // GPU-driven writer dispatch leaves its indirect args at 0 and so zeroes every later
+    // ExecuteIndirect that consumes them. The GPU queue orders the compile before the dispatch, so
+    // the JS thread never waits. Pipelines whose ranged WGSL is still being fetched cannot be built
+    // yet and keep the skip path ('ranged'); 'started' = its shader is being re-fetched first.
+    TargetProto._resolveComputePipelineNow = function _resolveComputePipelineNow(processor, pipelineId) {
+      if (!processor._computeNoSkipStats) {
+        processor._computeNoSkipStats = { ready: 0, started: 0, ranged: 0, unavailable: 0, syncMs: 0, maxSyncMs: 0 };
+      }
+      const stats = processor._computeNoSkipStats;
+      const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
+      const t0 = processor._getNowMs();
+      const status =
+        rsExt && typeof rsExt.resolveAsyncPipelineNow === 'function'
+          ? rsExt.resolveAsyncPipelineNow('compute', pipelineId)
+          : 'unavailable';
+      const ms = processor._getNowMs() - t0;
+      stats.syncMs += ms;
+      if (ms > stats.maxSyncMs) stats.maxSyncMs = ms;
+      if (status === 'ready' || status === 'started') {
+        stats[status] += 1;
+      } else if (processor._pendingRangedPipelines && processor._pendingRangedPipelines.has(pipelineId)) {
+        stats.ranged += 1;
+      } else {
+        stats.unavailable += 1;
+      }
+      const total = stats.ready + stats.started + stats.ranged + stats.unavailable;
+      if ((total & (total - 1)) === 0 || total % 4096 === 0) {
+        processor._logDiagnostic(
+          'info',
+          `[compute_no_skip] ready=${stats.ready} started=${stats.started} ranged=${stats.ranged} ` +
+            `unavailable=${stats.unavailable} syncMs=${Math.round(stats.syncMs)} maxSyncMs=${Math.round(stats.maxSyncMs)} ` +
+            `pendingSkips=${processor._pendingAsyncPipelineSkips} frame=${processor.frameCount}`
+        );
+      }
+      return status === 'ready';
+    };
+
     TargetProto.dispatchPacket = function dispatchPacket(processor, opcode, view, payloadOffset, payloadBytes) {
       switch (opcode) {
         case OPCODES.NOP:
@@ -955,7 +994,8 @@
             cmd.pipelineId = pipelineId;
             if (
               !processor.computePipelines.has(pipelineId) &&
-              processor.isAsyncPipelinePending(pipelineId)
+              processor.isAsyncPipelinePending(pipelineId) &&
+              !(processor._computeNoSkip === true && this._resolveComputePipelineNow(processor, pipelineId))
             ) {
               this._promotePendingAsyncPipeline(processor, pipelineId, 'compute');
             }

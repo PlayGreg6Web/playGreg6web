@@ -698,6 +698,8 @@
       snapshot.asyncPipelineStats = resolveAsyncPipelineTelemetry(processor);
       // W168: async pipeline priority & compile-latency telemetry (null when disabled).
       snapshot.asyncPipelineCompileStats = resolveAsyncPipelineCompileTelemetry(processor);
+      // #2419 opt-in computeNoSkip counters (wgpu_pass_stream_ops.js _resolveComputePipelineNow).
+      if (processor._computeNoSkipStats) snapshot.computeNoSkip = { ...processor._computeNoSkipStats };
       // W179: bounded, sanitized categorized missing-shader summary (null when unavailable).
       snapshot.missingShaderSummary = resolveMissingShaderSummaryTelemetry(
         processor,

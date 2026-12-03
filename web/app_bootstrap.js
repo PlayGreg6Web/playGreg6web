@@ -375,6 +375,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let rbTrace = null;
       // Opt-in 3D-world frame visual probe (web/workers/frame_visual_probe.js): ?visualProbe=1 / ?visual_probe=1.
       let visualProbe = null;
+      // #2419: opt-in synchronous build of pending compute pipelines instead of skipping dispatches.
+      let computeNoSkip = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -395,13 +397,15 @@ export function bootstrapPlayGta6App(options = {}) {
           rbTrace = parseBooleanQueryFlag(v);
         } else if (lower === 'visualprobe' || lower === 'visual_probe') {
           visualProbe = parseBooleanQueryFlag(v);
+        } else if (lower === 'computenoskip' || lower === 'compute_no_skip') {
+          computeNoSkip = parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, visualProbe };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, visualProbe, computeNoSkip };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, visualProbe: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, visualProbe: null, computeNoSkip: null };
     }
   })();
   const splashOverlayOptions =
@@ -916,6 +920,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (skipShaderQuery.rbTrace === true) {
       fields.rbTrace = true;
+    }
+    if (skipShaderQuery.computeNoSkip === true) {
+      fields.computeNoSkip = true;
     }
     const resolvedVisualProbe =
       typeof options.visualProbe === 'boolean' ? options.visualProbe : skipShaderQuery.visualProbe;
