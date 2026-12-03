@@ -1,7 +1,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use naga::{Interpolation, Sampling, SwizzleComponent};
+use naga::{Interpolation, Sampling, StorageFormat, SwizzleComponent};
 
 use crate::convert::ShaderStage;
 use crate::rdna2::{Rdna2Detail, Rdna2InferredStage, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
@@ -920,6 +920,8 @@ pub(super) struct ProgramPlan {
     pub(super) tex_int_types: BTreeMap<ResourceKey, MrtOutputType>,
     pub(super) samp_is_comparison: BTreeSet<ResourceKey>,
     pub(super) storage_tex_dims: BTreeMap<ResourceKey, TexDim>,
+    /// Explicit storage-texture formats (from `storage_tex_formats`); absent keys default to `Rgba8Unorm`.
+    pub(super) storage_tex_formats: BTreeMap<ResourceKey, StorageFormat>,
     pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
     pub(super) vertex_fetch_vb_slots: BTreeMap<usize, u32>,
     pub(super) cbv_slots: Vec<CbvSlotPlan>,

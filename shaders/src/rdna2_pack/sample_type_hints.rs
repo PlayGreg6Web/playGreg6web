@@ -21,10 +21,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::dxil_reflect::sanitize_source_path;
-use crate::rdna2_to_wgsl::{
-    MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingSource,
-    translate_rdna2_to_wgsl,
-};
+use crate::rdna2_to_wgsl::{MrtOutputType, Rdna2WgslOutput, WgslBindingSource};
+#[cfg(test)]
+use crate::rdna2_to_wgsl::{Rdna2TranslateError, Rdna2TranslateOptions};
 
 use super::json::{JsonParser, JsonValue};
 use super::types::Rdna2PackError;
@@ -111,7 +110,7 @@ pub fn load_sample_type_hints_file(path: &Path) -> Result<SampleTypeHints, Rdna2
 }
 
 /// The descriptor-table slots of `out`'s texture bindings named by `slots`.
-fn hinted_table_slots(
+pub(super) fn hinted_table_slots(
     out: &Rdna2WgslOutput,
     slots: &BTreeMap<(u32, u32), MrtOutputType>,
 ) -> BTreeMap<(u32, u32), MrtOutputType> {
@@ -151,30 +150,13 @@ fn hinted_table_slots(
 /// [`translate_rdna2_to_wgsl`], plus the `slots` hinted for this stage: when any of them is a
 /// table-sourced texture, the stage is translated again with those slots integer-typed. A
 /// second translation that fails or does not validate keeps the first one.
+#[cfg(test)]
 pub(super) fn translate_with_sample_type_hints(
     bytes: &[u8],
     options: &Rdna2TranslateOptions,
     slots: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
 ) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
-    let out = translate_rdna2_to_wgsl(bytes, options)?;
-    let Some(slots) = slots.filter(|s| !s.is_empty()) else {
-        return Ok(out);
-    };
-    if !out.naga_validated {
-        return Ok(out);
-    }
-    let table = hinted_table_slots(&out, slots);
-    if table.is_empty() {
-        return Ok(out);
-    }
-    let mut hinted = options.clone();
-    for (key, ty) in table {
-        hinted.tex_component_types.entry(key).or_insert(ty);
-    }
-    match translate_rdna2_to_wgsl(bytes, &hinted) {
-        Ok(retyped) if retyped.naga_validated => Ok(retyped),
-        _ => Ok(out),
-    }
+    super::storage_format_hints::translate_with_hints(bytes, options, slots, None)
 }
 
 #[cfg(test)]

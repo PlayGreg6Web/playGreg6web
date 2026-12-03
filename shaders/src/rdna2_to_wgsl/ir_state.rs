@@ -13,7 +13,7 @@ use naga::{
 use crate::binding_pack::{
     MESH_OUTPUT_STORAGE_BUFFER_COUNT, RT_ARENA_STORAGE_BUFFER_COUNT,
     WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE, WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE,
-    canonicalize_binding_source, insert_known_table_sgpr,
+    canonicalize_binding_source, insert_known_table_sgpr, naga_storage_format_to_wgpu_code,
 };
 use crate::convert::ShaderStage;
 use crate::wave_emul::WaveEmulMode;
@@ -26,8 +26,8 @@ use super::isa_helpers::{
 use super::sdwa::SdwaOperand;
 use super::types::{
     FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET, LDS_WORKGROUP_DWORDS,
-    MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType,
-    WGPU_STORAGE_FORMAT_RGBA8_UNORM, WgslBindingInfo, WgslBindingSource,
+    MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType, WgslBindingInfo,
+    WgslBindingSource,
 };
 use super::wgsl_emit::validate_emitted_bindings;
 
@@ -97,7 +97,8 @@ pub(super) struct IrEmitter {
     pub(super) int_tex_globals: BTreeSet<Handle<GlobalVariable>>,
     pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
     pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)>,
-    pub(super) storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
+    pub(super) storage_tex_globals:
+        BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, StorageFormat)>,
     pub(super) lds_global: Option<Handle<GlobalVariable>>,
     pub(super) wave_lds_global: Option<Handle<GlobalVariable>>,
     pub(super) wave_emul_mode: WaveEmulMode,
@@ -329,8 +330,10 @@ impl IrEmitter {
             BTreeMap::new();
         let mut storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)> =
             BTreeMap::new();
-        let mut storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)> =
-            BTreeMap::new();
+        let mut storage_tex_globals: BTreeMap<
+            ResourceKey,
+            (Handle<GlobalVariable>, TexDim, StorageFormat),
+        > = BTreeMap::new();
         let mut used_group0_bindings: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut emitted_bindings: Vec<WgslBindingInfo> = Vec::new();
         let mut atomic_only_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1108,57 +1111,39 @@ impl IrEmitter {
 
         // WebGPU forbids writable storage textures in vertex shaders.
         if !plan.storage_tex_slots.is_empty() && plan.stage != ShaderStage::Vertex {
-            let mut storage_tex_2d_ty: Option<Handle<Type>> = None;
-            let mut storage_tex_2d_array_ty: Option<Handle<Type>> = None;
-            let mut storage_tex_3d_ty: Option<Handle<Type>> = None;
+            let mut storage_tex_tys: BTreeMap<(ImageDimension, bool, StorageFormat), Handle<Type>> =
+                BTreeMap::new();
             for (idx, &key) in plan.storage_tex_slots.iter().enumerate() {
                 let tex_dim = plan.storage_tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
-                let storage_tex_ty = match tex_dim {
+                let format = plan
+                    .storage_tex_formats
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(StorageFormat::Rgba8Unorm);
+                let (dim, arrayed) = match tex_dim {
                     TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
-                        *storage_tex_2d_array_ty.get_or_insert_with(|| {
+                        (ImageDimension::D2, true)
+                    }
+                    TexDim::D3 => (ImageDimension::D3, false),
+                    TexDim::D2 => (ImageDimension::D2, false),
+                };
+                let storage_tex_ty =
+                    *storage_tex_tys
+                        .entry((dim, arrayed, format))
+                        .or_insert_with(|| {
                             insert_type(
                                 &mut module,
                                 None,
                                 TypeInner::Image {
-                                    dim: ImageDimension::D2,
-                                    arrayed: true,
+                                    dim,
+                                    arrayed,
                                     class: ImageClass::Storage {
-                                        format: StorageFormat::Rgba8Unorm,
+                                        format,
                                         access: StorageAccess::STORE,
                                     },
                                 },
                             )
-                        })
-                    }
-                    TexDim::D3 => *storage_tex_3d_ty.get_or_insert_with(|| {
-                        insert_type(
-                            &mut module,
-                            None,
-                            TypeInner::Image {
-                                dim: ImageDimension::D3,
-                                arrayed: false,
-                                class: ImageClass::Storage {
-                                    format: StorageFormat::Rgba8Unorm,
-                                    access: StorageAccess::STORE,
-                                },
-                            },
-                        )
-                    }),
-                    TexDim::D2 => *storage_tex_2d_ty.get_or_insert_with(|| {
-                        insert_type(
-                            &mut module,
-                            None,
-                            TypeInner::Image {
-                                dim: ImageDimension::D2,
-                                arrayed: false,
-                                class: ImageClass::Storage {
-                                    format: StorageFormat::Rgba8Unorm,
-                                    access: StorageAccess::STORE,
-                                },
-                            },
-                        )
-                    }),
-                };
+                        });
                 let preferred_binding = binding_base.saturating_add(next_extra_binding);
                 next_extra_binding = next_extra_binding.saturating_add(1);
                 let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
@@ -1177,7 +1162,7 @@ impl IrEmitter {
                     },
                     Span::UNDEFINED,
                 );
-                storage_tex_globals.insert(key, (g, tex_dim));
+                storage_tex_globals.insert(key, (g, tex_dim, format));
                 if plan.bounded_only_storage_tex_keys.contains(&key) {
                     bounded_only_stex_slots.insert((0, binding_num));
                 }
@@ -1188,7 +1173,7 @@ impl IrEmitter {
                     kind: "storage-texture",
                     name,
                     view_dimension: Some(tex_dim.view_dimension_name()),
-                    storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                    storage_format: Some(naga_storage_format_to_wgpu_code(format)),
                     min_binding_size_bytes: None,
                     highest_vec4_offset: None,
                     source,

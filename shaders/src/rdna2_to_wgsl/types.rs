@@ -2,6 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
+use naga::StorageFormat;
+
 use crate::binding_pack::BindingPackStats;
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::IrOptStats;
@@ -444,6 +446,11 @@ pub struct Rdna2TranslateOptions {
     /// `<i32>`; its samples / gathers become point-filtered `textureLoad`s. Depth / compare and
     /// sampled cube textures, and absent keys, stay `f32`.
     pub tex_component_types: BTreeMap<(u32, u32), MrtOutputType>,
+    /// Explicit [`naga::StorageFormat`] overrides for write-only storage texture UAVs keyed by
+    /// their descriptor-table source `(user_sgpr, table_byte_offset)`, from the runtime's
+    /// storage-format hints (`pack-rdna2 --storage-format-hints`). Absent keys default to
+    /// [`naga::StorageFormat::Rgba8Unorm`].
+    pub storage_tex_formats: BTreeMap<(u32, u32), StorageFormat>,
     /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
     /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
     pub extra_vs_output_params: BTreeSet<u8>,
@@ -470,6 +477,7 @@ impl Default for Rdna2TranslateOptions {
             wave_emul_mode: WaveEmulMode::WorkgroupLds,
             ps_mrt_types: BTreeMap::new(),
             tex_component_types: BTreeMap::new(),
+            storage_tex_formats: BTreeMap::new(),
             extra_vs_output_params: BTreeSet::new(),
             strict_barrier_uniformity: false,
             expand_rect_list: false,

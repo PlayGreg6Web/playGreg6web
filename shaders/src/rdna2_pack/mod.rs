@@ -21,6 +21,7 @@ mod json;
 mod manifest;
 mod sample_type_hints;
 mod scan;
+mod storage_format_hints;
 mod streaming_pack;
 mod summary;
 mod types;
@@ -39,6 +40,10 @@ pub use self::batch::{
 pub use self::manifest::parse_pipeline_dump_manifest;
 pub use self::sample_type_hints::{
     SampleTypeHints, load_sample_type_hints_file, parse_sample_type_hints,
+};
+pub use self::storage_format_hints::{
+    StorageFormatHints, load_storage_format_hints_file, parse_storage_format_hints,
+    parse_storage_format_name,
 };
 pub use self::scan::{
     is_supported_rdna2_extension, load_priority_hashes_file, parse_filename_hint,

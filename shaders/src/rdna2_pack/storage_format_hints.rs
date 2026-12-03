@@ -1,0 +1,217 @@
+//! `--storage-format-hints`: storage texture UAV formats recorded by the runtime.
+//!
+//! Without runtime format hints, the translator declares every `image_store` storage texture
+//! `texture_storage_*<rgba8unorm, write>`, which prevents binding `r32uint` / `r32float` /
+//! `rgba16float` / etc. UAV views (such as depth-twin material classification and tile-mask UAVs).
+//! The runtime records each `(stage hash, group, binding)` with its actual WebGPU storage format
+//! in `storage_format_hints.json`:
+//!
+//! ```json
+//! {
+//!   "version": 1,
+//!   "hints": [
+//!     { "hash": "0x0123456789abcdef", "stage": "compute", "group": 0, "binding": 3, "format": "r32uint" }
+//!   ]
+//! }
+//! ```
+//!
+//! A hinted stage is translated once in Pass 1 to discover which descriptor-table or
+//! root-descriptor slot `(user_sgpr, table_byte_offset)` backs `(group, binding)`. Any matched
+//! sample-type and storage-format hints are then merged into a single Pass-2 re-translation via
+//! [`translate_with_hints`], keeping the re-translated module only if it passes Naga validation.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use naga::StorageFormat;
+
+use crate::binding_pack::naga_storage_format_to_wgpu_code;
+use crate::dxil_reflect::sanitize_source_path;
+use crate::rdna2_to_wgsl::{
+    MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingSource,
+    translate_rdna2_to_wgsl,
+};
+
+use super::json::{JsonParser, JsonValue};
+use super::sample_type_hints::hinted_table_slots;
+use super::types::Rdna2PackError;
+
+/// Explicit [`StorageFormat`] per `(group, binding)` of each hinted stage hash.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StorageFormatHints {
+    by_hash: BTreeMap<u64, BTreeMap<(u32, u32), StorageFormat>>,
+}
+
+impl StorageFormatHints {
+    pub fn is_empty(&self) -> bool {
+        self.by_hash.is_empty()
+    }
+
+    /// Number of hinted `(hash, group, binding)` slots.
+    pub fn len(&self) -> usize {
+        self.by_hash.values().map(BTreeMap::len).sum()
+    }
+
+    pub fn insert(&mut self, hash: u64, group: u32, binding: u32, format: StorageFormat) {
+        self.by_hash
+            .entry(hash)
+            .or_default()
+            .entry((group, binding))
+            .or_insert(format);
+    }
+
+    /// The hinted storage-texture slots of the stage packed under `hash`.
+    pub fn for_hash(&self, hash: u64) -> Option<&BTreeMap<(u32, u32), StorageFormat>> {
+        self.by_hash.get(&hash)
+    }
+}
+
+/// Map a canonical lowercase WebGPU storage texture format name to its [`naga::StorageFormat`].
+pub fn parse_storage_format_name(name: &str) -> Option<StorageFormat> {
+    match name {
+        "r32uint" => Some(StorageFormat::R32Uint),
+        "r32sint" => Some(StorageFormat::R32Sint),
+        "r32float" => Some(StorageFormat::R32Float),
+        "rg32uint" => Some(StorageFormat::Rg32Uint),
+        "rg32sint" => Some(StorageFormat::Rg32Sint),
+        "rg32float" => Some(StorageFormat::Rg32Float),
+        "rgba8unorm" => Some(StorageFormat::Rgba8Unorm),
+        "rgba8snorm" => Some(StorageFormat::Rgba8Snorm),
+        "rgba8uint" => Some(StorageFormat::Rgba8Uint),
+        "rgba8sint" => Some(StorageFormat::Rgba8Sint),
+        "rgba16uint" => Some(StorageFormat::Rgba16Uint),
+        "rgba16sint" => Some(StorageFormat::Rgba16Sint),
+        "rgba16float" => Some(StorageFormat::Rgba16Float),
+        "rgba32uint" => Some(StorageFormat::Rgba32Uint),
+        "rgba32sint" => Some(StorageFormat::Rgba32Sint),
+        "rgba32float" => Some(StorageFormat::Rgba32Float),
+        "bgra8unorm" => Some(StorageFormat::Bgra8Unorm),
+        _ => None,
+    }
+}
+
+/// Parse a `storage_format_hints.json` document. Hints with an unknown/unsupported `format` are
+/// skipped cleanly with a warning; a malformed document or invalid hash/group/binding is an error.
+pub fn parse_storage_format_hints(text: &str) -> Result<StorageFormatHints, Rdna2PackError> {
+    let bad = |msg: &str| Rdna2PackError::InvalidStorageFormatHints(msg.to_string());
+    let root = JsonParser::new(text).parse_root().map_err(|e| bad(&e))?;
+    if root.get("version").and_then(JsonValue::as_u64) != Some(1) {
+        return Err(bad("expected \"version\": 1"));
+    }
+    let list = root
+        .get("hints")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| bad("expected a \"hints\" array"))?;
+    let mut hints = StorageFormatHints::default();
+    for (i, item) in list.iter().enumerate() {
+        let hash = item
+            .get("hash")
+            .and_then(JsonValue::as_str)
+            .and_then(|s| {
+                let hex = s.strip_prefix("0x").unwrap_or(s);
+                (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok())?
+            })
+            .ok_or_else(|| bad(&format!("hints[{i}].hash must be 16 hex digits")))?;
+        let field = |key: &str| {
+            item.get(key)
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| bad(&format!("hints[{i}].{key} must be a uint32")))
+        };
+        let (group, binding) = (field("group")?, field("binding")?);
+        let Some(fmt_str) = item.get("format").and_then(JsonValue::as_str) else {
+            eprintln!("warning: skipping storage format hint without string format at hints[{i}]");
+            continue;
+        };
+        let Some(fmt) = parse_storage_format_name(fmt_str) else {
+            eprintln!(
+                "warning: skipping unsupported storage format hint '{fmt_str}' at hints[{i}]"
+            );
+            continue;
+        };
+        hints.insert(hash, group, binding, fmt);
+    }
+    Ok(hints)
+}
+
+/// Read and parse a `--storage-format-hints` file via [`parse_storage_format_hints`].
+pub fn load_storage_format_hints_file(path: &Path) -> Result<StorageFormatHints, Rdna2PackError> {
+    let label = sanitize_source_path(path, None);
+    let text = fs::read_to_string(path).map_err(|err| {
+        Rdna2PackError::Io(format!(
+            "failed to read storage format hints file '{label}': {}",
+            err.kind()
+        ))
+    })?;
+    parse_storage_format_hints(&text)
+}
+
+/// The descriptor-table / root-descriptor slots of `out`'s storage-texture bindings named by
+/// `slots` whose Pass-1 `storage_format` differs from the hinted format.
+pub(super) fn hinted_storage_table_slots(
+    out: &Rdna2WgslOutput,
+    slots: &BTreeMap<(u32, u32), StorageFormat>,
+) -> BTreeMap<(u32, u32), StorageFormat> {
+    out.bindings
+        .iter()
+        .filter(|b| b.kind == "storage-texture")
+        .filter_map(|b| {
+            let fmt = *slots.get(&(b.group, b.binding))?;
+            if b.storage_format == Some(naga_storage_format_to_wgpu_code(fmt)) {
+                return None;
+            }
+            let key = match b.source? {
+                WgslBindingSource::Table {
+                    user_sgpr,
+                    table_byte_offset,
+                } => (user_sgpr, table_byte_offset),
+                WgslBindingSource::RootDescriptor {
+                    user_sgpr,
+                    table_byte_offset,
+                } => (user_sgpr, table_byte_offset.unwrap_or(0)),
+                _ => return None,
+            };
+            Some((key, fmt))
+        })
+        .collect()
+}
+
+/// [`translate_rdna2_to_wgsl`], applying both `sample_slots` (`--sample-type-hints`) and
+/// `storage_slots` (`--storage-format-hints`) in at most one Pass-2 re-translation. If Pass 2
+/// fails or does not pass Naga validation, the validated Pass-1 output is kept.
+pub(super) fn translate_with_hints(
+    bytes: &[u8],
+    options: &Rdna2TranslateOptions,
+    sample_slots: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
+    storage_slots: Option<&BTreeMap<(u32, u32), StorageFormat>>,
+) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
+    let out = translate_rdna2_to_wgsl(bytes, options)?;
+    let has_sample = sample_slots.is_some_and(|s| !s.is_empty());
+    let has_storage = storage_slots.is_some_and(|s| !s.is_empty());
+    if (!has_sample && !has_storage) || !out.naga_validated {
+        return Ok(out);
+    }
+    let sample_table = sample_slots
+        .filter(|s| !s.is_empty())
+        .map(|s| hinted_table_slots(&out, s))
+        .unwrap_or_default();
+    let storage_table = storage_slots
+        .filter(|s| !s.is_empty())
+        .map(|s| hinted_storage_table_slots(&out, s))
+        .unwrap_or_default();
+    if sample_table.is_empty() && storage_table.is_empty() {
+        return Ok(out);
+    }
+    let mut hinted = options.clone();
+    for (key, ty) in sample_table {
+        hinted.tex_component_types.entry(key).or_insert(ty);
+    }
+    for (key, fmt) in storage_table {
+        hinted.storage_tex_formats.entry(key).or_insert(fmt);
+    }
+    match translate_rdna2_to_wgsl(bytes, &hinted) {
+        Ok(retyped) if retyped.naga_validated => Ok(retyped),
+        _ => Ok(out),
+    }
+}

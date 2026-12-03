@@ -1,7 +1,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use naga::Interpolation;
+use naga::{Interpolation, StorageFormat};
 
 use crate::binding_pack::{canonicalize_binding_source, insert_known_table_sgpr};
 use crate::convert::ShaderStage;
@@ -3058,6 +3058,35 @@ pub(super) fn plan_program(
             .collect()
     };
 
+    // Explicit storage-texture UAV formats (from `--storage-format-hints`, mapped to their
+    // descriptor-table or root-descriptor slot by the packer). Absent keys default to `Rgba8Unorm`.
+    let storage_tex_formats: BTreeMap<ResourceKey, StorageFormat> =
+        if options.storage_tex_formats.is_empty() {
+            BTreeMap::new()
+        } else {
+            storage_tex_dims
+                .keys()
+                .filter_map(|&k| {
+                    let table_key = match k {
+                        ResourceKey::Table {
+                            user_sgpr,
+                            table_byte_offset,
+                        } => (user_sgpr, table_byte_offset),
+                        ResourceKey::RootDescriptor {
+                            user_sgpr,
+                            table_byte_offset,
+                        } => (user_sgpr, table_byte_offset.unwrap_or(0)),
+                        _ => return None,
+                    };
+                    options
+                        .storage_tex_formats
+                        .get(&table_key)
+                        .copied()
+                        .map(|fmt| (k, fmt))
+                })
+                .collect()
+        };
+
     let min_vec4s = options.min_cbv_vec4_count.clamp(1, MAX_CBV_VEC4_COUNT);
     let cbv_slots: Vec<CbvSlotPlan> = cbv_usage
         .into_iter()
@@ -3216,6 +3245,7 @@ pub(super) fn plan_program(
         tex_int_types,
         samp_is_comparison,
         storage_tex_dims,
+        storage_tex_formats,
         vertex_storage_buf_insts,
         vertex_fetch_vb_slots,
         cbv_slots,

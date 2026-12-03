@@ -54,13 +54,13 @@ struct StSpillCandidate {
     b_idx: usize,
     slot_key: (u32, u32),
     dim: ImageDimension,
+    scalar_kind: ScalarKind,
     storage_format: u8,
 }
 
-/// Fallback mapping from Naga [`StorageFormat`] to WebGPU v2 texture format enum code
-/// (`pso::WgpuTextureFormat` in `runtime/gpu/pso_cache.h`) when `WgslBindingInfo.storage_format`
-/// was not explicitly populated.
-const fn naga_storage_format_to_wgpu_code(format: StorageFormat) -> u8 {
+/// Mapping from Naga [`StorageFormat`] to WebGPU v2 texture format enum code
+/// (`pso::WgpuTextureFormat` in `runtime/gpu/pso_cache.h`).
+pub const fn naga_storage_format_to_wgpu_code(format: StorageFormat) -> u8 {
     match format {
         StorageFormat::R8Unorm => 1,
         StorageFormat::R8Snorm => 2,
@@ -865,7 +865,7 @@ fn prepend_st_spill_helper(
 fn rewrite_st_spill_block(
     block: &mut Block,
     exprs: &mut Arena<Expression>,
-    spilled_slots: &[Option<(u32, ImageDimension)>],
+    spilled_slots: &[Option<(u32, ImageDimension, ScalarKind)>],
     fn_store_raw: Handle<Function>,
 ) {
     let old = std::mem::replace(block, Block::new());
@@ -883,7 +883,7 @@ fn rewrite_st_spill_block(
                     }
                     _ => None,
                 };
-                if let Some((slot, dim)) = target_slot {
+                if let Some((slot, dim, scalar_kind)) = target_slot {
                     let coord_h = *coordinate;
                     let val_h = *value;
                     // Append pre-emitted literals FIRST so the emitted ops remain one contiguous range.
@@ -921,7 +921,7 @@ fn rewrite_st_spill_block(
                         },
                         span,
                     );
-                    let e_cz = if dim == ImageDimension::D3 {
+                    let (e_cz, mut last_emitted) = if dim == ImageDimension::D3 {
                         let e_cz_raw = exprs.append(
                             Expression::AccessIndex {
                                 base: coord_h,
@@ -929,28 +929,37 @@ fn rewrite_st_spill_block(
                             },
                             span,
                         );
-                        exprs.append(
+                        let e_cz = exprs.append(
                             Expression::As {
                                 expr: e_cz_raw,
                                 kind: ScalarKind::Uint,
                                 convert: Some(4),
                             },
                             span,
-                        )
+                        );
+                        (e_cz, e_cz)
                     } else {
-                        e_z_const.expect("2D spill must have literal z=0u")
+                        (e_z_const.expect("2D spill must have literal z=0u"), e_cy)
                     };
-                    let e_val_u32 = exprs.append(
-                        Expression::As {
-                            expr: val_h,
-                            kind: ScalarKind::Uint,
-                            convert: None,
-                        },
-                        span,
-                    );
+                    // Avoid an identity `bitcast<vec4<u32>>(vec4<u32>)` when the storage texture's
+                    // value is already `vec4<u32>` (e.g. `r32uint`, `rg32uint`, `rgba32uint`).
+                    let e_val_u32 = if scalar_kind == ScalarKind::Uint {
+                        val_h
+                    } else {
+                        let casted = exprs.append(
+                            Expression::As {
+                                expr: val_h,
+                                kind: ScalarKind::Uint,
+                                convert: None,
+                            },
+                            span,
+                        );
+                        last_emitted = casted;
+                        casted
+                    };
 
                     block.push(
-                        Statement::Emit(Range::new_from_bounds(e_cx_raw, e_val_u32)),
+                        Statement::Emit(Range::new_from_bounds(e_cx_raw, last_emitted)),
                         span,
                     );
                     block.push(
@@ -990,7 +999,7 @@ fn rewrite_st_spill_block(
 
 fn rewrite_st_spill_in_function(
     func: &mut Function,
-    spilled_slots: &[Option<(u32, ImageDimension)>],
+    spilled_slots: &[Option<(u32, ImageDimension, ScalarKind)>],
     fn_store_raw: Handle<Function>,
 ) {
     let mut body = std::mem::take(&mut func.body);
@@ -1080,6 +1089,7 @@ pub(super) fn spill_over_limit_storage_textures(
                 b_idx,
                 slot_key: (rb.group, rb.binding),
                 dim,
+                scalar_kind: Scalar::from(format).kind,
                 storage_format,
             });
         }
@@ -1116,11 +1126,11 @@ pub(super) fn spill_over_limit_storage_textures(
     // Assign deterministic contiguous slots `0..M-1` in ascending `(group, binding)` order.
     chosen.sort_unstable_by_key(|c| c.slot_key);
 
-    let mut spilled_slots: Vec<Option<(u32, ImageDimension)>> = vec![None; num_globals];
+    let mut spilled_slots: Vec<Option<(u32, ImageDimension, ScalarKind)>> = vec![None; num_globals];
     let mut entries: Vec<StSpillEntry> = Vec::with_capacity(chosen.len());
     for (slot_idx, cand) in chosen.iter().enumerate() {
         let slot = slot_idx as u32;
-        spilled_slots[cand.handle.index()] = Some((slot, cand.dim));
+        spilled_slots[cand.handle.index()] = Some((slot, cand.dim, cand.scalar_kind));
         let binfo = &bindings[cand.b_idx];
         entries.push(StSpillEntry {
             slot,

@@ -31,6 +31,11 @@
                `texture_*<u32|i32>` (#663). Several runs: merge them first (tools/merge_sample_type_hints.py).
                When omitted, automatically uses `work/sample_type_hints.json` if present (pass `-NoSampleTypeHints` to skip).
   -NoSampleTypeHints  skip auto-discovering `work/sample_type_hints.json` when `-SampleTypeHints` is not set.
+  -StorageFormatHints  a run's `storage_format_hints.json` (runtime-recorded storage texture UAV formats), passed to
+               `pack-rdna2 --storage-format-hints`: those slots receive their exact WebGPU `StorageFormat` instead of
+               defaulting to `rgba8unorm`. When omitted, automatically uses `work/storage_format_hints.json` if present
+               (pass `-NoStorageFormatHints` to skip).
+  -NoStorageFormatHints  skip auto-discovering `work/storage_format_hints.json` when `-StorageFormatHints` is not set.
   -Jobs        worker threads for `pack-rdna2 --jobs`. Default `0` uses all logical CPU cores (`[Environment]::ProcessorCount`).
   -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
                validates every module; counts by error class + sample hashes, no source) and write the report to
@@ -55,6 +60,8 @@ param(
     [string[]]$FromReport = @(),
     [string]$SampleTypeHints = "",
     [switch]$NoSampleTypeHints,
+    [string]$StorageFormatHints = "",
+    [switch]$NoStorageFormatHints,
     [int]$Jobs = 0,
     [switch]$Verify,
     [string]$Tint = "",
@@ -79,6 +86,15 @@ if ($SampleTypeHints) {
     if (Test-Path -LiteralPath $autoHints -PathType Leaf) {
         $SampleTypeHints = $autoHints
         Write-Host "[pack] auto-using work/sample_type_hints.json"
+    }
+}
+if ($StorageFormatHints) {
+    if (-not (Test-Path -LiteralPath $StorageFormatHints -PathType Leaf)) { throw "-StorageFormatHints not found: $StorageFormatHints" }
+} elseif (-not $NoStorageFormatHints) {
+    $autoStorageHints = Join-Path $repo "work/storage_format_hints.json"
+    if (Test-Path -LiteralPath $autoStorageHints -PathType Leaf) {
+        $StorageFormatHints = $autoStorageHints
+        Write-Host "[pack] auto-using work/storage_format_hints.json"
     }
 }
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
@@ -109,6 +125,7 @@ if ($FromReport.Count -gt 0) {
 }
 $onlyHashesArgs = if ($resolvedOnlyHashesFile) { @("--only-hashes-file", "`"$resolvedOnlyHashesFile`"") } else { @() }
 $sampleTypeArgs = if ($SampleTypeHints) { @("--sample-type-hints", "`"$([IO.Path]::GetFullPath($SampleTypeHints))`"") } else { @() }
+$storageFormatArgs = if ($StorageFormatHints) { @("--storage-format-hints", "`"$([IO.Path]::GetFullPath($StorageFormatHints))`"") } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
 # pack on one such pair; --best-effort records those stages as failures and packs the rest.
 $manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
@@ -143,7 +160,7 @@ try {
     $deltaSuffix = if ($resolvedOnlyHashesFile) { ", delta=$resolvedOnlyHashesFile" } else { "" }
     Write-Host "[pack] translating $Dump -> $pack (jobs=$effectiveJobs$deltaSuffix)"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $jobArgs
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $jobArgs
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")

@@ -15,7 +15,7 @@ use crate::rdna2_to_wgsl::{
 
 use super::batch::{TranslatedStageData, TranslatedStageOutcome};
 use super::json::{JsonParser, JsonValue};
-use super::sample_type_hints::translate_with_sample_type_hints;
+use super::storage_format_hints::translate_with_hints;
 use super::scan::{
     parse_manifest_hex_u64, parse_manifest_stage, stage_to_override,
     validate_manifest_relative_path,
@@ -1017,16 +1017,23 @@ pub(super) fn translate_manifest_stage(
         expand_rect_list: options.translate.expand_rect_list || expand_rect_list,
         ps_mrt_types,
         tex_component_types: options.translate.tex_component_types.clone(),
+        storage_tex_formats: options.translate.storage_tex_formats.clone(),
         extra_vs_output_params: vs_extra_params,
     };
-    let hints = &options.sample_type_hints;
-    let hinted = hints.for_hash(entry.code_identity).or_else(|| {
+    let sample_hints = &options.sample_type_hints;
+    let sample_hinted = sample_hints.for_hash(entry.code_identity).or_else(|| {
         effective_is_mesh
-            .then(|| hints.for_hash(mesh_compute_pack_key(entry.code_identity)))
+            .then(|| sample_hints.for_hash(mesh_compute_pack_key(entry.code_identity)))
+            .flatten()
+    });
+    let storage_hints = &options.storage_format_hints;
+    let storage_hinted = storage_hints.for_hash(entry.code_identity).or_else(|| {
+        effective_is_mesh
+            .then(|| storage_hints.for_hash(mesh_compute_pack_key(entry.code_identity)))
             .flatten()
     });
 
-    match translate_with_sample_type_hints(&bytes, &translate_opts, hinted) {
+    match translate_with_hints(&bytes, &translate_opts, sample_hinted, storage_hinted) {
         Ok(out) if out.naga_validated => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
                 && out.wgsl.len() > max_wgsl

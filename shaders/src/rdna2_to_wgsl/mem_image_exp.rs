@@ -2,8 +2,8 @@
 use naga::{
     BinaryOperator, Binding, BuiltIn, DerivativeAxis, DerivativeControl, Expression, Function,
     FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageQuery, Literal, MathFunction,
-    SampleLevel, Scalar, ScalarKind, Span, Statement, SwitchCase, SwitchValue, SwizzleComponent,
-    Type, TypeInner, UnaryOperator, VectorSize,
+    SampleLevel, Scalar, ScalarKind, Span, Statement, StorageFormat, SwitchCase, SwitchValue,
+    SwizzleComponent, Type, TypeInner, UnaryOperator, VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -671,12 +671,12 @@ impl IrEmitter {
         {
             Some(ResinfoTarget::Sampled { global, dim: td })
         } else if let Some(&key) = self.inst_storage_tex_keys.get(&inst_idx)
-            && let Some(&(global, td)) = self.storage_tex_globals.get(&key)
+            && let Some(&(global, td, _)) = self.storage_tex_globals.get(&key)
         {
             Some(ResinfoTarget::Storage { global, dim: td })
         } else if let Some(&(global, td, _)) = self.tex_globals.get(&ResourceKey::RawSlot(srsrc)) {
             Some(ResinfoTarget::Sampled { global, dim: td })
-        } else if let Some(&(global, td)) =
+        } else if let Some(&(global, td, _)) =
             self.storage_tex_globals.get(&ResourceKey::RawSlot(srsrc))
         {
             Some(ResinfoTarget::Storage { global, dim: td })
@@ -693,7 +693,7 @@ impl IrEmitter {
                     match_count += 1;
                 }
             }
-            for &(global, td) in self.storage_tex_globals.values() {
+            for &(global, td, _) in self.storage_tex_globals.values() {
                 if td == want_storage {
                     matched = Some(ResinfoTarget::Storage { global, dim: td });
                     match_count += 1;
@@ -708,7 +708,7 @@ impl IrEmitter {
                     self.storage_tex_globals
                         .values()
                         .next()
-                        .map(|&(global, td)| ResinfoTarget::Storage { global, dim: td })
+                        .map(|&(global, td, _)| ResinfoTarget::Storage { global, dim: td })
                 }
             } else {
                 None
@@ -854,6 +854,107 @@ impl IrEmitter {
         true
     }
 
+    /// Build a `vec4<T>` value for `Statement::ImageStore` matching `scalar_kind` (`Float` ->
+    /// `vec4<f32>`, `Uint` -> `vec4<u32>`, `Sint` -> `vec4<i32>`). Integer formats bitcast raw
+    /// VGPR `f32` bits (never numeric `u32(f)`/`i32(f)` conversion).
+    fn build_storage_tex_store_value(
+        &mut self,
+        vdata: u8,
+        eff_mask: u8,
+        d16: bool,
+        scalar_kind: ScalarKind,
+    ) -> Handle<Expression> {
+        let mut src_offset = 0u8;
+        let mut comps = Vec::with_capacity(4);
+        let mut cached_d16: Option<(u8, Handle<Expression>)> = None;
+        for ch in 0..4u32 {
+            let comp = if (eff_mask & (1 << ch)) != 0 {
+                let off = src_offset;
+                src_offset = src_offset.saturating_add(1);
+                if d16 {
+                    let (reg_off, lane) = (off / 2, u32::from(off % 2));
+                    if checked_vgpr_reg(vdata, reg_off).is_none() {
+                        match scalar_kind {
+                            ScalarKind::Uint => self.lit_u32(0),
+                            ScalarKind::Sint => self.lit_i32(0),
+                            _ => self.lit_f32(0.0),
+                        }
+                    } else if scalar_kind == ScalarKind::Uint {
+                        let raw_u = match cached_d16 {
+                            Some((o, v)) if o == reg_off => v,
+                            _ => {
+                                let v = self.load_vgpr_offset_u32(vdata, reg_off);
+                                cached_d16 = Some((reg_off, v));
+                                v
+                            }
+                        };
+                        if lane == 0 {
+                            let mask = self.lit_u32(0xFFFF);
+                            self.emit_bin(BinaryOperator::And, raw_u, mask)
+                        } else {
+                            let shift = self.lit_u32(16);
+                            self.emit_bin(BinaryOperator::ShiftRight, raw_u, shift)
+                        }
+                    } else if scalar_kind == ScalarKind::Sint {
+                        let raw_i = match cached_d16 {
+                            Some((o, v)) if o == reg_off => v,
+                            _ => {
+                                let v = self.load_vgpr_offset_i32(vdata, reg_off);
+                                cached_d16 = Some((reg_off, v));
+                                v
+                            }
+                        };
+                        let (off_e, cnt_e) = (self.lit_u32(lane * 16), self.lit_u32(16));
+                        self.emit_expr(Expression::Math {
+                            fun: MathFunction::ExtractBits,
+                            arg: raw_i,
+                            arg1: Some(off_e),
+                            arg2: Some(cnt_e),
+                            arg3: None,
+                        })
+                    } else {
+                        let pair = match cached_d16 {
+                            Some((o, v)) if o == reg_off => v,
+                            _ => {
+                                let raw_f = self.load_vgpr_offset_f32(vdata, reg_off);
+                                let raw_u = self.bitcast_f32_to_u32(raw_f);
+                                let v = self.emit_expr(Expression::Math {
+                                    fun: MathFunction::Unpack2x16float,
+                                    arg: raw_u,
+                                    arg1: None,
+                                    arg2: None,
+                                    arg3: None,
+                                });
+                                cached_d16 = Some((reg_off, v));
+                                v
+                            }
+                        };
+                        self.emit_expr(Expression::AccessIndex { base: pair, index: lane })
+                    }
+                } else {
+                    match scalar_kind {
+                        ScalarKind::Uint => self.load_vgpr_offset_u32(vdata, off),
+                        ScalarKind::Sint => self.load_vgpr_offset_i32(vdata, off),
+                        _ => self.load_vgpr_offset_f32(vdata, off),
+                    }
+                }
+            } else {
+                match scalar_kind {
+                    ScalarKind::Uint => self.lit_u32(0),
+                    ScalarKind::Sint => self.lit_i32(0),
+                    _ => self.lit_f32(if ch == 3 { 1.0 } else { 0.0 }),
+                }
+            };
+            comps.push(comp);
+        }
+        let ty = match scalar_kind {
+            ScalarKind::Uint => self.types.vec4_u32_ty,
+            ScalarKind::Sint => self.types.vec4_i32_ty,
+            _ => self.types.vec4_f32_ty,
+        };
+        self.emit_expr(Expression::Compose { ty, components: comps })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn translate_mimg(
         &mut self,
@@ -928,7 +1029,8 @@ impl IrEmitter {
                     .copied()
                     .unwrap_or(ResourceKey::RawSlot(srsrc)),
             };
-            let Some(&(uav_tex_global, tex_dim)) = self.storage_tex_globals.get(&first_key) else {
+            let Some(&(uav_tex_global, tex_dim, tex_fmt)) = self.storage_tex_globals.get(&first_key)
+            else {
                 return false;
             };
             let (ix, iy, z_or_arr, _) = self.unpack_mimg_int_coords(
@@ -981,52 +1083,38 @@ impl IrEmitter {
                         }),
                     }
                 };
-            let (coord, array_index) = coords_for_dim(self, tex_dim);
-
-            let mut src_offset = 0u8;
-            let mut comps = Vec::with_capacity(4);
-            let mut cached_d16_pair: Option<(u8, Handle<Expression>)> = None;
-            for ch in 0..4u32 {
-                if (eff_mask & (1 << ch)) != 0 {
-                    if d16 {
-                        let reg_off = src_offset / 2;
-                        let lane = u32::from(src_offset % 2);
-                        if checked_vgpr_reg(vdata, reg_off).is_some() {
-                            let pair = match cached_d16_pair {
-                                Some((cached_off, pair)) if cached_off == reg_off => pair,
-                                _ => {
-                                    let raw_f = self.load_vgpr_offset_f32(vdata, reg_off);
-                                    let raw_u = self.bitcast_f32_to_u32(raw_f);
-                                    let unpacked = self.emit_expr(Expression::Math {
-                                        fun: MathFunction::Unpack2x16float,
-                                        arg: raw_u,
-                                        arg1: None,
-                                        arg2: None,
-                                        arg3: None,
-                                    });
-                                    cached_d16_pair = Some((reg_off, unpacked));
-                                    unpacked
-                                }
-                            };
-                            comps.push(self.emit_expr(Expression::AccessIndex {
-                                base: pair,
-                                index: lane,
-                            }));
-                        } else {
-                            comps.push(self.lit_f32(0.0));
-                        }
-                    } else {
-                        comps.push(self.load_vgpr_offset_f32(vdata, src_offset));
+            let mut cached_val_f32: Option<Handle<Expression>> = None;
+            let mut cached_val_u32: Option<Handle<Expression>> = None;
+            let mut cached_val_i32: Option<Handle<Expression>> = None;
+            let mut val_for_format =
+                |emitter: &mut Self, target_fmt: StorageFormat| -> Handle<Expression> {
+                    match Scalar::from(target_fmt).kind {
+                        ScalarKind::Uint => *cached_val_u32.get_or_insert_with(|| {
+                            emitter.build_storage_tex_store_value(
+                                vdata,
+                                eff_mask,
+                                d16,
+                                ScalarKind::Uint,
+                            )
+                        }),
+                        ScalarKind::Sint => *cached_val_i32.get_or_insert_with(|| {
+                            emitter.build_storage_tex_store_value(
+                                vdata,
+                                eff_mask,
+                                d16,
+                                ScalarKind::Sint,
+                            )
+                        }),
+                        _ => *cached_val_f32.get_or_insert_with(|| {
+                            emitter.build_storage_tex_store_value(
+                                vdata,
+                                eff_mask,
+                                d16,
+                                ScalarKind::Float,
+                            )
+                        }),
                     }
-                    src_offset = src_offset.saturating_add(1);
-                } else {
-                    comps.push(self.lit_f32(if ch == 3 { 1.0 } else { 0.0 }));
-                }
-            }
-            let val = self.emit_expr(Expression::Compose {
-                ty: self.types.vec4_f32_ty,
-                components: comps,
-            });
+                };
             let stex_two_way = match self.inst_storage_tex_dispatches.get(&inst_idx) {
                 Some(&StorageDispatch::TwoWayChoice { choice_id, keys })
                     if self.choice_sel_locals.get(choice_id).is_some()
@@ -1050,10 +1138,12 @@ impl IrEmitter {
                 let sel = self.load_local(sel_local);
                 let zero = self.lit_u32(0);
                 let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
-                let (g0, dim0) = self.storage_tex_globals[&keys[0]];
-                let (g1, dim1) = self.storage_tex_globals[&keys[1]];
+                let (g0, dim0, fmt0) = self.storage_tex_globals[&keys[0]];
+                let (g1, dim1, fmt1) = self.storage_tex_globals[&keys[1]];
                 let (coord0, arr0) = coords_for_dim(self, dim0);
                 let (coord1, arr1) = coords_for_dim(self, dim1);
+                let val0 = val_for_format(self, fmt0);
+                let val1 = val_for_format(self, fmt1);
                 let img0 = self.raw_expr(Expression::GlobalVariable(g0));
                 let img1 = self.raw_expr(Expression::GlobalVariable(g1));
                 let mut accept = naga::Block::new();
@@ -1062,7 +1152,7 @@ impl IrEmitter {
                         image: img0,
                         coordinate: coord0,
                         array_index: arr0,
-                        value: val,
+                        value: val0,
                     },
                     Span::UNDEFINED,
                 );
@@ -1072,7 +1162,7 @@ impl IrEmitter {
                         image: img1,
                         coordinate: coord1,
                         array_index: arr1,
-                        value: val,
+                        value: val1,
                     },
                     Span::UNDEFINED,
                 );
@@ -1100,15 +1190,16 @@ impl IrEmitter {
                         _ => unreachable!(),
                     };
                     let mut case_body = naga::Block::new();
-                    if let Some(&(g, arm_dim)) = self.storage_tex_globals.get(&key) {
+                    if let Some(&(g, arm_dim, arm_fmt)) = self.storage_tex_globals.get(&key) {
                         let (arm_coord, arm_arr) = coords_for_dim(self, arm_dim);
+                        let arm_val = val_for_format(self, arm_fmt);
                         let img = self.raw_expr(Expression::GlobalVariable(g));
                         case_body.push(
                             Statement::ImageStore {
                                 image: img,
                                 coordinate: arm_coord,
                                 array_index: arm_arr,
-                                value: val,
+                                value: arm_val,
                             },
                             Span::UNDEFINED,
                         );
@@ -1129,6 +1220,8 @@ impl IrEmitter {
                     Span::UNDEFINED,
                 );
             } else {
+                let (coord, array_index) = coords_for_dim(self, tex_dim);
+                let val = val_for_format(self, tex_fmt);
                 let image = self.raw_expr(Expression::GlobalVariable(uav_tex_global));
                 self.func.body.push(
                     Statement::ImageStore {

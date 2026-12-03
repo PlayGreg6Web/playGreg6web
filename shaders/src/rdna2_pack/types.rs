@@ -242,6 +242,9 @@ pub struct Rdna2PackOptions {
     /// Integer texture slots the runtime recorded (`--sample-type-hints`, Refs `#663`): a hinted
     /// stage's texture at that `(group, binding)` is declared `texture_*<u32|i32>`.
     pub sample_type_hints: super::sample_type_hints::SampleTypeHints,
+    /// Storage texture UAV formats the runtime recorded (`--storage-format-hints`): a hinted
+    /// stage's storage texture at that `(group, binding)` is declared with its exact WebGPU format.
+    pub storage_format_hints: super::storage_format_hints::StorageFormatHints,
 }
 
 impl Rdna2PackOptions {
@@ -358,6 +361,7 @@ pub enum Rdna2PackError {
     InvalidManifest(String),
     InvalidPriorityHashes(String),
     InvalidSampleTypeHints(String),
+    InvalidStorageFormatHints(String),
     HashMismatch {
         expected: u64,
         actual: u64,
@@ -379,6 +383,9 @@ impl fmt::Display for Rdna2PackError {
             Self::InvalidManifest(msg) => write!(f, "invalid pipeline-dump manifest: {msg}"),
             Self::InvalidPriorityHashes(msg) => write!(f, "invalid priority hashes list: {msg}"),
             Self::InvalidSampleTypeHints(msg) => write!(f, "invalid sample type hints: {msg}"),
+            Self::InvalidStorageFormatHints(msg) => {
+                write!(f, "invalid storage format hints: {msg}")
+            }
             Self::HashMismatch {
                 expected,
                 actual,

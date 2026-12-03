@@ -1939,6 +1939,28 @@ impl IrEmitter {
         }
     }
 
+    /// Checked VGPR bitcast-to-`u32` load at `base + offset`: returns `0u` when unmapped or `> 255`.
+    pub(super) fn load_vgpr_offset_u32(&mut self, base: u8, offset: u8) -> Handle<Expression> {
+        match checked_vgpr_reg(base, offset).and_then(|reg| self.vgpr_locals.get(&reg).copied()) {
+            Some(local) => {
+                let f = self.load_local(local);
+                self.bitcast_f32_to_u32(f)
+            }
+            None => self.lit_u32(0),
+        }
+    }
+
+    /// Checked VGPR bitcast-to-`i32` load at `base + offset`: returns `0i` when unmapped or `> 255`.
+    pub(super) fn load_vgpr_offset_i32(&mut self, base: u8, offset: u8) -> Handle<Expression> {
+        match checked_vgpr_reg(base, offset).and_then(|reg| self.vgpr_locals.get(&reg).copied()) {
+            Some(local) => {
+                let f = self.load_local(local);
+                self.bitcast_f32_to_i32(f)
+            }
+            None => self.lit_i32(0),
+        }
+    }
+
     /// Checked VGPR f32 store at `base + offset`: no-op when `base + offset > 255`.
     pub(super) fn store_vgpr_offset_f32(&mut self, base: u8, offset: u8, val: Handle<Expression>) {
         if let Some(reg) = checked_vgpr_reg(base, offset) {
