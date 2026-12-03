@@ -1327,7 +1327,7 @@
               typeof twins.getOrCreateTwinView === 'function' &&
               leTex &&
               !leTex.multisampled &&
-              expectedSampleType === 'float' &&
+              (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
               liveFmt &&
               twins.canCreateTwinForFormat(liveFmt, liveFmt, expectedSampleType)
           );

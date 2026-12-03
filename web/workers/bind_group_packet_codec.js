@@ -5166,7 +5166,7 @@
             if (!isTextureSampleTypeCompatible(effectiveCandFormat, expectedSampleType, handler.device)) {
               if (
                 twins &&
-                expectedSampleType === 'float' &&
+                (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
                 !b.multisampled &&
                 Number.isInteger(r.planeTextureId) &&
                 r.planeTextureId > 0 &&
@@ -6631,7 +6631,7 @@
             const needsTwin = Boolean(
               sampleTypeIncompatible &&
                 textureTwins &&
-                expectedSampleType === 'float' &&
+                (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
                 !expectedMultisampled &&
                 textureTwins.canCreateTwinForFormat(texFormat, effectiveTexFormat, expectedSampleType)
             );
@@ -8076,7 +8076,7 @@
                 twins &&
                 leTex &&
                 !leTex.multisampled &&
-                expectedSampleType === 'float' &&
+                (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
                 liveFmt &&
                 twins.canCreateTwinForFormat(liveFmt, effectiveLiveFmt, expectedSampleType)
             );

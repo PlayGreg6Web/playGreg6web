@@ -1031,6 +1031,92 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
   assert.equal(processor.getTextureTwinStats().activeNorm16Twins, 0);
 });
 
+test('TextureTwinManager: r32float bound to a sampleType depth slot gets a depth32float twin written via frag_depth', () => {
+  const gpu = createStrictTwinMockGpu();
+  const mgr = new TextureTwinManager(gpu.device);
+  assert.equal(mgr.canCreateTwinForFormat('r32float', 'r32float', 'depth'), true);
+  assert.equal(mgr.canCreateTwinForFormat('r32uint', 'r32uint', 'depth'), false);
+  assert.equal(mgr.canCreateTwinForFormat('rgba8unorm', 'rgba8unorm', 'depth'), false);
+
+  const r32 = gpu.device.createTexture({
+    format: 'r32float',
+    size: { width: 32, height: 32, depthOrArrayLayers: 2 },
+    mipLevelCount: 2,
+    usage: 0x04 | 0x10,
+  });
+  assert.equal(mgr.getOrCreateTwinView(110, r32, null, { dimension: '2d' }, 'float'), null);
+  const v = mgr.getOrCreateTwinView(110, r32, null, { dimension: '2d-array' }, 'depth');
+  assert.equal(v.format, 'depth32float');
+  assert.equal(v.dimension, '2d-array');
+  assert.equal(mgr.getStats().floatDepthTwinsCreated, 1);
+
+  const enc = gpu.device.createCommandEncoder();
+  assert.equal(mgr.refreshPendingTwins(enc), 1);
+  // 2 mips x 2 layers, each a depth-only pass with no colour targets.
+  assert.equal(enc.passes.length, 4);
+  for (const p of enc.passes) {
+    assert.equal(p.colorAttachments.length, 0);
+    assert.equal(p.depthStencilAttachment.view.format, 'depth32float');
+    assert.equal(p.depthStencilAttachment.depthStoreOp, 'store');
+    const srcView = p.ops.find((o) => o.op === 'setBindGroup').bg.desc.entries[0].resource;
+    assert.equal(srcView.format, 'r32float');
+    const pipe = p.ops.find((o) => o.op === 'setPipeline').pipeline;
+    assert.equal(pipe.desc.depthStencil.format, 'depth32float');
+    assert.equal(pipe.desc.depthStencil.depthCompare, 'always');
+    assert.match(pipe.desc.fragment.module.code, /@builtin\(frag_depth\)/);
+  }
+  assert.deepEqual(gpu.validationErrors, []);
+
+  // Clean twin is not recopied; a write to the source dirties it again.
+  assert.equal(mgr.refreshPendingTwins(gpu.device.createCommandEncoder()), 0);
+  mgr.markTextureWritten(110);
+  assert.equal(mgr.refreshPendingTwins(gpu.device.createCommandEncoder()), 1);
+  assert.equal(mgr.getStats().floatDepthTwinCopies, 2);
+
+  assert.equal(mgr.destroyTexture(110), true);
+  assert.equal(mgr.getStats().activeDepthTwins, 0);
+});
+
+test('End-to-end worker pipeline: r32float colour target bound to a depth-sample slot binds a depth32float twin, not a dummy', () => {
+  const gpu = createStrictTwinMockGpu();
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'rgba8unorm' });
+  const handler = installRenderStatePackets(processor);
+  installTexturePackets(processor);
+
+  const stream = concat(
+    createTexture2Packet({ id: 120, width: 16, height: 16, format: formatCodeOf('r32float'), usage: 0x04 | 0x10 }),
+    createTexture2Packet({ id: 121, width: 16, height: 16, format: formatCodeOf('rgba8unorm'), usage: 0x04 | 0x10 }),
+    // binding 0 = sampleType depth (subtype 2), 2d
+    bindGroupLayoutPacket(220, [{ binding: 0, visibility: 6, type: 2, subtype: 2, dimension: 2 }]),
+    bindGroup2Packet(320, 220, [{ binding: 0, type: 1, id: 120 }]),
+    // Pass 1 writes the r32float texture as a colour target.
+    beginRenderPassPacket({ colors: [{ textureId: 120, loadOp: 2, storeOp: 1 }] }),
+    endRenderPassPacket(),
+    // Pass 2 samples it through the depth slot.
+    beginRenderPassPacket({ colors: [{ textureId: 121, loadOp: 1, storeOp: 1 }] }),
+    setBindGroup2Packet(0, 320),
+    endRenderPassPacket(),
+    presentPacket()
+  );
+  processor.executeCommandBuffer(stream);
+  assert.equal(handler.stats.errors, 0, handler.lastError);
+  assert.deepEqual(gpu.validationErrors, []);
+  assert.equal(handler.telemetry.bindGroupValidationFallbacks, 0, 'zero dummy fallbacks');
+
+  const bg = processor.bindGroups.get(320);
+  const desc = handler.bindGroupDescriptors.get(320);
+  assert.equal(desc.resources[0].isDummy, false);
+  assert.equal(desc.resources[0].isTwinView, true);
+  assert.equal(bg.desc.entries[0].resource.format, 'depth32float');
+
+  const stats = processor.getTextureTwinStats();
+  assert.equal(stats.floatDepthTwinsCreated, 1);
+  // Initial copy at create + recopy after the colour-target write in pass 1.
+  assert.equal(stats.floatDepthTwinCopies, 2);
+  assert.equal(stats.dirtyCount, 0);
+  processor.destroy();
+});
+
 test('Auto-layout remap: binds real norm16 & depth twin views when WGSL expects sampleType float', () => {
   const gpu = createStrictTwinMockGpu({ features: ['texture-formats-tier1', 'float32-filterable'] });
   const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'rgba8unorm' });
