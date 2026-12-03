@@ -53,6 +53,10 @@
     rgba8unorm: 1, 'rgba8unorm-srgb': 1, bgra8unorm: 1, 'bgra8unorm-srgb': 1,
     rg16float: 1, r16float: 1,
   });
+  const TIER_COUNT = 5;
+  const QUOTA_MIN_CAP = 16;
+  const BASE_TIER_QUOTAS = Object.freeze([12, 24, 12, 16, 0]);
+  const BASE_TIER_QUOTA_SUM = 64;
 
   function isUncopyableDepthFormat(format) {
     if (typeof format !== 'string' || !format) return false;
@@ -179,27 +183,76 @@
     return out;
   }
 
+  function isFullResRenderTarget(width, height) {
+    return (width === 1280 && height === 720) || (width === 1920 && height === 1080);
+  }
+
+  function compareTierCandidates(a, b) {
+    if (a.subTier !== b.subTier) return a.subTier - b.subTier;
+    if (a.fullResRank !== b.fullResRank) return a.fullResRank - b.fullResRank;
+    if (a.pixels !== b.pixels) return b.pixels - a.pixels;
+    return compareIds(a.item.id, b.item.id);
+  }
+
+  function computeTierQuota(tier, quotaCap) {
+    const base = BASE_TIER_QUOTAS[tier];
+    if (base <= 0) return 0;
+    if (quotaCap >= BASE_TIER_QUOTA_SUM) return base;
+    return Math.floor((base * quotaCap) / BASE_TIER_QUOTA_SUM);
+  }
+
+  function rankAndSelectCandidates(buckets, cap, quotaCap) {
+    for (let t = 0; t < TIER_COUNT; t++) {
+      if (buckets[t].length > 1) buckets[t].sort(compareTierCandidates);
+    }
+    const out = [];
+    if (quotaCap < QUOTA_MIN_CAP) {
+      for (let t = 0; t < TIER_COUNT && out.length < cap; t++) {
+        const list = buckets[t];
+        for (let i = 0; i < list.length && out.length < cap; i++) out.push(list[i]);
+      }
+      return out;
+    }
+    const taken = [0, 0, 0, 0, 0];
+    for (let t = 0; t < TIER_COUNT && out.length < cap; t++) {
+      const quota = computeTierQuota(t, quotaCap);
+      if (quota <= 0) continue;
+      const list = buckets[t];
+      const limit = list.length < quota ? list.length : quota;
+      for (let i = 0; i < limit && out.length < cap; i++) {
+        out.push(list[i]);
+        taken[t] = i + 1;
+      }
+    }
+    for (let t = 0; t < TIER_COUNT && out.length < cap; t++) {
+      const list = buckets[t];
+      for (let i = taken[t]; i < list.length && out.length < cap; i++) out.push(list[i]);
+    }
+    return out;
+  }
+
   function selectProbeTextures(texturesIterable, maxCount) {
     if (!texturesIterable) return [];
     const cap = maxCount === undefined ? DEFAULT_CONFIG.maxTexturesPerCapture : maxCount | 0;
     if (cap <= 0) return [];
-    const candidates = [];
+    const buckets = [[], [], [], [], []];
     let idx = 0;
     for (const raw of texturesIterable) {
       const norm = normalizeTextureItem(raw, idx++);
       if (!norm) continue;
       const cls = classifyTextureTier(norm);
-      candidates.push({ item: norm, tier: cls.tier, subTier: cls.subTier, pixels: norm.width * norm.height });
+      const tier = cls.tier >= 0 && cls.tier < TIER_COUNT ? cls.tier : TIER_COUNT - 1;
+      buckets[tier].push({
+        item: norm,
+        tier,
+        subTier: cls.subTier,
+        fullResRank: isFullResRenderTarget(norm.width, norm.height) ? 0 : 1,
+        pixels: norm.width * norm.height,
+      });
     }
-    candidates.sort((a, b) =>
-      a.tier !== b.tier ? a.tier - b.tier :
-      a.subTier !== b.subTier ? a.subTier - b.subTier :
-      a.pixels !== b.pixels ? b.pixels - a.pixels :
-      compareIds(a.item.id, b.item.id)
-    );
-    const limit = candidates.length < cap ? candidates.length : cap;
-    const out = new Array(limit);
-    for (let i = 0; i < limit; i++) out[i] = Object.assign({ tier: candidates[i].tier }, candidates[i].item);
+    const ranked = rankAndSelectCandidates(buckets, cap, cap);
+    const out = new Array(ranked.length);
+    for (let i = 0; i < ranked.length; i++) out[i] = Object.assign({ tier: ranked[i].tier }, ranked[i].item);
     return out;
   }
 
@@ -424,59 +477,90 @@
     }
   }
 
+  function resolveCopySpec(entry, maxBytes) {
+    if (!entry || !entry.texture || entry.sampleCount > 1) return null;
+    const origFmt = typeof entry.format === 'string' ? entry.format.toLowerCase() : '';
+    let copyTexture = entry.texture;
+    let copyFormat = origFmt;
+    let copyUsage = entry.usage;
+    let sourceFormat = null;
+    let readVia = null;
+    if (isUncopyableDepthFormat(origFmt)) {
+      const twinTex = entry.floatTwinTexture || null;
+      const twinFmt =
+        typeof entry.floatTwinFormat === 'string' && entry.floatTwinFormat
+          ? entry.floatTwinFormat.toLowerCase()
+          : twinTex && typeof twinTex.format === 'string'
+            ? twinTex.format.toLowerCase()
+            : '';
+      if (!twinTex || twinTex.destroyed === true || !READABLE_FLOAT_TWIN_FORMATS[twinFmt]) {
+        return null;
+      }
+      copyTexture = twinTex;
+      copyFormat = twinFmt;
+      copyUsage =
+        twinTex.usage !== undefined
+          ? twinTex.usage
+          : entry.floatTwinUsage !== undefined
+            ? entry.floatTwinUsage
+            : undefined;
+      sourceFormat = origFmt;
+      readVia = twinFmt + '-twin';
+    }
+    if (!copyTexture || copyTexture.destroyed === true) return null;
+    if (typeof copyUsage === 'number' && (copyUsage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) return null;
+    const bpp = bytesPerPixelForFormat(copyFormat);
+    if (bpp <= 0) return null;
+    const bytesPerRow = alignBytesPerRow(entry.width * bpp);
+    const copyBytes = bytesPerRow * entry.height;
+    if (copyBytes <= 0 || copyBytes > maxBytes) return null;
+    return { copyTexture, copyFormat, sourceFormat, readVia, bytesPerRow, copyBytes };
+  }
+
   async function captureFrameTextures(device, textures, opts) {
     if (!device || typeof device.createBuffer !== 'function' || typeof device.createCommandEncoder !== 'function') return [];
     if (!device.queue || typeof device.queue.submit !== 'function') return [];
+    if (!textures) return [];
     const options = opts && typeof opts === 'object' ? opts : {};
     const maxTextures = Number.isFinite(options.maxTexturesPerCapture)
       ? options.maxTexturesPerCapture | 0 : DEFAULT_CONFIG.maxTexturesPerCapture;
     const maxBytes = Number.isFinite(options.maxReadbackBytes) ? options.maxReadbackBytes : DEFAULT_CONFIG.maxReadbackBytes;
     const logFn = typeof options.logFn === 'function' ? options.logFn : defaultLogFn;
     const frameIndex = Number.isFinite(options.frameIndex) ? options.frameIndex : null;
-    const selected = selectProbeTextures(textures, maxTextures > 0 ? 1000000 : 0);
-    if (selected.length === 0) return [];
+    if (maxTextures <= 0 || maxBytes <= 0) return [];
+
+    const buckets = [[], [], [], [], []];
+    let idx = 0;
+    let copyableCount = 0;
+    for (const raw of textures) {
+      const norm = normalizeTextureItem(raw, idx++);
+      if (!norm) continue;
+      const spec = resolveCopySpec(norm, maxBytes);
+      if (!spec) continue;
+      const cls = classifyTextureTier(norm);
+      const tier = cls.tier >= 0 && cls.tier < TIER_COUNT ? cls.tier : TIER_COUNT - 1;
+      buckets[tier].push({
+        item: norm,
+        spec,
+        tier,
+        subTier: cls.subTier,
+        fullResRank: isFullResRenderTarget(norm.width, norm.height) ? 0 : 1,
+        pixels: norm.width * norm.height,
+      });
+      copyableCount++;
+    }
+    if (copyableCount === 0) return [];
+    const selected = rankAndSelectCandidates(buckets, copyableCount, maxTextures);
 
     const jobs = [];
     let plannedBytes = 0;
     const hasErrorScope = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
     for (let i = 0; i < selected.length && jobs.length < maxTextures; i++) {
-      const entry = selected[i];
-      if (!entry.texture || entry.sampleCount > 1) continue;
-      const origFmt = typeof entry.format === 'string' ? entry.format.toLowerCase() : '';
-      let copyTexture = entry.texture;
-      let copyFormat = origFmt;
-      let copyUsage = entry.usage;
-      let sourceFormat = null;
-      let readVia = null;
-      if (isUncopyableDepthFormat(origFmt)) {
-        const twinTex = entry.floatTwinTexture || null;
-        const twinFmt =
-          typeof entry.floatTwinFormat === 'string' && entry.floatTwinFormat
-            ? entry.floatTwinFormat.toLowerCase()
-            : twinTex && typeof twinTex.format === 'string'
-              ? twinTex.format.toLowerCase()
-              : '';
-        if (!twinTex || twinTex.destroyed === true || !READABLE_FLOAT_TWIN_FORMATS[twinFmt]) {
-          continue;
-        }
-        copyTexture = twinTex;
-        copyFormat = twinFmt;
-        copyUsage =
-          twinTex.usage !== undefined
-            ? twinTex.usage
-            : entry.floatTwinUsage !== undefined
-              ? entry.floatTwinUsage
-              : undefined;
-        sourceFormat = origFmt;
-        readVia = twinFmt + '-twin';
-      }
-      if (!copyTexture || copyTexture.destroyed === true) continue;
-      if (typeof copyUsage === 'number' && (copyUsage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) continue;
-      const bpp = bytesPerPixelForFormat(copyFormat);
-      if (bpp <= 0) continue;
-      const bytesPerRow = alignBytesPerRow(entry.width * bpp);
-      const copyBytes = bytesPerRow * entry.height;
-      if (copyBytes <= 0 || plannedBytes + copyBytes > maxBytes) continue;
+      const cand = selected[i];
+      const entry = cand.item;
+      const spec = cand.spec;
+      if (plannedBytes + spec.copyBytes > maxBytes) continue;
+      const { copyTexture, copyFormat, sourceFormat, readVia, bytesPerRow, copyBytes } = spec;
 
       let stagingBuffer = null;
       let scopePushed = false;
@@ -527,7 +611,7 @@
       }
       plannedBytes += copyBytes;
       jobs.push({
-        id: entry.id, tier: entry.tier, format: copyFormat, sourceFormat, readVia,
+        id: entry.id, tier: cand.tier, format: copyFormat, sourceFormat, readVia,
         width: entry.width, height: entry.height,
         isSwapchain: entry.isSwapchain, label: entry.label,
         bytesPerRow, copyBytes, stagingBuffer, scopePromise, destroyed: false,

@@ -921,3 +921,208 @@ test('default maxTexturesPerCapture=64 and 200 MiB budget capture Tier 0+1+2+3 w
     assert.equal(capturedById.get(15280 + i).tier, 3, `Tier 3 G-buffer ${15280 + i} must be captured`);
   }
 });
+
+test('per-tier quotas prevent Tier 0 + Tier 1 saturation (Iter 61: 10 T0 + 54 T1 + 8 T2 + 8 T3) from starving Tier 2 depth/visbuffer and Tier 3 G-buffer', async () => {
+  const candidates = [];
+  // Tier 0: 1 swapchain + 9 auto-exposure (1x1..4x4) = 10 textures
+  candidates.push({
+    id: 'swapchain',
+    format: 'bgra8unorm',
+    width: 1280,
+    height: 720,
+    isSwapchain: true,
+    usage: 0x11,
+    texture: { label: 'swapchain' },
+  });
+  for (let i = 0; i < 9; i++) {
+    candidates.push({
+      id: 7300 + i,
+      format: i % 2 === 0 ? 'r32float' : 'rgba16float',
+      width: (i % 4) + 1,
+      height: (i % 4) + 1,
+      usage: 0x05,
+      texture: { label: `exposure_${i}` },
+    });
+  }
+
+  // Tier 1: 54 HDR/LUT/bloom textures — mix of 256x256, 512x512, 1024x1024 aux textures PLUS full-res 1280x720 (298, 15723, 15729) & 1920x1080
+  // Push smaller/aux textures first to prove sorting still ranks 1920x1080 and 1280x720 ahead of 1024x1024/512x512/256x256.
+  for (let i = 0; i < 20; i++) {
+    candidates.push({
+      id: 4000 + i,
+      format: 'rgba16float',
+      width: 256,
+      height: 256,
+      usage: 0x15,
+      texture: { label: `lut_256_${i}` },
+    });
+  }
+  for (let i = 0; i < 20; i++) {
+    candidates.push({
+      id: 4100 + i,
+      format: 'rg11b10ufloat',
+      width: 512,
+      height: 512,
+      usage: 0x15,
+      texture: { label: `bloom_512_${i}` },
+    });
+  }
+  for (let i = 0; i < 10; i++) {
+    candidates.push({
+      id: 4200 + i,
+      format: 'rgba16float',
+      width: 1024,
+      height: 1024,
+      usage: 0x15,
+      texture: { label: `env_1024_${i}` },
+    });
+  }
+  candidates.push(
+    { id: 298, format: 'rgba16float', width: 1280, height: 720, usage: 0x15, texture: { label: 'hdr_298' } },
+    { id: 15723, format: 'rg11b10ufloat', width: 1280, height: 720, usage: 0x15, texture: { label: 'hdr_15723' } },
+    { id: 15729, format: 'rgb10a2unorm', width: 1280, height: 720, usage: 0x15, texture: { label: 'taa_15729' } },
+    { id: 15730, format: 'rgba16float', width: 1920, height: 1080, usage: 0x15, texture: { label: 'hdr_1080p' } }
+  );
+
+  // Tier 2: Depth 305 (with r32float twin) + 7 visbuffers (r32uint / rg32uint) = 8 textures
+  const depthTwin305 = { label: 'depth_305_r32f_twin', format: 'r32float', usage: 0x15 };
+  candidates.push({
+    id: 305,
+    format: 'depth32float',
+    width: 1280,
+    height: 720,
+    usage: 0x15,
+    texture: { label: 'depth_305' },
+    floatTwinTexture: depthTwin305,
+  });
+  for (let i = 0; i < 7; i++) {
+    candidates.push({
+      id: 15268 + i,
+      format: i % 2 === 0 ? 'r32uint' : 'rg32uint',
+      width: 1280,
+      height: 720,
+      usage: 0x15,
+      texture: { label: `vis_${15268 + i}` },
+    });
+  }
+
+  // Tier 3: 8 full-res 1280x720 rgba8unorm G-buffer targets (15280..15287)
+  for (let i = 0; i < 8; i++) {
+    candidates.push({
+      id: 15280 + i,
+      format: 'rgba8unorm',
+      width: 1280,
+      height: 720,
+      usage: 0x15,
+      texture: { label: `gbuf_${15280 + i}` },
+    });
+  }
+
+  // 1. selectProbeTextures with maxCount = 64
+  const selected = probeMod.selectProbeTextures(candidates, 64);
+  assert.equal(selected.length, 64);
+
+  const countByTier = [0, 0, 0, 0, 0];
+  for (const t of selected) countByTier[t.tier]++;
+  assert.equal(countByTier[0], 10, 'all 10 Tier 0 textures must be included');
+  assert.equal(countByTier[2], 8, 'all 8 Tier 2 depth/visbuffer textures must be included');
+  assert.equal(countByTier[3], 8, 'all 8 Tier 3 G-buffer textures must be included');
+  assert.equal(countByTier[1], 38, 'Tier 1 gets 24 guaranteed + 14 unused spillover slots');
+
+  const selectedIds = new Set(selected.map((t) => t.id));
+  assert.equal(selectedIds.has('swapchain'), true);
+  assert.equal(selectedIds.has(298), true, '1280x720 HDR 298 must be included');
+  assert.equal(selectedIds.has(15723), true, '1280x720 HDR 15723 must be included');
+  assert.equal(selectedIds.has(15729), true, '1280x720 TAA 15729 must be included');
+  assert.equal(selectedIds.has(15730), true, '1920x1080 HDR 15730 must be included');
+  assert.equal(selectedIds.has(305), true, 'Tier 2 depth 305 twin must be included');
+  for (let i = 0; i < 7; i++) {
+    assert.equal(selectedIds.has(15268 + i), true, `Tier 2 visbuffer ${15268 + i} must be included`);
+  }
+  for (let i = 0; i < 8; i++) {
+    assert.equal(selectedIds.has(15280 + i), true, `Tier 3 G-buffer ${15280 + i} must be included`);
+  }
+
+  // Within Tier 1, 1920x1080 and 1280x720 render targets MUST rank ahead of 1024x1024, 512x512, and 256x256 aux/LUTs.
+  const tier1Selected = selected.filter((t) => t.tier === 1);
+  assert.deepEqual(
+    tier1Selected.slice(0, 4).map((t) => t.id),
+    [15730, 298, 15723, 15729],
+    'full-res 1920x1080 and 1280x720 HDR targets must be first within Tier 1'
+  );
+
+  // 2. captureFrameTextures with Iter 61 candidates PLUS 15 raw uncopyable depth32float textures (no twin)
+  //    must STILL capture Tier 0, Tier 1 (298/15723/15729), Tier 2 (depth 305 twin + visbuffers), AND Tier 3 (G-buffers).
+  const captureCandidates = candidates.slice();
+  for (let i = 0; i < 15; i++) {
+    captureCandidates.push({
+      id: 6000 + i,
+      format: 'depth32float',
+      width: 1920,
+      height: 1080,
+      usage: 0x15,
+      texture: { label: `raw_uncopyable_depth_${i}` },
+    });
+  }
+  const mockDevice = {
+    pushErrorScope() {},
+    popErrorScope() { return Promise.resolve(null); },
+    createBuffer(desc) {
+      return {
+        desc,
+        mapAsync() { return Promise.resolve(); },
+        getMappedRange(_off, size) { return new ArrayBuffer(size || desc.size); },
+        unmap() {},
+        destroy() {},
+      };
+    },
+    createCommandEncoder() {
+      return {
+        copyTextureToBuffer() {},
+        finish() { return {}; },
+      };
+    },
+    queue: { submit() {} },
+  };
+  const captured = await probeMod.captureFrameTextures(mockDevice, captureCandidates, {
+    maxTexturesPerCapture: 64,
+    maxReadbackBytes: 200 * 1024 * 1024,
+    logFn() {},
+  });
+  const capturedById = new Map(captured.map((r) => [r.id, r]));
+  assert.equal(capturedById.get('swapchain').tier, 0);
+  assert.equal(capturedById.get(298).tier, 1);
+  assert.equal(capturedById.get(15723).tier, 1);
+  assert.equal(capturedById.get(15729).tier, 1);
+  assert.equal(capturedById.get(305).tier, 2);
+  assert.equal(capturedById.get(305).readVia, 'r32float-twin');
+  for (let i = 0; i < 7; i++) {
+    assert.equal(capturedById.get(15268 + i).tier, 2, `Tier 2 visbuffer ${15268 + i} must be captured`);
+  }
+  for (let i = 0; i < 8; i++) {
+    assert.equal(capturedById.get(15280 + i).tier, 3, `Tier 3 G-buffer ${15280 + i} must be captured`);
+  }
+
+  // 3. Full saturation across all tiers: exact guaranteed quotas [12, 24, 12, 16, 0] at cap=64,
+  //    scaled quotas [3, 6, 3, 4, 0] at cap=16, and strict Tier 0->4 priority for cap < 16.
+  const saturated = [];
+  for (let i = 0; i < 20; i++) saturated.push({ id: 100 + i, format: 'r32float', width: 1, height: 1 });
+  for (let i = 0; i < 40; i++) saturated.push({ id: 200 + i, format: 'rgba16float', width: 1280, height: 720 });
+  for (let i = 0; i < 20; i++) saturated.push({ id: 300 + i, format: 'r32uint', width: 1280, height: 720 });
+  for (let i = 0; i < 20; i++) saturated.push({ id: 400 + i, format: 'rgba8unorm', width: 1280, height: 720 });
+  for (let i = 0; i < 20; i++) saturated.push({ id: 500 + i, format: 'rgba8unorm', width: 64, height: 64 });
+
+  const sat64 = probeMod.selectProbeTextures(saturated, 64);
+  const sat64Counts = [0, 0, 0, 0, 0];
+  for (const t of sat64) sat64Counts[t.tier]++;
+  assert.deepEqual(sat64Counts, [12, 24, 12, 16, 0]);
+
+  const sat16 = probeMod.selectProbeTextures(saturated, 16);
+  const sat16Counts = [0, 0, 0, 0, 0];
+  for (const t of sat16) sat16Counts[t.tier]++;
+  assert.deepEqual(sat16Counts, [3, 6, 3, 4, 0]);
+
+  const sat15 = probeMod.selectProbeTextures(saturated, 15);
+  assert.equal(sat15.length, 15);
+  assert.equal(sat15.every((t) => t.tier === 0), true, 'maxCount < 16 must remain strictly priority-ordered Tier 0->4');
+});
