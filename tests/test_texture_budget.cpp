@@ -295,6 +295,15 @@ void test_working_set_over_budget_is_kept_not_thrashed() {
     CHECK(over.reclaim_exhausted(5, kTextureReclaimRetryBytes - 1));
     CHECK(!over.reclaim_exhausted(5, kTextureReclaimRetryBytes));
     CHECK(!over.reclaim_exhausted(6));
+    // Past kTextureLatchCeilingPercent of the budget every create reclaims again.
+    TextureBudget top;
+    top.set_budget_bytes(1000ull << 20);
+    top.register_texture(1, 2480ull << 20, 0, /*pinned=*/true, /*evictable=*/false);
+    top.note_created(2480ull << 20);
+    top.note_reclaim_exhausted(5);
+    CHECK(top.reclaim_exhausted(5));
+    CHECK(top.reclaim_exhausted(5, (20ull << 20) - 1));
+    CHECK(!top.reclaim_exhausted(5, 20ull << 20));  // 2500 MiB: at the latch ceiling
 }
 
 void test_streaming_gigabytes_hysteresis_and_concurrency() {

@@ -708,6 +708,10 @@ bool TextureBudget::reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes) c
     if (over_hard_ceiling(incoming_bytes) && !exhausted_over_ceiling_.load(std::memory_order_relaxed)) {
         return false;
     }
+    if (pct_at_least(saturating_add(host_used(), incoming_bytes), budget_.load(std::memory_order_relaxed),
+                     kTextureLatchCeilingPercent)) {
+        return false;
+    }
     const uint64_t projected = saturating_add(host_used(), incoming_bytes);
     return projected < saturating_add(exhausted_used_.load(std::memory_order_relaxed), kTextureReclaimRetryBytes);
 }

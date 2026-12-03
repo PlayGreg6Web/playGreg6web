@@ -59,6 +59,9 @@ inline constexpr uint64_t kTextureLruDefaultProtectFrames = 2;
 // frame advances or the use grows by kTextureReclaimRetryBytes (no LRU walk per texture create).
 inline constexpr uint32_t kTextureHardCeilingPercent = 200;
 inline constexpr uint64_t kTextureReclaimRetryBytes = 64ull << 20;
+// A latch noted over the hard ceiling holds up to this share of the budget (#2419): past it every
+// texture create reclaims again, so the use cannot drift up in kTextureReclaimRetryBytes steps.
+inline constexpr uint32_t kTextureLatchCeilingPercent = 250;
 
 enum class BudgetPressureTier : uint8_t {
     Normal = 0,    // < 70%: base cap only, no forced reclamation
