@@ -1407,6 +1407,13 @@ bool StateBridgeDevice::is_resource_recorded(uint32_t resource_id) const {
     return false;
 }
 
+void StateBridgeDevice::collect_recorded_resources(std::unordered_set<uint32_t>* out) const {
+    std::lock_guard lock(bridges_mutex_);
+    for (const CommandListBridge* b : bridges_) {
+        b->collect_unexecuted_resources(out);
+    }
+}
+
 uint64_t StateBridgeDevice::resource_last_use_tick(uint32_t resource_id) const {
     if (resource_id == 0) {
         return 0;

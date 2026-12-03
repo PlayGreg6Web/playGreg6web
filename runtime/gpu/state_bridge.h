@@ -718,6 +718,9 @@ public:
     bool is_resource_used_in_frame(uint32_t resource_id) const;
     // True when any attached unexecuted CommandListBridge recorded a reference to `resource_id`.
     bool is_resource_recorded(uint32_t resource_id) const;
+    // Every id is_resource_recorded answers true for, added to `out`: one bridges_mutex_ pass for an
+    // LRU scan instead of one per candidate (#2419).
+    void collect_recorded_resources(std::unordered_set<uint32_t>* out) const;
     uint64_t resource_last_use_tick(uint32_t resource_id) const;
     // Holds the retire lock once across a scan over many resources (an LRU eviction loop), instead
     // of two lock round trips per candidate through is_resource_used_in_frame / resource_last_use_tick.

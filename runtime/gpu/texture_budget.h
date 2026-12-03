@@ -205,9 +205,10 @@ public:
     uint64_t bytes_to_reclaim(uint64_t incoming_bytes = 0) noexcept;
     // True when the host use plus `incoming_bytes` reaches kTextureHardCeilingPercent of the budget.
     bool over_hard_ceiling(uint64_t incoming_bytes = 0) const noexcept;
-    // A reclaim at `frame` found nothing it may evict. reclaim_exhausted() then answers true for the
-    // same frame until the use plus incoming bytes grows kTextureReclaimRetryBytes past the use seen
-    // here or reaches the hard ceiling.
+    // A reclaim at `frame` took everything it may evict (or found nothing). reclaim_exhausted() then
+    // answers true for the same frame until the use plus incoming bytes grows kTextureReclaimRetryBytes
+    // past the use seen here, or reaches the hard ceiling when the latching reclaim ran below it (a
+    // reclaim over the ceiling also evicts same-frame textures, so one latched below it is retried).
     void note_reclaim_exhausted(uint64_t frame) noexcept;
     bool reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes = 0) const noexcept;
 
@@ -319,6 +320,7 @@ private:
     std::atomic<bool> reclaim_active_{false};
     std::atomic<uint64_t> exhausted_frame_{UINT64_MAX};  // UINT64_MAX = no exhausted reclaim latched
     std::atomic<uint64_t> exhausted_used_{0};
+    std::atomic<bool> exhausted_over_ceiling_{false};
 };
 
 TextureBudget& texture_budget() noexcept;

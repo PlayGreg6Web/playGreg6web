@@ -2291,6 +2291,12 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
         std::vector<uint32_t> victim_ids;
         std::vector<uint32_t> address_victim_ids;
         std::vector<PlacedVictim> placed_victims;
+        // The recorded ids, taken once: asking is_resource_recorded per LRU entry locked every command
+        // list bridge for every entry the walk passed (#2419). A list recording one of them after this
+        // snapshot is caught by the per-victim is_resource_recorded check below.
+        std::unordered_set<uint32_t> recorded;
+        bridge_->collect_recorded_resources(&recorded);
+        bool capped = false;  // some pass stopped at kLruReclaimMaxCandidates, not at the LRU's end
         auto is_protected = [&](uint32_t id) -> bool {
             return !sorted_protected_ids.empty() &&
                    std::binary_search(sorted_protected_ids.begin(), sorted_protected_ids.end(), id);
@@ -2310,10 +2316,10 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     // retire_mutex_ (ResourceUseScan) -> lru_mutex_ -> bridges_mutex_.
                     const bridge::StateBridgeDevice::ResourceUseScan use_scan(*bridge_);
                     struct AcceptCtx {
-                        const bridge::StateBridgeDevice* bridge;
+                        const std::unordered_set<uint32_t>* recorded;
                         const bridge::StateBridgeDevice::ResourceUseScan* use_scan;
                         std::span<const uint32_t> sorted_protected_ids;
-                    } ctx{bridge_.get(), &use_scan, sorted_protected_ids};
+                    } ctx{&recorded, &use_scan, sorted_protected_ids};
                     auto accept_fn = [](uint32_t id, void* raw) -> bool {
                         const auto* c = static_cast<const AcceptCtx*>(raw);
                         if (!c->sorted_protected_ids.empty() &&
@@ -2323,7 +2329,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         if (c->use_scan->in_frame(id)) {
                             return false;
                         }
-                        return !c->bridge->is_resource_recorded(id);
+                        return c->recorded->count(id) == 0u;
                     };
                     const uint64_t need = goal - reclaimed_bytes;
                     const uint32_t cap = static_cast<uint32_t>(kLruReclaimMaxCandidates - evicted);
@@ -2421,6 +2427,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     break;
                 }
             }
+            capped = capped || evicted >= kLruReclaimMaxCandidates;
             return evicted;
         };
         auto is_critical_or_over_budget = [&]() -> bool {
@@ -2465,9 +2472,12 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
             }
         }
 
-        if (victim_ids.empty()) {
+        // A reclaim that walked the whole LRU and still missed its goal latches too: the next texture
+        // create of this frame would walk the same entries again and find the same few (#2419).
+        if (victim_ids.empty() || (!capped && texture_budget().bytes_to_reclaim(incoming_bytes) != 0u)) {
             texture_budget().note_reclaim_exhausted(cur_frame);
-        } else {
+        }
+        if (!victim_ids.empty()) {
             bridge_->unregister_resources(victim_ids);
             // Placed/committed textures stay alive as guest ID3D12Resource objects: restore their
             // TextureInfo (preserving any aliased textures_by_va_ owner) now that all stale views

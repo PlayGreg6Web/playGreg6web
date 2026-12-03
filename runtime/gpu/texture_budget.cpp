@@ -168,6 +168,7 @@ void TextureBudget::reset() noexcept {
     reclaim_active_.store(false, std::memory_order_relaxed);
     exhausted_frame_.store(UINT64_MAX, std::memory_order_relaxed);
     exhausted_used_.store(0, std::memory_order_relaxed);
+    exhausted_over_ceiling_.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(lru_mutex_);
     lru_nodes_.clear();
     lru_free_.clear();
@@ -693,11 +694,18 @@ bool TextureBudget::over_hard_ceiling(uint64_t incoming_bytes) const noexcept {
 
 void TextureBudget::note_reclaim_exhausted(uint64_t frame) noexcept {
     exhausted_used_.store(host_used(), std::memory_order_relaxed);
+    exhausted_over_ceiling_.store(over_hard_ceiling(0), std::memory_order_relaxed);
     exhausted_frame_.store(frame, std::memory_order_relaxed);
 }
 
 bool TextureBudget::reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes) const noexcept {
-    if (exhausted_frame_.load(std::memory_order_relaxed) != frame || over_hard_ceiling(incoming_bytes)) {
+    if (exhausted_frame_.load(std::memory_order_relaxed) != frame) {
+        return false;
+    }
+    // Over the hard ceiling a reclaim latched there is not re-walked per texture create either: with the
+    // working set at the ceiling every address-texture miss walked the whole LRU under
+    // address_textures_mutex_ and stalled every recording thread behind it (#2419).
+    if (over_hard_ceiling(incoming_bytes) && !exhausted_over_ceiling_.load(std::memory_order_relaxed)) {
         return false;
     }
     const uint64_t projected = saturating_add(host_used(), incoming_bytes);

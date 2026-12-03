@@ -280,6 +280,21 @@ void test_working_set_over_budget_is_kept_not_thrashed() {
     CHECK(!big.reclaim_exhausted(5, 700ull << 20));  // 2000 MiB: at the hard ceiling
     big.reset();
     CHECK(!big.reclaim_exhausted(5));
+
+    // A latch noted over the hard ceiling holds there as well (#2419): with the working set at the
+    // ceiling, every texture create walked the whole LRU under the device lock. It still retries on a
+    // new frame or after kTextureReclaimRetryBytes of growth.
+    TextureBudget over;
+    over.set_budget_bytes(1000ull << 20);
+    over.register_texture(1, 2100ull << 20, 0, /*pinned=*/true, /*evictable=*/false);
+    over.note_created(2100ull << 20);
+    CHECK(over.over_hard_ceiling());
+    CHECK(!over.reclaim_exhausted(5));
+    over.note_reclaim_exhausted(5);
+    CHECK(over.reclaim_exhausted(5));
+    CHECK(over.reclaim_exhausted(5, kTextureReclaimRetryBytes - 1));
+    CHECK(!over.reclaim_exhausted(5, kTextureReclaimRetryBytes));
+    CHECK(!over.reclaim_exhausted(6));
 }
 
 void test_streaming_gigabytes_hysteresis_and_concurrency() {
