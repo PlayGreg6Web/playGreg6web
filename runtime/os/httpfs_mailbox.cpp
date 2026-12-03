@@ -1,4 +1,5 @@
 #include "os/httpfs_mailbox.h"
+#include "os/futex_wait.h"
 #include "os/io_timeline.h"
 #include "os/vmem.h"
 
@@ -183,7 +184,7 @@ bool HttpfsMailboxClient::wait_for_request(HttpfsMailbox& mailbox) {
     while (cur == static_cast<int32_t>(HttpfsStatus::Idle) ||
            cur == static_cast<int32_t>(HttpfsStatus::ResponseReady) ||
            cur == static_cast<int32_t>(HttpfsStatus::Error)) {
-        status_ref.wait(cur, std::memory_order_acquire);
+        futex_wait_value(mailbox.status, cur);
         cur = status_ref.load(std::memory_order_acquire);
     }
     return cur == static_cast<int32_t>(HttpfsStatus::RequestReady);
@@ -195,19 +196,19 @@ void HttpfsMailboxClient::complete_response(HttpfsMailbox& mailbox,
     mailbox.result = result;
     std::atomic_ref<int32_t> status_ref(mailbox.status);
     status_ref.store(static_cast<int32_t>(status), std::memory_order_release);
-    status_ref.notify_one();
+    futex_wake_one_value(mailbox.status);
 }
 
 void HttpfsMailboxClient::shutdown_waiter(HttpfsMailbox& mailbox) {
     std::atomic_ref<int32_t> status_ref(mailbox.status);
     status_ref.store(static_cast<int32_t>(HttpfsStatus::Shutdown), std::memory_order_release);
-    status_ref.notify_all();
+    futex_wake_all_value(mailbox.status);
 }
 
 HttpfsStatus HttpfsMailboxClient::execute_roundtrip_locked(int64_t& out_result) {
     std::atomic_ref<int32_t> status_ref(mailbox_->status);
     status_ref.store(static_cast<int32_t>(HttpfsStatus::RequestReady), std::memory_order_release);
-    status_ref.notify_one();
+    futex_wake_one_value(mailbox_->status);
 
     if (responder_) {
         responder_(*mailbox_);
@@ -223,8 +224,7 @@ HttpfsStatus HttpfsMailboxClient::execute_roundtrip_locked(int64_t& out_result) 
 
     int32_t cur = status_ref.load(std::memory_order_acquire);
     while (cur == static_cast<int32_t>(HttpfsStatus::RequestReady)) {
-        status_ref.wait(static_cast<int32_t>(HttpfsStatus::RequestReady),
-                        std::memory_order_acquire);
+        futex_wait_value(mailbox_->status, static_cast<int32_t>(HttpfsStatus::RequestReady));
         cur = status_ref.load(std::memory_order_acquire);
     }
 
@@ -269,7 +269,7 @@ int32_t HttpfsMailboxClient::open(std::string_view rel_path) {
     std::atomic_ref<int32_t> status_ref(mailbox_->status);
     if (status != HttpfsStatus::Shutdown) {
         status_ref.store(static_cast<int32_t>(HttpfsStatus::Idle), std::memory_order_release);
-        status_ref.notify_one();
+        futex_wake_one_value(mailbox_->status);
     }
 
     if (status != HttpfsStatus::ResponseReady || result < 0) {
@@ -421,7 +421,7 @@ int64_t HttpfsMailboxClient::read_chunk(int32_t handle,
         std::atomic_ref<int32_t> status_ref(mailbox_->status);
         if (status != HttpfsStatus::Shutdown) {
             status_ref.store(static_cast<int32_t>(HttpfsStatus::Idle), std::memory_order_release);
-            status_ref.notify_one();
+            futex_wake_one_value(mailbox_->status);
         }
         *retryable = status != HttpfsStatus::Shutdown && chunk_res < 0;
         return chunk_res < 0 ? chunk_res : -1;
@@ -434,7 +434,7 @@ int64_t HttpfsMailboxClient::read_chunk(int32_t handle,
 
     std::atomic_ref<int32_t> status_ref(mailbox_->status);
     status_ref.store(static_cast<int32_t>(HttpfsStatus::Idle), std::memory_order_release);
-    status_ref.notify_one();
+    futex_wake_one_value(mailbox_->status);
     return chunk_res;
 }
 
@@ -471,7 +471,7 @@ bool HttpfsMailboxClient::close(int32_t handle) {
     std::atomic_ref<int32_t> status_ref(mailbox_->status);
     if (status != HttpfsStatus::Shutdown) {
         status_ref.store(static_cast<int32_t>(HttpfsStatus::Idle), std::memory_order_release);
-        status_ref.notify_one();
+        futex_wake_one_value(mailbox_->status);
     }
 
     return status == HttpfsStatus::ResponseReady && result >= 0;
@@ -515,7 +515,7 @@ int64_t HttpfsMailboxClient::stat(std::string_view rel_path) {
     std::atomic_ref<int32_t> status_ref(mailbox_->status);
     if (status != HttpfsStatus::Shutdown) {
         status_ref.store(static_cast<int32_t>(HttpfsStatus::Idle), std::memory_order_release);
-        status_ref.notify_one();
+        futex_wake_one_value(mailbox_->status);
     }
 
     if (status != HttpfsStatus::ResponseReady || result < 0) {

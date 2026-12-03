@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "os/guest_window.h"
+#include "os/futex_wait.h"
 #include "os/win32_kernel.h"
 #include "os/xasync_provider.h"
 
@@ -287,7 +288,7 @@ private:
             uint32_t s = self.rw_state_.load(std::memory_order_relaxed);
             for (;;) {
                 if ((s & kWriterFlag) != 0) {
-                    self.rw_state_.wait(s, std::memory_order_relaxed);
+                    futex_wait_value(self.rw_state_, s);
                     s = self.rw_state_.load(std::memory_order_relaxed);
                     continue;
                 }
@@ -300,7 +301,7 @@ private:
         ~ReadGuard() {
             const uint32_t prev = self.rw_state_.fetch_sub(1u, std::memory_order_acq_rel);
             if (prev == (kWriterFlag | 1u)) {
-                self.rw_state_.notify_all();
+                futex_wake_all_value(self.rw_state_);
             }
         }
     };
@@ -311,13 +312,13 @@ private:
         explicit WriteGuard(DummyHandleTable& t) : self(t), mlock(t.write_mutex_) {
             uint32_t s = self.rw_state_.fetch_or(kWriterFlag, std::memory_order_acq_rel) | kWriterFlag;
             while ((s & kReaderMask) != 0) {
-                self.rw_state_.wait(s, std::memory_order_acquire);
+                futex_wait_value(self.rw_state_, s);
                 s = self.rw_state_.load(std::memory_order_acquire);
             }
         }
         ~WriteGuard() {
             self.rw_state_.fetch_and(~kWriterFlag, std::memory_order_acq_rel);
-            self.rw_state_.notify_all();
+            futex_wake_all_value(self.rw_state_);
         }
     };
 

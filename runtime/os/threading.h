@@ -62,8 +62,8 @@ bool try_lock_shared(uint64_t& word) noexcept;
 void unlock_shared(uint64_t& word) noexcept;
 }  // namespace srw_word
 
-// Win32 / Xbox Slim Reader/Writer Lock (SRWLOCK) backed by a single 64-bit atomic word + C++20
-// atomic wait/notify (lock-free uncontended fast path, true parallel readers, writer-fair).
+// Win32 / Xbox Slim Reader/Writer Lock (SRWLOCK) backed by a single 64-bit atomic word + futex
+// wait/wake (os/futex_wait.h; lock-free uncontended fast path, true parallel readers, writer-fair).
 // Also satisfies C++ Lockable and SharedLockable for std::unique_lock / std::shared_lock.
 class SrwLock {
 public:

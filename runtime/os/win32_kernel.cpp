@@ -2,6 +2,7 @@
 
 #include "os/audio_file_stats.h"
 #include "os/blocked_sync_diag.h"
+#include "os/futex_wait.h"
 #include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/win32_sync.h"
@@ -2129,7 +2130,7 @@ void acquire_cs_word_contended(uint64_t& word, uint64_t self, uint32_t spin, uin
             }
             cur |= kCsWaitersBit;
         }
-        state.wait(cur, std::memory_order_acquire);
+        futex_wait_value(word, cur);
     }
 }
 
@@ -2394,7 +2395,7 @@ void LeaveCriticalSection(CriticalSection* critical_section) {
             return;
         }
         state.store(0, std::memory_order_release);
-        state.notify_one();
+        futex_wake_one_value(critical_section->lock_semaphore);
         return;
     }
 
@@ -2423,7 +2424,7 @@ void LeaveCriticalSection(CriticalSection* critical_section) {
         return;
     }
     state.store(0, std::memory_order_release);
-    state.notify_one();
+    futex_wake_one_value(entry->state);
 }
 
 int32_t critical_section_owned_recursion(const CriticalSection* critical_section) {

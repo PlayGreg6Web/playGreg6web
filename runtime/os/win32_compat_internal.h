@@ -9,6 +9,8 @@
 #include <string_view>
 #include <thread>
 
+#include "os/futex_wait.h"
+
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
 #endif
@@ -43,7 +45,7 @@ public:
         const uint32_t prev = state_.fetch_sub(1u, std::memory_order_release);
         if ((prev & kReaderMask) == 1u && (prev & kWaiters) != 0u) [[unlikely]] {
             state_.fetch_and(~kWaiters, std::memory_order_release);
-            state_.notify_all();
+            futex_wake_all_value(state_);
         }
     }
 
@@ -63,7 +65,7 @@ public:
             return;
         }
         if ((state_.fetch_and(~(kWriterActive | kWaiters), std::memory_order_release) & kWaiters) != 0u) {
-            state_.notify_all();
+            futex_wake_all_value(state_);
         }
     }
 
@@ -117,7 +119,7 @@ private:
                 }
                 s |= kWaiters;
             }
-            state_.wait(s, std::memory_order_acquire);
+            futex_wait_value(state_, s);
         }
     }
 
@@ -150,7 +152,7 @@ private:
                 }
                 s |= kWaiters;
             }
-            state_.wait(s, std::memory_order_acquire);
+            futex_wait_value(state_, s);
         }
     }
 

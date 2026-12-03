@@ -1,4 +1,5 @@
 #include "os/guest_window.h"
+#include "os/futex_wait.h"
 #include "os/xgameruntime_provider.h"
 
 #include <algorithm>
@@ -180,7 +181,7 @@ private:
         uint32_t s = state_.load(std::memory_order_relaxed);
         for (;;) {
             if ((s & kWriterFlag) != 0) {
-                state_.wait(s, std::memory_order_relaxed);
+                futex_wait_value(state_, s);
                 s = state_.load(std::memory_order_relaxed);
                 continue;
             }
@@ -194,21 +195,21 @@ private:
     void unlock_shared() const {
         const uint32_t prev = state_.fetch_sub(1u, std::memory_order_acq_rel);
         if (prev == (kWriterFlag | 1u)) {
-            state_.notify_all();
+            futex_wake_all_value(state_);
         }
     }
 
     void lock_exclusive_under_mutex() const {
         uint32_t s = state_.fetch_or(kWriterFlag, std::memory_order_acq_rel) | kWriterFlag;
         while ((s & kReaderMask) != 0) {
-            state_.wait(s, std::memory_order_acquire);
+            futex_wait_value(state_, s);
             s = state_.load(std::memory_order_acquire);
         }
     }
 
     void unlock_exclusive_under_mutex() const {
         state_.fetch_and(~kWriterFlag, std::memory_order_acq_rel);
-        state_.notify_all();
+        futex_wake_all_value(state_);
     }
 
     mutable std::mutex write_mutex_;

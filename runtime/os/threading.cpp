@@ -1,5 +1,6 @@
 #include "os/threading.h"
 #include "os/guest_window.h"
+#include "os/futex_wait.h"
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 
@@ -201,13 +202,13 @@ uint32_t TlsTable::allocated_count() const {
 // 64-bit word layout (0 == unlocked):
 //   bits  0..29 : active reader count (kReaderMask)
 //   bit   30    : kExclusive (1 when held exclusively)
-//   bit   31    : kWaiters   (1 when any waiter may be parked in atomic_ref::wait)
+//   bit   31    : kWaiters   (1 when any waiter may be parked in futex_wait_value)
 //   bits 32..63 : waiting exclusive writer count (blocks new readers from starving writers)
 //
 // Lost-wakeup invariant:
 // - No thread calls wait(cur) unless (cur & (kExclusive | kReaderMask)) != 0 and (cur & kWaiters) != 0.
 // - Acquiring preserves kWaiters; only unlock_exclusive and the last reader in unlock_shared ever
-//   clear kWaiters, and both unconditionally call notify_all() immediately after clearing it.
+//   clear kWaiters, and both unconditionally call futex_wake_all_value() immediately after clearing it.
 
 namespace srw_word {
 
@@ -220,7 +221,8 @@ constexpr uint64_t kWriterWaitOne = uint64_t{1} << 32;
 constexpr uint64_t kWriterWaitMask = ~uint64_t{0} << 32;
 constexpr uint32_t kSrwSpinIters = 32;
 
-void lock_exclusive_slow(std::atomic_ref<uint64_t> state) noexcept {
+void lock_exclusive_slow(uint64_t& word) noexcept {
+    std::atomic_ref<uint64_t> state(word);
     for (uint32_t spin = 0; spin < kSrwSpinIters; ++spin) {
         uint64_t cur = state.load(std::memory_order_relaxed);
         if ((cur & (kExclusive | kReaderMask)) == 0) {
@@ -258,11 +260,12 @@ void lock_exclusive_slow(std::atomic_ref<uint64_t> state) noexcept {
             }
             cur |= kWaiters;
         }
-        state.wait(cur, std::memory_order_acquire);
+        futex_wait_value(word, cur);
     }
 }
 
-void lock_shared_slow(std::atomic_ref<uint64_t> state) noexcept {
+void lock_shared_slow(uint64_t& word) noexcept {
+    std::atomic_ref<uint64_t> state(word);
     for (uint32_t spin = 0; spin < kSrwSpinIters; ++spin) {
         uint64_t cur = state.load(std::memory_order_relaxed);
         if ((cur & (kExclusive | kWriterWaitMask)) == 0) {
@@ -300,7 +303,7 @@ void lock_shared_slow(std::atomic_ref<uint64_t> state) noexcept {
             }
             cur |= kWaiters;
         }
-        state.wait(cur, std::memory_order_acquire);
+        futex_wait_value(word, cur);
     }
 }
 
@@ -314,7 +317,7 @@ void lock_exclusive(uint64_t& word) noexcept {
                                       std::memory_order_relaxed)) [[likely]] {
         return;
     }
-    lock_exclusive_slow(state);
+    lock_exclusive_slow(word);
 }
 
 bool try_lock_exclusive(uint64_t& word) noexcept {
@@ -347,7 +350,7 @@ void unlock_exclusive(uint64_t& word) noexcept {
     }
     // Clear exclusive & waiters bits while preserving any waiting-writer count, then wake all.
     state.fetch_and(~(kExclusive | kWaiters), std::memory_order_release);
-    state.notify_all();
+    futex_wake_all_value(word);
 }
 
 void lock_shared(uint64_t& word) noexcept {
@@ -360,7 +363,7 @@ void lock_shared(uint64_t& word) noexcept {
             return;
         }
     }
-    lock_shared_slow(state);
+    lock_shared_slow(word);
 }
 
 bool try_lock_shared(uint64_t& word) noexcept {
@@ -383,7 +386,7 @@ void unlock_shared(uint64_t& word) noexcept {
     const uint64_t prev = state.fetch_sub(1, std::memory_order_release);
     if ((prev & kReaderMask) == 1 && (prev & kWaiters) != 0) [[unlikely]] {
         state.fetch_and(~kWaiters, std::memory_order_release);
-        state.notify_all();
+        futex_wake_all_value(word);
     }
 }
 
