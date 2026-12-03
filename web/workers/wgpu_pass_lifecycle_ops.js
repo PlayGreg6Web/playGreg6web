@@ -587,6 +587,8 @@
     TargetProto.resetFrameState = function resetFrameState(processor) {
       processor._earlyFlushedThisFrame = false;
       processor._readbackFlushWanted = false;
+      if (this._visualProbePass) this._visualProbePass = null;
+      if (this._visualProbeFramePasses) this._visualProbeFramePasses = null;
       processor._clearColor = DEFAULT_CLEAR_COLOR;
       if (
         processor._resourceOps &&

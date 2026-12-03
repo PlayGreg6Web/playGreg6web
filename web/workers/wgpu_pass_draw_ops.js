@@ -1192,6 +1192,8 @@
       return summary;
     };
 
+    const MAX_VISUAL_PROBE_FRAME_PASSES = 2048;
+
     TargetProto._flushVisualProbeActivePass = function _flushVisualProbeActivePass() {
       const rec = this._visualProbePass;
       if (!rec) return;
@@ -1199,7 +1201,9 @@
       if (!Array.isArray(this._visualProbeFramePasses)) {
         this._visualProbeFramePasses = [];
       }
-      this._visualProbeFramePasses.push(rec);
+      if (this._visualProbeFramePasses.length < MAX_VISUAL_PROBE_FRAME_PASSES) {
+        this._visualProbeFramePasses.push(rec);
+      }
     };
 
     TargetProto._beginVisualProbeRenderPass = function _beginVisualProbeRenderPass(
@@ -1210,6 +1214,12 @@
       swapLoadOp
     ) {
       this._flushVisualProbeActivePass();
+      const recordedCount = Array.isArray(this._visualProbeFramePasses)
+        ? this._visualProbeFramePasses.length
+        : 0;
+      if (recordedCount >= MAX_VISUAL_PROBE_FRAME_PASSES) {
+        return;
+      }
       const ps = processor._presentState;
       const colorTargets = [];
       let depthTarget = null;
@@ -1278,7 +1288,7 @@
         }
       }
       this._visualProbePass = {
-        passIdx: Math.max(0, ((ps.renderPassIdx | 0) - 1)),
+        passIdx: recordedCount,
         colorTargets,
         depthTarget,
         drawCount: 0,

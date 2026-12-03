@@ -31,9 +31,8 @@
           : processor._visualProbe && processor._visualProbe.enabled
             ? processor._visualProbe
             : null;
-      if (visualProbe && !readbackOnly && processor._earlyFlushedThisFrame !== true) {
+      if (visualProbe) {
         this._visualProbePass = null;
-        this._visualProbeFramePasses = null;
       }
       let pendingEncoder = processor._pendingEncoder;
       const hadPendingUploads = processor._hasPendingUploadCommands === true;
@@ -106,6 +105,10 @@
         if (readbackOnly) {
           processor._startRecordedReadbacks(false);
           return;
+        }
+        if (visualProbe) {
+          this._visualProbePass = null;
+          this._visualProbeFramePasses = null;
         }
         processor._drainDeferredGpuDestroys(null, DRAIN_DEFERRED_OPTS_IMMEDIATE);
         processor._endSubsystemsForFrame(null);
@@ -1131,9 +1134,11 @@
       }
 
       } finally {
-        if (visualProbe && !readbackOnly) {
+        if (visualProbe) {
           this._visualProbePass = null;
-          this._visualProbeFramePasses = null;
+          if (!readbackOnly) {
+            this._visualProbeFramePasses = null;
+          }
         }
         ps.allowMidFrameSubmitSplit = false;
         // Release per-frame GPU object references held by presentState / passControl even on error.

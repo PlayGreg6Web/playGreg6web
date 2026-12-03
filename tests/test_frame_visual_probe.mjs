@@ -75,9 +75,9 @@ test('configuration defaults and heavy-frame gating trigger on configured frames
   assert.deepEqual(probeMod.DEFAULT_CONFIG.heavyFrames, [1, 10, 30, 55, 80]);
   assert.equal(probeMod.DEFAULT_CONFIG.minDrawsForHeavy, 100);
   assert.equal(probeMod.DEFAULT_CONFIG.minPassesForHeavy, 10);
-  assert.equal(probeMod.DEFAULT_CONFIG.maxTexturesPerCapture, 32);
-  assert.equal(probeMod.DEFAULT_MAX_READBACK_BYTES, 160 * 1024 * 1024);
-  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 160 * 1024 * 1024);
+  assert.equal(probeMod.DEFAULT_CONFIG.maxTexturesPerCapture, 64);
+  assert.equal(probeMod.DEFAULT_MAX_READBACK_BYTES, 200 * 1024 * 1024);
+  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 200 * 1024 * 1024);
   assert.ok(probeMod.MAX_RECORDED_PASSES >= 2048);
 
   const probe = probeMod.createFrameVisualProbe({
@@ -798,4 +798,126 @@ test('captureFrameTextures isolates per-texture encoder errors and validation er
   ], { logFn() {} });
   assert.equal(noScopeRes.length, 1);
   assert.equal(noScopeRes[0].id, 'good_no_scope');
+});
+
+test('default maxTexturesPerCapture=64 and 200 MiB budget capture Tier 0+1+2+3 when Tier 0+1 fills 32 slots', async () => {
+  const candidates = [];
+  // Tier 0: 1 swapchain + 9 auto-exposure textures = 10 textures
+  candidates.push({
+    id: 'swapchain',
+    format: 'bgra8unorm',
+    width: 1280,
+    height: 720,
+    isSwapchain: true,
+    usage: 0x11,
+    texture: { label: 'swapchain' },
+  });
+  for (let i = 0; i < 9; i++) {
+    candidates.push({
+      id: 100 + i,
+      format: 'r32float',
+      width: 1,
+      height: 1,
+      usage: 0x05,
+      texture: { label: `exposure_${i}` },
+    });
+  }
+  // Tier 1: 22 HDR/TAA/bloom textures (bringing Tier 0 + Tier 1 to 32 textures total)
+  for (let i = 0; i < 22; i++) {
+    candidates.push({
+      id: 200 + i,
+      format: i % 2 === 0 ? 'rgba16float' : 'rg11b10ufloat',
+      width: 640,
+      height: 360,
+      usage: 0x15,
+      texture: { label: `hdr_${i}` },
+    });
+  }
+  // Tier 2: depth 305 float twin + 2 r32uint visbuffers (previously cut off at slot 32)
+  const depthTwinTex = { label: 'depth_305_r32f_twin', format: 'r32float', usage: 0x15 };
+  candidates.push(
+    {
+      id: 305,
+      format: 'depth32float',
+      width: 1280,
+      height: 720,
+      usage: 0x15,
+      texture: { label: 'depth_305' },
+      floatTwinTexture: depthTwinTex,
+    },
+    { id: 15268, format: 'r32uint', width: 1280, height: 720, usage: 0x15, texture: { label: 'vis_15268' } },
+    { id: 15452, format: 'r32uint', width: 1280, height: 720, usage: 0x15, texture: { label: 'vis_15452' } }
+  );
+  // Tier 3: 7 G-buffer 1280x720 textures (previously cut off at slot 32)
+  for (let i = 0; i < 7; i++) {
+    candidates.push({
+      id: 15280 + i,
+      format: 'rgba8unorm',
+      width: 1280,
+      height: 720,
+      usage: 0x15,
+      texture: { label: `gbuf_${15280 + i}` },
+    });
+  }
+  // Extra Tier 4 textures so total candidates > 64 (verifies default cap of 64 still bounds selection)
+  for (let i = 0; i < 30; i++) {
+    candidates.push({
+      id: 9000 + i,
+      format: 'rgba8unorm',
+      width: 64,
+      height: 64,
+      usage: 0x05,
+      texture: { label: `misc_${i}` },
+    });
+  }
+
+  // Omitting maxCount defaults to DEFAULT_CONFIG.maxTexturesPerCapture (64).
+  const selected = probeMod.selectProbeTextures(candidates);
+  assert.equal(selected.length, 64);
+  const selectedIds = new Set(selected.map((t) => t.id));
+  assert.equal(selectedIds.has('swapchain'), true);
+  assert.equal(selectedIds.has(305), true, 'Tier 2 depth 305 must be selected');
+  assert.equal(selectedIds.has(15268), true, 'Tier 2 visbuffer 15268 must be selected');
+  assert.equal(selectedIds.has(15452), true, 'Tier 2 visbuffer 15452 must be selected');
+  for (let i = 0; i < 7; i++) {
+    assert.equal(selectedIds.has(15280 + i), true, `Tier 3 G-buffer ${15280 + i} must be selected`);
+  }
+
+  // Verify captureFrameTextures with default config captures Tier 0 + Tier 1 + Tier 2 + Tier 3 together.
+  const mockDevice = {
+    pushErrorScope() {},
+    popErrorScope() { return Promise.resolve(null); },
+    createBuffer(desc) {
+      return {
+        desc,
+        mapAsync() { return Promise.resolve(); },
+        getMappedRange(_off, size) { return new ArrayBuffer(size || desc.size); },
+        unmap() {},
+        destroy() {},
+      };
+    },
+    createCommandEncoder() {
+      return {
+        copyTextureToBuffer() {},
+        finish() { return {}; },
+      };
+    },
+    queue: { submit() {} },
+  };
+  const probe = probeMod.createFrameVisualProbe({ enabled: true, logFn() {} });
+  assert.equal(probe.config.maxTexturesPerCapture, 64);
+  assert.equal(probe.config.maxReadbackBytes, 200 * 1024 * 1024);
+
+  const results = await probe.captureFrameTextures(mockDevice, candidates);
+  assert.equal(results.length, 64);
+  const capturedById = new Map(results.map((r) => [r.id, r]));
+  assert.equal(capturedById.get('swapchain').tier, 0);
+  assert.equal(capturedById.get(200).tier, 1);
+  assert.equal(capturedById.get(305).tier, 2);
+  assert.equal(capturedById.get(305).readVia, 'r32float-twin');
+  assert.equal(capturedById.get(15268).tier, 2);
+  assert.equal(capturedById.get(15452).tier, 2);
+  for (let i = 0; i < 7; i++) {
+    assert.equal(capturedById.get(15280 + i).tier, 3, `Tier 3 G-buffer ${15280 + i} must be captured`);
+  }
 });

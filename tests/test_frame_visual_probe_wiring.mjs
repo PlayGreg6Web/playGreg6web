@@ -1104,3 +1104,223 @@ test('early pendingAsyncPipelineSkips in wgpu_pass_present_flush_ops.js and rend
     assert.equal(p1.vertexShaderHash, '0x00000000cccc0703');
   });
 });
+
+test('mid-frame non-Present flushes preserve accumulated _visualProbeFramePasses until true Present commits and resets them', async () => {
+  const harness = createMockWebGpuHarness();
+  const logs = [];
+
+  await withMockNavigatorGpu(harness.mockGpu, async () => {
+    const handler = createWgpuWorkerHandler({
+      postMessage() {},
+      enableSwapchain: false,
+      enablePrewarmBridge: false,
+      requireNonBlackFrame: false,
+      logger: {
+        log: (line) => logs.push(line),
+        info() {},
+        warn() {},
+        error() {},
+      },
+    });
+    await handler.handleMessage({
+      init: true,
+      canvas: harness.offscreenCanvas,
+      width: 16,
+      height: 16,
+      requireNonBlackFrame: false,
+      visualProbe: true,
+      visualProbeOptions: {
+        heavyFrames: [1, 2],
+        minDrawsForHeavy: 4,
+        minPassesForHeavy: 3,
+        maxTexturesPerCapture: 8,
+        maxReadbackBytes: 1024 * 1024,
+        logFn: (line) => logs.push(line),
+      },
+    });
+
+    const proc = handler.processor;
+    const { hdr298, depth305, gBuf } = attachSceneTextures(proc, harness.payloadByTex);
+    const registerPassPipeline = (id, colorFormats, depthFormat) => {
+      proc.pipelines.set(id, { destroyed: false });
+      const meta = {
+        id,
+        topology: 'triangle-list',
+        cullMode: 'back',
+        depthCompare: 'greater-equal',
+        depthWriteEnabled: true,
+        isV2: true,
+        expectsGroup0: false,
+      };
+      Object.defineProperties(meta, {
+        colorFormats: { value: colorFormats, enumerable: false },
+        depthFormat: { value: depthFormat, enumerable: false },
+      });
+      proc._pipelineMeta.set(id, meta);
+    };
+    registerPassPipeline(7, [], 'depth32float');
+    registerPassPipeline(8, ['rgb10a2unorm'], 'depth32float');
+    registerPassPipeline(9, ['rgba16float'], null);
+    registerPassPipeline(10, ['bgra8unorm'], null);
+
+    const enqueueOffscreenPass = (desc, pipelineId, drawCount) => {
+      const decodedColors = (desc.colorAttachments || []).map((c) => ({
+        textureId: c.textureId,
+        format: c.view && c.view.texture ? c.view.texture.format : undefined,
+      }));
+      const decodedDepth = desc.depthStencilAttachment
+        ? {
+            textureId: desc.depthStencilAttachment.textureId,
+            format:
+              desc.depthStencilAttachment.view && desc.depthStencilAttachment.view.texture
+                ? desc.depthStencilAttachment.view.texture.format
+                : undefined,
+          }
+        : null;
+      proc._passCommands.push({
+        type: 'renderState',
+        _wgpuMeta: { kind: 'beginRenderPass' },
+        _targetIsSwapchain: false,
+        _decoded: { colors: decodedColors, depthStencil: decodedDepth },
+        run(ctl) {
+          ctl.beginRenderPass(desc);
+        },
+      });
+      const draws = createPacketBuilder();
+      draws.push(OPCODES.SET_PIPELINE, 4, (dv, o) => dv.setUint32(o, pipelineId, true));
+      for (let d = 0; d < drawCount; d += 1) {
+        draws.push(OPCODES.DRAW, 16, (dv, o) => {
+          dv.setUint32(o, 3, true);
+          dv.setUint32(o + 4, 1, true);
+        });
+      }
+      proc.executeCommandBuffer(draws.finish());
+    };
+
+    // Frame 1: 3 submit chunks (2 mid-frame offscreen readbackOnly/submitSplit flushes + final Present).
+    const begin = createPacketBuilder();
+    begin.push(OPCODES.BEGIN_FRAME, 0);
+    proc.executeCommandBuffer(begin.finish());
+
+    // Chunk 1: offscreen Depth + G-buffer passes (does NOT touch swapchain -> _earlyFlushedThisFrame stays false).
+    enqueueOffscreenPass(
+      {
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: depth305.createView(),
+          textureId: 305,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      },
+      7,
+      2
+    );
+    enqueueOffscreenPass(
+      {
+        colorAttachments: [{ view: gBuf.createView(), textureId: 402, loadOp: 'clear', storeOp: 'store' }],
+        depthStencilAttachment: {
+          view: depth305.createView(),
+          textureId: 305,
+          depthLoadOp: 'load',
+          depthStoreOp: 'store',
+        },
+      },
+      8,
+      3
+    );
+    proc._passDispatch.submitSplit(proc);
+    assert.equal(proc._earlyFlushedThisFrame, false, 'offscreen submitSplit must not require swapchain target');
+    assert.equal(proc._passDispatch._visualProbePass, null);
+    assert.equal(
+      Array.isArray(proc._passDispatch._visualProbeFramePasses) && proc._passDispatch._visualProbeFramePasses.length,
+      2,
+      'Chunk 1 offscreen passes must be preserved after submitSplit'
+    );
+    assert.equal(logs.length, 0, 'mid-frame submitSplit must not emit [visual_probe_draws]');
+
+    // Chunk 2: offscreen HDR pass flushed via readbackOnly flushPresent.
+    enqueueOffscreenPass(
+      {
+        colorAttachments: [{ view: hdr298.createView(), textureId: 298, loadOp: 'clear', storeOp: 'store' }],
+      },
+      9,
+      4
+    );
+    proc._flushPresent({ readbackOnly: true });
+    proc._clearPassCommands();
+    assert.equal(proc._earlyFlushedThisFrame, false);
+    assert.equal(
+      proc._passDispatch._visualProbeFramePasses.length,
+      3,
+      'Chunk 2 offscreen pass must append onto Chunk 1 passes'
+    );
+    assert.equal(logs.length, 0, 'readbackOnly flush must not emit [visual_probe_draws]');
+
+    // Chunk 3: final UI/post swapchain pass + true Present.
+    const finalChunk = createPacketBuilder();
+    finalChunk.push(OPCODES.SET_PIPELINE, 4, (dv, o) => dv.setUint32(o, 10, true));
+    finalChunk.push(OPCODES.DRAW, 16, (dv, o) => {
+      dv.setUint32(o, 3, true);
+      dv.setUint32(o + 4, 1, true);
+    });
+    finalChunk.push(OPCODES.PRESENT, 0);
+    proc.executeCommandBuffer(finalChunk.finish());
+
+    assert.equal(proc.frameCount, 1);
+    assert.equal(proc._passDispatch._visualProbePass, null, 'Present must reset active _visualProbePass');
+    assert.equal(
+      proc._passDispatch._visualProbeFramePasses,
+      null,
+      'Present must reset accumulated _visualProbeFramePasses'
+    );
+    assert.ok(proc._lastVisualProbeCapturePromise);
+    await proc._lastVisualProbeCapturePromise;
+
+    const drawsLog = logs.find((l) => typeof l === 'string' && l.startsWith('[visual_probe_draws] '));
+    assert.ok(drawsLog, 'true Present must emit [visual_probe_draws]');
+    const drawsJson = JSON.parse(drawsLog.slice('[visual_probe_draws] '.length));
+    assert.equal(drawsJson.frameIndex, 1);
+    assert.equal(drawsJson.passCount, 4, 'all 4 passes across all 3 chunks must be emitted');
+    assert.equal(drawsJson.totalDraws, 10);
+    assert.equal(drawsJson.totalDrawn, 10);
+    assert.deepEqual(
+      drawsJson.passes.map((p) => p.passIdx),
+      [0, 1, 2, 3],
+      'passIdx must remain strictly monotonic across mid-frame submit chunks'
+    );
+    assert.equal(drawsJson.passes[0].depthTarget.id, 305);
+    assert.equal(drawsJson.passes[0].drawCount, 2);
+    assert.equal(drawsJson.passes[1].colorTargets[0].id, 402);
+    assert.equal(drawsJson.passes[1].drawCount, 3);
+    assert.equal(drawsJson.passes[2].colorTargets[0].id, 298);
+    assert.equal(drawsJson.passes[2].drawCount, 4);
+    assert.equal(drawsJson.passes[3].colorTargets[0].id, 'swapchain');
+    assert.equal(drawsJson.passes[3].drawCount, 1);
+
+    // Verify next frame starts clean with zero leakage from Frame 1, and MAX_RECORDED_PASSES = 2048 cap holds.
+    logs.length = 0;
+    proc._passDispatch._visualProbeFramePasses = new Array(2048).fill(null).map((_, idx) => ({
+      passIdx: idx,
+      colorTargets: [],
+      depthTarget: null,
+      drawCount: 1,
+      drawnCount: 1,
+      skippedCount: 0,
+    }));
+    proc._passDispatch._beginVisualProbeRenderPass(proc, true, null, 'bgra8unorm', 'load');
+    assert.equal(proc._passDispatch._visualProbePass, null, 'passes past MAX_RECORDED_PASSES=2048 must not be recorded');
+    proc._passDispatch._visualProbePass = { passIdx: 2048, drawCount: 1 };
+    proc._passDispatch._flushVisualProbeActivePass();
+    assert.equal(
+      proc._passDispatch._visualProbeFramePasses.length,
+      2048,
+      '_visualProbeFramePasses must remain strictly bounded at MAX_RECORDED_PASSES=2048'
+    );
+    // BEGIN_FRAME resets frame state cleanly.
+    const nextBegin = createPacketBuilder();
+    nextBegin.push(OPCODES.BEGIN_FRAME, 0);
+    proc.executeCommandBuffer(nextBegin.finish());
+    assert.equal(proc._passDispatch._visualProbeFramePasses, null);
+  });
+});

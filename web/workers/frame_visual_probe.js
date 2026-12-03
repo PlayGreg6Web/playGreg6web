@@ -21,13 +21,13 @@
   const EMPTY_ARRAY = Object.freeze([]);
   const RESOLVED_EMPTY = Promise.resolve(EMPTY_ARRAY);
   const DEFAULT_HEAVY_FRAMES = Object.freeze([1, 10, 30, 55, 80]);
-  const DEFAULT_MAX_READBACK_BYTES = 160 * 1024 * 1024;
+  const DEFAULT_MAX_READBACK_BYTES = 200 * 1024 * 1024;
   const DEFAULT_CONFIG = Object.freeze({
     enabled: false,
     heavyFrames: DEFAULT_HEAVY_FRAMES,
     minDrawsForHeavy: 100,
     minPassesForHeavy: 10,
-    maxTexturesPerCapture: 32,
+    maxTexturesPerCapture: 64,
     maxReadbackBytes: DEFAULT_MAX_READBACK_BYTES,
   });
 
