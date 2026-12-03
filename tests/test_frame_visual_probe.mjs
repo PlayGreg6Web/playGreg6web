@@ -1,0 +1,459 @@
+'use strict';
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const MODULE_PATH = path.resolve(__dirname, '../web/workers/frame_visual_probe.js');
+const require = createRequire(import.meta.url);
+const probeMod = require(MODULE_PATH);
+
+test('UMD module works in Node CommonJS and classic Web Worker importScripts with idempotent double-load', () => {
+  assert.equal(Object.isFrozen(probeMod), true);
+  assert.equal(typeof probeMod.createFrameVisualProbe, 'function');
+  assert.equal(typeof probeMod.selectProbeTextures, 'function');
+  assert.equal(typeof probeMod.summarizeTextureBytes, 'function');
+  assert.equal(typeof probeMod.captureFrameTextures, 'function');
+
+  const source = fs.readFileSync(MODULE_PATH, 'utf8');
+  assert.equal(/\bexport\s+(default|const|let|var|function|class|\{)/.test(source), false);
+  assert.equal(/\bimport\s+/.test(source), false);
+
+  const workerGlobal = { console };
+  workerGlobal.self = workerGlobal;
+  workerGlobal.globalThis = workerGlobal;
+  const ctx = vm.createContext(workerGlobal);
+  const beforeKeys = new Set(Object.keys(workerGlobal));
+
+  vm.runInContext(source, ctx, { filename: 'frame_visual_probe.js' });
+  const firstApi = workerGlobal.PlayGta6FrameVisualProbe;
+  assert.ok(firstApi && typeof firstApi === 'object');
+  assert.equal(Object.isFrozen(firstApi), true);
+
+  // Double-load must not throw and must preserve identical frozen reference.
+  vm.runInContext(source, ctx, { filename: 'frame_visual_probe.js' });
+  assert.equal(workerGlobal.PlayGta6FrameVisualProbe, firstApi);
+
+  // Zero stray top-level globals leaked.
+  const addedKeys = Object.keys(workerGlobal).filter((k) => !beforeKeys.has(k));
+  assert.deepEqual(addedKeys, ['PlayGta6FrameVisualProbe']);
+});
+
+test('disabled probe has zero overhead and never touches GPU device', async () => {
+  const pDefault = probeMod.createFrameVisualProbe();
+  const pExplicit = probeMod.createFrameVisualProbe({ enabled: false });
+  assert.equal(pDefault, pExplicit);
+  assert.equal(pDefault.enabled, false);
+  assert.equal(pDefault.isEnabled(), false);
+  assert.equal(pDefault.shouldCaptureFrame(1, 999), false);
+  assert.equal(pDefault.beginFrame(1, 999), false);
+  assert.equal(pDefault.recordPassSummary({ passIdx: 0, drawCount: 10 }), false);
+  assert.equal(pDefault.formatPassReport(), '');
+  assert.equal(pDefault.getPassSummaries().length, 0);
+  assert.equal(Object.isFrozen(pDefault.getPassSummaries()), true);
+
+  let deviceTouched = false;
+  const mockDevice = {
+    createCommandEncoder() { deviceTouched = true; throw new Error('should not be called'); },
+    createBuffer() { deviceTouched = true; throw new Error('should not be called'); },
+    queue: { submit() { deviceTouched = true; } },
+  };
+  const captured = await pDefault.captureFrameTextures(mockDevice, [
+    { id: 1, format: 'rgba8unorm', width: 4, height: 4, texture: {} },
+  ]);
+  assert.deepEqual(captured, []);
+  assert.equal(deviceTouched, false);
+});
+
+test('configuration defaults and heavy-frame gating trigger on configured frames', () => {
+  assert.deepEqual(probeMod.DEFAULT_CONFIG.heavyFrames, [1, 10, 30, 55, 80]);
+  assert.equal(probeMod.DEFAULT_CONFIG.minDrawsForHeavy, 20);
+  assert.equal(probeMod.DEFAULT_CONFIG.maxTexturesPerCapture, 32);
+  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 16 * 1024 * 1024);
+
+  const probe = probeMod.createFrameVisualProbe({
+    enabled: true,
+    heavyFrames: [1, 3],
+    minDrawsForHeavy: 10,
+  });
+  assert.equal(probe.isEnabled(), true);
+  assert.equal(probe.shouldCaptureFrame(1, 5), false);
+  assert.equal(probe.shouldCaptureFrame(1, 10), true);
+  assert.equal(probe.shouldCaptureFrame(2, 50), false);
+
+  // Non-heavy frames do not increment heavyFrameCount.
+  assert.equal(probe.beginFrame(100, 4), false);
+  assert.equal(probe.beginFrame(101, 9), false);
+  // Heavy #1 -> capture
+  assert.equal(probe.beginFrame(102, 10), true);
+  // Heavy #2 -> skip
+  assert.equal(probe.beginFrame(103, 25), false);
+  // Heavy #3 -> capture
+  assert.equal(probe.beginFrame(104, 30), true);
+
+  probe.reset();
+  assert.equal(probe.beginFrame(200, 12), true);
+});
+
+test('selectProbeTextures ranks Tier 0..3 targets ahead of generic and compressed textures under tight cap', () => {
+  const candidates = [];
+  // Add 40 large compressed world textures + 20 small generic textures first to try to crowd out critical targets.
+  for (let i = 0; i < 40; i++) {
+    candidates.push({ id: 1000 + i, format: 'bc7-rgba-unorm', width: 2048, height: 2048 });
+  }
+  for (let i = 0; i < 20; i++) {
+    candidates.push({ id: 2000 + i, format: 'rgba8unorm', width: 128, height: 128 });
+  }
+  candidates.push(
+    { id: 'gbuf_small', format: 'rgb10a2unorm', width: 640, height: 360 },
+    { id: 'gbuf_large', format: 'rgba8unorm-srgb', width: 1280, height: 720 },
+    { id: 'vis_r32u', format: 'r32uint', width: 1280, height: 720 },
+    { id: 'depth_d24', format: 'depth24plus-stencil8', width: 1920, height: 1080 },
+    { id: 'depth_d32', format: 'depth32float', width: 1920, height: 1080 },
+    { id: 'hdr_bloom', format: 'rg11b10ufloat', width: 640, height: 360 },
+    { id: 'hdr_main', format: 'rgba16float', width: 1920, height: 1080 },
+    { id: 'present_like', format: 'rgba8unorm', width: 1920, height: 1080 },
+    { id: 'exposure_1x1', format: 'rgba32float', width: 1, height: 1 },
+    { id: 'exposure_2x2', format: 'r32float', width: 2, height: 2 },
+    { id: 'swapchain', format: 'bgra8unorm', width: 1280, height: 720, isSwapchain: true },
+    { id: 'ignored_3d', format: 'rgba16float', width: 64, height: 64, dimension: '3d' },
+    { id: 'ignored_zero', format: 'rgba8unorm', width: 0, height: 10 }
+  );
+
+  const selected = probeMod.selectProbeTextures(candidates, 11);
+  assert.equal(selected.length, 11);
+  const ids = selected.map((t) => t.id);
+  const tiers = selected.map((t) => t.tier);
+
+  assert.deepEqual(ids, [
+    'swapchain',     // Tier 0 (isSwapchain)
+    'exposure_2x2',  // Tier 0 (auto-exposure 4 px)
+    'exposure_1x1',  // Tier 0 (auto-exposure 1 px)
+    'present_like',  // Tier 0 (rgba8unorm >= 1280x720)
+    'hdr_main',      // Tier 1 (1920x1080)
+    'hdr_bloom',     // Tier 1 (640x360)
+    'depth_d24',     // Tier 2 (1920x1080, id 'depth_d24' < 'depth_d32')
+    'depth_d32',     // Tier 2 (1920x1080)
+    'vis_r32u',      // Tier 2 (1280x720)
+    'gbuf_large',    // Tier 3 (1280x720)
+    'gbuf_small',    // Tier 3 (640x360)
+  ]);
+  assert.deepEqual(tiers, [0, 0, 0, 0, 1, 1, 2, 2, 2, 3, 3]);
+
+  // Also accepts Map iterables directly without mutating originals.
+  const texMap = new Map([
+    [5, { format: 'rg16float', width: 640, height: 360 }],
+    [2, { format: 'rg32float', width: 4, height: 4 }],
+  ]);
+  const fromMap = probeMod.selectProbeTextures(texMap, 2);
+  assert.deepEqual(fromMap.map((t) => t.id), [2, 5]);
+  assert.equal(texMap.get(2).tier, undefined);
+});
+
+test('alignBytesPerRow and bytesPerPixelForFormat handle valid and unsupported formats cleanly', () => {
+  assert.equal(probeMod.alignBytesPerRow(0), 0);
+  assert.equal(probeMod.alignBytesPerRow(-8), 0);
+  assert.equal(probeMod.alignBytesPerRow(1), 256);
+  assert.equal(probeMod.alignBytesPerRow(256), 256);
+  assert.equal(probeMod.alignBytesPerRow(257), 512);
+  assert.equal(probeMod.alignBytesPerRow(1920 * 4), 7680);
+
+  assert.equal(probeMod.bytesPerPixelForFormat('rgba8unorm'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('bgra8unorm-srgb'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('rgba16float'), 8);
+  assert.equal(probeMod.bytesPerPixelForFormat('rg11b10ufloat'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('rgb10a2unorm'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('rgba32float'), 16);
+  assert.equal(probeMod.bytesPerPixelForFormat('rg32float'), 8);
+  assert.equal(probeMod.bytesPerPixelForFormat('r32float'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('depth32float'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('r32uint'), 4);
+  assert.equal(probeMod.bytesPerPixelForFormat('rg32uint'), 8);
+
+  // Unsupported / compressed / non-copyable formats return 0.
+  assert.equal(probeMod.bytesPerPixelForFormat('bc1-rgba-unorm'), 0);
+  assert.equal(probeMod.bytesPerPixelForFormat('bc7-rgba-unorm'), 0);
+  assert.equal(probeMod.bytesPerPixelForFormat('depth24plus'), 0);
+  assert.equal(probeMod.bytesPerPixelForFormat('depth24plus-stencil8'), 0);
+  assert.equal(probeMod.bytesPerPixelForFormat('astc-4x4-unorm'), 0);
+  assert.equal(probeMod.bytesPerPixelForFormat(''), 0);
+  assert.equal(probeMod.bytesPerPixelForFormat(null), 0);
+});
+
+test('summarizeTextureBytes accurately decodes RGBA8/BGRA8, RGBA16F (NaN/Inf/subnormals), RG11B10UF, RGB10A2, F32, and UINT formats', () => {
+  // 1. bgra8unorm (2x2 with 256B row stride and non-zero garbage in padding + subarray byteOffset)
+  const backing = new Uint8Array(64 + 2 * 256);
+  backing.fill(0xee); // poison padding bytes
+  const bgra = backing.subarray(64);
+  // Row 0: px0=(B=0,G=0,R=255,A=255) -> R=1,G=0,B=0,A=1; px1=(0,0,0,0)
+  bgra.set([0, 0, 255, 255, 0, 0, 0, 0], 0);
+  // Row 1: px0=(255,0,0,255) -> R=0,G=0,B=1,A=1; px1=(0,0,0,0)
+  bgra.set([255, 0, 0, 255, 0, 0, 0, 0], 256);
+  const sBgra = probeMod.summarizeTextureBytes(bgra, 'bgra8unorm', 2, 2, 256);
+  assert.equal(sBgra.pixelCount, 4);
+  assert.equal(sBgra.nonZeroCount, 2);
+  assert.equal(sBgra.nonZeroPct, 50);
+  assert.equal(sBgra.nanCount, 0);
+  assert.equal(sBgra.infCount, 0);
+  assert.deepEqual(sBgra.channelMeans, [0.25, 0, 0.25, 0.5]);
+
+  // 2. rgba16float: normal (1.0, -0.5), subnormal (0x0001 = 2^-24), -0 (0x8000), +Inf (0x7c00), -Inf (0xfc00), NaN (0x7e00), 0
+  const f16 = new Uint8Array(2 * 8);
+  const dv16 = new DataView(f16.buffer);
+  dv16.setUint16(0, 0x3c00, true);  // +1.0
+  dv16.setUint16(2, 0xb800, true);  // -0.5
+  dv16.setUint16(4, 0x0001, true);  // subnormal 2^-24
+  dv16.setUint16(6, 0x8000, true);  // -0.0
+  dv16.setUint16(8, 0x7c00, true);  // +Inf
+  dv16.setUint16(10, 0xfc00, true); // -Inf
+  dv16.setUint16(12, 0x7e00, true); // NaN
+  dv16.setUint16(14, 0x0000, true); // +0.0
+  assert.ok(Object.is(probeMod.decodeHalfFloat(0x8000), -0));
+  assert.equal(probeMod.decodeHalfFloat(0x0001), Math.pow(2, -24));
+  const sF16 = probeMod.summarizeTextureBytes(f16, 'rgba16float', 2, 1, 16);
+  assert.equal(sF16.pixelCount, 2);
+  assert.equal(sF16.nonZeroCount, 2);
+  assert.equal(sF16.nanCount, 1);
+  assert.equal(sF16.infCount, 2);
+  assert.equal(sF16.minVal, -0.5);
+  assert.equal(sF16.maxVal, 1.0);
+  assert.equal(sF16.channelMeans[0], 1.0);
+  assert.equal(sF16.channelMeans[1], -0.5);
+  assert.equal(sF16.channelMeans[2], Math.pow(2, -24));
+  assert.equal(sF16.channelMeans[3], 0);
+
+  // 3. rg11b10ufloat: R=1.0 (0x3c0), G=subnormal (0x001 = 2^-20), B=+Inf (0x1f << 5 = 0x3e0)
+  const f11 = new Uint8Array(4);
+  const packed11 = (0x3c0) | (0x001 << 11) | (0x3e0 << 22);
+  new DataView(f11.buffer).setUint32(0, packed11 >>> 0, true);
+  const sF11 = probeMod.summarizeTextureBytes(f11, 'rg11b10ufloat', 1, 1, 4);
+  assert.equal(sF11.infCount, 1);
+  assert.equal(sF11.nanCount, 0);
+  assert.equal(sF11.channelMeans[0], 1.0);
+  assert.equal(sF11.channelMeans[1], Math.pow(2, -14) / 64);
+  assert.equal(sF11.channelMeans[2], null);
+
+  // 4. rgb10a2unorm: R=1023 (1.0), G=0, B=511 (~0.4995), A=3 (1.0)
+  const rgb10 = new Uint8Array(4);
+  const packed10 = (1023) | (0 << 10) | (511 << 20) | (3 << 30);
+  new DataView(rgb10.buffer).setUint32(0, packed10 >>> 0, true);
+  const s10 = probeMod.summarizeTextureBytes(rgb10, 'rgb10a2unorm', 1, 1, 4);
+  assert.equal(s10.channelMeans[0], 1);
+  assert.equal(s10.channelMeans[1], 0);
+  assert.ok(Math.abs(s10.channelMeans[2] - 511 / 1023) < 1e-12);
+  assert.equal(s10.channelMeans[3], 1);
+
+  // 5. depth32float & rgba32float
+  const d32 = new Float32Array([0.0, 0.5, 1.0, NaN]);
+  const sD32 = probeMod.summarizeTextureBytes(d32, 'depth32float', 2, 2, 8);
+  assert.equal(sD32.nonZeroCount, 2);
+  assert.equal(sD32.nonZeroPct, 50);
+  assert.equal(sD32.nanCount, 1);
+  assert.equal(sD32.minVal, 0);
+  assert.equal(sD32.maxVal, 1);
+  assert.equal(sD32.meanVal, 0.5);
+
+  const f32rgba = new Float32Array([2.5, -1.5, 0.0, 4.0]);
+  const sF32 = probeMod.summarizeTextureBytes(f32rgba, 'rgba32float', 1, 1, 16);
+  assert.equal(sF32.minVal, -1.5);
+  assert.equal(sF32.maxVal, 4.0);
+  assert.equal(sF32.meanVal, 1.25);
+
+  // 6. r32uint & rg32uint with uniqueSampleCount cap (> 256 distinct values)
+  const u32 = new Uint32Array(300);
+  for (let i = 0; i < 300; i++) u32[i] = i;
+  const sU32 = probeMod.summarizeTextureBytes(u32, 'r32uint', 300, 1, 1200);
+  assert.equal(sU32.minUint, 0);
+  assert.equal(sU32.maxUint, 299);
+  assert.equal(sU32.nonZeroCount, 299);
+  assert.equal(sU32.uniqueSampleCount, 256);
+
+  const rg32u = new Uint32Array([0, 0, 7, 42]);
+  const sRgU = probeMod.summarizeTextureBytes(rg32u, 'rg32uint', 2, 1, 16);
+  assert.equal(sRgU.nonZeroPct, 50);
+  assert.equal(sRgU.minUint, 0);
+  assert.equal(sRgU.maxUint, 42);
+  assert.equal(sRgU.uniqueSampleCount, 2);
+});
+
+test('recordPassSummary and formatPassReport preserve concrete pipeline state including falsy values', () => {
+  const probe = probeMod.createFrameVisualProbe({ enabled: true, heavyFrames: [1], minDrawsForHeavy: 1 });
+  assert.equal(probe.beginFrame(77, 15), true);
+
+  probe.recordPassSummary({
+    passIdx: 0,
+    colorTargets: [{ id: 10, format: 'rgba16float', width: 1280, height: 720, loadOp: 'clear' }],
+    depthTarget: { id: 11, format: 'depth32float', width: 1280, height: 720, depthLoadOp: 'clear' },
+    drawCount: 12,
+    drawnCount: 10,
+    skippedCount: 2,
+    viewport: { x: 0, y: 0, width: 1280, height: 720, minDepth: 0, maxDepth: 1 },
+    depthCompare: 'greater-equal',
+    depthWriteEnabled: false,
+    cullMode: 'none',
+    topology: 'triangle-list',
+    vertexShaderHash: '0xdeadbeef',
+    fragmentShaderHash: '0xcafebabe',
+  });
+  probe.recordPassSummary({
+    passIdx: 1,
+    colorTargets: [{ id: 12, format: 'bgra8unorm', width: 1280, height: 720 }],
+    depthTarget: null,
+    drawCount: 3,
+    drawnCount: 3,
+    skippedCount: 0,
+    viewport: [0, 0, 1280, 720, 0, 1],
+    depthCompare: 'always',
+    depthWriteEnabled: true,
+    cullMode: 'back',
+    topology: 'triangle-strip',
+    vertexShaderHash: '0x1111',
+    fragmentShaderHash: '0x2222',
+  });
+
+  const report = probe.formatPassReport();
+  assert.ok(report.startsWith('[visual_probe_passes] '));
+  const parsed = JSON.parse(report.slice('[visual_probe_passes] '.length));
+  assert.equal(parsed.frameIndex, 77);
+  assert.equal(parsed.passCount, 2);
+  assert.equal(parsed.totalDraws, 15);
+  assert.equal(parsed.totalDrawn, 13);
+  assert.equal(parsed.totalSkipped, 2);
+
+  const p0 = parsed.passes[0];
+  assert.deepEqual(p0.viewport, { x: 0, y: 0, width: 1280, height: 720, minDepth: 0, maxDepth: 1 });
+  assert.equal(p0.depthCompare, 'greater-equal');
+  assert.equal(p0.depthWriteEnabled, false);
+  assert.equal(p0.cullMode, 'none');
+  assert.equal(p0.topology, 'triangle-list');
+  assert.equal(p0.vertexShaderHash, '0xdeadbeef');
+  assert.equal(p0.fragmentShaderHash, '0xcafebabe');
+
+  const p1 = parsed.passes[1];
+  assert.deepEqual(p1.viewport, { x: 0, y: 0, width: 1280, height: 720, minDepth: 0, maxDepth: 1 });
+  assert.equal(p1.depthWriteEnabled, true);
+  assert.equal(p1.cullMode, 'back');
+  assert.equal(p1.topology, 'triangle-strip');
+});
+
+test('captureFrameTextures bounds readback bytes, skips unsupported textures, cleans up staging buffers on error, and logs JSON', async () => {
+  const logs = [];
+  const createdBuffers = [];
+  const copyCalls = [];
+  let submitCount = 0;
+
+  // Prepare deterministic pixel payloads per mock texture
+  const exposureBytes = new Uint8Array(256);
+  new DataView(exposureBytes.buffer).setFloat32(0, 0.75, true);
+  const depthBytes = new Uint8Array(2 * 256);
+  new DataView(depthBytes.buffer).setFloat32(0, 0.25, true);
+  new DataView(depthBytes.buffer).setFloat32(256, 0.5, true);
+
+  const payloadByTex = new Map();
+  const texExposure = { label: 'auto_exposure' };
+  const texDepth = { label: 'main_depth' };
+  const texFailMap = { label: 'failing_map' };
+  const texTooBig = { label: 'oversized_hdr' };
+  const texBc7 = { label: 'world_bc7' };
+  const texMsaa = { label: 'msaa_rt' };
+  const texNoCopySrc = { label: 'no_copy_src' };
+
+  payloadByTex.set(texExposure, exposureBytes);
+  payloadByTex.set(texDepth, depthBytes);
+
+  const mockDevice = {
+    pushErrorScope() {},
+    popErrorScope() { return Promise.resolve(null); },
+    createBuffer(desc) {
+      const buf = {
+        desc,
+        mapped: false,
+        unmapped: false,
+        destroyed: false,
+        sourceTex: null,
+        mapAsync() {
+          if (this.sourceTex === texFailMap) return Promise.reject(new Error('device lost during map'));
+          this.mapped = true;
+          return Promise.resolve();
+        },
+        getMappedRange(offset, size) {
+          const src = payloadByTex.get(this.sourceTex) || new Uint8Array(desc.size);
+          return src.buffer.slice(src.byteOffset + (offset || 0), src.byteOffset + (offset || 0) + (size || desc.size));
+        },
+        unmap() { this.unmapped = true; },
+        destroy() { this.destroyed = true; },
+      };
+      createdBuffers.push(buf);
+      return buf;
+    },
+    createCommandEncoder() {
+      return {
+        copyTextureToBuffer(src, dst, size) {
+          dst.buffer.sourceTex = src.texture;
+          copyCalls.push({ src, dst, size });
+        },
+        finish() { return { cmdBuf: true }; },
+      };
+    },
+    queue: {
+      submit(list) { submitCount += list.length; },
+    },
+  };
+
+  const textures = [
+    { id: 'bc7', format: 'bc7-rgba-unorm', width: 1024, height: 1024, usage: 0x05, texture: texBc7 },
+    { id: 'msaa', format: 'rgba8unorm', width: 4, height: 4, sampleCount: 4, usage: 0x05, texture: texMsaa },
+    { id: 'no_copy', format: 'rgba8unorm', width: 4, height: 4, usage: 0x10, texture: texNoCopySrc },
+    { id: 'oversized', format: 'rgba16float', width: 1920, height: 1080, usage: 0x05, texture: texTooBig },
+    { id: 'exposure', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: texExposure },
+    { id: 'depth', format: 'depth32float', width: 2, height: 2, usage: 0x05, texture: texDepth },
+    { id: 'fail_map', format: 'rgba8unorm', width: 2, height: 2, usage: 0x05, texture: texFailMap },
+  ];
+
+  // Budget of 2048 bytes excludes 1920x1080 rgba16float (~16MB) but allows exposure (256B), depth (512B), fail_map (512B).
+  const probe = probeMod.createFrameVisualProbe({
+    enabled: true,
+    maxTexturesPerCapture: 10,
+    maxReadbackBytes: 2048,
+    logFn: (line) => logs.push(line),
+  });
+  probe.beginFrame(42, 30);
+
+  const results = await probe.captureFrameTextures(mockDevice, textures);
+  assert.equal(submitCount, 1);
+  assert.equal(copyCalls.length, 3);
+  assert.equal(copyCalls[0].src.texture, texExposure);
+  assert.equal(copyCalls[0].src.mipLevel, 0);
+  assert.equal(copyCalls[0].src.origin.z, 0);
+  assert.equal(copyCalls[0].src.aspect, 'all');
+  const depthCopy = copyCalls.find((c) => c.src.texture === texDepth);
+  assert.equal(depthCopy.src.aspect, 'depth-only');
+  assert.equal(depthCopy.dst.bytesPerRow, 256);
+
+  // Every staging buffer created MUST be destroyed (and mapped ones unmapped), including the failing one.
+  assert.equal(createdBuffers.length, 3);
+  for (const buf of createdBuffers) {
+    assert.equal(buf.destroyed, true);
+    if (buf.mapped) assert.equal(buf.unmapped, true);
+  }
+
+  // Only the 2 succeeded readbacks appear in results and sanitized log.
+  assert.equal(results.length, 2);
+  assert.equal(results[0].id, 'exposure');
+  assert.equal(results[0].stats.meanVal, 0.75);
+  assert.equal(results[1].id, 'depth');
+  assert.equal(results[1].stats.nonZeroPct, 50);
+
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].startsWith('[visual_probe_textures] '));
+  const logged = JSON.parse(logs[0].slice('[visual_probe_textures] '.length));
+  assert.equal(logged.frameIndex, 42);
+  assert.equal(logged.textureCount, 2);
+  assert.equal(logged.totalReadbackBytes, 256 + 512);
+});
