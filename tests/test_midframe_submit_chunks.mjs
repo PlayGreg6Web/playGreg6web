@@ -400,27 +400,45 @@ test('Heavy pending upload/detile encoder flushes as its own submit before 3D pa
   proc.destroy();
 });
 
-test('Staging helper proactively flushes pendingEncoder after _maxPendingUploadOps staged writes', () => {
+test('Staging helper tracks _pendingUploadOpCount without mid-frame _flushPendingUploads and splits at Present', () => {
   const gpu = createStrictMockGpu();
   const proc = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
     format: 'bgra8unorm',
     enableShaderFallback: false,
     useAsyncPipelines: false,
   });
-  proc._maxPendingUploadOps = 4;
-  let flushes = 0;
+  installRenderStatePackets(proc);
+  proc._pendingUploadSplitOps = 4;
+
+  let midFrameFlushes = 0;
   const origFlush = proc._flushPendingUploads.bind(proc);
   proc._flushPendingUploads = (retire) => {
-    flushes += 1;
+    midFrameFlushes += 1;
     return origFlush(retire);
   };
+
+  proc.executeCommandBuffer(concat(buildComputeSetup(), packet(OPCODES.BEGIN_FRAME)));
+  midFrameFlushes = 0;
+
   proc._ensurePendingEncoder();
   proc._hasPendingUploadCommands = true;
   for (let i = 0; i < 4; i += 1) {
     proc._stagingHelper._notePendingUploadOp(proc);
   }
-  assert.equal(flushes, 1, 'reaching _maxPendingUploadOps must flush pendingEncoder');
+  assert.equal(midFrameFlushes, 0, '_notePendingUploadOp must NOT flush/drain destroys mid-frame');
+  assert.equal(proc._pendingUploadOpCount, 4);
+
+  proc.executeCommandBuffer(
+    concat(
+      u32Packet(OPCODES.SET_COMPUTE_PIPELINE, [22]),
+      u32Packet(OPCODES.SET_BIND_GROUP2, [0, 23, 0, 0]),
+      u32Packet(OPCODES.DISPATCH_COMPUTE, [5, 1, 1]),
+      packet(OPCODES.PRESENT)
+    )
+  );
+  assert.deepEqual(gpu.validationErrors, []);
   assert.equal(proc._pendingUploadOpCount, 0);
-  assert.equal(gpu.submits.length, 1);
+  assert.equal(proc._passDispatch.getGuardStats().midFrameSubmitChunks, 1);
+  assert.equal(gpu.submits.length, 2, 'heavy upload count splits cleanly at Present before 3D passes');
   proc.destroy();
 });

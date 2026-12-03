@@ -1978,23 +1978,13 @@
       }
     }
 
+    // Track staged upload/clear ops on host._pendingEncoder so flushPresent / coalesceIntermediatePresent
+    // can submit heavy pre-pass upload bursts separately from 3D render/compute passes (without
+    // calling _flushPendingUploads(true) mid-frame, which would run stagingPool.endFrame() and
+    // _drainDeferredGpuDestroys() while _passCommands still reference resources queued earlier).
     _notePendingUploadOp(host) {
       if (!host) return;
-      const next = (host._pendingUploadOpCount || 0) + 1;
-      host._pendingUploadOpCount = next;
-      const maxOps =
-        typeof host._maxPendingUploadOps === 'number'
-          ? host._maxPendingUploadOps
-          : 256;
-      if (
-        maxOps > 0 &&
-        next >= maxOps &&
-        host._pendingEncoder &&
-        host._hasPendingUploadCommands &&
-        typeof host._flushPendingUploads === 'function'
-      ) {
-        host._flushPendingUploads(true);
-      }
+      host._pendingUploadOpCount = (host._pendingUploadOpCount || 0) + 1;
     }
 
     /**
