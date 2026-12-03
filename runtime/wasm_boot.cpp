@@ -30,8 +30,10 @@
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/httpfs_pgim_reader.h"
+#include "os/guest_heap.h"
 #include "os/image_loader.h"
 #include "os/io_timeline.h"
+#include "os/linear_memory_report.h"
 #include "os/os_shim.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
@@ -42,6 +44,9 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <emscripten/heap.h>
+#include <malloc.h>
+#include <unistd.h>
 #define PG6_WASM_BOOT_EXPORT EMSCRIPTEN_KEEPALIVE
 #else
 #define PG6_WASM_BOOT_EXPORT
@@ -1903,6 +1908,55 @@ void assemble_runtime_diagnostics_json(std::string& out,
 }
 }  // namespace
 
+namespace {
+// #2419: the linear-memory map (os/linear_memory_report.h): 256 MiB bands, 12 reservations per list.
+std::string linear_memory_diagnostics_json() {
+    playgta6::os::LinearMemoryInput in;
+    in.runtime_limit = playgta6::kGuestAddressSpaceBase;
+#ifdef __EMSCRIPTEN__
+    in.heap_size = static_cast<uint64_t>(emscripten_get_heap_size());
+    in.runtime_break = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sbrk(0)));
+    const struct mallinfo mi = mallinfo();
+    in.malloc_used = static_cast<uint64_t>(mi.uordblks);
+    in.malloc_free = static_cast<uint64_t>(mi.fordblks);
+#endif
+    if (const playgta6::os::VirtualMemoryArena* arena = playgta6::os::win32::get_vmem_arena(); arena != nullptr) {
+        in.arena_reserved = arena->reserved_bytes();
+        in.arena_committed = arena->committed_bytes();
+        in.arena_peak_committed = arena->peak_committed_bytes();
+        in.arena_decommitted_total = arena->decommitted_bytes_total();
+        in.arena_space_base = arena->space_base();
+        in.layout = arena->committed_layout(uint64_t{256} << 20, 12);
+    }
+    const playgta6::os::GuestHeapStats hs = playgta6::os::default_guest_heap().stats();
+    in.guest_heap_committed = hs.committed_bytes;
+    in.guest_heap_live = hs.live_bytes;
+    in.guest_heap_large_live = hs.large_live_bytes;
+    for (size_t i = 0; i < 3 && i < playgta6::os::kHeapFamilyCount; ++i) {
+        in.guest_heap_family_live[i] = hs.family[i].live_bytes;
+    }
+    const playgta6::os::scarlett::XMemMemorySummary xm = playgta6::os::scarlett::xmem_memory_summary();
+    in.xmem_heap_bytes = xm.heap_allocated_bytes;
+    in.xmem_virtual_committed = xm.virtual_committed_bytes;
+    in.xmem_virtual_reserved = xm.virtual_reserved_bytes;
+    in.xmem_pages_nominal = xm.physical_pages_bytes;
+    in.xmem_pages_resident = xm.resident_page_bytes;
+    in.xmem_pages_store = xm.store_bytes;
+    const playgta6::os::scarlett::XMemCompactSlabSummary slabs = playgta6::os::scarlett::xmem_compact_slab_summary();
+    in.compact_slab_bytes = slabs.bytes;
+    in.compact_slab_count = slabs.count;
+    in.compact_slab_max_end = slabs.max_end;
+    in.compact_slabs_released = slabs.released;
+    if (const auto device = playgta6::gpu::d3d12_xs_exports::current_device()) {
+        const playgta6::gpu::d3d12_guest::DeviceStats ds = device->stats();
+        in.shadow_resident = ds.shadow_resident_bytes;
+        in.shadow_covered = ds.shadow_bytes;
+    }
+    in.heap_growth = playgta6::os::runtime_heap_growth_json();
+    return playgta6::os::linear_memory_json(in);
+}
+}  // namespace
+
 // Live post-legal / stall runtime diagnostics snapshot for browser diagnostic exports (additive
 // export, zero ABI break): returns a NUL-terminated sanitized JSON string (valid until next call,
 // bounded to kMaxRuntimeDiagnosticsJsonBytes) containing DirectStorage counters/debug state,
@@ -2022,6 +2076,15 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
             json.pop_back();
             json.append(",\"io_timeline\":");
             json.append(timeline);
+            json.push_back('}');
+        }
+        // What the wasm linear memory is made of (#2419): about 2 KiB.
+        if (const std::string linear = linear_memory_diagnostics_json();
+            !json.empty() && json.back() == '}' &&
+            json.size() + linear.size() + 20u <= kMaxRuntimeDiagnosticsJsonBytes) {
+            json.pop_back();
+            json.append(",\"linear_memory\":");
+            json.append(linear);
             json.push_back('}');
         }
         // Per-site wait profile windows (BootConfig::wait_profile_ms, #2419): only when configured.

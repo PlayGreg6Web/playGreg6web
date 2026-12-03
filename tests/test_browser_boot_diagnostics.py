@@ -470,6 +470,40 @@ class TestGpuReadbackSection(unittest.TestCase):
         self.assertIn("readback_timeouts_released=1, abandoned=2 (outstanding 2), ring=129..132/256", digest)
 
 
+class TestLinearMemorySection(unittest.TestCase):
+    """#2419: the runtime's linear-memory map reaches the summary and the digest, numbers only."""
+
+    def test_linear_memory_summary_and_digest(self):
+        mib = 1024 * 1024
+        diag = {
+            "linear_memory": {
+                "heap_size": 15340142592,
+                "runtime": {"region": 4096 * mib, "break": 900 * mib, "malloc_used": 700 * mib, "note": "C:\\Users\\x"},
+                "pool": {"span": 10533 * mib, "committed": 6000 * mib, "touched": 9000 * mib,
+                         "decommitted_resident": 3000 * mib, "never_touched": 1533 * mib,
+                         "highest_committed_end": "0x392400000"},
+                "owners": {"guest_heap": {"committed": 1024 * mib, "live": 800 * mib},
+                           "compact_slabs": {"bytes": 64 * mib, "count": 3, "max_end": "0x300000000"}},
+                "bands": [["0x100000000", 256 * mib, 256 * mib]],
+                "top_committed": [{"base": "0x140000000", "size": 512 * mib, "committed": 300 * mib}],
+                "junk": {"nested": 1.5},
+                "heap_growth": [{"bytes": 512 * mib, "calls": 3, "frames": "a::load < b::boot < " + "c" * 100}],
+            },
+        }
+        summary = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": diag})
+        lm = summary["linear_memory"]
+        self.assertEqual(lm["heap_size"], 15340142592)
+        self.assertEqual(lm["bands"][0][0], "0x100000000")
+        self.assertEqual(lm["top_committed"][0]["committed"], 300 * mib)
+        self.assertNotIn("Users", str(lm["runtime"].get("note")))
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("linear_memory: heap=14629.5MB; runtime region=4096.0MB break=900.0MB", digest)
+        self.assertIn("decommitted_resident=3000.0MB never_touched=1533.0MB top=0x392400000", digest)
+        self.assertIn("compact_slabs=64.0MB x3 max_end=0x300000000", digest)
+        self.assertEqual(lm["heap_growth"][0]["frames"], "a::load < b::boot < " + "c" * 100)
+        self.assertIn("linear_memory heap_growth: 512.0MB in 3 grows: a::load < b::boot", digest)
+
+
 class TestIoTimelineSection(unittest.TestCase):
     """#2419: the runtime's per-second I/O and wait rows reach the summary, the window totals and the digest."""
 

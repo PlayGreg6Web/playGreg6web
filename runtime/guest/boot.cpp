@@ -5633,6 +5633,8 @@ BootResult run_boot(const BootConfig& config) {
 
     // 2. Lifted code and imports.
     b.phase = "register";
+    std::vector<const Pg6ShardDispatchTable*> shard_tables;
+    std::vector<size_t> shard_table_module;  // module index of each table
     for (size_t i = 0; i < config.modules.size(); ++i) {
         ModuleState& m = b.modules[i];
         for (const auto& table : config.modules[i].lifted_tables) {
@@ -5652,14 +5654,25 @@ BootResult run_boot(const BootConfig& config) {
                            "shard dispatch table of " + m.name + " rejected: null table pointer");
                 return finish();
             }
-            std::string shard_error;
-            if (!register_shard_dispatch_table(*shard_table, &shard_error)) {
-                fail_setup(BootStatus::RegisterFailed,
-                           "shard dispatch table of " + m.name + " rejected: " + shard_error);
-                return finish();
-            }
+            shard_tables.push_back(shard_table);
+            shard_table_module.push_back(i);
+        }
+    }
+    // Every module's shard tables in one publish (#2419): a publish per table kept a full copy of
+    // the registry per earlier table alive for good (tens of MiB of wasm heap).
+    {
+        std::string shard_error;
+        size_t failed = 0;
+        if (!register_shard_dispatch_tables(shard_tables, &shard_error, &failed)) {
+            fail_setup(BootStatus::RegisterFailed, "shard dispatch table of " +
+                                                       b.modules[shard_table_module[failed]].name +
+                                                       " rejected: " + shard_error);
+            return finish();
+        }
+        for (size_t t = 0; t < shard_tables.size(); ++t) {
+            ModuleState& m = b.modules[shard_table_module[t]];
             ++m.shard_table_count;
-            m.functions += shard_table->entry_count;
+            m.functions += shard_tables[t]->entry_count;
             ++b.shard_table_count;
         }
     }

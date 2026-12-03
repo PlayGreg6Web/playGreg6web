@@ -4682,6 +4682,19 @@ uint64_t xmem_retired_stores_reclaimed_for_testing() {
     return st.retired_stores_reclaimed;
 }
 
+XMemCompactSlabSummary xmem_compact_slab_summary() {
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    XMemCompactSlabSummary out;
+    out.bytes = st.compact_slabs_total_bytes;
+    out.count = st.compact_slabs.size();
+    for (const auto& slab : st.compact_slabs) {
+        out.max_end = std::max(out.max_end, slab.base + slab.size);
+    }
+    out.released = st.compact_slabs_released;
+    return out;
+}
+
 uint64_t xmem_compact_slab_bytes_for_testing() {
     auto& st = xmem_state();
     std::lock_guard<std::mutex> lock(st.mutex);

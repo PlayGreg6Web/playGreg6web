@@ -25,15 +25,19 @@
 #include <thread>
 #include <utility>
 #elif defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <string>
+#include <string_view>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -1496,6 +1500,9 @@ uint64_t lazy_deferred_bytes_in_range(const uint8_t* base, uint64_t size) {
     return deferred;
 }
 
+uint64_t touched_bytes_in_range(const uint8_t*, uint64_t) { return 0; }
+std::string heap_growth_json() { return "[]"; }
+
 uint64_t lazy_commit_faults() {
     return g_lazy_faults.load(std::memory_order_relaxed);
 }
@@ -2739,6 +2746,125 @@ uint64_t pool_end() {
     return align_down(max < kPoolLimit ? max : kPoolLimit, kAllocationGranularity);
 }
 
+// #2419: who grows the runtime heap. Every sbrk that moves the break up is charged to the first
+// frames above the allocator (the JS stack trace of the growing thread; the heap only grows, so the
+// sites' bytes add up to the break). Growth is rare (dlmalloc asks for what it lacks), so the
+// stack walk costs nothing measurable.
+constexpr size_t kGrowthSites = 256;
+constexpr size_t kGrowthFrameBytes = 480;
+constexpr int kGrowthKeyFrames = 3;  // sites are told apart by their first frames above the allocator
+constexpr size_t kGrowthReportSites = 40;
+struct GrowthSite {
+    uint64_t hash = 0;
+    uint64_t bytes = 0;
+    uint64_t calls = 0;
+    char frames[kGrowthFrameBytes] = {};
+};
+GrowthSite g_growth_sites[kGrowthSites];
+size_t g_growth_site_count = 0;
+uint64_t g_growth_other_bytes = 0;  // sites that found the table full
+std::atomic<uint64_t> g_growth_seen_bytes{0};  // every grow, walked or not (a nested grow is not)
+std::atomic_flag g_growth_lock = ATOMIC_FLAG_INIT;
+thread_local bool t_in_growth_walk = false;
+
+bool allocator_frame(std::string_view name) {
+    static constexpr std::string_view kSkip[] = {"sbrk", "callstack", "alloc", "memalign", "operator new",
+                                                 "operator_new", "Error", "__wrap", "growth"};
+    for (const std::string_view skip : kSkip) {
+        if (name.find(skip) != std::string_view::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The first frames above the allocator: "a < b < c" (function names only, printable ASCII).
+// *key_len: the length of the first kGrowthKeyFrames of them (what tells sites apart).
+size_t growth_frames(char* out, size_t cap, size_t* key_len) {
+    static thread_local char raw[8192];
+    EM_ASM({ Error.stackTraceLimit = 32; });  // the default 10 frames end inside the allocator
+    const int n = emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_NO_PATHS, raw, static_cast<int>(sizeof(raw)));
+    size_t used = 0;
+    int kept = 0;
+    const char* p = raw;
+    const char* end = raw + (n > 0 ? std::min<size_t>(static_cast<size_t>(n), sizeof(raw) - 1) : 0);
+    while (p < end && kept < 6) {
+        const char* eol = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+        if (eol == nullptr) {
+            eol = end;
+        }
+        const char* at = p;
+        while (at < eol && *at == ' ') {
+            ++at;
+        }
+        if (eol - at > 3 && std::memcmp(at, "at ", 3) == 0) {
+            at += 3;
+        }
+        const char* name_end = at;
+        while (name_end < eol && !(name_end[0] == ' ' && name_end + 1 < eol && name_end[1] == '(')) {
+            ++name_end;
+        }
+        const std::string_view name(at, static_cast<size_t>(name_end - at));
+        if (!name.empty() && (kept != 0 || !allocator_frame(name))) {
+            if (kept == kGrowthKeyFrames) {
+                *key_len = used;
+            }
+            if (kept != 0 && used + 3 < cap) {
+                std::memcpy(out + used, " < ", 3);
+                used += 3;
+            }
+            for (size_t i = 0; i < name.size() && used + 1 < cap; ++i) {
+                const char c = name[i];
+                out[used++] = (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? c : '?';
+            }
+            ++kept;
+        }
+        p = eol + 1;
+    }
+    out[used] = '\0';
+    if (kept <= kGrowthKeyFrames) {
+        *key_len = used;
+    }
+    return used;
+}
+
+void note_heap_growth(intptr_t increment) {
+    g_growth_seen_bytes.fetch_add(static_cast<uint64_t>(increment), std::memory_order_relaxed);
+    if (t_in_growth_walk) {
+        return;
+    }
+    t_in_growth_walk = true;
+    char frames[kGrowthFrameBytes];
+    size_t key_len = 0;
+    const size_t len = growth_frames(frames, sizeof(frames), &key_len);
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < key_len; ++i) {
+        hash = (hash ^ static_cast<uint8_t>(frames[i])) * 1099511628211ull;
+    }
+    while (g_growth_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    GrowthSite* site = nullptr;
+    for (size_t i = 0; i < g_growth_site_count; ++i) {
+        if (g_growth_sites[i].hash == hash) {
+            site = &g_growth_sites[i];
+            break;
+        }
+    }
+    if (site == nullptr && g_growth_site_count < kGrowthSites) {
+        site = &g_growth_sites[g_growth_site_count++];
+        site->hash = hash;
+        std::memcpy(site->frames, frames, len + 1);
+    }
+    if (site != nullptr) {
+        site->bytes += static_cast<uint64_t>(increment);
+        ++site->calls;
+    } else {
+        g_growth_other_bytes += static_cast<uint64_t>(increment);
+    }
+    g_growth_lock.clear(std::memory_order_release);
+    t_in_growth_walk = false;
+}
+
 }  // namespace
 
 }  // namespace playgta6::os::backing
@@ -2760,6 +2886,9 @@ extern "C" void* __wrap_sbrk(intptr_t increment) {
         errno = ENOMEM;
     }
     g_sbrk_lock.clear(std::memory_order_release);
+    if (increment > 0 && result != reinterpret_cast<void*>(intptr_t{-1})) {
+        playgta6::os::backing::note_heap_growth(increment);
+    }
     return result;
 }
 
@@ -2909,6 +3038,67 @@ void set_lazy_commit(bool) {}
 bool lazy_commit_enabled() { return false; }
 uint64_t lazy_deferred_bytes() { return 0; }
 uint64_t lazy_deferred_bytes_in_range(const uint8_t*, uint64_t) { return 0; }
+uint64_t touched_bytes_in_range(const uint8_t* base, uint64_t size) {
+    const uint64_t start = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
+    if (size == 0 || start >= kPoolLimit || start + size <= kPoolStart) {
+        return 0;
+    }
+    const uint64_t lo = (std::max(start, kPoolStart) - kPoolStart) / kPageSize;
+    const uint64_t hi = (std::min(start + size, kPoolLimit) - kPoolStart + kPageSize - 1) / kPageSize;
+    uint64_t pages = 0;
+    for (uint64_t p = lo; p < hi;) {
+        const uint64_t w = p >> 6;
+        const uint64_t w_lo = p & 63u;
+        const uint64_t w_hi = std::min<uint64_t>(64u, w_lo + (hi - p));
+        uint64_t mask = ~uint64_t{0} << w_lo;
+        if (w_hi < 64u) {
+            mask &= (uint64_t{1} << w_hi) - 1u;
+        }
+        pages += static_cast<uint64_t>(__builtin_popcountll(g_dirty[w].load(std::memory_order_relaxed) & mask));
+        p = (w + 1) << 6;
+    }
+    return pages * kPageSize;
+}
+
+std::string heap_growth_json() {
+    // Allocated before taking the lock: a grow here is recorded under it.
+    std::vector<GrowthSite> sites(kGrowthSites);
+    while (g_growth_lock.test_and_set(std::memory_order_acquire)) {
+    }
+    const size_t count = g_growth_site_count;
+    std::copy(g_growth_sites, g_growth_sites + count, sites.begin());
+    const uint64_t other = g_growth_other_bytes;
+    g_growth_lock.clear(std::memory_order_release);
+    sites.resize(count);
+    std::sort(sites.begin(), sites.end(), [](const GrowthSite& a, const GrowthSite& b) { return a.bytes > b.bytes; });
+    std::string out = "[";
+    const size_t reported = std::min(count, kGrowthReportSites);
+    for (size_t i = 0; i < reported; ++i) {
+        out += (i ? ",{\"bytes\":" : "{\"bytes\":") + std::to_string(sites[i].bytes) +
+               ",\"calls\":" + std::to_string(sites[i].calls) + ",\"frames\":\"" + sites[i].frames + "\"}";
+    }
+    uint64_t walked = other;
+    uint64_t smaller = 0;  // the sites below the reported ones
+    for (size_t i = 0; i < count; ++i) {
+        walked += sites[i].bytes;
+        smaller += i >= reported ? sites[i].bytes : 0;
+    }
+    // The rest of the break: what the heap started at (static data, stacks, side modules' data placed
+    // before main) and grows no walk was charged with, so the rows add up to sbrk(0).
+    const uint64_t seen = g_growth_seen_bytes.load(std::memory_order_relaxed);
+    const uint64_t unwalked = seen > walked ? seen - walked : 0;
+    const uint64_t brk = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sbrk(0)));
+    const uint64_t start = brk > seen ? brk - seen : 0;
+    const std::pair<uint64_t, const char*> extra[] = {
+        {smaller, "(smaller sites)"}, {other, "(table full)"}, {unwalked, "(not walked)"}, {start, "(heap start: static data, early heap)"}};
+    for (const auto& [bytes, label] : extra) {
+        if (bytes != 0) {
+            out += (out.size() > 1 ? ",{\"bytes\":" : "{\"bytes\":") + std::to_string(bytes) +
+                   ",\"calls\":0,\"frames\":\"" + label + "\"}";
+        }
+    }
+    return out + "]";
+}
 uint64_t lazy_commit_faults() { return 0; }
 bool read_backing(const uint8_t* src, void* dst, size_t len, bool) {
     std::memcpy(dst, src, len);
@@ -3058,6 +3248,8 @@ void set_lazy_commit(bool) {}
 bool lazy_commit_enabled() { return false; }
 uint64_t lazy_deferred_bytes() { return 0; }
 uint64_t lazy_deferred_bytes_in_range(const uint8_t*, uint64_t) { return 0; }
+uint64_t touched_bytes_in_range(const uint8_t*, uint64_t) { return 0; }
+std::string heap_growth_json() { return "[]"; }
 uint64_t lazy_commit_faults() { return 0; }
 bool read_backing(const uint8_t* src, void* dst, size_t len, bool) {
     std::memcpy(dst, src, len);

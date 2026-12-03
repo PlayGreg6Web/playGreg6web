@@ -1138,6 +1138,54 @@ const Pg6IcEntry* ic_entry(uint64_t word) {
     return &table->entries[static_cast<uint32_t>(word)];
 }
 
+// #2419: the boot's tables go in as one publish (published registries stay allocated for good), all or
+// nothing; a single-table registration still publishes on its own.
+void test_shard_tables_publish_once() {
+    reset_guest_runtime();
+    static const Pg6ShardDispatchFn shards[] = {cache_shard};
+    static const Pg6ShardFunctionEntry first[] = {{kCacheBase + 0x9000, 0, 1}};
+    static const Pg6ShardFunctionEntry second[] = {{kCacheBase + 0x9100, 0, 2}, {kCacheBase + 0x9200, 0, 3}};
+    static const Pg6ShardFunctionEntry dup[] = {{kCacheBase + 0x9100, 0, 4}};
+    auto table_of = [](const Pg6ShardFunctionEntry* entries, uint64_t count) {
+        Pg6ShardDispatchTable t{};
+        t.version = kPg6ShardDispatchVersion;
+        t.shard_count = 1;
+        t.entry_count = count;
+        t.shards = shards;
+        t.entries = entries;
+        return t;
+    };
+    const Pg6ShardDispatchTable t1 = table_of(first, 1);
+    const Pg6ShardDispatchTable t2 = table_of(second, 2);
+    const Pg6ShardDispatchTable t3 = table_of(dup, 1);
+    const Pg6ShardDispatchTable* both[] = {&t1, &t2};
+    CHECK(register_shard_dispatch_tables(both));
+    CHECK(shard_dispatch_registry_versions() == 1);
+    CHECK(shard_dispatch_function_count() == 3);
+    ResolvedShardTarget out{};
+    CHECK(find_shard_dispatch_target(kCacheBase + 0x9000, out) && out.local_idx == 1);
+    CHECK(find_shard_dispatch_target(kCacheBase + 0x9200, out) && out.local_idx == 3);
+
+    // A failing batch publishes nothing and names the table.
+    static const Pg6ShardFunctionEntry fresh[] = {{kCacheBase + 0x9300, 0, 5}};
+    const Pg6ShardDispatchTable t4 = table_of(fresh, 1);
+    const Pg6ShardDispatchTable* failing[] = {&t4, &t3};
+    std::string error;
+    size_t failed = 99;
+    CHECK(!register_shard_dispatch_tables(failing, &error, &failed));
+    CHECK(failed == 1 && !error.empty());
+    CHECK(shard_dispatch_registry_versions() == 1);
+    CHECK(!find_shard_dispatch_target(kCacheBase + 0x9300, out));
+
+    CHECK(register_shard_dispatch_table(t4));
+    CHECK(shard_dispatch_registry_versions() == 2);
+    CHECK(find_shard_dispatch_target(kCacheBase + 0x9300, out) && out.local_idx == 5);
+    CHECK(register_shard_dispatch_tables({}));
+    CHECK(shard_dispatch_registry_versions() == 2);
+    reset_guest_runtime();
+    CHECK(shard_dispatch_registry_versions() == 0);
+}
+
 void test_indirect_call_ic() {
     reset_guest_runtime();
     set_fault_handler(throwing_handler);
@@ -1468,6 +1516,7 @@ int main() {
     test_l1_dispatch_cache_and_observer();
     test_dispatch_filter();
     test_indirect_call_ic();
+    test_shard_tables_publish_once();
     test_describe_synthetic_bounds_and_concurrency();
     test_call_guest_inline_and_overflow_stack_args();
 

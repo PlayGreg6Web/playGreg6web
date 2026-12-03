@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "os/vmem.h"
@@ -34,6 +35,12 @@ bool lazy_commit_enabled();
 uint64_t lazy_deferred_bytes();
 uint64_t lazy_deferred_bytes_in_range(const uint8_t* base, uint64_t size);
 uint64_t lazy_commit_faults();
+// #2419: bytes of [base, base + size) that were committed at least once (wasm: linear memory keeps
+// such pages for good, decommit cannot return them); 0 where the backing does not track it.
+uint64_t touched_bytes_in_range(const uint8_t* base, uint64_t size);
+// #2419: the call sites that grew the runtime heap (wasm: every sbrk that moved the break up, by
+// the first frames above the allocator), as a JSON array, largest first; "[]" elsewhere.
+std::string heap_growth_json();
 // Copies [src, src + len) into dst without materializing unmaterialized lazy pages (fills zeros).
 // When `try_lock_only` is true (DiagnosticReads, #1916), uses bounded try-locks and returns false
 // on contention instead of blocking.

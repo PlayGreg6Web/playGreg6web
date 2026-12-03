@@ -2022,6 +2022,73 @@ size_t VirtualMemoryArena::reservation_count() const {
     return reservation_count_.load(std::memory_order_acquire);
 }
 
+VirtualMemoryArena::CommittedLayout VirtualMemoryArena::committed_layout(uint64_t band_size, size_t top_n) const {
+    CommittedLayout out;
+    if (!valid() || band_size == 0) {
+        return out;
+    }
+    out.band_size = band_size;
+    const size_t bands = static_cast<size_t>((space_size_ + band_size - 1) / band_size);
+    out.band_committed.assign(bands, 0);
+    out.band_touched.assign(bands, 0);
+    std::vector<LayoutReservation> all;
+    {
+        SharedLockGuard lock(*this);
+        for (const auto& owned : reservations_) {
+            const Reservation& res = *owned;
+            if (res.page_chunks.empty()) {
+                continue;
+            }
+            LayoutReservation row{res.base, res.size, 0, 0};
+            for (size_t c = 0; c < res.page_chunks.size(); ++c) {
+                const PageMetaChunk* chunk = res.page_chunks[c].get();
+                if (chunk == nullptr || chunk->committed_count == 0) {
+                    continue;
+                }
+                const uint64_t bytes = uint64_t{chunk->committed_count} * kPageSize;
+                const uint64_t chunk_va = res.base + uint64_t{c} * kMetaChunkPages * kPageSize;
+                row.committed += bytes;
+                const size_t band = static_cast<size_t>((chunk_va - space_base_) / band_size);
+                if (band < bands) {
+                    out.band_committed[band] += bytes;
+                }
+                const size_t pages = std::min<size_t>(kMetaChunkPages, res.page_count - c * kMetaChunkPages);
+                for (size_t p = pages; p > 0; --p) {
+                    if (chunk->pages[p - 1].state_raw != 0) {
+                        row.committed_end = std::max(row.committed_end, chunk_va + uint64_t{p} * kPageSize);
+                        break;
+                    }
+                }
+            }
+            if (row.committed != 0) {
+                out.highest_committed_end = std::max(out.highest_committed_end, row.committed_end);
+                all.push_back(row);
+            }
+        }
+    }
+    if (backing_ != nullptr) {
+        for (size_t band = 0; band < bands; ++band) {
+            const uint64_t lo = space_base_ + uint64_t{band} * band_size;
+            const uint64_t len = std::min(band_size, space_base_ + space_size_ - lo);
+            out.band_touched[band] = backing::touched_bytes_in_range(translate(lo), len);
+            out.touched_bytes += out.band_touched[band];
+        }
+    }
+    auto take_top = [&](auto better) {
+        std::vector<LayoutReservation> rows = all;
+        const size_t n = std::min(top_n, rows.size());
+        std::partial_sort(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(n), rows.end(), better);
+        rows.resize(n);
+        return rows;
+    };
+    out.top = take_top([](const LayoutReservation& a, const LayoutReservation& b) { return a.committed > b.committed; });
+    out.highest =
+        take_top([](const LayoutReservation& a, const LayoutReservation& b) { return a.committed_end > b.committed_end; });
+    return out;
+}
+
+std::string runtime_heap_growth_json() { return backing::heap_growth_json(); }
+
 void publish_guest_address_space(const VirtualMemoryArena& arena) {
     __playgta6_guest_base = arena.guest_base();
 }

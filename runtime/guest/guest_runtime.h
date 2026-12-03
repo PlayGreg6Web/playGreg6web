@@ -175,6 +175,13 @@ size_t lifted_function_count();
 // register a table; lookups are lock-free O(log N) with zero allocations. Fails (false) if the
 // table is malformed, contains a synthetic VA, or duplicates an existing shard-dispatched VA.
 bool register_shard_dispatch_table(const Pg6ShardDispatchTable& table, std::string* error = nullptr);
+// Several tables at once, published as one registry (the boot registers every module's tables this
+// way: each publish copies the registry and published ones are kept for good). All or nothing: on a
+// failure nothing is published and *failed_index (optional) names the table.
+bool register_shard_dispatch_tables(std::span<const Pg6ShardDispatchTable* const> tables,
+                                    std::string* error = nullptr, size_t* failed_index = nullptr);
+// Registries published since the last reset (each one stays allocated; tests).
+size_t shard_dispatch_registry_versions();
 bool find_shard_dispatch_target(uint64_t va, ResolvedShardTarget& out);
 // Highest registered lifted entry <= va across both per-function and shard dispatch tables (0 if none).
 uint64_t nearest_lifted_function_entry(uint64_t va);

@@ -742,7 +742,17 @@ size_t lifted_function_count() {
 }
 
 bool register_shard_dispatch_table(const Pg6ShardDispatchTable& table, std::string* error) {
-    if (table.entry_count > 0 && table.entries != nullptr) {
+    const Pg6ShardDispatchTable* tables[] = {&table};
+    return register_shard_dispatch_tables(tables, error);
+}
+
+bool register_shard_dispatch_tables(std::span<const Pg6ShardDispatchTable* const> tables, std::string* error,
+                                    size_t* failed_index) {
+    for (size_t t = 0; t < tables.size(); ++t) {
+        const Pg6ShardDispatchTable& table = *tables[t];
+        if (table.entry_count == 0 || table.entries == nullptr) {
+            continue;
+        }
         for (uint64_t i = 0; i < table.entry_count; ++i) {
             if (is_synthetic_address(table.entries[i].guest_va)) {
                 if (error != nullptr) {
@@ -752,18 +762,31 @@ bool register_shard_dispatch_table(const Pg6ShardDispatchTable& table, std::stri
                                   i, table.entries[i].guest_va);
                     *error = buf;
                 }
+                if (failed_index != nullptr) {
+                    *failed_index = t;
+                }
                 return false;
             }
         }
     }
+    if (tables.empty()) {
+        return true;
+    }
 
+    // One copy of the published registry takes every table (#2419): published registries are never
+    // freed (lock-free readers), so a copy per table kept every intermediate one alive for good.
     Registry& reg = registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     const ShardDispatchRegistry* current = reg.shard_registry.load(std::memory_order_relaxed);
     auto next = current != nullptr ? std::make_unique<ShardDispatchRegistry>(*current)
                                    : std::make_unique<ShardDispatchRegistry>();
-    if (!next->add_table(table, error)) {
-        return false;
+    for (size_t t = 0; t < tables.size(); ++t) {
+        if (!next->add_table(*tables[t], error)) {
+            if (failed_index != nullptr) {
+                *failed_index = t;
+            }
+            return false;
+        }
     }
     const ShardDispatchRegistry* published = next.get();
     reg.owned_shard_registries.push_back(std::move(next));
@@ -785,6 +808,12 @@ bool find_shard_dispatch_target(uint64_t va, ResolvedShardTarget& out) {
 
 uint64_t nearest_lifted_function_entry(uint64_t va) {
     return nearest_entry_at_or_below(va);
+}
+
+size_t shard_dispatch_registry_versions() {
+    Registry& reg = registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    return reg.owned_shard_registries.size();
 }
 
 size_t shard_dispatch_function_count() {

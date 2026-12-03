@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "os/guest_heap.h"
+#include "os/linear_memory_report.h"
 #include "os/memory_budget.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
@@ -137,6 +138,54 @@ void test_o54_reclaim_and_slack_telemetry() {
     }
 }
 
+// #2419: committed_layout (bands, top / highest reservations) and the linear-memory JSON.
+void test_linear_memory_layout() {
+    const uint64_t MiB = uint64_t{1} << 20;
+    VirtualMemoryArena arena(kDefaultArenaBase, 64 * MiB, ArenaPlacement::Anywhere);
+    CHECK(arena.valid());
+    if (!arena.valid()) {
+        return;
+    }
+    const uint64_t low = arena.reserve(0, 8 * MiB);
+    const uint64_t high = arena.reserve(0, 8 * MiB);
+    CHECK(low != 0 && high > low);
+    CHECK(arena.commit(low, 6 * MiB, PageProtect::ReadWrite));
+    CHECK(arena.commit(high + 4 * MiB, 64 * 1024, PageProtect::ReadWrite));
+    const VirtualMemoryArena::CommittedLayout l = arena.committed_layout(16 * MiB, 4);
+    CHECK(l.band_size == 16 * MiB);
+    CHECK(l.band_committed.size() == 4);
+    uint64_t sum = 0;
+    for (uint64_t b : l.band_committed) {
+        sum += b;
+    }
+    CHECK(sum == 6 * MiB + 64 * 1024);
+    CHECK(l.highest_committed_end == high + 4 * MiB + 64 * 1024);
+    CHECK(l.top.size() == 2 && l.top[0].base == low && l.top[0].committed == 6 * MiB);
+    CHECK(l.highest.size() == 2 && l.highest[0].base == high && l.highest[0].committed_end == l.highest_committed_end);
+    CHECK(arena.decommit(low, 6 * MiB));
+    const VirtualMemoryArena::CommittedLayout after = arena.committed_layout(16 * MiB, 1);
+    CHECK(after.top.size() == 1 && after.top[0].base == high);
+
+    LinearMemoryInput in;
+    in.heap_size = uint64_t{6} << 30;
+    in.runtime_limit = uint64_t{4} << 30;
+    in.runtime_break = uint64_t{1} << 30;
+    in.arena_committed = 512 * MiB;
+    in.arena_space_base = kDefaultArenaBase;
+    in.layout = l;
+    in.layout.touched_bytes = 768 * MiB;
+    in.compact_slab_max_end = 0x140000000;
+    const std::string j = linear_memory_json(in);
+    CHECK(j.find("\"heap_size\":6442450944") != std::string::npos);
+    CHECK(j.find("\"above_break\":3221225472") != std::string::npos);
+    CHECK(j.find("\"span\":2147483648") != std::string::npos);
+    CHECK(j.find("\"decommitted_resident\":268435456") != std::string::npos);
+    CHECK(j.find("\"never_touched\":1342177280") != std::string::npos);
+    CHECK(j.find("\"max_end\":\"0x140000000\"") != std::string::npos);
+    CHECK(j.find("\"bands\":[[\"0x100000000\",") != std::string::npos);
+    CHECK(j.front() == '{' && j.back() == '}');
+}
+
 void test_xmem_summary() {
     scarlett::xmem_reset_for_testing();
     const scarlett::XMemMemorySummary before = scarlett::xmem_memory_summary();
@@ -184,6 +233,7 @@ int main() {
     test_totals_and_json();
     test_process_view();
     test_o54_reclaim_and_slack_telemetry();
+    test_linear_memory_layout();
     test_xmem_summary();
     test_userdata_range();
     if (g_failures != 0) {

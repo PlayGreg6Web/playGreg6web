@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -400,6 +401,27 @@ public:
     uint64_t decommitted_bytes_total() const;
     uint64_t reclaimed_pages_reused() const;
     size_t reservation_count() const;
+    // #2419: where the committed pages sit (the browser's linear memory tracks the highest one).
+    // Per `band_size` band of guest VA from space_base(): committed and ever-touched bytes (touched:
+    // pages the backing has committed at least once, which a wasm memory keeps forever; 0 where the
+    // backing does not track it). `top`: the reservations holding the most committed bytes,
+    // `highest`: those whose committed pages end highest, each at most `top_n`, largest first.
+    struct LayoutReservation {
+        uint64_t base = 0;
+        uint64_t size = 0;
+        uint64_t committed = 0;
+        uint64_t committed_end = 0;  // end of its highest committed page (0: none committed)
+    };
+    struct CommittedLayout {
+        uint64_t band_size = 0;
+        uint64_t highest_committed_end = 0;  // guest VA past the highest committed page
+        uint64_t touched_bytes = 0;          // ever-committed bytes in the space (0: not tracked)
+        std::vector<uint64_t> band_committed;
+        std::vector<uint64_t> band_touched;
+        std::vector<LayoutReservation> top;
+        std::vector<LayoutReservation> highest;
+    };
+    CommittedLayout committed_layout(uint64_t band_size, size_t top_n) const;
 
 private:
     static constexpr size_t kLookupCacheSize = 64;
@@ -600,6 +622,9 @@ void unview_shared_page(uint8_t* view, uint64_t size);
 // Publishes `arena` as the guest address space lifted code and the import bridge use:
 // sets __playgta6_guest_base = arena.guest_base(). Must not run while guest code runs.
 void publish_guest_address_space(const VirtualMemoryArena& arena);
+// #2419: who grew the runtime heap below the guest pool (browser builds; "[]" elsewhere): a JSON
+// array of {"bytes", "calls", "frames"}, largest first (os/vmem_backing.cpp).
+std::string runtime_heap_growth_json();
 
 // Optional diagnostics observer of reserve / commit / decommit / release requests on any arena
 // (successful or not), e.g. the boot report's address-space log. It runs under the arena's lock:

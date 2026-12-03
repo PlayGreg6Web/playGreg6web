@@ -421,6 +421,14 @@ struct XMemMemorySummary {
     uint64_t owned_block_bytes = 0;        // guest heap blocks created for XMemMapPhysicalPages(null)
 };
 XMemMemorySummary xmem_memory_summary();
+// #2419: the compact slabs (homes of compacted physical pages) for the browser's linear-memory map.
+struct XMemCompactSlabSummary {
+    uint64_t bytes = 0;     // reserved bytes of the live slabs
+    uint64_t count = 0;
+    uint64_t max_end = 0;   // guest VA past the highest live slab (0: none)
+    uint64_t released = 0;  // slabs released so far
+};
+XMemCompactSlabSummary xmem_compact_slab_summary();
 void xmem_reset_for_testing();
 // Writes `len` bytes into physical pages, page after page (DirectStorage
 // DestinationIsPhysicalPages). `entry_at(i, &e)` yields the i-th page entry: a physical address

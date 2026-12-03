@@ -68,6 +68,7 @@ _SECTION_KEYS: frozenset[str] = frozenset(
         "workerError",
         "gpu_readback",
         "io_timeline",
+        "linear_memory",
         *_GPU_SECTION_KEYS,
     }
 )
@@ -583,6 +584,78 @@ def _summarize_gpu_readback(raw: Any) -> dict[str, Any] | None:
     if holding is not None:
         out["holding"] = holding
     return out or None
+
+
+def _sanitize_numeric_tree(raw: Any, depth: int = 0) -> Any:
+    """Non-negative ints, hex/label strings and bounded lists/maps of them; anything else is dropped."""
+    if depth > 4:
+        return None
+    if isinstance(raw, Mapping):
+        out: dict[str, Any] = {}
+        for key, val in list(raw.items())[:64]:
+            clean = _sanitize_numeric_tree(val, depth + 1)
+            if isinstance(key, str) and clean is not None:
+                out[key[:64]] = clean
+        return out
+    if isinstance(raw, list):
+        return [c for c in (_sanitize_numeric_tree(v, depth + 1) for v in raw[:64]) if c is not None]
+    if isinstance(raw, str):
+        return _sanitize_hex_or_label(raw)
+    return _coerce_non_neg_int(raw)
+
+
+def _summarize_linear_memory(raw: Any) -> dict[str, Any] | None:
+    """What the wasm linear memory is made of (runtime `linear_memory`, #2419): kept as reported."""
+    if not isinstance(raw, Mapping):
+        return None
+    out = _sanitize_numeric_tree({k: v for k, v in raw.items() if k != "heap_growth"})
+    # Who grew the runtime heap: the first frames above the allocator (function names, up to 640 chars).
+    growth = raw.get("heap_growth")
+    sites: list[dict[str, Any]] = []
+    for item in growth[:64] if isinstance(growth, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        bytes_ = _coerce_non_neg_int(item.get("bytes"))
+        if bytes_ is None:
+            continue
+        sites.append({
+            "bytes": bytes_,
+            "calls": _coerce_non_neg_int(item.get("calls")) or 0,
+            "frames": _sanitize_inline(item.get("frames"), max_len=640) if isinstance(item.get("frames"), str) else "",
+        })
+    if sites:
+        out["heap_growth"] = sorted(sites, key=lambda site: -site["bytes"])
+    return out or None
+
+
+def _format_linear_memory_digest(lm: Mapping[str, Any]) -> list[str]:
+    def mb(v: Any) -> str:
+        return f"{(_coerce_non_neg_int(v) or 0) / (1024 * 1024):.1f}MB"
+
+    rt = lm.get("runtime") if isinstance(lm.get("runtime"), Mapping) else {}
+    pool = lm.get("pool") if isinstance(lm.get("pool"), Mapping) else {}
+    owners = lm.get("owners") if isinstance(lm.get("owners"), Mapping) else {}
+    gh = owners.get("guest_heap") if isinstance(owners.get("guest_heap"), Mapping) else {}
+    xm = owners.get("xmem") if isinstance(owners.get("xmem"), Mapping) else {}
+    cs = owners.get("compact_slabs") if isinstance(owners.get("compact_slabs"), Mapping) else {}
+    growth = [
+        f"  linear_memory heap_growth: {mb(g.get('bytes'))} in {g.get('calls', 0)} grows: {str(g.get('frames', ''))[:240]}"
+        for g in (lm.get("heap_growth") or [])[:8]
+        if isinstance(g, Mapping)
+    ]
+    return [
+        f"  linear_memory: heap={mb(lm.get('heap_size'))}; runtime region={mb(rt.get('region'))} "
+        f"break={mb(rt.get('break'))} malloc used={mb(rt.get('malloc_used'))} free={mb(rt.get('malloc_free'))} "
+        f"shadows={mb(rt.get('shadow_resident'))}; pool span={mb(pool.get('span'))} "
+        f"committed={mb(pool.get('committed'))} touched={mb(pool.get('touched'))} "
+        f"decommitted_resident={mb(pool.get('decommitted_resident'))} never_touched={mb(pool.get('never_touched'))} "
+        f"top={pool.get('highest_committed_end')}",
+        f"  linear_memory owners: guest_heap committed={mb(gh.get('committed'))} live={mb(gh.get('live'))}; "
+        f"xmem heap={mb(xm.get('heap'))} virtual={mb(xm.get('virtual_committed'))} "
+        f"pages resident={mb(xm.get('pages_resident'))}/{mb(xm.get('pages_nominal'))}; "
+        f"compact_slabs={mb(cs.get('bytes'))} x{cs.get('count', 0)} max_end={cs.get('max_end')}",
+        *growth,
+    ]
 
 
 def _summarize_watched_sections(raw: Any) -> dict[str, Any] | None:
@@ -1819,6 +1892,10 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
         if gpu_readback is not None:
             summary["gpu_readback"] = gpu_readback
 
+        linear_memory = _summarize_linear_memory(raw.get("linear_memory"))
+        if linear_memory is not None:
+            summary["linear_memory"] = linear_memory
+
         io_timeline = _summarize_io_timeline(raw.get("io_timeline"))
         if io_timeline is not None:
             summary["io_timeline"] = io_timeline
@@ -2053,6 +2130,10 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
     it = summary.get("io_timeline")
     if isinstance(it, Mapping) and it:
         body.extend(_format_io_timeline_digest(it))
+
+    lm = summary.get("linear_memory")
+    if isinstance(lm, Mapping) and lm:
+        body.extend(_format_linear_memory_digest(lm))
 
     ws = summary.get("watched_sections")
     if isinstance(ws, Mapping) and ws:
