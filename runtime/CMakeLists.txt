@@ -516,6 +516,10 @@ else()
     target_link_libraries(test_vmem_contiguous PRIVATE playgta6_core)
     add_test(NAME playgta6_vmem_contiguous_tests COMMAND test_vmem_contiguous)
 
+    add_executable(test_futex_wait ../tests/test_futex_wait.cpp)
+    target_link_libraries(test_futex_wait PRIVATE playgta6_core)
+    add_test(NAME playgta6_futex_wait_tests COMMAND test_futex_wait)
+
     add_executable(test_guest_address_space ../tests/test_guest_address_space.cpp)
     target_link_libraries(test_guest_address_space PRIVATE playgta6_core)
     add_test(NAME playgta6_guest_address_space_tests COMMAND test_guest_address_space)

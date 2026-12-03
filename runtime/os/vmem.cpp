@@ -7,6 +7,7 @@
 #include <mutex>
 #include <thread>
 
+#include "os/futex_wait.h"
 #include "os/vmem_backing.h"
 
 // The translation base lifted code and the import bridge add to every guest address
@@ -414,7 +415,7 @@ void VirtualMemoryArena::rw_lock_shared() const {
     uint32_t s = rw_state_.load(std::memory_order_relaxed);
     for (;;) {
         if ((s & kRwWriterFlag) != 0) {
-            rw_state_.wait(s, std::memory_order_relaxed);
+            futex_wait(rw_state_, s);  // not std::atomic::wait: a sleep-poll in the browser (futex_wait.h)
             s = rw_state_.load(std::memory_order_relaxed);
             continue;
         }
@@ -448,7 +449,7 @@ bool VirtualMemoryArena::rw_try_lock_shared_bounded() const {
 void VirtualMemoryArena::rw_unlock_shared() const {
     const uint32_t prev = rw_state_.fetch_sub(1u, std::memory_order_acq_rel);
     if (prev == (kRwWriterFlag | 1u)) {
-        rw_state_.notify_all();
+        futex_wake_all(rw_state_);
     }
 }
 
@@ -456,14 +457,14 @@ void VirtualMemoryArena::rw_lock_exclusive() const {
     // Caller already holds mutex_, so at most one writer enters at a time.
     uint32_t s = rw_state_.fetch_or(kRwWriterFlag, std::memory_order_acq_rel) | kRwWriterFlag;
     while ((s & kRwReaderMask) != 0) {
-        rw_state_.wait(s, std::memory_order_acquire);
+        futex_wait(rw_state_, s);
         s = rw_state_.load(std::memory_order_acquire);
     }
 }
 
 void VirtualMemoryArena::rw_unlock_exclusive() const {
     rw_state_.fetch_and(~kRwWriterFlag, std::memory_order_acq_rel);
-    rw_state_.notify_all();
+    futex_wake_all(rw_state_);
 }
 
 VirtualMemoryArena::ReadHold& VirtualMemoryArena::ReadHold::operator=(ReadHold&& other) noexcept {
