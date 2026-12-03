@@ -171,12 +171,40 @@ test('dequeueNextRangedShaderCompileJob interleaves non-mega compute shaders aft
   }
 
   assert.deepEqual(order, [
+    'g0', 'g1', 'g2', 'g3',
+    'c_visbuf',
+    'g4', 'g5', 'g6', 'g7',
+    'c_lighting',
+    'g8', 'g9',
+    'c_mega',
+  ]);
+
+  // Verify explicit 2:1 browser graphics-to-compute quota interleaving.
+  proc._consecutiveGraphicsRangedCompiles = 0;
+  proc._maxConsecutiveGraphicsRangedShaders = 2;
+  proc._rangedShaderCompileQueue = [];
+  for (let i = 0; i < 6; i += 1) {
+    proc._rangedShaderCompileQueue.push({
+      id: `g${i}`,
+      isGraphics: true,
+      byteLength: 10000 + i * 100,
+      seq: i + 1,
+    });
+  }
+  proc._rangedShaderCompileQueue.push(
+    { id: 'c_visbuf', isGraphics: false, byteLength: 57 * 1024, seq: 21 },
+    { id: 'c_lighting', isGraphics: false, byteLength: 67 * 1024, seq: 22 },
+  );
+  const order2to1 = [];
+  while (proc._rangedShaderCompileQueue.length > 0) {
+    order2to1.push(proc._dequeueNextRangedShaderCompileJob().id);
+  }
+  assert.deepEqual(order2to1, [
     'g0', 'g1',
     'c_visbuf',
     'g2', 'g3',
     'c_lighting',
-    'g4', 'g5', 'g6', 'g7', 'g8', 'g9',
-    'c_mega',
+    'g4', 'g5',
   ]);
   proc.destroy();
 });

@@ -221,7 +221,8 @@
   const DEFAULT_MEGA_SHADER_COOLDOWN_MS = 300;
   const DEFAULT_READBACK_DEFER_MAX_MS = 250;
   const DEFAULT_MEGA_PIPELINE_DEFER_MAX_MS = 2000;
-  const DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS = 2;
+  const DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS = 4;
+  const DEFAULT_BROWSER_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS = 2;
   const MAX_SYNC_RANGED_SHADERS_PER_SLICE = 2;
 
   function isNodeNonBrowserRuntimeLocal() {
@@ -3915,7 +3916,15 @@
       if (len === 1) return 0;
 
       const consecutiveGraphics = processor._consecutiveGraphicsRangedCompiles || 0;
-      const quotaReached = consecutiveGraphics >= DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS;
+      const defaultGraphicsQuota = isNodeNonBrowserRuntimeLocal()
+        ? DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS
+        : DEFAULT_BROWSER_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS;
+      const graphicsQuota =
+        typeof processor._maxConsecutiveGraphicsRangedShaders === 'number' &&
+        processor._maxConsecutiveGraphicsRangedShaders > 0
+          ? processor._maxConsecutiveGraphicsRangedShaders
+          : defaultGraphicsQuota;
+      const quotaReached = consecutiveGraphics >= graphicsQuota;
 
       if (quotaReached) {
         let bestComputeIdx = -1;
