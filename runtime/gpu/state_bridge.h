@@ -2074,6 +2074,9 @@ private:
     // for that thread's next drain_invalidations_locked() instead.
     void forget_bound_bind_group_locked(uint32_t bg_id);
     void note_recorded_resource(uint32_t resource_id);
+    // The recorded half of note_recorded_resource only (recorded_mutex_, a leaf): safe under the
+    // device's bridges_mutex_, unlike the device's note_resource_used (retire_mutex_, #2419).
+    void add_recorded_resource(uint32_t resource_id);
     // note_recorded_resource for each id in order (zeros skipped), each lock taken once (#663).
     void note_recorded_resources(std::span<const uint32_t> resource_ids);
     bool has_recorded_resource(uint32_t resource_id) const;

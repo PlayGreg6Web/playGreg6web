@@ -1375,11 +1375,14 @@ void StateBridgeDevice::note_encoder_resource_used(const CommandEncoder& encoder
         std::lock_guard lock(bridges_mutex_);
         for (CommandListBridge* b : bridges_) {
             if (&b->encoder() == &encoder) {
-                b->note_recorded_resource(resource_id);
-                return;
+                b->add_recorded_resource(resource_id);
+                break;
             }
         }
     }
+    // Outside bridges_mutex_ (#2419): an LRU eviction scan holds retire_mutex_ (ResourceUseScan) and the
+    // texture LRU lock while it asks is_resource_recorded (bridges_mutex_), so taking retire_mutex_ here
+    // under bridges_mutex_ deadlocked the scan, this recorder and every thread behind the LRU lock.
     note_resource_used(resource_id);
 }
 
@@ -5705,11 +5708,16 @@ void CommandListBridge::note_recorded_resource(uint32_t resource_id) {
     if (resource_id == 0) {
         return;
     }
-    {
-        std::lock_guard lock(recorded_mutex_);
-        recorded_resources_.insert(resource_id);
-    }
+    add_recorded_resource(resource_id);
     device_.note_resource_used(resource_id);
+}
+
+void CommandListBridge::add_recorded_resource(uint32_t resource_id) {
+    if (resource_id == 0) {
+        return;
+    }
+    std::lock_guard lock(recorded_mutex_);
+    recorded_resources_.insert(resource_id);
 }
 
 void CommandListBridge::note_recorded_resources(std::span<const uint32_t> resource_ids) {

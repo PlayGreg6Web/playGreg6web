@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <atomic>
@@ -2205,6 +2206,38 @@ void test_identical_tables_share_one_bind_group() {
         CHECK(fresh.size() == 1 && std::find(created.begin(), created.end(), fresh[0]) == created.end() &&
               fresh[0] != rebuilt[0]);
     }
+}
+
+// #2419: an LRU eviction scan holds retire_mutex_ (ResourceUseScan) and the texture LRU lock while it
+// asks is_resource_recorded (bridges_mutex_). A recorder blocked on retire_mutex_ in
+// note_encoder_resource_used must not hold bridges_mutex_ meanwhile, or the scan, the recorder and
+// every thread behind the LRU lock deadlock (the post-world-load freeze).
+void test_encoder_resource_use_waits_for_retire_lock_without_bridges_lock() {
+    Scene scene;
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    constexpr uint32_t kId = 4242;
+    std::optional<bridge::StateBridgeDevice::ResourceUseScan> scan;
+    scan.emplace(scene.device);
+    std::thread recorder([&] { scene.device.note_encoder_resource_used(enc, kId); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the recorder reaches retire_mutex_
+    auto probe_done = std::make_shared<std::atomic<bool>>(false);
+    auto probe_recorded = std::make_shared<std::atomic<bool>>(false);
+    std::thread probe([&scene, probe_done, probe_recorded] {
+        probe_recorded->store(scene.device.is_resource_recorded(kId), std::memory_order_relaxed);
+        probe_done->store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!probe_done->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool probe_finished_under_scan = probe_done->load(std::memory_order_acquire);
+    scan.reset();  // with bridges_mutex_ held by the recorder, the probe only finishes now
+    recorder.join();
+    probe.join();
+    CHECK(probe_finished_under_scan);
+    CHECK(probe_recorded->load(std::memory_order_relaxed));  // recorded before the retire-lock wait
+    CHECK(scene.device.is_resource_used_in_frame(kId));
 }
 
 // Several recording threads share one device: pipelines, layouts, samplers and the root constant ring
@@ -11104,6 +11137,7 @@ int main() {
     test_identical_tables_share_one_bind_group();
     test_released_list_retires_bind_groups();
     test_concurrent_command_lists();
+    test_encoder_resource_use_waits_for_retire_lock_without_bridges_lock();
     test_dirty_texture_memory_upload();
     test_all_subresource_uploads();
     test_banded_texture_upload();
