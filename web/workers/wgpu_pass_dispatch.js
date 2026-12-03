@@ -66,6 +66,26 @@
     SAMPLER: 2,
   });
 
+  // #2419: texture destroys issued while a frame is recorded wait for its submit (wgpu_submit_lifetime.js).
+  let submitLifetimeMod = root && root.PlayGta6WgpuSubmitLifetime;
+  if (!submitLifetimeMod && typeof importScripts === 'function') {
+    try {
+      importScripts('./wgpu_submit_lifetime.js');
+      submitLifetimeMod = root.PlayGta6WgpuSubmitLifetime;
+    } catch (_) {
+      // Optional sibling module unavailable in isolated worker mock.
+    }
+  }
+  if (!submitLifetimeMod && typeof require === 'function') {
+    try {
+      submitLifetimeMod = require('./wgpu_submit_lifetime.js');
+    } catch (_) {
+      // Optional sibling module unavailable in Node context.
+    }
+  }
+  const ensureSubmitLifetimeGuard = (submitLifetimeMod && submitLifetimeMod.ensureSubmitLifetimeGuard) || null;
+  const flushSubmitLifetimeGuard = (submitLifetimeMod && submitLifetimeMod.flushSubmitLifetimeGuard) || null;
+
   const SWAPCHAIN_TEXTURE_ID = 0xffffffff;
   const GPU_TEXTURE_USAGE_STORAGE_BINDING = 0x08;
 
@@ -2915,6 +2935,7 @@
       }
       processor._clearPassCommands();
       processor._resetPerFrameDrawCounters();
+      if (flushSubmitLifetimeGuard !== null) flushSubmitLifetimeGuard(processor);
     }
 
     ensurePendingEncoder(processor) {
@@ -2955,6 +2976,7 @@
 
     beginSubsystemsForFrame(processor, frameIndex) {
       processor._frameStartMs = processor._getNowMs();
+      if (ensureSubmitLifetimeGuard !== null) ensureSubmitLifetimeGuard(processor);
       if (
         processor.stagingPool &&
         !processor.stagingPool._destroyed &&
