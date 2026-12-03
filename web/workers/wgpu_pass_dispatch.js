@@ -147,6 +147,8 @@
 
   const INDEX_FORMAT_NAMES = Object.freeze(['uint16', 'uint32']);
 
+  const BUFFER_USAGE_COPY_SRC = 0x0004;
+  const BUFFER_USAGE_COPY_DST = 0x0008;
   const BUFFER_USAGE_INDEX = 0x0010;
   const BUFFER_USAGE_VERTEX = 0x0020;
   const BUFFER_USAGE_INDIRECT = 0x0100;
@@ -2666,6 +2668,17 @@
     }
 
     onDeviceLost(processorOrDevice) {
+      if (this._indirectArgsScratchBuffer) {
+        try {
+          if (typeof this._indirectArgsScratchBuffer.destroy === 'function') {
+            this._indirectArgsScratchBuffer.destroy();
+          }
+        } catch (_) {
+          // Ignore destroy errors during device loss / teardown.
+        }
+        this._indirectArgsScratchBuffer = null;
+        this._indirectArgsScratchDevice = null;
+      }
       this.invalidateDeviceGuards(processorOrDevice);
       const isProcessor = Boolean(
         processorOrDevice &&
@@ -6206,6 +6219,169 @@
       return newPass;
     }
 
+    _acquireIndirectArgsScratchBuffer(processor) {
+      const device = processor && processor.device;
+      if (!device || typeof device.createBuffer !== 'function') return null;
+      if (
+        this._indirectArgsScratchBuffer &&
+        this._indirectArgsScratchDevice === device &&
+        this._indirectArgsScratchBuffer.destroyed !== true
+      ) {
+        return this._indirectArgsScratchBuffer;
+      }
+      if (this._indirectArgsScratchBuffer) {
+        try {
+          if (typeof this._indirectArgsScratchBuffer.destroy === 'function') {
+            this._indirectArgsScratchBuffer.destroy();
+          }
+        } catch (_) {
+          // Ignore stale buffer destroy errors.
+        }
+        this._indirectArgsScratchBuffer = null;
+        this._indirectArgsScratchDevice = null;
+      }
+      try {
+        const buf = device.createBuffer({
+          label: 'playgta6-indirect-alias-scratch',
+          size: 32,
+          usage: BUFFER_USAGE_INDIRECT | BUFFER_USAGE_COPY_DST,
+        });
+        this._indirectArgsScratchBuffer = buf;
+        this._indirectArgsScratchDevice = device;
+        return buf;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // Resolves WebGPU `usage (Indirect|Storage(read-write))` validation conflicts when a compute
+    // dispatchWorkgroupsIndirect reads args from a buffer that is simultaneously bound as writable
+    // storage in one of the dispatch's active bind groups (0..3) (#2419, Chrome Iter 33).
+    _resolveIndirectBufferAliasForComputeDispatch(processor, indirectBuf, indirectOffset, rsExt) {
+      const ps = processor && processor._presentState;
+      if (
+        !ps ||
+        !ps.encoder ||
+        !indirectBuf ||
+        typeof ps.encoder.copyBufferToBuffer !== 'function'
+      ) {
+        return null;
+      }
+      const descs = populateActiveAliasGroupDescs(ps);
+      let hasConflict = false;
+      for (let g = 0; g < descs.length; g += 1) {
+        const desc = descs[g];
+        if (!desc) continue;
+        const list = Array.isArray(desc.entries)
+          ? desc.entries
+          : Array.isArray(desc.resources)
+            ? desc.resources
+            : null;
+        if (!list) continue;
+        for (let i = 0; i < list.length; i += 1) {
+          const r = list[i];
+          if (!r || r.entryUsedDummy === true || r.isDummy === true) continue;
+          if (!isEntryWritableBuf(r)) continue;
+          if (extractEntryBufferObj(r) === indirectBuf) {
+            hasConflict = true;
+            break;
+          }
+        }
+        if (hasConflict) break;
+      }
+      if (!hasConflict) {
+        return null;
+      }
+      if (
+        typeof indirectBuf.usage === 'number' &&
+        indirectBuf.usage !== 0 &&
+        (indirectBuf.usage & BUFFER_USAGE_COPY_SRC) === 0
+      ) {
+        return null;
+      }
+      if (
+        !Number.isFinite(indirectOffset) ||
+        indirectOffset < 0 ||
+        (indirectOffset & 3) !== 0 ||
+        (typeof indirectBuf.size === 'number' &&
+          indirectOffset + INDIRECT_DISPATCH_BYTES > indirectBuf.size)
+      ) {
+        return null;
+      }
+      const scratchBuf = this._acquireIndirectArgsScratchBuffer(processor);
+      if (!scratchBuf) {
+        return null;
+      }
+      const savedPipe = ps.activeComputePipeline;
+      const savedPipeId = ps.activeComputePipelineId;
+      const savedHadPipe = Boolean(this._computePassHasPipeline && ps.computePassHasPipeline && savedPipe);
+      const activePassBgs =
+        processor._activePassState && Array.isArray(processor._activePassState.bindGroups)
+          ? processor._activePassState.bindGroups
+          : null;
+      const savedBgs = this._scratchSavedIndirectBgs || (this._scratchSavedIndirectBgs = [null, null, null, null]);
+      for (let g = 0; g < 4; g += 1) {
+        savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
+      }
+      if (ps.activePass) {
+        try {
+          ps.activePass.end();
+        } catch (err) {
+          processor._recordOpValidationError('EndComputePass', err);
+        }
+        ps.activePass = null;
+        ps.activePassKind = null;
+        ps.activeRenderPassDesc = null;
+        ps.activeRenderPassIsSwapchain = false;
+        ps.passHasAppliedAliasRemap = false;
+        clearActiveRenderPassAttachments(ps);
+        clearRenderPassReloadScratch(ps);
+        clearRenderPassUsageTracking(ps);
+        clearDeferredRenderBindGroups(ps);
+        this._computePassHasPipeline = false;
+        ps.computePassHasPipeline = false;
+        this._flushPendingPostPassMerges(processor);
+      }
+      try {
+        ps.encoder.copyBufferToBuffer(indirectBuf, indirectOffset, scratchBuf, 0, INDIRECT_DISPATCH_BYTES);
+      } catch (err) {
+        processor._recordOpValidationError('CopyIndirectArgs', err);
+        return null;
+      }
+      const newPass = ps.encoder.beginComputePass();
+      if (!newPass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = newPass;
+      ps.activePassKind = 'compute';
+      processor._resetActivePassState();
+      if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
+        try {
+          processor._passSetPipeline(newPass, savedPipe);
+          ps.activeComputePipelineId = savedPipeId;
+          ps.activeComputePipeline = savedPipe;
+          this._computePassHasPipeline = true;
+          ps.computePassHasPipeline = true;
+        } catch (err) {
+          this._computePassHasPipeline = false;
+          ps.computePassHasPipeline = false;
+          processor._recordOpValidationError('SetComputePipeline', err);
+        }
+      }
+      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, null, savedPipeId);
+      for (let g = 0; g < 4; g += 1) {
+        savedBgs[g] = null;
+      }
+      const out = this._scratchIndirectAliasResult || (this._scratchIndirectAliasResult = { pass: null, buffer: null, offset: 0 });
+      out.pass = newPass;
+      out.buffer = scratchBuf;
+      out.offset = 0;
+      return out;
+    }
+
     _hasCrossDrawRenderPassConflict(processor, descs) {
       const ps = processor._presentState;
       if (!ps || !descs) return false;
@@ -8535,8 +8711,21 @@
             ) {
               break;
             }
+            let dispatchBuf = buffer;
+            let dispatchOff = cmd.offset;
+            const indirectAliasRes = this._resolveIndirectBufferAliasForComputeDispatch(
+              processor,
+              buffer,
+              cmd.offset,
+              rsExt
+            );
+            if (indirectAliasRes) {
+              if (indirectAliasRes.pass) pass = indirectAliasRes.pass;
+              dispatchBuf = indirectAliasRes.buffer;
+              dispatchOff = indirectAliasRes.offset;
+            }
             try {
-              pass.dispatchWorkgroupsIndirect(buffer, cmd.offset);
+              pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
             } catch (err) {
@@ -9955,8 +10144,21 @@
                 ) {
                   continue;
                 }
+                let dispatchBuf = buf;
+                let dispatchOff = cmd.offset;
+                const indirectAliasRes = this._resolveIndirectBufferAliasForComputeDispatch(
+                  processor,
+                  buf,
+                  cmd.offset,
+                  renderStateExt
+                );
+                if (indirectAliasRes) {
+                  if (indirectAliasRes.pass) pass = indirectAliasRes.pass;
+                  dispatchBuf = indirectAliasRes.buffer;
+                  dispatchOff = indirectAliasRes.offset;
+                }
                 try {
-                  pass.dispatchWorkgroupsIndirect(buf, cmd.offset);
+                  pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
                   processor._computeDispatchCount += 1;
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
                 } catch (err) {

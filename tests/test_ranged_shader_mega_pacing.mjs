@@ -171,11 +171,11 @@ test('dequeueNextRangedShaderCompileJob interleaves non-mega compute shaders aft
   }
 
   assert.deepEqual(order, [
-    'g0', 'g1', 'g2', 'g3',
+    'g0', 'g1',
     'c_visbuf',
-    'g4', 'g5', 'g6', 'g7',
+    'g2', 'g3',
     'c_lighting',
-    'g8', 'g9',
+    'g4', 'g5', 'g6', 'g7', 'g8', 'g9',
     'c_mega',
   ]);
   proc.destroy();

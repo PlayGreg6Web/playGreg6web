@@ -564,7 +564,7 @@ function createDawnComputeValidatorGpu({ chromeNativeViews = false, failAutoGrou
           const passRecord = { ops };
           computePasses.push(passRecord);
 
-          function validateDispatch(opName) {
+          function validateDispatch(opName, indirectBuf = null) {
             if (!activePipe) {
               validationErrors.push(`No compute pipeline set. - While encoding [ComputePassEncoder].${opName}(...)`);
               return;
@@ -574,6 +574,22 @@ function createDawnComputeValidatorGpu({ chromeNativeViews = false, failAutoGrou
                 validationErrors.push(
                   `No bind group set at group index ${g}. - While encoding [ComputePassEncoder].${opName}(...)`
                 );
+              }
+            }
+            if (indirectBuf) {
+              for (let g = 0; g < 4; g += 1) {
+                const bg = boundGroups[g];
+                if (!bg || !Array.isArray(bg.entries)) continue;
+                const layoutEntries = bg.layout && Array.isArray(bg.layout.entries) ? bg.layout.entries : [];
+                for (const ent of bg.entries) {
+                  if (!ent || !ent.resource || ent.resource.buffer !== indirectBuf) continue;
+                  const le = layoutEntries.find((l) => l.binding === ent.binding) || null;
+                  if (le && le.buffer && le.buffer.type === 'storage') {
+                    validationErrors.push(
+                      `[Buffer] usage (Indirect|Storage(read-write)) includes writable usage and another usage in the same synchronization scope. - While validating compute pass usage.`
+                    );
+                  }
+                }
               }
             }
             // Validate texture usage scopes (writable-vs-writable & read-vs-write) across bound groups.
@@ -642,7 +658,7 @@ function createDawnComputeValidatorGpu({ chromeNativeViews = false, failAutoGrou
               ops.push({ op: 'dispatchWorkgroups', x, y, z, boundGroups: boundGroups.slice() });
             },
             dispatchWorkgroupsIndirect(buf, off) {
-              validateDispatch('DispatchWorkgroupsIndirect');
+              validateDispatch('DispatchWorkgroupsIndirect', buf);
               ops.push({ op: 'dispatchWorkgroupsIndirect', buf, off, boundGroups: boundGroups.slice() });
             },
             end() {
@@ -1402,4 +1418,60 @@ test('Fix 2 unit: PassAliasResolver handles 3x writable bindings, disjoint mips/
 
   resolver.destroy();
   assert.equal(resolver.getStats().texturePool.liveCount, 0);
+});
+
+test('Chrome Iter 33: DispatchWorkgroupsIndirect aliasing writable Storage(read-write) buffer copies 12B indirect args to scratch buffer with 0 Dawn errors', () => {
+  const gpu = createDawnComputeValidatorGpu();
+  const { processor, handler } = setupProcessor(gpu);
+
+  const CS_RW_BUF = `
+    @group(0) @binding(0) var<storage, read_write> rw_buf: array<u32>;
+    @compute @workgroup_size(1) fn cs_main() {
+      rw_buf[0] = rw_buf[0] + 1u;
+    }
+  `;
+
+  // Buffer 7 is BOTH Indirect AND writable Storage (exact Iter 33 Dawn error: usage (Indirect|Storage(read-write))).
+  const stream = concat(
+    createBufferPacket(7, BUF_USAGE.STORAGE | BUF_USAGE.INDIRECT | BUF_USAGE.COPY_SRC | BUF_USAGE.COPY_DST, 256),
+    createShaderPacket(107, SHADER_STAGE.COMPUTE, CS_RW_BUF),
+    createBindGroupLayoutPacket(70, [{ binding: 0, visibility: STAGE.COMPUTE, type: 0, subtype: 1 }]),
+    createPipelineLayoutPacket(71, [70]),
+    createComputePipeline2Packet({ id: 72, csId: 107, layoutId: 71 }),
+    createBindGroup2Packet(73, 70, [{ binding: 0, type: 0, id: 7, offset: 0, size: 256 }]),
+    beginFramePacket(),
+    setComputePipelinePacket(72),
+    setBindGroup2Packet(0, 73),
+    dispatchIndirectPacket(7, 16),
+    presentPacket()
+  );
+
+  processor.executeCommandBuffer(stream);
+  assert.equal(handler.stats.errors, 0, handler.lastError);
+  assert.deepEqual(gpu.validationErrors, [], `Expected 0 Dawn errors, got: ${gpu.validationErrors.join('; ')}`);
+
+  const guestBuf = processor.buffers.get(7);
+  const indDispatches = gpu.computePasses.flatMap((p) =>
+    p.ops.filter((o) => o.op === 'dispatchWorkgroupsIndirect')
+  );
+  assert.equal(indDispatches.length, 1, 'DispatchWorkgroupsIndirect must execute via scratch indirect buffer');
+  assert.notEqual(
+    indDispatches[0].buf,
+    guestBuf,
+    'DispatchWorkgroupsIndirect must NOT read from the same buffer bound as writable storage in the pass'
+  );
+  assert.equal(indDispatches[0].off, 0, 'scratch indirect dispatch reads at offset 0');
+  assert.equal(gpu.copyBufferCalls.length, 1, '12-byte indirect args copy must run before compute pass');
+  assert.equal(gpu.copyBufferCalls[0].src, guestBuf);
+  assert.equal(gpu.copyBufferCalls[0].srcOff, 16);
+  assert.equal(gpu.copyBufferCalls[0].dst, indDispatches[0].buf);
+  assert.equal(gpu.copyBufferCalls[0].dstOff, 0);
+  assert.equal(gpu.copyBufferCalls[0].size, 12);
+
+  // Verify onDeviceLost cleanly destroys and clears the cached indirect scratch buffer.
+  const scratchBuf = processor._passDispatch._indirectArgsScratchBuffer;
+  assert.ok(scratchBuf, 'scratch indirect buffer must be cached');
+  processor._passDispatch.onDeviceLost(processor);
+  assert.equal(scratchBuf.destroyed, true, 'scratch indirect buffer must be destroyed on device loss');
+  assert.equal(processor._passDispatch._indirectArgsScratchBuffer, null);
 });
