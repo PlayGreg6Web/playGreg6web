@@ -28,6 +28,7 @@
   const DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS = 96;
   const DEFAULT_BROWSER_SLOW_COMPILE_THRESHOLD_MS = 100;
   const DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES = 192 * 1024;
+  const DEFAULT_BROWSER_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 2;
 
   // Opt-in lazy PSO compile policy (#2419, lazy_pso_compile.js); null when the sibling is unavailable.
   function resolveLazyPsoModule() {
@@ -43,7 +44,6 @@
     }
     return null;
   }
-  const DEFAULT_BROWSER_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 2;
 
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
