@@ -48,6 +48,33 @@
 
   const binMod = resolveBinaryFormatModule();
 
+  // #2419 ranged fetch-path counters (optional: absent module = no counting).
+  function resolveFetchStatsModule() {
+    if (root && typeof root === 'object' && root.PlayGta6WgpkFetchStats) {
+      return root.PlayGta6WgpkFetchStats;
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./wgpk_fetch_stats.js');
+        if (root && typeof root === 'object' && root.PlayGta6WgpkFetchStats) {
+          return root.PlayGta6WgpkFetchStats;
+        }
+      } catch (_) {
+        // Fall through to CommonJS require.
+      }
+    }
+    if (typeof require === 'function') {
+      try {
+        return require('./wgpk_fetch_stats.js');
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const fetchStatsMod = resolveFetchStatsModule();
+
   // Standalone fallbacks so pure Range/FIFO/LRU helpers work even in an isolated VM
   // without sibling importScripts/require.
   const WGPK_HEADER_BYTES = binMod ? binMod.WGPK_HEADER_BYTES : 16;
@@ -1439,7 +1466,11 @@
 
   // ---- Bounded FIFO Range-Fetch Semaphore (Pack-Bound + Standalone Class) ----
 
-  function acquireRangeFetchSlotOnPack(pack, priority = false, signal = null) {
+  /** Range payload fetches of this stage take the 'ahead' semaphore lane (#2419). */
+  const AHEAD_LANE_STAGE_CODE = 3; // SHADER_STAGE.COMPUTE
+  const AHEAD_LANE_FETCH_OPTS = Object.freeze({ ahead: true });
+
+  function acquireRangeFetchSlotOnPack(pack, priority = false, signal = null, ahead = false) {
     if (signal && signal.aborted) {
       return Promise.reject(createAbortError(signal));
     }
@@ -1461,6 +1492,7 @@
         onAbort = null;
       };
       const waiter = {
+        ahead: priority || ahead,
         resolve: () => {
           cleanup();
           resolve();
@@ -1483,8 +1515,21 @@
       }
       if (priority) {
         pack._rangeFetchWaiters.unshift(waiter);
+      } else if (ahead) {
+        // #2419: compute-stage payloads (GPU-driven writers whose skipped dispatches zero the
+        // indirect args) queue FIFO behind index reloads and earlier compute fetches only, not
+        // behind hundreds of graphics shader fetches.
+        const waiters = pack._rangeFetchWaiters;
+        let idx = 0;
+        while (idx < waiters.length && waiters[idx] && waiters[idx].ahead === true) {
+          idx += 1;
+        }
+        waiters.splice(idx, 0, waiter);
       } else {
         pack._rangeFetchWaiters.push(waiter);
+      }
+      if (fetchStatsMod) {
+        fetchStatsMod.noteSlotWaiters(fetchStatsMod.getSharedFetchStats(), pack._rangeFetchWaiters.length);
       }
     });
   }
@@ -1532,9 +1577,10 @@
 
   async function withRangeFetchSlotOnPack(pack, fn, opts = null) {
     const priority = Boolean(opts && opts.priority === true);
+    const ahead = Boolean(opts && opts.ahead === true);
     const signal = opts && opts.signal ? opts.signal : null;
     const resetGen = pack._resetGeneration || 0;
-    const waitPromise = pack._acquireRangeFetchSlot(priority, signal);
+    const waitPromise = pack._acquireRangeFetchSlot(priority, signal, ahead);
     if (waitPromise !== null) {
       await waitPromise;
     }
@@ -1580,8 +1626,8 @@
       return this._rangeFetchWaiters.length;
     }
 
-    _acquireRangeFetchSlot(priority = false, signal = null) {
-      return acquireRangeFetchSlotOnPack(this, priority, signal);
+    _acquireRangeFetchSlot(priority = false, signal = null, ahead = false) {
+      return acquireRangeFetchSlotOnPack(this, priority, signal, ahead);
     }
 
     _releaseRangeFetchSlot() {
@@ -2103,6 +2149,7 @@
     const baseDelayMs = pack._rangeRetryDelayMs ?? DEFAULT_RANGE_RETRY_DELAY_MS;
     const customSleep = pack._sleepFn || null;
     const priority = Boolean(opts && opts.priority === true);
+    const ahead = Boolean(opts && opts.ahead === true);
     const signal = pack._fetchInit && pack._fetchInit.signal ? pack._fetchInit.signal : null;
     const lifecycleSignal =
       pack._abortController && pack._abortController.signal ? pack._abortController.signal : null;
@@ -2143,6 +2190,7 @@
       if (lifecycleSignal && lifecycleSignal.aborted) {
         throw createAbortError(lifecycleSignal);
       }
+      const slotWaitStartMs = fetchStatsMod ? fetchStatsMod.nowMs() : 0;
       try {
         return await pack._withRangeFetchSlot(
           () => {
@@ -2157,9 +2205,10 @@
             }
             pack._rangeFetches += 1;
             pack._statsVersion += 1;
-            return fetchRangeChunk(fetcher, pack.url, start, end, pack._fetchInit, rangeOptions);
+            const request = fetchRangeChunk(fetcher, pack.url, start, end, pack._fetchInit, rangeOptions);
+            return fetchStatsMod ? fetchStatsMod.trackHttpRequest(request, slotWaitStartMs) : request;
           },
-          { priority, signal }
+          { priority, ahead, signal }
         );
       } catch (err) {
         if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
@@ -2725,7 +2774,13 @@
           let staleReason = null;
 
           try {
-            chunk = await fetchRangeSpanCompleteOnPack(pack, fetcher, currentStart, currentEnd);
+            chunk = await fetchRangeSpanCompleteOnPack(
+              pack,
+              fetcher,
+              currentStart,
+              currentEnd,
+              currentEntry.stageCode === AHEAD_LANE_STAGE_CODE ? AHEAD_LANE_FETCH_OPTS : null
+            );
           } catch (err) {
             fetchErr = err;
             staleReason = pack._detectErrorStaleReason(err);
@@ -2878,6 +2933,9 @@
     if (!settled) {
       pack._inFlightFetches.set(key, fetchPromise);
       pack._statsVersion += 1;
+    }
+    if (fetchStatsMod) {
+      fetchStatsMod.trackShaderFetch(fetchPromise, staticEntry);
     }
     return fetchPromise;
   }

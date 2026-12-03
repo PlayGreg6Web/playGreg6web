@@ -631,7 +631,42 @@
       }
     };
 
+    // #2419: every 10 s while ranged shaders resolve, log the fetch-path counters
+    // (wgpk_fetch_stats.js) next to the pack semaphore and the worker's ranged queues.
+    const logRangedFetchStats = (processor) => {
+      const statsMod = root && root.PlayGta6WgpkFetchStats;
+      if (!statsMod || typeof processor._logDiagnostic !== 'function') return;
+      const nowMs = statsMod.nowMs();
+      if (nowMs - (processor._rangedFetchStatsLogMs || 0) < 10000) return;
+      processor._rangedFetchStatsLogMs = nowMs;
+      let inFlight = 0;
+      let waiters = 0;
+      let active = 0;
+      let limit = 0;
+      let dedup = 0;
+      const packs = processor.wgslPackCache && processor.wgslPackCache._packs;
+      if (packs && typeof packs.values === 'function') {
+        for (const pack of packs.values()) {
+          if (!pack || pack.mode !== 'ranged') continue;
+          inFlight += pack._inFlightFetches ? pack._inFlightFetches.size : 0;
+          waiters += pack._rangeFetchWaiters ? pack._rangeFetchWaiters.length : 0;
+          active += pack._activeRangeFetches || 0;
+          limit = Math.max(limit, pack._maxConcurrentRangeFetches || 0);
+          dedup += pack._inFlightCoalesced || 0;
+        }
+      }
+      processor._logDiagnostic(
+        'info',
+        `[ranged_fetch] ${statsMod.formatFetchStatsLine(statsMod.summarizeFetchStats(statsMod.getSharedFetchStats()))} ` +
+          `inFlight=${inFlight} active=${active} limit=${limit} waiters=${waiters} dedup=${dedup} ` +
+          `rangedShaders=${processor._inFlightRangedShaders.size} pendingPipes=${processor._pendingRangedPipelines ? processor._pendingRangedPipelines.size : 0} ` +
+          `compileQueue=${(processor._rangedShaderCompileQueue || []).length} lazy=${processor._liveDeferredRangedShaderCount} ` +
+          `frame=${processor.frameCount}`
+      );
+    };
+
     TargetProto.scheduleRangedShaderResolve = function scheduleRangedShaderResolve(processor, id, stage, lookupHashHex, shaderGen, packCache, lookupKey) {
+      logRangedFetchStats(processor);
       const existing = processor._inFlightRangedShaders.get(id);
       if (
         existing &&
@@ -653,6 +688,7 @@
         deviceGeneration,
         packCache,
         promise: null,
+        fetchedAtMs: 0,
       };
       processor._inFlightRangedShaders.set(id, record);
       processor._rangedShaderFetches += 1;
@@ -732,6 +768,10 @@
         processor._shaderModuleGenerations.set(id, ++processor._nextShaderModuleGen);
         processor._invalidatePipelinesReferencingShader(id);
         processor._rangedShaderReady += 1;
+        const statsMod = root && root.PlayGta6WgpkFetchStats;
+        if (statsMod && record.fetchedAtMs > 0) {
+          statsMod.recordMs(statsMod.getSharedFetchStats().compileQueueWait, statsMod.nowMs() - record.fetchedAtMs);
+        }
         if (compiled && compiled.source === 'pack') {
           recordRangedPackHit();
         }
@@ -753,6 +793,9 @@
       const settledPromise = fetchPromise
         .then(
           (rawResult) => {
+            const statsMod = root && root.PlayGta6WgpkFetchStats;
+            record.fetchedAtMs = statsMod ? statsMod.nowMs() : 0;
+            logRangedFetchStats(processor);
             if (!isStillCurrent()) {
               cleanup();
               return null;
