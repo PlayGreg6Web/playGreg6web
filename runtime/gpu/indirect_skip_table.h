@@ -50,6 +50,7 @@ enum class IndirectSkipReason : uint8_t {
     BridgeMeshPrepareFailed,
     BridgeRenderPrepareFailed,
     BridgeComputePrepareFailed,
+    BridgeRtSkipped,          // RT-class dispatch skipped (rt_enabled off, or the arena refused it)
     BridgeNullStorage,        // dispatch with a null writable storage binding (backlog 39)
     Count
 };

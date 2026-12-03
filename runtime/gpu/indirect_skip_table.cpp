@@ -39,6 +39,7 @@ const char* indirect_skip_reason_name(IndirectSkipReason r) {
     case IndirectSkipReason::BridgeMeshPrepareFailed: return "bridge_mesh_prepare_failed";
     case IndirectSkipReason::BridgeRenderPrepareFailed: return "bridge_render_prepare_failed";
     case IndirectSkipReason::BridgeComputePrepareFailed: return "bridge_compute_prepare_failed";
+    case IndirectSkipReason::BridgeRtSkipped: return "bridge_rt_skipped";
     case IndirectSkipReason::BridgeNullStorage: return "bridge_null_storage";
     case IndirectSkipReason::Count: break;
     }

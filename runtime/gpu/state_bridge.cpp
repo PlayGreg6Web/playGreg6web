@@ -9621,9 +9621,11 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     // the commands bind different root constants).
     const auto prepare = [&]() -> bool {
         if (e.kind == IndirectKind::Dispatch) {
+            const uint64_t rt_skipped_before = stats_.rt_skipped;
             prepared_compute_state = prepare_compute_dispatch();
             if (prepared_compute_state == nullptr) {
-                prepare_failure = IndirectSkipReason::BridgeComputePrepareFailed;
+                prepare_failure = stats_.rt_skipped != rt_skipped_before ? IndirectSkipReason::BridgeRtSkipped
+                                                                         : IndirectSkipReason::BridgeComputePrepareFailed;
                 return false;
             }
             if (drop_null_storage_dispatch(prepared_compute_state->pipeline_id_)) {

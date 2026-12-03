@@ -5791,6 +5791,15 @@ void test_rt_off_skips_and_counts() {
     CHECK(list.stats().rt_skipped == 2 && list.stats().rt_dispatches == 0 && list.stats().dispatches == 0);
     CHECK(rig.device->rt_report_json().find("\"rt_off\": 2") != std::string::npos);
     CHECK(rig.reads.empty());
+    // An indirect RT-class dispatch is skipped the same way and names that reason (#2419).
+    bridge::IndirectExecution e;
+    e.kind = bridge::IndirectKind::Dispatch;
+    e.max_count = 1;
+    e.stride = 12;
+    e.args_buffer = 77;
+    CHECK(!list.ExecuteIndirect(e));
+    CHECK(list.last_indirect_skip() == gpu::IndirectSkipReason::BridgeRtSkipped);
+    CHECK(list.stats().rt_skipped == 3 && list.stats().indirect_skipped == 1);
 }
 
 // C2 wiring (rt_residency): plan from the stage's address_sources -> upload -> bind -> dispatch -> fault
