@@ -158,6 +158,13 @@
   const DEFAULT_MAX_BIND_GROUPS = 4;
   const DEFAULT_MAX_VERTEX_BUFFERS = 8;
   const MAX_RENDER_PASS_ATTACHMENTS = 9;
+  // Windows WDDM TDR safety (#2419, #663, Chrome Iter 34): split giant 3D frames (~3,250 tiny
+  // passes / ~9,288 compute dispatches) into bounded sequential queue.submit() chunks at clean
+  // pass boundaries so a single ExecuteCommandLists never crosses the 2-second WDDM TDR limit.
+  const DEFAULT_SUBMIT_CHUNK_MAX_PASSES = 64;
+  const DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES = 128;
+  const DEFAULT_SUBMIT_CHUNK_MAX_DRAWS = 256;
+  const DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS = 128;
   const SKIP_TELEMETRY_SANITIZE_OPTS = Object.freeze({ skipTelemetry: true });
 
   const COMBINED_DEPTH_STENCIL_FORMATS = new Set([
@@ -2226,6 +2233,9 @@
       this._passCompatPendingSkips = 0;
       this._passAliasResolutions = 0;
       this._crossDrawPassSplits = 0;
+      this._midFrameSubmitChunks = 0;
+      this._computePassChunkSplits = 0;
+      this._scratchSavedChunkBgs = [null, null, null, null];
       this._bglMismatchDispatchSkips = 0;
       this._bglMismatchDrawSkips = 0;
       this._explicitBgRebinds = 0;
@@ -2745,6 +2755,8 @@
         passCompatPendingSkips: this._passCompatPendingSkips,
         passAliasResolutions: this._passAliasResolutions,
         crossDrawPassSplits: this._crossDrawPassSplits,
+        midFrameSubmitChunks: this._midFrameSubmitChunks,
+        computePassChunkSplits: this._computePassChunkSplits,
         bglMismatchDispatchSkips: this._bglMismatchDispatchSkips,
         bglMismatchDrawSkips: this._bglMismatchDrawSkips,
         explicitBgRebinds: this._explicitBgRebinds,
@@ -6174,6 +6186,9 @@
         this._computePassHasPipeline = false;
         ps.computePassHasPipeline = false;
         this._flushPendingPostPassMerges(processor);
+        ps.activeComputePassDispatches = 0;
+        ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
+        this._maybeFlushSubmitChunkAtPassBoundary(processor);
       }
       let aliasRes = null;
       try {
@@ -6341,6 +6356,9 @@
         this._computePassHasPipeline = false;
         ps.computePassHasPipeline = false;
         this._flushPendingPostPassMerges(processor);
+        ps.activeComputePassDispatches = 0;
+        ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
+        this._maybeFlushSubmitChunkAtPassBoundary(processor);
       }
       try {
         ps.encoder.copyBufferToBuffer(indirectBuf, indirectOffset, scratchBuf, 0, INDIRECT_DISPATCH_BYTES);
@@ -6380,6 +6398,182 @@
       out.buffer = scratchBuf;
       out.offset = 0;
       return out;
+    }
+
+    // Flush the open GPUCommandEncoder as a bounded mid-frame queue.submit() chunk at a clean
+    // pass boundary (ps.activePass === null) to prevent Windows WDDM 2-second TDR hangs on
+    // heavy 3D frames with thousands of passes/dispatches (100% lossless FIFO queue order).
+    _maybeFlushSubmitChunkAtPassBoundary(processor) {
+      const ps = processor && processor._presentState;
+      if (
+        !ps ||
+        ps.allowMidFrameSubmitSplit !== true ||
+        !ps.encoder ||
+        ps.activePass !== null ||
+        processor._deviceLost === true ||
+        processor._destroyed === true
+      ) {
+        return false;
+      }
+      const device = processor.device;
+      if (
+        !device ||
+        typeof device.createCommandEncoder !== 'function' ||
+        !device.queue ||
+        typeof device.queue.submit !== 'function'
+      ) {
+        return false;
+      }
+      const maxPasses =
+        typeof processor._submitChunkMaxPasses === 'number'
+          ? processor._submitChunkMaxPasses
+          : DEFAULT_SUBMIT_CHUNK_MAX_PASSES;
+      const maxDispatches =
+        typeof processor._submitChunkMaxDispatches === 'number'
+          ? processor._submitChunkMaxDispatches
+          : DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES;
+      const maxDraws =
+        typeof processor._submitChunkMaxDraws === 'number'
+          ? processor._submitChunkMaxDraws
+          : DEFAULT_SUBMIT_CHUNK_MAX_DRAWS;
+      const hitPasses = maxPasses > 0 && (ps.chunkPassCount || 0) >= maxPasses;
+      const hitDispatches = maxDispatches > 0 && (ps.chunkDispatchCount || 0) >= maxDispatches;
+      const hitDraws = maxDraws > 0 && (ps.chunkDrawCount || 0) >= maxDraws;
+      if (!hitPasses && !hitDispatches && !hitDraws) {
+        return false;
+      }
+
+      if (
+        processor.uniformRing &&
+        !processor.uniformRing._destroyed &&
+        typeof processor.uniformRing.flush === 'function'
+      ) {
+        processor.uniformRing.flush();
+      }
+      if (
+        processor.stagingPool &&
+        !processor.stagingPool._destroyed &&
+        typeof processor.stagingPool.prepareSubmit === 'function'
+      ) {
+        processor.stagingPool.prepareSubmit();
+      }
+
+      let chunkCb = null;
+      try {
+        chunkCb = ps.encoder.finish();
+      } catch (err) {
+        processor._notePresentSubmitFailure(err);
+      }
+      if (chunkCb !== null) {
+        try {
+          device.queue.submit([chunkCb]);
+          this._midFrameSubmitChunks += 1;
+        } catch (err) {
+          processor._notePresentSubmitFailure(err);
+        }
+      }
+      let nextEncoder = null;
+      try {
+        nextEncoder = device.createCommandEncoder();
+      } catch (err) {
+        processor._notePresentSubmitFailure(err);
+      }
+      ps.encoder = nextEncoder;
+      if (processor._passControl) {
+        processor._passControl.encoder = nextEncoder;
+      }
+      ps.chunkPassCount = 0;
+      ps.chunkDispatchCount = 0;
+      ps.chunkDrawCount = 0;
+      return nextEncoder !== null;
+    }
+
+    // Split overly long compute passes (> DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS dispatches) so
+    // a mid-frame submit cut can fall inside a monolithic compute pass (parity with native #2627).
+    _noteComputeDispatchAndMaybeSplitPass(processor, rsExt) {
+      const ps = processor && processor._presentState;
+      if (!ps) return false;
+      ps.chunkDispatchCount = (ps.chunkDispatchCount || 0) + 1;
+      ps.activeComputePassDispatches = (ps.activeComputePassDispatches || 0) + 1;
+      if (
+        ps.allowMidFrameSubmitSplit !== true ||
+        !ps.activePass ||
+        ps.activePassKind !== 'compute' ||
+        !ps.encoder
+      ) {
+        return false;
+      }
+      const maxPerPass =
+        typeof processor._maxDispatchesPerComputePass === 'number'
+          ? processor._maxDispatchesPerComputePass
+          : DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS;
+      if (maxPerPass <= 0 || ps.activeComputePassDispatches < maxPerPass) {
+        return false;
+      }
+      const savedPipe = ps.activeComputePipeline;
+      const savedPipeId = ps.activeComputePipelineId;
+      const savedHadPipe = Boolean(this._computePassHasPipeline && ps.computePassHasPipeline && savedPipe);
+      const activePassBgs =
+        processor._activePassState && Array.isArray(processor._activePassState.bindGroups)
+          ? processor._activePassState.bindGroups
+          : null;
+      const savedBgs = this._scratchSavedChunkBgs;
+      for (let g = 0; g < 4; g += 1) {
+        savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
+      }
+      try {
+        ps.activePass.end();
+      } catch (err) {
+        processor._recordOpValidationError('EndComputePass', err);
+      }
+      ps.activePass = null;
+      ps.activePassKind = null;
+      ps.activeRenderPassDesc = null;
+      ps.activeRenderPassIsSwapchain = false;
+      ps.passHasAppliedAliasRemap = false;
+      clearActiveRenderPassAttachments(ps);
+      clearRenderPassReloadScratch(ps);
+      clearRenderPassUsageTracking(ps);
+      clearDeferredRenderBindGroups(ps);
+      this._computePassHasPipeline = false;
+      ps.computePassHasPipeline = false;
+      this._flushPendingPostPassMerges(processor);
+      ps.activeComputePassDispatches = 0;
+      ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
+      this._maybeFlushSubmitChunkAtPassBoundary(processor);
+      if (!ps.encoder) {
+        for (let g = 0; g < 4; g += 1) savedBgs[g] = null;
+        processor._resetActivePassState();
+        return false;
+      }
+      const newPass = ps.encoder.beginComputePass();
+      if (!newPass) {
+        for (let g = 0; g < 4; g += 1) savedBgs[g] = null;
+        processor._resetActivePassState();
+        return false;
+      }
+      ps.activePass = newPass;
+      ps.activePassKind = 'compute';
+      processor._resetActivePassState();
+      if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
+        try {
+          processor._passSetPipeline(newPass, savedPipe);
+          ps.activeComputePipelineId = savedPipeId;
+          ps.activeComputePipeline = savedPipe;
+          this._computePassHasPipeline = true;
+          ps.computePassHasPipeline = true;
+        } catch (err) {
+          this._computePassHasPipeline = false;
+          ps.computePassHasPipeline = false;
+          processor._recordOpValidationError('SetComputePipeline', err);
+        }
+      }
+      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, null, savedPipeId);
+      for (let g = 0; g < 4; g += 1) {
+        savedBgs[g] = null;
+      }
+      this._computePassChunkSplits += 1;
+      return true;
     }
 
     _hasCrossDrawRenderPassConflict(processor, descs) {
@@ -6703,6 +6897,8 @@
         ps.activePass = null;
         ps.activePassKind = null;
         this._flushPendingPostPassMerges(processor);
+        ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
+        this._maybeFlushSubmitChunkAtPassBoundary(processor);
       }
       clearRenderPassUsageTracking(ps);
       ps.passHasAppliedAliasRemap = false;
@@ -7064,6 +7260,9 @@
             }
           }
         }
+        ps.activeComputePassDispatches = 0;
+        ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
+        this._maybeFlushSubmitChunkAtPassBoundary(processor);
       }
     }
 
@@ -7931,6 +8130,9 @@
       }
       processor._drawCallCount += 1;
       processor._frameDrawsThisFrame += 1;
+      if (ps) {
+        ps.chunkDrawCount = (ps.chunkDrawCount || 0) + 1;
+      }
       if (ps.specializedActiveKey === null && activePipelineId !== null) {
         this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
       }
@@ -8257,6 +8459,11 @@
       ps.renderPassOpened = readbackOnly || processor._earlyFlushedThisFrame === true;
       ps.renderPassIdx = 0;
       ps.computePassIdx = 0;
+      ps.chunkPassCount = 0;
+      ps.chunkDispatchCount = 0;
+      ps.chunkDrawCount = 0;
+      ps.activeComputePassDispatches = 0;
+      ps.allowMidFrameSubmitSplit = true;
       ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
       ps.activePipelineId = null;
       ps.activePipeline = null;
@@ -8615,6 +8822,7 @@
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
               processor._computeDispatchCount += 1;
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+              this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchCompute', err);
             }
@@ -8728,6 +8936,7 @@
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+              this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchIndirect', err);
             }
@@ -8803,7 +9012,11 @@
         }
       }
 
+      ps.allowMidFrameSubmitSplit = false;
       processor._endPresentActivePass();
+      if (ps.encoder) {
+        encoder = ps.encoder;
+      }
       if (!ps.renderPassOpened && !readbackOnly) {
         try {
           processor._ensurePresentRenderPass();
@@ -9211,6 +9424,7 @@
       }
 
       } finally {
+        ps.allowMidFrameSubmitSplit = false;
         // Release per-frame GPU object references held by presentState / passControl even on error.
         if (ps.activePass || ps.activePassKind !== null) {
           processor._endPresentActivePass();
@@ -9852,6 +10066,11 @@
           ps.renderPassOpened = false;
           ps.renderPassIdx = 0;
           ps.computePassIdx = 0;
+          ps.chunkPassCount = 0;
+          ps.chunkDispatchCount = 0;
+          ps.chunkDrawCount = 0;
+          ps.activeComputePassDispatches = 0;
+          ps.allowMidFrameSubmitSplit = true;
           ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
           ps.activePipelineId = null;
           ps.activePipeline = null;
@@ -10071,6 +10290,7 @@
                   pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
                   processor._computeDispatchCount += 1;
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
+                  this._noteComputeDispatchAndMaybeSplitPass(processor, renderStateExt);
                 } catch (err) {
                   processor._recordOpValidationError('DispatchCompute', err);
                 }
@@ -10161,6 +10381,7 @@
                   pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
                   processor._computeDispatchCount += 1;
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
+                  this._noteComputeDispatchAndMaybeSplitPass(processor, renderStateExt);
                 } catch (err) {
                   processor._recordOpValidationError('DispatchIndirect', err);
                 }
@@ -10668,15 +10889,17 @@
             }
           }
 
+          ps.allowMidFrameSubmitSplit = false;
           processor._endPresentActivePass();
+          const finalEncoder = ps.encoder || encoder;
           passControl.encoder = null;
           ps.encoder = null;
 
           let timerResolved = false;
           if (ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
-            timerResolved = Boolean(processor.passTimer.resolveFrame(encoder));
+            timerResolved = Boolean(processor.passTimer.resolveFrame(finalEncoder));
           }
-          const cb = encoder.finish();
+          const cb = finalEncoder ? finalEncoder.finish() : null;
           if (cb && processor.device.queue && typeof processor.device.queue.submit === 'function') {
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
             processor.device.queue.submit([cb]);
@@ -10716,6 +10939,9 @@
         } finally {
           const ps = processor._presentState;
           const passControl = processor._passControl;
+          if (ps) {
+            ps.allowMidFrameSubmitSplit = false;
+          }
           if (ps && (ps.activePass || ps.activePassKind !== null)) {
             processor._endPresentActivePass();
           } else {
