@@ -7726,22 +7726,32 @@
     _promotePendingAsyncPipeline(processor, pipelineId, kind) {
       const targetKind = kind === 'compute' ? 'compute' : 'render';
       // If the pipeline is still waiting in _pendingRangedPipelines for its ranged shader module(s)
-      // to compile, record demand promotion so: (a) its shader jumps ahead in _rangedShaderCompileQueue,
-      // and (b) onRangedShaderSettled immediately promotes the newly-enqueued AsyncPipelineCache job
-      // to DEMAND instead of letting actively-dispatched 3D compute pipelines starve behind renders.
-      const pendingRec =
-        processor && processor._pendingRangedPipelines
-          ? processor._pendingRangedPipelines.get(pipelineId) || null
-          : null;
-      if (pendingRec && pendingRec.promotedDemand !== true) {
-        pendingRec.promotedDemand = true;
-        const q = processor._rangedShaderCompileQueue;
-        const sids = pendingRec.shaderIds;
-        if (Array.isArray(q) && q.length > 0 && Array.isArray(sids) && sids.length > 0) {
-          for (let i = 0; i < q.length; i += 1) {
-            const job = q[i];
-            if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
-              job.demandPromoted = true;
+      // to fetch/compile (including lazy compile-on-first-use pipelines), promote it so:
+      // (a) any parked lazyRanged shaders start fetching immediately,
+      // (b) any queued ranged shader compile jobs jump ahead in _rangedShaderCompileQueue, and
+      // (c) if all shaders are already resolved (or once they settle), the pipeline materializes
+      //     and promotes its AsyncPipelineCache job to DEMAND immediately.
+      if (
+        processor &&
+        processor._resourceOps &&
+        typeof processor._resourceOps.promotePendingRangedPipeline === 'function'
+      ) {
+        processor._resourceOps.promotePendingRangedPipeline(processor, pipelineId);
+      } else {
+        const pendingRec =
+          processor && processor._pendingRangedPipelines
+            ? processor._pendingRangedPipelines.get(pipelineId) || null
+            : null;
+        if (pendingRec && pendingRec.promotedDemand !== true) {
+          pendingRec.promotedDemand = true;
+          const q = processor._rangedShaderCompileQueue;
+          const sids = pendingRec.shaderIds;
+          if (Array.isArray(q) && q.length > 0 && Array.isArray(sids) && sids.length > 0) {
+            for (let i = 0; i < q.length; i += 1) {
+              const job = q[i];
+              if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
+                job.demandPromoted = true;
+              }
             }
           }
         }

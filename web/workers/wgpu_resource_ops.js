@@ -213,6 +213,7 @@
   const DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS = 16;
   const DEFAULT_STALLED_PIPELINE_CAPACITY_YIELD_MS = 32;
   const DEFAULT_MAX_PENDING_RANGED_PIPELINES = 2048;
+  const DEFAULT_COMPILE_ON_FIRST_USE_MAX_PENDING_RANGED_PIPELINES = 8192;
   const DEFAULT_HEAVY_SHADER_YIELD_BYTES = 64 * 1024;
   const DEFAULT_HEAVY_SHADER_YIELD_MS = 4;
   const DEFAULT_SLOW_SHADER_COMPILE_YIELD_THRESHOLD_MS = 8;
@@ -5017,7 +5018,116 @@
       return raw.slice();
     }
 
+    _isCompileOnFirstUse(processor) {
+      return Boolean(
+        processor &&
+          processor.asyncPipelineCache &&
+          processor.asyncPipelineCache._compileOnFirstUse === true
+      );
+    }
+
+    _materializePendingRangedPipeline(processor, rec) {
+      const view = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);
+      if (rec.opcode === OPCODES.CREATE_RENDER_PIPELINE) {
+        processor._handleCreateRenderPipeline(view, 0);
+      } else if (rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE) {
+        processor._handleCreateComputePipeline(view, 0);
+      } else if (
+        rec.opcode === OPCODES.CREATE_RENDER_PIPELINE2 ||
+        rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE2
+      ) {
+        processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
+      }
+      if (rec.promotedDemand === true && processor.asyncPipelineCache) {
+        const targetKind =
+          rec.kind === 'compute' || rec.kind === 'compute2' ? 'compute' : 'render';
+        if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
+          processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
+        } else if (typeof processor.asyncPipelineCache.promote === 'function') {
+          processor.asyncPipelineCache.promote(rec.id, 'critical', targetKind);
+        }
+      }
+    }
+
+    promotePendingRangedPipeline(processor, pipelineId) {
+      const pendingMap = processor && processor._pendingRangedPipelines;
+      if (!pendingMap) {
+        return false;
+      }
+      const rec = pendingMap.get(pipelineId) || null;
+      if (!rec) {
+        return false;
+      }
+      if (rec.deviceGeneration !== processor._deviceGeneration) {
+        pendingMap.delete(pipelineId);
+        return false;
+      }
+      const firstPromotion = rec.promotedDemand !== true;
+      rec.promotedDemand = true;
+      const sids = rec.shaderIds;
+      if (Array.isArray(sids) && sids.length > 0) {
+        if (processor.shaderModules && typeof processor._triggerLazyRangedShaderResolve === 'function') {
+          for (let i = 0; i < sids.length; i += 1) {
+            const sid = sids[i];
+            const entry = processor.shaderModules.get(sid);
+            if (entry && entry.lazyRanged) {
+              processor._triggerLazyRangedShaderResolve(sid, entry);
+            }
+          }
+        }
+        if (firstPromotion) {
+          const q = processor._rangedShaderCompileQueue;
+          if (Array.isArray(q) && q.length > 0) {
+            for (let i = 0; i < q.length; i += 1) {
+              const job = q[i];
+              if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
+                job.demandPromoted = true;
+              }
+            }
+          }
+        }
+      }
+      if (
+        this._isCompileOnFirstUse(processor) &&
+        !processor._destroyed &&
+        !processor._deviceLost &&
+        !processor._deviceRecovering &&
+        processor.device &&
+        Array.isArray(sids) &&
+        sids.length > 0
+      ) {
+        let stillPending = false;
+        let allShadersReady = true;
+        let anyShaderFailed = false;
+        for (let i = 0; i < sids.length; i += 1) {
+          const sid = sids[i];
+          if (processor._isRangedShaderPending(sid)) {
+            stillPending = true;
+            allShadersReady = false;
+            break;
+          }
+          const entry = processor.shaderModules ? processor.shaderModules.get(sid) : null;
+          if (!entry || entry.pendingRanged || entry.lazyRanged) {
+            allShadersReady = false;
+          } else if (entry.rangedFailed || entry.oversizedRejected) {
+            allShadersReady = false;
+            anyShaderFailed = true;
+          }
+        }
+        if (!stillPending) {
+          if (allShadersReady) {
+            pendingMap.delete(pipelineId);
+            this._materializePendingRangedPipeline(processor, rec);
+          } else if (anyShaderFailed) {
+            pendingMap.delete(pipelineId);
+          }
+        }
+      }
+      return firstPromotion;
+    }
+
     registerPendingRangedPipeline(processor, id, kind, opcode, shaderIds, view, payloadOffset, payloadBytes) {
+      const deferUntilFirstUse = this._isCompileOnFirstUse(processor);
       const uniqueShaderIds = [];
       let anyPending = false;
       let deferredOnly = false;
@@ -5030,7 +5140,7 @@
           uniqueShaderIds.push(sid);
         }
         const entry = processor.shaderModules.get(sid);
-        if (entry && entry.lazyRanged) {
+        if (entry && entry.lazyRanged && !deferUntilFirstUse) {
           processor._triggerLazyRangedShaderResolve(sid, entry);
         }
         const sidPending = processor._isRangedShaderPending(sid);
@@ -5048,9 +5158,14 @@
         processor._pendingRangedPipelines.delete(id);
         return { pending: false, deferredOnly: false };
       }
+      const maxPending =
+        deferUntilFirstUse &&
+        processor._maxPendingRangedPipelines === DEFAULT_MAX_PENDING_RANGED_PIPELINES
+          ? DEFAULT_COMPILE_ON_FIRST_USE_MAX_PENDING_RANGED_PIPELINES
+          : processor._maxPendingRangedPipelines;
       if (
         !processor._pendingRangedPipelines.has(id) &&
-        processor._pendingRangedPipelines.size >= processor._maxPendingRangedPipelines
+        processor._pendingRangedPipelines.size >= maxPending
       ) {
         const oldestId = processor._pendingRangedPipelines.keys().next().value;
         if (oldestId !== undefined) {
@@ -5077,6 +5192,7 @@
       if (processor._pendingRangedPipelines.size === 0) {
         return;
       }
+      const deferUntilFirstUse = this._isCompileOnFirstUse(processor);
       const readyToBuild = [];
       for (const [pipeId, rec] of processor._pendingRangedPipelines.entries()) {
         if (!rec || rec.deviceGeneration !== processor._deviceGeneration) {
@@ -5088,6 +5204,9 @@
         }
         if (succeeded) {
           rec.hadReadyShader = true;
+        }
+        if (deferUntilFirstUse && rec.promotedDemand !== true) {
+          continue;
         }
         let stillPending = false;
         for (let i = 0; i < rec.shaderIds.length; i += 1) {
@@ -5140,26 +5259,7 @@
           }
           continue;
         }
-        const view = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);
-        if (rec.opcode === OPCODES.CREATE_RENDER_PIPELINE) {
-          processor._handleCreateRenderPipeline(view, 0);
-        } else if (rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE) {
-          processor._handleCreateComputePipeline(view, 0);
-        } else if (
-          rec.opcode === OPCODES.CREATE_RENDER_PIPELINE2 ||
-          rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE2
-        ) {
-          processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
-        }
-        if (rec.promotedDemand === true && processor.asyncPipelineCache) {
-          const targetKind =
-            rec.kind === 'compute' || rec.kind === 'compute2' ? 'compute' : 'render';
-          if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
-            processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
-          } else if (typeof processor.asyncPipelineCache.promote === 'function') {
-            processor.asyncPipelineCache.promote(rec.id, 'critical', targetKind);
-          }
-        }
+        this._materializePendingRangedPipeline(processor, rec);
       }
     }
 
@@ -5604,8 +5704,14 @@
           processor._liveDeferredRangedShaderCount += 1;
           processor.shaderModules.set(id, entry);
           if (processor._pendingRangedPipelines.size > 0) {
+            const deferUntilFirstUse = this._isCompileOnFirstUse(processor);
             for (const rec of processor._pendingRangedPipelines.values()) {
-              if (rec && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(id)) {
+              if (
+                rec &&
+                (!deferUntilFirstUse || rec.promotedDemand === true) &&
+                Array.isArray(rec.shaderIds) &&
+                rec.shaderIds.includes(id)
+              ) {
                 processor._triggerLazyRangedShaderResolve(id, entry);
                 break;
               }

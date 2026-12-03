@@ -23,6 +23,7 @@
   const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
   const DEFAULT_COMPUTE_STARVATION_MS = 500;
   const DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES = 1;
+  const DEFAULT_BROWSER_DEMAND_MAX_CONCURRENT_ASYNC_PIPELINES = 2;
   const DEFAULT_BROWSER_MAX_SPECULATIVE_CONCURRENT = 1;
   const DEFAULT_BROWSER_INTER_COMPILE_YIELD_MS = 4;
   const DEFAULT_BROWSER_SLOW_COMPILE_YIELD_MS = 96;
@@ -1163,6 +1164,26 @@
   }
 
   /**
+   * Resolve default browser DEMAND async pipeline concurrency when `compileOnFirstUse` is active
+   * (zero speculative compiles contending for Dawn's GPU process): keep low-RAM (<= 4 GiB) or
+   * low-core (<= 4 logical cores) hosts at 1, and allow 2 concurrent DEMAND compiles on desktop
+   * hardware so actively-drawn render and compute PSOs compile side-by-side while mega shaders
+   * remain strictly serialized inside AsyncPipelineCache.
+   */
+  function resolveBrowserDemandCompileCap(options) {
+    const opts = options && typeof options === 'object' ? options : null;
+    const mem = readRuntimeDeviceMemoryGiB(opts);
+    const cores = readRuntimeHardwareConcurrency(opts);
+    if (
+      (mem !== null && mem <= RAM_LOW_GIB_THRESHOLD) ||
+      (cores !== null && cores <= LOW_HARDWARE_CONCURRENCY_THRESHOLD)
+    ) {
+      return DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES;
+    }
+    return DEFAULT_BROWSER_DEMAND_MAX_CONCURRENT_ASYNC_PIPELINES;
+  }
+
+  /**
    * Apply browser-worker inter-compile macrotask pacing and speculative concurrency defaults
    * onto `asyncCacheOpts` so 3D shader bursts leave Chrome's GPU process clean breathing windows
    * to drain Present and mapAsync readbacks (preventing title watchdog 0x142215c40 traps) while
@@ -1180,9 +1201,28 @@
           opts.maxConcurrentPipelineCompiles !== undefined ||
           opts.maxConcurrent !== undefined)
     );
+    const hasExplicitSpeculativePositive = Boolean(
+      opts &&
+        typeof opts.maxSpeculativeConcurrent === 'number' &&
+        Number.isFinite(opts.maxSpeculativeConcurrent) &&
+        opts.maxSpeculativeConcurrent > 0
+    );
+    let compileOnFirstUse;
+    if (opts && opts.compileOnFirstUse !== undefined) {
+      compileOnFirstUse = Boolean(opts.compileOnFirstUse);
+      asyncCacheOpts.compileOnFirstUse = compileOnFirstUse;
+    } else if (isBrowser && !hasExplicitSpeculativePositive) {
+      compileOnFirstUse = true;
+      asyncCacheOpts.compileOnFirstUse = true;
+    } else {
+      compileOnFirstUse = false;
+    }
     if (isBrowser && !hasExplicitConcurrency) {
-      asyncCacheOpts.maxConcurrentCompiles = DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES;
-      asyncCacheOpts.maxConcurrent = DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES;
+      const browserCap = compileOnFirstUse
+        ? resolveBrowserDemandCompileCap(opts)
+        : DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES;
+      asyncCacheOpts.maxConcurrentCompiles = browserCap;
+      asyncCacheOpts.maxConcurrent = browserCap;
     }
     if (opts && opts.maxSpeculativeConcurrent !== undefined) {
       asyncCacheOpts.maxSpeculativeConcurrent = opts.maxSpeculativeConcurrent;
@@ -1268,11 +1308,14 @@
     RAM_32GIB_CAP,
     RAM_HIGH_CAP,
     DEFAULT_UNKNOWN_RAM_COMPILE_CAP,
+    DEFAULT_BROWSER_MAX_CONCURRENT_ASYNC_PIPELINES,
+    DEFAULT_BROWSER_DEMAND_MAX_CONCURRENT_ASYNC_PIPELINES,
     DEFAULT_MAX_QUEUE_SIZE,
     MAX_HARD_CONCURRENT,
     DEFAULT_MAX_FORCED_HEADROOM,
     GATE_PRIORITY,
     resolveDefaultCompileCap,
+    resolveBrowserDemandCompileCap,
     resolveCompileCapPolicy,
     resolveWorkerCompileCap,
     buildPipelineCacheInitOptions,

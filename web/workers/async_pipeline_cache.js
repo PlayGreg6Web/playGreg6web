@@ -824,6 +824,7 @@ class AsyncPipelineCache {
     computeStarvationMs,
     megaShaderWgslBytes,
     maxSpeculativeConcurrent,
+    compileOnFirstUse = false,
     interCompileYieldMs,
     slowCompileYieldMs,
     slowCompileThresholdMs,
@@ -875,6 +876,7 @@ class AsyncPipelineCache {
     this._computeStarvationMs = normalizeComputeStarvationMs(computeStarvationMs);
     this.megaShaderWgslBytes = normalizeMegaShaderWgslBytes(megaShaderWgslBytes);
     this._maxSpeculativeConcurrent = normalizeMaxSpeculativeConcurrent(maxSpeculativeConcurrent);
+    this._compileOnFirstUse = compileOnFirstUse === true;
     this._interCompileYieldMs = normalizePacingMs(interCompileYieldMs, 0);
     this._slowCompileYieldMs = normalizePacingMs(slowCompileYieldMs, 0);
     this._slowCompileThresholdMs = normalizePacingMs(slowCompileThresholdMs, 100);
@@ -1369,6 +1371,7 @@ class AsyncPipelineCache {
   /** @returns {boolean} whether the active compile slots are currently full. */
   isAtCapacity() {
     return (
+      this._compileOnFirstUse ||
       this._inFlight >= this._concurrencyLimit ||
       this._megaInFlight > 0 ||
       this._speculativeInFlight >= this._maxSpeculativeConcurrent ||
@@ -1632,6 +1635,7 @@ class AsyncPipelineCache {
       megaShaderCompiles: { value: this._megaShaderCompiles, enumerable: false, configurable: true },
       maxSpeculativeConcurrent: { value: this._maxSpeculativeConcurrent, enumerable: false, configurable: true },
       speculativeInFlight: { value: this._speculativeInFlight, enumerable: false, configurable: true },
+      compileOnFirstUse: { value: this._compileOnFirstUse, enumerable: false, configurable: true },
       interCompileYieldMs: { value: this._interCompileYieldMs, enumerable: false, configurable: true },
       interCompileYields: { value: this._interCompileYields, enumerable: false, configurable: true },
       externalDeferYields: { value: this._externalDeferYields, enumerable: false, configurable: true },
@@ -1693,6 +1697,7 @@ class AsyncPipelineCache {
       megaShaderCompiles: this._megaShaderCompiles,
       maxSpeculativeConcurrent: this._maxSpeculativeConcurrent,
       speculativeInFlight: this._speculativeInFlight,
+      compileOnFirstUse: this._compileOnFirstUse,
       interCompileYieldMs: this._interCompileYieldMs,
       interCompileYields: this._interCompileYields,
       externalDeferYields: this._externalDeferYields,
@@ -2409,7 +2414,7 @@ class AsyncPipelineCache {
     const heap = this._queue;
     if (heap.length === 0) return null;
 
-    if (this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
+    if (this._compileOnFirstUse || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
       if (this._inFlight > 0 && top && isCriticalMegaJob(top) && this._queuedDemandNonMegaCount <= 0) {
@@ -3384,7 +3389,11 @@ class AsyncPipelineCache {
   }
 
   _isIdle() {
-    return this._inFlight === 0 && this._queue.length === 0;
+    if (this._inFlight !== 0) return false;
+    if (this._compileOnFirstUse) {
+      return this._queuedDemandCount === 0;
+    }
+    return this._queue.length === 0;
   }
 
   _checkIdle() {
