@@ -351,7 +351,7 @@ function createMockDevice(opts = {}) {
 test('Wave-5 #1: enableShadowBufferReplay=false skips WriteBuffer shadow copies while replaying creation packets & >512 bind groups across device.lost with 0 unknown bind group errors', async () => {
   assert.equal(REPLAY_LOG_MAX_ENTRIES, 262144);
   assert.equal(REPLAY_LOG_MAX_BYTES, 64 * 1024 * 1024);
-  assert.equal(REPLAY_LOG_MAX_BIND_GROUPS, 16384);
+  assert.equal(REPLAY_LOG_MAX_BIND_GROUPS, 65536);
 
   // 1a. Standalone WgpuCommandProcessor defaults to shadowBufferReplayEnabled = true for unit tests.
   const standaloneEnv = createMockDevice();
@@ -442,7 +442,7 @@ test('Wave-5 #1: enableShadowBufferReplay=false skips WriteBuffer shadow copies 
   const replayBefore = proc.getResourceReplayStats();
   assert.equal(replayBefore.shadowBufferCount, 0, 'WriteBuffer shadow copy must be skipped when enableShadowBufferReplay=false');
   assert.equal(replayBefore.shadowBufferBytes, 0);
-  assert.equal(replayBefore.replayBindGroupEvictions, 0, '700 bind groups must fit well under 16384 cap');
+  assert.equal(replayBefore.replayBindGroupEvictions, 0, '700 bind groups must fit well under 65536 cap');
 
   // Trigger device.lost and wait for async chunked replay recovery to finish.
   dev1Env.device.lose({ reason: 'unknown', message: 'NVIDIA Turing TDR reset' });

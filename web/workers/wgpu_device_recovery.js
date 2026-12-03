@@ -45,13 +45,14 @@
   const REPLAY_SHADOW_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
   const REPLAY_LOG_MAX_ENTRIES = 262144;
   const REPLAY_LOG_MAX_BYTES = 64 * 1024 * 1024;
-  const REPLAY_LOG_MAX_BIND_GROUPS = 16384;
+  const REPLAY_LOG_MAX_BIND_GROUPS = 65536;
   const BALANCED_REPLAY_LOG_MAX_ENTRIES = 196608;
   const BALANCED_REPLAY_LOG_MAX_BYTES = 48 * 1024 * 1024;
   const BALANCED_REPLAY_LOG_MAX_BIND_GROUPS = 12288;
   const LOW_RAM_REPLAY_LOG_MAX_ENTRIES = 131072;
   const LOW_RAM_REPLAY_LOG_MAX_BYTES = 32 * 1024 * 1024;
   const LOW_RAM_REPLAY_LOG_MAX_BIND_GROUPS = 8192;
+  const REPLAY_BG_EVICT_SCAN_LIMIT = 16;
   const REPLAY_ASYNC_CHUNK_SIZE = 24;
   const REPLAY_PHASE_COUNT = 5;
 
@@ -1806,53 +1807,133 @@
     }
 
     evictOldestReplayBindGroup(processor) {
-      while (processor._replayBindGroupKeys.size > 0) {
-        const first = processor._replayBindGroupKeys.entries().next();
-        if (first.done) {
-          return false;
-        }
-        const [oldestId, oldestKey] = first.value;
-        processor._replayBindGroupKeys.delete(oldestId);
-        if (processor._replayBindGroupTailId === oldestId) {
-          processor._replayBindGroupTailId = undefined;
-        }
-        unlinkReplayBindGroupDeps(processor, oldestId);
-        removeReplayIdIndex(processor, oldestId, oldestKey);
-        if (
-          processor._bindGroupBudget &&
-          typeof processor._bindGroupBudget.forgetEvicted === 'function' &&
-          !(
-            typeof processor._bindGroupBudget.hasPrunedRebuildDescriptor === 'function' &&
-            processor._bindGroupBudget.hasPrunedRebuildDescriptor(oldestId)
-          )
-        ) {
-          processor._bindGroupBudget.forgetEvicted(oldestId);
-        }
-        const evicted = processor._replayLog.get(oldestKey);
-        if (evicted) {
-          processor._replayLog.delete(oldestKey);
-          const evictedBytes = evicted.payload.byteLength;
-          processor._replayLogBytes = Math.max(0, processor._replayLogBytes - evictedBytes);
-          processor._replayBindGroupBytes = Math.max(
-            0,
-            (processor._replayBindGroupBytes || 0) - evictedBytes
-          );
-          processor._replayBindGroupEvictions += 1;
-          if (processor._replayAsyncActive && !processor._replayingResources) {
-            processor._replayAsyncDeltaKeys.delete(oldestKey);
+      const bgKeys = processor._replayBindGroupKeys;
+      if (!bgKeys || bgKeys.size === 0) {
+        return false;
+      }
+      const budget = processor._bindGroupBudget || null;
+      const hasIsEvicted = Boolean(
+        budget && !budget.destroyed && typeof budget.isEvicted === 'function'
+      );
+      const hasWasEvicted = Boolean(
+        !hasIsEvicted && budget && !budget.destroyed && typeof budget.wasEvicted === 'function'
+      );
+      const canCheckEvicted = hasIsEvicted || hasWasEvicted;
+      const hasTemplateCheck = Boolean(
+        budget && typeof budget.hasPrunedRebuildDescriptor === 'function'
+      );
+      const hasLastUseCheck = Boolean(
+        budget && !budget.destroyed && typeof budget.getLastUseFrame === 'function'
+      );
+      const currentFrame = typeof processor.frameCount === 'number' ? processor.frameCount : 0;
+
+      let victimId = undefined;
+      let victimKey = undefined;
+      let victimEntry = null;
+      let victimTier = 4;
+      let scanned = 0;
+
+      for (const [candId, candKey] of bgKeys) {
+        const entry = processor._replayLog.get(candKey);
+        if (!entry) {
+          bgKeys.delete(candId);
+          if (processor._replayBindGroupTailId === candId) {
+            processor._replayBindGroupTailId = undefined;
           }
-          if (processor._replayBindGroupEvictions >= processor._replayEvictionWarnNext) {
-            processor._replayEvictionWarnNext =
-              processor._replayEvictionWarnNext === 1 ? 64 : processor._replayEvictionWarnNext * 8;
-            processor._logDiagnostic(
-              'warn',
-              `[wgpu_worker] replay log evicted oldest bindGroup (evictions=${processor._replayBindGroupEvictions}, liveBindGroups=${processor._replayBindGroupKeys.size}/${processor._replayLogMaxBindGroups}, replayEntries=${processor._replayLog.size}/${processor._replayLogMaxEntries})`
-            );
+          unlinkReplayBindGroupDeps(processor, candId);
+          removeReplayIdIndex(processor, candId, candKey);
+          if (
+            budget &&
+            typeof budget.forgetEvicted === 'function' &&
+            !(hasTemplateCheck && budget.hasPrunedRebuildDescriptor(candId))
+          ) {
+            budget.forgetEvicted(candId);
           }
-          return true;
+          continue;
+        }
+        if (!canCheckEvicted) {
+          victimId = candId;
+          victimKey = candKey;
+          victimEntry = entry;
+          break;
+        }
+        const evictedByBudget = hasIsEvicted
+          ? budget.isEvicted(candId)
+          : budget.wasEvicted(candId);
+        let tier;
+        if (!evictedByBudget) {
+          const lastUse = hasLastUseCheck ? budget.getLastUseFrame(candId) : -1;
+          tier = lastUse >= currentFrame && lastUse >= 0 ? 3 : 0;
+        } else {
+          tier = hasTemplateCheck && budget.hasPrunedRebuildDescriptor(candId) ? 1 : 2;
+        }
+        if (tier < victimTier) {
+          victimId = candId;
+          victimKey = candKey;
+          victimEntry = entry;
+          victimTier = tier;
+          if (tier === 0) {
+            break;
+          }
+        }
+        scanned += 1;
+        if (scanned >= REPLAY_BG_EVICT_SCAN_LIMIT) {
+          break;
         }
       }
-      return false;
+
+      if (!victimEntry) {
+        return false;
+      }
+
+      bgKeys.delete(victimId);
+      if (processor._replayBindGroupTailId === victimId) {
+        processor._replayBindGroupTailId = undefined;
+      }
+      unlinkReplayBindGroupDeps(processor, victimId);
+      removeReplayIdIndex(processor, victimId, victimKey);
+
+      if (budget) {
+        const wasEvicted = canCheckEvicted
+          ? hasIsEvicted
+            ? budget.isEvicted(victimId)
+            : budget.wasEvicted(victimId)
+          : false;
+        let hasRebuildPath = Boolean(
+          hasTemplateCheck && budget.hasPrunedRebuildDescriptor(victimId)
+        );
+        if (
+          wasEvicted &&
+          !hasRebuildPath &&
+          typeof budget.stashPrunedRebuildDescriptor === 'function'
+        ) {
+          hasRebuildPath = Boolean(budget.stashPrunedRebuildDescriptor(victimId, victimEntry));
+        }
+        if (!hasRebuildPath && typeof budget.forgetEvicted === 'function') {
+          budget.forgetEvicted(victimId);
+        }
+      }
+
+      processor._replayLog.delete(victimKey);
+      const evictedBytes = victimEntry.payload.byteLength;
+      processor._replayLogBytes = Math.max(0, processor._replayLogBytes - evictedBytes);
+      processor._replayBindGroupBytes = Math.max(
+        0,
+        (processor._replayBindGroupBytes || 0) - evictedBytes
+      );
+      processor._replayBindGroupEvictions += 1;
+      if (processor._replayAsyncActive && !processor._replayingResources) {
+        processor._replayAsyncDeltaKeys.delete(victimKey);
+      }
+      if (processor._replayBindGroupEvictions >= processor._replayEvictionWarnNext) {
+        processor._replayEvictionWarnNext =
+          processor._replayEvictionWarnNext === 1 ? 64 : processor._replayEvictionWarnNext * 8;
+        processor._logDiagnostic(
+          'warn',
+          `[wgpu_worker] replay log evicted oldest bindGroup (evictions=${processor._replayBindGroupEvictions}, liveBindGroups=${processor._replayBindGroupKeys.size}/${processor._replayLogMaxBindGroups}, replayEntries=${processor._replayLog.size}/${processor._replayLogMaxEntries})`
+        );
+      }
+      return true;
     }
 
     /**

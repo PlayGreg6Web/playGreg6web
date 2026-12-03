@@ -18,8 +18,8 @@
   const DEFAULT_MIN_IDLE_FRAMES = 2;
   const DEFAULT_TOP_LAYOUTS_LIMIT = 8;
   const MAX_TRACKED_LAYOUT_STATS = 4096;
-  const DEFAULT_MAX_EVICTED_IDS = 16384;
-  const DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS = 16384;
+  const DEFAULT_MAX_EVICTED_IDS = 65536;
+  const DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS = 65536;
 
   // Compact numeric dependency-key encoding (`depKind * 2^32 + resourceId`) for zero-alloc
   // O(1 + k) immediate bind-group pruning when buffers, textures, views, samplers, layouts,
@@ -390,6 +390,15 @@
       return this._evictedIds.size > 0 && this._evictedIds.has(id);
     }
 
+    isEvicted(id) {
+      return this._evictedIds.size > 0 && this._evictedIds.has(id);
+    }
+
+    getLastUseFrame(id) {
+      const entry = this._entries.get(id);
+      return entry !== undefined ? entry.lastUseFrame : -1;
+    }
+
     /**
      * Return the layoutId stored when `id` was evicted, or 0 if unknown.
      *
@@ -490,6 +499,49 @@
 
     deletePrunedRebuildDescriptor(id) {
       return this._prunedRebuildDescriptors.delete(id);
+    }
+
+    /**
+     * Stash a GPU-object-free rebuild descriptor (stripped template or replay-log packet entry)
+     * before `_replayLog` evicts a budget-evicted bind group so SetBindGroup/SetBindGroup2 can
+     * still transparently rebuild it. Returns true if a rebuild descriptor is retained for `id`.
+     */
+    stashPrunedRebuildDescriptor(id, templateOrReplayEntry, layoutId = 0) {
+      if (this._destroyed || this._maxPrunedRebuildDescriptors === 0 || !templateOrReplayEntry) {
+        return false;
+      }
+      if (this._prunedRebuildDescriptors.has(id)) {
+        return true;
+      }
+      let template = templateOrReplayEntry;
+      if (
+        !Array.isArray(template.resources) &&
+        template.payload instanceof Uint8Array &&
+        typeof template.opcode === 'number'
+      ) {
+        let lid = sanitizeLayoutId(layoutId);
+        if (lid === 0) {
+          lid = this.getEvictedLayoutId(id);
+        }
+        if (lid === 0 && template.payload.byteLength >= 8) {
+          const pView = new DataView(
+            template.payload.buffer,
+            template.payload.byteOffset,
+            template.payload.byteLength
+          );
+          lid = pView.getUint32(4, true);
+        }
+        template = {
+          id,
+          layoutId: lid,
+          _replayEntry: template,
+          _fromResourcePrune: false,
+        };
+      } else if (!Array.isArray(template.resources) && !template._replayEntry) {
+        return false;
+      }
+      this.setPrunedRebuildDescriptor(id, template);
+      return this._prunedRebuildDescriptors.has(id);
     }
 
     _addDepEdge(depKey, bgId) {
@@ -1634,7 +1686,12 @@
           return true;
         }
         const rs = processor._getRenderStateExtension();
-        if (rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(id)) {
+        if (
+          processor._bindGroupBudget._maxPrunedRebuildDescriptors > 0 &&
+          rs &&
+          rs.bindGroupDescriptors &&
+          rs.bindGroupDescriptors.has(id)
+        ) {
           return true;
         }
         const liveBg = processor.bindGroups.get(id);
@@ -1688,6 +1745,56 @@
     return processor._bindGroupBudget;
   }
 
+  function replayBindGroupEntryForBind(processor, budget, bindGroupId, entry) {
+    if (!entry || !processor._deviceRecovery) {
+      return false;
+    }
+    const prevRecreating = processor._recreatingEvictedBindGroupId;
+    processor._recreatingEvictedBindGroupId = bindGroupId;
+    let ok = false;
+    try {
+      processor._deviceRecovery.runSyncReplayChunk(processor, () => {
+        ok = processor._deviceRecovery.replayOneEntry(processor, entry);
+      });
+    } finally {
+      processor._recreatingEvictedBindGroupId = prevRecreating;
+    }
+    const rs = processor._getRenderStateExtension();
+    const isNowPresent =
+      processor.bindGroups.has(bindGroupId) ||
+      Boolean(rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bindGroupId));
+    if (!ok && !isNowPresent) {
+      return false;
+    }
+    const meta = processor._bindGroupMeta && processor._bindGroupMeta.get(bindGroupId);
+    const layoutId =
+      meta && typeof meta.layoutId === 'number'
+        ? meta.layoutId
+        : budget.getEvictedLayoutId(bindGroupId);
+    budget.recordRecreated(bindGroupId, layoutId, processor.frameCount);
+    if (processor._bgTrace) processor._bgTrace.noteRebuild(bindGroupId, true, processor);
+    if (
+      entry.opcode === 32 &&
+      entry.payload &&
+      entry.payload.byteLength >= 16 &&
+      typeof budget.recordDependenciesFromCreateBindGroup2 === 'function'
+    ) {
+      const pView = new DataView(
+        entry.payload.buffer,
+        entry.payload.byteOffset,
+        entry.payload.byteLength
+      );
+      budget.recordDependenciesFromCreateBindGroup2(
+        bindGroupId,
+        layoutId,
+        pView,
+        0,
+        entry.payload.byteLength
+      );
+    }
+    return true;
+  }
+
   /**
    * Transparently recreate an evicted or resource-pruned GPUBindGroup from its retained
    * `_replayLog` payload or GPU-object-free rebuild template right before
@@ -1714,49 +1821,8 @@
       processor._resourceReplayEnabled && processor._deviceRecovery
         ? processor._deviceRecovery.getReplayBindGroupEntry(processor, bindGroupId)
         : null;
-    if (entry) {
-      const prevRecreating = processor._recreatingEvictedBindGroupId;
-      processor._recreatingEvictedBindGroupId = bindGroupId;
-      let ok = false;
-      try {
-        processor._deviceRecovery.runSyncReplayChunk(processor, () => {
-          ok = processor._deviceRecovery.replayOneEntry(processor, entry);
-        });
-      } finally {
-        processor._recreatingEvictedBindGroupId = prevRecreating;
-      }
-      const rs = processor._getRenderStateExtension();
-      const isNowPresent =
-        processor.bindGroups.has(bindGroupId) ||
-        Boolean(rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bindGroupId));
-      if (ok || isNowPresent) {
-        const meta = processor._bindGroupMeta && processor._bindGroupMeta.get(bindGroupId);
-        const layoutId =
-          meta && typeof meta.layoutId === 'number'
-            ? meta.layoutId
-            : budget.getEvictedLayoutId(bindGroupId);
-        budget.recordRecreated(bindGroupId, layoutId, processor.frameCount);
-        if (processor._bgTrace) processor._bgTrace.noteRebuild(bindGroupId, true, processor);
-        if (
-          entry.payload &&
-          entry.payload.byteLength >= 16 &&
-          typeof budget.recordDependenciesFromCreateBindGroup2 === 'function'
-        ) {
-          const pView = new DataView(
-            entry.payload.buffer,
-            entry.payload.byteOffset,
-            entry.payload.byteLength
-          );
-          budget.recordDependenciesFromCreateBindGroup2(
-            bindGroupId,
-            layoutId,
-            pView,
-            0,
-            entry.payload.byteLength
-          );
-        }
-        return true;
-      }
+    if (entry && replayBindGroupEntryForBind(processor, budget, bindGroupId, entry)) {
+      return true;
     }
 
     const template =
@@ -1764,6 +1830,12 @@
         ? budget.getPrunedRebuildDescriptor(bindGroupId)
         : null;
     if (template) {
+      if (
+        template._replayEntry &&
+        replayBindGroupEntryForBind(processor, budget, bindGroupId, template._replayEntry)
+      ) {
+        return true;
+      }
       const rs = processor._getRenderStateExtension();
       const rebuilt = rebuildBindGroupFromPrunedDescriptor(processor, rs, bindGroupId, template);
       if (rebuilt) {
@@ -2033,6 +2105,7 @@
     LOW_RAM_LIVE_BIND_GROUP_BUDGET,
     DEFAULT_MIN_IDLE_FRAMES,
     DEFAULT_TOP_LAYOUTS_LIMIT,
+    DEFAULT_MAX_EVICTED_IDS,
     DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS,
     BG_DEP_KIND_ALL,
     BG_DEP_KIND_BUFFER,

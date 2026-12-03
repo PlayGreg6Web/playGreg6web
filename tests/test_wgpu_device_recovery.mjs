@@ -214,9 +214,9 @@ function makeProcessor(device, extra = {}) {
   return proc;
 }
 
-test('wgpu_device_recovery tightened defaults (64 MiB / 16,384 bind groups) and preserves config overrides', () => {
+test('wgpu_device_recovery defaults (64 MiB / 65,536 bind groups) and preserves config overrides', () => {
   assert.equal(REPLAY_LOG_MAX_BYTES, 64 * MiB);
-  assert.equal(REPLAY_LOG_MAX_BIND_GROUPS, 16384);
+  assert.equal(REPLAY_LOG_MAX_BIND_GROUPS, 65536);
   assert.equal(REPLAY_LOG_MAX_ENTRIES, 262144);
 
   // Monotonic profile scaling: low <= balanced <= default.
@@ -232,7 +232,7 @@ test('wgpu_device_recovery tightened defaults (64 MiB / 16,384 bind groups) and 
   assert.deepEqual(resolveReplayLogLimitsForProfile('default', 'high'), {
     maxEntries: REPLAY_LOG_MAX_ENTRIES,
     maxBytes: 64 * MiB,
-    maxBindGroups: 16384,
+    maxBindGroups: 65536,
   });
   assert.deepEqual(resolveReplayLogLimitsForProfile('default', 'balanced'), {
     maxEntries: 196608,
@@ -245,10 +245,10 @@ test('wgpu_device_recovery tightened defaults (64 MiB / 16,384 bind groups) and 
     maxBindGroups: 8192,
   });
 
-  // Default processor uses tightened bounds.
+  // Default processor uses bounded defaults.
   const defProc = makeProcessor(createMockDevice('def'));
   assert.equal(defProc._replayLogMaxBytes, 64 * MiB);
-  assert.equal(defProc._replayLogMaxBindGroups, 16384);
+  assert.equal(defProc._replayLogMaxBindGroups, 65536);
   defProc.destroy();
 
   // Explicit constructor overrides must continue to win (including across profile switches).
@@ -445,7 +445,7 @@ test('wgpu_device_recovery.js exports tightened constants and pruneReplayBindGro
   const api = sandbox.globalThis.PlayGta6WgpuDeviceRecovery;
   assert.ok(api && typeof api.WgpuDeviceRecovery === 'function');
   assert.equal(api.REPLAY_LOG_MAX_BYTES, 64 * MiB);
-  assert.equal(api.REPLAY_LOG_MAX_BIND_GROUPS, 16384);
+  assert.equal(api.REPLAY_LOG_MAX_BIND_GROUPS, 65536);
   const inst = new WgpuDeviceRecovery();
   assert.equal(typeof inst.pruneReplayBindGroupsForResource, 'function');
 });
