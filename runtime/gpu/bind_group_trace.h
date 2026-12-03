@@ -73,6 +73,14 @@ void note_destroy_emitted(uint32_t id);
 // recorded stream. `executions` = times the list has executed since its Reset, this one included.
 void check_execute(std::span<const uint8_t> prelude, std::span<const uint8_t> list, uint32_t executions);
 
+// A packet stream written to the worker (Device::write_sink_locked). Remembers the layout ids created
+// (CreateBindGroupLayout / CreatePipelineLayout) and destroyed, and checks every layout reference
+// (CreatePipelineLayout and CreateBindGroup2 -> bind group layout, CreateRenderPipeline2 /
+// CreateComputePipeline2 -> pipeline layout) against them: a reference to a layout never written is
+// counted as destroyed, held (`held(id)`: its create is still parked as a deferred device object) or
+// never sent, and the first ones are logged as `[bg_trace_rt] {"unsent_layout": ...}` lines.
+void note_sink(std::span<const uint8_t> bytes, const std::function<bool(uint32_t)>& held);
+
 struct Stats {
     uint64_t retired = 0;
     uint64_t executes = 0;
@@ -85,6 +93,11 @@ struct Stats {
     uint64_t retired_sets_by_reason[static_cast<size_t>(Reason::Count)] = {};
     uint64_t retired_sets_reexec_by_reason[static_cast<size_t>(Reason::Count)] = {};
     uint64_t tracked_ids = 0;
+    uint64_t layouts_sent = 0;  // CreateBindGroupLayout + CreatePipelineLayout written
+    uint64_t layout_refs_checked = 0;
+    uint64_t unsent_layout_refs = 0;            // references to a layout not written (or destroyed) before
+    uint64_t unsent_layout_refs_held = 0;       // ... whose create is still parked
+    uint64_t unsent_layout_refs_destroyed = 0;  // ... whose DestroyResource was written
 };
 Stats stats();
 std::string summary_json();

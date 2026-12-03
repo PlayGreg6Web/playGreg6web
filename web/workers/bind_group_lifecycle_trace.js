@@ -14,6 +14,12 @@
 //   create_failed / descriptor_only - the create packet failed validation / built no GPUBindGroup
 // Counts go to `summary()`; the first unknown ids and a periodic summary are logged as `[bg_trace]` lines.
 //
+// Layouts too: CreateBindGroupLayout / CreatePipelineLayout results and DestroyResource of a layout id. A
+// reference to a layout the worker does not hold (CreateBindGroup2 / CreatePipelineLayout naming a bind
+// group layout, a pipeline create naming a pipeline layout) is classified the same way (never_created /
+// not_created_yet / create_failed / destroyed) and logged as `[bg_trace] {"unknownLayout": ...}`; pipeline
+// create failures are counted by reason.
+//
 // UMD: classic workers (importScripts -> globalThis.PlayGta6BindGroupLifecycleTrace) and Node CommonJS.
 (function initPlayGta6BindGroupLifecycleTrace(root) {
   const EV = Object.freeze({
@@ -66,6 +72,11 @@
     return processor && typeof processor.frameCount === 'number' ? processor.frameCount : 0;
   }
 
+  // Ids and numbers folded out so one message shape is one key.
+  function foldReason(error) {
+    return typeof error === 'string' && error ? error.replace(/[0-9]+/g, 'N').slice(0, 160) : 'unknown';
+  }
+
   function frameDeltaBucket(d) {
     if (d <= 0) return 'same_frame';
     if (d === 1) return '1';
@@ -99,6 +110,19 @@
       this._createFailReasonCount = 0;
       this.trimmed = 0;
       this._logged = 0;
+      // Layout ids: id -> { kind: 'bgl' | 'pl', state: 'ok' | 'fail' | 'destroyed', frame, reason }.
+      this._layouts = new Map();
+      this.maxLayoutId = 0;
+      this.layoutEvents = { bgl_ok: 0, bgl_fail: 0, pl_ok: 0, pl_fail: 0, destroyed: 0 };
+      this.layoutFailReasons = Object.create(null);
+      this._layoutFailReasonCount = 0;
+      this.unknownLayoutRefs = 0;
+      this.unknownLayoutsByCause = Object.create(null);
+      this.unknownLayoutIdsByCause = Object.create(null);
+      this._unknownLayoutIds = new Map();
+      this._loggedLayouts = 0;
+      this.pipelineFailReasons = Object.create(null);
+      this._pipelineFailReasonCount = 0;
       this._lastSummaryFrame = 0;
       this._lastSummaryMs = this._now();
     }
@@ -234,18 +258,86 @@
       if (this.unknownSets > 0 || this.events[EV.CREATE_OK] > 0) this._emit({ summary: this.summary(), frame });
     }
 
-    _countCreateFailReason(error) {
-      // Ids and numbers folded out so one message shape is one key.
-      const key = typeof error === 'string' && error ? error.replace(/[0-9]+/g, 'N').slice(0, 160) : 'unknown';
-      if (this.createFailReasons[key] === undefined) {
-        if (this._createFailReasonCount >= MAX_CREATE_FAIL_REASONS) {
-          this.createFailReasons.other = (this.createFailReasons.other || 0) + 1;
+    /** After a CreateBindGroupLayout (`kind` 'bgl') or CreatePipelineLayout ('pl') packet. */
+    noteLayoutCreate(kind, id, ok, processor, error) {
+      if (!(id > 0)) return;
+      this.layoutEvents[`${kind}_${ok ? 'ok' : 'fail'}`] += 1;
+      const reason = ok ? null : foldReason(error);
+      if (!ok) this._countReason('layoutFailReasons', '_layoutFailReasonCount', `${kind}: ${reason}`);
+      if (!this._layouts.has(id) && this._layouts.size >= this.maxIds) {
+        this._layouts.delete(this._layouts.keys().next().value);
+      }
+      this._layouts.set(id, { kind, state: ok ? 'ok' : 'fail', frame: frameOf(processor), reason });
+      if (id > this.maxLayoutId) this.maxLayoutId = id;
+    }
+
+    /** DestroyResource for an id; only layout ids the trace saw created are recorded. */
+    noteLayoutDestroy(id, processor) {
+      const s = this._layouts.get(id);
+      if (!s) return;
+      this.layoutEvents.destroyed += 1;
+      s.state = 'destroyed';
+      s.frame = frameOf(processor);
+    }
+
+    /**
+     * A packet referenced layout `id` (`kind` 'bgl' or 'pl') and the worker holds none. `refKind` / `refId`:
+     * the referencing object. Returns the cause.
+     */
+    noteUnknownLayout(kind, id, refKind, refId, processor) {
+      const frame = frameOf(processor);
+      this.unknownLayoutRefs += 1;
+      const s = this._layouts.get(id) || null;
+      let cause;
+      if (!s) cause = id > this.maxLayoutId ? 'not_created_yet' : 'never_created';
+      else if (s.state === 'fail') cause = 'create_failed';
+      else if (s.state === 'destroyed') cause = 'destroyed';
+      else cause = 'live_but_missing';
+      const key = `${kind}:${cause}`;
+      this.unknownLayoutsByCause[key] = (this.unknownLayoutsByCause[key] || 0) + 1;
+      const top = this._unknownLayoutIds.get(id);
+      if (top) {
+        top.refs += 1;
+        return cause;
+      }
+      if (this._unknownLayoutIds.size < MAX_UNKNOWN_IDS) this._unknownLayoutIds.set(id, { refs: 1, kind, cause });
+      this.unknownLayoutIdsByCause[key] = (this.unknownLayoutIdsByCause[key] || 0) + 1;
+      if (this._loggedLayouts < this.logUnknown) {
+        this._loggedLayouts += 1;
+        this._emit({
+          unknownLayout: id,
+          kind,
+          cause,
+          ref: `${refKind}:${refId}`,
+          frame,
+          maxLayoutId: this.maxLayoutId,
+          stateFrame: s ? s.frame : null,
+          reason: s ? s.reason : null,
+        });
+      }
+      return cause;
+    }
+
+    /** A CreateRenderPipeline2 / CreateComputePipeline2 packet failed: counted by reason. */
+    notePipelineCreateFail(error) {
+      this._countReason('pipelineFailReasons', '_pipelineFailReasonCount', foldReason(error));
+    }
+
+    _countReason(field, countField, key) {
+      const table = this[field];
+      if (table[key] === undefined) {
+        if (this[countField] >= MAX_CREATE_FAIL_REASONS) {
+          table.other = (table.other || 0) + 1;
           return;
         }
-        this._createFailReasonCount += 1;
-        this.createFailReasons[key] = 0;
+        this[countField] += 1;
+        table[key] = 0;
       }
-      this.createFailReasons[key] += 1;
+      table[key] += 1;
+    }
+
+    _countCreateFailReason(error) {
+      this._countReason('createFailReasons', '_createFailReasonCount', foldReason(error));
     }
 
     _topUnknownIds() {
@@ -276,7 +368,24 @@
         trackedIds: this._ids.size,
         trimmedIds: this.trimmed,
         events,
+        layouts: {
+          events: { ...this.layoutEvents },
+          failReasons: { ...this.layoutFailReasons },
+          unknownRefs: this.unknownLayoutRefs,
+          unknownByCause: { ...this.unknownLayoutsByCause },
+          unknownIdsByCause: { ...this.unknownLayoutIdsByCause },
+          topUnknownIds: this._topUnknownLayoutIds(),
+          maxLayoutId: this.maxLayoutId,
+          pipelineFailReasons: { ...this.pipelineFailReasons },
+        },
       };
+    }
+
+    _topUnknownLayoutIds() {
+      const top = [];
+      for (const [id, u] of this._unknownLayoutIds) top.push({ id, refs: u.refs, kind: u.kind, cause: u.cause });
+      top.sort((a, b) => b.refs - a.refs);
+      return top.slice(0, TOP_UNKNOWN_IDS);
     }
 
     _emit(obj) {

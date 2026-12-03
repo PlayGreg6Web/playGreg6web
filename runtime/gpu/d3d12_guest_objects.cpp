@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "gpu/bind_group_trace.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_prewarm.h"
@@ -581,6 +582,9 @@ RingSpanStats Device::ring_span_stats() const {
 void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
     if (n == 0) {
         return;
+    }
+    if (bind_group_trace::enabled()) [[unlikely]] {
+        bind_group_trace::note_sink({bytes, n}, [this](uint32_t id) { return deferred_device_objects_.count(id) != 0; });
     }
     if (sink_) {
         sink_(bytes, n);

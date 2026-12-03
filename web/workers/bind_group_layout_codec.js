@@ -1117,6 +1117,8 @@
         if (bglId !== 0 && !record) {
           _scratchPipelineGroupEntries.length = 0;
           handler._packetError = `pipeline layout ${id}: unknown bind group layout ${bglId}`;
+          const trace = handler.processor && handler.processor._bgTrace;
+          if (trace) trace.noteUnknownLayout('bgl', bglId, 'pipeline_layout', id, handler.processor);
           return false;
         }
         if (record && record.layout && record.layout.destroyed === true) {
@@ -1237,7 +1239,11 @@
   function layoutFor(handler, layoutId) {
     if (layoutId === 0) return 'auto';
     const layout = handler.pipelineLayouts.get(layoutId);
-    if (!layout) handler._packetError = `unknown pipeline layout ${layoutId}`;
+    if (!layout) {
+      handler._packetError = `unknown pipeline layout ${layoutId}`;
+      const trace = handler.processor && handler.processor._bgTrace;
+      if (trace) trace.noteUnknownLayout('pl', layoutId, 'pipeline', 0, handler.processor);
+    }
     return layout || null;
   }
 

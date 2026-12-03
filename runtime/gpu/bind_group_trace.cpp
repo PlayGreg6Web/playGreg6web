@@ -4,6 +4,7 @@
 #include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "abi/playgta6_abi.h"
 
@@ -31,6 +32,9 @@ struct State {
     uint32_t logged_hits = 0;
     std::unordered_map<uint32_t, Retired> retired;
     std::deque<uint32_t> retire_order;  // oldest first; may name ids already erased or re-retired
+    std::unordered_set<uint32_t> sent_layouts;       // layout ids whose create reached the sink
+    std::unordered_set<uint32_t> destroyed_layouts;  // ... and whose DestroyResource did since
+    uint32_t logged_layouts = 0;
     Stats stats;
 };
 
@@ -93,7 +97,12 @@ std::string summary_json_locked(const State& s) {
     append_reason_counts(out, st.retired_sets_reexec_by_reason);
     out += ",\"emitted_sets\":" + std::to_string(st.emitted_sets) + ",\"emitted_by_reason\":";
     append_reason_counts(out, st.emitted_sets_by_reason);
-    out += ",\"tracked_ids\":" + std::to_string(s.retired.size()) + '}';
+    out += ",\"tracked_ids\":" + std::to_string(s.retired.size()) +
+           ",\"layouts_sent\":" + std::to_string(st.layouts_sent) +
+           ",\"layout_refs_checked\":" + std::to_string(st.layout_refs_checked) +
+           ",\"unsent_layout_refs\":" + std::to_string(st.unsent_layout_refs) +
+           ",\"unsent_layout_refs_held\":" + std::to_string(st.unsent_layout_refs_held) +
+           ",\"unsent_layout_refs_destroyed\":" + std::to_string(st.unsent_layout_refs_destroyed) + '}';
     return out;
 }
 
@@ -126,6 +135,9 @@ void enable(LogFn log, uint32_t summary_every_executes) {
     s.retired.clear();
     s.retire_order.clear();
     s.stats = Stats{};
+    s.sent_layouts.clear();
+    s.destroyed_layouts.clear();
+    s.logged_layouts = 0;
     detail::g_enabled.store(true, std::memory_order_relaxed);
 }
 
@@ -137,6 +149,9 @@ void disable() {
     s.retired.clear();
     s.retire_order.clear();
     s.stats = Stats{};
+    s.sent_layouts.clear();
+    s.destroyed_layouts.clear();
+    s.logged_layouts = 0;
 }
 
 ReasonScope::ReasonScope(Reason r) noexcept : prev_(t_reason), active_(enabled()) {
@@ -245,6 +260,106 @@ void check_execute(std::span<const uint8_t> prelude, std::span<const uint8_t> li
         if (line.back() == '\n') {
             line.pop_back();
         }
+        log(line);
+    }
+}
+
+void note_sink(std::span<const uint8_t> bytes, const std::function<bool(uint32_t)>& held) {
+    if (!enabled()) {
+        return;
+    }
+    State& s = state();
+    std::string line;
+    LogFn log;
+    {
+        std::lock_guard lock(s.mutex);
+        Stats& st = s.stats;
+        const auto check = [&](uint32_t id, const char* kind, const char* ref, uint32_t ref_id) {
+            if (id == 0) {
+                return;
+            }
+            ++st.layout_refs_checked;
+            if (s.sent_layouts.count(id) != 0) {
+                return;
+            }
+            ++st.unsent_layout_refs;
+            const char* cause = "never_sent";
+            if (s.destroyed_layouts.count(id) != 0) {
+                cause = "destroyed";
+                ++st.unsent_layout_refs_destroyed;
+            } else if (held && held(id)) {
+                cause = "held";
+                ++st.unsent_layout_refs_held;
+            }
+            if (s.log && s.logged_layouts < kLogFirstHits) {
+                ++s.logged_layouts;
+                line += std::string("[bg_trace_rt] {\"unsent_layout\":") + std::to_string(id) + ",\"kind\":\"" + kind +
+                        "\",\"cause\":\"" + cause + "\",\"ref\":\"" + ref + ':' + std::to_string(ref_id) + "\"}\n";
+            }
+        };
+        const auto sent = [&](uint32_t id) {
+            if (s.sent_layouts.size() < kMaxTrackedIds && s.sent_layouts.insert(id).second) {
+                ++st.layouts_sent;
+            }
+            s.destroyed_layouts.erase(id);
+        };
+        for_each_packet(bytes, [&](GpuOpcode op, const uint8_t* p, uint32_t len) {
+            switch (op) {
+            case GpuOpcode::CreateBindGroupLayout:
+                if (len >= sizeof(GpuCreateBindGroupLayoutPayload)) {
+                    sent(read_u32(p + offsetof(GpuCreateBindGroupLayoutPayload, id)));
+                }
+                break;
+            case GpuOpcode::CreatePipelineLayout:
+                if (len >= sizeof(GpuCreatePipelineLayoutPayload)) {
+                    const uint32_t id = read_u32(p + offsetof(GpuCreatePipelineLayoutPayload, id));
+                    const uint32_t count = read_u32(p + offsetof(GpuCreatePipelineLayoutPayload, bind_group_layout_count));
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const size_t at = sizeof(GpuCreatePipelineLayoutPayload) + size_t{i} * sizeof(uint32_t);
+                        if (at + sizeof(uint32_t) > len) {
+                            break;
+                        }
+                        check(read_u32(p + at), "bgl", "pipeline_layout", id);
+                    }
+                    sent(id);
+                }
+                break;
+            case GpuOpcode::CreateBindGroup2:
+                if (len >= sizeof(GpuCreateBindGroup2Payload)) {
+                    check(read_u32(p + offsetof(GpuCreateBindGroup2Payload, layout_id)), "bgl", "bind_group",
+                          read_u32(p + offsetof(GpuCreateBindGroup2Payload, id)));
+                }
+                break;
+            case GpuOpcode::CreateRenderPipeline2:
+                if (len >= sizeof(GpuCreateRenderPipeline2Payload)) {
+                    check(read_u32(p + offsetof(GpuCreateRenderPipeline2Payload, pipeline_layout_id)), "pl",
+                          "render_pipeline", read_u32(p + offsetof(GpuCreateRenderPipeline2Payload, id)));
+                }
+                break;
+            case GpuOpcode::CreateComputePipeline2:
+                if (len >= sizeof(GpuCreateComputePipeline2Payload)) {
+                    check(read_u32(p + offsetof(GpuCreateComputePipeline2Payload, pipeline_layout_id)), "pl",
+                          "compute_pipeline", read_u32(p + offsetof(GpuCreateComputePipeline2Payload, id)));
+                }
+                break;
+            case GpuOpcode::DestroyResource:
+                if (len >= 4) {
+                    const uint32_t id = read_u32(p);
+                    if (s.sent_layouts.erase(id) != 0) {
+                        s.destroyed_layouts.insert(id);
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+        });
+        if (!line.empty()) {
+            log = s.log;
+        }
+    }
+    if (log) {
+        line.pop_back();
         log(line);
     }
 }
