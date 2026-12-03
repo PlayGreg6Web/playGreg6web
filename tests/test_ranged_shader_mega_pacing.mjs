@@ -332,18 +332,29 @@ test('compute2 pending ranged pipelines promote with kind="compute" and DEMAND c
     promotedDemand: true,
   });
 
-  // 1) A non-mega DEMAND compute shader must preempt speculative (non-DEMAND) graphics shaders even before quota is reached.
+  // 1) A non-mega DEMAND compute shader must preempt speculative (non-DEMAND) graphics shaders,
+  //    while symmetric 2:1 compute->graphics fairness prevents DEMAND compute bursts from starving graphics,
+  //    and >= 256 KiB mega compute shaders stay strictly deferred behind all normal (< 256 KiB) shaders.
   proc._consecutiveGraphicsRangedCompiles = 0;
+  proc._consecutiveComputeRangedCompiles = 0;
   proc._rangedShaderCompileQueue = [
     { id: 'g_spec_0', shaderId: 600, isGraphics: true, byteLength: 4 * 1024, seq: 1, demandPromoted: false },
-    { id: 'c_demand_lighting', shaderId: 601, isGraphics: false, byteLength: 96 * 1024, seq: 2, demandPromoted: true },
-    { id: 'c_demand_mega', shaderId: 602, isGraphics: false, byteLength: 400 * 1024, seq: 3, demandPromoted: true },
+    { id: 'c_demand_0', shaderId: 601, isGraphics: false, byteLength: 32 * 1024, seq: 2, demandPromoted: true },
+    { id: 'c_demand_1', shaderId: 603, isGraphics: false, byteLength: 48 * 1024, seq: 3, demandPromoted: true },
+    { id: 'c_demand_2', shaderId: 604, isGraphics: false, byteLength: 64 * 1024, seq: 4, demandPromoted: true },
+    { id: 'c_demand_mega', shaderId: 602, isGraphics: false, byteLength: 400 * 1024, seq: 5, demandPromoted: true },
   ];
-  assert.equal(proc._dequeueNextRangedShaderCompileJob().id, 'c_demand_lighting');
-
-  // 2) Once graphics quota is reached and no non-mega compute shader remains, a DEMAND mega compute shader is eligible.
-  proc._consecutiveGraphicsRangedCompiles = 4;
-  assert.equal(proc._dequeueNextRangedShaderCompileJob().id, 'c_demand_mega');
+  const order = [];
+  while (proc._rangedShaderCompileQueue.length > 0) {
+    order.push(proc._dequeueNextRangedShaderCompileJob().id);
+  }
+  assert.deepEqual(order, [
+    'c_demand_0',
+    'c_demand_1',
+    'g_spec_0',
+    'c_demand_2',
+    'c_demand_mega',
+  ]);
 
   // 3) onRangedShaderSettled for kind='compute2' must pass targetKind='compute' (not 'render') to promoteOnDraw.
   const promotedCalls = [];
