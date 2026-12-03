@@ -86,7 +86,7 @@
     'PlayGta6BindGroupAutoRemap',
     './bind_group_auto_remap.js'
   );
-  resolveSiblingModule(
+  const v2EntryResolver = resolveSiblingModule(
     'PlayGta6BindGroupV2EntryResolver',
     './bind_group_v2_entry_resolver.js'
   );
@@ -215,6 +215,26 @@
     fallbackRes,
     'PlayGta6BindGroupFallbackResources',
     'acquireZeroPaddedBufferCopy'
+  );
+  const resolveSampleTypeHints = bindSiblingFn(
+    v2EntryResolver,
+    'PlayGta6BindGroupV2EntryResolver',
+    'resolveSampleTypeHints'
+  );
+  const isKnownNonIntegerTextureFormat = bindSiblingFn(
+    v2EntryResolver,
+    'PlayGta6BindGroupV2EntryResolver',
+    'isKnownNonIntegerTextureFormat'
+  );
+  const recordScratchNonIntegerBinding = bindSiblingFn(
+    v2EntryResolver,
+    'PlayGta6BindGroupV2EntryResolver',
+    'recordScratchNonIntegerBinding'
+  );
+  const flushSampleTypeHintsForLayout = bindSiblingFn(
+    v2EntryResolver,
+    'PlayGta6BindGroupV2EntryResolver',
+    'flushSampleTypeHintsForLayout'
   );
   const BindGroupEntryPoolCtor =
     (fallbackRes && fallbackRes.BindGroupEntryPoolCtor) || null;
@@ -446,6 +466,19 @@
     const entries = pooledBatch ? pooledBatch.entries : new Array(resources.length);
     const dynamicSlotMeta = bindGroupDesc.dynamicSlotMeta || null;
     let rebuiltSampleTypeDummies = null;
+    const sampleTypeHints = resolveSampleTypeHints(handler);
+    const canNoteNonInteger = Boolean(
+      layoutId > 0 &&
+        sampleTypeHints &&
+        typeof sampleTypeHints.noteBindGroupLayoutNonInteger === 'function'
+    );
+    const rebuiltNonIntBindings = canNoteNonInteger
+      ? handler._scratchRebuildNonIntBindings || (handler._scratchRebuildNonIntBindings = [])
+      : null;
+    const rebuiltNonIntPool = canNoteNonInteger
+      ? handler._scratchRebuildNonIntPool || (handler._scratchRebuildNonIntPool = [])
+      : null;
+    if (rebuiltNonIntBindings !== null) rebuiltNonIntBindings.length = 0;
     let builtEntriesOk = false;
     try {
     for (let i = 0; i < resources.length; i += 1) {
@@ -463,17 +496,30 @@
             !isMarkedDestroyedObject(handler, r.boundResource)
           ) {
             nextRes = r.boundResource;
-            if (r.entryUsedDummy && le && le.texture && r.textureFormat) {
-              const expSt = le.texture.sampleType || 'float';
-              if (!isTextureSampleTypeCompatible(r.textureFormat, expSt, handler.device)) {
-                const intSt = classifyIntegerTextureSampleType(r.textureFormat);
-                if (intSt) {
-                  if (rebuiltSampleTypeDummies === null) rebuiltSampleTypeDummies = [];
-                  rebuiltSampleTypeDummies.push({
-                    binding: r.binding,
-                    format: r.textureFormat,
-                    sampleType: intSt,
-                  });
+            if (le && le.texture && r.textureFormat) {
+              if (
+                rebuiltNonIntBindings !== null &&
+                isKnownNonIntegerTextureFormat(r.textureFormat)
+              ) {
+                recordScratchNonIntegerBinding(
+                  rebuiltNonIntBindings,
+                  rebuiltNonIntPool,
+                  r.binding,
+                  r.textureFormat
+                );
+              }
+              if (r.entryUsedDummy) {
+                const expSt = le.texture.sampleType || 'float';
+                if (!isTextureSampleTypeCompatible(r.textureFormat, expSt, handler.device)) {
+                  const intSt = classifyIntegerTextureSampleType(r.textureFormat);
+                  if (intSt) {
+                    if (rebuiltSampleTypeDummies === null) rebuiltSampleTypeDummies = [];
+                    rebuiltSampleTypeDummies.push({
+                      binding: r.binding,
+                      format: r.textureFormat,
+                      sampleType: intSt,
+                    });
+                  }
                 }
               }
             }
@@ -499,6 +545,18 @@
               effViewDesc = copyViewDescWithOverrides(effViewDesc, { mipLevelCount: 1 });
             }
             const effectiveLiveFmt = resolveEffectiveViewFormat(liveFmt, effAspect);
+            if (
+              leTex &&
+              rebuiltNonIntBindings !== null &&
+              isKnownNonIntegerTextureFormat(effectiveLiveFmt)
+            ) {
+              recordScratchNonIntegerBinding(
+                rebuiltNonIntBindings,
+                rebuiltNonIntPool,
+                r.binding,
+                effectiveLiveFmt
+              );
+            }
             const sampleTypeIncompatible = Boolean(
               leTex &&
                 effectiveLiveFmt &&
@@ -900,6 +958,12 @@
     bindGroupDesc.deviceGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     bindGroupDesc.sampleTypeDummies = rebuiltSampleTypeDummies;
+    flushSampleTypeHintsForLayout(
+      sampleTypeHints,
+      layoutId,
+      rebuiltNonIntBindings,
+      rebuiltSampleTypeDummies
+    );
     handler._invalidateRemappedBindGroupsForBindGroup(bindGroupId);
     if (handler.telemetry) {
       handler.telemetry.staleBindGroupRebuilds =
@@ -907,6 +971,12 @@
     }
     return { bindGroup: rebuilt, bindGroupDesc };
     } finally {
+      if (rebuiltNonIntBindings !== null) {
+        for (let ni = 0; ni < rebuiltNonIntBindings.length; ni += 1) {
+          rebuiltNonIntBindings[ni].format = '';
+        }
+        rebuiltNonIntBindings.length = 0;
+      }
       if (!builtEntriesOk && pooledBatch && entryPool) {
         entryPool.release(pooledBatch, null);
       }

@@ -117,6 +117,8 @@
   } = layoutCodec;
 
   const {
+    resolveSampleTypeHints,
+    flushSampleTypeHintsForLayout,
     createBindGroupEntryCtxScratch,
     createBindGroupEntryOutScratch,
     clearBindGroupEntryScratch,
@@ -186,6 +188,19 @@
     let hasSampledTexture = false;
     let writableStorageTexIds = null;
     let sampleTypeDummies = null;
+    const sampleTypeHints = resolveSampleTypeHints(handler);
+    const canNoteNonInteger = Boolean(
+      layoutId > 0 &&
+        sampleTypeHints &&
+        typeof sampleTypeHints.noteBindGroupLayoutNonInteger === 'function'
+    );
+    const nonIntBindings = canNoteNonInteger
+      ? handler._scratchBgNonIntBindings || (handler._scratchBgNonIntBindings = [])
+      : null;
+    const nonIntPool = canNoteNonInteger
+      ? handler._scratchBgNonIntPool || (handler._scratchBgNonIntPool = [])
+      : null;
+    if (nonIntBindings !== null) nonIntBindings.length = 0;
     const textureTwins = resolveTextureTwins(handler);
     const entryByBinding = record.entryByBinding || null;
     const entryCtx =
@@ -203,6 +218,8 @@
     entryCtx.cachedLimits = cachedLimits;
     entryCtx.writableStorageTexIds = writableStorageTexIds;
     entryCtx.sampleTypeDummies = sampleTypeDummies;
+    entryCtx.sampleTypeNonIntegers = nonIntBindings;
+    entryCtx.sampleTypeNonIntPool = nonIntPool;
     try {
     for (let i = 0; i < count; i++) {
       const o = offset + CREATE_BIND_GROUP2_HEADER_BYTES + i * CREATE_BIND_GROUP2_ENTRY_BYTES;
@@ -746,6 +763,12 @@
         sampleTypeDummies,
         overLimits: true,
       });
+      flushSampleTypeHintsForLayout(
+        sampleTypeHints,
+        layoutId,
+        nonIntBindings,
+        sampleTypeDummies
+      );
       if (isBindingArrayBg && handler.telemetry) handler.telemetry.bindingArrayBindGroups += 1;
       handler._invalidateRemappedBindGroupsForBindGroup(id);
       dedupResIds.length = 0;
@@ -1039,6 +1062,12 @@
       hasSampledTexture,
       sampleTypeDummies,
     });
+    flushSampleTypeHintsForLayout(
+      sampleTypeHints,
+      layoutId,
+      nonIntBindings,
+      sampleTypeDummies
+    );
     if (
       handler.processor._diagnosticsTracker &&
       typeof handler.processor._diagnosticsTracker.recordBindGroupFlags === 'function'
@@ -1056,6 +1085,12 @@
     return true;
     } finally {
       clearBindGroupEntryScratch(entryCtx, entryOut);
+      if (nonIntBindings !== null) {
+        for (let ni = 0; ni < nonIntBindings.length; ni += 1) {
+          nonIntBindings[ni].format = '';
+        }
+        nonIntBindings.length = 0;
+      }
       dedupResIds.length = 0;
       dedupExtraObjs.length = 0;
       seenBindings.clear();

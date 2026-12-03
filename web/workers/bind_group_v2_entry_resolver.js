@@ -137,6 +137,69 @@
     mismatchKind: null,
   };
 
+  function resolveSampleTypeHints(handler) {
+    if (!handler) return null;
+    if (handler.sampleTypeHints !== undefined) {
+      return handler.sampleTypeHints || null;
+    }
+    if (handler.processor && handler.processor.sampleTypeHints) {
+      return handler.processor.sampleTypeHints;
+    }
+    return null;
+  }
+
+  function isKnownNonIntegerTextureFormat(format) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') {
+      return false;
+    }
+    const first = format.charCodeAt(0);
+    if (first <= 32 || format.charCodeAt(format.length - 1) <= 32) {
+      const trimmed = format.trim().toLowerCase();
+      if (trimmed.length === 0 || trimmed === 'undefined') return false;
+      return classifyIntegerTextureSampleType(trimmed) === null;
+    }
+    if (format.length === 9 && (first === 85 || first === 117) && format.toLowerCase() === 'undefined') {
+      return false;
+    }
+    return classifyIntegerTextureSampleType(format) === null;
+  }
+
+  function recordScratchNonIntegerBinding(list, pool, binding, format) {
+    if (!list) return;
+    const idx = list.length;
+    let slot = pool ? pool[idx] : null;
+    if (!slot) {
+      slot = { binding: 0, format: '' };
+      if (pool) pool[idx] = slot;
+    }
+    slot.binding = binding;
+    slot.format = format;
+    list.push(slot);
+  }
+
+  function flushSampleTypeHintsForLayout(
+    sampleTypeHints,
+    layoutId,
+    nonIntBindings,
+    sampleTypeDummies
+  ) {
+    if (!sampleTypeHints || layoutId <= 0) return;
+    if (
+      nonIntBindings &&
+      nonIntBindings.length > 0 &&
+      typeof sampleTypeHints.noteBindGroupLayoutNonInteger === 'function'
+    ) {
+      sampleTypeHints.noteBindGroupLayoutNonInteger(layoutId, nonIntBindings);
+    }
+    if (
+      sampleTypeDummies &&
+      sampleTypeDummies.length > 0 &&
+      typeof sampleTypeHints.noteBindGroupLayout === 'function'
+    ) {
+      sampleTypeHints.noteBindGroupLayout(layoutId, sampleTypeDummies);
+    }
+  }
+
   function createBindGroupEntryCtxScratch() {
     return {
       handler: null,
@@ -157,6 +220,8 @@
       cachedLimits: null,
       writableStorageTexIds: null,
       sampleTypeDummies: null,
+      sampleTypeNonIntegers: null,
+      sampleTypeNonIntPool: null,
     };
   }
 
@@ -216,6 +281,8 @@
       ctx.cachedLimits = null;
       ctx.writableStorageTexIds = null;
       ctx.sampleTypeDummies = null;
+      ctx.sampleTypeNonIntegers = null;
+      ctx.sampleTypeNonIntPool = null;
     }
     if (out) {
       resetBindGroupEntryOut(out);
@@ -850,6 +917,17 @@
         }
         const effectiveTexFormat = resolveEffectiveViewFormat(texFormat, effectiveAspect);
         if (effectiveTexFormat) textureFormat = effectiveTexFormat;
+        if (
+          ctx.sampleTypeNonIntegers !== null &&
+          isKnownNonIntegerTextureFormat(effectiveTexFormat)
+        ) {
+          recordScratchNonIntegerBinding(
+            ctx.sampleTypeNonIntegers,
+            ctx.sampleTypeNonIntPool,
+            effectiveBinding,
+            effectiveTexFormat
+          );
+        }
 
         const sampleTypeIncompatible = Boolean(
           effectiveTexFormat &&
@@ -1323,6 +1401,10 @@
   }
 
   const exportedApi = Object.freeze({
+    resolveSampleTypeHints,
+    isKnownNonIntegerTextureFormat,
+    recordScratchNonIntegerBinding,
+    flushSampleTypeHintsForLayout,
     createBindGroupEntryCtxScratch,
     createBindGroupEntryOutScratch,
     resetBindGroupEntryOut,
