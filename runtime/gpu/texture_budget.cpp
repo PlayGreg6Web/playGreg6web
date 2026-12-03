@@ -150,6 +150,8 @@ bool TextureBudget::pressure_mip_cap_enabled() const noexcept {
 
 void TextureBudget::reset() noexcept {
     budget_ = 0;
+    sync_copied_ = 0;
+    sync_unchanged_ = 0;
     used_ = 0;
     pending_ = 0;
     peak_ = 0;
@@ -807,6 +809,8 @@ bool TextureBudget::note_lru_evicted_to_pending(uint32_t resource_id, uint64_t b
 TextureBudgetStats TextureBudget::stats() const noexcept {
     TextureBudgetStats s;
     s.budget_bytes = budget_.load(std::memory_order_relaxed);
+    s.sync_copied_bytes = sync_copied_.load(std::memory_order_relaxed);
+    s.sync_unchanged_bytes = sync_unchanged_.load(std::memory_order_relaxed);
     s.used_bytes = host_used();
     s.pending_bytes = pending_.load(std::memory_order_relaxed);
     s.peak_used_bytes = peak_.load(std::memory_order_relaxed);

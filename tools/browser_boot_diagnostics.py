@@ -960,6 +960,8 @@ def _summarize_texture_budget(raw: Any) -> dict[str, Any] | None:
         ),
         ("textures_capped", ("textures_capped", "texturesCapped")),
         ("mips_dropped", ("mips_dropped", "mipsDropped")),
+        ("sync_copied_mb", ("sync_copied_mb", "syncCopiedMb")),
+        ("sync_unchanged_mb", ("sync_unchanged_mb", "syncUnchangedMb")),
     )
     for canonical, aliases in optional_int_specs:
         found, val = _pick_first_present(raw, aliases)
@@ -2215,6 +2217,12 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
             f"evictable={evictable_mb:.1f}MB, pinned={pinned_mb:.1f}MB, "
             f"non_evictable_unpinned={non_ev_mb:.1f}MB"
         )
+        if "sync_copied_mb" in tb or "sync_unchanged_mb" in tb:
+            body.append(
+                "  texture_budget sync: "
+                f"copied={_coerce_non_neg_int(tb.get('sync_copied_mb')) or 0}MB, "
+                f"unchanged={_coerce_non_neg_int(tb.get('sync_unchanged_mb')) or 0}MB"
+            )
 
     def _fmt_reason_map(raw_reasons: Any) -> str:
         clean = _sanitize_reason_counts(raw_reasons)

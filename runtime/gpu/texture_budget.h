@@ -105,6 +105,10 @@ struct LruEvictCandidate {
 
 struct TextureBudgetStats {
     uint64_t budget_bytes = 0;
+    // sync_bound_texture_memory: guest bytes copied out of guest memory for a check / upload, and the
+    // bytes read and hashed that matched the last upload (no upload).
+    uint64_t sync_copied_bytes = 0;
+    uint64_t sync_unchanged_bytes = 0;
     uint64_t used_bytes = 0;       // host-resident bytes (counted bytes minus pending_bytes)
     uint64_t peak_used_bytes = 0;
     uint64_t pending_bytes = 0;    // counted textures whose host texture is not created yet
@@ -238,6 +242,12 @@ public:
     // Returns false if `resource_id` is not registered or is already non-resident.
     bool note_lru_evicted_to_pending(uint32_t resource_id, uint64_t bytes_reclaimed = 0);
 
+    // sync_bound_texture_memory telemetry (TextureBudgetStats::sync_copied_bytes / sync_unchanged_bytes).
+    void note_sync_copy(uint64_t bytes) noexcept { sync_copied_.fetch_add(bytes, std::memory_order_relaxed); }
+    void note_sync_unchanged(uint64_t bytes) noexcept {
+        sync_unchanged_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
     TextureBudgetStats stats() const noexcept;
 
 private:
@@ -269,6 +279,8 @@ private:
     void lru_erase_node_locked(uint32_t idx) noexcept;
 
     std::atomic<uint64_t> budget_{0};
+    std::atomic<uint64_t> sync_copied_{0};
+    std::atomic<uint64_t> sync_unchanged_{0};
     std::atomic<uint64_t> used_{0};     // every counted texture, created or not
     std::atomic<uint64_t> pending_{0};  // of those, not created on the host yet (changed under lru_mutex_)
     std::atomic<uint64_t> peak_{0};

@@ -2122,6 +2122,20 @@ void test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube() {
     large_texture_pool().reset();
     com::set_guest_memory(nullptr);
 }
+
+// #2419: sync_bound_texture_memory telemetry accumulates and reset() clears it.
+void test_sync_copy_counters() {
+    TextureBudget t;
+    t.note_sync_copy(3u << 20);
+    t.note_sync_copy(1u << 20);
+    t.note_sync_unchanged(2u << 20);
+    TextureBudgetStats s = t.stats();
+    CHECK(s.sync_copied_bytes == (4u << 20));
+    CHECK(s.sync_unchanged_bytes == (2u << 20));
+    t.reset();
+    s = t.stats();
+    CHECK(s.sync_copied_bytes == 0u && s.sync_unchanged_bytes == 0u);
+}
 }  // namespace
 
 int main() {
@@ -2150,6 +2164,7 @@ int main() {
     test_filtered_candidate_selection_skips_protected_tail();
     test_device_tail_starvation_closed_frame_flush_and_immediate_create();
     test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube();
+    test_sync_copy_counters();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

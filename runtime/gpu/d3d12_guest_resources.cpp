@@ -1558,7 +1558,35 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
 
     // G68 (#663): inspect contiguous guest memory in place (zero allocation / copy when unchanged),
     // falling back to a segmented com::read_guest copy only when window slots are non-adjacent.
-    std::vector<uint8_t> raw;
+    // The copy goes to a per-thread scratch kept between calls (up to kMaxRetainedSyncScratch): a fresh
+    // zero-filled vector per call (up to 64 MiB) cost more than the copy itself in the ebh1 run, its
+    // pages faulted in again after each free (#2419).
+    struct SyncScratch {
+        std::unique_ptr<uint8_t[]> data;
+        size_t capacity = 0;
+        size_t size = 0;
+
+        uint8_t* assign(size_t bytes) {
+            if (bytes > capacity) {
+                data.reset(new uint8_t[bytes]);
+                capacity = bytes;
+            }
+            size = bytes;
+            return data.get();
+        }
+    };
+    constexpr size_t kMaxRetainedSyncScratch = 16u << 20;
+    thread_local SyncScratch sync_scratch;
+    struct SyncScratchTrim {
+        SyncScratch& s;
+        ~SyncScratchTrim() {
+            if (s.capacity > kMaxRetainedSyncScratch) {
+                s.data.reset();
+                s.capacity = 0;
+            }
+            s.size = 0;
+        }
+    } sync_scratch_trim{sync_scratch};
     std::optional<com::GuestRangeView> view;  // arena lock held while src_data points into guest memory
     const uint8_t* src_data = nullptr;
     size_t src_size = 0;
@@ -1579,13 +1607,14 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         if (!os::guest_window::translated(cpu_va)) {
             return false;
         }
-        raw.resize(static_cast<size_t>(size));
-        if (com::read_guest(cpu_va, raw.data(), raw.size())) {
-            src_data = raw.data();
-            src_size = raw.size();
+        uint8_t* copy = sync_scratch.assign(static_cast<size_t>(size));
+        if (com::read_guest(cpu_va, copy, static_cast<size_t>(size))) {
+            texture_budget().note_sync_copy(size);
+            src_data = copy;
+            src_size = static_cast<size_t>(size);
             return true;
         }
-        raw.clear();
+        sync_scratch.size = 0;
         return false;
     };
     bool read_ok = try_map_or_read(primary_size);
@@ -1658,6 +1687,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     }
     if (!skip_streaming_hash && !tt.host_evicted && tt.ever_uploaded && tt.last_upload_hash != 0 &&
         hash == tt.last_upload_hash && !host_unsettled(tt)) {
+        texture_budget().note_sync_unchanged(src_size);
         if (streaming_eligible && tt.streaming_full_frames != 0) {
             std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
             if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
@@ -1674,8 +1704,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // Past the check: the staging below runs long, so take a private copy and release the arena lock
     // (a concurrent decommit must not fault the detile / upload reads).
     if (view && view->held()) {
-        raw.assign(src_data, src_data + src_size);
-        src_data = raw.data();
+        uint8_t* copy = sync_scratch.assign(src_size);
+        std::memcpy(copy, src_data, src_size);
+        texture_budget().note_sync_copy(src_size);
+        src_data = copy;
     }
     view.reset();
 
