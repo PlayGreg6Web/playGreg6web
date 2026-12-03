@@ -1073,9 +1073,10 @@ void test_debug_and_lifecycle() {
     CHECK(zero);
     pg6_win32_initialize_s_list_head(nullptr);
 
-    const auto t0 = GetTickCount64();
+    // Host time: the guest clock may legitimately lag it (stall compensation from other threads).
+    const auto t0 = std::chrono::steady_clock::now();
     pg6_win32_sleep(20);
-    CHECK(GetTickCount64() - t0 >= 15);
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(15));
     pg6_win32_sleep(0);
 
     // VirtualQueryEx routes to VirtualQuery for the current process only.

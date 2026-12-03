@@ -120,7 +120,11 @@ void fake_close(int32_t handle) {
     g_fs->handles.erase(handle);
 }
 
+std::mutex g_logs_mutex;
+
+// The boot logs from its stage reflection loader thread too.
 void fake_log(std::string_view message) {
+    const std::lock_guard<std::mutex> lock(g_logs_mutex);
     g_logs.emplace_back(message);
 }
 

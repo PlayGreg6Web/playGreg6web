@@ -664,13 +664,20 @@ struct ScopedGpuTextureCopy {
 
 struct ScopedDeviceOptions {
     bool installed = false;
+    // The stage reflection sidecar load reads through the boot's httpfs callbacks and logs through
+    // its log_fn; a device can keep the future alive past the boot, so wait for it here.
+    std::shared_future<std::shared_ptr<const gpu::StageReflectionIndex>> pending_stage_reflection;
 
     void install(gpu::d3d12_guest::DeviceOptions options) {
+        pending_stage_reflection = options.pending_stage_reflection;
         gpu::d3d12_xs_exports::set_device_options(std::move(options));
         installed = true;
     }
 
     ~ScopedDeviceOptions() {
+        if (pending_stage_reflection.valid()) {
+            pending_stage_reflection.wait();
+        }
         if (installed) {
             gpu::d3d12_xs_exports::set_device_options(gpu::d3d12_guest::DeviceOptions{});
         }
