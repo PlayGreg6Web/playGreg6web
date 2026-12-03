@@ -294,6 +294,7 @@
           demandPromoted: demandPromoted || slotAwaited,
           slotAwaited,
           seq: ++processor._rangedShaderCompileSeq,
+          enqueuedMs: typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now(),
         });
         processor._pumpRangedShaderCompileQueue();
       });
@@ -652,7 +653,11 @@
           processor._rangedShaderWaitingForReadbacks = false;
         }
 
-        const nextJobBytes = this._peekNextRangedShaderByteLength(processor);
+        const nextJob = processor._rangedShaderCompileQueue[this._selectNextRangedShaderIndex(processor)];
+        const nextJobBytes =
+          nextJob && typeof nextJob.byteLength === 'number' && Number.isFinite(nextJob.byteLength)
+            ? nextJob.byteLength
+            : 0;
         const nextIsMega = nextJobBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES;
         if (nextIsMega && processor._activeRangedShaderCompiles > 0) {
           return;
@@ -691,7 +696,14 @@
           if (processor._rangedShaderPipelineYieldStartMs === 0) {
             processor._rangedShaderPipelineYieldStartMs = nowMs;
           }
-          const yieldElapsedMs = nowMs - processor._rangedShaderPipelineYieldStartMs;
+          // #2419: a mega shader's defer is bounded by its own time in the queue. The shared
+          // yield clock restarts whenever a smaller shader bypasses capacity, so with a steady
+          // trickle of small shaders and a never-idle pipeline cache it never reached the bound:
+          // ~180 mega shaders (and their pipelines) stayed queued to the end of the run.
+          const yieldElapsedMs =
+            nextIsMega && typeof nextJob.enqueuedMs === 'number'
+              ? nowMs - nextJob.enqueuedMs
+              : nowMs - processor._rangedShaderPipelineYieldStartMs;
           const canStillYield =
             effectiveMaxYieldMs === 0 ||
             yieldElapsedMs < effectiveMaxYieldMs;

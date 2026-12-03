@@ -517,6 +517,7 @@
           processor._pendingRangedPipelines.delete(oldestId);
         }
       }
+      const prevPending = processor._pendingRangedPipelines.get(id);
       processor._pendingRangedPipelines.set(id, {
         id,
         kind,
@@ -526,6 +527,12 @@
         deviceGeneration: processor._deviceGeneration,
         deferredOnly,
         hadReadyShader: false,
+        pendingSinceMs:
+          prevPending && typeof prevPending.pendingSinceMs === 'number'
+            ? prevPending.pendingSinceMs
+            : typeof processor._getNowMs === 'function'
+              ? processor._getNowMs()
+              : Date.now(),
       });
       return { pending: true, deferredOnly };
     };
@@ -662,6 +669,67 @@
           `rangedShaders=${processor._inFlightRangedShaders.size} pendingPipes=${processor._pendingRangedPipelines ? processor._pendingRangedPipelines.size : 0} ` +
           `compileQueue=${(processor._rangedShaderCompileQueue || []).length} lazy=${processor._liveDeferredRangedShaderCount} ` +
           `frame=${processor.frameCount}`
+      );
+      try {
+        logRangedStuckPipelines(processor, typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now());
+      } catch (_) {
+        // Diagnostics must never interrupt shader resolution.
+      }
+    };
+
+    // #2419: pipelines waiting > 60 s on ranged shaders, grouped by the state of each stage
+    // (fetch in flight / fetched and queued for compile / module state), plus the pump flags.
+    const logRangedStuckPipelines = (processor, nowMs) => {
+      const pending = processor._pendingRangedPipelines;
+      if (!pending || pending.size === 0) return;
+      const queued = new Map();
+      const q = processor._rangedShaderCompileQueue || [];
+      for (let i = 0; i < q.length; i += 1) {
+        if (q[i] && q[i].shaderId !== undefined) queued.set(q[i].shaderId, q[i]);
+      }
+      const megaBytes = 256 * 1024;
+      const groups = new Map();
+      const samples = [];
+      let stuck = 0;
+      for (const rec of pending.values()) {
+        const since = rec && typeof rec.pendingSinceMs === 'number' ? rec.pendingSinceMs : nowMs;
+        if (!rec || nowMs - since < 60000) continue;
+        stuck += 1;
+        const parts = [];
+        for (let i = 0; i < rec.shaderIds.length; i += 1) {
+          const sid = rec.shaderIds[i];
+          const fl = processor._inFlightRangedShaders.get(sid);
+          const job = queued.get(sid);
+          const entry = processor.shaderModules.get(sid);
+          let s = fl ? (fl.fetchedAtMs > 0 ? 'fetched' : 'fetching') : 'noFetch';
+          if (job) s += job.byteLength >= megaBytes ? '+qMega' : job.isGraphics === false ? '+qCompute' : '+qGfx';
+          if (fl && !job && fl.fetchedAtMs > 0) s += '+notQueued';
+          s += entry ? (entry.module ? '+mod' : entry.lazyRanged ? '+lazy' : entry.pendingRanged ? '+pend' : '+noMod') : '+noEntry';
+          if (fl && processor._shaderModuleGenerations.get(sid) !== fl.gen) s += '+staleGen';
+          parts.push(s);
+        }
+        const key = `${rec.kind}:${parts.join('|')}`;
+        groups.set(key, (groups.get(key) || 0) + 1);
+        if (samples.length < 3) {
+          const ages = rec.shaderIds.map((sid) => {
+            const job = queued.get(sid);
+            const fl = processor._inFlightRangedShaders.get(sid);
+            return `${fl ? fl.hashHex : '?'}:${job ? Math.round((nowMs - job.enqueuedMs) / 1000) + 's/' + job.byteLength + 'B' : '-'}`;
+          });
+          samples.push(`${rec.id}@${Math.round((nowMs - since) / 1000)}s[${ages.join(',')}]`);
+        }
+      }
+      if (stuck === 0) return;
+      const apc = processor.asyncPipelineCache;
+      const top = Array.from(groups.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
+      processor._logDiagnostic(
+        'info',
+        `[ranged_stuck] pipes>60s=${stuck} groups=${top.map(([k, n]) => `${n}x${k}`).join(' ; ')} ` +
+          `pump{yielding=${processor._rangedShaderCompileYielding === true} megaInFlight=${processor._rangedShaderMegaInFlight === true} ` +
+          `active=${processor._activeRangedShaderCompiles} timer=${processor._rangedShaderCompilePumpTimer !== null} ` +
+          `pipeYieldMs=${processor._rangedShaderPipelineYieldStartMs ? Math.round(nowMs - processor._rangedShaderPipelineYieldStartMs) : 0} ` +
+          `waitIdle=${processor._rangedShaderWaitingForPipelineIdle === true} atCap=${typeof processor._isAsyncPipelineCacheAtCapacity === 'function' && processor._isAsyncPipelineCacheAtCapacity()} ` +
+          `pipeCache=${apc ? `${apc._inFlight}/${apc._queue ? apc._queue.length : '?'}` : '-'}} samples=${samples.join(' ')}`
       );
     };
 
