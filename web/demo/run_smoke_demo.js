@@ -19,6 +19,12 @@ import '../workers/wgpu_fallback_shaders.js';
 import '../workers/wgpu_device_recovery.js';
 import '../workers/wgpu_resource_ops.js';
 import '../workers/wgpu_pass_dispatch.js';
+import '../workers/wgpu_worker_resolvers.js';
+import '../workers/wgpu_shader_pack_bridge.js';
+import '../workers/wgpu_telemetry_snapshot.js';
+import '../workers/wgpu_processor_lifecycle.js';
+import '../workers/wgpu_worker_init.js';
+import '../workers/wgpu_worker_message_handler.js';
 import '../workers/wgpu_worker.js';
 import '../workers/gpu_recorder.js';
 
