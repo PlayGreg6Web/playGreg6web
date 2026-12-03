@@ -63,6 +63,7 @@
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
+#include "gpu/uav_draw_target.h"
 
 namespace playgta6::gpu {
 struct PrewarmPipelineDesc;  // prewarm_pipeline_desc.h
@@ -383,6 +384,8 @@ struct BridgeOptions {
     ro_pack::PoolConfig ro_pack_pool{};
     // Bounded spillover buffer pool geometry for `st_spill` (@group(3) @binding(6), #2419, #663).
     st_spill::PoolConfig st_spill_pool{};
+    // Bounded LRU cap on dummy R8Unorm color attachments cached for UAV-only (0-RTV/0-DSV) draws.
+    size_t max_uav_dummy_targets = uav_draw_target::kDefaultMaxCachedTargets;
 };
 
 inline constexpr uint64_t kUniformOffsetAlignment = 256;
@@ -749,6 +752,11 @@ public:
     // has advanced past the last seen count, flushes deferred destroys into `encoder` and returns true.
     bool advance_present_frame(uint64_t present_count, CommandEncoder& encoder);
     size_t deferred_destroy_count() const;
+    // Cached dummy color attachments for D3D12 UAV-only draws (0 RTV, 0 DSV).
+    uav_draw_target::Target acquire_uav_dummy_target(uint32_t width, uint32_t height, CommandEncoder& encoder);
+    uint64_t uav_dummy_target_epoch() const noexcept { return uav_draw_targets_.epoch(); }
+    void reset_uav_dummy_targets();
+    uav_draw_target::CacheStats uav_dummy_target_stats() const noexcept { return uav_draw_targets_.stats(); }
 
 private:
     friend class CommandListBridge;
@@ -1521,6 +1529,7 @@ private:
     std::shared_ptr<BindGroupPlanCache> plan_cache_ = std::make_shared<BindGroupPlanCache>();
     std::shared_ptr<MeshDrawStateCache> mesh_draw_state_cache_ = std::make_shared<MeshDrawStateCache>();
     std::mutex mesh_materialize_mutex_;
+    uav_draw_target::Cache uav_draw_targets_;
 };
 
 // Graphics PSO as seen by the bridge: the G7 GraphicsPso plus everything needed to emit its packets.
@@ -2069,6 +2078,7 @@ private:
     uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index);
     // allocate_root_constants for this recording: notes the lap (ring_laps_) and the wrap diagnostic.
     uint32_t allocate_ring(uint32_t bytes, bool* wrapped = nullptr);
+    void sync_uav_dummy_target();
     bool prepare_render_draw();
     // Ends the render pass and binds the compute PSO and its bind groups (null: nothing to dispatch).
     ComputePipelineState* prepare_compute_dispatch();
@@ -2226,6 +2236,7 @@ private:
                      const d3d::CachedBindGroup& built);
     void trace_slots_at_execute();
     std::array<uint32_t, pso::kMaxColorTargets + 1> om_attachments_{};  // texture ids of the bound RTVs + DSV
+    uav_draw_target::Target uav_dummy_target_{};  // active cached dummy target for 0-RTV/0-DSV UAV draws
     std::unordered_map<uint32_t, std::vector<StorageRedirect>> redirects_;
     // Superset filters of the ids memory_groups_ (entry resources, view resources, counters, view ids)
     // and redirects_ (textures, intermediates) reference, kept next to the containers they shadow.

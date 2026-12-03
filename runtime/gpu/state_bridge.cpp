@@ -596,7 +596,8 @@ StateBridgeDevice::StateBridgeDevice(d3d::DescriptorHeapRegistry& heaps,
       resource_states_(resource_states),
       ro_pack_pool_(options_.ro_pack_pool),
       st_spill_pool_(options_.st_spill_pool),
-      bind_group_budget_(options_.max_live_bind_groups.value_or(gpu::default_bind_group_budget_from_env())) {
+      bind_group_budget_(options_.max_live_bind_groups.value_or(gpu::default_bind_group_budget_from_env())),
+      uav_draw_targets_(options_.max_uav_dummy_targets) {
     if (!options_.id_allocator) {
         auto counter = std::make_shared<std::atomic<uint32_t>>(1u);
         options_.id_allocator = [counter] { return counter->fetch_add(1u, std::memory_order_relaxed); };
@@ -633,6 +634,7 @@ BridgeLiveCounts bridge_live_counts() noexcept {
 }
 
 StateBridgeDevice::~StateBridgeDevice() {
+    uav_draw_targets_.reset([](uint32_t) {});
     rt_arena::clear_report_provider(this);
     adjust_gauge(g_live_views, views_tracked_, 0);
     adjust_gauge(g_live_samplers, samplers_tracked_, 0);
@@ -5832,6 +5834,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         device_.enforce_bind_group_budget(device_.is_device_shared_mode() ? nullptr : &encoder_, /*force=*/true);
     }
     tracker_.reset();
+    uav_dummy_target_ = {};
     root_args_.reset();
     resource_states_.reset();
     usage_scope_.clear();
@@ -5946,6 +5949,7 @@ void CommandListBridge::OMSetRenderTargets(uint32_t num_render_target_descriptor
     }
     const uint64_t dsv = depth_stencil_descriptor != nullptr ? depth_stencil_descriptor->ptr : 0;
     om_attachments_.fill(0);
+    uav_dummy_target_ = {};
     // Resolve each RTV/DSV descriptor once and populate om_attachments_ on the fly.
     struct SinglePassResolver final : pso::DescriptorViewResolver {
         SinglePassResolver(const StateBridgeDevice& d, std::array<uint32_t, pso::kMaxColorTargets + 1>& a) noexcept
@@ -6249,22 +6253,27 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
     size_t att_id_count = 0;
     for (uint32_t i = 0; i < p.color_count; ++i) {
         const pso::ColorAttachmentDesc& c = pass.color[i];
+        const bool is_uav_dummy = uav_dummy_target_.view_id != 0 && c.view_id == uav_dummy_target_.view_id;
         const ViewRecord* v = c.view_id != 0 ? device_.view(c.view_id) : nullptr;
-        if (v == nullptr || v->texture_id == 0) {
+        if ((v == nullptr || v->texture_id == 0) && !is_uav_dummy) {
             continue;
         }
         GpuRenderPassColorAttachment& a = p.color[i];
-        a.texture_id = v->texture_id;
-        a.load_op = static_cast<uint8_t>(c.load_op);
-        a.store_op = static_cast<uint8_t>(c.store_op);
-        a.view = v->view;
+        a.texture_id = (v != nullptr && v->texture_id != 0) ? v->texture_id : uav_dummy_target_.texture_id;
+        a.load_op = static_cast<uint8_t>(is_uav_dummy ? GpuLoadOp::Clear : static_cast<GpuLoadOp>(c.load_op));
+        a.store_op = static_cast<uint8_t>(is_uav_dummy ? GpuStoreOp::Discard : static_cast<GpuStoreOp>(c.store_op));
+        a.view = (v != nullptr && v->texture_id != 0) ? v->view : uav_draw_target::make_view_desc();
         for (size_t ch = 0; ch < 4; ++ch) {
-            a.clear_value[ch] = canonical_finite_float(c.clear_value[ch]);
+            a.clear_value[ch] = is_uav_dummy ? 0.0f : canonical_finite_float(c.clear_value[ch]);
         }
-        usage_scope_.add(v->resource_id, v->range, v->usage);
-        att_ids[att_id_count++] = v->texture_id;
-        if (v->resource_id != v->texture_id && v->resource_id != 0) {
-            att_ids[att_id_count++] = v->resource_id;
+        if (v != nullptr && v->texture_id != 0) {
+            usage_scope_.add(v->resource_id, v->range, v->usage);
+            att_ids[att_id_count++] = v->texture_id;
+            if (v->resource_id != v->texture_id && v->resource_id != 0) {
+                att_ids[att_id_count++] = v->resource_id;
+            }
+        } else {
+            att_ids[att_id_count++] = a.texture_id;
         }
     }
     if (pass.has_depth_stencil) {
@@ -8765,6 +8774,7 @@ void CommandListBridge::flush_st_spill() {
 }
 
 bool CommandListBridge::prepare_render_draw() {
+    sync_uav_dummy_target();
     ro_pack::Slice ro_pack_slice{};
     uint32_t ro_pack_bg = 0;
     if (graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->ro_pack &&
