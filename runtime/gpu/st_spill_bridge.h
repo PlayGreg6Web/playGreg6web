@@ -113,8 +113,11 @@ struct ResolvedTarget {
     uint32_t base_layer = 0;
     uint8_t view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
     uint8_t scatter_format = 0;  // storage-writable WgpuTextureFormat for scatter pass
-    uint8_t target_format = 0;   // render-out target WgpuTextureFormat when needs_render_out
+    uint8_t target_format = 0;   // render-out or depth-twin target WgpuTextureFormat
     bool needs_render_out = false;
+    bool depth_twin = false;     // intermediate is a depth/stencil colour twin
+    bool stencil_twin = false;   // with depth_twin: twins the stencil plane
+    bool depth_unorm16 = false;  // with depth_twin: guest depth plane is 16-bit unorm (D16 / D16S8)
 };
 
 // One live spilled slot to scatter after the consumer compute dispatch.
@@ -134,6 +137,9 @@ struct ScatterOp {
     uint8_t scatter_format = 0;
     uint8_t target_format = 0;
     bool needs_render_out = false;
+    bool depth_twin = false;
+    bool stencil_twin = false;
+    bool depth_unorm16 = false;
 };
 
 // Reusable plan scratch for one compute dispatch (zero per-dispatch heap allocations once warmed).

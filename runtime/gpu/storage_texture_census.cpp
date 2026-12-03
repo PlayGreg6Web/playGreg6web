@@ -1,9 +1,13 @@
 #include "gpu/storage_texture_census.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <tuple>
+
+#include "abi/playgta6_abi.h"
+#include "gpu/pso_cache.h"
 
 namespace playgta6::gpu {
 
@@ -174,6 +178,30 @@ namespace {
 std::mutex g_peak_mutex;
 StorageTextureCensus g_peak;
 uint64_t g_samples = 0;
+
+using HintKey = std::tuple<uint64_t, uint8_t, uint8_t, uint32_t, uint32_t, uint8_t, uint8_t, uint8_t>;
+std::mutex g_hint_mutex;
+std::map<HintKey, StorageFormatHint> g_hints;
+uint64_t g_hint_total_hits = 0;
+uint64_t g_hint_dropped = 0;
+
+const char* hint_stage_name(uint8_t stage) noexcept {
+    if ((stage & GpuShaderStageBits::Compute) != 0) return "cs";
+    if ((stage & GpuShaderStageBits::Fragment) != 0) return "ps";
+    if ((stage & GpuShaderStageBits::Vertex) != 0) return "vs";
+    return "unknown";
+}
+
+const char* hint_format_name(uint8_t code) noexcept {
+    const char* name = pso::texture_format_name(static_cast<pso::WgpuTextureFormat>(code));
+    return name != nullptr ? name : "undefined";
+}
+
+std::string hex_u64(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
 }  // namespace
 
 void note_storage_census(StorageTextureCensus census) {
@@ -182,11 +210,107 @@ void note_storage_census(StorageTextureCensus census) {
     if (census.bytes > g_peak.bytes || g_samples == 1) g_peak = std::move(census);
 }
 
+void note_storage_format_hint(const StorageFormatHint& hint) {
+    const HintKey key{hint.shader_hash, hint.stage, hint.group, hint.binding, hint.guest_dxgi,
+                      hint.wgpu_format, hint.declared_storage_format, static_cast<uint8_t>(hint.kind)};
+    const uint64_t add = hint.hits != 0 ? hint.hits : 1u;
+    std::lock_guard<std::mutex> lock(g_hint_mutex);
+    g_hint_total_hits += add;
+    if (const auto it = g_hints.find(key); it != g_hints.end()) {
+        it->second.hits += add;
+        return;
+    }
+    if (g_hints.size() >= kMaxStorageFormatHints) {
+        ++g_hint_dropped;
+        return;
+    }
+    StorageFormatHint stored = hint;
+    stored.hits = add;
+    g_hints.emplace(key, stored);
+}
+
+void reset_storage_format_hints() {
+    std::lock_guard<std::mutex> lock(g_hint_mutex);
+    g_hints.clear();
+    g_hint_total_hits = 0;
+    g_hint_dropped = 0;
+}
+
+std::vector<StorageFormatHint> snapshot_storage_format_hints() {
+    std::vector<StorageFormatHint> out;
+    {
+        std::lock_guard<std::mutex> lock(g_hint_mutex);
+        out.reserve(g_hints.size());
+        for (const auto& kv : g_hints) {
+            out.push_back(kv.second);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const StorageFormatHint& a, const StorageFormatHint& b) {
+        if (a.hits != b.hits) return a.hits > b.hits;
+        if (a.shader_hash != b.shader_hash) return a.shader_hash < b.shader_hash;
+        if (a.group != b.group) return a.group < b.group;
+        return a.binding < b.binding;
+    });
+    return out;
+}
+
+std::string storage_format_hints_json() {
+    uint64_t total = 0;
+    uint64_t dropped = 0;
+    std::vector<StorageFormatHint> entries;
+    {
+        std::lock_guard<std::mutex> lock(g_hint_mutex);
+        if (g_hints.empty() && g_hint_total_hits == 0) {
+            return {};
+        }
+        total = g_hint_total_hits;
+        dropped = g_hint_dropped;
+        entries.reserve(g_hints.size());
+        for (const auto& kv : g_hints) {
+            entries.push_back(kv.second);
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const StorageFormatHint& a, const StorageFormatHint& b) {
+        if (a.hits != b.hits) return a.hits > b.hits;
+        if (a.shader_hash != b.shader_hash) return a.shader_hash < b.shader_hash;
+        if (a.group != b.group) return a.group < b.group;
+        return a.binding < b.binding;
+    });
+    std::string o = "{\"total\": " + std::to_string(total) +
+                    ", \"tracked\": " + std::to_string(entries.size()) +
+                    ", \"dropped\": " + std::to_string(dropped) + ", \"entries\": [";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const StorageFormatHint& h = entries[i];
+        if (i != 0) o += ", ";
+        o += "{\"shader_hash\": \"" + hex_u64(h.shader_hash) +
+             "\", \"stage\": \"" + hint_stage_name(h.stage) +
+             "\", \"group\": " + std::to_string(h.group) +
+             ", \"binding\": " + std::to_string(h.binding) +
+             ", \"kind\": \"" +
+             (h.kind == StorageFormatHintKind::DepthUntwinned ? "depth_untwinned" : "format_mismatch") +
+             "\", \"guest_dxgi\": " + std::to_string(h.guest_dxgi) +
+             ", \"wgpu_format\": \"" + hint_format_name(h.wgpu_format) +
+             "\", \"declared_storage_format\": \"" + hint_format_name(h.declared_storage_format) +
+             "\", \"recommended_storage_format\": \"" + hint_format_name(h.recommended_storage_format) +
+             "\", \"hits\": " + std::to_string(h.hits) + "}";
+    }
+    o += "]}";
+    return o;
+}
+
 std::string storage_census_peak_json() {
+    std::string hints = storage_format_hints_json();
     std::lock_guard<std::mutex> lock(g_peak_mutex);
-    if (g_samples == 0) return "{}";
+    if (g_samples == 0) {
+        if (hints.empty()) return "{}";
+        return "{\"storage_format_hints\": " + hints + "}";
+    }
     std::string o = g_peak.json();
     o.insert(1, "\"samples\": " + std::to_string(g_samples) + ", ");
+    if (!hints.empty() && !o.empty() && o.back() == '}') {
+        o.pop_back();
+        o += ", \"storage_format_hints\": " + hints + "}";
+    }
     return o;
 }
 

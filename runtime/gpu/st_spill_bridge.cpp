@@ -157,6 +157,9 @@ void build_spill_plan(std::span<const ResolvedTarget> targets,
         op.scatter_format = t.scatter_format;
         op.target_format = t.target_format;
         op.needs_render_out = t.needs_render_out;
+        op.depth_twin = t.depth_twin;
+        op.stencil_twin = t.stencil_twin;
+        op.depth_unorm16 = t.depth_unorm16;
         out->scatters.push_back(op);
 
         accum_dirty_words += aligned_dirty_words;

@@ -107,6 +107,8 @@ struct BrowserGpuDiagSnapshot {
     BrowserBridgeDiagSnapshot bridge_stats{};
     // IndirectSkipTable::json() (gpu/indirect_skip_table.h), emitted as "indirect_skips" when set.
     std::string indirect_skips_json;
+    // storage_format_hints_json() (gpu/storage_texture_census.h), emitted when non-empty.
+    std::string storage_format_hints_json;
 };
 
 // Captures a bounded snapshot from an explicit BindingFallbackTable / DropTable instance.

@@ -1327,7 +1327,8 @@ private:
         uint32_t out_layout = 0;
         uint32_t out_pipeline = 0;
     };
-    DepthTwinPipelines depth_twin_pipelines(uint8_t depth_format, uint8_t twin_format, CommandEncoder& encoder);
+    DepthTwinPipelines depth_twin_pipelines(uint8_t depth_format, uint8_t twin_format, CommandEncoder& encoder,
+                                            bool depth_unorm16 = false);
     // Bind group of the compute copy (depth texture sampled, twin stored) or of the draw (twin read).
     uint32_t depth_twin_group(uint32_t layout, uint32_t depth_texture, uint32_t twin, bool into_twin,
                               uint8_t twin_format, uint32_t mip, uint32_t layer, CommandEncoder& encoder,
@@ -1929,7 +1930,8 @@ private:
     bool prepare_st_spill(d3d::BindPoint bind_point,
                           StateBridgeDevice::PipelineLayoutRecord* layout,
                           const d3d::BindGroupPlan* st_spill_plan,
-                          st_spill::Slice* out_slice);
+                          st_spill::Slice* out_slice,
+                          uint64_t shader_hash = 0);
     // Runs cached post-dispatch dirty-bitmask scatter passes (and render-out fallbacks) for the
     // currently staged `st_spill` dispatch.
     void flush_st_spill();
@@ -2003,7 +2005,9 @@ private:
                          size_t plan_index);
     // The CreateBindGroup2 entries for `cached` (samplers are interned through `side`).
     void gpu_entries(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
-                     CommandEncoder& side, std::vector<GpuBindGroupEntry2>* out);
+                     CommandEncoder& side, std::vector<GpuBindGroupEntry2>* out,
+                     uint64_t shader_hash = 0, uint32_t group_index = 0);
+    uint64_t shader_hash_for_visibility(d3d::BindPoint bind_point, uint32_t visibility) const noexcept;
     // G66 (#691): true when a relocation `cached` was emitted with now resolves to another home.
     bool relocations_moved(d3d::CachedBindGroup* cached);
     // Also lists the (buffer id, offset) of every bound home in `homes` when given.
@@ -2131,11 +2135,13 @@ private:
         bool render_copy_out = false;  // target lacks STORAGE_BINDING: copy back via fullscreen render pass
         uint8_t depth_format = 0;    // depth_twin: the depth texture's WebGPU format
         bool stencil_twin = false;   // backlog 35: with depth_twin, `intermediate` twins the stencil plane
+        bool depth_unorm16 = false;  // depth_twin: guest depth plane is 16-bit unorm (D16 / D16S8)
         bool same_target(const StorageRedirect& o) const noexcept {
             return entry == o.entry && texture == o.texture && intermediate == o.intermediate &&
                    format == o.format && storage_format == o.storage_format && dimension == o.dimension &&
                    mip == o.mip && base_layer == o.base_layer && layer_count == o.layer_count &&
-                   stencil_twin == o.stencil_twin && render_copy_out == o.render_copy_out;
+                   stencil_twin == o.stencil_twin && depth_unorm16 == o.depth_unorm16 &&
+                   render_copy_out == o.render_copy_out;
         }
     };
     bool storage_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, const TextureInfo& info,
@@ -2185,6 +2191,7 @@ private:
     GraphicsPipelineState* graphics_pso_ = nullptr;
     ComputePipelineState* compute_pso_ = nullptr;
     MeshPipelineState* mesh_pso_ = nullptr;
+    uint64_t active_compute_shader_ = 0;
     std::unordered_map<uint32_t, uint32_t> empty_bind_groups_;  // group layout id -> bind group id
     // Bind groups recorded over descriptor memory: where their entries sit in the encoder, what
     // they were built from.
@@ -2204,6 +2211,7 @@ private:
         // of every SetBindGroup2 that bound this entry. A shared group whose words changed for this
         // entry only is re-created under a new id at execution and these packets are pointed at it.
         uint64_t key_hash = 0;
+        uint64_t shader_hash = 0;
         std::vector<size_t> set_offsets;
     };
     std::vector<MemoryBindGroup> memory_groups_;

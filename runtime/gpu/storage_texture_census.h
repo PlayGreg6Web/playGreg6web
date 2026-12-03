@@ -82,4 +82,33 @@ inline constexpr uint32_t kCensusIdleLongSamples = 5;
 void note_storage_census(StorageTextureCensus census);
 std::string storage_census_peak_json();
 
+// Bounded table of storage-texture format mismatches (`storage_views_format_mismatch`) and
+// untwinned depth UAVs (`storage_views_depth_untwinned`), keyed by
+// (shader_hash, stage, group, binding, guest_dxgi, wgpu_format, declared_storage_format, kind).
+enum class StorageFormatHintKind : uint8_t {
+    FormatMismatch = 0,
+    DepthUntwinned = 1,
+};
+
+struct StorageFormatHint {
+    uint64_t shader_hash = 0;
+    uint8_t stage = 0;                       // GpuShaderStageBits (1=vs, 2=ps, 4=cs)
+    uint8_t group = 0;                       // bind group index (0..3)
+    uint32_t binding = 0;                    // @binding(N)
+    uint32_t guest_dxgi = 0;                 // guest DXGI_FORMAT
+    uint8_t wgpu_format = 0;                 // actual host WgpuTextureFormat
+    uint8_t declared_storage_format = 0;     // shader's declared WgpuTextureFormat
+    uint8_t recommended_storage_format = 0;  // recommended WgpuTextureFormat for offline hints
+    StorageFormatHintKind kind = StorageFormatHintKind::FormatMismatch;
+    uint64_t hits = 0;
+};
+
+inline constexpr size_t kMaxStorageFormatHints = 256;
+
+void note_storage_format_hint(const StorageFormatHint& hint);
+void reset_storage_format_hints();
+std::vector<StorageFormatHint> snapshot_storage_format_hints();
+// Empty string when zero hints were recorded; JSON object otherwise.
+std::string storage_format_hints_json();
+
 }  // namespace playgta6::gpu

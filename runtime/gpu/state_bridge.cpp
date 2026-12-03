@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "gpu/bind_group_trace.h"
+#include "gpu/depth_twin_helpers.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -3099,84 +3100,22 @@ uint32_t StateBridgeDevice::storage_render_out_group(uint32_t layout, uint32_t i
 }
 
 // ---- Backlog 35: colour twins of depth planes written by compute ----
-
-namespace {
-
-bool twin_storage_format_ok(uint8_t code) noexcept {
-    return code == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Float) ||
-           code == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint);
-}
-
-// What the twin holds for a depth value d: the value itself (r32float), or the unsigned integer of
-// the same memory (r32uint: a 16-bit unorm plane is the integer n of d = n / 65535; a 32-bit float
-// plane is the float's bits).
-std::string depth_twin_encode(uint8_t depth_format, uint8_t twin_format) {
-    if (twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Float)) {
-        return "d";
-    }
-    return depth_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Depth16Unorm)
-               ? "u32(round(clamp(d, 0.0, 1.0) * 65535.0))"
-               : "bitcast<u32>(d)";
-}
-
-std::string depth_twin_in_wgsl(uint8_t depth_format, uint8_t twin_format) {
-    const bool uint_twin = twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint);
-    std::string s =
-        "@group(0) @binding(0) var src: texture_depth_2d;\n"
-        "@group(0) @binding(1) var dst: texture_storage_2d<FMT, write>;\n"
-        "@compute @workgroup_size(8, 8, 1)\n"
-        "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
-        "  if (any(id.xy >= textureDimensions(dst))) { return; }\n"
-        "  let d = textureLoad(src, id.xy, 0);\n"
-        "  textureStore(dst, id.xy, VEC(ENC, 0, 0, 0));\n"
-        "}\n";
-    const auto replace = [&](const char* what, const std::string& with) {
-        s.replace(s.find(what), std::string(what).size(), with);
-    };
-    replace("FMT", uint_twin ? "r32uint" : "r32float");
-    replace("VEC", uint_twin ? "vec4<u32>" : "vec4<f32>");
-    replace("ENC", depth_twin_encode(depth_format, twin_format));
-    return s;
-}
-
-std::string depth_twin_out_wgsl(uint8_t depth_format, uint8_t twin_format) {
-    const bool uint_twin = twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint);
-    std::string decode;
-    if (!uint_twin) {
-        decode = "v.x";
-    } else if (depth_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Depth16Unorm)) {
-        decode = "f32(v.x) / 65535.0";
-    } else {
-        decode = "bitcast<f32>(v.x)";
-    }
-    std::string s =
-        "@group(0) @binding(0) var src: texture_2d<TY>;\n"
-        "struct VsOut { @builtin(position) pos: vec4<f32> };\n"
-        "struct FsOut { @builtin(frag_depth) depth: f32 };\n"
-        "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {\n"
-        "  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n"
-        "  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0));\n"
-        "}\n"
-        "@fragment fn fs_main(in: VsOut) -> FsOut {\n"
-        "  let v = textureLoad(src, vec2<i32>(in.pos.xy), 0);\n"
-        "  return FsOut(clamp(DEC, 0.0, 1.0));\n"
-        "}\n";
-    s.replace(s.find("TY"), 2, uint_twin ? "u32" : "f32");
-    s.replace(s.find("DEC"), 3, decode);
-    return s;
-}
-
-}  // namespace
+// Format classification and WGSL generators live in gpu/depth_twin_helpers.h.
 
 StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(uint8_t depth_format,
                                                                               uint8_t twin_format,
-                                                                              CommandEncoder& encoder) {
+                                                                              CommandEncoder& encoder,
+                                                                              bool depth_unorm16) {
     std::lock_guard lock(objects_mutex_);
-    DepthTwinPipelines& c = depth_twin_pipelines_[uint32_t{depth_format} << 8 | twin_format];
+    const bool unorm16 = depth_unorm16 ||
+                         depth_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Depth16Unorm) ||
+                         twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R16Uint);
+    const uint32_t key = (uint32_t{unorm16 ? 1u : 0u} << 16) | (uint32_t{depth_format} << 8) | twin_format;
+    DepthTwinPipelines& c = depth_twin_pipelines_[key];
     if (c.in_pipeline != 0) {
         return c;
     }
-    const bool uint_twin = twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint);
+    const bool uint_twin = is_uint_depth_twin_format(twin_format);
     // depth -> twin: a compute pass sampling the depth aspect, storing into the twin.
     {
         GpuBindGroupLayoutEntry entries[2] = {};
@@ -3201,7 +3140,8 @@ StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(ui
         c.in_pipeline = allocate_id();
         emit_device_object(c.in_pipeline, encoder, [&](CommandEncoder& dst) {
             const uint32_t module = allocate_id();
-            dst.create_shader_module(module, GpuShaderStage::Compute, depth_twin_in_wgsl(depth_format, twin_format));
+            dst.create_shader_module(module, GpuShaderStage::Compute,
+                                     depth_twin_in_wgsl(depth_format, twin_format, unorm16));
             GpuCreatePipelineLayoutPayload pl{};
             pl.id = allocate_id();
             pl.bind_group_layout_count = 1;
@@ -3231,7 +3171,7 @@ StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(ui
         });
         c.out_pipeline = allocate_id();
         emit_device_object(c.out_pipeline, encoder, [&](CommandEncoder& dst) {
-            const std::string wgsl = depth_twin_out_wgsl(depth_format, twin_format);
+            const std::string wgsl = depth_twin_out_wgsl(depth_format, twin_format, unorm16);
             const uint32_t vs = allocate_id();
             const uint32_t fs = allocate_id();
             dst.create_shader_module(vs, GpuShaderStage::Vertex, wgsl);
@@ -3323,44 +3263,7 @@ uint32_t StateBridgeDevice::depth_twin_group(uint32_t layout, uint32_t depth_tex
     return id;
 }
 
-// Backlog 35, stencil plane. The twin is an unsigned-integer storage texture (r32uint, or r8uint when the
-// stage declares it) holding the 8-bit stencil value.
-namespace {
-
-std::string stencil_twin_in_wgsl(uint8_t twin_format) {
-    const bool r8 = twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R8Uint);
-    std::string s =
-        "@group(0) @binding(0) var src: texture_2d<u32>;\n"
-        "@group(0) @binding(1) var dst: texture_storage_2d<FMT, write>;\n"
-        "@compute @workgroup_size(8, 8, 1)\n"
-        "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
-        "  if (any(id.xy >= textureDimensions(dst))) { return; }\n"
-        "  let s = textureLoad(src, id.xy, 0).x;\n"
-        "  textureStore(dst, id.xy, vec4<u32>(s, 0u, 0u, 0u));\n"
-        "}\n";
-    s.replace(s.find("FMT"), 3, r8 ? "r8uint" : "r32uint");
-    return s;
-}
-
-// One shader per stencil bit: discards the texels whose twin value has the bit clear, so the masked
-// Replace draw (reference = write mask = the bit) sets exactly the texels that hold it.
-std::string stencil_twin_out_wgsl(uint32_t bit) {
-    std::string s =
-        "@group(0) @binding(0) var src: texture_2d<u32>;\n"
-        "struct VsOut { @builtin(position) pos: vec4<f32> };\n"
-        "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {\n"
-        "  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n"
-        "  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0));\n"
-        "}\n"
-        "@fragment fn fs_main(in: VsOut) {\n"
-        "  let v = textureLoad(src, vec2<i32>(in.pos.xy), 0).x;\n"
-        "  if ((v & BITu) == 0u) { discard; }\n"
-        "}\n";
-    s.replace(s.find("BIT"), 3, std::to_string(1u << bit));
-    return s;
-}
-
-}  // namespace
+// Backlog 35, stencil plane WGSL helpers live in gpu/depth_twin_helpers.h.
 
 StateBridgeDevice::StencilTwinPipelines StateBridgeDevice::stencil_twin_pipelines(uint8_t depth_format,
                                                                                   uint8_t twin_format,
@@ -6363,6 +6266,12 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
             if (v->resource_id != v->texture_id && v->resource_id != 0) {
                 att_ids[att_id_count++] = v->resource_id;
             }
+            if (!depth_twin_flush_.empty()) {
+                flush_depth_twin(v->resource_id);
+            }
+            if (has_stencil && !stencil_twin_flush_.empty()) {
+                flush_stencil_twin(v->resource_id);
+            }
         }
     }
     if (att_id_count != 0) {
@@ -6550,7 +6459,16 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uin
     return offset;
 }
 
-bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
+uint64_t CommandListBridge::shader_hash_for_visibility(d3d::BindPoint bind_point,
+                                                       uint32_t visibility) const noexcept {
+    const uint64_t cs = compute_pso_ != nullptr ? compute_pso_->key_.cs_shader : 0ull;
+    const uint64_t ps = graphics_pso_ != nullptr ? graphics_pso_->pso().translation().base.ps_shader : 0ull;
+    const uint64_t vs = graphics_pso_ != nullptr ? graphics_pso_->pso().translation().base.vs_shader : 0ull;
+    return resolve_stage_shader_hash(visibility, bind_point == d3d::BindPoint::Compute, active_compute_shader_, cs, ps,
+                                     vs);
+}
+
+bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
                                         const StateBridgeDevice::GroupLayoutRecord& group,
                                         d3d::CachedBindGroup* cached,
                                         const StateBridgeDevice::SharedBindGroupPlans& plans,
@@ -6562,7 +6480,8 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
     const d3d::BindGroupPlan* plan =
         (plans != nullptr && plan_index < plans->size()) ? &(*plans)[plan_index] : nullptr;
     std::vector<GpuBindGroupEntry2>& entries = scratch_gpu_entries_;
-    gpu_entries(group, *cached, encoder_, &entries);
+    const uint64_t sh_hash = shader_hash_for_visibility(bind_point, 0u);
+    gpu_entries(group, *cached, encoder_, &entries, sh_hash, static_cast<uint32_t>(plan_index));
     cached->relocations = pending_relocations_;
     cached->relocation_epoch = device_.options().relocation_epoch ? device_.options().relocation_epoch() : 0;
     cached->retire_epoch = device_.retire_epoch();
@@ -6825,6 +6744,8 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
     m.binds_home = binds_relocation_home(cached, &m.homes);
     m.relocation_epoch = cached.relocation_epoch;
     m.key_hash = cached.key_hash;
+    m.shader_hash = shader_hash_for_visibility(
+        compute_pass_valid_ ? d3d::BindPoint::Compute : d3d::BindPoint::Graphics, 0u);
     memory_groups_.push_back(std::move(m));
     memory_group_index_.emplace(ident, memory_groups_.size() - 1);
     ++stats_.memory_bind_groups;
@@ -7182,7 +7103,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             m.invalidated = false;
             m.binds_home = binds_relocation_home(m.built, &m.homes);
             std::vector<GpuBindGroupEntry2>& entries = scratch_gpu_entries_;
-            gpu_entries(*m.group, m.built, prelude, &entries);
+            gpu_entries(*m.group, m.built, prelude, &entries, m.shader_hash, static_cast<uint32_t>(m.plan_index));
             m.built.view_ids = pending_view_ids_;
             m.built.null_write_entries = pending_null_writes_;
             note_memory_group_ids(m.built);
@@ -7199,6 +7120,15 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                     entries[r.entry].view = GpuTextureViewDesc{};
                     diagnostics_ |= BridgeDiag::StorageViewNoUsage;
                     ++stats_.storage_views_format_mismatch;
+                    if (r.entry < m.group->entries.size()) {
+                        TextureInfo tinfo{};
+                        const bool has_t = device_.texture_info(r.texture, &tinfo);
+                        record_storage_format_hint(
+                            StorageFormatHintKind::FormatMismatch, m.shader_hash, m.group->entries[r.entry].visibility,
+                            static_cast<uint32_t>(m.plan_index), m.group->entries[r.entry].binding,
+                            has_t ? tinfo.format : pso::DxgiFormat::UNKNOWN, r.format, r.storage_format,
+                            r.depth_twin, r.stencil_twin);
+                    }
                 }
             }
             pending_redirects_.clear();
@@ -7357,7 +7287,9 @@ static bool bind_entry_kind_mismatches_layout(const d3d::BindGroupEntry& e,
 void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& group,
                                     const d3d::CachedBindGroup& cached,
                                     CommandEncoder& side,
-                                    std::vector<GpuBindGroupEntry2>* result) {
+                                    std::vector<GpuBindGroupEntry2>* result,
+                                    uint64_t shader_hash,
+                                    uint32_t group_index) {
     std::vector<GpuBindGroupEntry2>& entries = *result;
     entries.assign(cached.entries.size(), GpuBindGroupEntry2{});
     pending_redirects_.clear();
@@ -7601,6 +7533,15 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                     ++(twin.stencil_twin ? stats_.stencil_twin_bindings : stats_.depth_twin_bindings);
                 } else if (depth_texture) {
                     ++stats_.storage_views_depth_untwinned;  // no twin possible: the writes are lost
+                    const bool stencil_aspect = out.view.aspect == static_cast<uint8_t>(GpuTextureAspect::StencilOnly);
+                    const uint8_t depth_wgpu = texture_format_code(info.format, pso::FormatUsage::DepthStencil,
+                                                                   device_.options().features, nullptr);
+                    const uint64_t sh = shader_hash != 0 ? shader_hash
+                                                         : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility);
+                    record_storage_format_hint(StorageFormatHintKind::DepthUntwinned, sh, layout.visibility,
+                                               group_index, layout.binding, info.format,
+                                               depth_wgpu != 0 ? depth_wgpu : own, layout.storage_format, true,
+                                               stencil_aspect);
                     out.resource_id = 0;
                     out.view = GpuTextureViewDesc{};
                     diagnostics_ |= BridgeDiag::StorageViewNoUsage;
@@ -7637,6 +7578,12 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                 } else if (e.resource_id != 0 && !format_ok) {
                     // WebGPU requires the storage format to be the texture's: another format
                     // invalidates the bind group and the whole command buffer. Bound null instead.
+                    const uint64_t sh = shader_hash != 0 ? shader_hash
+                                                         : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility);
+                    record_storage_format_hint(StorageFormatHintKind::FormatMismatch, sh, layout.visibility,
+                                               group_index, layout.binding,
+                                               known ? info.format : pso::DxgiFormat::UNKNOWN, own,
+                                               layout.storage_format, false, false);
                     out.resource_id = 0;
                     out.view = GpuTextureViewDesc{};
                     diagnostics_ |= BridgeDiag::StorageViewNoUsage;
@@ -7799,20 +7746,18 @@ bool CommandListBridge::depth_twin_redirect(const GpuBindGroupLayoutEntry& layou
     // untwinned); volume and cube views have none either.
     const D dim = layout.view_dimension == static_cast<uint8_t>(D::Undefined) ? D::Dim2D
                                                                              : static_cast<D>(layout.view_dimension);
+    const bool stencil = view.aspect == static_cast<uint8_t>(GpuTextureAspect::StencilOnly);
+    const uint32_t features = device_.options().features;
     if (layout.visibility == 0 || (layout.visibility & ~GpuShaderStageBits::Compute) != 0 ||
         info.sample_count > 1 || info.dimension != GpuTextureDimension::Dim2D ||
-        !twin_storage_format_ok(layout.storage_format) || (dim != D::Dim2D && dim != D::Dim2DArray) ||
+        !twin_storage_format_ok(layout.storage_format, features, stencil) || (dim != D::Dim2D && dim != D::Dim2DArray) ||
         view.base_mip_level >= std::max(info.mip_levels, 1u)) {
         return false;
     }
-    const bool stencil = view.aspect == static_cast<uint8_t>(GpuTextureAspect::StencilOnly);
-    // The stencil plane twins as an unsigned-integer storage texture only.
-    if (stencil && layout.storage_format != static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint) &&
-        layout.storage_format != static_cast<uint8_t>(pso::WgpuTextureFormat::R8Uint)) {
-        return false;
+    uint8_t depth_format = texture_format_code(info.format, pso::FormatUsage::DepthStencil, features, nullptr);
+    if (depth_format == 0 && info.created_format != pso::WgpuTextureFormat::Undefined) {
+        depth_format = static_cast<uint8_t>(info.created_format);
     }
-    const uint8_t depth_format =
-        texture_format_code(info.format, pso::FormatUsage::DepthStencil, device_.options().features, nullptr);
     if (stencil ? !pso::has_stencil_aspect(static_cast<pso::WgpuTextureFormat>(depth_format))
                 : !pso::has_depth_aspect(static_cast<pso::WgpuTextureFormat>(depth_format))) {
         return false;
@@ -7838,6 +7783,7 @@ bool CommandListBridge::depth_twin_redirect(const GpuBindGroupLayoutEntry& layou
     r.depth_twin = true;
     r.stencil_twin = stencil;
     r.depth_format = depth_format;
+    r.depth_unorm16 = !stencil && is_unorm16_depth_format(info.format, depth_format);
     r.intermediate =
         device_.intermediate_storage_texture(resource_id, info, layout.storage_format, side, stencil, r.mip);
     *out = r;
@@ -7938,7 +7884,7 @@ bool CommandListBridge::emit_depth_twin_in(const StorageRedirect& r) {
             continue;
         }
         const StateBridgeDevice::DepthTwinPipelines p =
-            device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_);
+            device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_, r.depth_unorm16);
         const uint32_t group = device_.depth_twin_group(p.in_layout, r.texture, r.intermediate, true,
                                                         r.storage_format, r.mip, layer, encoder_);
         encoder_.set_compute_pipeline(p.in_pipeline);
@@ -7965,7 +7911,8 @@ void CommandListBridge::emit_depth_twin_out_sub(const StorageRedirect& r, uint32
     if (!depth_twin_.needs_copy_out(r.texture, mip, layer)) {
         return;
     }
-    const StateBridgeDevice::DepthTwinPipelines p = device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_);
+    const StateBridgeDevice::DepthTwinPipelines p =
+        device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_, r.depth_unorm16);
     const uint32_t group = device_.depth_twin_group(p.out_layout, r.texture, r.intermediate, false, r.storage_format,
                                                     mip, layer, encoder_);
     GpuBeginRenderPassPayload pass{};
@@ -8565,7 +8512,8 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
 bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
                                          StateBridgeDevice::PipelineLayoutRecord* layout,
                                          const d3d::BindGroupPlan* st_spill_plan,
-                                         st_spill::Slice* out_slice) {
+                                         st_spill::Slice* out_slice,
+                                         uint64_t shader_hash) {
     pending_st_spill_active_ = false;
     pending_st_spill_slice_ = {};
     if (layout == nullptr || !layout->st_spill || out_slice == nullptr) {
@@ -8611,8 +8559,35 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
         const bool depth_texture =
             is_depth_stencil_format(info.format) || device_.is_depth_resource(e.resource_id);
         if (depth_texture) {
+            const StSpillDepthTwinPlan dp = plan_st_spill_depth_twin(
+                info.format, info.created_format, view.aspect, le.storage_format, tex_3d, features);
+            if (dp.supported) {
+                st_spill::ResolvedTarget t{};
+                t.texture_id = e.resource_id;
+                t.intermediate_texture_id =
+                    device_.intermediate_storage_texture(e.resource_id, info, dp.twin_format, encoder_, dp.stencil, mip);
+                t.width = width;
+                t.height = height;
+                t.depth = 1u;
+                t.mip = mip;
+                t.base_layer = base_layer;
+                t.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+                t.scatter_format = dp.twin_format;
+                t.target_format = dp.depth_format;
+                t.depth_twin = true;
+                t.stencil_twin = dp.stencil;
+                t.depth_unorm16 = dp.depth_unorm16;
+                ++(dp.stencil ? stats_.stencil_twin_bindings : stats_.depth_twin_bindings);
+                return t;
+            }
+            ++stats_.storage_views_depth_untwinned;
             diagnostics_ |= BridgeDiag::StorageViewNoUsage;
             ++stats_.storage_views_without_usage;
+            record_storage_format_hint(StorageFormatHintKind::DepthUntwinned, shader_hash,
+                                       le.visibility != 0 ? le.visibility : GpuShaderStageBits::Compute,
+                                       st_spill::kBindGroup, le.binding, info.format,
+                                       dp.depth_format != 0 ? dp.depth_format : own, le.storage_format, true,
+                                       dp.stencil);
             return {};
         }
 
@@ -8793,9 +8768,10 @@ void CommandListBridge::flush_st_spill() {
     st_spill_pin_scratch_.push_back(params_ring);
 
     for (const st_spill::ScatterOp& op : st_spill_plan_scratch_.scatters) {
-        const uint32_t scatter_dst = op.needs_render_out ? op.intermediate_texture_id : op.texture_id;
+        const bool use_intermediate = op.needs_render_out || op.depth_twin;
+        const uint32_t scatter_dst = use_intermediate ? op.intermediate_texture_id : op.texture_id;
         StorageRedirect redirect{};
-        if (op.needs_render_out) {
+        if (use_intermediate) {
             redirect.texture = op.texture_id;
             redirect.intermediate = op.intermediate_texture_id;
             redirect.format = op.target_format;
@@ -8808,11 +8784,23 @@ void CommandListBridge::flush_st_spill() {
             redirect.extent[0] = op.width;
             redirect.extent[1] = op.height;
             redirect.extent[2] = 1u;
-            redirect.render_copy_out = true;
+            redirect.depth_twin = op.depth_twin;
+            redirect.stencil_twin = op.stencil_twin;
+            redirect.depth_format = op.depth_twin ? op.target_format : 0u;
+            redirect.depth_unorm16 = op.depth_unorm16;
+            redirect.render_copy_out = op.needs_render_out && !op.depth_twin;
             device_.note_intermediates_used(std::span<const uint32_t>(&op.intermediate_texture_id, 1u));
             // Preserve 100% of unwritten texels across sparse dispatches before scattering dirty
-            // texels into the storage intermediate and blitting back via fullscreen render pass.
-            emit_storage_conversion(redirect, /*into_intermediate=*/true);
+            // texels into the twin / storage intermediate and copying back to the target texture.
+            if (op.depth_twin) {
+                if (op.stencil_twin) {
+                    emit_stencil_twin_in(redirect);
+                } else {
+                    emit_depth_twin_in(redirect);
+                }
+            } else {
+                emit_storage_conversion(redirect, /*into_intermediate=*/true);
+            }
         }
 
         const StateBridgeDevice::StSpillPipeline scatter_pass =
@@ -8830,7 +8818,18 @@ void CommandListBridge::flush_st_spill() {
         st_spill_pin_scratch_.push_back(scatter_bg);
         ++stats_.st_spill_scatters;
 
-        if (op.needs_render_out) {
+        if (op.depth_twin) {
+            if (op.stencil_twin) {
+                stencil_twin_.note_twin_written(redirect.texture, redirect.mip, redirect.base_layer);
+                stencil_twin_flush_[redirect.texture] = redirect;
+                emit_stencil_twin_out(redirect);
+            } else {
+                depth_twin_.note_twin_written(redirect.texture, redirect.mip, redirect.base_layer);
+                depth_twin_flush_[redirect.texture] = redirect;
+                emit_depth_twin_out(redirect);
+            }
+            ++stats_.st_spill_render_outs;
+        } else if (op.needs_render_out) {
             emit_storage_render_out(redirect);
             ++stats_.st_spill_render_outs;
         }
@@ -9131,9 +9130,11 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         }
         has_ro_pack_slice = true;
     }
+    active_compute_shader_ = state->key_.cs_shader;
     if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->st_spill &&
         state->layout_->groups.size() > st_spill::kBindGroup) {
-        if (!prepare_st_spill(bind_point, state->layout_, state->st_spill_plan_.get(), &st_spill_slice)) {
+        if (!prepare_st_spill(bind_point, state->layout_, state->st_spill_plan_.get(), &st_spill_slice,
+                              state->key_.cs_shader)) {
             return nullptr;
         }
         has_st_spill_slice = true;
