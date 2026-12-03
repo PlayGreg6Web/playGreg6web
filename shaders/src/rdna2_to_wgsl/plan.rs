@@ -1,7 +1,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use naga::{Interpolation, StorageFormat};
+use naga::Interpolation;
 
 use crate::binding_pack::{canonicalize_binding_source, insert_known_table_sgpr};
 use crate::convert::ShaderStage;
@@ -3058,34 +3058,20 @@ pub(super) fn plan_program(
             .collect()
     };
 
-    // Explicit storage-texture UAV formats (from `--storage-format-hints`, mapped to their
-    // descriptor-table or root-descriptor slot by the packer). Absent keys default to `Rgba8Unorm`.
-    let storage_tex_formats: BTreeMap<ResourceKey, StorageFormat> =
-        if options.storage_tex_formats.is_empty() {
-            BTreeMap::new()
-        } else {
-            storage_tex_dims
-                .keys()
-                .filter_map(|&k| {
-                    let table_key = match k {
-                        ResourceKey::Table {
-                            user_sgpr,
-                            table_byte_offset,
-                        } => (user_sgpr, table_byte_offset),
-                        ResourceKey::RootDescriptor {
-                            user_sgpr,
-                            table_byte_offset,
-                        } => (user_sgpr, table_byte_offset.unwrap_or(0)),
-                        _ => return None,
-                    };
-                    options
-                        .storage_tex_formats
-                        .get(&table_key)
-                        .copied()
-                        .map(|fmt| (k, fmt))
-                })
-                .collect()
-        };
+    // Resolve storage-texture UAV formats: Priority 1 = explicit `--storage-format-hints`,
+    // Priority 2 = static RDNA2 ISA inference (`dmask`, `d16`, VGPR/SGPR scalar-class dataflow),
+    // Priority 3 = fallback `StorageFormat::Rgba8Unorm` (absent keys).
+    let storage_tex_formats = super::storage_format_infer::resolve_storage_tex_formats(
+        active,
+        stage,
+        &reachable_inst,
+        &storage_tex_dims,
+        &inst_storage_tex_keys,
+        &inst_storage_tex_dispatches,
+        &inst_tex_keys,
+        &inst_tex_dispatches,
+        &options.storage_tex_formats,
+    );
 
     let min_vec4s = options.min_cbv_vec4_count.clamp(1, MAX_CBV_VEC4_COUNT);
     let cbv_slots: Vec<CbvSlotPlan> = cbv_usage

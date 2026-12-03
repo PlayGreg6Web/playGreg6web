@@ -32,6 +32,7 @@ mod rectlist_expand;
 mod rodata_pool;
 mod scalar_root_constants;
 mod sdwa;
+mod storage_format_infer;
 mod types;
 mod unresolved_reason;
 mod wgsl_compact;

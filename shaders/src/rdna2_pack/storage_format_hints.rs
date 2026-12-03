@@ -68,13 +68,18 @@ impl StorageFormatHints {
 }
 
 /// Map a canonical lowercase WebGPU storage texture format name to its [`naga::StorageFormat`].
+///
+/// Sub-32-bit 1-channel and 2-channel integer formats (`r8uint`, `r16uint`, `rg8uint`, `rg16uint`,
+/// `r8sint`, `r16sint`, `rg8sint`, `rg16sint`) are redirected losslessly to their 32-bit core
+/// WebGPU storage equivalents (`r32uint`/`rg32uint`/`r32sint`/`rg32sint`) matching the runtime's
+/// integer storage-texture widening path.
 pub fn parse_storage_format_name(name: &str) -> Option<StorageFormat> {
     match name {
-        "r32uint" => Some(StorageFormat::R32Uint),
-        "r32sint" => Some(StorageFormat::R32Sint),
+        "r8uint" | "r16uint" | "r32uint" => Some(StorageFormat::R32Uint),
+        "r8sint" | "r16sint" | "r32sint" => Some(StorageFormat::R32Sint),
         "r32float" => Some(StorageFormat::R32Float),
-        "rg32uint" => Some(StorageFormat::Rg32Uint),
-        "rg32sint" => Some(StorageFormat::Rg32Sint),
+        "rg8uint" | "rg16uint" | "rg32uint" => Some(StorageFormat::Rg32Uint),
+        "rg8sint" | "rg16sint" | "rg32sint" => Some(StorageFormat::Rg32Sint),
         "rg32float" => Some(StorageFormat::Rg32Float),
         "rgba8unorm" => Some(StorageFormat::Rgba8Unorm),
         "rgba8snorm" => Some(StorageFormat::Rgba8Snorm),

@@ -137,6 +137,15 @@ fn parses_storage_format_hints_all_formats_and_skips_unknown() {
         ("rgba32sint", StorageFormat::Rgba32Sint, 42),
         ("rgba32float", StorageFormat::Rgba32Float, 43),
         ("bgra8unorm", StorageFormat::Bgra8Unorm, 27),
+        // Sub-32-bit 1ch/2ch integer formats redirect losslessly to 32-bit core WebGPU formats.
+        ("r8uint", StorageFormat::R32Uint, 14),
+        ("r16uint", StorageFormat::R32Uint, 14),
+        ("rg8uint", StorageFormat::Rg32Uint, 33),
+        ("rg16uint", StorageFormat::Rg32Uint, 33),
+        ("r8sint", StorageFormat::R32Sint, 15),
+        ("r16sint", StorageFormat::R32Sint, 15),
+        ("rg8sint", StorageFormat::Rg32Sint, 34),
+        ("rg16sint", StorageFormat::Rg32Sint, 34),
     ];
     for (name, expected, expected_code) in all_formats {
         assert_eq!(parse_storage_format_name(name), Some(expected), "format {name}");
@@ -206,16 +215,49 @@ fn image_store_dmask_and_d16_emit_bit_exact_naga_valid_wgsl_and_wgpu_codes() {
         (StorageFormat::Bgra8Unorm, "bgra8unorm", 27u8, "float"),
     ];
 
-    // Unhinted default remains rgba8unorm (22).
-    let default_bytes = single_uav_store_program(0x1, 1, false);
-    let default_out = translate_rdna2_to_wgsl(
-        &default_bytes,
+    // Unhinted `single_uav_store_program(0x1, 1, false)` writes integer ALU (`v_add_nc_u32`) with
+    // `dmask=0x1`, so static ISA inference infers `r32uint` (14) automatically.
+    let inferred_bytes = single_uav_store_program(0x1, 1, false);
+    let inferred_out = translate_rdna2_to_wgsl(
+        &inferred_bytes,
         &Rdna2TranslateOptions {
             stage: Rdna2StageOverride::Compute,
             ..Rdna2TranslateOptions::default()
         },
     )
-    .expect("default translates");
+    .expect("inferred translates");
+    assert!(inferred_out.naga_validated);
+    assert_wgsl_roundtrip_valid(&inferred_out.wgsl);
+    assert!(
+        has_storage_tex_decl(&inferred_out.wgsl, "2d", "r32uint"),
+        "expected static r32uint inference:\n{}",
+        inferred_out.wgsl
+    );
+    let inferred_uav = inferred_out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "storage-texture")
+        .expect("storage-texture binding");
+    assert_eq!(inferred_uav.storage_format, Some(14));
+
+    // Unhinted 4-channel float store remains rgba8unorm (22) because rgba8unorm vs bgra8unorm vs
+    // rgba16float cannot be distinguished statically.
+    let mut float4_words = vec![
+        enc_sop1(0x03, 20, 4),
+        enc_sop1(0x03, 21, 0x80),
+    ];
+    float4_words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x20, false, false));
+    float4_words.push(enc_vop1(0x01, 8, 242)); // v8 = 1.0
+    float4_words.extend_from_slice(&enc_mimg_ex(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    float4_words.push(enc_sopp(0x01, 0));
+    let default_out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&float4_words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Compute,
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("4-ch float default translates");
     assert!(default_out.naga_validated);
     assert_wgsl_roundtrip_valid(&default_out.wgsl);
     assert!(
