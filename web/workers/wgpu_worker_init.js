@@ -1415,6 +1415,7 @@
       if (initPayload.bgTrace ?? options.bgTrace) resolveSiblingModule('PlayGta6BindGroupLifecycleTrace', './bind_group_lifecycle_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in bind-group id lifecycle trace
       if (initPayload.rbTrace ?? options.rbTrace) resolveSiblingModule('PlayGta6ReadbackStallTrace', './readback_stall_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in read-back / drain stall trace
       resolveSiblingModule('PlayGta6RingDrainSlicer', './ring_drain_slicer.js')?.install(state.processor, initPayload.drainSliceMs ?? options.drainSliceMs); // #2419 time-sliced ring drain (?drainSliceMs=, 0 = off)
+      resolveSiblingModule('PlayGta6WgslSourceCache', './wgsl_source_cache.js')?.install(state.processor, { maxMb: initPayload.wgslSourceCacheMb ?? options.wgslSourceCacheMb }); // #2419 WGSL text kept apart from the module LRU
       if (state.attachedRing) {
         state.processor.attachRing(state.attachedRing);
       }
