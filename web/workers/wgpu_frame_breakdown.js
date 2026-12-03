@@ -624,6 +624,15 @@
       this._curFrameStartMs = -1;
       this._curDraws = 0;
       this._curDispatches = 0;
+      // Wall time between consecutive endFrame() calls (present to present), kept apart from the
+      // phase sum so a phase sum larger than the frame's wall time shows up as a timing artifact.
+      this._prevEndMs = -1;
+      this._lastWallMs = -1;
+      this._worstWallMs = -1;
+      this._maxWallMs = -1;
+      this._maxWallFrameIndex = 0;
+      this._maxWallPhaseSum = 0;
+      this._phaseOverWallFrames = 0;
 
       this._hasLastFrame = false;
       this._lastFrameIndex = 0;
@@ -754,6 +763,24 @@
           totalMs = wallDelta;
         }
       }
+      let wallMs = -1;
+      if (typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs >= 0) {
+        if (this._prevEndMs >= 0 && nowMs >= this._prevEndMs) {
+          wallMs = nowMs - this._prevEndMs;
+        }
+        this._prevEndMs = nowMs;
+      }
+      if (wallMs >= 0) {
+        // 1 ms slack for clock granularity; anything above that cannot be real per-frame work.
+        if (phaseSum > wallMs + 1) {
+          this._phaseOverWallFrames += 1;
+        }
+        if (wallMs > this._maxWallMs) {
+          this._maxWallMs = wallMs;
+          this._maxWallFrameIndex = resolvedFrame;
+          this._maxWallPhaseSum = phaseSum;
+        }
+      }
       const frameDraws = draws !== null && draws !== undefined ? toNonNegInt(draws, 0) : this._curDraws;
       const frameDispatches =
         dispatches !== null && dispatches !== undefined ? toNonNegInt(dispatches, 0) : this._curDispatches;
@@ -764,6 +791,7 @@
       this._hasLastFrame = true;
       this._lastFrameIndex = resolvedFrame;
       this._lastTotalMs = totalMs;
+      this._lastWallMs = wallMs;
       this._lastDraws = frameDraws;
       this._lastDispatches = frameDispatches;
       const cum = this._cumPhases;
@@ -778,6 +806,7 @@
         this._hasWorstFrame = true;
         this._worstFrameIndex = resolvedFrame;
         this._worstTotalMs = totalMs;
+        this._worstWallMs = wallMs;
         this._worstDraws = frameDraws;
         this._worstDispatches = frameDispatches;
         for (let i = 0; i < PHASE_COUNT; i += 1) {
@@ -810,9 +839,10 @@
       this._curDispatches = 0;
     }
 
-    _fillFrameSnapshot(target, frameIndex, totalMs, phasesArr, baseOffset, draws, dispatches) {
+    _fillFrameSnapshot(target, frameIndex, totalMs, phasesArr, baseOffset, draws, dispatches, wallMs = -1) {
       target.frame = toNonNegInt(frameIndex, 0);
       target.totalMs = roundMs(totalMs);
+      target.wallMs = wallMs >= 0 ? roundMs(wallMs) : null;
       target.packetDecodeMs = roundMs(phasesArr[baseOffset + PHASE_PACKET_DECODE]);
       target.bindGroupsMs = roundMs(phasesArr[baseOffset + PHASE_BIND_GROUPS]);
       target.uploadsAndClearsMs = roundMs(phasesArr[baseOffset + PHASE_UPLOADS_AND_CLEARS]);
@@ -922,7 +952,8 @@
           this._lastPhases,
           0,
           this._lastDraws,
-          this._lastDispatches
+          this._lastDispatches,
+          this._lastWallMs
         );
       } else {
         target.lastFrame = null;
@@ -938,7 +969,8 @@
           this._worstPhases,
           0,
           this._worstDraws,
-          this._worstDispatches
+          this._worstDispatches,
+          this._worstWallMs
         );
       } else {
         target.worstFrame = null;
@@ -963,6 +995,17 @@
         target.rollingWorstFrame = null;
       }
 
+      if (this._maxWallMs >= 0) {
+        const wallTarget =
+          target.worstWallFrame && typeof target.worstWallFrame === 'object' ? target.worstWallFrame : {};
+        wallTarget.frame = toNonNegInt(this._maxWallFrameIndex, 0);
+        wallTarget.wallMs = roundMs(this._maxWallMs);
+        wallTarget.phaseSumMs = roundMs(this._maxWallPhaseSum);
+        target.worstWallFrame = wallTarget;
+      } else {
+        target.worstWallFrame = null;
+      }
+      target.phaseOverWallFrames = this._phaseOverWallFrames;
       target.frames = frames;
       target.rollingWindowFrames = this._ringLen;
       return target;

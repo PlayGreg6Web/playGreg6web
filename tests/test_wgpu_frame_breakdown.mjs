@@ -413,3 +413,33 @@ test('WgpuCommandProcessor skips quarantined draws/dispatches and exports breakd
 
   proc.destroy();
 });
+
+test('FrameBreakdownTracker reports present-to-present wall time and flags phase sums above it (#2419)', () => {
+  const t = new FrameBreakdownTracker({ rollingWindowFrames: 4 });
+  // No beginFrame(): wall time comes from consecutive endFrame() timestamps; totalMs stays the phase sum.
+  t.recordPhase(FRAME_BREAKDOWN_PHASE.PASS_ENCODE, 2);
+  t.endFrame(1, 1000);
+  t.recordPhase(FRAME_BREAKDOWN_PHASE.BIND_GROUPS, 5);
+  t.endFrame(2, 1016);
+  // A phantom frame: 60 s of bind-group time inside a 2 s present gap.
+  t.recordPhase(FRAME_BREAKDOWN_PHASE.BIND_GROUPS, 60000);
+  t.endFrame(3, 3016);
+  t.recordPhase(FRAME_BREAKDOWN_PHASE.UPLOADS_AND_CLEARS, 4);
+  t.endFrame(4, 7016);
+
+  const s = t.getFrameBreakdownSummary();
+  assert.equal(s.lastFrame.wallMs, 4000);
+  assert.equal(s.lastFrame.totalMs, 4);
+  assert.equal(s.worstFrame.frame, 3);
+  assert.equal(s.worstFrame.totalMs, 60000);
+  assert.equal(s.worstFrame.wallMs, 2000);
+  assert.deepEqual(s.worstWallFrame, { frame: 4, wallMs: 4000, phaseSumMs: 4 });
+  assert.equal(s.phaseOverWallFrames, 1);
+
+  t.reset();
+  const empty = t.getFrameBreakdownSummary();
+  assert.equal(empty.worstWallFrame, null);
+  assert.equal(empty.phaseOverWallFrames, 0);
+  t.endFrame(1, 50);
+  assert.equal(t.getFrameBreakdownSummary().lastFrame.wallMs, null);
+});

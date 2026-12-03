@@ -9036,6 +9036,14 @@ def digest(
             fb_parts.append(f"avg_ms={float(fb_avg['totalMs']):.3f}")
         if isinstance(fb_worst.get("totalMs"), (int, float)):
             fb_parts.append(f"worst_ms={float(fb_worst['totalMs']):.3f}")
+        fb_wall = frame_breakdown.get("worstWallFrame") if isinstance(frame_breakdown.get("worstWallFrame"), Mapping) else {}
+        if isinstance(fb_wall.get("wallMs"), (int, float)):
+            fb_parts.append(
+                f"worst_wall_ms={float(fb_wall['wallMs']):.3f}@f{_sanitize_optional_non_negative_int(fb_wall.get('frame')) or 0}"
+            )
+        fb_over = _sanitize_optional_non_negative_int(frame_breakdown.get("phaseOverWallFrames"))
+        if fb_over:
+            fb_parts.append(f"phase_over_wall_frames={fb_over}")
         phase_bits: list[str] = []
         for label, key in (
             ("decode", "packetDecodeMs"),
@@ -9530,6 +9538,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "per-10 s [rb_trace] lines with read-back latencies and worker idle split by cause (#2419)",
     )
     p.add_argument(
+        "--gpu-call-timing",
+        action="store_true",
+        help="opt-in WebGPU call timing (?gpuCallTiming=1, web/workers/gpu_call_timing.js): one "
+        "[gpu_call_slow] line per WebGPU call over 250 ms and a per-second [gpu_call] histogram (#2419)",
+    )
+    p.add_argument(
         "--visual-probe",
         action="store_true",
         default=False,
@@ -9721,6 +9735,8 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("bgTrace", "1")]
     if args.rb_trace:
         pipeline_warm_query = [*pipeline_warm_query, ("rbTrace", "1")]
+    if args.gpu_call_timing:
+        pipeline_warm_query = [*pipeline_warm_query, ("gpuCallTiming", "1")]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),

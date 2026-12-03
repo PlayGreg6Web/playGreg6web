@@ -379,6 +379,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let visualProbe = null;
       // #2419: opt-in synchronous build of pending compute pipelines instead of skipping dispatches.
       let computeNoSkip = null;
+      // #2419: opt-in WebGPU call timing (web/workers/gpu_call_timing.js).
+      let gpuCallTiming = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -403,13 +405,15 @@ export function bootstrapPlayGta6App(options = {}) {
           visualProbe = parseBooleanQueryFlag(v);
         } else if (lower === 'computenoskip' || lower === 'compute_no_skip') {
           computeNoSkip = parseBooleanQueryFlag(v);
+        } else if (lower === 'gpucalltiming' || lower === 'gpu_call_timing') {
+          gpuCallTiming = parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null };
     }
   })();
   const splashOverlayOptions =
@@ -930,6 +934,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (skipShaderQuery.computeNoSkip === true) {
       fields.computeNoSkip = true;
+    }
+    if (skipShaderQuery.gpuCallTiming === true) {
+      fields.gpuCallTiming = true;
     }
     const resolvedVisualProbe =
       typeof options.visualProbe === 'boolean' ? options.visualProbe : skipShaderQuery.visualProbe;

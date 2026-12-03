@@ -3836,10 +3836,10 @@ class WgpuCommandProcessor {
       this._skippedDrawCount += 1;
       return;
     }
-    const t0 = dt && typeof dt.recordPassCmdDraw === 'function' ? this._getNowMs() : 0;
+    const t0 = dt && typeof dt.recordPassCmdDraw === 'function' ? defaultNowMs() : 0;
     const res = this._passDispatch.executePresentRenderDraw(this, drawOpName, cmd, isIndexed, indirectBuffer);
     if (dt && typeof dt.recordPassCmdDraw === 'function') {
-      dt.recordPassCmdDraw(this._getNowMs() - t0);
+      dt.recordPassCmdDraw(defaultNowMs() - t0);
     }
     return res;
   }
@@ -3852,10 +3852,10 @@ class WgpuCommandProcessor {
     if (typeof flushPendingTextureClearsForProcessor === 'function') flushPendingTextureClearsForProcessor(this);
     this._hasPendingBatchedCopyOrClear = false;
     const dt = this._diagnosticsTracker;
-    const t0 = dt && typeof dt.recordPresentFlush === 'function' ? this._getNowMs() : 0;
+    const t0 = dt && typeof dt.recordPresentFlush === 'function' ? defaultNowMs() : 0; // frame_breakdown clock: performance.now(), not the telemetry clock (#2419)
     const res = this._passDispatch.flushPresent(this, opts);
     if (dt && typeof dt.recordPresentFlush === 'function') {
-      dt.recordPresentFlush(this, t0, this._getNowMs());
+      dt.recordPresentFlush(this, t0, defaultNowMs());
     }
     return res;
   }
@@ -3936,10 +3936,10 @@ class WgpuCommandProcessor {
     }
     const wantTime =
       dt && typeof dt.needsPacketTiming === 'function' && dt.needsPacketTiming(opcode);
-    const t0 = wantTime ? this._getNowMs() : 0;
+    const t0 = wantTime ? defaultNowMs() : 0;
     const res = this._passDispatch.dispatchPacket(this, opcode, view, payloadOffset, payloadBytes);
     if (dt && typeof dt.afterPacket === 'function') {
-      dt.afterPacket(opcode, wantTime ? this._getNowMs() - t0 : 0);
+      dt.afterPacket(opcode, wantTime ? defaultNowMs() - t0 : 0);
     }
     return res;
   }
