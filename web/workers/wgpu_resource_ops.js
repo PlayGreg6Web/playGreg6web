@@ -2490,11 +2490,19 @@
           processor._deferredGpuDestroys.push(resource);
           if (recordedBytes > 0) {
             processor._pendingDeferredDestroyBytes += recordedBytes;
+            processor._queuedDeferredDestroyBytes =
+              (typeof processor._queuedDeferredDestroyBytes === 'number'
+                ? processor._queuedDeferredDestroyBytes
+                : 0) + recordedBytes;
           }
           // W371 / #1077: Prevent unbounded pre-present deferred-destroy accumulation during
           // long loading bursts where many buffers/textures are overwritten before Present.
           // Under high live VRAM (>= 1 GiB), tighten the high-water byte cap to 64 MiB so
           // churned world-streaming textures are destroyed promptly instead of ballooning peak VRAM.
+          // Measure only queued (not already in-flight) deferred-destroy bytes so resources
+          // already submitted to a GPU fence do not trigger repeated redundant high-water flushes
+          // on every subsequent destroy, and throttle mid-frame flushes (while passCommands are
+          // non-empty and drain cannot run yet) to once per effectiveMaxDestroyBytes delta.
           const liveVramBytes =
             (typeof processor._liveTextureBytes === 'number' ? processor._liveTextureBytes : 0) +
             (typeof processor._liveBufferBytes === 'number' ? processor._liveBufferBytes : 0);
@@ -2502,26 +2510,38 @@
           const effectiveMaxDestroyBytes = underHighLiveVram
             ? Math.min(processor._maxDeferredGpuDestroyBytes, HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES)
             : processor._maxDeferredGpuDestroyBytes;
+          const queuedDeferredBytes =
+            typeof processor._queuedDeferredDestroyBytes === 'number'
+              ? processor._queuedDeferredDestroyBytes
+              : processor._pendingDeferredDestroyBytes;
+          const hasPassCommands =
+            Array.isArray(processor._passCommands) && processor._passCommands.length > 0;
           if (
             processor._deferredGpuDestroys.length >= processor._maxDeferredGpuDestroys ||
-            processor._pendingDeferredDestroyBytes >= effectiveMaxDestroyBytes
+            queuedDeferredBytes >= effectiveMaxDestroyBytes
           ) {
             if (processor._pendingEncoder !== null && !processor._hasPendingUploadCommands) {
               processor._pendingEncoder = null;
             }
             if (processor._pendingEncoder !== null && processor._hasPendingUploadCommands) {
-              processor._deferredHighWaterFlushes += 1;
-              processor._flushPendingUploads(false);
-              if (
-                processor._pendingEncoder === null &&
-                (!Array.isArray(processor._passCommands) || processor._passCommands.length === 0)
-              ) {
-                processor._drainDeferredGpuDestroys();
+              const lastMidFrameFlushBytes =
+                typeof processor._lastMidFrameDeferredFlushBytes === 'number'
+                  ? processor._lastMidFrameDeferredFlushBytes
+                  : 0;
+              const shouldFlushMidFrame =
+                !hasPassCommands ||
+                queuedDeferredBytes - lastMidFrameFlushBytes >= effectiveMaxDestroyBytes;
+              if (shouldFlushMidFrame) {
+                processor._deferredHighWaterFlushes += 1;
+                if (hasPassCommands) {
+                  processor._lastMidFrameDeferredFlushBytes = queuedDeferredBytes;
+                }
+                processor._flushPendingUploads(false);
+                if (processor._pendingEncoder === null && !hasPassCommands) {
+                  processor._drainDeferredGpuDestroys();
+                }
               }
-            } else if (
-              processor._pendingEncoder === null &&
-              (!Array.isArray(processor._passCommands) || processor._passCommands.length === 0)
-            ) {
+            } else if (processor._pendingEncoder === null && !hasPassCommands) {
               processor._deferredHighWaterFlushes += 1;
               processor._drainDeferredGpuDestroys();
             }
@@ -2620,6 +2640,8 @@
       const batch = processor._deferredGpuDestroys;
       processor._deferredGpuDestroys = [];
       processor._deferredGpuDestroysSet.clear();
+      processor._queuedDeferredDestroyBytes = 0;
+      processor._lastMidFrameDeferredFlushBytes = 0;
       for (let i = 0; i < batch.length; i += 1) {
         const res = batch[i];
         if (res) {
@@ -2695,6 +2717,8 @@
       const batch = processor._deferredGpuDestroys;
       processor._deferredGpuDestroys = [];
       processor._deferredGpuDestroysSet.clear();
+      processor._queuedDeferredDestroyBytes = 0;
+      processor._lastMidFrameDeferredFlushBytes = 0;
 
       if (immediate) {
         for (let i = 0; i < batch.length; i += 1) {
@@ -3148,6 +3172,8 @@
       const pending = Array.isArray(processor._deferredGpuDestroys) ? processor._deferredGpuDestroys : [];
       processor._deferredGpuDestroys = [];
       processor._deferredGpuDestroysSet.clear();
+      processor._queuedDeferredDestroyBytes = 0;
+      processor._lastMidFrameDeferredFlushBytes = 0;
       for (let i = 0; i < pending.length; i += 1) {
         const res = pending[i];
         if (!res) continue;
@@ -7413,6 +7439,10 @@
               processor._deferredResourceBytes.set(buffer, byteSize);
             }
             processor._pendingDeferredDestroyBytes += byteSize;
+            processor._queuedDeferredDestroyBytes =
+              (typeof processor._queuedDeferredDestroyBytes === 'number'
+                ? processor._queuedDeferredDestroyBytes
+                : 0) + byteSize;
           }
           if (
             processor._pendingDeferredDestroyBytes > ASYNC_DEFERRED_DESTROY_FLUSH_BYTES &&

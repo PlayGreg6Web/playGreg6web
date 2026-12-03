@@ -19,7 +19,7 @@
   const DEFAULT_TOP_LAYOUTS_LIMIT = 8;
   const MAX_TRACKED_LAYOUT_STATS = 4096;
   const DEFAULT_MAX_EVICTED_IDS = 16384;
-  const DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS = 512;
+  const DEFAULT_MAX_PRUNED_REBUILD_DESCRIPTORS = 16384;
 
   // Compact numeric dependency-key encoding (`depKind * 2^32 + resourceId`) for zero-alloc
   // O(1 + k) immediate bind-group pruning when buffers, textures, views, samplers, layouts,
@@ -1647,12 +1647,9 @@
         return false;
       },
       onEvict: (id) => {
-        const hasReplay = Boolean(
-          processor._resourceReplayEnabled &&
-            processor._deviceRecovery &&
-            processor._deviceRecovery.hasReplayBindGroup(processor, id)
-        );
-        releaseLiveBindGroup(id, !hasReplay, false, 0, BG_DEP_KIND_ALL);
+        // Always stash a GPU-object-free rebuild template when the descriptor exists so later
+        // _replayLog trims or oldest-entry evictions never orphan an already-evicted bind group.
+        releaseLiveBindGroup(id, true, false, 0, BG_DEP_KIND_ALL);
       },
     };
     if (
@@ -1903,6 +1900,7 @@
       priority: 75,
       getBytes: () => processor._replayBindGroupBytes || 0,
       trimToBytes: (targetBytes) => {
+        const res = processor.trimReplayBindGroupsToBytes(targetBytes);
         const budget = processor._bindGroupBudget;
         if (budget && !budget.destroyed && budget.live > 0 && processor._bindGroupBudgetEvictOpts) {
           const targetLive =
@@ -1918,7 +1916,6 @@
             });
           }
         }
-        const res = processor.trimReplayBindGroupsToBytes(targetBytes);
         return res ? res.reclaimedBytes : 0;
       },
     });

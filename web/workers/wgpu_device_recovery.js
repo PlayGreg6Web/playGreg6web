@@ -1820,7 +1820,11 @@
         removeReplayIdIndex(processor, oldestId, oldestKey);
         if (
           processor._bindGroupBudget &&
-          typeof processor._bindGroupBudget.forgetEvicted === 'function'
+          typeof processor._bindGroupBudget.forgetEvicted === 'function' &&
+          !(
+            typeof processor._bindGroupBudget.hasPrunedRebuildDescriptor === 'function' &&
+            processor._bindGroupBudget.hasPrunedRebuildDescriptor(oldestId)
+          )
         ) {
           processor._bindGroupBudget.forgetEvicted(oldestId);
         }

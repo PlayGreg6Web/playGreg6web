@@ -8473,7 +8473,18 @@
     // Resolved now: a later DestroyResource (bind group retired by the runtime) must not affect it.
     let bindGroup = handler.processor.bindGroups.get(bindGroupId) || null;
     let bindGroupDesc = handler.bindGroupDescriptors.get(bindGroupId) || null;
-    const isOverLimitBg = Boolean(!bindGroup && bindGroupDesc && bindGroupDesc.overLimits === true);
+    let isOverLimitBg = Boolean(!bindGroup && bindGroupDesc && bindGroupDesc.overLimits === true);
+    if (
+      !bindGroup &&
+      !isOverLimitBg &&
+      handler.processor &&
+      typeof handler.processor._ensureBindGroupLiveForBind === 'function' &&
+      handler.processor._ensureBindGroupLiveForBind(bindGroupId)
+    ) {
+      bindGroup = handler.processor.bindGroups.get(bindGroupId) || null;
+      bindGroupDesc = handler.bindGroupDescriptors.get(bindGroupId) || null;
+      isOverLimitBg = Boolean(!bindGroup && bindGroupDesc && bindGroupDesc.overLimits === true);
+    }
     if (bindGroup && !isOverLimitBg && !isBindGroupDescriptorLive(handler, bindGroup, bindGroupDesc)) {
       const rebuilt = rebuildStaleBindGroupForSetBindGroup(handler, bindGroupId, bindGroupDesc);
       if (rebuilt && rebuilt.bindGroup) {
