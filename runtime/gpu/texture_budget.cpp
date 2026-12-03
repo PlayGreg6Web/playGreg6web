@@ -136,7 +136,15 @@ uint64_t reclaim_target_bytes(uint64_t used_bytes, uint64_t budget_bytes, bool r
     return projected - target;
 }
 
-void TextureBudget::set_budget_bytes(uint64_t bytes) noexcept { budget_.store(bytes, std::memory_order_relaxed); }
+void TextureBudget::set_budget_bytes(uint64_t bytes) noexcept {
+    budget_.store(bytes, std::memory_order_relaxed);
+    budget_raise_.store(0, std::memory_order_relaxed);
+    raise_at_gpu_sample_.store(0, std::memory_order_relaxed);
+}
+
+uint64_t TextureBudget::effective_budget_bytes() const noexcept {
+    return saturating_add(budget_.load(std::memory_order_relaxed), budget_raise_.load(std::memory_order_relaxed));
+}
 
 void TextureBudget::set_base_cap(uint32_t cap) noexcept { base_cap_.store(cap, std::memory_order_relaxed); }
 
@@ -150,6 +158,12 @@ bool TextureBudget::pressure_mip_cap_enabled() const noexcept {
 
 void TextureBudget::reset() noexcept {
     budget_ = 0;
+    budget_raise_ = 0;
+    budget_raises_ = 0;
+    budget_lowers_ = 0;
+    gpu_local_usage_ = 0;
+    gpu_local_budget_ = 0;
+    raise_at_gpu_sample_ = 0;
     sync_copied_ = 0;
     sync_unchanged_ = 0;
     used_ = 0;
@@ -189,6 +203,12 @@ void TextureBudget::reset() noexcept {
     lru_non_evictable_unpinned_count_ = 0;
     lru_evictions_ = 0;
     lru_bytes_reclaimed_ = 0;
+    latest_frame_ = 0;
+    recreations_ = 0;
+    recreated_bytes_ = 0;
+    thrash_window_start_ = 0;
+    thrash_window_count_ = 0;
+    next_raise_frame_ = 0;
 }
 
 uint64_t TextureBudget::host_used() const noexcept {
@@ -215,7 +235,7 @@ void TextureBudget::note_destroyed(uint64_t bytes) noexcept {
     while (!used_.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
         next = cur > bytes ? cur - bytes : 0;
     }
-    const uint64_t budget = budget_.load(std::memory_order_relaxed);
+    const uint64_t budget = effective_budget_bytes();
     if (budget == 0 || host_used() <= pct_of(budget, kTextureReclaimTargetPercent)) {
         reclaim_active_.store(false, std::memory_order_relaxed);
     }
@@ -224,7 +244,7 @@ void TextureBudget::note_destroyed(uint64_t bytes) noexcept {
 uint32_t TextureBudget::current_cap() noexcept {
     const uint32_t base_cap = base_cap_.load(std::memory_order_relaxed);
     const uint32_t cap = pressure_mip_cap_enabled_.load(std::memory_order_relaxed)
-                             ? cap_for_pressure(host_used(), budget_.load(std::memory_order_relaxed), base_cap)
+                             ? cap_for_pressure(host_used(), effective_budget_bytes(), base_cap)
                              : base_cap;
     const uint32_t prev = last_cap_.exchange(cap, std::memory_order_relaxed);
     if (prev != cap) {
@@ -232,7 +252,7 @@ uint32_t TextureBudget::current_cap() noexcept {
         if (n <= 64) {  // bounded log: a use hovering at a threshold must not flood
             std::fprintf(stderr, "[gpu] texture size cap %u -> %u px (%llu of %llu MiB in use)\n", prev, cap,
                          static_cast<unsigned long long>(host_used() >> 20),
-                         static_cast<unsigned long long>(budget_.load(std::memory_order_relaxed) >> 20));
+                         static_cast<unsigned long long>(effective_budget_bytes() >> 20));
         }
     }
     return cap;
@@ -250,7 +270,7 @@ uint32_t TextureBudget::cap_with_extra(uint64_t extra_bytes) const noexcept {
         return base_cap;
     }
     return cap_for_pressure(saturating_add(host_used(), extra_bytes),
-                            budget_.load(std::memory_order_relaxed), base_cap);
+                            effective_budget_bytes(), base_cap);
 }
 
 bool TextureBudget::restore_fits(uint32_t width, uint32_t height, uint32_t mips, uint32_t target_floor,
@@ -284,7 +304,7 @@ void TextureBudget::note_shrunk_released(uint64_t saved_bytes) noexcept {
 }
 
 void TextureBudget::update_hysteresis_after_free_locked() noexcept {
-    const uint64_t budget = budget_.load(std::memory_order_relaxed);
+    const uint64_t budget = effective_budget_bytes();
     if (budget == 0 || host_used() <= pct_of(budget, kTextureReclaimTargetPercent)) {
         reclaim_active_.store(false, std::memory_order_relaxed);
     }
@@ -486,6 +506,7 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
     }
     std::lock_guard<std::mutex> lock(lru_mutex_);
     const uint64_t tick = ++lru_tick_;
+    latest_frame_ = std::max(latest_frame_, frame);
     const uint32_t existing = lru_find_locked(resource_id);
     if (existing != kInvalidLru) {
         LruEntry& e = lru_nodes_[existing];
@@ -519,6 +540,7 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
     e.bytes = bytes;
     e.last_used_tick = tick;
     e.last_used_frame = frame;
+    e.evicted_frame = 0;
     e.pinned = pinned;
     e.evictable = evictable;
     e.resident = resident;
@@ -554,9 +576,14 @@ void TextureBudget::set_texture_resident(uint32_t resource_id) {
         if (idx == kInvalidLru || lru_nodes_[idx].resident) {
             return;
         }
-        drop_pending_locked(lru_nodes_[idx]);
-        lru_nodes_[idx].resident = true;
-        add_resident_bucket_locked(lru_nodes_[idx]);
+        LruEntry& e = lru_nodes_[idx];
+        drop_pending_locked(e);
+        e.resident = true;
+        add_resident_bucket_locked(e);
+        if (e.evicted_frame != 0) {
+            note_recreated_locked(e.evicted_frame - 1, e.bytes);
+            e.evicted_frame = 0;
+        }
     }
     note_peak();
 }
@@ -575,6 +602,7 @@ void TextureBudget::touch_texture(uint32_t resource_id, uint64_t frame) {
     if (frame > e.last_used_frame) {
         e.last_used_frame = frame;
     }
+    latest_frame_ = std::max(latest_frame_, frame);
     lru_move_front_locked(idx);
 }
 
@@ -659,7 +687,7 @@ void TextureBudget::unregister_texture(uint32_t resource_id) {
 }
 
 BudgetPressureTier TextureBudget::current_pressure_tier() const noexcept {
-    return pressure_tier_for(host_used(), budget_.load(std::memory_order_relaxed));
+    return pressure_tier_for(host_used(), effective_budget_bytes());
 }
 
 bool TextureBudget::is_reclaim_active() const noexcept {
@@ -668,7 +696,7 @@ bool TextureBudget::is_reclaim_active() const noexcept {
 
 uint64_t TextureBudget::bytes_to_reclaim(uint64_t incoming_bytes) noexcept {
     const uint64_t used = host_used();
-    const uint64_t budget = budget_.load(std::memory_order_relaxed);
+    const uint64_t budget = effective_budget_bytes();
     if (budget == 0) {
         reclaim_active_.store(false, std::memory_order_relaxed);
         return 0;
@@ -687,7 +715,7 @@ uint64_t TextureBudget::bytes_to_reclaim(uint64_t incoming_bytes) noexcept {
 }
 
 bool TextureBudget::over_hard_ceiling(uint64_t incoming_bytes) const noexcept {
-    return pct_at_least(saturating_add(host_used(), incoming_bytes), budget_.load(std::memory_order_relaxed),
+    return pct_at_least(saturating_add(host_used(), incoming_bytes), effective_budget_bytes(),
                         kTextureHardCeilingPercent);
 }
 
@@ -798,6 +826,7 @@ bool TextureBudget::note_lru_evicted_to_pending(uint32_t resource_id, uint64_t b
     const uint64_t reclaimed = bytes_reclaimed != 0 ? bytes_reclaimed : e.bytes;
     sub_resident_bucket_locked(e);
     e.resident = false;
+    e.evicted_frame = latest_frame_ + 1;
     pending_.fetch_add(e.bytes, std::memory_order_relaxed);
     ++lru_pending_count_;
     ++lru_evictions_;
@@ -806,9 +835,100 @@ bool TextureBudget::note_lru_evicted_to_pending(uint32_t resource_id, uint64_t b
     return true;
 }
 
+void TextureBudget::note_recreated(uint64_t evicted_frame, uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    note_recreated_locked(evicted_frame, bytes);
+}
+
+void TextureBudget::note_recreated_locked(uint64_t evicted_frame, uint64_t bytes) noexcept {
+    const uint64_t frame = latest_frame_;
+    if (frame > evicted_frame && frame - evicted_frame > kTextureThrashWindowFrames) {
+        return;  // evicted long ago: an ordinary reload, not churn
+    }
+    ++recreations_;
+    recreated_bytes_ += bytes;
+    if (frame >= thrash_window_start_ + kTextureThrashWindowFrames) {
+        thrash_window_start_ = frame;
+        thrash_window_count_ = 0;
+    }
+    if (++thrash_window_count_ < kTextureThrashRaiseCount) {
+        return;
+    }
+    thrash_window_start_ = frame;
+    thrash_window_count_ = 0;
+    const uint64_t budget = budget_.load(std::memory_order_relaxed);
+    if (budget == 0 || budget >= kTextureAdaptiveBudgetCeilingBytes || frame < next_raise_frame_) {
+        return;
+    }
+    next_raise_frame_ = frame + kTextureThrashWindowFrames;
+    uint64_t max_raise = std::min(budget, kTextureAdaptiveBudgetCeilingBytes - budget);
+    const uint64_t prev = budget_raise_.load(std::memory_order_relaxed);
+    const uint64_t local_budget = gpu_local_budget_.load(std::memory_order_relaxed);
+    if (local_budget == 0) {
+        max_raise = std::min(max_raise, kTextureAdaptiveRaiseFallbackBytes);
+    } else {
+        const uint64_t limit = pct_of(local_budget, kTextureRaiseGpuLocalPercent);
+        const uint64_t local_usage = gpu_local_usage_.load(std::memory_order_relaxed);
+        // Raises since that sample are not in its usage yet.
+        const uint64_t raise_at_sample = raise_at_gpu_sample_.load(std::memory_order_relaxed);
+        const uint64_t used = saturating_add(local_usage, prev > raise_at_sample ? prev - raise_at_sample : 0);
+        const uint64_t headroom = used < limit ? limit - used : 0;
+        max_raise = std::min(max_raise, saturating_add(prev, headroom));
+    }
+    const uint64_t step = std::max<uint64_t>(pct_of(budget, kTextureBudgetRaisePercent), 1);
+    const uint64_t next = std::min(max_raise, saturating_add(prev, step));
+    if (next == prev) {
+        return;
+    }
+    budget_raise_.store(next, std::memory_order_relaxed);
+    const uint64_t n = budget_raises_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16) {
+        std::fprintf(stderr,
+                     "[gpu] texture budget raised to %llu MiB (configured %llu MiB): %u evicted textures re-created "
+                     "within %llu frames (frame %llu, %llu MiB in use)\n",
+                     static_cast<unsigned long long>((budget + next) >> 20),
+                     static_cast<unsigned long long>(budget >> 20),
+                     kTextureThrashRaiseCount, static_cast<unsigned long long>(kTextureThrashWindowFrames),
+                     static_cast<unsigned long long>(frame), static_cast<unsigned long long>(host_used() >> 20));
+    }
+}
+
+void TextureBudget::note_gpu_memory(uint64_t local_usage, uint64_t local_budget) noexcept {
+    gpu_local_usage_.store(local_usage, std::memory_order_relaxed);
+    gpu_local_budget_.store(local_budget, std::memory_order_relaxed);
+    const uint64_t limit = pct_of(local_budget, kTextureRaiseGpuLocalPercent);
+    uint64_t prev = budget_raise_.load(std::memory_order_relaxed);
+    raise_at_gpu_sample_.store(prev, std::memory_order_relaxed);
+    if (local_budget == 0 || local_usage <= limit || prev == 0) {
+        return;
+    }
+    const uint64_t excess = local_usage - limit;
+    uint64_t next = prev > excess ? prev - excess : 0;
+    while (!budget_raise_.compare_exchange_weak(prev, next, std::memory_order_relaxed)) {
+        if (prev == 0) {
+            return;
+        }
+        next = prev > excess ? prev - excess : 0;
+    }
+    raise_at_gpu_sample_.store(next, std::memory_order_relaxed);
+    const uint64_t n = budget_lowers_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16) {
+        std::fprintf(stderr,
+                     "[gpu] texture budget lowered to %llu MiB: GPU local %llu of %llu MiB is over %u%%\n",
+                     static_cast<unsigned long long>(effective_budget_bytes() >> 20),
+                     static_cast<unsigned long long>(local_usage >> 20),
+                     static_cast<unsigned long long>(local_budget >> 20), kTextureRaiseGpuLocalPercent);
+    }
+}
+
 TextureBudgetStats TextureBudget::stats() const noexcept {
     TextureBudgetStats s;
-    s.budget_bytes = budget_.load(std::memory_order_relaxed);
+    s.budget_bytes = effective_budget_bytes();
+    s.configured_budget_bytes = budget_.load(std::memory_order_relaxed);
+    s.budget_raises = budget_raises_.load(std::memory_order_relaxed);
+    s.budget_lowers = budget_lowers_.load(std::memory_order_relaxed);
+    s.gpu_local_usage_bytes = gpu_local_usage_.load(std::memory_order_relaxed);
+    s.gpu_local_budget_bytes = gpu_local_budget_.load(std::memory_order_relaxed);
     s.sync_copied_bytes = sync_copied_.load(std::memory_order_relaxed);
     s.sync_unchanged_bytes = sync_unchanged_.load(std::memory_order_relaxed);
     s.used_bytes = host_used();
@@ -831,6 +951,8 @@ TextureBudgetStats TextureBudget::stats() const noexcept {
         s.lru_tracked_bytes = lru_tracked_bytes_;
         s.lru_evictions = lru_evictions_;
         s.lru_bytes_reclaimed = lru_bytes_reclaimed_;
+        s.recreations = recreations_;
+        s.recreated_bytes = recreated_bytes_;
         s.lru_pinned_textures = lru_pinned_count_;
         s.evictable_bytes = lru_evictable_bytes_;
         s.pinned_bytes = lru_pinned_bytes_;

@@ -960,6 +960,11 @@ def _summarize_texture_budget(raw: Any) -> dict[str, Any] | None:
         ),
         ("textures_capped", ("textures_capped", "texturesCapped")),
         ("mips_dropped", ("mips_dropped", "mipsDropped")),
+        ("configured_budget_mb", ("configured_budget_mb", "configuredBudgetMb")),
+        ("budget_raises", ("budget_raises", "budgetRaises")),
+        ("budget_lowers", ("budget_lowers", "budgetLowers")),
+        ("recreations", ("recreations",)),
+        ("recreated_mb", ("recreated_mb", "recreatedMb")),
         ("sync_copied_mb", ("sync_copied_mb", "syncCopiedMb")),
         ("sync_unchanged_mb", ("sync_unchanged_mb", "syncUnchangedMb")),
     )
@@ -2217,6 +2222,15 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
             f"evictable={evictable_mb:.1f}MB, pinned={pinned_mb:.1f}MB, "
             f"non_evictable_unpinned={non_ev_mb:.1f}MB"
         )
+        if "budget_raises" in tb or "recreations" in tb:
+            body.append(
+                "  texture_budget adaptive: "
+                f"configured={_coerce_non_neg_int(tb.get('configured_budget_mb')) or 0}MB, "
+                f"raises={_coerce_non_neg_int(tb.get('budget_raises')) or 0}, "
+                f"lowers={_coerce_non_neg_int(tb.get('budget_lowers')) or 0}, "
+                f"recreations={_coerce_non_neg_int(tb.get('recreations')) or 0} "
+                f"({_coerce_non_neg_int(tb.get('recreated_mb')) or 0}MB)"
+            )
         if "sync_copied_mb" in tb or "sync_unchanged_mb" in tb:
             body.append(
                 "  texture_budget sync: "

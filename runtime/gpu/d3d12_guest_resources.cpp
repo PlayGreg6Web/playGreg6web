@@ -2206,11 +2206,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     return !staged.empty();
 }
 
-void Device::note_address_texture_evicted(const AddressTextureKey& key) {
+void Device::note_address_texture_evicted(const AddressTextureKey& key, uint64_t budget_frame) {
     if (evicted_address_keys_.size() >= kMaxEvictedAddressKeys) {
         evicted_address_keys_.clear();
     }
-    evicted_address_keys_.insert(AddressTextureKeyHash{}(key));
+    evicted_address_keys_[AddressTextureKeyHash{}(key)] = budget_frame;
     small_texture_pool().note_address_eviction();
 }
 
@@ -2310,7 +2310,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         const uint32_t victim = victim_it->second.id;
                         const uint64_t victim_bytes = victim_it->second.budget_bytes;
                         const uint64_t freed = victim_bytes != 0 ? victim_bytes : cand.bytes;
-                        note_address_texture_evicted(victim_it->first);
+                        note_address_texture_evicted(victim_it->first, cur_frame + 1u);
                         address_texture_keys_.erase(victim);
                         address_textures_.erase(victim_it);
                         untrack_guest_texture(victim, victim_bytes);
@@ -2751,7 +2751,15 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             }
         }
     }
-    small_texture_pool().note_address_miss(evicted_address_keys_.erase(AddressTextureKeyHash{}(key)) != 0);
+    if (const auto ev = evicted_address_keys_.find(AddressTextureKeyHash{}(key)); ev != evicted_address_keys_.end()) {
+        if (ev->second != 0) {
+            texture_budget().note_recreated(ev->second - 1u, chain_bytes);
+        }
+        evicted_address_keys_.erase(ev);
+        small_texture_pool().note_address_miss(true);
+    } else {
+        small_texture_pool().note_address_miss(false);
+    }
 
     // Backlog 38: the host texture of a released texture of the same shape is reused; every texel of
     // every mip is zeroed below (on the GPU when the consumer can), so nothing of its previous

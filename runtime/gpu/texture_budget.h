@@ -60,6 +60,29 @@ inline constexpr uint64_t kTextureLruDefaultProtectFrames = 2;
 inline constexpr uint32_t kTextureHardCeilingPercent = 200;
 inline constexpr uint64_t kTextureReclaimRetryBytes = 64ull << 20;
 
+// Adaptive soft cap (#2419): an LRU-evicted texture created again within kTextureThrashWindowFrames of
+// its eviction is a re-creation (evict-then-recreate churn: 94k evictions and 48 GB re-uploaded in the
+// ebh1 run). kTextureThrashRaiseCount re-creations inside one window of kTextureThrashWindowFrames raise
+// the effective budget by kTextureBudgetRaisePercent of the configured one (at most one raise per window,
+// so a single world-load burst does not jump to the ceiling), up to twice the configured
+// budget and at most kTextureAdaptiveBudgetCeilingBytes: half of Chrome WebGPU's 3 GiB local VRAM
+// parity limit, so the hard ceiling (kTextureHardCeilingPercent of the effective budget) stays at that
+// limit. A configured budget at or above the ceiling is never raised. The tiers, the hard ceiling and
+// reclamation all use the effective budget.
+//
+// The raise is capped by real GPU memory headroom (#2419: a raise to 1.5 GiB took Chrome's GPU-local use
+// to 10.2 of 10.8 GB and lost the device): with a GPU local usage / budget fed by note_gpu_memory()
+// (DXGI QueryVideoMemoryInfo, native harness), the raise never takes the local usage above
+// kTextureRaiseGpuLocalPercent of the local budget, and a local usage above it lowers the raise again by the
+// excess. Without that telemetry (the browser: WebGPU exposes no memory budget) the raise stays within
+// kTextureAdaptiveRaiseFallbackBytes in total.
+inline constexpr uint64_t kTextureThrashWindowFrames = 16;
+inline constexpr uint32_t kTextureThrashRaiseCount = 64;
+inline constexpr uint32_t kTextureBudgetRaisePercent = 25;
+inline constexpr uint64_t kTextureAdaptiveBudgetCeilingBytes = 1536ull << 20;
+inline constexpr uint32_t kTextureRaiseGpuLocalPercent = 75;
+inline constexpr uint64_t kTextureAdaptiveRaiseFallbackBytes = 512ull << 20;
+
 enum class BudgetPressureTier : uint8_t {
     Normal = 0,    // < 70%: base cap only, no forced reclamation
     Medium = 1,    // [70%, 80%): 512 px cap, no forced reclamation
@@ -104,7 +127,14 @@ struct LruEvictCandidate {
 };
 
 struct TextureBudgetStats {
-    uint64_t budget_bytes = 0;
+    uint64_t budget_bytes = 0;             // effective budget (configured + adaptive raise)
+    uint64_t configured_budget_bytes = 0;  // set_budget_bytes()
+    uint64_t budget_raises = 0;            // adaptive raises of the effective budget
+    uint64_t budget_lowers = 0;            // raises lowered again by GPU local usage over the headroom
+    uint64_t gpu_local_usage_bytes = 0;    // last note_gpu_memory() (0 = no telemetry)
+    uint64_t gpu_local_budget_bytes = 0;
+    uint64_t recreations = 0;              // evicted textures created again within kTextureThrashWindowFrames
+    uint64_t recreated_bytes = 0;          // their bytes (uploaded again from guest memory)
     // sync_bound_texture_memory: guest bytes copied out of guest memory for a check / upload, and the
     // bytes read and hashed that matched the last upload (no upload).
     uint64_t sync_copied_bytes = 0;
@@ -141,7 +171,8 @@ struct TextureBudgetStats {
 
 class TextureBudget {
 public:
-    void set_budget_bytes(uint64_t bytes) noexcept;
+    void set_budget_bytes(uint64_t bytes) noexcept;  // the configured budget (clears an adaptive raise)
+    uint64_t effective_budget_bytes() const noexcept;  // configured + adaptive raise
     void set_base_cap(uint32_t cap) noexcept;
     // Controls whether memory pressure lowers current_cap()/cap_with_extra() below base_cap.
     // Defaults to true; setting false enforces lossless full-resolution textures while keeping
@@ -242,6 +273,17 @@ public:
     // Returns false if `resource_id` is not registered or is already non-resident.
     bool note_lru_evicted_to_pending(uint32_t resource_id, uint64_t bytes_reclaimed = 0);
 
+    // A texture LRU-evicted at `evicted_frame` is created again (`bytes`): counted as a re-creation when
+    // within kTextureThrashWindowFrames of the latest touched frame, and may raise the effective budget.
+    // Textures evicted to pending are matched by set_texture_resident() itself; this is for evictions
+    // that unregister the texture (address textures, re-created under a new id).
+    void note_recreated(uint64_t evicted_frame, uint64_t bytes);
+
+    // GPU local (dedicated VRAM) usage and budget of the process, from the platform memory telemetry; caps
+    // the adaptive raise and lowers it while the usage is above kTextureRaiseGpuLocalPercent of the budget.
+    // A budget of 0 means unknown (the raise falls back to kTextureAdaptiveRaiseFallbackBytes).
+    void note_gpu_memory(uint64_t local_usage, uint64_t local_budget) noexcept;
+
     // sync_bound_texture_memory telemetry (TextureBudgetStats::sync_copied_bytes / sync_unchanged_bytes).
     void note_sync_copy(uint64_t bytes) noexcept { sync_copied_.fetch_add(bytes, std::memory_order_relaxed); }
     void note_sync_unchanged(uint64_t bytes) noexcept {
@@ -259,12 +301,14 @@ private:
         uint64_t bytes = 0;
         uint64_t last_used_tick = 0;
         uint64_t last_used_frame = 0;
+        uint64_t evicted_frame = 0;  // latest_frame_ + 1 when evicted to pending; 0 = not evicted
         bool pinned = false;
         bool evictable = true;
         bool resident = true;
     };
 
     void update_hysteresis_after_free_locked() noexcept;
+    void note_recreated_locked(uint64_t evicted_frame, uint64_t bytes) noexcept;
     void add_resident_bucket_locked(const LruEntry& e) noexcept;
     void sub_resident_bucket_locked(const LruEntry& e) noexcept;
     uint64_t host_used() const noexcept;  // used_ minus the bytes of not yet created textures
@@ -279,6 +323,12 @@ private:
     void lru_erase_node_locked(uint32_t idx) noexcept;
 
     std::atomic<uint64_t> budget_{0};
+    std::atomic<uint64_t> budget_raise_{0};  // adaptive raise on top of budget_
+    std::atomic<uint64_t> budget_raises_{0};
+    std::atomic<uint64_t> budget_lowers_{0};
+    std::atomic<uint64_t> gpu_local_usage_{0};
+    std::atomic<uint64_t> gpu_local_budget_{0};
+    std::atomic<uint64_t> raise_at_gpu_sample_{0};  // budget_raise_ when gpu_local_usage_ was sampled
     std::atomic<uint64_t> sync_copied_{0};
     std::atomic<uint64_t> sync_unchanged_{0};
     std::atomic<uint64_t> used_{0};     // every counted texture, created or not
@@ -316,6 +366,12 @@ private:
     uint64_t lru_non_evictable_unpinned_count_ = 0;
     uint64_t lru_evictions_ = 0;
     uint64_t lru_bytes_reclaimed_ = 0;
+    uint64_t latest_frame_ = 0;  // newest frame touch_texture / register_texture saw
+    uint64_t recreations_ = 0;
+    uint64_t recreated_bytes_ = 0;
+    uint64_t thrash_window_start_ = 0;  // frame the current re-creation window began
+    uint32_t thrash_window_count_ = 0;  // re-creations in it
+    uint64_t next_raise_frame_ = 0;     // no adaptive raise before this frame (one per window)
     std::atomic<bool> reclaim_active_{false};
     std::atomic<uint64_t> exhausted_frame_{UINT64_MAX};  // UINT64_MAX = no exhausted reclaim latched
     std::atomic<uint64_t> exhausted_used_{0};

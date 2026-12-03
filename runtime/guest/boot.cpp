@@ -3609,6 +3609,11 @@ std::string build_report() {
              ", \"pending_textures\": " + std::to_string(tb.pending_textures) +
              ", \"lru_evictions\": " + std::to_string(tb.lru_evictions) +
              ", \"lru_bytes_reclaimed_mb\": " + std::to_string(tb.lru_bytes_reclaimed >> 20) +
+             ", \"configured_budget_mb\": " + std::to_string(tb.configured_budget_bytes >> 20) +
+             ", \"budget_raises\": " + std::to_string(tb.budget_raises) +
+             ", \"budget_lowers\": " + std::to_string(tb.budget_lowers) +
+             ", \"recreations\": " + std::to_string(tb.recreations) +
+             ", \"recreated_mb\": " + std::to_string(tb.recreated_bytes >> 20) +
              ", \"sync_copied_mb\": " + std::to_string(tb.sync_copied_bytes >> 20) +
              ", \"sync_unchanged_mb\": " + std::to_string(tb.sync_unchanged_bytes >> 20) +
              ", \"evictable_mb\": " + std::to_string(tb.evictable_bytes >> 20) +
@@ -4290,6 +4295,9 @@ private:
                 return;
             }
             const os::HostMemorySample mem = os::host_memory_sample(false);
+            if (mem.have_gpu) {
+                gpu::texture_budget().note_gpu_memory(mem.gpu_local_usage, mem.gpu_local_budget);
+            }
             const std::string dstorage = os::scarlett::guest_api::dstorage_debug_state();
             const uint32_t live_guest_spawned = os::win32::live_guest_thread_count();
             const uint32_t guest_total = 1u + live_guest_spawned;

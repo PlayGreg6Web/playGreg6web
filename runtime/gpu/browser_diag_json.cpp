@@ -209,6 +209,11 @@ void append_texture_budget(std::string& out,
     append_key_u64(out, "pending_textures", tb.pending_textures);
     append_key_u64(out, "lru_evictions", tb.lru_evictions);
     append_key_u64(out, "lru_bytes_reclaimed_mb", tb.lru_bytes_reclaimed >> 20u);
+    append_key_u64(out, "configured_budget_mb", tb.configured_budget_bytes >> 20u);
+    append_key_u64(out, "budget_raises", tb.budget_raises);
+    append_key_u64(out, "budget_lowers", tb.budget_lowers);
+    append_key_u64(out, "recreations", tb.recreations);
+    append_key_u64(out, "recreated_mb", tb.recreated_bytes >> 20u);
     append_key_u64(out, "sync_copied_mb", tb.sync_copied_bytes >> 20u);
     append_key_u64(out, "sync_unchanged_mb", tb.sync_unchanged_bytes >> 20u);
     append_key_u64(out, "evictable_mb", tb.evictable_bytes >> 20u);

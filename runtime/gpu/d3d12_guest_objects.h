@@ -1700,10 +1700,13 @@ private:
     std::unordered_map<uint32_t, AddressTextureKey> address_texture_keys_;  // by id, as address_textures_
     uint64_t address_texture_tick_ = 0;  // under address_textures_mutex_
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
-    // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).
-    std::unordered_set<uint64_t> evicted_address_keys_;
+    // large): a later miss on one of them counts as a re-creation (small_texture_pool stats). The value is
+    // the frame of a texture-budget eviction + 1 (0 = dropped by the count LRU): such a re-creation is
+    // reported to texture_budget().note_recreated (adaptive budget, #2419).
+    std::unordered_map<uint64_t, uint64_t> evicted_address_keys_;
     static constexpr size_t kMaxEvictedAddressKeys = 1u << 16;
-    void note_address_texture_evicted(const AddressTextureKey& key);  // under address_textures_mutex_
+    // under address_textures_mutex_; budget_frame = the frame of a texture-budget eviction + 1, 0 = other
+    void note_address_texture_evicted(const AddressTextureKey& key, uint64_t budget_frame = 0);
     struct EvictedTextureCreate {
         uint32_t id = 0;
         GpuCreateTexture2Payload create{};

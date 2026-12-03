@@ -2123,6 +2123,126 @@ void test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube() {
     com::set_guest_memory(nullptr);
 }
 
+// #2419 adaptive soft cap: evicted textures created again within kTextureThrashWindowFrames raise the
+// effective budget in steps up to twice the configured one (at most kTextureAdaptiveBudgetCeilingBytes),
+// capped by GPU local headroom (kTextureAdaptiveRaiseFallbackBytes without telemetry) and lowered again
+// when GPU local usage passes kTextureRaiseGpuLocalPercent of its budget; re-creations after the window,
+// or a configured budget at the ceiling, change nothing.
+void test_adaptive_budget_raises_on_recreation_churn() {
+    TextureBudget t;
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kBudget = 768 * kMiB;
+    t.set_budget_bytes(kBudget);
+    t.set_pressure_mip_cap_enabled(false);
+    CHECK(t.effective_budget_bytes() == kBudget);
+
+    // A placed texture evicted to pending and made resident again a few frames later: one re-creation.
+    t.register_texture(1, 4 * kMiB, /*frame=*/10, false, true, true);
+    t.note_created(4 * kMiB);
+    CHECK(t.note_lru_evicted_to_pending(1));
+    t.touch_texture(1, 12);
+    t.set_texture_resident(1);
+    TextureBudgetStats s = t.stats();
+    CHECK(s.recreations == 1u && s.recreated_bytes == 4 * kMiB);
+    CHECK(s.budget_raises == 0u && s.budget_bytes == kBudget && s.configured_budget_bytes == kBudget);
+    t.set_texture_resident(1);  // already resident: not counted twice
+    CHECK(t.stats().recreations == 1u);
+
+    // Evicted long before (more than the window): an ordinary reload, not churn.
+    CHECK(t.note_lru_evicted_to_pending(1));
+    t.touch_texture(1, 12 + kTextureThrashWindowFrames + 1);
+    t.set_texture_resident(1);
+    CHECK(t.stats().recreations == 1u);
+    t.note_recreated(/*evicted_frame=*/0, kMiB);
+    CHECK(t.stats().recreations == 1u);
+
+    // kTextureThrashRaiseCount address-texture re-creations inside one window: one raise of 25%.
+    const uint64_t frame = 12 + kTextureThrashWindowFrames + 1;
+    for (uint32_t i = 0; i < kTextureThrashRaiseCount - 1; ++i) {
+        t.note_recreated(frame, kMiB);
+    }
+    CHECK(t.stats().budget_raises == 0u);
+    t.note_recreated(frame, kMiB);
+    s = t.stats();
+    CHECK(s.budget_raises == 1u);
+    CHECK(s.budget_bytes == kBudget + kBudget / 4);
+    CHECK(t.effective_budget_bytes() == kBudget + kBudget / 4);
+    // Tiers and the hard ceiling follow the effective budget: 1536 MiB is under 200% of 960 MiB.
+    t.note_created(1536 * kMiB - 4 * kMiB);
+    CHECK(!t.over_hard_ceiling());
+
+    // More churn in the same window: no second raise (one per window).
+    for (uint32_t i = 0; i < kTextureThrashRaiseCount * 2; ++i) {
+        t.note_recreated(frame, kMiB);
+    }
+    CHECK(t.stats().budget_raises == 1u);
+
+    // Churn that keeps going window after window: without GPU memory telemetry the raise stops at
+    // kTextureAdaptiveRaiseFallbackBytes (192 + 192 + 128 MiB).
+    uint64_t f = frame;
+    auto churn_windows = [&](uint32_t windows) {
+        for (uint32_t w = 0; w < windows; ++w) {
+            f += kTextureThrashWindowFrames;
+            t.touch_texture(1, f);
+            for (uint32_t i = 0; i < kTextureThrashRaiseCount; ++i) {
+                t.note_recreated(f, kMiB);
+            }
+        }
+    };
+    churn_windows(8);
+    s = t.stats();
+    CHECK(s.budget_bytes == kBudget + kTextureAdaptiveRaiseFallbackBytes);
+    CHECK(s.budget_raises == 3u);
+    CHECK(s.configured_budget_bytes == kBudget);
+
+    // With plenty of GPU local headroom it goes on to twice the configured budget (= the 1536 MiB
+    // ceiling), no further.
+    constexpr uint64_t kLocalBudget = 8192 * kMiB;
+    constexpr uint64_t kLocalLimit = kLocalBudget * kTextureRaiseGpuLocalPercent / 100;
+    t.note_gpu_memory(1024 * kMiB, kLocalBudget);
+    churn_windows(8);
+    s = t.stats();
+    CHECK(s.budget_bytes == kTextureAdaptiveBudgetCeilingBytes);
+    CHECK(s.budget_raises == 5u);
+    CHECK(s.gpu_local_usage_bytes == 1024 * kMiB && s.gpu_local_budget_bytes == kLocalBudget);
+
+    // GPU local usage 100 MiB over 75% of its budget lowers the raise by that much; no raise while over.
+    t.note_gpu_memory(kLocalLimit + 100 * kMiB, kLocalBudget);
+    s = t.stats();
+    CHECK(s.budget_lowers == 1u);
+    CHECK(s.budget_bytes == kTextureAdaptiveBudgetCeilingBytes - 100 * kMiB);
+    churn_windows(4);
+    CHECK(t.stats().budget_raises == 5u);
+    CHECK(t.effective_budget_bytes() == kTextureAdaptiveBudgetCeilingBytes - 100 * kMiB);
+    // Far over: back to the configured budget, never below it.
+    t.note_gpu_memory(kLocalLimit + 2048 * kMiB, kLocalBudget);
+    CHECK(t.effective_budget_bytes() == kBudget);
+    CHECK(t.stats().budget_lowers == 2u);
+    t.note_gpu_memory(kLocalLimit + 2048 * kMiB, kLocalBudget);  // nothing left to lower
+    CHECK(t.stats().budget_lowers == 2u);
+
+    // 50 MiB of headroom left: the next raise is 50 MiB, not a full 25% step.
+    t.note_gpu_memory(kLocalLimit - 50 * kMiB, kLocalBudget);
+    churn_windows(1);
+    CHECK(t.effective_budget_bytes() == kBudget + 50 * kMiB);
+    churn_windows(2);  // that raise is not in the sampled usage yet: no headroom left
+    CHECK(t.effective_budget_bytes() == kBudget + 50 * kMiB);
+    // An unknown local budget (0) never lowers; the fallback cap applies again.
+    t.note_gpu_memory(UINT64_MAX / 2, 0);
+    CHECK(t.effective_budget_bytes() == kBudget + 50 * kMiB);
+
+    // set_budget_bytes clears the raise; a configured budget at the ceiling is never raised.
+    t.set_budget_bytes(kTextureAdaptiveBudgetCeilingBytes);
+    f += kTextureThrashWindowFrames;
+    t.touch_texture(1, f);
+    for (uint32_t i = 0; i < kTextureThrashRaiseCount * 2; ++i) {
+        t.note_recreated(f, kMiB);
+    }
+    CHECK(t.effective_budget_bytes() == kTextureAdaptiveBudgetCeilingBytes);
+    t.reset();
+    CHECK(t.stats().recreations == 0u && t.stats().budget_raises == 0u && t.stats().budget_lowers == 0u);
+}
+
 // #2419: sync_bound_texture_memory telemetry accumulates and reset() clears it.
 void test_sync_copy_counters() {
     TextureBudget t;
@@ -2165,6 +2285,7 @@ int main() {
     test_device_tail_starvation_closed_frame_flush_and_immediate_create();
     test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube();
     test_sync_copy_counters();
+    test_adaptive_budget_raises_on_recreation_churn();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
