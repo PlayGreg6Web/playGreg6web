@@ -3896,13 +3896,30 @@
             ? meta.wgslBytes
             : Number.MAX_SAFE_INTEGER;
       const byteLength = Number.isFinite(rawBytes) && rawBytes >= 0 ? rawBytes : Number.MAX_SAFE_INTEGER;
+      const shaderId = meta && meta.shaderId !== undefined ? meta.shaderId : undefined;
+      let demandPromoted = Boolean(meta && meta.demandPromoted === true);
+      if (
+        !demandPromoted &&
+        shaderId !== undefined &&
+        processor._pendingRangedPipelines &&
+        processor._pendingRangedPipelines.size > 0
+      ) {
+        for (const rec of processor._pendingRangedPipelines.values()) {
+          if (rec && rec.promotedDemand === true && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(shaderId)) {
+            demandPromoted = true;
+            break;
+          }
+        }
+      }
       return new Promise((resolve) => {
         processor._rangedShaderCompileQueue.push({
           runCompile,
           resolve,
+          shaderId,
           stage,
           isGraphics,
           byteLength,
+          demandPromoted,
           seq: ++processor._rangedShaderCompileSeq,
         });
         processor._pumpRangedShaderCompileQueue();
@@ -3928,6 +3945,7 @@
 
       if (quotaReached) {
         let bestComputeIdx = -1;
+        let bestComputeDemand = false;
         let bestComputeBytes = Number.MAX_SAFE_INTEGER;
         let bestComputeSeq = Number.MAX_SAFE_INTEGER;
         for (let i = 0; i < len; i += 1) {
@@ -3936,13 +3954,17 @@
           const candBytes =
             typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
           if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+          const candDemand = cand.demandPromoted === true;
           const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
           if (
             bestComputeIdx === -1 ||
-            candBytes < bestComputeBytes ||
-            (candBytes === bestComputeBytes && candSeq < bestComputeSeq)
+            (candDemand && !bestComputeDemand) ||
+            (candDemand === bestComputeDemand &&
+              (candBytes < bestComputeBytes ||
+                (candBytes === bestComputeBytes && candSeq < bestComputeSeq)))
           ) {
             bestComputeIdx = i;
+            bestComputeDemand = candDemand;
             bestComputeBytes = candBytes;
             bestComputeSeq = candSeq;
           }
@@ -3958,6 +3980,8 @@
         const cand = q[i];
         const candGraphics = cand && cand.isGraphics !== false;
         const bestGraphics = best && best.isGraphics !== false;
+        const candDemand = Boolean(cand && cand.demandPromoted === true);
+        const bestDemand = Boolean(best && best.demandPromoted === true);
         const candBytes =
           cand && typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
         const bestBytes =
@@ -3967,7 +3991,9 @@
         if (
           (candGraphics && !bestGraphics) ||
           (candGraphics === bestGraphics &&
-            (candBytes < bestBytes || (candBytes === bestBytes && candSeq < bestSeq)))
+            ((candDemand && !bestDemand) ||
+              (candDemand === bestDemand &&
+                (candBytes < bestBytes || (candBytes === bestBytes && candSeq < bestSeq)))))
         ) {
           bestIdx = i;
           best = cand;
@@ -5009,6 +5035,14 @@
         ) {
           processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
         }
+        if (rec.promotedDemand === true && processor.asyncPipelineCache) {
+          const targetKind = rec.kind === 'compute' ? 'compute' : 'render';
+          if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
+            processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
+          } else if (typeof processor.asyncPipelineCache.promote === 'function') {
+            processor.asyncPipelineCache.promote(rec.id, 'critical', targetKind);
+          }
+        }
       }
     }
 
@@ -5251,7 +5285,7 @@
                   },
                 };
               },
-              { stage, byteLength: wgsl.length }
+              { shaderId: id, stage, byteLength: wgsl.length }
             );
           },
           (err) => {

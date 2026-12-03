@@ -7724,11 +7724,32 @@
     }
 
     _promotePendingAsyncPipeline(processor, pipelineId, kind) {
-      const asyncCache = processor.asyncPipelineCache;
+      const targetKind = kind === 'compute' ? 'compute' : 'render';
+      // If the pipeline is still waiting in _pendingRangedPipelines for its ranged shader module(s)
+      // to compile, record demand promotion so: (a) its shader jumps ahead in _rangedShaderCompileQueue,
+      // and (b) onRangedShaderSettled immediately promotes the newly-enqueued AsyncPipelineCache job
+      // to DEMAND instead of letting actively-dispatched 3D compute pipelines starve behind renders.
+      const pendingRec =
+        processor && processor._pendingRangedPipelines
+          ? processor._pendingRangedPipelines.get(pipelineId) || null
+          : null;
+      if (pendingRec && pendingRec.promotedDemand !== true) {
+        pendingRec.promotedDemand = true;
+        const q = processor._rangedShaderCompileQueue;
+        const sids = pendingRec.shaderIds;
+        if (Array.isArray(q) && q.length > 0 && Array.isArray(sids) && sids.length > 0) {
+          for (let i = 0; i < q.length; i += 1) {
+            const job = q[i];
+            if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
+              job.demandPromoted = true;
+            }
+          }
+        }
+      }
+      const asyncCache = processor && processor.asyncPipelineCache;
       if (!asyncCache) {
         return;
       }
-      const targetKind = kind === 'compute' ? 'compute' : 'render';
       // Elevate actively-dispatched compute pipelines (deferred lighting, visibility buffer,
       // tonemapping) to the same DEMAND/CRITICAL priority as actively-drawn render pipelines
       // so 3D compute passes never starve behind hundreds of DEMAND material render pipelines.

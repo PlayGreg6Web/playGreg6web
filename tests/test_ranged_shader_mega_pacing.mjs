@@ -208,3 +208,54 @@ test('dequeueNextRangedShaderCompileJob interleaves non-mega compute shaders aft
   ]);
   proc.destroy();
 });
+
+test('promoting a pending ranged compute pipeline prioritizes its shader and auto-promotes its AsyncPipelineCache job on settle', () => {
+  const device = createMockDevice();
+  const proc = new WgpuCommandProcessor(device, createMockCtx(), {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    maxConcurrentShaderCompiles: 1,
+  });
+
+  // Register a pending ranged compute pipeline (id=777) waiting on shaderId=501.
+  proc._pendingRangedPipelines.set(777, {
+    id: 777,
+    kind: 'compute',
+    opcode: 25, // CREATE_COMPUTE_PIPELINE2
+    shaderIds: [501],
+    payload: new Uint8Array(32),
+    deviceGeneration: proc._deviceGeneration,
+    deferredOnly: false,
+    hadReadyShader: false,
+  });
+
+  proc._consecutiveGraphicsRangedCompiles = 4; // quota reached
+  proc._rangedShaderCompileQueue = [
+    { id: 'c_small_unpromoted', shaderId: 500, isGraphics: false, byteLength: 8 * 1024, seq: 1, demandPromoted: false },
+    { id: 'c_active_dispatched', shaderId: 501, isGraphics: false, byteLength: 96 * 1024, seq: 2, demandPromoted: false },
+  ];
+
+  // Active DispatchCompute promotes pipeline 777 while it is still in _pendingRangedPipelines.
+  proc._passDispatch._promotePendingAsyncPipeline(proc, 777, 'compute');
+
+  assert.equal(proc._pendingRangedPipelines.get(777).promotedDemand, true);
+  assert.equal(proc._rangedShaderCompileQueue[1].demandPromoted, true);
+
+  // Dequeue must pick the actively-dispatched compute shader ahead of smaller unpromoted compute.
+  const first = proc._dequeueNextRangedShaderCompileJob();
+  assert.equal(first.id, 'c_active_dispatched');
+
+  // Verify onRangedShaderSettled propagates promotedDemand to asyncPipelineCache.promoteOnDraw(777, 'compute').
+  const promotedCalls = [];
+  proc.shaderModules.set(501, { pendingRanged: false, rangedFailed: false, oversizedRejected: false });
+  proc._dispatchExtensionPacket = () => {};
+  proc.asyncPipelineCache = {
+    promoteOnDraw(id, kind) {
+      promotedCalls.push({ id, kind });
+      return true;
+    },
+  };
+  proc._onRangedShaderSettled(501, true);
+  assert.deepEqual(promotedCalls, [{ id: 777, kind: 'compute' }]);
+  proc.destroy();
+});
