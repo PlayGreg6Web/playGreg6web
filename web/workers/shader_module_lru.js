@@ -4,10 +4,12 @@
 // Ports Native Dawn PR #2709 (runtime/gpu/native_exec/shader_module_lru.h) to Chrome Wasm64.
 //
 // In Chrome/Dawn, every live GPUShaderModule retains its full parsed Tint AST (~2-15 MiB each).
-// Bounding live pack-backed GPUShaderModule handles (default 32, 12 MiB WGSL) and releasing cold
+// Bounding live pack-backed GPUShaderModule handles (default 256, 64 MiB WGSL) and releasing cold
 // handles after pipelines have been built keeps worker/GPU-process RAM bounded without thrashing
 // 3D-frame shaders, while preserving all lightweight WGSL scan/reflection metadata on shader
-// entries for transparent on-demand re-materialization.
+// entries for transparent on-demand re-materialization. The former 32 / 12 MiB cap thrashed at
+// world load: 2,054 evictions and 538 re-creations for 249 pipelines, each re-creation a
+// GPU-main-thread createShaderModule that stalled submits/presents (#2419 gtrace1).
 //
 // Zero external dependencies; UMD export for classic Web Workers
 // (importScripts + globalThis.PlayGta6ShaderModuleLru) and Node.js CommonJS (module.exports),
@@ -26,8 +28,8 @@
     return;
   }
 
-  const DEFAULT_MAX_LIVE_SHADER_MODULES = 32;
-  const DEFAULT_MAX_WGSL_BYTES = 12 * 1024 * 1024;
+  const DEFAULT_MAX_LIVE_SHADER_MODULES = 256;
+  const DEFAULT_MAX_WGSL_BYTES = 64 * 1024 * 1024;
   const ESTIMATED_SHADER_MODULE_AST_BYTES = 4 * 1024 * 1024;
   const MAX_TRACKED_EVICTED_IDS = 16384;
 
@@ -947,6 +949,30 @@
   }
 
   /**
+   * Collect shader ids referenced by queued/in-flight async pipelines (render-state packet
+   * extension). Only built when the LRU is over budget, so the hot path stays allocation-free.
+   */
+  function collectPendingAsyncPipelineShaderIds(processor) {
+    const ext =
+      typeof processor._getRenderStateExtension === 'function'
+        ? processor._getRenderStateExtension()
+        : null;
+    if (!ext) return null;
+    let ids = null;
+    const maps = [ext.pendingAsyncRenderPipelines, ext.pendingAsyncComputePipelines];
+    for (let m = 0; m < maps.length; m += 1) {
+      const pending = maps[m];
+      if (!pending || pending.size === 0) continue;
+      for (const token of pending.values()) {
+        if (!token) continue;
+        if (token._rawShaderIdA) (ids || (ids = new Set())).add(token._rawShaderIdA);
+        if (token._rawShaderIdB) (ids || (ids = new Set())).add(token._rawShaderIdB);
+      }
+    }
+    return ids;
+  }
+
+  /**
    * Attach a `ShaderModuleLru` and reusable zero-alloc eviction options to `processor`.
    */
   function attachShaderModuleLruToProcessor(processor, options) {
@@ -960,7 +986,13 @@
     processor._shaderModuleLruEvictOpts = {
       maxLive: processor._shaderModuleLru.maxLive,
       maxBytes: processor._shaderModuleLru.maxBytes,
+      // Set per eviction pass: ids a queued async pipeline will need again (spared on pass 1).
+      protectedIds: null,
       canEvict: (id) => {
+        const protectedIds = processor._shaderModuleLruEvictOpts.protectedIds;
+        if (protectedIds !== null && protectedIds.has(id)) {
+          return false;
+        }
         if (isReferencedByPendingRangedPipeline(processor, id)) {
           return false;
         }
@@ -1063,7 +1095,19 @@
     const opts = processor._shaderModuleLruEvictOpts;
     opts.maxLive = targetMax;
     opts.maxBytes = targetMaxBytes;
-    return lru.evictIfNeeded(opts);
+    // Pass 1 spares modules that queued pipelines still reference (evicting them only forces a
+    // re-creation when the pipeline starts); pass 2 evicts them as a last resort so the budget holds.
+    opts.protectedIds = collectPendingAsyncPipelineShaderIds(processor);
+    let evicted = 0;
+    try {
+      evicted = lru.evictIfNeeded(opts);
+    } finally {
+      opts.protectedIds = null;
+    }
+    if (lru.liveCount > targetMax || lru.residentBytes > targetMaxBytes) {
+      evicted += lru.evictIfNeeded(opts);
+    }
+    return evicted;
   }
 
   /**

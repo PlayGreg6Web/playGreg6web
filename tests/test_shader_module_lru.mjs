@@ -418,8 +418,8 @@ function createRangeMockFetch(filesByUrl) {
 test('#2419/#663 shader_module_lru.js: Node CJS + classic Web Worker VM dual export, double importScripts safety, zero lexical leaks', () => {
   assert.strictEqual(globalThis.PlayGta6ShaderModuleLru, shaderModuleLruMod);
   assert.equal(Object.isFrozen(shaderModuleLruMod), true);
-  assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
-  assert.equal(shaderModuleLruMod.DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 256);
+  assert.equal(shaderModuleLruMod.DEFAULT_MAX_WGSL_BYTES, 64 * 1024 * 1024);
   assert.equal(typeof ShaderModuleLru, 'function');
   assert.equal(typeof createShaderModuleLru, 'function');
 
@@ -449,8 +449,8 @@ test('#2419/#663 shader_module_lru.js: Node CJS + classic Web Worker VM dual exp
   assert.doesNotThrow(() => vmCtx.importScripts('./shader_module_lru.js'));
   assert.doesNotThrow(() => vmCtx.importScripts('./shader_module_lru.js'), 'double importScripts must not throw');
   assert.ok(vmCtx.PlayGta6ShaderModuleLru, 'globalThis.PlayGta6ShaderModuleLru must be defined');
-  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
-  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
+  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_LIVE_SHADER_MODULES, 256);
+  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_WGSL_BYTES, 64 * 1024 * 1024);
 
   // Zero leaked top-level lexical declarations
   assert.doesNotThrow(() => {
@@ -616,6 +616,7 @@ test('#2419/#663 WgpuCommandProcessor: bounds live pack GPUShaderModules to 32, 
     format: 'rgba8unorm',
     wgslPackCache: packCache,
     lazyShaderCompile: 'pack',
+    maxLivePackShaderModules: 32,
   });
   const handler = installRenderStatePackets(processor);
 
@@ -1071,4 +1072,31 @@ test('#2419/#663 Pre-filter over-limit BGL/PL across all 5 stage limits (binary 
 
   procRefl.destroy();
   processor.destroy();
+});
+
+test('#2419 evictColdShaderModulesForProcessor: spares modules queued async pipelines still reference, evicts them only as a last resort', () => {
+  const pendingRender = new Map();
+  const processor = {
+    shaderModules: new Map(),
+    _shaderModuleGenerations: new Map(),
+    _getRenderStateExtension: () => ({
+      pendingAsyncRenderPipelines: pendingRender,
+      pendingAsyncComputePipelines: new Map(),
+    }),
+  };
+  const { attachShaderModuleLruToProcessor, evictColdShaderModulesForProcessor } = shaderModuleLruMod;
+  const lru = attachShaderModuleLruToProcessor(processor, { maxLive: 3 });
+  for (let id = 1; id <= 5; id += 1) lru.touch(id);
+  // Oldest ids 1 and 2 are referenced by a queued pipeline; 3 and 4 are cold.
+  pendingRender.set(900, { _rawShaderIdA: 1, _rawShaderIdB: 2 });
+  assert.equal(evictColdShaderModulesForProcessor(processor), 2);
+  assert.deepEqual([...lru._entries.keys()].sort(), [1, 2, 5]);
+
+  // Every remaining candidate is queued-referenced: the budget still holds.
+  lru.touch(6);
+  pendingRender.set(901, { _rawShaderIdA: 5, _rawShaderIdB: 6 });
+  assert.equal(evictColdShaderModulesForProcessor(processor), 1);
+  assert.equal(lru.liveCount, 3);
+  assert.equal(lru.has(1), false);
+  assert.equal(processor._shaderModuleLruEvictOpts.protectedIds, null);
 });
