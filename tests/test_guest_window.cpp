@@ -68,6 +68,11 @@ constexpr uint64_t W = gw::kWindowBase;
 constexpr uint32_t kWindowType = 0x20402000u;  // MEM_RESERVE | MEM_64K_PAGES | MEM_PHYSICAL bit
 constexpr uint32_t kCpuProtect = 0x4u;
 constexpr uint32_t kGpuProtect = 0x801u;
+// The wasm64 test build gives the process arena 4 GiB (runtime/CMakeLists.txt,
+// PLAYGTA6_WASM_TESTS). A 16 GiB CPU window outside the translated window, or a 7 GiB window
+// range (backed slot for slot by an arena reservation of its size), cannot be placed there; the
+// checks that make one run where the arena is large enough (native: 64 GiB).
+constexpr bool kArenaHoldsMultiGiBRegions = kProcessGuestSpaceSize >= 32 * GiB;
 
 VirtualMemoryArena& arena() {
     return *win32::get_vmem_arena();
@@ -735,10 +740,12 @@ void test_xmem_physical_reservations_in_the_window() {
     CHECK(xmem_virtual_free(third_window));
     CHECK(gw::runtime_range_host(T) == nullptr);
     // Exhaustion: what does not fit in the 8 GiB above the CPU window stays in the arena.
-    void* big = pg6_xbox_XMemVirtualAlloc(nullptr, 7 * GiB, kPlaceholder, 0x7u, 0x1u);
-    CHECK(big != nullptr && gw::in_window(va_of(big)));
-    void* over = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kPlaceholder, 0x7u, 0x1u);
-    CHECK(over != nullptr && !gw::in_window(va_of(over)));
+    if (kArenaHoldsMultiGiBRegions) {
+        void* big = pg6_xbox_XMemVirtualAlloc(nullptr, 7 * GiB, kPlaceholder, 0x7u, 0x1u);
+        CHECK(big != nullptr && gw::in_window(va_of(big)));
+        void* over = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kPlaceholder, 0x7u, 0x1u);
+        CHECK(over != nullptr && !gw::in_window(va_of(over)));
+    }
 
     CHECK(xmem_virtual_free(second_window));
     CHECK(xmem_virtual_free(heap));
@@ -756,6 +763,9 @@ void test_xmem_committed_regions_in_the_window() {
     constexpr uint32_t kReserve = 0x2000u;
     constexpr uint32_t kCommit = 0x1000u;
     for (const bool windowed : {false, true}) {
+        if (!windowed && !kArenaHoldsMultiGiBRegions) {
+            continue;  // the 16 GiB CPU window would have to fit in the arena
+        }
         xmem_reset_for_testing();
         gw::reset_for_testing();
         gw::set_enabled(windowed);
