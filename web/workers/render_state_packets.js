@@ -42,6 +42,20 @@
     return null;
   }
 
+  function formatCensusCounts(counts) {
+    let out = '';
+    for (const k of Object.keys(counts)) out += `${out ? ',' : ''}${k}:${counts[k]}`;
+    return out;
+  }
+
+  function formatCensusKind(name, k) {
+    return (
+      `${name}=req:${k.requests},ids:${k.distinctIds},desc:${k.distinctDescriptors},pso:${k.psoIdentities},` +
+      `new:${k.newPso},variant:${k.variant},dup:${k.duplicate},recreate:${k.recreate},` +
+      `reasons{${formatCensusCounts(k.variantReasons)}},top[${k.requestsPerPsoTop.join(',')}]`
+    );
+  }
+
   function bindExtractedFn(mod, globalKey, fnName) {
     if (mod && typeof mod[fnName] === 'function') {
       return mod[fnName];
@@ -65,6 +79,7 @@
   const bindGroupFastpath = resolveSiblingModule('PlayGta6BindGroupV2Fastpath', './bind_group_v2_fastpath.js') || null;
   const attachmentProxyMod = resolveSiblingModule('PlayGta6AttachmentProxyPlanner', './attachment_proxy_planner.js') || null;
   let sampleTypeHintsMod = resolveSiblingModule('PlayGta6SampleTypeHints', './sample_type_hints.js') || null;
+  const pipelineCensusMod = resolveSiblingModule('PlayGta6PipelineCensus', './pipeline_census.js') || null;
 
   // Authoritative post-rewrite GPUTextureView format (e.g. -srgb views rewritten to linear
   // sibling on STORAGE_BINDING textures, BC/depth/norm16 fallbacks, or attachment proxies).
@@ -1240,6 +1255,11 @@ class RenderStatePackets {
     this.emptyLayout = null;
     this.emptyFragment = null;
     this.stats = { packets: 0, errors: 0 };
+    this._pipelineCensus =
+      pipelineCensusMod && typeof pipelineCensusMod.PipelineCensus === 'function'
+        ? new pipelineCensusMod.PipelineCensus()
+        : null;
+    this._pipelineCensusLoggedAt = 0;
     this.telemetry = {
       legacyEntryPointRemaps: 0,
       depthCompareDefaults: 0,
@@ -1564,6 +1584,10 @@ class RenderStatePackets {
       this._pipelineBglCache.set(pipeline, layout);
     }
     return layout;
+  }
+
+  getPipelineCensus() {
+    return this._pipelineCensus ? this._pipelineCensus.snapshot() : null;
   }
 
   getStats() {
@@ -2546,7 +2570,39 @@ class RenderStatePackets {
   }
 
   _createRenderPipeline(view, offset) {
+    if (this._pipelineCensus) {
+      this._pipelineCensus.recordRender(view, offset);
+      this._logPipelineCensus();
+    }
     return createRenderPipelineCodec(this, view, offset);
+  }
+
+  // Throttled `[pipeline_census]` console line (#2419): create-packet classification plus the
+  // async compile queue, so a run log shows requests vs distinct PSOs vs compiles over time.
+  // Worker only (no importScripts in Node unit tests).
+  _logPipelineCensus() {
+    const census = this._pipelineCensus;
+    if (!census || typeof importScripts !== 'function' || typeof console === 'undefined') return;
+    const now = Date.now();
+    if (now - this._pipelineCensusLoggedAt < 15000) return;
+    this._pipelineCensusLoggedAt = now;
+    let queue = '';
+    const cache = this.processor && this.processor.asyncPipelineCache;
+    if (cache && typeof cache.getStats === 'function') {
+      try {
+        const st = cache.getStats();
+        queue =
+          ` queue=queued:${st.queuedCount},inFlight:${st.inFlightCount},completed:${st.completedCount},` +
+          `deduped:${st.dedupedCount},coalesced:${st.coalescedCompiles}`;
+      } catch (_) {
+        queue = '';
+      }
+    }
+    const snap = census.snapshot();
+    console.log(
+      `[pipeline_census] ${formatCensusKind('render', snap.render)} ${formatCensusKind('compute', snap.compute)} ` +
+        `pass=${snap.passVariants.created}{${formatCensusCounts(snap.passVariants.reasons)}} overflow=${snap.overflow}${queue}`
+    );
   }
 
   _asyncPipelineCacheFor(kind) {
@@ -2592,6 +2648,10 @@ class RenderStatePackets {
   }
 
   _createComputePipeline(view, offset) {
+    if (this._pipelineCensus) {
+      this._pipelineCensus.recordComputeV2(view, offset);
+      this._logPipelineCensus();
+    }
     return createComputePipelineCodec(this, view, offset);
   }
 
@@ -2600,6 +2660,9 @@ class RenderStatePackets {
   }
 
   _handleV1CreateComputePipeline(origHandler, view, payloadOffset) {
+    if (this._pipelineCensus && view && payloadOffset + 8 <= view.byteLength) {
+      this._pipelineCensus.recordCompute(view.getUint32(payloadOffset, true), view.getUint32(payloadOffset + 4, true));
+    }
     return handleV1CreateComputePipelineCodec(this, origHandler, view, payloadOffset);
   }
 

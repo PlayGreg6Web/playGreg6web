@@ -2792,6 +2792,31 @@
     return out || EMPTY_VERTEX_SLOT_META;
   }
 
+  // Which attachment properties make a pass-compatible variant necessary (pipeline census, #2419).
+  // A color mismatch that only differs by an `-srgb` suffix is reported as `srgb`.
+  function passVariantReasons(metaColors, passColors, metaDepth, passDepth, metaSamples, passSamples) {
+    const reasons = [];
+    const mc = Array.isArray(metaColors) ? metaColors : [];
+    const pc = Array.isArray(passColors) ? passColors : [];
+    if (mc.length !== pc.length) {
+      reasons.push('colorCount');
+    } else {
+      let srgbOnly = true;
+      let differs = false;
+      for (let i = 0; i < pc.length; i += 1) {
+        const a = mc[i] || null;
+        const b = pc[i] || null;
+        if (a === b) continue;
+        differs = true;
+        if (!a || !b || a.replace(/-srgb$/, '') !== b.replace(/-srgb$/, '')) srgbOnly = false;
+      }
+      if (differs) reasons.push(srgbOnly ? 'srgb' : 'colorFormat');
+    }
+    if ((metaDepth || null) !== (passDepth || null)) reasons.push('depthFormat');
+    if ((metaSamples || 1) !== (passSamples || 1)) reasons.push('sampleCount');
+    return reasons;
+  }
+
   function getOrCreatePassCompatibleRenderPipeline(
     handler,
     pipelineId,
@@ -2914,6 +2939,14 @@
         if (existing.failed || existing.pending) return null;
         return existing.pipeline || null;
       }
+    }
+
+    if (handler._pipelineCensus) {
+      handler._pipelineCensus.recordPassVariant(
+        passVariantReasons(metaColors, passColorFormats, metaDepth, normDepth, metaSamples, normSamples)
+          .concat(needsDepthReadOnlyPatch ? ['depthReadOnly'] : [])
+          .concat(needsStencilReadOnlyPatch ? ['stencilReadOnly'] : [])
+      );
     }
 
     const vsShaderId = (meta && meta.vsShaderId) || (sidecar && sidecar.vsShaderId) || 0;
