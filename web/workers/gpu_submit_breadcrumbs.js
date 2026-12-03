@@ -10,6 +10,11 @@
 // logged as one `[gpu_breadcrumbs]` JSON line: the first submits without a completion time (or whose
 // completion arrived with the loss) hold the hanging job, named by its shader hashes.
 //
+// Indirect dispatches also get their arguments: the dispatcher ends the compute pass before each one,
+// copies the 12 argument bytes (after our clamp kernel ran) into a small mappable buffer and submits;
+// the copy completes before the dispatch's own submit starts, so a hang still reports what the
+// dispatch read (`args` [x, y, z] in its note; 'pending' when the map never resolved).
+//
 // UMD: classic workers (importScripts -> globalThis.PlayGta6GpuSubmitBreadcrumbs) and Node CommonJS.
 (function initPlayGta6GpuSubmitBreadcrumbs(root) {
   const DEFAULT_DISPATCHES_PER_SUBMIT = 8;
@@ -26,6 +31,13 @@
   const DONE_AT_LOSS_MS = 50;
   const DUMP_INFLIGHT = 8;
   const DUMP_DONE = 4;
+  const MAP_MODE_READ = 0x0001;
+  const BUFFER_USAGE_MAP_READ = 0x0001;
+  const BUFFER_USAGE_COPY_SRC = 0x0004;
+  const BUFFER_USAGE_COPY_DST = 0x0008;
+  const INDIRECT_DISPATCH_BYTES = 12;
+  // Captures whose map is still pending; past this the next indirect dispatches go uncaptured.
+  const MAX_PENDING_CAPTURES = 256;
 
   /** `gpuBreadcrumbs` option / query value -> dispatches per submit, or 0 when off (1/true = default). */
   function resolveDispatchesPerSubmit(value) {
@@ -62,6 +74,52 @@
       this._drawCount = 0;
       this._dumped = null;
       this._device = null;
+      this.captureArgs = options.captureIndirectArgs !== false;
+      this._capture = null;  // copied by the open encoder; mapped after its submit
+      this._pendingCaptures = 0;
+      this.capturesDropped = 0;
+    }
+
+    /** Whether an indirect dispatch reading `buffer` can have its arguments captured now. */
+    canCaptureIndirectArgs(buffer) {
+      if (!this.captureArgs || !this._device || typeof this._device.createBuffer !== 'function' || !buffer) {
+        return false;
+      }
+      if (typeof buffer.usage === 'number' && buffer.usage !== 0 && (buffer.usage & BUFFER_USAGE_COPY_SRC) === 0) {
+        return false;
+      }
+      if (this._capture !== null || this._pendingCaptures >= MAX_PENDING_CAPTURES) {
+        this.capturesDropped += 1;
+        return false;
+      }
+      return true;
+    }
+
+    /**
+     * Copies a dispatchWorkgroupsIndirect's 12 argument bytes into a fresh mappable buffer on
+     * `encoder` (outside any pass). The next noteDispatch of an indirect dispatch carries the values
+     * once the submit holding the copy has completed. Returns true when the copy was recorded.
+     */
+    captureIndirectArgs(encoder, buffer, offset) {
+      if (!this.canCaptureIndirectArgs(buffer) || !encoder || typeof encoder.copyBufferToBuffer !== 'function') {
+        return false;
+      }
+      const device = this._device;
+      let dst = null;
+      try {
+        dst = device.createBuffer({
+          label: 'playgta6-breadcrumb-indirect-args',
+          size: 16,
+          usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST,
+        });
+        encoder.copyBufferToBuffer(buffer, offset, dst, 0, INDIRECT_DISPATCH_BYTES);
+      } catch (_) {
+        if (dst && typeof dst.destroy === 'function') dst.destroy();
+        this.capturesDropped += 1;
+        return false;
+      }
+      this._capture = { buffer: dst, holder: { v: 'pending' }, submitted: false };
+      return true;
     }
 
     /** Sets the pass dispatcher's submit-chunk limits so a hang narrows to a few dispatches. */
@@ -108,6 +166,11 @@
       const note = { p: pipelineId };
       if (cmd && cmd.type === 'dispatchIndirect') {
         note.ind = [cmd.bufferId, cmd.offset];
+        if (this._capture !== null) {
+          note.args = this._capture.holder;
+          if (this._capture.submitted) this._capture = null;
+          else this._capture.claimed = true;
+        }
       } else if (cmd) {
         note.wg = [cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ];
       }
@@ -152,6 +215,11 @@
         this._claim = null;
       }
       this._ring.push(rec);
+      if (this._capture !== null && !this._capture.submitted) {
+        this._mapCapture(this._capture);
+        // Claimed by its dispatch already (copy and dispatch in one submit): nothing left to attach.
+        if (this._capture.claimed) this._capture = null;
+      }
       // Completions arrive in order: once the oldest record is unfinished, keep it (it may be the hang).
       while (this._ring.length > this.ringSize && (this._ring[0].done >= 0 || this._ring.length > MAX_PENDING_RECORDS)) {
         const old = this._ring.shift();
@@ -180,6 +248,36 @@
       }
     }
 
+    _mapCapture(capture) {
+      capture.submitted = true;
+      const buf = capture.buffer;
+      if (!buf || typeof buf.mapAsync !== 'function') return;
+      this._pendingCaptures += 1;
+      let mapped;
+      try {
+        mapped = buf.mapAsync(MAP_MODE_READ, 0, 16);
+      } catch (_) {
+        this._pendingCaptures -= 1;
+        return;
+      }
+      Promise.resolve(mapped).then(
+        () => {
+          this._pendingCaptures -= 1;
+          try {
+            const words = new Uint32Array(buf.getMappedRange(0, 16));
+            capture.holder.v = [words[0], words[1], words[2]];
+            buf.unmap();
+          } catch (_) {
+            capture.holder.v = 'unreadable';
+          }
+          if (typeof buf.destroy === 'function') buf.destroy();
+        },
+        () => {
+          this._pendingCaptures -= 1;
+        }
+      );
+    }
+
     /** Ring summary: the oldest submits not done before the loss, plus the last done ones. */
     dump(processor = null, info = null) {
       const lossAt = this._now();
@@ -197,6 +295,7 @@
         const out = Object.assign({}, rec);
         if (rec.done >= 0) out.done = Math.round(rec.done);
         out.t = Math.round(rec.t);
+        if (rec.disp) out.disp = rec.disp.map((d) => (d.args ? Object.assign({}, d, { args: d.args.v }) : d));
         for (const d of rec.disp || []) {
           if (!(d.p in pipelines)) pipelines[d.p] = name(d.p);
         }
@@ -217,6 +316,7 @@
         lastDoneSeq: this._lastDoneSeq,
         lastDoneAt: Math.round(this._lastDoneAt),
         evictedNotDone: this._evictedNotDone,
+        argCapturesDropped: this.capturesDropped,
         notDone: first < 0 ? 0 : this._ring.length - first,
         inflight: inflight.map(describe),
         doneBefore: doneBefore.map(describe),
@@ -237,9 +337,17 @@
     }
   }
 
+  /** Worker init: installs breadcrumbs on `device` when the `gpuBreadcrumbs` option is on. */
+  function installIfEnabled(device, processor, value) {
+    if (resolveDispatchesPerSubmit(value) <= 0) return null;
+    const bc = new GpuSubmitBreadcrumbs({ dispatchesPerSubmit: value });
+    return bc.install(device, processor) ? bc : null;
+  }
+
   const api = {
     DEFAULT_DISPATCHES_PER_SUBMIT,
     resolveDispatchesPerSubmit,
+    installIfEnabled,
     GpuSubmitBreadcrumbs,
   };
 

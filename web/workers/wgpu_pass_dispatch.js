@@ -6283,6 +6283,94 @@
       }
     }
 
+    // Ends the active compute pass, runs `between(encoder)` outside any pass (false aborts), and opens
+    // a new compute pass with the same pipeline and bind groups. Returns the new pass, or null.
+    _reopenComputePassAround(processor, rsExt, between) {
+      const ps = processor._presentState;
+      const savedPipe = ps.activeComputePipeline;
+      const savedPipeId = ps.activeComputePipelineId;
+      const savedHadPipe = Boolean(this._computePassHasPipeline && ps.computePassHasPipeline && savedPipe);
+      const activePassBgs =
+        processor._activePassState && Array.isArray(processor._activePassState.bindGroups)
+          ? processor._activePassState.bindGroups
+          : null;
+      const savedBgs = this._scratchSavedIndirectBgs || (this._scratchSavedIndirectBgs = [null, null, null, null]);
+      for (let g = 0; g < 4; g += 1) {
+        savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
+      }
+      if (ps.activePass) {
+        try {
+          ps.activePass.end();
+        } catch (err) {
+          processor._recordOpValidationError('EndComputePass', err);
+        }
+        ps.activePass = null;
+        ps.activePassKind = null;
+        ps.activeRenderPassDesc = null;
+        ps.activeRenderPassIsSwapchain = false;
+        ps.passHasAppliedAliasRemap = false;
+        clearActiveRenderPassAttachments(ps);
+        clearRenderPassReloadScratch(ps);
+        clearRenderPassUsageTracking(ps);
+        clearDeferredRenderBindGroups(ps);
+        this._computePassHasPipeline = false;
+        ps.computePassHasPipeline = false;
+        this._flushPendingPostPassMerges(processor);
+        ps.activeComputePassDispatches = 0;
+        ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
+        this._maybeFlushSubmitChunkAtPassBoundary(processor);
+      }
+      if (!ps.encoder || !between(ps.encoder) || !ps.encoder) {
+        for (let g = 0; g < 4; g += 1) savedBgs[g] = null;
+        return null;
+      }
+      const newPass = ps.encoder.beginComputePass();
+      if (!newPass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = newPass;
+      ps.activePassKind = 'compute';
+      processor._resetActivePassState();
+      if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
+        try {
+          processor._passSetPipeline(newPass, savedPipe);
+          ps.activeComputePipelineId = savedPipeId;
+          ps.activeComputePipeline = savedPipe;
+          this._computePassHasPipeline = true;
+          ps.computePassHasPipeline = true;
+        } catch (err) {
+          this._computePassHasPipeline = false;
+          ps.computePassHasPipeline = false;
+          processor._recordOpValidationError('SetComputePipeline', err);
+        }
+      }
+      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, null, savedPipeId);
+      for (let g = 0; g < 4; g += 1) {
+        savedBgs[g] = null;
+      }
+      return newPass;
+    }
+
+    // GPU breadcrumbs (#2419): reads back an indirect dispatch's arguments. The copy goes in its own
+    // submit ahead of the dispatch, so a dispatch that hangs the GPU still reports what it read.
+    _captureIndirectArgsForBreadcrumbs(processor, indirectBuf, indirectOffset, rsExt) {
+      const bc = processor._gpuBreadcrumbs;
+      const ps = processor._presentState;
+      if (!bc || !ps || !ps.encoder || !ps.activePass || ps.activePassKind !== 'compute' || !bc.canCaptureIndirectArgs(indirectBuf)) {
+        return null;
+      }
+      // The pass is reopened either way: the caller's pass has ended.
+      return this._reopenComputePassAround(processor, rsExt, (encoder) => {
+        if (bc.captureIndirectArgs(encoder, indirectBuf, indirectOffset)) {
+          this._maybeFlushSubmitChunkAtPassBoundary(processor, true);
+        }
+        return true;
+      });
+    }
+
     // Resolves WebGPU `usage (Indirect|Storage(read-write))` validation conflicts when a compute
     // dispatchWorkgroupsIndirect reads args from a buffer that is simultaneously bound as writable
     // storage in one of the dispatch's active bind groups (0..3) (#2419, Chrome Iter 33).
@@ -6341,71 +6429,17 @@
       if (!scratchBuf) {
         return null;
       }
-      const savedPipe = ps.activeComputePipeline;
-      const savedPipeId = ps.activeComputePipelineId;
-      const savedHadPipe = Boolean(this._computePassHasPipeline && ps.computePassHasPipeline && savedPipe);
-      const activePassBgs =
-        processor._activePassState && Array.isArray(processor._activePassState.bindGroups)
-          ? processor._activePassState.bindGroups
-          : null;
-      const savedBgs = this._scratchSavedIndirectBgs || (this._scratchSavedIndirectBgs = [null, null, null, null]);
-      for (let g = 0; g < 4; g += 1) {
-        savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
-      }
-      if (ps.activePass) {
+      const newPass = this._reopenComputePassAround(processor, rsExt, (encoder) => {
         try {
-          ps.activePass.end();
+          encoder.copyBufferToBuffer(indirectBuf, indirectOffset, scratchBuf, 0, INDIRECT_DISPATCH_BYTES);
         } catch (err) {
-          processor._recordOpValidationError('EndComputePass', err);
+          processor._recordOpValidationError('CopyIndirectArgs', err);
+          return false;
         }
-        ps.activePass = null;
-        ps.activePassKind = null;
-        ps.activeRenderPassDesc = null;
-        ps.activeRenderPassIsSwapchain = false;
-        ps.passHasAppliedAliasRemap = false;
-        clearActiveRenderPassAttachments(ps);
-        clearRenderPassReloadScratch(ps);
-        clearRenderPassUsageTracking(ps);
-        clearDeferredRenderBindGroups(ps);
-        this._computePassHasPipeline = false;
-        ps.computePassHasPipeline = false;
-        this._flushPendingPostPassMerges(processor);
-        ps.activeComputePassDispatches = 0;
-        ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
-        this._maybeFlushSubmitChunkAtPassBoundary(processor);
-      }
-      try {
-        ps.encoder.copyBufferToBuffer(indirectBuf, indirectOffset, scratchBuf, 0, INDIRECT_DISPATCH_BYTES);
-      } catch (err) {
-        processor._recordOpValidationError('CopyIndirectArgs', err);
-        return null;
-      }
-      const newPass = ps.encoder.beginComputePass();
+        return true;
+      });
       if (!newPass) {
-        ps.activePass = null;
-        ps.activePassKind = null;
-        processor._resetActivePassState();
         return null;
-      }
-      ps.activePass = newPass;
-      ps.activePassKind = 'compute';
-      processor._resetActivePassState();
-      if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
-        try {
-          processor._passSetPipeline(newPass, savedPipe);
-          ps.activeComputePipelineId = savedPipeId;
-          ps.activeComputePipeline = savedPipe;
-          this._computePassHasPipeline = true;
-          ps.computePassHasPipeline = true;
-        } catch (err) {
-          this._computePassHasPipeline = false;
-          ps.computePassHasPipeline = false;
-          processor._recordOpValidationError('SetComputePipeline', err);
-        }
-      }
-      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, null, savedPipeId);
-      for (let g = 0; g < 4; g += 1) {
-        savedBgs[g] = null;
       }
       const out = this._scratchIndirectAliasResult || (this._scratchIndirectAliasResult = { pass: null, buffer: null, offset: 0 });
       out.pass = newPass;
@@ -6417,7 +6451,7 @@
     // Flush the open GPUCommandEncoder as a bounded mid-frame queue.submit() chunk at a clean
     // pass boundary (ps.activePass === null) to prevent Windows WDDM 2-second TDR hangs on
     // heavy 3D frames with thousands of passes/dispatches (100% lossless FIFO queue order).
-    _maybeFlushSubmitChunkAtPassBoundary(processor) {
+    _maybeFlushSubmitChunkAtPassBoundary(processor, force = false) {
       const ps = processor && processor._presentState;
       if (
         !ps ||
@@ -6453,7 +6487,7 @@
       const hitPasses = maxPasses > 0 && (ps.chunkPassCount || 0) >= maxPasses;
       const hitDispatches = maxDispatches > 0 && (ps.chunkDispatchCount || 0) >= maxDispatches;
       const hitDraws = maxDraws > 0 && (ps.chunkDrawCount || 0) >= maxDraws;
-      if (!hitPasses && !hitDispatches && !hitDraws) {
+      if (!force && !hitPasses && !hitDispatches && !hitDraws) {
         return false;
       }
 
@@ -9027,6 +9061,10 @@
               dispatchBuf = indirectAliasRes.buffer;
               dispatchOff = indirectAliasRes.offset;
             }
+            if (processor._gpuBreadcrumbs) {
+              const capturePass = this._captureIndirectArgsForBreadcrumbs(processor, dispatchBuf, dispatchOff, rsExt);
+              if (capturePass) pass = capturePass;
+            }
             try {
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
@@ -10485,6 +10523,10 @@
                   if (indirectAliasRes.pass) pass = indirectAliasRes.pass;
                   dispatchBuf = indirectAliasRes.buffer;
                   dispatchOff = indirectAliasRes.offset;
+                }
+                if (processor._gpuBreadcrumbs) {
+                  const capturePass = this._captureIndirectArgsForBreadcrumbs(processor, dispatchBuf, dispatchOff, renderStateExt);
+                  if (capturePass) pass = capturePass;
                 }
                 try {
                   pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);

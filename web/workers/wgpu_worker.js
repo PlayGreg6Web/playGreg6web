@@ -98,8 +98,6 @@ const wgpuPassDispatchMod = resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch',
 const pipelineWarmListMod = resolveWgpuSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;
 resolveWgpuSiblingModule('PlayGta6WgpuFrameBreakdown', './wgpu_frame_breakdown.js');
 const wgpuDiagnosticsSummaryMod = resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
-const gpuSubmitBreadcrumbsMod =
-  resolveWgpuSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js') || null;
 const wgpuBindGroupBudgetMod =
   resolveWgpuSiblingModule('PlayGta6WgpuBindGroupBudget', './wgpu_bind_group_budget.js') || {};
 const shaderModuleLruMod =
@@ -7908,8 +7906,7 @@ function createWgpuWorkerHandler(options = {}) {
           ? globalThis.PlayGta6RenderState
           : null;
       if (!renderStateApi && typeof importScripts === 'function') {
-        importScripts('./bind_group_v2_fastpath.js', './sample_type_hints.js');
-        importScripts('./render_state_packets.js');
+        importScripts('./bind_group_v2_fastpath.js', './sample_type_hints.js', './render_state_packets.js');
         renderStateApi =
           typeof globalThis !== 'undefined' && globalThis.PlayGta6RenderState
             ? globalThis.PlayGta6RenderState
@@ -8668,11 +8665,7 @@ function createWgpuWorkerHandler(options = {}) {
     bindProcessorValidationErrors(processor);
     bindProcessorPrewarmBridge(processor, initPayload);
     installPacketExtensions(processor);
-    // #2419: opt-in submit breadcrumbs (?gpuBreadcrumbs=1): a device loss logs the unfinished submits.
-    const gpuBreadcrumbs = initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs;
-    if (gpuSubmitBreadcrumbsMod && gpuSubmitBreadcrumbsMod.resolveDispatchesPerSubmit(gpuBreadcrumbs) > 0) {
-      new gpuSubmitBreadcrumbsMod.GpuSubmitBreadcrumbs({ dispatchesPerSubmit: gpuBreadcrumbs }).install(device, processor);
-    }
+    resolveWgpuSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js')?.installIfEnabled(device, processor, initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs); // #2419 opt-in submit breadcrumbs
     if (attachedRing) {
       processor.attachRing(attachedRing);
     }

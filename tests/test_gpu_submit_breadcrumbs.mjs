@@ -122,3 +122,55 @@ test('unfinished submits are kept past the ring size so the first one is still n
   assert.equal(dump.notDone, 9);
   assert.deepEqual(dump.doneBefore.map((r) => r.seq), [1]);
 });
+
+test('indirect dispatch arguments are read back from a copy submitted ahead of the dispatch', async () => {
+  const device = createDevice();
+  const created = [];
+  device.createBuffer = (desc) => {
+    const buf = {
+      desc,
+      destroyed: false,
+      mapAsync: () => Promise.resolve(),
+      getMappedRange: () => new Uint32Array([65535, 4, 1, 0]).buffer,
+      unmap() {},
+      destroy() {
+        this.destroyed = true;
+      },
+    };
+    created.push(buf);
+    return buf;
+  };
+  const lines = [];
+  let now = 0;
+  const bc = new GpuSubmitBreadcrumbs({ now: () => now, log: (l) => lines.push(l) });
+  bc.install(device, {});
+  const copies = [];
+  const encoder = { copyBufferToBuffer: (...a) => copies.push(a) };
+  const indirect = { usage: 0x0100 | 0x0080 | 0x0004 };
+
+  assert.equal(bc.canCaptureIndirectArgs({ usage: 0x0100 | 0x0008 }), false);  // no COPY_SRC
+  assert.equal(bc.captureIndirectArgs(encoder, indirect, 200704), true);
+  assert.equal(bc.canCaptureIndirectArgs(indirect), false);  // one capture in flight per dispatch
+  assert.equal(copies.length, 1);
+  assert.equal(copies[0][1], 200704);
+  assert.equal(copies[0][4], 12);
+  bc.markPassSubmit('chunk');
+  device.queue.submit([]);  // the copy's own submit
+  bc.noteDispatch(null, 5, { type: 'dispatchIndirect', bufferId: 323078, offset: 200704 });
+  bc.markPassSubmit('chunk');
+  device.queue.submit([]);  // the dispatch's submit, which hangs
+  await tick();
+  assert.equal(created[0].destroyed, true);
+  assert.equal(bc.canCaptureIndirectArgs(indirect), true);
+
+  device.completeNext();
+  await tick();
+  now = 3000;
+  device.lose('hung');
+  await tick();
+  const dump = JSON.parse(lines[0].slice('[gpu_breadcrumbs] '.length));
+  assert.equal(dump.inflight[0].seq, 2);
+  assert.deepEqual(dump.inflight[0].disp[0].ind, [323078, 200704]);
+  assert.deepEqual(dump.inflight[0].disp[0].args, [65535, 4, 1]);
+  assert.equal(dump.argCapturesDropped, 1);
+});
