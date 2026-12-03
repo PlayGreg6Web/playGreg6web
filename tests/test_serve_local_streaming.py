@@ -631,6 +631,7 @@ class TestServeLocalStreamingOptimizations(unittest.TestCase):
 
     def test_fast_head_and_status_single_write_and_bad_content_length_400(self) -> None:
         write_counts: list[tuple[str, int]] = []
+        write_cond = threading.Condition()
         orig_dispatch = serve_local.PlayGta6Handler._dispatch
 
         def _spy_dispatch(handler_self, send_body: bool) -> None:
@@ -647,7 +648,9 @@ class TestServeLocalStreamingOptimizations(unittest.TestCase):
                 orig_dispatch(handler_self, send_body)
             finally:
                 handler_self.wfile.write = orig_write
-                write_counts.append((f"{handler_self.command} {handler_self.path}", calls))
+                with write_cond:
+                    write_counts.append((f"{handler_self.command} {handler_self.path}", calls))
+                    write_cond.notify_all()
 
         httpd = serve_local.create_server(
             "127.0.0.1",
@@ -678,8 +681,14 @@ class TestServeLocalStreamingOptimizations(unittest.TestCase):
                 finally:
                     conn.close()
 
+                # The client can read the complete TCP response before the server thread
+                # reaches _spy_dispatch's finally block; wait deterministically for both records.
+                with write_cond:
+                    write_cond.wait_for(lambda: len(write_counts) >= 2, timeout=5.0)
+                    observed_writes = list(write_counts)
+
             self.assertEqual(
-                write_counts,
+                observed_writes,
                 [("HEAD /data/x64a.rpf", 1), ("GET /api/status", 1)],
             )
 
