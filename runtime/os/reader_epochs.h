@@ -51,6 +51,20 @@ inline bool safe(const Horizon& h, uint64_t stamp) noexcept {
     return stamp != 0 && stamp <= h.epoch;
 }
 
+// State of wait_past() across calls.
+struct PastWait {
+    uint64_t waits = 0;  // bounded waits started
+    uint64_t hits = 0;   // ... that ended with every reader past the stamp
+    // Last reader a wait timed out on: no new wait while it has not moved.
+    uint32_t stuck_slot = 0;
+    uint64_t stuck_epoch = 0;
+};
+// Waits up to timeout_us for every other online thread to pass `stamp` (a running thread passes
+// one at its next import call, usually within microseconds). Returns true when they did. A reader
+// a wait timed out on gets no new wait until it publishes another epoch, so a thread in long host
+// work (or blocked on the caller's lock) costs one wait, not one per call.
+bool wait_past(PastWait& w, uint64_t stamp, uint64_t timeout_us) noexcept;
+
 // Marks the calling thread online for the scope (nests; restores the previous state).
 class GuestCodeScope {
 public:

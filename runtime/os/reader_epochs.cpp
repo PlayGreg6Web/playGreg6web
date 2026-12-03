@@ -1,6 +1,8 @@
 #include "os/reader_epochs.h"
 
 #include <atomic>
+#include <chrono>
+#include <thread>
 
 namespace playgta6::os::reader_epochs {
 
@@ -148,6 +150,34 @@ OfflineScope::~OfflineScope() noexcept {
     if (left_) {
         go_online();
     }
+}
+
+bool wait_past(PastWait& w, uint64_t stamp, uint64_t timeout_us) noexcept {
+    if (stamp == 0) {
+        return false;
+    }
+    Horizon h = horizon();
+    if (safe(h, stamp)) {
+        return true;
+    }
+    if (h.lagging_slot == w.stuck_slot && h.epoch == w.stuck_epoch) {
+        return false;
+    }
+    ++w.waits;
+    // Not steady_microseconds(): tests freeze that clock.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        h = horizon();
+        if (safe(h, stamp)) {
+            ++w.hits;
+            return true;
+        }
+    }
+    w.stuck_slot = h.lagging_slot;
+    w.stuck_epoch = h.epoch;
+    return false;
 }
 
 Stats stats() noexcept {

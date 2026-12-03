@@ -36,6 +36,7 @@
 #include "os/xmem_event_ring.h"
 #include "os/xmem_lazy_commit.h"
 #include "os/xmem_windows.h"
+#include "os/xg_format_metrics.h"
 #include "guest/com_bridge.h"
 
 namespace playgta6::os::scarlett {
@@ -345,13 +346,10 @@ struct XMemState {
     uint64_t retired_stores_reclaimed = 0;
     uint64_t retired_stores_since_segment_reclaim = 0;
     uint64_t retired_forced = 0;  // reused before every reader passed them (reclaim_forced_locked)
-    // Over the compact-slab reclaim threshold (reclaim_over_limit_locked).
-    uint64_t over_limit_grows = 0;             // slabs grown past it instead of forcing a reuse
-    uint64_t over_limit_reader_waits = 0;      // bounded waits for readers to pass retirements
-    uint64_t over_limit_reader_wait_hits = 0;  // ... that ended with every reader past them
-    // Last reader a wait timed out on: no new wait while it has not moved.
-    uint32_t stuck_reader_slot = 0;
-    uint64_t stuck_reader_epoch = 0;
+    // Over the compact-slab reclaim threshold (reclaim_over_limit_locked): slabs grown past it
+    // instead of forcing a reuse, and bounded waits for readers to pass retirements.
+    uint64_t over_limit_grows = 0;
+    reader_epochs::PastWait over_limit_wait;
 
     void update_peak_locked() {
         const uint64_t current =
@@ -1691,47 +1689,6 @@ void reclaim_retired_frames_locked(XMemState& st,
     }
 }
 
-// Waits up to g_over_limit_reader_wait_us for every other online guest thread to pass the newest
-// retirement (a running thread passes one at its next import call, usually within microseconds).
-// Returns true when they did. A reader a wait timed out on gets no new wait until it publishes
-// another epoch, so a thread in long host work (or blocked on st.mutex) costs one wait, not one per
-// relocation.
-bool wait_for_retired_readers_locked(XMemState& st) {
-    uint64_t newest = 0;
-    for (auto it = st.retired_frame_queue.rbegin(); it != st.retired_frame_queue.rend(); ++it) {
-        if (it->reader_stamp != 0) {
-            newest = it->reader_stamp;
-            break;
-        }
-    }
-    if (newest == 0) {
-        return false;
-    }
-    reader_epochs::Horizon h = reader_epochs::horizon();
-    if (reader_epochs::safe(h, newest)) {
-        return true;
-    }
-    if (h.lagging_slot == st.stuck_reader_slot && h.epoch == st.stuck_reader_epoch) {
-        return false;
-    }
-    ++st.over_limit_reader_waits;
-    // Not steady_microseconds(): tests freeze that clock.
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::microseconds(g_over_limit_reader_wait_us.load(std::memory_order_relaxed));
-    while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
-        h = reader_epochs::horizon();
-        if (reader_epochs::safe(h, newest)) {
-            ++st.over_limit_reader_wait_hits;
-            return true;
-        }
-    }
-    st.stuck_reader_slot = h.lagging_slot;
-    st.stuck_reader_epoch = h.epoch;
-    return false;
-}
-
 // Compact slabs are over the reclaim threshold and no span is free. Reuses the retired frames every
 // reader passed (after a bounded wait for them); forces reuse only while the retired-frame backlog
 // is over g_retired_over_limit_cap_bytes. Returns true when the caller should grow a slab past the
@@ -1743,7 +1700,16 @@ bool reclaim_over_limit_locked(XMemState& st,
                                const std::unordered_set<uint64_t>& member_positions,
                                const std::unordered_set<PhysicalPage*>& member_set,
                                uint64_t* start) {
-    if (wait_for_retired_readers_locked(st)) {
+    // Newest retirement first: once every reader passed it, they passed all of them.
+    uint64_t newest = 0;
+    for (auto it = st.retired_frame_queue.rbegin(); it != st.retired_frame_queue.rend(); ++it) {
+        if (it->reader_stamp != 0) {
+            newest = it->reader_stamp;
+            break;
+        }
+    }
+    if (reader_epochs::wait_past(st.over_limit_wait, newest,
+                                 g_over_limit_reader_wait_us.load(std::memory_order_relaxed))) {
         reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
                                       /*safe_only=*/true);
         *start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
@@ -3648,57 +3614,6 @@ private:
 // 3. xg_xs.dll (Texture Address Computer) implementation
 // ===========================================================================
 
-struct FormatMetrics {
-    uint32_t block_width = 1;
-    uint32_t block_height = 1;
-    uint32_t bytes_per_block = 4;
-};
-
-FormatMetrics format_metrics(uint32_t dxgi_format) {
-    switch (dxgi_format) {
-        case kDxgiFormatR8Unorm:
-            return {1, 1, 1};
-        case kDxgiFormatR8G8Unorm:
-        case kDxgiFormatR16Float:
-            return {1, 1, 2};
-        case kDxgiFormatR8G8B8A8Unorm:
-        case kDxgiFormatR8G8B8A8UnormSrgb:
-        case kDxgiFormatB8G8R8A8Unorm:
-        case kDxgiFormatR32Float:
-        case kDxgiFormatD32Float:
-        case kDxgiFormatD24UnormS8Uint:
-            return {1, 1, 4};
-        case kDxgiFormatR16G16B16A16Float:
-            return {1, 1, 8};
-        case kDxgiFormatR32G32B32A32Float:
-            return {1, 1, 16};
-        case kDxgiFormatBc1Unorm:
-        case kDxgiFormatBc1UnormSrgb:
-        case kDxgiFormatBc4Unorm:
-            return {4, 4, 8};
-        case kDxgiFormatBc2Unorm:
-        case kDxgiFormatBc3Unorm:
-        case kDxgiFormatBc3UnormSrgb:
-        case kDxgiFormatBc5Unorm:
-        case kDxgiFormatBc6hUf16:
-        case kDxgiFormatBc7Unorm:
-        case kDxgiFormatBc7UnormSrgb:
-            return {4, 4, 16};
-        default:
-            return {1, 1, 4};
-    }
-}
-
-uint32_t compute_full_mip_count(uint32_t width, uint32_t height, uint32_t depth) {
-    uint32_t dim = std::max({width, height, depth, 1u});
-    uint32_t mips = 1;
-    while (dim > 1) {
-        dim >>= 1u;
-        ++mips;
-    }
-    return std::min(mips, 16u);
-}
-
 class XGTextureAddressComputerImpl final : public Pg6IXGTextureAddressComputer {
 public:
     explicit XGTextureAddressComputerImpl(const Pg6XgTextureDesc& desc) : desc_(desc) {
@@ -4837,10 +4752,7 @@ void xmem_reset_for_testing() {
     st.retired_stores_since_segment_reclaim = 0;
     st.retired_forced = 0;
     st.over_limit_grows = 0;
-    st.over_limit_reader_waits = 0;
-    st.over_limit_reader_wait_hits = 0;
-    st.stuck_reader_slot = 0;
-    st.stuck_reader_epoch = 0;
+    st.over_limit_wait = {};
     g_retired_over_limit_cap_bytes.store(kDefaultRetiredOverLimitCapBytes, std::memory_order_relaxed);
     g_over_limit_reader_wait_us.store(kDefaultOverLimitReaderWaitUs, std::memory_order_relaxed);
     g_defer_pool_view_commit.store(kDefaultDeferPoolViewCommit, std::memory_order_relaxed);
@@ -4895,8 +4807,8 @@ XMemCompactSlabSummary xmem_compact_slab_summary() {
     out.retired = st.retired_frames.size() + st.retired_stores.size();
     out.retired_forced = st.retired_forced;
     out.over_limit_grows = st.over_limit_grows;
-    out.over_limit_reader_waits = st.over_limit_reader_waits;
-    out.over_limit_reader_wait_hits = st.over_limit_reader_wait_hits;
+    out.over_limit_reader_waits = st.over_limit_wait.waits;
+    out.over_limit_reader_wait_hits = st.over_limit_wait.hits;
     return out;
 }
 
