@@ -2574,7 +2574,32 @@ class RenderStatePackets {
       this._pipelineCensus.recordRender(view, offset);
       this._logPipelineCensus();
     }
+    this._noteSampleTypeHintPipeline(view, offset, false);
     return createRenderPipelineCodec(this, view, offset);
+  }
+
+  // Sample-type hints at create time (#2419): register the pipeline's stage hashes under the bind
+  // group layouts of its pipeline layout, so bind groups record their dummies before any draw runs.
+  _noteSampleTypeHintPipeline(view, offset, isCompute) {
+    const hints = this.sampleTypeHints;
+    if (!hints || typeof hints.notePipelineLayout !== 'function' || hints.size >= hints.maxHints) return;
+    if (!view || offset + (isCompute ? 12 : 16) > view.byteLength) return;
+    const layoutId = view.getUint32(offset + (isCompute ? 8 : 12), true);
+    const layoutMeta = layoutId !== 0 ? this.pipelineLayoutMeta.get(layoutId) : null;
+    if (!layoutMeta || !Array.isArray(layoutMeta.groupBglIds)) return;
+    const shaders = this.processor && this.processor.shaderModules;
+    if (!shaders) return;
+    const stageHash = (shaderId) => {
+      const mod = shaderId !== 0 ? shaders.get(shaderId) : null;
+      return (mod && (mod.requestedHash || mod.resolvedHash || mod.hashHex)) || null;
+    };
+    const a = stageHash(view.getUint32(offset + 4, true));
+    if (isCompute) {
+      hints.notePipelineLayout(layoutMeta.groupBglIds, { isCompute: true, csHash: a });
+    } else {
+      const fsHash = stageHash(view.getUint32(offset + 8, true));
+      hints.notePipelineLayout(layoutMeta.groupBglIds, { isCompute: false, vsHash: a, fsHash });
+    }
   }
 
   // Throttled `[pipeline_census]` console line (#2419): create-packet classification plus the
@@ -2652,6 +2677,7 @@ class RenderStatePackets {
       this._pipelineCensus.recordComputeV2(view, offset);
       this._logPipelineCensus();
     }
+    this._noteSampleTypeHintPipeline(view, offset, true);
     return createComputePipelineCodec(this, view, offset);
   }
 
@@ -5067,7 +5093,13 @@ class RenderStatePackets {
   }
 
   _createBindGroup(view, offset, payloadBytes) {
-    return createBindGroupCodec(this, view, offset, payloadBytes);
+    const ok = createBindGroupCodec(this, view, offset, payloadBytes);
+    const hints = this.sampleTypeHints;
+    if (ok && hints && typeof hints.noteBindGroupLayout === 'function') {
+      const desc = this.bindGroupDescriptors.get(view.getUint32(offset, true));
+      if (desc && desc.sampleTypeDummies) hints.noteBindGroupLayout(desc.layoutId, desc.sampleTypeDummies);
+    }
+    return ok;
   }
 
   _sanitizeExplicitDynamicOffsets(bindGroupId, bindGroupDesc, rawOffsets) {

@@ -49,9 +49,11 @@ python tools/merge_sample_type_hints.py <run dir> <run dir> ... -o H:\pg6-hints\
 .\tools\build_shader_pack.ps1 -Dump ... -MergeWith ... -SampleTypeHints H:\pg6-hints\merged.json
 ```
 
-Browser hints: add `--reflect <merge-with pack>.reflect.json`. The browser recorder keys some fragment slots without the
-128 group-0 shift and, without known shifts, names a draw's slots under both the vertex and the fragment hash; the flag
-moves those onto the pack's texture bindings and drops the rest (`reflect: kept/shifted/dropped/unknown_stage`). A hinted
+Browser hints: add `--reflect <merge-with pack>.reflect.json`. Runs before #2419's recorder fix keyed some fragment slots
+without the 128 group-0 shift and named a draw's slots under both the vertex and the fragment hash; the flag moves those
+onto the pack's texture bindings and drops the rest (`reflect: kept/shifted/dropped/unknown_stage`). The recorder now
+keys slots in pack numbering and notes them when the bind group is created, under every pipeline created on its bind
+group layout (also before a draw runs), so `--reflect` mostly drops the slots of pipelines that share a layout. A hinted
 sampled slot is retyped too: each sample / gather of it becomes the `textureLoad` of the texel(s) point filtering hits
 (clamp addressing, explicit LOD rounded to a mip, level 0 otherwise). Depth / compare and sampled cube slots stay `f32`.
 

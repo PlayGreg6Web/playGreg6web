@@ -202,7 +202,7 @@ test('SampleTypeHintsRecorder enforces kMax = 4096 cap', () => {
   assert.equal(rec.size, MAX_SAMPLE_TYPE_HINTS);
 });
 
-test('noteFromBindGroup handles group-0 unshifting, skips binding < shift, preserves group > 0, and has zero-alloc fast path', () => {
+test('noteFromBindGroup keys slots in pack numbering: group-0 fragment from 128, one stage per slot, zero-alloc fast path', () => {
   const rec = createSampleTypeHints();
   // Fast path: null or empty dummies returns 0 immediately without calling note().
   let noteCalls = 0;
@@ -215,66 +215,42 @@ test('noteFromBindGroup handles group-0 unshifting, skips binding < shift, prese
   assert.equal(rec.noteFromBindGroup([], 0, { isCompute: true, csHash: '0x1' }), 0);
   assert.equal(noteCalls, 0);
 
-  // Shifted render stages at group 0: VS shift=4, FS shift=8.
+  // Render group 0: bindings below 128 belong to the vertex stage, 128 and up to the fragment stage,
+  // both kept as the pack's binding (no shift subtracted, no slot under both stages).
   const g0Dummies = [
-    { binding: 3, format: 'r32uint', sampleType: 'uint' }, // < both shifts -> skipped
-    { binding: 6, format: 'rg32uint', sampleType: 'uint' }, // VS: 6-4=2; FS: <8 skipped
-    { binding: 12, format: 'rgba16sint', sampleType: 'sint' }, // VS: 12-4=8; FS: 12-8=4
+    { binding: 3, format: 'r32uint', sampleType: 'uint' },
+    { binding: 129, format: 'rg32uint', sampleType: 'uint' },
+    { binding: 159, format: 'rgba8sint', sampleType: 'sint' },
   ];
-  const addedG0 = rec.noteFromBindGroup(g0Dummies, 0, {
+  const renderStages = {
     isCompute: false,
     vsHash: '0xaaaaaaaaaaaaaaaa',
     fsHash: '0xbbbbbbbbbbbbbbbb',
-    vsGroup0Shift: 4,
-    fsGroup0Shift: 8,
-  });
-  assert.equal(addedG0, 3);
-
-  // Group 1 must NOT apply group-0 shift.
-  const addedG1 = rec.noteFromBindGroup(
-    [{ binding: 2, format: 'r32uint', sampleType: 'uint' }],
-    1,
-    {
+  };
+  assert.equal(rec.noteFromBindGroup(g0Dummies, 0, renderStages), 3);
+  // A fragment-only slot of a pipeline without a fragment stage records nothing.
+  assert.equal(
+    rec.noteFromBindGroup([{ binding: 140, format: 'r32uint', sampleType: 'uint' }], 0, {
+      isCompute: false,
+      vsHash: '0xdddddddddddddddd',
+    }),
+    0
+  );
+  // Compute: binding kept as-is in any group (a legacy shift field is ignored).
+  assert.equal(
+    rec.noteFromBindGroup([{ binding: 2, format: 'r32uint', sampleType: 'uint' }], 1, {
       isCompute: true,
       csHash: '0xcccccccccccccccc',
       csGroup0Shift: 10,
-    }
+    }),
+    1
   );
-  assert.equal(addedG1, 1);
 
   assert.deepEqual(rec.toArray(), [
-    {
-      hash: '0xaaaaaaaaaaaaaaaa',
-      stage: 'vertex',
-      group: 0,
-      binding: 2,
-      sample_type: 'uint',
-      format: 'rg32uint',
-    },
-    {
-      hash: '0xaaaaaaaaaaaaaaaa',
-      stage: 'vertex',
-      group: 0,
-      binding: 8,
-      sample_type: 'sint',
-      format: 'rgba16sint',
-    },
-    {
-      hash: '0xbbbbbbbbbbbbbbbb',
-      stage: 'fragment',
-      group: 0,
-      binding: 4,
-      sample_type: 'sint',
-      format: 'rgba16sint',
-    },
-    {
-      hash: '0xcccccccccccccccc',
-      stage: 'compute',
-      group: 1,
-      binding: 2,
-      sample_type: 'uint',
-      format: 'r32uint',
-    },
+    { hash: '0xaaaaaaaaaaaaaaaa', stage: 'vertex', group: 0, binding: 3, sample_type: 'uint', format: 'r32uint' },
+    { hash: '0xbbbbbbbbbbbbbbbb', stage: 'fragment', group: 0, binding: 129, sample_type: 'uint', format: 'rg32uint' },
+    { hash: '0xbbbbbbbbbbbbbbbb', stage: 'fragment', group: 0, binding: 159, sample_type: 'sint', format: 'rgba8sint' },
+    { hash: '0xcccccccccccccccc', stage: 'compute', group: 1, binding: 2, sample_type: 'uint', format: 'r32uint' },
   ]);
 });
 
@@ -526,11 +502,14 @@ test('wgpu_pass_dispatch records sample-type hints on explicit render/compute dr
   processor._renderStatePackets = rsHandler;
   rsHandler.computePipelineMeta.set(20, { id: 20, csId: 3, autoLayoutRemap: true });
 
-  // 1) Explicit render draw with group 0 sampleTypeDummies (binding 5 -> VS unshifted 5-2=3, FS unshifted 5).
+  // 1) Explicit render draw with group 0 sampleTypeDummies (binding 5 -> VS 5, binding 133 -> FS 133).
   const explicitBg = { id: 500 };
   const explicitDesc = {
     id: 500,
-    sampleTypeDummies: [{ binding: 5, format: 'rg32uint', sampleType: 'uint' }],
+    sampleTypeDummies: [
+      { binding: 5, format: 'rg32uint', sampleType: 'uint' },
+      { binding: 133, format: 'rg32uint', sampleType: 'uint' },
+    ],
   };
   rsHandler.bindGroupDescriptors.set(500, explicitDesc);
   processor._presentState.activeGroupBindGroups[0] = explicitBg;
@@ -560,7 +539,7 @@ test('wgpu_pass_dispatch records sample-type hints on explicit render/compute dr
       hash: '0x1111000011110001',
       stage: 'vertex',
       group: 0,
-      binding: 3,
+      binding: 5,
       sample_type: 'uint',
       format: 'rg32uint',
     },
@@ -568,7 +547,7 @@ test('wgpu_pass_dispatch records sample-type hints on explicit render/compute dr
       hash: '0x2222000022220002',
       stage: 'fragment',
       group: 0,
-      binding: 5,
+      binding: 133,
       sample_type: 'uint',
       format: 'rg32uint',
     },
@@ -663,14 +642,17 @@ test('wgpu_pass_dispatch records sampleTypeDummies on aliased compute/render bin
 
   dispatcher._noteSampleTypeHintsForActivePass(processor, true, 40, rsHandler);
 
-  // Case 3: Aliased render bind group (bg._aliasDesc set, _remappedForPipeline falsy) -> records VS + FS!
+  // Case 3: Aliased render bind group (bg._aliasDesc set, _remappedForPipeline falsy) -> records VS + FS slots.
   const aliasedRenderBg = {
     id: 702,
     _aliasDesc: { id: 702, entries: [] },
   };
   const renderDesc = {
     id: 702,
-    sampleTypeDummies: [{ binding: 4, format: 'rgba16uint', sampleType: 'uint' }],
+    sampleTypeDummies: [
+      { binding: 4, format: 'rgba16uint', sampleType: 'uint' },
+      { binding: 132, format: 'rgba16uint', sampleType: 'uint' },
+    ],
   };
   rsHandler.bindGroupDescriptors.set(702, renderDesc);
   processor._presentState.activeGroupBindGroups = [aliasedRenderBg, null, null, null];
@@ -729,9 +711,85 @@ test('wgpu_pass_dispatch records sampleTypeDummies on aliased compute/render bin
       hash: '0xcccc0000cccc0012',
       stage: 'fragment',
       group: 0,
-      binding: 4,
+      binding: 132,
       sample_type: 'uint',
       format: 'rgba16uint',
     },
+  ]);
+});
+
+test('bind group creation records hints for the pipelines on its layout, before any draw (#2419)', () => {
+  const device = makeMockDevice();
+  const texMeta = (format) => ({ format, usage: 0x04, dimension: '2d', width: 16, height: 16, depthOrArrayLayers: 1, sampleCount: 1 });
+  const mkTex = (format) =>
+    device.createTexture({ size: { width: 16, height: 16, depthOrArrayLayers: 1 }, format, usage: 0x04 });
+  const processor = {
+    device,
+    textures: new Map([
+      [10, mkTex('rg32uint')],
+      [12, mkTex('r32sint')],
+    ]),
+    _textureMeta: new Map([
+      [10, texMeta('rg32uint')],
+      [12, texMeta('r32sint')],
+    ]),
+    buffers: new Map(),
+    samplers: new Map(),
+    bindGroups: new Map(),
+    pipelines: new Map(),
+    computePipelines: new Map(),
+    shaderModules: new Map([
+      [1, { requestedHash: '0x1111000011110001', source: 'pack' }],
+      [2, { requestedHash: '0x2222000022220002', source: 'pack' }],
+      [3, { requestedHash: '0x3333000033330003', source: 'pack' }],
+    ]),
+    _pipelineMeta: new Map(),
+    _bindGroupMeta: new Map(),
+    _recordOpValidationError() {},
+  };
+  const rsHandler = new renderStateMod.RenderStatePackets(processor, {});
+
+  // One bind group layout (vertex texture at 3, fragment texture at 129), used by a render and a compute
+  // pipeline layout.
+  const bglView = buildCreateBindGroupLayoutPacket(1, [
+    { binding: 3, kind: 2, subtype: 0, dim: 2 },
+    { binding: 129, kind: 2, subtype: 0, dim: 2 },
+  ]);
+  assert.equal(bindGroupCodec.createBindGroupLayout(rsHandler, bglView, 0, bglView.byteLength), true);
+  rsHandler.pipelineLayoutMeta.set(5, { groupBglIds: [1] });
+  rsHandler.pipelineLayoutMeta.set(6, { groupBglIds: [1] });
+  const pipelineHeader = (words) => {
+    const v = new DataView(new ArrayBuffer(16));
+    words.forEach((w, i) => v.setUint32(i * 4, w, true));
+    return v;
+  };
+
+  // Render pipeline 50 (vs 1, fs 2, layout 5) registers before its bind groups exist.
+  rsHandler._noteSampleTypeHintPipeline(pipelineHeader([50, 1, 2, 5]), 0, false);
+  assert.equal(rsHandler.sampleTypeHints.size, 0);
+
+  const bgView = buildCreateBindGroup2Packet(101, 1, [
+    { binding: 3, type: 1, resourceId: 10 },
+    { binding: 129, type: 1, resourceId: 12 },
+  ]);
+  assert.equal(rsHandler._createBindGroup(bgView, 0, bgView.byteLength), true);
+  assert.deepEqual(rsHandler.sampleTypeHints.toArray(), [
+    { hash: '0x1111000011110001', stage: 'vertex', group: 0, binding: 3, sample_type: 'uint', format: 'rg32uint' },
+    { hash: '0x2222000022220002', stage: 'fragment', group: 0, binding: 129, sample_type: 'sint', format: 'r32sint' },
+  ]);
+
+  // A compute pipeline created later on the same layout picks up the layout's dummies.
+  rsHandler._noteSampleTypeHintPipeline(pipelineHeader([60, 3, 6]), 0, true);
+  // The same bind group again adds nothing.
+  const bgView2 = buildCreateBindGroup2Packet(102, 1, [
+    { binding: 3, type: 1, resourceId: 10 },
+    { binding: 129, type: 1, resourceId: 12 },
+  ]);
+  assert.equal(rsHandler._createBindGroup(bgView2, 0, bgView2.byteLength), true);
+  const telemetry = rsHandler.getTelemetry();
+  assert.equal(telemetry.sampleTypeHintsCount, 4);
+  assert.deepEqual(telemetry.sampleTypeHints.slice(2), [
+    { hash: '0x3333000033330003', stage: 'compute', group: 0, binding: 3, sample_type: 'uint', format: 'rg32uint' },
+    { hash: '0x3333000033330003', stage: 'compute', group: 0, binding: 129, sample_type: 'sint', format: 'r32sint' },
   ]);
 });
