@@ -5529,21 +5529,33 @@ void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t
     if (candidate_ids.empty()) {
         return;
     }
-    // Never evict a bind group pinned by this list's active or unsubmitted recording.
-    std::vector<uint32_t> evictable;
-    evictable.reserve(candidate_ids.size());
-    for (const uint32_t id : candidate_ids) {
-        if (id != 0 && pinned_budget_set_.count(id) == 0) {
-            evictable.push_back(id);
+    // #2419: sorted (the budget pass already sorts its candidates), so the lookups below are binary
+    // searches instead of one memory_groups_ walk per evicted group and one std::find per empty group.
+    // A drained queue concatenates several passes' lists, which repeat the oldest groups a busy list
+    // has not dropped yet: sorted once, repeats removed.
+    std::vector<uint32_t> sorted_ids;
+    std::span<const uint32_t> ids = candidate_ids;
+    if (!std::is_sorted(ids.begin(), ids.end())) {
+        sorted_ids.assign(ids.begin(), ids.end());
+        std::sort(sorted_ids.begin(), sorted_ids.end());
+        sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()), sorted_ids.end());
+        ids = sorted_ids;
+    }
+    // Never evict a bind group pinned by this list's active or unsubmitted recording. Lists that pin
+    // nothing (all but the recording ones) use the candidates as they are, without a copy per pass.
+    std::vector<uint32_t> unpinned;
+    std::span<const uint32_t> evictable = ids;
+    if (!pinned_budget_set_.empty()) {
+        unpinned.reserve(ids.size());
+        for (const uint32_t id : ids) {
+            if (id != 0 && pinned_budget_set_.count(id) == 0) {
+                unpinned.push_back(id);
+            }
         }
+        evictable = unpinned;
     }
     if (evictable.empty()) {
         return;
-    }
-    // #2419: sorted (the budget pass already sorts its candidates), so the lookups below are binary
-    // searches instead of one memory_groups_ walk per evicted group and one std::find per empty group.
-    if (!std::is_sorted(evictable.begin(), evictable.end())) {
-        std::sort(evictable.begin(), evictable.end());
     }
     std::vector<uint32_t> evicted_ids;
     bind_groups_.evict_gpu_ids(evictable, &evicted_ids, nullptr);
@@ -6494,7 +6506,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
             bool was_shared = false;
             const uint32_t id = device_.create_or_acquire_shared_bind_group(
                 content, group.id, flags, entries, allow_warm, &was_shared, encoder_);
-            cached->gpu_id = id;
+            bind_groups_.set_gpu_id(*cached, id);
             if (was_shared) {
                 ++stats_.bind_groups_shared;
             } else {
@@ -6513,7 +6525,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
                 sit->second.entries.size() == entries.size() &&
                 std::memcmp(sit->second.entries.data(), entries.data(), entry_bytes) == 0) {
                 ++sit->second.refs;
-                cached->gpu_id = it->second;
+                bind_groups_.set_gpu_id(*cached, it->second);
                 device_.bind_group_budget().touch(it->second);
                 ++stats_.bind_groups_shared;
                 if (cached->from_memory && plan != nullptr) {
@@ -6529,7 +6541,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
     header.entry_count = static_cast<uint32_t>(entries.size());
     header.flags = flags;
     encoder_.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(), entry_bytes);
-    cached->gpu_id = header.id;
+    bind_groups_.set_gpu_id(*cached, header.id);
     device_.bind_group_budget().track(header.id, budget_owner_id_);
     ++stats_.bind_groups_created;
     if (share) {

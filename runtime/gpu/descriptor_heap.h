@@ -1310,9 +1310,16 @@ public:
     // Global bind-group budget (#1077): evicts every cached entry whose gpu_id is in `gpu_ids`,
     // appending each evicted entry's gpu_id to `retired` and key hash to `evicted_key_hashes`.
     // A `gpu_ids` list already sorted ascending is searched in place (no copy, no sort).
+    // Skips the table walk when the held-id index (see set_gpu_id) shows none of `gpu_ids` is cached.
     size_t evict_gpu_ids(std::span<const uint32_t> gpu_ids,
                          std::vector<uint32_t>* retired = nullptr,
                          std::vector<uint64_t>* evicted_key_hashes = nullptr);
+    // Sets a cached group's WebGPU bind group id. Every non-zero id must be set through here (not a
+    // plain store): evict_gpu_ids trusts the held-id index it feeds once a walk has built the index.
+    void set_gpu_id(CachedBindGroup& group, uint32_t gpu_id);
+    // evict_gpu_ids table walks run / skipped because no listed id was held.
+    uint64_t gpu_id_walks() const noexcept { return gpu_id_walks_; }
+    uint64_t gpu_id_walks_skipped() const noexcept { return gpu_id_walks_skipped_; }
     // Records every resource, view and relocation buffer id `group` references in the eviction
     // filter. Call it after anything that adds ids to a group the cache holds (the cache does it
     // for its own builds; the bridge after it fills in relocations and view ids). Ids are only
@@ -1447,6 +1454,18 @@ private:
     }
     void rebuild_id_filter();
     void reset_id_tracking() noexcept;
+    // #2419: held-id index for evict_gpu_ids. Every budget pass hands each command list's cache the
+    // same candidates and most caches hold none of them, yet each walked its whole table (a pointer
+    // chase per entry) per pass. Sorted ids seen by the last walk plus the ids set since (unsorted,
+    // folded in every kMaxNewGpuIds). It may still list ids of dropped groups (the next walk rebuilds
+    // it) but never misses a held one while valid; invalid until the first walk.
+    static constexpr size_t kMaxNewGpuIds = 64;
+    bool may_hold_any_gpu_id(std::span<const uint32_t> ids, bool ids_sorted) const;
+    std::vector<uint32_t> held_gpu_ids_;
+    std::vector<uint32_t> new_gpu_ids_;
+    bool held_gpu_ids_valid_ = false;
+    uint64_t gpu_id_walks_ = 0;
+    uint64_t gpu_id_walks_skipped_ = 0;
     std::vector<uint64_t> id_filter_;  // lazily allocated (8 KiB) on first noted non-zero id
     size_t filter_notes_ = 0;  // note_group_ids calls since the filter was last rebuilt
     // Exact eviction index next to the filter: (view flag << 32 | id) -> key hashes of the groups

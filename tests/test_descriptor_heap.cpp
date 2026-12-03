@@ -2985,6 +2985,43 @@ void test_copy_descriptors_batched_gen_and_overlap_fastpath() {
     const std::vector<uint32_t> short_ids = {911, 909};  // <= 8 ids: linear search
     CHECK(by_id.evict_gpu_ids(short_ids, nullptr) == 2);
     CHECK(by_id.size() == 32 - 18);
+
+    // Held-id index (#2419): a cache that holds none of a pass's ids skips the table walk; ids set
+    // through set_gpu_id after the last walk (also past the fold batch) are still found.
+    BindGroupCache held;
+    auto build = [&](uint32_t i, uint32_t gpu_id) {
+        CHECK(state.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(dst_cbv, 10 + i)) == Status::Ok);
+        BindGroupLookup lk = held.get_or_build(state, BindPoint::Graphics, plan, 4, test_resolver, nullptr);
+        CHECK(lk.status == Status::Ok && lk.rebuilt);
+        held.set_gpu_id(*lk.bind_group, gpu_id);
+    };
+    for (uint32_t i = 0; i < 16; ++i) build(i, 2000 + i);
+    std::vector<uint32_t> absent;
+    for (uint32_t i = 0; i < 32; ++i) absent.push_back(5000 + i);
+    CHECK(held.evict_gpu_ids(absent, nullptr) == 0);  // no index yet: walks (and builds it)
+    CHECK(held.gpu_id_walks() == 1 && held.gpu_id_walks_skipped() == 0);
+    CHECK(held.evict_gpu_ids(absent, nullptr) == 0);
+    const std::vector<uint32_t> absent_short = {4000, 4001};
+    CHECK(held.evict_gpu_ids(absent_short, nullptr) == 0);
+    CHECK(held.gpu_id_walks() == 1 && held.gpu_id_walks_skipped() == 2);
+    build(16, 2100);  // set after the walk
+    const std::vector<uint32_t> new_one = {2100};
+    retired.clear();
+    CHECK(held.evict_gpu_ids(new_one, &retired) == 1 && retired == std::vector<uint32_t>{2100});
+    CHECK(held.gpu_id_walks() == 2);
+    for (uint32_t i = 0; i < 80; ++i) build(20 + i, 3000 + i);  // folds a batch of kMaxNewGpuIds
+    std::vector<uint32_t> mixed = absent;
+    mixed.push_back(2003);
+    mixed.push_back(3001);
+    mixed.push_back(3079);
+    std::sort(mixed.begin(), mixed.end());
+    retired.clear();
+    CHECK(held.evict_gpu_ids(mixed, &retired) == 3);
+    std::sort(retired.begin(), retired.end());
+    CHECK(retired == (std::vector<uint32_t>{2003, 3001, 3079}));
+    CHECK(held.evict_gpu_ids(mixed, nullptr) == 0);
+    CHECK(held.gpu_id_walks() == 3 && held.gpu_id_walks_skipped() == 3);
+    CHECK(held.size() == 16 + 80 - 3);
 }
 
 void test_large_descriptor_range_intersections() {

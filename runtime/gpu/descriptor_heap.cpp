@@ -4165,6 +4165,57 @@ void BindGroupCache::reset_id_tracking() noexcept {
     }
     id_index_.clear();
     filter_notes_ = 0;
+    held_gpu_ids_.clear();  // an empty table holds no ids: the index stays exact
+    new_gpu_ids_.clear();
+}
+
+void BindGroupCache::set_gpu_id(CachedBindGroup& group, uint32_t gpu_id) {
+    group.gpu_id = gpu_id;
+    if (gpu_id == 0 || !held_gpu_ids_valid_) {
+        return;
+    }
+    new_gpu_ids_.push_back(gpu_id);
+    if (new_gpu_ids_.size() < kMaxNewGpuIds) {
+        return;
+    }
+    if (held_gpu_ids_.size() > 2 * size_ + 1024) {
+        // Mostly dropped groups' ids: let the next walk rebuild the index.
+        held_gpu_ids_valid_ = false;
+        held_gpu_ids_.clear();
+        new_gpu_ids_.clear();
+        return;
+    }
+    std::sort(new_gpu_ids_.begin(), new_gpu_ids_.end());
+    const auto mid = static_cast<std::ptrdiff_t>(held_gpu_ids_.size());
+    held_gpu_ids_.insert(held_gpu_ids_.end(), new_gpu_ids_.begin(), new_gpu_ids_.end());
+    std::inplace_merge(held_gpu_ids_.begin(), held_gpu_ids_.begin() + mid, held_gpu_ids_.end());
+    new_gpu_ids_.clear();
+}
+
+bool BindGroupCache::may_hold_any_gpu_id(std::span<const uint32_t> ids, bool ids_sorted) const {
+    auto listed = [&](uint32_t id) noexcept {
+        return ids_sorted ? std::binary_search(ids.begin(), ids.end(), id)
+                          : std::find(ids.begin(), ids.end(), id) != ids.end();
+    };
+    for (const uint32_t id : new_gpu_ids_) {
+        if (listed(id)) {
+            return true;
+        }
+    }
+    if (ids_sorted && ids.size() > held_gpu_ids_.size()) {
+        for (const uint32_t id : held_gpu_ids_) {
+            if (std::binary_search(ids.begin(), ids.end(), id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (const uint32_t id : ids) {
+        if (id != 0 && std::binary_search(held_gpu_ids_.begin(), held_gpu_ids_.end(), id)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void BindGroupCache::note_group_ids(const CachedBindGroup& g) {
@@ -4417,27 +4468,43 @@ size_t BindGroupCache::evict_gpu_ids(std::span<const uint32_t> gpu_ids,
         }
         return false;
     };
+    if (held_gpu_ids_valid_ && !may_hold_any_gpu_id(sorted_ids, sort_ids)) {
+        ++gpu_id_walks_skipped_;
+        return 0;
+    }
+    ++gpu_id_walks_;
+    held_gpu_ids_.clear();  // rebuilt from the groups this walk keeps
+    new_gpu_ids_.clear();
     size_t dropped = 0;
     for (Slot& s : table_) {
-        if (s.state == kBindSlotOccupied && contains(s.entry->gpu_id)) {
-            if (retired != nullptr && s.entry->gpu_id != 0) {
-                retired->push_back(s.entry->gpu_id);
-            }
-            if (evicted_key_hashes != nullptr) {
-                evicted_key_hashes->push_back(s.hash);
-            }
-            if (last_entry_ == s.entry.get()) {
-                last_entry_ = nullptr;
-                last_hash_ = 0;
-                last_layout_key_ = 0;
-            }
-            recycle_entry(std::move(s.entry));
-            s.state = kBindSlotTombstone;
-            --size_;
-            ++tombstones_;
-            ++dropped;
+        if (s.state != kBindSlotOccupied) {
+            continue;
         }
+        if (!contains(s.entry->gpu_id)) {
+            if (s.entry->gpu_id != 0) {
+                held_gpu_ids_.push_back(s.entry->gpu_id);
+            }
+            continue;
+        }
+        if (retired != nullptr) {
+            retired->push_back(s.entry->gpu_id);
+        }
+        if (evicted_key_hashes != nullptr) {
+            evicted_key_hashes->push_back(s.hash);
+        }
+        if (last_entry_ == s.entry.get()) {
+            last_entry_ = nullptr;
+            last_hash_ = 0;
+            last_layout_key_ = 0;
+        }
+        recycle_entry(std::move(s.entry));
+        s.state = kBindSlotTombstone;
+        --size_;
+        ++tombstones_;
+        ++dropped;
     }
+    std::sort(held_gpu_ids_.begin(), held_gpu_ids_.end());
+    held_gpu_ids_valid_ = true;
     if (size_ == 0) {
         if (tombstones_ > 0) {
             for (Slot& s : table_) {
