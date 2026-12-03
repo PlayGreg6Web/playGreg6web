@@ -84,7 +84,7 @@
       this.summaryEveryMs = Number.isInteger(options.summaryEveryMs) ? options.summaryEveryMs : DEFAULT_SUMMARY_EVERY_MS;
       this._now = typeof options.now === 'function' ? options.now : () => Date.now();
       this._log = typeof options.log === 'function' ? options.log : null;
-      // id -> unknown sets, for the ids sets hit most (bounded).
+      // id -> { sets, cause } for the ids sets hit most (bounded; kept when the id map trims the id).
       this._unknownIds = new Map();
       // id -> { cause event (last create/destroy/evict), its frame, history [ev, frame, ...], unknown sets }
       this._ids = new Map();
@@ -209,9 +209,9 @@
         }
       }
       s.unknown += 1;
-      if (this._unknownIds.has(id) || this._unknownIds.size < MAX_UNKNOWN_IDS) {
-        this._unknownIds.set(id, (this._unknownIds.get(id) || 0) + 1);
-      }
+      const top = this._unknownIds.get(id);
+      if (top) top.sets += 1;
+      else if (this._unknownIds.size < MAX_UNKNOWN_IDS) this._unknownIds.set(id, { sets: 1, cause });
       s.history.push(EV.SET_UNKNOWN, frame);
       if (s.history.length > HISTORY * 2) s.history.splice(0, 2);
       this.unknownByCause[cause] = (this.unknownByCause[cause] || 0) + 1;
@@ -250,12 +250,9 @@
 
     _topUnknownIds() {
       const top = [];
-      for (const [id, sets] of this._unknownIds) top.push([id, sets]);
-      top.sort((a, b) => b[1] - a[1]);
-      return top.slice(0, TOP_UNKNOWN_IDS).map(([id, sets]) => {
-        const s = this._ids.get(id);
-        return { id, sets, cause: s ? s.cause : null };
-      });
+      for (const [id, u] of this._unknownIds) top.push({ id, sets: u.sets, cause: u.cause });
+      top.sort((a, b) => b.sets - a.sets);
+      return top.slice(0, TOP_UNKNOWN_IDS);
     }
 
     _historyNames(s) {

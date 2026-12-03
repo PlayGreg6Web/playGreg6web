@@ -119,12 +119,29 @@ void test_create_clears_retired() {
     trace::disable();
 }
 
+void test_oldest_retirements_trimmed_first() {
+    trace::enable(nullptr, 0);
+    constexpr uint32_t kMany = (1u << 18) + 16u;
+    for (uint32_t id = 1; id <= kMany; ++id) {
+        trace::note_retire(id);
+    }
+    gpu::CommandEncoder list;
+    set_group(list, 1);      // trimmed
+    set_group(list, kMany);  // newest: still classified
+    trace::check_execute({}, bytes(list), 1);
+    const trace::Stats s = trace::stats();
+    CHECK(s.retired_sets == 1);
+    CHECK(s.tracked_ids <= (1u << 18));
+    trace::disable();
+}
+
 }  // namespace
 
 int main() {
     test_off_records_nothing();
     test_retired_sets_by_reason_and_reexecution();
     test_create_clears_retired();
+    test_oldest_retirements_trimmed_first();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

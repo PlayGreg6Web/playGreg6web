@@ -1,6 +1,7 @@
 #include "gpu/bind_group_trace.h"
 
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 
@@ -29,6 +30,7 @@ struct State {
     uint32_t summary_every = 0;
     uint32_t logged_hits = 0;
     std::unordered_map<uint32_t, Retired> retired;
+    std::deque<uint32_t> retire_order;  // oldest first; may name ids already erased or re-retired
     Stats stats;
 };
 
@@ -122,6 +124,7 @@ void enable(LogFn log, uint32_t summary_every_executes) {
     s.summary_every = summary_every_executes;
     s.logged_hits = 0;
     s.retired.clear();
+    s.retire_order.clear();
     s.stats = Stats{};
     detail::g_enabled.store(true, std::memory_order_relaxed);
 }
@@ -132,6 +135,7 @@ void disable() {
     std::lock_guard lock(s.mutex);
     s.log = nullptr;
     s.retired.clear();
+    s.retire_order.clear();
     s.stats = Stats{};
 }
 
@@ -153,11 +157,15 @@ void note_retire(uint32_t id) {
     }
     State& s = state();
     std::lock_guard lock(s.mutex);
-    if (s.retired.size() >= kMaxTrackedIds) {
-        s.retired.clear();  // bounded; a cleared id only goes unclassified
+    if (!s.retired.try_emplace(id, Retired{t_reason, false, s.stats.executes}).second) {
+        return;
     }
-    if (s.retired.try_emplace(id, Retired{t_reason, false, s.stats.executes}).second) {
-        ++s.stats.retired;
+    ++s.stats.retired;
+    s.retire_order.push_back(id);
+    // Bounded: the oldest retirements go first (a set of one of those is no longer classified).
+    while (s.retired.size() > kMaxTrackedIds || s.retire_order.size() > 2 * kMaxTrackedIds) {
+        s.retired.erase(s.retire_order.front());
+        s.retire_order.pop_front();
     }
 }
 

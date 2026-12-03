@@ -8147,9 +8147,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                             device_.defer_destroy_resource(old_id);
                         } else {
                             bind_group_trace::note_retire(old_id);
-                            bind_group_trace::note_retire(old_id);
-                        bind_group_trace::note_destroy_emitted(old_id);
-                        encoder_.destroy_resource(old_id);
+                            bind_group_trace::note_destroy_emitted(old_id);
+                            encoder_.destroy_resource(old_id);
                         }
                     }
                     ++stats_.bind_groups_resource_retired;
