@@ -79,6 +79,26 @@
     'PlayGta6PipelineWgslCompat',
     './pipeline_wgsl_compat.js'
   );
+  const deferredStageWaiter = resolveSiblingModule(
+    'PlayGta6PipelineDeferredStageWaiter',
+    './pipeline_deferred_stage_waiter.js'
+  );
+
+  function attachPatchedShaderMeta(mod, hash, code) {
+    if (deferredStageWaiter && typeof deferredStageWaiter.attachPg6ShaderMeta === 'function') {
+      return deferredStageWaiter.attachPg6ShaderMeta(mod, hash, code);
+    }
+    if (!mod || typeof mod !== 'object') return mod;
+    try {
+      Object.defineProperty(mod, '__pg6Shader', {
+        value: { hash: hash || null, bytes: typeof code === 'string' ? code.length : 0 },
+        configurable: true,
+      });
+    } catch (_) {
+      // Non-extensible test double shader modules: leave untagged.
+    }
+    return mod;
+  }
 
   const MAX_INTERSTAGE_FS_MODULES = 256;
   const MAX_INTERSTAGE_COMPAT_MODULES = 256;
@@ -1388,6 +1408,7 @@
     if (!remappedModule) {
       return fs.module;
     }
+    attachPatchedShaderMeta(remappedModule, fsHash, patched.psCode);
     if (cache) {
       cache.set(cacheKey, remappedModule);
       while (cache.size > MAX_INTERSTAGE_FS_MODULES) {
@@ -1930,6 +1951,7 @@
           label: `${vsKey}:interstage-compat`,
           code: patchResult.vsCode,
         });
+        attachPatchedShaderMeta(patchedVsModule, vsKey, patchResult.vsCode);
       } catch (_) {
         patchedVsModule = null;
       }
@@ -1944,6 +1966,7 @@
           label: `${fsKey}:interstage-remap`,
           code: patchResult.psCode,
         });
+        attachPatchedShaderMeta(patchedFsModule, fsKey, patchResult.psCode);
       } catch (_) {
         patchedFsModule = null;
       }
@@ -2146,6 +2169,7 @@
     if (!patchedModule) {
       return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
     }
+    attachPatchedShaderMeta(patchedModule, fsKey, patchResult.psCode);
 
     const retainedPsCode =
       patchResult.psCode.length <= MAX_PARSED_WGSL_CACHE_ITEM_CHARS ? patchResult.psCode : null;
@@ -3505,31 +3529,47 @@
           ? buildDeferredRenderPipelineDedupeKey(handler, layout, vsId, fsId, key)
           : null;
         const deferredState = { descriptor: null, fallbackDescriptor: null, info: null };
+        const buildRenderDeferredSync = () => {
+          const copyView = new DataView(payloadCopy.buffer, payloadCopy.byteOffset, payloadCopy.byteLength);
+          const builtDesc = handler.buildRenderPipelineDescriptor(copyView, 0);
+          if (!builtDesc) return { cancel: true };
+          const autoInfo = handler._lastBuiltRenderPipelineAutoLayout;
+          handler._lastBuiltRenderPipelineAutoLayout = null;
+          const builtInfo = {
+            vsId,
+            fsId,
+            layoutId,
+            autoLayoutRemap: Boolean(autoInfo && autoInfo.autoLayoutRemap),
+            interstagePatched: Boolean(autoInfo && autoInfo.interstagePatched),
+            wgslBindings:
+              autoInfo && Array.isArray(autoInfo.wgslBindings) ? autoInfo.wgslBindings : [],
+          };
+          const builtFallback =
+            !builtInfo.autoLayoutRemap && builtDesc.layout !== 'auto'
+              ? { ...builtDesc, layout: 'auto' }
+              : null;
+          deferredState.descriptor = builtDesc;
+          deferredState.fallbackDescriptor = builtFallback;
+          deferredState.info = builtInfo;
+          return { descriptor: builtDesc, fallbackDescriptor: builtFallback };
+        };
         const deferredDescriptor = {
           _dedupeKey: deferredDedupeKey,
-          _deferredBuild: () => {
-            const copyView = new DataView(payloadCopy.buffer, payloadCopy.byteOffset, payloadCopy.byteLength);
-            const builtDesc = handler.buildRenderPipelineDescriptor(copyView, 0);
-            if (!builtDesc) return { cancel: true };
-            const autoInfo = handler._lastBuiltRenderPipelineAutoLayout;
-            handler._lastBuiltRenderPipelineAutoLayout = null;
-            const builtInfo = {
-              vsId,
-              fsId,
-              layoutId,
-              autoLayoutRemap: Boolean(autoInfo && autoInfo.autoLayoutRemap),
-              interstagePatched: Boolean(autoInfo && autoInfo.interstagePatched),
-              wgslBindings:
-                autoInfo && Array.isArray(autoInfo.wgslBindings) ? autoInfo.wgslBindings : [],
-            };
-            const builtFallback =
-              !builtInfo.autoLayoutRemap && builtDesc.layout !== 'auto'
-                ? { ...builtDesc, layout: 'auto' }
-                : null;
-            deferredState.descriptor = builtDesc;
-            deferredState.fallbackDescriptor = builtFallback;
-            deferredState.info = builtInfo;
-            return { descriptor: builtDesc, fallbackDescriptor: builtFallback };
+          _deferredBuild: (ctx) => {
+            if (
+              deferredStageWaiter &&
+              typeof deferredStageWaiter.runDeferredBuildWithStageWait === 'function'
+            ) {
+              return deferredStageWaiter.runDeferredBuildWithStageWait({
+                handler,
+                stageIdA: vsId,
+                stageIdB: fsId,
+                ensureShaderModule,
+                buildSync: buildRenderDeferredSync,
+                ctx,
+              });
+            }
+            return buildRenderDeferredSync();
           },
           _clearDeferredState: () => {
             deferredState.descriptor = null;
@@ -3574,7 +3614,7 @@
                 return;
               }
               const builtNow = deferredDescriptor._deferredBuild();
-              if (!builtNow || builtNow.cancel === true) return;
+              if (!builtNow || builtNow.cancel === true || typeof builtNow.then === 'function') return;
               d = deferredState.descriptor;
               fb = deferredState.fallbackDescriptor;
               inf = deferredState.info;
@@ -3667,70 +3707,27 @@
   }
 
   function pinTokenForActiveCompile(handler, token) {
-    if (!token || token._pinned) return;
-    const proc = handler && handler.processor;
-    if (!proc || typeof proc._pinShaderModuleIds !== 'function') return;
-    const rawA = token._rawShaderIdA || 0;
-    const rawB = token._rawShaderIdB && token._rawShaderIdB !== rawA ? token._rawShaderIdB : 0;
-    const lru = proc._shaderModuleLru;
-    let pinA = rawA;
-    let pinB = rawB;
-    if (lru && typeof lru.has === 'function') {
-      pinA = rawA && lru.has(rawA) ? rawA : 0;
-      pinB = rawB && lru.has(rawB) ? rawB : 0;
-    }
-    if (pinA || pinB) {
-      proc._pinShaderModuleIds(pinA, pinB);
-      token.shaderIdA = pinA;
-      token.shaderIdB = pinB;
-      token._pinned = true;
+    if (deferredStageWaiter && typeof deferredStageWaiter.pinTokenForActiveCompile === 'function') {
+      return deferredStageWaiter.pinTokenForActiveCompile(handler, token);
     }
   }
 
   function unpinTokenIfOwned(handler, pending, id, token) {
-    if (!token) return;
-    const isCurrentOwner = pending && pending.get(id) === token;
-    const hadPin = Boolean(token._pinned || token.shaderIdA || token.shaderIdB);
-    const idA = token.shaderIdA;
-    const idB = token.shaderIdB;
-    token.shaderIdA = 0;
-    token.shaderIdB = 0;
-    token._pinned = false;
-    if (
-      isCurrentOwner &&
-      hadPin &&
-      handler &&
-      handler.processor &&
-      typeof handler.processor._unpinShaderModuleIds === 'function'
-    ) {
-      handler.processor._unpinShaderModuleIds(idA, idB);
+    if (deferredStageWaiter && typeof deferredStageWaiter.unpinTokenIfOwned === 'function') {
+      return deferredStageWaiter.unpinTokenIfOwned(handler, pending, id, token);
     }
   }
 
-  function reattachDetachedStageModule(handler, proc, shaderId, assignFn) {
-    const entry = ensureShaderModule(handler, shaderId);
-    if (entry && entry.module) {
-      assignFn(entry.module);
-      return null;
-    }
-    const inFlight =
-      proc && proc._inFlightRangedShaders && typeof proc._inFlightRangedShaders.get === 'function'
-        ? proc._inFlightRangedShaders.get(shaderId)
-        : null;
-    if (inFlight && inFlight.promise && typeof inFlight.promise.then === 'function') {
-      // This compile already holds its AsyncPipelineCache slot: let the shader jump the ranged queue.
-      const ops = proc._resourceOps;
-      if (ops && typeof ops.markRangedShaderAwaitedBySlot === 'function') {
-        ops.markRangedShaderAwaitedBySlot(proc, shaderId);
-      }
-      return Promise.resolve(inFlight.promise).then(() => {
-        const refreshed = proc && proc.shaderModules ? proc.shaderModules.get(shaderId) : null;
-        if (refreshed && refreshed.module) {
-          assignFn(refreshed.module);
-          return true;
-        }
-        return false;
-      });
+  function reattachDetachedStageModule(handler, proc, shaderId, assignFn, pinStageFn) {
+    if (deferredStageWaiter && typeof deferredStageWaiter.reattachDetachedStageModule === 'function') {
+      return deferredStageWaiter.reattachDetachedStageModule(
+        handler,
+        proc,
+        shaderId,
+        assignFn,
+        pinStageFn,
+        ensureShaderModule
+      );
     }
     return false;
   }
@@ -3848,154 +3845,26 @@
       estimateShaderEntryWgslBytes(proc, shaderIdA) + estimateShaderEntryWgslBytes(proc, shaderIdB);
     let detachedAny = false;
 
-    if (supportsLifecycle) {
-      if (hasDeferredBuild) {
-        const buildFn = descriptor._deferredBuild;
-        if (typeof descriptor._clearDeferredState === 'function') {
-          token._onFinallyCleanup = descriptor._clearDeferredState;
-        }
-        compileOpts = {
-          fallbackDescriptor: null,
-          onStart: (_ownerId, waiterCount) => {
-            const isOwnerAlive = pending.get(id) === token;
-            if (!isOwnerAlive && !(waiterCount > 1)) return { cancel: true };
-            const built = buildFn();
-            if (!built || built.cancel === true || !built.descriptor) {
-              return { cancel: true };
-            }
-            if (isOwnerAlive) {
-              pinTokenForActiveCompile(handler, token);
-            }
-            return built;
-          },
-          onSettle: () => {
-            unpinTokenIfOwned(handler, pending, id, token);
-            if (proc && typeof proc._evictColdShaderModules === 'function') {
-              proc._evictColdShaderModules();
-            }
-          },
-        };
-        if (dedupeKey !== null) {
-          compileOpts.dedupeKey = dedupeKey;
-        }
-      } else {
-        // When queued behind active compiles, detach evictable pack GPUShaderModule handles from
-        // the queued descriptor so ShaderModuleLru can evict cold modules down to <= 32 / <= 8 MB
-        // without V8 retaining hundreds of Tint ASTs in AsyncPipelineCache._queue (#2419, #663).
-        let detachA = false;
-        let detachB = false;
-        if (
-          asyncCache.coalesceByDescriptor !== true &&
-          typeof asyncCache.isAtCapacity === 'function' &&
-          asyncCache.isAtCapacity() &&
-          descriptor &&
-          typeof descriptor === 'object' &&
-          proc &&
-          proc.shaderModules
-        ) {
-          if (isCompute) {
-            const csEntry = shaderIdA ? proc.shaderModules.get(shaderIdA) : null;
-            if (
-              descriptor.compute &&
-              isLruManagedPackShaderModule(proc, shaderIdA, csEntry, descriptor.compute.module)
-            ) {
-              detachA = true;
-              descriptor.compute.module = null;
-              if (fallbackDescriptor && fallbackDescriptor.compute) {
-                fallbackDescriptor.compute.module = null;
-              }
-            }
-          } else {
-            const vsEntry = shaderIdA ? proc.shaderModules.get(shaderIdA) : null;
-            if (
-              descriptor.vertex &&
-              isLruManagedPackShaderModule(proc, shaderIdA, vsEntry, descriptor.vertex.module)
-            ) {
-              detachA = true;
-              descriptor.vertex.module = null;
-              if (fallbackDescriptor && fallbackDescriptor.vertex) {
-                fallbackDescriptor.vertex.module = null;
-              }
-            }
-            const fsEntry = shaderIdB ? proc.shaderModules.get(shaderIdB) : null;
-            if (
-              descriptor.fragment &&
-              isLruManagedPackShaderModule(proc, shaderIdB, fsEntry, descriptor.fragment.module)
-            ) {
-              detachB = true;
-              descriptor.fragment.module = null;
-              if (fallbackDescriptor && fallbackDescriptor.fragment) {
-                fallbackDescriptor.fragment.module = null;
-              }
-            }
-          }
-          detachedAny = detachA || detachB;
-        }
-
-        compileOpts = {
-          fallbackDescriptor,
-          onStart: (_ownerId, waiterCount) => {
-            const isOwnerAlive = pending.get(id) === token;
-            if (!isOwnerAlive && !(waiterCount > 1)) return { cancel: true };
-            if (detachedAny) {
-              let waitA = null;
-              let waitB = null;
-              if (detachA) {
-                const resA = reattachDetachedStageModule(handler, proc, shaderIdA, (mod) => {
-                  if (isCompute) {
-                    if (descriptor.compute) descriptor.compute.module = mod;
-                    if (fallbackDescriptor && fallbackDescriptor.compute) {
-                      fallbackDescriptor.compute.module = mod;
-                    }
-                  } else {
-                    if (descriptor.vertex) descriptor.vertex.module = mod;
-                    if (fallbackDescriptor && fallbackDescriptor.vertex) {
-                      fallbackDescriptor.vertex.module = mod;
-                    }
-                  }
-                });
-                if (resA === false) return { cancel: true };
-                if (resA) waitA = resA;
-              }
-              if (detachB) {
-                const resB = reattachDetachedStageModule(handler, proc, shaderIdB, (mod) => {
-                  if (descriptor.fragment) descriptor.fragment.module = mod;
-                  if (fallbackDescriptor && fallbackDescriptor.fragment) {
-                    fallbackDescriptor.fragment.module = mod;
-                  }
-                });
-                if (resB === false) return { cancel: true };
-                if (resB) waitB = resB;
-              }
-              if (waitA || waitB) {
-                return Promise.all([waitA || true, waitB || true]).then(([okA, okB]) => {
-                  const stillOwner = pending.get(id) === token;
-                  if (!okA || !okB || (!stillOwner && !(waiterCount > 1))) {
-                    return { cancel: true };
-                  }
-                  if (stillOwner) {
-                    pinTokenForActiveCompile(handler, token);
-                  }
-                  return { descriptor, fallbackDescriptor };
-                });
-              }
-            }
-            if (isOwnerAlive) {
-              pinTokenForActiveCompile(handler, token);
-            }
-            return undefined;
-          },
-          onSettle: () => {
-            unpinTokenIfOwned(handler, pending, id, token);
-            if (proc && typeof proc._evictColdShaderModules === 'function') {
-              proc._evictColdShaderModules();
-            }
-          },
-        };
-        if (dedupeKey !== null) {
-          compileOpts.dedupeKey = dedupeKey;
-        }
-      }
+    if (supportsLifecycle && deferredStageWaiter && typeof deferredStageWaiter.buildAsyncCompileLifecycleOptions === 'function') {
+      const lifecycle = deferredStageWaiter.buildAsyncCompileLifecycleOptions({
+        handler,
+        asyncCache,
+        proc,
+        pending,
+        id,
+        token,
+        isCompute,
+        hasDeferredBuild,
+        descriptor,
+        fallbackDescriptor,
+        dedupeKey,
+        shaderIdA,
+        shaderIdB,
+        ensureShaderModule,
+        isLruManagedPackShaderModule,
+      });
+      compileOpts = lifecycle.compileOpts;
+      detachedAny = lifecycle.detachedAny;
     } else {
       // Legacy / custom mock asyncPipelineCache without lifecycle hooks: pin up front and unpin in
       // onAsyncPipelineSettled's finally block.
@@ -4471,18 +4340,34 @@
           ? buildComputePipelineDedupeKey(handler, layout, csId, null, null)
           : null;
         const deferredState = { fallbackDescriptor: null, info: null };
+        const buildComputeDeferredSync = () => {
+          const built = buildComputePipelineState(handler, id, csId, layoutId);
+          if (!built) return { cancel: true };
+          const builtFallback =
+            !built.info.autoLayoutRemap && built.descriptor.layout !== 'auto'
+              ? { ...built.descriptor, layout: 'auto' }
+              : null;
+          deferredState.fallbackDescriptor = builtFallback;
+          deferredState.info = built.info;
+          return { descriptor: built.descriptor, fallbackDescriptor: builtFallback };
+        };
         const deferredDescriptor = {
           _dedupeKey: deferredDedupeKey,
-          _deferredBuild: () => {
-            const built = buildComputePipelineState(handler, id, csId, layoutId);
-            if (!built) return { cancel: true };
-            const builtFallback =
-              !built.info.autoLayoutRemap && built.descriptor.layout !== 'auto'
-                ? { ...built.descriptor, layout: 'auto' }
-                : null;
-            deferredState.fallbackDescriptor = builtFallback;
-            deferredState.info = built.info;
-            return { descriptor: built.descriptor, fallbackDescriptor: builtFallback };
+          _deferredBuild: (ctx) => {
+            if (
+              deferredStageWaiter &&
+              typeof deferredStageWaiter.runDeferredBuildWithStageWait === 'function'
+            ) {
+              return deferredStageWaiter.runDeferredBuildWithStageWait({
+                handler,
+                stageIdA: csId,
+                stageIdB: 0,
+                ensureShaderModule,
+                buildSync: buildComputeDeferredSync,
+                ctx,
+              });
+            }
+            return buildComputeDeferredSync();
           },
           _clearDeferredState: () => {
             deferredState.fallbackDescriptor = null;
@@ -4527,7 +4412,7 @@
                 return;
               }
               const builtNow = deferredDescriptor._deferredBuild();
-              if (!builtNow || builtNow.cancel === true) return;
+              if (!builtNow || builtNow.cancel === true || typeof builtNow.then === 'function') return;
               inf = deferredState.info;
               if (!inf) return;
             }

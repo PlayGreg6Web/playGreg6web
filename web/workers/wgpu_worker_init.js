@@ -1371,6 +1371,18 @@
           initPayload.maxConcurrentShaderCompiles !== undefined
             ? initPayload.maxConcurrentShaderCompiles
             : options.maxConcurrentShaderCompiles,
+        disableShaderModuleLru: initPayload.disableShaderModuleLru ?? options.disableShaderModuleLru,
+        maxLivePackShaderModules:
+          initPayload.maxLivePackShaderModules !== undefined ? initPayload.maxLivePackShaderModules
+            : options.maxLivePackShaderModules !== undefined ? options.maxLivePackShaderModules
+              : initPayload.maxLiveShaderModules !== undefined ? initPayload.maxLiveShaderModules
+                : options.maxLiveShaderModules !== undefined ? options.maxLiveShaderModules
+                  : initPayload.maxLive !== undefined ? initPayload.maxLive
+                    : options.maxLive !== undefined ? options.maxLive : 128,
+        maxResidentWgslBytes:
+          initPayload.maxResidentWgslBytes !== undefined ? initPayload.maxResidentWgslBytes
+            : options.maxResidentWgslBytes !== undefined ? options.maxResidentWgslBytes
+              : initPayload.maxWgslBytes !== undefined ? initPayload.maxWgslBytes : options.maxWgslBytes,
         shaderCompileSliceBudgetMs:
           initPayload.shaderCompileSliceBudgetMs !== undefined
             ? initPayload.shaderCompileSliceBudgetMs
