@@ -7,6 +7,7 @@
 // - web/workers/wgpk_range_fetcher.js (globalThis.PlayGta6WgpkRangeFetcher)
 
 import './wgpk_binary_format.js';
+import './wgpk_fetch_stats.js';
 import './wgpk_range_fetcher.js';
 import { applyRtBvhPrelude } from './rt_bvh_prelude.js';
 
@@ -526,8 +527,8 @@ export class WgslPack {
     return clearWgslCacheOnPack(this, options);
   }
 
-  _acquireRangeFetchSlot(priority = false, signal = null) {
-    return acquireRangeFetchSlotOnPack(this, priority, signal);
+  _acquireRangeFetchSlot(priority = false, signal = null, ahead = false) {
+    return acquireRangeFetchSlotOnPack(this, priority, signal, ahead);
   }
 
   _releaseRangeFetchSlot() {
