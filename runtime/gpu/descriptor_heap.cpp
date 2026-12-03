@@ -4394,17 +4394,21 @@ size_t BindGroupCache::evict_gpu_ids(std::span<const uint32_t> gpu_ids,
     if (size_ == 0 || gpu_ids.empty()) {
         return 0;
     }
+    // #2419: the budget pass hands every bridge the same sorted candidate list; it is searched in place
+    // instead of being copied and sorted again per bridge per pass.
     const bool sort_ids = gpu_ids.size() > 8;
-    if (sort_ids) {
+    std::span<const uint32_t> sorted_ids = gpu_ids;
+    if (sort_ids && !std::is_sorted(gpu_ids.begin(), gpu_ids.end())) {
         scratch_evict_res_.assign(gpu_ids.begin(), gpu_ids.end());
         std::sort(scratch_evict_res_.begin(), scratch_evict_res_.end());
+        sorted_ids = scratch_evict_res_;
     }
     auto contains = [&](uint32_t id) noexcept -> bool {
         if (id == 0) {
             return false;
         }
         if (sort_ids) {
-            return std::binary_search(scratch_evict_res_.begin(), scratch_evict_res_.end(), id);
+            return std::binary_search(sorted_ids.begin(), sorted_ids.end(), id);
         }
         for (const uint32_t candidate : gpu_ids) {
             if (candidate == id) {

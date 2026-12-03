@@ -1236,6 +1236,9 @@ size_t StateBridgeDevice::enforce_bind_group_budget_pass(size_t target_live, Com
         }
     }
     std::sort(owned_pairs.begin(), owned_pairs.end());
+    // #2419: sorted once here; each bridge's list (these plus its owned ids, merged) stays sorted, so no
+    // bridge sorts it again (BindGroupCache::evict_gpu_ids, evict_budget_bind_groups_locked).
+    std::sort(shared_ids.begin(), shared_ids.end());
 
     std::vector<uint32_t> to_destroy;
     std::vector<uint32_t> bridge_ids;
@@ -1253,6 +1256,10 @@ size_t StateBridgeDevice::enforce_bind_group_budget_pass(size_t target_live, Com
                 while (it != owned_pairs.end() && it->first == oid) {
                     bridge_ids.push_back(it->second);
                     ++it;
+                }
+                if (!shared_ids.empty() && bridge_ids.size() > shared_ids.size()) {
+                    const auto owned_begin = bridge_ids.begin() + static_cast<std::ptrdiff_t>(shared_ids.size());
+                    std::inplace_merge(bridge_ids.begin(), owned_begin, bridge_ids.end());
                 }
             }
             if (bridge_ids.empty()) {
@@ -5501,14 +5508,24 @@ void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t
     if (evictable.empty()) {
         return;
     }
+    // #2419: sorted (the budget pass already sorts its candidates), so the lookups below are binary
+    // searches instead of one memory_groups_ walk per evicted group and one std::find per empty group.
+    if (!std::is_sorted(evictable.begin(), evictable.end())) {
+        std::sort(evictable.begin(), evictable.end());
+    }
     std::vector<uint32_t> evicted_ids;
     bind_groups_.evict_gpu_ids(evictable, &evicted_ids, nullptr);
-    for (const uint32_t bg_id : evicted_ids) {
+    if (!evicted_ids.empty() && !memory_groups_.empty()) {
+        std::vector<uint32_t> sorted_evicted = evicted_ids;
+        std::sort(sorted_evicted.begin(), sorted_evicted.end());
         for (MemoryBindGroup& m : memory_groups_) {
-            if (m.built.gpu_id == bg_id) {
+            if (m.built.gpu_id != 0 &&
+                std::binary_search(sorted_evicted.begin(), sorted_evicted.end(), m.built.gpu_id)) {
                 m.invalidated = true;
             }
         }
+    }
+    for (const uint32_t bg_id : evicted_ids) {
         const bool last_ref =
             release_bind_group_locked(bg_id, /*allow_warm_park=*/false, nullptr, /*count_budget_evict=*/true);
         if (!last_ref && !device_.is_device_shared_mode()) {
@@ -5527,7 +5544,7 @@ void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t
     if (!empty_bind_groups_.empty()) {
         for (auto it = empty_bind_groups_.begin(); it != empty_bind_groups_.end();) {
             const uint32_t id = it->second;
-            if (std::find(evictable.begin(), evictable.end(), id) != evictable.end()) {
+            if (std::binary_search(evictable.begin(), evictable.end(), id)) {
                 it = empty_bind_groups_.erase(it);
                 forget_bound_bind_group_locked(id);
                 device_.bind_group_budget().untrack(id, /*was_evicted=*/true);

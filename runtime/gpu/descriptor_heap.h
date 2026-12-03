@@ -1309,6 +1309,7 @@ public:
                                      std::vector<uint64_t>* evicted_key_hashes = nullptr);
     // Global bind-group budget (#1077): evicts every cached entry whose gpu_id is in `gpu_ids`,
     // appending each evicted entry's gpu_id to `retired` and key hash to `evicted_key_hashes`.
+    // A `gpu_ids` list already sorted ascending is searched in place (no copy, no sort).
     size_t evict_gpu_ids(std::span<const uint32_t> gpu_ids,
                          std::vector<uint32_t>* retired = nullptr,
                          std::vector<uint64_t>* evicted_key_hashes = nullptr);

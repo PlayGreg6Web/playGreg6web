@@ -2961,6 +2961,30 @@ void test_copy_descriptors_batched_gen_and_overlap_fastpath() {
     const uint32_t views[2] = {7000, 7120};    // groups 0, 4, 8, ... and 20 (already in the 7000 set)
     CHECK(cache.evict_resources_and_views(res, views, &retired) == 12);
     CHECK(cache.size() == 40 - 10 - 12);
+
+    // evict_gpu_ids (#2419): a sorted list (what the budget pass hands every bridge) is searched in
+    // place, an unsorted one through a sorted copy; both evict exactly the listed groups.
+    BindGroupCache by_id;
+    for (uint32_t i = 0; i < 32; ++i) {
+        CHECK(state.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(dst_cbv, 10 + i)) == Status::Ok);
+        BindGroupLookup lk = by_id.get_or_build(state, BindPoint::Graphics, plan, 3, test_resolver, nullptr);
+        CHECK(lk.status == Status::Ok && lk.rebuilt);
+        lk.bind_group->gpu_id = 900 + i;
+    }
+    const std::vector<uint32_t> sorted_ids = {0, 900, 902, 904, 906, 908, 910, 912, 914, 999};
+    retired.clear();
+    CHECK(by_id.evict_gpu_ids(sorted_ids, &retired) == 8);
+    std::sort(retired.begin(), retired.end());
+    CHECK(retired == (std::vector<uint32_t>{900, 902, 904, 906, 908, 910, 912, 914}));
+    const std::vector<uint32_t> unsorted_ids = {931, 901, 929, 903, 927, 905, 925, 907, 902, 0};  // 902: gone
+    retired.clear();
+    CHECK(by_id.evict_gpu_ids(unsorted_ids, &retired) == 8);
+    std::sort(retired.begin(), retired.end());
+    CHECK(retired == (std::vector<uint32_t>{901, 903, 905, 907, 925, 927, 929, 931}));
+    CHECK(by_id.size() == 32 - 16);
+    const std::vector<uint32_t> short_ids = {911, 909};  // <= 8 ids: linear search
+    CHECK(by_id.evict_gpu_ids(short_ids, nullptr) == 2);
+    CHECK(by_id.size() == 32 - 18);
 }
 
 void test_large_descriptor_range_intersections() {
