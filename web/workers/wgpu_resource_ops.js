@@ -4208,7 +4208,14 @@
           queued = true;
         }
       }
-      if (queued && processor._rangedShaderCompilePumpTimer !== null) {
+      // Never cancel the post-compile yield timer: it is the only reset of
+      // `_rangedShaderCompileYielding`, and the pump would stay stopped for good. It picks this
+      // shader first when it fires.
+      if (
+        queued &&
+        processor._rangedShaderCompilePumpTimer !== null &&
+        processor._rangedShaderCompileYielding !== true
+      ) {
         clearTimeout(processor._rangedShaderCompilePumpTimer);
         processor._rangedShaderCompilePumpTimer = null;
         processor._rangedShaderPipelineYieldStartMs = 0;

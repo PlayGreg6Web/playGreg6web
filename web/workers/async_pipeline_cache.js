@@ -35,6 +35,8 @@ const DEFAULT_MAX_CACHED_PIPELINES = 2048;
 const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
 const DEFAULT_COMPUTE_STARVATION_MS = 500;
 const DEFAULT_MEGA_SHADER_WGSL_BYTES = 512 * 1024;
+// #2419: non-mega DEMAND picks allowed ahead of a waiting drawn mega-shader before it gets its turn.
+const DEFAULT_MAX_CRITICAL_MEGA_BYPASSES = 16;
 const IGNORE_TOP_LEVEL_LABEL_OPTS = Object.freeze({ ignoreTopLevelLabel: true });
 
 const PIPELINE_FAILURE_REASON = Object.freeze({
@@ -952,6 +954,8 @@ class AsyncPipelineCache {
     this._queuedDemandNonMegaCount = 0;
     this._consecutiveRenderDispatches = 0;
     this._consecutiveComputeDispatches = 0;
+    this._maxCriticalMegaBypasses = DEFAULT_MAX_CRITICAL_MEGA_BYPASSES;
+    this._criticalMegaBypasses = 0;
     this._nextSeq = 0;
     this._inFlight = 0;
     this._megaInFlight = 0;
@@ -1495,6 +1499,7 @@ class AsyncPipelineCache {
     this._queuedDemandNonMegaCount = 0;
     this._consecutiveRenderDispatches = 0;
     this._consecutiveComputeDispatches = 0;
+    this._criticalMegaBypasses = 0;
     this._inFlight = 0;
     this._megaInFlight = 0;
     this._speculativeInFlight = 0;
@@ -2277,7 +2282,12 @@ class AsyncPipelineCache {
     const quotaReached =
       this._maxConsecutiveRendersBeforeCompute > 0 &&
       this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute;
-    const canAgeBoost = !quotaReached && this._computeStarvationMs > 0;
+    // #2419: with a deep backlog every queued compute is "aged"; without this bound the age boost
+    // replaced every render pick and render pipelines never compiled (G-buffer got zero draws).
+    const rendersPassedOver =
+      this._maxConsecutiveComputesBeforeRender > 0 &&
+      this._consecutiveComputeDispatches >= this._maxConsecutiveComputesBeforeRender;
+    const canAgeBoost = !quotaReached && !rendersPassedOver && this._computeStarvationMs > 0;
     if (!quotaReached && !canAgeBoost) return null;
     const now = canAgeBoost ? this._now() : 0;
     let bestCompute = null;
@@ -2302,7 +2312,10 @@ class AsyncPipelineCache {
     const quotaReached =
       this._maxConsecutiveComputesBeforeRender > 0 &&
       this._consecutiveComputeDispatches >= this._maxConsecutiveComputesBeforeRender;
-    const canAgeBoost = !quotaReached && this._computeStarvationMs > 0;
+    const computesPassedOver =
+      this._maxConsecutiveRendersBeforeCompute > 0 &&
+      this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute;
+    const canAgeBoost = !quotaReached && !computesPassedOver && this._computeStarvationMs > 0;
     if (!quotaReached && !canAgeBoost) return null;
     const now = canAgeBoost ? this._now() : 0;
     let bestRender = null;
@@ -2435,7 +2448,9 @@ class AsyncPipelineCache {
           return null;
         }
         if (top && isCriticalMegaJob(top)) {
-          if (this._queuedDemandNonMegaCount > 0) {
+          // Past the bypass bound, let the slots drain so the mega-shader starts next.
+          if (this._queuedDemandNonMegaCount > 0 && !this._criticalMegaBypassBoundReached()) {
+            this._criticalMegaBypasses += 1;
             return this._pickBestDemandJob(heap, true);
           }
           return null;
@@ -2450,9 +2465,14 @@ class AsyncPipelineCache {
         if (!isCriticalMegaJob(top)) {
           const picked = this._pickBestNonMegaJob(heap);
           if (picked !== null) return picked;
-        } else if (this._queuedDemandNonMegaCount > 0) {
+        } else if (this._queuedDemandNonMegaCount > 0 && !this._criticalMegaBypassBoundReached()) {
+          // Bounded: a steady stream of non-mega DEMAND jobs starved drawn mega-shaders (the
+          // G-buffer ubershaders) for the whole run (#2419).
           const picked = this._pickBestDemandJob(heap, true);
-          if (picked !== null) return picked;
+          if (picked !== null) {
+            this._criticalMegaBypasses += 1;
+            return picked;
+          }
         }
       }
     }
@@ -2464,7 +2484,12 @@ class AsyncPipelineCache {
     }
     const job = this._heapPop();
     this._updateFairRenderCounter(job);
+    if (job && job.isMegaShader) this._criticalMegaBypasses = 0;
     return job;
+  }
+
+  _criticalMegaBypassBoundReached() {
+    return this._maxCriticalMegaBypasses > 0 && this._criticalMegaBypasses >= this._maxCriticalMegaBypasses;
   }
 
   _getQueuedLaneBreakdown() {
