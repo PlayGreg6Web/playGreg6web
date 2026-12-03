@@ -72,6 +72,60 @@
     loadWgslPackIntoCache,
   } = shaderPackBridgeMod;
   const { toNonNegativeInt } = telemetrySnapshotMod;
+  const DISABLED_VISUAL_PROBE = Object.freeze({ enabled: false });
+
+  function resolveVisualProbeConfig(initPayload, workerOptions) {
+    const raw =
+      initPayload && initPayload.visualProbe !== undefined
+        ? initPayload.visualProbe
+        : workerOptions && workerOptions.visualProbe !== undefined
+          ? workerOptions.visualProbe
+          : false;
+    const baseOpts =
+      workerOptions && workerOptions.visualProbeOptions && typeof workerOptions.visualProbeOptions === 'object'
+        ? workerOptions.visualProbeOptions
+        : null;
+    const payloadOpts =
+      initPayload && initPayload.visualProbeOptions && typeof initPayload.visualProbeOptions === 'object'
+        ? initPayload.visualProbeOptions
+        : null;
+    const mergedOpts =
+      baseOpts && payloadOpts ? Object.assign({}, baseOpts, payloadOpts) : payloadOpts || baseOpts;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      typeof raw.beginFrame === 'function' &&
+      typeof raw.captureFrameTextures === 'function'
+    ) {
+      return { probe: raw, options: mergedOpts };
+    }
+    const enabled =
+      raw === true ||
+      raw === 1 ||
+      raw === '1' ||
+      raw === 'true' ||
+      (raw !== null && typeof raw === 'object' && raw.enabled === true);
+    if (!enabled) {
+      const existingMod =
+        typeof globalThis !== 'undefined' && globalThis.PlayGta6FrameVisualProbe
+          ? globalThis.PlayGta6FrameVisualProbe
+          : null;
+      const disabled =
+        existingMod && typeof existingMod.createFrameVisualProbe === 'function'
+          ? existingMod.createFrameVisualProbe({ enabled: false })
+          : DISABLED_VISUAL_PROBE;
+      return { probe: disabled, options: mergedOpts };
+    }
+    const probeMod = resolveSiblingModule('PlayGta6FrameVisualProbe', './frame_visual_probe.js');
+    const createOpts = Object.assign({}, mergedOpts || null, raw && typeof raw === 'object' ? raw : null, {
+      enabled: true,
+    });
+    const probe =
+      probeMod && typeof probeMod.createFrameVisualProbe === 'function'
+        ? probeMod.createFrameVisualProbe(createOpts)
+        : DISABLED_VISUAL_PROBE;
+    return { probe, options: createOpts };
+  }
 
   function createWgpuWorkerInitHelpers(ctx) {
     const {
@@ -842,11 +896,16 @@
             ? options.swapchain
             : null;
 
+      const resolvedVisualProbe = resolveVisualProbeConfig(initPayload, options);
+      const visualProbe = resolvedVisualProbe.probe;
+      const visualProbeEnabled = Boolean(visualProbe && visualProbe.enabled === true);
+
       const wantCopySrcForProbe =
-        initPayload.requireNonBlackFrame !== false &&
-        initPayload.requireNonBlackPixels !== false &&
-        options.requireNonBlackFrame !== false &&
-        options.requireNonBlackPixels !== false;
+        visualProbeEnabled ||
+        (initPayload.requireNonBlackFrame !== false &&
+          initPayload.requireNonBlackPixels !== false &&
+          options.requireNonBlackFrame !== false &&
+          options.requireNonBlackPixels !== false);
 
       const resolvedInitPerfProfile =
         initPayload.perfProfile !== undefined
@@ -952,7 +1011,7 @@
             if (
               swapOpts.usage !== undefined ||
               !wantCopySrcForProbe ||
-              activeSwapchain._preserveCopySrcUntilVisible === true
+              (!visualProbeEnabled && activeSwapchain._preserveCopySrcUntilVisible === true)
             ) {
               activeSwapchain.configure(swapConfigureOpts);
             } else {
@@ -1337,7 +1396,17 @@
         perfProfile: resolvedInitPerfProfile,
         perfProfileApi: initPayload.perfProfileApi ?? options.perfProfileApi,
         displayBounds: resolvedInitDisplayBounds,
+        visualProbe,
+        visualProbeOptions: resolvedVisualProbe.options,
       });
+      state.processor._visualProbe = visualProbe;
+      state.processor.visualProbe = visualProbe;
+      if (resolvedVisualProbe.options && typeof resolvedVisualProbe.options.logFn === 'function') {
+        state.processor._visualProbeLogFn = resolvedVisualProbe.options.logFn;
+      }
+      if (state.processor._passDispatch) {
+        state.processor._passDispatch._visualProbe = visualProbe;
+      }
       bindProcessorValidationErrors(state.processor);
       bindProcessorPrewarmBridge(state.processor, initPayload);
       installPacketExtensions(state.processor);

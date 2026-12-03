@@ -25,6 +25,16 @@
      */
     TargetProto.flushPresent = function flushPresent(processor, opts) {
       const readbackOnly = Boolean(opts && opts.readbackOnly === true);
+      const visualProbe =
+        this._visualProbe && this._visualProbe.enabled
+          ? this._visualProbe
+          : processor._visualProbe && processor._visualProbe.enabled
+            ? processor._visualProbe
+            : null;
+      if (visualProbe && !readbackOnly && processor._earlyFlushedThisFrame !== true) {
+        this._visualProbePass = null;
+        this._visualProbeFramePasses = null;
+      }
       let pendingEncoder = processor._pendingEncoder;
       const hadPendingUploads = processor._hasPendingUploadCommands === true;
       const hadPendingDetile = processor._hasPendingGpuDetile === true;
@@ -676,6 +686,9 @@
 
       ps.allowMidFrameSubmitSplit = false;
       processor._endPresentActivePass();
+      if (visualProbe && typeof this._flushVisualProbeActivePass === 'function') {
+        this._flushVisualProbeActivePass(processor);
+      }
       encoder = ps.encoder;
       if (!ps.renderPassOpened && !readbackOnly && encoder) {
         try {
@@ -684,6 +697,9 @@
           processor._recordOpValidationError('BeginRenderPass', this._sanitizeGpuErrorDetail(err));
         }
         processor._endPresentActivePass();
+        if (visualProbe && typeof this._flushVisualProbeActivePass === 'function') {
+          this._flushVisualProbeActivePass(processor);
+        }
         encoder = ps.encoder;
       }
       if (profilePresent) {
@@ -1085,9 +1101,24 @@
           }
         }
         processor._frameStartMs = null;
+        if (visualProbe) {
+          this._emitVisualProbeFrame(
+            processor,
+            visualProbe,
+            summary,
+            canvasTexture,
+            swapchainTexture,
+            curWidth,
+            curHeight
+          );
+        }
       }
 
       } finally {
+        if (visualProbe && !readbackOnly) {
+          this._visualProbePass = null;
+          this._visualProbeFramePasses = null;
+        }
         ps.allowMidFrameSubmitSplit = false;
         // Release per-frame GPU object references held by presentState / passControl even on error.
         if (ps.activePass || ps.activePassKind !== null) {
@@ -1186,6 +1217,152 @@
 
       processor._resetFrameState();
       processor._pumpPrewarmBridge();
+    };
+
+    TargetProto._emitVisualProbeFrame = function _emitVisualProbeFrame(
+      processor,
+      visualProbe,
+      summary,
+      canvasTexture,
+      swapchainTexture,
+      curWidth,
+      curHeight
+    ) {
+      if (!visualProbe || !visualProbe.enabled) return;
+      if (typeof this._flushVisualProbeActivePass === 'function') {
+        this._flushVisualProbeActivePass(processor);
+      }
+      const framePasses = Array.isArray(this._visualProbeFramePasses) ? this._visualProbeFramePasses : [];
+      this._visualProbeFramePasses = null;
+      let passDrawsTotal = 0;
+      for (let i = 0; i < framePasses.length; i += 1) {
+        passDrawsTotal += framePasses[i].drawCount | 0;
+      }
+      const drawCount = Math.max(
+        summary && Number.isFinite(summary.drawsThisFrame) ? summary.drawsThisFrame : 0,
+        passDrawsTotal
+      );
+      const shouldCapture =
+        typeof visualProbe.beginFrame === 'function'
+          ? Boolean(visualProbe.beginFrame(processor.frameCount, drawCount))
+          : false;
+      if (typeof visualProbe.recordPassSummary === 'function') {
+        for (let i = 0; i < framePasses.length; i += 1) {
+          visualProbe.recordPassSummary(framePasses[i]);
+        }
+      }
+      if (!shouldCapture) return;
+
+      const explicitLogFn =
+        typeof processor._visualProbeLogFn === 'function' ? processor._visualProbeLogFn : null;
+      const logFn =
+        explicitLogFn ||
+        (processor._logger && typeof processor._logger.log === 'function'
+          ? (line) => processor._logger.log(line)
+          : typeof console !== 'undefined' && typeof console.log === 'function'
+            ? (line) => console.log(line)
+            : null);
+
+      if (logFn) {
+        let drawsLine = '';
+        if (typeof visualProbe.formatPassReport === 'function') {
+          const raw = visualProbe.formatPassReport();
+          if (typeof raw === 'string' && raw.length > 0) {
+            drawsLine = raw.startsWith('[visual_probe_passes] ')
+              ? '[visual_probe_draws] ' + raw.slice('[visual_probe_passes] '.length)
+              : raw.startsWith('[visual_probe_draws] ')
+                ? raw
+                : '[visual_probe_draws] ' + raw;
+          }
+        }
+        if (!drawsLine) {
+          drawsLine =
+            '[visual_probe_draws] ' +
+            JSON.stringify({
+              frameIndex: processor.frameCount,
+              passCount: framePasses.length,
+              totalDraws: drawCount,
+              passes: framePasses,
+            });
+        }
+        try {
+          logFn(drawsLine);
+        } catch (_) {
+          // Non-fatal diagnostic log failure.
+        }
+      }
+
+      if (typeof visualProbe.captureFrameTextures === 'function' && processor.device) {
+        const candidates = [];
+        const tpExt =
+          typeof processor._getTexturePacketsExtension === 'function'
+            ? processor._getTexturePacketsExtension()
+            : null;
+        const tpMeta = tpExt && tpExt._textureMeta ? tpExt._textureMeta : null;
+        const procMeta = processor._textureMeta || null;
+        const presentTex =
+          canvasTexture &&
+          canvasTexture.destroyed !== true &&
+          (typeof canvasTexture.usage !== 'number' || (canvasTexture.usage & 0x01) !== 0)
+            ? canvasTexture
+            : swapchainTexture && swapchainTexture.destroyed !== true
+              ? swapchainTexture
+              : canvasTexture && canvasTexture.destroyed !== true
+                ? canvasTexture
+                : null;
+        if (presentTex) {
+          candidates.push({
+            id: 'swapchain',
+            format: presentTex.format || processor._swapchainFormat || processor.format || 'bgra8unorm',
+            width: (presentTex.width | 0) || curWidth,
+            height: (presentTex.height | 0) || curHeight,
+            dimension: presentTex.dimension || '2d',
+            usage: presentTex.usage,
+            sampleCount: presentTex.sampleCount !== undefined ? presentTex.sampleCount : 1,
+            isSwapchain: true,
+            label: typeof presentTex.label === 'string' ? presentTex.label : 'swapchain',
+            texture: presentTex,
+          });
+        }
+        if (processor.textures && typeof processor.textures.entries === 'function') {
+          for (const [texId, tex] of processor.textures.entries()) {
+            if (!tex || tex.destroyed === true) continue;
+            const m = (tpMeta && tpMeta.get(texId)) || (procMeta && procMeta.get(texId)) || null;
+            candidates.push({
+              id: texId,
+              format: (m && m.format) || tex.format || '',
+              width: (m && m.width) || tex.width || 0,
+              height: (m && m.height) || tex.height || 0,
+              dimension: (m && m.dimension) || tex.dimension || '2d',
+              usage: tex.usage !== undefined ? tex.usage : m ? m.usage : undefined,
+              sampleCount:
+                tex.sampleCount !== undefined
+                  ? tex.sampleCount
+                  : m && m.sampleCount !== undefined
+                    ? m.sampleCount
+                    : 1,
+              isSwapchain: false,
+              label:
+                typeof tex.label === 'string'
+                  ? tex.label
+                  : m && typeof m.label === 'string'
+                    ? m.label
+                    : null,
+              texture: tex,
+            });
+          }
+        }
+        try {
+          const captureOpts = { frameIndex: processor.frameCount };
+          if (explicitLogFn) captureOpts.logFn = explicitLogFn;
+          const pending = visualProbe.captureFrameTextures(processor.device, candidates, captureOpts);
+          if (pending && typeof pending.then === 'function') {
+            processor._lastVisualProbeCapturePromise = pending.catch(() => []);
+          }
+        } catch (_) {
+          // Non-fatal: visual probe capture must never disrupt presentation.
+        }
+      }
     };
   }
 

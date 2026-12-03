@@ -1668,6 +1668,53 @@ function parseSkipShadersQueryOptions(searchOrHref = null, explicitOptions = nul
   return { skipShaders, safeSkips };
 }
 
+function parseVisualProbeQueryOption(searchOrHref = null, explicitOptions = null) {
+  const opts = explicitOptions && typeof explicitOptions === 'object' ? explicitOptions : {};
+  if (typeof opts.visualProbe === 'boolean') return opts.visualProbe;
+  if (opts.visualProbe !== undefined && opts.visualProbe !== null) {
+    const parsedExplicit = parseLoaderBoolQueryValue(opts.visualProbe);
+    if (parsedExplicit !== null) return parsedExplicit;
+  }
+  let rawQuerySource = searchOrHref;
+  if (rawQuerySource === null || rawQuerySource === undefined) {
+    rawQuerySource =
+      opts.locationSearch ??
+      opts.search ??
+      opts.pageUrl ??
+      opts.locationHref ??
+      opts.url ??
+      (typeof self !== 'undefined' && self && self.location
+        ? self.location.search || self.location.href
+        : '');
+  }
+  if (!rawQuerySource) return null;
+  let params = null;
+  if (typeof URLSearchParams === 'function') {
+    if (rawQuerySource instanceof URLSearchParams) {
+      params = rawQuerySource;
+    } else {
+      const qs = extractQueryStringFromInput(rawQuerySource);
+      if (qs.length > 0 && /visual_?probe/i.test(qs)) {
+        try {
+          params = new URLSearchParams(qs);
+        } catch (_) {
+          params = null;
+        }
+      }
+    }
+  }
+  if (!params) return null;
+  let result = null;
+  for (const [k, v] of params.entries()) {
+    const lower = k.toLowerCase();
+    if (lower === 'visualprobe' || lower === 'visual_probe') {
+      const parsedBool = parseLoaderBoolQueryValue(v);
+      if (parsedBool !== null) result = parsedBool;
+    }
+  }
+  return result;
+}
+
 function applySkipShadersToGpuInit(gpuInit, msg = {}) {
   if (!gpuInit || typeof gpuInit !== 'object') return gpuInit;
   const parsed = parseSkipShadersQueryOptions(null, msg);
@@ -1679,6 +1726,9 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
   } else if (msg && typeof msg === 'object' && msg.safeSkips === false) {
     gpuInit.safeSkips = false;
   }
+  if (parseVisualProbeQueryOption(null, msg) === true) {
+    gpuInit.visualProbe = true;
+  }
   // #2419: pipeline warm list options (app_bootstrap.js ?pipelineWarm= / ?pipelineWarmUrl= / ?pipelineWarmExport=).
   if (msg && typeof msg === 'object') {
     if (typeof msg.pipelineWarm === 'boolean') gpuInit.pipelineWarm = msg.pipelineWarm;
@@ -1686,6 +1736,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (typeof msg.pipelineWarmUrl === 'string') gpuInit.pipelineWarmUrl = msg.pipelineWarmUrl;
     if (typeof msg.lazyPso === 'boolean' || typeof msg.lazyPso === 'number') gpuInit.lazyPso = msg.lazyPso;
     if (typeof msg.gpuBreadcrumbs === 'boolean' || typeof msg.gpuBreadcrumbs === 'number') gpuInit.gpuBreadcrumbs = msg.gpuBreadcrumbs;
+    if (msg.visualProbeOptions && typeof msg.visualProbeOptions === 'object') gpuInit.visualProbeOptions = msg.visualProbeOptions;
   }
   return gpuInit;
 }
@@ -6716,6 +6767,7 @@ const exportedApi = {
   normalizeBootHttpfsPath: loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeBootHttpfsPath : normalizeBootHttpfsPath,
   collectBootBridgeInitFields: loaderEnvHelpersApi ? loaderEnvHelpersApi.collectBootBridgeInitFields : collectBootBridgeInitFields,
   parseSkipShadersQueryOptions,
+  parseVisualProbeQueryOption,
   applySkipShadersToGpuInit,
   MAX_BCPACK_TABLES_BYTES,
   parseBcpackTablesConfig,

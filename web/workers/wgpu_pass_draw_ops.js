@@ -97,10 +97,11 @@
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);
       let attachment;
       let passDesc;
+      const swapLoadOp = ps.renderPassOpened ? 'load' : 'clear';
       if (reuseScratch) {
         attachment = this._scratchSwapchainAttachment;
         attachment.view = ps.swapchainView;
-        attachment.loadOp = ps.renderPassOpened ? 'load' : 'clear';
+        attachment.loadOp = swapLoadOp;
         attachment.storeOp = 'store';
         attachment.clearValue = ps.renderPassOpened ? undefined : processor._clearColor;
         passDesc = this._scratchSwapchainPassDesc;
@@ -108,7 +109,7 @@
       } else {
         attachment = {
           view: ps.swapchainView,
-          loadOp: ps.renderPassOpened ? 'load' : 'clear',
+          loadOp: swapLoadOp,
           storeOp: 'store',
         };
         if (!ps.renderPassOpened) {
@@ -181,6 +182,12 @@
       ps.activePipelinePassFormatsChecked = null;
       processor._resetActivePassState();
       this._applyPendingAliasRemappedBindGroups(processor, pass);
+      if (
+        (this._visualProbe && this._visualProbe.enabled) ||
+        (processor._visualProbe && processor._visualProbe.enabled)
+      ) {
+        this._beginVisualProbeRenderPass(processor, true, null, swapFmt, swapLoadOp);
+      }
       return ps.activePass;
     };
 
@@ -292,6 +299,12 @@
         pendingRemappedDyn,
         pipelineIdHint
       );
+      if (
+        (this._visualProbe && this._visualProbe.enabled) ||
+        (processor._visualProbe && processor._visualProbe.enabled)
+      ) {
+        this._flushVisualProbeActivePass(processor);
+      }
       return ps.activePass;
     };
 
@@ -425,6 +438,12 @@
       }
       processor._resetActivePassState();
       this._applyPendingAliasRemappedBindGroups(processor, pass);
+      if (
+        (this._visualProbe && this._visualProbe.enabled) ||
+        (processor._visualProbe && processor._visualProbe.enabled)
+      ) {
+        this._beginVisualProbeRenderPass(processor, false, descriptor, null, null);
+      }
       return ps.activePass;
     };
 
@@ -466,6 +485,18 @@
     };
 
     TargetProto.executePresentRenderDraw = function executePresentRenderDraw(processor, drawOpName, cmd, isIndexed, indirectBuffer = null) {
+      if (
+        !(this._visualProbe && this._visualProbe.enabled) &&
+        !(processor._visualProbe && processor._visualProbe.enabled)
+      ) {
+        return this._executePresentRenderDrawInner(processor, drawOpName, cmd, isIndexed, indirectBuffer);
+      }
+      const prevDrawn = processor._drawCallCount;
+      this._executePresentRenderDrawInner(processor, drawOpName, cmd, isIndexed, indirectBuffer);
+      this._recordVisualProbeDrawOutcome(processor, processor._drawCallCount > prevDrawn);
+    };
+
+    TargetProto._executePresentRenderDrawInner = function _executePresentRenderDrawInner(processor, drawOpName, cmd, isIndexed, indirectBuffer = null) {
       const ps = processor._presentState;
       let pass = processor._ensurePresentRenderPass();
       if (!pass) return;
@@ -1159,6 +1190,187 @@
       }
       ps.cachedFrameSummary = summary;
       return summary;
+    };
+
+    TargetProto._flushVisualProbeActivePass = function _flushVisualProbeActivePass() {
+      const rec = this._visualProbePass;
+      if (!rec) return;
+      this._visualProbePass = null;
+      if (!Array.isArray(this._visualProbeFramePasses)) {
+        this._visualProbeFramePasses = [];
+      }
+      this._visualProbeFramePasses.push(rec);
+    };
+
+    TargetProto._beginVisualProbeRenderPass = function _beginVisualProbeRenderPass(
+      processor,
+      isSwapchain,
+      descriptor,
+      swapFmt,
+      swapLoadOp
+    ) {
+      this._flushVisualProbeActivePass();
+      const ps = processor._presentState;
+      const colorTargets = [];
+      let depthTarget = null;
+      if (isSwapchain) {
+        colorTargets.push({
+          id: 'swapchain',
+          format: swapFmt || 'bgra8unorm',
+          width: ((ps.swapchainTexture && ps.swapchainTexture.width) || processor._viewportWidth || 0) | 0,
+          height: ((ps.swapchainTexture && ps.swapchainTexture.height) || processor._viewportHeight || 0) | 0,
+          loadOp: swapLoadOp || 'load',
+          storeOp: 'store',
+        });
+      } else if (descriptor && typeof descriptor === 'object') {
+        const activeAtts = Array.isArray(ps.activeRenderPassAttachments) ? ps.activeRenderPassAttachments : [];
+        const tpExt =
+          typeof processor._getTexturePacketsExtension === 'function'
+            ? processor._getTexturePacketsExtension()
+            : null;
+        const tpMeta = tpExt && tpExt._textureMeta ? tpExt._textureMeta : null;
+        const procMeta = processor._textureMeta || null;
+        const resolveAtt = (att, isColor, slotHint, fallbackId) => {
+          const texId =
+            Number.isInteger(att.textureId) && att.textureId > 0
+              ? att.textureId
+              : att.view && Number.isInteger(att.view.textureId) && att.view.textureId > 0
+                ? att.view.textureId
+                : slotHint && Number.isInteger(slotHint.textureId) && slotHint.textureId > 0
+                  ? slotHint.textureId
+                  : 0;
+          const texObj = (att.view && att.view.texture) || (slotHint && slotHint.texture) || (texId > 0 && processor.textures ? processor.textures.get(texId) : null);
+          const tm = texId > 0 ? (tpMeta && tpMeta.get(texId)) || (procMeta && procMeta.get(texId)) || null : null;
+          const out = {
+            id: texId === 0xffffffff ? 'swapchain' : texId > 0 ? texId : fallbackId,
+            format: (slotHint && slotHint.format) || (tm && tm.format) || (texObj && texObj.format) || undefined,
+            width: (((slotHint && slotHint.width) || (tm && tm.width) || (texObj && texObj.width) || 0) | 0),
+            height: (((slotHint && slotHint.height) || (tm && tm.height) || (texObj && texObj.height) || 0) | 0),
+          };
+          if (isColor) {
+            if (typeof att.loadOp === 'string') out.loadOp = att.loadOp;
+            if (typeof att.storeOp === 'string') out.storeOp = att.storeOp;
+          } else {
+            if (typeof att.depthLoadOp === 'string') out.depthLoadOp = att.depthLoadOp;
+            if (typeof att.depthStoreOp === 'string') out.depthStoreOp = att.depthStoreOp;
+          }
+          return out;
+        };
+        const rawColors = Array.isArray(descriptor.colorAttachments) ? descriptor.colorAttachments : [];
+        let colorAttCursor = 0;
+        for (let i = 0; i < rawColors.length; i += 1) {
+          const att = rawColors[i];
+          if (!att || !att.view) continue;
+          let slotHint = null;
+          while (colorAttCursor < activeAtts.length) {
+            const cand = activeAtts[colorAttCursor++];
+            if (cand && cand.isColor) { slotHint = cand; break; }
+          }
+          colorTargets.push(resolveAtt(att, true, slotHint, i));
+        }
+        const dsAtt = descriptor.depthStencilAttachment;
+        if (dsAtt && dsAtt.view) {
+          let depthSlot = null;
+          for (let i = 0; i < activeAtts.length; i += 1) {
+            if (activeAtts[i] && !activeAtts[i].isColor) { depthSlot = activeAtts[i]; break; }
+          }
+          depthTarget = resolveAtt(dsAtt, false, depthSlot, 'depth');
+        }
+      }
+      this._visualProbePass = {
+        passIdx: Math.max(0, ((ps.renderPassIdx | 0) - 1)),
+        colorTargets,
+        depthTarget,
+        drawCount: 0,
+        drawnCount: 0,
+        skippedCount: 0,
+        viewport: null,
+        depthCompare: null,
+        depthWriteEnabled: null,
+        cullMode: null,
+        topology: null,
+        vertexShaderHash: null,
+        fragmentShaderHash: null,
+        _hasDrawnPipeline: false,
+      };
+    };
+
+    TargetProto._recordVisualProbeDrawOutcome = function _recordVisualProbeDrawOutcome(processor, wasDrawn) {
+      const rec = this._visualProbePass;
+      if (!rec) return;
+      rec.drawCount += 1;
+      if (wasDrawn) rec.drawnCount += 1;
+      else rec.skippedCount += 1;
+
+      const ps = processor._presentState;
+      const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : null;
+      const rsPs = rsExt && rsExt._passState ? rsExt._passState : null;
+      const apsVp = processor._activePassState && processor._activePassState.viewport ? processor._activePassState.viewport : null;
+      const preferUpdate = wasDrawn && !rec._hasDrawnPipeline;
+      if (rsPs && rsPs.hasViewport && (rec.viewport === null || preferUpdate)) {
+        rec.viewport = { x: rsPs.vpX, y: rsPs.vpY, width: rsPs.vpW, height: rsPs.vpH, minDepth: rsPs.vpMinD, maxDepth: rsPs.vpMaxD };
+      } else if (apsVp && apsVp.valid && (rec.viewport === null || preferUpdate)) {
+        rec.viewport = { x: apsVp.x, y: apsVp.y, width: apsVp.w, height: apsVp.h, minDepth: apsVp.minDepth, maxDepth: apsVp.maxDepth };
+      } else if (rec.viewport === null) {
+        const t0 = (rec.colorTargets && rec.colorTargets[0]) || rec.depthTarget || null;
+        const vw = (t0 && t0.width > 0 ? t0.width : processor._viewportWidth) || 0;
+        const vh = (t0 && t0.height > 0 ? t0.height : processor._viewportHeight) || 0;
+        if (vw > 0 && vh > 0) {
+          rec.viewport = { x: 0, y: 0, width: vw, height: vh, minDepth: 0, maxDepth: 1 };
+        }
+      }
+
+      const activePipelineId = ps ? ps.activePipelineId : null;
+      const pipeMeta =
+        activePipelineId !== null
+          ? ps.activePipelineMeta || (processor._pipelineMeta ? processor._pipelineMeta.get(activePipelineId) || null : null)
+          : null;
+      if (!pipeMeta) return;
+      const tpl = pipeMeta.descriptorTemplate || null;
+      const prim = (tpl && tpl.primitive) || pipeMeta.primitive || null;
+      const ds = (tpl && tpl.depthStencil) || pipeMeta.depthStencil || null;
+      const topology =
+        (prim && typeof prim.topology === 'string' ? prim.topology : null) ||
+        (typeof pipeMeta.topology === 'string' ? pipeMeta.topology : null);
+      const cullMode =
+        (prim && typeof prim.cullMode === 'string' ? prim.cullMode : null) ||
+        (typeof pipeMeta.cullMode === 'string' ? pipeMeta.cullMode : null) ||
+        (prim || pipeMeta.isV2 === false ? 'none' : null);
+      const depthCompare =
+        (ds && typeof ds.depthCompare === 'string' ? ds.depthCompare : null) ||
+        (typeof pipeMeta.depthCompare === 'string' ? pipeMeta.depthCompare : null);
+      const depthWriteEnabled =
+        ds && typeof ds.depthWriteEnabled === 'boolean'
+          ? ds.depthWriteEnabled
+          : typeof pipeMeta.depthWriteEnabled === 'boolean'
+            ? pipeMeta.depthWriteEnabled
+            : null;
+      const shaderModules = processor.shaderModules || null;
+      const diagTracker = processor._diagnosticsTracker || null;
+      let vsHash = pipeMeta.vertexShaderHash || pipeMeta.vsHash || null;
+      let fsHash = pipeMeta.fragmentShaderHash || pipeMeta.fsHash || null;
+      if (!vsHash && shaderModules && pipeMeta.vsShaderId) {
+        const vsMod = shaderModules.get(pipeMeta.vsShaderId) || null;
+        if (vsMod) vsHash = vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex || null;
+      }
+      if (!fsHash && shaderModules && pipeMeta.fsShaderId) {
+        const fsMod = shaderModules.get(pipeMeta.fsShaderId) || null;
+        if (fsMod) fsHash = fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex || null;
+      }
+      if ((!vsHash || !fsHash) && diagTracker && diagTracker._renderPipelines && activePipelineId !== null) {
+        const diagRec = diagTracker._renderPipelines.get(activePipelineId) || null;
+        if (diagRec) {
+          if (!vsHash && diagRec.vsHash) vsHash = diagRec.vsHash;
+          if (!fsHash && diagRec.fsHash) fsHash = diagRec.fsHash;
+        }
+      }
+      if (topology !== null && (rec.topology === null || preferUpdate)) rec.topology = topology;
+      if (cullMode !== null && (rec.cullMode === null || preferUpdate)) rec.cullMode = cullMode;
+      if (depthCompare !== null && (rec.depthCompare === null || preferUpdate)) rec.depthCompare = depthCompare;
+      if (depthWriteEnabled !== null && (rec.depthWriteEnabled === null || preferUpdate)) rec.depthWriteEnabled = depthWriteEnabled;
+      if (vsHash !== null && (rec.vertexShaderHash === null || preferUpdate)) rec.vertexShaderHash = String(vsHash);
+      if (fsHash !== null && (rec.fragmentShaderHash === null || preferUpdate)) rec.fragmentShaderHash = String(fsHash);
+      if (wasDrawn) rec._hasDrawnPipeline = true;
     };
   }
 
