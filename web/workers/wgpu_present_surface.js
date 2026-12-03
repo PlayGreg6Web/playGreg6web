@@ -2741,6 +2741,7 @@
           } else {
             host.readbackStats.failed += 1;
           }
+          if (host._rbTrace) host._rbTrace.noteDelivered();
           if (
             !(host._inFlightReadbackMaps > 0) &&
             host.asyncPipelineCache &&

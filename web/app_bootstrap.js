@@ -371,6 +371,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let gpuBreadcrumbs = null;
       // #2419: opt-in bind-group id lifecycle trace (web/workers/bind_group_lifecycle_trace.js).
       let bgTrace = null;
+      // #2419: opt-in read-back / ring-drain stall trace (web/workers/readback_stall_trace.js).
+      let rbTrace = null;
       // Opt-in 3D-world frame visual probe (web/workers/frame_visual_probe.js): ?visualProbe=1 / ?visual_probe=1.
       let visualProbe = null;
       for (const [k, v] of params.entries()) {
@@ -389,15 +391,17 @@ export function bootstrapPlayGta6App(options = {}) {
           gpuBreadcrumbs = /^\d{1,2}$/.test(v) && Number(v) > 1 ? Number(v) : parseBooleanQueryFlag(v);
         } else if (lower === 'bgtrace') {
           bgTrace = parseBooleanQueryFlag(v);
+        } else if (lower === 'rbtrace') {
+          rbTrace = parseBooleanQueryFlag(v);
         } else if (lower === 'visualprobe' || lower === 'visual_probe') {
           visualProbe = parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, visualProbe };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, visualProbe };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, visualProbe: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, visualProbe: null };
     }
   })();
   const splashOverlayOptions =
@@ -909,6 +913,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (skipShaderQuery.bgTrace === true) {
       fields.bgTrace = true;
+    }
+    if (skipShaderQuery.rbTrace === true) {
+      fields.rbTrace = true;
     }
     const resolvedVisualProbe =
       typeof options.visualProbe === 'boolean' ? options.visualProbe : skipShaderQuery.visualProbe;

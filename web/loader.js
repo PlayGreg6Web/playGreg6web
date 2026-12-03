@@ -1738,6 +1738,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (typeof msg.gpuBreadcrumbs === 'boolean' || typeof msg.gpuBreadcrumbs === 'number') gpuInit.gpuBreadcrumbs = msg.gpuBreadcrumbs;
     if (msg.visualProbeOptions && typeof msg.visualProbeOptions === 'object') gpuInit.visualProbeOptions = msg.visualProbeOptions;
     if (msg.bgTrace === true) gpuInit.bgTrace = true;
+    if (msg.rbTrace === true) gpuInit.rbTrace = true;
   }
   return gpuInit;
 }

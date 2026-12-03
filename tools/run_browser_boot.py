@@ -9519,6 +9519,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "'{\"bind_group_trace\": true}' for the runtime side ([bg_trace_rt]) (#2419)",
     )
     p.add_argument(
+        "--rb-trace",
+        action="store_true",
+        help="opt-in read-back / ring-drain stall trace (?rbTrace=1, web/workers/readback_stall_trace.js): "
+        "per-10 s [rb_trace] lines with read-back latencies and worker idle split by cause (#2419)",
+    )
+    p.add_argument(
         "--visual-probe",
         action="store_true",
         default=False,
@@ -9701,6 +9707,8 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("gpuBreadcrumbs", str(max(1, args.gpu_breadcrumbs)))]
     if args.bg_trace:
         pipeline_warm_query = [*pipeline_warm_query, ("bgTrace", "1")]
+    if args.rb_trace:
+        pipeline_warm_query = [*pipeline_warm_query, ("rbTrace", "1")]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),
