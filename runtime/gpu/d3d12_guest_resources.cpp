@@ -2295,11 +2295,6 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
         std::vector<uint32_t> victim_ids;
         std::vector<uint32_t> address_victim_ids;
         std::vector<PlacedVictim> placed_victims;
-        // The recorded ids, taken once: asking is_resource_recorded per LRU entry locked every command
-        // list bridge for every entry the walk passed (#2419). A list recording one of them after this
-        // snapshot is caught by the per-victim is_resource_recorded check below.
-        std::unordered_set<uint32_t> recorded;
-        bridge_->collect_recorded_resources(&recorded);
         bool capped = false;  // some pass stopped at kLruReclaimMaxCandidates, not at the LRU's end
         auto is_protected = [&](uint32_t id) -> bool {
             return !sorted_protected_ids.empty() &&
@@ -2317,13 +2312,15 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     // Filter out protected / in-frame / recorded textures inside the LRU tail walk
                     // before counting toward `goal` or `max_candidates` so cold evictable textures
                     // behind them are never starved. Lock order: address_textures_mutex_ ->
-                    // retire_mutex_ (ResourceUseScan) -> lru_mutex_ -> bridges_mutex_.
+                    // retire_mutex_ (ResourceUseScan) -> lru_mutex_ -> a recorded-count shard (leaf):
+                    // is_resource_recorded is one device-wide count lookup, not a walk over every
+                    // command-list bridge (#2419).
                     const bridge::StateBridgeDevice::ResourceUseScan use_scan(*bridge_);
                     struct AcceptCtx {
-                        const std::unordered_set<uint32_t>* recorded;
+                        const bridge::StateBridgeDevice* bridge;
                         const bridge::StateBridgeDevice::ResourceUseScan* use_scan;
                         std::span<const uint32_t> sorted_protected_ids;
-                    } ctx{&recorded, &use_scan, sorted_protected_ids};
+                    } ctx{bridge_.get(), &use_scan, sorted_protected_ids};
                     auto accept_fn = [](uint32_t id, void* raw) -> bool {
                         const auto* c = static_cast<const AcceptCtx*>(raw);
                         if (!c->sorted_protected_ids.empty() &&
@@ -2333,7 +2330,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         if (c->use_scan->in_frame(id)) {
                             return false;
                         }
-                        return c->recorded->count(id) == 0u;
+                        return !c->bridge->is_resource_recorded(id);
                     };
                     const uint64_t need = goal - reclaimed_bytes;
                     const uint32_t cap = static_cast<uint32_t>(kLruReclaimMaxCandidates - evicted);

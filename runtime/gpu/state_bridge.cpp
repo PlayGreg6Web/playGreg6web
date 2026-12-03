@@ -1000,23 +1000,7 @@ bool StateBridgeDevice::is_resource_used_in_frame(uint32_t resource_id) const {
 }
 
 bool StateBridgeDevice::is_resource_recorded(uint32_t resource_id) const {
-    if (resource_id == 0) {
-        return false;
-    }
-    std::lock_guard lock(bridges_mutex_);
-    for (const CommandListBridge* b : bridges_) {
-        if (b->has_recorded_resource(resource_id)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void StateBridgeDevice::collect_recorded_resources(std::unordered_set<uint32_t>* out) const {
-    std::lock_guard lock(bridges_mutex_);
-    for (const CommandListBridge* b : bridges_) {
-        b->collect_unexecuted_resources(out);
-    }
+    return recorded_counts_.contains(resource_id);
 }
 
 uint64_t StateBridgeDevice::resource_last_use_tick(uint32_t resource_id) const {
@@ -1082,10 +1066,9 @@ bool StateBridgeDevice::take_deferred_destroy(uint32_t resource_id, CommandEncod
 size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, bool respect_unexecuted) {
     std::unordered_set<uint32_t> pinned;
     if (respect_unexecuted) {
-        std::lock_guard lock(bridges_mutex_);
-        for (const CommandListBridge* b : bridges_) {
-            b->collect_unexecuted_resources(&pinned);
-        }
+        // The distinct ids from the device counts, not every list's set under bridges_mutex_: this
+        // runs from advance_present_frame with the texture LRU lock held (#2419).
+        recorded_counts_.collect(&pinned);
     }
     std::vector<uint32_t> to_destroy;
     {
@@ -4725,6 +4708,7 @@ CommandListBridge::~CommandListBridge() {
             device_.defer_destroy_resource(id);
         }
     }
+    clear_recorded_resources(true);  // an unexecuted list's references leave the device counts with it
     device_.detach_bridge(this);
     g_live_command_lists.fetch_sub(1, std::memory_order_relaxed);
 }
@@ -5087,15 +5071,17 @@ void CommandListBridge::add_recorded_resource(uint32_t resource_id) {
         return;
     }
     std::lock_guard lock(recorded_mutex_);
-    recorded_resources_.insert(resource_id);
+    if (recorded_resources_.insert(resource_id).second && !executed_) {
+        device_.recorded_counts_.add(resource_id);
+    }
 }
 
 void CommandListBridge::note_recorded_resources(std::span<const uint32_t> resource_ids) {
     {
         std::lock_guard lock(recorded_mutex_);
         for (const uint32_t resource_id : resource_ids) {
-            if (resource_id != 0) {
-                recorded_resources_.insert(resource_id);
+            if (resource_id != 0 && recorded_resources_.insert(resource_id).second && !executed_) {
+                device_.recorded_counts_.add(resource_id);
             }
         }
     }
@@ -5110,18 +5096,15 @@ bool CommandListBridge::has_recorded_resource(uint32_t resource_id) const {
     return !executed_ && recorded_resources_.count(resource_id) != 0;
 }
 
+// The device's recorded_counts_ hold each id of recorded_resources_ once while !executed_: every
+// change of either moves the counts with it, under recorded_mutex_ (#2419).
 void CommandListBridge::clear_recorded_resources(bool executed) {
     std::lock_guard lock(recorded_mutex_);
+    if (!executed_) {
+        device_.recorded_counts_.release_all(recorded_resources_);
+    }
     recorded_resources_.clear();
     executed_ = executed;
-}
-
-void CommandListBridge::collect_unexecuted_resources(std::unordered_set<uint32_t>* out) const {
-    std::lock_guard lock(recorded_mutex_);
-    if (executed_) {
-        return;
-    }
-    out->insert(recorded_resources_.begin(), recorded_resources_.end());
 }
 
 void CommandListBridge::pin_in_frame_until_submitted() {
@@ -5132,6 +5115,9 @@ void CommandListBridge::pin_in_frame_until_submitted() {
         // advance_present_frame between this refresh and the submit stopped pinning the list's
         // groups and wrote their DestroyResource ahead of its packets ("unknown bind group").
         // A re-executed list is in flight again too.
+        if (executed_) {
+            device_.recorded_counts_.add_all(recorded_resources_);
+        }
         executed_ = false;
         snapshot.assign(recorded_resources_.begin(), recorded_resources_.end());
     }
@@ -5140,6 +5126,9 @@ void CommandListBridge::pin_in_frame_until_submitted() {
 
 void CommandListBridge::mark_submitted() {
     std::lock_guard lock(recorded_mutex_);
+    if (!executed_) {
+        device_.recorded_counts_.release_all(recorded_resources_);
+    }
     executed_ = true;
 }
 

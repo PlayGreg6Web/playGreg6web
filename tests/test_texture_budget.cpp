@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -2173,6 +2175,89 @@ void test_sync_copy_counters() {
     s = t.stats();
     CHECK(s.sync_copied_bytes == 0u && s.sync_unchanged_bytes == 0u);
 }
+
+// #2419: the LRU reclaim runs with address_textures_mutex_ held and asks, per candidate, whether an
+// unexecuted command list recorded it. That is a device-wide count lookup: the reclaim costs the same
+// with 2 or 256 open lists (it used to gather or search every list's recorded set, ~7 ms a walk in the
+// title, while every recording thread waited on the lock).
+double time_reclaim_with_open_lists(size_t list_count, uint32_t* evictions) {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    double elapsed_ms = 0.0;
+    {
+        dg::DeviceOptions opts{};
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        constexpr uint64_t kBudget = 64ull << 20;  // 80% trigger = 51.2 MiB, 68% target = 43.5 MiB
+        constexpr uint32_t kFmtRgba8 = 28u;
+        budget.set_budget_bytes(kBudget);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+        const uint64_t va_base = dg::Device::kFakeGpuVaBase + 0x10000000ull;
+        // 200 cold 256 KiB textures (50 MiB): under the trigger.
+        for (uint32_t i = 0; i < 200u; ++i) {
+            CHECK(device->ensure_address_texture(va_base + uint64_t{i} * 0x100000ull, kFmtRgba8, 256u, 256u, 1u, 1u,
+                                                 0u, GpuTextureDimension::Dim2D, false, false) != 0u);
+        }
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+        // A small texture (still under the trigger) takes the frame's advance_present_frame out of the
+        // timed create below.
+        CHECK(device->ensure_address_texture(va_base + 0x30000000ull, kFmtRgba8, 16u, 16u, 1u, 1u, 0u,
+                                             GpuTextureDimension::Dim2D, false, false) != 0u);
+        // Open lists holding back resources the reclaim walks past (none of the textures).
+        constexpr uint32_t kIdsPerList = 1024;
+        std::vector<CommandEncoder> encoders(list_count);
+        std::vector<std::unique_ptr<bridge::CommandListBridge>> lists;
+        std::vector<uint32_t> ids(kIdsPerList);
+        for (size_t l = 0; l < list_count; ++l) {
+            lists.push_back(std::make_unique<bridge::CommandListBridge>(device->state_bridge(), encoders[l]));
+            for (uint32_t i = 0; i < kIdsPerList; ++i) {
+                ids[i] = 0x40000000u + static_cast<uint32_t>(l) * kIdsPerList + i;
+                device->state_bridge().note_encoder_resource_used(encoders[l], ids[i]);
+            }
+        }
+        // A 4 MiB texture crosses the trigger: the reclaim evicts cold textures down to the target.
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(device->ensure_address_texture(va_base + 0x20000000ull, kFmtRgba8, 1024u, 1024u, 1u, 1u, 0u,
+                                             GpuTextureDimension::Dim2D, false, false) != 0u);
+        elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        *evictions = static_cast<uint32_t>(budget.stats().lru_evictions);
+        lists.clear();
+    }
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
+    return elapsed_ms;
+}
+
+void test_reclaim_cost_independent_of_open_command_lists() {
+    double few = 1e30;
+    double many = 1e30;
+    uint32_t few_evictions = 0;
+    uint32_t many_evictions = 0;
+    for (int rep = 0; rep < 3; ++rep) {
+        few = std::min(few, time_reclaim_with_open_lists(2, &few_evictions));
+        many = std::min(many, time_reclaim_with_open_lists(256, &many_evictions));
+    }
+    std::printf("reclaim with open lists: 2 lists %.3f ms, 256 lists %.3f ms (%u / %u evictions)\n", few, many,
+                few_evictions, many_evictions);
+    CHECK(few_evictions > 0u && few_evictions == many_evictions);
+    CHECK(many <= few * 3.0 + 2.0);
+}
 }  // namespace
 
 int main() {
@@ -2202,6 +2287,7 @@ int main() {
     test_device_tail_starvation_closed_frame_flush_and_immediate_create();
     test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube();
     test_sync_copy_counters();
+    test_reclaim_cost_independent_of_open_command_lists();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

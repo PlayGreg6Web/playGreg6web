@@ -2240,6 +2240,169 @@ void test_encoder_resource_use_waits_for_retire_lock_without_bridges_lock() {
     CHECK(scene.device.is_resource_used_in_frame(kId));
 }
 
+// #2419: is_resource_recorded is a device-wide count of the unexecuted lists that recorded a resource
+// (no walk over every list's set), kept in step with each list across record / execute / re-execute /
+// reset / destroy.
+void test_recorded_resource_counts_follow_list_lifecycle() {
+    Scene scene;
+    bridge::StateBridgeDevice& dev = scene.device;
+    gpu::CommandEncoder enc_a;
+    gpu::CommandEncoder enc_b;
+    bridge::CommandListBridge a(dev, enc_a);
+    bridge::CommandListBridge b(dev, enc_b);
+    constexpr uint32_t kX = 0x7100001u, kY = 0x7100002u, kZ = 0x7100003u;
+    const size_t base = dev.recorded_resource_ids();
+    dev.note_encoder_resource_used(enc_a, kX);
+    dev.note_encoder_resource_used(enc_a, kY);
+    dev.note_encoder_resource_used(enc_a, kX);  // again: still one reference from list a
+    dev.note_encoder_resource_used(enc_b, kX);
+    CHECK(dev.recorded_resource_count(kX) == 2u && dev.recorded_resource_count(kY) == 1u);
+    CHECK(dev.recorded_resource_ids() == base + 2u);
+    a.Close();
+    b.Close();
+    a.mark_submitted();  // executed: a no longer holds kX / kY back
+    CHECK(dev.recorded_resource_count(kX) == 1u && !dev.is_resource_recorded(kY));
+    a.mark_submitted();  // a second submit releases nothing twice
+    CHECK(dev.recorded_resource_count(kX) == 1u);
+    gpu::CommandEncoder prelude;
+    a.refresh_memory_bind_groups(prelude);  // re-executed: in flight again
+    CHECK(dev.recorded_resource_count(kX) == 2u && dev.is_resource_recorded(kY));
+    a.refresh_memory_bind_groups(prelude);  // pinned twice before one submit: counted once
+    CHECK(dev.recorded_resource_count(kX) == 2u && dev.recorded_resource_count(kY) == 1u);
+    a.mark_submitted();
+    b.Reset();  // b's recording is finished
+    CHECK(!dev.is_resource_recorded(kX) && !dev.is_resource_recorded(kY));
+    // A use noted on an executed list (no Reset) holds the resource back once the list runs again.
+    dev.note_encoder_resource_used(enc_a, kZ);
+    CHECK(!dev.is_resource_recorded(kZ));
+    a.refresh_memory_bind_groups(prelude);
+    CHECK(dev.is_resource_recorded(kZ) && dev.is_resource_recorded(kX));
+    {
+        gpu::CommandEncoder enc_c;
+        bridge::CommandListBridge c(dev, enc_c);
+        dev.note_encoder_resource_used(enc_c, kZ);
+        CHECK(dev.recorded_resource_count(kZ) == 2u);
+    }  // released unexecuted: its references go with it
+    CHECK(dev.recorded_resource_count(kZ) == 1u);
+    a.Reset();
+    CHECK(dev.recorded_resource_ids() == base);
+}
+
+// The counts stay exact with lists recording, executing, re-executing and resetting on several threads
+// while another thread keeps asking is_resource_recorded.
+void test_recorded_resource_counts_concurrent() {
+    Scene scene;
+    bridge::StateBridgeDevice& dev = scene.device;
+    constexpr size_t kThreads = 4;
+    constexpr uint32_t kRounds = 300;
+    constexpr uint32_t kShared = 64;
+    constexpr uint32_t kSharedBase = 0x7200000u;
+    const size_t base = dev.recorded_resource_ids();
+    std::vector<gpu::CommandEncoder> encoders(kThreads);
+    std::vector<std::unique_ptr<bridge::CommandListBridge>> lists;
+    for (size_t t = 0; t < kThreads; ++t) {
+        lists.push_back(std::make_unique<bridge::CommandListBridge>(dev, encoders[t]));
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> probes{0};
+    std::thread prober([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (uint32_t i = 0; i < kShared; ++i) {
+                (void)dev.is_resource_recorded(kSharedBase + i);
+            }
+            probes.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    std::atomic<uint32_t> own_misses{0};
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            bridge::CommandListBridge& list = *lists[t];
+            const uint32_t own = 0x7300000u + static_cast<uint32_t>(t);  // only this thread's list records it
+            gpu::CommandEncoder prelude;
+            for (uint32_t round = 0; round < kRounds; ++round) {
+                list.Reset();
+                if (round & 1u) {
+                    dev.note_encoder_resource_used(encoders[t], own);
+                    for (uint32_t i = round % 3u; i < kShared; i += 2u) {
+                        dev.note_encoder_resource_used(encoders[t], kSharedBase + i);
+                    }
+                } else {
+                    for (uint32_t i = static_cast<uint32_t>(t) % 2u; i < kShared; i += 3u) {
+                        dev.note_encoder_resource_used(encoders[t], kSharedBase + i);
+                    }
+                    dev.note_encoder_resource_used(encoders[t], own);
+                }
+                own_misses.fetch_add(dev.recorded_resource_count(own) == 1u ? 0u : 1u, std::memory_order_relaxed);
+                list.Close();
+                list.mark_submitted();
+                own_misses.fetch_add(dev.is_resource_recorded(own) ? 1u : 0u, std::memory_order_relaxed);
+                if (round % 3u == 0u) {
+                    list.refresh_memory_bind_groups(prelude);  // re-executed
+                    own_misses.fetch_add(dev.recorded_resource_count(own) == 1u ? 0u : 1u,
+                                         std::memory_order_relaxed);
+                    list.mark_submitted();
+                }
+            }
+            // Leave the list recorded (unexecuted) with every shared id.
+            list.Reset();
+            for (uint32_t i = 0; i < kShared; ++i) {
+                dev.note_encoder_resource_used(encoders[t], kSharedBase + i);
+            }
+        });
+    }
+    for (std::thread& th : threads) {
+        th.join();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    prober.join();
+    CHECK(own_misses.load() == 0u);
+    CHECK(probes.load() > 0u);
+    bool all_counted = true;
+    for (uint32_t i = 0; i < kShared; ++i) {
+        all_counted = all_counted && dev.recorded_resource_count(kSharedBase + i) == kThreads;
+    }
+    CHECK(all_counted);
+    CHECK(dev.recorded_resource_ids() == base + kShared);
+    lists.clear();
+    CHECK(dev.recorded_resource_ids() == base);
+}
+
+// is_resource_recorded costs the same with 2 or 256 open lists (it used to lock and search each one).
+void test_recorded_resource_lookup_independent_of_list_count() {
+    auto time_lookups = [](size_t list_count) {
+        Scene scene;
+        bridge::StateBridgeDevice& dev = scene.device;
+        constexpr uint32_t kIdsPerList = 256;
+        constexpr uint32_t kBase = 0x7400000u;
+        std::vector<gpu::CommandEncoder> encoders(list_count);
+        std::vector<std::unique_ptr<bridge::CommandListBridge>> lists;
+        for (size_t l = 0; l < list_count; ++l) {
+            lists.push_back(std::make_unique<bridge::CommandListBridge>(dev, encoders[l]));
+            for (uint32_t i = 0; i < kIdsPerList; ++i) {
+                dev.note_encoder_resource_used(encoders[l], kBase + static_cast<uint32_t>(l) * kIdsPerList + i);
+            }
+        }
+        double best = 1e30;
+        uint32_t hits = 0;
+        for (int rep = 0; rep < 3; ++rep) {
+            hits = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t i = 0; i < 102400u; ++i) {  // 100 passes over 4 lists' ids
+                hits += dev.is_resource_recorded(kBase + i % (4u * kIdsPerList)) ? 1u : 0u;
+            }
+            best = std::min(best,
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        CHECK(hits == (list_count >= 4 ? 102400u : 51200u));
+        return best;
+    };
+    const double few = time_lookups(2);
+    const double many = time_lookups(256);
+    std::printf("recorded lookup: 2 lists %.2f ms, 256 lists %.2f ms (102400 lookups)\n", few, many);
+    CHECK(many <= few * 4.0 + 5.0);
+}
+
 // Several recording threads share one device: pipelines, layouts, samplers and the root constant ring
 // are created exactly once across all streams.
 void test_concurrent_command_lists() {
@@ -11138,6 +11301,9 @@ int main() {
     test_released_list_retires_bind_groups();
     test_concurrent_command_lists();
     test_encoder_resource_use_waits_for_retire_lock_without_bridges_lock();
+    test_recorded_resource_counts_follow_list_lifecycle();
+    test_recorded_resource_counts_concurrent();
+    test_recorded_resource_lookup_independent_of_list_count();
     test_dirty_texture_memory_upload();
     test_all_subresource_uploads();
     test_banded_texture_upload();

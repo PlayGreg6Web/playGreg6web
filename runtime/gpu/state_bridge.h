@@ -58,6 +58,7 @@
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/pso_cache.h"
+#include "gpu/recorded_resource_counts.h"
 #include "gpu/ring_span_guard.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
@@ -722,10 +723,12 @@ public:
     void note_encoder_resource_used(const CommandEncoder& encoder, uint32_t resource_id);
     bool is_resource_used_in_frame(uint32_t resource_id) const;
     // True when any attached unexecuted CommandListBridge recorded a reference to `resource_id`.
+    // O(1) through the device-wide recorded_counts_ (one leaf shard lock, no bridge lock, #2419).
     bool is_resource_recorded(uint32_t resource_id) const;
-    // Every id is_resource_recorded answers true for, added to `out`: one bridges_mutex_ pass for an
-    // LRU scan instead of one per candidate (#2419).
-    void collect_recorded_resources(std::unordered_set<uint32_t>* out) const;
+    // How many unexecuted bridges recorded `resource_id`, and how many ids any of them recorded
+    // (tests and diagnostics).
+    uint32_t recorded_resource_count(uint32_t resource_id) const { return recorded_counts_.count(resource_id); }
+    size_t recorded_resource_ids() const { return recorded_counts_.size(); }
     uint64_t resource_last_use_tick(uint32_t resource_id) const;
     // Holds the retire lock once across a scan over many resources (an LRU eviction loop), instead
     // of two lock round trips per candidate through is_resource_used_in_frame / resource_last_use_tick.
@@ -1496,6 +1499,9 @@ private:
 
     mutable std::mutex bridges_mutex_;
     std::vector<CommandListBridge*> bridges_;
+    // Per resource id: the unexecuted bridges whose recorded_resources_ hold it (kept by the bridges
+    // under their recorded_mutex_; see RecordedResourceCounts).
+    RecordedResourceCounts recorded_counts_;
 
     // Device-wide shared bind group registry + bounded warm LRU (leaf lock: never acquires
     // bridges_mutex_, cache_mutex_, objects_mutex_, or retire_mutex_).
@@ -2101,7 +2107,6 @@ private:
     bool has_recorded_resource(uint32_t resource_id) const;
     const CommandEncoder& encoder() const noexcept { return encoder_; }
     void clear_recorded_resources(bool executed);
-    void collect_unexecuted_resources(std::unordered_set<uint32_t>* out) const;
     void pin_in_frame_until_submitted();
     void note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id);
     void sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
