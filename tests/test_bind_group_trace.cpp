@@ -135,6 +135,63 @@ void test_oldest_retirements_trimmed_first() {
     trace::disable();
 }
 
+void create_group_layout(gpu::CommandEncoder& enc, uint32_t id) {
+    GpuCreateBindGroupLayoutPayload header{};
+    header.id = id;
+    enc.emit_packet(GpuOpcode::CreateBindGroupLayout, &header, sizeof(header));
+}
+
+void test_sink_flags_layout_references_never_written() {
+    std::vector<std::string> lines;
+    trace::enable([&](const std::string& l) { lines.push_back(l); }, 0);
+    gpu::CommandEncoder first;
+    create_group_layout(first, 40);
+    create_group_layout(first, 41);
+    const uint32_t groups[] = {40, 41};
+    GpuCreatePipelineLayoutPayload pl{};
+    pl.id = 50;
+    pl.bind_group_layout_count = 2;
+    first.emit_packet(GpuOpcode::CreatePipelineLayout, &pl, sizeof(pl), groups, sizeof(groups));
+    GpuCreateBindGroup2Payload bg{};
+    bg.id = 60;
+    bg.layout_id = 40;
+    first.emit_packet(GpuOpcode::CreateBindGroup2, &bg, sizeof(bg));
+    const uint32_t destroy = 41;
+    first.emit_packet(GpuOpcode::DestroyResource, &destroy, sizeof(destroy));
+    trace::note_sink(bytes(first), nullptr);
+    trace::Stats s = trace::stats();
+    CHECK(s.layouts_sent == 3);
+    CHECK(s.layout_refs_checked == 3);
+    CHECK(s.unsent_layout_refs == 0);
+
+    gpu::CommandEncoder second;
+    bg.id = 61;
+    bg.layout_id = 41;  // destroyed
+    second.emit_packet(GpuOpcode::CreateBindGroup2, &bg, sizeof(bg));
+    bg.id = 62;
+    bg.layout_id = 42;  // still parked
+    second.emit_packet(GpuOpcode::CreateBindGroup2, &bg, sizeof(bg));
+    GpuCreateRenderPipeline2Payload rp{};
+    rp.id = 70;
+    rp.pipeline_layout_id = 51;  // never written
+    second.emit_packet(GpuOpcode::CreateRenderPipeline2, &rp, sizeof(rp));
+    rp.id = 71;
+    rp.pipeline_layout_id = 50;
+    second.emit_packet(GpuOpcode::CreateRenderPipeline2, &rp, sizeof(rp));
+    trace::note_sink(bytes(second), [](uint32_t id) { return id == 42; });
+    s = trace::stats();
+    CHECK(s.layout_refs_checked == 7);
+    CHECK(s.unsent_layout_refs == 3);
+    CHECK(s.unsent_layout_refs_destroyed == 1);
+    CHECK(s.unsent_layout_refs_held == 1);
+    CHECK(lines.size() == 1);
+    CHECK(lines[0].find("{\"unsent_layout\":41,\"kind\":\"bgl\",\"cause\":\"destroyed\",\"ref\":\"bind_group:61\"}") !=
+          std::string::npos);
+    CHECK(lines[0].find("\"unsent_layout\":51,\"kind\":\"pl\",\"cause\":\"never_sent\"") != std::string::npos);
+    CHECK(trace::summary_json().find("\"unsent_layout_refs\":3") != std::string::npos);
+    trace::disable();
+}
+
 }  // namespace
 
 int main() {
@@ -142,6 +199,7 @@ int main() {
     test_retired_sets_by_reason_and_reexecution();
     test_create_clears_retired();
     test_oldest_retirements_trimmed_first();
+    test_sink_flags_layout_references_never_written();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

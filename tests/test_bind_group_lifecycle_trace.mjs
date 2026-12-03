@@ -117,3 +117,35 @@ test('the summary names the ids hit most', () => {
     { id: 9, sets: 1, cause: 'not_created_yet' },
   ]);
 });
+
+test('unknown layout references are classified by the layout history', () => {
+  const lines = [];
+  const t = makeTrace(lines);
+  const p = { frameCount: 3 };
+  t.noteLayoutCreate('bgl', 10, true, p);
+  t.noteLayoutCreate('bgl', 11, false, p, 'bind group layout 11: bad entry 2');
+  t.noteLayoutCreate('bgl', 12, true, p);
+  t.noteLayoutCreate('pl', 20, true, p);
+  t.noteLayoutDestroy(12, p);
+  t.noteLayoutDestroy(999, p); // not a layout: ignored
+  p.frameCount = 7;
+  assert.equal(t.noteUnknownLayout('bgl', 11, 'bind_group', 100, p), 'create_failed');
+  assert.equal(t.noteUnknownLayout('bgl', 12, 'pipeline_layout', 21, p), 'destroyed');
+  assert.equal(t.noteUnknownLayout('bgl', 5, 'bind_group', 101, p), 'never_created');
+  assert.equal(t.noteUnknownLayout('pl', 30, 'pipeline', 0, p), 'not_created_yet');
+  assert.equal(t.noteUnknownLayout('bgl', 5, 'bind_group', 102, p), 'never_created');
+  t.notePipelineCreateFail('unknown pipeline layout 30');
+  const s = t.summary().layouts;
+  assert.deepEqual(s.events, { bgl_ok: 2, bgl_fail: 1, pl_ok: 1, pl_fail: 0, destroyed: 1 });
+  assert.deepEqual(s.failReasons, { 'bgl: bind group layout N: bad entry N': 1 });
+  assert.equal(s.unknownRefs, 5);
+  assert.equal(s.unknownByCause['bgl:never_created'], 2);
+  assert.equal(s.unknownIdsByCause['bgl:never_created'], 1);
+  assert.deepEqual(s.topUnknownIds[0], { id: 5, refs: 2, kind: 'bgl', cause: 'never_created' });
+  assert.deepEqual(s.pipelineFailReasons, { 'unknown pipeline layout N': 1 });
+  assert.equal(lines.length, 4); // one line per id
+  const first = JSON.parse(lines[0].replace('[bg_trace] ', ''));
+  assert.equal(first.unknownLayout, 11);
+  assert.equal(first.ref, 'bind_group:100');
+  assert.equal(first.reason, 'bind group layout N: bad entry N');
+});
