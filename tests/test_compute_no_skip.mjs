@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { SHADER_STAGE, formatHashHex } from '../web/workers/wgsl_pack_loader.js';
 
 const require = createRequire(import.meta.url);
 const { WgpuCommandProcessor, OPCODES, buildGpuTelemetrySnapshot } = require('../web/workers/wgpu_worker.js');
@@ -306,4 +307,100 @@ test('computeNoSkip: a sync compile failing validation is replaced by the layout
   assert.equal(processor.computePipelines.get(30).desc.layout, 'auto');
   assert.equal(handler.computePipelineMeta.get(30).autoLayoutRemap, true);
   assert.ok(handler.telemetry.warnings.some((w) => /synchronous compile failed validation/.test(String(w.message ?? w))));
+});
+
+// Controlled ranged WGSL pack double (as in tests/test_deferred_build_lru_eviction.mjs): every
+// getWgslAsync(hash) returns a promise the test settles.
+function rangedPackCache(entriesByHex) {
+  const deferreds = new Map();
+  const fetchCounts = new Map();
+  return {
+    fetchCounts,
+    resolve(hex) {
+      deferreds.get(hex).resolve(entriesByHex[hex].wgsl);
+    },
+    has: (key) => Object.prototype.hasOwnProperty.call(entriesByHex, key),
+    getShaderMetadata(key) {
+      const rec = entriesByHex[key];
+      return rec ? { length: rec.wgsl.length, stage: rec.stage } : null;
+    },
+    getWgslAsync(key) {
+      fetchCounts.set(key, (fetchCounts.get(key) || 0) + 1);
+      return new Promise((resolve, reject) => deferreds.set(key, { resolve, reject }));
+    },
+  };
+}
+
+test('computeNoSkip: a sync compute build never loses a queued render pipeline whose ranged stages were LRU-evicted', async () => {
+  // #2419 bglB: with computeNoSkip, render pipelines queued behind the compute builds ended up neither
+  // installed nor pending ("render pipeline N not found"): their deferred build found its LRU-evicted
+  // ranged stages missing at start and cancelled as DELETED.
+  const VS_HEX = formatHashHex(0x3333000000000001n);
+  const FS_HEX = formatHashHex(0x3333000000000002n);
+  const pack = rangedPackCache({
+    [VS_HEX]: { stage: SHADER_STAGE.VERTEX, wgsl: VS_WGSL },
+    [FS_HEX]: { stage: SHADER_STAGE.FRAGMENT, wgsl: FS_WGSL },
+  });
+  const gpu = createMockGpu();
+  const { processor, handler } = makeProcessor(gpu, {
+    maxConcurrentPipelineCompiles: 1,
+    wgslPackCache: pack,
+    lazyShaderCompile: 'pack',
+    lazyRangedShaderCompile: true,
+    maxLivePackShaderModules: 2,
+  });
+  processor._computeNoSkip = true;
+  const cache = processor.asyncPipelineCache;
+  processor.executeCommandBuffer(computeSetup([30, 31]));
+  assert.equal(gpu.asyncCompiles.length, 1, '30 holds the only compile slot, 31 is queued');
+
+  // Lazy pack VS=10 / FS=11: render pipeline 500 queues behind 31 with a deferred build.
+  for (const [sid, stage, hex, code, entryPoint] of [
+    [10, SHADER_STAGE.VERTEX, VS_HEX, VS_WGSL, 'vs_main'],
+    [11, SHADER_STAGE.FRAGMENT, FS_HEX, FS_WGSL, 'fs_main'],
+  ]) {
+    processor.shaderModules.set(sid, {
+      module: null, stage, code, codeLen: code.length, source: 'pack',
+      hashHex: hex, requestedHash: hex, resolvedHash: hex, entryPoint,
+    });
+    processor._shaderModuleGenerations.set(sid, sid);
+  }
+  processor.executeCommandBuffer(new Stream().renderPipeline2(500, 10, 11, 0).bytes());
+  assert.equal(handler.pendingAsyncRenderPipelines.has(500), true);
+  assert.equal(cache.isPending(500), true);
+
+  // The shader-module LRU evicts both stages (back to lazy ranged) while 500 waits in the queue.
+  for (const [sid, stage, hex] of [[10, SHADER_STAGE.VERTEX, VS_HEX], [11, SHADER_STAGE.FRAGMENT, FS_HEX]]) {
+    Object.assign(processor.shaderModules.get(sid), {
+      module: null, code: null, _evictedByLru: true, pendingRanged: true,
+      lazyRanged: { stage, lookupHashHex: hex, shaderGen: sid, packCache: pack, lookupKey: hex },
+    });
+  }
+
+  // computeNoSkip builds 31 synchronously; 500 keeps its queue entry.
+  processor.executeCommandBuffer(dispatchFrame(31));
+  assert.equal(cache.getNowCompileStats().syncCompiles, 1);
+  assert.equal(cache.isPending(500), true, 'the sync build must not take 500 out of the queue');
+
+  // 30 settles -> 500 starts and must wait for its evicted stages instead of cancelling.
+  gpu.asyncCompiles[0].resolve();
+  await settle();
+  await settle();
+  assert.equal(handler.pendingAsyncRenderPipelines.has(500), true, '500 must stay pending while its stages re-fetch');
+  assert.equal(pack.fetchCounts.get(VS_HEX), 1);
+  assert.equal(pack.fetchCounts.get(FS_HEX), 1);
+  pack.resolve(VS_HEX);
+  pack.resolve(FS_HEX);
+  await settle();
+  await settle();
+  const renderCompile = gpu.asyncCompiles.find((c) => c.kind === 'render');
+  assert.ok(renderCompile, '500 reaches createRenderPipelineAsync');
+  renderCompile.resolve();
+  await cache.whenIdle();
+  await settle();
+  assert.ok(processor.pipelines.has(500), 'render pipeline 500 is installed');
+
+  processor.executeCommandBuffer(drawFrame(500));
+  assert.equal(processor.validationErrorCount, 0, processor.lastValidationError);
+  assert.equal(handler.telemetry.asyncPipelineFailures, 0);
 });
