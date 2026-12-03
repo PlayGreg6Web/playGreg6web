@@ -392,6 +392,7 @@ void run_multi_list_cap_test(bool device_shared) {
         lists[i]->Close();
         gpu::CommandEncoder prelude;
         lists[i]->refresh_memory_bind_groups(prelude);
+        lists[i]->mark_submitted();
 
         // Advance frame: executed idle lists unpin and global eviction reclaims older lists' groups.
         gpu::CommandEncoder flush_enc;
@@ -495,6 +496,7 @@ void test_inflight_pinned_bind_groups_never_evicted() {
         list_b.Close();
         gpu::CommandEncoder prelude;
         list_b.refresh_memory_bind_groups(prelude);
+        list_b.mark_submitted();
 
         gpu::CommandEncoder flush_enc;
         scene.device.advance_present_frame(++frame, flush_enc);
@@ -522,6 +524,7 @@ void test_inflight_pinned_bind_groups_never_evicted() {
     list_a.Close();
     gpu::CommandEncoder prelude_a;
     list_a.refresh_memory_bind_groups(prelude_a);
+    list_a.mark_submitted();
     gpu::CommandEncoder flush_after_a;
     scene.device.advance_present_frame(++frame, flush_after_a);
     CHECK(scene.device.bind_group_budget_stats().pinned == 0);
@@ -666,6 +669,7 @@ void run_multithreaded_recording_round() {
                 list.Close();
                 gpu::CommandEncoder prelude;
                 list.refresh_memory_bind_groups(prelude);
+                list.mark_submitted();
             }
         });
     }
@@ -775,6 +779,52 @@ void test_shared_bind_group_create_defers_without_shared_lock() {
 
 }  // namespace
 
+// #2419: ExecuteCommandLists refreshes a list (append_submission) before it takes the submit lock.
+// A deferred DestroyResource of one of its bind groups that another thread's advance_present_frame
+// flushes in between reaches the stream ahead of the list's SetBindGroup2 ("unknown bind group").
+// The list holds its groups back from those flushes until mark_submitted(), also when re-executed.
+void test_refreshed_list_pins_groups_until_submitted() {
+    for (const bool device_shared : {false, true}) {
+        BudgetScene scene(/*cap=*/0, /*slots=*/4, device_shared);
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.begin_list(list);
+        scene.draw_slot(list, 0);
+        list.Close();
+        uint32_t bg = 0;
+        for (const Packet& pk : decode(enc)) {
+            if (pk.opcode == GpuOpcode::SetBindGroup2) {
+                bg = pod<GpuSetBindGroup2Payload>(pk).bind_group_id;
+            }
+        }
+        CHECK(bg != 0);
+        const auto destroys = [](const gpu::CommandEncoder& e, uint32_t id) {
+            size_t n = 0;
+            for (const Packet& pk : decode(e)) {
+                n += pk.opcode == GpuOpcode::DestroyResource && pod<GpuDestroyResourcePayload>(pk).id == id;
+            }
+            return n;
+        };
+        uint64_t frame = 0;
+        // The second execution runs the closed list again without a Reset.
+        for (int execution = 0; execution < 2; ++execution) {
+            gpu::CommandEncoder prelude;
+            list.refresh_memory_bind_groups(prelude);  // in flight: refreshed, not yet submitted
+            if (execution == 0) {
+                scene.device.defer_destroy_resource(bg);
+            }
+            gpu::CommandEncoder racing_flush;
+            scene.device.advance_present_frame(++frame, racing_flush);
+            CHECK(destroys(racing_flush, bg) == 0);
+            CHECK(scene.device.deferred_destroy_count() >= 1);
+            list.mark_submitted();
+        }
+        gpu::CommandEncoder last;
+        scene.device.advance_present_frame(++frame, last);
+        CHECK(destroys(last, bg) == 1);
+    }
+}
+
 int main() {
     test_env_value_parsing();
     test_lru_and_pin_semantics();
@@ -785,6 +835,7 @@ int main() {
     test_multithreaded_recording_safety();
     test_shared_bind_group_create_defers_without_shared_lock();
     test_enforce_backs_off_after_no_progress();
+    test_refreshed_list_pins_groups_until_submitted();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

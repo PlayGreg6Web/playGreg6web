@@ -3086,30 +3086,37 @@ void test_memory_backed_tables() {
     // Unchanged at execution: nothing to do. Changed: the recorded entries are rewritten in place.
     gpu::CommandEncoder prelude;
     CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    list.mark_submitted();
     bridge::constant_buffer_words(kCbVa + 0x100, 32, cb);
     memory.write(3, cb, sizeof(cb));
     const size_t before = enc.size();
     CHECK(list.refresh_memory_bind_groups(prelude) == 1);
+    list.mark_submitted();
     CHECK(enc.size() == before && prelude.size() == 0);
     uint32_t id2 = 0;
     e = last_bind_group_entry(enc, &id2);
     // Widened through to the end of the 4 KiB buffer (no reflected block size: the bytes that follow).
     CHECK(id2 == id && e.resource_id == kCb && e.offset == 0x100 && e.size == 4096 - 0x100);
     CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    list.mark_submitted();
     // #663: same words, but a relocation home was handed to another range: resolved again once.
     ++relocation_epoch;
     CHECK(list.refresh_memory_bind_groups(prelude) == 1);
+    list.mark_submitted();
     CHECK(homes_since == relocation_epoch - 1 && homes_asked.size() == 1 && homes_asked[0].first == kCb &&
           homes_asked[0].second == 0x100);
     CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    list.mark_submitted();
     // Another range's home was handed on, the group's own homes were not: nothing to rebuild.
     homes_moved = false;
     homes_asked.clear();
     ++relocation_epoch;
     CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    list.mark_submitted();
     CHECK(homes_asked.size() == 1 && homes_since == relocation_epoch - 1);
     homes_asked.clear();
     CHECK(list.refresh_memory_bind_groups(prelude) == 0);
+    list.mark_submitted();
     CHECK(homes_asked.empty());  // epoch unchanged: not asked
     homes_moved = true;
 
@@ -3117,6 +3124,7 @@ void test_memory_backed_tables() {
     const uint32_t link[8] = {9, 0, 0, 0, 0, 0, 0, 0};
     memory.write(3, link, sizeof(link));
     CHECK(list.refresh_memory_bind_groups(prelude) == 1);
+    list.mark_submitted();
     e = last_bind_group_entry(enc);
     CHECK(e.resource_id == 0 && memory.last_status == bridge::DecodeStatus::NotDescriptor);
 
@@ -3176,9 +3184,11 @@ void test_memory_backed_tables() {
     CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, shared_id}));  // slot 5, slot 6 (third draw: bound)
     gpu::CommandEncoder prelude3;
     CHECK(list3.refresh_memory_bind_groups(prelude3) == 0);
+    list3.mark_submitted();
     bridge::constant_buffer_words(kCbVa + 0x600, 16, cb);
     memory.write(6, cb, sizeof(cb));
     CHECK(list3.refresh_memory_bind_groups(prelude3) == 1);
+    list3.mark_submitted();
     CHECK(list3.stats().bind_groups_refresh_split == 1);
     uint32_t own_id = 0;
     e = last_bind_group_entry(prelude3, &own_id);
@@ -3192,6 +3202,7 @@ void test_memory_backed_tables() {
     memory.write(6, cb, sizeof(cb));
     gpu::CommandEncoder prelude4;
     CHECK(list3.refresh_memory_bind_groups(prelude4) == 1);
+    list3.mark_submitted();
     uint32_t again_id = 0;
     e = last_bind_group_entry(prelude4, &again_id);
     CHECK(again_id == own_id && e.offset == 0x700);
@@ -5217,6 +5228,7 @@ void test_unregister_texture_invalidates_cached_bind_groups() {
         {
             gpu::CommandEncoder unchanged;
             CHECK(list.refresh_memory_bind_groups(unchanged) == 0);
+            list.mark_submitted();
         }
 
         // Evict kTex1 and re-create a replacement kTex2 at the same GPU VA (descriptor words unchanged).
@@ -5227,6 +5239,7 @@ void test_unregister_texture_invalidates_cached_bind_groups() {
         // refresh_memory_bind_groups must detect the invalidation and patch the recorded bind group to kTex2.
         gpu::CommandEncoder prelude;
         CHECK(list.refresh_memory_bind_groups(prelude) == 1);
+        list.mark_submitted();
         CHECK(last_bind_group_entry(enc).resource_id == kTex2);
     }
 }
@@ -7393,6 +7406,7 @@ void test_deferred_create_preserved_when_resource_released_before_execute() {
         list.Close();
         gpu::CommandEncoder prelude;
         list.refresh_memory_bind_groups(prelude);
+        list.mark_submitted();
         device->submit(list_enc);
         device->present();
         {

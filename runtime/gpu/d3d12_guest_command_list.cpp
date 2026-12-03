@@ -13,6 +13,7 @@
 #include <unordered_set>
 
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/bind_group_trace.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
@@ -1989,6 +1990,13 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
             resolved[i]->append_submission(parts[i + 1], &state_diags);
         }
     }
+    if (gpu::bind_group_trace::enabled()) {
+        for (size_t i = 0; i < resolved.size(); ++i) {
+            gpu::bind_group_trace::check_execute({parts[i + 1].data(), parts[i + 1].size()},
+                                                 {resolved[i]->encoder().data(), resolved[i]->encoder().size()},
+                                                 resolved[i]->bridge_state().executions());
+        }
+    }
     write_batch.reset();
     // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.
     // A list's root-constant ring laps go with its first part, so a span split lands before both.
@@ -2006,6 +2014,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     }
     device.end_submission();  // after the submit: its texture writes are in the executor's stream
     for (CommandList* list : resolved) {
+        list->mark_submitted();
         list->apply_immediate_writes();
     }
     for (const d3d::StateDiagnostic& d : state_diags) {

@@ -1874,8 +1874,20 @@ class RenderStatePackets {
         this.processor._passCommands.push(this._acquireSetStencilReferenceCommand(sr.reference));
         return this._count(true);
       }
-      case V2_OPCODES.CREATE_BIND_GROUP2:
-        return this._count(this._createBindGroup(view, offset, payloadBytes));
+      case V2_OPCODES.CREATE_BIND_GROUP2: {
+        const ok = this._createBindGroup(view, offset, payloadBytes);
+        if (this.processor._bgTrace && payloadBytes >= 4) {
+          const id = view.getUint32(offset, true);
+          this.processor._bgTrace.noteCreate(
+            id,
+            ok,
+            this.processor.bindGroups.has(id),
+            this.processor,
+            ok ? null : this._packetError
+          );
+        }
+        return this._count(ok);
+      }
       case V2_OPCODES.SET_BIND_GROUP2:
         return this._count(this._setBindGroup(view, offset, payloadBytes));
       case V2_OPCODES.CREATE_SAMPLER2:

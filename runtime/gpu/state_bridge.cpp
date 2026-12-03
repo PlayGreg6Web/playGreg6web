@@ -7,6 +7,7 @@
 #include <cstring>
 #include <utility>
 
+#include "gpu/bind_group_trace.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -1203,6 +1204,7 @@ size_t StateBridgeDevice::enforce_bind_group_budget(CommandEncoder* immediate_en
 }
 
 size_t StateBridgeDevice::enforce_bind_group_budget_pass(size_t target_live, CommandEncoder* immediate_encoder) {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::BudgetPass);
     size_t total_evicted = 0;
 
     // Phase 1: in device-shared mode, drain unreferenced warm-pooled bind groups first (no bridge locks).
@@ -1405,6 +1407,7 @@ bool StateBridgeDevice::destroy_or_defer_resource(uint32_t resource_id, CommandE
     if (resource_id == 0) {
         return false;
     }
+    bind_group_trace::note_retire(resource_id);
     {
         std::lock_guard lock(retire_mutex_);
         if (frame_used_resources_.count(resource_id) != 0) {
@@ -1422,6 +1425,7 @@ void StateBridgeDevice::defer_destroy_resource(uint32_t resource_id) {
     if (resource_id == 0) {
         return;
     }
+    bind_group_trace::note_retire(resource_id);
     std::lock_guard lock(retire_mutex_);
     if (deferred_destroy_set_.insert(resource_id).second) {
         deferred_destroys_.push_back(resource_id);
@@ -5470,6 +5474,7 @@ void CommandListBridge::queue_invalidation(std::span<const uint32_t> resource_id
 }
 
 void CommandListBridge::drain_invalidations_locked() {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::BudgetDrained);
     const uint64_t epoch = pending_invalidation_epoch_.load(std::memory_order_acquire);
     if (epoch == seen_invalidation_epoch_) {
         return;
@@ -5719,14 +5724,23 @@ void CommandListBridge::collect_unexecuted_resources(std::unordered_set<uint32_t
     out->insert(recorded_resources_.begin(), recorded_resources_.end());
 }
 
-void CommandListBridge::mark_executed_and_pin_in_frame() {
+void CommandListBridge::pin_in_frame_until_submitted() {
     std::vector<uint32_t> snapshot;
     {
         std::lock_guard lock(recorded_mutex_);
-        executed_ = true;
+        // #2419: not executed until mark_submitted(). Set here, another thread's
+        // advance_present_frame between this refresh and the submit stopped pinning the list's
+        // groups and wrote their DestroyResource ahead of its packets ("unknown bind group").
+        // A re-executed list is in flight again too.
+        executed_ = false;
         snapshot.assign(recorded_resources_.begin(), recorded_resources_.end());
     }
     device_.note_resources_used(snapshot);
+}
+
+void CommandListBridge::mark_submitted() {
+    std::lock_guard lock(recorded_mutex_);
+    executed_ = true;
 }
 
 void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id) {
@@ -5776,7 +5790,9 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     // is finished here, so dropped bind groups are destroyed at the head of the new one (or
     // deferred past Present if still referenced in the current frame).
     clear_recorded_resources(false);
+    executions_ = 0;
     {
+        const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::EpochEvict);
         std::lock_guard lock(cache_mutex_);
         unpin_all_budget_bind_groups_locked();
         drain_invalidations_locked();
@@ -5811,6 +5827,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         memory_group_index_.clear();
         memory_filter_.clear();
         slot_traces_.clear();
+        const bind_group_trace::ReasonScope refresh_reason(bind_group_trace::Reason::RefreshOwned);
         if (device_.is_device_shared_mode()) {
             for (const uint32_t id : refresh_owned_ids_) {
                 if (release_bind_group_locked(id, true, &warm_evict_scratch_)) {
@@ -5889,6 +5906,7 @@ void CommandListBridge::Close() {
 }
 
 void CommandListBridge::Present() {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::Present);
     if (open_) {
         tracker_.flush_pending_clears();
         tracker_.end_render_pass();
@@ -7058,7 +7076,8 @@ void CommandListBridge::trace_slots_at_execute() {
 }
 
 uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) {
-    mark_executed_and_pin_in_frame();
+    ++executions_;
+    pin_in_frame_until_submitted();
     trace_slots_at_execute();
     const d3d::DescriptorSlotSource* source = device_.options().slot_source;
     if (source == nullptr) {
@@ -8119,7 +8138,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         if (device_.is_device_shared_mode()) {
                             device_.defer_destroy_resource(old_id);
                         } else {
-                            encoder_.destroy_resource(old_id);
+                            bind_group_trace::note_retire(old_id);
+                            bind_group_trace::note_retire(old_id);
+                        encoder_.destroy_resource(old_id);
                         }
                     }
                     ++stats_.bind_groups_resource_retired;
@@ -8165,6 +8186,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         if (device_.is_device_shared_mode()) {
                             device_.defer_destroy_resource(lookup.retired_gpu_id);
                         } else {
+                            bind_group_trace::note_retire(lookup.retired_gpu_id);
                             encoder_.destroy_resource(lookup.retired_gpu_id);
                         }
                     }
@@ -8193,6 +8215,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     if (device_.is_device_shared_mode()) {
                         device_.defer_destroy_resource(old_id);
                     } else {
+                        bind_group_trace::note_retire(old_id);
                         encoder_.destroy_resource(old_id);
                     }
                 }
@@ -8212,6 +8235,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     if (device_.is_device_shared_mode()) {
                         device_.defer_destroy_resource(old_id);
                     } else {
+                        bind_group_trace::note_retire(old_id);
                         encoder_.destroy_resource(old_id);
                     }
                 }

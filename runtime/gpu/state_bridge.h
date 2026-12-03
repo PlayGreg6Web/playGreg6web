@@ -1881,6 +1881,11 @@ public:
     // CreateBindGroup2 entries in place where the words changed. Packets it needs first (samplers)
     // go to `prelude`. Returns the number of bind groups rebuilt.
     uint32_t refresh_memory_bind_groups(CommandEncoder& prelude);
+    // ExecuteCommandLists, once this list's packets are in the submission stream: from here on its
+    // recorded bind groups and resources no longer hold back deferred destroys. Until then (from
+    // refresh_memory_bind_groups on) a flush on another thread keeps them: its DestroyResource would
+    // reach the stream before this list's SetBindGroup2 (#2419).
+    void mark_submitted();
 
     // Inspection.
     uint64_t diagnostics() const noexcept { return diagnostics_; }
@@ -1892,6 +1897,8 @@ public:
     // The root-constant ring laps this recording wrote into (ExecuteCommandLists splits the
     // executor's span between lists of different laps; gpu/ring_span_guard.h).
     const RingLapRange& ring_laps() const noexcept { return ring_laps_; }
+    // Times the recording has executed since its Reset (refresh_memory_bind_groups counts them).
+    uint32_t executions() const noexcept { return executions_; }
     // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
     const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
     // Bitmask of UnresolvedReasonKind values from the last bind call that moved null_bound_unresolved.
@@ -2069,7 +2076,7 @@ private:
     const CommandEncoder& encoder() const noexcept { return encoder_; }
     void clear_recorded_resources(bool executed);
     void collect_unexecuted_resources(std::unordered_set<uint32_t>* out) const;
-    void mark_executed_and_pin_in_frame();
+    void pin_in_frame_until_submitted();
     void note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id);
     void sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
                              CommandEncoder& target);
@@ -2342,6 +2349,7 @@ private:
     };
     std::array<std::array<RootConstantUpload, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_uploads_{};
     RingLapRange ring_laps_{};
+    uint32_t executions_ = 0;
 
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};

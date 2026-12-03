@@ -21,6 +21,7 @@
 #include <thread>
 #include <utility>
 
+#include "gpu/bind_group_trace.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "guest/audio_probes.h"
@@ -5015,6 +5016,10 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint(json, "xmem_ring_start_ms", n)) {
         config.xmem_ring_start_ms = n;
     }
+    const std::string_view bg_trace = json_value(json, "bind_group_trace");
+    if (bg_trace == "true" || bg_trace == "false") {
+        config.bind_group_trace = bg_trace == "true";
+    }
     const std::string_view ic = json_value(json, "indirect_call_cache");
     if (ic == "true" || ic == "false") {
         config.indirect_call_cache = ic == "true";
@@ -5495,6 +5500,10 @@ BootResult run_boot(const BootConfig& config) {
     }
     if (config.wait_profile_ms != 0) {
         os::win32::wait_profile_keep_windows(config.wait_profile_ms);
+    }
+    if (config.bind_group_trace) {
+        gpu::bind_group_trace::enable([](const std::string& line) { os::log(line); });
+        logf("[bg_trace_rt] recording");
     }
     if (config.xmem_ring_start_ms != UINT64_MAX) {
         os::xmem_ring::enable(config.xmem_ring_start_ms);

@@ -89,6 +89,7 @@ add_library(playgta6_core STATIC
     gpu/present_pacing.cpp
     gpu/texture_budget.cpp
     gpu/bind_group_budget.cpp
+    gpu/bind_group_trace.cpp
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
@@ -577,6 +578,9 @@ else()
     add_executable(test_bind_group_budget ../tests/test_bind_group_budget.cpp)
     target_link_libraries(test_bind_group_budget PRIVATE playgta6_core)
     add_test(NAME playgta6_bind_group_budget_tests COMMAND test_bind_group_budget)
+    add_executable(test_bind_group_trace ../tests/test_bind_group_trace.cpp)
+    target_link_libraries(test_bind_group_trace PRIVATE playgta6_core)
+    add_test(NAME playgta6_bind_group_trace_tests COMMAND test_bind_group_trace)
     add_executable(test_depth_twin ../tests/test_depth_twin.cpp)
     target_link_libraries(test_depth_twin PRIVATE playgta6_core)
     add_test(NAME playgta6_depth_twin_tests COMMAND test_depth_twin)

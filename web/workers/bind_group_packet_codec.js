@@ -1031,6 +1031,7 @@
         run() {},
       });
       handler.telemetry.unknownBindGroupErrors += 1;
+      if (handler.processor._bgTrace) handler.processor._bgTrace.noteUnknown(bindGroupId, handler.processor);
       const replayEvictions =
         handler.processor && typeof handler.processor._replayBindGroupEvictions === 'number'
           ? handler.processor._replayBindGroupEvictions

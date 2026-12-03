@@ -1572,6 +1572,7 @@
 
     const releaseLiveBindGroup = (id, stashTemplateIfNeeded, fromResourcePrune, prunedResId, prunedDepKind) => {
       const evictedBg = processor.bindGroups.get(id);
+      if (processor._bgTrace && evictedBg) processor._bgTrace.noteWorkerEvict(id, fromResourcePrune, processor);
       processor.bindGroups.delete(id);
       const rs = processor._getRenderStateExtension();
       if (rs) {
@@ -1735,6 +1736,7 @@
             ? meta.layoutId
             : budget.getEvictedLayoutId(bindGroupId);
         budget.recordRecreated(bindGroupId, layoutId, processor.frameCount);
+        if (processor._bgTrace) processor._bgTrace.noteRebuild(bindGroupId, true, processor);
         if (
           entry.payload &&
           entry.payload.byteLength >= 16 &&
@@ -1766,6 +1768,7 @@
       const rebuilt = rebuildBindGroupFromPrunedDescriptor(processor, rs, bindGroupId, template);
       if (rebuilt) {
         budget.recordRecreated(bindGroupId, template.layoutId, processor.frameCount);
+        if (processor._bgTrace) processor._bgTrace.noteRebuild(bindGroupId, true, processor);
         if (typeof budget.recordDependenciesFromDescriptor === 'function') {
           budget.recordDependenciesFromDescriptor(
             bindGroupId,
@@ -1779,6 +1782,7 @@
     }
 
     budget.forgetEvicted(bindGroupId);
+    if (processor._bgTrace) processor._bgTrace.noteRebuild(bindGroupId, false, processor);
     return false;
   }
 

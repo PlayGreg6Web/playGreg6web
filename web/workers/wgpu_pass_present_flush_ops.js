@@ -872,6 +872,7 @@
         const presentTs = processor._getNowMs();
         processor.frameCount += 1;
         processor._presentCount += 1;
+        if (processor._bgTrace) processor._bgTrace.noteFrame(processor);
         const curWidth =
           (swapchainTexture &&
             typeof swapchainTexture.width === 'number' &&

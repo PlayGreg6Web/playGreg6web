@@ -485,6 +485,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "present_frame_waits",
         "audio_endpoint",
         "indirect_call_cache",
+        "bind_group_trace",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
@@ -9506,6 +9507,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "submits (N dispatches each, default 8); a device loss logs the unfinished ones as [gpu_breadcrumbs] (#2419)",
     )
     p.add_argument(
+        "--bg-trace",
+        action="store_true",
+        help="opt-in bind-group id lifecycle trace (?bgTrace=1, web/workers/bind_group_lifecycle_trace.js): "
+        "classifies SetBindGroup2 of unknown ids as [bg_trace] lines; pair with --boot-options "
+        "'{\"bind_group_trace\": true}' for the runtime side ([bg_trace_rt]) (#2419)",
+    )
+    p.add_argument(
         "--quiet-server",
         action="store_true",
         help="pass --quiet to server/serve_local.py to suppress per-request access logs during long captures",
@@ -9680,6 +9688,8 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("lazyPso", "1")]
     if args.gpu_breadcrumbs is not None:
         pipeline_warm_query = [*pipeline_warm_query, ("gpuBreadcrumbs", str(max(1, args.gpu_breadcrumbs)))]
+    if args.bg_trace:
+        pipeline_warm_query = [*pipeline_warm_query, ("bgTrace", "1")]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),

@@ -456,6 +456,8 @@ public:
     // Immediate value writes recorded by Xbox slots 71 / 74, applied to guest memory in order when
     // the list is executed (work completes at submission in this runtime, as fences do).
     void apply_immediate_writes();
+    // Its packets are in the submission stream (bridge::CommandListBridge::mark_submitted).
+    void mark_submitted() { bridge_.mark_submitted(); }
     size_t immediate_write_count() const { return immediate_writes_.size(); }
     // G66: numbers this list's read-back packets for one execution (ReadbackGate::issue) and patches
     // the numbers into the recorded payloads. Runs before the list's packets are submitted.
