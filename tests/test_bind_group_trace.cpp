@@ -77,17 +77,28 @@ void test_retired_sets_by_reason_and_reexecution() {
     CHECK(s.retired_sets_by_reason[static_cast<size_t>(trace::Reason::BudgetPass)] == 1);
     CHECK(s.retired_sets_by_reason[static_cast<size_t>(trace::Reason::EpochEvict)] == 1);
     CHECK(s.retired_sets_reexec == 0);
-    CHECK(lines.size() == 1);  // both first hits in one log call
+    CHECK(s.emitted_sets == 0);  // retired, but no DestroyResource written yet: still alive
+    CHECK(lines.empty());        // only sets of destroyed ids are logged
+
+    trace::note_destroy_emitted(10);
+    trace::note_destroy_emitted(99);  // never retired: ignored
+    trace::check_execute({}, bytes(list), 1);
+    s = trace::stats();
+    CHECK(s.emitted_sets == 1);
+    CHECK(s.emitted_sets_by_reason[static_cast<size_t>(trace::Reason::BudgetPass)] == 1);
+    CHECK(lines.size() == 1);
     CHECK(lines[0].find("\"retired_set\":10,\"reason\":\"budget_pass\"") != std::string::npos);
 
     // The same closed list executed again: counted as a re-execution.
     trace::check_execute({}, bytes(list), 2);
     s = trace::stats();
     CHECK(s.reexecutes == 1);
+    CHECK(s.executes == 3);
     CHECK(s.retired_sets_reexec == 2);
     CHECK(s.retired_sets_reexec_by_reason[static_cast<size_t>(trace::Reason::BudgetPass)] == 1);
     CHECK(trace::summary_json().find("\"reexec_by_reason\":{\"budget_pass\":1,\"epoch_evict\":1}") !=
           std::string::npos);
+    CHECK(trace::summary_json().find("\"emitted_by_reason\":{\"budget_pass\":2}") != std::string::npos);
     trace::disable();
 }
 

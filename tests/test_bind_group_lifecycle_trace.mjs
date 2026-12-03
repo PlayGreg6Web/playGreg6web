@@ -83,12 +83,37 @@ test('the id map stays bounded', () => {
   assert.ok(t.summary().trimmedIds > 0);
 });
 
-test('noteFrame logs a summary every N frames', () => {
+test('noteFrame logs a summary every N frames or every M ms', () => {
   const lines = [];
-  const t = new BindGroupLifecycleTrace({ log: (l) => lines.push(l), summaryEveryFrames: 10, logUnknown: 0 });
+  let now = 0;
+  const t = new BindGroupLifecycleTrace({
+    log: (l) => lines.push(l),
+    summaryEveryFrames: 10,
+    summaryEveryMs: 1000,
+    now: () => now,
+    logUnknown: 0,
+  });
   const p = { frameCount: 0 };
   t.noteCreate(1, true, true, p);
   for (p.frameCount = 1; p.frameCount <= 25; p.frameCount += 1) t.noteFrame(p);
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^\[bg_trace\] \{"summary":/);
+  // A slow frame rate still gets a summary once the wall-time interval passed.
+  now = 1500;
+  p.frameCount = 26;
+  t.noteFrame(p);
+  assert.equal(lines.length, 3);
+});
+
+test('the summary names the ids hit most', () => {
+  const t = makeTrace([]);
+  const p = { frameCount: 1 };
+  t.noteCreate(5, true, true, p);
+  t.noteDestroy(5, p);
+  for (let i = 0; i < 3; i += 1) t.noteUnknown(5, p);
+  t.noteUnknown(9, p);
+  assert.deepEqual(t.summary().topUnknownIds, [
+    { id: 5, sets: 3, cause: 'destroyed' },
+    { id: 9, sets: 1, cause: 'not_created_yet' },
+  ]);
 });

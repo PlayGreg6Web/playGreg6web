@@ -27,6 +27,11 @@ enum class Reason : uint8_t {
     EpochEvict,       // CommandListBridge::Reset: per-list cache end_epoch
     RefreshOwned,     // CommandListBridge::Reset: groups the execute-time refresh created
     Present,          // CommandListBridge::Present
+    Invalidate,       // StateBridgeDevice::unregister_resources: groups binding a released resource
+    TextureReplaced,  // StateBridgeDevice::register_texture with a new description
+    ListDestroyed,    // ~CommandListBridge
+    SharedDuplicate,  // create_or_acquire_shared_bind_group lost the publish race
+    BindRebuild,      // CommandListBridge::apply_bind_groups: a cached group rebuilt or replaced while recording
     Count,
 };
 
@@ -58,8 +63,11 @@ private:
 };
 
 // The bridge decided to destroy `id` (any resource id; only bind-group ids are ever looked up).
-// The first reason sticks until note_create(id).
+// The first reason sticks until a CreateBindGroup2 for the id is seen.
 void note_retire(uint32_t id);
+// The DestroyResource for `id` was written to an encoder (immediately or by a deferred flush): a later
+// set of the id is an unknown bind group on the worker, not just a group retired but still alive.
+void note_destroy_emitted(uint32_t id);
 
 // One executed command list: its prelude (deferred copies, execute-time bind group refresh) and its
 // recorded stream. `executions` = times the list has executed since its Reset, this one included.
@@ -72,6 +80,8 @@ struct Stats {
     uint64_t sets_checked = 0;
     uint64_t retired_sets = 0;         // SetBindGroup2 of a retired id
     uint64_t retired_sets_reexec = 0;  // ... in a re-executed list
+    uint64_t emitted_sets = 0;         // ... whose DestroyResource was already written
+    uint64_t emitted_sets_by_reason[static_cast<size_t>(Reason::Count)] = {};
     uint64_t retired_sets_by_reason[static_cast<size_t>(Reason::Count)] = {};
     uint64_t retired_sets_reexec_by_reason[static_cast<size_t>(Reason::Count)] = {};
     uint64_t tracked_ids = 0;

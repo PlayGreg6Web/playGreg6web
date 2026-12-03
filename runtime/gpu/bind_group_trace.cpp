@@ -19,6 +19,7 @@ constexpr uint32_t kLogFirstHits = 16;
 
 struct Retired {
     Reason reason = Reason::Other;
+    bool emitted = false;      // its DestroyResource is written
     uint64_t execute_seq = 0;  // executes counted when the id was retired
 };
 
@@ -88,6 +89,8 @@ std::string summary_json_locked(const State& s) {
     append_reason_counts(out, st.retired_sets_by_reason);
     out += ",\"reexec_by_reason\":";
     append_reason_counts(out, st.retired_sets_reexec_by_reason);
+    out += ",\"emitted_sets\":" + std::to_string(st.emitted_sets) + ",\"emitted_by_reason\":";
+    append_reason_counts(out, st.emitted_sets_by_reason);
     out += ",\"tracked_ids\":" + std::to_string(s.retired.size()) + '}';
     return out;
 }
@@ -102,6 +105,11 @@ const char* reason_name(Reason r) noexcept {
     case Reason::EpochEvict: return "epoch_evict";
     case Reason::RefreshOwned: return "refresh_owned";
     case Reason::Present: return "present";
+    case Reason::Invalidate: return "invalidate";
+    case Reason::TextureReplaced: return "texture_replaced";
+    case Reason::ListDestroyed: return "list_destroyed";
+    case Reason::SharedDuplicate: return "shared_duplicate";
+    case Reason::BindRebuild: return "bind_rebuild";
     case Reason::Count: break;
     }
     return "?";
@@ -148,8 +156,19 @@ void note_retire(uint32_t id) {
     if (s.retired.size() >= kMaxTrackedIds) {
         s.retired.clear();  // bounded; a cleared id only goes unclassified
     }
-    if (s.retired.try_emplace(id, Retired{t_reason, s.stats.executes}).second) {
+    if (s.retired.try_emplace(id, Retired{t_reason, false, s.stats.executes}).second) {
         ++s.stats.retired;
+    }
+}
+
+void note_destroy_emitted(uint32_t id) {
+    if (!enabled() || id == 0) {
+        return;
+    }
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (const auto it = s.retired.find(id); it != s.retired.end()) {
+        it->second.emitted = true;
     }
 }
 
@@ -195,7 +214,11 @@ void check_execute(std::span<const uint8_t> prelude, std::span<const uint8_t> li
                 ++st.retired_sets_reexec;
                 ++st.retired_sets_reexec_by_reason[r];
             }
-            if (s.log && s.logged_hits < kLogFirstHits) {
+            if (it->second.emitted) {
+                ++st.emitted_sets;
+                ++st.emitted_sets_by_reason[r];
+            }
+            if (s.log && s.logged_hits < kLogFirstHits && it->second.emitted) {
                 ++s.logged_hits;
                 line += "[bg_trace_rt] {\"retired_set\":" + std::to_string(id) + ",\"reason\":\"" +
                         reason_name(it->second.reason) + "\",\"executions\":" + std::to_string(executions) +

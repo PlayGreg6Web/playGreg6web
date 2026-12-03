@@ -642,6 +642,7 @@ StateBridgeDevice::~StateBridgeDevice() {
 }
 
 void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo& info) {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::TextureReplaced);
     bool replaced = false;
     uint32_t kept_floor = 0;
     uint32_t kept_offset = 0;
@@ -767,6 +768,7 @@ void StateBridgeDevice::unregister_resource(uint32_t resource_id) {
 }
 
 void StateBridgeDevice::unregister_resources(std::span<const uint32_t> resource_ids) {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::Invalidate);
     std::vector<uint32_t> invalidated_resources;
     std::vector<uint32_t> invalidated_views;
     invalidated_resources.reserve(resource_ids.size());
@@ -1059,6 +1061,7 @@ uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content
         // Another thread published the same content meanwhile: use its group and drop ours (the
         // DestroyResource also drops a create that is still deferred), outside shared_bg_mutex_.
         lock.unlock();
+        const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::SharedDuplicate);
         defer_destroy_resource(header.id);
         if (out_shared != nullptr) {
             *out_shared = true;
@@ -1417,6 +1420,7 @@ bool StateBridgeDevice::destroy_or_defer_resource(uint32_t resource_id, CommandE
             return true;
         }
     }
+    bind_group_trace::note_destroy_emitted(resource_id);
     encoder.destroy_resource(resource_id);
     return false;
 }
@@ -1447,6 +1451,7 @@ bool StateBridgeDevice::take_deferred_destroy(uint32_t resource_id, CommandEncod
         }
     }
     if (found) {
+        bind_group_trace::note_destroy_emitted(resource_id);
         encoder.destroy_resource(resource_id);
     }
     return found;
@@ -1497,6 +1502,7 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
         }
     }
     for (const uint32_t id : to_destroy) {
+        bind_group_trace::note_destroy_emitted(id);
         encoder.destroy_resource(id);
     }
     return to_destroy.size();
@@ -5293,6 +5299,7 @@ CommandListBridge::CommandListBridge(StateBridgeDevice& device, CommandEncoder& 
 }
 
 CommandListBridge::~CommandListBridge() {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::ListDestroyed);
     // A released list takes its cached WebGPU bind groups with it: without this every list the
     // title creates and releases left its bind groups alive on the host for the rest of the run.
     // Deferred, because a group may still be referenced by a recording submitted this frame.
@@ -8076,6 +8083,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                                           const StateBridgeDevice::SharedBindGroupPlans& shared_plans,
                                           std::vector<BoundGroup>* bound,
                                           bool track_usage) {
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::BindRebuild);
     const std::vector<d3d::BindGroupPlan>& plans = *shared_plans;
     std::unique_lock cache_lock(cache_mutex_);
     drain_invalidations_locked();
@@ -8140,6 +8148,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         } else {
                             bind_group_trace::note_retire(old_id);
                             bind_group_trace::note_retire(old_id);
+                        bind_group_trace::note_destroy_emitted(old_id);
                         encoder_.destroy_resource(old_id);
                         }
                     }
@@ -8187,6 +8196,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                             device_.defer_destroy_resource(lookup.retired_gpu_id);
                         } else {
                             bind_group_trace::note_retire(lookup.retired_gpu_id);
+                            bind_group_trace::note_destroy_emitted(lookup.retired_gpu_id);
                             encoder_.destroy_resource(lookup.retired_gpu_id);
                         }
                     }
@@ -8216,6 +8226,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         device_.defer_destroy_resource(old_id);
                     } else {
                         bind_group_trace::note_retire(old_id);
+                        bind_group_trace::note_destroy_emitted(old_id);
                         encoder_.destroy_resource(old_id);
                     }
                 }
@@ -8236,6 +8247,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         device_.defer_destroy_resource(old_id);
                     } else {
                         bind_group_trace::note_retire(old_id);
+                        bind_group_trace::note_destroy_emitted(old_id);
                         encoder_.destroy_resource(old_id);
                     }
                 }

@@ -52,6 +52,10 @@
   const DEFAULT_MAX_IDS = 262144;
   const DEFAULT_LOG_UNKNOWN = 16;
   const DEFAULT_SUMMARY_EVERY_FRAMES = 600;
+  // Also on wall time: at world load the title presents ~1 frame/s.
+  const DEFAULT_SUMMARY_EVERY_MS = 30000;
+  const MAX_UNKNOWN_IDS = 4096;
+  const TOP_UNKNOWN_IDS = 8;
   const MAX_CREATE_FAIL_REASONS = 32;
 
   function isEnabled(value) {
@@ -77,7 +81,11 @@
       this.summaryEveryFrames = Number.isInteger(options.summaryEveryFrames)
         ? options.summaryEveryFrames
         : DEFAULT_SUMMARY_EVERY_FRAMES;
+      this.summaryEveryMs = Number.isInteger(options.summaryEveryMs) ? options.summaryEveryMs : DEFAULT_SUMMARY_EVERY_MS;
+      this._now = typeof options.now === 'function' ? options.now : () => Date.now();
       this._log = typeof options.log === 'function' ? options.log : null;
+      // id -> unknown sets, for the ids sets hit most (bounded).
+      this._unknownIds = new Map();
       // id -> { cause event (last create/destroy/evict), its frame, history [ev, frame, ...], unknown sets }
       this._ids = new Map();
       this.maxCreatedId = 0;
@@ -92,6 +100,7 @@
       this.trimmed = 0;
       this._logged = 0;
       this._lastSummaryFrame = 0;
+      this._lastSummaryMs = this._now();
     }
 
     _state(id, create) {
@@ -200,18 +209,28 @@
         }
       }
       s.unknown += 1;
+      if (this._unknownIds.has(id) || this._unknownIds.size < MAX_UNKNOWN_IDS) {
+        this._unknownIds.set(id, (this._unknownIds.get(id) || 0) + 1);
+      }
       s.history.push(EV.SET_UNKNOWN, frame);
       if (s.history.length > HISTORY * 2) s.history.splice(0, 2);
       this.unknownByCause[cause] = (this.unknownByCause[cause] || 0) + 1;
       return cause;
     }
 
-    /** Called once per presented frame; logs the summary every `summaryEveryFrames`. */
+    /** Called once per presented frame; logs the summary every `summaryEveryFrames` or `summaryEveryMs`. */
     noteFrame(processor) {
       if (this.summaryEveryFrames <= 0) return;
       const frame = frameOf(processor);
-      if (frame - this._lastSummaryFrame < this.summaryEveryFrames) return;
+      const now = this._now();
+      if (
+        frame - this._lastSummaryFrame < this.summaryEveryFrames &&
+        (this.summaryEveryMs <= 0 || now - this._lastSummaryMs < this.summaryEveryMs)
+      ) {
+        return;
+      }
       this._lastSummaryFrame = frame;
+      this._lastSummaryMs = now;
       if (this.unknownSets > 0 || this.events[EV.CREATE_OK] > 0) this._emit({ summary: this.summary(), frame });
     }
 
@@ -227,6 +246,16 @@
         this.createFailReasons[key] = 0;
       }
       this.createFailReasons[key] += 1;
+    }
+
+    _topUnknownIds() {
+      const top = [];
+      for (const [id, sets] of this._unknownIds) top.push([id, sets]);
+      top.sort((a, b) => b[1] - a[1]);
+      return top.slice(0, TOP_UNKNOWN_IDS).map(([id, sets]) => {
+        const s = this._ids.get(id);
+        return { id, sets, cause: s ? s.cause : null };
+      });
     }
 
     _historyNames(s) {
@@ -245,6 +274,7 @@
         destroyedSetDelayFrames: { ...this.destroyedSetDelay },
         createdAfterUnknown: this.createdAfterUnknown,
         createFailReasons: { ...this.createFailReasons },
+        topUnknownIds: this._topUnknownIds(),
         maxCreatedId: this.maxCreatedId,
         trackedIds: this._ids.size,
         trimmedIds: this.trimmed,
