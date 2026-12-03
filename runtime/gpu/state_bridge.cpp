@@ -1164,13 +1164,43 @@ size_t StateBridgeDevice::evict_warm_shared_bind_groups(size_t max_count, std::v
     return dropped;
 }
 
-size_t StateBridgeDevice::enforce_bind_group_budget(CommandEncoder* immediate_encoder) {
+size_t StateBridgeDevice::enforce_bind_group_budget(CommandEncoder* immediate_encoder, bool force) {
     const size_t lim = bind_group_budget_.limit();
     if (lim == 0 || bind_group_budget_.live() <= lim) {
         return 0;
     }
     const size_t headroom = std::min<size_t>(lim / 16u, 256u);
-    const size_t target_live = lim - headroom;
+    // #2419: every recording thread that saw live > lim used to collect candidates, queue on
+    // bridges_mutex_, and then walk every bridge with candidates the first pass had already evicted,
+    // holding the lock nearly full time while the frame's recording threads waited on it.
+    if (!force) {
+        const size_t retry_live = enforce_retry_live_.load(std::memory_order_relaxed);
+        if (retry_live != 0 && bind_group_budget_.live() < retry_live) {
+            enforce_skipped_backoff_.fetch_add(1u, std::memory_order_relaxed);
+            return 0;
+        }
+    }
+    std::unique_lock single(enforce_mutex_, std::try_to_lock);
+    if (!single.owns_lock()) {
+        enforce_skipped_busy_.fetch_add(1u, std::memory_order_relaxed);
+        return 0;
+    }
+    if (bind_group_budget_.live() <= lim) {
+        return 0;  // a pass finished while this caller got here
+    }
+    enforce_passes_.fetch_add(1u, std::memory_order_relaxed);
+    const size_t evicted = enforce_bind_group_budget_pass(lim - headroom, immediate_encoder);
+    const size_t live_after = bind_group_budget_.live();
+    if (live_after > lim) {
+        enforce_no_progress_.fetch_add(1u, std::memory_order_relaxed);
+        enforce_retry_live_.store(live_after + std::max<size_t>(headroom, 1u), std::memory_order_relaxed);
+    } else {
+        enforce_retry_live_.store(0, std::memory_order_relaxed);
+    }
+    return evicted;
+}
+
+size_t StateBridgeDevice::enforce_bind_group_budget_pass(size_t target_live, CommandEncoder* immediate_encoder) {
     size_t total_evicted = 0;
 
     // Phase 1: in device-shared mode, drain unreferenced warm-pooled bind groups first (no bridge locks).
@@ -1487,7 +1517,7 @@ bool StateBridgeDevice::advance_present_frame(uint64_t present_count, CommandEnc
         }
     }
     if (bind_group_budget_.over_limit()) {
-        enforce_bind_group_budget(nullptr);
+        enforce_bind_group_budget(nullptr, /*force=*/true);  // the lists just unpinned: new candidates
     }
     flush_deferred_destroys_impl(encoder, true);
     return true;
@@ -5723,8 +5753,8 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         }
         warm_evict_scratch_.clear();
     }
-    if (device_.bind_group_budget().over_limit()) {
-        device_.enforce_bind_group_budget(device_.is_device_shared_mode() ? nullptr : &encoder_);
+    if (device_.bind_group_budget().over_limit()) {  // this list just unpinned: new candidates
+        device_.enforce_bind_group_budget(device_.is_device_shared_mode() ? nullptr : &encoder_, /*force=*/true);
     }
     tracker_.reset();
     root_args_.reset();
@@ -5793,7 +5823,7 @@ void CommandListBridge::Present() {
     }
     clear_recorded_resources(true);
     if (device_.bind_group_budget().over_limit()) {
-        device_.enforce_bind_group_budget(nullptr);
+        device_.enforce_bind_group_budget(nullptr, /*force=*/true);
     }
     device_.present(encoder_);
 }

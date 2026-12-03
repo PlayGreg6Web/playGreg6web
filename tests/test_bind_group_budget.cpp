@@ -690,6 +690,45 @@ void test_multithreaded_recording_safety() {
     }
 }
 
+// #2419: over the cap with nothing evictable (every group pinned by an open list), each new bind group
+// used to start another full pass over every bridge. A pass that makes no progress now backs off until
+// `headroom` (cap / 16) more groups are live; a forced pass at a present boundary still runs.
+void test_enforce_backs_off_after_no_progress() {
+    constexpr size_t kCap = 64;
+    constexpr uint32_t kDraws = 160;
+    constexpr size_t kHeadroom = kCap / 16u;
+    BudgetScene scene(kCap, kDraws, /*device_shared=*/false);
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.begin_list(list);
+    for (uint32_t i = 0; i < kDraws; ++i) {
+        scene.draw_slot(list, i);
+    }
+    CHECK(scene.device.bind_group_budget_stats().live == kDraws);
+    CHECK(scene.device.bind_group_budget_stats().pinned == kDraws);
+
+    const auto s = scene.device.bind_group_enforce_stats();
+    const uint64_t over_cap_creates = kDraws - kCap;
+    CHECK(s.passes >= 1);
+    CHECK(s.passes <= over_cap_creates / kHeadroom + 1);  // was one pass per create over the cap
+    CHECK(s.no_progress == s.passes);
+    CHECK(s.passes + s.skipped_backoff == over_cap_creates);
+    CHECK(s.skipped_busy == 0);
+
+    // Not forced and still backed off: no pass.
+    CHECK(scene.device.enforce_bind_group_budget(nullptr) == 0);
+    CHECK(scene.device.bind_group_enforce_stats().passes == s.passes);
+
+    // A forced pass (present / Reset boundary) runs despite the back-off.
+    CHECK(scene.device.enforce_bind_group_budget(nullptr, /*force=*/true) == 0);
+    CHECK(scene.device.bind_group_enforce_stats().passes == s.passes + 1);
+
+    // Reset unpins the list (and forces its own pass): back under the cap.
+    list.Reset();
+    CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+    CHECK(scene.device.bind_group_budget_stats().live <= kCap);
+}
+
 // #2419: defer_device_object takes the guest Device's submit_mutex_, which is held while waiting for
 // the texture LRU lock, whose holder waits for bridges_mutex_, whose holder (enforce_bind_group_budget)
 // waits for shared_bg_mutex_. Creating a device-shared bind group must therefore not hold
@@ -745,6 +784,7 @@ int main() {
     test_resource_destroy_reset_and_shutdown_cleanup();
     test_multithreaded_recording_safety();
     test_shared_bind_group_create_defers_without_shared_lock();
+    test_enforce_backs_off_after_no_progress();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

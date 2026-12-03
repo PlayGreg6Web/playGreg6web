@@ -1096,7 +1096,21 @@ public:
     gpu::BindGroupBudgetStats bind_group_budget_stats() const { return bind_group_budget_.stats(); }
     // Enforces the global cap across warm shared pools and all attached CommandListBridges.
     // Never evicts pinned/in-flight bind groups. Caller must NOT hold any bridge's cache_mutex_.
-    size_t enforce_bind_group_budget(CommandEncoder* immediate_encoder = nullptr);
+    // One pass at a time (#2419): a caller that finds a pass running returns 0 instead of queueing
+    // behind it with stale candidates. A pass that leaves the budget over its cap backs off until
+    // `headroom` more groups are live, unless `force` (present boundaries, where lists unpin).
+    size_t enforce_bind_group_budget(CommandEncoder* immediate_encoder = nullptr, bool force = false);
+    struct BindGroupEnforceStats {
+        uint64_t passes = 0;           // passes that walked the bridges
+        uint64_t skipped_busy = 0;     // another thread's pass was running
+        uint64_t skipped_backoff = 0;  // the last pass made no progress and too few groups were added since
+        uint64_t no_progress = 0;      // passes that ended still over the cap
+    };
+    BindGroupEnforceStats bind_group_enforce_stats() const noexcept {
+        return {enforce_passes_.load(std::memory_order_relaxed), enforce_skipped_busy_.load(std::memory_order_relaxed),
+                enforce_skipped_backoff_.load(std::memory_order_relaxed),
+                enforce_no_progress_.load(std::memory_order_relaxed)};
+    }
 
 private:
     // Device-wide immutable shared bind group pool (active when share_bind_groups and
@@ -1114,6 +1128,7 @@ private:
     bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids,
                                    bool count_budget_evict = false);
     size_t evict_warm_shared_bind_groups(size_t max_count, std::vector<uint32_t>* evicted_ids);
+    size_t enforce_bind_group_budget_pass(size_t target_live, CommandEncoder* immediate_encoder);
     void invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
                                                      std::vector<uint32_t>* to_destroy);
     void erase_device_shared_group_locked(uint32_t id, bool was_evicted = false);
@@ -1482,6 +1497,14 @@ private:
 
     gpu::BindGroupBudget bind_group_budget_;
     std::atomic<uint64_t> next_budget_owner_id_{1};
+    // enforce_bind_group_budget: single-flight lock (taken before bridges_mutex_, never while holding
+    // it) and the live count below which a pass that made no progress is not retried (0: no backoff).
+    std::mutex enforce_mutex_;
+    std::atomic<size_t> enforce_retry_live_{0};
+    std::atomic<uint64_t> enforce_passes_{0};
+    std::atomic<uint64_t> enforce_skipped_busy_{0};
+    std::atomic<uint64_t> enforce_skipped_backoff_{0};
+    std::atomic<uint64_t> enforce_no_progress_{0};
 
     std::shared_ptr<BindGroupPlanCache> plan_cache_ = std::make_shared<BindGroupPlanCache>();
     std::shared_ptr<MeshDrawStateCache> mesh_draw_state_cache_ = std::make_shared<MeshDrawStateCache>();
