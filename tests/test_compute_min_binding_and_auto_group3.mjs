@@ -1407,7 +1407,7 @@ test('9. Real end-to-end integration with PassAliasResolver (buffer RO+RW & RW+R
   proc.destroy();
 });
 
-test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r32float depth twin in Float compute slot survive playgta6-pass-alias-bg-g0 rebuild', () => {
+test('10. Chrome Iter 11 end-to-end: uint dummy fallback, stencil-only r32float twin & r32float depth twin in Float compute slot survive playgta6-pass-alias-bg-g0 rebuild', () => {
   const { PassAliasResolver } = require('../web/workers/wgpu_pass_alias_resolver.js');
   const { TextureTwinManager } = require('../web/workers/wgpu_texture_twins.js');
   const gpu = createStrictMockWebGpu({
@@ -1435,9 +1435,16 @@ test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r
     }
   `;
 
-  // Format code 49 = depth32float-stencil8; viewAspectCode 2 = stencil-only, 0 = all (depth-only -> r32float twin)
+  // Format code 41 = rgba32uint (no float twin -> dummy rgba8unorm);
+  // Format code 49 = depth32float-stencil8; viewAspectCode 2 = stencil-only (-> r32float stencil twin), 0 = all (depth-only -> r32float depth twin)
   const stream = concat(
     createBufferPacket(960, 0x80 | 0x40 | 0x08 | 0x04, 1024),
+    createTexture2Packet(959, {
+      width: 128,
+      height: 128,
+      formatCode: 41, // rgba32uint
+      usage: 0x04 | 0x10 | 0x01,
+    }),
     createTexture2Packet(961, {
       width: 128,
       height: 128,
@@ -1451,16 +1458,22 @@ test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r
       { binding: 2, visibility: 4, type: 0, subtype: 1, minBindingSize: 16 }, // storage (writable)
     ]),
     createPipelineLayoutPacket(964, [963]),
-    // Bind group 965: Depth32FloatStencil8 with stencil-only (Uint) aspect in Float slot -> dummy rgba8unorm
+    // Bind group 965: rgba32uint (Uint, no float twin) in Float slot -> dummy rgba8unorm
     createBindGroup2Packet(965, 963, [
       { binding: 0, type: 0, id: 960, offset: 0, size: 64 },
-      { binding: 1, type: 1, id: 961, viewAspectCode: 2 },
+      { binding: 1, type: 1, id: 959 },
       { binding: 2, type: 0, id: 960, offset: 256, size: 512 },
     ]),
     // Bind group 966: Depth32FloatStencil8 with default aspect in Float slot -> r32float depth twin
     createBindGroup2Packet(966, 963, [
       { binding: 0, type: 0, id: 960, offset: 0, size: 64 },
       { binding: 1, type: 1, id: 961 },
+      { binding: 2, type: 0, id: 960, offset: 256, size: 512 },
+    ]),
+    // Bind group 968: Depth32FloatStencil8 with stencil-only aspect in Float slot -> r32float stencil twin
+    createBindGroup2Packet(968, 963, [
+      { binding: 0, type: 0, id: 960, offset: 0, size: 64 },
+      { binding: 1, type: 1, id: 961, viewAspectCode: 2 },
       { binding: 2, type: 0, id: 960, offset: 256, size: 512 },
     ]),
     createComputePipeline2Packet(967, 962, 964),
@@ -1471,6 +1484,9 @@ test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r
     dispatchComputePacket(1, 1, 1),
     // Dispatch 2: triggers PassAliasResolver rebuild on bind group 966 (r32float depth twin at binding 1)
     setBindGroup2Packet(0, 966),
+    dispatchComputePacket(1, 1, 1),
+    // Dispatch 3: triggers PassAliasResolver rebuild on bind group 968 (r32float stencil twin at binding 1)
+    setBindGroup2Packet(0, 968),
     dispatchComputePacket(1, 1, 1),
     packet(OPCODES.PRESENT)
   );
@@ -1487,8 +1503,8 @@ test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r
   assert.equal(dummySlot.isWritableTexture, false);
   assert.equal(dummySlot.texture, null);
   assert.equal(dummySlot.textureId, 0);
-  assert.equal(dummySlot.planeTextureId, 961, 'planeTextureId must stay intact for auto-layout remapping');
-  assert.equal(dummySlot.textureObj, proc.textures.get(961), 'textureObj must stay intact for auto-layout remapping');
+  assert.equal(dummySlot.planeTextureId, 959, 'planeTextureId must stay intact for auto-layout remapping');
+  assert.equal(dummySlot.textureObj, proc.textures.get(959), 'textureObj must stay intact for auto-layout remapping');
   assert.equal(dummySlot.boundResource.format, 'rgba8unorm');
 
   // Verify descriptor alias-tracking fields for depth twin entry (966)
@@ -1504,17 +1520,29 @@ test('10. Chrome Iter 11 end-to-end: Depth32FloatStencil8 stencil-only dummy & r
   assert.equal(twinSlot.textureObj, proc.textures.get(961));
   assert.equal(twinSlot.boundResource.format, 'r32float');
 
-  // Verify BOTH rebuilt playgta6-pass-alias-bg-g0 bind groups were created and preserved valid Float views!
+  // Verify descriptor alias-tracking fields for stencil-only twin entry (968)
+  const desc968 = handler.bindGroupDescriptors.get(968);
+  assert.ok(desc968);
+  const stencilTwinSlot = desc968.resources.find((r) => r.binding === 1);
+  assert.equal(stencilTwinSlot.isTwinView, true);
+  assert.equal(stencilTwinSlot.entryUsedDummy, false);
+  assert.equal(stencilTwinSlot.boundResource.format, 'r32float');
+  assert.notEqual(stencilTwinSlot.boundResource.texture, twinSlot.boundResource.texture);
+
+  // Verify ALL THREE rebuilt playgta6-pass-alias-bg-g0 bind groups preserved valid Float views!
   const aliasBgs = gpu.createdBindGroups.filter(
     (bg) => bg.desc && bg.desc.label === 'playgta6-pass-alias-bg-g0'
   );
-  assert.equal(aliasBgs.length, 2, 'PassAliasResolver must rebuild group 0 for both aliased dispatches');
+  assert.equal(aliasBgs.length, 3, 'PassAliasResolver must rebuild group 0 for all three aliased dispatches');
   const bg1Slot1 = aliasBgs[0].desc.entries.find((e) => e.binding === 1).resource;
   const bg2Slot1 = aliasBgs[1].desc.entries.find((e) => e.binding === 1).resource;
-  assert.equal(bg1Slot1, dummySlot.boundResource, 'rebuilt BG 1 must bind dummy rgba8unorm view, never raw Depth32FloatStencil8 Uint view');
+  const bg3Slot1 = aliasBgs[2].desc.entries.find((e) => e.binding === 1).resource;
+  assert.equal(bg1Slot1, dummySlot.boundResource, 'rebuilt BG 1 must bind dummy rgba8unorm view, never raw rgba32uint view');
   assert.equal(bg1Slot1.format, 'rgba8unorm');
   assert.equal(bg2Slot1, twinSlot.boundResource, 'rebuilt BG 2 must preserve r32float depth twin view verbatim');
   assert.equal(bg2Slot1.format, 'r32float');
+  assert.equal(bg3Slot1, stencilTwinSlot.boundResource, 'rebuilt BG 3 must preserve r32float stencil twin view verbatim');
+  assert.equal(bg3Slot1.format, 'r32float');
 
   handler.destroy();
   proc.destroy();

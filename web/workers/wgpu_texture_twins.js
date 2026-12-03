@@ -1,16 +1,15 @@
-// Lossless norm16 & depth texture twin manager for the browser WebGPU worker.
+// Lossless norm16, depth, r32uint bitcast, and stencil texture twin manager for the browser WebGPU worker.
 // 1:1 port of runtime/gpu/native_exec/native_executor.cpp (norm16_twin + depth_twin).
 //
 // In WebGPU, 16-bit normalized formats (r16unorm/rg16unorm/rgba16unorm/r16snorm/rg16snorm/rgba16snorm)
-// are always 'unfilterable-float' and depth formats (depth16unorm/depth24plus/depth24plus-stencil8/
-// depth32float/depth32float-stencil8) have sampleType 'depth'. When a shader pipeline expects
-// sampleType: 'float' (filtering sampler), binding the raw texture causes a fatal WebGPU validation
-// error. Rather than substituting a blank dummy texture (which loses real 3D BRDF LUTs, heightfields,
-// shadows, and depth buffers), TextureTwinManager lazily maintains a same-extent filterable float
-// twin texture refreshed via fullscreen textureLoad render passes before passes that follow writes.
-// The reverse case also gets a twin: an r32float texture (D3D R32_TYPELESS depth viewed as an
-// R32_FLOAT SRV) bound to a sampleType 'depth' slot gets a depth32float twin written through
-// frag_depth (lossless for the [0,1] depth range; same as state_bridge.cpp depth_twin_out_wgsl).
+// are always 'unfilterable-float', depth formats have sampleType 'depth', and r32uint/stencil8 have
+// sampleType 'uint'. When a shader pipeline expects sampleType: 'float' (filtering sampler), binding the
+// raw texture causes a fatal WebGPU validation error. Rather than substituting a blank dummy texture
+// (which loses real 3D BRDF LUTs, heightfields, shadows, depth/stencil buffers, and R32_TYPELESS float
+// bitcast views), TextureTwinManager lazily maintains a same-extent filterable float twin texture
+// refreshed via fullscreen textureLoad render passes before passes that follow writes.
+// The reverse case also gets a twin: an r32float or r16unorm texture bound to a sampleType 'depth' slot
+// gets a depth32float twin written through frag_depth (lossless for the [0,1] depth range).
 //
 // Dual Browser classic Web Worker (importScripts + globalThis.PlayGta6WgpuTextureTwins,
 // idempotent double-load safe) and Node.js CommonJS (module.exports) compatible.
@@ -63,11 +62,52 @@
 
   const CLEAR_VALUE_ZERO = Object.freeze({ r: 0, g: 0, b: 0, a: 0 });
 
-  // r32float -> depth32float twin for sampleType 'depth' bindings.
+  // r32float / r16unorm -> depth32float twin for sampleType 'depth' bindings.
   const FLOAT_DEPTH_SOURCE_FORMAT = 'r32float';
   const FLOAT_DEPTH_TWIN_FORMAT = 'depth32float';
+  // r32uint -> r32float (or r16float) 2D/3D bitcast twin for sampleType 'float' bindings (#2419).
+  const UINT32_FLOAT_SOURCE_FORMAT = 'r32uint';
+  // stencil8 (or combined depth-stencil stencil-only view) -> r32float (or r16float) twin.
+  const STENCIL_FLOAT_SOURCE_FORMAT = 'stencil8';
+  const COMBINED_DEPTH_STENCIL_FORMATS = Object.freeze(
+    new Set(['depth24plus-stencil8', 'depth32float-stencil8'])
+  );
 
   // Exact WGSL copy shaders matching runtime/gpu/native_exec/{layout_model.h,native_executor.cpp}.
+  const UINT32_TO_FLOAT_COPY_WGSL =
+    '@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n' +
+    '  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n' +
+    '  return vec4f(p[i], 0.0, 1.0);\n' +
+    '}\n' +
+    '@group(0) @binding(0) var src: texture_2d<u32>;\n' +
+    '@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) f32 {\n' +
+    '  let u = textureLoad(src, vec2i(pos.xy), 0).x;\n' +
+    '  return bitcast<f32>(u);\n' +
+    '}\n';
+
+  const UINT32_TO_FLOAT_COPY_3D_WGSL =
+    'struct VO { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice: u32 };\n' +
+    '@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) s: u32) -> VO {\n' +
+    '  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n' +
+    '  var o: VO; o.pos = vec4f(p[i], 0.0, 1.0); o.slice = s; return o;\n' +
+    '}\n' +
+    '@group(0) @binding(0) var src: texture_3d<u32>;\n' +
+    '@fragment fn fs(v: VO) -> @location(0) f32 {\n' +
+    '  let u = textureLoad(src, vec3i(vec2i(v.pos.xy), i32(v.slice)), 0).x;\n' +
+    '  return bitcast<f32>(u);\n' +
+    '}\n';
+
+  const STENCIL_TO_FLOAT_COPY_WGSL =
+    '@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n' +
+    '  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n' +
+    '  return vec4f(p[i], 0.0, 1.0);\n' +
+    '}\n' +
+    '@group(0) @binding(0) var src: texture_2d<u32>;\n' +
+    '@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) f32 {\n' +
+    '  let u = textureLoad(src, vec2i(pos.xy), 0).x;\n' +
+    '  return f32(u);\n' +
+    '}\n';
+
   const DEPTH_COPY_WGSL =
     '@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n' +
     '  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n' +
@@ -138,10 +178,45 @@
 
   function isFloatDepthSourceFormat(format) {
     if (typeof format !== 'string' || format.length === 0) return false;
+    const f =
+      format === FLOAT_DEPTH_SOURCE_FORMAT || format === 'r16unorm'
+        ? format
+        : format.trim().toLowerCase();
+    return f === FLOAT_DEPTH_SOURCE_FORMAT || f === 'r16unorm';
+  }
+
+  function isUint32FloatSourceFormat(format) {
+    if (typeof format !== 'string' || format.length === 0) return false;
     return (
-      format === FLOAT_DEPTH_SOURCE_FORMAT ||
-      format.trim().toLowerCase() === FLOAT_DEPTH_SOURCE_FORMAT
+      format === UINT32_FLOAT_SOURCE_FORMAT ||
+      format.trim().toLowerCase() === UINT32_FLOAT_SOURCE_FORMAT
     );
+  }
+
+  function isStencilFloatSourceFormat(format) {
+    if (typeof format !== 'string' || format.length === 0) return false;
+    return (
+      format === STENCIL_FLOAT_SOURCE_FORMAT ||
+      format.trim().toLowerCase() === STENCIL_FLOAT_SOURCE_FORMAT
+    );
+  }
+
+  function isCombinedDepthStencilFormat(format) {
+    return COMBINED_DEPTH_STENCIL_FORMATS.has(format);
+  }
+
+  function resolveEffectiveFormatForTwin(texFormat, rawViewDesc) {
+    if (!isCombinedDepthStencilFormat(texFormat)) return texFormat;
+    const aspect = rawViewDesc && typeof rawViewDesc.aspect === 'string' ? rawViewDesc.aspect : 'all';
+    if (aspect === 'stencil-only') {
+      return STENCIL_FLOAT_SOURCE_FORMAT;
+    }
+    if (rawViewDesc && typeof rawViewDesc.format === 'string' && rawViewDesc.format.length > 0) {
+      if (isStencilFloatSourceFormat(rawViewDesc.format)) {
+        return STENCIL_FLOAT_SOURCE_FORMAT;
+      }
+    }
+    return texFormat;
   }
 
   // Entries of kind 'depth' and 'float-depth' share _depthTwinSources (a texId has one format).
@@ -292,10 +367,15 @@
       this._dirtyCount = 0;
 
       this._depthCopyPipelines = new Map(); // twinFormat -> { pipeline, bgl }
-      this._normCopyPipelines = new Map(); // `${twinFormat}|${is3d ? 3 : 2}` -> { pipeline, bgl }
+      this._normCopyPipelines = new Map(); // `${twinFormat}|${is3d ? '3d' : '2d'}` -> { pipeline, bgl }
+      this._uint32FloatCopyPipelines = new Map(); // `${twinFormat}|${is3d ? '3d' : '2d'}` -> { pipeline, bgl }
+      this._stencilFloatCopyPipelines = new Map(); // twinFormat -> { pipeline, bgl }
       this._floatDepthCopyPipeline = null; // { pipeline, bgl }
       this._depthShaderModule = null;
       this._floatDepthShaderModule = null;
+      this._uint32FloatShaderModule = null;
+      this._uint32Float3dShaderModule = null;
+      this._stencilFloatShaderModule = null;
       this._norm2dShaderModule = null;
       this._norm3dShaderModule = null;
       this._destroyed = false;
@@ -307,6 +387,10 @@
         depthTwinCopies: 0,
         floatDepthTwinsCreated: 0,
         floatDepthTwinCopies: 0,
+        uint32FloatTwinsCreated: 0,
+        uint32FloatTwinCopies: 0,
+        stencilFloatTwinsCreated: 0,
+        stencilFloatTwinCopies: 0,
         twinViewHits: 0,
         twinViewMisses: 0,
       };
@@ -348,7 +432,12 @@
       if (!fmt) return false;
       if (expectedSampleType === 'depth') return isFloatDepthSourceFormat(fmt);
       if (expectedSampleType !== 'float') return false;
-      return isNorm16Format(fmt) || isDepthFormat(fmt);
+      return (
+        isNorm16Format(fmt) ||
+        isDepthFormat(fmt) ||
+        isUint32FloatSourceFormat(fmt) ||
+        isStencilFloatSourceFormat(fmt)
+      );
     }
 
     setDevice(newDevice) {
@@ -400,12 +489,13 @@
       this._dirtyCount += 1;
     }
 
-    _getOrCreateTwinEntry(kind, texId, texObj, geom, twinFormat) {
+    _getOrCreateTwinEntry(kind, texId, texObj, geom, twinFormat, sourceFormat) {
       const map = isDepthMapKind(kind) ? this._depthTwinSources : this._normTwinSources;
       const existing = map.get(texId);
       if (existing) {
         if (
           !existing.destroyed &&
+          existing.kind === kind &&
           existing.sourceTexture === texObj &&
           existing.twinTexture &&
           existing.twinTexture.destroyed !== true &&
@@ -444,6 +534,7 @@
         kind,
         texId,
         sourceTexture: texObj,
+        sourceFormat: sourceFormat || '',
         twinTexture,
         twinFormat,
         dimension: geom.dimension,
@@ -464,6 +555,10 @@
         this._stats.depthTwinsCreated += 1;
       } else if (kind === 'float-depth') {
         this._stats.floatDepthTwinsCreated += 1;
+      } else if (kind === 'uint32-float') {
+        this._stats.uint32FloatTwinsCreated += 1;
+      } else if (kind === 'stencil-float') {
+        this._stats.stencilFloatTwinsCreated += 1;
       } else {
         this._stats.norm16TwinsCreated += 1;
       }
@@ -633,7 +728,25 @@
           texId,
           texObj,
           geom,
-          FLOAT_DEPTH_TWIN_FORMAT
+          FLOAT_DEPTH_TWIN_FORMAT,
+          format
+        );
+        if (!entry) return null;
+        return this._getOrCreateCachedView(entry, rawViewDesc);
+      }
+
+      const effectiveFormat = resolveEffectiveFormatForTwin(format, rawViewDesc);
+
+      if (isStencilFloatSourceFormat(effectiveFormat)) {
+        if (geom.dimension !== '2d') return null;
+        const twinFormat = getDepthTwinFormat(this._device);
+        const entry = this._getOrCreateTwinEntry(
+          'stencil-float',
+          texId,
+          texObj,
+          geom,
+          twinFormat,
+          format
         );
         if (!entry) return null;
         return this._getOrCreateCachedView(entry, rawViewDesc);
@@ -642,7 +755,7 @@
       const comps = norm16Components(format);
       if (comps > 0) {
         const twinFormat = getNorm16TwinFormat(this._device, comps);
-        const entry = this._getOrCreateTwinEntry('norm16', texId, texObj, geom, twinFormat);
+        const entry = this._getOrCreateTwinEntry('norm16', texId, texObj, geom, twinFormat, format);
         if (!entry) return null;
         return this._getOrCreateCachedView(entry, rawViewDesc);
       }
@@ -650,7 +763,22 @@
       if (isDepthFormat(format)) {
         if (geom.dimension !== '2d') return null;
         const twinFormat = getDepthTwinFormat(this._device);
-        const entry = this._getOrCreateTwinEntry('depth', texId, texObj, geom, twinFormat);
+        const entry = this._getOrCreateTwinEntry('depth', texId, texObj, geom, twinFormat, format);
+        if (!entry) return null;
+        return this._getOrCreateCachedView(entry, rawViewDesc);
+      }
+
+      if (isUint32FloatSourceFormat(format)) {
+        if (geom.dimension !== '2d' && geom.dimension !== '3d') return null;
+        const twinFormat = getDepthTwinFormat(this._device);
+        const entry = this._getOrCreateTwinEntry(
+          'uint32-float',
+          texId,
+          texObj,
+          geom,
+          twinFormat,
+          format
+        );
         if (!entry) return null;
         return this._getOrCreateCachedView(entry, rawViewDesc);
       }
@@ -681,8 +809,20 @@
       }
     }
 
-    _getDepthCopyPipeline(twinFormat) {
-      const cached = this._depthCopyPipelines.get(twinFormat);
+    _getColorCopyPipeline(
+      cache,
+      cacheKey,
+      shaderModuleProp,
+      shaderLabel,
+      shaderCode,
+      bglLabel,
+      plLabel,
+      pipeLabel,
+      sampleType,
+      viewDimension,
+      twinFormat
+    ) {
+      const cached = cache.get(cacheKey);
       if (cached) return cached;
       const device = this._device;
       if (
@@ -693,11 +833,10 @@
         return null;
       }
       try {
-        if (!this._depthShaderModule) {
-          this._depthShaderModule = device.createShaderModule({
-            label: 'playgta6-depth-twin-copy',
-            code: DEPTH_COPY_WGSL,
-          });
+        let mod = this[shaderModuleProp];
+        if (!mod) {
+          mod = device.createShaderModule({ label: shaderLabel, code: shaderCode });
+          this[shaderModuleProp] = mod;
         }
         let bgl = null;
         let layout = 'auto';
@@ -706,36 +845,29 @@
           typeof device.createPipelineLayout === 'function'
         ) {
           bgl = device.createBindGroupLayout({
-            label: 'playgta6-depth-twin-bgl',
+            label: bglLabel,
             entries: [
               {
                 binding: 0,
                 visibility: GPU_SHADER_STAGE_FRAGMENT,
                 texture: {
-                  sampleType: 'depth',
-                  viewDimension: '2d',
+                  sampleType,
+                  viewDimension,
                   multisampled: false,
                 },
               },
             ],
           });
           layout = device.createPipelineLayout({
-            label: 'playgta6-depth-twin-pl',
+            label: plLabel,
             bindGroupLayouts: [bgl],
           });
         }
         const pipeline = device.createRenderPipeline({
-          label: `playgta6-depth-twin-${twinFormat}`,
+          label: pipeLabel,
           layout,
-          vertex: {
-            module: this._depthShaderModule,
-            entryPoint: 'vs',
-          },
-          fragment: {
-            module: this._depthShaderModule,
-            entryPoint: 'fs',
-            targets: [{ format: twinFormat }],
-          },
+          vertex: { module: mod, entryPoint: 'vs' },
+          fragment: { module: mod, entryPoint: 'fs', targets: [{ format: twinFormat }] },
         });
         if (!pipeline) return null;
         if (!bgl && typeof pipeline.getBindGroupLayout === 'function') {
@@ -743,11 +875,27 @@
         }
         if (!bgl) return null;
         const rec = { pipeline, bgl };
-        this._depthCopyPipelines.set(twinFormat, rec);
+        cache.set(cacheKey, rec);
         return rec;
       } catch (_) {
         return null;
       }
+    }
+
+    _getDepthCopyPipeline(twinFormat) {
+      return this._getColorCopyPipeline(
+        this._depthCopyPipelines,
+        twinFormat,
+        '_depthShaderModule',
+        'playgta6-depth-twin-copy',
+        DEPTH_COPY_WGSL,
+        'playgta6-depth-twin-bgl',
+        'playgta6-depth-twin-pl',
+        `playgta6-depth-twin-${twinFormat}`,
+        'depth',
+        '2d',
+        twinFormat
+      );
     }
 
     _getFloatDepthCopyPipeline() {
@@ -790,15 +938,8 @@
         const pipeline = device.createRenderPipeline({
           label: `playgta6-float-depth-twin-${FLOAT_DEPTH_TWIN_FORMAT}`,
           layout,
-          vertex: {
-            module: this._floatDepthShaderModule,
-            entryPoint: 'vs',
-          },
-          fragment: {
-            module: this._floatDepthShaderModule,
-            entryPoint: 'fs',
-            targets: [],
-          },
+          vertex: { module: this._floatDepthShaderModule, entryPoint: 'vs' },
+          fragment: { module: this._floatDepthShaderModule, entryPoint: 'fs', targets: [] },
           depthStencil: {
             format: FLOAT_DEPTH_TWIN_FORMAT,
             depthWriteEnabled: true,
@@ -814,88 +955,56 @@
     }
 
     _getNormCopyPipeline(twinFormat, is3d) {
-      const key = is3d ? `${twinFormat}|3d` : `${twinFormat}|2d`;
-      const cached = this._normCopyPipelines.get(key);
-      if (cached) return cached;
-      const device = this._device;
-      if (
-        !device ||
-        typeof device.createShaderModule !== 'function' ||
-        typeof device.createRenderPipeline !== 'function'
-      ) {
-        return null;
-      }
-      try {
-        let mod;
-        if (is3d) {
-          if (!this._norm3dShaderModule) {
-            this._norm3dShaderModule = device.createShaderModule({
-              label: 'playgta6-norm16-twin-copy-3d',
-              code: NORM16_COPY_3D_WGSL,
-            });
-          }
-          mod = this._norm3dShaderModule;
-        } else {
-          if (!this._norm2dShaderModule) {
-            this._norm2dShaderModule = device.createShaderModule({
-              label: 'playgta6-norm16-twin-copy-2d',
-              code: NORM16_COPY_2D_WGSL,
-            });
-          }
-          mod = this._norm2dShaderModule;
-        }
-        let bgl = null;
-        let layout = 'auto';
-        if (
-          typeof device.createBindGroupLayout === 'function' &&
-          typeof device.createPipelineLayout === 'function'
-        ) {
-          bgl = device.createBindGroupLayout({
-            label: is3d ? 'playgta6-norm16-twin-bgl-3d' : 'playgta6-norm16-twin-bgl-2d',
-            entries: [
-              {
-                binding: 0,
-                visibility: GPU_SHADER_STAGE_FRAGMENT,
-                texture: {
-                  sampleType: 'unfilterable-float',
-                  viewDimension: is3d ? '3d' : '2d',
-                  multisampled: false,
-                },
-              },
-            ],
-          });
-          layout = device.createPipelineLayout({
-            label: is3d ? 'playgta6-norm16-twin-pl-3d' : 'playgta6-norm16-twin-pl-2d',
-            bindGroupLayouts: [bgl],
-          });
-        }
-        const pipeline = device.createRenderPipeline({
-          label: `playgta6-norm16-twin-${twinFormat}-${is3d ? '3d' : '2d'}`,
-          layout,
-          vertex: {
-            module: mod,
-            entryPoint: 'vs',
-          },
-          fragment: {
-            module: mod,
-            entryPoint: 'fs',
-            targets: [{ format: twinFormat }],
-          },
-        });
-        if (!pipeline) return null;
-        if (!bgl && typeof pipeline.getBindGroupLayout === 'function') {
-          bgl = pipeline.getBindGroupLayout(0);
-        }
-        if (!bgl) return null;
-        const rec = { pipeline, bgl };
-        this._normCopyPipelines.set(key, rec);
-        return rec;
-      } catch (_) {
-        return null;
-      }
+      const dim = is3d ? '3d' : '2d';
+      return this._getColorCopyPipeline(
+        this._normCopyPipelines,
+        `${twinFormat}|${dim}`,
+        is3d ? '_norm3dShaderModule' : '_norm2dShaderModule',
+        `playgta6-norm16-twin-copy-${dim}`,
+        is3d ? NORM16_COPY_3D_WGSL : NORM16_COPY_2D_WGSL,
+        `playgta6-norm16-twin-bgl-${dim}`,
+        `playgta6-norm16-twin-pl-${dim}`,
+        `playgta6-norm16-twin-${twinFormat}-${dim}`,
+        'unfilterable-float',
+        dim,
+        twinFormat
+      );
     }
 
-    _refreshDepthEntry(encoder, entry) {
+    _getUint32FloatCopyPipeline(twinFormat, is3d) {
+      const dim = is3d ? '3d' : '2d';
+      return this._getColorCopyPipeline(
+        this._uint32FloatCopyPipelines,
+        `${twinFormat}|${dim}`,
+        is3d ? '_uint32Float3dShaderModule' : '_uint32FloatShaderModule',
+        is3d ? 'playgta6-uint32-float-twin-copy-3d' : 'playgta6-uint32-float-twin-copy',
+        is3d ? UINT32_TO_FLOAT_COPY_3D_WGSL : UINT32_TO_FLOAT_COPY_WGSL,
+        is3d ? 'playgta6-uint32-float-twin-bgl-3d' : 'playgta6-uint32-float-twin-bgl',
+        is3d ? 'playgta6-uint32-float-twin-pl-3d' : 'playgta6-uint32-float-twin-pl',
+        `playgta6-uint32-float-twin-${twinFormat}-${dim}`,
+        'uint',
+        dim,
+        twinFormat
+      );
+    }
+
+    _getStencilFloatCopyPipeline(twinFormat) {
+      return this._getColorCopyPipeline(
+        this._stencilFloatCopyPipelines,
+        twinFormat,
+        '_stencilFloatShaderModule',
+        'playgta6-stencil-float-twin-copy',
+        STENCIL_TO_FLOAT_COPY_WGSL,
+        'playgta6-stencil-float-twin-bgl',
+        'playgta6-stencil-float-twin-pl',
+        `playgta6-stencil-float-twin-${twinFormat}`,
+        'uint',
+        '2d',
+        twinFormat
+      );
+    }
+
+    _refreshColorTwinEntry(encoder, entry, pipeRec, is3d, srcAspect, statKey) {
       const device = this._device;
       if (
         !entry ||
@@ -911,56 +1020,115 @@
         entry.dirty = false;
         return false;
       }
-      const pipeRec = this._getDepthCopyPipeline(entry.twinFormat);
       if (!pipeRec) return false;
       const { pipeline, bgl } = pipeRec;
       const mips = entry.mipLevelCount;
-      const layers = entry.depthOrArrayLayers;
       for (let m = 0; m < mips; m += 1) {
-        for (let l = 0; l < layers; l += 1) {
+        const slices = is3d
+          ? Math.max(1, entry.depthOrArrayLayers >>> m)
+          : entry.depthOrArrayLayers;
+        if (is3d) {
           const srcView = entry.sourceTexture.createView({
-            dimension: '2d',
-            aspect: 'depth-only',
+            dimension: '3d',
             baseMipLevel: m,
             mipLevelCount: 1,
-            baseArrayLayer: l,
-            arrayLayerCount: 1,
           });
           const dstView = entry.twinTexture.createView({
-            dimension: '2d',
+            dimension: '3d',
             format: entry.twinFormat,
             aspect: 'all',
             baseMipLevel: m,
             mipLevelCount: 1,
-            baseArrayLayer: l,
-            arrayLayerCount: 1,
           });
           const bg = device.createBindGroup({
             layout: bgl,
             entries: [{ binding: 0, resource: srcView }],
           });
-          const pass = encoder.beginRenderPass({
-            colorAttachments: [
-              {
-                view: dstView,
-                loadOp: 'clear',
-                storeOp: 'store',
-                clearValue: CLEAR_VALUE_ZERO,
-              },
-            ],
-          });
-          if (pass) {
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, bg);
-            pass.draw(3);
-            pass.end();
+          for (let l = 0; l < slices; l += 1) {
+            const pass = encoder.beginRenderPass({
+              colorAttachments: [
+                {
+                  view: dstView,
+                  depthSlice: l,
+                  loadOp: 'clear',
+                  storeOp: 'store',
+                  clearValue: CLEAR_VALUE_ZERO,
+                },
+              ],
+            });
+            if (pass) {
+              pass.setPipeline(pipeline);
+              pass.setBindGroup(0, bg);
+              pass.draw(3, 1, 0, l);
+              pass.end();
+            }
+          }
+        } else {
+          for (let l = 0; l < slices; l += 1) {
+            const srcViewDesc = srcAspect
+              ? {
+                  dimension: '2d',
+                  aspect: srcAspect,
+                  baseMipLevel: m,
+                  mipLevelCount: 1,
+                  baseArrayLayer: l,
+                  arrayLayerCount: 1,
+                }
+              : {
+                  dimension: '2d',
+                  baseMipLevel: m,
+                  mipLevelCount: 1,
+                  baseArrayLayer: l,
+                  arrayLayerCount: 1,
+                };
+            const srcView = entry.sourceTexture.createView(srcViewDesc);
+            const dstView = entry.twinTexture.createView({
+              dimension: '2d',
+              format: entry.twinFormat,
+              aspect: 'all',
+              baseMipLevel: m,
+              mipLevelCount: 1,
+              baseArrayLayer: l,
+              arrayLayerCount: 1,
+            });
+            const bg = device.createBindGroup({
+              layout: bgl,
+              entries: [{ binding: 0, resource: srcView }],
+            });
+            const pass = encoder.beginRenderPass({
+              colorAttachments: [
+                {
+                  view: dstView,
+                  loadOp: 'clear',
+                  storeOp: 'store',
+                  clearValue: CLEAR_VALUE_ZERO,
+                },
+              ],
+            });
+            if (pass) {
+              pass.setPipeline(pipeline);
+              pass.setBindGroup(0, bg);
+              pass.draw(3);
+              pass.end();
+            }
           }
         }
       }
       entry.twinGen = entry.writeGen;
       entry.dirty = false;
-      this._stats.depthTwinCopies += 1;
+      this._stats[statKey] += 1;
       return true;
+    }
+
+    _refreshDepthEntry(encoder, entry) {
+      return this._refreshColorTwinEntry(
+        encoder,
+        entry,
+        this._getDepthCopyPipeline(entry.twinFormat),
+        false,
+        'depth-only',
+        'depthTwinCopies'
+      );
     }
 
     _refreshFloatDepthEntry(encoder, entry) {
@@ -1030,111 +1198,39 @@
     }
 
     _refreshNormEntry(encoder, entry) {
-      const device = this._device;
-      if (
-        !entry ||
-        entry.destroyed ||
-        !entry.sourceTexture ||
-        entry.sourceTexture.destroyed === true ||
-        !entry.twinTexture ||
-        entry.twinTexture.destroyed === true
-      ) {
-        return false;
-      }
-      if (entry.twinGen === entry.writeGen) {
-        entry.dirty = false;
-        return false;
-      }
       const is3d = entry.dimension === '3d';
-      const pipeRec = this._getNormCopyPipeline(entry.twinFormat, is3d);
-      if (!pipeRec) return false;
-      const { pipeline, bgl } = pipeRec;
-      const mips = entry.mipLevelCount;
-      for (let m = 0; m < mips; m += 1) {
-        const slices = is3d
-          ? Math.max(1, entry.depthOrArrayLayers >>> m)
-          : entry.depthOrArrayLayers;
-        if (is3d) {
-          const srcView = entry.sourceTexture.createView({
-            dimension: '3d',
-            baseMipLevel: m,
-            mipLevelCount: 1,
-          });
-          const dstView = entry.twinTexture.createView({
-            dimension: '3d',
-            format: entry.twinFormat,
-            aspect: 'all',
-            baseMipLevel: m,
-            mipLevelCount: 1,
-          });
-          const bg = device.createBindGroup({
-            layout: bgl,
-            entries: [{ binding: 0, resource: srcView }],
-          });
-          for (let l = 0; l < slices; l += 1) {
-            const pass = encoder.beginRenderPass({
-              colorAttachments: [
-                {
-                  view: dstView,
-                  depthSlice: l,
-                  loadOp: 'clear',
-                  storeOp: 'store',
-                  clearValue: CLEAR_VALUE_ZERO,
-                },
-              ],
-            });
-            if (pass) {
-              pass.setPipeline(pipeline);
-              pass.setBindGroup(0, bg);
-              pass.draw(3, 1, 0, l);
-              pass.end();
-            }
-          }
-        } else {
-          for (let l = 0; l < slices; l += 1) {
-            const srcView = entry.sourceTexture.createView({
-              dimension: '2d',
-              baseMipLevel: m,
-              mipLevelCount: 1,
-              baseArrayLayer: l,
-              arrayLayerCount: 1,
-            });
-            const dstView = entry.twinTexture.createView({
-              dimension: '2d',
-              format: entry.twinFormat,
-              aspect: 'all',
-              baseMipLevel: m,
-              mipLevelCount: 1,
-              baseArrayLayer: l,
-              arrayLayerCount: 1,
-            });
-            const bg = device.createBindGroup({
-              layout: bgl,
-              entries: [{ binding: 0, resource: srcView }],
-            });
-            const pass = encoder.beginRenderPass({
-              colorAttachments: [
-                {
-                  view: dstView,
-                  loadOp: 'clear',
-                  storeOp: 'store',
-                  clearValue: CLEAR_VALUE_ZERO,
-                },
-              ],
-            });
-            if (pass) {
-              pass.setPipeline(pipeline);
-              pass.setBindGroup(0, bg);
-              pass.draw(3);
-              pass.end();
-            }
-          }
-        }
-      }
-      entry.twinGen = entry.writeGen;
-      entry.dirty = false;
-      this._stats.norm16TwinCopies += 1;
-      return true;
+      return this._refreshColorTwinEntry(
+        encoder,
+        entry,
+        this._getNormCopyPipeline(entry.twinFormat, is3d),
+        is3d,
+        null,
+        'norm16TwinCopies'
+      );
+    }
+
+    _refreshUint32FloatEntry(encoder, entry) {
+      const is3d = entry.dimension === '3d';
+      return this._refreshColorTwinEntry(
+        encoder,
+        entry,
+        this._getUint32FloatCopyPipeline(entry.twinFormat, is3d),
+        is3d,
+        'all',
+        'uint32FloatTwinCopies'
+      );
+    }
+
+    _refreshStencilFloatEntry(encoder, entry) {
+      const srcAspect = isCombinedDepthStencilFormat(entry.sourceFormat) ? 'stencil-only' : 'all';
+      return this._refreshColorTwinEntry(
+        encoder,
+        entry,
+        this._getStencilFloatCopyPipeline(entry.twinFormat),
+        false,
+        srcAspect,
+        'stencilFloatTwinCopies'
+      );
     }
 
     refreshPendingTwins(encoder) {
@@ -1185,7 +1281,15 @@
             continue;
           }
           try {
-            if (this._refreshNormEntry(encoder, entry)) {
+            let copied = false;
+            if (entry.kind === 'uint32-float') {
+              copied = this._refreshUint32FloatEntry(encoder, entry);
+            } else if (entry.kind === 'stencil-float') {
+              copied = this._refreshStencilFloatEntry(encoder, entry);
+            } else {
+              copied = this._refreshNormEntry(encoder, entry);
+            }
+            if (copied) {
               refreshed += 1;
             }
           } catch (_) {
@@ -1231,9 +1335,14 @@
       this._dirtyCount = 0;
       this._depthCopyPipelines.clear();
       this._normCopyPipelines.clear();
+      this._uint32FloatCopyPipelines.clear();
+      this._stencilFloatCopyPipelines.clear();
       this._floatDepthCopyPipeline = null;
       this._depthShaderModule = null;
       this._floatDepthShaderModule = null;
+      this._uint32FloatShaderModule = null;
+      this._uint32Float3dShaderModule = null;
+      this._stencilFloatShaderModule = null;
       this._norm2dShaderModule = null;
       this._norm3dShaderModule = null;
     }
@@ -1253,6 +1362,10 @@
         depthTwinCopies: this._stats.depthTwinCopies,
         floatDepthTwinsCreated: this._stats.floatDepthTwinsCreated,
         floatDepthTwinCopies: this._stats.floatDepthTwinCopies,
+        uint32FloatTwinsCreated: this._stats.uint32FloatTwinsCreated,
+        uint32FloatTwinCopies: this._stats.uint32FloatTwinCopies,
+        stencilFloatTwinsCreated: this._stats.stencilFloatTwinsCreated,
+        stencilFloatTwinCopies: this._stats.stencilFloatTwinCopies,
         activeNorm16Twins: this._normTwinSources.size,
         activeDepthTwins: this._depthTwinSources.size,
         dirtyCount: this._dirtyCount,
@@ -1312,10 +1425,15 @@
     FLOAT_TO_DEPTH_COPY_WGSL,
     NORM16_COPY_2D_WGSL,
     NORM16_COPY_3D_WGSL,
+    UINT32_TO_FLOAT_COPY_WGSL,
+    UINT32_TO_FLOAT_COPY_3D_WGSL,
+    STENCIL_TO_FLOAT_COPY_WGSL,
     isNorm16Format,
     norm16Components,
     isDepthFormat,
     isFloatDepthSourceFormat,
+    isUint32FloatSourceFormat,
+    isStencilFloatSourceFormat,
     getNorm16TwinFormat,
     getDepthTwinFormat,
   });
