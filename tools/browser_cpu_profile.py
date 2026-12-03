@@ -69,6 +69,11 @@ def parse_window(spec: str) -> tuple[float, float]:
     return start, end
 
 
+def windows_overlap(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    """True when two (start_s, end_s) windows share time; touching ends do not overlap."""
+    return a[0] < b[1] and b[0] < a[1]
+
+
 def classify_frame(function_name: str, url: str, code_type: str = "") -> str:
     name = function_name or ""
     if name in V8_SPECIAL:
@@ -146,6 +151,10 @@ class TraceCpuProfiler:
             self._start(elapsed_s)
         elif self.client is not None and elapsed_s >= self.end_s:
             self._stop(elapsed_s)
+
+    def busy(self) -> bool:
+        """Tracing, or still collecting a stopped trace: Chrome runs one trace at a time."""
+        return self.client is not None or (self._collector is not None and self._collector.is_alive())
 
     def finish(self, elapsed_s: float, timeout_s: float = 600.0) -> None:
         """Stop if still tracing and wait for the collector (Chrome must still be running)."""

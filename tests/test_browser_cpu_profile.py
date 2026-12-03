@@ -80,6 +80,14 @@ class ParseWindowTests(unittest.TestCase):
                 bcp.parse_window(spec)
 
 
+class WindowsOverlapTests(unittest.TestCase):
+    def test_overlap_and_disjoint(self) -> None:
+        self.assertTrue(bcp.windows_overlap((360.0, 420.0), (400.0, 440.0)))
+        self.assertTrue(bcp.windows_overlap((400.0, 440.0), (360.0, 420.0)))
+        self.assertFalse(bcp.windows_overlap((360.0, 395.0), (405.0, 440.0)))
+        self.assertFalse(bcp.windows_overlap((360.0, 400.0), (400.0, 440.0)))
+
+
 class ClassifyTests(unittest.TestCase):
     def test_kinds(self) -> None:
         self.assertEqual(bcp.classify_frame("sub_1454F50F0", "wasm://wasm/x"), "guest")
@@ -130,10 +138,13 @@ class ProfilerTests(unittest.TestCase):
                                         ws_url_fn=lambda _port: "ws://127.0.0.1:9222/devtools/browser/x")
             prof.tick(4.0)
             self.assertEqual(fake.sent, [])
+            self.assertFalse(prof.busy())
             prof.tick(5.1)
             self.assertEqual(fake.sent, ["Tracing.start"])
+            self.assertTrue(prof.busy())
             prof.tick(6.2)
             prof.finish(6.3)  # joins the background collector
+            self.assertFalse(prof.busy())
             self.assertEqual(fake.sent[1:], ["Tracing.end", "IO.read", "IO.close"])
             self.assertTrue(fake.closed)
             self.assertTrue((Path(tmp) / bcp.TRACE_FILE).is_file())

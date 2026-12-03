@@ -6767,8 +6767,12 @@ def run_browser_session(
     cpu_profiler: browser_cpu_profile.TraceCpuProfiler | None = None
     chrome_trace_window = browser_cpu_profile.parse_window(chrome_trace) if chrome_trace else None
     chrome_tracer: browser_cpu_profile.TraceCpuProfiler | None = None
-    if cpu_profile_window is not None and chrome_trace_window is not None:
-        raise RunnerError("--cpu-profile and --chrome-trace cannot run together (one Chrome trace at a time)")
+    if (
+        cpu_profile_window is not None
+        and chrome_trace_window is not None
+        and browser_cpu_profile.windows_overlap(cpu_profile_window, chrome_trace_window)
+    ):
+        raise RunnerError("--cpu-profile and --chrome-trace windows overlap (one Chrome trace at a time)")
     screenshot_schedule = (
         browser_screenshots.ScreenshotSchedule(
             [t.raw for t in screenshot_triggers],
@@ -7276,9 +7280,10 @@ def run_browser_session(
                 break
             now = time.monotonic()
             elapsed_now_s = max(0.0, now - nav_start)
-            if cpu_profiler is not None:
+            # Non-overlapping windows: the later trace starts once the earlier one is collected.
+            if cpu_profiler is not None and not (chrome_tracer is not None and chrome_tracer.busy()):
                 cpu_profiler.tick(elapsed_now_s)
-            if chrome_tracer is not None:
+            if chrome_tracer is not None and not (cpu_profiler is not None and cpu_profiler.busy()):
                 chrome_tracer.tick(elapsed_now_s)
 
             if now >= next_poll:
@@ -9299,7 +9304,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="record a Chrome trace of the GPU process (gpu, gpu.dawn, gpu.service, ipc, mojom, toplevel; "
                         "no V8) from START to END seconds after navigation and end it explicitly at END, so it is saved "
                         "even if the page traps later; writes chrome-trace.json.gz and a per-thread slice digest "
-                        "chrome-trace.txt (tools/browser_gpu_trace.py). Not together with --cpu-profile")
+                        "chrome-trace.txt (tools/browser_gpu_trace.py). With --cpu-profile only in a window that does not overlap it")
     p.add_argument("--rebuild", action="store_true", help="force rebuilding all real-game stages")
     p.add_argument("--no-build", action="store_true", help="fail instead of building any stale stage")
     p.add_argument("--dry-run", action="store_true", help="print sanitized build/launch plan as JSON and exit")
@@ -9600,8 +9605,10 @@ def _run(
         raise RunnerError(f"invalid --port {args.port} (expected 0..65535)")
     if args.duration_s is not None and args.duration_s <= 0:
         raise RunnerError("--duration-s must be > 0")
-    if getattr(args, "cpu_profile", None) and getattr(args, "chrome_trace", None):
-        raise RunnerError("--cpu-profile and --chrome-trace cannot run together (one Chrome trace at a time)")
+    if getattr(args, "cpu_profile", None) and getattr(args, "chrome_trace", None) and browser_cpu_profile.windows_overlap(
+        browser_cpu_profile.parse_window(args.cpu_profile), browser_cpu_profile.parse_window(args.chrome_trace)
+    ):
+        raise RunnerError("--cpu-profile and --chrome-trace windows overlap (one Chrome trace at a time)")
     if not math.isfinite(args.frame_interval_s) or args.frame_interval_s <= 0:
         raise RunnerError("--frame-interval-s must be > 0")
     capture_interval_sec = validate_capture_interval_sec(args.capture_interval_sec)
