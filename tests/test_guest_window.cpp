@@ -20,6 +20,7 @@
 #include "guest/guest_runtime.h"
 #include "os/guest_heap.h"
 #include "os/guest_window.h"
+#include "os/reader_epochs.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_rtl.h"
@@ -1122,12 +1123,12 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
     std::atomic<int> readers_ready{0};
     std::atomic<uint64_t> torn_reads{0};
     std::atomic<uint64_t> total_scans{0};
-    // Mapping calls started by the relocation storm below. A retired frame is only kept until its
-    // grace window (kRetiredFrameMappedEpochGrace epochs / 20 ms) runs out, and at once when the
-    // pool has no free span left (reclaim pass 1), so a reader descheduled mid-scan on a loaded CI
-    // VM can legitimately read a reused frame. Such a reclaim needs a mapping call that started
-    // after the reader loaded its delta (the call that retired the frame cannot reuse it: it was
-    // still a live member then), so a scan with no call started during it must be exact.
+    // Mapping calls started by the relocation storm below. The readers run guest code (reader
+    // epochs, os/reader_epochs.h), so a retired frame waits for them, except when the pool has no
+    // free span left (reclaim pass 1, counted as forced): then a reader descheduled mid-scan on a
+    // loaded CI VM can legitimately read a reused frame. Such a reclaim needs a mapping call that
+    // started after the reader loaded its delta (the call that retired the frame cannot reuse it:
+    // it was still a live member then), so a scan with no call started during it must be exact.
     std::atomic<uint64_t> mutations_started{0};
     std::atomic<uint64_t> overlapped_scans{0};
     constexpr int kReaders = 4;
@@ -1135,8 +1136,10 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
     for (int t = 0; t < kReaders; ++t) {
         readers.emplace_back([&] {
             const uint64_t slot0 = (run_va - W) >> gw::kSlotShift;
+            const reader_epochs::GuestCodeScope online;
             readers_ready.fetch_add(1, std::memory_order_release);
             while (!stop.load(std::memory_order_relaxed)) {
+                reader_epochs::quiesce();  // an import call between two scans
                 // Simulate lifted --contiguous-runs code: load delta for slot0 once, then read
                 // straight across the 64 KiB boundary into slot1 without a straddle check.
                 const uint64_t seq0 = mutations_started.load(std::memory_order_seq_cst);

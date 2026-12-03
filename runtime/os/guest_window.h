@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "os/reader_epochs.h"
 
 namespace playgta6::os::guest_window {
 
@@ -204,6 +205,7 @@ private:
 // waiting on a sleeping thread. On destruction, waits for any in-flight overlapping relocation to
 // publish its new window slots before restoring the thread's pins. Zero heap allocations for up
 // to 4 concurrent pins per thread; a single relaxed atomic load when the process has no pins.
+// The thread is also offline for reader epochs (os/reader_epochs.h) while the scope is held.
 class ScopedSuspendWritePins {
 public:
     ScopedSuspendWritePins();
@@ -213,6 +215,7 @@ public:
 
 private:
     static constexpr size_t kInlineCap = 4;
+    reader_epochs::OfflineScope offline_;  // first member: back online only after the pins
     uint64_t inline_ids_[kInlineCap] = {};
     size_t inline_count_ = 0;
     std::vector<uint64_t> extra_ids_;

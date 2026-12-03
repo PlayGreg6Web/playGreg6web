@@ -19,6 +19,7 @@
 
 #include "os/guest_window.h"
 #include "os/os_shim.h"
+#include "os/reader_epochs.h"
 #include "os/win32_kernel.h"
 
 #ifdef __EMSCRIPTEN__
@@ -576,6 +577,7 @@ PG6_NOINLINE void indirect_call_slow(GuestState* state, uint64_t target, uint64_
                 return;
             }
             if (e.kind == kCachedSynthetic) {
+                os::reader_epochs::quiesce();
                 e.fn.thunk(state);
                 return;
             }
@@ -592,6 +594,7 @@ PG6_NOINLINE void indirect_call_slow(GuestState* state, uint64_t target, uint64_
         if (const SyntheticTarget* entry = find_synthetic(target)) {
             fill_dispatch_cache(target, generation, kCachedSynthetic, nullptr, nullptr, entry->thunk,
                                 0);
+            os::reader_epochs::quiesce();
             entry->thunk(state);
             return;
         }
@@ -1166,6 +1169,7 @@ uint64_t call_guest_tagged(os::VirtualMemoryArena& arena,
 
     {
         const BoundaryScope scope(GuestCallBoundary{t_innermost_call, entry_rsp, saved_rsp, tag});
+        const os::reader_epochs::GuestCodeScope online;  // window deltas may be live from here
         __playgta6_indirect_call(&state, va);
         if (state.unwind_pending != 0) {
             // A context restore is propagating. It belongs to an enclosing guest frame only if its
@@ -1248,6 +1252,8 @@ PG6_GUEST_HELPER void __playgta6_indirect_call(GuestState* state, uint64_t targe
                 return;
             }
             if (e.kind == guest::kCachedSynthetic) {
+                // An import call: lifted code holds no window delta here (reader epochs).
+                playgta6::os::reader_epochs::quiesce();
                 e.fn.thunk(state);
                 return;
             }

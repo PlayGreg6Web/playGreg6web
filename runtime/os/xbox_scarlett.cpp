@@ -25,6 +25,7 @@
 #include "os/guest_heap.h"
 #include "os/guest_window.h"
 #include "os/host_alloc_tags.h"
+#include "os/reader_epochs.h"
 #include "os/httpfs_mailbox.h"
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
@@ -307,17 +308,20 @@ struct XMemState {
     std::vector<uint8_t> swap_scratch;        // O48: reusable buffer for swap_frames_locked()
     // Previously-live pool frames and store blocks retired by relocate_run_locked so concurrent
     // readers holding cached host pointers / window-table deltas never see another page's bytes.
+    // Reused once every online guest thread passed reader_stamp (os/reader_epochs.h).
     struct RetiredFrame {
         uint64_t va = 0;             // pool-view or compact-slab arena VA
         uint64_t source_slot = 0;    // window VA that was relocated away from this frame
         uint64_t retired_epoch = 0;  // monotonic retire_epoch at retirement
         uint64_t retired_us = 0;     // steady_microseconds() at retirement
+        uint64_t reader_stamp = 0;   // reader epoch after the new deltas were published (0: not yet)
     };
     struct RetiredStore {
         uint64_t store_va = 0;       // guest-heap store VA
         uint64_t source_slot = 0;    // window VA that previously pointed here (0 if multi/unknown)
         uint64_t retired_epoch = 0;  // monotonic retire_epoch at retirement
         uint64_t retired_us = 0;     // steady_microseconds() at retirement
+        uint64_t reader_stamp = 0;   // as RetiredFrame::reader_stamp
     };
     // Bottom-up committed frame slabs backing contiguous translated-window runs when the 3.88 GiB
     // streaming pool view itself stays deferred in phantom VA space (outside the Wasm64 arena).
@@ -340,6 +344,7 @@ struct XMemState {
     uint64_t last_retired_frame_sweep_us = 0;
     uint64_t retired_stores_reclaimed = 0;
     uint64_t retired_stores_since_segment_reclaim = 0;
+    uint64_t retired_forced = 0;  // reused before every reader passed them (reclaim_forced_locked)
 
     void update_peak_locked() {
         const uint64_t current =
@@ -519,7 +524,7 @@ bool add_retired_frame_locked(XMemState& st,
     if (!st.retired_frames.insert(va).second) {
         return false;
     }
-    st.retired_frame_queue.push_back({va, source_slot, epoch, now_us});
+    st.retired_frame_queue.push_back({va, source_slot, epoch, now_us, 0});
     compact_slab_note_retired_added_locked(st, va);
     return true;
 }
@@ -618,18 +623,48 @@ constexpr size_t kRetiredStoreMaxKeep = 32;               // 2 MiB FIFO grace bu
 constexpr size_t kRetiredStoreHardCap = 1024;             // 64 MiB hard cap under burst storms
 constexpr uint64_t kRetiredStoreUnmappedEpochGrace = 8;   // epochs after source slot unmaps
 constexpr uint64_t kRetiredStoreUnmappedGraceUs = 10000;  // 10 ms after source slot unmaps
-constexpr uint64_t kRetiredStoreMappedEpochGrace = 32;    // epochs when source slot stays mapped
-constexpr uint64_t kRetiredStoreMappedGraceUs = 20000;    // 20 ms when source slot stays mapped
 constexpr uint64_t kRetiredStoreSegmentReclaimBatch = 16; // 1 MiB of freed stores -> trim GuestHeap
-constexpr uint64_t kRetiredFrameMappedEpochGrace = 32;    // epochs before reusing a mapped retired frame
-constexpr uint64_t kRetiredFrameMappedGraceUs = 20000;    // 20 ms before reusing a mapped retired frame
+// A frame or store whose source slot stays mapped is reused once every other online guest thread
+// passed its reader stamp. A thread that never passes one (long host work, a load-only loop) holds
+// it back for at most this long; reusing it then is forced (retired_forced).
+constexpr uint64_t kRetiredFallbackGraceUs = 1000000;     // 1 s
+constexpr uint64_t kRetiredSweepEpochs = 16;              // periodic sweep: every 16 retirements
+constexpr uint64_t kRetiredSweepUs = 10000;               // or 10 ms
+
+// Stamps the retirements recorded since the last stamp. Call right after their new deltas were
+// published: a reader that passes the stamp can no longer load an old delta.
+void stamp_retirements_locked(XMemState& st) {
+    const uint64_t stamp = reader_epochs::advance();
+    for (auto it = st.retired_frame_queue.rbegin();
+         it != st.retired_frame_queue.rend() && it->reader_stamp == 0; ++it) {
+        it->reader_stamp = stamp;
+    }
+    for (auto it = st.retired_stores.rbegin(); it != st.retired_stores.rend() && it->reader_stamp == 0;
+         ++it) {
+        it->reader_stamp = stamp;
+    }
+}
+
+// Counts a reuse no reader epoch allowed; logs the 1st, 2nd, 4th, ... one with the lagging reader.
+void reclaim_forced_locked(XMemState& st, const reader_epochs::Horizon& h, uint64_t age_us) {
+    const uint64_t n = ++st.retired_forced;
+    if ((n & (n - 1)) == 0) {
+        std::fprintf(stderr,
+                     "[xmem] retired frame reused before every reader passed it (#%llu, age %llu ms, "
+                     "lagging reader slot %u, epoch lag %llu)\n",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(age_us / 1000),
+                     h.lagging_slot,
+                     static_cast<unsigned long long>(
+                         h.lagging_slot != 0 ? reader_epochs::stats().epoch - h.epoch : 0));
+    }
+}
 
 void retire_store_locked(XMemState& st, uint64_t store_va, uint64_t source_slot) {
     if (store_va == 0) {
         return;
     }
     ++st.retire_epoch;
-    st.retired_stores.push_back({store_va, source_slot, st.retire_epoch, steady_microseconds()});
+    st.retired_stores.push_back({store_va, source_slot, st.retire_epoch, steady_microseconds(), 0});
 }
 
 void collect_reclaimable_retired_stores_locked(XMemState& st,
@@ -639,6 +674,7 @@ void collect_reclaimable_retired_stores_locked(XMemState& st,
         return;
     }
     const uint64_t now_us = steady_microseconds();
+    const reader_epochs::Horizon horizon = reader_epochs::horizon();
     size_t remaining = st.retired_stores.size();
     std::deque<XMemState::RetiredStore> kept;
     while (!st.retired_stores.empty()) {
@@ -653,10 +689,12 @@ void collect_reclaimable_retired_stores_locked(XMemState& st,
             (age_epochs >= kRetiredStoreUnmappedEpochGrace ||
              age_us >= kRetiredStoreUnmappedGraceUs ||
              remaining > kRetiredStoreMaxKeep);
-        const bool mapped_ready =
-            age_us >= kRetiredStoreMappedGraceUs || age_epochs >= kRetiredStoreMappedEpochGrace;
-        const bool over_hard_cap = remaining > kRetiredStoreHardCap;
-        if (unmapped_ready || mapped_ready || over_hard_cap) {
+        const bool readers_done = reader_epochs::safe(horizon, rs.reader_stamp);
+        const bool fallback = age_us >= kRetiredFallbackGraceUs || remaining > kRetiredStoreHardCap;
+        if (unmapped_ready || readers_done || fallback) {
+            if (!unmapped_ready && !readers_done) {
+                reclaim_forced_locked(st, horizon, age_us);
+            }
             to_free.push_back(rs.store_va);
             ++st.retired_stores_reclaimed;
             ++st.retired_stores_since_segment_reclaim;
@@ -1194,8 +1232,8 @@ bool is_frame_locked(XMemState& st, uint64_t va, const PhysicalPage& page) {
     return st.region_containing_locked(va, 1) == r;
 }
 
-// Single O(R) sweep reclaiming every retired frame whose original window slot is already unmapped
-// OR whose mapped grace window (epochs or wall time) has elapsed.
+// Single O(R) sweep reclaiming every retired frame whose original window slot is already unmapped,
+// that every online reader passed, or that is past the fallback grace.
 void sweep_safe_retired_frames_locked(XMemState& st) {
     const uint64_t now_us = steady_microseconds();
     st.last_retired_frame_sweep_epoch = st.retire_epoch;
@@ -1203,6 +1241,7 @@ void sweep_safe_retired_frames_locked(XMemState& st) {
     if (st.retired_frame_queue.empty()) {
         return;
     }
+    const reader_epochs::Horizon horizon = reader_epochs::horizon();
     std::deque<XMemState::RetiredFrame> kept;
     while (!st.retired_frame_queue.empty()) {
         const auto rf = st.retired_frame_queue.front();
@@ -1211,12 +1250,12 @@ void sweep_safe_retired_frames_locked(XMemState& st) {
             continue;
         }
         const bool unmapped_source = guest_window::slot_host(rf.source_slot) == nullptr;
-        const uint64_t age_epochs =
-            st.retire_epoch >= rf.retired_epoch ? (st.retire_epoch - rf.retired_epoch) : 0;
+        const bool readers_done = reader_epochs::safe(horizon, rf.reader_stamp);
         const uint64_t age_us = now_us >= rf.retired_us ? (now_us - rf.retired_us) : 0;
-        const bool aged_out = age_epochs >= kRetiredFrameMappedEpochGrace ||
-                              age_us >= kRetiredFrameMappedGraceUs;
-        if (unmapped_source || aged_out) {
+        if (unmapped_source || readers_done || age_us >= kRetiredFallbackGraceUs) {
+            if (!unmapped_source && !readers_done) {
+                reclaim_forced_locked(st, horizon, age_us);
+            }
             erase_retired_frame_locked(st, rf.va);
         } else {
             kept.push_back(rf);
@@ -1225,11 +1264,11 @@ void sweep_safe_retired_frames_locked(XMemState& st) {
     st.retired_frame_queue = std::move(kept);
 }
 
-// True once half the grace epoch/wall-time window has passed since the last sweep, so periodic
-// sweeps stay O(1) amortized and never rescan only-fresh frames.
+// True once kRetiredSweepEpochs retirements or kRetiredSweepUs passed since the last sweep, so
+// periodic sweeps stay O(1) amortized.
 bool retired_frame_sweep_due_locked(const XMemState& st) {
-    return st.retire_epoch >= st.last_retired_frame_sweep_epoch + (kRetiredFrameMappedEpochGrace / 2) ||
-           steady_microseconds() >= st.last_retired_frame_sweep_us + (kRetiredFrameMappedGraceUs / 2);
+    return st.retire_epoch >= st.last_retired_frame_sweep_epoch + kRetiredSweepEpochs ||
+           steady_microseconds() >= st.last_retired_frame_sweep_us + kRetiredSweepUs;
 }
 
 // Releases completely empty CompactSlabs (0 mapped frames AND 0 retired frames) back to
@@ -1567,10 +1606,10 @@ uint64_t find_relocation_span_locked(XMemState& st,
 
 // Reclaims retired frames in O(R) batches instead of calling find_relocation_span_locked per
 // frame (which was O(R * F * log(pool_slots)) under st.mutex!).
-// Pass 0 (safe_only): in one O(R) sweep, reclaims every retired frame whose original window slot
-// is already unmapped OR whose mapped grace window (epochs or wall time) has elapsed.
+// Pass 0 (safe_only): sweep_safe_retired_frames_locked.
 // Pass 1 (only when safe_only == false, i.e. pool/slab budget exhausted): reclaims oldest
-// remaining retired frames in batches of max(n, 64) until a span of length `n` fits.
+// remaining retired frames in batches of max(n, 64) until a span of length `n` fits. A reader may
+// still hold those: each counts as forced.
 void reclaim_retired_frames_locked(XMemState& st,
                                    const VirtualRegion* frames,
                                    uint64_t n,
@@ -1581,7 +1620,7 @@ void reclaim_retired_frames_locked(XMemState& st,
     if (st.retired_frame_queue.empty()) {
         return;
     }
-    // Pass 0: single O(R) sweep over safe-to-reclaim frames (unmapped source or past grace window).
+    // Pass 0: single O(R) sweep over safe-to-reclaim frames.
     sweep_safe_retired_frames_locked(st);
     if (safe_only || st.retired_frame_queue.empty()) {
         return;
@@ -1599,6 +1638,8 @@ void reclaim_retired_frames_locked(XMemState& st,
         std::max<size_t>(static_cast<size_t>(n), size_t{256}),
         (total_queued + kMaxPass1Probes - 1) / kMaxPass1Probes);
     std::deque<XMemState::RetiredFrame> kept_pinned;
+    const reader_epochs::Horizon horizon = reader_epochs::horizon();
+    const uint64_t now_us = steady_microseconds();
     for (size_t probe = 0; probe < kMaxPass1Probes && !st.retired_frame_queue.empty(); ++probe) {
         size_t erased = 0;
         const size_t target =
@@ -1615,6 +1656,9 @@ void reclaim_retired_frames_locked(XMemState& st,
                 continue;
             }
             if (erase_retired_frame_locked(st, rf.va)) {
+                if (!reader_epochs::safe(horizon, rf.reader_stamp)) {
+                    reclaim_forced_locked(st, horizon, now_us >= rf.retired_us ? now_us - rf.retired_us : 0);
+                }
                 ++erased;
             }
         }
@@ -1706,9 +1750,9 @@ RelocateResult relocate_run_locked(XMemState& st,
     }
 
     // Keep stale retired frames from accumulating and fragmenting CompactSlabs (O(1) amortized:
-    // rate-limited by half the grace epoch/wall-time window so we never rescan fresh frames).
+    // rate-limited by retired_frame_sweep_due_locked).
     if (frames->pool_view_deferred &&
-        st.retired_frame_queue.size() > kRetiredFrameMappedEpochGrace * 2 &&
+        st.retired_frame_queue.size() > kRetiredSweepEpochs * 4 &&
         retired_frame_sweep_due_locked(st)) {
         sweep_safe_retired_frames_locked(st);
         release_empty_compact_slabs_locked(st);
@@ -1885,6 +1929,7 @@ RelocateResult relocate_run_locked(XMemState& st,
     }
     batch.insert(batch.end(), alias_batch.begin(), alias_batch.end());
     guest_window::map_slots_batch(batch.data(), batch.size());
+    stamp_retirements_locked(st);
     relocation_scope.end();
     if (xmem_ring::active()) {
         // #2419: bytes of the old frame that differ from the new one right after the switch: a store
@@ -2262,6 +2307,7 @@ MapResult map_slot_locked(XMemState& st,
         if (!page.window_slots.empty()) {
             const uint64_t src_slot = page.window_slots.size() == 1 ? page.window_slots[0] : 0;
             retire_store_locked(st, old_store, src_slot);
+            stamp_retirements_locked(st);  // the slots show the new bytes already
         } else {
             default_guest_heap().free(old_store);
         }
@@ -4701,6 +4747,7 @@ void xmem_reset_for_testing() {
     st.last_retired_frame_sweep_us = 0;
     st.retired_stores_reclaimed = 0;
     st.retired_stores_since_segment_reclaim = 0;
+    st.retired_forced = 0;
     g_defer_pool_view_commit.store(kDefaultDeferPoolViewCommit, std::memory_order_relaxed);
     g_defer_pool_view_commit_force_small.store(false, std::memory_order_relaxed);
     g_compact_slab_reclaim_threshold_bytes.store(
@@ -4742,6 +4789,8 @@ XMemCompactSlabSummary xmem_compact_slab_summary() {
         out.max_end = std::max(out.max_end, slab.base + slab.size);
     }
     out.released = st.compact_slabs_released;
+    out.retired = st.retired_frames.size() + st.retired_stores.size();
+    out.retired_forced = st.retired_forced;
     return out;
 }
 

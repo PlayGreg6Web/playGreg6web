@@ -655,7 +655,8 @@ def _format_linear_memory_digest(lm: Mapping[str, Any]) -> list[str]:
         f"  linear_memory owners: guest_heap committed={mb(gh.get('committed'))} live={mb(gh.get('live'))}; "
         f"xmem heap={mb(xm.get('heap'))} virtual={mb(xm.get('virtual_committed'))} "
         f"pages resident={mb(xm.get('pages_resident'))}/{mb(xm.get('pages_nominal'))}; "
-        f"compact_slabs={mb(cs.get('bytes'))} x{cs.get('count', 0)} max_end={cs.get('max_end')}",
+        f"compact_slabs={mb(cs.get('bytes'))} x{cs.get('count', 0)} max_end={cs.get('max_end')} "
+        f"retired={cs.get('retired', 0)} forced={cs.get('retired_forced', 0)}",
         *growth,
     ]
 

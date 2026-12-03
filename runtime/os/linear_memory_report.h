@@ -42,6 +42,8 @@ struct LinearMemoryInput {
     uint64_t compact_slab_count = 0;
     uint64_t compact_slab_max_end = 0;
     uint64_t compact_slabs_released = 0;
+    uint64_t retired = 0;
+    uint64_t retired_forced = 0;
     // Runtime-heap owners (below runtime_limit).
     uint64_t shadow_resident = 0;
     uint64_t shadow_covered = 0;
@@ -92,7 +94,8 @@ inline std::string linear_memory_json(const LinearMemoryInput& in) {
                     n(in.xmem_pages_resident) + ",\"pages_in_store\":" + n(in.xmem_pages_store) +
                     "},\"compact_slabs\":{\"bytes\":" + n(in.compact_slab_bytes) + ",\"count\":" +
                     n(in.compact_slab_count) + ",\"max_end\":" + hex(in.compact_slab_max_end) +
-                    ",\"released\":" + n(in.compact_slabs_released) + "}},\"band_size\":" + n(l.band_size) +
+                    ",\"released\":" + n(in.compact_slabs_released) + ",\"retired\":" + n(in.retired) +
+                    ",\"retired_forced\":" + n(in.retired_forced) + "}},\"band_size\":" + n(l.band_size) +
                     ",\"bands\":[";
     // Only bands holding something: [base, committed, touched].
     bool first = true;

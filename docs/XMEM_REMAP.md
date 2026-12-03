@@ -88,3 +88,34 @@ After the fix, phase 4 sees 0 trap deltas and 0 zero bytes over ~1.9e9 raw loads
   the swap atomic for the page as a whole. But mirrored reservations are plain arena memory, not
   views, so that needs the arena to back them with sections (as the shared zone does). It is not
   needed for the guarantee above.
+
+## Reusing retired frames (reader epochs, #2419)
+
+A run relocation (`relocate_run_locked`) copies the run to new frames, publishes the new deltas
+and retires the old frames (and displaced store blocks). A guest thread that loaded an old delta
+just before the switch still reads the old frame. Before, a retired frame whose slot stayed mapped
+was reused after 32 relocations or 20 ms. A thread descheduled longer than that (common in Chrome:
+pthreads parked by the scheduler, GC pauses, tab throttling, clock holds) then read another page's
+bytes through its delta. `runtime/tests/test_reader_epochs.cpp` reproduces it: a reader that
+stalls 30 ms between loading the delta and reading sees reused data under the old grace.
+
+Now `os/reader_epochs.h` decides:
+
+- Lifted code never keeps a delta across a call (every call and guest store reloads it), so a guest
+  thread holds no delta when it calls into the runtime. `call_guest` marks the thread online;
+  every import call (`__playgta6_indirect_call` reaching a synthetic target) publishes the global
+  epoch it has seen (`quiesce`, one atomic load and at most one store, nothing per load). A thread
+  parked in a blocking wait (`guest_window::ScopedSuspendWritePins`) is offline and holds nothing.
+- XMem stamps each retirement with `advance()` after the new deltas are published. A retired frame
+  or store is reused when its source slot is unmapped (as before), or when every other online
+  thread has published an epoch at or above its stamp.
+- A thread that never passes an epoch (long host work inside one import, a load-only spin loop)
+  holds retirements back for at most 1 s (`kRetiredFallbackGraceUs`). Reusing one then, or in
+  reclaim pass 1 (no free span left in the pool view, or compact slabs above their reclaim
+  threshold), is forced: counted in `retired_forced` (linear-memory report, `compact_slabs`) and
+  logged as `[xmem] retired frame reused before every reader passed it` (1st, 2nd, 4th, ...).
+
+Rules for host code: do not keep a translated window pointer across a blocking wait or a call back
+into guest code; keep the guest VA and translate again (the sync objects already do), or hold a
+`WritePin`. A suspended `WritePin` does not keep its frame: a host write after the wait through a
+pointer translated before it can still land in a retired frame (unchanged by this scheme).

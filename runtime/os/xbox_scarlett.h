@@ -427,6 +427,8 @@ struct XMemCompactSlabSummary {
     uint64_t count = 0;
     uint64_t max_end = 0;   // guest VA past the highest live slab (0: none)
     uint64_t released = 0;  // slabs released so far
+    uint64_t retired = 0;         // retired frames + stores waiting for readers
+    uint64_t retired_forced = 0;  // reused before every reader passed them (os/reader_epochs.h)
 };
 XMemCompactSlabSummary xmem_compact_slab_summary();
 void xmem_reset_for_testing();

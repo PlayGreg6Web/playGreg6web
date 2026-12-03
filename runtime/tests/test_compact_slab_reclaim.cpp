@@ -1,5 +1,6 @@
 #include "os/guest_heap.h"
 #include "os/guest_window.h"
+#include "os/reader_epochs.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/xbox_scarlett.h"
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -162,6 +164,51 @@ void verify_run_stamps(uint64_t run_base, size_t len, uint32_t tag_prefix) {
     }
 }
 
+// A guest thread that went online and then stopped passing epochs (descheduled, or stuck in a
+// load-only loop): retired frames whose source slots stay mapped must wait for it.
+class LaggingReader {
+public:
+    LaggingReader()
+        : thread_([this] {
+              const playgta6::os::reader_epochs::GuestCodeScope online;
+              for (uint32_t seen = 0;;) {
+                  const uint32_t want = quiesce_requests_.load(std::memory_order_acquire);
+                  if (want != seen) {
+                      playgta6::os::reader_epochs::quiesce();
+                      seen = want;
+                      quiesced_.store(seen, std::memory_order_release);
+                  }
+                  if (stop_.load(std::memory_order_acquire)) {
+                      return;
+                  }
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+              }
+          }) {
+        quiesce();  // online from here
+    }
+    ~LaggingReader() {
+        stop_.store(true, std::memory_order_release);
+        thread_.join();
+    }
+    // Lets the reader pass the current epoch once (an import call) and waits until it did.
+    void quiesce() {
+        const uint32_t want = quiesce_requests_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        while (quiesced_.load(std::memory_order_acquire) != want) {
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    std::atomic<uint32_t> quiesce_requests_{0};
+    std::atomic<uint32_t> quiesced_{0};
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+uint64_t retired_forced() {
+    return playgta6::os::scarlett::xmem_compact_slab_summary().retired_forced;
+}
+
 void unmap_run(uint64_t run_base, size_t len) {
     std::vector<uint64_t> vas(len, 0);
     std::vector<uint64_t> zeros(len, 0);
@@ -305,9 +352,10 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
 
     // Set threshold to 16 MiB (2 x 8 MiB slabs).
     xmem_set_compact_slab_reclaim_threshold_for_testing(16 * MiB);
-    // Pin the 20 ms retired-frame grace clock so a descheduled CI thread cannot age the retired
-    // frames out before they are counted (epoch aging stays active).
+    // Pin the fallback grace clock and keep a reader behind so the retired frames stay until
+    // Pass-1 needs them.
     xmem_set_retire_clock_for_testing(1'000'000);
+    LaggingReader reader;
 
     // Fill 2 slabs (16 MiB total) by mapping two 80-page (5 MiB) runs -> reaches 16 MiB threshold.
     const uint64_t run_a = W + 64 * k64K;
@@ -319,7 +367,7 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
 
     // Extend run_a by 24 pages so run_a relocates and leaves freshly retired frames whose
-    // `source_slot` lies inside run_a (still mapped, within < 20 ms & < 32 epochs).
+    // `source_slot` lies inside run_a (still mapped, the reader has not passed them).
     for (size_t i = 80; i < 104; ++i) {
         const uint64_t si = run_a + i * k64K;
         CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &fx.pfn[i]) == 1);
@@ -329,6 +377,9 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
     const size_t retired_after_run_a = xmem_retired_frame_count_for_testing();
     CHECK(retired_after_run_a > 0);
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    // The reader passes run_a's retirements (their frames become reusable by the next sweep) and
+    // then lags behind every retirement of the churn below.
+    reader.quiesce();
 
     // Hold a WritePin on run_a from another thread while churning runs above the threshold:
     // Pass-1 must preserve run_a's pinned retired frames while reclaiming non-pinned retired
@@ -352,8 +403,8 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
         std::this_thread::yield();
     }
 
-    // Churn several medium runs in quick succession (< 20 ms, < 32 epochs): without Pass-1
-    // reclaim-before-grow, retired frames would block reuse and balloon slabs far past 32 MiB.
+    // Churn several medium runs while the reader lags: without Pass-1 reclaim-before-grow, retired
+    // frames would block reuse and balloon slabs far past 32 MiB.
     for (size_t iter = 0; iter < 12; ++iter) {
         const uint64_t churn_base = W + (1024 + (iter % 2) * 128) * k64K;
         const size_t pfn_off = 256 + (iter % 4) * 64;
@@ -377,18 +428,19 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
     xmem_set_retire_clock_for_testing(0);
 }
 
-// 4. Tighter 20 ms / 32-epoch retired-frame grace window reclaims mapped retired frames promptly.
-void test_retired_frame_tight_grace_window() {
+// 4. Mapped retired frames wait for a reader that has not passed their epoch, however long it
+//    takes (the old 20 ms grace is gone), go as soon as it passes one, and a reader that never does
+//    holds them back only for the fallback grace (counted as forced).
+void test_retired_frames_wait_for_lagging_reader() {
     DeferredPoolFixture fx;
     CHECK(fx.init(512));
+    xmem_set_retire_clock_for_testing(1'000'000);
+    auto reader = std::make_unique<LaggingReader>();
 
-    // Create a run and force a relocation so its old slab frames enter retired_frames while its
-    // window slots remain mapped.
-    xmem_set_retire_clock_for_testing(1'000'000);  // deterministic grace clock, advanced below
+    // Create a run, block its rightward growth, then extend it: it relocates and retires its old
+    // slab frames while its window slots stay mapped.
     const uint64_t run_base = W + 64 * k64K;
     map_run_and_stamp(fx.pfn, 0, run_base, 24, 0x61000000u);
-    // Map a second run right next to it in slab space to block rightward growth, then extend
-    // run_base to force relocation and produce retired frames.
     const uint64_t blocker = W + 256 * k64K;
     map_run_and_stamp(fx.pfn, 100, blocker, 100, 0x62000000u);
     for (size_t i = 24; i < 64; ++i) {
@@ -398,21 +450,48 @@ void test_retired_frame_tight_grace_window() {
         CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
     }
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    CHECK(xmem_retired_frame_count_for_testing() > 0);
 
-    // Advance the clock 30 ms (> 20 ms kRetiredFrameMappedGraceUs), then unmap: every previously
-    // retired frame must age out and be reclaimed by that unmap itself (previously took 250 ms!),
-    // whatever the slab layout.
+    // 30 ms later (past the old 20 ms grace) an unmap sweeps: run_base's retired frames stay.
     xmem_set_retire_clock_for_testing(1'030'000);
     unmap_run(blocker, 100);
-    CHECK(xmem_retired_frame_count_for_testing() == 0);
-    // A small run placement may relocate and retire fresh frames of its own; once it is unmapped
-    // a later (>= 10 ms) unmap sweeps those too.
+    const size_t held = xmem_retired_frame_count_for_testing();
+    CHECK(held > 0);
+
+    // The reader passes an epoch (an import call): the next sweep reuses them, nothing forced.
+    reader->quiesce();
     const uint64_t probe = W + 1024 * k64K;
     map_run_and_stamp(fx.pfn, 300, probe, 4, 0x63000000u);
     xmem_set_retire_clock_for_testing(1'060'000);
+    reader->quiesce();
     unmap_run(probe, 4);
-
     CHECK(xmem_retired_frame_count_for_testing() == 0);
+    CHECK(retired_forced() == 0);
+    verify_run_stamps(run_base, 64, 0x61000000u);
+
+    // Retire again while the reader lags: only the fallback grace (1 s) frees them, counted.
+    const uint64_t run2 = W + 1536 * k64K;
+    map_run_and_stamp(fx.pfn, 320, run2, 8, 0x65000000u);
+    const uint64_t blocker2 = W + 2048 * k64K;
+    map_run_and_stamp(fx.pfn, 400, blocker2, 40, 0x64000000u);
+    for (size_t i = 8; i < 40; ++i) {
+        const uint64_t si = run2 + i * k64K;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &fx.pfn[320 + i]) == 1);
+        const uint32_t ti = 0x65000000u | static_cast<uint32_t>(i);
+        CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
+    }
+    xmem_set_retire_clock_for_testing(1'500'000);
+    unmap_run(blocker2, 40);
+    CHECK(xmem_retired_frame_count_for_testing() > 0);
+    CHECK(retired_forced() == 0);
+    xmem_set_retire_clock_for_testing(2'200'000);
+    map_run_and_stamp(fx.pfn, 450, blocker2, 2, 0x66000000u);
+    unmap_run(blocker2, 2);
+    CHECK(xmem_retired_frame_count_for_testing() == 0);
+    CHECK(retired_forced() > 0);
+    verify_run_stamps(run2, 40, 0x65000000u);
+
+    reader.reset();
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
     verify_run_stamps(run_base, 64, 0x61000000u);
     xmem_set_retire_clock_for_testing(0);
@@ -579,7 +658,7 @@ int main() {
     test_8mib_slab_sizing_and_tight_padding();
     test_empty_slab_release_and_lower_va_reuse();
     test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety();
-    test_retired_frame_tight_grace_window();
+    test_retired_frames_wait_for_lagging_reader();
     test_stress_streaming_cycles_bounded_va_and_data_integrity();
     test_single_scatter_call_long_run_moves_each_page_once();
     if (g_failures != 0) {
