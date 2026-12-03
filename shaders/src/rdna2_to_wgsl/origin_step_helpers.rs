@@ -450,10 +450,17 @@ impl CbvMaskedByteOffset {
 /// Kept strictly disjoint from `LaneAuxState` (uniform root constants are NEVER promoted into
 /// `LaneIndex`) and from `OriginState::UserTable` (so unmasked pointers and invalid masks such
 /// as `-2`, `-3`, or `-8` never falsely emit `stride == 1`).
+///
+/// Separately tracks SGPRs proven to hold exactly `root_const(user_sgpr) + byte_offset`
+/// (unmasked, `byte_offset % 4 == 0`): seeded for live-on-entry user SGPRs and carried by
+/// `s_mov_b32` / constant `s_add` / `s_addk_i32` (also in place). Any other write clears it. Only an
+/// SMEM `soffset` consumes it, where the ignored address LSBs make it equal to the masked form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CbvByteOffsetState {
     present: u128,
     slots: [Option<CbvMaskedByteOffset>; TRACKED_SGPR_COUNT],
+    exact_present: u128,
+    exact_slots: [Option<CbvMaskedByteOffset>; TRACKED_SGPR_COUNT],
 }
 
 impl Default for CbvByteOffsetState {
@@ -461,6 +468,8 @@ impl Default for CbvByteOffsetState {
         Self {
             present: 0,
             slots: [None; TRACKED_SGPR_COUNT],
+            exact_present: 0,
+            exact_slots: [None; TRACKED_SGPR_COUNT],
         }
     }
 }
@@ -475,6 +484,8 @@ impl CbvByteOffsetState {
         }
     }
 
+    /// Sets the masked offset of `reg` and drops its exact offset (every SGPR write lands here or
+    /// in [`Self::clear`]; exact copies re-add theirs with [`Self::set_exact`] afterwards).
     #[inline]
     pub(super) fn set(&mut self, reg: u8, val: Option<CbvMaskedByteOffset>) {
         if reg <= MAX_TRACKED_SGPR {
@@ -484,14 +495,34 @@ impl CbvByteOffsetState {
             } else {
                 self.present &= !(1u128 << reg);
             }
+            self.exact_slots[usize::from(reg)] = None;
+            self.exact_present &= !(1u128 << reg);
         }
     }
 
     #[inline]
     pub(super) fn clear(&mut self, reg: u8) {
+        self.set(reg, None);
+    }
+
+    #[inline]
+    pub(super) fn get_exact(&self, reg: u8) -> Option<CbvMaskedByteOffset> {
+        if reg <= MAX_TRACKED_SGPR && ((self.exact_present >> reg) & 1) != 0 {
+            self.exact_slots[usize::from(reg)]
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_exact(&mut self, reg: u8, val: Option<CbvMaskedByteOffset>) {
         if reg <= MAX_TRACKED_SGPR {
-            self.slots[usize::from(reg)] = None;
-            self.present &= !(1u128 << reg);
+            self.exact_slots[usize::from(reg)] = val;
+            if val.is_some() {
+                self.exact_present |= 1u128 << reg;
+            } else {
+                self.exact_present &= !(1u128 << reg);
+            }
         }
     }
 
@@ -503,11 +534,17 @@ impl CbvByteOffsetState {
         other: &Self,
         src_origins: &[SgprOrigin; TRACKED_SGPR_COUNT],
     ) -> bool {
-        let mut mask = self.present | other.present;
-        if mask == 0 {
-            return false;
-        }
         let mut changed = false;
+        let join = |r: usize, cur: Option<CbvMaskedByteOffset>, src| {
+            if matches!(dst_origins[r], SgprOrigin::Unwritten) {
+                src
+            } else if matches!(src_origins[r], SgprOrigin::Unwritten) || cur == src {
+                cur
+            } else {
+                None
+            }
+        };
+        let mut mask = self.present | other.present;
         while mask != 0 {
             let r = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -515,18 +552,25 @@ impl CbvByteOffsetState {
                 break;
             }
             let cur = self.slots[r];
-            let src = other.slots[r];
-            let joined = if matches!(dst_origins[r], SgprOrigin::Unwritten) {
-                src
-            } else if matches!(src_origins[r], SgprOrigin::Unwritten) {
-                cur
-            } else if cur == src {
-                cur
-            } else {
-                None
-            };
+            let joined = join(r, cur, other.slots[r]);
             if joined != cur {
+                let exact = self.get_exact(r as u8);
                 self.set(r as u8, joined);
+                self.set_exact(r as u8, exact);
+                changed = true;
+            }
+        }
+        let mut mask = self.exact_present | other.exact_present;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if r >= TRACKED_SGPR_COUNT {
+                break;
+            }
+            let cur = self.exact_slots[r];
+            let joined = join(r, cur, other.exact_slots[r]);
+            if joined != cur {
+                self.set_exact(r as u8, joined);
                 changed = true;
             }
         }

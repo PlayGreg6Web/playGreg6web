@@ -15,6 +15,8 @@ use super::wgsl_emit::*;
 mod alu_cfg;
 #[path = "tests_analysis.rs"]
 mod analysis;
+#[path = "tests_cbv_index_offset.rs"]
+mod cbv_index_offset;
 #[path = "tests_frag_builtins.rs"]
 mod frag_builtins;
 #[path = "tests_scalar_rc.rs"]

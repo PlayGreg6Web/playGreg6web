@@ -26,7 +26,7 @@ use origin_analysis_lane::{LaneAuxState, WritelaneSpillMap, collect_writelane_sp
 
 #[path = "origin_step_helpers.rs"]
 mod origin_step_helpers;
-use origin_step_helpers::CbvByteOffsetState;
+use origin_step_helpers::{CbvByteOffsetState, CbvMaskedByteOffset};
 
 #[path = "origin_step_smem_buf.rs"]
 mod origin_step_smem_buf;
@@ -623,6 +623,45 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
     unreferenced
 }
 
+/// Seeds the exact `root_const(user_sgpr) + 0` offset of every live-on-entry user SGPR, so
+/// `s_buffer_load_dword` soffsets copied or offset from it can resolve as
+/// `index_offset { stride: 1 }` (#2419). Writes clear it through the step functions; programs
+/// with SGPR writes no step can attribute to a register (relative `s_movreld*` /
+/// `s_movrelsd_2_b32` destinations, undecoded instructions) get no seed.
+fn seed_exact_user_sgpr_offsets(
+    cbv_off: &mut CbvByteOffsetState,
+    entry_state: &OriginState,
+    active: &[Rdna2Instruction],
+) {
+    if active.iter().any(|inst| {
+        matches!(
+            inst.detail,
+            Rdna2Detail::Sop1 {
+                op: 0x30 | 0x31 | 0x49,
+                ..
+            } | Rdna2Detail::Unknown { .. }
+        )
+    }) {
+        return;
+    }
+    for reg in 0..=MAX_TRACKED_SGPR {
+        if let SgprOrigin::UserTable {
+                user_sgpr,
+                byte_offset: 0,
+            } = entry_state.sgpr_origin(reg)
+            && user_sgpr == u32::from(reg)
+        {
+            cbv_off.set_exact(
+                reg,
+                Some(CbvMaskedByteOffset {
+                    user_sgpr,
+                    byte_offset: 0,
+                }),
+            );
+        }
+    }
+}
+
 /// Detect descriptor-table V#/T#/S# indirections (`s_load_dword*`) and track console user-data
 /// SGPR provenance (`s8+` graphics, `s4+` compute, `s16+` mesh) across CFG basic blocks, SALU
 /// address derivation, 2-level nested table pointers, VGPR lane/uniform spills, hardware VB-table
@@ -705,6 +744,9 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
     if let Some(slot) = block_in.get_mut(entry) {
         *slot = Some(entry_state.clone());
         worklist.insert(entry);
+    }
+    if let Some(entry_cbv_off) = block_cbv_byte_off_in.get_mut(entry) {
+        seed_exact_user_sgpr_offsets(entry_cbv_off, &entry_state, active);
     }
 
     let mut state = entry_state.clone();

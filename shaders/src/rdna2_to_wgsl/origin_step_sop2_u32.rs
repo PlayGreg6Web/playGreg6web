@@ -1180,8 +1180,18 @@ pub(super) fn step_sop2_u32(
         ) {
             next_origin = SgprOrigin::Unknown;
         }
+        let next_exact_off = match (*op, c0, c1) {
+            (0x00 | 0x02, None, Some(imm)) => cbv_byte_off
+                .get_exact(*ssrc0)
+                .and_then(|m| m.add_const_offset(imm as i32)),
+            (0x00 | 0x02, Some(imm), None) => cbv_byte_off
+                .get_exact(*ssrc1)
+                .and_then(|m| m.add_const_offset(imm as i32)),
+            _ => None,
+        };
         state.set_sgpr_origin_with_reason(*sdst, next_origin, sop2_reason);
         cbv_byte_off.set(*sdst, next_cbv_off);
+        cbv_byte_off.set_exact(*sdst, next_exact_off);
         update_sop2_u32_lane_aux(
             aux,
             *op,

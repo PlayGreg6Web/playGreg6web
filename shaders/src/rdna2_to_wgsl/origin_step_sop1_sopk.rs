@@ -889,8 +889,14 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     _ => None,
                 };
+                let next_exact_off = if *op == 0x03 {
+                    cbv_byte_off.get_exact(*ssrc0)
+                } else {
+                    None
+                };
                 state.set_sgpr_origin_with_reason(*sdst, next, next_reason);
                 cbv_byte_off.set(*sdst, next_cbv_off);
+                cbv_byte_off.set_exact(*sdst, next_exact_off);
                 if (*op == 0x03 && ((*ssrc0 == 126 && !was_exec_narrowed) || src_was_full_exec))
                     || (matches!(*op, 0x3C..=0x45) && !was_exec_narrowed)
                 {
@@ -1107,8 +1113,13 @@ pub(super) fn step_sopc_sop1_sopk(
                     0x0F => cbv_byte_off.get(*sdst).and_then(|m| m.add_const_offset(imm)),
                     _ => None,
                 };
+                let next_sopk_exact_off = match *op {
+                    0x0F => cbv_byte_off.get_exact(*sdst).and_then(|m| m.add_const_offset(imm)),
+                    _ => None,
+                };
                 state.set_sgpr_origin_with_reason(*sdst, next_sopk, sopk_reason);
                 cbv_byte_off.set(*sdst, next_sopk_cbv_off);
+                cbv_byte_off.set_exact(*sdst, next_sopk_exact_off);
                 update_sopk_lane_aux(aux, *op, *sdst, next_sopk, prev_lane);
                 clear_pending_xor_if(state, *sdst);
                 // s_call_b64 writes the 64-bit return PC into s[sdst:sdst+1].

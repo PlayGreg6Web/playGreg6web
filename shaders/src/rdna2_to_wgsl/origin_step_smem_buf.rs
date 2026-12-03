@@ -568,7 +568,19 @@ pub(super) fn step_smem(
                                 byte_offset,
                             ))
                         }
+                        // SMEM ignores the two address LSBs, so an exact unmasked `rc + k`
+                        // soffset (`k % 4 == 0`) reads `(rc & !3) + k` like the masked form.
+                        // The origin must still agree, as a guard against a stale entry.
                         _ => soffset_cbv_byte_offset
+                            .or_else(|| {
+                                cbv_byte_off.get_exact(*soffset).filter(|m| {
+                                    soffset_origin
+                                        == SgprOrigin::UserTable {
+                                            user_sgpr: m.user_sgpr,
+                                            byte_offset: m.byte_offset as i32,
+                                        }
+                                })
+                            })
                             .map(|m| (m.user_sgpr, 1u32, m.byte_offset)),
                     }
                 {
