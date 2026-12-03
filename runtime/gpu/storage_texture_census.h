@@ -103,7 +103,7 @@ struct StorageFormatHint {
     uint64_t hits = 0;
 };
 
-inline constexpr size_t kMaxStorageFormatHints = 256;
+inline constexpr size_t kMaxStorageFormatHints = 4096;
 
 void note_storage_format_hint(const StorageFormatHint& hint);
 void reset_storage_format_hints();

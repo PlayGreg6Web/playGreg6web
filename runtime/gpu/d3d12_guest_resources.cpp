@@ -2353,6 +2353,13 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         ++round_skipped;
                         continue;
                     }
+                    bridge::TextureInfo saved_info{};
+                    const bool has_info = bridge_->texture_info(cand.resource_id, &saved_info);
+                    if (has_info && (saved_info.swapchain || saved_info.render_target ||
+                                     saved_info.depth_stencil || saved_info.storage)) {
+                        ++round_skipped;
+                        continue;
+                    }
                     const auto key_it = address_texture_keys_.find(cand.resource_id);
                     const auto victim_it = key_it != address_texture_keys_.end()
                                                ? address_textures_.find(key_it->second)
@@ -2376,9 +2383,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     // textures backed by guest virtual memory (#2419, #663): destroy the host texture and
                     // re-park its CreateTexture2 packet in deferred_creates_ so the next bind transparently
                     // re-materializes and re-uploads all mips at 100% full resolution from gpu_va.
-                    bridge::TextureInfo saved_info{};
-                    if (!bridge_->texture_info(cand.resource_id, &saved_info) || saved_info.swapchain ||
-                        saved_info.render_target || saved_info.depth_stencil || saved_info.storage) {
+                    if (!has_info) {
                         ++round_skipped;
                         continue;
                     }
@@ -2899,7 +2904,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     // - Deferred textures add to pending_ first so host_used() and peak_ never count them.
     // - A concurrent submit that materializes `id` via emit_locked() is guaranteed to find `id`
     //   already in texture_budget() when calling set_texture_resident(id).
-    texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/false, /*evictable=*/true,
+    texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/can_render_uav,
+                                      /*evictable=*/!can_render_uav && !can_store,
                                       /*resident=*/!defer_this);
     if (reused_id == 0 && chain_bytes != 0) {
         texture_budget().note_created(chain_bytes);
@@ -5219,7 +5225,7 @@ bool Resource::initialize() {
                 // Register before publishing to state_bridge() so concurrent materialization always
                 // finds this id in texture_budget() and tracked_textures_.
                 texture_budget().register_texture(id_, budget_bytes_, dev.present_epoch(),
-                                                  /*pinned=*/rt || depth || back_buffer_.load(),
+                                                  /*pinned=*/rt || depth || can_render_uav || back_buffer_.load(),
                                                   /*evictable=*/evictable_placed,
                                                   /*resident=*/!dev.gpu_object_pending(id_));
                 texture_budget().note_created(budget_bytes_);
@@ -6163,9 +6169,12 @@ void Device::CreateRenderTargetView(InterfaceArg<IResourceHost> resource, uint64
     if (va_watch::active()) {
         va_watch_resource("descriptor RTV", static_cast<const Resource*>(resource.get()), "CreateRenderTargetView at handle " + hex(dest));
     }
-    const d3d::Status s = heaps_.create_render_target_view(resource_id(resource), desc, d3d::CpuDescriptorHandle{dest});
+    const uint32_t res_id = resource_id(resource);
+    const d3d::Status s = heaps_.create_render_target_view(res_id, desc, d3d::CpuDescriptorHandle{dest});
     if (s != d3d::Status::Ok) {
         note_bad_argument(std::string("CreateRenderTargetView: ") + d3d::status_name(s));
+    } else if (res_id != 0) {
+        texture_budget().set_texture_pinned(res_id, true);
     }
 }
 
@@ -6205,9 +6214,12 @@ void Device::CreateDepthStencilView(InterfaceArg<IResourceHost> resource, uint64
         }
         desc = &vd;
     }
-    const d3d::Status s = heaps_.create_depth_stencil_view(resource_id(resource), desc, d3d::CpuDescriptorHandle{dest});
+    const uint32_t res_id = resource_id(resource);
+    const d3d::Status s = heaps_.create_depth_stencil_view(res_id, desc, d3d::CpuDescriptorHandle{dest});
     if (s != d3d::Status::Ok) {
         note_bad_argument(std::string("CreateDepthStencilView: ") + d3d::status_name(s));
+    } else if (res_id != 0) {
+        texture_budget().set_texture_pinned(res_id, true);
     }
 }
 

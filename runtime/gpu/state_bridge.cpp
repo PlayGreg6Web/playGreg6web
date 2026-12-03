@@ -609,6 +609,7 @@ StateBridgeDevice::StateBridgeDevice(d3d::DescriptorHeapRegistry& heaps,
     options_.root_constant_ring_bytes =
         std::max(align_up(options_.root_constant_ring_bytes, kRootConstantAlignment), kRootConstantAlignment);
     pso::PipelineCacheOptions cache_options;
+    cache_options.eviction = options_.pipeline_cache_eviction;
     cache_options.id_allocator = options_.id_allocator;
     pipeline_cache_ = std::make_unique<pso::PipelineCache>(std::move(cache_options));
 }
@@ -2015,11 +2016,10 @@ void StateBridgeDevice::ensure_layout_emitted_impl(PipelineLayoutRecord* layout,
                                 group->layout_entries.data(),
                                 static_cast<uint32_t>(group->layout_entries.size() * sizeof(GpuBindGroupLayoutEntry)));
             };
-            if (by_prewarm) {
-                emit_group(encoder);
-            } else {
-                emit_device_object(group->id, encoder, emit_group);
-            }
+            // Always route through emit_device_object (even for prewarm) so Device::emit_locked
+            // atomically materializes BGL/PL before whichever consumer (CreateBindGroup2 or
+            // CreateRenderPipeline2/CreateComputePipeline2) reaches submit_mutex_ first.
+            emit_device_object(group->id, encoder, emit_group);
             group->emitted = true;
             group->emitted_by_prewarm = by_prewarm;
         }
@@ -2033,11 +2033,7 @@ void StateBridgeDevice::ensure_layout_emitted_impl(PipelineLayoutRecord* layout,
         dst.emit_packet(GpuOpcode::CreatePipelineLayout, &header, sizeof(header), group_ids,
                         static_cast<uint32_t>(n * sizeof(uint32_t)));
     };
-    if (by_prewarm) {
-        emit_pl(encoder);
-    } else {
-        emit_device_object(layout->id, encoder, emit_pl);
-    }
+    emit_device_object(layout->id, encoder, emit_pl);
     layout->emitted_by_prewarm = by_prewarm;
     layout->emitted.store(true, std::memory_order_release);
 }
@@ -5037,7 +5033,11 @@ void StateBridgeDevice::release_pipeline_state(std::unique_ptr<GraphicsPipelineS
         return;
     }
     for (uint32_t id : state->pso_.release(*pipeline_cache_)) {
-        encoder.destroy_resource(id);
+        if (is_resource_recorded(id)) {
+            defer_destroy_resource(id);
+        } else {
+            destroy_or_defer_resource(id, encoder);
+        }
     }
 }
 
@@ -5794,6 +5794,16 @@ void CommandListBridge::OMSetRenderTargets(uint32_t num_render_target_descriptor
     tracker_.OMSetRenderTargets(n, render_target_descriptors != nullptr ? handles.data() : nullptr,
                                 rts_single_handle_to_descriptor_range,
                                 depth_stencil_descriptor != nullptr ? &dsv : nullptr, resolver);
+    uint32_t pin_ids[pso::kMaxColorTargets + 1] = {};
+    size_t pin_count = 0;
+    for (const uint32_t id : om_attachments_) {
+        if (id != 0) {
+            pin_ids[pin_count++] = id;
+        }
+    }
+    if (pin_count != 0) {
+        note_recorded_resources(std::span<const uint32_t>(pin_ids, pin_count));
+    }
 }
 
 void CommandListBridge::ClearRenderTargetView(d3d::CpuDescriptorHandle rtv,
@@ -5804,10 +5814,12 @@ void CommandListBridge::ClearRenderTargetView(d3d::CpuDescriptorHandle rtv,
         return;
     }
     pso::RenderTargetViewInfo info{};
-    if (!device_.resolve_rtv(rtv.ptr, &info) || info.view_id == 0) {
+    uint32_t res_id = 0;
+    if (!device_.resolve_rtv_with_resource(rtv.ptr, &info, &res_id) || info.view_id == 0) {
         diagnostics_ |= BridgeDiag::UnknownTexture;
         return;
     }
+    note_recorded_resource(res_id);
     tracker_.ClearRenderTargetView(info, color_rgba, num_rects, rects);
     drain_events();
 }
@@ -5822,10 +5834,12 @@ void CommandListBridge::ClearDepthStencilView(d3d::CpuDescriptorHandle dsv,
         return;
     }
     pso::DepthStencilViewInfo info{};
-    if (!device_.resolve_dsv(dsv.ptr, &info) || info.view_id == 0) {
+    uint32_t res_id = 0;
+    if (!device_.resolve_dsv_with_resource(dsv.ptr, &info, &res_id) || info.view_id == 0) {
         diagnostics_ |= BridgeDiag::UnknownTexture;
         return;
     }
+    note_recorded_resource(res_id);
     tracker_.ClearDepthStencilView(info, clear_flags, depth, stencil, num_rects, rects);
     drain_events();
 }
@@ -6022,6 +6036,7 @@ void CommandListBridge::drain_events() {
                 device_.record_graphics_pipeline(*key, graphics_pso_->vs_module_id_,
                                                  graphics_pso_->fs_module_id_, graphics_pso_->layout_);
             }
+            note_recorded_resource(e.pipeline_id);
             encoder_.set_pipeline(e.pipeline_id);
             break;
         }
@@ -6066,6 +6081,8 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
     p.color_count = std::min(pass.color_count, kGpuMaxColorAttachments);
     usage_scope_.clear();
     scoped_bind_groups_.clear();
+    const ViewRecord* color_views[kGpuMaxColorAttachments] = {};
+    bool color_is_dummy[kGpuMaxColorAttachments] = {};
     uint32_t att_ids[kGpuMaxColorAttachments * 2 + 2] = {};
     size_t att_id_count = 0;
     for (uint32_t i = 0; i < p.color_count; ++i) {
@@ -6073,10 +6090,56 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
         const bool is_uav_dummy = uav_dummy_target_.view_id != 0 && c.view_id == uav_dummy_target_.view_id;
         const ViewRecord* v = c.view_id != 0 ? device_.view(c.view_id) : nullptr;
         if ((v == nullptr || v->texture_id == 0) && !is_uav_dummy) {
+            if (c.view_id != 0) {
+                diagnostics_ |= BridgeDiag::UnknownTexture;
+            }
             continue;
         }
+        color_views[i] = v;
+        color_is_dummy[i] = is_uav_dummy;
+        if (v != nullptr && v->texture_id != 0) {
+            att_ids[att_id_count++] = v->texture_id;
+            if (v->resource_id != v->texture_id && v->resource_id != 0) {
+                att_ids[att_id_count++] = v->resource_id;
+            }
+        } else {
+            att_ids[att_id_count++] = uav_dummy_target_.texture_id;
+        }
+    }
+    const ViewRecord* ds_v = pass.has_depth_stencil ? device_.view(pass.depth_stencil.view_id) : nullptr;
+    if (ds_v != nullptr && ds_v->texture_id != 0) {
+        att_ids[att_id_count++] = ds_v->texture_id;
+        if (ds_v->resource_id != ds_v->texture_id && ds_v->resource_id != 0) {
+            att_ids[att_id_count++] = ds_v->resource_id;
+        }
+    } else if (pass.has_depth_stencil && pass.depth_stencil.view_id != 0) {
+        diagnostics_ |= BridgeDiag::UnknownTexture;
+    }
+    // Pin BEFORE checking retired() so a concurrent unregister either is caught here or defers its DestroyResource.
+    if (att_id_count != 0) {
+        note_recorded_resources(std::span<const uint32_t>(att_ids, att_id_count));
+    }
+    const bool any_retired =
+        att_id_count != 0 && device_.any_retired_resources(std::span<const uint32_t>(att_ids, att_id_count));
+    auto is_retired_att = [&](uint32_t tex_id, uint32_t res_id) noexcept {
+        return any_retired && tex_id != kGpuSwapchainTextureId &&
+               (device_.retired(tex_id) || (res_id != 0 && res_id != tex_id && device_.retired(res_id)));
+    };
+    for (uint32_t i = 0; i < p.color_count; ++i) {
+        const ViewRecord* v = color_views[i];
+        const bool is_uav_dummy = color_is_dummy[i];
+        if ((v == nullptr || v->texture_id == 0) && !is_uav_dummy) {
+            continue;
+        }
+        const uint32_t tex_id = (v != nullptr && v->texture_id != 0) ? v->texture_id : uav_dummy_target_.texture_id;
+        const uint32_t res_id = (v != nullptr && v->texture_id != 0) ? v->resource_id : 0u;
+        if (is_retired_att(tex_id, res_id)) {
+            diagnostics_ |= BridgeDiag::UnknownTexture;
+            continue;
+        }
+        const pso::ColorAttachmentDesc& c = pass.color[i];
         GpuRenderPassColorAttachment& a = p.color[i];
-        a.texture_id = (v != nullptr && v->texture_id != 0) ? v->texture_id : uav_dummy_target_.texture_id;
+        a.texture_id = tex_id;
         a.load_op = static_cast<uint8_t>(is_uav_dummy ? GpuLoadOp::Clear : static_cast<GpuLoadOp>(c.load_op));
         a.store_op = static_cast<uint8_t>(is_uav_dummy ? GpuStoreOp::Discard : static_cast<GpuStoreOp>(c.store_op));
         a.view = (v != nullptr && v->texture_id != 0) ? v->view : uav_draw_target::make_view_desc();
@@ -6085,26 +6148,22 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
         }
         if (v != nullptr && v->texture_id != 0) {
             usage_scope_.add(v->resource_id, v->range, v->usage);
-            att_ids[att_id_count++] = v->texture_id;
-            if (v->resource_id != v->texture_id && v->resource_id != 0) {
-                att_ids[att_id_count++] = v->resource_id;
-            }
-        } else {
-            att_ids[att_id_count++] = a.texture_id;
         }
     }
-    if (pass.has_depth_stencil) {
-        const pso::DepthStencilAttachmentDesc& d = pass.depth_stencil;
-        if (const ViewRecord* v = device_.view(d.view_id); v != nullptr && v->texture_id != 0) {
+    if (ds_v != nullptr && ds_v->texture_id != 0) {
+        if (is_retired_att(ds_v->texture_id, ds_v->resource_id)) {
+            diagnostics_ |= BridgeDiag::UnknownTexture;
+        } else {
+            const pso::DepthStencilAttachmentDesc& d = pass.depth_stencil;
             GpuRenderPassDepthStencilAttachment& a = p.depth_stencil;
             const bool has_depth = pso::has_depth_aspect(d.format);
             const bool has_stencil = pso::has_stencil_aspect(d.format);
-            a.texture_id = v->texture_id;
+            a.texture_id = ds_v->texture_id;
             a.depth_load_op = static_cast<uint8_t>(d.depth_load_op);
             a.depth_store_op = static_cast<uint8_t>(d.depth_store_op);
             a.stencil_load_op = static_cast<uint8_t>(d.stencil_load_op);
             a.stencil_store_op = static_cast<uint8_t>(d.stencil_store_op);
-            a.view = v->view;
+            a.view = ds_v->view;
             a.depth_clear_value = std::isfinite(d.depth_clear_value)
                                       ? std::clamp(d.depth_clear_value, 0.0f, 1.0f)
                                       : 1.0f;
@@ -6113,28 +6172,22 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
             a.stencil_read_only = (has_stencil && d.stencil_read_only) ? 1 : 0;
             if (!d.depth_read_only) {
                 // A colour twin of the written subresources is behind now.
-                depth_twin_.note_depth_written(v->resource_id, v->view.base_mip_level, v->view.mip_level_count,
-                                               v->view.base_array_layer, v->view.array_layer_count);
+                depth_twin_.note_depth_written(ds_v->resource_id, ds_v->view.base_mip_level, ds_v->view.mip_level_count,
+                                               ds_v->view.base_array_layer, ds_v->view.array_layer_count);
             }
             if (has_stencil && !d.stencil_read_only) {
-                stencil_twin_.note_depth_written(v->resource_id, v->view.base_mip_level, v->view.mip_level_count,
-                                                 v->view.base_array_layer, v->view.array_layer_count);
+                stencil_twin_.note_depth_written(ds_v->resource_id, ds_v->view.base_mip_level,
+                                                 ds_v->view.mip_level_count, ds_v->view.base_array_layer,
+                                                 ds_v->view.array_layer_count);
             }
-            usage_scope_.add(v->resource_id, v->range, v->usage);
-            att_ids[att_id_count++] = v->texture_id;
-            if (v->resource_id != v->texture_id && v->resource_id != 0) {
-                att_ids[att_id_count++] = v->resource_id;
-            }
+            usage_scope_.add(ds_v->resource_id, ds_v->range, ds_v->usage);
             if (!depth_twin_flush_.empty()) {
-                flush_depth_twin(v->resource_id);
+                flush_depth_twin(ds_v->resource_id);
             }
             if (has_stencil && !stencil_twin_flush_.empty()) {
-                flush_stencil_twin(v->resource_id);
+                flush_stencil_twin(ds_v->resource_id);
             }
         }
-    }
-    if (att_id_count != 0) {
-        note_recorded_resources(std::span<const uint32_t>(att_ids, att_id_count));
     }
     encoder_.emit_pod(GpuOpcode::BeginRenderPass, p);
     render_pass_open_ = true;
@@ -9038,6 +9091,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         has_st_spill_slice = true;
     }
     if (!compute_pass_valid_ || compute_pipeline_bound_ != state->pipeline_id_) {
+        note_recorded_resource(state->pipeline_id_);
         encoder_.set_compute_pipeline(state->pipeline_id_);
         compute_groups_.clear();
         compute_pass_valid_ = true;

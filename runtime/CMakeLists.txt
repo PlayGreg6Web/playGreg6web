@@ -607,6 +607,10 @@ else()
     target_link_libraries(test_int_storage_redirect PRIVATE playgta6_core)
     add_test(NAME test_int_storage_redirect COMMAND test_int_storage_redirect)
 
+    add_executable(test_bridge_object_lifetime ../tests/test_bridge_object_lifetime.cpp)
+    target_link_libraries(test_bridge_object_lifetime PRIVATE playgta6_core)
+    add_test(NAME test_bridge_object_lifetime COMMAND test_bridge_object_lifetime)
+
     add_executable(test_small_texture_pool ../tests/test_small_texture_pool.cpp)
     target_link_libraries(test_small_texture_pool PRIVATE playgta6_core)
     add_test(NAME playgta6_small_texture_pool_tests COMMAND test_small_texture_pool)

@@ -391,6 +391,7 @@ struct BridgeOptions {
     st_spill::PoolConfig st_spill_pool{};
     // Bounded LRU cap on dummy R8Unorm color attachments cached for UAV-only (0-RTV/0-DSV) draws.
     size_t max_uav_dummy_targets = uav_draw_target::kDefaultMaxCachedTargets;
+    pso::EvictionPolicy pipeline_cache_eviction = pso::EvictionPolicy::Retain;
 };
 
 inline constexpr uint64_t kUniformOffsetAlignment = 256;
