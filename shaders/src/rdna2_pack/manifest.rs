@@ -1017,7 +1017,9 @@ pub(super) fn translate_manifest_stage(
         expand_rect_list: options.translate.expand_rect_list || expand_rect_list,
         ps_mrt_types,
         tex_component_types: options.translate.tex_component_types.clone(),
+        tex_component_types_by_source: options.translate.tex_component_types_by_source.clone(),
         storage_tex_formats: options.translate.storage_tex_formats.clone(),
+        storage_tex_formats_by_source: options.translate.storage_tex_formats_by_source.clone(),
         extra_vs_output_params: vs_extra_params,
     };
     let sample_hints = &options.sample_type_hints;

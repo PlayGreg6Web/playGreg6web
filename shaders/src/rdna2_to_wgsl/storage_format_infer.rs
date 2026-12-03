@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use naga::StorageFormat;
 
+use crate::binding_pack::canonicalize_source_hint_key;
 use crate::convert::ShaderStage;
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
 use crate::rdna2_cfg::{BlockId, ControlFlowGraph};
@@ -25,6 +26,7 @@ use super::isa_helpers::{
     vop3p_is_ternary,
 };
 use super::sdwa::{decode_sdwa, sdwa_src0_operand, sdwa_src1_operand};
+use super::types::WgslBindingSource;
 
 const MAX_VGPRS: usize = 256;
 const MAX_SGPRS: usize = 106;
@@ -74,6 +76,19 @@ impl ScalarClass {
             (MixedInt, _) | (_, MixedInt) | (Uint, Sint) | (Sint, Uint) => MixedInt,
         }
     }
+
+    #[inline]
+    const fn is_known_int(self) -> bool {
+        matches!(
+            self,
+            Self::Int | Self::Uint | Self::Sint | Self::MixedInt
+        )
+    }
+
+    #[inline]
+    const fn has_float_or_conflict(self) -> bool {
+        matches!(self, Self::Float | Self::Conflict)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -83,11 +98,18 @@ struct RegClassState {
 }
 
 impl RegClassState {
-    fn new() -> Self {
-        Self {
+    fn new(stage: ShaderStage) -> Self {
+        let mut state = Self {
             vgpr: [ScalarClass::Unknown; MAX_VGPRS],
             sgpr: [ScalarClass::Unknown; MAX_SGPRS],
+        };
+        // In compute shaders, entry `v0..=v2` carry `@builtin(local_invocation_id)` (`u32`).
+        if stage == ShaderStage::Compute {
+            state.vgpr[0] = ScalarClass::Uint;
+            state.vgpr[1] = ScalarClass::Uint;
+            state.vgpr[2] = ScalarClass::Uint;
         }
+        state
     }
 
     fn join_from(&mut self, other: &Self) -> bool {
@@ -139,9 +161,11 @@ impl RegClassState {
         match src {
             0..=105 => self.sgpr[usize::from(src as u8)],
             128 => ScalarClass::Zero,
-            // Inline `1..=64` (129..=192) and `-1` (193, also canonical `UINT_MAX`) are signless
-            // `Int`; `-2..=-16` (194..=208) are `Sint`; `240..=248` are inline float constants.
-            129..=193 => ScalarClass::Int,
+            // Inline `1..=64` (129..=192) are signless `Int`; `-1` (193, `0xFFFF_FFFF` — also a
+            // bitmask / packed unorm white) is `Unknown`; `-2..=-16` (194..=208) are `Sint`;
+            // `240..=248` are inline float constants.
+            129..=192 => ScalarClass::Int,
+            193 => ScalarClass::Unknown,
             194..=208 => ScalarClass::Sint,
             240..=248 => ScalarClass::Float,
             0xFF => literal.map_or(ScalarClass::Unknown, classify_literal_u32),
@@ -153,16 +177,13 @@ impl RegClassState {
 
 /// Classify a 32-bit immediate literal moved directly into a register.
 ///
-/// Zero (`0x0000_0000`) is strictly `Zero` (ambiguous across f32/u32/i32). Small positive
-/// integers `1..=0x0FFF` are signless `Int` (safely excluding `0x3C00` = f16 `1.0`). Normal
-/// IEEE-754 `f32` values in `[~3.7e-9, ~2.7e8]` plus canonical inf/max/`-0.0` patterns are
-/// `Float`. Everything else (including `0xFFFF_FFFF` and arbitrary bit patterns) is `Unknown`.
+/// Zero (`0x0000_0000`) is strictly `Zero` (ambiguous across f32/u32/i32). Normal IEEE-754 `f32`
+/// values in `[~3.7e-9, ~2.7e8]` plus canonical inf/max/`-0.0` patterns are `Float`. Everything
+/// else (including `0xFFFF_FFFF`, f16 constants such as `0x0400`/`0x3C00`, and arbitrary bitmasks)
+/// is `Unknown`.
 fn classify_literal_u32(lit: u32) -> ScalarClass {
     if lit == 0 {
         return ScalarClass::Zero;
-    }
-    if lit <= 0x0FFF {
-        return ScalarClass::Int;
     }
     if matches!(
         lit,
@@ -180,6 +201,11 @@ fn classify_literal_u32(lit: u32) -> ScalarClass {
 }
 
 #[inline]
+const fn is_non_float_imm_src(src: u16, cls: ScalarClass) -> bool {
+    src == 193 || (src == 0xFF && !cls.has_float_or_conflict())
+}
+
+#[inline]
 const fn is_float_sign_mask_lit(src: u16, literal: Option<u32>) -> bool {
     matches!((src, literal), (0xFF, Some(0x7FFF_FFFF | 0x8000_0000)))
 }
@@ -193,19 +219,93 @@ const fn is_float_const_src(src: u16, literal: Option<u32>) -> bool {
     }
 }
 
-/// Preserve `Sint` / `Uint` through signless 2's-complement integer ops (`+`, `-`, `*`, `<<`).
+/// Preserve `Sint` / `Uint` through signless 2's-complement integer arithmetic (`+`, `-`, `*`),
+/// while propagating `Conflict` whenever a `Float` or `Conflict` operand enters integer math.
 #[inline]
 fn classify_signless_int_result(a: ScalarClass, b: ScalarClass) -> ScalarClass {
     use ScalarClass::*;
+    if a.has_float_or_conflict() || b.has_float_or_conflict() {
+        return Conflict;
+    }
     match (a, b) {
         (Sint, Sint | Int | Zero | Unknown) | (Int | Zero | Unknown, Sint) => Sint,
         (Uint, Uint | Int | Zero | Unknown) | (Int | Zero | Unknown, Uint) => Uint,
+        (MixedInt, _) | (_, MixedInt) | (Uint, Sint) | (Sint, Uint) => MixedInt,
         _ => Int,
     }
 }
 
+/// Conservative select/cmov join (`v_cndmask_b32`, `s_cselect_b32`, `s_cmov_b32`): never promotes
+/// an `Unknown` operand (which could be a loaded float) into `Int`/`Uint`/`Sint`.
+#[inline]
+const fn classify_select_result(a: ScalarClass, b: ScalarClass) -> ScalarClass {
+    if (matches!(a, ScalarClass::Unknown) && b.is_known_int())
+        || (matches!(b, ScalarClass::Unknown) && a.is_known_int())
+    {
+        ScalarClass::Unknown
+    } else {
+        a.join(b)
+    }
+}
+
+/// Strict integer combiner for untyped bitwise / bitfield / unsigned-minmax ops:
+/// - Any `Float` or `Conflict` operand yields `Conflict` (never `Int`/`Uint`).
+/// - Any `Unknown` register operand yields `Unknown` (never promotes untyped loads to `Int`).
+/// - Non-float immediate masks (`0xFF` literal or `-1`) are permitted alongside known-int inputs.
+/// - Yields `default_cls` (or preserves `Uint`/`Sint` when `default_cls == Int`) only if at least
+///   one operand already carries known integer provenance.
+fn classify_strict_int_combiner(
+    operands: &[(u16, ScalarClass)],
+    default_cls: ScalarClass,
+) -> ScalarClass {
+    let mut has_known_int = false;
+    let mut folded = ScalarClass::Zero;
+    for &(src, cls) in operands {
+        if cls.has_float_or_conflict() {
+            return ScalarClass::Conflict;
+        }
+        if matches!(cls, ScalarClass::Unknown) {
+            if !is_non_float_imm_src(src, cls) {
+                return ScalarClass::Unknown;
+            }
+            continue;
+        }
+        if cls.is_known_int() {
+            has_known_int = true;
+            folded = folded.join(cls);
+        }
+    }
+    if !has_known_int {
+        return ScalarClass::Unknown;
+    }
+    if matches!(default_cls, ScalarClass::Int) {
+        folded
+    } else {
+        default_cls
+    }
+}
+
+/// Classify a shift (`v_lshlrev_b32`, `v_lshrrev_b32`, `s_lshl_b32`, `s_lshr_b32`) strictly from
+/// the value operand being shifted (ignoring shift-count immediates so shifting a `Float`/`Unknown`
+/// pixel never classifies as `Int`/`Uint`).
+#[inline]
+fn classify_shift_result(val_cls: ScalarClass, amt_cls: ScalarClass, is_lshr: bool) -> ScalarClass {
+    if val_cls.has_float_or_conflict() || amt_cls.has_float_or_conflict() {
+        return ScalarClass::Conflict;
+    }
+    if !val_cls.is_known_int() {
+        return ScalarClass::Unknown;
+    }
+    if is_lshr {
+        ScalarClass::Uint
+    } else {
+        classify_signless_int_result(val_cls, ScalarClass::Int)
+    }
+}
+
 /// Guard IEEE-754 float sign-bit idioms (`fabs` via `& 0x7FFF_FFFF`, `-f` via `^ 0x8000_0000`,
-/// `-fabs` via `| 0x8000_0000`, `mask & 1.0f`) so bitwise ops on floats stay `Float`.
+/// `-fabs` via `| 0x8000_0000`, `mask & 1.0f`) so bitwise ops on floats stay `Float`, and reject
+/// any non-sign-bit bitwise op involving `Float`/`Conflict` or `Unknown` register operands.
 fn classify_bitwise_result(
     op_kind: u8, // 0 = and, 1 = or, 2 = xor/xnor
     s0: u16,
@@ -232,7 +332,7 @@ fn classify_bitwise_result(
     if op_kind == 0 && (is_float_const_src(s0, literal) || is_float_const_src(s1, literal)) {
         return ScalarClass::Float;
     }
-    ScalarClass::Int
+    classify_strict_int_combiner(&[(s0, c0), (s1, c1)], ScalarClass::Int)
 }
 
 #[inline]
@@ -263,9 +363,10 @@ const fn classify_vop1_result(op: u8) -> ScalarClass {
     match op {
         0x03 | 0x08 | 0x0C | 0x0D | 0x3B | 0x3C | 0x3F | 0x53 | 0x5A => ScalarClass::Sint,
         0x07 | 0x15 | 0x39 | 0x3A | 0x52 | 0x62 => ScalarClass::Uint,
-        0x37 | 0x38 => ScalarClass::Int,
+        // v_cvt_norm_{i,u}16_f16 produce packed norm16 (ambiguous float/unorm vs uint).
+        0x63 | 0x64 => ScalarClass::Conflict,
         0x04..=0x06 | 0x0A..=0x0B | 0x0E..=0x14 | 0x16..=0x1A | 0x20..=0x36 | 0x3D..=0x3E
-        | 0x40 | 0x50..=0x51 | 0x54..=0x59 | 0x5B..=0x61 | 0x63..=0x64 => ScalarClass::Float,
+        | 0x40 | 0x50..=0x51 | 0x54..=0x59 | 0x5B..=0x61 => ScalarClass::Float,
         _ => ScalarClass::Unknown,
     }
 }
@@ -275,7 +376,6 @@ const fn classify_vop1_input(op: u8) -> ScalarClass {
     match op {
         0x04 | 0x05 | 0x3B | 0x51 | 0x62 => ScalarClass::Sint,
         0x06 | 0x11..=0x14 | 0x16 | 0x39 | 0x3A | 0x50 => ScalarClass::Uint,
-        0x37 | 0x38 => ScalarClass::Int,
         0x03 | 0x07..=0x10 | 0x15 | 0x17..=0x1A | 0x20..=0x36 | 0x3C..=0x40 | 0x52..=0x61
         | 0x63..=0x64 => ScalarClass::Float,
         _ => ScalarClass::Unknown,
@@ -289,8 +389,8 @@ const fn classify_vop2_fixed(op: u8) -> ScalarClass {
             ScalarClass::Float
         }
         0x09..=0x0A | 0x0D..=0x0E | 0x11..=0x12 | 0x18 => ScalarClass::Sint,
-        0x0B..=0x0C | 0x13..=0x14 | 0x16 | 0x28..=0x2A => ScalarClass::Uint,
-        0x1A | 0x25..=0x27 => ScalarClass::Int,
+        0x0B..=0x0C | 0x28..=0x2A => ScalarClass::Uint,
+        0x25..=0x27 => ScalarClass::Int,
         _ => ScalarClass::Unknown,
     }
 }
@@ -300,17 +400,17 @@ const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass {
     match op {
         0x140..=0x141 | 0x144..=0x147 | 0x14B..=0x14C | 0x150..=0x151 | 0x154 | 0x157
         | 0x15F..=0x160 | 0x163..=0x164 | 0x16D..=0x16E | 0x311 | 0x342..=0x343 | 0x34B
-        | 0x357 | 0x35A | 0x362 | 0x364 | 0x367..=0x368 => ScalarClass::Float,
-        // v_cvt_pk_u8_f32 / v_cvt_pknorm_u16_f32 read float and output packed uint.
-        0x15E | 0x369 => {
-            if for_input { ScalarClass::Float } else { ScalarClass::Uint }
+        | 0x357 | 0x35A | 0x362 | 0x364 | 0x367 => ScalarClass::Float,
+        // v_cvt_pk_u8_f32 / v_cvt_pknorm_{i,u}16_f32 read float and output packed unorm/snorm:
+        // NEVER classify their output as Uint/Sint or f32 (Conflict forces conservative fallback).
+        0x15E | 0x368 | 0x369 => {
+            if for_input { ScalarClass::Float } else { ScalarClass::Conflict }
         }
-        0x142 | 0x149 | 0x152 | 0x155 | 0x158 | 0x16C | 0x171 | 0x301 | 0x35E => {
-            ScalarClass::Sint
+        0x142 | 0x152 | 0x155 | 0x158 | 0x16C | 0x171 | 0x301 | 0x35E => ScalarClass::Sint,
+        0x143 | 0x14D | 0x15A..=0x15D | 0x165 | 0x16A | 0x170 | 0x2FF..=0x300
+        | 0x30F..=0x310 | 0x319 | 0x340 | 0x345..=0x347 | 0x363 | 0x365..=0x366 | 0x373 => {
+            ScalarClass::Uint
         }
-        0x143 | 0x148 | 0x14D..=0x14F | 0x153 | 0x156 | 0x159..=0x15D | 0x165 | 0x16A
-        | 0x170 | 0x178 | 0x2FF..=0x300 | 0x30F..=0x310 | 0x319 | 0x340 | 0x344..=0x347
-        | 0x363 | 0x365..=0x366 | 0x36A | 0x36E..=0x373 => ScalarClass::Uint,
         0x169 | 0x36D => ScalarClass::Int,
         _ => ScalarClass::Unknown,
     }
@@ -320,7 +420,7 @@ const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass {
 const fn classify_vop3p_class(op: u8) -> ScalarClass {
     match op {
         0x00 | 0x02 | 0x03 | 0x06..=0x08 | 0x14 | 0x16 | 0x18 => ScalarClass::Sint,
-        0x01 | 0x04 | 0x05 | 0x09..=0x0D | 0x15 | 0x17 | 0x19 => ScalarClass::Uint,
+        0x01 | 0x09..=0x0D | 0x15 | 0x17 | 0x19 => ScalarClass::Uint,
         0x0E..=0x13 | 0x20..=0x22 => ScalarClass::Float,
         _ => ScalarClass::Unknown,
     }
@@ -332,7 +432,10 @@ const fn classify_atomic_rtn(op: u8) -> (ScalarClass, u8) {
     let cls = match op {
         0x3E..=0x40 | 0x5E..=0x60 => ScalarClass::Float,
         0x35 | 0x37 | 0x55 | 0x57 => ScalarClass::Sint,
-        _ => ScalarClass::Uint,
+        0x32..=0x34 | 0x36 | 0x38 | 0x3C..=0x3D | 0x52..=0x54 | 0x56 | 0x58 | 0x5C..=0x5D => {
+            ScalarClass::Uint
+        }
+        _ => ScalarClass::Unknown,
     };
     (cls, cnt)
 }
@@ -374,12 +477,7 @@ fn step_vop1_op(
             } else if sdwa.src0.sext {
                 ScalarClass::Sint
             } else {
-                let inner = state.classify_src(sdwa.src0.src, None);
-                if sdwa.src0.sel != 6 && inner != ScalarClass::Float {
-                    ScalarClass::Int
-                } else {
-                    inner
-                }
+                state.classify_src(sdwa.src0.src, None)
             }
         } else if matches!(src0, 0xFA | 0xE9 | 0xEA) && let Some(w1) = literal {
             state.get_vgpr((w1 & 0xFF) as u8)
@@ -388,6 +486,13 @@ fn step_vop1_op(
         } else {
             state.classify_src(src0, literal)
         };
+        state.set_vgpr(vdst, cls);
+        return;
+    }
+    if matches!(op, 0x37 | 0x38) {
+        // v_not_b32 / v_bfrev_b32: untyped bit ops never promote Float/Unknown to Int.
+        let c0 = state.classify_src(src0, literal);
+        let cls = classify_strict_int_combiner(&[(src0, c0)], ScalarClass::Int);
         state.set_vgpr(vdst, cls);
         return;
     }
@@ -407,32 +512,23 @@ fn step_vop2_op(
     literal: Option<u32>,
     float_mods: bool,
 ) {
+    let (c0, c1) = (state.classify_src(s0, literal), state.classify_src(s1, literal));
     let cls = match op {
         0x00 | 0x01 => {
             if float_mods {
                 ScalarClass::Float
             } else {
-                state.classify_src(s0, literal).join(state.classify_src(s1, literal))
+                classify_select_result(c0, c1)
             }
         }
-        0x1A | 0x25..=0x27 => classify_signless_int_result(
-            state.classify_src(s0, literal),
-            state.classify_src(s1, literal),
-        ),
+        0x13 | 0x14 => classify_strict_int_combiner(&[(s0, c0), (s1, c1)], ScalarClass::Uint),
+        0x16 => classify_shift_result(c1, c0, true),
+        0x18 => if c1.has_float_or_conflict() { ScalarClass::Conflict } else { ScalarClass::Sint },
+        0x1A => classify_shift_result(c1, c0, false),
+        0x25..=0x27 => classify_signless_int_result(c0, c1),
         0x1B..=0x1E => {
-            let kind = match op {
-                0x1B => 0,
-                0x1C => 1,
-                _ => 2,
-            };
-            classify_bitwise_result(
-                kind,
-                s0,
-                s1,
-                literal,
-                state.classify_src(s0, literal),
-                state.classify_src(s1, literal),
-            )
+            let kind = match op { 0x1B => 0, 0x1C => 1, _ => 2 };
+            classify_bitwise_result(kind, s0, s1, literal, c0, c1)
         }
         _ => classify_vop2_fixed(op),
     };
@@ -446,11 +542,15 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
     match &inst.detail {
         Rdna2Detail::Sop1 { op, sdst, ssrc0, literal } => {
             let s0 = u16::from(*ssrc0);
+            let c0 = state.classify_src(s0, *literal);
             let cls = match *op {
-                0x03 => state.classify_src(s0, *literal),
-                0x05 => state.get_sgpr(*sdst).join(state.classify_src(s0, *literal)),
+                0x03 => c0,
+                0x05 => classify_select_result(state.get_sgpr(*sdst), c0),
+                0x07 | 0x0B | 0x1B | 0x1D => {
+                    classify_strict_int_combiner(&[(s0, c0)], ScalarClass::Int)
+                }
                 0x19 | 0x1A | 0x34 => ScalarClass::Sint,
-                0x07 | 0x0B | 0x0D..=0x18 | 0x1B | 0x1D | 0x2C => ScalarClass::Int,
+                0x0D..=0x18 | 0x2C => ScalarClass::Int,
                 _ => ScalarClass::Unknown,
             };
             state.set_sgpr(*sdst, cls);
@@ -459,16 +559,19 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
             }
         }
         Rdna2Detail::Sopk { op, sdst, simm16, .. } => {
-            let imm_cls = match *simm16 as i16 {
-                0 => ScalarClass::Zero,
-                -1 | 1.. => ScalarClass::Int,
-                _ => ScalarClass::Sint,
-            };
+            // 16-bit immediates can carry f16 bit patterns (`0x3C00` = 1.0h, `0x3800` = 0.5h),
+            // so `s_movk_i32` / `s_cmovk_i32` only treat `0` as `Zero` and non-zero as `Unknown`.
+            let mov_cls = if *simm16 == 0 { ScalarClass::Zero } else { ScalarClass::Unknown };
             match *op {
-                0x00 => state.set_sgpr(*sdst, imm_cls),
-                0x02 => state.set_sgpr(*sdst, state.get_sgpr(*sdst).join(imm_cls)),
+                0x00 => state.set_sgpr(*sdst, mov_cls),
+                0x02 => state.set_sgpr(*sdst, classify_select_result(state.get_sgpr(*sdst), mov_cls)),
                 0x0F | 0x10 => {
-                    let cls = classify_signless_int_result(state.get_sgpr(*sdst), imm_cls);
+                    let arith_cls = match *simm16 as i16 {
+                        0 => ScalarClass::Zero,
+                        -1 | 1.. => ScalarClass::Int,
+                        _ => ScalarClass::Sint,
+                    };
+                    let cls = classify_signless_int_result(state.get_sgpr(*sdst), arith_cls);
                     state.set_sgpr(*sdst, cls);
                 }
                 0x11 => state.set_sgpr(*sdst, ScalarClass::Uint),
@@ -479,10 +582,16 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
             let (s0, s1) = (u16::from(*ssrc0), u16::from(*ssrc1));
             let (c0, c1) = (state.classify_src(s0, *literal), state.classify_src(s1, *literal));
             let cls = match *op {
-                0x0A => c0.join(c1),
-                0x06 | 0x08 | 0x22 | 0x28 | 0x2C | 0x36 => ScalarClass::Sint,
-                0x04 | 0x05 | 0x07 | 0x09 | 0x20 | 0x24 | 0x27 | 0x2E..=0x35 => ScalarClass::Uint,
-                0x00..=0x03 | 0x1E | 0x26 => classify_signless_int_result(c0, c1),
+                0x0A => classify_select_result(c0, c1),
+                0x06 | 0x08 | 0x28 | 0x2C | 0x36 => ScalarClass::Sint,
+                0x22 => if c0.has_float_or_conflict() { ScalarClass::Conflict } else { ScalarClass::Sint },
+                0x04 | 0x05 | 0x24 | 0x2E..=0x31 | 0x35 => ScalarClass::Uint,
+                0x07 | 0x09 | 0x27 | 0x32..=0x34 => {
+                    classify_strict_int_combiner(&[(s0, c0), (s1, c1)], ScalarClass::Uint)
+                }
+                0x1E => classify_shift_result(c0, c1, false),
+                0x20 => classify_shift_result(c0, c1, true),
+                0x00..=0x03 | 0x26 => classify_signless_int_result(c0, c1),
                 0x0E | 0x10 | 0x12 | 0x14 | 0x16 | 0x18 | 0x1A | 0x1C => {
                     let kind = match *op {
                         0x0E | 0x14 | 0x18 => 0,
@@ -514,6 +623,8 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
             let (eff_s0, eff_s1, eff_lit) =
                 if *src0 == 0xF9 && !vop2_is_madk(*op) && let Some(w1) = *literal {
                     (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1), None)
+                } else if *src0 == 0xFA && !vop2_is_madk(*op) && let Some(w1) = *literal {
+                    (256 + u16::from((w1 & 0xFF) as u8), 256 + u16::from(*vsrc1), None)
                 } else if matches!(*src0, 0xFA | 0xE9 | 0xEA) || vop2_is_madk(*op) {
                     (*src0, 256 + u16::from(*vsrc1), None)
                 } else {
@@ -535,20 +646,64 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                 }
                 0x360 => state.set_sgpr(*vdst, state.classify_src(*src0, None)),
                 0x361 => {
-                    let joined = state.get_vgpr(*vdst).join(state.classify_src(*src0, *literal));
+                    let joined = classify_select_result(
+                        state.get_vgpr(*vdst),
+                        state.classify_src(*src0, *literal),
+                    );
                     state.set_vgpr(*vdst, joined);
                 }
                 0x377 | 0x378 => state.set_vgpr(*vdst, state.classify_src(*src0, None)),
                 0x14A => {
-                    // v_bfi_b32: guard IEEE-754 copysign (`bfi(0x7FFF_FFFF/0x8000_0000, fA, fB)`)
+                    // v_bfi_b32: guard IEEE-754 copysign; otherwise require strict int provenance.
+                    let (c0, c1, c2) = (
+                        state.classify_src(*src0, *literal),
+                        state.classify_src(*src1, None),
+                        state.classify_src(*src2, None),
+                    );
                     let cls = if is_float_sign_mask_lit(*src0, *literal)
-                        && (state.classify_src(*src1, None) == ScalarClass::Float
-                            || state.classify_src(*src2, None) == ScalarClass::Float)
+                        && (c1 == ScalarClass::Float || c2 == ScalarClass::Float)
                     {
                         ScalarClass::Float
+                    } else if c0.has_float_or_conflict() {
+                        ScalarClass::Conflict
                     } else {
-                        ScalarClass::Uint
+                        classify_strict_int_combiner(&[(*src1, c1), (*src2, c2)], ScalarClass::Uint)
                     };
+                    state.set_vgpr(*vdst, cls);
+                }
+                0x148 | 0x149 => {
+                    // v_bfe_{u,i}32: guard bitfield extraction on Float/Unknown values.
+                    let c0 = state.classify_src(*src0, *literal);
+                    let def = if *op == 0x149 { ScalarClass::Sint } else { ScalarClass::Uint };
+                    let cls = classify_strict_int_combiner(&[(*src0, c0)], def);
+                    state.set_vgpr(*vdst, cls);
+                }
+                0x14E | 0x14F | 0x344 | 0x36A | 0x36B => {
+                    // v_alignbit/v_alignbyte/v_perm_b32/v_cvt_pk_{u,i}16: guard data operands.
+                    let (c0, c1) = (
+                        state.classify_src(*src0, *literal),
+                        state.classify_src(*src1, *literal),
+                    );
+                    let def = if *op == 0x36B { ScalarClass::Sint } else { ScalarClass::Uint };
+                    let cls = classify_strict_int_combiner(&[(*src0, c0), (*src1, c1)], def);
+                    state.set_vgpr(*vdst, cls);
+                }
+                0x153 | 0x156 | 0x159 | 0x178 | 0x370 | 0x371 | 0x372 => {
+                    // v_{min,max,med}3_u32 / v_xor3 / v_or3 / v_and_or_b32: strict int provenance.
+                    let (c0, c1, c2) = (
+                        state.classify_src(*src0, *literal),
+                        state.classify_src(*src1, *literal),
+                        state.classify_src(*src2, *literal),
+                    );
+                    let def = if matches!(*op, 0x153 | 0x156 | 0x159) {
+                        ScalarClass::Uint
+                    } else {
+                        ScalarClass::Int
+                    };
+                    let cls = classify_strict_int_combiner(
+                        &[(*src0, c0), (*src1, c1), (*src2, c2)],
+                        def,
+                    );
                     state.set_vgpr(*vdst, cls);
                 }
                 0x169 | 0x36D => {
@@ -562,14 +717,21 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                     state.set_vgpr(*vdst, res);
                 }
                 0x36E | 0x36F => {
-                    // v_lshl_or_b32: guard manual f16x2 pack `(f16_hi << 16) | f16_lo`
+                    // v_lshl_or_b32: guard manual f16x2 pack; otherwise require strict int provenance.
+                    let (c0, c1, c2) = (
+                        state.classify_src(*src0, *literal),
+                        state.classify_src(*src1, *literal),
+                        state.classify_src(*src2, *literal),
+                    );
                     let cls = if *src1 == 128 + 16
-                        && state.classify_src(*src0, None) == ScalarClass::Float
-                        && state.classify_src(*src2, None) == ScalarClass::Float
+                        && c0 == ScalarClass::Float
+                        && c2 == ScalarClass::Float
                     {
                         ScalarClass::Float
+                    } else if c1.has_float_or_conflict() {
+                        ScalarClass::Conflict
                     } else {
-                        ScalarClass::Uint
+                        classify_strict_int_combiner(&[(*src0, c0), (*src2, c2)], ScalarClass::Uint)
                     };
                     state.set_vgpr(*vdst, cls);
                 }
@@ -579,7 +741,7 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                     if matches!(
                         *op,
                         0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x2FF..=0x301
-                            | 0x364 | 0x367 | 0x368
+                            | 0x364 | 0x367
                     ) && let Some(hi) = checked_vgpr_reg(*vdst, 1)
                     {
                         state.set_vgpr(hi, cls);
@@ -597,14 +759,11 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
         Rdna2Detail::Mubuf { op, glc, vdata, .. } => {
             if let Some(buf_op) = mubuf_storage_op(*op) {
                 if !buf_op.is_store() {
-                    let cls = match *op {
-                        0x08 | 0x0A => ScalarClass::Uint,
-                        0x09 | 0x0B => ScalarClass::Sint,
-                        _ => ScalarClass::Unknown,
-                    };
+                    // Sub-dword buffer loads (`ubyte`/`ushort`) are untyped raw memory reads
+                    // (frequently used for `f16` / `unorm8` / `unorm16` payloads).
                     for d in 0..buf_op.vdata_count() {
                         if let Some(reg) = checked_vgpr_reg(*vdata, d) {
-                            state.set_vgpr(reg, cls);
+                            state.set_vgpr(reg, ScalarClass::Unknown);
                         }
                     }
                 }
@@ -670,17 +829,10 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
         }
         Rdna2Detail::Flat { op, glc, vdst, .. } => {
             if matches!(*op, 0x08..=0x0F) {
-                let (cls, cnt) = match *op {
-                    0x08 | 0x0A => (ScalarClass::Uint, 1u8),
-                    0x09 | 0x0B => (ScalarClass::Sint, 1),
-                    0x0D => (ScalarClass::Unknown, 2),
-                    0x0F => (ScalarClass::Unknown, 3),
-                    0x0E => (ScalarClass::Unknown, 4),
-                    _ => (ScalarClass::Unknown, 1),
-                };
+                let cnt = match *op { 0x0D => 2u8, 0x0F => 3, 0x0E => 4, _ => 1 };
                 for d in 0..cnt {
                     if let Some(reg) = checked_vgpr_reg(*vdst, d) {
-                        state.set_vgpr(reg, cls);
+                        state.set_vgpr(reg, ScalarClass::Unknown);
                     }
                 }
             } else if *glc && matches!(*op, 0x30..=0x60) {
@@ -695,13 +847,13 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
         Rdna2Detail::Ds { op, addr, data0, vdst, .. } => match *op {
             0x35 | 0x3D => state.set_vgpr(*vdst, state.get_vgpr(*addr)),
             0xB2 | 0xB3 | 0xB5 | 0xB6 => state.set_vgpr(*vdst, state.get_vgpr(*data0)),
-            0x3A | 0x3C | 0xA2 | 0xA3 | 0xA6 | 0xA7 => state.set_vgpr(*vdst, ScalarClass::Uint),
-            0x39 | 0x3B | 0xA4 | 0xA5 | 0x25 | 0x26 => state.set_vgpr(*vdst, ScalarClass::Sint),
+            0x25 | 0x26 => state.set_vgpr(*vdst, ScalarClass::Sint),
             0x55 => state.set_vgpr(*vdst, ScalarClass::Float),
-            0x20..=0x24 | 0x27..=0x2B | 0x2D | 0x30 | 0x3E | 0x3F => {
-                state.set_vgpr(*vdst, ScalarClass::Uint);
+            0x20..=0x24 | 0x27..=0x28 | 0x3E | 0x3F => state.set_vgpr(*vdst, ScalarClass::Uint),
+            // Untyped 8/16/32-bit LDS reads (`ds_read_u16`/`d16` carry `f16`!) & bitwise atomics.
+            0x29..=0x2B | 0x2D | 0x30 | 0x36 | 0x39..=0x3C | 0xA2..=0xA7 | 0xB1 => {
+                state.set_vgpr(*vdst, ScalarClass::Unknown);
             }
-            0x36 | 0xB1 => state.set_vgpr(*vdst, ScalarClass::Unknown),
             0x37 | 0x38 | 0x76 => {
                 for d in 0..2u8 {
                     if let Some(reg) = checked_vgpr_reg(*vdst, d) {
@@ -776,32 +928,40 @@ fn resolve_slot_format(ev: &SlotEvidence) -> Option<StorageFormat> {
         return None;
     }
     let all_d16 = ev.d16_count == ev.store_count;
+    let any_d16 = ev.d16_count > 0;
     let total_int = ev.total_int_votes();
     let is_wide = (ev.union_dmask & 0xC) != 0;
 
-    let resolved = if ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0 {
-        Some(ResolvedScalar::Float)
-    } else if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
+    // 3/4-channel stores (`dmask & 0xC != 0`): ONLY infer `Rgba16Float` when every store is
+    // `d16=true` and unambiguously `Float`. NEVER statically infer `Rgba32Uint`, `Rgba32Sint`,
+    // `Rgba16Uint`, or `Rgba16Sint` (leave at `Rgba8Unorm` unless explicitly hinted so float HDR
+    // `storage_redirect` is never broken by a cross-kind Uint/Sint declaration).
+    if is_wide {
+        if all_d16 && ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0 {
+            return Some(StorageFormat::Rgba16Float);
+        }
+        return None;
+    }
+
+    // 1/2-channel stores (`union_dmask` 0x1 or 0x3): never infer 32-bit `R32*`/`Rg32*` when any
+    // store uses 16-bit `d16=true` packing (which targets `rgba16float`/`rg16float`/`rgba8unorm`).
+    if any_d16 || !matches!(ev.union_dmask, 0x1 | 0x3) {
+        return None;
+    }
+
+    // Require ZERO float and ZERO conflict votes to infer `Uint`/`Sint`; float may still win
+    // by strict dominance.
+    let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
         if ev.sint_votes > 0 && ev.uint_votes == 0 {
-            Some(ResolvedScalar::Sint)
+            ResolvedScalar::Sint
         } else {
-            Some(ResolvedScalar::Uint)
+            ResolvedScalar::Uint
         }
-    } else if !is_wide {
-        if ev.float_votes > total_int.saturating_add(ev.conflict_votes) {
-            Some(ResolvedScalar::Float)
-        } else if total_int > ev.float_votes.saturating_add(ev.conflict_votes) {
-            if ev.sint_votes > 0 && ev.uint_votes == 0 {
-                Some(ResolvedScalar::Sint)
-            } else {
-                Some(ResolvedScalar::Uint)
-            }
-        } else {
-            None
-        }
+    } else if ev.float_votes > total_int.saturating_add(ev.conflict_votes) {
+        ResolvedScalar::Float
     } else {
-        None
-    }?;
+        return None;
+    };
 
     if ev.union_dmask == 0x1 {
         match resolved {
@@ -809,23 +969,11 @@ fn resolve_slot_format(ev: &SlotEvidence) -> Option<StorageFormat> {
             ResolvedScalar::Sint => Some(StorageFormat::R32Sint),
             ResolvedScalar::Float => Some(StorageFormat::R32Float),
         }
-    } else if !is_wide {
+    } else {
         match resolved {
             ResolvedScalar::Uint => Some(StorageFormat::Rg32Uint),
             ResolvedScalar::Sint => Some(StorageFormat::Rg32Sint),
             ResolvedScalar::Float => Some(StorageFormat::Rg32Float),
-        }
-    } else if all_d16 {
-        match resolved {
-            ResolvedScalar::Float => Some(StorageFormat::Rgba16Float),
-            ResolvedScalar::Uint => Some(StorageFormat::Rgba16Uint),
-            ResolvedScalar::Sint => Some(StorageFormat::Rgba16Sint),
-        }
-    } else {
-        match resolved {
-            ResolvedScalar::Float => None,
-            ResolvedScalar::Uint => Some(StorageFormat::Rgba32Uint),
-            ResolvedScalar::Sint => Some(StorageFormat::Rgba32Sint),
         }
     }
 }
@@ -971,14 +1119,13 @@ fn scan_image_load_consumers_in_block(
                             continue;
                         }
                         0x1B..=0x1E => {
-                            let cls = if is_float_sign_mask_lit(eff_s0, eff_lit)
+                            // Only float sign-bit idioms vote here; untyped bitwise ops on loaded
+                            // pixels are ambiguous (used for float masks and packed HDR pixels).
+                            if is_float_sign_mask_lit(eff_s0, eff_lit)
                                 || is_float_sign_mask_lit(eff_s1, eff_lit)
                             {
-                                ScalarClass::Float
-                            } else {
-                                ScalarClass::Int
-                            };
-                            ev.record_scalar(cls);
+                                ev.record_scalar(ScalarClass::Float);
+                            }
                         }
                         _ => ev.record_scalar(classify_vop2_fixed(*op)),
                     }
@@ -998,26 +1145,20 @@ fn scan_image_load_consumers_in_block(
                         0x102..=0x13F => {
                             let v2 = (*op - 0x100) as u8;
                             if matches!(v2, 0x1B..=0x1E) {
-                                let cls = if is_float_sign_mask_lit(*src0, *literal)
+                                if is_float_sign_mask_lit(*src0, *literal)
                                     || is_float_sign_mask_lit(*src1, *literal)
                                 {
-                                    ScalarClass::Float
-                                } else {
-                                    ScalarClass::Int
-                                };
-                                ev.record_scalar(cls);
+                                    ev.record_scalar(ScalarClass::Float);
+                                }
                             } else {
                                 ev.record_scalar(classify_vop2_fixed(v2));
                             }
                         }
                         0x180..=0x1FF => ev.record_scalar(classify_vop1_input((*op - 0x180) as u8)),
                         0x14A => {
-                            let cls = if is_float_sign_mask_lit(*src0, *literal) {
-                                ScalarClass::Float
-                            } else {
-                                ScalarClass::Int
-                            };
-                            ev.record_scalar(cls);
+                            if is_float_sign_mask_lit(*src0, *literal) {
+                                ev.record_scalar(ScalarClass::Float);
+                            }
                         }
                         _ => ev.record_scalar(classify_vop3_fixed(*op, true)),
                     }
@@ -1143,6 +1284,7 @@ pub(super) fn resolve_storage_tex_formats(
     inst_tex_keys: &BTreeMap<usize, ResourceKey>,
     inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
     explicit_hints: &BTreeMap<(u32, u32), StorageFormat>,
+    explicit_source_hints: &BTreeMap<WgslBindingSource, StorageFormat>,
 ) -> BTreeMap<ResourceKey, StorageFormat> {
     if storage_tex_dims.is_empty() || stage == ShaderStage::Vertex {
         return BTreeMap::new();
@@ -1150,12 +1292,21 @@ pub(super) fn resolve_storage_tex_formats(
 
     let mut result: BTreeMap<ResourceKey, StorageFormat> = BTreeMap::new();
     let mut unresolved: BTreeSet<ResourceKey> = BTreeSet::new();
+    let canonical_source_hints: BTreeMap<WgslBindingSource, StorageFormat> = explicit_source_hints
+        .iter()
+        .filter_map(|(&src, &fmt)| canonicalize_source_hint_key(src).map(|c| (c, fmt)))
+        .collect();
 
-    // Priority 1: Explicit `--storage-format-hints` override ALWAYS wins.
+    // Priority 1: Explicit `--storage-format-hints` override ALWAYS wins (table or heap source).
     for &key in storage_tex_dims.keys() {
-        if let Some(table_key) = slot_table_key(key)
-            && let Some(&fmt) = explicit_hints.get(&table_key)
-        {
+        let explicit = if let Some(table_key) = slot_table_key(key) {
+            explicit_hints.get(&table_key).copied()
+        } else {
+            key.to_source()
+                .and_then(canonicalize_source_hint_key)
+                .and_then(|src| canonical_source_hints.get(&src).copied())
+        };
+        if let Some(fmt) = explicit {
             result.insert(key, fmt);
         } else {
             unresolved.insert(key);
@@ -1176,7 +1327,7 @@ pub(super) fn resolve_storage_tex_formats(
     let mut visits: Vec<u8> = vec![0; num_blocks];
     let mut worklist: BTreeSet<BlockId> = BTreeSet::new();
 
-    block_in[entry] = Some(RegClassState::new());
+    block_in[entry] = Some(RegClassState::new(stage));
     worklist.insert(entry);
 
     while let Some(bid) = worklist.pop_first() {
@@ -1261,7 +1412,7 @@ pub(super) fn resolve_storage_tex_formats(
                             }
                         },
                     );
-                } else if layout.is_load {
+                } else if layout.is_load && !*d16 {
                     load_sites.push((inst_idx, block_end, *srsrc, *vdata, data_vgprs));
                 }
             }

@@ -24,6 +24,14 @@ fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
         | u32::from(ssrc0)
 }
 
+fn enc_sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    (0b10u32 << 30)
+        | (u32::from(op & 0x7F) << 23)
+        | (u32::from(sdst & 0x7F) << 16)
+        | (u32::from(ssrc1) << 8)
+        | u32::from(ssrc0)
+}
+
 fn enc_vop1(op: u8, vdst: u8, src0: u16) -> u32 {
     (0b011_1111_u32 << 25)
         | (u32::from(vdst) << 17)
@@ -796,6 +804,112 @@ fn manifest_packer_applies_combined_sample_type_and_storage_format_hints() {
         .expect("packed UAV");
     assert_eq!(packed_srv.sample_type, Some("sint"));
     assert_eq!(packed_uav.storage_format, Some(16));
+}
+
+#[test]
+fn cbv_indexed_resource_heap_storage_format_hints_apply_in_pass_two_and_validate() {
+    // Compute stage with two `cbv_indexed_resource_heap` storage-texture UAVs:
+    // - UAV 0 (cbv[0] << 5): dmask=0xF, d16=true -> default rgba8unorm; hinted `r16uint` -> `r32uint`!
+    // - UAV 1 (cbv[4] << 5): dmask=0xF, d16=false -> default rgba8unorm; hinted `rgba16float`!
+    let mut words = vec![
+        enc_sop1(0x03, 20, 4),    // Table s4
+        enc_sop1(0x03, 21, 0x80),
+        enc_sop1(0x03, 22, 6),    // ResourceHeap s6
+        enc_sop1(0x03, 23, 0x80),
+    ];
+    // CBV V# @ Table(s4, 0x00) -> s[32:35] (sbase pair 16)
+    words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, 0x00, false, false));
+
+    // CbvIndexedResourceHeap UAV 0 (cbv[0] << 5) -> s[40:47] (srsrc=10)
+    words.extend_from_slice(&enc_smem(0x08, 36, 16, 0x7D, 0x00, false, false));
+    words.push(enc_sop2(0x1E, 36, 36, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x03, 40, 11, 36, 0, false, false));
+
+    // CbvIndexedResourceHeap UAV 1 (cbv[4] << 5) -> s[48:55] (srsrc=12)
+    words.extend_from_slice(&enc_smem(0x08, 37, 16, 0x7D, 0x04, false, false));
+    words.push(enc_sop2(0x1E, 37, 37, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x03, 48, 11, 37, 0, false, false));
+
+    // Populate v8..v11 from v0 and store to both UAVs.
+    words.push(enc_vop2(0x25, 8, 128 + 3, 0));
+    words.push(enc_vop2(0x25, 9, 128 + 5, 0));
+    words.push(enc_vop2(0x25, 10, 128 + 7, 0));
+    words.push(enc_vop2(0x25, 11, 128 + 9, 0));
+    words.extend_from_slice(&enc_mimg_ex(0x08, 0xF, 1, 0, 8, 10, 0, true));
+    words.extend_from_slice(&enc_mimg_ex(0x08, 0xF, 1, 0, 8, 12, 0, false));
+    words.push(enc_sopp(0x01, 0));
+    let bytes = words_to_bytes(&words);
+    let hash = fnv1a_64(&bytes);
+
+    // Pass 1 baseline: both UAVs must be `CbvIndexedResourceHeap` and default to `rgba8unorm`.
+    let plain = pack_rdna2_blobs(
+        &[Rdna2BlobInput::new("cs_cbv_heap_uav.rdna2", bytes.clone())
+            .with_stage(Rdna2StageOverride::Compute)],
+        &Rdna2PackOptions::default(),
+    )
+    .expect("plain cbv_indexed_resource_heap pack succeeds");
+    assert_eq!(plain.entries.len(), 1);
+    let uavs: Vec<_> = plain.summary.entries[0]
+        .bindings
+        .iter()
+        .filter(|b| b.kind == "storage-texture")
+        .collect();
+    assert_eq!(uavs.len(), 2, "expected 2 storage textures: {uavs:?}");
+    for uav in &uavs {
+        assert!(
+            matches!(uav.source, Some(WgslBindingSource::CbvIndexedResourceHeap(_))),
+            "expected CbvIndexedResourceHeap source, got {:?}",
+            uav.source
+        );
+        assert_eq!(uav.storage_format, Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM));
+    }
+
+    // Apply JSON storage-format hints (`r16uint` -> `r32uint` [14], `rgba16float` [40]).
+    let hints_json = format!(
+        r#"{{
+          "version": 1,
+          "hints": [
+            {{ "hash": "0x{hash:016x}", "stage": "compute", "group": {}, "binding": {}, "format": "r16uint" }},
+            {{ "hash": "0x{hash:016x}", "stage": "compute", "group": {}, "binding": {}, "format": "rgba16float" }}
+          ]
+        }}"#,
+        uavs[0].group, uavs[0].binding, uavs[1].group, uavs[1].binding
+    );
+    let storage_format_hints =
+        parse_storage_format_hints(&hints_json).expect("valid cbv-heap storage hints");
+
+    let packed = pack_rdna2_blobs(
+        &[Rdna2BlobInput::new("cs_cbv_heap_uav.rdna2", bytes)
+            .with_stage(Rdna2StageOverride::Compute)],
+        &Rdna2PackOptions {
+            storage_format_hints,
+            ..Rdna2PackOptions::default()
+        },
+    )
+    .expect("hinted cbv_indexed_resource_heap pack succeeds");
+    assert_eq!(packed.entries.len(), 1);
+    let wgsl = &packed.entries[0].wgsl;
+    assert_wgsl_roundtrip_valid(wgsl);
+    assert!(
+        has_storage_tex_decl(wgsl, "2d", "r32uint"),
+        "expected r32uint (widened from r16uint hint) on CbvIndexedResourceHeap UAV:\n{wgsl}"
+    );
+    assert!(
+        has_storage_tex_decl(wgsl, "2d", "rgba16float"),
+        "expected rgba16float on CbvIndexedResourceHeap UAV:\n{wgsl}"
+    );
+    assert!(
+        !has_storage_tex_decl(wgsl, "2d", "rgba8unorm"),
+        "all hinted CbvIndexedResourceHeap UAVs should leave rgba8unorm:\n{wgsl}"
+    );
+
+    let packed_uavs: Vec<_> = packed.summary.entries[0]
+        .bindings
+        .iter()
+        .filter(|b| b.kind == "storage-texture")
+        .collect();
+    let codes: Vec<u8> = packed_uavs.iter().filter_map(|b| b.storage_format).collect();
+    assert!(codes.contains(&14) && codes.contains(&40), "codes={codes:?}");
 }
 
 

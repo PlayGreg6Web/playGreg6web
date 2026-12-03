@@ -114,6 +114,86 @@ pub const fn canonicalize_lane_indexed_heap(mut h: LaneIndexedHeapSource) -> Lan
     h
 }
 
+#[inline]
+const fn canonicalize_cbv_ref_for_hint(cbv: CbvRefSource) -> CbvRefSource {
+    match cbv {
+        CbvRefSource::RootDescriptor { user_sgpr } => CbvRefSource::Table {
+            user_sgpr,
+            table_byte_offset: 0,
+        },
+        other => other,
+    }
+}
+
+/// Canonicalize a non-table resource-heap [`WgslBindingSource`] into a hint-lookup key invariant
+/// to `binding_pack` canonicalization (`stride`/`shift`, `mask`, zero-stride `index_offset`,
+/// `RootConstants` dword offset folding, and `RootDescriptor` <-> `Table(offset=0)` promotion).
+pub const fn canonicalize_source_hint_key(src: WgslBindingSource) -> Option<WgslBindingSource> {
+    match src {
+        WgslBindingSource::CbvIndexedResourceHeap(h) => {
+            let mut h = canonicalize_cbv_indexed_heap(h);
+            h.cbv = canonicalize_cbv_ref_for_hint(h.cbv);
+            Some(WgslBindingSource::CbvIndexedResourceHeap(h))
+        }
+        WgslBindingSource::Cbv2IndexedResourceHeap {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            let mut heap = canonicalize_cbv_indexed_heap(heap);
+            heap.cbv = canonicalize_cbv_ref_for_hint(heap.cbv);
+            let mut outer = canonicalize_cbv_dword(cbv_index_offset);
+            outer.cbv = canonicalize_cbv_ref_for_hint(outer.cbv);
+            Some(WgslBindingSource::Cbv2IndexedResourceHeap {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride,
+            })
+        }
+        WgslBindingSource::ResourceHeap {
+            base_user_sgpr,
+            stride,
+            index_user_sgpr,
+            index_shift,
+        } => {
+            let (stride, index_shift) = canonicalize_heap_stride_shift(stride, index_shift);
+            Some(WgslBindingSource::ResourceHeap {
+                base_user_sgpr,
+                stride,
+                index_user_sgpr,
+                index_shift,
+            })
+        }
+        WgslBindingSource::LaneIndexedResourceHeap(h) => {
+            let mut h = canonicalize_lane_indexed_heap(h);
+            if let Some(mut wb) = h.window_base {
+                wb.cbv = canonicalize_cbv_ref_for_hint(wb.cbv);
+                h.window_base = Some(wb);
+            }
+            Some(WgslBindingSource::LaneIndexedResourceHeap(h))
+        }
+        WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => {
+            let mut heap = canonicalize_lane_indexed_heap(heap);
+            if let Some(mut wb) = heap.window_base {
+                wb.cbv = canonicalize_cbv_ref_for_hint(wb.cbv);
+                heap.window_base = Some(wb);
+            }
+            let mut outer = canonicalize_cbv_dword(cbv_index_offset);
+            outer.cbv = canonicalize_cbv_ref_for_hint(outer.cbv);
+            Some(WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+                heap,
+                cbv_index_offset: outer,
+                cbv_index_stride,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Fast bitset for user-data SGPRs proven to hold descriptor-table pointers.
 /// SGPRs `0..64` (all RDNA2 user SGPRs) are tracked in a stack `u64` with zero heap allocations.
 #[derive(Default)]

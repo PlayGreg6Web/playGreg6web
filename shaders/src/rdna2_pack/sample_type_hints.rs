@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use crate::binding_pack::canonicalize_source_hint_key;
 use crate::dxil_reflect::sanitize_source_path;
 use crate::rdna2_to_wgsl::{MrtOutputType, Rdna2WgslOutput, WgslBindingSource};
 #[cfg(test)]
@@ -109,42 +110,68 @@ pub fn load_sample_type_hints_file(path: &Path) -> Result<SampleTypeHints, Rdna2
     parse_sample_type_hints(&text)
 }
 
-/// The descriptor-table slots of `out`'s texture bindings named by `slots`.
-pub(super) fn hinted_table_slots(
+/// Matched sample-type hint slots split by descriptor-table `(user_sgpr, byte_offset)` and
+/// canonicalized non-table resource-heap [`WgslBindingSource`] (e.g. `cbv_indexed_resource_heap`).
+#[derive(Default)]
+pub(super) struct HintedSampleSlots {
+    pub table_slots: BTreeMap<(u32, u32), MrtOutputType>,
+    pub source_slots: BTreeMap<WgslBindingSource, MrtOutputType>,
+}
+
+impl HintedSampleSlots {
+    pub fn is_empty(&self) -> bool {
+        self.table_slots.is_empty() && self.source_slots.is_empty()
+    }
+}
+
+/// The descriptor-table and resource-heap slots of `out`'s texture bindings named by `slots`.
+pub(super) fn hinted_sample_slots(
     out: &Rdna2WgslOutput,
     slots: &BTreeMap<(u32, u32), MrtOutputType>,
-) -> BTreeMap<(u32, u32), MrtOutputType> {
-    out.bindings
-        .iter()
-        .filter(|b| {
-            matches!(
-                b.kind,
-                "texture"
-                    | "texture_1d"
-                    | "texture_2d"
-                    | "texture_2d_array"
-                    | "texture_3d"
-                    | "texture_cube"
-                    | "texture_cube_array"
-                    | "texture_multisampled_2d"
-            )
-        })
-        .filter_map(|b| {
-            let ty = *slots.get(&(b.group, b.binding))?;
-            let key = match b.source? {
-                WgslBindingSource::Table {
-                    user_sgpr,
-                    table_byte_offset,
-                } => (user_sgpr, table_byte_offset),
-                WgslBindingSource::RootDescriptor {
-                    user_sgpr,
-                    table_byte_offset,
-                } => (user_sgpr, table_byte_offset.unwrap_or(0)),
-                _ => return None,
-            };
-            Some((key, ty))
-        })
-        .collect()
+) -> HintedSampleSlots {
+    let mut matched = HintedSampleSlots::default();
+    for b in out.bindings.iter().filter(|b| {
+        matches!(
+            b.kind,
+            "texture"
+                | "texture_1d"
+                | "texture_2d"
+                | "texture_2d_array"
+                | "texture_3d"
+                | "texture_cube"
+                | "texture_cube_array"
+                | "texture_multisampled_2d"
+        )
+    }) {
+        let Some(&ty) = slots.get(&(b.group, b.binding)) else {
+            continue;
+        };
+        let Some(src) = b.source else {
+            continue;
+        };
+        match src {
+            WgslBindingSource::Table {
+                user_sgpr,
+                table_byte_offset,
+            } => {
+                matched.table_slots.insert((user_sgpr, table_byte_offset), ty);
+            }
+            WgslBindingSource::RootDescriptor {
+                user_sgpr,
+                table_byte_offset,
+            } => {
+                matched
+                    .table_slots
+                    .insert((user_sgpr, table_byte_offset.unwrap_or(0)), ty);
+            }
+            other => {
+                if let Some(canon) = canonicalize_source_hint_key(other) {
+                    matched.source_slots.insert(canon, ty);
+                }
+            }
+        }
+    }
+    matched
 }
 
 /// [`translate_rdna2_to_wgsl`], plus the `slots` hinted for this stage: when any of them is a

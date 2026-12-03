@@ -26,7 +26,7 @@ use std::path::Path;
 
 use naga::StorageFormat;
 
-use crate::binding_pack::naga_storage_format_to_wgpu_code;
+use crate::binding_pack::{canonicalize_source_hint_key, naga_storage_format_to_wgpu_code};
 use crate::dxil_reflect::sanitize_source_path;
 use crate::rdna2_to_wgsl::{
     MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingSource,
@@ -34,7 +34,7 @@ use crate::rdna2_to_wgsl::{
 };
 
 use super::json::{JsonParser, JsonValue};
-use super::sample_type_hints::hinted_table_slots;
+use super::sample_type_hints::hinted_sample_slots;
 use super::types::Rdna2PackError;
 
 /// Explicit [`StorageFormat`] per `(group, binding)` of each hinted stage hash.
@@ -152,34 +152,62 @@ pub fn load_storage_format_hints_file(path: &Path) -> Result<StorageFormatHints,
     parse_storage_format_hints(&text)
 }
 
-/// The descriptor-table / root-descriptor slots of `out`'s storage-texture bindings named by
-/// `slots` whose Pass-1 `storage_format` differs from the hinted format.
-pub(super) fn hinted_storage_table_slots(
+/// Matched storage-format hint slots split by descriptor-table `(user_sgpr, byte_offset)` and
+/// canonicalized non-table resource-heap [`WgslBindingSource`] (e.g. `cbv_indexed_resource_heap`).
+#[derive(Default)]
+pub(super) struct HintedStorageSlots {
+    pub table_slots: BTreeMap<(u32, u32), StorageFormat>,
+    pub source_slots: BTreeMap<WgslBindingSource, StorageFormat>,
+}
+
+impl HintedStorageSlots {
+    pub fn is_empty(&self) -> bool {
+        self.table_slots.is_empty() && self.source_slots.is_empty()
+    }
+}
+
+/// The descriptor-table / root-descriptor / resource-heap slots of `out`'s storage-texture
+/// bindings named by `slots` whose Pass-1 `storage_format` differs from the hinted format.
+pub(super) fn hinted_storage_slots(
     out: &Rdna2WgslOutput,
     slots: &BTreeMap<(u32, u32), StorageFormat>,
-) -> BTreeMap<(u32, u32), StorageFormat> {
-    out.bindings
-        .iter()
-        .filter(|b| b.kind == "storage-texture")
-        .filter_map(|b| {
-            let fmt = *slots.get(&(b.group, b.binding))?;
-            if b.storage_format == Some(naga_storage_format_to_wgpu_code(fmt)) {
-                return None;
+) -> HintedStorageSlots {
+    let mut matched = HintedStorageSlots::default();
+    for b in out.bindings.iter().filter(|b| b.kind == "storage-texture") {
+        let Some(&fmt) = slots.get(&(b.group, b.binding)) else {
+            continue;
+        };
+        if b.storage_format == Some(naga_storage_format_to_wgpu_code(fmt)) {
+            continue;
+        }
+        let Some(src) = b.source else {
+            continue;
+        };
+        match src {
+            WgslBindingSource::Table {
+                user_sgpr,
+                table_byte_offset,
+            } => {
+                matched
+                    .table_slots
+                    .insert((user_sgpr, table_byte_offset), fmt);
             }
-            let key = match b.source? {
-                WgslBindingSource::Table {
-                    user_sgpr,
-                    table_byte_offset,
-                } => (user_sgpr, table_byte_offset),
-                WgslBindingSource::RootDescriptor {
-                    user_sgpr,
-                    table_byte_offset,
-                } => (user_sgpr, table_byte_offset.unwrap_or(0)),
-                _ => return None,
-            };
-            Some((key, fmt))
-        })
-        .collect()
+            WgslBindingSource::RootDescriptor {
+                user_sgpr,
+                table_byte_offset,
+            } => {
+                matched
+                    .table_slots
+                    .insert((user_sgpr, table_byte_offset.unwrap_or(0)), fmt);
+            }
+            other => {
+                if let Some(canon) = canonicalize_source_hint_key(other) {
+                    matched.source_slots.insert(canon, fmt);
+                }
+            }
+        }
+    }
+    matched
 }
 
 /// [`translate_rdna2_to_wgsl`], applying both `sample_slots` (`--sample-type-hints`) and
@@ -197,23 +225,35 @@ pub(super) fn translate_with_hints(
     if (!has_sample && !has_storage) || !out.naga_validated {
         return Ok(out);
     }
-    let sample_table = sample_slots
+    let sample_matched = sample_slots
         .filter(|s| !s.is_empty())
-        .map(|s| hinted_table_slots(&out, s))
+        .map(|s| hinted_sample_slots(&out, s))
         .unwrap_or_default();
-    let storage_table = storage_slots
+    let storage_matched = storage_slots
         .filter(|s| !s.is_empty())
-        .map(|s| hinted_storage_table_slots(&out, s))
+        .map(|s| hinted_storage_slots(&out, s))
         .unwrap_or_default();
-    if sample_table.is_empty() && storage_table.is_empty() {
+    if sample_matched.is_empty() && storage_matched.is_empty() {
         return Ok(out);
     }
     let mut hinted = options.clone();
-    for (key, ty) in sample_table {
+    for (key, ty) in sample_matched.table_slots {
         hinted.tex_component_types.entry(key).or_insert(ty);
     }
-    for (key, fmt) in storage_table {
+    for (src, ty) in sample_matched.source_slots {
+        hinted
+            .tex_component_types_by_source
+            .entry(src)
+            .or_insert(ty);
+    }
+    for (key, fmt) in storage_matched.table_slots {
         hinted.storage_tex_formats.entry(key).or_insert(fmt);
+    }
+    for (src, fmt) in storage_matched.source_slots {
+        hinted
+            .storage_tex_formats_by_source
+            .entry(src)
+            .or_insert(fmt);
     }
     match translate_rdna2_to_wgsl(bytes, &hinted) {
         Ok(retyped) if retyped.naga_validated => Ok(retyped),

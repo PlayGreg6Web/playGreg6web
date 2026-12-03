@@ -3028,9 +3028,17 @@ pub(super) fn plan_program(
     let tex_int_types: BTreeMap<ResourceKey, MrtOutputType> = if options
         .tex_component_types
         .is_empty()
+        && options.tex_component_types_by_source.is_empty()
     {
         BTreeMap::new()
     } else {
+        let canonical_source_types: BTreeMap<WgslBindingSource, MrtOutputType> = options
+            .tex_component_types_by_source
+            .iter()
+            .filter_map(|(&src, &ty)| {
+                crate::binding_pack::canonicalize_source_hint_key(src).map(|c| (c, ty))
+            })
+            .collect();
         tex_has_load
             .union(&tex_has_sample)
             .filter(|k| !tex_is_depth.contains(k) && !tex_has_compare.contains(k))
@@ -3039,18 +3047,27 @@ pub(super) fn plan_program(
                     || !matches!(tex_dims.get(k), Some(TexDim::Cube | TexDim::CubeArray))
             })
             .filter_map(|&k| {
-                let table_key = match k {
+                let hinted_ty = match k {
                     ResourceKey::Table {
                         user_sgpr,
                         table_byte_offset,
-                    } => (user_sgpr, table_byte_offset),
+                    } => options
+                        .tex_component_types
+                        .get(&(user_sgpr, table_byte_offset))
+                        .copied(),
                     ResourceKey::RootDescriptor {
                         user_sgpr,
                         table_byte_offset,
-                    } => (user_sgpr, table_byte_offset.unwrap_or(0)),
-                    _ => return None,
+                    } => options
+                        .tex_component_types
+                        .get(&(user_sgpr, table_byte_offset.unwrap_or(0)))
+                        .copied(),
+                    other => other
+                        .to_source()
+                        .and_then(crate::binding_pack::canonicalize_source_hint_key)
+                        .and_then(|src| canonical_source_types.get(&src).copied()),
                 };
-                match options.tex_component_types.get(&table_key).copied() {
+                match hinted_ty {
                     Some(ty @ (MrtOutputType::Uint | MrtOutputType::Sint)) => Some((k, ty)),
                     _ => None,
                 }
@@ -3071,6 +3088,7 @@ pub(super) fn plan_program(
         &inst_tex_keys,
         &inst_tex_dispatches,
         &options.storage_tex_formats,
+        &options.storage_tex_formats_by_source,
     );
 
     let min_vec4s = options.min_cbv_vec4_count.clamp(1, MAX_CBV_VEC4_COUNT);

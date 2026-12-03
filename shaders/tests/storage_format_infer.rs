@@ -27,6 +27,25 @@ fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
         | u32::from(ssrc0)
 }
 
+fn enc_sopk(op: u8, sdst: u8, simm16: u16) -> u32 {
+    (0b1011_u32 << 28)
+        | (u32::from(op & 0x1F) << 23)
+        | (u32::from(sdst & 0x7F) << 16)
+        | u32::from(simm16)
+}
+
+fn enc_ds(op: u8, offset0: u8, offset1: u8, addr: u8, data0: u8, data1: u8, vdst: u8) -> [u32; 2] {
+    let w0 = (0b110110u32 << 26)
+        | (u32::from(op) << 18)
+        | (u32::from(offset1) << 8)
+        | u32::from(offset0);
+    let w1 = (u32::from(vdst) << 24)
+        | (u32::from(data1) << 16)
+        | (u32::from(data0) << 8)
+        | u32::from(addr);
+    [w0, w1]
+}
+
 fn enc_vop1(op: u8, vdst: u8, src0: u16) -> u32 {
     (0b011_1111_u32 << 25)
         | (u32::from(vdst) << 17)
@@ -228,21 +247,27 @@ fn infers_4ch_d16_rgba16_formats_and_keeps_d32_float_ambiguous() {
     let wgsl = translate_and_expect_uav(&f16_words, BTreeMap::new(), StorageFormat::Rgba16Float, "rgba16float");
     assert!(wgsl.contains("unpack2x16float("), "WGSL:\n{wgsl}");
 
-    // 4-ch d16=true + uint -> rgba16uint
+    // 4-ch d16=true + uint -> NEVER statically inferred as rgba16uint; stays rgba8unorm unless hinted!
     let mut u16_words = uav_preamble();
     u16_words.push(enc_vop2(0x25, 8, 128 + 3, 0));
     u16_words.push(enc_vop2(0x1C, 9, 128 + 5, 1));
     u16_words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, true));
     u16_words.push(enc_sopp(0x01, 0));
-    translate_and_expect_uav(&u16_words, BTreeMap::new(), StorageFormat::Rgba16Uint, "rgba16uint");
+    translate_and_expect_uav(&u16_words, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+    let mut u16_hint = BTreeMap::new();
+    u16_hint.insert((4, 0x20), StorageFormat::Rgba16Uint);
+    translate_and_expect_uav(&u16_words, u16_hint, StorageFormat::Rgba16Uint, "rgba16uint");
 
-    // 4-ch d16=true + sint -> rgba16sint
+    // 4-ch d16=true + sint -> NEVER statically inferred as rgba16sint; stays rgba8unorm unless hinted!
     let mut i16_words = uav_preamble();
     i16_words.push(enc_vop1(0x53, 8, 256)); // v_cvt_i16_f16 v8, v0
     i16_words.push(enc_vop1(0x53, 9, 256 + 1));
     i16_words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, true));
     i16_words.push(enc_sopp(0x01, 0));
-    translate_and_expect_uav(&i16_words, BTreeMap::new(), StorageFormat::Rgba16Sint, "rgba16sint");
+    translate_and_expect_uav(&i16_words, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+    let mut i16_hint = BTreeMap::new();
+    i16_hint.insert((4, 0x20), StorageFormat::Rgba16Sint);
+    translate_and_expect_uav(&i16_words, i16_hint, StorageFormat::Rgba16Sint, "rgba16sint");
 
     // 4-ch d16=false + float -> fallback rgba8unorm (22)
     let mut f32_words = uav_preamble();
@@ -254,7 +279,7 @@ fn infers_4ch_d16_rgba16_formats_and_keeps_d32_float_ambiguous() {
     f32_words.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&f32_words, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
 
-    // 4-ch d16=false + strong unambiguous uint -> rgba32uint
+    // 4-ch d16=false + uint -> NEVER statically inferred as rgba32uint; stays rgba8unorm unless hinted!
     let mut u32_words = uav_preamble();
     u32_words.push(enc_vop2(0x25, 8, 128 + 1, 0));
     u32_words.push(enc_vop2(0x1C, 9, 128 + 2, 1));
@@ -262,7 +287,10 @@ fn infers_4ch_d16_rgba16_formats_and_keeps_d32_float_ambiguous() {
     u32_words.push(enc_vop2(0x1B, 11, 128 + 7, 1));
     u32_words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
     u32_words.push(enc_sopp(0x01, 0));
-    translate_and_expect_uav(&u32_words, BTreeMap::new(), StorageFormat::Rgba32Uint, "rgba32uint");
+    translate_and_expect_uav(&u32_words, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+    let mut u32_hint = BTreeMap::new();
+    u32_hint.insert((4, 0x20), StorageFormat::Rgba32Uint);
+    translate_and_expect_uav(&u32_words, u32_hint, StorageFormat::Rgba32Uint, "rgba32uint");
 }
 
 #[test]
@@ -369,16 +397,26 @@ fn explicit_storage_format_hints_always_override_static_inference() {
 
 #[test]
 fn same_slot_image_load_consumer_resolves_untyped_store_and_conflicts_stay_conservative() {
-    // 1) Same UAV slot (s4+0x20) is read with `image_load`, consumed by `v_or_b32`, and written
-    //    with an untyped `buffer_load_dword` -> same-slot load consumer resolves `r32uint`!
+    // 1) Same UAV slot (s4+0x20) is read with `image_load`, consumed by unambiguous integer ALU
+    //    (`v_add_nc_u32`), and written with an untyped `buffer_load_dword` -> resolves `r32uint`!
     let mut words = uav_preamble();
     words.extend_from_slice(&enc_smem(0x02, 40, 10, 0x7D, 0x60)); // buffer V# in s[40:43] (srsrc=10)
     words.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 6, 8, 0, false)); // image_load v6 from same UAV T# (srsrc=8)
-    words.push(enc_vop2(0x1C, 7, 128 + 3, 6)); // v_or_b32 v7, 3, v6 (consumes v6 as Int)
+    words.push(enc_vop2(0x25, 7, 128 + 3, 6)); // v_add_nc_u32 v7, 3, v6 (consumes v6 as Int)
     words.extend_from_slice(&enc_mubuf(0x0C, 0, false, true, 0, 8, 10)); // buffer_load_dword v8 (Unknown)
     words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, false)); // image_store v8 to UAV T# (srsrc=8)
     words.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&words, BTreeMap::new(), StorageFormat::R32Uint, "r32uint");
+
+    // 1b) Untyped bitwise `v_or_b32` consumer on same-slot `image_load` does NOT infer `r32uint`.
+    let mut bit_words = uav_preamble();
+    bit_words.extend_from_slice(&enc_smem(0x02, 40, 10, 0x7D, 0x60));
+    bit_words.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 6, 8, 0, false));
+    bit_words.push(enc_vop2(0x1C, 7, 128 + 3, 6)); // v_or_b32 v7, 3, v6 (ambiguous bit op)
+    bit_words.extend_from_slice(&enc_mubuf(0x0C, 0, false, true, 0, 8, 10));
+    bit_words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, false));
+    bit_words.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&bit_words, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
 
     // 2) Exact 1-vs-1 Float/Uint tie on 1-ch UAV -> conservative fallback rgba8unorm (22)
     let mut tie_words = uav_preamble();
@@ -412,4 +450,186 @@ fn same_slot_image_load_consumer_resolves_untyped_store_and_conflicts_stay_conse
     dom_words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 9, 8, 0, false));
     dom_words.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&dom_words, BTreeMap::new(), StorageFormat::R32Float, "r32float");
+}
+
+#[test]
+fn bitwise_pack_f16_pknorm_and_unknown_inputs_never_infer_r32uint() {
+    // Helper: run `body` followed by `image_store v8, v[0:1], s[32:39]` with `(dmask, d16)` and
+    // assert the storage format is NOT `r32uint` / `rg32uint` / `r32sint` / `rg32sint` (stays
+    // `rgba8unorm` fallback).
+    let assert_fallback = |label: &str, body: &[u32], dmask: u8, d16: bool| {
+        let mut words = uav_preamble();
+        words.extend_from_slice(body);
+        words.extend_from_slice(&enc_mimg(0x08, dmask, 1, 0, 8, 8, 0, d16));
+        words.push(enc_sopp(0x01, 0));
+        let wgsl = translate_and_expect_uav(
+            &words,
+            BTreeMap::new(),
+            StorageFormat::Rgba8Unorm,
+            "rgba8unorm",
+        );
+        assert!(
+            !wgsl.contains("r32uint") && !wgsl.contains("rg32uint"),
+            "{label} must not infer integer UAV:\n{wgsl}"
+        );
+    };
+
+    // 1) `d16=true` with `dmask=0x1` or `0x3` (f16 / packed half-float store) -> never `r32uint`!
+    assert_fallback(
+        "d16=true dmask=0x1 v_cvt_pkrtz_f16_f32",
+        &[
+            enc_vop1(0x06, 6, 256),        // v_cvt_f32_u32 v6, v0
+            enc_vop2(0x2F, 8, 256 + 6, 6), // v_cvt_pkrtz_f16_f32 v8, v6, v6
+        ],
+        0x1,
+        true,
+    );
+    assert_fallback(
+        "d16=true dmask=0x3 v_pack_b32_f16",
+        &[
+            enc_vop1(0x06, 6, 256), // v_cvt_f32_u32 v6, v0
+            enc_vop1(0x0A, 7, 256 + 6), // v_cvt_f16_f32 v7, v6
+            enc_vop3(0x311, 8, 256 + 7, 256 + 7, 0)[0],
+            enc_vop3(0x311, 8, 256 + 7, 256 + 7, 0)[1],
+        ],
+        0x3,
+        true,
+    );
+    assert_fallback(
+        "d16=true dmask=0x1 integer ALU",
+        &[enc_vop2(0x25, 8, 128 + 3, 0)],
+        0x1,
+        true,
+    );
+
+    // 2) `v_cvt_pknorm_u16_f32` (0x369), `v_cvt_pknorm_i16_f32` (0x368), `v_cvt_pk_u8_f32` (0x15E)
+    for (label, op) in [
+        ("v_cvt_pknorm_u16_f32", 0x369u16),
+        ("v_cvt_pknorm_i16_f32", 0x368u16),
+        ("v_cvt_pk_u8_f32", 0x15Eu16),
+    ] {
+        let mut body = vec![enc_vop1(0x06, 6, 256)];
+        body.extend_from_slice(&enc_vop3(op, 8, 256 + 6, 256 + 6, 128));
+        assert_fallback(label, &body, 0x1, false);
+    }
+
+    // 3) Bitwise / bitfield / unsigned-minmax / shift ops on Float values -> never `r32uint`!
+    let f_seed = enc_vop1(0x06, 6, 256); // v6 = f32(v0)
+    assert_fallback(
+        "v_and_b32 on Float",
+        &[f_seed, enc_vop2(0x1B, 8, 256 + 6, 0)],
+        0x1,
+        false,
+    );
+    assert_fallback(
+        "v_or_b32 on Float",
+        &[f_seed, enc_vop2(0x1C, 8, 256 + 6, 0)],
+        0x1,
+        false,
+    );
+    let lshl_or_f = enc_vop3(0x36F, 8, 256 + 6, 128 + 11, 256 + 6);
+    assert_fallback("v_lshl_or_b32 on Float (shift 11)", &[f_seed, lshl_or_f[0], lshl_or_f[1]], 0x1, false);
+    let and_or_f = enc_vop3(0x371, 8, 256 + 6, 256, 256 + 6);
+    assert_fallback("v_and_or_b32 on Float", &[f_seed, and_or_f[0], and_or_f[1]], 0x1, false);
+    let bfi_f = enc_vop3(0x14A, 8, 256, 256 + 6, 256 + 6);
+    assert_fallback("v_bfi_b32 on Float", &[f_seed, bfi_f[0], bfi_f[1]], 0x1, false);
+    assert_fallback(
+        "v_min_u32 on Float",
+        &[f_seed, enc_vop2(0x13, 8, 256 + 6, 0)],
+        0x1,
+        false,
+    );
+    assert_fallback(
+        "v_max_u32 on Float",
+        &[f_seed, enc_vop2(0x14, 8, 256 + 6, 0)],
+        0x1,
+        false,
+    );
+    let med3_f = enc_vop3(0x159, 8, 256 + 6, 128, 256);
+    assert_fallback("v_med3_u32 on Float", &[f_seed, med3_f[0], med3_f[1]], 0x1, false);
+    assert_fallback(
+        "v_lshrrev_b32 on Float",
+        &[f_seed, enc_vop2(0x16, 8, 128 + 16, 6)],
+        0x1,
+        false,
+    );
+
+    // 4) Bitwise / select / minmax / shift ops on Unknown loaded values -> never `r32uint`!
+    let mut load_v6 = Vec::new();
+    load_v6.extend_from_slice(&enc_smem(0x02, 40, 10, 0x7D, 0x60)); // buffer V# srsrc=10
+    load_v6.extend_from_slice(&enc_mubuf(0x0C, 0, false, true, 0, 6, 10)); // buffer_load_dword v6 (Unknown)
+    for (label, extra) in [
+        ("v_and_b32 on Unknown", vec![enc_vop2(0x1B, 8, 128 + 7, 6)]),
+        ("v_or_b32 on Unknown", vec![enc_vop2(0x1C, 8, 128 + 1, 6)]),
+        ("v_cndmask_b32 Unknown vs Uint", vec![enc_vop2(0x01, 8, 256 + 6, 0)]),
+        ("v_min_u32 on Unknown", vec![enc_vop2(0x13, 8, 128 + 10, 6)]),
+        ("v_lshrrev_b32 on Unknown", vec![enc_vop2(0x16, 8, 128 + 16, 6)]),
+        ("v_lshl_or_b32 on Unknown", enc_vop3(0x36F, 8, 256 + 6, 128 + 16, 256 + 6).to_vec()),
+        ("v_bfi_b32 on Unknown", enc_vop3(0x14A, 8, 256, 256 + 6, 256 + 6).to_vec()),
+    ] {
+        let mut body = load_v6.clone();
+        body.extend_from_slice(&extra);
+        assert_fallback(label, &body, 0x1, false);
+    }
+
+    // 5) `s_movk_i32 s12, 0x3c00` (f16 1.0), `v_mov_b32 v8, -1`, `buffer_load_ushort`, `ds_read_u16`
+    assert_fallback(
+        "s_movk_i32 f16 1.0 (0x3c00)",
+        &[enc_sopk(0x00, 12, 0x3C00), enc_vop1(0x01, 8, 12)],
+        0x1,
+        false,
+    );
+    assert_fallback("v_mov_b32 -1 (0xFFFF_FFFF)", &[enc_vop1(0x01, 8, 193)], 0x1, false);
+    let mut ushort_body = Vec::new();
+    ushort_body.extend_from_slice(&enc_smem(0x02, 40, 10, 0x7D, 0x60));
+    ushort_body.extend_from_slice(&enc_mubuf(0x0A, 0, false, true, 0, 8, 10)); // buffer_load_ushort
+    assert_fallback("buffer_load_ushort (f16 payload)", &ushort_body, 0x1, false);
+    assert_fallback(
+        "ds_read_u16 (f16 LDS payload)",
+        &enc_ds(0x3C, 0, 0, 0, 0, 0, 8),
+        0x1,
+        false,
+    );
+}
+
+#[test]
+fn clean_integer_arithmetic_on_1ch_d32_still_infers_r32uint() {
+    let assert_r32uint = |label: &str, body: &[u32]| {
+        let mut words = uav_preamble();
+        words.extend_from_slice(body);
+        words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, false));
+        words.push(enc_sopp(0x01, 0));
+        let wgsl = translate_and_expect_uav(
+            &words,
+            BTreeMap::new(),
+            StorageFormat::R32Uint,
+            "r32uint",
+        );
+        assert!(wgsl.contains("vec4<u32>("), "{label}:\n{wgsl}");
+    };
+
+    assert_r32uint("v_add_nc_u32", &[enc_vop2(0x25, 8, 128 + 7, 0)]);
+    assert_r32uint("v_sub_nc_u32", &[enc_vop2(0x26, 8, 256, 1)]);
+    assert_r32uint("v_mul_lo_u32", &enc_vop3(0x169, 8, 256, 128 + 3, 0));
+    assert_r32uint("v_mad_u32_u24", &enc_vop3(0x143, 8, 256, 128 + 4, 256 + 1));
+    assert_r32uint(
+        "v_cvt_u32_f32",
+        &[enc_vop1(0x06, 6, 256), enc_vop1(0x07, 8, 256 + 6)],
+    );
+    assert_r32uint(
+        "v_lshlrev_b32 + v_and_b32 bitmask from thread-id v0",
+        &[
+            enc_vop2(0x1A, 8, 128 + 2, 0),    // v_lshlrev_b32 v8, 2, v0 (v0 is Uint tid)
+            enc_vop2(0x1B, 8, 0xFF, 8),       // v_and_b32 v8, 0xFFFF_0000, v8
+            0xFFFF_0000,
+        ],
+    );
+    assert_r32uint(
+        "v_lshrrev_b32 from thread-id v0",
+        &[enc_vop2(0x16, 8, 128 + 3, 0)],
+    );
+    assert_r32uint(
+        "v_mbcnt_lo_u32_b32",
+        &enc_vop3(0x365, 8, 193, 128, 0),
+    );
 }

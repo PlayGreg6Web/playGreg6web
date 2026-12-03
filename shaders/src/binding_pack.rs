@@ -59,7 +59,7 @@ mod tests;
 
 pub use self::canon::{
     canonicalize_binding_source, canonicalize_cbv_indexed_heap, canonicalize_lane_indexed_heap,
-    collect_known_table_sgprs, insert_known_table_sgpr,
+    canonicalize_source_hint_key, collect_known_table_sgprs, insert_known_table_sgpr,
 };
 use self::canon::{KnownTableSgprs, dedup_alias_source, merge_lane_max_count};
 use self::cbv_fold::{
