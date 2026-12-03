@@ -9475,6 +9475,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="disable the browser pipeline warm list (no recording, no prewarm)",
     )
     p.add_argument(
+        "--lazy-pso",
+        action="store_true",
+        help="opt-in lazy PSO compile (?lazyPso=1, web/workers/lazy_pso_compile.js; #2419)",
+    )
+    p.add_argument(
         "--quiet-server",
         action="store_true",
         help="pass --quiet to server/serve_local.py to suppress per-request access logs during long captures",
@@ -9643,6 +9648,8 @@ def _run(
         disabled=bool(args.no_pipeline_warm),
         dump_pipelines=dump_pipelines,
     )
+    if args.lazy_pso:
+        pipeline_warm_query = [*pipeline_warm_query, ("lazyPso", "1")]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),

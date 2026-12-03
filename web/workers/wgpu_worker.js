@@ -8485,6 +8485,7 @@ function createWgpuWorkerHandler(options = {}) {
       deviceMemory: initPayload.deviceMemory !== undefined ? initPayload.deviceMemory : options.deviceMemory,
       stallVramPressureBytes: initPayload.stallVramPressureBytes ?? options.stallVramPressureBytes,
       stallTextureChurnInterval: initPayload.stallTextureChurnInterval ?? options.stallTextureChurnInterval,
+      lazyPso: initPayload.lazyPso ?? options.lazyPso,
       prioritizeGraphics:
         initPayload.prioritizeGraphics !== undefined
           ? initPayload.prioritizeGraphics

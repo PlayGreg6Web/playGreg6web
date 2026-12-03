@@ -949,6 +949,8 @@
           isTitleBusy: () => {
             const processor = getProcessor();
             const cache = processor && processor.asyncPipelineCache;
+            // lazy_pso_compile.js: with ?lazyPso=1, held speculative PSOs are not title work.
+            if (cache && cache._lazyPso && cache._lazyPso.enabled) return cache._lazyPso.isDemandBusy(cache);
             return Boolean(cache && ((cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0)));
           },
           logger: (options && options.logger) || (typeof console !== 'undefined' ? console : null),

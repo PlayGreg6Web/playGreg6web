@@ -365,6 +365,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let pipelineWarm = null;
       let pipelineWarmExport = null;
       let pipelineWarmUrl = null;
+      // #2419: opt-in lazy PSO compile (web/workers/lazy_pso_compile.js): 1/true or a DEMAND slot count 2..4.
+      let lazyPso = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -375,13 +377,15 @@ export function bootstrapPlayGta6App(options = {}) {
           pipelineWarm = parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinewarmexport') {
           pipelineWarmExport = parseBooleanQueryFlag(v);
+        } else if (lower === 'lazypso') {
+          lazyPso = /^[2-4]$/.test(v) ? Number(v) : parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null };
     }
   })();
   const splashOverlayOptions =
@@ -884,6 +888,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (skipShaderQuery.pipelineWarmUrl) {
       fields.pipelineWarmUrl = skipShaderQuery.pipelineWarmUrl;
+    }
+    if (typeof skipShaderQuery.lazyPso === 'boolean' || typeof skipShaderQuery.lazyPso === 'number') {
+      fields.lazyPso = skipShaderQuery.lazyPso;
     }
     if (typeof options.requireNonBlackFrame === 'boolean') {
       fields.requireNonBlackFrame = options.requireNonBlackFrame;

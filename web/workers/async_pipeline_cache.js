@@ -828,6 +828,7 @@ class AsyncPipelineCache {
     slowCompileYieldMs,
     slowCompileThresholdMs,
     shouldDeferStart = null,
+    lazyPsoPolicy = null,
     deferStartRetryMs,
     maxDeferStartMs,
     setTimeoutFn = null,
@@ -879,6 +880,8 @@ class AsyncPipelineCache {
     this._slowCompileYieldMs = normalizePacingMs(slowCompileYieldMs, 0);
     this._slowCompileThresholdMs = normalizePacingMs(slowCompileThresholdMs, 100);
     this._shouldDeferStart = typeof shouldDeferStart === 'function' ? shouldDeferStart : null;
+    // lazy_pso_compile.js (#2419): holds speculative starts behind DEMAND work when enabled, logs `[pso_compile]`.
+    this._lazyPso = lazyPsoPolicy && typeof lazyPsoPolicy.holdSpeculative === 'function' ? lazyPsoPolicy : null;
     this._deferStartRetryMs = Math.max(1, normalizePacingMs(deferStartRetryMs, 16));
     this._maxDeferStartMs = normalizePacingMs(maxDeferStartMs, 250);
     this._setTimeoutFn = typeof setTimeoutFn === 'function'
@@ -1369,6 +1372,7 @@ class AsyncPipelineCache {
   /** @returns {boolean} whether the active compile slots are currently full. */
   isAtCapacity() {
     return (
+      (this._lazyPso !== null && this._lazyPso.enabled === true) ||
       this._inFlight >= this._concurrencyLimit ||
       this._megaInFlight > 0 ||
       this._speculativeInFlight >= this._maxSpeculativeConcurrent ||
@@ -1696,6 +1700,7 @@ class AsyncPipelineCache {
       interCompileYieldMs: this._interCompileYieldMs,
       interCompileYields: this._interCompileYields,
       externalDeferYields: this._externalDeferYields,
+      lazyPso: this._lazyPso !== null ? this._lazyPso.getStats() : null,
       dedupedCount: this._dedupedCount,
       coalescedCompiles: this._coalescedCompiles,
       inFlightDedupedCount: this._inFlightDedupedCount,
@@ -2409,7 +2414,8 @@ class AsyncPipelineCache {
     const heap = this._queue;
     if (heap.length === 0) return null;
 
-    if (this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
+    const lazyHold = this._lazyPso !== null && this._lazyPso.holdSpeculative(this);
+    if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
       if (this._inFlight > 0 && top && isCriticalMegaJob(top) && this._queuedDemandNonMegaCount <= 0) {
@@ -2664,6 +2670,13 @@ class AsyncPipelineCache {
     }
   }
 
+  /** lazy_pso_compile.js wake-up at the end of its idle window (ignored after a device reset). */
+  pumpLazy(generation) {
+    if (generation !== this.generation || this._queue.length === 0) return;
+    this._pump();
+    this._checkIdle();
+  }
+
   notifyExternalReady() {
     if (this._pumpTimer !== null && this._pumpTimerIsDefer && this._queue.length > 0) {
       this._clearPumpTimer();
@@ -2769,6 +2782,7 @@ class AsyncPipelineCache {
   }
 
   _pump() {
+    if (this._lazyPso !== null) this._lazyPso.observe(this);
     if (this._pumpTimer !== null) return;
     while (this._inFlight < this._concurrencyLimit && this._megaInFlight === 0 && this._queue.length > 0) {
       if (this._shouldDeferCompileStart()) {

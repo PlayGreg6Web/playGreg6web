@@ -1,0 +1,205 @@
+'use strict';
+
+// Lazy PSO compile policy for the browser AsyncPipelineCache (#2419). Opt-in: `?lazyPso=1` (or a DEMAND
+// slot count `?lazyPso=2..4`), worker option `lazyPso`. Default off.
+//
+// Census (#2419): at world load the title creates ~1,160 PSOs in ~30 s, but only ~115 of them are drawn or
+// dispatched in the first 400 s. Eagerly every PSO is compiled when it is created, one at a time (#2958), so
+// draws that need a pipeline wait behind compiles nobody uses yet. With the policy on:
+//  - a created PSO is only recorded: its job is queued with a deferred descriptor (the cache reports
+//    `isAtCapacity()`, so pipeline_packet_codec defers shader materialization to the compile start);
+//  - a draw / dispatch that needs it promotes it to DEMAND (promoteOnDraw) and it compiles right away, with
+//    up to `demandSlots` DEMAND compiles in flight;
+//  - the other recorded PSOs are compiled speculatively, one at a time, only while no DEMAND compile is
+//    queued or in flight and none was seen for `idleMs`.
+// The browser pipeline warm list (pipeline_warm_list.js) still prewarms known-used pipelines: with the policy
+// on, held speculative jobs do not count as title compile work (`isDemandBusy`).
+//
+// The same object also logs a throttled `[pso_compile]` line in the browser (policy on or off), so a run log
+// shows the compile queue over time for A/B runs.
+//
+// UMD: classic workers (importScripts -> globalThis.PlayGta6LazyPsoCompile) and Node CommonJS.
+(function initPlayGta6LazyPsoCompile(root) {
+  const DEFAULT_DEMAND_SLOTS = 3;
+  const MIN_DEMAND_SLOTS = 2;
+  const MAX_DEMAND_SLOTS = 4;
+  const DEFAULT_IDLE_MS = 1000;
+  const DEFAULT_LOG_INTERVAL_MS = 15000;
+
+  function defaultNow() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  /**
+   * `lazyPso` option / query value -> DEMAND slot count, or 0 when off.
+   * true / 1 / 'on' -> default slots; 2..4 -> that many; false / 0 / 'off' / anything else -> off.
+   */
+  function resolveDemandSlots(value) {
+    if (value === true) return DEFAULT_DEMAND_SLOTS;
+    if (value === false || value === undefined || value === null) return 0;
+    if (typeof value === 'string') {
+      const s = value.trim().toLowerCase();
+      if (s === 'true' || s === 'on' || s === 'yes') return DEFAULT_DEMAND_SLOTS;
+      if (s === '' || s === 'false' || s === 'off' || s === 'no') return 0;
+      value = Number(s);
+    }
+    const n = Number(value);
+    if (!Number.isInteger(n) || n <= 0) return 0;
+    if (n === 1) return DEFAULT_DEMAND_SLOTS;
+    return Math.min(MAX_DEMAND_SLOTS, Math.max(MIN_DEMAND_SLOTS, n));
+  }
+
+  class LazyPsoPolicy {
+    /**
+     * @param {{enabled?: boolean, idleMs?: number, logIntervalMs?: number, now?: () => number,
+     *   setTimeoutFn?: Function, logger?: {log?: Function} | null}} [opts]
+     */
+    constructor(opts = {}) {
+      const o = opts && typeof opts === 'object' ? opts : {};
+      this.enabled = o.enabled === true;
+      this.idleMs = Number.isFinite(o.idleMs) && o.idleMs >= 0 ? Math.floor(o.idleMs) : DEFAULT_IDLE_MS;
+      this.logIntervalMs =
+        Number.isFinite(o.logIntervalMs) && o.logIntervalMs >= 0 ? Math.floor(o.logIntervalMs) : DEFAULT_LOG_INTERVAL_MS;
+      this._now = typeof o.now === 'function' ? o.now : defaultNow;
+      this._setTimeoutFn =
+        typeof o.setTimeoutFn === 'function' ? o.setTimeoutFn : typeof setTimeout === 'function' ? setTimeout : null;
+      this._logger = o.logger === undefined ? (typeof console !== 'undefined' ? console : null) : o.logger;
+      this._lastDemandMs = -Infinity;
+      this._wasDemandActive = false;
+      this._wakeTimer = null;
+      this._lastLogMs = 0;
+      this._lastLoggedCompiled = -1;
+      this._lastLoggedQueued = -1;
+      this.stats = {
+        holds: 0,
+        wakes: 0,
+        peakQueued: 0,
+        peakDemandQueued: 0,
+        peakDemandInFlight: 0,
+      };
+    }
+
+    /** Whether a DEMAND compile is queued or in flight on `cache`. */
+    _isDemandActive(cache) {
+      return (cache._queuedDemandCount | 0) > 0 || (cache._inFlight | 0) - (cache._speculativeInFlight | 0) > 0;
+    }
+
+    /**
+     * Title compile work for the warm list's "is the title busy" check: with the policy on, held
+     * speculative jobs do not count.
+     */
+    isDemandBusy(cache) {
+      if (!cache) return false;
+      if (!this.enabled) return (cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0);
+      return this._isDemandActive(cache) || (cache._speculativeInFlight | 0) > 0;
+    }
+
+    /**
+     * Called by AsyncPipelineCache._pickNextJob: true while speculative (non-DEMAND) jobs must wait.
+     * Schedules one wake-up for the end of the idle window so held jobs start without another event.
+     */
+    holdSpeculative(cache) {
+      if (!this.enabled) return false;
+      const now = this._now();
+      const active = this._isDemandActive(cache);
+      if (active || this._wasDemandActive) this._lastDemandMs = now;
+      this._wasDemandActive = active;
+      if (active) {
+        this.stats.holds += 1;
+        return true;
+      }
+      const remaining = this._lastDemandMs + this.idleMs - now;
+      if (remaining <= 0) return false;
+      this.stats.holds += 1;
+      this._scheduleWake(cache, remaining);
+      return true;
+    }
+
+    _scheduleWake(cache, delayMs) {
+      if (this._wakeTimer !== null || typeof this._setTimeoutFn !== 'function') return;
+      const gen = cache.generation;
+      const fn = this._setTimeoutFn;
+      this._wakeTimer = fn(() => {
+        this._wakeTimer = null;
+        this.stats.wakes += 1;
+        if (typeof cache.pumpLazy === 'function') cache.pumpLazy(gen);
+      }, Math.max(1, Math.ceil(delayMs)));
+    }
+
+    /** Called from AsyncPipelineCache._pump: peak tracking and the throttled `[pso_compile]` line. */
+    observe(cache) {
+      const queued = cache._queue ? cache._queue.length : 0;
+      const demandQueued = cache._queuedDemandCount | 0;
+      const demandInFlight = Math.max(0, (cache._inFlight | 0) - (cache._speculativeInFlight | 0));
+      const s = this.stats;
+      if (queued > s.peakQueued) s.peakQueued = queued;
+      if (demandQueued > s.peakDemandQueued) s.peakDemandQueued = demandQueued;
+      if (demandInFlight > s.peakDemandInFlight) s.peakDemandInFlight = demandInFlight;
+      const logger = this._logger;
+      if (!logger || typeof logger.log !== 'function' || this.logIntervalMs <= 0) return;
+      const now = this._now();
+      if (now - this._lastLogMs < this.logIntervalMs) return;
+      const compiled = cache._stats ? cache._stats.compiled | 0 : 0;
+      if (compiled === this._lastLoggedCompiled && queued === this._lastLoggedQueued) return;
+      this._lastLogMs = now;
+      this._lastLoggedCompiled = compiled;
+      this._lastLoggedQueued = queued;
+      logger.log(
+        `[pso_compile] mode=${this.enabled ? 'lazy' : 'eager'} slots=${cache._concurrencyLimit}` +
+          ` queued=${queued} demandQueued=${demandQueued} inFlight=${cache._inFlight | 0}` +
+          ` demandInFlight=${demandInFlight} compiled=${compiled} peakQueued=${s.peakQueued}` +
+          ` peakDemandQueued=${s.peakDemandQueued} peakDemandInFlight=${s.peakDemandInFlight}` +
+          ` holds=${s.holds} wakes=${s.wakes}`
+      );
+    }
+
+    getStats() {
+      return { enabled: this.enabled, idleMs: this.idleMs, ...this.stats };
+    }
+  }
+
+  /**
+   * Worker glue (compile_concurrency_gate.applyWorkerAsyncCachePacing): attaches a policy to
+   * `asyncCacheOpts.lazyPsoPolicy`. With `options.lazyPso` on, DEMAND compiles get their slots
+   * (unless the caller set an explicit concurrency) and speculative stays at 1. Off, the policy only
+   * logs, and only in the browser.
+   */
+  function applyLazyPsoCompile(asyncCacheOpts, options, ctx = {}) {
+    if (!asyncCacheOpts || typeof asyncCacheOpts !== 'object') return asyncCacheOpts;
+    const opts = options && typeof options === 'object' ? options : {};
+    const c = ctx && typeof ctx === 'object' ? ctx : {};
+    const slots = resolveDemandSlots(opts.lazyPso);
+    if (slots <= 0 && c.isBrowser !== true) return asyncCacheOpts;
+    const policyOpts = { enabled: slots > 0 };
+    if (opts.lazyPsoIdleMs !== undefined) policyOpts.idleMs = Number(opts.lazyPsoIdleMs);
+    if (typeof opts.now === 'function') policyOpts.now = opts.now;
+    if (c.isBrowser !== true) policyOpts.logger = null;
+    asyncCacheOpts.lazyPsoPolicy = new LazyPsoPolicy(policyOpts);
+    if (slots > 0) {
+      if (c.hasExplicitConcurrency !== true) {
+        asyncCacheOpts.maxConcurrentCompiles = slots;
+        asyncCacheOpts.maxConcurrent = slots;
+      }
+      if (opts.maxSpeculativeConcurrent === undefined) asyncCacheOpts.maxSpeculativeConcurrent = 1;
+    }
+    return asyncCacheOpts;
+  }
+
+  const api = {
+    DEFAULT_DEMAND_SLOTS,
+    MAX_DEMAND_SLOTS,
+    DEFAULT_IDLE_MS,
+    resolveDemandSlots,
+    LazyPsoPolicy,
+    applyLazyPsoCompile,
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.PlayGta6LazyPsoCompile = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this);
