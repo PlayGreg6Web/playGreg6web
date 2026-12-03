@@ -142,7 +142,7 @@
     if (!record) {
       handler._packetError = `bind group ${id}: unknown bind group layout ${layoutId}`;
       const trace = handler.processor && handler.processor._bgTrace;
-      if (trace) trace.noteUnknownLayout('bgl', layoutId, 'bind_group', id, handler.processor);
+      if (trace) trace.noteUnknownObject('bgl', layoutId, 'bind_group', id, handler.processor);
       return false;
     }
     if (record.layout && record.layout.destroyed === true) {

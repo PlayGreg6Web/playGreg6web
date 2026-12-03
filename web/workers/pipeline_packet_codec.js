@@ -3916,13 +3916,17 @@
       unpinTokenIfOwned(handler, pending, id, token);
       pending.delete(id);
       const status = result && result.status;
+      const trace = handler.processor && handler.processor._bgTrace;
       if (status === 'stale' || status === 'deleted') {
+        if (trace) trace.noteObjectSettled(id, 'stale', handler.processor);
         return; // device reset / resource destroyed
       }
       if (status === 'ready' && result.pipeline) {
         try {
           install(result.pipeline, Boolean(result.retried));
+          if (trace) trace.noteObjectSettled(id, 'ok', handler.processor);
         } catch (err) {
+          if (trace) trace.noteObjectSettled(id, 'async_failed', handler.processor, err);
           handler._recordAsyncPipelineFailure(kind, id, err);
         }
         return;
@@ -3934,8 +3938,10 @@
       ) {
         // Temporary fallback compile failed while real ranged shaders are still streaming in;
         // wait cleanly for the ranged shader settlement to materialize the real pipeline.
+        if (trace) trace.noteObjectSettled(id, 'ranged_wait', handler.processor);
         return;
       }
+      if (trace) trace.noteObjectSettled(id, 'async_failed', handler.processor, result && result.error);
       handler._recordAsyncPipelineFailure(kind, id, result && result.error);
     } finally {
       if (token && typeof token._onFinallyCleanup === 'function') {

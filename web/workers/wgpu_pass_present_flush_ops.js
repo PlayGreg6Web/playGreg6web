@@ -223,6 +223,7 @@
                   'SetPipeline',
                   `render pipeline ${cmd.pipelineId} not found`
                 );
+                if (processor._bgTrace) processor._bgTrace.noteUnknownObject('rp', cmd.pipelineId, 'set_pipeline', 0, processor);
               }
             }
             break;
@@ -421,6 +422,7 @@
                   'SetComputePipeline',
                   `compute pipeline ${cmd.pipelineId} not found`
                 );
+                if (processor._bgTrace) processor._bgTrace.noteUnknownObject('cp', cmd.pipelineId, 'set_pipeline', 0, processor);
               }
             }
             break;

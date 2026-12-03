@@ -14,11 +14,12 @@
 //   create_failed / descriptor_only - the create packet failed validation / built no GPUBindGroup
 // Counts go to `summary()`; the first unknown ids and a periodic summary are logged as `[bg_trace]` lines.
 //
-// Layouts too: CreateBindGroupLayout / CreatePipelineLayout results and DestroyResource of a layout id. A
-// reference to a layout the worker does not hold (CreateBindGroup2 / CreatePipelineLayout naming a bind
-// group layout, a pipeline create naming a pipeline layout) is classified the same way (never_created /
-// not_created_yet / create_failed / destroyed) and logged as `[bg_trace] {"unknownLayout": ...}`; pipeline
-// create failures are counted by reason.
+// Layouts and pipelines too: create results of CreateBindGroupLayout / CreatePipelineLayout /
+// CreateRenderPipeline2 / CreateComputePipeline2, async pipeline compile outcomes and DestroyResource of
+// those ids. A reference to one the worker does not hold (CreateBindGroup2 / CreatePipelineLayout naming
+// a bind group layout, a pipeline create naming a pipeline layout, SetPipeline of a pipeline that is
+// neither live nor pending) is classified by the id's last state and logged as
+// `[bg_trace] {"unknownObject": ...}`.
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6BindGroupLifecycleTrace) and Node CommonJS.
 (function initPlayGta6BindGroupLifecycleTrace(root) {
@@ -110,19 +111,28 @@
       this._createFailReasonCount = 0;
       this.trimmed = 0;
       this._logged = 0;
-      // Layout ids: id -> { kind: 'bgl' | 'pl', state: 'ok' | 'fail' | 'destroyed', frame, reason }.
-      this._layouts = new Map();
-      this.maxLayoutId = 0;
-      this.layoutEvents = { bgl_ok: 0, bgl_fail: 0, pl_ok: 0, pl_fail: 0, destroyed: 0 };
-      this.layoutFailReasons = Object.create(null);
-      this._layoutFailReasonCount = 0;
-      this.unknownLayoutRefs = 0;
-      this.unknownLayoutsByCause = Object.create(null);
-      this.unknownLayoutIdsByCause = Object.create(null);
-      this._unknownLayoutIds = new Map();
-      this._loggedLayouts = 0;
-      this.pipelineFailReasons = Object.create(null);
-      this._pipelineFailReasonCount = 0;
+      // Layout and pipeline ids: id -> { kind: 'bgl' | 'pl' | 'rp' | 'cp', state, frame, reason }.
+      this._objects = new Map();
+      this.maxObjectId = 0;
+      this.objectEvents = {
+        bgl_ok: 0,
+        bgl_fail: 0,
+        pl_ok: 0,
+        pl_fail: 0,
+        rp_ok: 0,
+        rp_fail: 0,
+        cp_ok: 0,
+        cp_fail: 0,
+        destroyed: 0,
+      };
+      this.settleEvents = Object.create(null);
+      this.objectFailReasons = Object.create(null);
+      this._objectFailReasonCount = 0;
+      this.unknownObjectRefs = 0;
+      this.unknownObjectsByCause = Object.create(null);
+      this.unknownObjectIdsByCause = Object.create(null);
+      this._unknownObjectIds = new Map();
+      this._loggedObjects = 0;
       this._lastSummaryFrame = 0;
       this._lastSummaryMs = this._now();
     }
@@ -258,69 +268,83 @@
       if (this.unknownSets > 0 || this.events[EV.CREATE_OK] > 0) this._emit({ summary: this.summary(), frame });
     }
 
-    /** After a CreateBindGroupLayout (`kind` 'bgl') or CreatePipelineLayout ('pl') packet. */
-    noteLayoutCreate(kind, id, ok, processor, error) {
+    /**
+     * After a create packet for a layout or pipeline (`kind` 'bgl' / 'pl' / 'rp' / 'cp'). `state` overrides
+     * the recorded state ('pending': an async pipeline compile was queued).
+     */
+    noteObjectCreate(kind, id, ok, processor, error, state = null) {
       if (!(id > 0)) return;
-      this.layoutEvents[`${kind}_${ok ? 'ok' : 'fail'}`] += 1;
+      this.objectEvents[`${kind}_${ok ? 'ok' : 'fail'}`] += 1;
       const reason = ok ? null : foldReason(error);
-      if (!ok) this._countReason('layoutFailReasons', '_layoutFailReasonCount', `${kind}: ${reason}`);
-      if (!this._layouts.has(id) && this._layouts.size >= this.maxIds) {
-        this._layouts.delete(this._layouts.keys().next().value);
+      if (!ok) this._countReason('objectFailReasons', '_objectFailReasonCount', `${kind}: ${reason}`);
+      if (!this._objects.has(id) && this._objects.size >= this.maxIds) {
+        this._objects.delete(this._objects.keys().next().value);
       }
-      this._layouts.set(id, { kind, state: ok ? 'ok' : 'fail', frame: frameOf(processor), reason });
-      if (id > this.maxLayoutId) this.maxLayoutId = id;
+      this._objects.set(id, { kind, state: state || (ok ? 'ok' : 'create_failed'), frame: frameOf(processor), reason });
+      if (id > this.maxObjectId) this.maxObjectId = id;
     }
 
-    /** DestroyResource for an id; only layout ids the trace saw created are recorded. */
-    noteLayoutDestroy(id, processor) {
-      const s = this._layouts.get(id);
+    /**
+     * An async pipeline compile settled for a tracked id: `state` 'ok' | 'async_failed' | 'ranged_wait'
+     * (fallback failed, waiting on the ranged shaders) | 'stale' (device reset / destroyed meanwhile).
+     */
+    noteObjectSettled(id, state, processor, error) {
+      const s = this._objects.get(id);
       if (!s) return;
-      this.layoutEvents.destroyed += 1;
+      this.settleEvents[state] = (this.settleEvents[state] || 0) + 1;
+      s.state = state;
+      s.frame = frameOf(processor);
+      if (state === 'async_failed') {
+        s.reason = foldReason(error && error.message ? error.message : error);
+        this._countReason('objectFailReasons', '_objectFailReasonCount', `${s.kind} async: ${s.reason}`);
+      }
+    }
+
+    /** DestroyResource for an id; only ids the trace saw created are recorded. */
+    noteObjectDestroy(id, processor) {
+      const s = this._objects.get(id);
+      if (!s) return;
+      this.objectEvents.destroyed += 1;
       s.state = 'destroyed';
       s.frame = frameOf(processor);
     }
 
     /**
-     * A packet referenced layout `id` (`kind` 'bgl' or 'pl') and the worker holds none. `refKind` / `refId`:
-     * the referencing object. Returns the cause.
+     * A packet referenced `id` (`kind` 'bgl' / 'pl' / 'rp' / 'cp') and the worker holds none. `refKind` /
+     * `refId`: the referencing object. Returns the cause: not_created_yet / never_created when no create
+     * was seen, else the id's last state (create_failed, destroyed, pending, async_failed, ranged_wait, stale;
+     * 'ok' reads live_but_missing).
      */
-    noteUnknownLayout(kind, id, refKind, refId, processor) {
+    noteUnknownObject(kind, id, refKind, refId, processor) {
       const frame = frameOf(processor);
-      this.unknownLayoutRefs += 1;
-      const s = this._layouts.get(id) || null;
+      this.unknownObjectRefs += 1;
+      const s = this._objects.get(id) || null;
       let cause;
-      if (!s) cause = id > this.maxLayoutId ? 'not_created_yet' : 'never_created';
-      else if (s.state === 'fail') cause = 'create_failed';
-      else if (s.state === 'destroyed') cause = 'destroyed';
-      else cause = 'live_but_missing';
+      if (!s) cause = id > this.maxObjectId ? 'not_created_yet' : 'never_created';
+      else cause = s.state === 'ok' ? 'live_but_missing' : s.state;
       const key = `${kind}:${cause}`;
-      this.unknownLayoutsByCause[key] = (this.unknownLayoutsByCause[key] || 0) + 1;
-      const top = this._unknownLayoutIds.get(id);
+      this.unknownObjectsByCause[key] = (this.unknownObjectsByCause[key] || 0) + 1;
+      const top = this._unknownObjectIds.get(id);
       if (top) {
         top.refs += 1;
         return cause;
       }
-      if (this._unknownLayoutIds.size < MAX_UNKNOWN_IDS) this._unknownLayoutIds.set(id, { refs: 1, kind, cause });
-      this.unknownLayoutIdsByCause[key] = (this.unknownLayoutIdsByCause[key] || 0) + 1;
-      if (this._loggedLayouts < this.logUnknown) {
-        this._loggedLayouts += 1;
+      if (this._unknownObjectIds.size < MAX_UNKNOWN_IDS) this._unknownObjectIds.set(id, { refs: 1, kind, cause });
+      this.unknownObjectIdsByCause[key] = (this.unknownObjectIdsByCause[key] || 0) + 1;
+      if (this._loggedObjects < this.logUnknown) {
+        this._loggedObjects += 1;
         this._emit({
-          unknownLayout: id,
+          unknownObject: id,
           kind,
           cause,
           ref: `${refKind}:${refId}`,
           frame,
-          maxLayoutId: this.maxLayoutId,
+          maxObjectId: this.maxObjectId,
           stateFrame: s ? s.frame : null,
           reason: s ? s.reason : null,
         });
       }
       return cause;
-    }
-
-    /** A CreateRenderPipeline2 / CreateComputePipeline2 packet failed: counted by reason. */
-    notePipelineCreateFail(error) {
-      this._countReason('pipelineFailReasons', '_pipelineFailReasonCount', foldReason(error));
     }
 
     _countReason(field, countField, key) {
@@ -368,22 +392,22 @@
         trackedIds: this._ids.size,
         trimmedIds: this.trimmed,
         events,
-        layouts: {
-          events: { ...this.layoutEvents },
-          failReasons: { ...this.layoutFailReasons },
-          unknownRefs: this.unknownLayoutRefs,
-          unknownByCause: { ...this.unknownLayoutsByCause },
-          unknownIdsByCause: { ...this.unknownLayoutIdsByCause },
-          topUnknownIds: this._topUnknownLayoutIds(),
-          maxLayoutId: this.maxLayoutId,
-          pipelineFailReasons: { ...this.pipelineFailReasons },
+        objects: {
+          events: { ...this.objectEvents },
+          settled: { ...this.settleEvents },
+          failReasons: { ...this.objectFailReasons },
+          unknownRefs: this.unknownObjectRefs,
+          unknownByCause: { ...this.unknownObjectsByCause },
+          unknownIdsByCause: { ...this.unknownObjectIdsByCause },
+          topUnknownIds: this._topUnknownObjectIds(),
+          maxObjectId: this.maxObjectId,
         },
       };
     }
 
-    _topUnknownLayoutIds() {
+    _topUnknownObjectIds() {
       const top = [];
-      for (const [id, u] of this._unknownLayoutIds) top.push({ id, refs: u.refs, kind: u.kind, cause: u.cause });
+      for (const [id, u] of this._unknownObjectIds) top.push({ id, refs: u.refs, kind: u.kind, cause: u.cause });
       top.sort((a, b) => b.refs - a.refs);
       return top.slice(0, TOP_UNKNOWN_IDS);
     }

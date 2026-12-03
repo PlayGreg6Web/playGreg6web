@@ -118,34 +118,48 @@ test('the summary names the ids hit most', () => {
   ]);
 });
 
-test('unknown layout references are classified by the layout history', () => {
+test('unknown layout and pipeline references are classified by the id history', () => {
   const lines = [];
   const t = makeTrace(lines);
   const p = { frameCount: 3 };
-  t.noteLayoutCreate('bgl', 10, true, p);
-  t.noteLayoutCreate('bgl', 11, false, p, 'bind group layout 11: bad entry 2');
-  t.noteLayoutCreate('bgl', 12, true, p);
-  t.noteLayoutCreate('pl', 20, true, p);
-  t.noteLayoutDestroy(12, p);
-  t.noteLayoutDestroy(999, p); // not a layout: ignored
+  t.noteObjectCreate('bgl', 10, true, p);
+  t.noteObjectCreate('bgl', 11, false, p, 'bind group layout 11: bad entry 2');
+  t.noteObjectCreate('bgl', 12, true, p);
+  t.noteObjectCreate('pl', 20, true, p);
+  t.noteObjectCreate('rp', 40, true, p, null, 'pending');
+  t.noteObjectCreate('rp', 41, true, p, null, 'pending');
+  t.noteObjectCreate('rp', 42, true, p, null, 'pending');
+  t.noteObjectDestroy(12, p);
+  t.noteObjectDestroy(999, p); // never seen: ignored
+  t.noteObjectSettled(40, 'async_failed', p, new Error('shader 7 compile failed'));
+  t.noteObjectSettled(41, 'ranged_wait', p);
+  t.noteObjectSettled(999, 'ok', p); // never seen: ignored
   p.frameCount = 7;
-  assert.equal(t.noteUnknownLayout('bgl', 11, 'bind_group', 100, p), 'create_failed');
-  assert.equal(t.noteUnknownLayout('bgl', 12, 'pipeline_layout', 21, p), 'destroyed');
-  assert.equal(t.noteUnknownLayout('bgl', 5, 'bind_group', 101, p), 'never_created');
-  assert.equal(t.noteUnknownLayout('pl', 30, 'pipeline', 0, p), 'not_created_yet');
-  assert.equal(t.noteUnknownLayout('bgl', 5, 'bind_group', 102, p), 'never_created');
-  t.notePipelineCreateFail('unknown pipeline layout 30');
-  const s = t.summary().layouts;
-  assert.deepEqual(s.events, { bgl_ok: 2, bgl_fail: 1, pl_ok: 1, pl_fail: 0, destroyed: 1 });
-  assert.deepEqual(s.failReasons, { 'bgl: bind group layout N: bad entry N': 1 });
-  assert.equal(s.unknownRefs, 5);
+  assert.equal(t.noteUnknownObject('bgl', 11, 'bind_group', 100, p), 'create_failed');
+  assert.equal(t.noteUnknownObject('bgl', 12, 'pipeline_layout', 21, p), 'destroyed');
+  assert.equal(t.noteUnknownObject('bgl', 5, 'bind_group', 101, p), 'never_created');
+  assert.equal(t.noteUnknownObject('pl', 50, 'render_pipeline', 0, p), 'not_created_yet');
+  assert.equal(t.noteUnknownObject('bgl', 5, 'bind_group', 102, p), 'never_created');
+  assert.equal(t.noteUnknownObject('rp', 40, 'set_pipeline', 0, p), 'async_failed');
+  assert.equal(t.noteUnknownObject('rp', 41, 'set_pipeline', 0, p), 'ranged_wait');
+  assert.equal(t.noteUnknownObject('rp', 42, 'set_pipeline', 0, p), 'pending');
+  const s = t.summary().objects;
+  assert.equal(s.events.bgl_ok, 2);
+  assert.equal(s.events.bgl_fail, 1);
+  assert.equal(s.events.rp_ok, 3);
+  assert.equal(s.events.destroyed, 1);
+  assert.deepEqual(s.settled, { async_failed: 1, ranged_wait: 1 });
+  assert.deepEqual(s.failReasons, {
+    'bgl: bind group layout N: bad entry N': 1,
+    'rp async: shader N compile failed': 1,
+  });
+  assert.equal(s.unknownRefs, 8);
   assert.equal(s.unknownByCause['bgl:never_created'], 2);
   assert.equal(s.unknownIdsByCause['bgl:never_created'], 1);
   assert.deepEqual(s.topUnknownIds[0], { id: 5, refs: 2, kind: 'bgl', cause: 'never_created' });
-  assert.deepEqual(s.pipelineFailReasons, { 'unknown pipeline layout N': 1 });
-  assert.equal(lines.length, 4); // one line per id
+  assert.equal(lines.length, 7); // one line per id
   const first = JSON.parse(lines[0].replace('[bg_trace] ', ''));
-  assert.equal(first.unknownLayout, 11);
+  assert.equal(first.unknownObject, 11);
   assert.equal(first.ref, 'bind_group:100');
   assert.equal(first.reason, 'bind group layout N: bad entry N');
 });

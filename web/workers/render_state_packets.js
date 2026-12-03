@@ -1839,12 +1839,12 @@ class RenderStatePackets {
       }
       case V2_OPCODES.CREATE_RENDER_PIPELINE2: {
         const ok = payloadBytes >= KEY_OFFSET + KEY_SIZE && this._createRenderPipeline(view, offset);
-        if (!ok && this.processor._bgTrace) this.processor._bgTrace.notePipelineCreateFail(this._packetError);
+        if (this.processor._bgTrace) this._traceCreate('rp', ok, view, offset, payloadBytes);
         return this._count(ok);
       }
       case V2_OPCODES.CREATE_COMPUTE_PIPELINE2: {
         const ok = payloadBytes >= 32 && this._createComputePipeline(view, offset);
-        if (!ok && this.processor._bgTrace) this.processor._bgTrace.notePipelineCreateFail(this._packetError);
+        if (this.processor._bgTrace) this._traceCreate('cp', ok, view, offset, payloadBytes);
         return this._count(ok);
       }
       case V2_OPCODES.BEGIN_RENDER_PASS:
@@ -1916,11 +1916,15 @@ class RenderStatePackets {
     }
   }
 
-  // bgTrace (#2419): a layout create's result; a silent decode failure gets a reason too.
+  // bgTrace (#2419): a layout / pipeline create's result; a silent decode failure gets a reason too.
   _traceCreate(kind, ok, view, offset, payloadBytes) {
     if (payloadBytes < 4) return;
+    const id = view.getUint32(offset, true);
     const error = ok ? null : this._packetError || `${kind} packet rejected (${payloadBytes} bytes)`;
-    this.processor._bgTrace.noteLayoutCreate(kind, view.getUint32(offset, true), ok, this.processor, error);
+    const pending =
+      kind === 'rp' ? this.pendingAsyncRenderPipelines : kind === 'cp' ? this.pendingAsyncComputePipelines : null;
+    const state = ok && pending && pending.has(id) ? 'pending' : null;
+    this.processor._bgTrace.noteObjectCreate(kind, id, ok, this.processor, error, state);
   }
 
   _count(ok) {
@@ -2499,7 +2503,7 @@ class RenderStatePackets {
   destroyResource(id) {
     if (this.processor && this.processor._bgTrace) {
       this.processor._bgTrace.noteDestroy(id, this.processor);
-      this.processor._bgTrace.noteLayoutDestroy(id, this.processor);
+      this.processor._bgTrace.noteObjectDestroy(id, this.processor);
     }
     this.bindGroupLayouts.delete(id);
     this.pipelineLayouts.delete(id);
