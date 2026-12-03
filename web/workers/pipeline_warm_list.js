@@ -292,7 +292,12 @@
       this._now = typeof o.now === 'function' ? o.now : defaultNow;
       this._logger = o.logger === null ? null : o.logger || (typeof console !== 'undefined' ? console : null);
       // Wrapped: browsers reject timer calls whose receiver is not the global ("Illegal invocation").
-      this._setTimeout = o.setTimeout || (typeof setTimeout === 'function' ? (fn, ms) => setTimeout(fn, ms) : null);
+      // Unref'd where supported (Node): an idle prewarm timer must not keep a process alive.
+      this._setTimeout = o.setTimeout || (typeof setTimeout === 'function' ? (fn, ms) => {
+        const t = setTimeout(fn, ms);
+        if (t && typeof t.unref === 'function') t.unref();
+        return t;
+      } : null);
       this._clearTimeout = o.clearTimeout || (typeof clearTimeout === 'function' ? (t) => clearTimeout(t) : null);
       this._compress = o.compress !== false;
 
@@ -927,6 +932,38 @@
     }
   }
 
+  // wgpu_worker.js glue (#2419): one warm list per worker, attached to the first device and
+  // re-instrumented on every recovered one; `pipelineWarm: false` (option or init payload) opts out.
+  function createWorkerAttacher(options, getProcessor) {
+    let warm = null;
+    return {
+      attach(device, initPayload = {}) {
+        if (warm) {
+          warm.instrumentDevice(device);
+          return;
+        }
+        if ((options && options.pipelineWarm === false) || initPayload.pipelineWarm === false) return;
+        warm = new PipelineWarmList({
+          url: typeof initPayload.pipelineWarmUrl === 'string' ? initPayload.pipelineWarmUrl : null,
+          exportUrl: initPayload.pipelineWarmExport === true ? '/__pg6_dump/pipeline-warm.pg6w' : null,
+          isTitleBusy: () => {
+            const processor = getProcessor();
+            const cache = processor && processor.asyncPipelineCache;
+            return Boolean(cache && ((cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0)));
+          },
+          logger: (options && options.logger) || (typeof console !== 'undefined' ? console : null),
+        });
+        warm.instrumentDevice(device);
+      },
+      instrument(device) {
+        if (warm) warm.instrumentDevice(device);
+      },
+      get list() {
+        return warm;
+      },
+    };
+  }
+
   const api = {
     WARM_VERSION,
     KIND_RENDER,
@@ -940,6 +977,7 @@
     encodeWarmList,
     decodeWarmList,
     PipelineWarmList,
+    createWorkerAttacher,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
