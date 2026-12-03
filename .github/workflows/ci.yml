@@ -254,7 +254,6 @@ jobs:
     env:
       # The runner has no GPU: every executor the tests create uses Dawn's WARP software adapter, explicitly.
       PG6_FORCE_WARP: "1"
-      SCCACHE_DIR: ${{ runner.temp }}/sccache
       SCCACHE_CACHE_SIZE: "2G"
     steps:
       - uses: actions/checkout@v4
@@ -268,6 +267,8 @@ jobs:
           arch: x64
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Configure SCCACHE_DIR
+        run: Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=$($env:RUNNER_TEMP)\sccache"
       - name: Restore sccache
         id: sccache-cache
         uses: actions/cache/restore@v4
