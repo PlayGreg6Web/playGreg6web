@@ -122,6 +122,48 @@ test('idle gaps are classified by what was outstanding when the worker went idle
   assert.deepEqual(s2.gapMs, { backlog: 0, maps: 0, compiles: 0, none: 0 });
 });
 
+test('a maps gap is re-classified once the last in-flight map lands', () => {
+  const clock = fakeClock();
+  const p = fakeProcessor(clock);
+  const trace = installIfEnabled(p, true, { now: clock.now, summaryEveryMs: 0 });
+  p._handleReadback();
+  p._handleReadback();
+  p._startRecordedReadbacks(true);
+  p._inFlightReadbackMaps = 2;
+  p.drainRing(); // t 0 -> 5, idle with two maps in flight
+  clock.t = 15;
+  p._inFlightReadbackMaps = 1;
+  trace.noteDelivered(); // one map still in flight: the gap stays maps
+  clock.t = 25;
+  p._inFlightReadbackMaps = 0;
+  p.asyncPipelineCache._queue.push({});
+  trace.noteDelivered(); // last map: 20 ms of maps, the rest waits on the producer (compiles queued)
+  clock.t = 1025;
+  trace.drainStart(p);
+  const s = trace.takeSummary(p, clock.t);
+  assert.deepEqual(s.gapMs, { backlog: 0, maps: 20, compiles: 1000, none: 0 });
+  assert.equal(s.readbacks.delivered, 2);
+});
+
+test('a delivery during a drain does not split the gap', () => {
+  const clock = fakeClock();
+  const p = fakeProcessor(clock);
+  const trace = installIfEnabled(p, true, { now: clock.now, summaryEveryMs: 0 });
+  p._handleReadback();
+  p._startRecordedReadbacks(true);
+  p._inFlightReadbackMaps = 1;
+  p.drainRing(); // t 0 -> 5, idle with a map in flight
+  clock.t = 50;
+  trace.drainStart(p); // 45 ms maps
+  p._inFlightReadbackMaps = 0;
+  trace.noteDelivered(); // lands mid-drain: nothing to split
+  clock.t = 60;
+  trace.drainEnd(p, 50, 0);
+  clock.t = 100;
+  trace.drainStart(p); // 40 ms none
+  assert.deepEqual(trace.takeSummary(p, clock.t).gapMs, { backlog: 0, maps: 45, compiles: 0, none: 40 });
+});
+
 test('a summary line is logged once per window', () => {
   const clock = fakeClock();
   const p = fakeProcessor(clock);

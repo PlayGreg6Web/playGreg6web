@@ -10,7 +10,8 @@
 //   decode -> submit   ReadbackBuffer/Texture packet decoded until its copy was submitted
 //   submit -> deliver  queue.submit until mapAsync resolved and the bytes were in guest memory
 //   gap.backlog        idle although the previous drain left bytes in the ring
-//   gap.maps           idle while read-back maps were in flight (waiting on the GPU process)
+//   gap.maps           idle while read-back maps were in flight (waiting on the GPU process); when
+//                      the last map lands mid-gap, the rest of the gap is re-classified
 //   gap.compiles       idle while async pipeline compiles were queued or running
 //   gap.none           idle with nothing outstanding (waiting on the producer)
 // `installIfEnabled` wraps the processor's own drainRing / _handleReadback / _startRecordedReadbacks
@@ -124,6 +125,8 @@
       this.unsubmitted = 0;
       this._lastDrainEnd = -1;
       this._idleClass = GAP_NONE;
+      this._inDrain = false;
+      this._processor = null;
       this._windowStart = -1;
       this._windowFrames = 0;
       this.summaries = 0;
@@ -164,12 +167,27 @@
       }
       if (this.submitSeq - this.deliverSeq > SEQ_RING) this.deliverSeq = this.submitSeq - SEQ_RING;
       if (this.deliverSeq >= this.submitSeq) return;
-      this.submitToDeliver.add(this._now() - this._submitAt[this.deliverSeq & SEQ_MASK]);
+      const t = this._now();
+      this.submitToDeliver.add(t - this._submitAt[this.deliverSeq & SEQ_MASK]);
       this.deliverSeq += 1;
+      this._splitMapsGap(t);
+    }
+
+    // The last in-flight map landed while the worker was idle in a `maps` gap: book the time so far
+    // as maps and re-classify the rest (otherwise a producer stall after it reads as a map wait).
+    _splitMapsGap(t) {
+      const processor = this._processor;
+      if (this._inDrain || this._idleClass !== GAP_MAPS || this._lastDrainEnd < 0 || !processor) return;
+      if (processor._inFlightReadbackMaps > 0) return;
+      if (t > this._lastDrainEnd) this.gapMs[GAP_MAPS] += t - this._lastDrainEnd;
+      this.gapCount[GAP_MAPS] += 1;
+      this._lastDrainEnd = t;
+      this._idleClass = classifyIdle(processor, 0);
     }
 
     drainStart(processor) {
       const t = this._now();
+      this._inDrain = true;
       if (this._windowStart < 0) {
         this._windowStart = t;
         this._windowFrames = processor ? processor.frameCount || 0 : 0;
@@ -186,6 +204,8 @@
 
     drainEnd(processor, startMs, bytesDrained) {
       const t = this._now();
+      this._inDrain = false;
+      this._processor = processor || null;
       this.busyMs += t - startMs;
       this.drains += 1;
       this.drainBytes += bytesDrained > 0 ? bytesDrained : 0;
@@ -193,8 +213,7 @@
       const compiles = compileBacklog(processor);
       if (maps > this.mapsInFlightMax) this.mapsInFlightMax = maps;
       if (compiles > this.compileQueueMax) this.compileQueueMax = compiles;
-      this._idleClass =
-        ringUsed(processor) > 0 ? GAP_BACKLOG : maps > 0 ? GAP_MAPS : compiles > 0 ? GAP_COMPILES : GAP_NONE;
+      this._idleClass = classifyIdle(processor, maps);
       this._lastDrainEnd = t;
       if (this._summaryEveryMs > 0 && t - this._windowStart >= this._summaryEveryMs) {
         this._emit(this.takeSummary(processor, t));
@@ -272,6 +291,12 @@
     } catch (_) {
       return 0;
     }
+  }
+
+  function classifyIdle(processor, maps) {
+    if (ringUsed(processor) > 0) return GAP_BACKLOG;
+    if (maps > 0) return GAP_MAPS;
+    return compileBacklog(processor) > 0 ? GAP_COMPILES : GAP_NONE;
   }
 
   function compileBacklog(processor) {
