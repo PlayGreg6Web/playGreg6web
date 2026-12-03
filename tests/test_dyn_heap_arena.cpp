@@ -1,0 +1,226 @@
+// Unit tests for the dynamic descriptor heap view (gpu/dyn_heap_arena.h, docs/DYNAMIC_DESCRIPTOR_ABI.md):
+// residency / LRU / version copies, the packed meta buffer, the heap scan over synthetic GFX10
+// descriptors, and the CPU twin of the WGSL prelude reading a buffer through a dynamic V#.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "gpu/dyn_heap_arena.h"
+#include "gpu/gfx10_descriptors.h"
+
+namespace {
+int g_failures = 0;
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL [test_dyn_heap_arena.cpp:%d]: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+using namespace playgta6::gpu::dyn_heap;
+namespace gfx10 = playgta6::gpu::gfx10;
+
+constexpr size_t kSkipFull = static_cast<size_t>(Skip::ArenaFull);
+
+void test_residency_and_versions() {
+    Arena a(4096);
+    CHECK(a.capacity() == 4096);
+    const Resource res[] = {{1, 0x10000, 100, 7}, {2, 0x20000, 300, 1}, {1, 0x10000, 100, 7}};
+    Plan p;
+    a.plan(res, 3, 1, &p);
+    CHECK(p.resident == 2 && p.copies.size() == 2 && p.ranges_changed);
+    CHECK(p.copies[0].resource_id == 1 && p.copies[0].arena_offset == 0 && p.copies[0].bytes == 100);
+    CHECK(p.copies[1].resource_id == 2 && p.copies[1].arena_offset == 256 && p.copies[1].bytes == 300);
+    uint64_t off = 0, valid = 0;
+    CHECK(a.resolve(0x10010, &off, &valid) && off == 16 && valid == 84);
+    CHECK(a.resolve(0x20000, &off, &valid) && off == 256 && valid == 300);
+    CHECK(!a.resolve(0x10064, &off, &valid));  // one past the end of resource 1
+    CHECK(!a.resolve(0xFFFF, &off, &valid));
+
+    // Unchanged: nothing to copy. Version bump: copy in place, range table unchanged.
+    a.plan(res, 2, 2, &p);
+    CHECK(p.resident == 2 && p.copies.empty() && !p.ranges_changed);
+    const Resource bumped[] = {{2, 0x20000, 300, 2}};
+    a.plan(bumped, 1, 3, &p);
+    CHECK(p.copies.size() == 1 && p.copies[0].arena_offset == 256 && !p.ranges_changed);
+
+    // Same id re-created at another address: old range dropped, new one placed.
+    const Resource moved[] = {{1, 0x30000, 64, 1}};
+    a.plan(moved, 1, 4, &p);
+    CHECK(p.ranges_changed && p.copies.size() == 1);
+    CHECK(!a.resolve(0x10000, &off, &valid) && a.resolve(0x30000, &off, &valid));
+    CHECK(a.stats().resident_resources == 2 && a.stats().resident_bytes == 364);
+
+    a.forget(2);
+    CHECK(!a.resolve(0x20000, &off, &valid) && a.range_count() == 1);
+    a.reset();
+    CHECK(a.range_count() == 0 && a.stats().resident_resources == 0 && a.stats().resident_bytes == 0);
+}
+
+void test_skips_and_eviction() {
+    Arena a(1024);  // four 256-byte blocks
+    Plan p;
+    const Resource bad[] = {{1, 0x1000, 0, 0}, {2, 0x2000, 2048, 0}, {3, 0x3000, 200, 0}, {4, 0x3080, 16, 0}};
+    a.plan(bad, 4, 1, &p);
+    CHECK(p.skipped[static_cast<size_t>(Skip::Empty)] == 1);
+    CHECK(p.skipped[static_cast<size_t>(Skip::TooLarge)] == 1);
+    CHECK(p.skipped[static_cast<size_t>(Skip::Overlap)] == 1);  // 4 lies inside 3
+    CHECK(p.resident == 1);
+
+    // Fill: epoch 2 wants 10, 11, 12 (3 + the resident 3 = 4 blocks).
+    const Resource e2[] = {{10, 0x10000, 256, 0}, {11, 0x11000, 256, 0}, {12, 0x12000, 256, 0}};
+    a.plan(e2, 3, 2, &p);
+    CHECK(p.resident == 3 && a.stats().resident_resources == 4);
+    // Epoch 3 touches 11 and 12 and wants a new 13: the oldest (3, epoch 1) goes, then 10 (epoch 2).
+    const Resource e3[] = {{11, 0x11000, 256, 0}, {12, 0x12000, 256, 0}, {13, 0x13000, 512, 0}};
+    a.plan(e3, 3, 3, &p);
+    CHECK(p.resident == 3 && p.copies.size() == 1 && p.copies[0].resource_id == 13);
+    CHECK(a.stats().evictions == 2);
+    uint64_t off = 0, valid = 0;
+    CHECK(!a.resolve(0x3000, &off, &valid) && !a.resolve(0x10000, &off, &valid));
+    CHECK(a.resolve(0x11000, &off, &valid) && a.resolve(0x13000, &off, &valid));
+    // Everything resident is wanted by this dispatch: a new resource cannot evict it.
+    const Resource e4[] = {{11, 0x11000, 256, 0}, {12, 0x12000, 256, 0}, {13, 0x13000, 512, 0}, {14, 0x14000, 4, 0}};
+    a.plan(e4, 4, 4, &p);
+    CHECK(p.skipped[kSkipFull] == 1 && p.resident == 3 && a.stats().evictions == 2);
+    // Freed blocks coalesce: dropping 11 and 12 leaves room for a 512-byte resource.
+    a.forget(11);
+    a.forget(12);
+    const Resource e5[] = {{15, 0x15000, 512, 0}};
+    a.plan(e5, 1, 5, &p);
+    CHECK(p.resident == 1 && p.skipped[kSkipFull] == 0);
+}
+
+void put_buffer(std::vector<uint32_t>& heap, uint32_t slot, uint64_t base, uint32_t stride, uint32_t num_records,
+                uint32_t oob) {
+    gfx10::BufferResource b;
+    b.base = base;
+    b.stride = stride;
+    b.num_records = num_records;
+    b.format = 4;  // 32 (BUF_FMT), any non-reserved data format
+    b.oob_select = oob;
+    gfx10::encode(b, &heap[size_t{slot} * kSlotDwords]);
+}
+
+// The heap scan finds each referenced resource once; the prelude twin reads through a V# the
+// stage loads at a run-time slot and rewrites (structured -> raw, as the instance cull stage does).
+void test_synthetic_heap_end_to_end() {
+    constexpr uint32_t kSlots = 8;
+    std::vector<uint32_t> heap(kSlots * kSlotDwords, 0u);
+    const uint64_t va_a = 0x12'3456'0000ull, va_b = 0x12'3460'0000ull;
+    put_buffer(heap, 1, va_a + 64, 0, 128, 3);    // raw view 64 bytes into A
+    put_buffer(heap, 2, va_b, 16, 4, 0);          // structured: 4 x 16 bytes of B
+    put_buffer(heap, 4, 0x7700'0000ull, 0, 64, 3);  // nothing mapped there
+    put_buffer(heap, 5, va_a, 0, 256, 3);         // A again
+    gfx10::ImageResource img;
+    img.base = 0x100000;
+    img.format = 0x38;
+    img.width = 4;
+    img.height = 4;
+    gfx10::encode(img, &heap[3 * kSlotDwords]);
+    heap[6 * kSlotDwords] = 0xdeadbeefu;  // not a descriptor
+
+    const LookupFn lookup = [&](uint64_t va, Resource* out) {
+        if (va >= va_a && va < va_a + 256) {
+            *out = Resource{100, va_a, 256, 1};
+            return true;
+        }
+        if (va >= va_b && va < va_b + 64) {
+            *out = Resource{200, va_b, 64, 1};
+            return true;
+        }
+        return false;
+    };
+    std::vector<Resource> wanted;
+    ScanStats ss;
+    collect_heap_buffers(heap.data(), kSlots, lookup, &wanted, &ss);
+    CHECK(wanted.size() == 2 && wanted[0].id == 100 && wanted[1].id == 200);
+    CHECK(ss.buffers == 4 && ss.unmapped == 1 && ss.zero == 2 && ss.images == 1 && ss.unknown == 1);
+
+    Arena a(1 << 20);
+    Plan p;
+    a.plan(wanted.data(), wanted.size(), 1, &p);
+    CHECK(p.copies.size() == 2);
+    // Do the copies: resource A dword i = 0xA0000 + i, B dword i = 0xB0000 + i.
+    std::vector<uint32_t> arena(a.capacity() / 4, 0u);
+    for (const CopyOp& c : p.copies) {
+        for (uint64_t i = 0; i < c.bytes / 4; ++i) {
+            arena[c.arena_offset / 4 + i] = (c.resource_id == 100 ? 0xA0000u : 0xB0000u) + static_cast<uint32_t>(i);
+        }
+    }
+    std::vector<uint32_t> meta;
+    a.pack_meta(heap.data(), kSlots, &meta);
+    CHECK(meta[kHdrMagic] == kMetaMagic && meta[kHdrRangeCount] == 2);
+    CHECK(meta.size() == kHeaderDwords + kSlots * kSlotDwords + 2 * kRangeDwords);
+
+    // Base 0 = heap start, base 1 = a table starting at slot 1.
+    const uint32_t ctx[kMaxBases] = {0, 32, 0, 0, 0, 0, 0, 0};
+    uint32_t vs[4], r[2];
+    // Slot 1 through base 1 at dynamic byte offset 0: A + 64, raw 128 bytes.
+    for (uint32_t k = 0; k < 4; ++k) {
+        vs[k] = twin_word(meta, ctx, 1, k * 4);
+    }
+    twin_resolve(meta, vs, r);
+    CHECK(r[1] == 128);
+    CHECK(twin_load32(arena, r, 0) == 0xA0000u + 16);
+    CHECK(twin_load32(arena, r, 124) == 0xA0000u + 47);
+    CHECK(twin_load32(arena, r, 128) == 0u);  // out of bounds of the view
+
+    // Slot 2 (structured B) through base 0 at 2 * 32: rewrite to raw like the stage does
+    // (num_records *= stride, stride cleared, oob_select = 3).
+    for (uint32_t k = 0; k < 4; ++k) {
+        vs[k] = twin_word(meta, ctx, 0, 2 * kSlotBytes + k * 4);
+    }
+    twin_resolve(meta, vs, r);
+    CHECK(r[1] == 64);
+    const uint32_t stride = (vs[1] >> 16) & 0x3fffu;
+    vs[2] *= stride;
+    vs[1] &= 0xC000FFFFu;
+    vs[3] |= 0x30000000u;
+    twin_resolve(meta, vs, r);
+    CHECK(r[1] == 64 && twin_load32(arena, r, 60) == 0xB0000u + 15);
+    // The stage moves the base forward: the delta is kept.
+    vs[0] += 32;
+    twin_resolve(meta, vs, r);
+    CHECK(r[1] == 32 && twin_load32(arena, r, 0) == 0xB0000u + 8);
+
+    // Unmapped slot 4 and the image slot 3 read as zero; past the heap end reads zero words.
+    for (uint32_t k = 0; k < 4; ++k) {
+        vs[k] = twin_word(meta, ctx, 0, 4 * kSlotBytes + k * 4);
+    }
+    twin_resolve(meta, vs, r);
+    CHECK(r[0] == 0 && r[1] == 0 && twin_load32(arena, r, 0) == 0u);
+    CHECK(twin_word(meta, ctx, 0, kSlots * kSlotBytes) == 0u);
+    CHECK(twin_word(meta, ctx, kMaxBases, 0) == 0u);
+
+    // CPU resolve agrees with the twin.
+    uint64_t off = 0, valid = 0;
+    CHECK(a.resolve(va_a + 64, &off, &valid) && valid == 192);
+}
+
+void test_prelude_contract() {
+    const std::string s = kPreludeWgsl;
+    CHECK(s.find("@group(3) @binding(24) var<storage, read> pg6_dyn_meta") != std::string::npos);
+    CHECK(s.find("@group(3) @binding(25) var<storage, read> pg6_dyn_arena") != std::string::npos);
+    CHECK(s.find("@group(3) @binding(26) var<uniform> pg6_dyn_ctx") != std::string::npos);
+    CHECK(s.find("fn pg6_dyn_word(") != std::string::npos && s.find("fn pg6_dyn_resolve(") != std::string::npos &&
+          s.find("fn pg6_dyn_load32(") != std::string::npos);
+    CHECK(kBindGroup == 3 && kBindMeta == 24 && kBindArena == 25 && kBindCtx == 26 && kCtxBytes == 32);
+    CHECK(std::string(skip_name(Skip::ArenaFull)) == "arena_full");
+}
+}  // namespace
+
+int main() {
+    test_residency_and_versions();
+    test_skips_and_eviction();
+    test_synthetic_heap_end_to_end();
+    test_prelude_contract();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_dyn_heap_arena: ok\n");
+    return 0;
+}
