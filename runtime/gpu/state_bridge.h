@@ -2062,7 +2062,7 @@ private:
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
     uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index);
     // allocate_root_constants for this recording: notes the lap (ring_laps_) and the wrap diagnostic.
-    uint32_t allocate_ring(uint32_t bytes);
+    uint32_t allocate_ring(uint32_t bytes, bool* wrapped = nullptr);
     bool prepare_render_draw();
     // Ends the render pass and binds the compute PSO and its bind groups (null: nothing to dispatch).
     ComputePipelineState* prepare_compute_dispatch();

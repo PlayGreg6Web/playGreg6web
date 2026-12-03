@@ -6399,12 +6399,15 @@ GpuTextureViewDesc CommandListBridge::texture_view_desc(const d3d::ViewDescripto
     return d;
 }
 
-uint32_t CommandListBridge::allocate_ring(uint32_t bytes) {
+uint32_t CommandListBridge::allocate_ring(uint32_t bytes, bool* wrapped_out) {
     bool wrapped = false;
     uint64_t lap = 0;
     const uint32_t offset = device_.allocate_root_constants(bytes, &wrapped, &lap);
     if (wrapped) {
         diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
+    }
+    if (wrapped_out != nullptr) {
+        *wrapped_out = wrapped;
     }
     if (!ring_laps_.empty() && lap != ring_laps_.hi) {
         // This recording now straddles a wrap: an offset it uploaded in the earlier lap may be
@@ -9475,7 +9478,8 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
                                 clamp_kind,
                                 index_limit,
                                 group_limit};
-    const uint32_t params_offset = allocate_ring(sizeof(params));
+    bool wrapped = false;
+    const uint32_t params_offset = allocate_ring(sizeof(params), &wrapped);
     const uint32_t group = device_.indirect_clamp_group(clamp, params_ring, e.args_buffer, e.count_buffer, encoder_);
     const uint32_t window = device_.allocate_indirect_window();
     note_recorded_resource(e.args_buffer);
