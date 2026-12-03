@@ -913,14 +913,28 @@ else()
 
         add_library(playgta6_native_exec STATIC
             gpu/native_exec/native_executor.cpp
+            gpu/native_exec/native_exec_formats.cpp
+            gpu/native_exec/native_exec_device.cpp
+            gpu/native_exec/native_exec_stall_inflight.cpp
+            gpu/native_exec/native_exec_memory_journal.cpp
+            gpu/native_exec/native_exec_shaders.cpp
+            gpu/native_exec/native_exec_layouts.cpp
+            gpu/native_exec/native_exec_pipelines.cpp
+            gpu/native_exec/native_exec_pipeline_replay.cpp
+            gpu/native_exec/native_exec_bind_groups.cpp
+            gpu/native_exec/native_exec_resources.cpp
+            gpu/native_exec/native_exec_encoder.cpp
+            gpu/native_exec/native_exec_dispatch.cpp
+            gpu/native_exec/native_exec_pass_encode.cpp
+            gpu/native_exec/native_exec_bind_flush.cpp
+            gpu/native_exec/native_exec_dump_probe.cpp
+            gpu/native_exec/native_exec_present_readback.cpp
+            gpu/native_exec/native_exec_stats_json.cpp
             gpu/native_exec/native_window.cpp
             gpu/native_exec/native_gpu_detiler.cpp
         )
         target_include_directories(playgta6_native_exec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(playgta6_native_exec PRIVATE PG6_DAWN_COMMIT="${_pg6_dawn_commit}")
-        if(MSVC)
-            target_compile_options(playgta6_native_exec PRIVATE /bigobj)  # native_executor.cpp exceeds the default section limit (C1128)
-        endif()
         target_link_libraries(playgta6_native_exec PUBLIC dawn::webgpu_dawn PRIVATE playgta6_core)  # PRIVATE: gpu/gpu_time.cpp (the GPU-time table the boot report prints)
 
         # `playgta6_boot --window`: the live packet stream goes to the executor (gpu/native_exec/live_pump.h).
