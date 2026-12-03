@@ -3814,6 +3814,7 @@
       _rawShaderIdB: shaderIdB || 0,
       _pinned: false,
       _onFinallyCleanup: null,
+      install,
     };
     pending.set(id, token);
     handler.telemetry.asyncPipelineCompiles += 1;
@@ -4081,6 +4082,46 @@
         handler.processor._evictColdShaderModules();
       }
     }
+  }
+
+  // #2419 computeNoSkip: settle pending async pipeline `id` synchronously so the dispatch that needs
+  // it runs this frame. Skipping a GPU-driven writer dispatch leaves its indirect args at 0, which
+  // zeroes every later ExecuteIndirect that consumes them. Returns AsyncPipelineCache.compileNowSync's
+  // status ('ready' | 'started' | 'unavailable').
+  function resolveAsyncPipelineNow(handler, kind, id) {
+    const isCompute = kind === 'compute';
+    const pending = isCompute ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines;
+    const token = pending.get(id);
+    const asyncCache = handler.processor && handler.processor.asyncPipelineCache;
+    if (!token || typeof token.install !== 'function' || !asyncCache || typeof asyncCache.compileNowSync !== 'function') {
+      return 'unavailable';
+    }
+    const res = asyncCache.compileNowSync(id, kind);
+    if (!res || res.status !== 'ready') return res ? res.status : 'unavailable';
+    if (pending.get(id) !== token) return 'ready';
+    const install = token.install;
+    onAsyncPipelineSettled(handler, kind, id, token, { id, status: 'ready', pipeline: res.pipeline, retried: res.retried }, install);
+    if (res.validation && typeof res.validation.then === 'function') {
+      const live = isCompute ? handler.processor.computePipelines : handler.processor.pipelines;
+      const fallback = res.fallbackDescriptor;
+      res.validation.then(
+        (err) => {
+          if (!err || !live || live.get(id) !== res.pipeline) return;
+          handler._recordTelemetryWarningOnce(
+            `now-compile-invalid:${kind}:${id}`,
+            `${kind} pipeline ${id}: synchronous compile failed validation${fallback ? "; retrying with layout:'auto'" : ''}`
+          );
+          if (!fallback) return;
+          try {
+            install(handler.device[isCompute ? 'createComputePipeline' : 'createRenderPipeline'](fallback), true);
+          } catch (fallbackErr) {
+            recordAsyncPipelineFailure(handler, kind, id, fallbackErr);
+          }
+        },
+        () => {}
+      );
+    }
+    return 'ready';
   }
 
   function recordAsyncPipelineFailure(handler, kind, id, err) {
@@ -4794,6 +4835,7 @@
     isAsyncPipelinePending,
     compilePipelineAsync,
     onAsyncPipelineSettled,
+    resolveAsyncPipelineNow,
     recordAsyncPipelineFailure,
     compileRenderPipelineAsync,
     installRenderPipeline,

@@ -641,6 +641,17 @@ function describeDescriptorShaders(descriptor) {
   return { shaders: parts.length ? parts.join(',') : null, wgslBytes: known ? wgslBytes : null };
 }
 
+/** #2419 compileNowSync: whether every stage of `descriptor` still has its shader module attached. */
+function descriptorModulesAttached(descriptor) {
+  if (!descriptor || typeof descriptor !== 'object') return false;
+  if (descriptor.compute) return Boolean(descriptor.compute.module);
+  if (!descriptor.vertex || !descriptor.vertex.module) return false;
+  return !descriptor.fragment || Boolean(descriptor.fragment.module);
+}
+
+const NOW_STARTED = Object.freeze({ status: 'started' });
+const NOW_UNAVAILABLE = Object.freeze({ status: 'unavailable' });
+
 function toError(err) {
   if (err instanceof Error) return err;
   if (err && typeof err === 'object' && typeof err.message === 'string') {
@@ -976,6 +987,8 @@ class AsyncPipelineCache {
       discardedStale: 0,
     };
     this._peakInFlightCompiles = 0;
+    // #2419 compileNowSync counters (separate from _stats so getStats() keeps its shape).
+    this._nowStats = { syncCompiles: 0, inFlightDuplicates: 0, startedAsync: 0, unavailable: 0 };
     this._failedAsyncCompiles = 0;
     this._compileErrors = 0;
     this._coalescedCompiles = 0;
@@ -2695,6 +2708,90 @@ class AsyncPipelineCache {
     }
   }
 
+  /**
+   * #2419 computeNoSkip: compile pending pipeline `id` right now instead of letting the dispatches
+   * (or draws) that need it be skipped. A queued job leaves the queue and compiles with the
+   * synchronous device method (its waiters settle as usual); a job already in flight is duplicated
+   * synchronously from its descriptor. A job whose onStart hook must first await a shader starts
+   * asynchronously ahead of the queue instead ('started').
+   * `validation` is the popErrorScope() promise of the synchronous create (sync creation reports an
+   * explicit-layout mismatch there instead of throwing); `fallbackDescriptor` is the layout:'auto'
+   * retry the async path would have used.
+   * @returns {{ status: 'ready', pipeline: object, retried: boolean, validation: Promise<unknown> | null,
+   *   fallbackDescriptor: object | null } | { status: 'started' | 'unavailable' }}
+   */
+  compileNowSync(id, kind = null) {
+    const entry = this._entries.get(id);
+    const device = this.device;
+    const job = entry && entry.state === PIPELINE_STATUS.PENDING ? entry.job : null;
+    const methods = job ? DEVICE_METHODS[job.kind] : null;
+    if (!job || (kind !== null && entry.kind !== kind) || !device || typeof device[methods.sync] !== 'function') {
+      this._nowStats.unavailable += 1;
+      return NOW_UNAVAILABLE;
+    }
+    const scoped = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
+    if (job.started) {
+      const descriptor = job.descriptor || job.fallbackDescriptor;
+      if (!descriptorModulesAttached(descriptor)) return NOW_STARTED;
+      if (scoped) device.pushErrorScope('validation');
+      let pipeline = null;
+      try {
+        pipeline = device[methods.sync](descriptor);
+      } catch (_) {
+        pipeline = null;
+      }
+      const validation = scoped ? device.popErrorScope() : null;
+      if (!pipeline) return NOW_STARTED;
+      this._nowStats.inFlightDuplicates += 1;
+      const fallbackDescriptor = job.descriptor ? job.fallbackDescriptor || null : null;
+      return { status: 'ready', pipeline, retried: !job.descriptor, validation, fallbackDescriptor };
+    }
+    this._removeQueuedJob(job);
+    job.started = true;
+    job.startedAtMs = this._now();
+    let fallbackDescriptor = job.fallbackDescriptor || null;
+    if (typeof job.onStart === 'function') {
+      const startHook = job.onStart;
+      job.onStart = null;
+      let startRes;
+      try {
+        startRes = startHook(job.ownerId, job.ids.size);
+      } catch (err) {
+        startRes = Promise.reject(err);
+      }
+      if (startRes && typeof startRes.then === 'function') {
+        this._inFlight += 1;
+        this._nowStats.startedAsync += 1;
+        startRes.then(
+          (resolved) => this._continueStartedJob(job, resolved),
+          (err) => this._onSettled(job, null, toError(err)),
+        );
+        return NOW_STARTED;
+      }
+      if (startRes && typeof startRes === 'object' && startRes.fallbackDescriptor !== undefined) {
+        fallbackDescriptor = startRes.fallbackDescriptor || null;
+      }
+      // _compileSync applies the hook result (cancel / built descriptor) itself.
+      job.onStart = () => startRes;
+    }
+    if (scoped) device.pushErrorScope('validation');
+    this._compileSync(job, device, methods, true);
+    const validation = scoped ? device.popErrorScope() : null;
+    this._checkIdle();
+    if (entry.state !== PIPELINE_STATUS.READY || !entry.pipeline) {
+      this._nowStats.unavailable += 1;
+      return NOW_UNAVAILABLE;
+    }
+    this._nowStats.syncCompiles += 1;
+    const retried = job.retried === true;
+    return { status: 'ready', pipeline: entry.pipeline, retried, validation, fallbackDescriptor: retried ? null : fallbackDescriptor };
+  }
+
+  /** #2419 compileNowSync counters. */
+  getNowCompileStats() {
+    return { ...this._nowStats };
+  }
+
   /** lazy_pso_compile.js wake-up at the end of its idle window (ignored after a device reset). */
   pumpLazy(generation) {
     if (generation !== this.generation || this._queue.length === 0) return;
@@ -2849,34 +2946,7 @@ class AsyncPipelineCache {
         }
         if (startRes && typeof startRes.then === 'function') {
           startRes.then(
-            (resolved) => {
-              if (job.generation !== this.generation || job._lifecycleFinished) {
-                if (job.generation !== this.generation) {
-                  this._stats.discardedStale += 1;
-                }
-                this._finishJobLifecycle(job);
-                return;
-              }
-              if (job.ids.size === 0) {
-                this._abortStartedJob(job);
-                return;
-              }
-              if (resolved && typeof resolved === 'object') {
-                if (resolved.cancel === true) {
-                  this._abortStartedJob(job);
-                  return;
-                }
-                if (resolved.descriptor !== undefined) job.descriptor = resolved.descriptor;
-                if (resolved.fallbackDescriptor !== undefined) {
-                  job.fallbackDescriptor = resolved.fallbackDescriptor;
-                }
-              }
-              if (!job.descriptor) {
-                this._abortStartedJob(job);
-                return;
-              }
-              this._issue(job, job.descriptor);
-            },
+            (resolved) => this._continueStartedJob(job, resolved),
             (err) => {
               this._onSettled(job, null, toError(err));
             },
@@ -2900,6 +2970,36 @@ class AsyncPipelineCache {
       }
       this._issue(job, job.descriptor);
     }
+  }
+
+  /** Issues a started job once its asynchronous onStart hook resolved. */
+  _continueStartedJob(job, resolved) {
+    if (job.generation !== this.generation || job._lifecycleFinished) {
+      if (job.generation !== this.generation) {
+        this._stats.discardedStale += 1;
+      }
+      this._finishJobLifecycle(job);
+      return;
+    }
+    if (job.ids.size === 0) {
+      this._abortStartedJob(job);
+      return;
+    }
+    if (resolved && typeof resolved === 'object') {
+      if (resolved.cancel === true) {
+        this._abortStartedJob(job);
+        return;
+      }
+      if (resolved.descriptor !== undefined) job.descriptor = resolved.descriptor;
+      if (resolved.fallbackDescriptor !== undefined) {
+        job.fallbackDescriptor = resolved.fallbackDescriptor;
+      }
+    }
+    if (!job.descriptor) {
+      this._abortStartedJob(job);
+      return;
+    }
+    this._issue(job, job.descriptor);
   }
 
   _abortStartedJob(job) {

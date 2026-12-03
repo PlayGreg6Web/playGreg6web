@@ -267,6 +267,7 @@
   const compilePipelineAsyncCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'compilePipelineAsync');
   const onAsyncPipelineSettledCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'onAsyncPipelineSettled');
   const recordAsyncPipelineFailureCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'recordAsyncPipelineFailure');
+  const resolveAsyncPipelineNowCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'resolveAsyncPipelineNow');
   const compileRenderPipelineAsyncCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'compileRenderPipelineAsync');
   const installRenderPipelineCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'installRenderPipeline');
   const inspectComputeShaderEntryPointCodec = bindExtractedFn(pipelineCodec, 'PlayGta6PipelinePacketCodec', 'inspectComputeShaderEntryPoint');
@@ -2667,6 +2668,11 @@ class RenderStatePackets {
 
   _onAsyncPipelineSettled(kind, id, token, result, install) {
     return onAsyncPipelineSettledCodec(this, kind, id, token, result, install);
+  }
+
+  /** #2419 computeNoSkip: see pipeline_packet_codec.js resolveAsyncPipelineNow. */
+  resolveAsyncPipelineNow(kind, id) {
+    return resolveAsyncPipelineNowCodec(this, kind, id);
   }
 
   _recordAsyncPipelineFailure(kind, id, err) {

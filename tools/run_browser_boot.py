@@ -2216,6 +2216,7 @@ def build_target_url(
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool = False,
     visual_probe: bool = False,
+    compute_no_skip: bool = False,
     pipeline_warm_query: Sequence[tuple[str, str]] = (),
 ) -> str:
     """Construct the local browser boot URL with sanitized query parameters."""
@@ -2251,6 +2252,8 @@ def build_target_url(
         params.append(("consoleWasmLog", "1"))
     if visual_probe:
         params.append(("visualProbe", "1"))
+    if compute_no_skip:
+        params.append(("computeNoSkip", "1"))
     params.extend(pipeline_warm_query)
     base = f"http://{host}:{port}/"
     if not params:
@@ -6735,6 +6738,7 @@ def run_browser_session(
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool | None = None,
     visual_probe: bool = False,
+    compute_no_skip: bool = False,
     pipeline_warm_query: Sequence[tuple[str, str]] = (),
     screenshot_at: Sequence[str] | str | None = None,
     cpu_profile: str | None = None,
@@ -6818,6 +6822,7 @@ def run_browser_session(
         skip_shaders=clean_skip_shaders,
         console_wasm_log=effective_console_wasm_log,
         visual_probe=bool(visual_probe),
+        compute_no_skip=bool(compute_no_skip),
         pipeline_warm_query=pipeline_warm_query,
     )
 
@@ -9531,6 +9536,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="opt-in 3D-world frame visual probe (?visualProbe=1, web/workers/frame_visual_probe.js)",
     )
     p.add_argument(
+        "--compute-no-skip",
+        action="store_true",
+        default=False,
+        help="opt-in: build still-compiling compute pipelines synchronously at SetComputePipeline "
+        "instead of skipping their dispatches (?computeNoSkip=1, #2419)",
+    )
+    p.add_argument(
         "--quiet-server",
         action="store_true",
         help="pass --quiet to server/serve_local.py to suppress per-request access logs during long captures",
@@ -9912,6 +9924,7 @@ def _run(
             skip_shaders=skip_shaders,
             console_wasm_log=console_wasm_log,
             visual_probe=bool(args.visual_probe),
+            compute_no_skip=bool(args.compute_no_skip),
             pipeline_warm_query=pipeline_warm_query,
         )
         dry_payload = sanitize_value(
@@ -10130,6 +10143,8 @@ def _run(
             cold_kwargs["pipeline_warm_query"] = pipeline_warm_query
         if args.visual_probe:
             cold_kwargs["visual_probe"] = True
+        if args.compute_no_skip:
+            cold_kwargs["compute_no_skip"] = True
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -10244,6 +10259,8 @@ def _run(
                 warm_kwargs["pipeline_warm_query"] = pipeline_warm_query
             if args.visual_probe:
                 warm_kwargs["visual_probe"] = True
+            if args.compute_no_skip:
+                warm_kwargs["compute_no_skip"] = True
             warm_session = session_runner(**warm_kwargs)
             if args.smoke:
                 _classify_smoke_session(warm_session)
