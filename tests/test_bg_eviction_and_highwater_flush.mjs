@@ -382,3 +382,59 @@ test('retireOrDestroyGpuResource avoids redundant high-water flush storm from in
 
   resolveFence();
 });
+
+test('maybeReclaimStallTimeVram respects churnInterval when liveTexBytes >= 1.25 GiB but queued destroys < 64 MiB', () => {
+  const ops = new WgpuResourceOps();
+  let fenceCalls = 0;
+  const proc = {
+    _destroyed: false,
+    _deviceLost: false,
+    _deviceRecovering: false,
+    device: {
+      queue: {
+        onSubmittedWorkDone() {
+          fenceCalls += 1;
+          return Promise.resolve();
+        },
+      },
+    },
+    _liveTextureBytes: 1900 * 1024 * 1024, // 1.9 GiB (> 1.25 GiB STALL_VRAM_PRESSURE_BYTES)
+    _liveBufferBytes: 1500 * 1024 * 1024,
+    _pendingDeferredDestroyBytes: 4 * 1024 * 1024,
+    _queuedDeferredDestroyBytes: 4 * 1024 * 1024, // Only 4 MiB queued (< 64 MiB urgent threshold)
+    _deferredGpuDestroys: [{ destroy() {} }],
+    _deferredGpuDestroysSet: new Set(),
+    _inFlightDeferredDestroys: new Set(),
+    _deferredResourceBytes: new WeakMap(),
+    _deferredDestroyCount: 0,
+    _deferredHighWaterFlushes: 0,
+    _stallTextureChurnOps: 0,
+    _stallVramReclaimPasses: 0,
+    _stallTextureChurnInterval: 64,
+    _pendingEncoder: null,
+    _hasPendingUploadCommands: false,
+    _passCommands: [],
+    _getWorkDoneFence() {
+      fenceCalls += 1;
+      return Promise.resolve();
+    },
+    _decrementDeferredDestroyBytes(res) {
+      ops.decrementDeferredDestroyBytes(proc, res);
+    },
+    _drainDeferredGpuDestroys(fence, drainOpts) {
+      return ops.drainDeferredGpuDestroys(proc, fence, drainOpts);
+    },
+  };
+
+  // First 63 small texture ops must NOT trigger reclaimStallTimeVram on every single op.
+  for (let i = 0; i < 63; i += 1) {
+    assert.equal(ops.maybeReclaimStallTimeVram(proc), null);
+  }
+  assert.equal(fenceCalls, 0);
+  assert.equal(proc._deferredHighWaterFlushes, 0);
+
+  // 64th op hits churnInterval and triggers reclaim cleanly.
+  const hit = ops.maybeReclaimStallTimeVram(proc);
+  assert.ok(hit && hit.triggered);
+  assert.equal(fenceCalls, 1);
+});

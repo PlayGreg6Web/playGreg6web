@@ -310,3 +310,52 @@ test('a ranged pipeline whose shader is LRU-evicted while its batch builds is re
   assert.equal(proc._pendingRangedPipelines.has(901), false);
   proc.destroy();
 });
+
+test('compute2 pending ranged pipelines promote with kind="compute" and DEMAND compute shaders preempt speculative graphics shaders', () => {
+  const device = createMockDevice();
+  const proc = new WgpuCommandProcessor(device, createMockCtx(), {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    maxConcurrentShaderCompiles: 1,
+  });
+
+  // Real CREATE_COMPUTE_PIPELINE2 packets register kind: 'compute2' (wgpu_pass_dispatch.js).
+  proc._pendingRangedPipelines.set(888, {
+    id: 888,
+    kind: 'compute2',
+    opcode: 25,
+    shaderIds: [601],
+    payload: new Uint8Array(32),
+    deviceGeneration: proc._deviceGeneration,
+    deferredOnly: false,
+    hadReadyShader: false,
+    promotedDemand: true,
+  });
+
+  // 1) A non-mega DEMAND compute shader must preempt speculative (non-DEMAND) graphics shaders even before quota is reached.
+  proc._consecutiveGraphicsRangedCompiles = 0;
+  proc._rangedShaderCompileQueue = [
+    { id: 'g_spec_0', shaderId: 600, isGraphics: true, byteLength: 4 * 1024, seq: 1, demandPromoted: false },
+    { id: 'c_demand_lighting', shaderId: 601, isGraphics: false, byteLength: 96 * 1024, seq: 2, demandPromoted: true },
+    { id: 'c_demand_mega', shaderId: 602, isGraphics: false, byteLength: 400 * 1024, seq: 3, demandPromoted: true },
+  ];
+  assert.equal(proc._dequeueNextRangedShaderCompileJob().id, 'c_demand_lighting');
+
+  // 2) Once graphics quota is reached and no non-mega compute shader remains, a DEMAND mega compute shader is eligible.
+  proc._consecutiveGraphicsRangedCompiles = 4;
+  assert.equal(proc._dequeueNextRangedShaderCompileJob().id, 'c_demand_mega');
+
+  // 3) onRangedShaderSettled for kind='compute2' must pass targetKind='compute' (not 'render') to promoteOnDraw.
+  const promotedCalls = [];
+  proc.shaderModules.set(601, { pendingRanged: false, rangedFailed: false, oversizedRejected: false });
+  proc._dispatchExtensionPacket = () => {};
+  proc.asyncPipelineCache = {
+    promoteOnDraw(id, kind) {
+      promotedCalls.push({ id, kind });
+      return true;
+    },
+  };
+  proc._onRangedShaderSettled(601, true);
+  assert.deepEqual(promotedCalls, [{ id: 888, kind: 'compute' }]);
+  proc.destroy();
+});

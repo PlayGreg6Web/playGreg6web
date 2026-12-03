@@ -3103,11 +3103,13 @@
         typeof processor._liveTextureBytes === 'number' && processor._liveTextureBytes > 0
           ? processor._liveTextureBytes
           : 0;
-      const pendingDirectBytes =
-        typeof processor._pendingDeferredDestroyBytes === 'number' &&
-        processor._pendingDeferredDestroyBytes > 0
-          ? processor._pendingDeferredDestroyBytes
-          : 0;
+      const queuedDirectBytes =
+        typeof processor._queuedDeferredDestroyBytes === 'number'
+          ? Math.max(0, processor._queuedDeferredDestroyBytes)
+          : typeof processor._pendingDeferredDestroyBytes === 'number' &&
+              processor._pendingDeferredDestroyBytes > 0
+            ? processor._pendingDeferredDestroyBytes
+            : 0;
       const pendingRegistryBytes =
         processor.resourceRegistry &&
         typeof processor.resourceRegistry._pendingRetireBytes === 'number' &&
@@ -3120,7 +3122,7 @@
         processor.resourceTable._pendingDeferredDestroyBytes > 0
           ? processor.resourceTable._pendingDeferredDestroyBytes
           : 0;
-      const deferredDestroyBytes = pendingDirectBytes + pendingRegistryBytes + pendingTableBytes;
+      const deferredDestroyBytes = queuedDirectBytes + pendingRegistryBytes + pendingTableBytes;
 
       const pressureThreshold =
         typeof processor._stallVramPressureBytes === 'number' &&
@@ -3134,8 +3136,14 @@
           : STALL_TEXTURE_CHURN_INTERVAL;
 
       const overPressure = liveTexBytes + deferredDestroyBytes >= pressureThreshold;
+      const overPressureMinDeferredBytes = Math.min(
+        HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES,
+        Math.floor(pressureThreshold / 2)
+      );
+      const urgentOverPressure =
+        overPressure && deferredDestroyBytes >= overPressureMinDeferredBytes;
       const hitInterval = nextOps >= churnInterval;
-      if (!overPressure && !hitInterval) {
+      if (!urgentOverPressure && !hitInterval) {
         return null;
       }
 
@@ -3971,6 +3979,7 @@
 
       if (quotaReached) {
         let bestComputeIdx = -1;
+        let bestComputeNonMega = false;
         let bestComputeDemand = false;
         let bestComputeBytes = Number.MAX_SAFE_INTEGER;
         let bestComputeSeq = Number.MAX_SAFE_INTEGER;
@@ -3979,17 +3988,23 @@
           if (!cand || cand.isGraphics !== false) continue;
           const candBytes =
             typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
-          if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+          const candNonMega = candBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
           const candDemand = cand.demandPromoted === true;
+          // Allow DEMAND-promoted mega compute shaders when no non-mega compute shader is waiting;
+          // keep speculative non-DEMAND mega compute shaders deferred.
+          if (!candNonMega && !candDemand) continue;
           const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
           if (
             bestComputeIdx === -1 ||
-            (candDemand && !bestComputeDemand) ||
-            (candDemand === bestComputeDemand &&
-              (candBytes < bestComputeBytes ||
-                (candBytes === bestComputeBytes && candSeq < bestComputeSeq)))
+            (candNonMega && !bestComputeNonMega) ||
+            (candNonMega === bestComputeNonMega &&
+              ((candDemand && !bestComputeDemand) ||
+                (candDemand === bestComputeDemand &&
+                  (candBytes < bestComputeBytes ||
+                    (candBytes === bestComputeBytes && candSeq < bestComputeSeq)))))
           ) {
             bestComputeIdx = i;
+            bestComputeNonMega = candNonMega;
             bestComputeDemand = candDemand;
             bestComputeBytes = candBytes;
             bestComputeSeq = candSeq;
@@ -4012,14 +4027,18 @@
           cand && typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
         const bestBytes =
           best && typeof best.byteLength === 'number' ? best.byteLength : Number.MAX_SAFE_INTEGER;
+        const candDemandNonMega = candDemand && candBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
+        const bestDemandNonMega = bestDemand && bestBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
         const candSeq = cand && typeof cand.seq === 'number' ? cand.seq : i;
         const bestSeq = best && typeof best.seq === 'number' ? best.seq : bestIdx;
         if (
-          (candGraphics && !bestGraphics) ||
-          (candGraphics === bestGraphics &&
-            ((candDemand && !bestDemand) ||
-              (candDemand === bestDemand &&
-                (candBytes < bestBytes || (candBytes === bestBytes && candSeq < bestSeq)))))
+          (candDemandNonMega && !bestDemandNonMega) ||
+          (candDemandNonMega === bestDemandNonMega &&
+            ((candGraphics && !bestGraphics) ||
+              (candGraphics === bestGraphics &&
+                ((candDemand && !bestDemand) ||
+                  (candDemand === bestDemand &&
+                    (candBytes < bestBytes || (candBytes === bestBytes && candSeq < bestSeq)))))))
         ) {
           bestIdx = i;
           best = cand;
@@ -4043,20 +4062,21 @@
       if (best && best.isGraphics === false) {
         processor._consecutiveGraphicsRangedCompiles = 0;
       } else if (best) {
-        let hasWaitingNonMegaCompute = false;
+        let hasWaitingEligibleCompute = false;
         for (let i = 0; i < q.length; i += 1) {
           const item = q[i];
           if (
             item &&
             item.isGraphics === false &&
-            typeof item.byteLength === 'number' &&
-            item.byteLength < DEFAULT_MEGA_SHADER_COMPILE_BYTES
+            ((typeof item.byteLength === 'number' &&
+              item.byteLength < DEFAULT_MEGA_SHADER_COMPILE_BYTES) ||
+              item.demandPromoted === true)
           ) {
-            hasWaitingNonMegaCompute = true;
+            hasWaitingEligibleCompute = true;
             break;
           }
         }
-        processor._consecutiveGraphicsRangedCompiles = hasWaitingNonMegaCompute
+        processor._consecutiveGraphicsRangedCompiles = hasWaitingEligibleCompute
           ? (processor._consecutiveGraphicsRangedCompiles || 0) + 1
           : 0;
       }
@@ -5079,7 +5099,8 @@
           processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
         }
         if (rec.promotedDemand === true && processor.asyncPipelineCache) {
-          const targetKind = rec.kind === 'compute' ? 'compute' : 'render';
+          const targetKind =
+            rec.kind === 'compute' || rec.kind === 'compute2' ? 'compute' : 'render';
           if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
             processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
           } else if (typeof processor.asyncPipelineCache.promote === 'function') {
