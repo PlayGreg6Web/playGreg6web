@@ -38,6 +38,7 @@
   const shaderPackBridgeMod = resolveSiblingModule('PlayGta6WgpuShaderPackBridge', './wgpu_shader_pack_bridge.js') || {};
   const telemetrySnapshotMod = resolveSiblingModule('PlayGta6WgpuTelemetrySnapshot', './wgpu_telemetry_snapshot.js') || {};
   const workerInitMod = resolveSiblingModule('PlayGta6WgpuWorkerInit', './wgpu_worker_init.js') || {};
+  const ringDrainWakerMod = resolveSiblingModule('PlayGta6RingDrainWaker', './ring_drain_waker.js') || {}; // #2419
   const pipelineWarmListMod = resolveSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;
   const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES =
     shaderPackBridgeMod.DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES !== undefined
@@ -1291,6 +1292,7 @@
             pumpWorkerPrewarmBridge();
           }
           if (state.processor._drainSlicer) state.processor._drainSlicer.afterDrain(result, drainRingAgain);
+          if (ringDrainWakerMod.armFor) ringDrainWakerMod.armFor(state.processor, drainRingAgain); // #2419 wake on ring writes, not only on relayed drain-ring
         } else if (
           payload.type === 'execute-batch-queue' &&
           Array.isArray(payload.batches) &&

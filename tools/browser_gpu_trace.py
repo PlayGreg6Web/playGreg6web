@@ -13,12 +13,16 @@ Summarize again (other window, more rows) without a run:
     python tools/browser_gpu_trace.py summarize <run>/chrome-trace.json.gz --window 340-365 --top 40
 
 Recording and collection reuse `browser_cpu_profile.TraceCpuProfiler`.
+
+`PLAYGTA6_CHROME_TRACE_EXTRA_CATEGORIES` (comma-separated) adds categories, e.g. the renderer and worker
+threads with V8 GC: `devtools.timeline,v8,v8.execute,blink,disabled-by-default-v8.gc,disabled-by-default-devtools.timeline`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -49,6 +53,13 @@ TRACE_FILE = "chrome-trace.json.gz"
 SUMMARY_FILE = "chrome-trace.txt"
 SUMMARY_JSON_FILE = "chrome-trace.json"
 BUFFER_KB = 1_000_000
+EXTRA_CATEGORIES_ENV = "PLAYGTA6_CHROME_TRACE_EXTRA_CATEGORIES"
+
+
+def categories(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    extra = (os.environ if env is None else env).get(EXTRA_CATEGORIES_ENV, "")
+    added = tuple(c.strip() for c in extra.split(",") if c.strip() and c.strip() not in CATEGORIES)
+    return CATEGORIES + added
 
 
 def make_tracer(
@@ -66,7 +77,7 @@ def make_tracer(
         cdp_port,
         cdp_factory=cdp_factory,
         log=log,
-        categories=CATEGORIES,
+        categories=categories(),
         trace_file=TRACE_FILE,
         summarizer=_summarizer,
         summary_files=(SUMMARY_FILE, SUMMARY_JSON_FILE),

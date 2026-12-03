@@ -255,6 +255,8 @@
       };
       // Cumulative time-sliced drain counters (ring_drain_slicer.js) when slicing is on.
       if (processor && processor._drainSlicer) out.drainSlice = processor._drainSlicer.summary();
+      // Cumulative direct ring wake-ups (ring_drain_waker.js).
+      if (processor && processor._ringDrainWaker) out.ringWaker = { ...processor._ringDrainWaker.stats };
       this.decodeToSubmit.reset();
       this.submitToDeliver.reset();
       this.gapMs.fill(0);

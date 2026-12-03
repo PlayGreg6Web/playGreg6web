@@ -59,6 +59,11 @@ class ChromeTraceTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             rbb.build_arg_parser().parse_args(["--chrome-trace", "365-330"])
 
+    def test_extra_categories_from_env(self) -> None:
+        self.assertEqual(bgt.categories({}), bgt.CATEGORIES)
+        cats = bgt.categories({bgt.EXTRA_CATEGORIES_ENV: " v8, toplevel,,disabled-by-default-v8.gc "})
+        self.assertEqual(cats, bgt.CATEGORIES + ("v8", "disabled-by-default-v8.gc"))
+
     def test_starts_at_start_ends_at_end_and_saves(self) -> None:
         fake = FakeCdp(gzip.compress(json.dumps({"traceEvents": _gpu_trace()}).encode("utf-8")))
         with tempfile.TemporaryDirectory() as tmp:
