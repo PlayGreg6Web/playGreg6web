@@ -4214,6 +4214,13 @@
         processor._rangedShaderPipelineYieldStartMs = 0;
       }
       if (queued) processor._scheduleRangedShaderCompilePump(false);
+      const boosts = processor._slotAwaitedRangedShaderBoosts;
+      if ((boosts & (boosts - 1)) === 0 && typeof processor._logDiagnostic === 'function') {
+        processor._logDiagnostic(
+          'info',
+          `[wgpu_worker] ranged shader awaited by a pipeline compile slot jumps the queue: boosts=${boosts} queued=${queued} rangedQueue=${q.length} frame=${processor.frameCount}`
+        );
+      }
       return true;
     }
 
