@@ -411,6 +411,12 @@ bool parse_probe_spec(std::string_view text, ProbeSpec* out, std::string* error)
                 return set_error(error, "at most 4 when= conditions per probe");
             }
             s.when.push_back(w);
+        } else if (f.rfind("ring=", 0) == 0) {
+            const int idx = probe_reg_index(f.substr(5));
+            if (idx < 0) {
+                return set_error(error, "unknown register in ring=");
+            }
+            s.ring_reg = idx;
         } else if (f.rfind("caller=", 0) == 0) {
             uint64_t c = 0;
             if (!parse_hex(f.substr(7), &c) || c == 0) {

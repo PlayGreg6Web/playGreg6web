@@ -32,6 +32,7 @@
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
 #include "os/surface_blocks.h"
+#include "os/xmem_event_ring.h"
 #include "os/xmem_lazy_commit.h"
 #include "os/xmem_windows.h"
 #include "guest/com_bridge.h"
@@ -527,6 +528,7 @@ bool erase_retired_frame_locked(XMemState& st, uint64_t va) {
     if (st.retired_frames.erase(va) == 0) {
         return false;
     }
+    xmem_ring::record(xmem_ring::Kind::Retire, 0, va);
     compact_slab_note_retired_removed_locked(st, va);
     return true;
 }
@@ -946,6 +948,11 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
     }
     PhysicalPage& page = *pit->second;
     const uint64_t ps = page.page_size;
+    if (xmem_ring::active()) {
+        const uint64_t w = guest_window::in_window(va) ? va : mirror_window_va_locked(st, va);
+        xmem_ring::record(xmem_ring::Kind::XUnmap, va, w, page.handle,
+                          xmem_ring::kShapeLocked | (keep_committed ? xmem_ring::kShapeInPlace : 0), w, ps);
+    }
     if (page.mapped_slots > 0) {
         --page.mapped_slots;
     }
@@ -1879,6 +1886,24 @@ RelocateResult relocate_run_locked(XMemState& st,
     batch.insert(batch.end(), alias_batch.begin(), alias_batch.end());
     guest_window::map_slots_batch(batch.data(), batch.size());
     relocation_scope.end();
+    if (xmem_ring::active()) {
+        // #2419: bytes of the old frame that differ from the new one right after the switch: a store
+        // made through the old mapping after the copy (lost), or one already made through the new one.
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint64_t src_pos = old_pos[static_cast<size_t>(i)];
+            const auto* old_bytes = static_cast<const uint8_t*>(src_pos != 0 ? host_of(src_pos) : nullptr);
+            const auto* new_bytes = static_cast<const uint8_t*>(host_of(start + i * ps));
+            uint64_t differ = 0;
+            if (old_bytes != nullptr) {
+                for (uint64_t k = 0; k < ps; ++k) {
+                    differ += old_bytes[k] != new_bytes[k] ? 1 : 0;
+                }
+            }
+            const uint64_t slot_va = first + i * ps;
+            xmem_ring::record(xmem_ring::Kind::Reloc, slot_va, reinterpret_cast<uintptr_t>(old_bytes),
+                              reinterpret_cast<uintptr_t>(new_bytes), differ, slot_va, ps);
+        }
+    }
 
     for (const uint64_t store_va : free_stores_after_scope) {
         default_guest_heap().free(store_va);
@@ -2033,6 +2058,11 @@ MapResult map_slot_locked(XMemState& st,
         return MapResult::Ok;  // already shown there: remapping it changes nothing (as on the console)
     }
     const bool in_place = remap_in_place_locked(st, va, page, region);
+    if (xmem_ring::active()) {
+        const uint64_t w = guest_window::in_window(va) ? va : mirror_window_va_locked(st, va);
+        xmem_ring::record(xmem_ring::Kind::XMap, va, w, page.handle,
+                          xmem_ring::kShapeLocked | (in_place ? xmem_ring::kShapeInPlace : 0), w, ps);
+    }
     unmap_slot_locked(st, va, in_place);
     st.page_slots[va] = page.handle;
     ++page.mapped_slots;
@@ -2319,6 +2349,10 @@ FastResult map_slot_fast(XMemState& st, std::unique_lock<std::mutex>& lock, uint
     }
     const bool cpu_window = region->cpu_window;
     const uint64_t handle = page.handle;
+    if (xmem_ring::active()) {
+        const uint64_t w = mirror_window_va_locked(st, va);
+        xmem_ring::record(xmem_ring::Kind::XMap, va, w, handle, xmem_ring::kShapeFast, w, ps);
+    }
     st.page_slots[va] = handle;
     ++page.mapped_slots;
     st.mapped_physical_bytes += ps;
@@ -2484,6 +2518,10 @@ FastResult unmap_slot_fast(XMemState& st, std::unique_lock<std::mutex>& lock, ui
         }
     }
     const uint64_t handle = owner ? page.handle : 0;
+    if (xmem_ring::active()) {
+        const uint64_t w = shared ? 0 : mirror_window_va_locked(st, va);
+        xmem_ring::record(xmem_ring::Kind::XUnmap, va, w, page.handle, xmem_ring::kShapeFast, w, ps);
+    }
     st.page_slots.erase(sit);
     if (page.mapped_slots > 0) {
         --page.mapped_slots;
@@ -4439,6 +4477,11 @@ bool xmem_write_physical_pages(const std::function<bool(size_t index, uint64_t* 
             return false;
         }
         std::memcpy(bytes + skip, data + off, n);
+        if (xmem_ring::active()) {
+            const uint64_t w = page->window_slots.empty() ? 0 : page->window_slots.front();
+            xmem_ring::record(xmem_ring::Kind::PhysWrite, page->home_va, w, page->handle, (skip << 32) | n,
+                              w == 0 ? 0 : w + skip, n);
+        }
         if (page->home_va != 0) {
             guest_window::mark_written(page->home_va + skip, n);
             mark_mirror_locked(st, page->home_va + skip, n);

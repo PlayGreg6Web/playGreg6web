@@ -18,6 +18,7 @@
 
 #include "abi/playgta6_abi.h"
 #include "os/win32_sync.h"
+#include "os/xmem_event_ring.h"
 
 extern "C" {
 alignas(64) int64_t __playgta6_window_table[playgta6::os::guest_window::kWindowSlots];
@@ -1100,10 +1101,12 @@ bool map_slot(uint64_t window_va, void* host_page) {
     if (const uint64_t prev = slot_host_locked(slot); prev != 0 && !s.alias_groups.empty()) {
         leave_alias_group_locked(s, slot, prev);
     }
+    const uint64_t prev_host = slot_host_locked(slot);
     forget_reverse_locked(s, slot);
     if (host_page == nullptr) {
         ++s.unmap_calls;
         entry(slot).store(static_cast<int64_t>(kTrapDelta), std::memory_order_release);
+        xmem_ring::record(xmem_ring::Kind::WinUnmap, slot_va(slot), 0, prev_host, 0, slot_va(slot), kSlotBytes);
         return true;
     }
     ++s.map_calls;
@@ -1111,6 +1114,7 @@ bool map_slot(uint64_t window_va, void* host_page) {
     entry(slot).store(static_cast<int64_t>(host - slot_va(slot)), std::memory_order_release);
     s.reverse[host] = slot;
     s.reverse_entries.store(s.reverse.size(), std::memory_order_release);
+    xmem_ring::record(xmem_ring::Kind::WinMap, slot_va(slot), host, prev_host, 0, slot_va(slot), kSlotBytes);
     return true;
 }
 
@@ -1128,12 +1132,14 @@ bool map_alias_slot(uint64_t window_va, void* host_page) {
     const uint64_t slot = slot_of(window_va);
     const uint64_t host = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_page));
     mark(slot).store(1, std::memory_order_release);
-    if (const uint64_t prev = slot_host_locked(slot); prev != 0) {
-        leave_alias_group_locked(s, slot, prev);
+    const uint64_t prev_host = slot_host_locked(slot);
+    if (prev_host != 0) {
+        leave_alias_group_locked(s, slot, prev_host);
     }
     forget_reverse_locked(s, slot);
     ++s.map_calls;
     entry(slot).store(static_cast<int64_t>(host - slot_va(slot)), std::memory_order_release);
+    xmem_ring::record(xmem_ring::Kind::WinMap, slot_va(slot), host, prev_host, 1, slot_va(slot), kSlotBytes);
     auto& group = s.alias_groups[host];
     if (group.empty()) {
         // The page's own slot (the one host pointers name) joins first.
@@ -1165,18 +1171,22 @@ void map_slots_batch(const SlotMapping* mappings, size_t count) {
         }
         const uint64_t slot = slot_of(window_va);
         mark(slot).store(1, std::memory_order_release);
-        if (const uint64_t prev = slot_host_locked(slot); prev != 0 && !s.alias_groups.empty()) {
-            leave_alias_group_locked(s, slot, prev);
+        const uint64_t prev_host = slot_host_locked(slot);
+        if (prev_host != 0 && !s.alias_groups.empty()) {
+            leave_alias_group_locked(s, slot, prev_host);
         }
         forget_reverse_locked(s, slot);
         if (host_page == nullptr) {
             ++s.unmap_calls;
             entry(slot).store(static_cast<int64_t>(kTrapDelta), std::memory_order_release);
+            xmem_ring::record(xmem_ring::Kind::WinUnmap, slot_va(slot), 0, prev_host, 0, slot_va(slot), kSlotBytes);
             continue;
         }
         ++s.map_calls;
         const uint64_t host = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_page));
         entry(slot).store(static_cast<int64_t>(host - slot_va(slot)), std::memory_order_release);
+        xmem_ring::record(xmem_ring::Kind::WinMap, slot_va(slot), host, prev_host, mappings[i].alias ? 1 : 0,
+                          slot_va(slot), kSlotBytes);
         if (mappings[i].alias) {
             auto& group = s.alias_groups[host];
             if (group.empty()) {

@@ -16,6 +16,8 @@
 //   when=R+O,M log only hits where the f32 at R plus O has |value| >= M (decimal) or is NaN / inf
 //              (repeatable, up to 4, any one matching); filtered hits are counted, not logged
 //   max=N      per-probe log line limit (default 200); counters keep counting
+//   ring=REG   a logged hit also dumps the XMem event ring (os/xmem_event_ring.h, boot option
+//              `xmem_ring_start_ms`) for the window slot REG points into
 //
 // Hits come from the dispatch observer (indirect calls) and from the `__playgta6_probe_hit` entry
 // counter for functions listed in the build's `--probe-functions` file (direct calls). One JSON
@@ -76,6 +78,7 @@ struct ProbeSpec {
     std::vector<ProbeMem> mem;
     std::vector<ProbeWhen> when;  // empty: log every hit; else only hits where any condition holds
     std::vector<uint64_t> callers;  // `caller=ADDR`: only hits whose return address is one of these
+    int ring_reg = -1;  // `ring=REG`: a logged hit dumps the XMem event ring for the address in REG (#2419)
     uint64_t max_lines = 200;
 };
 

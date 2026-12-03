@@ -25,6 +25,7 @@
 #include "os/win32_rtl.h"
 #include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
+#include "os/xmem_event_ring.h"
 #include "os/xmem_windows.h"
 
 namespace playgta6::os::scarlett {
@@ -3466,8 +3467,43 @@ void test_xmem_deferred_pool_view_phantom_zero_arena_va() {
     gw::reset_for_testing();
 }
 
+// #2419: the XMem event ring keeps each window slot's own history of what it showed.
+void test_xmem_event_ring_slot_history() {
+    namespace ring = playgta6::os::xmem_ring;
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    Pages pages;
+    CHECK(gw::map_slot(W, pages.page(0)));  // before recording: not kept
+    ring::enable(0, 1024);
+    CHECK(ring::active());
+    CHECK(gw::map_slot(W, pages.page(1)));
+    CHECK(gw::unmap_slot(W));
+    CHECK(gw::map_alias_slot(W + k64K, pages.page(2)));
+    ring::record(ring::Kind::DsEnd, W + 100, 0x1234, 3 * k64K, 1, W + 100, 3 * k64K);  // covers slots 0..3
+    const auto h0 = ring::slot_history(W + 77);
+    CHECK(h0.size() == 3);
+    if (h0.size() == 3) {
+        const auto page = [&](int i) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pages.page(i))); };
+        CHECK(h0[0].kind == ring::Kind::WinMap && h0[0].a == W && h0[0].b == page(1) && h0[0].c == page(0));
+        CHECK(h0[1].kind == ring::Kind::WinUnmap && h0[1].c == page(1));
+        CHECK(h0[2].kind == ring::Kind::DsEnd && h0[2].a == W + 100 && h0[2].seq > h0[1].seq);
+    }
+    const auto h1 = ring::slot_history(W + k64K);
+    CHECK(h1.size() == 2 && h1[0].kind == ring::Kind::WinMap && h1[0].d == 1);
+    CHECK(ring::slot_history(W + 3 * k64K).size() == 1);
+    CHECK(ring::slot_history(W + 4 * k64K).empty());
+    CHECK(ring::snapshot().size() == 4);
+    CHECK(ring::dump(W, 2, "test", 1000) == 1 + h0.size() + 2);  // header, slot W - 64K (none), slot W, tail
+    ring::disable();
+    CHECK(!ring::active());
+    CHECK(gw::map_slot(W, pages.page(3)));
+    CHECK(ring::slot_history(W).size() == 3);  // nothing recorded while off
+    gw::reset_for_testing();
+}
+
 int main() {
     std::printf("test_guest_window\n");
+    test_xmem_event_ring_slot_history();
     test_table_translation_and_copies();
     test_slow_path_helpers();
     test_com_bridge_window();

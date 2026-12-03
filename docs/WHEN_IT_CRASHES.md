@@ -125,6 +125,10 @@ as a `[probe-hit] {...}` line in `boot.log`. Reads see window slots too (MEM_PHY
   can be read for one call site, e.g. `0x140be2d00:ret:caller=0x14178da8f`.
 - `max=N`: log lines for this probe (default 200); a global budget of 20000 lines also applies. Counters keep
   counting past the limits.
+- `ring=REG`: a logged hit also dumps the XMem event ring for the window slot REG points into (`[xmem-ring]`
+  lines: what the slot showed, XMem maps / unmaps, run relocations, DirectStorage writes into it; at most 8 dumps
+  per run). Recording needs the boot option `xmem_ring_start_ms` (ms after boot start); a guest fault then also
+  dumps the ring's last 128 events. Example: `{"probes": "0x140123456:fail:ring=r14", "xmem_ring_start_ms": 240000}`.
 - `ret`: log the return value. The entry line carries `"ret":"pending"`; when the function returns, a second line
   follows (`"src":"exit"`, `entry_seq` = the `seq` of the entry line, `paired`, `rax`, `xmm0` as two qwords).
   This needs the function in the build's `--probe-functions` file: only those get the lifter's exit hook (zero

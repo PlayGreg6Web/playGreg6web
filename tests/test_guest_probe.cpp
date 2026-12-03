@@ -117,6 +117,11 @@ void test_caller() {
     CHECK(!parse_probe_spec("0x1000:caller=0", &s, &e));
     CHECK(!parse_probe_spec("0x1000:caller=zz", &s, &e));
     CHECK(!parse_probe_spec("0x1000:caller=1:caller=2:caller=3:caller=4:caller=5", &s, &e));
+    // `ring=REG` (#2419): the register whose address a hit dumps the XMem event ring for.
+    CHECK(parse_probe_spec("0x1000", &s, &e) && s.ring_reg == -1);
+    CHECK(parse_probe_spec("0x1000:fail:ring=r14", &s, &e) && s.ring_reg == probe_reg_index("r14") && s.name == "fail");
+    CHECK(!parse_probe_spec("0x1000:ring=", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:ring=zz", &s, &e));
 }
 
 void test_safe_read() {

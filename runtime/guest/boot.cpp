@@ -61,6 +61,7 @@
 #include "guest/guest_exceptions.h"
 #include "os/xgamesave_local.h"
 #include "os/guest_window.h"
+#include "os/xmem_event_ring.h"
 #include "os/os_shim.h"
 #include "os/shim_exports.h"
 #include "os/xbox_middleware.h"
@@ -1340,6 +1341,7 @@ void capture_fault(const char* kind, GuestState* state, uint64_t va, uint64_t de
     if (g_fault_hook != nullptr && b.fault_record) {
         g_fault_hook(fault_record_json(r));
     }
+    os::xmem_ring::dump(0, 128, std::string("fault:") + kind, r.elapsed_ms);  // no-op unless recording (#2419)
 }
 
 void log_trap();
@@ -1854,6 +1856,13 @@ void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, boo
         hit.regs[i] = state->gpr[i];
     }
     const uint64_t seq = b.guest_probes.log_hit(static_cast<size_t>(idx), hit, read);
+    if (spec.ring_reg >= 0) {
+        // #2419: the XMem events of the window slot the register points into (a few dumps per run).
+        static std::atomic<uint32_t> dumps{0};
+        if (dumps.fetch_add(1, std::memory_order_relaxed) < 8) {
+            os::xmem_ring::dump(state->gpr[spec.ring_reg], 64, spec.name.empty() ? "probe" : spec.name, hit.t_ms);
+        }
+    }
     if (entry && wants_ret) {
         t_probe_frames.push(idx, va, state->gpr[GuestReg::Rsp], seq);
     } else if (!entry) {
@@ -5003,6 +5012,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "wait_profile_ms", u32)) {
         config.wait_profile_ms = u32;
     }
+    if (json_uint(json, "xmem_ring_start_ms", n)) {
+        config.xmem_ring_start_ms = n;
+    }
     const std::string_view ic = json_value(json, "indirect_call_cache");
     if (ic == "true" || ic == "false") {
         config.indirect_call_cache = ic == "true";
@@ -5483,6 +5495,10 @@ BootResult run_boot(const BootConfig& config) {
     }
     if (config.wait_profile_ms != 0) {
         os::win32::wait_profile_keep_windows(config.wait_profile_ms);
+    }
+    if (config.xmem_ring_start_ms != UINT64_MAX) {
+        os::xmem_ring::enable(config.xmem_ring_start_ms);
+        logf("[xmem-ring] recording from %" PRIu64 " ms", config.xmem_ring_start_ms);
     }
     // A switched-off defer_gpu_objects disables the harness setting; the fence publish lag (off by
     // default since #663), its tuning fields, and any non-empty dump_pipelines_dir from

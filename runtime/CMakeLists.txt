@@ -116,6 +116,7 @@ add_library(playgta6_core STATIC
     gpu/descriptor_words.cpp
     gpu/frame_capture.cpp
     os/xmem_windows.cpp
+    os/xmem_event_ring.cpp
     os/guest_window.cpp
     guest/guest_runtime.cpp
     guest/guest_exceptions.cpp

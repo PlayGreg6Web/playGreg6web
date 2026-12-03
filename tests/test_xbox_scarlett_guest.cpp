@@ -5697,6 +5697,93 @@ void test_dstorage_overlapping_batches_busy_time_accuracy() {
     win32::set_httpfs_client(nullptr);
 }
 
+// #2419: a batched read (dstorage_file_read_batch) writes where the window showed its destination
+// when the worker looked it up. If the slot moves before the read lands (an O29 run relocation
+// copies the page to a new frame and re-points the slot; the worker used to look the destination up
+// before pinning it), the bytes land in the old frame: the request must still complete with its
+// bytes where the title reads them, not report success over stale memory.
+void test_dstorage_batched_read_into_moved_window_slot() {
+    namespace gw = playgta6::os::guest_window;
+    Fixture fx;
+    const std::vector<uint8_t> archive = pattern_data(8192u);
+    constexpr uint32_t kReq = 4096u;
+    const uint64_t pages = fx.arena.virtual_alloc(0, 3 * gw::kSlotBytes, os::kMemReserve | os::kMemCommit,
+                                                  os::PageProtect::ReadWrite);
+    CHECK(pages != 0);
+    auto* const frame0 = static_cast<uint8_t*>(fx.arena.translate(pages));
+    auto* const frame1 = static_cast<uint8_t*>(fx.arena.translate(pages + gw::kSlotBytes));
+    auto* const moved0 = static_cast<uint8_t*>(fx.arena.translate(pages + 2 * gw::kSlotBytes));
+    const uint64_t w0 = gw::kWindowBase;
+    const uint64_t w1 = gw::kWindowBase + gw::kSlotBytes;
+
+    std::atomic<int> readv_calls{0};
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        return rel_path == "data/moved_a.ttpf" ? 71 : rel_path == "data/moved_b.ttpf" ? 72 : -2;
+    };
+    auto read_one = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle != 71 && handle != 72) {
+            return -1;
+        }
+        const size_t n = offset >= archive.size() ? 0u : std::min<size_t>(len, archive.size() - offset);
+        std::memcpy(dst, archive.data() + offset, n);
+        return static_cast<int64_t>(n);
+    };
+    backend.read = read_one;
+    backend.readv = [&](os::HttpfsReadvItem* items, size_t n) -> bool {
+        if (readv_calls.fetch_add(1) == 0) {
+            // w0 moves to a new frame after the worker's lookup, before the read lands.
+            std::memcpy(moved0, frame0, gw::kSlotBytes);
+            CHECK(gw::map_slot(w0, moved0));
+        }
+        for (size_t i = 0; i < n; ++i) {
+            items[i].result = read_one(items[i].handle, items[i].offset, items[i].dst, items[i].len);
+        }
+        return true;
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 71 || handle == 72; };
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    // One worker and two spans (two files): the worker reads both spans in one batch.
+    ga::set_dstorage_worker_threads(1);
+    ga::set_dstorage_read_batch_depth(2);
+    const uint64_t factory = fx.factory();
+    const uint64_t fa = fx.open_file(factory, u"G:\\data\\moved_a.ttpf");
+    const uint64_t fb = fx.open_file(factory, u"G:\\data\\moved_b.ttpf");
+    CHECK(fa != 0 && fb != 0);
+    const uint64_t q = fx.create_queue(factory, 32);
+    const uint64_t st = fx.create_status(factory, 2);
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    CHECK(gw::map_slot(w0, frame0));
+    CHECK(gw::map_slot(w1, frame1));
+    fx.enqueue(q, file_request(fa, 0, kReq, w0 + 256, kReq));
+    fx.enqueue(q, file_request(fb, kReq, kReq, w1 + 512, kReq));
+    fx.vcall(q, 4, {I(st), I(0)});
+    fx.vcall(q, 6);
+    CHECK(fx.wait_complete(st, 0));
+    CHECK(as_hr(fx.vcall(st, 4, {I(0)})) == 0);
+    CHECK(readv_calls.load() == 1);
+    CHECK(gw::slot_host(w0) == moved0);
+    // Both destinations show the file bytes through the window (w0 through its new frame).
+    CHECK(guest_bytes(w0 + 256, kReq) == std::vector<uint8_t>(archive.begin(), archive.begin() + kReq));
+    CHECK(guest_bytes(w1 + 512, kReq) == std::vector<uint8_t>(archive.begin() + kReq, archive.begin() + 2 * kReq));
+
+    ga::set_dstorage_read_batch_depth(1);
+    fx.vcall(q, 8);
+    fx.vcall(st, 2);
+    fx.vcall(q, 2);
+    fx.vcall(fa, 3);
+    fx.vcall(fa, 2);
+    fx.vcall(fb, 3);
+    fx.vcall(fb, 2);
+    fx.vcall(factory, 2);
+    win32::set_httpfs_client(nullptr);
+    gw::reset_for_testing();
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--benchmark-texture-mip") return benchmark_texture_mip(argc, argv);
 
@@ -5727,6 +5814,7 @@ int main(int argc, char** argv) {
     test_dstorage_bounded_slicing_and_no_status_starvation();
     test_dstorage_burst_workers_budget_and_fast_retire();
     test_dstorage_overlapping_batches_busy_time_accuracy();
+    test_dstorage_batched_read_into_moved_window_slot();
     test_game_input_readings();
     test_game_input_devices();
     test_game_input_stable_pad();

@@ -471,6 +471,7 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "section_close_va",
         "section_report_ms",
         "wait_profile_ms",
+        "xmem_ring_start_ms",
     }
 )
 BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(

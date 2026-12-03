@@ -36,6 +36,7 @@
 #include "os/win32_loader.h"
 #include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
+#include "os/xmem_event_ring.h"
 
 namespace playgta6::os::scarlett::guest_api {
 
@@ -241,6 +242,7 @@ struct Counters {
     std::atomic<uint64_t> physical_page_requests{0};
     std::atomic<uint64_t> bcpack_requests{0};  // all BCPack requests (option bits 1-4)
     std::atomic<uint64_t> bcpack_decoded{0};   // ... of which unpacked into their destination
+    std::atomic<uint64_t> stale_window_writes{0};  // direct writes the window no longer showed (#2419)
 
     std::atomic<uint32_t> worker_threads{1};
     std::atomic<uint32_t> burst_worker_limit{kDefaultBurstWorkerLimit};
@@ -258,6 +260,40 @@ struct Counters {
 Counters& counters() {
     static Counters c;
     return c;
+}
+
+// How a delivery wrote its destination (xmem_ring DsBegin / DsEnd `d`).
+enum DirectWrite : uint64_t {
+    kDirectRead = 1,     // a plain read straight into the destination (WritePin held)
+    kBatchedRead = 2,    // a batched plain read straight into the destination (dstorage_file_read_batch)
+    kInflated = 3,       // decompressed straight into the destination (WritePin held)
+    kCopied = 4,         // copied slot by slot (write_guest)
+};
+
+// #2419: a delivery wrote `len` bytes straight into `host`, the memory the window showed for guest
+// VA `va` when it started. Whether the window still shows that memory there: if the slots were
+// remapped or a run relocation (O29) moved them meanwhile, the bytes landed where the title no
+// longer looks.
+void note_direct_window_write(uint64_t va, const uint8_t* host, size_t len, uint64_t how) {
+    if (host == nullptr || len == 0 || !guest_window::translated(va)) {
+        return;
+    }
+    xmem_ring::record(xmem_ring::Kind::DsEnd, va, reinterpret_cast<uintptr_t>(host), len, how, va, len);
+    for (uint64_t off = 0; off < len;) {
+        const auto* now = static_cast<const uint8_t*>(guest_window::translate(va + off));
+        if (now != host + off) {
+            const uint64_t n = counters().stale_window_writes.fetch_add(1, std::memory_order_relaxed) + 1;
+            xmem_ring::record(xmem_ring::Kind::DsStale, va + off, reinterpret_cast<uintptr_t>(host + off), len - off,
+                              reinterpret_cast<uintptr_t>(now), va + off, len - off);
+            if ((n & (n - 1)) == 0) {
+                diag("XCRDAPI: a delivery into window VA " + hex64(va + off) + " (" + std::to_string(len - off) +
+                     " bytes, mode " + std::to_string(how) +
+                     ") wrote memory the window no longer shows there (" + std::to_string(n) + " so far, #2419)");
+            }
+            return;
+        }
+        off += guest_window::kSlotBytes - ((va + off) & (guest_window::kSlotBytes - 1));
+    }
 }
 
 bool httpfs_coalescing_active() noexcept {
@@ -2783,7 +2819,10 @@ bool DStorageQueue::run_batch(HostReader& reader) {
 // DestinationIsPhysicalPages the physical pages listed by the guest array at `destination`.
 HResult DStorageQueue::write_destination(const DStorageRequest& r, const uint8_t* data, size_t len) {
     if (!parse_dstorage_options(r.options).physical_pages) {
-        return com::write_guest(r.destination, data, len) ? kOk : com::E_INVALIDARG_HR;
+        xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, 0, len, kCopied, r.destination, len);
+        const bool ok = com::write_guest(r.destination, data, len);
+        xmem_ring::record(xmem_ring::Kind::DsEnd, r.destination, 0, len, kCopied, r.destination, len);
+        return ok ? kOk : com::E_INVALIDARG_HR;
     }
     const uint64_t array = r.destination;
     auto entry_at = [array](size_t i, uint64_t* entry) { return com::read_guest(array + i * 8, entry, 8); };
@@ -2844,6 +2883,9 @@ HResult DStorageQueue::deliver(const Item& item,
         out = static_cast<uint8_t*>(com::guest_to_host(r.destination, expected));
         if (out == nullptr) {
             window_pin.release();
+        } else {
+            xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, reinterpret_cast<uintptr_t>(out), expected,
+                              kInflated, r.destination, expected);
         }
     }
     const bool used_scratch = (out == nullptr);
@@ -2882,6 +2924,7 @@ HResult DStorageQueue::deliver(const Item& item,
         }
     } else {
         guest_window::mark_written(r.destination, expected);  // O37: inflated in place
+        note_direct_window_write(r.destination, out, expected, kInflated);
     }
     counters().decompressed_requests.fetch_add(1, std::memory_order_relaxed);
     counters().bytes_delivered.fetch_add(expected, std::memory_order_relaxed);
@@ -3132,9 +3175,12 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
 
         // A read already issued by a batched group (see run_span_group): its result, and where it
         // landed (the request's direct destination, or one of the worker's batch staging buffers).
+        // `pin` holds a direct destination's window slots from the lookup until the request is
+        // delivered, so no run relocation (O29) moves them in between (#2419).
         struct PreRead {
             HResult hr = kOk;
             const uint8_t* data = nullptr;
+            guest_window::WritePin pin;
         };
 
         auto read_single = [&](HostReader& worker_reader, size_t i, const PreRead* pre = nullptr) -> HResult {
@@ -3148,13 +3194,21 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                     window_pin = guest_window::WritePin(r.destination, r.source_size);
                 }
                 void* direct = com::guest_to_host(r.destination, r.source_size);
-                if (direct != nullptr) {
+                // #2419: a batched read that landed anywhere but where the window shows the
+                // destination now (staging, or a frame the slot no longer shows) is delivered below.
+                if (direct != nullptr && (pre == nullptr || pre->data == direct)) {
+                    if (pre == nullptr) {
+                        xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, reinterpret_cast<uintptr_t>(direct),
+                                          r.source_size, kDirectRead, r.destination, r.source_size);
+                    }
                     const HResult hr = pre != nullptr
                                            ? pre->hr
                                            : read_range_maybe_parallel(worker_reader, item.file->host(),
                                                                        r.source_offset, static_cast<uint8_t*>(direct),
                                                                        r.source_size);
                     guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
+                    note_direct_window_write(r.destination, static_cast<const uint8_t*>(direct), r.source_size,
+                                             pre != nullptr ? kBatchedRead : kDirectRead);
                     if (gdk::succeeded(hr)) {
                         counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
                     }
@@ -3253,7 +3307,14 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                 if (single) {
                     const DStorageOptions opts = parse_dstorage_options(r.options);
                     if (!opts.compressed() && !opts.physical_pages) {
+                        if (guest_window::translated(r.destination)) {
+                            pre[k - first].pin = guest_window::WritePin(r.destination, r.source_size);
+                        }
                         dst = static_cast<uint8_t*>(com::guest_to_host(r.destination, r.source_size));
+                        if (dst != nullptr) {
+                            xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, reinterpret_cast<uintptr_t>(dst),
+                                              r.source_size, kBatchedRead, r.destination, r.source_size);
+                        }
                     }
                 }
                 UninitByteBuffer& buf = worker_reader.batch_staging[k - first];
