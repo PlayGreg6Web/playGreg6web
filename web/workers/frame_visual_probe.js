@@ -16,12 +16,12 @@
   const GPU_MAP_MODE_READ = 0x0001;
   const WEBGPU_BYTES_PER_ROW_ALIGN = 256;
   const MAX_UNIQUE_UINT_SAMPLES = 256;
-  const MAX_RECORDED_PASSES = 512;
+  const MAX_RECORDED_PASSES = 2048;
   const MAX_COLOR_TARGETS_PER_PASS = 16;
   const EMPTY_ARRAY = Object.freeze([]);
   const RESOLVED_EMPTY = Promise.resolve(EMPTY_ARRAY);
   const DEFAULT_HEAVY_FRAMES = Object.freeze([1, 10, 30, 55, 80]);
-  const DEFAULT_MAX_READBACK_BYTES = 128 * 1024 * 1024;
+  const DEFAULT_MAX_READBACK_BYTES = 160 * 1024 * 1024;
   const DEFAULT_CONFIG = Object.freeze({
     enabled: false,
     heavyFrames: DEFAULT_HEAVY_FRAMES,
@@ -44,9 +44,14 @@
   });
   const READABLE_FLOAT_TWIN_FORMATS = Object.freeze({ r32float: 1, r16float: 1 });
   const TIER0_EXPOSURE_FMTS = Object.freeze({ rgba32float: 1, r32float: 1, rgba16float: 1, rg32float: 1 });
-  const TIER1_HDR_FMTS = Object.freeze({ rgba16float: 1, rg11b10ufloat: 1, rgba32float: 1 });
+  const TIER1_HDR_FMTS = Object.freeze({ rgba16float: 1, rg11b10ufloat: 1, rgba32float: 1, rgb10a2unorm: 1 });
   const TIER2_DEPTH_VIS_FMTS = Object.freeze({
-    depth32float: 1, 'depth32float-stencil8': 1, depth24plus: 1, 'depth24plus-stencil8': 1, r32uint: 1, rg32uint: 1,
+    depth32float: 1, 'depth32float-stencil8': 1, depth24plus: 1, 'depth24plus-stencil8': 1,
+    r32uint: 1, rg32uint: 1, r32float: 1,
+  });
+  const TIER3_GBUFFER_FMTS = Object.freeze({
+    rgba8unorm: 1, 'rgba8unorm-srgb': 1, bgra8unorm: 1, 'bgra8unorm-srgb': 1,
+    rg16float: 1, r16float: 1,
   });
 
   function isUncopyableDepthFormat(format) {
@@ -98,10 +103,14 @@
     const h = entry.height | 0;
     if (entry.isSwapchain) return { tier: 0, subTier: 0 };
     if (w >= 1 && w <= 4 && h >= 1 && h <= 4 && TIER0_EXPOSURE_FMTS[fmt]) return { tier: 0, subTier: 1 };
-    if ((fmt === 'bgra8unorm' || fmt === 'rgba8unorm') && w >= 1280 && h >= 720) return { tier: 0, subTier: 2 };
+    if (w > 1920 || h > 1080) return { tier: 4, subTier: 0 };
     if (TIER1_HDR_FMTS[fmt] && w >= 240 && h >= 135) return { tier: 1, subTier: 0 };
-    if ((TIER2_DEPTH_VIS_FMTS[fmt] || fmt.indexOf('depth24plus') === 0) && w >= 640 && h >= 360) return { tier: 2, subTier: 0 };
-    if (w >= 640 && h >= 360 && !isCompressedFormat(fmt)) return { tier: 3, subTier: 0 };
+    if ((TIER2_DEPTH_VIS_FMTS[fmt] || fmt.indexOf('depth24plus') === 0 || entry.floatTwinTexture) && w >= 640 && h >= 360) {
+      return { tier: 2, subTier: 0 };
+    }
+    if (w >= 640 && h >= 360 && !isCompressedFormat(fmt)) {
+      return { tier: 3, subTier: TIER3_GBUFFER_FMTS[fmt] ? 0 : 1 };
+    }
     return { tier: 4, subTier: 0 };
   }
 
@@ -660,7 +669,7 @@
   }
 
   const exportedApi = Object.freeze({
-    DEFAULT_CONFIG, DEFAULT_MAX_READBACK_BYTES, alignBytesPerRow, bytesPerPixelForFormat,
+    DEFAULT_CONFIG, DEFAULT_MAX_READBACK_BYTES, MAX_RECORDED_PASSES, alignBytesPerRow, bytesPerPixelForFormat,
     isUncopyableDepthFormat, decodeHalfFloat, decodeUnsignedSmallFloat,
     classifyTextureTier, selectProbeTextures, summarizeTextureBytes, sanitizePassSummary,
     captureFrameTextures, createFrameVisualProbe,

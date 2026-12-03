@@ -961,3 +961,146 @@ test('default visualProbe thresholds skip 2D menu frames (23 draws, 3 passes) an
     }
   });
 });
+
+test('early pendingAsyncPipelineSkips in wgpu_pass_present_flush_ops.js and render_state_packets.js increment _visualProbePass.drawCount and skippedCount with pending shader hashes', async () => {
+  const harness = createMockWebGpuHarness();
+  const logs = [];
+
+  await withMockNavigatorGpu(harness.mockGpu, async () => {
+    const handler = createWgpuWorkerHandler({
+      postMessage() {},
+      enableSwapchain: false,
+      enablePrewarmBridge: false,
+      requireNonBlackFrame: false,
+      logger: {
+        log: (line) => logs.push(line),
+        info() {},
+        warn() {},
+        error() {},
+      },
+    });
+    await handler.handleMessage({
+      init: true,
+      canvas: harness.offscreenCanvas,
+      width: 16,
+      height: 16,
+      requireNonBlackFrame: false,
+      visualProbe: true,
+      visualProbeOptions: {
+        heavyFrames: [1],
+        minDrawsForHeavy: 2,
+        minPassesForHeavy: 1,
+        maxTexturesPerCapture: 4,
+        maxReadbackBytes: 1024 * 1024,
+        logFn: (line) => logs.push(line),
+      },
+    });
+
+    const proc = handler.processor;
+    const { hdr298 } = attachSceneTextures(proc, harness.payloadByTex);
+    const rsExt = proc._getRenderStateExtension();
+
+    // Register shader modules for pending HDR/Bloom/Tonemap pipelines (no live pipeline or _pipelineMeta yet).
+    proc.shaderModules.set(701, { resolvedHash: '0x00000000aaaa0701' });
+    proc.shaderModules.set(702, { resolvedHash: '0x00000000bbbb0702' });
+    proc.shaderModules.set(703, { resolvedHash: '0x00000000cccc0703' });
+
+    // Case 1: Pending async render pipeline filtered early in render_state_packets._preparePassCommandsForFlush()
+    // before flushPresent() runs executePresentRenderDraw.
+    const PENDING_RENDER_PIPE_ID = 501;
+    assert.ok(rsExt && rsExt.pendingAsyncRenderPipelines instanceof Map);
+    rsExt.pendingAsyncRenderPipelines.set(PENDING_RENDER_PIPE_ID, {
+      shaderIdA: 701,
+      shaderIdB: 702,
+      _rawShaderIdA: 701,
+      _rawShaderIdB: 702,
+      _pinned: false,
+    });
+
+    // Case 2: Pending async compute pipeline hitting early pendingAsyncPipelineSkips++ in wgpu_pass_present_flush_ops.js
+    // (lines 428-433 / 521-526) while a _visualProbePass is active.
+    const PENDING_COMPUTE_PIPE_ID = 602;
+    proc._pendingRangedPipelines.set(PENDING_COMPUTE_PIPE_ID, {
+      id: PENDING_COMPUTE_PIPE_ID,
+      kind: 'compute2',
+      opcode: 0,
+      shaderIds: [703],
+    });
+
+    const begin = createPacketBuilder();
+    begin.push(OPCODES.BEGIN_FRAME, 0);
+    proc.executeCommandBuffer(begin.finish());
+
+    // Pass 0: HDR 298 pass with 2 draws against pending async render pipeline 501.
+    const hdrDesc = {
+      colorAttachments: [
+        { view: hdr298.createView(), textureId: 298, loadOp: 'clear', storeOp: 'store' },
+      ],
+    };
+    proc._passCommands.push({
+      type: 'renderState',
+      run(ctl) {
+        ctl.beginRenderPass(hdrDesc);
+      },
+    });
+    const hdrDraws = createPacketBuilder();
+    hdrDraws.push(OPCODES.SET_PIPELINE, 4, (dv, o) => dv.setUint32(o, PENDING_RENDER_PIPE_ID, true));
+    hdrDraws.push(OPCODES.DRAW, 16, (dv, o) => {
+      dv.setUint32(o, 3, true);
+      dv.setUint32(o + 4, 1, true);
+    });
+    hdrDraws.push(OPCODES.DRAW, 16, (dv, o) => {
+      dv.setUint32(o, 3, true);
+      dv.setUint32(o + 4, 1, true);
+    });
+    proc.executeCommandBuffer(hdrDraws.finish());
+
+    // Pass 1: Direct early pendingAsyncPipelineSkips in wgpu_pass_present_flush_ops.js (dispatchCompute with pending pipeline).
+    proc._passCommands.push({
+      type: 'renderState',
+      run(ctl) {
+        ctl.beginRenderPass(hdrDesc);
+      },
+    });
+    proc._passCommands.push({
+      type: 'renderState',
+      run() {
+        proc._presentState.activeComputePipelineId = PENDING_COMPUTE_PIPE_ID;
+      },
+    });
+    proc._passCommands.push({
+      type: 'dispatchCompute',
+      workgroupX: 1,
+      workgroupY: 1,
+      workgroupZ: 1,
+    });
+
+    const present = createPacketBuilder();
+    present.push(OPCODES.PRESENT, 0);
+    proc.executeCommandBuffer(present.finish());
+
+    assert.ok(proc._lastVisualProbeCapturePromise, 'heavy skipped frame should still capture via visualProbe');
+    await proc._lastVisualProbeCapturePromise;
+
+    const drawsLog = logs.find((l) => typeof l === 'string' && l.startsWith('[visual_probe_draws] '));
+    assert.ok(drawsLog, 'must emit [visual_probe_draws] log for skipped passes');
+    const drawsJson = JSON.parse(drawsLog.slice('[visual_probe_draws] '.length));
+    assert.equal(drawsJson.passCount, 2);
+    assert.equal(drawsJson.totalDraws, 3);
+    assert.equal(drawsJson.totalDrawn, 0);
+    assert.equal(drawsJson.totalSkipped, 3);
+
+    const p0 = drawsJson.passes[0];
+    assert.equal(p0.drawCount, 2);
+    assert.equal(p0.drawnCount, 0);
+    assert.equal(p0.skippedCount, 2);
+    assert.equal(p0.vertexShaderHash, '0x00000000aaaa0701');
+    assert.equal(p0.fragmentShaderHash, '0x00000000bbbb0702');
+
+    const p1 = drawsJson.passes[1];
+    assert.equal(p1.drawCount, 1);
+    assert.equal(p1.drawnCount, 0);
+    assert.equal(p1.skippedCount, 1);
+    assert.equal(p1.vertexShaderHash, '0x00000000cccc0703');
+  });
+});

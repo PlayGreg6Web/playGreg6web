@@ -76,8 +76,9 @@ test('configuration defaults and heavy-frame gating trigger on configured frames
   assert.equal(probeMod.DEFAULT_CONFIG.minDrawsForHeavy, 100);
   assert.equal(probeMod.DEFAULT_CONFIG.minPassesForHeavy, 10);
   assert.equal(probeMod.DEFAULT_CONFIG.maxTexturesPerCapture, 32);
-  assert.equal(probeMod.DEFAULT_MAX_READBACK_BYTES, 128 * 1024 * 1024);
-  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 128 * 1024 * 1024);
+  assert.equal(probeMod.DEFAULT_MAX_READBACK_BYTES, 160 * 1024 * 1024);
+  assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 160 * 1024 * 1024);
+  assert.ok(probeMod.MAX_RECORDED_PASSES >= 2048);
 
   const probe = probeMod.createFrameVisualProbe({
     enabled: true,
@@ -195,16 +196,16 @@ test('selectProbeTextures ranks Tier 0..3 targets ahead of generic and compresse
     'swapchain',     // Tier 0 (isSwapchain)
     'exposure_2x2',  // Tier 0 (auto-exposure 4 px)
     'exposure_1x1',  // Tier 0 (auto-exposure 1 px)
-    'present_like',  // Tier 0 (rgba8unorm >= 1280x720)
-    'hdr_main',      // Tier 1 (1920x1080)
-    'hdr_bloom',     // Tier 1 (640x360)
+    'hdr_main',      // Tier 1 (1920x1080 rgba16float)
+    'gbuf_small',    // Tier 1 (640x360 rgb10a2unorm, id 'gbuf_small' < 'hdr_bloom')
+    'hdr_bloom',     // Tier 1 (640x360 rg11b10ufloat)
     'depth_d24',     // Tier 2 (1920x1080, id 'depth_d24' < 'depth_d32')
     'depth_d32',     // Tier 2 (1920x1080)
     'vis_r32u',      // Tier 2 (1280x720)
-    'gbuf_large',    // Tier 3 (1280x720)
-    'gbuf_small',    // Tier 3 (640x360)
+    'present_like',  // Tier 3 (1920x1080 rgba8unorm non-swapchain)
+    'gbuf_large',    // Tier 3 (1280x720 rgba8unorm-srgb)
   ]);
-  assert.deepEqual(tiers, [0, 0, 0, 0, 1, 1, 2, 2, 2, 3, 3]);
+  assert.deepEqual(tiers, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3]);
 
   // Also accepts Map iterables directly without mutating originals.
   const texMap = new Map([
@@ -214,6 +215,118 @@ test('selectProbeTextures ranks Tier 0..3 targets ahead of generic and compresse
   const fromMap = probeMod.selectProbeTextures(texMap, 2);
   assert.deepEqual(fromMap.map((t) => t.id), [2, 5]);
   assert.equal(texMap.get(2).tier, undefined);
+});
+
+test('4K/2K rgba8unorm atlases are Tier 4 and ranked strictly after swapchain, exposure, HDR, depth twin, visbuffer, and G-buffer', async () => {
+  const texTwin305 = { label: 'depth_305_r32f_twin', format: 'r32float', usage: 0x15 };
+  const candidates = [
+    // Giant UI/atlas textures that previously starved Tier 1..3 under a 128 MiB budget:
+    { id: 'atlas_4k', format: 'rgba8unorm', width: 4096, height: 4096, usage: 0x05, texture: { label: 'atlas_4k' } },
+    { id: 'ui_4k', format: 'rgba8unorm', width: 3840, height: 2160, usage: 0x05, texture: { label: 'ui_4k' } },
+    { id: 'atlas_2k', format: 'rgba8unorm', width: 2048, height: 2048, usage: 0x05, texture: { label: 'atlas_2k' } },
+    { id: 'atlas_tall', format: 'rgba8unorm', width: 1280, height: 2560, usage: 0x05, texture: { label: 'atlas_tall' } },
+    // Key 3D frame targets:
+    { id: 'gbuf_1280', format: 'rgba8unorm', width: 1280, height: 720, usage: 0x05, texture: { label: 'gbuf_1280' } },
+    { id: 'vis_1280', format: 'r32uint', width: 1280, height: 720, usage: 0x05, texture: { label: 'vis_1280' } },
+    {
+      id: 'depth_305',
+      format: 'depth32float',
+      width: 1280,
+      height: 720,
+      usage: 0x15,
+      texture: { label: 'depth_305' },
+      floatTwinTexture: texTwin305,
+    },
+    { id: 'hdr_298', format: 'rgba16float', width: 1280, height: 720, usage: 0x05, texture: { label: 'hdr_298' } },
+    { id: 'exposure_1x1', format: 'r32float', width: 1, height: 1, usage: 0x05, texture: { label: 'exposure_1x1' } },
+    { id: 'swapchain', format: 'bgra8unorm', width: 1280, height: 720, isSwapchain: true, usage: 0x11, texture: { label: 'swapchain' } },
+  ];
+
+  const selected = probeMod.selectProbeTextures(candidates, 20);
+  const byId = new Map(selected.map((t, idx) => [t.id, { idx, tier: t.tier }]));
+
+  assert.equal(byId.get('swapchain').tier, 0);
+  assert.equal(byId.get('exposure_1x1').tier, 0);
+  assert.equal(byId.get('hdr_298').tier, 1);
+  assert.equal(byId.get('depth_305').tier, 2);
+  assert.equal(byId.get('vis_1280').tier, 2);
+  assert.equal(byId.get('gbuf_1280').tier, 3);
+
+  for (const giantId of ['atlas_4k', 'ui_4k', 'atlas_2k', 'atlas_tall']) {
+    assert.equal(byId.get(giantId).tier, 4, `${giantId} must be Tier 4`);
+    for (const keyId of ['swapchain', 'exposure_1x1', 'hdr_298', 'depth_305', 'vis_1280', 'gbuf_1280']) {
+      assert.ok(
+        byId.get(keyId).idx < byId.get(giantId).idx,
+        `${keyId} (idx ${byId.get(keyId).idx}) must rank strictly before ${giantId} (idx ${byId.get(giantId).idx})`
+      );
+    }
+  }
+
+  // Verify under a 24 MiB budget, all 6 key 3D targets (swapchain + exposure + HDR + depth twin + visbuffer + G-buffer)
+  // are captured while the 4K/2K atlases are excluded cleanly instead of starving Tier 1..3.
+  const copiedIds = [];
+  const mockDevice = {
+    pushErrorScope() {},
+    popErrorScope() { return Promise.resolve(null); },
+    createBuffer(desc) {
+      return {
+        desc,
+        mapAsync() { return Promise.resolve(); },
+        getMappedRange(_off, size) { return new ArrayBuffer(size || desc.size); },
+        unmap() {},
+        destroy() {},
+      };
+    },
+    createCommandEncoder(desc) {
+      return {
+        copyTextureToBuffer() { copiedIds.push(desc && desc.label); },
+        finish() { return {}; },
+      };
+    },
+    queue: { submit() {} },
+  };
+  const results = await probeMod.captureFrameTextures(mockDevice, candidates, {
+    maxReadbackBytes: 24 * 1024 * 1024,
+    logFn() {},
+  });
+  const capturedIds = results.map((r) => r.id);
+  for (const keyId of ['swapchain', 'exposure_1x1', 'hdr_298', 'depth_305', 'vis_1280', 'gbuf_1280']) {
+    assert.ok(capturedIds.includes(keyId), `${keyId} must be captured and never starved by giant atlases`);
+  }
+  assert.equal(capturedIds.includes('atlas_4k'), false);
+  assert.equal(capturedIds.includes('ui_4k'), false);
+});
+
+test('MAX_RECORDED_PASSES >= 2048 retains passes past index 512', () => {
+  assert.ok(probeMod.MAX_RECORDED_PASSES >= 2048);
+  const probe = probeMod.createFrameVisualProbe({
+    enabled: true,
+    heavyFrames: [1],
+    minDrawsForHeavy: 1,
+    minPassesForHeavy: 1,
+  });
+  assert.equal(probe.beginFrame(9808, 1200, 700), true);
+
+  const totalToRecord = 700;
+  for (let i = 0; i < totalToRecord; i++) {
+    assert.equal(
+      probe.recordPassSummary({ passIdx: i, drawCount: 1, drawnCount: 1, skippedCount: 0 }),
+      true,
+      `pass ${i} must be recorded`
+    );
+  }
+  const summaries = probe.getPassSummaries();
+  assert.equal(summaries.length, totalToRecord);
+  assert.equal(summaries[511].passIdx, 511);
+  assert.equal(summaries[512].passIdx, 512);
+  assert.equal(summaries[699].passIdx, 699);
+
+  // Fill all the way to MAX_RECORDED_PASSES and verify hard cap holds cleanly.
+  for (let i = totalToRecord; i < probeMod.MAX_RECORDED_PASSES; i++) {
+    assert.equal(probe.recordPassSummary({ passIdx: i, drawCount: 1, drawnCount: 1 }), true);
+  }
+  assert.equal(probe.getPassSummaries().length, probeMod.MAX_RECORDED_PASSES);
+  assert.equal(probe.recordPassSummary({ passIdx: probeMod.MAX_RECORDED_PASSES, drawCount: 1 }), false);
 });
 
 test('alignBytesPerRow and bytesPerPixelForFormat handle valid and unsupported formats cleanly', () => {

@@ -428,6 +428,9 @@
               if (processor.isAsyncPipelinePending(activeComputeId)) {
                 this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
                 processor._pendingAsyncPipelineSkips += 1;
+                if (visualProbe && this._visualProbePass) {
+                  this._recordVisualProbeEarlySkip(processor, activeComputeId);
+                }
                 break;
               }
               processor._recordOpValidationError(
@@ -508,6 +511,9 @@
               true
             );
             if (!buffer) {
+              if (visualProbe && this._visualProbePass) {
+                this._recordVisualProbeEarlySkip(processor, ps.activePipelineId);
+              }
               break;
             }
             processor._executePresentRenderDraw(opName, cmd, indexed, buffer);
@@ -519,6 +525,9 @@
               if (processor.isAsyncPipelinePending(activeComputeId)) {
                 this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
                 processor._pendingAsyncPipelineSkips += 1;
+                if (visualProbe && this._visualProbePass) {
+                  this._recordVisualProbeEarlySkip(processor, activeComputeId);
+                }
                 break;
               }
               processor._recordOpValidationError(
@@ -611,6 +620,12 @@
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchIndirect', err);
+            }
+            break;
+          }
+          case 'visualProbePendingSkip': {
+            if (visualProbe && this._visualProbePass) {
+              this._recordVisualProbeEarlySkip(processor, cmd.pipelineId);
             }
             break;
           }
@@ -1218,6 +1233,16 @@
 
       processor._resetFrameState();
       processor._pumpPrewarmBridge();
+    };
+
+    TargetProto._recordVisualProbeEarlySkip = function _recordVisualProbeEarlySkip(processor, pipelineId) {
+      if (!this._visualProbePass) return;
+      if (typeof this._recordVisualProbeDrawOutcome === 'function') {
+        this._recordVisualProbeDrawOutcome(processor, false, pipelineId);
+        return;
+      }
+      this._visualProbePass.drawCount += 1;
+      this._visualProbePass.skippedCount += 1;
     };
 
     TargetProto._emitVisualProbeFrame = function _emitVisualProbeFrame(

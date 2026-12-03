@@ -2779,6 +2779,9 @@ class RenderStatePackets {
     let activeComputePending = false;
     let overLimitRenderGroup0 = false;
     let overLimitComputeGroup0 = false;
+    const visualProbeEnabled = Boolean(
+      this.processor && this.processor._visualProbe && this.processor._visualProbe.enabled
+    );
 
     // Zero-alloc pass-command filtering:
     // - Clean frames: writeIdx === i, zero writes, zero allocations.
@@ -3378,6 +3381,14 @@ class RenderStatePackets {
         activeComputePending = false;
         if (activeRenderPending) {
           this.telemetry.pendingAsyncPipelineSkips += 1;
+          if (visualProbeEnabled) {
+            const skipMarker = { type: 'visualProbePendingSkip', pipelineId: activeRenderPipelineId };
+            if (scratchOut !== null) scratchOut.push(skipMarker);
+            else {
+              cmds[writeIdx] = skipMarker;
+              writeIdx += 1;
+            }
+          }
           continue;
         }
         if (

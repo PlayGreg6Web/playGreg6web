@@ -1295,7 +1295,11 @@
       };
     };
 
-    TargetProto._recordVisualProbeDrawOutcome = function _recordVisualProbeDrawOutcome(processor, wasDrawn) {
+    TargetProto._recordVisualProbeDrawOutcome = function _recordVisualProbeDrawOutcome(
+      processor,
+      wasDrawn,
+      pipelineIdOverride = null
+    ) {
       const rec = this._visualProbePass;
       if (!rec) return;
       rec.drawCount += 1;
@@ -1320,44 +1324,88 @@
         }
       }
 
-      const activePipelineId = ps ? ps.activePipelineId : null;
+      const activePipelineId =
+        pipelineIdOverride !== undefined && pipelineIdOverride !== null
+          ? pipelineIdOverride
+          : ps
+            ? ps.activePipelineId
+            : null;
+      if (activePipelineId === null) {
+        if (wasDrawn) rec._hasDrawnPipeline = true;
+        return;
+      }
       const pipeMeta =
-        activePipelineId !== null
-          ? ps.activePipelineMeta || (processor._pipelineMeta ? processor._pipelineMeta.get(activePipelineId) || null : null)
+        (ps && ps.activePipelineId === activePipelineId ? ps.activePipelineMeta : null) ||
+        (processor._pipelineMeta ? processor._pipelineMeta.get(activePipelineId) || null : null);
+      const asyncEntry =
+        processor.asyncPipelineCache && processor.asyncPipelineCache._entries
+          ? processor.asyncPipelineCache._entries.get(activePipelineId) || null
           : null;
-      if (!pipeMeta) return;
-      const tpl = pipeMeta.descriptorTemplate || null;
-      const prim = (tpl && tpl.primitive) || pipeMeta.primitive || null;
-      const ds = (tpl && tpl.depthStencil) || pipeMeta.depthStencil || null;
+      const pendingDesc =
+        asyncEntry && asyncEntry.job && asyncEntry.job.descriptor
+          ? asyncEntry.job.descriptor
+          : asyncEntry && asyncEntry.descriptor
+            ? asyncEntry.descriptor
+            : null;
+      const tpl = (pipeMeta && pipeMeta.descriptorTemplate) || pendingDesc || null;
+      const prim = (tpl && tpl.primitive) || (pipeMeta && pipeMeta.primitive) || null;
+      const ds = (tpl && tpl.depthStencil) || (pipeMeta && pipeMeta.depthStencil) || null;
       const topology =
         (prim && typeof prim.topology === 'string' ? prim.topology : null) ||
-        (typeof pipeMeta.topology === 'string' ? pipeMeta.topology : null);
+        (pipeMeta && typeof pipeMeta.topology === 'string' ? pipeMeta.topology : null);
       const cullMode =
         (prim && typeof prim.cullMode === 'string' ? prim.cullMode : null) ||
-        (typeof pipeMeta.cullMode === 'string' ? pipeMeta.cullMode : null) ||
-        (prim || pipeMeta.isV2 === false ? 'none' : null);
+        (pipeMeta && typeof pipeMeta.cullMode === 'string' ? pipeMeta.cullMode : null) ||
+        (prim || (pipeMeta && pipeMeta.isV2 === false) ? 'none' : null);
       const depthCompare =
         (ds && typeof ds.depthCompare === 'string' ? ds.depthCompare : null) ||
-        (typeof pipeMeta.depthCompare === 'string' ? pipeMeta.depthCompare : null);
+        (pipeMeta && typeof pipeMeta.depthCompare === 'string' ? pipeMeta.depthCompare : null);
       const depthWriteEnabled =
         ds && typeof ds.depthWriteEnabled === 'boolean'
           ? ds.depthWriteEnabled
-          : typeof pipeMeta.depthWriteEnabled === 'boolean'
+          : pipeMeta && typeof pipeMeta.depthWriteEnabled === 'boolean'
             ? pipeMeta.depthWriteEnabled
             : null;
       const shaderModules = processor.shaderModules || null;
+      const hashFromMod = (m) =>
+        !m ? null : (m.__pg6Shader && m.__pg6Shader.hash) || m.resolvedHash || m.requestedHash || m.hashHex || null;
+      const hashFromId = (sid) => (sid && shaderModules ? hashFromMod(shaderModules.get(sid) || null) : null);
+      let vsHash = (pipeMeta && (pipeMeta.vertexShaderHash || pipeMeta.vsHash)) || null;
+      let fsHash = (pipeMeta && (pipeMeta.fragmentShaderHash || pipeMeta.fsHash)) || null;
+      if (!vsHash && pipeMeta && pipeMeta.vsShaderId) vsHash = hashFromId(pipeMeta.vsShaderId);
+      if (!fsHash && pipeMeta && pipeMeta.fsShaderId) fsHash = hashFromId(pipeMeta.fsShaderId);
+      if ((!vsHash || !fsHash) && rsExt) {
+        const pendingTok =
+          (rsExt.pendingAsyncRenderPipelines && rsExt.pendingAsyncRenderPipelines.get(activePipelineId)) ||
+          (rsExt.pendingAsyncComputePipelines && rsExt.pendingAsyncComputePipelines.get(activePipelineId)) ||
+          null;
+        if (pendingTok) {
+          if (!vsHash) vsHash = hashFromId(pendingTok.shaderIdA || pendingTok._rawShaderIdA || 0);
+          if (!fsHash) fsHash = hashFromId(pendingTok.shaderIdB || pendingTok._rawShaderIdB || 0);
+        }
+      }
+      if ((!vsHash || !fsHash) && processor._pendingRangedPipelines) {
+        const rangedRec = processor._pendingRangedPipelines.get(activePipelineId) || null;
+        if (rangedRec && Array.isArray(rangedRec.shaderIds)) {
+          if (!vsHash && rangedRec.shaderIds[0]) vsHash = hashFromId(rangedRec.shaderIds[0]);
+          if (!fsHash && rangedRec.shaderIds[1]) fsHash = hashFromId(rangedRec.shaderIds[1]);
+        }
+      }
+      if ((!vsHash || !fsHash) && pendingDesc) {
+        if (!vsHash) {
+          vsHash =
+            pendingDesc.vertexShaderHash || pendingDesc.vsHash ||
+            hashFromMod(pendingDesc.vertex && pendingDesc.vertex.module) ||
+            hashFromMod(pendingDesc.compute && pendingDesc.compute.module);
+        }
+        if (!fsHash) {
+          fsHash =
+            pendingDesc.fragmentShaderHash || pendingDesc.fsHash ||
+            hashFromMod(pendingDesc.fragment && pendingDesc.fragment.module);
+        }
+      }
       const diagTracker = processor._diagnosticsTracker || null;
-      let vsHash = pipeMeta.vertexShaderHash || pipeMeta.vsHash || null;
-      let fsHash = pipeMeta.fragmentShaderHash || pipeMeta.fsHash || null;
-      if (!vsHash && shaderModules && pipeMeta.vsShaderId) {
-        const vsMod = shaderModules.get(pipeMeta.vsShaderId) || null;
-        if (vsMod) vsHash = vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex || null;
-      }
-      if (!fsHash && shaderModules && pipeMeta.fsShaderId) {
-        const fsMod = shaderModules.get(pipeMeta.fsShaderId) || null;
-        if (fsMod) fsHash = fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex || null;
-      }
-      if ((!vsHash || !fsHash) && diagTracker && diagTracker._renderPipelines && activePipelineId !== null) {
+      if ((!vsHash || !fsHash) && diagTracker && diagTracker._renderPipelines) {
         const diagRec = diagTracker._renderPipelines.get(activePipelineId) || null;
         if (diagRec) {
           if (!vsHash && diagRec.vsHash) vsHash = diagRec.vsHash;

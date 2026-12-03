@@ -961,6 +961,16 @@
                   }
                   break;
                 }
+                case 'visualProbePendingSkip':
+                  if (
+                    ((this._visualProbe && this._visualProbe.enabled) ||
+                      (processor._visualProbe && processor._visualProbe.enabled)) &&
+                    this._visualProbePass &&
+                    typeof this._recordVisualProbeEarlySkip === 'function'
+                  ) {
+                    this._recordVisualProbeEarlySkip(processor, cmd.pipelineId);
+                  }
+                  break;
                 default:
                   if (typeof cmd.run === 'function') {
                     const meta = cmd._wgpuMeta || null;
