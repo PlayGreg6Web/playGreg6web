@@ -1105,9 +1105,10 @@ private:
     void attach_bridge(CommandListBridge* bridge);
     void detach_bridge(CommandListBridge* bridge);
     void notify_bridges_invalidated(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids);
-    // unregister_resource without the invalidation pass: appends what the pass must drop.
-    void unregister_resource_quiet(uint32_t resource_id, std::vector<uint32_t>* invalidated_resources,
-                                   std::vector<uint32_t>* invalidated_views);
+    // unregister_resources without the invalidation pass: appends what the pass must drop.
+    void unregister_resources_quiet(std::span<const uint32_t> resource_ids,
+                                    std::vector<uint32_t>* invalidated_resources,
+                                    std::vector<uint32_t>* invalidated_views);
     size_t flush_deferred_destroys_impl(CommandEncoder& encoder, bool respect_unexecuted);
 
 public:
@@ -1324,6 +1325,7 @@ private:
     // Drops the intermediates and conversion bind groups of `resource_id` (queued for frame-safe destroy)
     // and returns the retired intermediate texture ids so cached bind groups can be invalidated too.
     std::vector<uint32_t> retire_intermediates(uint32_t resource_id);
+    std::vector<uint32_t> retire_intermediates(std::span<const uint32_t> resource_ids);  // one pass for all
 
     // Backlog 35: depth <-> colour twin copies. `twin_format` is the storage format (R32Float or
     // R32Uint), `depth_format` the depth texture's WebGPU format. The pipelines (a compute pass

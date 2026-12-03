@@ -2261,7 +2261,9 @@ void Device::note_address_texture_evicted(const AddressTextureKey& key) {
 
 void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur_frame, CommandEncoder& drop,
                                            std::vector<EvictedTextureCreate>& evicted_placed,
-                                           std::span<const uint32_t> sorted_protected_ids) {
+                                           std::span<const uint32_t> sorted_protected_ids,
+                                           std::vector<uint32_t>* address_teardown) {
+    const ScopedNs locked_time(last_reclaim_locked_ns_);
     // Parked large textures stay counted in the budget: give them back before the use nears the
     // size-cap tiers or LRU reclamation, so they never cost a live texture its top levels.
     if (const uint64_t parked_large = large_texture_pool().stats().parked_bytes; parked_large != 0) {
@@ -2484,6 +2486,16 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
             texture_budget().note_reclaim_exhausted(cur_frame);
         }
         if (!victim_ids.empty()) {
+            if (address_teardown != nullptr) {
+                // Only the placed victims need the bridge under the lock: their re-parked create and
+                // DestroyResource are committed together (commit_evicted_textures_locked).
+                victim_ids.clear();
+                for (const PlacedVictim& pv : placed_victims) {
+                    victim_ids.push_back(pv.id);
+                }
+                address_teardown->insert(address_teardown->end(), address_victim_ids.begin(),
+                                         address_victim_ids.end());
+            }
             bridge_->unregister_resources(victim_ids);
             // Placed/committed textures stay alive as guest ID3D12Resource objects: restore their
             // TextureInfo (preserving any aliased textures_by_va_ owner) now that all stale views
@@ -2497,8 +2509,10 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     }
                 }
             }
-            for (const uint32_t victim : address_victim_ids) {
-                bridge_->destroy_or_defer_resource(victim, drop);
+            if (address_teardown == nullptr) {
+                for (const uint32_t victim : address_victim_ids) {
+                    bridge_->destroy_or_defer_resource(victim, drop);
+                }
             }
             evicted_placed.reserve(evicted_placed.size() + placed_victims.size());
             for (const PlacedVictim& pv : placed_victims) {
@@ -2547,17 +2561,23 @@ bool Device::reclaim_texture_budget_after_materialize(MaterializedIds& materiali
     const uint64_t cur_frame = present_epoch();
     CommandEncoder drop;
     std::vector<EvictedTextureCreate> evicted_placed;
+    std::vector<uint32_t> address_teardown;
     bool advanced_frame = false;
     bool has_drop = false;
     {
         std::lock_guard<std::mutex> lock(address_textures_mutex_);
         advanced_frame = bridge_->advance_present_frame(presents(), drop);
-        reclaim_texture_budget_locked(/*incoming_bytes=*/0u, cur_frame, drop, evicted_placed, protected_ids);
+        reclaim_texture_budget_locked(/*incoming_bytes=*/0u, cur_frame, drop, evicted_placed, protected_ids,
+                                      &address_teardown);
         has_drop = drop.size() != 0;
         if (!evicted_placed.empty()) {
             commit_evicted_textures_locked(drop, evicted_placed);
             drop = CommandEncoder{};
         }
+    }
+    if (!address_teardown.empty()) {
+        teardown_evicted_address_textures(address_teardown, drop);
+        has_drop = has_drop || drop.size() != 0;
     }
     if (!has_drop) {
         return advanced_frame;
@@ -2653,6 +2673,12 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             : 0u;
     const uint64_t cur_frame = present_epoch();
 
+    // Declared before the lock: tears the reclaim's address victims down after the unlock (#2419).
+    struct DeferredTeardown {
+        Device& device;
+        std::vector<uint32_t> ids;
+        ~DeferredTeardown() { device.teardown_evicted_address_textures(ids); }
+    } deferred_teardown{*this, {}};
     std::lock_guard<std::mutex> lock(address_textures_mutex_);
     const auto it = address_textures_.find(key);
     if (it != address_textures_.end()) {
@@ -2671,7 +2697,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     // parked pool textures or trigger VRAM-pressure eviction of live resident textures.
     if (!defer_this) {
         std::vector<EvictedTextureCreate> evicted_placed;
-        reclaim_texture_budget_locked(chain_bytes, cur_frame, drop, evicted_placed);
+        reclaim_texture_budget_locked(chain_bytes, cur_frame, drop, evicted_placed, {}, &deferred_teardown.ids);
         if (!evicted_placed.empty()) {
             commit_evicted_textures_locked(drop, evicted_placed);
             drop = CommandEncoder{};

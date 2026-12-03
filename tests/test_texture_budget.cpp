@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -2273,6 +2274,185 @@ void test_reclaim_cost_independent_of_open_command_lists() {
     CHECK(many <= few * 3.0 + 2.0);
     CHECK(many_lookup <= few_lookup * 4.0 + 5.0);
 }
+
+// #2419: the LRU reclaim decides its victims under address_textures_mutex_ and tears the evicted
+// address textures down (bridge unregister, view / bind-group invalidation, DestroyResource) after
+// the unlock. `count` cold 64 KiB textures fill ~78% of the budget; a texture of ~20% of it crosses
+// the trigger and the reclaim evicts a share of them proportional to `count`.
+struct ReclaimTiming {
+    double locked_ms = 0.0;  // inside reclaim_texture_budget_locked (address_textures_mutex_ held)
+    double total_ms = 0.0;   // the whole ensure_address_texture, teardown after the unlock included
+    uint32_t evictions = 0;
+    uint64_t deferred = 0;
+};
+
+ReclaimTiming time_reclaim_of(uint32_t count) {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    ReclaimTiming out{};
+    {
+        dg::DeviceOptions opts{};
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        constexpr uint64_t kTexBytes = 64u << 10;  // 128x128 RGBA8
+        constexpr uint32_t kFmtRgba8 = 28u;
+        const uint64_t budget_bytes = uint64_t{count} * kTexBytes * 100u / 78u;
+        budget.set_budget_bytes(budget_bytes);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+        const uint64_t va_base = dg::Device::kFakeGpuVaBase + 0x10000000ull;
+        for (uint32_t i = 0; i < count; ++i) {
+            CHECK(device->ensure_address_texture(va_base + uint64_t{i} * 0x10000ull, kFmtRgba8, 128u, 128u, 1u, 1u,
+                                                 0u, GpuTextureDimension::Dim2D, false, false) != 0u);
+        }
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+        CHECK(device->ensure_address_texture(va_base + 0x30000000ull, kFmtRgba8, 16u, 16u, 1u, 1u, 0u,
+                                             GpuTextureDimension::Dim2D, false, false) != 0u);
+        // A square texture of ~20% of the budget crosses the trigger.
+        uint32_t side = 128u;
+        while (uint64_t{side} * 2u * side * 2u * 4u <= budget_bytes / 5u) {
+            side *= 2u;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(device->ensure_address_texture(va_base + 0x20000000ull, kFmtRgba8, side, side, 1u, 1u, 0u,
+                                             GpuTextureDimension::Dim2D, false, false) != 0u);
+        out.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out.locked_ms = static_cast<double>(device->last_reclaim_locked_ns()) / 1e6;
+        out.evictions = static_cast<uint32_t>(budget.stats().lru_evictions);
+        out.deferred = device->deferred_address_teardowns();
+    }
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
+    return out;
+}
+
+void test_reclaim_teardown_runs_after_unlock() {
+    ReclaimTiming few{};
+    ReclaimTiming many{};
+    few.total_ms = many.total_ms = 1e30;
+    for (int rep = 0; rep < 3; ++rep) {
+        const ReclaimTiming f = time_reclaim_of(200u);
+        const ReclaimTiming m = time_reclaim_of(1600u);
+        if (f.total_ms < few.total_ms) {
+            few = f;
+        }
+        if (m.total_ms < many.total_ms) {
+            many = m;
+        }
+    }
+    std::printf("reclaim of 200 textures: %u evicted, %.3f ms locked / %.3f ms total; "
+                "1600 textures: %u evicted, %.3f ms locked / %.3f ms total\n",
+                few.evictions, few.locked_ms, few.total_ms, many.evictions, many.locked_ms, many.total_ms);
+    CHECK(few.evictions > 0u && many.evictions > few.evictions * 4u);
+    // Every evicted address texture was torn down after the unlock, none under it.
+    CHECK(few.deferred == few.evictions && many.deferred == many.evictions);
+    CHECK(many.locked_ms <= many.total_ms);
+}
+
+// #2419: an address texture evicted by a reclaim is torn down after address_textures_mutex_ is
+// released. A thread asking for the same addresses meanwhile must get either the still-live texture
+// or a new id, never an id whose teardown is pending: every id it holds at the end is registered
+// with the bridge and not retired, and every evicted id is gone from the bridge.
+void test_ensure_address_texture_during_deferred_teardown() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        dg::DeviceOptions opts{};
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        constexpr uint32_t kCount = 600u;
+        constexpr uint64_t kTexBytes = 64u << 10;
+        constexpr uint32_t kFmtRgba8 = 28u;
+        budget.set_budget_bytes(uint64_t{kCount} * kTexBytes * 100u / 78u);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+        const uint64_t va_base = dg::Device::kFakeGpuVaBase + 0x10000000ull;
+        auto va_of = [&](uint32_t i) { return va_base + uint64_t{i} * 0x10000ull; };
+        auto ensure = [&](uint32_t i) {
+            return device->ensure_address_texture(va_of(i), kFmtRgba8, 128u, 128u, 1u, 1u, 0u,
+                                                  GpuTextureDimension::Dim2D, false, false);
+        };
+        std::vector<uint32_t> first(kCount);
+        for (uint32_t i = 0; i < kCount; ++i) {
+            first[i] = ensure(i);
+            CHECK(first[i] != 0u);
+        }
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+        std::atomic<bool> go{false};
+        std::atomic<bool> stop{false};
+        std::vector<uint32_t> held(kCount, 0u);
+        std::thread reader([&] {
+            while (!go.load()) {
+                std::this_thread::yield();
+            }
+            uint32_t i = 0;
+            while (!stop.load()) {
+                held[i] = ensure(i);
+                i = (i + 1u) % kCount;
+            }
+        });
+        go.store(true);
+        // Several reclaims while the reader keeps asking for (and re-creating) the evicted ones.
+        for (uint32_t k = 0; k < 6u; ++k) {
+            CHECK(device->ensure_address_texture(va_base + 0x20000000ull + uint64_t{k} * 0x1000000ull, kFmtRgba8,
+                                                 1024u, 1024u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false,
+                                                 false) != 0u);
+            device->present();
+            device->on_frame_presented();
+        }
+        stop.store(true);
+        reader.join();
+        CHECK(device->deferred_address_teardowns() > 0u);
+        uint32_t recreated = 0;
+        for (uint32_t i = 0; i < kCount; ++i) {
+            const uint32_t now = ensure(i);
+            bridge::TextureInfo info{};
+            CHECK(now != 0u && device->state_bridge().texture_info(now, &info) && !device->state_bridge().retired(now));
+            if (now != first[i]) {
+                ++recreated;
+                CHECK(!device->state_bridge().texture_info(first[i], &info));
+                CHECK(device->state_bridge().retired(first[i]));
+            }
+            if (held[i] != 0u && held[i] != now) {
+                // The reader's id was evicted later on: torn down, and never handed out again.
+                CHECK(!device->state_bridge().texture_info(held[i], &info));
+            }
+        }
+        CHECK(recreated > 0u);
+    }
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
+}
 }  // namespace
 
 int main() {
@@ -2303,6 +2483,8 @@ int main() {
     test_browser_wgpu_ring_lru_eviction_msaa_promoted_and_3d_cube();
     test_sync_copy_counters();
     test_reclaim_cost_independent_of_open_command_lists();
+    test_reclaim_teardown_runs_after_unlock();
+    test_ensure_address_texture_during_deferred_teardown();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -1719,10 +1719,26 @@ private:
     // trims parked large_texture_pool bytes when over limit and evicts cold non-in-frame, non-recorded,
     // non-protected address textures and read-only guest-VA placed/committed textures into `drop`
     // (appending evicted placed/committed textures to `evicted_placed` for re-parking into
-    // deferred_creates_). `sorted_protected_ids` must be sorted ascending.
+    // deferred_creates_). `sorted_protected_ids` must be sorted ascending. With `address_teardown`, the
+    // evicted address textures are only decided and dropped from address_textures_ / the budget under
+    // the lock; their ids are appended there for teardown_evicted_address_textures() after the caller
+    // unlocks (the bridge unregister and bind-group invalidation was the reclaim's cost, #2419).
     void reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur_frame, CommandEncoder& drop,
                                        std::vector<EvictedTextureCreate>& evicted_placed,
-                                       std::span<const uint32_t> sorted_protected_ids = {});
+                                       std::span<const uint32_t> sorted_protected_ids = {},
+                                       std::vector<uint32_t>* address_teardown = nullptr);
+    // Unregisters evicted address textures from the bridge (views, cached bind groups) and queues their
+    // DestroyResource into `drop`, without address_textures_mutex_. Safe because no lookup under that
+    // mutex can return them any more: ensure_address_texture misses and creates a new id.
+    void teardown_evicted_address_textures(std::span<const uint32_t> ids, CommandEncoder& drop);
+    // The same, queueing the DestroyResource packets at the start of the next submission.
+    void teardown_evicted_address_textures(std::span<const uint32_t> ids);
+    struct ScopedNs {  // stores the scope's duration in `out` when it ends
+        explicit ScopedNs(std::atomic<uint64_t>& o) : out(o) {}
+        ~ScopedNs();
+        std::atomic<uint64_t>& out;
+        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    };
     // Atomically queues `drop` into next_submission_ and re-parks `evicted_placed` in deferred_creates_
     // (with pending_evict_destroy = true) under submit_mutex_ -> next_submission_mutex_, without
     // calling sink_. Caller holds address_textures_mutex_ (and does NOT hold submit_mutex_).
@@ -1732,6 +1748,17 @@ private:
     // pending_evict_destroy): ensures upload-tracking state stays armed for full re-upload even if
     // a concurrent bind touched the texture while DestroyResource was deferred by StateBridge.
     void reset_evicted_texture_upload_state(uint32_t resource_id);
+public:
+    // Test hooks (#2419): the last LRU reclaim's time inside reclaim_texture_budget_locked (under
+    // address_textures_mutex_) and the address textures torn down after the unlock so far.
+    uint64_t last_reclaim_locked_ns() const { return last_reclaim_locked_ns_.load(std::memory_order_relaxed); }
+    uint64_t deferred_address_teardowns() const {
+        return deferred_address_teardowns_.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<uint64_t> last_reclaim_locked_ns_{0};
+    std::atomic<uint64_t> deferred_address_teardowns_{0};
     // Called after submit_mutex_ is released when deferred creates were materialized in a batch:
     // fast-path lock-free no-op when bytes_to_reclaim(0) == 0; otherwise acquires
     // address_textures_mutex_ (preserving lock order address_textures_mutex_ -> submit_mutex_) to

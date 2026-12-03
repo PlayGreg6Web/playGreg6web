@@ -386,50 +386,68 @@ void StateBridgeDevice::unregister_resources(std::span<const uint32_t> resource_
     const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::Invalidate);
     std::vector<uint32_t> invalidated_resources;
     std::vector<uint32_t> invalidated_views;
-    invalidated_resources.reserve(resource_ids.size());
-    for (const uint32_t id : resource_ids) {
-        unregister_resource_quiet(id, &invalidated_resources, &invalidated_views);
-    }
+    unregister_resources_quiet(resource_ids, &invalidated_resources, &invalidated_views);
     notify_bridges_invalidated(invalidated_resources, invalidated_views);
 }
 
-void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vector<uint32_t>* invalidated_resources,
-                                                  std::vector<uint32_t>* invalidated_views) {
-    if (resource_id == 0) {
+void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> resource_ids,
+                                                   std::vector<uint32_t>* invalidated_resources,
+                                                   std::vector<uint32_t>* invalidated_views) {
+    std::vector<uint32_t> ids;
+    ids.reserve(resource_ids.size());
+    for (const uint32_t id : resource_ids) {
+        if (id != 0) {
+            ids.push_back(id);
+        }
+    }
+    if (ids.empty()) {
         return;
     }
+    // Each lock once and each object map walked once for the whole batch (#2419): an LRU reclaim
+    // unregisters up to a few thousand textures, and a walk of every map per texture was its cost.
     {
         std::unique_lock lock(resources_mutex_);
-        bool known = false;
-        if (auto it = textures_.find(resource_id); it != textures_.end()) {
-            textures_by_va_.remove(it->second.gpu_va, resource_id);
-            textures_.erase(it);
-            known = true;
-        }
-        if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-            erase_buffer_va_locked(it->second, resource_id);
-            buffer_va_.erase(it);
-            known = true;
-        }
-        buffer_allocated_.erase(resource_id);
-        if (known && resource_id != 0) {
-            retired_resources_.insert(resource_id);
-            retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        for (const uint32_t resource_id : ids) {
+            bool known = false;
+            if (auto it = textures_.find(resource_id); it != textures_.end()) {
+                textures_by_va_.remove(it->second.gpu_va, resource_id);
+                textures_.erase(it);
+                known = true;
+            }
+            if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
+                erase_buffer_va_locked(it->second, resource_id);
+                buffer_va_.erase(it);
+                known = true;
+            }
+            buffer_allocated_.erase(resource_id);
+            if (known) {
+                retired_resources_.insert(resource_id);
+                retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
+            }
         }
     }
     {
         std::lock_guard lock(retire_mutex_);
-        resource_last_use_.erase(resource_id);
+        for (const uint32_t resource_id : ids) {
+            resource_last_use_.erase(resource_id);
+        }
     }
-    const std::vector<uint32_t> retired_views = retire_views(resource_id);
-    const std::vector<uint32_t> retired_intermediates = retire_intermediates(resource_id);
+    for (const uint32_t resource_id : ids) {
+        const std::vector<uint32_t> retired_views = retire_views(resource_id);
+        invalidated_views->insert(invalidated_views->end(), retired_views.begin(), retired_views.end());
+    }
+    const std::vector<uint32_t> retired_intermediates = retire_intermediates(std::span<const uint32_t>(ids));
     {
         // G66: ExecuteIndirect clamp & root-constant bind groups over the buffer.
+        const std::unordered_set<uint32_t> id_set(ids.begin(), ids.end());
+        const std::unordered_set<uint32_t> intermediate_set(retired_intermediates.begin(),
+                                                            retired_intermediates.end());
+        const auto gone = [&](uint32_t id) { return id_set.count(id) != 0; };
         std::vector<uint32_t> stale;
         {
             std::lock_guard lock(objects_mutex_);
             for (auto it = indirect_groups_.begin(); it != indirect_groups_.end();) {
-                if (it->first.first == resource_id || it->first.second == resource_id) {
+                if (gone(it->first.first) || gone(it->first.second)) {
                     stale.push_back(it->second.id);
                     it = indirect_groups_.erase(it);
                 } else {
@@ -437,7 +455,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
                 }
             }
             for (auto it = indirect_constants_groups_.begin(); it != indirect_constants_groups_.end();) {
-                if (it->first.args == resource_id || it->first.count == resource_id) {
+                if (gone(it->first.args) || gone(it->first.count)) {
                     stale.push_back(it->second.id);
                     it = indirect_constants_groups_.erase(it);
                 } else {
@@ -445,7 +463,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
                 }
             }
             for (auto it = ro_pack_copy_groups_.begin(); it != ro_pack_copy_groups_.end();) {
-                if (it->first.first == resource_id || it->first.second == resource_id) {
+                if (gone(it->first.first) || gone(it->first.second)) {
                     stale.push_back(it->second.id);
                     it = ro_pack_copy_groups_.erase(it);
                 } else {
@@ -453,7 +471,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
                 }
             }
             for (auto it = runtime_group3_groups_.begin(); it != runtime_group3_groups_.end();) {
-                if (it->first.ro_buffer_id == resource_id || it->first.st_buffer_id == resource_id) {
+                if (gone(it->first.ro_buffer_id) || gone(it->first.st_buffer_id)) {
                     stale.push_back(it->second.id);
                     it = runtime_group3_groups_.erase(it);
                 } else {
@@ -461,7 +479,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
                 }
             }
             for (auto it = st_spill_clear_groups_.begin(); it != st_spill_clear_groups_.end();) {
-                if (it->first == resource_id) {
+                if (gone(it->first)) {
                     stale.push_back(it->second.id);
                     it = st_spill_clear_groups_.erase(it);
                 } else {
@@ -469,11 +487,8 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
                 }
             }
             for (auto it = st_spill_scatter_groups_.begin(); it != st_spill_scatter_groups_.end();) {
-                const bool dst_retired =
-                    it->first.dst_texture == resource_id ||
-                    std::find(retired_intermediates.begin(), retired_intermediates.end(), it->first.dst_texture) !=
-                        retired_intermediates.end();
-                if (it->first.spill_buffer == resource_id || dst_retired) {
+                const uint32_t dst = it->first.dst_texture;
+                if (gone(it->first.spill_buffer) || gone(dst) || intermediate_set.count(dst) != 0) {
                     stale.push_back(it->second.id);
                     it = st_spill_scatter_groups_.erase(it);
                 } else {
@@ -485,10 +500,9 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
             defer_destroy_resource(id);
         }
     }
-    invalidated_resources->push_back(resource_id);
+    invalidated_resources->insert(invalidated_resources->end(), ids.begin(), ids.end());
     invalidated_resources->insert(invalidated_resources->end(), retired_intermediates.begin(),
                                   retired_intermediates.end());
-    invalidated_views->insert(invalidated_views->end(), retired_views.begin(), retired_views.end());
 }
 
 void StateBridgeDevice::attach_bridge(CommandListBridge* bridge) {
@@ -2270,15 +2284,22 @@ void touch_bounded_group_lru(Map& map, Deque& lru, uint64_t& tick, const Key& ke
 }  // namespace
 
 std::vector<uint32_t> StateBridgeDevice::retire_intermediates(uint32_t resource_id) {
+    return retire_intermediates(std::span<const uint32_t>(&resource_id, 1));
+}
+
+std::vector<uint32_t> StateBridgeDevice::retire_intermediates(std::span<const uint32_t> resource_ids) {
     std::vector<uint32_t> retired_intermediates;
     std::vector<uint32_t> to_defer;
     uint64_t conversion_retired = 0;
     {
+        // One pass over each map for the whole batch: an LRU reclaim retires hundreds of textures, and
+        // a walk per texture kept the reclaim ~200 ms under address_textures_mutex_ (#2419).
+        const std::unordered_set<uint32_t> ids(resource_ids.begin(), resource_ids.end());
         std::lock_guard lock(objects_mutex_);
-        std::vector<uint32_t> gone{resource_id};
+        std::unordered_set<uint32_t> gone(ids);
         for (auto it = intermediates_.begin(); it != intermediates_.end();) {
-            if (it->first.resource_id == resource_id) {
-                gone.push_back(it->second);
+            if (ids.count(it->first.resource_id) != 0) {
+                gone.insert(it->second);
                 intermediate_use_.erase(it->second);
                 retired_intermediates.push_back(it->second);
                 to_defer.push_back(it->second);
@@ -2288,9 +2309,7 @@ std::vector<uint32_t> StateBridgeDevice::retire_intermediates(uint32_t resource_
             }
         }
         for (auto it = conversion_groups_.begin(); it != conversion_groups_.end();) {
-            const bool uses = std::find(gone.begin(), gone.end(), it->first.src) != gone.end() ||
-                              std::find(gone.begin(), gone.end(), it->first.dst) != gone.end();
-            if (uses) {
+            if (gone.count(it->first.src) != 0 || gone.count(it->first.dst) != 0) {
                 to_defer.push_back(it->second.id);
                 ++conversion_retired;
                 it = conversion_groups_.erase(it);
@@ -4725,9 +4744,26 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
     for (const uint64_t h : evicted_hashes) {
         invalidated_key_hashes_.insert(h);
     }
+    // An LRU reclaim invalidates hundreds of ids at once: search those sorted, not linearly per entry.
+    constexpr size_t kLinearSearchMax = 16;
+    std::vector<uint32_t> sorted_resources;
+    std::vector<uint32_t> sorted_views;
+    if (resource_ids.size() > kLinearSearchMax) {
+        sorted_resources.assign(resource_ids.begin(), resource_ids.end());
+        std::sort(sorted_resources.begin(), sorted_resources.end());
+        resource_ids = sorted_resources;
+    }
+    if (view_ids.size() > kLinearSearchMax) {
+        sorted_views.assign(view_ids.begin(), view_ids.end());
+        std::sort(sorted_views.begin(), sorted_views.end());
+        view_ids = sorted_views;
+    }
     auto contains = [](std::span<const uint32_t> ids, uint32_t id) noexcept -> bool {
         if (id == 0) {
             return false;
+        }
+        if (ids.size() > kLinearSearchMax) {
+            return std::binary_search(ids.begin(), ids.end(), id);
         }
         for (const uint32_t candidate : ids) {
             if (candidate == id) {

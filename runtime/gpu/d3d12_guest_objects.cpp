@@ -861,6 +861,31 @@ void Device::defer_create(uint32_t id, const CommandEncoder& create) {
     count_work(Work::GpuObjectsDeferred);
 }
 
+void Device::teardown_evicted_address_textures(std::span<const uint32_t> ids, CommandEncoder& drop) {
+    if (ids.empty()) {
+        return;
+    }
+    bridge_->unregister_resources(ids);
+    for (const uint32_t id : ids) {
+        bridge_->destroy_or_defer_resource(id, drop);
+    }
+    deferred_address_teardowns_.fetch_add(ids.size(), std::memory_order_relaxed);
+}
+
+void Device::teardown_evicted_address_textures(std::span<const uint32_t> ids) {
+    CommandEncoder drop;
+    teardown_evicted_address_textures(ids, drop);
+    if (drop.size() != 0) {
+        std::lock_guard<std::mutex> queue(next_submission_mutex_);
+        next_submission_.insert(next_submission_.end(), drop.data(), drop.data() + drop.size());
+    }
+}
+
+Device::ScopedNs::~ScopedNs() {
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0);
+    out.store(static_cast<uint64_t>(ns.count()), std::memory_order_relaxed);
+}
+
 void Device::commit_evicted_textures_locked(const CommandEncoder& drop,
                                             std::span<const EvictedTextureCreate> evicted_placed) {
     if (drop.size() == 0 && evicted_placed.empty()) {
