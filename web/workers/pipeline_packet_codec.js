@@ -3718,6 +3718,11 @@
         ? proc._inFlightRangedShaders.get(shaderId)
         : null;
     if (inFlight && inFlight.promise && typeof inFlight.promise.then === 'function') {
+      // This compile already holds its AsyncPipelineCache slot: let the shader jump the ranged queue.
+      const ops = proc._resourceOps;
+      if (ops && typeof ops.markRangedShaderAwaitedBySlot === 'function') {
+        ops.markRangedShaderAwaitedBySlot(proc, shaderId);
+      }
       return Promise.resolve(inFlight.promise).then(() => {
         const refreshed = proc && proc.shaderModules ? proc.shaderModules.get(shaderId) : null;
         if (refreshed && refreshed.module) {
@@ -4773,6 +4778,7 @@
     isExplicitPipelineLayoutCompatibleWithWgsl,
     resolveShaderEntryPoint,
     ensureShaderModule,
+    reattachDetachedStageModule,
     buildRenderPipelineDescriptor,
     buildRenderPipelineDedupeKey,
     buildDeferredRenderPipelineDedupeKey,

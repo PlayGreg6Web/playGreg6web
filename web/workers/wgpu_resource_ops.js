@@ -3815,6 +3815,7 @@
 
     clearRangedShaderCompileQueue(processor) {
       processor._rangedShaderCompileQueueGen += 1;
+      if (processor._slotAwaitedRangedShaders) processor._slotAwaitedRangedShaders.clear();
       if (processor._rangedShaderCompilePumpTimer !== null) {
         clearTimeout(processor._rangedShaderCompilePumpTimer);
         processor._rangedShaderCompilePumpTimer = null;
@@ -3945,6 +3946,11 @@
           }
         }
       }
+      const slotAwaited = Boolean(
+        shaderId !== undefined &&
+          processor._slotAwaitedRangedShaders &&
+          processor._slotAwaitedRangedShaders.has(shaderId)
+      );
       return new Promise((resolve) => {
         processor._rangedShaderCompileQueue.push({
           runCompile,
@@ -3953,7 +3959,8 @@
           stage,
           isGraphics,
           byteLength,
-          demandPromoted,
+          demandPromoted: demandPromoted || slotAwaited,
+          slotAwaited,
           seq: ++processor._rangedShaderCompileSeq,
         });
         processor._pumpRangedShaderCompileQueue();
@@ -3965,6 +3972,18 @@
       const len = Array.isArray(q) ? q.length : 0;
       if (len === 0) return -1;
       if (len === 1) return 0;
+
+      // A started pipeline compile holds its AsyncPipelineCache slot until this shader compiles.
+      if (processor._slotAwaitedRangedShaders && processor._slotAwaitedRangedShaders.size > 0) {
+        let awaitedIdx = -1;
+        for (let i = 0; i < len; i += 1) {
+          const cand = q[i];
+          if (cand && cand.slotAwaited === true && (awaitedIdx === -1 || cand.seq < q[awaitedIdx].seq)) {
+            awaitedIdx = i;
+          }
+        }
+        if (awaitedIdx !== -1) return awaitedIdx;
+      }
 
       const consecutiveGraphics = processor._consecutiveGraphicsRangedCompiles || 0;
       const consecutiveCompute = processor._consecutiveComputeRangedCompiles || 0;
@@ -4096,6 +4115,9 @@
       if (bestIdx < q.length) {
         q[bestIdx] = last;
       }
+      if (best && best.slotAwaited === true && processor._slotAwaitedRangedShaders) {
+        processor._slotAwaitedRangedShaders.delete(best.shaderId);
+      }
       if (best && best.isGraphics === false) {
         processor._consecutiveGraphicsRangedCompiles = 0;
         let hasWaitingNonMegaGraphics = false;
@@ -4156,6 +4178,43 @@
         return cache._inFlight > 0 || cache._queue.length > 0;
       }
       return processor._isAsyncPipelineCacheAtCapacity();
+    }
+
+    _nextRangedShaderIsSlotAwaited(processor) {
+      if (!processor._slotAwaitedRangedShaders || processor._slotAwaitedRangedShaders.size === 0) return false;
+      const next = processor._rangedShaderCompileQueue[this._selectNextRangedShaderIndex(processor)];
+      return Boolean(next && next.slotAwaited === true);
+    }
+
+    /**
+     * #2419: a started AsyncPipelineCache job whose queued descriptor had its pack module detached
+     * (and LRU-evicted) waits in onStart for the ranged re-fetch while holding a compile slot. That
+     * shader used to queue behind every other ranged shader, and the pump yielded to "pipeline
+     * capacity" that this very slot made full: ~60 s with no pipeline finishing at world load.
+     * Mark it so it is compiled next and never yields to pipeline capacity.
+     */
+    markRangedShaderAwaitedBySlot(processor, shaderId) {
+      if (!processor || !shaderId) return false;
+      if (!processor._slotAwaitedRangedShaders) processor._slotAwaitedRangedShaders = new Set();
+      processor._slotAwaitedRangedShaders.add(shaderId);
+      processor._slotAwaitedRangedShaderBoosts = (processor._slotAwaitedRangedShaderBoosts || 0) + 1;
+      let queued = false;
+      const q = processor._rangedShaderCompileQueue;
+      for (let i = 0; i < q.length; i += 1) {
+        const job = q[i];
+        if (job && job.shaderId === shaderId) {
+          job.slotAwaited = true;
+          job.demandPromoted = true;
+          queued = true;
+        }
+      }
+      if (queued && processor._rangedShaderCompilePumpTimer !== null) {
+        clearTimeout(processor._rangedShaderCompilePumpTimer);
+        processor._rangedShaderCompilePumpTimer = null;
+        processor._rangedShaderPipelineYieldStartMs = 0;
+      }
+      if (queued) processor._scheduleRangedShaderCompilePump(false);
+      return true;
     }
 
     _peekNextRangedShaderByteLength(processor) {
@@ -4258,8 +4317,9 @@
         // bounded by `_maxPipelineCapacityYieldMs` (or extended backoff for mega-shaders / stalls)
         // so slow compiles never starve Present or fence readbacks.
         if (
-          processor._isAsyncPipelineCacheAtCapacity() ||
-          (nextIsMega && this._hasAsyncPipelineWork(processor))
+          !this._nextRangedShaderIsSlotAwaited(processor) &&
+          (processor._isAsyncPipelineCacheAtCapacity() ||
+            (nextIsMega && this._hasAsyncPipelineWork(processor)))
         ) {
           const nowMs = processor._getNowMs();
           const recentCompileStalled =
