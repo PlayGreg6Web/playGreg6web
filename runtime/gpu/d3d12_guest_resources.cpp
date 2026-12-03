@@ -2204,7 +2204,9 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
             }
         }
     }
-    if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(incoming_bytes); reclaim_goal != 0u) {
+    // A reclaim that found nothing evictable this frame is not repeated per texture create (#2419).
+    if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(incoming_bytes);
+        reclaim_goal != 0u && !texture_budget().reclaim_exhausted(cur_frame, incoming_bytes)) {
         constexpr uint32_t kLruReclaimMaxCandidates = 512u;
         struct PlacedVictim {
             uint32_t id = 0;
@@ -2375,12 +2377,14 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
         }
 
         // Pass 3: during a single-frame 3D world-load burst, hundreds of descriptor-only address
-        // textures may be created on `cur_frame` without ever being bound to a draw. Under Critical
-        // pressure (or projected >= budget), fall back to `min_age_frames = 0` while still strictly
-        // protecting every in-frame / recorded-command-list / freshly materialized texture.
+        // textures may be created on `cur_frame` without ever being bound to a draw. Only over the
+        // hard ceiling (kTextureHardCeilingPercent of the budget) fall back to `min_age_frames = 0`,
+        // still strictly protecting every in-frame / recorded-command-list / freshly materialized
+        // texture. Below it a same-frame texture is kept: the frame binds it again a few draws later,
+        // and evicting it there re-created and re-uploaded it every frame (#2419).
         for (uint32_t batch = 0u; batch < kMaxCriticalBatches; ++batch) {
             const uint64_t remaining_goal = texture_budget().bytes_to_reclaim(incoming_bytes);
-            if (remaining_goal == 0u || !is_critical_or_over_budget()) {
+            if (remaining_goal == 0u || !texture_budget().over_hard_ceiling(incoming_bytes)) {
                 break;
             }
             if (evict_pass(remaining_goal, /*min_age_frames=*/0u) == 0u) {
@@ -2388,7 +2392,9 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
             }
         }
 
-        if (!victim_ids.empty()) {
+        if (victim_ids.empty()) {
+            texture_budget().note_reclaim_exhausted(cur_frame);
+        } else {
             bridge_->unregister_resources(victim_ids);
             // Placed/committed textures stay alive as guest ID3D12Resource objects: restore their
             // TextureInfo (preserving any aliased textures_by_va_ owner) now that all stale views

@@ -164,6 +164,8 @@ void TextureBudget::reset() noexcept {
     reallocs_ = 0;
     saved_ = 0;
     reclaim_active_.store(false, std::memory_order_relaxed);
+    exhausted_frame_.store(UINT64_MAX, std::memory_order_relaxed);
+    exhausted_used_.store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(lru_mutex_);
     lru_nodes_.clear();
     lru_free_.clear();
@@ -682,6 +684,24 @@ uint64_t TextureBudget::bytes_to_reclaim(uint64_t incoming_bytes) noexcept {
     return reclaim_target_bytes(used, budget, active, incoming_bytes);
 }
 
+bool TextureBudget::over_hard_ceiling(uint64_t incoming_bytes) const noexcept {
+    return pct_at_least(saturating_add(host_used(), incoming_bytes), budget_.load(std::memory_order_relaxed),
+                        kTextureHardCeilingPercent);
+}
+
+void TextureBudget::note_reclaim_exhausted(uint64_t frame) noexcept {
+    exhausted_used_.store(host_used(), std::memory_order_relaxed);
+    exhausted_frame_.store(frame, std::memory_order_relaxed);
+}
+
+bool TextureBudget::reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes) const noexcept {
+    if (exhausted_frame_.load(std::memory_order_relaxed) != frame || over_hard_ceiling(incoming_bytes)) {
+        return false;
+    }
+    const uint64_t projected = saturating_add(host_used(), incoming_bytes);
+    return projected < saturating_add(exhausted_used_.load(std::memory_order_relaxed), kTextureReclaimRetryBytes);
+}
+
 std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_t current_frame, uint64_t target_bytes,
                                                                          uint32_t max_candidates,
                                                                          uint64_t min_age_frames) {
@@ -700,7 +720,9 @@ std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates_filtere
     if (goal == 0) {
         return out;
     }
-    const bool critical = current_pressure_tier() == BudgetPressureTier::Critical;
+    // The working set (touched within min_age_frames) is protected up to the hard ceiling, not only
+    // below the Critical tier: a working set over the soft cap is kept, not evicted and re-created.
+    const bool over_ceiling = over_hard_ceiling(0);
 
     std::lock_guard<std::mutex> lock(lru_mutex_);
     uint64_t accumulated = 0;
@@ -716,12 +738,12 @@ std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates_filtere
             continue;
         }
         if (min_age_frames > 0) {
-            // Current-frame textures are always protected (even under Critical pressure).
+            // Current-frame textures are always protected (even over the hard ceiling).
             if (e.last_used_frame >= current_frame) {
                 continue;
             }
-            // Under non-critical pressure, also protect textures touched within min_age_frames.
-            if (!critical && (current_frame - e.last_used_frame) < min_age_frames) {
+            // Below the hard ceiling, also protect textures touched within min_age_frames.
+            if (!over_ceiling && (current_frame - e.last_used_frame) < min_age_frames) {
                 continue;
             }
         }

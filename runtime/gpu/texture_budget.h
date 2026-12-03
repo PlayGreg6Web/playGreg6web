@@ -50,6 +50,16 @@ inline constexpr uint32_t kTextureReclaimTargetPercent = 68;
 inline constexpr uint32_t kTextureReclaimCriticalPercent = 92;
 inline constexpr uint64_t kTextureLruDefaultProtectFrames = 2;
 
+// Working-set protection (#2419): the budget is a soft cap. Below kTextureHardCeilingPercent of it,
+// textures touched in the current or previous frame are never evicted, even in the Critical tier, and
+// the same-frame fallback pass stays off: a frame whose working set is over the budget runs over it
+// instead of evicting textures it binds again a few draws later (evict-then-recreate churn, ~2.5k
+// evictions per frame in the dtr1x run). Only above the hard ceiling does the protection shrink to
+// the current frame. When a reclaim finds nothing it may evict, further walks are skipped until the
+// frame advances or the use grows by kTextureReclaimRetryBytes (no LRU walk per texture create).
+inline constexpr uint32_t kTextureHardCeilingPercent = 200;
+inline constexpr uint64_t kTextureReclaimRetryBytes = 64ull << 20;
+
 enum class BudgetPressureTier : uint8_t {
     Normal = 0,    // < 70%: base cap only, no forced reclamation
     Medium = 1,    // [70%, 80%): 512 px cap, no forced reclamation
@@ -189,13 +199,20 @@ public:
     // Evaluates pressure + hysteresis (latching reclaim_active on trigger, clearing at low watermark)
     // and returns how many bytes should be reclaimed (0 when below trigger).
     uint64_t bytes_to_reclaim(uint64_t incoming_bytes = 0) noexcept;
+    // True when the host use plus `incoming_bytes` reaches kTextureHardCeilingPercent of the budget.
+    bool over_hard_ceiling(uint64_t incoming_bytes = 0) const noexcept;
+    // A reclaim at `frame` found nothing it may evict. reclaim_exhausted() then answers true for the
+    // same frame until the use plus incoming bytes grows kTextureReclaimRetryBytes past the use seen
+    // here or reaches the hard ceiling.
+    void note_reclaim_exhausted(uint64_t frame) noexcept;
+    bool reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes = 0) const noexcept;
 
     // Optional acceptance filter for select_eviction_candidates_filtered() (zero-alloc function pointer).
     using EvictAcceptFn = bool (*)(uint32_t resource_id, void* ctx);
 
     // Selects least-recently-used evictable, unpinned textures to satisfy `target_bytes` (or, when
     // `target_bytes == 0`, the pressure-tiered hysteresis reclaim target). Protects textures touched
-    // within `min_age_frames` of `current_frame` under soft/high pressure, and always protects
+    // within `min_age_frames` of `current_frame` below the hard ceiling, and always protects
     // current-frame textures (`last_used_frame >= current_frame`) when `min_age_frames > 0`.
     std::vector<LruEvictCandidate> select_eviction_candidates(
         uint64_t current_frame, uint64_t target_bytes = 0, uint32_t max_candidates = 64,
@@ -288,6 +305,8 @@ private:
     uint64_t lru_evictions_ = 0;
     uint64_t lru_bytes_reclaimed_ = 0;
     std::atomic<bool> reclaim_active_{false};
+    std::atomic<uint64_t> exhausted_frame_{UINT64_MAX};  // UINT64_MAX = no exhausted reclaim latched
+    std::atomic<uint64_t> exhausted_used_{0};
 };
 
 TextureBudget& texture_budget() noexcept;

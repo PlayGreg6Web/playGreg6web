@@ -11856,8 +11856,9 @@ void test_address_texture_same_frame_critical_burst_evicts_unused_only() {
     dev->state_bridge().note_resource_used(id_active);
 
     // Stream 40 more descriptor-only address textures (10 MiB = 2.5x budget) on the SAME frame
-    // without calling Present: Critical same-frame fallback must evict unused same-frame textures
-    // so peak usage stays within budget while never evicting `id_active`.
+    // without calling Present: the same-frame fallback runs only over the hard ceiling (#2419: below
+    // it a same-frame texture is kept, not evicted and re-created), so peak usage stays within the
+    // ceiling while never evicting `id_active`.
     for (uint32_t i = 1; i <= 40u; ++i) {
         const uint32_t id = dev->ensure_address_texture(va_base + uint64_t{i} * 0x10000ull, kRgba8, kW, kH, 1u, kMips,
                                                         kLayout, GpuTextureDimension::Dim2D, false);
@@ -11865,8 +11866,10 @@ void test_address_texture_same_frame_critical_burst_evicts_unused_only() {
     }
 
     const gpu::TextureBudgetStats st = budget.stats();
-    CHECK(st.peak_used_bytes <= kBudgetBytes);
-    CHECK(st.used_bytes <= kBudgetBytes);
+    constexpr uint64_t kCeilingBytes = kBudgetBytes * gpu::kTextureHardCeilingPercent / 100u;
+    CHECK(st.peak_used_bytes <= kCeilingBytes);
+    CHECK(st.used_bytes <= kCeilingBytes);
+    CHECK(st.peak_used_bytes > kBudgetBytes);
     CHECK(st.lru_evictions > 0u);
     CHECK(budget.current_cap() == 0u);
 

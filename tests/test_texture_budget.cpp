@@ -182,16 +182,26 @@ void test_lru_ordering_pinning_and_age_protection() {
     auto cands_f3 = t.select_eviction_candidates(/*current_frame=*/3);
     CHECK(cands_f3.size() == 1u && cands_f3[0].resource_id == 4u && cands_f3[0].bytes == 200u);
 
-    // Push into Critical tier (>= 92%): id 3 (age 1, NOT current frame 3) becomes eligible in Critical,
-    // while a current-frame texture (id 5 at frame 3) and pinned id 1 remain protected!
+    // Push into Critical tier (>= 92%): the working set stays protected below the hard ceiling, so
+    // id 3 (age 1, previous frame) is kept and only id 4 is selected (#2419 thrash fix).
     t.register_texture(5, 150, /*frame=*/3, /*pinned=*/false, /*evictable=*/true);
     t.note_created(150);  // 950 / 1000 = 95% Critical
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+    CHECK(!t.over_hard_ceiling());
     auto cands_crit = t.select_eviction_candidates(/*current_frame=*/3, /*target_bytes=*/0, 64, 2);
-    // Target is 950 - 680 = 270 -> selects id 4 (200B) + id 3 (200B) = 400B >= 270B, never id 1, 2, or 5!
-    CHECK(cands_crit.size() == 2u);
-    CHECK(cands_crit[0].resource_id == 4u);
-    CHECK(cands_crit[1].resource_id == 3u);
+    CHECK(cands_crit.size() == 1u && cands_crit[0].resource_id == 4u);
+
+    // Over the hard ceiling (200%) the protection shrinks to the current frame: id 3 becomes eligible,
+    // while current-frame ids 5 and 6 and pinned id 1 remain protected.
+    t.register_texture(6, 1100, /*frame=*/3, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(1100);  // 2050 / 1000
+    CHECK(t.over_hard_ceiling());
+    auto cands_ceiling = t.select_eviction_candidates(/*current_frame=*/3, /*target_bytes=*/0, 64, 2);
+    CHECK(cands_ceiling.size() == 2u);
+    CHECK(cands_ceiling[0].resource_id == 4u);
+    CHECK(cands_ceiling[1].resource_id == 3u);
+    t.unregister_texture(6);
+    t.note_destroyed(1100);
 
     // Complete evictions and verify hysteresis clears once usage drops below 680B.
     t.note_destroyed(200);
@@ -222,6 +232,54 @@ void test_lru_ordering_pinning_and_age_protection() {
     s = t.stats();
     CHECK(s.lru_tracked_textures == 0u && s.lru_tracked_bytes == 0u && s.lru_evictions == 0u &&
           s.lru_bytes_reclaimed == 0u && s.lru_pinned_textures == 0u && !s.reclaim_active);
+}
+
+void test_working_set_over_budget_is_kept_not_thrashed() {
+    // dtr1x (#2419): pinned + non-evictable textures alone exceed the budget, so the use sits in the
+    // Critical tier for good. A frame binds the same evictable textures every frame; none of them
+    // may be evicted (and re-created next frame) while the use is under the hard ceiling.
+    TextureBudget t;
+    t.set_budget_bytes(1000);
+    t.register_texture(1, 700, 0, /*pinned=*/true, /*evictable=*/false);
+    t.register_texture(2, 200, 0, /*pinned=*/false, /*evictable=*/false);
+    for (uint32_t id = 10; id < 14; ++id) {
+        t.register_texture(id, 100, 1, /*pinned=*/false, /*evictable=*/true);
+    }
+    t.note_created(1300);  // 130%: Critical, under the 200% hard ceiling
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical && !t.over_hard_ceiling());
+
+    uint64_t evicted = 0;
+    for (uint64_t frame = 2; frame < 50; ++frame) {
+        for (uint32_t id = 10; id < 14; ++id) {
+            t.touch_texture(id, frame);
+        }
+        const uint64_t goal = t.bytes_to_reclaim(0);
+        CHECK(goal != 0u);
+        evicted += t.select_eviction_candidates(frame, goal).size();
+    }
+    CHECK(evicted == 0u);
+
+    // A texture not bound for two frames is cold and still reclaimed.
+    t.register_texture(20, 100, 1, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(100);
+    const auto cold = t.select_eviction_candidates(50, t.bytes_to_reclaim(0));
+    CHECK(cold.size() == 1u && cold[0].resource_id == 20u);
+
+    // Exhausted latch: a reclaim that found nothing is skipped for the same frame until the use grows
+    // by kTextureReclaimRetryBytes (or reaches the hard ceiling); a new frame retries.
+    TextureBudget big;
+    big.set_budget_bytes(1000ull << 20);
+    big.register_texture(1, 1300ull << 20, 0, /*pinned=*/true, /*evictable=*/false);
+    big.note_created(1300ull << 20);
+    CHECK(!big.reclaim_exhausted(5));
+    big.note_reclaim_exhausted(5);
+    CHECK(big.reclaim_exhausted(5));
+    CHECK(big.reclaim_exhausted(5, kTextureReclaimRetryBytes - 1));
+    CHECK(!big.reclaim_exhausted(5, kTextureReclaimRetryBytes));
+    CHECK(!big.reclaim_exhausted(6));
+    CHECK(!big.reclaim_exhausted(5, 700ull << 20));  // 2000 MiB: at the hard ceiling
+    big.reset();
+    CHECK(!big.reclaim_exhausted(5));
 }
 
 void test_streaming_gigabytes_hysteresis_and_concurrency() {
@@ -2075,6 +2133,7 @@ int main() {
     test_3d_and_array_chain_bytes();
     test_pressure_tiers_and_reclaim_targets();
     test_lru_ordering_pinning_and_age_protection();
+    test_working_set_over_budget_is_kept_not_thrashed();
     test_streaming_gigabytes_hysteresis_and_concurrency();
     test_pending_textures_stay_out_of_host_use();
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
