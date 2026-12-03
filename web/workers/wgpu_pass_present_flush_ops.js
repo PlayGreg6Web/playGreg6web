@@ -105,6 +105,7 @@
 
       const ps = processor._presentState;
       ps.encoder = encoder;
+      ps.lastFinishedEncoder = null;
       ps.activeSwapchain = activeSwapchain;
       ps.swapchainTexture = swapchainTexture;
       ps.swapchainView = swapchainView;
@@ -675,16 +676,15 @@
 
       ps.allowMidFrameSubmitSplit = false;
       processor._endPresentActivePass();
-      if (ps.encoder) {
-        encoder = ps.encoder;
-      }
-      if (!ps.renderPassOpened && !readbackOnly) {
+      encoder = ps.encoder;
+      if (!ps.renderPassOpened && !readbackOnly && encoder) {
         try {
           processor._ensurePresentRenderPass();
         } catch (err) {
           processor._recordOpValidationError('BeginRenderPass', this._sanitizeGpuErrorDetail(err));
         }
         processor._endPresentActivePass();
+        encoder = ps.encoder;
       }
       if (profilePresent) {
         processor._stallPresentBreakdown.cmdsMs += processor._getNowMs() - cmdsStartMs;
@@ -694,7 +694,7 @@
       // right before finishing and submitting when blit fallback is active (zero overhead
       // when usesBlitFallback === false).
       const blitStartMs = profilePresent ? processor._getNowMs() : 0;
-      if (!readbackOnly && useSwapchainBlitFallback) {
+      if (!readbackOnly && useSwapchainBlitFallback && encoder) {
         processor._presentSurface.encodeBlitIfNeeded(encoder, canvasView, activeSwapchain, (err) => {
           processor._recordOpValidationError('SwapchainBlit', this._sanitizeGpuErrorDetail(err));
         });
@@ -777,7 +777,7 @@
         }
       }
 
-      if (!readbackOnly && ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
+      if (!readbackOnly && encoder && ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
         timerResolved = Boolean(processor.passTimer.resolveFrame(encoder));
       }
 
@@ -803,10 +803,12 @@
       // (`OperationError`) is recorded as a sanitized Present event without crashing the worker.
       let commandBuffer = null;
       const finishStartMs = profilePresent ? processor._getNowMs() : 0;
-      try {
-        commandBuffer = encoder.finish();
-      } catch (err) {
-        processor._notePresentSubmitFailure(err);
+      if (encoder) {
+        try {
+          commandBuffer = encoder.finish();
+        } catch (err) {
+          processor._notePresentSubmitFailure(err);
+        }
       }
       if (profilePresent) {
         processor._stallPresentBreakdown.finishMs += processor._getNowMs() - finishStartMs;
@@ -1094,6 +1096,7 @@
           processor._clearPresentPassBindings();
         }
         ps.encoder = null;
+        ps.lastFinishedEncoder = null;
         ps.activeSwapchain = null;
         ps.swapchainTexture = null;
         ps.swapchainView = null;

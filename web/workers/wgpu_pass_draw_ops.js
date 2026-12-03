@@ -32,6 +32,7 @@
       const ps = processor._presentState;
       if (ps.activePassKind === 'render' && ps.activePass) return ps.activePass;
       processor._endPresentActivePass();
+      if (!ps.encoder) return null;
       if (
         processor._textureTwins &&
         typeof processor._textureTwins.refreshPendingTwins === 'function'
@@ -187,6 +188,7 @@
       const ps = processor._presentState;
       if (ps.activePassKind === 'compute' && ps.activePass) return ps.activePass;
       processor._endPresentActivePass();
+      if (!ps.encoder) return null;
       this._computePassHasPipeline = false;
       ps.computePassHasPipeline = false;
       if (
@@ -296,6 +298,7 @@
     TargetProto.beginExtensionRenderPass = function beginExtensionRenderPass(processor, descriptor) {
       const ps = processor._presentState;
       processor._endPresentActivePass();
+      if (!ps.encoder) return null;
       const twins = processor._textureTwins || null;
       if (twins && typeof twins.refreshPendingTwins === 'function') {
         twins.refreshPendingTwins(ps.encoder);

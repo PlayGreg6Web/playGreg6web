@@ -351,10 +351,11 @@
           );
         }
         try {
-          const encoder = pendingEncoder || processor.device.createCommandEncoder();
+          let encoder = pendingEncoder || processor.device.createCommandEncoder();
           const ps = processor._presentState;
           const passControl = processor._passControl;
           ps.encoder = encoder;
+          ps.lastFinishedEncoder = null;
           ps.activeSwapchain = null;
           ps.swapchainTexture = null;
           ps.swapchainView = null;
@@ -477,7 +478,17 @@
               processor._endPresentActivePass();
               inOffscreenRenderPass = false;
               inSwapchainRenderPass = false;
-              processor._encodeCopyTextureOnEncoder(encoder, cmd.copyParams);
+              encoder = ps.encoder;
+              if (encoder) {
+                try {
+                  processor._encodeCopyTextureOnEncoder(encoder, cmd.copyParams);
+                } catch (err) {
+                  processor._recordOpValidationError(
+                    cmd.copyParams.transcode ? 'CopyTextureTranscode' : 'CopyTexture',
+                    err
+                  );
+                }
+              }
               continue;
             }
 
@@ -485,6 +496,7 @@
               processor._endPresentActivePass();
               inOffscreenRenderPass = false;
               inSwapchainRenderPass = false;
+              encoder = ps.encoder;
               cmd.run(passControl);
               continue;
             }
@@ -1194,9 +1206,10 @@
 
           ps.allowMidFrameSubmitSplit = false;
           processor._endPresentActivePass();
-          const finalEncoder = ps.encoder || encoder;
+          const finalEncoder = ps.encoder;
           passControl.encoder = null;
           ps.encoder = null;
+          ps.lastFinishedEncoder = null;
 
           let timerResolved = false;
           if (ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
@@ -1253,6 +1266,7 @@
           }
           if (ps) {
             ps.encoder = null;
+            ps.lastFinishedEncoder = null;
             ps.activeSwapchain = null;
             ps.swapchainTexture = null;
             ps.swapchainView = null;

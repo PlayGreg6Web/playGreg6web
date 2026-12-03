@@ -105,6 +105,10 @@
     getCachedDeviceBufferLimits,
     copyViewDescWithOverrides,
     isMarkedDestroyedObject,
+    unwrapTwinView,
+    resolveTwinFormat,
+    resolveTwinSampleType,
+    isTwinCompatibleWithExpectedSampleType,
     countBindGroupFallback,
     acquireZeroPaddedBufferCopy,
   } = fallbackRes;
@@ -162,6 +166,8 @@
       entryResource: null,
       entryUsedDummy: false,
       entryUsedTwin: false,
+      twinSampleType: null,
+      twinFormat: null,
       resolvedBufferObj: null,
       resolvedTextureObj: null,
       bufferUsage: null,
@@ -183,6 +189,8 @@
     out.entryResource = null;
     out.entryUsedDummy = false;
     out.entryUsedTwin = false;
+    out.twinSampleType = null;
+    out.twinFormat = null;
     out.resolvedBufferObj = null;
     out.resolvedTextureObj = null;
     out.bufferUsage = null;
@@ -529,6 +537,8 @@
     let entryResource = null;
     let entryUsedDummy = false;
     let entryUsedTwin = false;
+    let twinSampleType = null;
+    let twinFormat = null;
     let resolvedTextureObj = null;
     let textureUsage = null;
     let textureFormat = null;
@@ -1095,18 +1105,38 @@
             entryResource = handler._dummyResource(layoutEntry);
             entryUsedDummy = true;
           } else if (needsTwin) {
-            const twinView = textureTwins.getOrCreateTwinView(
+            const rawTwin = textureTwins.getOrCreateTwinView(
               resourceId,
               texObj,
               texMeta,
               sampledViewDesc,
               expectedSampleType
             );
+            const unwrappedTwin = unwrapTwinView(rawTwin);
+            const twinView =
+              unwrappedTwin &&
+              unwrappedTwin.destroyed !== true &&
+              isTwinCompatibleWithExpectedSampleType(
+                rawTwin,
+                expectedSampleType,
+                handler.device,
+                expectedSampleType,
+                null
+              )
+                ? unwrappedTwin
+                : null;
             if (twinView) {
               realResource = twinView;
               entryResource = twinView;
               textureViewDescUsed = sampledViewDesc;
               entryUsedTwin = true;
+              twinSampleType = resolveTwinSampleType(
+                rawTwin,
+                handler.device,
+                expectedSampleType,
+                null
+              );
+              twinFormat = resolveTwinFormat(rawTwin, null);
             } else {
               const resolvedView = handler._textureView(resourceId, sampledViewDesc);
               if (resolvedView) {
@@ -1164,6 +1194,8 @@
     out.entryResource = entryResource;
     out.entryUsedDummy = entryUsedDummy;
     out.entryUsedTwin = entryUsedTwin;
+    out.twinSampleType = twinSampleType;
+    out.twinFormat = twinFormat;
     out.resolvedTextureObj = resolvedTextureObj;
     out.textureUsage = textureUsage;
     out.textureFormat = textureFormat;

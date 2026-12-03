@@ -114,6 +114,7 @@
     isTextureViewResource,
     isMarkedDestroyedObject,
     resolveTextureTwins,
+    resolveRemapTextureViewForSampleType,
     countBindGroupFallback,
     acquireZeroPaddedBufferCopy,
   } = fallbackRes;
@@ -140,6 +141,12 @@
     sourceViewDim: '2d',
     targetViewDim: '2d',
     mismatchKind: null,
+  };
+  const _scratchRemapSampleTypeOut = {
+    ok: true,
+    view: null,
+    rejectedIntFormat: null,
+    rejectedIntSampleType: null,
   };
 
   function resolveShaderHashKey(mod) {
@@ -1131,96 +1138,26 @@
           ) {
             continue;
           }
-          if (r.textureFormat) {
-            const expectedSampleType = b.sampleType || 'float';
-            const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
-            const effectiveCandFormat = resolveEffectiveViewFormat(r.textureFormat, candAspect);
-            const twins = resolveTextureTwins(handler);
-            if (!isTextureSampleTypeCompatible(effectiveCandFormat, expectedSampleType, handler.device)) {
-              if (
-                twins &&
-                (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
-                !b.multisampled &&
-                Number.isInteger(r.planeTextureId) &&
-                r.planeTextureId > 0 &&
-                liveTexForDep &&
-                twins.canCreateTwinForFormat(r.textureFormat, effectiveCandFormat, expectedSampleType)
-              ) {
-                if (
-                  r.isTwinView &&
-                  r.textureObj === liveTexForDep &&
-                  chosenView &&
-                  chosenView.destroyed !== true
-                ) {
-                  // Reuse the already-created live twin view directly.
-                } else {
-                  const texMeta =
-                    (handler.textureMeta && handler.textureMeta.get(r.planeTextureId)) ||
-                    (proc && proc._textureMeta && proc._textureMeta.get(r.planeTextureId)) ||
-                    null;
-                  const twinView = twins.getOrCreateTwinView(
-                    r.planeTextureId,
-                    liveTexForDep,
-                    texMeta,
-                    r.viewDesc || EMPTY_TEXTURE_VIEW_DESC,
-                    expectedSampleType
-                  );
-                  if (twinView && twinView.destroyed !== true) {
-                    chosenView = twinView;
-                  } else {
-                    if (
-                      rejectedIntCandIdx < 0 &&
-                      expectedSampleType !== 'uint' &&
-                      expectedSampleType !== 'sint' &&
-                      expectedSampleType !== 'depth'
-                    ) {
-                      const intSampleType = classifyIntegerTextureSampleType(effectiveCandFormat);
-                      if (intSampleType) {
-                        rejectedIntCandIdx = i;
-                        rejectedIntCandFormat = effectiveCandFormat;
-                        rejectedIntCandSampleType = intSampleType;
-                      }
-                    }
-                    continue;
-                  }
-                }
-              } else {
-                if (
-                  rejectedIntCandIdx < 0 &&
-                  expectedSampleType !== 'uint' &&
-                  expectedSampleType !== 'sint' &&
-                  expectedSampleType !== 'depth'
-                ) {
-                  const intSampleType = classifyIntegerTextureSampleType(effectiveCandFormat);
-                  if (intSampleType) {
-                    rejectedIntCandIdx = i;
-                    rejectedIntCandFormat = effectiveCandFormat;
-                    rejectedIntCandSampleType = intSampleType;
-                  }
-                }
-                continue;
-              }
-            } else if (
-              expectedSampleType === 'depth' &&
-              Number.isInteger(r.planeTextureId) &&
-              r.planeTextureId > 0 &&
-              (r.isTwinView ||
-                (isCombinedDepthStencilFormat(r.textureFormat) && candAspect === 'all'))
-            ) {
-              // Source was originally bound as a float twin or combined depth-stencil 'all' view;
-              // bind a clean depth-only view for the depth slot.
-              let depthViewDesc = r.viewDesc || EMPTY_TEXTURE_VIEW_DESC;
-              if (isCombinedDepthStencilFormat(r.textureFormat) && (!depthViewDesc.aspect || depthViewDesc.aspect === 'all')) {
-                depthViewDesc = copyViewDescWithOverrides(depthViewDesc, { aspect: 'depth-only' });
-              }
-              const rawDepthView = handler._textureView(r.planeTextureId, depthViewDesc);
-              if (!rawDepthView || rawDepthView.destroyed === true) {
-                handler._packetError = null;
-                continue;
-              }
-              chosenView = rawDepthView;
+          const sampleRes = resolveRemapTextureViewForSampleType(
+            handler,
+            proc,
+            r,
+            b,
+            chosenView,
+            liveTexForDep,
+            _scratchRemapSampleTypeOut
+          );
+          if (!sampleRes.ok) {
+            if (rejectedIntCandIdx < 0 && sampleRes.rejectedIntSampleType) {
+              rejectedIntCandIdx = i;
+              rejectedIntCandFormat = sampleRes.rejectedIntFormat;
+              rejectedIntCandSampleType = sampleRes.rejectedIntSampleType;
             }
+            sampleRes.view = null;
+            continue;
           }
+          chosenView = sampleRes.view;
+          sampleRes.view = null;
           usedIndices.add(i);
           if (activeDeps && Number.isInteger(r.planeTextureId) && r.planeTextureId > 0 && liveTexForDep) {
             recordRemapTextureDep(activeDeps, r.planeTextureId, liveTexForDep);

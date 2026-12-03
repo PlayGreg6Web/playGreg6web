@@ -112,6 +112,7 @@
     getLayoutGuards,
     BindGroupEntryPoolCtor,
     gpuObjectId,
+    isTwinCompatibleWithExpectedSampleType,
     countBindGroupFallback,
   } = fallbackRes;
 
@@ -371,7 +372,16 @@
             !r.multisampled &&
             (!r.viewDimension || r.viewDimension === '2d') &&
             (!r.textureFormat ||
-              isTextureSampleTypeCompatible(r.textureFormat, 'float', handler.device))
+              isTextureSampleTypeCompatible(r.textureFormat, 'float', handler.device)) &&
+            (!r.isTwinView ||
+              r.textureFormat ||
+              isTwinCompatibleWithExpectedSampleType(
+                r.resource,
+                'float',
+                handler.device,
+                r.twinSampleType || null,
+                r.twinFormat || null
+              ))
           ) {
             texRes = r;
           } else if (!smpRes && r.kind === 'sampler' && r.resource) {

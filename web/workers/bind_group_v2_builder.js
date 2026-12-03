@@ -501,7 +501,11 @@
         }
         descEntry.boundResource = entryResource;
         descEntry.entryUsedDummy = entryUsedDummy;
-        if (entryUsedTwin) descEntry.isTwinView = true;
+        if (entryUsedTwin) {
+          descEntry.isTwinView = true;
+          if (entryOut.twinSampleType) descEntry.twinSampleType = entryOut.twinSampleType;
+          if (entryOut.twinFormat) descEntry.twinFormat = entryOut.twinFormat;
+        }
         descEntry.layout = record.layout || null;
         if (resourceKind === 'uniform' || resourceKind === 'storage' || resourceKind === 'read-only-storage') {
           const boundBufObj =

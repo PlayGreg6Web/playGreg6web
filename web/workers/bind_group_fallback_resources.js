@@ -118,7 +118,11 @@
     GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
     EMPTY_TEXTURE_VIEW_DESC,
     getDeviceLimit,
+    isCombinedDepthStencilFormat,
     isMultisampleSupported,
+    resolveEffectiveViewFormat,
+    resolveTextureSampleType,
+    isTextureSampleTypeCompatible,
   } = enums;
 
   const readU64Offset =
@@ -347,6 +351,278 @@
       return proc._textureTwins;
     }
     return null;
+  }
+
+  function unwrapTwinView(twinOrView) {
+    if (!twinOrView || typeof twinOrView !== 'object') return null;
+    if (twinOrView.view && typeof twinOrView.view === 'object') {
+      return twinOrView.view;
+    }
+    return twinOrView;
+  }
+
+  function extractFormatFromViewOrRecord(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    if (typeof obj.twinFormat === 'string' && obj.twinFormat.length > 0) return obj.twinFormat;
+    if (typeof obj.format === 'string' && obj.format.length > 0) return obj.format;
+    if (obj.viewDesc && typeof obj.viewDesc.format === 'string' && obj.viewDesc.format.length > 0) {
+      return obj.viewDesc.format;
+    }
+    if (obj.texture && typeof obj.texture === 'object') {
+      if (typeof obj.texture.format === 'string' && obj.texture.format.length > 0) {
+        return obj.texture.format;
+      }
+      if (
+        obj.texture.desc &&
+        typeof obj.texture.desc.format === 'string' &&
+        obj.texture.desc.format.length > 0
+      ) {
+        return obj.texture.desc.format;
+      }
+    }
+    return null;
+  }
+
+  function resolveTwinFormat(twinObj, fallbackFormat = null) {
+    const direct = extractFormatFromViewOrRecord(twinObj);
+    if (direct) return direct;
+    if (twinObj && typeof twinObj === 'object' && twinObj.view && typeof twinObj.view === 'object') {
+      const inner = extractFormatFromViewOrRecord(twinObj.view);
+      if (inner) return inner;
+    }
+    return typeof fallbackFormat === 'string' && fallbackFormat.length > 0 ? fallbackFormat : null;
+  }
+
+  function extractExplicitSampleType(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    if (typeof obj.twinSampleType === 'string' && obj.twinSampleType.length > 0) {
+      return obj.twinSampleType;
+    }
+    if (typeof obj.sampleType === 'string' && obj.sampleType.length > 0) {
+      return obj.sampleType;
+    }
+    if (obj.view && typeof obj.view === 'object') {
+      if (typeof obj.view.twinSampleType === 'string' && obj.view.twinSampleType.length > 0) {
+        return obj.view.twinSampleType;
+      }
+      if (typeof obj.view.sampleType === 'string' && obj.view.sampleType.length > 0) {
+        return obj.view.sampleType;
+      }
+    }
+    return null;
+  }
+
+  function resolveTwinSampleType(twinObj, device, fallbackSampleType = null, fallbackFormat = null) {
+    const explicit = extractExplicitSampleType(twinObj);
+    if (explicit) return explicit;
+    const fmt = resolveTwinFormat(twinObj, fallbackFormat);
+    if (fmt) return resolveTextureSampleType(fmt, device);
+    return typeof fallbackSampleType === 'string' && fallbackSampleType.length > 0
+      ? fallbackSampleType
+      : null;
+  }
+
+  function isSampleTypeCompatibleExact(actualSampleType, expectedSampleType) {
+    const expected = expectedSampleType || 'float';
+    if (!actualSampleType) return false;
+    if (expected === 'unfilterable-float') {
+      return (
+        actualSampleType === 'float' ||
+        actualSampleType === 'unfilterable-float' ||
+        actualSampleType === 'depth'
+      );
+    }
+    return actualSampleType === expected;
+  }
+
+  function isTwinCompatibleWithExpectedSampleType(
+    twinObj,
+    expectedSampleType,
+    device,
+    fallbackSampleType = null,
+    fallbackFormat = null
+  ) {
+    const expected = expectedSampleType || 'float';
+    const twinFmt = resolveTwinFormat(twinObj, fallbackFormat);
+    if (twinFmt && !isTextureSampleTypeCompatible(twinFmt, expected, device)) {
+      return false;
+    }
+    const explicitSt = extractExplicitSampleType(twinObj);
+    if (explicitSt) {
+      return isSampleTypeCompatibleExact(explicitSt, expected);
+    }
+    if (twinFmt) {
+      return true;
+    }
+    if (typeof fallbackSampleType === 'string' && fallbackSampleType.length > 0) {
+      return isSampleTypeCompatibleExact(fallbackSampleType, expected);
+    }
+    return false;
+  }
+
+  function maybeRecordRejectedInt(out, expectedSampleType, fmt) {
+    if (
+      expectedSampleType !== 'uint' &&
+      expectedSampleType !== 'sint' &&
+      expectedSampleType !== 'depth'
+    ) {
+      const intSt = classifyIntegerTextureSampleType(fmt);
+      if (intSt) {
+        out.rejectedIntFormat = fmt;
+        out.rejectedIntSampleType = intSt;
+      }
+    }
+  }
+
+  /**
+   * Zero-alloc texture-view / twin resolver for auto-layout remapping.
+   * Enforces strict `expectedSampleType` compatibility for both raw views and texture twins:
+   * - rejects r32float twins for 'depth' slots (and depth32float twins for 'float'/'uint'/'sint' slots)
+   * - resolves raw source views when source format is natively compatible and `r.isTwinView` is set
+   * - falls back to `out.ok = false` (recording optional integer sample-type hint) on mismatch.
+   */
+  function resolveRemapTextureViewForSampleType(
+    handler,
+    proc,
+    r,
+    b,
+    chosenView,
+    liveTexForDep,
+    out
+  ) {
+    out.ok = true;
+    out.view = chosenView;
+    out.rejectedIntFormat = null;
+    out.rejectedIntSampleType = null;
+    const expectedSampleType = (b && b.sampleType) || 'float';
+    if (r.textureFormat) {
+      const candAspect = (r.viewDesc && r.viewDesc.aspect) || 'all';
+      const effectiveCandFormat = resolveEffectiveViewFormat(r.textureFormat, candAspect);
+      const twins = resolveTextureTwins(handler);
+      if (!isTextureSampleTypeCompatible(effectiveCandFormat, expectedSampleType, handler.device)) {
+        if (
+          twins &&
+          (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
+          !b.multisampled &&
+          Number.isInteger(r.planeTextureId) &&
+          r.planeTextureId > 0 &&
+          liveTexForDep &&
+          twins.canCreateTwinForFormat(r.textureFormat, effectiveCandFormat, expectedSampleType)
+        ) {
+          if (
+            r.isTwinView &&
+            r.textureObj === liveTexForDep &&
+            chosenView &&
+            chosenView.destroyed !== true &&
+            isTwinCompatibleWithExpectedSampleType(
+              chosenView,
+              expectedSampleType,
+              handler.device,
+              r.twinSampleType || null,
+              r.twinFormat || null
+            )
+          ) {
+            return out;
+          }
+          const texMeta =
+            (handler.textureMeta && handler.textureMeta.get(r.planeTextureId)) ||
+            (proc && proc._textureMeta && proc._textureMeta.get(r.planeTextureId)) ||
+            null;
+          const rawTwin = twins.getOrCreateTwinView(
+            r.planeTextureId,
+            liveTexForDep,
+            texMeta,
+            r.viewDesc || EMPTY_TEXTURE_VIEW_DESC,
+            expectedSampleType
+          );
+          const twinView = unwrapTwinView(rawTwin);
+          if (
+            twinView &&
+            twinView.destroyed !== true &&
+            isTwinCompatibleWithExpectedSampleType(
+              rawTwin,
+              expectedSampleType,
+              handler.device,
+              expectedSampleType,
+              null
+            )
+          ) {
+            out.view = twinView;
+            return out;
+          }
+          maybeRecordRejectedInt(out, expectedSampleType, effectiveCandFormat);
+          out.ok = false;
+          out.view = null;
+          return out;
+        }
+        maybeRecordRejectedInt(out, expectedSampleType, effectiveCandFormat);
+        out.ok = false;
+        out.view = null;
+        return out;
+      }
+      if (
+        r.isTwinView ||
+        (expectedSampleType === 'depth' &&
+          isCombinedDepthStencilFormat(r.textureFormat) &&
+          candAspect === 'all')
+      ) {
+        let rawView = null;
+        if (Number.isInteger(r.planeTextureId) && r.planeTextureId > 0) {
+          let rawViewDesc = r.viewDesc || EMPTY_TEXTURE_VIEW_DESC;
+          if (
+            expectedSampleType === 'depth' &&
+            isCombinedDepthStencilFormat(r.textureFormat) &&
+            (!rawViewDesc.aspect || rawViewDesc.aspect === 'all')
+          ) {
+            rawViewDesc = copyViewDescWithOverrides(rawViewDesc, { aspect: 'depth-only' });
+          }
+          rawView = handler._textureView(r.planeTextureId, rawViewDesc);
+          if (!rawView || rawView.destroyed === true) {
+            handler._packetError = null;
+            rawView = null;
+          }
+        }
+        if (rawView) {
+          out.view = rawView;
+          return out;
+        }
+        if (
+          !r.isTwinView ||
+          !isTwinCompatibleWithExpectedSampleType(
+            chosenView,
+            expectedSampleType,
+            handler.device,
+            r.twinSampleType || null,
+            r.twinFormat || null
+          )
+        ) {
+          out.ok = false;
+          out.view = null;
+        }
+      }
+      return out;
+    }
+    if (
+      r.isTwinView ||
+      r.twinSampleType ||
+      r.twinFormat ||
+      resolveTwinFormat(chosenView, null) ||
+      (chosenView && (chosenView.twinSampleType || chosenView.sampleType))
+    ) {
+      if (
+        !isTwinCompatibleWithExpectedSampleType(
+          chosenView,
+          expectedSampleType,
+          handler.device,
+          r.twinSampleType || null,
+          r.twinFormat || null
+        )
+      ) {
+        out.ok = false;
+        out.view = null;
+      }
+    }
+    return out;
   }
 
 
@@ -837,6 +1113,11 @@
     markDestroyedDummyObject,
     isMarkedDestroyedObject,
     resolveTextureTwins,
+    unwrapTwinView,
+    resolveTwinFormat,
+    resolveTwinSampleType,
+    isTwinCompatibleWithExpectedSampleType,
+    resolveRemapTextureViewForSampleType,
     evictOldestDummyIfFull,
     countBindGroupFallback,
     dummyResource,

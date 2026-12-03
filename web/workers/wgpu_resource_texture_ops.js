@@ -154,16 +154,21 @@
           if (pc && typeof pc.endPass === 'function') {
             pc.endPass();
           }
+          const ps = processor._presentState || null;
+          const liveEncoder =
+            (ps && ps.encoder) ||
+            (pc && (!ps || !ps.lastFinishedEncoder || pc.encoder !== ps.lastFinishedEncoder)
+              ? pc.encoder
+              : null);
           if (
             texture &&
             texture.destroyed !== true &&
             stagingBuffer &&
             stagingBuffer.destroyed !== true &&
-            pc &&
-            pc.encoder &&
-            typeof pc.encoder.copyBufferToTexture === 'function'
+            liveEncoder &&
+            typeof liveEncoder.copyBufferToTexture === 'function'
           ) {
-            pc.encoder.copyBufferToTexture(copySrc, copyDst, copySize);
+            liveEncoder.copyBufferToTexture(copySrc, copyDst, copySize);
             if (
               processor._textureTwins &&
               typeof processor._textureTwins.markTextureObjectWritten === 'function'

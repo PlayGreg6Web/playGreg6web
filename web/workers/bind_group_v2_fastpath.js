@@ -385,6 +385,8 @@
       boundResource: undefined,
       entryUsedDummy: undefined,
       isTwinView: undefined,
+      twinSampleType: undefined,
+      twinFormat: undefined,
     };
   }
 

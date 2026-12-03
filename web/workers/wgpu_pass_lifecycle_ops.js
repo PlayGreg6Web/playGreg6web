@@ -315,6 +315,7 @@
       const ps = processor._presentState;
       if (ps) {
         ps.encoder = null;
+        ps.lastFinishedEncoder = null;
         ps.activeSwapchain = null;
         ps.swapchainTexture = null;
         ps.swapchainView = null;

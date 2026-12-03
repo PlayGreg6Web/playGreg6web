@@ -191,6 +191,26 @@
     'PlayGta6BindGroupFallbackResources',
     'resolveTextureTwins'
   );
+  const unwrapTwinView = bindSiblingFn(
+    fallbackRes,
+    'PlayGta6BindGroupFallbackResources',
+    'unwrapTwinView'
+  );
+  const resolveTwinFormat = bindSiblingFn(
+    fallbackRes,
+    'PlayGta6BindGroupFallbackResources',
+    'resolveTwinFormat'
+  );
+  const resolveTwinSampleType = bindSiblingFn(
+    fallbackRes,
+    'PlayGta6BindGroupFallbackResources',
+    'resolveTwinSampleType'
+  );
+  const isTwinCompatibleWithExpectedSampleType = bindSiblingFn(
+    fallbackRes,
+    'PlayGta6BindGroupFallbackResources',
+    'isTwinCompatibleWithExpectedSampleType'
+  );
   const acquireZeroPaddedBufferCopy = bindSiblingFn(
     fallbackRes,
     'PlayGta6BindGroupFallbackResources',
@@ -493,17 +513,33 @@
                 liveFmt &&
                 twins.canCreateTwinForFormat(liveFmt, effectiveLiveFmt, expectedSampleType)
             );
-            const view = rebuildNeedsTwin
-              ? twins.getOrCreateTwinView(
-                  r.planeTextureId,
-                  liveTex,
-                  liveMeta,
-                  effViewDesc,
-                  expectedSampleType
+            let rawTwin = null;
+            let view = null;
+            if (rebuildNeedsTwin) {
+              rawTwin = twins.getOrCreateTwinView(
+                r.planeTextureId,
+                liveTex,
+                liveMeta,
+                effViewDesc,
+                expectedSampleType
+              );
+              const unwrapped = unwrapTwinView(rawTwin);
+              if (
+                unwrapped &&
+                unwrapped.destroyed !== true &&
+                isTwinCompatibleWithExpectedSampleType(
+                  rawTwin,
+                  expectedSampleType,
+                  handler.device,
+                  expectedSampleType,
+                  null
                 )
-              : sampleTypeIncompatible
-                ? null
-                : handler._textureView(r.planeTextureId, effViewDesc);
+              ) {
+                view = unwrapped;
+              }
+            } else if (!sampleTypeIncompatible) {
+              view = handler._textureView(r.planeTextureId, effViewDesc);
+            }
             if (view && view.destroyed !== true) {
               nextRes = view;
               r.textureObj = liveTex;
@@ -522,6 +558,10 @@
               r.isDummy = false;
               r.entryUsedDummy = false;
               r.isTwinView = rebuildNeedsTwin ? true : undefined;
+              r.twinSampleType = rebuildNeedsTwin
+                ? resolveTwinSampleType(rawTwin, handler.device, expectedSampleType, null)
+                : undefined;
+              r.twinFormat = rebuildNeedsTwin ? resolveTwinFormat(rawTwin, null) : undefined;
               r.isWritableTexture = Boolean(
                 !rebuildNeedsTwin && le && le.storageTexture && le.storageTexture.access !== 'read-only'
               );
@@ -563,6 +603,8 @@
           r.isDummy = true;
           r.entryUsedDummy = true;
           r.isTwinView = undefined;
+          r.twinSampleType = undefined;
+          r.twinFormat = undefined;
           r.isWritableTexture = false;
           r.isSampledTexture = false;
         }

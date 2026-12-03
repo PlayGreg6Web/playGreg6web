@@ -746,6 +746,7 @@
   function createInitialPresentState() {
     return {
       encoder: null,
+      lastFinishedEncoder: null,
       activeSwapchain: null,
       swapchainTexture: null,
       swapchainView: null,

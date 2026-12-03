@@ -228,6 +228,10 @@
         ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
         this._maybeFlushSubmitChunkAtPassBoundary(processor);
       }
+      if (!ps.encoder) {
+        processor._resetActivePassState();
+        return null;
+      }
       let aliasRes = null;
       try {
         aliasRes = resolver.resolvePassAliases(ps.encoder, descs, ps.activeGroupDynamicOffsets);
@@ -530,9 +534,10 @@
         processor.stagingPool.prepareSubmit();
       }
 
+      const finishedEncoder = ps.encoder;
       let chunkCb = null;
       try {
-        chunkCb = ps.encoder.finish();
+        chunkCb = finishedEncoder.finish();
       } catch (err) {
         processor._notePresentSubmitFailure(err);
       }
@@ -551,6 +556,7 @@
       } catch (err) {
         processor._notePresentSubmitFailure(err);
       }
+      ps.lastFinishedEncoder = finishedEncoder;
       ps.encoder = nextEncoder;
       if (processor._passControl) {
         processor._passControl.encoder = nextEncoder;
@@ -1021,6 +1027,15 @@
       }
       clearRenderPassUsageTracking(ps);
       ps.passHasAppliedAliasRemap = false;
+      if (!ps.encoder) {
+        for (let i = 0; i < savedVbCount; i += 1) savedVbs[i].buffer = null;
+        savedExtraVbs.length = 0;
+        savedIb.buffer = null;
+        clearActiveRenderPassAttachments(ps);
+        clearDeferredRenderBindGroups(ps);
+        processor._resetActivePassState();
+        return out;
+      }
 
       let aliasRes = null;
       if (resolveAliases && processor._passAliasResolver && typeof processor._passAliasResolver.resolvePassAliases === 'function') {

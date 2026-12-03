@@ -335,7 +335,11 @@
           if (!srcBuffer) {
             fallbackReason = 'failed to allocate tiled staging buffer';
           } else {
+            const ps = processor._presentState || null;
             let encoder = opts.encoder || null;
+            if (encoder && ps && ps.lastFinishedEncoder && encoder === ps.lastFinishedEncoder) {
+              encoder = ps.encoder || null;
+            }
             let ownsEncoder = false;
             let usedPendingEncoder = false;
             if (!encoder) {
@@ -754,6 +758,14 @@
       ) {
         return;
       }
+      const ps = processor && processor._presentState ? processor._presentState : null;
+      let liveEncoder = (ps && ps.encoder) || encoder;
+      if (ps && ps.lastFinishedEncoder && liveEncoder === ps.lastFinishedEncoder) {
+        if (!ps.encoder) {
+          return;
+        }
+        liveEncoder = ps.encoder;
+      }
       if (copyParams && copyParams.transcode) {
         const transcodeApi = this._getTextureCopyTranscodeApi();
         if (!transcodeApi || typeof transcodeApi.encodeTextureCopyTranscodeOnEncoder !== 'function') {
@@ -768,7 +780,7 @@
           scratchPool = processor._transcodeScratchPool || null;
         }
         const res = transcodeApi.encodeTextureCopyTranscodeOnEncoder(
-          encoder,
+          liveEncoder,
           device,
           copyParams,
           scratchPool,
@@ -785,10 +797,10 @@
         }
         return res;
       }
-      if (!encoder || typeof encoder.copyTextureToTexture !== 'function') {
+      if (!liveEncoder || typeof liveEncoder.copyTextureToTexture !== 'function') {
         throw new Error('encoder lacks copyTextureToTexture');
       }
-      encoder.copyTextureToTexture(
+      liveEncoder.copyTextureToTexture(
         {
           texture: copyParams.srcTexture,
           mipLevel: copyParams.srcMip,
@@ -1136,7 +1148,15 @@
             if (pc && typeof pc.endPass === 'function') {
               pc.endPass();
             }
-            processor._encodeCopyTextureOnEncoder(pc ? pc.encoder : null, copyParams);
+            const ps = processor._presentState || null;
+            const liveEncoder =
+              (ps && ps.encoder) ||
+              (pc && (!ps || !ps.lastFinishedEncoder || pc.encoder !== ps.lastFinishedEncoder)
+                ? pc.encoder
+                : null);
+            if (liveEncoder) {
+              processor._encodeCopyTextureOnEncoder(liveEncoder, copyParams);
+            }
           },
         });
         processor._copyTextureStats.copied += 1;
