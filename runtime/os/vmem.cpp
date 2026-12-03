@@ -467,6 +467,10 @@ void VirtualMemoryArena::rw_unlock_exclusive() const {
     futex_wake_all(rw_state_);
 }
 
+bool VirtualMemoryArena::exclusive_pending_for_testing() const {
+    return (rw_state_.load(std::memory_order_acquire) & kRwWriterFlag) != 0;
+}
+
 VirtualMemoryArena::ReadHold& VirtualMemoryArena::ReadHold::operator=(ReadHold&& other) noexcept {
     if (this != &other) {
         unlock();

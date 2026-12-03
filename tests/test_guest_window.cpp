@@ -1122,6 +1122,14 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
     std::atomic<int> readers_ready{0};
     std::atomic<uint64_t> torn_reads{0};
     std::atomic<uint64_t> total_scans{0};
+    // Mapping calls started by the relocation storm below. A retired frame is only kept until its
+    // grace window (kRetiredFrameMappedEpochGrace epochs / 20 ms) runs out, and at once when the
+    // pool has no free span left (reclaim pass 1), so a reader descheduled mid-scan on a loaded CI
+    // VM can legitimately read a reused frame. Such a reclaim needs a mapping call that started
+    // after the reader loaded its delta (the call that retired the frame cannot reuse it: it was
+    // still a live member then), so a scan with no call started during it must be exact.
+    std::atomic<uint64_t> mutations_started{0};
+    std::atomic<uint64_t> overlapped_scans{0};
     constexpr int kReaders = 4;
     std::vector<std::thread> readers;
     for (int t = 0; t < kReaders; ++t) {
@@ -1131,20 +1139,35 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
             while (!stop.load(std::memory_order_relaxed)) {
                 // Simulate lifted --contiguous-runs code: load delta for slot0 once, then read
                 // straight across the 64 KiB boundary into slot1 without a straddle check.
+                const uint64_t seq0 = mutations_started.load(std::memory_order_seq_cst);
                 const uint64_t delta = static_cast<uint64_t>(
                     std::atomic_ref<int64_t>(__playgta6_window_table[slot0]).load(std::memory_order_acquire));
                 if (delta == gw::kTrapDelta) {
                     torn_reads.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
+                // A mismatch counts only when no mapping call started during the scan (see above).
+                const auto report_mismatch = [&] {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (mutations_started.load(std::memory_order_seq_cst) != seq0) {
+                        overlapped_scans.fetch_add(1, std::memory_order_relaxed);
+                        return false;
+                    }
+                    torn_reads.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                };
                 const auto* words = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(run_va + delta));
-                for (size_t i = 0; i < 2 * kWordsPerPage; i += 17) {
+                bool mismatch = false;
+                for (size_t i = 0; i < 2 * kWordsPerPage && !mismatch; i += 17) {
                     const size_t p = i / kWordsPerPage;
                     const size_t w = i % kWordsPerPage;
-                    if (words[i] != expected_word(p, w)) {
-                        torn_reads.fetch_add(1, std::memory_order_relaxed);
+                    mismatch = words[i] != expected_word(p, w);
+                }
+                if (mismatch) {
+                    if (report_mismatch()) {
                         return;
                     }
+                    continue;
                 }
                 // Also verify the exact 64 KiB straddle word.
                 uint64_t straddle = 0;
@@ -1157,8 +1180,10 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
                 std::memcpy(&expect_straddle, reinterpret_cast<const uint8_t*>(&last_p0) + 4, 4);
                 std::memcpy(reinterpret_cast<uint8_t*>(&expect_straddle) + 4, &first_p1, 4);
                 if (straddle != expect_straddle) {
-                    torn_reads.fetch_add(1, std::memory_order_relaxed);
-                    return;
+                    if (report_mismatch()) {
+                        return;
+                    }
+                    continue;
                 }
                 total_scans.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1178,6 +1203,10 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
     const uint64_t blocker_slot = W + 64 * k64K;
     const uint64_t third_slot = run_va + 2 * k64K;
     const uint64_t unmap_zero[] = {0};
+    const auto map_one = [&](const uint64_t* va, const uint64_t* pg) {
+        mutations_started.fetch_add(1, std::memory_order_seq_cst);
+        return pg6_xbox_XMemMapPhysicalPagesScatter(va, 1, pg);
+    };
     constexpr size_t kRelocationRounds = 32;
     for (size_t r = 0; r < kRelocationRounds; ++r) {
         // Find which pool page currently sits right after `run_va + k64K` and pin it in blocker_slot.
@@ -1193,7 +1222,7 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
             const size_t owner_idx = static_cast<size_t>((stamped >> 32) - 1);
             if (owner_idx >= 2 && owner_idx < kPool) {
                 const uint64_t bpg = pfn[owner_idx];
-                CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&blocker_slot, 1, &bpg) == 1);
+                CHECK(map_one(&blocker_slot, &bpg) == 1);
             }
         }
         const uint64_t third_pg = pfn[2 + (r % 20)];
@@ -1202,12 +1231,12 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
             std::memcpy(&b_word, static_cast<const uint8_t*>(gw::slot_host(blocker_slot)) + 8, sizeof(b_word));
             const size_t b_idx = static_cast<size_t>((b_word >> 32) - 1);
             const uint64_t use_pg = (b_idx == 2 + (r % 20)) ? pfn[30 + (r % 20)] : third_pg;
-            CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&third_slot, 1, &use_pg) == 1);
+            CHECK(map_one(&third_slot, &use_pg) == 1);
         } else {
-            CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&third_slot, 1, &third_pg) == 1);
+            CHECK(map_one(&third_slot, &third_pg) == 1);
         }
-        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&third_slot, 1, unmap_zero) == 1);
-        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&blocker_slot, 1, unmap_zero) == 1);
+        CHECK(map_one(&third_slot, unmap_zero) == 1);
+        CHECK(map_one(&blocker_slot, unmap_zero) == 1);
     }
 
     stop.store(true, std::memory_order_release);
@@ -1217,6 +1246,9 @@ void test_xmem_concurrent_relocation_no_torn_reads() {
 
     const XMemWindowContiguity c = xmem_window_contiguity();
     const gw::Stats ws = gw::stats();
+    std::printf("  concurrent relocation: %llu clean scans, %llu mismatches overlapping a mapping call\n",
+                static_cast<unsigned long long>(total_scans.load()),
+                static_cast<unsigned long long>(overlapped_scans.load()));
     CHECK(torn_reads.load() == 0);
     CHECK(total_scans.load() > 0);
     CHECK(c.run_relocations >= 16);

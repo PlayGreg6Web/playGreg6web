@@ -108,7 +108,13 @@ void test_arena_lock_handoff_is_prompt() {
             CHECK(arena.write(a, page.data(), kPageSize));  // exclusive: waits for `hold`
             written = true;
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));  // the writer flag is up by now
+        // Start the readers only once the writer has queued: a reader that got in before it would
+        // read the previous round's bytes (a loaded CI VM can delay the writer thread for > 30 ms).
+        const auto queued_by = Clock::now() + std::chrono::seconds(10);
+        while (!arena.exclusive_pending_for_testing() && Clock::now() < queued_by) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(arena.exclusive_pending_for_testing());
         std::atomic<int64_t> done_at_ns[kReaders] = {};
         std::atomic<int> torn{0};
         std::vector<std::thread> readers;

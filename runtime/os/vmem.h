@@ -372,6 +372,9 @@ public:
     // released). On failure `hold` is empty. Use it when the bytes are read in place rather than
     // copied (a bare host_ptr_const pointer can be unmapped by another thread right after it returns).
     const uint8_t* host_ptr_const_held(uint64_t addr, size_t len, ReadHold& hold) const;
+    // True while a writer has announced itself on the arena lock (new shared holders now queue
+    // behind it). For tests that need the writer queued before they start readers.
+    bool exclusive_pending_for_testing() const;
 
     // Unchecked translation (what lifted code does): guest_base() + va, and back.
     uint8_t* translate(uint64_t va) const {
