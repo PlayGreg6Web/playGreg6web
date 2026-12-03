@@ -25,7 +25,8 @@
   const DEFAULT_CONFIG = Object.freeze({
     enabled: false,
     heavyFrames: DEFAULT_HEAVY_FRAMES,
-    minDrawsForHeavy: 20,
+    minDrawsForHeavy: 100,
+    minPassesForHeavy: 10,
     maxTexturesPerCapture: 32,
     maxReadbackBytes: DEFAULT_MAX_READBACK_BYTES,
   });
@@ -591,6 +592,8 @@
     }
     const minDrawsForHeavy = Number.isFinite(opts.minDrawsForHeavy)
       ? Math.max(0, opts.minDrawsForHeavy | 0) : DEFAULT_CONFIG.minDrawsForHeavy;
+    const minPassesForHeavy = Number.isFinite(opts.minPassesForHeavy)
+      ? Math.max(0, opts.minPassesForHeavy | 0) : DEFAULT_CONFIG.minPassesForHeavy;
     const maxTexturesPerCapture = Number.isFinite(opts.maxTexturesPerCapture)
       ? Math.max(0, opts.maxTexturesPerCapture | 0) : DEFAULT_CONFIG.maxTexturesPerCapture;
     const maxReadbackBytes = Number.isFinite(opts.maxReadbackBytes)
@@ -598,7 +601,7 @@
     const logFn = typeof opts.logFn === 'function' ? opts.logFn : defaultLogFn;
     const config = Object.freeze({
       enabled: true, heavyFrames: Object.freeze(Array.from(heavyFrameSet)),
-      minDrawsForHeavy, maxTexturesPerCapture, maxReadbackBytes,
+      minDrawsForHeavy, minPassesForHeavy, maxTexturesPerCapture, maxReadbackBytes,
     });
     const passes = [];
     let heavyFrameCount = 0;
@@ -608,13 +611,20 @@
       enabled: true,
       config,
       isEnabled() { return true; },
-      shouldCaptureFrame(heavyFrameIndex, drawCount) {
-        return (drawCount === undefined || drawCount >= minDrawsForHeavy) && heavyFrameSet.has(heavyFrameIndex | 0);
+      shouldCaptureFrame(heavyFrameIndex, drawCount, passCount) {
+        if (!heavyFrameSet.has(heavyFrameIndex | 0)) return false;
+        if (drawCount !== undefined && (Number.isFinite(drawCount) ? drawCount : 0) < minDrawsForHeavy) return false;
+        const effectivePasses = passCount !== undefined
+          ? (Number.isFinite(passCount) ? passCount : 0)
+          : (passes.length > 0 ? passes.length : undefined);
+        if (effectivePasses !== undefined && effectivePasses < minPassesForHeavy) return false;
+        return true;
       },
-      beginFrame(frameIndex, drawCount) {
+      beginFrame(frameIndex, drawCount, passCount) {
         passes.length = 0;
         currentFrameIndex = Number.isFinite(frameIndex) ? frameIndex : null;
         if ((Number.isFinite(drawCount) ? drawCount : 0) < minDrawsForHeavy) return false;
+        if (passCount !== undefined && (Number.isFinite(passCount) ? passCount : 0) < minPassesForHeavy) return false;
         heavyFrameCount++;
         return heavyFrameSet.has(heavyFrameCount);
       },

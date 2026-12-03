@@ -73,7 +73,8 @@ test('disabled probe has zero overhead and never touches GPU device', async () =
 
 test('configuration defaults and heavy-frame gating trigger on configured frames', () => {
   assert.deepEqual(probeMod.DEFAULT_CONFIG.heavyFrames, [1, 10, 30, 55, 80]);
-  assert.equal(probeMod.DEFAULT_CONFIG.minDrawsForHeavy, 20);
+  assert.equal(probeMod.DEFAULT_CONFIG.minDrawsForHeavy, 100);
+  assert.equal(probeMod.DEFAULT_CONFIG.minPassesForHeavy, 10);
   assert.equal(probeMod.DEFAULT_CONFIG.maxTexturesPerCapture, 32);
   assert.equal(probeMod.DEFAULT_MAX_READBACK_BYTES, 128 * 1024 * 1024);
   assert.equal(probeMod.DEFAULT_CONFIG.maxReadbackBytes, 128 * 1024 * 1024);
@@ -82,24 +83,82 @@ test('configuration defaults and heavy-frame gating trigger on configured frames
     enabled: true,
     heavyFrames: [1, 3],
     minDrawsForHeavy: 10,
+    minPassesForHeavy: 0,
   });
   assert.equal(probe.isEnabled(), true);
-  assert.equal(probe.shouldCaptureFrame(1, 5), false);
-  assert.equal(probe.shouldCaptureFrame(1, 10), true);
-  assert.equal(probe.shouldCaptureFrame(2, 50), false);
+  assert.equal(probe.config.minDrawsForHeavy, 10);
+  assert.equal(probe.config.minPassesForHeavy, 0);
+  assert.equal(probe.shouldCaptureFrame(1, 5, 0), false);
+  assert.equal(probe.shouldCaptureFrame(1, 10, 0), true);
+  assert.equal(probe.shouldCaptureFrame(2, 50, 0), false);
 
   // Non-heavy frames do not increment heavyFrameCount.
-  assert.equal(probe.beginFrame(100, 4), false);
-  assert.equal(probe.beginFrame(101, 9), false);
+  assert.equal(probe.beginFrame(100, 4, 0), false);
+  assert.equal(probe.beginFrame(101, 9, 0), false);
   // Heavy #1 -> capture
-  assert.equal(probe.beginFrame(102, 10), true);
+  assert.equal(probe.beginFrame(102, 10, 0), true);
   // Heavy #2 -> skip
-  assert.equal(probe.beginFrame(103, 25), false);
+  assert.equal(probe.beginFrame(103, 25, 0), false);
   // Heavy #3 -> capture
-  assert.equal(probe.beginFrame(104, 30), true);
+  assert.equal(probe.beginFrame(104, 30, 0), true);
 
   probe.reset();
-  assert.equal(probe.beginFrame(200, 12), true);
+  assert.equal(probe.beginFrame(200, 12, 0), true);
+});
+
+test('default 3D thresholds skip 2D menu/UI frames (23 draws, 3 passes) and capture 3D world frames (120 draws, 12 passes) as heavy=#1', () => {
+  const probe = probeMod.createFrameVisualProbe({ enabled: true });
+  assert.equal(probe.config.minDrawsForHeavy, 100);
+  assert.equal(probe.config.minPassesForHeavy, 10);
+
+  // 2D menu/UI frames (23 draws, 3 passes) must NEVER count as heavy or burn capture slots.
+  assert.equal(probe.shouldCaptureFrame(1, 23, 3), false);
+  for (let f = 58; f <= 65; f++) {
+    assert.equal(probe.beginFrame(f, 23, 3), false);
+  }
+  // High-draw 2D UI frame with only 3 passes must also be rejected by minPassesForHeavy.
+  assert.equal(probe.shouldCaptureFrame(1, 150, 3), false);
+  assert.equal(probe.beginFrame(66, 150, 3), false);
+  // Low-draw multi-pass frame must also be rejected by minDrawsForHeavy.
+  assert.equal(probe.shouldCaptureFrame(1, 50, 15), false);
+  assert.equal(probe.beginFrame(67, 50, 15), false);
+
+  // shouldCaptureFrame also checks pass count tracked via recordPassSummary when passCount is omitted.
+  for (let p = 0; p < 3; p++) probe.recordPassSummary({ passIdx: p, drawCount: 40 });
+  assert.equal(probe.shouldCaptureFrame(1, 120), false);
+  for (let p = 3; p < 12; p++) probe.recordPassSummary({ passIdx: p, drawCount: 10 });
+  assert.equal(probe.shouldCaptureFrame(1, 120), true);
+
+  // First true 3D world frame (120 draws, 12 passes) MUST capture as heavy=#1.
+  assert.equal(probe.shouldCaptureFrame(1, 120, 12), true);
+  assert.equal(probe.beginFrame(90, 120, 12), true);
+  for (let p = 0; p < 12; p++) probe.recordPassSummary({ passIdx: p, drawCount: 10, drawnCount: 10 });
+  const parsed = JSON.parse(probe.formatPassReport().slice('[visual_probe_passes] '.length));
+  assert.equal(parsed.frameIndex, 90);
+  assert.equal(parsed.heavyFrame, 1);
+  assert.equal(parsed.passCount, 12);
+  assert.equal(parsed.totalDraws, 120);
+
+  // Explicit test overrides { minDrawsForHeavy: 1, minPassesForHeavy: 0 } and { minDrawsForHeavy: 20, minPassesForHeavy: 1 } work cleanly.
+  const zeroPassProbe = probeMod.createFrameVisualProbe({
+    enabled: true,
+    heavyFrames: [1],
+    minDrawsForHeavy: 1,
+    minPassesForHeavy: 0,
+  });
+  assert.equal(zeroPassProbe.shouldCaptureFrame(1, 1, 0), true);
+  assert.equal(zeroPassProbe.beginFrame(1, 1, 0), true);
+
+  const singlePassProbe = probeMod.createFrameVisualProbe({
+    enabled: true,
+    heavyFrames: [1],
+    minDrawsForHeavy: 20,
+    minPassesForHeavy: 1,
+  });
+  assert.equal(singlePassProbe.shouldCaptureFrame(1, 20, 0), false);
+  assert.equal(singlePassProbe.beginFrame(1, 20, 0), false);
+  assert.equal(singlePassProbe.shouldCaptureFrame(1, 20, 1), true);
+  assert.equal(singlePassProbe.beginFrame(2, 20, 1), true);
 });
 
 test('selectProbeTextures ranks Tier 0..3 targets ahead of generic and compressed textures under tight cap', () => {
@@ -490,6 +549,15 @@ test('captureFrameTextures bounds readback bytes, skips raw uncopyable depth & u
   assert.equal(logged.frameIndex, 42);
   assert.equal(logged.textureCount, 2);
   assert.equal(logged.totalReadbackBytes, 256 + 512);
+  for (const tex of logged.textures) {
+    assert.equal(typeof tex.stats.minVal, 'number');
+    assert.equal(typeof tex.stats.maxVal, 'number');
+    assert.equal(typeof tex.stats.meanVal, 'number');
+    assert.equal(typeof tex.stats.nonZeroPct, 'number');
+    assert.equal(typeof tex.stats.nanCount, 'number');
+  }
+  assert.equal(logged.textures[1].sourceFormat, 'depth32float');
+  assert.equal(logged.textures[1].readVia, 'r32float-twin');
 });
 
 test('captureFrameTextures isolates per-texture encoder errors and validation error scopes without dropping sibling textures', async () => {

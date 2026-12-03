@@ -1245,7 +1245,7 @@
       );
       const shouldCapture =
         typeof visualProbe.beginFrame === 'function'
-          ? Boolean(visualProbe.beginFrame(processor.frameCount, drawCount))
+          ? Boolean(visualProbe.beginFrame(processor.frameCount, drawCount, framePasses.length))
           : false;
       if (typeof visualProbe.recordPassSummary === 'function') {
         for (let i = 0; i < framePasses.length; i += 1) {

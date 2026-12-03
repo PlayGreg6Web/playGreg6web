@@ -433,6 +433,7 @@ test('enabled (visualProbe: true) worker init records concrete pass metadata and
       visualProbeOptions: {
         heavyFrames: [1],
         minDrawsForHeavy: 3,
+        minPassesForHeavy: 1,
         maxTexturesPerCapture: 16,
         maxReadbackBytes: 1024 * 1024,
         logFn: (line) => logs.push(line),
@@ -842,4 +843,121 @@ test('classic Web Worker importScripts loads frame_visual_probe.js via wgpu_work
   assert.ok(imported.includes('frame_visual_probe.js'), 'visualProbe: true init must load frame_visual_probe.js via importScripts');
   assert.ok(ctx.PlayGta6FrameVisualProbe, 'globalThis.PlayGta6FrameVisualProbe must be registered');
   assert.equal(handler.processor._visualProbe.enabled, true);
+});
+
+test('default visualProbe thresholds skip 2D menu frames (23 draws, 3 passes) and capture 3D world frame (120 draws, 12 passes) as heavy=#1', async () => {
+  const harness = createMockWebGpuHarness();
+  const logs = [];
+
+  await withMockNavigatorGpu(harness.mockGpu, async () => {
+    const handler = createWgpuWorkerHandler({
+      postMessage() {},
+      enableSwapchain: false,
+      enablePrewarmBridge: false,
+      requireNonBlackFrame: false,
+      logger: {
+        log: (line) => logs.push(line),
+        info() {},
+        warn() {},
+        error() {},
+      },
+    });
+    await handler.handleMessage({
+      init: true,
+      canvas: harness.offscreenCanvas,
+      width: 16,
+      height: 16,
+      requireNonBlackFrame: false,
+      visualProbe: true,
+      visualProbeOptions: {
+        logFn: (line) => logs.push(line),
+      },
+    });
+
+    const proc = handler.processor;
+    assert.equal(proc._visualProbe.config.minDrawsForHeavy, 100);
+    assert.equal(proc._visualProbe.config.minPassesForHeavy, 10);
+
+    const { hdr298 } = attachSceneTextures(proc, harness.payloadByTex);
+    proc.pipelines.set(7, { destroyed: false });
+    proc._pipelineMeta.set(7, {
+      id: 7,
+      topology: 'triangle-list',
+      cullMode: 'back',
+      depthCompare: 'greater-equal',
+      depthWriteEnabled: true,
+      isV2: true,
+      expectsGroup0: false,
+    });
+
+    const submitMultiPassFrame = (drawsPerPassList) => {
+      const begin = createPacketBuilder();
+      begin.push(OPCODES.BEGIN_FRAME, 0);
+      proc.executeCommandBuffer(begin.finish());
+      for (let p = 0; p < drawsPerPassList.length; p += 1) {
+        const desc = {
+          colorAttachments: [
+            { view: hdr298.createView(), textureId: 298, loadOp: 'clear', storeOp: 'store' },
+          ],
+        };
+        proc._passCommands.push({
+          type: 'renderState',
+          run(ctl) {
+            ctl.beginRenderPass(desc);
+          },
+        });
+        const draws = createPacketBuilder();
+        draws.push(OPCODES.SET_PIPELINE, 4, (dv, o) => dv.setUint32(o, 7, true));
+        for (let d = 0; d < drawsPerPassList[p]; d += 1) {
+          draws.push(OPCODES.DRAW, 16, (dv, o) => {
+            dv.setUint32(o, 3, true);
+            dv.setUint32(o + 4, 1, true);
+          });
+        }
+        proc.executeCommandBuffer(draws.finish());
+      }
+      const present = createPacketBuilder();
+      present.push(OPCODES.PRESENT, 0);
+      proc.executeCommandBuffer(present.finish());
+    };
+
+    // 5 consecutive 2D menu/UI frames (23 draws, 3 passes) must NOT burn heavy capture slots.
+    for (let f = 0; f < 5; f += 1) {
+      submitMultiPassFrame([8, 8, 7]);
+    }
+    // Also a high-draw 2D UI frame (120 draws, 3 passes) must NOT burn a slot due to minPassesForHeavy=10.
+    submitMultiPassFrame([40, 40, 40]);
+
+    assert.equal(proc.frameCount, 6);
+    assert.equal(logs.length, 0, '2D menu/UI frames must not emit visual probe logs under default thresholds');
+    assert.equal(harness.copyCalls.length, 0, '2D menu/UI frames must not trigger texture readback');
+    assert.equal(proc._lastVisualProbeCapturePromise, undefined);
+
+    // 3D world frame (120 draws across 12 passes) MUST capture as heavy=#1.
+    submitMultiPassFrame(new Array(12).fill(10));
+    assert.equal(proc.frameCount, 7);
+    assert.ok(proc._lastVisualProbeCapturePromise, '3D world frame should schedule async texture capture');
+    await proc._lastVisualProbeCapturePromise;
+
+    const drawsLog = logs.find((l) => typeof l === 'string' && l.startsWith('[visual_probe_draws] '));
+    assert.ok(drawsLog, '3D world frame must emit [visual_probe_draws]');
+    const drawsJson = JSON.parse(drawsLog.slice('[visual_probe_draws] '.length));
+    assert.equal(drawsJson.frameIndex, 7);
+    assert.equal(drawsJson.heavyFrame, 1);
+    assert.equal(drawsJson.passCount, 12);
+    assert.equal(drawsJson.totalDraws, 120);
+
+    const texLog = logs.find((l) => typeof l === 'string' && l.startsWith('[visual_probe_textures] '));
+    assert.ok(texLog, '3D world frame must emit [visual_probe_textures]');
+    const texJson = JSON.parse(texLog.slice('[visual_probe_textures] '.length));
+    assert.equal(texJson.frameIndex, 7);
+    assert.ok(texJson.textures.length > 0);
+    for (const tex of texJson.textures) {
+      assert.equal(typeof tex.stats.minVal, 'number');
+      assert.equal(typeof tex.stats.maxVal, 'number');
+      assert.equal(typeof tex.stats.meanVal, 'number');
+      assert.equal(typeof tex.stats.nonZeroPct, 'number');
+      assert.equal(typeof tex.stats.nanCount, 'number');
+    }
+  });
 });
