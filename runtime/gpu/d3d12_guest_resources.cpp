@@ -1,5 +1,6 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/gpu_va_watch.h"
+#include "gpu/int_storage_redirect.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -234,11 +235,14 @@ pso::WgpuTextureFormat storage_base_format(pso::WgpuTextureFormat mapped, bool a
     return mapped;
 }
 
-// Renderable float/color formats that lack STORAGE_BINDING when optional WebGPU features
-// (texture-formats-tier1 / bgra8unorm-storage) are absent: giving a 2D UAV texture RenderAttachment
-// usage lets state_bridge copy UAV results back via a non-quantizing fullscreen render pass instead
-// of dropping compute dispatches.
+// Renderable float/color and narrow integer formats that lack STORAGE_BINDING when optional WebGPU
+// features (texture-formats-tier1 / bgra8unorm-storage) are absent: giving a 2D UAV texture
+// RenderAttachment usage lets state_bridge copy UAV results back via a lossless fullscreen render
+// pass instead of dropping compute dispatches.
 bool renderable_uav_fallback(pso::WgpuTextureFormat f, uint32_t features) {
+    if (bridge::is_renderable_uav_int_format(f)) {
+        return true;
+    }
     using F = pso::WgpuTextureFormat;
     switch (f) {
         case F::Bgra8Unorm:
@@ -2837,7 +2841,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     if (can_store) {
         payload.usage_flags |= GpuTextureUsage::StorageBinding;
     } else if (can_render_uav) {
-        payload.usage_flags |= GpuTextureUsage::RenderAttachment;
+        payload.usage_flags |= GpuTextureUsage::RenderAttachment | GpuTextureUsage::CopySrc;
     }
     payload.format = static_cast<uint8_t>(create_format);
     if (const pso::WgpuTextureFormat sibling = pso::srgb_sibling(create_format);
@@ -5115,7 +5119,7 @@ bool Resource::initialize() {
                                         p.dimension == static_cast<uint8_t>(GpuTextureDimension::Dim2D) &&
                                         renderable_uav_fallback(create_format, features);
             p.usage_flags = GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst;
-            if ((desc_.Flags & ResourceFlags::DenyShaderResource) == 0) {
+            if ((desc_.Flags & ResourceFlags::DenyShaderResource) == 0 || can_render_uav) {
                 p.usage_flags |= GpuTextureUsage::TextureBinding;
             }
             if ((rt || depth || can_render_uav) && p.dimension != static_cast<uint8_t>(GpuTextureDimension::Dim1D)) {

@@ -10,6 +10,7 @@
 #include <string>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/int_storage_redirect.h"
 #include "gpu/pso_cache.h"
 #include "gpu/storage_texture_census.h"
 
@@ -225,6 +226,9 @@ inline uint8_t recommended_storage_hint_format(pso::DxgiFormat guest_dxgi,
     }
     if (wf == F::Bgra8UnormSrgb) {
         return static_cast<uint8_t>(F::Bgra8Unorm);
+    }
+    if (const uint8_t int_twin = preferred_int_storage_intermediate_format(wgpu_format); int_twin != 0) {
+        return int_twin;
     }
     return wgpu_format;
 }

@@ -597,6 +597,10 @@ else()
     target_link_libraries(test_d16s8_depth_twin_and_st_spill PRIVATE playgta6_core)
     add_test(NAME test_d16s8_depth_twin_and_st_spill COMMAND test_d16s8_depth_twin_and_st_spill)
 
+    add_executable(test_int_storage_redirect ../tests/test_int_storage_redirect.cpp)
+    target_link_libraries(test_int_storage_redirect PRIVATE playgta6_core)
+    add_test(NAME test_int_storage_redirect COMMAND test_int_storage_redirect)
+
     add_executable(test_small_texture_pool ../tests/test_small_texture_pool.cpp)
     target_link_libraries(test_small_texture_pool PRIVATE playgta6_core)
     add_test(NAME playgta6_small_texture_pool_tests COMMAND test_small_texture_pool)

@@ -9,6 +9,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/depth_twin_helpers.h"
+#include "gpu/int_storage_redirect.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -2642,150 +2643,7 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
 }
 
 // ---- #482: storage views through an intermediate texture of the stage's storage format ----
-
-namespace {
-
-// Float/normalized formats WGSL can declare as a write-only storage texture under the enabled
-// WebGPU device features: the conversion pass loads one as unfilterable-float and stores the other.
-bool convertible_storage_format(uint8_t code, uint32_t features) noexcept {
-    using F = pso::WgpuTextureFormat;
-    switch (static_cast<F>(code)) {
-    case F::Rgba8Unorm:
-    case F::Rgba8Snorm:
-    case F::Rgba16Float:
-    case F::R32Float:
-    case F::Rg32Float:
-    case F::Rgba32Float:
-        return true;
-    case F::Bgra8Unorm:
-        return (features & pso::WgpuFeature::Bgra8UnormStorage) != 0;
-    case F::R8Unorm:
-    case F::R8Snorm:
-    case F::Rg8Unorm:
-    case F::Rg8Snorm:
-    case F::R16Unorm:
-    case F::R16Snorm:
-    case F::R16Float:
-    case F::Rg16Unorm:
-    case F::Rg16Snorm:
-    case F::Rg16Float:
-    case F::Rgba16Unorm:
-    case F::Rgba16Snorm:
-    case F::Rgb10a2Unorm:
-    case F::Rg11b10Ufloat:
-        return (features & pso::WgpuFeature::TextureFormatsTier1) != 0;
-    default:
-        return false;
-    }
-}
-
-// Renderable float/color formats that can receive UAV copy-out via a fullscreen render pass when
-// the host WebGPU device lacks STORAGE_BINDING for the format (e.g. without texture-formats-tier1
-// or bgra8unorm-storage).
-bool renderable_color_storage_fallback(uint8_t code, uint32_t features) noexcept {
-    using F = pso::WgpuTextureFormat;
-    switch (static_cast<F>(code)) {
-    case F::Rgba8Unorm:
-    case F::Rgba8UnormSrgb:
-    case F::Bgra8Unorm:
-    case F::Bgra8UnormSrgb:
-    case F::R8Unorm:
-    case F::Rg8Unorm:
-    case F::R16Float:
-    case F::Rg16Float:
-    case F::Rgba16Float:
-    case F::R32Float:
-    case F::Rg32Float:
-    case F::Rgba32Float:
-    case F::Rgb10a2Unorm:
-        return true;
-    case F::Rg11b10Ufloat:
-        return (features & pso::WgpuFeature::Rg11b10UfloatRenderable) != 0;
-    default:
-        return false;
-    }
-}
-
-// Non-quantizing core WebGPU storage format chosen for a redirected intermediate when the layout
-// does not pin a specific storage format (preserves HDR/float range instead of clamping to 8-bit).
-uint8_t preferred_storage_intermediate_format(uint8_t own_format) noexcept {
-    using F = pso::WgpuTextureFormat;
-    switch (static_cast<F>(own_format)) {
-    case F::R32Float:
-    case F::Rg32Float:
-    case F::Rgba32Float:
-        return static_cast<uint8_t>(F::Rgba32Float);
-    case F::Rgba16Float:
-    case F::R16Float:
-    case F::Rg16Float:
-    case F::Rg11b10Ufloat:
-    case F::Rgb10a2Unorm:
-    case F::R16Unorm:
-    case F::R16Snorm:
-    case F::Rg16Unorm:
-    case F::Rg16Snorm:
-    case F::Rgba16Unorm:
-    case F::Rgba16Snorm:
-        return static_cast<uint8_t>(F::Rgba16Float);
-    case F::Rgba8Snorm:
-    case F::R8Snorm:
-    case F::Rg8Snorm:
-        return static_cast<uint8_t>(F::Rgba8Snorm);
-    default:
-        return static_cast<uint8_t>(F::Rgba8Unorm);
-    }
-}
-
-std::string storage_render_out_wgsl() {
-    return "@group(0) @binding(0) var src: texture_2d<f32>;\n"
-           "struct VsOut { @builtin(position) pos: vec4<f32> };\n"
-           "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {\n"
-           "  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n"
-           "  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0));\n"
-           "}\n"
-           "@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n"
-           "  return textureLoad(src, vec2<i32>(in.pos.xy), 0);\n"
-           "}\n";
-}
-
-std::string storage_conversion_wgsl(uint8_t dst_format, uint8_t dimension) {
-    const char* format = pso::texture_format_name(static_cast<pso::WgpuTextureFormat>(dst_format));
-    std::string s;
-    switch (static_cast<GpuTextureViewDimension>(dimension)) {
-    case GpuTextureViewDimension::Dim3D:
-        s = "@group(0) @binding(0) var src: texture_3d<f32>;\n"
-            "@group(0) @binding(1) var dst: texture_storage_3d<FMT, write>;\n"
-            "@compute @workgroup_size(4, 4, 4)\n"
-            "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
-            "  if (any(id >= textureDimensions(dst))) { return; }\n"
-            "  textureStore(dst, id, textureLoad(src, id, 0));\n"
-            "}\n";
-        break;
-    case GpuTextureViewDimension::Dim2DArray:
-        s = "@group(0) @binding(0) var src: texture_2d_array<f32>;\n"
-            "@group(0) @binding(1) var dst: texture_storage_2d_array<FMT, write>;\n"
-            "@compute @workgroup_size(8, 8, 1)\n"
-            "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
-            "  if (any(id.xy >= textureDimensions(dst)) || id.z >= textureNumLayers(dst)) { return; }\n"
-            "  textureStore(dst, id.xy, id.z, textureLoad(src, id.xy, id.z, 0));\n"
-            "}\n";
-        break;
-    default:
-        s = "@group(0) @binding(0) var src: texture_2d<f32>;\n"
-            "@group(0) @binding(1) var dst: texture_storage_2d<FMT, write>;\n"
-            "@compute @workgroup_size(8, 8, 1)\n"
-            "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
-            "  if (any(id.xy >= textureDimensions(dst))) { return; }\n"
-            "  textureStore(dst, id.xy, textureLoad(src, id.xy, 0));\n"
-            "}\n";
-        break;
-    }
-    const size_t at = s.find("FMT");
-    s.replace(at, 3, format != nullptr ? format : "rgba8unorm");
-    return s;
-}
-
-}  // namespace
+// Format classification and WGSL generators live in gpu/int_storage_redirect.h.
 
 void StateBridgeDevice::flush_retired_locked(CommandEncoder& encoder) {
     for (const uint32_t id : retired_ids_) {
@@ -2922,7 +2780,7 @@ StateBridgeDevice::StorageConversionPipeline StateBridgeDevice::storage_conversi
         entries[0].binding = 0;
         entries[0].visibility = GpuShaderStageBits::Compute;
         entries[0].type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
-        entries[0].binding_type = static_cast<uint8_t>(GpuTextureSampleType::UnfilterableFloat);
+        entries[0].binding_type = static_cast<uint8_t>(storage_sample_type_for_format(dst_format));
         entries[0].view_dimension = dimension;
         entries[1].binding = 1;
         entries[1].visibility = GpuShaderStageBits::Compute;
@@ -3014,7 +2872,7 @@ StateBridgeDevice::StorageConversionPipeline StateBridgeDevice::storage_render_o
         entry.binding = 0;
         entry.visibility = GpuShaderStageBits::Fragment;
         entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
-        entry.binding_type = static_cast<uint8_t>(GpuTextureSampleType::UnfilterableFloat);
+        entry.binding_type = static_cast<uint8_t>(storage_sample_type_for_format(target_format));
         entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
         c.group_layout = allocate_id();
         emit_device_object(c.group_layout, encoder, [&](CommandEncoder& dst) {
@@ -3025,7 +2883,7 @@ StateBridgeDevice::StorageConversionPipeline StateBridgeDevice::storage_render_o
         });
         c.pipeline = allocate_id();
         emit_device_object(c.pipeline, encoder, [&](CommandEncoder& dst) {
-            const std::string wgsl = storage_render_out_wgsl();
+            const std::string wgsl = storage_render_out_wgsl(target_format);
             const uint32_t vs = allocate_id();
             const uint32_t fs = allocate_id();
             dst.create_shader_module(vs, GpuShaderStage::Vertex, wgsl);
@@ -7549,16 +7407,30 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                 } else if (StorageRedirect r;
                            e.resource_id != 0 && known && !info.storage && info.render_target &&
                            storage_redirect(layout, e.resource_id, info, own, out.view, side, true, &r)) {
-                    // Renderable color/HDR texture whose host format lacks STORAGE_BINDING (e.g.
-                    // Rg11b10Ufloat/Rgb10a2Unorm/R16Float/Rg16Float/Bgra8Unorm without tier1 or
-                    // bgra8unorm-storage): write into a float/HDR storage intermediate and copy
-                    // back via a fullscreen render pass instead of dropping the compute dispatch.
+                    // Renderable color/HDR/integer texture whose host format lacks STORAGE_BINDING
+                    // (e.g. R8Uint/R16Uint/Rg16Uint/Rg11b10Ufloat/Rgb10a2Unorm/R16Float/Rg16Float/
+                    // Bgra8Unorm without tier1 or bgra8unorm-storage): write into a core lossless
+                    // storage intermediate and copy back via a fullscreen render pass.
                     r.entry = i;
                     out.resource_id = r.intermediate;
                     note_recorded_resource(r.intermediate);
                     out.view.format = r.storage_format;
+                    out.view.dimension = r.dimension;
+                    out.view.base_mip_level = static_cast<uint16_t>(r.mip);
+                    out.view.mip_level_count = 1;
+                    out.view.base_array_layer = r.base_layer;
+                    out.view.array_layer_count = r.layer_count;
                     pending_redirects_.push_back(r);
                 } else if (e.resource_id != 0 && (!known || !info.storage)) {
+                    if (known && !format_ok && is_int_format(own) && layout.storage_format != 0 &&
+                        layout.storage_format != preferred_int_storage_intermediate_format(own)) {
+                        const uint64_t sh =
+                            shader_hash != 0 ? shader_hash
+                                             : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility);
+                        record_storage_format_hint(StorageFormatHintKind::FormatMismatch, sh, layout.visibility,
+                                                   group_index, layout.binding, info.format, own,
+                                                   layout.storage_format, false, false);
+                    }
                     out.resource_id = 0;
                     out.view = GpuTextureViewDesc{};
                     diagnostics_ |= BridgeDiag::StorageViewNoUsage;
@@ -7574,6 +7446,11 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                     out.resource_id = r.intermediate;
                     note_recorded_resource(r.intermediate);
                     out.view.format = r.storage_format;
+                    out.view.dimension = r.dimension;
+                    out.view.base_mip_level = static_cast<uint16_t>(r.mip);
+                    out.view.mip_level_count = 1;
+                    out.view.base_array_layer = r.base_layer;
+                    out.view.array_layer_count = r.layer_count;
                     pending_redirects_.push_back(r);
                 } else if (e.resource_id != 0 && !format_ok) {
                     // WebGPU requires the storage format to be the texture's: another format
@@ -7682,8 +7559,8 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
     uint8_t target_format = own_format;
     uint8_t inter_format = layout.storage_format;
     if (allow_render_copy_out) {
-        if (!compute_only || volume || info.dimension != GpuTextureDimension::Dim2D ||
-            (dim != D::Dim2D && dim != D::Dim2DArray)) {
+        if ((!compute_only && !is_int_format(target_format)) || volume ||
+            info.dimension != GpuTextureDimension::Dim2D || (dim != D::Dim2D && dim != D::Dim2DArray)) {
             return false;
         }
         // D3D12 UAV writes raw linear bits even on *_SRGB resources: render back through the
@@ -7694,18 +7571,16 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
                 target_format = static_cast<uint8_t>(lin);
             }
         }
-        if (!renderable_color_storage_fallback(target_format, features)) {
-            return false;
-        }
         if (inter_format == 0) {
             inter_format = preferred_storage_intermediate_format(target_format);
         }
-        if (!convertible_storage_format(inter_format, features)) {
+        if (!storage_redirect_formats_compatible(target_format, inter_format, features,
+                                                 /*allow_render_copy_out=*/true)) {
             return false;
         }
     } else {
-        if (!convertible_storage_format(own_format, features) ||
-            !convertible_storage_format(layout.storage_format, features)) {
+        if (!storage_redirect_formats_compatible(own_format, layout.storage_format, features,
+                                                 /*allow_render_copy_out=*/false)) {
             return false;
         }
     }
@@ -8623,10 +8498,13 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
             }
             if (renderable_color_storage_fallback(target_format, features)) {
                 uint8_t inter_format = le.storage_format;
-                if (inter_format == 0 || !convertible_storage_format(inter_format, features)) {
+                if (inter_format == 0 ||
+                    !storage_redirect_formats_compatible(target_format, inter_format, features,
+                                                         /*allow_render_copy_out=*/true)) {
                     inter_format = preferred_storage_intermediate_format(target_format);
                 }
-                if (convertible_storage_format(inter_format, features)) {
+                if (storage_redirect_formats_compatible(target_format, inter_format, features,
+                                                        /*allow_render_copy_out=*/true)) {
                     const uint32_t inter_id =
                         device_.intermediate_storage_texture(e.resource_id, info, inter_format, encoder_, false, mip);
                     st_spill::ResolvedTarget t{};
@@ -8927,7 +8805,9 @@ bool CommandListBridge::prepare_render_draw() {
         };
         bool need_in = false;
         for (const StorageRedirect& r : active) {
-            need_in |= !tracked(r) && r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+            need_in |= !tracked(r) &&
+                       (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
+                        is_int_format(r.format));
         }
         if (!need_in || attempt == 1) {
             for (const StorageRedirect& r : active) {
@@ -8941,7 +8821,7 @@ bool CommandListBridge::prepare_render_draw() {
         tracker_.end_render_pass();
         drain_events();  // converts out what the pass wrote so far
         for (const StorageRedirect& r : active) {
-            if (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly)) {
+            if (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) || is_int_format(r.format)) {
                 emit_storage_conversion(r, true);  // real texture -> intermediate
             }
         }
@@ -9441,7 +9321,8 @@ bool emit_compute_redirects_in(const RedirectVec& active,
             // Backlog 35: the twin must hold the depth plane (unwritten texels survive the copy
             // back), whatever the stage's access; only while it may differ.
             copied_in |= r.stencil_twin ? emit_stencil_in(r) : emit_depth_in(r);
-        } else if (copy_in_write_only || r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly)) {
+        } else if (copy_in_write_only || r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
+                   is_int_format(r.format)) {
             emit_conv_in(r);  // real texture -> intermediate
             copied_in = true;
         }
