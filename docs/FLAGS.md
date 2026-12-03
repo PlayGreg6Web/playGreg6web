@@ -135,6 +135,7 @@ Fixed thread bookkeeping (no switch): exact Wasm64-equivalent thread count with 
 | `PG6_DUMP_PIPELINES=<dir>` / `--dump-pipelines <dir>` | off | dump the title's pipelines (dir outside the repo or under `work/`) | #663 | n/a |
 | `--import-trace <file>` / `--import-trace-limit N` | off / 200000 | names + arguments of every import call | #663 | n/a |
 | `--probe SPEC` / `--probe-file F` / `--hw-watch ...` / `--watch-guest-va ...` / `--watch-gpu-va ...` | none | guest function probes, hardware watchpoints, VA watches (see `playgta6_boot --help`) | #2486, #2485 | n/a |
+| boot option `probes` (browser: `run_browser_boot.py --boot-options '{"probes": "SPEC; SPEC"}'`) | none | the same guest function probes in a browser run, specs separated by `;`, each hit logged as a `[probe-hit] {...}` line | #2419 | n/a |
 | `--gpu-capture <file>` and `--gpu-capture-frames/-payloads/-thin-uploads/-start-ms/-start-at-script` | off (10 frames) | record the GPU packet stream to a `.pg6trace` for replay | #663 | n/a |
 | `--input-script <file>` + `--host-input` | none | scripted controller buttons, then your real keyboard / pad take over (handover logged) | #2519, #2621 | n/a |
 | `--record-input <file>` / `--keymap <file>` | off / `%LOCALAPPDATA%\playgta6\keymap.ini` | record real input / rebind keys and mouse | #663 | n/a |

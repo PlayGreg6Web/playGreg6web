@@ -1773,10 +1773,16 @@ void setup_guest_probes(BootState& b, const BootConfig& config) {
         specs.push_back(std::move(s));
     }
     b.guest_probes.configure(std::move(specs), config.probe_out);
+    if (config.probe_to_log) {
+        b.guest_probes.set_line_sink([](std::string_view line) { os::log("[probe-hit] " + std::string(line)); });
+    }
+    const char* dest = !config.probe_out.empty() ? config.probe_out.c_str()
+                       : config.probe_to_log     ? "(log)"
+                                                 : "(counters only)";
     for (size_t i = 0; i < b.guest_probes.size(); ++i) {
         logf("[probe] %s at 0x%" PRIx64 " -> %s",
              b.guest_probes.spec(i).name.empty() ? "probe" : b.guest_probes.spec(i).name.c_str(),
-             b.guest_probes.address(i), config.probe_out.empty() ? "(counters only)" : config.probe_out.c_str());
+             b.guest_probes.address(i), dest);
     }
 }
 
@@ -1800,7 +1806,8 @@ void setup_sections(BootState& b, const BootConfig& config) {
 
 // One `--probe` hit: counted always, logged (as a JSONL line) under the rate limits. `entry` is the
 // `__playgta6_probe_hit` entry counter, otherwise the dispatch observer. Reads go through the
-// arena's checked copy with the diagnostic-read scope (never blocks on the arena lock).
+// arena's checked copy with the diagnostic-read scope (never blocks on the arena lock), or through the
+// window slots for a translated VA (MEM_PHYSICAL reservations shown in the window, #2419).
 void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, bool entry) {
     if (idx < 0) {
         return;
@@ -1825,7 +1832,7 @@ void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, boo
             return false;
         }
         VirtualMemoryArena::DiagnosticReads scope;
-        return arena->read(a, dst, n);
+        return read_guest_bytes(*arena, a, dst, n);
     };
     const ProbeSpec& spec = b.guest_probes.spec(static_cast<size_t>(idx));
     const bool filtered = (!spec.callers.empty() && !probe_caller_matches(spec, state->gpr, read)) ||
@@ -5012,6 +5019,22 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_string(json, "present_interval", pace_interval) &&
         (pace_interval == "honor" || pace_interval == "min1")) {
         config.present_honor_interval = pace_interval == "honor";
+    }
+    // `--probe` specs for a boot without a command line, separated by ';' (guest/guest_probe.h).
+    std::string probes;
+    if (json_string(json, "probes", probes)) {
+        config.probe_specs.clear();
+        size_t at = 0;
+        while (at <= probes.size()) {
+            const size_t end = std::min(probes.find(';', at), probes.size());
+            std::string spec = probes.substr(at, end - at);
+            const size_t first = spec.find_first_not_of(" 	");
+            if (first != std::string::npos) {
+                config.probe_specs.push_back(spec.substr(first, spec.find_last_not_of(" 	") - first + 1));
+            }
+            at = end + 1;
+        }
+        config.probe_to_log = !config.probe_specs.empty();
     }
     std::string dump_dir;
     if (json_string(json, "dump_pipelines_dir", dump_dir) && !dump_dir.empty()) {

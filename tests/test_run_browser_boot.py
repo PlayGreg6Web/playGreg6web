@@ -1711,6 +1711,14 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
         with self.assertRaises(rbb.RunnerError):
             rbb.parse_and_validate_boot_options(boot_options={"fence_publish_lag": "no"})
 
+    def test_probes_boot_option_is_validated(self):
+        # Guest probes for a browser run (#2419): ';'-separated `--probe` specs, logged as [probe-hit] lines.
+        spec = "0x140fc2490:place:args=4:mem=r9+0,64:caller=0x1423d8ecf; 0x140fc2530:max=50"
+        self.assertEqual(rbb.parse_and_validate_boot_options(boot_options={"probes": spec}), {"probes": spec})
+        for bad in (7, "", "0x1400\"x", "a" * 4097):
+            with self.assertRaises(rbb.RunnerError):
+                rbb.parse_and_validate_boot_options(boot_options={"probes": bad})
+
     def test_boot_options_file_validation_errors_and_tracked_dir_guard(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))

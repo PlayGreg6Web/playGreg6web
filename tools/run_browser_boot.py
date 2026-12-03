@@ -491,8 +491,11 @@ BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
         "dump_pipelines_dir",
     }
 )
+# Guest `--probe` specs separated by ';' (docs/WHEN_IT_CRASHES.md); the hits are logged as `[probe-hit]` lines.
+BOOT_OPTIONS_PROBES_KEY = "probes"
+_PROBES_RE = re.compile(r"[0-9A-Za-z_.:,+=; -]{1,4096}")
 BOOT_OPTIONS_ALLOWED_KEYS: frozenset[str] = (
-    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS
+    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS | {BOOT_OPTIONS_PROBES_KEY}
 )
 _UINT64_MAX = (1 << 64) - 1
 
@@ -2448,6 +2451,13 @@ def parse_and_validate_boot_options(
             validated[key] = value
         elif key in BOOT_OPTIONS_STR_KEYS:
             validated[key] = _validate_dump_pipelines_dir(value)
+        elif key == BOOT_OPTIONS_PROBES_KEY:
+            if not isinstance(value, str) or not _PROBES_RE.fullmatch(value):
+                raise RunnerError(
+                    "invalid boot-options: 'probes' must be ';'-separated probe specs "
+                    "(letters, digits, '_.:,+=-', spaces; at most 4096 characters)"
+                )
+            validated[key] = value
 
     if report_to_log:
         validated["report_to_log"] = True

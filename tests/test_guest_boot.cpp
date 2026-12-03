@@ -2094,6 +2094,14 @@ void test_boot_options_and_report_sink() {
     CHECK(apply_boot_options_json("{\"report_to_log\": false, \"max_wall_ms\": \"x\"}", cfg));
     CHECK(!cfg.report_sink && cfg.max_wall_ms == 300000);
 
+    // "probes": ';'-separated `--probe` specs for the browser boot, logged instead of written to a file.
+    CHECK(cfg.probe_specs.empty() && !cfg.probe_to_log);
+    CHECK(apply_boot_options_json("{\"probes\": \" 0x140001000:a:args=2 ;;0x140002000:b:mem=rcx+0,8\"}", cfg));
+    CHECK(cfg.probe_specs.size() == 2 && cfg.probe_to_log);
+    CHECK(cfg.probe_specs[0] == "0x140001000:a:args=2" && cfg.probe_specs[1] == "0x140002000:b:mem=rcx+0,8");
+    CHECK(apply_boot_options_json("{\"probes\": \" ; \"}", cfg));
+    CHECK(cfg.probe_specs.empty() && !cfg.probe_to_log);
+
     // O36: runtime switches default on (the fence publish lag off, #663); each key flips only its own field.
     {
         BootConfig d;

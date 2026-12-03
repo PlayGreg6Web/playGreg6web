@@ -473,6 +473,9 @@ struct BootConfig {
     // report's "guest_probes" counters only). Empty specs: off.
     std::vector<std::string> probe_specs;
     std::string probe_out;
+    // Also log every probe line as "[probe-hit] {...}" (boot option "probes": the browser boot has no
+    // file to write the hits to).
+    bool probe_to_log = false;
     // Watched sections (guest/section_tracker.h, #2419): entry VAs (main-executable link VAs) of a
     // title's paired open / close functions, both in the build's `--probe-functions` list; 0: off.
     // Sections open at least `section_report_ms` are listed in the report / runtime diagnostics.

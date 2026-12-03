@@ -108,6 +108,10 @@ playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG
                   --probe-out FILE     default <report>.probe.jsonl
 ```
 
+In a browser run the specs go in the boot option `probes`, separated by `;`
+(`run_browser_boot.py --boot-options '{"probes": "0x140123456:a:args=2; 0x140234567:b"}'`); each hit is logged
+as a `[probe-hit] {...}` line in `boot.log`. Reads see window slots too (MEM_PHYSICAL reservations).
+
 - `ADDR`: hex VA. A main-executable link VA (`0x14...`) is rebased onto the loaded image; `module.dll+0xOFF` is an
   offset into a loaded module.
 - `args=N` (0..8): the first N integer arguments (rcx rdx r8 r9, then stack slots).

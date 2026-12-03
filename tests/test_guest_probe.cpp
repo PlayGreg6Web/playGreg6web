@@ -281,6 +281,32 @@ void test_frames_and_exit_lines() {
     std::remove(path.c_str());
 }
 
+// The browser boot has no probe file: a line sink gets every entry and exit line (boot option "probes").
+void test_line_sink() {
+    ProbeSet set;
+    std::vector<ProbeSpec> specs(1);
+    std::string e;
+    CHECK(parse_probe_spec("0x1000:fn:args=1:ret", &specs[0], &e));
+    set.configure(specs, "", 100);
+    std::vector<std::string> lines;
+    set.set_line_sink([&](std::string_view line) { lines.emplace_back(line); });
+    FakeMem m;
+    ProbeHit h;
+    h.regs[1] = 0x2a;
+    CHECK(set.count_hit(0, true));
+    const uint64_t seq = set.log_hit(0, h, m.fn());
+    const uint64_t xmm0[2] = {0, 0};
+    set.log_exit(0, 1, 5, seq, true, 0x7, xmm0);
+    CHECK(lines.size() == 2);
+    CHECK(lines[0].front() == '{' && lines[0].back() == '}' && lines[0].find("\"name\":\"fn\"") != std::string::npos);
+    CHECK(lines[1].find("\"src\":\"exit\"") != std::string::npos && lines[1].back() == '}');
+    set.clear();  // drops the sink with the specs
+    set.configure(specs, "", 100);
+    CHECK(set.count_hit(0, true));
+    set.log_hit(0, h, m.fn());
+    CHECK(lines.size() == 2);
+}
+
 void test_disabled_fast_path_and_bounds() {
     ProbeSet set;
     CHECK(!set.active() && set.size() == 0);
@@ -433,6 +459,7 @@ int main() {
     test_format_line();
     test_probe_set();
     test_frames_and_exit_lines();
+    test_line_sink();
     test_disabled_fast_path_and_bounds();
     test_ring_buffer_wrap_and_concurrency();
     if (g_failures == 0) {

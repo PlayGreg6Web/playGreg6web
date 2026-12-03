@@ -196,6 +196,9 @@ public:
     // non-empty. Duplicate addresses are kept (the first one answers `find`).
     void configure(std::vector<ProbeSpec> specs, const std::string& out_path,
                    uint64_t line_budget = kDefaultLineBudget);
+    // Also hands every line (no trailing newline) to `sink`: the browser boot has no file to write,
+    // so its hits go to the log (boot option "probes"). Set after configure; clear() drops it.
+    void set_line_sink(std::function<void(std::string_view)> sink);
     void clear();
     // Disabled fast-path: single relaxed atomic load (zero lock, zero alloc).
     bool active() const noexcept { return count_.load(std::memory_order_relaxed) != 0; }
@@ -269,6 +272,7 @@ private:
     mutable std::mutex file_mutex_;
     std::FILE* file_ = nullptr;
     bool file_failed_ = false;
+    std::function<void(std::string_view)> line_sink_;  // under file_mutex_
 
 public:
     ~ProbeSet() { clear(); }

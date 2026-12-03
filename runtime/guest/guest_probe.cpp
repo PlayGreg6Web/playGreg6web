@@ -493,6 +493,7 @@ void ProbeSet::clear_locked() noexcept {
     lines_.store(0, std::memory_order_relaxed);
     seq_.store(0, std::memory_order_relaxed);
     out_path_.clear();
+    line_sink_ = nullptr;
 }
 
 void ProbeSet::clear() {
@@ -531,6 +532,11 @@ void ProbeSet::configure(std::vector<ProbeSpec> specs, const std::string& out_pa
     }
     // Publish count_ last with release ordering so concurrent find()/active() readers observe all state.
     count_.store(n, std::memory_order_release);
+}
+
+void ProbeSet::set_line_sink(std::function<void(std::string_view)> sink) {
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    line_sink_ = std::move(sink);
 }
 
 long ProbeSet::find(uint64_t addr) const noexcept {
@@ -594,6 +600,9 @@ uint64_t ProbeSet::log_hit(size_t i, ProbeHit hit, const ProbeReadFn& read) {
             std::fwrite(line.data(), 1, line.size(), file_);
             std::fflush(file_);  // a fault right after must not lose the last hits
         }
+        if (line_sink_) {
+            line_sink_(std::string_view(line.data(), line.size() - 1));
+        }
     }
     if (line.capacity() > 8192) {
         std::string().swap(line);
@@ -625,6 +634,9 @@ void ProbeSet::log_exit(size_t i, uint32_t thread, uint64_t t_ms, uint64_t entry
     if (file_ != nullptr) {
         std::fwrite(buf, 1, len, file_);
         std::fflush(file_);
+    }
+    if (line_sink_) {
+        line_sink_(std::string_view(buf, len - 1));
     }
 }
 
