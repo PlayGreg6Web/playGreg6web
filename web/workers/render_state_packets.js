@@ -2477,6 +2477,7 @@ class RenderStatePackets {
 
   // DestroyResource hook: forget layouts, metadata and cached views of `id`.
   destroyResource(id) {
+    if (this.processor && this.processor._bgTrace) this.processor._bgTrace.noteDestroy(id, this.processor);
     this.bindGroupLayouts.delete(id);
     this.pipelineLayouts.delete(id);
     this.pipelineLayoutMeta.delete(id);

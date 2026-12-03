@@ -1552,7 +1552,6 @@
       }
       processor._bufferMeta.delete(id);
       processor.samplers.delete(id);
-      if (processor._bgTrace) processor._bgTrace.noteDestroy(id, processor);
       processor.bindGroups.delete(id);
       processor._bindGroupKinds.delete(id);
       processor._bindGroupMeta.delete(id);
