@@ -234,6 +234,8 @@
         },
         compileBacklogMax: this.compileQueueMax,
       };
+      // Cumulative time-sliced drain counters (ring_drain_slicer.js) when slicing is on.
+      if (processor && processor._drainSlicer) out.drainSlice = processor._drainSlicer.summary();
       this.decodeToSubmit.reset();
       this.submitToDeliver.reset();
       this.gapMs.fill(0);

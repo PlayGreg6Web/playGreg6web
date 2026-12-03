@@ -745,9 +745,11 @@
       }
     }
 
+    const drainRingAgain = () => handleMessage({ type: 'drain-ring' }); // #2419 sliced drain continuation
     function handleMessage(msg) {
       const payload = msg || {};
       try {
+        if (state.processor && state.processor._drainSlicer) state.processor._drainSlicer.settleBefore(payload, drainRingAgain);
         if (payload.init && payload.canvas) {
           return handleAsyncInitWithCanvas(payload);
         } else if (payload.init && state.processor) {
@@ -1288,6 +1290,7 @@
             maybeEmitFrameTelemetry(prevFrames, result.frameCount);
             pumpWorkerPrewarmBridge();
           }
+          if (state.processor._drainSlicer) state.processor._drainSlicer.afterDrain(result, drainRingAgain);
         } else if (
           payload.type === 'execute-batch-queue' &&
           Array.isArray(payload.batches) &&

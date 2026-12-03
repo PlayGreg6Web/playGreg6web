@@ -127,6 +127,10 @@
           if (batchBytes <= 0 || remainingBytes <= 0) {
             break;
           }
+          // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
+          if (processor._drainSlicer && processor._drainSlicer.expired()) {
+            break;
+          }
         }
         if (processor._readbackFlushWanted) {
           processor._flushReadbacksNow();
@@ -167,6 +171,10 @@
               ? res.remainingBytes
               : 0;
           if (batchBytes <= 0 || remainingBytes <= 0) {
+            break;
+          }
+          // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
+          if (processor._drainSlicer && processor._drainSlicer.expired()) {
             break;
           }
         }
