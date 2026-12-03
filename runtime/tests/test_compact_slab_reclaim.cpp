@@ -399,14 +399,17 @@ void test_retired_frame_tight_grace_window() {
     }
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
 
-    // Advance the clock 30 ms (> 20 ms kRetiredFrameMappedGraceUs), then trigger a small
-    // unmap/relocation: every previously retired frame must age out and be reclaimed
-    // (previously took 250 ms!).
+    // Advance the clock 30 ms (> 20 ms kRetiredFrameMappedGraceUs), then unmap: every previously
+    // retired frame must age out and be reclaimed by that unmap itself (previously took 250 ms!),
+    // whatever the slab layout.
     xmem_set_retire_clock_for_testing(1'030'000);
     unmap_run(blocker, 100);
-    // Trigger a small run placement to sweep retired frames if any remained.
+    CHECK(xmem_retired_frame_count_for_testing() == 0);
+    // A small run placement may relocate and retire fresh frames of its own; once it is unmapped
+    // a later (>= 10 ms) unmap sweeps those too.
     const uint64_t probe = W + 1024 * k64K;
     map_run_and_stamp(fx.pfn, 300, probe, 4, 0x63000000u);
+    xmem_set_retire_clock_for_testing(1'060'000);
     unmap_run(probe, 4);
 
     CHECK(xmem_retired_frame_count_for_testing() == 0);

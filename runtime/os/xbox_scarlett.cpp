@@ -1218,6 +1218,13 @@ void sweep_safe_retired_frames_locked(XMemState& st) {
     st.retired_frame_queue = std::move(kept);
 }
 
+// True once half the grace epoch/wall-time window has passed since the last sweep, so periodic
+// sweeps stay O(1) amortized and never rescan only-fresh frames.
+bool retired_frame_sweep_due_locked(const XMemState& st) {
+    return st.retire_epoch >= st.last_retired_frame_sweep_epoch + (kRetiredFrameMappedEpochGrace / 2) ||
+           steady_microseconds() >= st.last_retired_frame_sweep_us + (kRetiredFrameMappedGraceUs / 2);
+}
+
 // Releases completely empty CompactSlabs (0 mapped frames AND 0 retired frames) back to
 // xmem_arena() so subsequent allocations reuse lower VAs instead of monotonically pushing Wasm64
 // linear memory toward 16 GiB. Retains at least 1 active slab (preferring the lowest-VA slab) to
@@ -1694,17 +1701,10 @@ RelocateResult relocate_run_locked(XMemState& st,
     // Keep stale retired frames from accumulating and fragmenting CompactSlabs (O(1) amortized:
     // rate-limited by half the grace epoch/wall-time window so we never rescan fresh frames).
     if (frames->pool_view_deferred &&
-        st.retired_frame_queue.size() > kRetiredFrameMappedEpochGrace * 2) {
-        const uint64_t now_us = steady_microseconds();
-        const bool epoch_due =
-            st.retire_epoch >=
-            st.last_retired_frame_sweep_epoch + (kRetiredFrameMappedEpochGrace / 2);
-        const bool time_due =
-            now_us >= st.last_retired_frame_sweep_us + (kRetiredFrameMappedGraceUs / 2);
-        if (epoch_due || time_due) {
-            sweep_safe_retired_frames_locked(st);
-            release_empty_compact_slabs_locked(st);
-        }
+        st.retired_frame_queue.size() > kRetiredFrameMappedEpochGrace * 2 &&
+        retired_frame_sweep_due_locked(st)) {
+        sweep_safe_retired_frames_locked(st);
+        release_empty_compact_slabs_locked(st);
     }
 
     // When the run grows rightward through one map_slots call (the title mapping a large allocation
@@ -2630,8 +2630,15 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
             ok = false;
         }
     }
-    if (unmapped_any && st.compact_slabs.size() > 1 && st.busy_slots.empty()) {
-        maybe_release_empty_compact_slabs_locked(st);
+    if (unmapped_any && st.busy_slots.empty()) {
+        // Unmapping makes retired frames of the cleared slots safe: sweep them (and any past their
+        // grace window) now instead of only when a later placement happens to run short of room.
+        if (!st.retired_frame_queue.empty() && retired_frame_sweep_due_locked(st)) {
+            sweep_safe_retired_frames_locked(st);
+        }
+        if (st.compact_slabs.size() > 1) {
+            maybe_release_empty_compact_slabs_locked(st);
+        }
     }
     st.update_peak_locked();
     std::vector<uint64_t> stores_to_free;
