@@ -3454,6 +3454,7 @@ const char* indirect_clamp_wgsl() noexcept {
     return R"(const EXPECT_KIND: u32 = 0xFFFFFFFFu;
 const MAX_DRAW_WORK: u32 = 67108864u;
 const MAX_GROUPS: u32 = 262144u;
+const MAX_DIM: u32 = 65535u;
 const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
 fn cut_instances(per_instance: u32, instances: u32) -> u32 {
     if (per_instance == 0u || instances <= MAX_DRAW_WORK / per_instance) {
@@ -3549,16 +3550,29 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         dst[out + 1u] = y;
         dst[out + 2u] = z;
     } else if (p.kind == 3u) {
-        // Mesh dispatch: x-dimension groups only (y = z = 1), at most group_limit; the draw that
-        // follows covers index_limit (max primitives * 3) vertices per group.
-        var groups = 0u;
-        if (dst[out + 1u] == 1u && dst[out + 2u] == 1u) {
-            groups = min(dst[out], p.group_limit);
+        // Mesh dispatch: x, y, z groups, each at most MAX_DIM and x * y * z at most group_limit (the
+        // records the output buffer holds; the translated stage indexes its record by the linear
+        // group x + nx * (y + ny * z)). y, then z, are cut first, as for dispatches. A zero dimension
+        // is no work. The draw that follows covers index_limit (max primitives * 3) vertices per group.
+        let total = min(p.group_limit, MAX_GROUPS);
+        var x = min(min(dst[out], MAX_DIM), total);
+        var y = min(dst[out + 1u], MAX_DIM);
+        var z = min(dst[out + 2u], MAX_DIM);
+        if (x == 0u || y == 0u || z == 0u) {
+            x = 0u;
+            y = 1u;
+            z = 1u;
         }
-        dst[out] = groups;
-        dst[out + 1u] = 1u;
-        dst[out + 2u] = 1u;
-        dst[out + 3u] = groups * p.index_limit;
+        if (x != 0u && y > total / x) {
+            y = max(total / x, 1u);
+        }
+        if (x != 0u && z > total / (x * y)) {
+            z = max(total / (x * y), 1u);
+        }
+        dst[out] = x;
+        dst[out + 1u] = y;
+        dst[out + 2u] = z;
+        dst[out + 3u] = x * y * z * p.index_limit;
         dst[out + 4u] = 1u;
     }
 }
@@ -9237,12 +9251,14 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
     if (!writable()) {
         return false;
     }
-    if (mesh_pso_ == nullptr || y != 1 || z != 1 || x > mesh_max_groups(mesh_pso_->output_)) {
+    const uint64_t groups = uint64_t{x} * y * z;
+    if (mesh_pso_ == nullptr || x > kMaxIndirectWorkgroups || y > kMaxIndirectWorkgroups ||
+        z > kMaxIndirectWorkgroups || groups > mesh_max_groups(mesh_pso_->output_)) {
         ++stats_.mesh_skipped;
         diagnostics_ |= BridgeDiag::DrawSkipped;
         return false;
     }
-    if (x == 0) {
+    if (groups == 0) {
         return true;  // no groups
     }
     if (!prepare_mesh_stage()) {
@@ -9250,13 +9266,13 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
         diagnostics_ |= BridgeDiag::DrawSkipped;
         return false;
     }
-    encoder_.dispatch_compute(x, 1, 1);
+    encoder_.dispatch_compute(x, y, z);
     ++stats_.dispatches;
     if (!prepare_mesh_draw()) {
         ++stats_.mesh_skipped;
         return false;
     }
-    encoder_.draw(x * mesh_pso_->output_.max_primitives * 3u, 1, 0, 0);
+    encoder_.draw(static_cast<uint32_t>(groups) * mesh_pso_->output_.max_primitives * 3u, 1, 0, 0);
     ++stats_.draws;
     ++stats_.mesh_dispatches;
     return true;

@@ -1655,7 +1655,7 @@ void test_mesh_pipeline_packets() {
     CHECK(vs.find("const RECORD_WORDS: u32 = " + std::to_string(record) + "u;") != std::string::npos);
     CHECK(vs.find("const INDEX_BASE: u32 = 772u;") != std::string::npos);
     const std::string clamp = bridge::indirect_clamp_wgsl();
-    CHECK(clamp.find("p.kind == 3u") != std::string::npos && clamp.find("groups * p.index_limit") != std::string::npos);
+    CHECK(clamp.find("p.kind == 3u") != std::string::npos && clamp.find("x * y * z * p.index_limit") != std::string::npos);
 
     // The mesh stage: module 6, one group with the root constants (compute visibility).
     constexpr uint64_t kMs = 0xD7;
@@ -1756,11 +1756,38 @@ void test_mesh_pipeline_packets() {
     }
     CHECK(list.stats().mesh_dispatches == 1);
 
-    // y/z groups and over-budget x are skipped without packets.
+    // Multi-dimensional group counts (#2419): the stage runs x, y, z workgroups (the translated stage
+    // indexes its record by the linear group from num_workgroups), the draw covers x * y * z groups.
+    for (const auto& [x, y, z] : {std::array<uint32_t, 3>{5, 2, 1}, std::array<uint32_t, 3>{3, 2, 4},
+                                  std::array<uint32_t, 3>{1, 1, 7}}) {
+        const size_t at = enc.size();
+        CHECK(list.DispatchMesh(x, y, z));
+        const std::vector<Packet> p = decode(enc, at);
+        const size_t dispatch = find_op(p, GpuOpcode::DispatchCompute);
+        const size_t draw = find_op(p, GpuOpcode::Draw, dispatch);
+        CHECK(dispatch < draw && draw < p.size());
+        if (draw < p.size()) {
+            const auto d = pod<GpuDispatchComputePayload>(p[dispatch]);
+            CHECK(d.workgroup_x == x && d.workgroup_y == y && d.workgroup_z == z);
+            CHECK(pod<GpuDrawPayload>(p[draw]).vertex_count == x * y * z * 32 * 3);
+        }
+    }
+    CHECK(list.stats().mesh_dispatches == 4);
+
+    // A zero dimension is no work: true, no packets.
+    const size_t mark_zero = enc.size();
+    CHECK(list.DispatchMesh(0, 1, 1) && list.DispatchMesh(4, 0, 1) && list.DispatchMesh(4, 3, 0));
+    CHECK(enc.size() == mark_zero && list.stats().mesh_dispatches == 4 && list.stats().mesh_skipped == 0);
+
+    // Over budget in all (x * y * z past mesh_max_groups) or in one dimension (> 65535) is skipped
+    // without packets.
+    const uint32_t max_groups = bridge::mesh_max_groups(out);
     const size_t mark2 = enc.size();
-    CHECK(!list.DispatchMesh(5, 2, 1));
-    CHECK(!list.DispatchMesh(bridge::mesh_max_groups(out) + 1, 1, 1));
-    CHECK(enc.size() == mark2 && list.stats().mesh_skipped == 2);
+    CHECK(!list.DispatchMesh(max_groups + 1, 1, 1));
+    CHECK(!list.DispatchMesh(max_groups / 2 + 1, 2, 1));
+    CHECK(!list.DispatchMesh(1, max_groups / 3 + 1, 3));
+    CHECK(!list.DispatchMesh(1, 1, 65536));
+    CHECK(enc.size() == mark2 && list.stats().mesh_skipped == 4);
 
     // Indirect: per command a dispatch record, then the draw record 12 bytes on (28-byte pairs).
     bridge::IndirectExecution e;
@@ -1793,14 +1820,14 @@ void test_mesh_pipeline_packets() {
             CHECK(work[0].buffer_id == work[3].buffer_id);
         }
     }
-    CHECK(list.stats().mesh_dispatches == 3 && list.stats().indirect_commands == 2);
+    CHECK(list.stats().mesh_dispatches == 6 && list.stats().indirect_commands == 2);
 
     // A regular pipeline state unbinds the mesh one: mesh work is skipped.
     list.SetPipelineState(scene.pso.get());
     const size_t mark3 = enc.size();
     CHECK(!list.ExecuteIndirect(e));
     CHECK(!list.DispatchMesh(1, 1, 1));
-    CHECK(enc.size() == mark3 && list.stats().mesh_skipped == 4);
+    CHECK(enc.size() == mark3 && list.stats().mesh_skipped == 6);
     list.Close();
 
     // A stage layout with more than three groups cannot take the output group.
@@ -9179,7 +9206,8 @@ void test_lazy_mesh_pipeline_state_and_plan_sharing() {
     CHECK(!meshes[0]->materialized());
     CHECK(list.DispatchMesh(0, 1, 1));
     CHECK(!meshes[0]->materialized());
-    CHECK(!list.DispatchMesh(3, 2, 1));
+    CHECK(list.DispatchMesh(3, 0, 2));
+    CHECK(!list.DispatchMesh(3, 1, 65536));
     CHECK(!meshes[0]->materialized());
 
     // First real DispatchMesh materializes meshes[0] and emits identical compute + draw packets.

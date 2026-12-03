@@ -501,11 +501,12 @@ inline constexpr uint32_t indirect_constants_max_commands(uint32_t args) noexcep
 }
 class CommandListBridge;
 
-// ---- G66: mesh pipelines (triangle output, x-dimension groups) emulated with compute + draw ----
+// ---- G66: mesh pipelines (triangle output) emulated with compute + draw ----
 // A mesh pipeline state is two pipelines:
 //   * the mesh stage translated to a WGSL compute module (pack stage "compute", key
 //     mesh_compute_pack_key(mesh stage key), entry point cs_main, one workgroup per mesh group,
-//     workgroup_id.x = the group index). Its pipeline layout is the stage's own (groups 0..2, bound
+//     dispatched with the title's x, y, z; workgroup_id is SV_GroupID and the record index is
+//     x + nx * (y + ny * z) from num_workgroups). Its pipeline layout is the stage's own (groups 0..2, bound
 //     from the graphics root arguments) plus group kMeshOutputGroup, binding 0: the runtime's
 //     output buffer (storage, read_write), one record per group (mesh_group_record_words):
 //       word 0: vertex count, word 1: primitive count (SetMeshOutputCounts), words 2..3: 0,
@@ -513,7 +514,7 @@ class CommandListBridge;
 //       attributes as vec4<f32> per location 0..), then max_primitives x 3 u32 local indices;
 //   * a draw with a runtime vertex shader (mesh_draw_vertex_wgsl) that pulls those triangles from
 //     the same buffer (group kMeshOutputGroup, read-only storage) and the title's pixel shader:
-//     groups * max_primitives * 3 vertices, unused primitives degenerate.
+//     x * y * z groups * max_primitives * 3 vertices, unused primitives degenerate.
 struct MeshOutputLayout {
     uint32_t max_vertices = 0;    // 1..256
     uint32_t max_primitives = 0;  // 1..256
@@ -525,7 +526,8 @@ inline constexpr uint32_t kMeshOutputGroup = 3;
 inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
 bool valid_mesh_output_layout(const MeshOutputLayout& layout) noexcept;
 uint32_t mesh_group_record_words(const MeshOutputLayout& layout) noexcept;
-// Groups one mesh dispatch runs at most: what fits in the output buffer, at most kMaxIndirectWorkgroups.
+// Groups (x * y * z) one mesh dispatch runs at most: what fits in the output buffer, at most
+// kMaxIndirectWorkgroups.
 uint32_t mesh_max_groups(const MeshOutputLayout& layout) noexcept;
 // The pack key of a mesh stage's compute translation.
 inline constexpr uint64_t kMeshComputeKeySalt = 0x4d53435300000000ull;  // "MSCS"
@@ -1828,8 +1830,9 @@ public:
     // the reason in last_indirect_skip()).
     bool ExecuteIndirect(const IndirectExecution& execution);
     IndirectSkipReason last_indirect_skip() const noexcept { return last_indirect_skip_; }
-    // G66: DispatchMesh with the bound mesh pipeline state (x-dimension groups only: y and z must
-    // be 1). False when skipped (counted in stats().mesh_skipped).
+    // G66: DispatchMesh with the bound mesh pipeline state: x * y * z groups, each dimension at most
+    // kMaxIndirectWorkgroups and x * y * z at most mesh_max_groups. A zero dimension is no work (true,
+    // no packets). False when skipped (counted in stats().mesh_skipped).
     bool DispatchMesh(uint32_t thread_group_count_x, uint32_t thread_group_count_y, uint32_t thread_group_count_z);
 
     // Barriers: flush pending clears and end the render pass (WebGPU usage scopes), then track states.

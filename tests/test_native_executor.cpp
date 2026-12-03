@@ -5723,7 +5723,7 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
     setup.create_buffer(kParams, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 32);
     setup.create_buffer(kSrc, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 64);
     setup.create_buffer(kCnt, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 16);
-    setup.create_buffer(kDst, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 64);
+    setup.create_buffer(kDst, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 256);
     setup.create_shader_module(kModule, GpuShaderStage::Compute, bridge::indirect_clamp_wgsl());
     create_layouts(setup, kBgl, kPl,
                    {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
@@ -5745,8 +5745,8 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
                        bg_entry(2, GpuBindResourceType::Buffer, kCnt), bg_entry(3, GpuBindResourceType::Buffer, kDst)});
     run(ex, setup);
     const auto clamp = [&](uint32_t kind, uint32_t stride, uint32_t count, uint32_t index_limit,
-                           const std::vector<uint32_t>& records) {
-        const uint32_t params[8] = {0, stride, count, 0, 0, kind, index_limit, 65535};
+                           const std::vector<uint32_t>& records, uint32_t group_limit = 65535) {
+        const uint32_t params[8] = {0, stride, count, 0, 0, kind, index_limit, group_limit};
         std::vector<uint32_t> src(16, 0);
         std::copy(records.begin(), records.end(), src.begin());
         gpu::CommandEncoder frame;
@@ -5761,9 +5761,9 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
         ex.wait_idle();
         std::vector<uint8_t> out;
         std::string err;
-        CHECK(ex.read_buffer(kDst, 0, 64, &out, &err) && out.size() == 64);
-        std::vector<uint32_t> words(16, 0);
-        if (out.size() == 64) std::memcpy(words.data(), out.data(), 64);
+        CHECK(ex.read_buffer(kDst, 0, 256, &out, &err) && out.size() == 256);
+        std::vector<uint32_t> words(64, 0);
+        if (out.size() == 256) std::memcpy(words.data(), out.data(), 256);
         return words;
     };
     constexpr uint32_t kWork = 1u << 26;
@@ -5783,6 +5783,20 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
         CHECK(w[0] == 65535 && w[1] == (1u << 18) / 65535 && w[2] == 1);
         CHECK(w[3] == 65535 && w[4] == 2 && w[5] == 2);  // 65535 x 2 x 3 > 2^18: z cut to 2
         CHECK(w[6] == 8 && w[7] == 8 && w[8] == 8);
+    }
+    {  // Mesh dispatches (#2419), 100 groups fit the output, 6 draw vertices per group: x, y, z pass
+       // through (y, then z, cut to the budget), a zero dimension is no work; 7-word dispatch + draw pairs.
+        const auto w = clamp(3, 3, 5, 6, {7, 1, 1, 4, 3, 2, 5, 0, 3, 200, 1, 1, 10, 20, 30}, 100);
+        const auto pair = [&](uint32_t i) { return std::vector<uint32_t>(w.begin() + 7 * i, w.begin() + 7 * i + 7); };
+        CHECK((pair(0) == std::vector<uint32_t>{7, 1, 1, 7 * 6, 1, 0, 0}));          // x only
+        CHECK((pair(1) == std::vector<uint32_t>{4, 3, 2, 4 * 3 * 2 * 6, 1, 0, 0}));  // x * y * z
+        CHECK((pair(2) == std::vector<uint32_t>{0, 1, 1, 0, 1, 0, 0}));              // zero y
+        CHECK((pair(3) == std::vector<uint32_t>{100, 1, 1, 600, 1, 0, 0}));          // x cut
+        CHECK((pair(4) == std::vector<uint32_t>{10, 10, 1, 600, 1, 0, 0}));          // y, z cut
+    }
+    {  // Garbage mesh record: every dimension at most 65535, x * y * z at most 2^18 whatever group_limit says.
+        const auto w = clamp(3, 3, 1, 3, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, 0xFFFFFFFFu);
+        CHECK(w[0] == 65535 && w[1] == (1u << 18) / 65535 && w[2] == 1 && w[3] == 65535 * 4 * 3 && w[4] == 1);
     }
     CHECK(ex.stats().device_errors == before.device_errors);
 }
@@ -5916,9 +5930,12 @@ fn put4(w: u32, v: vec4<f32>) {
   ms_out[w] = bitcast<u32>(v.x); ms_out[w + 1u] = bitcast<u32>(v.y);
   ms_out[w + 2u] = bitcast<u32>(v.z); ms_out[w + 3u] = bitcast<u32>(v.w);
 }
-@compute @workgroup_size(1) fn cs_main(@builtin(workgroup_id) wg: vec3<u32>) {
-  let rec = wg.x * 31u;  // 4 + 3 vertices * 8 words + 1 primitive * 3 indices
-  if (wg.x != 0u) { ms_out[rec] = 0u; ms_out[rec + 1u] = 0u; return; }  // later groups emit nothing
+@compute @workgroup_size(1) fn cs_main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n: vec3<u32>) {
+  // The translated stage's record index: the linear group x + nx * (y + ny * z).
+  let g = wg.x + n.x * (wg.y + n.y * wg.z);
+  let rec = g * 31u;  // 4 + 3 vertices * 8 words + 1 primitive * 3 indices
+  // Only the last group emits the triangle: drawn only when the draw covers every group.
+  if (g + 1u != n.x * n.y * n.z) { ms_out[rec] = 0u; ms_out[rec + 1u] = 0u; return; }
   ms_out[rec] = 3u; ms_out[rec + 1u] = 1u; ms_out[rec + 2u] = 0u; ms_out[rec + 3u] = 0u;
   let green = vec4<f32>(0.0, 1.0, 0.0, 1.0);
   put4(rec + 4u, vec4<f32>(-1.0, -1.0, 0.5, 1.0)); put4(rec + 8u, green);
@@ -5940,7 +5957,7 @@ void test_mesh_pipeline(NativeExecutor& ex) {
     constexpr uint32_t kOut = 900, kCsMod = 901, kVsMod = 902, kFsMod = 903, kPadBgl = 910, kBglC = 911, kBglV = 912,
                        kPlC = 913, kPlV = 914, kCsPipe = 915, kRenderPipe = 916, kGroupC = 917, kGroupV = 918, kPadGroup = 919;
     gpu::CommandEncoder setup;
-    setup.create_buffer(kOut, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 256);
+    setup.create_buffer(kOut, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 1024);  // 8 records of 31 words
     setup.create_shader_module(kCsMod, GpuShaderStage::Compute, kMeshStageCs);
     setup.create_shader_module(kVsMod, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(layout));
     setup.create_shader_module(kFsMod, GpuShaderStage::Fragment, kMeshPs);
@@ -5976,49 +5993,60 @@ void test_mesh_pipeline(NativeExecutor& ex) {
     create_bind_group(setup, kGroupV, kBglV, {bg_entry(0, GpuBindResourceType::Buffer, kOut)});
     run(ex, setup);
 
-    // DispatchMesh(2, 1, 1): two mesh groups, then a draw of groups * max_primitives * 3 vertices.
-    gpu::CommandEncoder frame;
-    frame.begin_frame();
-    frame.set_compute_pipeline(kCsPipe);
-    for (uint32_t g = 0; g < 3; ++g) set_bind_group2(frame, g, kPadGroup);
-    set_bind_group2(frame, bridge::kMeshOutputGroup, kGroupC);
-    frame.dispatch_compute(2, 1, 1);
-    auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
-    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
-    frame.set_pipeline(kRenderPipe);
-    for (uint32_t g = 0; g < 3; ++g) set_bind_group2(frame, g, kPadGroup);
-    set_bind_group2(frame, bridge::kMeshOutputGroup, kGroupV);
-    frame.draw(2 * layout.max_primitives * 3);
-    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
-    frame.present();
-    run(ex, frame);
-    ex.wait_idle();
-    ex.poll();
-    CHECK(ex.stats().device_errors == before.device_errors);
-    CHECK(ex.stats().packet_errors == before.packet_errors);
-    CHECK(ex.stats().dispatches == before.dispatches + 1);
-    CHECK(ex.stats().draws == before.draws + 1);
+    // DispatchMesh(x, y, z): the stage over x, y, z workgroups, then a draw of x * y * z * max_primitives * 3
+    // vertices (the bridge's packets). Only the last group's record holds the triangle.
+    const auto dispatch_mesh = [&](uint32_t x, uint32_t y, uint32_t z) {
+        const ExecutorStats at = ex.stats();
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(kCsPipe);
+        for (uint32_t g = 0; g < 3; ++g) set_bind_group2(frame, g, kPadGroup);
+        set_bind_group2(frame, bridge::kMeshOutputGroup, kGroupC);
+        frame.dispatch_compute(x, y, z);
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        frame.set_pipeline(kRenderPipe);
+        for (uint32_t g = 0; g < 3; ++g) set_bind_group2(frame, g, kPadGroup);
+        set_bind_group2(frame, bridge::kMeshOutputGroup, kGroupV);
+        frame.draw(x * y * z * layout.max_primitives * 3);
+        frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        frame.present();
+        run(ex, frame);
+        ex.wait_idle();
+        ex.poll();
+        CHECK(ex.stats().device_errors == at.device_errors);
+        CHECK(ex.stats().packet_errors == at.packet_errors);
+        CHECK(ex.stats().dispatches == at.dispatches + 1);
+        CHECK(ex.stats().draws == at.draws + 1);
 
-    // The records: group 0 = 3 vertices / 1 primitive, group 1 = empty; vertex 1 position and the indices.
-    std::vector<uint8_t> raw;
-    std::string err;
-    CHECK(ex.read_buffer(kOut, 0, 248, &raw, &err) && raw.size() == 248);
-    std::vector<uint32_t> w(raw.size() / 4);
-    std::memcpy(w.data(), raw.data(), raw.size());
-    if (w.size() == 62) {
-        CHECK(w[0] == 3 && w[1] == 1 && w[31] == 0 && w[32] == 0);
-        float x1;
-        std::memcpy(&x1, &w[12], 4);
-        CHECK(x1 == 1.0f);
-        CHECK(w[28] == 0 && w[29] == 1 && w[30] == 2);
-    }
+        // The records: the last group = 3 vertices / 1 primitive, the others empty; vertex 1 position and the indices.
+        const uint32_t groups = x * y * z;
+        std::vector<uint8_t> raw;
+        std::string err;
+        CHECK(ex.read_buffer(kOut, 0, groups * 124, &raw, &err) && raw.size() == groups * 124);
+        std::vector<uint32_t> w(raw.size() / 4);
+        std::memcpy(w.data(), raw.data(), raw.size());
+        if (w.size() == groups * 31) {
+            for (uint32_t g = 0; g + 1 < groups; ++g) CHECK(w[g * 31] == 0 && w[g * 31 + 1] == 0);
+            const uint32_t r = (groups - 1) * 31;
+            CHECK(w[r] == 3 && w[r + 1] == 1);
+            float x1;
+            std::memcpy(&x1, &w[r + 12], 4);
+            CHECK(x1 == 1.0f);
+            CHECK(w[r + 28] == 0 && w[r + 29] == 1 && w[r + 30] == 2);
+        }
 
-    // The triangle (-1,-1) (1,-1) (-1,1) covers the lower-left half of the target in green; the rest stays cleared.
-    FrameImage img;
-    CHECK(ex.read_last_frame(&img, &err) && img.width == kW && img.height == kH);
-    CHECK(px_near(img, 8, 24, 0, 255, 0, 255, 1));    // inside (x + y < 0 in NDC)
-    CHECK(px_near(img, 56, 4, 0, 0, 0, 255, 1));      // outside
-    CHECK(px_near(img, 40, 8, 0, 0, 0, 255, 1));      // outside (x + y > 0 in NDC)
+        // The triangle (-1,-1) (1,-1) (-1,1) covers the lower-left half of the target in green; the rest stays cleared.
+        FrameImage img;
+        CHECK(ex.read_last_frame(&img, &err) && img.width == kW && img.height == kH);
+        CHECK(px_near(img, 8, 24, 0, 255, 0, 255, 1));    // inside (x + y < 0 in NDC)
+        CHECK(px_near(img, 56, 4, 0, 0, 0, 255, 1));      // outside
+        CHECK(px_near(img, 40, 8, 0, 0, 0, 255, 1));      // outside (x + y > 0 in NDC)
+    };
+    dispatch_mesh(2, 1, 1);  // x only
+    dispatch_mesh(2, 2, 1);  // x * y (#2419: was dropped as y != 1)
+    dispatch_mesh(2, 2, 2);  // x * y * z
+    dispatch_mesh(1, 1, 3);  // z only
 }
 
 namespace playgta6::gpu::bridge {
