@@ -34,6 +34,7 @@
 #include "os/image_loader.h"
 #include "os/io_timeline.h"
 #include "os/linear_memory_report.h"
+#include "os/nonblocking_snapshot.h"
 #include "os/os_shim.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
@@ -1968,11 +1969,27 @@ std::string linear_memory_diagnostics_json() {
 // the guest VirtualMemoryArena, guest_window pin stats, and Native-parity GPU telemetry
 // (`texture_budget`, `binding_fallbacks` including `unresolved_reasons`, `gpu_drop_table`,
 // `bridge_stats` including `ro_pack`, `st_spill`, and `rect_list_expanded`).
-extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(void) {
-    static std::mutex mutex;
-    static std::string json;
-    std::lock_guard<std::mutex> lock(mutex);
+//
+// Non-blocking (#2419): the sections are read on a collector thread (os/nonblocking_snapshot.h). When a
+// section's lock is held past the wait budget, the export returns the previous snapshot plus
+// `diagnostics_status` ({"fresh":false,...}) instead of stalling the coordinator worker that polls it.
+namespace {
+std::atomic<int64_t> g_runtime_diag_budget_ms{250};
+std::mutex g_runtime_diag_hook_mutex;
+std::function<void()> g_runtime_diag_collect_hook;
 
+std::string collect_runtime_diagnostics_json() {
+    {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lock(g_runtime_diag_hook_mutex);
+            hook = g_runtime_diag_collect_hook;
+        }
+        if (hook) {
+            hook();
+        }
+    }
+    std::string json;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
     try {
 #endif
@@ -2098,15 +2115,37 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
             json.append(sanitize_json_container(waits_raw, '{', '}', "{}"));
             json.push_back('}');
         }
-        if (json.capacity() > kMaxRuntimeDiagnosticsJsonBytes * 2u) {
-            std::string(json).swap(json);
-        }
-        return json.c_str();
+        return json;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
     } catch (...) {
         return "{}";
     }
 #endif
+}
+}  // namespace
+
+namespace playgta6::boot {
+void set_runtime_diagnostics_wait_budget_ms(int64_t ms) {
+    g_runtime_diag_budget_ms.store(ms < 0 ? 0 : ms, std::memory_order_relaxed);
+}
+void set_runtime_diagnostics_collect_hook(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(g_runtime_diag_hook_mutex);
+    g_runtime_diag_collect_hook = std::move(hook);
+}
+}  // namespace playgta6::boot
+
+extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(void) {
+    // Leaked on purpose: a collection stuck at exit must not see its snapshot object destroyed.
+    static playgta6::os::NonBlockingSnapshot* const snapshot =
+        new playgta6::os::NonBlockingSnapshot(&collect_runtime_diagnostics_json, kMaxRuntimeDiagnosticsJsonBytes);
+    static std::mutex mutex;
+    static std::string json;
+    std::lock_guard<std::mutex> lock(mutex);
+    json = snapshot->get(std::chrono::milliseconds(g_runtime_diag_budget_ms.load(std::memory_order_relaxed)));
+    if (json.capacity() > kMaxRuntimeDiagnosticsJsonBytes * 2u) {
+        std::string(json).swap(json);
+    }
+    return json.c_str();
 }
 
 extern "C" PG6_WASM_BOOT_EXPORT int32_t pg6_wasm_load_bcpack_tables(const uint8_t* data,

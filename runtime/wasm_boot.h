@@ -215,6 +215,13 @@ using WasmFaultExit = void (*)();
 // Replaces what wasm_off_thread_fault() does last (null restores std::abort). Test hook.
 void set_wasm_off_thread_fault_exit(WasmFaultExit exit_fn);
 
+// playgta6_runtime_diagnostics_json() waits at most this long for a fresh snapshot before it returns the
+// previous one marked stale (default 250 ms; os/nonblocking_snapshot.h). Test hook.
+void set_runtime_diagnostics_wait_budget_ms(int64_t ms);
+// Runs at the start of every diagnostics collection, on the collector thread (null clears). Test hook:
+// a hook that blocks stands in for a section lock held by another thread.
+void set_runtime_diagnostics_collect_hook(std::function<void()> hook);
+
 }  // namespace playgta6::boot
 
 // C-ABI / Emscripten export returning the linear-memory address of the static InputState struct.

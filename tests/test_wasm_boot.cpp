@@ -3905,6 +3905,46 @@ void test_runtime_diagnostics_json_gpu_sections() {
     }
 }
 
+// #2419: a section lock held by another thread (here: a collect hook that waits on a held mutex) must
+// not block the export; it returns the previous snapshot with a stale `diagnostics_status` marker.
+void test_runtime_diagnostics_json_nonblocking_under_held_lock() {
+    using Clock = std::chrono::steady_clock;
+    const std::string before(playgta6_runtime_diagnostics_json());
+    CHECK(JsonValidator::is_valid(before));
+    CHECK(before.find("\"diagnostics_status\"") == std::string::npos);
+
+    std::mutex section_lock;
+    std::unique_lock<std::mutex> held(section_lock);
+    playgta6::boot::set_runtime_diagnostics_wait_budget_ms(5);
+    playgta6::boot::set_runtime_diagnostics_collect_hook([&section_lock] {
+        std::lock_guard<std::mutex> lock(section_lock);
+    });
+    auto t0 = Clock::now();
+    const std::string stale(playgta6_runtime_diagnostics_json());
+    CHECK(Clock::now() - t0 < std::chrono::milliseconds(500));
+    CHECK(JsonValidator::is_valid(stale));
+    CHECK(stale.find("\"diagnostics_status\":{\"fresh\":false") != std::string::npos);
+    CHECK(stale.find("\"live_threads\":") != std::string::npos);  // the cached sections are kept
+    t0 = Clock::now();
+    const std::string again(playgta6_runtime_diagnostics_json());  // still stuck: no wait at all
+    CHECK(Clock::now() - t0 < std::chrono::milliseconds(100));
+    CHECK(again.find("\"fresh\":false") != std::string::npos);
+
+    held.unlock();
+    playgta6::boot::set_runtime_diagnostics_collect_hook(nullptr);
+    playgta6::boot::set_runtime_diagnostics_wait_budget_ms(5000);
+    std::string fresh;
+    for (int i = 0; i < 100; ++i) {
+        fresh = playgta6_runtime_diagnostics_json();
+        if (fresh.find("\"diagnostics_status\"") == std::string::npos) {
+            break;
+        }
+    }
+    CHECK(fresh.find("\"diagnostics_status\"") == std::string::npos);
+    CHECK(JsonValidator::is_valid(fresh));
+    playgta6::boot::set_runtime_diagnostics_wait_budget_ms(250);
+}
+
 void test_dstorage_scope_d_subranges_coalescing_burst_and_adler32() {
     namespace com = playgta6::guest::com;
     namespace ga = playgta6::os::scarlett::guest_api;
@@ -4389,6 +4429,7 @@ int main() {
     test_program_boot_streaming_pgim_with_stat();
     test_wasm_boot_bcpack_tables();
     test_runtime_diagnostics_json_gpu_sections();
+    test_runtime_diagnostics_json_nonblocking_under_held_lock();
     test_dstorage_scope_d_subranges_coalescing_burst_and_adler32();
 
     if (g_failures != 0) {
