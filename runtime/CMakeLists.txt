@@ -79,6 +79,7 @@ add_library(playgta6_core STATIC
     gpu/pso_cache.cpp
     gpu/descriptor_heap.cpp
     gpu/state_bridge.cpp
+    gpu/state_bridge_format_helpers.cpp
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
