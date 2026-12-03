@@ -4820,6 +4820,22 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
     memory_filter_.clear();
     for (MemoryBindGroup& m : memory_groups_) {
         note_memory_group_ids(m.built);  // an invalidated group is still refreshed (and kept) later
+        if (!m.recorded_redirects.empty()) {
+            const size_t before = m.recorded_redirects.size();
+            m.recorded_redirects.erase(
+                std::remove_if(m.recorded_redirects.begin(), m.recorded_redirects.end(),
+                               [&](const StorageRedirect& r) {
+                                   return contains(resource_ids, r.texture) || contains(resource_ids, r.intermediate);
+                               }),
+                m.recorded_redirects.end());
+            if (m.recorded_redirects.size() != before) {
+                m.invalidated = true;
+            }
+            for (const StorageRedirect& r : m.recorded_redirects) {
+                memory_filter_.set(r.texture, false);
+                memory_filter_.set(r.intermediate, false);
+            }
+        }
         if (m.invalidated) {
             continue;
         }
@@ -6263,6 +6279,7 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
                                             const d3d::CachedBindGroup& cached,
                                             size_t entries_offset) {
     // One per cache entry and gpu id (a shared gpu id has one per entry naming it, #663).
+    const auto rit = redirects_.find(cached.gpu_id);
     const uint64_t ident = hash_combine64(cached.key_hash, cached.gpu_id);
     if (const auto it = memory_group_index_.find(ident); it != memory_group_index_.end()) {
         MemoryBindGroup& m = memory_groups_[it->second];
@@ -6274,6 +6291,15 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
             std::vector<std::pair<uint32_t, uint64_t>> homes;
             m.binds_home = binds_relocation_home(m.built, &homes) || m.binds_home;
             m.homes = std::move(homes);
+            if (rit != redirects_.end()) {
+                m.recorded_redirects = rit->second;
+                for (const StorageRedirect& r : m.recorded_redirects) {
+                    memory_filter_.set(r.texture, false);
+                    memory_filter_.set(r.intermediate, false);
+                }
+            } else {
+                m.recorded_redirects.clear();
+            }
         }
         return last_memory_group_ = it->second;
     }
@@ -6284,6 +6310,13 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
     m.key_hash = cached.key_hash;
     m.shader_hash = shader_hash_for_visibility(
         compute_pass_valid_ ? d3d::BindPoint::Compute : d3d::BindPoint::Graphics, 0u);
+    if (rit != redirects_.end()) {
+        m.recorded_redirects = rit->second;
+        for (const StorageRedirect& r : m.recorded_redirects) {
+            memory_filter_.set(r.texture, false);
+            memory_filter_.set(r.intermediate, false);
+        }
+    }
     memory_groups_.push_back(std::move(m));
     memory_group_index_.emplace(ident, memory_groups_.size() - 1);
     ++stats_.memory_bind_groups;
@@ -6646,13 +6679,16 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             m.built.null_write_entries = pending_null_writes_;
             note_memory_group_ids(m.built);
             // The conversions were recorded with the dispatches: a redirect the recording did not
-            // make has none, so that binding is bound null as before (#482).
+            // make has none, so that binding is bound null as before (#482). Preserve redirects
+            // already recorded on this memory group even if an unrelated resource retirement or
+            // cache eviction removed `m.built.gpu_id` from `redirects_`.
             const auto recorded = redirects_.find(m.built.gpu_id);
+            const std::vector<StorageRedirect>& known_redirects =
+                recorded != redirects_.end() ? recorded->second : m.recorded_redirects;
+            const bool has_recorded_redirects = !known_redirects.empty();
             for (const StorageRedirect& r : pending_redirects_) {
-                const bool known =
-                    recorded != redirects_.end() &&
-                    std::any_of(recorded->second.begin(), recorded->second.end(),
-                                [&](const StorageRedirect& o) { return o.same_target(r); });
+                const bool known = std::any_of(known_redirects.begin(), known_redirects.end(),
+                                               [&](const StorageRedirect& o) { return o.same_target(r); });
                 if (!known && r.entry < entries.size()) {
                     entries[r.entry].resource_id = 0;
                     entries[r.entry].view = GpuTextureViewDesc{};
@@ -6661,11 +6697,16 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                     if (r.entry < m.group->entries.size()) {
                         TextureInfo tinfo{};
                         const bool has_t = device_.texture_info(r.texture, &tinfo);
-                        record_storage_format_hint(
-                            StorageFormatHintKind::FormatMismatch, m.shader_hash, m.group->entries[r.entry].visibility,
-                            static_cast<uint32_t>(m.plan_index), m.group->entries[r.entry].binding,
-                            has_t ? tinfo.format : pso::DxgiFormat::UNKNOWN, r.format, r.storage_format,
-                            r.depth_twin, r.stencil_twin);
+                        const pso::DxgiFormat dxgi = has_t ? tinfo.format : pso::DxgiFormat::UNKNOWN;
+                        const uint8_t recommended =
+                            recommended_storage_hint_format(dxgi, r.format, r.depth_twin, r.stencil_twin);
+                        if (r.storage_format != recommended) {
+                            record_storage_format_hint(
+                                StorageFormatHintKind::FormatMismatch, m.shader_hash,
+                                m.group->entries[r.entry].visibility, static_cast<uint32_t>(m.plan_index),
+                                m.group->entries[r.entry].binding, dxgi, r.format, r.storage_format, r.depth_twin,
+                                r.stencil_twin);
+                        }
                     }
                 }
             }
@@ -6675,7 +6716,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             const uint32_t flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0
                                        ? GpuBindGroupFlags::BindingArrays
                                        : 0u;
-            if (device_.is_device_shared_mode() && recorded == redirects_.end() && !entries.empty()) {
+            if (device_.is_device_shared_mode() && !has_recorded_redirects && !entries.empty()) {
                 // Device-shared bind groups are strictly immutable across command lists: acquire an
                 // existing live/warm group with the refreshed content, or create a new immutable one
                 // via defer_device_object, and repoint this entry's SetBindGroup2 packets.
@@ -7277,10 +7318,13 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
     r.mip = view.base_mip_level;
     const uint32_t layers = volume ? 1u : std::max(info.depth_or_array_size, 1u);
     r.base_layer = volume ? 0u : view.base_array_layer;
-    r.layer_count = dim == D::Dim2DArray ? (view.array_layer_count != 0 ? view.array_layer_count
-                                                                        : layers - std::min(r.base_layer, layers))
-                                         : 1u;
-    if (r.layer_count == 0 || r.base_layer + r.layer_count > layers) {
+    if (r.base_layer >= layers) {
+        return false;
+    }
+    const uint32_t avail = layers - r.base_layer;
+    r.layer_count =
+        dim == D::Dim2DArray ? (view.array_layer_count != 0 ? std::min(view.array_layer_count, avail) : avail) : 1u;
+    if (r.layer_count == 0) {
         return false;
     }
     r.extent[0] = mip_extent(info.width, r.mip);
@@ -7326,10 +7370,13 @@ bool CommandListBridge::depth_twin_redirect(const GpuBindGroupLayoutEntry& layou
     r.mip = view.base_mip_level;
     const uint32_t layers = std::max(info.depth_or_array_size, 1u);
     r.base_layer = view.base_array_layer;
-    r.layer_count = dim == D::Dim2DArray ? (view.array_layer_count != 0 ? view.array_layer_count
-                                                                        : layers - std::min(r.base_layer, layers))
-                                         : 1u;
-    if (r.layer_count == 0 || r.base_layer + r.layer_count > layers) {
+    if (r.base_layer >= layers) {
+        return false;
+    }
+    const uint32_t avail = layers - r.base_layer;
+    r.layer_count =
+        dim == D::Dim2DArray ? (view.array_layer_count != 0 ? std::min(view.array_layer_count, avail) : avail) : 1u;
+    if (r.layer_count == 0) {
         return false;
     }
     r.extent[0] = mip_extent(info.width, r.mip);

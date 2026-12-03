@@ -12,6 +12,7 @@
 #include "gpu/cmd_encoder.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/descriptor_heap.h"
+#include "gpu/native_exec/blob_cache.h"
 #include "gpu/pso_cache.h"
 #include "gpu/st_spill_bridge.h"
 #include "gpu/state_bridge.h"
@@ -611,6 +612,167 @@ void test_storage_format_hints_census() {
     gpu::reset_storage_format_hints();
 }
 
+// 5. DXGI_FORMAT_R16_TYPELESS (53, Depth16Unorm) 3-layer array bound to a Dim2DArray r32float UAV
+// with an over-declared array_size (6 > 3) must clamp layer_count to 3 and use the depth twin
+// instead of falling through to depth_untwinned; base_layer >= layers must still be rejected.
+void test_d16_r16_typeless_overdeclared_array_layers_depth_twin() {
+    using D = pso::DxgiFormat;
+    using F = pso::WgpuTextureFormat;
+    gpu::reset_storage_format_hints();
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    bridge::StateBridgeDevice device(heaps, make_options(5000), &states);
+
+    constexpr uint32_t kD16ArrayTex = 701;
+    constexpr uint64_t kCs = 0x51657afabc91a55full;
+    constexpr uint32_t kCsMod = 88;
+
+    bridge::TextureInfo d16{};
+    d16.format = D::R16_TYPELESS;
+    d16.width = 768;
+    d16.height = 768;
+    d16.depth_or_array_size = 3;
+    d16.mip_levels = 1;
+    d16.sample_count = 1;
+    d16.dimension = GpuTextureDimension::Dim2D;
+    d16.depth_stencil = true;
+    d16.created_format = F::Depth16Unorm;
+    device.register_texture(kD16ArrayTex, d16);
+    device.register_shader_module(kCs, kCsMod);
+
+    d3d::DescriptorHeap* view_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 4, true);
+
+    // Slot 0: base_array_layer=0, array_size=6 on a 3-layer Depth16Unorm texture -> clamps to 3.
+    d3d::ViewDesc vd_over{};
+    vd_over.format = static_cast<uint32_t>(D::R16_UNORM);
+    vd_over.dimension = d3d::ViewDimension::Texture2DArray;
+    vd_over.first_array_slice = 0;
+    vd_over.array_size = 6;
+    CHECK(heaps.create_unordered_access_view(kD16ArrayTex, 0, &vd_over, view_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+    // Slot 1: base_array_layer=3 (>= 3 layers) -> genuinely out of range, stays untwinned.
+    d3d::ViewDesc vd_oob{};
+    vd_oob.format = static_cast<uint32_t>(D::R16_UNORM);
+    vd_oob.dimension = d3d::ViewDimension::Texture2DArray;
+    vd_oob.first_array_slice = 3;
+    vd_oob.array_size = 1;
+    CHECK(heaps.create_unordered_access_view(kD16ArrayTex, 0, &vd_oob, view_heap->cpu_handle(1)) == d3d::Status::Ok);
+
+    d3d::RootSignature root = make_single_uav_table_rs();
+    bridge::PipelineLayoutDesc layout{};
+    bridge::GroupLayoutDesc g0{};
+    g0.content_id = 0x51650001;
+    GpuBindGroupLayoutEntry e = make_storage_entry(3, static_cast<uint8_t>(F::R32Float));
+    e.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2DArray);
+    g0.bindings.push_back({e, make_join(3, d3d::DescriptorRangeType::Uav, 0)});
+    layout.groups.push_back(g0);
+    device.register_pipeline_layout(kCs, 0, layout);
+
+    pso::D3D12ComputePsoDesc cdesc{};
+    cdesc.cs = kCs;
+    auto cpso = device.create_compute_pipeline_state(cdesc, &root);
+    CHECK(cpso != nullptr);
+
+    // Dispatch 1: over-declared 6-slice view on 3-layer Depth16Unorm -> clamped to 3 slices, twinned.
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        d3d::DescriptorHeap* visible[] = {view_heap};
+        CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+        CHECK(list.SetComputeRootSignature(&root) == d3d::Status::Ok);
+        list.SetComputePipelineState(cpso.get());
+        CHECK(list.SetComputeRootDescriptorTable(0, view_heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.Dispatch(1, 1, 1);
+        list.Close();
+
+        CHECK(list.stats().storage_views_depth_untwinned == 0u);
+        CHECK(list.stats().depth_twin_bindings == 1u);
+        CHECK(list.stats().depth_twin_copies_in == 3u);
+        CHECK(list.stats().depth_twin_copies_out == 3u);
+        CHECK(gpu::snapshot_storage_format_hints().empty());
+
+        bool found_bg_entry = false;
+        for (const Packet& pk : decode_packets(enc)) {
+            if (pk.opcode != GpuOpcode::CreateBindGroup2 || pk.payload.size() < sizeof(GpuCreateBindGroup2Payload)) {
+                continue;
+            }
+            const auto hdr = pod<GpuCreateBindGroup2Payload>(pk);
+            const size_t need = sizeof(GpuCreateBindGroup2Payload) + hdr.entry_count * sizeof(GpuBindGroupEntry2);
+            if (pk.payload.size() < need) {
+                continue;
+            }
+            for (uint32_t i = 0; i < hdr.entry_count; ++i) {
+                GpuBindGroupEntry2 be{};
+                std::memcpy(&be, pk.payload.data() + sizeof(GpuCreateBindGroup2Payload) + i * sizeof(GpuBindGroupEntry2),
+                            sizeof(be));
+                if (be.binding == 3u) {
+                    found_bg_entry = true;
+                    CHECK(be.resource_id != 0u);
+                    CHECK(be.resource_id != kD16ArrayTex);
+                    CHECK(be.view.format == static_cast<uint8_t>(F::R32Float));
+                    CHECK(be.view.dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim2DArray));
+                    CHECK(be.view.base_array_layer == 0u);
+                    CHECK(be.view.array_layer_count == 3u);
+                }
+            }
+        }
+        CHECK(found_bg_entry);
+    }
+
+    // Dispatch 2: base_array_layer >= layers -> still untwinned and recorded as DepthUntwinned.
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        d3d::DescriptorHeap* visible[] = {view_heap};
+        CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+        CHECK(list.SetComputeRootSignature(&root) == d3d::Status::Ok);
+        list.SetComputePipelineState(cpso.get());
+        CHECK(list.SetComputeRootDescriptorTable(0, view_heap->gpu_handle(1)) == d3d::Status::Ok);
+        list.Dispatch(1, 1, 1);
+        list.Close();
+
+        CHECK(list.stats().storage_views_depth_untwinned == 1u);
+        CHECK(list.stats().depth_twin_bindings == 0u);
+        const auto hints = gpu::snapshot_storage_format_hints();
+        CHECK(hints.size() == 1u);
+        if (!hints.empty()) {
+            CHECK(hints[0].kind == gpu::StorageFormatHintKind::DepthUntwinned);
+            CHECK(hints[0].shader_hash == kCs);
+            CHECK(hints[0].guest_dxgi == static_cast<uint32_t>(D::R16_TYPELESS));
+        }
+    }
+
+    gpu::reset_storage_format_hints();
+}
+
+// 6. pg6_native_exec Dawn blob cache root resolution across --trace / --prewarm-only / --adapter warp|gpu.
+void test_native_exec_blob_cache_cli_resolution() {
+    using playgta6::gpu::native_exec::resolve_native_exec_blob_cache_root;
+    const std::string def = "/default/dawn-cache";
+
+    // --trace on GPU defaults to BlobCache::default_root().
+    CHECK(resolve_native_exec_blob_cache_root("", false, false, false, def) == def);
+    // --trace on GPU honors explicit --dawn-cache <dir>.
+    CHECK(resolve_native_exec_blob_cache_root("/custom/cache", false, false, false, def) == "/custom/cache");
+    // --trace on GPU honors --no-dawn-cache and --dawn-cache off.
+    CHECK(resolve_native_exec_blob_cache_root("", true, false, false, def).empty());
+    CHECK(resolve_native_exec_blob_cache_root("off", false, false, false, def).empty());
+    CHECK(resolve_native_exec_blob_cache_root("/custom/cache", true, false, false, def).empty());
+
+    // --trace on WARP keeps cache disabled by default (CI smoke tests never touch %LOCALAPPDATA%).
+    CHECK(resolve_native_exec_blob_cache_root("", false, false, true, def).empty());
+    // --trace on WARP honors explicit --dawn-cache <dir>.
+    CHECK(resolve_native_exec_blob_cache_root("/warp/cache", false, false, true, def) == "/warp/cache");
+
+    // --prewarm-only defaults to default_root on both GPU and WARP, and honors explicit overrides.
+    CHECK(resolve_native_exec_blob_cache_root("", false, true, false, def) == def);
+    CHECK(resolve_native_exec_blob_cache_root("", false, true, true, def) == def);
+    CHECK(resolve_native_exec_blob_cache_root("/prewarm/cache", false, true, false, def) == "/prewarm/cache");
+    CHECK(resolve_native_exec_blob_cache_root("", true, true, false, def).empty());
+    CHECK(resolve_native_exec_blob_cache_root("off", false, true, false, def).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -618,6 +780,8 @@ int main() {
     test_d16s8_depth_twin_redirect_and_render_pass();
     test_st_spill_depth_twin_redirect();
     test_storage_format_hints_census();
+    test_d16_r16_typeless_overdeclared_array_layers_depth_twin();
+    test_native_exec_blob_cache_cli_resolution();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

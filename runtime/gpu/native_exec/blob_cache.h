@@ -430,4 +430,27 @@ private:
     std::function<void()> io_hook_;
 };
 
+// Resolves the Dawn blob cache root for pg6_native_exec CLI invocations.
+// - Explicit `--no-dawn-cache` or `--dawn-cache off` disables the cache (returns "").
+// - Explicit `--dawn-cache <dir>` always uses `<dir>` (including on WARP).
+// - Otherwise, defaults to `default_root` in `--prewarm-only` mode and in `--trace` mode on a real
+//   GPU adapter (`!force_fallback_adapter`), while staying disabled on WARP so CI smoke tests do
+//   not write to `%LOCALAPPDATA%` / `$XDG_CACHE_HOME`.
+inline std::string resolve_native_exec_blob_cache_root(const std::string& dawn_cache_arg,
+                                                       bool no_dawn_cache,
+                                                       bool prewarm_only,
+                                                       bool force_fallback_adapter,
+                                                       const std::string& default_root = BlobCache::default_root()) {
+    if (no_dawn_cache || dawn_cache_arg == "off") {
+        return {};
+    }
+    if (!dawn_cache_arg.empty()) {
+        return dawn_cache_arg;
+    }
+    if (prewarm_only || !force_fallback_adapter) {
+        return default_root;
+    }
+    return {};
+}
+
 }  // namespace playgta6::gpu::native_exec

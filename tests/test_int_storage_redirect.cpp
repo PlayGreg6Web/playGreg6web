@@ -1050,6 +1050,378 @@ void test_fragment_int_uav_core_redirect() {
     CHECK(copy_out_rp_begin > main_rp_end);
 }
 
+// 8. Over-declared 2D-array UAV slice count on a smaller narrow-int texture clamps to available layers.
+void test_int_storage_redirect_clamps_overdeclared_array_layers() {
+    using D = pso::DxgiFormat;
+    using F = pso::WgpuTextureFormat;
+    gpu::reset_storage_format_hints();
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    bridge::StateBridgeDevice device(heaps, make_options(7000, /*features=*/0u), &states);
+
+    constexpr uint32_t kTex = 610;
+    constexpr uint64_t kCs = 0x520a0001ull;
+    bridge::TextureInfo ti{};
+    ti.format = D::R8_UINT;
+    ti.width = 64;
+    ti.height = 64;
+    ti.depth_or_array_size = 3;
+    ti.mip_levels = 1;
+    ti.sample_count = 1;
+    ti.dimension = GpuTextureDimension::Dim2D;
+    ti.storage = false;
+    ti.render_target = true;
+    ti.created_format = F::R8Uint;
+    device.register_texture(kTex, ti);
+    device.register_shader_module(kCs, 71);
+
+    d3d::DescriptorHeap* heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 2, true);
+    d3d::ViewDesc vd{};
+    vd.format = static_cast<uint32_t>(D::R8_UINT);
+    vd.dimension = d3d::ViewDimension::Texture2DArray;
+    vd.first_array_slice = 0;
+    vd.array_size = 6;  // exceeds 3 layers -> must clamp to 3
+    CHECK(heaps.create_unordered_access_view(kTex, 0, &vd, heap->cpu_handle(0)) == d3d::Status::Ok);
+
+    d3d::RootSignature root = make_uav_table_rs(1);
+    bridge::PipelineLayoutDesc layout{};
+    bridge::GroupLayoutDesc grp{};
+    grp.content_id = 0x520a10;
+    GpuBindGroupLayoutEntry e = make_storage_entry(7, static_cast<uint8_t>(F::R32Uint));
+    e.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2DArray);
+    grp.bindings.push_back({e, make_join(7, d3d::DescriptorRangeType::Uav, 0)});
+    layout.groups.push_back(grp);
+    device.register_pipeline_layout(kCs, 0, layout);
+
+    pso::D3D12ComputePsoDesc cdesc{};
+    cdesc.cs = kCs;
+    auto cpso = device.create_compute_pipeline_state(cdesc, &root);
+    CHECK(cpso != nullptr);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(device, enc);
+    d3d::DescriptorHeap* visible[] = {heap};
+    CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootSignature(&root) == d3d::Status::Ok);
+    list.SetComputePipelineState(cpso.get());
+    CHECK(list.SetComputeRootDescriptorTable(0, heap->gpu_handle(0)) == d3d::Status::Ok);
+    list.Dispatch(1, 1, 1);
+    list.Close();
+
+    CHECK(list.stats().storage_views_converted == 1u);
+    CHECK(list.stats().storage_views_format_mismatch == 0u);
+    CHECK(gpu::snapshot_storage_format_hints().empty());
+
+    bool found = false;
+    for (const Packet& pk : decode_packets(enc)) {
+        if (pk.opcode != GpuOpcode::CreateBindGroup2 || pk.payload.size() < sizeof(GpuCreateBindGroup2Payload)) {
+            continue;
+        }
+        const auto hdr = pod<GpuCreateBindGroup2Payload>(pk);
+        if (hdr.entry_count != 1u ||
+            pk.payload.size() < sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2)) {
+            continue;
+        }
+        GpuBindGroupEntry2 be{};
+        std::memcpy(&be, pk.payload.data() + sizeof(GpuCreateBindGroup2Payload), sizeof(be));
+        if (be.binding == 7u && be.resource_id != 0u && be.resource_id != kTex) {
+            found = true;
+            CHECK(be.view.dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim2DArray));
+            CHECK(be.view.base_array_layer == 0u);
+            CHECK(be.view.array_layer_count == 3u);
+        }
+    }
+    CHECK(found);
+    gpu::reset_storage_format_hints();
+}
+
+// 9. refresh_memory_bind_groups preserves recorded int/depth redirects when an unrelated resource in
+// the same bind group is retired, and suppresses false-positive FormatMismatch hints when an
+// unrecorded late-bound redirect already declares the recommended storage format.
+void test_memory_bind_group_refresh_redirects_and_hints() {
+    using D = pso::DxgiFormat;
+    using F = pso::WgpuTextureFormat;
+    gpu::reset_storage_format_hints();
+
+    struct MemorySlotSource final : d3d::DescriptorSlotSource {
+        const d3d::DescriptorHeap* target = nullptr;
+        std::vector<d3d::ViewDescriptor> views;
+        std::vector<uint32_t> versions;
+
+        bool reads(const d3d::DescriptorHeap& heap) const override { return &heap == target; }
+        bool snapshot(const d3d::DescriptorHeap& heap, uint32_t first, uint32_t count,
+                      std::vector<uint8_t>* out) const override {
+            if (&heap != target || out == nullptr) return false;
+            out->assign(size_t{count} * sizeof(uint32_t), 0);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t v = (first + i < versions.size()) ? versions[first + i] : 0u;
+                std::memcpy(out->data() + size_t{i} * sizeof(uint32_t), &v, sizeof(v));
+            }
+            return true;
+        }
+        d3d::ViewDescriptor view(const d3d::DescriptorHeap& heap, uint32_t index,
+                                 d3d::DescriptorRangeType) const override {
+            if (&heap != target || index >= views.size()) return {};
+            return views[index];
+        }
+        bool sampler(const d3d::DescriptorHeap&, uint32_t, d3d::SamplerDesc*) const override { return false; }
+
+        void set(uint32_t index, const d3d::ViewDescriptor& v) {
+            if (index >= views.size()) {
+                views.resize(index + 1);
+                versions.resize(index + 1, 0u);
+            }
+            views[index] = v;
+            ++versions[index];
+        }
+    };
+
+    // Part A: unrelated SRV retirement invalidates the memory bind group and erases redirects_[bg_id],
+    // yet refresh_memory_bind_groups must keep the already-recorded r8uint + D16S8 redirects intact.
+    {
+        d3d::DescriptorHeapRegistry heaps;
+        d3d::ResourceStateRegistry states;
+        MemorySlotSource source;
+        bridge::BridgeOptions opts = make_options(7200, /*features=*/0u);
+        opts.slot_source = &source;
+        bridge::StateBridgeDevice device(heaps, opts, &states);
+
+        constexpr uint32_t kSrv1 = 710, kSrv2 = 711, kR8Uint = 712, kD16S8 = 713;
+        constexpr uint64_t kCs = 0x520a7d5cb893a9f7ull;
+
+        bridge::TextureInfo srv_info{D::R8G8B8A8_UNORM, 32, 32, 1, 1, 1, GpuTextureDimension::Dim2D, false};
+        device.register_texture(kSrv1, srv_info);
+        device.register_texture(kSrv2, srv_info);
+
+        bridge::TextureInfo r8_info{D::R8_UINT, 32, 32, 1, 1, 1, GpuTextureDimension::Dim2D, false};
+        r8_info.render_target = true;
+        r8_info.created_format = F::R8Uint;
+        device.register_texture(kR8Uint, r8_info);
+
+        bridge::TextureInfo d16_info{D::D16_UNORM_S8_UINT, 32, 32, 1, 1, 1, GpuTextureDimension::Dim2D, false};
+        d16_info.depth_stencil = true;
+        d16_info.created_format = F::Depth24PlusStencil8;
+        device.register_texture(kD16S8, d16_info);
+
+        device.register_shader_module(kCs, 72);
+
+        d3d::DescriptorHeap* heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 4, true);
+        source.target = heap;
+
+        d3d::ViewDescriptor v_srv{};
+        v_srv.kind = d3d::DescriptorKind::Srv;
+        v_srv.resource_id = kSrv1;
+        v_srv.dimension = d3d::ViewDimension::Texture2D;
+        v_srv.format = static_cast<uint32_t>(D::R8G8B8A8_UNORM);
+        v_srv.mip_levels = 1;
+        source.set(0, v_srv);
+
+        d3d::ViewDescriptor v_r8{};
+        v_r8.kind = d3d::DescriptorKind::Uav;
+        v_r8.resource_id = kR8Uint;
+        v_r8.dimension = d3d::ViewDimension::Texture2D;
+        v_r8.format = static_cast<uint32_t>(D::R8_UINT);
+        v_r8.mip_levels = 1;
+        source.set(1, v_r8);
+
+        d3d::ViewDescriptor v_d16{};
+        v_d16.kind = d3d::DescriptorKind::Uav;
+        v_d16.resource_id = kD16S8;
+        v_d16.dimension = d3d::ViewDimension::Texture2D;
+        v_d16.format = static_cast<uint32_t>(D::R16_UNORM_X8_TYPELESS);
+        v_d16.mip_levels = 1;
+        source.set(2, v_d16);
+
+        d3d::RootSignatureDesc rs_desc{};
+        d3d::RootParameterDesc table{};
+        table.parameter_type = d3d::RootParameterType::DescriptorTable;
+        d3d::DescriptorRangeDesc r_srv{};
+        r_srv.range_type = d3d::DescriptorRangeType::Srv;
+        r_srv.num_descriptors = 1;
+        r_srv.offset_in_descriptors_from_table_start = 0;
+        table.ranges.push_back(r_srv);
+        d3d::DescriptorRangeDesc r_uav{};
+        r_uav.range_type = d3d::DescriptorRangeType::Uav;
+        r_uav.num_descriptors = 2;
+        r_uav.offset_in_descriptors_from_table_start = 1;
+        table.ranges.push_back(r_uav);
+        rs_desc.parameters.push_back(table);
+        d3d::RootSignature root;
+        CHECK(d3d::RootSignature::build(rs_desc, &root).ok());
+
+        bridge::PipelineLayoutDesc layout{};
+        bridge::GroupLayoutDesc grp{};
+        grp.content_id = 0x520a20;
+        GpuBindGroupLayoutEntry e_srv{};
+        e_srv.binding = 0;
+        e_srv.visibility = GpuShaderStageBits::Compute;
+        e_srv.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        e_srv.binding_type = static_cast<uint8_t>(GpuTextureSampleType::UnfilterableFloat);
+        e_srv.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        grp.bindings.push_back({e_srv, make_join(0, d3d::DescriptorRangeType::Srv, 0)});
+        grp.bindings.push_back({make_storage_entry(29, static_cast<uint8_t>(F::R32Uint)),
+                                make_join(29, d3d::DescriptorRangeType::Uav, 0)});
+        grp.bindings.push_back({make_storage_entry(34, static_cast<uint8_t>(F::R32Uint)),
+                                make_join(34, d3d::DescriptorRangeType::Uav, 1)});
+        layout.groups.push_back(grp);
+        device.register_pipeline_layout(kCs, 0, layout);
+
+        pso::D3D12ComputePsoDesc cdesc{};
+        cdesc.cs = kCs;
+        auto cpso = device.create_compute_pipeline_state(cdesc, &root);
+        CHECK(cpso != nullptr);
+
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        d3d::DescriptorHeap* visible[] = {heap};
+        CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+        CHECK(list.SetComputeRootSignature(&root) == d3d::Status::Ok);
+        list.SetComputePipelineState(cpso.get());
+        CHECK(list.SetComputeRootDescriptorTable(0, heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.Dispatch(1, 1, 1);
+        list.Close();
+
+        CHECK(list.stats().storage_views_converted == 2u);
+        CHECK(list.stats().depth_twin_bindings == 1u);
+        CHECK(list.stats().storage_views_format_mismatch == 0u);
+
+        // Retire unrelated SRV kSrv1 and replace slot 0 with kSrv2 while kR8Uint and kD16S8 stay alive.
+        device.unregister_resource(kSrv1);
+        v_srv.resource_id = kSrv2;
+        source.set(0, v_srv);
+
+        gpu::CommandEncoder prelude;
+        CHECK(list.refresh_memory_bind_groups(prelude) == 1u);
+        CHECK(list.stats().storage_views_format_mismatch == 0u);
+        CHECK(gpu::snapshot_storage_format_hints().empty());
+
+        // Inspect the refreshed bind group entries in `enc` (patched in place) or `prelude`.
+        bool saw_entries = false;
+        auto scan_bg = [&](const gpu::CommandEncoder& stream) {
+            for (const Packet& pk : decode_packets(stream)) {
+                if (pk.opcode != GpuOpcode::CreateBindGroup2 ||
+                    pk.payload.size() < sizeof(GpuCreateBindGroup2Payload)) {
+                    continue;
+                }
+                const auto hdr = pod<GpuCreateBindGroup2Payload>(pk);
+                if (hdr.entry_count != 3u ||
+                    pk.payload.size() < sizeof(GpuCreateBindGroup2Payload) + 3u * sizeof(GpuBindGroupEntry2)) {
+                    continue;
+                }
+                GpuBindGroupEntry2 e0{}, e1{}, e2{};
+                const uint8_t* base = pk.payload.data() + sizeof(GpuCreateBindGroup2Payload);
+                std::memcpy(&e0, base, sizeof(e0));
+                std::memcpy(&e1, base + sizeof(e0), sizeof(e1));
+                std::memcpy(&e2, base + 2u * sizeof(e0), sizeof(e2));
+                if (e0.binding == 0u && e1.binding == 29u && e2.binding == 34u) {
+                    saw_entries = true;
+                    CHECK(e0.resource_id == kSrv2);
+                    CHECK(e1.resource_id != 0u);
+                    CHECK(e1.resource_id != kR8Uint);
+                    CHECK(e2.resource_id != 0u);
+                    CHECK(e2.resource_id != kD16S8);
+                }
+            }
+        };
+        scan_bg(enc);
+        scan_bg(prelude);
+        CHECK(saw_entries);
+    }
+
+    // Part B: genuinely late-bound unrecorded redirect (NULL at record time, R8Uint at refresh time)
+    // is still nulled safely, but must NOT emit a false-positive FormatMismatch hint when declared
+    // format already equals recommended format (r32uint).
+    {
+        gpu::reset_storage_format_hints();
+        d3d::DescriptorHeapRegistry heaps;
+        d3d::ResourceStateRegistry states;
+        MemorySlotSource source;
+        bridge::BridgeOptions opts = make_options(7400, /*features=*/0u);
+        opts.slot_source = &source;
+        bridge::StateBridgeDevice device(heaps, opts, &states);
+
+        constexpr uint32_t kR8Uint = 720, kBgra8 = 721;
+        constexpr uint64_t kCs = 0x1b5466f261a70cdeull;
+
+        bridge::TextureInfo r8_info{D::R8_UINT, 32, 32, 1, 1, 1, GpuTextureDimension::Dim2D, false};
+        r8_info.render_target = true;
+        r8_info.created_format = F::R8Uint;
+        device.register_texture(kR8Uint, r8_info);
+
+        bridge::TextureInfo bgra_info{D::B8G8R8A8_UNORM, 32, 32, 1, 1, 1, GpuTextureDimension::Dim2D, false};
+        bgra_info.render_target = true;
+        bgra_info.created_format = F::Bgra8Unorm;
+        device.register_texture(kBgra8, bgra_info);
+
+        device.register_shader_module(kCs, 73);
+
+        d3d::DescriptorHeap* heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 4, true);
+        source.target = heap;
+        // Both slots empty (NULL) at record time.
+        source.set(0, d3d::ViewDescriptor{});
+        source.set(1, d3d::ViewDescriptor{});
+
+        d3d::RootSignature root = make_uav_table_rs(2);
+        bridge::PipelineLayoutDesc layout{};
+        bridge::GroupLayoutDesc grp{};
+        grp.content_id = 0x1b5420;
+        // Binding 28: declared=r32uint (matches recommended r32uint for r8uint) -> no bogus hint.
+        grp.bindings.push_back({make_storage_entry(28, static_cast<uint8_t>(F::R32Uint)),
+                                make_join(28, d3d::DescriptorRangeType::Uav, 0)});
+        // Binding 31: declared=rgba8unorm (differs from recommended bgra8unorm) -> actionable hint kept.
+        grp.bindings.push_back({make_storage_entry(31, static_cast<uint8_t>(F::Rgba8Unorm)),
+                                make_join(31, d3d::DescriptorRangeType::Uav, 1)});
+        layout.groups.push_back(grp);
+        device.register_pipeline_layout(kCs, 0, layout);
+
+        pso::D3D12ComputePsoDesc cdesc{};
+        cdesc.cs = kCs;
+        auto cpso = device.create_compute_pipeline_state(cdesc, &root);
+        CHECK(cpso != nullptr);
+
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        d3d::DescriptorHeap* visible[] = {heap};
+        CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+        CHECK(list.SetComputeRootSignature(&root) == d3d::Status::Ok);
+        list.SetComputePipelineState(cpso.get());
+        CHECK(list.SetComputeRootDescriptorTable(0, heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.Dispatch(1, 1, 1);
+        list.Close();
+
+        d3d::ViewDescriptor v_r8{};
+        v_r8.kind = d3d::DescriptorKind::Uav;
+        v_r8.resource_id = kR8Uint;
+        v_r8.dimension = d3d::ViewDimension::Texture2D;
+        v_r8.format = static_cast<uint32_t>(D::R8_UINT);
+        v_r8.mip_levels = 1;
+        source.set(0, v_r8);
+
+        d3d::ViewDescriptor v_bgra{};
+        v_bgra.kind = d3d::DescriptorKind::Uav;
+        v_bgra.resource_id = kBgra8;
+        v_bgra.dimension = d3d::ViewDimension::Texture2D;
+        v_bgra.format = static_cast<uint32_t>(D::B8G8R8A8_UNORM);
+        v_bgra.mip_levels = 1;
+        source.set(1, v_bgra);
+
+        gpu::CommandEncoder prelude;
+        CHECK(list.refresh_memory_bind_groups(prelude) == 1u);
+        CHECK(list.stats().storage_views_format_mismatch == 2u);
+
+        const auto hints = gpu::snapshot_storage_format_hints();
+        CHECK(hints.size() == 1u);
+        if (!hints.empty()) {
+            CHECK(hints[0].shader_hash == kCs);
+            CHECK(hints[0].binding == 31u);
+            CHECK(hints[0].declared_storage_format == static_cast<uint8_t>(F::Rgba8Unorm));
+            CHECK(hints[0].recommended_storage_format == static_cast<uint8_t>(F::Bgra8Unorm));
+        }
+        gpu::reset_storage_format_hints();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1060,6 +1432,8 @@ int main() {
     test_int_uav_unhinted_logs_core_hint();
     test_guest_create_texture_int_uav_usage_flags();
     test_fragment_int_uav_core_redirect();
+    test_int_storage_redirect_clamps_overdeclared_array_layers();
+    test_memory_bind_group_refresh_redirects_and_hints();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_int_storage_redirect: %d failure(s)\n", g_failures);
         return 1;

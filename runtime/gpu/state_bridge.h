@@ -2232,6 +2232,7 @@ private:
         uint64_t key_hash = 0;
         uint64_t shader_hash = 0;
         std::vector<size_t> set_offsets;
+        std::vector<StorageRedirect> recorded_redirects;
     };
     std::vector<MemoryBindGroup> memory_groups_;
     std::unordered_map<uint64_t, size_t> memory_group_index_;  // (key hash, gpu id) -> memory_groups_ index

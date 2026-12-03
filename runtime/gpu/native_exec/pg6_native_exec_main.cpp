@@ -25,6 +25,11 @@
 //               Ctrl+F9 / Ctrl+F10 previous / next render target (keymap.ini [hotkeys]); the title names what is shown. Headless it shows in
 //               the swapchain that --digest-at reads.
 // --adapter warp|gpu  warp: Dawn's software fallback adapter (D3D12 WARP; no GPU needed, for CI smoke tests); gpu (default)
+// --dawn-cache <dir|off>  persistent Dawn blob cache root ("off" disables; default %LOCALAPPDATA%/playgta6/dawn-cache
+//               on --adapter gpu and in --prewarm-only; disabled on --adapter warp unless explicitly passed)
+// --no-dawn-cache  disable the Dawn blob cache (cold compile)
+// --title <name>  title subdirectory inside the Dawn blob cache (default "title")
+// --async-pipelines / --no-async-pipelines  enable/disable async pipeline creation (default off in --trace, on in --prewarm-only)
 // --gpu-validation  strict mode: backend validation + an error scope per packet (stats "validation")
 // --report      write executor statistics (packets handled / not yet handled by opcode) as JSON
 // --prewarm-only --pack <pack> [--dawn-cache <dir>] [--title <name>] [--pipeline-replay <file>] [--replay-threads N]
@@ -57,7 +62,8 @@ namespace {
 int usage() {
     std::fprintf(stderr,
                  "usage: pg6_native_exec --trace <file.pg6trace> [--window] [--size WxH] [--frames N]\n"
-                 "                       [--adapter warp|gpu] [--dump-frame 0,10,...] [--dump-dir D] [--digest-at 0,10,...] [--report <file.json>]\n"
+                 "                       [--adapter warp|gpu] [--dawn-cache <dir|off>] [--no-dawn-cache] [--title <name>]\n"
+                 "                       [--async-pipelines] [--dump-frame 0,10,...] [--dump-dir D] [--digest-at 0,10,...] [--report <file.json>]\n"
                  "                       [--show-target <id|tex:ID|depth:ID|pass:N[:depth]|last|cycle>[@layer=L][@mip=M][@range=LO:HI]]\n");
     return 1;
 }
@@ -100,6 +106,7 @@ int main(int argc, char** argv) {
     std::string dump_dir = ".";
     bool prewarm_only = false;
     bool replay_threads_set = false;
+    bool no_dawn_cache = false;
     std::string dawn_cache;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -149,6 +156,14 @@ int main(int argc, char** argv) {
             prewarm_only = true;
         } else if (a == "--dawn-cache" && (v = next())) {
             dawn_cache = v;
+            no_dawn_cache = (dawn_cache == "off");
+        } else if (a == "--no-dawn-cache") {
+            no_dawn_cache = true;
+            dawn_cache.clear();
+        } else if (a == "--async-pipelines") {
+            opts.async_pipelines = true;
+        } else if (a == "--no-async-pipelines") {
+            opts.async_pipelines = false;
         } else if (a == "--title" && (v = next())) {
             opts.blob_cache_title = v;
         } else if (a == "--pipeline-replay" && (v = next())) {
@@ -194,9 +209,10 @@ int main(int argc, char** argv) {
             return usage();
         }
     }
+    opts.blob_cache_root =
+        resolve_native_exec_blob_cache_root(dawn_cache, no_dawn_cache, prewarm_only, opts.force_fallback_adapter);
     if (prewarm_only) {
         if (pack.empty()) return usage();
-        opts.blob_cache_root = dawn_cache.empty() ? BlobCache::default_root() : dawn_cache;
         opts.async_pipelines = true;
         opts.pipeline_replay_only = true;
         if (!replay_threads_set) opts.pipeline_replay_threads = 6;
