@@ -369,7 +369,8 @@ test('#2336 wgpu_resource_ops.js & wgpu_pass_dispatch.js: UMD dual export, zero 
   assert.equal(typeof ctx.PlayGta6WgpuPassDispatch?.createWgpuPassDispatch, 'function');
 
   const addedKeys = Object.keys(ctx).filter((k) => !keysBefore.has(k)).sort();
-  assert.deepEqual(addedKeys, ['PlayGta6WgpuPassDispatch', 'PlayGta6WgpuResourceOps']);
+  // wgpu_pass_dispatch.js loads its sibling wgpu_submit_lifetime.js at load time.
+  assert.deepEqual(addedKeys, ['PlayGta6WgpuPassDispatch', 'PlayGta6WgpuResourceOps', 'PlayGta6WgpuSubmitLifetime']);
 
   // Verify standalone instantiation works inside isolated classic-Worker VM.
   const resInstance = ctx.PlayGta6WgpuResourceOps.createWgpuResourceOps();
