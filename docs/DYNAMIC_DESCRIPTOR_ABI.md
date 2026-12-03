@@ -1,6 +1,8 @@
 # Dynamic descriptor heap view: binding ABI for `dynamic_offset_unbounded` (#2419)
 
-Status: **proposal**. The runtime half is in `runtime/gpu/dyn_heap_arena.{h,cpp}` (tests: `tests/test_dyn_heap_arena.cpp`).
+Status: **proposal**. The runtime half is in `runtime/gpu/dyn_heap_arena.{h,cpp}` (tests: `tests/test_dyn_heap_arena.cpp`)
+for buffers, and in `runtime/gpu/dyn_index_chain.{h,cpp}` (tests: `tests/test_dyn_index_chain.cpp`) for textures and
+samplers (section 6).
 It is not wired into the state bridge yet. The translator half (`shaders/`) is Marc's call, and nothing changes until the
 reflection shape below is agreed on #2419.
 
@@ -153,14 +155,126 @@ Lowering, to be decided by the translator:
 | R4 | Boot-report counters; browser run of the cull chain (`006bb1ae` -> `f56a7bf6` -> mesh args non-zero) | after the translator emits it |
 | R5 | Optional: a read-write fault log (compute only) for VAs that are not resident; writable dynamic buffers | later |
 
-## 6. Not covered: dynamic textures and samplers (most of the count)
+## 6. Textures and samplers: draw-uniform index chains
 
-Textures cannot live in a buffer arena, and WebGPU core has no texture binding arrays. Two routes, both proposals:
+Textures cannot live in a buffer arena, and WebGPU core has no bindless textures and no texture binding arrays. This
+section covers the 22,201 textures and 1,297 samplers.
 
-- **Draw-uniform index chain (exact):** most of these indices are wave-uniform (SGPR). If the translator emits the index
-  as a short chain over sources the CPU can read, the runtime evaluates it per draw from guest memory and binds that
-  descriptor.
-  - The sources are a root constant, a CBV dword, and a dword of a buffer named by a table or heap V#. This extends
-    `cbv_index_offset` by a buffer-dword step.
-  - It refuses (binds a dummy, counted) when a buffer in the chain was written on the GPU in the frame.
-- **Lane-varying indices:** these stay `lane_indexed_*` (binding-array windows, off by default).
+### 6.1 What the pack has
+
+From the reflection of `bafd423c-hints2`:
+
+- **Stages:** 10,857 stages have at least one dynamic texture or sampler: 6,702 fragment, 3,848 compute, 307 vertex.
+- **Dynamic textures per stage:**
+
+  | Count | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Stages | 5,584 | 2,323 | 857 | 1,374 | 467 | 190 | 43 | 16 |
+
+- **Dimensions:** 17,621 `2d`, 4,542 `2d-array`, 38 `cube`. 20 are `depth`; the rest have no sample type, so they are
+  float.
+- **Samplers:** 679 stages have dynamic samplers, 1 to 3 each. 676 of those stages also have dynamic textures.
+- **Other textures in the same stages:** 56,024 table, 17,165 `cbv_indexed_resource_heap`, 4,005
+  `lane_indexed_resource_heap`. A stage with dynamic textures can have up to 40+ textures in total.
+
+The reflection does not say how the index is formed, so the T# loads were classified from the stage binaries. This was
+a local analysis; only counts are published.
+
+- It covers 7,220 of the 10,857 stages. The rest are not in the analysed dump.
+- **Clean stages:** 3,292 stages have no other heap-indexed texture. There, every dynamic `s_load_dwordx8` that feeds an
+  image instruction's T# belongs to one of these bindings. There are 26,083 such loads for 9,582 bindings, because the
+  same descriptor is loaded on several paths.
+- RDNA2 keeps every T# in SGPRs, so the index is always at least wave-uniform. "Per-pixel divergent" exists only as a
+  waterfall loop (`v_readfirstlane`).
+
+| Shape of the heap byte offset (clean stages; each load counted once) | Loads | Share |
+|---|---:|---:|
+| `CBV[sgpr + k] << 5` (`s_add_i32`, `s_buffer_load_dword`, `s_lshl_b32`) | 20,099 | 77.1% |
+| `CBV[sgpr] << 5` | 2,909 | 11.2% |
+| other single-CBV shapes (`CBV[k]`, `CBV[k * k2]`, masks), or no load (`sgpr << 5`, constants) | 338 | 1.3% |
+| two to four CBV levels (`CBV[CBV[...] * k + k] << 5`, with `and`/`or`/`shr`/`bfe`) | 385 | 1.5% |
+| loop-varying: the offset changes per loop iteration (light, decal or layer lists) | 1,791 | 6.9% |
+| per-wave (`v_readfirstlane` waterfall) | 520 | 2.0% |
+| other (`m0`, `vcc`, `exec`-derived) | 43 | 0.2% |
+
+- **By stage:** 2,817 of the 3,292 clean stages (86%, 8,313 bindings) have only draw-uniform loads. 447 stages have a
+  loop-varying load. 8 have a per-wave load.
+- **Index sources:** in every draw-uniform shape the CBV's V# comes from a descriptor table, and `sgpr` is a user SGPR
+  that is not written in the stage. So the CPU can compute the index before the draw from the root arguments and guest
+  memory, as long as the CBV is CPU-written.
+
+### 6.2 Options
+
+| Option | What | Coverage (clean-stage loads) | Cost |
+|---|---|---:|---|
+| (a) Per-draw resolution | The translator emits the offset as a chain. The runtime evaluates it per draw, looks up the heap slot and binds that view at the binding's fixed slot. | 91.0% (all draw-uniform shapes) | No shader change apart from the reflection. Each distinct choice is one bind group, keyed by slot and slot generation. |
+| (a2) Loop window | For loop-varying chains: evaluate the chain for `i = 0..M-1`, bind M views, and let the shader pick one with a `switch` on `i`. Iterations from M on read the dummy. | +6.9% | Shader change. Uses M of the `maxSampledTexturesPerShaderStage` slots (16 guaranteed; the worker asks for the adapter value, capped at 256). |
+| (b) Texture arrays by (format, size) class | Copy the textures the heap names into `texture_2d_array`s per (format, size, mips) class, with an indirection table. | Per-wave and loop cases | A copy per heap texture, a large VRAM cost, and every class array is bound to every stage. All layers of an array must share size and format, so classes split. Not worth it for 2% of the loads. |
+| (c) Dummy with counters | Today's behaviour, now counted by reason. | Rest | None. |
+
+**Recommendation:** (a) now, and (c) for whatever (a) refuses.
+
+- Most of (a) needs no new runtime path. `cbv_indexed_resource_heap` with `index_offset: {user_sgpr, stride: 1}` already
+  computes `CBV[byte_offset + (rc & ~3)]`. That equals `CBV[(rc + k) & ~3]` when `k % 4 == 0`, so `CBV[sgpr + k]` is
+  `byte_offset: k`.
+- So the translator could resolve about 88% of these loads today by accepting the `s_add_i32 sgpr, k` (and the plain
+  `sgpr`) form in front of the CBV load.
+  - Why the `CBV[sgpr]` loads stay unresolved today is not known (perhaps the `s_and_b32 -4` guard or the SGPR join).
+    Worth a look on the translator side.
+- The general chain (section 6.3) covers the rest: deeper CBV chains, non-multiple-of-4 adds, and `bfe`/`and`/`or`
+  masks. It replaces the fixed depth-1 `cbv_index_offset` shape.
+- (a2) is the follow-up for the 447 stages with light or decal loops. (b) stays unscheduled.
+
+### 6.3 Index chain ABI (proposal for `shaders/`)
+
+Per binding, next to `source`, for a `texture` or `sampler` that would otherwise be `dynamic_offset_unbounded`:
+
+```json
+{"group": 0, "binding": 3, "kind": "texture", "view_dimension": "2d",
+ "source": {"index_chain": {
+   "version": 1,
+   "heap": "resource",
+   "cbvs": [ {"user_sgpr": 4, "table_byte_offset": 64} ],
+   "ops": [ ["sgpr", 12], ["const", 16], "add", ["cbv", 0], ["const", 5], "shl" ]
+ }}}
+```
+
+- **`ops`:** a postfix program over u32 values with SALU semantics (wrap-around; shift amounts `& 31`). Its result is
+  the heap byte offset the stage's `s_load` reads, that is the SMEM `soffset` plus the instruction's immediate offset.
+  - `["const", k]` and `["sgpr", s]` push a value. `s` is a user SGPR that the bridge joins to a root-constant dword.
+  - `["cbv", r]` pops a byte offset and pushes the dword of `cbvs[r]` at `offset & ~3`.
+  - `add sub mul shl shr ashr and or xor min max bfe` pop `b`, then `a`, and push `a op b`.
+    - `min`/`max` are unsigned.
+    - `bfe` is `s_bfe_u32`: `b = offset | width << 16`.
+- **Limits:** 48 ops, stack depth 8, 8 CBV reads, 4 CBV refs.
+- **`cbvs[r]`:** the CBV reference shapes `cbv_indexed_*` already uses: `{"user_sgpr", "root_descriptor": true}`,
+  `{"user_sgpr", "table_byte_offset"}` or `{"user_sgpr", "root_constants": true}`.
+- **`heap`:** `"resource"` or `"sampler"`. The resource heap has 32-byte slots, the sampler heap 16-byte slots.
+- **Lowering:** none. The binding stays an ordinary `texture_*` or `sampler` at its group-0 slot. Only the reflection
+  changes, so a runtime without this feature behaves exactly as today.
+- **Not emitted:** for loop-varying and per-wave offsets, and for chains that read a buffer through a V# that does not
+  come from a table or root parameter. These keep `dynamic_offset_unbounded`.
+
+**Runtime** (`dyn_index::DrawResolver`, behind `Options::enabled`, default off):
+
+1. Validate the program: stack depth, CBV refs and limits.
+2. Evaluate it against the draw's root arguments. `Inputs::sgpr` reads root-constant dwords; `Inputs::cbv_dword` reads
+   guest memory through the root CBV, the table slot's CBV or the root constants, as `read_cbv_dword_at` does today.
+3. Turn the heap byte offset into a heap slot. It must be aligned to the heap increment and inside the heap.
+4. Check the slot:
+   - A texture binding needs an SRV texture whose dimension can make the binding's view: a `2d` view of a 1-layer
+     array, a `2d-array` view of a 2D texture or a cube, a `cube` view of a 6-layer array.
+   - A sampler binding needs a sampler.
+5. Return one choice per binding, plus a bind-group key over (binding, slot, slot generation).
+
+When the runtime refuses, the binding gets the dummy and the reason is counted: `disabled`, `no_program`,
+`bad_program`, `sgpr_unavailable`, `cbv_unavailable`, `gpu_written` (the CBV was written on the GPU in the frame),
+`no_heap`, `misaligned`, `out_of_range`, `empty_slot`, `wrong_kind`, `dimension_mismatch`.
+
+| Step | What | State |
+|---|---|---|
+| T1 | Chain validation and evaluation, heap slot to view or sampler, per-draw resolver and key, counters, tests | **done** (`dyn_index_chain`) |
+| T2 | Reflection parse of `index_chain`, and the join from SGPR to root constant and from CBV ref to root parameter (reusing the `cbv_indexed_*` join) | after agreement on #2419 |
+| T3 | Bridge: `BridgeOptions::dyn_index_chain` (default off); a resolver per pipeline; the views it picks go into the bind-group build in place of the dummy; boot-report counters | after T2 |
+| T4 | Translator: `CBV[sgpr + k]` into the existing `cbv_indexed_resource_heap` (no runtime change); then `index_chain` for the rest | Marc |
+| T5 | Optional: (a2) loop window | later |
