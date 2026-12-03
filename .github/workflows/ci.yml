@@ -119,7 +119,7 @@ jobs:
     steps:
       - name: Skip (no files changed in rust track)
         if: needs.changes.outputs.rust != 'true'
-        run: echo "Skipped: no files changed in this track"
+        run: 'echo "Skipped: no files changed in this track"'
       - uses: actions/checkout@v4
         if: needs.changes.outputs.rust == 'true'
       - uses: dtolnay/rust-toolchain@stable
@@ -150,7 +150,7 @@ jobs:
     steps:
       - name: Skip (no files changed in runtime track)
         if: needs.changes.outputs.runtime != 'true'
-        run: echo "Skipped: no files changed in this track"
+        run: 'echo "Skipped: no files changed in this track"'
       - uses: actions/checkout@v4
         if: needs.changes.outputs.runtime == 'true'
       - uses: hendrikmuhs/ccache-action@v1.2
@@ -341,7 +341,7 @@ jobs:
     steps:
       - name: Skip (no files changed in web_or_py track)
         if: needs.changes.outputs.web_or_py != 'true'
-        run: echo "Skipped: no files changed in this track"
+        run: 'echo "Skipped: no files changed in this track"'
       - uses: actions/checkout@v4
         if: needs.changes.outputs.web_or_py == 'true'
       - uses: actions/setup-python@v5
