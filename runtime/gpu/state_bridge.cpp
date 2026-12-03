@@ -1005,29 +1005,44 @@ uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content
                                                                 bool allow_warm, bool* out_shared,
                                                                 CommandEncoder& fallback) {
     const uint32_t entry_bytes = static_cast<uint32_t>(entries.size() * sizeof(GpuBindGroupEntry2));
-    std::lock_guard lock(shared_bg_mutex_);
-    if (const auto it = device_shared_by_content_.find(content_hash); it != device_shared_by_content_.end()) {
+    // A live group with this content gets one more reference (0 if there is none).
+    auto acquire_locked = [&]() -> uint32_t {
+        const auto it = device_shared_by_content_.find(content_hash);
+        if (it == device_shared_by_content_.end()) {
+            return 0;
+        }
         const auto sit = device_shared_groups_.find(it->second);
-        if (sit != device_shared_groups_.end() && !sit->second.retired && sit->second.layout_id == layout_id &&
-            sit->second.flags == flags && sit->second.entries.size() == entries.size() &&
-            (entry_bytes == 0 || std::memcmp(sit->second.entries.data(), entries.data(), entry_bytes) == 0)) {
-            if (sit->second.in_warm) {
-                sit->second.in_warm = false;
-                if (warm_shared_count_ > 0) {
-                    --warm_shared_count_;
-                }
+        if (sit == device_shared_groups_.end() || sit->second.retired || sit->second.layout_id != layout_id ||
+            sit->second.flags != flags || sit->second.entries.size() != entries.size() ||
+            (entry_bytes != 0 && std::memcmp(sit->second.entries.data(), entries.data(), entry_bytes) != 0)) {
+            return 0;
+        }
+        if (sit->second.in_warm) {
+            sit->second.in_warm = false;
+            if (warm_shared_count_ > 0) {
+                --warm_shared_count_;
             }
-            if (!allow_warm) {
-                sit->second.allow_warm = false;
-            }
-            ++sit->second.refs;
-            bind_group_budget_.touch(it->second);
+        }
+        if (!allow_warm) {
+            sit->second.allow_warm = false;
+        }
+        ++sit->second.refs;
+        bind_group_budget_.touch(it->second);
+        return it->second;
+    };
+    {
+        std::lock_guard lock(shared_bg_mutex_);
+        if (const uint32_t id = acquire_locked(); id != 0) {
             if (out_shared != nullptr) {
                 *out_shared = true;
             }
-            return it->second;
+            return id;
         }
     }
+    // The create is emitted without shared_bg_mutex_: defer_device_object takes the Device's
+    // submit_mutex_, and the chain submit_mutex_ (emit_locked) -> texture LRU lock (reclaim) ->
+    // bridges_mutex_ (enforce_bind_group_budget) -> shared_bg_mutex_ closed a four-thread deadlock
+    // that stopped every frame (#2419). The id is published only after its create is registered.
     GpuCreateBindGroup2Payload header{};
     header.id = allocate_id();
     header.layout_id = layout_id;
@@ -1036,6 +1051,17 @@ uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content
     emit_device_object(header.id, fallback, [&](CommandEncoder& dst) {
         dst.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(), entry_bytes);
     });
+    std::unique_lock lock(shared_bg_mutex_);
+    if (const uint32_t id = acquire_locked(); id != 0) {
+        // Another thread published the same content meanwhile: use its group and drop ours (the
+        // DestroyResource also drops a create that is still deferred), outside shared_bg_mutex_.
+        lock.unlock();
+        defer_destroy_resource(header.id);
+        if (out_shared != nullptr) {
+            *out_shared = true;
+        }
+        return id;
+    }
     DeviceSharedBindGroup& s = device_shared_groups_[header.id];
     s.hash = content_hash;
     s.refs = 1;

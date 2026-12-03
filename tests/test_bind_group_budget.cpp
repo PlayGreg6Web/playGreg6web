@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -115,6 +117,7 @@ struct BudgetScene {
     d3d::DescriptorHeapRegistry heaps;
     d3d::ResourceStateRegistry states;
     std::atomic<uint32_t> deferred_creates{0};
+    std::function<void(const gpu::CommandEncoder&)> on_defer;  // device-shared mode: runs in defer_device_object
     bridge::StateBridgeDevice device;
     d3d::DescriptorHeap* rtv_heap = nullptr;
     d3d::DescriptorHeap* srv_heap = nullptr;
@@ -122,17 +125,17 @@ struct BudgetScene {
     std::unique_ptr<bridge::GraphicsPipelineState> pso;
     uint32_t num_textures = 0;
 
-    static bridge::BridgeOptions make_options(size_t budget_limit, bool device_shared,
-                                              std::atomic<uint32_t>* deferred_counter) {
+    static bridge::BridgeOptions make_options(size_t budget_limit, bool device_shared, BudgetScene* scene) {
         bridge::BridgeOptions o;
         auto next = std::make_shared<std::atomic<uint32_t>>(10000u);
         o.id_allocator = [next] { return next->fetch_add(1u, std::memory_order_relaxed); };
         o.share_bind_groups = true;
         o.max_live_bind_groups = budget_limit;
         if (device_shared) {
-            o.defer_device_object = [deferred_counter](uint32_t, gpu::CommandEncoder&) {
-                if (deferred_counter != nullptr) {
-                    deferred_counter->fetch_add(1u, std::memory_order_relaxed);
+            o.defer_device_object = [scene](uint32_t, gpu::CommandEncoder& create) {
+                scene->deferred_creates.fetch_add(1u, std::memory_order_relaxed);
+                if (scene->on_defer) {
+                    scene->on_defer(create);
                 }
             };
         }
@@ -140,7 +143,7 @@ struct BudgetScene {
     }
 
     BudgetScene(size_t budget_limit, uint32_t texture_count, bool device_shared)
-        : device(heaps, make_options(budget_limit, device_shared, &deferred_creates), &states),
+        : device(heaps, make_options(budget_limit, device_shared, this), &states),
           num_textures(texture_count) {
         rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 2, false);
         srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, std::max(texture_count, 8u), true);
@@ -687,6 +690,50 @@ void test_multithreaded_recording_safety() {
     }
 }
 
+// #2419: defer_device_object takes the guest Device's submit_mutex_, which is held while waiting for
+// the texture LRU lock, whose holder waits for bridges_mutex_, whose holder (enforce_bind_group_budget)
+// waits for shared_bg_mutex_. Creating a device-shared bind group must therefore not hold
+// shared_bg_mutex_ while it defers the create: another thread must get that lock meanwhile.
+void test_shared_bind_group_create_defers_without_shared_lock() {
+    BudgetScene scene(/*budget_limit=*/64, /*texture_count=*/4, /*device_shared=*/true);
+    std::vector<std::thread> probes;
+    std::atomic<uint32_t> bind_group_defers{0};
+    std::atomic<uint32_t> blocked_defers{0};
+    scene.on_defer = [&](const gpu::CommandEncoder& create) {
+        const std::vector<Packet> packets = decode(create);
+        if (packets.empty() || packets.front().opcode != GpuOpcode::CreateBindGroup2) {
+            return;
+        }
+        bind_group_defers.fetch_add(1u, std::memory_order_relaxed);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        probes.emplace_back([&scene, done] {
+            (void)scene.device.device_shared_bind_group_count();  // takes shared_bg_mutex_
+            done->store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!done->load(std::memory_order_acquire)) {
+            blocked_defers.fetch_add(1u, std::memory_order_relaxed);  // the probe finishes once the lock drops
+        }
+    };
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.begin_list(list);
+        for (uint32_t slot = 0; slot < 4; ++slot) {
+            scene.draw_slot(list, slot);
+        }
+        list.Close();
+    }
+    for (std::thread& t : probes) {
+        t.join();
+    }
+    CHECK(bind_group_defers.load() == 4);
+    CHECK(blocked_defers.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -697,6 +744,7 @@ int main() {
     test_copy_path_cleanup_and_reuse();
     test_resource_destroy_reset_and_shutdown_cleanup();
     test_multithreaded_recording_safety();
+    test_shared_bind_group_create_defers_without_shared_lock();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {
