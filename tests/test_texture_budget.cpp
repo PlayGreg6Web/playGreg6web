@@ -295,7 +295,9 @@ void test_working_set_over_budget_is_kept_not_thrashed() {
     CHECK(over.reclaim_exhausted(5, kTextureReclaimRetryBytes - 1));
     CHECK(!over.reclaim_exhausted(5, kTextureReclaimRetryBytes));
     CHECK(!over.reclaim_exhausted(6));
-    // Past kTextureLatchCeilingPercent of the budget every create reclaims again.
+    // Past kTextureLatchCeilingPercent of the budget the latch retries after the smaller
+    // kTextureLatchCeilingRetryBytes step, but still holds: re-walking per create held the device lock
+    // most of the time at 289% of the budget (#2419).
     TextureBudget top;
     top.set_budget_bytes(1000ull << 20);
     top.register_texture(1, 2480ull << 20, 0, /*pinned=*/true, /*evictable=*/false);
@@ -303,7 +305,18 @@ void test_working_set_over_budget_is_kept_not_thrashed() {
     top.note_reclaim_exhausted(5);
     CHECK(top.reclaim_exhausted(5));
     CHECK(top.reclaim_exhausted(5, (20ull << 20) - 1));
-    CHECK(!top.reclaim_exhausted(5, 20ull << 20));  // 2500 MiB: at the latch ceiling
+    CHECK(!top.reclaim_exhausted(5, 20ull << 20));  // 2500 MiB: the smaller step is already past
+    CHECK(!top.reclaim_exhausted(6));
+    TextureBudget past;
+    past.set_budget_bytes(1000ull << 20);
+    past.register_texture(1, 2890ull << 20, 0, /*pinned=*/true, /*evictable=*/false);
+    past.note_created(2890ull << 20);
+    CHECK(!past.reclaim_exhausted(5));
+    past.note_reclaim_exhausted(5);
+    CHECK(past.reclaim_exhausted(5));
+    CHECK(past.reclaim_exhausted(5, kTextureLatchCeilingRetryBytes - 1));
+    CHECK(!past.reclaim_exhausted(5, kTextureLatchCeilingRetryBytes));
+    CHECK(!past.reclaim_exhausted(6));
 }
 
 void test_streaming_gigabytes_hysteresis_and_concurrency() {

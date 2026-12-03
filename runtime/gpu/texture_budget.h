@@ -59,9 +59,12 @@ inline constexpr uint64_t kTextureLruDefaultProtectFrames = 2;
 // frame advances or the use grows by kTextureReclaimRetryBytes (no LRU walk per texture create).
 inline constexpr uint32_t kTextureHardCeilingPercent = 200;
 inline constexpr uint64_t kTextureReclaimRetryBytes = 64ull << 20;
-// A latch noted over the hard ceiling holds up to this share of the budget (#2419): past it every
-// texture create reclaims again, so the use cannot drift up in kTextureReclaimRetryBytes steps.
+// Past this share of the budget a latch retries after kTextureLatchCeilingRetryBytes of growth
+// instead of kTextureReclaimRetryBytes, so the use drifts up in smaller steps (#2419). It still
+// holds there: re-walking the LRU on every texture create kept address_textures_mutex_ held ~64% of
+// the time at 289% of the budget (~75 walks/s of ~7 ms) and stalled every recording thread behind it.
 inline constexpr uint32_t kTextureLatchCeilingPercent = 250;
+inline constexpr uint64_t kTextureLatchCeilingRetryBytes = 16ull << 20;
 
 enum class BudgetPressureTier : uint8_t {
     Normal = 0,    // < 70%: base cap only, no forced reclamation
@@ -210,8 +213,9 @@ public:
     bool over_hard_ceiling(uint64_t incoming_bytes = 0) const noexcept;
     // A reclaim at `frame` took everything it may evict (or found nothing). reclaim_exhausted() then
     // answers true for the same frame until the use plus incoming bytes grows kTextureReclaimRetryBytes
-    // past the use seen here, or reaches the hard ceiling when the latching reclaim ran below it (a
-    // reclaim over the ceiling also evicts same-frame textures, so one latched below it is retried).
+    // past the use seen here (kTextureLatchCeilingRetryBytes past kTextureLatchCeilingPercent), or
+    // reaches the hard ceiling when the latching reclaim ran below it (a reclaim over the ceiling also
+    // evicts same-frame textures, so one latched below it is retried).
     void note_reclaim_exhausted(uint64_t frame) noexcept;
     bool reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes = 0) const noexcept;
 

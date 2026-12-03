@@ -708,12 +708,12 @@ bool TextureBudget::reclaim_exhausted(uint64_t frame, uint64_t incoming_bytes) c
     if (over_hard_ceiling(incoming_bytes) && !exhausted_over_ceiling_.load(std::memory_order_relaxed)) {
         return false;
     }
-    if (pct_at_least(saturating_add(host_used(), incoming_bytes), budget_.load(std::memory_order_relaxed),
-                     kTextureLatchCeilingPercent)) {
-        return false;
-    }
     const uint64_t projected = saturating_add(host_used(), incoming_bytes);
-    return projected < saturating_add(exhausted_used_.load(std::memory_order_relaxed), kTextureReclaimRetryBytes);
+    const uint64_t retry_bytes =
+        pct_at_least(projected, budget_.load(std::memory_order_relaxed), kTextureLatchCeilingPercent)
+            ? kTextureLatchCeilingRetryBytes
+            : kTextureReclaimRetryBytes;
+    return projected < saturating_add(exhausted_used_.load(std::memory_order_relaxed), retry_bytes);
 }
 
 std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_t current_frame, uint64_t target_bytes,
