@@ -163,7 +163,9 @@ void test_arena_lock_handoff_is_prompt() {
     const double median = latencies[latencies.size() / 2];
     std::printf("  arena handoff median %.3f ms, max %.3f ms (%zu readers)\n", median, latencies.back(),
                 latencies.size());
-    CHECK(median < 3.0);
+    // Two hand-offs (reader -> writer -> readers): a sleep-poll costs up to 8 ms each, while a loaded
+    // CI runner already puts the futex path at 3-5 ms here, so the bound sits between the two.
+    CHECK(median < 6.0);
 }
 
 // A 64-bit word waits on a hashed 32-bit epoch in the browser. The change here only touches the high
