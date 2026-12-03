@@ -37,7 +37,11 @@ const WGPU_CMD_PROACTIVE_SPLIT_BYTES = 2 * 1024 * 1024;
 const WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS = 32;
 const WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES = 4 * 1024 * 1024;
 const WGPU_CMD_SAB_RING_WAIT_STEP_MS = 4;
-const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 2000;
+// #2419: a time-out sends the rest of the batch by postMessage, which is not ordered with the ring: later ring
+// batches reach the GPU worker first (a bind group set or created before its layout / pipeline create). The
+// worker stalls 1-4 s on pipeline compiles at world load, so wait that out (same in loader_wasm_imports.js).
+const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 30000;
+const WGPU_CMD_SAB_RING_LONG_WAIT_MS = 2000;  // the old deadline; longer waits are counted and logged
 const WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES = 64 * 1024;
 const GPU_RING_MAGIC = 0x47505552, GPU_RING_VERSION = 1, GPU_RING_HEADER_BYTES = 64, GPU_RING_HEADER_WORDS = 16, GPU_RING_FLAG_SHUTDOWN = 1;
 const GPU_RING_HDR_MAGIC = 0, GPU_RING_HDR_VERSION = 1, GPU_RING_HDR_CAPACITY = 2, GPU_RING_HDR_RESERVED0 = 3, GPU_RING_HDR_WRITE_POS = 4, GPU_RING_HDR_READ_POS = 5, GPU_RING_HDR_NOTIFY_SEQ = 7;
@@ -1812,6 +1816,7 @@ function createHostImports(options = {}) {
   let firstPresentEmitted = false, sabWriteBufferScratch = null;
   let oomPressureCooldown = 0, oomRecoveries = 0, chunkedSubmits = 0, chunksEmitted = 0, droppedSubmits = 0, droppedBytesTotal = 0;
   let sabRingSubmits = 0, sabRingChunks = 0, sabRingBytes = 0, sabRingBackpressureWaits = 0, sabRingBackpressureTimeouts = 0, sabRingShutdownFallbacks = 0, sabRingUnsupportedFallbacks = 0, fallbackPoolHits = 0, oomWarningsEmitted = 0;
+  let sabRingLongWaits = 0, ringWaitWarningsEmitted = 0;
   const drainPokeMeta = { hasPresent: false, bytesWritten: 0 };
 
   function activeBuffer() { return resolveBuffer(getMemory ? getMemory() || currentMemory : currentMemory); }
@@ -1968,6 +1973,14 @@ function createHostImports(options = {}) {
       const rs = detail && detail.reason ? ` reason=${detail.reason}` : '';
       try { reportFn(`[wgpu-submit-oom] ${detail.recovered ? 'recovered' : 'dropped'} bytes=${detail.byteLength} chunks=${detail.chunks} droppedBytes=${detail.droppedBytes} wasmMemBytes=${detail.wasmMemBytes}${rs}`); } catch {}
     }
+  }
+  // Rare-event log (first 8): a submit that waited past WGPU_CMD_SAB_RING_LONG_WAIT_MS for ring space, or one whose
+  // rest went by postMessage after a time-out (out of ring order).
+  function noteRingWait(waitedMs, timedOutBytes) {
+    if (timedOutBytes === 0) sabRingLongWaits += 1;
+    if (ringWaitWarningsEmitted >= 8) return;
+    ringWaitWarningsEmitted += 1;
+    try { logFn(timedOutBytes > 0 ? `[wgpu-submit] SAB ring backpressure time-out after ${waitedMs} ms: ${timedOutBytes} bytes go by postMessage, out of ring order (#2419)` : `[wgpu-submit] SAB ring backpressure wait ${waitedMs} ms (long wait ${sabRingLongWaits}), batch kept on the ring`); } catch {}
   }
   const isRingDown = (ring) => {
     if (!ring || ring._destroyed === true) return true;
@@ -2127,8 +2140,9 @@ function createHostImports(options = {}) {
     const heapU8 = new Uint8Array(buf);
     let submitOffset = byteOffset, submitLength = byteLength, sabReason = 'no-sab-ring';
     if (activeGpuRing) {
-      const rr = submitViaGpuRing(activeGpuRing, heapU8, submitOffset, submitLength);
-      if (rr.status === 'ok') return;
+      const ringStartMs = clockNowFn(), rr = submitViaGpuRing(activeGpuRing, heapU8, submitOffset, submitLength), ringWaitMs = clockNowFn() - ringStartMs;
+      if (rr.status === 'ok') { if (ringWaitMs >= WGPU_CMD_SAB_RING_LONG_WAIT_MS) noteRingWait(ringWaitMs, 0); return; }
+      if (rr.status === 'timed-out') noteRingWait(ringWaitMs, Math.max(1, submitLength - rr.consumedBytes));
       sabReason = `sab-${rr.status}`;
       if (rr.consumedBytes > 0) { submitOffset += rr.consumedBytes; submitLength -= rr.consumedBytes; if (submitLength <= 0) return; }
       if (rr.partialWriteBuffer === true || !wgpuSubmitFn) {
@@ -2318,7 +2332,7 @@ function createHostImports(options = {}) {
     },
     getGpuRing() { return activeGpuRing; },
     getWgpuSubmitStats() {
-      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
+      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingLongWaits, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
     },
   };
 }

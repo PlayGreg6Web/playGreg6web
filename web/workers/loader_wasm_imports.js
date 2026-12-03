@@ -45,7 +45,11 @@
   const WGPU_CMD_OOM_PRESSURE_COOLDOWN_SUBMITS = 32;
   const WGPU_CMD_SAB_RING_DEFAULT_CAPACITY_BYTES = 4 * 1024 * 1024;
   const WGPU_CMD_SAB_RING_WAIT_STEP_MS = 4;
-  const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 2000;
+  // #2419: a time-out sends the rest of the batch by postMessage, which is not ordered with the ring:
+  // later ring batches reach the GPU worker first (a bind group set or created before its layout /
+  // pipeline create). The worker stalls 1-4 s on pipeline compiles at world load, so wait that out.
+  const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 30000;
+  const WGPU_CMD_SAB_RING_LONG_WAIT_MS = 2000;  // the old deadline; longer waits are counted and logged
   const WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES = 64 * 1024;
   const GPU_RING_MAGIC = 0x47505552;
   const GPU_RING_VERSION = 1;
@@ -2266,10 +2270,12 @@
     let sabRingBytes = 0;
     let sabRingBackpressureWaits = 0;
     let sabRingBackpressureTimeouts = 0;
+    let sabRingLongWaits = 0;
     let sabRingShutdownFallbacks = 0;
     let sabRingUnsupportedFallbacks = 0;
     let fallbackPoolHits = 0;
     let oomWarningsEmitted = 0;
+    let ringWaitWarningsEmitted = 0;
     const drainPokeMetaScratch = { hasPresent: false, bytesWritten: 0 };
     const presentInspectScratch = {
       packetCount: 0,
@@ -2748,6 +2754,23 @@
       }
     }
 
+    // Rare-event log (first 8): a submit that waited past WGPU_CMD_SAB_RING_LONG_WAIT_MS for ring space,
+    // or one whose rest went by postMessage after a time-out (out of ring order).
+    function noteRingWait(waitedMs, timedOutBytes) {
+      if (timedOutBytes === 0) sabRingLongWaits += 1;
+      if (ringWaitWarningsEmitted >= 8) return;
+      ringWaitWarningsEmitted += 1;
+      try {
+        logFn(
+          timedOutBytes > 0
+            ? `[wgpu-submit] SAB ring backpressure time-out after ${waitedMs} ms: ${timedOutBytes} bytes go by postMessage, out of ring order (#2419)`
+            : `[wgpu-submit] SAB ring backpressure wait ${waitedMs} ms (long wait ${sabRingLongWaits}), batch kept on the ring`,
+        );
+      } catch {
+        // Non-fatal log failure.
+      }
+    }
+
     function isRingShutdown(ring) {
       if (!ring) return true;
       if (ring._destroyed === true) return true;
@@ -3165,9 +3188,15 @@
       // Tier 0: SAB-first zero-alloc GpuRing fast path with Atomics.wait backpressure
       // and packet-boundary streaming (0 JS heap allocations, never spills to OOM copies).
       if (activeGpuRing) {
+        const ringStartMs = clockNowFn();
         const ringRes = submitViaGpuRing(activeGpuRing, heapU8, submitOffset, submitLength);
+        const ringWaitMs = clockNowFn() - ringStartMs;
         if (ringRes.status === 'ok') {
+          if (ringWaitMs >= WGPU_CMD_SAB_RING_LONG_WAIT_MS) noteRingWait(ringWaitMs, 0);
           return;
+        }
+        if (ringRes.status === 'timed-out') {
+          noteRingWait(ringWaitMs, Math.max(1, submitLength - ringRes.consumedBytes));
         }
         sabFallbackReason = `sab-${ringRes.status}`;
         if (ringRes.consumedBytes > 0) {
@@ -3530,6 +3559,7 @@
           sabRingBytes,
           sabRingBackpressureWaits,
           sabRingBackpressureTimeouts,
+          sabRingLongWaits,
           sabRingShutdownFallbacks,
           sabRingUnsupportedFallbacks,
           fallbackPoolHits,
