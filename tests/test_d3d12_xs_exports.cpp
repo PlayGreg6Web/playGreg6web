@@ -11209,6 +11209,8 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
     CHECK(std::string(dg::work_name(dg::Work::IndirectMeshSkipped)) == "indirect_mesh_skipped");
     CHECK(std::string(dg::work_name(dg::Work::IndirectType105Skipped)) == "indirect_type105_skipped");
     CHECK(std::string(dg::work_name(dg::Work::IndirectOtherSkipped)) == "indirect_other_skipped");
+    CHECK(std::string(dg::work_name(dg::Work::IndirectAmplificationSkipped)) == "indirect_amplification_skipped");
+    CHECK(std::string(dg::work_name(dg::Work::AmplificationPipelineStates)) == "amplification_pipeline_states");
 
     Fixture fx;
     Scene scene(fx);
@@ -11331,6 +11333,7 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
 
     xb::StreamPipeline parsed{};
     std::string error;
+    const uint64_t amp_psos0 = dg::work_total(dg::Work::AmplificationPipelineStates);
 
     // 2a. Empty AS + populated MS -> Mesh without amplification.
     StreamBuilder mesh_empty_as;
@@ -11345,6 +11348,8 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
                                           {I(stream_desc(mesh_empty_as.bytes))}, dg::IID_ID3D12PipelineState, &result);
     CHECK(result == 0 && mpso_no_as != 0);
     CHECK(object_of<dg::PipelineState>(mpso_no_as)->unsupported_reason() != "amplification shaders");
+    CHECK(!object_of<dg::PipelineState>(mpso_no_as)->amplification());
+    CHECK(dg::work_total(dg::Work::AmplificationPipelineStates) == amp_psos0);
 
     // 2b. Populated AS + populated MS -> Mesh with amplification=true (still placeholder "amplification shaders").
     StreamBuilder mesh_with_as;
@@ -11358,6 +11363,30 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
                                        dg::IID_ID3D12PipelineState, &result);
     CHECK(result == 0 && mpso_as != 0);
     CHECK(object_of<dg::PipelineState>(mpso_as)->unsupported_reason() == "amplification shaders");
+    CHECK(object_of<dg::PipelineState>(mpso_as)->amplification());
+    CHECK(dg::work_total(dg::Work::AmplificationPipelineStates) == amp_psos0 + 1);
+
+    // 2b'. Mesh and type-105 ExecuteIndirect with the amplification placeholder bound: skipped and
+    // attributed to IndirectAmplificationSkipped (as well as their kind's counter); a mesh skip with
+    // a non-amplification PSO is not.
+    {
+        const uint64_t amp0 = dg::work_total(dg::Work::IndirectAmplificationSkipped);
+        const uint64_t m0 = dg::work_total(dg::Work::IndirectMeshSkipped);
+        const uint64_t t0 = dg::work_total(dg::Work::IndirectType105Skipped);
+        const uint64_t amp_list = scene.new_list();
+        CHECK(hr(fx.vcall(amp_list, Slot2::Reset, {I(scene.allocator), I(scene.pso)})) == 0);
+        fx.vcall(amp_list, XSlot::ExecuteIndirect, {I(mesh_sig), I(1), I(buf), I(0), I(0), I(0)});
+        CHECK(dg::work_total(dg::Work::IndirectAmplificationSkipped) == amp0);
+        staged_set_pipeline_state(fx, fx.thread, amp_list, mpso_as);
+        fx.vcall(amp_list, XSlot::ExecuteIndirect, {I(mesh_sig), I(1), I(buf), I(0), I(0), I(0)});
+        fx.vcall(amp_list, XSlot::ExecuteIndirect, {I(t105_sig), I(1), I(buf), I(0), I(0), I(0)});
+        CHECK(hr(fx.vcall(amp_list, Slot2::Close)) == 0);
+        CHECK(dg::work_total(dg::Work::IndirectAmplificationSkipped) - amp0 == 2);
+        CHECK(dg::work_total(dg::Work::IndirectMeshSkipped) - m0 == 2);
+        CHECK(dg::work_total(dg::Work::IndirectType105Skipped) - t0 == 1);
+        skips.reset();
+        fx.vcall(amp_list, Slot::Release);
+    }
 
     // 2c. Unified graphics stream with VS plus empty AS, MS, and CS subobjects -> Graphics, !amplification.
     StreamBuilder unified_gfx;

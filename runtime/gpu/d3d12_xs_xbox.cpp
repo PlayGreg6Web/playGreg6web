@@ -2864,6 +2864,10 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
             count_work(Work::IndirectOtherSkipped);
             break;
         }
+        if ((counter == xbox::Counter::IndirectMeshSkipped || counter == xbox::Counter::IndirectType105Skipped) &&
+            graphics_pso_ != nullptr && graphics_pso_->amplification()) {
+            count_work(Work::IndirectAmplificationSkipped);
+        }
         device_->note_skipped_draw();
     };
     auto signature_arg = InterfaceArg<ICommandSignatureHost>::resolve(ctx.int_arg(1));

@@ -936,7 +936,8 @@ public:
     HResult create_compute_pso(const GuestComputePipelineStateDesc& g, const Guid& riid, OutPtr out);
     // A pipeline state that binds as "unresolved" (draws skipped) for pipelines the layer cannot
     // build (mesh shaders, ...): handed out instead of a null pointer the caller would dereference.
-    HResult create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out);
+    HResult create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out,
+                                   bool amplification = false);
     // G66: a mesh pipeline (stream with an MS subobject) emulated as the mesh stage run as compute
     // plus a draw over its output (bridge::MeshPipelineState) when the shader pack has the stage's
     // compute translation (bridge::mesh_compute_pack_key) with its mesh_output reflection; a
@@ -2093,6 +2094,11 @@ enum class Work : size_t {
     IndirectMeshSkipped,             // ... mesh dispatch signatures skipped (no emulated mesh PSO bound or bridge rejected; also counted in ...Skipped)
     IndirectType105Skipped,          // ... Xbox type 105 signatures skipped (no resolved mesh or compute PSO bound or bridge rejected; also counted in ...Skipped)
     IndirectOtherSkipped,            // ... ExecuteIndirect skipped for any other reason (null/unsupported signature, bad args/stride/alignment, unresolved PSO, rect list, bridge rejected; also counted in ...Skipped)
+    // #2419: mesh / type-105 ExecuteIndirect skipped because the bound pipeline has an amplification
+    // stage (placeholder; also counted in IndirectMeshSkipped / IndirectType105Skipped), and the
+    // amplification pipeline states created (always placeholders: AS emulation is not implemented).
+    IndirectAmplificationSkipped,
+    AmplificationPipelineStates,
     TextureUploads,
     TextureSyncViewSkips,    // sync skipped: view-backed range, no page written since the last full check
     TextureSyncViewTracked,  // sync of a wholly view-backed range (skipped or not)

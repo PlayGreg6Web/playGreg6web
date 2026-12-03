@@ -346,6 +346,8 @@ public:
     const GraphicsPsoSource* graphics_source() const { return source_.get(); }
     // Why a placeholder was created instead of a pipeline (mesh shaders, ...); empty otherwise.
     const std::string& unsupported_reason() const { return unsupported_; }
+    // Placeholder for a mesh pipeline with an amplification (task) stage (no emulation yet).
+    bool amplification() const { return amplification_; }
     // Console-native graphics pipeline (Xbox slot 57): the range layout, a copy of the header
     // record (kept, not decoded) and the stage identities. Null for every other pipeline state.
     struct Native {
@@ -373,6 +375,7 @@ private:
     std::vector<uint64_t> identities_;
     std::string unsupported_;
     bool resolved_ = false;
+    bool amplification_ = false;
 };
 
 class CommandList final : public ChildBase<IGraphicsCommandListHost> {

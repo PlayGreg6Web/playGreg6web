@@ -6899,9 +6899,10 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
                                 bool amplification, const Guid& riid, OutPtr out) {
     const auto placeholder = [&](const char* reason) {
         count(xbox::Counter::PlaceholderPipelineStates);
-        return create_placeholder_pso(reason, riid, out);
+        return create_placeholder_pso(reason, riid, out, amplification);
     };
     if (amplification) {
+        count_work(Work::AmplificationPipelineStates);
         return placeholder("amplification shaders");
     }
     const ShaderPackIndex* pack = options_.shader_pack.get();
@@ -7073,7 +7074,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     return hand_out(std::move(state), riid, out);
 }
 
-HResult Device::create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out) {
+HResult Device::create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out, bool amplification) {
     auto state = com::create_object<PipelineState>(com::implements(kID3D12PipelineState), device_ref(this),
                                                    com::Ref<RootSignature>{});
     if (!state) {
@@ -7081,6 +7082,7 @@ HResult Device::create_placeholder_pso(const std::string& reason, const Guid& ri
     }
     state->initialize_guest_payload();
     state->unsupported_ = reason;
+    state->amplification_ = amplification;
     note_bad_argument("pipeline state not supported (" + reason + "): draws with it are skipped");
     return hand_out(std::move(state), riid, out);
 }
