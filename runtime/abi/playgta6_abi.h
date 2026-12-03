@@ -94,6 +94,11 @@ inline constexpr GpuOpcode kGpuOpcodeCopyTexture = static_cast<GpuOpcode>(62);
 inline constexpr GpuOpcode kGpuOpcodeCreateQuerySet = static_cast<GpuOpcode>(61);
 inline constexpr GpuOpcode kGpuOpcodeQuery = static_cast<GpuOpcode>(60);
 inline constexpr GpuOpcode kGpuOpcodeResolveQuery = static_cast<GpuOpcode>(59);
+//
+// End the executor's span here (no payload): submit what was recorded so far, without presenting,
+// before applying the packets that follow. The producer emits it between command lists whose
+// root-constant ring writes would otherwise reuse a ring offset inside one span (gpu/ring_span_guard.h).
+inline constexpr GpuOpcode kGpuOpcodeSubmitSplit = static_cast<GpuOpcode>(58);
 
 // WebGPU-compatible GPUBufferUsage bitmask values for GpuCreateBufferPayload::usage_flags.
 namespace GpuBufferUsage {

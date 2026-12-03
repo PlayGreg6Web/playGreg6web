@@ -2361,16 +2361,20 @@ uint32_t StateBridgeDevice::ensure_default_vertex_buffer(CommandEncoder& encoder
     return default_vertex_buffer_id_;
 }
 
-uint32_t StateBridgeDevice::allocate_root_constants(uint32_t bytes, bool* wrapped) {
+uint32_t StateBridgeDevice::allocate_root_constants(uint32_t bytes, bool* wrapped, uint64_t* lap) {
     std::lock_guard lock(objects_mutex_);
     const uint32_t size = align_up(std::max(bytes, 1u), kRootConstantAlignment);
     *wrapped = false;
     if (ring_cursor_ + size > options_.root_constant_ring_bytes) {
         ring_cursor_ = 0;
+        ++ring_lap_;
         *wrapped = true;
     }
     const uint32_t offset = ring_cursor_;
     ring_cursor_ += size;
+    if (lap != nullptr) {
+        *lap = ring_lap_;
+    }
     return offset;
 }
 
@@ -5824,6 +5828,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
             upload.valid = false;
         }
     }
+    ring_laps_ = {};
     diagnostics_ = 0;
     stats_ = BridgeStats{};
     open_ = true;
@@ -6394,6 +6399,26 @@ GpuTextureViewDesc CommandListBridge::texture_view_desc(const d3d::ViewDescripto
     return d;
 }
 
+uint32_t CommandListBridge::allocate_ring(uint32_t bytes) {
+    bool wrapped = false;
+    uint64_t lap = 0;
+    const uint32_t offset = device_.allocate_root_constants(bytes, &wrapped, &lap);
+    if (wrapped) {
+        diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
+    }
+    if (!ring_laps_.empty() && lap != ring_laps_.hi) {
+        // This recording now straddles a wrap: an offset it uploaded in the earlier lap may be
+        // handed out again before the list ends, so it is not reused for unchanged values.
+        for (auto& point : root_uploads_) {
+            for (RootConstantUpload& upload : point) {
+                upload.valid = false;
+            }
+        }
+    }
+    ring_laps_.add(lap);
+    return offset;
+}
+
 uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index) {
     if (parameter_index >= d3d::kMaxRootParameters) {
         return 0;
@@ -6412,11 +6437,7 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uin
     // covers (see the RootConstants case of to_bind_entry).
     const uint32_t bytes = align_up(std::max<uint32_t>(static_cast<uint32_t>(values.size()) * 4u, 1u),
                                     kRootConstantAlignment);
-    bool wrapped = false;
-    const uint32_t offset = device_.allocate_root_constants(bytes, &wrapped);
-    if (wrapped) {
-        diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
-    }
+    const uint32_t offset = allocate_ring(bytes);
     const uint32_t words = bytes / 4u;
     if (words <= 64u) {
         uint32_t stack_data[64] = {};
@@ -8413,12 +8434,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
         ro_pack_pin_scratch_.push_back(params_ring);
         for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
-            bool ring_wrapped = false;
-            const uint32_t params_off =
-                device_.allocate_root_constants(sizeof(ro_pack::CopyPassParams), &ring_wrapped);
-            if (ring_wrapped) {
-                diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
-            }
+            const uint32_t params_off = allocate_ring(sizeof(ro_pack::CopyPassParams));
             const uint32_t copy_bg =
                 device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
             ro_pack::emit_copy_dispatch(encoder_, copy_pass.pipeline, copy_bg, params_ring, params_off, op);
@@ -8624,12 +8640,7 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
         } else {
             const StateBridgeDevice::StSpillPipeline clear_pass = device_.st_spill_clear_pipeline(encoder_);
             const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
-            bool ring_wrapped = false;
-            const uint32_t params_off =
-                device_.allocate_root_constants(sizeof(st_spill::ClearPassParams), &ring_wrapped);
-            if (ring_wrapped) {
-                diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
-            }
+            const uint32_t params_off = allocate_ring(sizeof(st_spill::ClearPassParams));
             const uint32_t clear_bg =
                 device_.st_spill_clear_group(clear_pass, params_ring, slice.buffer_id, encoder_);
             const uint32_t abs_dirty_word_off =
@@ -8693,12 +8704,7 @@ void CommandListBridge::flush_st_spill() {
 
         const StateBridgeDevice::StSpillPipeline scatter_pass =
             device_.st_spill_scatter_pipeline(op.scatter_format, op.view_dimension, encoder_);
-        bool ring_wrapped = false;
-        const uint32_t params_off =
-            device_.allocate_root_constants(sizeof(st_spill::ScatterPassParams), &ring_wrapped);
-        if (ring_wrapped) {
-            diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
-        }
+        const uint32_t params_off = allocate_ring(sizeof(st_spill::ScatterPassParams));
         const uint32_t scatter_bg = device_.st_spill_scatter_group(
             scatter_pass, params_ring, pending_st_spill_slice_.buffer_id, scatter_dst, op.scatter_format,
             op.view_dimension, op.mip, op.base_layer, encoder_);
@@ -9469,11 +9475,7 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
                                 clamp_kind,
                                 index_limit,
                                 group_limit};
-    bool wrapped = false;
-    const uint32_t params_offset = device_.allocate_root_constants(sizeof(params), &wrapped);
-    if (wrapped) {
-        diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
-    }
+    const uint32_t params_offset = allocate_ring(sizeof(params));
     const uint32_t group = device_.indirect_clamp_group(clamp, params_ring, e.args_buffer, e.count_buffer, encoder_);
     const uint32_t window = device_.allocate_indirect_window();
     note_recorded_resource(e.args_buffer);
@@ -9749,11 +9751,7 @@ bool CommandListBridge::emit_indirect_constants(const IndirectExecution& e, uint
     }
     window = std::min(window, kIndirectConstantsMaxBytes);
     const uint32_t ring = device_.ensure_root_constant_ring(encoder_);
-    bool wrapped = false;
-    const uint32_t offset = device_.allocate_root_constants(window, &wrapped);
-    if (wrapped) {
-        diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
-    }
+    const uint32_t offset = allocate_ring(window);
     // Header and base values (the parameters' current values), uploaded with the chunk start.
     std::vector<uint32_t> head(indirect_constants_first_slot_word(nargs), 0u);
     head[0] = static_cast<uint32_t>(e.args_offset / 4u);

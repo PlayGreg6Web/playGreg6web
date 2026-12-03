@@ -57,6 +57,8 @@
   const COPY_TEXTURE_PAYLOAD_BYTES = 56;
   const OPCODE_CLEAR_TEXTURE = 63;
   const CLEAR_TEXTURE_PAYLOAD_BYTES = 8;
+  // kGpuOpcodeSubmitSplit (runtime/abi/playgta6_abi.h): submit the queued work before what follows.
+  const OPCODE_SUBMIT_SPLIT = 58;
 
   const BIND_RESOURCE_TYPE = Object.freeze({
     BUFFER: 0,
@@ -2236,6 +2238,8 @@
       this._crossDrawPassSplits = 0;
       this._midFrameSubmitChunks = 0;
       this._computePassChunkSplits = 0;
+      this._submitSplits = 0;
+      this._submitSplitFlushes = 0;
       this._scratchSavedChunkBgs = [null, null, null, null];
       this._bglMismatchDispatchSkips = 0;
       this._bglMismatchDrawSkips = 0;
@@ -2771,6 +2775,8 @@
         crossDrawPassSplits: this._crossDrawPassSplits,
         midFrameSubmitChunks: this._midFrameSubmitChunks,
         computePassChunkSplits: this._computePassChunkSplits,
+        submitSplits: this._submitSplits,
+        submitSplitFlushes: this._submitSplitFlushes,
         bglMismatchDispatchSkips: this._bglMismatchDispatchSkips,
         bglMismatchDrawSkips: this._bglMismatchDrawSkips,
         explicitBgRebinds: this._explicitBgRebinds,
@@ -11552,6 +11558,24 @@
     }
 
     /**
+     * #2419: a WriteBuffer is applied when its packet arrives, ahead of the passes queued before it.
+     * The runtime emits a submit split between command lists whose root-constant ring writes would
+     * reuse an offset inside one span (runtime/gpu/ring_span_guard.h): submit the queued passes
+     * now, without presenting, so the writes that follow land after them.
+     */
+    submitSplit(processor) {
+      this._submitSplits += 1;
+      if (processor._destroyed || !processor.device || !processor.ctx || processor._deviceRecovering) return;
+      if (!processor._passCommands || processor._passCommands.length === 0) return;
+      try {
+        processor._flushPresent({ readbackOnly: true });
+      } finally {
+        processor._clearPassCommands();
+      }
+      this._submitSplitFlushes += 1;
+    }
+
+    /**
      * Dispatch one packet of a command stream. Returns the number of presents (0 or 1).
      */
     dispatchPacket(processor, opcode, view, payloadOffset, payloadBytes) {
@@ -11923,6 +11947,9 @@
           } else {
             processor._recordOpValidationError('SetStencilReference', `truncated payload (${payloadBytes}B < 4B)`);
           }
+          break;
+        case OPCODE_SUBMIT_SPLIT:
+          this.submitSplit(processor);
           break;
         default:
           if (processor.extension) {

@@ -57,6 +57,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/pso_cache.h"
+#include "gpu/ring_span_guard.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
@@ -1172,8 +1173,9 @@ private:
     uint32_t ensure_root_constant_ring(CommandEncoder& encoder);
     // Shared (0,0,0,1) vertex buffer for attributes no input element feeds (G62); created on first use.
     uint32_t ensure_default_vertex_buffer(CommandEncoder& encoder);
-    // Reserves `bytes` (256-byte aligned start) in the ring and returns the offset.
-    uint32_t allocate_root_constants(uint32_t bytes, bool* wrapped);
+    // Reserves `bytes` (256-byte aligned start) in the ring and returns the offset; `lap` (optional)
+    // receives the ring lap the offset belongs to (one per wrap; gpu/ring_span_guard.h).
+    uint32_t allocate_root_constants(uint32_t bytes, bool* wrapped, uint64_t* lap = nullptr);
     // True exactly once per compute pipeline id: the caller emits CreateComputePipeline2.
     bool claim_compute_creation(uint32_t pipeline_id);
 
@@ -1400,6 +1402,7 @@ private:
     uint32_t default_vertex_buffer_id_ = 0;
     std::atomic<uint32_t> default_vertex_buffer_id_cached_{0};
     uint32_t ring_cursor_ = 0;
+    uint64_t ring_lap_ = 0;
     struct IntermediateUse {
         uint32_t mips = 0;          // levels a redirect stored to (bit per level)
         uint32_t idle_samples = 0;  // census samples since it was last used (age_intermediates)
@@ -1871,6 +1874,9 @@ public:
     const std::vector<d3d::UsageConflict>& usage_conflicts() const noexcept { return usage_conflicts_; }
     const d3d::CommandListStateTracker& resource_states() const noexcept { return resource_states_; }
     const BridgeStats& stats() const noexcept { return stats_; }
+    // The root-constant ring laps this recording wrote into (ExecuteCommandLists splits the
+    // executor's span between lists of different laps; gpu/ring_span_guard.h).
+    const RingLapRange& ring_laps() const noexcept { return ring_laps_; }
     // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
     const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
     // Bitmask of UnresolvedReasonKind values from the last bind call that moved null_bound_unresolved.
@@ -2055,6 +2061,8 @@ private:
     void add_usage(const d3d::BindGroupEntry& entry, const d3d::ShaderBinding& join);
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
     uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index);
+    // allocate_root_constants for this recording: notes the lap (ring_laps_) and the wrap diagnostic.
+    uint32_t allocate_ring(uint32_t bytes);
     bool prepare_render_draw();
     // Ends the render pass and binds the compute PSO and its bind groups (null: nothing to dispatch).
     ComputePipelineState* prepare_compute_dispatch();
@@ -2316,6 +2324,7 @@ private:
         }
     };
     std::array<std::array<RootConstantUpload, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_uploads_{};
+    RingLapRange ring_laps_{};
 
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};

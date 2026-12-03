@@ -1896,6 +1896,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     thread_local std::vector<CommandList*> t_resolved;
     thread_local std::vector<d3d::StateDiagnostic> t_state_diags;
     thread_local std::vector<std::pair<const uint8_t*, size_t>> t_ordered;
+    thread_local std::vector<RingLapRange> t_ring_laps;
     thread_local bool t_parts_busy = false;
 
     std::vector<CommandEncoder> own_parts;
@@ -1903,6 +1904,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     std::vector<CommandList*> own_resolved;
     std::vector<d3d::StateDiagnostic> own_state_diags;
     std::vector<std::pair<const uint8_t*, size_t>> own_ordered;
+    std::vector<RingLapRange> own_ring_laps;
 
     const bool reuse = !t_parts_busy;
     std::vector<CommandEncoder>& parts = reuse ? t_parts : own_parts;
@@ -1910,6 +1912,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     std::vector<CommandList*>& resolved = reuse ? t_resolved : own_resolved;
     std::vector<d3d::StateDiagnostic>& state_diags = reuse ? t_state_diags : own_state_diags;
     std::vector<std::pair<const uint8_t*, size_t>>& ordered = reuse ? t_ordered : own_ordered;
+    std::vector<RingLapRange>& ring_laps = reuse ? t_ring_laps : own_ring_laps;
 
     struct PartsRelease {
         bool reuse;
@@ -1986,15 +1989,18 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     }
     write_batch.reset();
     // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.
+    // A list's root-constant ring laps go with its first part, so a span split lands before both.
     ordered.reserve(1 + 2 * resolved.size());
+    ring_laps.assign(1 + 2 * resolved.size(), RingLapRange{});
     ordered.emplace_back(parts[0].data(), parts[0].size());
     for (size_t i = 0; i < resolved.size(); ++i) {
+        ring_laps[ordered.size()] = resolved[i]->bridge_state().ring_laps();
         ordered.emplace_back(parts[1 + i].data(), parts[1 + i].size());
         ordered.emplace_back(resolved[i]->encoder().data(), resolved[i]->encoder().size());
     }
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
-        device.submit_parts(ordered);
+        device.submit_parts(ordered, ring_laps);
     }
     device.end_submission();  // after the submit: its texture writes are in the executor's stream
     for (CommandList* list : resolved) {

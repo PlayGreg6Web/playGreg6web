@@ -1207,8 +1207,12 @@ public:
     // Writes `bytes` to the sink as one submission (thread-safe, serialized).
     void submit(const uint8_t* data, size_t size);
     void submit(const CommandEncoder& encoder) { submit(encoder.data(), encoder.size()); }
-    // Several byte ranges as one submission (no other submission in between).
-    void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts);
+    // Several byte ranges as one submission (no other submission in between). `ring_laps` (empty, or
+    // one per part) holds the root-constant ring laps each part writes: the executor's span is split
+    // (kGpuOpcodeSubmitSplit) before a part whose laps differ from the span's (gpu/ring_span_guard.h).
+    void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
+                      std::span<const RingLapRange> ring_laps = {});
+    RingSpanStats ring_span_stats() const;
     // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
     // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called
     // with a device lock held. Every submission that can reference what the packets create or write
@@ -1347,6 +1351,8 @@ private:
     bool frame_open_ = false;
     std::atomic<uint64_t> presents_{0};     // written under submit_mutex_, read lock-free by stats()
     std::atomic<uint64_t> submissions_{0};  // written under submit_mutex_, read lock-free by stats()
+    RingSpanGuard ring_span_guard_;         // under submit_mutex_
+    uint64_t ring_span_logged_splits_ = 0;  // under submit_mutex_
     // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;

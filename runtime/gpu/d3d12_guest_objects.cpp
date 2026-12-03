@@ -539,7 +539,8 @@ void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
     emit_locked(next.data(), next.size(), materialized_ids);
 }
 
-void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts) {
+void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
+                          std::span<const RingLapRange> ring_laps) {
     MaterializedIds materialized;
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
@@ -551,8 +552,13 @@ void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& 
             frame_open_ = true;
         }
         emit_next_submission_locked(&materialized);
-        for (const auto& [data, size] : parts) {
-            emit_locked(data, size, &materialized);
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i < ring_laps.size() && ring_span_guard_.admit(ring_laps[i])) {
+                CommandEncoder split;
+                split.emit_empty(kGpuOpcodeSubmitSplit);
+                write_sink_locked(split.data(), split.size());
+            }
+            emit_locked(parts[i].first, parts[i].second, &materialized);
         }
         submissions_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -565,6 +571,11 @@ void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& 
             bridge_->note_resources_used(materialized.span());
         }
     }
+}
+
+RingSpanStats Device::ring_span_stats() const {
+    std::lock_guard<std::mutex> lock(submit_mutex_);
+    return ring_span_guard_.stats();
 }
 
 void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
@@ -1591,6 +1602,17 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
         frame_open_ = false;
         const uint64_t presented = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
         va_watch::set_frame(presented);
+        ring_span_guard_.end_span();
+        const RingSpanStats& rs = ring_span_guard_.stats();
+        if ((rs.splits != 0 && ring_span_logged_splits_ == 0) ||
+            (presented % 1800 == 0 && rs.splits != ring_span_logged_splits_)) {
+            ring_span_logged_splits_ = rs.splits;
+            os::log("d3d12_xs: root-constant ring at present " + std::to_string(presented) + ": " +
+                    std::to_string(rs.splits) + " span splits (ring reuse inside a span avoided) over " +
+                    std::to_string(rs.spans) + " spans, " + std::to_string(rs.straddling_lists) +
+                    " lists wrapping it themselves, at most " + std::to_string(rs.max_span_laps) +
+                    " laps one span would have mixed");
+        }
     }
     if (!materialized.empty()) {
         (void)reclaim_texture_budget_after_materialize(materialized, /*flush_now=*/true);
