@@ -1411,14 +1411,16 @@ public:
     void clear_events();  // after the encoder consumed them
 
     bool in_render_pass() const noexcept { return pass_open_; }
+    bool has_bound_attachments() const noexcept { return bound_.num_rtvs != 0 || bound_.dsv.view_id != 0; }
+    bool has_viewport() const noexcept { return viewport_set_; }
+    const D3D12Viewport& viewport() const noexcept { return viewport_; }
     const PipelineVariantState& variant_state() const noexcept { return variant_; }
     uint64_t diagnostics() const noexcept { return diagnostics_; }
     uint64_t pipeline_diagnostics() const noexcept { return pipeline_diagnostics_; }
     const TrackerStats& stats() const noexcept { return stats_; }
 
     // Pure helpers (exposed for tests): D3D12 -> WebGPU dynamic state for a pass of the given size.
-    static WgpuViewport convert_viewport(const D3D12Viewport& viewport,
-                                         uint32_t max_texture_dimension_2d,
+    static WgpuViewport convert_viewport(const D3D12Viewport& viewport, uint32_t max_texture_dimension_2d,
                                          uint64_t* diagnostics);
     static WgpuScissorRect convert_scissor(const D3D12Rect& rect, uint32_t width, uint32_t height);
 

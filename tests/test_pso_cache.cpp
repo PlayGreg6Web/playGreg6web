@@ -2769,6 +2769,42 @@ void test_3d_pso_parity_and_bounded_cache() {
     }
 }
 
+void test_tracker_attachment_and_viewport_getters() {
+    CommandListStateTracker tracker;
+    CHECK(!tracker.has_bound_attachments());
+    CHECK(!tracker.has_viewport());
+
+    const D3D12Viewport vp{12.5f, 24.0f, 1280.0f, 720.0f, 0.1f, 0.9f};
+    tracker.RSSetViewports(1, &vp);
+    CHECK(tracker.has_viewport());
+    CHECK(tracker.viewport().TopLeftX == 12.5f);
+    CHECK(tracker.viewport().TopLeftY == 24.0f);
+    CHECK(tracker.viewport().Width == 1280.0f);
+    CHECK(tracker.viewport().Height == 720.0f);
+    CHECK(tracker.viewport().MinDepth == 0.1f);
+    CHECK(tracker.viewport().MaxDepth == 0.9f);
+
+    tracker.RSSetViewports(0, nullptr);
+    CHECK(!tracker.has_viewport());
+
+    const RenderTargetViewInfo rtv{10u, DxgiFormat::R8G8B8A8_UNORM, 64u, 64u, 1u};
+    tracker.set_render_targets(std::span<const RenderTargetViewInfo>(&rtv, 1), nullptr);
+    CHECK(tracker.has_bound_attachments());
+
+    tracker.set_render_targets({}, nullptr);
+    CHECK(!tracker.has_bound_attachments());
+
+    const DepthStencilViewInfo dsv{20u, DxgiFormat::D32_FLOAT, 64u, 64u, 1u, 0u};
+    tracker.set_render_targets({}, &dsv);
+    CHECK(tracker.has_bound_attachments());
+
+    tracker.RSSetViewports(1, &vp);
+    CHECK(tracker.has_viewport());
+    tracker.reset();
+    CHECK(!tracker.has_bound_attachments());
+    CHECK(!tracker.has_viewport());
+}
+
 }  // namespace
 
 int main() {
@@ -2797,6 +2833,7 @@ int main() {
     test_ui_a8_blend_fidelity();
     test_tracker_pipeline_cache_and_dirty_flags();
     test_3d_pso_parity_and_bounded_cache();
+    test_tracker_attachment_and_viewport_getters();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_pso_cache failed with %d failure(s)\n", g_failures);

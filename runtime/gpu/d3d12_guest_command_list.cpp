@@ -3918,6 +3918,40 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
     const bool dst_ok = dst != nullptr && dst->is_buffer() && (offset & 7u) == 0 && count <= (1u << 12) &&
                         offset <= dst->desc().Width && count * 8 <= dst->desc().Width - offset;
     if (set == 0 || !dst_ok || count == 0) {
+        const bool occlusion = (type == 0u || type == 1u);
+        const bool unresolvable_occlusion = occlusion && (set == 0 || count > (1u << 12));
+        if (unresolvable_occlusion && count > 0 && dst != nullptr && dst->is_buffer() && (offset & 7u) == 0 &&
+            offset < dst->desc().Width && offset < uint64_t{UINT32_MAX}) {
+            const uint64_t max_entries =
+                std::min((dst->desc().Width - offset) / sizeof(uint64_t),
+                         (uint64_t{UINT32_MAX} - offset) / sizeof(uint64_t));
+            const uint64_t safe_count = std::min(count, max_entries);
+            if (safe_count > 0) {
+                // Conservative occlusion fallback when the query heap/set is unresolvable (e.g.
+                // exceeds WebGPU's 4096-query-set limit or gpu_queries() is off): write 1
+                // ("samples passed / visible") instead of leaving 0, which would falsely cull
+                // geometry/light/sky passes gated on occlusion queries.
+                CommandListAux& aux = aux_of(this);
+                pin_unique(aux, pinned_, dst);
+                device_->state_bridge().note_encoder_resource_used(encoder_, dst->id());
+                constexpr uint64_t kMaxOnesPerChunk = kMaxWriteChunk / sizeof(uint64_t);
+                const size_t chunk_elems = static_cast<size_t>(std::min(safe_count, kMaxOnesPerChunk));
+                std::vector<uint64_t> ones(chunk_elems, uint64_t{1});
+                uint64_t written = 0;
+                while (written < safe_count) {
+                    const uint64_t n = std::min<uint64_t>(chunk_elems, safe_count - written);
+                    const uint32_t byte_len = static_cast<uint32_t>(n * sizeof(uint64_t));
+                    const uint64_t cur_off = offset + written * sizeof(uint64_t);
+                    encoder_.write_buffer(dst->id(), static_cast<uint32_t>(cur_off), ones.data(), byte_len);
+                    if (dst->cpu_address() != 0) {
+                        com::write_guest(dst->cpu_address() + cur_off, ones.data(), byte_len);
+                    }
+                    written += n;
+                }
+                count_work(Work::QueryResultsWritten, safe_count);
+                return;
+            }
+        }
         count_work(Work::QueryResultsUnwritten, static_cast<uint32_t>(count));
         device_->note_bad_argument(std::string("ResolveQueryData: ") +
                                    (set == 0 ? "no GPU query set for type " + std::to_string(type)

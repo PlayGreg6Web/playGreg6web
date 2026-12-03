@@ -261,6 +261,7 @@ bool renderable_uav_fallback(pso::WgpuTextureFormat f, uint32_t features) {
 //   B5G6R5_UNORM (2B)                -> Rgba8Unorm (4B)
 //   B5G5R5A1_UNORM (2B)              -> Rgba8Unorm (4B)
 //   B4G4R4A4_UNORM (2B)              -> Rgba8Unorm (4B)
+//   R9G9B9E5_SHAREDEXP (67, 4B)      -> Rgba16Float (8B)
 //   R10G10B10_7E3_A2_FLOAT (116, 4B) -> Rgba16Float (8B)
 //   R10G10B10_6E4_A2_FLOAT (117, 4B) -> Rgba16Float (8B)
 struct CpuWidenSpec {
@@ -285,6 +286,7 @@ CpuWidenSpec cpu_widen_spec(pso::DxgiFormat from, pso::WgpuTextureFormat to) noe
     }
     if (to == F::Rgba16Float) {
         switch (from) {
+            case D::R9G9B9E5_SHAREDEXP:
             case D::R10G10B10_7E3_A2_FLOAT:
             case D::R10G10B10_6E4_A2_FLOAT:
                 return {4u, 8u};
@@ -293,6 +295,27 @@ CpuWidenSpec cpu_widen_spec(pso::DxgiFormat from, pso::WgpuTextureFormat to) noe
         }
     }
     return {};
+}
+
+// Lossless DXGI_FORMAT_R9G9B9E5_SHAREDEXP (67) channel -> IEEE 754 binary16.
+// Value = m9 * 2^(exp5 - 15 - 9); every representable value (min 2^-24, max 65408) fits bit-exact
+// in binary16 (10-bit fraction, min subnormal 2^-24, max finite 65504).
+uint16_t decode_r9e5_channel_to_f16(uint32_t m9, uint32_t exp5) noexcept {
+    if (m9 == 0u) {
+        return 0x0000u;
+    }
+    uint32_t msb = 0u;
+    while ((m9 >> (msb + 1u)) != 0u) {
+        ++msb;
+    }
+    const uint32_t shifted_exp = exp5 + msb;
+    if (shifted_exp >= 10u) {
+        const uint32_t f16_exp = shifted_exp - 9u;  // (exp5 - 24 + msb) + 15
+        const uint32_t f16_mant = (m9 & ((1u << msb) - 1u)) << (10u - msb);
+        return static_cast<uint16_t>((f16_exp << 10) | f16_mant);
+    }
+    // Binary16 subnormal: value = frac10 * 2^-24 => frac10 = m9 << exp5.
+    return static_cast<uint16_t>((m9 << exp5) & 0x3FFu);
 }
 
 // Lossless 10-bit Xbox unsigned float 7e3 (bias 3, 7-bit mantissa, 3-bit exponent, finite [0, 31.875])
@@ -386,6 +409,24 @@ bool widen_cpu_texels(pso::DxgiFormat from, pso::WgpuTextureFormat to, const uin
             dst[i * 4 + 1] = static_cast<uint8_t>((g4 << 4) | g4);
             dst[i * 4 + 2] = static_cast<uint8_t>((b4 << 4) | b4);
             dst[i * 4 + 3] = static_cast<uint8_t>((a4 << 4) | a4);
+        }
+        return true;
+    }
+    if (to == F::Rgba16Float && from == D::R9G9B9E5_SHAREDEXP) {
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t px = 0;
+            std::memcpy(&px, src + i * 4, 4);
+            const uint32_t r9 = px & 0x1FFu;
+            const uint32_t g9 = (px >> 9) & 0x1FFu;
+            const uint32_t b9 = (px >> 18) & 0x1FFu;
+            const uint32_t exp5 = (px >> 27) & 0x1Fu;
+            const uint16_t out[4] = {
+                decode_r9e5_channel_to_f16(r9, exp5),
+                decode_r9e5_channel_to_f16(g9, exp5),
+                decode_r9e5_channel_to_f16(b9, exp5),
+                0x3C00u,  // 1.0f in IEEE 754 binary16
+            };
+            std::memcpy(dst + i * 8, out, 8);
         }
         return true;
     }

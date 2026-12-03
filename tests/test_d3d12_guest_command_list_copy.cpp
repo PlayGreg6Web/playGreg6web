@@ -1454,6 +1454,220 @@ void test_ia_root_om_dedup_clearstate_and_rectlist_expansion() {
     h.release({pso_ptr, cb_res, ib_res, vb_res, srv_heap, rtv_heap, rt_b, rt_a, list, alloc, q, dev});
 }
 
+// Lossless DXGI 67 (R9G9B9E5_SHAREDEXP) -> RGBA16F CPU texture upload widen on sync_bound_texture_memory.
+void test_r9g9b9e5_sharedexp_widen_to_rgba16f() {
+    Harness h;
+    const uint64_t dev_va = h.create_device();
+    auto dev_ref = com::InterfaceArg<dg::IDeviceHost>::resolve(dev_va);
+    CHECK(static_cast<bool>(dev_ref));
+    auto* dev = static_cast<dg::Device*>(dev_ref.get());
+
+    const auto pack_r9e5 = [](uint32_t r9, uint32_t g9, uint32_t b9, uint32_t exp5) -> uint32_t {
+        return (r9 & 0x1FFu) | ((g9 & 0x1FFu) << 9) | ((b9 & 0x1FFu) << 18) | ((exp5 & 0x1Fu) << 27);
+    };
+
+    // 6 test texels covering:
+    //   0: zero with exp=0 (0, 0, 0) and zero with max exp=31 handled next
+    //   1: subnormals: exp=0, r=1 (2^-24=0x0001), g=511 (511*2^-24=0x01FF), b=0 (0x0000)
+    //   2: largest subnormal: exp=1, r=511 (1022*2^-24=0x03FE), g=1 (2^-23=0x0002), b=0
+    //   3: subnormal/normal boundary: exp=2, r=256 (2^-14=0x0400), g=255 (1020*2^-24=0x03FC), b=511 (2044*2^-24=0x07FC)
+    //   4: normal & HDR > 1.0: exp=20, r=320 (20.0=0x4D00), g=511 (31.9375=0x4FFC), b=16 (1.0=0x3C00)
+    //   5: max exponent 31: r=511 (65408.0=0x7BFC), g=256 (32768.0=0x7800), b=1 (128.0=0x5800)
+    const uint32_t src_px[6] = {
+        pack_r9e5(0u, 0u, 0u, 31u),
+        pack_r9e5(1u, 511u, 0u, 0u),
+        pack_r9e5(511u, 1u, 0u, 1u),
+        pack_r9e5(256u, 255u, 511u, 2u),
+        pack_r9e5(320u, 511u, 16u, 20u),
+        pack_r9e5(511u, 256u, 1u, 31u),
+    };
+    const uint16_t expected[6][4] = {
+        {0x0000u, 0x0000u, 0x0000u, 0x3C00u},
+        {0x0001u, 0x01FFu, 0x0000u, 0x3C00u},
+        {0x03FEu, 0x0002u, 0x0000u, 0x3C00u},
+        {0x0400u, 0x03FCu, 0x07FCu, 0x3C00u},
+        {0x4D00u, 0x4FFCu, 0x3C00u, 0x3C00u},
+        {0x7BFCu, 0x7800u, 0x5800u, 0x3C00u},
+    };
+
+    const uint64_t tex_va = h.arena.virtual_alloc(0, 4096u, os::kMemReserve | os::kMemCommit,
+                                                  os::PageProtect::ReadWrite);
+    CHECK(tex_va != 0);
+    CHECK(com::write_guest(tex_va, src_px, sizeof(src_px)));
+
+    // AllowRenderTarget promotes DXGI_FORMAT_R9G9B9E5_SHAREDEXP (67) -> WgpuTextureFormat::Rgba16Float.
+    const dg::GuestResourceDesc td =
+        tex2d_desc(6, 1, static_cast<uint32_t>(pso::DxgiFormat::R9G9B9E5_SHAREDEXP),
+                   dg::ResourceFlags::AllowRenderTarget);
+    dg::Resource::Placement pl{};
+    pl.address = tex_va;
+    auto res = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource),
+                                                dg::device_ref(dev), td, pl, 0u);
+    CHECK(res && res->initialize());
+
+    gpu::CommandEncoder enc;
+    CHECK(dev->sync_bound_texture_memory(res->id(), enc));
+    const std::vector<uint8_t> enc_bytes(enc.data(), enc.data() + enc.size());
+    const std::vector<Packet> pkts = parse_packets(enc_bytes);
+    bool found_write = false;
+    for (const Packet& p : pkts) {
+        if (p.opcode != GpuOpcode::WriteTexture) {
+            continue;
+        }
+        const auto wt = payload_as<GpuWriteTexturePayload>(p);
+        if (wt.texture_id != res->id()) {
+            continue;
+        }
+        CHECK(wt.width == 6u && wt.height == 1u);
+        CHECK(wt.bytes_per_row == 256u);  // align_up(6 * 8, 256)
+        CHECK(p.payload.size() >= sizeof(wt) + 6u * 8u);
+        uint16_t got[6][4] = {};
+        std::memcpy(got, p.payload.data() + sizeof(wt), sizeof(got));
+        for (int i = 0; i < 6; ++i) {
+            for (int c = 0; c < 4; ++c) {
+                CHECK(got[i][c] == expected[i][c]);
+            }
+        }
+        found_write = true;
+    }
+    CHECK(found_write);
+
+    h.release({dev_va});
+}
+
+// Conservative visible `1` fallback in ResolveQueryData when occlusion queries are unresolvable
+// (heap > 4096 WebGPU limit, count > 4096, or gpu_queries off), with buffer-bound capping.
+void test_unresolvable_occlusion_query_writes_conservative_ones() {
+    playgta6::gpu::set_gpu_queries(true);
+    {
+        Harness h;
+        const uint64_t dev = h.create_device();
+        const uint64_t q = h.create_queue(dev);
+        const uint64_t alloc = h.create_allocator(dev);
+        const uint64_t list = h.create_list(dev, alloc);
+
+        // 1) Oversized occlusion heap (5000 > WebGPU's 4096-entry query set limit -> query_set_id == 0).
+        const uint64_t big_heap_out = h.put<uint64_t>(0);
+        const dg::GuestQueryHeapDesc big_desc{0u /* OCCLUSION */, 5000u, 0u};
+        CHECK(static_cast<int32_t>(
+                  h.vcall(dev, 39 /* CreateQueryHeap */,
+                          {h.put(big_desc), h.put(dg::IID_ID3D12QueryHeap), big_heap_out})) == 0);
+        uint64_t big_heap = 0;
+        CHECK(com::read_guest(big_heap_out, big_heap));
+        CHECK(big_heap != 0);
+
+        // Readback buffer (CPU-visible, 128 bytes = 16 uint64 entries, zeroed).
+        dg::GuestHeapProperties rb_hp{};
+        rb_hp.Type = dg::HeapType::Readback;
+        dg::GuestResourceDesc rb_desc{};
+        rb_desc.Dimension = dg::ResourceDimension::Buffer;
+        rb_desc.Width = 128u;
+        rb_desc.Height = 1u;
+        rb_desc.DepthOrArraySize = 1u;
+        rb_desc.MipLevels = 1u;
+        rb_desc.SampleCount = 1u;
+        rb_desc.Layout = 1u;
+        const uint64_t rb_out = h.put<uint64_t>(0);
+        CHECK(static_cast<int32_t>(h.vcall(dev, 27 /* CreateCommittedResource */,
+                                           {h.put(rb_hp), 0, h.put(rb_desc), 0x400, 0,
+                                            h.put(dg::IID_ID3D12Resource), rb_out})) == 0);
+        uint64_t rb_buf = 0;
+        CHECK(com::read_guest(rb_out, rb_buf));
+        dg::Resource* rb_res = host_resource(rb_buf);
+        CHECK(rb_res != nullptr && rb_res->cpu_address() != 0);
+        const std::vector<uint64_t> zeros(16, 0ull);
+        CHECK(com::write_guest(rb_res->cpu_address(), zeros.data(), zeros.size() * sizeof(uint64_t)));
+
+        // Large DEFAULT buffer (5000 * 8 = 40000 bytes) for count > 4096 resolve test.
+        dg::GuestResourceDesc def_desc = rb_desc;
+        def_desc.Width = 5000u * sizeof(uint64_t);
+        const uint64_t def_buf = h.create_committed(dev, def_desc, 0x400);
+        dg::Resource* def_res = host_resource(def_buf);
+        CHECK(def_res != nullptr);
+
+        // Small READBACK buffer (64 bytes = 8 uint64 entries) for buffer-bounds capping test.
+        dg::GuestResourceDesc cap_desc = rb_desc;
+        cap_desc.Width = 64u;
+        const uint64_t cap_out = h.put<uint64_t>(0);
+        CHECK(static_cast<int32_t>(h.vcall(dev, 27, {h.put(rb_hp), 0, h.put(cap_desc), 0x400, 0,
+                                                     h.put(dg::IID_ID3D12Resource), cap_out})) == 0);
+        uint64_t cap_buf = 0;
+        CHECK(com::read_guest(cap_out, cap_buf));
+        dg::Resource* cap_res = host_resource(cap_buf);
+        CHECK(cap_res != nullptr && cap_res->cpu_address() != 0);
+        CHECK(com::write_guest(cap_res->cpu_address(), zeros.data(), 64u));
+
+        const uint64_t written_before = dg::work_total(dg::Work::QueryResultsWritten);
+        const uint64_t unwritten_before = dg::work_total(dg::Work::QueryResultsUnwritten);
+
+        CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, 0})) == 0);
+        // A: OCCLUSION (type 0), 4 queries at offset 16 into readback buffer.
+        h.vcall(list, 30 /* ResolveQueryData */, {big_heap, 0u, 0u, 4u, rb_buf, 16u});
+        // B: BINARY_OCCLUSION (type 1), 5000 queries (> 4096) into DEFAULT GPU buffer.
+        h.vcall(list, 30 /* ResolveQueryData */, {big_heap, 1u, 0u, 5000u, def_buf, 0u});
+        // C: BINARY_OCCLUSION (type 1), count=16 at offset=32 into 64B buffer -> safely capped to 4 entries.
+        h.vcall(list, 30 /* ResolveQueryData */, {big_heap, 1u, 0u, 16u, cap_buf, 32u});
+        // D: TIMESTAMP (type 2) on unresolvable heap -> must NOT invent 1s (stays unwritten).
+        h.vcall(list, 30 /* ResolveQueryData */, {big_heap, 2u, 0u, 3u, rb_buf, 64u});
+        CHECK(static_cast<int32_t>(h.vcall(list, 9 /* Close */)) == 0);
+
+        CHECK(dg::work_total(dg::Work::QueryResultsWritten) == written_before + 4u + 5000u + 4u);
+        CHECK(dg::work_total(dg::Work::QueryResultsUnwritten) == unwritten_before + 3u);
+
+        // Check CPU guest memory of rb_buf: [2..5] == 1, all other slots (including timestamp slots [8..10]) == 0.
+        uint64_t rb_words[16] = {};
+        CHECK(com::read_guest(rb_res->cpu_address(), rb_words, sizeof(rb_words)));
+        for (int i = 0; i < 16; ++i) {
+            const uint64_t want = (i >= 2 && i < 6) ? 1ull : 0ull;
+            CHECK(rb_words[i] == want);
+        }
+
+        // Check CPU guest memory of cap_buf: [0..3] == 0, [4..7] == 1 (capped to buffer end).
+        uint64_t cap_words[8] = {};
+        CHECK(com::read_guest(cap_res->cpu_address(), cap_words, sizeof(cap_words)));
+        for (int i = 0; i < 8; ++i) {
+            CHECK(cap_words[i] == (i >= 4 ? 1ull : 0ull));
+        }
+
+        // Execute and verify GPU WriteBuffer packets carry the conservative 1s for all three buffers.
+        const size_t mark = h.captured.size();
+        h.execute(q, {list});
+        const std::vector<Packet> pkts = parse_packets(h.captured, mark);
+        bool saw_rb_wb = false;
+        bool saw_def_wb = false;
+        bool saw_cap_wb = false;
+        for (const Packet& p : pkts) {
+            if (p.opcode != GpuOpcode::WriteBuffer) {
+                continue;
+            }
+            const auto wb = payload_as<GpuWriteBufferPayload>(p);
+            if (wb.id == rb_res->id() && wb.dst_offset == 16u && wb.data_len == 32u) {
+                uint64_t vals[4] = {};
+                std::memcpy(vals, p.payload.data() + sizeof(wb), sizeof(vals));
+                CHECK(vals[0] == 1ull && vals[1] == 1ull && vals[2] == 1ull && vals[3] == 1ull);
+                saw_rb_wb = true;
+            } else if (wb.id == def_res->id() && wb.dst_offset == 0u && wb.data_len == 5000u * 8u) {
+                uint64_t first_val = 0, last_val = 0;
+                std::memcpy(&first_val, p.payload.data() + sizeof(wb), 8);
+                std::memcpy(&last_val, p.payload.data() + sizeof(wb) + 4999u * 8u, 8);
+                CHECK(first_val == 1ull && last_val == 1ull);
+                saw_def_wb = true;
+            } else if (wb.id == cap_res->id() && wb.dst_offset == 32u && wb.data_len == 32u) {
+                uint64_t vals[4] = {};
+                std::memcpy(vals, p.payload.data() + sizeof(wb), sizeof(vals));
+                CHECK(vals[0] == 1ull && vals[1] == 1ull && vals[2] == 1ull && vals[3] == 1ull);
+                saw_cap_wb = true;
+            }
+        }
+        CHECK(saw_rb_wb);
+        CHECK(saw_def_wb);
+        CHECK(saw_cap_wb);
+
+        h.release({cap_buf, def_buf, rb_buf, big_heap, list, alloc, q, dev});
+    }
+    playgta6::gpu::set_gpu_queries(false);
+}
+
 }  // namespace
 
 int main() {
@@ -1466,6 +1680,8 @@ int main() {
     test_hotpath_state_dedup_and_aux_lifecycle();
     test_unresolved_binding_fallback_reason_recording();
     test_ia_root_om_dedup_clearstate_and_rectlist_expansion();
+    test_r9g9b9e5_sharedexp_widen_to_rgba16f();
+    test_unresolvable_occlusion_query_writes_conservative_ones();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test failure(s) in test_d3d12_guest_command_list_copy\n", g_failures);
         return 1;
