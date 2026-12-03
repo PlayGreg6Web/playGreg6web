@@ -1,0 +1,124 @@
+// Opt-in GPU submit breadcrumbs (#2419): web/workers/gpu_submit_breadcrumbs.js.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {
+  DEFAULT_DISPATCHES_PER_SUBMIT,
+  resolveDispatchesPerSubmit,
+  GpuSubmitBreadcrumbs,
+} = require('../web/workers/gpu_submit_breadcrumbs.js');
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function createDevice() {
+  const pendingDone = [];
+  let loseDevice = null;
+  const queue = {
+    submitted: 0,
+    submit() {
+      this.submitted += 1;
+    },
+    onSubmittedWorkDone() {
+      return new Promise((resolve) => pendingDone.push(resolve));
+    },
+  };
+  return {
+    queue,
+    lost: new Promise((resolve) => {
+      loseDevice = resolve;
+    }),
+    completeNext: () => pendingDone.shift()(),
+    lose: (message) => loseDevice({ reason: 'unknown', message }),
+  };
+}
+
+test('resolveDispatchesPerSubmit: off by default, 1/true = default, N clamped', () => {
+  assert.equal(resolveDispatchesPerSubmit(undefined), 0);
+  assert.equal(resolveDispatchesPerSubmit(false), 0);
+  assert.equal(resolveDispatchesPerSubmit(0), 0);
+  assert.equal(resolveDispatchesPerSubmit(true), DEFAULT_DISPATCHES_PER_SUBMIT);
+  assert.equal(resolveDispatchesPerSubmit(1), DEFAULT_DISPATCHES_PER_SUBMIT);
+  assert.equal(resolveDispatchesPerSubmit('4'), 4);
+  assert.equal(resolveDispatchesPerSubmit(500), 64);
+});
+
+test('device loss names the first unfinished submit, its shader hash, dispatch size and dummy bindings', async () => {
+  const device = createDevice();
+  let now = 0;
+  const lines = [];
+  const processor = {
+    _boundBindGroups: new Map([[0, { bindGroupId: 7 }], [1, { bindGroupId: 9 }]]),
+    _diagnosticsTracker: {
+      _computePipelines: new Map([
+        [11, { csHash: '0x1111111111111111' }],
+        [12, { csHash: '0x2cda9016dd50a898' }],
+      ]),
+      _renderPipelines: new Map([[21, { vsHash: '0xaaaa', fsHash: '0xbbbb' }]]),
+      getBindGroupFlags: (id) => (id === 9 ? 1 : 0),
+    },
+  };
+  const bc = new GpuSubmitBreadcrumbs({ dispatchesPerSubmit: 4, now: () => now, log: (l) => lines.push(l) });
+  assert.equal(bc.install(device, processor), true);
+  assert.equal(processor._gpuBreadcrumbs, bc);
+  assert.equal(processor._submitChunkMaxDispatches, 4);
+
+  // Submit 1: a finished pass chunk (draws). Submit 2: an upload submit from elsewhere (no notes).
+  bc.noteDraw(21);
+  bc.noteDraw(21);
+  bc.markPassSubmit('chunk');
+  device.queue.submit([]);
+  device.queue.submit([]);
+  // Submit 3: the hanging dispatch.
+  bc.noteDispatch(processor, 11, { type: 'dispatchCompute', workgroupX: 2, workgroupY: 1, workgroupZ: 1 });
+  bc.noteDispatch(processor, 12, { type: 'dispatchIndirect', bufferId: 33, offset: 16 });
+  bc.markPassSubmit('present');
+  device.queue.submit([]);
+  assert.equal(device.queue.submitted, 3);
+
+  now = 10;
+  device.completeNext();
+  device.completeNext();
+  await tick();
+  now = 2500;
+  device.lose('DXGI_ERROR_DEVICE_HUNG');
+  await tick();
+
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\[gpu_breadcrumbs\] /);
+  const dump = JSON.parse(lines[0].slice('[gpu_breadcrumbs] '.length));
+  assert.equal(dump.submits, 3);
+  assert.equal(dump.lastDoneSeq, 2);
+  assert.equal(dump.notDone, 1);
+  assert.equal(dump.reason, 'DXGI_ERROR_DEVICE_HUNG');
+  const [hung] = dump.inflight;
+  assert.equal(hung.seq, 3);
+  assert.equal(hung.tag, 'present');
+  assert.equal(hung.nDisp, 2);
+  assert.deepEqual(hung.disp[0], { p: 11, wg: [2, 1, 1], bg: [7, [9, 1], 0, 0] });
+  assert.deepEqual(hung.disp[1].ind, [33, 16]);
+  assert.deepEqual(dump.pipelines['12'], { cs: '0x2cda9016dd50a898' });
+  assert.deepEqual(dump.doneBefore.map((r) => r.tag), ['chunk', 'other']);
+  assert.deepEqual(dump.doneBefore[0].draws, [[21, 2]]);
+  assert.deepEqual(dump.pipelines['21'], { vs: '0xaaaa', fs: '0xbbbb' });
+});
+
+test('unfinished submits are kept past the ring size so the first one is still named', async () => {
+  const device = createDevice();
+  const lines = [];
+  let now = 0;
+  const bc = new GpuSubmitBreadcrumbs({ ringSize: 4, now: () => now, log: (l) => lines.push(l) });
+  bc.install(device, {});
+  for (let i = 0; i < 10; i += 1) device.queue.submit([]);
+  device.completeNext();
+  await tick();
+  now = 3000;
+  device.lose('hung');
+  await tick();
+  const dump = JSON.parse(lines[0].slice('[gpu_breadcrumbs] '.length));
+  assert.equal(dump.evictedNotDone, 0);
+  assert.equal(dump.inflight[0].seq, 2);
+  assert.equal(dump.notDone, 9);
+  assert.deepEqual(dump.doneBefore.map((r) => r.seq), [1]);
+});

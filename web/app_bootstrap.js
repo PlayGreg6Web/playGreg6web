@@ -367,6 +367,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let pipelineWarmUrl = null;
       // #2419: opt-in lazy PSO compile (web/workers/lazy_pso_compile.js): 1/true or a DEMAND slot count 2..4.
       let lazyPso = null;
+      // #2419: opt-in GPU submit breadcrumbs (web/workers/gpu_submit_breadcrumbs.js): 1/true or dispatches per submit.
+      let gpuBreadcrumbs = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -379,13 +381,15 @@ export function bootstrapPlayGta6App(options = {}) {
           pipelineWarmExport = parseBooleanQueryFlag(v);
         } else if (lower === 'lazypso') {
           lazyPso = /^[2-4]$/.test(v) ? Number(v) : parseBooleanQueryFlag(v);
+        } else if (lower === 'gpubreadcrumbs') {
+          gpuBreadcrumbs = /^\d{1,2}$/.test(v) && Number(v) > 1 ? Number(v) : parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null };
     }
   })();
   const splashOverlayOptions =
@@ -891,6 +895,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (typeof skipShaderQuery.lazyPso === 'boolean' || typeof skipShaderQuery.lazyPso === 'number') {
       fields.lazyPso = skipShaderQuery.lazyPso;
+    }
+    if (typeof skipShaderQuery.gpuBreadcrumbs === 'boolean' || typeof skipShaderQuery.gpuBreadcrumbs === 'number') {
+      fields.gpuBreadcrumbs = skipShaderQuery.gpuBreadcrumbs;
     }
     if (typeof options.requireNonBlackFrame === 'boolean') {
       fields.requireNonBlackFrame = options.requireNonBlackFrame;
