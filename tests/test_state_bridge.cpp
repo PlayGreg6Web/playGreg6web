@@ -1319,6 +1319,54 @@ void test_execute_indirect_rect_list() {
     list.Close();
 }
 
+// #2419: a clamp pass handed another execution's parameters (the root-constant ring reused inside
+// one span) must not fill a window in another kind's layout: one pipeline per kind, each writing
+// zeros when params[5] names another kind. A mesh window filled as a draw record gave its
+// DrawIndirect (window + 12) garbage counts and hung the GPU.
+void test_indirect_clamp_kind_guard() {
+    const std::string any = bridge::indirect_clamp_wgsl();
+    CHECK(any.find("const EXPECT_KIND: u32 = 0xFFFFFFFFu;") != std::string::npos);
+    CHECK(any.find("p.kind == EXPECT_KIND") != std::string::npos);
+    CHECK(any.find("let live = kind_ok &&") != std::string::npos);
+    for (uint32_t k = 0; k < bridge::kIndirectClampKinds; ++k) {
+        const std::string wgsl = bridge::indirect_clamp_wgsl_for_kind(k);
+        CHECK(wgsl.find("const EXPECT_KIND: u32 = " + std::to_string(k) + "u;") != std::string::npos);
+        CHECK(wgsl.find("const EXPECT_KIND: u32 = 0xFFFFFFFFu;") == std::string::npos);
+        CHECK(wgsl.size() < any.size());
+    }
+
+    Scene scene(7100);
+    constexpr uint32_t kArgs = 410;
+    scene.device.register_buffer(kArgs, 0x300000, 4096);
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.bind_root(list);
+    const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+    list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+    bridge::IndirectExecution draw;
+    draw.kind = bridge::IndirectKind::Draw;
+    draw.max_count = 1;
+    draw.stride = 16;
+    draw.args_buffer = kArgs;
+    const size_t mark = enc.size();
+    CHECK(list.ExecuteIndirect(draw));
+    const std::vector<Packet> p = decode(enc, mark);
+    CHECK(count_op(p, GpuOpcode::CreateComputePipeline2) == bridge::kIndirectClampKinds);
+    CHECK(count_op(p, GpuOpcode::CreateShaderModule) == bridge::kIndirectClampKinds);
+    // The pass runs the Draw (kind 0) pipeline: the first one created.
+    const size_t created = find_op(p, GpuOpcode::CreateComputePipeline2);
+    const size_t dispatch = find_op(p, GpuOpcode::DispatchCompute);
+    size_t set = p.size();
+    for (size_t i = 0; i < dispatch && i < p.size(); ++i) {
+        if (p[i].opcode == GpuOpcode::SetComputePipeline) set = i;
+    }
+    CHECK(created < p.size() && set < dispatch && dispatch < p.size());
+    if (created < p.size() && set < p.size()) {
+        CHECK(pod<uint32_t>(p[set]) == pod<GpuCreateComputePipeline2Payload>(p[created]).id);
+    }
+    list.Close();
+}
+
 void test_execute_indirect_packets() {
     Scene scene(7000);
     constexpr uint32_t kArgs = 400;
@@ -1402,8 +1450,9 @@ void test_execute_indirect_packets() {
     }
     CHECK(list.stats().indirect_executions == 1 && list.stats().indirect_commands == 3);
 
-    // Indexed draws without a count buffer: the bind group (args, none) is new, the pipeline is not;
-    // the index count is clamped to the bound index buffer (600 bytes of uint16 = 300 indices).
+    // Indexed draws without a count buffer: the bind group (args, none) is new, the pipeline is not
+    // (the first clamp created one per kind); the index count is clamped to the bound index buffer
+    // (600 bytes of uint16 = 300 indices).
     const gpu::d3d12_xs::D3D12IndexBufferView ib{kIndex, 0, 600, GpuIndexFormat::Uint16};
     list.IASetIndexBuffer(&ib);
     const size_t mark2 = enc.size();
@@ -10987,6 +11036,7 @@ int main() {
     test_partial_clear_is_reported();
     test_compute_dispatch_packets();
     test_execute_indirect_packets();
+    test_indirect_clamp_kind_guard();
     test_indirect_clamp_batch_planner();
     test_execute_indirect_clamp_batching();
     test_execute_indirect_root_constants();

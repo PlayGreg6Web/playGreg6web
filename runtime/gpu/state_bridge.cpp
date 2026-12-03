@@ -3442,7 +3442,13 @@ const char* indirect_clamp_wgsl() noexcept {
     // CPU-chosen count): the std-pack boot's hung submit held one compute pass with 91 indirect dispatches
     // behind a counter-clear kernel whose translated count is never loaded (0x56d744a4394aeb41), and 91 of
     // them cut at 2^22 is ~24G invocations, far past the ~2 s Windows' TDR allows.
-    return R"(const MAX_DRAW_WORK: u32 = 67108864u;
+    // EXPECT_KIND: the bridge runs one pipeline per kind (indirect_clamp_wgsl_for_kind) and a pass
+    // whose parameters name another kind writes all zeros. The parameters live in the root-constant
+    // ring, whose CPU writes reach the GPU ahead of the span's passes; a ring reuse inside one span
+    // hands a clamp another execution's parameters, and a mesh window filled as a draw record made its
+    // DrawIndirect (window + 12) read garbage counts: DXGI_ERROR_DEVICE_HUNG (#2419).
+    return R"(const EXPECT_KIND: u32 = 0xFFFFFFFFu;
+const MAX_DRAW_WORK: u32 = 67108864u;
 const MAX_GROUPS: u32 = 262144u;
 const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
 fn cut_instances(per_instance: u32, instances: u32) -> u32 {
@@ -3492,7 +3498,8 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let base = p.src_word + i * p.stride_words;
-    let live = i < n && base < arrayLength(&src) && words <= arrayLength(&src) - base;
+    let kind_ok = EXPECT_KIND == 0xFFFFFFFFu || p.kind == EXPECT_KIND;
+    let live = kind_ok && i < n && base < arrayLength(&src) && words <= arrayLength(&src) - base;
     let out = i * out_words;
     for (var k = 0u; k < out_words; k = k + 1u) {
         var v = 0u;
@@ -3552,6 +3559,16 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 )";
+}
+
+std::string indirect_clamp_wgsl_for_kind(uint32_t kind) {
+    std::string wgsl = indirect_clamp_wgsl();
+    static constexpr char kAny[] = "const EXPECT_KIND: u32 = 0xFFFFFFFFu;";
+    const size_t at = wgsl.find(kAny);
+    if (at != std::string::npos) {
+        wgsl.replace(at, sizeof(kAny) - 1, "const EXPECT_KIND: u32 = " + std::to_string(kind) + "u;");
+    }
+    return wgsl;
 }
 
 uint32_t indirect_output_bytes(IndirectKind kind) noexcept {
@@ -4126,10 +4143,11 @@ void StateBridgeDevice::release_mesh_pipeline_state(std::unique_ptr<MeshPipeline
     }
 }
 
-StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncoder& encoder) {
+StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncoder& encoder, uint32_t kind) {
     std::lock_guard lock(objects_mutex_);
     IndirectClamp& c = indirect_clamp_;
-    if (c.pipeline == 0) {
+    const uint32_t k = std::min<uint32_t>(kind, kIndirectClampKinds - 1u);
+    if (c.group_layout == 0) {
         GpuBindGroupLayoutEntry entries[4] = {};
         const uint8_t types[4] = {static_cast<uint8_t>(GpuBufferBindingType::Uniform),
                                   static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage),
@@ -4151,20 +4169,30 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
             layout.entry_count = 4;
             dst.emit_packet(GpuOpcode::CreateBindGroupLayout, &layout, sizeof(layout), entries, sizeof(entries));
         });
-        c.pipeline = allocate_id();
-        emit_device_object(c.pipeline, encoder, [&](CommandEncoder& dst) {
+    }
+    // Every kind at once: a pipeline created mid-run would keep a later clamp out of its batch slot.
+    for (uint32_t& pipeline : indirect_clamp_pipelines_) {
+        if (pipeline != 0) {
+            continue;
+        }
+        const uint32_t pk = static_cast<uint32_t>(&pipeline - indirect_clamp_pipelines_);
+        pipeline = allocate_id();
+        emit_device_object(pipeline, encoder, [&](CommandEncoder& dst) {
             const uint32_t module = allocate_id();
-            dst.create_shader_module(module, GpuShaderStage::Compute, indirect_clamp_wgsl());
+            dst.create_shader_module(module, GpuShaderStage::Compute, indirect_clamp_wgsl_for_kind(pk));
             GpuCreatePipelineLayoutPayload pl{};
             pl.id = allocate_id();
             pl.bind_group_layout_count = 1;
             dst.emit_packet(GpuOpcode::CreatePipelineLayout, &pl, sizeof(pl), &c.group_layout, sizeof(uint32_t));
             GpuCreateComputePipeline2Payload cp{};
-            cp.id = c.pipeline;
+            cp.id = pipeline;
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
         });
+    }
+    c.pipeline = indirect_clamp_pipelines_[k];
+    if (c.ring == 0) {
         c.ring = allocate_id();
         emit_device_object(c.ring, encoder, [&](CommandEncoder& dst) {
             dst.create_buffer(c.ring, GpuBufferUsage::Storage | GpuBufferUsage::Indirect,
@@ -9420,7 +9448,10 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
         end_pass();
     }
     const size_t size_before = encoder_.size();
-    const StateBridgeDevice::IndirectClamp clamp = device_.indirect_clamp(encoder_);
+    const uint32_t clamp_kind = (e.kind == IndirectKind::Draw && rect_list_expand)
+                                    ? kIndirectClampKindDrawRectListExpanded
+                                    : static_cast<uint32_t>(e.kind);
+    const StateBridgeDevice::IndirectClamp clamp = device_.indirect_clamp(encoder_, clamp_kind);
     const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
     uint32_t index_limit = 0xFFFFFFFFu;
     uint32_t group_limit = kMaxIndirectWorkgroups;
@@ -9430,9 +9461,6 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
         index_limit = mesh_pso_->output_.max_primitives * 3u;  // draw vertices per group
         group_limit = mesh_max_groups(mesh_pso_->output_);
     }
-    const uint32_t clamp_kind = (e.kind == IndirectKind::Draw && rect_list_expand)
-                                    ? kIndirectClampKindDrawRectListExpanded
-                                    : static_cast<uint32_t>(e.kind);
     const uint32_t params[8] = {static_cast<uint32_t>(e.args_offset / 4u) + e.work_word,
                                 e.stride / 4u,
                                 count,

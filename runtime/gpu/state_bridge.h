@@ -469,10 +469,14 @@ inline constexpr uint32_t kIndirectClampSlotBytes = 120;
 // Clamp shader `p.kind` value for procedural RECTLIST 6-vertex expanded DrawIndirect (#663):
 // expands vertex_count -> (vertex_count / 3) * 6 and first_vertex -> (first_vertex / 3) * 6.
 inline constexpr uint32_t kIndirectClampKindDrawRectListExpanded = 4u;
+// Clamp kinds (IndirectKind 0..3 plus the expanded rect list); one clamp pipeline each.
+inline constexpr uint32_t kIndirectClampKinds = 5u;
 // Bytes the clamp pass writes per command of `kind` (the stride of the indirect packets' records).
 uint32_t indirect_output_bytes(IndirectKind kind) noexcept;
 // The clamp compute shader (entry point cs_main, workgroup size 64).
 const char* indirect_clamp_wgsl() noexcept;
+// The clamp for one kind: a pass whose parameters name another kind writes all zeros.
+std::string indirect_clamp_wgsl_for_kind(uint32_t kind);
 // The root-constant pass of an ExecuteIndirect with constant arguments (entry point cs_main,
 // workgroup size 64): per command, fills one 256-byte root-constant slot per argument from the
 // record (live commands) over a copy of the parameter's current values. Chunk layout (words, all
@@ -1180,7 +1184,8 @@ private:
         uint32_t pipeline = 0;
         uint32_t ring = 0;
     };
-    IndirectClamp indirect_clamp(CommandEncoder& encoder);
+    // `pipeline` is the clamp pipeline of `kind` (params[5]); layout and ring are shared.
+    IndirectClamp indirect_clamp(CommandEncoder& encoder, uint32_t kind = 0);
     uint32_t indirect_clamp_group(const IndirectClamp& clamp, uint32_t params_ring, uint32_t args, uint32_t count,
                                   CommandEncoder& encoder);
     // True when the (args, count) clamp bind group already exists (a batched clamp may use it).
@@ -1411,6 +1416,7 @@ private:
     uint64_t conversion_group_tick_ = 0;
     std::vector<uint32_t> retired_ids_;                                   // DestroyResource at next safe point
     IndirectClamp indirect_clamp_{};
+    uint32_t indirect_clamp_pipelines_[kIndirectClampKinds] = {};
     IndirectConstants indirect_constants_{};
     std::unordered_map<IndirectConstantsKey, BoundedGroupEntry, IndirectConstantsKeyHash> indirect_constants_groups_;
     std::deque<std::pair<uint64_t, IndirectConstantsKey>> indirect_constants_lru_;
