@@ -1949,6 +1949,7 @@ std::string linear_memory_diagnostics_json() {
     in.compact_slabs_released = slabs.released;
     in.retired = slabs.retired;
     in.retired_forced = slabs.retired_forced;
+    in.over_limit_grows = slabs.over_limit_grows;
     if (const auto device = playgta6::gpu::d3d12_xs_exports::current_device()) {
         const playgta6::gpu::d3d12_guest::DeviceStats ds = device->stats();
         in.shadow_resident = ds.shadow_resident_bytes;

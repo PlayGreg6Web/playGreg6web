@@ -345,6 +345,13 @@ struct XMemState {
     uint64_t retired_stores_reclaimed = 0;
     uint64_t retired_stores_since_segment_reclaim = 0;
     uint64_t retired_forced = 0;  // reused before every reader passed them (reclaim_forced_locked)
+    // Over the compact-slab reclaim threshold (reclaim_over_limit_locked).
+    uint64_t over_limit_grows = 0;             // slabs grown past it instead of forcing a reuse
+    uint64_t over_limit_reader_waits = 0;      // bounded waits for readers to pass retirements
+    uint64_t over_limit_reader_wait_hits = 0;  // ... that ended with every reader past them
+    // Last reader a wait timed out on: no new wait while it has not moved.
+    uint32_t stuck_reader_slot = 0;
+    uint64_t stuck_reader_epoch = 0;
 
     void update_peak_locked() {
         const uint64_t current =
@@ -417,6 +424,13 @@ bool should_defer_pool_view_commit(uint64_t aligned_size) {
 constexpr uint64_t kDefaultCompactSlabReclaimThresholdBytes = uint64_t{1536} << 20;  // 1.5 GiB
 std::atomic<uint64_t> g_compact_slab_reclaim_threshold_bytes{
     kDefaultCompactSlabReclaimThresholdBytes};
+// Over the reclaim threshold, slabs keep growing instead of reusing a retired frame a reader may
+// still hold while the retired-frame backlog stays at or below this; past it, reuse is forced.
+constexpr uint64_t kDefaultRetiredOverLimitCapBytes = uint64_t{256} << 20;  // 256 MiB
+std::atomic<uint64_t> g_retired_over_limit_cap_bytes{kDefaultRetiredOverLimitCapBytes};
+// How long a relocation over the threshold waits for online readers to pass the retirements.
+constexpr uint64_t kDefaultOverLimitReaderWaitUs = 2000;  // 2 ms
+std::atomic<uint64_t> g_over_limit_reader_wait_us{kDefaultOverLimitReaderWaitUs};
 
 XMemState::CompactSlab* find_compact_slab_mut_locked(XMemState& st, uint64_t va) {
     if (st.compact_slabs.empty()) {
@@ -1677,6 +1691,76 @@ void reclaim_retired_frames_locked(XMemState& st,
     }
 }
 
+// Waits up to g_over_limit_reader_wait_us for every other online guest thread to pass the newest
+// retirement (a running thread passes one at its next import call, usually within microseconds).
+// Returns true when they did. A reader a wait timed out on gets no new wait until it publishes
+// another epoch, so a thread in long host work (or blocked on st.mutex) costs one wait, not one per
+// relocation.
+bool wait_for_retired_readers_locked(XMemState& st) {
+    uint64_t newest = 0;
+    for (auto it = st.retired_frame_queue.rbegin(); it != st.retired_frame_queue.rend(); ++it) {
+        if (it->reader_stamp != 0) {
+            newest = it->reader_stamp;
+            break;
+        }
+    }
+    if (newest == 0) {
+        return false;
+    }
+    reader_epochs::Horizon h = reader_epochs::horizon();
+    if (reader_epochs::safe(h, newest)) {
+        return true;
+    }
+    if (h.lagging_slot == st.stuck_reader_slot && h.epoch == st.stuck_reader_epoch) {
+        return false;
+    }
+    ++st.over_limit_reader_waits;
+    // Not steady_microseconds(): tests freeze that clock.
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::microseconds(g_over_limit_reader_wait_us.load(std::memory_order_relaxed));
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        h = reader_epochs::horizon();
+        if (reader_epochs::safe(h, newest)) {
+            ++st.over_limit_reader_wait_hits;
+            return true;
+        }
+    }
+    st.stuck_reader_slot = h.lagging_slot;
+    st.stuck_reader_epoch = h.epoch;
+    return false;
+}
+
+// Compact slabs are over the reclaim threshold and no span is free. Reuses the retired frames every
+// reader passed (after a bounded wait for them); forces reuse only while the retired-frame backlog
+// is over g_retired_over_limit_cap_bytes. Returns true when the caller should grow a slab past the
+// threshold instead: a bounded overshoot rather than a reader seeing another page's bytes.
+bool reclaim_over_limit_locked(XMemState& st,
+                               const VirtualRegion* frames,
+                               uint64_t n,
+                               uint64_t ps,
+                               const std::unordered_set<uint64_t>& member_positions,
+                               const std::unordered_set<PhysicalPage*>& member_set,
+                               uint64_t* start) {
+    if (wait_for_retired_readers_locked(st)) {
+        reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+                                      /*safe_only=*/true);
+        *start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+        if (*start != 0) {
+            return false;
+        }
+    }
+    const uint64_t backlog = static_cast<uint64_t>(st.retired_frames.size()) * ps;
+    if (backlog <= g_retired_over_limit_cap_bytes.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+                                  /*safe_only=*/false);
+    *start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+    return false;
+}
+
 enum class RelocateResult { Ok, Failed, NeedWaitPin };
 
 // O29: merging runs without in-place live-page corruption. Copies the pages of the window run
@@ -1770,15 +1854,16 @@ RelocateResult relocate_run_locked(XMemState& st,
                                       /*safe_only=*/frames->pool_view_deferred);
         start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
     }
+    bool over_limit_grow = false;
     if (start == 0 && frames->pool_view_deferred) {
-        // Above the reclaim-before-grow threshold (1.5 GiB default), run a bounded pin-safe Pass-1
-        // retired-frame sweep BEFORE allocating a brand-new CompactSlab from xmem_arena().
+        // Above the reclaim-before-grow threshold (1.5 GiB default), reuse the retired frames the
+        // readers passed BEFORE allocating a brand-new CompactSlab from xmem_arena(), and grow past
+        // the threshold rather than reuse one a reader may still hold (reclaim_over_limit_locked).
         const uint64_t reclaim_threshold =
             g_compact_slab_reclaim_threshold_bytes.load(std::memory_order_relaxed);
         if (st.compact_slabs_total_bytes >= reclaim_threshold && !st.retired_frame_queue.empty()) {
-            reclaim_retired_frames_locked(st, frames, span_n, ps, member_positions, member_set,
-                                          /*safe_only=*/false);
-            start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
+            over_limit_grow = reclaim_over_limit_locked(st, frames, span_n, ps, member_positions,
+                                                        member_set, &start);
         }
     }
     if (start == 0 && frames->pool_view_deferred) {
@@ -1823,6 +1908,9 @@ RelocateResult relocate_run_locked(XMemState& st,
                 }
             }
             if (slab_va != 0) {
+                if (over_limit_grow) {
+                    ++st.over_limit_grows;
+                }
                 insert_compact_slab_locked(st, slab_va, slab_bytes);
                 st.virtual_committed_bytes += slab_bytes;
                 st.update_peak_locked();
@@ -4748,6 +4836,13 @@ void xmem_reset_for_testing() {
     st.retired_stores_reclaimed = 0;
     st.retired_stores_since_segment_reclaim = 0;
     st.retired_forced = 0;
+    st.over_limit_grows = 0;
+    st.over_limit_reader_waits = 0;
+    st.over_limit_reader_wait_hits = 0;
+    st.stuck_reader_slot = 0;
+    st.stuck_reader_epoch = 0;
+    g_retired_over_limit_cap_bytes.store(kDefaultRetiredOverLimitCapBytes, std::memory_order_relaxed);
+    g_over_limit_reader_wait_us.store(kDefaultOverLimitReaderWaitUs, std::memory_order_relaxed);
     g_defer_pool_view_commit.store(kDefaultDeferPoolViewCommit, std::memory_order_relaxed);
     g_defer_pool_view_commit_force_small.store(false, std::memory_order_relaxed);
     g_compact_slab_reclaim_threshold_bytes.store(
@@ -4765,6 +4860,14 @@ void xmem_set_retire_clock_for_testing(uint64_t us) {
 
 void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes) {
     g_compact_slab_reclaim_threshold_bytes.store(bytes, std::memory_order_relaxed);
+}
+
+void xmem_set_retired_over_limit_cap_for_testing(uint64_t bytes) {
+    g_retired_over_limit_cap_bytes.store(bytes, std::memory_order_relaxed);
+}
+
+void xmem_set_over_limit_reader_wait_for_testing(uint64_t us) {
+    g_over_limit_reader_wait_us.store(us, std::memory_order_relaxed);
 }
 
 size_t xmem_retired_store_count_for_testing() {
@@ -4791,6 +4894,9 @@ XMemCompactSlabSummary xmem_compact_slab_summary() {
     out.released = st.compact_slabs_released;
     out.retired = st.retired_frames.size() + st.retired_stores.size();
     out.retired_forced = st.retired_forced;
+    out.over_limit_grows = st.over_limit_grows;
+    out.over_limit_reader_waits = st.over_limit_reader_waits;
+    out.over_limit_reader_wait_hits = st.over_limit_reader_wait_hits;
     return out;
 }
 

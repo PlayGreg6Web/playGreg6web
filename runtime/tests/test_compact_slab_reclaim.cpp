@@ -27,6 +27,7 @@ using playgta6::os::scarlett::xmem_virtual_free;
 namespace playgta6::os::scarlett {
 void xmem_set_defer_pool_view_commit_for_testing(bool enabled);
 void xmem_set_compact_slab_reclaim_threshold_for_testing(uint64_t bytes);
+void xmem_set_retired_over_limit_cap_for_testing(uint64_t bytes);
 void xmem_set_retire_clock_for_testing(uint64_t us);
 uint64_t xmem_compact_slab_bytes_for_testing();
 size_t xmem_compact_slab_count_for_testing();
@@ -48,6 +49,7 @@ using playgta6::os::scarlett::xmem_retired_stores_reclaimed_for_testing;
 using playgta6::os::scarlett::xmem_set_compact_slab_reclaim_threshold_for_testing;
 using playgta6::os::scarlett::xmem_set_defer_pool_view_commit_for_testing;
 using playgta6::os::scarlett::xmem_set_retire_clock_for_testing;
+using playgta6::os::scarlett::xmem_set_retired_over_limit_cap_for_testing;
 using playgta6::os::scarlett::xmem_verify_compact_slab_invariants_for_testing;
 
 namespace {
@@ -343,15 +345,16 @@ void test_empty_slab_release_and_lower_va_reuse() {
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
 }
 
-// 3. Above the reclaim-before-grow threshold (1.5 GiB default; lowered to 16 MiB here), Pass-1
-//    reclaims non-pinned retired frames BEFORE allocating a new CompactSlab while respecting
-//    active WritePins from other threads.
+// 3. Above the reclaim-before-grow threshold (1.5 GiB default; lowered to 16 MiB here) with the
+//    retired backlog over its cap (0 here), Pass-1 reclaims non-pinned retired frames BEFORE
+//    allocating a new CompactSlab (forced) while respecting active WritePins from other threads.
 void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
     DeferredPoolFixture fx;
     CHECK(fx.init(1024));
 
     // Set threshold to 16 MiB (2 x 8 MiB slabs).
     xmem_set_compact_slab_reclaim_threshold_for_testing(16 * MiB);
+    xmem_set_retired_over_limit_cap_for_testing(0);
     // Pin the fallback grace clock and keep a reader behind so the retired frames stay until
     // Pass-1 needs them.
     xmem_set_retire_clock_for_testing(1'000'000);
@@ -422,6 +425,7 @@ void test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety() {
     CHECK(gw::stats().split_pairs == 0);
     // CompactSlabs stayed tightly bounded near the active working set (never ballooned).
     CHECK(xmem_compact_slab_bytes_for_testing() <= 32 * MiB);
+    CHECK(retired_forced() > 0);
     verify_run_stamps(run_a, 104, 0x31000000u);
     verify_run_stamps(run_b, 80, 0x32000000u);
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
@@ -651,6 +655,143 @@ void test_single_scatter_call_long_run_moves_each_page_once() {
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
 }
 
+// 7. Over the reclaim threshold with a reader paused between loading a delta (run_a's host base)
+//    and reading through it, while run_a relocates and other runs churn. With the default retired
+//    backlog cap, slabs grow past the threshold instead of reusing the frames the reader holds: no
+//    torn read, nothing forced. With the cap at 0 (the hard limit) the same pressure forces reuse,
+//    counted.
+void run_over_limit_with_paused_reader(uint64_t cap, bool expect_forced) {
+    namespace re = playgta6::os::reader_epochs;
+    DeferredPoolFixture fx;
+    CHECK(fx.init(1024));
+    xmem_set_compact_slab_reclaim_threshold_for_testing(16 * MiB);
+    if (cap != UINT64_MAX) {
+        xmem_set_retired_over_limit_cap_for_testing(cap);
+    }
+    xmem_set_retire_clock_for_testing(1'000'000);  // the 1 s fallback never fires
+
+    constexpr size_t kRunA = 200;
+    const uint64_t run_a = W + 64 * k64K;
+    const uint64_t run_b = W + 512 * k64K;
+    map_run_and_stamp(fx.pfn, 0, run_a, 80, 0x71000000u);
+    map_run_and_stamp(fx.pfn, 128, run_b, 80, 0x72000000u);
+    CHECK(xmem_compact_slab_bytes_for_testing() >= 16 * MiB);
+    const uint64_t forced_before = retired_forced();
+    const uint64_t grows_before = playgta6::os::scarlett::xmem_compact_slab_summary().over_limit_grows;
+
+    std::atomic<int> phase{0};
+    std::atomic<uint64_t> torn{0};
+    std::thread reader([&] {
+        const re::GuestCodeScope online;
+        re::quiesce();  // an import call, then lifted code loads the delta...
+        const uint8_t* base = static_cast<const uint8_t*>(gw::slot_host(run_a));
+        phase.store(1, std::memory_order_release);
+        while (phase.load(std::memory_order_acquire) != 2) {  // ...and is descheduled
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (size_t i = 0; i < 80; ++i) {
+            uint32_t v = 0;
+            std::memcpy(&v, base + i * k64K, sizeof(v));
+            if (v != (0x71000000u | static_cast<uint32_t>(i))) {
+                torn.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    while (phase.load(std::memory_order_acquire) != 1) {
+        std::this_thread::yield();
+    }
+
+    // run_a grows by more than its +4 MiB headroom: it relocates and retires the frames the reader
+    // still reads.
+    const void* base_before = gw::slot_host(run_a);
+    for (size_t i = 80; i < kRunA; ++i) {
+        const uint64_t si = run_a + i * k64K;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&si, 1, &fx.pfn[600 + i - 80]) == 1);
+        const uint32_t ti = 0x71000000u | static_cast<uint32_t>(i);
+        CHECK(gw::copy_to_guest(si, &ti, sizeof(ti)));
+    }
+    CHECK(gw::slot_host(run_a) != base_before);
+    CHECK(xmem_retired_frame_count_for_testing() > 0);
+    // Churn above the threshold: every new run needs frames the slabs do not have free.
+    for (size_t iter = 0; iter < 12; ++iter) {
+        const uint64_t churn_base = W + (1024 + (iter % 2) * 128) * k64K;
+        const size_t pfn_off = 256 + (iter % 4) * 64;
+        const uint32_t tag = static_cast<uint32_t>((0x80u + iter) << 24);
+        map_run_and_stamp(fx.pfn, pfn_off, churn_base, 48, tag);
+        verify_run_stamps(churn_base, 48, tag);
+        unmap_run(churn_base, 48);
+    }
+    phase.store(2, std::memory_order_release);
+    reader.join();
+
+    const auto summary = playgta6::os::scarlett::xmem_compact_slab_summary();
+    std::printf("  over limit, paused reader, cap %s: torn %llu, forced %llu, grows %llu, slabs %llu MiB\n",
+                cap == UINT64_MAX ? "default" : "0",
+                static_cast<unsigned long long>(torn.load()),
+                static_cast<unsigned long long>(summary.retired_forced - forced_before),
+                static_cast<unsigned long long>(summary.over_limit_grows - grows_before),
+                static_cast<unsigned long long>(summary.bytes / MiB));
+    if (expect_forced) {
+        CHECK(summary.retired_forced > forced_before);
+    } else {
+        CHECK(torn.load() == 0);
+        CHECK(summary.retired_forced == forced_before);
+        CHECK(summary.over_limit_grows > grows_before);
+    }
+    CHECK(g_violation == 0);
+    verify_run_stamps(run_a, kRunA, 0x71000000u);
+    verify_run_stamps(run_b, 80, 0x72000000u);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    xmem_set_retire_clock_for_testing(0);
+}
+
+void test_over_limit_grows_instead_of_reusing_frames_a_paused_reader_holds() {
+    run_over_limit_with_paused_reader(UINT64_MAX, /*expect_forced=*/false);
+    run_over_limit_with_paused_reader(0, /*expect_forced=*/true);
+}
+
+// 8. Over the reclaim threshold with a reader that keeps passing epochs (an import call every
+//    ~100 us): the bounded wait or the safe sweep finds the retired frames, so slabs stay near the
+//    threshold and nothing is forced.
+void test_over_limit_reuses_frames_an_active_reader_passed() {
+    namespace re = playgta6::os::reader_epochs;
+    DeferredPoolFixture fx;
+    CHECK(fx.init(1024));
+    xmem_set_compact_slab_reclaim_threshold_for_testing(16 * MiB);
+    xmem_set_retire_clock_for_testing(1'000'000);
+    std::atomic<bool> stop{false};
+    std::atomic<bool> started{false};
+    std::thread reader([&] {
+        const re::GuestCodeScope online;
+        started.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_acquire)) {
+            re::quiesce();
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+    while (!started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    const uint64_t run_a = W + 64 * k64K;
+    map_run_and_stamp(fx.pfn, 0, run_a, 80, 0x91000000u);
+    map_run_and_stamp(fx.pfn, 128, W + 512 * k64K, 80, 0x92000000u);
+    for (size_t iter = 0; iter < 12; ++iter) {
+        const uint64_t churn_base = W + (1024 + (iter % 2) * 128) * k64K;
+        const size_t pfn_off = 256 + (iter % 4) * 64;
+        const uint32_t tag = static_cast<uint32_t>((0xA0u + iter) << 24);
+        map_run_and_stamp(fx.pfn, pfn_off, churn_base, 48, tag);
+        verify_run_stamps(churn_base, 48, tag);
+        unmap_run(churn_base, 48);
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(retired_forced() == 0);
+    CHECK(xmem_compact_slab_bytes_for_testing() <= 32 * MiB);
+    verify_run_stamps(run_a, 80, 0x91000000u);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+    xmem_set_retire_clock_for_testing(0);
+}
+
 }  // namespace
 
 int main() {
@@ -661,6 +802,8 @@ int main() {
     test_retired_frames_wait_for_lagging_reader();
     test_stress_streaming_cycles_bounded_va_and_data_integrity();
     test_single_scatter_call_long_run_moves_each_page_once();
+    test_over_limit_grows_instead_of_reusing_frames_a_paused_reader_holds();
+    test_over_limit_reuses_frames_an_active_reader_passed();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_compact_slab_reclaim: %d failure(s)\n", g_failures);
         return 1;

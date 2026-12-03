@@ -429,6 +429,11 @@ struct XMemCompactSlabSummary {
     uint64_t released = 0;  // slabs released so far
     uint64_t retired = 0;         // retired frames + stores waiting for readers
     uint64_t retired_forced = 0;  // reused before every reader passed them (os/reader_epochs.h)
+    // Over the reclaim threshold: slabs grown instead of forcing a reuse, and bounded waits for
+    // readers to pass retirements (hits: every reader passed in time).
+    uint64_t over_limit_grows = 0;
+    uint64_t over_limit_reader_waits = 0;
+    uint64_t over_limit_reader_wait_hits = 0;
 };
 XMemCompactSlabSummary xmem_compact_slab_summary();
 void xmem_reset_for_testing();

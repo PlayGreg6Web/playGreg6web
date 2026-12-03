@@ -111,9 +111,16 @@ Now `os/reader_epochs.h` decides:
   thread has published an epoch at or above its stamp.
 - A thread that never passes an epoch (long host work inside one import, a load-only spin loop)
   holds retirements back for at most 1 s (`kRetiredFallbackGraceUs`). Reusing one then, or in
-  reclaim pass 1 (no free span left in the pool view, or compact slabs above their reclaim
-  threshold), is forced: counted in `retired_forced` (linear-memory report, `compact_slabs`) and
-  logged as `[xmem] retired frame reused before every reader passed it` (1st, 2nd, 4th, ...).
+  reclaim pass 1, is forced: counted in `retired_forced` (linear-memory report, `compact_slabs`)
+  and logged as `[xmem] retired frame reused before every reader passed it` (1st, 2nd, 4th, ...).
+- Compact slabs above their reclaim threshold (1.5 GiB) with no free span
+  (`reclaim_over_limit_locked`): first wait up to 2 ms for the online readers to pass the newest
+  retirement (a running thread does at its next import call; a reader a wait timed out on gets no
+  new wait until it moves), then reuse what they passed. If that frees no span, grow a slab past
+  the threshold (`over_limit_grows`) instead of reusing a frame a reader may still hold, while the
+  retired-frame backlog stays at or below 256 MiB. Only past that cap, or when the pool budget or
+  the arena has no room for a new slab, does pass 1 force reuse. #3048's Chrome run forced 2,080
+  reuses 3–30 ms after retirement on this path.
 
 Rules for host code: do not keep a translated window pointer across a blocking wait or a call back
 into guest code; keep the guest VA and translate again (the sync objects already do), or hold a
