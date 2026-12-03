@@ -1234,7 +1234,15 @@ test('Classic Web Worker VM importScripts loads all 3 modules twice with zero le
     }
   }
 
-  const expectedGlobals = new Set(files.map((f) => f.globalName));
+  const expectedGlobals = new Set([
+    ...files.map((f) => f.globalName),
+    'PlayGta6WgpuResourceMemoryOps',
+    'PlayGta6WgpuResourceShaderQueueOps',
+    'PlayGta6WgpuResourceShaderCompileOps',
+    'PlayGta6WgpuResourcePipelineBindGroupOps',
+    'PlayGta6WgpuResourceTextureOps',
+    'PlayGta6WgpuResourceDetileCopyOps',
+  ]);
   for (const key of Object.keys(sandbox)) {
     if (!initialKeys.has(key)) {
       assert.ok(expectedGlobals.has(key), `unexpected leaked global in classic worker VM: ${key}`);

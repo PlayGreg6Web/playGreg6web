@@ -1,0 +1,1199 @@
+'use strict';
+
+// Present frame flush, pass replay, readback-only flush, and queue submission
+// extracted from web/workers/wgpu_pass_dispatch.js.
+//
+// Zero external dependencies; UMD export for classic Web Workers
+// (importScripts + globalThis.PlayGta6WgpuPassPresentFlushOps) and Node.js CommonJS (module.exports).
+
+(function (root) {
+  function installWgpuPassPresentFlushOps(TargetProto, deps) {
+    const {
+      DRAIN_DEFERRED_OPTS_DEFERRED,
+      DRAIN_DEFERRED_OPTS_IMMEDIATE,
+      OVER_LIMIT_BG_META,
+      SENTINEL_BOUND_BIND_GROUP,
+      clearFrameGroupBindings,
+      readbackFlushNeedsSwapchain,
+      validateBindGroupSlotAndOffsets,
+    } = deps;
+
+    /**
+     * @param {{ readbackOnly?: boolean }} [opts] G66: `readbackOnly` submits the recorded work up to
+     *   the last read-back without presenting (no frame accounting, no frame reset), so the staging
+     *   maps can start while the title waits on the fence that guards the read-back.
+     */
+    TargetProto.flushPresent = function flushPresent(processor, opts) {
+      const readbackOnly = Boolean(opts && opts.readbackOnly === true);
+      let pendingEncoder = processor._pendingEncoder;
+      const hadPendingUploads = processor._hasPendingUploadCommands === true;
+      const hadPendingDetile = processor._hasPendingGpuDetile === true;
+      const pendingUploadOps = processor._pendingUploadOpCount || 0;
+      processor._pendingEncoder = null;
+      processor._hasPendingUploadCommands = false;
+      processor._hasPendingGpuDetile = false;
+      processor._pendingUploadOpCount = 0;
+      if (pendingEncoder) {
+        if (
+          processor._stagingHelper &&
+          typeof processor._stagingHelper.clearPendingEncoderTextureWrites === 'function'
+        ) {
+          processor._stagingHelper.clearPendingEncoderTextureWrites(pendingEncoder);
+        }
+        if (
+          processor._resourceOps &&
+          typeof processor._resourceOps.clearPendingEncoderTextureWrites === 'function'
+        ) {
+          processor._resourceOps.clearPendingEncoderTextureWrites(processor, pendingEncoder);
+        }
+        const tpExt =
+          typeof processor._getTexturePacketsExtension === 'function'
+            ? processor._getTexturePacketsExtension()
+            : null;
+        if (tpExt && tpExt._pendingStagedTextures && typeof tpExt._pendingStagedTextures.clear === 'function') {
+          tpExt._pendingStagedTextures.clear();
+        }
+        pendingEncoder = this._maybeFlushHeavyPendingEncoderBeforePasses(
+          processor,
+          pendingEncoder,
+          hadPendingUploads,
+          hadPendingDetile,
+          pendingUploadOps
+        );
+      }
+
+      const profilePresent = processor._stallProfileActive === true && processor._stallProfileDetailed === true;
+      const pStartMs = profilePresent ? processor._getNowMs() : 0;
+      const needsSwapchainTarget = !readbackOnly || readbackFlushNeedsSwapchain(processor, processor._passCommands);
+      let encoder;
+      let activeSwapchain = null;
+      let useSwapchainBlitFallback = false;
+      let swapchainTexture = null;
+      let swapchainView = null;
+      let canvasTexture = null;
+      let canvasView = null;
+      try {
+        encoder = pendingEncoder || processor.device.createCommandEncoder();
+        if (needsSwapchainTarget) {
+          const getTexStartMs = profilePresent ? processor._getNowMs() : 0;
+          const presentTarget = processor._presentSurface.acquirePresentTarget(
+            processor.ctx,
+            processor,
+            processor._presentTargetScratch
+          );
+          if (profilePresent) {
+            processor._stallPresentBreakdown.getTexMs += processor._getNowMs() - getTexStartMs;
+          }
+          activeSwapchain = presentTarget.activeSwapchain;
+          useSwapchainBlitFallback = presentTarget.useSwapchainBlitFallback;
+          canvasTexture = presentTarget.canvasTexture;
+          canvasView = presentTarget.canvasView;
+          swapchainTexture = presentTarget.swapchainTexture;
+          swapchainView = presentTarget.swapchainView;
+        }
+      } catch (err) {
+        processor._notePresentSubmitFailure(err);
+        if (readbackOnly) {
+          processor._startRecordedReadbacks(false);
+          return;
+        }
+        processor._drainDeferredGpuDestroys(null, DRAIN_DEFERRED_OPTS_IMMEDIATE);
+        processor._endSubsystemsForFrame(null);
+        processor._resetFrameState();
+        return;
+      }
+
+      const ps = processor._presentState;
+      ps.encoder = encoder;
+      ps.activeSwapchain = activeSwapchain;
+      ps.swapchainTexture = swapchainTexture;
+      ps.swapchainView = swapchainView;
+      ps.activePass = null;
+      ps.activePassKind = null;
+      // After an early read-back flush the canvas already holds this frame's work: keep it.
+      ps.renderPassOpened = readbackOnly || processor._earlyFlushedThisFrame === true;
+      ps.renderPassIdx = 0;
+      ps.computePassIdx = 0;
+      ps.chunkPassCount = 0;
+      ps.chunkDispatchCount = 0;
+      ps.chunkDrawCount = 0;
+      ps.activeComputePassDispatches = 0;
+      ps.allowMidFrameSubmitSplit = true;
+      ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
+      ps.activePipelineId = null;
+      ps.activePipeline = null;
+      ps.activeComputePipelineId = null;
+      ps.specializedActiveKey = null;
+      ps.cachedFrameSummary = null;
+      clearFrameGroupBindings(ps);
+      processor._clearPresentPassBindings();
+
+      const passControl = processor._passControl;
+      passControl.encoder = encoder;
+      passControl.swapchainTexture = swapchainTexture;
+      passControl.swapchainView = swapchainView;
+      passControl.canvasWidth = processor._viewportWidth > 0 ? processor._viewportWidth : undefined;
+      passControl.canvasHeight = processor._viewportHeight > 0 ? processor._viewportHeight : undefined;
+      passControl.swapchainWidth =
+        activeSwapchain && activeSwapchain.width > 0 ? activeSwapchain.width : undefined;
+      passControl.swapchainHeight =
+        activeSwapchain && activeSwapchain.height > 0 ? activeSwapchain.height : undefined;
+
+      let submitted = false;
+      let timerResolved = false;
+      let presentSceneTransition = false;
+      let presentResolutionChanged = false;
+      let presentIsIdleFrame = false;
+      try {
+      const cmdsStartMs = profilePresent ? processor._getNowMs() : 0;
+      const rsExt = processor._getRenderStateExtension();
+      const hasRsPipelineLayoutHook = Boolean(
+        rsExt && typeof rsExt._onPassPipelineLayoutChange === 'function'
+      );
+      const cmds = processor._passCommands;
+      for (let i = 0, cmdLen = cmds.length; i < cmdLen; i += 1) {
+        const cmd = cmds[i];
+        switch (cmd.type) {
+          case 'setPipeline': {
+            const pass = processor._ensurePresentRenderPass(cmd.pipelineId);
+            ps.activePipelineId = cmd.pipelineId;
+            ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
+            ps.specializedActiveKey = null;
+            ps.autoLayoutBoundGroupsMask = 0;
+            ps.activePipelinePassPending = false;
+            ps.activePipelinePassIncompatible = false;
+            ps.activePipelinePassFormatsChecked = null;
+            if (hasRsPipelineLayoutHook) {
+              const isAutoRender = Boolean(
+                rsExt.renderPipelineAutoLayoutMeta &&
+                  rsExt.renderPipelineAutoLayoutMeta.has(cmd.pipelineId)
+              );
+              const rLayoutId =
+                !isAutoRender && ps.activePipelineMeta && ps.activePipelineMeta.layoutId
+                  ? ps.activePipelineMeta.layoutId
+                  : 0;
+              rsExt._onPassPipelineLayoutChange(
+                pass,
+                rLayoutId > 0 ? rLayoutId : -(cmd.pipelineId || 1),
+                'render'
+              );
+            }
+            const basePipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
+            if (basePipeline) {
+              const compatRes = this._resolvePassCompatibleRenderPipeline(
+                processor,
+                cmd.pipelineId,
+                basePipeline,
+                rsExt
+              );
+              ps.activePipelinePassFormatsChecked = ps.activePassFormats;
+              if (compatRes.status === 'pending') {
+                ps.activePipeline = null;
+                ps.activePipelinePassPending = true;
+              } else if (compatRes.status === 'incompatible' || !compatRes.pipeline) {
+                ps.activePipeline = null;
+                ps.activePipelinePassIncompatible = true;
+              } else {
+                try {
+                  processor._passSetPipeline(pass, compatRes.pipeline);
+                  ps.activePipeline = compatRes.pipeline;
+                } catch (err) {
+                  ps.activePipeline = null;
+                  processor._recordOpValidationError('SetPipeline', err);
+                }
+              }
+            } else {
+              ps.activePipeline = null;
+              if (!processor.isAsyncPipelinePending(cmd.pipelineId)) {
+                processor._recordOpValidationError(
+                  'SetPipeline',
+                  `render pipeline ${cmd.pipelineId} not found`
+                );
+              }
+            }
+            break;
+          }
+          case 'setVertexBuffer': {
+            const pass = processor._ensurePresentRenderPass();
+            const buffer = processor.buffers.get(cmd.bufferId);
+            if (buffer) {
+              processor._bindPresentVertexBuffer(cmd.slot, cmd.bufferId, buffer, cmd.offset);
+              try {
+                processor._passSetVertexBuffer(pass, cmd.slot, buffer, cmd.offset, cmd.size);
+              } catch (err) {
+                processor._recordOpValidationError('SetVertexBuffer', err);
+              }
+            }
+            break;
+          }
+          case 'setIndexBuffer': {
+            const pass = processor._ensurePresentRenderPass();
+            const buffer = processor.buffers.get(cmd.bufferId);
+            if (buffer) {
+              try {
+                processor._passSetIndexBuffer(pass, buffer, cmd.indexFormat, cmd.offset, cmd.size);
+              } catch (err) {
+                processor._recordOpValidationError('SetIndexBuffer', err);
+              }
+            }
+            break;
+          }
+          case 'setBindGroup': {
+            const bgCheck = validateBindGroupSlotAndOffsets(
+              cmd.groupIndex,
+              cmd.dynamicOffsets,
+              processor.device,
+              this._scratchBindGroupCheck
+            );
+            if (!bgCheck.valid) {
+              this._bindGroupValidationSkips += 1;
+              processor._recordOpValidationError(
+                'SetBindGroup',
+                bgCheck.reason === 'group-index-exceeds-limit'
+                  ? `@group(${cmd.groupIndex}) exceeds device limit maxBindGroups=${bgCheck.maxBindGroups}`
+                  : bgCheck.reason === 'invalid-dynamic-offset'
+                    ? `invalid dynamic offset at index ${bgCheck.badOffsetIndex} for @group(${cmd.groupIndex})`
+                    : `invalid group index ${cmd.groupIndex}`
+              );
+              break;
+            }
+            const bindGroup = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
+            const bgMeta = processor._bindGroupMeta.get(cmd.bindGroupId) || null;
+            const isOverLimitBg = Boolean(
+              (bgMeta && bgMeta.overLimits === true) || (bindGroup && bindGroup.overLimits === true)
+            );
+            if (isOverLimitBg && !bindGroup) {
+              processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta);
+              break;
+            }
+            if (bindGroup || bgMeta) {
+              processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bindGroup || null, bgMeta);
+            } else {
+              processor._recordOpValidationError(
+                'SetBindGroup',
+                `bind group ${cmd.bindGroupId} not found for @group(${cmd.groupIndex})`
+              );
+            }
+            if (bindGroup && !isOverLimitBg) {
+              const pass =
+                ps.activePass ||
+                (processor._bindGroupKinds.get(cmd.bindGroupId) === 'compute'
+                  ? processor._ensurePresentComputePass()
+                  : processor._ensurePresentRenderPass());
+              const extBgDesc =
+                rsExt && rsExt.bindGroupDescriptors
+                  ? rsExt.bindGroupDescriptors.get(cmd.bindGroupId) || null
+                  : null;
+              try {
+                const bgRes = this._applyBindGroupWithAutoLayoutGuard(
+                  processor,
+                  pass,
+                  ps.activePassKind === 'compute',
+                  cmd.groupIndex,
+                  cmd.bindGroupId,
+                  bindGroup,
+                  extBgDesc,
+                  cmd.dynamicOffsets,
+                  false,
+                  rsExt,
+                  null,
+                  passControl
+                );
+                if (bgRes.overLimits) {
+                  processor._bindPresentBindGroup(
+                    cmd.groupIndex,
+                    cmd.bindGroupId,
+                    null,
+                    bgMeta || OVER_LIMIT_BG_META
+                  );
+                } else if (bgRes.remappedBg && bgRes.remappedBg !== bindGroup) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bgRes.remappedBg, bgMeta);
+                }
+              } catch (err) {
+                processor._recordOpValidationError('SetBindGroup', err);
+              }
+            }
+            break;
+          }
+          case 'setViewport': {
+            const pass = processor._ensurePresentRenderPass();
+            try {
+              processor._passSetViewport(
+                pass,
+                cmd.x,
+                cmd.y,
+                cmd.width,
+                cmd.height,
+                cmd.minDepth,
+                cmd.maxDepth
+              );
+            } catch (err) {
+              processor._recordOpValidationError('SetViewport', err);
+            }
+            break;
+          }
+          case 'setScissorRect': {
+            const pass = processor._ensurePresentRenderPass();
+            try {
+              processor._passSetScissorRect(pass, cmd.x, cmd.y, cmd.width, cmd.height);
+            } catch (err) {
+              processor._recordOpValidationError('SetScissorRect', err);
+            }
+            break;
+          }
+          case 'setBlendConstant': {
+            const pass = processor._ensurePresentRenderPass();
+            try {
+              processor._passSetBlendConstant(pass, cmd.r, cmd.g, cmd.b, cmd.a);
+            } catch (err) {
+              processor._recordOpValidationError('SetBlendConstant', err);
+            }
+            break;
+          }
+          case 'setStencilReference': {
+            const pass = processor._ensurePresentRenderPass();
+            try {
+              processor._passSetStencilReference(pass, cmd.reference);
+            } catch (err) {
+              processor._recordOpValidationError('SetStencilReference', err);
+            }
+            break;
+          }
+          case 'draw': {
+            processor._executePresentRenderDraw('Draw', cmd, false);
+            break;
+          }
+          case 'drawIndexed': {
+            processor._executePresentRenderDraw('DrawIndexed', cmd, true);
+            break;
+          }
+          case 'setComputePipeline': {
+            const pass = processor._ensurePresentComputePass(cmd.pipelineId);
+            ps.activeComputePipelineId = cmd.pipelineId;
+            ps.activeComputePipeline = null;
+            ps.autoLayoutBoundGroupsMask = 0;
+            this._computePassHasPipeline = false;
+            ps.computePassHasPipeline = false;
+            if (hasRsPipelineLayoutHook) {
+              const cMeta = rsExt.computePipelineMeta
+                ? rsExt.computePipelineMeta.get(cmd.pipelineId) || null
+                : null;
+              const cLayoutId =
+                cMeta && !cMeta.autoLayoutRemap && cMeta.layoutId ? cMeta.layoutId : 0;
+              rsExt._onPassPipelineLayoutChange(
+                pass,
+                cLayoutId > 0 ? cLayoutId : -(cmd.pipelineId || 1),
+                'compute'
+              );
+            }
+            const pipeline = processor.computePipelines.get(cmd.pipelineId);
+            if (pipeline && pipeline.destroyed !== true && pass) {
+              try {
+                processor._passSetPipeline(pass, pipeline);
+                ps.activeComputePipeline = pipeline;
+                this._computePassHasPipeline = true;
+                ps.computePassHasPipeline = true;
+              } catch (err) {
+                if (processor._activePassState) processor._activePassState.pipeline = null;
+                ps.activeComputePipeline = null;
+                this._computePassHasPipeline = false;
+                ps.computePassHasPipeline = false;
+                processor._recordOpValidationError('SetComputePipeline', err);
+              }
+            } else {
+              if (processor._activePassState) processor._activePassState.pipeline = null;
+              if (!processor.isAsyncPipelinePending(cmd.pipelineId)) {
+                processor._recordOpValidationError(
+                  'SetComputePipeline',
+                  `compute pipeline ${cmd.pipelineId} not found`
+                );
+              }
+            }
+            break;
+          }
+          case 'dispatchCompute': {
+            const activeComputeId = ps.activeComputePipelineId;
+            if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
+              if (processor.isAsyncPipelinePending(activeComputeId)) {
+                this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
+                processor._pendingAsyncPipelineSkips += 1;
+                break;
+              }
+              processor._recordOpValidationError(
+                'DispatchCompute',
+                `skipped dispatch: compute pipeline ${activeComputeId} is unavailable`
+              );
+              break;
+            }
+            if (!this._computePassHasPipeline || !ps.computePassHasPipeline) {
+              this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            const computeG0 =
+              ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
+            if (
+              (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+              (computeG0 && computeG0.overLimits === true && !computeG0.bindGroup)
+            ) {
+              this._overLimitDispatchSkips += 1;
+              break;
+            }
+            let pass = processor._ensurePresentComputePass();
+            if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
+              this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
+              if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
+                this._overLimitDispatchSkips += 1;
+              } else {
+                this._bglMismatchDispatchSkips += 1;
+                processor._unboundBindGroupCount += 1;
+              }
+              break;
+            }
+            if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
+              this._bglMismatchDispatchSkips += 1;
+              break;
+            }
+            const aliasedComputePass = this._resolveAliasesBeforeComputeDispatch(processor);
+            if (aliasedComputePass) pass = aliasedComputePass;
+            if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
+              this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            if (
+              !this._verifyComputePassBindGroupsBeforeDispatch(
+                processor,
+                pass,
+                activeComputeId,
+                'DispatchCompute',
+                rsExt
+              )
+            ) {
+              break;
+            }
+            try {
+              pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
+              processor._computeDispatchCount += 1;
+              if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
+              this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+              this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
+            } catch (err) {
+              processor._recordOpValidationError('DispatchCompute', err);
+            }
+            break;
+          }
+          case 'drawIndirect':
+          case 'drawIndexedIndirect': {
+            const indexed = cmd.type === 'drawIndexedIndirect';
+            const opName = indexed ? 'DrawIndexedIndirect' : 'DrawIndirect';
+            const buffer = this._validateIndirectForPass(
+              processor,
+              cmd.type,
+              opName,
+              cmd.bufferId,
+              cmd.offset,
+              true
+            );
+            if (!buffer) {
+              break;
+            }
+            processor._executePresentRenderDraw(opName, cmd, indexed, buffer);
+            break;
+          }
+          case 'dispatchIndirect': {
+            const activeComputeId = ps.activeComputePipelineId;
+            if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
+              if (processor.isAsyncPipelinePending(activeComputeId)) {
+                this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
+                processor._pendingAsyncPipelineSkips += 1;
+                break;
+              }
+              processor._recordOpValidationError(
+                'DispatchIndirect',
+                `skipped dispatch: compute pipeline ${activeComputeId} is unavailable`
+              );
+              break;
+            }
+            if (!this._computePassHasPipeline || !ps.computePassHasPipeline) {
+              this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            const computeIndG0 =
+              ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
+            if (
+              (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+              (computeIndG0 && computeIndG0.overLimits === true && !computeIndG0.bindGroup)
+            ) {
+              this._overLimitDispatchSkips += 1;
+              break;
+            }
+            const buffer = this._validateIndirectForPass(
+              processor,
+              'dispatchIndirect',
+              'DispatchIndirect',
+              cmd.bufferId,
+              cmd.offset,
+              false
+            );
+            if (!buffer) {
+              break;
+            }
+            let pass = processor._ensurePresentComputePass();
+            if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
+              this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
+              if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
+                this._overLimitDispatchSkips += 1;
+              } else {
+                this._bglMismatchDispatchSkips += 1;
+                processor._unboundBindGroupCount += 1;
+              }
+              break;
+            }
+            if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
+              this._bglMismatchDispatchSkips += 1;
+              break;
+            }
+            const aliasedIndPass = this._resolveAliasesBeforeComputeDispatch(processor);
+            if (aliasedIndPass) pass = aliasedIndPass;
+            if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
+              this._noPipelineDispatchSkips += 1;
+              break;
+            }
+            if (
+              !this._verifyComputePassBindGroupsBeforeDispatch(
+                processor,
+                pass,
+                activeComputeId,
+                'DispatchIndirect',
+                rsExt
+              )
+            ) {
+              break;
+            }
+            let dispatchBuf = buffer;
+            let dispatchOff = cmd.offset;
+            const indirectAliasRes = this._resolveIndirectBufferAliasForComputeDispatch(
+              processor,
+              buffer,
+              cmd.offset,
+              rsExt
+            );
+            if (indirectAliasRes) {
+              if (indirectAliasRes.pass) pass = indirectAliasRes.pass;
+              dispatchBuf = indirectAliasRes.buffer;
+              dispatchOff = indirectAliasRes.offset;
+            }
+            if (processor._gpuBreadcrumbs) {
+              const capturePass = this._captureIndirectArgsForBreadcrumbs(processor, dispatchBuf, dispatchOff, rsExt);
+              if (capturePass) pass = capturePass;
+            }
+            try {
+              pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
+              processor._computeDispatchCount += 1;
+              if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
+              this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+              this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
+            } catch (err) {
+              processor._recordOpValidationError('DispatchIndirect', err);
+            }
+            break;
+          }
+          default:
+            if (typeof cmd.run === 'function') {
+              const meta = cmd._wgpuMeta || null;
+              try {
+                if (meta && meta.kind === 'setBindGroup2') {
+                  const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
+                  const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
+                  const extBgDesc =
+                    cmd.bindGroupDesc ||
+                    (rsExt && rsExt.bindGroupDescriptors
+                      ? rsExt.bindGroupDescriptors.get(meta.bindGroupId) || null
+                      : null);
+                  const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
+                  let ranDirectly = false;
+                  const bgRes = this._applyBindGroupWithAutoLayoutGuard(
+                    processor,
+                    ps.activePass,
+                    ps.activePassKind === 'compute',
+                    meta.groupIndex,
+                    meta.bindGroupId,
+                    bg,
+                    extBgDesc,
+                    cmd.offsets || null,
+                    isAlreadyRemapped,
+                    rsExt,
+                    (ctl) => {
+                      ranDirectly = true;
+                      cmd.run(ctl);
+                    },
+                    passControl,
+                    cmd
+                  );
+                  if (ps.activePass) {
+                    if (ranDirectly && !cmd.bindGroup) {
+                      processor._invalidateActivePassBindGroup(meta.groupIndex);
+                    }
+                    if (!bgRes.isNoop) {
+                      const effectiveBg = bgRes.unbound ? null : bgRes.remappedBg || bg;
+                      const isOverLimitBg = Boolean(
+                        bgRes.overLimits ||
+                          (!effectiveBg &&
+                            !bgRes.unbound &&
+                            ((bgMeta && bgMeta.overLimits === true) ||
+                              (extBgDesc && extBgDesc.overLimits === true)))
+                      );
+                      processor._bindPresentBindGroup(
+                        meta.groupIndex,
+                        meta.bindGroupId,
+                        isOverLimitBg || bgRes.unbound ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
+                        isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
+                      );
+                    }
+                  }
+                } else {
+                  cmd.run(passControl);
+                  if (meta && meta.kind === 'beginRenderPass' && ps.activePassKind === 'render') {
+                    this._updatePassFormatsFromDecodedBeginRenderPass(processor, cmd._decoded);
+                  }
+                }
+              } catch (err) {
+                processor._recordOpValidationError(
+                  meta && meta.kind ? meta.kind : 'RenderStatePassCommand',
+                  err
+                );
+              }
+            }
+            break;
+        }
+      }
+
+      ps.allowMidFrameSubmitSplit = false;
+      processor._endPresentActivePass();
+      if (ps.encoder) {
+        encoder = ps.encoder;
+      }
+      if (!ps.renderPassOpened && !readbackOnly) {
+        try {
+          processor._ensurePresentRenderPass();
+        } catch (err) {
+          processor._recordOpValidationError('BeginRenderPass', this._sanitizeGpuErrorDetail(err));
+        }
+        processor._endPresentActivePass();
+      }
+      if (profilePresent) {
+        processor._stallPresentBreakdown.cmdsMs += processor._getNowMs() - cmdsStartMs;
+      }
+
+      // W112 / W121: Blit the offscreen intermediate render-target texture onto the canvas
+      // right before finishing and submitting when blit fallback is active (zero overhead
+      // when usesBlitFallback === false).
+      const blitStartMs = profilePresent ? processor._getNowMs() : 0;
+      if (!readbackOnly && useSwapchainBlitFallback) {
+        processor._presentSurface.encodeBlitIfNeeded(encoder, canvasView, activeSwapchain, (err) => {
+          processor._recordOpValidationError('SwapchainBlit', this._sanitizeGpuErrorDetail(err));
+        });
+      }
+      if (profilePresent) {
+        processor._stallPresentBreakdown.blitMs += processor._getNowMs() - blitStartMs;
+      }
+
+      // W338 / W348: While waiting for first-visible-frame on a real WebGPU device with COPY_SRC
+      // swapchain readback support, encode 8 small horizontal strip copies before encoder.finish()
+      // (throttled to >= 250 ms and strictly non-overlapping; zero work once first-visible-frame fires).
+      // Once swapchain probe capability is established on this device (`_swapchainProbeSupported === true`),
+      // keep `swapchainProbeActive = true` for EVERY frame (including clear-only frames, throttled frames,
+      // frames while a readback is in flight, and transient resize frames) so nothing can fall through to
+      // the unverified fallback path until real non-black pixels are read back.
+      const swapchainAlreadyVisible = Boolean(
+        activeSwapchain &&
+          (activeSwapchain.hasVisibleContent === true ||
+            activeSwapchain.hasFirstVisibleFrame === true)
+      );
+      if (swapchainAlreadyVisible && processor._swapchainProbeBuffer) {
+        processor._destroySwapchainProbeBuffer();
+      }
+      let swapchainProbeActive = Boolean(
+        !processor._firstVisibleFrameNotified &&
+          !swapchainAlreadyVisible &&
+          processor._requireNonBlackFrameExplicit !== false &&
+          processor._swapchainProbeSupported === true
+      );
+      let pendingSwapchainProbe = null;
+      if (
+        !readbackOnly &&
+        !processor._firstVisibleFrameNotified &&
+        !swapchainAlreadyVisible &&
+        processor._requireNonBlackFrameExplicit !== false &&
+        processor._swapchainProbeSupported !== false &&
+        encoder &&
+        typeof encoder.copyTextureToBuffer === 'function'
+      ) {
+        const preSummary = processor._ensurePresentFrameDrawSummary();
+        const hasDrawCandidate =
+          processor._realPackDrawCount > 0 ||
+          preSummary.realPackDrawsThisFrame > 0 ||
+          preSummary.hasNonClearDraw;
+        if (swapchainProbeActive || hasDrawCandidate) {
+          if (
+            activeSwapchain &&
+            typeof activeSwapchain.ensureCopySrcUsage === 'function' &&
+            activeSwapchain.hasCopySrcUsage === false &&
+            processor._swapchainProbeSupported !== false
+          ) {
+            try {
+              activeSwapchain.ensureCopySrcUsage();
+            } catch (_) {
+              // Ignore best-effort COPY_SRC restore errors.
+            }
+          }
+          const probeCap = processor._resolveSwapchainProbeCapability(encoder, canvasTexture);
+          if (probeCap !== null) {
+            swapchainProbeActive = true;
+            if (processor._pendingFrameLuminance === null && !processor._swapchainProbeInFlight) {
+              const probeNowMs = processor._getNowMs();
+              const intervalElapsed =
+                !Number.isFinite(processor._swapchainProbeLastStartMs) ||
+                probeNowMs - processor._swapchainProbeLastStartMs >= processor._swapchainProbeIntervalMs;
+              if (intervalElapsed) {
+                pendingSwapchainProbe = processor._encodeSwapchainProbeCopies(
+                  encoder,
+                  canvasTexture,
+                  probeCap,
+                  probeNowMs,
+                  preSummary
+                );
+                if (processor._swapchainProbeSupported === false) {
+                  swapchainProbeActive = false;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!readbackOnly && ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
+        timerResolved = Boolean(processor.passTimer.resolveFrame(encoder));
+      }
+
+      // Flush batched per-draw dynamic uniform constants once before queue submission.
+      if (
+        processor.uniformRing &&
+        !processor.uniformRing._destroyed &&
+        typeof processor.uniformRing.flush === 'function'
+      ) {
+        processor.uniformRing.flush();
+      }
+
+      // Unmap any mapped staging chunks before queue submission.
+      if (
+        processor.stagingPool &&
+        !processor.stagingPool._destroyed &&
+        typeof processor.stagingPool.prepareSubmit === 'function'
+      ) {
+        processor.stagingPool.prepareSubmit();
+      }
+
+      // W99: guard encoder.finish() and queue.submit() separately so a torn-down WebGPU instance
+      // (`OperationError`) is recorded as a sanitized Present event without crashing the worker.
+      let commandBuffer = null;
+      const finishStartMs = profilePresent ? processor._getNowMs() : 0;
+      try {
+        commandBuffer = encoder.finish();
+      } catch (err) {
+        processor._notePresentSubmitFailure(err);
+      }
+      if (profilePresent) {
+        processor._stallPresentBreakdown.finishMs += processor._getNowMs() - finishStartMs;
+      }
+      if (commandBuffer !== null) {
+        const submitStartMs = processor._gpuStallWarnMs > 0 || profilePresent ? processor._getNowMs() : 0;
+        try {
+          if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
+          processor.device.queue.submit([commandBuffer]);
+          submitted = true;
+        } catch (err) {
+          processor._notePresentSubmitFailure(err);
+        }
+        if (profilePresent) {
+          processor._stallPresentBreakdown.submitMs += processor._getNowMs() - submitStartMs;
+          processor._stallPresentBreakdown.count += 1;
+          const totalPresentMs = processor._getNowMs() - pStartMs;
+          const accountedMs =
+            processor._stallPresentBreakdown.getTexMs +
+            processor._stallPresentBreakdown.cmdsMs +
+            processor._stallPresentBreakdown.blitMs +
+            processor._stallPresentBreakdown.finishMs +
+            processor._stallPresentBreakdown.submitMs;
+          if (totalPresentMs > accountedMs) {
+            processor._stallPresentBreakdown.otherMs += totalPresentMs - accountedMs;
+          }
+        }
+        if (processor._gpuStallWarnMs > 0) {
+          processor._maybeWarnGpuStall(
+            'queue.submit',
+            submitStartMs,
+            null,
+            processor._frameDrawsThisFrame,
+            processor._computeDispatchCount
+          );
+        }
+      }
+      processor._startRecordedReadbacks(submitted);
+      if (readbackOnly) {
+        if (submitted && needsSwapchainTarget) processor._earlyFlushedThisFrame = true;
+        return;
+      }
+
+      if (submitted) {
+        const presentTs = processor._getNowMs();
+        processor.frameCount += 1;
+        processor._presentCount += 1;
+        const curWidth =
+          (swapchainTexture &&
+            typeof swapchainTexture.width === 'number' &&
+            swapchainTexture.width > 0 &&
+            Math.floor(swapchainTexture.width)) ||
+          (activeSwapchain &&
+            typeof activeSwapchain.width === 'number' &&
+            activeSwapchain.width > 0 &&
+            Math.floor(activeSwapchain.width)) ||
+          processor._viewportWidth ||
+          0;
+        const curHeight =
+          (swapchainTexture &&
+            typeof swapchainTexture.height === 'number' &&
+            swapchainTexture.height > 0 &&
+            Math.floor(swapchainTexture.height)) ||
+          (activeSwapchain &&
+            typeof activeSwapchain.height === 'number' &&
+            activeSwapchain.height > 0 &&
+            Math.floor(activeSwapchain.height)) ||
+          processor._viewportHeight ||
+          0;
+        presentSceneTransition =
+          processor._pendingSceneTransition ||
+          (processor._lastPresentSource !== null && processor._lastPresentSource !== 'command-buffer');
+        presentResolutionChanged =
+          processor._lastPresentWidth > 0 &&
+          curWidth > 0 &&
+          (curWidth !== processor._lastPresentWidth || curHeight !== processor._lastPresentHeight);
+        processor._pendingSceneTransition = false;
+        processor._lastPresentSource = 'command-buffer';
+        if (curWidth > 0 && curHeight > 0) {
+          processor._lastPresentWidth = curWidth;
+          processor._lastPresentHeight = curHeight;
+        }
+
+        if (processor.frameCount === 1) {
+          processor._notifyFirstPresent({
+            frameIndex: 0,
+            framesPresented: 1,
+            source: 'command-buffer',
+            timestampMs: presentTs,
+            gpuAdapter: processor._gpuAdapter,
+          });
+        }
+
+        const summary = processor._ensurePresentFrameDrawSummary();
+        presentIsIdleFrame = summary.drawsThisFrame === 0;
+
+        // W348: While a non-black pixel gate is active (async swapchain luminance probe OR
+        // explicit requireNonBlackFrame), NEVER mark activeSwapchain as having visible content
+        // on an unverified / black frame. Doing so would leak hasVisibleContent=true and
+        // visiblePresentsTotal>0 into swapchain stats & gpu-telemetry and let
+        // swapchainReportedFirstVisible bypass the pixel probe.
+        const pixelGateActive =
+          !processor._firstVisibleFrameNotified &&
+          (swapchainProbeActive || processor._requireNonBlackFrame);
+
+        let syncGate = null;
+        let syncVisibleConfirmed = false;
+        if (pixelGateActive) {
+          const shouldEvalSyncGate =
+            processor._pendingFrameLuminance !== null ||
+            processor._nonBlackPixelProbe !== null ||
+            (processor._requireNonBlackFrame && summary.hasNonClearDraw);
+          if (shouldEvalSyncGate) {
+            syncGate = processor._evaluateCommandBufferNonBlackGate(
+              null,
+              activeSwapchain,
+              curWidth,
+              curHeight,
+              summary
+            );
+            if (syncGate.evaluated) {
+              processor._lastSampledMaxLuma = Math.max(
+                0,
+                Math.min(255, Math.floor(syncGate.maxLuma || 0))
+              );
+              syncVisibleConfirmed = syncGate.visible === true;
+            }
+          }
+        }
+
+        const swapchainFrameVisible = pixelGateActive
+          ? syncVisibleConfirmed
+          : summary.hasNonClearDraw;
+
+        let swapchainReportedFirstVisible = false;
+        let markResult = null;
+        if (activeSwapchain && typeof activeSwapchain.markFrameContent === 'function') {
+          const prevSwapVisible = Boolean(
+            activeSwapchain.hasFirstVisibleFrame === true ||
+              activeSwapchain.hasVisibleContent === true
+          );
+          const markPayload = processor._markFrameContentScratch;
+          markPayload.hasNonClearDraw = swapchainFrameVisible;
+          markPayload.nonClearDraw = swapchainFrameVisible;
+          markPayload.hasVisibleContent = swapchainFrameVisible;
+          markPayload.hasDraws = swapchainFrameVisible;
+          markPayload.realPackDraws = swapchainFrameVisible ? summary.realPackDrawsThisFrame : 0;
+          markPayload.fallbackDraws = swapchainFrameVisible ? summary.fallbackDrawsThisFrame : 0;
+          markPayload.drawsThisFrame = summary.drawsThisFrame;
+          markPayload.timestampMs = presentTs;
+          try {
+            markResult = activeSwapchain.markFrameContent(markPayload);
+          } catch (_) {
+            markResult = null;
+          }
+          if (typeof activeSwapchain.recordFramePresented === 'function') {
+            try {
+              activeSwapchain.recordFramePresented(presentTs);
+            } catch (_) {
+              // Swapchain telemetry must never break frame presentation.
+            }
+          }
+          if (!pixelGateActive) {
+            const nextSwapVisible = Boolean(
+              activeSwapchain.hasFirstVisibleFrame === true ||
+                activeSwapchain.hasVisibleContent === true
+            );
+            if (
+              (!prevSwapVisible && nextSwapVisible) ||
+              (markResult &&
+                typeof markResult === 'object' &&
+                (markResult.firstVisible === true ||
+                  markResult.firstVisibleFrame === true ||
+                  markResult.isFirstVisibleFrame === true ||
+                  markResult.hasFirstVisibleFrame === true))
+            ) {
+              swapchainReportedFirstVisible = true;
+            }
+          }
+        } else if (activeSwapchain && typeof activeSwapchain.recordFramePresented === 'function') {
+          try {
+            activeSwapchain.recordFramePresented(presentTs);
+          } catch (_) {
+            // Swapchain telemetry must never break frame presentation.
+          }
+        }
+
+        if (pixelGateActive && !processor._firstVisibleFrameNotified) {
+          if (syncVisibleConfirmed) {
+            const firstPresentMs =
+              processor._firstPresentMs !== null ? processor._firstPresentMs : presentTs;
+            const blackLoadingMs = Math.max(0, presentTs - firstPresentMs);
+            processor._firstVisibleFrameMs = presentTs;
+            processor._blackLoadingMs = blackLoadingMs;
+            processor._notifyFirstVisibleFrame({
+              type: 'first-visible-frame',
+              firstVisibleFrame: true,
+              firstVisibleFrameMs: presentTs,
+              firstPresentMs,
+              blackLoadingMs,
+              presentCount: processor._presentCount,
+              realPackDrawsThisFrame: summary.realPackDrawsThisFrame,
+              fallbackDrawsThisFrame: summary.fallbackDrawsThisFrame,
+              drawsThisFrame: summary.drawsThisFrame,
+              maxLuma: processor._lastSampledMaxLuma,
+              suppressedBlackFrames: processor._suppressedBlackFrames,
+              gpuAdapter: processor._gpuAdapter,
+            });
+          } else {
+            if (syncGate && syncGate.evaluated && !syncGate.visible) {
+              processor._suppressedBlackFrames += 1;
+            } else if (
+              !swapchainProbeActive &&
+              processor._requireNonBlackFrame &&
+              summary.hasNonClearDraw
+            ) {
+              processor._suppressedBlackFrames += 1;
+            }
+            if (
+              swapchainProbeActive &&
+              !processor._firstVisibleFrameNotified &&
+              pendingSwapchainProbe !== null
+            ) {
+              processor._startSwapchainProbeReadback(pendingSwapchainProbe);
+            }
+          }
+        } else if (
+          (summary.hasNonClearDraw || swapchainReportedFirstVisible) &&
+          !processor._firstVisibleFrameNotified
+        ) {
+          const firstVisibleFrameMs =
+            activeSwapchain &&
+            typeof activeSwapchain.firstVisibleFrameMs === 'number' &&
+            Number.isFinite(activeSwapchain.firstVisibleFrameMs)
+              ? activeSwapchain.firstVisibleFrameMs
+              : activeSwapchain &&
+                  typeof activeSwapchain.firstVisiblePresentMs === 'number' &&
+                  Number.isFinite(activeSwapchain.firstVisiblePresentMs)
+                ? activeSwapchain.firstVisiblePresentMs
+                : presentTs;
+          const firstPresentMs =
+            processor._firstPresentMs !== null ? processor._firstPresentMs : firstVisibleFrameMs;
+          const blackLoadingMs = Math.max(0, firstVisibleFrameMs - firstPresentMs);
+          processor._firstVisibleFrameMs = firstVisibleFrameMs;
+          processor._blackLoadingMs = blackLoadingMs;
+          processor._notifyFirstVisibleFrame({
+            type: 'first-visible-frame',
+            firstVisibleFrame: true,
+            firstVisibleFrameMs,
+            firstPresentMs,
+            blackLoadingMs,
+            presentCount: processor._presentCount,
+            realPackDrawsThisFrame: summary.realPackDrawsThisFrame,
+            fallbackDrawsThisFrame: summary.fallbackDrawsThisFrame,
+            drawsThisFrame: summary.drawsThisFrame,
+            gpuAdapter: processor._gpuAdapter,
+          });
+        }
+
+        if (
+          processor.gpuRecorder &&
+          typeof processor.gpuRecorder.isSpikeTriggerEnabled === 'function' &&
+          processor.gpuRecorder.isSpikeTriggerEnabled() &&
+          typeof processor.gpuRecorder.endFrame === 'function'
+        ) {
+          try {
+            const frameDurationMs =
+              typeof processor._frameStartMs === 'number' && Number.isFinite(processor._frameStartMs)
+                ? Math.max(0, presentTs - processor._frameStartMs)
+                : 0;
+            processor.gpuRecorder.endFrame(frameDurationMs);
+          } catch (_) {
+            // Recorder spike auto-capture errors must never break presentation.
+          }
+        }
+        processor._frameStartMs = null;
+      }
+
+      } finally {
+        ps.allowMidFrameSubmitSplit = false;
+        // Release per-frame GPU object references held by presentState / passControl even on error.
+        if (ps.activePass || ps.activePassKind !== null) {
+          processor._endPresentActivePass();
+        } else {
+          processor._clearPresentPassBindings();
+        }
+        ps.encoder = null;
+        ps.activeSwapchain = null;
+        ps.swapchainTexture = null;
+        ps.swapchainView = null;
+        ps.activePass = null;
+        ps.activePassKind = null;
+        ps.cachedFrameSummary = null;
+        passControl.encoder = null;
+        passControl.swapchainTexture = null;
+        passControl.swapchainView = null;
+      }
+
+      const hasDeferredDestroys = processor._deferredGpuDestroys.length > 0;
+      const needsWorkDoneFence =
+        submitted &&
+        (hasDeferredDestroys ||
+          Boolean(
+            processor.uniformRing &&
+              !processor.uniformRing._destroyed &&
+              typeof processor.uniformRing.endFrame === 'function'
+          ) ||
+          Boolean(
+            processor.resourceRegistry &&
+              !processor.resourceRegistry._destroyed &&
+              typeof processor.resourceRegistry.endFrame === 'function'
+          ));
+      const workDoneFence = needsWorkDoneFence ? processor._getWorkDoneFence() : null;
+      if (hasDeferredDestroys) {
+        processor._drainDeferredGpuDestroys(
+          workDoneFence,
+          !submitted || workDoneFence === null
+            ? DRAIN_DEFERRED_OPTS_IMMEDIATE
+            : DRAIN_DEFERRED_OPTS_DEFERRED
+        );
+      }
+      const frameHints = processor._frameHintsScratch;
+      frameHints.sceneTransition = presentSceneTransition;
+      frameHints.resolutionChanged = presentResolutionChanged;
+      frameHints.isIdleFrame = presentIsIdleFrame;
+      processor._endSubsystemsForFrame(workDoneFence, frameHints);
+
+      if (submitted) {
+        processor._advanceUniformRingForFrame(processor.frameCount);
+      }
+
+      if (
+        submitted &&
+        timerResolved &&
+        processor.passTimer &&
+        (typeof processor.passTimer.flushReadbacks === 'function' ||
+          typeof processor.passTimer.collectCompletedReadback === 'function')
+      ) {
+        const readbackPromise =
+          typeof processor.passTimer.flushReadbacks === 'function'
+            ? Promise.resolve(processor.passTimer.flushReadbacks()).then(
+                (results) => {
+                  if (Array.isArray(results) && results.length > 0 && !processor._destroyed) {
+                    const latest = results[results.length - 1];
+                    if (latest) {
+                      processor._lastPassTimings = latest;
+                    }
+                    return latest || null;
+                  }
+                  return null;
+                },
+                () => null
+              )
+            : Promise.resolve(processor.passTimer.collectCompletedReadback()).then(
+                (timing) => {
+                  if (timing && !processor._destroyed) {
+                    processor._lastPassTimings = timing;
+                  }
+                  return timing;
+                },
+                () => null
+              );
+        if (processor._pendingTimerReadbacks.size >= 64) {
+          const oldestPromise = processor._pendingTimerReadbacks.values().next().value;
+          if (oldestPromise !== undefined) {
+            processor._pendingTimerReadbacks.delete(oldestPromise);
+          }
+        }
+        processor._pendingTimerReadbacks.add(readbackPromise);
+        readbackPromise.finally(() => {
+          processor._pendingTimerReadbacks.delete(readbackPromise);
+        });
+      }
+
+      processor._resetFrameState();
+      processor._pumpPrewarmBridge();
+    };
+  }
+
+  const api = {
+    installWgpuPassPresentFlushOps,
+  };
+
+  if (root && typeof root === 'object') {
+    root.PlayGta6WgpuPassPresentFlushOps = api;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

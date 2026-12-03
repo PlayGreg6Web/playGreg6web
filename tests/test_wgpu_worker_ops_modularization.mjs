@@ -369,8 +369,29 @@ test('#2336 wgpu_resource_ops.js & wgpu_pass_dispatch.js: UMD dual export, zero 
   assert.equal(typeof ctx.PlayGta6WgpuPassDispatch?.createWgpuPassDispatch, 'function');
 
   const addedKeys = Object.keys(ctx).filter((k) => !keysBefore.has(k)).sort();
-  // wgpu_pass_dispatch.js loads its sibling wgpu_submit_lifetime.js at load time.
-  assert.deepEqual(addedKeys, ['PlayGta6WgpuPassDispatch', 'PlayGta6WgpuResourceOps', 'PlayGta6WgpuSubmitLifetime']);
+  // wgpu_resource_ops.js and wgpu_pass_dispatch.js load their cohesive sibling modules
+  // (plus wgpu_submit_lifetime.js) at load time with zero leaked globals.
+  assert.deepEqual(addedKeys, [
+    'PlayGta6WgpuPassAliasHelpers',
+    'PlayGta6WgpuPassAliasReopenOps',
+    'PlayGta6WgpuPassBindGroupCompatOps',
+    'PlayGta6WgpuPassCoalesceOps',
+    'PlayGta6WgpuPassDispatch',
+    'PlayGta6WgpuPassDrawOps',
+    'PlayGta6WgpuPassLifecycleOps',
+    'PlayGta6WgpuPassPipelineCompatOps',
+    'PlayGta6WgpuPassPresentFlushOps',
+    'PlayGta6WgpuPassStateOps',
+    'PlayGta6WgpuPassStreamOps',
+    'PlayGta6WgpuResourceDetileCopyOps',
+    'PlayGta6WgpuResourceMemoryOps',
+    'PlayGta6WgpuResourceOps',
+    'PlayGta6WgpuResourcePipelineBindGroupOps',
+    'PlayGta6WgpuResourceShaderCompileOps',
+    'PlayGta6WgpuResourceShaderQueueOps',
+    'PlayGta6WgpuResourceTextureOps',
+    'PlayGta6WgpuSubmitLifetime',
+  ]);
 
   // Verify standalone instantiation works inside isolated classic-Worker VM.
   const resInstance = ctx.PlayGta6WgpuResourceOps.createWgpuResourceOps();
@@ -958,16 +979,59 @@ test('#2336 wgpu_worker.js shrinks well below 10,000 lines with cohesive extract
   const resourceOpsLines = readWorkerSource('wgpu_resource_ops.js').split('\n').length;
   const passDispatchLines = readWorkerSource('wgpu_pass_dispatch.js').split('\n').length;
 
+  const resourceSiblings = [
+    'wgpu_resource_memory_ops.js',
+    'wgpu_resource_shader_queue_ops.js',
+    'wgpu_resource_shader_compile_ops.js',
+    'wgpu_resource_pipeline_bindgroup_ops.js',
+    'wgpu_resource_texture_ops.js',
+    'wgpu_resource_detile_copy_ops.js',
+  ];
+  const passSiblings = [
+    'wgpu_pass_alias_helpers.js',
+    'wgpu_pass_lifecycle_ops.js',
+    'wgpu_pass_state_ops.js',
+    'wgpu_pass_pipeline_compat_ops.js',
+    'wgpu_pass_bindgroup_compat_ops.js',
+    'wgpu_pass_alias_reopen_ops.js',
+    'wgpu_pass_draw_ops.js',
+    'wgpu_pass_present_flush_ops.js',
+    'wgpu_pass_coalesce_ops.js',
+    'wgpu_pass_stream_ops.js',
+  ];
+
   assert.ok(
     workerLines < 10000,
     `expected wgpu_worker.js to shrink below 10,000 lines, got ${workerLines} lines`
   );
   assert.ok(
-    resourceOpsLines > 2000,
-    `expected cohesive wgpu_resource_ops.js module, got ${resourceOpsLines} lines`
+    resourceOpsLines >= 800 && resourceOpsLines < 3000,
+    `expected slim cohesive wgpu_resource_ops.js (< 3,000 lines), got ${resourceOpsLines} lines`
   );
   assert.ok(
-    passDispatchLines > 2000,
-    `expected cohesive wgpu_pass_dispatch.js module, got ${passDispatchLines} lines`
+    passDispatchLines >= 800 && passDispatchLines < 3000,
+    `expected slim cohesive wgpu_pass_dispatch.js (< 3,000 lines), got ${passDispatchLines} lines`
+  );
+
+  let totalResourceLines = resourceOpsLines;
+  for (const file of resourceSiblings) {
+    const n = readWorkerSource(file).split('\n').length;
+    assert.ok(n <= 1500, `expected ${file} <= 1,500 lines, got ${n}`);
+    totalResourceLines += n;
+  }
+  assert.ok(
+    totalResourceLines > 2000,
+    `expected cohesive wgpu_resource_ops module family, got ${totalResourceLines} total lines`
+  );
+
+  let totalPassLines = passDispatchLines;
+  for (const file of passSiblings) {
+    const n = readWorkerSource(file).split('\n').length;
+    assert.ok(n <= 1500, `expected ${file} <= 1,500 lines, got ${n}`);
+    totalPassLines += n;
+  }
+  assert.ok(
+    totalPassLines > 2000,
+    `expected cohesive wgpu_pass_dispatch module family, got ${totalPassLines} total lines`
   );
 });

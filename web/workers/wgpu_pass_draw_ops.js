@@ -1,0 +1,1172 @@
+'use strict';
+
+// Render/compute pass opening, extension render pass begin, async pipeline
+// promotion, render draw execution, sample-type hints, and frame draw summary
+// extracted from web/workers/wgpu_pass_dispatch.js.
+//
+// Zero external dependencies; UMD export for classic Web Workers
+// (importScripts + globalThis.PlayGta6WgpuPassDrawOps) and Node.js CommonJS (module.exports).
+
+(function (root) {
+  function installWgpuPassDrawOps(TargetProto, deps) {
+    const {
+      SENTINEL_BOUND_BIND_GROUP,
+      SKIP_TELEMETRY_SANITIZE_OPTS,
+      areBglEntriesCompatible,
+      canResolverHandleAliasOnEncoder,
+      clearActiveRenderPassAttachments,
+      clearDeferredRenderBindGroups,
+      clearRenderPassReloadScratch,
+      clearRenderPassUsageTracking,
+      detectPotentialPassAliasMask,
+      hasRenderAttachmentTextureConflictSafe,
+      populateActiveAliasGroupDescs,
+      populateActiveRenderPassAttachmentsFromDescriptor,
+      populateSwapchainRenderPassAttachment,
+      resolveBindGroupCodec,
+      snapshotRenderPassReloadDesc,
+      toNonNegativeInt,
+    } = deps;
+
+    TargetProto.ensurePresentRenderPass = function ensurePresentRenderPass(processor, pipelineIdHint = null) {
+      const ps = processor._presentState;
+      if (ps.activePassKind === 'render' && ps.activePass) return ps.activePass;
+      processor._endPresentActivePass();
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.refreshPendingTwins === 'function'
+      ) {
+        processor._textureTwins.refreshPendingTwins(ps.encoder);
+      }
+      populateSwapchainRenderPassAttachment(processor, ps);
+      if (
+        processor._passAliasResolver &&
+        typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
+        ps.encoder
+      ) {
+        const aliasDescs = populateActiveAliasGroupDescs(ps);
+        const aliasMask = detectPotentialPassAliasMask(aliasDescs);
+        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
+          aliasDescs,
+          ps.activeRenderPassAttachments
+        );
+        if (
+          canResolverHandleAliasOnEncoder(
+            processor._passAliasResolver,
+            ps.encoder,
+            aliasMask,
+            hasAttConflict
+          )
+        ) {
+          const resolver = processor._passAliasResolver;
+          const hadBefore = this._captureUnfixableTexCounts(resolver);
+          let aliasRes = null;
+          try {
+            const activeAtts =
+              ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
+                ? ps.activeRenderPassAttachments
+                : null;
+            aliasRes = resolver.resolvePassAliases(
+              ps.encoder,
+              aliasDescs,
+              ps.activeGroupDynamicOffsets,
+              activeAtts
+            );
+            this._passAliasResolutions += 1;
+            ps.aliasResolvedGen = ps.bindGroupStateGen;
+            if (aliasRes && aliasRes.remappedBindGroups) {
+              ps.pendingAliasRemappedBindGroups = aliasRes.remappedBindGroups;
+              ps.pendingAliasRemappedDynamicOffsets = aliasRes.remappedDynamicOffsets || null;
+            }
+            if (aliasRes && aliasRes.postPassMerges) {
+              ps.pendingPostPassMerges = aliasRes.postPassMerges;
+            }
+          } catch (err) {
+            processor._recordOpValidationError('PassAliasResolve', err);
+          }
+          this._warnUnfixableTexAliases(
+            processor,
+            resolver,
+            Boolean((aliasMask & 2) !== 0 || hasAttConflict),
+            aliasRes,
+            hadBefore
+          );
+        }
+      }
+      const reuseScratch = this._canReusePassDescScratch(ps.encoder);
+      let attachment;
+      let passDesc;
+      if (reuseScratch) {
+        attachment = this._scratchSwapchainAttachment;
+        attachment.view = ps.swapchainView;
+        attachment.loadOp = ps.renderPassOpened ? 'load' : 'clear';
+        attachment.storeOp = 'store';
+        attachment.clearValue = ps.renderPassOpened ? undefined : processor._clearColor;
+        passDesc = this._scratchSwapchainPassDesc;
+        passDesc.timestampWrites = undefined;
+      } else {
+        attachment = {
+          view: ps.swapchainView,
+          loadOp: ps.renderPassOpened ? 'load' : 'clear',
+          storeOp: 'store',
+        };
+        if (!ps.renderPassOpened) {
+          attachment.clearValue = processor._clearColor;
+        }
+        passDesc = {
+          colorAttachments: [attachment],
+        };
+      }
+      if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
+        const pid = pipelineIdHint !== null ? pipelineIdHint : ps.activePipelineId;
+        const shaderHash = processor._resolveShaderHashForPipeline(pid, 'render');
+        const tsWrites = processor.passTimer.getPassTimestampWrites(
+          `render_${ps.renderPassIdx}`,
+          'render',
+          shaderHash
+        );
+        if (tsWrites) {
+          passDesc.timestampWrites = tsWrites;
+        }
+      }
+      ps.renderPassIdx += 1;
+      let pass = null;
+      try {
+        pass = ps.encoder.beginRenderPass(passDesc);
+      } finally {
+        if (reuseScratch) {
+          attachment.view = null;
+          attachment.clearValue = undefined;
+          passDesc.timestampWrites = undefined;
+        }
+      }
+      if (!pass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        clearActiveRenderPassAttachments(ps);
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = pass;
+      ps.activePassKind = 'render';
+      ps.renderPassOpened = true;
+      ps.activeRenderPassDesc = null;
+      ps.activeRenderPassIsSwapchain = true;
+      ps.passHasAppliedAliasRemap = false;
+      clearRenderPassReloadScratch(ps);
+      clearRenderPassUsageTracking(ps);
+      clearDeferredRenderBindGroups(ps);
+      const swapFmt =
+        (ps.swapchainTexture && ps.swapchainTexture.format) ||
+        processor._swapchainFormat ||
+        processor.format ||
+        'bgra8unorm';
+      const fmtScratch =
+        ps.activePassFormatsScratch ||
+        (ps.activePassFormatsScratch = {
+          colorFormats: [],
+          depthFormat: null,
+          sampleCount: 1,
+          depthReadOnly: false,
+          stencilReadOnly: false,
+        });
+      fmtScratch.colorFormats.length = 1;
+      fmtScratch.colorFormats[0] = swapFmt;
+      fmtScratch.depthFormat = null;
+      fmtScratch.sampleCount = 1;
+      fmtScratch.depthReadOnly = false;
+      fmtScratch.stencilReadOnly = false;
+      ps.activePassFormats = fmtScratch;
+      ps.activePipelinePassFormatsChecked = null;
+      processor._resetActivePassState();
+      this._applyPendingAliasRemappedBindGroups(processor, pass);
+      return ps.activePass;
+    };
+
+    TargetProto.ensurePresentComputePass = function ensurePresentComputePass(processor, pipelineIdHint = null) {
+      const ps = processor._presentState;
+      if (ps.activePassKind === 'compute' && ps.activePass) return ps.activePass;
+      processor._endPresentActivePass();
+      this._computePassHasPipeline = false;
+      ps.computePassHasPipeline = false;
+      if (
+        processor._textureTwins &&
+        typeof processor._textureTwins.refreshPendingTwins === 'function'
+      ) {
+        processor._textureTwins.refreshPendingTwins(ps.encoder);
+      }
+      if (
+        processor._passAliasResolver &&
+        typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
+        ps.encoder
+      ) {
+        const aliasDescs = populateActiveAliasGroupDescs(ps);
+        const aliasMask = detectPotentialPassAliasMask(aliasDescs);
+        if (canResolverHandleAliasOnEncoder(processor._passAliasResolver, ps.encoder, aliasMask)) {
+          try {
+            const aliasRes = processor._passAliasResolver.resolvePassAliases(
+              ps.encoder,
+              aliasDescs,
+              ps.activeGroupDynamicOffsets
+            );
+            this._passAliasResolutions += 1;
+            ps.aliasResolvedGen = ps.bindGroupStateGen;
+            if (aliasRes && aliasRes.remappedBindGroups) {
+              ps.pendingAliasRemappedBindGroups = aliasRes.remappedBindGroups;
+              ps.pendingAliasRemappedDynamicOffsets = aliasRes.remappedDynamicOffsets || null;
+            }
+            if (aliasRes && aliasRes.postPassMerges) {
+              ps.pendingPostPassMerges = aliasRes.postPassMerges;
+            }
+          } catch (err) {
+            processor._recordOpValidationError('PassAliasResolve', err);
+          }
+        }
+      }
+      const reuseScratch = this._canReusePassDescScratch(ps.encoder);
+      let pass = null;
+      if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
+        const pid = pipelineIdHint !== null ? pipelineIdHint : ps.activeComputePipelineId;
+        const shaderHash = processor._resolveShaderHashForPipeline(pid, 'compute');
+        const tsWrites = processor.passTimer.getPassTimestampWrites(
+          `compute_${ps.computePassIdx}`,
+          'compute',
+          shaderHash
+        );
+        ps.computePassIdx += 1;
+        if (tsWrites) {
+          if (reuseScratch) {
+            const cDesc = this._scratchComputePassDesc;
+            cDesc.timestampWrites = tsWrites;
+            try {
+              pass = ps.encoder.beginComputePass(cDesc);
+            } finally {
+              cDesc.timestampWrites = undefined;
+            }
+          } else {
+            pass = ps.encoder.beginComputePass({ timestampWrites: tsWrites });
+          }
+        } else {
+          pass = ps.encoder.beginComputePass();
+        }
+      } else {
+        ps.computePassIdx += 1;
+        pass = ps.encoder.beginComputePass();
+      }
+      if (!pass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        ps.activeRenderPassDesc = null;
+        ps.activeRenderPassIsSwapchain = false;
+        ps.passHasAppliedAliasRemap = false;
+        clearActiveRenderPassAttachments(ps);
+        clearRenderPassReloadScratch(ps);
+        clearRenderPassUsageTracking(ps);
+        clearDeferredRenderBindGroups(ps);
+        this._computePassHasPipeline = false;
+        ps.computePassHasPipeline = false;
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = pass;
+      ps.activePassKind = 'compute';
+      clearActiveRenderPassAttachments(ps);
+      this._computePassHasPipeline = false;
+      ps.computePassHasPipeline = false;
+      processor._resetActivePassState();
+      const pendingRemapped = ps.pendingAliasRemappedBindGroups || null;
+      const pendingRemappedDyn = ps.pendingAliasRemappedDynamicOffsets || null;
+      ps.pendingAliasRemappedBindGroups = null;
+      ps.pendingAliasRemappedDynamicOffsets = null;
+      const rsExt =
+        processor && typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : null;
+      this._rebindActiveComputeBindGroups(
+        processor,
+        pass,
+        rsExt,
+        pendingRemapped,
+        pendingRemappedDyn,
+        pipelineIdHint
+      );
+      return ps.activePass;
+    };
+
+    TargetProto.beginExtensionRenderPass = function beginExtensionRenderPass(processor, descriptor) {
+      const ps = processor._presentState;
+      processor._endPresentActivePass();
+      const twins = processor._textureTwins || null;
+      if (twins && typeof twins.refreshPendingTwins === 'function') {
+        twins.refreshPendingTwins(ps.encoder);
+      }
+      populateActiveRenderPassAttachmentsFromDescriptor(processor, ps, descriptor);
+      if (
+        processor._passAliasResolver &&
+        typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
+        ps.encoder
+      ) {
+        const aliasDescs = populateActiveAliasGroupDescs(ps);
+        const aliasMask = detectPotentialPassAliasMask(aliasDescs);
+        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
+          aliasDescs,
+          ps.activeRenderPassAttachments
+        );
+        if (
+          canResolverHandleAliasOnEncoder(
+            processor._passAliasResolver,
+            ps.encoder,
+            aliasMask,
+            hasAttConflict
+          )
+        ) {
+          const resolver = processor._passAliasResolver;
+          const hadBefore = this._captureUnfixableTexCounts(resolver);
+          let aliasRes = null;
+          try {
+            const activeAtts =
+              ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
+                ? ps.activeRenderPassAttachments
+                : null;
+            aliasRes = resolver.resolvePassAliases(
+              ps.encoder,
+              aliasDescs,
+              ps.activeGroupDynamicOffsets,
+              activeAtts
+            );
+            this._passAliasResolutions += 1;
+            ps.aliasResolvedGen = ps.bindGroupStateGen;
+            if (aliasRes && aliasRes.remappedBindGroups) {
+              ps.pendingAliasRemappedBindGroups = aliasRes.remappedBindGroups;
+              ps.pendingAliasRemappedDynamicOffsets = aliasRes.remappedDynamicOffsets || null;
+            }
+            if (aliasRes && aliasRes.postPassMerges) {
+              ps.pendingPostPassMerges = aliasRes.postPassMerges;
+            }
+          } catch (err) {
+            processor._recordOpValidationError('PassAliasResolve', err);
+          }
+          this._warnUnfixableTexAliases(
+            processor,
+            resolver,
+            Boolean((aliasMask & 2) !== 0 || hasAttConflict),
+            aliasRes,
+            hadBefore
+          );
+        }
+      }
+      let appliedScratchTsWrites = false;
+      if (
+        ps.timerSupported &&
+        typeof processor.passTimer.getPassTimestampWrites === 'function' &&
+        descriptor &&
+        descriptor.timestampWrites === undefined
+      ) {
+        const passLabel =
+          typeof descriptor.label === 'string' && descriptor.label.length > 0
+            ? descriptor.label
+            : `render_${ps.renderPassIdx}`;
+        const shaderHash = processor._resolveShaderHashForPipeline(ps.activePipelineId, 'render');
+        const tsWrites = processor.passTimer.getPassTimestampWrites(passLabel, 'render', shaderHash);
+        if (tsWrites) {
+          descriptor.timestampWrites = tsWrites;
+          appliedScratchTsWrites = Boolean(descriptor._isScratchPassDescriptor === true);
+        }
+      }
+      ps.renderPassIdx += 1;
+      let pass = null;
+      try {
+        pass = ps.encoder.beginRenderPass(descriptor);
+      } finally {
+        if (appliedScratchTsWrites) {
+          descriptor.timestampWrites = undefined;
+        }
+      }
+      if (!pass) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        clearActiveRenderPassAttachments(ps);
+        processor._resetActivePassState();
+        return null;
+      }
+      ps.activePass = pass;
+      ps.activePassKind = 'render';
+      ps.renderPassOpened = true;
+      ps.activeRenderPassDesc = snapshotRenderPassReloadDesc(ps, descriptor);
+      ps.activeRenderPassIsSwapchain = false;
+      ps.passHasAppliedAliasRemap = false;
+      clearRenderPassUsageTracking(ps);
+      clearDeferredRenderBindGroups(ps);
+      this._updatePassFormatsFromDescriptor(processor, descriptor);
+      if (twins && descriptor && typeof twins.hasAnyTwins === 'function' && twins.hasAnyTwins()) {
+        const colors = descriptor.colorAttachments;
+        if (Array.isArray(colors)) {
+          for (let i = 0; i < colors.length; i += 1) {
+            const att = colors[i];
+            if (!att || !att.view) continue;
+            if (Number.isInteger(att.textureId) && att.textureId > 0) {
+              twins.markTextureWritten(att.textureId);
+            } else if (att.view.texture && typeof twins.markTextureObjectWritten === 'function') {
+              twins.markTextureObjectWritten(att.view.texture);
+            }
+          }
+        }
+        const ds = descriptor.depthStencilAttachment;
+        if (ds && ds.view && !ds.depthReadOnly && ds.depthLoadOp !== undefined) {
+          if (Number.isInteger(ds.textureId) && ds.textureId > 0) {
+            twins.markTextureWritten(ds.textureId);
+          } else if (ds.view.texture && typeof twins.markTextureObjectWritten === 'function') {
+            twins.markTextureObjectWritten(ds.view.texture);
+          }
+        }
+      }
+      processor._resetActivePassState();
+      this._applyPendingAliasRemappedBindGroups(processor, pass);
+      return ps.activePass;
+    };
+
+    TargetProto._promotePendingAsyncPipeline = function _promotePendingAsyncPipeline(processor, pipelineId, kind) {
+      const targetKind = kind === 'compute' ? 'compute' : 'render';
+      // If the pipeline is still waiting in _pendingRangedPipelines for its ranged shader module(s)
+      // to compile, record demand promotion so: (a) its shader jumps ahead in _rangedShaderCompileQueue,
+      // and (b) onRangedShaderSettled immediately promotes the newly-enqueued AsyncPipelineCache job
+      // to DEMAND instead of letting actively-dispatched 3D compute pipelines starve behind renders.
+      const pendingRec =
+        processor && processor._pendingRangedPipelines
+          ? processor._pendingRangedPipelines.get(pipelineId) || null
+          : null;
+      if (pendingRec && pendingRec.promotedDemand !== true) {
+        pendingRec.promotedDemand = true;
+        const q = processor._rangedShaderCompileQueue;
+        const sids = pendingRec.shaderIds;
+        if (Array.isArray(q) && q.length > 0 && Array.isArray(sids) && sids.length > 0) {
+          for (let i = 0; i < q.length; i += 1) {
+            const job = q[i];
+            if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
+              job.demandPromoted = true;
+            }
+          }
+        }
+      }
+      const asyncCache = processor && processor.asyncPipelineCache;
+      if (!asyncCache) {
+        return;
+      }
+      // Elevate actively-dispatched compute pipelines (deferred lighting, visibility buffer,
+      // tonemapping) to the same DEMAND/CRITICAL priority as actively-drawn render pipelines
+      // so 3D compute passes never starve behind hundreds of DEMAND material render pipelines.
+      if (typeof asyncCache.promoteOnDraw === 'function') {
+        asyncCache.promoteOnDraw(pipelineId, targetKind);
+      } else if (typeof asyncCache.promote === 'function') {
+        asyncCache.promote(pipelineId, 'critical', targetKind);
+      }
+    };
+
+    TargetProto.executePresentRenderDraw = function executePresentRenderDraw(processor, drawOpName, cmd, isIndexed, indirectBuffer = null) {
+      const ps = processor._presentState;
+      let pass = processor._ensurePresentRenderPass();
+      if (!pass) return;
+      const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
+      const isIndirect = indirectBuffer !== null;
+      const count = isIndirect ? 1 : isIndexed ? cmd.indexCount : cmd.vertexCount;
+      const instanceCount = isIndirect ? 1 : cmd.instanceCount;
+      processor._maybeSpecializeFallbackPipeline(pass, count, instanceCount);
+      const activePipelineId = ps.activePipelineId;
+      const pipeMeta =
+        activePipelineId !== null
+          ? ps.activePipelineMeta !== undefined
+            ? ps.activePipelineMeta
+            : processor._pipelineMeta.get(activePipelineId) || null
+          : null;
+      let activePipeline =
+        activePipelineId !== null
+          ? ps.activePipeline || processor.pipelines.get(activePipelineId) || null
+          : null;
+      if (
+        activePipelineId !== null &&
+        ps.specializedActiveKey === null &&
+        ps.activePassFormats &&
+        (ps.activePipelinePassPending ||
+          ps.activePipelinePassIncompatible ||
+          ps.activePipelinePassFormatsChecked !== ps.activePassFormats)
+      ) {
+        const basePipe = processor.pipelines.get(activePipelineId) || activePipeline || null;
+        if (basePipe) {
+          const compatRes = this._resolvePassCompatibleRenderPipeline(
+            processor,
+            activePipelineId,
+            basePipe,
+            rsExt
+          );
+          ps.activePipelinePassFormatsChecked = ps.activePassFormats;
+          if (compatRes.status === 'pending') {
+            ps.activePipelinePassPending = true;
+            ps.activePipelinePassIncompatible = false;
+            ps.activePipeline = null;
+            this._promotePendingAsyncPipeline(processor, activePipelineId, 'render');
+            processor._pendingAsyncPipelineSkips += 1;
+            return;
+          }
+          if (compatRes.status === 'incompatible' || !compatRes.pipeline) {
+            ps.activePipelinePassPending = false;
+            ps.activePipelinePassIncompatible = true;
+            ps.activePipeline = null;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            return;
+          }
+          ps.activePipelinePassPending = false;
+          ps.activePipelinePassIncompatible = false;
+          const activePassState = processor._activePassState || null;
+          if (
+            compatRes.pipeline !== ps.activePipeline ||
+            (activePassState && activePassState.pipeline !== compatRes.pipeline)
+          ) {
+            try {
+              if (typeof processor._passSetPipeline === 'function') {
+                processor._passSetPipeline(pass, compatRes.pipeline);
+              }
+              ps.activePipeline = compatRes.pipeline;
+              activePipeline = compatRes.pipeline;
+              ps.autoLayoutBoundGroupsMask = 0;
+            } catch (err) {
+              ps.activePipeline = null;
+              processor._recordOpValidationError('SetPipeline', err);
+              return;
+            }
+          }
+        }
+      }
+      if (
+        activePipeline &&
+        activePipeline.destroyed !== true &&
+        ps.specializedActiveKey === null &&
+        processor._activePassState &&
+        processor._activePassState.pipeline !== activePipeline &&
+        typeof processor._passSetPipeline === 'function'
+      ) {
+        try {
+          processor._passSetPipeline(pass, activePipeline);
+          ps.activePipeline = activePipeline;
+        } catch (err) {
+          ps.activePipeline = null;
+          processor._recordOpValidationError('SetPipeline', err);
+          return;
+        }
+      }
+      const requireBoundRenderPipeline = Boolean(
+        (typeof GPUDevice !== 'undefined' && processor.device instanceof GPUDevice) ||
+          this._inCoalescedPresent ||
+          rsExt !== null ||
+          ps.activeRenderPassDesc !== null ||
+          (processor.pipelines && processor.pipelines.size > 0) ||
+          (processor._pipelineMeta && processor._pipelineMeta.size > 0)
+      );
+      if (requireBoundRenderPipeline && activePipelineId === null && ps.specializedActiveKey === null) {
+        this._noPipelineDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(null, true, 0);
+        }
+        return;
+      }
+      if (activePipelineId !== null && !activePipeline && ps.specializedActiveKey === null) {
+        if (ps.activePipelinePassPending || processor.isAsyncPipelinePending(activePipelineId)) {
+          // W103 / #2419 / #663: still compiling; immediately promote actively-drawn render
+          // pipeline to CRITICAL/DEMAND priority (zero-alloc) so it preempts queued compiles.
+          this._promotePendingAsyncPipeline(processor, activePipelineId, 'render');
+          processor._pendingAsyncPipelineSkips += 1;
+          return;
+        }
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        processor._recordOpValidationError(
+          drawOpName,
+          `skipped draw: render pipeline ${activePipelineId} is unavailable`
+        );
+        return;
+      }
+      if (!this._ensureAutoLayoutGroupsBound(processor, pass, false, rsExt, true)) {
+        this._overLimitDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        return;
+      }
+      if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, false, rsExt, true)) {
+        this._bglMismatchDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        return;
+      }
+      if (isIndexed && !isIndirect && processor._activePassState) {
+        const ib = processor._activePassState.indexBuffer;
+        if (ib && ib.valid) {
+          if (!ib.buffer || ib.buffer.destroyed === true) {
+            this._indexBufferValidationSkips += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName}: bound index buffer is destroyed`
+            );
+            return;
+          }
+          if (pipeMeta && pipeMeta.stripIndexFormat && ib.format !== pipeMeta.stripIndexFormat) {
+            this._indexBufferValidationSkips += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName}: stripIndexFormat '${pipeMeta.stripIndexFormat}' does not match bound index buffer format '${ib.format}'`
+            );
+            return;
+          }
+          if (typeof ib.buffer.size === 'number' && Number.isFinite(ib.buffer.size)) {
+            const elemBytes = ib.format === 'uint32' ? 4 : 2;
+            const ibOff = typeof ib.offset === 'number' && ib.offset >= 0 ? ib.offset : 0;
+            const availFromBuf = Math.max(0, ib.buffer.size - ibOff);
+            const effectiveIbSize =
+              typeof ib.size === 'number' && Number.isFinite(ib.size) && ib.size >= 0
+                ? Math.min(ib.size, availFromBuf)
+                : availFromBuf;
+            const requiredIbBytes = (cmd.firstIndex + cmd.indexCount) * elemBytes;
+            if (requiredIbBytes > effectiveIbSize) {
+              this._indexBufferValidationSkips += 1;
+              processor._skippedDrawCount += 1;
+              if (processor._diagnosticsTracker) {
+                processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+              }
+              processor._recordOpValidationError(
+                drawOpName,
+                `skipped ${drawOpName}: index range [${cmd.firstIndex}, ${cmd.firstIndex + cmd.indexCount}) (${requiredIbBytes}B) exceeds bound index buffer size ${effectiveIbSize}B`
+              );
+              return;
+            }
+          }
+        }
+      }
+      if (
+        ps.specializedActiveKey === null &&
+        pipeMeta &&
+        Array.isArray(pipeMeta.vertexSlotMeta) &&
+        pipeMeta.vertexSlotMeta.length > 0 &&
+        processor._activePassState
+      ) {
+        const aps = processor._activePassState;
+        const vSlots = pipeMeta.vertexSlotMeta;
+        const requireBoundVertexSlots = Boolean(
+          this._everSawSetVertexBuffer ||
+            (typeof GPUDevice !== 'undefined' && processor.device instanceof GPUDevice) ||
+            (processor.device && typeof processor.device.pushErrorScope === 'function')
+        );
+        for (let vi = 0; vi < vSlots.length; vi += 1) {
+          const sm = vSlots[vi];
+          if (!sm) continue;
+          const slotIdx = sm.slot;
+          const vbEntry =
+            slotIdx >= 0 && slotIdx < 8
+              ? aps.vertexBuffers[slotIdx]
+              : aps.extraVertexBuffers
+                ? aps.extraVertexBuffers.get(slotIdx)
+                : null;
+          const isDestroyed = Boolean(vbEntry && vbEntry.buffer && vbEntry.buffer.destroyed === true);
+          const isMissing = !vbEntry || !vbEntry.valid || !vbEntry.buffer;
+          if (isDestroyed || (isMissing && requireBoundVertexSlots)) {
+            this._vertexBufferValidationSkips += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName} on pipeline ${activePipelineId}: required vertex buffer slot ${slotIdx} is unbound or destroyed`
+            );
+            return;
+          }
+        }
+      }
+      const syncedPass = this._prepareRenderDrawPassSyncAndAliases(processor);
+      if (syncedPass) pass = syncedPass;
+      const group0Entry =
+        ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
+      if (
+        (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+        (group0Entry && group0Entry.overLimits === true && !group0Entry.bindGroup)
+      ) {
+        this._overLimitDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        return;
+      }
+      const activeBg0 =
+        (ps.activeGroupBindGroups && ps.activeGroupBindGroups[0]) ||
+        (processor._activePassState &&
+          processor._activePassState.bindGroups &&
+          processor._activePassState.bindGroups[0]) ||
+        null;
+      const hasLiveGroup0 = Boolean(
+        (group0Entry && group0Entry.bindGroup) ||
+          (activeBg0 && activeBg0 !== SENTINEL_BOUND_BIND_GROUP && activeBg0.destroyed !== true)
+      );
+      if (pipeMeta && pipeMeta.expectsGroup0 && !hasLiveGroup0) {
+        processor._unboundBindGroupCount += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        processor._recordOpValidationError(
+          drawOpName,
+          `skipped draw on pipeline ${activePipelineId}: expected @group(0) bind group is not bound`
+        );
+        return;
+      }
+      if (
+        requireBoundRenderPipeline &&
+        ps.specializedActiveKey === null &&
+        processor._activePassState &&
+        !processor._activePassState.pipeline
+      ) {
+        this._noPipelineDrawSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        return;
+      }
+      this._flushDeferredRenderBindGroups(processor, pass, rsExt);
+      // Hard pre-draw @group(0) verification: guarantee slot 0 is physically bound on `pass`
+      // before Draw / DrawIndexed / DrawIndirect / DrawIndexedIndirect, or cleanly skip if
+      // the active render pipeline expects @group(0) and no compatible bind group is available.
+      if (processor._activePassState && !processor._activePassState.bindGroups[0]) {
+        const bg0 = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[0] : null;
+        const activePipeForCheck =
+          activePipeline ||
+          (activePipelineId !== null
+            ? ps.activePipeline || (processor.pipelines ? processor.pipelines.get(activePipelineId) || null : null)
+            : null);
+        const bgCodec = resolveBindGroupCodec();
+        const isAutoForCheck = Boolean(
+          bgCodec &&
+            typeof bgCodec.isPipelineAutoLayout === 'function' &&
+            activePipeForCheck &&
+            bgCodec.isPipelineAutoLayout(rsExt, false, activePipelineId, activePipeForCheck)
+        );
+        const plMetaForCheck =
+          !isAutoForCheck && activePipelineId !== null && rsExt
+            ? this._resolveExplicitPipelineLayoutMeta(processor, false, activePipelineId, rsExt)
+            : null;
+        if (
+          bg0 &&
+          bg0 !== SENTINEL_BOUND_BIND_GROUP &&
+          bg0.destroyed !== true &&
+          ps.specializedActiveKey === null
+        ) {
+          let bg0Compat = false;
+          if (isAutoForCheck) {
+            bg0Compat = Boolean(
+              bg0._remappedForPipeline === activePipeForCheck ||
+                bg0._v1DirectForPipeline === activePipeForCheck
+            );
+          } else {
+            bg0Compat = Boolean(!bg0._remappedForPipeline && !bg0._aliasDesc);
+            if (
+              bg0Compat &&
+              plMetaForCheck &&
+              Array.isArray(plMetaForCheck.groupBglIds) &&
+              plMetaForCheck.groupBglIds[0] > 0
+            ) {
+              const g0Id = ps.activeGroupIds ? ps.activeGroupIds[0] : 0;
+              const g0Desc =
+                (ps.activeGroupDescs ? ps.activeGroupDescs[0] : null) ||
+                (rsExt && rsExt.bindGroupDescriptors && g0Id > 0
+                  ? rsExt.bindGroupDescriptors.get(g0Id) || null
+                  : null);
+              const actualBglId = g0Desc && typeof g0Desc.layoutId === 'number' ? g0Desc.layoutId : 0;
+              if (actualBglId > 0 && !areBglEntriesCompatible(rsExt, actualBglId, plMetaForCheck.groupBglIds[0])) {
+                bg0Compat = false;
+              }
+            }
+          }
+          if (bg0Compat) {
+            const isAutoRemapped0 = Boolean(bg0._aliasDesc || bg0._remappedForPipeline);
+            let dyn0 = isAutoRemapped0
+              ? null
+              : ps.activeGroupDynamicOffsets
+                ? ps.activeGroupDynamicOffsets[0]
+                : null;
+            if (!isAutoRemapped0 && dyn0 && dyn0.length > 0) {
+              const g0Id = ps.activeGroupIds ? ps.activeGroupIds[0] : 0;
+              const g0Desc =
+                (ps.activeGroupDescs ? ps.activeGroupDescs[0] : null) ||
+                (rsExt && rsExt.bindGroupDescriptors && g0Id > 0
+                  ? rsExt.bindGroupDescriptors.get(g0Id) || null
+                  : null);
+              if (g0Desc && g0Desc.dynamicSlotMeta) {
+                dyn0 = this._sanitizeDynamicOffsetsForGroup(
+                  processor,
+                  rsExt,
+                  g0Id,
+                  g0Desc,
+                  dyn0,
+                  SKIP_TELEMETRY_SANITIZE_OPTS
+                );
+              }
+            }
+            try {
+              processor._passSetBindGroup(pass, 0, bg0, dyn0);
+              if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
+                rsExt._recordPassBindGroup(pass, 0, bg0, dyn0, 'render');
+              }
+            } catch (err) {
+              processor._recordOpValidationError('SetBindGroup', err);
+            }
+          }
+        }
+        if (
+          !processor._activePassState.bindGroups[0] &&
+          requireBoundRenderPipeline &&
+          ps.specializedActiveKey === null
+        ) {
+          const autoMeta =
+            rsExt && rsExt.renderPipelineAutoLayoutMeta && activePipelineId !== null
+              ? rsExt.renderPipelineAutoLayoutMeta.get(activePipelineId) || null
+              : null;
+          const autoExpectsG0 = Boolean(
+            autoMeta &&
+              autoMeta.expectsGroup0 !== false &&
+              (autoMeta.expectsGroup0 === true ||
+                !Array.isArray(autoMeta.wgslBindings) ||
+                autoMeta.wgslBindings.length > 0 ||
+                (autoMeta._wgslBindingsByGroup instanceof Map &&
+                  Array.isArray(autoMeta._wgslBindingsByGroup.get(0)) &&
+                  autoMeta._wgslBindingsByGroup.get(0).length > 0))
+          );
+          const explicitExpectsG0 = Boolean(
+            plMetaForCheck &&
+              Array.isArray(plMetaForCheck.groupBglIds) &&
+              plMetaForCheck.groupBglIds[0] > 0
+          );
+          const expectsG0 = Boolean(
+            (pipeMeta && pipeMeta.expectsGroup0) || explicitExpectsG0 || autoExpectsG0
+          );
+          if (expectsG0) {
+            processor._unboundBindGroupCount += 1;
+            processor._skippedDrawCount += 1;
+            if (processor._diagnosticsTracker) {
+              processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+            }
+            processor._recordOpValidationError(
+              drawOpName,
+              `skipped ${drawOpName} on pipeline ${activePipelineId}: @group(0) bind group is not bound on active render pass`
+            );
+            return;
+          }
+        }
+      }
+      this._recordDrawPassResourceUsages(
+        processor,
+        populateActiveAliasGroupDescs(ps),
+        this._lastRenderDrawAliasApplied
+      );
+      try {
+        if (isIndirect) {
+          if (isIndexed) {
+            pass.drawIndexedIndirect(indirectBuffer, cmd.offset);
+          } else {
+            pass.drawIndirect(indirectBuffer, cmd.offset);
+          }
+        } else if (isIndexed) {
+          pass.drawIndexed(
+            cmd.indexCount,
+            cmd.instanceCount,
+            cmd.firstIndex,
+            cmd.baseVertex,
+            cmd.firstInstance
+          );
+        } else {
+          pass.draw(cmd.vertexCount, cmd.instanceCount, cmd.firstVertex, cmd.firstInstance);
+        }
+      } catch (err) {
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
+        if (/\b(?:group|bind\s*group)\b/i.test(String(err))) {
+          processor._unboundBindGroupCount += 1;
+        }
+        processor._recordOpValidationError(drawOpName, err);
+        return;
+      }
+      processor._drawCallCount += 1;
+      processor._frameDrawsThisFrame += 1;
+      if (ps) {
+        ps.chunkDrawCount = (ps.chunkDrawCount || 0) + 1;
+      }
+      if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDraw(activePipelineId);
+      if (ps.specializedActiveKey === null && activePipelineId !== null) {
+        this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
+      }
+      if (
+        processor._diagnosticsTracker &&
+        typeof processor._diagnosticsTracker.recordDraw === 'function' &&
+        activePipelineId !== null
+      ) {
+        const g0Id =
+          group0Entry && typeof group0Entry.bindGroupId === 'number' ? group0Entry.bindGroupId : 0;
+        let g0Flags =
+          g0Id > 0 && typeof processor._diagnosticsTracker.getBindGroupFlags === 'function'
+            ? processor._diagnosticsTracker.getBindGroupFlags(g0Id) || 0
+            : 0;
+        if (group0Entry && group0Entry.bindGroup) {
+          if (group0Entry.bindGroup._hasDummyBindings) g0Flags |= 1;
+          if (group0Entry.bindGroup._hasZeroPadCbv) g0Flags |= 2;
+        }
+        processor._diagnosticsTracker.recordDraw(activePipelineId, false, g0Flags);
+      }
+      const isClearPipe = Boolean(pipeMeta && pipeMeta.isClear === true);
+      if (pipeMeta && pipeMeta.isRealPack && ps.specializedActiveKey === null) {
+        processor._realPackDrawCount += 1;
+        processor._frameRealPackDrawsThisFrame += 1;
+      } else if (
+        (pipeMeta && (pipeMeta.isFallback || pipeMeta.usesFallbackShader)) ||
+        ps.specializedActiveKey !== null
+      ) {
+        processor._fallbackDrawCount += 1;
+        processor._frameFallbackDrawsThisFrame += 1;
+      }
+      if (!isClearPipe) {
+        processor._frameNonClearDrawsThisFrame += 1;
+      }
+    };
+
+    TargetProto._noteSampleTypeHintsForActivePass = function _noteSampleTypeHintsForActivePass(processor, isCompute, pipelineId, rsExt) {
+      if (!rsExt || pipelineId === null || pipelineId === undefined) return;
+      const hints =
+        rsExt.sampleTypeHints ||
+        (typeof rsExt.getSampleTypeHints === 'function' ? rsExt.getSampleTypeHints() : null);
+      if (!hints || typeof hints.noteFromBindGroup !== 'function' || hints.size >= hints.maxHints) {
+        return;
+      }
+      const ps = processor._presentState;
+      if (!ps) return;
+      const bgs = ps.activeGroupBindGroups;
+      const rawDescs = ps.activeGroupDescs;
+      const activeIds = ps.activeGroupIds;
+      const passBgs = processor._activePassState ? processor._activePassState.bindGroups : null;
+      if (!bgs && !rawDescs && !passBgs) return;
+      const autoMask = ps.autoLayoutBoundGroupsMask || 0;
+      const descMap = rsExt.bindGroupDescriptors || null;
+
+      // Zero-alloc hot-path fast scan: exit immediately when no active group has sampleTypeDummies.
+      let anyDummies = false;
+      for (let g = 0; g < 4; g += 1) {
+        const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
+        if (!bg && (autoMask & (1 << g)) !== 0) continue;
+        if (bg && bg._remappedForPipeline) {
+          if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
+            anyDummies = true;
+            break;
+          }
+          continue;
+        }
+        if (bg) {
+          if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
+            anyDummies = true;
+            break;
+          }
+          if (
+            bg._aliasDesc &&
+            bg._aliasDesc.sampleTypeDummies &&
+            bg._aliasDesc.sampleTypeDummies.length > 0
+          ) {
+            anyDummies = true;
+            break;
+          }
+        }
+        const desc =
+          (rawDescs && rawDescs[g]) ||
+          (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
+        if (desc && desc.sampleTypeDummies && desc.sampleTypeDummies.length > 0) {
+          anyDummies = true;
+          break;
+        }
+      }
+      if (!anyDummies) return;
+
+      const stageInfo = this._scratchSampleTypeStageInfo;
+      const shaderModules = processor.shaderModules || null;
+      const diagTracker = processor._diagnosticsTracker || null;
+      if (isCompute) {
+        let csHash = null;
+        let csShift = 0;
+        const cMeta = rsExt.computePipelineMeta ? rsExt.computePipelineMeta.get(pipelineId) || null : null;
+        if (cMeta) {
+          if (cMeta.csHash) csHash = cMeta.csHash;
+          if (typeof cMeta.csGroup0Shift === 'number' && cMeta.csGroup0Shift > 0) {
+            csShift = cMeta.csGroup0Shift;
+          } else if (typeof cMeta.group0Shift === 'number' && cMeta.group0Shift > 0) {
+            csShift = cMeta.group0Shift;
+          }
+          if ((!csHash || csShift === 0) && cMeta.csId && shaderModules) {
+            const csMod = shaderModules.get(cMeta.csId) || null;
+            if (csMod) {
+              if (!csHash) csHash = csMod.resolvedHash || csMod.requestedHash || csMod.hashHex || null;
+              if (csShift === 0) {
+                const s = csMod.group0Shift || csMod.group0_binding_shift || 0;
+                if (typeof s === 'number' && s > 0) csShift = s;
+              }
+            }
+          }
+        }
+        if (!csHash && diagTracker && diagTracker._computePipelines) {
+          const diagRec = diagTracker._computePipelines.get(pipelineId) || null;
+          if (diagRec && diagRec.csHash) csHash = diagRec.csHash;
+        }
+        if (!csHash) return;
+        stageInfo.isCompute = true;
+        stageInfo.csHash = csHash;
+        stageInfo.csGroup0Shift = csShift;
+        stageInfo.vsHash = null;
+        stageInfo.fsHash = null;
+        stageInfo.vsGroup0Shift = 0;
+        stageInfo.fsGroup0Shift = 0;
+      } else {
+        let vsHash = null;
+        let fsHash = null;
+        let vsShift = 0;
+        let fsShift = 0;
+        const pMeta = processor._pipelineMeta ? processor._pipelineMeta.get(pipelineId) || null : null;
+        if (pMeta) {
+          if (pMeta.vsHash) vsHash = pMeta.vsHash;
+          if (pMeta.fsHash) fsHash = pMeta.fsHash;
+          if (typeof pMeta.vsGroup0Shift === 'number' && pMeta.vsGroup0Shift > 0) vsShift = pMeta.vsGroup0Shift;
+          if (typeof pMeta.fsGroup0Shift === 'number' && pMeta.fsGroup0Shift > 0) fsShift = pMeta.fsGroup0Shift;
+          if (shaderModules) {
+            if ((!vsHash || vsShift === 0) && pMeta.vsShaderId) {
+              const vsMod = shaderModules.get(pMeta.vsShaderId) || null;
+              if (vsMod) {
+                if (!vsHash) vsHash = vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex || null;
+                if (vsShift === 0) {
+                  const s = vsMod.group0Shift || vsMod.group0_binding_shift || 0;
+                  if (typeof s === 'number' && s > 0) vsShift = s;
+                }
+              }
+            }
+            if ((!fsHash || fsShift === 0) && pMeta.fsShaderId) {
+              const fsMod = shaderModules.get(pMeta.fsShaderId) || null;
+              if (fsMod) {
+                if (!fsHash) fsHash = fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex || null;
+                if (fsShift === 0) {
+                  const s = fsMod.group0Shift || fsMod.group0_binding_shift || 0;
+                  if (typeof s === 'number' && s > 0) fsShift = s;
+                }
+              }
+            }
+          }
+        }
+        if ((!vsHash || !fsHash) && diagTracker && diagTracker._renderPipelines) {
+          const diagRec = diagTracker._renderPipelines.get(pipelineId) || null;
+          if (diagRec) {
+            if (!vsHash && diagRec.vsHash) vsHash = diagRec.vsHash;
+            if (!fsHash && diagRec.fsHash) fsHash = diagRec.fsHash;
+          }
+        }
+        if (!vsHash && !fsHash) return;
+        stageInfo.isCompute = false;
+        stageInfo.csHash = null;
+        stageInfo.csGroup0Shift = 0;
+        stageInfo.vsHash = vsHash;
+        stageInfo.fsHash = fsHash;
+        stageInfo.vsGroup0Shift = vsShift;
+        stageInfo.fsGroup0Shift = fsShift;
+      }
+
+      for (let g = 0; g < 4; g += 1) {
+        const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
+        if (!bg && (autoMask & (1 << g)) !== 0) continue;
+        let dummies = null;
+        if (bg && bg._remappedForPipeline) {
+          dummies = bg._sampleTypeDummies || null;
+        } else if (bg && bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
+          dummies = bg._sampleTypeDummies;
+        } else if (
+          bg &&
+          bg._aliasDesc &&
+          bg._aliasDesc.sampleTypeDummies &&
+          bg._aliasDesc.sampleTypeDummies.length > 0
+        ) {
+          dummies = bg._aliasDesc.sampleTypeDummies;
+        } else {
+          const desc =
+            (rawDescs && rawDescs[g]) ||
+            (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
+          dummies = desc ? desc.sampleTypeDummies || null : null;
+        }
+        if (dummies && dummies.length > 0) {
+          hints.noteFromBindGroup(dummies, g, stageInfo);
+        }
+      }
+    };
+
+    TargetProto.ensurePresentFrameDrawSummary = function ensurePresentFrameDrawSummary(processor) {
+      const ps = processor._presentState;
+      if (ps.cachedFrameSummary !== null) {
+        return ps.cachedFrameSummary;
+      }
+      let rawSummary = null;
+      if (processor.drawExecutor && typeof processor.drawExecutor.getFrameDrawSummary === 'function') {
+        try {
+          rawSummary = processor.drawExecutor.getFrameDrawSummary(processor._frameDrawSummaryOpts);
+        } catch (_) {
+          rawSummary = processor.drawExecutor.getFrameDrawSummary();
+        }
+      }
+      const summary = processor._frameSummaryScratch;
+      if (rawSummary && typeof rawSummary === 'object') {
+        summary.hasNonClearDraw =
+          Boolean(rawSummary.hasNonClearDraw === true) ||
+          processor._frameNonClearDrawsThisFrame > 0;
+        summary.realPackDrawsThisFrame =
+          toNonNegativeInt(rawSummary.realPackDrawsThisFrame, 0) +
+          processor._frameRealPackDrawsThisFrame;
+        summary.fallbackDrawsThisFrame =
+          toNonNegativeInt(rawSummary.fallbackDrawsThisFrame, 0) +
+          processor._frameFallbackDrawsThisFrame;
+        summary.drawsThisFrame =
+          toNonNegativeInt(rawSummary.drawsThisFrame, 0) + processor._frameDrawsThisFrame;
+      } else {
+        summary.hasNonClearDraw = processor._frameNonClearDrawsThisFrame > 0;
+        summary.realPackDrawsThisFrame = processor._frameRealPackDrawsThisFrame;
+        summary.fallbackDrawsThisFrame = processor._frameFallbackDrawsThisFrame;
+        summary.drawsThisFrame = processor._frameDrawsThisFrame;
+      }
+      ps.cachedFrameSummary = summary;
+      return summary;
+    };
+  }
+
+  const api = {
+    installWgpuPassDrawOps,
+  };
+
+  if (root && typeof root === 'object') {
+    root.PlayGta6WgpuPassDrawOps = api;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
