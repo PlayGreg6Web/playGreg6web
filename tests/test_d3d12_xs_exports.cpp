@@ -37,6 +37,7 @@
 #include "gpu/stage_reflection.h"
 #include "gpu/texture_budget.h"
 #include "gpu/gpu_va_watch.h"
+#include "gpu/indirect_skip_table.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "os/guest_window.h"
@@ -11251,6 +11252,8 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
     const uint64_t other0 = dg::work_total(dg::Work::IndirectOtherSkipped);
     const uint64_t vi0 = dg::work_total(dg::Work::IndirectVertexIndexArgsSkipped);
     const uint64_t rv0 = dg::work_total(dg::Work::IndirectRootViewArgsSkipped);
+    playgta6::gpu::IndirectSkipTable& skips = playgta6::gpu::indirect_skip_table();
+    skips.reset();
 
     CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(scene.pso)})) == 0);
     // Mesh signature with a regular (non-mesh) graphics PSO -> IndirectMeshSkipped.
@@ -11284,6 +11287,36 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
     CHECK(counter(dev, xb::Counter::IndirectVertexIndexArgsSkipped) == 1);
     CHECK(counter(dev, xb::Counter::IndirectRootViewArgsSkipped) == 1);
     CHECK(counter(dev, xb::Counter::IndirectZeroCount) == 1);
+
+    // #2419: the same seven skips by their precise reason, each sampled with its call's arguments.
+    {
+        using R = playgta6::gpu::IndirectSkipReason;
+        CHECK(skips.skipped() == 7);
+        CHECK(skips.count(R::MeshNoPipeline) == 1);
+        CHECK(skips.count(R::Type105NoPipeline) == 2);
+        CHECK(skips.count(R::NullSignature) == 1);
+        CHECK(skips.count(R::ArgsMisaligned) == 1);
+        CHECK(skips.count(R::SigVertexIndexViewArg) == 1);
+        CHECK(skips.count(R::SigRootViewArg) == 1);
+        const std::vector<playgta6::gpu::IndirectSkipSample> samples = skips.samples();
+        CHECK(samples.size() == 7);
+        bool misaligned_seen = false;
+        for (const playgta6::gpu::IndirectSkipSample& s : samples) {
+            if (s.reason == R::ArgsMisaligned) {
+                misaligned_seen = true;
+                CHECK(s.kind == playgta6::gpu::IndirectSkipKind::Draw);
+                CHECK(s.signature_type == dg::CommandSignature::kIndirectArgDraw && s.stride == 16);
+                CHECK(s.args_buffer != 0 && s.args_offset == 2 && s.max_count == 1 && s.count_buffer == 0);
+            }
+        }
+        CHECK(misaligned_seen);
+        const std::string json = skips.json();
+        CHECK(json.find("\"skipped\":7") != std::string::npos);
+        CHECK(json.find("\"reasons\":{\"type105_no_pipeline\":2,") != std::string::npos);
+        CHECK(json.find("\"reason\":\"args_misaligned\",\"kind\":\"draw\"") != std::string::npos);
+        skips.reset();
+        CHECK(skips.skipped() == 0 && skips.samples().empty());
+    }
 
     // 2. Pipeline stream parsing: empty AS subobject (D3DX12_MESH_SHADER_PIPELINE_STATE_DESC style)
     // must NOT set amplification=true, while a populated AS subobject still does.

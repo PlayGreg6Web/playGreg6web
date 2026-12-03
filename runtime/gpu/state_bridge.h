@@ -56,6 +56,7 @@
 #include "gpu/depth_twin.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
+#include "gpu/indirect_skip_table.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ring_span_guard.h"
 #include "gpu/ro_pack_bridge.h"
@@ -1823,8 +1824,10 @@ public:
                               uint32_t start_index_location, int32_t base_vertex_location,
                               uint32_t start_instance_location);
     void Dispatch(uint32_t thread_group_count_x, uint32_t thread_group_count_y, uint32_t thread_group_count_z);
-    // G66: ExecuteIndirect (see IndirectExecution). False when skipped (counted in stats().indirect_skipped).
+    // G66: ExecuteIndirect (see IndirectExecution). False when skipped (counted in stats().indirect_skipped;
+    // the reason in last_indirect_skip()).
     bool ExecuteIndirect(const IndirectExecution& execution);
+    IndirectSkipReason last_indirect_skip() const noexcept { return last_indirect_skip_; }
     // G66: DispatchMesh with the bound mesh pipeline state (x-dimension groups only: y and z must
     // be 1). False when skipped (counted in stats().mesh_skipped).
     bool DispatchMesh(uint32_t thread_group_count_x, uint32_t thread_group_count_y, uint32_t thread_group_count_z);
@@ -2328,6 +2331,7 @@ private:
 
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};
+    IndirectSkipReason last_indirect_skip_ = IndirectSkipReason::None;
     const std::string* last_unresolved_detail_ = nullptr;
     uint32_t last_unresolved_reason_mask_ = 0;
 };

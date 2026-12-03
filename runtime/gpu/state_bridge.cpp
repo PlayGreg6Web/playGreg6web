@@ -9520,32 +9520,35 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
 }
 
 bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
+    last_indirect_skip_ = IndirectSkipReason::None;
     if (!writable()) {
+        last_indirect_skip_ = IndirectSkipReason::BridgeNotWritable;
         return false;
     }
     const uint32_t record = e.kind == IndirectKind::DrawIndexed                                        ? 20u
                             : e.kind == IndirectKind::Dispatch || e.kind == IndirectKind::DispatchMesh ? 12u
                                                                                                        : 16u;
     const uint32_t out_record = indirect_output_bytes(e.kind);
-    const auto skip = [&] {
+    const auto skip = [&](IndirectSkipReason reason) {
+        last_indirect_skip_ = reason;
         ++stats_.indirect_skipped;
         diagnostics_ |= BridgeDiag::DrawSkipped;
         return false;
     };
     const bool constants = e.constant_count != 0;
     if (constants && (e.constant_count > kMaxIndirectRootConstants || e.kind == IndirectKind::DispatchMesh)) {
-        return skip();  // mesh dispatches keep their single-argument form
+        return skip(IndirectSkipReason::BridgeBadConstants);  // mesh dispatches keep their single-argument form
     }
     for (uint32_t j = 0; j < e.constant_count && j < kMaxIndirectRootConstants; ++j) {
         const IndirectRootConstant& c = e.constants[j];
         if (c.root_parameter >= d3d::kMaxRootParameters || c.num_words == 0 || c.dest_word >= 64u ||
             c.num_words > 64u - c.dest_word || c.record_word + c.num_words > e.work_word) {
-            return skip();
+            return skip(IndirectSkipReason::BridgeBadConstants);
         }
     }
     if (e.args_buffer == 0 || e.stride < e.work_word * 4u + record || e.stride % 4u != 0 || e.args_offset % 4u != 0 ||
         e.count_offset % 4u != 0 || e.args_offset / 4u > 0xFFFFFFFFull || e.count_offset / 4u > 0xFFFFFFFFull) {
-        return skip();
+        return skip(IndirectSkipReason::BridgeBadArgs);
     }
     if (e.max_count == 0) {
         ++stats_.indirect_executions;
@@ -9555,26 +9558,28 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (constants) {
         count = std::min(count, indirect_constants_max_commands(e.constant_count));
         if (indirect_constants_chunk_bytes(e.constant_count, count) > device_.options().root_constant_ring_bytes) {
-            return skip();
+            return skip(IndirectSkipReason::BridgeConstantsTooLarge);
         }
     }
     if (e.kind == IndirectKind::DispatchMesh) {
         if (mesh_pso_ == nullptr || mesh_max_groups(mesh_pso_->output_) == 0) {
             ++stats_.mesh_skipped;
-            return skip();
+            return skip(IndirectSkipReason::BridgeMeshNoPipeline);
         }
         device_.ensure_mesh_pipeline_materialized(mesh_pso_);
         if (mesh_pso_->stage_ == nullptr || mesh_pso_->stage_->pipeline_id_ == 0) {
             ++stats_.mesh_skipped;
-            return skip();
+            return skip(IndirectSkipReason::BridgeMeshNotMaterialized);
         }
     } else if (e.kind == IndirectKind::Dispatch) {
         if (compute_pso_ == nullptr || compute_pso_->pipeline_id_ == 0) {
             diagnostics_ |= BridgeDiag::NoComputePipeline;
-            return skip();
+            return skip(IndirectSkipReason::BridgeNoComputePipeline);
         }
-    } else if (graphics_pso_ == nullptr || (e.kind == IndirectKind::DrawIndexed && index_buffer_.buffer_id == 0)) {
-        return skip();
+    } else if (graphics_pso_ == nullptr) {
+        return skip(IndirectSkipReason::BridgeNoGraphicsPipeline);
+    } else if (e.kind == IndirectKind::DrawIndexed && index_buffer_.buffer_id == 0) {
+        return skip(IndirectSkipReason::BridgeNoIndexBuffer);
     }
     stats_.indirect_truncated += e.max_count - count;
     uint32_t ring = 0;
@@ -9582,7 +9587,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     uint32_t constants_chunk = 0;
     uint32_t constants_window = 0;
     if (constants && !emit_indirect_constants(e, count, &constants_chunk, &constants_window)) {
-        return skip();
+        return skip(IndirectSkipReason::BridgeConstantsEmitFailed);
     }
     const bool rect_list_expand = e.kind == IndirectKind::Draw && is_rect_list_expanded_draw();
     emit_indirect_clamp(e, count, &ring, &base, rect_list_expand);
@@ -9592,12 +9597,12 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             const uint64_t at = uint64_t{base} + uint64_t{i} * out_record;
             if (!prepare_mesh_stage()) {
                 ++stats_.mesh_skipped;
-                return skip();
+                return skip(IndirectSkipReason::BridgeMeshPrepareFailed);
             }
             encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at);
             if (!prepare_mesh_draw()) {
                 ++stats_.mesh_skipped;
-                return skip();
+                return skip(IndirectSkipReason::BridgeMeshPrepareFailed);
             }
             encoder_.indirect(GpuOpcode::DrawIndirect, ring, at + 12u);
             ++stats_.mesh_dispatches;
@@ -9611,16 +9616,19 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                                                                        : d3d::BindPoint::Graphics;
     std::vector<StorageRedirect> active_redirects;
     ComputePipelineState* prepared_compute_state = nullptr;
+    IndirectSkipReason prepare_failure = IndirectSkipReason::None;
     // Readies the pipeline and bindings for the next command (once for the whole execution unless
     // the commands bind different root constants).
     const auto prepare = [&]() -> bool {
         if (e.kind == IndirectKind::Dispatch) {
             prepared_compute_state = prepare_compute_dispatch();
             if (prepared_compute_state == nullptr) {
+                prepare_failure = IndirectSkipReason::BridgeComputePrepareFailed;
                 return false;
             }
             if (drop_null_storage_dispatch(prepared_compute_state->pipeline_id_)) {
                 pending_st_spill_active_ = false;
+                prepare_failure = IndirectSkipReason::BridgeNullStorage;
                 return false;
             }
             // #482: storage bindings redirected to an intermediate texture (format conversion,
@@ -9641,6 +9649,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             return true;
         }
         if (!prepare_render_draw()) {
+            prepare_failure = IndirectSkipReason::BridgeRenderPrepareFailed;
             return false;
         }
         apply_input_assembler(e.kind == IndirectKind::DrawIndexed);
@@ -9699,7 +9708,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     }
     if (!constants) {
         if (!prepare()) {
-            return skip();
+            return skip(prepare_failure);
         }
         for (uint32_t i = 0; i < count; ++i) {
             encoder_.indirect(opcode, ring, uint64_t{base} + uint64_t{i} * out_record);
@@ -9728,7 +9737,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             overrides[e.constants[j].root_parameter] = {};
         }
         if (!ok) {
-            return skip();
+            return skip(prepare_failure);
         }
         ++stats_.indirect_constant_executions;
         stats_.indirect_constant_commands += count;

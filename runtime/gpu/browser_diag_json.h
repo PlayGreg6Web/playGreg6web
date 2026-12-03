@@ -10,6 +10,7 @@
 //   - "binding_fallbacks": total + bounded top entries + phases + PR #2754 unresolved_reasons
 //   - "gpu_drop_table": bounded top skipped shader hashes / reasons + phases
 //   - "bridge_stats": ro_pack / st_spill pool telemetry + rect_list_expanded counters
+//   - "indirect_skips": ExecuteIndirect skips by reason with first samples (#2419)
 //
 // Pure-input overloads accept explicit snapshot structs so unit tests can exercise every field,
 // escaping rule, bounding cap, and edge case deterministically without a live D3D12 device.
@@ -104,6 +105,8 @@ struct BrowserGpuDiagSnapshot {
     BindingFallbacksSnapshot binding_fallbacks{};
     GpuDropTableSnapshot gpu_drop_table{};
     BrowserBridgeDiagSnapshot bridge_stats{};
+    // IndirectSkipTable::json() (gpu/indirect_skip_table.h), emitted as "indirect_skips" when set.
+    std::string indirect_skips_json;
 };
 
 // Captures a bounded snapshot from an explicit BindingFallbackTable / DropTable instance.

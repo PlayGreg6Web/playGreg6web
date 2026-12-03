@@ -53,6 +53,8 @@ _GPU_SECTION_KEYS: frozenset[str] = frozenset(
         "layoutOverLimit",
         "shader_module_lru",
         "shaderModuleLru",
+        "indirect_skips",
+        "indirectSkips",
     }
 )
 
@@ -1199,6 +1201,56 @@ def _summarize_rect_list(raw: Any) -> dict[str, Any] | None:
     return out if valid_seen else None
 
 
+MAX_INDIRECT_SKIP_SAMPLES = 16
+_INDIRECT_SKIP_SAMPLE_INTS = (
+    "sig_type",
+    "sig_args",
+    "stride",
+    "constants",
+    "args_buffer",
+    "args_offset",
+    "count_buffer",
+    "count_offset",
+    "max_count",
+)
+
+
+def _summarize_indirect_skips(raw: Any) -> dict[str, Any] | None:
+    """ExecuteIndirect skips by reason (runtime/gpu/indirect_skip_table.h), #2419."""
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    out: dict[str, Any] = {"skipped": _coerce_non_neg_int(raw.get("skipped")) or 0}
+    for key in ("commands", "truncated_executions", "truncated_commands"):
+        out[key] = _coerce_non_neg_int(raw.get(key)) or 0
+    for key in ("executed", "skipped_by_kind", "reasons"):
+        counts = _sanitize_reason_counts(raw.get(key), max_keys=48)
+        if counts:
+            out[key] = counts
+    samples: list[dict[str, Any]] = []
+    raw_samples = raw.get("samples")
+    if isinstance(raw_samples, list):
+        for entry in raw_samples:
+            if len(samples) >= MAX_INDIRECT_SKIP_SAMPLES:
+                break
+            if not isinstance(entry, Mapping):
+                continue
+            row: dict[str, Any] = {
+                "reason": _sanitize_inline(entry.get("reason"), max_len=64),
+                "kind": _sanitize_inline(entry.get("kind"), max_len=32),
+            }
+            for key in _INDIRECT_SKIP_SAMPLE_INTS:
+                row[key] = _coerce_non_neg_int(entry.get(key)) or 0
+            pipeline = _sanitize_inline(entry.get("pipeline"), max_len=24)
+            if pipeline:
+                row["pipeline"] = pipeline
+            samples.append(row)
+    if samples:
+        out["samples"] = samples
+    if out["skipped"] == 0 and "executed" not in out and "reasons" not in out:
+        return None
+    return out
+
+
 def _summarize_layout_over_limit(raw: Any) -> dict[str, Any] | None:
     items: list[Any] | None = None
     explicit_rows: int | None = None
@@ -1957,6 +2009,12 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
     if shader_module_lru is not None:
         summary["shader_module_lru"] = shader_module_lru
 
+    indirect_skips = _summarize_indirect_skips(
+        _pick_section_value(raw, gpu_fallbacks, ("indirect_skips", "indirectSkips"))
+    )
+    if indirect_skips is not None:
+        summary["indirect_skips"] = indirect_skips
+
     worker_error = detect_worker_error(payload)
     if worker_error is not None:
         summary["worker_error"] = worker_error
@@ -2336,6 +2394,27 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
         if reasons_str:
             rl_parts.append(f"reasons={reasons_str}")
         body.append(f"  rect_list: {', '.join(rl_parts)}")
+
+    isk = summary.get("indirect_skips")
+    if isinstance(isk, Mapping) and isk:
+        isk_parts = [
+            f"skipped={_coerce_non_neg_int(isk.get('skipped')) or 0}",
+            f"commands={_coerce_non_neg_int(isk.get('commands')) or 0}",
+            f"truncated={_coerce_non_neg_int(isk.get('truncated_executions')) or 0}"
+            f"/{_coerce_non_neg_int(isk.get('truncated_commands')) or 0}",
+        ]
+        for label, key in (("executed", "executed"), ("by_kind", "skipped_by_kind"), ("reasons", "reasons")):
+            rendered = _fmt_reason_map(isk.get(key))
+            if rendered:
+                isk_parts.append(f"{label}={rendered}")
+        body.append(f"  indirect_skips: {', '.join(isk_parts)}")
+        for row in (isk.get("samples") or [])[:8]:
+            if isinstance(row, Mapping):
+                body.append(
+                    "    indirect_skip_sample: "
+                    + ", ".join(f"{k}={row.get(k)}" for k in ("reason", "kind", *_INDIRECT_SKIP_SAMPLE_INTS, "pipeline")
+                                if row.get(k) is not None)
+                )
 
     lol = summary.get("layout_over_limit")
     if isinstance(lol, Mapping) and lol:

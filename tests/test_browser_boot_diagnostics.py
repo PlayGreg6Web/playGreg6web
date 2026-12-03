@@ -973,6 +973,34 @@ class TestNativeParityGpuDiagnostics(unittest.TestCase):
         self.assertIn("fragment uniform_buffers 17/12 (+5, layout, vs=0x0000000000001001/fs=0x0000000000001002)", digest)
         self.assertIn("shader_module_lru: live=310/512 (peak 490, pinned=12), evictions=44, rematerializations=6", digest)
 
+    def test_indirect_skips_section_summarized_and_digested(self) -> None:
+        raw = {
+            "indirect_skips": {
+                "skipped": 12,
+                "executed": {"draw": 3, "draw_indexed": 0, "dispatch": 40, "dispatch_mesh": 0},
+                "commands": 43,
+                "truncated_executions": 1,
+                "truncated_commands": 7,
+                "skipped_by_kind": {"none": 2, "dispatch": 10},
+                "reasons": {"bridge_null_storage": 10, "null_signature": 2},
+                "samples": [
+                    {"reason": "bridge_null_storage", "kind": "dispatch", "sig_type": 2, "sig_args": 1,
+                     "stride": 12, "constants": 0, "args_buffer": 77, "args_offset": 64, "count_buffer": 78,
+                     "count_offset": 0, "max_count": 1, "pipeline": "0x00000000000000aa"},
+                ],
+            }
+        }
+        summary = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": raw})
+        isk = summary["indirect_skips"]
+        self.assertEqual(isk["skipped"], 12)
+        self.assertEqual(isk["reasons"], {"bridge_null_storage": 10, "null_signature": 2})
+        self.assertEqual(isk["executed"], {"dispatch": 40, "draw": 3})
+        self.assertEqual(isk["samples"][0]["args_buffer"], 77)
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("indirect_skips: skipped=12, commands=43, truncated=1/7", digest)
+        self.assertIn("reasons={bridge_null_storage=10, null_signature=2}", digest)
+        self.assertIn("indirect_skip_sample: reason=bridge_null_storage, kind=dispatch, sig_type=2", digest)
+
     def test_extracts_gpu_sections_from_native_report_and_worker_gpu_siblings(self) -> None:
         # Native boot-report.json shape + browser bootState.gpu.shaderModuleLru
         payload = {

@@ -155,6 +155,7 @@
 #include "gpu/binding_fallbacks.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/drop_table.h"
+#include "gpu/indirect_skip_table.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm_host.h"
 #include "gpu/gpu_time.h"
@@ -3054,6 +3055,8 @@ int main(int argc, char** argv) {
             o.append(dg::gpu_time_table().json());
             o.append(",\n  \"gpu_drop_table\": ");
             o.append(dg::drop_table().detail_json());
+            o.append(",\n  \"indirect_skips\": ");
+            o.append(gpu::indirect_skip_table().json());
             o.append(",\n  \"binding_fallbacks\": ");
             o.append(dg::binding_fallback_table().detail_json());
             {

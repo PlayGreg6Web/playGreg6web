@@ -99,6 +99,7 @@ add_library(playgta6_core STATIC
     gpu/stage_reflection.cpp
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
+    gpu/indirect_skip_table.cpp
     gpu/binding_fallbacks.cpp
     gpu/browser_diag_json.cpp
     gpu/rt_arena.cpp
