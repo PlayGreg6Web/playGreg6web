@@ -1978,6 +1978,25 @@
       }
     }
 
+    _notePendingUploadOp(host) {
+      if (!host) return;
+      const next = (host._pendingUploadOpCount || 0) + 1;
+      host._pendingUploadOpCount = next;
+      const maxOps =
+        typeof host._maxPendingUploadOps === 'number'
+          ? host._maxPendingUploadOps
+          : 256;
+      if (
+        maxOps > 0 &&
+        next >= maxOps &&
+        host._pendingEncoder &&
+        host._hasPendingUploadCommands &&
+        typeof host._flushPendingUploads === 'function'
+      ) {
+        host._flushPendingUploads(true);
+      }
+    }
+
     /**
      * Flush `host._pendingEncoder`, unmapping staged uploads via `stagingPool.prepareSubmit()`,
      * submitting the encoder, draining deferred destroys, and optionally retiring staging slabs.
@@ -2004,6 +2023,7 @@
       host._hasPendingUploadCommands = false;
       host._hasPendingGpuDetile = false;
       host._hasPendingBatchedCopyOrClear = false;
+      host._pendingUploadOpCount = 0;
       this.clearPendingEncoderTextureWrites(encoder);
       const tpExt =
         typeof host._getTexturePacketsExtension === 'function'
@@ -2089,6 +2109,7 @@
               host.stagingPool.stageBufferUpload(encoder, buffer, dstOffset, bytes, this._stageOutScratch);
               this._stageOutScratch.buffer = null;
               host._hasPendingUploadCommands = true;
+              this._notePendingUploadOp(host);
               return;
             } catch (err) {
               this._stageOutScratch.buffer = null;
@@ -2256,6 +2277,7 @@
               this._stageOutScratch.buffer = null;
               host._hasPendingUploadCommands = true;
               this.recordPendingEncoderTextureWrite(encoder, texture);
+              this._notePendingUploadOp(host);
               return;
             } catch (err) {
               this._stageOutScratch.buffer = null;
@@ -3146,6 +3168,7 @@
               host._hasPendingUploadCommands = true;
               host._hasPendingBatchedCopyOrClear = true;
               this.recordPendingEncoderCopyOrClearTexture(encoder, texture);
+              this._notePendingUploadOp(host);
               host._clearTextureStats.cleared += 1;
               host._clearTextureStats.renderPassClears += 1;
               host._clearTextureStats.batchedClears = (host._clearTextureStats.batchedClears || 0) + 1;
@@ -3227,6 +3250,7 @@
                 host._hasPendingUploadCommands = true;
                 host._hasPendingBatchedCopyOrClear = true;
                 this.recordPendingEncoderCopyOrClearTexture(encoder, texture);
+                this._notePendingUploadOp(host);
                 host._clearTextureStats.cleared += 1;
                 host._clearTextureStats.copyClears += 1;
                 host._clearTextureStats.batchedClears = (host._clearTextureStats.batchedClears || 0) + 1;

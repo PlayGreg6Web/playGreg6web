@@ -364,3 +364,63 @@ test('Coalesced intermediate present also splits heavy compute frames into bound
   assert.equal(proc._passDispatch.getGuardStats().midFrameSubmitChunks, 2);
   proc.destroy();
 });
+
+test('Heavy pending upload/detile encoder flushes as its own submit before 3D passes start', () => {
+  const gpu = createStrictMockGpu();
+  const proc = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    useAsyncPipelines: false,
+  });
+  installRenderStatePackets(proc);
+
+  proc.executeCommandBuffer(concat(buildComputeSetup(), packet(OPCODES.BEGIN_FRAME)));
+
+  // Simulate in-frame pre-pass GPU detile work accumulated on _pendingEncoder before Present.
+  const pendingEnc = proc._ensurePendingEncoder();
+  assert.ok(pendingEnc);
+  proc._hasPendingUploadCommands = true;
+  proc._hasPendingGpuDetile = true;
+  proc._pendingUploadOpCount = 5;
+
+  proc.executeCommandBuffer(
+    concat(
+      u32Packet(OPCODES.SET_COMPUTE_PIPELINE, [22]),
+      u32Packet(OPCODES.SET_BIND_GROUP2, [0, 23, 0, 0]),
+      u32Packet(OPCODES.DISPATCH_COMPUTE, [7, 1, 1]),
+      packet(OPCODES.PRESENT)
+    )
+  );
+
+  assert.deepEqual(gpu.validationErrors, [], `unexpected GPU errors: ${gpu.validationErrors.join('; ')}`);
+  assert.equal(gpu.dispatches.length, 1);
+  assert.equal(gpu.submits.length, 2, 'heavy detile pendingEncoder must submit separately before frame passes');
+  assert.equal(proc._passDispatch.getGuardStats().midFrameSubmitChunks, 1);
+  assert.equal(proc._pendingUploadOpCount, 0);
+  proc.destroy();
+});
+
+test('Staging helper proactively flushes pendingEncoder after _maxPendingUploadOps staged writes', () => {
+  const gpu = createStrictMockGpu();
+  const proc = new WgpuCommandProcessor(gpu.device, gpu.ctx, {
+    format: 'bgra8unorm',
+    enableShaderFallback: false,
+    useAsyncPipelines: false,
+  });
+  proc._maxPendingUploadOps = 4;
+  let flushes = 0;
+  const origFlush = proc._flushPendingUploads.bind(proc);
+  proc._flushPendingUploads = (retire) => {
+    flushes += 1;
+    return origFlush(retire);
+  };
+  proc._ensurePendingEncoder();
+  proc._hasPendingUploadCommands = true;
+  for (let i = 0; i < 4; i += 1) {
+    proc._stagingHelper._notePendingUploadOp(proc);
+  }
+  assert.equal(flushes, 1, 'reaching _maxPendingUploadOps must flush pendingEncoder');
+  assert.equal(proc._pendingUploadOpCount, 0);
+  assert.equal(gpu.submits.length, 1);
+  proc.destroy();
+});

@@ -161,10 +161,11 @@
   // Windows WDDM TDR safety (#2419, #663, Chrome Iter 34): split giant 3D frames (~3,250 tiny
   // passes / ~9,288 compute dispatches) into bounded sequential queue.submit() chunks at clean
   // pass boundaries so a single ExecuteCommandLists never crosses the 2-second WDDM TDR limit.
-  const DEFAULT_SUBMIT_CHUNK_MAX_PASSES = 64;
-  const DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES = 128;
-  const DEFAULT_SUBMIT_CHUNK_MAX_DRAWS = 256;
-  const DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS = 128;
+  const DEFAULT_SUBMIT_CHUNK_MAX_PASSES = 32;
+  const DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES = 64;
+  const DEFAULT_SUBMIT_CHUNK_MAX_DRAWS = 128;
+  const DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS = 64;
+  const DEFAULT_PENDING_UPLOAD_SPLIT_OPS = 32;
   const SKIP_TELEMETRY_SANITIZE_OPTS = Object.freeze({ skipTelemetry: true });
 
   const COMBINED_DEPTH_STENCIL_FORMATS = new Set([
@@ -2678,6 +2679,19 @@
     }
 
     onDeviceLost(processorOrDevice) {
+      if (
+        (this._midFrameSubmitChunks > 0 || this._computePassChunkSplits > 0) &&
+        typeof console !== 'undefined' &&
+        typeof console.warn === 'function'
+      ) {
+        try {
+          console.warn(
+            `[wgpu_pass_dispatch] device lost telemetry: midFrameSubmitChunks=${this._midFrameSubmitChunks}, computePassChunkSplits=${this._computePassChunkSplits}`
+          );
+        } catch (_) {
+          // Ignore logging errors during device loss.
+        }
+      }
       if (this._indirectArgsScratchBuffer) {
         try {
           if (typeof this._indirectArgsScratchBuffer.destroy === 'function') {
@@ -6576,6 +6590,52 @@
       return true;
     }
 
+    // Separate heavy pre-pass upload/detile bursts (pendingEncoder) from the frame's 3D render/
+    // compute passes so the first queue.submit() never combines a >1s upload burst with 3D passes.
+    _maybeFlushHeavyPendingEncoderBeforePasses(processor, pendingEncoder, hadUploads, hadDetile, uploadOps) {
+      if (
+        !pendingEncoder ||
+        !hadUploads ||
+        !processor ||
+        processor._deviceLost === true ||
+        processor._destroyed === true ||
+        !processor._passCommands ||
+        processor._passCommands.length === 0
+      ) {
+        return pendingEncoder;
+      }
+      const splitOps =
+        typeof processor._pendingUploadSplitOps === 'number'
+          ? processor._pendingUploadSplitOps
+          : DEFAULT_PENDING_UPLOAD_SPLIT_OPS;
+      if (!hadDetile && !(splitOps > 0 && uploadOps >= splitOps)) {
+        return pendingEncoder;
+      }
+      const device = processor.device;
+      if (!device || !device.queue || typeof device.queue.submit !== 'function') {
+        return pendingEncoder;
+      }
+      if (
+        processor.stagingPool &&
+        !processor.stagingPool._destroyed &&
+        !processor.stagingPool._deviceLost &&
+        typeof processor.stagingPool.prepareSubmit === 'function'
+      ) {
+        processor.stagingPool.prepareSubmit();
+      }
+      try {
+        const uploadCb = pendingEncoder.finish();
+        if (uploadCb !== null) {
+          device.queue.submit([uploadCb]);
+          this._midFrameSubmitChunks += 1;
+        }
+        return null;
+      } catch (err) {
+        processor._notePresentSubmitFailure(err);
+        return null;
+      }
+    }
+
     _hasCrossDrawRenderPassConflict(processor, descs) {
       const ps = processor._presentState;
       if (!ps || !descs) return false;
@@ -8381,10 +8441,14 @@
      */
     flushPresent(processor, opts) {
       const readbackOnly = Boolean(opts && opts.readbackOnly === true);
-      const pendingEncoder = processor._pendingEncoder;
+      let pendingEncoder = processor._pendingEncoder;
+      const hadPendingUploads = processor._hasPendingUploadCommands === true;
+      const hadPendingDetile = processor._hasPendingGpuDetile === true;
+      const pendingUploadOps = processor._pendingUploadOpCount || 0;
       processor._pendingEncoder = null;
       processor._hasPendingUploadCommands = false;
       processor._hasPendingGpuDetile = false;
+      processor._pendingUploadOpCount = 0;
       if (pendingEncoder) {
         if (
           processor._stagingHelper &&
@@ -8405,6 +8469,13 @@
         if (tpExt && tpExt._pendingStagedTextures && typeof tpExt._pendingStagedTextures.clear === 'function') {
           tpExt._pendingStagedTextures.clear();
         }
+        pendingEncoder = this._maybeFlushHeavyPendingEncoderBeforePasses(
+          processor,
+          pendingEncoder,
+          hadPendingUploads,
+          hadPendingDetile,
+          pendingUploadOps
+        );
       }
 
       const profilePresent = processor._stallProfileActive === true && processor._stallProfileDetailed === true;
@@ -10028,10 +10099,14 @@
           }
         }
       } else if (processor.device && typeof processor.device.createCommandEncoder === 'function') {
-        const pendingEncoder = processor._pendingEncoder;
+        let pendingEncoder = processor._pendingEncoder;
+        const hadPendingUploads = processor._hasPendingUploadCommands === true;
+        const hadPendingDetile = processor._hasPendingGpuDetile === true;
+        const pendingUploadOps = processor._pendingUploadOpCount || 0;
         processor._pendingEncoder = null;
         processor._hasPendingUploadCommands = false;
         processor._hasPendingGpuDetile = false;
+        processor._pendingUploadOpCount = 0;
         if (pendingEncoder) {
           if (
             processor._stagingHelper &&
@@ -10052,6 +10127,13 @@
           if (tpExt && tpExt._pendingStagedTextures && typeof tpExt._pendingStagedTextures.clear === 'function') {
             tpExt._pendingStagedTextures.clear();
           }
+          pendingEncoder = this._maybeFlushHeavyPendingEncoderBeforePasses(
+            processor,
+            pendingEncoder,
+            hadPendingUploads,
+            hadPendingDetile,
+            pendingUploadOps
+          );
         }
         try {
           const encoder = pendingEncoder || processor.device.createCommandEncoder();
