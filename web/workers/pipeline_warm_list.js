@@ -90,7 +90,7 @@
 
   // Canonical JSON of a WebGPU descriptor: sorted keys, no labels, GPU objects replaced by `refOf(obj)`
   // (a JSON fragment such as {"$m":"<hash>"}). Throws on objects it cannot describe.
-  function canonicalJson(value, refOf, depth = 0) {
+  function canonicalJson(value, refOf, depth = 0, path = '') {
     if (depth > 24) throw new Error('descriptor too deep');
     if (value === null) return 'null';
     switch (typeof value) {
@@ -110,19 +110,22 @@
     if (Array.isArray(value)) {
       let out = '[';
       for (let i = 0; i < value.length; i += 1) {
-        const s = canonicalJson(value[i], refOf, depth + 1);
+        const s = canonicalJson(value[i], refOf, depth + 1, path);
         out += (i > 0 ? ',' : '') + (s === undefined ? 'null' : s);
       }
       return out + ']';
     }
-    if (!isPlainObject(value)) throw new Error('unrecordable object in descriptor');
+    if (!isPlainObject(value)) {
+      const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '?';
+      throw new Error(`unrecordable ${ctor.slice(0, 40)} at ${path || '<root>'}`);
+    }
     const keys = Object.keys(value).sort();
     let out = '{';
     let first = true;
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i];
       if (k === 'label') continue;
-      const s = canonicalJson(value[k], refOf, depth + 1);
+      const s = canonicalJson(value[k], refOf, depth + 1, path ? `${path}.${k}` : k);
       if (s === undefined) continue;
       out += (first ? '' : ',') + JSON.stringify(k) + ':' + s;
       first = false;
@@ -283,12 +286,14 @@
       this._store = o.store !== undefined ? o.store : createOpfsStore();
       this._url = typeof o.url === 'string' && o.url ? o.url : null;
       this._exportUrl = typeof o.exportUrl === 'string' && o.exportUrl ? o.exportUrl : null;
-      this._fetch = typeof o.fetch === 'function' ? o.fetch : typeof fetch === 'function' ? fetch : null;
+      this._fetch =
+        typeof o.fetch === 'function' ? o.fetch : typeof fetch === 'function' ? (url, init) => fetch(url, init) : null;
       this._isTitleBusy = typeof o.isTitleBusy === 'function' ? o.isTitleBusy : null;
       this._now = typeof o.now === 'function' ? o.now : defaultNow;
       this._logger = o.logger === null ? null : o.logger || (typeof console !== 'undefined' ? console : null);
-      this._setTimeout = o.setTimeout || (typeof setTimeout === 'function' ? setTimeout : null);
-      this._clearTimeout = o.clearTimeout || (typeof clearTimeout === 'function' ? clearTimeout : null);
+      // Wrapped: browsers reject timer calls whose receiver is not the global ("Illegal invocation").
+      this._setTimeout = o.setTimeout || (typeof setTimeout === 'function' ? (fn, ms) => setTimeout(fn, ms) : null);
+      this._clearTimeout = o.clearTimeout || (typeof clearTimeout === 'function' ? (t) => clearTimeout(t) : null);
       this._compress = o.compress !== false;
 
       // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON.
@@ -329,6 +334,7 @@
         recorded: 0,
         unrecordedAuto: 0,
         unrecordedOther: 0,
+        unrecordedReason: null,
         overBudget: 0,
         loaded: 0,
         loadedFrom: null,
@@ -377,6 +383,7 @@
         this.stats.deviceAttaches += 1;
         if (this.stats.deviceAttaches === 1) {
           this._attachMs = this._now();
+          this._log('attached');
           this._loadPromise = this._load();
         } else {
           // A recovered device starts without the prewarmed pipelines; only the remaining queue is built.
@@ -505,8 +512,12 @@
           }
           return undefined;
         });
-      } catch (_) {
+      } catch (err) {
         this.stats.unrecordedOther += 1;
+        if (this.stats.unrecordedReason === null) {
+          this.stats.unrecordedReason = String(err && err.message ? err.message : err).slice(0, 120);
+          this._log(`first unrecorded pipeline (${this.stats.unrecordedReason})`);
+        }
         return;
       }
       const kindCode = kind === 'compute' ? KIND_COMPUTE : KIND_RENDER;
@@ -891,7 +902,7 @@
 
     _maybeLog(now) {
       if (!this._logger || now - this._lastLogMs < this._logIntervalMs) return;
-      if (!this._prewarmActive() && this.stats.prewarmStarted === 0 && this.stats.recorded === 0) return;
+      if (!this._prewarmActive() && this.stats.prewarmStarted === 0 && this.stats.titleCreates === 0) return;
       this._lastLogMs = now;
       this._log('progress');
     }
@@ -902,7 +913,8 @@
       this._logger.info(
         `[pipeline_warm] ${what}: loaded=${s.loaded} prewarmed=${s.prewarmed} failed=${s.prewarmFailed} ` +
           `queued=${s.queued} inFlight=${s.inFlight} hits=${s.hits} titleFirst=${s.titleFirst} raced=${s.raced} ` +
-          `recorded=${s.recorded} titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
+          `recorded=${s.recorded} unrecorded=${s.unrecordedAuto}/${s.unrecordedOther} ` +
+          `titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
           `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries}`
       );
     }
