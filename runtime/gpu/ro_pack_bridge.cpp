@@ -342,6 +342,54 @@ void emit_header_write(CommandEncoder& encoder, const Slice& slice, const PackPl
     encoder.write_buffer(slice.buffer_id, dst_off, plan.header_words.data(), header_bytes);
 }
 
+void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
+                                  uint32_t copy_pipeline_id,
+                                  uint32_t copy_bind_group_id,
+                                  uint32_t params_ring_id,
+                                  uint32_t ring_capacity_bytes,
+                                  uint32_t (*alloc_ring)(void* ctx, uint32_t bytes),
+                                  void* alloc_ctx,
+                                  uint32_t dst_buffer_id,
+                                  uint64_t dst_byte_offset,
+                                  std::span<const uint32_t> header_words,
+                                  uint32_t min_zero_words) {
+    if (dst_buffer_id == 0u || dst_byte_offset > uint64_t{UINT32_MAX}) {
+        return;
+    }
+    static constexpr uint32_t kZeroWords[16] = {};
+    const uint32_t* src_words = header_words.data();
+    uint32_t total_words = static_cast<uint32_t>(header_words.size());
+    if (src_words == nullptr || total_words == 0u) {
+        src_words = kZeroWords;
+        total_words = std::min<uint32_t>(std::max<uint32_t>(min_zero_words, 4u), 16u);
+    }
+    if (copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u ||
+        alloc_ring == nullptr || ring_capacity_bytes < 2u * kSliceAlignBytes) {
+        encoder.write_buffer(dst_buffer_id, static_cast<uint32_t>(dst_byte_offset), src_words,
+                             total_words * static_cast<uint32_t>(sizeof(uint32_t)));
+        return;
+    }
+    const uint32_t max_chunk_bytes = (ring_capacity_bytes - kSliceAlignBytes) & ~(kSliceAlignBytes - 1u);
+    const uint32_t max_chunk_words = std::max<uint32_t>(max_chunk_bytes / 4u, 1u);
+    uint32_t word_pos = 0u;
+    while (word_pos < total_words) {
+        const uint32_t chunk_words = std::min<uint32_t>(total_words - word_pos, max_chunk_words);
+        const uint32_t chunk_bytes = chunk_words * static_cast<uint32_t>(sizeof(uint32_t));
+        const uint32_t hdr_off = alloc_ring(alloc_ctx, chunk_bytes);
+        encoder.write_buffer(params_ring_id, hdr_off, src_words + word_pos, chunk_bytes);
+        const uint32_t params_off = alloc_ring(alloc_ctx, static_cast<uint32_t>(sizeof(CopyPassParams)));
+        CopyOp op{};
+        op.src_buffer_id = params_ring_id;
+        op.dst_buffer_id = dst_buffer_id;
+        op.src_byte_offset = hdr_off;
+        op.dst_byte_offset = dst_byte_offset + static_cast<uint64_t>(word_pos) * 4ull;
+        op.word_offset = word_pos;
+        op.word_len = chunk_words;
+        emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+        word_pos += chunk_words;
+    }
+}
+
 void emit_copy_dispatch(CommandEncoder& encoder,
                         uint32_t copy_pipeline_id,
                         uint32_t copy_bind_group_id,

@@ -9556,8 +9556,8 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
         }
         CHECK(found_g3_bgl);
 
-        // Find the consumer dispatch (4, 1, 1) and verify header WriteBuffer + 4 copy dispatches precede it,
-        // and SetBindGroup2(group=3) precedes it.
+        // Find the consumer dispatch (4, 1, 1) and verify header staging WriteBuffer + 1 GPU header
+        // copy dispatch + 4 entry copy dispatches (5 total) and SetBindGroup2(group=3) precede it.
         size_t consumer_dispatch = pkts.size();
         uint32_t copy_dispatches = 0;
         bool saw_header_write = false;
@@ -9572,8 +9572,8 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
                 ++copy_dispatches;
             } else if (pkts[i].opcode == O::WriteBuffer) {
                 const auto w = pod<GpuWriteBufferPayload>(pkts[i]);
-                if (w.data_len == 40u && w.dst_offset == 0u) {
-                    // 5 entries * 2 u32 words = 40 bytes.
+                if (w.data_len == 40u) {
+                    // 5 entries * 2 u32 words = 40 bytes staged in params_ring for GPU-ordered copy.
                     saw_header_write = true;
                     std::array<uint32_t, 10> hdr{};
                     std::memcpy(hdr.data(), pkts[i].payload.data() + sizeof(w), sizeof(hdr));
@@ -9596,7 +9596,7 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
         }
         CHECK(consumer_dispatch < pkts.size());
         CHECK(saw_header_write);
-        CHECK(copy_dispatches == 4u);
+        CHECK(copy_dispatches == 5u);
         CHECK(bound_g3_bg != 0u);
     }
 
@@ -10477,9 +10477,11 @@ void test_st_spill_group3_compositions_and_packets() {
         }
         CHECK(checked_bgl);
 
-        // Verify strict ordering: header WriteBuffer -> inline dirty-clear WriteBuffer ->
-        // SetBindGroup2(group=3) -> main DispatchCompute(4,2,1) -> 2 scatter dispatches (2,1,1) & (1,1,2)!
-        size_t hdr_idx = pkts.size();
+        // Verify strict GPU command-stream ordering: header staging WriteBuffer -> GPU header copy
+        // DispatchCompute -> GPU dirty-clear DispatchCompute -> SetBindGroup2(group=3) ->
+        // main DispatchCompute(4,2,1) -> 2 scatter dispatches (2,1,1) & (1,1,2)!
+        size_t hdr_stage_idx = pkts.size();
+        size_t hdr_copy_idx = pkts.size();
         size_t clr_idx = pkts.size();
         size_t g3_set_idx = pkts.size();
         size_t main_idx = pkts.size();
@@ -10487,8 +10489,8 @@ void test_st_spill_group3_compositions_and_packets() {
         for (size_t i = 0; i < pkts.size(); ++i) {
             if (pkts[i].opcode == O::WriteBuffer) {
                 const auto w = pod<GpuWriteBufferPayload>(pkts[i]);
-                if (w.data_len == 96u && w.dst_offset == 0u) {
-                    hdr_idx = i;
+                if (w.data_len == 96u) {
+                    hdr_stage_idx = i;
                     std::array<uint32_t, 24> hdr{};
                     std::memcpy(hdr.data(), pkts[i].payload.data() + sizeof(w), sizeof(hdr));
                     // Slot 0 (16x8x1): dirty_base=24 (4w), data_base=32 (512w)
@@ -10497,12 +10499,6 @@ void test_st_spill_group3_compositions_and_packets() {
                     CHECK(hdr[8] == 8u && hdr[9] == 4u && hdr[10] == 2u && hdr[11] == 544u && hdr[12] == 28u);
                     // Slot 2 (unbound): all zero
                     CHECK(hdr[16] == 0u && hdr[17] == 0u && hdr[18] == 0u && hdr[19] == 0u && hdr[20] == 0u);
-                } else if (w.dst_offset == 96u && w.data_len == 32u) {
-                    clr_idx = i;
-                    // Every dirty-clear byte must be 0.
-                    for (uint32_t b = 0; b < w.data_len; ++b) {
-                        CHECK(pkts[i].payload[sizeof(w) + b] == 0u);
-                    }
                 }
             } else if (pkts[i].opcode == O::SetBindGroup2) {
                 const auto s = pod<GpuSetBindGroup2Payload>(pkts[i]);
@@ -10514,13 +10510,18 @@ void test_st_spill_group3_compositions_and_packets() {
                 if (main_idx == pkts.size()) {
                     if (d.workgroup_x == 4u && d.workgroup_y == 2u && d.workgroup_z == 1u) {
                         main_idx = i;
+                    } else if (hdr_copy_idx == pkts.size()) {
+                        hdr_copy_idx = i;
+                    } else if (clr_idx == pkts.size()) {
+                        clr_idx = i;
                     }
                 } else {
                     post_scatters.push_back(d);
                 }
             }
         }
-        CHECK(hdr_idx < clr_idx && clr_idx < g3_set_idx && g3_set_idx < main_idx && main_idx < pkts.size());
+        CHECK(hdr_stage_idx < hdr_copy_idx && hdr_copy_idx < clr_idx && clr_idx < g3_set_idx &&
+              g3_set_idx < main_idx && main_idx < pkts.size());
         CHECK(post_scatters.size() == 2u);
         if (post_scatters.size() == 2u) {
             // 16x8x1 @ 8x8x1 -> (2, 1, 1); 8x4x2 @ 8x8x1 -> (1, 1, 2)
@@ -10738,15 +10739,18 @@ void test_st_spill_group3_compositions_and_packets() {
                 dispatches.push_back(pod<GpuDispatchComputePayload>(pkt));
             }
         }
-        // 1: pre-dispatch clear (2048 dirty words / 64 = 32 groups), 2: consumer (3,5,1), 3: scatter (32,32,1).
-        CHECK(dispatches.size() == 3u);
-        if (dispatches.size() == 3u) {
-            CHECK(dispatches[0].workgroup_x == 32u && dispatches[0].workgroup_y == 1u &&
+        // 1: GPU header copy (1,1,1), 2: pre-dispatch clear (2048 dirty words / 64 = 32 groups),
+        // 3: consumer (3,5,1), 4: scatter (32,32,1).
+        CHECK(dispatches.size() == 4u);
+        if (dispatches.size() == 4u) {
+            CHECK(dispatches[0].workgroup_x == 1u && dispatches[0].workgroup_y == 1u &&
                   dispatches[0].workgroup_z == 1u);
-            CHECK(dispatches[1].workgroup_x == 3u && dispatches[1].workgroup_y == 5u &&
+            CHECK(dispatches[1].workgroup_x == 32u && dispatches[1].workgroup_y == 1u &&
                   dispatches[1].workgroup_z == 1u);
-            CHECK(dispatches[2].workgroup_x == 32u && dispatches[2].workgroup_y == 32u &&
+            CHECK(dispatches[2].workgroup_x == 3u && dispatches[2].workgroup_y == 5u &&
                   dispatches[2].workgroup_z == 1u);
+            CHECK(dispatches[3].workgroup_x == 32u && dispatches[3].workgroup_y == 32u &&
+                  dispatches[3].workgroup_z == 1u);
         }
     }
 

@@ -460,6 +460,10 @@ else()
     target_link_libraries(test_draw_without_attachments PRIVATE playgta6_core)
     add_test(NAME test_draw_without_attachments COMMAND test_draw_without_attachments)
 
+    add_executable(test_texture_va_and_spill_sync ../tests/test_texture_va_and_spill_sync.cpp)
+    target_link_libraries(test_texture_va_and_spill_sync PRIVATE playgta6_core)
+    add_test(NAME test_texture_va_and_spill_sync COMMAND test_texture_va_and_spill_sync)
+
     add_executable(test_win32_compat ../tests/test_win32_compat.cpp)
     target_link_libraries(test_win32_compat PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_compat_tests COMMAND test_win32_compat)

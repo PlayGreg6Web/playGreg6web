@@ -63,6 +63,7 @@
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
+#include "gpu/texture_va_lookup.h"
 #include "gpu/uav_draw_target.h"
 
 namespace playgta6::gpu {
@@ -639,8 +640,11 @@ public:
     uint32_t allocate_id() { return options_.id_allocator(); }
     // The registered description of texture `resource_id` (false if it is not a texture).
     bool texture_info(uint32_t resource_id, TextureInfo* out) const;
-    // The texture whose descriptor address (TextureInfo::gpu_va) is exactly `gpu_va` (0 if none).
-    uint32_t texture_at(uint64_t gpu_va) const;
+    // Live texture at `gpu_va` (0 if none). When `desired_dxgi_format` or `desired_view_dimension`
+    // (d3d12_state::ViewDimension) is non-zero, ranks multi-owner placed aliases by:
+    // exact format > compatible typeless/format-family > dimension > recency.
+    uint32_t texture_at(uint64_t gpu_va, uint32_t desired_dxgi_format = 0,
+                        uint32_t desired_view_dimension = 0) const;
     // Calls fn(id, info) for every registered texture, under the resource lock (fn must not call back).
     template <class Fn>
     void for_each_texture(Fn&& fn) const {
@@ -1363,7 +1367,7 @@ private:
     std::map<uint64_t, std::vector<std::pair<uint32_t, uint64_t>>> buffers_by_va_;
     std::unordered_map<uint32_t, uint64_t> buffer_va_;                  // id -> va
     std::unordered_map<uint32_t, uint64_t> buffer_allocated_;           // id -> WebGPU buffer size
-    std::unordered_map<uint64_t, uint32_t> textures_by_va_;             // descriptor address -> id
+    TextureVaIndex textures_by_va_;                                     // descriptor address -> live owners (oldest->newest)
     std::unordered_set<uint32_t> retired_resources_;  // see retired(); an id registered again leaves it
     std::atomic<uint64_t> retire_epoch_{0};
     std::atomic<uint64_t> residency_epoch_{0};

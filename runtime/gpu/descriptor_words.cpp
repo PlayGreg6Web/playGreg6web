@@ -491,12 +491,13 @@ DecodeStatus decode_view_words(const StateBridgeDevice& device, const uint32_t w
         return DecodeStatus::KindMismatch;
     }
     const hw::ImageResource img = hw::decode_image(w);
-    const uint32_t id = device.texture_at(img.base);
+    bool exact = false;
+    const uint32_t dxgi = hw::dxgi_format(img.format, img.dst_sel, &exact);
+    const uint32_t dim = view_dimension(img);
+    const uint32_t id = device.texture_at(img.base, dxgi, dim);
     if (id == 0) {
         return DecodeStatus::UnknownTexture;
     }
-    bool exact = false;
-    const uint32_t dxgi = hw::dxgi_format(img.format, img.dst_sel, &exact);
     if (dxgi == 0) {
         return DecodeStatus::UnsupportedFormat;
     }
@@ -504,7 +505,7 @@ DecodeStatus decode_view_words(const StateBridgeDevice& device, const uint32_t w
     TextureInfo tex;
     const uint32_t own = device.texture_info(id, &tex) ? static_cast<uint32_t>(tex.format) : 0u;
     out->format = resolve_view_format(own, img.format, dxgi);
-    out->dimension = static_cast<uint8_t>(view_dimension(img));
+    out->dimension = static_cast<uint8_t>(dim);
     if (out->kind == d3d::DescriptorKind::Srv) {
         uint32_t mapping = d3d::kDefaultShader4ComponentMapping;
         const uint32_t effective_dxgi = out->format != 0 ? out->format : (own != 0 ? own : dxgi);

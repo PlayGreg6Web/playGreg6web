@@ -217,6 +217,21 @@ void populate_slice_offsets(PackPlan* plan, const Slice& slice) noexcept;
 // Emits `WriteBuffer` for the `8 * N`-byte header (or 16 zero bytes when N == 0) at `slice.byte_offset`.
 void emit_header_write(CommandEncoder& encoder, const Slice& slice, const PackPlan& plan);
 
+// Stages `header_words` (or `min_zero_words` zeros when empty) into `params_ring_id` via
+// `alloc_ring` + `WriteBuffer`, then copies them into `(dst_buffer_id, dst_byte_offset)` in strict
+// GPU command-stream order using `ro_pack_copy_pipeline` (`emit_copy_dispatch`).
+void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
+                                  uint32_t copy_pipeline_id,
+                                  uint32_t copy_bind_group_id,
+                                  uint32_t params_ring_id,
+                                  uint32_t ring_capacity_bytes,
+                                  uint32_t (*alloc_ring)(void* ctx, uint32_t bytes),
+                                  void* alloc_ctx,
+                                  uint32_t dst_buffer_id,
+                                  uint64_t dst_byte_offset,
+                                  std::span<const uint32_t> header_words,
+                                  uint32_t min_zero_words);
+
 // Emits one GPU-side entry copy using existing v2 opcodes (`WriteBuffer` params into `params_ring`,
 // `SetComputePipeline`, `SetBindGroup2` with dynamic offset, `DispatchCompute`).
 void emit_copy_dispatch(CommandEncoder& encoder,

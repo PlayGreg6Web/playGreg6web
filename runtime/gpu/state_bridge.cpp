@@ -653,9 +653,8 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
                        old.dimension != info.dimension;
             kept_floor = replaced ? 0u : old.resident_mip_floor;
             kept_offset = replaced ? 0u : old.host_mip_offset;
-            if (auto v = textures_by_va_.find(it->second.gpu_va);
-                it->second.gpu_va != 0 && v != textures_by_va_.end() && v->second == resource_id) {
-                textures_by_va_.erase(v);
+            if (it->second.gpu_va != 0 && it->second.gpu_va != info.gpu_va) {
+                textures_by_va_.remove(it->second.gpu_va, resource_id);
             }
         }
         TextureInfo& stored = textures_[resource_id];
@@ -671,7 +670,7 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
         }
         retired_resources_.erase(resource_id);
         if (info.gpu_va != 0) {
-            textures_by_va_[info.gpu_va] = resource_id;
+            textures_by_va_.add_or_promote(info.gpu_va, resource_id);
         }
     }
     if (replaced) {
@@ -718,10 +717,21 @@ bool StateBridgeDevice::any_retired_resources(std::span<const uint32_t> resource
     return false;
 }
 
-uint32_t StateBridgeDevice::texture_at(uint64_t gpu_va) const {
+uint32_t StateBridgeDevice::texture_at(uint64_t gpu_va, uint32_t desired_dxgi_format,
+                                       uint32_t desired_view_dimension) const {
     std::shared_lock lock(resources_mutex_);
-    auto it = textures_by_va_.find(gpu_va);
-    return it != textures_by_va_.end() ? it->second : 0u;
+    return textures_by_va_.find_best(gpu_va, desired_dxgi_format, desired_view_dimension,
+                                     [this](uint32_t id, uint32_t* out_dxgi, GpuTextureDimension* out_dim,
+                                            uint32_t* out_samples) {
+                                         const auto it = textures_.find(id);
+                                         if (it == textures_.end()) {
+                                             return false;
+                                         }
+                                         *out_dxgi = static_cast<uint32_t>(it->second.format);
+                                         *out_dim = it->second.dimension;
+                                         *out_samples = it->second.sample_count;
+                                         return true;
+                                     });
 }
 
 void StateBridgeDevice::register_buffer(uint32_t resource_id, uint64_t gpu_va, uint64_t byte_size,
@@ -784,10 +794,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
         std::unique_lock lock(resources_mutex_);
         bool known = false;
         if (auto it = textures_.find(resource_id); it != textures_.end()) {
-            if (auto v = textures_by_va_.find(it->second.gpu_va);
-                v != textures_by_va_.end() && v->second == resource_id) {
-                textures_by_va_.erase(v);
-            }
+            textures_by_va_.remove(it->second.gpu_va, resource_id);
             textures_.erase(it);
             known = true;
         }
@@ -4760,6 +4767,14 @@ st_spill::Slice StateBridgeDevice::st_spill_allocate_slice(uint64_t required_byt
             &retired_buffers, out_wrapped);
         if (!retired_buffers.empty()) {
             for (const uint32_t buf_id : retired_buffers) {
+                for (auto it = ro_pack_copy_groups_.begin(); it != ro_pack_copy_groups_.end();) {
+                    if (it->first.first == buf_id || it->first.second == buf_id) {
+                        stale_bgs.push_back(it->second.id);
+                        it = ro_pack_copy_groups_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 for (auto it = st_spill_clear_groups_.begin(); it != st_spill_clear_groups_.end();) {
                     if (it->first == buf_id) {
                         stale_bgs.push_back(it->second.id);
@@ -8455,34 +8470,38 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     }
     ro_pack::populate_slice_offsets(&ro_pack_plan_scratch_, slice);
 
-    // WebGPU pass rule: buffer copy compute passes MUST run strictly outside any open render pass.
-    if (!ro_pack_plan_scratch_.copies.empty() && end_open_render_pass && render_pass_open_) {
+    // WebGPU pass rule: header and entry copy compute passes MUST run strictly outside any open render pass.
+    if (end_open_render_pass && render_pass_open_) {
         clamp_batch_.close();
         tracker_.flush_pending_clears();
         tracker_.end_render_pass();
         drain_events();
     }
 
-    ro_pack::emit_header_write(encoder_, slice, ro_pack_plan_scratch_);
+    const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
+    const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
+    const uint32_t hdr_copy_bg =
+        device_.ro_pack_copy_group(copy_pass, params_ring, params_ring, slice.buffer_id, encoder_);
+    ro_pack::emit_gpu_ordered_header_copy(
+        encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
+        [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
+        slice.buffer_id, slice.byte_offset, ro_pack_plan_scratch_.header_words, ro_pack::kMinSliceBytes / 4u);
 
     ro_pack_pin_scratch_.clear();
     ro_pack_pin_scratch_.push_back(slice.buffer_id);
-    if (!ro_pack_plan_scratch_.copies.empty()) {
-        const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
-        const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
-        ro_pack_pin_scratch_.push_back(params_ring);
-        for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
-            const uint32_t params_off = allocate_ring(sizeof(ro_pack::CopyPassParams));
-            const uint32_t copy_bg =
-                device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
-            ro_pack::emit_copy_dispatch(encoder_, copy_pass.pipeline, copy_bg, params_ring, params_off, op);
-            ro_pack_pin_scratch_.push_back(op.src_buffer_id);
-            ro_pack_pin_scratch_.push_back(copy_bg);
-        }
-        compute_pipeline_bound_ = 0;
-        compute_groups_.clear();
-        compute_pass_valid_ = false;
+    ro_pack_pin_scratch_.push_back(params_ring);
+    ro_pack_pin_scratch_.push_back(hdr_copy_bg);
+    for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
+        const uint32_t params_off = allocate_ring(sizeof(ro_pack::CopyPassParams));
+        const uint32_t copy_bg =
+            device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
+        ro_pack::emit_copy_dispatch(encoder_, copy_pass.pipeline, copy_bg, params_ring, params_off, op);
+        ro_pack_pin_scratch_.push_back(op.src_buffer_id);
+        ro_pack_pin_scratch_.push_back(copy_bg);
     }
+    compute_pipeline_bound_ = 0;
+    compute_groups_.clear();
+    compute_pass_valid_ = false;
     note_recorded_resources(ro_pack_pin_scratch_);
 
     ++stats_.ro_pack_dispatches;
@@ -8668,30 +8687,36 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
         return false;
     }
 
-    st_spill::emit_header_write(encoder_, slice, st_spill_plan_scratch_);
-
     st_spill_pin_scratch_.clear();
     st_spill_pin_scratch_.push_back(slice.buffer_id);
+    const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
+    const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
+    const uint32_t hdr_copy_bg =
+        device_.ro_pack_copy_group(copy_pass, params_ring, params_ring, slice.buffer_id, encoder_);
+    ro_pack::emit_gpu_ordered_header_copy(
+        encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
+        [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
+        slice.buffer_id, slice.byte_offset, st_spill_plan_scratch_.header_words, st_spill::kHeaderWordsPerSlot);
+    st_spill_pin_scratch_.push_back(params_ring);
+    st_spill_pin_scratch_.push_back(hdr_copy_bg);
+
+    // Always clear dirty bitmasks on the GPU compute path in command-stream order (never via
+    // out-of-order queue.WriteBuffer) so stale spill metadata can never leak across passes,
+    // slab wraps, or re-executed command lists.
     if (st_spill_plan_scratch_.total_dirty_words != 0u) {
-        if (!wrapped && st_spill_plan_scratch_.total_dirty_bytes() <= st_spill::kInlineZeroClearThresholdBytes) {
-            st_spill::emit_inline_dirty_clear(encoder_, slice, st_spill_plan_scratch_);
-        } else {
-            const StateBridgeDevice::StSpillPipeline clear_pass = device_.st_spill_clear_pipeline(encoder_);
-            const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
-            const uint32_t params_off = allocate_ring(sizeof(st_spill::ClearPassParams));
-            const uint32_t clear_bg =
-                device_.st_spill_clear_group(clear_pass, params_ring, slice.buffer_id, encoder_);
-            const uint32_t abs_dirty_word_off =
-                static_cast<uint32_t>(slice.byte_offset / 4ull) + st_spill_plan_scratch_.dirty_start_word;
-            st_spill::emit_clear_dispatch(encoder_, clear_pass.pipeline, clear_bg, params_ring, params_off,
-                                          abs_dirty_word_off, st_spill_plan_scratch_.total_dirty_words);
-            st_spill_pin_scratch_.push_back(params_ring);
-            st_spill_pin_scratch_.push_back(clear_bg);
-            compute_pipeline_bound_ = 0;
-            compute_groups_.clear();
-            compute_pass_valid_ = false;
-        }
+        const StateBridgeDevice::StSpillPipeline clear_pass = device_.st_spill_clear_pipeline(encoder_);
+        const uint32_t params_off = allocate_ring(sizeof(st_spill::ClearPassParams));
+        const uint32_t clear_bg =
+            device_.st_spill_clear_group(clear_pass, params_ring, slice.buffer_id, encoder_);
+        const uint32_t abs_dirty_word_off =
+            static_cast<uint32_t>(slice.byte_offset / 4ull) + st_spill_plan_scratch_.dirty_start_word;
+        st_spill::emit_clear_dispatch(encoder_, clear_pass.pipeline, clear_bg, params_ring, params_off,
+                                      abs_dirty_word_off, st_spill_plan_scratch_.total_dirty_words);
+        st_spill_pin_scratch_.push_back(clear_bg);
     }
+    compute_pipeline_bound_ = 0;
+    compute_groups_.clear();
+    compute_pass_valid_ = false;
     note_recorded_resources(st_spill_pin_scratch_);
 
     ++stats_.st_spill_dispatches;
