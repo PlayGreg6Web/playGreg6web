@@ -98,6 +98,8 @@ const wgpuTextureTwinsMod =
 const wgpuPassAliasResolverMod = resolveWgpuSiblingModule('PlayGta6WgpuPassAliasResolver', './wgpu_pass_alias_resolver.js') || {};
 const wgpuPassDispatchMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
+const pipelineWarmListMod =
+  resolveWgpuSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;
 resolveWgpuSiblingModule('PlayGta6WgpuFrameBreakdown', './wgpu_frame_breakdown.js');
 const wgpuDiagnosticsSummaryMod =
   resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
@@ -7172,6 +7174,27 @@ function createWgpuWorkerHandler(options = {}) {
   let boundPrewarmProcessor = null;
   let prewarmMsgRequestType = 'prewarm-task';
   const pendingPrewarmMessages = [];
+  let pipelineWarm = null;
+
+  // #2419: browser pipeline warm list (pipeline_warm_list.js). Records the pipelines this device creates
+  // and prewarms the last run's list while the executor has no compiles of its own; `?pipelineWarm=0` opts out.
+  function attachPipelineWarmList(device, initPayload = {}) {
+    if (pipelineWarm) {
+      pipelineWarm.instrumentDevice(device);
+      return;
+    }
+    if (!pipelineWarmListMod || options.pipelineWarm === false || initPayload.pipelineWarm === false) return;
+    pipelineWarm = new pipelineWarmListMod.PipelineWarmList({
+      url: typeof initPayload.pipelineWarmUrl === 'string' ? initPayload.pipelineWarmUrl : null,
+      exportUrl: initPayload.pipelineWarmExport === true ? '/__pg6_dump/pipeline-warm.pg6w' : null,
+      isTitleBusy: () => {
+        const cache = processor && processor.asyncPipelineCache;
+        return Boolean(cache && ((cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0)));
+      },
+      logger: (options && options.logger) || (typeof console !== 'undefined' ? console : null),
+    });
+    pipelineWarm.instrumentDevice(device);
+  }
   let pendingPerfProfile = options.perfProfile !== undefined ? options.perfProfile : null;
   let pendingDisplayBounds = options.displayBounds !== undefined ? options.displayBounds : null;
 
@@ -7972,6 +7995,7 @@ function createWgpuWorkerHandler(options = {}) {
         throw new Error('device recovery returned no device');
       }
       acquiredDevice = acquired.device;
+      if (pipelineWarm) pipelineWarm.instrumentDevice(acquiredDevice);
       if (targetProcessor !== processor || targetProcessor.destroyed) {
         throw new Error('processor replaced or destroyed during recovery');
       }
@@ -8153,6 +8177,7 @@ function createWgpuWorkerHandler(options = {}) {
       subgroupMinSize,
       subgroupMaxSize,
     } = await requestNegotiatedDevice(adapter);
+    attachPipelineWarmList(device, initPayload);
     const format = navigator.gpu.getPreferredCanvasFormat();
     const ctx = canvas.getContext('webgpu');
 

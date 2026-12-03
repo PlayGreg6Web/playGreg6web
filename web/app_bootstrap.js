@@ -361,17 +361,27 @@ export function bootstrapPlayGta6App(options = {}) {
       const params = new URLSearchParams(q >= 0 ? qs.slice(q + 1) : qs);
       const hashes = [];
       let safeSkips = null;
+      // #2419: browser pipeline warm list (web/workers/pipeline_warm_list.js) options for the GPU worker.
+      let pipelineWarm = null;
+      let pipelineWarmExport = null;
+      let pipelineWarmUrl = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
           hashes.push(v);
         } else if (lower === 'safeskips' || lower === 'safe_skips') {
           safeSkips = parseBooleanQueryFlag(v);
+        } else if (lower === 'pipelinewarm') {
+          pipelineWarm = parseBooleanQueryFlag(v);
+        } else if (lower === 'pipelinewarmexport') {
+          pipelineWarmExport = parseBooleanQueryFlag(v);
+        } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
+          pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl };
     } catch {
-      return { skipShaders: '', safeSkips: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null };
     }
   })();
   const splashOverlayOptions =
@@ -865,6 +875,15 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (typeof skipShaderQuery.safeSkips === 'boolean') {
       fields.safeSkips = skipShaderQuery.safeSkips;
+    }
+    if (typeof skipShaderQuery.pipelineWarm === 'boolean') {
+      fields.pipelineWarm = skipShaderQuery.pipelineWarm;
+    }
+    if (typeof skipShaderQuery.pipelineWarmExport === 'boolean') {
+      fields.pipelineWarmExport = skipShaderQuery.pipelineWarmExport;
+    }
+    if (skipShaderQuery.pipelineWarmUrl) {
+      fields.pipelineWarmUrl = skipShaderQuery.pipelineWarmUrl;
     }
     if (typeof options.requireNonBlackFrame === 'boolean') {
       fields.requireNonBlackFrame = options.requireNonBlackFrame;

@@ -1579,6 +1579,22 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
         self.assertEqual(rbb.build_target_url("127.0.0.1", 8080), "http://127.0.0.1:8080/")
         self.assertEqual(rbb.build_target_url("127.0.0.1", 8080, smoke=True), "http://127.0.0.1:8080/?smoke=1")
 
+    def test_pipeline_warm_query_options(self):
+        query = rbb.build_pipeline_warm_query(url="/shaders/pipeline-warm.pg6w", export=True, dump_pipelines=True)
+        self.assertEqual(
+            rbb.build_target_url("127.0.0.1", 8080, pipeline_warm_query=query),
+            "http://127.0.0.1:8080/?pipelineWarmUrl=%2Fshaders%2Fpipeline-warm.pg6w&pipelineWarmExport=1",
+        )
+        self.assertEqual(rbb.build_pipeline_warm_query(disabled=True), [("pipelineWarm", "0")])
+        self.assertEqual(rbb.build_pipeline_warm_query(), [])
+        for bad in ("http://x/y", "//evil/x", "/a/../b", "/a b"):
+            with self.assertRaises(rbb.RunnerError):
+                rbb.build_pipeline_warm_query(url=bad)
+        with self.assertRaises(rbb.RunnerError):
+            rbb.build_pipeline_warm_query(export=True)
+        with self.assertRaises(rbb.RunnerError):
+            rbb.build_pipeline_warm_query(disabled=True, url="/shaders/x.pg6w")
+
     def test_input_script_and_stream_shader_url_building_and_validation(self):
         self.assertEqual(rbb.sanitize_input_script_preset("start-screen"), "start-screen")
         self.assertEqual(rbb.sanitize_input_script_preset("  START-SCREEN  "), "start-screen")

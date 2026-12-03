@@ -2171,6 +2171,29 @@ def validate_user_data_dir_arg(
     return target
 
 
+_PIPELINE_WARM_URL_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
+
+
+def build_pipeline_warm_query(
+    *, url: str | None = None, export: bool = False, disabled: bool = False, dump_pipelines: bool = False
+) -> list[tuple[str, str]]:
+    """Query parameters for the browser pipeline warm list (web/workers/pipeline_warm_list.js, #2419)."""
+    if disabled:
+        if url or export:
+            raise RunnerError("--no-pipeline-warm cannot be combined with --pipeline-warm-url / --pipeline-warm-export")
+        return [("pipelineWarm", "0")]
+    params: list[tuple[str, str]] = []
+    if url:
+        if not _PIPELINE_WARM_URL_RE.match(url) or url.startswith("//") or "/../" in url:
+            raise RunnerError("--pipeline-warm-url must be a same-origin path such as /shaders/pipeline-warm.pg6w")
+        params.append(("pipelineWarmUrl", url))
+    if export:
+        if not dump_pipelines:
+            raise RunnerError("--pipeline-warm-export needs --dump-pipelines (the list is POSTed to the dump endpoint)")
+        params.append(("pipelineWarmExport", "1"))
+    return params
+
+
 def build_target_url(
     host: str,
     port: int | str,
@@ -2186,6 +2209,7 @@ def build_target_url(
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool = False,
+    pipeline_warm_query: Sequence[tuple[str, str]] = (),
 ) -> str:
     """Construct the local browser boot URL with sanitized query parameters."""
     params: list[tuple[str, str]] = []
@@ -2218,6 +2242,7 @@ def build_target_url(
         params.append(("skipShaders", ",".join(clean_skip_shaders)))
     if console_wasm_log:
         params.append(("consoleWasmLog", "1"))
+    params.extend(pipeline_warm_query)
     base = f"http://{host}:{port}/"
     if not params:
         return base
@@ -6693,6 +6718,7 @@ def run_browser_session(
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
     console_wasm_log: bool | None = None,
+    pipeline_warm_query: Sequence[tuple[str, str]] = (),
     screenshot_at: Sequence[str] | str | None = None,
     cpu_profile: str | None = None,
     chrome_trace: str | None = None,
@@ -6770,6 +6796,7 @@ def run_browser_session(
         safe_skips=effective_safe_skips,
         skip_shaders=clean_skip_shaders,
         console_wasm_log=effective_console_wasm_log,
+        pipeline_warm_query=pipeline_warm_query,
     )
 
     if capture_frames_dir is not None:
@@ -9427,6 +9454,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f'set dump_pipelines_dir="{DEFAULT_DUMP_PIPELINES_DIR}" in validated boot-options.json',
     )
     p.add_argument(
+        "--pipeline-warm-url",
+        metavar="PATH",
+        help="same-origin path of a browser pipeline warm list to prewarm from when OPFS has none "
+        "(e.g. /shaders/pipeline-warm.pg6w next to the pack; #2419)",
+    )
+    p.add_argument(
+        "--pipeline-warm-export",
+        action="store_true",
+        help="POST the browser pipeline warm list to <run>/pg6_dump/pipeline-warm.pg6w on each save (needs --dump-pipelines)",
+    )
+    p.add_argument(
+        "--no-pipeline-warm",
+        action="store_true",
+        help="disable the browser pipeline warm list (no recording, no prewarm)",
+    )
+    p.add_argument(
         "--quiet-server",
         action="store_true",
         help="pass --quiet to server/serve_local.py to suppress per-request access logs during long captures",
@@ -9589,6 +9632,12 @@ def _run(
     screenshot_at_specs = [t.raw for t in screenshot_triggers]
     screenshot_at_tags = [t.tag for t in screenshot_triggers]
     dump_pipelines = bool(args.dump_pipelines)
+    pipeline_warm_query = build_pipeline_warm_query(
+        url=args.pipeline_warm_url,
+        export=bool(args.pipeline_warm_export),
+        disabled=bool(args.no_pipeline_warm),
+        dump_pipelines=dump_pipelines,
+    )
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),
@@ -9791,6 +9840,7 @@ def _run(
             safe_skips=safe_skips,
             skip_shaders=skip_shaders,
             console_wasm_log=console_wasm_log,
+            pipeline_warm_query=pipeline_warm_query,
         )
         dry_payload = sanitize_value(
             {
@@ -10004,6 +10054,8 @@ def _run(
             cold_kwargs["cpu_profile"] = args.cpu_profile
         if args.chrome_trace:
             cold_kwargs["chrome_trace"] = args.chrome_trace
+        if pipeline_warm_query:
+            cold_kwargs["pipeline_warm_query"] = pipeline_warm_query
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -10114,6 +10166,8 @@ def _run(
                 warm_kwargs["web_dir"] = web_dir
             if args.trust_build or args.allow_stale:
                 warm_kwargs["allow_stale"] = True
+            if pipeline_warm_query:
+                warm_kwargs["pipeline_warm_query"] = pipeline_warm_query
             warm_session = session_runner(**warm_kwargs)
             if args.smoke:
                 _classify_smoke_session(warm_session)

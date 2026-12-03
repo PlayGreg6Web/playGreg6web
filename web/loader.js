@@ -1678,6 +1678,12 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
   } else if (msg && typeof msg === 'object' && msg.safeSkips === false) {
     gpuInit.safeSkips = false;
   }
+  // #2419: pipeline warm list options (app_bootstrap.js ?pipelineWarm= / ?pipelineWarmUrl= / ?pipelineWarmExport=).
+  if (msg && typeof msg === 'object') {
+    if (typeof msg.pipelineWarm === 'boolean') gpuInit.pipelineWarm = msg.pipelineWarm;
+    if (typeof msg.pipelineWarmExport === 'boolean') gpuInit.pipelineWarmExport = msg.pipelineWarmExport;
+    if (typeof msg.pipelineWarmUrl === 'string') gpuInit.pipelineWarmUrl = msg.pipelineWarmUrl;
+  }
   return gpuInit;
 }
 
