@@ -8,7 +8,11 @@
 // and their dummy / zero-pad flags) and draw (pipeline id) into the open chunk. Every submit gets a
 // sequence number and a queue.onSubmittedWorkDone() completion time. On device.lost the ring is
 // logged as one `[gpu_breadcrumbs]` JSON line: the first submits without a completion time (or whose
-// completion arrived with the loss) hold the hanging job, named by its shader hashes.
+// completion arrived with the loss) hold the hanging job, named by its shader hashes. A submit whose
+// GPU time (completion minus the later of its submit and the previous completion) reaches
+// SLOW_SUBMIT_MS is logged as `[gpu_breadcrumbs_slow]` without a loss (bounded), since Windows resets
+// the device (DXGI_ERROR_DEVICE_HUNG) once GPU work cannot be preempted for ~2 s.
+// The time is an upper bound: it also holds the GPU process's completion-callback latency.
 //
 // Indirect dispatches also get their arguments: the dispatcher ends the compute pass before each one,
 // copies the 12 argument bytes (after our clamp kernel ran) into a small mappable buffer and submits;
@@ -38,6 +42,8 @@
   const INDIRECT_DISPATCH_BYTES = 12;
   // Captures whose map is still pending; past this the next indirect dispatches go uncaptured.
   const MAX_PENDING_CAPTURES = 256;
+  const SLOW_SUBMIT_MS = 500;
+  const MAX_SLOW_SUBMIT_LOGS = 64;
 
   /** `gpuBreadcrumbs` option / query value -> dispatches per submit, or 0 when off (1/true = default). */
   function resolveDispatchesPerSubmit(value) {
@@ -78,6 +84,10 @@
       this._capture = null;  // copied by the open encoder; mapped after its submit
       this._pendingCaptures = 0;
       this.capturesDropped = 0;
+      this._processor = null;
+      this.slowSubmitMs = Number.isFinite(options.slowSubmitMs) ? options.slowSubmitMs : SLOW_SUBMIT_MS;
+      this.slowSubmits = 0;
+      this.maxSlowSubmitMs = 0;
     }
 
     /** Whether an indirect dispatch reading `buffer` can have its arguments captured now. */
@@ -151,7 +161,10 @@
           () => {}
         );
       }
-      if (processor) this.configureProcessor(processor);
+      if (processor) {
+        this._processor = processor;
+        this.configureProcessor(processor);
+      }
       return true;
     }
 
@@ -235,10 +248,12 @@
           queue.onSubmittedWorkDone().then(
             () => {
               rec.done = this._now();
+              const gpuMs = rec.done - Math.max(rec.t, this._lastDoneAt);
               if (rec.seq > this._lastDoneSeq) {
                 this._lastDoneSeq = rec.seq;
                 this._lastDoneAt = rec.done;
               }
+              if (gpuMs >= this.slowSubmitMs) this._onSlowSubmit(rec, gpuMs);
             },
             () => {}
           );
@@ -278,9 +293,19 @@
       );
     }
 
-    /** Ring summary: the oldest submits not done before the loss, plus the last done ones. */
-    dump(processor = null, info = null) {
-      const lossAt = this._now();
+    /** Logs one submit that kept the GPU busy for `gpuMs` (bounded to MAX_SLOW_SUBMIT_LOGS lines). */
+    _onSlowSubmit(rec, gpuMs) {
+      this.slowSubmits += 1;
+      if (gpuMs > this.maxSlowSubmitMs) this.maxSlowSubmitMs = gpuMs;
+      if (this.slowSubmits > MAX_SLOW_SUBMIT_LOGS || this._dumped !== null) return;
+      const pipelines = {};
+      const out = this._describe(rec, this._processor, pipelines);
+      out.gpuMs = Math.round(gpuMs);
+      this._emit(`[gpu_breadcrumbs_slow] ${JSON.stringify({ n: this.slowSubmits, submit: out, pipelines })}`);
+    }
+
+    /** One record as plain JSON; fills `pipelines` with the shader hashes of its pipeline ids. */
+    _describe(rec, processor, pipelines) {
       const tracker = processor && processor._diagnosticsTracker;
       const name = (pid) => {
         if (!tracker) return null;
@@ -290,20 +315,33 @@
         if (r) return { vs: hex(r.vsHash), fs: hex(r.fsHash) };
         return null;
       };
+      const out = Object.assign({}, rec);
+      if (rec.done >= 0) out.done = Math.round(rec.done);
+      out.t = Math.round(rec.t);
+      if (rec.disp) out.disp = rec.disp.map((d) => (d.args ? Object.assign({}, d, { args: d.args.v }) : d));
+      for (const d of rec.disp || []) {
+        if (!(d.p in pipelines)) pipelines[d.p] = name(d.p);
+      }
+      for (const [pid] of rec.draws || []) {
+        if (!(pid in pipelines)) pipelines[pid] = name(pid);
+      }
+      return out;
+    }
+
+    _emit(line) {
+      try {
+        if (this._log) this._log(line);
+        else if (typeof console !== 'undefined') console.error(line);
+      } catch (_) {
+        // Logging must never throw out of a GPU callback.
+      }
+    }
+
+    /** Ring summary: the oldest submits not done before the loss, plus the last done ones. */
+    dump(processor = null, info = null) {
+      const lossAt = this._now();
       const pipelines = {};
-      const describe = (rec) => {
-        const out = Object.assign({}, rec);
-        if (rec.done >= 0) out.done = Math.round(rec.done);
-        out.t = Math.round(rec.t);
-        if (rec.disp) out.disp = rec.disp.map((d) => (d.args ? Object.assign({}, d, { args: d.args.v }) : d));
-        for (const d of rec.disp || []) {
-          if (!(d.p in pipelines)) pipelines[d.p] = name(d.p);
-        }
-        for (const [pid] of rec.draws || []) {
-          if (!(pid in pipelines)) pipelines[pid] = name(pid);
-        }
-        return out;
-      };
+      const describe = (rec) => this._describe(rec, processor, pipelines);
       const notDone = (rec) => rec.done < 0 || lossAt - rec.done < DONE_AT_LOSS_MS;
       const first = this._ring.findIndex(notDone);
       const inflight = first < 0 ? [] : this._ring.slice(first, first + DUMP_INFLIGHT);
@@ -317,6 +355,8 @@
         lastDoneAt: Math.round(this._lastDoneAt),
         evictedNotDone: this._evictedNotDone,
         argCapturesDropped: this.capturesDropped,
+        slowSubmits: this.slowSubmits,
+        maxSlowSubmitMs: Math.round(this.maxSlowSubmitMs),
         notDone: first < 0 ? 0 : this._ring.length - first,
         inflight: inflight.map(describe),
         doneBefore: doneBefore.map(describe),
@@ -327,13 +367,7 @@
     _onLost(processor, info) {
       if (this._dumped !== null) return;
       this._dumped = this.dump(processor, info);
-      const line = `[gpu_breadcrumbs] ${JSON.stringify(this._dumped)}`;
-      try {
-        if (this._log) this._log(line);
-        else if (typeof console !== 'undefined') console.error(line);
-      } catch (_) {
-        // Logging must never throw out of device.lost.
-      }
+      this._emit(`[gpu_breadcrumbs] ${JSON.stringify(this._dumped)}`);
     }
   }
 

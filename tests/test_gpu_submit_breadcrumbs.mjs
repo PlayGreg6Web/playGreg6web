@@ -174,3 +174,44 @@ test('indirect dispatch arguments are read back from a copy submitted ahead of t
   assert.deepEqual(dump.inflight[0].disp[0].args, [65535, 4, 1]);
   assert.equal(dump.argCapturesDropped, 1);
 });
+
+test('a submit that keeps the GPU busy past slowSubmitMs is logged without a device loss', async () => {
+  const device = createDevice();
+  let now = 0;
+  const lines = [];
+  const processor = {
+    _diagnosticsTracker: { _computePipelines: new Map([[11, { csHash: '0x1111' }]]), _renderPipelines: new Map() },
+  };
+  const bc = new GpuSubmitBreadcrumbs({ dispatchesPerSubmit: 4, now: () => now, log: (l) => lines.push(l) });
+  bc.install(device, processor);
+
+  bc.noteDispatch(processor, 11, { type: 'dispatchCompute', workgroupX: 65535, workgroupY: 4, workgroupZ: 1 });
+  bc.markPassSubmit('chunk');
+  device.queue.submit([]);  // t=0
+  now = 100;
+  device.queue.submit([]);  // t=100, queued behind the first
+  now = 200;
+  device.completeNext();  // first: 200 ms of GPU time, not slow
+  await tick();
+  now = 1400;
+  device.completeNext();  // second: 1400 - max(100, 200) = 1200 ms
+  await tick();
+  assert.equal(lines.length, 1, lines.join('\n'));
+  assert.ok(lines[0].startsWith('[gpu_breadcrumbs_slow] '), lines[0]);
+  const slow = JSON.parse(lines[0].slice('[gpu_breadcrumbs_slow] '.length));
+  assert.equal(slow.submit.seq, 2);
+  assert.equal(slow.submit.gpuMs, 1200);
+  assert.equal(bc.slowSubmits, 1);
+
+  // Slow submits carry their dispatch notes and shader hashes.
+  bc.noteDispatch(processor, 11, { type: 'dispatchCompute', workgroupX: 65535, workgroupY: 4, workgroupZ: 1 });
+  bc.markPassSubmit('chunk');
+  device.queue.submit([]);
+  now = 3000;
+  device.completeNext();
+  await tick();
+  const second = JSON.parse(lines[1].slice('[gpu_breadcrumbs_slow] '.length));
+  assert.deepEqual(second.submit.disp[0].wg, [65535, 4, 1]);
+  assert.deepEqual(second.pipelines, { 11: { cs: '0x1111' } });
+  assert.equal(Math.round(bc.maxSlowSubmitMs), 1600);
+});
