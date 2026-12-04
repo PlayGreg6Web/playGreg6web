@@ -676,6 +676,24 @@ def _validate_pack_entry_source(
     return bad_source_err
 
 
+def _normalize_dyn_heap(raw: Any) -> dict[str, Any] | None:
+    """Validate stage-level `dyn_heap` (docs/DYNAMIC_DESCRIPTOR_ABI.md, #2419 prototype)."""
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        return None
+    bases = raw.get("bases")
+    if not isinstance(bases, list) or len(bases) > 8:
+        return None
+    norm_bases = []
+    for b in bases:
+        if not isinstance(b, dict) or not _u32(b.get("user_sgpr")):
+            return None
+        norm_bases.append({"user_sgpr": b["user_sgpr"]})
+    words, buffers = raw.get("words"), raw.get("buffers")
+    if not isinstance(words, bool) or not isinstance(buffers, bool):
+        return None
+    return {"version": 1, "bases": norm_bases, "words": words, "buffers": buffers}
+
+
 def _normalize_ro_pack(
     raw_ro_pack: Any,
     *,
@@ -837,6 +855,11 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             if stage != "vertex":
                 return key, None, "malformed rect_list_expanded flag"
             out["rect_list_expanded"] = True
+    if entry.get("dyn_heap") is not None:
+        norm_dh = _normalize_dyn_heap(entry["dyn_heap"])
+        if norm_dh is None:
+            return key, None, "malformed dyn_heap"
+        out["dyn_heap"] = norm_dh
     raw_bindings = entry.get("bindings", [])
     if not isinstance(raw_bindings, list):
         return key, None, "malformed binding"

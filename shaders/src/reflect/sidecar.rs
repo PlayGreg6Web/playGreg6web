@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::pack::write_json_string;
 use crate::rdna2_to_wgsl::{
-    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset, LaneIndexedHeapSource,
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset, DynHeapBinding,
+    LaneIndexedHeapSource,
     MeshOutputLayout, WgslBindingInfo, WgslBindingSource, WgslStageParamInfo, WgslVertexInputInfo,
     write_mesh_output_json, write_wgsl_stage_params_json, write_wgsl_vertex_inputs_json,
 };
@@ -189,6 +190,8 @@ pub enum SidecarBindingSource {
     RoPack,
     /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
     StSpill,
+    /// Runtime-owned dynamic descriptor heap view (`@group(3)` bindings 24-26, #2419 prototype).
+    DynHeap(DynHeapBinding),
     /// Sidecar v3 (`version >= 3`) unresolved read-only binding source.
     Unresolved {
         reason: Option<String>,
@@ -279,6 +282,7 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             },
             WgslBindingSource::RoPack => Self::RoPack,
             WgslBindingSource::StSpill => Self::StSpill,
+            WgslBindingSource::DynHeap(part) => Self::DynHeap(part),
         }
     }
 }
@@ -513,6 +517,9 @@ impl SidecarBindingSource {
             }
             Self::StSpill => {
                 out.push_str("{\"st_spill\": true}");
+            }
+            Self::DynHeap(part) => {
+                let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str());
             }
             Self::Unresolved { reason } => {
                 if let Some(label) = reason.as_deref().filter(|r| is_safe_sidecar_label(r)) {
@@ -2997,6 +3004,13 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
     }
     if val.get("rt_arena").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RtArena);
+    }
+    if let Some(part) = val
+        .get("dyn_heap")
+        .and_then(SidecarJson::as_str)
+        .and_then(DynHeapBinding::parse)
+    {
+        return Ok(SidecarBindingSource::DynHeap(part));
     }
     if let Some(unres) = val.get("unresolved") {
         return match unres {

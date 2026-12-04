@@ -10,6 +10,8 @@ use crate::ir_opt::IrOptStats;
 use crate::pack::write_json_string;
 use crate::wave_emul::WaveEmulMode;
 
+pub use super::dyn_heap::StageDynHeap;
+
 /// Default minimum number of `vec4<u32>` slots in a statically-sized uniform CBV (`cb0`, `cb1`, ...).
 /// Tightly sized to `1` (`16` bytes) so small Xbox Series CBVs (e.g. 48 B / 96 B) are never
 /// over-declared as 256 B uniform blocks in WebGPU.
@@ -471,6 +473,10 @@ pub struct Rdna2TranslateOptions {
     /// attributes) `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex shader, wrap it into a 6-vertex
     /// 2-triangle quad expansion entry point and set [`Rdna2WgslOutput::rect_list_expanded`].
     pub expand_rect_list: bool,
+    /// Prototype (#2419, `docs/DYNAMIC_DESCRIPTOR_ABI.md`): lower read-only buffer loads through a
+    /// `dynamic_offset_unbounded` V# to the runtime's dynamic descriptor heap view (`@group(3)`
+    /// bindings 24-26) instead of a zero dummy binding. Off by default.
+    pub dyn_heap: bool,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -492,6 +498,7 @@ impl Default for Rdna2TranslateOptions {
             extra_vs_output_params: BTreeSet::new(),
             strict_barrier_uniformity: false,
             expand_rect_list: false,
+            dyn_heap: false,
         }
     }
 }
@@ -733,6 +740,46 @@ pub enum WgslBindingSource {
     RoPack,
     /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
     StSpill,
+    /// Runtime-owned dynamic descriptor heap view (`@group(3)` bindings 24-26, #2419).
+    DynHeap(DynHeapBinding),
+}
+
+/// One of the three dynamic descriptor heap view bindings (`docs/DYNAMIC_DESCRIPTOR_ABI.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DynHeapBinding {
+    /// `@binding(24)` `pg6_dyn_meta`: header, heap words, VA ranges.
+    Meta,
+    /// `@binding(25)` `pg6_dyn_arena`: resident buffer resources.
+    Arena,
+    /// `@binding(26)` `pg6_dyn_ctx`: per-dispatch table base byte offsets.
+    Ctx,
+}
+
+impl DynHeapBinding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Meta => "meta",
+            Self::Arena => "arena",
+            Self::Ctx => "ctx",
+        }
+    }
+
+    pub const fn binding(self) -> u32 {
+        match self {
+            Self::Meta => 24,
+            Self::Arena => 25,
+            Self::Ctx => 26,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "meta" => Some(Self::Meta),
+            "arena" => Some(Self::Arena),
+            "ctx" => Some(Self::Ctx),
+            _ => None,
+        }
+    }
 }
 
 /// Reflected vertex input attribute fetched by a vertex stage (`stage_reflection.h`).
@@ -1058,6 +1105,9 @@ pub(crate) fn write_wgsl_bindings_json(
                 WgslBindingSource::StSpill => {
                     out.push_str("{\"st_spill\": true}");
                 }
+                WgslBindingSource::DynHeap(part) => {
+                    let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str());
+                }
             }
         } else if let Some(reason) = b.unresolved_reason
             && !reason.is_empty()
@@ -1182,6 +1232,8 @@ pub struct Rdna2WgslOutput {
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
     pub st_spill: Option<crate::reflect::StageStSpill>,
+    /// Optional dynamic descriptor heap view block (`@group(3)` bindings 24-26, #2419 prototype).
+    pub dyn_heap: Option<StageDynHeap>,
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
     pub raw_address: bool,
@@ -1284,6 +1336,12 @@ impl Rdna2WgslOutput {
             out.push_str("  \"st_spill\": ");
             sp.write_json(&mut out, "  ");
             out.push_str(",\n");
+        }
+        if let Some(ref dh) = self.dyn_heap {
+            out.push_str("  \"dyn_heap\": ");
+            dh.write_json(&mut out);
+            out.push_str(",
+");
         }
         if let Some(ver) = self.rt_prelude_version {
             let _ = writeln!(out, "  \"rt_prelude_version\": {ver},");
@@ -1598,6 +1656,7 @@ mod tests {
             rt_arena: false,
             ro_pack: rp,
             st_spill: sp,
+            dyn_heap: None,
             rt_prelude_version: None,
             bvh_ops: 0,
             raw_address: false,

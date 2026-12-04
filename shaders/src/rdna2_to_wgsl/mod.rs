@@ -18,6 +18,7 @@ mod alu_scalar;
 mod alu_vector;
 mod compute_tgid;
 mod control_flow;
+mod dyn_heap;
 mod frag_inputs;
 mod ir_helpers;
 mod ir_state;
@@ -42,11 +43,13 @@ mod wgsl_emit;
 mod tests;
 #[cfg(test)]
 mod tests_wgsl_parse_errors;
+#[cfg(test)]
+mod tests_dyn_heap;
 
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{
-    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset,
+    CbvDwordSource, CbvIndexedHeapSource, DynHeapBinding, CbvRefSource, CbvRootIndexOffset,
     DEFAULT_COMPUTE_WORKGROUP_SIZE,
     DEFAULT_DYNAMIC_CBV_VEC4_COUNT, DEFAULT_LANE_INDEXED_WINDOW, DEFAULT_MIN_CBV_VEC4_COUNT,
     FssmStageMetadata, FssmVertexInput, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT,
@@ -61,6 +64,7 @@ pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
     write_wgsl_vertex_inputs_json,
 };
+pub use self::dyn_heap::{DYN_HEAP_PRELUDE_WGSL, DYN_HEAP_VERSION, StageDynHeap};
 pub use self::rectlist_expand::expand_rectlist_vertex_shader;
 pub use self::wgsl_compact::compact_wgsl_temp_names;
 pub use self::wgsl_emit::{compact_wgsl_whitespace, translate_rdna2_to_wgsl};
