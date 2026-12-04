@@ -20,6 +20,10 @@
 (function initPlayGta6RingDrainSlicer(root) {
   const DEFAULT_SLICE_MS = 6;
   const MAX_SLICE_MS = 100;
+  // Every Nth consecutive slice under sustained load yields via setTimeout(0) instead of
+  // MessageChannel so Blink's timer / fetch() / WebGPU Mojo queues cannot be starved.
+  // Short bursts (1..N-1 slices) stay on the sub-ms MessageChannel fast path.
+  const DEFAULT_TIMER_YIELD_EVERY = 4;
   // Ring packets per batch while slicing: the deadline is checked between batches.
   const DEFAULT_BATCH_PACKETS = 64;
   // Upper bound on repeated synchronous drains in settleBefore* to guard against pathological rings.
@@ -66,6 +70,18 @@
     return Math.min(MAX_SLICE_MS, n);
   }
 
+  /** Consecutive MessageChannel slice count before yielding via setTimeout(0); 0/false disables. */
+  function resolveTimerYieldEvery(value) {
+    if (value === undefined || value === null || value === '' || value === true) {
+      return DEFAULT_TIMER_YIELD_EVERY;
+    }
+    if (value === false || value === 'false' || value === 'off') return 0;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return DEFAULT_TIMER_YIELD_EVERY;
+    if (n <= 0) return 0;
+    return Math.max(1, Math.floor(n));
+  }
+
   /** One-macrotask yield: MessageChannel (unclamped), setTimeout(0) where there is none. */
   function createMacrotaskScheduler() {
     if (typeof MessageChannel === 'function') {
@@ -77,10 +93,17 @@
       };
       // Node: a pending yield must not hold the process open on its own.
       if (typeof channel.port1.unref === 'function') channel.port1.unref();
-      return (fn) => {
+      const schedule = (fn) => {
         queue.push(fn);
         channel.port2.postMessage(0);
       };
+      schedule.close = () => {
+        queue.length = 0;
+        channel.port1.onmessage = null;
+        try { channel.port1.close(); } catch (_) {}
+        try { channel.port2.close(); } catch (_) {}
+      };
+      return schedule;
     }
     return (fn) => setTimeout(fn, 0);
   }
@@ -101,13 +124,60 @@
       this.processor = processor;
       this.sliceMs = sliceMs;
       this._now = typeof options.now === 'function' ? options.now : defaultNow;
-      this._schedule =
-        typeof options.schedule === 'function' ? options.schedule : createMacrotaskScheduler();
+      this._ownsScheduler = typeof options.schedule !== 'function';
+      this._schedule = this._ownsScheduler ? createMacrotaskScheduler() : options.schedule;
+      this._setTimeoutFn =
+        typeof options.setTimeout === 'function'
+          ? options.setTimeout
+          : typeof options.setTimeoutFn === 'function'
+            ? options.setTimeoutFn
+            : typeof setTimeout === 'function'
+              ? setTimeout
+              : null;
+      this._clearTimeoutFn =
+        typeof options.clearTimeout === 'function'
+          ? options.clearTimeout
+          : typeof options.clearTimeoutFn === 'function'
+            ? options.clearTimeoutFn
+            : typeof clearTimeout === 'function'
+              ? clearTimeout
+              : null;
+      this.timerYieldEvery = resolveTimerYieldEvery(options.timerYieldEvery);
       this.deadlineMs = 0;
       this.unbounded = false;
       this.lastBytesDrained = 0;
       this.pending = false;
-      this.stats = { drains: 0, cutDrains: 0, yields: 0, orderFlushes: 0 };
+      this._pendingKind = 0; // 0 = none, 1 = channel, 2 = timer
+      this._pendingContinue = null;
+      this._pendingTimerId = null;
+      this._channelInFlight = false;
+      this._consecutiveChannelYields = 0;
+      this._disposed = false;
+      this.stats = { drains: 0, cutDrains: 0, yields: 0, timerYields: 0, orderFlushes: 0 };
+
+      this._onChannelTick = () => {
+        this._channelInFlight = false;
+        if (this._disposed || !this.pending || this._pendingKind !== 1) return;
+        const fn = this._pendingContinue;
+        this.pending = false;
+        this._pendingKind = 0;
+        this._pendingContinue = null;
+        this.stats.yields += 1;
+        if (!this.processor._destroyed && typeof fn === 'function') fn();
+      };
+
+      this._onTimerTick = () => {
+        if (this._disposed || !this.pending || this._pendingKind !== 2) return;
+        const fn = this._pendingContinue;
+        this.pending = false;
+        this._pendingKind = 0;
+        this._pendingContinue = null;
+        this._pendingTimerId = null;
+        this._consecutiveChannelYields = 0;
+        this.stats.yields += 1;
+        this.stats.timerYields += 1;
+        if (!this.processor._destroyed && typeof fn === 'function') fn();
+      };
     }
 
     /** True once the running drain is past its deadline (checked between ring batches). */
@@ -128,30 +198,72 @@
       }
     }
 
+    _cancelPending() {
+      this.pending = false;
+      this._pendingKind = 0;
+      this._pendingContinue = null;
+      if (this._pendingTimerId !== null) {
+        const timerId = this._pendingTimerId;
+        this._pendingTimerId = null;
+        const clearFn = this._clearTimeoutFn;
+        if (typeof clearFn === 'function') {
+          try {
+            clearFn(timerId);
+          } catch (_) {
+            // Ignore host clearTimeout errors during teardown.
+          }
+        }
+      }
+    }
+
     /**
      * After a drain: when it made progress but left bytes in the ring, yields one macrotask and
      * then calls `continueDrain` (the handler's own drain-ring path). Returns true when scheduled.
      */
     afterDrain(result, continueDrain) {
       const processor = this.processor;
-      if (this.unbounded || this.pending || processor._destroyed || !result || !(result.bytesDrained > 0)) return false;
+      if (this.unbounded || this.pending || this._disposed || processor._destroyed) return false;
       const avail = ringAvailableBytes(processor.ring);
-      if (!(avail > 0)) return false;
+      if (!(avail > 0)) {
+        this._consecutiveChannelYields = 0;
+        return false;
+      }
+      if (!result || !(result.bytesDrained > 0)) return false;
       this.pending = true;
+      this._pendingContinue = continueDrain;
       this.stats.cutDrains += 1;
-      this._schedule(() => {
-        this.pending = false;
-        this.stats.yields += 1;
-        if (!processor._destroyed) continueDrain();
-      });
+      const useTimer =
+        this.timerYieldEvery > 0 &&
+        this._setTimeoutFn !== null &&
+        this._consecutiveChannelYields + 1 >= this.timerYieldEvery;
+      if (useTimer) {
+        this._pendingKind = 2;
+        this._pendingTimerId = null;
+        const scheduleTimer = this._setTimeoutFn;
+        const timerId = scheduleTimer(this._onTimerTick, 0);
+        if (this.pending && this._pendingKind === 2) {
+          this._pendingTimerId = timerId;
+        }
+      } else {
+        this._pendingKind = 1;
+        this._consecutiveChannelYields += 1;
+        if (!this._channelInFlight) {
+          this._channelInFlight = true;
+          this._schedule(this._onChannelTick);
+        }
+      }
       return true;
     }
 
     /** Before a message that must follow the ring bytes: drains pending or unread ring bytes unsliced. */
     settleBefore(payload, continueDrain) {
-      if (!needsRingOrder(payload) || !this.processor || this.processor._destroyed) return false;
+      if (!needsRingOrder(payload) || !this.processor || this.processor._destroyed || this._disposed) {
+        return false;
+      }
       const ring = this.processor.ring;
       if (!this.pending && !(ringAvailableBytes(ring) > 0)) return false;
+      this._cancelPending();
+      this._consecutiveChannelYields = 0;
       this.stats.orderFlushes += 1;
       this.unbounded = true;
       try {
@@ -165,6 +277,7 @@
           iters < MAX_UNBOUNDED_DRAIN_ITERS &&
           this.lastBytesDrained > 0 &&
           !this.processor._destroyed &&
+          !this._disposed &&
           ringAvailableBytes(ring) > 0
         );
       } finally {
@@ -173,8 +286,18 @@
       return true;
     }
 
+    /** Cancels any pending continuation timer/channel tick and closes owned MessageChannel ports. */
+    dispose() {
+      this._disposed = true;
+      this._cancelPending();
+      this._consecutiveChannelYields = 0;
+      if (this._ownsScheduler && this._schedule && typeof this._schedule.close === 'function') {
+        this._schedule.close();
+      }
+    }
+
     summary() {
-      return { sliceMs: this.sliceMs, ...this.stats };
+      return { sliceMs: this.sliceMs, timerYieldEvery: this.timerYieldEvery, ...this.stats };
     }
   }
 
@@ -235,10 +358,12 @@
     RingDrainSlicer,
     install,
     resolveSliceMs,
+    resolveTimerYieldEvery,
     needsRingOrder,
     settleBeforeMessage,
     createMacrotaskScheduler,
     DEFAULT_SLICE_MS,
+    DEFAULT_TIMER_YIELD_EVERY,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

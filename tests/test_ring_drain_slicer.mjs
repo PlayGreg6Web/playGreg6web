@@ -69,7 +69,9 @@ function setup(sliceMs) {
 
 async function settle(p) {
   for (let i = 0; i < 1000 && (p.ring.availableBytes() > 0 || p._drainSlicer?.pending); i += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) =>
+      p._drainSlicer?._pendingTimerId !== null ? setTimeout(resolve, 0) : setImmediate(resolve),
+    );
   }
   await new Promise((resolve) => setImmediate(resolve));
 }

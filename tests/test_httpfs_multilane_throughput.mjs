@@ -367,6 +367,7 @@ test('8-lane IoWorkerController executes all 8 immutable HTTP Range reads concur
     slabSize: payloadCap,
     slabMaxBytes: 16 * 1024 * 1024,
     prefetchAheadSlabs: 0,
+    maxConcurrentSlabFetches: laneCount,
     opfsL2Enabled: false,
   });
 

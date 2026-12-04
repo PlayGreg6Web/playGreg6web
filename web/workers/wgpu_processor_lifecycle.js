@@ -602,6 +602,9 @@
       return;
     }
     proc._destroyed = true;
+    if (proc._drainSlicer && typeof proc._drainSlicer.dispose === 'function') {
+      proc._drainSlicer.dispose();
+    }
     // W338: release swapchain luminance probe staging buffer cleanly on worker destroy.
     proc._destroySwapchainProbeBuffer();
     // W103: settle queued/in-flight pipeline compiles so nothing writes into a torn-down processor.

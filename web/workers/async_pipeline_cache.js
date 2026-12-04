@@ -2848,7 +2848,7 @@ class AsyncPipelineCache {
     }
     if (this._maxDeferStartMs > 0 && now - this._deferStartSinceMs >= this._maxDeferStartMs) {
       // Safety bound: never starve pipeline compiles forever if an external predicate sticks.
-      this._deferStartSinceMs = 0;
+      // Leave _deferStartSinceMs intact until the current _pump() pass finishes filling slots.
       return false;
     }
     return true;
@@ -2909,74 +2909,86 @@ class AsyncPipelineCache {
   _pump() {
     if (this._lazyPso !== null) this._lazyPso.observe(this);
     if (this._pumpTimer !== null) return;
-    while (this._inFlight < this._concurrencyLimit && this._megaInFlight === 0 && this._queue.length > 0) {
-      if (this._shouldDeferCompileStart()) {
-        this._scheduleDeferRetryTimer();
-        break;
-      }
-      const job = this._pickNextJob();
-      if (!job) {
-        if (this._inFlight === 0 && this._queuedMegaCount > 0 && this._shouldDeferMegaCompute()) {
-          this._scheduleMegaComputeDeferRetry();
+    let deferBypassed = false;
+    try {
+      while (this._inFlight < this._concurrencyLimit && this._megaInFlight === 0 && this._queue.length > 0) {
+        if (!deferBypassed) {
+          if (this._shouldDeferCompileStart()) {
+            this._scheduleDeferRetryTimer();
+            break;
+          }
+          if (this._deferStartSinceMs !== 0) {
+            deferBypassed = true;
+          }
         }
-        break;
-      }
-      job.started = true;
-      job.startedAtMs = this._now();
-      const queueWaitMs = Math.max(0, job.startedAtMs - job.enqueuedAtMs);
-      this._startedJobCount += 1;
-      this._totalQueueWaitMs += queueWaitMs;
-      if (queueWaitMs > this._maxQueueWaitMs) {
-        this._maxQueueWaitMs = queueWaitMs;
-      }
-      this._inFlight += 1;
-      if (!isDemandJob(job)) {
-        job._countedSpeculativeInFlight = true;
-        this._speculativeInFlight += 1;
-      }
-      if (job.isMegaShader) {
-        job._countedMegaInFlight = true;
-        this._megaInFlight += 1;
-        this._megaShaderCompiles += 1;
-      }
-      if (this._inFlight > this._peakInFlightCompiles) {
-        this._peakInFlightCompiles = this._inFlight;
-      }
-      if (typeof job.onStart === 'function') {
-        const startHook = job.onStart;
-        job.onStart = null;
-        let startRes;
-        try {
-          startRes = startHook(job.ownerId, job.ids.size);
-        } catch (err) {
-          this._onSettled(job, null, toError(err));
-          continue;
+        const job = this._pickNextJob();
+        if (!job) {
+          if (this._inFlight === 0 && this._queuedMegaCount > 0 && this._shouldDeferMegaCompute()) {
+            this._scheduleMegaComputeDeferRetry();
+          }
+          break;
         }
-        if (startRes && typeof startRes.then === 'function') {
-          startRes.then(
-            (resolved) => this._continueStartedJob(job, resolved),
-            (err) => {
-              this._onSettled(job, null, toError(err));
-            },
-          );
-          continue;
+        job.started = true;
+        job.startedAtMs = this._now();
+        const queueWaitMs = Math.max(0, job.startedAtMs - job.enqueuedAtMs);
+        this._startedJobCount += 1;
+        this._totalQueueWaitMs += queueWaitMs;
+        if (queueWaitMs > this._maxQueueWaitMs) {
+          this._maxQueueWaitMs = queueWaitMs;
         }
-        if (startRes && typeof startRes === 'object') {
-          if (startRes.cancel === true) {
+        this._inFlight += 1;
+        if (!isDemandJob(job)) {
+          job._countedSpeculativeInFlight = true;
+          this._speculativeInFlight += 1;
+        }
+        if (job.isMegaShader) {
+          job._countedMegaInFlight = true;
+          this._megaInFlight += 1;
+          this._megaShaderCompiles += 1;
+        }
+        if (this._inFlight > this._peakInFlightCompiles) {
+          this._peakInFlightCompiles = this._inFlight;
+        }
+        if (typeof job.onStart === 'function') {
+          const startHook = job.onStart;
+          job.onStart = null;
+          let startRes;
+          try {
+            startRes = startHook(job.ownerId, job.ids.size);
+          } catch (err) {
+            this._onSettled(job, null, toError(err));
+            continue;
+          }
+          if (startRes && typeof startRes.then === 'function') {
+            startRes.then(
+              (resolved) => this._continueStartedJob(job, resolved),
+              (err) => {
+                this._onSettled(job, null, toError(err));
+              },
+            );
+            continue;
+          }
+          if (startRes && typeof startRes === 'object') {
+            if (startRes.cancel === true) {
+              this._abortStartedJob(job);
+              continue;
+            }
+            if (startRes.descriptor !== undefined) job.descriptor = startRes.descriptor;
+            if (startRes.fallbackDescriptor !== undefined) {
+              job.fallbackDescriptor = startRes.fallbackDescriptor;
+            }
+          }
+          if (!job.descriptor) {
             this._abortStartedJob(job);
             continue;
           }
-          if (startRes.descriptor !== undefined) job.descriptor = startRes.descriptor;
-          if (startRes.fallbackDescriptor !== undefined) {
-            job.fallbackDescriptor = startRes.fallbackDescriptor;
-          }
         }
-        if (!job.descriptor) {
-          this._abortStartedJob(job);
-          continue;
-        }
+        this._issue(job, job.descriptor);
       }
-      this._issue(job, job.descriptor);
+    } finally {
+      if (deferBypassed) {
+        this._deferStartSinceMs = 0;
+      }
     }
     if (this._queue.length === 0) this._clearMegaComputeDeferTimer();
   }

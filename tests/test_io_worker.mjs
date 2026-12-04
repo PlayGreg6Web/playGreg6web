@@ -3770,15 +3770,15 @@ function createInstrumentedOpfsDirHandle(options = {}) {
   return dir;
 }
 
-test('W331: DEFAULT_MAX_CONCURRENT_SLAB_FETCHES is 8 while preserving explicit option and profile overrides', () => {
-  assert.equal(DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 8);
-  assert.equal(SLAB_TUNING_PROFILES.default.maxConcurrentSlabFetches, 8);
+test('W331: DEFAULT_MAX_CONCURRENT_SLAB_FETCHES is 4 (< 6 HTTP/1.1 per-origin cap) while preserving explicit option and profile overrides', () => {
+  assert.equal(DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 4);
+  assert.equal(SLAB_TUNING_PROFILES.default.maxConcurrentSlabFetches, 4);
   assert.equal(SLAB_TUNING_PROFILES.video4k.maxConcurrentSlabFetches, 3);
   assert.equal(SLAB_TUNING_PROFILES['low-memory'].maxConcurrentSlabFetches, 2);
 
   const defaultCache = new ImmutableHttpfsCache();
-  assert.equal(defaultCache.maxConcurrentSlabFetches, 8);
-  assert.equal(emptyImmutableCacheStats().maxConcurrentSlabFetches, 8);
+  assert.equal(defaultCache.maxConcurrentSlabFetches, 4);
+  assert.equal(emptyImmutableCacheStats().maxConcurrentSlabFetches, 4);
 
   const overriddenCache = new ImmutableHttpfsCache({ maxConcurrentSlabFetches: 3 });
   assert.equal(overriddenCache.maxConcurrentSlabFetches, 3);

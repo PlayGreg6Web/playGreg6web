@@ -129,7 +129,9 @@
   const DEFAULT_SLAB_PREFETCH_AHEAD = 1; // Lightweight +1 sequential read-ahead slab (opt-out via prefetchAheadSlabs: 0)
   const DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE = 512 * 1024; // Enable default +1 sequential prefetch for production >=512 KiB aligned slabs
   const MAX_SLAB_PREFETCH_AHEAD = 8;
-  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = 8;
+  // Keep default slab fetch concurrency below Chrome's 6-connection per-origin HTTP/1.1 limit
+  // so wgpu_worker shader range fetches always have uncontested socket headroom.
+  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = 4;
   const MAX_CONCURRENT_SLAB_FETCHES = 16;
   const DEFAULT_SEQUENTIAL_THRESHOLD_READS = 3;
   const MAX_STREAM_TRACKER_ENTRIES = 64;
