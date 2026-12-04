@@ -1248,6 +1248,15 @@
                 null
               );
               twinFormat = resolveTwinFormat(rawTwin, null);
+              const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
+              if (actualSampleType) {
+                if (sampleTypeDummies === null) sampleTypeDummies = [];
+                sampleTypeDummies.push({
+                  binding: effectiveBinding,
+                  format: effectiveTexFormat,
+                  sampleType: actualSampleType,
+                });
+              }
             } else {
               const resolvedView = handler._textureView(resourceId, sampledViewDesc);
               if (resolvedView) {

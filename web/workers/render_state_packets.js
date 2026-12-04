@@ -5170,13 +5170,7 @@ class RenderStatePackets {
   }
 
   _createBindGroup(view, offset, payloadBytes) {
-    const ok = createBindGroupCodec(this, view, offset, payloadBytes);
-    const hints = this.sampleTypeHints;
-    if (ok && hints && typeof hints.noteBindGroupLayout === 'function') {
-      const desc = this.bindGroupDescriptors.get(view.getUint32(offset, true));
-      if (desc && desc.sampleTypeDummies) hints.noteBindGroupLayout(desc.layoutId, desc.sampleTypeDummies);
-    }
-    return ok;
+    return createBindGroupCodec(this, view, offset, payloadBytes);
   }
 
   _sanitizeExplicitDynamicOffsets(bindGroupId, bindGroupDesc, rawOffsets) {

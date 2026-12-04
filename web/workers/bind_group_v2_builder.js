@@ -188,6 +188,9 @@
     let hasWritableTexture = false;
     let hasReadOnlyBuffer = false;
     let hasSampledTexture = false;
+    let dummyCount = 0;
+    let nullBindingCount = 0;
+    let fallbackDummyCount = 0;
     let writableStorageTexIds = null;
     let sampleTypeDummies = null;
     let sampleTypeReverseMismatches = null;
@@ -367,6 +370,7 @@
         }
       }
 
+      const isNullBinding = resourceId === 0;
       const descResource = realResource || entryResource;
       const descIsDummy = !realResource;
       let resourceKind = null;
@@ -533,6 +537,10 @@
         }
         descEntry.boundResource = entryResource;
         descEntry.entryUsedDummy = entryUsedDummy;
+        descEntry.isNullBinding = isNullBinding;
+        if (descIsDummy) dummyCount += 1;
+        if (isNullBinding) nullBindingCount += 1;
+        if (entryUsedDummy && !isNullBinding) fallbackDummyCount += 1;
         if (entryUsedTwin) {
           descEntry.isTwinView = true;
           if (entryOut.twinSampleType) descEntry.twinSampleType = entryOut.twinSampleType;
@@ -652,6 +660,9 @@
             const descObj = createBindGroupDescEntry(slot, kind, fallbackRes, true);
             descObj.boundResource = fallbackRes;
             descObj.entryUsedDummy = true;
+            descObj.isNullBinding = false;
+            dummyCount += 1;
+            fallbackDummyCount += 1;
             descObj.buffer = null;
             descObj.texture = null;
             descObj.textureId = 0;
@@ -681,6 +692,9 @@
           const descObj = createBindGroupDescEntry(le.binding, 'sampler', samplerRes, true);
           descObj.boundResource = samplerRes;
           descObj.entryUsedDummy = true;
+          descObj.isNullBinding = false;
+          dummyCount += 1;
+          fallbackDummyCount += 1;
           descObj.buffer = null;
           descObj.texture = null;
           descObj.textureId = 0;
@@ -724,6 +738,9 @@
           const descObj = createBindGroupDescEntry(le.binding, kind, fallbackRes, true);
           descObj.boundResource = fallbackRes;
           descObj.entryUsedDummy = true;
+          descObj.isNullBinding = false;
+          dummyCount += 1;
+          fallbackDummyCount += 1;
           descObj.buffer = null;
           descObj.texture = null;
           descObj.textureId = 0;
@@ -787,6 +804,9 @@
         sampleTypeDummies,
         sampleTypeReverseMismatches,
         sampleTypeNonIntegers,
+        dummyCount,
+        nullBindingCount,
+        fallbackDummyCount,
         overLimits: true,
       });
       flushSampleTypeHintsForLayout(
@@ -806,6 +826,7 @@
     // plane-blit bind groups, keyed by (planeTextureId, viewFormat, sampler, layout) and invalidated
     // on texture/sampler/layout/device changes.
     let bindGroup = null;
+    let fellBackToAllDummies = false;
     let presentxCacheKey = null;
     let presentxTexDesc = null;
     let presentxLiveTexture = null;
@@ -937,7 +958,6 @@
     }
 
     if (!bindGroup) {
-      let fellBackToAllDummies = false;
       const entryPool =
         handler._remapEntryPool ||
         (BindGroupEntryPoolCtor ? (handler._remapEntryPool = new BindGroupEntryPoolCtor()) : null);
@@ -1069,6 +1089,12 @@
         }
       }
     }
+    if (fellBackToAllDummies) {
+      fallbackDummyCount = Math.max(
+        fallbackDummyCount,
+        bgEntryCount || (Array.isArray(record.entries) ? record.entries.length : 0) || 1
+      );
+    }
     handler.processor.bindGroups.set(id, bindGroup);
     handler.bindGroupDescriptors.set(id, {
       id,
@@ -1089,6 +1115,9 @@
       sampleTypeDummies,
       sampleTypeReverseMismatches,
       sampleTypeNonIntegers,
+      dummyCount,
+      nullBindingCount,
+      fallbackDummyCount,
     });
     flushSampleTypeHintsForLayout(
       sampleTypeHints,
@@ -1100,13 +1129,7 @@
       handler.processor._diagnosticsTracker &&
       typeof handler.processor._diagnosticsTracker.recordBindGroupFlags === 'function'
     ) {
-      let dummyCount = 0;
-      for (let dIdx = 0; dIdx < descriptorResources.length; dIdx += 1) {
-        if (descriptorResources[dIdx] && descriptorResources[dIdx].isDummy) {
-          dummyCount += 1;
-        }
-      }
-      handler.processor._diagnosticsTracker.recordBindGroupFlags(id, dummyCount, 0);
+      handler.processor._diagnosticsTracker.recordBindGroupFlags(id, fallbackDummyCount, 0);
     }
     if (isBindingArrayBg) handler.telemetry.bindingArrayBindGroups += 1;
     handler._invalidateRemappedBindGroupsForBindGroup(id);
