@@ -379,6 +379,14 @@ bool VirtualMemoryArena::protections_enforced() {
     return backing::enforces_protection();
 }
 
+bool VirtualMemoryArena::presize_linear_memory() {
+#if defined(__EMSCRIPTEN__)
+    return backing::presize_pool();
+#else
+    return true;
+#endif
+}
+
 bool VirtualMemoryArena::is_valid_protect(PageProtect protect) {
     switch (protect) {
         case PageProtect::NoAccess:

@@ -2746,6 +2746,18 @@ uint64_t pool_end() {
     return align_down(max < kPoolLimit ? max : kPoolLimit, kAllocationGranularity);
 }
 
+// Grows linear memory to cover [0, end) (it never shrinks). With threads another thread may grow it
+// concurrently; emscripten_resize_heap then reports failure, so re-check the size.
+bool grow_heap_to(uint64_t end) {
+    while (static_cast<uint64_t>(emscripten_get_heap_size()) < end) {
+        if (!emscripten_resize_heap(static_cast<size_t>(end)) &&
+            static_cast<uint64_t>(emscripten_get_heap_size()) < end) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // #2419: who grows the runtime heap. Every sbrk that moves the break up is charged to the first
 // frames above the allocator (the JS stack trace of the growing thread; the heap only grows, so the
 // sites' bytes add up to the break). Growth is rare (dlmalloc asks for what it lacks), so the
@@ -2894,6 +2906,10 @@ extern "C" void* __wrap_sbrk(intptr_t increment) {
 
 namespace playgta6::os::backing {
 
+bool presize_pool() {
+    return grow_heap_to(pool_end());
+}
+
 uint8_t* reserve(uint64_t size, uint64_t preferred) {
     // Without the sbrk fence (-Wl,--wrap=sbrk) the runtime heap could grow into the pool: refuse
     // to hand it out. sbrk(0) reaches __wrap_sbrk exactly when the fence is linked in.
@@ -2952,13 +2968,8 @@ bool commit(uint8_t* p, uint64_t len, PageProtect /*protect*/) {
         return false;
     }
     const uint64_t end = start + len;
-    // Grow linear memory to cover the run (it never shrinks). With threads another thread may
-    // grow it concurrently; emscripten_resize_heap then reports failure, so re-check the size.
-    while (static_cast<uint64_t>(emscripten_get_heap_size()) < end) {
-        if (!emscripten_resize_heap(static_cast<size_t>(end)) &&
-            static_cast<uint64_t>(emscripten_get_heap_size()) < end) {
-            return false;
-        }
+    if (!grow_heap_to(end)) {
+        return false;
     }
     // O36 zero-skip: never-committed pages stay zero from memory.grow and are NOT touched.
     // Previously-committed (dirty) pages are marked 64 pages at a time (1 atomic fetch_or per

@@ -26,6 +26,10 @@ bool reset_undo_pages(uint8_t* p, uint64_t len);
 // Applies a protection to committed pages (no-op where protections cannot be enforced).
 bool protect(uint8_t* p, uint64_t len, PageProtect protect);
 bool enforces_protection();
+#if defined(__EMSCRIPTEN__)
+// Grows the linear memory to the end of the guest pool (VirtualMemoryArena::presize_linear_memory).
+bool presize_pool();
+#endif
 
 // #1077: Windows lazy commit (commit-on-first-touch via leaf-locked VEH). When enabled (default
 // on Windows, false elsewhere), commit() calls >= 64 KiB defer OS MEM_COMMIT until first touch or

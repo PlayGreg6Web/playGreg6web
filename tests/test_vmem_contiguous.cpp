@@ -25,7 +25,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif !defined(__EMSCRIPTEN__)
+#elif defined(__EMSCRIPTEN__)
+#include <emscripten/heap.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -2042,6 +2044,33 @@ void test_top_down_uncommitted_placement() {
     }
 }
 
+// #2419: presizing grows the wasm linear memory to the pool end once; commits after it never grow
+// it and still read zero. Native hosts have nothing to presize.
+void test_presize_linear_memory() {
+    CHECK(VirtualMemoryArena::presize_linear_memory());
+#if defined(__EMSCRIPTEN__)
+    const uint64_t presized = static_cast<uint64_t>(emscripten_get_heap_size());
+    CHECK(presized == static_cast<uint64_t>(emscripten_get_heap_max()));
+    CHECK(VirtualMemoryArena::presize_linear_memory());  // already there: no grow, still true
+    CHECK(static_cast<uint64_t>(emscripten_get_heap_size()) == presized);
+#endif
+    VirtualMemoryArena arena;
+    const uint64_t a = arena.reserve(0, 64 * 1024);
+    CHECK(a != 0);
+    CHECK(arena.commit(a, 4 * kPageSize, PageProtect::ReadWrite));
+    const uint8_t* p = arena.translate(a);
+    CHECK(p != nullptr);
+    bool zero = p != nullptr;
+    for (uint64_t i = 0; zero && i < 4 * kPageSize; ++i) {
+        zero = p[i] == 0;
+    }
+    CHECK(zero);
+#if defined(__EMSCRIPTEN__)
+    CHECK(static_cast<uint64_t>(emscripten_get_heap_size()) == presized);
+#endif
+    CHECK(arena.release(a));
+}
+
 int main() {
     std::printf("test_vmem_contiguous\n");
     test_translation_and_contiguity();
@@ -2069,6 +2098,7 @@ int main() {
     test_lazy_commit_concurrent_stress();
     test_rw_lock_chunk_counters_and_arena_reuse();
     test_top_down_uncommitted_placement();
+    test_presize_linear_memory();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_vmem_contiguous: %d failure(s)\n", g_failures);
         return 1;

@@ -1237,6 +1237,13 @@ void ensure_browser_save_dir() {
         os::gdk::gamesave::set_save_dir(kBrowserSaveDir);
     }
 }
+
+// #2419: size the linear memory once before the guest loads (see presize_linear_memory).
+void presize_browser_memory() {
+    if (!os::VirtualMemoryArena::presize_linear_memory()) {
+        os::log("[boot] linear memory presize failed; guest commits grow it");
+    }
+}
 #endif
 
 std::string with_title_args(std::string base, const std::string& title_args) {
@@ -1449,6 +1456,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
     os::win32::reset_relaunch_request();
 #ifdef __EMSCRIPTEN__
     ensure_browser_save_dir();
+    presize_browser_memory();
 #endif
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
@@ -1593,6 +1601,7 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     os::win32::reset_relaunch_request();
 #ifdef __EMSCRIPTEN__
     ensure_browser_save_dir();
+    presize_browser_memory();
 #endif
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;

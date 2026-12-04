@@ -61,7 +61,8 @@
 //   guest memory. The module declares -sMAXIMUM_MEMORY=16GB (the browser limit for memory64;
 //   shared memories must declare a maximum) and starts small: committing guest pages grows the
 //   memory (emscripten_resize_heap) to cover them, so the memory size tracks the highest
-//   committed guest page, never the reservations. Linear memory cannot shrink and wasm has no
+//   committed guest page, never the reservations. The browser boot presizes it to the pool end
+//   once instead (presize_linear_memory). Linear memory cannot shrink and wasm has no
 //   page protection: decommit only updates the bookkeeping and the page is zeroed when it is
 //   committed again (a pool-wide "ever committed" bitmap; never-committed pages are still zero
 //   from the memory grow), and protections are tracked, not enforced.
@@ -391,6 +392,12 @@ public:
     uint64_t space_size() const { return space_size_; }
     // True when page protections are enforced by the host (native builds), false on wasm.
     static bool protections_enforced();
+    // Wasm: grows the linear memory to the end of the guest pool in one step, so later commits never
+    // grow it (#2419). Chrome charges the old plus the new size of commit while a memory.grow runs,
+    // so growing step by step to ~15 GiB peaks near twice that late in a run; one grow while the
+    // memory is still small peaks at its final size. False when the grow failed (commits then grow
+    // the memory as before). Native: nothing to do, true.
+    static bool presize_linear_memory();
 
     uint64_t reserved_bytes() const;
     uint64_t committed_bytes() const;
