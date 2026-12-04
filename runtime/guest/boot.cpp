@@ -715,6 +715,16 @@ struct BootState {
     bool bink_present = false;        // a loaded module named Bink2Scarlett.dll
     uint64_t bink_exports_lifted = 0; // registry exports that are guest (lifted) code
     uint64_t bink_exports_shim = 0;   // registry exports that are host shims (would shadow the DLL)
+    // #2419 bink_rate_log_ms: `[bink-rate]` lines at most this often (0: off), and the frame fields of
+    // the last handles passed to a lifted Bink export (public BINK layout: Frames, FrameNum, ...).
+    uint64_t bink_rate_log_ms = 0;
+    std::atomic<uint64_t> bink_rate_next_ms{0};
+    std::mutex bink_rate_mutex;
+    struct BinkRateHandle {
+        uint64_t va = 0;
+        uint32_t fields[7] = {};  // Width, Height, Frames, FrameNum, LastFrameNum, FrameRate, FrameRateDiv
+    };
+    std::array<BinkRateHandle, 4> bink_rate_handles{};
 
     // Hooks to restore.
     FaultHandler previous_fault_handler = nullptr;
@@ -1904,6 +1914,61 @@ void bink_first_call(BootState& b, size_t index) {
     }
 }
 
+// #2419 bink_rate_log_ms: remembers the frame fields of the handle in rcx and, at most once per
+// interval, logs the cumulative export calls, presents and guest vs. wall clock, so a movie's
+// progress (FrameNum of Frames) can be read against presents and time.
+void bink_rate_hit(BootState& b, const GuestState* state, size_t index) {
+    const std::string& name = b.bink.name(index);
+    const uint64_t va = state->gpr[GuestReg::Rcx];
+    const bool takes_handle = name != "BinkOpenWithOptions" && name.rfind("BinkSet", 0) != 0 && va >= 0x10000;
+    uint32_t fields[7] = {};
+    const bool have = takes_handle && b.arena != nullptr && read_guest_bytes(*b.arena, va, fields, sizeof(fields)) &&
+                      fields[2] != 0 && fields[2] < 10000000u && fields[3] <= fields[2] + 1u;
+    std::lock_guard<std::mutex> lock(b.bink_rate_mutex);
+    if (have) {
+        BootState::BinkRateHandle* slot = nullptr;
+        for (auto& h : b.bink_rate_handles) {
+            if (h.va == va || (slot == nullptr && h.va == 0)) {
+                slot = &h;
+                if (h.va == va) {
+                    break;
+                }
+            }
+        }
+        if (slot == nullptr) {
+            slot = &b.bink_rate_handles[0];
+        }
+        slot->va = va;
+        std::memcpy(slot->fields, fields, sizeof(fields));
+    }
+    const uint64_t now = elapsed_ms();
+    if (now < b.bink_rate_next_ms.load(std::memory_order_relaxed)) {
+        return;
+    }
+    b.bink_rate_next_ms.store(now + b.bink_rate_log_ms, std::memory_order_relaxed);
+    int64_t qpc = 0;
+    (void)os::win32::QueryPerformanceCounter(&qpc);
+    std::string line = "[bink-rate] t_ms=" + std::to_string(now) +
+                       " presents=" + std::to_string(gpu::present_pacer().stats().presents) +
+                       " guest_ms=" + std::to_string(qpc / 1000000) +
+                       " stall_ms=" + std::to_string(os::win32::TotalHostStallNs() / 1000000) +
+                       " gpu_wait_ms=" + std::to_string(os::win32::TotalHostGpuWaitNs() / 1000000) + " calls:";
+    for (size_t i = 0; i < b.bink.size(); ++i) {
+        if (const uint64_t c = b.bink.calls(i); c != 0) {
+            line += " " + b.bink.name(i) + "=" + std::to_string(c);
+        }
+    }
+    for (size_t i = 0; i < b.bink_rate_handles.size(); ++i) {
+        const auto& h = b.bink_rate_handles[i];
+        if (h.va != 0) {
+            line += " h" + std::to_string(i) + "=" + std::to_string(h.fields[3]) + "/" + std::to_string(h.fields[2]) +
+                    "@" + std::to_string(h.fields[5]) + ":" + std::to_string(h.fields[6]) + "," +
+                    std::to_string(h.fields[0]) + "x" + std::to_string(h.fields[1]);
+        }
+    }
+    os::log(line.c_str());
+}
+
 // The stop request and the dispatch / wall-time bounds, which only stop the boot's own thread.
 void check_dispatch_limits(BootState& b, GuestState* state, uint64_t target) {
     if (!t_running_boot) {
@@ -1994,6 +2059,9 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         const long bink_index = b.bink.hit(target, &first);
         if (first && bink_index >= 0) {
             bink_first_call(b, static_cast<size_t>(bink_index));
+        }
+        if (bink_index >= 0 && b.bink_rate_log_ms != 0) {
+            bink_rate_hit(b, state, static_cast<size_t>(bink_index));
         }
     }
     if (b.guest_probes.active()) {
@@ -5045,6 +5113,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "wait_profile_ms", u32)) {
         config.wait_profile_ms = u32;
     }
+    if (json_uint(json, "bink_rate_log_ms", n)) {
+        config.bink_rate_log_ms = n;
+    }
     if (json_uint(json, "xmem_ring_start_ms", n)) {
         config.xmem_ring_start_ms = n;
     }
@@ -5366,6 +5437,8 @@ void reset_boot() {
     b.bink_present = false;
     b.bink_exports_lifted = 0;
     b.bink_exports_shim = 0;
+    b.bink_rate_next_ms.store(0, std::memory_order_relaxed);
+    b.bink_rate_handles = {};
     b.audio_probes.clear();
     b.guest_probes.clear();
     b.sections.clear();
@@ -5457,6 +5530,7 @@ BootResult run_boot(const BootConfig& config) {
     BootState& b = boot();
     b.start = std::chrono::steady_clock::now();
     b.log_progress = config.log_progress;
+    b.bink_rate_log_ms = config.bink_rate_log_ms;
     b.survey = config.survey;
     b.survey_return = config.survey_return;
     b.max_dispatches = config.max_dispatches;

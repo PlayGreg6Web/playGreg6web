@@ -485,6 +485,9 @@ struct BootConfig {
     // #2419: > 0 keeps a per-guest-call-site Sleep / WaitFor* / condvar profile in windows of this
     // many ms (os::win32::wait_profile_keep_windows), exported as runtime diagnostics `wait_profile`.
     uint32_t wait_profile_ms = 0;
+    // #2419: > 0 logs `[bink-rate]` lines (lifted Bink export calls, presents, guest vs. wall clock,
+    // FrameNum/Frames of the handles passed) at most this often, from the Bink export calls.
+    uint64_t bink_rate_log_ms = 0;
     // #2419: record the XMem event ring (os/xmem_event_ring.h) from this many ms after boot start;
     // UINT64_MAX: off. Probes with `ring=REG` dump it, and a guest fault dumps its tail.
     uint64_t xmem_ring_start_ms = UINT64_MAX;
@@ -591,6 +594,7 @@ BootResult run_boot(const BootConfig& config);
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
 //    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump", "section_open_va": 0,
 //    "section_close_va": 0, "section_report_ms": 30000, "wait_profile_ms": 0,
+//    "bink_rate_log_ms": 0,
 //    "indirect_call_cache": true, "xmem_ring_start_ms": 250000, "bind_group_trace": false}
 // Every key is optional, unknown keys are ignored; "report_to_log" sets report_sink to
 // log_report_json. False (config unchanged) if `json` is not a JSON object.

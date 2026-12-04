@@ -2093,6 +2093,8 @@ void test_boot_options_and_report_sink() {
     CHECK(static_cast<bool>(cfg.report_sink));
     CHECK(apply_boot_options_json("{\"report_to_log\": false, \"max_wall_ms\": \"x\"}", cfg));
     CHECK(!cfg.report_sink && cfg.max_wall_ms == 300000);
+    CHECK(cfg.bink_rate_log_ms == 0);
+    CHECK(apply_boot_options_json("{\"bink_rate_log_ms\": 5000}", cfg) && cfg.bink_rate_log_ms == 5000);
 
     // "probes": ';'-separated `--probe` specs for the browser boot, logged instead of written to a file.
     CHECK(cfg.probe_specs.empty() && !cfg.probe_to_log);
