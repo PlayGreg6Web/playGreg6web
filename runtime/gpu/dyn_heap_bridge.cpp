@@ -140,12 +140,21 @@ void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, cons
     }
     words_.swap(fresh);
     ScanStats stats{};
+    std::vector<Resource> previous;
+    previous.swap(candidates_);
     collect_heap_buffers(words_.data(), slots, hooks_.lookup, &candidates_, &stats);
     counters_.heap_slots = slots;
     counters_.heap_buffers = stats.buffers;
     counters_.heap_unmapped = stats.unmapped;
     counters_.candidates = candidates_.size();
-    selection_dirty_ = true;
+    // Most rescans (any descriptor write bumps the generation) name the same buffers: reselecting
+    // then only reshuffles an over-budget selection by recency and churns the arena.
+    const auto same = [](const Resource& a, const Resource& b) {
+        return a.id == b.id && a.va == b.va && a.bytes == b.bytes;
+    };
+    if (!std::equal(previous.begin(), previous.end(), candidates_.begin(), candidates_.end(), same)) {
+        selection_dirty_ = true;
+    }
 }
 
 void DeviceState::select_locked(CommandEncoder& encoder) {
