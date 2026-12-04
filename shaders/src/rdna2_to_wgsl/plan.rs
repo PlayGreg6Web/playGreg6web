@@ -783,8 +783,8 @@ pub(super) fn plan_program(
                     continue;
                 }
                 record_src!(u16::from(*ssrc0));
-                if *sdst == 126 {
-                    // `exec_lo` / `exec` destination (e.g. `s_mov_b64 exec, s[0:1]`).
+                if matches!(*sdst, 126 | 127) {
+                    // `exec_lo` / `exec_hi` / `exec` destination (e.g. `s_mov_b64 exec, s[0:1]`).
                     needs_exec = true;
                 }
                 if let Some(write) = classify_exec_mask_op(inst) {
@@ -917,8 +917,8 @@ pub(super) fn plan_program(
                     // s_addc_u32 / s_subb_u32 / s_cselect_b32 / s_cselect_b64 read SCC
                     needs_scc = true;
                 }
-                if *sdst == 126 {
-                    // `exec_lo` / `exec` destination (e.g. `s_or_b32 exec_lo, exec_lo, s0`).
+                if matches!(*sdst, 126 | 127) {
+                    // `exec_lo` / `exec_hi` / `exec` destination (e.g. `s_or_b32 exec_lo, exec_lo, s0`).
                     needs_exec = true;
                 }
                 let writes_pair = pair0 || *op == 0x25;
@@ -1092,7 +1092,7 @@ pub(super) fn plan_program(
                             vcc_lo_scalar_written = true;
                         } else if sd == 107 {
                             needs_vcc_hi = true;
-                        } else if sd == 126 {
+                        } else if matches!(sd, 126 | 127) {
                             needs_exec = true;
                         }
                     } else if *op == 0x65 {
@@ -1269,12 +1269,12 @@ pub(super) fn plan_program(
                         written_sgprs.insert(sd);
                     } else if sd == 106 {
                         needs_vcc = true;
-                        if *op == 0x182 {
+                        if matches!(*op, 0x182 | 0x360) {
                             vcc_lo_scalar_written = true;
                         }
                     } else if sd == 107 {
                         needs_vcc_hi = true;
-                    } else if sd == 126 {
+                    } else if matches!(sd, 126 | 127) {
                         needs_exec = true;
                     }
                 } else if *op == 0x361 {
@@ -2574,7 +2574,7 @@ pub(super) fn plan_program(
         VertexInputMode::None
     };
 
-    let workgroup_size = if is_mesh {
+    let mut workgroup_size = if is_mesh {
         [options.workgroup_size[0].clamp(1, MAX_MESH_VERTICES), 1, 1]
     } else {
         [
@@ -2603,6 +2603,11 @@ pub(super) fn plan_program(
             max_primitives: max_primitives.clamp(1, MAX_MESH_PRIMITIVES),
             vertex_words,
         };
+        let needed = layout.max_vertices.max(layout.max_primitives);
+        if workgroup_size[0] < needed {
+            let wave_gran = if is_wave32 { 32 } else { 64 };
+            workgroup_size[0] = needed.next_multiple_of(wave_gran).min(MAX_MESH_VERTICES);
+        }
         debug_assert!(layout.is_valid());
         Some(layout)
     } else {

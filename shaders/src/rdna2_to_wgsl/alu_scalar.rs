@@ -343,7 +343,9 @@ impl IrEmitter {
                 } else {
                     let nlo_raw = self.emit_bit_not(lo);
                     let nhi_raw = self.emit_bit_not(hi);
-                    let (nlo, nhi) = if self.subgroups_active() && sdst == 126 {
+                    let (nlo, nhi) = if self.subgroups_active()
+                        && (sdst == 126 || ssrc0 == 126 || sdst == 106)
+                    {
                         self.mask_to_active_subgroup_lanes(nlo_raw, nhi_raw, true)
                     } else {
                         (nlo_raw, nhi_raw)
@@ -1116,7 +1118,7 @@ impl IrEmitter {
                     let lo_raw = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
                     let hi_raw = self.emit_sop2_bitwise_half(op, l_hi, r_hi);
                     let (lo, hi) = if self.subgroups_active()
-                        && sdst == 126
+                        && (sdst == 126 || ssrc0 == 126 || ssrc1 == 126 || sdst == 106)
                         && matches!(op, 0x15 | 0x17 | 0x19 | 0x1B | 0x1D)
                     {
                         self.mask_to_active_subgroup_lanes(lo_raw, hi_raw, true)

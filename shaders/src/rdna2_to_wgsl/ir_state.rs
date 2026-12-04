@@ -105,6 +105,7 @@ pub(super) struct IrEmitter {
     pub(super) is_wave32: bool,
     pub(super) emitted_subgroup_ops: bool,
     pub(super) subgroup_invocation_id_arg: Option<u32>,
+    pub(super) subgroup_size_arg: Option<u32>,
     pub(super) mesh_out_global: Option<Handle<GlobalVariable>>,
     pub(super) mesh_output: Option<MeshOutputLayout>,
     pub(super) emitted_bindings: Vec<WgslBindingInfo>,
@@ -1752,7 +1753,9 @@ impl IrEmitter {
             None
         };
 
-        let vcc_hi_local = if plan.needs_vcc_hi {
+        let vcc_hi_local = if plan.needs_vcc_hi
+            || (subgroups_active && vcc_is_u32 && !plan.is_wave32 && plan.needs_vcc)
+        {
             Some(func.local_variables.append(
                 LocalVariable {
                     name: Some("vcc_hi".to_string()),
@@ -1851,6 +1854,7 @@ impl IrEmitter {
             is_wave32: plan.is_wave32,
             emitted_subgroup_ops: false,
             subgroup_invocation_id_arg: None,
+            subgroup_size_arg: None,
             mesh_out_global,
             mesh_output: plan.mesh_output,
             emitted_bindings,
@@ -2258,7 +2262,9 @@ impl IrEmitter {
                     let wg_id = self.raw_expr(Expression::FunctionArgument(1));
                     let seed_list = self.compute_seed_wg_sgprs.clone();
                     for (reg, comp_idx) in seed_list {
-                        if self.sgpr_locals.contains_key(&reg) {
+                        if self.sgpr_locals.contains_key(&reg)
+                            && !self.scalar_root_const_seeds.iter().any(|&(r, _, _, _)| r == reg)
+                        {
                             let comp = self.emit_expr(Expression::AccessIndex {
                                 base: wg_id,
                                 index: comp_idx,

@@ -45,7 +45,11 @@ impl IrEmitter {
             0x02 => {
                 let u = self.read_src_u32(src0, literal);
                 let out = if self.subgroups_active() {
-                    self.emit_wave_broadcast_first(u)
+                    if self.exec_local.is_some() {
+                        self.emit_wave_readfirstlane_exec(u)
+                    } else {
+                        self.emit_wave_broadcast_first(u)
+                    }
                 } else {
                     u
                 };
@@ -1035,7 +1039,7 @@ impl IrEmitter {
         } else {
             match sdst_override {
                 Some(sd) => self.store_lane_mask(sd, cmp),
-                None => self.store_vcc(cmp),
+                None => self.store_lane_mask(106, cmp),
             }
         }
         true
@@ -3008,7 +3012,8 @@ impl IrEmitter {
                         } else if self.subgroups_active() {
                             let src_val = self.read_src_u32(src0, literal);
                             let lane_lit = self.lit_u32(u32::from(lane));
-                            self.emit_wave_shuffle(src_val, lane_lit)
+                            let safe_lane = self.mask_subgroup_shuffle_lane(lane_lit);
+                            self.emit_wave_shuffle(src_val, safe_lane)
                         } else {
                             self.read_src_u32(src0, literal)
                         }
@@ -3018,10 +3023,16 @@ impl IrEmitter {
                         .map(Vec::len)
                         .filter(|&len| len > 0)
                     {
-                        let mut acc = self.read_src_u32(src0, literal);
                         let raw_lane = self.read_src_u32(src1, literal);
                         let mask63 = self.lit_u32(63);
                         let lane_idx = self.emit_bin(BinaryOperator::And, raw_lane, mask63);
+                        let src_val = self.read_src_u32(src0, literal);
+                        let mut acc = if self.subgroups_active() {
+                            let safe_lane = self.mask_subgroup_shuffle_lane(lane_idx);
+                            self.emit_wave_shuffle(src_val, safe_lane)
+                        } else {
+                            src_val
+                        };
                         for i in 0..slot_len {
                             let (slot_lane, slot_local) = self.vgpr_lane_slots[&vsrc][i];
                             let target = self.lit_u32(u32::from(slot_lane));
@@ -3035,23 +3046,15 @@ impl IrEmitter {
                         let raw_lane = self.read_src_u32(src1, literal);
                         let mask63 = self.lit_u32(63);
                         let lane_idx = self.emit_bin(BinaryOperator::And, raw_lane, mask63);
-                        self.emit_wave_shuffle(src_val, lane_idx)
+                        let safe_lane = self.mask_subgroup_shuffle_lane(lane_idx);
+                        self.emit_wave_shuffle(src_val, safe_lane)
                     } else {
                         self.read_src_u32(src0, literal)
                     }
                 } else {
                     self.read_src_u32(src0, literal)
                 };
-                let sd = vdst & 0x7F;
-                if sd == 106 {
-                    let one = self.lit_u32(1);
-                    let bit = self.emit_bin(BinaryOperator::And, val, one);
-                    let zero = self.lit_u32(0);
-                    let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
-                    self.store_vcc(cond);
-                } else {
-                    self.store_sgpr_u32(sd, val);
-                }
+                self.store_sgpr_u32(vdst & 0x7F, val);
                 true
             }
             // v_writelane_b32 vdst, ssrc0, ssrc1: write scalar data into a lane of vdst.

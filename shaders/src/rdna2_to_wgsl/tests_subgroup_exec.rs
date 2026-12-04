@@ -165,3 +165,139 @@ fn subgroups_switch_dispatch_loop_emits_subgroup_min_lockstep() {
         out.wgsl
     );
 }
+
+#[test]
+fn subgroups_readfirstlane_honors_exec_mask() {
+    // When exec_mask is active, v_readfirstlane_b32 must shuffle from the lowest active lane
+    // (countTrailingZeros of subgroupBallot(exec_mask != 0u)), not lane 0 via subgroupBroadcastFirst.
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10));
+    words.push(enc_sop1(0x24, 20, 14)); // s_and_saveexec_b64 s[20:21], s[14:15]
+    words.push(enc_vop1(0x02, 10, 256)); // v_readfirstlane_b32 s10, v0
+    words.push(enc_vop1(0x01, 1, 10)); // v1 = s10
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("v_readfirstlane with exec_mask must translate");
+    assert!(out.naga_validated);
+    assert!(
+        out.wgsl.contains("subgroupShuffle(") && out.wgsl.contains("countTrailingZeros("),
+        "v_readfirstlane_b32 with active exec_mask must use subgroupShuffle + ctz(exec ballot):\n{}",
+        out.wgsl
+    );
+    assert!(
+        !out.wgsl.contains("subgroupBroadcastFirst("),
+        "v_readfirstlane_b32 with active exec_mask must not ignore exec_mask via subgroupBroadcastFirst:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn subgroups_32bit_exec_lo_and_vccz_use_ballot() {
+    // 32-bit s_mov_b32 exec_lo + s_cbranch_vccnz + v_cmp_lt_u32 vcc under Subgroups:
+    // - 32-bit exec_lo read/write uses read_exec_pair / sg_lane bit extraction (not & 1u)
+    // - v_cmp masks with exec_mask != 0u
+    // - s_cbranch_vccnz tests wave-uniform subgroupBallot(vcc) != 0u
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 126, 128 + 5)); // s_mov_b32 exec_lo, 5
+    words.push(enc_sop1(0x03, 10, 126)); // s_mov_b32 s10, exec_lo
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(106, 256, 128 + 4)); // v_cmp_lt_u32 vcc, v0, 4
+    words.push(enc_sopp(0x07, 1)); // s_cbranch_vccnz +1
+    words.push(enc_vop1(0x01, 1, 10));
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("32-bit exec_lo and vccnz must translate");
+    assert!(out.naga_validated);
+    assert!(
+        out.wgsl.contains("subgroupBallot(") && out.wgsl.contains("sg_lane"),
+        "expected subgroupBallot + sg_lane for 32-bit exec_lo and vccnz:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn subgroups_vcc_u32_and_readlane_and_bpermute_mask_lane() {
+    // v_readlane_b32 vcc_lo, v0, 35 (const lane >= 32) + v_cmp_lt_u32 vcc + ds_bpermute_b32:
+    // - v_readlane_b32 -> vcc_lo sets vcc_is_u32=true, stores full 32-bit value, masks lane by sg_size-1
+    // - v_cmp -> vcc_is_u32 stores subgroupBallot(cond).x (and .y on wave64)
+    // - ds_bpermute_b32 masks src_lane by sg_size-1 so Wave32 GPUs never hit UB
+    let mut words = Vec::new();
+    // v_readlane_b32 vcc_lo (106), v0 (256), 35 (inline const 128+35)
+    words.extend_from_slice(&enc_vop3(0x360, 106, 256, 128 + 35, 0, false, 0, 0, 0));
+    // s_cbranch_vccz +1 (tests u32 vcc)
+    words.push(enc_sopp(0x06, 1));
+    // v_cmp_lt_u32 vcc, v0, 8
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(106, 256, 128 + 8));
+    // ds_bpermute_b32 v2, v0, v0 (op 0xB6)
+    words.extend_from_slice(&enc_ds(0xB6, 0, 0, 0, 0, 0, 2));
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 2, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("vcc_is_u32 + readlane + bpermute must translate");
+    assert!(out.naga_validated);
+    assert!(
+        out.wgsl.contains("@builtin(subgroup_size)"),
+        "shuffle lane masking must use @builtin(subgroup_size) for Wave32 safety:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("subgroupBallot("),
+        "v_cmp into u32-backed vcc under Subgroups must store subgroupBallot:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn subgroups_inverting_salu_masks_wave32_upper_bits_for_vcc_and_exec_src() {
+    // s_not_b64 vcc, s[14:15] and s_andn2_b64 s[16:17], exec, s[14:15] must mask to
+    // active subgroup lanes under Subgroups so Wave32 upper bits never falsely set scc=true.
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10));
+    words.push(enc_sop1(0x08, 106, 14)); // s_not_b64 vcc, s[14:15]
+    words.push(enc_sop2(0x15, 16, 126, 14)); // s_andn2_b64 s[16:17], exec, s[14:15]
+    words.push(enc_vop1(0x01, 1, 16));
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("inverting SALU ops must translate");
+    assert!(out.naga_validated);
+    assert!(
+        out.wgsl.contains("subgroupBallot(true)"),
+        "inverting 64-bit SALU ops touching vcc/exec must mask with subgroupBallot(true):\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn mesh_workgroup_size_expands_for_static_counts_above_64() {
+    // A mesh shader with GS_ALLOC_REQ (64 verts, 84 prims) must expand @workgroup_size beyond 64
+    // so lanes 64..83 are reachable and primitives 64..83 are not dropped.
+    // s_mov_b32 m0, (84 << 12) | 64; s_sendmsg sendmsg(GS_ALLOC_REQ); s_endpgm
+    let alloc_word = (84u32 << 12) | 64u32;
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 124, 255)); // s_mov_b32 m0, literal
+    words.push(alloc_word);
+    words.push(enc_sopp(0x10, u16::from(crate::rdna2::SENDMSG_ID_GS_ALLOC_REQ))); // s_sendmsg GS_ALLOC_REQ
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Mesh,
+        wave_emul_mode: WaveEmulMode::Subgroups,
+        workgroup_size: [64, 1, 1],
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+        .expect("mesh shader with 84 prims must translate");
+    assert!(out.naga_validated);
+    assert!(
+        out.wgsl.contains("@workgroup_size(128, 1, 1)")
+            || out.wgsl.contains("@workgroup_size(96, 1, 1)"),
+        "mesh workgroup_size must expand to cover max_primitives=84:\n{}",
+        out.wgsl
+    );
+}

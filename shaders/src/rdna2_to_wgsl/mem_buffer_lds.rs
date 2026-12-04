@@ -2758,7 +2758,8 @@ impl IrEmitter {
                             let t2_clamped = self.emit_bin(BinaryOperator::And, t2, mask31);
                             let src_lane =
                                 self.emit_bin(BinaryOperator::InclusiveOr, hi_bit, t2_clamped);
-                            self.emit_wave_shuffle(fallback_val, src_lane)
+                            let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
+                            self.emit_wave_shuffle(fallback_val, safe_lane)
                         }
                     };
                     self.store_vgpr_u32(vdst, res);
@@ -2771,7 +2772,8 @@ impl IrEmitter {
                     let mask63 = self.lit_u32(63);
                     let lane_raw = self.emit_bin(BinaryOperator::ShiftRight, addr_u, two);
                     let src_lane = self.emit_bin(BinaryOperator::And, lane_raw, mask63);
-                    let res = self.emit_wave_shuffle(fallback_val, src_lane);
+                    let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
+                    let res = self.emit_wave_shuffle(fallback_val, safe_lane);
                     self.store_vgpr_u32(vdst, res);
                     return true;
                 }

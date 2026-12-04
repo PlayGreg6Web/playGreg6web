@@ -1404,15 +1404,6 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         return seeded;
     }
 
-    if is_mesh {
-        for c in 0..3u8 {
-            if sgprs.contains(&c) && read_before_write_sgprs.contains(&c) {
-                seeded.push((c, u32::from(c)));
-            }
-        }
-        return seeded;
-    }
-
     let mut smem_rbw_mask: u32 = 0;
     for &r in smem_rbw_base_sgprs {
         if r <= MAX_USER_DATA_TGID_SGPR {
@@ -1430,6 +1421,18 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         inst_storage_tex_dispatches,
         inst_tex_dispatches,
     );
+
+    if is_mesh {
+        for c in 0..3u8 {
+            if sgprs.contains(&c)
+                && read_before_write_sgprs.contains(&c)
+                && !user_mask_contains(occupied_user_mask, c)
+            {
+                seeded.push((c, u32::from(c)));
+            }
+        }
+        return seeded;
+    }
 
     let max_occupied = if occupied_user_mask == 0 {
         None

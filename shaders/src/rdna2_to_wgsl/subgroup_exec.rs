@@ -8,8 +8,8 @@
 //! `s_ff1_i32_b64`, `v_mbcnt_{lo,hi}`, and `subgroupMin` lockstep state-machine loops.
 
 use naga::{
-    BinaryOperator, Block, CollectiveOperation, Expression, Handle, Span, Statement,
-    SubgroupOperation, SwitchCase,
+    BinaryOperator, Binding, Block, BuiltIn, CollectiveOperation, Expression, FunctionArgument,
+    Handle, Literal, LocalVariable, MathFunction, Span, Statement, SubgroupOperation, SwitchCase,
 };
 
 use crate::rdna2_cfg::{ExecMaskOp, ExecMaskWrite};
@@ -18,6 +18,201 @@ use crate::wave_emul::emit_subgroup_collective;
 use super::ir_state::IrEmitter;
 
 impl IrEmitter {
+    /// Emit `@builtin(subgroup_size) sg_size: u32`, lazily adding the entry-point argument.
+    pub(super) fn emit_subgroup_size(&mut self) -> Handle<Expression> {
+        self.emitted_subgroup_ops = true;
+        let idx = if let Some(idx) = self.subgroup_size_arg {
+            idx
+        } else {
+            let idx = self.func.arguments.len() as u32;
+            self.func.arguments.push(FunctionArgument {
+                name: Some("sg_size".to_string()),
+                ty: self.types.u32_ty,
+                binding: Some(Binding::BuiltIn(BuiltIn::SubgroupSize)),
+            });
+            self.subgroup_size_arg = Some(idx);
+            idx
+        };
+        self.raw_expr(Expression::FunctionArgument(idx))
+    }
+
+    /// Mask a `subgroupShuffle` lane index so it is always `< subgroup_size` (avoiding UB on
+    /// Wave32 NVIDIA/Apple or Wave16 Intel GPUs while preserving `0..63` on Wave64 GPUs).
+    pub(super) fn mask_subgroup_shuffle_lane(
+        &mut self,
+        lane: Handle<Expression>,
+    ) -> Handle<Expression> {
+        if matches!(self.func.expressions[lane], Expression::Literal(Literal::U32(0))) {
+            return lane;
+        }
+        let sg_size = self.emit_subgroup_size();
+        let one = self.lit_u32(1);
+        let sg_mask = self.emit_bin(BinaryOperator::Subtract, sg_size, one);
+        let clamped = if self.is_wave32 {
+            let mask31 = self.lit_u32(31);
+            self.emit_bin(BinaryOperator::And, lane, mask31)
+        } else {
+            lane
+        };
+        self.emit_bin(BinaryOperator::And, clamped, sg_mask)
+    }
+
+    /// Emit `v_readfirstlane_b32` honoring `exec_mask` under `WaveEmulMode::Subgroups`:
+    /// broadcasts the value from the lowest active lane (`exec_mask != 0u`), falling back to
+    /// lane 0 when no lane is active.
+    pub(super) fn emit_wave_readfirstlane_exec(
+        &mut self,
+        value: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let (lo, hi) = self.read_exec_pair();
+        let zero = self.lit_u32(0);
+        let lo_nz = self.emit_bin(BinaryOperator::NotEqual, lo, zero);
+        let lo_tz = self.emit_expr(Expression::Math {
+            fun: MathFunction::CountTrailingZeros,
+            arg: lo,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        });
+        let first_lane = if self.is_wave32 {
+            self.emit_select(lo_nz, lo_tz, zero)
+        } else {
+            let hi_nz = self.emit_bin(BinaryOperator::NotEqual, hi, zero);
+            let hi_tz = self.emit_expr(Expression::Math {
+                fun: MathFunction::CountTrailingZeros,
+                arg: hi,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            });
+            let c32 = self.lit_u32(32);
+            let hi_lane = self.emit_bin(BinaryOperator::Add, c32, hi_tz);
+            let hi_or_zero = self.emit_select(hi_nz, hi_lane, zero);
+            self.emit_select(lo_nz, lo_tz, hi_or_zero)
+        };
+        self.emit_wave_shuffle(value, first_lane)
+    }
+
+    /// Update per-lane `exec_mask` from a 32-bit write to `exec_lo` (`126`) under `Subgroups`.
+    pub(super) fn store_exec_lo_u32(&mut self, val: Handle<Expression>) {
+        let Some(local) = self.exec_local else {
+            return;
+        };
+        if self.is_wave32 {
+            let zero = self.lit_u32(0);
+            self.store_exec_from_mask(val, zero);
+        } else {
+            let sg_lane = self.emit_subgroup_invocation_id();
+            let c32 = self.lit_u32(32);
+            let in_lo = self.emit_bin(BinaryOperator::Less, sg_lane, c32);
+            let mask31 = self.lit_u32(31);
+            let sh = self.emit_bin(BinaryOperator::And, sg_lane, mask31);
+            let shifted = self.emit_bin(BinaryOperator::ShiftRight, val, sh);
+            let one = self.lit_u32(1);
+            let bit = self.emit_bin(BinaryOperator::And, shifted, one);
+            let old = self.load_local(local);
+            let updated = self.emit_select(in_lo, bit, old);
+            self.store_local(local, updated);
+        }
+    }
+
+    /// Update per-lane `exec_mask` from a 32-bit write to `exec_hi` (`127`) under `Subgroups`.
+    pub(super) fn store_exec_hi_u32(&mut self, val: Handle<Expression>) {
+        if self.is_wave32 {
+            return;
+        }
+        let Some(local) = self.exec_local else {
+            return;
+        };
+        let sg_lane = self.emit_subgroup_invocation_id();
+        let c32 = self.lit_u32(32);
+        let in_hi = self.emit_bin(BinaryOperator::GreaterEqual, sg_lane, c32);
+        let mask31 = self.lit_u32(31);
+        let sh = self.emit_bin(BinaryOperator::And, sg_lane, mask31);
+        let shifted = self.emit_bin(BinaryOperator::ShiftRight, val, sh);
+        let one = self.lit_u32(1);
+        let bit = self.emit_bin(BinaryOperator::And, shifted, one);
+        let old = self.load_local(local);
+        let updated = self.emit_select(in_hi, bit, old);
+        self.store_local(local, updated);
+    }
+
+    /// Mask a per-lane compare/carry condition with `exec_mask != 0u` under `Subgroups` so
+    /// inactive lanes never set bits in `vcc` or SGPR ballot masks.
+    pub(super) fn mask_cond_with_exec(&mut self, cond: Handle<Expression>) -> Handle<Expression> {
+        if !self.subgroups_active() || self.exec_local.is_none() {
+            return cond;
+        }
+        if matches!(self.func.expressions[cond], Expression::Literal(Literal::Bool(false))) {
+            return cond;
+        }
+        let exec_u = self.load_exec();
+        let zero = self.lit_u32(0);
+        let active = self.emit_bin(BinaryOperator::NotEqual, exec_u, zero);
+        self.emit_bin(BinaryOperator::LogicalAnd, cond, active)
+    }
+
+    /// Wave-uniform `vcc != 0` check under `Subgroups` when `vcc` is stored as a per-lane `bool`.
+    pub(super) fn load_vcc_nonzero_subgroups_bool(&mut self) -> Handle<Expression> {
+        if self.vcc_local.is_none() {
+            return self.lit_bool(false);
+        }
+        let v = self.load_vcc();
+        let ballot = self.emit_wave_ballot(v);
+        let lo = self.emit_expr(Expression::AccessIndex {
+            base: ballot,
+            index: 0,
+        });
+        let combined = if self.is_wave32 {
+            lo
+        } else {
+            let hi = self.emit_expr(Expression::AccessIndex {
+                base: ballot,
+                index: 1,
+            });
+            self.emit_bin(BinaryOperator::InclusiveOr, lo, hi)
+        };
+        let zero = self.lit_u32(0);
+        self.emit_bin(BinaryOperator::NotEqual, combined, zero)
+    }
+
+    /// Extract this lane's `vcc` bit when `vcc_is_u32` and `subgroups_active()`.
+    pub(super) fn load_vcc_u32_subgroups(
+        &mut self,
+        vcc_local: Handle<LocalVariable>,
+    ) -> Handle<Expression> {
+        let lo = self.load_local(vcc_local);
+        let hi = if !self.is_wave32
+            && let Some(hi_local) = self.vcc_hi_local
+        {
+            self.load_local(hi_local)
+        } else {
+            self.lit_u32(0)
+        };
+        self.extract_lane_bit_from_mask(lo, hi)
+    }
+
+    /// Store a per-lane boolean into `u32`-backed `vcc` via `subgroupBallot(val)` under `Subgroups`.
+    pub(super) fn store_vcc_u32_subgroups(&mut self, val: Handle<Expression>) {
+        let ballot = self.emit_wave_ballot(val);
+        let lo = self.emit_expr(Expression::AccessIndex {
+            base: ballot,
+            index: 0,
+        });
+        if let Some(local) = self.vcc_local {
+            self.store_local(local, lo);
+        }
+        if !self.is_wave32
+            && let Some(hi_local) = self.vcc_hi_local
+        {
+            let hi = self.emit_expr(Expression::AccessIndex {
+                base: ballot,
+                index: 1,
+            });
+            self.store_local(hi_local, hi);
+        }
+    }
+
     /// Emit `subgroupMin(value)` (`u32`) for subgroup-lockstep state-machine scheduling.
     pub(super) fn emit_wave_min_u32(&mut self, value: Handle<Expression>) -> Handle<Expression> {
         self.emitted_subgroup_ops = true;

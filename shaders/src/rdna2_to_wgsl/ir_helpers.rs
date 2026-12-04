@@ -2066,7 +2066,13 @@ impl IrEmitter {
         } else if reg == 124 {
             self.load_m0()
         } else if reg == 126 {
-            self.load_exec()
+            if self.subgroups_active() && self.exec_local.is_some() {
+                self.read_exec_pair().0
+            } else {
+                self.load_exec()
+            }
+        } else if reg == 127 && self.subgroups_active() && self.exec_local.is_some() {
+            self.read_exec_pair().1
         } else {
             self.lit_u32(0)
         }
@@ -2082,8 +2088,14 @@ impl IrEmitter {
         } else if reg == 124 {
             self.store_m0(val);
         } else if reg == 126 {
-            // `exec_lo` destination: keep this lane's bit.
-            self.store_exec_lane_bit(val);
+            if self.subgroups_active() {
+                self.store_exec_lo_u32(val);
+            } else {
+                // `exec_lo` destination: keep this lane's bit.
+                self.store_exec_lane_bit(val);
+            }
+        } else if reg == 127 && self.subgroups_active() {
+            self.store_exec_hi_u32(val);
         }
     }
 
@@ -2126,6 +2138,9 @@ impl IrEmitter {
             return self.lit_bool(false);
         };
         if self.vcc_is_u32 {
+            if self.subgroups_active() {
+                return self.load_vcc_u32_subgroups(local);
+            }
             let raw = self.load_local(local);
             let one = self.lit_u32(1);
             let bit = self.emit_bin(BinaryOperator::And, raw, one);
@@ -2143,6 +2158,9 @@ impl IrEmitter {
     /// `vcc_lo`. In Wave64 with a scalar `vcc_hi_local`, it tests `(vcc | vcc_hi) != 0u`.
     pub(super) fn load_vcc_nonzero(&mut self) -> Handle<Expression> {
         if !self.vcc_is_u32 {
+            if self.subgroups_active() {
+                return self.load_vcc_nonzero_subgroups_bool();
+            }
             return self.load_vcc();
         }
         let lo = if let Some(local) = self.vcc_local {
@@ -2166,6 +2184,10 @@ impl IrEmitter {
     /// `val` directly in boolean subgroup-ballot mode). In Wave64, also clears `vcc_hi_local`
     /// if allocated since a 64-bit `vcc` lane-mask write overwrites both halves.
     pub(super) fn store_vcc(&mut self, val: Handle<Expression>) {
+        if self.subgroups_active() && self.vcc_is_u32 {
+            self.store_vcc_u32_subgroups(val);
+            return;
+        }
         if let Some(local) = self.vcc_local {
             if self.vcc_is_u32 {
                 let u = match self.func.expressions[val] {
@@ -2750,6 +2772,7 @@ impl IrEmitter {
     /// masks are canonically `(lo = lane bit, hi = 0)`. In [`WaveEmulMode::Subgroups`], SGPR
     /// destinations receive the hardware `subgroupBallot(cond)` `.xy` 64-bit lane mask directly.
     pub(super) fn store_lane_mask(&mut self, sdst: u8, cond: Handle<Expression>) {
+        let cond = self.mask_cond_with_exec(cond);
         let sd7 = sdst & 0x7F;
         if sd7 == 106 {
             self.store_vcc(cond);
