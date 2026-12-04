@@ -553,6 +553,10 @@ struct BootConfig {
     // commands get their record read back and classified against the writable bindings before
     // them, logged as [i105w]. 0 = off (default); env PG6_INDIRECT_WRITER_TRACE where no option does.
     uint32_t indirect_writer_trace = 0;
+    // No samples before this many ms after boot (late world frames); env PG6_INDIRECT_WRITER_TRACE_FROM_MS.
+    uint32_t indirect_writer_trace_from_ms = 0;
+    // Only these type-105 compute shaders ("hex,hex"); env PG6_INDIRECT_WRITER_TRACE_CS.
+    std::string indirect_writer_trace_cs;
     // #2419 prototype: dynamic descriptor heap view for `dyn_heap` stages (gpu/dyn_heap_bridge.h,
     // docs/DYNAMIC_DESCRIPTOR_ABI.md). Off by default; env PG6_DYNAMIC_DESCRIPTORS=1 where no option
     // does. `dynamic_descriptors_mb`: arena size (default 256, at most 512).

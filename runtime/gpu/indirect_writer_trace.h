@@ -17,6 +17,12 @@
 // that skips an emitted dispatch (pipeline still compiling) shows up as "same" with X == 0.
 //
 // Enabled with boot option `indirect_writer_trace` / env PG6_INDIRECT_WRITER_TRACE = N (samples).
+// `indirect_writer_trace_from_ms` / PG6_INDIRECT_WRITER_TRACE_FROM_MS holds sampling until that many
+// ms after boot (late world frames). A record in CPU-visible guest memory also logs what the guest
+// CPU sees there at recording time ("cpu x y z"; "cpu -": not CPU-visible), which tells a guest CPU
+// write from a GPU writer; a record whose CPU view is >= 32768 groups is always sampled.
+// `indirect_writer_trace_cs` / PG6_INDIRECT_WRITER_TRACE_CS = "hex,hex" samples only (every command of)
+// those type-105 compute shaders.
 // Log lines start with "[i105w]".
 #pragma once
 
@@ -112,6 +118,8 @@ struct Sample {
     uint64_t shader = 0;  // the consumer's compute shader hash (0: mesh / draw)
     uint64_t frame = 0;
     Verdict verdict{};
+    uint32_t cpu_words[3] = {0, 0, 0};  // guest CPU view of the record at recording time
+    bool cpu_visible = false;
     bool reported = false;
 };
 
@@ -142,7 +150,13 @@ public:
     void configure(uint32_t samples, LogFn log);
     bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
     void set_present_count(std::function<uint64_t()> fn);
+    // No samples (records or writers) are taken while `open` returns false (unset: always open).
+    void set_sample_gate(std::function<bool()> open);
+    // Only commands whose compute shader is listed are sampled, all of them (empty: no filter).
+    void set_consumers(std::unordered_set<uint64_t> shaders);
     uint64_t frame() const;
+    // The guest CPU view of the record the next begin_sample is for (CPU-visible args buffers only).
+    void note_cpu_view(uint32_t args_id, uint64_t args_offset, const uint32_t words[3]);
 
     void note_write(Write w);  // a home binding is mapped back to its guest range here
     void note_relocation(uint32_t home_id, uint64_t home_offset, uint64_t va, uint64_t size);
@@ -163,6 +177,13 @@ private:
     mutable std::mutex mu_;
     LogFn log_;
     std::function<uint64_t()> present_count_;
+    std::function<bool()> gate_;
+    struct CpuView {
+        uint32_t args_id = 0;
+        uint64_t args_offset = 0;
+        uint32_t words[3] = {0, 0, 0};
+        bool valid = false;
+    } cpu_view_;
     WriteLog log_ring_;
     RelocationMap relocations_;
     std::unique_ptr<Sample[]> samples_;
@@ -175,6 +196,8 @@ private:
     uint64_t unwritten_ = 0;  // landed with the sentinel still in place (read-back wrote nothing)
     uint64_t sample_frame_ = UINT64_MAX;
     uint32_t frame_samples_ = 0;
+    uint32_t forced_ = 0;  // samples taken out of the stride (huge CPU view, listed consumer)
+    std::unordered_set<uint64_t> consumers_;  // empty: every consumer
     std::unordered_set<uint32_t> args_buffers_;  // buffers read as ExecuteIndirect arguments (bounded)
     std::unique_ptr<WriterSample[]> writers_;
     uint32_t writer_capacity_ = 0;
@@ -187,5 +210,11 @@ private:
 };
 
 Trace& global();
+
+// Boot setup of global(): each option falls back to its env var when 0 / empty
+// (PG6_INDIRECT_WRITER_TRACE, _FROM_MS, _CS). Nothing happens when no sample count is given.
+void configure_from_boot(uint32_t samples, uint32_t from_ms, std::string consumers_csv, Trace::LogFn log);
+// "hex,hex" -> shader hashes (zero / unparsable items skipped).
+std::unordered_set<uint64_t> parse_consumers(const std::string& csv);
 
 }  // namespace playgta6::gpu::writer_trace

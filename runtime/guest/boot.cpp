@@ -5036,6 +5036,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "indirect_writer_trace", u32)) {
         config.indirect_writer_trace = u32;
     }
+    if (json_uint32(json, "indirect_writer_trace_from_ms", u32)) {
+        config.indirect_writer_trace_from_ms = u32;
+    }
     if (const std::string_view dd = json_value(json, "dynamic_descriptors"); dd == "true" || dd == "false") {
         config.dynamic_descriptors = dd == "true";
     }
@@ -5097,6 +5100,7 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
         }
         config.probe_to_log = !config.probe_specs.empty();
     }
+    json_string(json, "indirect_writer_trace_cs", config.indirect_writer_trace_cs);
     std::string dump_dir;
     if (json_string(json, "dump_pipelines_dir", dump_dir) && !dump_dir.empty()) {
         config.dump_pipelines_dir = std::move(dump_dir);
@@ -5568,13 +5572,9 @@ BootResult run_boot(const BootConfig& config) {
         }
     }
     {
-        uint32_t samples = config.indirect_writer_trace;
-        if (const char* v = std::getenv("PG6_INDIRECT_WRITER_TRACE"); samples == 0 && v != nullptr) {
-            samples = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-        }
-        if (samples != 0) {
-            gpu::writer_trace::global().configure(samples, [](const std::string& line) { os::log(line); });
-        }
+        gpu::writer_trace::configure_from_boot(config.indirect_writer_trace, config.indirect_writer_trace_from_ms,
+                                               config.indirect_writer_trace_cs,
+                                               [](const std::string& line) { os::log(line); });
     }
     if (config.wait_profile_ms != 0) {
         os::win32::wait_profile_keep_windows(config.wait_profile_ms);

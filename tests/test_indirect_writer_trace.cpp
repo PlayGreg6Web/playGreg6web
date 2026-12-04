@@ -131,6 +131,55 @@ void test_writer_samples() {
     CHECK(found);
 }
 
+void test_gate_and_cpu_view() {
+    wt::Trace t;
+    std::vector<std::string> lines;
+    t.configure(4, [&](const std::string& l) { lines.push_back(l); });
+    bool open = false;
+    t.set_sample_gate([&] { return open; });
+    const uint32_t cpu[3] = {0xFF00u, 1, 1};
+    t.note_cpu_view(9, 64, cpu);
+    CHECK(t.begin_sample(105, 9, 64, 0, 0) == nullptr);  // gate closed: nothing sampled
+    CHECK(t.begin_writer_sample(9, 0, 64, 0x2, false) == nullptr);
+    open = true;
+    // The pending view was consumed by the gated call: this sample has none.
+    wt::Sample* plain = t.begin_sample(105, 9, 64, 0, 0);
+    CHECK(plain != nullptr && !plain->cpu_visible);
+    const uint32_t small[3] = {12, 1, 1};
+    t.note_cpu_view(9, 32, small);
+    CHECK(t.begin_sample(105, 9, 32, 0, 0) == nullptr);  // small CPU view, off-stride: not sampled
+    for (int i = 0; i < 4; ++i) {
+        t.note_cpu_view(9, 128, cpu);  // a view for another record is dropped, not carried over
+        CHECK(t.begin_sample(105, 9, 96, 0, 0) == nullptr);
+    }
+    t.note_cpu_view(9, 64, cpu);
+    wt::Sample* s = t.begin_sample(105, 9, 64, 0, 0);
+    CHECK(s != nullptr && s->cpu_visible && s->cpu_words[0] == 0xFF00u);  // huge CPU view: forced
+    for (wt::Sample* x : {plain, s}) {
+        if (x != nullptr) {
+            x->words[0] = 0xFF00u;
+            x->words[1] = 1;
+            x->words[2] = 1;
+            x->done[0].store(1);
+        }
+    }
+    t.poll();
+    bool with_cpu = false;
+    bool without_cpu = false;
+    for (const std::string& l : lines) {
+        with_cpu = with_cpu || l.find("xyz 65280 1 1") != std::string::npos && l.find("cpu 65280 1 1") != std::string::npos;
+        without_cpu = without_cpu || l.find("xyz 65280 1 1") != std::string::npos && l.find("cpu -") != std::string::npos;
+    }
+    CHECK(with_cpu && without_cpu);
+    // A consumer filter: every command of a listed shader, nothing else.
+    CHECK(wt::parse_consumers("77, x,0,abc").size() == 2);
+    t.set_consumers(wt::parse_consumers("77"));
+    CHECK(t.begin_sample(105, 9, 512, 0, 0x88) == nullptr);
+    CHECK(t.begin_sample(105, 9, 512, 0, 0x77) != nullptr);
+    CHECK(t.begin_sample(105, 9, 512, 0, 0x77) != nullptr);
+    CHECK(t.begin_sample(105, 9, 512, 0, 0x77) == nullptr);  // all 4 slots taken
+}
+
 }  // namespace
 
 int main() {
@@ -139,6 +188,7 @@ int main() {
     test_relocation_map();
     test_trace_relocated_and_sample();
     test_writer_samples();
+    test_gate_and_cpu_view();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

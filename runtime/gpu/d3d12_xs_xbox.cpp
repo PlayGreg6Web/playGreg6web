@@ -3004,6 +3004,13 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     if (count != nullptr) {
         pinned_.push_back(com::Ref<com::ComObject>::share(count));
     }
+    if (writer_trace::global().enabled() && args->cpu_address() != 0) [[unlikely]] {
+        uint32_t words[3] = {0, 0, 0};  // #2419: the guest CPU view of the record (indirect_writer_trace.h)
+        const uint64_t record = args_offset + uint64_t{work_word} * 4u;
+        if (com::read_guest(args->cpu_address() + record, words, sizeof(words))) {
+            writer_trace::global().note_cpu_view(args->id(), record, words);
+        }
+    }
     const bridge::BridgeStats reuse_before = bridge_.stats();
     bool executed = false;
     {
