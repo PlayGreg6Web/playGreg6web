@@ -1309,7 +1309,11 @@
     const isArrayBufferOom = /array\s*buffer\s*allocation\s*failed/i.test(message);
     const loc = filename ? ` (${extractWasmBasename(filename) || filename}:${lineno}:${colno})` : '';
     const prefix = errorName && !message.startsWith(errorName) ? `${errorName}: ` : '';
-    const compactStack = extractCompactErrorStack(rawStack, 6, 600);
+    // #2419: a stack overflow keeps up to 200 frames (bounded) so the recursion cycle stays visible.
+    const isStackOverflow = errorName === 'RangeError' && /call stack/i.test(message);
+    const compactStack = isStackOverflow
+      ? extractCompactErrorStack(rawStack, 200, 32000)
+      : extractCompactErrorStack(rawStack, 6, 600);
     const parts = [];
     let wasmMemoryBytes = null;
     if (extra && typeof extra === 'object') {

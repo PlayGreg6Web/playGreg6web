@@ -2,6 +2,9 @@
 
 // Main runtime coordinator worker (keeps the browser DOM thread completely free).
 (function initPlayGta6Loader() {
+// #2419: V8 keeps 10 frames; pthread stack overflows need the repeating chain. Set before the em-pthread
+// early return below, since pthread workers (redirected here) never run the rest of this file.
+try { if (!(Error.stackTraceLimit >= 200)) Error.stackTraceLimit = 200; } catch {}
 const EMSCRIPTEN_PTHREAD_WORKER_NAME = 'em-pthread';
 const PROGRESS_CHANNEL_NAME = 'game-progress';
 const PTHREAD_WGPU_CHANNEL_NAME = 'playgta6-wgpu-pthread';
@@ -2912,7 +2915,9 @@ function formatPthreadWorkerErrorEvent(ev, workerName, extra = null) {
   const isArrayBufferOom = /array\s*buffer\s*allocation\s*failed/i.test(message);
   const loc = filename ? ` (${extractWasmBasename(filename) || filename}:${lineno}:${colno})` : '';
   const prefix = errorName && !message.startsWith(errorName) ? `${errorName}: ` : '';
-  const compactStack = extractCompactErrorStack(rawStack, 6, 600);
+  // #2419: a stack overflow keeps up to 200 frames (bounded) so the recursion cycle stays visible.
+  const isStackOverflow = errorName === 'RangeError' && /call stack/i.test(message);
+  const compactStack = isStackOverflow ? extractCompactErrorStack(rawStack, 200, 32000) : extractCompactErrorStack(rawStack, 6, 600);
   const parts = [];
   let wasmMemoryBytes = null;
   if (extra && typeof extra === 'object') {
