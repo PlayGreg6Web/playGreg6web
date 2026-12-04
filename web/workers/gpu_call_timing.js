@@ -198,6 +198,8 @@
       this.summaries = 0;
       this._windowStart = -1;
       this._windowFrames = 0;
+      // Optional per-call-site census (gpu_call_site_census.js); null when unavailable.
+      this.sites = options.sites || null;
     }
 
     /** Called around every wrapped WebGPU call; `t0`/`t1` are this clock's values. */
@@ -229,12 +231,41 @@
           this._emit('[gpu_call_slow]', this._slowRecord(name, ms, gapMs, args));
         }
       }
+      if (this.sites) {
+        this.sites.note(name, args);
+        if (this.sites.due(t1, this._frame())) this._emit('[gpu_call_sites]', this._sitesRecord(t1));
+      }
       if (this._windowStart < 0) {
         this._windowStart = t0;
         this._windowFrames = this._frame();
       } else if (this.summaryEveryMs > 0 && t1 - this._windowStart >= this.summaryEveryMs) {
         this._emit('[gpu_call]', this.flush(t1));
       }
+    }
+
+    /** Census window plus the cumulative pass-alias counters (they explain pass splits). */
+    _sitesRecord(t) {
+      const out = this.sites.flush(t, this._frame());
+      const p = this.processor;
+      try {
+        const st = p && p._passAliasResolver && typeof p._passAliasResolver.getStats === 'function' ? p._passAliasResolver.getStats() : null;
+        if (st) {
+          out.alias = {
+            resolutions: p._passDispatch ? p._passDispatch._passAliasResolutions : undefined,
+            fastPathHits: st.fastPathHits,
+            passesResolved: st.passesResolved,
+            roBufferCopies: st.roBufferCopies,
+            rwBufferAliases: st.rwBufferAliases,
+            texCopies: st.texCopies,
+            remappedBindGroupsCreated: st.remappedBindGroupsCreated,
+          };
+        }
+        const tw = p && p._textureTwins && typeof p._textureTwins.getStats === 'function' ? p._textureTwins.getStats() : null;
+        if (tw) out.twinCopySlotHits = tw.copySlotHits;
+      } catch (_) {
+        // Diagnostics never throw into the packet loop.
+      }
+      return out;
     }
 
     _frame() {
@@ -352,6 +383,21 @@
 
   let active = null;
 
+  /** The call-site census (gpu_call_site_census.js) when that sibling module loads, else null. */
+  function createSiteCensus() {
+    let mod = root && root.PlayGta6GpuCallSiteCensus;
+    try {
+      if (!mod && typeof importScripts === 'function') {
+        importScripts('./gpu_call_site_census.js');
+        mod = root && root.PlayGta6GpuCallSiteCensus;
+      }
+      if (!mod && typeof require === 'function') mod = require('./gpu_call_site_census.js');
+    } catch (_) {
+      mod = null;
+    }
+    return mod && mod.GpuCallSiteCensus ? new mod.GpuCallSiteCensus() : null;
+  }
+
   /**
    * Worker init: installs the timer as `processor._gpuCallTiming` when the `gpuCallTiming` option is
    * on. `options.globals` (default globalThis) supplies the WebGPU interfaces, `options.now` the clock.
@@ -359,7 +405,7 @@
   function installIfEnabled(processor, value, options) {
     if (!isEnabled(value)) return null;
     const opts = options || {};
-    const timing = new GpuCallTiming(opts);
+    const timing = new GpuCallTiming({ ...opts, sites: opts.sites === undefined ? createSiteCensus() : opts.sites });
     timing.processor = processor || null;
     active = timing;
     const globals = opts.globals || (typeof globalThis !== 'undefined' ? globalThis : null);

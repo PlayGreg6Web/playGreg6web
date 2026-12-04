@@ -868,6 +868,56 @@ test('TextureTwinManager: depth16unorm/depth32float/depth32float-stencil8 twins 
   assert.equal(gpuNoF32.validationErrors.length, 0);
 });
 
+test('TextureTwinManager: refreshes reuse cached copy views and bind groups until the source texture is destroyed (#2419)', () => {
+  const gpu = createStrictTwinMockGpu({ features: ['float32-filterable', 'depth32float-stencil8'] });
+  const mgr = new TextureTwinManager(gpu.device);
+  const makeDepth = () =>
+    gpu.device.createTexture({
+      format: 'depth16unorm',
+      dimension: '2d',
+      size: { width: 64, height: 64, depthOrArrayLayers: 2 },
+      mipLevelCount: 1,
+      usage: 0x04 | 0x10,
+    });
+  const d16 = makeDepth();
+  mgr.getOrCreateTwinView(201, d16, null, { dimension: '2d-array', aspect: 'depth-only' }, 'float');
+
+  const enc1 = gpu.device.createCommandEncoder();
+  assert.equal(mgr.refreshPendingTwins(enc1), 1);
+  const bgsAfterFirst = gpu.createdBindGroups.length;
+  const srcViewsAfterFirst = d16.viewsCreated.length;
+  assert.equal(enc1.passes.length, 2);
+
+  mgr.markTextureWritten(201);
+  const enc2 = gpu.device.createCommandEncoder();
+  assert.equal(mgr.refreshPendingTwins(enc2), 1);
+  assert.equal(enc2.passes.length, 2);
+  assert.equal(gpu.createdBindGroups.length, bgsAfterFirst);
+  assert.equal(d16.viewsCreated.length, srcViewsAfterFirst);
+  assert.equal(mgr.getStats().copySlotHits, 2);
+  for (let i = 0; i < 2; i += 1) {
+    const bg1 = enc1.passes[i].ops.find((o) => o.op === 'setBindGroup').bg;
+    const bg2 = enc2.passes[i].ops.find((o) => o.op === 'setBindGroup').bg;
+    assert.equal(bg2, bg1);
+    assert.equal(enc2.passes[i].colorAttachments[0].view, enc1.passes[i].colorAttachments[0].view);
+  }
+
+  // A destroyed source drops the entry and its cached groups; a new texture under the same id
+  // gets fresh views and groups that reference only the new texture.
+  mgr.destroyTexture(201);
+  d16.destroy();
+  const d16b = makeDepth();
+  mgr.getOrCreateTwinView(201, d16b, null, { dimension: '2d-array', aspect: 'depth-only' }, 'float');
+  const enc3 = gpu.device.createCommandEncoder();
+  assert.equal(mgr.refreshPendingTwins(enc3), 1);
+  assert.equal(gpu.createdBindGroups.length, bgsAfterFirst + 2);
+  for (const p of enc3.passes) {
+    const srcView = p.ops.find((o) => o.op === 'setBindGroup').bg.desc.entries[0].resource;
+    assert.equal(srcView.texture, d16b);
+  }
+  assert.equal(gpu.validationErrors.length, 0, gpu.validationErrors.join('; '));
+});
+
 test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views (0 dummy, 0 validation errors) and refresh on writes/passes/copies/rebuilds', () => {
   const gpu = createStrictTwinMockGpu({ features: ['texture-formats-tier1', 'float32-filterable', 'depth32float-stencil8'] });
   const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'rgba8unorm' });

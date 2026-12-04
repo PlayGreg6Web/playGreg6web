@@ -388,6 +388,7 @@
         depthTwinCopies: 0,
         floatDepthTwinsCreated: 0,
         floatDepthTwinCopies: 0,
+        copySlotHits: 0,
         uint32FloatTwinsCreated: 0,
         uint32FloatTwinCopies: 0,
         stencilFloatTwinsCreated: 0,
@@ -470,6 +471,7 @@
         }
       }
       entry.views.length = 0;
+      entry.copySlots = null;
       const tex = entry.twinTexture;
       entry.twinTexture = null;
       entry.sourceTexture = null;
@@ -1005,6 +1007,56 @@
       );
     }
 
+    /**
+     * #2419: the per-(mip, layer) copy views and bind group of an entry are reused across refreshes.
+     * The entry owns fixed source / twin textures (a new texture makes a new entry) and drops its
+     * slots in _destroyEntry, so a cached group never outlives the textures it references.
+     */
+    _copySlot(entry, idx, bgl) {
+      const slots = entry.copySlots;
+      const slot = slots ? slots[idx] : undefined;
+      if (!slot || slot.bgl !== bgl) return null;
+      this._stats.copySlotHits += 1;
+      return slot;
+    }
+
+    _storeCopySlot(entry, idx, bgl, dstView, bg) {
+      const slots = entry.copySlots || (entry.copySlots = []);
+      const slot = { bgl, dstView, bg };
+      slots[idx] = slot;
+      return slot;
+    }
+
+    /** One fullscreen copy draw of `slot` into its 2D twin subresource (color, or depth when `depth`). */
+    _drawTwinCopyPass(encoder, pipeline, slot, depth) {
+      const pass = depth
+        ? encoder.beginRenderPass({
+            colorAttachments: [],
+            depthStencilAttachment: {
+              view: slot.dstView,
+              depthLoadOp: 'clear',
+              depthStoreOp: 'store',
+              depthClearValue: 0,
+            },
+          })
+        : encoder.beginRenderPass({
+            colorAttachments: [
+              {
+                view: slot.dstView,
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearValue: CLEAR_VALUE_ZERO,
+              },
+            ],
+          });
+      if (pass) {
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, slot.bg);
+        pass.draw(3);
+        pass.end();
+      }
+    }
+
     _refreshColorTwinEntry(encoder, entry, pipeRec, is3d, srcAspect, statKey) {
       const device = this._device;
       if (
@@ -1029,22 +1081,28 @@
           ? Math.max(1, entry.depthOrArrayLayers >>> m)
           : entry.depthOrArrayLayers;
         if (is3d) {
-          const srcView = entry.sourceTexture.createView({
-            dimension: '3d',
-            baseMipLevel: m,
-            mipLevelCount: 1,
-          });
-          const dstView = entry.twinTexture.createView({
-            dimension: '3d',
-            format: entry.twinFormat,
-            aspect: 'all',
-            baseMipLevel: m,
-            mipLevelCount: 1,
-          });
-          const bg = device.createBindGroup({
-            layout: bgl,
-            entries: [{ binding: 0, resource: srcView }],
-          });
+          let slot = this._copySlot(entry, m, bgl);
+          if (!slot) {
+            const srcView = entry.sourceTexture.createView({
+              dimension: '3d',
+              baseMipLevel: m,
+              mipLevelCount: 1,
+            });
+            const dstView = entry.twinTexture.createView({
+              dimension: '3d',
+              format: entry.twinFormat,
+              aspect: 'all',
+              baseMipLevel: m,
+              mipLevelCount: 1,
+            });
+            const bg = device.createBindGroup({
+              layout: bgl,
+              entries: [{ binding: 0, resource: srcView }],
+            });
+            slot = this._storeCopySlot(entry, m, bgl, dstView, bg);
+          }
+          const dstView = slot.dstView;
+          const bg = slot.bg;
           for (let l = 0; l < slices; l += 1) {
             const pass = encoder.beginRenderPass({
               colorAttachments: [
@@ -1066,6 +1124,11 @@
           }
         } else {
           for (let l = 0; l < slices; l += 1) {
+            let slot = this._copySlot(entry, m * slices + l, bgl);
+            if (slot) {
+              this._drawTwinCopyPass(encoder, pipeline, slot, false);
+              continue;
+            }
             const srcViewDesc = srcAspect
               ? {
                   dimension: '2d',
@@ -1096,22 +1159,8 @@
               layout: bgl,
               entries: [{ binding: 0, resource: srcView }],
             });
-            const pass = encoder.beginRenderPass({
-              colorAttachments: [
-                {
-                  view: dstView,
-                  loadOp: 'clear',
-                  storeOp: 'store',
-                  clearValue: CLEAR_VALUE_ZERO,
-                },
-              ],
-            });
-            if (pass) {
-              pass.setPipeline(pipeline);
-              pass.setBindGroup(0, bg);
-              pass.draw(3);
-              pass.end();
-            }
+            slot = this._storeCopySlot(entry, m * slices + l, bgl, dstView, bg);
+            this._drawTwinCopyPass(encoder, pipeline, slot, false);
           }
         }
       }
@@ -1155,6 +1204,11 @@
       const layers = entry.depthOrArrayLayers;
       for (let m = 0; m < mips; m += 1) {
         for (let l = 0; l < layers; l += 1) {
+          const cached = this._copySlot(entry, m * layers + l, bgl);
+          if (cached) {
+            this._drawTwinCopyPass(encoder, pipeline, cached, true);
+            continue;
+          }
           const srcView = entry.sourceTexture.createView({
             dimension: '2d',
             baseMipLevel: m,
@@ -1175,21 +1229,7 @@
             layout: bgl,
             entries: [{ binding: 0, resource: srcView }],
           });
-          const pass = encoder.beginRenderPass({
-            colorAttachments: [],
-            depthStencilAttachment: {
-              view: dstView,
-              depthLoadOp: 'clear',
-              depthStoreOp: 'store',
-              depthClearValue: 0,
-            },
-          });
-          if (pass) {
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, bg);
-            pass.draw(3);
-            pass.end();
-          }
+          this._drawTwinCopyPass(encoder, pipeline, this._storeCopySlot(entry, m * layers + l, bgl, dstView, bg), true);
         }
       }
       entry.twinGen = entry.writeGen;
@@ -1363,6 +1403,7 @@
         depthTwinCopies: this._stats.depthTwinCopies,
         floatDepthTwinsCreated: this._stats.floatDepthTwinsCreated,
         floatDepthTwinCopies: this._stats.floatDepthTwinCopies,
+        copySlotHits: this._stats.copySlotHits,
         uint32FloatTwinsCreated: this._stats.uint32FloatTwinsCreated,
         uint32FloatTwinCopies: this._stats.uint32FloatTwinCopies,
         stencilFloatTwinsCreated: this._stats.stencilFloatTwinsCreated,
