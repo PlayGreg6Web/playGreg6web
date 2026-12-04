@@ -4,7 +4,7 @@
 Merge / incremental update / minify:
     python tools/merge_wgsl_packs.py a.wgsl.pack b.wgsl.pack --out merged.wgsl.pack \
         [--force-v2] [--minify-wgsl] [--minify-mode {line,compact,aggressive}] \
-        [--in-place] [--fail-on-stage-conflict] [--prefer-first] [--verify] [--json]
+        [--in-place] [--fail-on-stage-conflict] [--prefer-first] [--keep-orphan-vs] [--verify] [--json]
 
 Missing-shader diff against an existing WGPK v1/v2 pack + `.reflect.json`:
     python tools/merge_wgsl_packs.py diff --pack existing.wgsl.pack \
@@ -19,6 +19,13 @@ whose sidecar has an entry, then the one with more bindings that have a `source`
 (`--prefer-first` puts "input 0 has a sidecar entry" ahead of the binding count). Cross-input stage conflicts (same hash with
 different stage codes) are tracked and reported, and can fail fast via `--fail-on-stage-conflict`.
 Output TOC order is strictly ascending hash, so the result is deterministic.
+
+Orphan vertex stages: a mesh shader is packed as a compute stage under `code_identity ^
+MESH_COMPUTE_KEY_SALT` (sidecar entry carries `mesh_output`). Older translators emitted a vertex-stage
+version of the same binary under the plain `code_identity`; the runtime never loads it once the
+mesh-compute twin exists, but merging an older pack keeps it. By default the merge drops every winning
+vertex stage whose `hash ^ MESH_COMPUTE_KEY_SALT` is a winning mesh-compute stage (decided from the
+sidecar's `mesh_output`, so inputs without a sidecar drop nothing); `--keep-orphan-vs` keeps them.
 
 The output is WGPK v1 when it fits in u32 offsets, else v2 (or v2 explicitly when `--force-v2` is
 set). Packs are streamed in bounded chunks (`CHUNK`) and written atomically via sibling temp files,
@@ -62,6 +69,11 @@ REFLECT_SCHEMA = "playgta6-stage-reflection"
 SUPPORTED_REFLECT_VERSIONS = (1, 2, 3)
 STAGE_CODE_TO_NAME: dict[int, str] = {1: "vertex", 2: "fragment", 3: "compute"}
 MAX_CONFLICT_SAMPLES = 10
+# Mirrors `MESH_COMPUTE_KEY_SALT` (shaders/src/rdna2_to_wgsl/types.rs) and `kMeshComputeKeySalt`
+# (runtime/gpu/state_bridge.h): a mesh shader's compute stage is packed under `code_identity ^ SALT`.
+MESH_COMPUTE_KEY_SALT = 0x4D53435300000000
+STAGE_VERTEX = 1
+STAGE_COMPUTE = 3
 
 WGSL_MINIFY_MODES: tuple[str, ...] = ("line", "compact", "aggressive")
 
@@ -1404,6 +1416,30 @@ def _write_merged_pack_minified(
         _safe_unlink(tmp_payload)
 
 
+def mesh_compute_hashes(stage_by_hash: dict[int, int], entries_by_hash: dict[int, Any]) -> set[int]:
+    """Hashes that are compute stages whose sidecar entry carries a `mesh_output` layout."""
+    return {
+        h
+        for h, entry in entries_by_hash.items()
+        if stage_by_hash.get(h) == STAGE_COMPUTE
+        and isinstance(entry, dict)
+        and isinstance(entry.get("mesh_output"), dict)
+    }
+
+
+def find_orphan_vertex_stages(stage_by_hash: dict[int, int], mesh_hashes: set[int]) -> list[int]:
+    """Vertex-stage hashes left over from shaders whose current version is mesh-compute.
+
+    The mesh-compute twin of base hash `b` lives at `b ^ MESH_COMPUTE_KEY_SALT`; a vertex stage at `b`
+    is then an orphan (the runtime only loads the mesh-compute version). Returned ascending.
+    """
+    return sorted(
+        base
+        for m in mesh_hashes
+        if stage_by_hash.get(base := m ^ MESH_COMPUTE_KEY_SALT) == STAGE_VERTEX
+    )
+
+
 def _stage_names_from_mask(mask: int) -> list[str]:
     return sorted(name for code, name in STAGE_CODE_TO_NAME.items() if mask & (1 << code))
 
@@ -1417,6 +1453,7 @@ def merge(
     minify_wgsl_mode: str | None = None,
     fail_on_stage_conflict: bool = False,
     prefer_first: bool = False,
+    drop_orphan_vs: bool = True,
 ) -> dict[str, Any]:
     if not pack_paths:
         raise ValueError("at least one input .wgsl.pack is required")
@@ -1464,8 +1501,21 @@ def merge(
                     winning_sidecar.pop(h, None)
         del toc, sc, sc_map
 
+    unique_total = len(best)
+    orphan_vs_count = 0
+    orphan_vs_bytes = 0
+    if drop_orphan_vs:
+        stage_by_hash = {h: v[2] for h, v in best.items()}
+        orphans = find_orphan_vertex_stages(stage_by_hash, mesh_compute_hashes(stage_by_hash, winning_sidecar))
+        del stage_by_hash
+        for h in orphans:
+            orphan_vs_bytes += best.pop(h)[4]
+            winning_sidecar.pop(h, None)
+        orphan_vs_count = len(orphans)
+        del orphans
+
     stage_conflict_hashes = sorted(
-        h for h, mask in stage_mask_by_hash.items() if mask & (mask - 1)
+        h for h, mask in stage_mask_by_hash.items() if mask & (mask - 1) and h in best
     )
     if fail_on_stage_conflict and stage_conflict_hashes:
         first_h = stage_conflict_hashes[0]
@@ -1576,7 +1626,9 @@ def merge(
         "input_entries": input_entry_counts,
         "input_entries_total": seen_total,
         "merged_entries": len(order),
-        "duplicates_dropped": seen_total - len(order),
+        "duplicates_dropped": seen_total - unique_total,
+        "orphan_vs_dropped": orphan_vs_count,
+        "orphan_vs_bytes_dropped": orphan_vs_bytes,
         "stage_conflicts": len(stage_conflict_hashes),
         "stage_counts": stage_counts,
         "sidecar_entries": sidecar_entries_count if has_sidecars else None,
@@ -1783,6 +1835,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="the first input wins every hash it has a sidecar entry for (a fresh translation overrides older packs)",
     )
+    ap.add_argument(
+        "--keep-orphan-vs",
+        action="store_true",
+        help="keep leftover vertex-stage versions of shaders whose current version is mesh-compute "
+        "(dropped by default; needs the sidecar's mesh_output)",
+    )
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
     args = ap.parse_args(raw_argv)
 
@@ -1802,6 +1860,7 @@ def main(argv: list[str] | None = None) -> int:
             minify_wgsl_mode=minify_mode,
             fail_on_stage_conflict=args.fail_on_stage_conflict,
             prefer_first=args.prefer_first,
+            drop_orphan_vs=not args.keep_orphan_vs,
         )
     except OSError as exc:
         print(f"error: {_format_os_error(exc)}", file=sys.stderr)
