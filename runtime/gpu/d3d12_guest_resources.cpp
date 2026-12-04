@@ -5473,6 +5473,8 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                     count_work(Work::BufferUploads);
                     encoder.write_buffer(id_, static_cast<uint32_t>(run_start + off), run_bytes.data() + off,
                                          static_cast<uint32_t>(n));
+                    device_->state_bridge().note_buffer_upload(id_, run_start + off, run_bytes.data() + off, n,
+                                                               encoder);
                     shadow_store(run_start + off, run_bytes.data() + off, n);
                     uploaded += n;
                 }
@@ -5585,6 +5587,7 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             const uint64_t n = std::min(kMaxWriteChunk, end - off);
             count_work(Work::BufferUploads);
             encoder.write_buffer(id_, static_cast<uint32_t>(off), live + off, static_cast<uint32_t>(n));
+            device_->state_bridge().note_buffer_upload(id_, off, live + off, n, encoder);
             shadow_store(off, live + off, n);
             uploaded += n;
         }

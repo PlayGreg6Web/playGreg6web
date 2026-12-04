@@ -32,6 +32,7 @@ const char* skip_name(Skip s) {
         case Skip::TooLarge: return "too_large";
         case Skip::Overlap: return "overlap";
         case Skip::ArenaFull: return "arena_full";
+        case Skip::Deferred: return "deferred";
         case Skip::Count: break;
     }
     return "unknown";
@@ -44,9 +45,21 @@ void Plan::clear() {
     ranges_changed = false;
 }
 
-Arena::Arena(uint64_t capacity_bytes) {
+Arena::Arena(uint64_t capacity_bytes) { resize(capacity_bytes); }
+
+void Arena::resize(uint64_t capacity_bytes) {
     capacity_ = std::min(capacity_bytes, kMaxArenaBytes) / kArenaAlign * kArenaAlign;
     reset();
+}
+
+bool Arena::find(uint32_t resource_id, uint64_t* arena_offset, uint64_t* bytes) const {
+    const auto it = by_id_.find(resource_id);
+    if (it == by_id_.end()) {
+        return false;
+    }
+    *arena_offset = it->second.arena_offset;
+    *bytes = it->second.bytes;
+    return true;
 }
 
 void Arena::reset() {
@@ -120,8 +133,11 @@ bool Arena::overlaps(uint64_t va, uint64_t bytes) const {
     return false;
 }
 
-void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out) {
+void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out, uint32_t max_new,
+                 uint64_t max_new_bytes) {
     out->clear();
+    uint32_t placed_new = 0;
+    uint64_t placed_new_bytes = 0;
     ++stats_.plans;
     // Touch first, so placing a new resource never evicts one this dispatch also wants.
     for (size_t i = 0; i < count; ++i) {
@@ -174,6 +190,10 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
             skip(Skip::Overlap);
             continue;
         }
+        if (placed_new >= max_new || (placed_new != 0 && placed_new_bytes + alloc > max_new_bytes)) {
+            skip(Skip::Deferred);
+            continue;
+        }
         uint64_t offset = 0;
         bool placed = allocate(alloc, &offset);
         while (!placed) {
@@ -211,6 +231,8 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
         out->ranges_changed = true;
         copy(w.id, e);
         ++out->resident;
+        ++placed_new;
+        placed_new_bytes += alloc;
     }
 }
 

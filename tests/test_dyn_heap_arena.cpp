@@ -93,6 +93,29 @@ void test_skips_and_eviction() {
     CHECK(p.resident == 1 && p.skipped[kSkipFull] == 0);
 }
 
+// Placements per plan are capped (count and bytes); the rest are deferred, resident ones still
+// re-copied. resize drops everything; find reports where a resident resource lives.
+void test_placement_cap_and_resize() {
+    constexpr size_t kDeferred = static_cast<size_t>(Skip::Deferred);
+    Arena a(8192);
+    const Resource r[] = {{1, 0x1000, 256, 0}, {2, 0x2000, 256, 0}, {3, 0x3000, 1024, 0}, {4, 0x4000, 256, 0}};
+    Plan p;
+    a.plan(r, 4, 1, &p, 2);
+    CHECK(p.copies.size() == 2 && p.resident == 2 && p.skipped[kDeferred] == 2);
+    // Byte cap: the first new placement always goes, then 3 (1024) would pass 512.
+    Resource again[] = {{1, 0x1000, 256, 5}, {2, 0x2000, 256, 0}, {3, 0x3000, 1024, 0}, {4, 0x4000, 256, 0}};
+    a.plan(again, 4, 2, &p, 8, 512);
+    CHECK(p.copies.size() == 2 && p.copies[0].resource_id == 1 && p.copies[1].resource_id == 3);
+    CHECK(p.skipped[kDeferred] == 1);  // 4
+    a.plan(again, 4, 3, &p, 8, 512);
+    CHECK(p.copies.size() == 1 && p.copies[0].resource_id == 4 && p.skipped[kDeferred] == 0);
+    uint64_t off = 0, bytes = 0;
+    CHECK(a.find(3, &off, &bytes) && off == 512 && bytes == 1024 && a.contains(3));
+    a.resize(1u << 20);
+    CHECK(a.capacity() == (1u << 20) && a.range_count() == 0 && !a.find(3, &off, &bytes));
+    CHECK(std::string(skip_name(Skip::Deferred)) == "deferred");
+}
+
 void put_buffer(std::vector<uint32_t>& heap, uint32_t slot, uint64_t base, uint32_t stride, uint32_t num_records,
                 uint32_t oob) {
     gfx10::BufferResource b;
@@ -215,6 +238,7 @@ void test_prelude_contract() {
 int main() {
     test_residency_and_versions();
     test_skips_and_eviction();
+    test_placement_cap_and_resize();
     test_synthetic_heap_end_to_end();
     test_prelude_contract();
     if (g_failures != 0) {
