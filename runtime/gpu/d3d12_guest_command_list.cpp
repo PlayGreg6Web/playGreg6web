@@ -4102,6 +4102,7 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
                 const uint64_t n = std::min(kMaxWriteChunk, write_size - off);
                 out.write_buffer(w.id, static_cast<uint32_t>(write_offset + off), write_ptr + off,
                                  static_cast<uint32_t>(n));
+                device_->state_bridge().note_buffer_upload(w.id, write_offset + off, write_ptr + off, n, out);
             }
         }
         device_->note_upload(w.size);

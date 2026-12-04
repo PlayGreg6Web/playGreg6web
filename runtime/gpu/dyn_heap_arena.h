@@ -67,7 +67,7 @@ struct CopyOp {
     uint64_t bytes = 0;  // resource bytes rounded up to 4 (copyBufferToBuffer granularity)
 };
 
-enum class Skip : uint8_t { Empty, TooLarge, Overlap, ArenaFull, Count };
+enum class Skip : uint8_t { Empty, TooLarge, Overlap, ArenaFull, Deferred, Count };
 const char* skip_name(Skip s);
 
 struct Plan {
@@ -93,9 +93,22 @@ public:
     // Makes `wanted` resident for the dispatch of `epoch` (monotonic, e.g. the dispatch serial):
     // new resources are placed (evicting least-recently-wanted ones from earlier epochs when the
     // arena is full), resident ones whose version changed are re-copied. Duplicates are ignored.
-    void plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out);
+    // At most `max_new` resources / `max_new_bytes` are placed per call; the rest are skipped as
+    // `deferred` and placed by a later call, so one dispatch never carries the whole warm-up copy.
+    void plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out, uint32_t max_new = UINT32_MAX,
+              uint64_t max_new_bytes = UINT64_MAX);
     void forget(uint32_t resource_id);  // resource destroyed or its memory remapped
     void reset();                       // device lost / teardown
+    // New capacity (a new arena buffer): every resource is dropped and placed again by later plans.
+    void resize(uint64_t capacity_bytes);
+    bool contains(uint32_t resource_id) const { return by_id_.count(resource_id) != 0; }
+    // Arena offset and byte size of a resident resource; false when it is not resident.
+    bool find(uint32_t resource_id, uint64_t* arena_offset, uint64_t* bytes) const;
+    void for_each_resident(const std::function<void(uint32_t id, uint64_t arena_offset, uint64_t bytes)>& fn) const {
+        for (const auto& [id, e] : by_id_) {
+            fn(id, e.arena_offset, e.bytes);
+        }
+    }
 
     size_t range_count() const { return by_va_.size(); }
     // header | heap_words (heap_slots * 8 dwords) | ranges.

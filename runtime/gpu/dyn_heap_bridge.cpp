@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 
 #include "gpu/descriptor_heap.h"
 #include "gpu/device_generation.h"
@@ -44,7 +45,9 @@ Options options() {
 bool enabled() { return g_enabled.load(std::memory_order_acquire); }
 
 DeviceState::DeviceState(DeviceHooks hooks)
-    : hooks_(std::move(hooks)), arena_(options().arena_bytes), device_generation_(device_generation::current()) {
+    : hooks_(std::move(hooks)),
+      arena_(enabled() ? std::min(kMinArenaBytes, options().arena_bytes) : kArenaAlign),
+      device_generation_(device_generation::current()) {
     std::lock_guard lock(g_report_mutex);
     g_report_state = this;
 }
@@ -71,12 +74,12 @@ void DeviceState::ensure_buffers_locked(uint64_t meta_bytes_needed, CommandEncod
         buffers_.ctx = create(GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, kCtxBytes);  // zero-filled
     }
     if (buffers_.arena == 0) {
-        buffers_.arena_bytes = enabled() ? std::max<uint64_t>(arena_.capacity(), kArenaAlign) : kArenaAlign;
+        buffers_.arena_bytes = std::max<uint64_t>(arena_.capacity(), kArenaAlign);
         buffers_.arena = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena_bytes);
     }
     if (buffers_.meta == 0 || buffers_.meta_bytes < meta_bytes_needed) {
         if (buffers_.meta != 0) {
-            hooks_.destroy(buffers_.meta);
+            hooks_.retire(buffers_.meta);
             ++counters_.meta_grows;
         }
         buffers_.meta_bytes = std::max(meta_bytes_needed, meta_bytes_for(0));
@@ -142,6 +145,67 @@ void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, cons
     counters_.heap_buffers = stats.buffers;
     counters_.heap_unmapped = stats.unmapped;
     counters_.candidates = candidates_.size();
+    selection_dirty_ = true;
+}
+
+void DeviceState::select_locked(CommandEncoder& encoder) {
+    ++counters_.selections;
+    const uint64_t budget = std::max(options().arena_bytes, kArenaAlign);
+    struct Pick {
+        const Resource* r;
+        uint64_t written;
+    };
+    std::vector<Pick> picks;
+    picks.reserve(candidates_.size());
+    uint64_t unwritten = 0, oversized = 0, over_budget = 0;
+    for (const Resource& c : candidates_) {
+        const auto it = last_write_.find(c.id);
+        if (it == last_write_.end()) {
+            ++unwritten;  // nothing wrote it: it reads 0 resident or not
+            continue;
+        }
+        if (align_up(c.bytes, kArenaAlign) > budget / 4u) {
+            ++oversized;
+            continue;
+        }
+        picks.push_back(Pick{&c, it->second});
+    }
+    // Most recently written first (the per-frame inputs a cull reads); slot order breaks ties.
+    std::stable_sort(picks.begin(), picks.end(), [](const Pick& a, const Pick& b) { return a.written > b.written; });
+    wanted_.clear();
+    uint64_t total = 0;
+    for (const Pick& p : picks) {
+        const uint64_t alloc = align_up(p.r->bytes, kArenaAlign);
+        if (total + alloc > budget) {
+            ++over_budget;
+            continue;
+        }
+        total += alloc;
+        wanted_.push_back(*p.r);
+    }
+    counters_.selected = wanted_.size();
+    counters_.selected_bytes = total;
+    counters_.unwritten = unwritten;
+    counters_.oversized = oversized;
+    counters_.over_budget = over_budget;
+    selection_dirty_ = false;
+    plan_dirty_ = true;
+    // Size the arena to the selection (a quarter of slack for fragmentation), never shrinking it.
+    uint64_t want = kMinArenaBytes;
+    while (want < total + total / 4u && want < budget) {
+        want <<= 1;
+    }
+    want = std::min(want, budget);
+    if (want > arena_.capacity()) {
+        if (buffers_.arena != 0) {
+            hooks_.retire(buffers_.arena);
+            buffers_.arena = 0;
+        }
+        arena_.resize(want);
+        ++counters_.arena_grows;
+        ranges_dirty_ = true;
+        ensure_buffers_locked(buffers_.meta_bytes, encoder);
+    }
 }
 
 void DeviceState::write_header_and_ranges_locked(CommandEncoder& encoder) {
@@ -168,9 +232,11 @@ void DeviceState::note_device_generation_locked() {
     device_generation_ = gen;
     ++counters_.device_recoveries;
     arena_.reset();                     // resident copies point at zeroed bytes: copy them again
+    sync_mirror_locked();               // drop stale arena offsets until resources are placed again
     words_.assign(words_.size(), 0u);  // the meta is zero (or stale): rewrite every non-zero word
     heap_ = nullptr;                    // at the next rescan
     ranges_dirty_ = true;
+    plan_dirty_ = !wanted_.empty();     // re-place and re-copy the current selection even if unchanged
 }
 
 Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d12_state::DescriptorSlotSource* source,
@@ -197,42 +263,140 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
         heap_scan_list_ = list_serial;
         scan_heap_locked(heap, source, encoder);
     }
-    for (Resource& c : candidates_) {
-        const auto it = write_serial_.find(c.id);
-        c.version = std::max(list_serial, it != write_serial_.end() ? it->second : 0u);
+    drain_cpu_writes_locked();
+    if (selection_dirty_ && selection_list_ != list_serial) {
+        selection_list_ = list_serial;
+        select_locked(encoder);
     }
-    arena_.plan(candidates_.data(), candidates_.size(), ++serial_, &plan_);
-    copies->assign(plan_.copies.begin(), plan_.copies.end());
-    if (plan_.ranges_changed || ranges_dirty_) {
+    bool ranges_changed = false;
+    if (plan_dirty_) {
+        // Version = serial of the last compute write: a resident resource is copied again only after
+        // one (CPU uploads are mirrored by note_cpu_write).
+        for (Resource& w : wanted_) {
+            const auto it = gpu_write_.find(w.id);
+            w.version = it != gpu_write_.end() ? it->second : 0u;
+        }
+        arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, kMaxPlacementsPerDispatch,
+                    kMaxPlacementBytesPerDispatch);
+        copies->assign(plan_.copies.begin(), plan_.copies.end());
+        ranges_changed = plan_.ranges_changed;
+        plan_dirty_ = plan_.skipped[static_cast<size_t>(Skip::Deferred)] != 0;
+    }
+    if (ranges_changed || ranges_dirty_) {
         write_header_and_ranges_locked(encoder);
+        sync_mirror_locked();
     }
     return buffers_;
 }
 
+void DeviceState::confirm_copies(std::vector<CopyOp>* copies) {
+    std::lock_guard lock(mutex_);
+    const auto gone = [&](const CopyOp& c) {
+        uint64_t offset = 0, bytes = 0;
+        return !arena_.find(c.resource_id, &offset, &bytes) || offset != c.arena_offset;
+    };
+    const size_t before = copies->size();
+    copies->erase(std::remove_if(copies->begin(), copies->end(), gone), copies->end());
+    counters_.copies_dropped += before - copies->size();
+}
+
 void DeviceState::note_gpu_write(uint32_t resource_id) {
     std::lock_guard lock(mutex_);
-    write_serial_[resource_id] = ++serial_;
+    const uint64_t serial = ++serial_;
+    gpu_write_[resource_id] = serial;
+    if (last_write_.insert_or_assign(resource_id, serial).second) {
+        selection_dirty_ = true;  // first write: a new candidate for the selection
+    }
+    if (arena_.contains(resource_id)) {
+        plan_dirty_ = true;
+    }
     ++counters_.gpu_writes_noted;
+}
+
+void DeviceState::note_cpu_write(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes,
+                                 CommandEncoder& encoder) {
+    // Only the leaf mirror lock: the uploaders call this with guest-memory locks held, and prepare
+    // reads guest memory (heap words) and creates device objects under mutex_.
+    std::lock_guard lock(mirror_mutex_);
+    ++mirror_counts_.cpu_writes_noted;
+    if (pending_written_.insert(resource_id).second) {
+        pending_writes_.push_back(resource_id);
+    }
+    const auto it = mirror_resident_.find(resource_id);
+    if (mirror_arena_ == 0 || bytes == 0 || it == mirror_resident_.end()) {
+        return;
+    }
+    const uint64_t end = align_up(it->second.bytes, 4u);
+    if (offset >= end) {
+        return;
+    }
+    // The same bytes at the same place in the resource's arena range, in the same queue order as the
+    // upload itself: the arena copy stays as current as the resource without a GPU copy.
+    const uint64_t n = std::min(bytes, end - offset);
+    encoder.write_buffer(mirror_arena_, static_cast<uint32_t>(it->second.arena_offset + offset), data,
+                         static_cast<uint32_t>(n));
+    ++mirror_counts_.mirror_writes;
+    mirror_counts_.mirror_bytes += n;
+}
+
+void DeviceState::drain_cpu_writes_locked() {
+    std::vector<uint32_t> ids;
+    {
+        std::lock_guard lock(mirror_mutex_);
+        ids.swap(pending_writes_);
+        pending_written_.clear();
+    }
+    for (const uint32_t id : ids) {
+        if (last_write_.insert_or_assign(id, ++serial_).second) {
+            selection_dirty_ = true;  // first write: a new candidate for the selection
+        }
+    }
+}
+
+void DeviceState::sync_mirror_locked() {
+    std::lock_guard lock(mirror_mutex_);
+    mirror_arena_ = buffers_.arena;
+    mirror_resident_.clear();
+    arena_.for_each_resident([&](uint32_t id, uint64_t arena_offset, uint64_t bytes) {
+        mirror_resident_.emplace(id, MirrorRange{arena_offset, bytes});
+    });
 }
 
 void DeviceState::forget(std::span<const uint32_t> resource_ids) {
     std::lock_guard lock(mutex_);
+    bool any = false, arena_changed = false;
     for (const uint32_t id : resource_ids) {
-        write_serial_.erase(id);
-        const auto it = std::find_if(candidates_.begin(), candidates_.end(), [&](const Resource& r) { return r.id == id; });
-        if (it == candidates_.end()) {
-            continue;
+        gpu_write_.erase(id);
+        any |= last_write_.erase(id) != 0;
+        if (arena_.contains(id)) {
+            arena_.forget(id);
+            ranges_dirty_ = true;
+            arena_changed = true;
         }
-        candidates_.erase(it);
-        arena_.forget(id);
-        ranges_dirty_ = true;
     }
+    if (arena_changed) {
+        sync_mirror_locked();
+    }
+    if (!any) {
+        return;  // never written: never selected (candidates are refreshed by the next heap scan)
+    }
+    const std::unordered_set<uint32_t> gone(resource_ids.begin(), resource_ids.end());
+    const auto dead = [&](const Resource& r) { return gone.count(r.id) != 0; };
+    candidates_.erase(std::remove_if(candidates_.begin(), candidates_.end(), dead), candidates_.end());
+    wanted_.erase(std::remove_if(wanted_.begin(), wanted_.end(), dead), wanted_.end());
+    counters_.candidates = candidates_.size();
 }
 
 std::string DeviceState::report_json() const {
     std::lock_guard lock(mutex_);
     const Stats& s = arena_.stats();
-    const Counters& c = counters_;
+    Counters c = counters_;
+    {
+        std::lock_guard mlock(mirror_mutex_);
+        c.cpu_writes_noted = mirror_counts_.cpu_writes_noted;
+        c.mirror_writes = mirror_counts_.mirror_writes;
+        c.mirror_bytes = mirror_counts_.mirror_bytes;
+    }
     std::ostringstream o;
     o << "{\"enabled\": " << (enabled() ? "true" : "false") << ", \"dispatches\": " << c.dispatches
       << ", \"dispatches_off\": " << c.dispatches_off << ", \"no_heap\": " << c.no_heap
@@ -248,7 +412,13 @@ std::string DeviceState::report_json() const {
     o << "}, \"meta_bytes\": " << buffers_.meta_bytes << ", \"meta_writes\": " << c.meta_writes
       << ", \"meta_write_bytes\": " << c.meta_write_bytes << ", \"meta_grows\": " << c.meta_grows
       << ", \"ranges_truncated\": " << c.ranges_truncated << ", \"gpu_writes_noted\": " << c.gpu_writes_noted
-      << ", \"table_bases\": " << c.table_bases << ", \"device_recoveries\": " << c.device_recoveries << "}";
+      << ", \"cpu_writes_noted\": " << c.cpu_writes_noted << ", \"selections\": " << c.selections
+      << ", \"selected\": " << c.selected << ", \"selected_bytes\": " << c.selected_bytes
+      << ", \"unwritten\": " << c.unwritten << ", \"oversized\": " << c.oversized
+      << ", \"over_budget\": " << c.over_budget << ", \"arena_grows\": " << c.arena_grows
+      << ", \"mirror_writes\": " << c.mirror_writes << ", \"mirror_bytes\": " << c.mirror_bytes
+      << ", \"copies_dropped\": " << c.copies_dropped << ", \"table_bases\": " << c.table_bases
+      << ", \"device_recoveries\": " << c.device_recoveries << "}";
     return o.str();
 }
 

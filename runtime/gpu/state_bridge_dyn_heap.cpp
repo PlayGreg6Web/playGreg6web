@@ -17,7 +17,7 @@ dyn_heap::DeviceState& StateBridgeDevice::dyn_heap_state() {
                                           const std::function<void(CommandEncoder&)>& emit) {
             emit_device_object(id, encoder, emit);
         };
-        hooks.destroy = [this](uint32_t id) { defer_destroy_resource(id); };
+        hooks.retire = [this](uint32_t id) { retire_dyn_heap_buffer(id); };
         hooks.lookup = [this](uint64_t va, dyn_heap::Resource* out) {
             d3d::GpuVaResolution res{};
             if (!resolve_gpu_va(va, &res) || res.resource_id == 0 || res.offset > va) {
@@ -27,8 +27,41 @@ dyn_heap::DeviceState& StateBridgeDevice::dyn_heap_state() {
             return true;
         };
         dyn_heap_ = std::make_unique<dyn_heap::DeviceState>(std::move(hooks));
+        dyn_heap_ptr_.store(dyn_heap_.get(), std::memory_order_release);
     }
     return *dyn_heap_;
+}
+
+void StateBridgeDevice::retire_dyn_heap_buffer(uint32_t buffer_id) {
+    std::vector<uint32_t> stale;
+    {
+        std::lock_guard lock(objects_mutex_);
+        for (auto it = runtime_group3_groups_.begin(); it != runtime_group3_groups_.end();) {
+            if (it->first.dyn_meta == buffer_id || it->first.dyn_arena == buffer_id) {
+                stale.push_back(it->second.id);
+                it = runtime_group3_groups_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // A list recorded before the swap may still bind them: both wait for it to execute.
+    for (const uint32_t id : stale) {
+        defer_destroy_unrecorded(id);
+    }
+    defer_destroy_unrecorded(buffer_id);
+}
+
+void StateBridgeDevice::note_buffer_upload(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes,
+                                           CommandEncoder& encoder) {
+    if (!dyn_heap::enabled() || resource_id == 0) {
+        return;
+    }
+    dyn_heap::DeviceState* dyn = dyn_heap_ptr_.load(std::memory_order_acquire);
+    if (dyn == nullptr) {
+        dyn = &dyn_heap_state();  // once: the write log has to start before the first dyn_heap dispatch
+    }
+    dyn->note_cpu_write(resource_id, offset, data, bytes, encoder);
 }
 
 bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
@@ -46,6 +79,19 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
     ro_pack_pin_scratch_.push_back(out->arena);
     ro_pack_pin_scratch_.push_back(out->ctx);
     if (!dyn_copies_scratch_.empty()) {
+        // The sources are buffers this list does not otherwise reference, so the title may release
+        // one at any time. Pin them first, then drop the copies whose resource was released before
+        // the pin (unregister_resources forgets it in the view first): a released source is then
+        // either skipped here or its destroy waits for this list (a copy bind group over a destroyed
+        // buffer was an "unknown bind group" on the worker).
+        for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
+            ro_pack_pin_scratch_.push_back(c.resource_id);
+        }
+        note_recorded_resources(ro_pack_pin_scratch_);
+        ro_pack_pin_scratch_.resize(3);
+        dyn.confirm_copies(&dyn_copies_scratch_);
+    }
+    if (!dyn_copies_scratch_.empty()) {
         // Arena refreshes run as copy dispatches before the stage's (same compute pass: each dispatch
         // is its own usage scope, so the stage sees the copied bytes).
         const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
@@ -59,9 +105,9 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
             op.word_len = static_cast<uint32_t>(c.bytes / 4u);
             const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id,
                                                                 op.dst_buffer_id, encoder_);
+            add_recorded_resource(copy_bg);  // at once: another recorder's LRU touch may evict it
             copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
                               copy_bg, params_ring, op);
-            ro_pack_pin_scratch_.push_back(op.src_buffer_id);
             ro_pack_pin_scratch_.push_back(copy_bg);
         }
         compute_pipeline_bound_ = 0;

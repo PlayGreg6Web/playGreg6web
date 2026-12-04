@@ -1100,6 +1100,15 @@ void StateBridgeDevice::defer_destroy_resource(uint32_t resource_id) {
     }
 }
 
+void StateBridgeDevice::defer_destroy_unrecorded(uint32_t resource_id) {
+    if (resource_id == 0) {
+        return;
+    }
+    bind_group_trace::note_retire(resource_id);
+    std::lock_guard lock(retire_mutex_);
+    unrecorded_destroys_.emplace_back(resource_id, deferred_flushes_);
+}
+
 bool StateBridgeDevice::take_deferred_destroy(uint32_t resource_id, CommandEncoder& encoder) {
     if (resource_id == 0) {
         return false;
@@ -1168,6 +1177,28 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
             deferred_destroys_.swap(still_deferred);
             frame_used_resources_ = std::move(pinned);
         }
+        // defer_destroy_unrecorded ids wait for the lists that record them whatever the caller asked
+        // (recorded_counts_' shard locks are leaves). An id the ordinary queue holds or destroys now
+        // is left to it: one DestroyResource per id.
+        if (!unrecorded_destroys_.empty()) {
+            std::unordered_set<uint32_t> owned(to_destroy.begin(), to_destroy.end());
+            size_t kept = 0;
+            for (const auto& [id, queued] : unrecorded_destroys_) {
+                if (owned.count(id) != 0 || deferred_destroy_set_.count(id) != 0) {
+                    continue;
+                }
+                const bool young = queued == deferred_flushes_;
+                const bool expired = deferred_flushes_ - queued >= kUnrecordedDestroyMaxFlushes;
+                if (young || (!expired && recorded_counts_.contains(id))) {
+                    unrecorded_destroys_[kept++] = {id, queued};
+                } else {
+                    to_destroy.push_back(id);
+                    owned.insert(id);
+                }
+            }
+            unrecorded_destroys_.resize(kept);
+        }
+        ++deferred_flushes_;
     }
     for (const uint32_t id : to_destroy) {
         bind_group_trace::note_destroy_emitted(id);
@@ -3498,7 +3529,7 @@ uint32_t StateBridgeDevice::ro_pack_copy_group(const RoPackCopyPipeline& pass, u
                                 ro_pack::kMaxCopyBindGroups, &evicted);
     }
     for (const uint32_t old_id : evicted) {
-        defer_destroy_resource(old_id);
+        defer_destroy_unrecorded(old_id);  // possibly bound by a list still recording
     }
     return id;
 }
@@ -3638,7 +3669,7 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
                                 ro_pack::kMaxGroup3BindGroups, &evicted);
     }
     for (const uint32_t old_id : evicted) {
-        defer_destroy_resource(old_id);
+        defer_destroy_unrecorded(old_id);  // possibly bound by a list still recording
     }
     return id;
 }
