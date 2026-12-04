@@ -1889,7 +1889,10 @@ class TestNoLinkOptAndShrinkLargestShards(unittest.TestCase):
             self.assertTrue(first.ok, first.errors)
             self.assertEqual(first.cache_misses, 6)
             self.assertEqual(first.cache_hits, 0)
-            self.assertTrue(all("-O1" in call for call in runner_o1.compile_calls))
+            # `.ll` units add an -O2 codegen step after their -O1 IR step (ir_compile.splits_codegen).
+            self.assertTrue(
+                all("-O1" in call or "-disable-llvm-optzns" in call for call in runner_o1.compile_calls)
+            )
             o1_keys = {u.unit.unit_id: u.cache_key for u in first.sources}
 
             # Step 2: Re-run with --opt O1 --shrink-largest-shards 2 using the same cache.

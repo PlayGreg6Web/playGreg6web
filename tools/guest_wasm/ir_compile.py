@@ -69,6 +69,50 @@ def retarget_wasm64_ir(text: str) -> str:
         )
     return text
 
+# Lifted shards at -O1 (the dev and prebuilt pipeline, tools/run_browser_boot.py) compile in two steps: the
+# -O1 IR pipeline to bitcode, then wasm code generation at -O2. The wasm backend colours virtual registers
+# into shared locals only at -O2 and above; at -O1 a giant lifted function keeps one local per register
+# (~10k locals, ~118 KB of V8 frame for one game function), so a few levels of guest recursion overflow a
+# browser worker's ~1 MB stack (#2419). -O2 code generation is also faster on such functions and emits
+# ~8-10% smaller objects.
+SPLIT_CODEGEN_OPT_FLAG = "-O1"
+SPLIT_CODEGEN_FLAGS: tuple[str, ...] = ("-O2", "-Xclang", "-disable-llvm-optzns")
+
+
+def splits_codegen(kind: str, flags: Sequence[str]) -> bool:
+    """Whether a unit of `kind` compiled with `flags` takes the two-step -O1 IR / -O2 codegen path."""
+    return kind == "ll" and SPLIT_CODEGEN_OPT_FLAG in flags
+
+
+def compile_argvs(
+    compiler: Path | str,
+    source: Path,
+    output: Path,
+    flags: Sequence[str],
+    *,
+    kind: str,
+) -> tuple[tuple[str, ...], ...]:
+    """The commands that compile `source` into `output`, run in order (see `splits_codegen`)."""
+    if not splits_codegen(kind, flags):
+        return (build_compile_argv(compiler, source, output, flags),)
+    bitcode = output.with_name(output.name + ".o1.bc")
+    codegen = [f for f in flags if f != SPLIT_CODEGEN_OPT_FLAG]
+    codegen.extend(SPLIT_CODEGEN_FLAGS)
+    return (
+        build_compile_argv(compiler, source, bitcode, (*flags, "-emit-llvm")),
+        build_compile_argv(compiler, bitcode, output, codegen),
+    )
+
+
+def _display_argv(argvs: Sequence[Sequence[str]]) -> tuple[str, ...]:
+    joined: list[str] = []
+    for argv in argvs:
+        if joined:
+            joined.append("&&")
+        joined.extend(argv)
+    return tuple(sanitize_argv(joined))
+
+
 def compile_flags_for(
     *,
     opt: str,
@@ -389,6 +433,8 @@ def _cache_key_prefix(
         digest.update(b"retarget-v")
         digest.update(str(version).encode("utf-8"))
         digest.update(b"\0")
+        if splits_codegen(kind, flags):
+            digest.update(b"codegen-O2\0")
     after_include = False
     for flag in flags:
         # Include-dir paths are machine/worktree specific; header contents are hashed separately
@@ -600,8 +646,8 @@ def compile_unit(
             runtime_headers_fingerprint=runtime_headers_fingerprint,
         )
     object_path = cache_object_path(cache_dir, key, unit.unit_id)
-    argv = build_compile_argv(compiler, unit.path, object_path, flags)
-    display_argv = tuple(sanitize_argv(argv))
+    argvs = compile_argvs(compiler, unit.path, object_path, flags, kind=unit.kind)
+    display_argv = _display_argv(argvs)
 
     hit_size = _stat_file_size(object_path)
     if hit_size is not None:
@@ -638,14 +684,21 @@ def compile_unit(
             retarget_path = cache_retargeted_ir_path(cache_dir, key, unit.unit_id)
             retarget_path.parent.mkdir(parents=True, exist_ok=True)
             retarget_path.write_bytes(retargeted_text.encode("utf-8", errors="surrogateescape"))
-            argv = build_compile_argv(compiler, retarget_path, object_path, flags)
-            display_argv = tuple(sanitize_argv(argv))
+            argvs = compile_argvs(compiler, retarget_path, object_path, flags, kind=unit.kind)
+            display_argv = _display_argv(argvs)
     try:
-        result = run_command(argv)
+        for argv in argvs:
+            result = run_command(argv)
+            if result.returncode != 0:
+                break
     finally:
+        # Intermediate outputs (the -O1 bitcode of a split compile) and the retargeted IR.
+        temporaries = [Path(argv[-1]) for argv in argvs[:-1]]
         if retarget_path is not None:
+            temporaries.append(retarget_path)
+        for path in temporaries:
             try:
-                retarget_path.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
     elapsed = time.monotonic() - started

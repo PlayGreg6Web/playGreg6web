@@ -100,8 +100,9 @@ from .discovery import (
 from .ir_compile import (
     IncludeClosure,
     KeyStampCache,
+    _display_argv,
     _extra_fingerprint_for_unit,
-    build_compile_argv,
+    compile_argvs,
     cache_key_for,
     cache_object_path,
     compile_flags_for,
@@ -510,7 +511,7 @@ def run_build(
     for unit, compiler, flags, key, content, _meta in unit_plan_entries:
         assert key is not None
         object_path = cache_object_path(cache_root, key, unit.unit_id)
-        argv = tuple(sanitize_argv(build_compile_argv(compiler, unit.path, object_path, flags)))
+        argv = _display_argv(compile_argvs(compiler, unit.path, object_path, flags, kind=unit.kind))
         hit_size = _stat_file_size(object_path)
         if hit_size is not None:
             planned.append(
