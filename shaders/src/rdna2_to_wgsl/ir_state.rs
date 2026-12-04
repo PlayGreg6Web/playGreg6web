@@ -2239,6 +2239,20 @@ impl IrEmitter {
                         self.store_vgpr_u32(reg, comp);
                     }
                 }
+                // GFX10.3 NGG fast-launch Mesh shaders receive the linear workgroup ID packed in
+                // `v5[31:7]` (`v5 = (wg_linear << 7) | (local_invocation_index & 0x7Fu)`): real
+                // mesh shaders extract `SV_GroupID` via `v_lshrrev_b32 v5, 7, v5` (multi-wave
+                // LDS broadcast) or `v_readfirstlane_b32 sN, v5; s_lshr_b32 sM, sN, 7`.
+                if self.mesh_output.is_some() && self.vgpr_locals.contains_key(&5) {
+                    let wg_linear = self.emit_mesh_wg_linear();
+                    let sh7 = self.lit_u32(7);
+                    let wg_hi = self.emit_bin(BinaryOperator::ShiftLeft, wg_linear, sh7);
+                    let local_idx = self.raw_expr(Expression::FunctionArgument(3));
+                    let mask7 = self.lit_u32(0x7F);
+                    let lane_lo = self.emit_bin(BinaryOperator::And, local_idx, mask7);
+                    let packed_v5 = self.emit_bin(BinaryOperator::InclusiveOr, wg_hi, lane_lo);
+                    self.store_vgpr_u32(5, packed_v5);
+                }
                 // Seed compute/mesh workgroup ID SGPRs (`s0`/`s1`/`s2` or configured base) when not overwritten.
                 if !self.compute_seed_wg_sgprs.is_empty() {
                     let wg_id = self.raw_expr(Expression::FunctionArgument(1));

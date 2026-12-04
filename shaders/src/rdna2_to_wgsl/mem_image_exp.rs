@@ -2488,11 +2488,7 @@ impl IrEmitter {
         self.raw_expr(Expression::FunctionArgument(arg_idx))
     }
 
-    pub(super) fn mesh_record_base_and_ok(
-        &mut self,
-        layout: MeshOutputLayout,
-        ms_global: Handle<GlobalVariable>,
-    ) -> (Handle<Expression>, Handle<Expression>) {
+    pub(super) fn emit_mesh_wg_linear(&mut self) -> Handle<Expression> {
         let wg_id = self.raw_expr(Expression::FunctionArgument(1));
         let num_wg = self.ensure_num_workgroups_arg();
         let group_x = self.emit_expr(Expression::AccessIndex {
@@ -2523,7 +2519,15 @@ impl IrEmitter {
         let z_times_ny = self.emit_bin(BinaryOperator::Multiply, num_y, group_z);
         let y_plus_zny = self.emit_bin(BinaryOperator::Add, group_y, z_times_ny);
         let yz_times_nx = self.emit_bin(BinaryOperator::Multiply, num_x, y_plus_zny);
-        let wg_linear = self.emit_bin(BinaryOperator::Add, group_x, yz_times_nx);
+        self.emit_bin(BinaryOperator::Add, group_x, yz_times_nx)
+    }
+
+    pub(super) fn mesh_record_base_and_ok(
+        &mut self,
+        layout: MeshOutputLayout,
+        ms_global: Handle<GlobalVariable>,
+    ) -> (Handle<Expression>, Handle<Expression>) {
+        let wg_linear = self.emit_mesh_wg_linear();
 
         let record_words = self.lit_u32(layout.group_record_words());
         let rec = self.emit_bin(BinaryOperator::Multiply, wg_linear, record_words);
@@ -2695,10 +2699,13 @@ impl IrEmitter {
                         let base_plus = s.emit_bin(BinaryOperator::Add, rec, idx_base);
                         let pbase = s.emit_bin(BinaryOperator::Add, base_plus, poff);
                         // GFX10.3 `EXPORT_PRIM` payload layout:
-                        //   bits [9:0]   = vertex index 0 (+ edge flag 0 at bit 9)
-                        //   bits [19:10] = vertex index 1 (+ edge flag 1 at bit 19)
-                        //   bits [29:20] = vertex index 2 (+ edge flag 2 at bit 29)
+                        //   bits [8:0]   = vertex index 0 (bit 9  = edge flag 0, stripped)
+                        //   bits [18:10] = vertex index 1 (bit 19 = edge flag 1, stripped)
+                        //   bits [28:20] = vertex index 2 (bit 29 = edge flag 2, stripped)
                         //   bit  31      = `null_prim` (1 = culled/discarded primitive)
+                        // Masking with `0x1FF` strips edge-flag bits so valid vertex indices
+                        // (`0..255`) with edge flags set never exceed `MAX_MESH_VERTICES` and get
+                        // clipped by `mesh_draw_vertex_wgsl`.
                         // When `null_prim` is set, overwrite the primitive slot with a degenerate
                         // `(0u, 0u, 0u)` triangle (never skipping the write, since `ms_out` is
                         // reused across draws and stale indices would otherwise survive).
@@ -2706,8 +2713,8 @@ impl IrEmitter {
                         let zero = s.lit_u32(0);
                         let null_masked = s.emit_bin(BinaryOperator::And, prim_word, null_bit);
                         let is_null_prim = s.emit_bin(BinaryOperator::NotEqual, null_masked, zero);
-                        let mask10 = s.lit_u32(0x3FF);
-                        let eff_mask = s.emit_select(is_null_prim, zero, mask10);
+                        let mask9 = s.lit_u32(0x1FF);
+                        let eff_mask = s.emit_select(is_null_prim, zero, mask9);
                         let sh10 = s.lit_u32(10);
                         let sh20 = s.lit_u32(20);
                         let i0 = s.emit_bin(BinaryOperator::And, prim_word, eff_mask);
@@ -3967,8 +3974,8 @@ mod tests_mesh_export_and_mimg {
             out.wgsl
         );
         assert!(
-            out.wgsl.contains("1023u") || out.wgsl.contains("0x3ff"),
-            "exp prim must retain 10-bit index mask:\n{}",
+            out.wgsl.contains("511u") || out.wgsl.contains("0x1ff"),
+            "exp prim must retain 9-bit index mask (stripping edge-flag bits 9/19/29):\n{}",
             out.wgsl
         );
 

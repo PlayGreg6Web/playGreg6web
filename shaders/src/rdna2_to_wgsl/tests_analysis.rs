@@ -1992,8 +1992,8 @@ fn translates_mesh_shader_to_compute_matching_runtime_contract() {
         out.wgsl
     );
     assert!(
-        out.wgsl.contains("1023u") || out.wgsl.contains("0x3ff"),
-        "expected 10-bit index mask for exp prim unpacking:\n{}",
+        out.wgsl.contains("511u") || out.wgsl.contains("0x1ff"),
+        "expected 9-bit index mask (stripping edge-flag bits) for exp prim unpacking:\n{}",
         out.wgsl
     );
 
