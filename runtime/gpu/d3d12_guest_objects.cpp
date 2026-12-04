@@ -286,6 +286,9 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     bo.storage_homes_unmoved = [this](const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch) {
         return storage_homes_unmoved(homes, count, since_epoch);
     };
+    bo.storage_home_range = [this](uint32_t buffer_id, uint64_t offset, uint64_t* va, uint64_t* size) {
+        return storage_home_range(buffer_id, offset, va, size);
+    };
     bo.sync_texture_memory = [this](uint32_t resource_id, CommandEncoder& encoder) {
         return sync_bound_texture_memory(resource_id, encoder);
     };
@@ -2198,6 +2201,17 @@ void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const
     for (size_t k = 0; k < requests.size(); ++k) {
         batch->reads[index[k]].ok = requests[k].ok;
     }
+}
+
+bool Device::storage_home_range(uint32_t buffer_id, uint64_t offset, uint64_t* va, uint64_t* size) const {
+    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    const auto found = storage_home_index_.find(storage_home_key(buffer_id, offset));
+    if (found == storage_home_index_.end()) {
+        return false;
+    }
+    *va = found->second->second.va;
+    *size = found->second->second.size;
+    return true;
 }
 
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {

@@ -7964,8 +7964,11 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         b.null_write_entries = cached != nullptr ? cached->null_write_entries : 0u;
         b.written.clear();
         b.written_buffers.clear();
+        b.home_writes.clear();
+        const bool trace_writes = writer_trace::global().enabled() || dyn_heap::enabled();
+        const auto& is_home = device_.options().relocation_home;
         if (bind_point == d3d::BindPoint::Compute && cached != nullptr &&
-            (writer_trace::global().enabled() || dyn_heap::enabled())) {
+            (trace_writes || (is_home && device_.options().storage_home_range))) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
@@ -7977,7 +7980,12 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
                         bytes = allocated > ce.offset ? allocated - ce.offset : 0;
                     }
-                    b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
+                    if (trace_writes) {
+                        b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
+                    }
+                    if (is_home && is_home(ce.resource_id)) {  // #2419: written through a relocation home
+                        b.home_writes.push_back({ce.resource_id, ce.offset, ce.size});
+                    }
                 }
             }
         }
@@ -9299,17 +9307,19 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
     std::vector<StorageRedirect> active;
     collect_active_compute_redirects(compute_groups_, redirects_, &active);
     note_redirects_used(active);
-    const bool copied_in = emit_compute_redirects_in(
+    bool copied_in = emit_compute_redirects_in(
         active,
         /*copy_in_write_only=*/false,
         [this](const StorageRedirect& r) { return emit_stencil_twin_in(r); },
         [this](const StorageRedirect& r) { return emit_depth_twin_in(r); },
         [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
+    copied_in = emit_home_copies(true) || copied_in;
     if (copied_in) {  // the stage's pipeline and bind groups again
         rebind_compute_pipeline_and_groups(encoder_, state->pipeline_id_, compute_groups_);
     }
     encoder_.dispatch_compute(thread_group_count_x, thread_group_count_y, thread_group_count_z);
     ++stats_.dispatches;
+    const bool homes_out = emit_home_copies(false);
     if (!pending_writer_samples_.empty()) {
         trace_writer_after();
     }
@@ -9341,7 +9351,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
         [this](const StorageRedirect& r) {
             emit_storage_conversion(r, false);  // what the stage wrote: intermediate -> real texture
         });
-    if (!active.empty()) {  // the next dispatch sets the stage's pipeline and bind groups again
+    if (!active.empty() || homes_out) {  // the next dispatch sets the stage's pipeline and bind groups again
         compute_pipeline_bound_ = 0;
         compute_groups_.clear();
     }
@@ -9578,7 +9588,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                 [this](const StorageRedirect& r) { return emit_stencil_twin_in(r); },
                 [this](const StorageRedirect& r) { return emit_depth_twin_in(r); },
                 [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
-            if (copied_in) {
+            if (emit_home_copies(true) || copied_in) {
                 rebind_compute_pipeline_and_groups(encoder_, prepared_compute_state->pipeline_id_, compute_groups_);
             }
             return true;
@@ -9591,6 +9601,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         return true;
     };
     const auto finish_compute_dispatch = [&]() {
+        const bool homes_out = emit_home_copies(false);
         if (!pending_writer_samples_.empty()) {
             trace_writer_after();
         }
@@ -9622,7 +9633,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                 emit_depth_twin_out(r);
             },
             [this](const StorageRedirect& r) { emit_storage_conversion(r, false); });
-        if (!active_redirects.empty()) {
+        if (!active_redirects.empty() || homes_out) {
             compute_pipeline_bound_ = 0;
             compute_groups_.clear();
             active_redirects.clear();

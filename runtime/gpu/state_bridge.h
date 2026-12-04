@@ -354,6 +354,9 @@ struct BridgeOptions {
     // change rebuilds the group.
     std::function<bool(const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch)>
         storage_homes_unmoved;
+    // #2419: the guest GPU range a storage home (buffer id, offset) holds; a writable view of it is
+    // copied in before and back out after each dispatch (storage_home_writeback.h). Unset: none.
+    std::function<bool(uint32_t buffer_id, uint64_t offset, uint64_t* va, uint64_t* size)> storage_home_range;
     // Root tables in heaps this source reads are built from descriptor memory (G48): at recording,
     // and again at ExecuteCommandLists (CommandListBridge::refresh_memory_bind_groups). Not owned.
     const d3d::DescriptorSlotSource* slot_source = nullptr;
@@ -1711,6 +1714,11 @@ struct BridgeStats {
     uint64_t uniforms_zero_extended = 0;
     // Read-only storage bindings at an offset not a multiple of 256, bound as a relocated copy (O36).
     uint64_t storage_relocated = 0;
+    // #2419: writable bindings of a storage relocation home copied back to their real range after a
+    // dispatch (and in before it), the bytes, and those that could not be (no range, misaligned).
+    uint64_t home_writebacks = 0;
+    uint64_t home_writeback_bytes = 0;
+    uint64_t home_writeback_skipped = 0;
     // Storage-texture bindings of a texture created without STORAGE_BINDING usage, bound as null
     // (a storage view of it would invalidate the bind group and the whole command buffer).
     uint64_t storage_views_without_usage = 0;
@@ -1970,6 +1978,10 @@ private:
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
     void note_dyn_heap_writes();
+    // #2419: copies between the real ranges and the storage homes the bound compute groups write
+    // through (BoundGroup::home_writes): in = real -> home before the dispatch, else home -> real
+    // after it. True when copies were emitted (the stage's pipeline and groups must be set again).
+    bool emit_home_copies(bool in);
     uint64_t dyn_list_serial_ = 0;
     std::vector<dyn_heap::CopyOp> dyn_copies_scratch_;
     d3d::BindGroupCache st_spill_resolve_cache_;
@@ -1993,6 +2005,7 @@ private:
             uint64_t bytes = 0;
         };
         std::vector<WrittenBuffer> written_buffers;
+        std::vector<WrittenBuffer> home_writes;  // writable storage bindings of a relocation home (#2419)
         // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
         // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
         // of its own (MemoryBindGroup::set_offsets).

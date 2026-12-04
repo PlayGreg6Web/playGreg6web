@@ -1045,6 +1045,8 @@ public:
     size_t relocated_storage_chunk_count() const;
     // #663: true for a buffer that holds storage relocation homes (BridgeOptions::relocation_home).
     bool storage_relocation_home(uint32_t buffer_id) const;
+    // #2419: the guest GPU range [*va, *va + *size) the live storage home at (buffer_id, offset) holds.
+    bool storage_home_range(uint32_t buffer_id, uint64_t offset, uint64_t* va, uint64_t* size) const;
     // BridgeOptions::storage_homes_unmoved: true when every storage home in `homes` (buffer id,
     // offset) is still the live home it was when relocation_epoch() read `since_epoch` (not handed
     // to another range or destroyed since); each one is then marked used, as a relocate_storage_buffer
@@ -2279,6 +2281,11 @@ enum class Work : size_t {
     // bound as a relocated uniform home (MemorySlotSource::view).
     CbvSlotsUnresolved,
     CbvSlotsRelocated,
+    // #2419: writable storage relocation homes copied back to their real range after a dispatch, the
+    // bytes, and those that could not be (BridgeStats::home_writebacks).
+    HomeWritebacks,
+    HomeWritebackBytes,
+    HomeWritebackSkipped,
     Count
 };
 // #1963: how flush_cpu_buffers picks what to compare on native builds. Index (default): only the

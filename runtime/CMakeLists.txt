@@ -81,6 +81,8 @@ add_library(playgta6_core STATIC
     gpu/state_bridge.cpp
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
+    gpu/state_bridge_home_writeback.cpp
+    gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
@@ -455,6 +457,9 @@ else()
     add_executable(test_dyn_index_join ../tests/test_dyn_index_join.cpp)
     target_link_libraries(test_dyn_index_join PRIVATE playgta6_core)
     add_test(NAME test_dyn_index_join COMMAND test_dyn_index_join)
+    add_executable(test_storage_home_writeback ../tests/test_storage_home_writeback.cpp)
+    target_link_libraries(test_storage_home_writeback PRIVATE playgta6_core)
+    add_test(NAME test_storage_home_writeback COMMAND test_storage_home_writeback)
     add_executable(test_dyn_heap_bridge ../tests/test_dyn_heap_bridge.cpp)
     target_link_libraries(test_dyn_heap_bridge PRIVATE playgta6_core)
     add_test(NAME test_dyn_heap_bridge COMMAND test_dyn_heap_bridge)

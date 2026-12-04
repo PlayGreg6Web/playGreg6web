@@ -131,6 +131,9 @@ const char* work_name(Work w) {
     case Work::QueryResultsWritten: return "query_results_written";
     case Work::CbvSlotsUnresolved: return "cbv_slots_unresolved";
     case Work::CbvSlotsRelocated: return "cbv_slots_relocated";
+    case Work::HomeWritebacks: return "home_writebacks";
+    case Work::HomeWritebackBytes: return "home_writeback_bytes";
+    case Work::HomeWritebackSkipped: return "home_writeback_skipped";
     case Work::ComputeTextureReadbacks: return "compute_texture_readbacks";
     case Work::ComputeTextureRetiled: return "compute_texture_retiled";
     case Work::ComputeTextureRetileDiscarded: return "compute_texture_retile_discarded";
@@ -231,6 +234,9 @@ void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats&
     count_work(Work::StencilTwinCopiesIn, b.stencil_twin_copies_in - a.stencil_twin_copies_in);
     count_work(Work::StencilTwinCopiesOut, b.stencil_twin_copies_out - a.stencil_twin_copies_out);
     count_work(Work::StencilTwinDraws, b.stencil_twin_draws - a.stencil_twin_draws);
+    count_work(Work::HomeWritebacks, b.home_writebacks - a.home_writebacks);
+    count_work(Work::HomeWritebackBytes, b.home_writeback_bytes - a.home_writeback_bytes);
+    count_work(Work::HomeWritebackSkipped, b.home_writeback_skipped - a.home_writeback_skipped);
 }
 
 namespace {
