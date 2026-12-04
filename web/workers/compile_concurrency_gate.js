@@ -32,6 +32,21 @@
   const DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES = 256 * 1024;
   const DEFAULT_BROWSER_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 2;
 
+  // Browser compile-slot policy and occupancy (#2419, async_pipeline_slot_policy.js); null when unavailable.
+  function resolveSlotPolicyModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6AsyncPipelineSlotPolicy) return globalThis.PlayGta6AsyncPipelineSlotPolicy;
+    try {
+      if (typeof importScripts === 'function') {
+        importScripts('./async_pipeline_slot_policy.js');
+        return (typeof globalThis !== 'undefined' && globalThis.PlayGta6AsyncPipelineSlotPolicy) || null;
+      }
+      if (typeof require === 'function') return require('./async_pipeline_slot_policy.js');
+    } catch (_) {
+      // Optional sibling module.
+    }
+    return null;
+  }
+
   // Opt-in lazy PSO compile policy (#2419, lazy_pso_compile.js); null when the sibling is unavailable.
   function resolveLazyPsoModule() {
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6LazyPsoCompile) return globalThis.PlayGta6LazyPsoCompile;
@@ -1246,6 +1261,11 @@
             host._readbackFlushWanted === true ||
             (Array.isArray(host._recordedReadbacks) && host._recordedReadbacks.length > 0)
         );
+    }
+    const slotPolicyMod = opts && opts.slotPolicy === false ? null : resolveSlotPolicyModule();
+    if (slotPolicyMod && (isBrowser || (opts && opts.slotPolicy))) {
+      const slotOpts = opts && opts.slotPolicy && typeof opts.slotPolicy === 'object' ? opts.slotPolicy : {};
+      asyncCacheOpts.slotPolicy = { attach: slotPolicyMod.attach, options: slotOpts };
     }
     const lazyPsoMod = resolveLazyPsoModule();
     if (lazyPsoMod) lazyPsoMod.applyLazyPsoCompile(asyncCacheOpts, opts, { isBrowser, hasExplicitConcurrency });
