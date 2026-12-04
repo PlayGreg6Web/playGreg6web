@@ -118,9 +118,9 @@ test('installIfEnabled is off by default and getStats has no churn field', () =>
   assert.equal(lru.getStats().churn, undefined);
 });
 
-test('worker budget: 96 MiB / 768 modules with >= 8 GiB device memory, else 48 MiB / 384', () => {
-  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 8), 96 * MIB);
-  assert.equal(resolveWorkerMaxLiveModules(undefined, 8), 768);
+test('worker budget: 64 MiB / 512 modules with >= 8 GiB device memory, else 48 MiB / 384', () => {
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 8), 64 * MIB);
+  assert.equal(resolveWorkerMaxLiveModules(undefined, 8), 512);
   assert.equal(resolveWorkerWgslBudgetBytes(undefined, 4), 48 * MIB);
   assert.equal(resolveWorkerMaxLiveModules(undefined, 4), 384);
   assert.equal(resolveWorkerWgslBudgetBytes(null, undefined), 48 * MIB); // no navigator in Node

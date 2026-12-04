@@ -9,7 +9,7 @@
 // - every device.createShaderModule call (pack, patched interstage and helper modules), its WGSL
 //   size, and whether the same source was created before (a re-creation);
 // - the worker ShaderModuleLru use stream replayed against shadow LRUs: byte caps 24/48/96/192 MiB,
-//   live-module caps 256/384/768/1024 under 96 MiB, and unbounded, so one run shows the miss count
+//   live-module caps 256/384/512/768/1024 under 96 MiB, and unbounded, so one run shows the miss count
 //   each bound would have produced.
 // Aggregates only: no labels, hashes or source text leave the worker. Each window prints one
 // `[shader-churn]` console line; ShaderModuleLru.getStats() carries the totals as `churn`.
@@ -18,7 +18,7 @@
 (function initPlayGta6ShaderModuleChurn(root) {
   const MIB = 1024 * 1024;
   const SHADOW_CAPS_MIB = [24, 48, 96, 192];
-  const SHADOW_COUNT_CAPS = [256, 384, 768, 1024]; // each under a 96 MiB byte cap
+  const SHADOW_COUNT_CAPS = [256, 384, 512, 768, 1024]; // each under a 96 MiB byte cap
   const SHADOW_COUNT_CAP_MIB = 96;
   const WINDOW_MS = 45000;
   const MAX_WINDOWS = 64;
