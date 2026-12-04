@@ -22,7 +22,8 @@
 // CPU sees there at recording time ("cpu x y z"; "cpu -": not CPU-visible), which tells a guest CPU
 // write from a GPU writer; a record whose CPU view is >= 32768 groups is always sampled.
 // `indirect_writer_trace_cs` / PG6_INDIRECT_WRITER_TRACE_CS = "hex,hex" samples only (every command of)
-// those type-105 compute shaders.
+// those type-105 compute shaders; "new" instead samples the first 16 commands of each type-105 shader
+// first seen after the gate opened (rare late consumers whose hashes are not known yet).
 // Log lines start with "[i105w]".
 #pragma once
 
@@ -154,6 +155,8 @@ public:
     void set_sample_gate(std::function<bool()> open);
     // Only commands whose compute shader is listed are sampled, all of them (empty: no filter).
     void set_consumers(std::unordered_set<uint64_t> shaders);
+    // Only type-105 shaders first seen after the gate opened are sampled, the first 16 commands of each.
+    void set_new_consumers(bool on);
     uint64_t frame() const;
     // The guest CPU view of the record the next begin_sample is for (CPU-visible args buffers only).
     void note_cpu_view(uint32_t args_id, uint64_t args_offset, const uint32_t words[3]);
@@ -198,6 +201,9 @@ private:
     uint32_t frame_samples_ = 0;
     uint32_t forced_ = 0;  // samples taken out of the stride (huge CPU view, listed consumer)
     std::unordered_set<uint64_t> consumers_;  // empty: every consumer
+    bool new_consumers_ = false;
+    std::unordered_set<uint64_t> pre_gate_shaders_;           // type-105 shaders seen while the gate was closed
+    std::unordered_map<uint64_t, uint32_t> new_per_shader_;  // "new" mode: samples per late shader
     std::unordered_set<uint32_t> args_buffers_;  // buffers read as ExecuteIndirect arguments (bounded)
     std::unique_ptr<WriterSample[]> writers_;
     uint32_t writer_capacity_ = 0;
@@ -216,5 +222,7 @@ Trace& global();
 void configure_from_boot(uint32_t samples, uint32_t from_ms, std::string consumers_csv, Trace::LogFn log);
 // "hex,hex" -> shader hashes (zero / unparsable items skipped).
 std::unordered_set<uint64_t> parse_consumers(const std::string& csv);
+// True when the consumer list is the word "new" (Trace::set_new_consumers).
+bool is_new_consumers(const std::string& csv);
 
 }  // namespace playgta6::gpu::writer_trace

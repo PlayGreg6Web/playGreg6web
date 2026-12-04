@@ -180,6 +180,24 @@ void test_gate_and_cpu_view() {
     CHECK(t.begin_sample(105, 9, 512, 0, 0x77) == nullptr);  // all 4 slots taken
 }
 
+void test_new_consumers() {
+    wt::Trace t;
+    t.configure(64, nullptr);
+    bool open = false;
+    t.set_sample_gate([&] { return open; });
+    CHECK(wt::is_new_consumers("new") && !wt::is_new_consumers("77"));
+    t.set_new_consumers(true);
+    CHECK(t.begin_sample(105, 9, 0, 0, 0x11) == nullptr);  // gate closed: 0x11 is an early shader
+    open = true;
+    CHECK(t.begin_sample(105, 9, 0, 0, 0x11) == nullptr);  // seen before the gate: never sampled
+    CHECK(t.begin_sample(10, 9, 0, 0, 0) == nullptr);      // mesh: not a type-105 consumer
+    int late = 0;
+    for (int i = 0; i < 20; ++i) {
+        late += t.begin_sample(105, 9, 0, 0, 0x22) != nullptr ? 1 : 0;
+    }
+    CHECK(late == 16);  // a late shader: its first 16 commands, every one of them
+}
+
 }  // namespace
 
 int main() {
@@ -189,6 +207,7 @@ int main() {
     test_trace_relocated_and_sample();
     test_writer_samples();
     test_gate_and_cpu_view();
+    test_new_consumers();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

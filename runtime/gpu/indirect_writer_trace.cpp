@@ -112,6 +112,11 @@ void Trace::set_consumers(std::unordered_set<uint64_t> shaders) {
     consumers_ = std::move(shaders);
 }
 
+void Trace::set_new_consumers(bool on) {
+    std::lock_guard lock(mu_);
+    new_consumers_ = on;
+}
+
 void Trace::note_cpu_view(uint32_t args_id, uint64_t args_offset, const uint32_t words[3]) {
     std::lock_guard lock(mu_);
     cpu_view_.args_id = args_id;
@@ -148,7 +153,20 @@ Sample* Trace::begin_sample(uint32_t type, uint32_t args_id, uint64_t args_offse
         args_buffers_.insert(args_id);
     }
     if (gate_ && !gate_()) {
+        if (new_consumers_ && type == 105 && pre_gate_shaders_.size() < 65536) {
+            pre_gate_shaders_.insert(shader);
+        }
         return nullptr;  // not counted as seen: the every-7th spread starts when the gate opens
+    }
+    if (new_consumers_) {
+        if (type != 105 || pre_gate_shaders_.contains(shader) || taken_ >= capacity_) {
+            return nullptr;
+        }
+        uint32_t& n = new_per_shader_[shader];
+        if (n >= 16) {
+            return nullptr;
+        }
+        ++n;
     }
     const bool gpu_driven = type == 10 || type == 105;
     const uint64_t seen = seen_[gpu_driven ? 0 : 1]++;
@@ -163,8 +181,8 @@ Sample* Trace::begin_sample(uint32_t type, uint32_t args_id, uint64_t args_offse
     // A record the guest CPU sees as huge (>= 32768 groups) is always sampled (at most 64).
     bool forced = cpu_match && cpu.words[0] >= 0x8000u && forced_ < 64;
     // A consumer filter samples every command of the listed compute shaders (and nothing else).
-    if (!consumers_.empty()) {
-        forced = forced || consumers_.contains(shader);
+    if (!consumers_.empty() || new_consumers_) {
+        forced = forced || new_consumers_ || consumers_.contains(shader);
         if (!forced) {
             return nullptr;
         }
@@ -318,6 +336,10 @@ std::unordered_set<uint64_t> parse_consumers(const std::string& csv) {
     return out;
 }
 
+bool is_new_consumers(const std::string& csv) {
+    return csv == "new";
+}
+
 void configure_from_boot(uint32_t samples, uint32_t from_ms, std::string consumers_csv, Trace::LogFn log) {
     const auto env_u32 = [](const char* name, uint32_t v) {
         const char* e = std::getenv(name);
@@ -334,6 +356,7 @@ void configure_from_boot(uint32_t samples, uint32_t from_ms, std::string consume
     Trace& t = global();
     t.configure(samples, std::move(log));
     t.set_consumers(parse_consumers(consumers_csv));
+    t.set_new_consumers(is_new_consumers(consumers_csv));
     if (from_ms != 0) {
         const auto open_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(from_ms);
         t.set_sample_gate([open_at] { return std::chrono::steady_clock::now() >= open_at; });
