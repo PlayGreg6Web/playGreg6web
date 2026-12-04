@@ -135,7 +135,8 @@ void append_stage_entry(std::string& out, uint64_t dxil, const std::array<uint8_
 }
 
 void append_compute_stage_entry(std::string& out, uint64_t dxil, const std::array<uint8_t, 16>& digest,
-                                uint64_t native_code_identity, uint64_t native_identity) {
+                                uint64_t native_code_identity, uint64_t native_identity,
+                                uint64_t embedded_code_identity) {
     if (dxil == 0 && native_identity == 0) {
         out.append("null", 4);
         return;
@@ -157,6 +158,12 @@ void append_compute_stage_entry(std::string& out, uint64_t dxil, const std::arra
     out.append(", \"native_identity\": ");
     if (native_identity != 0) {
         append_json_hex64(out, native_identity);
+    } else {
+        out.append("\"\"", 2);
+    }
+    out.append(", \"embedded_code_identity\": ");
+    if (embedded_code_identity != 0) {
+        append_json_hex64(out, embedded_code_identity);
     } else {
         out.append("\"\"", 2);
     }
@@ -546,13 +553,15 @@ void PipelineDump::draw(uint32_t pipeline_index) {
 
 uint32_t PipelineDump::compute_pipeline(uint64_t cs_identity, const std::array<uint8_t, 16>& cs_digest,
                                         uint64_t native_code_identity, uint64_t native_identity,
-                                        const void* root_signature, const d3d::RootSignatureDesc* root_desc) {
+                                        uint64_t embedded_code_identity, const void* root_signature,
+                                        const d3d::RootSignatureDesc* root_desc) {
     std::lock_guard<std::mutex> lock(mutex_);
     const int root = intern_root_signature_locked(root_signature, root_desc);
     std::string s;
     s.reserve(256);
     s.append("\"cs\": ");
-    append_compute_stage_entry(s, cs_identity, cs_digest, native_code_identity, native_identity);
+    append_compute_stage_entry(s, cs_identity, cs_digest, native_code_identity, native_identity,
+                               embedded_code_identity);
     s.append(", \"root_signature\": ");
     append_i64(s, root);
     auto it = compute_pipeline_index_.find(s);

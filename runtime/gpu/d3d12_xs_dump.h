@@ -44,7 +44,7 @@
 //                input_layout: [{semantic, index, format, slot, offset, per_instance, step_rate}]}]
 //   compute_pipelines: [{index, created, dispatches,
 //                        cs: null or {dxil_identity, hash_digest, native_code_identity,
-//                                     native_identity},
+//                                     native_identity, embedded_code_identity},
 //                        root_signature (index or -1)}]
 // Enum values are the public D3D12 / DXGI numbers.
 
@@ -86,8 +86,11 @@ public:
                       const d3d12_state::RootSignatureDesc* root_desc);
     void draw(uint32_t pipeline_index);
     // Records a compute pipeline (deduplicated by its manifest entry); returns its index.
+    // `embedded_code_identity`: the console-native stage the DXIL container itself carries (its
+    // FSSM metadata holds the stage's COMPUTE_PGM_RSRC2 / NUM_THREAD), 0 when it has none.
     uint32_t compute_pipeline(uint64_t cs_identity, const std::array<uint8_t, 16>& cs_digest,
-                              uint64_t native_code_identity, uint64_t native_identity, const void* root_signature,
+                              uint64_t native_code_identity, uint64_t native_identity,
+                              uint64_t embedded_code_identity, const void* root_signature,
                               const d3d12_state::RootSignatureDesc* root_desc);
     void dispatch(uint32_t compute_pipeline_index);
     // Writes manifest.json (atomically: temporary file, then rename).

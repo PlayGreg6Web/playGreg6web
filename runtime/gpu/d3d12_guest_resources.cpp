@@ -7403,8 +7403,9 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
         note_unresolved_shader(d.cs, ShaderStage::Compute);
     }
     if (dump_) {
-        state->dump_index_ = dump_->compute_pipeline(d.cs, cs_digest, native_cs.code_identity, native_cs.identity,
-                                                     rs.get(), rs ? &rs->signature().desc() : nullptr);
+        state->dump_index_ = dump_->compute_pipeline(
+            d.cs, cs_digest, native_cs.code_identity, native_cs.identity,
+            embedded_cs.identity != 0 ? embedded_cs.code_identity : 0, rs.get(), rs ? &rs->signature().desc() : nullptr);
     }
     return hand_out(std::move(state), riid, out);
 }
