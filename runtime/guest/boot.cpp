@@ -56,6 +56,7 @@
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/gpu_heap_probe.h"
+#include "gpu/ring_oversize.h"
 #include "gpu/texture_budget.h"
 #include "os/guest_heap.h"
 #include "os/memory_budget.h"
@@ -3617,6 +3618,8 @@ std::string build_report() {
              ", \"missed_vblanks\": " + std::to_string(ps.missed_vblanks) +
              ", \"last_interval\": " + std::to_string(ps.last_interval) + "},\n";
     }
+    // #2419: packets over the browser ring-safe size (the loader would send them outside ring order).
+    o += "  \"ring_oversize\": " + gpu::ring_oversize::json() + ",\n";
     // Backlog 37: host texture memory in use against the budget, the size cap in force and what it
     // dropped. Backlog 34: peak per-draw bind-group slots of one recording epoch and budget overflows.
     {

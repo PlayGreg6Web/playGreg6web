@@ -111,6 +111,8 @@ struct BrowserGpuDiagSnapshot {
     std::string storage_format_hints_json;
     // dyn_heap::report_json() (gpu/dyn_heap_bridge.h), emitted as "dyn_heap" when the view is on.
     std::string dyn_heap_json;
+    // ring_oversize::json() (gpu/ring_oversize.h), emitted as "ring_oversize" when set (#2419).
+    std::string ring_oversize_json;
 };
 
 // Captures a bounded snapshot from an explicit BindingFallbackTable / DropTable instance.

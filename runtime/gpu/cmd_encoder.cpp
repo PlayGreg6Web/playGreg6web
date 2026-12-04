@@ -190,6 +190,7 @@ void CommandEncoder::write_packet_with_tail(
     };
 
     const size_t total_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(payload_bytes);
+    ring_oversize::check(opcode, total_bytes);
     uint8_t* dst = reserve_append(total_bytes);
     std::memcpy(dst, &header, sizeof(GpuPacketHeader));
     if (safe_head_bytes > 0) {
@@ -214,6 +215,7 @@ void CommandEncoder::nop_padded(uint32_t payload_bytes) {
         payload_bytes,
     };
     const size_t total_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(payload_bytes);
+    ring_oversize::check(GpuOpcode::Nop, total_bytes);
     uint8_t* dst = reserve_append(total_bytes);
     std::memcpy(dst, &header, sizeof(GpuPacketHeader));
     if (payload_bytes > 0) {

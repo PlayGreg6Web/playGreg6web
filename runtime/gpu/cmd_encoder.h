@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/ring_oversize.h"
 
 namespace playgta6::gpu {
 
@@ -197,6 +198,7 @@ public:
             payload_bytes,
         };
         const size_t total_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(payload_bytes);
+        ring_oversize::check(opcode, total_bytes);
         uint8_t* dst = reserve_append(total_bytes);
         std::memcpy(dst, &header, sizeof(GpuPacketHeader));
         std::memcpy(dst + sizeof(GpuPacketHeader), &head, sizeof(T));
