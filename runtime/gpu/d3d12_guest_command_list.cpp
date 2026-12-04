@@ -186,7 +186,7 @@ static void log_bind_group_window(uint64_t presents) {
         Work::BindGroupMissOnlyTable, Work::BindGroupMissOnlyRootView, Work::BindGroupMissContent,
         Work::BindGroupsEmptyCreated, Work::BindGroupsSameAsPrev, Work::BindGroupsOffsetsOnly,
         Work::BindGroupsOffsetsOnlyRoot, Work::BindGroupsMemoryCreated, Work::BindGroupsRecreated, Work::CbvSlotsRelocated,
-        Work::BufferUploads,
+        Work::BufferUploads, Work::HomeWritebacks, Work::HomeWritebackBytes, Work::HomeWritebackSkipped,
         Work::ResourcesDestroyed};
     std::array<std::pair<const char*, uint64_t>, std::size(kWork) + 2> totals{};
     totals[0] = {"presents", presents};
