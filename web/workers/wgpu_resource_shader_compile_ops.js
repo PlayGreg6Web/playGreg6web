@@ -131,6 +131,10 @@
       const cachedBuiltin =
         builtinCacheKey !== null ? processor._cachedBuiltinShaderModules.get(builtinCacheKey) || null : null;
 
+      if (typeof code === 'string' && code.indexOf('enable subgroups;') >= 0 && code.indexOf('subgroup_uniformity') < 0) {
+        const sgIdx = code.indexOf('enable subgroups;') + 'enable subgroups;'.length;
+        code = code.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + code.slice(sgIdx);
+      }
       if (cachedBuiltin && cachedBuiltin.module) {
         module = cachedBuiltin.module;
         compilationInfoPromise = cachedBuiltin.compilationInfoPromise || null;

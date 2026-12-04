@@ -1355,7 +1355,12 @@
       throw new Error('no GPUDevice available to compile shader module');
     }
 
-    const mod = device.createShaderModule({ label, code: wgslCode });
+    let preparedWgsl = wgslCode;
+    if (typeof preparedWgsl === 'string' && preparedWgsl.indexOf('enable subgroups;') >= 0 && preparedWgsl.indexOf('subgroup_uniformity') < 0) {
+      const sgIdx = preparedWgsl.indexOf('enable subgroups;') + 'enable subgroups;'.length;
+      preparedWgsl = preparedWgsl.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + preparedWgsl.slice(sgIdx);
+    }
+    const mod = device.createShaderModule({ label, code: preparedWgsl });
     if (mod && typeof mod.getCompilationInfo === 'function') {
       const info = await mod.getCompilationInfo();
       const messages = info && Array.isArray(info.messages) ? info.messages : [];

@@ -1047,6 +1047,7 @@ pub fn translate_rdna2_to_wgsl(
     }
     if uses_subgroups {
         raw_wgsl.push_str(WGSL_SUBGROUPS_ENABLE);
+        raw_wgsl.push_str("diagnostic(off, subgroup_uniformity);\n");
     }
     raw_wgsl.push('\n');
     raw_wgsl.push_str(&wgsl_body);
@@ -1264,8 +1265,11 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         let stripped: String;
         let wgsl_for_naga = if uses_subgroups {
             // Naga 30's WGSL frontend parses subgroup builtins directly but rejects the
-            // `enable subgroups;` directive line; strip the directive solely for Naga round-trip.
-            stripped = wgsl.replacen(WGSL_SUBGROUPS_ENABLE, "", 1);
+            // `enable subgroups;` and `diagnostic(off, subgroup_uniformity);` directives;
+            // strip them solely for Naga round-trip validation.
+            stripped = wgsl
+                .replacen(WGSL_SUBGROUPS_ENABLE, "", 1)
+                .replacen("diagnostic(off, subgroup_uniformity);\n", "", 1);
             &stripped
         } else {
             &wgsl

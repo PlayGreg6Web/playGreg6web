@@ -2177,9 +2177,14 @@ export class WgslPackCache {
 
     let shaderModule;
     try {
+      let preparedCode = applyRtBvhPrelude(entry.wgsl);
+      if (typeof preparedCode === 'string' && preparedCode.indexOf('enable subgroups;') >= 0 && preparedCode.indexOf('subgroup_uniformity') < 0) {
+        const sgIdx = preparedCode.indexOf('enable subgroups;') + 'enable subgroups;'.length;
+        preparedCode = preparedCode.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + preparedCode.slice(sgIdx);
+      }
       shaderModule = device.createShaderModule({
         label,
-        code: applyRtBvhPrelude(entry.wgsl),
+        code: preparedCode,
       });
     } finally {
       if (staticPack && this._shouldReleaseSourceAfterCompile(staticPack)) {
@@ -2291,9 +2296,14 @@ export class WgslPackCache {
 
     let shaderModule;
     try {
+      let preparedCode = applyRtBvhPrelude(code);
+      if (typeof preparedCode === 'string' && preparedCode.indexOf('enable subgroups;') >= 0 && preparedCode.indexOf('subgroup_uniformity') < 0) {
+        const sgIdx = preparedCode.indexOf('enable subgroups;') + 'enable subgroups;'.length;
+        preparedCode = preparedCode.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + preparedCode.slice(sgIdx);
+      }
       shaderModule = device.createShaderModule({
         label,
-        code: applyRtBvhPrelude(code),
+        code: preparedCode,
       });
     } finally {
       if (latestRecord.pack && this._shouldReleaseSourceAfterCompile(latestRecord.pack)) {
