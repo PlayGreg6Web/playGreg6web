@@ -39,6 +39,7 @@
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/frame_breakdown.h"
+#include "gpu/dyn_heap_bridge.h"
 #include "gpu/indirect_writer_trace.h"
 #include "os/host_memory.h"
 #include "os/host_sleep.h"
@@ -5005,6 +5006,12 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "indirect_writer_trace", u32)) {
         config.indirect_writer_trace = u32;
     }
+    if (const std::string_view dd = json_value(json, "dynamic_descriptors"); dd == "true" || dd == "false") {
+        config.dynamic_descriptors = dd == "true";
+    }
+    if (json_uint32(json, "dynamic_descriptors_mb", u32)) {
+        config.dynamic_descriptors_mb = u32;
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5501,6 +5508,21 @@ BootResult run_boot(const BootConfig& config) {
         gpu::readback_guard::Options guard_options;
         guard_options.quarantine_ms = guard_ms;
         gpu::readback_guard::global().configure(guard_options, [](const std::string& line) { os::log(line); });
+    }
+    {
+        gpu::dyn_heap::Options dyn_options;
+        dyn_options.enabled = config.dynamic_descriptors;
+        if (const char* v = std::getenv("PG6_DYNAMIC_DESCRIPTORS"); !dyn_options.enabled && v != nullptr) {
+            dyn_options.enabled = std::strtoul(v, nullptr, 10) != 0;
+        }
+        if (config.dynamic_descriptors_mb != 0) {
+            dyn_options.arena_bytes = uint64_t{config.dynamic_descriptors_mb} << 20;
+        }
+        gpu::dyn_heap::configure(dyn_options);
+        if (dyn_options.enabled) {
+            logf("[dyn_heap] dynamic descriptor heap view on (arena %llu MiB)",
+                 static_cast<unsigned long long>(gpu::dyn_heap::options().arena_bytes >> 20));
+        }
     }
     {
         uint32_t samples = config.indirect_writer_trace;

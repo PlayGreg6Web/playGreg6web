@@ -1046,6 +1046,10 @@ struct StageReflection {
     // Procedural D3D_PRIMITIVE_TOPOLOGY_RECTLIST 6-vertex VS expansion (#663, PR #2752): vertex
     // stage only; expects 6 vertices (2 triangles) per 3-vertex rectangle.
     bool rect_list_expanded : 1 = false;
+    // Dynamic descriptor heap view (docs/DYNAMIC_DESCRIPTOR_ABI.md, #2419): set by bindings
+    // {"group": 3, "binding": 24..26, "source": {"dyn_heap": "meta" | "arena" | "ctx"}}. Runtime-owned
+    // group 3 (dyn_heap_bridge.h), not joined into groups 0..2.
+    bool has_dyn_heap : 1 = false;
     uint16_t pack_pool_id_ = 0;
 
     std::span<const ReflectedBinding> ro_pack_entries() const noexcept {

@@ -384,6 +384,14 @@ void StateBridgeDevice::unregister_resource(uint32_t resource_id) {
 
 void StateBridgeDevice::unregister_resources(std::span<const uint32_t> resource_ids) {
     const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::Invalidate);
+    dyn_heap::DeviceState* dyn = nullptr;
+    {
+        std::lock_guard lock(objects_mutex_);
+        dyn = dyn_heap_.get();
+    }
+    if (dyn != nullptr) {
+        dyn->forget(resource_ids);
+    }
     std::vector<uint32_t> invalidated_resources;
     std::vector<uint32_t> invalidated_views;
     unregister_resources_quiet(resource_ids, &invalidated_resources, &invalidated_views);
@@ -1325,7 +1333,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         }
     }
     std::vector<GroupLayoutRecord*> groups;
-    groups.reserve(desc.groups.size() + ((desc.rt_arena || desc.ro_pack || desc.st_spill) ? 4u : 0u));
+    groups.reserve(desc.groups.size() + ((desc.rt_arena || desc.ro_pack || desc.st_spill || desc.dyn_heap) ? 4u : 0u));
     for (GroupLayoutDesc& g : desc.groups) {
         std::stable_sort(g.bindings.begin(), g.bindings.end(), [](const LayoutBinding& a, const LayoutBinding& b) {
             return a.entry.binding < b.entry.binding;
@@ -1417,8 +1425,9 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
                      : 0u;
     const uint32_t st_spill_vis =
         desc.st_spill ? (desc.st_spill_visibility != 0 ? desc.st_spill_visibility : GpuShaderStageBits::Compute) : 0u;
-    if (desc.rt_arena || desc.ro_pack || desc.st_spill) {
+    if (desc.rt_arena || desc.ro_pack || desc.st_spill || desc.dyn_heap) {
         static_assert(rt_arena::kBindGroup == ro_pack::kBindGroup, "rt_arena and ro_pack must share group 3");
+        static_assert(dyn_heap::kBindGroup == ro_pack::kBindGroup, "dyn_heap and ro_pack must share group 3");
         static_assert(st_spill::kBindGroup == ro_pack::kBindGroup, "st_spill and ro_pack must share group 3");
         if (groups.size() > ro_pack::kBindGroup) {
             return nullptr;  // the runtime owns group 3
@@ -1437,7 +1446,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             }
             groups.push_back(empty_group_layout_);
         }
-        const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, desc.st_spill, ro_pack_vis, st_spill_vis};
+        const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, desc.st_spill, ro_pack_vis, st_spill_vis,
+                                      desc.dyn_heap};
         GroupLayoutRecord*& g3 = runtime_group3_layouts_[g3_key];
         if (g3 == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
@@ -1463,6 +1473,19 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
                 record->layout_entries.push_back(entry);
                 record->joins.push_back(d3d::ShaderBinding{});
             }
+            if (desc.dyn_heap) {
+                for (uint32_t b = dyn_heap::kBindMeta; b <= dyn_heap::kBindCtx; ++b) {
+                    GpuBindGroupLayoutEntry entry{};
+                    entry.binding = b;
+                    entry.visibility = GpuShaderStageBits::Compute;
+                    entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+                    entry.binding_type = static_cast<uint8_t>(b == dyn_heap::kBindCtx ? GpuBufferBindingType::Uniform
+                                                                                       : GpuBufferBindingType::ReadOnlyStorage);
+                    record->entries.push_back(entry);
+                    record->layout_entries.push_back(entry);
+                    record->joins.push_back(d3d::ShaderBinding{});
+                }
+            }
             if (desc.rt_arena) {
                 for (uint32_t b = rt_arena::kBindArena0; b <= rt_arena::kBindStats; ++b) {
                     GpuBindGroupLayoutEntry entry{};
@@ -1480,7 +1503,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             record->header.entry_count = static_cast<uint32_t>(record->layout_entries.size());
             record->runtime_owned = true;
             g3 = record.get();
-            if (desc.rt_arena && !desc.ro_pack && !desc.st_spill) {
+            if (desc.rt_arena && !desc.ro_pack && !desc.st_spill && !desc.dyn_heap) {
                 rt_group_layout_ = g3;
             }
             group_layouts_.push_back(std::move(record));
@@ -1494,6 +1517,9 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             (uint64_t{ro_pack_vis} << 8) | (uint64_t{st_spill_vis} << 24));
     for (const GroupLayoutRecord* grp : groups) {
         pl_hash = hash_combine64(pl_hash, grp != nullptr ? grp->id : 0u);
+    }
+    if (desc.dyn_heap) {
+        pl_hash = hash_combine64(pl_hash, 0x64796e68ull);  // "dynh"
     }
     if (desc.ro_pack) {
         pl_hash = hash_combine64(pl_hash, desc.ro_pack_entries.size());
@@ -1515,6 +1541,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         for (PipelineLayoutRecord* existing : pit->second) {
             if (existing->groups == groups && existing->content_id == desc.content_id &&
                 existing->rt_arena == desc.rt_arena && existing->ro_pack == desc.ro_pack &&
+                existing->dyn_heap == desc.dyn_heap &&
                 existing->ro_pack_visibility == ro_pack_vis &&
                 existing->ro_pack_entries.size() == desc.ro_pack_entries.size() &&
                 existing->st_spill == desc.st_spill && existing->st_spill_visibility == st_spill_vis &&
@@ -1554,6 +1581,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         record->ro_pack = desc.ro_pack;
         record->ro_pack_visibility = ro_pack_vis;
         record->ro_pack_entries = desc.ro_pack_entries;
+        record->dyn_heap = desc.dyn_heap;
         record->st_spill = desc.st_spill;
         record->st_spill_visibility = st_spill_vis;
         record->st_spill_entries = desc.st_spill_entries;
@@ -2068,8 +2096,8 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     }
     desc->layout.content_id = base->content_id;
     size_t group_count = base->groups.size();
-    if (base->ro_pack || base->st_spill) {
-        return false;  // ro_pack / st_spill layouts are not serialized in warm-list prewarm descriptors
+    if (base->ro_pack || base->st_spill || base->dyn_heap) {
+        return false;  // ro_pack / st_spill / dyn_heap layouts are not serialized in warm-list prewarm descriptors
     }
     if (base->rt_arena) {
         // The last group is the runtime's arena group: replay interns it again from rt_arena (the groups
@@ -3871,10 +3899,12 @@ ro_pack::Slice StateBridgeDevice::ro_pack_allocate_slice(uint64_t required_bytes
 }
 
 uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
-                                                      const st_spill::Slice* st_slice, CommandEncoder& encoder) {
+                                                      const st_spill::Slice* st_slice, CommandEncoder& encoder,
+                                                      const dyn_heap::Bindings* dyn) {
     const bool has_ro = ro_slice != nullptr && ro_slice->valid();
     const bool has_st = st_slice != nullptr && st_slice->valid();
-    if (!has_ro && !has_st) {
+    const bool has_dyn = dyn != nullptr && dyn->valid();
+    if (!has_ro && !has_st && !has_dyn) {
         return 0;
     }
     uint32_t id = 0;
@@ -3890,11 +3920,14 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
             has_st ? st_slice->byte_offset : 0ull,
             has_st ? st_slice->byte_size : 0ull,
             false,
+            has_dyn ? dyn->meta : 0u,
+            has_dyn ? dyn->arena : 0u,
+            has_dyn ? dyn->ctx : 0u,
         };
         BoundedGroupEntry& slot = runtime_group3_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[2]{};
+            GpuBindGroupEntry2 e[5]{};
             uint32_t count = 0;
             if (has_ro) {
                 e[count].binding = ro_pack::kBindBuffer;
@@ -3911,6 +3944,18 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
                 e[count].offset = st_slice->byte_offset;
                 e[count].size = st_slice->byte_size;
                 ++count;
+            }
+            if (has_dyn) {
+                const uint32_t ids[3] = {dyn->meta, dyn->arena, dyn->ctx};
+                const uint64_t sizes[3] = {dyn->meta_bytes, dyn->arena_bytes, dyn_heap::kCtxBytes};
+                for (uint32_t i = 0; i < 3; ++i) {
+                    e[count].binding = dyn_heap::kBindMeta + i;
+                    e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                    e[count].resource_id = ids[i];
+                    e[count].offset = 0;
+                    e[count].size = sizes[i];
+                    ++count;
+                }
             }
             GpuCreateBindGroup2Payload g{};
             g.id = slot.id;
@@ -5219,6 +5264,7 @@ void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& 
 
 void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     dispatch_written_.clear();
+    dyn_list_serial_ = 0;
     rt_ranges_.clear();
     ro_pack_resolve_cache_.clear(nullptr);
     st_spill_resolve_cache_.clear(nullptr);
@@ -7871,7 +7917,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         b.null_write_entries = cached != nullptr ? cached->null_write_entries : 0u;
         b.written.clear();
         b.written_buffers.clear();
-        if (bind_point == d3d::BindPoint::Compute && cached != nullptr && writer_trace::global().enabled()) {
+        if (bind_point == d3d::BindPoint::Compute && cached != nullptr &&
+            (writer_trace::global().enabled() || dyn_heap::enabled())) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
@@ -8763,6 +8810,13 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         }
         has_st_spill_slice = true;
     }
+    dyn_heap::Bindings dyn_bindings{};
+    const bool has_dyn_heap = bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr &&
+                              state->layout_->dyn_heap && state->layout_->groups.size() > dyn_heap::kBindGroup;
+    if (has_dyn_heap && !prepare_dyn_heap(&dyn_bindings)) {
+        pending_st_spill_active_ = false;
+        return nullptr;
+    }
     if (!compute_pass_valid_ || compute_pipeline_bound_ != state->pipeline_id_) {
         note_recorded_resource(state->pipeline_id_);
         encoder_.set_compute_pipeline(state->pipeline_id_);
@@ -8782,10 +8836,10 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
             pending_st_spill_active_ = false;
             return nullptr;
         }
-    } else if (has_ro_pack_slice || has_st_spill_slice) {
+    } else if (has_ro_pack_slice || has_st_spill_slice || has_dyn_heap) {
         const uint32_t group = device_.runtime_group3_bind_group(
             *state->layout_->groups[ro_pack::kBindGroup], has_ro_pack_slice ? &ro_pack_slice : nullptr,
-            has_st_spill_slice ? &st_spill_slice : nullptr, encoder_);
+            has_st_spill_slice ? &st_spill_slice : nullptr, encoder_, has_dyn_heap ? &dyn_bindings : nullptr);
         if (group == 0) {
             pending_st_spill_active_ = false;
             return nullptr;
@@ -9124,6 +9178,9 @@ void emit_compute_redirects_out(const RedirectVec& active,
 }  // namespace
 
 void CommandListBridge::trace_compute_writes(const ComputePipelineState* state, bool indirect, bool emitted) {
+    if (emitted && dyn_heap::enabled()) {
+        note_dyn_heap_writes();
+    }
     writer_trace::Trace& trace = writer_trace::global();
     if (!trace.enabled() || state == nullptr) {
         return;

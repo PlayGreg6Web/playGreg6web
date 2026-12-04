@@ -109,6 +109,8 @@ struct BrowserGpuDiagSnapshot {
     std::string indirect_skips_json;
     // storage_format_hints_json() (gpu/storage_texture_census.h), emitted when non-empty.
     std::string storage_format_hints_json;
+    // dyn_heap::report_json() (gpu/dyn_heap_bridge.h), emitted as "dyn_heap" when the view is on.
+    std::string dyn_heap_json;
 };
 
 // Captures a bounded snapshot from an explicit BindingFallbackTable / DropTable instance.

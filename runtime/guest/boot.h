@@ -546,6 +546,11 @@ struct BootConfig {
     // commands get their record read back and classified against the writable bindings before
     // them, logged as [i105w]. 0 = off (default); env PG6_INDIRECT_WRITER_TRACE where no option does.
     uint32_t indirect_writer_trace = 0;
+    // #2419 prototype: dynamic descriptor heap view for `dyn_heap` stages (gpu/dyn_heap_bridge.h,
+    // docs/DYNAMIC_DESCRIPTOR_ABI.md). Off by default; env PG6_DYNAMIC_DESCRIPTORS=1 where no option
+    // does. `dynamic_descriptors_mb`: arena size (default 256, at most 512).
+    bool dynamic_descriptors = false;
+    uint32_t dynamic_descriptors_mb = 0;
     // O36: runtime switches mirroring the playgta6_boot harness flags (A/B runs of a browser
     // regression without a rebuild). All on by default, except the fence publish lag (#663): queue
     // fence values publish at issue unless it is on; its frames / cap apply only then.

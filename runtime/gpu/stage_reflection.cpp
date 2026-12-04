@@ -1,6 +1,7 @@
 #include "gpu/stage_reflection.h"
 
 #include "gpu/descriptor_words.h"
+#include "gpu/dyn_heap_arena.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/st_spill_bridge.h"
@@ -1083,6 +1084,7 @@ struct ParsedSource {
     bool rt_arena = false;
     bool ro_pack = false;
     bool st_spill = false;
+    uint8_t dyn_heap_part = 0;  // 1 meta, 2 arena, 3 ctx (bindings 24..26); 0 none / unknown
 
     bool has_sampler_heap = false;
     bool sampler_heap_ok = false;
@@ -1433,6 +1435,16 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                     *syn = true;
                     return false;
                 }
+                return true;
+            }
+            if (key == "dyn_heap" && (seen & (1u << 16)) == 0) {
+                seen |= (1u << 16);
+                std::string_view part;
+                if (!rd.read_string_field(depth + 1, &part, scratch)) {
+                    *syn = true;
+                    return false;
+                }
+                src->dyn_heap_part = part == "meta" ? 1u : part == "arena" ? 2u : part == "ctx" ? 3u : 0u;
                 return true;
             }
             if (key == "ro_pack" && (seen & (1u << 14)) == 0) {
@@ -2732,6 +2744,15 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                     return true;
                                 }
                                 out->rt_arena_mask |= 1u << (r.binding - rt_arena::kBindArena0);
+                                return true;  // runtime-owned: not joined
+                            }
+                            if (psrc.is_object && psrc.dyn_heap_part != 0 && !psrc.has_unresolved) {
+                                if (r.group != dyn_heap::kBindGroup ||
+                                    r.binding != dyn_heap::kBindMeta + psrc.dyn_heap_part - 1u) {
+                                    set_err("a dyn_heap binding must be group 3, binding 24 (meta), 25 (arena) or 26 (ctx)");
+                                    return true;
+                                }
+                                out->has_dyn_heap = true;
                                 return true;  // runtime-owned: not joined
                             }
                             if (psrc.is_object && psrc.ro_pack && !psrc.has_unresolved) {
@@ -4369,6 +4390,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint64_t failed_lane_indexed = 0;
     uint64_t shifted_stages = 0;
     bool rt_arena = false;
+    bool dyn_heap = false;
     std::vector<rt_residency::AddressSource> rt_sources;
     bool has_ro_pack = false;
     uint32_t ro_pack_visibility = 0;
@@ -4398,6 +4420,9 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         if (st.reflection->rt_arena_mask != 0) {
             rt_arena = true;
+        }
+        if (st.reflection->has_dyn_heap) {
+            dyn_heap = true;
         }
         if (st.reflection->rect_list_expanded) {
             if (compute || st.reflection->stage != ReflectedStage::Vertex) {
@@ -4838,6 +4863,13 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         layout.rt_arena = true;
         layout.rt_address_sources = std::move(rt_sources);
+    }
+    if (dyn_heap) {
+        if (!compute || rt_arena || layout.groups.size() > dyn_heap::kBindGroup) {
+            *report += "dyn_heap stage: compute only, without rt_arena, and the runtime owns group 3\n";
+            return false;
+        }
+        layout.dyn_heap = true;
     }
     if (has_ro_pack) {
         if (layout.groups.size() > ro_pack::kBindGroup) {

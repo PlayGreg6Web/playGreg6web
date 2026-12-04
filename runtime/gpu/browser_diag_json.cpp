@@ -9,6 +9,7 @@
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "gpu/d3d12_xs_xbox.h"
+#include "gpu/dyn_heap_bridge.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/stage_reflection.h"
@@ -848,6 +849,9 @@ BrowserGpuDiagSnapshot capture_browser_gpu_diagnostics_snapshot(size_t max_table
         d3d12_guest::work_total(d3d12_guest::Work::DrawsRectList);
     snap.indirect_skips_json = indirect_skip_table().json();
     snap.storage_format_hints_json = storage_format_hints_json();
+    if (dyn_heap::enabled()) {
+        snap.dyn_heap_json = dyn_heap::report_json();
+    }
     if (const auto device = d3d12_xs_exports::current_device()) {
         snap.bridge_stats.device_active = true;
         snap.bridge_stats.ro_pack = device->state_bridge().ro_pack_pool_stats();
@@ -885,6 +889,10 @@ void append_browser_gpu_diagnostics_json(std::string& out,
     if (!snapshot.storage_format_hints_json.empty()) {
         out.append(",\"storage_format_hints\":", 24);
         out.append(snapshot.storage_format_hints_json);
+    }
+    if (!snapshot.dyn_heap_json.empty()) {
+        out.append(",\"dyn_heap\":", 12);
+        out.append(snapshot.dyn_heap_json);
     }
 }
 

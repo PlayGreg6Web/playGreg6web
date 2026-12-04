@@ -1,0 +1,246 @@
+#include "gpu/dyn_heap_bridge.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <sstream>
+
+#include "gpu/descriptor_heap.h"
+
+namespace playgta6::gpu::dyn_heap {
+
+namespace {
+
+std::mutex g_options_mutex;
+Options g_options{};
+std::atomic<bool> g_enabled{false};
+
+std::mutex g_report_mutex;
+const DeviceState* g_report_state = nullptr;
+
+constexpr uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+uint64_t meta_bytes_for(uint32_t heap_slots) {
+    const uint64_t dwords = uint64_t{kHeaderDwords} + uint64_t{heap_slots} * kSlotDwords + uint64_t{kMaxRanges} * kRangeDwords;
+    return align_up(dwords * 4u, 256u);
+}
+
+}  // namespace
+
+void configure(const Options& options) {
+    std::lock_guard lock(g_options_mutex);
+    g_options = options;
+    g_options.arena_bytes = std::clamp<uint64_t>(options.arena_bytes, kArenaAlign, 512ull << 20);
+    g_enabled.store(options.enabled, std::memory_order_release);
+}
+
+Options options() {
+    std::lock_guard lock(g_options_mutex);
+    return g_options;
+}
+
+bool enabled() { return g_enabled.load(std::memory_order_acquire); }
+
+DeviceState::DeviceState(DeviceHooks hooks) : hooks_(std::move(hooks)), arena_(options().arena_bytes) {
+    std::lock_guard lock(g_report_mutex);
+    g_report_state = this;
+}
+
+DeviceState::~DeviceState() {
+    std::lock_guard lock(g_report_mutex);
+    if (g_report_state == this) {
+        g_report_state = nullptr;
+    }
+}
+
+uint64_t DeviceState::next_serial() {
+    std::lock_guard lock(mutex_);
+    return ++serial_;
+}
+
+void DeviceState::ensure_buffers_locked(uint64_t meta_bytes_needed, CommandEncoder& encoder) {
+    const auto create = [&](uint32_t usage, uint64_t bytes) {
+        const uint32_t id = hooks_.allocate_id();
+        hooks_.emit_device_object(id, encoder, [&](CommandEncoder& dst) { dst.create_buffer(id, usage, bytes); });
+        return id;
+    };
+    if (buffers_.ctx == 0) {
+        buffers_.ctx = create(GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, kCtxBytes);  // zero-filled
+    }
+    if (buffers_.arena == 0) {
+        buffers_.arena_bytes = enabled() ? std::max<uint64_t>(arena_.capacity(), kArenaAlign) : kArenaAlign;
+        buffers_.arena = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena_bytes);
+    }
+    if (buffers_.meta == 0 || buffers_.meta_bytes < meta_bytes_needed) {
+        if (buffers_.meta != 0) {
+            hooks_.destroy(buffers_.meta);
+            ++counters_.meta_grows;
+        }
+        buffers_.meta_bytes = std::max(meta_bytes_needed, meta_bytes_for(0));
+        buffers_.meta = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.meta_bytes);
+        words_.assign(words_.size(), 0u);  // a new buffer is zero: rewrite every non-zero word
+        ranges_dirty_ = true;
+    }
+}
+
+void DeviceState::write_meta_locked(uint64_t byte_offset, const uint32_t* words, size_t count,
+                                    CommandEncoder& encoder) {
+    const size_t chunk = kWriteChunkBytes / 4u;
+    for (size_t i = 0; i < count; i += chunk) {
+        const size_t n = std::min(chunk, count - i);
+        encoder.write_buffer(buffers_.meta, static_cast<uint32_t>(byte_offset + i * 4u), words + i,
+                             static_cast<uint32_t>(n * 4u));
+        ++counters_.meta_writes;
+        counters_.meta_write_bytes += n * 4u;
+    }
+}
+
+void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, const d3d12_state::DescriptorSlotSource* source,
+                                   CommandEncoder& encoder) {
+    const uint32_t slots = std::min(heap->capacity(), d3d12_state::kMaxDescriptorsPerHeap);
+    snapshot_.clear();
+    if (!source->snapshot(*heap, 0, slots, &snapshot_) || snapshot_.size() < size_t{slots} * kSlotBytes) {
+        ++counters_.unreadable_heap;
+        return;
+    }
+    ++counters_.heap_scans;
+    heap_ = heap;
+    heap_generation_ = heap->generation();
+    if (slots != heap_slots_) {
+        heap_slots_ = slots;
+        ranges_dirty_ = true;  // the ranges follow the words
+    }
+    ensure_buffers_locked(meta_bytes_for(slots), encoder);
+    const size_t count = size_t{slots} * kSlotDwords;
+    std::vector<uint32_t> fresh(count);
+    std::memcpy(fresh.data(), snapshot_.data(), count * 4u);
+    words_.resize(count, 0u);
+    // Changed runs only; runs closer than 64 dwords are merged into one write.
+    size_t i = 0;
+    while (i < count) {
+        if (fresh[i] == words_[i]) {
+            ++i;
+            continue;
+        }
+        size_t end = i + 1, last_diff = i;
+        while (end < count && end - last_diff <= 64) {
+            if (fresh[end] != words_[end]) {
+                last_diff = end;
+            }
+            ++end;
+        }
+        write_meta_locked(uint64_t{kHeaderDwords + i} * 4u, fresh.data() + i, last_diff + 1 - i, encoder);
+        i = last_diff + 1;
+    }
+    words_.swap(fresh);
+    ScanStats stats{};
+    collect_heap_buffers(words_.data(), slots, hooks_.lookup, &candidates_, &stats);
+    counters_.heap_slots = slots;
+    counters_.heap_buffers = stats.buffers;
+    counters_.heap_unmapped = stats.unmapped;
+    counters_.candidates = candidates_.size();
+}
+
+void DeviceState::write_header_and_ranges_locked(CommandEncoder& encoder) {
+    arena_.pack_meta(nullptr, heap_slots_, &meta_scratch_);
+    uint32_t* m = meta_scratch_.data();
+    const uint32_t ranges_dw = m[kHdrRangesDw];
+    if (m[kHdrRangeCount] > kMaxRanges) {
+        m[kHdrRangeCount] = kMaxRanges;
+        ++counters_.ranges_truncated;
+    }
+    write_meta_locked(0, m, kHeaderDwords, encoder);
+    const size_t range_words = size_t{m[kHdrRangeCount]} * kRangeDwords;
+    if (range_words != 0) {
+        write_meta_locked(uint64_t{ranges_dw} * 4u, m + ranges_dw, range_words, encoder);
+    }
+    ranges_dirty_ = false;
+}
+
+Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d12_state::DescriptorSlotSource* source,
+                              uint64_t list_serial, bool table_base, CommandEncoder& encoder,
+                              std::vector<CopyOp>* copies) {
+    std::lock_guard lock(mutex_);
+    copies->clear();
+    ++counters_.dispatches;
+    ensure_buffers_locked(meta_bytes_for(heap_slots_), encoder);
+    if (!enabled()) {
+        ++counters_.dispatches_off;
+        if (ranges_dirty_) {
+            write_header_and_ranges_locked(encoder);
+        }
+        return buffers_;
+    }
+    if (table_base) {
+        ++counters_.table_bases;
+    }
+    if (heap == nullptr || source == nullptr || !source->reads(*heap)) {
+        ++counters_.no_heap;
+    } else if (heap != heap_ || (heap->generation() != heap_generation_ && heap_scan_list_ != list_serial)) {
+        heap_scan_list_ = list_serial;
+        scan_heap_locked(heap, source, encoder);
+    }
+    for (Resource& c : candidates_) {
+        const auto it = write_serial_.find(c.id);
+        c.version = std::max(list_serial, it != write_serial_.end() ? it->second : 0u);
+    }
+    arena_.plan(candidates_.data(), candidates_.size(), ++serial_, &plan_);
+    copies->assign(plan_.copies.begin(), plan_.copies.end());
+    if (plan_.ranges_changed || ranges_dirty_) {
+        write_header_and_ranges_locked(encoder);
+    }
+    return buffers_;
+}
+
+void DeviceState::note_gpu_write(uint32_t resource_id) {
+    std::lock_guard lock(mutex_);
+    write_serial_[resource_id] = ++serial_;
+    ++counters_.gpu_writes_noted;
+}
+
+void DeviceState::forget(std::span<const uint32_t> resource_ids) {
+    std::lock_guard lock(mutex_);
+    for (const uint32_t id : resource_ids) {
+        write_serial_.erase(id);
+        const auto it = std::find_if(candidates_.begin(), candidates_.end(), [&](const Resource& r) { return r.id == id; });
+        if (it == candidates_.end()) {
+            continue;
+        }
+        candidates_.erase(it);
+        arena_.forget(id);
+        ranges_dirty_ = true;
+    }
+}
+
+std::string DeviceState::report_json() const {
+    std::lock_guard lock(mutex_);
+    const Stats& s = arena_.stats();
+    const Counters& c = counters_;
+    std::ostringstream o;
+    o << "{\"enabled\": " << (enabled() ? "true" : "false") << ", \"dispatches\": " << c.dispatches
+      << ", \"dispatches_off\": " << c.dispatches_off << ", \"no_heap\": " << c.no_heap
+      << ", \"unreadable_heap\": " << c.unreadable_heap << ", \"heap_scans\": " << c.heap_scans
+      << ", \"heap_slots\": " << c.heap_slots << ", \"heap_buffers\": " << c.heap_buffers
+      << ", \"heap_unmapped\": " << c.heap_unmapped << ", \"candidates\": " << c.candidates
+      << ", \"arena_bytes\": " << arena_.capacity() << ", \"resident_resources\": " << s.resident_resources
+      << ", \"resident_bytes\": " << s.resident_bytes << ", \"plans\": " << s.plans << ", \"copies\": " << s.copies
+      << ", \"copy_bytes\": " << s.copy_bytes << ", \"evictions\": " << s.evictions << ", \"skipped\": {";
+    for (size_t i = 0; i < static_cast<size_t>(Skip::Count); ++i) {
+        o << (i != 0 ? ", " : "") << '"' << skip_name(static_cast<Skip>(i)) << "\": " << s.skipped[i];
+    }
+    o << "}, \"meta_bytes\": " << buffers_.meta_bytes << ", \"meta_writes\": " << c.meta_writes
+      << ", \"meta_write_bytes\": " << c.meta_write_bytes << ", \"meta_grows\": " << c.meta_grows
+      << ", \"ranges_truncated\": " << c.ranges_truncated << ", \"gpu_writes_noted\": " << c.gpu_writes_noted
+      << ", \"table_bases\": " << c.table_bases << "}";
+    return o.str();
+}
+
+std::string report_json() {
+    std::lock_guard lock(g_report_mutex);
+    if (g_report_state == nullptr) {
+        return enabled() ? std::string("{\"enabled\": true, \"dispatches\": 0}") : std::string("{\"enabled\": false}");
+    }
+    return g_report_state->report_json();
+}
+
+}  // namespace playgta6::gpu::dyn_heap

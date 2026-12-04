@@ -151,6 +151,7 @@
 
 #include "gpu/d3d12_guest_resources.h"
 #include "os/host_alloc_tags.h"
+#include "gpu/dyn_heap_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/descriptor_heap.h"
@@ -3049,6 +3050,8 @@ int main(int argc, char** argv) {
 #endif
             o.append(",\n  \"rt\": ");
             o.append(gpu::rt_arena::report_json());
+            o.append(",\n  \"dyn_heap\": ");
+            o.append(gpu::dyn_heap::report_json());
             // Per-pipeline GPU time (#1608): fed by the native executor's timestamp queries
             // (--window); "available": false with the reason when nothing was measured.
             o.append(",\n  \"gpu_time\": ");

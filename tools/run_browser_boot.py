@@ -468,6 +468,7 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "present_max_interval",
         "readback_guard_ms",
         "indirect_writer_trace",
+        "dynamic_descriptors_mb",
         "section_open_va",
         "section_close_va",
         "section_report_ms",
@@ -487,6 +488,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "audio_endpoint",
         "indirect_call_cache",
         "bind_group_trace",
+        "dynamic_descriptors",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
