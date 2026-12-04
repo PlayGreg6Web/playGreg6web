@@ -9486,6 +9486,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "[gpu_call_slow] line per WebGPU call over 250 ms and a per-second [gpu_call] histogram (#2419)",
     )
     p.add_argument(
+        "--submit-cap",
+        type=int,
+        default=None,
+        metavar="N",
+        help="opt-in smaller GPU submits (?submitCap=N, web/workers/gpu_submit_cap.js): N compute dispatches "
+        "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping (#2419)",
+    )
+    p.add_argument(
         "--visual-probe",
         action="store_true",
         default=False,
@@ -9679,6 +9687,10 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("rbTrace", "1")]
     if args.gpu_call_timing:
         pipeline_warm_query = [*pipeline_warm_query, ("gpuCallTiming", "1")]
+    if args.submit_cap is not None:
+        if not 1 <= args.submit_cap <= 64:
+            raise RunnerError("--submit-cap must be 1..64")
+        pipeline_warm_query = [*pipeline_warm_query, ("submitCap", str(args.submit_cap))]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),

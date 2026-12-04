@@ -381,6 +381,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let computeNoSkip = null;
       // #2419: opt-in WebGPU call timing (web/workers/gpu_call_timing.js).
       let gpuCallTiming = null;
+      // #2419: opt-in submit-size cap (web/workers/gpu_submit_cap.js): dispatches per submit, 1..64.
+      let submitCap = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -407,13 +409,15 @@ export function bootstrapPlayGta6App(options = {}) {
           computeNoSkip = parseBooleanQueryFlag(v);
         } else if (lower === 'gpucalltiming' || lower === 'gpu_call_timing') {
           gpuCallTiming = parseBooleanQueryFlag(v);
+        } else if (lower === 'submitcap' && /^\d{1,2}$/.test(v) && Number(v) > 0) {
+          submitCap = Number(v);
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, submitCap };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, submitCap: null };
     }
   })();
   const splashOverlayOptions =
@@ -934,6 +938,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (skipShaderQuery.computeNoSkip === true) {
       fields.computeNoSkip = true;
+    }
+    if (typeof skipShaderQuery.submitCap === 'number') {
+      fields.submitCap = skipShaderQuery.submitCap;
     }
     if (skipShaderQuery.gpuCallTiming === true) {
       fields.gpuCallTiming = true;
