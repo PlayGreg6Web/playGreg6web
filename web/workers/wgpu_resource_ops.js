@@ -1570,10 +1570,11 @@
       }
       processor.shaderModules.delete(id);
       processor._shaderModuleGenerations.delete(id);
-      processor._inFlightRangedShaders.delete(id);
+      // Only a shader ID can be referenced by pending ranged pipelines: skip the scan otherwise (#2419).
+      const scanPendingRanged = processor._inFlightRangedShaders.delete(id) || destroyedShader !== undefined;
       if (processor._pendingRangedPipelines.size > 0) {
         processor._pendingRangedPipelines.delete(id);
-        for (const [pipeId, rec] of processor._pendingRangedPipelines.entries()) {
+        for (const [pipeId, rec] of scanPendingRanged ? processor._pendingRangedPipelines.entries() : []) {
           if (rec && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(id)) {
             processor._pendingRangedPipelines.delete(pipeId);
           }
@@ -1591,9 +1592,7 @@
       processor._pipelineReflectionGroups.delete(id);
       processor._computePipelineReflectionGroups.delete(id);
       processor._shaderReflectionKeys.delete(id);
-      if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') {
-        processor.asyncPipelineCache.delete(id);
-      }
+      if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') processor.asyncPipelineCache.delete(id);
       if (destroyedBuffer || destroyedTexture) {
         this._maybeTrimStagingHelperAfterDestroy(processor);
       }
