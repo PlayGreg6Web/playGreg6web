@@ -227,6 +227,18 @@
     return res;
   }
 
+  // #2419 read-only alias census: which runtime buffer class carries a read-only + writable conflict,
+  // keyed by the host buffer's usage (guest resources get vertex/index/indirect usage, storage
+  // relocation homes Storage|Uniform|CopyDst, 4 MiB when they are a shared chunk).
+  const RO_ALIAS_KINDS = ['guest', 'homeChunk', 'homeDedicated', 'other'];
+  const RO_ALIAS_RELATIONS = ['disjoint', 'overlap', 'exact'];
+  function roAliasKind(usage, size) {
+    if (typeof usage !== 'number') return 3;
+    if ((usage & 0x0120) !== 0) return 0;
+    if (usage === 0x00c8) return size === 4 * 1024 * 1024 ? 1 : 2;
+    return 3;
+  }
+
   function rangesOverlap(offA, sizeA, offB, sizeB) {
     if (sizeA <= 0 || sizeB <= 0) return false;
     return offA < offB + sizeB && offB < offA + sizeA;
@@ -1354,6 +1366,10 @@
         unfixableTexCompressed: 0,
         unfixableTexCopySrc: 0,
       };
+      // [kind * 6 + uniform * 3 + relation] per read-only binding copied; then passes whose
+      // read-only conflicts were all disjoint from every writer on their buffer.
+      this._roCensus = new Float64Array(RO_ALIAS_KINDS.length * 6);
+      this._roCensusAllDisjoint = 0;
     }
 
     setDevice(device) {
@@ -1809,6 +1825,21 @@
             }
           }
         }
+
+          let allDisjoint = roCopyIndices.length > 0;
+        for (let k = 0; k < roCopyIndices.length; k += 1) {
+          const a = bufBindings[roCopyIndices[k]];
+          let rel = 0;
+          for (let j = 0; j < bufBindings.length && rel < 2; j += 1) {
+            const w = bufBindings[j];
+            if (!w.writable || !sameBuf(a, w)) continue;
+            if (w.offset === a.offset && w.size === a.size) rel = 2;
+            else if (rangesOverlap(a.offset, a.size, w.offset, w.size)) rel = 1;
+          }
+          if (rel !== 0) allDisjoint = false;
+          this._roCensus[roAliasKind(a.usage, a.totalBufSize) * 6 + (a.isUniform ? 3 : 0) + rel] += 1;
+        }
+        if (allDisjoint) this._roCensusAllDisjoint += 1;
 
         // Keep first non-overlapping writable bindings directly on the buffer; twin any later
         // writable binding that overlaps an earlier direct writable binding.
@@ -2703,6 +2734,21 @@
       this._device = null;
     }
 
+    /** Read-only alias census: {kind: {storage|uniform: {disjoint, overlap, exact}}, allDisjointPasses}. */
+    getRoCensus() {
+      const out = { allDisjointPasses: this._roCensusAllDisjoint };
+      for (let k = 0; k < RO_ALIAS_KINDS.length; k += 1) {
+        const kind = {};
+        for (let u = 0; u < 2; u += 1) {
+          const rel = {};
+          for (let r = 0; r < 3; r += 1) rel[RO_ALIAS_RELATIONS[r]] = this._roCensus[k * 6 + u * 3 + r];
+          kind[u ? 'uniform' : 'storage'] = rel;
+        }
+        out[RO_ALIAS_KINDS[k]] = kind;
+      }
+      return out;
+    }
+
     getStats() {
       return {
         fastPathHits: this._stats.fastPathHits,
@@ -2730,6 +2776,7 @@
         unfixableTexDepth: this._stats.unfixableTexDepth,
         unfixableTexCompressed: this._stats.unfixableTexCompressed,
         unfixableTexCopySrc: this._stats.unfixableTexCopySrc,
+        roCensus: this.getRoCensus(),
         frameCount: this._frameCount,
         bufferPool: this._bufferPool.getStats(),
         texturePool: this._texturePool.getStats(),

@@ -24,6 +24,17 @@
   const DEFAULT_SUMMARY_EVERY_MS = 1000;
   const TOP_METHODS = 5;
   const MAX_SLOW_LINES = 2000;
+  // Calls counted in every summary whatever their time (#2419 pass / bind-group churn).
+  const COUNTED_METHODS = [
+    'device.createBindGroup',
+    'encoder.beginComputePass',
+    'encoder.beginRenderPass',
+    'encoder.copyBufferToBuffer',
+    'cpass.dispatchWorkgroups',
+    'cpass.setBindGroup',
+  ];
+  // Every this many summaries also carry the pass-alias resolver's read-only conflict census.
+  const RO_ALIAS_EVERY = 10;
   // WebGPU interfaces whose prototype methods get timed; each entry is [global name, label].
   const INTERFACES = [
     ['GPUDevice', 'device'],
@@ -293,7 +304,16 @@
         top: topOut,
         slowTotal: this.slowTotal,
         slowMsTotal: Math.round(this.slowMsTotal),
+        counts: {},
       };
+      for (let i = 0; i < COUNTED_METHODS.length; i += 1) {
+        const s = this.byMethod.get(COUNTED_METHODS[i]);
+        out.counts[COUNTED_METHODS[i]] = s ? s.n : 0;
+      }
+      const resolver = this.processor && this.processor._passAliasResolver;
+      if (resolver && typeof resolver.getRoCensus === 'function' && this.summaries % RO_ALIAS_EVERY === 0) {
+        out.roAlias = resolver.getRoCensus();
+      }
       this.hist.reset();
       this.byMethod.clear();
       this.calls = 0;
