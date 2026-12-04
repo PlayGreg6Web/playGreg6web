@@ -3173,6 +3173,18 @@ void SetGuestClockPresentCap(int64_t budget_ns, int64_t max_hold_ns, int64_t raw
 
 void NoteGuestPresent() {
     (void)release_cap_hold(-1, true);
+    // While the cap is on: one stats line a minute (a boot stopped from outside writes no report).
+    static std::atomic<int64_t> next_line_ns{60'000'000'000LL};
+    int64_t due = next_line_ns.load(std::memory_order_relaxed);
+    const int64_t now = raw_elapsed_ns();
+    if (now >= due && next_line_ns.compare_exchange_strong(due, now + 60'000'000'000LL)) {
+        if (const GuestClockCapStats s = GuestClockPresentCapStats(); s.budget_ns > 0) {
+            std::fprintf(stderr, "[guest-clock] guest %.1f s host %.1f s, cap held %.1f s in %llu holds, %llu presents\n",
+                         static_cast<double>(s.guest_ns) / 1e9, static_cast<double>(s.host_ns) / 1e9,
+                         static_cast<double>(s.held_ns) / 1e9, static_cast<unsigned long long>(s.holds),
+                         static_cast<unsigned long long>(s.presents));
+        }
+    }
 }
 
 void NoteGuestPresentAtForTesting(int64_t raw_ns) {
