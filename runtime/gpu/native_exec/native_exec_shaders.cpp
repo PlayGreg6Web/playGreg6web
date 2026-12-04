@@ -151,7 +151,8 @@ std::string NativeExecutor::Impl::dawn_wgsl(std::string_view text) {
         const char* v = std::getenv("PG6_WGSL_KEEP_INDENT");
         return v != nullptr && *v != '\0' && *v != '0';
     }();
-    return keep ? std::string(text) : strip_wgsl_indent(text);
+    const std::string normalized = keep ? std::string(text) : strip_wgsl_indent(text);
+    return ensure_subgroup_uniformity_diagnostic(normalized);
 }
 
 // Shader worker job (any thread but the executor's): everything ensure_shader() and the pipeline

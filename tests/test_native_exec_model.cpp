@@ -1798,6 +1798,14 @@ void test_pipe_wait_budget() {
         CHECK(std::count(out.begin(), out.end(), '\n') == std::count(src.begin(), src.end(), '\n'));
         CHECK(strip_wgsl_indent(out) == out);  // idempotent: replay and title texts meet in Dawn's cache
         CHECK(strip_wgsl_indent("").empty());
+        // ensure_subgroup_uniformity_diagnostic: injects once right after `enable subgroups;`.
+        const std::string plain = "@compute @workgroup_size(64) fn cs_main() {}";
+        CHECK(ensure_subgroup_uniformity_diagnostic(plain) == plain);
+        const std::string subg = "// hdr\nenable subgroups;\n@compute @workgroup_size(64) fn cs_main() {}";
+        const std::string with_diag = ensure_subgroup_uniformity_diagnostic(subg);
+        CHECK(with_diag ==
+              "// hdr\nenable subgroups;\ndiagnostic(off, subgroup_uniformity);\n@compute @workgroup_size(64) fn cs_main() {}");
+        CHECK(ensure_subgroup_uniformity_diagnostic(with_diag) == with_diag);  // idempotent
     }
 
     PipeWaitBudget b;  // defaults: 0.5 s per frame, 1 s fullscreen

@@ -172,7 +172,7 @@ struct StorageResolution {
 struct DeviceFeatures {
     bool bc = false, bc_sliced_3d = false, depth32_stencil8 = false, float32_filterable = false,
          float32_blendable = false, bgra8_storage = false, rg11b10_renderable = false, tier1 = false,
-         timestamp_query = false, timestamp_inside_passes = false;
+         subgroups = false, timestamp_query = false, timestamp_inside_passes = false;
 };
 
 StorageResolution resolve_storage_format(uint8_t f, const DeviceFeatures& d);

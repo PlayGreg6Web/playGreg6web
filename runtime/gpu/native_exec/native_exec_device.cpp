@@ -316,6 +316,7 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
         {wgpu::FeatureName::BGRA8UnormStorage, &DeviceFeatures::bgra8_storage},
         {wgpu::FeatureName::RG11B10UfloatRenderable, &DeviceFeatures::rg11b10_renderable},
         {wgpu::FeatureName::TextureFormatsTier1, &DeviceFeatures::tier1},
+        {wgpu::FeatureName::Subgroups, &DeviceFeatures::subgroups},
     };
     std::vector<wgpu::FeatureName> required;
     for (const Want& w : wants) {
