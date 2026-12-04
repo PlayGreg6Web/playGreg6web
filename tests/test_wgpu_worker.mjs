@@ -1023,6 +1023,7 @@ test('W92 selectSupportedAdapterFeatures picks only supported optional features 
     'bgra8unorm-storage',
     'rg11b10ufloat-renderable',
     'texture-formats-tier1',
+    'texture-formats-tier2',
     'float32-blendable',
     'dual-source-blending',
     'depth-clip-control',
