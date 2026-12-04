@@ -228,7 +228,7 @@ test('pickNextRangeFetchWaiter gives bounded fairness to compute waiters and pro
   );
 });
 
-test('demanded qMega shader is not permanently blocked by non-mega graphics queue', () => {
+test('demanded qMega compute launches cleanly once non-mega graphics queue drains', () => {
   const Proto = {};
   installWgpuResourceShaderQueueOps(Proto, {
     DEFAULT_MEGA_SHADER_COMPILE_BYTES: 256 * 1024,
@@ -247,16 +247,17 @@ test('demanded qMega shader is not permanently blocked by non-mega graphics queu
     _nonMegaCompilesSinceLastMega: 12,
     _lastMegaRangedDequeueMs: 0,
     _rangedShaderCompileQueue: [
-      { isGraphics: true, byteLength: 8192, enqueuedMs: 19_900, demandPromoted: false, seq: 1 },
+      { isGraphics: false, byteLength: 8192, enqueuedMs: 19_900, demandPromoted: false, seq: 1 },
       { isGraphics: false, byteLength: 400 * 1024, enqueuedMs: 10_000, demandPromoted: true, seq: 2 },
     ],
   };
   const idx = Proto._selectNextRangedShaderIndex(processor, nowMs);
-  assert.equal(idx, 1, 'demand-promoted qMega compute shader should win anti-starvation pick');
+  assert.equal(idx, 1, 'demand-promoted qMega compute shader should win anti-starvation once qGfx drained');
 });
 
-test('AsyncPipelineCache schedules DEMAND/CRITICAL mega compute even while hasPendingGraphicsWork is true', async () => {
+test('AsyncPipelineCache defers mega compute while graphics pending, then resumes immediately when graphics drains', async () => {
   const started = [];
+  let graphicsPending = true;
   const fakeDevice = {
     createComputePipelineAsync(desc) {
       started.push(desc.label);
@@ -267,22 +268,21 @@ test('AsyncPipelineCache schedules DEMAND/CRITICAL mega compute even while hasPe
     device: fakeDevice,
     maxConcurrent: 2,
     megaComputeWgslBytes: 256 * 1024,
-    hasPendingGraphicsWork: () => true,
+    hasPendingGraphicsWork: () => graphicsPending,
   });
 
-  // Speculative mega compute stays deferred while graphics work is pending
-  const specPromise = cache.compileComputePipeline(301, { label: 'spec-mega' }, {
+  const p = cache.compileComputePipeline(301, { label: 'demanded-mega' }, {
     priority: PIPELINE_PRIORITY_LANE.COMPUTE,
     wgslBytes: 400 * 1024,
   });
   await Promise.resolve();
   assert.deepEqual(started, []);
 
-  // Promoting to drawn/CRITICAL allows mega compute to run instead of starving forever
+  graphicsPending = false;
   cache.promoteOnDraw(301, 'compute');
-  const res = await specPromise;
+  const res = await p;
   assert.equal(res.status, 'ready');
-  assert.deepEqual(started, ['spec-mega']);
+  assert.deepEqual(started, ['demanded-mega']);
 });
 
 test('async_pipeline_oom_retry.js and async_pipeline_cache.js work in bare classic Web Worker vm sandbox', () => {

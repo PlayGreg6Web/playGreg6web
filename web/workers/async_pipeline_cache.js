@@ -2375,22 +2375,15 @@ class AsyncPipelineCache {
 
   _pickBestDemandJob(heap, nonMegaOnly = false, deferMegaCompute = false) {
     const preferNonMega = nonMegaOnly || this._queuedDemandNonMegaCount > 0;
-    const criticalBypassLimit = !nonMegaOnly && this._criticalMegaBypassBoundReached();
     let bestDemand = null;
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
       if (!isDemandJob(cand)) continue;
-      if (deferMegaCompute && isMegaComputeJob(cand) && !isCriticalMegaJob(cand)) continue;
-      if (cand.isMegaShader && ((preferNonMega && !(isCriticalMegaJob(cand) && criticalBypassLimit)) || this._inFlight > 0)) continue;
+      if (deferMegaCompute && isMegaComputeJob(cand)) continue;
+      if (cand.isMegaShader && (preferNonMega || this._inFlight > 0)) continue;
       if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) bestDemand = cand;
     }
     if (bestDemand === null) return null;
-    if (bestDemand.isMegaShader) {
-      this._removeQueuedJob(bestDemand);
-      this._updateFairRenderCounter(bestDemand);
-      this._criticalMegaBypasses = 0;
-      return bestDemand;
-    }
     const fair = this._maybePickSymmetricFairCounterpart(heap, bestDemand);
     if (fair !== null) return fair;
     this._removeQueuedJob(bestDemand);
@@ -2407,13 +2400,13 @@ class AsyncPipelineCache {
     if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
-      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && this._queuedDemandNonMegaCount <= 0) {
+      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) {
         return null;
       }
       return this._pickBestDemandJob(heap, false, deferMegaCompute);
     }
 
-    if (deferMegaCompute && isMegaComputeJob(heap[0]) && !isCriticalMegaJob(heap[0])) {
+    if (deferMegaCompute && isMegaComputeJob(heap[0])) {
       if (this._queuedDemandNonMegaCount > 0) return this._pickBestDemandJob(heap, true, true);
       if (this._queuedMegaCount < heap.length) return this._pickBestNonMegaJob(heap);
       if (this._inFlight > 0) return null;

@@ -952,6 +952,7 @@ test('Classic Web Worker VM + Node CJS dual compatibility and zero unhandled rej
   const addedGlobals = Object.keys(sandbox).filter((k) => !beforeKeys.has(k)).sort();
   assert.deepEqual(addedGlobals, [
     'PlayGta6AsyncPipelineCache',
+    'PlayGta6AsyncPipelineOomRetry',
     'PlayGta6CompileConcurrencyGate',
     'PlayGta6PipelineKeyCodec',
     'globalThis',

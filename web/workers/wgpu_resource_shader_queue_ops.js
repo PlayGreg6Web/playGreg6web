@@ -36,7 +36,7 @@
     const MAX_DEMAND_HIT_BYTE_CREDIT = 64 * 1024;
     const DEFAULT_MEGA_STARVATION_AGE_MS = 4000;
     const DEFAULT_MEGA_STARVATION_NON_MEGA_INTERVAL = 8;
-    const DEFAULT_BROWSER_GRAPHICS_QUOTA = 4;
+    const DEFAULT_BROWSER_GRAPHICS_QUOTA = 8;
 
     function isGraphicsJob(job) {
       return Boolean(job && (job.isGraphics !== false || job.hasRenderWaiter === true));
@@ -452,9 +452,13 @@
           : DEFAULT_MEGA_STARVATION_NON_MEGA_INTERVAL;
 
       // Graphics-before-Mega guard + bounded qMega (>= 256 KiB) anti-starvation:
-      // Never promote speculative qMega ahead of non-mega graphics shaders, while allowing
-      // actively demand-promoted qMega shaders to enter bounded anti-starvation once past defer.
+      // NEVER promote a qMega shader ahead of non-mega shaders while ANY non-mega qGfx
+      // (graphics/render) shader is waiting in the queue. Once zero non-mega graphics shaders
+      // remain queued, allow at most 1 mega shader to launch ahead of non-mega compute shaders
+      // once past its pipeline-busy defer bound AND either it has waited >= megaStarvationAgeMs
+      // since the last mega launch or >= megaNonMegaInterval non-mega shaders have compiled.
       if (
+        !hasWaitingNonMegaGraphics &&
         processor._rangedShaderMegaInFlight !== true &&
         (processor._activeRangedShaderCompiles || 0) === 0
       ) {
@@ -471,9 +475,8 @@
             typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
           if (candBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
           if (typeof cand.enqueuedMs !== 'number' || !Number.isFinite(cand.enqueuedMs)) continue;
-          const candDemand = cand.demandPromoted === true;
-          if (hasWaitingNonMegaGraphics && !candDemand) continue;
           const candAge = getJobAgeMs(cand, nowMs);
+          const candDemand = cand.demandPromoted === true;
           const candGraphics = isGraphicsJob(cand);
           const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
           if (
