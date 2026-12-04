@@ -296,8 +296,16 @@ test('wgsl_pack_loader WgslPackCache applies RT BVH prelude on sync and ranged a
   syncCache.getOrCreateShaderModule(syncMock.device, rtHash);
   syncCache.getOrCreateShaderModule(syncMock.device, normalHash);
   assert.equal(syncMock.shaderModules.length, 2);
-  assert.equal(syncMock.shaderModules[0].code, applyRtBvhPrelude(rtWgsl));
-  assert.ok(syncMock.shaderModules[0].code.startsWith('enable subgroups;\n' + RT_BVH_PRELUDE_WGSL));
+  const expectedRtWithDiag = applyRtBvhPrelude(rtWgsl).replace(
+    'enable subgroups;',
+    'enable subgroups;\ndiagnostic(off, subgroup_uniformity);'
+  );
+  assert.equal(syncMock.shaderModules[0].code, expectedRtWithDiag);
+  assert.ok(
+    syncMock.shaderModules[0].code.startsWith(
+      'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' + RT_BVH_PRELUDE_WGSL
+    )
+  );
   assert.equal(syncMock.shaderModules[1].code, normalWgsl);
 
   // Async ranged mode
@@ -336,7 +344,7 @@ test('wgsl_pack_loader WgslPackCache applies RT BVH prelude on sync and ranged a
   await rangedCache.getOrCreateShaderModuleAsync(asyncMock.device, rtHash);
   await rangedCache.getOrCreateShaderModuleAsync(asyncMock.device, normalHash);
   assert.equal(asyncMock.shaderModules.length, 2);
-  assert.equal(asyncMock.shaderModules[0].code, applyRtBvhPrelude(rtWgsl));
+  assert.equal(asyncMock.shaderModules[0].code, expectedRtWithDiag);
   assert.equal(asyncMock.shaderModules[1].code, normalWgsl);
 });
 
