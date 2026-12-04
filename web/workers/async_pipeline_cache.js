@@ -35,6 +35,7 @@ const DEFAULT_MAX_CACHED_PIPELINES = 2048;
 const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
 const DEFAULT_COMPUTE_STARVATION_MS = 500;
 const DEFAULT_MEGA_SHADER_WGSL_BYTES = 512 * 1024;
+const DEFAULT_MEGA_COMPUTE_WGSL_BYTES = 256 * 1024;
 // #2419: non-mega DEMAND picks allowed ahead of a waiting drawn mega-shader before it gets its turn.
 const DEFAULT_MAX_CRITICAL_MEGA_BYPASSES = 16;
 const IGNORE_TOP_LEVEL_LABEL_OPTS = Object.freeze({ ignoreTopLevelLabel: true });
@@ -729,6 +730,15 @@ function normalizeMegaShaderWgslBytes(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_MEGA_SHADER_WGSL_BYTES;
 }
+function normalizeMegaComputeWgslBytes(value, generalLimit) {
+  if (value === 0 || value === Infinity) return Infinity;
+  const n = Number(value);
+  if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  return generalLimit === Infinity ? Infinity : Math.min(generalLimit, DEFAULT_MEGA_COMPUTE_WGSL_BYTES);
+}
+function isMegaComputeJob(job) {
+  return job !== null && job.kind === PIPELINE_KIND.COMPUTE && job.isMegaShader === true;
+}
 
 function isCriticalMegaJob(job) {
   return (
@@ -836,6 +846,8 @@ class AsyncPipelineCache {
     maxConsecutiveComputesBeforeRender,
     computeStarvationMs,
     megaShaderWgslBytes,
+    megaComputeWgslBytes,
+    hasPendingGraphicsWork = null,
     maxSpeculativeConcurrent,
     interCompileYieldMs,
     slowCompileYieldMs,
@@ -888,6 +900,9 @@ class AsyncPipelineCache {
     this._maxConsecutiveComputesBeforeRender = normalizeFairComputeQuota(maxConsecutiveComputesBeforeRender);
     this._computeStarvationMs = normalizeComputeStarvationMs(computeStarvationMs);
     this.megaShaderWgslBytes = normalizeMegaShaderWgslBytes(megaShaderWgslBytes);
+    this.megaComputeWgslBytes = normalizeMegaComputeWgslBytes(megaComputeWgslBytes, this.megaShaderWgslBytes);
+    this._hasPendingGraphicsWork = typeof hasPendingGraphicsWork === 'function' ? hasPendingGraphicsWork : null;
+    this._megaComputeDeferTimer = null;
     this._maxSpeculativeConcurrent = normalizeMaxSpeculativeConcurrent(maxSpeculativeConcurrent);
     this._interCompileYieldMs = normalizePacingMs(interCompileYieldMs, 0);
     this._slowCompileYieldMs = normalizePacingMs(slowCompileYieldMs, 0);
@@ -1306,15 +1321,18 @@ class AsyncPipelineCache {
           continue;
         }
         const score = this._resolvePrewarmPriorityScore(req, batchDefaults);
+        const rawKind = req.kind !== undefined ? req.kind : (batchDefaults ? batchDefaults.kind : undefined);
+        const kind = rawKind === PIPELINE_KIND.COMPUTE ? PIPELINE_KIND.COMPUTE : PIPELINE_KIND.RENDER;
         const estBytes = estimateDescriptorWgslBytes(req.descriptor, req, batchDefaults);
+        const megaLimit = this._megaThresholdForKind(kind);
         const isDeprioritizedMega =
-          this.megaShaderWgslBytes !== Infinity &&
+          megaLimit !== Infinity &&
           estBytes !== null &&
-          estBytes >= this.megaShaderWgslBytes &&
+          estBytes >= megaLimit &&
           score < PIPELINE_PRIORITY_LANE.CRITICAL &&
           req.drawn !== true &&
           req.demand !== true;
-        planned.push({ index: i, req, score, isDeprioritizedMega });
+        planned.push({ index: i, req, kind, score, isDeprioritizedMega });
       }
       planned.sort((a, b) => {
         if (a.isDeprioritizedMega !== b.isDeprioritizedMega) {
@@ -1326,11 +1344,7 @@ class AsyncPipelineCache {
         const item = planned[i];
         const req = item.req;
         const reqId = req.id !== undefined ? req.id : req.key;
-        const rawKind = req.kind !== undefined ? req.kind : (batchDefaults ? batchDefaults.kind : undefined);
-        const kind = rawKind === PIPELINE_KIND.COMPUTE
-          ? PIPELINE_KIND.COMPUTE
-          : PIPELINE_KIND.RENDER;
-        promises[item.index] = this._compile(kind, reqId, req.descriptor, req, batchDefaults, item.score, false);
+        promises[item.index] = this._compile(item.kind, reqId, req.descriptor, req, batchDefaults, item.score, false);
       }
       return Promise.all(promises);
     }
@@ -1441,6 +1455,7 @@ class AsyncPipelineCache {
           this._dedupe.delete(job.dedupeMapKey);
         }
         this._finishJobLifecycle(job);
+        if (this._queue.length === 0) this._clearMegaComputeDeferTimer();
         this._checkIdle();
       } else if (job.ids.size > 0 && !job.started && job.ownerId === id) {
         const nextOwnerId = job.ids.values().next().value;
@@ -1540,6 +1555,7 @@ class AsyncPipelineCache {
    */
   destroy() {
     this.reset(null);
+    this._hasPendingGraphicsWork = null;
     this.onReady = null;
     this.onError = null;
     this.onStall = null;
@@ -1894,10 +1910,8 @@ class AsyncPipelineCache {
     const onSettle = (opts && typeof opts.onSettle === 'function' ? opts.onSettle : null)
       || (fb && typeof fb.onSettle === 'function' ? fb.onSettle : null);
     const estimatedWgslBytes = estimateDescriptorWgslBytes(descriptor, opts, fb);
-    const isMegaShader =
-      this.megaShaderWgslBytes !== Infinity &&
-      estimatedWgslBytes !== null &&
-      estimatedWgslBytes >= this.megaShaderWgslBytes;
+    const megaLimit = this._megaThresholdForKind(kind);
+    const isMegaShader = megaLimit !== Infinity && estimatedWgslBytes !== null && estimatedWgslBytes >= megaLimit;
 
     if (existing && existing.state === PIPELINE_STATUS.PENDING) {
       this._dedupedCount += 1;
@@ -2288,116 +2302,60 @@ class AsyncPipelineCache {
     return this._queuedFairRenderCount > 0;
   }
 
-  _pickFairComputeCandidate(heap, renderPriority = DEFAULT_PIPELINE_PRIORITY.render) {
-    const requireDemandCompute = renderPriority > DEFAULT_PIPELINE_PRIORITY.render;
-    if (requireDemandCompute && this._queuedDemandFairComputeCount <= 0) return null;
-    if (!requireDemandCompute && this._queuedFairComputeCount <= 0) return null;
-    const quotaReached =
-      this._maxConsecutiveRendersBeforeCompute > 0 &&
-      this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute;
-    // #2419: with a deep backlog every queued compute is "aged"; without this bound the age boost
-    // replaced every render pick and render pipelines never compiled (G-buffer got zero draws).
-    const rendersPassedOver =
-      this._maxConsecutiveComputesBeforeRender > 0 &&
-      this._consecutiveComputeDispatches >= this._maxConsecutiveComputesBeforeRender;
-    const canAgeBoost = !quotaReached && !rendersPassedOver && this._computeStarvationMs > 0;
+  _pickFairCandidate(heap, priority, pickCompute) {
+    const requireDemand = priority > DEFAULT_PIPELINE_PRIORITY.render;
+    const avail = pickCompute
+      ? (requireDemand ? this._queuedDemandFairComputeCount : this._queuedFairComputeCount)
+      : (requireDemand ? this._queuedDemandFairRenderCount : this._queuedFairRenderCount);
+    if (avail <= 0) return null;
+    const quotaReached = pickCompute
+      ? (this._maxConsecutiveRendersBeforeCompute > 0 && this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute)
+      : (this._maxConsecutiveComputesBeforeRender > 0 && this._consecutiveComputeDispatches >= this._maxConsecutiveComputesBeforeRender);
+    const otherPassedOver = pickCompute
+      ? (this._maxConsecutiveComputesBeforeRender > 0 && this._consecutiveComputeDispatches >= this._maxConsecutiveComputesBeforeRender)
+      : (this._maxConsecutiveRendersBeforeCompute > 0 && this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute);
+    const canAgeBoost = !quotaReached && !otherPassedOver && this._computeStarvationMs > 0;
     if (!quotaReached && !canAgeBoost) return null;
     const now = canAgeBoost ? this._now() : 0;
-    let bestCompute = null;
+    let best = null;
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
-      if (!isFairComputeJob(cand)) continue;
-      if (requireDemandCompute && !isDemandJob(cand)) continue;
-      if (!quotaReached && (now - cand.enqueuedAtMs) < this._computeStarvationMs) {
-        continue;
-      }
-      if (bestCompute === null || jobHasHigherPriority(cand, bestCompute)) {
-        bestCompute = cand;
-      }
+      if (!(pickCompute ? isFairComputeJob(cand) : isFairRenderJob(cand))) continue;
+      if (requireDemand && !isDemandJob(cand)) continue;
+      if (!quotaReached && (now - cand.enqueuedAtMs) < this._computeStarvationMs) continue;
+      if (best === null || jobHasHigherPriority(cand, best)) best = cand;
     }
-    return bestCompute;
-  }
-
-  _pickFairRenderCandidate(heap, computePriority = DEFAULT_PIPELINE_PRIORITY.render) {
-    const requireDemandRender = computePriority > DEFAULT_PIPELINE_PRIORITY.render;
-    if (requireDemandRender && this._queuedDemandFairRenderCount <= 0) return null;
-    if (!requireDemandRender && this._queuedFairRenderCount <= 0) return null;
-    const quotaReached =
-      this._maxConsecutiveComputesBeforeRender > 0 &&
-      this._consecutiveComputeDispatches >= this._maxConsecutiveComputesBeforeRender;
-    const computesPassedOver =
-      this._maxConsecutiveRendersBeforeCompute > 0 &&
-      this._consecutiveRenderDispatches >= this._maxConsecutiveRendersBeforeCompute;
-    const canAgeBoost = !quotaReached && !computesPassedOver && this._computeStarvationMs > 0;
-    if (!quotaReached && !canAgeBoost) return null;
-    const now = canAgeBoost ? this._now() : 0;
-    let bestRender = null;
-    for (let i = 0; i < heap.length; i += 1) {
-      const cand = heap[i];
-      if (!isFairRenderJob(cand)) continue;
-      if (requireDemandRender && !isDemandJob(cand)) continue;
-      if (!quotaReached && (now - cand.enqueuedAtMs) < this._computeStarvationMs) {
-        continue;
-      }
-      if (bestRender === null || jobHasHigherPriority(cand, bestRender)) {
-        bestRender = cand;
-      }
-    }
-    return bestRender;
+    return best;
   }
 
   _updateFairRenderCounter(job) {
     if (!job) return;
     if (job.kind === PIPELINE_KIND.COMPUTE) {
       this._consecutiveRenderDispatches = 0;
-      if (
-        !job.isMegaShader &&
-        this.prioritizeGraphics &&
-        this._hasEligibleFairRenderForComputePriority(job.priority)
-      ) {
-        this._consecutiveComputeDispatches += 1;
-      } else {
-        this._consecutiveComputeDispatches = 0;
-      }
+      this._consecutiveComputeDispatches =
+        !job.isMegaShader && this.prioritizeGraphics && this._hasEligibleFairRenderForComputePriority(job.priority)
+          ? this._consecutiveComputeDispatches + 1
+          : 0;
     } else if (job.kind === PIPELINE_KIND.RENDER) {
       this._consecutiveComputeDispatches = 0;
-      if (
-        !job.isMegaShader &&
-        this.prioritizeGraphics &&
-        this._hasEligibleFairComputeForRenderPriority(job.priority)
-      ) {
-        this._consecutiveRenderDispatches += 1;
-      } else {
-        this._consecutiveRenderDispatches = 0;
-      }
+      this._consecutiveRenderDispatches =
+        !job.isMegaShader && this.prioritizeGraphics && this._hasEligibleFairComputeForRenderPriority(job.priority)
+          ? this._consecutiveRenderDispatches + 1
+          : 0;
     }
   }
 
   _maybePickSymmetricFairCounterpart(heap, chosen) {
     if (!this.prioritizeGraphics || !chosen || chosen.isMegaShader) return null;
-    if (
-      chosen.kind === PIPELINE_KIND.RENDER &&
-      this._hasEligibleFairComputeForRenderPriority(chosen.priority)
-    ) {
-      const bestCompute = this._pickFairComputeCandidate(heap, chosen.priority);
-      if (bestCompute !== null) {
-        this._removeQueuedJob(bestCompute);
-        this._updateFairRenderCounter(bestCompute);
-        this._computeStarvationBoosts += 1;
-        return bestCompute;
-      }
-    } else if (
-      chosen.kind === PIPELINE_KIND.COMPUTE &&
-      this._hasEligibleFairRenderForComputePriority(chosen.priority)
-    ) {
-      const bestRender = this._pickFairRenderCandidate(heap, chosen.priority);
-      if (bestRender !== null) {
-        this._removeQueuedJob(bestRender);
-        this._updateFairRenderCounter(bestRender);
-        return bestRender;
-      }
-    }
-    return null;
+    const pickCompute = chosen.kind === PIPELINE_KIND.RENDER && this._hasEligibleFairComputeForRenderPriority(chosen.priority);
+    const pickRender = !pickCompute && chosen.kind === PIPELINE_KIND.COMPUTE && this._hasEligibleFairRenderForComputePriority(chosen.priority);
+    if (!pickCompute && !pickRender) return null;
+    const best = this._pickFairCandidate(heap, chosen.priority, pickCompute);
+    if (best === null) return null;
+    this._removeQueuedJob(best);
+    this._updateFairRenderCounter(best);
+    if (pickCompute) this._computeStarvationBoosts += 1;
+    return best;
   }
 
   _pickBestNonMegaJob(heap) {
@@ -2417,16 +2375,15 @@ class AsyncPipelineCache {
     return bestNonMega;
   }
 
-  _pickBestDemandJob(heap, nonMegaOnly = false) {
+  _pickBestDemandJob(heap, nonMegaOnly = false, deferMegaCompute = false) {
     const preferNonMega = nonMegaOnly || this._queuedDemandNonMegaCount > 0;
     let bestDemand = null;
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
       if (!isDemandJob(cand)) continue;
+      if (deferMegaCompute && isMegaComputeJob(cand)) continue;
       if (cand.isMegaShader && (preferNonMega || this._inFlight > 0)) continue;
-      if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) {
-        bestDemand = cand;
-      }
+      if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) bestDemand = cand;
     }
     if (bestDemand === null) return null;
     const fair = this._maybePickSymmetricFairCounterpart(heap, bestDemand);
@@ -2439,49 +2396,53 @@ class AsyncPipelineCache {
   _pickNextJob() {
     const heap = this._queue;
     if (heap.length === 0) return null;
+    const deferMegaCompute = this._queuedMegaCount > 0 && this._shouldDeferMegaCompute();
 
     const lazyHold = this._lazyPso !== null && this._lazyPso.holdSpeculative(this);
     if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
-      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && this._queuedDemandNonMegaCount <= 0) {
+      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) {
         return null;
       }
-      return this._pickBestDemandJob(heap);
+      return this._pickBestDemandJob(heap, false, deferMegaCompute);
+    }
+
+    if (deferMegaCompute && isMegaComputeJob(heap[0])) {
+      if (this._queuedDemandNonMegaCount > 0) return this._pickBestDemandJob(heap, true, true);
+      if (this._queuedMegaCount < heap.length) return this._pickBestNonMegaJob(heap);
+      if (this._inFlight > 0) return null;
+      let bestRenderMega = null;
+      for (let i = 0; i < heap.length; i += 1) {
+        const cand = heap[i];
+        if (!isMegaComputeJob(cand) && (bestRenderMega === null || jobHasHigherPriority(cand, bestRenderMega))) bestRenderMega = cand;
+      }
+      if (bestRenderMega === null) return null;
+      this._removeQueuedJob(bestRenderMega);
+      this._updateFairRenderCounter(bestRenderMega);
+      this._criticalMegaBypasses = 0;
+      return bestRenderMega;
     }
 
     if (this._queuedMegaCount > 0) {
       const top = heap[0];
       const hasNonMega = this._queuedMegaCount < heap.length;
       if (this._inFlight > 0) {
-        // Strict serialization: never start a mega-shader while another compile is in flight.
-        // Non-mega DEMAND jobs still launch ahead of DEMAND mega-shaders; only lower-priority
-        // speculative/normal work waits behind a DEMAND mega-shader.
-        if (!hasNonMega) {
-          return null;
-        }
+        if (!hasNonMega) return null;
         if (top && isCriticalMegaJob(top)) {
-          // Past the bypass bound, let the slots drain so the mega-shader starts next.
           if (this._queuedDemandNonMegaCount > 0 && !this._criticalMegaBypassBoundReached()) {
             this._criticalMegaBypasses += 1;
-            return this._pickBestDemandJob(heap, true);
+            return this._pickBestDemandJob(heap, true, deferMegaCompute);
           }
           return null;
         }
-        if (top && top.isMegaShader) {
-          return this._pickBestNonMegaJob(heap);
-        }
+        if (top && top.isMegaShader) return this._pickBestNonMegaJob(heap);
       } else if (hasNonMega && top && top.isMegaShader) {
-        // Always compile normal (< megaShaderWgslBytes) DEMAND shaders ahead of DEMAND mega-shaders,
-        // and non-mega shaders ahead of non-critical mega-shaders, so 200+ KiB shaders never block
-        // hundreds of small 3D render/lighting pipelines for 100+ seconds (#2419, #663).
         if (!isCriticalMegaJob(top)) {
           const picked = this._pickBestNonMegaJob(heap);
           if (picked !== null) return picked;
         } else if (this._queuedDemandNonMegaCount > 0 && !this._criticalMegaBypassBoundReached()) {
-          // Bounded: a steady stream of non-mega DEMAND jobs starved drawn mega-shaders (the
-          // G-buffer ubershaders) for the whole run (#2419).
-          const picked = this._pickBestDemandJob(heap, true);
+          const picked = this._pickBestDemandJob(heap, true, deferMegaCompute);
           if (picked !== null) {
             this._criticalMegaBypasses += 1;
             return picked;
@@ -2491,8 +2452,7 @@ class AsyncPipelineCache {
     }
 
     if (this.prioritizeGraphics) {
-      const top = heap[0];
-      const fair = this._maybePickSymmetricFairCounterpart(heap, top);
+      const fair = this._maybePickSymmetricFairCounterpart(heap, heap[0]);
       if (fair !== null) return fair;
     }
     const job = this._heapPop();
@@ -2799,28 +2759,71 @@ class AsyncPipelineCache {
     this._checkIdle();
   }
 
+  setHasPendingGraphicsWork(fn) {
+    this._hasPendingGraphicsWork = typeof fn === 'function' ? fn : null;
+    if (!this._shouldDeferMegaCompute() && this._queue.length > 0) {
+      this._clearMegaComputeDeferTimer();
+      this._pump();
+      this._checkIdle();
+    }
+  }
+
+  _megaThresholdForKind(kind) {
+    return kind === PIPELINE_KIND.COMPUTE ? this.megaComputeWgslBytes : this.megaShaderWgslBytes;
+  }
+
+  _shouldDeferMegaCompute() {
+    const pred = this._hasPendingGraphicsWork;
+    if (typeof pred !== 'function') return false;
+    try { return Boolean(pred()); } catch (_) { return false; }
+  }
+
+  _clearMegaComputeDeferTimer() {
+    if (this._megaComputeDeferTimer === null) return;
+    const timer = this._megaComputeDeferTimer;
+    this._megaComputeDeferTimer = null;
+    const clearFn = this._clearTimeoutFn;
+    if (typeof clearFn === 'function') { try { clearFn(timer); } catch (_) {} }
+  }
+
+  _scheduleMegaComputeDeferRetry() {
+    if (this._megaComputeDeferTimer !== null) return;
+    const scheduleFn = this._setTimeoutFn;
+    if (typeof scheduleFn !== 'function') return;
+    const gen = this.generation;
+    this._megaComputeDeferTimer = scheduleFn(() => {
+      this._megaComputeDeferTimer = null;
+      if (gen !== this.generation) return;
+      this._pump();
+      this._checkIdle();
+    }, this._deferStartRetryMs);
+  }
+
   notifyExternalReady() {
-    if (this._pumpTimer !== null && this._pumpTimerIsDefer && this._queue.length > 0) {
+    let wake = false;
+    if (this._pumpTimer !== null && this._pumpTimerIsDefer) {
       this._clearPumpTimer();
-      this._deferStartSinceMs = 0;
+      wake = true;
+    } else if (this._megaComputeDeferTimer !== null) {
+      this._clearMegaComputeDeferTimer();
+      wake = true;
+    } else if (this._inFlight === 0 && this._queuedMegaCount > 0) {
+      wake = true;
+    }
+    if (wake && this._queue.length > 0) {
       this._pump();
       this._checkIdle();
     }
   }
 
   _clearPumpTimer() {
+    this._clearMegaComputeDeferTimer();
     if (this._pumpTimer !== null) {
       const timer = this._pumpTimer;
       this._pumpTimer = null;
       this._pumpTimerIsDefer = false;
       const clearFn = this._clearTimeoutFn;
-      if (typeof clearFn === 'function') {
-        try {
-          clearFn(timer);
-        } catch (_) {
-          // Ignore timer cancellation errors on shutdown.
-        }
-      }
+      if (typeof clearFn === 'function') { try { clearFn(timer); } catch (_) {} }
     }
     this._pacingUntilMs = 0;
     this._deferStartSinceMs = 0;
@@ -2912,7 +2915,12 @@ class AsyncPipelineCache {
         break;
       }
       const job = this._pickNextJob();
-      if (!job) break;
+      if (!job) {
+        if (this._inFlight === 0 && this._queuedMegaCount > 0 && this._shouldDeferMegaCompute()) {
+          this._scheduleMegaComputeDeferRetry();
+        }
+        break;
+      }
       job.started = true;
       job.startedAtMs = this._now();
       const queueWaitMs = Math.max(0, job.startedAtMs - job.enqueuedAtMs);
@@ -2970,6 +2978,7 @@ class AsyncPipelineCache {
       }
       this._issue(job, job.descriptor);
     }
+    if (this._queue.length === 0) this._clearMegaComputeDeferTimer();
   }
 
   /** Issues a started job once its asynchronous onStart hook resolved. */
@@ -3002,24 +3011,21 @@ class AsyncPipelineCache {
     this._issue(job, job.descriptor);
   }
 
-  _abortStartedJob(job) {
-    if (job.generation === this.generation) {
-      if (this._inFlight > 0) {
-        this._inFlight -= 1;
-      }
-      if (job._countedMegaInFlight) {
-        job._countedMegaInFlight = false;
-        if (this._megaInFlight > 0) {
-          this._megaInFlight -= 1;
-        }
-      }
-      if (job._countedSpeculativeInFlight) {
-        job._countedSpeculativeInFlight = false;
-        if (this._speculativeInFlight > 0) {
-          this._speculativeInFlight -= 1;
-        }
-      }
+  _releaseJobSlot(job) {
+    if (job.generation !== this.generation) return;
+    if (this._inFlight > 0) this._inFlight -= 1;
+    if (job._countedMegaInFlight) {
+      job._countedMegaInFlight = false;
+      if (this._megaInFlight > 0) this._megaInFlight -= 1;
     }
+    if (job._countedSpeculativeInFlight) {
+      job._countedSpeculativeInFlight = false;
+      if (this._speculativeInFlight > 0) this._speculativeInFlight -= 1;
+    }
+  }
+
+  _abortStartedJob(job) {
+    this._releaseJobSlot(job);
     if (job.generation === this.generation) {
       if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
         this._dedupe.delete(job.dedupeMapKey);
@@ -3075,11 +3081,8 @@ class AsyncPipelineCache {
     job.shaders = described.shaders;
     if (described.wgslBytes !== null) {
       job.wgslBytes = described.wgslBytes;
-      if (
-        !job._countedMegaInFlight &&
-        this.megaShaderWgslBytes !== Infinity &&
-        described.wgslBytes >= this.megaShaderWgslBytes
-      ) {
+      const megaLimit = this._megaThresholdForKind(job.kind);
+      if (!job._countedMegaInFlight && megaLimit !== Infinity && described.wgslBytes >= megaLimit) {
         job.isMegaShader = true;
         job._countedMegaInFlight = true;
         this._megaInFlight += 1;
@@ -3173,23 +3176,7 @@ class AsyncPipelineCache {
         }
       }
       slotReleased = true;
-      if (job.generation === this.generation) {
-        if (this._inFlight > 0) {
-          this._inFlight -= 1;
-        }
-        if (job._countedMegaInFlight) {
-          job._countedMegaInFlight = false;
-          if (this._megaInFlight > 0) {
-            this._megaInFlight -= 1;
-          }
-        }
-        if (job._countedSpeculativeInFlight) {
-          job._countedSpeculativeInFlight = false;
-          if (this._speculativeInFlight > 0) {
-            this._speculativeInFlight -= 1;
-          }
-        }
-      }
+      this._releaseJobSlot(job);
       if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
         if (error || job.ids.size === 0) this._dedupe.delete(job.dedupeMapKey);
         else this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline, job.retried);
@@ -3210,23 +3197,7 @@ class AsyncPipelineCache {
         }
       }
     } finally {
-      if (!slotReleased && job.generation === this.generation) {
-        if (this._inFlight > 0) {
-          this._inFlight -= 1;
-        }
-        if (job._countedMegaInFlight) {
-          job._countedMegaInFlight = false;
-          if (this._megaInFlight > 0) {
-            this._megaInFlight -= 1;
-          }
-        }
-        if (job._countedSpeculativeInFlight) {
-          job._countedSpeculativeInFlight = false;
-          if (this._speculativeInFlight > 0) {
-            this._speculativeInFlight -= 1;
-          }
-        }
-      }
+      if (!slotReleased) this._releaseJobSlot(job);
       this._finishJobLifecycle(job);
       if (job.generation === this.generation) {
         if (this._queue.length > 0 && this._computeInterCompileDelayMs(settledElapsedMs) > 0) {
@@ -3569,6 +3540,7 @@ const exportedApi = {
   DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE,
   DEFAULT_COMPUTE_STARVATION_MS,
   DEFAULT_MEGA_SHADER_WGSL_BYTES,
+  DEFAULT_MEGA_COMPUTE_WGSL_BYTES,
   PIPELINE_KIND,
   PIPELINE_PRIORITY_LANE,
   PIPELINE_PRIORITY_TIER,

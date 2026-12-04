@@ -1421,6 +1421,10 @@
         state.processor._passDispatch._visualProbe = visualProbe;
       }
       bindProcessorValidationErrors(state.processor);
+      const initProc = state.processor;
+      if (initProc.asyncPipelineCache && typeof initProc.asyncPipelineCache.setHasPendingGraphicsWork === 'function') {
+        initProc.asyncPipelineCache.setHasPendingGraphicsWork(() => Boolean(initProc._resourceOps && typeof initProc._resourceOps.hasPendingGraphicsWork === 'function' && initProc._resourceOps.hasPendingGraphicsWork(initProc)));
+      }
       bindProcessorPrewarmBridge(state.processor, initPayload);
       installPacketExtensions(state.processor);
       resolveSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js')?.installIfEnabled(device, state.processor, initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs); // #2419 opt-in submit breadcrumbs

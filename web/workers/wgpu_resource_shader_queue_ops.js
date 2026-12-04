@@ -392,12 +392,36 @@
       if (len === 0) return -1;
       if (len === 1) return 0;
 
+      // Single zero-alloc pass to check whether any non-mega graphics (qGfx) shader is waiting.
+      let hasWaitingNonMegaGraphics = false;
+      let hasWaitingDemandedNonMegaGraphics = false;
+      for (let i = 0; i < len; i += 1) {
+        const cand = q[i];
+        if (!cand || !isGraphicsJob(cand)) continue;
+        const candBytes =
+          typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+        if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+        hasWaitingNonMegaGraphics = true;
+        if (cand.demandPromoted === true) {
+          hasWaitingDemandedNonMegaGraphics = true;
+          break;
+        }
+      }
+
       // A started pipeline compile holds its AsyncPipelineCache slot until this shader compiles.
+      // Never allow a mega-compute (>= 256 KiB, !isGraphics && !hasRenderWaiter) entry to
+      // preempt waiting non-mega graphics (qGfx) shaders; graphics and non-mega entries keep boost.
       if (processor._slotAwaitedRangedShaders && processor._slotAwaitedRangedShaders.size > 0) {
         let awaitedIdx = -1;
         for (let i = 0; i < len; i += 1) {
           const cand = q[i];
-          if (cand && cand.slotAwaited === true && (awaitedIdx === -1 || cand.seq < q[awaitedIdx].seq)) {
+          if (!cand || cand.slotAwaited !== true) continue;
+          if (hasWaitingNonMegaGraphics && !isGraphicsJob(cand)) {
+            const candBytes =
+              typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+            if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+          }
+          if (awaitedIdx === -1 || cand.seq < q[awaitedIdx].seq) {
             awaitedIdx = i;
           }
         }
@@ -426,22 +450,6 @@
         processor._megaShaderNonMegaInterval > 0
           ? processor._megaShaderNonMegaInterval
           : DEFAULT_MEGA_STARVATION_NON_MEGA_INTERVAL;
-
-      // Single zero-alloc pass to check whether any non-mega graphics (qGfx) shader is waiting.
-      let hasWaitingNonMegaGraphics = false;
-      let hasWaitingDemandedNonMegaGraphics = false;
-      for (let i = 0; i < len; i += 1) {
-        const cand = q[i];
-        if (!cand || !isGraphicsJob(cand)) continue;
-        const candBytes =
-          typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
-        if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
-        hasWaitingNonMegaGraphics = true;
-        if (cand.demandPromoted === true) {
-          hasWaitingDemandedNonMegaGraphics = true;
-          break;
-        }
-      }
 
       // Graphics-before-Mega guard + bounded qMega (>= 256 KiB) anti-starvation:
       // NEVER promote a qMega shader ahead of non-mega shaders while ANY non-mega qGfx
@@ -839,6 +847,40 @@
       return processor._isAsyncPipelineCacheAtCapacity();
     };
 
+    TargetProto.hasPendingGraphicsWork = function hasPendingGraphicsWork(processor) {
+      if (!processor) return false;
+      const q = processor._rangedShaderCompileQueue;
+      if (Array.isArray(q)) {
+        for (let i = 0; i < q.length; i += 1) {
+          const job = q[i];
+          if (!job || !isGraphicsJob(job)) continue;
+          const bytes =
+            typeof job.byteLength === 'number' ? job.byteLength : Number.MAX_SAFE_INTEGER;
+          if (bytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES) return true;
+        }
+      }
+      const pending = processor._pendingRangedPipelines;
+      if (pending && pending.size > 0) {
+        for (const rec of pending.values()) {
+          if (rec && (rec.kind === 'render' || rec.kind === 'render2')) return true;
+        }
+      }
+      return false;
+    };
+
+    TargetProto._notifyDeferredMegaComputeReady = function _notifyDeferredMegaComputeReady(processor) {
+      const cache = processor && processor.asyncPipelineCache;
+      if (
+        cache &&
+        cache._inFlight === 0 &&
+        cache._queuedMegaCount > 0 &&
+        typeof cache.notifyExternalReady === 'function' &&
+        !this.hasPendingGraphicsWork(processor)
+      ) {
+        cache.notifyExternalReady();
+      }
+    };
+
     TargetProto._nextRangedShaderIsSlotAwaited = function _nextRangedShaderIsSlotAwaited(processor) {
       if (!processor._slotAwaitedRangedShaders || processor._slotAwaitedRangedShaders.size === 0) return false;
       const next = processor._rangedShaderCompileQueue[this._selectNextRangedShaderIndex(processor)];
@@ -1168,6 +1210,7 @@
               }
             }
             job.resolve(result);
+            this._notifyDeferredMegaComputeReady(processor);
             if (
               !processor._destroyed &&
               !processor._deviceLost &&
@@ -1226,6 +1269,7 @@
             }
           }
           job.resolve(result);
+          this._notifyDeferredMegaComputeReady(processor);
           if (
             processor._destroyed ||
             processor._deviceLost ||
