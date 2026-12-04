@@ -270,3 +270,24 @@ test('compile gate attaches the policy in the browser path only, and slotPolicy:
   const off = applyWorkerAsyncCachePacing({}, { slotPolicy: false }, null);
   assert.equal(off.slotPolicy, undefined);
 });
+
+test('enabled follows DEFAULTS unless the options say otherwise', () => {
+  const timers = createFakeTimers();
+  const device = createManualDevice();
+  assert.equal(makeCache(timers, device, {})._slotPolicy.cfg.enabled, slotPolicy.DEFAULTS.enabled);
+  assert.equal(makeCache(timers, device, { enabled: false })._slotPolicy.cfg.enabled, false);
+});
+
+test('the mega lane only closes for a mega that still holds its slot', async () => {
+  const timers = createFakeTimers();
+  const device = createManualDevice();
+  const cache = makeCache(timers, device, { maxLimit: 3, megaSoloAfterMs: 10000, hangRiskMs: 1e9 });
+  compute(cache, 1, MEGA_BYTES);
+  for (let i = 2; i <= 8; i += 1) compute(cache, i);
+  timers.advance(10001);
+  assert.equal(cache._slotPolicy.megaLane, false);
+  await settle(device, device.pending.findIndex(isMegaDesc));
+  timers.advance(20000);
+  assert.equal(cache._megaInFlight, 0);
+  assert.equal(cache._slotPolicy.megaLane, true);
+});

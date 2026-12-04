@@ -68,7 +68,7 @@
     if (cache._slotPolicy) return cache._slotPolicy;
     const cfg = {};
     for (const k of Object.keys(DEFAULTS)) {
-      cfg[k] = k === 'enabled' ? opts.enabled !== false : num(opts[k], DEFAULTS[k]);
+      cfg[k] = k === 'enabled' ? (opts.enabled === undefined ? DEFAULTS.enabled : opts.enabled !== false) : num(opts[k], DEFAULTS[k]);
     }
     const now = typeof opts.now === 'function'
       ? opts.now
@@ -188,6 +188,12 @@
       get activeCount() { return base ? base.activeCount : 0; },
       get holdTimeouts() { return base ? base.holdTimeouts : 0; },
       trackStart(c, job) {
+        // An OOM retry re-queues an issued job without trackEnd; it is no longer in Chrome.
+        if (job && job._slotIssued === true) {
+          job._slotIssued = false;
+          if (devInFlight > 0) devInFlight -= 1;
+          if (job === megaJob) megaJob = null;
+        }
         if (base) base.trackStart(c, job);
         sample();
       },
@@ -197,7 +203,7 @@
           job._slotIssuedMs = now();
           devInFlight += 1;
           job._slotIssuedAt = devInFlight;
-          if (job.isMegaShader && (megaJob === null || megaJob._slotReleasedByWatchdog === true)) { megaJob = job; megaIssuedMs = job._slotIssuedMs; }
+          if (job.isMegaShader && (megaJob === null || megaJob._slotHeld !== true || megaJob._slotReleasedByWatchdog === true)) { megaJob = job; megaIssuedMs = job._slotIssuedMs; }
           sample();
         }
         if (base) base.markIssued(c, job);
@@ -241,7 +247,9 @@
       /** Whether a mega compile may share the slots with other compiles right now. */
       get megaLane() {
         if (!cfg.enabled || deviceLost || now() < cooldownUntilMs) return false;
-        return megaJob === null || megaJob._slotReleasedByWatchdog === true || now() - megaIssuedMs < cfg.megaSoloAfterMs;
+        // Only a mega that still holds its slot can close the lane.
+        if (cache._megaInFlight === 0 || megaJob === null || megaJob._slotHeld !== true) return true;
+        return megaJob._slotReleasedByWatchdog === true || now() - megaIssuedMs < cfg.megaSoloAfterMs;
       },
       /** Readback defer bound for the next compile start (`bound` = the cache's maxDeferStartMs). */
       deferBoundMs(c, bound) {
