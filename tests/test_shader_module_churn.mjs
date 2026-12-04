@@ -118,14 +118,14 @@ test('installIfEnabled is off by default and getStats has no churn field', () =>
   assert.equal(lru.getStats().churn, undefined);
 });
 
-test('worker budget: 64 MiB / 512 modules with >= 8 GiB device memory, else 48 MiB / 384', () => {
-  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 8), 64 * MIB);
-  assert.equal(resolveWorkerMaxLiveModules(undefined, 8), 512);
-  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 4), 48 * MIB);
-  assert.equal(resolveWorkerMaxLiveModules(undefined, 4), 384);
-  assert.equal(resolveWorkerWgslBudgetBytes(null, undefined), 48 * MIB); // no navigator in Node
-  assert.equal(resolveWorkerMaxLiveModules(16, 8), 256); // never below 256
-  assert.equal(resolveWorkerMaxLiveModules(128, 2), 1024);
+test('worker budget: 48 MiB / 1024 modules by default, 24 MiB below 8 GiB device memory', () => {
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 8), 48 * MIB);
+  assert.equal(resolveWorkerMaxLiveModules(undefined, 8), 1024);
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 4), 24 * MIB);
+  assert.equal(resolveWorkerMaxLiveModules(undefined, 4), 1024);
+  assert.equal(resolveWorkerWgslBudgetBytes(null, undefined), 48 * MIB); // unknown memory: default
+  assert.equal(resolveWorkerMaxLiveModules(16, 8), 1024); // never below 1024
+  assert.equal(resolveWorkerMaxLiveModules(96, 2), 1536);
 });
 
 test('resolveWorkerWgslBudgetBytes: explicit MiB wins and is clamped', () => {
