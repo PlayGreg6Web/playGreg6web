@@ -110,6 +110,7 @@
       const gen = cache.generation;
       const delayMs = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
       cache._releaseJobSlot(job);
+      if (cache._watchdog) cache._watchdog.trackEnd(job);
       job.started = false;
       if (typeof cache._log === 'function') {
         cache._log('warn', 'pipeline compile hit transient OOM; scheduling bounded retry', {

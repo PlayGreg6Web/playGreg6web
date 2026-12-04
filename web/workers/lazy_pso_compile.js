@@ -146,12 +146,17 @@
       this._lastLogMs = now;
       this._lastLoggedCompiled = compiled;
       this._lastLoggedQueued = queued;
+      const activeSummary =
+        cache._watchdog && typeof cache._watchdog.formatActiveSummary === 'function'
+          ? cache._watchdog.formatActiveSummary(now)
+          : '';
       logger.log(
         `[pso_compile] mode=${this.enabled ? 'lazy' : 'eager'} slots=${cache._concurrencyLimit}` +
           ` queued=${queued} demandQueued=${demandQueued} inFlight=${cache._inFlight | 0}` +
           ` demandInFlight=${demandInFlight} compiled=${compiled} peakQueued=${s.peakQueued}` +
           ` peakDemandQueued=${s.peakDemandQueued} peakDemandInFlight=${s.peakDemandInFlight}` +
-          ` holds=${s.holds} wakes=${s.wakes}`
+          ` holds=${s.holds} wakes=${s.wakes}` +
+          (activeSummary ? ` active=[${activeSummary}]` : '')
       );
     }
 

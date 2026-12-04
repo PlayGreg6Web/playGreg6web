@@ -1226,6 +1226,11 @@
     } else if (isBrowser) {
       asyncCacheOpts.megaShaderWgslBytes = DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES;
     }
+    if (opts && opts.megaHoldTimeoutMs !== undefined) {
+      asyncCacheOpts.megaHoldTimeoutMs = opts.megaHoldTimeoutMs;
+    } else if (isBrowser) {
+      asyncCacheOpts.megaHoldTimeoutMs = 30000;
+    }
     if (opts && opts.maxConsecutiveRendersBeforeCompute !== undefined) {
       asyncCacheOpts.maxConsecutiveRendersBeforeCompute = opts.maxConsecutiveRendersBeforeCompute;
     } else if (isBrowser) {

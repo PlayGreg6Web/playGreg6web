@@ -25,11 +25,14 @@
   'use strict';
 
 let oomRetryMod = (globalScope && globalScope.PlayGta6AsyncPipelineOomRetry) || null;
-if (!oomRetryMod && typeof importScripts === 'function') {
-  try { importScripts('./async_pipeline_oom_retry.js'); oomRetryMod = globalScope.PlayGta6AsyncPipelineOomRetry || null; } catch {}
+let watchdogMod = (globalScope && globalScope.PlayGta6AsyncPipelineWatchdog) || null;
+if (typeof importScripts === 'function') {
+  if (!oomRetryMod) { try { importScripts('./async_pipeline_oom_retry.js'); oomRetryMod = globalScope.PlayGta6AsyncPipelineOomRetry || null; } catch {} }
+  if (!watchdogMod) { try { importScripts('./async_pipeline_watchdog.js'); watchdogMod = globalScope.PlayGta6AsyncPipelineWatchdog || null; } catch {} }
 }
-if (!oomRetryMod && typeof require === 'function' && typeof module !== 'undefined' && module.exports) {
-  try { oomRetryMod = require('./async_pipeline_oom_retry.js'); } catch {}
+if (typeof require === 'function' && typeof module !== 'undefined' && module.exports) {
+  if (!oomRetryMod) { try { oomRetryMod = require('./async_pipeline_oom_retry.js'); } catch {} }
+  if (!watchdogMod) { try { watchdogMod = require('./async_pipeline_watchdog.js'); } catch {} }
 }
 const FALLBACK_OOM_RE = /\bE_OUTOFMEMORY\b|0x8007000e|\bout\s+of\s+(?:video\s+|gpu\s+)?memory\b|\bGPUOutOfMemoryError\b/i;
 function isOutOfMemoryError(err) {
@@ -854,6 +857,7 @@ class AsyncPipelineCache {
     maxOomRetries,
     oomRetryDelayMs,
     maxOomRetryDelayMs,
+    megaHoldTimeoutMs,
     maxDedupeEntries,
     maxCompletedDedupeEntries,
     maxCachedPipelines,
@@ -907,11 +911,10 @@ class AsyncPipelineCache {
       ? clearTimeoutFn
       : (typeof clearTimeout === 'function' ? clearTimeout : null);
     this._oomRetry = oomRetryMod && typeof oomRetryMod.createController === 'function'
-      ? oomRetryMod.createController(
-          { maxOomRetries, oomRetryDelayMs, maxOomRetryDelayMs },
-          this._setTimeoutFn,
-          this._clearTimeoutFn
-        )
+      ? oomRetryMod.createController({ maxOomRetries, oomRetryDelayMs, maxOomRetryDelayMs }, this._setTimeoutFn, this._clearTimeoutFn)
+      : null;
+    this._watchdog = watchdogMod && typeof watchdogMod.createWatchdog === 'function'
+      ? watchdogMod.createWatchdog({ megaHoldTimeoutMs }, this._setTimeoutFn, this._clearTimeoutFn, () => this._now())
       : null;
     this.coalesceByDescriptor = coalesceByDescriptor === true;
     this.stallThresholdMs = normalizeStallThresholdMs(stallThresholdMs);
@@ -1530,6 +1533,7 @@ class AsyncPipelineCache {
     this._speculativeInFlight = 0;
     this._clearPumpTimer();
     if (this._oomRetry) this._oomRetry.reset();
+    if (this._watchdog) this._watchdog.reset();
     this.device = newDevice;
     for (const job of jobsToFinish) {
       this._finishJobLifecycle(job);
@@ -2583,6 +2587,7 @@ class AsyncPipelineCache {
 
   _finishJobLifecycle(job) {
     if (!job || job._lifecycleFinished) return;
+    if (this._watchdog) this._watchdog.trackEnd(job);
     job._lifecycleFinished = true;
     job._countedMegaInFlight = false;
     job._countedSpeculativeInFlight = false;
@@ -2719,6 +2724,8 @@ class AsyncPipelineCache {
       }
       if (startRes && typeof startRes.then === 'function') {
         this._inFlight += 1;
+        job._slotHeld = true;
+        if (this._watchdog) this._watchdog.trackStart(this, job);
         this._nowStats.startedAsync += 1;
         startRes.then(
           (resolved) => this._continueStartedJob(job, resolved),
@@ -2936,6 +2943,7 @@ class AsyncPipelineCache {
           this._maxQueueWaitMs = queueWaitMs;
         }
         this._inFlight += 1;
+        job._slotHeld = true;
         if (!isDemandJob(job)) {
           job._countedSpeculativeInFlight = true;
           this._speculativeInFlight += 1;
@@ -2945,6 +2953,7 @@ class AsyncPipelineCache {
           this._megaInFlight += 1;
           this._megaShaderCompiles += 1;
         }
+        if (this._watchdog) this._watchdog.trackStart(this, job);
         if (this._inFlight > this._peakInFlightCompiles) {
           this._peakInFlightCompiles = this._inFlight;
         }
@@ -3023,7 +3032,8 @@ class AsyncPipelineCache {
   }
 
   _releaseJobSlot(job) {
-    if (job.generation !== this.generation) return;
+    if (job.generation !== this.generation || !job._slotHeld) return;
+    job._slotHeld = false;
     if (this._inFlight > 0) this._inFlight -= 1;
     if (job._countedMegaInFlight) {
       job._countedMegaInFlight = false;
@@ -3095,11 +3105,11 @@ class AsyncPipelineCache {
       const megaLimit = this._megaThresholdForKind(job.kind);
       if (!job._countedMegaInFlight && megaLimit !== Infinity && described.wgslBytes >= megaLimit) {
         job.isMegaShader = true;
-        job._countedMegaInFlight = true;
-        this._megaInFlight += 1;
+        if (job._slotHeld) { job._countedMegaInFlight = true; this._megaInFlight += 1; }
         this._megaShaderCompiles += 1;
       }
     }
+    if (this._watchdog) this._watchdog.markIssued(this, job);
     const method = DEVICE_METHODS[job.kind].async;
     let promise;
     if (!device || typeof device[method] !== 'function') {

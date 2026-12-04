@@ -953,6 +953,7 @@ test('Classic Web Worker VM + Node CJS dual compatibility and zero unhandled rej
   assert.deepEqual(addedGlobals, [
     'PlayGta6AsyncPipelineCache',
     'PlayGta6AsyncPipelineOomRetry',
+    'PlayGta6AsyncPipelineWatchdog',
     'PlayGta6CompileConcurrencyGate',
     'PlayGta6PipelineKeyCodec',
     'globalThis',
