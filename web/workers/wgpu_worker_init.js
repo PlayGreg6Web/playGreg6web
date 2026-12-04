@@ -55,7 +55,7 @@
   } = presentSurfaceMod;
   const { ensureRtBvhPreludeLoaded } = fallbackShadersMod;
   const {
-    MAX_DEVICE_RECOVERY_ATTEMPTS = 3,
+    MAX_DEVICE_RECOVERY_ATTEMPTS = 5,
     DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS = 1000,
     sanitizeGpuErrorDetail,
     sanitizeGpuAdapterInfo,
@@ -880,7 +880,7 @@
         hasSubgroups,
         subgroupMinSize,
         subgroupMaxSize,
-      } = await requestNegotiatedDevice(adapter);
+      } = await requestNegotiatedDevice(adapter, resolveSiblingModule('PlayGta6GpuPassTimestamps', './gpu_pass_timestamps.js')?.requiredFeaturesFor(initPayload.gpuPassTime ?? options.gpuPassTime)); // #2419 opt-in pass timestamps
       if (pipelineWarm) pipelineWarm.attach(device, initPayload);
       const format = navigator.gpu.getPreferredCanvasFormat();
       const ctx = state.canvas.getContext('webgpu');
@@ -1428,7 +1428,7 @@
       bindProcessorPrewarmBridge(state.processor, initPayload);
       installPacketExtensions(state.processor);
       resolveSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js')?.installIfEnabled(device, state.processor, initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs); // #2419 opt-in submit breadcrumbs
-      resolveSiblingModule('PlayGta6GpuSubmitCap', './gpu_submit_cap.js')?.installIfEnabled(state.processor, initPayload.submitCap ?? options.submitCap); resolveSiblingModule('PlayGta6ShaderModuleChurn', './shader_module_churn.js')?.installIfEnabled(device, state.processor, initPayload.shaderChurn ?? options.shaderChurn); // #2419 opt-in smaller submits; opt-in shader-module churn counters
+      resolveSiblingModule('PlayGta6GpuSubmitCap', './gpu_submit_cap.js')?.installIfEnabled(state.processor, initPayload.submitCap ?? options.submitCap); resolveSiblingModule('PlayGta6ShaderModuleChurn', './shader_module_churn.js')?.installIfEnabled(device, state.processor, initPayload.shaderChurn ?? options.shaderChurn); resolveSiblingModule('PlayGta6GpuPassTimestamps', './gpu_pass_timestamps.js')?.installIfEnabled(device, state.processor, initPayload.gpuPassTime ?? options.gpuPassTime); // #2419 opt-in smaller submits; shader-module churn counters; per-pass GPU timestamps
       if (initPayload.computeNoSkip ?? options.computeNoSkip) state.processor._computeNoSkip = true; // #2419 opt-in: build pending compute pipelines synchronously instead of skipping dispatches
       if (initPayload.bgTrace ?? options.bgTrace) resolveSiblingModule('PlayGta6BindGroupLifecycleTrace', './bind_group_lifecycle_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in bind-group id lifecycle trace
       if (initPayload.rbTrace ?? options.rbTrace) resolveSiblingModule('PlayGta6ReadbackStallTrace', './readback_stall_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in read-back / drain stall trace
