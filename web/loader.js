@@ -1752,6 +1752,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (typeof msg.shaderModuleMb === 'number') gpuInit.shaderModuleMb = msg.shaderModuleMb; // #2419 (?shaderModuleMb=N)
     if (typeof msg.drainSliceMs === 'number') gpuInit.drainSliceMs = msg.drainSliceMs;
     if (msg.computeNoSkip === true) gpuInit.computeNoSkip = true; // #2419 opt-in (?computeNoSkip=1)
+    if (msg.layoutDedupe === true) gpuInit.layoutDedupe = true; // #2419 opt-in (?layoutDedupe=1)
   }
   return gpuInit;
 }

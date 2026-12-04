@@ -9490,6 +9490,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "[gpu_call_slow] line per WebGPU call over 250 ms and a per-second [gpu_call] histogram (#2419)",
     )
     p.add_argument(
+        "--layout-dedupe",
+        action="store_true",
+        help="opt-in: one GPUPipelineLayout per bind-group-layout structure instead of per guest pipeline "
+        "layout (?layoutDedupe=1, web/workers/pipeline_layout_dedupe.js) (#2419)",
+    )
+    p.add_argument(
         "--submit-cap",
         type=int,
         default=None,
@@ -9705,6 +9711,8 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("rbTrace", "1")]
     if args.gpu_call_timing:
         pipeline_warm_query = [*pipeline_warm_query, ("gpuCallTiming", "1")]
+    if args.layout_dedupe:
+        pipeline_warm_query = [*pipeline_warm_query, ("layoutDedupe", "1")]
     if args.submit_cap is not None:
         if not 1 <= args.submit_cap <= 64:
             raise RunnerError("--submit-cap must be 1..64")

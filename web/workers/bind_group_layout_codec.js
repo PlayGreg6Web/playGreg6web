@@ -57,6 +57,11 @@
     );
   }
 
+  const layoutDedupe = resolveSiblingModule(
+    'PlayGta6PipelineLayoutDedupe',
+    './pipeline_layout_dedupe.js'
+  );
+
   const fallbackRes = resolveSiblingModule(
     'PlayGta6BindGroupFallbackResources',
     './bind_group_fallback_resources.js'
@@ -1106,6 +1111,7 @@
         );
       }
       const bindGroupLayouts = [];
+      const groupRecords = new Array(effectiveGroupCount);
       const groupBglIds = new Array(effectiveGroupCount);
       let requiredGroupsMask = 0;
       let group0Record = null;
@@ -1129,6 +1135,7 @@
           return false;
         }
         groupBglIds[g] = bglId;
+        groupRecords[g] = record;
         if (
           g < 31 &&
           record &&
@@ -1204,7 +1211,10 @@
         return true;
       }
       try {
-        layout = handler.device.createPipelineLayout({ bindGroupLayouts });
+        // #2419: ?layoutDedupe=1 shares one GPUPipelineLayout per structure (pipeline_layout_dedupe.js).
+        layout = layoutDedupe
+          ? layoutDedupe.getOrCreatePipelineLayout(handler, groupRecords, bindGroupLayouts)
+          : handler.device.createPipelineLayout({ bindGroupLayouts });
       } catch (err) {
         handler._packetError = `pipeline layout ${id}: ${String(
           err && err.message ? err.message : err
