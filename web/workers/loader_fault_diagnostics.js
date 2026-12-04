@@ -93,6 +93,19 @@
     'dynamicOffsetClamps',
     'remappedBindGroupEvictions',
   ]);
+  const MAX_NON_INTEGER_SLOTS = 16384;
+  const ZERO_HASH_HEX = '0x0000000000000000';
+  const NON_INTEGER_SLOT_WGPK_PREFIX_RE = /^wgpk:(?:(?:vertex|fragment|compute):)?/i;
+  const NON_INTEGER_SLOT_FORMAT_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+  const NON_INTEGER_SLOT_STAGE_MAP = Object.freeze({
+    vertex: 'vertex',
+    vs: 'vertex',
+    fragment: 'fragment',
+    fs: 'fragment',
+    ps: 'fragment',
+    compute: 'compute',
+    cs: 'compute',
+  });
   const GPU_TELEMETRY_MESSAGE_TYPES = new Set([
     'gpu-stats',
     'gpu-telemetry',
@@ -825,7 +838,73 @@
     };
   }
 
-  // Returns a numeric-only copy of a renderStateStats object, or null when absent/invalid.
+  function sanitizeSampleTypeHintsConflictSummary(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    return {
+      nonIntegerCount: toNonNegativeInt(raw.nonIntegerCount, 0),
+      demotedCount: toNonNegativeInt(raw.demotedCount, 0),
+      blockedCount: toNonNegativeInt(raw.blockedCount, 0),
+      maxNonIntegerSlots: toNonNegativeInt(raw.maxNonIntegerSlots, 0),
+      truncated: Boolean(raw.truncated),
+    };
+  }
+
+  function sanitizeNonIntegerSlots(rawSlots) {
+    if (!Array.isArray(rawSlots) || rawSlots.length === 0) return null;
+    const out = [];
+    for (let i = 0; i < rawSlots.length && out.length < MAX_NON_INTEGER_SLOTS; i += 1) {
+      const entry = rawSlots[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const rawHash =
+        typeof entry.hash === 'string'
+          ? entry.hash.trim().replace(NON_INTEGER_SLOT_WGPK_PREFIX_RE, '')
+          : entry.hash;
+      const hash = normalizeShaderHashHex(rawHash);
+      if (hash === null || hash === ZERO_HASH_HEX) continue;
+      let stage = '';
+      if (entry.stage === 0) {
+        stage = 'vertex';
+      } else if (entry.stage === 1) {
+        stage = 'fragment';
+      } else if (entry.stage === 2) {
+        stage = 'compute';
+      } else if (entry.stage !== undefined && entry.stage !== null && entry.stage !== '') {
+        if (typeof entry.stage !== 'string') continue;
+        const normStage = entry.stage.trim().toLowerCase();
+        if (normStage.length > 0) {
+          if (!Object.prototype.hasOwnProperty.call(NON_INTEGER_SLOT_STAGE_MAP, normStage)) {
+            continue;
+          }
+          stage = NON_INTEGER_SLOT_STAGE_MAP[normStage];
+        }
+      }
+      const group = entry.group;
+      const binding = entry.binding;
+      if (
+        typeof group !== 'number' ||
+        !Number.isInteger(group) ||
+        group < 0 ||
+        group > 0xffffffff ||
+        typeof binding !== 'number' ||
+        !Number.isInteger(binding) ||
+        binding < 0 ||
+        binding > 0xffffffff
+      ) {
+        continue;
+      }
+      let format = '';
+      if (typeof entry.format === 'string') {
+        const normFmt = entry.format.trim().toLowerCase();
+        if (normFmt.length > 0 && normFmt !== 'undefined' && NON_INTEGER_SLOT_FORMAT_RE.test(normFmt)) {
+          format = normFmt;
+        }
+      }
+      out.push({ hash, stage, group, binding, format });
+    }
+    return out.length > 0 ? out : null;
+  }
+
+  // Returns a sanitized copy of a renderStateStats object, or null when absent/invalid.
   function sanitizeRenderStateStats(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return null;
@@ -841,6 +920,14 @@
       if (raw[key] !== undefined && raw[key] !== null) {
         out[key] = toNonNegativeInt(raw[key], 0);
       }
+    }
+    const conflictSummary = sanitizeSampleTypeHintsConflictSummary(raw.sampleTypeHintsConflictSummary);
+    if (conflictSummary !== null) {
+      out.sampleTypeHintsConflictSummary = conflictSummary;
+    }
+    const nonIntegerSlots = sanitizeNonIntegerSlots(raw.nonIntegerSlots);
+    if (nonIntegerSlots !== null) {
+      out.nonIntegerSlots = nonIntegerSlots;
     }
     return out;
   }

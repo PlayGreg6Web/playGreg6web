@@ -7584,82 +7584,12 @@ def run_browser_session(
 # Report synthesis (playgta6-boot-report v2) & digest
 # ---------------------------------------------------------------------------
 
-SAMPLE_TYPE_HINTS_FILENAME = "sample_type_hints.json"
-SAMPLE_TYPE_HINTS_MAX = 4096
-_SAMPLE_TYPE_HINTS_STAGES = frozenset(("vertex", "fragment", "compute"))
-_SAMPLE_TYPE_HINTS_TYPES = frozenset(("uint", "sint"))
-
-
-def _normalize_sample_type_hints(raw_hints: Any) -> list[dict[str, Any]]:
-    """Validate, deduplicate, and bound browser-recorded sample-type hints (#663, #2419)."""
-    if not isinstance(raw_hints, list) or not raw_hints:
-        return []
-    out: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, int, int]] = set()
-    for item in raw_hints:
-        if len(out) >= SAMPLE_TYPE_HINTS_MAX:
-            break
-        if not isinstance(item, Mapping):
-            continue
-        raw_hash = item.get("hash")
-        if not isinstance(raw_hash, str):
-            continue
-        hex_part = raw_hash.strip()
-        if hex_part.startswith(("0x", "0X")):
-            hex_part = hex_part[2:]
-        if not (1 <= len(hex_part) <= 16):
-            continue
-        try:
-            hash_int = int(hex_part, 16)
-        except ValueError:
-            continue
-        if hash_int <= 0:
-            continue
-        norm_hash = f"0x{hash_int:016x}"
-
-        stage = item.get("stage")
-        if not isinstance(stage, str) or stage not in _SAMPLE_TYPE_HINTS_STAGES:
-            continue
-        group = item.get("group")
-        binding = item.get("binding")
-        if (
-            not isinstance(group, int)
-            or isinstance(group, bool)
-            or not (0 <= group < 2**32)
-            or not isinstance(binding, int)
-            or isinstance(binding, bool)
-            or not (0 <= binding < 2**32)
-        ):
-            continue
-        sample_type = item.get("sample_type")
-        if not isinstance(sample_type, str) or sample_type not in _SAMPLE_TYPE_HINTS_TYPES:
-            continue
-        raw_fmt = item.get("format", "")
-        fmt = raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""
-
-        key = (norm_hash, stage, group, binding)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(
-            {
-                "hash": norm_hash,
-                "stage": stage,
-                "group": group,
-                "binding": binding,
-                "sample_type": sample_type,
-                "format": fmt,
-            }
-        )
-    return out
-
-
-def format_sample_type_hints_json(hints: Sequence[Mapping[str, Any]]) -> str:
-    """Serialize hints in the exact `pack-rdna2 --sample-type-hints` / native layout."""
-    if not hints:
-        return '{"version": 1, "hints": []}\n'
-    rows = ",\n".join("  " + json.dumps(dict(h)) for h in hints)
-    return '{"version": 1, "hints": [\n' + rows + "\n]}\n"
+SAMPLE_TYPE_HINTS_FILENAME = browser_boot_diagnostics.SAMPLE_TYPE_HINTS_FILENAME
+SAMPLE_TYPE_HINTS_MAX = browser_boot_diagnostics.SAMPLE_TYPE_HINTS_MAX
+NON_INTEGER_SLOTS_MAX = browser_boot_diagnostics.NON_INTEGER_SLOTS_MAX
+_normalize_sample_type_hints = browser_boot_diagnostics.normalize_sample_type_hints
+_normalize_non_integer_slots = browser_boot_diagnostics.normalize_non_integer_slots
+format_sample_type_hints_json = browser_boot_diagnostics.format_sample_type_hints_json
 
 
 def write_sample_type_hints_from_report(
@@ -7668,25 +7598,34 @@ def write_sample_type_hints_from_report(
     *,
     write_file: bool = True,
 ) -> Path | None:
-    """Extract `render_state.sampleTypeHints` to `<run_dir>/sample_type_hints.json` and strip the raw array."""
+    """Extract `render_state.sampleTypeHints` (and `nonIntegerSlots`) to `<run_dir>/sample_type_hints.json`."""
     if not isinstance(report, dict):
         return None
     render_state = report.get("render_state")
     if not isinstance(render_state, dict):
         return None
     raw_hints = render_state.pop("sampleTypeHints", None)
-    if raw_hints is None:
+    raw_non_int = render_state.get("nonIntegerSlots")
+    if raw_non_int is None:
+        raw_non_int = render_state.get("non_integer_slots")
+    if raw_hints is None and raw_non_int is None:
         return None
     hints = _normalize_sample_type_hints(raw_hints)
-    if not hints:
-        if "sampleTypeHintsCount" not in render_state:
-            render_state["sampleTypeHintsCount"] = 0
+    non_int_slots = _normalize_non_integer_slots(raw_non_int)
+    if hints:
+        render_state["sampleTypeHintsCount"] = len(hints)
+    elif "sampleTypeHintsCount" not in render_state:
+        render_state["sampleTypeHintsCount"] = 0
+    if non_int_slots:
+        render_state["nonIntegerSlots"] = non_int_slots
+    elif "nonIntegerSlots" in render_state:
+        render_state.pop("nonIntegerSlots", None)
+    if not hints and not non_int_slots:
         return None
-    render_state["sampleTypeHintsCount"] = len(hints)
     if not write_file:
         return None
     out_path = Path(run_dir) / SAMPLE_TYPE_HINTS_FILENAME
-    out_path.write_text(format_sample_type_hints_json(hints), encoding="utf-8")
+    out_path.write_text(format_sample_type_hints_json(hints, non_int_slots), encoding="utf-8")
     return out_path
 
 

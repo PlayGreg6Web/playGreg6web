@@ -34,6 +34,10 @@
   const MAX_SEEN_REMAP_WARNING_KEYS = 256;
   const MAX_WARNINGS = 32;
   const MAX_WARNING_LENGTH = 240;
+  const MAX_NON_INTEGER_SLOTS = 16384;
+  const ZERO_STAGE_HASH_HEX = '0x0000000000000000';
+  const NON_INT_SLOT_HASH_RE = /^(?:wgpk:(?:(?:vertex|fragment|compute):)?)?(?:0[xX])?([0-9a-fA-F]{1,16})$/;
+  const NON_INT_SLOT_FORMAT_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
   const FULL_RENDER_STATE_INT_KEYS = Object.freeze([
     'computeDispatchCount',
@@ -142,6 +146,84 @@
     return s;
   }
 
+  function normalizeNonIntegerSlotHash(value) {
+    if (typeof value === 'string') {
+      const m = NON_INT_SLOT_HASH_RE.exec(value.trim());
+      if (!m) return null;
+      const full = `0x${m[1].toLowerCase().padStart(16, '0')}`;
+      return full === ZERO_STAGE_HASH_HEX ? null : full;
+    }
+    if (typeof value === 'bigint') {
+      if (value <= 0n || value > 0xffffffffffffffffn) return null;
+      return `0x${value.toString(16).padStart(16, '0')}`;
+    }
+    if (typeof value === 'number') {
+      if (!Number.isSafeInteger(value) || value <= 0) return null;
+      return `0x${value.toString(16).padStart(16, '0')}`;
+    }
+    return null;
+  }
+
+  function normalizeNonIntegerSlotStage(stage) {
+    if (stage === undefined || stage === null || stage === '') return '';
+    if (stage === 0) return 'vertex';
+    if (stage === 1) return 'fragment';
+    if (stage === 2) return 'compute';
+    if (typeof stage !== 'string') return null;
+    const key = stage.trim().toLowerCase();
+    if (key.length === 0) return '';
+    return Object.prototype.hasOwnProperty.call(OVER_LIMIT_STAGE_MAP, key)
+      ? OVER_LIMIT_STAGE_MAP[key]
+      : null;
+  }
+
+  function sanitizeSampleTypeHintsConflictSummary(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    return {
+      nonIntegerCount: toNonNegInt(raw.nonIntegerCount, 0),
+      demotedCount: toNonNegInt(raw.demotedCount, 0),
+      blockedCount: toNonNegInt(raw.blockedCount, 0),
+      maxNonIntegerSlots: toNonNegInt(raw.maxNonIntegerSlots, 0),
+      truncated: Boolean(raw.truncated),
+    };
+  }
+
+  function sanitizeNonIntegerSlots(rawSlots) {
+    if (!Array.isArray(rawSlots) || rawSlots.length === 0) return null;
+    const out = [];
+    for (let i = 0; i < rawSlots.length && out.length < MAX_NON_INTEGER_SLOTS; i += 1) {
+      const entry = rawSlots[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const hash = normalizeNonIntegerSlotHash(entry.hash);
+      if (!hash) continue;
+      const stage = normalizeNonIntegerSlotStage(entry.stage);
+      if (stage === null) continue;
+      const group = entry.group;
+      const binding = entry.binding;
+      if (
+        typeof group !== 'number' ||
+        !Number.isInteger(group) ||
+        group < 0 ||
+        group > 0xffffffff ||
+        typeof binding !== 'number' ||
+        !Number.isInteger(binding) ||
+        binding < 0 ||
+        binding > 0xffffffff
+      ) {
+        continue;
+      }
+      let format = '';
+      if (typeof entry.format === 'string') {
+        const norm = entry.format.trim().toLowerCase();
+        if (norm.length > 0 && norm !== 'undefined' && NON_INT_SLOT_FORMAT_RE.test(norm)) {
+          format = norm;
+        }
+      }
+      out.push({ hash, stage, group, binding, format });
+    }
+    return out.length > 0 ? out : null;
+  }
+
   function extractFullRenderStateStats(renderStateTelemetry) {
     const src =
       renderStateTelemetry && typeof renderStateTelemetry === 'object' ? renderStateTelemetry : null;
@@ -157,6 +239,16 @@
         if (/^[a-z0-9_]{1,48}$/.test(k)) outReasons[k] = toNonNegInt(reasons[k], 0);
       }
       out.bindGroupValidationFallbackReasons = outReasons;
+    }
+    const conflictSummary = sanitizeSampleTypeHintsConflictSummary(
+      src && src.sampleTypeHintsConflictSummary
+    );
+    if (conflictSummary !== null) {
+      out.sampleTypeHintsConflictSummary = conflictSummary;
+    }
+    const nonIntegerSlots = sanitizeNonIntegerSlots(src && src.nonIntegerSlots);
+    if (nonIntegerSlots !== null) {
+      out.nonIntegerSlots = nonIntegerSlots;
     }
     const rawWarnings = src && Array.isArray(src.warnings) ? src.warnings : null;
     if (rawWarnings && rawWarnings.length > 0) {
@@ -1175,6 +1267,7 @@
   const exportedApi = Object.freeze({
     FULL_RENDER_STATE_INT_KEYS,
     MAX_LAYOUT_OVER_LIMIT_ROWS,
+    MAX_NON_INTEGER_SLOTS,
     WgpuDiagnosticsTracker,
     extractFullRenderStateStats,
     parseOverLimitReason,

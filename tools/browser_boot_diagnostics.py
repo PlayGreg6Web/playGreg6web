@@ -12,6 +12,7 @@ are handled gracefully without raising.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -2490,3 +2491,99 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
     if not body:
         return []
     return ["runtime_diagnostics:", *body]
+
+
+SAMPLE_TYPE_HINTS_FILENAME = "sample_type_hints.json"
+SAMPLE_TYPE_HINTS_MAX = 4096
+NON_INTEGER_SLOTS_MAX = 16384
+_SAMPLE_TYPE_HINTS_STAGES = frozenset(("vertex", "fragment", "compute"))
+_SAMPLE_TYPE_HINTS_STAGE_ALIASES = {"vs": "vertex", "fs": "fragment", "ps": "fragment", "cs": "compute"}
+_SAMPLE_TYPE_HINTS_TYPES = frozenset(("uint", "sint"))
+_WGPK_HASH_PREFIX_RE = re.compile(r"^wgpk:(?:(?:vertex|fragment|compute):)?", re.IGNORECASE)
+_NON_INT_SLOT_FORMAT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def _parse_sample_type_slot_key(item: Any, *, allow_empty_stage: bool = False) -> tuple[str, str, int, int] | None:
+    if not isinstance(item, Mapping):
+        return None
+    raw_hash = item.get("hash")
+    if not isinstance(raw_hash, str):
+        return None
+    hex_part = _WGPK_HASH_PREFIX_RE.sub("", raw_hash.strip())
+    if hex_part.startswith(("0x", "0X")):
+        hex_part = hex_part[2:]
+    if not (1 <= len(hex_part) <= 16):
+        return None
+    try:
+        hash_int = int(hex_part, 16)
+    except ValueError:
+        return None
+    if hash_int <= 0:
+        return None
+    stage = item.get("stage", "" if allow_empty_stage else None)
+    if isinstance(stage, str):
+        stage = _SAMPLE_TYPE_HINTS_STAGE_ALIASES.get(stage.strip().lower(), stage.strip().lower())
+    if not (allow_empty_stage and stage == "") and (not isinstance(stage, str) or stage not in _SAMPLE_TYPE_HINTS_STAGES):
+        return None
+    group, binding = item.get("group"), item.get("binding")
+    if (not isinstance(group, int) or isinstance(group, bool) or not (0 <= group < 2**32)
+            or not isinstance(binding, int) or isinstance(binding, bool) or not (0 <= binding < 2**32)):
+        return None
+    return (f"0x{hash_int:016x}", stage, group, binding)
+
+
+def normalize_sample_type_hints(raw_hints: Any) -> list[dict[str, Any]]:
+    """Validate, deduplicate, and bound browser-recorded sample-type hints (#663, #2419)."""
+    if not isinstance(raw_hints, list) or not raw_hints:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int, int]] = set()
+    for item in raw_hints:
+        if len(out) >= SAMPLE_TYPE_HINTS_MAX:
+            break
+        key = _parse_sample_type_slot_key(item, allow_empty_stage=False)
+        sample_type = item.get("sample_type") if key is not None else None
+        if key is None or key in seen or not isinstance(sample_type, str) or sample_type not in _SAMPLE_TYPE_HINTS_TYPES:
+            continue
+        raw_fmt = item.get("format", "")
+        fmt = raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""
+        seen.add(key)
+        out.append({"hash": key[0], "stage": key[1], "group": key[2], "binding": key[3], "sample_type": sample_type, "format": fmt})
+    return out
+
+
+def normalize_non_integer_slots(raw_slots: Any) -> list[dict[str, Any]]:
+    """Validate, deduplicate, and bound browser-recorded non-integer texture slots."""
+    if not isinstance(raw_slots, list) or not raw_slots:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int, int]] = set()
+    for item in raw_slots:
+        if len(out) >= NON_INTEGER_SLOTS_MAX:
+            break
+        key = _parse_sample_type_slot_key(item, allow_empty_stage=True)
+        if key is None or key in seen:
+            continue
+        raw_fmt = item.get("format", "")
+        fmt = raw_fmt.strip().lower() if isinstance(raw_fmt, str) else ""
+        if fmt == "undefined" or (fmt and not _NON_INT_SLOT_FORMAT_RE.match(fmt)):
+            fmt = ""
+        if fmt and not fmt.startswith("depth") and (fmt == "stencil8" or fmt.endswith(("uint", "sint"))):
+            continue
+        seen.add(key)
+        out.append({"hash": key[0], "stage": key[1], "group": key[2], "binding": key[3], "format": fmt})
+    return out
+
+
+def format_sample_type_hints_json(
+    hints: Sequence[Mapping[str, Any]],
+    non_integer_slots: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Serialize hints (and optional nonIntegerSlots) in the exact `pack-rdna2 --sample-type-hints` / native layout."""
+    if not hints and not non_integer_slots:
+        return '{"version": 1, "hints": []}\n'
+    hints_part = "[\n" + ",\n".join("  " + json.dumps(dict(h)) for h in hints) + "\n]" if hints else "[]"
+    if non_integer_slots:
+        ni_part = ",\n".join("  " + json.dumps(dict(s)) for s in non_integer_slots)
+        return f'{{"version": 1, "hints": {hints_part}, "nonIntegerSlots": [\n{ni_part}\n]}}\n'
+    return f'{{"version": 1, "hints": {hints_part}}}\n'
