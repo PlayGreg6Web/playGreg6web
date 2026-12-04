@@ -234,19 +234,19 @@ test('Orch-20 _reloadStaleIndex prioritizes TOC reload ahead of queued shader fe
   assert.equal(wgslB, SHADER_B_WGSL);
   assert.equal(wgslC, SHADER_C_WGSL);
 
-  // Verify the priority TOC reload (bytes=0-...) jumped ahead of queued B in _rangeFetchWaiters!
+  // Verify the priority TOC reload (bytes=0-...) jumped ahead of queued C in _rangeFetchWaiters!
   // fetchOrder[0] = initial TOC load
-  // fetchOrder[1] = A's stale fetch (releases slot to C before A checks ETag)
-  // fetchOrder[2] = C's stale fetch (compute: #2419 ahead lane, queued before B; in flight while
-  //                 A enqueues the priority TOC reload ahead of B)
-  // fetchOrder[3] = priority TOC reload bytes=0-65535 (BEFORE B!)
+  // fetchOrder[1] = A's stale fetch (releases slot to B before A checks ETag)
+  // fetchOrder[2] = B's stale fetch (fragment: graphics ahead lane, queued before C; in flight while
+  //                 A enqueues the priority TOC reload ahead of C)
+  // fetchOrder[3] = priority TOC reload bytes=0-65535 (BEFORE C!)
   const reloadIdx = fetchOrder.findIndex((r, idx) => idx > 0 && r && r.startsWith('bytes=0-'));
   const cEntryV1 = pack._entryList;
   assert.ok(reloadIdx > 0, `expected stale TOC reload in fetchOrder=${JSON.stringify(fetchOrder)}`);
-  const firstStaleBIdx = fetchOrder.findIndex((r) => r === 'bytes=164-235');
+  const firstStaleCIdx = fetchOrder.findIndex((r) => r === 'bytes=236-275');
   assert.ok(
-    firstStaleBIdx === -1 || reloadIdx < firstStaleBIdx,
-    `expected priority TOC reload (idx=${reloadIdx}) to run before queued shader B (idx=${firstStaleBIdx}); fetchOrder=${JSON.stringify(fetchOrder)}`
+    firstStaleCIdx === -1 || reloadIdx < firstStaleCIdx,
+    `expected priority TOC reload (idx=${reloadIdx}) to run before queued shader C (idx=${firstStaleCIdx}); fetchOrder=${JSON.stringify(fetchOrder)}`
   );
   assert.ok(cEntryV1.length === 3);
 });

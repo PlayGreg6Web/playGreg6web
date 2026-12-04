@@ -108,7 +108,7 @@ test('#2419 slot waiters are recorded when the range semaphore is full', async (
   assert.equal(s.slotWait.count, 3);
 });
 
-test('#2419 compute-stage payload fetches queue FIFO ahead of graphics fetches in the range semaphore', async () => {
+test('#2419 graphics-stage payload fetches queue ahead of compute fetches and coalesce adjacent waiters in the range semaphore', async () => {
   const entries = [
     { hash: 0xa1n, stage: 'vertex', wgsl: '@vertex fn v() -> @builtin(position) vec4<f32> { return vec4<f32>(); }' },
     { hash: 0xa2n, stage: 'fragment', wgsl: '@fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(); }' },
@@ -129,15 +129,19 @@ test('#2419 compute-stage payload fetches queue FIFO ahead of graphics fetches i
   };
   const before = requests.length;
   gate.armed = true;
-  // First graphics fetch takes the only slot; the rest queue: graphics, compute, graphics, compute, compute.
-  const order = [0xa1n, 0xa2n, SHADERS[0].hash, 0xa3n, SHADERS[1].hash, SHADERS[2].hash];
+  // First compute fetch takes the only slot; queued in mixed order: compute, vertex, compute, fragment, vertex.
+  // Graphics (VS/FS) must jump ahead of queued compute and coalesce their adjacent byte span into 1 Range request.
+  const order = [SHADERS[0].hash, SHADERS[1].hash, 0xa1n, SHADERS[2].hash, 0xa2n, 0xa3n];
   const pending = order.map((h) => pack.getWgslAsync(h));
   await new Promise((r) => setTimeout(r, 0));
   release();
   const results = await Promise.all(pending);
   assert.deepEqual(results, order.map((h) => entries.find((e) => e.hash === h).wgsl));
   const issued = requests.slice(before).map((r) => r.range);
-  const expected = [0xa1n, SHADERS[0].hash, SHADERS[1].hash, SHADERS[2].hash, 0xa2n, 0xa3n].map(rangeOf);
+  const gStart = pack.entries.get(0xa1n).offset;
+  const gEndEntry = pack.entries.get(0xa3n);
+  const coalescedGfxRange = `bytes=${gStart}-${gEndEntry.offset + gEndEntry.length - 1}`;
+  const expected = [rangeOf(SHADERS[0].hash), coalescedGfxRange, rangeOf(SHADERS[1].hash), rangeOf(SHADERS[2].hash)];
   assert.deepEqual(issued, expected);
 });
 

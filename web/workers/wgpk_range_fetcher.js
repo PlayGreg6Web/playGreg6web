@@ -22,15 +22,15 @@
     return;
   }
 
-  function resolveBinaryFormatModule() {
-    if (root && typeof root === 'object' && root.PlayGta6WgpkBinaryFormat) {
-      return root.PlayGta6WgpkBinaryFormat;
+  function resolveSiblingModule(globalKey, relPath) {
+    if (root && typeof root === 'object' && root[globalKey]) {
+      return root[globalKey];
     }
     if (typeof importScripts === 'function') {
       try {
-        importScripts('./wgpk_binary_format.js');
-        if (root && typeof root === 'object' && root.PlayGta6WgpkBinaryFormat) {
-          return root.PlayGta6WgpkBinaryFormat;
+        importScripts(relPath);
+        if (root && typeof root === 'object' && root[globalKey]) {
+          return root[globalKey];
         }
       } catch (_) {
         // Fall through to CommonJS require or standalone fallbacks.
@@ -38,7 +38,7 @@
     }
     if (typeof require === 'function') {
       try {
-        return require('./wgpk_binary_format.js');
+        return require(relPath);
       } catch (_) {
         return null;
       }
@@ -46,34 +46,9 @@
     return null;
   }
 
-  const binMod = resolveBinaryFormatModule();
-
+  const binMod = resolveSiblingModule('PlayGta6WgpkBinaryFormat', './wgpk_binary_format.js');
   // #2419 ranged fetch-path counters (optional: absent module = no counting).
-  function resolveFetchStatsModule() {
-    if (root && typeof root === 'object' && root.PlayGta6WgpkFetchStats) {
-      return root.PlayGta6WgpkFetchStats;
-    }
-    if (typeof importScripts === 'function') {
-      try {
-        importScripts('./wgpk_fetch_stats.js');
-        if (root && typeof root === 'object' && root.PlayGta6WgpkFetchStats) {
-          return root.PlayGta6WgpkFetchStats;
-        }
-      } catch (_) {
-        // Fall through to CommonJS require.
-      }
-    }
-    if (typeof require === 'function') {
-      try {
-        return require('./wgpk_fetch_stats.js');
-      } catch (_) {
-        return null;
-      }
-    }
-    return null;
-  }
-
-  const fetchStatsMod = resolveFetchStatsModule();
+  const fetchStatsMod = resolveSiblingModule('PlayGta6WgpkFetchStats', './wgpk_fetch_stats.js');
 
   // Standalone fallbacks so pure Range/FIFO/LRU helpers work even in an isolated VM
   // without sibling importScripts/require.
@@ -234,7 +209,7 @@
   const DEFAULT_RANGE_RETRY_DELAY_MS = 25;
 
   /** Default per-request timeout in milliseconds for ranged HTTP 206 fetches (`0` = no timeout). */
-  const DEFAULT_RANGE_FETCH_TIMEOUT_MS = 30000;
+  const DEFAULT_RANGE_FETCH_TIMEOUT_MS = 60000;
 
   /** Default maximum byte gap between nearby shaders to coalesce into a single prefetch HTTP 206 Range request (16 KiB, legacy alias). */
   const DEFAULT_PREFETCH_MAX_GAP_BYTES = 16 * 1024;
@@ -247,6 +222,10 @@
 
   /** Default maximum byte span for a single coalesced WGPK HTTP 206 Range fetch (2 MiB). */
   const DEFAULT_MAX_COALESCE_SPAN_BYTES = 2 * 1024 * 1024;
+
+  /** Tight bounds for coalescing queued demand waiters into one HTTP 206 Range fetch (1 MiB span, <= 16 entries). */
+  const DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES = 1024 * 1024;
+  const DEFAULT_DEMAND_COALESCE_MAX_ENTRIES = 16;
 
   /** Default per-request HTTP 206 Range chunk cap (4 MiB; 0 = unlimited) so multi-MiB
    * un-collapsed 3D compute shaders stream in bounded slices without huge single-request buffers. */
@@ -591,26 +570,23 @@
 
   // ---- Option Validators ----
 
-  function validateMaxCachedWgslBytes(value, defaultValue = DEFAULT_MAX_CACHED_WGSL_BYTES) {
+  function validateNonNegInt(value, defaultValue, label) {
     if (value === undefined || value === null) {
       return defaultValue;
     }
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`maxCachedWgslBytes must be a non-negative integer, got: ${value}`);
+      throw new RangeError(`${label} must be a non-negative integer, got: ${value}`);
     }
     return value;
   }
 
+  function validateMaxCachedWgslBytes(value, defaultValue = DEFAULT_MAX_CACHED_WGSL_BYTES) {
+    return validateNonNegInt(value, defaultValue, 'maxCachedWgslBytes');
+  }
+
   function resolveMaxCacheBytes(options, defaultValue = DEFAULT_MAX_CACHED_WGSL_BYTES) {
     if (options && options.maxCacheBytes !== undefined) {
-      const val = options.maxCacheBytes;
-      if (val === null) {
-        return defaultValue;
-      }
-      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
-        throw new RangeError(`maxCacheBytes must be a non-negative integer, got: ${val}`);
-      }
-      return val;
+      return validateNonNegInt(options.maxCacheBytes, defaultValue, 'maxCacheBytes');
     }
     return validateMaxCachedWgslBytes(
       options ? options.maxCachedWgslBytes : undefined,
@@ -619,13 +595,7 @@
   }
 
   function validateMaxCacheEntries(value, defaultValue = null) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`maxCacheEntries must be a non-negative integer, got: ${value}`);
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'maxCacheEntries');
   }
 
   function validateMaxCompiledModules(value, defaultValue = DEFAULT_MAX_COMPILED_MODULES) {
@@ -668,61 +638,29 @@
   }
 
   function validateStreamThresholdBytes(value, defaultValue = 0) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`streamThresholdBytes must be a non-negative integer, got: ${value}`);
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'streamThresholdBytes');
   }
 
   function validateMaxFullFallbackBytes(value, defaultValue = DEFAULT_MAX_FULL_FALLBACK_BYTES) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`maxFullFallbackBytes must be a non-negative integer, got: ${value}`);
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'maxFullFallbackBytes');
   }
 
   function validateMaxRangeChunkBytes(value, defaultValue = DEFAULT_MAX_RANGE_CHUNK_BYTES) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`maxRangeChunkBytes must be a non-negative integer, got: ${value}`);
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'maxRangeChunkBytes');
   }
 
   function validateMaxConcurrentRangeFetches(
     value,
     defaultValue = DEFAULT_MAX_CONCURRENT_RANGE_FETCHES
   ) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(
-        `maxConcurrentRangeFetches must be a non-negative integer, got: ${value}`
-      );
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'maxConcurrentRangeFetches');
   }
 
   function validateMaxRangeFetchRetries(
     value,
     defaultValue = DEFAULT_MAX_RANGE_FETCH_RETRIES
   ) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`maxRangeFetchRetries must be a non-negative integer, got: ${value}`);
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'maxRangeFetchRetries');
   }
 
   function validateRangeRetryDelayMs(value, defaultValue = DEFAULT_RANGE_RETRY_DELAY_MS) {
@@ -760,13 +698,7 @@
   }
 
   function validatePrefetchMaxGapBytes(value, defaultValue = DEFAULT_MAX_COALESCE_GAP_BYTES) {
-    if (value === undefined || value === null) {
-      return defaultValue;
-    }
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new RangeError(`prefetchMaxGapBytes must be a non-negative integer, got: ${value}`);
-    }
-    return value;
+    return validateNonNegInt(value, defaultValue, 'prefetchMaxGapBytes');
   }
 
   function resolvePrefetchMaxGapBytes(options, defaultValue = DEFAULT_MAX_COALESCE_GAP_BYTES) {
@@ -774,14 +706,7 @@
       return defaultValue;
     }
     if (options.maxCoalesceGapBytes !== undefined) {
-      const val = options.maxCoalesceGapBytes;
-      if (val === null) {
-        return defaultValue;
-      }
-      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
-        throw new RangeError(`maxCoalesceGapBytes must be a non-negative integer, got: ${val}`);
-      }
-      return val;
+      return validateNonNegInt(options.maxCoalesceGapBytes, defaultValue, 'maxCoalesceGapBytes');
     }
     if (options.maxGapBytes !== undefined) {
       return validatePrefetchMaxGapBytes(options.maxGapBytes, defaultValue);
@@ -1466,11 +1391,16 @@
 
   // ---- Bounded FIFO Range-Fetch Semaphore (Pack-Bound + Standalone Class) ----
 
-  /** Range payload fetches of this stage take the 'ahead' semaphore lane (#2419). */
-  const AHEAD_LANE_STAGE_CODE = 3; // SHADER_STAGE.COMPUTE
+  /** Graphics stages (VERTEX=1, FRAGMENT=2) take the 'ahead' semaphore lane ahead of compute (3). */
+  const SHADER_STAGE_VERTEX = binMod && binMod.SHADER_STAGE ? binMod.SHADER_STAGE.VERTEX : 1;
+  const SHADER_STAGE_FRAGMENT = binMod && binMod.SHADER_STAGE ? binMod.SHADER_STAGE.FRAGMENT : 2;
   const AHEAD_LANE_FETCH_OPTS = Object.freeze({ ahead: true });
 
-  function acquireRangeFetchSlotOnPack(pack, priority = false, signal = null, ahead = false) {
+  function isGraphicsAheadStage(stageCode) {
+    return stageCode === SHADER_STAGE_VERTEX || stageCode === SHADER_STAGE_FRAGMENT;
+  }
+
+  function acquireRangeFetchSlotOnPack(pack, priority = false, signal = null, ahead = false, demand = null) {
     if (signal && signal.aborted) {
       return Promise.reject(createAbortError(signal));
     }
@@ -1492,10 +1422,12 @@
         onAbort = null;
       };
       const waiter = {
-        ahead: priority || ahead,
-        resolve: () => {
+        priority: Boolean(priority),
+        ahead: Boolean(priority || ahead),
+        demand,
+        resolve: (handoff) => {
           cleanup();
-          resolve();
+          resolve(handoff);
         },
         cancel: (err) => {
           cleanup();
@@ -1516,9 +1448,8 @@
       if (priority) {
         pack._rangeFetchWaiters.unshift(waiter);
       } else if (ahead) {
-        // #2419: compute-stage payloads (GPU-driven writers whose skipped dispatches zero the
-        // indirect args) queue FIFO behind index reloads and earlier compute fetches only, not
-        // behind hundreds of graphics shader fetches.
+        // Graphics (VS/FS) and demand-promoted payloads queue FIFO behind priority TOC reloads
+        // and earlier ahead-lane fetches, strictly preempting compute shader fetches.
         const waiters = pack._rangeFetchWaiters;
         let idx = 0;
         while (idx < waiters.length && waiters[idx] && waiters[idx].ahead === true) {
@@ -1579,10 +1510,16 @@
     const priority = Boolean(opts && opts.priority === true);
     const ahead = Boolean(opts && opts.ahead === true);
     const signal = opts && opts.signal ? opts.signal : null;
+    const demand = opts && opts.demand ? opts.demand : null;
     const resetGen = pack._resetGeneration || 0;
-    const waitPromise = pack._acquireRangeFetchSlot(priority, signal, ahead);
+    const waitPromise = demand
+      ? acquireRangeFetchSlotOnPack(pack, priority, signal, ahead, demand)
+      : pack._acquireRangeFetchSlot(priority, signal, ahead);
     if (waitPromise !== null) {
-      await waitPromise;
+      const handoff = await waitPromise;
+      if (handoff && typeof handoff === 'object') {
+        return handoff;
+      }
     }
     try {
       if (signal && signal.aborted) {
@@ -2002,52 +1939,35 @@
       return enforceCacheLimitsOnPack(this, extraBytes, extraEntries);
     }
 
+    _key(hash) {
+      return typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
+    }
+
     get(hash) {
-      const key =
-        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
-      const hit = touchWgslCacheOnPack(this, key);
+      const hit = touchWgslCacheOnPack(this, this._key(hash));
       return hit !== undefined ? hit.wgsl : undefined;
     }
 
     has(hash) {
-      const key =
-        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
+      const key = this._key(hash);
       return this._pinnedWgslCache.has(key) || this._wgslCache.has(key);
     }
 
     put(hash, wgsl, byteLength) {
-      const key =
-        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
       const bytes =
         byteLength !== undefined
           ? sanitizeNonNegativeInt(byteLength, 0)
           : typeof wgsl === 'string'
             ? measureUtf8ByteLength(wgsl)
             : 0;
-      return putWgslCacheOnPack(this, key, wgsl, bytes);
+      return putWgslCacheOnPack(this, this._key(hash), wgsl, bytes);
     }
 
-    pinHashes(hashes) {
-      return pinHashesOnPack(this, hashes);
-    }
-
-    unpinHashes(hashes) {
-      return unpinHashesOnPack(this, hashes);
-    }
-
-    isPinned(hash) {
-      const key =
-        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
-      return this._pinnedHashes.has(key);
-    }
-
-    getPinnedHashes() {
-      return Array.from(this._pinnedHashes);
-    }
-
-    clear(options = {}) {
-      return clearWgslCacheOnPack(this, options);
-    }
+    pinHashes(hashes) { return pinHashesOnPack(this, hashes); }
+    unpinHashes(hashes) { return unpinHashesOnPack(this, hashes); }
+    isPinned(hash) { return this._pinnedHashes.has(this._key(hash)); }
+    getPinnedHashes() { return Array.from(this._pinnedHashes); }
+    clear(options = {}) { return clearWgslCacheOnPack(this, options); }
 
     /**
      * Clear all cached and pinned entries, release pin registrations, and reset eviction counters.
@@ -2141,6 +2061,102 @@
 
   // ---- Bounded Pack Range Fetch, Stale-Index Reload, getWgslAsync & prefetchHashes ----
 
+  function getPackRangeAbortError(pack, resetGenBefore, signal, lifecycleSignal) {
+    if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
+      return pack._resetReason || createAbortError(null);
+    }
+    if (signal && signal.aborted) return createAbortError(signal);
+    if (lifecycleSignal && lifecycleSignal.aborted) return createAbortError(lifecycleSignal);
+    return null;
+  }
+
+  function throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal) {
+    const err = getPackRangeAbortError(pack, resetGenBefore, signal, lifecycleSignal);
+    if (err !== null) throw err;
+  }
+
+  function claimCoalescedDemandPeersOnPack(pack, leadDemand) {
+    const waiters = pack._rangeFetchWaiters;
+    if (!leadDemand || !Array.isArray(waiters) || waiters.length === 0) return null;
+    let maxSpan = DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES;
+    if (typeof pack._prefetchMaxSpanBytes === 'number' && pack._prefetchMaxSpanBytes > 0 && pack._prefetchMaxSpanBytes < maxSpan) {
+      maxSpan = pack._prefetchMaxSpanBytes;
+    }
+    if (typeof pack._maxRangeChunkBytes === 'number' && pack._maxRangeChunkBytes > 0 && pack._maxRangeChunkBytes < maxSpan) {
+      maxSpan = pack._maxRangeChunkBytes;
+    }
+    if (leadDemand.length > maxSpan) return null;
+    let maxGap = DEFAULT_MAX_COALESCE_GAP_BYTES;
+    if (typeof pack._prefetchMaxGapBytes === 'number' && pack._prefetchMaxGapBytes >= 0 && pack._prefetchMaxGapBytes < maxGap) {
+      maxGap = pack._prefetchMaxGapBytes;
+    }
+    const minStart = leadDemand.end - maxSpan;
+    const maxEnd = leadDemand.start + maxSpan;
+    let items = null;
+    for (let i = 0; i < waiters.length; i += 1) {
+      const w = waiters[i];
+      if (!w || w.ahead !== true) break;
+      if (w.priority || !w.demand) continue;
+      const d = w.demand;
+      if (d.generation !== leadDemand.generation || d.resetGen !== leadDemand.resetGen || d.length > maxSpan || d.start < minStart || d.end > maxEnd) {
+        continue;
+      }
+      if (items === null) items = [{ start: leadDemand.start, length: leadDemand.length, waiter: null }];
+      items.push({ start: d.start, length: d.length, waiter: w });
+    }
+    if (items === null) return null;
+    const spans = coalesceEntryRanges(items, { maxCoalesceGapBytes: maxGap, maxCoalesceSpanBytes: maxSpan });
+    let span = null;
+    for (let i = 0; i < spans.length && span === null; i += 1) {
+      const es = spans[i].entries;
+      for (let j = 0; j < es.length; j += 1) {
+        if (es[j].waiter === null) { span = spans[i]; break; }
+      }
+    }
+    if (span === null || span.entries.length <= 1) return null;
+    let chosen = span.entries;
+    let batchStart = span.start;
+    let batchEnd = span.end;
+    let gapBytes = span.gapBytes;
+    if (chosen.length > DEFAULT_DEMAND_COALESCE_MAX_ENTRIES) {
+      let leadIdx = 0;
+      for (let i = 0; i < chosen.length; i += 1) {
+        if (chosen[i].waiter === null) { leadIdx = i; break; }
+      }
+      const sliceStart = Math.max(0, Math.min(leadIdx, chosen.length - DEFAULT_DEMAND_COALESCE_MAX_ENTRIES));
+      chosen = chosen.slice(sliceStart, sliceStart + DEFAULT_DEMAND_COALESCE_MAX_ENTRIES);
+      batchStart = chosen[0].start;
+      batchEnd = chosen[0].start + chosen[0].length;
+      gapBytes = 0;
+      for (let i = 1; i < chosen.length; i += 1) {
+        const s = chosen[i].start;
+        const e = s + chosen[i].length;
+        if (s > batchEnd) gapBytes += s - batchEnd;
+        if (e > batchEnd) batchEnd = e;
+      }
+    }
+    const claimed = new Set();
+    for (let i = 0; i < chosen.length; i += 1) {
+      if (chosen[i].waiter !== null) claimed.add(chosen[i].waiter);
+    }
+    let writeIdx = 0;
+    for (let i = 0; i < waiters.length; i += 1) {
+      if (!claimed.has(waiters[i])) { waiters[writeIdx] = waiters[i]; writeIdx += 1; }
+    }
+    waiters.length = writeIdx;
+    return { start: batchStart, end: batchEnd, rangeEnd: batchEnd - 1, gapBytes, entries: chosen };
+  }
+
+  function settleCoalescedPeers(batch, abortErr) {
+    for (let i = 0; i < batch.entries.length; i += 1) {
+      const w = batch.entries[i].waiter;
+      if (w !== null) {
+        if (abortErr) w.cancel(abortErr);
+        else w.resolve({ _coalescedFallback: true });
+      }
+    }
+  }
+
   async function fetchRangeChunkBoundedOnPack(pack, fetcher, start, end, opts = null) {
     if (pack._destroyed) {
       throw pack._resetReason || createAbortError(null);
@@ -2150,6 +2166,7 @@
     const customSleep = pack._sleepFn || null;
     const priority = Boolean(opts && opts.priority === true);
     const ahead = Boolean(opts && opts.ahead === true);
+    const demand = opts && opts.demand ? opts.demand : null;
     const signal = pack._fetchInit && pack._fetchInit.signal ? pack._fetchInit.signal : null;
     const lifecycleSignal =
       pack._abortController && pack._abortController.signal ? pack._abortController.signal : null;
@@ -2179,38 +2196,126 @@
           : DEFAULT_RANGE_FETCH_TIMEOUT_MS,
     };
 
+    let allowDemandCoalesce = Boolean(demand && ahead && !priority);
     let attempt = 0;
     for (;;) {
-      if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
-        throw pack._resetReason || createAbortError(null);
-      }
-      if (signal && signal.aborted) {
-        throw createAbortError(signal);
-      }
-      if (lifecycleSignal && lifecycleSignal.aborted) {
-        throw createAbortError(lifecycleSignal);
-      }
+      throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal);
       const slotWaitStartMs = fetchStatsMod ? fetchStatsMod.nowMs() : 0;
+      let batch = null;
       try {
-        return await pack._withRangeFetchSlot(
+        const result = await pack._withRangeFetchSlot(
           () => {
-            if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
-              throw pack._resetReason || createAbortError(null);
-            }
-            if (signal && signal.aborted) {
-              throw createAbortError(signal);
-            }
-            if (lifecycleSignal && lifecycleSignal.aborted) {
-              throw createAbortError(lifecycleSignal);
-            }
+            throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal);
+            batch = allowDemandCoalesce ? claimCoalescedDemandPeersOnPack(pack, demand) : null;
+            const reqStart = batch ? batch.start : start;
+            const reqEnd = batch ? batch.rangeEnd : end;
             pack._rangeFetches += 1;
             pack._statsVersion += 1;
-            const request = fetchRangeChunk(fetcher, pack.url, start, end, pack._fetchInit, rangeOptions);
+            const request = fetchRangeChunk(fetcher, pack.url, reqStart, reqEnd, pack._fetchInit, rangeOptions);
             return fetchStatsMod ? fetchStatsMod.trackHttpRequest(request, slotWaitStartMs) : request;
           },
-          { priority, ahead, signal }
+          { priority, ahead, signal, demand: allowDemandCoalesce ? demand : null }
         );
+
+        if (result && result._coalescedFallback) {
+          throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal);
+          if (demand && pack._indexGeneration !== demand.generation) {
+            return { status: 206, bytes: new Uint8Array(0), etag: null, lastModified: null, totalSize: null, _coalescedPeer: true };
+          }
+          allowDemandCoalesce = false;
+          continue;
+        }
+        if (result && result._coalescedChunk) {
+          return result._coalescedChunk;
+        }
+        if (batch === null) {
+          return result;
+        }
+
+        const chunk = result;
+        const postAbortErr = getPackRangeAbortError(pack, resetGenBefore, signal, lifecycleSignal);
+        if (postAbortErr !== null) {
+          settleCoalescedPeers(batch, postAbortErr);
+          throw postAbortErr;
+        }
+
+        const stale =
+          pack._detectChunkStaleReason(chunk) !== null ||
+          pack._indexGeneration !== demand.generation;
+        const badRangeStart =
+          chunk.status === 206 && chunk.contentRange && chunk.contentRange.start !== batch.start;
+        if (stale) {
+          settleCoalescedPeers(batch, null);
+          return chunk;
+        }
+        const wireBytes = sanitizeNonNegativeInt(chunk.bytes.byteLength, 0);
+        if (badRangeStart) {
+          pack._rangeBytesFetched += wireBytes;
+          pack._statsVersion += 1;
+          settleCoalescedPeers(batch, null);
+          allowDemandCoalesce = false;
+          continue;
+        }
+
+        const totalForChunk =
+          chunk.totalSize !== undefined && chunk.totalSize !== null
+            ? chunk.totalSize
+            : chunk.contentRange
+              ? chunk.contentRange.total
+              : null;
+        let leadChunk = null;
+        let delivered = 0;
+        for (let i = 0; i < batch.entries.length; i += 1) {
+          const item = batch.entries[i];
+          const relStart = chunk.status === 206 ? item.start - batch.start : item.start;
+          const relEnd = relStart + item.length;
+          if (relStart < 0 || relEnd > chunk.bytes.byteLength) {
+            if (item.waiter !== null) item.waiter.resolve({ _coalescedFallback: true });
+            continue;
+          }
+          delivered += 1;
+          const entryChunk = {
+            status: 206,
+            bytes: chunk.bytes.subarray(relStart, relEnd),
+            contentRange: { start: item.start, end: item.start + item.length - 1, total: totalForChunk },
+            contentLength: item.length,
+            etag: chunk.etag,
+            lastModified: chunk.lastModified,
+            totalSize: chunk.totalSize,
+            _coalescedPeer: item.waiter !== null,
+          };
+          if (item.waiter !== null) {
+            item.waiter.resolve({ _coalescedChunk: entryChunk });
+          } else {
+            leadChunk = entryChunk;
+          }
+        }
+        if (delivered > 1) {
+          pack._coalescedRangeFetches += 1;
+          pack._coalescedEntriesFetched += delivered;
+          pack._httpRequestsSavedByCoalescing += delivered - 1;
+          pack._coalescedGapBytes += sanitizeNonNegativeInt(batch.gapBytes, 0);
+          pack._statsVersion += 1;
+        }
+        if (leadChunk !== null) {
+          leadChunk._wireBytes = wireBytes;
+          return leadChunk;
+        }
+        pack._rangeBytesFetched += wireBytes;
+        pack._statsVersion += 1;
+        allowDemandCoalesce = false;
+        continue;
       } catch (err) {
+        if (batch !== null) {
+          const catchAbortErr = getPackRangeAbortError(pack, resetGenBefore, signal, lifecycleSignal);
+          if (catchAbortErr !== null) {
+            settleCoalescedPeers(batch, pack._resetReason || err);
+            throw pack._resetReason || err;
+          }
+          settleCoalescedPeers(batch, null);
+          allowDemandCoalesce = false;
+          continue;
+        }
         if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
           throw pack._resetReason || err;
         }
@@ -2229,15 +2334,7 @@
         } else {
           await defaultSleep(delayMs, signal, lifecycleSignal);
         }
-        if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
-          throw pack._resetReason || createAbortError(null);
-        }
-        if (signal && signal.aborted) {
-          throw createAbortError(signal);
-        }
-        if (lifecycleSignal && lifecycleSignal.aborted) {
-          throw createAbortError(lifecycleSignal);
-        }
+        throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal);
       }
     }
   }
@@ -2455,6 +2552,34 @@
     return null;
   }
 
+  function applyTocContinuationChunk(remainder, state, have, tableEnd, indexBytes, url, phaseLabel, rangeLabel, truncLabel) {
+    if (state.etag !== null && remainder.etag !== null && remainder.etag !== state.etag) {
+      throw new Error(`WGPK pack ETag changed ${phaseLabel} from "${url}": expected ${state.etag}, got ${remainder.etag}`);
+    }
+    if (state.etag === null && remainder.etag !== null) state.etag = remainder.etag;
+    if (state.lastModified !== null && remainder.lastModified !== null && remainder.lastModified !== state.lastModified) {
+      throw new Error(`WGPK pack Last-Modified changed ${phaseLabel} from "${url}": expected ${state.lastModified}, got ${remainder.lastModified}`);
+    }
+    if (state.lastModified === null && remainder.lastModified !== null) state.lastModified = remainder.lastModified;
+    if (remainder.contentRange) {
+      if (remainder.contentRange.start !== have) {
+        throw new Error(`WGPK table continuation ${rangeLabel} from "${url}" started at byte ${remainder.contentRange.start} (expected ${have})`);
+      }
+      if (remainder.contentRange.total !== null) {
+        if (state.totalBytes !== null && remainder.contentRange.total !== state.totalBytes) {
+          throw new Error(`WGPK pack total size changed ${phaseLabel} from "${url}": expected ${state.totalBytes}, got ${remainder.contentRange.total}`);
+        }
+        state.totalBytes = remainder.contentRange.total;
+      }
+    }
+    if (remainder.bytes.byteLength === 0) {
+      throw new Error(`WGPK pack truncated ${truncLabel} from "${url}": received 0 bytes at offset ${have}/${tableEnd}`);
+    }
+    const copyLen = Math.min(remainder.bytes.byteLength, tableEnd - have);
+    indexBytes.set(remainder.bytes.subarray(0, copyLen), have);
+    return have + copyLen;
+  }
+
   async function reloadStaleIndexOnPack(pack, fetcher, observedGeneration) {
     if (pack._indexGeneration !== observedGeneration) {
       return;
@@ -2560,52 +2685,21 @@
               break;
             }
 
-            if (etag !== null && remainder.etag !== null && remainder.etag !== etag) {
-              throw new Error(
-                `WGPK pack ETag changed mid-reload from "${pack.url}": expected ${etag}, got ${remainder.etag}`
-              );
-            }
-            if (etag === null && remainder.etag !== null) {
-              etag = remainder.etag;
-            }
-            if (
-              lastModified !== null &&
-              remainder.lastModified !== null &&
-              remainder.lastModified !== lastModified
-            ) {
-              throw new Error(
-                `WGPK pack Last-Modified changed mid-reload from "${pack.url}": expected ${lastModified}, got ${remainder.lastModified}`
-              );
-            }
-            if (lastModified === null && remainder.lastModified !== null) {
-              lastModified = remainder.lastModified;
-            }
-
-            if (remainder.contentRange) {
-              if (remainder.contentRange.start !== have) {
-                throw new Error(
-                  `WGPK table continuation reload from "${pack.url}" started at byte ${remainder.contentRange.start} (expected ${have})`
-                );
-              }
-              if (remainder.contentRange.total !== null) {
-                if (totalBytes !== null && remainder.contentRange.total !== totalBytes) {
-                  throw new Error(
-                    `WGPK pack total size changed mid-reload from "${pack.url}": expected ${totalBytes}, got ${remainder.contentRange.total}`
-                  );
-                }
-                totalBytes = remainder.contentRange.total;
-              }
-            }
-
-            if (remainder.bytes.byteLength === 0) {
-              throw new Error(
-                `WGPK pack truncated while reloading entry table from "${pack.url}": received 0 bytes at offset ${have}/${tableEnd}`
-              );
-            }
-
-            const copyLen = Math.min(remainder.bytes.byteLength, tableEnd - have);
-            indexBytes.set(remainder.bytes.subarray(0, copyLen), have);
-            have += copyLen;
+            const tocState = { etag, lastModified, totalBytes };
+            have = applyTocContinuationChunk(
+              remainder,
+              tocState,
+              have,
+              tableEnd,
+              indexBytes,
+              pack.url,
+              'mid-reload',
+              'reload',
+              'while reloading entry table'
+            );
+            etag = tocState.etag;
+            lastModified = tocState.lastModified;
+            totalBytes = tocState.totalBytes;
           }
         }
       }
@@ -2656,7 +2750,7 @@
     }
   }
 
-  async function getWgslAsyncOnPack(pack, hash) {
+  async function getWgslAsyncOnPack(pack, hash, opts = null) {
     if (pack._destroyed) {
       throw pack._resetReason || createAbortError(null);
     }
@@ -2774,12 +2868,35 @@
           let staleReason = null;
 
           try {
+            const explicitPriority = Boolean(opts && opts.priority === true);
+            const explicitAhead = opts && typeof opts.ahead === 'boolean' ? opts.ahead : null;
+            const isAhead =
+              explicitPriority ||
+              (explicitAhead !== null ? explicitAhead : isGraphicsAheadStage(currentEntry.stageCode));
+            const fetchOpts =
+              isAhead && !explicitPriority && currentLength <= DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES
+                ? {
+                    ahead: true,
+                    demand: {
+                      key,
+                      start: currentStart,
+                      end: currentStart + currentLength,
+                      length: currentLength,
+                      generation: observedGeneration,
+                      resetGen: resetGenBeforeFetch,
+                    },
+                  }
+                : explicitPriority
+                  ? { priority: true, ahead: true }
+                  : isAhead
+                    ? AHEAD_LANE_FETCH_OPTS
+                    : null;
             chunk = await fetchRangeSpanCompleteOnPack(
               pack,
               fetcher,
               currentStart,
               currentEnd,
-              currentEntry.stageCode === AHEAD_LANE_STAGE_CODE ? AHEAD_LANE_FETCH_OPTS : null
+              fetchOpts
             );
           } catch (err) {
             fetchErr = err;
@@ -2791,105 +2908,87 @@
           }
 
           if (fetchErr !== null) {
-            if (staleReason !== null && !reloaded && pack.url) {
-              reloaded = true;
-              await pack._reloadStaleIndex(fetcher, observedGeneration);
-              if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
-                throw pack._resetReason || createAbortError(null);
-              }
-              observedGeneration = pack._indexGeneration;
-              const refreshed = pack.entries.get(key);
-              if (!refreshed) {
-                return null;
-              }
-              currentEntry = refreshed;
-              currentLength = refreshed.length >>> 0;
-              if (currentLength === 0) {
-                pack._putWgslCache(key, '', 0);
-                return '';
-              }
-              currentStart = normalizeSafeOffset(refreshed.offset);
-              currentEnd = computeInclusiveRangeEnd(currentStart, currentLength, 'shader payload');
-              continue;
+            if (staleReason === null || reloaded || !pack.url) {
+              throw fetchErr;
             }
-            throw fetchErr;
-          }
+          } else {
+            if (!chunk._coalescedPeer) {
+              const fetchedBytes =
+                chunk._wireBytes !== undefined ? chunk._wireBytes : chunk.bytes.byteLength;
+              pack._rangeBytesFetched +=
+                sanitizeNonNegativeInt(fetchedBytes, 0) +
+                sanitizeNonNegativeInt(chunk._preContinuationBytes, 0);
+              pack._statsVersion += 1;
+            }
 
-          pack._rangeBytesFetched +=
-            sanitizeNonNegativeInt(chunk.bytes.byteLength, 0) +
-            sanitizeNonNegativeInt(chunk._preContinuationBytes, 0);
-          pack._statsVersion += 1;
-
-          staleReason = chunk._midSpanStale
-            ? 'pack metadata changed mid-range continuation'
-            : pack._detectChunkStaleReason(chunk);
-          if (staleReason === null && !reloaded && pack._indexGeneration !== observedGeneration) {
-            staleReason = 'index reloaded while range fetch was in flight';
-          }
-
-          if (staleReason === null) {
-            let payloadBytes = null;
-            if (chunk.status === 206) {
-              if (chunk.contentRange && chunk.contentRange.start !== currentStart) {
-                throw new Error(
-                  `WGPK ranged fetch mismatch for ${currentEntry.hashHex}: expected start byte ${currentStart}, got ${chunk.contentRange.start}`
-                );
-              }
-              if (chunk.bytes.byteLength < currentLength) {
-                if (
-                  !reloaded &&
-                  pack.url &&
-                  (pack.etag !== null || pack.totalSize !== null || pack.lastModified !== null)
-                ) {
-                  staleReason = `truncated ranged payload (expected ${currentLength}, got ${chunk.bytes.byteLength})`;
-                } else {
-                  throw new Error(
-                    `WGPK ranged payload truncated for ${currentEntry.hashHex}: expected ${currentLength} bytes, received ${chunk.bytes.byteLength}`
-                  );
-                }
-              } else {
-                payloadBytes = chunk.bytes.subarray(0, currentLength);
-              }
-            } else {
-              // Server returned 200 OK (entire pack) instead of 206 Partial Content.
-              const sliceEnd = currentStart + currentLength;
-              if (chunk.bytes.byteLength < sliceEnd) {
-                throw new Error(
-                  `WGPK full response truncated for ${currentEntry.hashHex}: need byte range [${currentStart}..${sliceEnd}), received ${chunk.bytes.byteLength} bytes`
-                );
-              }
-              payloadBytes = chunk.bytes.subarray(currentStart, sliceEnd);
+            staleReason = chunk._midSpanStale
+              ? 'pack metadata changed mid-range continuation'
+              : pack._detectChunkStaleReason(chunk);
+            if (staleReason === null && !reloaded && pack._indexGeneration !== observedGeneration) {
+              staleReason = 'index reloaded while range fetch was in flight';
             }
 
             if (staleReason === null) {
-              const entryIdx =
-                currentEntry._index !== undefined ? currentEntry._index : currentEntry.hashHex;
-              let wgsl = null;
-              try {
-                wgsl = bin.decodeUtf8Strict(payloadBytes, entryIdx);
-              } catch (decodeErr) {
-                if (!reloaded && pack.url) {
-                  staleReason = 'invalid UTF-8 payload (possible shifted offsets)';
-                } else {
-                  throw decodeErr;
+              let payloadBytes = null;
+              if (chunk.status === 206) {
+                if (chunk.contentRange && chunk.contentRange.start !== currentStart) {
+                  throw new Error(
+                    `WGPK ranged fetch mismatch for ${currentEntry.hashHex}: expected start byte ${currentStart}, got ${chunk.contentRange.start}`
+                  );
                 }
-              }
-              if (staleReason === null) {
-                if (!reloaded && pack.url && bin.looksLikeMidShaderCorruption(wgsl)) {
-                  staleReason = 'mid-shader offset corruption detected';
+                if (chunk.bytes.byteLength < currentLength) {
+                  if (
+                    !reloaded &&
+                    pack.url &&
+                    (pack.etag !== null || pack.totalSize !== null || pack.lastModified !== null)
+                  ) {
+                    staleReason = `truncated ranged payload (expected ${currentLength}, got ${chunk.bytes.byteLength})`;
+                  } else {
+                    throw new Error(
+                      `WGPK ranged payload truncated for ${currentEntry.hashHex}: expected ${currentLength} bytes, received ${chunk.bytes.byteLength}`
+                    );
+                  }
                 } else {
-                  if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
-                    throw pack._resetReason || createAbortError(null);
+                  payloadBytes = chunk.bytes.subarray(0, currentLength);
+                }
+              } else {
+                const sliceEnd = currentStart + currentLength;
+                if (chunk.bytes.byteLength < sliceEnd) {
+                  throw new Error(
+                    `WGPK full response truncated for ${currentEntry.hashHex}: need byte range [${currentStart}..${sliceEnd}), received ${chunk.bytes.byteLength} bytes`
+                  );
+                }
+                payloadBytes = chunk.bytes.subarray(currentStart, sliceEnd);
+              }
+
+              if (staleReason === null) {
+                const entryIdx =
+                  currentEntry._index !== undefined ? currentEntry._index : currentEntry.hashHex;
+                let wgsl = null;
+                try {
+                  wgsl = bin.decodeUtf8Strict(payloadBytes, entryIdx);
+                } catch (decodeErr) {
+                  if (!reloaded && pack.url) {
+                    staleReason = 'invalid UTF-8 payload (possible shifted offsets)';
+                  } else {
+                    throw decodeErr;
                   }
-                  if (pack._rangedDecodeCounter) {
-                    pack._rangedDecodeCounter.count += 1;
+                }
+                if (staleReason === null) {
+                  if (!reloaded && pack.url && bin.looksLikeMidShaderCorruption(wgsl)) {
+                    staleReason = 'mid-shader offset corruption detected';
+                  } else {
+                    if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+                      throw pack._resetReason || createAbortError(null);
+                    }
+                    if (pack._rangedDecodeCounter) pack._rangedDecodeCounter.count += 1;
+                    if (currentEntry._wasTextReleased) {
+                      currentEntry._wasTextReleased = false;
+                      pack._wgslTextLazyRedecodes += 1;
+                    }
+                    pack._putWgslCache(key, wgsl, currentLength);
+                    return wgsl;
                   }
-                  if (currentEntry._wasTextReleased) {
-                    currentEntry._wasTextReleased = false;
-                    pack._wgslTextLazyRedecodes += 1;
-                  }
-                  pack._putWgslCache(key, wgsl, currentLength);
-                  return wgsl;
                 }
               }
             }
@@ -2903,9 +3002,7 @@
             }
             observedGeneration = pack._indexGeneration;
             const refreshed = pack.entries.get(key);
-            if (!refreshed) {
-              return null;
-            }
+            if (!refreshed) return null;
             currentEntry = refreshed;
             currentLength = refreshed.length >>> 0;
             if (currentLength === 0) {
@@ -3704,6 +3801,25 @@
 
   // ---- HTTP Range Index & Stream-Threshold Pack Loaders ----
 
+  function validateRangedPackOptions(options) {
+    const o = options && typeof options === 'object' ? options : {};
+    return {
+      lazyDecode: o.lazyDecode !== undefined ? Boolean(o.lazyDecode) : true,
+      maxCachedWgslBytes: resolveMaxCacheBytes(o),
+      maxCacheEntries: validateMaxCacheEntries(o.maxCacheEntries, null),
+      maxConcurrentRangeFetches: validateMaxConcurrentRangeFetches(o.maxConcurrentRangeFetches),
+      maxRangeFetchRetries: validateMaxRangeFetchRetries(o.maxRangeFetchRetries),
+      rangeRetryDelayMs: validateRangeRetryDelayMs(o.rangeRetryDelayMs),
+      rangeFetchTimeoutMs: validateRangeFetchTimeoutMs(o.rangeFetchTimeoutMs),
+      sleepFn: validateSleepFn(o.sleepFn),
+      prefetchMaxGapBytes: resolvePrefetchMaxGapBytes(o),
+      prefetchMaxSpanBytes: resolvePrefetchMaxSpanBytes(o),
+      initialRangeBytes: validateInitialRangeBytes(o.initialRangeBytes),
+      maxFullFallbackBytes: validateMaxFullFallbackBytes(o.maxFullFallbackBytes),
+      maxRangeChunkBytes: validateMaxRangeChunkBytes(o.maxRangeChunkBytes),
+    };
+  }
+
   async function finishPackIndexFromInitialChunk(
     url,
     fetcher,
@@ -3715,37 +3831,8 @@
     const parseIndexPack = callbacks.parseIndexPack;
     const bin = getBinaryFormatOrThrow();
 
-    const lazyDecode =
-      options && options.lazyDecode !== undefined ? Boolean(options.lazyDecode) : true;
-    const maxCachedWgslBytes = resolveMaxCacheBytes(options);
-    const maxCacheEntries = validateMaxCacheEntries(
-      options ? options.maxCacheEntries : undefined,
-      null
-    );
-    const maxConcurrentRangeFetches = validateMaxConcurrentRangeFetches(
-      options ? options.maxConcurrentRangeFetches : undefined
-    );
-    const maxRangeFetchRetries = validateMaxRangeFetchRetries(
-      options ? options.maxRangeFetchRetries : undefined
-    );
-    const rangeRetryDelayMs = validateRangeRetryDelayMs(
-      options ? options.rangeRetryDelayMs : undefined
-    );
-    const rangeFetchTimeoutMs = validateRangeFetchTimeoutMs(
-      options ? options.rangeFetchTimeoutMs : undefined
-    );
-    const sleepFn = validateSleepFn(options ? options.sleepFn : undefined);
-    const prefetchMaxGapBytes = resolvePrefetchMaxGapBytes(options);
-    const prefetchMaxSpanBytes = resolvePrefetchMaxSpanBytes(options);
-    const initialRangeBytes = validateInitialRangeBytes(
-      options ? options.initialRangeBytes : undefined
-    );
-    const maxFullFallbackBytes = validateMaxFullFallbackBytes(
-      options ? options.maxFullFallbackBytes : undefined
-    );
-    const maxRangeChunkBytes = validateMaxRangeChunkBytes(
-      options ? options.maxRangeChunkBytes : undefined
-    );
+    const cfg = validateRangedPackOptions(options);
+    const { lazyDecode, maxRangeFetchRetries, rangeRetryDelayMs, rangeFetchTimeoutMs, sleepFn, maxFullFallbackBytes } = cfg;
 
     // If the server returned 200 OK instead of 206 Partial Content, fall back seamlessly to buffer mode.
     if (initialChunk.status !== 206) {
@@ -3846,75 +3933,33 @@
 
         rangeBytesFetched += sanitizeNonNegativeInt(remainder.bytes.byteLength, 0);
 
-        if (etag !== null && remainder.etag !== null && remainder.etag !== etag) {
-          throw new Error(
-            `WGPK pack ETag changed while fetching entry table from "${url}": expected ${etag}, got ${remainder.etag}`
-          );
-        }
-        if (etag === null && remainder.etag !== null) {
-          etag = remainder.etag;
-        }
-        if (
-          lastModified !== null &&
-          remainder.lastModified !== null &&
-          remainder.lastModified !== lastModified
-        ) {
-          throw new Error(
-            `WGPK pack Last-Modified changed while fetching entry table from "${url}": expected ${lastModified}, got ${remainder.lastModified}`
-          );
-        }
-        if (lastModified === null && remainder.lastModified !== null) {
-          lastModified = remainder.lastModified;
-        }
-
-        if (remainder.contentRange) {
-          if (remainder.contentRange.start !== have) {
-            throw new Error(
-              `WGPK table continuation range from "${url}" started at byte ${remainder.contentRange.start} (expected ${have})`
-            );
-          }
-          if (remainder.contentRange.total !== null) {
-            if (totalBytes !== null && remainder.contentRange.total !== totalBytes) {
-              throw new Error(
-                `WGPK pack total size changed while fetching entry table from "${url}": expected ${totalBytes}, got ${remainder.contentRange.total}`
-              );
-            }
-            totalBytes = remainder.contentRange.total;
-          }
-        }
-
-        if (remainder.bytes.byteLength === 0) {
-          throw new Error(
-            `WGPK pack truncated while fetching entry table from "${url}": received 0 bytes at offset ${have}/${tableEnd}`
-          );
-        }
-
-        const copyLen = Math.min(remainder.bytes.byteLength, tableEnd - have);
-        indexBytes.set(remainder.bytes.subarray(0, copyLen), have);
-        have += copyLen;
+        const tocState = { etag, lastModified, totalBytes };
+        have = applyTocContinuationChunk(
+          remainder,
+          tocState,
+          have,
+          tableEnd,
+          indexBytes,
+          url,
+          'while fetching entry table',
+          'range',
+          'while fetching entry table'
+        );
+        etag = tocState.etag;
+        lastModified = tocState.lastModified;
+        totalBytes = tocState.totalBytes;
       }
     }
 
     return parseIndexPack(indexBytes, {
+      ...cfg,
       url,
       totalBytes,
       totalSize: totalBytes,
       etag,
       lastModified,
-      initialRangeBytes,
-      maxFullFallbackBytes,
-      maxRangeChunkBytes,
       fetch: fetcher,
       fetchInit: options.fetchInit,
-      maxCachedWgslBytes,
-      maxCacheEntries,
-      maxConcurrentRangeFetches,
-      maxRangeFetchRetries,
-      rangeRetryDelayMs,
-      rangeFetchTimeoutMs,
-      sleepFn,
-      prefetchMaxGapBytes,
-      prefetchMaxSpanBytes,
       initialRangeFetches: rangeFetches,
       initialRangeBytesFetched: rangeBytesFetched,
       initialRangeFetchRetries: rangeFetchRetries,
@@ -3930,18 +3975,14 @@
       throw new Error('No fetch implementation available for loadIndexFromUrl');
     }
 
-    const initialRangeBytes = validateInitialRangeBytes(options.initialRangeBytes);
-    const maxFullFallbackBytes = validateMaxFullFallbackBytes(options.maxFullFallbackBytes);
-    validateMaxRangeChunkBytes(options.maxRangeChunkBytes);
-    resolveMaxCacheBytes(options);
-    validateMaxCacheEntries(options.maxCacheEntries, null);
-    validateMaxConcurrentRangeFetches(options.maxConcurrentRangeFetches);
-    const maxRangeFetchRetries = validateMaxRangeFetchRetries(options.maxRangeFetchRetries);
-    const rangeRetryDelayMs = validateRangeRetryDelayMs(options.rangeRetryDelayMs);
-    const rangeFetchTimeoutMs = validateRangeFetchTimeoutMs(options.rangeFetchTimeoutMs);
-    const sleepFn = validateSleepFn(options.sleepFn);
-    resolvePrefetchMaxGapBytes(options);
-    resolvePrefetchMaxSpanBytes(options);
+    const {
+      initialRangeBytes,
+      maxFullFallbackBytes,
+      maxRangeFetchRetries,
+      rangeRetryDelayMs,
+      rangeFetchTimeoutMs,
+      sleepFn,
+    } = validateRangedPackOptions(options);
 
     let initialRangeFetches = 0;
     let initialRangeFetchRetries = 0;
@@ -3993,18 +4034,14 @@
     const streamThresholdBytes = validateStreamThresholdBytes(options.streamThresholdBytes, 0);
 
     if (streamThresholdBytes > 0) {
-      const initialRangeBytes = validateInitialRangeBytes(options.initialRangeBytes);
-      const maxFullFallbackBytes = validateMaxFullFallbackBytes(options.maxFullFallbackBytes);
-      validateMaxRangeChunkBytes(options.maxRangeChunkBytes);
-      resolveMaxCacheBytes(options);
-      validateMaxCacheEntries(options.maxCacheEntries, null);
-      validateMaxConcurrentRangeFetches(options.maxConcurrentRangeFetches);
-      const maxRangeFetchRetries = validateMaxRangeFetchRetries(options.maxRangeFetchRetries);
-      const rangeRetryDelayMs = validateRangeRetryDelayMs(options.rangeRetryDelayMs);
-      const rangeFetchTimeoutMs = validateRangeFetchTimeoutMs(options.rangeFetchTimeoutMs);
-      const sleepFn = validateSleepFn(options.sleepFn);
-      resolvePrefetchMaxGapBytes(options);
-      resolvePrefetchMaxSpanBytes(options);
+      const {
+        initialRangeBytes,
+        maxFullFallbackBytes,
+        maxRangeFetchRetries,
+        rangeRetryDelayMs,
+        rangeFetchTimeoutMs,
+        sleepFn,
+      } = validateRangedPackOptions(options);
 
       // 1. Prefer lightweight HEAD probe for Content-Length & Accept-Ranges.
       let headResolved = false;
@@ -4132,6 +4169,8 @@
     DEFAULT_PREFETCH_MAX_SPAN_BYTES,
     DEFAULT_MAX_COALESCE_GAP_BYTES,
     DEFAULT_MAX_COALESCE_SPAN_BYTES,
+    DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES,
+    DEFAULT_DEMAND_COALESCE_MAX_ENTRIES,
     DEFAULT_MAX_RANGE_CHUNK_BYTES,
     DEFAULT_MAX_CONTINUATION_CHUNKS,
     getResponseHeader,
