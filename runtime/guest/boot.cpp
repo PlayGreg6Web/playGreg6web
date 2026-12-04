@@ -21,6 +21,7 @@
 #include <thread>
 #include <utility>
 
+#include "gpu/bind_group_create_log.h"
 #include "gpu/bind_group_trace.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
@@ -5549,6 +5550,7 @@ BootResult run_boot(const BootConfig& config) {
     }
     if (config.bind_group_trace) {
         gpu::bind_group_trace::enable([](const std::string& line) { os::log(line); });
+        gpu::bind_group_create_log::enable([](const std::string& line) { os::log(line); });
         logf("[bg_trace_rt] recording");
     }
     if (config.xmem_ring_start_ms != UINT64_MAX) {

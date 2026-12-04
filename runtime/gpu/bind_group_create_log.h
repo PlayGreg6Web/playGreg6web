@@ -1,0 +1,87 @@
+#pragma once
+
+// Opt-in breakdown of why the bridge creates bind groups (#2419; on with the boot option
+// "bind_group_trace"). Every CreateBindGroup2 the bridge emits is compared with the previous group
+// the same command list created for the same layout: which kinds of entries changed (buffer offset /
+// buffer id or size / texture / view / sampler / entry count), and through which plan source
+// (root descriptor, descriptor table, heap-indexed). Its content hash is also remembered in a
+// bounded set, so a group created again with content created before (destroyed in between) is
+// counted. Every window a `[bg_create]` line carries the deltas of these and of the caller's totals.
+//
+// Off: enabled() is one relaxed load and nothing else runs.
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <string>
+#include <utility>
+
+#include "abi/playgta6_abi.h"
+
+namespace playgta6::gpu::bind_group_create_log {
+
+// Bits of a create's difference from the previous create of the same layout by the same list.
+enum Diff : uint32_t {
+    kFirst = 1u << 0,         // no previous create of this layout by this list
+    kSame = 1u << 1,          // identical entries
+    kCount = 1u << 2,         // another entry count or binding / resource type order
+    kBufferOffset = 1u << 3,  // a buffer entry's offset
+    kBufferId = 1u << 4,      // a buffer entry's buffer
+    kTexture = 1u << 5,       // a texture entry's texture
+    kView = 1u << 6,          // a texture entry's view description (same texture)
+    kSampler = 1u << 7,
+    kNullToggle = 1u << 8,    // an entry went null or non-null
+    kSrcRoot = 1u << 9,       // a changed entry is a root descriptor (CBV / SRV / UAV address)
+    kSrcTable = 1u << 10,     // ... a descriptor table entry
+    kSrcHeap = 1u << 11,      // ... a heap-indexed entry
+    kSrcOther = 1u << 12,     // ... anything else (root constants, samplers, unresolved, no plan)
+    kBufferSize = 1u << 13,   // a buffer entry's size (same buffer)
+    kBuffersOnly = 1u << 14,  // only buffer entries changed
+    kBuffersOnlyRelocated = 1u << 15,  // ... and every changed one is bound through a relocated copy
+    kDiffBits = 16,
+};
+
+const char* diff_name(uint32_t bit_index) noexcept;
+
+using LogFn = std::function<void(const std::string&)>;
+
+namespace detail {
+extern std::atomic<bool> g_enabled;
+}
+
+inline bool enabled() noexcept { return detail::g_enabled.load(std::memory_order_relaxed); }
+
+// Clears previous state; `log` gets the `[bg_create]` lines.
+void enable(LogFn log, uint32_t window_ms = 10000);
+void disable();
+
+// Where an entry's resource comes from (kSrc* bits of a changed entry); kRelocated or-ed in when the
+// entry is bound through a relocated copy.
+enum class Source : uint8_t { Other = 0, Root, Table, Heap, kRelocated = 0x80 };
+
+// The Diff mask of `cur` against `prev` (the previous create of the layout; `first`: none).
+// `sources[i]` is entry i's Source (missing entries count as Other).
+uint32_t diff_entries(bool first, std::span<const GpuBindGroupEntry2> prev, std::span<const GpuBindGroupEntry2> cur,
+                      std::span<const Source> sources);
+
+// One CreateBindGroup2 emitted: `diff` is a Diff mask, `content_hash` the hash of its layout, flags
+// and entries; `offsetless_hash` / `rangeless_hash` the same with buffer offsets (and sizes) zeroed:
+// how often a group would repeat if buffer ranges were bound with dynamic offsets (0: not counted).
+void note_create(uint32_t diff, uint64_t content_hash, uint64_t offsetless_hash = 0, uint64_t rangeless_hash = 0);
+
+// The caller's monotonic totals (name, value) logged as deltas next to the create breakdown when a
+// window has elapsed since the previous line (or `force`). Returns true when a line was logged.
+bool maybe_log(std::span<const std::pair<const char*, uint64_t>> totals, bool force = false);
+
+struct Stats {
+    uint64_t creates = 0;
+    uint64_t by_bit[kDiffBits] = {};
+    uint64_t content_seen_before = 0;  // creates whose content hash was created before
+    uint64_t offsetless_seen_before = 0;
+    uint64_t rangeless_seen_before = 0;
+    uint64_t lines = 0;
+};
+Stats stats();
+
+}  // namespace playgta6::gpu::bind_group_create_log

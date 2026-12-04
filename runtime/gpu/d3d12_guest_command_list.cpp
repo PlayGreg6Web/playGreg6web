@@ -2,6 +2,7 @@
 // See d3d12_guest_resources.h for the data-flow model.
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 
 #include "gpu/indirect_writer_trace.h"
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/bind_group_create_log.h"
 #include "gpu/bind_group_trace.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
@@ -170,6 +172,27 @@ const char* work_name(Work w) {
     case Work::Count: break;
     }
     return "?";
+}
+
+// bind_group_create_log: the work totals logged next to each window's create breakdown (#2419).
+static void log_bind_group_window(uint64_t presents) {
+    static constexpr Work kWork[] = {
+        Work::DrawsEmitted, Work::DispatchesEmitted, Work::BindGroupsCreated, Work::BindGroupsRefreshCreated,
+        Work::BindGroupsShared, Work::BindGroupCacheHits, Work::BindGroupCacheMisses, Work::BindGroupMissFirst,
+        Work::BindGroupMissPlan, Work::BindGroupMissTable, Work::BindGroupMissRootView, Work::BindGroupMissHeapIndex,
+        Work::BindGroupMissOnlyTable, Work::BindGroupMissOnlyRootView, Work::BindGroupMissContent,
+        Work::BindGroupsEmptyCreated, Work::BindGroupsSameAsPrev, Work::BindGroupsOffsetsOnly,
+        Work::BindGroupsOffsetsOnlyRoot, Work::BindGroupsMemoryCreated, Work::BindGroupsRecreated, Work::CbvSlotsRelocated,
+        Work::BufferUploads,
+        Work::ResourcesDestroyed};
+    std::array<std::pair<const char*, uint64_t>, std::size(kWork) + 2> totals{};
+    totals[0] = {"presents", presents};
+    const gpu::bind_group_trace::Stats t = gpu::bind_group_trace::stats();
+    totals[1] = {"bg_retired", t.retired};
+    for (size_t i = 0; i < std::size(kWork); ++i) {
+        totals[i + 2] = {work_name(kWork[i]), work_total(kWork[i])};
+    }
+    gpu::bind_group_create_log::maybe_log(totals);
 }
 
 void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats& b) {
@@ -1997,6 +2020,9 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
                                                  {resolved[i]->encoder().data(), resolved[i]->encoder().size()},
                                                  resolved[i]->bridge_state().executions());
         }
+    }
+    if (gpu::bind_group_create_log::enabled()) [[unlikely]] {
+        log_bind_group_window(device.presents());
     }
     write_batch.reset();
     // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.

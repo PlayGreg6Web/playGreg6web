@@ -92,6 +92,7 @@ add_library(playgta6_core STATIC
     gpu/present_pacing.cpp
     gpu/texture_budget.cpp
     gpu/bind_group_budget.cpp
+    gpu/bind_group_create_log.cpp
     gpu/bind_group_trace.cpp
     gpu/ring_oversize.cpp
     gpu/small_texture_pool.cpp
@@ -618,6 +619,9 @@ else()
     add_executable(test_bind_group_trace ../tests/test_bind_group_trace.cpp)
     target_link_libraries(test_bind_group_trace PRIVATE playgta6_core)
     add_test(NAME playgta6_bind_group_trace_tests COMMAND test_bind_group_trace)
+    add_executable(test_bind_group_create_log ../tests/test_bind_group_create_log.cpp)
+    target_link_libraries(test_bind_group_create_log PRIVATE playgta6_core)
+    add_test(NAME playgta6_bind_group_create_log_tests COMMAND test_bind_group_create_log)
     add_executable(test_ring_oversize ../tests/test_ring_oversize.cpp)
     target_link_libraries(test_ring_oversize PRIVATE playgta6_core)
     add_test(NAME playgta6_ring_oversize_tests COMMAND test_ring_oversize)

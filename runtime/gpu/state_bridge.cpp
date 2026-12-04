@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "gpu/bind_group_trace.h"
+#include "gpu/bind_group_create_log.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/int_storage_redirect.h"
@@ -6169,6 +6170,32 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
     return true;
 }
 
+namespace {
+
+// bind_group_create_log: how the created group differs from the previous one of its layout.
+uint32_t created_entries_diff(bool first, const std::vector<GpuBindGroupEntry2>& prev,
+                              const std::vector<GpuBindGroupEntry2>& cur, const d3d::BindGroupPlan* plan,
+                              std::span<const d3d::CachedBindGroup::Relocation> relocations) {
+    using bind_group_create_log::Source;
+    std::vector<Source> sources(cur.size(), Source::Other);
+    for (size_t i = 0; plan != nullptr && i < cur.size() && i < plan->entries().size(); ++i) {
+        const d3d::PlanSource s = plan->entries()[i].source;
+        sources[i] = s == d3d::PlanSource::RootDescriptor ? Source::Root
+                     : s == d3d::PlanSource::DescriptorTable ? Source::Table
+                     : s == d3d::PlanSource::HeapIndexed ? Source::Heap
+                                                          : Source::Other;
+    }
+    for (const d3d::CachedBindGroup::Relocation& r : relocations) {
+        if (r.entry < sources.size()) {
+            sources[r.entry] = static_cast<Source>(static_cast<uint8_t>(sources[r.entry]) |
+                                                   static_cast<uint8_t>(Source::kRelocated));
+        }
+    }
+    return bind_group_create_log::diff_entries(first, prev, cur, sources);
+}
+
+}  // namespace
+
 void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
                                              const std::vector<GpuBindGroupEntry2>& entries,
                                              const d3d::BindGroupPlan* plan) {
@@ -6209,6 +6236,21 @@ void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayou
             ++stats_.bind_groups_offsets_only;
             stats_.bind_groups_offsets_only_root += root_only ? 1u : 0u;
         }
+    }
+    if (bind_group_create_log::enabled()) [[unlikely]] {
+        uint64_t rangeless = 0x9e3779b97f4a7c15ull ^ entries.size();
+        for (GpuBindGroupEntry2 z : entries) {
+            if (z.resource_type == static_cast<uint32_t>(GpuBindResourceType::Buffer)) {
+                z.offset = z.size = 0;
+            }
+            rangeless = hash_combine64(rangeless, fnv1a_hash64(&z, sizeof(z)));
+        }
+        bind_group_create_log::note_create(
+            created_entries_diff(prev.entries.empty(), prev.entries, entries, plan, pending_relocations_),
+            hash_combine64(splitmix64(group.id),
+                           fnv1a_hash64(entries.data(), entries.size() * sizeof(GpuBindGroupEntry2))),
+            hash_combine64(splitmix64(group.id), hash) | 1u, hash_combine64(splitmix64(group.id), rangeless) | 1u);
+        prev.entries.assign(entries.begin(), entries.end());
     }
     prev.count = entries.size();
     prev.hash = hash;

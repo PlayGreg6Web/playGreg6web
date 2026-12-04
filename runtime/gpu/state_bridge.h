@@ -2072,6 +2072,7 @@ private:
         size_t count = 0;
         uint64_t hash = 0;                     // the entries with buffer offsets zeroed
         std::vector<uint64_t> buffer_offsets;  // the buffer entries' offsets, in order
+        std::vector<GpuBindGroupEntry2> entries;  // only while bind_group_create_log is enabled
     };
     std::unordered_map<uint32_t, CreatedEntriesDigest> last_created_entries_;
     std::vector<uint64_t> created_offsets_scratch_;
