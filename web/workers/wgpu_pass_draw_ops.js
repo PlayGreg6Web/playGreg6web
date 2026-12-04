@@ -933,6 +933,8 @@
           } else {
             pass.drawIndirect(indirectBuffer, cmd.offset);
           }
+          const vp = (this._visualProbe && this._visualProbe.enabled) ? this._visualProbe : (processor._visualProbe && processor._visualProbe.enabled) ? processor._visualProbe : null;
+          if (vp && typeof vp.noteIndirectDraw === 'function') vp.noteIndirectDraw(isIndexed ? 'drawIndexedIndirect' : 'drawIndirect', activePipelineId, indirectBuffer, cmd.offset, ps, processor);
         } else if (isIndexed) {
           pass.drawIndexed(
             cmd.indexCount,

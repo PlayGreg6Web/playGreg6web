@@ -109,6 +109,7 @@
         if (visualProbe) {
           this._visualProbePass = null;
           this._visualProbeFramePasses = null;
+          if (typeof visualProbe.resetIndirect === 'function') visualProbe.resetIndirect();
         }
         processor._drainDeferredGpuDestroys(null, DRAIN_DEFERRED_OPTS_IMMEDIATE);
         processor._endSubsystemsForFrame(null);
@@ -495,6 +496,9 @@
             try {
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
               processor._computeDispatchCount += 1;
+              if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
+                visualProbe.noteIndirectDispatch('dispatch', activeComputeId, null, 0, ps, processor, cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
+              }
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
@@ -620,6 +624,9 @@
             try {
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
+              if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
+                visualProbe.noteIndirectDispatch('dispatchIndirect', activeComputeId, dispatchBuf, dispatchOff, ps, processor);
+              }
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
@@ -1140,6 +1147,7 @@
           this._visualProbePass = null;
           if (!readbackOnly) {
             this._visualProbeFramePasses = null;
+            if (typeof visualProbe.resetIndirect === 'function') visualProbe.resetIndirect();
           }
         }
         ps.allowMidFrameSubmitSplit = false;
@@ -1284,7 +1292,10 @@
           visualProbe.recordPassSummary(framePasses[i]);
         }
       }
-      if (!shouldCapture) return;
+      if (!shouldCapture) {
+        if (typeof visualProbe.resetIndirect === 'function') visualProbe.resetIndirect();
+        return;
+      }
 
       const explicitLogFn =
         typeof processor._visualProbeLogFn === 'function' ? processor._visualProbeLogFn : null;
@@ -1412,6 +1423,12 @@
           const pending = visualProbe.captureFrameTextures(processor.device, candidates, captureOpts);
           if (pending && typeof pending.then === 'function') {
             processor._lastVisualProbeCapturePromise = pending.catch(() => []);
+          }
+          if (typeof visualProbe.captureFrameIndirect === 'function') {
+            const pInd = visualProbe.captureFrameIndirect(processor.device, captureOpts);
+            if (pInd && typeof pInd.then === 'function') {
+              processor._lastVisualProbeIndirectPromise = pInd.catch(() => null);
+            }
           }
         } catch (_) {
           // Non-fatal: visual probe capture must never disrupt presentation.

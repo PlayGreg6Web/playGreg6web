@@ -1378,7 +1378,7 @@
               : initPayload.maxLiveShaderModules !== undefined ? initPayload.maxLiveShaderModules
                 : options.maxLiveShaderModules !== undefined ? options.maxLiveShaderModules
                   : initPayload.maxLive !== undefined ? initPayload.maxLive
-                    : options.maxLive !== undefined ? options.maxLive : 256,
+                    : options.maxLive !== undefined ? options.maxLive : 1024,
         maxResidentWgslBytes:
           initPayload.maxResidentWgslBytes !== undefined ? initPayload.maxResidentWgslBytes
             : options.maxResidentWgslBytes !== undefined ? options.maxResidentWgslBytes

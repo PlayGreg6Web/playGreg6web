@@ -672,8 +672,33 @@
     getPassSummaries() { return EMPTY_ARRAY; },
     formatPassReport() { return ''; },
     captureFrameTextures() { return RESOLVED_EMPTY; },
+    noteIndirectDispatch() {},
+    noteIndirectDraw() {},
+    captureFrameIndirect() { return Promise.resolve(null); },
+    resetIndirect() {},
     reset() {},
   });
+
+  function resolveIndirectProbeModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6FrameIndirectProbe) {
+      return globalThis.PlayGta6FrameIndirectProbe;
+    }
+    if (root && typeof root === 'object' && root.PlayGta6FrameIndirectProbe) {
+      return root.PlayGta6FrameIndirectProbe;
+    }
+    if (typeof module !== 'undefined' && module.exports && typeof require === 'function') {
+      try { return require('./frame_indirect_probe.js'); } catch (_) {}
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./frame_indirect_probe.js');
+        if (typeof globalThis !== 'undefined' && globalThis.PlayGta6FrameIndirectProbe) {
+          return globalThis.PlayGta6FrameIndirectProbe;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
 
   function createFrameVisualProbe(opts) {
     if (!opts || opts.enabled !== true) return DISABLED_PROBE;
@@ -692,6 +717,11 @@
     const maxReadbackBytes = Number.isFinite(opts.maxReadbackBytes)
       ? Math.max(0, opts.maxReadbackBytes) : DEFAULT_CONFIG.maxReadbackBytes;
     const logFn = typeof opts.logFn === 'function' ? opts.logFn : defaultLogFn;
+    const indirectMod = resolveIndirectProbeModule();
+    const indirectProbe =
+      indirectMod && typeof indirectMod.createFrameIndirectProbe === 'function'
+        ? indirectMod.createFrameIndirectProbe({ logFn })
+        : null;
     const config = Object.freeze({
       enabled: true, heavyFrames: Object.freeze(Array.from(heavyFrameSet)),
       minDrawsForHeavy, minPassesForHeavy, maxTexturesPerCapture, maxReadbackBytes,
@@ -748,7 +778,29 @@
           frameIndex: co && Number.isFinite(co.frameIndex) ? co.frameIndex : currentFrameIndex,
         });
       },
-      reset() { passes.length = 0; heavyFrameCount = 0; currentFrameIndex = null; },
+      noteIndirectDispatch(kind, pid, buffer, offset, ps, processor, gx, gy, gz) {
+        if (indirectProbe) indirectProbe.noteIndirectDispatch(kind, pid, buffer, offset, ps, processor, gx, gy, gz);
+      },
+      noteIndirectDraw(kind, pid, buffer, offset, ps, processor) {
+        if (indirectProbe) indirectProbe.noteIndirectDraw(kind, pid, buffer, offset, ps, processor);
+      },
+      captureFrameIndirect(device, captureOpts) {
+        if (!indirectProbe) return Promise.resolve(null);
+        const co = captureOpts && typeof captureOpts === 'object' ? captureOpts : null;
+        return indirectProbe.captureFrameIndirect(device, {
+          logFn: co && typeof co.logFn === 'function' ? co.logFn : logFn,
+          frameIndex: co && Number.isFinite(co.frameIndex) ? co.frameIndex : currentFrameIndex,
+        });
+      },
+      resetIndirect() {
+        if (indirectProbe) indirectProbe.reset();
+      },
+      reset() {
+        passes.length = 0;
+        heavyFrameCount = 0;
+        currentFrameIndex = null;
+        if (indirectProbe) indirectProbe.reset();
+      },
     };
   }
 
