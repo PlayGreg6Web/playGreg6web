@@ -961,6 +961,13 @@
       maxLive: processor._shaderModuleLru.maxLive,
       maxBytes: processor._shaderModuleLru.maxBytes,
       canEvict: (id) => {
+        if (
+          processor._slotAwaitedRangedShaders &&
+          processor._slotAwaitedRangedShaders.size > 0 &&
+          processor._slotAwaitedRangedShaders.has(id)
+        ) {
+          return false;
+        }
         if (isReferencedByPendingRangedPipeline(processor, id)) {
           return false;
         }

@@ -457,15 +457,25 @@
         processor && processor._pendingRangedPipelines
           ? processor._pendingRangedPipelines.get(pipelineId) || null
           : null;
-      if (pendingRec && pendingRec.promotedDemand !== true) {
-        pendingRec.promotedDemand = true;
-        const q = processor._rangedShaderCompileQueue;
-        const sids = pendingRec.shaderIds;
-        if (Array.isArray(q) && q.length > 0 && Array.isArray(sids) && sids.length > 0) {
-          for (let i = 0; i < q.length; i += 1) {
-            const job = q[i];
-            if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
-              job.demandPromoted = true;
+      if (pendingRec) {
+        const nextHits = (pendingRec.demandHits || 0) + 1;
+        pendingRec.demandHits = nextHits;
+        const firstDemand = pendingRec.promotedDemand !== true;
+        if (firstDemand) {
+          pendingRec.promotedDemand = true;
+        }
+        if (firstDemand || (nextHits <= 64 && (nextHits & (nextHits - 1)) === 0)) {
+          const q = processor._rangedShaderCompileQueue;
+          const sids = pendingRec.shaderIds;
+          if (Array.isArray(q) && q.length > 0 && Array.isArray(sids) && sids.length > 0) {
+            for (let i = 0; i < q.length; i += 1) {
+              const job = q[i];
+              if (job && job.shaderId !== undefined && sids.includes(job.shaderId)) {
+                job.demandPromoted = true;
+                if (!(typeof job.demandHits === 'number' && job.demandHits >= nextHits)) {
+                  job.demandHits = nextHits;
+                }
+              }
             }
           }
         }

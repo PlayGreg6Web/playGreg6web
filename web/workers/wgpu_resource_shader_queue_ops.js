@@ -26,6 +26,63 @@
       isNodeNonBrowserRuntimeLocal,
     } = deps;
 
+    const DEFAULT_NON_MEGA_AGING_GRACE_MS = 1000;
+    const DEFAULT_NON_MEGA_AGING_BYTES_PER_MS = (16 * 1024) / 1000;
+    const DEFAULT_NON_MEGA_STARVATION_AGE_MS = 8000;
+    const DEFAULT_DEMAND_HIT_BYTE_CREDIT = 1024;
+    const MAX_DEMAND_HIT_BYTE_CREDIT = 64 * 1024;
+    const DEFAULT_MEGA_STARVATION_AGE_MS = 4000;
+    const DEFAULT_MEGA_STARVATION_NON_MEGA_INTERVAL = 8;
+
+    function getJobAgeMs(job, nowMs) {
+      if (!job || typeof job.enqueuedMs !== 'number' || !Number.isFinite(job.enqueuedMs)) {
+        return 0;
+      }
+      const age = nowMs - job.enqueuedMs;
+      return age > 0 ? age : 0;
+    }
+
+    function getEffectiveNonMegaBytes(job, byteLength, ageMs, agingGraceMs) {
+      let eff = byteLength;
+      if (ageMs >= agingGraceMs) {
+        eff -= Math.floor((ageMs - agingGraceMs) * DEFAULT_NON_MEGA_AGING_BYTES_PER_MS);
+      }
+      if (job && job.demandPromoted === true) {
+        const hits =
+          typeof job.demandHits === 'number' && job.demandHits > 1 ? job.demandHits - 1 : 0;
+        if (hits > 0) {
+          const credit = hits * DEFAULT_DEMAND_HIT_BYTE_CREDIT;
+          eff -= credit < MAX_DEMAND_HIT_BYTE_CREDIT ? credit : MAX_DEMAND_HIT_BYTE_CREDIT;
+        }
+      }
+      return eff > 0 ? eff : 0;
+    }
+
+    function isBetterAgedOrEffBytes(
+      candAged,
+      bestAged,
+      candAge,
+      bestAge,
+      candEffBytes,
+      bestEffBytes,
+      candBytes,
+      bestBytes,
+      candSeq,
+      bestSeq
+    ) {
+      if (candAged !== bestAged) {
+        return candAged;
+      }
+      if (candAged) {
+        if (candAge !== bestAge) return candAge > bestAge;
+        if (candBytes !== bestBytes) return candBytes < bestBytes;
+        return candSeq < bestSeq;
+      }
+      if (candEffBytes !== bestEffBytes) return candEffBytes < bestEffBytes;
+      if (candBytes !== bestBytes) return candBytes < bestBytes;
+      return candSeq < bestSeq;
+    }
+
     TargetProto.resolveShaderPayload = function resolveShaderPayload(processor, id, stage, rawCode, trimmed, hashOnlyHex) {
       const stageName = this._stageCodeToName(stage) || 'vertex';
       let code = rawCode;
@@ -163,6 +220,9 @@
       processor._rangedShaderWaitingForReadbacks = false;
       processor._rangedShaderReadbackYieldStartMs = 0;
       processor._consecutiveGraphicsRangedCompiles = 0;
+      processor._consecutiveComputeRangedCompiles = 0;
+      processor._nonMegaCompilesSinceLastMega = 0;
+      processor._lastMegaRangedDequeueMs = 0;
       processor._rangedShaderMegaInFlight = false;
       processor._rangedShaderWaitingForPipelineIdle = false;
       processor._rangedShaderPipelineYieldStartMs = 0;
@@ -265,8 +325,13 @@
       const byteLength = Number.isFinite(rawBytes) && rawBytes >= 0 ? rawBytes : Number.MAX_SAFE_INTEGER;
       const shaderId = meta && meta.shaderId !== undefined ? meta.shaderId : undefined;
       let demandPromoted = Boolean(meta && meta.demandPromoted === true);
+      let demandHits =
+        meta && typeof meta.demandHits === 'number' && Number.isFinite(meta.demandHits) && meta.demandHits > 0
+          ? Math.floor(meta.demandHits)
+          : demandPromoted
+            ? 1
+            : 0;
       if (
-        !demandPromoted &&
         shaderId !== undefined &&
         processor._pendingRangedPipelines &&
         processor._pendingRangedPipelines.size > 0
@@ -274,7 +339,10 @@
         for (const rec of processor._pendingRangedPipelines.values()) {
           if (rec && rec.promotedDemand === true && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(shaderId)) {
             demandPromoted = true;
-            break;
+            const recHits = typeof rec.demandHits === 'number' && rec.demandHits > 0 ? rec.demandHits : 1;
+            if (recHits > demandHits) {
+              demandHits = recHits;
+            }
           }
         }
       }
@@ -292,6 +360,7 @@
           isGraphics,
           byteLength,
           demandPromoted: demandPromoted || slotAwaited,
+          demandHits: demandHits > 0 ? demandHits : slotAwaited ? 1 : 0,
           slotAwaited,
           seq: ++processor._rangedShaderCompileSeq,
           enqueuedMs: typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now(),
@@ -318,6 +387,95 @@
         if (awaitedIdx !== -1) return awaitedIdx;
       }
 
+      const nowMs = typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now();
+      const nonMegaStarvationAgeMs =
+        typeof processor._rangedShaderAgingThresholdMs === 'number' &&
+        processor._rangedShaderAgingThresholdMs >= 0
+          ? processor._rangedShaderAgingThresholdMs
+          : DEFAULT_NON_MEGA_STARVATION_AGE_MS;
+      const nonMegaAgingGraceMs = Math.min(DEFAULT_NON_MEGA_AGING_GRACE_MS, nonMegaStarvationAgeMs);
+      const megaStarvationAgeMs =
+        typeof processor._megaShaderStarvationAgeMs === 'number' &&
+        processor._megaShaderStarvationAgeMs >= 0
+          ? processor._megaShaderStarvationAgeMs
+          : DEFAULT_MEGA_STARVATION_AGE_MS;
+      const megaNonMegaInterval =
+        typeof processor._megaShaderNonMegaInterval === 'number' &&
+        processor._megaShaderNonMegaInterval > 0
+          ? processor._megaShaderNonMegaInterval
+          : DEFAULT_MEGA_STARVATION_NON_MEGA_INTERVAL;
+
+      // Bounded qMega (>= 256 KiB) anti-starvation: allow at most 1 mega shader to launch
+      // ahead of non-mega shaders once past its pipeline-busy defer bound AND either it has
+      // waited >= megaStarvationAgeMs since the last mega launch or >= megaNonMegaInterval
+      // non-mega shaders have compiled since the last mega launch.
+      if (
+        processor._rangedShaderMegaInFlight !== true &&
+        (processor._activeRangedShaderCompiles || 0) === 0
+      ) {
+        let bestMegaIdx = -1;
+        let bestMegaDemand = false;
+        let bestMegaGraphics = false;
+        let bestMegaAge = -1;
+        let bestMegaBytes = Number.MAX_SAFE_INTEGER;
+        let bestMegaSeq = Number.MAX_SAFE_INTEGER;
+        for (let i = 0; i < len; i += 1) {
+          const cand = q[i];
+          if (!cand) continue;
+          const candBytes =
+            typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+          if (candBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+          if (typeof cand.enqueuedMs !== 'number' || !Number.isFinite(cand.enqueuedMs)) continue;
+          const candAge = getJobAgeMs(cand, nowMs);
+          const candDemand = cand.demandPromoted === true;
+          const candGraphics = cand.isGraphics !== false;
+          const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
+          if (
+            bestMegaIdx === -1 ||
+            (candDemand !== bestMegaDemand && candDemand) ||
+            (candDemand === bestMegaDemand &&
+              ((candGraphics !== bestMegaGraphics && candGraphics) ||
+                (candGraphics === bestMegaGraphics &&
+                  (candAge > bestMegaAge ||
+                    (candAge === bestMegaAge &&
+                      (candBytes < bestMegaBytes ||
+                        (candBytes === bestMegaBytes && candSeq < bestMegaSeq)))))))
+          ) {
+            bestMegaIdx = i;
+            bestMegaDemand = candDemand;
+            bestMegaGraphics = candGraphics;
+            bestMegaAge = candAge;
+            bestMegaBytes = candBytes;
+            bestMegaSeq = candSeq;
+          }
+        }
+        if (bestMegaIdx !== -1) {
+          const hasAsyncPipeWork = this._hasAsyncPipelineWork(processor);
+          const baseMaxYieldMs = processor._maxPipelineCapacityYieldMs;
+          const megaDeferBoundMs = hasAsyncPipeWork
+            ? baseMaxYieldMs === 0
+              ? Infinity
+              : Math.max(
+                  typeof baseMaxYieldMs === 'number' && baseMaxYieldMs > 0 ? baseMaxYieldMs : 0,
+                  DEFAULT_MEGA_PIPELINE_DEFER_MAX_MS
+                )
+            : 0;
+          const nonMegaSinceLastMega = processor._nonMegaCompilesSinceLastMega || 0;
+          const lastMegaDequeueMs = processor._lastMegaRangedDequeueMs || 0;
+          const sinceLastMegaMs =
+            lastMegaDequeueMs > 0 ? Math.max(0, nowMs - lastMegaDequeueMs) : bestMegaAge;
+          const megaPastDefer = bestMegaAge >= megaDeferBoundMs;
+          const megaIntervalDue = nonMegaSinceLastMega >= megaNonMegaInterval && megaPastDefer;
+          const megaAgeDue =
+            bestMegaAge >= megaStarvationAgeMs &&
+            sinceLastMegaMs >= megaStarvationAgeMs &&
+            megaPastDefer;
+          if (megaIntervalDue || megaAgeDue) {
+            return bestMegaIdx;
+          }
+        }
+      }
+
       const consecutiveGraphics = processor._consecutiveGraphicsRangedCompiles || 0;
       const consecutiveCompute = processor._consecutiveComputeRangedCompiles || 0;
       const defaultGraphicsQuota = isNodeNonBrowserRuntimeLocal()
@@ -339,6 +497,9 @@
       if (graphicsQuotaReached) {
         let bestComputeIdx = -1;
         let bestComputeDemand = false;
+        let bestComputeAged = false;
+        let bestComputeAge = 0;
+        let bestComputeEffBytes = Number.MAX_SAFE_INTEGER;
         let bestComputeBytes = Number.MAX_SAFE_INTEGER;
         let bestComputeSeq = Number.MAX_SAFE_INTEGER;
         for (let i = 0; i < len; i += 1) {
@@ -346,19 +507,35 @@
           if (!cand || cand.isGraphics !== false) continue;
           const candBytes =
             typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
-          // Never promote >= 256 KiB mega compute shaders ahead of normal (< 256 KiB) shaders.
+          // Never promote >= 256 KiB mega compute shaders via the non-mega graphics/compute quota.
           if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
           const candDemand = cand.demandPromoted === true;
+          const candAge = getJobAgeMs(cand, nowMs);
+          const candAged = candAge >= nonMegaStarvationAgeMs;
+          const candEffBytes = getEffectiveNonMegaBytes(cand, candBytes, candAge, nonMegaAgingGraceMs);
           const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
           if (
             bestComputeIdx === -1 ||
             (candDemand && !bestComputeDemand) ||
             (candDemand === bestComputeDemand &&
-              (candBytes < bestComputeBytes ||
-                (candBytes === bestComputeBytes && candSeq < bestComputeSeq)))
+              isBetterAgedOrEffBytes(
+                candAged,
+                bestComputeAged,
+                candAge,
+                bestComputeAge,
+                candEffBytes,
+                bestComputeEffBytes,
+                candBytes,
+                bestComputeBytes,
+                candSeq,
+                bestComputeSeq
+              ))
           ) {
             bestComputeIdx = i;
             bestComputeDemand = candDemand;
+            bestComputeAged = candAged;
+            bestComputeAge = candAge;
+            bestComputeEffBytes = candEffBytes;
             bestComputeBytes = candBytes;
             bestComputeSeq = candSeq;
           }
@@ -371,6 +548,9 @@
       if (computeQuotaReached) {
         let bestGraphicsIdx = -1;
         let bestGraphicsDemand = false;
+        let bestGraphicsAged = false;
+        let bestGraphicsAge = 0;
+        let bestGraphicsEffBytes = Number.MAX_SAFE_INTEGER;
         let bestGraphicsBytes = Number.MAX_SAFE_INTEGER;
         let bestGraphicsSeq = Number.MAX_SAFE_INTEGER;
         for (let i = 0; i < len; i += 1) {
@@ -380,16 +560,32 @@
             typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
           if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
           const candDemand = cand.demandPromoted === true;
+          const candAge = getJobAgeMs(cand, nowMs);
+          const candAged = candAge >= nonMegaStarvationAgeMs;
+          const candEffBytes = getEffectiveNonMegaBytes(cand, candBytes, candAge, nonMegaAgingGraceMs);
           const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
           if (
             bestGraphicsIdx === -1 ||
             (candDemand && !bestGraphicsDemand) ||
             (candDemand === bestGraphicsDemand &&
-              (candBytes < bestGraphicsBytes ||
-                (candBytes === bestGraphicsBytes && candSeq < bestGraphicsSeq)))
+              isBetterAgedOrEffBytes(
+                candAged,
+                bestGraphicsAged,
+                candAge,
+                bestGraphicsAge,
+                candEffBytes,
+                bestGraphicsEffBytes,
+                candBytes,
+                bestGraphicsBytes,
+                candSeq,
+                bestGraphicsSeq
+              ))
           ) {
             bestGraphicsIdx = i;
             bestGraphicsDemand = candDemand;
+            bestGraphicsAged = candAged;
+            bestGraphicsAge = candAge;
+            bestGraphicsEffBytes = candEffBytes;
             bestGraphicsBytes = candBytes;
             bestGraphicsSeq = candSeq;
           }
@@ -401,36 +597,81 @@
 
       let bestIdx = 0;
       let best = q[0];
+      let bestGraphics = Boolean(best && best.isGraphics !== false);
+      let bestDemand = Boolean(best && best.demandPromoted === true);
+      let bestBytes =
+        best && typeof best.byteLength === 'number' ? best.byteLength : Number.MAX_SAFE_INTEGER;
+      let bestNonMega = bestBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
+      let bestAge = getJobAgeMs(best, nowMs);
+      let bestAged = bestNonMega && bestAge >= nonMegaStarvationAgeMs;
+      let bestEffBytes = bestNonMega
+        ? getEffectiveNonMegaBytes(best, bestBytes, bestAge, nonMegaAgingGraceMs)
+        : bestBytes;
+      let bestSeq = best && typeof best.seq === 'number' ? best.seq : 0;
+
       for (let i = 1; i < len; i += 1) {
         const cand = q[i];
-        const candGraphics = cand && cand.isGraphics !== false;
-        const bestGraphics = best && best.isGraphics !== false;
+        const candGraphics = Boolean(cand && cand.isGraphics !== false);
         const candDemand = Boolean(cand && cand.demandPromoted === true);
-        const bestDemand = Boolean(best && best.demandPromoted === true);
         const candBytes =
           cand && typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
-        const bestBytes =
-          best && typeof best.byteLength === 'number' ? best.byteLength : Number.MAX_SAFE_INTEGER;
         const candNonMega = candBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
-        const bestNonMega = bestBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
-        const candDemandNonMega = candDemand && candNonMega;
-        const bestDemandNonMega = bestDemand && bestNonMega;
+        const candAge = getJobAgeMs(cand, nowMs);
+        const candAged = candNonMega && candAge >= nonMegaStarvationAgeMs;
+        const candEffBytes = candNonMega
+          ? getEffectiveNonMegaBytes(cand, candBytes, candAge, nonMegaAgingGraceMs)
+          : candBytes;
         const candSeq = cand && typeof cand.seq === 'number' ? cand.seq : i;
-        const bestSeq = best && typeof best.seq === 'number' ? best.seq : bestIdx;
-        if (
-          (candNonMega && !bestNonMega) ||
-          (candNonMega === bestNonMega &&
-            ((candDemandNonMega && !bestDemandNonMega) ||
-              (candDemandNonMega === bestDemandNonMega &&
-                ((candGraphics && !bestGraphics) ||
-                  (candGraphics === bestGraphics &&
-                    ((candDemand && !bestDemand) ||
-                      (candDemand === bestDemand &&
-                        (candBytes < bestBytes ||
-                          (candBytes === bestBytes && candSeq < bestSeq)))))))))
-        ) {
+
+        let take = false;
+        if (candNonMega !== bestNonMega) {
+          take = candNonMega;
+        } else if (candNonMega) {
+          if (candDemand !== bestDemand) {
+            take = candDemand;
+          } else if (candAged !== bestAged) {
+            take = candAged;
+          } else if (candGraphics !== bestGraphics) {
+            take = candGraphics;
+          } else {
+            take = isBetterAgedOrEffBytes(
+              candAged,
+              bestAged,
+              candAge,
+              bestAge,
+              candEffBytes,
+              bestEffBytes,
+              candBytes,
+              bestBytes,
+              candSeq,
+              bestSeq
+            );
+          }
+        } else {
+          // Both mega: prefer demanded, then graphics, then oldest waiting mega, then smaller bytes/seq.
+          if (candDemand !== bestDemand) {
+            take = candDemand;
+          } else if (candGraphics !== bestGraphics) {
+            take = candGraphics;
+          } else if (candAge !== bestAge) {
+            take = candAge > bestAge;
+          } else if (candBytes !== bestBytes) {
+            take = candBytes < bestBytes;
+          } else {
+            take = candSeq < bestSeq;
+          }
+        }
+        if (take) {
           bestIdx = i;
           best = cand;
+          bestGraphics = candGraphics;
+          bestDemand = candDemand;
+          bestBytes = candBytes;
+          bestNonMega = candNonMega;
+          bestAge = candAge;
+          bestAged = candAged;
+          bestEffBytes = candEffBytes;
+          bestSeq = candSeq;
         }
       }
       return bestIdx;
@@ -450,6 +691,34 @@
       }
       if (best && best.slotAwaited === true && processor._slotAwaitedRangedShaders) {
         processor._slotAwaitedRangedShaders.delete(best.shaderId);
+      }
+      const bestBytes =
+        best && typeof best.byteLength === 'number' && Number.isFinite(best.byteLength)
+          ? best.byteLength
+          : 0;
+      const bestIsMega = bestBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES;
+      if (bestIsMega) {
+        processor._nonMegaCompilesSinceLastMega = 0;
+        processor._lastMegaRangedDequeueMs =
+          typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now();
+      } else if (best) {
+        let hasWaitingMega = false;
+        for (let i = 0; i < q.length; i += 1) {
+          const item = q[i];
+          if (
+            item &&
+            typeof item.byteLength === 'number' &&
+            item.byteLength >= DEFAULT_MEGA_SHADER_COMPILE_BYTES &&
+            typeof item.enqueuedMs === 'number' &&
+            Number.isFinite(item.enqueuedMs)
+          ) {
+            hasWaitingMega = true;
+            break;
+          }
+        }
+        processor._nonMegaCompilesSinceLastMega = hasWaitingMega
+          ? (processor._nonMegaCompilesSinceLastMega || 0) + 1
+          : 0;
       }
       if (best && best.isGraphics === false) {
         processor._consecutiveGraphicsRangedCompiles = 0;

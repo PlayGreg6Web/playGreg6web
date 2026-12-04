@@ -527,6 +527,11 @@
         deviceGeneration: processor._deviceGeneration,
         deferredOnly,
         hadReadyShader: false,
+        promotedDemand: Boolean(prevPending && prevPending.promotedDemand === true),
+        demandHits:
+          prevPending && typeof prevPending.demandHits === 'number' && prevPending.demandHits > 0
+            ? prevPending.demandHits
+            : 0,
         pendingSinceMs:
           prevPending && typeof prevPending.pendingSinceMs === 'number'
             ? prevPending.pendingSinceMs
@@ -571,60 +576,83 @@
         }
       }
 
-      for (let i = 0; i < readyToBuild.length; i += 1) {
-        const rec = readyToBuild[i];
-        if (processor._destroyed || processor._deviceLost || processor._deviceRecovering || !processor.device) {
-          break;
+      const batchLru = readyToBuild.length > 1 ? processor._shaderModuleLru || null : null;
+      let batchPinnedIds = null;
+      if (batchLru && typeof batchLru.pin === 'function' && typeof batchLru.unpin === 'function') {
+        batchPinnedIds = [];
+        for (let i = 0; i < readyToBuild.length; i += 1) {
+          const sids = readyToBuild[i].shaderIds;
+          for (let j = 0; j < sids.length; j += 1) {
+            const sid = sids[j];
+            if (sid && batchLru.has(sid)) {
+              batchLru.pin(sid);
+              batchPinnedIds.push(sid);
+            }
+          }
         }
-        if (rec.deviceGeneration !== processor._deviceGeneration) {
-          continue;
-        }
-        let allShadersReady = true;
-        for (let j = 0; j < rec.shaderIds.length; j += 1) {
-          const entry = processor.shaderModules.get(rec.shaderIds[j]);
-          if (!entry || entry.pendingRanged || entry.rangedFailed || entry.oversizedRejected) {
-            allShadersReady = false;
+      }
+      try {
+        for (let i = 0; i < readyToBuild.length; i += 1) {
+          const rec = readyToBuild[i];
+          if (processor._destroyed || processor._deviceLost || processor._deviceRecovering || !processor.device) {
             break;
           }
-        }
-        if (!allShadersReady) {
-          // #2419: building an earlier pipeline of this batch can LRU-evict a shader this one
-          // needs; eviction re-arms it as lazy/pending ranged. Re-queue instead of dropping the
-          // pipeline (it would never be rebuilt: draws then hit "render pipeline N not found").
-          let requeue = false;
+          if (rec.deviceGeneration !== processor._deviceGeneration) {
+            continue;
+          }
+          let allShadersReady = true;
           for (let j = 0; j < rec.shaderIds.length; j += 1) {
-            const sid = rec.shaderIds[j];
-            const entry = processor.shaderModules.get(sid);
-            if (entry && entry.lazyRanged) {
-              processor._triggerLazyRangedShaderResolve(sid, entry);
-            }
-            if (processor._isRangedShaderPending(sid)) {
-              requeue = true;
+            const entry = processor.shaderModules.get(rec.shaderIds[j]);
+            if (!entry || entry.pendingRanged || entry.rangedFailed || entry.oversizedRejected) {
+              allShadersReady = false;
+              break;
             }
           }
-          if (requeue) {
-            processor._pendingRangedPipelines.set(rec.id, rec);
+          if (!allShadersReady) {
+            // #2419: building an earlier pipeline of this batch can LRU-evict a shader this one
+            // needs; eviction re-arms it as lazy/pending ranged. Re-queue instead of dropping the
+            // pipeline (it would never be rebuilt: draws then hit "render pipeline N not found").
+            let requeue = false;
+            for (let j = 0; j < rec.shaderIds.length; j += 1) {
+              const sid = rec.shaderIds[j];
+              const entry = processor.shaderModules.get(sid);
+              if (entry && entry.lazyRanged) {
+                processor._triggerLazyRangedShaderResolve(sid, entry);
+              }
+              if (processor._isRangedShaderPending(sid)) {
+                requeue = true;
+              }
+            }
+            if (requeue) {
+              processor._pendingRangedPipelines.set(rec.id, rec);
+            }
+            continue;
           }
-          continue;
+          const view = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);
+          if (rec.opcode === OPCODES.CREATE_RENDER_PIPELINE) {
+            processor._handleCreateRenderPipeline(view, 0);
+          } else if (rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE) {
+            processor._handleCreateComputePipeline(view, 0);
+          } else if (
+            rec.opcode === OPCODES.CREATE_RENDER_PIPELINE2 ||
+            rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE2
+          ) {
+            processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
+          }
+          if (rec.promotedDemand === true && processor.asyncPipelineCache) {
+            const targetKind =
+              rec.kind === 'compute' || rec.kind === 'compute2' ? 'compute' : 'render';
+            if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
+              processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
+            } else if (typeof processor.asyncPipelineCache.promote === 'function') {
+              processor.asyncPipelineCache.promote(rec.id, 'critical', targetKind);
+            }
+          }
         }
-        const view = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);
-        if (rec.opcode === OPCODES.CREATE_RENDER_PIPELINE) {
-          processor._handleCreateRenderPipeline(view, 0);
-        } else if (rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE) {
-          processor._handleCreateComputePipeline(view, 0);
-        } else if (
-          rec.opcode === OPCODES.CREATE_RENDER_PIPELINE2 ||
-          rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE2
-        ) {
-          processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
-        }
-        if (rec.promotedDemand === true && processor.asyncPipelineCache) {
-          const targetKind =
-            rec.kind === 'compute' || rec.kind === 'compute2' ? 'compute' : 'render';
-          if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
-            processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
-          } else if (typeof processor.asyncPipelineCache.promote === 'function') {
-            processor.asyncPipelineCache.promote(rec.id, 'critical', targetKind);
+      } finally {
+        if (batchPinnedIds !== null) {
+          for (let i = 0; i < batchPinnedIds.length; i += 1) {
+            batchLru.unpin(batchPinnedIds[i]);
           }
         }
       }

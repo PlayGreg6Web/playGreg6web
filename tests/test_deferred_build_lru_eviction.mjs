@@ -742,10 +742,10 @@ struct VsOut {
 });
 
 // =============================================================================
-// 6. Fix 3: wgpu_worker_init defaults maxLivePackShaderModules=128 (12 MiB cap intact)
+// 6. Fix 3: wgpu_worker_init defaults maxLivePackShaderModules=256 & maxResidentWgslBytes=24 MiB
 // =============================================================================
 
-test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=128 by default while preserving 12 MiB WGSL cap & explicit overrides', async () => {
+test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=256 and 24 MiB WGSL cap by default while preserving explicit overrides', async () => {
   // Standalone ShaderModuleLru default remains untouched (32, 12 MiB).
   assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
   assert.equal(DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
@@ -794,16 +794,18 @@ test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=128 by default whi
 
   const defaultProc = await makeInit();
   const defaultStats = defaultProc.getShaderModuleLruStats();
-  assert.equal(defaultStats.maxLive, 128, 'live worker init should default ShaderModuleLru maxLive to 128');
-  assert.equal(defaultStats.maxWgslBytes, 12 * 1024 * 1024, '12 MiB WGSL byte budget must remain intact');
+  assert.equal(defaultStats.maxLive, 256, 'live worker init should default ShaderModuleLru maxLive to 256');
+  assert.equal(defaultStats.maxWgslBytes, 24 * 1024 * 1024, 'live worker init should default WGSL byte budget to 24 MiB');
   defaultProc.destroy();
 
-  const unlimitedProc = await makeInit({ maxLivePackShaderModules: null });
+  const unlimitedProc = await makeInit({ maxLivePackShaderModules: null, maxResidentWgslBytes: null });
   assert.equal(unlimitedProc.getShaderModuleLruStats().maxLive, Infinity, 'explicit null must still mean Infinity');
+  assert.equal(unlimitedProc.getShaderModuleLruStats().maxWgslBytes, Infinity, 'explicit null WGSL budget must mean Infinity');
   unlimitedProc.destroy();
 
-  const customProc = await makeInit({ maxLivePackShaderModules: 48 });
+  const customProc = await makeInit({ maxLivePackShaderModules: 48, maxResidentWgslBytes: 8 * 1024 * 1024 });
   assert.equal(customProc.getShaderModuleLruStats().maxLive, 48, 'explicit numeric override must be honored');
+  assert.equal(customProc.getShaderModuleLruStats().maxWgslBytes, 8 * 1024 * 1024, 'explicit WGSL byte override must be honored');
   customProc.destroy();
 });
 
