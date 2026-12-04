@@ -14,7 +14,8 @@
 // indirect count. A pass at or over the threshold is logged as `[gpu_pass_time_slow]` (bounded); the
 // histogram and the slowest passes are logged as `[gpu_pass_time]` every SUMMARY_MS and on device.lost
 // (with the last timed passes), so a GPU hang (DXGI_ERROR_DEVICE_HUNG at ~2 s) can be told apart from
-// a congested GPU process.
+// a congested GPU process. A compute pass that opens with an indirect dispatch is split into one timed
+// pass per dispatch once a slow indirect pass was seen (gpu_pass_dispatch_split.js, `[gpu_dispatch_time]`).
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6GpuPassTimestamps) and Node CommonJS.
 (function initPlayGta6GpuPassTimestamps(root) {
@@ -42,6 +43,19 @@
   const BUFFER_USAGE_COPY_DST = 0x0008;
   const BUFFER_USAGE_QUERY_RESOLVE = 0x0200;
   const MAP_MODE_READ = 0x0001;
+  const ARGS_STRIDE = 16;  // per pass: indirect args copied by the dispatch splitter
+
+  function loadDispatchSplit() {
+    const key = 'PlayGta6GpuPassDispatchSplit';
+    if (root && root[key]) return root[key];
+    try {
+      if (typeof importScripts === 'function') importScripts('./gpu_pass_dispatch_split.js');
+      else if (typeof require === 'function') return require('./gpu_pass_dispatch_split.js');
+    } catch (_) {
+      // Optional: per-dispatch splitting stays off.
+    }
+    return (root && root[key]) || null;
+  }
 
   /** `gpuPassTime` option / query value -> slow-pass threshold in ms, or 0 when off (1/true = default). */
   function resolveSlowPassMs(value) {
@@ -171,6 +185,8 @@
       this.submits = 0;
       this._lastSummaryAt = 0;
       this._dumped = false;
+      const split = options.split === true ? loadDispatchSplit() : null;
+      this._split = split ? new split.DispatchSplitter(this, { armed: options.splitArmed === true }) : null;
     }
 
     /** Wraps device.createCommandEncoder / queue.submit; returns false without `timestamp-query`. */
@@ -217,7 +233,9 @@
         encoder[name] = function (desc) {
           const note = desc && desc.timestampWrites ? null : self._claimPass(state, kind);
           const pass = begin.call(encoder, note ? self._withWrites(desc, note) : desc);
-          return note ? self._wrapPass(pass, note) : pass;
+          if (!note) return pass;
+          const wrapped = self._wrapPass(pass, note);
+          return kind === 'c' && self._split ? self._split.wrap(encoder, begin, desc, wrapped, note, state) : wrapped;
         };
       }
       const finish = encoder.finish;
@@ -260,6 +278,10 @@
         dY: new Uint32Array(cap),
         dZ: new Uint32Array(cap),
         dInd: new Uint8Array(cap),
+        grp: null,  // dispatch splitter: group / dispatch this note times, indirect args copied, state-only pass
+        dis: null,
+        args: false,
+        drop: false,
       };
     }
 
@@ -281,6 +303,10 @@
       note.nDraw = 0;
       note.wg = 0;
       note.dCount = 0;
+      note.grp = null;
+      note.dis = null;
+      note.args = false;
+      note.drop = false;
       slot.notes.push(note);
       return note;
     }
@@ -295,7 +321,9 @@
         const slot = {
           querySet: device.createQuerySet({ type: 'timestamp', count: MAX_PASSES_PER_SLOT * 2 }),
           resolve: device.createBuffer({ size: bytes, usage: BUFFER_USAGE_QUERY_RESOLVE | BUFFER_USAGE_COPY_SRC }),
-          read: device.createBuffer({ size: bytes, usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST }),
+          read: device.createBuffer({ size: bytes + MAX_PASSES_PER_SLOT * ARGS_STRIDE, usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST }),
+          argOff: bytes,
+          hasArgs: false,
           notes: [],
           _notePool: notePool,
         };
@@ -383,6 +411,36 @@
       }
       this._pipelineIds.set(pipeline, id);
       return id;
+    }
+
+    /** Internal shader id of a compute pipeline id; -1 when unknown. */
+    _shaderId(pipelineId) {
+      const meta = this._processor && this._processor._computePipelineMeta;
+      const m = meta && typeof meta.get === 'function' ? meta.get(pipelineId) : null;
+      return m && Number.isInteger(m.csShaderId) ? m.csShaderId : -1;
+    }
+
+    /** Pack hash of an internal shader id; null when unknown. */
+    _shaderHash(shaderId) {
+      const mods = this._processor && this._processor.shaderModules;
+      const m = shaderId >= 0 && mods && typeof mods.get === 'function' ? mods.get(shaderId) : null;
+      return (m && (m.resolvedHash || m.requestedHash || m.hashHex)) || null;
+    }
+
+    /** Bound bind-group ids of groups 0..3; [id, flags] when flagged (1 = dummy binding, 2 = zero-pad CBV). */
+    _boundGroups() {
+      const proc = this._processor;
+      const groups = proc && proc._boundBindGroups;
+      if (!groups || typeof groups.get !== 'function') return null;
+      const tracker = proc._diagnosticsTracker;
+      const out = [];
+      for (let g = 0; g < 4; g += 1) {
+        const e = groups.get(g);
+        const id = e && Number.isInteger(e.bindGroupId) ? e.bindGroupId : 0;
+        const flags = id > 0 && tracker && typeof tracker.getBindGroupFlags === 'function' ? tracker.getBindGroupFlags(id) : 0;
+        out.push(flags !== 0 ? [id, flags] : id);
+      }
+      return out;
     }
 
     /** Resolves a normalized shader hash string for `pid` (using callback or processor metadata), or null. */
@@ -700,9 +758,10 @@
 
     _map(slot) {
       const n = slot.notes.length * 2;
+      const mapBytes = slot.hasArgs ? slot.argOff + MAX_PASSES_PER_SLOT * ARGS_STRIDE : n * 8;
       let mapped;
       try {
-        mapped = slot.read.mapAsync(MAP_MODE_READ, 0, n * 8);
+        mapped = slot.read.mapAsync(MAP_MODE_READ, 0, mapBytes);
       } catch (_) {
         this._retire(slot, false);
         return;
@@ -710,12 +769,21 @@
       Promise.resolve(mapped).then(
         () => {
           try {
-            const t = new BigUint64Array(slot.read.getMappedRange(0, n * 8));
+            const range = slot.read.getMappedRange(0, mapBytes);
+            const t = new BigUint64Array(range, 0, n);
+            const a = slot.hasArgs ? new Uint32Array(range, slot.argOff, MAX_PASSES_PER_SLOT * (ARGS_STRIDE / 4)) : null;
             for (let i = 0; i < slot.notes.length; i += 1) {
+              const note = slot.notes[i];
               const begin = t[i * 2];
               const end = t[i * 2 + 1];
-              if (begin === 0n || end < begin) this.invalidPasses += 1;
-              else this._record(slot.notes[i], Number(end - begin) / 1e6);
+              const ok = !(begin === 0n || end < begin);
+              if (!ok) this.invalidPasses += 1;
+              if (note.grp) {
+                const k = i * (ARGS_STRIDE / 4);
+                this._split.onNoteTimed(note, ok ? Number(end - begin) / 1e6 : null, a && note.args ? [a[k], a[k + 1], a[k + 2]] : null);
+              } else if (ok && !note.drop) {
+                this._record(note, Number(end - begin) / 1e6);
+              }
             }
             slot.read.unmap();
           } catch (_) {
@@ -730,6 +798,7 @@
 
     _retire(slot, reuse) {
       slot.notes.length = 0;
+      slot.hasArgs = false;
       if (reuse && !this._dumped) {
         this._free.push(slot);
         return;
@@ -746,7 +815,26 @@
 
     _record(note, ms) {
       const pCopy = note.p.slice();
-      const rec = { k: note.k, ms: round2(ms), p: pCopy, nDisp: note.nDisp, nInd: note.nInd, nDraw: note.nDraw, wg: note.wg, t: Math.round(this._now()) };
+      this._recordRec({ k: note.k, ms: round2(ms), p: pCopy, nDisp: note.nDisp, nInd: note.nInd, nDraw: note.nDraw, wg: note.wg, t: Math.round(this._now()) }, ms, note);
+    }
+
+    /** A split pass (all its dispatches resolved) counts as one pass of the summed dispatch time. */
+    _recordSplitPass(grp, ms) {
+      const p = [];
+      let nInd = 0;
+      let wg = 0;
+      for (const d of grp.d) {
+        if (p.length < MAX_PIPELINES_PER_PASS && !p.includes(d.p)) p.push(d.p);
+        if (d.ind) nInd += 1;
+        else if (d.g[0] * d.g[1] * d.g[2] > wg) wg = d.g[0] * d.g[1] * d.g[2];
+      }
+      this._recordRec({ k: 'c', ms: round2(ms), p, nDisp: grp.d.length, nInd, nDraw: 0, wg, t: Math.round(this._now()), split: grp.pass }, ms, null);
+    }
+
+    /** Pass statistics and the slow-pass log; `note` is the recorded pass, null for a split pass. */
+    _recordRec(rec, ms, note) {
+      if (this._split) this._split.onPassTimed(rec);
+      const pCopy = rec.p;
       this.timedPasses += 1;
       this.sumPassMs += ms;
       if (ms > this.maxPassMs) this.maxPassMs = ms;
@@ -759,6 +847,7 @@
         if (this._top.length > TOP_PASSES) this._top.pop();
       }
       const isIsolatedCompletion =
+        note !== null &&
         note.k === 'c' &&
         note.nDisp === 1 &&
         pCopy.length === 1 &&
@@ -768,16 +857,16 @@
       }
       if (ms >= this.slowPassMs) {
         this.slowPasses += 1;
-        const hashes = this._resolvePassHashes(pCopy, note.k);
+        const hashes = this._resolvePassHashes(pCopy, rec.k);
         if (hashes !== null) rec.h = hashes;
         if (this.slowPasses <= MAX_SLOW_LOGS) {
           const payload = Object.assign({ n: this.slowPasses }, rec);
-          if (note.dCount > 0) {
+          if (note !== null && note.dCount > 0) {
             payload.dispatches = this._materializeDispatches(note);
           }
           this._emit(`[gpu_pass_time_slow] ${JSON.stringify(payload)}`);
         }
-        if (!isIsolatedCompletion && note.k === 'c' && this._autoIsolateSlowPasses) {
+        if (note !== null && !isIsolatedCompletion && note.k === 'c' && this._autoIsolateSlowPasses) {
           this._registerSlowCandidatesFromNote(note);
         }
       }
@@ -801,6 +890,7 @@
       if (this._totalIsolatedSamples > 0) {
         base.slowDispatches = this.getSlowDispatchSummary();
       }
+      if (this._split) base.split = this._split.summary();
       return Object.assign(base, extra || {});
     }
 
@@ -840,7 +930,7 @@
   function installIfEnabled(device, processor, value, options = null) {
     const slowPassMs = resolveSlowPassMs(value);
     if (slowPassMs <= 0) return null;
-    const opts = options && typeof options === 'object' ? Object.assign({}, options, { slowPassMs }) : { slowPassMs };
+    const opts = Object.assign({ split: true }, options && typeof options === 'object' ? options : null, { slowPassMs });
     const pt = new GpuPassTimestamps(opts);
     return pt.install(device, processor) ? pt : null;
   }
