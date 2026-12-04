@@ -232,6 +232,11 @@ pub struct FssmStageMetadata {
     /// Optional GFX10.3 `SPI_PS_INPUT_ENA` hardware register mask parsed from `ps_rec + 0x188`
     /// (`ext + 0x134`), defining the exact input VGPR packing order for PS built-ins.
     pub ps_input_ena: Option<u32>,
+    /// GFX10.3 `COMPUTE_PGM_RSRC2` of the compute record (`cs_rec + 0x54 + 0x24`): the user-data
+    /// SGPR count and the `TGID_*_EN` / `TG_SIZE_EN` system SGPRs the hardware seeds after it.
+    pub cs_pgm_rsrc2: Option<u32>,
+    /// `COMPUTE_NUM_THREAD_X/Y/Z` of the compute record (`cs_rec + 0x54 + 0x28..0x34`).
+    pub cs_num_threads: Option<[u32; 3]>,
 }
 
 /// Parse an Xbox Series `FSSM` (`version == 0x101`) metadata blob into [`FssmStageMetadata`].
@@ -350,6 +355,24 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
             && ena != 0
         {
             meta.ps_input_ena = Some(ena);
+        }
+    }
+
+    // Compute slot at pl + 0x60
+    if let Some(cs_rec_u64) = read_u64(pl, 0x60)
+        && cs_rec_u64 != FSSM_ABSENT
+        && let Ok(cs_rec) = usize::try_from(cs_rec_u64)
+        && let Some(ext) = cs_rec.checked_add(FSSM_RECORD_BYTES)
+        && let Some(rsrc2) = read_u32(pl, ext.checked_add(0x24)?)
+    {
+        meta.cs_pgm_rsrc2 = Some(rsrc2);
+        let threads = [
+            read_u32(pl, ext.checked_add(0x28)?),
+            read_u32(pl, ext.checked_add(0x2c)?),
+            read_u32(pl, ext.checked_add(0x30)?),
+        ];
+        if let [Some(x), Some(y), Some(z)] = threads {
+            meta.cs_num_threads = Some([x, y, z]);
         }
     }
 
