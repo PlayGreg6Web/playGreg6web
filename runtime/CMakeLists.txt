@@ -142,6 +142,7 @@ add_library(playgta6_core STATIC
     guest/memory_model.cpp
     guest/boot.cpp
     guest/export_counters.cpp
+    guest/bink_rate.cpp
     guest/audio_probes.cpp
     guest/guest_watch.cpp
     guest/guest_probe.cpp
