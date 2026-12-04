@@ -248,6 +248,13 @@ void test_selection_only_written_buffers() {
     r = state.report_json();
     CHECK(contains(r, "\"selected\": 2") && contains(r, "\"unwritten\": 1") && contains(r, "\"resident_resources\": 2"));
     CHECK(!writes_into(enc, b.meta, mark).empty());  // header + 2 ranges
+    // A rescan that names the same buffers (another heap, same words) keeps the selection.
+    CHECK(contains(r, "\"selections\": 2"));
+    Heap h2(8);
+    HeapWords source2(h2.heap, words);
+    state.prepare(h2.heap, &source2, state.next_serial(), false, enc, &copies);
+    r = state.report_json();
+    CHECK(copies.empty() && contains(r, "\"heap_scans\": 2") && contains(r, "\"selections\": 2"));
     dh::configure(dh::Options{});
 }
 
