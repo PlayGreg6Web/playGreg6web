@@ -1378,12 +1378,12 @@
               : initPayload.maxLiveShaderModules !== undefined ? initPayload.maxLiveShaderModules
                 : options.maxLiveShaderModules !== undefined ? options.maxLiveShaderModules
                   : initPayload.maxLive !== undefined ? initPayload.maxLive
-                    : options.maxLive !== undefined ? options.maxLive : 1024,
+                    : options.maxLive !== undefined ? options.maxLive : resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.resolveWorkerMaxLiveModules?.(initPayload.shaderModuleMb ?? options.shaderModuleMb) ?? 1024,
         maxResidentWgslBytes:
           initPayload.maxResidentWgslBytes !== undefined ? initPayload.maxResidentWgslBytes
             : options.maxResidentWgslBytes !== undefined ? options.maxResidentWgslBytes
               : initPayload.maxWgslBytes !== undefined ? initPayload.maxWgslBytes
-                : options.maxWgslBytes !== undefined ? options.maxWgslBytes : 48 * 1024 * 1024,
+                : options.maxWgslBytes !== undefined ? options.maxWgslBytes : resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.resolveWorkerWgslBudgetBytes?.(initPayload.shaderModuleMb ?? options.shaderModuleMb) ?? 48 * 1024 * 1024,
         shaderCompileSliceBudgetMs:
           initPayload.shaderCompileSliceBudgetMs !== undefined
             ? initPayload.shaderCompileSliceBudgetMs
@@ -1428,7 +1428,7 @@
       bindProcessorPrewarmBridge(state.processor, initPayload);
       installPacketExtensions(state.processor);
       resolveSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js')?.installIfEnabled(device, state.processor, initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs); // #2419 opt-in submit breadcrumbs
-      resolveSiblingModule('PlayGta6GpuSubmitCap', './gpu_submit_cap.js')?.installIfEnabled(state.processor, initPayload.submitCap ?? options.submitCap); // #2419 opt-in smaller submits
+      resolveSiblingModule('PlayGta6GpuSubmitCap', './gpu_submit_cap.js')?.installIfEnabled(state.processor, initPayload.submitCap ?? options.submitCap); resolveSiblingModule('PlayGta6ShaderModuleChurn', './shader_module_churn.js')?.installIfEnabled(device, state.processor, initPayload.shaderChurn ?? options.shaderChurn); // #2419 opt-in smaller submits; opt-in shader-module churn counters
       if (initPayload.computeNoSkip ?? options.computeNoSkip) state.processor._computeNoSkip = true; // #2419 opt-in: build pending compute pipelines synchronously instead of skipping dispatches
       if (initPayload.bgTrace ?? options.bgTrace) resolveSiblingModule('PlayGta6BindGroupLifecycleTrace', './bind_group_lifecycle_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in bind-group id lifecycle trace
       if (initPayload.rbTrace ?? options.rbTrace) resolveSiblingModule('PlayGta6ReadbackStallTrace', './readback_stall_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in read-back / drain stall trace

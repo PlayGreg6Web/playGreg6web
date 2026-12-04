@@ -9495,6 +9495,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping (#2419)",
     )
     p.add_argument(
+        "--shader-churn",
+        action="store_true",
+        help="opt-in shader-module churn counters (?shaderChurn=1, web/workers/shader_module_churn.js): "
+        "per-45 s [shader-churn] lines with createShaderModule calls, re-creations and shadow-LRU misses (#2419)",
+    )
+    p.add_argument(
+        "--shader-module-mb",
+        type=int,
+        default=None,
+        metavar="N",
+        help="worker shader-module LRU WGSL budget in MiB (?shaderModuleMb=N, 8..1024; default scales "
+        "with device memory, web/workers/shader_module_lru.js) (#2419)",
+    )
+    p.add_argument(
         "--visual-probe",
         action="store_true",
         default=False,
@@ -9692,6 +9706,10 @@ def _run(
         if not 1 <= args.submit_cap <= 64:
             raise RunnerError("--submit-cap must be 1..64")
         pipeline_warm_query = [*pipeline_warm_query, ("submitCap", str(args.submit_cap))]
+    if args.shader_churn:
+        pipeline_warm_query = [*pipeline_warm_query, ("shaderChurn", "1")]
+    if args.shader_module_mb is not None:
+        pipeline_warm_query = [*pipeline_warm_query, ("shaderModuleMb", str(args.shader_module_mb))]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),
