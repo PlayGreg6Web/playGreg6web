@@ -15,6 +15,15 @@
   const MAX_FORMAT_IDS = 255;
   const MAX_INTERNED_VIEW_DESCS = 256;
   const DEFAULT_V2_BG_DEDUP_LIMIT = 4096;
+  // Adaptive admission (#2419): when almost nothing is reused, store only 1 in 2^shift misses
+  // instead of inserting + evicting a record per miss; a direct-mapped ghost table of recently
+  // evicted / skipped hashes detects reuse that would come back and restores full admission
+  // (or grows the cap when the working set just does not fit).
+  const DEDUP_WINDOW_STORES = 2048; // window length in lookups or stores
+  const DEDUP_SAMPLED_ADMIT_SHIFT = 3;
+  const DEDUP_LOW_REUSE_DIVISOR = 32;
+  const DEDUP_GHOST_BITS = 13;
+  const DEDUP_MAX_GROWTH = 2;
   const MAX_ENTRY_POOL_PER_LEN = 4;
   const MAX_ENTRY_POOL_LENGTH = 64;
 
@@ -637,6 +646,63 @@
       this.hits = 0;
       this.misses = 0;
       this.evictions = 0;
+      this.lookups = 0;
+      this.admitSkips = 0;
+      this.ghostHits = 0;
+      this._baseMaxEntries = this.maxEntries;
+      this._admitShift = 0;
+      this._admitCounter = 0;
+      this._ghost = new Int32Array(1 << DEDUP_GHOST_BITS);
+      this._wLookups = 0;
+      this._wHits = 0;
+      this._wStores = 0;
+      this._wGhost = 0;
+    }
+
+    getStats() {
+      return {
+        size: this._entries.size,
+        maxEntries: this.maxEntries,
+        lookups: this.lookups,
+        hits: this.hits,
+        misses: this.misses,
+        evictions: this.evictions,
+        admitSkips: this.admitSkips,
+        ghostHits: this.ghostHits,
+        sampledAdmission: this._admitShift > 0,
+      };
+    }
+
+    // Returns false when this miss should not be stored (sampled admission under low reuse).
+    _admit(hash) {
+      const gi = hash & ((1 << DEDUP_GHOST_BITS) - 1);
+      const ghost = this._ghost[gi] === hash;
+      if (ghost) {
+        this.ghostHits += 1;
+        this._wGhost += 1;
+      }
+      this._wStores += 1;
+      if (this._wStores >= DEDUP_WINDOW_STORES) this._adaptAdmission();
+      if (this._admitShift === 0 || ghost) return true;
+      this._admitCounter += 1;
+      if ((this._admitCounter & ((1 << this._admitShift) - 1)) === 0) return true;
+      this._ghost[gi] = hash;
+      this.admitSkips += 1;
+      return false;
+    }
+
+    _adaptAdmission() {
+      const reused = this._wHits + this._wGhost;
+      const grow = this._wGhost * 4 > this._wStores && this._wStores * 8 >= DEDUP_WINDOW_STORES;
+      if (grow && this.maxEntries < this._baseMaxEntries * DEDUP_MAX_GROWTH) {
+        this.maxEntries *= 2;
+      }
+      this._admitShift =
+        reused * DEDUP_LOW_REUSE_DIVISOR < this._wLookups + this._wStores ? DEDUP_SAMPLED_ADMIT_SHIFT : 0;
+      this._wLookups = 0;
+      this._wHits = 0;
+      this._wStores = 0;
+      this._wGhost = 0;
     }
 
     get size() {
@@ -829,6 +895,8 @@
       if (this._destroyed || this._entries.size === 0 || count <= 0) return null;
       const hash = this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
       if (hash === null) return null;
+      this.lookups += 1;
+      if (++this._wLookups >= DEDUP_WINDOW_STORES) this._adaptAdmission();
       const bucket = this._hashBuckets.get(hash);
       if (!bucket) return null;
       for (let i = 0; i < bucket.length; i += 1) {
@@ -842,10 +910,10 @@
             this._deleteEntry(rec.key, rec, -1, null);
             return null;
           }
-          // O(1) LRU refresh.
-          this._entries.delete(rec.key);
-          this._entries.set(rec.key, rec);
+          // Second-chance LRU: mark referenced; eviction requeues it instead of a reorder per hit.
+          rec.ref = true;
           this.hits += 1;
+          this._wHits += 1;
           return rec.bindGroup;
         }
       }
@@ -859,6 +927,8 @@
       }
       const hash = this._computeHashEntries(layout, entries, gpuObjectIdFn);
       if (hash === null) return null;
+      this.lookups += 1;
+      if (++this._wLookups >= DEDUP_WINDOW_STORES) this._adaptAdmission();
       const bucket = this._hashBuckets.get(hash);
       if (!bucket) return null;
       for (let i = 0; i < bucket.length; i += 1) {
@@ -872,9 +942,10 @@
             this._deleteEntry(rec.key, rec, -1, null);
             return null;
           }
-          this._entries.delete(rec.key);
-          this._entries.set(rec.key, rec);
+          // Second-chance LRU: mark referenced; eviction requeues it instead of a reorder per hit.
+          rec.ref = true;
           this.hits += 1;
+          this._wHits += 1;
           return rec.bindGroup;
         }
       }
@@ -906,7 +977,7 @@
         return;
       }
       const hash = this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
-      if (hash === null) return;
+      if (hash === null || !this._admit(hash)) return;
       const existingBucket = this._hashBuckets.get(hash);
       if (existingBucket) {
         for (let i = 0; i < existingBucket.length; i += 1) {
@@ -1014,10 +1085,9 @@
         this._deleteEntry(key, rec, -1, null);
         return null;
       }
-      // LRU refresh on hit.
-      this._entries.delete(key);
-      this._entries.set(key, rec);
+      rec.ref = true;
       this.hits += 1;
+      this._wHits += 1;
       return rec.bindGroup;
     }
 
@@ -1125,6 +1195,7 @@
         bufSizes,
         extraResources: trackedExtras,
         resourceIds: trackedIds,
+        ref: false,
       };
       this._entries.set(key, rec);
       if (hash !== null) {
@@ -1154,10 +1225,21 @@
         this._linkGpuObjects(key, trackedExtras);
       }
       this.misses += 1;
+      let requeues = 0;
       while (this._entries.size > this.maxEntries) {
         const oldestKey = this._entries.keys().next().value;
         if (oldestKey === undefined) break;
         const oldestRec = this._entries.get(oldestKey);
+        if (oldestRec.ref === true && requeues < this._entries.size) {
+          oldestRec.ref = false;
+          this._entries.delete(oldestKey);
+          this._entries.set(oldestKey, oldestRec);
+          requeues += 1;
+          continue;
+        }
+        if (oldestRec.hash !== null) {
+          this._ghost[oldestRec.hash & ((1 << DEDUP_GHOST_BITS) - 1)] = oldestRec.hash;
+        }
         this._deleteEntry(oldestKey, oldestRec, -1, null);
         this.evictions += 1;
       }

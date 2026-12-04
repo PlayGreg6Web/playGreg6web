@@ -1738,6 +1738,7 @@ class RenderStatePackets {
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
       sampleTypeHintsCount: hintsCount,
       sampleTypeHintsConflictSummary: hintsRecorder && typeof hintsRecorder.getConflictSummary === 'function' ? hintsRecorder.getConflictSummary() : null,
+      v2BindGroupDedup: this._v2BindGroupDedupCache && typeof this._v2BindGroupDedupCache.getStats === 'function' ? this._v2BindGroupDedupCache.getStats() : null,
       warnings: this._snapshotWarnings(),
     };
     if (hintsCount > 0 && hintsRecorder && typeof hintsRecorder.toArray === 'function') {

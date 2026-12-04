@@ -104,6 +104,18 @@
   /**
    * Bounded live GPUBindGroup LRU budget & per-layout top-leaker census tracker.
    */
+  // Reused per call (single-threaded worker): no closure or temporary list per CreateBindGroup2.
+  const bgDepScratch = [];
+
+  function pushBgDep(n, depKind, resId) {
+    const dk = makeBgDepKey(depKind, resId);
+    for (let k = 0; k < n; k += 1) {
+      if (bgDepScratch[k] === dk) return n;
+    }
+    bgDepScratch[n] = dk;
+    return n + 1;
+  }
+
   class WgpuBindGroupBudget {
     /**
      * @param {{
@@ -337,7 +349,7 @@
         return;
       }
 
-      const entry = { id, layoutId: lid, lastUseFrame: f };
+      const entry = { id, layoutId: lid, lastUseFrame: f, requeuePass: 0 };
       this._entries.set(id, entry);
       this._tailId = id;
 
@@ -356,7 +368,7 @@
     }
 
     /**
-     * Mark a live bind group as used on `frame` in O(1) time (zero allocs; tail-check fast path).
+     * Mark a live bind group as used on `frame` in O(1) time (zero allocs, no reorder).
      *
      * @param {number} id
      * @param {number} [frame=0]
@@ -370,13 +382,9 @@
       if (entry === undefined) {
         return false;
       }
-      const f = this._noteFrame(frame);
-      entry.lastUseFrame = f;
-      if (this._tailId !== id) {
-        this._entries.delete(id);
-        this._entries.set(id, entry);
-        this._tailId = id;
-      }
+      // No Map reorder per bind (#2419): evictOverBudget requeues recently used entries lazily.
+      entry.lastUseFrame = this._noteFrame(frame);
+      this._tailId = id;
       return true;
     }
 
@@ -704,62 +712,33 @@
       if (!view || payloadBytes < 16) {
         return 0;
       }
-      let firstDep = -1;
-      let depList = null;
-
-      const addKey = (depKind, resId) => {
-        const rid = resId >>> 0;
-        if (rid === 0) return;
-        const dk = makeBgDepKey(depKind, rid);
-        if (firstDep === -1) {
-          firstDep = dk;
-          return;
-        }
-        if (depList === null) {
-          if (dk === firstDep) return;
-          depList = [firstDep, dk];
-          return;
-        }
-        for (let j = 0; j < depList.length; j += 1) {
-          if (depList[j] === dk) return;
-        }
-        depList.push(dk);
-      };
-
       const lid = (layoutId !== undefined ? layoutId : view.getUint32(payloadOffset + 4, true)) >>> 0;
-      if (lid > 0) {
-        addKey(BG_DEP_KIND_LAYOUT, lid);
-      }
+      let n = lid > 0 ? pushBgDep(0, BG_DEP_KIND_LAYOUT, lid) : 0;
       const count = view.getUint32(payloadOffset + 8, true);
       if (count <= MAX_CREATE_BIND_GROUP2_ENTRIES && 16 + count * 48 <= payloadBytes) {
         for (let i = 0; i < count; i += 1) {
           const eo = payloadOffset + 16 + i * 48;
           const entryType = view.getUint32(eo + 4, true);
-          const resId = view.getUint32(eo + 8, true);
+          const resId = view.getUint32(eo + 8, true) >>> 0;
           if (resId === 0) continue;
           if (entryType === BIND_RESOURCE_TYPE_BUFFER) {
-            addKey(BG_DEP_KIND_BUFFER, resId);
+            n = pushBgDep(n, BG_DEP_KIND_BUFFER, resId);
           } else if (entryType === BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
-            addKey(BG_DEP_KIND_TEXTURE, resId);
+            n = pushBgDep(n, BG_DEP_KIND_TEXTURE, resId);
           } else if (entryType === BIND_RESOURCE_TYPE_SAMPLER) {
-            addKey(BG_DEP_KIND_SAMPLER, resId);
+            n = pushBgDep(n, BG_DEP_KIND_SAMPLER, resId);
           }
         }
       }
-
-      if (firstDep === -1) {
+      if (n === 0) {
         return 0;
       }
-      if (depList === null) {
-        this._bgToDeps.set(bgId, firstDep);
-        this._addDepEdge(firstDep, bgId);
-        return 1;
+      const deps = n === 1 ? bgDepScratch[0] : bgDepScratch.slice(0, n);
+      this._bgToDeps.set(bgId, deps);
+      for (let i = 0; i < n; i += 1) {
+        this._addDepEdge(bgDepScratch[i], bgId);
       }
-      this._bgToDeps.set(bgId, depList);
-      for (let i = 0; i < depList.length; i += 1) {
-        this._addDepEdge(depList[i], bgId);
-      }
-      return depList.length;
+      return n;
     }
 
     /**
@@ -993,18 +972,28 @@
       const onEvict = opts && typeof opts.onEvict === 'function' ? opts.onEvict : null;
 
       this._evictionPasses += 1;
+      const pass = this._evictionPasses;
       let evictedCount = 0;
       let skippedNoReplay = 0;
 
+      // Map order is creation / requeue order, not last use (touch does not reorder). A recently
+      // used entry is moved to the tail once per pass; reaching one already moved means every
+      // remaining entry was requeued this pass.
       for (const [id, entry] of this._entries) {
         if (this._entries.size <= targetMax) {
           break;
         }
         const idleFrames = frameNow - entry.lastUseFrame;
         if (idleFrames <= idleThreshold) {
-          if (this._framesMonotonic) {
+          if (!this._framesMonotonic) {
+            continue;
+          }
+          if (entry.requeuePass === pass) {
             break;
           }
+          entry.requeuePass = pass;
+          this._entries.delete(id);
+          this._entries.set(id, entry);
           continue;
         }
         if (canEvict !== null && !canEvict(id, entry.layoutId)) {

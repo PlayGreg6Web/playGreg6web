@@ -217,105 +217,69 @@
     }
   }
 
+  // Reused per call (single-threaded worker): no closure or temporary list per CreateBindGroup.
+  const replayDepScratch = [];
+
+  function pushReplayDep(n, depKind, resId) {
+    const depKey = makeReplayDepKey(depKind, resId);
+    for (let k = 0; k < n; k += 1) {
+      if (replayDepScratch[k] === depKey) return n;
+    }
+    replayDepScratch[n] = depKey;
+    return n + 1;
+  }
+
+  function pushReplayEntryDeps(n, view, entryOff, count, stride) {
+    for (let i = 0; i < count; i += 1) {
+      const resType = view.getUint32(entryOff + i * stride + 4, true);
+      const resId = view.getUint32(entryOff + i * stride + 8, true);
+      if (resId === 0) continue;
+      if (resType === REPLAY_BIND_RESOURCE_TYPE_BUFFER) {
+        n = pushReplayDep(n, REPLAY_DEP_KIND_BUFFER, resId);
+      } else if (resType === REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
+        n = pushReplayDep(n, REPLAY_DEP_KIND_TEXTURE, resId);
+      } else if (resType === REPLAY_BIND_RESOURCE_TYPE_SAMPLER) {
+        n = pushReplayDep(n, REPLAY_DEP_KIND_SAMPLER, resId);
+      }
+    }
+    return n;
+  }
+
   function indexReplayBindGroupDeps(processor, bgId, opcode, view, payloadOffset, payloadBytes) {
     unlinkReplayBindGroupDeps(processor, bgId);
     if (payloadBytes < 16) {
       return;
     }
-
-    let firstDep = -1;
-    let depList = null;
-
-    const recordDep = (depKind, resId) => {
-      if (resId === 0) {
-        return;
-      }
-      const depKey = makeReplayDepKey(depKind, resId);
-      if (firstDep === -1) {
-        firstDep = depKey;
-        return;
-      }
-      if (depList === null) {
-        if (depKey === firstDep) {
-          return;
-        }
-        depList = [firstDep, depKey];
-        return;
-      }
-      for (let k = 0; k < depList.length; k += 1) {
-        if (depList[k] === depKey) {
-          return;
-        }
-      }
-      depList.push(depKey);
-    };
-
+    let n = 0;
     if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP2) {
       const layoutId = view.getUint32(payloadOffset + 4, true);
-      if (layoutId > 0) {
-        recordDep(REPLAY_DEP_KIND_LAYOUT, layoutId);
-      }
+      if (layoutId > 0) n = pushReplayDep(n, REPLAY_DEP_KIND_LAYOUT, layoutId);
       const count = view.getUint32(payloadOffset + 8, true);
       if (count > 0 && count <= REPLAY_MAX_BIND_GROUP_ENTRIES && 16 + count * 48 <= payloadBytes) {
-        for (let i = 0; i < count; i += 1) {
-          const entryOff = payloadOffset + 16 + i * 48;
-          const resType = view.getUint32(entryOff + 4, true);
-          const resId = view.getUint32(entryOff + 8, true);
-          if (resId === 0) {
-            continue;
-          }
-          if (resType === REPLAY_BIND_RESOURCE_TYPE_BUFFER) {
-            recordDep(REPLAY_DEP_KIND_BUFFER, resId);
-          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
-            recordDep(REPLAY_DEP_KIND_TEXTURE, resId);
-          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_SAMPLER) {
-            recordDep(REPLAY_DEP_KIND_SAMPLER, resId);
-          }
-        }
+        n = pushReplayEntryDeps(n, view, payloadOffset + 16, count, 48);
       }
     } else if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP) {
       const pipelineOrLayoutId = view.getUint32(payloadOffset + 4, true);
-      if (pipelineOrLayoutId > 0) {
-        recordDep(REPLAY_DEP_KIND_PIPELINE, pipelineOrLayoutId);
-      }
-      const entryCount = view.getUint32(payloadOffset + 12, true);
-      if (
-        entryCount > 0 &&
-        entryCount <= REPLAY_MAX_BIND_GROUP_ENTRIES &&
-        16 + entryCount * 32 <= payloadBytes
-      ) {
-        for (let i = 0; i < entryCount; i += 1) {
-          const entryOff = payloadOffset + 16 + i * 32;
-          const resType = view.getUint32(entryOff + 4, true);
-          const resId = view.getUint32(entryOff + 8, true);
-          if (resId === 0) {
-            continue;
-          }
-          if (resType === REPLAY_BIND_RESOURCE_TYPE_BUFFER) {
-            recordDep(REPLAY_DEP_KIND_BUFFER, resId);
-          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
-            recordDep(REPLAY_DEP_KIND_TEXTURE, resId);
-          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_SAMPLER) {
-            recordDep(REPLAY_DEP_KIND_SAMPLER, resId);
-          }
-        }
+      if (pipelineOrLayoutId > 0) n = pushReplayDep(n, REPLAY_DEP_KIND_PIPELINE, pipelineOrLayoutId);
+      const count = view.getUint32(payloadOffset + 12, true);
+      if (count > 0 && count <= REPLAY_MAX_BIND_GROUP_ENTRIES && 16 + count * 32 <= payloadBytes) {
+        n = pushReplayEntryDeps(n, view, payloadOffset + 16, count, 32);
       }
     }
-
-    if (firstDep === -1) {
+    if (n === 0) {
       return;
     }
-
     if (!processor._replayBindGroupDeps) {
       processor._replayBindGroupDeps = new Map();
     }
-    if (depList === null) {
-      processor._replayBindGroupDeps.set(bgId, firstDep);
-      addReplayBindGroupDepEdge(processor, firstDep, bgId);
+    if (n === 1) {
+      processor._replayBindGroupDeps.set(bgId, replayDepScratch[0]);
+      addReplayBindGroupDepEdge(processor, replayDepScratch[0], bgId);
       return;
     }
+    const depList = replayDepScratch.slice(0, n);
     processor._replayBindGroupDeps.set(bgId, depList);
-    for (let i = 0; i < depList.length; i += 1) {
+    for (let i = 0; i < n; i += 1) {
       addReplayBindGroupDepEdge(processor, depList[i], bgId);
     }
   }
@@ -1778,10 +1742,12 @@
       if (processor._replayBindGroupTailId === id) {
         return;
       }
+      // Second-chance LRU (#2419): flag the entry instead of a Map delete + set per bind;
+      // evictOldestReplayBindGroup requeues flagged entries once.
       const key = processor._replayBindGroupKeys.get(id);
-      if (key !== undefined) {
-        processor._replayBindGroupKeys.delete(id);
-        processor._replayBindGroupKeys.set(id, key);
+      const entry = key !== undefined ? processor._replayLog.get(key) : undefined;
+      if (entry !== undefined) {
+        entry.touched = true;
         processor._replayBindGroupTailId = id;
       }
     }
@@ -1832,6 +1798,7 @@
       let victimEntry = null;
       let victimTier = 4;
       let scanned = 0;
+      let requeueBudget = bgKeys.size;
 
       for (const [candId, candKey] of bgKeys) {
         const entry = processor._replayLog.get(candKey);
@@ -1849,6 +1816,13 @@
           ) {
             budget.forgetEvicted(candId);
           }
+          continue;
+        }
+        if (entry.touched === true && requeueBudget > 0) {
+          entry.touched = false;
+          requeueBudget -= 1;
+          bgKeys.delete(candId);
+          bgKeys.set(candId, candKey);
           continue;
         }
         if (!canCheckEvicted) {
@@ -2182,7 +2156,7 @@
         view.byteOffset + payloadOffset,
         payloadBytes
       ).slice();
-      processor._replayLog.set(key, { kind, id, opcode, phase, payload });
+      processor._replayLog.set(key, { kind, id, opcode, phase, payload, touched: false });
       addReplayIdIndex(processor, id, key);
       processor._replayLogBytes += payloadBytes;
       if (kind === 'bindGroup') {

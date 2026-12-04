@@ -619,13 +619,12 @@ test('wgpu_device_recovery: O(1) forgetReplayResource, touchReplayBindGroup tail
   assert.equal(deleteCalls, 0, 'touching tail bindGroupId must take tail-check fast path');
   assert.equal(setCalls, 0);
 
-  // Touching non-tail ID (301) promotes it to tail once, then subsequent touches take fast path.
+  // Touching a non-tail ID (301) only flags its entry (second-chance LRU), never reorders the Map.
   lowRamProc._touchReplayBindGroup(301);
-  assert.equal(deleteCalls, 1);
-  assert.equal(setCalls, 1);
   lowRamProc._touchReplayBindGroup(301);
-  assert.equal(deleteCalls, 1);
-  assert.equal(setCalls, 1);
+  assert.equal(deleteCalls, 0);
+  assert.equal(setCalls, 0);
+  assert.equal(lowRamProc._replayLog.get('bindGroup:301').touched, true);
 
   // Restore original Map methods before trim/forget.
   lowRamProc._replayBindGroupKeys.delete = origDelete;
