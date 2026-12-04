@@ -3,7 +3,7 @@
 Status: **proposal**. The runtime half is in `runtime/gpu/dyn_heap_arena.{h,cpp}` (tests: `tests/test_dyn_heap_arena.cpp`)
 for buffers, and in `runtime/gpu/dyn_index_chain.{h,cpp}` (tests: `tests/test_dyn_index_chain.cpp`) for textures and
 samplers (section 6).
-It is not wired into the state bridge yet. The translator half (`shaders/`) is Marc's call, and nothing changes until the
+The buffer half is wired into the state bridge behind the boot option `dynamic_descriptors` (default off; section 5). The translator half (`shaders/`) is Marc's call, and nothing changes until the
 reflection shape below is agreed on #2419.
 
 ## 1. The problem
@@ -149,10 +149,10 @@ Lowering, to be decided by the translator:
 
 | Step | What | State |
 |---|---|---|
-| R1 | Planner: residency, LRU, version copies, meta packing, heap scan, prelude and CPU twins, tests | **done** (this PR) |
-| R2 | Reflection parse of `dyn_heap` (v4), behind `BridgeOptions::dyn_heap` (default off) | after agreement on #2419 |
-| R3 | Bridge: per-heap meta buffer (rebuilt on heap generation), arena buffer, ctx per dispatch, copies before the pass, group-3 bind group; worker: prelude prepend | after R2 |
-| R4 | Boot-report counters; browser run of the cull chain (`006bb1ae` -> `f56a7bf6` -> mesh args non-zero) | after the translator emits it |
+| R1 | Planner: residency, LRU, version copies, meta packing, heap scan, prelude and CPU twins, tests | **done** (#3066) |
+| R2 | Reflection parse of the `{"dyn_heap": ...}` binding sources (group 3, 24-26) and the layout join (compute only) | **done**, behind boot option `dynamic_descriptors` (default off) |
+| R3 | Bridge (`gpu/dyn_heap_bridge.h`, `gpu/state_bridge_dyn_heap.cpp`): device-wide meta / arena / ctx buffers, heap words re-read when the heap or its generation changes (at most once per command list, changed runs written), arena copies through the ro_pack compute copy pipeline before the dispatch, group-3 bind group. Content version = max(list serial, serial of the last compute dispatch that bound the buffer writable). `pg6_dyn_ctx` is all zero: every base is taken as the heap start (a table base is counted, not resolved). No worker change: the translator prototype (#3068) inlines the prelude | **done (prototype)** |
+| R4 | Boot-report counters (`"dyn_heap"` in the native report and the browser diagnostics); browser run of the cull chain | counters **done**; run results on #2419 |
 | R5 | Optional: a read-write fault log (compute only) for VAs that are not resident; writable dynamic buffers | later |
 
 ## 6. Textures and samplers: draw-uniform index chains
