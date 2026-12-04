@@ -79,6 +79,10 @@ void check_execute(std::span<const uint8_t> prelude, std::span<const uint8_t> li
 // CreateComputePipeline2 -> pipeline layout) against them: a reference to a layout never written is
 // counted as destroyed, held (`held(id)`: its create is still parked as a deferred device object) or
 // never sent, and the first ones are logged as `[bg_trace_rt] {"unsent_layout": ...}` lines.
+// Also checks every SetBindGroup2 against the ids whose DestroyResource the sink already wrote (in
+// the order the worker reads them, whatever encoder wrote them): a hit is an "unknown bind group" on
+// the worker, counted by the destroy's retire reason or as untraced (no note_retire named the id), and
+// the first ones are logged as `[bg_trace_rt] {"stale_set": ...}` lines.
 void note_sink(std::span<const uint8_t> bytes, const std::function<bool(uint32_t)>& held);
 
 struct Stats {
@@ -98,6 +102,10 @@ struct Stats {
     uint64_t unsent_layout_refs = 0;            // references to a layout not written (or destroyed) before
     uint64_t unsent_layout_refs_held = 0;       // ... whose create is still parked
     uint64_t unsent_layout_refs_destroyed = 0;  // ... whose DestroyResource was written
+    uint64_t sink_sets_checked = 0;             // SetBindGroup2 written to the sink
+    uint64_t sink_stale_sets = 0;               // ... naming an id whose DestroyResource was written before
+    uint64_t sink_stale_sets_untraced = 0;      // ... destroyed outside note_retire
+    uint64_t sink_stale_sets_by_reason[static_cast<size_t>(Reason::Count)] = {};
 };
 Stats stats();
 std::string summary_json();

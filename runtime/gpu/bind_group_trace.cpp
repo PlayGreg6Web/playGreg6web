@@ -18,6 +18,7 @@ namespace {
 
 constexpr size_t kMaxTrackedIds = size_t{1} << 18;
 constexpr uint32_t kLogFirstHits = 16;
+constexpr uint8_t kUntraced = static_cast<uint8_t>(Reason::Count);
 
 struct Retired {
     Reason reason = Reason::Other;
@@ -35,6 +36,11 @@ struct State {
     std::unordered_set<uint32_t> sent_layouts;       // layout ids whose create reached the sink
     std::unordered_set<uint32_t> destroyed_layouts;  // ... and whose DestroyResource did since
     uint32_t logged_layouts = 0;
+    // Ids whose DestroyResource reached the sink (any resource kind) -> the retire reason, or
+    // kUntraced when no traced retire path (note_retire) named the id. Erased by a CreateBindGroup2.
+    std::unordered_map<uint32_t, uint8_t> sink_destroyed;
+    std::deque<uint32_t> sink_destroy_order;  // oldest first; may name ids already erased
+    uint32_t logged_stale_sets = 0;
     Stats stats;
 };
 
@@ -102,7 +108,13 @@ std::string summary_json_locked(const State& s) {
            ",\"layout_refs_checked\":" + std::to_string(st.layout_refs_checked) +
            ",\"unsent_layout_refs\":" + std::to_string(st.unsent_layout_refs) +
            ",\"unsent_layout_refs_held\":" + std::to_string(st.unsent_layout_refs_held) +
-           ",\"unsent_layout_refs_destroyed\":" + std::to_string(st.unsent_layout_refs_destroyed) + '}';
+           ",\"unsent_layout_refs_destroyed\":" + std::to_string(st.unsent_layout_refs_destroyed) +
+           ",\"sink_sets_checked\":" + std::to_string(st.sink_sets_checked) +
+           ",\"sink_stale_sets\":" + std::to_string(st.sink_stale_sets) +
+           ",\"sink_stale_sets_untraced\":" + std::to_string(st.sink_stale_sets_untraced) +
+           ",\"sink_stale_by_reason\":";
+    append_reason_counts(out, st.sink_stale_sets_by_reason);
+    out += '}';
     return out;
 }
 
@@ -138,6 +150,9 @@ void enable(LogFn log, uint32_t summary_every_executes) {
     s.sent_layouts.clear();
     s.destroyed_layouts.clear();
     s.logged_layouts = 0;
+    s.sink_destroyed.clear();
+    s.sink_destroy_order.clear();
+    s.logged_stale_sets = 0;
     detail::g_enabled.store(true, std::memory_order_relaxed);
 }
 
@@ -152,6 +167,9 @@ void disable() {
     s.sent_layouts.clear();
     s.destroyed_layouts.clear();
     s.logged_layouts = 0;
+    s.sink_destroyed.clear();
+    s.sink_destroy_order.clear();
+    s.logged_stale_sets = 0;
 }
 
 ReasonScope::ReasonScope(Reason r) noexcept : prev_(t_reason), active_(enabled()) {
@@ -326,8 +344,31 @@ void note_sink(std::span<const uint8_t> bytes, const std::function<bool(uint32_t
                 break;
             case GpuOpcode::CreateBindGroup2:
                 if (len >= sizeof(GpuCreateBindGroup2Payload)) {
-                    check(read_u32(p + offsetof(GpuCreateBindGroup2Payload, layout_id)), "bgl", "bind_group",
-                          read_u32(p + offsetof(GpuCreateBindGroup2Payload, id)));
+                    const uint32_t id = read_u32(p + offsetof(GpuCreateBindGroup2Payload, id));
+                    check(read_u32(p + offsetof(GpuCreateBindGroup2Payload, layout_id)), "bgl", "bind_group", id);
+                    s.sink_destroyed.erase(id);
+                }
+                break;
+            case GpuOpcode::SetBindGroup2:
+                if (len >= sizeof(GpuSetBindGroup2Payload)) {
+                    ++st.sink_sets_checked;
+                    const uint32_t id = read_u32(p + offsetof(GpuSetBindGroup2Payload, bind_group_id));
+                    const auto it = s.sink_destroyed.find(id);
+                    if (it == s.sink_destroyed.end()) {
+                        break;
+                    }
+                    ++st.sink_stale_sets;
+                    if (it->second == kUntraced) {
+                        ++st.sink_stale_sets_untraced;
+                    } else {
+                        ++st.sink_stale_sets_by_reason[it->second];
+                    }
+                    if (s.log && s.logged_stale_sets < kLogFirstHits) {
+                        ++s.logged_stale_sets;
+                        line += "[bg_trace_rt] {\"stale_set\":" + std::to_string(id) + ",\"destroy\":\"" +
+                                (it->second == kUntraced ? "untraced" : reason_name(static_cast<Reason>(it->second))) +
+                                "\"}\n";
+                    }
                 }
                 break;
             case GpuOpcode::CreateRenderPipeline2:
@@ -347,6 +388,17 @@ void note_sink(std::span<const uint8_t> bytes, const std::function<bool(uint32_t
                     const uint32_t id = read_u32(p);
                     if (s.sent_layouts.erase(id) != 0) {
                         s.destroyed_layouts.insert(id);
+                    }
+                    const auto rit = s.retired.find(id);
+                    const uint8_t how = rit != s.retired.end() ? static_cast<uint8_t>(rit->second.reason) : kUntraced;
+                    if (s.sink_destroyed.insert_or_assign(id, how).second) {
+                        s.sink_destroy_order.push_back(id);
+                        // Bounded like the retirements: the oldest destroys are forgotten first.
+                        while (s.sink_destroyed.size() > kMaxTrackedIds ||
+                               s.sink_destroy_order.size() > 2 * kMaxTrackedIds) {
+                            s.sink_destroyed.erase(s.sink_destroy_order.front());
+                            s.sink_destroy_order.pop_front();
+                        }
                     }
                 }
                 break;

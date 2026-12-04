@@ -192,6 +192,47 @@ void test_sink_flags_layout_references_never_written() {
     trace::disable();
 }
 
+void destroy(gpu::CommandEncoder& enc, uint32_t id) { enc.emit_packet(GpuOpcode::DestroyResource, &id, sizeof(id)); }
+
+void test_sink_flags_sets_of_destroyed_groups() {
+    std::vector<std::string> lines;
+    trace::enable([&](const std::string& l) { lines.push_back(l); }, 0);
+    {
+        const trace::ReasonScope scope(trace::Reason::Invalidate);
+        trace::note_retire(80);
+    }
+    gpu::CommandEncoder first;
+    create_group(first, 80);
+    create_group(first, 81);
+    create_group(first, 82);
+    set_group(first, 80);
+    destroy(first, 80);  // retired through note_retire
+    destroy(first, 81);  // destroyed without note_retire
+    set_group(first, 80);
+    set_group(first, 81);
+    set_group(first, 82);
+    trace::note_sink(bytes(first), nullptr);
+
+    gpu::CommandEncoder second;  // a later write: the destroys are remembered across sink writes
+    set_group(second, 81);
+    create_group(second, 80);  // created again: binds fine afterwards
+    set_group(second, 80);
+    trace::note_sink(bytes(second), nullptr);
+
+    const trace::Stats s = trace::stats();
+    CHECK(s.sink_sets_checked == 6);
+    CHECK(s.sink_stale_sets == 3);
+    CHECK(s.sink_stale_sets_untraced == 2);
+    CHECK(s.sink_stale_sets_by_reason[static_cast<size_t>(trace::Reason::Invalidate)] == 1);
+    CHECK(lines.size() == 2);
+    CHECK(lines[0].find("{\"stale_set\":80,\"destroy\":\"invalidate\"}") != std::string::npos);
+    CHECK(lines[0].find("{\"stale_set\":81,\"destroy\":\"untraced\"}") != std::string::npos);
+    CHECK(trace::summary_json().find("\"sink_stale_sets\":3,\"sink_stale_sets_untraced\":2,"
+                                     "\"sink_stale_by_reason\":{\"invalidate\":1}") != std::string::npos);
+    trace::disable();
+    CHECK(trace::stats().sink_stale_sets == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -200,6 +241,7 @@ int main() {
     test_create_clears_retired();
     test_oldest_retirements_trimmed_first();
     test_sink_flags_layout_references_never_written();
+    test_sink_flags_sets_of_destroyed_groups();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
