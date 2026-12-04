@@ -997,14 +997,55 @@
       }
     };
 
+    function resolveGroupSampleTypeDummies(bg, desc) {
+      if (bg && bg._remappedForPipeline) {
+        return bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0
+          ? bg._sampleTypeDummies
+          : null;
+      }
+      if (bg) {
+        if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) return bg._sampleTypeDummies;
+        if (
+          bg._aliasDesc &&
+          bg._aliasDesc.sampleTypeDummies &&
+          bg._aliasDesc.sampleTypeDummies.length > 0
+        ) {
+          return bg._aliasDesc.sampleTypeDummies;
+        }
+      }
+      return desc && desc.sampleTypeDummies && desc.sampleTypeDummies.length > 0
+        ? desc.sampleTypeDummies
+        : null;
+    }
+
+    function resolveGroupSampleTypeReverseMismatches(bg, desc) {
+      if (bg) {
+        if (bg._sampleTypeReverseMismatches && bg._sampleTypeReverseMismatches.length > 0) {
+          return bg._sampleTypeReverseMismatches;
+        }
+        if (
+          bg._aliasDesc &&
+          bg._aliasDesc.sampleTypeReverseMismatches &&
+          bg._aliasDesc.sampleTypeReverseMismatches.length > 0
+        ) {
+          return bg._aliasDesc.sampleTypeReverseMismatches;
+        }
+      }
+      return desc && desc.sampleTypeReverseMismatches && desc.sampleTypeReverseMismatches.length > 0
+        ? desc.sampleTypeReverseMismatches
+        : null;
+    }
+
     TargetProto._noteSampleTypeHintsForActivePass = function _noteSampleTypeHintsForActivePass(processor, isCompute, pipelineId, rsExt) {
       if (!rsExt || pipelineId === null || pipelineId === undefined) return;
       const hints =
         rsExt.sampleTypeHints ||
         (typeof rsExt.getSampleTypeHints === 'function' ? rsExt.getSampleTypeHints() : null);
-      if (!hints || typeof hints.noteFromBindGroup !== 'function' || hints.size >= hints.maxHints) {
-        return;
-      }
+      if (!hints) return;
+      const canNoteDummies =
+        typeof hints.noteFromBindGroup === 'function' && hints.size < hints.maxHints;
+      const canNoteNonInt = typeof hints.noteNonIntegerFromBindGroup === 'function';
+      if (!canNoteDummies && !canNoteNonInt) return;
       const ps = processor._presentState;
       if (!ps) return;
       const bgs = ps.activeGroupBindGroups;
@@ -1015,41 +1056,23 @@
       const autoMask = ps.autoLayoutBoundGroupsMask || 0;
       const descMap = rsExt.bindGroupDescriptors || null;
 
-      // Zero-alloc hot-path fast scan: exit immediately when no active group has sampleTypeDummies.
-      let anyDummies = false;
+      // Zero-alloc hot-path fast scan: exit immediately when no active group has dummies or reverse mismatches.
+      let anyWork = false;
       for (let g = 0; g < 4; g += 1) {
         const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
         if (!bg && (autoMask & (1 << g)) !== 0) continue;
-        if (bg && bg._remappedForPipeline) {
-          if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
-            anyDummies = true;
-            break;
-          }
-          continue;
-        }
-        if (bg) {
-          if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
-            anyDummies = true;
-            break;
-          }
-          if (
-            bg._aliasDesc &&
-            bg._aliasDesc.sampleTypeDummies &&
-            bg._aliasDesc.sampleTypeDummies.length > 0
-          ) {
-            anyDummies = true;
-            break;
-          }
-        }
         const desc =
           (rawDescs && rawDescs[g]) ||
           (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
-        if (desc && desc.sampleTypeDummies && desc.sampleTypeDummies.length > 0) {
-          anyDummies = true;
+        if (
+          (canNoteDummies && resolveGroupSampleTypeDummies(bg, desc) !== null) ||
+          (canNoteNonInt && resolveGroupSampleTypeReverseMismatches(bg, desc) !== null)
+        ) {
+          anyWork = true;
           break;
         }
       }
-      if (!anyDummies) return;
+      if (!anyWork) return;
 
       const stageInfo = this._scratchSampleTypeStageInfo;
       const shaderModules = processor.shaderModules || null;
@@ -1057,7 +1080,9 @@
       if (isCompute) {
         let csHash = null;
         let csShift = 0;
-        const cMeta = rsExt.computePipelineMeta ? rsExt.computePipelineMeta.get(pipelineId) || null : null;
+        const cMeta =
+          (rsExt.computePipelineMeta ? rsExt.computePipelineMeta.get(pipelineId) || null : null) ||
+          (processor._computePipelineMeta ? processor._computePipelineMeta.get(pipelineId) || null : null);
         if (cMeta) {
           if (cMeta.csHash) csHash = cMeta.csHash;
           if (typeof cMeta.csGroup0Shift === 'number' && cMeta.csGroup0Shift > 0) {
@@ -1065,8 +1090,9 @@
           } else if (typeof cMeta.group0Shift === 'number' && cMeta.group0Shift > 0) {
             csShift = cMeta.group0Shift;
           }
-          if ((!csHash || csShift === 0) && cMeta.csId && shaderModules) {
-            const csMod = shaderModules.get(cMeta.csId) || null;
+          const csShaderId = cMeta.csId || cMeta.csShaderId || 0;
+          if ((!csHash || csShift === 0) && csShaderId && shaderModules) {
+            const csMod = shaderModules.get(csShaderId) || null;
             if (csMod) {
               if (!csHash) csHash = csMod.resolvedHash || csMod.requestedHash || csMod.hashHex || null;
               if (csShift === 0) {
@@ -1098,10 +1124,20 @@
           if (pMeta.vsHash) vsHash = pMeta.vsHash;
           if (pMeta.fsHash) fsHash = pMeta.fsHash;
           if (typeof pMeta.vsGroup0Shift === 'number' && pMeta.vsGroup0Shift > 0) vsShift = pMeta.vsGroup0Shift;
-          if (typeof pMeta.fsGroup0Shift === 'number' && pMeta.fsGroup0Shift > 0) fsShift = pMeta.fsGroup0Shift;
+          if (pMeta.layoutId && rsExt.pipelineLayoutMeta) {
+            const layoutMeta = rsExt.pipelineLayoutMeta.get(pMeta.layoutId) || null;
+            if (layoutMeta && typeof layoutMeta.fsGroup0Shift === 'number' && layoutMeta.fsGroup0Shift > 0) {
+              fsShift = layoutMeta.fsGroup0Shift;
+            }
+          }
+          if (fsShift === 0 && typeof pMeta.fsGroup0Shift === 'number' && pMeta.fsGroup0Shift > 0) {
+            fsShift = pMeta.fsGroup0Shift;
+          }
+          const vsShaderId = pMeta.vsShaderId || pMeta.vsId || 0;
+          const fsShaderId = pMeta.fsShaderId || pMeta.fsId || 0;
           if (shaderModules) {
-            if ((!vsHash || vsShift === 0) && pMeta.vsShaderId) {
-              const vsMod = shaderModules.get(pMeta.vsShaderId) || null;
+            if ((!vsHash || vsShift === 0) && vsShaderId) {
+              const vsMod = shaderModules.get(vsShaderId) || null;
               if (vsMod) {
                 if (!vsHash) vsHash = vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex || null;
                 if (vsShift === 0) {
@@ -1110,12 +1146,12 @@
                 }
               }
             }
-            if ((!fsHash || fsShift === 0) && pMeta.fsShaderId) {
-              const fsMod = shaderModules.get(pMeta.fsShaderId) || null;
+            if ((!fsHash || fsShift === 0) && fsShaderId) {
+              const fsMod = shaderModules.get(fsShaderId) || null;
               if (fsMod) {
                 if (!fsHash) fsHash = fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex || null;
                 if (fsShift === 0) {
-                  const s = fsMod.group0Shift || fsMod.group0_binding_shift || 0;
+                  const s = fsMod.fsGroup0Shift || fsMod.group0Shift || fsMod.group0_binding_shift || 0;
                   if (typeof s === 'number' && s > 0) fsShift = s;
                 }
               }
@@ -1142,26 +1178,20 @@
       for (let g = 0; g < 4; g += 1) {
         const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
         if (!bg && (autoMask & (1 << g)) !== 0) continue;
-        let dummies = null;
-        if (bg && bg._remappedForPipeline) {
-          dummies = bg._sampleTypeDummies || null;
-        } else if (bg && bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
-          dummies = bg._sampleTypeDummies;
-        } else if (
-          bg &&
-          bg._aliasDesc &&
-          bg._aliasDesc.sampleTypeDummies &&
-          bg._aliasDesc.sampleTypeDummies.length > 0
-        ) {
-          dummies = bg._aliasDesc.sampleTypeDummies;
-        } else {
-          const desc =
-            (rawDescs && rawDescs[g]) ||
-            (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
-          dummies = desc ? desc.sampleTypeDummies || null : null;
+        const desc =
+          (rawDescs && rawDescs[g]) ||
+          (descMap && activeIds && activeIds[g] > 0 ? descMap.get(activeIds[g]) || null : null);
+        if (canNoteNonInt) {
+          const reverseMismatches = resolveGroupSampleTypeReverseMismatches(bg, desc);
+          if (reverseMismatches !== null) {
+            hints.noteNonIntegerFromBindGroup(reverseMismatches, g, stageInfo);
+          }
         }
-        if (dummies && dummies.length > 0) {
-          hints.noteFromBindGroup(dummies, g, stageInfo);
+        if (canNoteDummies && hints.size < hints.maxHints) {
+          const dummies = resolveGroupSampleTypeDummies(bg, desc);
+          if (dummies !== null) {
+            hints.noteFromBindGroup(dummies, g, stageInfo);
+          }
         }
       }
     };

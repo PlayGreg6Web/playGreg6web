@@ -45,6 +45,13 @@
         );
         pendingRangedPipeline = pendingRanged.pending;
         if (pendingRanged.deferredOnly) {
+          const rs =
+            typeof processor._getRenderStateExtension === 'function'
+              ? processor._getRenderStateExtension()
+              : processor.extension;
+          if (rs && typeof rs._noteSampleTypeHintPipeline === 'function') {
+            rs._noteSampleTypeHintPipeline(view, payloadOffset, false);
+          }
           return;
         }
       } else if (opcode === OPCODES.CREATE_COMPUTE_PIPELINE2 && payloadBytes >= 32) {
@@ -61,6 +68,13 @@
         );
         pendingRangedPipeline = pendingRanged.pending;
         if (pendingRanged.deferredOnly) {
+          const rs =
+            typeof processor._getRenderStateExtension === 'function'
+              ? processor._getRenderStateExtension()
+              : processor.extension;
+          if (rs && typeof rs._noteSampleTypeHintPipeline === 'function') {
+            rs._noteSampleTypeHintPipeline(view, payloadOffset, true);
+          }
           return;
         }
       }

@@ -2627,7 +2627,7 @@ class RenderStatePackets {
   // group layouts of its pipeline layout, so bind groups record their dummies before any draw runs.
   _noteSampleTypeHintPipeline(view, offset, isCompute) {
     const hints = this.sampleTypeHints;
-    if (!hints || typeof hints.notePipelineLayout !== 'function' || hints.size >= hints.maxHints) return;
+    if (!hints || typeof hints.notePipelineLayout !== 'function') return;
     if (!view || offset + (isCompute ? 12 : 16) > view.byteLength) return;
     const layoutId = view.getUint32(offset + (isCompute ? 8 : 12), true);
     const layoutMeta = layoutId !== 0 ? this.pipelineLayoutMeta.get(layoutId) : null;

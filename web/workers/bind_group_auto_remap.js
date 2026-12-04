@@ -792,11 +792,14 @@
       if (usedDummy) remapped._hasDummyBindings = true;
       if (usedZeroPad) remapped._hasZeroPadCbv = true;
       if (remapSampleTypeDummies) remapped._sampleTypeDummies = remapSampleTypeDummies;
+      const srcRev = bindGroupDesc && bindGroupDesc.sampleTypeReverseMismatches && bindGroupDesc.sampleTypeReverseMismatches.length > 0 ? bindGroupDesc.sampleTypeReverseMismatches : null;
+      if (srcRev) remapped._sampleTypeReverseMismatches = srcRev;
       remapped._aliasDesc =
         remappedAliasDesc ||
         buildRemappedAliasDesc(effectiveBgId, autoBgl, wgslBindings, null, true);
-      if (remapSampleTypeDummies && remapped._aliasDesc) {
-        remapped._aliasDesc.sampleTypeDummies = remapSampleTypeDummies;
+      if (remapped._aliasDesc) {
+        if (remapSampleTypeDummies) remapped._aliasDesc.sampleTypeDummies = remapSampleTypeDummies;
+        if (srcRev) remapped._aliasDesc.sampleTypeReverseMismatches = srcRev;
       }
     }
     const diagTracker = handler.processor && handler.processor._diagnosticsTracker;
@@ -1386,11 +1389,14 @@
       if (usedDummy) remapped._hasDummyBindings = true;
       if (usedZeroPad) remapped._hasZeroPadCbv = true;
       if (remapSampleTypeDummies) remapped._sampleTypeDummies = remapSampleTypeDummies;
+      const srcRev = bindGroupDesc && bindGroupDesc.sampleTypeReverseMismatches && bindGroupDesc.sampleTypeReverseMismatches.length > 0 ? bindGroupDesc.sampleTypeReverseMismatches : null;
+      if (srcRev) remapped._sampleTypeReverseMismatches = srcRev;
       remapped._aliasDesc =
         remappedAliasDesc ||
         buildRemappedAliasDesc(effectiveBgId, autoBgl, resolvedBindings, null, true);
-      if (remapSampleTypeDummies && remapped._aliasDesc) {
-        remapped._aliasDesc.sampleTypeDummies = remapSampleTypeDummies;
+      if (remapped._aliasDesc) {
+        if (remapSampleTypeDummies) remapped._aliasDesc.sampleTypeDummies = remapSampleTypeDummies;
+        if (srcRev) remapped._aliasDesc.sampleTypeReverseMismatches = srcRev;
       }
     }
 
