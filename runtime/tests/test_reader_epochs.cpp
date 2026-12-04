@@ -217,10 +217,21 @@ void test_paused_reader_never_sees_reused_frame() {
     const uint64_t blocker_slot = W + 64 * k64K;
     const uint64_t third_slot = run_va + 2 * k64K;
     const uint64_t unmap_zero[] = {0};
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    // Run at least 600 ms, and until the relocation and paused-scan counts below are reached: how many
+    // rounds relocate (and how often the 30 ms paused reader finishes a scan) depends on how the OS
+    // schedules the readers, so a time bound alone is short on a loaded runner. Bounded by the hard
+    // deadline so a real regression still fails.
+    const auto start = std::chrono::steady_clock::now();
+    const auto min_end = start + std::chrono::milliseconds(600);
+    const auto hard_end = start + std::chrono::seconds(30);
     size_t rounds = 0;
-    for (; std::chrono::steady_clock::now() < deadline || paused_stale_scans.load() < 3; ++rounds) {
-        if (rounds > 5000) {
+    for (;; ++rounds) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= hard_end) {
+            break;
+        }
+        if (now >= min_end && paused_stale_scans.load() >= 3 &&
+            playgta6::os::scarlett::xmem_window_contiguity().run_relocations >= 32) {
             break;
         }
         const auto* h1 = static_cast<const uint8_t*>(gw::slot_host(run_va + k64K));
