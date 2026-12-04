@@ -3431,7 +3431,7 @@ test('W101 remappedBindGroups cache is LRU-bounded so rotating ring offsets neve
 
   // Default limit applies when no option is passed.
   const dflt = installRenderStatePackets(new WgpuCommandProcessor(gpu.device, gpu.ctx));
-  assert.equal(dflt.remappedBindGroupCacheLimit, 2048);
+  assert.equal(dflt.remappedBindGroupCacheLimit, 4096);
 });
 
 test('W101 compute auto-layout remap honours root-constant dynamicOffsets on dispatch', () => {

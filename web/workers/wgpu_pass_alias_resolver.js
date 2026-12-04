@@ -77,7 +77,20 @@
   const DEFAULT_MIN_STORAGE_OFFSET_ALIGN = 256;
   const DEFAULT_MIN_UNIFORM_OFFSET_ALIGN = 256;
   const MERGE_WORKGROUP_SIZE = 64;
-  const MAX_MERGE_BIND_GROUP_CACHE = 256;
+  const MAX_MERGE_BIND_GROUP_CACHE = 512;
+
+  function resolveAliasSibling(globalKey, relPath) {
+    if (globalScope && globalScope[globalKey]) return globalScope[globalKey];
+    if (typeof importScripts === 'function') {
+      try { importScripts(relPath); if (globalScope && globalScope[globalKey]) return globalScope[globalKey]; } catch (_) {}
+    }
+    if (typeof require === 'function') {
+      try { return require(relPath); } catch (_) {}
+    }
+    return null;
+  }
+  const passAliasBgCacheMod = resolveAliasSibling('PlayGta6PassAliasBgCache', './pass_alias_bg_cache.js');
+  const bgCreateCountersMod = resolveAliasSibling('PlayGta6BindGroupCreateCounters', './bind_group_create_counters.js');
 
   // Exact WGSL u32 diff-merge kernel matching native_executor.cpp's `ak.merge`.
   // 2D workgroup grid `(w.y * n.x + w.x) * 64 + l` keeps every dimension <= 65535.
@@ -1305,6 +1318,10 @@
       this._mergeBgl = null;
       this._mergePipeline = null;
       this._mergeBgCache = new Map();
+      this._remappedBgCache =
+        passAliasBgCacheMod && typeof passAliasBgCacheMod.PassAliasBindGroupCache === 'function'
+          ? new passAliasBgCacheMod.PassAliasBindGroupCache(opts && opts.maxRemappedBindGroupCache)
+          : null;
       this._objIds = new WeakMap();
       this._nextObjId = 1;
 
@@ -1315,9 +1332,11 @@
       this._scanTexIds = new Array(64).fill(null);
 
       this._destroyBufferBound = (buf, bytes) => {
+        if (this._remappedBgCache) this._remappedBgCache.invalidateResource(buf);
         safeDestroyResource(buf, this._retireBuffer, bytes);
       };
       this._destroyTextureBound = (tex, bytes) => {
+        if (this._remappedBgCache) this._remappedBgCache.invalidateResource(tex);
         safeDestroyResource(tex, this._retireTexture, bytes);
       };
       this._destroyBufferImmediate = (buf, bytes) => {
@@ -2516,21 +2535,29 @@
           }
         }
 
-        let remappedBg = null;
-        try {
-          remappedBg = this._device.createBindGroup({
-            label: `playgta6-pass-alias-bg-g${g}`,
-            layout: gd.layout,
-            entries: newEntries,
-          });
-        } catch (_) {
-          remappedBg = null;
+        let remappedBg = this._remappedBgCache
+          ? this._remappedBgCache.get(gd.layout, newEntries)
+          : null;
+        if (!remappedBg) {
+          try {
+            remappedBg = this._device.createBindGroup({
+              label: `playgta6-pass-alias-bg-g${g}`,
+              layout: gd.layout,
+              entries: newEntries,
+            });
+            if (bgCreateCountersMod) bgCreateCountersMod.bump(this._device, bgCreateCountersMod.SITE.PASS_ALIAS_RESOLVE);
+          } catch (_) {
+            remappedBg = null;
+          }
+          if (remappedBg) {
+            if (this._remappedBgCache) this._remappedBgCache.set(gd.layout, newEntries, remappedBg);
+            this._stats.remappedBindGroupsCreated += 1;
+          }
         }
         if (remappedBg) {
           remappedBindGroups[g] = remappedBg;
           if (dynZeroed) remappedDynamicOffsets[g] = dynCopy;
           remappedGroupMask |= 1 << g;
-          this._stats.remappedBindGroupsCreated += 1;
         }
       }
 
@@ -2639,6 +2666,7 @@
                   { binding: 2, resource: { buffer: m.base, offset: baseOff, size: chunkBytes } },
                 ],
               });
+              if (bgCreateCountersMod) bgCreateCountersMod.bump(this._device, bgCreateCountersMod.SITE.PASS_ALIAS_MERGE);
             } catch (_) {
               bg = null;
             }
@@ -2689,6 +2717,7 @@
       this._bufferPool.clear(this._destroyBufferImmediate);
       this._texturePool.clear(this._destroyTextureImmediate);
       this._mergeBgCache.clear();
+      if (this._remappedBgCache) this._remappedBgCache.clear();
       this._mergePipeline = null;
       this._mergeBgl = null;
       this._mergeShaderModule = null;

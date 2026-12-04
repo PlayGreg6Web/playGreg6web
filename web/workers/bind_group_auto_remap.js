@@ -39,6 +39,7 @@
   }
 
   const enums = resolveSiblingModule('PlayGta6WgpuEnumTables', './wgpu_enum_tables.js');
+  const bgCounters = resolveSiblingModule('PlayGta6BindGroupCreateCounters', './bind_group_create_counters.js');
   if (!enums) {
     throw new Error(
       'bind_group_auto_remap.js requires wgpu_enum_tables.js (globalThis.PlayGta6WgpuEnumTables)'
@@ -726,6 +727,7 @@
     let remappedAliasDesc = null;
     try {
       remapped = handler.device.createBindGroup(createDesc);
+      if (bgCounters) bgCounters.bump(handler.device, !isLiveDesc ? bgCounters.SITE.AUTO_REMAP_G0_NONLIVE : dynKey ? bgCounters.SITE.AUTO_REMAP_G0_DYN : bgCounters.SITE.AUTO_REMAP_G0);
       if (remapped && typeof remapped === 'object') {
         remappedAliasDesc = buildRemappedAliasDesc(effectiveBgId, autoBgl, wgslBindings, entries, false);
       }
@@ -771,6 +773,7 @@
           recordRemapBoundExtraObject(remapDeps, dummyRes);
         }
         remapped = handler.device.createBindGroup({ layout: autoBgl, entries: fallbackEntries });
+        if (bgCounters) bgCounters.bump(handler.device, bgCounters.SITE.AUTO_REMAP_FALLBACK);
       } catch (err2) {
         const err2Detail =
           err2 && typeof err2.message === 'string' && err2.message.length > 0
@@ -1326,6 +1329,7 @@
     let remappedAliasDesc = null;
     try {
       remapped = handler.device.createBindGroup(createDesc);
+      if (bgCounters) bgCounters.bump(handler.device, dynKey ? bgCounters.SITE.AUTO_REMAP_G13_DYN : bgCounters.SITE.AUTO_REMAP_G13);
       if (remapped && typeof remapped === 'object') {
         remappedAliasDesc = buildRemappedAliasDesc(effectiveBgId, autoBgl, resolvedBindings, entries, false);
       }
@@ -1368,6 +1372,7 @@
           recordRemapBoundExtraObject(remapDeps, dummyRes);
         }
         remapped = handler.device.createBindGroup({ layout: autoBgl, entries: fallbackEntries });
+        if (bgCounters) bgCounters.bump(handler.device, bgCounters.SITE.AUTO_REMAP_FALLBACK);
       } catch (err2) {
         const err2Detail =
           err2 && typeof err2.message === 'string' && err2.message.length > 0

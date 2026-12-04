@@ -1085,8 +1085,19 @@
     if (syncHit && syncHit.wgsl) {
       const prevCode = entry.code;
       const prevCodeLen = entry.codeLen;
+      const prevLazyRanged = entry.lazyRanged || null;
+      const prevPendingRanged = Boolean(entry.pendingRanged);
       entry.code = syncHit.wgsl;
       entry.codeLen = syncHit.wgsl.length;
+      if (prevLazyRanged) {
+        entry.lazyRanged = null;
+        if (typeof processor._liveDeferredRangedShaderCount === 'number' && processor._liveDeferredRangedShaderCount > 0) {
+          processor._liveDeferredRangedShaderCount -= 1;
+        }
+      }
+      if (prevPendingRanged) {
+        entry.pendingRanged = false;
+      }
       let compiled = null;
       try {
         compiled = processor._compileShaderModuleEntry(id, entry, false);
@@ -1094,6 +1105,15 @@
         if (!compiled) {
           entry.code = prevCode;
           entry.codeLen = prevCodeLen;
+          if (prevLazyRanged) {
+            entry.lazyRanged = prevLazyRanged;
+            if (typeof processor._liveDeferredRangedShaderCount === 'number') {
+              processor._liveDeferredRangedShaderCount += 1;
+            }
+          }
+          if (prevPendingRanged) {
+            entry.pendingRanged = true;
+          }
         } else if (prevCode === null && entry.code === syncHit.wgsl) {
           entry.code = null;
         }

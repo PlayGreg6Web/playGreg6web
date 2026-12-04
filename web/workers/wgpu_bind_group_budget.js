@@ -1498,13 +1498,16 @@
     }
 
     let rebuilt = null;
+    const bgc = typeof globalThis !== 'undefined' ? globalThis.PlayGta6BindGroupCreateCounters : null;
     try {
       rebuilt = device.createBindGroup({ layout: layoutRec.layout, entries });
+      if (bgc) bgc.bump(device, bgc.SITE.BUDGET_REBUILD);
     } catch (_err) {
       if (Array.isArray(layoutRec.entries) && typeof rs._buildAllDummyEntriesForLayout === 'function') {
         try {
           const fallbackEntries = rs._buildAllDummyEntriesForLayout(layoutRec.entries, layoutId);
           rebuilt = device.createBindGroup({ layout: layoutRec.layout, entries: fallbackEntries });
+          if (bgc) bgc.bump(device, bgc.SITE.BUDGET_REBUILD);
           if (dynamicSlotMeta) {
             for (let di = 0; di < dynamicSlotMeta.length; di += 1) {
               if (dynamicSlotMeta[di]) dynamicSlotMeta[di].isDummy = true;
@@ -1751,12 +1754,15 @@
     }
     const prevRecreating = processor._recreatingEvictedBindGroupId;
     processor._recreatingEvictedBindGroupId = bindGroupId;
+    const bgc = typeof globalThis !== 'undefined' ? globalThis.PlayGta6BindGroupCreateCounters : null;
+    const prevReplayCtx = bgc ? bgc.setReplayContext(processor.device, bgc.REPLAY_CTX_BUDGET) : 0;
     let ok = false;
     try {
       processor._deviceRecovery.runSyncReplayChunk(processor, () => {
         ok = processor._deviceRecovery.replayOneEntry(processor, entry);
       });
     } finally {
+      if (bgc) bgc.setReplayContext(processor.device, prevReplayCtx);
       processor._recreatingEvictedBindGroupId = prevRecreating;
     }
     const rs = processor._getRenderStateExtension();

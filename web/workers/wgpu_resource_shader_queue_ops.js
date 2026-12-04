@@ -1328,10 +1328,13 @@
                   processor._pumpRangedShaderCompileQueue();
                 }
               }, yieldDelay);
-              processor._rangedShaderCompileActiveTimers.add(timerId);
-              if (processor._rangedShaderCompilePumpTimer === null) {
-                processor._rangedShaderCompilePumpTimer = timerId;
+              if (processor._rangedShaderCompilePumpTimer !== null) {
+                clearTimeout(processor._rangedShaderCompilePumpTimer);
+                processor._rangedShaderCompileActiveTimers.delete(processor._rangedShaderCompilePumpTimer);
+                processor._rangedShaderCompilePumpTimer = null;
               }
+              processor._rangedShaderCompileActiveTimers.add(timerId);
+              processor._rangedShaderCompilePumpTimer = timerId;
               return;
             }
           } else {

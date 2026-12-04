@@ -435,15 +435,18 @@
         }
         return entry;
       }
-      if (entry.lazyRanged) {
-        processor._triggerLazyRangedShaderResolve(id, entry);
-        return null;
-      }
-      if (entry.pendingRanged || entry.oversizedRejected) {
+      if (entry.oversizedRejected) {
         return null;
       }
       if (entry._evictedByLru === true && typeof processor._rematerializeEvictedShaderEntry === 'function') {
         return processor._rematerializeEvictedShaderEntry(id, entry);
+      }
+      if (entry.lazyRanged) {
+        processor._triggerLazyRangedShaderResolve(id, entry);
+        return null;
+      }
+      if (entry.pendingRanged) {
+        return null;
       }
       return processor._compileShaderModuleEntry(id, entry, false);
     };

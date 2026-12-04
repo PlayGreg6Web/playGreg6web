@@ -40,6 +40,7 @@
   }
 
   const enums = resolveSiblingModule('PlayGta6WgpuEnumTables', './wgpu_enum_tables.js');
+  const bgCounters = resolveSiblingModule('PlayGta6BindGroupCreateCounters', './bind_group_create_counters.js');
   if (!enums) {
     throw new Error(
       'bind_group_layout_codec.js requires wgpu_enum_tables.js (globalThis.PlayGta6WgpuEnumTables)'
@@ -804,6 +805,7 @@
           ],
         });
       }
+      if (bgCounters) bgCounters.bump(handler.device, bgCounters.SITE.PRESENTX_PLANE);
     } catch (err) {
       handler._packetError = `PresentX bind group (texture ${planeTextureId}): ${String(
         err && err.message ? err.message : err

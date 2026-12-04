@@ -1260,6 +1260,13 @@
       if (this._quarantine) {
         summary.shader_quarantine = this._quarantine.getSummary();
       }
+      const bgCountersMod = typeof globalThis !== 'undefined' ? globalThis.PlayGta6BindGroupCreateCounters : null;
+      if (bgCountersMod && proc && proc.device) {
+        const bgc = bgCountersMod.getForDevice(proc.device);
+        if (bgc) {
+          summary.bindGroupCreateSites = bgc.snapshotTotals();
+        }
+      }
       return summary;
     }
   }

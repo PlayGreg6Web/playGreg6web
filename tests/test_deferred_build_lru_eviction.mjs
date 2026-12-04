@@ -795,7 +795,7 @@ test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=256 and 24 MiB WGS
   const defaultProc = await makeInit();
   const defaultStats = defaultProc.getShaderModuleLruStats();
   assert.equal(defaultStats.maxLive, 256, 'live worker init should default ShaderModuleLru maxLive to 256');
-  assert.equal(defaultStats.maxWgslBytes, 24 * 1024 * 1024, 'live worker init should default WGSL byte budget to 24 MiB');
+  assert.equal(defaultStats.maxWgslBytes, 48 * 1024 * 1024, 'live worker init should default WGSL byte budget to 48 MiB');
   defaultProc.destroy();
 
   const unlimitedProc = await makeInit({ maxLivePackShaderModules: null, maxResidentWgslBytes: null });

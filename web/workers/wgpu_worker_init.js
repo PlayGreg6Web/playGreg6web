@@ -1383,7 +1383,7 @@
           initPayload.maxResidentWgslBytes !== undefined ? initPayload.maxResidentWgslBytes
             : options.maxResidentWgslBytes !== undefined ? options.maxResidentWgslBytes
               : initPayload.maxWgslBytes !== undefined ? initPayload.maxWgslBytes
-                : options.maxWgslBytes !== undefined ? options.maxWgslBytes : 24 * 1024 * 1024,
+                : options.maxWgslBytes !== undefined ? options.maxWgslBytes : 48 * 1024 * 1024,
         shaderCompileSliceBudgetMs:
           initPayload.shaderCompileSliceBudgetMs !== undefined
             ? initPayload.shaderCompileSliceBudgetMs

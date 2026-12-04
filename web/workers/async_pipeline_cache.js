@@ -2874,7 +2874,8 @@ class AsyncPipelineCache {
     const base = this._interCompileYieldMs;
     const slow = this._slowCompileYieldMs;
     if (base <= 0 && slow <= 0) return 0;
-    if (slow > base && elapsedMs >= this._slowCompileThresholdMs) {
+    // Never freeze DEMAND / active-frame pipelines behind the 96 ms speculative slow-compile backoff.
+    if (slow > base && elapsedMs >= this._slowCompileThresholdMs && this._queuedDemandCount <= 0) {
       return slow;
     }
     return base;

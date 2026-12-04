@@ -311,7 +311,7 @@
   const MAX_TELEMETRY_WARNINGS = 32;
   // W101: upper bound on cached layout:'auto' remapped bind groups. Root-constant ring offsets rotate
   // per draw, so the (pipeline, bind group, dynamic offsets) key space is unbounded; evict LRU-first.
-  const REMAPPED_BIND_GROUP_CACHE_LIMIT = 2048;
+  const REMAPPED_BIND_GROUP_CACHE_LIMIT = 4096;
   // W186: upper bound on cached PresentX multi-plane (planeTextureId, viewFormat, sampler, pipeline/layout)
   // texture views & bind groups across frames; LRU-evicted and invalidated on handle/device/reset changes.
   const PRESENTX_BIND_GROUP_CACHE_LIMIT = 256;

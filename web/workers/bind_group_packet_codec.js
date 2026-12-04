@@ -46,6 +46,7 @@
   }
 
   const enums = resolveSiblingModule('PlayGta6WgpuEnumTables', './wgpu_enum_tables.js');
+  const bgCounters = resolveSiblingModule('PlayGta6BindGroupCreateCounters', './bind_group_create_counters.js');
   if (!enums) {
     throw new Error(
       'bind_group_packet_codec.js requires wgpu_enum_tables.js (globalThis.PlayGta6WgpuEnumTables)'
@@ -925,6 +926,7 @@
       } else {
         rebuilt = handler.device.createBindGroup({ layout: layoutRec.layout, entries });
       }
+      if (bgCounters) bgCounters.bump(handler.device, bgCounters.SITE.STALE_REBUILD);
     } catch (_err) {
       if (Array.isArray(layoutRec.entries)) {
         fellBackToAllDummies = true;
@@ -934,6 +936,7 @@
             layout: layoutRec.layout,
             entries: fallbackEntries,
           });
+          if (bgCounters) bgCounters.bump(handler.device, bgCounters.SITE.STALE_REBUILD);
           if (dynamicSlotMeta) {
             for (let di = 0; di < dynamicSlotMeta.length; di += 1) {
               if (dynamicSlotMeta[di]) dynamicSlotMeta[di].isDummy = true;
