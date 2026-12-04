@@ -294,6 +294,42 @@ void CommandEncoder::write_texture(
     const void* data,
     uint32_t data_len) {
     const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
+    if (actual_len > kMaxWriteTextureDataBytes && bytes_per_row != 0 && rows_per_image != 0) {
+        const auto* src = static_cast<const uint8_t*>(data);
+        const size_t image_bytes = size_t{rows_per_image} * bytes_per_row;
+        if (depth_or_layers > 1) {
+            // Whole layers (3D slices) per packet; a single oversized layer splits by rows below.
+            const uint32_t step = static_cast<uint32_t>(
+                std::clamp<size_t>(kMaxWriteTextureDataBytes / image_bytes, 1, depth_or_layers));
+            for (uint32_t z = 0; z < depth_or_layers; z += step) {
+                const size_t off = size_t{z} * image_bytes;
+                if (off >= actual_len) {
+                    break;
+                }
+                const uint32_t n = std::min(step, depth_or_layers - z);
+                const auto len = static_cast<uint32_t>(std::min<size_t>(actual_len - off, size_t{n} * image_bytes));
+                write_texture(texture_id, mip_level, origin_x, origin_y, origin_z + z, width, height, n, bytes_per_row,
+                              rows_per_image, src + off, len);
+            }
+            return;
+        }
+        const uint32_t block_h = height / rows_per_image;  // 1 (texels) or 4 (BC blocks)
+        if (height % rows_per_image == 0 && (block_h == 1 || block_h == 4)) {
+            const uint32_t step = static_cast<uint32_t>(
+                std::clamp<size_t>(kMaxWriteTextureDataBytes / bytes_per_row, 1, rows_per_image));
+            for (uint32_t r = 0; r < rows_per_image; r += step) {
+                const size_t off = size_t{r} * bytes_per_row;
+                if (off >= actual_len) {
+                    break;
+                }
+                const uint32_t n = std::min(step, rows_per_image - r);
+                const auto len = static_cast<uint32_t>(std::min<size_t>(actual_len - off, size_t{n} * bytes_per_row));
+                write_texture(texture_id, mip_level, origin_x, origin_y + r * block_h, origin_z, width, n * block_h, 1u,
+                              bytes_per_row, n, src + off, len);
+            }
+            return;
+        }
+    }
     const GpuWriteTexturePayload payload{
         texture_id,
         mip_level,

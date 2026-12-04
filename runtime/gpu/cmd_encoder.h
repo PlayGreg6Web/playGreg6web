@@ -16,6 +16,11 @@ namespace playgta6::gpu {
 class CommandEncoder {
 public:
     static constexpr size_t kMinCapacity = 4096;
+    // Largest WriteTexture data per packet: write_texture splits bigger uploads into layer / block-row
+    // bands. The browser's packet ring (1-4 MiB) cannot take a packet larger than itself; the rest of
+    // that batch then goes by postMessage, out of ring order, and a later ring batch (a DestroyResource
+    // after Present) can reach the worker before the batch's own SetBindGroup2s (#2419).
+    static constexpr uint32_t kMaxWriteTextureDataBytes = 512u * 1024u;
 
     CommandEncoder() noexcept = default;
     ~CommandEncoder() noexcept;
@@ -97,6 +102,7 @@ public:
         GpuTextureFormat format,
         uint32_t usage_flags,
         GpuTextureDimension dimension = GpuTextureDimension::Dim2D);
+    // Emits one WriteTexture packet, or several (kMaxWriteTextureDataBytes) covering the same region.
     void write_texture(
         uint32_t texture_id,
         uint32_t mip_level,

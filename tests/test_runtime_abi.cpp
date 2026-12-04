@@ -1885,6 +1885,85 @@ void test_guest_state_layout() {
     static_assert(std::is_same_v<decltype(&__playgta6_xgetbv), CpuHelperFn>);
 }
 
+// #2419: a WriteTexture over kMaxWriteTextureDataBytes is split into layer / block-row bands that cover
+// the same region with the same bytes, so no packet outgrows the browser's packet ring.
+void test_write_texture_splits_large_uploads() {
+    using namespace playgta6;
+    using namespace playgta6::gpu;
+    struct Wt {
+        GpuWriteTexturePayload p;
+        std::vector<uint8_t> data;
+    };
+    const auto parse = [](const CommandEncoder& enc) {
+        std::vector<Wt> out;
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            const uint8_t* payload = enc.data() + off + sizeof(h);
+            CHECK(h.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture));
+            Wt w{};
+            std::memcpy(&w.p, payload, sizeof(w.p));
+            CHECK(h.payload_bytes == sizeof(w.p) + w.p.data_len);
+            CHECK(w.p.data_len <= CommandEncoder::kMaxWriteTextureDataBytes);
+            w.data.assign(payload + sizeof(w.p), payload + sizeof(w.p) + w.p.data_len);
+            out.push_back(std::move(w));
+            off += sizeof(h) + h.payload_bytes;
+        }
+        CHECK(off == enc.size());
+        return out;
+    };
+    std::vector<uint8_t> src(4u * 1024u * 1024u);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>(i * 131u + (i >> 12));
+    }
+
+    // 2D BC (4x4 blocks): 2048x2048, 512 block rows of 8 KiB = 4 MiB -> 8 bands of 64 block rows.
+    {
+        CommandEncoder enc;
+        enc.write_texture(7u, 1u, 0u, 16u, 2u, 2048u, 2048u, 1u, 8192u, 512u, src.data(), 4u * 1024u * 1024u);
+        const auto wts = parse(enc);
+        CHECK(wts.size() == 8u);
+        std::vector<uint8_t> joined;
+        for (size_t i = 0; i < wts.size(); ++i) {
+            const GpuWriteTexturePayload& p = wts[i].p;
+            CHECK(p.texture_id == 7u && p.mip_level == 1u && p.origin_x == 0u && p.origin_z == 2u);
+            CHECK(p.origin_y == 16u + static_cast<uint32_t>(i) * 256u && p.height == 256u && p.rows_per_image == 64u);
+            CHECK(p.width == 2048u && p.depth_or_layers == 1u && p.bytes_per_row == 8192u);
+            joined.insert(joined.end(), wts[i].data.begin(), wts[i].data.end());
+        }
+        CHECK(joined.size() == src.size() && std::memcmp(joined.data(), src.data(), src.size()) == 0);
+    }
+
+    // Array of 6 layers of 640 KiB each (one oversized layer -> rows), short last row in the data.
+    {
+        constexpr uint32_t kBpr = 2560u, kRows = 256u, kLayers = 6u;
+        const uint32_t len = kBpr * kRows * kLayers - 100u;
+        CommandEncoder enc;
+        enc.write_texture(9u, 0u, 0u, 0u, 0u, 640u, kRows, kLayers, kBpr, kRows, src.data(), len);
+        const auto wts = parse(enc);
+        CHECK(wts.size() == 12u);  // 2 row bands (204 + 52 rows) per layer
+        std::vector<uint8_t> joined;
+        for (size_t i = 0; i < wts.size(); ++i) {
+            const GpuWriteTexturePayload& p = wts[i].p;
+            CHECK(p.origin_z == i / 2 && p.depth_or_layers == 1u);
+            CHECK(p.origin_y == (i % 2 == 0 ? 0u : 204u) && p.rows_per_image == (i % 2 == 0 ? 204u : 52u));
+            CHECK(p.height == p.rows_per_image);
+            joined.insert(joined.end(), wts[i].data.begin(), wts[i].data.end());
+        }
+        CHECK(joined.size() == len && std::memcmp(joined.data(), src.data(), len) == 0);
+    }
+
+    // Small uploads and heights that are not whole 1- or 4-texel rows stay one packet.
+    {
+        CommandEncoder enc;
+        enc.write_texture(3u, 0u, 0u, 0u, 0u, 64u, 64u, 1u, 256u, 64u, src.data(), 256u * 64u);
+        enc.write_texture(4u, 0u, 0u, 0u, 0u, 4096u, 6u, 1u, 16384u * 32u, 2u, src.data(), 1024u * 1024u);
+        CHECK(enc.size() == 2u * sizeof(GpuPacketHeader) + 2u * sizeof(GpuWriteTexturePayload) + 256u * 64u +
+                                 1024u * 1024u);
+    }
+}
+
 int main() {
     test_guest_state_layout();
     test_legacy_frame_packets();
@@ -1892,6 +1971,7 @@ int main() {
     test_d3d12_xs_shim_flow();
     test_gpu_ring_wraparound_and_backpressure();
     test_gpu_ring_command_encoder_roundtrip();
+    test_write_texture_splits_large_uploads();
     test_gpu_ring_batching_coalescing_and_backpressure();
     test_g5_abi_struct_sizes_and_encoder_roundtrip();
     test_d3d12_xs_compute_and_textured_indexed_draw();
