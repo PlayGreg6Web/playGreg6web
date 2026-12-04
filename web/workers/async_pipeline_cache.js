@@ -842,6 +842,7 @@ class AsyncPipelineCache {
     slowCompileThresholdMs,
     shouldDeferStart = null,
     lazyPsoPolicy = null,
+    slotPolicy = null,
     deferStartRetryMs,
     maxDeferStartMs,
     setTimeoutFn = null,
@@ -904,12 +905,8 @@ class AsyncPipelineCache {
     this._lazyPso = lazyPsoPolicy && typeof lazyPsoPolicy.holdSpeculative === 'function' ? lazyPsoPolicy : null;
     this._deferStartRetryMs = Math.max(1, normalizePacingMs(deferStartRetryMs, 16));
     this._maxDeferStartMs = normalizePacingMs(maxDeferStartMs, 250);
-    this._setTimeoutFn = typeof setTimeoutFn === 'function'
-      ? setTimeoutFn
-      : (typeof setTimeout === 'function' ? setTimeout : null);
-    this._clearTimeoutFn = typeof clearTimeoutFn === 'function'
-      ? clearTimeoutFn
-      : (typeof clearTimeout === 'function' ? clearTimeout : null);
+    this._setTimeoutFn = typeof setTimeoutFn === 'function' ? setTimeoutFn : (typeof setTimeout === 'function' ? setTimeout : null);
+    this._clearTimeoutFn = typeof clearTimeoutFn === 'function' ? clearTimeoutFn : (typeof clearTimeout === 'function' ? clearTimeout : null);
     this._oomRetry = oomRetryMod && typeof oomRetryMod.createController === 'function'
       ? oomRetryMod.createController({ maxOomRetries, oomRetryDelayMs, maxOomRetryDelayMs }, this._setTimeoutFn, this._clearTimeoutFn)
       : null;
@@ -1030,6 +1027,9 @@ class AsyncPipelineCache {
     this._pipelineEvictions = 0;
     this._quarantineHitsByReason = createEmptyReasonCounts();
     this._failuresByReason = createEmptyReasonCounts();
+    // async_pipeline_slot_policy.js (#2419): mega lane, adaptive slot limit, aged-demand defer bound, occupancy.
+    this._slotPolicy = null;
+    if (slotPolicy && typeof slotPolicy.attach === 'function') slotPolicy.attach(this, slotPolicy.options);
   }
 
   /**
@@ -1404,7 +1404,7 @@ class AsyncPipelineCache {
     return (
       (this._lazyPso !== null && this._lazyPso.enabled === true) ||
       this._inFlight >= this._concurrencyLimit ||
-      this._megaInFlight > 0 ||
+      (this._megaInFlight > 0 && (this._slotPolicy === null || !this._slotPolicy.megaLane)) ||
       this._speculativeInFlight >= this._maxSpeculativeConcurrent ||
       this._pumpTimer !== null
     );
@@ -2384,7 +2384,7 @@ class AsyncPipelineCache {
       const cand = heap[i];
       if (!isDemandJob(cand)) continue;
       if (deferMegaCompute && isMegaComputeJob(cand)) continue;
-      if (cand.isMegaShader && (preferNonMega || this._inFlight > 0)) continue;
+      if (cand.isMegaShader && (preferNonMega || this._megaBlocked())) continue;
       if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) bestDemand = cand;
     }
     if (bestDemand === null) return null;
@@ -2404,7 +2404,7 @@ class AsyncPipelineCache {
     if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
-      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) {
+      if (this._megaBlocked() && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) {
         return null;
       }
       return this._pickBestDemandJob(heap, false, deferMegaCompute);
@@ -2413,7 +2413,7 @@ class AsyncPipelineCache {
     if (deferMegaCompute && isMegaComputeJob(heap[0])) {
       if (this._queuedDemandNonMegaCount > 0) return this._pickBestDemandJob(heap, true, true);
       if (this._queuedMegaCount < heap.length) return this._pickBestNonMegaJob(heap);
-      if (this._inFlight > 0) return null;
+      if (this._megaBlocked()) return null;
       let bestRenderMega = null;
       for (let i = 0; i < heap.length; i += 1) {
         const cand = heap[i];
@@ -2429,7 +2429,7 @@ class AsyncPipelineCache {
     if (this._queuedMegaCount > 0) {
       const top = heap[0];
       const hasNonMega = this._queuedMegaCount < heap.length;
-      if (this._inFlight > 0) {
+      if (this._megaBlocked()) {
         if (!hasNonMega) return null;
         if (top && isCriticalMegaJob(top)) {
           if (this._queuedDemandNonMegaCount > 0 && !this._criticalMegaBypassBoundReached()) {
@@ -2462,6 +2462,9 @@ class AsyncPipelineCache {
     if (job && job.isMegaShader) this._criticalMegaBypasses = 0;
     return job;
   }
+
+  /** A mega job waits for idle slots, or with the slot policy's mega lane only for a running mega. */
+  _megaBlocked() { return this._slotPolicy !== null && this._slotPolicy.megaLane ? this._megaInFlight > 0 : this._inFlight > 0; }
 
   _criticalMegaBypassBoundReached() {
     return this._maxCriticalMegaBypasses > 0 && this._criticalMegaBypasses >= this._maxCriticalMegaBypasses;
@@ -2838,11 +2841,7 @@ class AsyncPipelineCache {
     const pred = this._shouldDeferStart;
     if (typeof pred !== 'function') return false;
     let defer = false;
-    try {
-      defer = Boolean(pred());
-    } catch (_) {
-      defer = false;
-    }
+    try { defer = Boolean(pred()); } catch (_) { defer = false; }
     if (!defer) {
       this._deferStartSinceMs = 0;
       return false;
@@ -2851,7 +2850,8 @@ class AsyncPipelineCache {
     if (this._deferStartSinceMs === 0) {
       this._deferStartSinceMs = now;
     }
-    if (this._maxDeferStartMs > 0 && now - this._deferStartSinceMs >= this._maxDeferStartMs) {
+    const bound = this._slotPolicy !== null ? this._slotPolicy.deferBoundMs(this, this._maxDeferStartMs) : this._maxDeferStartMs;
+    if (bound > 0 && now - this._deferStartSinceMs >= bound) {
       // Safety bound: never starve pipeline compiles forever if an external predicate sticks.
       // Leave _deferStartSinceMs intact until the current _pump() pass finishes filling slots.
       return false;
@@ -2917,7 +2917,7 @@ class AsyncPipelineCache {
     if (this._pumpTimer !== null) return;
     let deferBypassed = false;
     try {
-      while (this._inFlight < this._concurrencyLimit && this._megaInFlight === 0 && this._queue.length > 0) {
+      while (this._inFlight < this._concurrencyLimit && (this._megaInFlight === 0 || (this._slotPolicy !== null && this._slotPolicy.megaLane)) && this._queue.length > 0) {
         if (!deferBypassed) {
           if (this._shouldDeferCompileStart()) {
             this._scheduleDeferRetryTimer();
