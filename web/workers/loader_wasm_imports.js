@@ -2277,9 +2277,11 @@
     let sabRingLongWaits = 0;
     let sabRingShutdownFallbacks = 0;
     let sabRingUnsupportedFallbacks = 0;
+    let sabRingTooLargeFallbacks = 0;
     let fallbackPoolHits = 0;
     let oomWarningsEmitted = 0;
     let ringWaitWarningsEmitted = 0;
+    let ringTooLargeWarningsEmitted = 0;
     const drainPokeMetaScratch = { hasPresent: false, bytesWritten: 0 };
     const presentInspectScratch = {
       packetCount: 0,
@@ -2775,6 +2777,18 @@
       }
     }
 
+    // Rare-event log (first 8): indivisible packet > SAB ring capacity fell back to postMessage.
+    function noteRingTooLarge(opcode, packetBytes, remainingBytes, ringCap) {
+      sabRingTooLargeFallbacks += 1;
+      if (ringTooLargeWarningsEmitted >= 8) return;
+      ringTooLargeWarningsEmitted += 1;
+      try {
+        logFn(`[wgpu-submit] SAB ring packet too-large (opcode=${opcode} packetBytes=${packetBytes} ringCap=${ringCap}): ${remainingBytes} bytes go by postMessage, out of ring order (#2419)`);
+      } catch {
+        // Non-fatal log failure.
+      }
+    }
+
     function isRingShutdown(ring) {
       if (!ring) return true;
       if (ring._destroyed === true) return true;
@@ -3059,7 +3073,7 @@
           if (cursor + GPU_PACKET_HEADER_BYTES > end) {
             const remLen = end - cursor;
             if (ringCap > 0 && remLen > ringCap) {
-              return { status: 'too-large', consumedBytes: consumed };
+              return { status: 'too-large', consumedBytes: consumed, oversizeOpcode: -1, oversizePacketBytes: remLen };
             }
             const st = writeSliceToGpuRingWithBackpressure(
               ring,
@@ -3082,7 +3096,7 @@
           if (cursor + pktTotal > end) {
             const remLen = end - cursor;
             if (ringCap > 0 && remLen > ringCap) {
-              return { status: 'too-large', consumedBytes: consumed };
+              return { status: 'too-large', consumedBytes: consumed, oversizeOpcode: opcode, oversizePacketBytes: remLen };
             }
             const st = writeSliceToGpuRingWithBackpressure(
               ring,
@@ -3117,7 +3131,7 @@
                 else if (splitRes.status === 'unsupported') sabRingUnsupportedFallbacks += 1;
                 // Only advance consumed if the whole WriteBuffer packet finished;
                 // if partial WriteBuffer sub-packets were already written, stop safely without duplicating them.
-                return { status: splitRes.status, consumedBytes: consumed, partialWriteBuffer: splitRes.written > 0 };
+                return { status: splitRes.status, consumedBytes: consumed, partialWriteBuffer: splitRes.written > 0, oversizeOpcode: opcode, oversizePacketBytes: pktTotal };
               }
               consumed += pktTotal;
               cursor += pktTotal;
@@ -3125,7 +3139,7 @@
             }
             // Indivisible non-WriteBuffer packet strictly larger than ring capacity:
             // hand remaining bytes cleanly to the postMessage fallback.
-            return { status: 'too-large', consumedBytes: consumed };
+            return { status: 'too-large', consumedBytes: consumed, oversizeOpcode: opcode, oversizePacketBytes: pktTotal };
           }
           let groupEnd = cursor + pktTotal;
           let groupHasPresent = opcode === GPU_OPCODE_PRESENT;
@@ -3201,6 +3215,13 @@
         }
         if (ringRes.status === 'timed-out') {
           noteRingWait(ringWaitMs, Math.max(1, submitLength - ringRes.consumedBytes));
+        } else if (ringRes.status === 'too-large') {
+          const remBytes = Math.max(1, submitLength - ringRes.consumedBytes);
+          const op = ringRes.oversizeOpcode !== undefined ? ringRes.oversizeOpcode : remBytes >= GPU_PACKET_HEADER_BYTES ? readU16LE(heapU8, submitOffset + ringRes.consumedBytes) : -1;
+          noteRingTooLarge(op, ringRes.oversizePacketBytes !== undefined ? ringRes.oversizePacketBytes : remBytes, remBytes, activeGpuRing.capacityBytes > 0 ? activeGpuRing.capacityBytes : 0);
+        }
+        if (ringRes.status !== 'shutdown' && ringRes.consumedBytes === 0 && typeof activeGpuRing.availableBytes === 'function') {
+          try { if (activeGpuRing.availableBytes() > 0) pokeSabRingDrain(false, 0); } catch {}
         }
         sabFallbackReason = `sab-${ringRes.status}`;
         if (ringRes.consumedBytes > 0) {
@@ -3566,6 +3587,7 @@
           sabRingLongWaits,
           sabRingShutdownFallbacks,
           sabRingUnsupportedFallbacks,
+          sabRingTooLargeFallbacks,
           fallbackPoolHits,
           hasGpuRing: Boolean(activeGpuRing),
           oomPressureCooldown,

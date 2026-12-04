@@ -1819,7 +1819,7 @@ function createHostImports(options = {}) {
   let firstPresentEmitted = false, sabWriteBufferScratch = null;
   let oomPressureCooldown = 0, oomRecoveries = 0, chunkedSubmits = 0, chunksEmitted = 0, droppedSubmits = 0, droppedBytesTotal = 0;
   let sabRingSubmits = 0, sabRingChunks = 0, sabRingBytes = 0, sabRingBackpressureWaits = 0, sabRingBackpressureTimeouts = 0, sabRingShutdownFallbacks = 0, sabRingUnsupportedFallbacks = 0, fallbackPoolHits = 0, oomWarningsEmitted = 0;
-  let sabRingLongWaits = 0, ringWaitWarningsEmitted = 0;
+  let sabRingLongWaits = 0, ringWaitWarningsEmitted = 0, sabRingTooLargeFallbacks = 0, ringTooLargeWarningsEmitted = 0;
   const drainPokeMeta = { hasPresent: false, bytesWritten: 0 };
 
   function activeBuffer() { return resolveBuffer(getMemory ? getMemory() || currentMemory : currentMemory); }
@@ -1985,6 +1985,13 @@ function createHostImports(options = {}) {
     ringWaitWarningsEmitted += 1;
     try { logFn(timedOutBytes > 0 ? `[wgpu-submit] SAB ring backpressure time-out after ${waitedMs} ms: ${timedOutBytes} bytes go by postMessage, out of ring order (#2419)` : `[wgpu-submit] SAB ring backpressure wait ${waitedMs} ms (long wait ${sabRingLongWaits}), batch kept on the ring`); } catch {}
   }
+  // Rare-event log (first 8): indivisible packet > SAB ring capacity fell back to postMessage.
+  function noteRingTooLarge(opcode, packetBytes, remainingBytes, ringCap) {
+    sabRingTooLargeFallbacks += 1;
+    if (ringTooLargeWarningsEmitted >= 8) return;
+    ringTooLargeWarningsEmitted += 1;
+    try { logFn(`[wgpu-submit] SAB ring packet too-large (opcode=${opcode} packetBytes=${packetBytes} ringCap=${ringCap}): ${remainingBytes} bytes go by postMessage, out of ring order (#2419)`); } catch {}
+  }
   const isRingDown = (ring) => {
     if (!ring || ring._destroyed === true) return true;
     try { if (ring.isShutdown === true) return true; if (ring.headerU32 && typeof Atomics !== 'undefined') return (Atomics.load(ring.headerU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0; } catch { return true; }
@@ -2097,14 +2104,14 @@ function createHostImports(options = {}) {
       let cur = start;
       while (cur < end) {
         if (cur + GPU_PACKET_HEADER_BYTES > end) {
-          const rem = end - cur; if (cap > 0 && rem > cap) return { status: 'too-large', consumedBytes: consumed };
+          const rem = end - cur; if (cap > 0 && rem > cap) return { status: 'too-large', consumedBytes: consumed, oversizeOpcode: -1, oversizePacketBytes: rem };
           const st = writeRingSlice(ring, u8.subarray(cur, end), consumed);
           if (st !== 'ok') { if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: st, consumedBytes: consumed }; }
           consumed += rem; cur = end; break;
         }
         const op = rU16(u8, cur), fl = rU16(u8, cur + 2), pay = rU32(u8, cur + 4), pktTot = GPU_PACKET_HEADER_BYTES + pay;
         if (cur + pktTot > end) {
-          const rem = end - cur; if (cap > 0 && rem > cap) return { status: 'too-large', consumedBytes: consumed };
+          const rem = end - cur; if (cap > 0 && rem > cap) return { status: 'too-large', consumedBytes: consumed, oversizeOpcode: op, oversizePacketBytes: rem };
           const st = writeRingSlice(ring, u8.subarray(cur, end), consumed);
           if (st !== 'ok') { if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: st, consumedBytes: consumed }; }
           consumed += rem; cur = end; break;
@@ -2112,10 +2119,10 @@ function createHostImports(options = {}) {
         if (cap > 0 && pktTot > cap) {
           if (op === GPU_OPCODE_WRITE_BUFFER && pay >= GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES) {
             const sr = writeRingSplitWriteBuffer(ring, u8, cur, fl, pay, cap, consumed);
-            if (sr.status !== 'ok') { if (sr.status === 'shutdown') sabRingShutdownFallbacks += 1; else if (sr.status === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: sr.status, consumedBytes: consumed, partialWriteBuffer: sr.written > 0 }; }
+            if (sr.status !== 'ok') { if (sr.status === 'shutdown') sabRingShutdownFallbacks += 1; else if (sr.status === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: sr.status, consumedBytes: consumed, partialWriteBuffer: sr.written > 0, oversizeOpcode: op, oversizePacketBytes: pktTot }; }
             consumed += pktTot; cur += pktTot; continue;
           }
-          return { status: 'too-large', consumedBytes: consumed };
+          return { status: 'too-large', consumedBytes: consumed, oversizeOpcode: op, oversizePacketBytes: pktTot };
         }
         let gEnd = cur + pktTot, gPres = op === GPU_OPCODE_PRESENT;
         while (gEnd + GPU_PACKET_HEADER_BYTES <= end) {
@@ -2146,6 +2153,12 @@ function createHostImports(options = {}) {
       const ringStartMs = clockNowFn(), rr = submitViaGpuRing(activeGpuRing, heapU8, submitOffset, submitLength), ringWaitMs = clockNowFn() - ringStartMs;
       if (rr.status === 'ok') { if (ringWaitMs >= WGPU_CMD_SAB_RING_LONG_WAIT_MS) noteRingWait(ringWaitMs, 0); return; }
       if (rr.status === 'timed-out') noteRingWait(ringWaitMs, Math.max(1, submitLength - rr.consumedBytes));
+      else if (rr.status === 'too-large') {
+        const remBytes = Math.max(1, submitLength - rr.consumedBytes);
+        const op = rr.oversizeOpcode !== undefined ? rr.oversizeOpcode : remBytes >= GPU_PACKET_HEADER_BYTES ? rU16(heapU8, submitOffset + rr.consumedBytes) : -1;
+        noteRingTooLarge(op, rr.oversizePacketBytes !== undefined ? rr.oversizePacketBytes : remBytes, remBytes, activeGpuRing.capacityBytes > 0 ? activeGpuRing.capacityBytes : 0);
+      }
+      if (rr.status !== 'shutdown' && rr.consumedBytes === 0 && typeof activeGpuRing.availableBytes === 'function') { try { if (activeGpuRing.availableBytes() > 0) pokeDrain(false, 0); } catch {} }
       sabReason = `sab-${rr.status}`;
       if (rr.consumedBytes > 0) { submitOffset += rr.consumedBytes; submitLength -= rr.consumedBytes; if (submitLength <= 0) return; }
       if (rr.partialWriteBuffer === true || !wgpuSubmitFn) {
@@ -2335,7 +2348,7 @@ function createHostImports(options = {}) {
     },
     getGpuRing() { return activeGpuRing; },
     getWgpuSubmitStats() {
-      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingLongWaits, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
+      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingLongWaits, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, sabRingTooLargeFallbacks, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
     },
   };
 }

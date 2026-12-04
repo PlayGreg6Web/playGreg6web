@@ -22,6 +22,33 @@
   const MAX_SLICE_MS = 100;
   // Ring packets per batch while slicing: the deadline is checked between batches.
   const DEFAULT_BATCH_PACKETS = 64;
+  // Upper bound on repeated synchronous drains in settleBefore* to guard against pathological rings.
+  const MAX_UNBOUNDED_DRAIN_ITERS = 4096;
+  // GpuRingBuffer.HEADER_INDEX.READ_POS (web/workers/gpu_ring.js).
+  const GPU_RING_HDR_READ_POS = 5;
+
+  function ringAvailableBytes(ring) {
+    if (!ring || typeof ring.availableBytes !== 'function') return 0;
+    try {
+      const avail = ring.availableBytes();
+      return typeof avail === 'number' && avail > 0 ? avail : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function ringReadPos(ring) {
+    if (!ring) return null;
+    try {
+      if (typeof ring.readPos === 'number') return ring.readPos;
+      if (ring.headerU32 && typeof Atomics !== 'undefined' && typeof Atomics.load === 'function') {
+        return Atomics.load(ring.headerU32, GPU_RING_HDR_READ_POS);
+      }
+    } catch (_) {
+      // Ignore detached or mock ring access errors.
+    }
+    return null;
+  }
 
   function defaultNow() {
     return typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
@@ -107,9 +134,8 @@
      */
     afterDrain(result, continueDrain) {
       const processor = this.processor;
-      if (this.pending || processor._destroyed || !result || !(result.bytesDrained > 0)) return false;
-      const ring = processor.ring;
-      const avail = ring && typeof ring.availableBytes === 'function' ? ring.availableBytes() : 0;
+      if (this.unbounded || this.pending || processor._destroyed || !result || !(result.bytesDrained > 0)) return false;
+      const avail = ringAvailableBytes(processor.ring);
       if (!(avail > 0)) return false;
       this.pending = true;
       this.stats.cutDrains += 1;
@@ -121,30 +147,66 @@
       return true;
     }
 
-    /** Before a message that must follow the ring bytes: drains a pending remainder unsliced. */
+    /** Before a message that must follow the ring bytes: drains pending or unread ring bytes unsliced. */
     settleBefore(payload, continueDrain) {
-      if (!this.pending || !needsRingOrder(payload)) return;
-      this.stats.orderFlushes += 1;
+      if (!needsRingOrder(payload) || !this.processor || this.processor._destroyed) return false;
       const ring = this.processor.ring;
+      if (!this.pending && !(ringAvailableBytes(ring) > 0)) return false;
+      this.stats.orderFlushes += 1;
       this.unbounded = true;
       try {
         // Small batches can hit the drain's batch cap before the ring is empty: repeat while it moves.
+        let iters = 0;
         do {
+          iters += 1;
           this.lastBytesDrained = 0;
           continueDrain();
         } while (
+          iters < MAX_UNBOUNDED_DRAIN_ITERS &&
           this.lastBytesDrained > 0 &&
           !this.processor._destroyed &&
-          ring && typeof ring.availableBytes === 'function' && ring.availableBytes() > 0
+          ringAvailableBytes(ring) > 0
         );
       } finally {
         this.unbounded = false;
       }
+      return true;
     }
 
     summary() {
       return { sliceMs: this.sliceMs, ...this.stats };
     }
+  }
+
+  /**
+   * Worker handler helper: before executing any message that carries commands outside the SAB ring,
+   * synchronously drain unread ring bytes both when time-slicing is active (`processor._drainSlicer`)
+   * and when slicing is disabled/null (`drainSliceMs === 0`).
+   */
+  function settleBeforeMessage(processor, payload, continueDrain) {
+    if (!processor || processor._destroyed || !needsRingOrder(payload)) return false;
+    const slicer = processor._drainSlicer;
+    if (slicer && typeof slicer.settleBefore === 'function') {
+      return slicer.settleBefore(payload, continueDrain);
+    }
+    if (typeof processor.drainRing !== 'function' || typeof continueDrain !== 'function') return false;
+    const ring = processor.ring;
+    let avail = ringAvailableBytes(ring);
+    if (!(avail > 0)) return false;
+    let iters = 0;
+    while (avail > 0 && !processor._destroyed && iters < MAX_UNBOUNDED_DRAIN_ITERS) {
+      iters += 1;
+      const beforeAvail = avail;
+      const beforeReadPos = ringReadPos(ring);
+      continueDrain();
+      avail = ringAvailableBytes(ring);
+      if (!(avail > 0)) break;
+      const afterReadPos = beforeReadPos !== null ? ringReadPos(ring) : null;
+      if (afterReadPos !== null ? afterReadPos === beforeReadPos : avail >= beforeAvail) {
+        break;
+      }
+    }
+    return true;
   }
 
   /**
@@ -174,6 +236,7 @@
     install,
     resolveSliceMs,
     needsRingOrder,
+    settleBeforeMessage,
     createMacrotaskScheduler,
     DEFAULT_SLICE_MS,
   };
