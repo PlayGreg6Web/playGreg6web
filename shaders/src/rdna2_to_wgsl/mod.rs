@@ -33,6 +33,7 @@ mod rodata_pool;
 mod scalar_root_constants;
 mod sdwa;
 mod storage_format_infer;
+mod subgroup_exec;
 mod types;
 mod unresolved_reason;
 mod wgsl_compact;
@@ -42,6 +43,8 @@ mod wgsl_emit;
 mod tests;
 #[cfg(test)]
 mod tests_mesh_v5;
+#[cfg(test)]
+mod tests_subgroup_exec;
 #[cfg(test)]
 mod tests_wgsl_parse_errors;
 

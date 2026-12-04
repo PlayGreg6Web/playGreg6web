@@ -3205,7 +3205,15 @@ impl IrEmitter {
                 let one = self.lit_u32(1);
                 let zero = self.lit_u32(0);
                 let all_ones = self.lit_u32(0xFFFF_FFFF);
-                let lane = if self.subgroups_active() {
+                // Wave64 thread-ID idiom (`v_mbcnt_{lo,hi} v, -1, ...`) computes `0..63` across
+                // a 64-thread workgroup; on Wave32 GPUs (NVIDIA / Apple Silicon) `sg_lane` wraps
+                // modulo 32 for threads 32..63, so use `local_invocation_index & 63u` when `src0`
+                // is literal `-1` (`0xFFFF_FFFF`) in a Wave64 compute/mesh shader.
+                let is_all_ones_mask =
+                    src0 == 193 || (src0 == 255 && literal == Some(0xFFFF_FFFF));
+                let use_workgroup_lane =
+                    self.stage == ShaderStage::Compute && !self.is_wave32 && is_all_ones_mask;
+                let lane = if self.subgroups_active() && !use_workgroup_lane {
                     let sg_lane = self.emit_subgroup_invocation_id();
                     self.emit_bin(BinaryOperator::And, sg_lane, mask63)
                 } else {

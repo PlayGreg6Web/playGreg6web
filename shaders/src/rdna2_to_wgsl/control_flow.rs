@@ -15,6 +15,7 @@ use crate::rdna2_cfg::{
 
 use super::ir_state::IrEmitter;
 use super::isa_helpers::{ChoiceWrite, vopc_sdwab_sdst};
+use super::subgroup_exec::emit_dispatch_switch_body;
 use super::types::WgslBindingInfo;
 
 impl IrEmitter {
@@ -313,6 +314,9 @@ impl IrEmitter {
         ssrc0: u8,
         literal: Option<u32>,
     ) -> bool {
+        if self.subgroups_active() {
+            return self.translate_exec_mask_write_subgroups(write, sdst, ssrc0, literal);
+        }
         let one = self.lit_u32(1);
         let s = if !self.vcc_is_u32 && ssrc0 == 106 {
             let cond = self.load_vcc();
@@ -713,20 +717,10 @@ impl IrEmitter {
             if let Some(iter) = local_iter {
                 s.emit_iteration_guard(iter, max_iterations);
             }
-            // if (pc == EXIT) { break; }
+            // Load `cur` and `exit` before lowering cases so `cur` dominates both the lockstep
+            // `subgroupMin(cur)` guard and the switch selector.
             let cur = s.load_local(pc);
             let exit = s.lit_u32(DISPATCH_EXIT_PC);
-            let leave = s.emit_bin(BinaryOperator::Equal, cur, exit);
-            let mut brk = naga::Block::new();
-            brk.push(Statement::Break, Span::UNDEFINED);
-            s.push_stmt(Statement::If {
-                condition: leave,
-                accept: brk,
-                reject: naga::Block::new(),
-            });
-
-            // `pc` is unchanged since `cur`, so reuse `cur` as the switch selector.
-            let selector = cur;
             let mut cases = Vec::with_capacity(members.len() + 1);
             for &id in &members {
                 let Some(block) = cfg.blocks.get(id) else {
@@ -769,12 +763,12 @@ impl IrEmitter {
                 });
             }
             let mut default_body = naga::Block::new();
-            let exit = s.lit_u32(DISPATCH_EXIT_PC);
+            let exit_def = s.lit_u32(DISPATCH_EXIT_PC);
             let ptr = s.raw_expr(Expression::LocalVariable(pc));
             default_body.push(
                 Statement::Store {
                     pointer: ptr,
-                    value: exit,
+                    value: exit_def,
                 },
                 Span::UNDEFINED,
             );
@@ -783,7 +777,7 @@ impl IrEmitter {
                 body: default_body,
                 fall_through: false,
             });
-            s.push_stmt(Statement::Switch { selector, cases });
+            emit_dispatch_switch_body(s, cur, exit, cases);
         });
         self.push_stmt(Statement::Loop {
             body,

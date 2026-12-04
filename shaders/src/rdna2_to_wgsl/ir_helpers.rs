@@ -2215,10 +2215,8 @@ impl IrEmitter {
                 self.store_local(local, val);
             }
         } else {
-            let one = self.lit_u32(1);
-            let bit = self.emit_bin(BinaryOperator::And, val, one);
             let zero = self.lit_u32(0);
-            let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+            let cond = self.extract_lane_bit_from_mask(val, zero);
             self.store_vcc(cond);
         }
     }
@@ -2314,8 +2312,8 @@ impl IrEmitter {
             106 => self.load_vcc_lo_u32(),
             107 => self.load_vcc_hi_u32(),
             124 => self.load_m0(),
-            126 if self.exec_local.is_some() => self.load_exec(),
-            127 if self.exec_local.is_some() => self.lit_u32(0),
+            126 if self.exec_local.is_some() => self.read_exec_pair().0,
+            127 if self.exec_local.is_some() => self.read_exec_pair().1,
             126 | 127 => self.lit_u32(0xFFFF_FFFF),
             128..=192 => self.lit_u32(u32::from(src - 128)),
             193..=208 => {
@@ -2789,6 +2787,11 @@ impl IrEmitter {
         match src {
             106 => self.load_vcc(),
             126 if self.exec_local.is_none() => self.lit_bool(true),
+            126 => {
+                let e = self.load_exec();
+                let zero = self.lit_u32(0);
+                self.emit_bin(BinaryOperator::NotEqual, e, zero)
+            }
             0..=105 | 107 if self.subgroups_active() && (src <= 105 || self.is_wave32) => {
                 let sg_lane = self.emit_subgroup_invocation_id();
                 let lo = self.load_sgpr_u32(src as u8);
@@ -2850,7 +2853,7 @@ impl IrEmitter {
                 (lo, hi)
             }
             106 => (self.load_vcc_lo_u32(), self.load_vcc_hi_u32()),
-            126 if self.exec_local.is_some() => (self.load_exec(), self.lit_u32(0)),
+            126 if self.exec_local.is_some() => self.read_exec_pair(),
             126 => (self.lit_u32(0xFFFF_FFFF), self.lit_u32(0xFFFF_FFFF)),
             128..=192 => (self.lit_u32(u32::from(src - 128)), self.lit_u32(0)),
             193..=208 => {
@@ -2897,14 +2900,8 @@ impl IrEmitter {
                 self.store_sgpr_u32(sdst + 1, hi);
             }
             105 => self.store_sgpr_u32(105, lo),
-            106 => {
-                let one = self.lit_u32(1);
-                let bit = self.emit_bin(BinaryOperator::And, lo, one);
-                let zero = self.lit_u32(0);
-                let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
-                self.store_vcc(cond);
-            }
-            126 => self.store_exec_lane_bit(lo),
+            106 => self.store_vcc_from_mask(lo, hi),
+            126 => self.store_exec_from_mask(lo, hi),
             _ => {}
         }
     }

@@ -167,7 +167,7 @@ impl IrEmitter {
                 let (a_lo, a_hi) = self.read_ssrc_pair(ssrc0, literal);
                 let (b_lo, b_hi) = self.read_ssrc_pair(ssrc1, literal);
                 let single_lane_exec =
-                    self.exec_local.is_some() && (ssrc0 == 126 || ssrc1 == 126);
+                    !self.subgroups_active() && self.exec_local.is_some() && (ssrc0 == 126 || ssrc1 == 126);
                 let cmp = if single_lane_exec {
                     let one = self.lit_u32(1);
                     let a_bit = self.emit_bin(BinaryOperator::And, a_lo, one);
@@ -251,8 +251,9 @@ impl IrEmitter {
             // s_wqm_b64 (0x0A) also updates SCC = (D.u64 != 0).
             0x04 | 0x0A => {
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
-                let single_lane_mask = (self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
-                    || (sdst == 106 && !self.subgroups_active());
+                let single_lane_mask = !self.subgroups_active()
+                    && ((self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
+                        || sdst == 106);
                 match sdst {
                     0..=104 => {
                         self.store_sgpr_u32(sdst, lo);
@@ -261,6 +262,7 @@ impl IrEmitter {
                     105 => {
                         self.store_sgpr_u32(105, lo);
                     }
+                    106 if self.subgroups_active() => self.store_vcc_from_mask(lo, hi),
                     106 => {
                         let combined = self.emit_expr(Expression::Binary {
                             op: BinaryOperator::InclusiveOr,
@@ -275,7 +277,7 @@ impl IrEmitter {
                         });
                         self.store_vcc(cond);
                     }
-                    126 => self.store_exec_lane_bit(lo),
+                    126 => self.store_exec_from_mask(lo, hi),
                     _ => {}
                 }
                 if op == 0x0A {
@@ -328,9 +330,9 @@ impl IrEmitter {
             // so upper lane bits `[63:1]` never pin `scc = true` when lane 0 becomes 0.
             0x08 => {
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
-                let single_lane_mask =
-                    (self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
-                        || (sdst == 106 && !self.subgroups_active());
+                let single_lane_mask = !self.subgroups_active()
+                    && ((self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
+                        || sdst == 106);
                 if single_lane_mask {
                     let nlo_raw = self.emit_bit_not(lo);
                     let one = self.lit_u32(1);
@@ -339,8 +341,13 @@ impl IrEmitter {
                     self.store_sdst_pair(sdst, nlo, zero);
                     self.update_scc_nonzero(nlo);
                 } else {
-                    let nlo = self.emit_bit_not(lo);
-                    let nhi = self.emit_bit_not(hi);
+                    let nlo_raw = self.emit_bit_not(lo);
+                    let nhi_raw = self.emit_bit_not(hi);
+                    let (nlo, nhi) = if self.subgroups_active() && sdst == 126 {
+                        self.mask_to_active_subgroup_lanes(nlo_raw, nhi_raw, true)
+                    } else {
+                        (nlo_raw, nhi_raw)
+                    };
                     self.store_sdst_pair(sdst, nlo, nhi);
                     self.update_scc_nonzero_pair(nlo, nhi);
                 }
@@ -1094,9 +1101,10 @@ impl IrEmitter {
             0x0F | 0x11 | 0x13 | 0x15 | 0x17 | 0x19 | 0x1B | 0x1D => {
                 let (l_lo, l_hi) = self.read_ssrc_pair(ssrc0, literal);
                 let (r_lo, r_hi) = self.read_ssrc_pair(ssrc1, literal);
-                let single_lane_mask = (self.exec_local.is_some()
-                    && (sdst == 126 || ssrc0 == 126 || ssrc1 == 126))
-                    || (sdst == 106 && !self.subgroups_active());
+                let single_lane_mask = !self.subgroups_active()
+                    && ((self.exec_local.is_some()
+                        && (sdst == 126 || ssrc0 == 126 || ssrc1 == 126))
+                        || sdst == 106);
                 if single_lane_mask {
                     let raw_lo = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
                     let one = self.lit_u32(1);
@@ -1105,8 +1113,16 @@ impl IrEmitter {
                     self.store_sdst_pair(sdst, lo, zero);
                     self.update_scc_nonzero(lo);
                 } else {
-                    let lo = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
-                    let hi = self.emit_sop2_bitwise_half(op, l_hi, r_hi);
+                    let lo_raw = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
+                    let hi_raw = self.emit_sop2_bitwise_half(op, l_hi, r_hi);
+                    let (lo, hi) = if self.subgroups_active()
+                        && sdst == 126
+                        && matches!(op, 0x15 | 0x17 | 0x19 | 0x1B | 0x1D)
+                    {
+                        self.mask_to_active_subgroup_lanes(lo_raw, hi_raw, true)
+                    } else {
+                        (lo_raw, hi_raw)
+                    };
                     self.store_sdst_pair(sdst, lo, hi);
                     self.update_scc_nonzero_pair(lo, hi);
                 }

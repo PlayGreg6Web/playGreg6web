@@ -1,0 +1,167 @@
+use super::tests::{enc_ds, enc_sop1, enc_sop2, enc_sopp, enc_vop1, enc_vop3, words_to_bytes};
+use super::{Rdna2StageOverride, Rdna2TranslateOptions, WaveEmulMode, translate_rdna2_to_wgsl};
+
+fn subgroups_compute_opts() -> Rdna2TranslateOptions {
+    Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        wave_emul_mode: WaveEmulMode::Subgroups,
+        workgroup_size: [64, 1, 1],
+        ..Rdna2TranslateOptions::default()
+    }
+}
+
+/// Encode a 64-bit VOP3A `v_cmp_lt_u32 sdst, src0, src1` (VOP3 opcode `0x0C1`, `sdst` in bits [7:0]).
+fn enc_vop3_cmp_lt_u32(sdst: u8, src0: u16, src1: u16) -> [u32; 2] {
+    let w0 = (0x35u32 << 26) | (0x0C1u32 << 16) | u32::from(sdst);
+    let w1 = u32::from(src0 & 0x1FF) | (u32::from(src1 & 0x1FF) << 9);
+    [w0, w1]
+}
+
+#[test]
+fn subgroups_exec_mask_uses_sg_lane_and_ballot_not_bit0() {
+    // Models the exact GPU culling compaction sequence:
+    //   v_cmp_lt_u32 s[14:15], v0, 10        -> subgroupBallot(v0 < 10)
+    //   s_and_saveexec_b64 s[20:21], s[14:15] -> saves subgroupBallot(exec != 0), sets exec_mask from sg_lane bit
+    //   s_bcnt1_i32_b64 s21, exec             -> countOneBits(subgroupBallot(exec != 0))
+    //   s_ff1_i32_b64 s22, exec               -> countTrailingZeros(subgroupBallot(exec != 0))
+    //   s_and_b64 exec, s[14:15], s[20:21]    -> extracts sg_lane bit (NOT `& 1u`)
+    //   v_mbcnt_lo_u32_b32 v1, exec_lo, 0     -> uses sg_lane against subgroupBallot(exec != 0).x
+    //   ds_write_b32 (keeps all outputs live)
+    //   s_endpgm
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10));
+    words.push(enc_sop1(0x24, 20, 14)); // s_and_saveexec_b64 s[20:21], s[14:15]
+    words.push(enc_sop1(0x10, 22, 126)); // s_bcnt1_i32_b64 s22, exec
+    words.push(enc_sop1(0x12, 23, 126)); // s_ff1_i32_b64 s23, exec
+    words.push(enc_sop2(0x0F, 126, 14, 20)); // s_and_b64 exec, s[14:15], s[20:21]
+    words.extend_from_slice(&enc_vop3(0x365, 1, 126, 128, 0, false, 0, 0, 0)); // v_mbcnt_lo_u32_b32 v1, exec_lo, 0
+    words.push(enc_vop1(0x01, 2, 22)); // v2 = s22
+    words.push(enc_vop1(0x01, 3, 23)); // v3 = s23
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0)); // ds_write_b32 lds[v0], v1
+    words.extend_from_slice(&enc_ds(0x0D, 4, 0, 0, 2, 0, 0)); // ds_write_b32 lds[v0+4], v2
+    words.extend_from_slice(&enc_ds(0x0D, 8, 0, 0, 3, 0, 0)); // ds_write_b32 lds[v0+8], v3
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("subgroups exec compaction sequence must translate");
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("enable subgroups;"), "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.wgsl.contains("subgroupBallot"),
+        "expected subgroupBallot for v_cmp / exec read:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("sg_lane"),
+        "expected sg_lane bit extraction when updating exec_mask:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("countOneBits(") && out.wgsl.contains("countTrailingZeros("),
+        "expected s_bcnt1 / s_ff1 on subgroupBallot(exec):\n{}",
+        out.wgsl
+    );
+    // Must never collapse subgroup ballot exec updates down to lane 0 (`& 1u` without `>>`).
+    assert!(
+        !out.wgsl.contains("exec_mask = (_"),
+        "exec_mask should be extracted via sg_lane shift/select, not raw bit 0:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn subgroups_wave64_mbcnt_all_ones_uses_local_idx_while_ballot_uses_sg_lane() {
+    // Wave64 thread-ID idiom (`v_mbcnt_lo/hi v, -1, ...`, src0 = 193) must use `local_idx & 63u`
+    // so threads 32..63 get 32..63 even on Wave32 GPUs (NVIDIA / Apple Silicon).
+    // Meanwhile `v_mbcnt_lo v, s[14], 0` on a subgroupBallot mask must keep using `sg_lane`.
+    let mut words = Vec::new();
+    // v1 = v_mbcnt_lo(-1, 0); v1 = v_mbcnt_hi(-1, v1)
+    words.extend_from_slice(&enc_vop3(0x365, 1, 193, 128, 0, false, 0, 0, 0));
+    words.extend_from_slice(&enc_vop3(0x366, 1, 193, 257, 0, false, 0, 0, 0));
+    // s[14:15] = v_cmp_lt_u32(v0, 10)
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10));
+    // v2 = v_mbcnt_lo(s14, 0) (ballot prefix sum -> must use sg_lane)
+    words.extend_from_slice(&enc_vop3(0x365, 2, 14, 128, 0, false, 0, 0, 0));
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0));
+    words.extend_from_slice(&enc_ds(0x0D, 4, 0, 0, 2, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("mbcnt shader must translate");
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.wgsl.contains("(local_id.x & 63u)") || out.wgsl.contains("(local_idx & 63u)"),
+        "Wave64 v_mbcnt(-1) must use workgroup local index (0..63), not sg_lane:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("sg_lane"),
+        "ballot v_mbcnt(s14) must still use subgroup_invocation_id:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn subgroups_s_cselect_vcc_extracts_sg_lane_bit() {
+    // `v_cmp_lt_u32 s[14:15], v0, 10` then `s_cselect_b64 vcc, -1, s[14:15]`
+    // must extract bit `sg_lane` into `vcc`, never hardcoding lane 0 (`& 1u`).
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10));
+    words.push(enc_sop2(0x0B, 106, 193, 14)); // s_cselect_b64 vcc, -1, s[14:15]
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("s_cselect_b64 vcc must translate");
+    assert!(out.naga_validated);
+    assert!(
+        out.wgsl.contains("sg_lane"),
+        "vcc store from subgroup mask must index by sg_lane:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn subgroups_switch_dispatch_loop_emits_subgroup_min_lockstep() {
+    // True 2-entry irreducible cycle (entry -> A or B, A -> B, B -> A) containing a subgroup
+    // op forces `_pg6_pc` switch dispatch; under `WaveEmulMode::Subgroups` it must schedule
+    // active PCs via `subgroupMin` so divergent lanes reconverge before `subgroupBroadcastFirst`.
+    // Layout (dwords):
+    //   0: v_cmp_lt_u32 s[14:15], v0, 10 (2 dwords -> 0..1)
+    //   2: s_and_saveexec_b64 s[20:21], s[14:15] (1 dword)
+    //   3: s_cbranch_execz +4 -> dword 8 (B) (1 dword)
+    //   4 (A): v_readfirstlane_b32 s10, v0 (1 dword)
+    //   5: v_mov_b32 v1, s10 (1 dword)
+    //   6: ds_write_b32 lds[v0], v1 (2 dwords -> 6..7)
+    //   8 (B): s_mov_b64 exec, s[20:21] (1 dword)
+    //   9: s_cbranch_scc1 -6 -> dword 4 (A) (1 dword)
+    //  10: s_cbranch_execnz -3 -> dword 8 (B) (1 dword — second entry to cycle via B)
+    //  11: s_endpgm (1 dword)
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10));
+    words.push(enc_sop1(0x24, 20, 14)); // s_and_saveexec_b64 s[20:21], s[14:15]
+    words.push(enc_sopp(0x08, 4)); // s_cbranch_execz +4 -> dword 8 (B)
+    words.push(enc_vop1(0x02, 10, 256)); // dword 4 (A): v_readfirstlane_b32 s10, v0
+    words.push(enc_vop1(0x01, 1, 10)); // dword 5: v1 = s10
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0)); // dword 6..7: ds_write_b32
+    words.push(enc_sop1(0x04, 126, 20)); // dword 8 (B): s_mov_b64 exec, s[20:21]
+    words.push(enc_sopp(0x05, (-6i16) as u16)); // dword 9: s_cbranch_scc1 -6 -> dword 4 (A)
+    words.push(enc_sopp(0x09, (-3i16) as u16)); // dword 10: s_cbranch_execnz -3 -> dword 8 (B)
+    words.push(enc_sopp(0x01, 0)); // dword 11: s_endpgm
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &subgroups_compute_opts())
+        .expect("irreducible subgroup dispatch loop must translate");
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.wgsl.contains("_pg6_pc"),
+        "expected irreducible CFG to lower via _pg6_pc dispatch:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("subgroupMin("),
+        "subgroup _pg6_pc dispatch must lockstep-schedule via subgroupMin:\n{}",
+        out.wgsl
+    );
+}
