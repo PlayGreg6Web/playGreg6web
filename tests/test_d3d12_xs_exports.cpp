@@ -7801,6 +7801,22 @@ void test_g72_non256_linear_texture_single_pass_and_lazy_pad() {
         }
     };
 
+    // A WriteTexture over kMaxWriteTextureDataBytes is split into row bands (#2419): the bands must be
+    // contiguous, each within the cap, and together cover rows [origin_y, origin_y + height) exactly once.
+    auto verify_row_bands = [&verify_padded_rows](const std::vector<Packet>& wts, uint32_t expected_origin_y,
+                                                  uint32_t width, uint32_t expected_height,
+                                                  uint32_t expected_pitch, const std::vector<uint8_t>& full_src) {
+        uint32_t next_y = expected_origin_y;
+        for (const Packet& pkt : wts) {
+            const auto wt = payload_as<GpuWriteTexturePayload>(pkt);
+            CHECK(wt.data_len <= gpu::CommandEncoder::kMaxWriteTextureDataBytes);
+            CHECK(wt.origin_y == next_y);
+            verify_padded_rows(pkt, wt.origin_y, width, wt.height, expected_pitch, full_src);
+            next_y += wt.height;
+        }
+        CHECK(next_y == expected_origin_y + expected_height);
+    };
+
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
@@ -7924,10 +7940,9 @@ void test_g72_non256_linear_texture_single_pass_and_lazy_pad() {
             gpu::CommandEncoder enc;
             CHECK(dev->sync_bound_texture_memory(tex_id, enc));
             const auto wts = decode_write_textures(enc, tex_id);
-            CHECK(wts.size() == 1);
-            if (wts.size() == 1) {
-                verify_padded_rows(wts[0], 0, kW, kH, kPitch, pixels);
-            }
+            // 2048 * 1080 B exceeds the 512 KiB packet cap: 4 x 256-row bands + the 56-row tail.
+            CHECK(wts.size() == 5);
+            verify_row_bands(wts, 0, kW, kH, kPitch, pixels);
         }
 
         // Mutate only the trailing short band (rows 1024..1079, height 56).
