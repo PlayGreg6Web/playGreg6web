@@ -724,6 +724,11 @@
       if (options.lazyDecode !== undefined) {
         loadOpts.lazyDecode = Boolean(options.lazyDecode);
       }
+      if (Number.isInteger(options.maxConcurrentRangeFetches) && options.maxConcurrentRangeFetches >= 0) {
+        loadOpts.maxConcurrentRangeFetches = options.maxConcurrentRangeFetches;
+      } else {
+        loadOpts.maxConcurrentRangeFetches = 5;
+      }
       return loadOpts;
     };
 
@@ -815,6 +820,10 @@
             nextCache = new mod.WgslPackCache({
               fetch: activeFetch,
               streamThresholdBytes,
+              maxConcurrentRangeFetches:
+                Number.isInteger(options.maxConcurrentRangeFetches) && options.maxConcurrentRangeFetches >= 0
+                  ? options.maxConcurrentRangeFetches
+                  : 5,
             });
           }
         } catch (importErr) {

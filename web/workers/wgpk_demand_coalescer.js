@@ -294,15 +294,76 @@
     return { leadChunk, delivered };
   }
 
+  const DEFAULT_MAX_CONSECUTIVE_AHEAD_FETCHES = 4;
+
+  function pickNextRangeFetchWaiter(pack) {
+    const waiters = pack && pack._rangeFetchWaiters;
+    if (!Array.isArray(waiters) || waiters.length === 0) return null;
+    const head = waiters[0];
+    if (head && head.priority === true) {
+      return waiters.shift();
+    }
+    const maxAhead =
+      typeof pack._maxConsecutiveAheadFetches === 'number' && pack._maxConsecutiveAheadFetches >= 1
+        ? pack._maxConsecutiveAheadFetches
+        : DEFAULT_MAX_CONSECUTIVE_AHEAD_FETCHES;
+    if (head && head.ahead === true) {
+      const consecutive = pack._consecutiveAheadFetches || 0;
+      if (consecutive >= maxAhead) {
+        for (let i = 1; i < waiters.length; i += 1) {
+          const cand = waiters[i];
+          if (cand && cand.ahead !== true && cand.priority !== true && !cand.settled) {
+            pack._consecutiveAheadFetches = 0;
+            return waiters.splice(i, 1)[0];
+          }
+        }
+      }
+      pack._consecutiveAheadFetches = consecutive + 1;
+      return waiters.shift();
+    }
+    pack._consecutiveAheadFetches = 0;
+    return waiters.shift();
+  }
+
+  function promoteRangeFetchWaiter(pack, key) {
+    const waiters = pack && pack._rangeFetchWaiters;
+    if (!Array.isArray(waiters) || waiters.length === 0 || !key) return false;
+    let targetIdx = -1;
+    for (let i = 0; i < waiters.length; i += 1) {
+      const w = waiters[i];
+      if (w && !w.settled && w.demand && w.demand.key === key) {
+        if (w.ahead === true || w.priority === true) return false;
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx === -1) return false;
+    const [waiter] = waiters.splice(targetIdx, 1);
+    waiter.ahead = true;
+    let insertIdx = 0;
+    while (
+      insertIdx < waiters.length &&
+      waiters[insertIdx] &&
+      (waiters[insertIdx].priority === true || waiters[insertIdx].ahead === true)
+    ) {
+      insertIdx += 1;
+    }
+    waiters.splice(insertIdx, 0, waiter);
+    return true;
+  }
+
   const api = Object.freeze({
     DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES,
     DEFAULT_DEMAND_COALESCE_MAX_ENTRIES,
     DEFAULT_DEMAND_COALESCE_SCAN_LIMIT,
     DEFAULT_MAX_COALESCE_GAP_BYTES,
+    DEFAULT_MAX_CONSECUTIVE_AHEAD_FETCHES,
     claimCoalescedDemandPeers,
     settleCoalescedPeers,
     abortClaimedCoalescedPeers,
     distributeCoalescedBatchChunk,
+    pickNextRangeFetchWaiter,
+    promoteRangeFetchWaiter,
   });
 
   if (root && typeof root === 'object') {

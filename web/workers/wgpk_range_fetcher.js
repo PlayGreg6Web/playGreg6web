@@ -1564,9 +1564,12 @@
   function releaseRangeFetchSlotOnPack(pack) {
     const limit = pack._maxConcurrentRangeFetches;
     while (limit !== null && limit > 0 && pack._rangeFetchWaiters.length > 0) {
-      // Transfer the slot directly to the next live queued waiter so _activeRangeFetches never
-      // exceeds the configured limit and new arrivals cannot jump ahead in the queue.
-      const next = pack._rangeFetchWaiters.shift();
+      // Transfer the slot directly to the next live queued waiter with bounded ahead-lane fairness
+      // so compute fetches cannot starve indefinitely behind continuous graphics arrivals.
+      const next =
+        demandCoalescerMod && typeof demandCoalescerMod.pickNextRangeFetchWaiter === 'function'
+          ? demandCoalescerMod.pickNextRangeFetchWaiter(pack)
+          : pack._rangeFetchWaiters.shift();
       if (typeof next === 'function') {
         next();
         return;
@@ -1579,6 +1582,14 @@
       pack._activeRangeFetches -= 1;
       pack._statsVersion += 1;
     }
+  }
+
+  function promoteRangeFetchWaiterOnPack(pack, hash) {
+    if (!pack || !demandCoalescerMod || typeof demandCoalescerMod.promoteRangeFetchWaiter !== 'function') {
+      return false;
+    }
+    const key = typeof pack._resolveHashKey === 'function' ? pack._resolveHashKey(hash) : hash;
+    return demandCoalescerMod.promoteRangeFetchWaiter(pack, key);
   }
 
   async function withRangeFetchSlotOnPack(pack, fn, opts = null) {
@@ -4191,6 +4202,7 @@
     acquireRangeFetchSlotOnPack,
     abortQueuedRangeFetchesOnPack,
     releaseRangeFetchSlotOnPack,
+    promoteRangeFetchWaiterOnPack,
     withRangeFetchSlotOnPack,
     WgpkRangeSemaphore,
     touchWgslCacheOnPack,

@@ -24,6 +24,21 @@
 (function (globalScope) {
   'use strict';
 
+let oomRetryMod = (globalScope && globalScope.PlayGta6AsyncPipelineOomRetry) || null;
+if (!oomRetryMod && typeof importScripts === 'function') {
+  try { importScripts('./async_pipeline_oom_retry.js'); oomRetryMod = globalScope.PlayGta6AsyncPipelineOomRetry || null; } catch {}
+}
+if (!oomRetryMod && typeof require === 'function' && typeof module !== 'undefined' && module.exports) {
+  try { oomRetryMod = require('./async_pipeline_oom_retry.js'); } catch {}
+}
+const FALLBACK_OOM_RE = /\bE_OUTOFMEMORY\b|0x8007000e|\bout\s+of\s+(?:video\s+|gpu\s+)?memory\b|\bGPUOutOfMemoryError\b/i;
+function isOutOfMemoryError(err) {
+  if (oomRetryMod && typeof oomRetryMod.isOutOfMemoryError === 'function') return oomRetryMod.isOutOfMemoryError(err);
+  if (!err) return false;
+  if (typeof err === 'string') return FALLBACK_OOM_RE.test(err);
+  return err.name === 'GPUOutOfMemoryError' || (typeof err.message === 'string' && FALLBACK_OOM_RE.test(err.message));
+}
+
 const DEFAULT_MAX_CONCURRENT_PIPELINES = 4;
 const MIN_CONCURRENT_COMPILES = 1;
 const MAX_CONCURRENT_COMPILES = 16;
@@ -41,24 +56,11 @@ const DEFAULT_MAX_CRITICAL_MEGA_BYPASSES = 16;
 const IGNORE_TOP_LEVEL_LABEL_OPTS = Object.freeze({ ignoreTopLevelLabel: true });
 
 const PIPELINE_FAILURE_REASON = Object.freeze({
-  VALIDATION: 'validation',
-  WGSL_COMPILE: 'wgsl_compile',
-  LAYOUT_MISMATCH: 'layout_mismatch',
-  UNSUPPORTED_FEATURE: 'unsupported_feature',
-  DEVICE_LOST: 'device_lost',
-  NULL_PIPELINE: 'null_pipeline',
-  OTHER: 'other',
+  VALIDATION: 'validation', WGSL_COMPILE: 'wgsl_compile', LAYOUT_MISMATCH: 'layout_mismatch',
+  UNSUPPORTED_FEATURE: 'unsupported_feature', DEVICE_LOST: 'device_lost',
+  OUT_OF_MEMORY: 'out_of_memory', NULL_PIPELINE: 'null_pipeline', OTHER: 'other',
 });
-
-const FAILURE_REASON_BUCKETS = Object.freeze([
-  PIPELINE_FAILURE_REASON.VALIDATION,
-  PIPELINE_FAILURE_REASON.WGSL_COMPILE,
-  PIPELINE_FAILURE_REASON.LAYOUT_MISMATCH,
-  PIPELINE_FAILURE_REASON.UNSUPPORTED_FEATURE,
-  PIPELINE_FAILURE_REASON.DEVICE_LOST,
-  PIPELINE_FAILURE_REASON.NULL_PIPELINE,
-  PIPELINE_FAILURE_REASON.OTHER,
-]);
+const FAILURE_REASON_BUCKETS = Object.freeze(Object.values(PIPELINE_FAILURE_REASON));
 
 const PIPELINE_KIND = Object.freeze({ RENDER: 'render', COMPUTE: 'compute' });
 
@@ -448,33 +450,16 @@ function normalizeMaxCachedPipelines(value) {
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_CACHED_PIPELINES;
 }
 
-/**
- * Create a fresh zeroed sanitized failure-reason counter object.
- * @returns {Record<string, number>}
- */
 function createEmptyReasonCounts() {
   return {
-    validation: 0,
-    wgsl_compile: 0,
-    layout_mismatch: 0,
-    unsupported_feature: 0,
-    device_lost: 0,
-    null_pipeline: 0,
-    other: 0,
+    validation: 0, wgsl_compile: 0, layout_mismatch: 0, unsupported_feature: 0,
+    device_lost: 0, out_of_memory: 0, null_pipeline: 0, other: 0,
   };
 }
 
-/**
- * W379: Classify a pipeline compilation failure into a fixed sanitized reason bucket
- * (`validation`, `wgsl_compile`, `layout_mismatch`, `unsupported_feature`, `device_lost`,
- * `null_pipeline`, `other`). Never exposes raw host paths, shader dumps, or error text.
- * @param {unknown} err
- * @returns {'validation' | 'wgsl_compile' | 'layout_mismatch' | 'unsupported_feature' | 'device_lost' | 'null_pipeline' | 'other'}
- */
 function classifyCompileFailureReason(err) {
-  if (isDeviceLostError(err)) {
-    return PIPELINE_FAILURE_REASON.DEVICE_LOST;
-  }
+  if (isDeviceLostError(err)) return PIPELINE_FAILURE_REASON.DEVICE_LOST;
+  if (isOutOfMemoryError(err)) return PIPELINE_FAILURE_REASON.OUT_OF_MEMORY;
   const msg = typeof err === 'string'
     ? err
     : (err && typeof err.message === 'string' ? err.message : '');
@@ -866,6 +851,9 @@ class AsyncPipelineCache {
     quarantineFailedKeys,
     maxQuarantined,
     maxQuarantinedKeys,
+    maxOomRetries,
+    oomRetryDelayMs,
+    maxOomRetryDelayMs,
     maxDedupeEntries,
     maxCompletedDedupeEntries,
     maxCachedPipelines,
@@ -918,6 +906,13 @@ class AsyncPipelineCache {
     this._clearTimeoutFn = typeof clearTimeoutFn === 'function'
       ? clearTimeoutFn
       : (typeof clearTimeout === 'function' ? clearTimeout : null);
+    this._oomRetry = oomRetryMod && typeof oomRetryMod.createController === 'function'
+      ? oomRetryMod.createController(
+          { maxOomRetries, oomRetryDelayMs, maxOomRetryDelayMs },
+          this._setTimeoutFn,
+          this._clearTimeoutFn
+        )
+      : null;
     this.coalesceByDescriptor = coalesceByDescriptor === true;
     this.stallThresholdMs = normalizeStallThresholdMs(stallThresholdMs);
     this._latencyRingSize = normalizeLatencyRingSize(
@@ -1252,6 +1247,7 @@ class AsyncPipelineCache {
       this._quarantineIdIndex.clear();
       this._quarantineDedupeIndex.clear();
       this._quarantinedByReason = createEmptyReasonCounts();
+      if (this._oomRetry) this._oomRetry.clearKeyCounts();
       return removed;
     }
     let removed = 0;
@@ -1450,6 +1446,7 @@ class AsyncPipelineCache {
         job._waiterSpecs.delete(id);
       }
       if (job.ids.size === 0 && !job.started) {
+        if (this._oomRetry) this._oomRetry.cancelJob(job);
         this._removeQueuedJob(job);
         if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
           this._dedupe.delete(job.dedupeMapKey);
@@ -1532,6 +1529,7 @@ class AsyncPipelineCache {
     this._megaInFlight = 0;
     this._speculativeInFlight = 0;
     this._clearPumpTimer();
+    if (this._oomRetry) this._oomRetry.reset();
     this.device = newDevice;
     for (const job of jobsToFinish) {
       this._finishJobLifecycle(job);
@@ -2377,15 +2375,22 @@ class AsyncPipelineCache {
 
   _pickBestDemandJob(heap, nonMegaOnly = false, deferMegaCompute = false) {
     const preferNonMega = nonMegaOnly || this._queuedDemandNonMegaCount > 0;
+    const criticalBypassLimit = !nonMegaOnly && this._criticalMegaBypassBoundReached();
     let bestDemand = null;
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
       if (!isDemandJob(cand)) continue;
-      if (deferMegaCompute && isMegaComputeJob(cand)) continue;
-      if (cand.isMegaShader && (preferNonMega || this._inFlight > 0)) continue;
+      if (deferMegaCompute && isMegaComputeJob(cand) && !isCriticalMegaJob(cand)) continue;
+      if (cand.isMegaShader && ((preferNonMega && !(isCriticalMegaJob(cand) && criticalBypassLimit)) || this._inFlight > 0)) continue;
       if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) bestDemand = cand;
     }
     if (bestDemand === null) return null;
+    if (bestDemand.isMegaShader) {
+      this._removeQueuedJob(bestDemand);
+      this._updateFairRenderCounter(bestDemand);
+      this._criticalMegaBypasses = 0;
+      return bestDemand;
+    }
     const fair = this._maybePickSymmetricFairCounterpart(heap, bestDemand);
     if (fair !== null) return fair;
     this._removeQueuedJob(bestDemand);
@@ -2402,13 +2407,13 @@ class AsyncPipelineCache {
     if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
-      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) {
+      if (this._inFlight > 0 && top && isCriticalMegaJob(top) && this._queuedDemandNonMegaCount <= 0) {
         return null;
       }
       return this._pickBestDemandJob(heap, false, deferMegaCompute);
     }
 
-    if (deferMegaCompute && isMegaComputeJob(heap[0])) {
+    if (deferMegaCompute && isMegaComputeJob(heap[0]) && !isCriticalMegaJob(heap[0])) {
       if (this._queuedDemandNonMegaCount > 0) return this._pickBestDemandJob(heap, true, true);
       if (this._queuedMegaCount < heap.length) return this._pickBestNonMegaJob(heap);
       if (this._inFlight > 0) return null;
@@ -3136,8 +3141,13 @@ class AsyncPipelineCache {
     }
 
     const deviceLost = !!error && isDeviceLostError(error);
+    const oomError = !!error && !deviceLost && isOutOfMemoryError(error);
 
-    if (error && job.fallbackDescriptor && !job.retried && !deviceLost) {
+    if (oomError && this._oomRetry && this._oomRetry.tryScheduleRetry(this, job, error)) {
+      return; // slot released and bounded backoff retry scheduled
+    }
+
+    if (error && job.fallbackDescriptor && !job.retried && !deviceLost && !oomError) {
       job.retried = true;
       job.descriptor = null;
       this._stats.autoLayoutRetries += 1;
@@ -3231,16 +3241,20 @@ class AsyncPipelineCache {
       this._compileErrors += 1;
       reason = classifyCompileFailureReason(error);
       this._failuresByReason[reason] = (this._failuresByReason[reason] || 0) + 1;
+      const oomAllowedToQuarantine = reason !== PIPELINE_FAILURE_REASON.OUT_OF_MEMORY ||
+        (this._oomRetry ? this._oomRetry.recordTerminalFailure(job) : false);
       if (
         this._quarantineFailed &&
         this._maxQuarantined > 0 &&
         reason !== PIPELINE_FAILURE_REASON.DEVICE_LOST &&
-        !isDeviceLostError(error)
+        !isDeviceLostError(error) &&
+        oomAllowedToQuarantine
       ) {
         this._quarantineJobFailure(job, reason);
         quarantined = true;
       }
     } else {
+      if (this._oomRetry) this._oomRetry.clearKey(job);
       this._stats.compiled += 1;
     }
     const retried = job.retried;
@@ -3373,13 +3387,9 @@ class AsyncPipelineCache {
   _getQuarantinedReasonBreakdown() {
     const c = this._quarantinedByReason;
     return {
-      validation: c.validation,
-      wgsl_compile: c.wgsl_compile,
-      layout_mismatch: c.layout_mismatch,
-      unsupported_feature: c.unsupported_feature,
-      device_lost: c.device_lost,
-      null_pipeline: c.null_pipeline,
-      other: c.other,
+      validation: c.validation, wgsl_compile: c.wgsl_compile, layout_mismatch: c.layout_mismatch,
+      unsupported_feature: c.unsupported_feature, device_lost: c.device_lost,
+      out_of_memory: c.out_of_memory, null_pipeline: c.null_pipeline, other: c.other,
     };
   }
 
@@ -3507,7 +3517,7 @@ class AsyncPipelineCache {
   }
 
   _isIdle() {
-    return this._inFlight === 0 && this._queue.length === 0;
+    return this._inFlight === 0 && this._queue.length === 0 && (!this._oomRetry || this._oomRetry.pendingCount === 0);
   }
 
   _checkIdle() {
@@ -3563,6 +3573,7 @@ const exportedApi = {
   classifyPriorityTier,
   parsePriorityTier,
   isDeviceLostError,
+  isOutOfMemoryError,
   classifyCompileFailureReason,
 };
 

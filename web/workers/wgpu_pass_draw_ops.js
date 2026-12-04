@@ -464,6 +464,13 @@
         if (firstDemand) {
           pendingRec.promotedDemand = true;
         }
+        if (firstDemand && Array.isArray(pendingRec.shaderIds) && processor._inFlightRangedShaders &&
+            processor.wgslPackCache && typeof processor.wgslPackCache.promotePendingFetch === 'function') {
+          for (let i = 0; i < pendingRec.shaderIds.length; i += 1) {
+            const fl = processor._inFlightRangedShaders.get(pendingRec.shaderIds[i]);
+            if (fl && fl.hashHex) processor.wgslPackCache.promotePendingFetch(fl.hashHex);
+          }
+        }
         if (firstDemand || (nextHits <= 64 && (nextHits & (nextHits - 1)) === 0)) {
           const q = processor._rangedShaderCompileQueue;
           const sids = pendingRec.shaderIds;

@@ -106,6 +106,7 @@ const {
   acquireRangeFetchSlotOnPack,
   abortQueuedRangeFetchesOnPack,
   releaseRangeFetchSlotOnPack,
+  promoteRangeFetchWaiterOnPack,
   withRangeFetchSlotOnPack,
   createAbortError,
   touchWgslCacheOnPack,
@@ -560,6 +561,10 @@ export class WgslPack {
     return getWgslAsyncOnPack(this, hash);
   }
 
+  promotePendingFetch(hash) {
+    return promoteRangeFetchWaiterOnPack(this, hash);
+  }
+
   prefetchHashes(hashes, options = {}) {
     return prefetchHashesOnPack(this, hashes, options);
   }
@@ -602,6 +607,7 @@ export class WgslPack {
     }
     abortQueuedRangeFetchesOnPack(this, resetErr);
     this._activeRangeFetches = 0;
+    this._consecutiveAheadFetches = 0;
     this.clearWgslCache({ keepPinned });
     this._dynamicEntries.clear();
     this._inFlightFetches.clear();
@@ -1762,6 +1768,15 @@ export class WgslPackCache {
    */
   getShaderSourceAsync(hash, stage) {
     return this.getWgslAsync(hash, stage);
+  }
+
+  promotePendingFetch(hash) {
+    const key = this._resolveHashKey(hash);
+    const record = this._shaderEntries.get(key);
+    if (!record || !record.pack || typeof record.pack.promotePendingFetch !== 'function') {
+      return false;
+    }
+    return record.pack.promotePendingFetch(key);
   }
 
   /**
