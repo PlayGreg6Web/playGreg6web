@@ -780,11 +780,14 @@
 
   function noteActivePipelineNonInteger(handler, isCompute, pipelineId, groupIndex, nonIntBindings) {
     if (!handler || !nonIntBindings || nonIntBindings.length === 0) return 0;
-    const hints = handler.sampleTypeHints;
+    const proc = handler.processor || null;
+    const hints =
+      handler.sampleTypeHints !== undefined
+        ? handler.sampleTypeHints
+        : proc && proc.sampleTypeHints;
     if (!hints || typeof hints.noteNonIntegerFromBindGroup !== 'function') return 0;
-    const proc = handler.processor;
-    const shaders = proc && proc.shaderModules;
-    if (!shaders) return 0;
+    const shaders = (proc && proc.shaderModules) || null;
+    const diagTracker = (proc && proc._diagnosticsTracker) || null;
     const info =
       handler._scratchNonIntStageInfo ||
       (handler._scratchNonIntStageInfo = {
@@ -795,12 +798,19 @@
         fsGroup0Shift: 0,
       });
     if (isCompute) {
-      const cMeta = handler.computePipelineMeta ? handler.computePipelineMeta.get(pipelineId) || null : null;
-      const csMod = cMeta && cMeta.csId ? shaders.get(cMeta.csId) || null : null;
-      const csHash =
+      const cMeta =
+        (handler.computePipelineMeta ? handler.computePipelineMeta.get(pipelineId) || null : null) ||
+        (proc && proc._computePipelineMeta ? proc._computePipelineMeta.get(pipelineId) || null : null);
+      const csShaderId = cMeta ? cMeta.csId || cMeta.csShaderId || 0 : 0;
+      const csMod = shaders && csShaderId ? shaders.get(csShaderId) || null : null;
+      let csHash =
         (cMeta && cMeta.csHash) ||
         (csMod && (csMod.resolvedHash || csMod.requestedHash || csMod.hashHex)) ||
         null;
+      if (!csHash && diagTracker && diagTracker._computePipelines) {
+        const diagRec = diagTracker._computePipelines.get(pipelineId) || null;
+        if (diagRec && diagRec.csHash) csHash = diagRec.csHash;
+      }
       if (!csHash) return 0;
       info.isCompute = true;
       info.csHash = csHash;
@@ -808,17 +818,29 @@
       info.fsHash = null;
       info.fsGroup0Shift = 0;
     } else {
-      const pMeta = proc._pipelineMeta ? proc._pipelineMeta.get(pipelineId) || null : null;
-      if (!pMeta) return 0;
-      const vsMod = pMeta.vsShaderId ? shaders.get(pMeta.vsShaderId) || null : null;
-      const fsMod = pMeta.fsShaderId ? shaders.get(pMeta.fsShaderId) || null : null;
-      const vsHash =
-        pMeta.vsHash || (vsMod && (vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex)) || null;
-      const fsHash =
-        pMeta.fsHash || (fsMod && (fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex)) || null;
+      const pMeta = proc && proc._pipelineMeta ? proc._pipelineMeta.get(pipelineId) || null : null;
+      const vsShaderId = pMeta ? pMeta.vsShaderId || pMeta.vsId || 0 : 0;
+      const fsShaderId = pMeta ? pMeta.fsShaderId || pMeta.fsId || 0 : 0;
+      const vsMod = shaders && vsShaderId ? shaders.get(vsShaderId) || null : null;
+      const fsMod = shaders && fsShaderId ? shaders.get(fsShaderId) || null : null;
+      let vsHash =
+        (pMeta && pMeta.vsHash) ||
+        (vsMod && (vsMod.resolvedHash || vsMod.requestedHash || vsMod.hashHex)) ||
+        null;
+      let fsHash =
+        (pMeta && pMeta.fsHash) ||
+        (fsMod && (fsMod.resolvedHash || fsMod.requestedHash || fsMod.hashHex)) ||
+        null;
+      if (!vsHash && !fsHash && diagTracker && diagTracker._renderPipelines) {
+        const diagRec = diagTracker._renderPipelines.get(pipelineId) || null;
+        if (diagRec) {
+          if (diagRec.vsHash) vsHash = diagRec.vsHash;
+          if (diagRec.fsHash) fsHash = diagRec.fsHash;
+        }
+      }
       if (!vsHash && !fsHash) return 0;
       const layoutMeta =
-        pMeta.layoutId && handler.pipelineLayoutMeta
+        pMeta && pMeta.layoutId && handler.pipelineLayoutMeta
           ? handler.pipelineLayoutMeta.get(pMeta.layoutId) || null
           : null;
       info.isCompute = false;

@@ -190,6 +190,7 @@
     let hasSampledTexture = false;
     let writableStorageTexIds = null;
     let sampleTypeDummies = null;
+    let sampleTypeReverseMismatches = null;
     const sampleTypeHints = resolveSampleTypeHints(handler);
     const canNoteNonInteger = Boolean(
       layoutId > 0 &&
@@ -220,6 +221,7 @@
     entryCtx.cachedLimits = cachedLimits;
     entryCtx.writableStorageTexIds = writableStorageTexIds;
     entryCtx.sampleTypeDummies = sampleTypeDummies;
+    entryCtx.sampleTypeReverseMismatches = sampleTypeReverseMismatches;
     entryCtx.sampleTypeNonIntegers = nonIntBindings;
     entryCtx.sampleTypeNonIntPool = nonIntPool;
     try {
@@ -299,6 +301,7 @@
       cachedLimits = entryCtx.cachedLimits;
       writableStorageTexIds = entryCtx.writableStorageTexIds;
       sampleTypeDummies = entryCtx.sampleTypeDummies;
+      sampleTypeReverseMismatches = entryCtx.sampleTypeReverseMismatches;
       const realResource = entryOut.realResource;
       let entryResource = entryOut.entryResource;
       let entryUsedDummy = entryOut.entryUsedDummy;
@@ -782,13 +785,14 @@
         hasReadOnlyBuffer,
         hasSampledTexture,
         sampleTypeDummies,
+        sampleTypeReverseMismatches,
         sampleTypeNonIntegers,
         overLimits: true,
       });
       flushSampleTypeHintsForLayout(
         sampleTypeHints,
         layoutId,
-        nonIntBindings,
+        nonIntBindings && nonIntBindings.length > 0 ? nonIntBindings : sampleTypeReverseMismatches,
         sampleTypeDummies
       );
       if (isBindingArrayBg && handler.telemetry) handler.telemetry.bindingArrayBindGroups += 1;
@@ -1083,12 +1087,13 @@
       hasReadOnlyBuffer,
       hasSampledTexture,
       sampleTypeDummies,
+      sampleTypeReverseMismatches,
       sampleTypeNonIntegers,
     });
     flushSampleTypeHintsForLayout(
       sampleTypeHints,
       layoutId,
-      nonIntBindings,
+      nonIntBindings && nonIntBindings.length > 0 ? nonIntBindings : sampleTypeReverseMismatches,
       sampleTypeDummies
     );
     if (

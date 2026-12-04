@@ -200,6 +200,21 @@
     }
   }
 
+  function countSampleTypeMismatchFallback(handler, expectedSampleType, actualSampleType) {
+    countBindGroupFallback(handler, 'sample_type_mismatch');
+    const reasons =
+      handler && handler.telemetry && handler.telemetry.bindGroupValidationFallbackReasons;
+    if (!reasons) return;
+    if (
+      actualSampleType &&
+      (expectedSampleType === 'float' || expectedSampleType === 'unfilterable-float')
+    ) {
+      reasons.sample_type_mismatch_forward = (reasons.sample_type_mismatch_forward || 0) + 1;
+    } else if (!actualSampleType && (expectedSampleType === 'uint' || expectedSampleType === 'sint')) {
+      reasons.sample_type_mismatch_reverse = (reasons.sample_type_mismatch_reverse || 0) + 1;
+    }
+  }
+
   function createBindGroupEntryCtxScratch() {
     return {
       handler: null,
@@ -220,6 +235,7 @@
       cachedLimits: null,
       writableStorageTexIds: null,
       sampleTypeDummies: null,
+      sampleTypeReverseMismatches: null,
       sampleTypeNonIntegers: null,
       sampleTypeNonIntPool: null,
     };
@@ -285,6 +301,7 @@
       ctx.cachedLimits = null;
       ctx.writableStorageTexIds = null;
       ctx.sampleTypeDummies = null;
+      ctx.sampleTypeReverseMismatches = null;
       ctx.sampleTypeNonIntegers = null;
       ctx.sampleTypeNonIntPool = null;
     }
@@ -604,6 +621,7 @@
     const textureTwins = ctx.textureTwins;
     let writableStorageTexIds = ctx.writableStorageTexIds;
     let sampleTypeDummies = ctx.sampleTypeDummies;
+    let sampleTypeReverseMismatches = ctx.sampleTypeReverseMismatches;
     let realResource = null;
     let entryResource = null;
     let entryUsedDummy = false;
@@ -1004,8 +1022,8 @@
           } else {
             handler._packetError = null;
           }
-          countBindGroupFallback(handler, 'sample_type_mismatch');
           const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
+          countSampleTypeMismatchFallback(handler, expectedSampleType, actualSampleType);
           if (actualSampleType) {
             sampleTypeMismatchFormat = effectiveTexFormat;
             sampleTypeMismatchType = actualSampleType;
@@ -1014,6 +1032,13 @@
               binding: effectiveBinding,
               format: effectiveTexFormat,
               sampleType: actualSampleType,
+            });
+          } else if (expectedSampleType === 'uint' || expectedSampleType === 'sint') {
+            if (sampleTypeReverseMismatches === null) sampleTypeReverseMismatches = [];
+            sampleTypeReverseMismatches.push({
+              binding: effectiveBinding,
+              format: effectiveTexFormat,
+              expectedSampleType,
             });
           }
           handler._recordTelemetryWarningOnce(
@@ -1231,8 +1256,8 @@
               } else {
                 handler._packetError = null;
               }
-              countBindGroupFallback(handler, 'sample_type_mismatch');
               const actualSampleType = classifyIntegerTextureSampleType(effectiveTexFormat);
+              countSampleTypeMismatchFallback(handler, expectedSampleType, actualSampleType);
               if (actualSampleType) {
                 sampleTypeMismatchFormat = effectiveTexFormat;
                 sampleTypeMismatchType = actualSampleType;
@@ -1278,6 +1303,7 @@
     }
     ctx.writableStorageTexIds = writableStorageTexIds;
     ctx.sampleTypeDummies = sampleTypeDummies;
+    ctx.sampleTypeReverseMismatches = sampleTypeReverseMismatches;
     out.realResource = realResource;
     out.entryResource = entryResource;
     out.entryUsedDummy = entryUsedDummy;
@@ -1417,6 +1443,7 @@
     isKnownNonIntegerTextureFormat,
     recordScratchNonIntegerBinding,
     flushSampleTypeHintsForLayout,
+    countSampleTypeMismatchFallback,
     createBindGroupEntryCtxScratch,
     createBindGroupEntryOutScratch,
     resetBindGroupEntryOut,

@@ -1647,6 +1647,7 @@ class RenderStatePackets {
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
       sampleTypeHintsCount: this.sampleTypeHints ? this.sampleTypeHints.size : 0,
+      sampleTypeHintsConflictSummary: this.sampleTypeHints && typeof this.sampleTypeHints.getConflictSummary === 'function' ? this.sampleTypeHints.getConflictSummary() : null,
     };
   }
 
@@ -1736,10 +1737,14 @@ class RenderStatePackets {
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
       sampleTypeHintsCount: hintsCount,
+      sampleTypeHintsConflictSummary: hintsRecorder && typeof hintsRecorder.getConflictSummary === 'function' ? hintsRecorder.getConflictSummary() : null,
       warnings: this._snapshotWarnings(),
     };
     if (hintsCount > 0 && hintsRecorder && typeof hintsRecorder.toArray === 'function') {
       out.sampleTypeHints = hintsRecorder.toArray();
+    }
+    if (hintsRecorder && hintsRecorder.nonIntegerCount > 0 && typeof hintsRecorder.getNonIntegerSlots === 'function') {
+      out.nonIntegerSlots = hintsRecorder.getNonIntegerSlots();
     }
     return out;
   }
@@ -3529,8 +3534,9 @@ class RenderStatePackets {
             continue;
           }
         }
-        if (!activeRenderAutoLayout && activeRenderPipelineId && hasLastRenderGroup0 && lastRenderGroup0.bindGroupDesc && lastRenderGroup0.bindGroupDesc.sampleTypeNonIntegers && sampleTypeHintsMod && typeof sampleTypeHintsMod.noteActivePipelineNonInteger === 'function') {
-          sampleTypeHintsMod.noteActivePipelineNonInteger(this, false, activeRenderPipelineId, 0, lastRenderGroup0.bindGroupDesc.sampleTypeNonIntegers);
+        if (activeRenderPipelineId && hasLastRenderGroup0 && lastRenderGroup0.bindGroupDesc && sampleTypeHintsMod && typeof sampleTypeHintsMod.noteActivePipelineNonInteger === 'function') {
+          const nonIntList = !activeRenderAutoLayout ? (lastRenderGroup0.bindGroupDesc.sampleTypeNonIntegers || lastRenderGroup0.bindGroupDesc.sampleTypeReverseMismatches) : lastRenderGroup0.bindGroupDesc.sampleTypeReverseMismatches;
+          if (nonIntList) sampleTypeHintsMod.noteActivePipelineNonInteger(this, false, activeRenderPipelineId, 0, nonIntList);
         }
         if (injectedRenderCmd !== null) {
           if (scratchOut !== null) {
@@ -3670,8 +3676,9 @@ class RenderStatePackets {
         ) {
           this.processor._diagnosticsTracker.recordComputeDispatch(activeComputePipelineId, false);
         }
-        if (!activeComputeAutoLayout && activeComputePipelineId && hasLastComputeGroup0 && lastComputeGroup0.bindGroupDesc && lastComputeGroup0.bindGroupDesc.sampleTypeNonIntegers && sampleTypeHintsMod && typeof sampleTypeHintsMod.noteActivePipelineNonInteger === 'function') {
-          sampleTypeHintsMod.noteActivePipelineNonInteger(this, true, activeComputePipelineId, 0, lastComputeGroup0.bindGroupDesc.sampleTypeNonIntegers);
+        if (activeComputePipelineId && hasLastComputeGroup0 && lastComputeGroup0.bindGroupDesc && sampleTypeHintsMod && typeof sampleTypeHintsMod.noteActivePipelineNonInteger === 'function') {
+          const nonIntList = !activeComputeAutoLayout ? (lastComputeGroup0.bindGroupDesc.sampleTypeNonIntegers || lastComputeGroup0.bindGroupDesc.sampleTypeReverseMismatches) : lastComputeGroup0.bindGroupDesc.sampleTypeReverseMismatches;
+          if (nonIntList) sampleTypeHintsMod.noteActivePipelineNonInteger(this, true, activeComputePipelineId, 0, nonIntList);
         }
         if (injectedComputeCmd !== null) {
           if (scratchOut !== null) {
