@@ -49,6 +49,10 @@
   const binMod = resolveSiblingModule('PlayGta6WgpkBinaryFormat', './wgpk_binary_format.js');
   // #2419 ranged fetch-path counters (optional: absent module = no counting).
   const fetchStatsMod = resolveSiblingModule('PlayGta6WgpkFetchStats', './wgpk_fetch_stats.js');
+  const demandCoalescerMod = resolveSiblingModule(
+    'PlayGta6WgpkDemandCoalescer',
+    './wgpk_demand_coalescer.js'
+  );
 
   // Standalone fallbacks so pure Range/FIFO/LRU helpers work even in an isolated VM
   // without sibling importScripts/require.
@@ -223,9 +227,16 @@
   /** Default maximum byte span for a single coalesced WGPK HTTP 206 Range fetch (2 MiB). */
   const DEFAULT_MAX_COALESCE_SPAN_BYTES = 2 * 1024 * 1024;
 
-  /** Tight bounds for coalescing queued demand waiters into one HTTP 206 Range fetch (1 MiB span, <= 16 entries). */
-  const DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES = 1024 * 1024;
-  const DEFAULT_DEMAND_COALESCE_MAX_ENTRIES = 16;
+  /** Tight bounds for coalescing queued demand waiters into one HTTP 206 Range fetch (1 MiB span, <= 16 entries, <= 64 same-band scan). */
+  const DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES = demandCoalescerMod
+    ? demandCoalescerMod.DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES
+    : 1024 * 1024;
+  const DEFAULT_DEMAND_COALESCE_MAX_ENTRIES = demandCoalescerMod
+    ? demandCoalescerMod.DEFAULT_DEMAND_COALESCE_MAX_ENTRIES
+    : 16;
+  const DEFAULT_DEMAND_COALESCE_SCAN_LIMIT = demandCoalescerMod
+    ? demandCoalescerMod.DEFAULT_DEMAND_COALESCE_SCAN_LIMIT
+    : 64;
 
   /** Default per-request HTTP 206 Range chunk cap (4 MiB; 0 = unlimited) so multi-MiB
    * un-collapsed 3D compute shaders stream in bounded slices without huge single-request buffers. */
@@ -1061,6 +1072,7 @@
     let guardController = null;
     let onCallerAbort = null;
     let onLifecycleAbort = null;
+    let activeResponse = null;
     let aborted = false;
     let timedOut = false;
     const requestInit = mergeRequestInit(fetchInit, {
@@ -1068,13 +1080,24 @@
       headers: { Range: rangeHeader },
     });
 
+    const throwAbortedIfNeeded = () => {
+      if (!aborted) return;
+      throw createAbortError(
+        callerSignal && callerSignal.aborted
+          ? callerSignal
+          : lifecycleSignal && lifecycleSignal.aborted
+            ? lifecycleSignal
+            : null
+      );
+    };
+
     const runFetch = async () => {
       const response = await fetcher(url, requestInit);
+      activeResponse = response;
       if (aborted) {
+        activeResponse = null;
         cancelResponseBodyBestEffort(response);
-        throw createAbortError(
-          lifecycleSignal && lifecycleSignal.aborted ? lifecycleSignal : null
-        );
+        throwAbortedIfNeeded();
       }
       if (!response || (!response.ok && response.status !== 206)) {
         cancelResponseBodyBestEffort(response);
@@ -1154,6 +1177,17 @@
           try {
             for (;;) {
               const step = await reader.read();
+              if (aborted) {
+                try {
+                  const cancelRes = reader.cancel();
+                  if (cancelRes && typeof cancelRes.catch === 'function') {
+                    cancelRes.catch(() => {});
+                  }
+                } catch (_) {
+                  // Best-effort cancellation of aborted body read.
+                }
+                throwAbortedIfNeeded();
+              }
               if (!step || step.done) {
                 break;
               }
@@ -1210,12 +1244,15 @@
           }
         } else {
           const buffer = await response.arrayBuffer();
+          throwAbortedIfNeeded();
           bytes = new Uint8Array(buffer);
         }
       } else {
         const buffer = await response.arrayBuffer();
+        throwAbortedIfNeeded();
         bytes = new Uint8Array(buffer);
       }
+      activeResponse = null;
       const totalSize =
         contentRange && contentRange.total !== null
           ? contentRange.total
@@ -1269,6 +1306,9 @@
       ) {
         onLifecycleAbort = () => {
           aborted = true;
+          const resp = activeResponse;
+          activeResponse = null;
+          cancelResponseBodyBestEffort(resp);
           const abortErr = createAbortError(lifecycleSignal);
           if (guardController) {
             try {
@@ -1285,6 +1325,9 @@
         timeoutId = setTimeout(() => {
           timedOut = true;
           aborted = true;
+          const resp = activeResponse;
+          activeResponse = null;
+          cancelResponseBodyBestEffort(resp);
           const err = new Error(
             `WGSL pack range request (${rangeHeader}) from "${url}" timed out after ${timeoutMs}ms`
           );
@@ -1339,6 +1382,7 @@
       ) {
         lifecycleSignal.removeEventListener('abort', onLifecycleAbort);
       }
+      activeResponse = null;
       onCallerAbort = null;
       onLifecycleAbort = null;
       guardController = null;
@@ -1421,26 +1465,39 @@
         }
         onAbort = null;
       };
+      let settled = false;
       const waiter = {
         priority: Boolean(priority),
         ahead: Boolean(priority || ahead),
         demand,
+        get settled() {
+          return settled;
+        },
         resolve: (handoff) => {
+          if (settled) return false;
+          settled = true;
           cleanup();
           resolve(handoff);
+          return true;
         },
         cancel: (err) => {
+          if (settled) return false;
+          settled = true;
           cleanup();
           reject(err);
+          return true;
         },
       };
       if (signal && typeof signal.addEventListener === 'function') {
         onAbort = () => {
+          if (settled) return;
           const idx = pack._rangeFetchWaiters.indexOf(waiter);
           if (idx !== -1) {
             pack._rangeFetchWaiters.splice(idx, 1);
-            cleanup();
-            reject(createAbortError(signal));
+            waiter.cancel(createAbortError(signal));
+          } else if (pack._claimedCoalescedWaiters && pack._claimedCoalescedWaiters.has(waiter)) {
+            pack._claimedCoalescedWaiters.delete(waiter);
+            waiter.cancel(createAbortError(signal));
           }
         };
         signal.addEventListener('abort', onAbort, { once: true });
@@ -1467,38 +1524,56 @@
 
   function abortQueuedRangeFetchesOnPack(pack, reason) {
     const waiters = pack && pack._rangeFetchWaiters;
-    if (!Array.isArray(waiters) || waiters.length === 0) {
+    const hasQueued = Array.isArray(waiters) && waiters.length > 0;
+    const hasClaimed = Boolean(pack && pack._claimedCoalescedWaiters && pack._claimedCoalescedWaiters.size > 0);
+    if (!hasQueued && !hasClaimed) {
       return 0;
     }
     const err =
       reason instanceof Error
         ? reason
         : createAbortError(reason !== undefined ? { reason } : null);
-    const snapshot = waiters.splice(0, waiters.length);
-    for (let i = 0; i < snapshot.length; i += 1) {
-      const w = snapshot[i];
-      if (w && typeof w.cancel === 'function') {
-        w.cancel(err);
+    let cancelled = 0;
+    if (hasQueued) {
+      const snapshot = waiters.splice(0, waiters.length);
+      for (let i = 0; i < snapshot.length; i += 1) {
+        const w = snapshot[i];
+        if (w && typeof w.cancel === 'function' && w.cancel(err) !== false) {
+          cancelled += 1;
+        }
+      }
+    }
+    if (hasClaimed && demandCoalescerMod) {
+      cancelled += demandCoalescerMod.abortClaimedCoalescedPeers(pack, err);
+    } else if (hasClaimed) {
+      const claimed = Array.from(pack._claimedCoalescedWaiters);
+      pack._claimedCoalescedWaiters.clear();
+      for (let i = 0; i < claimed.length; i += 1) {
+        const w = claimed[i];
+        if (w && typeof w.cancel === 'function' && w.cancel(err) !== false) {
+          cancelled += 1;
+        }
       }
     }
     if (typeof pack._statsVersion === 'number') {
       pack._statsVersion += 1;
     }
-    return snapshot.length;
+    return cancelled;
   }
 
   function releaseRangeFetchSlotOnPack(pack) {
     const limit = pack._maxConcurrentRangeFetches;
-    if (limit !== null && limit > 0 && pack._rangeFetchWaiters.length > 0) {
-      // Transfer the slot directly to the next queued waiter so _activeRangeFetches never
+    while (limit !== null && limit > 0 && pack._rangeFetchWaiters.length > 0) {
+      // Transfer the slot directly to the next live queued waiter so _activeRangeFetches never
       // exceeds the configured limit and new arrivals cannot jump ahead in the queue.
       const next = pack._rangeFetchWaiters.shift();
       if (typeof next === 'function') {
         next();
-      } else if (next && typeof next.resolve === 'function') {
-        next.resolve();
+        return;
       }
-      return;
+      if (next && typeof next.resolve === 'function' && next.resolve() !== false) {
+        return;
+      }
     }
     if (pack._activeRangeFetches > 0) {
       pack._activeRangeFetches -= 1;
@@ -2075,85 +2150,19 @@
     if (err !== null) throw err;
   }
 
-  function claimCoalescedDemandPeersOnPack(pack, leadDemand) {
-    const waiters = pack._rangeFetchWaiters;
-    if (!leadDemand || !Array.isArray(waiters) || waiters.length === 0) return null;
-    let maxSpan = DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES;
-    if (typeof pack._prefetchMaxSpanBytes === 'number' && pack._prefetchMaxSpanBytes > 0 && pack._prefetchMaxSpanBytes < maxSpan) {
-      maxSpan = pack._prefetchMaxSpanBytes;
-    }
-    if (typeof pack._maxRangeChunkBytes === 'number' && pack._maxRangeChunkBytes > 0 && pack._maxRangeChunkBytes < maxSpan) {
-      maxSpan = pack._maxRangeChunkBytes;
-    }
-    if (leadDemand.length > maxSpan) return null;
-    let maxGap = DEFAULT_MAX_COALESCE_GAP_BYTES;
-    if (typeof pack._prefetchMaxGapBytes === 'number' && pack._prefetchMaxGapBytes >= 0 && pack._prefetchMaxGapBytes < maxGap) {
-      maxGap = pack._prefetchMaxGapBytes;
-    }
-    const minStart = leadDemand.end - maxSpan;
-    const maxEnd = leadDemand.start + maxSpan;
-    let items = null;
-    for (let i = 0; i < waiters.length; i += 1) {
-      const w = waiters[i];
-      if (!w || w.ahead !== true) break;
-      if (w.priority || !w.demand) continue;
-      const d = w.demand;
-      if (d.generation !== leadDemand.generation || d.resetGen !== leadDemand.resetGen || d.length > maxSpan || d.start < minStart || d.end > maxEnd) {
-        continue;
-      }
-      if (items === null) items = [{ start: leadDemand.start, length: leadDemand.length, waiter: null }];
-      items.push({ start: d.start, length: d.length, waiter: w });
-    }
-    if (items === null) return null;
-    const spans = coalesceEntryRanges(items, { maxCoalesceGapBytes: maxGap, maxCoalesceSpanBytes: maxSpan });
-    let span = null;
-    for (let i = 0; i < spans.length && span === null; i += 1) {
-      const es = spans[i].entries;
-      for (let j = 0; j < es.length; j += 1) {
-        if (es[j].waiter === null) { span = spans[i]; break; }
-      }
-    }
-    if (span === null || span.entries.length <= 1) return null;
-    let chosen = span.entries;
-    let batchStart = span.start;
-    let batchEnd = span.end;
-    let gapBytes = span.gapBytes;
-    if (chosen.length > DEFAULT_DEMAND_COALESCE_MAX_ENTRIES) {
-      let leadIdx = 0;
-      for (let i = 0; i < chosen.length; i += 1) {
-        if (chosen[i].waiter === null) { leadIdx = i; break; }
-      }
-      const sliceStart = Math.max(0, Math.min(leadIdx, chosen.length - DEFAULT_DEMAND_COALESCE_MAX_ENTRIES));
-      chosen = chosen.slice(sliceStart, sliceStart + DEFAULT_DEMAND_COALESCE_MAX_ENTRIES);
-      batchStart = chosen[0].start;
-      batchEnd = chosen[0].start + chosen[0].length;
-      gapBytes = 0;
-      for (let i = 1; i < chosen.length; i += 1) {
-        const s = chosen[i].start;
-        const e = s + chosen[i].length;
-        if (s > batchEnd) gapBytes += s - batchEnd;
-        if (e > batchEnd) batchEnd = e;
-      }
-    }
-    const claimed = new Set();
-    for (let i = 0; i < chosen.length; i += 1) {
-      if (chosen[i].waiter !== null) claimed.add(chosen[i].waiter);
-    }
-    let writeIdx = 0;
-    for (let i = 0; i < waiters.length; i += 1) {
-      if (!claimed.has(waiters[i])) { waiters[writeIdx] = waiters[i]; writeIdx += 1; }
-    }
-    waiters.length = writeIdx;
-    return { start: batchStart, end: batchEnd, rangeEnd: batchEnd - 1, gapBytes, entries: chosen };
+  function claimCoalescedDemandPeersOnPack(pack, leadDemand, leadAhead) {
+    if (!demandCoalescerMod) return null;
+    return demandCoalescerMod.claimCoalescedDemandPeers(
+      pack,
+      leadDemand,
+      leadAhead,
+      coalesceEntryRanges
+    );
   }
 
-  function settleCoalescedPeers(batch, abortErr) {
-    for (let i = 0; i < batch.entries.length; i += 1) {
-      const w = batch.entries[i].waiter;
-      if (w !== null) {
-        if (abortErr) w.cancel(abortErr);
-        else w.resolve({ _coalescedFallback: true });
-      }
+  function settleCoalescedPeers(pack, batch, abortErr) {
+    if (demandCoalescerMod) {
+      demandCoalescerMod.settleCoalescedPeers(pack, batch, abortErr);
     }
   }
 
@@ -2196,7 +2205,7 @@
           : DEFAULT_RANGE_FETCH_TIMEOUT_MS,
     };
 
-    let allowDemandCoalesce = Boolean(demand && ahead && !priority);
+    let allowDemandCoalesce = Boolean(demand && !priority);
     let attempt = 0;
     for (;;) {
       throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal);
@@ -2206,7 +2215,7 @@
         const result = await pack._withRangeFetchSlot(
           () => {
             throwIfPackRangeAborted(pack, resetGenBefore, signal, lifecycleSignal);
-            batch = allowDemandCoalesce ? claimCoalescedDemandPeersOnPack(pack, demand) : null;
+            batch = allowDemandCoalesce ? claimCoalescedDemandPeersOnPack(pack, demand, ahead) : null;
             const reqStart = batch ? batch.start : start;
             const reqEnd = batch ? batch.rangeEnd : end;
             pack._rangeFetches += 1;
@@ -2235,7 +2244,7 @@
         const chunk = result;
         const postAbortErr = getPackRangeAbortError(pack, resetGenBefore, signal, lifecycleSignal);
         if (postAbortErr !== null) {
-          settleCoalescedPeers(batch, postAbortErr);
+          settleCoalescedPeers(pack, batch, postAbortErr);
           throw postAbortErr;
         }
 
@@ -2245,58 +2254,24 @@
         const badRangeStart =
           chunk.status === 206 && chunk.contentRange && chunk.contentRange.start !== batch.start;
         if (stale) {
-          settleCoalescedPeers(batch, null);
+          settleCoalescedPeers(pack, batch, null);
           return chunk;
         }
         const wireBytes = sanitizeNonNegativeInt(chunk.bytes.byteLength, 0);
         if (badRangeStart) {
           pack._rangeBytesFetched += wireBytes;
           pack._statsVersion += 1;
-          settleCoalescedPeers(batch, null);
+          settleCoalescedPeers(pack, batch, null);
           allowDemandCoalesce = false;
           continue;
         }
 
-        const totalForChunk =
-          chunk.totalSize !== undefined && chunk.totalSize !== null
-            ? chunk.totalSize
-            : chunk.contentRange
-              ? chunk.contentRange.total
-              : null;
-        let leadChunk = null;
-        let delivered = 0;
-        for (let i = 0; i < batch.entries.length; i += 1) {
-          const item = batch.entries[i];
-          const relStart = chunk.status === 206 ? item.start - batch.start : item.start;
-          const relEnd = relStart + item.length;
-          if (relStart < 0 || relEnd > chunk.bytes.byteLength) {
-            if (item.waiter !== null) item.waiter.resolve({ _coalescedFallback: true });
-            continue;
-          }
-          delivered += 1;
-          const entryChunk = {
-            status: 206,
-            bytes: chunk.bytes.subarray(relStart, relEnd),
-            contentRange: { start: item.start, end: item.start + item.length - 1, total: totalForChunk },
-            contentLength: item.length,
-            etag: chunk.etag,
-            lastModified: chunk.lastModified,
-            totalSize: chunk.totalSize,
-            _coalescedPeer: item.waiter !== null,
-          };
-          if (item.waiter !== null) {
-            item.waiter.resolve({ _coalescedChunk: entryChunk });
-          } else {
-            leadChunk = entryChunk;
-          }
-        }
-        if (delivered > 1) {
-          pack._coalescedRangeFetches += 1;
-          pack._coalescedEntriesFetched += delivered;
-          pack._httpRequestsSavedByCoalescing += delivered - 1;
-          pack._coalescedGapBytes += sanitizeNonNegativeInt(batch.gapBytes, 0);
-          pack._statsVersion += 1;
-        }
+        const { leadChunk } = demandCoalescerMod.distributeCoalescedBatchChunk(
+          pack,
+          batch,
+          chunk,
+          sanitizeNonNegativeInt
+        );
         if (leadChunk !== null) {
           leadChunk._wireBytes = wireBytes;
           return leadChunk;
@@ -2309,10 +2284,10 @@
         if (batch !== null) {
           const catchAbortErr = getPackRangeAbortError(pack, resetGenBefore, signal, lifecycleSignal);
           if (catchAbortErr !== null) {
-            settleCoalescedPeers(batch, pack._resetReason || err);
+            settleCoalescedPeers(pack, batch, pack._resetReason || err);
             throw pack._resetReason || err;
           }
-          settleCoalescedPeers(batch, null);
+          settleCoalescedPeers(pack, batch, null);
           allowDemandCoalesce = false;
           continue;
         }
@@ -2415,7 +2390,11 @@
       }
       const nextReqEnd =
         chunkLimit > 0 ? Math.min(safeEnd, have + chunkLimit - 1) : safeEnd;
-      const next = await pack._fetchRangeChunkBounded(fetcher, have, nextReqEnd, opts);
+      const contOpts =
+        opts && opts.demand
+          ? { priority: Boolean(opts.priority === true), ahead: Boolean(opts.ahead === true) }
+          : opts;
+      const next = await pack._fetchRangeChunkBounded(fetcher, have, nextReqEnd, contOpts);
       if (pack._destroyed || (pack._resetGeneration || 0) !== resetGenBefore) {
         throw pack._resetReason || createAbortError(null);
       }
@@ -2873,24 +2852,27 @@
             const isAhead =
               explicitPriority ||
               (explicitAhead !== null ? explicitAhead : isGraphicsAheadStage(currentEntry.stageCode));
-            const fetchOpts =
-              isAhead && !explicitPriority && currentLength <= DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES
-                ? {
-                    ahead: true,
-                    demand: {
-                      key,
-                      start: currentStart,
-                      end: currentStart + currentLength,
-                      length: currentLength,
-                      generation: observedGeneration,
-                      resetGen: resetGenBeforeFetch,
-                    },
-                  }
-                : explicitPriority
-                  ? { priority: true, ahead: true }
-                  : isAhead
-                    ? AHEAD_LANE_FETCH_OPTS
-                    : null;
+            const canDemandCoalesce =
+              !explicitPriority &&
+              explicitAhead !== false &&
+              currentLength <= DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES;
+            const fetchOpts = canDemandCoalesce
+              ? {
+                  ahead: isAhead,
+                  demand: {
+                    key,
+                    start: currentStart,
+                    end: currentStart + currentLength,
+                    length: currentLength,
+                    generation: observedGeneration,
+                    resetGen: resetGenBeforeFetch,
+                  },
+                }
+              : explicitPriority
+                ? { priority: true, ahead: true }
+                : isAhead
+                  ? AHEAD_LANE_FETCH_OPTS
+                  : null;
             chunk = await fetchRangeSpanCompleteOnPack(
               pack,
               fetcher,
@@ -4171,6 +4153,7 @@
     DEFAULT_MAX_COALESCE_SPAN_BYTES,
     DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES,
     DEFAULT_DEMAND_COALESCE_MAX_ENTRIES,
+    DEFAULT_DEMAND_COALESCE_SCAN_LIMIT,
     DEFAULT_MAX_RANGE_CHUNK_BYTES,
     DEFAULT_MAX_CONTINUATION_CHUNKS,
     getResponseHeader,

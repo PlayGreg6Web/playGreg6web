@@ -8,6 +8,7 @@
 
 import './wgpk_binary_format.js';
 import './wgpk_fetch_stats.js';
+import './wgpk_demand_coalescer.js';
 import './wgpk_range_fetcher.js';
 import { applyRtBvhPrelude } from './rt_bvh_prelude.js';
 

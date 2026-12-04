@@ -1078,8 +1078,10 @@ test('#2419/#663 All 7 hardened UMD modules load cleanly in classic Web Worker V
 
   const baselineKeys = new Set(Object.keys(sandbox));
   const expectedGlobals = new Set(modulesToCheck.map((m) => m.globalName));
-  // wgpk_range_fetcher.js importScripts its sibling wgpk_fetch_stats.js, which registers its own namespace.
+  // wgpk_range_fetcher.js importScripts its siblings wgpk_fetch_stats.js and wgpk_demand_coalescer.js,
+  // which register their own namespaces.
   expectedGlobals.add('PlayGta6WgpkFetchStats');
+  expectedGlobals.add('PlayGta6WgpkDemandCoalescer');
 
   for (const mod of modulesToCheck) {
     sandbox.importScripts(mod.file);

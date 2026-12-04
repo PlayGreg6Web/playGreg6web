@@ -105,7 +105,8 @@ test('#2419 slot waiters are recorded when the range semaphore is full', async (
   await Promise.all(SHADERS.map((sh) => pack.getWgslAsync(sh.hash)));
   assert.equal(s.shaderFetchesCompleted, 3);
   assert.equal(s.peakSlotWaiters, 2);
-  assert.equal(s.slotWait.count, 3);
+  // SHADERS[0] takes slot 1; SHADERS[1] & SHADERS[2] queue and coalesce into 1 same-band HTTP request.
+  assert.equal(s.slotWait.count, 2);
 });
 
 test('#2419 graphics-stage payload fetches queue ahead of compute fetches and coalesce adjacent waiters in the range semaphore', async () => {
@@ -130,7 +131,8 @@ test('#2419 graphics-stage payload fetches queue ahead of compute fetches and co
   const before = requests.length;
   gate.armed = true;
   // First compute fetch takes the only slot; queued in mixed order: compute, vertex, compute, fragment, vertex.
-  // Graphics (VS/FS) must jump ahead of queued compute and coalesce their adjacent byte span into 1 Range request.
+  // Graphics (VS/FS) must jump ahead of queued compute and coalesce their adjacent byte span into 1 Range request,
+  // and the remaining queued compute shaders coalesce within their own compute band into 1 Range request.
   const order = [SHADERS[0].hash, SHADERS[1].hash, 0xa1n, SHADERS[2].hash, 0xa2n, 0xa3n];
   const pending = order.map((h) => pack.getWgslAsync(h));
   await new Promise((r) => setTimeout(r, 0));
@@ -141,7 +143,10 @@ test('#2419 graphics-stage payload fetches queue ahead of compute fetches and co
   const gStart = pack.entries.get(0xa1n).offset;
   const gEndEntry = pack.entries.get(0xa3n);
   const coalescedGfxRange = `bytes=${gStart}-${gEndEntry.offset + gEndEntry.length - 1}`;
-  const expected = [rangeOf(SHADERS[0].hash), coalescedGfxRange, rangeOf(SHADERS[1].hash), rangeOf(SHADERS[2].hash)];
+  const cStart = pack.entries.get(SHADERS[1].hash).offset;
+  const cEndEntry = pack.entries.get(SHADERS[2].hash);
+  const coalescedComputeRange = `bytes=${cStart}-${cEndEntry.offset + cEndEntry.length - 1}`;
+  const expected = [rangeOf(SHADERS[0].hash), coalescedGfxRange, coalescedComputeRange];
   assert.deepEqual(issued, expected);
 });
 

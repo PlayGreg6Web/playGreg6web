@@ -234,6 +234,7 @@ test('#2356 classic Web Worker VM loads extracted modules standalone and tolerat
     './wgpk_binary_format.js',
     './wgpk_range_fetcher.js',
     './wgpk_fetch_stats.js',
+    './wgpk_demand_coalescer.js',
     './wgpk_range_fetcher.js',
   ]);
 });
@@ -243,11 +244,13 @@ test('#2356 wgpk_range_fetcher.js auto-imports sibling wgpk_binary_format.js via
 
   ctx.importScripts('./wgpk_range_fetcher.js');
   assert.ok(ctx.PlayGta6WgpkBinaryFormat, 'sibling binary format module must be loaded');
+  assert.ok(ctx.PlayGta6WgpkDemandCoalescer, 'sibling demand coalescer module must be loaded');
   assert.ok(ctx.PlayGta6WgpkRangeFetcher, 'range fetcher module must be loaded');
   assert.deepEqual(imported, [
     './wgpk_range_fetcher.js',
     './wgpk_binary_format.js',
     './wgpk_fetch_stats.js',
+    './wgpk_demand_coalescer.js',
   ]);
 });
 

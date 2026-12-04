@@ -2417,6 +2417,7 @@ test('W162 bounded FIFO semaphore caps concurrent HTTP 206 Range fetches, preser
     fetch: capMock.fetch,
     initialRangeBytes: tableEnd,
     maxConcurrentRangeFetches: 4,
+    maxCoalesceSpanBytes: 1,
   });
   assert.equal(pack.getStats().maxConcurrentRangeFetches, 4);
   assert.equal(pack.getStats().activeRangeFetches, 0);
