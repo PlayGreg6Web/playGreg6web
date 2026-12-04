@@ -88,21 +88,38 @@ descriptors. This covers `descriptor_loaded_from_cbv_or_buffer` and `cfg_join_co
 **Coherency.**
 
 - The arena is a snapshot taken before the dispatch.
-- For each resource whose content version changed (CPU upload or GPU write), the runtime encodes a `copyBufferToBuffer`
-  from the resource's own buffer into its arena range, outside the pass.
-- So GPU-written inputs (an earlier cull pass) are seen, and unchanged resources cost nothing.
+- A resource is copied into its arena range when it is placed, and again before the next dyn dispatch after a compute
+  dispatch bound it writable (an earlier cull pass). The copy runs on the GPU before the dispatch.
+- A CPU upload into a resident resource (shadow flush of a CPU-visible buffer, execute-time `CopyBufferRegion`) is
+  written into its arena range too, as a queue write next to the upload itself. Nothing is re-copied per command list.
+- So GPU-written inputs are seen, and unchanged resources cost nothing.
 - Writes by the same dispatch through another binding are not visible through the arena. On hardware that would be a
-  race without a barrier anyway.
+  race without a barrier anyway. Render-pass storage writes are not tracked.
 
 **Residency policy** (runtime):
 
 - The candidates are the buffer resources the bound heap's buffer descriptors name (`dyn_heap::collect_heap_buffers`),
   deduplicated, in slot order. They are rescanned only when the heap's generation changes.
-- The arena has a budget (default 256 MiB, at most the adapter limit and 512 MiB). LRU eviction runs across dispatches
-  and never evicts something the current dispatch wants.
+- Only candidates that hold content are selected: ones a CPU upload or a compute dispatch wrote since boot. A buffer
+  nothing wrote reads 0 through the arena or without it. The most recently written come first; a resource above a
+  quarter of the budget is left out (`oversized`), and the selection stops at the budget (`over_budget`). It is
+  recomputed at most once per command list, when the candidates or the written set changed.
+  - The reflection has no bound on the slots a stage can reach (the index is data), so this is the narrowest set the
+    runtime can prove without the translator. A per-dispatch set needs an index chain for buffer V#s in the
+    reflection (section 6.3's evaluator could run it where the index is draw-uniform).
+- The arena is sized to the selection: a power of two from 4 MiB up to the budget (default 256 MiB, at most 512 MiB),
+  replaced by a larger buffer when the selection outgrows it. LRU eviction runs across dispatches and never evicts
+  something the current dispatch wants.
+- At most 64 resources (32 MiB) are placed per dispatch; the rest wait for later dispatches (`deferred`).
 - Skips are counted by reason: `empty`, `too_large`, `overlap` (aliased placed resources: the first one wins),
-  `arena_full`. A skipped buffer reads as 0, the same as today.
-- Boot report: resident resources and bytes, copies and bytes, evictions, skips by reason.
+  `arena_full`, `deferred`. A skipped buffer reads as 0, the same as today.
+- Lifetime: a copy's source is pinned in the list before its copy bind group is made, and a copy whose source was
+  released meanwhile is dropped. A replaced meta or arena buffer and the group-3 bind groups over it, and the copy and
+  group-3 bind groups the bounded caches evict, are destroyed only once no unexecuted command list records them.
+- Boot report: resident resources and bytes, copies and bytes, evictions, skips by reason, selection counts, arena
+  grows, mirrored uploads and bytes, dropped copies.
+- Binding a small set of real buffers directly instead of copying needs one binding per buffer, and the stage has one
+  arena binding (WebGPU core has no buffer arrays). It is not done.
 
 ## 4. Reflection contract (proposal for `shaders/`)
 
@@ -151,7 +168,7 @@ Lowering, to be decided by the translator:
 |---|---|---|
 | R1 | Planner: residency, LRU, version copies, meta packing, heap scan, prelude and CPU twins, tests | **done** (#3066) |
 | R2 | Reflection parse of the `{"dyn_heap": ...}` binding sources (group 3, 24-26) and the layout join (compute only) | **done**, behind boot option `dynamic_descriptors` (default off) |
-| R3 | Bridge (`gpu/dyn_heap_bridge.h`, `gpu/state_bridge_dyn_heap.cpp`): device-wide meta / arena / ctx buffers, heap words re-read when the heap or its generation changes (at most once per command list, changed runs written), arena copies through the ro_pack compute copy pipeline before the dispatch, group-3 bind group. Content version = max(list serial, serial of the last compute dispatch that bound the buffer writable). `pg6_dyn_ctx` is all zero: every base is taken as the heap start (a table base is counted, not resolved). No worker change: the translator prototype (#3068) inlines the prelude | **done (prototype)** |
+| R3 | Bridge (`gpu/dyn_heap_bridge.h`, `gpu/state_bridge_dyn_heap.cpp`): device-wide meta / arena / ctx buffers, heap words re-read when the heap or its generation changes (at most once per command list, changed runs written), selection of the written candidates, arena sized to it, arena copies through the ro_pack compute copy pipeline before the dispatch, CPU uploads mirrored, group-3 bind group. Content version = serial of the last compute dispatch that bound the buffer writable. `pg6_dyn_ctx` is all zero: every base is taken as the heap start (a table base is counted, not resolved). No worker change: the translator prototype (#3068) inlines the prelude | **done (prototype)** |
 | R4 | Boot-report counters (`"dyn_heap"` in the native report and the browser diagnostics); browser run of the cull chain | counters **done**; run results on #2419 |
 | R5 | Optional: a read-write fault log (compute only) for VAs that are not resident; writable dynamic buffers | later |
 

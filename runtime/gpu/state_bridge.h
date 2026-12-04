@@ -602,6 +602,12 @@ public:
     // (each pass scans a list's whole bind-group cache; an LRU dropping textures one by one paid it
     // per texture).
     void unregister_resources(std::span<const uint32_t> resource_ids);
+    // CPU bytes written into buffer `resource_id` at `offset` by a queue write in `encoder` (shadow
+    // flush, execute-time CopyBufferRegion). With the dynamic descriptor heap view on, the view
+    // learns the buffer holds content and mirrors the bytes into its arena copy (dyn_heap_bridge.h).
+    // Off: one relaxed load.
+    void note_buffer_upload(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes,
+                            CommandEncoder& encoder);
     // Shader identity (D3D12GraphicsPsoDesc::vs/ps/cs) -> CreateShaderModule id.
     void register_shader_module(uint64_t shader_identity, uint32_t module_id);
     // Layout for a shader combination: (vs, ps) for graphics, (cs, 0) for compute.
@@ -757,6 +763,14 @@ public:
     bool destroy_or_defer_resource(uint32_t resource_id, CommandEncoder& encoder);
     // Unconditionally queues `resource_id` for DestroyResource after Present (deduplicated).
     void defer_destroy_resource(uint32_t resource_id);
+    // Queues `resource_id` (a runtime-owned bind group or buffer the bridge stopped handing out) for
+    // DestroyResource once no unexecuted command list records it, checked at each deferred-destroy
+    // flush (also present(), which ignores the recorded lists for the ordinary queue). An id queued
+    // since the previous flush waits one more flush (a recorder that got it just before it was
+    // retired pins it right after); one still recorded after kUnrecordedDestroyMaxFlushes flushes is
+    // destroyed anyway (a list recorded and never executed nor reset).
+    void defer_destroy_unrecorded(uint32_t resource_id);
+    static constexpr uint64_t kUnrecordedDestroyMaxFlushes = 1200;
     // Removes `resource_id` from the deferred queue (if pending) and emits DestroyResource into `encoder`.
     // Safe only for bind group ids (GPUBindGroup has no WebGPU destroy() that invalidates a submit).
     bool take_deferred_destroy(uint32_t resource_id, CommandEncoder& encoder);
@@ -1269,6 +1283,9 @@ private:
                                        const st_spill::Slice* st_slice, CommandEncoder& encoder,
                                        const dyn_heap::Bindings* dyn = nullptr);
     dyn_heap::DeviceState& dyn_heap_state();
+    // A replaced dyn_heap meta / arena buffer: drops the group-3 bind groups over it and destroys
+    // them and the buffer once no unexecuted list records them.
+    void retire_dyn_heap_buffer(uint32_t buffer_id);
     using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
     SharedRoPackPlan build_ro_pack_plan(const d3d::RootSignature& root_signature,
                                         const PipelineLayoutRecord* layout,
@@ -1482,7 +1499,8 @@ private:
     std::deque<std::pair<uint64_t, RuntimeGroup3BindGroupKey>> runtime_group3_lru_;
     uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
-    std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch
+    std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch or upload
+    std::atomic<dyn_heap::DeviceState*> dyn_heap_ptr_{nullptr};  // dyn_heap_.get(), read without objects_mutex_
     StSpillPipeline st_spill_clear_{};
     std::unordered_map<uint32_t, BoundedGroupEntry, SplitMix32Hash> st_spill_clear_groups_;
     std::deque<std::pair<uint64_t, uint32_t>> st_spill_clear_group_lru_;
@@ -1547,6 +1565,9 @@ private:
     uint64_t resource_use_tick_ = 0;
     std::vector<uint32_t> deferred_destroys_;
     std::unordered_set<uint32_t> deferred_destroy_set_;
+    // defer_destroy_unrecorded: {id, flush count when queued}; flushes counted by deferred_flushes_.
+    std::vector<std::pair<uint32_t, uint64_t>> unrecorded_destroys_;
+    uint64_t deferred_flushes_ = 0;
     uint64_t synced_present_count_ = 0;
 
     gpu::BindGroupBudget bind_group_budget_;

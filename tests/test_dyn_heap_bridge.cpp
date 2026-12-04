@@ -1,10 +1,14 @@
 // Unit tests for the bridge side of the dynamic descriptor heap view (gpu/dyn_heap_bridge.h,
 // docs/DYNAMIC_DESCRIPTOR_ABI.md R2-R4): the `dyn_heap` reflection sources and their layout join,
-// the empty view when the boot option is off, and the device state's heap scan, residency, copies
-// on content changes (GPU writes, a new command list) and resource teardown. Synthetic descriptors.
+// the empty view when the boot option is off, and the device state's heap scan, selection of the
+// written buffers, arena sizing, bounded warm-up placements, copies only on content changes (GPU
+// writes; CPU uploads mirrored), resource teardown, and the destroy of retired runtime-owned ids
+// only once no unexecuted command list records them. Synthetic descriptors.
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -106,9 +110,11 @@ void put_buffer(std::vector<uint32_t>& words, uint32_t slot, uint64_t base, uint
     gfx10::encode(b, &words[size_t{slot} * dh::kSlotDwords]);
 }
 
+
 struct FakeDevice {
     uint32_t next_id = 1000;
-    std::vector<uint32_t> created, destroyed;
+    std::vector<uint32_t> created, retired;
+    std::vector<dh::Resource> resources;  // lookup: the resource whose [va, va + bytes) holds an address
     dh::DeviceHooks hooks() {
         dh::DeviceHooks h;
         h.allocate_id = [this] { return next_id++; };
@@ -117,19 +123,76 @@ struct FakeDevice {
             created.push_back(id);
             emit(enc);
         };
-        h.destroy = [this](uint32_t id) { destroyed.push_back(id); };
-        h.lookup = [](uint64_t va, dh::Resource* out) {
-            if (va >= 0x40000 && va < 0x40000 + 512) {
-                *out = dh::Resource{7, 0x40000, 512, 0};
-                return true;
-            }
-            if (va >= 0x90000 && va < 0x90000 + 1024) {
-                *out = dh::Resource{8, 0x90000, 1024, 0};
-                return true;
+        h.retire = [this](uint32_t id) { retired.push_back(id); };
+        h.lookup = [this](uint64_t va, dh::Resource* out) {
+            for (const dh::Resource& r : resources) {
+                if (va >= r.va && va < r.va + r.bytes) {
+                    *out = r;
+                    return true;
+                }
             }
             return false;
         };
         return h;
+    }
+};
+
+struct Packet {
+    GpuOpcode opcode = GpuOpcode::Nop;
+    std::vector<uint8_t> payload;
+};
+
+std::vector<Packet> decode(const CommandEncoder& enc, size_t from = 0) {
+    std::vector<Packet> out;
+    size_t off = from;
+    while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+        GpuPacketHeader hdr{};
+        std::memcpy(&hdr, enc.data() + off, sizeof(hdr));
+        off += sizeof(hdr);
+        if (off + hdr.payload_bytes > enc.size()) {
+            break;
+        }
+        Packet pk;
+        pk.opcode = static_cast<GpuOpcode>(hdr.opcode);
+        pk.payload.assign(enc.data() + off, enc.data() + off + hdr.payload_bytes);
+        out.push_back(std::move(pk));
+        off += hdr.payload_bytes;
+    }
+    return out;
+}
+
+template <typename T>
+T pod(const Packet& pk) {
+    T v{};
+    if (pk.payload.size() >= sizeof(T)) {
+        std::memcpy(&v, pk.payload.data(), sizeof(T));
+    }
+    return v;
+}
+
+// Buffer writes into `id` in packets [from, end): {dst_offset, data_len} each.
+std::vector<std::pair<uint32_t, uint32_t>> writes_into(const CommandEncoder& enc, uint32_t id, size_t from = 0) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (const Packet& pk : decode(enc, from)) {
+        if (pk.opcode == GpuOpcode::WriteBuffer) {
+            const auto w = pod<GpuWriteBufferPayload>(pk);
+            if (w.id == id) {
+                out.emplace_back(w.dst_offset, w.data_len);
+            }
+        }
+    }
+    return out;
+}
+
+struct Heap {
+    d3d::DescriptorHeapRegistry reg;
+    d3d::DescriptorHeap* heap = nullptr;
+    explicit Heap(uint32_t slots) {
+        d3d::DescriptorHeapDesc desc;
+        desc.type = d3d::DescriptorHeapType::CbvSrvUav;
+        desc.num_descriptors = slots;
+        desc.flags = d3d::DescriptorHeapFlags::ShaderVisible;
+        CHECK(reg.create_heap(desc, &heap) == d3d::Status::Ok && heap != nullptr);
     }
 };
 
@@ -146,61 +209,188 @@ void test_off_is_an_empty_view() {
     const size_t after_first = enc.size();
     state.prepare(nullptr, nullptr, 1, false, enc, &copies);
     CHECK(enc.size() == after_first);
+    // Uploads are not mirrored while off (note_cpu_write is not reached: the bridge checks enabled()).
     const std::string r = state.report_json();
     CHECK(contains(r, "\"enabled\": false") && contains(r, "\"dispatches_off\": 2"));
 }
 
-void test_scan_residency_and_versions() {
+// Residency: only the heap's buffers something wrote are selected, newest first.
+void test_selection_only_written_buffers() {
     dh::configure(dh::Options{true, 1u << 20});
-    d3d::DescriptorHeapRegistry reg;
-    d3d::DescriptorHeapDesc desc;
-    desc.type = d3d::DescriptorHeapType::CbvSrvUav;
-    desc.num_descriptors = 8;
-    desc.flags = d3d::DescriptorHeapFlags::ShaderVisible;
-    d3d::DescriptorHeap* heap = nullptr;
-    CHECK(reg.create_heap(desc, &heap) == d3d::Status::Ok && heap != nullptr);
+    Heap h(8);
     std::vector<uint32_t> words(8 * dh::kSlotDwords, 0u);
     put_buffer(words, 1, 0x40000, 512);
     put_buffer(words, 3, 0x90000 + 256, 128);  // a view into resource 8
     put_buffer(words, 5, 0x40000 + 64, 64);    // resource 7 again
     put_buffer(words, 6, 0x7000000, 64);       // nothing mapped
-    HeapWords source(heap, words);
+    put_buffer(words, 7, 0xA0000, 256);        // resource 9, never written
+    HeapWords source(h.heap, words);
 
     FakeDevice dev;
+    dev.resources = {{7, 0x40000, 512, 0}, {8, 0x90000, 1024, 0}, {9, 0xA0000, 256, 0}};
     dh::DeviceState state(dev.hooks());
     CommandEncoder enc;
     std::vector<dh::CopyOp> copies;
-    const uint64_t list1 = state.next_serial();
-    dh::Bindings b = state.prepare(heap, &source, list1, false, enc, &copies);
+    dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
     CHECK(b.valid() && b.arena_bytes == (1u << 20) && source.snapshots == 1);
-    CHECK(copies.size() == 2 && copies[0].resource_id == 7 && copies[0].bytes == 512);
-    CHECK(copies[1].resource_id == 8 && copies[1].arena_offset == 512 && copies[1].bytes == 1024);
+    CHECK(copies.empty());  // nothing written yet: nothing worth making resident
     std::string r = state.report_json();
-    CHECK(contains(r, "\"heap_scans\": 1") && contains(r, "\"candidates\": 2") && contains(r, "\"heap_unmapped\": 1"));
-    CHECK(contains(r, "\"resident_resources\": 2"));
+    CHECK(contains(r, "\"candidates\": 3") && contains(r, "\"unwritten\": 3") && contains(r, "\"selected\": 0"));
 
-    // Same list, nothing written: no copy, no rescan.
-    state.prepare(heap, &source, list1, false, enc, &copies);
-    CHECK(copies.empty() && source.snapshots == 1);
-    // A compute dispatch wrote resource 8: only it is copied again.
+    // 8 written by a compute dispatch, then 7 uploaded by the CPU: 7 is the newer write.
     state.note_gpu_write(8);
-    state.prepare(heap, &source, list1, false, enc, &copies);
-    CHECK(copies.size() == 1 && copies[0].resource_id == 8);
-    // A new command list (CPU uploads land before it runs) refreshes every resident resource once.
-    const uint64_t list2 = state.next_serial();
-    state.prepare(heap, &source, list2, false, enc, &copies);
-    CHECK(copies.size() == 2);
-    state.prepare(heap, &source, list2, false, enc, &copies);
-    CHECK(copies.empty());
-    // Teardown drops the resource from the arena and the candidates.
-    const uint32_t gone[] = {7};
-    state.forget(gone);
-    state.prepare(heap, &source, list2, false, enc, &copies);
-    CHECK(copies.empty());
+    const uint8_t bytes[16] = {1, 2, 3, 4};
+    state.note_cpu_write(7, 0, bytes, sizeof(bytes), enc);
+    const size_t mark = enc.size();
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 2 && copies[0].resource_id == 7 && copies[0].arena_offset == 0 && copies[0].bytes == 512);
+    CHECK(copies[1].resource_id == 8 && copies[1].arena_offset == 512 && copies[1].bytes == 1024);
     r = state.report_json();
-    CHECK(contains(r, "\"resident_resources\": 1") && contains(r, "\"gpu_writes_noted\": 1"));
-    CHECK(contains(dh::report_json(), "\"enabled\": true"));
+    CHECK(contains(r, "\"selected\": 2") && contains(r, "\"unwritten\": 1") && contains(r, "\"resident_resources\": 2"));
+    CHECK(!writes_into(enc, b.meta, mark).empty());  // header + 2 ranges
     dh::configure(dh::Options{});
+}
+
+// Copy volume: no per-list refresh; a compute write re-copies once; a CPU upload is mirrored.
+void test_copies_only_on_change() {
+    dh::configure(dh::Options{true, 1u << 20});
+    Heap h(4);
+    std::vector<uint32_t> words(4 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x40000, 512);
+    put_buffer(words, 1, 0x90000, 1024);
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {{7, 0x40000, 512, 0}, {8, 0x90000, 1024, 0}};
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    const uint8_t bytes[32] = {9};
+    state.note_cpu_write(7, 0, bytes, 16, enc);
+    state.note_gpu_write(8);
+    const uint64_t list1 = state.next_serial();
+    const dh::Bindings b = state.prepare(h.heap, &source, list1, false, enc, &copies);
+    CHECK(copies.size() == 2);
+    // Same list and new lists, nothing written: nothing copied (was: every resident buffer per list).
+    state.prepare(h.heap, &source, list1, false, enc, &copies);
+    CHECK(copies.empty());
+    for (int i = 0; i < 3; ++i) {
+        state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+        CHECK(copies.empty());
+    }
+    // A compute dispatch wrote 8: copied again once.
+    state.note_gpu_write(8);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 1 && copies[0].resource_id == 8 && copies[0].arena_offset == 512);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.empty());
+    // A CPU upload into resident 7 at 64: the same bytes go to arena offset 0 + 64, no copy.
+    const size_t mark = enc.size();
+    state.note_cpu_write(7, 64, bytes, sizeof(bytes), enc);
+    const auto mirrored = writes_into(enc, b.arena, mark);
+    CHECK(mirrored.size() == 1 && mirrored[0].first == 64 && mirrored[0].second == sizeof(bytes));
+    // Clamped to the resource: 500 + 32 > 512 writes 12 bytes.
+    state.note_cpu_write(7, 500, bytes, sizeof(bytes), enc);
+    const auto clamped = writes_into(enc, b.arena, mark);
+    CHECK(clamped.size() == 2 && clamped[1].first == 500 && clamped[1].second == 12);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.empty());
+    // Released: no longer resident, an upload is not mirrored, a planned copy of it is dropped.
+    state.note_gpu_write(8);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 1);
+    const uint32_t gone[] = {7, 8};
+    state.forget(gone);
+    state.confirm_copies(&copies);
+    CHECK(copies.empty());
+    const size_t mark2 = enc.size();
+    state.note_cpu_write(7, 0, bytes, sizeof(bytes), enc);
+    CHECK(writes_into(enc, b.arena, mark2).empty());
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"mirror_writes\": 2") && contains(r, "\"mirror_bytes\": 44") &&
+          contains(r, "\"copies_dropped\": 1") && contains(r, "\"resident_resources\": 0"));
+    dh::configure(dh::Options{});
+}
+
+// Warm-up copies are spread over dispatches; the arena grows to the selection and retires the old buffer.
+void test_bounded_placements_and_growth() {
+    dh::configure(dh::Options{true, 64ull << 20});
+    constexpr uint32_t kCount = 100;
+    Heap h(kCount);
+    std::vector<uint32_t> words(size_t{kCount} * dh::kSlotDwords, 0u);
+    FakeDevice dev;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const uint64_t va = 0x1000000ull + uint64_t{i} * 0x100000;
+        put_buffer(words, i, va, 64u << 10);
+        dev.resources.push_back({100 + i, va, 64u << 10, 0});
+    }
+    HeapWords source(h.heap, words);
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    const dh::Bindings first = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(first.arena_bytes == dh::kMinArenaBytes);
+    const uint8_t byte = 1;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        state.note_cpu_write(100 + i, 0, &byte, 1, enc);
+    }
+    // 100 x 64 KiB = 6.25 MiB (+ slack) -> 8 MiB arena; the 4 MiB one is retired.
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.arena_bytes == (8u << 20) && b.arena != first.arena);
+    // Retired: the empty view's meta (outgrown by the first scan), then the 4 MiB arena.
+    CHECK(dev.retired.size() == 2 && dev.retired[0] != first.meta && dev.retired[1] == first.arena);
+    CHECK(copies.size() == dh::kMaxPlacementsPerDispatch);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == kCount - dh::kMaxPlacementsPerDispatch);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.empty());
+    std::string r = state.report_json();
+    CHECK(contains(r, "\"resident_resources\": 100") && contains(r, "\"arena_grows\": 1") &&
+          contains(r, "\"deferred\": 36"));
+    dh::configure(dh::Options{});
+}
+
+// Bind-group lifetime: an id retired while a list that has not executed records it is destroyed only
+// after that list is submitted, also by flush_deferred_destroys (which ignores the ordinary pins).
+void test_destroy_waits_for_unexecuted_lists() {
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    bridge::BridgeOptions opts{};
+    auto next_id = std::make_shared<std::atomic<uint32_t>>(5000u);
+    opts.id_allocator = [next_id]() { return next_id->fetch_add(1u); };
+    bridge::StateBridgeDevice dev(heaps, opts, &states);
+    CommandEncoder list_enc;
+    bridge::CommandListBridge cl(dev, list_enc);
+    constexpr uint32_t kBound = 777, kFree = 778;
+    dev.note_encoder_resource_used(list_enc, kBound);
+    CHECK(dev.is_resource_recorded(kBound));
+    dev.defer_destroy_unrecorded(kBound);
+    dev.defer_destroy_unrecorded(kFree);
+    const auto destroyed = [](const CommandEncoder& enc, uint32_t id) {
+        for (const Packet& pk : decode(enc)) {
+            if (pk.opcode == GpuOpcode::DestroyResource && pod<GpuDestroyResourcePayload>(pk).id == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+    // First flush: both queued since the previous flush wait one more (a recorder may pin them now).
+    CommandEncoder f1;
+    dev.flush_deferred_destroys(f1);
+    CHECK(!destroyed(f1, kBound) && !destroyed(f1, kFree));
+    CommandEncoder f2;
+    dev.flush_deferred_destroys(f2);
+    CHECK(!destroyed(f2, kBound) && destroyed(f2, kFree));
+    CommandEncoder f3;
+    dev.flush_deferred_destroys(f3);
+    CHECK(!destroyed(f3, kBound) && !destroyed(f3, kFree));
+    cl.Close();
+    cl.mark_submitted();
+    CommandEncoder f4;
+    dev.flush_deferred_destroys(f4);
+    CHECK(destroyed(f4, kBound) && !destroyed(f4, kFree));
+    CommandEncoder f5;
+    dev.flush_deferred_destroys(f5);
+    CHECK(!destroyed(f5, kBound));  // one DestroyResource per id
 }
 
 }  // namespace
@@ -208,7 +398,10 @@ void test_scan_residency_and_versions() {
 int main() {
     test_reflection_and_join();
     test_off_is_an_empty_view();
-    test_scan_residency_and_versions();
+    test_selection_only_written_buffers();
+    test_copies_only_on_change();
+    test_bounded_placements_and_growth();
+    test_destroy_waits_for_unexecuted_lists();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;
