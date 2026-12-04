@@ -440,6 +440,28 @@ private:
     int64_t token_;
 };
 
+// Per-present guest clock cap (#2419, boot option guest_clock_max_per_present_ms, off by default):
+// at most `budget_ns` of guest time passes between two presents (NoteGuestPresent). Once a frame
+// has used its budget the guest clock holds for every thread until the next present, or for at most
+// `max_hold_ns` (so a title that waits on the clock before it presents still runs). The cap applies
+// on top of the stall / GPU-wait compensation above; the clock stays continuous and monotonic, and
+// guest Sleep (GuestTimeout) follows it. Time-driven streaming then cannot run ahead of frame-gated
+// releases at a low present rate. budget_ns <= 0 switches it off.
+constexpr int64_t kGuestClockCapMaxHoldNs = 10'000'000'000LL;
+struct GuestClockCapStats {
+    int64_t budget_ns = 0;
+    int64_t held_ns = 0;  // guest time the cap hid so far
+    uint64_t holds = 0;   // presents (or a re-set) that released a hold
+    uint64_t presents = 0;
+    int64_t guest_ns = 0;  // GuestClockPresentCapStats: the guest clock and host ns since process start
+    int64_t host_ns = 0;
+};
+// raw_ns >= 0: at that host time (ns since process start), for clock unit tests.
+void SetGuestClockPresentCap(int64_t budget_ns, int64_t max_hold_ns = kGuestClockCapMaxHoldNs, int64_t raw_ns = -1);
+void NoteGuestPresent();
+GuestClockCapStats GuestClockPresentCapStats();
+void NoteGuestPresentAtForTesting(int64_t raw_ns);
+
 // Guest Sleep in guest time (#2419): a guest Sleep of at least kGuestTimeoutMinMs lasts until the
 // guest clock has advanced its duration, so it does not run out while the clock is held (GPU-wait
 // freeze or stall floor). The title's watchdog counts Sleep(1000) ticks against a heartbeat the main

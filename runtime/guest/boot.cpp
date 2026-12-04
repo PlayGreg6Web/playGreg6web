@@ -3619,6 +3619,19 @@ std::string build_report() {
              ", \"missed_vblanks\": " + std::to_string(ps.missed_vblanks) +
              ", \"last_interval\": " + std::to_string(ps.last_interval) + "},\n";
     }
+    // #2419: guest clock against host time, and the guest time the GPU-wait hold and the per-present cap hid.
+    {
+        const os::win32::GuestClockCapStats cs = os::win32::GuestClockPresentCapStats();
+        const int64_t host_ms = cs.host_ns / 1'000'000;
+        const double per_min = host_ms > 0 ? static_cast<double>(cs.holds) * 60000.0 / static_cast<double>(host_ms) : 0.0;
+        o += "  \"guest_clock\": {\"guest_ms\": " + std::to_string(cs.guest_ns / 1'000'000) +
+             ", \"host_ms\": " + std::to_string(host_ms) +
+             ", \"gpu_wait_held_ms\": " + std::to_string(os::win32::TotalHostGpuWaitNs() / 1'000'000) +
+             ", \"max_per_present_ms\": " + std::to_string(cs.budget_ns / 1'000'000) +
+             ", \"cap_held_ms\": " + std::to_string(cs.held_ns / 1'000'000) + ", \"cap_holds\": " +
+             std::to_string(cs.holds) + ", \"cap_holds_per_min\": " +
+             std::to_string(per_min) + ", \"presents\": " + std::to_string(cs.presents) + "},\n";
+    }
     // #2419: packets over the browser ring-safe size (the loader would send them outside ring order).
     o += "  \"ring_oversize\": " + gpu::ring_oversize::json() + ",\n";
     // Backlog 37: host texture memory in use against the budget, the size cap in force and what it
@@ -5008,6 +5021,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "readback_guard_ms", u32)) {
         config.readback_guard_ms = u32;
     }
+    if (json_uint32(json, "guest_clock_max_per_present_ms", u32)) {
+        config.guest_clock_max_per_present_ms = u32;
+    }
     if (json_uint32(json, "indirect_writer_trace", u32)) {
         config.indirect_writer_trace = u32;
     }
@@ -5504,6 +5520,7 @@ BootResult run_boot(const BootConfig& config) {
     gpu::texture_budget().set_pressure_mip_cap_enabled(config.texture_size_cap != 0);
     gpu::d3d12_state::set_bind_group_slot_budget(config.bind_group_slot_budget);
     gpu::d3d12_guest::xbox::set_present_max_interval(config.present_max_interval);
+    os::win32::SetGuestClockPresentCap(static_cast<int64_t>(config.guest_clock_max_per_present_ms) * 1'000'000LL);
     {
         // #2419 debug: opt-in canary / quarantine guard of compute read-back scratch buffers.
         uint32_t guard_ms = config.readback_guard_ms;

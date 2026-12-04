@@ -495,6 +495,10 @@ else()
     target_link_libraries(test_win32_compat PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_compat_tests COMMAND test_win32_compat)
 
+    add_executable(test_guest_clock_cap ../tests/test_guest_clock_cap.cpp)
+    target_link_libraries(test_guest_clock_cap PRIVATE playgta6_core)
+    add_test(NAME test_guest_clock_cap COMMAND test_guest_clock_cap)
+
     add_executable(test_win32_rtl ../tests/test_win32_rtl.cpp)
     target_link_libraries(test_win32_rtl PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_rtl_tests COMMAND test_win32_rtl)

@@ -542,6 +542,10 @@ struct BootConfig {
     // canaries, poison on release, logs out-of-order completions and late writes). 0 = off (default);
     // env PG6_READBACK_GUARD_MS sets it where no boot option does.
     uint32_t readback_guard_ms = 0;
+    // #2419 mitigation: at most this many ms of guest time between two presents; the guest clock
+    // holds until the next present once a frame used it (os/win32_kernel.h SetGuestClockPresentCap).
+    // 0 = off (default). Report: guest_clock.
+    uint32_t guest_clock_max_per_present_ms = 0;
     // #2419 debug: ExecuteIndirect argument writer trace (gpu/indirect_writer_trace.h): N sampled
     // commands get their record read back and classified against the writable bindings before
     // them, logged as [i105w]. 0 = off (default); env PG6_INDIRECT_WRITER_TRACE where no option does.
@@ -582,6 +586,7 @@ BootResult run_boot(const BootConfig& config);
 //    "import_trace_limit": 0, "report_to_log": true, "verify_window_marks": false,
 //    "present_pacing": true, "present_interval": "min1", "gpu_memory_budget_mb": 0,
 //    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0, "readback_guard_ms": 0,
+//    "guest_clock_max_per_present_ms": 0,
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
 //    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump", "section_open_va": 0,

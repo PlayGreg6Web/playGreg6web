@@ -2739,6 +2739,7 @@ HResult CommandQueue::PresentX(uint32_t plane_count, uint64_t planes, uint64_t p
         interval = std::min(interval, max_interval);
     }
     present_pacer().present(interval);
+    os::win32::NoteGuestPresent();  // #2419: releases a per-present guest clock cap hold
     return kSOk;
 }
 

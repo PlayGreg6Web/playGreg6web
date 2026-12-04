@@ -92,6 +92,13 @@ struct alignas(64) StallClockState {
     std::multiset<int64_t> gpu_wait_starts;
     int64_t gpu_wait_threshold_ns = kHostGpuWaitThresholdNs;
     std::atomic<int64_t> gpu_wait_hidden_ns{0};
+    // Per-present cap (SetGuestClockPresentCap): on top of the clock above (minus cap_shift_ns), the
+    // guest clock holds at cap_at_ns (INT64_MAX: none) for at most cap_max_hold_ns until a present.
+    std::atomic<int64_t> cap_at_ns{INT64_MAX};
+    std::atomic<int64_t> cap_shift_ns{0};
+    std::atomic<int64_t> cap_max_hold_ns{0};
+    // Guarded by write_mutex.
+    GuestClockCapStats cap;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -138,11 +145,14 @@ int64_t guest_clock_ns() {
         const int64_t floor_ns = sc.floor_ns.load(std::memory_order_relaxed);
         const int64_t freeze_at = sc.freeze_at_ns.load(std::memory_order_relaxed);
         const int64_t max_freeze = sc.max_freeze_ns.load(std::memory_order_relaxed);
+        const int64_t cap_at = sc.cap_at_ns.load(std::memory_order_relaxed);
+        const int64_t cap_shift = sc.cap_shift_ns.load(std::memory_order_relaxed);
+        const int64_t cap_hold = sc.cap_max_hold_ns.load(std::memory_order_relaxed);
         const int64_t elapsed = raw_elapsed_ns();
         std::atomic_thread_fence(std::memory_order_acquire);
         if (sc.seq.load(std::memory_order_relaxed) == seq1) [[likely]] {
             const int64_t ns = frozen_elapsed(elapsed, freeze_at, max_freeze) - stall_ns;
-            return ns < floor_ns ? floor_ns : ns;
+            return frozen_elapsed((ns < floor_ns ? floor_ns : ns) - cap_shift, cap_at, cap_hold);
         }
     }
 }
@@ -3111,14 +3121,81 @@ void EndHostGpuWaitAtForTesting(int64_t token, int64_t raw_ns) {
     (void)end_gpu_wait(token, raw_ns);
 }
 
-int64_t GuestClockNsAtForTesting(int64_t raw_ns) {
-    StallClockState& sc = stall_clock();
-    std::lock_guard<std::mutex> guard(sc.write_mutex);
+namespace {
+
+// The guest clock at host time `raw_ns` without the per-present cap. Called with write_mutex held.
+int64_t uncapped_clock_locked(const StallClockState& sc, int64_t raw_ns) {
     const int64_t ns = frozen_elapsed(raw_ns, sc.freeze_at_ns.load(std::memory_order_relaxed),
                                       sc.max_freeze_ns.load(std::memory_order_relaxed)) -
                        sc.stall_ns.load(std::memory_order_relaxed);
     const int64_t floor_ns = sc.floor_ns.load(std::memory_order_relaxed);
-    return ns < floor_ns ? floor_ns : ns;
+    return (ns < floor_ns ? floor_ns : ns) - sc.cap_shift_ns.load(std::memory_order_relaxed);
+}
+
+// Releases a cap hold at `raw_ns` (banks the held time into cap_shift_ns, so the clock keeps its
+// value) and starts the next budget. Returns the guest time the hold hid.
+int64_t release_cap_hold(int64_t raw_ns, bool present) {
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    if (sc.cap.budget_ns <= 0 && sc.cap_at_ns.load(std::memory_order_relaxed) == INT64_MAX) {
+        return 0;
+    }
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    sc.seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const int64_t uncapped = uncapped_clock_locked(sc, raw_ns >= 0 ? raw_ns : raw_elapsed_ns());
+    const int64_t now = frozen_elapsed(uncapped, sc.cap_at_ns.load(std::memory_order_relaxed),
+                                       sc.cap_max_hold_ns.load(std::memory_order_relaxed));
+    const int64_t hidden = uncapped - now;
+    sc.cap_shift_ns.store(sc.cap_shift_ns.load(std::memory_order_relaxed) + hidden, std::memory_order_relaxed);
+    sc.cap_at_ns.store(sc.cap.budget_ns > 0 ? now + sc.cap.budget_ns : INT64_MAX, std::memory_order_relaxed);
+    sc.cap.held_ns += hidden;
+    sc.cap.holds += hidden > 0 ? 1 : 0;
+    sc.cap.presents += present ? 1 : 0;
+    sc.seq.store(seq + 2, std::memory_order_release);
+    return hidden;
+}
+
+}  // namespace
+
+void SetGuestClockPresentCap(int64_t budget_ns, int64_t max_hold_ns, int64_t raw_ns) {
+    (void)release_cap_hold(raw_ns, false);  // bank a hold under the old settings
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    sc.seq.store(seq + 1, std::memory_order_release);
+    sc.cap.budget_ns = budget_ns > 0 ? budget_ns : 0;
+    sc.cap_max_hold_ns.store(max_hold_ns > 0 ? max_hold_ns : 0, std::memory_order_relaxed);
+    sc.cap_at_ns.store(budget_ns > 0 ? uncapped_clock_locked(sc, raw_ns >= 0 ? raw_ns : raw_elapsed_ns()) + budget_ns : INT64_MAX,
+                       std::memory_order_relaxed);
+    sc.seq.store(seq + 2, std::memory_order_release);
+}
+
+void NoteGuestPresent() {
+    (void)release_cap_hold(-1, true);
+}
+
+void NoteGuestPresentAtForTesting(int64_t raw_ns) {
+    (void)release_cap_hold(raw_ns, true);
+}
+
+GuestClockCapStats GuestClockPresentCapStats() {
+    GuestClockCapStats out;
+    {
+        StallClockState& sc = stall_clock();
+        std::lock_guard<std::mutex> guard(sc.write_mutex);
+        out = sc.cap;
+    }
+    out.guest_ns = guest_clock_ns();
+    out.host_ns = raw_elapsed_ns();
+    return out;
+}
+
+int64_t GuestClockNsAtForTesting(int64_t raw_ns) {
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    return frozen_elapsed(uncapped_clock_locked(sc, raw_ns), sc.cap_at_ns.load(std::memory_order_relaxed),
+                          sc.cap_max_hold_ns.load(std::memory_order_relaxed));
 }
 
 int64_t GuestTimeoutRemainingNs(int64_t requested_ns,
@@ -3165,6 +3242,9 @@ void ResetHostStallForTesting() {
     sc.gpu_wait_starts.clear();
     sc.freeze_at_ns.store(INT64_MAX, std::memory_order_relaxed);
     sc.gpu_wait_hidden_ns.store(0, std::memory_order_relaxed);
+    sc.cap_at_ns.store(INT64_MAX, std::memory_order_relaxed);
+    sc.cap_shift_ns.store(0, std::memory_order_relaxed);
+    sc.cap = {};
     sc.seq.store(0, std::memory_order_release);
 }
 
