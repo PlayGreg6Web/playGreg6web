@@ -4,9 +4,13 @@
 //   3. io_worker / io_range_cache default maxConcurrentSlabFetches === 4 (< 6 HTTP/1.1 per-origin cap)
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
 const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const {
   RingDrainSlicer,
   install,
@@ -366,11 +370,48 @@ test('RingDrainSlicer: real MessageChannel + setTimeout(0) lets concurrent timer
     continueDrain();
   });
 
-  await done;
-  slicer.dispose();
+  try {
+    await done;
+  } finally {
+    slicer.dispose();
+  }
   assert.equal(slices, 12);
   assert.ok(slicer.stats.timerYields >= 2, `expected >= 2 timer yields, got ${slicer.stats.timerYields}`);
   assert.ok(timerFiredAtSlice > 0, 'concurrent setTimeout(0) callback ran during sustained ring drain');
+});
+
+test('RingDrainSlicer: queued MessageChannel yields keep Node alive past timer boundaries and unref when idle', () => {
+  const slicerPath = path.resolve(__dirname, '../web/workers/ring_drain_slicer.js');
+  const script = `
+    const { RingDrainSlicer } = require(${JSON.stringify(slicerPath)});
+    let bytes = 1200;
+    const ring = {
+      availableBytes: () => bytes,
+      consume: (n) => { const d = Math.min(bytes, n); bytes -= d; return d; },
+    };
+    const slicer = new RingDrainSlicer({ ring, _destroyed: false }, 6, { timerYieldEvery: 4 });
+    // Also verify a second completely idle slicer without dispose() does not hold the process open.
+    new RingDrainSlicer({ ring: { availableBytes: () => 0 }, _destroyed: false }, 6);
+    let slices = 0;
+    let exitedEarly = false;
+    process.on('beforeExit', () => {
+      if (slices < 12) exitedEarly = true;
+    });
+    const continueDrain = () => {
+      slices += 1;
+      const bytesDrained = ring.consume(100);
+      slicer.afterDrain({ bytesDrained }, continueDrain);
+    };
+    continueDrain();
+    process.on('exit', () => {
+      process.stdout.write(JSON.stringify({ slices, timerYields: slicer.stats.timerYields, exitedEarly }));
+    });
+  `;
+  const raw = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+  const out = JSON.parse(raw);
+  assert.equal(out.exitedEarly, false, 'event loop must not exit early while MessageChannel yield is queued');
+  assert.equal(out.slices, 12);
+  assert.equal(out.timerYields, 2);
 });
 
 // ---------------------------------------------------------------------------

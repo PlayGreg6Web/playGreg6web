@@ -87,19 +87,35 @@
     if (typeof MessageChannel === 'function') {
       const channel = new MessageChannel();
       const queue = [];
+      const hasRef = typeof channel.port1.ref === 'function';
+      const hasUnref = typeof channel.port1.unref === 'function';
+      let closed = false;
       channel.port1.onmessage = () => {
         const fn = queue.shift();
+        if (queue.length === 0 && hasUnref) channel.port1.unref();
         if (fn) fn();
       };
-      // Node: a pending yield must not hold the process open on its own.
-      if (typeof channel.port1.unref === 'function') channel.port1.unref();
+      // Node: keep port1 unref'd while idle so an unused slicer never holds the process open,
+      // but ref() while a queued yield is in flight so Node cannot emit beforeExit mid-drain.
+      if (hasUnref) channel.port1.unref();
       const schedule = (fn) => {
+        if (closed) return;
         queue.push(fn);
-        channel.port2.postMessage(0);
+        if (queue.length === 1 && hasRef) channel.port1.ref();
+        try {
+          channel.port2.postMessage(0);
+        } catch (err) {
+          queue.pop();
+          if (queue.length === 0 && hasUnref) channel.port1.unref();
+          throw err;
+        }
       };
       schedule.close = () => {
+        if (closed) return;
+        closed = true;
         queue.length = 0;
         channel.port1.onmessage = null;
+        if (hasUnref) channel.port1.unref();
         try { channel.port1.close(); } catch (_) {}
         try { channel.port2.close(); } catch (_) {}
       };
