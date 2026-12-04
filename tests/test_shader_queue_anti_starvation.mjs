@@ -1,10 +1,12 @@
-// Anti-starvation & ShaderModuleLru thrash-reduction tests (Iter 65 ranged shader queue fix):
+// Anti-starvation & ShaderModuleLru thrash-reduction tests (Iter 65-66 ranged shader queue fixes):
 //   1. An 85-110 KiB demanded/aged HDR lighting shader is NOT starved behind an endless stream
-//      of smaller 3-30 KiB shaders (both via aging and repeated draw-skip demand hits).
-//   2. A >= 256 KiB qMega compute shader launches cleanly (<= 1 concurrent) even when
-//      _hasAsyncPipelineWork stays continuously true and non-mega shaders stay queued,
-//      without allowing back-to-back mega shaders to starve non-mega shaders.
-//   3. Worker-init ShaderModuleLru defaults (256 live, 24 MiB WGSL) and pending/in-flight
+//      of smaller 3-30 KiB shaders (both via faster graphics aging and repeated draw-skip demand hits).
+//   2. Demanded 85-110 KiB graphics (qGfx) shaders ALWAYS drain ahead of qMega (>= 256 KiB) and
+//      ahead of non-demanded qCompute shaders (plus strong 8:1 browser graphics-to-compute quota).
+//   3. Once non-mega qGfx is empty, >= 256 KiB qMega compute shaders launch cleanly (<= 1 concurrent)
+//      even when _hasAsyncPipelineWork stays continuously true and non-mega qCompute stays queued,
+//      without allowing back-to-back mega shaders to starve non-mega compute shaders.
+//   4. Worker-init ShaderModuleLru defaults (256 live, 24 MiB WGSL) and pending/in-flight
 //      pipeline compile pin protection (including slot-awaited & multi-pipeline settle batches).
 
 import test from 'node:test';
@@ -183,8 +185,8 @@ test('an 85-110 KiB demanded lighting shader is NOT starved behind an endless st
   assert.equal(lightingCompiledAt.size, 3, 'all 3 85-110 KiB lighting shaders must compile despite continuous small-shader arrivals');
   for (const [id, waitMs] of lightingCompiledAt.entries()) {
     assert.ok(
-      waitMs <= 9000,
-      `${id} must compile within ~8 s aging bound instead of starving (waited ${waitMs} ms)`
+      waitMs <= 5000,
+      `${id} must compile within ~4 s graphics aging bound instead of starving (waited ${waitMs} ms)`
     );
   }
   proc.destroy();
@@ -252,10 +254,161 @@ test('repeated draw-skip demand hits on a pending ranged pipeline boost its 100 
 });
 
 // =============================================================================
-// 2. Bounded qMega (>= 256 KiB) anti-starvation under continuous _hasAsyncPipelineWork
+// 2. Graphics-before-Mega guard & strong qGfx priority over qCompute (Iter 66)
 // =============================================================================
 
-test('qMega (>= 256 KiB) compute shaders launch cleanly (<= 1 concurrent) even when _hasAsyncPipelineWork stays true AND non-mega backlog never empties', async () => {
+test('demanded 85-110 KiB graphics (qGfx) shaders ALWAYS compile BEFORE aged qMega (>= 256 KiB) and BEFORE non-demanded qCompute', () => {
+  const { proc } = createSaturatedProcessor({
+    maxConcurrentShaderCompiles: 1,
+  });
+  const baseNow = proc._getNowMs();
+
+  // Simulate graphics quota already exceeded to prove non-demanded qCompute can NEVER preempt
+  // demanded qGfx, even when qCompute and qMega have waited 30 s.
+  proc._consecutiveGraphicsRangedCompiles = 10;
+  proc._nonMegaCompilesSinceLastMega = 50;
+  proc._rangedShaderCompileQueue = [];
+
+  for (let i = 0; i < 3; i += 1) {
+    proc._rangedShaderCompileQueue.push({
+      id: `mega_${i}`,
+      shaderId: 9000 + i,
+      isGraphics: false,
+      byteLength: (480 + i * 100) * 1024,
+      demandPromoted: false,
+      seq: i + 1,
+      enqueuedMs: baseNow - 30000,
+    });
+  }
+  for (let i = 0; i < 12; i += 1) {
+    proc._rangedShaderCompileQueue.push({
+      id: `comp_spec_${i}`,
+      shaderId: 7000 + i,
+      isGraphics: false,
+      byteLength: (12 + i * 4) * 1024,
+      demandPromoted: false,
+      seq: 20 + i,
+      enqueuedMs: baseNow - 30000,
+    });
+  }
+  for (let i = 0; i < 6; i += 1) {
+    proc._rangedShaderCompileQueue.push({
+      id: `hdr_light_${1904 + i}`,
+      shaderId: 1904 + i,
+      isGraphics: true,
+      byteLength: (86 + i * 4) * 1024,
+      demandPromoted: true,
+      demandHits: 1,
+      seq: 100 + i,
+      enqueuedMs: baseNow - 200,
+    });
+  }
+  // A shader tagged via hasRenderWaiter must also be prioritized as graphics.
+  proc._rangedShaderCompileQueue.push({
+    id: 'hdr_render_waiter',
+    shaderId: 1930,
+    isGraphics: false,
+    hasRenderWaiter: true,
+    byteLength: 96 * 1024,
+    demandPromoted: true,
+    demandHits: 1,
+    seq: 120,
+    enqueuedMs: baseNow - 200,
+  });
+
+  // First 7 dequeues MUST be ALL 7 graphics shaders — ZERO qMega and ZERO non-demanded qCompute!
+  const firstSeven = [];
+  for (let i = 0; i < 7; i += 1) {
+    firstSeven.push(proc._dequeueNextRangedShaderCompileJob().id);
+  }
+  assert.equal(
+    firstSeven.every((id) => id.startsWith('hdr_')),
+    true,
+    `all 7 demanded 85-110 KiB graphics shaders must drain before qMega and non-demanded qCompute, got: ${firstSeven.join(', ')}`
+  );
+
+  // Dequeue #8: non-mega qGfx is now empty, so aged qMega launches cleanly!
+  const eighth = proc._dequeueNextRangedShaderCompileJob();
+  assert.equal(eighth.id, 'mega_0', 'once non-mega qGfx is empty, aged qMega should launch');
+  proc.destroy();
+});
+
+test('demanded qGfx preempts aged demanded qCompute and uses 8:1 browser graphics-to-compute quota', () => {
+  const { proc } = createSaturatedProcessor({
+    maxConcurrentShaderCompiles: 1,
+  });
+  const baseNow = proc._getNowMs();
+
+  // Simulate browser runtime (`window` defined) so the browser graphics quota (8:1) applies.
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    value: {},
+    configurable: true,
+    writable: true,
+  });
+  try {
+    proc._consecutiveGraphicsRangedCompiles = 0;
+    proc._consecutiveComputeRangedCompiles = 0;
+    proc._rangedShaderCompileQueue = [];
+
+    // 4 demanded compute shaders already aged 20 s (past non-mega starvation threshold).
+    for (let i = 0; i < 4; i += 1) {
+      proc._rangedShaderCompileQueue.push({
+        id: `comp_dem_${i}`,
+        shaderId: 6000 + i,
+        isGraphics: false,
+        byteLength: 16 * 1024,
+        demandPromoted: true,
+        demandHits: 1,
+        seq: i + 1,
+        enqueuedMs: baseNow - 20000,
+      });
+    }
+    // 10 fresh demanded 92-110 KiB graphics shaders (0 ms old).
+    for (let i = 0; i < 10; i += 1) {
+      proc._rangedShaderCompileQueue.push({
+        id: `gfx_hdr_${i}`,
+        shaderId: 2000 + i,
+        isGraphics: true,
+        byteLength: (92 + i * 2) * 1024,
+        demandPromoted: true,
+        demandHits: 1,
+        seq: 100 + i,
+        enqueuedMs: baseNow,
+      });
+    }
+
+    const order = [];
+    for (let i = 0; i < 11; i += 1) {
+      order.push(proc._dequeueNextRangedShaderCompileJob().id);
+    }
+    assert.equal(
+      order.slice(0, 8).every((id) => id.startsWith('gfx_hdr_')),
+      true,
+      `first 8 compiles in browser mode must be demanded qGfx ahead of aged demanded qCompute, got: ${order.slice(0, 8).join(', ')}`
+    );
+    assert.equal(
+      order[8],
+      'comp_dem_0',
+      `9th compile should interleave 1 demanded qCompute after 8:1 graphics quota, got: ${order[8]}`
+    );
+    assert.equal(
+      order.slice(9, 11).every((id) => id.startsWith('gfx_hdr_')),
+      true,
+      `remaining demanded qGfx resume immediately after 1 demanded qCompute, got: ${order.slice(9, 11).join(', ')}`
+    );
+  } finally {
+    proc.destroy();
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete globalThis.window;
+  }
+});
+
+// =============================================================================
+// 3. Bounded qMega (>= 256 KiB) anti-starvation once non-mega qGfx is empty
+// =============================================================================
+
+test('qMega (>= 256 KiB) waits for non-mega qGfx to drain, then launches cleanly (<= 1 concurrent) even when _hasAsyncPipelineWork stays true AND qCompute backlog never empties', async () => {
   const { proc, device, advance } = createSaturatedProcessor({
     maxConcurrentShaderCompiles: 4,
   });
@@ -264,12 +417,18 @@ test('qMega (>= 256 KiB) compute shaders launch cleanly (<= 1 concurrent) even w
   let activeMega = 0;
   let peakMega = 0;
   const startedMegas = [];
-  const startedSmalls = [];
+  const startedGfx = [];
+  const startedComputes = [];
+  let megaStartedWhileGfxQueued = false;
 
   const enqueueMega = (idx) => {
     const code = `@compute @workgroup_size(1) fn cs_mega_${idx}() { /* ${'m'.repeat(MEGA_CS_BYTES)} */ }`;
     return proc._enqueueRangedShaderCompile(
       () => {
+        const hasQueuedGfx = proc._rangedShaderCompileQueue.some(
+          (j) => j && j.isGraphics !== false && j.byteLength < 256 * 1024
+        );
+        if (hasQueuedGfx) megaStartedWhileGfxQueued = true;
         activeMega += 1;
         if (activeMega > peakMega) peakMega = activeMega;
         startedMegas.push(idx);
@@ -286,31 +445,43 @@ test('qMega (>= 256 KiB) compute shaders launch cleanly (<= 1 concurrent) even w
     );
   };
 
-  const enqueueSmall = (idx) =>
+  const enqueueGfx = (idx) =>
     proc._enqueueRangedShaderCompile(
       () => {
-        startedSmalls.push(idx);
-        return { compilationPromise: null, finalize: () => `small_${idx}` };
+        startedGfx.push(idx);
+        return { compilationPromise: null, finalize: () => `gfx_${idx}` };
       },
-      { shaderId: 1000 + idx, stage: 'vertex', byteLength: 8 * 1024, demandPromoted: true }
+      { shaderId: 2000 + idx, stage: 'fragment', byteLength: LIGHTING_FS_BYTES, demandPromoted: true }
     );
 
-  // Enqueue 3 mega compute shaders PLUS a continuous backlog of 30 non-mega shaders
-  // (reproducing Iter 65 where qMega was permanently hidden behind non-mega shaders).
+  const enqueueCompute = (idx) =>
+    proc._enqueueRangedShaderCompile(
+      () => {
+        startedComputes.push(idx);
+        return { compilationPromise: null, finalize: () => `comp_${idx}` };
+      },
+      { shaderId: 1000 + idx, stage: 'compute', byteLength: 16 * 1024 }
+    );
+
+  // Enqueue 3 mega compute shaders, 6 demanded 98 KiB graphics shaders, AND a continuous
+  // backlog of non-mega compute shaders.
   const megaPromises = [enqueueMega(1), enqueueMega(2), enqueueMega(3)];
-  for (let i = 0; i < 30; i += 1) {
-    enqueueSmall(i);
+  for (let i = 0; i < 6; i += 1) {
+    enqueueGfx(i);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    enqueueCompute(i);
   }
 
   try {
-    // Advance simulated clock in 500 ms increments while continuously keeping non-mega shaders
-    // in the queue AND keeping AsyncPipelineCache permanently saturated (_hasAsyncPipelineWork === true).
-    let nextSmallId = 100;
-    for (let step = 0; step < 30; step += 1) {
+    // Advance simulated clock in 500 ms increments while continuously keeping non-mega compute
+    // shaders in the queue AND keeping AsyncPipelineCache permanently saturated.
+    let nextCompId = 100;
+    for (let step = 0; step < 35; step += 1) {
       advance(500);
-      // Keep non-mega shaders present so the queue NEVER becomes mega-only!
-      enqueueSmall(nextSmallId++);
-      enqueueSmall(nextSmallId++);
+      // Keep non-mega compute shaders present so the queue NEVER becomes mega-only!
+      enqueueCompute(nextCompId++);
+      enqueueCompute(nextCompId++);
       // Resolve any in-flight mega getCompilationInfo() after checking concurrency <= 1.
       assert.ok(activeMega <= 1, `mega concurrency must stay <= 1 (activeMega=${activeMega})`);
       while (device.pendingInfos.length > 0) {
@@ -322,15 +493,17 @@ test('qMega (>= 256 KiB) compute shaders launch cleanly (<= 1 concurrent) even w
       }
     }
 
+    assert.equal(megaStartedWhileGfxQueued, false, 'qMega must NEVER start while non-mega qGfx is still queued');
+    assert.equal(startedGfx.length, 6, 'all 6 98 KiB graphics shaders must compile first');
     assert.equal(proc._resourceOps._hasAsyncPipelineWork(proc), true, 'pipeline cache remained continuously busy');
     assert.equal(peakMega, 1, 'at most 1 mega shader may compile concurrently');
     assert.ok(
       startedMegas.length >= 2,
-      `multiple qMega shaders must launch despite continuous pipe work & non-mega backlog (started=${startedMegas.length})`
+      `multiple qMega shaders must launch once qGfx is empty despite continuous pipe work & qCompute backlog (started=${startedMegas.length})`
     );
     assert.ok(
-      startedSmalls.length >= 8,
-      `non-mega shaders must continue compiling cleanly alongside mega anti-starvation (started=${startedSmalls.length})`
+      startedComputes.length >= 8,
+      `non-mega compute shaders must continue compiling cleanly alongside mega anti-starvation (started=${startedComputes.length})`
     );
 
     // Finish any remaining mega promises cleanly.
@@ -344,11 +517,11 @@ test('qMega (>= 256 KiB) compute shaders launch cleanly (<= 1 concurrent) even w
   }
 });
 
-test('back-to-back aged qMega shaders space out so non-mega shaders are NOT starved behind a mega burst', () => {
+test('back-to-back aged qMega shaders wait for qGfx, space out against non-mega qCompute, and pause if new qGfx arrives', () => {
   const { proc, advance } = createSaturatedProcessor();
   const baseNow = proc._getNowMs();
 
-  // Populate 5 mega shaders all aged 10 s AND 20 non-mega shaders aged 1 s.
+  // Populate 5 mega shaders aged 10 s, 20 non-mega compute shaders aged 1 s, and 3 fresh qGfx shaders.
   proc._rangedShaderCompileQueue = [];
   for (let i = 0; i < 5; i += 1) {
     proc._rangedShaderCompileQueue.push({
@@ -363,35 +536,68 @@ test('back-to-back aged qMega shaders space out so non-mega shaders are NOT star
   }
   for (let i = 0; i < 20; i += 1) {
     proc._rangedShaderCompileQueue.push({
-      id: `gfx_${i}`,
-      shaderId: 2000 + i,
-      isGraphics: true,
+      id: `comp_${i}`,
+      shaderId: 3000 + i,
+      isGraphics: false,
       byteLength: 16 * 1024,
-      demandPromoted: true,
-      seq: 100 + i,
+      demandPromoted: false,
+      seq: 50 + i,
       enqueuedMs: baseNow - 1000,
     });
   }
+  for (let i = 0; i < 3; i += 1) {
+    proc._rangedShaderCompileQueue.push({
+      id: `gfx_${i}`,
+      shaderId: 2000 + i,
+      isGraphics: true,
+      byteLength: (92 + i * 8) * 1024,
+      demandPromoted: true,
+      seq: 100 + i,
+      enqueuedMs: baseNow,
+    });
+  }
 
-  // First dequeue launches mega_0 (aged >= 4s, never launched mega yet).
-  const first = proc._dequeueNextRangedShaderCompileJob();
-  assert.equal(first.id, 'mega_0');
+  // First 3 dequeues MUST drain all 3 non-mega qGfx shaders before any qMega launches.
+  const firstThree = [
+    proc._dequeueNextRangedShaderCompileJob().id,
+    proc._dequeueNextRangedShaderCompileJob().id,
+    proc._dequeueNextRangedShaderCompileJob().id,
+  ];
+  assert.deepEqual(firstThree, ['gfx_0', 'gfx_1', 'gfx_2']);
 
-  // Next 8 dequeues (within < 4 s of mega_0) MUST be non-mega shaders, NOT mega_1!
+  // Now qGfx is empty -> next dequeue launches mega_0 (aged >= 4 s, never launched mega yet).
+  const fourth = proc._dequeueNextRangedShaderCompileJob();
+  assert.equal(fourth.id, 'mega_0');
+
+  // Next 8 dequeues (within < 4 s of mega_0) MUST be non-mega compute shaders, NOT mega_1!
   advance(500);
   const between = [];
   for (let i = 0; i < 8; i += 1) {
     between.push(proc._dequeueNextRangedShaderCompileJob().id);
   }
   assert.equal(
-    between.every((id) => id.startsWith('gfx_')),
+    between.every((id) => id.startsWith('comp_')),
     true,
-    `expected 8 non-mega shaders between mega launches, got: ${between.join(', ')}`
+    `expected 8 non-mega compute shaders between mega launches, got: ${between.join(', ')}`
   );
 
-  // On dequeue #10 (after 8 non-mega compiles while mega_1 is aged >= 2 s), mega_1 launches!
-  const tenth = proc._dequeueNextRangedShaderCompileJob();
-  assert.equal(tenth.id, 'mega_1');
+  // After 8 non-mega compute compiles while mega_1 is aged >= 2 s, mega_1 launches!
+  const afterEight = proc._dequeueNextRangedShaderCompileJob();
+  assert.equal(afterEight.id, 'mega_1');
+
+  // If a new qGfx shader arrives even 5 s later (past megaStarvationAgeMs), qGfx immediately preempts mega_2!
+  advance(5000);
+  proc._rangedShaderCompileQueue.push({
+    id: 'gfx_late_hdr',
+    shaderId: 2999,
+    isGraphics: true,
+    byteLength: 104 * 1024,
+    demandPromoted: true,
+    seq: 999,
+    enqueuedMs: proc._getNowMs(),
+  });
+  const afterLateGfx = proc._dequeueNextRangedShaderCompileJob();
+  assert.equal(afterLateGfx.id, 'gfx_late_hdr', 'fresh qGfx must immediately pause qMega promotion');
   proc.destroy();
 });
 
