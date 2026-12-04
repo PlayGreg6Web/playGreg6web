@@ -185,22 +185,48 @@
       }
     };
 
+    // Number of bind groups a dispatch of the active compute pipeline uses (#2419). A dispatch's
+    // usage scope holds only the groups in its pipeline layout (WebGPU dispatch validation; Dawn
+    // AddDispatchSyncScope), so groups left bound past the layout by an earlier pipeline (a
+    // consumer's group-3 ro_pack / st_spill slice while the runtime's single-group slab copy or
+    // scatter runs) cannot conflict. 4 (all) when the layout is unknown or auto.
+    TargetProto._activeComputeLayoutGroupCount = function _activeComputeLayoutGroupCount(processor, ps) {
+      const rsExt =
+        processor && typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : null;
+      const metas = rsExt && rsExt.computePipelineMeta;
+      const cMeta = metas && ps.activeComputePipelineId != null ? metas.get(ps.activeComputePipelineId) : null;
+      if (!cMeta || cMeta.autoLayoutRemap || !(cMeta.layoutId > 0) || !rsExt.pipelineLayoutMeta) return 4;
+      const plMeta = rsExt.pipelineLayoutMeta.get(cMeta.layoutId);
+      const n = plMeta && typeof plMeta.groupCount === 'number' ? plMeta.groupCount : 4;
+      return n >= 0 && n < 4 ? n : 4;
+    };
+
     TargetProto._resolveAliasesBeforeComputeDispatch = function _resolveAliasesBeforeComputeDispatch(processor) {
       const ps = processor._presentState;
       const resolver = processor._passAliasResolver;
-      if (
-        !ps ||
-        !ps.encoder ||
-        !resolver ||
-        typeof resolver.resolvePassAliases !== 'function' ||
-        ps.aliasResolvedGen === ps.bindGroupStateGen
-      ) {
+      if (!ps || !ps.encoder || !resolver || typeof resolver.resolvePassAliases !== 'function') {
         return ps ? ps.activePass : null;
       }
-      const descs = populateActiveAliasGroupDescs(ps);
+      const groupCount = this._activeComputeLayoutGroupCount(processor, ps);
+      // A check at this bind-group state covers this dispatch if it looked at least at its groups.
+      if (
+        ps.aliasResolvedGen === ps.bindGroupStateGen &&
+        (typeof ps.aliasResolvedGroups !== 'number' || ps.aliasResolvedGroups >= groupCount)
+      ) {
+        return ps.activePass;
+      }
+      let descs = populateActiveAliasGroupDescs(ps);
+      if (descs && groupCount < descs.length) {
+        const masked = ps.computeLayoutAliasDescs || (ps.computeLayoutAliasDescs = [null, null, null, null]);
+        for (let g = 0; g < masked.length; g += 1) masked[g] = g < groupCount ? descs[g] : null;
+        descs = masked;
+      }
       const aliasMask = detectPotentialPassAliasMask(descs);
       if (aliasMask === 0 || !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask)) {
         ps.aliasResolvedGen = ps.bindGroupStateGen;
+        ps.aliasResolvedGroups = groupCount;
         return ps.activePass;
       }
       const savedPipe = ps.activeComputePipeline;
@@ -240,6 +266,7 @@
         processor._recordOpValidationError('PassAliasResolve', err);
       }
       ps.aliasResolvedGen = ps.bindGroupStateGen;
+      ps.aliasResolvedGroups = groupCount;
       if (aliasRes && aliasRes.postPassMerges) {
         ps.pendingPostPassMerges = aliasRes.postPassMerges;
       }

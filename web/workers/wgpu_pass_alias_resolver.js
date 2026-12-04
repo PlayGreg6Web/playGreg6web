@@ -1370,6 +1370,7 @@
       // read-only conflicts were all disjoint from every writer on their buffer.
       this._roCensus = new Float64Array(RO_ALIAS_KINDS.length * 6);
       this._roCensusAllDisjoint = 0;
+      this._roCensusOther = new Map(); // bounded sample of 'other' conflicts by shape
     }
 
     setDevice(device) {
@@ -1830,14 +1831,24 @@
         for (let k = 0; k < roCopyIndices.length; k += 1) {
           const a = bufBindings[roCopyIndices[k]];
           let rel = 0;
+          let wb = null;
           for (let j = 0; j < bufBindings.length && rel < 2; j += 1) {
             const w = bufBindings[j];
             if (!w.writable || !sameBuf(a, w)) continue;
+            if (wb === null) wb = w;
             if (w.offset === a.offset && w.size === a.size) rel = 2;
             else if (rangesOverlap(a.offset, a.size, w.offset, w.size)) rel = 1;
           }
           if (rel !== 0) allDisjoint = false;
-          this._roCensus[roAliasKind(a.usage, a.totalBufSize) * 6 + (a.isUniform ? 3 : 0) + rel] += 1;
+          const kind = roAliasKind(a.usage, a.totalBufSize);
+          this._roCensus[kind * 6 + (a.isUniform ? 3 : 0) + rel] += 1;
+          if (kind === 3 && wb !== null) {
+            const label = a.buffer && typeof a.buffer.label === 'string' ? a.buffer.label : '';
+            const shapeKey = `u${a.usage}:s${a.totalBufSize}:${label}:ro${a.group}.${a.binding}:rw${wb.group}.${wb.binding}:r${rel}:${a.entry.type || ''}`;
+            const n = this._roCensusOther.get(shapeKey);
+            if (n !== undefined) this._roCensusOther.set(shapeKey, n + 1);
+            else if (this._roCensusOther.size < 24) this._roCensusOther.set(shapeKey, 1);
+          }
         }
         if (allDisjoint) this._roCensusAllDisjoint += 1;
 
@@ -2736,7 +2747,8 @@
 
     /** Read-only alias census: {kind: {storage|uniform: {disjoint, overlap, exact}}, allDisjointPasses}. */
     getRoCensus() {
-      const out = { allDisjointPasses: this._roCensusAllDisjoint };
+      const out = { allDisjointPasses: this._roCensusAllDisjoint, otherShapes: {} };
+      for (const [k, n] of this._roCensusOther) out.otherShapes[k] = n;
       for (let k = 0; k < RO_ALIAS_KINDS.length; k += 1) {
         const kind = {};
         for (let u = 0; u < 2; u += 1) {
