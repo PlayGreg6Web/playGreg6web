@@ -969,6 +969,9 @@ struct ShaderBinding {
     bool inline_sampler = false;
     // Reflected UnresolvedReasonKind (stage_reflection.h, #663) for unresolved bindings (0 = Unspecified).
     uint8_t unresolved_reason = 0;
+    // Heap-indexed through a joined index chain (gpu/dyn_index_join.h, #2419): the heap byte offset
+    // is the chain's result under the draw's root arguments; the other index fields are unused. 0 = none.
+    uint32_t index_chain = 0;
     SamplerDesc sampler{};
 };
 
@@ -997,7 +1000,7 @@ inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
            a.array_size == b.array_size &&
            a.array_index == b.array_index && a.table_parameter == b.table_parameter &&
            a.table_slot == b.table_slot && a.inline_sampler == b.inline_sampler &&
-           a.unresolved_reason == b.unresolved_reason &&
+           a.unresolved_reason == b.unresolved_reason && a.index_chain == b.index_chain &&
            std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0;
 }
 
@@ -1040,6 +1043,7 @@ struct PlanEntry {
     uint32_t cb_outer_index_stride = 0;
     uint32_t heap_stride = 0;      // HeapIndexed: non-zero = byte offset is index * heap_stride (ShaderBinding::heap_stride)
     uint32_t heap_index_bias = 0;  // HeapIndexed: added to the index (binding array element, ShaderBinding::array_index)
+    uint32_t index_chain = 0;      // HeapIndexed: the byte offset is this joined chain's result (ShaderBinding::index_chain)
     SamplerDesc sampler{};                     // InlineSampler
 };
 

@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "gpu/descriptor_heap.h"
+#include "gpu/dyn_index_join.h"
 
 namespace playgta6::gpu::dyn_heap {
 
@@ -236,11 +237,16 @@ std::string DeviceState::report_json() const {
 }
 
 std::string report_json() {
-    std::lock_guard lock(g_report_mutex);
-    if (g_report_state == nullptr) {
-        return enabled() ? std::string("{\"enabled\": true, \"dispatches\": 0}") : std::string("{\"enabled\": false}");
+    std::string out;
+    {
+        std::lock_guard lock(g_report_mutex);
+        out = g_report_state != nullptr ? g_report_state->report_json()
+              : enabled()                ? std::string("{\"enabled\": true, \"dispatches\": 0}")
+                                         : std::string("{\"enabled\": false}");
     }
-    return g_report_state->report_json();
+    // Texture / sampler index chains (gpu/dyn_index_join.h), the other half of the same ABI.
+    out.insert(out.size() - 1, ", \"index_chain\": " + dyn_index::report_json());
+    return out;
 }
 
 }  // namespace playgta6::gpu::dyn_heap

@@ -10,6 +10,7 @@
 #include "gpu/d3d12_xs_exports.h"
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/dyn_heap_bridge.h"
+#include "gpu/dyn_index_join.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/stage_reflection.h"
@@ -849,7 +850,7 @@ BrowserGpuDiagSnapshot capture_browser_gpu_diagnostics_snapshot(size_t max_table
         d3d12_guest::work_total(d3d12_guest::Work::DrawsRectList);
     snap.indirect_skips_json = indirect_skip_table().json();
     snap.storage_format_hints_json = storage_format_hints_json();
-    if (dyn_heap::enabled()) {
+    if (dyn_heap::enabled() || dyn_index::enabled()) {
         snap.dyn_heap_json = dyn_heap::report_json();
     }
     if (const auto device = d3d12_xs_exports::current_device()) {

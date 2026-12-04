@@ -2,6 +2,7 @@
 
 #include "gpu/descriptor_words.h"
 #include "gpu/dyn_heap_arena.h"
+#include "gpu/dyn_index_join.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/st_spill_bridge.h"
@@ -145,6 +146,7 @@ public:
         : data_(s.data()), size_(s.size()), base_offset_(base_offset) {}
 
     size_t pos() const noexcept { return at_; }
+    std::string_view slice(size_t from, size_t to) const noexcept { return {data_ + from, to - from}; }
     size_t abs_pos() const noexcept { return base_offset_ + at_; }
     bool eof() const noexcept { return at_ >= size_; }
 
@@ -1143,6 +1145,8 @@ struct ParsedSource {
     bool unresolved_has_reason_str = false;
     uint16_t unresolved_reason_len = 0;
     char unresolved_reason_buf[kMaxUnresolvedReasonBytes] = {};
+    bool has_index_chain = false;
+    uint32_t index_chain = 0;  // dyn_index::reflected_chain id (0: malformed or pool full)
 
     bool has_static_sampler = false;
     bool static_sampler_ok = false;
@@ -1447,6 +1451,19 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                 src->dyn_heap_part = part == "meta" ? 1u : part == "arena" ? 2u : part == "ctx" ? 3u : 0u;
                 return true;
             }
+            if (key == "index_chain" && (seen & (1u << 17)) == 0) {  // #2419, gpu/dyn_index_join.h
+                seen |= (1u << 17);
+                rd.skip_ws();
+                const size_t from = rd.pos();
+                dyn_index::ReflectedChain chain;
+                std::string chain_err;
+                if (!rd.skip_value(depth + 1)) { *syn = true; return false; }
+                src->has_index_chain = true;
+                if (dyn_index::parse_reflected_chain(rd.slice(from, rd.pos()), &chain, &chain_err)) {
+                    src->index_chain = dyn_index::intern_reflected_chain(chain);
+                }
+                return true;
+            }
             if (key == "ro_pack" && (seen & (1u << 14)) == 0) {
                 seen |= (1u << 14);
                 if (!rd.read_bool_field(depth + 1, &src->ro_pack)) {
@@ -1616,6 +1633,18 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
 }
 
 bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
+    if (psrc.has_index_chain) {  // a dynamic_offset_unbounded texture / sampler with its index chain
+        if (version < kStageReflectionVersionUnresolved || psrc.member_count != 1 ||
+            (r->kind != ReflectedBindingKind::Texture && r->kind != ReflectedBindingKind::Sampler &&
+             r->kind != ReflectedBindingKind::ComparisonSampler)) {
+            *err = "an index_chain source stands alone, on a texture or sampler, version >= 3";
+            return false;
+        }
+        r->source = ReflectedSource::Unresolved;
+        r->set_unresolved_reason("dynamic_offset_unbounded");
+        if (psrc.index_chain != 0) r->set_index_chain(psrc.index_chain);
+        return true;
+    }
     if (psrc.has_unresolved) {
         if (version < kStageReflectionVersionUnresolved || !psrc.unresolved_marked || psrc.member_count != 1) {
             *err = "unresolved source needs \"unresolved\": true or a reason string, and version >= 3";
@@ -3540,6 +3569,33 @@ bool join_single_cbv_ref(const d3d::RootSignatureDesc& rs, bool compute, Reflect
     return true;
 }
 
+// An `index_chain` joined to the root signature (gpu/dyn_index_join.h, #2419); 0 when it cannot be.
+uint32_t join_index_chain(const d3d::RootSignatureDesc& rs, bool compute, uint32_t id, bool sampler, uint32_t base) {
+    const dyn_index::ReflectedChain* chain = dyn_index::reflected_chain(id);
+    uint64_t coercions = 0;
+    dyn_index::JoinedChain joined;
+    std::string why;
+    const auto sgpr = [&](uint32_t s, dyn_index::SgprRef* out, std::string*) {
+        const int pi = root_constant_for_user_sgpr(rs, compute, s, &out->dword, base);
+        out->parameter = static_cast<uint32_t>(pi);
+        return pi >= 0;
+    };
+    const auto cbv = [&](const dyn_index::ReflectedCbvRef& c, dyn_index::CbvRef* out, std::string* w) {
+        int pi = -1;
+        uint32_t ip = 0, idw = 0, is = 0;
+        bool root_table = false, implicit = false;
+        const bool ok = join_single_cbv_ref(rs, compute, static_cast<ReflectedCbv>(c.shape), c.user_sgpr,
+                                            c.table_byte_offset, c.table_offset_given, 0, 0, 0xffffffffu, 0, 0, &pi,
+                                            &out->source, &out->table_slot, &out->byte_base, &ip, &idw, &is,
+                                            &root_table, &implicit, &coercions, w, base);
+        out->parameter = pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(pi);
+        return ok;
+    };
+    const bool ok = chain != nullptr && chain->sampler_heap == sampler &&
+                    dyn_index::join_chain(*chain, sgpr, cbv, &joined, &why);
+    return ok ? dyn_index::intern_joined_chain(joined) : 0u;
+}
+
 // The constant buffer a CB-indexed index or a lane-indexed window base is read from (G62): the
 // root parameter at b.user_sgpr (or the SM 6.6 implicit ResourceDescriptorHeap SGPR when 0x400 is
 // set), checked against b.cbv, plus optional mutually-exclusive depth-1 `cbv_index_offset` (#663).
@@ -4032,6 +4088,16 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             reg = space = d3d::kNoIndex;
             is_unresolved = true;
             unresolved_reason = b.unresolved_reason_kind;
+            if (const uint32_t chain = b.index_chain(); chain != 0 && dyn_index::enabled()) {
+                // Per-draw index chain (#2419): heap-indexed at the offset the chain evaluates to.
+                lb.join.index_chain = join_index_chain(rs, compute, chain, sampler_kind, stage_base);
+                dyn_index::note_join(lb.join.index_chain != 0);
+                if (lb.join.index_chain != 0) {
+                    lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
+                    reg = space = 0;
+                    is_unresolved = false;
+                }
+            }
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             const uint32_t ss_idx = b.static_sampler();
@@ -5638,6 +5704,7 @@ struct BindingExtHash {
         h = mix(h, (uint64_t{e.cb_index_user_sgpr} << 32) | e.cb_index_stride);
         h = mix(h, (uint64_t{e.lane_max_count} << 32) | (uint64_t{static_cast<uint8_t>(e.cbv)} << 24) |
                        (uint64_t{e.lane_has_window_base ? 1u : 0u} << 16) | e.unresolved_reason_id);
+        h = mix(h, e.index_chain);
         if (e.cb_outer_stride != 0) {
             h = mix(h, (uint64_t{e.cb_outer_user_sgpr} << 32) | e.cb_outer_table_byte_offset);
             h = mix(h, (uint64_t{e.cb_outer_byte_offset} << 32) | e.cb_outer_bit_offset);

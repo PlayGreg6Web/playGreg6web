@@ -9,6 +9,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/depth_twin_helpers.h"
+#include "gpu/dyn_index_join.h"
 #include "gpu/int_storage_redirect.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/pipeline_prewarm.h"
@@ -98,6 +99,9 @@ uint64_t hash_shader_binding(uint64_t seed, const d3d::ShaderBinding& b) noexcep
     }
     h = hash_combine64(h, (uint64_t{b.array_size} << 32) | b.array_index);
     h = hash_combine64(h, (uint64_t{b.table_parameter} << 32) | b.table_slot);
+    if (b.index_chain != 0) {
+        h = hash_combine64(h, b.index_chain);
+    }
     if (b.inline_sampler) {
         h = hash_combine64(h, fnv1a_hash64(&b.sampler, sizeof(b.sampler)));
     }
@@ -1156,6 +1160,7 @@ bool StateBridgeDevice::advance_present_frame(uint64_t present_count, CommandEnc
     if (!advanced) {
         return false;
     }
+    dyn_index::note_frame();
     {
         std::lock_guard lock(bridges_mutex_);
         for (CommandListBridge* b : bridges_) {

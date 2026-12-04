@@ -112,6 +112,7 @@ add_library(playgta6_core STATIC
     gpu/rt_residency.cpp
     gpu/dyn_heap_arena.cpp
     gpu/dyn_index_chain.cpp
+    gpu/dyn_index_join.cpp
     gpu/ro_pack_bridge.cpp
     gpu/st_spill_bridge.cpp
     gpu/uav_draw_target.cpp
@@ -448,6 +449,9 @@ else()
     add_executable(test_dyn_index_chain ../tests/test_dyn_index_chain.cpp)
     target_link_libraries(test_dyn_index_chain PRIVATE playgta6_core)
     add_test(NAME test_dyn_index_chain COMMAND test_dyn_index_chain)
+    add_executable(test_dyn_index_join ../tests/test_dyn_index_join.cpp)
+    target_link_libraries(test_dyn_index_join PRIVATE playgta6_core)
+    add_test(NAME test_dyn_index_join COMMAND test_dyn_index_join)
     add_executable(test_dyn_heap_bridge ../tests/test_dyn_heap_bridge.cpp)
     target_link_libraries(test_dyn_heap_bridge PRIVATE playgta6_core)
     add_test(NAME test_dyn_heap_bridge COMMAND test_dyn_heap_bridge)

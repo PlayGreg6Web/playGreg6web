@@ -14,8 +14,8 @@
 // by reason.
 //
 // Pure bookkeeping (no WebGPU): program validation, evaluation, heap slot -> view, the per-draw
-// resolver and its bind-group key. Not wired into the state bridge yet: nothing calls it until the
-// translator emits `index_chain` and BridgeOptions gains the (default-off) switch.
+// resolver and its bind-group key. The bridge uses evaluate() through gpu/dyn_index_join.h (behind the
+// default-off `dynamic_descriptors` switch); nothing resolves until the translator emits `index_chain`.
 #pragma once
 
 #include <cstddef>

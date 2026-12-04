@@ -274,7 +274,7 @@ When the runtime refuses, the binding gets the dummy and the reason is counted: 
 | Step | What | State |
 |---|---|---|
 | T1 | Chain validation and evaluation, heap slot to view or sampler, per-draw resolver and key, counters, tests | **done** (`dyn_index_chain`) |
-| T2 | Reflection parse of `index_chain`, and the join from SGPR to root constant and from CBV ref to root parameter (reusing the `cbv_indexed_*` join) | after agreement on #2419 |
-| T3 | Bridge: `BridgeOptions::dyn_index_chain` (default off); a resolver per pipeline; the views it picks go into the bind-group build in place of the dummy; boot-report counters | after T2 |
+| T2 | Reflection parse of `index_chain`, and the join from SGPR to root constant and from CBV ref to root parameter (reusing the `cbv_indexed_*` join) | **done** (`dyn_index_join`), behind boot option `dynamic_descriptors` (default off; `PG6_DYN_INDEX_CHAIN=0\|1` overrides) |
+| T3 | Bridge: the joined chain makes the binding heap-indexed; the bind-group compiler evaluates it per draw (`heap_byte_offset`) and binds the slot it names, keyed by the offset; counters `"index_chain"` inside `"dyn_heap"` (totals, last frame, max per frame, fallbacks by reason) | **done** (no slot kind / dimension check yet: an incompatible slot binds what `table_entry` makes of it) |
 | T4 | Translator: `CBV[sgpr + k]` into the existing `cbv_indexed_resource_heap` (no runtime change); then `index_chain` for the rest | Marc |
 | T5 | Optional: (a2) loop window | later |

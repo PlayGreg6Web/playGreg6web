@@ -1,4 +1,5 @@
 #include "gpu/descriptor_heap.h"
+#include "gpu/dyn_index_join.h"
 
 #include <algorithm>
 #include <bit>
@@ -2501,6 +2502,15 @@ BindGroupPlan BindGroupPlan::build(
             plan.entries_.push_back(e);
             continue;
         }
+        if (b.heap != HeapAccess::None && b.index_chain != 0) {
+            // Index chain (#2419): joined against this root signature already. Its reads degrade to a
+            // counted miss (null entry), so none of its parameters joins parameter_mask_.
+            e.source = PlanSource::HeapIndexed;
+            e.index_chain = b.index_chain;
+            plan.has_heap_indexed_ = true;
+            plan.entries_.push_back(e);
+            continue;
+        }
         if (b.heap != HeapAccess::None) {
             // Heap-indexed: the index is a root constant or a constant-buffer dword; the descriptor
             // comes from the bound heap.
@@ -2758,6 +2768,7 @@ BindGroupPlan BindGroupPlan::build(
         h.u32(e.cb_index_stride);
         h.u32(e.heap_index_bias);
         h.u32(e.heap_stride);
+        h.u32(e.index_chain);
         if (e.cb_outer_stride != 0) {
             h.u32(static_cast<uint32_t>(e.cb_outer_source));
             h.u32(e.cb_outer_parameter);
@@ -3027,9 +3038,48 @@ uint32_t scaled_heap_index(const PlanEntry& p, uint32_t index) {
     return p.heap_stride != 0 ? index * p.heap_stride : index << p.heap_shift;
 }
 
+// The reads of an index chain (gpu/dyn_index_join.h) under the current root arguments.
+class RootChainReads final : public dyn_index::ChainReads {
+public:
+    RootChainReads(const RootArgumentState& state, BindPoint bind_point, const DescriptorSlotSource* source,
+                   CbvReadMemo* memo)
+        : state_(state), bind_point_(bind_point), source_(source), memo_(memo) {}
+    bool root_constant(uint32_t parameter, uint32_t dword, uint32_t* value) const override {
+        const std::span<const uint32_t> values = state_.root_constants(bind_point_, parameter);
+        if (dword >= values.size()) {
+            return false;
+        }
+        *value = values[dword];
+        return true;
+    }
+    bool cbv_dword(const dyn_index::CbvRef& c, uint64_t byte_offset, uint32_t* value) const override {
+        return read_cbv_dword_at(state_, bind_point_, c.source, c.parameter, c.table_slot, byte_offset, source_, value,
+                                 memo_);
+    }
+
+private:
+    const RootArgumentState& state_;
+    BindPoint bind_point_;
+    const DescriptorSlotSource* source_;
+    CbvReadMemo* memo_;
+};
+
 bool heap_byte_offset(const RootArgumentState& state, BindPoint bind_point, const PlanEntry& p,
                       const DescriptorSlotSource* source, uint64_t* byte_offset, bool* cb_miss = nullptr,
                       CbvReadMemo* memo = nullptr) {
+    if (p.index_chain != 0) {
+        const dyn_index::JoinedChain* chain = dyn_index::joined_chain(p.index_chain);
+        uint32_t offset = 0;
+        const dyn_index::Fallback f =
+            chain == nullptr ? dyn_index::Fallback::NoProgram
+                             : dyn_index::heap_byte_offset(*chain, RootChainReads(state, bind_point, source, memo),
+                                                           &offset);
+        if (cb_miss != nullptr) {
+            *cb_miss = f == dyn_index::Fallback::CbvUnavailable;
+        }
+        *byte_offset = offset;
+        return f == dyn_index::Fallback::None;
+    }
     if (p.heap_index_source == HeapIndexSource::RootConstantIndex) {
         const std::span<const uint32_t> values = state.root_constants(bind_point, p.root_parameter_index);
         if (p.heap_dword >= values.size()) {
@@ -3469,16 +3519,25 @@ BindGroupLookup BindGroupCache::get_or_build(
             scratch_key_.push_back(has_offset ? byte_offset : ~0ull);
             ResolvedHeapSlot rs{};
             rs.cb_miss = cb_miss;
+            using dyn_index::Fallback;
+            Fallback chain_outcome = !has_offset ? (cb_miss ? Fallback::CbvUnavailable : Fallback::SgprUnavailable)
+                                     : heap == nullptr ? Fallback::NoHeap
+                                                       : Fallback::Misaligned;
             if (has_offset && heap != nullptr) {
                 const uint32_t inc = heap->increment();
                 if (inc != 0 && (byte_offset & (inc - 1u)) == 0) {
                     const uint64_t idx = byte_offset >> increment_shift(inc);
+                    chain_outcome = Fallback::OutOfRange;
                     if (idx < heap->capacity()) {
                         rs.heap = heap;
                         rs.index = static_cast<uint32_t>(idx);
                         rs.valid = true;
+                        chain_outcome = Fallback::None;
                     }
                 }
+            }
+            if (p.index_chain != 0) {
+                dyn_index::note_draw(chain_outcome);  // once per bind-group lookup (per draw)
             }
             scratch_heap_slots_.push_back(rs);
         }

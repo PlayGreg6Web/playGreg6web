@@ -583,6 +583,9 @@ struct ReflectedBindingExt {
     bool lane_has_window_base = false;
     bool cb_outer_root_table_offset_given = false;
     uint16_t unresolved_reason_id = 0;
+    // Unresolved texture / sampler with an `index_chain` source (gpu/dyn_index_join.h, #2419): the
+    // 1-based dyn_index::reflected_chain id; 0 = none.
+    uint32_t index_chain = 0;
 
     bool operator==(const ReflectedBindingExt&) const noexcept = default;
 };
@@ -954,6 +957,15 @@ struct ReflectedBinding {
             return unresolved_reason_kind_name(unresolved_reason_kind);
         }
         return {};
+    }
+
+    uint32_t index_chain() const noexcept {
+        return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).index_chain : 0u;
+    }
+    void set_index_chain(uint32_t id) noexcept {
+        ReflectedBindingExt ext = materialize_ext();
+        ext.index_chain = id;
+        set_extended(ext);
     }
 
     void set_unresolved_reason(std::string_view reason) noexcept {

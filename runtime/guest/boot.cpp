@@ -40,6 +40,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/frame_breakdown.h"
 #include "gpu/dyn_heap_bridge.h"
+#include "gpu/dyn_index_join.h"
 #include "gpu/indirect_writer_trace.h"
 #include "os/host_memory.h"
 #include "os/host_sleep.h"
@@ -5519,6 +5520,13 @@ BootResult run_boot(const BootConfig& config) {
             dyn_options.arena_bytes = uint64_t{config.dynamic_descriptors_mb} << 20;
         }
         gpu::dyn_heap::configure(dyn_options);
+        // Texture / sampler index chains (#2419) follow the same switch; PG6_DYN_INDEX_CHAIN=0|1 overrides.
+        gpu::dyn_index::Options chain_options;
+        chain_options.enabled = dyn_options.enabled;
+        if (const char* v = std::getenv("PG6_DYN_INDEX_CHAIN"); v != nullptr) {
+            chain_options.enabled = std::strtoul(v, nullptr, 10) != 0;
+        }
+        gpu::dyn_index::configure(chain_options);
         if (dyn_options.enabled) {
             logf("[dyn_heap] dynamic descriptor heap view on (arena %llu MiB)",
                  static_cast<unsigned long long>(gpu::dyn_heap::options().arena_bytes >> 20));
