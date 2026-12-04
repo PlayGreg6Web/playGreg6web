@@ -5718,12 +5718,13 @@ void test_device_loss_journal_offthread() {
 void test_indirect_clamp_work(NativeExecutor& ex) {
     const ExecutorStats before = ex.stats();
     constexpr uint32_t kParams = 420, kSrc = 421, kCnt = 422, kDst = 423, kModule = 424, kBgl = 425, kPl = 426,
-                       kPipe = 427, kGroup = 428;
+                       kPipe = 427, kGroup = 428, kStats = 429;
     gpu::CommandEncoder setup;
     setup.create_buffer(kParams, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 32);
     setup.create_buffer(kSrc, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 64);
     setup.create_buffer(kCnt, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, 16);
-    setup.create_buffer(kDst, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 256);
+    setup.create_buffer(kDst, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 4096);
+    setup.create_buffer(kStats, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 256);
     setup.create_shader_module(kModule, GpuShaderStage::Compute, bridge::indirect_clamp_wgsl());
     create_layouts(setup, kBgl, kPl,
                    {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
@@ -5733,6 +5734,8 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
                     layout_entry(2, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
                                  static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage)),
                     layout_entry(3, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                 static_cast<uint8_t>(GpuBufferBindingType::Storage)),
+                    layout_entry(4, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
                                  static_cast<uint8_t>(GpuBufferBindingType::Storage))});
     GpuCreateComputePipeline2Payload cp;
     std::memset(&cp, 0, sizeof cp);
@@ -5742,7 +5745,8 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
     emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
     create_bind_group(setup, kGroup, kBgl,
                       {bg_entry(0, GpuBindResourceType::Buffer, kParams), bg_entry(1, GpuBindResourceType::Buffer, kSrc),
-                       bg_entry(2, GpuBindResourceType::Buffer, kCnt), bg_entry(3, GpuBindResourceType::Buffer, kDst)});
+                       bg_entry(2, GpuBindResourceType::Buffer, kCnt), bg_entry(3, GpuBindResourceType::Buffer, kDst),
+                       bg_entry(4, GpuBindResourceType::Buffer, kStats)});
     run(ex, setup);
     const auto clamp = [&](uint32_t kind, uint32_t stride, uint32_t count, uint32_t index_limit,
                            const std::vector<uint32_t>& records, uint32_t group_limit = 65535) {
@@ -5797,6 +5801,33 @@ void test_indirect_clamp_work(NativeExecutor& ex) {
     {  // Garbage mesh record: every dimension at most 65535, x * y * z at most 2^18 whatever group_limit says.
         const auto w = clamp(3, 3, 1, 3, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, 0xFFFFFFFFu);
         CHECK(w[0] == 65535 && w[1] == (1u << 18) / 65535 && w[2] == 1 && w[3] == 65535 * 4 * 3 && w[4] == 1);
+    }
+    {  // #3119 split dispatches (kind 5, 4 slots per command): an x of 200,000 runs as 65535 x 3 + 3395
+       // with base ids 0, 65535, 131070, 196605; small records fill slot 0 only (the rest zero, no work).
+       // The GPU kernel matches indirect_split::plan.
+        clamp(5, 3, 3, 4, {200000, 2, 1, 7, 1, 1, 9, 9, 9});
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex.read_buffer(kDst, 0, 3 * 4 * 256, &out, &err) && out.size() == 3 * 4 * 256);
+        std::vector<uint32_t> w(3 * 4 * 64, 0);
+        if (out.size() == w.size() * 4) std::memcpy(w.data(), out.data(), out.size());
+        const uint32_t records[3][3] = {{200000, 2, 1}, {7, 1, 1}, {9, 9, 9}};
+        for (uint32_t i = 0; i < 3; ++i) {
+            gpu::indirect_split::Slot want[4];
+            gpu::indirect_split::plan(records[i][0], records[i][1], records[i][2], 4, want);
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t* s = &w[(i * 4 + k) * 64];
+                CHECK(s[0] == want[k].x && s[1] == want[k].y && s[2] == want[k].z && s[4] == want[k].base_x &&
+                      s[8] == want[k].grid_x && s[9] == want[k].grid_y && s[10] == want[k].grid_z);
+            }
+        }
+        CHECK(w[0] == 65535 && w[64 + 4] == 65535 && w[3 * 64] == 200000 - 3 * 65535 && w[3 * 64 + 4] == 196605);
+        CHECK(w[4 * 64] == 7 && w[5 * 64] == 0);
+        std::vector<uint8_t> st;
+        CHECK(ex.read_buffer(kStats, 0, 16, &st, &err) && st.size() == 16);
+        uint32_t counters[4] = {};
+        if (st.size() == 16) std::memcpy(counters, st.data(), 16);
+        CHECK(counters[0] >= 1 && counters[1] >= 200000 && counters[3] >= 1);  // the oversize record, split
     }
     CHECK(ex.stats().device_errors == before.device_errors);
 }

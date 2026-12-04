@@ -101,7 +101,7 @@ public:
     void reset();
 
     // {"skipped":N,"executed":{"draw":..,...},"commands":N,"truncated_executions":N,
-    //  "truncated_commands":N,"skipped_by_kind":{...},"reasons":{"<reason>":N,...} (non-zero, by count),
+    //  "truncated_commands":N,"oversize_dispatch":{indirect_split::report_json},"skipped_by_kind":{...},"reasons":{"<reason>":N,...} (non-zero, by count),
     //  "samples":[{reason,kind,sig_type,sig_args,stride,constants,args_buffer,args_offset,
     //              count_buffer,count_offset,max_count,pipeline}, ...]}
     std::string json() const;

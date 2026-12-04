@@ -56,6 +56,7 @@
 #include "gpu/depth_twin.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
+#include "gpu/indirect_dispatch_split.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/pso_cache.h"
 #include "gpu/recorded_resource_counts.h"
@@ -481,14 +482,15 @@ inline constexpr uint32_t kMaxIndirectCommands = 256;
 inline constexpr uint32_t kMaxIndirectWorkgroups = 65535;
 // The clamp pass's output ring (one window of kMaxIndirectCommands records per execution).
 inline constexpr uint32_t kIndirectRingBytes = 1u << 18;
-inline constexpr uint32_t kIndirectWindowBytes = kMaxIndirectCommands * 28u;
+inline constexpr uint32_t kIndirectWindowBytes =
+    kMaxIndirectCommands * 28u > indirect_split::kWindowBytes ? kMaxIndirectCommands * 28u : indirect_split::kWindowBytes;
 // Encoded size of one clamp pass (params write, pipeline, bind group, dispatch): a batch slot.
 inline constexpr uint32_t kIndirectClampSlotBytes = 120;
 // Clamp shader `p.kind` value for procedural RECTLIST 6-vertex expanded DrawIndirect (#663):
 // expands vertex_count -> (vertex_count / 3) * 6 and first_vertex -> (first_vertex / 3) * 6.
 inline constexpr uint32_t kIndirectClampKindDrawRectListExpanded = 4u;
-// Clamp kinds (IndirectKind 0..3 plus the expanded rect list); one clamp pipeline each.
-inline constexpr uint32_t kIndirectClampKinds = 5u;
+// Clamp kinds (IndirectKind 0..3, the expanded rect list, indirect_split::kClampKind); one pipeline each.
+inline constexpr uint32_t kIndirectClampKinds = 6u;
 // Bytes the clamp pass writes per command of `kind` (the stride of the indirect packets' records).
 uint32_t indirect_output_bytes(IndirectKind kind) noexcept;
 // The clamp compute shader (entry point cs_main, workgroup size 64).
@@ -1225,6 +1227,7 @@ private:
         uint32_t group_layout = 0;
         uint32_t pipeline = 0;
         uint32_t ring = 0;
+        uint32_t stats = 0;  // indirect_split counters (binding 4)
     };
     // `pipeline` is the clamp pipeline of `kind` (params[5]); layout and ring are shared.
     IndirectClamp indirect_clamp(CommandEncoder& encoder, uint32_t kind = 0);
@@ -2163,7 +2166,7 @@ private:
     bool is_rect_list_expanded_draw() const noexcept;
     // G66: emits the clamp pass for `e` (count commands) and returns the ring offset of its output.
     bool emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring, uint32_t* out_offset,
-                             bool rect_list_expand = false);
+                             bool rect_list_expand = false, uint32_t split_slots = 0);
     // The root-constant pass of an execution with constant arguments; returns the chunk's ring offset.
     bool emit_indirect_constants(const IndirectExecution& e, uint32_t count, uint32_t* chunk_offset,
                                  uint32_t* window_bytes);

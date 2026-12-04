@@ -1,4 +1,5 @@
 #include "gpu/indirect_skip_table.h"
+#include "gpu/indirect_dispatch_split.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -136,6 +137,8 @@ std::string IndirectSkipTable::json() const {
     append_u64(o, "commands", commands_.load(std::memory_order_relaxed));
     append_u64(o, "truncated_executions", truncated_executions_.load(std::memory_order_relaxed));
     append_u64(o, "truncated_commands", truncated_commands_.load(std::memory_order_relaxed));
+    o.append(",\"oversize_dispatch\":");
+    o.append(indirect_split::report_json());
     o.append(",\"skipped_by_kind\":{");
     for (size_t k = 0; k < skipped_by_kind_.size(); ++k) {
         append_u64(o, kind_name(static_cast<IndirectSkipKind>(k)), skipped_by_kind_[k], k != 0);

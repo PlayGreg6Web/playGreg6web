@@ -107,6 +107,7 @@ add_library(playgta6_core STATIC
     gpu/stage_reflection.cpp
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
+    gpu/indirect_dispatch_split.cpp
     gpu/indirect_skip_table.cpp
     gpu/indirect_writer_trace.cpp
     gpu/binding_fallbacks.cpp
@@ -488,6 +489,10 @@ else()
     add_executable(test_state_bridge_indirect_redirects tests/test_state_bridge_indirect_redirects.cpp)
     target_link_libraries(test_state_bridge_indirect_redirects PRIVATE playgta6_core)
     add_test(NAME test_state_bridge_indirect_redirects COMMAND test_state_bridge_indirect_redirects)
+
+    add_executable(test_indirect_dispatch_split tests/test_indirect_dispatch_split.cpp)
+    target_link_libraries(test_indirect_dispatch_split PRIVATE playgta6_core)
+    add_test(NAME test_indirect_dispatch_split COMMAND test_indirect_dispatch_split)
 
     add_executable(test_draw_without_attachments ../tests/test_draw_without_attachments.cpp)
     target_link_libraries(test_draw_without_attachments PRIVATE playgta6_core)

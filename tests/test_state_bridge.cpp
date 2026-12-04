@@ -1419,7 +1419,7 @@ void test_execute_indirect_packets() {
             return;
         }
         const auto layout_head = pod<GpuCreateBindGroupLayoutPayload>(p[layout]);
-        CHECK(layout_head.entry_count == 4);
+        CHECK(layout_head.entry_count == 5);  // + the indirect_split counters
         const auto params_entry = pod<GpuBindGroupLayoutEntry>(p[layout], sizeof(layout_head));
         const auto out_entry = pod<GpuBindGroupLayoutEntry>(p[layout], sizeof(layout_head) + 3 * sizeof(GpuBindGroupLayoutEntry));
         CHECK(params_entry.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform) &&
@@ -1430,7 +1430,7 @@ void test_execute_indirect_packets() {
         CHECK(ring.usage_flags == (GpuBufferUsage::Storage | GpuBufferUsage::Indirect));
         CHECK(ring.byte_size == bridge::kIndirectRingBytes + bridge::kIndirectWindowBytes);
         const auto bg = pod<GpuCreateBindGroup2Payload>(p[group]);
-        CHECK(bg.entry_count == 4 && bg.layout_id == layout_head.id);
+        CHECK(bg.entry_count == 5 && bg.layout_id == layout_head.id);
         const auto args_entry = pod<GpuBindGroupEntry2>(p[group], sizeof(bg) + sizeof(GpuBindGroupEntry2));
         const auto count_entry = pod<GpuBindGroupEntry2>(p[group], sizeof(bg) + 2 * sizeof(GpuBindGroupEntry2));
         const auto ring_entry = pod<GpuBindGroupEntry2>(p[group], sizeof(bg) + 3 * sizeof(GpuBindGroupEntry2));
@@ -1620,7 +1620,7 @@ void test_execute_indirect_packets() {
         const std::vector<Packet> p = decode(renc);
         bool rebuilt = false;
         for (const Packet& k : p) {
-            if (k.opcode == GpuOpcode::CreateBindGroup2 && pod<GpuCreateBindGroup2Payload>(k).entry_count == 4) {
+            if (k.opcode == GpuOpcode::CreateBindGroup2 && pod<GpuCreateBindGroup2Payload>(k).entry_count == 5) {
                 const auto e = pod<GpuBindGroupEntry2>(k, sizeof(GpuCreateBindGroup2Payload) + 2 * sizeof(GpuBindGroupEntry2));
                 rebuilt |= e.resource_id == kCount;
             }

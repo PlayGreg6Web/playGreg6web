@@ -2875,10 +2875,13 @@ const char* indirect_clamp_wgsl() noexcept {
     // ring, whose CPU writes reach the GPU ahead of the span's passes; a ring reuse inside one span
     // hands a clamp another execution's parameters, and a mesh window filled as a draw record made its
     // DrawIndirect (window + 12) read garbage counts: DXGI_ERROR_DEVICE_HUNG (#2419).
+    // Kind 5 splits a dispatch over p.index_limit 256-byte slots (indirect_dispatch_split.h, whose
+    // plan() mirrors split_dispatch); kinds 2 and 5 count oversize records into `stats` (binding 4).
     return R"(const EXPECT_KIND: u32 = 0xFFFFFFFFu;
 const MAX_DRAW_WORK: u32 = 67108864u;
 const MAX_GROUPS: u32 = 262144u;
 const MAX_DIM: u32 = 65535u;
+const MAX_SPLIT_GROUPS: u32 = 4194304u;
 const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
 fn cut_instances(per_instance: u32, instances: u32) -> u32 {
     if (per_instance == 0u || instances <= MAX_DRAW_WORK / per_instance) {
@@ -2900,6 +2903,54 @@ struct Params {
 @group(0) @binding(1) var<storage, read> src: array<u32>;
 @group(0) @binding(2) var<storage, read> cnt: array<u32>;
 @group(0) @binding(3) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
+
+// stats: [0] records over MAX_DIM in a dimension, [1] their largest x, [2] records cut (work
+// dropped), [3] records split over more than one slot. (gx, gy, gz) is the grid emitted.
+fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32) {
+    if (x > MAX_DIM || y > MAX_DIM || z > MAX_DIM) {
+        atomicAdd(&stats[0], 1u);
+        atomicMax(&stats[1], x);
+    }
+    if (x != 0u && y != 0u && z != 0u && (gx < x || gy < y || gz < z)) {
+        atomicAdd(&stats[2], 1u);
+    }
+}
+// One record over `slots` 256-byte slots at `out`: slot k = (x_k, y, z, 0, k * MAX_DIM, 0, 0, 0,
+// x, y, z, 0), x_k the slot's share of x (0 past the end). y and z are clamped, x is cut to the
+// slots and to MAX_SPLIT_GROUPS in all.
+fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
+    let y = min(ry, MAX_DIM);
+    let z = min(rz, MAX_DIM);
+    var x = min(rx, slots * MAX_DIM);
+    if (y != 0u && z != 0u && x > MAX_SPLIT_GROUPS / (y * z)) {
+        x = max(MAX_SPLIT_GROUPS / (y * z), 1u);
+    }
+    note_dispatch(rx, ry, rz, x, y, z);
+    if (x > MAX_DIM && y != 0u && z != 0u) {
+        atomicAdd(&stats[3], 1u);
+    }
+    for (var k = 0u; k < slots; k = k + 1u) {
+        let s = out + k * 64u;
+        let b = k * MAX_DIM;
+        var xk = 0u;
+        if (b < x) {
+            xk = min(x - b, MAX_DIM);
+        }
+        dst[s] = xk;
+        dst[s + 1u] = y;
+        dst[s + 2u] = z;
+        dst[s + 3u] = 0u;
+        dst[s + 4u] = b;
+        dst[s + 5u] = 0u;
+        dst[s + 6u] = 0u;
+        dst[s + 7u] = 0u;
+        dst[s + 8u] = x;
+        dst[s + 9u] = y;
+        dst[s + 10u] = z;
+        dst[s + 11u] = 0u;
+    }
+}
 
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -2912,7 +2963,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.kind == 1u) {
         words = 5u;
         out_words = 5u;
-    } else if (p.kind == 2u) {
+    } else if (p.kind == 2u || p.kind == 5u) {
         words = 3u;
         out_words = 3u;
     } else if (p.kind == 3u) {
@@ -2929,13 +2980,21 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let base = p.src_word + i * p.stride_words;
     let kind_ok = EXPECT_KIND == 0xFFFFFFFFu || p.kind == EXPECT_KIND;
     let live = kind_ok && i < n && base < arrayLength(&src) && words <= arrayLength(&src) - base;
-    let out = i * out_words;
+    let slots = clamp(p.index_limit, 1u, 32u);
+    var out = i * out_words;
+    if (p.kind == 5u) {
+        out = i * slots * 64u;
+    }
     for (var k = 0u; k < out_words; k = k + 1u) {
         var v = 0u;
         if (live && k < words) {
             v = src[base + k];
         }
         dst[out + k] = v;
+    }
+    if (p.kind == 5u) {
+        split_dispatch(out, dst[out], dst[out + 1u], dst[out + 2u], slots);  // a dead record: all slots zero
+        return;
     }
     if (!live) {
         return;
@@ -2970,6 +3029,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (x != 0u && y != 0u && z > MAX_GROUPS / (x * y)) {
             z = max(MAX_GROUPS / (x * y), 1u);
         }
+        note_dispatch(dst[out], dst[out + 1u], dst[out + 2u], x, y, z);
         dst[out] = x;
         dst[out + 1u] = y;
         dst[out + 2u] = z;
@@ -3590,12 +3650,13 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
     IndirectClamp& c = indirect_clamp_;
     const uint32_t k = std::min<uint32_t>(kind, kIndirectClampKinds - 1u);
     if (c.group_layout == 0) {
-        GpuBindGroupLayoutEntry entries[4] = {};
-        const uint8_t types[4] = {static_cast<uint8_t>(GpuBufferBindingType::Uniform),
+        GpuBindGroupLayoutEntry entries[5] = {};
+        const uint8_t types[5] = {static_cast<uint8_t>(GpuBufferBindingType::Uniform),
                                   static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage),
                                   static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage),
+                                  static_cast<uint8_t>(GpuBufferBindingType::Storage),
                                   static_cast<uint8_t>(GpuBufferBindingType::Storage)};
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t i = 0; i < 5; ++i) {
             entries[i].binding = i;
             entries[i].visibility = GpuShaderStageBits::Compute;
             entries[i].type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
@@ -3608,7 +3669,7 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
         emit_device_object(c.group_layout, encoder, [&](CommandEncoder& dst) {
             GpuCreateBindGroupLayoutPayload layout{};
             layout.id = c.group_layout;
-            layout.entry_count = 4;
+            layout.entry_count = 5;
             dst.emit_packet(GpuOpcode::CreateBindGroupLayout, &layout, sizeof(layout), entries, sizeof(entries));
         });
     }
@@ -3641,6 +3702,13 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
                               kIndirectRingBytes + kIndirectWindowBytes);
         });
     }
+    if (c.stats == 0) {
+        c.stats = allocate_id();
+        emit_device_object(c.stats, encoder, [&](CommandEncoder& dst) {
+            dst.create_buffer(c.stats, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc,
+                              indirect_split::kStatsBufferBytes);
+        });
+    }
     return c;
 }
 
@@ -3654,10 +3722,10 @@ uint32_t StateBridgeDevice::indirect_clamp_group(const IndirectClamp& clamp, uin
         BoundedGroupEntry& slot = indirect_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[4] = {};
-            const uint32_t ids[4] = {params_ring, args, count != 0 ? count : args, clamp.ring};
-            const uint64_t sizes[4] = {32, 0, 0, kIndirectWindowBytes};
-            for (uint32_t i = 0; i < 4; ++i) {
+            GpuBindGroupEntry2 e[5] = {};
+            const uint32_t ids[5] = {params_ring, args, count != 0 ? count : args, clamp.ring, clamp.stats};
+            const uint64_t sizes[5] = {32, 0, 0, kIndirectWindowBytes, indirect_split::kStatsBufferBytes};
+            for (uint32_t i = 0; i < 5; ++i) {
                 e[i].binding = i;
                 e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
                 e[i].resource_id = ids[i];
@@ -3666,7 +3734,7 @@ uint32_t StateBridgeDevice::indirect_clamp_group(const IndirectClamp& clamp, uin
             GpuCreateBindGroup2Payload g{};
             g.id = slot.id;
             g.layout_id = clamp.group_layout;
-            g.entry_count = 4;
+            g.entry_count = 5;
             emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
                 dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
             });
@@ -9372,7 +9440,7 @@ void encode_clamp_pass(CommandEncoder& enc, uint32_t pipeline, uint32_t params_r
 }  // namespace
 
 bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring,
-                                            uint32_t* out_offset, bool rect_list_expand) {
+                                            uint32_t* out_offset, bool rect_list_expand, uint32_t split_slots) {
     // Backlog 41: clamps of plain draws are batched. The first of a run is recorded inline and
     // reserves patchable slots behind it; later executions whose argument buffers were not written
     // in between put their clamp into one of those slots, ahead of the draws between, instead of
@@ -9397,7 +9465,8 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     const size_t size_before = encoder_.size();
     const uint32_t clamp_kind = (e.kind == IndirectKind::Draw && rect_list_expand)
                                     ? kIndirectClampKindDrawRectListExpanded
-                                    : static_cast<uint32_t>(e.kind);
+                                : split_slots != 0 ? indirect_split::kClampKind
+                                                   : static_cast<uint32_t>(e.kind);
     const StateBridgeDevice::IndirectClamp clamp = device_.indirect_clamp(encoder_, clamp_kind);
     const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
     uint32_t index_limit = 0xFFFFFFFFu;
@@ -9407,6 +9476,8 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     } else if (e.kind == IndirectKind::DispatchMesh && mesh_pso_ != nullptr) {
         index_limit = mesh_pso_->output_.max_primitives * 3u;  // draw vertices per group
         group_limit = mesh_max_groups(mesh_pso_->output_);
+    } else if (split_slots != 0) {
+        index_limit = split_slots;
     }
     const uint32_t params[8] = {static_cast<uint32_t>(e.args_offset / 4u) + e.work_word,
                                 e.stride / 4u,
@@ -9444,6 +9515,13 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
         end_pass();
     }
     encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count);
+    if (e.kind == IndirectKind::Dispatch && indirect_split::readback().poll_and_ready()) {
+        GpuReadbackBufferPayload rb{};  // the oversize counters, for the boot report (never waited on)
+        rb.buffer_id = clamp.stats;
+        rb.size = indirect_split::kStatsWords * 4u;
+        rb.seq = indirect_split::readback().issue(&rb.dst_addr, &rb.done_addr);
+        Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), clamp.stats);
+    }
     // The stage's pipeline and bind groups are set again by the next dispatch.
     compute_pipeline_bound_ = 0;
     compute_groups_.clear();
@@ -9531,7 +9609,12 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (writer_trace::global().enabled()) {
         trace_indirect_sample(e);
     }
-    emit_indirect_clamp(e, count, &ring, &base, rect_list_expand);
+    // PG6_INDIRECT_SPLIT: each dispatch command runs as `split_slots` chained dispatches (slot k reads
+    // the k-th 65535-group share of x; see indirect_dispatch_split.h for what consumers still lack).
+    const uint32_t split_slots = e.kind == IndirectKind::Dispatch && indirect_split::enabled()
+                                     ? indirect_split::slots_for(count, kIndirectWindowBytes)
+                                     : 0u;
+    emit_indirect_clamp(e, count, &ring, &base, rect_list_expand, split_slots);
     if (e.kind == IndirectKind::DispatchMesh) {
         // Per command: the mesh stage as compute (dispatch record), then the draw over its output.
         for (uint32_t i = 0; i < count; ++i) {
@@ -9655,12 +9738,25 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             tracker_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
         }
     }
+    const auto emit_command = [&](uint32_t i) {
+        if (split_slots == 0) {
+            encoder_.indirect(opcode, ring, uint64_t{base} + uint64_t{i} * out_record);
+            return;
+        }
+        const uint64_t at = uint64_t{base} + uint64_t{i} * split_slots * indirect_split::kSlotBytes;
+        for (uint32_t k = 0; k < split_slots; ++k) {
+            encoder_.indirect(opcode, ring, at + uint64_t{k} * indirect_split::kSlotBytes);
+        }
+    };
+    if (split_slots != 0) {
+        indirect_split::note_split_execution(count * split_slots);
+    }
     if (!constants) {
         if (!prepare()) {
             return skip(prepare_failure);
         }
         for (uint32_t i = 0; i < count; ++i) {
-            encoder_.indirect(opcode, ring, uint64_t{base} + uint64_t{i} * out_record);
+            emit_command(i);
         }
         if (e.kind == IndirectKind::Dispatch) {
             finish_compute_dispatch();
@@ -9676,7 +9772,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             }
             ok = prepare();
             if (ok) {
-                encoder_.indirect(opcode, ring, uint64_t{base} + uint64_t{i} * out_record);
+                emit_command(i);
                 if (e.kind == IndirectKind::Dispatch) {
                     finish_compute_dispatch();
                 }
