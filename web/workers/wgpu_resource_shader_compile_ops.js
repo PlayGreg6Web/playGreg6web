@@ -882,9 +882,12 @@
         return compiled;
       };
 
+      // #2419: text kept by the WGSL source cache needs no ranged fetch (compile stays paced).
+      const sourceCache = processor._wgslSourceCache || null;
+      const cachedSource = sourceCache ? sourceCache.get(lookupHashHex) : null;
       let fetchPromise;
       try {
-        fetchPromise = Promise.resolve(packCache.getWgslAsync(lookupKey));
+        fetchPromise = Promise.resolve(cachedSource !== null ? cachedSource : packCache.getWgslAsync(lookupKey));
       } catch (err) {
         cleanup();
         if (isStillCurrent()) {
@@ -909,6 +912,9 @@
               cleanup();
               failCurrent(`shader ${id}: ranged WGSL fetch for ${lookupHashHex} returned empty payload`);
               return null;
+            }
+            if (sourceCache && cachedSource === null) {
+              sourceCache.put(lookupHashHex, wgsl);
             }
             let metaEntryPoint = hit && hit.entryPoint ? hit.entryPoint : null;
             if (!metaEntryPoint && typeof packCache.getShaderMetadata === 'function') {
