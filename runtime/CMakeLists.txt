@@ -98,6 +98,7 @@ add_library(playgta6_core STATIC
     gpu/bind_group_trace.cpp
     gpu/ring_byte_stats.cpp
     gpu/ring_packet_stats.cpp
+    gpu/copy_batch.cpp
     gpu/ring_oversize.cpp
     gpu/storage_block_diff.cpp
     gpu/small_texture_pool.cpp
@@ -688,6 +689,9 @@ else()
     add_executable(test_copy_params_cache ../tests/test_copy_params_cache.cpp)
     target_link_libraries(test_copy_params_cache PRIVATE playgta6_core)
     add_test(NAME playgta6_copy_params_cache_tests COMMAND test_copy_params_cache)
+    add_executable(test_copy_batch ../tests/test_copy_batch.cpp)
+    target_link_libraries(test_copy_batch PRIVATE playgta6_core)
+    add_test(NAME playgta6_copy_batch_tests COMMAND test_copy_batch)
     add_executable(test_ring_span_guard ../tests/test_ring_span_guard.cpp)
     target_include_directories(test_ring_span_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME playgta6_ring_span_guard_tests COMMAND test_ring_span_guard)

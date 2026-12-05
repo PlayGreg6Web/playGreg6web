@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "gpu/bind_group_trace.h"
+#include "gpu/copy_batch.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_prewarm.h"
@@ -1645,6 +1646,8 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
             !line.empty()) {
             os::log(line);
             os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
+            static copy_batch::WindowReporter copy_batch_window;  // under submit_mutex_
+            os::log(copy_batch_window.report(presented, copy_batch::totals()));
         }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();

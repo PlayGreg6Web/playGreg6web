@@ -34,6 +34,13 @@
 
 #include "gpu/cmd_encoder.h"
 
+namespace playgta6::gpu {
+class CopyBatch;
+namespace copy_batch {
+enum class Kind : uint8_t;
+}
+}  // namespace playgta6::gpu
+
 namespace playgta6::gpu::ro_pack {
 
 // Contract binding location (@group(3) @binding(5)).
@@ -202,8 +209,9 @@ struct CopyPassParams {
 };
 static_assert(sizeof(CopyPassParams) == 16, "CopyPassParams must stay 16 bytes");
 
-// Valid WGSL compute copy shader (entry point `cs_main`, workgroup_size 64):
-//   @group(0) @binding(0) var<uniform> params: RoPackCopyParams;
+// Valid WGSL compute copy shader (entry point `cs_main`, workgroup_size 64). Invocation row `y` of a
+// dispatch copies entry `y` of the 256-byte params slot (16 CopyPassParams, gpu/copy_batch.h):
+//   @group(0) @binding(0) var<uniform> params: RoPackCopyParams;  // array<vec4<u32>, 16>
 //   @group(0) @binding(1) var<storage, read> src: array<u32>;
 //   @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
 const char* copy_shader_wgsl() noexcept;
@@ -219,7 +227,8 @@ void emit_header_write(CommandEncoder& encoder, const Slice& slice, const PackPl
 
 // Stages `header_words` (or `min_zero_words` zeros when empty) into `params_ring_id` via
 // `alloc_ring` + `WriteBuffer`, then copies them into `(dst_buffer_id, dst_byte_offset)` in strict
-// GPU command-stream order using `ro_pack_copy_pipeline` (`emit_copy_dispatch`).
+// GPU command-stream order using `ro_pack_copy_pipeline` (`emit_copy_dispatch`). With `batch`, the
+// copies are queued on it as `kind` instead; the caller flushes it before its next command.
 void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
                                   uint32_t copy_pipeline_id,
                                   uint32_t copy_bind_group_id,
@@ -230,7 +239,9 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
                                   uint32_t dst_buffer_id,
                                   uint64_t dst_byte_offset,
                                   std::span<const uint32_t> header_words,
-                                  uint32_t min_zero_words);
+                                  uint32_t min_zero_words,
+                                  CopyBatch* batch = nullptr,
+                                  copy_batch::Kind kind = {});
 
 // The CopyPassParams emit_copy_dispatch uploads for `op`.
 CopyPassParams copy_pass_params(const CopyOp& op);
