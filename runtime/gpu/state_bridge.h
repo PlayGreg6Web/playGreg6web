@@ -1865,14 +1865,14 @@ public:
     d3d::Status SetComputeRootSignature(const d3d::RootSignature* signature);
     d3d::Status SetGraphicsRootDescriptorTable(uint32_t parameter_index, d3d::GpuDescriptorHandle base);
     d3d::Status SetComputeRootDescriptorTable(uint32_t parameter_index, d3d::GpuDescriptorHandle base);
-    d3d::Status SetGraphicsRoot32BitConstants(uint32_t parameter_index, uint32_t num_values,
-                                              const uint32_t* values, uint32_t dest_offset);
-    d3d::Status SetComputeRoot32BitConstants(uint32_t parameter_index, uint32_t num_values,
-                                             const uint32_t* values, uint32_t dest_offset);
+    d3d::Status SetGraphicsRoot32BitConstants(uint32_t parameter_index, uint32_t num_values, const uint32_t* values, uint32_t dest_offset);
+    d3d::Status SetComputeRoot32BitConstants(uint32_t parameter_index, uint32_t num_values, const uint32_t* values, uint32_t dest_offset);
     d3d::Status SetGraphicsRootConstantBufferView(uint32_t parameter_index, uint64_t gpu_address);
     d3d::Status SetComputeRootConstantBufferView(uint32_t parameter_index, uint64_t gpu_address);
     d3d::Status SetGraphicsRootShaderResourceView(uint32_t parameter_index, uint64_t gpu_address);
+    d3d::Status SetComputeRootShaderResourceView(uint32_t parameter_index, uint64_t gpu_address);
     d3d::Status SetGraphicsRootUnorderedAccessView(uint32_t parameter_index, uint64_t gpu_address);
+    d3d::Status SetComputeRootUnorderedAccessView(uint32_t parameter_index, uint64_t gpu_address);
 
     // Work.
     void DrawInstanced(uint32_t vertex_count_per_instance, uint32_t instance_count,

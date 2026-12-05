@@ -12,6 +12,7 @@
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/int_storage_redirect.h"
+#include "gpu/root_descriptor_reloc.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -5755,8 +5756,20 @@ d3d::Status CommandListBridge::SetGraphicsRootShaderResourceView(uint32_t parame
                       : d3d::Status::InvalidArgument;
 }
 
+d3d::Status CommandListBridge::SetComputeRootShaderResourceView(uint32_t parameter_index, uint64_t gpu_address) {
+    return writable() ? root_args_.set_root_view(d3d::BindPoint::Compute, parameter_index, d3d::RootParameterType::Srv,
+                                                 gpu_address)
+                      : d3d::Status::InvalidArgument;
+}
+
 d3d::Status CommandListBridge::SetGraphicsRootUnorderedAccessView(uint32_t parameter_index, uint64_t gpu_address) {
     return writable() ? root_args_.set_root_view(d3d::BindPoint::Graphics, parameter_index, d3d::RootParameterType::Uav,
+                                                 gpu_address)
+                      : d3d::Status::InvalidArgument;
+}
+
+d3d::Status CommandListBridge::SetComputeRootUnorderedAccessView(uint32_t parameter_index, uint64_t gpu_address) {
+    return writable() ? root_args_.set_root_view(d3d::BindPoint::Compute, parameter_index, d3d::RootParameterType::Uav,
                                                  gpu_address)
                       : d3d::Status::InvalidArgument;
 }
@@ -7158,7 +7171,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                 if (copy_size == 0) {
                     const uint64_t allocated = device_.buffer_allocated_size(e.resource_id);
                     const uint64_t room = allocated > e.offset ? allocated - e.offset : 0;
-                    copy_size = std::min<uint64_t>(room, kMaxUniformBindingSize);
+                    copy_size = std::min<uint64_t>(room, kMaxRootStorageRelocBytes);
                 }
                 if (base != 0 && copy_size != 0 && device_.options().relocate_storage &&
                     device_.options().relocate_storage(base + e.offset, copy_size, &id, &offset)) {
@@ -7419,7 +7432,15 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             break;
         case d3d::BindResourceKind::Null:
             out.resource_type = resource_type_for_layout(layout.type);
-            diagnostics_ |= BridgeDiag::NullBinding;
+            if (!try_relocate_raw_root_descriptor(
+                    e, layout, device_.options(), &out,
+                    [&](bool storage, uint64_t va, uint64_t sz, uint64_t bind_sz, uint32_t id, uint64_t off) {
+                        relocated(i, storage, va, sz, bind_sz, id, off);
+                        note_recorded_resource(id);
+                        if (storage) ++stats_.storage_relocated;
+                    })) {
+                diagnostics_ |= BridgeDiag::NullBinding;
+            }
             break;
         }
     }
@@ -8222,6 +8243,14 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                         be.resource_id = res.resource_id;
                         be.offset = res.offset;
                         be.size = 0;
+                    } else if (arg.gpu_address != 0) {
+                        RawRootStorageBinding sb{};
+                        if (try_relocate_raw_root_storage(arg.gpu_address, device_.options(), &sb)) {
+                            be.kind = d3d::BindResourceKind::Buffer;
+                            be.resource_id = sb.buffer_id;
+                            be.offset = sb.bind_offset;
+                            be.size = sb.bind_size;
+                        }
                     }
                 } else if (pe.source == d3d::PlanSource::DescriptorTable && arg.heap != nullptr) {
                     const uint64_t slot64 = uint64_t{arg.base_index} + pe.table_offset;

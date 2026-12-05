@@ -3239,13 +3239,17 @@ void BindGroupCache::resolve_entries(
         case PlanSource::RootDescriptor: {
             const RootArgument& arg = state.argument(bind_point, p.root_parameter_index);
             GpuVaResolution res;
-            if (arg.gpu_address != 0 && resolver != nullptr && resolver(resolver_user, arg.gpu_address, &res)) {
-                e.kind = BindResourceKind::Buffer;
-                e.resource_id = res.resource_id;
-                e.offset = res.offset;
-                if (p.register_class == DescriptorRangeType::Cbv) {
-                    const uint64_t remaining = res.resource_size > res.offset ? res.resource_size - res.offset : 0;
-                    e.size = std::min(remaining, kMaxUniformBindingSize);
+            if (arg.gpu_address != 0) {
+                if (resolver != nullptr && resolver(resolver_user, arg.gpu_address, &res)) {
+                    e.kind = BindResourceKind::Buffer;
+                    e.resource_id = res.resource_id;
+                    e.offset = res.offset;
+                    if (p.register_class == DescriptorRangeType::Cbv) {
+                        const uint64_t remaining = res.resource_size > res.offset ? res.resource_size - res.offset : 0;
+                        e.size = std::min(remaining, kMaxUniformBindingSize);
+                    }
+                } else {
+                    e.offset = arg.gpu_address;  // unresolved raw VA for bridge relocation fallback
                 }
             }
             break;

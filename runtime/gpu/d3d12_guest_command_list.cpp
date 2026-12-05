@@ -4703,8 +4703,12 @@ void CommandList::SetComputeRootShaderResourceView(uint32_t index, uint64_t va) 
     if (va_watch::active()) [[unlikely]] {
         va_watch::touch("root SRV (compute)", va, 1, "root parameter " + std::to_string(index));
     }
-    if (usable()) {
-        note("SetComputeRootShaderResourceView: compute root SRVs are not supported by the state bridge (ignored)");
+    if (!usable()) {
+        return;
+    }
+    const d3d::Status s = bridge_.SetComputeRootShaderResourceView(index, va);
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetComputeRootShaderResourceView: ") + d3d::status_name(s));
     }
 }
 
@@ -4734,8 +4738,12 @@ void CommandList::SetComputeRootUnorderedAccessView(uint32_t index, uint64_t va)
     if (va_watch::active()) [[unlikely]] {
         va_watch::touch("root UAV (compute)", va, 1, "root parameter " + std::to_string(index));
     }
-    if (usable()) {
-        note("SetComputeRootUnorderedAccessView: compute root UAVs are not supported by the state bridge (ignored)");
+    if (!usable()) {
+        return;
+    }
+    const d3d::Status s = bridge_.SetComputeRootUnorderedAccessView(index, va);
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetComputeRootUnorderedAccessView: ") + d3d::status_name(s));
     }
 }
 
