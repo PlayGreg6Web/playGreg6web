@@ -89,6 +89,7 @@
 #include "gpu/log_rate_limiter.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
+#include "gpu/ring_byte_stats.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
@@ -1356,6 +1357,8 @@ private:
     std::atomic<uint64_t> submissions_{0};  // written under submit_mutex_, read lock-free by stats()
     RingSpanGuard ring_span_guard_;         // under submit_mutex_
     uint64_t ring_span_logged_splits_ = 0;  // under submit_mutex_
+    ring_bytes::OpcodeCounters ring_op_bytes_;   // under submit_mutex_
+    ring_bytes::WindowReporter ring_bytes_window_;  // under submit_mutex_
     // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;
@@ -1449,6 +1452,7 @@ private:
         uint64_t offset = 0;
         uint64_t slot_capacity = 0;
         uint64_t last_hash = 0;
+        std::vector<uint64_t> block_hashes;  // of the last flush upload (gpu/storage_block_diff.h); empty: none
         StorageLru::Node lru_node;  // in storage_relocation_lru_ (bind present, home shape)
         uint64_t created_epoch = 0;      // relocation_evictions_ when this home took the range
         bool ever_uploaded = false;
@@ -1635,6 +1639,8 @@ private:
         uint32_t buffer_id = 0;      // the entry's home (fixed for an entry with this created_epoch)
         uint64_t offset = 0;
         size_t packets_begin = 0, packets_end = 0;  // its WriteBuffer packets in the flush encoder
+        std::vector<uint64_t> prev_blocks, blocks;  // the entry's block hashes / those of the bytes hashed
+        uint64_t upload_bytes = 0;                  // data bytes encoded (changed blocks only)
         // Filled when applied.
         bool upload = false;
     };

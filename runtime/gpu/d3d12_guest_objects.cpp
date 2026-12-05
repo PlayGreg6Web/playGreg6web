@@ -587,6 +587,7 @@ void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
     if (n == 0) {
         return;
     }
+    ring_op_bytes_.note_stream(bytes, n);
     if (bind_group_trace::enabled()) [[unlikely]] {
         bind_group_trace::note_sink({bytes, n}, [this](uint32_t id) { return deferred_device_objects_.count(id) != 0; });
     }
@@ -1635,6 +1636,14 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
         frame_open_ = false;
         const uint64_t presented = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
         va_watch::set_frame(presented);
+        ring_bytes::on_present(presented);
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch());
+        if (std::string line = ring_bytes_window_.on_present(presented, static_cast<uint64_t>(now_ms.count()),
+                                                             ring_op_bytes_);
+            !line.empty()) {
+            os::log(line);
+        }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();
         if ((rs.splits != 0 && ring_span_logged_splits_ == 0) ||

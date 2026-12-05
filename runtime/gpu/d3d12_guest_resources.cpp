@@ -5,6 +5,7 @@
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/small_texture_pool.h"
+#include "gpu/storage_block_diff.h"
 #include "gpu/texture_budget.h"
 #include "gpu/xbox_embedded_native.h"
 
@@ -3739,6 +3740,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             job.marks_vouch = marks_vouch;
             job.ever_uploaded = r.ever_uploaded;
             job.last_hash = r.last_hash;
+            job.prev_blocks = r.block_hashes;
             job.tracked_written = false;
             job.buffer_id = r.buffer_id;
             job.offset = r.offset;
@@ -3838,6 +3840,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             count_work(Work::BufferUploads);
             note_upload(write_len);
             r.last_hash = hash;
+            r.block_hashes.clear();  // whole range written: the next changed-block upload starts over
             r.ever_uploaded = true;
             uploaded = true;
             reindex();
@@ -3883,20 +3886,16 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 // A changed range is encoded straight from the bytes it was hashed from (one copy, while
                 // they are still in cache) to the home taken under the lock; the packets of an entry found
                 // stale when applying are patched to Nops below.
+                // Only the blocks that changed since the entry's last upload (all of them after none).
                 const auto encode_job = [&](StorageHashJob& job, const uint8_t* src) {
-                    const uint64_t write_len = align_up(job.size, 4u);
                     job.packets_begin = encoder.size();
-                    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-                        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-                        const uint8_t* chunk = src + off;
-                        if (off + n > job.size) {  // the last chunk, padded to 4 with zeros
-                            flush_bytes_scratch_.assign(static_cast<size_t>(n), 0);
-                            std::memcpy(flush_bytes_scratch_.data(), src + off, static_cast<size_t>(job.size - off));
-                            chunk = flush_bytes_scratch_.data();
-                        }
-                        encoder.write_buffer(job.buffer_id, static_cast<uint32_t>(job.offset + off), chunk,
-                                             static_cast<uint32_t>(n));
+                    storage_block_diff::hash_blocks(src, job.size, &job.blocks);
+                    if (!job.ever_uploaded) {
+                        job.prev_blocks.clear();
                     }
+                    job.upload_bytes = storage_block_diff::encode_changed(encoder, job.buffer_id, job.offset, src,
+                                                                          job.size, job.prev_blocks, job.blocks,
+                                                                          kMaxWriteChunk);
                     job.packets_end = encoder.size();
                 };
                 const auto hash_job = [&](StorageHashJob& job, const uint8_t* host) {
@@ -4010,6 +4009,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     }
                     if (job.changed) {
                         r.last_hash = job.hash;
+                        r.block_hashes.swap(job.blocks);
                         r.ever_uploaded = true;
                         job.upload = true;
                     }
@@ -4041,7 +4041,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         StorageHashJob& job = flush_storage_jobs_[i];
         if (job.upload) {
             count_work(Work::BufferUploads);
-            note_upload(align_up(job.size, 4u));
+            note_upload(job.upload_bytes);
         }
     }
     // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.

@@ -292,7 +292,8 @@ void CommandEncoder::write_texture(
     uint32_t bytes_per_row,
     uint32_t rows_per_image,
     const void* data,
-    uint32_t data_len) {
+    uint32_t data_len,
+    const std::source_location& loc) {
     const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
     if (actual_len > kMaxWriteTextureDataBytes && bytes_per_row != 0 && rows_per_image != 0) {
         const auto* src = static_cast<const uint8_t*>(data);
@@ -309,7 +310,7 @@ void CommandEncoder::write_texture(
                 const uint32_t n = std::min(step, depth_or_layers - z);
                 const auto len = static_cast<uint32_t>(std::min<size_t>(actual_len - off, size_t{n} * image_bytes));
                 write_texture(texture_id, mip_level, origin_x, origin_y, origin_z + z, width, height, n, bytes_per_row,
-                              rows_per_image, src + off, len);
+                              rows_per_image, src + off, len, loc);
             }
             return;
         }
@@ -325,11 +326,13 @@ void CommandEncoder::write_texture(
                 const uint32_t n = std::min(step, rows_per_image - r);
                 const auto len = static_cast<uint32_t>(std::min<size_t>(actual_len - off, size_t{n} * bytes_per_row));
                 write_texture(texture_id, mip_level, origin_x, origin_y + r * block_h, origin_z, width, n * block_h, 1u,
-                              bytes_per_row, n, src + off, len);
+                              bytes_per_row, n, src + off, len, loc);
             }
             return;
         }
     }
+    ring_bytes::note_site(loc, static_cast<uint16_t>(GpuOpcode::WriteTexture), texture_id,
+                          uint64_t{mip_level} << 48 | uint64_t{origin_z} << 24 | origin_y, data, actual_len);
     const GpuWriteTexturePayload payload{
         texture_id,
         mip_level,

@@ -5,10 +5,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <source_location>
 #include <string_view>
 #include <type_traits>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/ring_byte_stats.h"
 #include "gpu/ring_oversize.h"
 
 namespace playgta6::gpu {
@@ -54,8 +56,10 @@ public:
         const GpuCreateBufferPayload payload{id, usage_flags, byte_size};
         write_pod_packet(GpuOpcode::CreateBuffer, payload);
     }
-    void write_buffer(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len) {
+    void write_buffer(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len,
+                      const std::source_location& loc = std::source_location::current()) {
         const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
+        ring_bytes::note_site(loc, static_cast<uint16_t>(GpuOpcode::WriteBuffer), id, dst_offset, data, actual_len);
         const GpuWriteBufferPayload payload{id, dst_offset, actual_len, 0u};
         emit_pod_with_tail(GpuOpcode::WriteBuffer, payload, data, actual_len);
     }
@@ -115,7 +119,8 @@ public:
         uint32_t bytes_per_row,
         uint32_t rows_per_image,
         const void* data,
-        uint32_t data_len);
+        uint32_t data_len,
+        const std::source_location& loc = std::source_location::current());
     void create_sampler(
         uint32_t id,
         GpuAddressMode address_u = GpuAddressMode::ClampToEdge,

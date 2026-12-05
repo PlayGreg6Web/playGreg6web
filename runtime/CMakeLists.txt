@@ -96,7 +96,9 @@ add_library(playgta6_core STATIC
     gpu/bind_group_budget.cpp
     gpu/bind_group_create_log.cpp
     gpu/bind_group_trace.cpp
+    gpu/ring_byte_stats.cpp
     gpu/ring_oversize.cpp
+    gpu/storage_block_diff.cpp
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
@@ -669,6 +671,12 @@ else()
     add_executable(test_present_pacing ../tests/test_present_pacing.cpp)
     target_link_libraries(test_present_pacing PRIVATE playgta6_core)
     add_test(NAME playgta6_present_pacing_tests COMMAND test_present_pacing)
+    add_executable(test_storage_block_diff ../tests/test_storage_block_diff.cpp)
+    target_link_libraries(test_storage_block_diff PRIVATE playgta6_core)
+    add_test(NAME playgta6_storage_block_diff_tests COMMAND test_storage_block_diff)
+    add_executable(test_ring_byte_stats ../tests/test_ring_byte_stats.cpp)
+    target_link_libraries(test_ring_byte_stats PRIVATE playgta6_core)
+    add_test(NAME playgta6_ring_byte_stats_tests COMMAND test_ring_byte_stats)
     add_executable(test_ring_span_guard ../tests/test_ring_span_guard.cpp)
     target_include_directories(test_ring_span_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME playgta6_ring_span_guard_tests COMMAND test_ring_span_guard)
