@@ -266,6 +266,7 @@ impl IrEmitter {
             }
         }
         if self.vsharp_fetch_insts.contains(&inst_idx) {
+            self.translate_smem_dyn_fetch(op, sdata, soffset, byte_offset);
             return true;
         }
         if let Some(dwords) = self.rodata_smem_const_loads.get(&inst_idx).cloned() {
@@ -348,6 +349,9 @@ impl IrEmitter {
             .get(&inst_idx)
             .copied()
             .unwrap_or(CbvKey::raw(sbase));
+        if self.translate_smem_dyn(op, sdata, sbase, soffset, byte_offset, cbv_key, count) {
+            return true;
+        }
         let has_dynamic_offset = soffset <= 105 || soffset == 124;
         let cb_target = if has_dynamic_offset
             && let Some(&buf_global) = self.cb_dynamic_storage_globals.get(&cbv_key)
@@ -1843,6 +1847,18 @@ impl IrEmitter {
         } else {
             None
         };
+        if rodata_pool.is_none() && !is_mtbuf {
+            let key = self
+                .inst_storage_buf_keys
+                .get(&inst_idx)
+                .copied()
+                .unwrap_or(ResourceKey::RawSlot(srsrc));
+            if self.translate_storage_buf_load_dyn(
+                key, buf_op, byte_offset, offen, idxen, vaddr, vdata, srsrc, soffset,
+            ) {
+                return true;
+            }
+        }
         let (two_way_dispatch, bounded_dispatch, buf_global) = if let Some((pool_global, _)) =
             rodata_pool
         {

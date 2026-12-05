@@ -1015,6 +1015,7 @@ pub(super) fn translate_manifest_stage(
         wave_emul_mode: options.translate.wave_emul_mode,
         strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
         expand_rect_list: options.translate.expand_rect_list || expand_rect_list,
+        dyn_heap: options.translate.dyn_heap,
         ps_mrt_types,
         tex_component_types: options.translate.tex_component_types.clone(),
         tex_component_types_by_source: options.translate.tex_component_types_by_source.clone(),

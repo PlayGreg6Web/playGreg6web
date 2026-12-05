@@ -767,6 +767,11 @@ pub(super) const BASELINE_WEBGPU_CAPABILITIES: Capabilities = Capabilities::SHAD
 /// and rewrite `pg6_load32_stub(` call sites to `pg6_load32(`.
 pub(super) fn strip_rt_prelude_stubs(wgsl: &str) -> String {
     const STUB_PREFIXES: &[&str] = &["fn pg6_load32_stub(", "fn pg6_bvh_intersect("];
+    strip_stub_definitions(wgsl, STUB_PREFIXES).replace("pg6_load32_stub(", "pg6_load32(")
+}
+
+/// Remove module-scope `fn` definitions starting with one of `stub_prefixes` (comments kept).
+pub(super) fn strip_stub_definitions(wgsl: &str, stub_prefixes: &[&str]) -> String {
     let bytes = wgsl.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -810,7 +815,7 @@ pub(super) fn strip_rt_prelude_stubs(wgsl: &str) -> String {
         if brace_depth == 0
             && (i == 0
                 || matches!(bytes[i - 1], b'\n' | b'\r' | b' ' | b'\t'))
-            && STUB_PREFIXES.iter().any(|p| wgsl[i..].starts_with(p))
+            && stub_prefixes.iter().any(|p| wgsl[i..].starts_with(p))
         {
             let mut j = i;
             while j < len && bytes[j] != b'{' {
@@ -844,7 +849,7 @@ pub(super) fn strip_rt_prelude_stubs(wgsl: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out.replace("pg6_load32_stub(", "pg6_load32(")
+    out
 }
 
 /// Translate a raw little-endian AMD RDNA2 (GFX10.3 / Scarlett) shader binary into
@@ -858,12 +863,22 @@ pub fn translate_rdna2_to_wgsl(
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
+    let dyn_plan = if options.dyn_heap {
+        super::dyn_heap::plan_dyn_heap(&plan)
+    } else {
+        None
+    };
+    if dyn_plan.is_some() {
+        let active = &instructions[..plan.active_inst_count];
+        super::dyn_heap::reserve_dyn_sgprs(&mut plan, active);
+    }
     let active = &instructions[..plan.active_inst_count];
     let cfg = ControlFlowGraph::from_instructions(active);
     let dynamic_rodata_plan =
         super::rodata_pool::prepare_dynamic_rodata_const_luts(bytes, active, &cfg, &mut plan);
 
     let mut emitter = IrEmitter::new(&plan);
+    emitter.dyn_heap = dyn_plan;
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
     let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
     let has_branch = active.iter().any(|inst| {
@@ -883,6 +898,7 @@ pub fn translate_rdna2_to_wgsl(
     }
 
     let entry_point = plan.entry_point.clone();
+    let dyn_plan = emitter.dyn_heap.take();
     let (
         mut module,
         translated_op_count,
@@ -954,6 +970,14 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.cbv_merged_into_storage += cbv_merged_into_storage;
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
+    let dyn_heap = dyn_plan.as_ref().and_then(|d| d.stage_block());
+    if dyn_heap.is_some() {
+        if !super::dyn_heap::fits_limits(&bindings, limits) {
+            let fallback = Rdna2TranslateOptions { dyn_heap: false, ..options.clone() };
+            return translate_rdna2_to_wgsl(bytes, &fallback);
+        }
+        bindings.extend(super::dyn_heap::dyn_heap_bindings());
+    }
 
     // Naga does not enforce WGSL's barrier uniformity rule (Tint does, at pipeline creation).
     // Retry paired branch barrier hoisting in case `ir_opt` dead-branch folding unlocked a pair,
@@ -1025,6 +1049,11 @@ pub fn translate_rdna2_to_wgsl(
         strip_rt_prelude_stubs(&raw_wgsl_body)
     } else {
         raw_wgsl_body
+    };
+    let wgsl_body = if dyn_heap.is_some() {
+        super::dyn_heap::finish_dyn_heap_wgsl(&wgsl_body)
+    } else {
+        wgsl_body
     };
 
     // Prepend strictly sanitized WGSL header & graceful fallback opcode comments.
@@ -1399,6 +1428,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         rt_arena: plan.rt_arena,
         ro_pack,
         st_spill,
+        dyn_heap,
         rt_prelude_version: if plan.rt_arena {
             Some(RT_PRELUDE_VERSION)
         } else {
