@@ -15,6 +15,7 @@ bool CommandListBridge::emit_home_copies(bool in) {
     if (!range_of) {
         return false;
     }
+    ro_pack_reuse_.invalidate();  // home copies write guest buffers a packed ro_pack set may have read
     StateBridgeDevice::RoPackCopyPipeline copy_pass{};
     uint32_t params_ring = 0;
     ro_pack_pin_scratch_.clear();

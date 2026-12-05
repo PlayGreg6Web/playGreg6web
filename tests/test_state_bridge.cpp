@@ -9976,9 +9976,11 @@ void test_ro_pack_graphics_pass_split_and_indirect_draw() {
 
     list.Close();
 
+    // Draw 3 binds the same set as draw 2 with no write in between: it binds draw 2's slice again
+    // (ro_pack_reuse.h), so no copy and no pass split. ExecuteIndirect never reuses.
     CHECK(list.stats().ro_pack_dispatches == 4u);
-    CHECK(list.stats().ro_pack_copies == 4u);
-    CHECK(list.stats().ro_pack_zero_entries == 4u);
+    CHECK(list.stats().ro_pack_copies == 3u);
+    CHECK(list.stats().ro_pack_zero_entries == 3u);
 
     // Verify the strict WebGPU pass-scoping invariant across the ENTIRE stream:
     // NO SetComputePipeline / DispatchCompute ever occurs inside an open render pass!
@@ -10010,8 +10012,8 @@ void test_ro_pack_graphics_pass_split_and_indirect_draw() {
         }
     }
     CHECK(!in_render_pass);
-    CHECK(reopened_load_passes >= 4u);
-    CHECK(g3_binds_in_render_pass == 4u);
+    CHECK(reopened_load_passes == 3u);
+    CHECK(g3_binds_in_render_pass >= 3u);
 }
 
 // PR #2752 + #663: runtime side of procedural 6-vertex RECTLIST expansion.

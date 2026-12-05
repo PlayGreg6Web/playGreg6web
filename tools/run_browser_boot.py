@@ -492,6 +492,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "indirect_call_cache",
         "bind_group_trace",
         "dynamic_descriptors",
+        "ro_pack_reuse",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(

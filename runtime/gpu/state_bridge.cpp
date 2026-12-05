@@ -5048,6 +5048,7 @@ void CommandListBridge::drain_invalidations_locked() {
     if (!resources.empty() || !views.empty()) {
         invalidate_resources_locked(resources, views, &retired_bgs);
         ro_pack_resolve_cache_.clear(nullptr);
+        ro_pack_reuse_.invalidate();
         st_spill_resolve_cache_.clear(nullptr);
     }
     if (!budget_evictions.empty()) {
@@ -5341,6 +5342,8 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     dyn_list_serial_ = 0;
     rt_ranges_.clear();
     ro_pack_resolve_cache_.clear(nullptr);
+    ro_pack_reuse_.set_suspended(false);
+    ro_pack_reuse_.invalidate();
     st_spill_resolve_cache_.clear(nullptr);
     pending_st_spill_active_ = false;
     pending_st_spill_slice_ = {};
@@ -8124,6 +8127,8 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     device_.ensure_layout_emitted(layout, encoder_);
     const size_t entry_count = layout->ro_pack_entries.size();
     ro_pack_resolved_scratch_.assign(entry_count, ro_pack::ResolvedEntry{});
+    std::vector<ro_pack::EntryKey>& keys = ro_pack_reuse_.key_scratch();
+    keys.assign(entry_count, ro_pack::EntryKey{});
 
     auto map_entry = [&](size_t idx, const d3d::BindGroupEntry& e) -> ro_pack::ResolvedEntry {
         const GpuBindGroupLayoutEntry& le = layout->ro_pack_entries[idx].entry;
@@ -8134,6 +8139,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
             const std::span<const uint32_t> vals = root_args_.root_constants(bind_point, e.root_parameter_index);
             const uint32_t bytes =
                 align_up(std::max<uint32_t>(static_cast<uint32_t>(vals.size()) * 4u, 1u), kRootConstantAlignment);
+            keys[idx] = {ring_id, ro_pack::kKeyRootConstants, ro_pack::hash_words(vals), bytes};
             return ro_pack::ResolvedEntry{ring_id, dyn_off, bytes};
         }
         if (e.kind == d3d::BindResourceKind::Buffer) {
@@ -8156,6 +8162,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                     src_bytes = std::min<uint64_t>({room, block, kMaxUniformBindingSize});
                 } else {
                     src_bytes = std::min<uint64_t>(room, ro_pack::kDefaultMaxEntryBytes);
+                    keys[idx].flags = ro_pack::kKeyUnsized;
                 }
             } else {
                 src_bytes = e.size;
@@ -8248,6 +8255,28 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         }
     }
 
+    // #2419: an identical set packed earlier in this recording, with no GPU write since, binds its
+    // slice again (ro_pack_reuse.h): no header write, no copies, no render pass split.
+    for (size_t k = 0; k < entry_count; ++k) {
+        ro_pack::EntryKey& key = keys[k];
+        if ((key.flags & ro_pack::kKeyRootConstants) == 0) {
+            const ro_pack::ResolvedEntry& r = ro_pack_resolved_scratch_[k];
+            key = {r.buffer_id, r.buffer_id != 0 ? key.flags : 0u, r.src_byte_offset, r.src_byte_size};
+        }
+    }
+    ro_pack::Counters& reuse_stats = ro_pack::counters();
+    reuse_stats.prepares.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t pool_generation = device_.ro_pack_pool_stats().reset_generation;
+    if (ro_pack::Slice reused{}; ro_pack_reuse_.find(keys, pool_generation, &reused)) {
+        if (ro_pack::reuse_enabled()) {
+            reuse_stats.reused.fetch_add(1, std::memory_order_relaxed);
+            ++stats_.ro_pack_dispatches;
+            *out_slice = reused;
+            return true;
+        }
+        reuse_stats.reusable.fetch_add(1, std::memory_order_relaxed);
+    }
+
     ro_pack::build_pack_plan(ro_pack_resolved_scratch_, &ro_pack_plan_scratch_, ro_pack::kDefaultMaxEntryBytes,
                              device_.options().ro_pack_pool.max_slab_bytes);
     bool wrapped = false;
@@ -8260,6 +8289,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
 
     // WebGPU pass rule: header and entry copy compute passes MUST run strictly outside any open render pass.
     if (end_open_render_pass && render_pass_open_) {
+        reuse_stats.render_splits.fetch_add(1, std::memory_order_relaxed);
         clamp_batch_.close();
         tracker_.flush_pending_clears();
         tracker_.end_render_pass();
@@ -8286,11 +8316,31 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                           copy_bg, params_ring, op);
         ro_pack_pin_scratch_.push_back(op.src_buffer_id);
         ro_pack_pin_scratch_.push_back(copy_bg);
+        const ro_pack::EntryKey& key = keys[op.entry_index];
+        const uint64_t bytes = uint64_t{op.word_len} * 4u;
+        const size_t bucket = ro_pack::size_bucket(bytes);
+        reuse_stats.bytes.fetch_add(bytes, std::memory_order_relaxed);
+        reuse_stats.bucket_entries[bucket].fetch_add(1, std::memory_order_relaxed);
+        reuse_stats.bucket_bytes[bucket].fetch_add(bytes, std::memory_order_relaxed);
+        if ((key.flags & ro_pack::kKeyUnsized) != 0) {
+            reuse_stats.unsized.fetch_add(1, std::memory_order_relaxed);
+            reuse_stats.unsized_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+        if ((key.flags & ro_pack::kKeyRootConstants) != 0) {
+            reuse_stats.root_constant_entries.fetch_add(1, std::memory_order_relaxed);
+        } else if (ro_pack_reuse_.seen_before(key)) {
+            reuse_stats.recopies.fetch_add(1, std::memory_order_relaxed);
+            reuse_stats.recopy_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
     }
     compute_pipeline_bound_ = 0;
     compute_groups_.clear();
     compute_pass_valid_ = false;
     note_recorded_resources(ro_pack_pin_scratch_);
+    ro_pack_reuse_.remember(keys, pool_generation, slice);
+    reuse_stats.entries.fetch_add(ro_pack_plan_scratch_.non_zero_entries, std::memory_order_relaxed);
+    reuse_stats.copies.fetch_add(ro_pack_plan_scratch_.copies.size(), std::memory_order_relaxed);
+    reuse_stats.dup_entries.fetch_add(ro_pack_plan_scratch_.shared_entries, std::memory_order_relaxed);
 
     ++stats_.ro_pack_dispatches;
     stats_.ro_pack_copies += ro_pack_plan_scratch_.copies.size();
@@ -8662,6 +8712,17 @@ bool CommandListBridge::prepare_render_draw() {
         }
         note_recorded_resource(ro_pack_bg);
     }
+    if (graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && ro_pack_reuse_.any()) {
+        // A draw with writable storage buffers may write what a remembered set read (ro_pack_reuse.h).
+        for (const StateBridgeDevice::GroupLayoutRecord* g : graphics_pso_->layout_->groups) {
+            for (size_t i = 0; g != nullptr && ro_pack_reuse_.any() && i < g->entries.size(); ++i) {
+                if (g->entries[i].type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
+                    g->entries[i].binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage)) {
+                    ro_pack_reuse_.invalidate();
+                }
+            }
+        }
+    }
 
     bool ok = false;
     // Attempt 1 may find fragment storage bindings redirected to intermediates that the pass has not
@@ -8926,6 +8987,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         }
         has_ro_pack_slice = true;
     }
+    ro_pack_reuse_.invalidate();  // the dispatch may write any buffer a packed set read
     active_compute_shader_ = state->key_.cs_shader;
     if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->st_spill &&
         state->layout_->groups.size() > st_spill::kBindGroup) {
@@ -9539,6 +9601,12 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
 
 bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     last_indirect_skip_ = IndirectSkipReason::None;
+    // Root constants and writes come from GPU memory here: no ro_pack set reuse inside or across it.
+    struct ReuseSuspend {
+        ro_pack::SetCache& cache;
+        ~ReuseSuspend() { cache.set_suspended(false); }
+    } reuse_suspend{ro_pack_reuse_};
+    ro_pack_reuse_.set_suspended(true);
     if (!writable()) {
         last_indirect_skip_ = IndirectSkipReason::BridgeNotWritable;
         return false;
