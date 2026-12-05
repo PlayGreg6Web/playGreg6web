@@ -1529,6 +1529,7 @@ mod tests {
         let ro_pack = StageRoPack {
             group: RO_PACK_BIND_GROUP,
             binding: RO_PACK_BINDING,
+            direct: Vec::new(),
             entries: vec![RoPackEntry {
                 slot: 0,
                 kind: SidecarBindingKind::Uniform,
@@ -1687,6 +1688,7 @@ mod tests {
             Some(StageRoPack {
                 group: RO_PACK_BIND_GROUP,
                 binding: RO_PACK_BINDING,
+                direct: Vec::new(),
                 entries: Vec::new(),
             }),
             Some(StageStSpill {

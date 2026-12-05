@@ -849,15 +849,17 @@ fn s74_uniform_spillover_respects_storage_buffer_ceiling_of_16() {
         StageBindingLimits::webgpu_d3d12(),
     );
     assert_eq!(out.binding_pack.uniform_promoted_to_storage, 2);
-    assert_eq!(audit.counts.storage_buffers, 16);
+    // A compute stage packs all 16 RO-SBs; pg6_ro_pack + 15 direct alternates fill the 16 slots.
+    assert_eq!(audit.counts.storage_buffers, 1);
     assert_eq!(audit.counts.uniform_buffers, 12);
     assert!(audit.within_limits(), "ro_pack should compact remaining UB overflow cleanly: {audit:?}");
     let rp = out
         .ro_pack
         .as_ref()
-        .expect("ro_pack must compact the 13th UB + 1 RO-SB into @group(3) @binding(5)");
+        .expect("ro_pack must compact the 13th UB + the RO-SBs into @group(3) @binding(5)");
     assert_eq!((rp.group, rp.binding), (3, 5));
-    assert_eq!(rp.entries.len(), 2);
+    assert_eq!(rp.entries.len(), 17);
+    assert_eq!(rp.direct, (40..55).collect::<Vec<u32>>());
 }
 
 // ===========================================================================

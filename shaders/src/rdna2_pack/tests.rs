@@ -1259,6 +1259,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
     let ro_pack = StageRoPack {
         group: RO_PACK_BIND_GROUP,
         binding: RO_PACK_BINDING,
+        direct: Vec::new(),
         entries: vec![
             RoPackEntry {
                 slot: 0,
@@ -1413,6 +1414,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
                 ro_pack: Some(StageRoPack {
                     group: RO_PACK_BIND_GROUP,
                     binding: RO_PACK_BINDING,
+                    direct: Vec::new(),
                     entries: Vec::new(),
                 }),
                 st_spill: Some(StageStSpill {
