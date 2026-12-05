@@ -117,6 +117,7 @@ import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
+import pipeline_warm_list_file  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
 
@@ -2201,9 +2202,7 @@ def build_pipeline_warm_query(
             raise RunnerError("--pipeline-warm-url must be a same-origin path such as /shaders/pipeline-warm.pg6w")
         params.append(("pipelineWarmUrl", url))
     if export:
-        if not dump_pipelines:
-            raise RunnerError("--pipeline-warm-export needs --dump-pipelines (the list is POSTed to the dump endpoint)")
-        params.append(("pipelineWarmExport", "1"))
+        params.append(("pipelineWarmExport", "1"))  # the run enables the dump endpoint for it
     return params
 
 
@@ -6806,10 +6805,11 @@ def run_browser_session(
         or allow_dump_dir is not None
         or (isinstance(boot_options, Mapping) and bool(boot_options.get("dump_pipelines_dir")))
     )
+    warm_export = ("pipelineWarmExport", "1") in tuple(pipeline_warm_query)
     effective_dump_dir: Path | None = (
         allow_dump_dir
         if allow_dump_dir is not None
-        else (run_dir / DEFAULT_DUMP_SUBDIR_NAME if effective_dump_pipelines else None)
+        else (run_dir / DEFAULT_DUMP_SUBDIR_NAME if effective_dump_pipelines or warm_export else None)
     )
     # Never dispatch conflicting CDP Enter presses when a browser-side --input-script drives input
     # (interactive-yield presets like chrome-menu-flow-6 cancel on synthetic Enter events).
@@ -9448,7 +9448,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--pipeline-warm-export",
         action="store_true",
-        help="POST the browser pipeline warm list to <run>/pg6_dump/pipeline-warm.pg6w on each save (needs --dump-pipelines)",
+        help="POST the browser pipeline warm list to <run>/pg6_dump/pipeline-warm.pg6w on each save",
+    )
+    p.add_argument(
+        "--pipeline-warm-list",
+        type=Path,
+        metavar="PATH",
+        help="local warm list file (or dir: <dir>/<pack>.warm.pg6w): replayed when present, replaced by this run's "
+        "export afterwards (tools/pipeline_warm_list_file.py; holds pack WGSL, never commit)",
+    )
+    p.add_argument(
+        "--pipeline-warm-compute",
+        choices=("1", "only"),
+        help="?pipelineWarmCompute=: prewarm compute pipelines first with anti-hang pacing (only: no render)",
     )
     p.add_argument(
         "--no-pipeline-warm",
@@ -9713,6 +9725,8 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("shaderChurn", "1")]
     if args.shader_module_mb is not None:
         pipeline_warm_query = [*pipeline_warm_query, ("shaderModuleMb", str(args.shader_module_mb))]
+    if args.pipeline_warm_compute:
+        pipeline_warm_query = [*pipeline_warm_query, ("pipelineWarmCompute", args.pipeline_warm_compute)]
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
         report_to_log=bool(args.report_to_log),
@@ -10131,6 +10145,10 @@ def _run(
             cold_kwargs["cpu_profile"] = args.cpu_profile
         if args.chrome_trace:
             cold_kwargs["chrome_trace"] = args.chrome_trace
+        warm_list_path = None
+        if args.pipeline_warm_list and not args.smoke:
+            warm_list_path = pipeline_warm_list_file.resolve_list_path(args.pipeline_warm_list, shader_pack)
+            pipeline_warm_query = [*pipeline_warm_query, *pipeline_warm_list_file.stage(warm_list_path, boot_dir)]
         if pipeline_warm_query:
             cold_kwargs["pipeline_warm_query"] = pipeline_warm_query
         if args.visual_probe:
@@ -10138,6 +10156,9 @@ def _run(
         if args.compute_no_skip:
             cold_kwargs["compute_no_skip"] = True
         session = session_runner(**cold_kwargs)
+        if warm_list_path is not None:
+            n = pipeline_warm_list_file.collect(run_dir / DEFAULT_DUMP_SUBDIR_NAME, warm_list_path)
+            print(f"[pipeline-warm] list {'updated (' + str(n) + ' B)' if n else 'not exported'}", file=sys.stderr)
         if args.smoke:
             _classify_smoke_session(session)
         else:

@@ -1590,8 +1590,9 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
         for bad in ("http://x/y", "//evil/x", "/a/../b", "/a b"):
             with self.assertRaises(rbb.RunnerError):
                 rbb.build_pipeline_warm_query(url=bad)
+        self.assertEqual(rbb.build_pipeline_warm_query(export=True), [("pipelineWarmExport", "1")])
         with self.assertRaises(rbb.RunnerError):
-            rbb.build_pipeline_warm_query(export=True)
+            rbb.build_pipeline_warm_query(disabled=True, export=True)
         with self.assertRaises(rbb.RunnerError):
             rbb.build_pipeline_warm_query(disabled=True, url="/shaders/x.pg6w")
 

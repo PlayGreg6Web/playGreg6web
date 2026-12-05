@@ -1741,6 +1741,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (typeof msg.pipelineWarm === 'boolean') gpuInit.pipelineWarm = msg.pipelineWarm;
     if (typeof msg.pipelineWarmExport === 'boolean') gpuInit.pipelineWarmExport = msg.pipelineWarmExport;
     if (typeof msg.pipelineWarmUrl === 'string') gpuInit.pipelineWarmUrl = msg.pipelineWarmUrl;
+    if (msg.pipelineWarmCompute === true || msg.pipelineWarmCompute === 'only') gpuInit.pipelineWarmCompute = msg.pipelineWarmCompute;
     if (typeof msg.lazyPso === 'boolean' || typeof msg.lazyPso === 'number') gpuInit.lazyPso = msg.lazyPso;
     if (typeof msg.gpuBreadcrumbs === 'boolean' || typeof msg.gpuBreadcrumbs === 'number') gpuInit.gpuBreadcrumbs = msg.gpuBreadcrumbs;
     if (msg.visualProbeOptions && typeof msg.visualProbeOptions === 'object') gpuInit.visualProbeOptions = msg.visualProbeOptions;

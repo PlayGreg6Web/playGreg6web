@@ -18,6 +18,14 @@
 // hash; `age` counts the runs an entry went unused. The list holds WGSL from the local shader pack: it stays
 // in OPFS or local run directories and is never committed.
 //
+// Compute prewarm (opt-in, `?pipelineWarmCompute=1|only`): world load stalls on several hundred compute
+// pipelines while the menus leave the compile queue idle for minutes. In this mode loaded compute pipelines
+// are queued before render ones (`only` drops render), builds follow the browser compile gate's anti-hang
+// pacing (2 in flight, one mega shader at a time, a pause after each compile and a longer one after a slow
+// compile, one start per tick, 1 in flight while presents stall) and the shader modules prewarm keeps alive
+// stay under a byte budget (half the worker's shader-module budget, #3101): the oldest unused ones are
+// released, the compiled pipelines stay referenced.
+//
 // UMD: classic workers (importScripts -> globalThis.PlayGta6PipelineWarmList) and Node CommonJS.
 (function initPlayGta6PipelineWarmList(root) {
   const WARM_MAGIC = [0x50, 0x47, 0x36, 0x57]; // "PG6W"
@@ -45,6 +53,17 @@
     storeKey: 'default',
   });
   const HARD_MAX_IN_FLIGHT = 4;
+  // Compute mode pacing; mirrors compile_concurrency_gate.js browser defaults (speculative cap, yields, mega).
+  const COMPUTE_DEFAULTS = Object.freeze({
+    maxInFlight: 2,
+    maxMegaInFlight: 1,
+    megaModuleBytes: 256 * 1024,
+    interCompileYieldMs: 4,
+    slowCompileMs: 100,
+    slowCompileYieldMs: 96,
+    presentStallMs: 250,
+    sessionModuleBytes: 24 * 1024 * 1024,
+  });
   const OPFS_DIR = 'playgta6-pipeline-warm';
 
   const PIPELINE_METHODS = Object.freeze([
@@ -300,6 +319,18 @@
       } : null);
       this._clearTimeout = o.clearTimeout || (typeof clearTimeout === 'function' ? (t) => clearTimeout(t) : null);
       this._compress = o.compress !== false;
+      // Compute prewarm mode: null (off), 'first' (compute before render) or 'only' (no render prewarm).
+      this._computeMode = o.computeMode === 'only' ? 'only' : o.computeMode ? 'first' : null;
+      const cm = this._computeMode !== null;
+      if (cm && !(typeof o.maxInFlight === 'number')) this._maxInFlight = COMPUTE_DEFAULTS.maxInFlight;
+      this._maxMegaInFlight = cm ? COMPUTE_DEFAULTS.maxMegaInFlight : Infinity;
+      this._megaModuleBytes = num(o.megaModuleBytes, COMPUTE_DEFAULTS.megaModuleBytes);
+      this._interYieldMs = cm ? num(o.interCompileYieldMs, COMPUTE_DEFAULTS.interCompileYieldMs) : 0;
+      this._slowCompileMs = num(o.slowCompileMs, COMPUTE_DEFAULTS.slowCompileMs);
+      this._slowYieldMs = cm ? num(o.slowCompileYieldMs, COMPUTE_DEFAULTS.slowCompileYieldMs) : 0;
+      this._presentStallMs = num(o.presentStallMs, COMPUTE_DEFAULTS.presentStallMs);
+      this._getPresentCount = cm && typeof o.getPresentCount === 'function' ? o.getPresentCount : null;
+      this._sessionModuleBudget = cm ? num(o.sessionModuleBytes, COMPUTE_DEFAULTS.sessionModuleBytes) : Infinity;
 
       // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON.
       this._modules = new Map();
@@ -334,6 +365,11 @@
       this._lastLogMs = -Infinity;
       this._doneLogged = false;
       this._destroyed = false;
+      this._yieldUntilMs = -Infinity;
+      this._megaInFlight = 0;
+      this._sessionModuleBytes = 0;
+      this._lastPresentCount = -1;
+      this._lastPresentMs = 0;
 
       this.stats = {
         recorded: 0,
@@ -360,6 +396,14 @@
         savedBytes: 0,
         saveError: null,
         deviceAttaches: 0,
+        computeMode: this._computeMode,
+        computePrewarmed: 0,
+        renderPrewarmed: 0,
+        megaPrewarmStarted: 0,
+        slowCompiles: 0,
+        presentStallTicks: 0,
+        sessionModuleEvictions: 0,
+        renderSkipped: 0,
       };
     }
 
@@ -484,6 +528,8 @@
       this._orig = null;
       this._built.clear();
       this._session = null;
+      this._sessionModuleBytes = 0;
+      this._megaInFlight = 0;
       this._titlePending = 0;
     }
 
@@ -627,13 +673,7 @@
             this.stats.pausedMs += now - this._busySinceMs;
             this._busySinceMs = null;
           }
-          while (this._inFlight() < this._maxInFlight && this._queueHead < this._queue.length) {
-            const key = this._queue[this._queueHead];
-            this._queue[this._queueHead] = null;
-            this._queueHead += 1;
-            const entry = this._pipelines.get(key);
-            if (entry && entry.state === 'queued' && !entry.titleSeen) this._startBuild(key, entry);
-          }
+          this._startQueued(now);
         }
       } else if (!this._doneLogged && this._queue.length > 0) {
         this._doneLogged = true;
@@ -642,25 +682,108 @@
       this._schedule(this._pollMs);
     }
 
+    _startQueued(now) {
+      if (this._computeMode === null) {
+        while (this._inFlight() < this._maxInFlight && this._queueHead < this._queue.length) {
+          const key = this._queue[this._queueHead];
+          this._queue[this._queueHead] = null;
+          this._queueHead += 1;
+          const entry = this._pipelines.get(key);
+          if (entry && entry.state === 'queued' && !entry.titleSeen) this._startBuild(key, entry);
+        }
+        return;
+      }
+      // Compute mode: one start per tick, after the post-compile yield, 1 in flight while presents stall.
+      if (now < this._yieldUntilMs) return;
+      const limit = this._presentStalled(now) ? 1 : this._maxInFlight;
+      while (this._inFlight() < limit && this._queueHead < this._queue.length) {
+        const key = this._queue[this._queueHead];
+        const entry = this._pipelines.get(key);
+        if (!entry || entry.state !== 'queued' || entry.titleSeen) {
+          this._queue[this._queueHead] = null;
+          this._queueHead += 1;
+          continue;
+        }
+        if (entry.mega === undefined) entry.mega = this._isMega(entry.json);
+        if (entry.mega && this._megaInFlight >= this._maxMegaInFlight) return; // keep order; retry next tick
+        this._queue[this._queueHead] = null;
+        this._queueHead += 1;
+        this._startBuild(key, entry);
+        return;
+      }
+    }
+
+    // Presents have not advanced for presentStallMs (title loading, or a GPU thread busy with our modules).
+    _presentStalled(now) {
+      if (!this._getPresentCount) return false;
+      let count;
+      try {
+        count = Number(this._getPresentCount());
+      } catch (_) {
+        return false;
+      }
+      if (!Number.isFinite(count)) return false;
+      if (count !== this._lastPresentCount) {
+        this._lastPresentCount = count;
+        this._lastPresentMs = now;
+        return false;
+      }
+      if (now - this._lastPresentMs < this._presentStallMs) return false;
+      this.stats.presentStallTicks += 1;
+      return true;
+    }
+
+    _isMega(json) {
+      const refs = [];
+      collectRefs(json, refs);
+      for (let r = 0; r < refs.length; r += 2) {
+        if (refs[r] !== 'm') continue;
+        const code = this._modules.get(refs[r + 1]);
+        if (code !== undefined && code.length >= this._megaModuleBytes) return true;
+      }
+      return false;
+    }
+
+    // Release the oldest prewarm-held shader modules no in-flight build uses until under the budget.
+    // Compiled pipelines keep what they need; only the JS references (and Dawn's parsed AST) go.
+    _trimSessionModules() {
+      const mods = this._session && this._session.modules;
+      if (!mods || this._sessionModuleBytes <= this._sessionModuleBudget) return;
+      for (const [key, rec] of mods) {
+        if (this._sessionModuleBytes <= this._sessionModuleBudget) break;
+        if (rec.inUse > 0) continue;
+        mods.delete(key);
+        this._sessionModuleBytes -= rec.bytes;
+        this.stats.sessionModuleEvictions += 1;
+      }
+    }
+
     _inFlight() {
       return this.stats.prewarmStarted - this.stats.prewarmed - this.stats.prewarmFailed;
     }
 
     // Recreate the modules / layouts of `json` with the original (unrecorded) device methods.
-    _materialize(json) {
+    _materialize(json, used = null) {
       const dev = this._device;
       const orig = this._orig;
       const session = this._session;
       const make = (tag, key) => {
         if (tag === 'm') {
-          let mod = session.modules.get(key);
-          if (!mod) {
+          let rec = session.modules.get(key);
+          if (rec) {
+            session.modules.delete(key); // most recently used last
+          } else {
             const code = this._modules.get(key);
             if (code === undefined) throw new Error('module missing from list');
-            mod = orig.createShaderModule.call(dev, { code });
-            session.modules.set(key, mod);
+            rec = { mod: orig.createShaderModule.call(dev, { code }), bytes: code.length, inUse: 0 };
+            this._sessionModuleBytes += rec.bytes;
           }
-          return mod;
+          session.modules.set(key, rec);
+          if (used) {
+            rec.inUse += 1;
+            used.push(rec);
+          }
+          return rec.mod;
         }
         if (tag === 'b') {
           let bgl = session.bgls.get(key);
@@ -706,21 +829,39 @@
       }
       entry.state = 'inflight';
       this.stats.prewarmStarted += 1;
-      if (this.stats.firstPrewarmMs === null) this.stats.firstPrewarmMs = this._now();
+      const startMs = this._now();
+      if (this.stats.firstPrewarmMs === null) this.stats.firstPrewarmMs = startMs;
+      const mega = entry.mega === true;
+      if (mega) {
+        this._megaInFlight += 1;
+        this.stats.megaPrewarmStarted += 1;
+      }
+      const used = [];
       let desc = null;
       const scoped = typeof dev.pushErrorScope === 'function' && typeof dev.popErrorScope === 'function';
       if (scoped) dev.pushErrorScope('validation');
       try {
-        desc = this._materialize(entry.json);
+        desc = this._materialize(entry.json, used);
       } catch (_) {
         desc = null;
       }
       const scope = scoped ? Promise.resolve(dev.popErrorScope()).catch(() => null) : Promise.resolve(null);
       const finish = (pipeline) => {
+        const endMs = this._now();
+        if (mega) this._megaInFlight -= 1;
+        for (let i = 0; i < used.length; i += 1) used[i].inUse -= 1;
+        if (this._computeMode !== null) {
+          const slow = endMs - startMs >= this._slowCompileMs;
+          if (slow) this.stats.slowCompiles += 1;
+          this._yieldUntilMs = Math.max(this._yieldUntilMs, endMs + (slow ? this._slowYieldMs : this._interYieldMs));
+          if (this._session && this._device === dev) this._trimSessionModules();
+        }
         if (pipeline) {
           entry.state = 'built';
           this.stats.prewarmed += 1;
-          this.stats.lastPrewarmMs = this._now();
+          if (entry.kind === KIND_COMPUTE) this.stats.computePrewarmed += 1;
+          else this.stats.renderPrewarmed += 1;
+          this.stats.lastPrewarmMs = endMs;
           // Keep it alive until the title creates the same descriptor (not across a device change).
           if (!entry.titleSeen && this._device === dev) this._built.set(key, pipeline);
         } else {
@@ -802,14 +943,22 @@
           this._layouts.set(e.key, e.detail);
         }
       }
-      for (let i = 0; i < entries.length && queued < this._maxPipelines; i += 1) {
-        const e = entries[i];
-        if (e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) continue;
-        const existing = this._pipelines.get(e.key);
-        if (existing) continue;
-        this._pipelines.set(e.key, { kind: e.kind, json: e.detail, age: e.age, loaded: true, titleSeen: false, state: 'queued' });
-        this._queue.push(e.key);
-        queued += 1;
+      // Compute mode queues compute pipelines first (and, with 'only', render ones not at all).
+      const passes =
+        this._computeMode === null ? [-1] : this._computeMode === 'only' ? [KIND_COMPUTE] : [KIND_COMPUTE, KIND_RENDER];
+      for (let p = 0; p < passes.length; p += 1) {
+        for (let i = 0; i < entries.length && queued < this._maxPipelines; i += 1) {
+          const e = entries[i];
+          if (e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) continue;
+          if (passes[p] !== -1 && e.kind !== passes[p]) continue;
+          if (this._pipelines.has(e.key)) continue;
+          this._pipelines.set(e.key, { kind: e.kind, json: e.detail, age: e.age, loaded: true, titleSeen: false, state: 'queued' });
+          this._queue.push(e.key);
+          queued += 1;
+        }
+      }
+      if (this._computeMode === 'only') {
+        for (let i = 0; i < entries.length; i += 1) if (entries[i].kind === KIND_RENDER) this.stats.renderSkipped += 1;
       }
       this.stats.loaded += queued;
       return queued;
@@ -902,6 +1051,8 @@
         titlePending: this._titlePending,
         listModules: this._modules.size,
         listModuleBytes: this._moduleBytes,
+        sessionModules: this._session ? this._session.modules.size : 0,
+        sessionModuleBytes: this._sessionModuleBytes,
       };
     }
 
@@ -920,7 +1071,13 @@
           `queued=${s.queued} inFlight=${s.inFlight} hits=${s.hits} titleFirst=${s.titleFirst} raced=${s.raced} ` +
           `recorded=${s.recorded} unrecorded=${s.unrecordedAuto}/${s.unrecordedOther} ` +
           `titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
-          `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries}`
+          `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries}` +
+          (s.computeMode
+            ? ` compute{mode=${s.computeMode} compute=${s.computePrewarmed} render=${s.renderPrewarmed} ` +
+              `mega=${s.megaPrewarmStarted} slow=${s.slowCompiles} stallTicks=${s.presentStallTicks} ` +
+              `sessionMods=${s.sessionModules}/${Math.round(s.sessionModuleBytes / 1024)}KiB ` +
+              `evicted=${s.sessionModuleEvictions}}`
+            : '')
       );
     }
 
@@ -930,6 +1087,23 @@
       this._timer = null;
       this._detachDevice();
     }
+  }
+
+  // Half the worker's pack shader-module byte budget (shader_module_lru.js, ?shaderModuleMb=N).
+  function computeSessionModuleBytes(initPayload) {
+    let lru = root && root.PlayGta6ShaderModuleLru;
+    if (!lru && typeof require === 'function') {
+      try {
+        lru = require('./shader_module_lru.js');
+      } catch (_) {
+        lru = null;
+      }
+    }
+    if (lru && typeof lru.resolveWorkerWgslBudgetBytes === 'function') {
+      const bytes = lru.resolveWorkerWgslBudgetBytes(initPayload.shaderModuleMb);
+      if (Number.isFinite(bytes) && bytes > 0) return Math.floor(bytes / 2);
+    }
+    return COMPUTE_DEFAULTS.sessionModuleBytes;
   }
 
   // wgpu_worker.js glue (#2419): one warm list per worker, attached to the first device and
@@ -943,7 +1117,15 @@
           return;
         }
         if ((options && options.pipelineWarm === false) || initPayload.pipelineWarm === false) return;
+        const computeMode =
+          initPayload.pipelineWarmCompute === 'only' ? 'only' : initPayload.pipelineWarmCompute === true ? 'first' : null;
         warm = new PipelineWarmList({
+          computeMode,
+          sessionModuleBytes: computeSessionModuleBytes(initPayload),
+          getPresentCount: () => {
+            const processor = getProcessor();
+            return processor ? processor.presentCount : NaN;
+          },
           url: typeof initPayload.pipelineWarmUrl === 'string' ? initPayload.pipelineWarmUrl : null,
           exportUrl: initPayload.pipelineWarmExport === true ? '/__pg6_dump/pipeline-warm.pg6w' : null,
           isTitleBusy: () => {
@@ -974,6 +1156,7 @@
     KIND_BGL,
     KIND_LAYOUT,
     DEFAULTS,
+    COMPUTE_DEFAULTS,
     hashString,
     canonicalJson,
     encodeWarmList,

@@ -4,7 +4,7 @@
 - Serves `web/` at `/` and `--data` (default `local-data/`) at `/data/`.
 - Serves `GTA6_GAME_DIR` (when configured) at `/game/` for local game & splash assets.
 - Serves `local-data/shaders/` at `/shaders/` and `work/recomp_build/` at `/boot/`
-  (boot allowlisted to `.pgim`/`.json`/`.wasm`/`.js` only).
+  (boot allowlisted to `.pgim`/`.json`/`.wasm`/`.js`/`.pg6w` only).
 - Serves sanitized JSON readiness diagnostics at `/api/status` (including staged
   `/dist/*.wasm` side-module discovery).
 - Optionally enables `POST /__pg6_dump/<relpath>` (with `?append=1`) when started with
@@ -739,7 +739,7 @@ if __name__ in ("serve_local", "server.serve_local"):
 
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE | re.ASCII)
 
-BOOT_ALLOWED_SUFFIXES = (".pgim", ".json", ".wasm", ".js")
+BOOT_ALLOWED_SUFFIXES = (".pgim", ".json", ".wasm", ".js", ".pg6w")  # .pg6w: local pipeline warm list (#2419)
 DEFAULT_INTERSTAGE_CACHE_SIZE = 16  # Bounded LRU cache for dynamically extracted .interstage.json bytes
 INTERSTAGE_SIDECAR_SUFFIX = ".interstage.json"
 REFLECT_SIDECAR_SUFFIX = ".reflect.json"
