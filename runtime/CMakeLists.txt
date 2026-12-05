@@ -145,6 +145,7 @@ add_library(playgta6_core STATIC
     gpu/dyn_index_chain.cpp
     gpu/dyn_index_join.cpp
     gpu/ro_pack_bridge.cpp
+    gpu/ro_pack_cap.cpp
     gpu/st_spill_bridge.cpp
     gpu/uav_draw_target.cpp
     gpu/gpu_time.cpp
@@ -810,6 +811,9 @@ else()
     add_executable(test_ring_write_coalescer ../tests/test_ring_write_coalescer.cpp)
     target_link_libraries(test_ring_write_coalescer PRIVATE playgta6_core)
     add_test(NAME playgta6_ring_write_coalescer_tests COMMAND test_ring_write_coalescer)
+    add_executable(test_ro_pack_cap ../tests/test_ro_pack_cap.cpp)
+    target_link_libraries(test_ro_pack_cap PRIVATE playgta6_core)
+    add_test(NAME playgta6_ro_pack_cap_tests COMMAND test_ro_pack_cap)
     add_executable(test_ring_span_guard ../tests/test_ring_span_guard.cpp)
     target_include_directories(test_ring_span_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME playgta6_ring_span_guard_tests COMMAND test_ring_span_guard)

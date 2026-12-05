@@ -42,6 +42,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/frame_breakdown.h"
 #include "gpu/dyn_heap_bridge.h"
+#include "gpu/ro_pack_cap.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/indirect_writer_trace.h"
 #include "os/host_memory.h"
@@ -5050,6 +5051,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (const std::string_view ep = json_value(json, "eager_pso"); ep == "true" || ep == "false") {
         config.eager_pso = ep == "true";
     }
+    if (const std::string_view ru = json_value(json, "ro_pack_uncapped"); ru == "true" || ru == "false") {
+        config.ro_pack_uncapped = ru == "true";
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5567,6 +5571,8 @@ BootResult run_boot(const BootConfig& config) {
             dyn_options.arena_bytes = uint64_t{config.dynamic_descriptors_mb} << 20;
         }
         gpu::dyn_heap::configure(dyn_options);
+        const char* ru = std::getenv("PG6_RO_PACK_UNCAPPED");
+        gpu::ro_pack::set_uncapped(ru != nullptr ? std::strtoul(ru, nullptr, 10) != 0 : config.ro_pack_uncapped);
         // Texture / sampler index chains (#2419) follow the same switch; PG6_DYN_INDEX_CHAIN=0|1 overrides.
         gpu::dyn_index::Options chain_options;
         chain_options.enabled = dyn_options.enabled;
