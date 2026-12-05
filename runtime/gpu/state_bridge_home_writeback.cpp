@@ -49,10 +49,10 @@ bool CommandListBridge::emit_home_copies(bool in) {
             op.dst_buffer_id = in ? c.home_id : c.real_id;
             op.dst_byte_offset = in ? c.home_offset : c.real_offset;
             op.word_len = static_cast<uint32_t>(c.bytes / 4u);
-            const uint32_t params_off = allocate_ring(sizeof(ro_pack::CopyPassParams));
             const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id,
                                                                 op.dst_buffer_id, encoder_);
-            ro_pack::emit_copy_dispatch(encoder_, copy_pass.pipeline, copy_bg, params_ring, params_off, op);
+            copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
+                              copy_bg, params_ring, op);
             ro_pack_pin_scratch_.push_back(c.home_id);
             ro_pack_pin_scratch_.push_back(c.real_id);
             ro_pack_pin_scratch_.push_back(copy_bg);

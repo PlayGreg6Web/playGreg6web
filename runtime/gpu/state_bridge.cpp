@@ -5435,6 +5435,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
             upload.valid = false;
         }
     }
+    copy_params_.clear();
     ring_laps_ = {};
     diagnostics_ = 0;
     stats_ = BridgeStats{};
@@ -6090,6 +6091,7 @@ uint32_t CommandListBridge::allocate_ring(uint32_t bytes, bool* wrapped_out) {
                 upload.valid = false;
             }
         }
+        copy_params_.clear();
     }
     ring_laps_.add(lap);
     return offset;
@@ -8278,10 +8280,10 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     ro_pack_pin_scratch_.push_back(params_ring);
     ro_pack_pin_scratch_.push_back(hdr_copy_bg);
     for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
-        const uint32_t params_off = allocate_ring(sizeof(ro_pack::CopyPassParams));
         const uint32_t copy_bg =
             device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
-        ro_pack::emit_copy_dispatch(encoder_, copy_pass.pipeline, copy_bg, params_ring, params_off, op);
+        copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
+                          copy_bg, params_ring, op);
         ro_pack_pin_scratch_.push_back(op.src_buffer_id);
         ro_pack_pin_scratch_.push_back(copy_bg);
     }

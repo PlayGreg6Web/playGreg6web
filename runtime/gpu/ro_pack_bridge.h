@@ -232,13 +232,18 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
                                   std::span<const uint32_t> header_words,
                                   uint32_t min_zero_words);
 
+// The CopyPassParams emit_copy_dispatch uploads for `op`.
+CopyPassParams copy_pass_params(const CopyOp& op);
+
 // Emits one GPU-side entry copy using existing v2 opcodes (`WriteBuffer` params into `params_ring`,
-// `SetComputePipeline`, `SetBindGroup2` with dynamic offset, `DispatchCompute`).
+// `SetComputePipeline`, `SetBindGroup2` with dynamic offset, `DispatchCompute`). With `write_params`
+// false the WriteBuffer is left out: `params_ring_offset` already holds copy_pass_params(op).
 void emit_copy_dispatch(CommandEncoder& encoder,
                         uint32_t copy_pipeline_id,
                         uint32_t copy_bind_group_id,
                         uint32_t params_ring_id,
                         uint32_t params_ring_offset,
-                        const CopyOp& op);
+                        const CopyOp& op,
+                        bool write_params = true);
 
 }  // namespace playgta6::gpu::ro_pack

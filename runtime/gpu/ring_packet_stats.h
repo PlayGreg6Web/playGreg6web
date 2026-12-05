@@ -1,0 +1,108 @@
+#pragma once
+
+// Packet counts and packet redundancy at the GPU ring sink (#2419). The browser's WebGPU worker
+// pays per packet / per WebGPU call rather than per byte, so this walks every batch handed to the
+// ring and counts packets that a consumer could have done without:
+//   - state packets (SetPipeline, SetComputePipeline, SetBindGroup2, SetVertexBuffer, SetIndexBuffer,
+//     SetViewport, SetScissorRect, SetBlendConstant, SetStencilReference) whose payload repeats the
+//     last one of the same kind (same slot / group) inside one render pass or one compute run;
+//   - render passes with no draw, compute runs (dispatches between other packets) and the opcode
+//     that ended a compute run that another dispatch follows (a pass split forced by the stream);
+//   - CreateBindGroup2 with the same layout and entries as another create in the same present, and
+//     bind groups created and destroyed inside one present;
+//   - WriteBuffer packets that are small, or that directly follow a WriteBuffer to the same buffer
+//     (contiguous or not).
+// Device::present() logs one `[ring_packets]` line per `[ring_bytes]` window.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace playgta6::gpu::ring_packets {
+
+inline constexpr size_t kOpcodeSlots = 64;
+inline constexpr uint32_t kSmallWriteBytes = 256;
+
+struct Totals {
+    uint64_t presents = 0;
+    std::array<uint64_t, kOpcodeSlots> packets{};
+    // Repeated state, per opcode (index = opcode): same payload as the last one of its kind in scope.
+    std::array<uint64_t, kOpcodeSlots> repeated{};
+    // SetBindGroup2 repeats with no pipeline change since the repeated set.
+    uint64_t repeated_bind_same_pipeline = 0;
+    uint64_t render_passes = 0;
+    uint64_t empty_render_passes = 0;  // no draw between BeginRenderPass and EndRenderPass
+    uint64_t compute_runs = 0;
+    // Compute run ended by opcode N, and the next compute run started before any render pass.
+    std::array<uint64_t, kOpcodeSlots> compute_split_by{};
+    uint64_t bind_group_creates = 0;
+    uint64_t bind_group_dup_content = 0;      // same layout + entries as a create earlier this present
+    uint64_t bind_group_create_destroy = 0;   // created and destroyed in the same present
+    uint64_t bind_group_set_once = 0;         // destroyed in its present after exactly one set
+    uint64_t write_buffers = 0;
+    uint64_t write_buffer_small = 0;          // data <= kSmallWriteBytes
+    uint64_t write_buffer_same_dst_adjacent = 0;  // previous packet was a WriteBuffer to the same buffer
+    uint64_t write_buffer_contiguous = 0;     // ... ending where this one starts
+};
+
+// Not thread-safe: fed and read under the device's submit lock.
+class StreamStats {
+public:
+    StreamStats();
+    // Walks a stream of complete packets; a truncated tail is ignored.
+    void note_stream(const uint8_t* bytes, size_t n) noexcept;
+    const Totals& totals() const noexcept { return t_; }
+
+private:
+    struct Slot {
+        uint8_t len = 0xFF;  // 0xFF: nothing recorded in this scope
+        uint8_t bytes[63];
+    };
+    struct Created {
+        uint32_t sets = 0;
+    };
+
+    void note_packet(uint16_t op, const uint8_t* payload, uint32_t len) noexcept;
+    bool repeat(Slot& s, const uint8_t* payload, uint32_t len) noexcept;
+    void reset_scope() noexcept;
+    void end_compute_run(uint16_t op) noexcept;
+    void end_present() noexcept;
+
+    Totals t_;
+    bool in_render_pass_ = false;
+    bool pass_has_draw_ = false;
+    bool in_compute_run_ = false;
+    uint16_t pending_split_op_ = 0xFFFF;  // opcode that ended the last compute run (until a render pass)
+    bool pipeline_changed_[8] = {};       // per bind group index: a SetPipeline since its last set
+    Slot pipeline_;
+    Slot compute_pipeline_;
+    Slot viewport_;
+    Slot scissor_;
+    Slot blend_;
+    Slot stencil_;
+    Slot index_buffer_;
+    std::array<Slot, 8> vertex_buffers_;
+    std::array<Slot, 8> bind_groups_;
+    bool last_was_write_ = false;
+    uint32_t last_write_id_ = 0;
+    uint64_t last_write_end_ = 0;
+    std::unordered_map<uint32_t, Created> created_;  // bind groups created this present
+    std::unordered_set<uint64_t> contents_;          // bind group content hashes this present
+};
+
+// Builds the per-window `[ring_packets]` line from cumulative totals.
+class WindowReporter {
+public:
+    // Returns the line for the deltas since the previous call (the first call only arms it).
+    std::string report(uint64_t presents, const Totals& t);
+
+private:
+    bool armed_ = false;
+    uint64_t prev_presents_ = 0;
+    Totals prev_{};
+};
+
+}  // namespace playgta6::gpu::ring_packets

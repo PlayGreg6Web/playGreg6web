@@ -52,6 +52,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/bind_group_budget.h"
 #include "gpu/cmd_encoder.h"
+#include "gpu/copy_params_cache.h"
 #include "gpu/d3d12_xs.h"
 #include "gpu/depth_twin.h"
 #include "gpu/descriptor_heap.h"
@@ -1969,14 +1970,14 @@ private:
                           const d3d::BindGroupPlan* st_spill_plan,
                           st_spill::Slice* out_slice,
                           uint64_t shader_hash = 0);
-    // Runs cached post-dispatch dirty-bitmask scatter passes (and render-out fallbacks) for the
-    // currently staged `st_spill` dispatch.
+    // Runs the staged `st_spill` dispatch's cached post-dispatch scatter passes (and render-out fallbacks).
     void flush_st_spill();
     std::vector<std::pair<uint64_t, uint64_t>> rt_ranges_;
     d3d::BindGroupCache ro_pack_resolve_cache_;
     std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
     ro_pack::PackPlan ro_pack_plan_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;
+    CopyParamsCache copy_params_;  // copy dispatch params already in the ring this recording (#2419)
     // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings and arena refreshes of a dyn_heap
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
@@ -2395,8 +2396,7 @@ private:
         uint32_t offset = 0;
         bool valid = false;
     };
-    std::array<std::array<RootConstantOverride, d3d::kMaxRootParameters>, d3d::kBindPointCount>
-        root_override_{};
+    std::array<std::array<RootConstantOverride, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_override_{};
     // Root constants last uploaded per (bind point, parameter): values + ring offset.
     struct RootConstantUpload {
         static constexpr size_t kInlineValues = d3d::kMaxRootSignatureDwords;

@@ -90,6 +90,7 @@
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ring_byte_stats.h"
+#include "gpu/ring_packet_stats.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
@@ -1359,6 +1360,8 @@ private:
     uint64_t ring_span_logged_splits_ = 0;  // under submit_mutex_
     ring_bytes::OpcodeCounters ring_op_bytes_;   // under submit_mutex_
     ring_bytes::WindowReporter ring_bytes_window_;  // under submit_mutex_
+    ring_packets::StreamStats ring_packets_;          // under submit_mutex_
+    ring_packets::WindowReporter ring_packets_window_;  // under submit_mutex_
     // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;
