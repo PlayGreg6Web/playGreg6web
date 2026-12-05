@@ -376,8 +376,13 @@
   ]);
 
   // W100: bounded WebGPU device-loss recovery.
-  const MAX_DEVICE_RECOVERY_ATTEMPTS = 3;
+  const MAX_DEVICE_RECOVERY_ATTEMPTS = 5;
   const DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS = 1000;
+  // #2419: after a failed attempt, re-signal the loss on a timer (2, 4, 8, 16 s). A TDR
+  // (DXGI_ERROR_DEVICE_HUNG) leaves the removed D3D12 device in Chrome's GPU process for ~10-20 s, so
+  // the first attempt (same millisecond as the loss) fails, and nothing else signals the lost device.
+  const DEVICE_RECOVERY_RETRY_BASE_MS = 2000;
+  const DEVICE_RECOVERY_RETRY_MAX_MS = 16000;
   const DEVICE_LOST_ERROR_PATTERN =
     /valid external instance reference no longer exists|instance (?:was |has been |is )?(?:lost|destroyed|dropped)|device (?:is |was |has been )?(?:lost|destroyed)/i;
 
@@ -901,11 +906,14 @@
    *
    * @param {GPUAdapter} adapter
    */
-  async function requestNegotiatedDevice(adapter) {
+  async function requestNegotiatedDevice(adapter, extraFeatures = null) {
     if (!adapter || typeof adapter !== 'object' || typeof adapter.requestDevice !== 'function') {
       throw new Error('WebGPU adapter unavailable for requestDevice');
     }
-    const baseFeatures = selectSupportedAdapterFeatures(adapter);
+    // Opt-in diagnostics features (e.g. timestamp-query for gpu_pass_timestamps.js), when supported.
+    const baseFeatures = selectSupportedAdapterFeatures(adapter).concat(
+      (Array.isArray(extraFeatures) ? extraFeatures : []).filter((f) => adapter.features && adapter.features.has(f))
+    );
     const adapterHasSubgroups = adapterSupportsSubgroups(adapter);
     const requiredFeatures =
       adapterHasSubgroups && !baseFeatures.includes(SUBGROUPS_FEATURE_NAME)
@@ -1688,7 +1696,31 @@
         processor._deviceLost = false;
       } else {
         processor._deviceRecoveryFailedCount += 1;
+        this.scheduleDeviceRecoveryRetry(processor);
       }
+    }
+
+    /** Re-signals the loss after a backoff so the next attempt does not depend on later GPU errors. */
+    scheduleDeviceRecoveryRetry(processor) {
+      const base = Number.isFinite(processor._deviceRecoveryRetryBaseMs)
+        ? processor._deviceRecoveryRetryBaseMs
+        : DEVICE_RECOVERY_RETRY_BASE_MS;
+      if (processor._destroyed || !(base > 0) || typeof setTimeout !== 'function') {
+        return false;
+      }
+      const failures = Math.max(1, processor._deviceRecoveryFailedCount);
+      const delay = Math.min(base * 2 ** Math.min(failures - 1, 16), Math.max(base, DEVICE_RECOVERY_RETRY_MAX_MS));
+      const generation = processor._deviceGeneration;
+      const timer = setTimeout(() => {
+        if (processor._destroyed || !processor._deviceLost || processor._deviceGeneration !== generation) {
+          return;
+        }
+        processor._signalDeviceLost(processor._lastDeviceLostReason, 'recovery-retry');
+      }, delay);
+      if (timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      return true;
     }
 
     // -------------------------------------------------------------------------
@@ -3149,6 +3181,7 @@
     REPLAY_EXTENSION_OPCODES,
     MAX_DEVICE_RECOVERY_ATTEMPTS,
     DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS,
+    DEVICE_RECOVERY_RETRY_BASE_MS,
     DEVICE_LOST_ERROR_PATTERN,
     classifyGpuErrorType,
     normalizeValidationErrorType,
