@@ -83,6 +83,30 @@
     'PlayGta6PipelineDeferredStageWaiter',
     './pipeline_deferred_stage_waiter.js'
   );
+  const layoutDedupe = resolveSiblingModule(
+    'PlayGta6PipelineLayoutDedupe',
+    './pipeline_layout_dedupe.js'
+  );
+
+  // #2419 compute census (pipeline_layout_dedupe.js): shader identity by pack content when known.
+  function noteComputeCensus(handler, id, csId, layoutId) {
+    if (!layoutDedupe) return;
+    try {
+      const proc = handler.processor;
+      const entry = proc && proc.shaderModules ? proc.shaderModules.get(csId) || null : null;
+      const packHash =
+        entry &&
+        ((typeof entry.resolvedHash === 'string' && entry.resolvedHash) ||
+          (typeof entry.hashHex === 'string' && entry.hashHex) ||
+          (typeof entry.requestedHash === 'string' && entry.requestedHash));
+      const shaderKey = packHash
+        ? `P:${packHash}`
+        : encodeStageShaderDedupeKey(handler, proc, csId, null, null, 'compute');
+      layoutDedupe.noteComputeRequest(handler, id, shaderKey, handler._layoutFor(layoutId));
+    } catch (_) {
+      // Diagnostics only.
+    }
+  }
 
   function attachPatchedShaderMeta(mod, hash, code) {
     if (deferredStageWaiter && typeof deferredStageWaiter.attachPg6ShaderMeta === 'function') {
@@ -4333,6 +4357,7 @@
     const csId = hdr.csId;
     const layoutId = hdr.layoutId;
     const asyncCache = handler._asyncPipelineCacheFor('compute');
+    noteComputeCensus(handler, id, csId, layoutId);
 
     // Defer lazy pack compute shader compilation when AsyncPipelineCache is already at capacity
     // so queued compute pipelines never compile or pin hundreds of Tint ASTs up front (#2419, #663).

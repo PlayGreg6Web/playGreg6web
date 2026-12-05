@@ -700,6 +700,10 @@
       snapshot.asyncPipelineCompileStats = resolveAsyncPipelineCompileTelemetry(processor);
       // #2419 opt-in computeNoSkip counters (wgpu_pass_stream_ops.js _resolveComputePipelineNow).
       if (processor._computeNoSkipStats) snapshot.computeNoSkip = { ...processor._computeNoSkipStats };
+      // #2419 compute pipeline census and structural layout dedupe (pipeline_layout_dedupe.js).
+      if (processor._computePipelineCensus) {
+        snapshot.computeCensus = globalThis.PlayGta6PipelineLayoutDedupe?.snapshot(processor) ?? null;
+      }
       // W179: bounded, sanitized categorized missing-shader summary (null when unavailable).
       snapshot.missingShaderSummary = resolveMissingShaderSummaryTelemetry(
         processor,

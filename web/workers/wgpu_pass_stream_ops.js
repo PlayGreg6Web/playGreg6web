@@ -1013,6 +1013,9 @@
             const pipelineId = view.getUint32(payloadOffset, true);
             const cmd = processor._acquirePassCommand('setComputePipeline');
             cmd.pipelineId = pipelineId;
+            if (processor._computePipelineCensus && processor._computePipelineCensus.lastBound !== pipelineId) {
+              root.PlayGta6PipelineLayoutDedupe?.noteComputeBound(processor, pipelineId); // #2419 compute census
+            }
             if (
               !processor.computePipelines.has(pipelineId) &&
               processor.isAsyncPipelinePending(pipelineId) &&

@@ -707,6 +707,7 @@
       );
       try {
         logRangedStuckPipelines(processor, typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now());
+        root?.PlayGta6PipelineLayoutDedupe?.maybeLog(processor, (line) => processor._logDiagnostic('info', line)); // #2419 compute census
       } catch (_) {
         // Diagnostics must never interrupt shader resolution.
       }
