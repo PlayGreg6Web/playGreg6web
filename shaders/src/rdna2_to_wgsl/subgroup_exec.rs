@@ -140,7 +140,7 @@ impl IrEmitter {
     /// Mask a per-lane compare/carry condition with `exec_mask != 0u` under `Subgroups` so
     /// inactive lanes never set bits in `vcc` or SGPR ballot masks.
     pub(super) fn mask_cond_with_exec(&mut self, cond: Handle<Expression>) -> Handle<Expression> {
-        if !self.subgroups_active() || self.exec_local.is_none() {
+        if self.exec_local.is_none() || (!self.subgroups_active() && self.exec_known_one) {
             return cond;
         }
         if matches!(self.func.expressions[cond], Expression::Literal(Literal::Bool(false))) {

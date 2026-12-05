@@ -147,6 +147,10 @@ pub(super) struct IrEmitter {
     pub(super) scc_local: Option<Handle<LocalVariable>>,
     /// Single-lane `exec_mask: u32` (`1u` = this invocation's lane is active).
     pub(super) exec_local: Option<Handle<LocalVariable>>,
+    /// Flow-sensitive proof that `exec_mask` is guaranteed `1u` at the current lowering point.
+    /// Cleared whenever `exec_local` is written with a non-constant-1 value or at conservative
+    /// merge/loop points so vector writes/stores predicate on `exec_mask != 0u`.
+    pub(super) exec_known_one: bool,
     /// Scalar `m0: u32` register (`124`), used e.g. by `s_sendmsg(MSG_GS_ALLOC_REQ)`.
     pub(super) m0_local: Option<Handle<LocalVariable>>,
     /// `true` when the body is lowered through `rdna2_cfg` structured control flow.
@@ -177,6 +181,7 @@ pub(super) struct IrEmitter {
     pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
     pub(super) active_sdwa_src0: Option<SdwaOperand>,
     pub(super) active_sdwa_src1: Option<SdwaOperand>,
+    pub(super) active_dpp_src0_u32: Option<Handle<Expression>>,
     pub(super) vs_in_arg: Option<u32>,
     pub(super) vs_instance_index_arg: Option<u32>,
     /// Map from `(vb_slot, vertex buffer byte offset)` -> `(VsIn member_index, attr_components, scalar_kind)`.
@@ -1886,6 +1891,7 @@ impl IrEmitter {
             vcc_is_u32,
             scc_local,
             exec_local,
+            exec_known_one: true,
             m0_local,
             structured_cf: false,
             cf_depth: 0,
@@ -1907,6 +1913,7 @@ impl IrEmitter {
             frag_attr_f16_high_channels: plan.frag_attr_f16_high_channels.clone(),
             active_sdwa_src0: None,
             active_sdwa_src1: None,
+            active_dpp_src0_u32: None,
             vs_in_arg,
             vs_instance_index_arg,
             vs_attr_by_offset,
@@ -1922,6 +1929,14 @@ impl IrEmitter {
 
         emitter.emit_prologue();
         emitter
+    }
+
+    #[inline]
+    pub(super) fn flatten_subgroup_workgroup(&self) -> bool {
+        self.stage == ShaderStage::Compute
+            && self.mesh_output.is_none()
+            && self.subgroups_active()
+            && (self.workgroup_size[1] > 1 || self.workgroup_size[2] > 1)
     }
 
     pub(super) fn emit_prologue(&mut self) {
@@ -2228,19 +2243,76 @@ impl IrEmitter {
                 // Seed GFX10.3 compute/mesh thread ID VGPRs:
                 //   mesh:    v0 = local_invocation_index, v1 = local_id.y, v2 = local_id.z
                 //   compute: v0 = local_id.x, v1 = local_id.y, v2 = local_id.z
+                // When Naga requires a 1D flattened `@workgroup_size(X*Y*Z, 1, 1)` for
+                // `@builtin(subgroup_invocation_id)`, recover the exact native 2D/3D
+                // `(x, y, z)` coordinates from row-major `local_id.x` (`#2419`).
                 let local_id = self.raw_expr(Expression::FunctionArgument(0));
-                for c in 0..3u32 {
-                    let reg = c as u8;
-                    if self.vgpr_locals.contains_key(&reg) {
-                        let comp = if c == 0 && self.mesh_output.is_some() {
-                            self.raw_expr(Expression::FunctionArgument(3))
+                if self.flatten_subgroup_workgroup() {
+                    let [wx, wy, wz] = self.workgroup_size;
+                    let wx = wx.max(1);
+                    let wy = wy.max(1);
+                    let wz = wz.max(1);
+                    let flat = self.emit_expr(Expression::AccessIndex {
+                        base: local_id,
+                        index: 0,
+                    });
+                    let div_u32 = |s: &mut Self, val: Handle<Expression>, d: u32| -> Handle<Expression> {
+                        if d <= 1 {
+                            val
+                        } else if d.is_power_of_two() {
+                            let sh = s.lit_u32(d.trailing_zeros());
+                            s.emit_bin(BinaryOperator::ShiftRight, val, sh)
                         } else {
-                            self.emit_expr(Expression::AccessIndex {
-                                base: local_id,
-                                index: c,
-                            })
+                            let dl = s.lit_u32(d);
+                            s.emit_bin(BinaryOperator::Divide, val, dl)
+                        }
+                    };
+                    let rem_u32 = |s: &mut Self, val: Handle<Expression>, d: u32| -> Handle<Expression> {
+                        if d <= 1 {
+                            s.lit_u32(0)
+                        } else if d.is_power_of_two() {
+                            let mask = s.lit_u32(d - 1);
+                            s.emit_bin(BinaryOperator::And, val, mask)
+                        } else {
+                            let dl = s.lit_u32(d);
+                            s.emit_bin(BinaryOperator::Modulo, val, dl)
+                        }
+                    };
+                    if self.vgpr_locals.contains_key(&0) {
+                        let lx = rem_u32(self, flat, wx);
+                        self.store_vgpr_u32(0, lx);
+                    }
+                    if self.vgpr_locals.contains_key(&1) {
+                        let ly = if wy <= 1 {
+                            self.lit_u32(0)
+                        } else {
+                            let q = div_u32(self, flat, wx);
+                            if wz <= 1 { q } else { rem_u32(self, q, wy) }
                         };
-                        self.store_vgpr_u32(reg, comp);
+                        self.store_vgpr_u32(1, ly);
+                    }
+                    if self.vgpr_locals.contains_key(&2) {
+                        let lz = if wz <= 1 {
+                            self.lit_u32(0)
+                        } else {
+                            div_u32(self, flat, wx.saturating_mul(wy))
+                        };
+                        self.store_vgpr_u32(2, lz);
+                    }
+                } else {
+                    for c in 0..3u32 {
+                        let reg = c as u8;
+                        if self.vgpr_locals.contains_key(&reg) {
+                            let comp = if c == 0 && self.mesh_output.is_some() {
+                                self.raw_expr(Expression::FunctionArgument(3))
+                            } else {
+                                self.emit_expr(Expression::AccessIndex {
+                                    base: local_id,
+                                    index: c,
+                                })
+                            };
+                            self.store_vgpr_u32(reg, comp);
+                        }
                     }
                 }
                 // GFX10.3 NGG fast-launch Mesh shaders receive the linear workgroup ID packed in

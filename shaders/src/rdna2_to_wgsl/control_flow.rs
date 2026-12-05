@@ -13,6 +13,10 @@ use crate::rdna2_cfg::{
     STRUCTURED_LOOP_MAX_ITERATIONS, StructuredNode, Terminator, classify_exec_mask_op,
 };
 
+use super::dpp::is_dpp_src0;
+use super::exec_predication::{
+    dispatch_block_entry_exec_known_one, is_exec_masked_side_effect_inst,
+};
 use super::ir_state::IrEmitter;
 use super::isa_helpers::{ChoiceWrite, vopc_sdwab_sdst};
 use super::subgroup_exec::emit_dispatch_switch_body;
@@ -26,6 +30,16 @@ impl IrEmitter {
             self.record_unsupported(inst);
             return;
         }
+        if self.exec_may_be_zero() && is_exec_masked_side_effect_inst(inst) {
+            self.emit_exec_guarded_side_effect(|s| {
+                s.translate_instruction_inner(inst_idx, inst);
+            });
+            return;
+        }
+        self.translate_instruction_inner(inst_idx, inst);
+    }
+
+    fn translate_instruction_inner(&mut self, inst_idx: usize, inst: &Rdna2Instruction) {
 
         let exec_write = classify_exec_mask_op(inst);
         let handled = match &inst.detail {
@@ -105,6 +119,10 @@ impl IrEmitter {
                     && let Some(w1) = *literal
                 {
                     self.translate_vop1_sdwa(*op, *vdst, w1)
+                } else if is_dpp_src0(*src0)
+                    && let Some(w1) = *literal
+                {
+                    self.translate_vop1_dpp(*op, *vdst, *src0, w1)
                 } else {
                     self.translate_vop1(*op, *vdst, *src0, *literal, 0, false, false, false)
                 }
@@ -119,6 +137,10 @@ impl IrEmitter {
                     && let Some(w1) = *literal
                 {
                     self.translate_vopc_sdwa(*op, *vsrc1, w1)
+                } else if is_dpp_src0(*src0)
+                    && let Some(w1) = *literal
+                {
+                    self.translate_vopc_dpp(*op, *vsrc1, *src0, w1)
                 } else {
                     self.translate_vopc(
                         *op,
@@ -143,6 +165,10 @@ impl IrEmitter {
                     && let Some(w1) = *literal
                 {
                     self.translate_vop2_sdwa(*op, *vdst, *vsrc1, w1)
+                } else if is_dpp_src0(*src0)
+                    && let Some(w1) = *literal
+                {
+                    self.translate_vop2_dpp(*op, *vdst, *vsrc1, *src0, w1)
                 } else {
                     self.translate_vop2(
                         *op,
@@ -584,15 +610,31 @@ impl IrEmitter {
                 ..
             } => {
                 let condition = self.branch_condition(*cond);
+                let entry_known = self.exec_known_one;
+                let mut then_end = entry_known;
                 let accept = self.lower_nested(|s| {
+                    s.exec_known_one = match cond {
+                        BranchKind::Execnz => true,
+                        BranchKind::Execz => false,
+                        _ => entry_known,
+                    };
                     s.lower_structured_with_budget(then_branch, cfg, insts, shared_budget);
+                    then_end = s.exec_known_one || s.body_terminated();
                 });
+                let mut else_end = match cond {
+                    BranchKind::Execz => true,
+                    BranchKind::Execnz => false,
+                    _ => entry_known,
+                };
                 let reject = match else_branch {
                     Some(e) => self.lower_nested(|s| {
+                        s.exec_known_one = else_end;
                         s.lower_structured_with_budget(e, cfg, insts, shared_budget);
+                        else_end = s.exec_known_one || s.body_terminated();
                     }),
                     None => naga::Block::new(),
                 };
+                self.exec_known_one = then_end && else_end;
                 self.push_stmt(Statement::If {
                     condition,
                     accept,
@@ -609,9 +651,11 @@ impl IrEmitter {
                     g
                 };
                 let body = self.lower_nested(|s| {
+                    s.exec_known_one = false;
                     s.emit_iteration_guard(guard, STRUCTURED_LOOP_MAX_ITERATIONS);
                     s.lower_structured_with_budget(body, cfg, insts, shared_budget);
                 });
+                self.exec_known_one = false;
                 self.push_stmt(Statement::Loop {
                     body,
                     continuing: naga::Block::new(),
@@ -710,6 +754,7 @@ impl IrEmitter {
             None
         };
 
+        let entry_known_one = self.exec_known_one;
         let body = self.lower_nested(|s| {
             if let Some(budget) = shared_budget {
                 s.emit_iteration_guard(budget, STRUCTURED_LOOP_MAX_ITERATIONS);
@@ -728,6 +773,8 @@ impl IrEmitter {
                 };
                 let terminator = block.terminator;
                 let case_body = s.lower_nested(|s| {
+                    s.exec_known_one =
+                        dispatch_block_entry_exec_known_one(id, entry, entry_known_one, cfg);
                     s.lower_basic_block(id, cfg, insts);
                     if s.body_terminated() {
                         return;
@@ -779,6 +826,7 @@ impl IrEmitter {
             });
             emit_dispatch_switch_body(s, cur, exit, cases);
         });
+        self.exec_known_one = false;
         self.push_stmt(Statement::Loop {
             body,
             continuing: naga::Block::new(),
@@ -812,7 +860,18 @@ impl IrEmitter {
         let (naga_stage, workgroup_size) = match self.stage {
             ShaderStage::Vertex => (NagaStage::Vertex, [0, 0, 0]),
             ShaderStage::Fragment => (NagaStage::Fragment, [0, 0, 0]),
-            ShaderStage::Compute => (NagaStage::Compute, self.workgroup_size),
+            ShaderStage::Compute => {
+                let wg = if self.flatten_subgroup_workgroup() {
+                    let flat = self.workgroup_size[0]
+                        .max(1)
+                        .saturating_mul(self.workgroup_size[1].max(1))
+                        .saturating_mul(self.workgroup_size[2].max(1));
+                    [flat, 1, 1]
+                } else {
+                    self.workgroup_size
+                };
+                (NagaStage::Compute, wg)
+            }
         };
 
         self.module.entry_points.push(EntryPoint {

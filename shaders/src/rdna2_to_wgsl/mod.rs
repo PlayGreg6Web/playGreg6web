@@ -18,6 +18,8 @@ mod alu_scalar;
 mod alu_vector;
 mod compute_tgid;
 mod control_flow;
+mod dpp;
+mod exec_predication;
 mod frag_inputs;
 mod ir_helpers;
 mod ir_state;
@@ -41,6 +43,10 @@ mod wgsl_emit;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_dpp_legacy;
+#[cfg(test)]
+mod tests_exec_predication;
 #[cfg(test)]
 mod tests_mesh_v5;
 #[cfg(test)]

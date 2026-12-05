@@ -28,6 +28,7 @@ use super::rodata_pool::{RodataPoolPlan, RodataPoolSpec, extract_rodata_pool_dwo
 use super::scalar_root_constants::{
     detect_vs_uses_instance_index, infer_scalar_root_const_blocks_with_tex_dispatches,
 };
+use super::dpp::{dpp_src0_operand, is_dpp_src0};
 use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
 use super::types::*;
 use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
@@ -1078,6 +1079,10 @@ pub(super) fn plan_program(
                         && let Some(w1) = *literal
                     {
                         sdwa_src0_operand(w1)
+                    } else if is_dpp_src0(*src0)
+                        && let Some(w1) = *literal
+                    {
+                        dpp_src0_operand(w1)
                     } else {
                         *src0
                     };
@@ -1121,6 +1126,10 @@ pub(super) fn plan_program(
                     && let Some(w1) = *literal
                 {
                     (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else if is_dpp_src0(*src0)
+                    && let Some(w1) = *literal
+                {
+                    (dpp_src0_operand(w1), 256 + u16::from(*vsrc1))
                 } else {
                     (*src0, 256 + u16::from(*vsrc1))
                 };
@@ -1153,6 +1162,11 @@ pub(super) fn plan_program(
                     && let Some(w1) = *literal
                 {
                     (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else if is_dpp_src0(*src0)
+                    && !vop2_is_madk(*op)
+                    && let Some(w1) = *literal
+                {
+                    (dpp_src0_operand(w1), 256 + u16::from(*vsrc1))
                 } else {
                     (*src0, 256 + u16::from(*vsrc1))
                 };

@@ -2604,6 +2604,9 @@ impl IrEmitter {
             base: local_id,
             index: 0,
         });
+        if self.flatten_subgroup_workgroup() {
+            return lx;
+        }
         let [wg_x, wg_y, wg_z] = self.workgroup_size;
         let mut idx = lx;
         if wg_y > 1 {

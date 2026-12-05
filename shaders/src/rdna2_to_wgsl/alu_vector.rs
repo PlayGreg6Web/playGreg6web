@@ -1194,18 +1194,27 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
-            // v_fmac_legacy_f32 / v_fmac_f32: vdst = fma(src0, src1, vdst)
+            // v_fmac_legacy_f32 (0x06: 0 * Inf = 0 -> c) / v_fmac_f32 (0x2B): vdst = fma(src0, src1, vdst)
             0x06 | 0x2B => {
                 let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let c = self.load_vgpr_f32(vdst);
-                let res = self.emit_expr(Expression::Math {
+                let raw = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
                     arg1: Some(b),
                     arg2: Some(c),
                     arg3: None,
                 });
+                let res = if op == 0x06 {
+                    let zero = self.lit_f32(0.0);
+                    let a_zero = self.emit_bin(BinaryOperator::Equal, a, zero);
+                    let b_zero = self.emit_bin(BinaryOperator::Equal, b, zero);
+                    let either_zero = self.emit_bin(BinaryOperator::LogicalOr, a_zero, b_zero);
+                    self.emit_select(either_zero, c, raw)
+                } else {
+                    raw
+                };
                 let out = self.apply_float_out_mods(res, omod, clamp);
                 self.store_vgpr_f32(vdst, out);
                 true
@@ -1493,9 +1502,10 @@ impl IrEmitter {
             }
             // v_madmk_f32 (GFX10.1): vdst = src0 * K + src1 (unfused, mandatory K literal)
             // v_madak_f32 (GFX10.1): vdst = src0 * src1 + K (unfused, mandatory K literal)
+            // On GFX10, src0 == 0xFF legally reuses the mandatory trailing literal K.
             0x20 | 0x21 => {
-                let a = self.read_src_f32(src0, None, abs0, neg0);
-                let b = self.read_src_f32(src1, None, abs1, neg1);
+                let a = self.read_src_f32(src0, literal, abs0, neg0);
+                let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let k = self.lit_f32_from_bits(literal.unwrap_or(0));
                 let res = if op == 0x20 {
                     let prod = self.emit_bin(BinaryOperator::Multiply, a, k);
@@ -1555,11 +1565,11 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_fmamk_f32: vdst = fma(src0, K, src1)
+            // v_fmamk_f32: vdst = fma(src0, K, src1) (src0 == 0xFF reuses literal K)
             0x2C => {
-                let a = self.read_src_f32(src0, None, abs0, neg0);
+                let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let k = self.lit_f32_from_bits(literal.unwrap_or(0));
-                let c = self.read_src_f32(src1, None, abs1, neg1);
+                let c = self.read_src_f32(src1, literal, abs1, neg1);
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
@@ -1571,10 +1581,10 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
-            // v_fmaak_f32: vdst = fma(src0, src1, K)
+            // v_fmaak_f32: vdst = fma(src0, src1, K) (src0 == 0xFF reuses literal K)
             0x2D => {
-                let a = self.read_src_f32(src0, None, abs0, neg0);
-                let b = self.read_src_f32(src1, None, abs1, neg1);
+                let a = self.read_src_f32(src0, literal, abs0, neg0);
+                let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let k = self.lit_f32_from_bits(literal.unwrap_or(0));
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
@@ -1649,11 +1659,11 @@ impl IrEmitter {
                 self.store_vgpr_f16_lo(vdst, out);
                 true
             }
-            // v_fmamk_f16: vdst.lo = fma(src0.lo, K_f16, src1.lo)
+            // v_fmamk_f16: vdst.lo = fma(src0.lo, K_f16, src1.lo) (src0 == 0xFF reuses literal K)
             0x37 => {
-                let a = self.read_src_mixed_f16_or_f32(src0, None, true, false, abs0, neg0);
+                let a = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
                 let k = self.lit_f16_from_u32_lo(literal.unwrap_or(0));
-                let c = self.read_src_mixed_f16_or_f32(src1, None, true, false, abs1, neg1);
+                let c = self.read_src_mixed_f16_or_f32(src1, literal, true, false, abs1, neg1);
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
@@ -1665,10 +1675,10 @@ impl IrEmitter {
                 self.store_vgpr_f16_lo(vdst, out);
                 true
             }
-            // v_fmaak_f16: vdst.lo = fma(src0.lo, src1.lo, K_f16)
+            // v_fmaak_f16: vdst.lo = fma(src0.lo, src1.lo, K_f16) (src0 == 0xFF reuses literal K)
             0x38 => {
-                let a = self.read_src_mixed_f16_or_f32(src0, None, true, false, abs0, neg0);
-                let b = self.read_src_mixed_f16_or_f32(src1, None, true, false, abs1, neg1);
+                let a = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
+                let b = self.read_src_mixed_f16_or_f32(src1, literal, true, false, abs1, neg1);
                 let k = self.lit_f16_from_u32_lo(literal.unwrap_or(0));
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
@@ -1852,18 +1862,27 @@ impl IrEmitter {
         let neg2 = (neg & 4) != 0;
 
         match op {
-            // v_mad_legacy_f32 / v_mad_f32 / v_fma_f32
+            // v_mad_legacy_f32 (0x140: 0 * Inf = 0 -> c) / v_mad_f32 / v_fma_f32
             0x140 | 0x141 | 0x14B => {
                 let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let c = self.read_src_f32(src2, literal, abs2, neg2);
-                let res = self.emit_expr(Expression::Math {
+                let raw = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
                     arg1: Some(b),
                     arg2: Some(c),
                     arg3: None,
                 });
+                let res = if op == 0x140 {
+                    let zero = self.lit_f32(0.0);
+                    let a_zero = self.emit_bin(BinaryOperator::Equal, a, zero);
+                    let b_zero = self.emit_bin(BinaryOperator::Equal, b, zero);
+                    let either_zero = self.emit_bin(BinaryOperator::LogicalOr, a_zero, b_zero);
+                    self.emit_select(either_zero, c, raw)
+                } else {
+                    raw
+                };
                 let out = self.apply_float_out_mods(res, omod, clamp);
                 self.store_vgpr_f32(vdst, out);
                 true
