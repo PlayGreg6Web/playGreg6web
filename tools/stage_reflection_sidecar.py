@@ -105,6 +105,8 @@ RT_ARENA_BIND_MAX = 21
 RO_PACK_BIND_GROUP = 3
 RO_PACK_BINDING = 5
 RO_PACK_MAX_ENTRIES = 256
+RO_PACK_DIRECT_BINDING_BASE = 40  # ro_pack.direct alternates @group(3) @binding(40 + j)
+RO_PACK_MAX_DIRECT = 15
 ST_SPILL_BIND_GROUP = 3
 ST_SPILL_BINDING = 6
 ST_SPILL_MAX_ENTRIES = 256
@@ -785,7 +787,16 @@ def _normalize_ro_pack(
             rec["min_binding_size_bytes"] = min_size
         rec["source"] = source
         entries.append(rec)
-    return {"group": RO_PACK_BIND_GROUP, "binding": RO_PACK_BINDING, "entries": entries}, ""
+    out: dict[str, Any] = {"group": RO_PACK_BIND_GROUP, "binding": RO_PACK_BINDING, "entries": entries}
+    # Direct alternates @group(3) @binding(40 + j) (shaders/src/binding_pack_ro_direct.rs).
+    direct = raw_ro_pack.get("direct", [])
+    if not isinstance(direct, list) or len(direct) > min(RO_PACK_MAX_DIRECT, len(entries)):
+        return None, "malformed ro_pack"
+    if any(not _u32(b) or b != RO_PACK_DIRECT_BINDING_BASE + j for j, b in enumerate(direct)):
+        return None, "malformed ro_pack"
+    if direct:
+        out["direct"] = list(direct)
+    return out, ""
 
 
 def _normalize_st_spill(
