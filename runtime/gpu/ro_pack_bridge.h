@@ -98,6 +98,7 @@ struct PackPlan {
     uint64_t total_bytes = 0;            // total_words * 4 (16-byte aligned, >= 16)
     uint32_t non_zero_entries = 0;
     uint32_t zero_entries = 0;
+    uint32_t shared_entries = 0;         // slots pointing at an earlier slot's copy of the same range
 
     void clear() noexcept {
         header_words.clear();
@@ -108,11 +109,13 @@ struct PackPlan {
         total_bytes = 0;
         non_zero_entries = 0;
         zero_entries = 0;
+        shared_entries = 0;
     }
 };
 
 // Builds the header words and copy operations for `entries` into `*out` (preserving `*out` vector
-// capacities for zero-alloc hot paths).
+// capacities for zero-alloc hot paths). A slot whose range equals an earlier slot's shares its
+// header (offset, length) instead of a second copy.
 void build_pack_plan(std::span<const ResolvedEntry> entries,
                      PackPlan* out,
                      uint32_t max_entry_bytes = kDefaultMaxEntryBytes,
@@ -142,6 +145,8 @@ struct PoolStats {
     uint64_t frame_resets = 0;
     uint64_t live_slabs = 0;
     uint64_t live_bytes = 0;
+    // Bumped whenever a slab cursor went back or a slab was retired: an older slice may be overwritten.
+    uint64_t reset_generation = 0;
 };
 
 // Bounded ring/pool of GPU mega-buffers (`GpuBufferUsage::Storage | GpuBufferUsage::CopyDst`).

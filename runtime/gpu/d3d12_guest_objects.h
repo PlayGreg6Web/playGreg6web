@@ -91,6 +91,7 @@
 #include "gpu/pso_cache.h"
 #include "gpu/ring_byte_stats.h"
 #include "gpu/ring_packet_stats.h"
+#include "gpu/ro_pack_reuse.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"

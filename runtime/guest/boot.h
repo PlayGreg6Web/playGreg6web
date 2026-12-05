@@ -562,6 +562,8 @@ struct BootConfig {
     // does. `dynamic_descriptors_mb`: arena size (default 256, at most 512).
     bool dynamic_descriptors = false;
     uint32_t dynamic_descriptors_mb = 0;
+    // `ro_pack_reuse`: bind an identical packed ro_pack set again instead of re-copying (default on).
+    bool ro_pack_reuse = true;
     // O36: runtime switches mirroring the playgta6_boot harness flags (A/B runs of a browser
     // regression without a rebuild). All on by default, except the fence publish lag (#663): queue
     // fence values publish at issue unless it is on; its frames / cap apply only then.

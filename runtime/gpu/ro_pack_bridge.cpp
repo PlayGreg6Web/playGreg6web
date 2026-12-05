@@ -54,6 +54,22 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
             continue;
         }
 
+        const CopyOp* same = nullptr;
+        for (const CopyOp& prev : out->copies) {
+            if (prev.src_buffer_id == e.buffer_id && prev.src_byte_offset == aligned_src_off &&
+                prev.word_len == word_len) {
+                same = &prev;
+                break;
+            }
+        }
+        if (same != nullptr) {
+            out->header_words[static_cast<size_t>(k) * 2u + 0u] = same->word_offset;
+            out->header_words[static_cast<size_t>(k) * 2u + 1u] = word_len;
+            ++out->non_zero_entries;
+            ++out->shared_entries;
+            continue;
+        }
+
         const uint32_t word_offset = cursor_word;
         out->header_words[static_cast<size_t>(k) * 2u + 0u] = word_offset;
         out->header_words[static_cast<size_t>(k) * 2u + 1u] = word_len;
@@ -274,6 +290,7 @@ PoolStats MegaBufferPool::stats() const noexcept {
     s.frame_resets = frame_resets_;
     s.live_slabs = slabs_.size();
     s.live_bytes = total_bytes_;
+    s.reset_generation = pool_wraps_ + frame_resets_ + buffers_retired_;
     return s;
 }
 

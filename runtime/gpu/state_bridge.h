@@ -64,7 +64,7 @@
 #include "gpu/recorded_resource_counts.h"
 #include "gpu/ring_span_guard.h"
 #include "gpu/dyn_heap_bridge.h"
-#include "gpu/ro_pack_bridge.h"
+#include "gpu/ro_pack_reuse.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
@@ -1978,8 +1978,8 @@ private:
     ro_pack::PackPlan ro_pack_plan_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;
     CopyParamsCache copy_params_;  // copy dispatch params already in the ring this recording (#2419)
-    // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings and arena refreshes of a dyn_heap
-    // dispatch, and this list's serial (taken on its first such dispatch after Reset).
+    ro_pack::SetCache ro_pack_reuse_;  // packed ro_pack sets this recording can bind again (ro_pack_reuse.h)
+    // dyn_heap (dyn_heap_bridge.h): a dispatch's bindings and arena refreshes; list serial set on first use.
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
     void note_dyn_heap_writes();
     // #2419: copies between the real ranges and the storage homes the bound compute groups write
