@@ -17,6 +17,7 @@ struct AtomicTotals {
     std::atomic<uint64_t> dispatches{0};
     std::atomic<uint64_t> merged{0};
     std::atomic<uint64_t> overlap_splits{0};
+    std::atomic<uint64_t> size_splits{0};
     std::atomic<uint64_t> params_writes{0};
     std::atomic<uint64_t> params_reused{0};
     std::atomic<uint64_t> mixed_kind_flushes{0};
@@ -68,6 +69,7 @@ Totals totals() noexcept {
     t.dispatches = get(a.dispatches);
     t.merged = get(a.merged);
     t.overlap_splits = get(a.overlap_splits);
+    t.size_splits = get(a.size_splits);
     t.params_writes = get(a.params_writes);
     t.params_reused = get(a.params_reused);
     t.mixed_kind_flushes = get(a.mixed_kind_flushes);
@@ -87,6 +89,7 @@ void reset_totals_for_test() noexcept {
     a.dispatches = 0;
     a.merged = 0;
     a.overlap_splits = 0;
+    a.size_splits = 0;
     a.params_writes = 0;
     a.params_reused = 0;
     a.mixed_kind_flushes = 0;
@@ -118,13 +121,14 @@ std::string WindowReporter::report(uint64_t presents, const Totals& t) {
     }
     std::snprintf(buf, sizeof(buf),
                   "), %.0f dispatches, %.0f flushes (1: %.0f, 2-3: %.0f, 4-7: %.0f, 8+: %.0f), merged %.0f, "
-                  "overlap splits %.1f, params writes %.0f, reused %.0f, mixed-kind flushes %.0f",
+                  "overlap splits %.1f, size splits %.0f, params writes %.0f, reused %.0f, mixed-kind flushes %.0f",
                   per(t.dispatches, prev_.dispatches), per(t.flushes, prev_.flushes),
                   per(t.flushes_by_size[0], prev_.flushes_by_size[0]),
                   per(t.flushes_by_size[1], prev_.flushes_by_size[1]),
                   per(t.flushes_by_size[2], prev_.flushes_by_size[2]),
                   per(t.flushes_by_size[3], prev_.flushes_by_size[3]), per(t.merged, prev_.merged),
-                  per(t.overlap_splits, prev_.overlap_splits), per(t.params_writes, prev_.params_writes),
+                  per(t.overlap_splits, prev_.overlap_splits), per(t.size_splits, prev_.size_splits),
+                  per(t.params_writes, prev_.params_writes),
                   per(t.params_reused, prev_.params_reused), per(t.mixed_kind_flushes, prev_.mixed_kind_flushes));
     line += buf;
     prev_presents_ = presents;
@@ -157,16 +161,19 @@ CopyBatch::Flush CopyBatch::plan() noexcept {
                     const ro_pack::CopyOp& q = pending_[k].op;
                     overlap = ranges_overlap(q.dst_byte_offset, q.word_len, p.op.dst_byte_offset, p.op.word_len);
                 }
-                if (!overlap) {
+                const uint64_t grid = uint64_t{std::max(r.groups, groups)} * (r.entries + 1u);
+                const bool even = grid <= 2u * (r.sum_groups + groups);
+                if (!overlap && even) {
                     ++r.entries;
                     r.groups = std::max(r.groups, groups);
+                    r.sum_groups += groups;
                     ++f.merged;
                     continue;
                 }
-                ++f.overlap_splits;
+                ++(overlap ? f.overlap_splits : f.size_splits);
             }
         }
-        runs_[run_count_++] = Run{i, 1u, groups, p.bind_group};
+        runs_[run_count_++] = Run{i, 1u, groups, groups, p.bind_group};
     }
     return f;
 }
@@ -207,6 +214,7 @@ void CopyBatch::record(const Flush& f) const noexcept {
     copy_batch::add(a.dispatches, run_count_);
     copy_batch::add(a.merged, f.merged);
     copy_batch::add(a.overlap_splits, f.overlap_splits);
+    copy_batch::add(a.size_splits, f.size_splits);
     copy_batch::add(a.params_writes, f.params_writes);
     copy_batch::add(a.params_reused, f.params_reused);
     copy_batch::add(a.mixed_kind_flushes, kinds > 1u ? 1u : 0u);

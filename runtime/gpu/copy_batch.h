@@ -14,7 +14,10 @@
 // buffers), at most kRunEntries long. The copy shader reads entry `workgroup_id.y` of its slot, so
 // one dispatch copies the whole run. Copies of one run execute concurrently, so a copy joins a run
 // only when its destination range is disjoint from every destination range already in the run (and
-// the source and destination buffers differ); otherwise it starts a new run, whose dispatch is a
+// the source and destination buffers differ), and only while the run's grid (its largest copy's
+// workgroups times its entries) stays within twice the workgroups the copies would use alone (one
+// 4 MiB copy next to small ones would otherwise idle-launch its grid per entry); otherwise it starts
+// a new run, whose dispatch is a
 // separate usage scope that sees the earlier writes. Runs keep their order, and a flush keeps the
 // order of the copies relative to the commands around it, so results equal the unbatched copies.
 //
@@ -54,6 +57,7 @@ struct Totals {
     uint64_t dispatches = 0;           // copy dispatches emitted
     uint64_t merged = 0;               // copies folded into an earlier copy's dispatch
     uint64_t overlap_splits = 0;       // same buffers, overlapping destination: new run
+    uint64_t size_splits = 0;          // same buffers, sizes too uneven to share a grid: new run
     uint64_t params_writes = 0;
     uint64_t params_reused = 0;        // single-copy flushes whose params a ring slot already held
     uint64_t mixed_kind_flushes = 0;   // flushes holding copies of more than one kind
@@ -153,11 +157,13 @@ private:
         uint32_t first = 0;    // index into pending_
         uint32_t entries = 0;
         uint32_t groups = 0;   // max copy_dispatch_workgroups over the run
+        uint64_t sum_groups = 0;  // the workgroups of the run's copies dispatched alone
         uint32_t bind_group = 0;
     };
     struct Flush {
         uint32_t merged = 0;
         uint32_t overlap_splits = 0;
+        uint32_t size_splits = 0;
         uint32_t params_writes = 0;
         uint32_t params_reused = 0;
     };

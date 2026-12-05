@@ -314,7 +314,7 @@ void test_single_copy_reuses_params_slot() {
     CHECK(c.gpu.writes == 2);
 }
 
-void test_large_copy_shares_dispatch_with_small_ones() {
+void test_large_copy_does_not_widen_small_ones() {
     Case c;
     const uint32_t big = 65535u * 64u + 1000u;  // more words than one pass of the clamped grid
     fill(&c.gpu.buffers[30], big + 64u, 6);
@@ -325,9 +325,11 @@ void test_large_copy_shares_dispatch_with_small_ones() {
     CommandEncoder enc;
     c.add(batch, enc, ring, 104, Kind::RoPackEntry, op(30, 31, 0, 0, 100));
     c.add(batch, enc, ring, 104, Kind::RoPackEntry, op(30, 31, 400, 8000, big));
+    c.add(batch, enc, ring, 104, Kind::RoPackEntry, op(30, 31, 0, 4000, 1000));
     batch.flush(enc, ring);
     CHECK(c.matches(enc));
-    CHECK(c.gpu.dispatches == 1);
+    CHECK(c.gpu.dispatches == 2);  // a third entry would launch the clamped grid once more
+    CHECK(copy_batch::totals().size_splits == 1);
 }
 
 void test_full_batch_flushes_itself_in_order() {
@@ -394,7 +396,8 @@ int main() {
     test_overlapping_destinations_keep_order();
     test_runs_split_at_sixteen_entries();
     test_single_copy_reuses_params_slot();
-    test_large_copy_shares_dispatch_with_small_ones();
+    copy_batch::reset_totals_for_test();
+    test_large_copy_does_not_widen_small_ones();
     test_full_batch_flushes_itself_in_order();
     test_header_copy_batches_with_entries();
     test_window_line();
