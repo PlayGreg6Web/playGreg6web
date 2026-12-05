@@ -10,9 +10,10 @@
 // SetCache remembers the last few packed sets of one command list (entry keys -> slice). A set whose
 // keys match a remembered one binds that slice again: no header write, no copies, no pass split.
 // Within one command list the sources only change through GPU writes recorded in its own stream
-// (CPU uploads and CopyBufferRegion land before the list runs), so the list drops every remembered
-// set at each such write: any compute dispatch, any draw whose pipeline layout has writable storage
-// buffers, relocation-home copies, and ExecuteIndirect (root constants come from GPU memory there).
+// (CPU uploads and CopyBufferRegion land before the list runs). A compute dispatch drops the sets
+// that read a buffer it binds writable (note_write); everything else that may write drops all of
+// them: a draw whose pipeline layout has writable storage buffers, a mesh/amplification compute
+// stage, relocation-home copies, and ExecuteIndirect (root constants come from GPU memory there).
 // A remembered slice is also dropped when the pool reset a slab cursor or retired a slab since it
 // was packed (PoolStats::reset_generation), because a later slice could overwrite its bytes.
 // Root constants are keyed by value (their ring offset changes per upload).
@@ -57,20 +58,21 @@ size_t size_bucket(uint64_t bytes) noexcept;
 class SetCache {
 public:
     static constexpr size_t kWays = 8;
-    static constexpr size_t kSeenSlots = 1024;
 
     // The slice a remembered set with exactly `keys` was packed into, when the pool has not reset
     // since (`pool_generation`). Never matches while suspended.
     bool find(std::span<const EntryKey> keys, uint64_t pool_generation, Slice* out) noexcept;
     void remember(std::span<const EntryKey> keys, uint64_t pool_generation, const Slice& slice);
-    // A GPU write in the list's stream: every remembered set and every seen range is stale.
+    // A GPU write in the list's stream: every remembered set is stale.
     void invalidate() noexcept;
+    // A GPU write to `buffer_id`: the remembered sets reading any part of it are stale.
+    void note_write(uint32_t buffer_id) noexcept;
     // While suspended (ExecuteIndirect) nothing matches and nothing is remembered.
     void set_suspended(bool suspended) noexcept;
     bool suspended() const noexcept { return suspended_; }
     bool any() const noexcept { return live_ != 0; }
-    // True when `key` was copied before since the last invalidate (counts re-copies of unchanged data).
-    bool seen_before(const EntryKey& key) noexcept;
+    // True when a remembered (unwritten) set holds `key`: copying it again re-copies unchanged data.
+    bool held(const EntryKey& key) const noexcept;
     // Reusable per-prepare scratch for the current set's keys.
     std::vector<EntryKey>& key_scratch() noexcept { return key_scratch_; }
 
@@ -84,9 +86,6 @@ private:
     };
     std::array<Way, kWays> ways_{};
     std::vector<EntryKey> key_scratch_;
-    std::array<uint64_t, kSeenSlots> seen_hash_{};
-    std::array<uint32_t, kSeenSlots> seen_epoch_{};
-    uint32_t epoch_ = 1;
     uint64_t tick_ = 0;
     uint32_t live_ = 0;
     bool suspended_ = false;

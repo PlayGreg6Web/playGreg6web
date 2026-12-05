@@ -18,12 +18,6 @@ uint64_t mix(uint64_t h) noexcept {
     return h;
 }
 
-uint64_t key_hash(const EntryKey& k) noexcept {
-    uint64_t h = mix(uint64_t{k.buffer_id} | (uint64_t{k.flags} << 32));
-    h = mix(h ^ k.offset);
-    return mix(h ^ k.size) | 1ull;  // never 0 (0 marks an empty seen slot)
-}
-
 }  // namespace
 
 void set_reuse_enabled(bool enabled) noexcept { g_reuse_enabled.store(enabled, std::memory_order_relaxed); }
@@ -101,9 +95,24 @@ void SetCache::invalidate() noexcept {
         live_ = 0;
         counters().invalidations.fetch_add(1, std::memory_order_relaxed);
     }
-    if (++epoch_ == 0) {  // wrapped: clear the stamps so no old one matches
-        seen_epoch_.fill(0);
-        epoch_ = 1;
+}
+
+void SetCache::note_write(uint32_t buffer_id) noexcept {
+    if (live_ == 0 || buffer_id == 0) {
+        return;
+    }
+    for (Way& w : ways_) {
+        if (!w.valid) {
+            continue;
+        }
+        for (const EntryKey& k : w.keys) {
+            if (k.buffer_id == buffer_id && (k.flags & kKeyRootConstants) == 0) {
+                w.valid = false;
+                --live_;
+                counters().invalidations.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
     }
 }
 
@@ -114,13 +123,13 @@ void SetCache::set_suspended(bool suspended) noexcept {
     suspended_ = suspended;
 }
 
-bool SetCache::seen_before(const EntryKey& key) noexcept {
-    const uint64_t h = key_hash(key);
-    const size_t slot = static_cast<size_t>(h) & (kSeenSlots - 1u);
-    const bool hit = seen_epoch_[slot] == epoch_ && seen_hash_[slot] == h;
-    seen_hash_[slot] = h;
-    seen_epoch_[slot] = epoch_;
-    return hit;
+bool SetCache::held(const EntryKey& key) const noexcept {
+    for (const Way& w : ways_) {
+        if (w.valid && std::find(w.keys.begin(), w.keys.end(), key) != w.keys.end()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Counters& counters() noexcept {

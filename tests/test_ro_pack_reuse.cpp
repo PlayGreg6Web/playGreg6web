@@ -87,14 +87,25 @@ void test_cache_keeps_recent_ways() {
     CHECK(cache.find(std::vector<EntryKey>{{ro_pack::SetCache::kWays + 2, 0, 0, 16}}, 1, &out));
 }
 
-void test_seen_before_resets_on_write() {
+void test_note_write_drops_only_readers() {
     ro_pack::SetCache cache;
-    const EntryKey k{3, 0, 64, 64};
-    CHECK(!cache.seen_before(k));
-    CHECK(cache.seen_before(k));
-    CHECK(!cache.seen_before(EntryKey{3, 0, 64, 68}));
-    cache.invalidate();
-    CHECK(!cache.seen_before(k));
+    const std::vector<EntryKey> a = {{1, 0, 0, 64}, {2, 0, 0, 64}};
+    const std::vector<EntryKey> b = {{3, 0, 0, 64}};
+    const std::vector<EntryKey> rc = {{1, ro_pack::kKeyRootConstants, 0x1234, 16}};
+    cache.remember(a, 1, Slice{10, 0, 256});
+    cache.remember(b, 1, Slice{10, 256, 256});
+    cache.remember(rc, 1, Slice{10, 512, 256});
+    CHECK(cache.held(EntryKey{2, 0, 0, 64}) && !cache.held(EntryKey{2, 0, 0, 68}));
+    cache.note_write(2);  // a reads buffer 2; b and the root-constant set do not
+    Slice out{};
+    CHECK(!cache.find(a, 1, &out));
+    CHECK(cache.find(b, 1, &out) && out.byte_offset == 256);
+    CHECK(cache.find(rc, 1, &out) && out.byte_offset == 512);  // keyed by value, not by the ring buffer
+    CHECK(!cache.held(EntryKey{2, 0, 0, 64}));
+    cache.note_write(1);
+    CHECK(cache.find(rc, 1, &out));
+    cache.note_write(3);
+    CHECK(!cache.find(b, 1, &out));
 }
 
 // CPU model: guest buffers, pool slabs, and a recording that packs (or reuses) per draw.
@@ -175,7 +186,7 @@ void run_sequence(bool reuse, uint64_t* copies, uint64_t* packs) {
     CHECK(m.reads_match(m.draw(b, reuse), b));
     CHECK(m.reads_match(m.draw(a, reuse), a));
     m.buffers[1][3] = 77;
-    m.cache.invalidate();
+    m.cache.note_write(1);
     CHECK(m.reads_match(m.draw(a, reuse), a));
     CHECK(m.reads_match(m.draw(a, reuse), a));
     for (uint32_t i = 0; i < 40; ++i) {  // distinct sets: the slabs wrap and old slices get overwritten
@@ -218,7 +229,7 @@ int main() {
     test_plan_shares_identical_ranges();
     test_cache_match_and_drop();
     test_cache_keeps_recent_ways();
-    test_seen_before_resets_on_write();
+    test_note_write_drops_only_readers();
     test_reuse_reads_same_bytes_with_fewer_copies();
     test_window_line();
     if (g_failures != 0) {

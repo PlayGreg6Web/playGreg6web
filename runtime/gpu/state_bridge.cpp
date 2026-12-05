@@ -8038,10 +8038,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         b.written.clear();
         b.written_buffers.clear();
         b.home_writes.clear();
-        const bool trace_writes = writer_trace::global().enabled() || dyn_heap::enabled();
         const auto& is_home = device_.options().relocation_home;
-        if (bind_point == d3d::BindPoint::Compute && cached != nullptr &&
-            (trace_writes || (is_home && device_.options().storage_home_range))) {
+        // Written buffers: writer trace, dyn_heap versions, and ro_pack set reuse (ro_pack_reuse.h).
+        if (bind_point == d3d::BindPoint::Compute && cached != nullptr) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
@@ -8053,9 +8052,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                         const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
                         bytes = allocated > ce.offset ? allocated - ce.offset : 0;
                     }
-                    if (trace_writes) {
-                        b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
-                    }
+                    b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
                     if (is_home && is_home(ce.resource_id)) {  // #2419: written through a relocation home
                         b.home_writes.push_back({ce.resource_id, ce.offset, ce.size});
                     }
@@ -8328,7 +8325,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         }
         if ((key.flags & ro_pack::kKeyRootConstants) != 0) {
             reuse_stats.root_constant_entries.fetch_add(1, std::memory_order_relaxed);
-        } else if (ro_pack_reuse_.seen_before(key)) {
+        } else if (ro_pack_reuse_.held(key)) {
             reuse_stats.recopies.fetch_add(1, std::memory_order_relaxed);
             reuse_stats.recopy_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
@@ -8987,7 +8984,6 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         }
         has_ro_pack_slice = true;
     }
-    ro_pack_reuse_.invalidate();  // the dispatch may write any buffer a packed set read
     active_compute_shader_ = state->key_.cs_shader;
     if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->st_spill &&
         state->layout_->groups.size() > st_spill::kBindGroup) {
@@ -9016,6 +9012,15 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         !apply_bind_groups(bind_point, state->layout_, state->plans_, &compute_groups_, false)) {
         pending_st_spill_active_ = false;
         return nullptr;
+    }
+    // The dispatch writes its writable storage buffers: drop the packed sets reading them (ro_pack_reuse.h).
+    for (const BoundGroup& b : compute_groups_) {
+        for (const BoundGroup::WrittenBuffer& w : b.written_buffers) {
+            ro_pack_reuse_.note_write(w.id);
+        }
+    }
+    if (bind_point != d3d::BindPoint::Compute || state->layout_ == nullptr || state->layout_->rt_arena) {
+        ro_pack_reuse_.invalidate();  // mesh / amplification stage or RT: writes not listed per buffer
     }
     if (bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr && state->layout_->rt_arena) {
         if (!prepare_rt_dispatch(state, has_ro_pack_slice ? &ro_pack_slice : nullptr,

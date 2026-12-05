@@ -9879,8 +9879,14 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
     CHECK(list.stats().ro_pack_copies - copies_before_oob == 3u);
     CHECK(list.stats().ro_pack_zero_entries - zeros_before_oob == 2u);
 
-    // --- Case E: Bounded pooling across many dispatches and Present() frame resets ---
+    // A repeat of the same set with no write to its buffers binds the earlier slice (ro_pack_reuse.h).
+    const uint64_t copies_before_repeat = list.stats().ro_pack_copies;
+    list.Dispatch(1, 1, 1);
+    CHECK(list.stats().ro_pack_copies == copies_before_repeat);
+
+    // --- Case E: Bounded pooling across many dispatches (distinct sets) and Present() frame resets ---
     for (int i = 0; i < 30; ++i) {
+        CHECK(list.SetComputeRootConstantBufferView(2, 0x300000ull + 16ull * (i % 16)) == d3d::Status::Ok);
         list.Dispatch(1, 1, 1);
     }
     const ro::PoolStats ps_mid = device.ro_pack_pool_stats();
