@@ -1643,6 +1643,13 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
                                                              ring_op_bytes_);
             !line.empty()) {
             os::log(line);
+            const upload_class::Totals uc = upload_class::snapshot();
+            if (std::string ul = upload_class::window_line(uc, upload_class_prev_, presented - upload_class_presents_);
+                !ul.empty()) {
+                os::log(ul);
+            }
+            upload_class_prev_ = uc;
+            upload_class_presents_ = presented;
         }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();

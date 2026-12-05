@@ -90,6 +90,8 @@
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ring_byte_stats.h"
+#include "gpu/upload_class_stats.h"
+#include "gpu/address_thrash_guard.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
@@ -591,6 +593,9 @@ struct TrackedTexture {
     // `has_create` so cap_floor reallocation eligibility (2D BC mip chains) stays untouched.
     bool evictable_placed = false;
     bool host_evicted = false;
+    // Present and whole-surface hash at the last LRU eviction (gpu/upload_class_stats.h).
+    uint64_t evicted_present = 0;
+    uint64_t evicted_hash = 0;
     // Submissions on their way to the executor that carry packets for this host-reallocatable texture
     // (has_create): two queues submit in either order, so the allocation is re-created only while none
     // holds writes for the current one, and `recreate_submission` (in flight with a re-create) keeps
@@ -1009,6 +1014,8 @@ public:
     // bind-group invalidation pass): a title whose working set exceeds the cap otherwise paid both
     // per new texture, seconds per frame in the 3D scene.
     static constexpr size_t kAddressTextureEvictBatch = 64;
+    // Past the ceiling, keys re-created soon after an eviction are kept up to this many entries.
+    static constexpr size_t kAddressTextureHardMax = 4 * kMaxAddressTextures;
     size_t address_texture_count() const;
     // Storage buffer views at unaligned offsets or address-only GPU VAs (G51): the bytes at
     // [va, va + size) (readable guest/alias memory only) get a 256-byte aligned home (or a
@@ -1025,7 +1032,9 @@ public:
     // read-only storage views: a hard bound below that working set makes every bind a miss (each one
     // a fresh copy of up to 16 MiB, and each eviction forces every list that binds a home to resolve
     // its relocations again), which took 20 s per frame in the in-game load (stall after ~66 s).
-    static constexpr size_t kStorageRelocationSoftEntries = 512;
+    // At 512 the 3D scene re-missed hundreds of settled ranges per 10 s, nearly all with unchanged
+    // bytes, within 32 presents of their eviction (#2419 upload_class).
+    static constexpr size_t kStorageRelocationSoftEntries = 2048;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
     static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{1} << 30;
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
@@ -1479,7 +1488,13 @@ private:
             return dedicated < o.dedicated;
         }
     };
+    static uint64_t storage_memo_key(const RelocatedStorageKey& k) noexcept {
+        return (k.va * 0x9E3779B97F4A7C15ull) ^ (k.size << 1) ^ uint64_t{k.dedicated};
+    }
     mutable std::mutex storage_relocation_mutex_;
+    upload_class::EvictedKeyMemo storage_evicted_keys_;  // under storage_relocation_mutex_
+    upload_class::Totals upload_class_prev_;             // under submit_mutex_
+    uint64_t upload_class_presents_ = 0;                 // under submit_mutex_
     std::map<RelocatedStorageKey, RelocatedStorage> storage_relocations_;
     // Host pages -> relocated storage ranges (under storage_relocation_mutex_), for indexed native
     // flushes; and the skipped entries that uploaded anyway under --flush-crosscheck.
@@ -1717,6 +1732,8 @@ private:
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
     // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).
     std::unordered_set<uint64_t> evicted_address_keys_;
+    AddressThrashGuard address_thrash_;   // under address_textures_mutex_
+    size_t address_scan_floor_ = 0;       // under address_textures_mutex_: no count-ceiling scan below it
     static constexpr size_t kMaxEvictedAddressKeys = 1u << 16;
     void note_address_texture_evicted(const AddressTextureKey& key);  // under address_textures_mutex_
     struct EvictedTextureCreate {
