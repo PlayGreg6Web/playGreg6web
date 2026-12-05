@@ -107,6 +107,8 @@ struct PackPlan {
     uint64_t max_view_bytes = 0;
     uint32_t over_default_entries = 0; // views larger than kDefaultMaxEntryBytes
     uint64_t over_default_bytes = 0;
+    uint32_t direct_entries = 0;       // views bound in place to a direct alternate (ro_pack_direct.h)
+    uint64_t direct_bytes = 0;         // bytes those bindings expose (not copied)
 
     void clear() noexcept {
         header_words.clear();
@@ -124,6 +126,8 @@ struct PackPlan {
         max_view_bytes = 0;
         over_default_entries = 0;
         over_default_bytes = 0;
+        direct_entries = 0;
+        direct_bytes = 0;
     }
 };
 

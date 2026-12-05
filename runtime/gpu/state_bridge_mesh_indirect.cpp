@@ -446,6 +446,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
         base->st_spill_visibility,
         base->dyn_heap,
         mesh_spec,
+        base->ro_pack ? base->ro_pack_direct : 0u,
     };
     GroupLayoutRecord*& output = runtime_group3_layouts_[g3_key];
     if (output == nullptr) {
@@ -466,6 +467,12 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
         if (base->ro_pack) {
             push_entry(ro_pack::kBindBuffer, base->ro_pack_visibility,
                        static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+        }
+        for (uint32_t j = 0; j < g3_key.ro_pack_direct; ++j) {
+            const GpuBindGroupLayoutEntry entry = ro_pack_direct::layout_entry(j, base->ro_pack_visibility);
+            record->entries.push_back(entry);
+            record->layout_entries.push_back(entry);
+            record->joins.push_back(d3d::ShaderBinding{});
         }
         if (base->st_spill) {
             push_entry(st_spill::kBindBuffer, base->st_spill_visibility,
@@ -499,6 +506,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     layout->rt_address_sources = base->rt_address_sources;
     layout->ro_pack = base->ro_pack;
     layout->ro_pack_visibility = base->ro_pack_visibility;
+    layout->ro_pack_direct = base->ro_pack_direct;
     layout->ro_pack_entries = base->ro_pack_entries;
     layout->dyn_heap = base->dyn_heap;
     layout->st_spill = base->st_spill;

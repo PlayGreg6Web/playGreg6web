@@ -1,6 +1,7 @@
 #include "gpu/state_bridge.h"
 #include "gpu/state_bridge_mesh_indirect.h"
 #include "gpu/ro_pack_cap.h"
+#include "gpu/ro_pack_direct.h"
 
 #include <algorithm>
 #include <bit>
@@ -1491,7 +1492,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             groups.push_back(empty_group_layout_);
         }
         const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, desc.st_spill, ro_pack_vis, st_spill_vis,
-                                      desc.dyn_heap, 0u};
+                                      desc.dyn_heap, 0u, desc.ro_pack ? desc.ro_pack_direct : 0u};
         GroupLayoutRecord*& g3 = runtime_group3_layouts_[g3_key];
         if (g3 == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
@@ -1503,6 +1504,12 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
                 entry.visibility = ro_pack_vis;
                 entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
                 entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+                record->entries.push_back(entry);
+                record->layout_entries.push_back(entry);
+                record->joins.push_back(d3d::ShaderBinding{});
+            }
+            for (uint32_t j = 0; j < g3_key.ro_pack_direct; ++j) {
+                const GpuBindGroupLayoutEntry entry = ro_pack_direct::layout_entry(j, ro_pack_vis);
                 record->entries.push_back(entry);
                 record->layout_entries.push_back(entry);
                 record->joins.push_back(d3d::ShaderBinding{});
@@ -1558,7 +1565,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
     uint64_t pl_hash = hash_combine64(
         splitmix64(desc.content_id),
         (desc.rt_arena ? 1ull : 0ull) | (desc.ro_pack ? 2ull : 0ull) | (desc.st_spill ? 4ull : 0ull) |
-            (uint64_t{ro_pack_vis} << 8) | (uint64_t{st_spill_vis} << 24));
+            (uint64_t{ro_pack_vis} << 8) | (uint64_t{st_spill_vis} << 24) | (uint64_t{desc.ro_pack_direct} << 40));
     for (const GroupLayoutRecord* grp : groups) {
         pl_hash = hash_combine64(pl_hash, grp != nullptr ? grp->id : 0u);
     }
@@ -1586,7 +1593,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             if (existing->groups == groups && existing->content_id == desc.content_id &&
                 existing->rt_arena == desc.rt_arena && existing->ro_pack == desc.ro_pack &&
                 existing->dyn_heap == desc.dyn_heap &&
-                existing->ro_pack_visibility == ro_pack_vis &&
+                existing->ro_pack_visibility == ro_pack_vis && existing->ro_pack_direct == desc.ro_pack_direct &&
                 existing->ro_pack_entries.size() == desc.ro_pack_entries.size() &&
                 existing->st_spill == desc.st_spill && existing->st_spill_visibility == st_spill_vis &&
                 existing->st_spill_entries.size() == desc.st_spill_entries.size()) {
@@ -1624,6 +1631,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         record->rt_address_sources = desc.rt_address_sources;
         record->ro_pack = desc.ro_pack;
         record->ro_pack_visibility = ro_pack_vis;
+        record->ro_pack_direct = desc.ro_pack_direct;
         record->ro_pack_entries = desc.ro_pack_entries;
         record->dyn_heap = desc.dyn_heap;
         record->st_spill = desc.st_spill;
@@ -3552,7 +3560,8 @@ ro_pack::Slice StateBridgeDevice::ro_pack_allocate_slice(uint64_t required_bytes
 
 uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                                       const st_spill::Slice* st_slice, CommandEncoder& encoder,
-                                                      const dyn_heap::Bindings* dyn, bool include_mesh_output) {
+                                                      const dyn_heap::Bindings* dyn, bool include_mesh_output,
+                                                      const ro_pack_direct::Bindings* ro_direct) {
     const bool has_ro = ro_slice != nullptr && ro_slice->valid();
     const bool has_st = st_slice != nullptr && st_slice->valid();
     const bool has_dyn = dyn != nullptr && dyn->valid();
@@ -3585,11 +3594,12 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
             has_dyn ? dyn->arena : 0u,
             has_dyn ? dyn->ctx : 0u,
             include_mesh_output,
+            has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
         };
         BoundedGroupEntry& slot = runtime_group3_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[6]{};
+            GpuBindGroupEntry2 e[6 + ro_pack_direct::kMaxDirect]{};
             uint32_t count = 0;
             if (include_mesh_output) {
                 e[count].binding = 0;
@@ -3604,6 +3614,7 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
                 e[count].offset = ro_slice->byte_offset;
                 e[count].size = ro_slice->byte_size;
                 ++count;
+                count += ro_pack_direct::write_bind_entries(key.direct, e + count);
             }
             if (has_st) {
                 e[count].binding = st_spill::kBindBuffer;
@@ -7971,7 +7982,8 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                                         StateBridgeDevice::PipelineLayoutRecord* layout,
                                         const d3d::BindGroupPlan* ro_pack_plan,
                                         bool end_open_render_pass,
-                                        ro_pack::Slice* out_slice) {
+                                        ro_pack::Slice* out_slice,
+                                        ro_pack_direct::Bindings* out_direct) {
     if (layout == nullptr || !layout->ro_pack || out_slice == nullptr) {
         return false;
     }
@@ -8124,8 +8136,11 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         }
     }
 
-    ro_pack::build_pack_plan(ro_pack_resolved_scratch_, &ro_pack_plan_scratch_, ro_pack::entry_cap_bytes(),
-                             ro_pack::set_cap_bytes(device_.options().ro_pack_pool.max_slab_bytes));
+    // Direct alternates take the largest views in place; the rest are packed (ro_pack_direct.h).
+    const uint32_t direct_n = out_direct != nullptr ? layout->ro_pack_direct : 0u;
+    ro_pack_direct::build_plan(ro_pack_resolved_scratch_, direct_n, ro_pack::entry_cap_bytes(),
+                               ro_pack::set_cap_bytes(device_.options().ro_pack_pool.max_slab_bytes),
+                               &ro_direct_scratch_, &ro_pack_plan_scratch_, out_direct);
     bool wrapped = false;
     const ro_pack::Slice slice =
         device_.ro_pack_allocate_slice(ro_pack_plan_scratch_.total_bytes, encoder_, &wrapped);
@@ -8133,6 +8148,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         return false;
     }
     ro_pack::populate_slice_offsets(&ro_pack_plan_scratch_, slice);
+    ro_pack_direct::fill_unused(out_direct, direct_n, slice);
 
     // WebGPU pass rule: header and entry copy compute passes MUST run strictly outside any open render pass.
     if (end_open_render_pass && render_pass_open_) {
@@ -8162,6 +8178,9 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                           copy_bg, params_ring, op);
         ro_pack_pin_scratch_.push_back(op.src_buffer_id);
         ro_pack_pin_scratch_.push_back(copy_bg);
+    }
+    for (uint32_t j = 0; out_direct != nullptr && j < out_direct->count; ++j) {
+        ro_pack_pin_scratch_.push_back(out_direct->b[j].buffer_id);
     }
     compute_pipeline_bound_ = 0;
     compute_groups_.clear();
@@ -8522,6 +8541,7 @@ void CommandListBridge::flush_st_spill() {
 bool CommandListBridge::prepare_render_draw() {
     sync_uav_dummy_target();
     ro_pack::Slice ro_pack_slice{};
+    ro_pack_direct::Bindings ro_direct{};
     uint32_t ro_pack_bg = 0;
     const bool has_layout_g3 = graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr &&
                                graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup;
@@ -8529,7 +8549,7 @@ bool CommandListBridge::prepare_render_draw() {
     const bool has_mesh_output = has_layout_g3 && graphics_pso_->layout_->mesh_base != nullptr;
     if (has_ro_pack) {
         if (!prepare_ro_pack(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->ro_pack_plan_.get(),
-                             /*end_open_render_pass=*/true, &ro_pack_slice)) {
+                             /*end_open_render_pass=*/true, &ro_pack_slice, &ro_direct)) {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
             return false;
@@ -8540,7 +8560,7 @@ bool CommandListBridge::prepare_render_draw() {
     if (has_ro_pack || has_mesh_output) {
         ro_pack_bg = device_.runtime_group3_bind_group(
             *graphics_pso_->layout_->groups[ro_pack::kBindGroup], has_ro_pack ? &ro_pack_slice : nullptr, nullptr,
-            encoder_, nullptr, has_mesh_output);
+            encoder_, nullptr, has_mesh_output, has_ro_pack ? &ro_direct : nullptr);
         if (ro_pack_bg == 0) {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
@@ -8817,6 +8837,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     pending_st_spill_active_ = false;
     pending_st_spill_slice_ = {};
     ro_pack::Slice ro_pack_slice{};
+    ro_pack_direct::Bindings ro_direct{};
     bool has_ro_pack_slice = false;
     st_spill::Slice st_spill_slice{};
     bool has_st_spill_slice = false;
@@ -8827,7 +8848,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->ro_pack &&
         state->layout_->groups.size() > ro_pack::kBindGroup) {
         if (!prepare_ro_pack(bind_point, state->layout_, state->ro_pack_plan_.get(),
-                             /*end_open_render_pass=*/false, &ro_pack_slice)) {
+                             /*end_open_render_pass=*/false, &ro_pack_slice, &ro_direct)) {
             return nullptr;
         }
         has_ro_pack_slice = true;
@@ -8871,7 +8892,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         const uint32_t group = device_.runtime_group3_bind_group(
             *state->layout_->groups[ro_pack::kBindGroup], has_ro_pack_slice ? &ro_pack_slice : nullptr,
             has_st_spill_slice ? &st_spill_slice : nullptr, encoder_, has_dyn_heap ? &dyn_bindings : nullptr,
-            has_mesh_output);
+            has_mesh_output, has_ro_pack_slice ? &ro_direct : nullptr);
         if (group == 0) {
             pending_st_spill_active_ = false;
             return nullptr;
