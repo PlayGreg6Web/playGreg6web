@@ -392,6 +392,7 @@
     'float32-blendable',
     'dual-source-blending',
     'depth-clip-control',
+    'indirect-first-instance',
   ]);
 
   const OPTIONAL_ADAPTER_LIMIT_SPECS = Object.freeze([

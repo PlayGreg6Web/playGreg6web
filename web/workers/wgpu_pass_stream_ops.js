@@ -702,6 +702,19 @@
         processor._computeNoSkipStats = { ready: 0, started: 0, ranged: 0, unavailable: 0, syncMs: 0, maxSyncMs: 0 };
       }
       const stats = processor._computeNoSkipStats;
+      const maxSyncBytes =
+        typeof processor._computeNoSkipMaxWgslBytes === 'number' && processor._computeNoSkipMaxWgslBytes > 0
+          ? processor._computeNoSkipMaxWgslBytes
+          : 32768;
+      const asyncCache = processor && processor.asyncPipelineCache;
+      const cacheEntry = asyncCache && asyncCache._entries ? asyncCache._entries.get(pipelineId) : null;
+      const jobWgslBytes =
+        cacheEntry && cacheEntry.job && typeof cacheEntry.job.wgslBytes === 'number'
+          ? cacheEntry.job.wgslBytes
+          : 0;
+      if (jobWgslBytes > maxSyncBytes) {
+        return false;
+      }
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
       const t0 = processor._getNowMs();
       const status =

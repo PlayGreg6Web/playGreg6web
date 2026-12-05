@@ -217,30 +217,33 @@
     if (!Array.isArray(stageReflections) || stageReflections.length === 0) return null;
     let sawSchema = false;
     const byGroupMap = new Map();
-    const addEntry = (gIdx, entry) => {
+    const setVis = (o, v) => { if (v > 0) Object.defineProperty(o, 'visibility', { value: v, enumerable: false, configurable: true, writable: true }); return o; };
+    const stageVisBit = (s) => (s === 'vertex' || s === 'vs' ? 1 : s === 'fragment' || s === 'fs' || s === 'ps' || s === 'pixel' ? 2 : s === 'compute' || s === 'cs' ? 4 : 0);
+    const addEntry = (gIdx, entry, vis) => {
       if (!entry || !Number.isInteger(entry.binding)) return;
+      if (vis > 0) setVis(entry, ((entry.visibility || 0) | vis) >>> 0);
       let gMap = byGroupMap.get(gIdx);
-      if (!gMap) {
-        gMap = new Map();
-        byGroupMap.set(gIdx, gMap);
-      }
+      if (!gMap) { gMap = new Map(); byGroupMap.set(gIdx, gMap); }
       const existing = gMap.get(entry.binding);
-      if (!existing) {
-        gMap.set(entry.binding, entry);
-      } else {
-        const minA = extractBindingMinSize(existing);
-        const minB = extractBindingMinSize(entry);
-        const maxMin = minB > minA ? minB : minA;
-        if (existing.kind === 'read-only-storage' && entry.kind === 'storage') {
-          gMap.set(entry.binding, maxMin > minB ? { ...entry, minBindingSize: maxMin } : entry);
-        } else if (maxMin > minA) {
-          gMap.set(entry.binding, { ...existing, minBindingSize: maxMin });
-        }
+      if (!existing) { gMap.set(entry.binding, entry); return; }
+      const maxMin = Math.max(extractBindingMinSize(existing), extractBindingMinSize(entry));
+      const mergedVis = (((existing.visibility || 0) | (entry.visibility || 0)) >>> 0);
+      const base = existing.kind === 'read-only-storage' && entry.kind === 'storage' ? entry : existing;
+      const needsMin = maxMin > extractBindingMinSize(base);
+      const needsVis = mergedVis !== 0 && base.visibility !== mergedVis;
+      if (needsMin || needsVis) {
+        const next = { ...base };
+        if (needsMin) next.minBindingSize = maxMin;
+        setVis(next, mergedVis || base.visibility || 0);
+        gMap.set(entry.binding, next);
+      } else if (base !== existing) {
+        gMap.set(entry.binding, base);
       }
     };
     for (let si = 0; si < stageReflections.length; si += 1) {
       const stageRefl = stageReflections[si];
       if (!stageRefl || typeof stageRefl !== 'object') continue;
+      const defaultStageVis = typeof stageRefl.stage === 'string' ? stageVisBit(stageRefl.stage.toLowerCase()) : 0;
       const groupLists =
         (Array.isArray(stageRefl.bindGroupLayouts) && stageRefl.bindGroupLayouts) ||
         (Array.isArray(stageRefl.groupLayouts) && stageRefl.groupLayouts) ||
@@ -256,15 +259,13 @@
           for (let j = 0; j < entries.length; j += 1) {
             const le = entries[j];
             if (!le || !Number.isInteger(le.binding)) continue;
+            const leVis = (typeof le.visibility === 'number' && le.visibility > 0 ? le.visibility : defaultStageVis) >>> 0;
             if (le.buffer) {
               const bType = le.buffer.type || 'uniform';
-              const e = {
-                binding: le.binding,
-                kind: bType === 'storage' || bType === 'read-only-storage' ? bType : 'uniform',
-              };
+              const e = { binding: le.binding, kind: bType === 'storage' || bType === 'read-only-storage' ? bType : 'uniform' };
               const minSz = extractBindingMinSize(le);
               if (minSz > 0) e.minBindingSize = minSz;
-              addEntry(gIdx, e);
+              addEntry(gIdx, e, leVis);
             } else if (le.storageTexture) {
               addEntry(gIdx, {
                 binding: le.binding,
@@ -272,7 +273,7 @@
                 storageFormat: le.storageTexture.format || 'rgba8unorm',
                 viewDimension: le.storageTexture.viewDimension || '2d',
                 storageAccess: le.storageTexture.access || 'write-only',
-              });
+              }, leVis);
             } else if (le.texture) {
               addEntry(gIdx, {
                 binding: le.binding,
@@ -280,13 +281,9 @@
                 sampleType: le.texture.sampleType || 'float',
                 viewDimension: le.texture.viewDimension || '2d',
                 multisampled: Boolean(le.texture.multisampled),
-              });
+              }, leVis);
             } else if (le.sampler) {
-              addEntry(gIdx, {
-                binding: le.binding,
-                kind: 'sampler',
-                comparison: le.sampler.type === 'comparison',
-              });
+              addEntry(gIdx, { binding: le.binding, kind: 'sampler', comparison: le.sampler.type === 'comparison' }, leVis);
             }
           }
         }
@@ -307,6 +304,7 @@
           else if (rawKind === 'texture' || rawKind === 'sampled_texture' || rawKind === 'depth_texture') kind = 'texture';
           if (!kind) continue;
           const e = { binding: b.binding, kind };
+          const bVis = (typeof b.visibility === 'number' && b.visibility > 0 ? b.visibility : defaultStageVis) >>> 0;
           const minSz = extractBindingMinSize(b);
           if (minSz > 0) e.minBindingSize = minSz;
           if (kind === 'sampler') e.comparison = Boolean(b.comparison || rawKind === 'comparison_sampler');
@@ -322,7 +320,7 @@
             if (b.viewDimension || b.view_dimension) e.viewDimension = b.viewDimension || b.view_dimension;
             if (b.storageAccess || b.access) e.storageAccess = b.storageAccess || b.access;
           }
-          addEntry(gIdx, e);
+          addEntry(gIdx, e, bVis);
         }
       }
     }

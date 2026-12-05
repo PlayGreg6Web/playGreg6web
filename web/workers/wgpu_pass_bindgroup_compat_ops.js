@@ -768,10 +768,15 @@
             : null;
         const shaderUsesGroup = (Array.isArray(wgslBindings) && wgslBindings.length > 0) || groupRequired;
         if (!shaderUsesGroup && !bgId && !bgDesc) {
+          ps.overLimitGroupsMask = ((ps.overLimitGroupsMask || 0) & ~bit) >>> 0;
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
           continue;
         }
         if (Array.isArray(wgslBindings) && wgslBindings.length === 0 && !groupRequired) {
+          ps.overLimitGroupsMask = ((ps.overLimitGroupsMask || 0) & ~bit) >>> 0;
+          if (g === 0 && ps.group0Entry && ps.group0Entry.overLimits === true && !ps.group0Entry.bindGroup) {
+            ps.group0Entry = null;
+          }
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
           continue;
         }
@@ -795,6 +800,14 @@
           res.bindGroup._remappedForPipeline = activePipe;
           const changed = res.bindGroup !== curBg;
           if (ps.activeGroupBindGroups) ps.activeGroupBindGroups[g] = res.bindGroup;
+          ps.overLimitGroupsMask = ((ps.overLimitGroupsMask || 0) & ~bit) >>> 0;
+          if (g === 0) {
+            const prevG0 = ps.group0Entry;
+            ps.group0Entry =
+              prevG0 && typeof prevG0 === 'object'
+                ? { ...prevG0, bindGroup: res.bindGroup, overLimits: false }
+                : { bindGroup: res.bindGroup, bindGroupId: bgId || 0, overLimits: false };
+          }
           if (deferBind && !isCompute) {
             ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | bit) >>> 0;
             ps.deferredRenderBindGroupIsRemappedMask =
