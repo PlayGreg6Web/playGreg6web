@@ -52,7 +52,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/bind_group_budget.h"
 #include "gpu/cmd_encoder.h"
-#include "gpu/copy_params_cache.h"
+#include "gpu/copy_batch.h"
 #include "gpu/d3d12_xs.h"
 #include "gpu/depth_twin.h"
 #include "gpu/descriptor_heap.h"
@@ -1977,7 +1977,7 @@ private:
     std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
     ro_pack::PackPlan ro_pack_plan_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;
-    CopyParamsCache copy_params_;  // copy dispatch params already in the ring this recording (#2419)
+    CopyBatch copy_batch_;  // runtime copy dispatches, one batch per call site (#2419, copy_batch.h)
     // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings and arena refreshes of a dyn_heap
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);

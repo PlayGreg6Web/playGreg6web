@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/copy_batch.h"
 
 namespace playgta6::gpu::ro_pack {
 
@@ -278,11 +279,10 @@ PoolStats MegaBufferPool::stats() const noexcept {
 }
 
 const char* copy_shader_wgsl() noexcept {
+    // Entry `workgroup_id.y` of a 256-byte params slot: one dispatch runs a batch of copies between
+    // the same two buffers (gpu/copy_batch.h); a single copy is a batch of one.
     return R"(struct RoPackCopyParams {
-    src_word_offset: u32,
-    dst_word_offset: u32,
-    word_count: u32,
-    stride: u32,
+    entries: array<vec4<u32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> params: RoPackCopyParams;
@@ -291,16 +291,17 @@ const char* copy_shader_wgsl() noexcept {
 
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = params.entries[min(gid.y, 15u)];
     let src_len = arrayLength(&src);
     let dst_len = arrayLength(&dst);
-    let stride = max(params.stride, 64u);
+    let stride = max(p.w, 64u);
     var i = gid.x;
     loop {
-        if (i >= params.word_count) {
+        if (i >= p.z) {
             break;
         }
-        let s = params.src_word_offset + i;
-        let d = params.dst_word_offset + i;
+        let s = p.x + i;
+        let d = p.y + i;
         if (d < dst_len) {
             dst[d] = select(0u, src[s], s < src_len);
         }
@@ -352,7 +353,9 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
                                   uint32_t dst_buffer_id,
                                   uint64_t dst_byte_offset,
                                   std::span<const uint32_t> header_words,
-                                  uint32_t min_zero_words) {
+                                  uint32_t min_zero_words,
+                                  CopyBatch* batch,
+                                  copy_batch::Kind kind) {
     if (dst_buffer_id == 0u || dst_byte_offset > uint64_t{UINT32_MAX}) {
         return;
     }
@@ -377,7 +380,6 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
         const uint32_t chunk_bytes = chunk_words * static_cast<uint32_t>(sizeof(uint32_t));
         const uint32_t hdr_off = alloc_ring(alloc_ctx, chunk_bytes);
         encoder.write_buffer(params_ring_id, hdr_off, src_words + word_pos, chunk_bytes);
-        const uint32_t params_off = alloc_ring(alloc_ctx, static_cast<uint32_t>(sizeof(CopyPassParams)));
         CopyOp op{};
         op.src_buffer_id = params_ring_id;
         op.dst_buffer_id = dst_buffer_id;
@@ -385,7 +387,13 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
         op.dst_byte_offset = dst_byte_offset + static_cast<uint64_t>(word_pos) * 4ull;
         op.word_offset = word_pos;
         op.word_len = chunk_words;
-        emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+        if (batch != nullptr) {
+            batch->add(encoder, [&](uint32_t bytes) { return alloc_ring(alloc_ctx, bytes); }, copy_pipeline_id,
+                       params_ring_id, copy_bind_group_id, kind, op);
+        } else {
+            const uint32_t params_off = alloc_ring(alloc_ctx, static_cast<uint32_t>(sizeof(CopyPassParams)));
+            emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+        }
         word_pos += chunk_words;
     }
 }

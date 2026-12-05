@@ -3863,7 +3863,7 @@ StateBridgeDevice::RoPackCopyPipeline StateBridgeDevice::ro_pack_copy_pipeline(C
             entries[i].binding_type = types[i];
         }
         entries[0].flags = GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
-        entries[0].min_binding_size = sizeof(ro_pack::CopyPassParams);
+        entries[0].min_binding_size = copy_batch::kSlotBytes;
         c.group_layout = allocate_id();
         emit_device_object(c.group_layout, encoder, [&](CommandEncoder& dst) {
             GpuCreateBindGroupLayoutPayload layout{};
@@ -3901,7 +3901,7 @@ uint32_t StateBridgeDevice::ro_pack_copy_group(const RoPackCopyPipeline& pass, u
             slot.id = allocate_id();
             GpuBindGroupEntry2 e[3] = {};
             const uint32_t ids[3] = {params_ring, src_buffer, dst_buffer};
-            const uint64_t sizes[3] = {sizeof(ro_pack::CopyPassParams), 0u, 0u};
+            const uint64_t sizes[3] = {copy_batch::kSlotBytes, 0u, 0u};
             for (uint32_t i = 0; i < 3; ++i) {
                 e[i].binding = i;
                 e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
@@ -5435,7 +5435,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
             upload.valid = false;
         }
     }
-    copy_params_.clear();
+    copy_batch_.clear();
     ring_laps_ = {};
     diagnostics_ = 0;
     stats_ = BridgeStats{};
@@ -6091,7 +6091,7 @@ uint32_t CommandListBridge::allocate_ring(uint32_t bytes, bool* wrapped_out) {
                 upload.valid = false;
             }
         }
-        copy_params_.clear();
+        copy_batch_.on_ring_reuse();
     }
     ring_laps_.add(lap);
     return offset;
@@ -8273,7 +8273,8 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     ro_pack::emit_gpu_ordered_header_copy(
         encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
         [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
-        slice.buffer_id, slice.byte_offset, ro_pack_plan_scratch_.header_words, ro_pack::kMinSliceBytes / 4u);
+        slice.buffer_id, slice.byte_offset, ro_pack_plan_scratch_.header_words, ro_pack::kMinSliceBytes / 4u,
+        &copy_batch_, copy_batch::Kind::RoPackHeader);
 
     ro_pack_pin_scratch_.clear();
     ro_pack_pin_scratch_.push_back(slice.buffer_id);
@@ -8282,11 +8283,12 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
         const uint32_t copy_bg =
             device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
-        copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
-                          copy_bg, params_ring, op);
+        copy_batch_.add(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, params_ring, copy_bg,
+                        copy_batch::Kind::RoPackEntry, op);
         ro_pack_pin_scratch_.push_back(op.src_buffer_id);
         ro_pack_pin_scratch_.push_back(copy_bg);
     }
+    copy_batch_.flush(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); });
     compute_pipeline_bound_ = 0;
     compute_groups_.clear();
     compute_pass_valid_ = false;
@@ -8515,7 +8517,9 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
     ro_pack::emit_gpu_ordered_header_copy(
         encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
         [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
-        slice.buffer_id, slice.byte_offset, st_spill_plan_scratch_.header_words, st_spill::kHeaderWordsPerSlot);
+        slice.buffer_id, slice.byte_offset, st_spill_plan_scratch_.header_words, st_spill::kHeaderWordsPerSlot,
+        &copy_batch_, copy_batch::Kind::StSpillHeader);
+    copy_batch_.flush(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); });
     st_spill_pin_scratch_.push_back(params_ring);
     st_spill_pin_scratch_.push_back(hdr_copy_bg);
 

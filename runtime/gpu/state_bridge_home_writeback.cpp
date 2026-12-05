@@ -51,8 +51,8 @@ bool CommandListBridge::emit_home_copies(bool in) {
             op.word_len = static_cast<uint32_t>(c.bytes / 4u);
             const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id,
                                                                 op.dst_buffer_id, encoder_);
-            copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
-                              copy_bg, params_ring, op);
+            copy_batch_.add(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, params_ring, copy_bg,
+                            in ? copy_batch::Kind::HomeIn : copy_batch::Kind::HomeOut, op);
             ro_pack_pin_scratch_.push_back(c.home_id);
             ro_pack_pin_scratch_.push_back(c.real_id);
             ro_pack_pin_scratch_.push_back(copy_bg);
@@ -62,6 +62,7 @@ bool CommandListBridge::emit_home_copies(bool in) {
             }
         }
     }
+    copy_batch_.flush(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); });
     if (ro_pack_pin_scratch_.empty()) {
         return false;
     }
