@@ -1458,7 +1458,19 @@ pub(super) fn pack_over_limit_readonly_buffers(
         .storage_buffers
         .saturating_add(1)
         .saturating_sub(limits.max_storage_buffers);
-    let k_sb = need_sb_pack.min(sb_cands.len());
+    // A compute stage over the storage limit packs every read-only storage candidate: Step 10
+    // (`binding_pack_ro_direct`) turns the slots this frees into direct alternates, and the runtime
+    // then picks per dispatch which views to bind directly (the largest) and which to copy.
+    let all_sb = need_sb_pack > 0
+        && !rt_arena
+        && !has_mesh_output
+        && module.entry_points.len() == 1
+        && module.entry_points[0].stage == naga::ShaderStage::Compute;
+    let k_sb = if all_sb {
+        sb_cands.len()
+    } else {
+        need_sb_pack.min(sb_cands.len())
+    };
 
     if k_ub + k_sb == 0 {
         return None;
@@ -1631,6 +1643,7 @@ pub(super) fn pack_over_limit_readonly_buffers(
     Some(StageRoPack {
         group: RO_PACK_BIND_GROUP,
         binding: RO_PACK_BINDING,
+        direct: Vec::new(),
         entries,
     })
 }
@@ -1806,14 +1819,16 @@ mod tests {
         let rp = ro_pack.expect("ro_pack must fire on 16 UB + 16 SB");
         assert_eq!(rp.group, 3);
         assert_eq!(rp.binding, 5);
-        assert_eq!(rp.entries.len(), 5); // 4 excess UBs + 1 RO-SB to pay for pg6_ro_pack
+        // 4 excess UBs + all 4 RO-SBs (compute): 12 RW + pg6_ro_pack leave 3 direct alternates.
+        assert_eq!(rp.entries.len(), 8);
+        assert_eq!(rp.direct, vec![40, 41, 42]);
         for (idx, e) in rp.entries.iter().enumerate() {
             assert_eq!(e.slot, idx as u32);
         }
         let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
         assert!(audit.within_limits(), "audit must pass: {audit:?}");
         assert_eq!(audit.counts.uniform_buffers, 12);
-        assert_eq!(audit.counts.storage_buffers, 16);
+        assert_eq!(audit.counts.storage_buffers, 13); // alternates live only in the ro_pack table
         let mod_counts = StageBindingCounts::from_naga_module(&module);
         assert_eq!(mod_counts.uniform_buffers, 12);
         assert_eq!(mod_counts.storage_buffers, 16);
@@ -1823,6 +1838,7 @@ mod tests {
         assert!(emitted.contains("fn pg6_ro_pack_u32"), "WGSL:\n{emitted}");
         assert!(emitted.contains("fn pg6_ro_pack_vec4"), "WGSL:\n{emitted}");
         assert!(!emitted.contains("fn pg6_ro_pack_len"), "WGSL:\n{emitted}");
+        assert!(emitted.contains("@group(3) @binding(42)"), "WGSL:\n{emitted}");
     }
 
     #[test]
@@ -2277,7 +2293,8 @@ mod tests {
         );
 
         let rp = ro_pack.expect("ro_pack must fire");
-        assert_eq!(rp.entries.len(), 3); // cb12, cb13 + ro1
+        assert_eq!(rp.entries.len(), 4); // cb12, cb13 + ro0, ro1 (compute packs every RO-SB)
+        assert_eq!(rp.direct, vec![40]); // 14 RW + pg6_ro_pack leave one slot
         // RootConstants cb0 must stay direct, never packed into ro_pack.
         assert!(bindings.iter().any(|b| {
             b.name == "cb0"
@@ -2292,7 +2309,8 @@ mod tests {
         let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
         assert!(audit.within_limits());
         assert_eq!(audit.counts.uniform_buffers, 12);
-        assert_eq!(audit.counts.storage_buffers, 16);
+        assert_eq!(audit.counts.storage_buffers, 15);
+        assert_eq!(StageBindingCounts::from_naga_module(&module).storage_buffers, 16);
         // Must validate topological call order (`pg6_ro_pack_*` before `helper_read`) and round-trip!
         validate_and_roundtrip(&module);
     }
@@ -2302,6 +2320,7 @@ mod tests {
         let ro_pack = StageRoPack {
             group: RO_PACK_BIND_GROUP,
             binding: RO_PACK_BINDING,
+            direct: Vec::new(),
             entries: vec![
                 RoPackEntry {
                     slot: 0,

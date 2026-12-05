@@ -44,6 +44,8 @@ mod ir_globals;
 mod limits;
 #[path = "binding_pack_ro_coalesce.rs"]
 mod ro_coalesce;
+#[path = "binding_pack_ro_direct.rs"]
+mod ro_direct;
 #[path = "binding_pack_ro_pack.rs"]
 mod ro_pack;
 #[path = "binding_pack_st_spill.rs"]
@@ -99,6 +101,7 @@ pub use self::limits::{
 use self::limits::RUNTIME_OWNED_GROUP;
 pub use self::ro_coalesce::coalesce_readonly_storage_buffers_with_offsets;
 use self::ro_coalesce::coalesce_root_constant_readonly_storage_buffers;
+pub use self::ro_direct::{RO_DIRECT_FLAG, RO_DIRECT_GLOBAL_PREFIX};
 pub use self::ro_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
 pub use self::st_spill::{
     ST_SPILL_FN_DIMS_2D, ST_SPILL_FN_DIMS_3D, ST_SPILL_FN_STORE_RAW, ST_SPILL_GLOBAL_NAME,
@@ -697,7 +700,7 @@ pub fn compact_module_bindings_with_packs(
     // Step 9 (`st_spill`, `+1 SB`) is not starved at the SB ceiling; fall back to `limits` if the
     // reserved-SB attempt cannot pack cleanly.
     let pre_ro_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-    let ro_pack = if pre_ro_counts.storage_textures > limits.max_storage_textures
+    let mut ro_pack = if pre_ro_counts.storage_textures > limits.max_storage_textures
         && limits.max_storage_buffers > 0
         && st_spill::has_spillable_storage_texture(module, bindings)
     {
@@ -739,6 +742,19 @@ pub fn compact_module_bindings_with_packs(
         has_mesh_output,
         limits,
     );
+
+    // Step 10: spend the storage-buffer slots left over on `ro_pack` direct alternates
+    // (`@group(3) @binding(40 + j)`), so the runtime can bind large packed views instead of copying.
+    if let Some(rp) = ro_pack.as_mut() {
+        ro_direct::add_ro_pack_direct_alternates(
+            module,
+            bindings,
+            rt_arena,
+            has_mesh_output,
+            limits,
+            rp,
+        );
+    }
 
     (stats, ro_pack, st_spill)
 }

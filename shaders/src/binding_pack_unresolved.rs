@@ -818,8 +818,9 @@ mod tests {
                 .count(),
             2
         );
+        // The ro_pack direct alternates fill the stage up to 16 (they live only in the module).
         assert_eq!(
-            StageBindingCounts::from_wgsl_bindings(&bindings_rw, false, false).storage_buffers,
+            StageBindingCounts::from_naga_module(&mod_rw).storage_buffers,
             16
         );
         validate_and_roundtrip(&mod_rw);
@@ -1116,7 +1117,7 @@ mod tests {
 
         let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input");
         let limits = StageBindingLimits::webgpu_d3d12();
-        let stats = compact_module_bindings(
+        let (stats, ro_pack) = crate::binding_pack::compact_module_bindings_with_ro_pack(
             &mut module,
             &mut bindings,
             false,
@@ -1124,24 +1125,25 @@ mod tests {
             &BTreeSet::new(),
             limits,
         );
+        // Still over 16 SB, so this compute stage packs every read-only buffer into ro_pack.
+        let ro_pack = ro_pack.expect("ro_pack fires");
+        let lanes: Vec<_> = ro_pack
+            .entries
+            .iter()
+            .filter_map(|e| match e.source {
+                crate::reflect::SidecarBindingSource::LaneIndexedResourceHeap(h) => Some(h),
+                _ => None,
+            })
+            .collect();
 
         // `lane_b` (max_count 256) folded into `lane_a` (slot 30) -> SB drops 18 -> 17.
         // Because SB is still 17 > 16, `cb0` (same lane_64 source!) also folds into `lane_a` (UB 1 -> 0).
         assert_eq!(stats.duplicate_bindings_folded, 1);
         assert_eq!(stats.cbv_merged_into_storage, 1);
-        let lane_a = bindings
-            .iter()
-            .find(|b| b.group == 0 && b.binding == 30)
-            .expect("lane_a must survive");
-        match lane_a.source {
-            Some(WgslBindingSource::LaneIndexedResourceHeap(h)) => {
-                assert_eq!(h.max_count, 256, "surviving primary must retain max(64, 256)");
-            }
-            other => panic!("unexpected surviving source: {other:?}"),
-        }
+        assert_eq!(lanes.len(), 2, "lane_a and the different-shift lane_c stay distinct");
         assert!(
-            bindings.iter().any(|b| b.group == 0 && b.binding == 32),
-            "different shift lane_c must remain distinct"
+            lanes.iter().any(|h| h.max_count == 256),
+            "surviving primary must retain max(64, 256)"
         );
         validate_and_roundtrip(&module);
     }
