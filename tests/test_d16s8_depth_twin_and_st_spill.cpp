@@ -340,10 +340,10 @@ void test_d16s8_depth_twin_redirect_and_render_pass() {
                     if (wgsl.find("u32(round(clamp(d, 0.0, 1.0) * 65535.0))") != std::string::npos) {
                         saw_d16s8_in_wgsl = true;
                     }
-                    if (wgsl.find("f32(v.x & 0xFFFFu) / 65535.0") != std::string::npos) {
+                    if (wgsl.find("f32(v.x & 0xFFFFu) * bitcast<f32>(0x37800080u)") != std::string::npos) {
                         saw_d16s8_out_wgsl = true;
                     }
-                    if (wgsl.find("bitcast<f32>(v.x)") != std::string::npos) {
+                    if (wgsl.find("f32(v.x & 0xFFFFFFu) / 16777215.0") != std::string::npos) {
                         saw_d24s8_out_bitcast = true;
                     }
                 } else {
