@@ -127,20 +127,24 @@ public:
             f.params_writes = write ? 1u : 0u;
             f.params_reused = write ? 0u : 1u;
         } else {
-            encoder.set_compute_pipeline(pipeline_);
-            for (uint32_t first = 0; first < run_count_; first += copy_batch::kMaxSlotsPerWrite) {
+            // Every params write first (as the unbatched copies did), then the pipeline and the runs.
+            std::array<uint32_t, copy_batch::kMaxPending / copy_batch::kMaxSlotsPerWrite + 1> bases{};
+            uint32_t chunk = 0;
+            for (uint32_t first = 0; first < run_count_; first += copy_batch::kMaxSlotsPerWrite, ++chunk) {
                 const uint32_t slots = std::min(run_count_ - first, copy_batch::kMaxSlotsPerWrite);
-                const uint32_t base = alloc(slots * copy_batch::kSlotBytes);
+                bases[chunk] = alloc(slots * copy_batch::kSlotBytes);
                 const uint32_t bytes = write_params(first, slots);
-                encoder.write_buffer(params_ring_, base, staging_.data(), bytes);
+                encoder.write_buffer(params_ring_, bases[chunk], staging_.data(), bytes);
                 ++f.params_writes;
-                for (uint32_t r = 0; r < slots; ++r) {
-                    const Run& run = runs_[first + r];
-                    const uint32_t offset = base + r * copy_batch::kSlotBytes;
-                    const GpuSetBindGroup2Payload set{0u, run.bind_group, 1u, 0u};
-                    encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, set, &offset, sizeof(offset));
-                    encoder.dispatch_compute(run.groups, run.entries, 1u);
-                }
+            }
+            encoder.set_compute_pipeline(pipeline_);
+            for (uint32_t r = 0; r < run_count_; ++r) {
+                const Run& run = runs_[r];
+                const uint32_t offset = bases[r / copy_batch::kMaxSlotsPerWrite] +
+                                        (r % copy_batch::kMaxSlotsPerWrite) * copy_batch::kSlotBytes;
+                const GpuSetBindGroup2Payload set{0u, run.bind_group, 1u, 0u};
+                encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, set, &offset, sizeof(offset));
+                encoder.dispatch_compute(run.groups, run.entries, 1u);
             }
         }
         record(f);
