@@ -59,6 +59,7 @@
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/indirect_dispatch_split.h"
 #include "gpu/indirect_skip_table.h"
+#include "gpu/mesh_interstage_remap.h"
 #include "gpu/pso_cache.h"
 #include "gpu/recorded_resource_counts.h"
 #include "gpu/ring_span_guard.h"
@@ -539,7 +540,6 @@ struct MeshOutputLayout {
     uint32_t max_primitives = 0;  // 1..256
     uint32_t vertex_words = 0;    // 4 (position) + 4 per attribute location (at most kMaxMeshAttributes)
 };
-inline constexpr uint32_t kMaxMeshAttributes = 15;
 inline constexpr uint32_t kMeshOutputGroup = 3;
 // The runtime's mesh output buffer: every mesh dispatch writes it from offset 0 (GPU-ordered).
 inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
@@ -555,8 +555,8 @@ constexpr uint64_t mesh_compute_pack_key(uint64_t mesh_stage_key) noexcept {
 }
 // The runtime vertex shader of a mesh draw (entry point vs_main) and the shader identity it is
 // registered under (one per output layout).
-std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout);
-uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout) noexcept;
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr);
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr) noexcept;
 class MeshPipelineState;
 
 struct ViewRecord {

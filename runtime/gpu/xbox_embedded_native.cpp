@@ -236,4 +236,75 @@ const EmbeddedProgram* find_embedded(const EmbeddedNative& native, EmbeddedStage
     return nullptr;
 }
 
+bool parse_fssm_stage_params(const uint8_t* fssm, size_t size, EmbeddedStage stage, FssmStageParam* out,
+                             uint32_t max_out, uint32_t* out_count) noexcept {
+    if (out_count != nullptr) {
+        *out_count = 0;
+    }
+    if (fssm == nullptr || out == nullptr || max_out == 0 || size < kFssmHeader + 0x68 ||
+        u32(fssm, 0) != kFssmMagic || u32(fssm, 4) != kFssmVersion) {
+        return false;
+    }
+    const uint8_t* pl = fssm + kFssmHeader;
+    const size_t len = size - kFssmHeader;
+    if (u64(fssm, 8) != len || u64(pl, 0) != kGraphicsSlots) {
+        return false;
+    }
+    size_t slot_off = 0;
+    bool is_ps = false;
+    if (stage == EmbeddedStage::Vs) {
+        slot_off = 0x28;
+    } else if (stage == EmbeddedStage::Ms) {
+        slot_off = 0x48;
+    } else if (stage == EmbeddedStage::Ps) {
+        slot_off = 0x30;
+        is_ps = true;
+    } else {
+        return false;
+    }
+    const uint64_t rec = u64(pl, slot_off);
+    if (rec == kAbsent || !in(len, rec, kRecordBytes)) {
+        return false;
+    }
+    const uint64_t ext = rec + kRecordBytes;
+    uint32_t written = 0;
+    if (!is_ps) {
+        if (!in(len, ext, 0x18cu)) {
+            return false;
+        }
+        const uint32_t cnt = std::min<uint32_t>(u32(pl, static_cast<size_t>(ext) + 0x188u), 32u);
+        if (!in(len, ext + 0xc8u, uint64_t{cnt} * 6u)) {
+            return false;
+        }
+        const uint8_t* tbl = pl + static_cast<size_t>(ext) + 0xc8u;
+        for (uint32_t i = 0; i < cnt && written < max_out; ++i) {
+            const uint8_t* e = tbl + size_t{i} * 6u;
+            if (e[0] == 0) {
+                continue;
+            }
+            out[written++] = FssmStageParam{e[1], e[2]};
+        }
+    } else {
+        if (!in(len, ext, 0x128u)) {
+            return false;
+        }
+        const uint32_t cnt = std::min<uint32_t>(u32(pl, static_cast<size_t>(ext) + 0x124u), 32u);
+        if (!in(len, ext + 0x24u, uint64_t{cnt} * 8u)) {
+            return false;
+        }
+        const uint8_t* tbl = pl + static_cast<size_t>(ext) + 0x24u;
+        for (uint32_t i = 0; i < cnt && written < max_out; ++i) {
+            const uint8_t* e = tbl + size_t{i} * 8u;
+            if (e[0] == 0 || (e[2] & 0x0Fu) == 0) {
+                continue;
+            }
+            out[written++] = FssmStageParam{e[1], e[3]};
+        }
+    }
+    if (out_count != nullptr) {
+        *out_count = written;
+    }
+    return written > 0;
+}
+
 }  // namespace playgta6::gpu::d3d12_guest::xbox

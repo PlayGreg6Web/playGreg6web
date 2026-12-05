@@ -42,6 +42,16 @@ struct EmbeddedNative {
     std::vector<EmbeddedProgram> programs;
 };
 
+struct FssmStageParam {
+    uint8_t semantic_reg = 0;
+    uint8_t location = 0;
+};
+
+// Parses FSSM inter-stage output (Vs/Ms) or input (Ps) semantic-to-location mappings.
+// Returns true and writes up to `max_out` entries to `out` (and count to `out_count`).
+bool parse_fssm_stage_params(const uint8_t* fssm, size_t size, EmbeddedStage stage, FssmStageParam* out,
+                             uint32_t max_out, uint32_t* out_count) noexcept;
+
 // Extracts the native programs of a DXBC container. True with no programs when the container
 // has no XDAT table or no native entry; false (error set) when one is malformed.
 bool extract_embedded_native(const uint8_t* container, size_t size, EmbeddedNative* out, std::string* error);

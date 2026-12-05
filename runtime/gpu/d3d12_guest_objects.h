@@ -975,6 +975,8 @@ public:
         uint64_t code_identity = 0;  // FNV-1a 64 over the code range only
         uint32_t code_bytes = 0;
         uint32_t metadata_bytes = 0;
+        std::array<xbox::FssmStageParam, 32> stage_params{};
+        uint8_t stage_param_count = 0;
     };
     using DxilDigest = std::array<uint8_t, 16>;
     // Reads a stage's code and metadata (false: unreadable, diagnosed). With `index`, the stage is

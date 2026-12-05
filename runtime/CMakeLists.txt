@@ -418,6 +418,10 @@ else()
     target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)
     add_test(NAME test_readback_scratch_guard COMMAND test_readback_scratch_guard)
 
+    add_executable(test_mesh_remap_and_depth24 ../tests/test_mesh_remap_and_depth24.cpp)
+    target_link_libraries(test_mesh_remap_and_depth24 PRIVATE playgta6_core)
+    add_test(NAME test_mesh_remap_and_depth24 COMMAND test_mesh_remap_and_depth24)
+
     add_executable(test_console_layout_sizes ../tests/test_console_layout_sizes.cpp)
     target_link_libraries(test_console_layout_sizes PRIVATE playgta6_core)
     add_test(NAME test_console_layout_sizes COMMAND test_console_layout_sizes)

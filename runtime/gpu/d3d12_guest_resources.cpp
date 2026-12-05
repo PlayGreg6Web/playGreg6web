@@ -1,4 +1,5 @@
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/d3d12_uniform_home_share.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/int_storage_redirect.h"
 #include "gpu/pipeline_draw_table.h"
@@ -4253,6 +4254,10 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
     if (!com::read_guest(cpu_address_for_gpu(va), &probe, 1)) {
         return false;  // GPU-only memory: no bytes to copy
     }
+    if (std::lock_guard<std::mutex> sl(storage_relocation_mutex_);
+        find_shared_storage_home_for_uniform<decltype(storage_relocations_), RelocatedStorageKey>(
+            storage_relocations_, va, need, bridge::kUniformOffsetAlignment,
+            [&](RelocatedStorage& rs) { touch_storage_lru(rs, present_epoch()); }, buffer_id, offset)) return true;
     std::lock_guard<std::mutex> lock(relocation_mutex_);
     auto it = relocations_.find({va, size, need});
     if (it == relocations_.end()) {
@@ -6357,6 +6362,8 @@ void embedded_native_stage(Device& dev, const std::vector<uint8_t>& bytes, xbox:
     out->identity = native_stage_identity(p->code.data(), p->code.size(), native.fssm.data(), native.fssm.size());
     out->code_bytes = static_cast<uint32_t>(p->code.size());
     out->metadata_bytes = static_cast<uint32_t>(native.fssm.size());
+    uint32_t parsed_cnt = 0;
+    if (xbox::parse_fssm_stage_params(native.fssm.data(), native.fssm.size(), want, out->stage_params.data(), 32, &parsed_cnt)) out->stage_param_count = static_cast<uint8_t>(parsed_cnt);
     if (PipelineDump* dump = dev.pipeline_dump()) {
         const auto kind = want == xbox::EmbeddedStage::Ps   ? PipelineDump::NativeStageKind::Pixel
                           : want == xbox::EmbeddedStage::Cs ? PipelineDump::NativeStageKind::Compute
@@ -7114,7 +7121,9 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         return placeholder("mesh shaders (pipeline layout)");
     }
     const uint64_t stage_identity = bridge::mesh_compute_pack_key(ms_id);
-    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(output);
+    bridge::MeshInterstageRemap mesh_remap{};
+    const auto* remap_ptr = (ps_id != 0 && bridge::build_mesh_interstage_remap(embedded_ms.stage_params.data(), embedded_ms.stage_param_count, embedded_ps.stage_params.data(), embedded_ps.stage_param_count, output.vertex_words >= 4 ? (output.vertex_words - 4u) / 4u : 0u, &mesh_remap)) ? &mesh_remap : nullptr;
+    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(output, remap_ptr);
     {
         std::lock_guard<std::mutex> lock(pack_mutex_);
         const auto module_for = [&](uint64_t key, GpuShaderStage stage, const std::string& code) {
@@ -7122,7 +7131,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         };
         register_shader_module(stage_identity, module_for(ms_key, GpuShaderStage::Compute, pack_key_code(ms_key)));
         pipeline_draw_table().note_alias(ms_id, ms_key);
-        register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output)));
+        register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output, remap_ptr)));
         if (ps_id != 0) {
             register_shader_module(ps_id, module_for(ps_key, GpuShaderStage::Fragment,
                                                      pack_key_code(ps_key, pack_binding_shift(ps_key))));

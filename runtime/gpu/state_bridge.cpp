@@ -3146,11 +3146,13 @@ uint32_t mesh_max_groups(const MeshOutputLayout& l) noexcept {
     return static_cast<uint32_t>(std::min<uint64_t>(fit, kMaxIndirectWorkgroups));
 }
 
-std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& l) {
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& l, const MeshInterstageRemap* remap) {
     const uint32_t attributes = l.vertex_words >= 4 ? (l.vertex_words - 4u) / 4u : 0u;
+    const bool use_remap = remap != nullptr && remap->count > 0;
+    const uint32_t out_count = use_remap ? std::min<uint32_t>(remap->count, kMaxMeshAttributes) : attributes;
     std::string w;
     w += "struct VsOut {\n    @builtin(position) position: vec4<f32>,\n";
-    for (uint32_t a = 0; a < attributes; ++a) {
+    for (uint32_t a = 0; a < out_count; ++a) {
         w += "    @location(" + std::to_string(a) + ") a" + std::to_string(a) + ": vec4<f32>,\n";
     }
     w += "}\n";
@@ -3189,19 +3191,35 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
     let v = rec + 4u + ms_out[tri + k % 3u] * VERTEX_WORDS;
     o.position = load4(v);
 )";
-    for (uint32_t a = 0; a < attributes; ++a) {
-        w += "    o.a" + std::to_string(a) + " = load4(v + " + std::to_string(4u + 4u * a) + "u);\n";
+    for (uint32_t a = 0; a < out_count; ++a) {
+        const uint32_t src_slot = use_remap ? static_cast<uint32_t>(remap->slot[a]) : a;
+        if (src_slot < attributes) {
+            w += "    o.a" + std::to_string(a) + " = load4(v + " + std::to_string(4u + 4u * src_slot) + "u);\n";
+        } else {
+            w += "    o.a" + std::to_string(a) + " = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n";
+        }
     }
     w += "    return o;\n}\n";
     return w;
 }
 
-uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l) noexcept {
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshInterstageRemap* remap) noexcept {
     uint64_t h = 0xcbf29ce484222325ull;
     const uint32_t words[4] = {0x4d534456u /* "MSDV" */, l.max_vertices, l.max_primitives, l.vertex_words};
     for (uint32_t word : words) {
         for (int b = 0; b < 4; ++b) {
             h ^= (word >> (8 * b)) & 0xFFu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    if (remap != nullptr && remap->count > 0) {
+        const uint32_t cnt = std::min<uint32_t>(remap->count, kMaxMeshAttributes);
+        h ^= 0x52u;
+        h *= 0x100000001b3ull;
+        h ^= cnt & 0xFFu;
+        h *= 0x100000001b3ull;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            h ^= remap->slot[i];
             h *= 0x100000001b3ull;
         }
     }
