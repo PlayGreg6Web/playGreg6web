@@ -1,4 +1,5 @@
 #include "gpu/state_bridge.h"
+#include "gpu/ro_pack_cap.h"
 
 #include <algorithm>
 #include <bit>
@@ -204,7 +205,7 @@ StateBridgeDevice::StateBridgeDevice(d3d::DescriptorHeapRegistry& heaps,
     : heaps_(heaps),
       options_(std::move(options)),
       resource_states_(resource_states),
-      ro_pack_pool_(options_.ro_pack_pool),
+      ro_pack_pool_(ro_pack::effective_pool_config(options_.ro_pack_pool)),
       st_spill_pool_(options_.st_spill_pool),
       bind_group_budget_(options_.max_live_bind_groups.value_or(gpu::default_bind_group_budget_from_env())),
       uav_draw_targets_(options_.max_uav_dummy_targets) {
@@ -8155,7 +8156,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                                                : kMaxUniformBindingSize;
                     src_bytes = std::min<uint64_t>({room, block, kMaxUniformBindingSize});
                 } else {
-                    src_bytes = std::min<uint64_t>(room, ro_pack::kDefaultMaxEntryBytes);
+                    src_bytes = room;  // no view size: build_pack_plan caps (and counts) it
                 }
             } else {
                 src_bytes = e.size;
@@ -8248,8 +8249,8 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         }
     }
 
-    ro_pack::build_pack_plan(ro_pack_resolved_scratch_, &ro_pack_plan_scratch_, ro_pack::kDefaultMaxEntryBytes,
-                             device_.options().ro_pack_pool.max_slab_bytes);
+    ro_pack::build_pack_plan(ro_pack_resolved_scratch_, &ro_pack_plan_scratch_, ro_pack::entry_cap_bytes(),
+                             ro_pack::set_cap_bytes(device_.options().ro_pack_pool.max_slab_bytes));
     bool wrapped = false;
     const ro_pack::Slice slice =
         device_.ro_pack_allocate_slice(ro_pack_plan_scratch_.total_bytes, encoder_, &wrapped);
@@ -8291,6 +8292,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     compute_groups_.clear();
     compute_pass_valid_ = false;
     note_recorded_resources(ro_pack_pin_scratch_);
+    ro_pack::note_plan(ro_pack_plan_scratch_);
 
     ++stats_.ro_pack_dispatches;
     stats_.ro_pack_copies += ro_pack_plan_scratch_.copies.size();
