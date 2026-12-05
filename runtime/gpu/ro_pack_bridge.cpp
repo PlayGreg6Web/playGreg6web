@@ -37,7 +37,7 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
         }
         const uint64_t view_words = e.src_byte_size / 4ull;
         out->view_bytes += view_words * 4ull;
-        out->max_view_bytes = std::max(out->max_view_bytes, view_words * 4ull);
+        out->max_view_bytes = std::max<uint64_t>(out->max_view_bytes, view_words * 4ull);
         if (view_words * 4ull > kDefaultMaxEntryBytes) {
             ++out->over_default_entries;
             out->over_default_bytes += view_words * 4ull;
