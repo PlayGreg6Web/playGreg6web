@@ -1961,6 +1961,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         staged.push_back(std::move(st));
     }
 
+    upload_class::TexReason upload_reason = upload_class::TexReason::Initial;
+    bool evict_same = false;
+    uint64_t evict_age = 0;
+    uint64_t pass_bytes = 0;
     uint32_t held_floor = 0;
     // Host reallocation (see gpu/texture_budget.h): set below when the host texture is re-created.
     bool host_recreate = false;
@@ -2041,6 +2045,17 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 cur.window_checked = true;
             }
             return false;
+        }
+        if (skip_streaming_hash) {
+            upload_reason = upload_class::TexReason::Streaming;
+        } else if (host_recreate) {
+            upload_reason = upload_class::TexReason::Recreate;
+        } else if (cur.host_evicted) {
+            upload_reason = upload_class::TexReason::AfterEvict;
+            evict_same = cur.evicted_hash != 0 && cur.evicted_hash == hash;
+            evict_age = present_epoch() - std::min(present_epoch(), cur.evicted_present);
+        } else if (was_ever_uploaded) {
+            upload_reason = upload_class::TexReason::Changed;
         }
         cur.last_upload_hash = skip_streaming_hash ? 0 : hash;
         cur.ever_uploaded = true;
@@ -2244,7 +2259,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             count_work(Work::TextureUploads);
             note_upload(len);
             note_texture_upload();
+            pass_bytes += len;
         }
+    }
+    if (pass_bytes != 0) {
+        upload_class::note_texture(upload_reason, pass_bytes, evict_same, evict_age);
     }
     if (used_pad_scratch && pad_scratch.capacity > kMaxRetainedPadScratch) {
         pad_scratch.release();
@@ -2257,6 +2276,7 @@ void Device::note_address_texture_evicted(const AddressTextureKey& key) {
         evicted_address_keys_.clear();
     }
     evicted_address_keys_.insert(AddressTextureKeyHash{}(key));
+    address_thrash_.note_evicted(AddressTextureKeyHash{}(key), present_epoch());
     small_texture_pool().note_address_eviction();
 }
 
@@ -2365,6 +2385,12 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                                                ? address_textures_.find(key_it->second)
                                                : address_textures_.end();
                     if (victim_it != address_textures_.end() && victim_it->second.id == cand.resource_id) {
+                        if (address_thrash_.is_hot(AddressTextureKeyHash{}(victim_it->first), cur_frame)) {
+                            upload_class::note_address_kept(1);
+                            ++round_skipped;
+                            continue;
+                        }
+                        upload_class::note_address_evictions(/*count_cap=*/false, 1);
                         const uint32_t victim = victim_it->second.id;
                         const uint64_t victim_bytes = victim_it->second.budget_bytes;
                         const uint64_t freed = victim_bytes != 0 ? victim_bytes : cand.bytes;
@@ -2399,6 +2425,8 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                                 copy_destinations_.count(cand.resource_id) == 0u &&
                                 readback_owned_.count(cand.resource_id) == 0u) {
                                 create_payload = tt.create;
+                                tt.evicted_present = present_epoch();
+                                tt.evicted_hash = tt.last_upload_hash;
                                 tt.host_evicted = true;
                                 tt.ever_uploaded = false;
                                 tt.last_upload_hash = 0;
@@ -2537,6 +2565,8 @@ void Device::reset_evicted_texture_upload_state(uint32_t resource_id) {
     if (!tt.evictable_placed || tt.host_evicted) {
         return;
     }
+    tt.evicted_present = present_epoch();
+    tt.evicted_hash = tt.last_upload_hash;
     tt.host_evicted = true;
     tt.ever_uploaded = false;
     tt.last_upload_hash = 0;
@@ -2704,7 +2734,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             drop = CommandEncoder{};
         }
     }
-    if (address_textures_.size() >= kMaxAddressTextures) {
+    if (address_textures_.size() >= std::max(kMaxAddressTextures, address_scan_floor_)) {
         // Drop the least recently used down to kMaxAddressTextures - kAddressTextureEvictBatch in one
         // pass, preferring:
         //   1. textures not referenced by the frame being recorded (!in_frame),
@@ -2715,6 +2745,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             bool in_frame;
             bool pending;
             uint64_t use;
+            bool hot = false;  // re-created soon after an eviction (gpu/address_thrash_guard.h)
         };
         std::vector<Candidate> candidates;
         std::vector<uint32_t> scan_ids;
@@ -2726,7 +2757,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
                 const uint32_t cid = i->second.id;
                 scan_ids.push_back(cid);
                 candidates.push_back(Candidate{i, use_scan.in_frame(cid), false,
-                                               std::max(i->second.last_use, use_scan.last_use_tick(cid))});
+                                               std::max(i->second.last_use, use_scan.last_use_tick(cid)),
+                                               address_thrash_.is_hot(AddressTextureKeyHash{}(i->first), cur_frame)});
             }
         }
         {
@@ -2739,6 +2771,9 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         const size_t keep = kMaxAddressTextures - std::min(kAddressTextureEvictBatch, kMaxAddressTextures);
         const size_t n_evict = std::min(candidates.size(), candidates.size() - std::min(candidates.size(), keep) + 1u);
         const auto older = [](const Candidate& a, const Candidate& b) {
+            if (a.hot != b.hot) {
+                return !a.hot;
+            }
             if (a.in_frame != b.in_frame) {
                 return !a.in_frame;
             }
@@ -2761,7 +2796,16 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         std::vector<uint32_t> victim_ids;
         victims.reserve(n_evict);
         victim_ids.reserve(n_evict);
+        // Hot keys are kept (the cache grows past the ceiling) up to kAddressTextureHardMax; a scan that
+        // evicted fewer than asked is not repeated before kAddressTextureEvictBatch more creates.
+        const bool keep_hot = address_textures_.size() < kAddressTextureHardMax;
+        size_t evicted_now = 0;
         for (size_t v = 0; v < n_evict; ++v) {
+            if (keep_hot && candidates[v].hot) {
+                upload_class::note_address_kept(n_evict - v);
+                break;
+            }
+            ++evicted_now;
             const auto oldest = candidates[v].it;
             Victim victim{oldest->second.id, oldest->second, candidates[v].in_frame,
                           bridge_->is_resource_recorded(oldest->second.id), candidates[v].pending, false};
@@ -2778,6 +2822,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             victims.push_back(victim);
             victim_ids.push_back(victim.id);
         }
+        address_scan_floor_ = evicted_now < n_evict ? address_textures_.size() + kAddressTextureEvictBatch : 0u;
+        upload_class::note_address_evictions(/*count_cap=*/true, evicted_now);
         bridge_->unregister_resources(victim_ids);
         // Cancel still-deferred creates for victims not referenced by the current frame or any
         // recorded command list under a single submit_mutex_ lock.
@@ -2836,6 +2882,10 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         }
     }
     small_texture_pool().note_address_miss(evicted_address_keys_.erase(AddressTextureKeyHash{}(key)) != 0);
+    if (const AddressThrashGuard::MissResult miss = address_thrash_.on_miss(AddressTextureKeyHash{}(key), cur_frame);
+        miss.recreate) {
+        upload_class::note_address_recreate(miss.age);
+    }
 
     // Backlog 38: the host texture of a released texture of the same shape is reused; every texel of
     // every mip is zeroed below (on the GPU when the consumer can), so nothing of its previous
@@ -4389,6 +4439,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return true;  // another thread placed the same range meanwhile
     }
     count_work(Work::StorageRelocationMisses);
+    {
+        upload_class::EvictedKeyMemo::Entry was{};
+        const bool evicted = storage_evicted_keys_.take(storage_memo_key(key), &was);
+        upload_class::note_relocation_miss(write_len, evicted, evicted && was.hash == hash,
+                                           present - std::min(present, was.present));
+    }
 
     CommandEncoder enc;
     uint32_t target_buf = 0;
@@ -4414,6 +4470,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
         storage_slot_tracker_.erase(&it->second);
+        storage_evicted_keys_.note_evicted(storage_memo_key(it->first), it->second.last_hash, present);
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     };
@@ -4643,6 +4700,7 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
         storage_slot_tracker_.erase(&it->second);
+        storage_evicted_keys_.note_evicted(storage_memo_key(it->first), it->second.last_hash, present_epoch());
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     }

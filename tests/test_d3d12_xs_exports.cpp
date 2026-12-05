@@ -6847,7 +6847,7 @@ void test_storage_relocation_reuse_waits_for_presents() {
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
-    constexpr size_t kEntries = 512;  // Device::relocate_storage_buffer's soft bound
+    constexpr size_t kEntries = dg::Device::kStorageRelocationSoftEntries;
     std::vector<uint8_t> ring((kEntries + 2) * 256);
     for (size_t i = 0; i < ring.size(); ++i) {
         ring[i] = static_cast<uint8_t>(i * 7u + 1u);
@@ -6892,7 +6892,7 @@ void test_storage_relocation_keeps_large_frame_working_set() {
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
-    constexpr size_t kRanges = 3000;
+    constexpr size_t kRanges = 4 * dg::Device::kStorageRelocationSoftEntries + 1000;
     static_assert(kRanges > 4 * dg::Device::kStorageRelocationSoftEntries);
     std::vector<uint8_t> ring((kRanges + 1) * 256);
     for (size_t i = 0; i < ring.size(); ++i) {
@@ -11718,7 +11718,7 @@ void test_window_indexed_relocation_and_buffer_flushes() {
             CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - ss1 == kStorageCount + 1);
         }
 
-        // 8. Storage home eviction & reuse invalidation: fill past kStorageRelocationSoftEntries (512),
+        // 8. Storage home eviction & reuse invalidation: fill past kStorageRelocationSoftEntries,
         // advance presents so old homes settle and are reused, and verify writes to the new occupant
         // upload while writes to an evicted VA do not touch the reused home.
         {
