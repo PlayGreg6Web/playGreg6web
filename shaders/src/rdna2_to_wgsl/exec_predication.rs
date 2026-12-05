@@ -43,9 +43,9 @@ pub(super) fn is_exec_masked_side_effect_inst(inst: &Rdna2Instruction) -> bool {
                         | DsLdsOp::Write2 { .. }
                         | DsLdsOp::Atomic { .. }
                 ) | DsPlanOp::SignedAtomic { .. }
+                    | DsPlanOp::Cmpst { .. }
                     | DsPlanOp::Write2B64 { .. }
                     | DsPlanOp::WriteD16Hi
-                    | DsPlanOp::Append
                     | DsPlanOp::OrderedCount
                     | DsPlanOp::WriteAddTid
             )

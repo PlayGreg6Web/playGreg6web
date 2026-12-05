@@ -2231,6 +2231,20 @@ pub(super) fn plan_program(
                             vgprs.insert(*vdst);
                             written_vgprs.insert(*vdst);
                         }
+                        DsPlanOp::Cmpst { returns_value } => {
+                            uses_lds = true;
+                            uses_lds_atomics = true;
+                            for &reg in &[data0, data1] {
+                                vgprs.insert(*reg);
+                                if !written_vgprs.contains(reg) {
+                                    read_before_write_vgprs.insert(*reg);
+                                }
+                            }
+                            if returns_value {
+                                vgprs.insert(*vdst);
+                                written_vgprs.insert(*vdst);
+                            }
+                        }
                         DsPlanOp::ReadAddTid => {
                             uses_lds = true;
                             vgprs.insert(*vdst);
@@ -3278,6 +3292,7 @@ pub(super) fn plan_program(
         storage_tex_slots,
         uses_lds,
         uses_lds_atomics,
+        lds_dwords: super::lds_extended::compute_lds_dwords(active, uses_lds, uses_wave_lds),
         uses_wave_lds,
         wave_emul_mode: options.wave_emul_mode,
         is_wave32,

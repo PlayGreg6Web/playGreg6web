@@ -931,6 +931,7 @@ pub(super) struct ProgramPlan {
     pub(super) storage_tex_slots: Vec<ResourceKey>,
     pub(super) uses_lds: bool,
     pub(super) uses_lds_atomics: bool,
+    pub(super) lds_dwords: u32,
     pub(super) uses_wave_lds: bool,
     pub(super) wave_emul_mode: WaveEmulMode,
     pub(super) is_wave32: bool,
@@ -1692,6 +1693,9 @@ pub(super) enum DsPlanOp {
         op: DsSignedAtomicOp,
         returns_value: bool,
     },
+    Cmpst {
+        returns_value: bool,
+    },
     Write2B64 {
         #[allow(dead_code)]
         stride_bytes: u32,
@@ -1722,6 +1726,12 @@ pub(super) fn ds_plan_op(op: u8) -> Option<DsPlanOp> {
         });
     }
     match op {
+        0x10 => Some(DsPlanOp::Cmpst {
+            returns_value: false,
+        }),
+        0x30 => Some(DsPlanOp::Cmpst {
+            returns_value: true,
+        }),
         0x3E => Some(DsPlanOp::Append),
         0x3F => Some(DsPlanOp::OrderedCount),
         0x4E => Some(DsPlanOp::Write2B64 { stride_bytes: 8 }),

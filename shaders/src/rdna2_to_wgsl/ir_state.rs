@@ -25,7 +25,7 @@ use super::isa_helpers::{
 };
 use super::sdwa::SdwaOperand;
 use super::types::{
-    FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET, LDS_WORKGROUP_DWORDS,
+    FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET,
     MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType, WgslBindingInfo,
     WgslBindingSource,
 };
@@ -100,6 +100,7 @@ pub(super) struct IrEmitter {
     pub(super) storage_tex_globals:
         BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, StorageFormat)>,
     pub(super) lds_global: Option<Handle<GlobalVariable>>,
+    pub(super) lds_dwords: u32,
     pub(super) wave_lds_global: Option<Handle<GlobalVariable>>,
     pub(super) wave_emul_mode: WaveEmulMode,
     pub(super) is_wave32: bool,
@@ -1209,7 +1210,7 @@ impl IrEmitter {
                 TypeInner::Array {
                     base: lds_elem_ty,
                     size: ArraySize::Constant(
-                        NonZeroU32::new(LDS_WORKGROUP_DWORDS).unwrap_or(NonZeroU32::MIN),
+                        NonZeroU32::new(plan.lds_dwords).unwrap_or(NonZeroU32::MIN),
                     ),
                     stride: 4,
                 },
@@ -1854,6 +1855,7 @@ impl IrEmitter {
             storage_buf_globals,
             storage_tex_globals,
             lds_global,
+            lds_dwords: plan.lds_dwords,
             wave_lds_global,
             wave_emul_mode: plan.wave_emul_mode,
             is_wave32: plan.is_wave32,

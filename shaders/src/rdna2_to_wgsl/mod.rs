@@ -24,6 +24,7 @@ mod frag_inputs;
 mod ir_helpers;
 mod ir_state;
 mod isa_helpers;
+mod lds_extended;
 mod mem_buffer_lds;
 mod mem_image_exp;
 mod origin_analysis;
@@ -47,6 +48,8 @@ mod tests;
 mod tests_dpp_legacy;
 #[cfg(test)]
 mod tests_exec_predication;
+#[cfg(test)]
+mod tests_lds_append_cas;
 #[cfg(test)]
 mod tests_mesh_v5;
 #[cfg(test)]

@@ -596,7 +596,8 @@ impl IrEmitter {
             TypeInner::Array {
                 base: self.types.u32_ty,
                 size: ArraySize::Constant(
-                    NonZeroU32::new(LDS_WORKGROUP_DWORDS).unwrap_or(NonZeroU32::MIN),
+                    NonZeroU32::new(self.lds_dwords.max(LDS_WORKGROUP_DWORDS))
+                        .unwrap_or(NonZeroU32::MIN),
                 ),
                 stride: 4,
             },
@@ -620,7 +621,7 @@ impl IrEmitter {
     /// `@builtin(local_invocation_index)` when `plan.rs` did not pre-declare `v0..=v2`
     /// (for opcodes handled directly in `mem_buffer_lds.rs` such as `buffer_atomic_smin/smax`
     /// and D16 LDS ops).
-    fn load_vgpr_u32_with_compute_id_fallback(&mut self, reg: u8) -> Handle<Expression> {
+    pub(super) fn load_vgpr_u32_with_compute_id_fallback(&mut self, reg: u8) -> Handle<Expression> {
         if self.vgpr_locals.contains_key(&reg) {
             let f = self.load_vgpr_f32(reg);
             self.bitcast_f32_to_u32(f)
@@ -2651,7 +2652,11 @@ impl IrEmitter {
             left: eff_addr,
             right: two,
         });
-        let mask = self.lit_u32(LDS_WORKGROUP_INDEX_MASK);
+        let mask = self.lit_u32(if self.lds_dwords > LDS_WORKGROUP_DWORDS {
+            self.lds_dwords - 1
+        } else {
+            LDS_WORKGROUP_INDEX_MASK
+        });
         self.emit_expr(Expression::Binary {
             op: BinaryOperator::And,
             left: dword_idx,
@@ -3108,6 +3113,12 @@ impl IrEmitter {
                 }
             }
             return true;
+        }
+        if matches!(op, 0x10 | 0x30) {
+            return self.translate_ds_cmpst(offset0, offset1, addr, data0, data1, vdst, op == 0x30);
+        }
+        if op == 0x3E {
+            return self.translate_ds_append(offset0, offset1, vdst);
         }
         if matches!(op, 0xA0..=0xA7) {
             return self.translate_ds_d16(op, offset0, offset1, addr, data0, vdst);
