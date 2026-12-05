@@ -612,10 +612,12 @@ pub(super) fn plan_program(
     let active = &instructions[..active_inst_count];
     let reachable_inst = compute_cfg_reachable_insts(active);
     let mut desc_analysis = analyze_vsharp_indirections(shader_bytes, active, stage, is_mesh);
+    let compute_pgm_rsrc2 = options.fssm_meta.as_ref().and_then(|m| m.cs_pgm_rsrc2);
     if stage == ShaderStage::Compute && !is_mesh {
         let tgid_overlap_mask = detect_speculative_tgid_overlap_mask(
             active,
             options.workgroup_id_sgpr_base,
+            compute_pgm_rsrc2,
             &desc_analysis,
         );
         if tgid_overlap_mask != 0 {
@@ -2604,6 +2606,17 @@ pub(super) fn plan_program(
 
     let mut workgroup_size = if is_mesh {
         [options.workgroup_size[0].clamp(1, MAX_MESH_VERTICES), 1, 1]
+    } else if stage == ShaderStage::Compute
+        && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
+        && let Some(native) = options
+            .fssm_meta
+            .as_ref()
+            .and_then(|m| m.cs_num_threads)
+            .filter(|&t| native_workgroup_size_fits(t))
+    {
+        // The stage's own `COMPUTE_NUM_THREAD_*`: the hardware thread-ID VGPRs (`v0..v2`) and the
+        // per-workgroup tiling the code assumes only hold for that shape.
+        native
     } else {
         [
             options.workgroup_size[0].max(1),
@@ -2647,6 +2660,7 @@ pub(super) fn plan_program(
             active,
             is_mesh,
             options.workgroup_id_sgpr_base,
+            compute_pgm_rsrc2,
             &sgprs,
             &read_before_write_sgprs,
             &written_sgprs,
@@ -3581,3 +3595,11 @@ mod tests {
     }
 }
 
+/// Whether a native `COMPUTE_NUM_THREAD_*` shape fits WebGPU's default compute limits
+/// (`maxComputeWorkgroupSizeX/Y/Z` 256/256/64, `maxComputeInvocationsPerWorkgroup` 256).
+fn native_workgroup_size_fits([x, y, z]: [u32; 3]) -> bool {
+    (1..=256).contains(&x)
+        && (1..=256).contains(&y)
+        && (1..=64).contains(&z)
+        && x * y * z <= 256
+}
