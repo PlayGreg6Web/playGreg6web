@@ -4445,7 +4445,7 @@ size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shif
                 b.binding = static_cast<uint16_t>(b.binding + shift);
             }
         }
-        r.group0_binding_shift = shift;
+        r.group0_binding_shift = static_cast<uint16_t>(shift);  // < kMaxGroup0Binding
         ++shifted;
     }
     return shifted;

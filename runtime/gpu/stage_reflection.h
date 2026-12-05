@@ -1041,7 +1041,8 @@ struct StageReflection {
     // Set by shift_legacy_fragment_bindings: every @group(0) binding number of the stage was raised
     // by this much, so the module built for the stage must be renumbered the same way
     // (pack_key_code(key, shift)). 0 = numbered as translated.
-    uint32_t group0_binding_shift = 0;
+    uint16_t group0_binding_shift = 0;  // 1..999 (m1_model.h)
+    uint8_t ro_pack_direct = 0;  // `ro_pack.direct` alternates @group(3) @binding(40..) (ro_pack_direct.h)
     ReflectedStage stage = ReflectedStage::Vertex;
     bool has_mesh_output : 1 = false;
     // Phase 1 lossless over-limit read-only buffer mega-packing (`ro_pack`, @group(3) @binding(5),
@@ -1063,7 +1064,6 @@ struct StageReflection {
     // group 3 (dyn_heap_bridge.h), not joined into groups 0..2.
     bool has_dyn_heap : 1 = false;
     uint16_t pack_pool_id_ = 0;
-    uint8_t ro_pack_direct = 0;  // `ro_pack.direct` alternates @group(3) @binding(40..) (ro_pack_direct.h)
 
     std::span<const ReflectedBinding> ro_pack_entries() const noexcept {
         return detail::lookup_ro_pack_entries(pack_pool_id_);
