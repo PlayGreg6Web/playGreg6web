@@ -35,6 +35,12 @@ pub const RO_PACK_BIND_GROUP: u32 = 3;
 /// Reserved WebGPU binding index for the read-only buffer compaction arena (`@group(3) @binding(5)`).
 pub const RO_PACK_BINDING: u32 = 5;
 
+/// First `@group(3)` binding of the `ro_pack` direct alternates (`pg6_ro_direct_j` at `40 + j`).
+pub const RO_PACK_DIRECT_BINDING_BASE: u32 = 40;
+
+/// At most this many direct alternates (WebGPU's 16 storage buffers per stage minus `pg6_ro_pack`).
+pub const RO_PACK_MAX_DIRECT: u32 = 15;
+
 /// Reserved WebGPU bind group for the over-limit storage-texture spill arena (`@group(3) @binding(6)`).
 pub const ST_SPILL_BIND_GROUP: u32 = 3;
 
@@ -641,6 +647,10 @@ pub struct StageRoPack {
     pub group: u32,
     pub binding: u32,
     pub entries: Vec<RoPackEntry>,
+    /// `@group(3)` bindings of the direct alternates (`RO_PACK_DIRECT_BINDING_BASE + j`, contiguous;
+    /// empty when the stage has none). A slot whose header length word has bit 31 set reads
+    /// `pg6_ro_direct_j` (`j = base >> 8`) at word `(base & 0xff) + word_idx` instead of the pack.
+    pub direct: Vec<u32>,
 }
 
 impl StageRoPack {
@@ -663,6 +673,12 @@ impl StageRoPack {
                 });
             }
             let _ = writeln!(out, "{indent}  ]");
+        }
+        if !self.direct.is_empty() {
+            // Only stages with alternates get the key, so every other stage stays byte-identical.
+            out.truncate(out.len() - 1);
+            let list: Vec<String> = self.direct.iter().map(u32::to_string).collect();
+            let _ = writeln!(out, ",\n{indent}  \"direct\": [{}]", list.join(", "));
         }
         let _ = write!(out, "{indent}}}");
     }
@@ -958,6 +974,7 @@ impl StageReflectionSidecar {
                         group: rp.group,
                         binding: rp.binding,
                         entries,
+                        direct: rp.direct.clone(),
                     });
                 }
             }
@@ -1768,6 +1785,17 @@ impl StageReflectionSidecar {
                 if !has_ro_pack_binding {
                     errors.push(format!(
                         "stage {hash_hex}: ro_pack table present without matching @group({RO_PACK_BIND_GROUP}) @binding({RO_PACK_BINDING}) ro_pack binding"
+                    ));
+                }
+                let direct_ok = rp.direct.len() <= RO_PACK_MAX_DIRECT as usize
+                    && rp.direct.len() <= rp.entries.len()
+                    && (0u32..)
+                        .zip(&rp.direct)
+                        .all(|(j, &b)| b == RO_PACK_DIRECT_BINDING_BASE + j);
+                if !direct_ok {
+                    errors.push(format!(
+                        "stage {hash_hex}: ro_pack direct bindings {:?} must be {RO_PACK_DIRECT_BINDING_BASE}.. contiguous, at most {RO_PACK_MAX_DIRECT} and at most one per entry",
+                        rp.direct
                     ));
                 }
                 for (idx, re) in rp.entries.iter().enumerate() {
@@ -3199,10 +3227,21 @@ fn parse_sidecar_ro_pack(val: &SidecarJson) -> Result<StageRoPack, String> {
             source,
         });
     }
+    let direct = match val.get("direct").and_then(SidecarJson::as_array) {
+        Some(items) => items
+            .iter()
+            .map(|v| {
+                v.as_u32()
+                    .ok_or_else(|| "direct: expected u32 bindings".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
     Ok(StageRoPack {
         group,
         binding,
         entries,
+        direct,
     })
 }
 

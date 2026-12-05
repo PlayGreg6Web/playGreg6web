@@ -65,6 +65,7 @@
 #include "gpu/ring_span_guard.h"
 #include "gpu/dyn_heap_bridge.h"
 #include "gpu/ro_pack_bridge.h"
+#include "gpu/ro_pack_direct.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
@@ -250,11 +251,11 @@ struct PipelineLayoutDesc {
     // Reflection `address_sources` of the RT stage (rt_residency.h): which root params / constants hold
     // guest addresses; the bridge plans residency from them before each dispatch.
     std::vector<rt_residency::AddressSource> rt_address_sources;
-    // Phase 1 lossless over-limit read-only buffer mega-packing (`ro_pack`, @group(3) @binding(5)):
-    // runtime appends group 3 (or merges binding 5 with rt_arena bindings 16..21 in group 3).
-    // Refused when `groups` has more than three.
+    // Phase 1 lossless over-limit read-only buffer mega-packing (`ro_pack`, @group(3) @binding(5)): runtime
+    // appends group 3 (or merges binding 5 with rt_arena 16..21). Refused when `groups` has more than three.
     bool ro_pack = false;
     uint32_t ro_pack_visibility = 0;  // GpuShaderStageBits for @group(3) @binding(5)
+    uint32_t ro_pack_direct = 0;      // direct alternates @group(3) @binding(40..) (ro_pack_direct.h)
     // Dynamic descriptor heap view (group 3, bindings 24-26, dyn_heap_bridge.h). Compute only.
     bool dyn_heap = false;
     std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in ascending slot order
@@ -816,7 +817,7 @@ private:
         bool rt_arena = false;  // group 3 carries the runtime's RT arena bindings (16-21)
         std::vector<rt_residency::AddressSource> rt_address_sources;
         bool ro_pack = false;  // group 3 carries @binding(5) pg6_ro_pack
-        uint32_t ro_pack_visibility = 0;
+        uint32_t ro_pack_visibility = 0, ro_pack_direct = 0;  // + direct alternates @binding(40..)
         std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in slot order
         bool dyn_heap = false;  // group 3 carries bindings 24-26 (dyn_heap_bridge.h)
         bool st_spill = false;  // group 3 carries @binding(6) pg6_st_spill
@@ -965,23 +966,21 @@ private:
         }
     };
     struct RuntimeGroup3Key {
-        bool rt_arena = false;
-        bool ro_pack = false;
-        bool st_spill = false;
-        uint32_t ro_pack_visibility = 0;
-        uint32_t st_spill_visibility = 0;
+        bool rt_arena = false, ro_pack = false, st_spill = false;
+        uint32_t ro_pack_visibility = 0, st_spill_visibility = 0;
         bool dyn_heap = false;
+        uint32_t ro_pack_direct = 0;
         bool operator==(const RuntimeGroup3Key& o) const noexcept {
             return rt_arena == o.rt_arena && ro_pack == o.ro_pack && st_spill == o.st_spill &&
                    ro_pack_visibility == o.ro_pack_visibility && st_spill_visibility == o.st_spill_visibility &&
-                   dyn_heap == o.dyn_heap;
+                   dyn_heap == o.dyn_heap && ro_pack_direct == o.ro_pack_direct;
         }
     };
     struct RuntimeGroup3KeyHash {
         size_t operator()(const RuntimeGroup3Key& k) const noexcept {
             const uint64_t flags = (k.rt_arena ? 1ull : 0ull) | (k.ro_pack ? 2ull : 0ull) |
                                    (k.st_spill ? 4ull : 0ull) | (k.dyn_heap ? 8ull : 0ull);
-            uint64_t h = splitmix64((flags << 32) | k.ro_pack_visibility);
+            uint64_t h = splitmix64((flags << 32) | (uint64_t{k.ro_pack_direct} << 16) | k.ro_pack_visibility);
             h = hash_combine64(h, k.st_spill_visibility);
             return static_cast<size_t>(h);
         }
@@ -989,18 +988,17 @@ private:
     struct RuntimeGroup3BindGroupKey {
         uint32_t layout_id = 0;
         uint32_t ro_buffer_id = 0;
-        uint64_t ro_byte_offset = 0;
-        uint64_t ro_byte_size = 0;
+        uint64_t ro_byte_offset = 0, ro_byte_size = 0;
         uint32_t st_buffer_id = 0;
-        uint64_t st_byte_offset = 0;
-        uint64_t st_byte_size = 0;
+        uint64_t st_byte_offset = 0, st_byte_size = 0;
         bool rt_arena = false;
         uint32_t dyn_meta = 0, dyn_arena = 0, dyn_ctx = 0;
+        ro_pack_direct::Bindings direct{};  // ro_pack direct alternates (count 0 = none)
         bool operator==(const RuntimeGroup3BindGroupKey& o) const noexcept {
             return layout_id == o.layout_id && ro_buffer_id == o.ro_buffer_id && ro_byte_offset == o.ro_byte_offset &&
                    ro_byte_size == o.ro_byte_size && st_buffer_id == o.st_buffer_id &&
                    st_byte_offset == o.st_byte_offset && st_byte_size == o.st_byte_size && rt_arena == o.rt_arena &&
-                   dyn_meta == o.dyn_meta && dyn_arena == o.dyn_arena && dyn_ctx == o.dyn_ctx;
+                   dyn_meta == o.dyn_meta && dyn_arena == o.dyn_arena && dyn_ctx == o.dyn_ctx && direct == o.direct;
         }
     };
     struct RuntimeGroup3BindGroupKeyHash {
@@ -1012,7 +1010,7 @@ private:
             h = hash_combine64(h, k.st_byte_offset);
             h = hash_combine64(h, k.st_byte_size);
             h = hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena);
-            h = hash_combine64(h, k.dyn_ctx);
+            h = hash_combine64(hash_combine64(h, k.dyn_ctx), k.direct.hash());
             return static_cast<size_t>(h);
         }
     };
@@ -1274,7 +1272,8 @@ private:
     // Unified runtime-owned group-3 bind group for any non-RT subset of {ro_pack, st_spill}.
     uint32_t runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                        const st_spill::Slice* st_slice, CommandEncoder& encoder,
-                                       const dyn_heap::Bindings* dyn = nullptr);
+                                       const dyn_heap::Bindings* dyn = nullptr,
+                                       const ro_pack_direct::Bindings* ro_direct = nullptr);
     dyn_heap::DeviceState& dyn_heap_state();
     using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
     SharedRoPackPlan build_ro_pack_plan(const d3d::RootSignature& root_signature,
@@ -1957,12 +1956,11 @@ private:
     bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr,
                              const st_spill::Slice* st_spill_slice = nullptr);
     // Packs `ro_pack` entries into a pooled mega-buffer slice, writes the header, and emits GPU-side
-    // copy passes strictly outside any open render pass; returns true with `*out_slice` populated.
-    bool prepare_ro_pack(d3d::BindPoint bind_point,
-                         StateBridgeDevice::PipelineLayoutRecord* layout,
-                         const d3d::BindGroupPlan* ro_pack_plan,
-                         bool end_open_render_pass,
-                         ro_pack::Slice* out_slice);
+    // copy passes strictly outside any open render pass; returns true with `*out_slice` populated and,
+    // for a layout with direct alternates and a non-null `out_direct`, the views bound there.
+    bool prepare_ro_pack(d3d::BindPoint bind_point, StateBridgeDevice::PipelineLayoutRecord* layout,
+                         const d3d::BindGroupPlan* ro_pack_plan, bool end_open_render_pass, ro_pack::Slice* out_slice,
+                         ro_pack_direct::Bindings* out_direct = nullptr);
     // Prepares `st_spill` spillover buffer slice, writes 8-word headers, clears dirty bitmasks,
     // and stages scatter ops for post-dispatch flush; returns true with `*out_slice` populated.
     bool prepare_st_spill(d3d::BindPoint bind_point,
@@ -1976,6 +1974,7 @@ private:
     d3d::BindGroupCache ro_pack_resolve_cache_;
     std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
     ro_pack::PackPlan ro_pack_plan_scratch_;
+    ro_pack_direct::Scratch ro_direct_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;
     CopyParamsCache copy_params_;  // copy dispatch params already in the ring this recording (#2419)
     // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings and arena refreshes of a dyn_heap
