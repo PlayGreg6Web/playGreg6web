@@ -48,7 +48,7 @@ bool enabled() noexcept;
 inline constexpr uint64_t kPageBytes = 4096;
 inline constexpr uint64_t kSliceAlign = ro_pack::kSliceAlignBytes;  // slices start and grow in 256 B steps
 inline constexpr uint64_t kSlabBytes = 16ull << 20;  // one set's cap (ro_pack::kDefaultMaxSlabBytes)
-inline constexpr uint32_t kDefaultStoreMb = 768;     // cap of cached sets' slabs (PG6_RO_PACK_REUSE_MB)
+inline constexpr uint32_t kDefaultStoreMb = 128;     // cap of cached sets' slabs (PG6_RO_PACK_REUSE_MB)
 inline constexpr uint32_t kMaxStoreMb = 1024;
 inline constexpr uint32_t kAutoSlabs = 0xffffffffu;  // Store: max slabs from store_mb() at first use
 inline constexpr uint32_t kMaxEntries = 16384;
