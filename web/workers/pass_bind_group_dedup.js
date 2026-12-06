@@ -40,33 +40,34 @@
       }
     }
 
-    /** True when `slot` already holds `group` with the same offsets on `pass`; else records it. */
-    sameOrRecord(pass, slot, group, offsets, start, len) {
+    /** True when `pass` already holds `group` in `slot` with the same `len` offsets from `start`. */
+    matches(pass, slot, group, offsets, start, len) {
       if (this.pass !== pass) this.reset(pass);
-      if (slot < 0 || slot >= MAX_SLOTS || (slot | 0) !== slot) return false;
-      const bit = 1 << slot;
-      if (len > MAX_DYN || len < 0) {
-        this.mask &= ~bit;
-        this.groups[slot] = null;
+      if (slot < 0 || slot >= MAX_SLOTS || (slot | 0) !== slot || len < 0 || len > MAX_DYN) return false;
+      if ((this.mask & (1 << slot)) === 0 || this.groups[slot] !== group || this.dynLen[slot] !== len) {
         return false;
       }
       const base = slot * MAX_DYN;
-      const dyn = this.dyn;
-      if ((this.mask & bit) !== 0 && this.groups[slot] === group && this.dynLen[slot] === len) {
-        let same = true;
-        for (let i = 0; i < len; i += 1) {
-          if (dyn[base + i] !== offsets[start + i] >>> 0) {
-            same = false;
-            break;
-          }
-        }
-        if (same) return true;
+      for (let i = 0; i < len; i += 1) {
+        if (this.dyn[base + i] !== offsets[start + i] >>> 0) return false;
+      }
+      return true;
+    }
+
+    /** Records a bind the encoder accepted; `len < 0` (not comparable) forgets the slot. */
+    record(slot, group, offsets, start, len) {
+      if (slot < 0 || slot >= MAX_SLOTS || (slot | 0) !== slot) return;
+      const bit = 1 << slot;
+      if (len < 0 || len > MAX_DYN) {
+        this.mask &= ~bit;
+        this.groups[slot] = null;
+        return;
       }
       this.mask |= bit;
       this.groups[slot] = group;
       this.dynLen[slot] = len;
-      for (let i = 0; i < len; i += 1) dyn[base + i] = offsets[start + i] >>> 0;
-      return false;
+      const base = slot * MAX_DYN;
+      for (let i = 0; i < len; i += 1) this.dyn[base + i] = offsets[start + i] >>> 0;
     }
   }
 
@@ -84,18 +85,23 @@
     if (typeof orig !== 'function' || orig[WRAPPED]) return false;
     const state = new EncoderBindState();
     const wrapped = function setBindGroup(index, bindGroup, offsets, start, len) {
-      if (dedup) {
-        const n = offsetsLength(offsets, start, len);
-        if (n >= 0 && state.sameOrRecord(this, index, bindGroup, offsets, start === undefined ? 0 : start, n)) {
-          stats.skipped += 1;
-          return undefined;
-        }
-        if (n < 0) state.sameOrRecord(this, index, bindGroup, offsets, 0, -1);
+      const n = dedup ? offsetsLength(offsets, start, len) : -1;
+      const from = start === undefined ? 0 : start;
+      if (n >= 0 && state.matches(this, index, bindGroup, offsets, from, n)) {
+        stats.skipped += 1;
+        return undefined;
       }
       stats.issued += 1;
-      if (offsets === undefined) return orig.call(this, index, bindGroup);
-      if (start === undefined) return orig.call(this, index, bindGroup, offsets);
-      return orig.call(this, index, bindGroup, offsets, start, len);
+      let res;
+      if (offsets === undefined) res = orig.call(this, index, bindGroup);
+      else if (start === undefined) res = orig.call(this, index, bindGroup, offsets);
+      else res = orig.call(this, index, bindGroup, offsets, start, len);
+      // Recorded only after the encoder accepted the call: a throwing call is never skipped later.
+      if (dedup) {
+        if (state.pass !== this) state.reset(this);
+        state.record(index, bindGroup, offsets, from, n);
+      }
+      return res;
     };
     try {
       Object.defineProperty(wrapped, WRAPPED, { value: orig });
