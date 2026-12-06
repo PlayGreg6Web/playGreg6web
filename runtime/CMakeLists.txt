@@ -103,6 +103,8 @@ add_library(playgta6_core STATIC
     gpu/ring_packet_stats.cpp
     gpu/ring_oversize.cpp
     gpu/storage_block_diff.cpp
+    gpu/streamed_texture_residency.cpp
+    gpu/upload_diff_helpers.cpp
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
@@ -181,6 +183,8 @@ add_library(playgta6_core STATIC
 if(EMSCRIPTEN)
     # Only reached through -Wl,--wrap=emscripten_futex_wait (browser runtime link, tools/build_guest_wasm.py).
     target_sources(playgta6_core PRIVATE os/thread_state_futex_wrap.cpp)
+    # Enable Wasm SIMD128 intrinsics (<wasm_simd128.h>) in shadow-compare / sub-range diff helpers.
+    set_source_files_properties(gpu/upload_diff_helpers.cpp PROPERTIES COMPILE_OPTIONS "-msimd128")
 endif()
 target_include_directories(playgta6_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -699,6 +703,9 @@ else()
     add_executable(test_storage_block_diff ../tests/test_storage_block_diff.cpp)
     target_link_libraries(test_storage_block_diff PRIVATE playgta6_core)
     add_test(NAME playgta6_storage_block_diff_tests COMMAND test_storage_block_diff)
+    add_executable(test_upload_diff_and_streamed_residency ../tests/test_upload_diff_and_streamed_residency.cpp)
+    target_link_libraries(test_upload_diff_and_streamed_residency PRIVATE playgta6_core)
+    add_test(NAME playgta6_upload_diff_and_streamed_residency_tests COMMAND test_upload_diff_and_streamed_residency)
     add_executable(test_ring_byte_stats ../tests/test_ring_byte_stats.cpp)
     target_link_libraries(test_ring_byte_stats PRIVATE playgta6_core)
     add_test(NAME playgta6_ring_byte_stats_tests COMMAND test_ring_byte_stats)

@@ -632,6 +632,7 @@ struct TrackedTexture {
     os::WriteCursor view_cursor{};
     bool view_checked = false;
     uint32_t view_checked_cap = 0;  // texture budget cap in force when view_checked was set
+    uint64_t view_gpu_map_gen = 0;  // xmem_windows::gpu_mapping_generation() when view_checked was set
 };
 // Block rows per dirty-tracked band of a 2D texture upload (TrackedTexture::subresource_bands).
 constexpr uint32_t kUploadBandRows = 64;
@@ -1496,8 +1497,9 @@ private:
     std::unordered_set<RelocatedStorage*> storage_unprimed_;
     // #2154: translated-window slot index for relocated storage ranges (under storage_relocation_mutex_).
     WindowSlotTracker<RelocatedStorage> storage_slot_tracker_;
-    // Live homes by (buffer id << 32 | offset), for storage_homes_unmoved.
+    // Live homes by (buffer id << 32 | offset), for storage_homes_unmoved (exact + covering sub-offsets).
     std::unordered_map<uint64_t, std::map<RelocatedStorageKey, RelocatedStorage>::iterator> storage_home_index_;
+    std::map<uint64_t, std::map<RelocatedStorageKey, RelocatedStorage>::iterator> storage_home_spans_;
     static uint64_t storage_home_key(uint32_t buffer_id, uint64_t offset) noexcept {
         return (uint64_t{buffer_id} << 32) | (offset & 0xffffffffull);
     }

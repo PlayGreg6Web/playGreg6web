@@ -8,14 +8,13 @@
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_block_diff.h"
+#include "gpu/streamed_texture_residency.h"
 #include "gpu/texture_budget.h"
+#include "gpu/upload_diff_helpers.h"
 #include "gpu/xbox_embedded_native.h"
 
 #include <optional>
 #include <algorithm>
-#if defined(__SSE2__) || defined(_M_X64)
-#include <emmintrin.h>
-#endif
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -39,6 +38,7 @@
 #include "os/vmem.h"
 #include "os/surface_blocks.h"
 #include "os/xbox_scarlett.h"
+#include "os/xmem_windows.h"
 
 namespace playgta6::gpu::d3d12_guest {
 
@@ -550,38 +550,10 @@ bool read_guest_best_effort(uint64_t cpu_va, uint8_t* dst, size_t size) {
 
 }  // namespace
 
-// O36: whether two byte ranges are equal. Without write tracking (wasm linear memory has none),
-// flush_shadow compares every tracked CPU-visible buffer with its shadow at each submission: the
-// real program tracks ~183 MB, compared twice a frame, the browser boot's frame-time bottleneck.
-// The wasm64 libc memcmp compares 4 bytes per step; this compares 64 with wasm SIMD (the browser
-// target requires SIMD anyway: lifted code is built with it), about 1.5x faster on the real
-// program. The host memcmp is vectorized.
-#if defined(__EMSCRIPTEN__)
-__attribute__((target("simd128"))) bool same_bytes(const uint8_t* a, const uint8_t* b, size_t n) {
-    typedef uint64_t u64x2 __attribute__((vector_size(16)));
-    size_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        u64x2 x[4];
-        u64x2 y[4];
-        std::memcpy(x, a + i, 64);
-        std::memcpy(y, b + i, 64);
-        const u64x2 d = (x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]);
-        if ((d[0] | d[1]) != 0) {
-            return false;
-        }
-    }
-    for (; i < n; ++i) {
-        if (a[i] != b[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-#else
+// O36 / #2419: whether two byte ranges are equal (Wasm SIMD128 / SSE2 fast paths in upload_diff_helpers.cpp).
 bool same_bytes(const uint8_t* a, const uint8_t* b, size_t n) {
-    return std::memcmp(a, b, n) == 0;
+    return upload_diff::same_bytes_simd(a, b, n);
 }
-#endif
 
 namespace {
 
@@ -793,35 +765,7 @@ uint64_t content_hash(const void* data, size_t size) {
 }
 
 bool all_zero_bytes(const void* data, size_t size) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    size_t i = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-    // 128 bytes per step (eight 16-byte loads OR-ed), one branch per step.
-    for (; i + 128 <= size; i += 128) {
-        __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-        for (size_t k = 16; k < 128; k += 16) {
-            acc = _mm_or_si128(acc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + k)));
-        }
-        if (_mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) != 0xFFFF) {
-            return false;
-        }
-    }
-#endif
-    for (; i + 64 <= size; i += 64) {
-        uint64_t acc = 0;
-        for (size_t k = 0; k < 64; k += 8) {
-            acc |= load_u64(p + i + k);
-        }
-        if (acc != 0) {
-            return false;
-        }
-    }
-    for (; i < size; ++i) {
-        if (p[i] != 0) {
-            return false;
-        }
-    }
-    return true;
+    return upload_diff::all_zero_bytes_simd(data, size);
 }
 
 uint64_t hash_dirty_bands(const uint8_t* data, uint32_t total_units, uint32_t band_units,
@@ -1275,11 +1219,13 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             it->second.synced_submission = t_submission;
             const TrackedTexture& cur = it->second;
             const uint32_t cap_now = texture_budget().current_cap();
+            const uint64_t gpu_map_gen_now = os::xmem_windows::gpu_mapping_generation();
             const bool unsettled =
                 cur.has_create && cur.layout >= gfx10::kConsoleLinearLayout &&
                 cap_floor_for(cur.width, cur.height, std::max(cur.mip_levels, 1u), cap_now) != cur.host_floor;
             if (!cur.host_evicted && cur.view_checked && cur.view_host != nullptr && cur.view_size != 0 &&
-                cur.view_checked_cap == cap_now && !unsettled && !va_watch::active()) {
+                cur.view_checked_cap == cap_now && cur.view_gpu_map_gen == gpu_map_gen_now && !unsettled &&
+                !va_watch::active()) {
                 fast_host = cur.view_host;
                 fast_size = cur.view_size;
                 fast_cursor = cur.view_cursor;
@@ -1300,6 +1246,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             tt.depth = info.depth_or_array_size;
             tt.mip_levels = info.mip_levels;
             tt.layout = info.layout;
+            tt.streamable = streamed_residency::address_texture_is_streamable(
+                info.layout, info.mip_levels, info.storage || info.render_target || info.depth_stencil);
             tt.dimension = info.dimension == GpuTextureDimension::Dim1D
                                ? ResourceDimension::Texture1D
                                : (info.dimension == GpuTextureDimension::Dim3D ? ResourceDimension::Texture3D
@@ -1323,7 +1271,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         // Still the range and check the cursor was copied from (another thread's full check may have
         // cleared it meanwhile: then it is not skipped on this cursor).
         if (tracked && fast_pages.empty() && !cur.host_evicted && cur.view_checked && cur.view_host == fast_host &&
-            cur.view_size == fast_size && cur.view_checked_cap == texture_budget().current_cap()) {
+            cur.view_size == fast_size && cur.view_checked_cap == texture_budget().current_cap() &&
+            cur.view_gpu_map_gen == os::xmem_windows::gpu_mapping_generation()) {
             cur.view_cursor = fast_cursor;
             count_work(Work::TextureSyncViewTracked);
             count_work(Work::TextureSyncViewSkips);
@@ -1530,6 +1479,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // range cannot be tracked, which keeps the full read). A texture whose last full check
     // (zero scan / hash) is still current and whose pages were not written since is unchanged.
     bool view_tracked = false;
+    const uint64_t gpu_map_gen_before_read = os::xmem_windows::gpu_mapping_generation();
     if (!in_window && primary_size > 0) {
         if (const auto* host = static_cast<const uint8_t*>(com::guest_to_host(cpu_va, static_cast<size_t>(primary_size)))) {
             os::WriteCursor cursor{};
@@ -1556,10 +1506,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                     return false;
                 }
                 TrackedTexture& cur = it->second;
-                // a changed texture-budget cap (#1596) is never skipped: dropped levels may be due
+                // a changed texture-budget cap (#1596) or Slot-31 GPU page remap is never skipped
                 const uint32_t cap_now = texture_budget().current_cap();
                 skip = tracked && same_range && !cur.host_evicted && cur.view_checked && pages.empty() &&
-                       cur.view_checked_cap == cap_now && !host_unsettled(cur);
+                       cur.view_checked_cap == cap_now && cur.view_gpu_map_gen == gpu_map_gen_before_read &&
+                       !host_unsettled(cur);
                 if (!skip) {
                     cur.view_checked = false;  // set again once a full check of this call completes
                 }
@@ -1587,6 +1538,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             it->second.view_checked = true;
             it->second.view_checked_cap = texture_budget().current_cap();
+            it->second.view_gpu_map_gen = gpu_map_gen_before_read;
         }
     };
 
@@ -1649,17 +1601,14 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return true;
         }
         view.reset();
-        // Outside the translated window the view and read_guest make the same page check
-        // (VirtualMemoryArena::pages_allow_locked): a range the view refused cannot be read either, so
-        // no buffer of `size` bytes (up to 64 MiB) is allocated and zero-filled for it (#663).
-        if (!os::guest_window::translated(cpu_va)) {
-            return false;
-        }
-        uint8_t* copy = sync_scratch.assign(static_cast<size_t>(size));
-        if (com::read_guest(cpu_va, copy, static_cast<size_t>(size))) {
+        // Partial-page best-effort read (#2419): streamed/tiled textures often have resident lower
+        // mip tails while mip 0 pages are still unmapped. Pre-scan avoids scratch allocation when
+        // nothing is mapped, and copies all readable pages (zero-filling only unmapped pages).
+        streamed_residency::PartialReadResult partial{};
+        if (streamed_residency::read_texture_memory_best_effort(
+                cpu_va, static_cast<size_t>(size), [&](size_t n) { return sync_scratch.assign(n); }, &src_data,
+                &src_size, &partial)) {
             texture_budget().note_sync_copy(size);
-            src_data = copy;
-            src_size = static_cast<size_t>(size);
             return true;
         }
         sync_scratch.size = 0;
@@ -2037,6 +1986,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             if (view_tracked) {
                 cur.view_checked = true;
                 cur.view_checked_cap = texture_budget().current_cap();
+                cur.view_gpu_map_gen = gpu_map_gen_before_read;
             }
             if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
                 cur.window_indexed_size == primary_size) {
@@ -2050,6 +2000,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         if (view_tracked) {
             cur.view_checked = true;
             cur.view_checked_cap = texture_budget().current_cap();
+            cur.view_gpu_map_gen = gpu_map_gen_before_read;
         }
         if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
             cur.window_indexed_size == primary_size) {
@@ -2956,6 +2907,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     if (gpu_va < kFakeGpuVaBase) {
         TrackedTexture tt{};
         tt.resource_id = id;
+        tt.streamable = streamed_residency::address_texture_is_streamable(d3d12_layout, safe_mips, uav);
         tt.gpu_va = gpu_va;
         tt.dxgi_format = dxgi_format;
         tt.width = width;
@@ -3552,19 +3504,43 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             bool unchanged = false;
             bool have_bytes = false;
             bool changed = false;
+            bool emitted_diff = false;
             uintptr_t host = 0;
+            thread_local std::vector<upload_diff::DirtySpan> uniform_spans;
+            const auto emit_uniform_diff = [&](const uint8_t* live_bytes) {
+                if (r.shadow.size() == r.size && r.size > 256u) {
+                    uniform_spans.clear();
+                    upload_diff::append_dirty_spans(0u, r.shadow.data(), live_bytes, static_cast<size_t>(r.size),
+                                                    r.size, upload_diff::kDefaultGapMergeBytes, &uniform_spans);
+                    uint64_t uploaded = 0;
+                    for (const upload_diff::DirtySpan& sp : uniform_spans) {
+                        std::memcpy(r.shadow.data() + sp.offset, live_bytes + sp.offset,
+                                    static_cast<size_t>(sp.length));
+                        encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + sp.offset),
+                                             r.shadow.data() + sp.offset, static_cast<uint32_t>(sp.length));
+                        uploaded += sp.length;
+                    }
+                    if (uploaded != 0) {
+                        note_upload(uploaded);
+                    }
+                    changed = uploaded != 0;
+                    emitted_diff = true;
+                    return;
+                }
+                const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
+                r.shadow.assign(live_bytes, live_bytes + r.size);
+                changed = true;
+            };
             {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));
                 if (view.data() != nullptr) {
                     host = reinterpret_cast<uintptr_t>(view.data());
-                    if (r.shadow.size() == r.size && std::memcmp(view.data(), r.shadow.data(), r.shadow.size()) == 0) {
+                    if (r.shadow.size() == r.size && same_bytes(view.data(), r.shadow.data(), r.shadow.size())) {
                         unchanged = true;
                     } else {
                         // Update shadow directly from the live view while holding the arena lock,
                         // avoiding an intermediate scratch copy and redundant vector compare.
-                        const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
-                        r.shadow.assign(view.data(), view.data() + r.size);
-                        changed = true;
+                        emit_uniform_diff(view.data());
                         have_bytes = true;
                     }
                 }
@@ -3572,13 +3548,11 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             if (!unchanged && !have_bytes) {
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
                 if (com::read_guest(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size()) &&
-                    flush_bytes_scratch_ != r.shadow) {
-                    const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
-                    r.shadow.assign(flush_bytes_scratch_.begin(), flush_bytes_scratch_.end());
-                    changed = true;
+                    (r.shadow.size() != r.size || !same_bytes(flush_bytes_scratch_.data(), r.shadow.data(), r.shadow.size()))) {
+                    emit_uniform_diff(flush_bytes_scratch_.data());
                 }
             }
-            if (changed) {
+            if (changed && !emitted_diff) {
                 encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset), r.shadow.data(),
                                      static_cast<uint32_t>(r.size));
                 note_upload(r.size);
@@ -3769,7 +3743,6 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             uintptr_t seen_host = 0;
             bool uploaded = false;
             const auto reindex = [&]() { reindex_storage(r, seen_host, index_skip, uploaded); };
-            const uint64_t write_len = align_up(r.size, 4u);
             const uint64_t cpu = cpu_address_for_gpu(r.va);
             const bool marks_vouch = r.ever_uploaded && !r.hash_next_flush;  // hashed below otherwise
             r.hash_next_flush = false;
@@ -3833,18 +3806,22 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     return;
                 }
             }
-            flush_bytes_scratch_.resize(static_cast<size_t>(write_len), 0);
-            for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-                const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + off),
-                                     flush_bytes_scratch_.data() + off, static_cast<uint32_t>(n));
+            std::vector<uint64_t> cur_blocks;
+            storage_block_diff::hash_blocks(flush_bytes_scratch_.data(), r.size, &cur_blocks);
+            if (!r.ever_uploaded) {
+                r.block_hashes.clear();
             }
-            count_work(Work::BufferUploads);
-            note_upload(write_len);
+            const uint64_t uploaded_bytes = storage_block_diff::encode_changed(
+                encoder, r.buffer_id, r.offset, flush_bytes_scratch_.data(), r.size, r.block_hashes, cur_blocks,
+                kMaxWriteChunk);
+            if (uploaded_bytes != 0) {
+                count_work(Work::BufferUploads);
+                note_upload(uploaded_bytes);
+            }
             r.last_hash = hash;
-            r.block_hashes.clear();  // whole range written: the next changed-block upload starts over
+            r.block_hashes.swap(cur_blocks);
             r.ever_uploaded = true;
-            uploaded = true;
+            uploaded = uploaded_bytes != 0;
             reindex();
         };
         if ((indexed && !crosscheck) || window_indexed) {
@@ -4350,15 +4327,23 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
 
     const uint64_t present = present_epoch();
     // A hit only touches the LRU; false on a miss. Called with storage_relocation_mutex_ held.
+    // For non-zero-offset bindings, also hits any existing home covering [va, va + size) at a
+    // 256-byte aligned sub-offset so overlapping sub-range views emit 0 WriteBuffer bytes (#2419).
     const auto take_hit = [&]() {
         const auto it = storage_relocations_.find(key);
-        if (it == storage_relocations_.end()) {
-            return false;
+        if (it != storage_relocations_.end()) {
+            touch_storage_lru(it->second, present);
+            *buffer_id = it->second.buffer_id;
+            *offset = it->second.offset;
+            return true;
         }
-        touch_storage_lru(it->second, present);
-        *buffer_id = it->second.buffer_id;
-        *offset = it->second.offset;
-        return true;
+        if (!require_zero_offset &&
+            upload_diff::find_covering_storage_home<decltype(storage_relocations_), RelocatedStorageKey>(
+                storage_relocations_, va, size, kStorageOffsetAlignment, kMaxBytes,
+                [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset)) {
+            return true;
+        }
+        return false;
     };
     {
         std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
@@ -4378,16 +4363,40 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return false;
     }
     const uint64_t hash = content_hash(bytes.data(), bytes.size());
+    std::vector<uint64_t> init_blocks;
+    if (size > storage_block_diff::kBlockBytes) {
+        storage_block_diff::hash_blocks(bytes.data(), size, &init_blocks);
+    }
     const uint64_t write_len = align_up(size, 4u);
     bytes.resize(static_cast<size_t>(write_len), 0);
-    // The upload is encoded here too (home id / offset patched in once the home is chosen below), so
-    // the lock is not held over the copy of the bytes into packets.
-    CommandEncoder writes;
-    std::vector<size_t> write_packets;  // offsets of the WriteBuffer packets in `writes`
-    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-        write_packets.push_back(writes.size());
-        writes.write_buffer(0, 0, bytes.data() + off, static_cast<uint32_t>(n));
+    // Pre-encode only the non-zero coalesced spans for a freshly allocated (WebGPU zero-initialized)
+    // home outside the lock: all-zero fresh homes emit 0 WriteBuffer bytes, and sparse fresh homes
+    // skip zero stretches > 64 B (#2419). Reused slots overwrite full [0, write_len) below.
+    struct PendingWrite {
+        size_t pkt_offset = 0;
+        uint64_t rel_offset = 0;
+    };
+    std::vector<upload_diff::DirtySpan> fresh_spans;
+    if (!all_zero_bytes(bytes.data(), static_cast<size_t>(write_len))) {
+        if (write_len <= 256u) {
+            fresh_spans.push_back(upload_diff::DirtySpan{0u, write_len});
+        } else {
+            upload_diff::append_dirty_spans(0u, nullptr, bytes.data(), static_cast<size_t>(write_len), write_len,
+                                            upload_diff::kDefaultGapMergeBytes, &fresh_spans);
+        }
+    }
+    const bool fresh_covers_all =
+        fresh_spans.size() == 1u && fresh_spans[0].offset == 0u && fresh_spans[0].length == write_len;
+    CommandEncoder fresh_writes;
+    std::vector<PendingWrite> write_packets;
+    uint64_t fresh_upload_bytes = 0;
+    for (const upload_diff::DirtySpan& sp : fresh_spans) {
+        for (uint64_t off = 0; off < sp.length; off += kMaxWriteChunk) {
+            const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, sp.length - off);
+            write_packets.push_back(PendingWrite{fresh_writes.size(), sp.offset + off});
+            fresh_writes.write_buffer(0, 0, bytes.data() + sp.offset + off, static_cast<uint32_t>(n));
+            fresh_upload_bytes += n;
+        }
     }
 
     std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
@@ -4400,6 +4409,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     uint32_t target_buf = 0;
     uint64_t target_off = 0;
     uint64_t target_cap = 0;
+    bool fresh_zeroed_home = false;
 
     std::vector<uint32_t> emptied_chunks;  // shared chunks that lost a home in this call (#2093)
     CommandEncoder released;               // their destroys
@@ -4415,7 +4425,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             }
             emptied_chunks.push_back(chunk);
         }
-        storage_home_index_.erase(storage_home_key(it->second.buffer_id, it->second.offset));
+        const uint64_t hkey = storage_home_key(it->second.buffer_id, it->second.offset);
+        storage_home_index_.erase(hkey);
+        storage_home_spans_.erase(hkey);
         storage_page_index_.remove(&it->second);
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
@@ -4492,6 +4504,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // a uniform entry over a buffer without uniform usage as a dummy (zeros: the 3D scene's cameras).
     constexpr uint32_t kHomeUsage = GpuBufferUsage::Storage | GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst;
     if (target_buf == 0) {
+        fresh_zeroed_home = true;
         if (dedicated) {
             target_buf = allocate_id();
             target_off = 0;
@@ -4516,13 +4529,29 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         }
     }
 
-    for (size_t i = 0; i < write_packets.size(); ++i) {
-        // id and dst_offset only; data_len was encoded with the bytes.
-        const GpuWriteBufferPayload head{target_buf, static_cast<uint32_t>(target_off + i * kMaxWriteChunk), 0u, 0u};
-        writes.patch(write_packets[i] + sizeof(GpuPacketHeader), &head, offsetof(GpuWriteBufferPayload, data_len));
+    CommandEncoder reused_writes;
+    const CommandEncoder* writes_to_queue = &fresh_writes;
+    uint64_t uploaded_bytes = 0;
+    if (fresh_zeroed_home || fresh_covers_all) {
+        for (const PendingWrite& pw : write_packets) {
+            // id and dst_offset only; data_len was encoded with the bytes.
+            const GpuWriteBufferPayload head{target_buf, static_cast<uint32_t>(target_off + pw.rel_offset), 0u, 0u};
+            fresh_writes.patch(pw.pkt_offset + sizeof(GpuPacketHeader), &head, offsetof(GpuWriteBufferPayload, data_len));
+        }
+        uploaded_bytes = fresh_upload_bytes;
+    } else {
+        for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
+            const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
+            reused_writes.write_buffer(target_buf, static_cast<uint32_t>(target_off + off), bytes.data() + off,
+                                       static_cast<uint32_t>(n));
+        }
+        writes_to_queue = &reused_writes;
+        uploaded_bytes = write_len;
     }
-    count_work(Work::BufferUploads);
-    note_upload(write_len);
+    if (uploaded_bytes != 0) {
+        count_work(Work::BufferUploads);
+        note_upload(uploaded_bytes);
+    }
 
     RelocatedStorage entry{};
     entry.va = va;
@@ -4531,13 +4560,16 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     entry.offset = target_off;
     entry.slot_capacity = target_cap;
     entry.last_hash = hash;
+    entry.block_hashes = std::move(init_blocks);
     entry.ever_uploaded = true;
     entry.hash_next_flush = (flush_epoch_before & 1u) != 0 ||
                             flush_epoch_.load(std::memory_order_acquire) != flush_epoch_before;
     entry.dedicated = dedicated;
     entry.created_epoch = relocation_evictions_.load(std::memory_order_relaxed);
-    const auto placed = storage_relocations_.emplace(key, entry).first;
-    storage_home_index_[storage_home_key(target_buf, target_off)] = placed;
+    const auto placed = storage_relocations_.emplace(key, std::move(entry)).first;
+    const uint64_t hkey = storage_home_key(target_buf, target_off);
+    storage_home_index_[hkey] = placed;
+    storage_home_spans_[hkey] = placed;
     storage_unprimed_.insert(&placed->second);  // new: compared at the next flush
     storage_slot_tracker_.note_new(&placed->second);
     storage_relocation_lru_.push_back(&placed->second.lru_node, &placed->second, present, target_cap, dedicated);
@@ -4581,7 +4613,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     {
         std::lock_guard<std::mutex> queue(next_submission_mutex_);
         lock.unlock();
-        for (const CommandEncoder* e : {&enc, &writes, &released}) {
+        const CommandEncoder* const batches[3] = {&enc, writes_to_queue, &released};
+        for (const CommandEncoder* e : batches) {
             next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
         }
     }
@@ -4644,7 +4677,9 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
         victim_ids[erased_count++] = old_id;
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
-        storage_home_index_.erase(storage_home_key(old_id, it->second.offset));
+        const uint64_t hkey = storage_home_key(old_id, it->second.offset);
+        storage_home_index_.erase(hkey);
+        storage_home_spans_.erase(hkey);
         storage_page_index_.remove(&it->second);
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
@@ -4701,16 +4736,32 @@ bool Device::storage_homes_unmoved(const std::pair<uint32_t, uint64_t>* homes, s
     }
     const uint64_t present = present_epoch();
     std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    const auto find_home = [&](uint32_t buf_id, uint64_t off) -> RelocatedStorage* {
+        const uint64_t key = storage_home_key(buf_id, off);
+        if (const auto exact = storage_home_index_.find(key); exact != storage_home_index_.end()) {
+            return &exact->second->second;
+        }
+        auto it = storage_home_spans_.upper_bound(key);
+        if (it != storage_home_spans_.begin()) {
+            --it;
+            RelocatedStorage& rs = it->second->second;
+            if (rs.buffer_id == buf_id && off >= rs.offset && off - rs.offset < rs.size) {
+                return &rs;
+            }
+        }
+        return nullptr;
+    };
     for (size_t i = 0; i < count; ++i) {
-        const auto found = storage_home_index_.find(storage_home_key(homes[i].first, homes[i].second));
-        if (found == storage_home_index_.end() || found->second->second.created_epoch > since_epoch) {
+        const RelocatedStorage* rs = find_home(homes[i].first, homes[i].second);
+        if (rs == nullptr || rs->created_epoch > since_epoch) {
             return false;  // evicted, or handed to another range since: resolve again
         }
     }
     // Same LRU bookkeeping as a hit in relocate_storage_buffer (the #663 reuse guard counts it).
     for (size_t i = 0; i < count; ++i) {
-        touch_storage_lru(storage_home_index_.find(storage_home_key(homes[i].first, homes[i].second))->second->second,
-                          present);
+        if (RelocatedStorage* rs = find_home(homes[i].first, homes[i].second)) {
+            touch_storage_lru(*rs, present);
+        }
     }
     return true;
 }
@@ -5410,13 +5461,23 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Held for the whole compare / upload-copy below so a concurrent decommit cannot fault it.
     const com::GuestRangeView view(cpu_va_, static_cast<size_t>(size));
     const uint8_t* live = view.data();
-    std::vector<uint8_t> copy;
-    // Keep the bulk staging allocation alive past the small candidate list, as before:
-    // their destruction order affects allocator reuse on subsequent dense flushes.
-    std::vector<uint32_t> dirty_page_indices;
+    upload_diff::FlushShadowScratchGuard scratch_guard(upload_diff::thread_flush_shadow_scratch());
+    std::vector<uint8_t>& copy = scratch_guard.scratch.copy;
+    std::vector<uint32_t>& dirty_page_indices = scratch_guard.scratch.dirty_page_indices;
+    std::vector<uint64_t>& slots = scratch_guard.scratch.slots;
+    std::vector<uint64_t>& written = scratch_guard.scratch.written;
+    std::vector<uint8_t>& differs = scratch_guard.scratch.differs;
+    std::vector<uint8_t>& run_bytes = scratch_guard.scratch.run_bytes;
+    std::vector<upload_diff::DirtySpan>& dirty_spans = scratch_guard.scratch.dirty_spans;
+    std::vector<upload_diff::DirtySpan>& page_spans = scratch_guard.scratch.page_spans;
+    bool used_copy = false;
     bool has_candidates = false;
     bool window_candidates = false;
     bool window_prepared = false;
+    auto shadow_page_ptr = [&](uint64_t page_off) -> const uint8_t* {
+        const uint8_t* chunk = shadow_chunks_[static_cast<size_t>(page_off / kShadowChunk)].get();
+        return chunk != nullptr ? (chunk + (page_off % kShadowChunk)) : nullptr;
+    };
     auto finalize_dirty_pages = [&] {
         if (dirty_page_indices.size() > 1) {
             std::sort(dirty_page_indices.begin(), dirty_page_indices.end());
@@ -5426,7 +5487,7 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     };
     auto prepare_window = [&] {
         window_prepared = true;
-        std::vector<uint64_t> slots;
+        slots.clear();
         const bool marked = marks != nullptr ? marks->take(cpu_va_, static_cast<size_t>(size), &slots)
                                              : os::guest_window::take_written(cpu_va_, static_cast<size_t>(size), &slots);
         if (marked && window_marked_) {
@@ -5458,15 +5519,15 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 count_work(Work::ShadowComparedBytes, 0);
                 return 0;
             }
-            // Compare each candidate page in place on the stack and stage only changed runs
-            // (capped at kMaxWriteChunk), avoiding a full buffer-sized staging allocation on
-            // sparse fragmented updates (#2153 / #2182).
+            // Compare each candidate page in place on the stack and stage only coalesced dirty
+            // sub-ranges (capped at kMaxWriteChunk), avoiding both full-buffer staging allocations
+            // (#2153 / #2182) and whole-4 KiB-page upload amplification (#2419).
             uint64_t compared = 0;
             uint64_t uploaded = 0;
             uint64_t run_start = 0;
             uint64_t run_end = 0;
             bool in_run = false;
-            std::vector<uint8_t> run_bytes;
+            run_bytes.clear();
             auto emit_run = [&] {
                 if (!in_run) {
                     return;
@@ -5490,9 +5551,9 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 const uint64_t off = static_cast<uint64_t>(pi) * kShadowPage;
                 const uint64_t n = std::min(kShadowPage, size - off);
                 compared += n;
-                const uint8_t* shadow = shadow_chunks_[off / kShadowChunk].get();
-                if (shadow != nullptr) {
-                    std::memcpy(page_buf, shadow + off % kShadowChunk, static_cast<size_t>(n));
+                const uint8_t* old_page = shadow_page_ptr(off);
+                if (old_page != nullptr) {
+                    std::memcpy(page_buf, old_page, static_cast<size_t>(n));
                 } else {
                     std::memset(page_buf, 0, static_cast<size_t>(n));
                 }
@@ -5501,24 +5562,23 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 if (shadow_same(off, page_buf, n)) {
                     continue;
                 }
-                if (in_run && run_end == off) {
-                    if (run_bytes.size() == kMaxWriteChunk) {
-                        emit_run();
-                        run_start = off;
-                        run_end = off + n;
-                        in_run = true;
-                        run_bytes.insert(run_bytes.end(), page_buf, page_buf + n);
+                page_spans.clear();
+                upload_diff::append_dirty_spans(off, old_page, page_buf, static_cast<size_t>(n), size,
+                                                upload_diff::kDefaultGapMergeBytes, &page_spans);
+                for (const upload_diff::DirtySpan& sp : page_spans) {
+                    const size_t local_off = static_cast<size_t>(sp.offset - off);
+                    const size_t local_len = static_cast<size_t>(sp.length);
+                    if (in_run && run_end == sp.offset && run_bytes.size() + local_len <= kMaxWriteChunk) {
+                        run_bytes.insert(run_bytes.end(), page_buf + local_off, page_buf + local_off + local_len);
+                        run_end += sp.length;
                         continue;
                     }
-                    run_bytes.insert(run_bytes.end(), page_buf, page_buf + n);
-                    run_end = off + n;
-                    continue;
+                    emit_run();
+                    run_start = sp.offset;
+                    run_end = sp.offset + sp.length;
+                    in_run = true;
+                    run_bytes.assign(page_buf + local_off, page_buf + local_off + local_len);
                 }
-                emit_run();
-                run_start = off;
-                run_end = off + n;
-                in_run = true;
-                run_bytes.insert(run_bytes.end(), page_buf, page_buf + n);
             }
             emit_run();
             device_->note_shadow_compared(compared);
@@ -5532,6 +5592,7 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     if (live == nullptr) {
         // Not mapped in one piece (e.g. an alias-window buffer whose pages are mapped one by one):
         // unreadable pages keep their shadow contents, i.e. count as unchanged.
+        used_copy = true;
         copy.assign(static_cast<size_t>(size), 0);
         for (size_t i = 0; i < shadow_chunks_.size(); ++i) {
             if (shadow_chunks_[i] != nullptr) {
@@ -5551,8 +5612,8 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Written pages since the previous flush (where the arena tracks writes): only those can differ
     // from the shadow. The tracking is reset before the comparison, so a write racing with it is
     // reported again at the next flush.
-    std::vector<uint64_t> written;
-    const bool tracked = copy.empty() && os::take_written_pages(live, size, &write_cursor_, &written);
+    written.clear();
+    const bool tracked = !used_copy && os::take_written_pages(live, size, &write_cursor_, &written);
     const uint64_t skew = reinterpret_cast<uintptr_t>(live) & (os::kWrittenPageSize - 1);
     if (tracked && write_tracked_) {
         has_candidates = true;
@@ -5581,8 +5642,6 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Verification: compare the unmarked pages too and count changes found there (a writer that
     // did not mark); such a page is uploaded all the same.
     const bool verify = window_candidates && verify_marks;
-    uint64_t run_start = 0;
-    bool in_run = false;
     uint64_t uploaded = 0;
     auto emit = [&](uint64_t begin, uint64_t end) {
         va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + begin, end - begin,
@@ -5595,10 +5654,10 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             uploaded += n;
         }
     };
+    dirty_spans.clear();
     if (has_candidates && !verify) {
         // O(dirty_pages): iterate only the sorted unique candidate pages directly instead of
-        // scanning a full bitmap across every page of the buffer.
-        uint64_t run_end = 0;
+        // scanning a full bitmap across every page of the buffer, emitting coalesced dirty sub-ranges.
         uint64_t compared = 0;
         for (uint32_t pi : dirty_page_indices) {
             const uint64_t page = static_cast<uint64_t>(pi) * kShadowPage;
@@ -5607,19 +5666,11 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             if (shadow_same(page, live + page, n)) {
                 continue;
             }
-            if (in_run && run_end == page) {
-                run_end = page + n;
-                continue;
-            }
-            if (in_run) {
-                emit(run_start, run_end);
-            }
-            run_start = page;
-            run_end = page + n;
-            in_run = true;
+            upload_diff::append_dirty_spans(page, shadow_page_ptr(page), live + page, static_cast<size_t>(n), size,
+                                            upload_diff::kDefaultGapMergeBytes, &dirty_spans);
         }
-        if (in_run) {
-            emit(run_start, run_end);
+        for (const upload_diff::DirtySpan& sp : dirty_spans) {
+            emit(sp.offset, sp.offset + sp.length);
         }
         device_->note_shadow_compared(compared);
         count_work(Work::ShadowComparedBytes, compared);
@@ -5630,7 +5681,6 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     }
     // Every page is compared here (no candidates, or verification): the bulk of the work when the
     // buffer has no write tracking (R40: split across helper threads, compare_pages).
-    std::vector<uint8_t> differs;
     compare_pages(num_pages, size,
                   [&](size_t i) {
                       const uint64_t page = static_cast<uint64_t>(i) * kShadowPage;
@@ -5659,16 +5709,14 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             // mark reports it again.)
             os::guest_window::note_verify_miss(cpu_va_ + page);
         }
-        if (changed && !in_run) {
-            run_start = page;
-            in_run = true;
-        } else if (!changed && in_run) {
-            emit(run_start, page);
-            in_run = false;
+        if (changed) {
+            const uint64_t n = std::min(kShadowPage, size - page);
+            upload_diff::append_dirty_spans(page, shadow_page_ptr(page), live + page, static_cast<size_t>(n), size,
+                                            upload_diff::kDefaultGapMergeBytes, &dirty_spans);
         }
     }
-    if (in_run) {
-        emit(run_start, size);
+    for (const upload_diff::DirtySpan& sp : dirty_spans) {
+        emit(sp.offset, sp.offset + sp.length);
     }
     if (uploaded != 0) {
         device_->note_upload(uploaded);
