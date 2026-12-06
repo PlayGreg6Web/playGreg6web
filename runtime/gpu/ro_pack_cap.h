@@ -63,4 +63,7 @@ void note_plan(const PackPlan& plan) noexcept;
 // arms it and returns ""). Called from Device::present() under its submit lock.
 std::string report_window(uint64_t presents);
 
+// report_window() written to the host log when it produced a line.
+void log_window(uint64_t presents);
+
 }  // namespace playgta6::gpu::ro_pack

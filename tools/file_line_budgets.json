@@ -36,7 +36,7 @@
     "recomp/tests/perf_wasm64_flags_bitops_cfg.rs": 1972,
     "recomp/tests/perf_wasm64_fp_shuffle_string.rs": 2528,
     "runtime/gpu/d3d12_guest_command_list.cpp": 5297,
-    "runtime/gpu/d3d12_guest_objects.cpp": 3679,
+    "runtime/gpu/d3d12_guest_objects.cpp": 3678,
     "runtime/gpu/d3d12_guest_objects.h": 2446,
     "runtime/gpu/d3d12_guest_resources.cpp": 7504,
     "runtime/gpu/d3d12_xs_xbox.cpp": 3200,
