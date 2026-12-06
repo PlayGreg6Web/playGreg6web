@@ -67,27 +67,37 @@ struct Params {
 // stats: [0] records over MAX_DIM in a dimension, [1] their largest x, [2] records cut (work
 // dropped), [3] records split over more than one slot. (gx, gy, gz) is the grid emitted.
 fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32) {
+    if (x == 0u || y == 0u || z == 0u) {
+        return;
+    }
     if (x > MAX_DIM || y > MAX_DIM || z > MAX_DIM) {
         atomicAdd(&stats[0], 1u);
         atomicMax(&stats[1], x);
     }
-    if (x != 0u && y != 0u && z != 0u && (gx < x || gy < y || gz < z)) {
+    if (gx < x || gy < y || gz < z) {
         atomicAdd(&stats[2], 1u);
     }
 }
 // One record over `slots` 256-byte slots at `out`: slot k = (x_k, y, z, 0, k * MAX_DIM, 0, 0, 0,
 // x, y, z, 0), x_k the slot's share of x (0 past the end). y and z are clamped, x is cut to the
-// slots and to MAX_SPLIT_GROUPS in all.
+// slots and to MAX_SPLIT_GROUPS in all. A zero dimension canonicalizes every slot to (0, 1, 1)
+// without recording oversize stats.
 fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
-    let y = min(ry, MAX_DIM);
-    let z = min(rz, MAX_DIM);
     var x = min(rx, slots * MAX_DIM);
-    if (y != 0u && z != 0u && x > MAX_SPLIT_GROUPS / (y * z)) {
-        x = max(MAX_SPLIT_GROUPS / (y * z), 1u);
-    }
-    note_dispatch(rx, ry, rz, x, y, z);
-    if (x > MAX_DIM && y != 0u && z != 0u) {
-        atomicAdd(&stats[3], 1u);
+    var y = min(ry, MAX_DIM);
+    var z = min(rz, MAX_DIM);
+    if (x == 0u || y == 0u || z == 0u) {
+        x = 0u;
+        y = 1u;
+        z = 1u;
+    } else {
+        if (x > MAX_SPLIT_GROUPS / (y * z)) {
+            x = max(MAX_SPLIT_GROUPS / (y * z), 1u);
+        }
+        note_dispatch(rx, ry, rz, x, y, z);
+        if (x > MAX_DIM) {
+            atomicAdd(&stats[3], 1u);
+        }
     }
     for (var k = 0u; k < slots; k = k + 1u) {
         let s = out + k * 64u;
@@ -179,16 +189,25 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         dst[out] = indices;
         dst[out + 1u] = cut_instances(indices, dst[out + 1u]);
     } else if (p.kind == 2u) {
-        let x = min(dst[out], p.group_limit);
-        var y = min(dst[out + 1u], p.group_limit);
-        var z = min(dst[out + 2u], p.group_limit);
-        if (x != 0u && y > MAX_GROUPS / x) {
-            y = max(MAX_GROUPS / x, 1u);
+        let rx = dst[out];
+        let ry = dst[out + 1u];
+        let rz = dst[out + 2u];
+        var x = min(rx, p.group_limit);
+        var y = min(ry, p.group_limit);
+        var z = min(rz, p.group_limit);
+        if (x == 0u || y == 0u || z == 0u) {
+            x = 0u;
+            y = 1u;
+            z = 1u;
+        } else {
+            if (y > MAX_GROUPS / x) {
+                y = max(MAX_GROUPS / x, 1u);
+            }
+            if (z > MAX_GROUPS / (x * y)) {
+                z = max(MAX_GROUPS / (x * y), 1u);
+            }
+            note_dispatch(rx, ry, rz, x, y, z);
         }
-        if (x != 0u && y != 0u && z > MAX_GROUPS / (x * y)) {
-            z = max(MAX_GROUPS / (x * y), 1u);
-        }
-        note_dispatch(dst[out], dst[out + 1u], dst[out + 2u], x, y, z);
         dst[out] = x;
         dst[out + 1u] = y;
         dst[out + 2u] = z;

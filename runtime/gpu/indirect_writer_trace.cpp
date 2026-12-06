@@ -210,13 +210,18 @@ Sample* Trace::begin_sample(uint32_t type, uint32_t args_id, uint64_t args_offse
 void Trace::report_locked(Sample& s) {
     s.reported = true;
     const bool unwritten = s.words[0] == Sample::kSentinel && s.words[1] == Sample::kSentinel;
+    const bool is_dispatch = s.type == 10u || s.type == 105u || s.type == 2u;
+    const bool yz_zero =
+        !unwritten && s.words[0] != 0u && (is_dispatch ? (s.words[1] == 0u || s.words[2] == 0u) : (s.words[1] == 0u));
+    const bool zero_work = !unwritten && (s.words[0] == 0u || yz_zero);
     if (unwritten) {
         ++unwritten_;
     } else {
-        ++landed_[bucket_index(s.verdict)][s.words[0] == 0 ? 0 : 1];
+        const size_t cls = s.words[0] == 0u ? 0u : (yz_zero ? 2u : 1u);
+        ++landed_[bucket_index(s.verdict)][cls];
     }
-    if (!log_ || (next_report_ > 400 && !unwritten && s.words[0] != 0 && s.words[0] < 0x8000u)) {
-        return;  // the first 400 in full, then only the zero / unwritten / huge (>= 32768 groups) ones
+    if (!log_ || (next_report_ > 400 && !unwritten && !zero_work && s.words[0] < 0x8000u)) {
+        return;  // the first 400 in full, then only the zero-work / unwritten / huge (>= 32768 groups) ones
     }
     const Verdict& v = s.verdict;
     char cpu[48] = " cpu -";
@@ -309,11 +314,17 @@ void Trace::poll() {
 }
 
 std::string Trace::summary() const {
-    std::string out = "[i105w] summary landed " + std::to_string(next_report_) + "/" + std::to_string(taken_) +
-                      " unwritten " + std::to_string(unwritten_) + " seen " + std::to_string(seen_[0]) + "+" +
-                      std::to_string(seen_[1]) + " writes " + std::to_string(log_ring_.size()) + " (x0/x>0):";
+    uint64_t yz0_total = 0;
     for (size_t b = 0; b < kBuckets; ++b) {
-        out += " " + std::string(kBucketNames[b]) + " " + std::to_string(landed_[b][0]) + "/" + std::to_string(landed_[b][1]);
+        yz0_total += landed_[b][2];
+    }
+    std::string out = "[i105w] summary landed " + std::to_string(next_report_) + "/" + std::to_string(taken_) +
+                      " unwritten " + std::to_string(unwritten_) + " yz0 " + std::to_string(yz0_total) + " seen " +
+                      std::to_string(seen_[0]) + "+" + std::to_string(seen_[1]) + " writes " +
+                      std::to_string(log_ring_.size()) + " (x0/xyz>0/yz0):";
+    for (size_t b = 0; b < kBuckets; ++b) {
+        out += " " + std::string(kBucketNames[b]) + " " + std::to_string(landed_[b][0]) + "/" +
+               std::to_string(landed_[b][1]) + "/" + std::to_string(landed_[b][2]);
     }
     return out;
 }

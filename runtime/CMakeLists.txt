@@ -485,6 +485,10 @@ else()
     target_link_libraries(test_indirect_writer_trace PRIVATE playgta6_core)
     add_test(NAME test_indirect_writer_trace COMMAND test_indirect_writer_trace)
 
+    add_executable(test_indirect_clamp_zero_dim ../tests/test_indirect_clamp_zero_dim.cpp)
+    target_link_libraries(test_indirect_clamp_zero_dim PRIVATE playgta6_core)
+    add_test(NAME test_indirect_clamp_zero_dim COMMAND test_indirect_clamp_zero_dim)
+
     add_executable(test_gpu_va_watch ../tests/test_gpu_va_watch.cpp)
     target_link_libraries(test_gpu_va_watch PRIVATE playgta6_core)
     add_test(NAME test_gpu_va_watch COMMAND test_gpu_va_watch)
