@@ -1632,6 +1632,10 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
     }
     MaterializedIds materialized;
     uint32_t drawn = 0u;
+    // Read before submit_mutex_: the bridge defers creates (defer_device_object takes submit_mutex_)
+    // while it holds objects_mutex_, so taking objects_mutex_ under submit_mutex_ deadlocks (#2419).
+    const ro_pack_reuse::StoreStats reuse_store =
+        ro_pack_reuse::enabled() && bridge_ ? bridge_->ro_pack_reuse_stats() : ro_pack_reuse::StoreStats{};
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
         CommandEncoder enc;
@@ -1659,7 +1663,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
                 os::log(ro);
             }
             if (ro_pack_reuse::enabled() && bridge_) {
-                if (std::string r = ro_reuse_.report_window(presented, bridge_->ro_pack_reuse_stats()); !r.empty()) {
+                if (std::string r = ro_reuse_.report_window(presented, reuse_store); !r.empty()) {
                     os::log(r);
                 }
             }
