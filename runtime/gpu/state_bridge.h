@@ -327,7 +327,7 @@ struct BridgeOptions {
     pso::MidPassClearPolicy mid_pass_clear = pso::MidPassClearPolicy::SplitPass;
     uint32_t max_texture_dimension_2d = 8192;
     // Uniform ring for root constants (bound with dynamic offsets). Must hold one frame's worth.
-    uint32_t root_constant_ring_bytes = 1u << 20;
+    uint32_t root_constant_ring_bytes = 16u << 20;
     // Uniform-buffer bindings whose offset is not a multiple of kUniformOffsetAlignment (WebGPU's
     // minUniformBufferOffsetAlignment), or that are smaller than the stage's uniform block with no
     // room behind them in their buffer, are relocated through this hook: given the binding's GPU
@@ -483,7 +483,7 @@ inline constexpr uint32_t kMaxIndirectCommands = 256;
 // WebGPU's default maxComputeWorkgroupsPerDimension: dispatch arguments are clamped to it.
 inline constexpr uint32_t kMaxIndirectWorkgroups = 65535;
 // The clamp pass's output ring (one window of kMaxIndirectCommands records per execution).
-inline constexpr uint32_t kIndirectRingBytes = 1u << 18;
+inline constexpr uint32_t kIndirectRingBytes = 2u << 20;
 inline constexpr uint32_t kIndirectWindowBytes =
     kMaxIndirectCommands * 28u > indirect_split::kWindowBytes ? kMaxIndirectCommands * 28u : indirect_split::kWindowBytes;
 // Encoded size of one clamp pass (params write, pipeline, bind group, dispatch): a batch slot.
@@ -1916,6 +1916,8 @@ public:
     // the recording is (inside an open render pass: the consumer counts the pass's draws); a resolve
     // (`ends_pass`) ends the pass first like a copy and names its destination buffer `resource_id`.
     void QueryPacket(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id, bool ends_pass);
+    // Emits a GPU-ordered buffer-to-buffer copy using the bridge's compute copy pass (#2419).
+    bool CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_t src_id, uint64_t src_offset, uint64_t bytes);
 
     // Emits a WriteTexture packet into this command list's encoder stream (G49b).
     void WriteTexture(uint32_t texture_id, uint32_t mip_level, uint32_t origin_x, uint32_t origin_y,
@@ -1982,9 +1984,7 @@ private:
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
     void note_dyn_heap_writes();
-    // #2419: copies between the real ranges and the storage homes the bound compute groups write
-    // through (BoundGroup::home_writes): in = real -> home before the dispatch, else home -> real
-    // after it. True when copies were emitted (the stage's pipeline and groups must be set again).
+    // #2419: sync storage relocation homes (home_writes / home_reads) before (in=true) and after compute dispatch.
     bool emit_home_copies(bool in);
     uint64_t dyn_list_serial_ = 0;
     std::vector<dyn_heap::CopyOp> dyn_copies_scratch_;
@@ -2010,9 +2010,8 @@ private:
         };
         std::vector<WrittenBuffer> written_buffers;
         std::vector<WrittenBuffer> home_writes;  // writable storage bindings of a relocation home (#2419)
-        // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
-        // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
-        // of its own (MemoryBindGroup::set_offsets).
+        std::vector<WrittenBuffer> home_reads;   // read-only storage bindings of a relocation home (#2419)
+        // #663: the cache entry bound (its key hash; 0 for an empty group) so shared groups rebind on change.
         uint64_t member = 0;
 
         const uint32_t* offsets_data() const noexcept {

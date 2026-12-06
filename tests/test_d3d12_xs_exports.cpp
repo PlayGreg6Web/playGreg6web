@@ -2136,8 +2136,8 @@ void test_copies_and_barriers() {
     src.Type = 1;
     src.PlacedFootprint = {512, {28, 16, 4, 1, 256}};
     fx.vcall(list, Slot2::CopyTextureRegion, {I(put(dst)), I(0), I(0), I(0), I(put(src)), I(0)});
-    // GPU -> GPU copy: no packet, diagnosed.
-    fx.vcall(list, Slot2::CopyBufferRegion, {I(gpu_buf), I(0), I(gpu_buf), I(0), I(8)});
+    // Unaligned GPU -> GPU copy: cannot use 4-byte GPU compute copy, diagnosed as unsupported.
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(gpu_buf), I(0), I(gpu_buf), I(4), I(6)});
     // Barriers: COPY_DEST -> PIXEL_SHADER_RESOURCE; an unknown resource is diagnosed.
     dg::GuestResourceBarrier barriers[2] = {};
     barriers[0].Type = 0;

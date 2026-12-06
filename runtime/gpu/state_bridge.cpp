@@ -1746,14 +1746,14 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
         return 0;
     }
     arena.begin_dispatch();
-    if (sources != nullptr && !sources->empty() && inputs != nullptr) {
-        // 1. Faults the GPU logged for earlier dispatches become resident now (uploaded below).
-        if (rt_fault_issued_ != rt_fault_consumed_ && rt_fault_done_.load(std::memory_order_acquire) >= rt_fault_issued_) {
-            rt_fault_consumed_ = rt_fault_issued_;
-            if (rt_faults_.consume(rt_fault_words_.get(), rt_residency::kStatsWords, arena)) {
-                rt_fault_zero_pending_ = true;  // words 1..31 are zeroed on the GPU before this dispatch
-            }
+    // 1. Faults logged for earlier dispatches become resident even without static address_sources.
+    if (rt_fault_issued_ != rt_fault_consumed_ && rt_fault_done_.load(std::memory_order_acquire) >= rt_fault_issued_) {
+        rt_fault_consumed_ = rt_fault_issued_;
+        if (rt_faults_.consume(rt_fault_words_.get(), rt_residency::kStatsWords, arena)) {
+            rt_fault_zero_pending_ = true;  // words 1..31 are zeroed on the GPU before this dispatch
         }
+    }
+    if (sources != nullptr && !sources->empty() && inputs != nullptr) {
         // 2. Plan from the stage's address sources and ensure (a counted skip leaves nothing recorded).
         rt_residency::Plan plan;
         const rt_residency::Outcome out = rt_residency::prepare_dispatch(arena, *sources, *inputs, &plan);
@@ -1788,16 +1788,21 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
         const uint64_t arena_bytes = static_cast<uint64_t>(options_.rt_pages_per_arena) * rt_arena::kPageBytes;
         const uint32_t arenas = std::min(std::max(options_.rt_arenas, 1u), rt_arena::kArenaCount);
         for (uint32_t i = 0; i < arenas; ++i) {  // unused arenas stay unbound (null bindings)
-            rt_buffers_[i] = allocate_id();
-            encoder.create_buffer(rt_buffers_[i], GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, arena_bytes);
+            const uint32_t id = (rt_buffers_[i] = allocate_id());
+            emit_device_object(id, encoder, [id, arena_bytes](CommandEncoder& dst) {
+                dst.create_buffer(id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, arena_bytes);
+            });
         }
-        rt_dir_buffer_ = allocate_id();
-        encoder.create_buffer(rt_dir_buffer_, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst,
-                              (static_cast<uint64_t>(rt_arena::kTopEntries) +
-                               static_cast<uint64_t>(rt_arena::kMaxL2Tables) * rt_arena::kL2Entries) * 4u);
-        rt_stats_buffer_ = allocate_id();
-        encoder.create_buffer(rt_stats_buffer_,
-                              GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 256);
+        const uint32_t dir_id = (rt_dir_buffer_ = allocate_id());
+        const uint64_t dir_bytes = (static_cast<uint64_t>(rt_arena::kTopEntries) +
+                                    static_cast<uint64_t>(rt_arena::kMaxL2Tables) * rt_arena::kL2Entries) * 4u;
+        emit_device_object(dir_id, encoder, [dir_id, dir_bytes](CommandEncoder& dst) {
+            dst.create_buffer(dir_id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, dir_bytes);
+        });
+        const uint32_t stats_id = (rt_stats_buffer_ = allocate_id());
+        emit_device_object(stats_id, encoder, [stats_id](CommandEncoder& dst) {
+            dst.create_buffer(stats_id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 256);
+        });
     }
     if (rt_fault_words_ == nullptr) {
         rt_fault_words_ = std::make_unique<uint32_t[]>(rt_residency::kStatsWords);
@@ -1870,8 +1875,10 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             g.id = slot.id;
             g.layout_id = group.id;
             g.entry_count = count;
-            encoder.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e,
+            emit_device_object(slot.id, encoder, [g, e, count](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e,
                                 static_cast<uint32_t>(count * sizeof(GpuBindGroupEntry2)));
+            });
         }
         result_id = slot.id;
         slot.tick = ++runtime_group3_tick_;
@@ -1904,7 +1911,9 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             g.id = id;
             g.layout_id = group.id;
             g.entry_count = 6;
-            encoder.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            emit_device_object(id, encoder, [g, e](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            });
         }
         result_id = id;
     }
@@ -8074,6 +8083,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         b.written.clear();
         b.written_buffers.clear();
         b.home_writes.clear();
+        b.home_reads.clear();
         const bool trace_writes = writer_trace::global().enabled() || dyn_heap::enabled();
         const auto& is_home = device_.options().relocation_home;
         if (bind_point == d3d::BindPoint::Compute && cached != nullptr &&
@@ -8082,18 +8092,22 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
                 if (le.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
-                    le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage) &&
                     ce.kind == d3d::BindResourceKind::Buffer && ce.resource_id != 0) {
-                    uint64_t bytes = ce.size;
-                    if (bytes == 0) {
-                        const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
-                        bytes = allocated > ce.offset ? allocated - ce.offset : 0;
-                    }
-                    if (trace_writes) {
-                        b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
-                    }
-                    if (is_home && is_home(ce.resource_id)) {  // #2419: written through a relocation home
-                        b.home_writes.push_back({ce.resource_id, ce.offset, ce.size});
+                    if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage)) {
+                        uint64_t bytes = ce.size;
+                        if (bytes == 0) {
+                            const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
+                            bytes = allocated > ce.offset ? allocated - ce.offset : 0;
+                        }
+                        if (trace_writes) {
+                            b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
+                        }
+                        if (is_home && is_home(ce.resource_id)) {  // #2419: written through a relocation home
+                            b.home_writes.push_back({ce.resource_id, ce.offset, ce.size});
+                        }
+                    } else if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage) &&
+                               is_home && is_home(ce.resource_id)) {
+                        b.home_reads.push_back({ce.resource_id, ce.offset, ce.size});
                     }
                 }
             }
@@ -8198,6 +8212,20 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                 }
             } else {
                 src_bytes = e.size;
+            }
+            // #2419: unwrap relocated storage_home entries back to their live GPU real_id so ro_pack
+            // copies fresh GPU-written data instead of stale CPU homes.
+            const auto& is_home = device_.options().relocation_home;
+            const auto& range_of = device_.options().storage_home_range;
+            if (is_home && range_of && is_home(e.resource_id)) {
+                uint64_t va = 0, home_sz = 0;
+                d3d::GpuVaResolution res{};
+                if (range_of(e.resource_id, e.offset, &va, &home_sz) && device_.resolve_gpu_va(va, &res) &&
+                    res.resource_id != 0 && res.offset < res.resource_size && !device_.retired(res.resource_id)) {
+                    const uint64_t real_room = res.resource_size - res.offset;
+                    return ro_pack::ResolvedEntry{res.resource_id, res.offset,
+                                                  src_bytes != 0 ? std::min(src_bytes, real_room) : real_room};
+                }
             }
             return ro_pack::ResolvedEntry{e.resource_id, e.offset, src_bytes};
         }
@@ -9442,7 +9470,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
     }
     record_compute_written_textures(compute_groups_, &dispatch_written_);
     flush_st_spill();
-    if (state->layout_ != nullptr && state->layout_->rt_arena && !state->layout_->rt_address_sources.empty()) {
+    if (state->layout_ != nullptr && state->layout_->rt_arena) {
         GpuReadbackBufferPayload rb{};
         uint32_t stats_buffer = 0;
         if (device_.rt_fault_readback_begin(&rb, &stats_buffer)) {
@@ -9740,8 +9768,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         record_compute_written_textures(compute_groups_, &dispatch_written_);
         flush_st_spill();
         if (prepared_compute_state != nullptr && prepared_compute_state->layout_ != nullptr &&
-            prepared_compute_state->layout_->rt_arena &&
-            !prepared_compute_state->layout_->rt_address_sources.empty()) {
+            prepared_compute_state->layout_->rt_arena) {
             GpuReadbackBufferPayload rb{};
             uint32_t stats_buffer = 0;
             if (device_.rt_fault_readback_begin(&rb, &stats_buffer)) {

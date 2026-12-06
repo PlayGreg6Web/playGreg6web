@@ -105,6 +105,7 @@ bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups
     auto next = std::make_shared<std::atomic<uint32_t>>(first_id);
     o.id_allocator = [next] { return next->fetch_add(1); };
     o.share_bind_groups = share_bind_groups;
+    o.root_constant_ring_bytes = 1u << 20;  // pinned by state_bridge_frame.hex
     return o;
 }
 

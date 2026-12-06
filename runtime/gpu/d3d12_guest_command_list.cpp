@@ -3033,12 +3033,27 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
         }
         return;
     }
-    if (src->cpu_address() == 0) {
-        device_->note_unsupported_copy("CopyBufferRegion: GPU-to-GPU buffer copy has no packet (skipped)");
+    // Identical self-copy is a safe no-op.
+    if (src == dst && dst_offset == src_offset) {
         return;
     }
-    // Identical self-copy on a CPU-visible buffer is a safe no-op.
-    if (src == dst && dst_offset == src_offset) {
+    // #2419: GPU-ordered buffer-to-buffer copy only for GPU-only or UAV/GPU-written sources;
+    // keep CPU-written upload/staging buffers on DeferredWrite so fresh guest CPU RAM is copied
+    // without breaking render passes or reading stale GPU bytes.
+    const bool src_gpu_eligible =
+        !src->is_upload_heap() &&
+        (src->cpu_address() == 0 || (src->desc().Flags & ResourceFlags::AllowUnorderedAccess) != 0 ||
+         src->gpu_written());
+    if (src != dst && src_gpu_eligible && (dst_offset & 3u) == 0u && (src_offset & 3u) == 0u && (bytes & 3u) == 0u &&
+        bridge_.CopyBuffer(dst->id(), dst_offset, src->id(), src_offset, bytes)) {
+        dst->mark_gpu_written();
+        CommandListAux& aux = aux_of(this);
+        pin_unique(aux, pinned_, src);
+        pin_unique(aux, pinned_, dst);
+        return;
+    }
+    if (src->cpu_address() == 0) {
+        device_->note_unsupported_copy("CopyBufferRegion: GPU-to-GPU buffer copy has no packet (skipped)");
         return;
     }
     // Guard against 32-bit truncation in GpuWriteBufferPayload::dst_offset.
@@ -3090,51 +3105,8 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
         note("CopyResource: invalid resources");
         return;
     }
-    if (dst->is_buffer() && src->is_buffer() && src->cpu_address() != 0) {
-        const uint64_t bytes = std::min(dst->desc().Width, src->desc().Width);
-        if (bytes == 0 || src == dst) {
-            return;
-        }
-        const uint64_t aligned_end = align_up_u64(bytes, 4u);
-        if (aligned_end > UINT32_MAX) {
-            note("CopyResource: buffer size exceeds 32-bit WriteBuffer limit");
-            return;
-        }
-        CommandListAux& aux = aux_of(this);
-        pin_unique(aux, pinned_, src);
-        pin_unique(aux, pinned_, dst);
-        DeferredWrite w;
-        w.id = dst->id();
-        w.src = src->cpu_address();
-        w.size = bytes;
-        CommandListAux::DeferredMeta meta{};
-        meta.dst_cpu_va = dst->cpu_address();
-        meta.dst_width = dst->desc().Width;
-        meta.dst_allocated = std::max<uint64_t>(device_->state_bridge().buffer_allocated_size(dst->id()),
-                                                align_up_u64(dst->desc().Width, 4u));
-        meta.needs_rmw_align = (bytes & 3u) != 0u;
-        if (aux.deferred_meta.size() < deferred_.size()) {
-            aux.deferred_meta.resize(deferred_.size());
-        }
-        deferred_.push_back(w);
-        aux.deferred_meta.push_back(meta);
-        return;
-    }
-    if (dst->is_buffer() && src->is_buffer() && src->cpu_address() == 0 && dst->cpu_address() != 0) {
-        // G66: a whole GPU buffer into CPU-visible memory: read back.
-        const uint64_t bytes = std::min(dst->desc().Width, src->desc().Width);
-        if (bytes == 0) {
-            return;
-        }
-        CommandListAux& aux = aux_of(this);
-        pin_unique(aux, pinned_, src);
-        pin_unique(aux, pinned_, dst);
-        GpuReadbackBufferPayload p{};
-        p.buffer_id = src->id();
-        p.size = bytes;
-        if (readback_target(dst->cpu_address(), bytes, &p.dst_addr, &p.done_addr)) {
-            record_readback(GpuOpcode::ReadbackBuffer, &p, sizeof(p), src->id(), dst->cpu_address(), bytes);
-        }
+    if (dst->is_buffer() && src->is_buffer()) {
+        CopyBufferRegion(dst_arg, 0, src_arg, 0, std::min(dst->desc().Width, src->desc().Width));
         return;
     }
     if (!dst->is_buffer() && !src->is_buffer()) {
