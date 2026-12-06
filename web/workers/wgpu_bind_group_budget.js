@@ -1969,7 +1969,7 @@
     mp.registerPool({
       name: 'replay-bind-groups',
       priority: 75,
-      getBytes: () => processor._replayBindGroupBytes || 0,
+      getBytes: () => (processor._replayBindGroupBytes || 0) + (processor._replayBgPendingBytes || 0),
       trimToBytes: (targetBytes) => {
         const res = processor.trimReplayBindGroupsToBytes(targetBytes);
         const budget = processor._bindGroupBudget;
