@@ -17,13 +17,14 @@ use super::batch::{TranslatedStageData, TranslatedStageOutcome};
 use super::json::{JsonParser, JsonValue};
 use super::storage_format_hints::translate_with_hints;
 use super::scan::{
-    parse_manifest_hex_u64, parse_manifest_stage, stage_to_override,
+    parse_filename_hint, parse_manifest_hex_u64, parse_manifest_stage, stage_to_override,
     validate_manifest_relative_path,
 };
 use super::types::{
     MIN_RDNA2_BLOB_BYTES, PIPELINE_DUMP_SCHEMA, PIPELINE_DUMP_SCHEMA_VERSION,
-    PipelineDumpDxilEntry, PipelineDumpGraphicsPipeline, PipelineDumpManifest,
-    PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2PackError, Rdna2PackOptions,
+    PipelineDumpComputePipeline, PipelineDumpDxilEntry, PipelineDumpGraphicsPipeline,
+    PipelineDumpManifest, PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2PackError,
+    Rdna2PackOptions,
 };
 
 /// Parse a `playgta6-pipeline-dump` `manifest.json` document (schema version 1) with zero
@@ -124,7 +125,7 @@ pub fn parse_pipeline_dump_manifest(
             })?;
         let (stage, is_mesh) = parse_manifest_stage(stage_raw).ok_or_else(|| {
             Rdna2PackError::InvalidManifest(format!(
-                "native_stages[{idx}] has unsupported stage '{stage_raw}' (expected 'vertex', 'pixel', 'compute', or 'mesh')"
+                "native_stages[{idx}] has unsupported stage '{stage_raw}' (expected 'vertex', 'pixel', 'compute', 'mesh', or 'as')"
             ))
         })?;
 
@@ -200,22 +201,28 @@ pub fn parse_pipeline_dump_manifest(
     let parse_stage_ref = |val: Option<&JsonValue>| -> Option<PipelineDumpStageRef> {
         let obj = val?;
         obj.as_object()?;
-        let dxil_identity = obj
-            .get("dxil_identity")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(parse_manifest_hex_u64);
-        let native_code_identity = obj
-            .get("native_code_identity")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(parse_manifest_hex_u64);
-        if dxil_identity.is_none() && native_code_identity.is_none() {
+        let parse_opt = |field: &str| {
+            obj.get(field)
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(parse_manifest_hex_u64)
+        };
+        let dxil_identity = parse_opt("dxil_identity");
+        let native_code_identity = parse_opt("native_code_identity");
+        let native_identity = parse_opt("native_identity");
+        let embedded_code_identity = parse_opt("embedded_code_identity");
+        if dxil_identity.is_none()
+            && native_code_identity.is_none()
+            && native_identity.is_none()
+            && embedded_code_identity.is_none()
+        {
             return None;
         }
         Some(PipelineDumpStageRef {
             dxil_identity,
             native_code_identity,
+            native_identity,
+            embedded_code_identity,
         })
     };
 
@@ -227,6 +234,8 @@ pub fn parse_pipeline_dump_manifest(
             }
             let vs = parse_stage_ref(item.get("vs"));
             let ms = parse_stage_ref(item.get("ms")).or_else(|| parse_stage_ref(item.get("mesh")));
+            let as_stage = parse_stage_ref(item.get("as"))
+                .or_else(|| parse_stage_ref(item.get("amplification")));
             let ps = parse_stage_ref(item.get("ps"));
             let mut rtv_formats = Vec::new();
             if let Some(arr) = item.get("rtv_formats").and_then(JsonValue::as_array) {
@@ -247,15 +256,34 @@ pub fn parse_pipeline_dump_manifest(
                         !matches!(el.get("per_instance"), Some(JsonValue::Bool(true)))
                     })
                 });
-            if vs.is_some() || ms.is_some() || ps.is_some() || !rtv_formats.is_empty() {
+            if vs.is_some()
+                || ms.is_some()
+                || as_stage.is_some()
+                || ps.is_some()
+                || !rtv_formats.is_empty()
+            {
                 pipelines.push(PipelineDumpGraphicsPipeline {
                     vs,
                     ms,
+                    as_stage,
                     ps,
                     rtv_formats,
                     rect_list,
                     has_per_vertex_input_layout,
                 });
+            }
+        }
+    }
+
+    let mut compute_pipelines = Vec::new();
+    if let Some(comp_arr) = root.get("compute_pipelines").and_then(JsonValue::as_array) {
+        for item in comp_arr {
+            if item.as_object().is_none() {
+                continue;
+            }
+            let cs = parse_stage_ref(item.get("cs"));
+            if cs.is_some() {
+                compute_pipelines.push(PipelineDumpComputePipeline { cs });
             }
         }
     }
@@ -266,6 +294,7 @@ pub fn parse_pipeline_dump_manifest(
         native_stages,
         dxil,
         pipelines,
+        compute_pipelines,
     })
 }
 
@@ -357,6 +386,133 @@ fn parse_dxil_osg1_mrt_types(bytes: &[u8]) -> BTreeMap<u8, MrtOutputType> {
     out
 }
 
+/// Reverse index connecting `manifest.native_stages` entries (`code_identity`, `identity`,
+/// `code_file` stem hash) with `PipelineDumpStageRef` identities (`dxil_identity`,
+/// `native_code_identity`, `native_identity`, `embedded_code_identity`).
+struct NativeStageIdentityIndex {
+    code_ids_by_identity: HashMap<u64, Vec<u64>>,
+    code_ids_by_file_hash: HashMap<u64, Vec<u64>>,
+    extra_ids_by_code_id: HashMap<u64, Vec<u64>>,
+}
+
+impl NativeStageIdentityIndex {
+    fn build(manifest: &PipelineDumpManifest) -> Self {
+        let mut code_ids_by_identity: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut code_ids_by_file_hash: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut extra_ids_by_code_id: HashMap<u64, Vec<u64>> = HashMap::new();
+
+        for stage in &manifest.native_stages {
+            let code_id = stage.code_identity;
+            if let Some(nid) = stage.identity.filter(|&id| id != 0) {
+                code_ids_by_identity.entry(nid).or_default().push(code_id);
+                extra_ids_by_code_id.entry(code_id).or_default().push(nid);
+            }
+            if let Some(file_h) = parse_filename_hint(&stage.code_file)
+                .hash
+                .filter(|&h| h != 0)
+            {
+                code_ids_by_file_hash
+                    .entry(file_h)
+                    .or_default()
+                    .push(code_id);
+                extra_ids_by_code_id
+                    .entry(code_id)
+                    .or_default()
+                    .push(file_h);
+            }
+        }
+
+        Self {
+            code_ids_by_identity,
+            code_ids_by_file_hash,
+            extra_ids_by_code_id,
+        }
+    }
+
+    fn primary_code_id(&self, stage_ref: PipelineDumpStageRef) -> Option<u64> {
+        stage_ref
+            .native_code_identity
+            .filter(|&id| id != 0)
+            .or_else(|| {
+                stage_ref.native_identity.filter(|&id| id != 0).and_then(|nid| {
+                    self.code_ids_by_identity
+                        .get(&nid)
+                        .or_else(|| self.code_ids_by_file_hash.get(&nid))
+                        .and_then(|v| v.first().copied())
+                })
+            })
+            .or_else(|| stage_ref.embedded_code_identity.filter(|&id| id != 0))
+    }
+
+    fn resolve_stage_ref_code_ids(&self, stage_ref: PipelineDumpStageRef) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut push_unique = |id: u64| {
+            if id != 0 && !out.contains(&id) {
+                out.push(id);
+            }
+        };
+        if let Some(c) = stage_ref.native_code_identity {
+            push_unique(c);
+        }
+        if let Some(e) = stage_ref.embedded_code_identity {
+            push_unique(e);
+        }
+        if let Some(nid) = stage_ref.native_identity.filter(|&id| id != 0) {
+            let mut matched_stage = false;
+            if let Some(ids) = self.code_ids_by_identity.get(&nid) {
+                matched_stage = true;
+                for &id in ids {
+                    push_unique(id);
+                }
+            }
+            if let Some(ids) = self.code_ids_by_file_hash.get(&nid) {
+                matched_stage = true;
+                for &id in ids {
+                    push_unique(id);
+                }
+            }
+            if !matched_stage {
+                push_unique(nid);
+            }
+        }
+        if let Some(did) = stage_ref.dxil_identity.filter(|&id| id != 0) {
+            if let Some(ids) = self.code_ids_by_identity.get(&did) {
+                for &id in ids {
+                    push_unique(id);
+                }
+            }
+            if let Some(ids) = self.code_ids_by_file_hash.get(&did) {
+                for &id in ids {
+                    push_unique(id);
+                }
+            }
+        }
+        out
+    }
+
+    fn stage_ref_matches(&self, stage_ref: PipelineDumpStageRef, seed: &BTreeSet<u64>) -> bool {
+        let hit = |id: u64| id != 0 && (seed.contains(&id) || seed.contains(&mesh_compute_pack_key(id)));
+        if stage_ref.dxil_identity.is_some_and(hit)
+            || stage_ref.native_code_identity.is_some_and(hit)
+            || stage_ref.native_identity.is_some_and(hit)
+            || stage_ref.embedded_code_identity.is_some_and(hit)
+        {
+            return true;
+        }
+        for code_id in self.resolve_stage_ref_code_ids(stage_ref) {
+            if hit(code_id) {
+                return true;
+            }
+            if let Some(extras) = self.extra_ids_by_code_id.get(&code_id)
+                && extras.iter().copied().any(hit)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Infer per-MRT fragment output component types (`Float`/`Uint`/`Sint`) for every pixel shader
 /// in a `playgta6-pipeline-dump` manifest from `pipelines[].rtv_formats`, falling back to the
 /// paired DXIL container's `OSG1` `SV_TargetN` signature when `rtv_formats` is absent, `UNKNOWN`,
@@ -377,6 +533,7 @@ pub(super) fn infer_manifest_ps_mrt_types_filtered(
         return BTreeMap::new();
     }
 
+    let index = NativeStageIdentityIndex::build(manifest);
     let mut rtv_agg: BTreeMap<u64, BTreeMap<u8, Agg>> = BTreeMap::new();
     let mut ps_dxil_ids: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
 
@@ -384,7 +541,7 @@ pub(super) fn infer_manifest_ps_mrt_types_filtered(
         let Some(ps) = pipe.ps else {
             continue;
         };
-        let Some(ps_code_id) = ps.native_code_identity else {
+        let Some(ps_code_id) = index.primary_code_id(ps) else {
             continue;
         };
         if let Some(allowed) = only_ps_ids
@@ -500,10 +657,11 @@ pub(super) fn infer_manifest_ps_mrt_types_filtered(
 /// pipelines (`rect_list == true` and no per-vertex `input_layout` elements), and never bound in
 /// non-rectlist or per-vertex-attribute pipelines (`#663`).
 pub(super) fn infer_manifest_rect_list_vs_ids(manifest: &PipelineDumpManifest) -> BTreeSet<u64> {
+    let index = NativeStageIdentityIndex::build(manifest);
     let mut proc_rect_list_vs: BTreeSet<u64> = BTreeSet::new();
     let mut excluded_vs: BTreeSet<u64> = BTreeSet::new();
     for pipe in &manifest.pipelines {
-        let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) else {
+        let Some(vs_id) = pipe.vs.and_then(|s| index.primary_code_id(s)) else {
             continue;
         };
         if pipe.rect_list && !pipe.has_per_vertex_input_layout {
@@ -538,12 +696,13 @@ pub(super) fn collect_missing_vs_output_pairs_from_meta(
         return BTreeMap::new();
     }
 
+    let index = NativeStageIdentityIndex::build(manifest);
     let mut missing: BTreeMap<(u64, u64), BTreeSet<u8>> = BTreeMap::new();
     for pipe in &manifest.pipelines {
-        let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) else {
+        let Some(vs_id) = pipe.vs.and_then(|s| index.primary_code_id(s)) else {
             continue;
         };
-        let Some(ps_id) = pipe.ps.and_then(|s| s.native_code_identity) else {
+        let Some(ps_id) = pipe.ps.and_then(|s| index.primary_code_id(s)) else {
             continue;
         };
         let (Some(vs_meta), Some(ps_meta)) = (vs_by_id.get(&vs_id), ps_by_id.get(&ps_id)) else {
@@ -700,14 +859,15 @@ pub(super) fn prepare_manifest_stages(
     manifest: &PipelineDumpManifest,
     next_source_order: &mut usize,
 ) -> (Vec<PreparedManifestStage>, usize) {
+    let index = NativeStageIdentityIndex::build(manifest);
     let mut explicit_vs_ids: BTreeSet<u64> = BTreeSet::new();
     let mut explicit_mesh_ids: BTreeSet<u64> = BTreeSet::new();
     for pipe in &manifest.pipelines {
-        if let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) {
-            explicit_vs_ids.insert(vs_id);
+        if let Some(vs) = pipe.vs {
+            explicit_vs_ids.extend(index.resolve_stage_ref_code_ids(vs));
         }
-        if let Some(ms_id) = pipe.ms.and_then(|s| s.native_code_identity) {
-            explicit_mesh_ids.insert(ms_id);
+        if let Some(ms) = pipe.ms {
+            explicit_mesh_ids.extend(index.resolve_stage_ref_code_ids(ms));
         }
     }
     for entry in &manifest.native_stages {
@@ -779,11 +939,13 @@ pub(super) fn prepare_manifest_stages(
     (unique_stages, duplicates_skipped)
 }
 
-/// Expand a requested `--only-hashes-file` allowlist across `manifest.pipelines` by 1 hop so
-/// paired VS/PS (and MS/PS) stages stay together for manifest inter-stage output checking and
-/// compatibility patching (`#2419`, `#663`).
-///
-/// Matches both raw `code_identity` and salted `mesh_compute_pack_key(code_identity)`.
+/// Expand a requested `--only-hashes-file` allowlist across `manifest.native_stages`,
+/// `manifest.pipelines` (`vs`/`ms`/`as`/`ps`), and `manifest.compute_pipelines` (`cs`) so:
+/// 1. Any stage matches if ANY of its identities (`dxil_identity`, `native_identity`,
+///    `native_code_identity`, `embedded_code_identity`), `native_stages[].identity`, or
+///    `code_file` filename-stem hash (or salted `mesh_compute_pack_key`) is in `requested`.
+/// 2. Paired graphics (`vs` <-> `ps`) and mesh (`as`/`ms` <-> `ps`) stages stay together by 1 hop
+///    for manifest inter-stage output checking, compatibility patching, and MRT typing (`#2419`).
 pub(super) fn expand_manifest_only_hashes(
     manifest: &PipelineDumpManifest,
     requested: &BTreeSet<u64>,
@@ -792,46 +954,110 @@ pub(super) fn expand_manifest_only_hashes(
         return BTreeSet::new();
     }
 
+    let index = NativeStageIdentityIndex::build(manifest);
     let matches_requested = |id: u64| -> bool {
-        requested.contains(&id) || requested.contains(&mesh_compute_pack_key(id))
+        id != 0 && (requested.contains(&id) || requested.contains(&mesh_compute_pack_key(id)))
     };
 
-    let mut expanded = requested.clone();
-    for pipe in &manifest.pipelines {
-        let vs_id = pipe.vs.and_then(|s| s.native_code_identity);
-        let ms_id = pipe.ms.and_then(|s| s.native_code_identity);
-        let ps_id = pipe.ps.and_then(|s| s.native_code_identity);
-
-        if vs_id.is_some_and(matches_requested)
-            && let Some(ps) = ps_id
+    // Resolve direct `native_stages` hits (`code_identity`, `identity`, `code_file` stem hash)
+    // into `seed` so pipeline 1-hop pairing also fires when a stage was requested by `identity`
+    // or filename-stem hash.
+    let mut seed = requested.clone();
+    for stage in &manifest.native_stages {
+        let file_hash = parse_filename_hint(&stage.code_file).hash;
+        if matches_requested(stage.code_identity)
+            || stage.identity.is_some_and(matches_requested)
+            || file_hash.is_some_and(matches_requested)
         {
-            expanded.insert(ps);
-        }
-        if ps_id.is_some_and(matches_requested) {
-            if let Some(vs) = vs_id {
-                expanded.insert(vs);
-            }
-            if let Some(ms) = ms_id {
-                expanded.insert(ms);
-                expanded.insert(mesh_compute_pack_key(ms));
-            }
-        }
-        if let Some(ms) = ms_id
-            && matches_requested(ms)
-        {
-            expanded.insert(ms);
-            expanded.insert(mesh_compute_pack_key(ms));
-            if let Some(ps) = ps_id {
-                expanded.insert(ps);
+            seed.insert(stage.code_identity);
+            if stage.is_mesh {
+                seed.insert(mesh_compute_pack_key(stage.code_identity));
             }
         }
     }
+
+    let mut expanded = seed.clone();
+    let insert_stage_ref = |expanded: &mut BTreeSet<u64>,
+                            stage_ref: PipelineDumpStageRef,
+                            include_mesh_salt: bool| {
+        for code_id in index.resolve_stage_ref_code_ids(stage_ref) {
+            if code_id != 0 {
+                expanded.insert(code_id);
+                if include_mesh_salt {
+                    expanded.insert(mesh_compute_pack_key(code_id));
+                }
+            }
+        }
+    };
+
+    for pipe in &manifest.pipelines {
+        let vs_hit = pipe.vs.is_some_and(|r| index.stage_ref_matches(r, &seed));
+        let ms_hit = pipe.ms.is_some_and(|r| index.stage_ref_matches(r, &seed));
+        let as_hit = pipe
+            .as_stage
+            .is_some_and(|r| index.stage_ref_matches(r, &seed));
+        let ps_hit = pipe.ps.is_some_and(|r| index.stage_ref_matches(r, &seed));
+
+        if vs_hit {
+            if let Some(vs) = pipe.vs {
+                insert_stage_ref(&mut expanded, vs, false);
+            }
+            if let Some(ps) = pipe.ps {
+                insert_stage_ref(&mut expanded, ps, false);
+            }
+        }
+        if ps_hit {
+            if let Some(ps) = pipe.ps {
+                insert_stage_ref(&mut expanded, ps, false);
+            }
+            if let Some(vs) = pipe.vs {
+                insert_stage_ref(&mut expanded, vs, false);
+            }
+            if let Some(ms) = pipe.ms {
+                insert_stage_ref(&mut expanded, ms, true);
+            }
+            if let Some(as_ref) = pipe.as_stage {
+                insert_stage_ref(&mut expanded, as_ref, false);
+            }
+        }
+        if ms_hit {
+            if let Some(ms) = pipe.ms {
+                insert_stage_ref(&mut expanded, ms, true);
+            }
+            if let Some(as_ref) = pipe.as_stage {
+                insert_stage_ref(&mut expanded, as_ref, false);
+            }
+            if let Some(ps) = pipe.ps {
+                insert_stage_ref(&mut expanded, ps, false);
+            }
+        }
+        if as_hit {
+            if let Some(as_ref) = pipe.as_stage {
+                insert_stage_ref(&mut expanded, as_ref, false);
+            }
+            if let Some(ms) = pipe.ms {
+                insert_stage_ref(&mut expanded, ms, true);
+            }
+            if let Some(ps) = pipe.ps {
+                insert_stage_ref(&mut expanded, ps, false);
+            }
+        }
+    }
+
+    for cpipe in &manifest.compute_pipelines {
+        if let Some(cs) = cpipe.cs
+            && index.stage_ref_matches(cs, &seed)
+        {
+            insert_stage_ref(&mut expanded, cs, false);
+        }
+    }
+
     expanded
 }
 
 /// Filter prepared manifest stages BEFORE disk read / RDNA2 translation to only stages matching
-/// `allowed` (checking both `code_identity` and, for mesh or mesh-auto-promotable stages,
-/// `mesh_compute_pack_key(code_identity)`).
+/// `allowed` (checking `code_identity`, `identity`, `code_file` filename-stem hash, and, for mesh
+/// or mesh-auto-promotable stages, their salted `mesh_compute_pack_key`).
 pub(super) fn filter_manifest_stages_by_hashes(
     unique_stages: Vec<PreparedManifestStage>,
     allowed: &BTreeSet<u64>,
@@ -843,11 +1069,24 @@ pub(super) fn filter_manifest_stages_by_hashes(
         .into_iter()
         .filter(|prepared| {
             let code_id = prepared.entry.code_identity;
-            if allowed.contains(&code_id) {
+            let file_hash = parse_filename_hint(&prepared.entry.code_file).hash;
+            if allowed.contains(&code_id)
+                || prepared
+                    .entry
+                    .identity
+                    .is_some_and(|id| id != 0 && allowed.contains(&id))
+                || file_hash.is_some_and(|h| h != 0 && allowed.contains(&h))
+            {
                 return true;
             }
             if (prepared.entry.is_mesh || prepared.allow_mesh_auto_promote)
-                && allowed.contains(&mesh_compute_pack_key(code_id))
+                && (allowed.contains(&mesh_compute_pack_key(code_id))
+                    || prepared
+                        .entry
+                        .identity
+                        .is_some_and(|id| id != 0 && allowed.contains(&mesh_compute_pack_key(id)))
+                    || file_hash
+                        .is_some_and(|h| h != 0 && allowed.contains(&mesh_compute_pack_key(h))))
             {
                 return true;
             }

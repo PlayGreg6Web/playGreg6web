@@ -51,7 +51,9 @@ _SHADER_LOG_CONTEXT_RE = re.compile(
     r"\b(?:shader|shaders|wgsl|wgpk|pack|pipeline|pso|miss|misses|missing|pending|"
     r"reject|rejected|skip|skipped|drop|dropped|fallback|draw|draws|dispatch|dispatches|"
     r"compile|compiled|prewarm|vertex|fragment|pixel|compute|mesh|vs|ps|fs|cs|ms|"
-    r"code_identity|stage|wgpu)\b",
+    r"dxil|dxil_identity|native_identity|native_code_identity|embedded_code_identity|"
+    r"code_identity|stage|wgpu|frame_graph_trace|firstzerooutputpasses|"
+    r"vshash|fshash|pshash|cshash|mshash)\b",
     re.IGNORECASE,
 )
 _NON_SHADER_LOG_PREFIX_RE = re.compile(
@@ -73,7 +75,10 @@ _EXPLICIT_SHADER_HASH_KEYS: frozenset[str] = frozenset(
         "stagehash",
         "packhash",
         "code_identity",
+        "dxil_identity",
+        "native_identity",
         "native_code_identity",
+        "embedded_code_identity",
         "vs_hash",
         "ps_hash",
         "fs_hash",
@@ -118,6 +123,13 @@ _EXPLICIT_SHADER_HASH_KEYS: frozenset[str] = frozenset(
 _SHADER_TABLE_CONTAINER_KEYS: frozenset[str] = frozenset(
     {
         "gpu_drop_table",
+        "gpudroptable",
+        "frame_graph_trace",
+        "framegraphtrace",
+        "firstzerooutputpasses",
+        "first_zero_output_passes",
+        "nonzeroproducers",
+        "swapchainchain",
         "binding_fallbacks",
         "pipeline_draws",
         "pipeline_pending",
@@ -252,6 +264,21 @@ def extract_hashes_from_text_line(line: str) -> set[int]:
             if val != 0:
                 found.add(val)
             return found
+
+    # 1b. Embedded `[frame_graph_trace] {...}` JSON line in boot.log / console logs.
+    fgt_marker = line.find("[frame_graph_trace]")
+    if fgt_marker >= 0:
+        json_start = line.find("{", fgt_marker)
+        if json_start >= 0:
+            try:
+                parsed_fgt = json.loads(line[json_start:])
+            except ValueError:
+                parsed_fgt = None
+            if isinstance(parsed_fgt, (Mapping, Sequence)) and not isinstance(
+                parsed_fgt, (str, bytes, bytearray)
+            ):
+                found.update(extract_hashes_from_json_doc(parsed_fgt))
+                return found
 
     # Scrub known CPU register / fault VA tokens before scanning generic `0x<16-hex>` tokens.
     scrubbed = _NON_SHADER_LOG_PREFIX_RE.sub(" ", line)
@@ -415,9 +442,10 @@ def _expand_input_paths(inputs: Sequence[str | Path]) -> list[Path]:
                 cand = p / name
                 if cand.is_file():
                     dir_hits.append(cand)
-            for cand in sorted(p.glob("playgta6-diagnostic-report*.json")):
-                if cand.is_file() and cand not in dir_hits:
-                    dir_hits.append(cand)
+            for pattern in ("playgta6-diagnostic-report*.json", "*.frame_graph_trace.json"):
+                for cand in sorted(p.glob(pattern)):
+                    if cand.is_file() and cand not in dir_hits:
+                        dir_hits.append(cand)
             if not dir_hits:
                 raise ValueError(
                     f"directory '{sanitize_label(p)}' contains no boot-report.json, "

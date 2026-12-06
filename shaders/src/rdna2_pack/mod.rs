@@ -56,10 +56,10 @@ pub use self::streaming_pack::{
 };
 pub use self::types::{
     BudgetOrder, MIN_RDNA2_BLOB_BYTES, PIPELINE_DUMP_SCHEMA, PIPELINE_DUMP_SCHEMA_VERSION,
-    PipelineDumpDxilEntry, PipelineDumpGraphicsPipeline, PipelineDumpManifest,
-    PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2BlobInput, Rdna2FilenameHint,
-    Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary, Rdna2PackOptions,
-    Rdna2PackResult, Rdna2PackSummary, SUPPORTED_RDNA2_EXTENSIONS,
+    PipelineDumpComputePipeline, PipelineDumpDxilEntry, PipelineDumpGraphicsPipeline,
+    PipelineDumpManifest, PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2BlobInput,
+    Rdna2FilenameHint, Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary,
+    Rdna2PackOptions, Rdna2PackResult, Rdna2PackSummary, SUPPORTED_RDNA2_EXTENSIONS,
 };
 pub use self::wgpk_stream::{
     AutoVersionPolicy, DEFAULT_AUTO_V2_SAFETY_MARGIN_BYTES, DEFAULT_AUTO_V2_THRESHOLD_BYTES,
