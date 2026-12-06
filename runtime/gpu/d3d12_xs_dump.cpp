@@ -109,29 +109,46 @@ void append_json_digest(std::string& out, const std::array<uint8_t, 16>& d) {
     out.push_back('"');
 }
 
+void append_stage_ref_entry(std::string& out, const PipelineDump::DumpStageRef& st) {
+    if (st.dxil_identity == 0 && st.native_identity == 0) {
+        out.append("null", 4);
+        return;
+    }
+    out.append("{\"dxil_identity\": ");
+    if (st.dxil_identity != 0) {
+        append_json_hex64(out, st.dxil_identity);
+    } else {
+        out.append("\"\"", 2);
+    }
+    out.append(", \"hash_digest\": ");
+    append_json_digest(out, st.hash_digest);
+    out.append(", \"native_code_identity\": ");
+    if (st.native_identity != 0) {
+        append_json_hex64(out, st.native_code_identity);
+    } else {
+        out.append("\"\"", 2);
+    }
+    out.append(", \"native_identity\": ");
+    if (st.native_identity != 0) {
+        append_json_hex64(out, st.native_identity);
+    } else {
+        out.append("\"\"", 2);
+    }
+    out.push_back('}');
+}
+
 void append_stage_entry(std::string& out, uint64_t dxil, const std::array<uint8_t, 16>& digest,
                         const Device::NativeStageRecord& n) {
     if (dxil == 0) {
         out.append("null", 4);
         return;
     }
-    out.append("{\"dxil_identity\": ");
-    append_json_hex64(out, dxil);
-    out.append(", \"hash_digest\": ");
-    append_json_digest(out, digest);
-    out.append(", \"native_code_identity\": ");
-    if (n.identity != 0) {
-        append_json_hex64(out, n.code_identity);
-    } else {
-        out.append("\"\"", 2);
-    }
-    out.append(", \"native_identity\": ");
-    if (n.identity != 0) {
-        append_json_hex64(out, n.identity);
-    } else {
-        out.append("\"\"", 2);
-    }
-    out.push_back('}');
+    PipelineDump::DumpStageRef ref{};
+    ref.dxil_identity = dxil;
+    ref.hash_digest = digest;
+    ref.native_code_identity = n.code_identity;
+    ref.native_identity = n.identity;
+    append_stage_ref_entry(out, ref);
 }
 
 void append_compute_stage_entry(std::string& out, uint64_t dxil, const std::array<uint8_t, 16>& digest,
@@ -265,162 +282,13 @@ void append_op_entry(std::string& out, const pso::D3D12DepthStencilOpDesc& o) {
     out.push_back(']');
 }
 
-}  // namespace
-
-PipelineDump::PipelineDump(std::string dir) : dir_(std::move(dir)) {
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(dir_) / "native", ec);
-    std::filesystem::create_directories(std::filesystem::path(dir_) / "dxil", ec);
-    ok_ = !ec;
-}
-
-bool PipelineDump::write_file(const std::string& path, const uint8_t* bytes, size_t size) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (f == nullptr) {
-        return false;
-    }
-    const bool ok = size == 0 || std::fwrite(bytes, 1, size, f) == size;
-    return std::fclose(f) == 0 && ok;
-}
-
-void PipelineDump::native_stage(uint64_t code_identity, uint64_t identity, bool pixel, bool layout_b,
-                                const uint8_t* code, size_t code_size, const uint8_t* metadata, size_t metadata_size) {
-    native_stage(code_identity, identity, pixel ? NativeStageKind::Pixel : NativeStageKind::Vertex, layout_b, code,
-                 code_size, metadata, metadata_size);
-}
-
-void PipelineDump::native_stage(uint64_t code_identity, uint64_t identity, NativeStageKind stage, bool layout_b,
-                                const uint8_t* code, size_t code_size, const uint8_t* metadata, size_t metadata_size) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!ok_ || !native_seen_.insert(identity).second) {
-        return;
-    }
-    std::string code_hex;
-    code_hex.reserve(18);
-    append_hex64(code_hex, code_identity);
-
-    std::string base;
-    base.reserve(dir_.size() + 32);
-    base.append(dir_);
-    base.append("/native/");
-    base.append(code_hex);
-
-    std::string code_file;
-    code_file.reserve(32);
-    code_file.append("native/");
-    code_file.append(code_hex);
-    code_file.append(".bin");
-
-    std::string meta_file;
-    auto it = code_meta_.find(code_identity);
-    if (it == code_meta_.end()) {
-        meta_file.reserve(32);
-        meta_file.append("native/");
-        meta_file.append(code_hex);
-        meta_file.append(".meta");
-        write_file(base + ".bin", code, code_size);
-        write_file(base + ".meta", metadata, metadata_size);
-        code_meta_.emplace(code_identity, identity);
-    } else {
-        meta_file.reserve(52);
-        meta_file.append("native/");
-        meta_file.append(code_hex);
-        meta_file.push_back('-');
-        append_hex64(meta_file, identity);
-        meta_file.append(".meta");
-        write_file(dir_ + "/" + meta_file, metadata, metadata_size);
-    }
-    const char* stage_name = stage == NativeStageKind::Compute ? "compute"
-                             : stage == NativeStageKind::Mesh  ? "mesh"
-                             : stage == NativeStageKind::Pixel ? "pixel"
-                                                               : "vertex";
-    std::string entry;
-    entry.reserve(256);
-    entry.append("{\"code_identity\": ");
-    append_json_hex64(entry, code_identity);
-    entry.append(", \"identity\": ");
-    append_json_hex64(entry, identity);
-    entry.append(", \"stage\": \"");
-    entry.append(stage_name);
-    entry.append("\", \"layout\": \"");
-    entry.push_back(layout_b ? 'B' : 'A');
-    entry.append("\", \"code_bytes\": ");
-    append_u64(entry, code_size);
-    entry.append(", \"metadata_bytes\": ");
-    append_u64(entry, metadata_size);
-    entry.append(", \"code_file\": ");
-    append_json_string(entry, code_file);
-    entry.append(", \"metadata_file\": ");
-    append_json_string(entry, meta_file);
-    entry.push_back('}');
-    native_entries_.push_back(std::move(entry));
-}
-
-void PipelineDump::dxil(uint64_t identity, const std::array<uint8_t, 16>* hash_digest, int kind, const uint8_t* bytes,
-                        size_t size) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!ok_ || identity == 0 || !dxil_seen_.insert(identity).second) {
-        return;
-    }
-    std::string file;
-    file.reserve(32);
-    file.append("dxil/");
-    append_hex64(file, identity);
-    file.append(".dxbc");
-    write_file(dir_ + "/" + file, bytes, size);
-    std::string entry;
-    entry.reserve(192);
-    entry.append("{\"identity\": ");
-    append_json_hex64(entry, identity);
-    entry.append(", \"hash_digest\": ");
-    if (hash_digest != nullptr) {
-        append_json_digest(entry, *hash_digest);
-    } else {
-        entry.append("\"\"", 2);
-    }
-    entry.append(", \"kind\": ");
-    append_i64(entry, kind);
-    entry.append(", \"bytes\": ");
-    append_u64(entry, size);
-    entry.append(", \"file\": ");
-    append_json_string(entry, file);
-    entry.push_back('}');
-    dxil_entries_.push_back(std::move(entry));
-}
-
-int PipelineDump::intern_root_signature_locked(const void* root_signature,
-                                               const d3d::RootSignatureDesc* root_desc) {
-    if (root_signature == nullptr || root_desc == nullptr) {
-        return -1;
-    }
-    auto it = root_index_.find(root_signature);
-    if (it != root_index_.end()) {
-        return it->second;
-    }
-    const int root = static_cast<int>(root_entries_.size());
-    root_index_.emplace(root_signature, root);
-    root_entries_.push_back(root_entry(root, *root_desc));
-    return root;
-}
-
-uint32_t PipelineDump::pipeline(const GraphicsPsoSource& src, const std::array<uint8_t, 16>& vs_digest,
-                                const std::array<uint8_t, 16>& ps_digest, const void* root_signature,
-                                const d3d::RootSignatureDesc* root_desc) {
-    const pso::D3D12GraphicsPsoDesc& d = src.desc;
-    std::lock_guard<std::mutex> lock(mutex_);
-    const int root = intern_root_signature_locked(root_signature, root_desc);
-    std::string s;
-    s.reserve(1024 + d.NumInputElements * 112);
-    s.append("\"vs\": ");
-    append_stage_entry(s, d.vs, vs_digest, src.native_vs);
-    s.append(", \"ps\": ");
-    append_stage_entry(s, d.ps, ps_digest, src.native_ps);
+void append_graphics_state_tail(std::string& s, const pso::D3D12GraphicsPsoDesc& d, bool rect_list, int root) {
     s.append(", \"root_signature\": ");
     append_i64(s, root);
     s.append(", \"topology_type\": ");
     append_en(s, d.PrimitiveTopologyType);
     s.append(", \"rect_list\": ");
-    append_bool(s, src.rect_list);
+    append_bool(s, rect_list);
     s.append(", \"sample_mask\": ");
     append_u64(s, d.SampleMask);
     s.append(", \"sample_count\": ");
@@ -533,6 +401,187 @@ uint32_t PipelineDump::pipeline(const GraphicsPsoSource& src, const std::array<u
         s.push_back('}');
     }
     s.push_back(']');
+}
+
+}  // namespace
+
+PipelineDump::PipelineDump(std::string dir) : dir_(std::move(dir)) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(dir_) / "native", ec);
+    std::filesystem::create_directories(std::filesystem::path(dir_) / "dxil", ec);
+    ok_ = !ec;
+}
+
+bool PipelineDump::write_file(const std::string& path, const uint8_t* bytes, size_t size) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const bool ok = size == 0 || std::fwrite(bytes, 1, size, f) == size;
+    return std::fclose(f) == 0 && ok;
+}
+
+void PipelineDump::native_stage(uint64_t code_identity, uint64_t identity, bool pixel, bool layout_b,
+                                const uint8_t* code, size_t code_size, const uint8_t* metadata, size_t metadata_size) {
+    native_stage(code_identity, identity, pixel ? NativeStageKind::Pixel : NativeStageKind::Vertex, layout_b, code,
+                 code_size, metadata, metadata_size);
+}
+
+void PipelineDump::native_stage(uint64_t code_identity, uint64_t identity, NativeStageKind stage, bool layout_b,
+                                const uint8_t* code, size_t code_size, const uint8_t* metadata, size_t metadata_size) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ok_ || !native_seen_.insert(identity).second) {
+        return;
+    }
+    std::string code_hex;
+    code_hex.reserve(18);
+    append_hex64(code_hex, code_identity);
+
+    std::string base;
+    base.reserve(dir_.size() + 32);
+    base.append(dir_);
+    base.append("/native/");
+    base.append(code_hex);
+
+    std::string code_file;
+    code_file.reserve(32);
+    code_file.append("native/");
+    code_file.append(code_hex);
+    code_file.append(".bin");
+
+    std::string meta_file;
+    auto it = code_meta_.find(code_identity);
+    if (it == code_meta_.end()) {
+        meta_file.reserve(32);
+        meta_file.append("native/");
+        meta_file.append(code_hex);
+        meta_file.append(".meta");
+        write_file(base + ".bin", code, code_size);
+        write_file(base + ".meta", metadata, metadata_size);
+        code_meta_.emplace(code_identity, identity);
+    } else {
+        meta_file.reserve(52);
+        meta_file.append("native/");
+        meta_file.append(code_hex);
+        meta_file.push_back('-');
+        append_hex64(meta_file, identity);
+        meta_file.append(".meta");
+        write_file(dir_ + "/" + meta_file, metadata, metadata_size);
+    }
+    const char* stage_name = stage == NativeStageKind::Compute         ? "compute"
+                             : stage == NativeStageKind::Mesh          ? "mesh"
+                             : stage == NativeStageKind::Amplification ? "as"
+                             : stage == NativeStageKind::Pixel         ? "pixel"
+                                                                       : "vertex";
+    std::string entry;
+    entry.reserve(256);
+    entry.append("{\"code_identity\": ");
+    append_json_hex64(entry, code_identity);
+    entry.append(", \"identity\": ");
+    append_json_hex64(entry, identity);
+    entry.append(", \"stage\": \"");
+    entry.append(stage_name);
+    entry.append("\", \"layout\": \"");
+    entry.push_back(layout_b ? 'B' : 'A');
+    entry.append("\", \"code_bytes\": ");
+    append_u64(entry, code_size);
+    entry.append(", \"metadata_bytes\": ");
+    append_u64(entry, metadata_size);
+    entry.append(", \"code_file\": ");
+    append_json_string(entry, code_file);
+    entry.append(", \"metadata_file\": ");
+    append_json_string(entry, meta_file);
+    entry.push_back('}');
+    native_entries_.push_back(std::move(entry));
+}
+
+void PipelineDump::dxil(uint64_t identity, const std::array<uint8_t, 16>* hash_digest, int kind, const uint8_t* bytes,
+                        size_t size) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ok_ || identity == 0 || !dxil_seen_.insert(identity).second) {
+        return;
+    }
+    std::string file;
+    file.reserve(32);
+    file.append("dxil/");
+    append_hex64(file, identity);
+    file.append(".dxbc");
+    write_file(dir_ + "/" + file, bytes, size);
+    std::string entry;
+    entry.reserve(192);
+    entry.append("{\"identity\": ");
+    append_json_hex64(entry, identity);
+    entry.append(", \"hash_digest\": ");
+    if (hash_digest != nullptr) {
+        append_json_digest(entry, *hash_digest);
+    } else {
+        entry.append("\"\"", 2);
+    }
+    entry.append(", \"kind\": ");
+    append_i64(entry, kind);
+    entry.append(", \"bytes\": ");
+    append_u64(entry, size);
+    entry.append(", \"file\": ");
+    append_json_string(entry, file);
+    entry.push_back('}');
+    dxil_entries_.push_back(std::move(entry));
+}
+
+int PipelineDump::intern_root_signature_locked(const void* root_signature,
+                                               const d3d::RootSignatureDesc* root_desc) {
+    if (root_signature == nullptr || root_desc == nullptr) {
+        return -1;
+    }
+    auto it = root_index_.find(root_signature);
+    if (it != root_index_.end()) {
+        return it->second;
+    }
+    const int root = static_cast<int>(root_entries_.size());
+    root_index_.emplace(root_signature, root);
+    root_entries_.push_back(root_entry(root, *root_desc));
+    return root;
+}
+
+uint32_t PipelineDump::pipeline(const GraphicsPsoSource& src, const std::array<uint8_t, 16>& vs_digest,
+                                const std::array<uint8_t, 16>& ps_digest, const void* root_signature,
+                                const d3d::RootSignatureDesc* root_desc) {
+    const pso::D3D12GraphicsPsoDesc& d = src.desc;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int root = intern_root_signature_locked(root_signature, root_desc);
+    std::string s;
+    s.reserve(1024 + d.NumInputElements * 112);
+    s.append("\"vs\": ");
+    append_stage_entry(s, d.vs, vs_digest, src.native_vs);
+    s.append(", \"ps\": ");
+    append_stage_entry(s, d.ps, ps_digest, src.native_ps);
+    append_graphics_state_tail(s, d, src.rect_list, root);
+    auto it = pipeline_index_.find(s);
+    if (it != pipeline_index_.end()) {
+        ++pipelines_[it->second].created;
+        return it->second;
+    }
+    const uint32_t index = static_cast<uint32_t>(pipelines_.size());
+    pipeline_index_.emplace(s, index);
+    pipelines_.push_back(Pipeline{std::move(s), 1, 0});
+    return index;
+}
+
+uint32_t PipelineDump::mesh_pipeline(const DumpStageRef& ms, const DumpStageRef& as, const DumpStageRef& ps,
+                                     const pso::D3D12GraphicsPsoDesc& d, const void* root_signature,
+                                     const d3d::RootSignatureDesc* root_desc) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int root = intern_root_signature_locked(root_signature, root_desc);
+    std::string s;
+    s.reserve(1024);
+    s.append("\"ms\": ");
+    append_stage_ref_entry(s, ms);
+    if (as.dxil_identity != 0 || as.native_identity != 0) {
+        s.append(", \"as\": ");
+        append_stage_ref_entry(s, as);
+    }
+    s.append(", \"ps\": ");
+    append_stage_ref_entry(s, ps);
+    append_graphics_state_tail(s, d, /*rect_list=*/false, root);
     auto it = pipeline_index_.find(s);
     if (it != pipeline_index_.end()) {
         ++pipelines_[it->second].created;

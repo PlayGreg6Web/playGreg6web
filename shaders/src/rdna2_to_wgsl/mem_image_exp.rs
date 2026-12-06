@@ -2689,8 +2689,10 @@ impl IrEmitter {
                         self.lit_u32(0)
                     };
                     let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
-                    let (prim_idx, cond) =
-                        self.mesh_lane_write_guard(layout.max_primitives, rec_ok);
+                    let prim_idx = self.raw_expr(Expression::FunctionArgument(3));
+                    let limit_lit = self.lit_u32(layout.max_primitives);
+                    let in_bounds = self.emit_bin(BinaryOperator::Less, prim_idx, limit_lit);
+                    let cond = self.emit_bin(BinaryOperator::LogicalAnd, in_bounds, rec_ok);
                     let accept = self.lower_nested(|s| {
                         let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
                         let idx_base = s.lit_u32(layout.index_base_words());
@@ -2698,21 +2700,18 @@ impl IrEmitter {
                         let poff = s.emit_bin(BinaryOperator::Multiply, prim_idx, c3);
                         let base_plus = s.emit_bin(BinaryOperator::Add, rec, idx_base);
                         let pbase = s.emit_bin(BinaryOperator::Add, base_plus, poff);
-                        // GFX10.3 `EXPORT_PRIM` payload layout:
-                        //   bits [8:0]   = vertex index 0 (bit 9  = edge flag 0, stripped)
-                        //   bits [18:10] = vertex index 1 (bit 19 = edge flag 1, stripped)
-                        //   bits [28:20] = vertex index 2 (bit 29 = edge flag 2, stripped)
-                        //   bit  31      = `null_prim` (1 = culled/discarded primitive)
-                        // Masking with `0x1FF` strips edge-flag bits so valid vertex indices
-                        // (`0..255`) with edge flags set never exceed `MAX_MESH_VERTICES` and get
-                        // clipped by `mesh_draw_vertex_wgsl`.
-                        // When `null_prim` is set, overwrite the primitive slot with a degenerate
-                        // `(0u, 0u, 0u)` triangle (never skipping the write, since `ms_out` is
-                        // reused across draws and stale indices would otherwise survive).
+                        // GFX10.3 `EXPORT_PRIM`: bits [8:0]/[18:10]/[28:20] = v0/v1/v2 (mask `0x1FF`
+                        // strips edge flags), bit 31 = `null_prim`. Inactive lanes (`exec_mask == 0u`)
+                        // or `null_prim` overwrite stale `ms_out` indices with degenerate `(0, 0, 0)`.
                         let null_bit = s.lit_u32(0x8000_0000);
                         let zero = s.lit_u32(0);
                         let null_masked = s.emit_bin(BinaryOperator::And, prim_word, null_bit);
-                        let is_null_prim = s.emit_bin(BinaryOperator::NotEqual, null_masked, zero);
+                        let mut is_null_prim = s.emit_bin(BinaryOperator::NotEqual, null_masked, zero);
+                        if s.exec_local.is_some() {
+                            let exec = s.load_exec();
+                            let inactive = s.emit_bin(BinaryOperator::Equal, exec, zero);
+                            is_null_prim = s.emit_bin(BinaryOperator::LogicalOr, is_null_prim, inactive);
+                        }
                         let mask9 = s.lit_u32(0x1FF);
                         let eff_mask = s.emit_select(is_null_prim, zero, mask9);
                         let sh10 = s.lit_u32(10);

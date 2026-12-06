@@ -294,6 +294,9 @@
   }
 
   function resolveMaxVertexBuffers(deviceOrLimits) {
+    if (perfHelpersMod && typeof perfHelpersMod.resolveCachedMaxVertexBuffers === 'function') {
+      return perfHelpersMod.resolveCachedMaxVertexBuffers(deviceOrLimits, DEFAULT_MAX_VERTEX_BUFFERS);
+    }
     if (!deviceOrLimits || typeof deviceOrLimits !== 'object') {
       return null;
     }
@@ -500,7 +503,7 @@
   }
 
   const MAX_PASS_COMMAND_POOL_SIZE = 16384;
-  const MAX_ZERO_ALLOC_RING_DRAIN_BATCHES = 64;
+  const MAX_ZERO_ALLOC_RING_DRAIN_BATCHES = 256;
   const DEFAULT_GPU_STALL_WARN_MS = 1000;
   const DEFAULT_GPU_STALL_WARN_MIN_INTERVAL_MS = 1000;
 
@@ -804,6 +807,22 @@
       deferredRenderBindGroupsMask: 0,
       deferredRenderBindGroupFromV2Mask: 0,
       deferredRenderBindGroupIsRemappedMask: 0,
+      verifiedComputePass: null,
+      verifiedComputePassId: -1,
+      verifiedComputePipe: null,
+      verifiedComputeBgGen: -1,
+      activePassId: 0,
+      vbStateGen: 0,
+      chunkStartMs: 0,
+      verifiedRenderPass: null,
+      verifiedRenderPassId: -1,
+      verifiedRenderPipeId: null,
+      verifiedRenderPipe: null,
+      verifiedRenderBgGen: -1,
+      verifiedRenderVbGen: -1,
+      cachedPassTargetPass: null,
+      cachedPassTargetW: 0,
+      cachedPassTargetH: 0,
     };
   }
 
@@ -1055,6 +1074,16 @@
       this._submitSplits = 0;
       this._submitSplitFlushes = 0;
       this._scratchSavedChunkBgs = [null, null, null, null];
+      this._scratchSubmitList = [null];
+      this._scratchSubmitChunkLimits = {
+        maxPasses: DEFAULT_SUBMIT_CHUNK_MAX_PASSES,
+        maxDispatches: DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES,
+        maxDraws: DEFAULT_SUBMIT_CHUNK_MAX_DRAWS,
+        maxDispatchesPerComputePass: DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS,
+        maxEncodeMs: 250,
+        isCold: true,
+      };
+      this._scratchPassCompatResult = { status: 'ok', pipeline: null };
       this._bglMismatchDispatchSkips = 0;
       this._bglMismatchDrawSkips = 0;
       this._explicitBgRebinds = 0;
@@ -1068,6 +1097,15 @@
         _recordTelemetryWarningOnce() {},
       };
       this._scratchAutoRemapResult = { status: 'empty', bindGroup: null };
+      this._scratchApplyBgResult = {
+        handled: true,
+        remappedBg: null,
+        overLimits: false,
+        isNoop: false,
+        deferred: false,
+        unbound: false,
+        ranDirectly: false,
+      };
       this._scratchDeferredBindResolve = { bindGroup: null, bindGroupDesc: null, dynamicOffsets: null };
       this._scratchReopenResult = { pass: null, aliasRes: null };
       this._scratchSampleTypeStageInfo = {
@@ -1128,6 +1166,12 @@
         height: 0,
       };
       this._coalescePrePassRunCmds = [];
+      this._frameGraphTracer = null;
+    }
+
+    attachFrameGraphTracer(tracer) {
+      this._frameGraphTracer = tracer && tracer.enabled ? tracer : null;
+      return this._frameGraphTracer;
     }
 
     getGuardStats() {
@@ -1183,7 +1227,15 @@
     return mod || null;
   }
 
+  const perfHelpersMod = resolveSiblingModule('PlayGta6WgpuPassPerfHelpers', './wgpu_pass_perf_helpers.js') || {};
   const aliasHelpersMod = resolveSiblingModule('PlayGta6WgpuPassAliasHelpers', './wgpu_pass_alias_helpers.js') || {};
+  function syncDeviceRecoveryGenerationOnRingAttach(processor, ring) {
+    const rg = (root && root.PlayGta6WgpuRecoveryGen) || null;
+    if (rg && typeof rg.syncDeviceRecoveryGenerationOnRingAttach === 'function') {
+      return rg.syncDeviceRecoveryGenerationOnRingAttach(processor, ring);
+    }
+    return false;
+  }
 
   const SHARED_PASS_DISPATCH_DEPS = Object.freeze({
     BIND_RESOURCE_TYPE,
@@ -1269,6 +1321,22 @@
     resolveLayoutGuards: aliasHelpersMod.resolveLayoutGuards,
     resolvePipelineCodec: aliasHelpersMod.resolvePipelineCodec,
     snapshotRenderPassReloadDesc: aliasHelpersMod.snapshotRenderPassReloadDesc,
+    syncDeviceRecoveryGenerationOnRingAttach,
+    shouldFlushSubmitChunkAtPassBoundary: perfHelpersMod.shouldFlushSubmitChunkAtPassBoundary,
+    resolveAdaptiveMaxDispatchesPerComputePass: perfHelpersMod.resolveAdaptiveMaxDispatchesPerComputePass,
+    submitSingleCommandBuffer: perfHelpersMod.submitSingleCommandBuffer,
+    invalidateBglCompatMemoForId: perfHelpersMod.invalidateBglCompatMemoForId,
+    clearBglCompatMemo: perfHelpersMod.clearBglCompatMemo,
+    invalidateDrawWatermarks: perfHelpersMod.invalidateDrawWatermarks,
+    notePassOpened: perfHelpersMod.notePassOpened,
+    isRenderDrawWatermarkValid: perfHelpersMod.isRenderDrawWatermarkValid,
+    stampRenderDrawWatermark: perfHelpersMod.stampRenderDrawWatermark,
+    isComputeDispatchWatermarkValid: perfHelpersMod.isComputeDispatchWatermarkValid,
+    stampComputeDispatchWatermark: perfHelpersMod.stampComputeDispatchWatermark,
+    invalidateCachedMaxVertexBuffers: perfHelpersMod.invalidateCachedMaxVertexBuffers,
+    clearCachedPassTargetSize: perfHelpersMod.clearCachedPassTargetSize,
+    resolvePassTargetSizeFromSources: perfHelpersMod.resolvePassTargetSizeFromSources,
+    cacheActivePassTargetSize: perfHelpersMod.cacheActivePassTargetSize,
   });
 
   const _installWgpuPassLifecycleOpsMod = resolveSiblingModule('PlayGta6WgpuPassLifecycleOps', './wgpu_pass_lifecycle_ops.js');

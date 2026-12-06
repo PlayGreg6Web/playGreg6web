@@ -194,8 +194,8 @@ private:
     uint32_t taken_ = 0;
     uint32_t next_report_ = 0;
     uint64_t seen_[2] = {0, 0};  // ExecuteIndirects seen (mesh/105, other)
-    // Landed samples per bucket: [bucket][x == 0 ? 0 : 1]
-    uint64_t landed_[kBuckets][2] = {};
+    // Landed samples per bucket: [bucket][0 = x==0, 1 = active (xyz>0), 2 = x>0 with y==0 or z==0]
+    uint64_t landed_[kBuckets][3] = {};
     uint64_t unwritten_ = 0;  // landed with the sentinel still in place (read-back wrote nothing)
     uint64_t sample_frame_ = UINT64_MAX;
     uint32_t frame_samples_ = 0;

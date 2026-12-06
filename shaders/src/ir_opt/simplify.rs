@@ -3,8 +3,8 @@
 
 use naga::{
     Arena, ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal, MathFunction,
-    Range, Scalar, ScalarKind, Statement, SwitchCase, SwizzleComponent, TypeInner, UnaryOperator,
-    VectorSize,
+    Range, Scalar, ScalarKind, Statement, SwitchCase, SwizzleComponent, Type, TypeInner,
+    UnaryOperator, VectorSize,
 };
 
 use super::algebraic::{
@@ -450,6 +450,65 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                                 Expression::Splat { size, value: orig },
                                 RewriteKind::Bitcast,
                             ))
+                        } else if let Expression::Compose {
+                            ty: compose_ty,
+                            components,
+                        } = &func.expressions[inner]
+                            && !components.is_empty()
+                            && let Some((Some(mid_vec), mid_s)) = inner_shape
+                            && ctx.types[*compose_ty].inner
+                                == (TypeInner::Vector {
+                                    size: mid_vec,
+                                    scalar: mid_s,
+                                })
+                            && let Some(target_vec_ty) = ctx.types.iter().find_map(|(th, t)| {
+                                (t.inner
+                                    == TypeInner::Vector {
+                                        size: mid_vec,
+                                        scalar: Scalar {
+                                            kind,
+                                            width: mid_s.width,
+                                        },
+                                    })
+                                .then_some(th)
+                            })
+                        {
+                            let mut orig_components = Vec::with_capacity(components.len());
+                            let mut all_const = true;
+                            let mut all_matched = true;
+                            for &comp in components {
+                                if let Expression::As {
+                                    expr: orig,
+                                    convert: None,
+                                    ..
+                                } = func.expressions[comp]
+                                    && let (Some((c_vec, c_s)), Some((o_vec, o_s))) = (
+                                        resolved[comp.index()].as_ref().and_then(value_shape),
+                                        resolved[orig.index()].as_ref().and_then(value_shape),
+                                    )
+                                    && c_s == mid_s
+                                    && o_vec == c_vec
+                                    && o_s.kind == kind
+                                    && o_s.width == mid_s.width
+                                {
+                                    all_const &= is_const[orig.index()];
+                                    orig_components.push(orig);
+                                } else {
+                                    all_matched = false;
+                                    break;
+                                }
+                            }
+                            if all_matched && (!all_const || !has_const_eval_guard) {
+                                Some(Rewrite::ReplaceExpr(
+                                    Expression::Compose {
+                                        ty: target_vec_ty,
+                                        components: orig_components,
+                                    },
+                                    RewriteKind::Bitcast,
+                                ))
+                            } else {
+                                None
+                            }
                         } else if let Expression::Select {
                             condition,
                             accept,
@@ -1043,6 +1102,7 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                 arg2,
                 arg3,
             } => simplify_math_expr(
+                ctx,
                 *fun,
                 *arg,
                 *arg1,
@@ -1259,6 +1319,29 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                     func.named_expressions.shift_remove(&h);
                     record_stat(kind, stats);
                 }
+                Rewrite::ComposeLiterals { ty, lits, kind } => {
+                    let span = func.expressions.get_span(h);
+                    let mut components = Vec::with_capacity(lits.len());
+                    for lit in lits {
+                        let lit_h = func.expressions.append(Expression::Literal(lit), span);
+                        remap.push(lit_h);
+                        let lit_ty =
+                            infer_single_expr_type(ctx, func, &resolved, &func.expressions[lit_h]);
+                        resolved.push(lit_ty);
+                        pure.push(true);
+                        is_const.push(true);
+                        inserted_before[idx].push(lit_h);
+                        components.push(lit_h);
+                    }
+                    any_inserted = true;
+                    func.expressions[h] = Expression::Compose { ty, components };
+                    resolved[idx] =
+                        infer_single_expr_type(ctx, func, &resolved, &func.expressions[h]);
+                    pure[idx] = true;
+                    is_const[idx] = true;
+                    func.named_expressions.shift_remove(&h);
+                    record_stat(kind, stats);
+                }
             }
         }
     }
@@ -1382,6 +1465,11 @@ pub(super) enum Rewrite {
     SplatLiteral {
         size: VectorSize,
         lit: Literal,
+        kind: RewriteKind,
+    },
+    ComposeLiterals {
+        ty: Handle<Type>,
+        lits: [Literal; 2],
         kind: RewriteKind,
     },
 }

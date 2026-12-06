@@ -35,6 +35,10 @@ pub struct PipelineDumpNativeStage {
     pub code_bytes: Option<u64>,
     /// Optional relative path to an Xbox Series `FSSM` `.meta` sidecar blob.
     pub metadata_file: Option<String>,
+    /// Compute stages only: the `.meta` of the native stage the same DXIL container carries
+    /// (`compute_pipelines[].cs.embedded_code_identity`). Its `FSSM` compute record supplies
+    /// `COMPUTE_PGM_RSRC2` / `COMPUTE_NUM_THREAD_*` when this stage's own metadata has none.
+    pub register_metadata_file: Option<String>,
 }
 
 /// One entry in `manifest.json`'s optional `"dxil"` array.

@@ -96,6 +96,36 @@
     );
   }
 
+  const remapFastIdxMod = resolveSiblingModule(
+    'PlayGta6BindGroupRemapFastIndex',
+    './bind_group_remap_fast_index.js'
+  );
+  const MAX_FAST_GROUPS = (remapFastIdxMod && remapFastIdxMod.MAX_FAST_GROUPS) || 4;
+  const _scratchDynBindings =
+    (remapFastIdxMod && remapFastIdxMod._scratchDynBindings) || new Int32Array(12);
+  const _scratchDynOffsets =
+    (remapFastIdxMod && remapFastIdxMod._scratchDynOffsets) || new Uint32Array(12);
+  const extractMatchedDynamicOffsets =
+    remapFastIdxMod && typeof remapFastIdxMod.extractMatchedDynamicOffsets === 'function'
+      ? remapFastIdxMod.extractMatchedDynamicOffsets
+      : () => -1;
+  const buildDynKeyFromBuffers =
+    remapFastIdxMod && typeof remapFastIdxMod.buildDynKeyFromBuffers === 'function'
+      ? remapFastIdxMod.buildDynKeyFromBuffers
+      : () => '';
+  const buildDynKeyFallback =
+    remapFastIdxMod && typeof remapFastIdxMod.buildDynKeyFallback === 'function'
+      ? remapFastIdxMod.buildDynKeyFallback
+      : () => '';
+  const touchRemappedBgClockRef =
+    remapFastIdxMod && typeof remapFastIdxMod.touchRemappedBgClockRef === 'function'
+      ? remapFastIdxMod.touchRemappedBgClockRef
+      : () => {};
+  const stampVerifiedEpoch =
+    remapFastIdxMod && typeof remapFastIdxMod.stampVerifiedEpoch === 'function'
+      ? remapFastIdxMod.stampVerifiedEpoch
+      : () => {};
+
   const {
     GPU_BUFFER_USAGE_UNIFORM,
     GPU_BUFFER_USAGE_STORAGE,
@@ -146,6 +176,26 @@
     limit: 0,
     reason: null,
   };
+
+  function returnCachedRemapResult(handler, cached, out) {
+    if (cached === OVER_LIMIT_REMAP_SENTINEL) {
+      if (handler.telemetry) {
+        handler.telemetry.remapOverLimitSkips = (handler.telemetry.remapOverLimitSkips || 0) + 1;
+      }
+      if (out) {
+        out.status = 'over_limit';
+        out.bindGroup = null;
+        return out;
+      }
+      return { status: 'over_limit', bindGroup: null };
+    }
+    if (out) {
+      out.status = cached ? 'ok' : 'empty';
+      out.bindGroup = cached || null;
+      return out;
+    }
+    return cached ? { status: 'ok', bindGroup: cached } : { status: 'empty', bindGroup: null };
+  }
 
   // ---- Auto-layout bind group remapping ----
 
@@ -423,44 +473,15 @@
       }
     }
 
-    // W373: Zero-alloc cache-hit fast path: compute dynKey without normalizing into a fresh array,
-    // without allocating `parts`, and without defining per-call closures before checking the cache.
-    const hasRawOffsets =
-      dynamicOffsets !== null &&
-      dynamicOffsets !== undefined &&
-      (Array.isArray(dynamicOffsets) || ArrayBuffer.isView(dynamicOffsets)) &&
-      dynamicOffsets.length > 0;
-    let dynKey = '';
-    let hasAnyNonZeroDyn = false;
-    if (hasRawOffsets) {
-      const dynLen = dynamicOffsets.length;
-      for (let i = 0; i < dynLen; i += 1) {
-        const v = Number(dynamicOffsets[i]);
-        if (Number.isFinite(v) && v > 0) {
-          hasAnyNonZeroDyn = true;
-          break;
-        }
-      }
-      if (hasAnyNonZeroDyn) {
-        // Only offsets that land on a real dynamic-offset buffer entry split the cache; all-zero
-        // offsets share the plain '<c|r>:<pipeId>:<bgId>' key.
-        let anyMatchedNonZero = false;
-        let keyStr = '';
-        for (let i = 0; i < available.length; i += 1) {
-          const r = available[i];
-          if (!r || !r.hasDynamicOffset || r.isDummy) continue;
-          let v = 0;
-          const dIdx = r.dynamicOffsetIndex;
-          if (Number.isInteger(dIdx) && dIdx >= 0 && dIdx < dynLen) {
-            const rawV = Number(dynamicOffsets[dIdx]);
-            v = Number.isFinite(rawV) && rawV > 0 ? Math.floor(rawV) >>> 0 : 0;
-          }
-          if (v > 0) anyMatchedNonZero = true;
-          keyStr = keyStr.length > 0 ? `${keyStr},${r.binding}=${v}` : `${r.binding}=${v}`;
-        }
-        if (anyMatchedNonZero) dynKey = keyStr;
-      }
-    }
+    // W373/#2419: Zero-alloc cache-hit fast path: extract matched dynamic offsets into reusable
+    // scratch typed arrays and probe RemapFastIndex before allocating any template string keys.
+    const dynCount = extractMatchedDynamicOffsets(
+      available,
+      dynamicOffsets,
+      _scratchDynBindings,
+      _scratchDynOffsets
+    );
+    const hasAnyNonZeroDyn = dynCount !== 0;
 
     const isLiveDesc =
       effectiveBgId === 0 ||
@@ -473,10 +494,24 @@
       !isCompute && basePipelineObj && pipeline && pipeline !== basePipelineObj
     );
 
-    // #2419: Zero-string-alloc 2-level integer Map<pipelineId, Map<bindGroupId, entry>> hit path
-    // for zero-dynamic-offset auto-layout bind groups (base pipeline only).
-    if (isLiveDesc && !isVariantPipeline && dynKey.length === 0 && handler._remapFastIndex) {
-      const fastHit = handler._remapFastIndex.get(Boolean(isCompute), pipelineId, effectiveBgId);
+    // #2419: Zero-string-alloc RemapFastIndex hit path (group 0, zero-dyn & dynamic-offset).
+    const fastIdx = isLiveDesc && !isVariantPipeline ? handler._remapFastIndex || null : null;
+    if (fastIdx && dynCount >= 0) {
+      const isComp = Boolean(isCompute);
+      const fastHit =
+        dynCount === 0
+          ? fastIdx.get(isComp, pipelineId, effectiveBgId)
+          : typeof fastIdx.getDyn === 'function'
+            ? fastIdx.getDyn(
+                isComp,
+                0,
+                pipelineId,
+                effectiveBgId,
+                _scratchDynBindings,
+                _scratchDynOffsets,
+                dynCount
+              )
+            : undefined;
       if (fastHit !== undefined) {
         const cached = fastHit.value;
         const storedKey = fastHit.cacheKey;
@@ -484,35 +519,20 @@
           ? handler._remappedBgDepsByKey.get(storedKey) || null
           : null;
         if (handler.remappedBindGroups.has(storedKey) && isRemappedBgLive(handler, cached, deps)) {
-          if (handler._lastRemappedBgKey !== storedKey) {
-            handler.remappedBindGroups.delete(storedKey);
-            handler.remappedBindGroups.set(storedKey, cached);
-            handler._lastRemappedBgKey = storedKey;
-          }
-          if (cached === OVER_LIMIT_REMAP_SENTINEL) {
-            if (handler.telemetry) {
-              handler.telemetry.remapOverLimitSkips =
-                (handler.telemetry.remapOverLimitSkips || 0) + 1;
-            }
-            if (out) {
-              out.status = 'over_limit';
-              out.bindGroup = null;
-              return out;
-            }
-            return { status: 'over_limit', bindGroup: null };
-          }
-          if (out) {
-            out.status = cached ? 'ok' : 'empty';
-            out.bindGroup = cached || null;
-            return out;
-          }
-          return cached ? { status: 'ok', bindGroup: cached } : { status: 'empty', bindGroup: null };
+          touchRemappedBgClockRef(handler, storedKey, fastHit);
+          return returnCachedRemapResult(handler, cached, out);
         }
         // Stale or evicted fast-index entry (backing resource destroyed/recreated or cache trimmed).
         evictStaleRemappedBgKey(handler, storedKey);
       }
     }
 
+    const dynKey =
+      dynCount > 0
+        ? buildDynKeyFromBuffers(_scratchDynBindings, _scratchDynOffsets, dynCount)
+        : dynCount < 0
+          ? buildDynKeyFallback(available, dynamicOffsets)
+          : '';
     const pipelineKey = `${isCompute ? 'c' : 'r'}:${pipelineId}`;
     const variantSuffix = isVariantPipeline ? `:pv${gpuObjectId(pipeline)}` : '';
     const cacheKey =
@@ -525,25 +545,8 @@
         ? handler._remappedBgDepsByKey.get(cacheKey) || null
         : null;
       if (isRemappedBgLive(handler, cached, deps)) {
-        handler._cacheRemappedBindGroup(cacheKey, cached, pipelineKey, effectiveBgId);
-        if (cached === OVER_LIMIT_REMAP_SENTINEL) {
-          if (handler.telemetry) {
-            handler.telemetry.remapOverLimitSkips =
-              (handler.telemetry.remapOverLimitSkips || 0) + 1;
-          }
-          if (out) {
-            out.status = 'over_limit';
-            out.bindGroup = null;
-            return out;
-          }
-          return { status: 'over_limit', bindGroup: null };
-        }
-        if (out) {
-          out.status = cached ? 'ok' : 'empty';
-          out.bindGroup = cached || null;
-          return out;
-        }
-        return cached ? { status: 'ok', bindGroup: cached } : { status: 'empty', bindGroup: null };
+        touchRemappedBgClockRef(handler, cacheKey);
+        return returnCachedRemapResult(handler, cached, out);
       }
       evictStaleRemappedBgKey(handler, cacheKey);
     }
@@ -829,6 +832,7 @@
         if (bindGroupDesc && typeof bindGroupDesc.layoutId === 'number' && bindGroupDesc.layoutId > 0) {
           recordRemapDepResourceId(remapDeps, bindGroupDesc.layoutId);
         }
+        stampVerifiedEpoch(remapDeps, handler, remapDeps.deviceGen);
         linkRemappedBgResourceDeps(handler, cacheKey, remapDeps);
       } else if (remapped && remapDeps.extraObjs !== null) {
         linkRemappedBgResourceDeps(handler, cacheKey, remapDeps);
@@ -1073,40 +1077,13 @@
         ? bindGroupDesc.resources
         : EMPTY_DYNAMIC_OFFSETS;
 
-    const hasRawOffsets =
-      dynamicOffsets !== null &&
-      dynamicOffsets !== undefined &&
-      (Array.isArray(dynamicOffsets) || ArrayBuffer.isView(dynamicOffsets)) &&
-      dynamicOffsets.length > 0;
-    let dynKey = '';
-    let hasAnyNonZeroDyn = false;
-    if (hasRawOffsets) {
-      const dynLen = dynamicOffsets.length;
-      for (let i = 0; i < dynLen; i += 1) {
-        const v = Number(dynamicOffsets[i]);
-        if (Number.isFinite(v) && v > 0) {
-          hasAnyNonZeroDyn = true;
-          break;
-        }
-      }
-      if (hasAnyNonZeroDyn) {
-        let anyMatchedNonZero = false;
-        let keyStr = '';
-        for (let i = 0; i < available.length; i += 1) {
-          const r = available[i];
-          if (!r || !r.hasDynamicOffset || r.isDummy) continue;
-          let v = 0;
-          const dIdx = r.dynamicOffsetIndex;
-          if (Number.isInteger(dIdx) && dIdx >= 0 && dIdx < dynLen) {
-            const rawV = Number(dynamicOffsets[dIdx]);
-            v = Number.isFinite(rawV) && rawV > 0 ? Math.floor(rawV) >>> 0 : 0;
-          }
-          if (v > 0) anyMatchedNonZero = true;
-          keyStr = keyStr.length > 0 ? `${keyStr},${r.binding}=${v}` : `${r.binding}=${v}`;
-        }
-        if (anyMatchedNonZero) dynKey = keyStr;
-      }
-    }
+    const dynCount = extractMatchedDynamicOffsets(
+      available,
+      dynamicOffsets,
+      _scratchDynBindings,
+      _scratchDynOffsets
+    );
+    const hasAnyNonZeroDyn = dynCount !== 0;
 
     const isLiveDesc =
       effectiveBgId === 0 ||
@@ -1118,6 +1095,50 @@
     const isVariantPipeline = Boolean(
       !isCompute && basePipelineObj && pipeline && pipeline !== basePipelineObj
     );
+
+    // #2419: Zero-string-alloc RemapFastIndex hit path for groups 1-3 (zero-dyn & dynamic-offset).
+    const fastIdx =
+      isLiveDesc && !isVariantPipeline && gIdx < MAX_FAST_GROUPS
+        ? handler._remapFastIndex || null
+        : null;
+    if (fastIdx && dynCount >= 0) {
+      const isComp = Boolean(isCompute);
+      const fastHit =
+        dynCount === 0
+          ? typeof fastIdx.getGroup === 'function'
+            ? fastIdx.getGroup(isComp, gIdx, pipelineId, effectiveBgId)
+            : undefined
+          : typeof fastIdx.getDyn === 'function'
+            ? fastIdx.getDyn(
+                isComp,
+                gIdx,
+                pipelineId,
+                effectiveBgId,
+                _scratchDynBindings,
+                _scratchDynOffsets,
+                dynCount
+              )
+            : undefined;
+      if (fastHit !== undefined) {
+        const cached = fastHit.value;
+        const storedKey = fastHit.cacheKey;
+        const deps = handler._remappedBgDepsByKey
+          ? handler._remappedBgDepsByKey.get(storedKey) || null
+          : null;
+        if (handler.remappedBindGroups.has(storedKey) && isRemappedBgLive(handler, cached, deps)) {
+          touchRemappedBgClockRef(handler, storedKey, fastHit);
+          return returnCachedRemapResult(handler, cached, out);
+        }
+        evictStaleRemappedBgKey(handler, storedKey);
+      }
+    }
+
+    const dynKey =
+      dynCount > 0
+        ? buildDynKeyFromBuffers(_scratchDynBindings, _scratchDynOffsets, dynCount)
+        : dynCount < 0
+          ? buildDynKeyFallback(available, dynamicOffsets)
+          : '';
     const pipelineKey = `${isCompute ? 'c' : 'r'}:${pipelineId}`;
     const variantSuffix = isVariantPipeline ? `:pv${gpuObjectId(pipeline)}` : '';
     const cacheKey =
@@ -1131,25 +1152,8 @@
         ? handler._remappedBgDepsByKey.get(cacheKey) || null
         : null;
       if (isRemappedBgLive(handler, cached, deps)) {
-        handler._cacheRemappedBindGroup(cacheKey, cached, pipelineKey, effectiveBgId);
-        if (cached === OVER_LIMIT_REMAP_SENTINEL) {
-          if (handler.telemetry) {
-            handler.telemetry.remapOverLimitSkips =
-              (handler.telemetry.remapOverLimitSkips || 0) + 1;
-          }
-          if (out) {
-            out.status = 'over_limit';
-            out.bindGroup = null;
-            return out;
-          }
-          return { status: 'over_limit', bindGroup: null };
-        }
-        if (out) {
-          out.status = cached ? 'ok' : 'empty';
-          out.bindGroup = cached || null;
-          return out;
-        }
-        return cached ? { status: 'ok', bindGroup: cached } : { status: 'empty', bindGroup: null };
+        touchRemappedBgClockRef(handler, cacheKey);
+        return returnCachedRemapResult(handler, cached, out);
       }
       evictStaleRemappedBgKey(handler, cacheKey);
     }
@@ -1411,6 +1415,7 @@
         if (bindGroupDesc && typeof bindGroupDesc.layoutId === 'number' && bindGroupDesc.layoutId > 0) {
           recordRemapDepResourceId(remapDeps, bindGroupDesc.layoutId);
         }
+        stampVerifiedEpoch(remapDeps, handler, remapDeps.deviceGen);
         linkRemappedBgResourceDeps(handler, cacheKey, remapDeps);
       } else if (remapped && remapDeps.extraObjs !== null) {
         linkRemappedBgResourceDeps(handler, cacheKey, remapDeps);

@@ -150,8 +150,8 @@ public:
     void set_budget_bytes(uint64_t bytes) noexcept;
     void set_base_cap(uint32_t cap) noexcept;
     // Controls whether memory pressure lowers current_cap()/cap_with_extra() below base_cap.
-    // Defaults to true; setting false enforces lossless full-resolution textures while keeping
-    // pressure tiers, hysteresis, and LRU reclamation active.
+    // Defaults to false so lossless full-resolution textures are preserved unless explicitly
+    // opted in, while keeping pressure tiers, hysteresis, and LRU reclamation active.
     void set_pressure_mip_cap_enabled(bool enabled) noexcept;
     bool pressure_mip_cap_enabled() const noexcept;
     void reset() noexcept;  // tests and per-run reports: counters, use, LRU state and configuration
@@ -294,7 +294,7 @@ private:
     std::atomic<uint64_t> peak_{0};
     std::atomic<uint32_t> base_cap_{0};
     std::atomic<uint32_t> last_cap_{0};
-    std::atomic<bool> pressure_mip_cap_enabled_{true};
+    std::atomic<bool> pressure_mip_cap_enabled_{false};
     std::atomic<uint64_t> cap_changes_{0};
     std::atomic<uint64_t> capped_{0};
     std::atomic<uint64_t> mips_dropped_{0};

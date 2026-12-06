@@ -36,7 +36,7 @@ void PresentPacer::reset_for_testing() {
     origin_ = Clock::now();
     now_ = [] { return Clock::now(); };
     sleep_until_ = [](Clock::time_point t) { os::host_sleep::sleep_until(t); };  // precise (R40)
-    enabled_ = true;
+    enabled_.store(true, std::memory_order_release);
     have_last_ = false;
     have_last_present_time_ = false;
     title_driven_ = false;
@@ -127,12 +127,17 @@ uint64_t PresentPacer::present(uint32_t interval) {
     if (Observer observer = observer_.load(std::memory_order_acquire)) {
         observer();
     }
+    // Fast path when pacing is disabled: single atomic load/branch with zero mutex lock,
+    // zero clock syscalls, and zero sleeps (Emscripten/browser default).
+    if (!enabled_.load(std::memory_order_acquire)) {
+        return 0;
+    }
     std::unique_lock<std::mutex> lock(mutex_);
+    if (!enabled_.load(std::memory_order_relaxed)) {
+        return 0;
+    }
     const Clock::time_point now = now_();
     const uint64_t current = vblank_at_locked(now);
-    if (!enabled_) {
-        return current;
-    }
     ++stats_.presents;
     stats_.last_interval = interval;
     const uint32_t clamped_interval = interval > kMaxInterval ? kMaxInterval : interval;
@@ -245,7 +250,7 @@ PresentPacer::Stats PresentPacer::stats() const {
 
 void PresentPacer::set_enabled(bool on) {
     std::lock_guard<std::mutex> lock(mutex_);
-    enabled_ = on;
+    enabled_.store(on, std::memory_order_release);
     have_last_ = false;
     last_flip_ = 0;
     have_last_present_time_ = false;
@@ -254,8 +259,7 @@ void PresentPacer::set_enabled(bool on) {
 }
 
 bool PresentPacer::enabled() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return enabled_;
+    return enabled_.load(std::memory_order_acquire);
 }
 
 void PresentPacer::set_observer(Observer observer) {

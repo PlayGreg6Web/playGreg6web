@@ -55,12 +55,22 @@
 //!      `AtomicResult`, `WorkGroupUniformLoadResult`, `Subgroup*`, `RayQuery*`, `Cooperative*`).
 //!    * Compacts the function expression arena in strictly order-preserving topological order so
 //!      no dead expressions or dangling `LocalVariable` handles survive into validation or WGSL.
+//! 7. **Read-only `var<private>` promotion (`promote_ro_private`, `#2419`):**
+//!    * Detects constant-initialized `AddressSpace::Private` globals (e.g. `pg6_rodata_*`) that
+//!      are never written to or escaped by pointer, folding constant-indexed reads directly to
+//!      constant values and promoting dynamic-indexed/composite reads to immutable module-scope
+//!      `const` declarations.
+//! 8. **Dead module-scope item pruning (`dead_module_items`, `#2419`):**
+//!    * Performs transitive reachability from all `entry_points` and removes unreachable
+//!      `WorkGroup` / `Private` globals and unreachable helper functions while preserving all
+//!      `@group/@binding` and non-{`WorkGroup`, `Private`} globals.
 
 mod algebraic;
 mod compact;
 mod cse;
 mod dead_branch;
 mod dead_locals;
+mod dead_module_items;
 mod dead_stores;
 mod dispatch_cfg;
 mod expr_depth;
@@ -70,6 +80,7 @@ mod ir_helpers;
 mod known_bits;
 mod local_forward;
 mod math_casts;
+mod promote_ro_private;
 mod retype_locals;
 mod retype_u32_to_f32;
 mod simplify;
@@ -79,10 +90,12 @@ mod wgsl_safety;
 #[cfg(test)]
 mod tests_compute_perf;
 
+pub use self::dead_module_items::{DeadModuleItemsStats, prune_dead_module_items};
 pub use self::expr_depth::{
     MAX_WGSL_NESTING_BUDGET, flatten_function_deep_expressions, flatten_module_deep_expressions,
     wgsl_max_nesting_depth,
 };
+pub use self::promote_ro_private::{PromoteRoPrivateStats, promote_readonly_private_globals};
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
     validate_module_expression_scopes,
@@ -248,13 +261,6 @@ fn compute_pure_const_helpers(module: &Module) -> Vec<bool> {
 /// Never alters `@group/@binding` global declarations, entry point signatures/workgroup sizes,
 /// or reflection metadata.
 pub fn optimize_module(module: &mut Module) -> IrOptStats {
-    let func_ret_types: Vec<Option<Handle<Type>>> = module
-        .functions
-        .iter()
-        .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
-        .collect();
-    let pure_const_helpers = compute_pure_const_helpers(module);
-    let func_has_barrier_or_uniform_op = compute_func_barrier_or_uniform_flags(module);
     let has_f32_local = module
         .entry_points
         .iter()
@@ -310,37 +316,64 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
 
     let mut total = IrOptStats::default();
 
-    for ep in &mut module.entry_points {
-        let ctx = ModuleContext {
-            types: &module.types,
-            constants: &module.constants,
-            overrides: &module.overrides,
-            global_variables: &module.global_variables,
-            func_ret_types: &func_ret_types,
-            pure_const_helpers: &pure_const_helpers,
-            func_has_barrier_or_uniform_op: &func_has_barrier_or_uniform_op,
-            u32_ty,
-            f32_ty,
-        };
-        total.merge_from(optimize_function_with_ctx(&ctx, &mut ep.function));
+    let run_all_functions = |module: &mut Module, total: &mut IrOptStats| {
+        let func_ret_types: Vec<Option<Handle<Type>>> = module
+            .functions
+            .iter()
+            .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
+            .collect();
+        let pure_const_helpers = compute_pure_const_helpers(module);
+        let func_has_barrier_or_uniform_op = compute_func_barrier_or_uniform_flags(module);
+
+        for ep in &mut module.entry_points {
+            let ctx = ModuleContext {
+                types: &module.types,
+                constants: &module.constants,
+                overrides: &module.overrides,
+                global_variables: &module.global_variables,
+                func_ret_types: &func_ret_types,
+                pure_const_helpers: &pure_const_helpers,
+                func_has_barrier_or_uniform_op: &func_has_barrier_or_uniform_op,
+                u32_ty,
+                f32_ty,
+            };
+            total.merge_from(optimize_function_with_ctx(&ctx, &mut ep.function));
+        }
+
+        let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
+        for fh in fn_handles {
+            let ctx = ModuleContext {
+                types: &module.types,
+                constants: &module.constants,
+                overrides: &module.overrides,
+                global_variables: &module.global_variables,
+                func_ret_types: &func_ret_types,
+                pure_const_helpers: &pure_const_helpers,
+                func_has_barrier_or_uniform_op: &func_has_barrier_or_uniform_op,
+                u32_ty,
+                f32_ty,
+            };
+            let func = &mut module.functions[fh];
+            total.merge_from(optimize_function_with_ctx(&ctx, func));
+        }
+    };
+
+    run_all_functions(module, &mut total);
+
+    // Prune unreachable WorkGroup/Private globals and unreachable helper functions first so
+    // dead helper writes cannot block read-only `var<private>` promotion.
+    let _ = prune_dead_module_items(module);
+
+    // Promote read-only constant-initialized `var<private>` globals (e.g. `pg6_rodata_*`) to
+    // constant-folded reads / immutable module-scope `const` expressions.
+    let promo = promote_readonly_private_globals(module, &mut total);
+    if promo.const_reads_folded > 0 {
+        run_all_functions(module, &mut total);
     }
 
-    let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
-    for fh in fn_handles {
-        let ctx = ModuleContext {
-            types: &module.types,
-            constants: &module.constants,
-            overrides: &module.overrides,
-            global_variables: &module.global_variables,
-            func_ret_types: &func_ret_types,
-            pure_const_helpers: &pure_const_helpers,
-            func_has_barrier_or_uniform_op: &func_has_barrier_or_uniform_op,
-            u32_ty,
-            f32_ty,
-        };
-        let func = &mut module.functions[fh];
-        total.merge_from(optimize_function_with_ctx(&ctx, func));
-    }
+    // Final module-scope dead-item cleanup: removes newly-unreferenced promoted `var<private>`
+    // globals and any helper functions / workgroup globals that became dead after folding.
+    let _ = prune_dead_module_items(module);
 
     // Ensure post-optimization folding/forwarding never leaves an unsafe `f32` literal or
     // Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)` in the module.

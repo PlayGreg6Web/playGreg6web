@@ -82,12 +82,15 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
+    gpu/state_bridge_mesh_indirect.cpp
+    gpu/uav_clear_bridge.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
     gpu/flush_page_index.cpp
+    gpu/promoted_copy_convert.cpp
     gpu/d3d12_guest_command_list.cpp
     gpu/d3d12_xs_xbox.cpp
     gpu/xbox_embedded_native.cpp
@@ -103,6 +106,7 @@ add_library(playgta6_core STATIC
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
+    gpu/mesh_pso_dump.cpp
     gpu/shader_pack_index.cpp
     gpu/pipeline_prewarm.cpp
     gpu/pipeline_prewarm_host.cpp
@@ -113,12 +117,15 @@ add_library(playgta6_core STATIC
     gpu/drop_table.cpp
     gpu/indirect_dispatch_split.cpp
     gpu/indirect_skip_table.cpp
+    gpu/indirect_view_args.cpp
     gpu/indirect_writer_trace.cpp
     gpu/binding_fallbacks.cpp
     gpu/browser_diag_json.cpp
     gpu/rt_arena.cpp
     gpu/rt_bvh.cpp
+    gpu/rt_bvh_builder_bridge.cpp
     gpu/rt_residency.cpp
+    gpu/rt_tlas_descriptor.cpp
     gpu/dyn_heap_arena.cpp
     gpu/dyn_index_chain.cpp
     gpu/dyn_index_join.cpp
@@ -409,6 +416,10 @@ else()
     target_link_libraries(test_d3d12_guest_command_list_copy PRIVATE playgta6_core)
     add_test(NAME d3d12_guest_command_list_copy_tests COMMAND test_d3d12_guest_command_list_copy)
 
+    add_executable(test_promoted_format_copies ../tests/test_promoted_format_copies.cpp)
+    target_link_libraries(test_promoted_format_copies PRIVATE playgta6_core)
+    add_test(NAME test_promoted_format_copies COMMAND test_promoted_format_copies)
+
     add_executable(test_gfx10_detile ../tests/test_gfx10_detile.cpp)
     target_link_libraries(test_gfx10_detile PRIVATE playgta6_core)
     add_test(NAME test_gfx10_detile COMMAND test_gfx10_detile)
@@ -421,6 +432,10 @@ else()
     target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)
     add_test(NAME test_readback_scratch_guard COMMAND test_readback_scratch_guard)
 
+    add_executable(test_mesh_remap_and_depth24 ../tests/test_mesh_remap_and_depth24.cpp)
+    target_link_libraries(test_mesh_remap_and_depth24 PRIVATE playgta6_core)
+    add_test(NAME test_mesh_remap_and_depth24 COMMAND test_mesh_remap_and_depth24)
+
     add_executable(test_console_layout_sizes ../tests/test_console_layout_sizes.cpp)
     target_link_libraries(test_console_layout_sizes PRIVATE playgta6_core)
     add_test(NAME test_console_layout_sizes COMMAND test_console_layout_sizes)
@@ -432,6 +447,10 @@ else()
     add_executable(test_stage_reflection ../tests/test_stage_reflection.cpp)
     target_link_libraries(test_stage_reflection PRIVATE playgta6_core)
     add_test(NAME test_stage_reflection COMMAND test_stage_reflection)
+
+    add_executable(test_binding_join_rc_typed_samplers ../tests/test_binding_join_rc_typed_samplers.cpp)
+    target_link_libraries(test_binding_join_rc_typed_samplers PRIVATE playgta6_core)
+    add_test(NAME test_binding_join_rc_typed_samplers COMMAND test_binding_join_rc_typed_samplers)
 
     add_executable(test_drop_table ../tests/test_drop_table.cpp)
     target_link_libraries(test_drop_table PRIVATE playgta6_core)
@@ -452,9 +471,15 @@ else()
     target_link_libraries(test_rt_bvh PRIVATE playgta6_core)
     target_include_directories(test_rt_bvh PRIVATE ../tests)
     add_test(NAME test_rt_bvh COMMAND test_rt_bvh)
+    add_executable(test_rt_bvh_middleware ../tests/test_rt_bvh_middleware.cpp)
+    target_link_libraries(test_rt_bvh_middleware PRIVATE playgta6_core)
+    add_test(NAME test_rt_bvh_middleware COMMAND test_rt_bvh_middleware)
     add_executable(test_rt_residency ../tests/test_rt_residency.cpp)
     target_link_libraries(test_rt_residency PRIVATE playgta6_core)
     add_test(NAME test_rt_residency COMMAND test_rt_residency)
+    add_executable(test_rt_tlas_descriptors ../tests/test_rt_tlas_descriptors.cpp)
+    target_link_libraries(test_rt_tlas_descriptors PRIVATE playgta6_core)
+    add_test(NAME test_rt_tlas_descriptors COMMAND test_rt_tlas_descriptors)
     add_executable(test_dyn_heap_arena ../tests/test_dyn_heap_arena.cpp)
     target_link_libraries(test_dyn_heap_arena PRIVATE playgta6_core)
     add_test(NAME test_dyn_heap_arena COMMAND test_dyn_heap_arena)
@@ -481,6 +506,10 @@ else()
     add_executable(test_indirect_writer_trace ../tests/test_indirect_writer_trace.cpp)
     target_link_libraries(test_indirect_writer_trace PRIVATE playgta6_core)
     add_test(NAME test_indirect_writer_trace COMMAND test_indirect_writer_trace)
+
+    add_executable(test_indirect_clamp_zero_dim ../tests/test_indirect_clamp_zero_dim.cpp)
+    target_link_libraries(test_indirect_clamp_zero_dim PRIVATE playgta6_core)
+    add_test(NAME test_indirect_clamp_zero_dim COMMAND test_indirect_clamp_zero_dim)
 
     add_executable(test_gpu_va_watch ../tests/test_gpu_va_watch.cpp)
     target_link_libraries(test_gpu_va_watch PRIVATE playgta6_core)
@@ -838,6 +867,26 @@ else()
     add_executable(test_audio_report ../tests/test_audio_report.cpp)
     target_link_libraries(test_audio_report PRIVATE playgta6_core)
     add_test(NAME playgta6_audio_report_tests COMMAND test_audio_report)
+
+    add_executable(test_root_descriptor_reloc ../tests/test_root_descriptor_reloc.cpp)
+    target_link_libraries(test_root_descriptor_reloc PRIVATE playgta6_core)
+    add_test(NAME playgta6_root_descriptor_reloc_tests COMMAND test_root_descriptor_reloc)
+
+    add_executable(test_gpu_copy_ropack_ring ../tests/test_gpu_copy_ropack_ring.cpp)
+    target_link_libraries(test_gpu_copy_ropack_ring PRIVATE playgta6_core)
+    add_test(NAME playgta6_gpu_copy_ropack_ring_tests COMMAND test_gpu_copy_ropack_ring)
+
+    add_executable(test_uav_clear_and_indirect_mesh ../tests/test_uav_clear_and_indirect_mesh.cpp)
+    target_link_libraries(test_uav_clear_and_indirect_mesh PRIVATE playgta6_core)
+    add_test(NAME playgta6_uav_clear_and_indirect_mesh_tests COMMAND test_uav_clear_and_indirect_mesh)
+
+    add_executable(test_xbox105_and_indirect_view_args ../tests/test_xbox105_and_indirect_view_args.cpp)
+    target_link_libraries(test_xbox105_and_indirect_view_args PRIVATE playgta6_core)
+    add_test(NAME playgta6_xbox105_and_indirect_view_args_tests COMMAND test_xbox105_and_indirect_view_args)
+
+    add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
+    target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
+    add_test(NAME playgta6_mesh_pso_dump_tests COMMAND test_mesh_pso_dump)
 
     add_executable(test_bcpack ../tests/test_bcpack.cpp)
     target_link_libraries(test_bcpack PRIVATE playgta6_core)

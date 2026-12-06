@@ -7,9 +7,9 @@
 (function (root) {
   'use strict';
 
-  const DEFAULT_MAX_OOM_RETRIES = 4;
-  const DEFAULT_OOM_RETRY_DELAY_MS = 100;
-  const DEFAULT_MAX_OOM_RETRY_DELAY_MS = 1000;
+  const DEFAULT_MAX_OOM_RETRIES = 3;
+  const DEFAULT_OOM_RETRY_DELAY_MS = 500;
+  const DEFAULT_MAX_OOM_RETRY_DELAY_MS = 4000;
   const DEFAULT_MAX_OOM_TRACKED_KEYS = 512;
 
   const OOM_ERROR_PATTERN =
@@ -113,12 +113,12 @@
       if (cache._watchdog) cache._watchdog.trackEnd(job);
       job.started = false;
       if (typeof cache._log === 'function') {
-        cache._log('warn', 'pipeline compile hit transient OOM; scheduling bounded retry', {
-          kind: job.kind,
-          attempt,
-          maxRetries,
-          delayMs,
-        });
+        const wgslBytes = typeof job.wgslBytes === 'number' && job.wgslBytes > 0 ? job.wgslBytes : 0;
+        cache._log(
+          'warn',
+          `pipeline compile hit transient OOM; scheduling bounded retry (id=${job.ownerId} kind=${job.kind} attempt=${attempt}/${maxRetries} delayMs=${delayMs}${wgslBytes > 0 ? ` wgslBytes=${wgslBytes}` : ''})`,
+          { kind: job.kind, attempt, maxRetries, delayMs, id: job.ownerId, wgslBytes }
+        );
       }
 
       let timerId = null;

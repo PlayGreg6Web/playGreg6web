@@ -630,8 +630,8 @@ fn s75_mesh_lds_atomics_wave_cross_lane_mbcnt_and_64bit_salu_lowering() {
         out.wgsl
     );
     assert!(
-        out.wgsl.contains("var<workgroup> pg6_wave_lds: array<u32, 256>;"),
-        "expected wave cross-lane LDS scratch buffer:\n{}",
+        out.wgsl.contains("var<workgroup> pg6_wave_lds: array<u32, 64>;"),
+        "expected exact-fit wave cross-lane LDS scratch buffer:\n{}",
         out.wgsl
     );
     assert!(
