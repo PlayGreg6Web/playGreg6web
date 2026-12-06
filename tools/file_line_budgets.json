@@ -49,7 +49,7 @@
     "runtime/gpu/stage_reflection.cpp": 5908,
     "runtime/gpu/state_bridge.cpp": 9998,
     "runtime/gpu/state_bridge.h": 2442,
-    "runtime/guest/boot.cpp": 6197,
+    "runtime/guest/boot.cpp": 6203,
     "runtime/guest/boot_main.cpp": 3480,
     "runtime/guest/com_bridge.cpp": 1621,
     "runtime/guest/guest_exceptions.cpp": 2093,
