@@ -52,12 +52,7 @@ impl IrEmitter {
                         let local_idx = self.raw_expr(Expression::FunctionArgument(3));
                         let zero = self.lit_u32(0);
                         let is_lane0 = self.emit_bin(BinaryOperator::Equal, local_idx, zero);
-                        let mut cond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
-                        if self.exec_local.is_some() {
-                            let exec = self.load_exec();
-                            let active = self.emit_bin(BinaryOperator::NotEqual, exec, zero);
-                            cond = self.emit_bin(BinaryOperator::LogicalAnd, cond, active);
-                        }
+                        let cond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
                         let accept = self.lower_nested(|s| {
                             let m0 = s.load_m0();
                             let mask11 = s.lit_u32(0x7FF);

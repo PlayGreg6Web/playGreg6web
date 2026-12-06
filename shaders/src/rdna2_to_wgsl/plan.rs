@@ -1275,8 +1275,9 @@ pub(super) fn plan_program(
                 if *op <= 0xFF {
                     if ((*op as u8) & 0x10) != 0 {
                         needs_exec = true;
+                    } else {
+                        record_lane_mask_dst(*vdst & 0x7F);
                     }
-                    record_lane_mask_dst(*vdst & 0x7F);
                 } else if matches!(*op, 0x182 | 0x360) {
                     // v_readfirstlane_b32_e64 / v_readlane_b32: writes 32-bit scalar destination sdst
                     let sd = *vdst & 0x7F;
@@ -1735,9 +1736,6 @@ pub(super) fn plan_program(
                                 }
                             }
                         } else {
-                            // Non-StoreDwords buffer stores (StoreByte/StoreShort/StoreFormat)
-                            // only emit `keys[0]` in `mem_buffer_lds.rs`; do not reserve unused
-                            // switch-arm bindings that waste per-stage storage-buffer headroom.
                             let primary_key = match dispatch {
                                 StorageDispatch::TwoWayChoice { keys, .. } => keys[0],
                                 StorageDispatch::BoundedIndexed { keys, .. } => {
@@ -2590,7 +2588,12 @@ pub(super) fn plan_program(
     };
 
     let mut workgroup_size = if is_mesh {
-        [options.workgroup_size[0].clamp(1, MAX_MESH_VERTICES), 1, 1]
+        let fssm = (options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE)
+            .then(|| options.fssm_meta.as_ref().and_then(|m| m.cs_num_threads))
+            .flatten()
+            .filter(|&[x, y, z]| x >= 1 && y >= 1 && z >= 1)
+            .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z));
+        [fssm.unwrap_or(options.workgroup_size[0]).clamp(1, MAX_MESH_VERTICES), 1, 1]
     } else if stage == ShaderStage::Compute
         && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
         && let Some(native) = options
@@ -2615,8 +2618,9 @@ pub(super) fn plan_program(
             .enumerate()
             .any(|(i, inst)| reachable_inst[i] && inst_uses_m0(inst));
     let mesh_output = if is_mesh {
-        let (max_vertices, max_primitives) = infer_static_mesh_counts(active)
-            .unwrap_or((workgroup_size[0], workgroup_size[0]));
+        let static_counts = infer_static_mesh_counts(active);
+        let (max_vertices, max_primitives) =
+            static_counts.unwrap_or((MAX_MESH_VERTICES, MAX_MESH_PRIMITIVES));
         let vertex_words = match vs_param_set.iter().next_back() {
             Some(&max_param) => {
                 let attrs = (u32::from(max_param) + 1).min(MAX_MESH_ATTRIBUTES);
@@ -2630,7 +2634,7 @@ pub(super) fn plan_program(
             vertex_words,
         };
         let needed = layout.max_vertices.max(layout.max_primitives);
-        if workgroup_size[0] < needed {
+        if static_counts.is_some() && workgroup_size[0] < needed {
             let wave_gran = if is_wave32 { 32 } else { 64 };
             workgroup_size[0] = needed.next_multiple_of(wave_gran).min(MAX_MESH_VERTICES);
         }
