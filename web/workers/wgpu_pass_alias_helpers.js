@@ -25,9 +25,11 @@
   const WGPU_META_BEGIN_RENDER_PASS = Object.freeze({ kind: 'beginRenderPass' });
 
   const SWAPCHAIN_TEX_ID = 0xffffffff;
-  // Lazy resolver for bind_group_layout_guards.js (zero load-time importScripts side effects).
+  // Lazy resolvers for sibling helpers (zero load-time importScripts side effects).
   let cachedLayoutGuards = null;
   let cachedPassAliasResolverMod = null;
+  let cachedBindGroupCodec = null;
+  let cachedPipelineCodec = null;
   const _scratchV1TexOwner = { texObj: null, texId: 0 };
 
   function createRenderPassReloadScratch() {
@@ -613,10 +615,14 @@
     if (root && root.PlayGta6BindGroupPacketCodec) {
       return root.PlayGta6BindGroupPacketCodec;
     }
+    if (cachedBindGroupCodec !== null) return cachedBindGroupCodec;
     if (typeof require === 'function') {
       try {
         const mod = require('./bind_group_packet_codec.js');
-        if (mod) return mod;
+        if (mod) {
+          cachedBindGroupCodec = mod;
+          return mod;
+        }
       } catch (_) {
         // Optional sibling unavailable in isolated environments.
       }
@@ -631,10 +637,14 @@
     if (root && root.PlayGta6PipelinePacketCodec) {
       return root.PlayGta6PipelinePacketCodec;
     }
+    if (cachedPipelineCodec !== null) return cachedPipelineCodec;
     if (typeof require === 'function') {
       try {
         const mod = require('./pipeline_packet_codec.js');
-        if (mod) return mod;
+        if (mod) {
+          cachedPipelineCodec = mod;
+          return mod;
+        }
       } catch (_) {
         // Optional sibling unavailable in isolated environments.
       }

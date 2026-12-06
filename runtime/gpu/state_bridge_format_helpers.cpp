@@ -405,13 +405,21 @@ GpuCreateSampler2Payload to_sampler_payload(const d3d::SamplerDesc& desc, bool* 
 
 d3d::SamplerDesc sampler_for_binding(const d3d::SamplerDesc& desc, uint8_t layout_sampler_type, bool* changed) noexcept {
     d3d::SamplerDesc out = desc;
+    const bool want_comparison = layout_sampler_type == static_cast<uint8_t>(GpuSamplerBindingType::Comparison);
     const bool comparison = ((desc.filter >> 7) & 0x3u) == 1u;
-    const bool drop = comparison && layout_sampler_type != static_cast<uint8_t>(GpuSamplerBindingType::Comparison);
-    if (drop) {
+    bool modified = false;
+    if (comparison && !want_comparison) {
         out.filter &= ~(0x3u << 7);
+        modified = true;
+    } else if (want_comparison && !comparison) {
+        out.filter = (out.filter & ~(0x3u << 7)) | (1u << 7);
+        if (out.comparison_func == 0) {
+            out.comparison_func = 1u;  // D3D12_COMPARISON_FUNC_NEVER (exact GFX10 depth_compare_func == 0)
+        }
+        modified = true;
     }
     if (changed != nullptr) {
-        *changed = drop;
+        *changed = modified;
     }
     return out;
 }

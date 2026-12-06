@@ -372,6 +372,7 @@ test('#2336 wgpu_resource_ops.js & wgpu_pass_dispatch.js: UMD dual export, zero 
   // wgpu_resource_ops.js and wgpu_pass_dispatch.js load their cohesive sibling modules
   // (plus wgpu_submit_lifetime.js) at load time with zero leaked globals.
   assert.deepEqual(addedKeys, [
+    'PlayGta6SrgbStorageViewPolicy',
     'PlayGta6WgpuPassAliasHelpers',
     'PlayGta6WgpuPassAliasReopenOps',
     'PlayGta6WgpuPassBindGroupCompatOps',

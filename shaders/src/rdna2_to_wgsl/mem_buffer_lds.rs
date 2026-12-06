@@ -596,7 +596,8 @@ impl IrEmitter {
             TypeInner::Array {
                 base: self.types.u32_ty,
                 size: ArraySize::Constant(
-                    NonZeroU32::new(LDS_WORKGROUP_DWORDS).unwrap_or(NonZeroU32::MIN),
+                    NonZeroU32::new(self.lds_dwords.max(LDS_WORKGROUP_DWORDS))
+                        .unwrap_or(NonZeroU32::MIN),
                 ),
                 stride: 4,
             },
@@ -620,7 +621,7 @@ impl IrEmitter {
     /// `@builtin(local_invocation_index)` when `plan.rs` did not pre-declare `v0..=v2`
     /// (for opcodes handled directly in `mem_buffer_lds.rs` such as `buffer_atomic_smin/smax`
     /// and D16 LDS ops).
-    fn load_vgpr_u32_with_compute_id_fallback(&mut self, reg: u8) -> Handle<Expression> {
+    pub(super) fn load_vgpr_u32_with_compute_id_fallback(&mut self, reg: u8) -> Handle<Expression> {
         if self.vgpr_locals.contains_key(&reg) {
             let f = self.load_vgpr_f32(reg);
             self.bitcast_f32_to_u32(f)
@@ -1780,12 +1781,16 @@ impl IrEmitter {
         let in_bounds = self.emit_bin(BinaryOperator::Less, base_dword, buf_len);
         let width_mask_val = if width_bytes == 1 { 0xFFu32 } else { 0xFFFFu32 };
         let addr_mask_val = if width_bytes == 1 { 3u32 } else { 2u32 };
+        let is_atomic = matches!(
+            self.module.types[self.module.global_variables[buf_global].ty].inner,
+            TypeInner::Array { base, .. }
+                if matches!(self.module.types[base].inner, TypeInner::Atomic(_))
+        );
         let accept = self.lower_nested(|s| {
             let elem_ptr = s.emit_expr(Expression::Access {
                 base: buf_ptr,
                 index: base_dword,
             });
-            let old_word = s.emit_expr(Expression::Load { pointer: elem_ptr });
             let addr_mask = s.lit_u32(addr_mask_val);
             let lane = s.emit_bin(BinaryOperator::And, eff_byte_addr, addr_mask);
             let sh3 = s.lit_u32(3);
@@ -1795,18 +1800,122 @@ impl IrEmitter {
             let placed = s.emit_bin(BinaryOperator::ShiftLeft, masked, bit_shift);
             let slot_mask = s.emit_bin(BinaryOperator::ShiftLeft, width_mask, bit_shift);
             let inv_mask = s.emit_bit_not(slot_mask);
-            let cleared = s.emit_bin(BinaryOperator::And, old_word, inv_mask);
-            let new_word = s.emit_bin(BinaryOperator::InclusiveOr, cleared, placed);
-            s.push_stmt(Statement::Store {
-                pointer: elem_ptr,
-                value: new_word,
-            });
+            if is_atomic {
+                for (fun, val) in [(AtomicFunction::And, inv_mask), (AtomicFunction::InclusiveOr, placed)] {
+                    let res = s.raw_expr(Expression::AtomicResult { ty: s.types.u32_ty, comparison: false });
+                    s.push_stmt(Statement::Atomic { pointer: elem_ptr, fun, value: val, result: Some(res) });
+                }
+            } else {
+                let old_word = s.emit_expr(Expression::Load { pointer: elem_ptr });
+                let cleared = s.emit_bin(BinaryOperator::And, old_word, inv_mask);
+                let new_word = s.emit_bin(BinaryOperator::InclusiveOr, cleared, placed);
+                s.push_stmt(Statement::Store { pointer: elem_ptr, value: new_word });
+            }
         });
         self.push_stmt(Statement::If {
             condition: in_bounds,
             accept,
             reject: naga::Block::new(),
         });
+    }
+
+    fn emit_storage_buf_bounds(
+        &mut self,
+        g: Handle<GlobalVariable>,
+    ) -> (Handle<Expression>, Handle<Expression>, Handle<Expression>) {
+        let ptr = self.raw_expr(Expression::GlobalVariable(g));
+        let buf_len = self.emit_expr(Expression::ArrayLength(ptr));
+        let one = self.lit_u32(1);
+        let clamped = self.emit_expr(Expression::Math {
+            fun: MathFunction::Max,
+            arg: buf_len,
+            arg1: Some(one),
+            arg2: None,
+            arg3: None,
+        });
+        let max_idx = self.emit_bin(BinaryOperator::Subtract, clamped, one);
+        (ptr, buf_len, max_idx)
+    }
+
+    fn emit_clamped_buf_load(
+        &mut self,
+        buf_ptr: Handle<Expression>,
+        idx: Handle<Expression>,
+        max_idx: Handle<Expression>,
+        oob_len: Option<Handle<Expression>>,
+    ) -> Handle<Expression> {
+        let safe_idx = self.emit_expr(Expression::Math {
+            fun: MathFunction::Min,
+            arg: idx,
+            arg1: Some(max_idx),
+            arg2: None,
+            arg3: None,
+        });
+        let elem_ptr = self.emit_expr(Expression::Access { base: buf_ptr, index: safe_idx });
+        let word = self.emit_expr(Expression::Load { pointer: elem_ptr });
+        if let Some(len_e) = oob_len {
+            let in_bounds = self.emit_bin(BinaryOperator::Less, idx, len_e);
+            let zero = self.lit_u32(0);
+            self.emit_select(in_bounds, word, zero)
+        } else {
+            word
+        }
+    }
+
+    fn emit_dispatched_storage_buf_load_word(
+        &mut self,
+        inst_idx: usize,
+        two_way_dispatch: Option<(usize, [ResourceKey; 2])>,
+        bounded_dispatch: Option<(usize, usize)>,
+        fallback_global: Handle<GlobalVariable>,
+        idx: Handle<Expression>,
+        zero_oob: bool,
+    ) -> Handle<Expression> {
+        let load_from = |s: &mut Self, g: Handle<GlobalVariable>| -> Handle<Expression> {
+            let (ptr, buf_len, max_idx) = s.emit_storage_buf_bounds(g);
+            s.emit_clamped_buf_load(ptr, idx, max_idx, zero_oob.then_some(buf_len))
+        };
+        if let Some((choice_id, keys)) = two_way_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+            && let (Some(&(g0, _, _)), Some(&(g1, _, _))) = (
+                self.storage_buf_globals.get(&keys[0]),
+                self.storage_buf_globals.get(&keys[1]),
+            )
+        {
+            let res_local = self.new_cf_local("sbuf_ld_");
+            let sel = self.load_local(sel_local);
+            let zero = self.lit_u32(0);
+            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+            let accept = self.lower_nested(|s| { let w = load_from(s, g0); s.store_local(res_local, w); });
+            let reject = self.lower_nested(|s| { let w = load_from(s, g1); s.store_local(res_local, w); });
+            self.push_stmt(Statement::If { condition: cond, accept, reject });
+            return self.load_local(res_local);
+        }
+        if let Some((choice_id, len)) = bounded_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+        {
+            let res_local = self.new_cf_local("sbuf_ld_");
+            let zero = self.lit_u32(0);
+            self.store_local(res_local, zero);
+            let selector = self.load_local(sel_local);
+            let mut cases = Vec::with_capacity(len + 1);
+            for k in 0..len {
+                let arm_key = match &self.inst_storage_buf_dispatches[&inst_idx] {
+                    StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
+                    _ => unreachable!(),
+                };
+                let body = if let Some(&(g, _, _)) = self.storage_buf_globals.get(&arm_key) {
+                    self.lower_nested(|s| { let w = load_from(s, g); s.store_local(res_local, w); })
+                } else {
+                    naga::Block::new()
+                };
+                cases.push(SwitchCase { value: SwitchValue::U32(k as u32), body, fall_through: false });
+            }
+            cases.push(SwitchCase { value: SwitchValue::Default, body: naga::Block::new(), fall_through: false });
+            self.push_stmt(Statement::Switch { selector, cases });
+            return self.load_local(res_local);
+        }
+        load_from(self, fallback_global)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1848,14 +1957,16 @@ impl IrEmitter {
         {
             (None, None, pool_global)
         } else {
-            let (two_way_dispatch, bounded_dispatch, key) = if buf_op.is_store() {
+            let allow_multi =
+                !matches!(buf_op, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort);
+            let (two_way_dispatch, bounded_dispatch, key) =
                 match self.inst_storage_buf_dispatches.get(&inst_idx) {
                     Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
-                        (Some((*choice_id, *keys)), None, keys[0])
+                        (allow_multi.then_some((*choice_id, *keys)), None, keys[0])
                     }
                     Some(StorageDispatch::BoundedIndexed { choice_id, keys }) => (
                         None,
-                        (!keys.is_empty()).then_some((*choice_id, keys.len())),
+                        (allow_multi && !keys.is_empty()).then_some((*choice_id, keys.len())),
                         keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)),
                     ),
                     None => (
@@ -1866,17 +1977,7 @@ impl IrEmitter {
                             .copied()
                             .unwrap_or(ResourceKey::RawSlot(srsrc)),
                     ),
-                }
-            } else {
-                (
-                    None,
-                    None,
-                    self.inst_storage_buf_keys
-                        .get(&inst_idx)
-                        .copied()
-                        .unwrap_or(ResourceKey::RawSlot(srsrc)),
-                )
-            };
+                };
             let Some(&(buf_global, writable, _)) = self.storage_buf_globals.get(&key) else {
                 return false;
             };
@@ -1904,35 +2005,38 @@ impl IrEmitter {
             right: two,
         });
 
-        // Handle all `StoreDwords` (raw MUBUF stores + formatted MTBUF stores, including
-        // TwoWayChoice / BoundedIndexed dispatch) with OOB bounds guards (`if (idx < buf_len)`)
-        // so out-of-bounds lanes are safely dropped instead of overwriting `buf[buf_len - 1]`.
-        if let StorageBufOpKind::StoreDwords(comps) = buf_op {
-            let n_comps = usize::from(comps.min(4));
-            let mut src_f = [None; 4];
-            for (k, slot) in src_f.iter_mut().enumerate().take(n_comps) {
-                *slot = Some(self.load_vgpr_offset_f32(vdata, k as u8));
-            }
-            let get_f = |s: &mut Self, k: usize, chan_fmt: MtbufChanFmt| -> Handle<Expression> {
-                if let Some(v) = src_f[k] {
-                    v
-                } else {
-                    let is_w = k == 3;
-                    match chan_fmt {
-                        MtbufChanFmt::Uint | MtbufChanFmt::Sint => {
-                            let u = s.lit_u32(u32::from(is_w));
-                            s.bitcast_u32_to_f32(u)
-                        }
-                        _ => s.lit_f32(if is_w { 1.0 } else { 0.0 }),
-                    }
-                }
-            };
-
+        // Handle all buffer stores (`StoreByte`, `StoreShort`, `StoreDwords`, raw MUBUF + formatted
+        // MTBUF, including TwoWayChoice / BoundedIndexed dispatch) with OOB bounds guards.
+        if buf_op.is_store() {
             let mut store_dwords = [None; 4];
             let mut store_dword_count = 0usize;
             let mut subdword_store: Option<(Handle<Expression>, u32)> = None;
+            if let StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort = buf_op {
+                let vf = self.load_vgpr_offset_f32(vdata, 0);
+                let vu = self.bitcast_f32_to_u32(vf);
+                subdword_store = Some((vu, buf_op.elem_stride_bytes()));
+            } else if let StorageBufOpKind::StoreDwords(comps) = buf_op {
+                let n_comps = usize::from(comps.min(4));
+                let mut src_f = [None; 4];
+                for (k, slot) in src_f.iter_mut().enumerate().take(n_comps) {
+                    *slot = Some(self.load_vgpr_offset_f32(vdata, k as u8));
+                }
+                let get_f = |s: &mut Self, k: usize, chan_fmt: MtbufChanFmt| -> Handle<Expression> {
+                    if let Some(v) = src_f[k] {
+                        v
+                    } else {
+                        let is_w = k == 3;
+                        match chan_fmt {
+                            MtbufChanFmt::Uint | MtbufChanFmt::Sint => {
+                                let u = s.lit_u32(u32::from(is_w));
+                                s.bitcast_u32_to_f32(u)
+                            }
+                            _ => s.lit_f32(if is_w { 1.0 } else { 0.0 }),
+                        }
+                    }
+                };
 
-            match mtbuf_layout {
+                match mtbuf_layout {
                 None => {
                     for (k, slot) in store_dwords.iter_mut().enumerate().take(n_comps) {
                         let vf = src_f[k].unwrap_or_else(|| self.lit_f32(0.0));
@@ -2066,6 +2170,7 @@ impl IrEmitter {
                     ));
                     store_dword_count = 1;
                 }
+                }
             }
 
             let emit_store_on_global = |s: &mut Self, g: Handle<GlobalVariable>| {
@@ -2139,59 +2244,39 @@ impl IrEmitter {
             return true;
         }
 
-        let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
-        let (rodata_len_lit, storage_len_opt, max_idx) = if let Some((_, pool_len)) = rodata_pool {
-            (
+        let uses_load_dispatch = rodata_pool.is_none()
+            && (two_way_dispatch.is_some_and(|(cid, keys)| {
+                self.choice_sel_locals.get(cid).is_some()
+                    && self.storage_buf_globals.contains_key(&keys[0])
+                    && self.storage_buf_globals.contains_key(&keys[1])
+            }) || bounded_dispatch
+                .is_some_and(|(cid, _)| self.choice_sel_locals.get(cid).is_some()));
+        let single_load_ctx = if uses_load_dispatch {
+            None
+        } else if let Some((_, pool_len)) = rodata_pool {
+            let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
+            Some((
+                buf_ptr,
                 Some(self.lit_u32(pool_len)),
                 None,
                 self.lit_u32(pool_len.saturating_sub(1)),
-            )
+            ))
         } else {
-            let buf_len = self.emit_expr(Expression::ArrayLength(buf_ptr));
-            let one = self.lit_u32(1);
-            let clamped_len = self.emit_expr(Expression::Math {
-                fun: MathFunction::Max,
-                arg: buf_len,
-                arg1: Some(one),
-                arg2: None,
-                arg3: None,
-            });
-            let max_i = self.emit_expr(Expression::Binary {
-                op: BinaryOperator::Subtract,
-                left: clamped_len,
-                right: one,
-            });
-            (None, Some(buf_len), max_i)
+            let (buf_ptr, buf_len, max_i) = self.emit_storage_buf_bounds(buf_global);
+            Some((buf_ptr, None, Some(buf_len), max_i))
         };
-        let load_word_with_zero_oob =
-            |s: &mut Self, idx: Handle<Expression>, zero_oob: bool| -> Handle<Expression> {
-                let safe_idx = s.emit_expr(Expression::Math {
-                    fun: MathFunction::Min,
-                    arg: idx,
-                    arg1: Some(max_idx),
-                    arg2: None,
-                    arg3: None,
-                });
-                let elem_ptr = s.emit_expr(Expression::Access {
-                    base: buf_ptr,
-                    index: safe_idx,
-                });
-                let word = s.emit_expr(Expression::Load { pointer: elem_ptr });
-                let len_expr = rodata_len_lit.or(if zero_oob { storage_len_opt } else { None });
-                if let Some(len_e) = len_expr {
-                    let in_bounds = s.emit_bin(BinaryOperator::Less, idx, len_e);
-                    let zero = s.lit_u32(0);
-                    s.emit_expr(Expression::Select {
-                        condition: in_bounds,
-                        accept: word,
-                        reject: zero,
-                    })
-                } else {
-                    word
-                }
-            };
         let load_word = |s: &mut Self, idx: Handle<Expression>| -> Handle<Expression> {
-            load_word_with_zero_oob(s, idx, false)
+            let Some((buf_ptr, rodata_len_lit, storage_len_opt, max_idx)) = single_load_ctx else {
+                return s.emit_dispatched_storage_buf_load_word(
+                    inst_idx,
+                    two_way_dispatch,
+                    bounded_dispatch,
+                    buf_global,
+                    idx,
+                    true,
+                );
+            };
+            s.emit_clamped_buf_load(buf_ptr, idx, max_idx, rodata_len_lit.or(storage_len_opt))
         };
 
         // Formatted GFX10.3 `MTBUF` `tbuffer_load_format_*` lowering (#663, #2419):
@@ -2207,7 +2292,7 @@ impl IrEmitter {
                     let k_lit = s.lit_u32(k as u32);
                     s.emit_bin(BinaryOperator::Add, base_dword, k_lit)
                 };
-                let loaded = load_word_with_zero_oob(s, idx_k, true);
+                let loaded = load_word(s, idx_k);
                 if k == 0 {
                     loaded
                 } else {
@@ -2475,90 +2560,27 @@ impl IrEmitter {
         }
 
         match buf_op {
-            StorageBufOpKind::LoadUbyte | StorageBufOpKind::LoadSbyte => {
+            StorageBufOpKind::LoadUbyte
+            | StorageBufOpKind::LoadSbyte
+            | StorageBufOpKind::LoadUshort
+            | StorageBufOpKind::LoadSshort => {
+                let is_byte = matches!(buf_op, StorageBufOpKind::LoadUbyte | StorageBufOpKind::LoadSbyte);
+                let is_signed = matches!(buf_op, StorageBufOpKind::LoadSbyte | StorageBufOpKind::LoadSshort);
                 let word = load_word(self, base_dword);
-                let mask3 = self.lit_u32(3);
-                let byte_lane = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: eff_byte_addr,
-                    right: mask3,
-                });
+                let lane_mask = self.lit_u32(if is_byte { 3 } else { 2 });
+                let lane = self.emit_bin(BinaryOperator::And, eff_byte_addr, lane_mask);
                 let three = self.lit_u32(3);
-                let bit_shift = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftLeft,
-                    left: byte_lane,
-                    right: three,
-                });
-                let shifted = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftRight,
-                    left: word,
-                    right: bit_shift,
-                });
-                if buf_op == StorageBufOpKind::LoadUbyte {
-                    let mask_ff = self.lit_u32(0xFF);
-                    let val = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::And,
-                        left: shifted,
-                        right: mask_ff,
-                    });
+                let bit_shift = self.emit_bin(BinaryOperator::ShiftLeft, lane, three);
+                let shifted = self.emit_bin(BinaryOperator::ShiftRight, word, bit_shift);
+                if !is_signed {
+                    let mask = self.lit_u32(if is_byte { 0xFF } else { 0xFFFF });
+                    let val = self.emit_bin(BinaryOperator::And, shifted, mask);
                     self.store_vgpr_u32(vdata, val);
                 } else {
                     let s_raw = self.bitcast_u32_to_i32(shifted);
-                    let sh24 = self.lit_u32(24);
-                    let shl = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::ShiftLeft,
-                        left: s_raw,
-                        right: sh24,
-                    });
-                    let sext = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::ShiftRight,
-                        left: shl,
-                        right: sh24,
-                    });
-                    self.store_vgpr_i32(vdata, sext);
-                }
-                true
-            }
-            StorageBufOpKind::LoadUshort | StorageBufOpKind::LoadSshort => {
-                let word = load_word(self, base_dword);
-                let mask2 = self.lit_u32(2);
-                let half_lane = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: eff_byte_addr,
-                    right: mask2,
-                });
-                let three = self.lit_u32(3);
-                let bit_shift = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftLeft,
-                    left: half_lane,
-                    right: three,
-                });
-                let shifted = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftRight,
-                    left: word,
-                    right: bit_shift,
-                });
-                if buf_op == StorageBufOpKind::LoadUshort {
-                    let mask_ffff = self.lit_u32(0xFFFF);
-                    let val = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::And,
-                        left: shifted,
-                        right: mask_ffff,
-                    });
-                    self.store_vgpr_u32(vdata, val);
-                } else {
-                    let s_raw = self.bitcast_u32_to_i32(shifted);
-                    let sh16 = self.lit_u32(16);
-                    let shl = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::ShiftLeft,
-                        left: s_raw,
-                        right: sh16,
-                    });
-                    let sext = self.emit_expr(Expression::Binary {
-                        op: BinaryOperator::ShiftRight,
-                        left: shl,
-                        right: sh16,
-                    });
+                    let sh = self.lit_u32(if is_byte { 24 } else { 16 });
+                    let shl = self.emit_bin(BinaryOperator::ShiftLeft, s_raw, sh);
+                    let sext = self.emit_bin(BinaryOperator::ShiftRight, shl, sh);
                     self.store_vgpr_i32(vdata, sext);
                 }
                 true
@@ -2571,13 +2593,16 @@ impl IrEmitter {
                         base_dword
                     } else {
                         let k_lit = self.lit_u32(k as u32);
-                        self.emit_expr(Expression::Binary {
-                            op: BinaryOperator::Add,
-                            left: base_dword,
-                            right: k_lit,
-                        })
+                        self.emit_bin(BinaryOperator::Add, base_dword, k_lit)
                     };
-                    *slot = Some(load_word(self, idx_k));
+                    let word = load_word(self, idx_k);
+                    *slot = Some(if k == 0 {
+                        word
+                    } else {
+                        let no_wrap = self.emit_bin(BinaryOperator::GreaterEqual, idx_k, base_dword);
+                        let zero = self.lit_u32(0);
+                        self.emit_select(no_wrap, word, zero)
+                    });
                 }
                 for (k, word) in loaded.into_iter().take(n).enumerate() {
                     if let Some(word) = word {
@@ -2586,7 +2611,9 @@ impl IrEmitter {
                 }
                 true
             }
-            StorageBufOpKind::StoreDwords(_) => unreachable!(),
+            StorageBufOpKind::StoreByte
+            | StorageBufOpKind::StoreShort
+            | StorageBufOpKind::StoreDwords(_) => unreachable!(),
         }
     }
 
@@ -2604,6 +2631,9 @@ impl IrEmitter {
             base: local_id,
             index: 0,
         });
+        if self.flatten_subgroup_workgroup() {
+            return lx;
+        }
         let [wg_x, wg_y, wg_z] = self.workgroup_size;
         let mut idx = lx;
         if wg_y > 1 {
@@ -2648,7 +2678,11 @@ impl IrEmitter {
             left: eff_addr,
             right: two,
         });
-        let mask = self.lit_u32(LDS_WORKGROUP_INDEX_MASK);
+        let mask = self.lit_u32(if self.lds_dwords > LDS_WORKGROUP_DWORDS {
+            self.lds_dwords - 1
+        } else {
+            LDS_WORKGROUP_INDEX_MASK
+        });
         self.emit_expr(Expression::Binary {
             op: BinaryOperator::And,
             left: dword_idx,
@@ -3103,6 +3137,59 @@ impl IrEmitter {
                 if let Some(word) = word {
                     self.store_vgpr_offset_u32(vdst, k as u8, word);
                 }
+            }
+            return true;
+        }
+        if matches!(op, 0x10 | 0x30) {
+            return self.translate_ds_cmpst(offset0, offset1, addr, data0, data1, vdst, op == 0x30);
+        }
+        if op == 0x3E {
+            return self.translate_ds_append(offset0, offset1, vdst);
+        }
+        if op == 0x3F {
+            let Some(lds_global) = self.lds_global.filter(|_| self.stage == ShaderStage::Compute)
+            else {
+                return false;
+            };
+            let lds_ptr = self.raw_expr(Expression::GlobalVariable(lds_global));
+            let m0 = self.load_m0();
+            let m0_mask = self.lit_u32(0xFFFF);
+            let m0_lo = self.emit_bin(BinaryOperator::And, m0, m0_mask);
+            let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
+            let idx = self.lds_masked_dword_index(m0_lo, imm16);
+            let elem_ptr = self.emit_expr(Expression::Access { base: lds_ptr, index: idx });
+            let delta = self.load_vgpr_u32_with_compute_id_fallback(addr);
+            let res = self.raw_expr(Expression::AtomicResult { ty: self.types.u32_ty, comparison: false });
+            self.push_stmt(Statement::Atomic {
+                pointer: elem_ptr,
+                fun: AtomicFunction::Add,
+                value: delta,
+                result: Some(res),
+            });
+            self.store_vgpr_u32(vdst, res);
+            return true;
+        }
+        if matches!(op, 0xB0 | 0xB1) {
+            let Some(lds_global) = self.ensure_compute_lds_global() else {
+                return false;
+            };
+            let lds_ptr = self.raw_expr(Expression::GlobalVariable(lds_global));
+            let m0 = self.load_m0();
+            let m0_mask = self.lit_u32(0xFFFF);
+            let m0_lo = self.emit_bin(BinaryOperator::And, m0, m0_mask);
+            let local_idx = self.emit_compute_local_index();
+            let sh2 = self.lit_u32(2);
+            let tid_bytes = self.emit_bin(BinaryOperator::ShiftLeft, local_idx, sh2);
+            let base_addr = self.emit_bin(BinaryOperator::Add, m0_lo, tid_bytes);
+            let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
+            let idx = self.lds_masked_dword_index(base_addr, imm16);
+            let elem_ptr = self.emit_expr(Expression::Access { base: lds_ptr, index: idx });
+            if op == 0xB0 {
+                let vu = self.load_vgpr_u32_with_compute_id_fallback(data0);
+                self.push_stmt(Statement::Store { pointer: elem_ptr, value: vu });
+            } else {
+                let word = self.emit_expr(Expression::Load { pointer: elem_ptr });
+                self.store_vgpr_u32(vdst, word);
             }
             return true;
         }

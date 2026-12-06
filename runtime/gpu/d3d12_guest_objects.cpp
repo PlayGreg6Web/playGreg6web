@@ -22,6 +22,7 @@
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
 #include "gpu/indirect_writer_trace.h"
+#include "gpu/rt_tlas_descriptor.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
 #include "os/win32_sync.h"
@@ -296,6 +297,17 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     bo.defer_device_object = [this](uint32_t id, CommandEncoder& encoder) {
         defer_device_object(id, encoder);
     };
+    if (!bo.rt_enabled) {
+        if (const char* rt_env = std::getenv("PG6_RT_ENABLED"); rt_env != nullptr && rt_env[0] != '\0' && rt_env[0] != '0') {
+            bo.rt_enabled = true;
+        }
+    }
+    if (!bo.rt_page_reader) {
+        bo.rt_page_reader = [this](uint64_t addr, void* dst, size_t bytes) -> bool {
+            return addr != 0 && dst != nullptr && bytes != 0 &&
+                   com::read_guest(this->cpu_address_for_gpu(addr), dst, bytes);
+        };
+    }
     detile_texture_ = options_.detile_texture;
     using_default_detile_ = !detile_texture_;
     if (!detile_texture_) {
@@ -2376,6 +2388,33 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 v.resource_id = home_id;
                 v.counter_offset_in_bytes = home_offset;
                 v.num_elements_or_size = static_cast<uint32_t>(size);
+                status = bridge::DecodeStatus::Ok;
+                count_work(Work::CbvSlotsRelocated);
+            }
+        } else if (range == d3d::DescriptorRangeType::Cbv &&
+                   (status == bridge::DecodeStatus::NotDescriptor || status == bridge::DecodeStatus::KindMismatch) &&
+                   (words[0] != 0 || words[1] != 0 || words[2] != 0 || words[3] != 0)) {
+            // #2419: inline non-V# descriptor-table words (e.g. RT TLAS GPU VA loaded via SMEM):
+            // bind the raw descriptor-slot bytes as a uniform instead of null.
+            uint32_t home_id = 0;
+            uint64_t home_offset = 0;
+            if (device_.relocate_uniform(address, bridge::kViewSlotBytes, 0, &home_id, &home_offset)) {
+                v = d3d::ViewDescriptor{};
+                v.kind = d3d::DescriptorKind::Cbv;
+                v.dimension = static_cast<uint8_t>(d3d::ViewDimension::Buffer);
+                v.resource_id = home_id;
+                v.counter_offset_in_bytes = home_offset;
+                v.num_elements_or_size = bridge::kViewSlotBytes;
+                status = bridge::DecodeStatus::Ok;
+                count_work(Work::CbvSlotsRelocated);
+            }
+        } else if (range == d3d::DescriptorRangeType::Srv &&
+                   (status == bridge::DecodeStatus::NotDescriptor || status == bridge::DecodeStatus::KindMismatch) &&
+                   rt_tlas_descriptor::is_bvh_descriptor_words(words)) {
+            uint32_t home_id = 0;
+            uint64_t home_offset = 0;
+            if (device_.relocate_storage_buffer(address, bridge::kViewSlotBytes, &home_id, &home_offset)) {
+                rt_tlas_descriptor::fill_relocated_srv_view(home_id, home_offset, bridge::kViewSlotBytes, &v);
                 status = bridge::DecodeStatus::Ok;
                 count_work(Work::CbvSlotsRelocated);
             }

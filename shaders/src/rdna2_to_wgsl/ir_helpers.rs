@@ -12,6 +12,7 @@ use crate::wave_emul::{
     emit_subgroup_shuffle_xor,
 };
 
+use super::dpp::DPP_SRC0_SENTINEL;
 use super::ir_state::{ConstExprType, IrEmitter};
 use super::isa_helpers::{Shift64Kind, checked_vgpr_reg};
 use super::sdwa::{SDWA_SRC0_SENTINEL, SDWA_SRC1_SENTINEL, SdwaOperand};
@@ -1860,6 +1861,7 @@ impl IrEmitter {
     }
 
     pub(super) fn store_local(&mut self, local: Handle<LocalVariable>, value: Handle<Expression>) {
+        self.note_local_store_for_exec(local, value);
         let ptr = self.raw_expr(Expression::LocalVariable(local));
         self.func
             .body
@@ -1892,19 +1894,19 @@ impl IrEmitter {
                 *dst = Some(lv);
             }
             for slot_local in locals.into_iter().take(slot_len).flatten() {
-                self.store_local(slot_local, val_u32);
+                self.store_vgpr_local_predicated(slot_local, val_u32);
             }
         } else {
             for i in 0..slot_len {
                 let slot_local = self.vgpr_lane_slots[&reg][i].1;
-                self.store_local(slot_local, val_u32);
+                self.store_vgpr_local_predicated(slot_local, val_u32);
             }
         }
     }
 
     pub(super) fn store_vgpr_f32(&mut self, reg: u8, val: Handle<Expression>) {
         if let Some(&local) = self.vgpr_locals.get(&reg) {
-            self.store_local(local, val);
+            self.store_vgpr_local_predicated(local, val);
         }
         if self.vgpr_lane_slots.get(&reg).is_some_and(|s| !s.is_empty()) {
             let u = self.bitcast_f32_to_u32(val);
@@ -1915,7 +1917,7 @@ impl IrEmitter {
     pub(super) fn store_vgpr_u32(&mut self, reg: u8, val: Handle<Expression>) {
         if let Some(&local) = self.vgpr_locals.get(&reg) {
             let f = self.bitcast_u32_to_f32(val);
-            self.store_local(local, f);
+            self.store_vgpr_local_predicated(local, f);
         }
         self.store_vgpr_lane_slots_u32(reg, val);
     }
@@ -1923,7 +1925,7 @@ impl IrEmitter {
     pub(super) fn store_vgpr_i32(&mut self, reg: u8, val: Handle<Expression>) {
         if let Some(&local) = self.vgpr_locals.get(&reg) {
             let f = self.bitcast_i32_to_f32(val);
-            self.store_local(local, f);
+            self.store_vgpr_local_predicated(local, f);
         }
         if self.vgpr_lane_slots.get(&reg).is_some_and(|s| !s.is_empty()) {
             let u = self.bitcast_i32_to_u32(val);
@@ -2325,6 +2327,11 @@ impl IrEmitter {
     }
 
     pub(super) fn read_src_u32(&mut self, src: u16, literal: Option<u32>) -> Handle<Expression> {
+        if src == DPP_SRC0_SENTINEL
+            && let Some(val) = self.active_dpp_src0_u32
+        {
+            return val;
+        }
         if let Some(op) = self.resolve_sdwa_operand(src) {
             let raw_u = self.read_src_u32(op.src, None);
             return self.emit_sdwa_extract_u32(raw_u, op.sel, op.sext);
@@ -2394,7 +2401,11 @@ impl IrEmitter {
         abs_mod: bool,
         neg_mod: bool,
     ) -> Handle<Expression> {
-        let mut val = if let Some(op) = self.resolve_sdwa_operand(src) {
+        let mut val = if src == DPP_SRC0_SENTINEL
+            && let Some(raw_u) = self.active_dpp_src0_u32
+        {
+            self.bitcast_u32_to_f32(raw_u)
+        } else if let Some(op) = self.resolve_sdwa_operand(src) {
             if op.sel >= 6 {
                 self.read_src_f32(op.src, None, false, false)
             } else {

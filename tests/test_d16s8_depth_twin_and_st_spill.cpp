@@ -166,7 +166,7 @@ void test_d16s8_wgsl_encode_decode() {
     CHECK(in_d16s8.find("u32(round(clamp(d, 0.0, 1.0) * 65535.0))") != std::string::npos);
     CHECK(in_d16s8.find("bitcast<u32>(d)") == std::string::npos);
     CHECK(out_d16s8.find("texture_2d<u32>") != std::string::npos);
-    CHECK(out_d16s8.find("f32(v.x & 0xFFFFu) / 65535.0") != std::string::npos);
+    CHECK(out_d16s8.find("f32(v.x & 0xFFFFu) * bitcast<f32>(0x37800080u)") != std::string::npos);
     CHECK(out_d16s8.find("bitcast<f32>(v.x)") == std::string::npos);
 
     // D16_UNORM_S8_UINT with r32float twin -> direct lossless float copy in & out.
@@ -340,10 +340,10 @@ void test_d16s8_depth_twin_redirect_and_render_pass() {
                     if (wgsl.find("u32(round(clamp(d, 0.0, 1.0) * 65535.0))") != std::string::npos) {
                         saw_d16s8_in_wgsl = true;
                     }
-                    if (wgsl.find("f32(v.x & 0xFFFFu) / 65535.0") != std::string::npos) {
+                    if (wgsl.find("f32(v.x & 0xFFFFu) * bitcast<f32>(0x37800080u)") != std::string::npos) {
                         saw_d16s8_out_wgsl = true;
                     }
-                    if (wgsl.find("bitcast<f32>(v.x)") != std::string::npos) {
+                    if (wgsl.find("f32(v.x & 0xFFFFFFu) / 16777215.0") != std::string::npos) {
                         saw_d24s8_out_bitcast = true;
                     }
                 } else {
@@ -448,7 +448,7 @@ void test_st_spill_depth_twin_redirect() {
         for (const Packet& pk : decode_packets(enc)) {
             if (pk.opcode == GpuOpcode::CreateShaderModule) {
                 const std::string wgsl = shader_module_wgsl(pk);
-                if (d16s8_case && wgsl.find("f32(v.x & 0xFFFFu) / 65535.0") != std::string::npos) {
+                if (d16s8_case && wgsl.find("f32(v.x & 0xFFFFu) * bitcast<f32>(0x37800080u)") != std::string::npos) {
                     saw_out_wgsl = true;
                 } else if (!d16s8_case && wgsl.find("clamp(v.x, 0.0, 1.0)") != std::string::npos &&
                            wgsl.find("frag_depth") != std::string::npos) {

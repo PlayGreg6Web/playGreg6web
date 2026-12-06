@@ -157,7 +157,7 @@ void TextureBudget::reset() noexcept {
     peak_ = 0;
     base_cap_ = 0;
     last_cap_ = 0;
-    pressure_mip_cap_enabled_.store(true, std::memory_order_relaxed);
+    pressure_mip_cap_enabled_.store(false, std::memory_order_release);
     cap_changes_ = 0;
     capped_ = 0;
     mips_dropped_ = 0;

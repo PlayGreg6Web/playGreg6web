@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/rt_bvh_builder_bridge.h"
 #include "os/guest_heap.h"
 #include "os/os_shim.h"
 #include "os/threading.h"
@@ -2470,42 +2471,55 @@ uint32_t pg6_mw_ffx_query(Pg6FfxContext* context, Pg6FfxApiHeader* desc) {
 // 7. XboxBvhBuilder.dll (7 symbols)
 // ---------------------------------------------------------------------------
 
-void* pg6_mw_bvh_builder_ctor(void* self, void*, bool) {
-    return self;
+void* pg6_mw_bvh_builder_ctor(void* self, void* d3d12_device, bool enable_flag) {
+    return playgta6::gpu::rt_bvh_bridge::ctor(self, d3d12_device, enable_flag);
 }
 
-void pg6_mw_bvh_builder_dtor(void*) {}
+void pg6_mw_bvh_builder_dtor(void* self) {
+    playgta6::gpu::rt_bvh_bridge::dtor(self);
+}
 
-void pg6_mw_bvh_builder_build_batched_2x(void*, void*, uint32_t, const void*) {}
+void pg6_mw_bvh_builder_build_batched_2x(void* self,
+                                         void* cmd_list,
+                                         uint32_t num_descs,
+                                         const void* descs) {
+    playgta6::gpu::rt_bvh_bridge::build_batched_2x(self, cmd_list, num_descs, descs);
+}
 
-void pg6_mw_bvh_builder_copy(void*, void*, uint64_t, uint64_t, uint32_t) {}
+void pg6_mw_bvh_builder_copy(void* self,
+                             void* cmd_list,
+                             uint64_t dest_va,
+                             uint64_t src_va,
+                             uint32_t copy_mode) {
+    playgta6::gpu::rt_bvh_bridge::copy(self, cmd_list, dest_va, src_va, copy_mode);
+}
 
-// The runtime builds no acceleration structures (the build, copy and rehydrate entry points
-// write nothing), so any size is an upper bound for what its build writes. Zero is not usable:
-// the title allocates the result buffer from the reported size and treats a null allocation as
-// fatal (int3). The smallest valid D3D12 size is one alignment unit
-// (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT, 256 bytes) for each buffer.
-void pg6_mw_bvh_builder_get_prebuild_info(void*,
-                                          const void*,
-                                          const void*,
+void pg6_mw_bvh_builder_get_prebuild_info(void* self,
+                                          const void* inputs,
+                                          const void* stream_desc,
                                           Pg6D3D12RaytracingPrebuildInfo* out_info) {
-    constexpr uint64_t kMinimumSize = 256u;
-    if (out_info != nullptr) {
-        out_info->result_data_max_size_in_bytes = kMinimumSize;
-        out_info->scratch_data_size_in_bytes = kMinimumSize;
-        out_info->update_scratch_data_size_in_bytes = kMinimumSize;
+    if (out_info == nullptr) {
+        return;
     }
+    playgta6::gpu::rt_bvh_bridge::PrebuildInfo info{};
+    playgta6::gpu::rt_bvh_bridge::get_prebuild_info(self, inputs, stream_desc, &info);
+    out_info->result_data_max_size_in_bytes = info.result_data_max_size_in_bytes;
+    out_info->scratch_data_size_in_bytes = info.scratch_data_size_in_bytes;
+    out_info->update_scratch_data_size_in_bytes = info.update_scratch_data_size_in_bytes;
 }
 
-Pg6HResult pg6_mw_bvh_builder_rehydrate_batched_2x(void*,
-                                                   void*,
-                                                   uint32_t,
-                                                   const void*,
-                                                   const uint64_t*) {
-    return gdk::S_OK_HR;
+Pg6HResult pg6_mw_bvh_builder_rehydrate_batched_2x(void* self,
+                                                   void* cmd_list,
+                                                   uint32_t num_descs,
+                                                   const void* descs,
+                                                   const uint64_t* dest_addresses) {
+    return static_cast<Pg6HResult>(playgta6::gpu::rt_bvh_bridge::rehydrate_batched_2x(
+        self, cmd_list, num_descs, descs, dest_addresses));
 }
 
-void pg6_mw_bvh_builder_set_64bit_morton_codes(void*, bool) {}
+void pg6_mw_bvh_builder_set_64bit_morton_codes(void* self, bool enabled) {
+    playgta6::gpu::rt_bvh_bridge::set_64bit_morton_codes(self, enabled);
+}
 
 // ---------------------------------------------------------------------------
 // 8. MFPlat.DLL (6 symbols) & 9. MFReadWrite.dll (1 symbol)

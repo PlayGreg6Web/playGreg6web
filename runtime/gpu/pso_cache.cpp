@@ -351,7 +351,8 @@ DxgiDescription describe_dxgi(DxgiFormat format) noexcept {
         case D::BC5_TYPELESS: return typeless_color(F::Bc5RgUnorm);
         case D::BC5_UNORM: return color(F::Bc5RgUnorm);
         case D::BC5_SNORM: return color(F::Bc5RgSnorm);
-        // Packed 16-bit RGBA has no WebGPU format: promote to rgba8unorm (uploads must be widened).
+        // Packed 16-bit RGB / RGBA have no WebGPU format: promote to rgba8unorm (uploads must be widened).
+        case D::B5G6R5_UNORM:
         case D::B5G5R5A1_UNORM:
         case D::B4G4R4A4_UNORM:
             r.promoted = true;
@@ -380,7 +381,7 @@ DxgiDescription describe_dxgi(DxgiFormat format) noexcept {
         case D::BC7_UNORM: return color(F::Bc7RgbaUnorm);
         case D::BC7_UNORM_SRGB: return color(F::Bc7RgbaUnormSrgb);
         default:
-            // UNKNOWN, 3-component 32-bit formats, R1, packed 4:2:2, B5G6R5, XR_BIAS and video
+            // UNKNOWN, 3-component 32-bit formats, R1, packed 4:2:2, XR_BIAS and video
             // formats: no WebGPU equivalent.
             return r;
     }
@@ -1625,7 +1626,8 @@ uint64_t specialize_graphics_pipeline_key(const GraphicsPsoTranslation& t,
         const bool alpha_ignored_in_promoted =
             (m.diagnostics & FormatDiag::AlphaIgnored) != 0 ||
             (has_alpha_channel(ct.format) &&
-             (rtv[i] == DxgiFormat::R11G11B10_FLOAT || rtv[i] == DxgiFormat::R9G9B9E5_SHAREDEXP));
+             (rtv[i] == DxgiFormat::R11G11B10_FLOAT || rtv[i] == DxgiFormat::R9G9B9E5_SHAREDEXP ||
+              rtv[i] == DxgiFormat::B5G6R5_UNORM));
         if (ct.blend_enabled != 0 && alpha_ignored_in_promoted) {
             // Targets with no alpha channel in D3D12 (X8 formats promoted to bgra8unorm, or HDR
             // R11G11B10_FLOAT / R9G9B9E5_SHAREDEXP promoted to rgba16float) read destination alpha

@@ -9,6 +9,28 @@
 // (importScripts + globalThis.PlayGta6WgpuDeviceRecovery) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  let _cachedRecoveryGenMod = null;
+  function getRecoveryGenMod() {
+    if (_cachedRecoveryGenMod !== null) return _cachedRecoveryGenMod;
+    if (root && root.PlayGta6WgpuRecoveryGen) { _cachedRecoveryGenMod = root.PlayGta6WgpuRecoveryGen; return _cachedRecoveryGenMod; }
+    if (typeof require === 'function') { try { const m = require('./wgpu_recovery_gen.js'); if (m) { _cachedRecoveryGenMod = m; return m; } } catch (_) {} }
+    return null;
+  }
+
+  let _cachedReplayLogMod = null;
+  function getReplayLogMod() {
+    if (_cachedReplayLogMod !== null) return _cachedReplayLogMod;
+    if (root && root.PlayGta6WgpuReplayLog) { _cachedReplayLogMod = root.PlayGta6WgpuReplayLog; return _cachedReplayLogMod; }
+    if (typeof require === 'function') { try { const m = require('./wgpu_replay_log.js'); if (m) { _cachedReplayLogMod = m; return m; } } catch (_) {} }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./wgpu_replay_log.js');
+        if (root && root.PlayGta6WgpuReplayLog) { _cachedReplayLogMod = root.PlayGta6WgpuReplayLog; return _cachedReplayLogMod; }
+      } catch (_) {}
+    }
+    return null;
+  }
+
   const OPCODES_LOCAL = Object.freeze({
     CREATE_BUFFER: 3,
     WRITE_BUFFER: 4,
@@ -56,9 +78,18 @@
   const REPLAY_ASYNC_CHUNK_SIZE = 24;
   const REPLAY_PHASE_COUNT = 5;
 
-  // Compact numeric dependency-key encoding (`depKind * 2^32 + resourceId`) for O(1) dead
-  // bind-group pruning on resource destroy or overwrite without per-lookup string allocations.
+  // Compact numeric dependency-key and replay-key encoding (`kind * 2^32 + resourceId`)
+  // for O(1) lookups & dead bind-group pruning without per-lookup string allocations.
   const REPLAY_DEP_KEY_STRIDE = 0x100000000;
+  const REPLAY_KIND_BUFFER = 1;
+  const REPLAY_KIND_TEXTURE = 2;
+  const REPLAY_KIND_SAMPLER = 3;
+  const REPLAY_KIND_SHADER_MODULE = 4;
+  const REPLAY_KIND_BIND_GROUP_LAYOUT = 5;
+  const REPLAY_KIND_PIPELINE_LAYOUT = 6;
+  const REPLAY_KIND_RENDER_PIPELINE = 7;
+  const REPLAY_KIND_COMPUTE_PIPELINE = 8;
+  const REPLAY_KIND_BIND_GROUP = 9;
   const REPLAY_DEP_KIND_BUFFER = 1;
   const REPLAY_DEP_KIND_TEXTURE = 2;
   const REPLAY_DEP_KIND_SAMPLER = 3;
@@ -68,6 +99,22 @@
   const REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW = 1;
   const REPLAY_BIND_RESOURCE_TYPE_SAMPLER = 2;
   const REPLAY_MAX_BIND_GROUP_ENTRIES = 4096;
+
+  function readU16Local(viewOrBytes, offset) {
+    if (typeof viewOrBytes.getUint16 === 'function') return viewOrBytes.getUint16(offset, true);
+    return viewOrBytes[offset] | (viewOrBytes[offset + 1] << 8);
+  }
+
+  function readU32Local(viewOrBytes, offset) {
+    if (typeof viewOrBytes.getUint32 === 'function') return viewOrBytes.getUint32(offset, true);
+    return (
+      (viewOrBytes[offset] |
+        (viewOrBytes[offset + 1] << 8) |
+        (viewOrBytes[offset + 2] << 16) |
+        (viewOrBytes[offset + 3] << 24)) >>>
+      0
+    );
+  }
 
   function resolveReplayLogLimitsForProfile(memoryProfile, perfProfileName) {
     const memNorm =
@@ -110,7 +157,7 @@
       processor._replayKeysById.set(id, key);
       return;
     }
-    if (typeof existing === 'string') {
+    if (typeof existing === 'number' || typeof existing === 'string') {
       if (existing === key) {
         return;
       }
@@ -132,7 +179,7 @@
     if (existing === undefined) {
       return;
     }
-    if (typeof existing === 'string') {
+    if (typeof existing === 'number' || typeof existing === 'string') {
       if (existing === key) {
         idx.delete(id);
       }
@@ -231,8 +278,8 @@
 
   function pushReplayEntryDeps(n, view, entryOff, count, stride) {
     for (let i = 0; i < count; i += 1) {
-      const resType = view.getUint32(entryOff + i * stride + 4, true);
-      const resId = view.getUint32(entryOff + i * stride + 8, true);
+      const resType = readU32Local(view, entryOff + i * stride + 4);
+      const resId = readU32Local(view, entryOff + i * stride + 8);
       if (resId === 0) continue;
       if (resType === REPLAY_BIND_RESOURCE_TYPE_BUFFER) {
         n = pushReplayDep(n, REPLAY_DEP_KIND_BUFFER, resId);
@@ -252,16 +299,16 @@
     }
     let n = 0;
     if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP2) {
-      const layoutId = view.getUint32(payloadOffset + 4, true);
+      const layoutId = readU32Local(view, payloadOffset + 4);
       if (layoutId > 0) n = pushReplayDep(n, REPLAY_DEP_KIND_LAYOUT, layoutId);
-      const count = view.getUint32(payloadOffset + 8, true);
+      const count = readU32Local(view, payloadOffset + 8);
       if (count > 0 && count <= REPLAY_MAX_BIND_GROUP_ENTRIES && 16 + count * 48 <= payloadBytes) {
         n = pushReplayEntryDeps(n, view, payloadOffset + 16, count, 48);
       }
     } else if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP) {
-      const pipelineOrLayoutId = view.getUint32(payloadOffset + 4, true);
+      const pipelineOrLayoutId = readU32Local(view, payloadOffset + 4);
       if (pipelineOrLayoutId > 0) n = pushReplayDep(n, REPLAY_DEP_KIND_PIPELINE, pipelineOrLayoutId);
-      const count = view.getUint32(payloadOffset + 12, true);
+      const count = readU32Local(view, payloadOffset + 12);
       if (count > 0 && count <= REPLAY_MAX_BIND_GROUP_ENTRIES && 16 + count * 32 <= payloadBytes) {
         n = pushReplayEntryDeps(n, view, payloadOffset + 16, count, 32);
       }
@@ -286,7 +333,7 @@
 
   function removeDeadReplayBindGroupById(processor, bgId) {
     unlinkReplayBindGroupDeps(processor, bgId);
-    const bgKey = `bindGroup:${bgId}`;
+    const bgKey = makeReplayDepKey(REPLAY_KIND_BIND_GROUP, bgId);
     if (processor._replayBindGroupKeys) {
       if (processor._replayBindGroupKeys.delete(bgId) && processor._replayBindGroupTailId === bgId) {
         processor._replayBindGroupTailId = undefined;
@@ -334,22 +381,22 @@
     return pruned;
   }
 
-  // opcode -> [resource kind, replay phase (1 = leaf resources ... 5 = bind groups)]
+  // opcode -> [resource kind, replay phase (1 = leaf resources ... 5 = bind groups), numeric kindCode]
   const REPLAY_CREATE_OPCODES = new Map([
-    [OPCODES_LOCAL.CREATE_BUFFER, ['buffer', 1]],
-    [OPCODES_LOCAL.CREATE_TEXTURE, ['texture', 1]],
-    [OPCODES_LOCAL.CREATE_TEXTURE2, ['texture', 1]],
-    [OPCODES_LOCAL.CREATE_SAMPLER, ['sampler', 1]],
-    [OPCODES_LOCAL.CREATE_SAMPLER2, ['sampler', 1]],
-    [OPCODES_LOCAL.CREATE_SHADER_MODULE, ['shaderModule', 1]],
-    [OPCODES_LOCAL.CREATE_BIND_GROUP_LAYOUT, ['bindGroupLayout', 2]],
-    [OPCODES_LOCAL.CREATE_PIPELINE_LAYOUT, ['pipelineLayout', 3]],
-    [OPCODES_LOCAL.CREATE_RENDER_PIPELINE, ['renderPipeline', 4]],
-    [OPCODES_LOCAL.CREATE_RENDER_PIPELINE2, ['renderPipeline', 4]],
-    [OPCODES_LOCAL.CREATE_COMPUTE_PIPELINE, ['computePipeline', 4]],
-    [OPCODES_LOCAL.CREATE_COMPUTE_PIPELINE2, ['computePipeline', 4]],
-    [OPCODES_LOCAL.CREATE_BIND_GROUP, ['bindGroup', 5]],
-    [OPCODES_LOCAL.CREATE_BIND_GROUP2, ['bindGroup', 5]],
+    [OPCODES_LOCAL.CREATE_BUFFER, ['buffer', 1, REPLAY_KIND_BUFFER]],
+    [OPCODES_LOCAL.CREATE_TEXTURE, ['texture', 1, REPLAY_KIND_TEXTURE]],
+    [OPCODES_LOCAL.CREATE_TEXTURE2, ['texture', 1, REPLAY_KIND_TEXTURE]],
+    [OPCODES_LOCAL.CREATE_SAMPLER, ['sampler', 1, REPLAY_KIND_SAMPLER]],
+    [OPCODES_LOCAL.CREATE_SAMPLER2, ['sampler', 1, REPLAY_KIND_SAMPLER]],
+    [OPCODES_LOCAL.CREATE_SHADER_MODULE, ['shaderModule', 1, REPLAY_KIND_SHADER_MODULE]],
+    [OPCODES_LOCAL.CREATE_BIND_GROUP_LAYOUT, ['bindGroupLayout', 2, REPLAY_KIND_BIND_GROUP_LAYOUT]],
+    [OPCODES_LOCAL.CREATE_PIPELINE_LAYOUT, ['pipelineLayout', 3, REPLAY_KIND_PIPELINE_LAYOUT]],
+    [OPCODES_LOCAL.CREATE_RENDER_PIPELINE, ['renderPipeline', 4, REPLAY_KIND_RENDER_PIPELINE]],
+    [OPCODES_LOCAL.CREATE_RENDER_PIPELINE2, ['renderPipeline', 4, REPLAY_KIND_RENDER_PIPELINE]],
+    [OPCODES_LOCAL.CREATE_COMPUTE_PIPELINE, ['computePipeline', 4, REPLAY_KIND_COMPUTE_PIPELINE]],
+    [OPCODES_LOCAL.CREATE_COMPUTE_PIPELINE2, ['computePipeline', 4, REPLAY_KIND_COMPUTE_PIPELINE]],
+    [OPCODES_LOCAL.CREATE_BIND_GROUP, ['bindGroup', 5, REPLAY_KIND_BIND_GROUP]],
+    [OPCODES_LOCAL.CREATE_BIND_GROUP2, ['bindGroup', 5, REPLAY_KIND_BIND_GROUP]],
   ]);
 
   const REPLAY_RESOURCE_KINDS = Object.freeze([
@@ -376,8 +423,13 @@
   ]);
 
   // W100: bounded WebGPU device-loss recovery.
-  const MAX_DEVICE_RECOVERY_ATTEMPTS = 3;
+  const MAX_DEVICE_RECOVERY_ATTEMPTS = 5;
   const DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS = 1000;
+  // #2419: after a failed attempt, re-signal the loss on a timer (2, 4, 8, 16 s). A TDR
+  // (DXGI_ERROR_DEVICE_HUNG) leaves the removed D3D12 device in Chrome's GPU process for ~10-20 s, so
+  // the first attempt (same millisecond as the loss) fails, and nothing else signals the lost device.
+  const DEVICE_RECOVERY_RETRY_BASE_MS = 2000;
+  const DEVICE_RECOVERY_RETRY_MAX_MS = 16000;
   const DEVICE_LOST_ERROR_PATTERN =
     /valid external instance reference no longer exists|instance (?:was |has been |is )?(?:lost|destroyed|dropped)|device (?:is |was |has been )?(?:lost|destroyed)/i;
 
@@ -392,6 +444,7 @@
     'float32-blendable',
     'dual-source-blending',
     'depth-clip-control',
+    'indirect-first-instance',
   ]);
 
   const OPTIONAL_ADAPTER_LIMIT_SPECS = Object.freeze([
@@ -900,11 +953,14 @@
    *
    * @param {GPUAdapter} adapter
    */
-  async function requestNegotiatedDevice(adapter) {
+  async function requestNegotiatedDevice(adapter, extraFeatures = null) {
     if (!adapter || typeof adapter !== 'object' || typeof adapter.requestDevice !== 'function') {
       throw new Error('WebGPU adapter unavailable for requestDevice');
     }
-    const baseFeatures = selectSupportedAdapterFeatures(adapter);
+    // Opt-in diagnostics features (e.g. timestamp-query for gpu_pass_timestamps.js), when supported.
+    const baseFeatures = selectSupportedAdapterFeatures(adapter).concat(
+      (Array.isArray(extraFeatures) ? extraFeatures : []).filter((f) => adapter.features && adapter.features.has(f))
+    );
     const adapterHasSubgroups = adapterSupportsSubgroups(adapter);
     const requiredFeatures =
       adapterHasSubgroups && !baseFeatures.includes(SUBGROUPS_FEATURE_NAME)
@@ -1080,6 +1136,11 @@
     if (src.replayBindGroupEvictions !== undefined || src.replayLogOverflowCount !== undefined) {
       deviceStats.replayBindGroupEvictions = toNonNegativeInt(src.replayBindGroupEvictions, 0);
       deviceStats.replayLogOverflowCount = toNonNegativeInt(src.replayLogOverflowCount, 0);
+    }
+    if (src.deviceGeneration !== undefined || src.deviceRecoveryGeneration !== undefined) {
+      deviceStats.deviceGeneration = toNonNegativeInt(src.deviceGeneration, 0);
+      deviceStats.deviceRecoveryGeneration = toNonNegativeInt(src.deviceRecoveryGeneration, 0);
+      deviceStats.deviceRecoveryCount = toNonNegativeInt(src.deviceRecoveryCount !== undefined ? src.deviceRecoveryCount : src.deviceRecoveredCount, 0);
     }
     return deviceStats;
   }
@@ -1631,6 +1692,9 @@
       return {
         deviceLostCount: processor._deviceLostCount,
         deviceRecoveredCount: processor._deviceRecoveredCount,
+        deviceRecoveryCount: processor._deviceRecoveredCount,
+        deviceGeneration: processor._deviceGeneration || 0,
+        deviceRecoveryGeneration: processor._deviceRecoveryGeneration || 0,
         deviceRecoveryFailedCount: processor._deviceRecoveryFailedCount,
         lastDeviceLostReason: processor._lastDeviceLostReason,
         deviceRecovering: processor._deviceRecovering,
@@ -1646,31 +1710,15 @@
     }
 
     beginDeviceRecovery(processor) {
-      if (processor._destroyed || processor._deviceRecovering) {
-        return false;
-      }
+      if (processor._destroyed || processor._deviceRecovering) return false;
       processor._deviceRecovering = true;
       processor._pendingEncoder = null;
       processor._hasPendingUploadCommands = false;
       processor._hasPendingBatchedCopyOrClear = false;
-      if (processor._bindGroupBudget && typeof processor._bindGroupBudget.reset === 'function') {
-        processor._bindGroupBudget.reset();
-      }
-      if (
-        processor._textureClearTracker &&
-        typeof processor._textureClearTracker.reset === 'function'
-      ) {
-        processor._textureClearTracker.reset();
-      }
-      if (
-        processor._textureTwins &&
-        typeof processor._textureTwins.onDeviceLost === 'function'
-      ) {
-        try {
-          processor._textureTwins.onDeviceLost();
-        } catch (_) {
-          // Ignore twin teardown errors during device loss.
-        }
+      if (processor._bindGroupBudget && typeof processor._bindGroupBudget.reset === 'function') processor._bindGroupBudget.reset();
+      if (processor._textureClearTracker && typeof processor._textureClearTracker.reset === 'function') processor._textureClearTracker.reset();
+      if (processor._textureTwins && typeof processor._textureTwins.onDeviceLost === 'function') {
+        try { processor._textureTwins.onDeviceLost(); } catch (_) {}
       }
       processor._clearPassCommands();
       return true;
@@ -1679,42 +1727,71 @@
     endDeviceRecovery(processor, success) {
       const wasRecovering = processor._deviceRecovering;
       processor._deviceRecovering = false;
-      if (!wasRecovering) {
-        return;
-      }
+      if (!wasRecovering) return;
       if (success && !processor._destroyed) {
         processor._deviceRecoveredCount += 1;
         processor._deviceLost = false;
+        const rg = getRecoveryGenMod();
+        if (rg) rg.recordSuccessfulDeviceRecovery(processor);
+        else processor._deviceRecoveryGeneration = ((processor._deviceRecoveryGeneration || 0) + 1) >>> 0;
       } else {
         processor._deviceRecoveryFailedCount += 1;
+        this.scheduleDeviceRecoveryRetry(processor);
       }
+    }
+
+    /** Re-signals the loss after a backoff so the next attempt does not depend on later GPU errors. */
+    scheduleDeviceRecoveryRetry(processor) {
+      const base = Number.isFinite(processor._deviceRecoveryRetryBaseMs)
+        ? processor._deviceRecoveryRetryBaseMs
+        : DEVICE_RECOVERY_RETRY_BASE_MS;
+      if (processor._destroyed || !(base > 0) || typeof setTimeout !== 'function') {
+        return false;
+      }
+      const failures = Math.max(1, processor._deviceRecoveryFailedCount);
+      const delay = Math.min(base * 2 ** Math.min(failures - 1, 16), Math.max(base, DEVICE_RECOVERY_RETRY_MAX_MS));
+      const generation = processor._deviceGeneration;
+      const timer = setTimeout(() => {
+        if (processor._destroyed || !processor._deviceLost || processor._deviceGeneration !== generation) {
+          return;
+        }
+        processor._signalDeviceLost(processor._lastDeviceLostReason, 'recovery-retry');
+      }, delay);
+      if (timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      return true;
     }
 
     // -------------------------------------------------------------------------
     // Live-resource replay log & bounded shadow-buffer replay (W104 / W105)
     // -------------------------------------------------------------------------
 
+    clearReplayLog(processor) {
+      const rl = getReplayLogMod();
+      if (rl) {
+        rl.clearReplayLog(processor);
+        return;
+      }
+      if (processor._replayLog) processor._replayLog.clear();
+      if (processor._bufferReplayMeta) processor._bufferReplayMeta.clear();
+      if (processor._replayBindGroupKeys) processor._replayBindGroupKeys.clear();
+      if (processor._replayKeysById) processor._replayKeysById.clear();
+      if (processor._replayBindGroupDeps) processor._replayBindGroupDeps.clear();
+      if (processor._replayDepToBindGroups) processor._replayDepToBindGroups.clear();
+      processor._replayBindGroupTailId = undefined;
+      processor._replayBindGroupBytes = 0;
+      processor._replayLogBytes = 0;
+      if (processor._replayAsyncDeltaKeys) processor._replayAsyncDeltaKeys.clear();
+      if (processor._replayAsyncDestroyedIds) processor._replayAsyncDestroyedIds.clear();
+      if (processor._replayAsyncShadowIds) processor._replayAsyncShadowIds.clear();
+      processor._clearShadowBuffers();
+    }
+
     setEnableResourceReplay(processor, enabled, opts = null) {
       processor._resourceReplayEnabled = enabled !== false;
       if (!processor._resourceReplayEnabled && opts && opts.clear === true) {
-        processor._replayLog.clear();
-        processor._replayBindGroupKeys.clear();
-        if (processor._replayKeysById) {
-          processor._replayKeysById.clear();
-        }
-        if (processor._replayBindGroupDeps) {
-          processor._replayBindGroupDeps.clear();
-        }
-        if (processor._replayDepToBindGroups) {
-          processor._replayDepToBindGroups.clear();
-        }
-        processor._replayBindGroupTailId = undefined;
-        processor._replayBindGroupBytes = 0;
-        processor._replayLogBytes = 0;
-        processor._replayAsyncDeltaKeys.clear();
-        processor._replayAsyncDestroyedIds.clear();
-        processor._replayAsyncShadowIds.clear();
-        processor._clearShadowBuffers();
+        this.clearReplayLog(processor);
       }
       return processor._resourceReplayEnabled;
     }
@@ -1968,7 +2045,11 @@
     initReplayLogState(processor, options, memoryProfile) {
       const opts = options && typeof options === 'object' ? options : {};
       const limits = resolveReplayLogLimitsForProfile(memoryProfile, null);
-      processor._replayLog = new Map();
+      const rg = getRecoveryGenMod();
+      if (rg) rg.initDeviceRecoveryGenState(processor, opts);
+      const rl = getReplayLogMod();
+      processor._bufferReplayMeta = new Map();
+      processor._replayLog = rl ? rl.createReplayLogMap(processor._bufferReplayMeta) : new Map();
       processor._replayKeysById = new Map();
       processor._replayLogBytes = 0;
       processor._replayBindGroupBytes = 0;
@@ -1976,18 +2057,10 @@
       processor._hasExplicitReplayLogMaxBytes = opts.replayLogMaxBytes !== undefined;
       processor._hasExplicitReplayLogMaxBindGroups =
         opts.replayMaxBindGroups !== undefined || opts.replayLogMaxBindGroups !== undefined;
-      processor._replayLogMaxEntries = resolvePositiveIntOption(
-        opts.replayLogMaxEntries,
-        limits.maxEntries
-      );
-      processor._replayLogMaxBytes = resolvePositiveIntOption(
-        opts.replayLogMaxBytes,
-        limits.maxBytes
-      );
+      processor._replayLogMaxEntries = resolvePositiveIntOption(opts.replayLogMaxEntries, limits.maxEntries);
+      processor._replayLogMaxBytes = resolvePositiveIntOption(opts.replayLogMaxBytes, limits.maxBytes);
       processor._replayLogMaxBindGroups = resolvePositiveIntOption(
-        opts.replayMaxBindGroups !== undefined
-          ? opts.replayMaxBindGroups
-          : opts.replayLogMaxBindGroups,
+        opts.replayMaxBindGroups !== undefined ? opts.replayMaxBindGroups : opts.replayLogMaxBindGroups,
         limits.maxBindGroups
       );
       processor._replayBindGroupKeys = new Map();
@@ -2073,23 +2146,25 @@
         return;
       }
       if (opcode === OPCODES_LOCAL.DESTROY_RESOURCE) {
-        processor._forgetReplayResource(view.getUint32(payloadOffset, true));
+        processor._forgetReplayResource(readU32Local(view, payloadOffset));
         return;
       }
       const spec = REPLAY_CREATE_OPCODES.get(opcode);
       if (!spec) {
         return;
       }
-      const [kind, phase] = spec;
-      const id = view.getUint32(payloadOffset, true);
-      const key = `${kind}:${id}`;
+      const kind = spec[0];
+      const phase = spec[1];
+      const kindCode = spec[2];
+      const id = readU32Local(view, payloadOffset);
+      const key = makeReplayDepKey(kindCode, id);
       const previous = processor._replayLog.get(key);
       if (previous) {
         processor._replayLog.delete(key);
         const prevBytes = previous.payload.byteLength;
         processor._replayLogBytes = Math.max(0, processor._replayLogBytes - prevBytes);
         removeReplayIdIndex(processor, id, key);
-        if (kind === 'bindGroup') {
+        if (kindCode === REPLAY_KIND_BIND_GROUP) {
           unlinkReplayBindGroupDeps(processor, id);
           processor._replayBindGroupKeys.delete(id);
           if (processor._replayBindGroupTailId === id) {
@@ -2100,26 +2175,29 @@
             (processor._replayBindGroupBytes || 0) - prevBytes
           );
         } else if (
-          kind === 'buffer' ||
-          kind === 'texture' ||
-          kind === 'sampler' ||
-          kind === 'bindGroupLayout' ||
-          kind === 'renderPipeline' ||
-          kind === 'computePipeline'
+          kindCode === REPLAY_KIND_BUFFER ||
+          kindCode === REPLAY_KIND_TEXTURE ||
+          kindCode === REPLAY_KIND_SAMPLER ||
+          kindCode === REPLAY_KIND_BIND_GROUP_LAYOUT ||
+          kindCode === REPLAY_KIND_RENDER_PIPELINE ||
+          kindCode === REPLAY_KIND_COMPUTE_PIPELINE
         ) {
           // Re-creating a GPU resource invalidates the prior GPU object, so any recorded
           // bind groups referencing the superseded resource ID are dead and pruned cleanly.
           this.pruneReplayBindGroupsForResource(processor, id, kind);
         }
       }
-      if (kind === 'buffer') {
-        // A re-created buffer starts zero-filled; its old contents must not be replayed.
+      if (kindCode === REPLAY_KIND_BUFFER) {
+        // A re-created buffer starts zero-filled; its old contents & metadata must not be replayed.
+        if (processor._bufferReplayMeta) {
+          processor._bufferReplayMeta.delete(id);
+        }
         processor._dropShadowBuffer(id);
         if (processor._replayAsyncActive && !processor._replayingResources && processor._replayAsyncShadowIds) {
           processor._replayAsyncShadowIds.delete(id);
         }
       }
-      if (kind === 'bindGroup') {
+      if (kindCode === REPLAY_KIND_BIND_GROUP) {
         while (processor._replayBindGroupKeys.size >= processor._replayLogMaxBindGroups) {
           if (!processor._evictOldestReplayBindGroup()) {
             break;
@@ -2154,13 +2232,19 @@
       }
       const payload = new Uint8Array(
         view.buffer,
-        view.byteOffset + payloadOffset,
+        (view.byteOffset || 0) + payloadOffset,
         payloadBytes
       ).slice();
-      processor._replayLog.set(key, { kind, id, opcode, phase, payload, touched: false });
+      const entry = { kind, kindCode, key, id, opcode, phase, payload, touched: false };
+      processor._replayLog.set(key, entry);
       addReplayIdIndex(processor, id, key);
       processor._replayLogBytes += payloadBytes;
-      if (kind === 'bindGroup') {
+      if (kindCode === REPLAY_KIND_BUFFER) {
+        const rl = getReplayLogMod();
+        if (rl) {
+          rl.recordBufferReplayMeta(processor, id, view, payloadOffset, payloadBytes, entry);
+        }
+      } else if (kindCode === REPLAY_KIND_BIND_GROUP) {
         processor._replayBindGroupKeys.set(id, key);
         processor._replayBindGroupTailId = id;
         processor._replayBindGroupBytes = (processor._replayBindGroupBytes || 0) + payloadBytes;
@@ -2179,8 +2263,8 @@
       const limit = Math.min(view.byteLength, endOffset);
       let cursor = offset;
       while (cursor + 8 <= limit) {
-        const opcode = view.getUint16(cursor, true);
-        const payloadBytes = view.getUint32(cursor + 4, true);
+        const opcode = readU16Local(view, cursor);
+        const payloadBytes = readU32Local(view, cursor + 4);
         const payloadOffset = cursor + 8;
         if (payloadOffset + payloadBytes > limit) {
           break;
@@ -2191,66 +2275,19 @@
     }
 
     forgetReplayResource(processor, id) {
-      const idx = processor._replayKeysById;
-      if (idx) {
-        const stored = idx.get(id);
-        if (stored !== undefined) {
-          idx.delete(id);
-          if (typeof stored === 'string') {
-            const entry = processor._replayLog.get(stored);
-            if (entry) {
-              processor._replayLog.delete(stored);
-              const bytes = entry.payload.byteLength;
-              processor._replayLogBytes = Math.max(0, processor._replayLogBytes - bytes);
-              if (entry.kind === 'bindGroup') {
-                processor._replayBindGroupBytes = Math.max(
-                  0,
-                  (processor._replayBindGroupBytes || 0) - bytes
-                );
-              }
-            }
-            if (processor._replayAsyncActive && !processor._replayingResources) {
-              processor._replayAsyncDeltaKeys.delete(stored);
-            }
-          } else {
-            for (const key of stored) {
-              const entry = processor._replayLog.get(key);
-              if (entry) {
-                processor._replayLog.delete(key);
-                const bytes = entry.payload.byteLength;
-                processor._replayLogBytes = Math.max(0, processor._replayLogBytes - bytes);
-                if (entry.kind === 'bindGroup') {
-                  processor._replayBindGroupBytes = Math.max(
-                    0,
-                    (processor._replayBindGroupBytes || 0) - bytes
-                  );
-                }
-              }
-              if (processor._replayAsyncActive && !processor._replayingResources) {
-                processor._replayAsyncDeltaKeys.delete(key);
-              }
-            }
-          }
-        }
-      } else {
-        for (let i = 0; i < REPLAY_RESOURCE_KINDS.length; i += 1) {
-          const key = `${REPLAY_RESOURCE_KINDS[i]}:${id}`;
+      const rl = getReplayLogMod();
+      if (rl) {
+        rl.forgetReplayEntriesById(processor, id);
+      } else if (processor._replayLog) {
+        for (let kindCode = 1; kindCode <= REPLAY_RESOURCE_KINDS.length; kindCode += 1) {
+          const key = makeReplayDepKey(kindCode, id);
           const entry = processor._replayLog.get(key);
           if (entry) {
             processor._replayLog.delete(key);
-            const bytes = entry.payload.byteLength;
-            processor._replayLogBytes = Math.max(0, processor._replayLogBytes - bytes);
-            if (entry.kind === 'bindGroup') {
-              processor._replayBindGroupBytes = Math.max(
-                0,
-                (processor._replayBindGroupBytes || 0) - bytes
-              );
-            }
-          }
-          if (processor._replayAsyncActive && !processor._replayingResources) {
-            processor._replayAsyncDeltaKeys.delete(key);
+            processor._replayLogBytes = Math.max(0, processor._replayLogBytes - entry.payload.byteLength);
           }
         }
+        if (processor._bufferReplayMeta) processor._bufferReplayMeta.delete(id);
       }
       if (processor._replayBindGroupKeys.delete(id) && processor._replayBindGroupTailId === id) {
         processor._replayBindGroupTailId = undefined;
@@ -2271,74 +2308,9 @@
     }
 
     recordShadowBufferWrite(processor, view, payloadOffset, payloadBytes) {
-      if (
-        !processor._resourceReplayEnabled ||
-        !processor._shadowBufferReplayEnabled ||
-        processor._replayingResources ||
-        !processor.replayShadows ||
-        payloadBytes < 16
-      ) {
-        return;
-      }
-      const id = view.getUint32(payloadOffset, true);
-      const dstOffset = view.getUint32(payloadOffset + 4, true);
-      const dataLen = view.getUint32(payloadOffset + 8, true);
-      if (16 + dataLen > payloadBytes || dataLen === 0) {
-        return;
-      }
-      const created = processor._replayLog.get(`buffer:${id}`);
-      if (!created || created.payload.byteLength < 16) {
-        return;
-      }
-      const createView = new DataView(
-        created.payload.buffer,
-        created.payload.byteOffset,
-        created.payload.byteLength
-      );
-      const usage = createView.getUint32(4, true);
-      const byteSize = Number(createView.getBigUint64(8, true));
-      if (
-        (usage & BUFFER_USAGE_COPY_DST) === 0 ||
-        !Number.isSafeInteger(byteSize) ||
-        byteSize < 4 ||
-        byteSize > processor._shadowBufferMaxBytes ||
-        dstOffset >= byteSize
-      ) {
-        return;
-      }
-
-      const bytesBefore = processor._shadowBufferBytes;
-      const recorded =
-        typeof processor.replayShadows.recordWriteView === 'function'
-          ? processor.replayShadows.recordWriteView(
-              id,
-              dstOffset,
-              byteSize,
-              view.buffer,
-              view.byteOffset + payloadOffset + 16,
-              dataLen
-            )
-          : processor.replayShadows.recordWrite(
-              id,
-              dstOffset,
-              new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen),
-              byteSize
-            );
-
-      if (!recorded) {
-        return;
-      }
-      if (processor._replayAsyncActive && !processor._replayingResources) {
-        processor._replayAsyncShadowIds.add(id);
-      }
-
-      const deltaBytes = processor._shadowBufferBytes - bytesBefore;
-      if (
-        deltaBytes > 0 &&
-        processor.memoryPressure &&
-        typeof processor.memoryPressure.notifyAllocation === 'function'
-      ) {
-        processor.memoryPressure.notifyAllocation(deltaBytes);
+      const rl = getReplayLogMod();
+      if (rl) {
+        rl.recordShadowBufferWrite(processor, view, payloadOffset, payloadBytes);
       }
     }
 
@@ -2444,11 +2416,13 @@
     }
 
     hasAnyLiveReplayEntryForId(processor, id) {
+      const rl = getReplayLogMod();
+      if (rl) return rl.hasAnyLiveReplayEntryForId(processor, id);
       if (processor._replayKeysById) {
         return processor._replayKeysById.has(id);
       }
-      for (let i = 0; i < REPLAY_RESOURCE_KINDS.length; i += 1) {
-        if (processor._replayLog.has(`${REPLAY_RESOURCE_KINDS[i]}:${id}`)) {
+      for (let kindCode = 1; kindCode <= REPLAY_RESOURCE_KINDS.length; kindCode += 1) {
+        if (processor._replayLog.has(makeReplayDepKey(kindCode, id))) {
           return true;
         }
       }
@@ -2536,7 +2510,8 @@
                 break;
               }
               const entry = ordered[i];
-              if (processor._replayLog.get(`${entry.kind}:${entry.id}`) !== entry) {
+              const entryKey = entry.key !== undefined ? entry.key : `${entry.kind}:${entry.id}`;
+              if (processor._replayLog.get(entryKey) !== entry) {
                 continue;
               }
               if (!shadowWritesDone && entry.phase > 1) {
@@ -2631,7 +2606,8 @@
                   break;
                 }
                 const entry = deltaOrdered[i];
-                if (processor._replayLog.get(`${entry.kind}:${entry.id}`) !== entry) {
+                const entryKey = entry.key !== undefined ? entry.key : `${entry.kind}:${entry.id}`;
+                if (processor._replayLog.get(entryKey) !== entry) {
                   continue;
                 }
                 if (!deltaShadowDone && entry.phase > 1) {
@@ -3148,6 +3124,7 @@
     REPLAY_EXTENSION_OPCODES,
     MAX_DEVICE_RECOVERY_ATTEMPTS,
     DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS,
+    DEVICE_RECOVERY_RETRY_BASE_MS,
     DEVICE_LOST_ERROR_PATTERN,
     classifyGpuErrorType,
     normalizeValidationErrorType,

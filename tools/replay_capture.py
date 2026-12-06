@@ -174,6 +174,7 @@ def trim_trace(data, every, ids):
 _LOG_RX = re.compile(r"swapchain frame (\d+) \((\d+)x(\d+) (\S+)\): non-black (\d+)/(\d+) \(([\d.]+)%\), distinct (\d+)")
 _RESULT_RX = re.compile(r"RESULT:\s*replayed\s+(\d+)\s+frame\(s\)(?:,\s*(\d+)\s+validation error\(s\))?")
 _FRAME_MS_RX = re.compile(r"(?:present_ms|frame_ms|dt_ms)\s*[=:]\s*([\d.]+)", re.IGNORECASE)
+FRAME_GRAPH_TRACE_PREFIX = "[frame_graph_trace] "
 
 
 AUTO_TRIM_MAX_BYTES = 1536 * 1048576  # Chrome fails to fetch() traces much beyond ~2 GB
@@ -249,6 +250,133 @@ def sanitize_json_value(value):
     if isinstance(value, (list, tuple)):
         return [sanitize_json_value(v) for v in value]
     return value
+
+
+def extract_console_line_from_cdp_event(msg):
+    """Extract a plain console text line from a CDP Runtime.consoleAPICalled / Log.entryAdded event."""
+    if not isinstance(msg, dict):
+        return None
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "Runtime.consoleAPICalled":
+        parts = []
+        for arg in params.get("args") or ():
+            if not isinstance(arg, dict):
+                continue
+            if "value" in arg and arg["value"] is not None:
+                parts.append(str(arg["value"]))
+            elif arg.get("description"):
+                parts.append(str(arg["description"]))
+        return " ".join(parts) if parts else None
+    if method == "Log.entryAdded":
+        entry = params.get("entry") or {}
+        text = entry.get("text")
+        return str(text) if text else None
+    return None
+
+
+def parse_frame_graph_trace_lines(lines_or_text):
+    """Parse sanitized `[frame_graph_trace] {...}` JSON records from console/log lines.
+
+    Returns `None` when none are found, a single dict when one unique record is found,
+    or a list of dicts when multiple unique records are found.
+    """
+    if lines_or_text is None:
+        return None
+    raw_lines = lines_or_text.splitlines() if isinstance(lines_or_text, str) else lines_or_text
+    records = []
+    for raw_line in raw_lines:
+        line = str(raw_line)
+        idx = line.find(FRAME_GRAPH_TRACE_PREFIX)
+        if idx < 0:
+            continue
+        payload = line[idx + len(FRAME_GRAPH_TRACE_PREFIX):].strip()
+        if not payload:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            clean = sanitize_json_value(parsed)
+            if clean not in records:
+                records.append(clean)
+    if not records:
+        return None
+    return records[0] if len(records) == 1 else records
+
+
+def write_frame_graph_trace(out_prefix, trace_data):
+    """Write captured `[frame_graph_trace]` JSON to `<out_prefix>.frame_graph_trace.json`."""
+    if trace_data is None:
+        return None
+    out_path = Path(f"{out_prefix}.frame_graph_trace.json")
+    out_path.write_text(json.dumps(sanitize_json_value(trace_data), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out_path
+
+
+def _format_first_zero_pass_hashes(first_zero_passes):
+    entries = []
+    for item in first_zero_passes or ():
+        if not isinstance(item, dict):
+            continue
+        pass_idx = item.get("passIndex")
+        prefix = f"pass#{pass_idx}:" if isinstance(pass_idx, int) else ""
+        parts = []
+        for label, key in (("vs", "vsHash"), ("fs", "fsHash"), ("cs", "csHash")):
+            val = item.get(key)
+            if val:
+                parts.append(f"{label}={val}")
+        entries.append(f"{prefix}{','.join(parts) if parts else 'no-hash'}")
+    return entries
+
+
+def format_frame_graph_trace_summary(trace_data):
+    """Format a concise human-readable summary of captured `[frame_graph_trace]` JSON report(s)."""
+    if not trace_data:
+        return ""
+    reports = trace_data if isinstance(trace_data, list) else [trace_data]
+    lines = []
+    for rep in reports:
+        if not isinstance(rep, dict):
+            continue
+        passes = rep.get("passes")
+        total_passes = rep.get("passCount")
+        if not isinstance(total_passes, int):
+            total_passes = len(passes) if isinstance(passes, list) else 0
+        swapchain_chain = rep.get("swapchainChain")
+        chain_len = len(swapchain_chain) if isinstance(swapchain_chain, list) else 0
+        non_zero = rep.get("nonZeroProducers")
+        non_zero_count = len(non_zero) if isinstance(non_zero, list) else 0
+        first_zero = rep.get("firstZeroOutputPasses")
+        first_zero_list = first_zero if isinstance(first_zero, list) else []
+        hash_entries = _format_first_zero_pass_hashes(first_zero_list)
+        frame_idx = rep.get("frameIndex")
+        present_cnt = rep.get("presentCount")
+        frame_part = f"frame={frame_idx} " if isinstance(frame_idx, int) else ""
+        present_part = f"present={present_cnt} " if isinstance(present_cnt, int) else ""
+        lines.append(
+            f"FRAME_GRAPH_TRACE: {frame_part}{present_part}"
+            f"passes={total_passes} swapchain_chain={chain_len} "
+            f"non_zero_producers={non_zero_count} "
+            f"first_zero_output_passes={len(first_zero_list)} "
+            f"hashes=[{'; '.join(hash_entries)}]"
+        )
+    return "\n".join(lines)
+
+
+def build_replay_url(port, *, trace, pack, last_frame, thumbat, canvas="", frame_graph_trace=None):
+    """Build the local replay.html URL with query parameters."""
+    if frame_graph_trace is not None:
+        if isinstance(frame_graph_trace, bool) or not isinstance(frame_graph_trace, int) or frame_graph_trace <= 0:
+            raise ValueError(f"--frame-graph-trace must be a positive integer, got {frame_graph_trace!r}")
+    url = (
+        f"http://127.0.0.1:{port}/replay.html?trace={trace}&pack={pack}"
+        f"&frames={last_frame}&thumbat={','.join(map(str, thumbat))}&canvas={canvas}"
+    )
+    if frame_graph_trace is not None:
+        url += f"&frameGraphTrace={frame_graph_trace}"
+    return url
 
 
 def decode_data_url_png(data_url):
@@ -558,6 +686,7 @@ def build_replay_summary(
     trim_info=None,
     error=None,
     use_pillow=True,
+    frame_graph_trace=None,
 ):
     """Build a strictly sanitized JSON-serializable summary (zero host paths)."""
     result = parse_replay_result(log_text)
@@ -597,6 +726,8 @@ def build_replay_summary(
         "trim": trim_info,
         "error": sanitize_text(error) if error else None,
     }
+    if frame_graph_trace is not None:
+        summary["frame_graph_trace"] = frame_graph_trace
     return sanitize_json_value(summary)
 
 
@@ -636,6 +767,7 @@ class Cdp:
         while b"\r\n\r\n" not in buf:
             buf += self.sock.recv(1)
         self.next_id = 0
+        self.console_lines = []
 
     def _recv(self, n):
         buf = b""
@@ -675,6 +807,9 @@ class Cdp:
             msg = json.loads(self._read_message())
             if msg.get("id") == self.next_id:
                 return msg.get("result", {})
+            line = extract_console_line_from_cdp_event(msg)
+            if line is not None:
+                self.console_lines.append(line)
 
     def evaluate(self, expr):
         return self.call("Runtime.evaluate", expression=expr, returnByValue=True).get("result", {}).get("value")
@@ -703,6 +838,17 @@ def build_parser():
                    help="Rec.709 luminance threshold (0..255) above which a pixel counts as non-black (default 0.0)")
     p.add_argument("--json", action="store_true",
                    help="emit strictly sanitized JSON summary (zero host paths) to stdout")
+    p.add_argument(
+        "--frame-graph-trace",
+        nargs="?",
+        const=1,
+        type=int,
+        default=None,
+        metavar="N",
+        help="opt-in 1-frame backwards swapchain tracer (?frameGraphTrace=N, web/workers/frame_graph_tracer.js): "
+             "1 triggers default (360 s or present #4000); N >= 2 triggers on present #N; "
+             "saves <out>.frame_graph_trace.json (#2419)",
+    )
     return p
 
 
@@ -713,6 +859,8 @@ def main(argv=None):
         raise SystemExit("no Chrome found: pass --chrome or set $PLAYGTA6_CHROME")
     if args.luma_threshold < 0.0:
         raise ValueError(f"--luma-threshold must be >= 0, got {args.luma_threshold}")
+    if args.frame_graph_trace is not None and args.frame_graph_trace <= 0:
+        raise ValueError(f"--frame-graph-trace must be a positive integer, got {args.frame_graph_trace}")
     replay_dir = Path(args.replay_dir).resolve()
     trace = args.trace
     trim_info = None
@@ -737,6 +885,8 @@ def main(argv=None):
         if not args.json:
             print(f"trimmed textures {ids}: frames {frames}, dropped {dropped // 1048576} MiB, kept {len(data) // 1048576} MiB")
     last = args.frames if args.frames is not None else (max(args.thumbat) if args.thumbat else 0)
+    if args.frames is None and args.frame_graph_trace is not None and args.frame_graph_trace >= 2:
+        last = max(last, args.frame_graph_trace - 1)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(args.web_root, str(replay_dir)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port, profile = free_port(), tempfile.mkdtemp(prefix="replay-chrome-")
@@ -777,8 +927,15 @@ def main(argv=None):
         cdp = Cdp(target["webSocketDebuggerUrl"])
         cdp.call("Runtime.enable")
         cdp.call("Page.enable")
-        url = (f"http://127.0.0.1:{server.server_address[1]}/replay.html?trace={trace}&pack={args.pack}"
-               f"&frames={last}&thumbat={','.join(map(str, args.thumbat))}&canvas={args.canvas}")
+        url = build_replay_url(
+            server.server_address[1],
+            trace=trace,
+            pack=args.pack,
+            last_frame=last,
+            thumbat=args.thumbat,
+            canvas=args.canvas,
+            frame_graph_trace=args.frame_graph_trace,
+        )
         t_start = time.monotonic()
         cdp.call("Page.navigate", url=url)
         text = ""
@@ -798,6 +955,12 @@ def main(argv=None):
             decoded_thumbs[name] = png_bytes
             Path(f"{args.out}-{name}.png").write_bytes(png_bytes)
         Path(args.out + ".log.txt").write_text(text, encoding="utf-8")
+        frame_graph_trace = None
+        console_lines = getattr(cdp, "console_lines", ())
+        if args.frame_graph_trace is not None or console_lines or FRAME_GRAPH_TRACE_PREFIX in text:
+            frame_graph_trace = parse_frame_graph_trace_lines((*console_lines, *text.splitlines()))
+            if frame_graph_trace is not None:
+                write_frame_graph_trace(args.out, frame_graph_trace)
         summary = build_replay_summary(
             trace_name=trace,
             pack_name=args.pack,
@@ -808,6 +971,7 @@ def main(argv=None):
             verify_non_black=args.verify_non_black,
             luma_threshold=args.luma_threshold,
             trim_info=trim_info,
+            frame_graph_trace=frame_graph_trace,
         )
         if args.json:
             print(json.dumps(summary, indent=2, sort_keys=True))
@@ -822,6 +986,10 @@ def main(argv=None):
                 print(f"VERIFY_NON_BLACK: non_black_frames={summary['non_black_frames']} "
                       f"black_frames={summary['black_frames']} max_luma={summary['max_luma']:.3f} "
                       f"all_black_regression={summary['all_black_regression']}")
+            if frame_graph_trace is not None:
+                print(format_frame_graph_trace_summary(frame_graph_trace))
+            elif args.frame_graph_trace is not None:
+                print(f"FRAME_GRAPH_TRACE: no trace captured (requested present #{args.frame_graph_trace})")
         return 0 if summary["ok"] else 1
     finally:
         if cdp is not None and getattr(cdp, "sock", None) is not None:

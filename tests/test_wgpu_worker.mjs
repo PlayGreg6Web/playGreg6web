@@ -1026,7 +1026,7 @@ test('W92 selectSupportedAdapterFeatures picks only supported optional features 
     'texture-formats-tier2',
     'float32-blendable',
     'dual-source-blending',
-    'depth-clip-control',
+    'depth-clip-control', 'indirect-first-instance',
   ]);
   assert.equal(globalThis.PlayGta6Wgpu.OPTIONAL_ADAPTER_FEATURES, OPTIONAL_ADAPTER_FEATURES);
   assert.equal(
@@ -1062,7 +1062,7 @@ test('W92 selectSupportedAdapterFeatures picks only supported optional features 
   assert.deepEqual(selectSupportedAdapterFeatures(partialAdapter), [
     'texture-compression-bc',
     'depth32float-stencil8',
-    'rg11b10ufloat-renderable',
+    'rg11b10ufloat-renderable', 'indirect-first-instance',
   ]);
 
   const fullAdapter = {
