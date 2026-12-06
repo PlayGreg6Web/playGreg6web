@@ -91,7 +91,7 @@ void build_plan(std::span<const ro_pack::ResolvedEntry> entries,
         ++plan->direct_entries;
         plan->direct_bytes += words * 4ull;
         plan->view_bytes += view_words * 4ull;
-        plan->max_view_bytes = std::max(plan->max_view_bytes, view_words * 4ull);
+        plan->max_view_bytes = std::max<uint64_t>(plan->max_view_bytes, view_words * 4ull);
         if (view_words * 4ull > ro_pack::kDefaultMaxEntryBytes) {
             ++plan->over_default_entries;
             plan->over_default_bytes += view_words * 4ull;
