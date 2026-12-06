@@ -5183,11 +5183,14 @@ static void record_present() {
     namespace d3d = gpu::d3d12_guest;
     const uint64_t draws = d3d::work_total(d3d::Work::DrawsIssued);
     const uint64_t resources = d3d::work_total(d3d::Work::ResourcesCreated);
-    // The interval the previous present asked for (its wait is what this gap contains).
-    const gpu::PresentPacer::Stats ps = gpu::present_pacer().stats();
-    const uint32_t gap = ps.presents == 0 || ps.last_interval == 0
-                             ? 0u
-                             : gpu::PresentPacer::title_gap_vblanks(ps.last_interval, gpu::present_pacer().honor_interval());
+    // The interval the previous present asked for (0 when pacing is off, avoiding mutex lock).
+    uint32_t gap = 0u;
+    if (gpu::present_pacer().enabled()) {
+        const gpu::PresentPacer::Stats ps = gpu::present_pacer().stats();
+        if (ps.presents != 0 && ps.last_interval != 0) {
+            gap = gpu::PresentPacer::title_gap_vblanks(ps.last_interval, gpu::present_pacer().honor_interval());
+        }
+    }
     const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now().time_since_epoch()).count();
     // frame_breakdown: the present thread's cumulative clocks (sampled before the lock).

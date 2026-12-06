@@ -13,6 +13,7 @@
 
 #include "abi/playgta6_abi.h"
 #include "gpu/cmd_encoder.h"
+#include "guest/boot.h"
 #include "os/os_shim.h"
 #include "os/win32_compat.h"
 #include "wasm_boot.h"
@@ -80,6 +81,9 @@ int main(int argc, char** argv) {
             boot_config.bcpack_tables_path = argv[i] + sizeof(kBcpackTablesFlag) - 1;
         } else if (arg == kNoBcpackTablesFlag) {
             boot_config.bcpack_tables_path.clear();
+        } else if (bool pacing_val = false;
+                   playgta6::guest::parse_present_pacing_arg(arg, pacing_val)) {
+            boot_config.present_pacing_override = pacing_val ? 1 : 0;
         }
     }
     const playgta6::boot::WasmBootResult result = playgta6::boot::run_wasm_guest_boot(boot_config);
