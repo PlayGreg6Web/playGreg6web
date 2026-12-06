@@ -24,7 +24,37 @@
       TEXTURE_USAGE,
       isNeverStorageFormat,
       normalizeGuestBufferUsage,
+      srgbStorageViewPolicy,
     } = deps;
+
+    const _normOptsScratch = {
+      processor: null,
+      device: null,
+      promote1DTo2D: true,
+      isNeverStorageFormat,
+    };
+
+    function getSrgbPolicy() {
+      return (
+        srgbStorageViewPolicy || (root && root.PlayGta6SrgbStorageViewPolicy) || null
+      );
+    }
+
+    function bumpEpochTracked(processor) {
+      if (!processor || typeof processor !== 'object') {
+        return 0;
+      }
+      const policy = getSrgbPolicy();
+      if (policy && typeof policy.bumpResourceMutationEpochTracked === 'function') {
+        return policy.bumpResourceMutationEpochTracked(processor);
+      }
+      if (processor._resourceMutationEpochTracked !== false) {
+        processor._resourceMutationEpochTracked = true;
+      }
+      const next = ((processor._resourceMutationEpoch | 0) + 1) >>> 0;
+      processor._resourceMutationEpoch = next;
+      return next;
+    }
 
     /**
      * Stage a `WriteTexture` into a temporary COPY_SRC GPUBuffer and enqueue `copyBufferToTexture`
@@ -376,6 +406,7 @@
           label: `buffer:${id}`,
         });
       }
+      bumpEpochTracked(processor);
     };
 
     function queueSupportsWriteBufferRange(queue) {
@@ -534,86 +565,21 @@
       if (!descriptor || typeof descriptor !== 'object') {
         return descriptor;
       }
-      const rawDimension = descriptor.dimension || '2d';
-      const is1D = rawDimension === '1d';
-      const is3D = rawDimension === '3d';
-      const clamp3DSampleCount =
-        is3D && typeof descriptor.sampleCount === 'number' && descriptor.sampleCount > 1;
-      const rawUsage = typeof descriptor.usage === 'number' ? descriptor.usage >>> 0 : 0;
-      const ensureCopySrc = (rawUsage & TEXTURE_USAGE.COPY_SRC) === 0;
-      const hasStorageBinding = (rawUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
-      const rawFormat = typeof descriptor.format === 'string' ? descriptor.format : '';
-      const stripStorageForFormat = hasStorageBinding && isNeverStorageFormat(rawFormat);
-      const rawViewFormats = Array.isArray(descriptor.viewFormats) ? descriptor.viewFormats : null;
-      let hasIncompatibleSrgbViewFormat = false;
-      if (hasStorageBinding && !stripStorageForFormat && rawViewFormats !== null) {
-        for (let i = 0; i < rawViewFormats.length; i += 1) {
-          const vf = rawViewFormats[i];
-          if (typeof vf === 'string' && vf.endsWith('-srgb')) {
-            hasIncompatibleSrgbViewFormat = true;
-            break;
-          }
+      const policy = getSrgbPolicy();
+      if (policy && typeof policy.normalizeTextureDescriptorWithSrgbPolicy === 'function') {
+        _normOptsScratch.processor = processor || null;
+        _normOptsScratch.device = processor && processor.device ? processor.device : null;
+        _normOptsScratch.promote1DTo2D = !processor || processor._promote1DTo2D !== false;
+        let normalized;
+        try {
+          normalized = policy.normalizeTextureDescriptorWithSrgbPolicy(descriptor, _normOptsScratch);
+        } finally {
+          _normOptsScratch.processor = null;
+          _normOptsScratch.device = null;
         }
+        return normalized ? normalized.descriptor : descriptor;
       }
-      if (
-        !is1D &&
-        !clamp3DSampleCount &&
-        !ensureCopySrc &&
-        !stripStorageForFormat &&
-        !hasIncompatibleSrgbViewFormat
-      ) {
-        return descriptor;
-      }
-      const out = { ...descriptor };
-      if (is1D) {
-        const size = descriptor.size;
-        let width = 1;
-        if (Array.isArray(size)) {
-          width = Math.max(1, Math.floor(Number(size[0]) || 1));
-        } else if (size && typeof size === 'object') {
-          width = Math.max(1, Math.floor(Number(size.width) || 1));
-        }
-        if (processor._promote1DTo2D !== false) {
-          processor._promoted1DTo2DCount += 1;
-          out.dimension = '2d';
-        } else {
-          out.dimension = '1d';
-        }
-        out.size = {
-          width,
-          height: 1,
-          depthOrArrayLayers: 1,
-        };
-        out.mipLevelCount = 1;
-      } else if (clamp3DSampleCount) {
-        out.sampleCount = 1;
-      }
-      if (stripStorageForFormat) {
-        let sanitizedUsage = rawUsage & ~TEXTURE_USAGE.STORAGE_BINDING;
-        if (sanitizedUsage === 0) {
-          sanitizedUsage = TEXTURE_USAGE.TEXTURE_BINDING;
-        }
-        out.usage = sanitizedUsage | TEXTURE_USAGE.COPY_SRC;
-      } else {
-        if (ensureCopySrc) {
-          out.usage = rawUsage | TEXTURE_USAGE.COPY_SRC;
-        }
-        if (hasIncompatibleSrgbViewFormat) {
-          const filtered = [];
-          for (let i = 0; i < rawViewFormats.length; i += 1) {
-            const vf = rawViewFormats[i];
-            if (typeof vf !== 'string' || !vf.endsWith('-srgb')) {
-              filtered.push(vf);
-            }
-          }
-          if (filtered.length > 0) {
-            out.viewFormats = filtered;
-          } else {
-            delete out.viewFormats;
-          }
-        }
-      }
-      return out;
+      return descriptor;
     };
 
     TargetProto.createSafeTextureView = function createSafeTextureView(processor, texture, viewDescriptor = null, textureId = null) {
@@ -738,12 +704,14 @@
           : 0);
 
       let rewrittenFormat = null;
+      let rewrittenUsage = undefined;
       let rewrittenDimension = null;
       let rewrittenAspect = null;
       let rewrittenBaseLayer = undefined;
       let rewrittenLayerCount = undefined;
       let dropLayerCount = false;
       let rewrittenMipCount = undefined;
+      let srgbPolicyResult = null;
 
       const reqUsage = typeof viewDescriptor.usage === 'number' ? viewDescriptor.usage >>> 0 : 0;
       const viewRequestsStorage = (reqUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
@@ -813,48 +781,35 @@
         }
       }
 
-      // 3. sRGB view format safety for STORAGE_BINDING textures or missing viewFormats.
+      // 3. sRGB view format policy for STORAGE_BINDING textures (Wave 3 / R5 Bug 2):
+      //    Preserve *-srgb RTV/SRV views via GPUTextureViewDescriptor.usage excluding
+      //    STORAGE_BINDING when supported, while keeping UAV storage views linear and
+      //    falling back cleanly to linear if viewFormats omit *-srgb or device rejects it.
       const reqFormat = viewDescriptor.format;
+      const srgbPolicyMod = getSrgbPolicy();
       if (typeof reqFormat === 'string' && reqFormat.endsWith('-srgb')) {
-        const linearSibling = Object.prototype.hasOwnProperty.call(TEXTURE_SRGB_TO_LINEAR, reqFormat)
-          ? TEXTURE_SRGB_TO_LINEAR[reqFormat]
-          : null;
-        if (linearSibling) {
-          const hasStorageBinding =
-            viewRequestsStorage ||
-            (typeof texture.usage === 'number' &&
-              (texture.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
-            (meta !== null &&
-              typeof meta.usage === 'number' &&
-              (meta.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
-            (rsMeta !== null &&
-              typeof rsMeta.usage === 'number' &&
-              (rsMeta.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
-            (texDesc !== null &&
-              typeof texDesc.usage === 'number' &&
-              (texDesc.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0);
-
-          let missingSrgbViewFormat = false;
-          if (!hasStorageBinding) {
-            if (texFormat && !texFormat.endsWith('-srgb')) {
-              if (Array.isArray(texture.viewFormats)) {
-                missingSrgbViewFormat = !texture.viewFormats.includes(reqFormat);
-              } else if (texDesc && Array.isArray(texDesc.viewFormats)) {
-                missingSrgbViewFormat = !texDesc.viewFormats.includes(reqFormat);
-              } else if (rsMeta && 'viewFormats' in rsMeta) {
-                missingSrgbViewFormat = !(
-                  Array.isArray(rsMeta.viewFormats) && rsMeta.viewFormats.includes(reqFormat)
-                );
-              } else if (meta && 'viewFormats' in meta) {
-                missingSrgbViewFormat = !(
-                  Array.isArray(meta.viewFormats) && meta.viewFormats.includes(reqFormat)
-                );
-              } else if (texDesc && typeof texDesc.format === 'string' && !Array.isArray(texDesc.viewFormats)) {
-                missingSrgbViewFormat = true;
-              }
-            }
+        if (srgbPolicyMod && typeof srgbPolicyMod.resolveSrgbStorageViewPolicy === 'function') {
+          srgbPolicyResult = srgbPolicyMod.resolveSrgbStorageViewPolicy(
+            processor && processor.device ? processor.device : null,
+            texture,
+            viewDescriptor,
+            meta,
+            rsMeta,
+            texDesc,
+            texFormat,
+            viewRequestsStorage
+          );
+          if (srgbPolicyResult.rewrittenFormat !== null) {
+            rewrittenFormat = srgbPolicyResult.rewrittenFormat;
           }
-          if (hasStorageBinding || missingSrgbViewFormat) {
+          if (srgbPolicyResult.rewrittenUsage !== undefined) {
+            rewrittenUsage = srgbPolicyResult.rewrittenUsage;
+          }
+        } else {
+          const linearSibling = Object.prototype.hasOwnProperty.call(TEXTURE_SRGB_TO_LINEAR, reqFormat)
+            ? TEXTURE_SRGB_TO_LINEAR[reqFormat]
+            : null;
+          if (linearSibling) {
             rewrittenFormat = linearSibling;
           }
         }
@@ -894,6 +849,7 @@
 
       const needsRewrite =
         rewrittenFormat !== null ||
+        rewrittenUsage !== undefined ||
         rewrittenDimension !== null ||
         rewrittenAspect !== null ||
         rewrittenBaseLayer !== undefined ||
@@ -912,8 +868,8 @@
         : rewrittenLayerCount !== undefined
           ? rewrittenLayerCount
           : (viewDescriptor.arrayLayerCount ?? '');
-      const effUsage = viewDescriptor.usage ?? '';
-      const cacheKey = `${effFormat}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
+      const effUsage = rewrittenUsage !== undefined ? rewrittenUsage : (viewDescriptor.usage ?? '');
+      let cacheKey = `${effFormat}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
 
       let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
       if (perTex) {
@@ -934,12 +890,11 @@
       processor._textureViewCacheMisses += 1;
       let createdView;
       let effectiveViewDesc = viewDescriptor;
-      if (!needsRewrite) {
-        createdView = texture.createView(viewDescriptor);
-      } else {
+      if (needsRewrite) {
         const safeDesc = { ...viewDescriptor };
         if (rewrittenDimension !== null) safeDesc.dimension = rewrittenDimension;
         if (rewrittenFormat !== null) safeDesc.format = rewrittenFormat;
+        if (rewrittenUsage !== undefined) safeDesc.usage = rewrittenUsage;
         if (rewrittenAspect !== null) safeDesc.aspect = rewrittenAspect;
         if (rewrittenBaseLayer !== undefined) safeDesc.baseArrayLayer = rewrittenBaseLayer;
         if (dropLayerCount) {
@@ -949,7 +904,29 @@
         }
         if (rewrittenMipCount !== undefined) safeDesc.mipLevelCount = rewrittenMipCount;
         effectiveViewDesc = safeDesc;
-        createdView = texture.createView(safeDesc);
+      }
+      if (
+        srgbPolicyResult &&
+        srgbPolicyResult.canFallbackToLinear &&
+        srgbPolicyMod &&
+        typeof srgbPolicyMod.createTextureViewWithSrgbFallback === 'function'
+      ) {
+        const viewRes = srgbPolicyMod.createTextureViewWithSrgbFallback(
+          processor,
+          texture,
+          viewDescriptor,
+          effectiveViewDesc,
+          srgbPolicyResult
+        );
+        createdView = viewRes.view;
+        effectiveViewDesc = viewRes.effectiveViewDesc;
+        if (viewRes.fellBackToLinear) {
+          const fbFmt = effectiveViewDesc.format ?? '';
+          const fbUsage = effectiveViewDesc.usage ?? '';
+          cacheKey = `${fbFmt}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${fbUsage}`;
+        }
+      } else {
+        createdView = texture.createView(effectiveViewDesc);
       }
       if (createdView && typeof createdView === 'object') {
         try {
@@ -1017,7 +994,18 @@
       const promotedFrom1D = Boolean(was1D && effectiveDescriptor.dimension === '2d');
 
       processor._destroyTextureIfPresent(id);
-      const texture = processor.device.createTexture(effectiveDescriptor);
+      const srgbPolicy = getSrgbPolicy();
+      let texture;
+      if (srgbPolicy && typeof srgbPolicy.createTextureWithSrgbStorageFallback === 'function') {
+        const created = srgbPolicy.createTextureWithSrgbStorageFallback(
+          processor.device,
+          effectiveDescriptor
+        );
+        texture = created.texture;
+        effectiveDescriptor = created.descriptor;
+      } else {
+        texture = processor.device.createTexture(effectiveDescriptor);
+      }
       if (texture && processor._textureViewCache) {
         processor._textureViewCache.delete(texture);
       }
@@ -1068,6 +1056,7 @@
         }
       }
       this.maybeReclaimStallTimeVram(processor);
+      bumpEpochTracked(processor);
     };
 
     TargetProto.recordTextureByteAccounting = function recordTextureByteAccounting(processor, id, texture, meta) {
@@ -1312,6 +1301,7 @@
         });
       }
       this.maybeReclaimStallTimeVram(processor);
+      bumpEpochTracked(processor);
     };
 
     TargetProto.handleCreateTexture = function handleCreateTexture(processor, view, payloadOffset) {

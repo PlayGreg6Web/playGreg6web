@@ -647,91 +647,38 @@
 
   /**
    * Normalize a WebGPU texture descriptor (1D->2D promotion, COPY_SRC guarantee, 3D sampleCount
-   * sanitization, and non-storage format STORAGE_BINDING sanitization) without requiring a
+   * sanitization, non-storage format STORAGE_BINDING sanitization, and device-aware sRGB
+   * viewFormats preservation on STORAGE_BINDING textures) without requiring a
    * WgpuCommandProcessor instance.
    */
   function normalizeTextureDescriptorStandalone(descriptor, opts = null) {
-    if (!descriptor || typeof descriptor !== 'object') {
-      return { descriptor, promoted1DTo2D: false };
+    const policy =
+      _srgbStorageViewPolicyMod || (root && root.PlayGta6SrgbStorageViewPolicy) || null;
+    if (policy && typeof policy.normalizeTextureDescriptorWithSrgbPolicy === 'function') {
+      const mergedOpts =
+        opts && typeof opts === 'object'
+          ? { ...opts, isNeverStorageFormat }
+          : { isNeverStorageFormat };
+      return policy.normalizeTextureDescriptorWithSrgbPolicy(descriptor, mergedOpts);
     }
-    const promote1DTo2D = !opts || opts.promote1DTo2D !== false;
-    const rawDimension = descriptor.dimension || '2d';
-    const is1D = rawDimension === '1d';
-    const is3D = rawDimension === '3d';
-    const clamp3DSampleCount =
-      is3D && typeof descriptor.sampleCount === 'number' && descriptor.sampleCount > 1;
-    const rawUsage = typeof descriptor.usage === 'number' ? descriptor.usage >>> 0 : 0;
-    const ensureCopySrc = (rawUsage & TEXTURE_USAGE.COPY_SRC) === 0;
-    const hasStorageBinding = (rawUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
-    const rawFormat = typeof descriptor.format === 'string' ? descriptor.format : '';
-    const stripStorageForFormat = hasStorageBinding && isNeverStorageFormat(rawFormat);
-    const rawViewFormats = Array.isArray(descriptor.viewFormats) ? descriptor.viewFormats : null;
-    let hasIncompatibleSrgbViewFormat = false;
-    if (hasStorageBinding && !stripStorageForFormat && rawViewFormats !== null) {
-      for (let i = 0; i < rawViewFormats.length; i += 1) {
-        const vf = rawViewFormats[i];
-        if (typeof vf === 'string' && vf.endsWith('-srgb')) {
-          hasIncompatibleSrgbViewFormat = true;
-          break;
-        }
-      }
+    return { descriptor, promoted1DTo2D: false };
+  }
+
+  function _bumpResourceEpochTracked(processor) {
+    if (!processor || typeof processor !== 'object') {
+      return 0;
     }
-    if (
-      !is1D &&
-      !clamp3DSampleCount &&
-      !ensureCopySrc &&
-      !stripStorageForFormat &&
-      !hasIncompatibleSrgbViewFormat
-    ) {
-      return { descriptor, promoted1DTo2D: false };
+    const policy =
+      _srgbStorageViewPolicyMod || (root && root.PlayGta6SrgbStorageViewPolicy) || null;
+    if (policy && typeof policy.bumpResourceMutationEpochTracked === 'function') {
+      return policy.bumpResourceMutationEpochTracked(processor);
     }
-    const out = { ...descriptor };
-    let promoted = false;
-    if (is1D) {
-      const size = descriptor.size;
-      let width = 1;
-      if (Array.isArray(size)) {
-        width = Math.max(1, Math.floor(Number(size[0]) || 1));
-      } else if (size && typeof size === 'object') {
-        width = Math.max(1, Math.floor(Number(size.width) || 1));
-      }
-      if (promote1DTo2D) {
-        promoted = true;
-        out.dimension = '2d';
-      } else {
-        out.dimension = '1d';
-      }
-      out.size = { width, height: 1, depthOrArrayLayers: 1 };
-      out.mipLevelCount = 1;
-    } else if (clamp3DSampleCount) {
-      out.sampleCount = 1;
+    if (processor._resourceMutationEpochTracked !== false) {
+      processor._resourceMutationEpochTracked = true;
     }
-    if (stripStorageForFormat) {
-      let sanitizedUsage = rawUsage & ~TEXTURE_USAGE.STORAGE_BINDING;
-      if (sanitizedUsage === 0) {
-        sanitizedUsage = TEXTURE_USAGE.TEXTURE_BINDING;
-      }
-      out.usage = sanitizedUsage | TEXTURE_USAGE.COPY_SRC;
-    } else {
-      if (ensureCopySrc) {
-        out.usage = rawUsage | TEXTURE_USAGE.COPY_SRC;
-      }
-      if (hasIncompatibleSrgbViewFormat) {
-        const filtered = [];
-        for (let i = 0; i < rawViewFormats.length; i += 1) {
-          const vf = rawViewFormats[i];
-          if (typeof vf !== 'string' || !vf.endsWith('-srgb')) {
-            filtered.push(vf);
-          }
-        }
-        if (filtered.length > 0) {
-          out.viewFormats = filtered;
-        } else {
-          delete out.viewFormats;
-        }
-      }
-    }
-    return { descriptor: out, promoted1DTo2D: promoted };
+    const next = ((processor._resourceMutationEpoch | 0) + 1) >>> 0;
+    processor._resourceMutationEpoch = next;
+    return next;
   }
 
   /**
@@ -992,6 +939,14 @@
       this._bindGroupMetaRefs = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._bindGroupMetaOwnedDeps = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._destroyed = false;
+      if (
+        opts.processor &&
+        typeof opts.processor === 'object' &&
+        _srgbStorageViewPolicyMod &&
+        typeof _srgbStorageViewPolicyMod.initResourceMutationEpochTracking === 'function'
+      ) {
+        _srgbStorageViewPolicyMod.initResourceMutationEpochTracking(opts.processor);
+      }
     }
 
     get isDestroyed() {
@@ -1221,6 +1176,12 @@
         if (Array.isArray(processor._rangedShaderCompileQueue)) {
           this.clearRangedShaderCompileQueue(processor);
         }
+        if (
+          processor._resourceMutationEpochTracked === true ||
+          typeof processor._resourceMutationEpoch === 'number'
+        ) {
+          _bumpResourceEpochTracked(processor);
+        }
       } else {
         this._bindGroupMetaRefs = typeof WeakMap === 'function' ? new WeakMap() : null;
         this._bindGroupMetaOwnedDeps = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -1404,6 +1365,7 @@
         }
         processor.buffers.delete(id);
         processor._bufferMeta.delete(id);
+        _bumpResourceEpochTracked(processor);
         return true;
       }
       return false;
@@ -1508,6 +1470,9 @@
         processor._textureTwins.destroyTexture(id);
       }
       this._cleanupOptionalTextureTwins(processor, id);
+      if (destroyedAny || existingView) {
+        _bumpResourceEpochTracked(processor);
+      }
       if (destroyedAny) {
         this.maybeReclaimStallTimeVram(processor);
       }
@@ -1595,6 +1560,8 @@
       if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') processor.asyncPipelineCache.delete(id);
       if (destroyedBuffer || destroyedTexture) {
         this._maybeTrimStagingHelperAfterDestroy(processor);
+      } else {
+        _bumpResourceEpochTracked(processor);
       }
     }
 
@@ -1702,6 +1669,11 @@
     return mod || null;
   }
 
+  const _srgbStorageViewPolicyMod = resolveSiblingModule(
+    'PlayGta6SrgbStorageViewPolicy',
+    './srgb_storage_view_policy.js'
+  );
+
   const SHARED_RESOURCE_OPS_DEPS = Object.freeze({
     ADDRESS_MODE_NAMES,
     ASYNC_DEFERRED_DESTROY_FLUSH_BYTES,
@@ -1753,6 +1725,7 @@
     normalizeGuestBufferUsage,
     resolveTextureCopyTranscodeApi,
     roundUpToBlock,
+    srgbStorageViewPolicy: _srgbStorageViewPolicyMod,
     toNonNegativeInt,
     toUint8ArrayView,
   });
@@ -1772,6 +1745,12 @@
   const _installWgpuResourcePipelineBindGroupOpsMod = resolveSiblingModule('PlayGta6WgpuResourcePipelineBindGroupOps', './wgpu_resource_pipeline_bindgroup_ops.js');
   if (_installWgpuResourcePipelineBindGroupOpsMod && typeof _installWgpuResourcePipelineBindGroupOpsMod.installWgpuResourcePipelineBindGroupOps === 'function') {
     _installWgpuResourcePipelineBindGroupOpsMod.installWgpuResourcePipelineBindGroupOps(WgpuResourceOps.prototype, SHARED_RESOURCE_OPS_DEPS);
+    if (
+      _srgbStorageViewPolicyMod &&
+      typeof _srgbStorageViewPolicyMod.wrapSamplerCreateWithEpoch === 'function'
+    ) {
+      _srgbStorageViewPolicyMod.wrapSamplerCreateWithEpoch(WgpuResourceOps.prototype);
+    }
   }
   const _installWgpuResourceTextureOpsMod = resolveSiblingModule('PlayGta6WgpuResourceTextureOps', './wgpu_resource_texture_ops.js');
   if (_installWgpuResourceTextureOpsMod && typeof _installWgpuResourceTextureOpsMod.installWgpuResourceTextureOps === 'function') {

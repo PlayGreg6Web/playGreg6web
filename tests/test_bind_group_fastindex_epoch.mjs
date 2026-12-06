@@ -362,9 +362,12 @@ test('#2419 O(1) resource mutation epoch skips O(K) scans when tracked and catch
     )
   );
   assert.equal(handler.stats.errors, 0, handler.lastError);
-  // CreateSampler2 + CreateBindGroupLayout each bumped _resourceMutationEpoch (1 -> 2 -> 3).
+  // CreateBuffer + CreateTexture2 + CreateSampler2 + CreateBindGroupLayout each bumped _resourceMutationEpoch.
   const epochAfterSetup = processor._resourceMutationEpoch;
-  assert.equal(epochAfterSetup, 3, 'createSampler2 and createBindGroupLayout must bump resource epoch');
+  assert.ok(
+    epochAfterSetup >= 5,
+    `createBuffer, createTexture2, createSampler2, and createBindGroupLayout must bump resource epoch (got ${epochAfterSetup})`
+  );
   const desc50 = handler.bindGroupDescriptors.get(50);
   assert.equal(desc50._verifiedEpoch, epochAfterSetup, 'newly created bind group must be stamped at current epoch');
 
