@@ -2,18 +2,34 @@
 //! (`src0 == 0xE9 | 0xEA`) cross-lane data-parallel primitive decoding and WGSL/Naga IR
 //! lowering for `VOP1`, `VOP2`, and `VOPC`.
 //!
-//! Under `WaveEmulMode::Subgroups` (compute and fragment stages), lane remapping lowers to
-//! hardware `subgroupShuffle` (via [`IrEmitter::emit_wave_shuffle`]) with bounds clamping via
-//! [`IrEmitter::mask_subgroup_shuffle_lane`], honoring `bound_ctrl`, `row_mask`, `bank_mask`,
-//! and float `abs`/`neg` input modifiers. Outside subgroup mode, in-bounds shuffles read the
-//! lane's own `vsrc0` so single-lane reductions remain deterministic and Naga-valid.
+//! - Under `WaveEmulMode::Subgroups` (compute and fragment stages), lane remapping lowers to
+//!   hardware `subgroupShuffle` (via [`IrEmitter::emit_wave_shuffle`]) with bounds clamping via
+//!   [`IrEmitter::mask_subgroup_shuffle_lane`], honoring `bound_ctrl`, `row_mask`, `bank_mask`,
+//!   and float `abs`/`neg` input modifiers.
+//! - Under `WaveEmulMode::WorkgroupLds` in compute/mesh stages at workgroup-uniform control flow,
+//!   lane remapping lowers losslessly through `var<workgroup> pg6_wave_lds: array<u32, 256>` with
+//!   paired `workgroupBarrier()` synchronization (`store -> barrier -> load -> barrier`), honoring
+//!   exact `in_bounds`, `bound_ctrl`, `fetch_inactive`, `row_mask`, `bank_mask`, and Wave32/Wave64
+//!   lane widths without requiring WebGPU `subgroups`.
+//! - In vertex/fragment stages without `subgroups` (where `var<workgroup>` is illegal in WGSL),
+//!   inside non-uniform control flow (where `workgroupBarrier()` would violate WGSL uniformity),
+//!   or when an extended 32 KiB `lds` allocation leaves no room for `pg6_wave_lds`, reads fall
+//!   back cleanly to the lane's own `vsrc0` so output remains deterministic and Naga/Tint-valid.
 
-use naga::{BinaryOperator, Expression, Handle};
+use std::num::NonZeroU32;
 
+use naga::{
+    AddressSpace, ArraySize, BinaryOperator, Expression, GlobalVariable, Handle, MemoryDecorations,
+    Span, Statement, TypeInner,
+};
+
+use crate::convert::ShaderStage;
 use crate::rdna2::vop2_is_madk;
+use crate::wave_emul::WaveEmulMode;
 
-use super::ir_state::IrEmitter;
+use super::ir_state::{IrEmitter, insert_type};
 use super::isa_helpers::vopc_sdwab_sdst;
+use super::types::LDS_WORKGROUP_DWORDS;
 
 /// Reserved operand sentinel routed through [`IrEmitter::active_dpp_src0_u32`] during DPP lowering.
 pub(super) const DPP_SRC0_SENTINEL: u16 = 0xFF02;
@@ -90,30 +106,241 @@ pub(super) const fn decode_dpp8(src0: u16, w1: u32) -> Dpp8Info {
     }
 }
 
-/// Result of lowering a DPP source lane lookup: the fetched `u32` value plus an optional
+/// Active cross-lane shuffle backend for a DPP16/DPP8 operation.
+#[derive(Clone, Copy)]
+enum DppShuffleBackend {
+    /// Hardware WebGPU `subgroups` (`@builtin(subgroup_invocation_id)` + `subgroupShuffle`).
+    Subgroups { lane: Handle<Expression> },
+    /// Baseline WebGPU compute `var<workgroup> pg6_wave_lds` + `workgroupBarrier()`.
+    WorkgroupLds {
+        wave_lds: Handle<GlobalVariable>,
+        slot: Handle<Expression>,
+        wave_base: Handle<Expression>,
+        lane: Handle<Expression>,
+        wave_size: u32,
+        wg_threads: u32,
+    },
+}
+
+impl DppShuffleBackend {
+    #[inline]
+    fn lane(self) -> Handle<Expression> {
+        match self {
+            Self::Subgroups { lane } | Self::WorkgroupLds { lane, .. } => lane,
+        }
+    }
+}
+
+/// Result of lowering a DPP source lane lookup: the fetched `u32` value, an optional
 /// boolean indicating whether this lane's source was valid (only `Some` when out-of-bounds
-/// lanes exist and `bound_ctrl == false`, meaning OOB lanes must preserve `vdst`).
+/// or inactive source lanes exist and `bound_ctrl == false`, meaning those lanes must preserve
+/// destination), and the wave lane index expression when cross-lane emulation is active.
 struct DppSrcValue {
     val_u32: Handle<Expression>,
     in_bounds: Option<Handle<Expression>>,
+    lane: Option<Handle<Expression>>,
 }
 
 impl IrEmitter {
+    /// Return `self.wave_lds_global`, lazily declaring `var<workgroup> pg6_wave_lds: array<u32, 256>`
+    /// for compute/mesh shaders unless an extended (>16 KiB) `lds` array is already active.
+    fn ensure_dpp_wave_lds(&mut self) -> Option<Handle<GlobalVariable>> {
+        if let Some(g) = self.wave_lds_global {
+            return Some(g);
+        }
+        if self.stage != ShaderStage::Compute {
+            return None;
+        }
+        // Keep total workgroup storage <= 32 KiB desktop limit: if an extended 32 KiB `lds`
+        // buffer is already allocated, do not append an extra 1 KiB `pg6_wave_lds`.
+        if self.lds_global.is_some() && self.lds_dwords > LDS_WORKGROUP_DWORDS {
+            return None;
+        }
+        let wave_arr_ty = insert_type(
+            &mut self.module,
+            None,
+            TypeInner::Array {
+                base: self.types.u32_ty,
+                size: ArraySize::Constant(NonZeroU32::new(256).unwrap_or(NonZeroU32::MIN)),
+                stride: 4,
+            },
+        );
+        let global = self.module.global_variables.append(
+            GlobalVariable {
+                name: Some("pg6_wave_lds".to_string()),
+                space: AddressSpace::WorkGroup,
+                binding: None,
+                ty: wave_arr_ty,
+                init: None,
+                memory_decorations: MemoryDecorations::empty(),
+            },
+            Span::UNDEFINED,
+        );
+        self.wave_lds_global = Some(global);
+        Some(global)
+    }
+
+    /// Select the cross-lane shuffle backend for a DPP16/DPP8 operation.
+    ///
+    /// - `WaveEmulMode::Subgroups` (Compute/Fragment): hardware `subgroupShuffle`.
+    /// - `WaveEmulMode::WorkgroupLds` (Compute/Mesh at workgroup-uniform CF): `pg6_wave_lds`
+    ///   with `workgroupBarrier()`.
+    /// - Vertex/Fragment without subgroups, non-uniform CF (where `workgroupBarrier()` is
+    ///   illegal under WGSL §16.4 uniformity), or extended 32 KiB `lds`: `None` (self-lane).
+    fn begin_dpp_backend(&mut self) -> Option<DppShuffleBackend> {
+        if self.subgroups_active() {
+            let lane = self.emit_subgroup_invocation_id();
+            return Some(DppShuffleBackend::Subgroups { lane });
+        }
+        if self.stage != ShaderStage::Compute
+            || self.wave_emul_mode != WaveEmulMode::WorkgroupLds
+            || self.in_nonuniform_cf()
+        {
+            return None;
+        }
+        let wave_lds = self.ensure_dpp_wave_lds()?;
+        let wave_size = if self.is_wave32 { 32u32 } else { 64u32 };
+        let wg_threads = self.workgroup_size[0]
+            .max(1)
+            .saturating_mul(self.workgroup_size[1].max(1))
+            .saturating_mul(self.workgroup_size[2].max(1));
+        let lane_mask = wave_size - 1;
+        let wave_base_mask = !lane_mask;
+        let local_idx = self.emit_compute_local_index();
+        let mask255 = self.lit_u32(255);
+        let lane_mask_lit = self.lit_u32(lane_mask);
+        let wave_base_mask_lit = self.lit_u32(wave_base_mask);
+        let slot = self.emit_bin(BinaryOperator::And, local_idx, mask255);
+        let wave_base = self.emit_bin(BinaryOperator::And, slot, wave_base_mask_lit);
+        let lane = self.emit_bin(BinaryOperator::And, slot, lane_mask_lit);
+        Some(DppShuffleBackend::WorkgroupLds {
+            wave_lds,
+            slot,
+            wave_base,
+            lane,
+            wave_size,
+            wg_threads,
+        })
+    }
+
+    /// Emit wave-width expression (`@builtin(subgroup_size)` in `Subgroups` mode, or constant
+    /// `32u`/`64u` in `WorkgroupLds` mode).
+    fn emit_dpp_wave_size(&mut self, backend: DppShuffleBackend) -> Handle<Expression> {
+        match backend {
+            DppShuffleBackend::Subgroups { .. } => self.emit_subgroup_size(),
+            DppShuffleBackend::WorkgroupLds { wave_size, .. } => self.lit_u32(wave_size),
+        }
+    }
+
+    /// Exchange one `u32` per lane through `pg6_wave_lds` using two workgroup barriers
+    /// (`store -> barrier -> load -> barrier`) so back-to-back DPP/wave ops are race-free.
+    fn emit_dpp_wave_lds_exchange(
+        &mut self,
+        wave_lds: Handle<GlobalVariable>,
+        slot: Handle<Expression>,
+        wave_base: Handle<Expression>,
+        src_lane: Handle<Expression>,
+        wave_size: u32,
+        value: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let wave_ptr = self.raw_expr(Expression::GlobalVariable(wave_lds));
+        let my_ptr = self.emit_expr(Expression::Access {
+            base: wave_ptr,
+            index: slot,
+        });
+        self.push_stmt(Statement::Store {
+            pointer: my_ptr,
+            value,
+        });
+        self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
+        let lane_mask = self.lit_u32(wave_size - 1);
+        let clamped_lane = self.emit_bin(BinaryOperator::And, src_lane, lane_mask);
+        // `wave_base = slot & !(wave_size - 1)` with `slot in 0..=255` and
+        // `clamped_lane in 0..wave_size`, so `wave_base | clamped_lane` is always in `0..=255`.
+        let target_slot = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, clamped_lane);
+        let src_ptr = self.emit_expr(Expression::Access {
+            base: wave_ptr,
+            index: target_slot,
+        });
+        let loaded = self.emit_expr(Expression::Load { pointer: src_ptr });
+        self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
+        loaded
+    }
+
+    /// Perform the cross-lane `u32` shuffle via either hardware `subgroupShuffle` or
+    /// `pg6_wave_lds`, returning `(shuffled_u32, optional_extra_validity_cond)`.
+    fn emit_dpp_shuffle_u32(
+        &mut self,
+        backend: DppShuffleBackend,
+        src_lane: Handle<Expression>,
+        raw_u: Handle<Expression>,
+        fetch_inactive: bool,
+    ) -> (Handle<Expression>, Option<Handle<Expression>>) {
+        match backend {
+            DppShuffleBackend::Subgroups { .. } => {
+                let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
+                let shuffled = self.emit_wave_shuffle(raw_u, safe_lane);
+                (shuffled, None)
+            }
+            DppShuffleBackend::WorkgroupLds {
+                wave_lds,
+                slot,
+                wave_base,
+                wave_size,
+                wg_threads,
+                ..
+            } => {
+                let shuffled = self.emit_dpp_wave_lds_exchange(
+                    wave_lds, slot, wave_base, src_lane, wave_size, raw_u,
+                );
+                let mut valid: Option<Handle<Expression>> = None;
+                // Partial-wave workgroups (`wg_threads < wave_size`): lanes `>= wg_threads`
+                // are non-existent/inactive, matching RDNA2 partial-wave `EXEC = 0` semantics.
+                if wg_threads < wave_size {
+                    let wg_lit = self.lit_u32(wg_threads);
+                    let within_wg = self.emit_bin(BinaryOperator::Less, src_lane, wg_lit);
+                    valid = Some(within_wg);
+                }
+                // When `fi == 0` and per-lane `exec_mask` may have inactive lanes, fetch the
+                // source lane's `exec_mask` through `pg6_wave_lds` so inactive source lanes are
+                // treated as OOB (`bound_ctrl=1` -> `0u`, `bound_ctrl=0` -> preserve dst).
+                if !fetch_inactive && self.exec_local.is_some() && !self.exec_known_one {
+                    let exec_u = self.load_exec();
+                    let target_exec = self.emit_dpp_wave_lds_exchange(
+                        wave_lds, slot, wave_base, src_lane, wave_size, exec_u,
+                    );
+                    let zero = self.lit_u32(0);
+                    let target_active =
+                        self.emit_bin(BinaryOperator::NotEqual, target_exec, zero);
+                    valid = Some(match valid {
+                        Some(prev) => {
+                            self.emit_bin(BinaryOperator::LogicalAnd, prev, target_active)
+                        }
+                        None => target_active,
+                    });
+                }
+                (shuffled, valid)
+            }
+        }
+    }
+
     /// Emit a DPP16 (`0xFA`) cross-lane `u32` fetch for `dpp.vsrc0`.
     fn emit_dpp16_src_u32(&mut self, dpp: Dpp16Info) -> DppSrcValue {
         let raw_u = self.read_src_u32(256 + u16::from(dpp.vsrc0), None);
-        if !self.subgroups_active() {
+        let Some(backend) = self.begin_dpp_backend() else {
             return DppSrcValue {
                 val_u32: raw_u,
                 in_bounds: None,
+                lane: None,
             };
-        }
+        };
 
-        let lane = self.emit_subgroup_invocation_id();
+        let lane = backend.lane();
         let ctrl = dpp.dpp_ctrl;
 
         // Compute `(src_lane, optional_in_bounds_cond)`.
-        let (src_lane, in_bounds): (Handle<Expression>, Option<Handle<Expression>>) = match ctrl {
+        let (src_lane, mut in_bounds): (Handle<Expression>, Option<Handle<Expression>>) = match ctrl
+        {
             // QUAD_PERM: 4x2-bit selectors within each 4-lane quad.
             0x000..=0x0FF => {
                 let p0 = (ctrl & 3) as u32;
@@ -196,19 +423,19 @@ impl IrEmitter {
             }
             // WAVE_SHL1: lane reads `lane + 1` (OOB on last lane).
             0x130 => {
-                let sg_size = self.emit_subgroup_size();
+                let wave_size = self.emit_dpp_wave_size(backend);
                 let c1 = self.lit_u32(1);
-                let last = self.emit_bin(BinaryOperator::Subtract, sg_size, c1);
+                let last = self.emit_bin(BinaryOperator::Subtract, wave_size, c1);
                 let ok = self.emit_bin(BinaryOperator::Less, lane, last);
                 let target = self.emit_bin(BinaryOperator::Add, lane, c1);
                 let safe_target = self.emit_select(ok, target, lane);
                 (safe_target, Some(ok))
             }
-            // WAVE_ROL1: lane reads `(lane + 1) & (sg_size - 1)`.
+            // WAVE_ROL1: lane reads `(lane + 1) & (wave_size - 1)`.
             0x134 => {
-                let sg_size = self.emit_subgroup_size();
+                let wave_size = self.emit_dpp_wave_size(backend);
                 let c1 = self.lit_u32(1);
-                let mask = self.emit_bin(BinaryOperator::Subtract, sg_size, c1);
+                let mask = self.emit_bin(BinaryOperator::Subtract, wave_size, c1);
                 let next = self.emit_bin(BinaryOperator::Add, lane, c1);
                 (self.emit_bin(BinaryOperator::And, next, mask), None)
             }
@@ -221,11 +448,11 @@ impl IrEmitter {
                 let safe_target = self.emit_select(ok, target, lane);
                 (safe_target, Some(ok))
             }
-            // WAVE_ROR1: lane reads `(lane - 1) & (sg_size - 1)`.
+            // WAVE_ROR1: lane reads `(lane - 1) & (wave_size - 1)`.
             0x13C => {
-                let sg_size = self.emit_subgroup_size();
+                let wave_size = self.emit_dpp_wave_size(backend);
                 let c1 = self.lit_u32(1);
-                let mask = self.emit_bin(BinaryOperator::Subtract, sg_size, c1);
+                let mask = self.emit_bin(BinaryOperator::Subtract, wave_size, c1);
                 let prev = self.emit_bin(BinaryOperator::Add, lane, mask);
                 (self.emit_bin(BinaryOperator::And, prev, mask), None)
             }
@@ -286,8 +513,14 @@ impl IrEmitter {
             _ => (lane, None),
         };
 
-        let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
-        let shuffled = self.emit_wave_shuffle(raw_u, safe_lane);
+        let (shuffled, extra_valid) =
+            self.emit_dpp_shuffle_u32(backend, src_lane, raw_u, dpp.fetch_inactive);
+        if let Some(ev) = extra_valid {
+            in_bounds = Some(match in_bounds {
+                Some(prev) => self.emit_bin(BinaryOperator::LogicalAnd, prev, ev),
+                None => ev,
+            });
+        }
 
         if let Some(ok) = in_bounds {
             if dpp.bound_ctrl {
@@ -297,18 +530,21 @@ impl IrEmitter {
                 DppSrcValue {
                     val_u32,
                     in_bounds: None,
+                    lane: Some(lane),
                 }
             } else {
                 // bound_ctrl=0: out-of-bounds lanes do not modify destination.
                 DppSrcValue {
                     val_u32: shuffled,
                     in_bounds: Some(ok),
+                    lane: Some(lane),
                 }
             }
         } else {
             DppSrcValue {
                 val_u32: shuffled,
                 in_bounds: None,
+                lane: Some(lane),
             }
         }
     }
@@ -316,13 +552,14 @@ impl IrEmitter {
     /// Emit a DPP8 / DPP8FI (`0xE9 | 0xEA`) cross-lane `u32` fetch for `dpp.vsrc0`.
     fn emit_dpp8_src_u32(&mut self, dpp: Dpp8Info) -> DppSrcValue {
         let raw_u = self.read_src_u32(256 + u16::from(dpp.vsrc0), None);
-        if !self.subgroups_active() {
+        let Some(backend) = self.begin_dpp_backend() else {
             return DppSrcValue {
                 val_u32: raw_u,
                 in_bounds: None,
+                lane: None,
             };
-        }
-        let lane = self.emit_subgroup_invocation_id();
+        };
+        let lane = backend.lane();
         let mask7 = self.lit_u32(7);
         let g = self.emit_bin(BinaryOperator::And, lane, mask7);
         let base_mask = self.lit_u32(!7u32);
@@ -335,11 +572,19 @@ impl IrEmitter {
             sel = self.emit_select(is_i, target, sel);
         }
         let src_lane = self.emit_bin(BinaryOperator::InclusiveOr, gbase, sel);
-        let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
-        let shuffled = self.emit_wave_shuffle(raw_u, safe_lane);
+        let (shuffled, extra_valid) =
+            self.emit_dpp_shuffle_u32(backend, src_lane, raw_u, dpp.fetch_inactive);
+        let val_u32 = if let Some(valid) = extra_valid {
+            // GFX10.3 VOP_DPP8 (`0xE9`, `fi=0`): inactive source lanes return `0u`.
+            let zero = self.lit_u32(0);
+            self.emit_select(valid, shuffled, zero)
+        } else {
+            shuffled
+        };
         DppSrcValue {
-            val_u32: shuffled,
+            val_u32,
             in_bounds: None,
+            lane: Some(lane),
         }
     }
 
@@ -350,10 +595,12 @@ impl IrEmitter {
         row_mask: u8,
         bank_mask: u8,
         in_bounds: Option<Handle<Expression>>,
+        lane: Option<Handle<Expression>>,
     ) -> Option<Handle<Expression>> {
         let mut cond = in_bounds;
-        if self.subgroups_active() && (row_mask != 0xF || bank_mask != 0xF) {
-            let lane = self.emit_subgroup_invocation_id();
+        if let Some(lane) = lane
+            && (row_mask != 0xF || bank_mask != 0xF)
+        {
             let one = self.lit_u32(1);
             let zero = self.lit_u32(0);
             if bank_mask != 0xF {
@@ -404,7 +651,8 @@ impl IrEmitter {
             (self.emit_dpp8_src_u32(dpp), false, false, 0xF, 0xF)
         };
 
-        let write_cond = self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds);
+        let write_cond =
+            self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds, dpp_val.lane);
         let preserves_vgpr = write_cond.is_some() && !matches!(op, 0x00 | 0x02 | 0x1B | 0x41 | 0x65);
         let old_dst_f = if preserves_vgpr {
             Some(self.load_vgpr_f32(vdst))
@@ -454,7 +702,8 @@ impl IrEmitter {
             (self.emit_dpp8_src_u32(dpp), 0, 0, 0xF, 0xF)
         };
 
-        let write_cond = self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds);
+        let write_cond =
+            self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds, dpp_val.lane);
         let old_dst_f = if write_cond.is_some() {
             Some(self.load_vgpr_f32(vdst))
         } else {
@@ -505,7 +754,8 @@ impl IrEmitter {
             (self.emit_dpp8_src_u32(dpp), 0, 0, 0xF, 0xF)
         };
 
-        let write_cond = self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds);
+        let write_cond =
+            self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds, dpp_val.lane);
         let is_cmpx = (op & 0x10) != 0;
         let old_exec = if write_cond.is_some() && is_cmpx {
             self.exec_local.map(|l| self.load_local(l))
