@@ -5641,6 +5641,7 @@ void test_texture_cap_reallocates_host_texture() {
     dg::Device* dev = host_device(scene.device);
     gpu::TextureBudget& budget = gpu::texture_budget();
     budget.reset();
+    budget.set_pressure_mip_cap_enabled(true);
     constexpr uint32_t kBc1 = 71, kLayout = 0x102, kW = 512, kH = 512, kMips = 10;
     const uint64_t mem = com::guest_alloc(4u << 20);
     std::vector<uint8_t> texels(2u << 20, 0x5au);
@@ -5746,6 +5747,7 @@ void test_texture_host_realloc_orders_with_other_submissions() {
     dg::Device* dev = host_device(scene.device);
     gpu::TextureBudget& budget = gpu::texture_budget();
     budget.reset();
+    budget.set_pressure_mip_cap_enabled(true);
     constexpr uint32_t kBc1 = 71, kLayout = 0x102, kW = 512, kH = 512, kMips = 10;
     const uint64_t mem = com::guest_alloc(4u << 20);
     std::vector<uint8_t> texels(2u << 20, 0x5au);
