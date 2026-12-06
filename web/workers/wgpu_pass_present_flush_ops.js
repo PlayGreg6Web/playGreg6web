@@ -384,6 +384,10 @@
             break;
           }
           case 'setComputePipeline': {
+            if (visualProbe && ps.activePassKind === 'render' && typeof visualProbe.noteIndirectDispatch === 'function') {
+              processor._endPresentActivePass();
+              visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+            }
             const pass = processor._ensurePresentComputePass(cmd.pipelineId);
             ps.activeComputePipelineId = cmd.pipelineId;
             ps.activeComputePipeline = null;
@@ -621,12 +625,14 @@
               const capturePass = this._captureIndirectArgsForBreadcrumbs(processor, dispatchBuf, dispatchOff, rsExt);
               if (capturePass) pass = capturePass;
             }
+            if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
+              const probeBuf = typeof dispatchBuf.usage === 'number' && (dispatchBuf.usage & 0x0004) === 0 ? buffer : dispatchBuf;
+              visualProbe.noteIndirectDispatch('dispatchIndirect', activeComputeId, probeBuf, probeBuf === dispatchBuf ? dispatchOff : cmd.offset, ps, processor);
+              if (ps.activePass && ps.activePassKind === 'compute') pass = ps.activePass;
+            }
             try {
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
-              if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
-                visualProbe.noteIndirectDispatch('dispatchIndirect', activeComputeId, dispatchBuf, dispatchOff, ps, processor);
-              }
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
@@ -696,6 +702,9 @@
                   }
                 } else {
                   cmd.run(passControl);
+                  if (visualProbe && !ps.activePass && typeof visualProbe.noteIndirectDispatch === 'function') {
+                    visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+                  }
                   if (meta && meta.kind === 'beginRenderPass' && ps.activePassKind === 'render') {
                     this._updatePassFormatsFromDecodedBeginRenderPass(processor, cmd._decoded);
                   }
@@ -713,6 +722,9 @@
 
       ps.allowMidFrameSubmitSplit = false;
       processor._endPresentActivePass();
+      if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
+        visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+      }
       if (visualProbe && typeof this._flushVisualProbeActivePass === 'function') {
         this._flushVisualProbeActivePass(processor);
       }

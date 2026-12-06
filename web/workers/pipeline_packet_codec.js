@@ -83,6 +83,10 @@
     'PlayGta6PipelineDeferredStageWaiter',
     './pipeline_deferred_stage_waiter.js'
   );
+  const internalPipelinePolicy = resolveSiblingModule(
+    'PlayGta6RuntimeInternalPipelinePolicy',
+    './runtime_internal_pipeline_policy.js'
+  );
 
   function attachPatchedShaderMeta(mod, hash, code) {
     if (deferredStageWaiter && typeof deferredStageWaiter.attachPg6ShaderMeta === 'function') {
@@ -4465,6 +4469,21 @@
     const built = buildComputePipelineState(handler, id, csId, layoutId);
     if (!built) return false;
     const { descriptor, info } = built;
+    const csEntryForSync =
+      asyncCache && handler.processor && handler.processor.shaderModules
+        ? handler.processor.shaderModules.get(csId) || null
+        : null;
+    if (
+      asyncCache &&
+      internalPipelinePolicy &&
+      typeof internalPipelinePolicy.shouldCompileComputePipelineSync === 'function' &&
+      internalPipelinePolicy.shouldCompileComputePipelineSync(handler, csEntryForSync, csId, layoutId)
+    ) {
+      const prevPending = handler.pendingAsyncComputePipelines && handler.pendingAsyncComputePipelines.get(id);
+      if (prevPending) unpinTokenIfOwned(handler, handler.pendingAsyncComputePipelines, id, prevPending);
+      if (typeof asyncCache.delete === 'function') asyncCache.delete(id);
+      return internalPipelinePolicy.compileComputePipelineSyncWithFallback(handler, id, layoutId, descriptor, info);
+    }
     if (asyncCache) {
       const fallbackDescriptor =
         !info.autoLayoutRemap && descriptor.layout !== 'auto'
