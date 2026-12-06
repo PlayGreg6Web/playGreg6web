@@ -39,6 +39,9 @@ struct Slot {
 constexpr Slot kSlots[] = {{EmbeddedStage::Ls, 0x08}, {EmbeddedStage::Hs, 0x10}, {EmbeddedStage::Es, 0x18},
                            {EmbeddedStage::Gs, 0x20}, {EmbeddedStage::Vs, 0x28}, {EmbeddedStage::Ps, 0x30},
                            {EmbeddedStage::Ms, 0x48}, {EmbeddedStage::Cs, 0x60}};
+// Unmapped FSSM header slots checked non-destructively for embedded amplification (AS) programs;
+// on RDNA2 an AS container may also store its compute-hardware program in the CS slot (0x60).
+constexpr size_t kAsCandidateSlots[] = {0x50, 0x40, 0x58, 0x38};
 
 inline bool in(size_t len, uint64_t at, uint64_t n) {
     return at <= len && n <= len - at;
@@ -93,6 +96,11 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
             ++present;
         }
     }
+    for (size_t at : kAsCandidateSlots) {
+        if (u64(pl, at) != kAbsent) {
+            ++present;
+        }
+    }
     if (present == 0) {
         return true;
     }
@@ -143,6 +151,24 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
             }
         }
         out->push_back(std::move(p));
+    }
+    for (size_t at : kAsCandidateSlots) {
+        const uint64_t start = u64(pl, at);
+        if (start == kAbsent || start < 0x68 || !in(len, start, kRecordBytes)) {
+            continue;
+        }
+        const size_t start_off = static_cast<size_t>(start);
+        const uint64_t code_at = u64(pl, start_off);
+        const uint64_t code_size = u64(pl, start_off + 8);
+        if (code_size == 0 || (code_size & 3u) != 0 || code_at < 0x68 || !in(len, code_at, code_size)) {
+            continue;
+        }
+        EmbeddedProgram p;
+        p.stage = EmbeddedStage::As;
+        p.code.assign(pl + static_cast<size_t>(code_at),
+                      pl + static_cast<size_t>(code_at) + static_cast<size_t>(code_size));
+        out->push_back(std::move(p));
+        break;
     }
     return true;
 }
@@ -232,6 +258,12 @@ const EmbeddedProgram* find_embedded(const EmbeddedNative& native, EmbeddedStage
         if (p.stage == stage) {
             return &p;
         }
+    }
+    // Amplification shaders run on the RDNA2 compute stage; when a standalone AS container carries
+    // its native program in the CS slot (0x60), expose it under EmbeddedStage::As.
+    if (stage == EmbeddedStage::As && native.programs.size() == 1 &&
+        native.programs[0].stage == EmbeddedStage::Cs) {
+        return &native.programs[0];
     }
     return nullptr;
 }

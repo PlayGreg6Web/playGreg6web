@@ -2,6 +2,7 @@
 #include "gpu/d3d12_uniform_home_share.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/int_storage_redirect.h"
+#include "gpu/mesh_pso_dump.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -6287,140 +6288,6 @@ HResult PipelineState::GetCachedBlob(OutPtr blob) {
 
 namespace {
 
-// The shader kind a DXIL container declares (DXIL part, program header: kind = version >> 16:
-// 0 pixel, 1 vertex, 2 geometry, 3 hull, 4 domain, 5 compute, 13 mesh, 14 amplification, ...),
-// or -1 when the bytes are not a DXBC container with a DXIL part.
-int dxil_shader_kind(const uint8_t* p, size_t n) {
-    auto u32 = [&](size_t at) {
-        uint32_t v = 0;
-        std::memcpy(&v, p + at, 4);
-        return v;
-    };
-    if (n < 32 || u32(0) != 0x43425844u) {  // "DXBC"
-        return -1;
-    }
-    const uint32_t parts = u32(28);
-    if (parts > 64 || 32 + uint64_t{parts} * 4 > n) {
-        return -1;
-    }
-    for (uint32_t i = 0; i < parts; ++i) {
-        const uint32_t off = u32(32 + i * 4);
-        if (uint64_t{off} + 12 > n) {
-            return -1;
-        }
-        const uint32_t fourcc = u32(off);
-        if (fourcc == 0x4C495844u) {  // "DXIL"
-            return static_cast<int>(u32(off + 8) >> 16);
-        }
-    }
-    return -1;
-}
-
-// The 16-byte digest of a DXBC container's HASH part (after its u32 flags); false without one.
-bool dxil_hash_digest(const uint8_t* p, size_t n, Device::DxilDigest* out) {
-    auto u32 = [&](size_t at) {
-        uint32_t v = 0;
-        std::memcpy(&v, p + at, 4);
-        return v;
-    };
-    if (n < 32 || u32(0) != 0x43425844u) {  // "DXBC"
-        return false;
-    }
-    const uint32_t parts = u32(28);
-    if (parts > 64 || 32 + uint64_t{parts} * 4 > n) {
-        return false;
-    }
-    for (uint32_t i = 0; i < parts; ++i) {
-        const uint32_t off = u32(32 + i * 4);
-        if (uint64_t{off} + 8 > n) {
-            return false;
-        }
-        if (u32(off) == 0x48534148u && u32(off + 4) >= 20 && uint64_t{off} + 8 + 20 <= n) {  // "HASH"
-            std::memcpy(out->data(), p + off + 12, 16);
-            return true;
-        }
-    }
-    return false;
-}
-
-// The console-native program of `want` the container carries in its DXIL part
-// (xbox_embedded_native.h), as a native stage record; written to the pipeline dump like a slot-57
-// stage (metadata: the unpacked FSSM blob). Stays empty without one.
-void embedded_native_stage(Device& dev, const std::vector<uint8_t>& bytes, xbox::EmbeddedStage want,
-                           Device::NativeStageRecord* out) {
-    *out = Device::NativeStageRecord{};
-    xbox::EmbeddedNative native;
-    std::string error;
-    if (!xbox::extract_embedded_native(bytes.data(), bytes.size(), &native, &error)) {
-        return;
-    }
-    const xbox::EmbeddedProgram* p = xbox::find_embedded(native, want);
-    if (p == nullptr) {
-        return;
-    }
-    out->code_identity = shader_identity(p->code.data(), p->code.size());
-    out->identity = native_stage_identity(p->code.data(), p->code.size(), native.fssm.data(), native.fssm.size());
-    out->code_bytes = static_cast<uint32_t>(p->code.size());
-    out->metadata_bytes = static_cast<uint32_t>(native.fssm.size());
-    uint32_t parsed_cnt = 0;
-    if (xbox::parse_fssm_stage_params(native.fssm.data(), native.fssm.size(), want, out->stage_params.data(), 32, &parsed_cnt)) out->stage_param_count = static_cast<uint8_t>(parsed_cnt);
-    if (PipelineDump* dump = dev.pipeline_dump()) {
-        const auto kind = want == xbox::EmbeddedStage::Ps   ? PipelineDump::NativeStageKind::Pixel
-                          : want == xbox::EmbeddedStage::Cs ? PipelineDump::NativeStageKind::Compute
-                          : want == xbox::EmbeddedStage::Ms ? PipelineDump::NativeStageKind::Mesh
-                                                            : PipelineDump::NativeStageKind::Vertex;
-        dump->native_stage(out->code_identity, out->identity, kind, /*layout_b=*/false, p->code.data(), p->code.size(),
-                           native.fssm.data(), native.fssm.size());
-    }
-}
-
-// Reads a shader's bytecode and returns its identity (0 = no shader). False on unreadable input.
-// `digest` (optional) receives the container's HASH digest; it stays all-zero without one.
-// `embedded` (optional) receives the container's own native stage of `want` (embedded_native_stage).
-bool read_shader(Device& dev, const GuestShaderBytecode& code, const char* stage, uint64_t* identity,
-                 Device::DxilDigest* digest = nullptr, Device::NativeStageRecord* embedded = nullptr,
-                 xbox::EmbeddedStage want = xbox::EmbeddedStage::Vs) {
-    *identity = 0;
-    if (digest != nullptr) {
-        digest->fill(0);
-    }
-    if (embedded != nullptr) {
-        *embedded = Device::NativeStageRecord{};
-    }
-    if (code.pShaderBytecode == 0 || code.BytecodeLength == 0) {
-        return true;
-    }
-    if (code.BytecodeLength > kMaxShaderBytes) {
-        dev.note_bad_argument(std::string("PSO: ") + stage + " bytecode too large");
-        return false;
-    }
-    std::vector<uint8_t> bytes(static_cast<size_t>(code.BytecodeLength));
-    if (!com::read_guest(code.pShaderBytecode, bytes.data(), bytes.size())) {
-        dev.note_bad_argument(std::string("PSO: unreadable ") + stage + " bytecode at " + hex(code.pShaderBytecode));
-        return false;
-    }
-    *identity = shader_identity(bytes.data(), bytes.size());
-    dev.note_shader_size(*identity, bytes.size(), dxil_shader_kind(bytes.data(), bytes.size()));
-    Device::DxilDigest d{};
-    const bool has_digest = dxil_hash_digest(bytes.data(), bytes.size(), &d);
-    if (digest != nullptr) {
-        *digest = has_digest ? d : Device::DxilDigest{};
-    }
-    if (PipelineDump* dump = dev.pipeline_dump()) {
-        dump->dxil(*identity, has_digest ? &d : nullptr, dxil_shader_kind(bytes.data(), bytes.size()), bytes.data(),
-                   bytes.size());
-    }
-    if (embedded != nullptr) {
-        const uint8_t stage_key = static_cast<uint8_t>(want);
-        if (dev.pipeline_dump() == nullptr && dev.find_cached_embedded_native(*identity, stage_key, embedded)) {
-            return true;
-        }
-        embedded_native_stage(dev, bytes, want, embedded);
-        dev.cache_embedded_native(*identity, stage_key, *embedded);
-    }
-    return true;
-}
-
 com::Ref<RootSignature> root_signature_ref(uint64_t va) {
     if (va == 0) {
         return {};
@@ -6537,10 +6404,10 @@ HResult Device::create_graphics_pso(const GuestGraphicsPipelineStateDesc& g, con
     }
     pso::D3D12GraphicsPsoDesc& d = src.desc;
     NativeStageRecord embedded_vs, embedded_ps;
-    if (!read_shader(*this, g.VS, "VS", &d.vs, &src.vs_digest, &embedded_vs, xbox::EmbeddedStage::Vs) ||
-        !read_shader(*this, g.PS, "PS", &d.ps, &src.ps_digest, &embedded_ps, xbox::EmbeddedStage::Ps) ||
-        !read_shader(*this, g.DS, "DS", &d.ds) || !read_shader(*this, g.HS, "HS", &d.hs) ||
-        !read_shader(*this, g.GS, "GS", &d.gs)) {
+    if (!read_guest_shader(*this, g.VS, "VS", &d.vs, &src.vs_digest, &embedded_vs, xbox::EmbeddedStage::Vs) ||
+        !read_guest_shader(*this, g.PS, "PS", &d.ps, &src.ps_digest, &embedded_ps, xbox::EmbeddedStage::Ps) ||
+        !read_guest_shader(*this, g.DS, "DS", &d.ds) || !read_guest_shader(*this, g.HS, "HS", &d.hs) ||
+        !read_guest_shader(*this, g.GS, "GS", &d.gs)) {
         return kEInvalidArg;
     }
     if (d.vs == 0) {
@@ -6993,10 +6860,14 @@ bool Device::mesh_pipelines_possible() const {
 }
 
 HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const GuestShaderBytecode& ms,
-                                bool amplification, const Guid& riid, OutPtr out) {
+                                bool amplification, const Guid& riid, OutPtr out, const GuestShaderBytecode& as) {
+    com::Ref<RootSignature> rs = root_signature_ref(g.pRootSignature);
+    // Record MS+PS and AS+MS+PS pipelines into pg6_dump/manifest.json (with full rtv_formats /
+    // dsv_format and embedded native stages) before amplification or shader-pack early returns.
+    MeshPsoDumpCapture cap = capture_mesh_pso_for_dump(*this, g, ms, as, amplification, rs.get());
     const auto placeholder = [&](const char* reason) {
         count(xbox::Counter::PlaceholderPipelineStates);
-        return create_placeholder_pso(reason, riid, out, amplification);
+        return create_placeholder_pso(reason, riid, out, amplification, cap.dump_index);
     };
     if (amplification) {
         count_work(Work::AmplificationPipelineStates);
@@ -7004,59 +6875,44 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     }
     const ShaderPackIndex* pack = options_.shader_pack.get();
     const StageReflectionIndex* refl = stage_reflection();
-    com::Ref<RootSignature> rs = root_signature_ref(g.pRootSignature);
     if (pack == nullptr || refl == nullptr || !rs || g.NumRenderTargets > 8) {
         return placeholder("mesh shaders (no shader pack, reflection or root signature)");
     }
     // Fast gate: when the shader pack + reflection sidecar contain zero mesh-compute stages,
     // return a placeholder immediately before reading, hashing, or inflating MS/PS bytecodes
     // (avoids multi-second CPU stalls on 512+ mesh PSO waves during boot).
-    if (dump_ == nullptr && ms.pShaderBytecode != 0 && ms.BytecodeLength != 0 &&
+    if (!cap.captured && ms.pShaderBytecode != 0 && ms.BytecodeLength != 0 &&
         ms.BytecodeLength <= kMaxShaderBytes && !mesh_pipelines_possible()) {
         return placeholder("mesh shaders (no mesh compute translation in the pack)");
     }
-    uint64_t ms_id = 0;
-    uint64_t ps_id = 0;
-    DxilDigest ms_digest{};
-    DxilDigest ps_digest{};
-    // A stage no slot-57 stage joins runs the native code its own container carries, as for the
-    // other stage kinds; the mesh stage's is also written to the pipeline dump (stage "mesh").
-    NativeStageRecord embedded_ms{};
-    NativeStageRecord embedded_ps{};
-    if (!read_shader(*this, ms, "MS", &ms_id, &ms_digest, &embedded_ms, xbox::EmbeddedStage::Ms) || ms_id == 0) {
+    if (!cap.captured) {
+        cap.ms_read_ok = read_guest_shader(*this, ms, "MS", &cap.ms_id, &cap.ms_digest, &cap.embedded_ms,
+                                           xbox::EmbeddedStage::Ms);
+    }
+    if (!cap.ms_read_ok || cap.ms_id == 0) {
         return placeholder("mesh shaders (unreadable stage)");
     }
-    // Pack keys, as for the other stages: the joined console-native stage's code identity first,
-    // then the DXIL identity.
-    static const DxilDigest kZero{};
-    const auto find_key = [&](const DxilDigest& digest, uint64_t dxil, uint64_t salt, PackStage stage,
-                              const NativeStageRecord& embedded) -> uint64_t {
-        NativeStageRecord native{};
-        if (native_index_size() != 0 && digest != kZero) {
-            find_native_stage(digest, &native);
-        }
-        // The joined slot-57 stage first, then the container's own native stage, then the DXIL identity.
-        for (uint64_t k : {native.identity != 0 ? native.code_identity : uint64_t{0},
-                           embedded.identity != 0 ? embedded.code_identity : uint64_t{0}, dxil}) {
-            auto it = k != 0 ? pack->find(k ^ salt) : pack->end();
-            if (it != pack->end() && it->second == stage) {
-                return k ^ salt;
-            }
-        }
-        return 0;
-    };
+    const uint64_t ms_id = cap.ms_id;
     // Resolve MS first so an MS pack/reflection miss skips reading/inflating the PS container.
-    const uint64_t ms_key = find_key(ms_digest, ms_id, bridge::kMeshComputeKeySalt, PackStage::Compute, embedded_ms);
+    const uint64_t ms_key = find_mesh_stage_pack_key(*this, *pack, cap.ms_digest, ms_id, bridge::kMeshComputeKeySalt,
+                                                     PackStage::Compute, cap.embedded_ms);
     const auto ms_refl = ms_key != 0 ? refl->find(ms_key) : refl->end();
-    if (dump_ == nullptr && (ms_key == 0 || ms_refl == refl->end() || !ms_refl->second.has_mesh_output)) {
+    if (!cap.captured && (ms_key == 0 || ms_refl == refl->end() || !ms_refl->second.has_mesh_output)) {
         return placeholder(ms_key == 0                        ? "mesh shaders (no mesh compute translation in the pack)"
                            : ms_refl == refl->end()           ? "mesh shaders (no reflection for the mesh compute stage)"
                                                               : "mesh shaders (reflection without mesh_output)");
     }
-    if (!read_shader(*this, g.PS, "PS", &ps_id, &ps_digest, &embedded_ps, xbox::EmbeddedStage::Ps)) {
+    if (!cap.captured) {
+        cap.ps_read_ok = read_guest_shader(*this, g.PS, "PS", &cap.ps_id, &cap.ps_digest, &cap.embedded_ps,
+                                           xbox::EmbeddedStage::Ps);
+    }
+    if (!cap.ps_read_ok) {
         return placeholder("mesh shaders (unreadable stage)");
     }
-    const uint64_t ps_key = ps_id != 0 ? find_key(ps_digest, ps_id, 0, PackStage::Fragment, embedded_ps) : 0;
+    const uint64_t ps_id = cap.ps_id;
+    const uint64_t ps_key = ps_id != 0 ? find_mesh_stage_pack_key(*this, *pack, cap.ps_digest, ps_id, 0,
+                                                                  PackStage::Fragment, cap.embedded_ps)
+                                       : 0;
     if (ms_key == 0 || ms_refl == refl->end() || !ms_refl->second.has_mesh_output || (ps_id != 0 && ps_key == 0)) {
         // The reason names the missing piece (the text is the deduplication key of the notice).
         return placeholder(ms_key == 0                         ? "mesh shaders (no mesh compute translation in the pack)"
@@ -7122,7 +6978,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     }
     const uint64_t stage_identity = bridge::mesh_compute_pack_key(ms_id);
     bridge::MeshInterstageRemap mesh_remap{};
-    const auto* remap_ptr = (ps_id != 0 && bridge::build_mesh_interstage_remap(embedded_ms.stage_params.data(), embedded_ms.stage_param_count, embedded_ps.stage_params.data(), embedded_ps.stage_param_count, output.vertex_words >= 4 ? (output.vertex_words - 4u) / 4u : 0u, &mesh_remap)) ? &mesh_remap : nullptr;
+    const auto* remap_ptr = (ps_id != 0 && bridge::build_mesh_interstage_remap(cap.embedded_ms.stage_params.data(), cap.embedded_ms.stage_param_count, cap.embedded_ps.stage_params.data(), cap.embedded_ps.stage_param_count, output.vertex_words >= 4 ? (output.vertex_words - 4u) / 4u : 0u, &mesh_remap)) ? &mesh_remap : nullptr;
     const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(output, remap_ptr);
     {
         std::lock_guard<std::mutex> lock(pack_mutex_);
@@ -7145,21 +7001,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         }
     }
     pso::D3D12GraphicsPsoDesc d{};
-    d.vs = draw_vs;
-    d.ps = ps_id;
-    d.root_signature_id = static_cast<uint32_t>(rs->signature().hash());
-    convert_blend_desc(g.BlendState, &d.BlendState);
-    d.SampleMask = g.SampleMask;
-    convert_rasterizer_desc(g.RasterizerState, &d.RasterizerState);
-    convert_depth_stencil_desc(g.DepthStencilState, &d.DepthStencilState);
-    d.PrimitiveTopologyType = pso::D3D12PrimitiveTopologyType::Triangle;
-    d.NumRenderTargets = g.NumRenderTargets;
-    for (int i = 0; i < 8; ++i) {
-        d.RTVFormats[i] = static_cast<pso::DxgiFormat>(g.RTVFormats[i]);
-    }
-    d.DSVFormat = static_cast<pso::DxgiFormat>(g.DSVFormat);
-    d.SampleDesc.Count = g.SampleCount;
-    d.SampleDesc.Quality = g.SampleQuality;
+    fill_mesh_graphics_desc(g, draw_vs, ps_id, static_cast<uint32_t>(rs->signature().hash()), &d);
     auto state = com::create_object<PipelineState>(com::implements(kID3D12PipelineState), device_ref(this), rs);
     if (!state) {
         return kEOutOfMemory;
@@ -7167,13 +7009,15 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     state->initialize_guest_payload();
     state->mesh_ = bridge_->create_mesh_pipeline_state(d, stage_identity, output, &rs->signature());
     state->identities_ = {ms_id, ps_id};
+    state->dump_index_ = cap.dump_index;
     state->resolved_ = (state->mesh_->diagnostics() &
                         (bridge::BridgeDiag::UnknownShaderModule | bridge::BridgeDiag::MissingPipelineLayout)) == 0;
     count(xbox::Counter::MeshPipelineStates);
     return hand_out(std::move(state), riid, out);
 }
 
-HResult Device::create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out, bool amplification) {
+HResult Device::create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out, bool amplification,
+                                       uint32_t dump_index) {
     auto state = com::create_object<PipelineState>(com::implements(kID3D12PipelineState), device_ref(this),
                                                    com::Ref<RootSignature>{});
     if (!state) {
@@ -7182,6 +7026,7 @@ HResult Device::create_placeholder_pso(const std::string& reason, const Guid& ri
     state->initialize_guest_payload();
     state->unsupported_ = reason;
     state->amplification_ = amplification;
+    state->dump_index_ = dump_index;
     note_bad_argument("pipeline state not supported (" + reason + "): draws with it are skipped");
     return hand_out(std::move(state), riid, out);
 }
@@ -7324,7 +7169,7 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
     pso::D3D12ComputePsoDesc d{};
     DxilDigest cs_digest{};
     NativeStageRecord embedded_cs;
-    if (!read_shader(*this, g.CS, "CS", &d.cs, &cs_digest, &embedded_cs, xbox::EmbeddedStage::Cs)) {
+    if (!read_guest_shader(*this, g.CS, "CS", &d.cs, &cs_digest, &embedded_cs, xbox::EmbeddedStage::Cs)) {
         return kEInvalidArg;
     }
     if (d.cs == 0) {

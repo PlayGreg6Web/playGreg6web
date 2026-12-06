@@ -105,6 +105,7 @@ add_library(playgta6_core STATIC
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
+    gpu/mesh_pso_dump.cpp
     gpu/shader_pack_index.cpp
     gpu/pipeline_prewarm.cpp
     gpu/pipeline_prewarm_host.cpp
@@ -847,6 +848,10 @@ else()
     add_executable(test_uav_clear_and_indirect_mesh ../tests/test_uav_clear_and_indirect_mesh.cpp)
     target_link_libraries(test_uav_clear_and_indirect_mesh PRIVATE playgta6_core)
     add_test(NAME playgta6_uav_clear_and_indirect_mesh_tests COMMAND test_uav_clear_and_indirect_mesh)
+
+    add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
+    target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
+    add_test(NAME playgta6_mesh_pso_dump_tests COMMAND test_mesh_pso_dump)
 
     add_executable(test_bcpack ../tests/test_bcpack.cpp)
     target_link_libraries(test_bcpack PRIVATE playgta6_core)

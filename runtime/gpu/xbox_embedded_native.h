@@ -30,7 +30,7 @@
 
 namespace playgta6::gpu::d3d12_guest::xbox {
 
-enum class EmbeddedStage : uint8_t { Ls, Hs, Es, Gs, Vs, Ps, Ms, Cs };
+enum class EmbeddedStage : uint8_t { Ls, Hs, Es, Gs, Vs, Ps, Ms, Cs, As };
 
 struct EmbeddedProgram {
     EmbeddedStage stage = EmbeddedStage::Vs;

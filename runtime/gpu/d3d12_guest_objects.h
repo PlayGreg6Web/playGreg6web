@@ -939,13 +939,14 @@ public:
     // A pipeline state that binds as "unresolved" (draws skipped) for pipelines the layer cannot
     // build (mesh shaders, ...): handed out instead of a null pointer the caller would dereference.
     HResult create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out,
-                                   bool amplification = false);
+                                   bool amplification = false, uint32_t dump_index = 0xFFFFFFFFu);
     // G66: a mesh pipeline (stream with an MS subobject) emulated as the mesh stage run as compute
     // plus a draw over its output (bridge::MeshPipelineState) when the shader pack has the stage's
     // compute translation (bridge::mesh_compute_pack_key) with its mesh_output reflection; a
     // placeholder otherwise (and for amplification shaders).
     HResult create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const GuestShaderBytecode& ms,
-                            bool amplification, const Guid& riid, OutPtr out);
+                            bool amplification, const Guid& riid, OutPtr out,
+                            const GuestShaderBytecode& as = {});
     // True when at least one Compute entry in the shader pack has a reflection entry with
     // mesh_output (the only stages create_mesh_pso can resolve). Computed once lazily.
     bool mesh_pipelines_possible() const;
