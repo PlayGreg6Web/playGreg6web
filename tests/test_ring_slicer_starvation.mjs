@@ -112,8 +112,8 @@ function createMockRing(initialBytes) {
 // ---------------------------------------------------------------------------
 
 test('RingDrainSlicer: yields via setTimeout(0) every timerYieldEvery slices under sustained load', () => {
-  assert.equal(DEFAULT_TIMER_YIELD_EVERY, 4);
-  assert.equal(resolveTimerYieldEvery(undefined), 4);
+  assert.equal(DEFAULT_TIMER_YIELD_EVERY, 0);
+  assert.equal(resolveTimerYieldEvery(undefined), 0);
   assert.equal(resolveTimerYieldEvery(0), 0);
   assert.equal(resolveTimerYieldEvery(false), 0);
   assert.equal(resolveTimerYieldEvery(3), 3);

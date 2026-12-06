@@ -28,7 +28,12 @@
       resolveCommandInputSlice,
       scanCommandViewPresents,
       syncDeviceRecoveryGenerationOnRingAttach,
+      invalidateBglCompatMemoForId,
     } = deps;
+    const maxRingDrainBatches =
+      typeof MAX_ZERO_ALLOC_RING_DRAIN_BATCHES === 'number' && MAX_ZERO_ALLOC_RING_DRAIN_BATCHES > 0
+        ? MAX_ZERO_ALLOC_RING_DRAIN_BATCHES
+        : 256;
 
     TargetProto.dispatchSingleRingPacket = function dispatchSingleRingPacket(processor, view, pktStart, opcode, payloadBytes) {
       const payloadOffset = pktStart + 8;
@@ -118,7 +123,7 @@
       // Wave-5/6 (#2191): Single-pass zero-copy per-packet ring draining via `drainInto`.
       if (useDrainInto) {
         let bytesDrained = 0;
-        for (let batch = 0; batch < MAX_ZERO_ALLOC_RING_DRAIN_BATCHES; batch += 1) {
+        for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
           processor._drainIntoPresents = 0;
           const res = processor.ring.drainInto(processor._onDrainIntoPacket, processor._drainIntoOpts);
           presents += processor._drainIntoPresents;
@@ -161,7 +166,7 @@
       // W284 / W359: Prefer zero-alloc direct-view span draining when supported by the attached ring.
       if (hasDrainBatchZeroAlloc) {
         let bytesDrained = 0;
-        for (let batch = 0; batch < MAX_ZERO_ALLOC_RING_DRAIN_BATCHES; batch += 1) {
+        for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
           processor._zeroAllocDrainPresents = 0;
           processor._zeroAllocDrainSpanBytes = 0;
           const res = processor.ring.drainBatchZeroAlloc(
@@ -878,7 +883,11 @@
           return 1;
         case OPCODES.DESTROY_RESOURCE:
           if (payloadBytes >= 4) {
-            processor._handleDestroyResource(view.getUint32(payloadOffset, true));
+            const destroyId = view.getUint32(payloadOffset, true);
+            if (invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
+              invalidateBglCompatMemoForId(processor._getRenderStateExtension(), destroyId);
+            }
+            processor._handleDestroyResource(destroyId);
           }
           break;
         case OPCODES.CREATE_TEXTURE:
