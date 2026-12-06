@@ -1128,6 +1128,12 @@
         height: 0,
       };
       this._coalescePrePassRunCmds = [];
+      this._frameGraphTracer = null;
+    }
+
+    attachFrameGraphTracer(tracer) {
+      this._frameGraphTracer = tracer && tracer.enabled ? tracer : null;
+      return this._frameGraphTracer;
     }
 
     getGuardStats() {
