@@ -615,15 +615,55 @@ test('W100 handler recovery is bounded to maxDeviceRecoveries and never rejects'
   );
 
   assert.deepEqual(rejections, []);
-  assert.equal(recoverCalls, 3);
+  assert.equal(recoverCalls, 5);
   const stats = handler.processor.getDeviceLossStats();
   assert.equal(stats.deviceLostCount, 1);
   assert.equal(stats.deviceRecoveredCount, 0);
-  assert.equal(stats.deviceRecoveryFailedCount, 3);
+  assert.equal(stats.deviceRecoveryFailedCount, 5);
   assert.equal(stats.deviceRecovering, false);
   assert.equal(handler.processor.frameCount, 0);
-  assert.equal(lines.filter((l) => /recovery failed/.test(l.message)).length, 3);
+  assert.equal(lines.filter((l) => /recovery failed/.test(l.message)).length, 5);
   assert.equal(lines.filter((l) => /budget exhausted/.test(l.message)).length, 1);
+});
+
+test('W100 failed recovery retries on a backoff timer without another loss signal (#2419 TDR)', async () => {
+  const first = createMockDevice('first');
+  const second = createMockDevice('second');
+  const { gpu } = createMockGpu([first.device]);
+  const { canvas } = createMockCanvas();
+  const { logger, lines } = createLogger();
+  let recoverCalls = 0;
+  const handler = createWgpuWorkerHandler({
+    postMessage: () => {},
+    enableSwapchain: false,
+    logger,
+    deviceRecoveryMinIntervalMs: 0,
+    recoverGpuDevice: async () => {
+      recoverCalls += 1;
+      // Chrome's GPU process still holds the removed D3D12 device right after a TDR.
+      if (recoverCalls === 1) throw new Error('D3D12 create command queue failed with DXGI_ERROR_DEVICE_REMOVED');
+      return { device: second.device, ctx: null, format: 'bgra8unorm' };
+    },
+  });
+
+  await withMockNavigatorGpu(gpu, async () => {
+    await handler.handleMessage({ init: true, canvas, width: 64, height: 64 });
+    handler.processor._deviceRecoveryRetryBaseMs = 5;
+    first.device.lose({ reason: 'unknown', message: 'DXGI_ERROR_DEVICE_HUNG' });
+    await settle(2);
+    assert.equal(recoverCalls, 1);
+    assert.equal(handler.processor.getDeviceLossStats().deviceRecoveryFailedCount, 1);
+    // No frames and no further device.lost: only the retry timer can start attempt 2.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await settle(2);
+  });
+
+  assert.equal(recoverCalls, 2);
+  const stats = handler.processor.getDeviceLossStats();
+  assert.equal(stats.deviceRecoveredCount, 1);
+  assert.equal(stats.deviceLostCount, 1);
+  assert.equal(handler.processor.device, second.device);
+  assert.equal(lines.filter((l) => /device recovered \(attempt 2\/5/.test(l.message)).length, 1);
 });
 
 test('W100 handler rate-limits recovery attempts by deviceRecoveryMinIntervalMs', async () => {

@@ -42,6 +42,30 @@
       return Boolean(job && (job.isGraphics !== false || job.hasRenderWaiter === true));
     }
 
+    // #2419: a non-mega compute shader whose pipeline is dispatched (or that has starved) is
+    // compiled without the readback / pipeline-capacity defers. Those defers re-arm after every
+    // compile, and in game the APC is always full and a readback is almost always pending, so the
+    // pump ran one compile per worker task: ~1.4 compute modules/s, 500+ pipelines stuck > 60 s.
+    const URGENT_COMPUTE_AGE_MS = 2000;
+    const URGENT_COMPUTE_SYNC_PER_SLICE = 4;
+
+    function isUrgentComputeJob(job, nowMs) {
+      if (!job || isGraphicsJob(job)) return false;
+      const bytes = typeof job.byteLength === 'number' ? job.byteLength : Number.MAX_SAFE_INTEGER;
+      if (bytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) return false;
+      const age = getJobAgeMs(job, nowMs);
+      return age >= DEFAULT_NON_MEGA_STARVATION_AGE_MS || (job.demandPromoted === true && age >= URGENT_COMPUTE_AGE_MS);
+    }
+
+    function pumpStats(processor) {
+      if (!processor._rangedPumpStats) {
+        processor._rangedPumpStats = {
+          readbackYields: 0, capacityYields: 0, urgentBypasses: 0, compiles: 0, urgentCompiles: 0, syncMs: 0, maxSyncMs: 0,
+        };
+      }
+      return processor._rangedPumpStats;
+    }
+
     function getJobAgeMs(job, nowMs) {
       if (!job || typeof job.enqueuedMs !== 'number' || !Number.isFinite(job.enqueuedMs)) {
         return 0;
@@ -994,21 +1018,25 @@
           : nowStartMs;
       let startedInSlice = 0;
       let bypassedPipelineCapacity = false;
+      const stats = pumpStats(processor);
 
       while (
         processor._rangedShaderCompileQueue.length > 0 &&
         processor._rangedShaderMegaInFlight !== true &&
         (maxConc === 0 || processor._activeRangedShaderCompiles < maxConc)
       ) {
+        const nextJob = processor._rangedShaderCompileQueue[this._selectNextRangedShaderIndex(processor)];
+        const nextUrgent = isUrgentComputeJob(nextJob, processor._getNowMs());
         // #2419 / #663: Yield ranged shader compiles while GPU readbacks (`mapAsync`) are active so
         // heavy `createShaderModule` calls never starve guest readback fences into 2s timeouts.
-        if (this._hasPendingReadbacksForShaderDefer(processor)) {
+        if (!nextUrgent && this._hasPendingReadbacksForShaderDefer(processor)) {
           const nowRb = processor._getNowMs();
           if (!processor._rangedShaderReadbackYieldStartMs) {
             processor._rangedShaderReadbackYieldStartMs = nowRb;
           }
           if (nowRb - processor._rangedShaderReadbackYieldStartMs < DEFAULT_READBACK_DEFER_MAX_MS) {
             processor._rangedShaderWaitingForReadbacks = true;
+            stats.readbackYields += 1;
             processor._rangedShaderTurnSyncCompiles = 0;
             processor._rangedShaderTurnStartMs = 0;
             processor._scheduleRangedShaderCompilePump(true, DEFAULT_STALLED_SHADER_YIELD_MS);
@@ -1021,7 +1049,6 @@
           processor._rangedShaderWaitingForReadbacks = false;
         }
 
-        const nextJob = processor._rangedShaderCompileQueue[this._selectNextRangedShaderIndex(processor)];
         const nextJobBytes =
           nextJob && typeof nextJob.byteLength === 'number' && Number.isFinite(nextJob.byteLength)
             ? nextJob.byteLength
@@ -1035,7 +1062,9 @@
         // capacity so shader compiles and pipeline compiles never pile up on Dawn simultaneously,
         // bounded by `_maxPipelineCapacityYieldMs` (or extended backoff for mega-shaders / stalls)
         // so slow compiles never starve Present or fence readbacks.
+        if (nextUrgent) stats.urgentBypasses += 1;
         if (
+          !nextUrgent &&
           !this._nextRangedShaderIsSlotAwaited(processor) &&
           (processor._isAsyncPipelineCacheAtCapacity() ||
             (nextIsMega && this._hasAsyncPipelineWork(processor)))
@@ -1076,6 +1105,7 @@
             effectiveMaxYieldMs === 0 ||
             yieldElapsedMs < effectiveMaxYieldMs;
           if (canStillYield) {
+            stats.capacityYields += 1;
             processor._rangedShaderTurnSyncCompiles = 0;
             processor._rangedShaderTurnStartMs = 0;
             processor._scheduleRangedShaderCompilePump(true, yieldStepMs);
@@ -1148,6 +1178,7 @@
         }
 
         const compileStartMs = processor._getNowMs();
+        const jobUrgent = isUrgentComputeJob(job, compileStartMs);
         let outcome = null;
         try {
           outcome = job.runCompile();
@@ -1155,6 +1186,10 @@
           outcome = null;
         }
         const compileDurationMs = Math.max(0, processor._getNowMs() - compileStartMs);
+        stats.compiles += 1;
+        if (jobUrgent) stats.urgentCompiles += 1;
+        stats.syncMs += compileDurationMs;
+        if (compileDurationMs > stats.maxSyncMs) stats.maxSyncMs = compileDurationMs;
 
         if (!outcome || typeof outcome !== 'object') {
           // Job was superseded, oversized, or threw before creating a shader module — release slot immediately.
@@ -1284,7 +1319,9 @@
           if (hasMoreRangedWork) {
             const elapsedAfter = processor._getNowMs() - sliceStartMs;
             const hitSyncSliceCap =
-              maxSyncPerSlice > 0 && processor._rangedShaderTurnSyncCompiles >= maxSyncPerSlice;
+              maxSyncPerSlice > 0 &&
+              processor._rangedShaderTurnSyncCompiles >=
+                (jobUrgent && maxSyncPerSlice < URGENT_COMPUTE_SYNC_PER_SLICE ? URGENT_COMPUTE_SYNC_PER_SLICE : maxSyncPerSlice);
             const megaCooldown =
               isMegaShader || compileDurationMs >= 250
                 ? this._resolveMegaShaderCooldownMs(processor)

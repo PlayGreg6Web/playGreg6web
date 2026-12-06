@@ -138,6 +138,7 @@
         }
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
+        ps.verifiedComputePass = null;
       }
       return effectiveOffsets;
     };
@@ -636,6 +637,7 @@
         ps.deferredRenderBindGroupIsRemappedMask = (ps.deferredRenderBindGroupIsRemappedMask & ~bit) >>> 0;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
+        ps.verifiedComputePass = null;
       }
       if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
         rsExt._recordPassBindGroup(pass, groupIndex, rawBg, dyn, ps ? ps.activePassKind : null);
@@ -766,6 +768,7 @@
         if (bgDesc) ps.activeGroupDescs[groupIndex] = bgDesc;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
+        ps.verifiedComputePass = null;
       }
       if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
         rsExt._recordPassBindGroup(pass, groupIndex, bg, dyn, isCompute ? 'compute' : 'render');

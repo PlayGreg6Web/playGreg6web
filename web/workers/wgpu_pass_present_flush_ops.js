@@ -140,6 +140,9 @@
       ps.activeComputePipelineId = null;
       ps.specializedActiveKey = null;
       ps.cachedFrameSummary = null;
+      ps.verifiedComputePass = null;
+      ps.verifiedComputePipe = null;
+      ps.verifiedComputeBgGen = -1;
       clearFrameGroupBindings(ps);
       processor._clearPresentPassBindings();
 
@@ -170,7 +173,19 @@
         const cmd = cmds[i];
         switch (cmd.type) {
           case 'setPipeline': {
-            const pass = processor._ensurePresentRenderPass(cmd.pipelineId);
+            const basePipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
+            if (
+              ps.activePassKind === 'render' && ps.activePass && ps.activePipelineId === cmd.pipelineId &&
+              ps.specializedActiveKey === null && !ps.activePipelinePassPending && !ps.activePipelinePassIncompatible &&
+              basePipeline !== null && basePipeline === ps.activePipeline && basePipeline.destroyed !== true &&
+              ps.activePipelinePassFormatsChecked === ps.activePassFormats &&
+              processor._activePassState && processor._activePassState.pipeline === basePipeline
+            ) {
+              processor._redundantStateCallsSkipped += 1;
+              processor._redundantStateSkippedBreakdown.pipeline += 1;
+              break;
+            }
+            const pass = ps.activePassKind === 'render' && ps.activePass ? ps.activePass : processor._ensurePresentRenderPass(cmd.pipelineId);
             ps.activePipelineId = cmd.pipelineId;
             ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
             ps.specializedActiveKey = null;
@@ -193,7 +208,6 @@
                 'render'
               );
             }
-            const basePipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
             if (basePipeline) {
               const compatRes = this._resolvePassCompatibleRenderPipeline(
                 processor,
@@ -313,7 +327,9 @@
                   false,
                   rsExt,
                   null,
-                  passControl
+                  passControl,
+                  null,
+                  this._scratchApplyBgResult
                 );
                 if (bgRes.overLimits) {
                   processor._bindPresentBindGroup(
@@ -384,10 +400,26 @@
             break;
           }
           case 'setComputePipeline': {
-            const pass = processor._ensurePresentComputePass(cmd.pipelineId);
+            const pipeline = processor.computePipelines.get(cmd.pipelineId);
+            if (
+              ps.activePassKind === 'compute' && ps.activePass && ps.activeComputePipelineId === cmd.pipelineId &&
+              this._computePassHasPipeline && ps.computePassHasPipeline &&
+              pipeline && pipeline.destroyed !== true && pipeline === ps.activeComputePipeline &&
+              processor._activePassState && processor._activePassState.pipeline === pipeline
+            ) {
+              processor._redundantStateCallsSkipped += 1;
+              processor._redundantStateSkippedBreakdown.pipeline += 1;
+              break;
+            }
+            if (visualProbe && ps.activePassKind === 'render' && typeof visualProbe.noteIndirectDispatch === 'function') {
+              processor._endPresentActivePass();
+              visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+            }
+            const pass = ps.activePassKind === 'compute' && ps.activePass ? ps.activePass : processor._ensurePresentComputePass(cmd.pipelineId);
             ps.activeComputePipelineId = cmd.pipelineId;
             ps.activeComputePipeline = null;
             ps.autoLayoutBoundGroupsMask = 0;
+            ps.verifiedComputePass = null;
             this._computePassHasPipeline = false;
             ps.computePassHasPipeline = false;
             if (hasRsPipelineLayoutHook) {
@@ -402,7 +434,6 @@
                 'compute'
               );
             }
-            const pipeline = processor.computePipelines.get(cmd.pipelineId);
             if (pipeline && pipeline.destroyed !== true && pass) {
               try {
                 processor._passSetPipeline(pass, pipeline);
@@ -430,7 +461,11 @@
           }
           case 'dispatchCompute': {
             const activeComputeId = ps.activeComputePipelineId;
-            if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
+            const liveActiveCompute =
+              ps.activeComputePipeline !== null && ps.activeComputePipeline.destroyed !== true
+                ? ps.activeComputePipeline
+                : null;
+            if (activeComputeId !== null && !liveActiveCompute && !processor.computePipelines.get(activeComputeId)) {
               if (processor.isAsyncPipelinePending(activeComputeId)) {
                 this._promotePendingAsyncPipeline(processor, activeComputeId, 'compute');
                 processor._pendingAsyncPipelineSkips += 1;
@@ -458,40 +493,36 @@
               this._overLimitDispatchSkips += 1;
               break;
             }
-            let pass = processor._ensurePresentComputePass();
-            if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
-              this._noPipelineDispatchSkips += 1;
-              break;
-            }
-            if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
-              if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
-                this._overLimitDispatchSkips += 1;
-              } else {
-                this._bglMismatchDispatchSkips += 1;
-                processor._unboundBindGroupCount += 1;
-              }
-              break;
-            }
-            if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
-              this._bglMismatchDispatchSkips += 1;
-              break;
-            }
-            const aliasedComputePass = this._resolveAliasesBeforeComputeDispatch(processor);
-            if (aliasedComputePass) pass = aliasedComputePass;
+            let pass = ps.activePassKind === 'compute' && ps.activePass ? ps.activePass : processor._ensurePresentComputePass();
             if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
               this._noPipelineDispatchSkips += 1;
               break;
             }
             if (
-              !this._verifyComputePassBindGroupsBeforeDispatch(
-                processor,
-                pass,
-                activeComputeId,
-                'DispatchCompute',
-                rsExt
-              )
+              !(liveActiveCompute !== null && ps.verifiedComputePass === pass &&
+                ps.verifiedComputePipe === liveActiveCompute && ps.verifiedComputeBgGen === ps.bindGroupStateGen)
             ) {
-              break;
+              if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
+                if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) this._overLimitDispatchSkips += 1;
+                else { this._bglMismatchDispatchSkips += 1; processor._unboundBindGroupCount += 1; }
+                break;
+              }
+              if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
+                this._bglMismatchDispatchSkips += 1;
+                break;
+              }
+              const aliasedComputePass = this._resolveAliasesBeforeComputeDispatch(processor);
+              if (aliasedComputePass) pass = aliasedComputePass;
+              if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
+                this._noPipelineDispatchSkips += 1;
+                break;
+              }
+              if (!this._verifyComputePassBindGroupsBeforeDispatch(processor, pass, activeComputeId, 'DispatchCompute', rsExt)) {
+                break;
+              }
+              if (liveActiveCompute !== null) {
+                ps.verifiedComputePass = pass; ps.verifiedComputePipe = liveActiveCompute; ps.verifiedComputeBgGen = ps.bindGroupStateGen;
+              }
             }
             try {
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
@@ -621,12 +652,14 @@
               const capturePass = this._captureIndirectArgsForBreadcrumbs(processor, dispatchBuf, dispatchOff, rsExt);
               if (capturePass) pass = capturePass;
             }
+            if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
+              const probeBuf = typeof dispatchBuf.usage === 'number' && (dispatchBuf.usage & 0x0004) === 0 ? buffer : dispatchBuf;
+              visualProbe.noteIndirectDispatch('dispatchIndirect', activeComputeId, probeBuf, probeBuf === dispatchBuf ? dispatchOff : cmd.offset, ps, processor);
+              if (ps.activePass && ps.activePassKind === 'compute') pass = ps.activePass;
+            }
             try {
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
-              if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
-                visualProbe.noteIndirectDispatch('dispatchIndirect', activeComputeId, dispatchBuf, dispatchOff, ps, processor);
-              }
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
@@ -641,6 +674,7 @@
             }
             break;
           }
+          case 'renderState':
           default:
             if (typeof cmd.run === 'function') {
               const meta = cmd._wgpuMeta || null;
@@ -648,63 +682,40 @@
                 if (meta && meta.kind === 'setBindGroup2') {
                   const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
                   const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
-                  const extBgDesc =
-                    cmd.bindGroupDesc ||
-                    (rsExt && rsExt.bindGroupDescriptors
-                      ? rsExt.bindGroupDescriptors.get(meta.bindGroupId) || null
-                      : null);
+                  const extBgDesc = cmd.bindGroupDesc || (rsExt && rsExt.bindGroupDescriptors ? rsExt.bindGroupDescriptors.get(meta.bindGroupId) || null : null);
                   const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-                  let ranDirectly = false;
                   const bgRes = this._applyBindGroupWithAutoLayoutGuard(
-                    processor,
-                    ps.activePass,
-                    ps.activePassKind === 'compute',
-                    meta.groupIndex,
-                    meta.bindGroupId,
-                    bg,
-                    extBgDesc,
-                    cmd.offsets || null,
-                    isAlreadyRemapped,
-                    rsExt,
-                    (ctl) => {
-                      ranDirectly = true;
-                      cmd.run(ctl);
-                    },
-                    passControl,
-                    cmd
+                    processor, ps.activePass, ps.activePassKind === 'compute',
+                    meta.groupIndex, meta.bindGroupId, bg, extBgDesc, cmd.offsets || null,
+                    isAlreadyRemapped, rsExt, cmd, passControl, cmd, this._scratchApplyBgResult
                   );
                   if (ps.activePass) {
-                    if (ranDirectly && !cmd.bindGroup) {
-                      processor._invalidateActivePassBindGroup(meta.groupIndex);
-                    }
+                    if (bgRes.ranDirectly && !cmd.bindGroup) processor._invalidateActivePassBindGroup(meta.groupIndex);
                     if (!bgRes.isNoop) {
                       const effectiveBg = bgRes.unbound ? null : bgRes.remappedBg || bg;
                       const isOverLimitBg = Boolean(
                         bgRes.overLimits ||
-                          (!effectiveBg &&
-                            !bgRes.unbound &&
-                            ((bgMeta && bgMeta.overLimits === true) ||
-                              (extBgDesc && extBgDesc.overLimits === true)))
+                          (!effectiveBg && !bgRes.unbound && ((bgMeta && bgMeta.overLimits === true) || (extBgDesc && extBgDesc.overLimits === true)))
                       );
                       processor._bindPresentBindGroup(
-                        meta.groupIndex,
-                        meta.bindGroupId,
+                        meta.groupIndex, meta.bindGroupId,
                         isOverLimitBg || bgRes.unbound ? null : effectiveBg || SENTINEL_BOUND_BIND_GROUP,
                         isOverLimitBg ? bgMeta || OVER_LIMIT_BG_META : bgMeta
                       );
                     }
                   }
                 } else {
+                  ps.verifiedComputePass = null;
                   cmd.run(passControl);
+                  if (visualProbe && !ps.activePass && typeof visualProbe.noteIndirectDispatch === 'function') {
+                    visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+                  }
                   if (meta && meta.kind === 'beginRenderPass' && ps.activePassKind === 'render') {
                     this._updatePassFormatsFromDecodedBeginRenderPass(processor, cmd._decoded);
                   }
                 }
               } catch (err) {
-                processor._recordOpValidationError(
-                  meta && meta.kind ? meta.kind : 'RenderStatePassCommand',
-                  err
-                );
+                processor._recordOpValidationError(meta && meta.kind ? meta.kind : 'RenderStatePassCommand', err);
               }
             }
             break;
@@ -713,6 +724,9 @@
 
       ps.allowMidFrameSubmitSplit = false;
       processor._endPresentActivePass();
+      if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
+        visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+      }
       if (visualProbe && typeof this._flushVisualProbeActivePass === 'function') {
         this._flushVisualProbeActivePass(processor);
       }
@@ -1165,6 +1179,8 @@
         ps.activePass = null;
         ps.activePassKind = null;
         ps.cachedFrameSummary = null;
+        ps.verifiedComputePass = null;
+        ps.verifiedComputePipe = null;
         passControl.encoder = null;
         passControl.swapchainTexture = null;
         passControl.swapchainView = null;

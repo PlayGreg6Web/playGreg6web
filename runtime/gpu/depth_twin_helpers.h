@@ -73,7 +73,15 @@ inline const char* depth_twin_wgsl_storage_format(uint8_t twin_format) noexcept 
 // - r32float: `d` directly (100% lossless for any depth format).
 // - r32uint / r16uint backing a 16-bit unorm depth plane (Depth16Unorm or Xbox D16_UNORM_S8_UINT
 //   promoted to Depth24PlusStencil8): integer `u32(round(clamp(d, 0.0, 1.0) * 65535.0))`.
+// - r32uint backing a 24-bit unorm depth plane (D24_UNORM_S8_UINT / R24G8_TYPELESS on
+//   Depth24Plus / Depth24PlusStencil8): integer `u32(round(clamp(d, 0.0, 1.0) * 16777215.0))`.
 // - r32uint backing a 32-bit float depth plane (D32_FLOAT / D32_FLOAT_S8X24_UINT): `bitcast<u32>(d)`.
+inline bool is_unorm24_depth_wgpu_format(uint8_t depth_format) noexcept {
+    using F = pso::WgpuTextureFormat;
+    const F fmt = static_cast<F>(depth_format);
+    return fmt == F::Depth24Plus || fmt == F::Depth24PlusStencil8;
+}
+
 inline std::string depth_twin_encode(uint8_t depth_format, uint8_t twin_format, bool depth_unorm16 = false) {
     if (!is_uint_depth_twin_format(twin_format)) {
         return "d";
@@ -81,7 +89,13 @@ inline std::string depth_twin_encode(uint8_t depth_format, uint8_t twin_format, 
     const bool unorm16 = depth_unorm16 ||
                          depth_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Depth16Unorm) ||
                          twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R16Uint);
-    return unorm16 ? "u32(round(clamp(d, 0.0, 1.0) * 65535.0))" : "bitcast<u32>(d)";
+    if (unorm16) {
+        return "u32(round(clamp(d, 0.0, 1.0) * 65535.0))";
+    }
+    if (is_unorm24_depth_wgpu_format(depth_format)) {
+        return "u32(round(clamp(d, 0.0, 1.0) * 16777215.0))";
+    }
+    return "bitcast<u32>(d)";
 }
 
 inline std::string depth_twin_in_wgsl(uint8_t depth_format, uint8_t twin_format, bool depth_unorm16 = false) {
@@ -117,7 +131,11 @@ inline std::string depth_twin_out_wgsl(uint8_t depth_format, uint8_t twin_format
     if (!uint_twin) {
         decode = "v.x";
     } else if (unorm16) {
-        decode = "f32(v.x & 0xFFFFu) / 65535.0";
+        // Match guest `f32(class_id) * (1.0 / 65535.0)` bit-for-bit (`0x37800080`) so 24-bit
+        // unorm `depthCompare == equal` passes across all 65,536 16-bit class values.
+        decode = "f32(v.x & 0xFFFFu) * bitcast<f32>(0x37800080u)";
+    } else if (is_unorm24_depth_wgpu_format(depth_format)) {
+        decode = "f32(v.x & 0xFFFFFFu) / 16777215.0";
     } else {
         decode = "bitcast<f32>(v.x)";
     }

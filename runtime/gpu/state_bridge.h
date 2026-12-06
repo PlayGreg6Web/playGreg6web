@@ -59,6 +59,7 @@
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/indirect_dispatch_split.h"
 #include "gpu/indirect_skip_table.h"
+#include "gpu/mesh_interstage_remap.h"
 #include "gpu/pso_cache.h"
 #include "gpu/recorded_resource_counts.h"
 #include "gpu/ring_span_guard.h"
@@ -67,6 +68,7 @@
 #include "gpu/ro_pack_direct.h"
 #include "gpu/rt_arena.h"
 #include "gpu/ro_pack_reuse.h"
+#include "gpu/uav_clear_bridge.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
 #include "gpu/texture_va_lookup.h"
@@ -328,7 +330,7 @@ struct BridgeOptions {
     pso::MidPassClearPolicy mid_pass_clear = pso::MidPassClearPolicy::SplitPass;
     uint32_t max_texture_dimension_2d = 8192;
     // Uniform ring for root constants (bound with dynamic offsets). Must hold one frame's worth.
-    uint32_t root_constant_ring_bytes = 1u << 20;
+    uint32_t root_constant_ring_bytes = 16u << 20;
     // Uniform-buffer bindings whose offset is not a multiple of kUniformOffsetAlignment (WebGPU's
     // minUniformBufferOffsetAlignment), or that are smaller than the stage's uniform block with no
     // room behind them in their buffer, are relocated through this hook: given the binding's GPU
@@ -484,7 +486,7 @@ inline constexpr uint32_t kMaxIndirectCommands = 256;
 // WebGPU's default maxComputeWorkgroupsPerDimension: dispatch arguments are clamped to it.
 inline constexpr uint32_t kMaxIndirectWorkgroups = 65535;
 // The clamp pass's output ring (one window of kMaxIndirectCommands records per execution).
-inline constexpr uint32_t kIndirectRingBytes = 1u << 18;
+inline constexpr uint32_t kIndirectRingBytes = 2u << 20;
 inline constexpr uint32_t kIndirectWindowBytes =
     kMaxIndirectCommands * 28u > indirect_split::kWindowBytes ? kMaxIndirectCommands * 28u : indirect_split::kWindowBytes;
 // Encoded size of one clamp pass (params write, pipeline, bind group, dispatch): a batch slot.
@@ -541,7 +543,6 @@ struct MeshOutputLayout {
     uint32_t max_primitives = 0;  // 1..256
     uint32_t vertex_words = 0;    // 4 (position) + 4 per attribute location (at most kMaxMeshAttributes)
 };
-inline constexpr uint32_t kMaxMeshAttributes = 15;
 inline constexpr uint32_t kMeshOutputGroup = 3;
 // The runtime's mesh output buffer: every mesh dispatch writes it from offset 0 (GPU-ordered).
 inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
@@ -556,8 +557,8 @@ constexpr uint64_t mesh_compute_pack_key(uint64_t mesh_stage_key) noexcept {
 }
 // The runtime vertex shader of a mesh draw (entry point vs_main) and the shader identity it is
 // registered under (one per output layout).
-std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout);
-uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout) noexcept;
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr);
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr) noexcept;
 class MeshPipelineState;
 
 struct ViewRecord {
@@ -1266,8 +1267,9 @@ private:
         uint32_t pipeline = 0;
     };
     RoPackCopyPipeline ro_pack_copy_pipeline(CommandEncoder& encoder);
-    uint32_t ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t src_buffer,
-                                uint32_t dst_buffer, CommandEncoder& encoder);
+    uint32_t ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t src_buffer, uint32_t dst_buffer, CommandEncoder& encoder);
+    RoPackCopyPipeline uav_clear_pipeline(CommandEncoder& encoder);
+    uint32_t uav_clear_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t dst_buffer, CommandEncoder& encoder);
     ro_pack::Slice ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
     bool ro_pack_reuse_place(const ro_pack::PackPlan& plan, CommandEncoder& encoder, ro_pack_reuse::Placement* out);
     // Unified runtime-owned group-3 bind group for any non-RT subset of {ro_pack, st_spill}.
@@ -1490,6 +1492,7 @@ private:
     ro_pack::MegaBufferPool ro_pack_pool_;
     ro_pack_reuse::Store ro_reuse_store_;  // under objects_mutex_
     std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch
+    std::unique_ptr<uav_clear::DeviceState> uav_clear_;  // GPU ClearUnorderedAccessView state (#2419)
     StSpillPipeline st_spill_clear_{};
     std::unordered_map<uint32_t, BoundedGroupEntry, SplitMix32Hash> st_spill_clear_groups_;
     std::deque<std::pair<uint64_t, uint32_t>> st_spill_clear_group_lru_;
@@ -1865,14 +1868,14 @@ public:
     d3d::Status SetComputeRootSignature(const d3d::RootSignature* signature);
     d3d::Status SetGraphicsRootDescriptorTable(uint32_t parameter_index, d3d::GpuDescriptorHandle base);
     d3d::Status SetComputeRootDescriptorTable(uint32_t parameter_index, d3d::GpuDescriptorHandle base);
-    d3d::Status SetGraphicsRoot32BitConstants(uint32_t parameter_index, uint32_t num_values,
-                                              const uint32_t* values, uint32_t dest_offset);
-    d3d::Status SetComputeRoot32BitConstants(uint32_t parameter_index, uint32_t num_values,
-                                             const uint32_t* values, uint32_t dest_offset);
+    d3d::Status SetGraphicsRoot32BitConstants(uint32_t parameter_index, uint32_t num_values, const uint32_t* values, uint32_t dest_offset);
+    d3d::Status SetComputeRoot32BitConstants(uint32_t parameter_index, uint32_t num_values, const uint32_t* values, uint32_t dest_offset);
     d3d::Status SetGraphicsRootConstantBufferView(uint32_t parameter_index, uint64_t gpu_address);
     d3d::Status SetComputeRootConstantBufferView(uint32_t parameter_index, uint64_t gpu_address);
     d3d::Status SetGraphicsRootShaderResourceView(uint32_t parameter_index, uint64_t gpu_address);
+    d3d::Status SetComputeRootShaderResourceView(uint32_t parameter_index, uint64_t gpu_address);
     d3d::Status SetGraphicsRootUnorderedAccessView(uint32_t parameter_index, uint64_t gpu_address);
+    d3d::Status SetComputeRootUnorderedAccessView(uint32_t parameter_index, uint64_t gpu_address);
 
     // Work.
     void DrawInstanced(uint32_t vertex_count_per_instance, uint32_t instance_count,
@@ -1906,16 +1909,13 @@ public:
         dispatch_written_.clear();
     }
 
-    // G66 read-back: ends the open render pass (pending clears first, as for a copy) and emits a
-    // ReadbackBuffer / ReadbackTexture packet naming `resource_id`. Returns the encoder offset of
-    // the payload (the caller patches its sequence number at execution), or SIZE_MAX when the list
-    // is not writable.
+    // G66 read-back: ends the open render pass (pending clears first) and emits ReadbackBuffer / ReadbackTexture.
     size_t Readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id);
-
-    // Query packets (kGpuOpcodeQuery / kGpuOpcodeResolveQuery). A begin / end goes into the stream where
-    // the recording is (inside an open render pass: the consumer counts the pass's draws); a resolve
-    // (`ends_pass`) ends the pass first like a copy and names its destination buffer `resource_id`.
+    // Query packets (kGpuOpcodeQuery / kGpuOpcodeResolveQuery); `ends_pass` ends any open render pass first.
     void QueryPacket(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id, bool ends_pass);
+    // GPU-ordered compute copy & UAV buffer clear passes (#2419).
+    bool CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_t src_id, uint64_t src_offset, uint64_t bytes);
+    bool ClearBuffer(uint32_t dst_id, uint64_t dst_offset, uint64_t bytes, const uint32_t values[4], uint32_t stride_words = 1);
 
     // Emits a WriteTexture packet into this command list's encoder stream (G49b).
     void WriteTexture(uint32_t texture_id, uint32_t mip_level, uint32_t origin_x, uint32_t origin_y,
@@ -1984,9 +1984,7 @@ private:
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
     void note_dyn_heap_writes();
-    // #2419: copies between the real ranges and the storage homes the bound compute groups write
-    // through (BoundGroup::home_writes): in = real -> home before the dispatch, else home -> real
-    // after it. True when copies were emitted (the stage's pipeline and groups must be set again).
+    // #2419: sync storage relocation homes (home_writes / home_reads) before (in=true) and after compute dispatch.
     bool emit_home_copies(bool in);
     uint64_t dyn_list_serial_ = 0;
     std::vector<dyn_heap::CopyOp> dyn_copies_scratch_;
@@ -2012,9 +2010,8 @@ private:
         };
         std::vector<WrittenBuffer> written_buffers;
         std::vector<WrittenBuffer> home_writes;  // writable storage bindings of a relocation home (#2419)
-        // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
-        // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
-        // of its own (MemoryBindGroup::set_offsets).
+        std::vector<WrittenBuffer> home_reads;   // read-only storage bindings of a relocation home (#2419)
+        // #663: the cache entry bound (its key hash; 0 for an empty group) so shared groups rebind on change.
         uint64_t member = 0;
 
         const uint32_t* offsets_data() const noexcept {
@@ -2154,7 +2151,7 @@ private:
                              CommandEncoder& target);
     void add_usage(const d3d::BindGroupEntry& entry, const d3d::ShaderBinding& join);
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
-    uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index);
+    uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index, uint32_t dword_offset = 0);
     // allocate_root_constants for this recording: notes the lap (ring_laps_) and the wrap diagnostic.
     uint32_t allocate_ring(uint32_t bytes, bool* wrapped = nullptr);
     void sync_uav_dummy_target();
@@ -2397,38 +2394,24 @@ private:
         bool valid = false;
     };
     std::array<std::array<RootConstantOverride, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_override_{};
-    // Root constants last uploaded per (bind point, parameter): values + ring offset.
+    // Root constants last uploaded per (bind point, parameter, dword_offset): values + ring offset.
     struct RootConstantUpload {
         static constexpr size_t kInlineValues = d3d::kMaxRootSignatureDwords;
         std::array<uint32_t, kInlineValues> inline_values{};
         uint32_t value_count = 0;
         std::vector<uint32_t> heap_values;
         uint32_t offset = 0;
+        uint32_t parameter_index = 0;
+        uint32_t dword_offset = 0;
         bool valid = false;
 
-        bool matches(std::span<const uint32_t> values) const noexcept {
-            if (!valid || value_count != values.size()) {
-                return false;
-            }
-            if (value_count == 0) {
-                return true;
-            }
-            const uint32_t* stored = value_count <= kInlineValues ? inline_values.data() : heap_values.data();
-            return std::memcmp(stored, values.data(), value_count * sizeof(uint32_t)) == 0;
-        }
-        void assign(std::span<const uint32_t> values) {
-            value_count = static_cast<uint32_t>(values.size());
-            if (value_count <= kInlineValues) {
-                if (value_count != 0) {
-                    std::memcpy(inline_values.data(), values.data(), value_count * sizeof(uint32_t));
-                }
-                heap_values.clear();
-            } else {
-                heap_values.assign(values.begin(), values.end());
-            }
-        }
+        bool matches(std::span<const uint32_t> values) const noexcept;
+        void assign(std::span<const uint32_t> values);
     };
+    static constexpr size_t kSlicedRootUploadSlots = 16;
     std::array<std::array<RootConstantUpload, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_uploads_{};
+    std::array<std::array<RootConstantUpload, kSlicedRootUploadSlots>, d3d::kBindPointCount> sliced_root_uploads_{};
+    std::array<uint32_t, d3d::kBindPointCount> sliced_root_upload_next_{};
     RingLapRange ring_laps_{};
     uint32_t executions_ = 0;
 

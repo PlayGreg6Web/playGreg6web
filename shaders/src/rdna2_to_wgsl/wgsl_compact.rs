@@ -1,16 +1,18 @@
-//! Semantic-preserving post-Naga WGSL anonymous temporary identifier compaction.
+//! Semantic-preserving post-Naga WGSL compaction:
 //!
-//! Naga's WGSL backend names every unnamed baked expression `_e{arena_index}` using the raw
-//! expression arena handle index (e.g. `_e128450`, 8 bytes per occurrence). On large RDNA2
-//! compute shaders with tens of thousands of expressions, `_e<digits>` tokens alone account for
-//! ~30-35% of the emitted WGSL byte size and push many compute shaders past Chrome/Tint's 256 KiB
-//! compile cap.
-//!
-//! [`compact_wgsl_temp_names`] performs a lexer-aware, comment-preserving, dot-member-safe,
-//! collision-free bijective renaming of Naga's `_e<digits>` anonymous temporary identifiers to the
-//! shortest valid non-colliding WGSL identifiers (`_a`..`_Z`, `_a0`..`_ZZ`, `_a00`..`_ZZZ`, ...),
-//! sorted by descending usage frequency (deterministic tie-breaking by numeric index) and strictly
-//! never lengthening any identifier.
+//! 1. Redundant function-scope `var` zero-initializer stripping (`strip_redundant_wgsl_zero_inits`):
+//!    by WGSL spec §7.2, function-scope `var x: T;` declarations with an explicit type are already
+//!    zero-initialized (`0u`, `0i`, `+0.0`, `false`). Stripping `= 0u;`, `= 0i;`, `= 0f;` / `= 0.0;`,
+//!    and `= false;` on typed function-scope `var`s (never on untyped `var`, `let`, `const`,
+//!    `override`, `for(...)` headers, `-0.0`, or module-scope variables) shrinks WGSL losslessly.
+//! 2. Lexer-aware, comment-preserving, dot-member-safe, collision-free bijective renaming of:
+//!    - Naga's anonymous baked expression temporaries (`_e<digits>`), and
+//!    - Verbose translator-generated function-scope internal locals (`v_<2+digits>_`, `s_<2+digits>_`,
+//!      `ds_app_base_*`, `ds_cas_old_*`, `satomic_old_*`, `mtbuf_hw_*`, `mtbuf_w_*`, `lane_v*`,
+//!      `_c5tex_load_*`, `_c5tex_samp_*`, `_btex_load_*`, `_pg6_f32_bits_spill*`)
+//!    into the shortest valid non-colliding WGSL identifiers (`_a`..`_Z`, `_a0`..`_ZZ`, ...),
+//!    sorted by descending usage frequency and strictly never lengthening any identifier or
+//!    touching entry points, `@group`/`@binding` globals, structs/fields, parameters, or builtins.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +27,33 @@ fn is_naga_temp_ident(ident: &str) -> bool {
         && bytes[0] == b'_'
         && bytes[1] == b'e'
         && bytes[2..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` iff `ident` matches a verbose translator-generated internal function-scope local
+/// that can be safely shortened without affecting entry points, reflection, or structural markers.
+fn is_verbose_internal_local(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    // Multi-digit VGPR/SGPR locals: `v_10_`..`v_255_`, `s_10_`..`s_105_` (optional trailing `_`).
+    if bytes.len() >= 4 && matches!(bytes[0], b'v' | b's') && bytes[1] == b'_' {
+        let rest = &bytes[2..];
+        let digits = rest.strip_suffix(b"_").unwrap_or(rest);
+        if digits.len() >= 2 && digits.iter().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    const VERBOSE_PREFIXES: &[&str] = &[
+        "ds_app_base_",
+        "ds_cas_old_",
+        "satomic_old_",
+        "mtbuf_hw_",
+        "mtbuf_w_",
+        "lane_v",
+        "_c5tex_load_",
+        "_c5tex_samp_",
+        "_btex_load_",
+        "_pg6_f32_bits_spill",
+    ];
+    VERBOSE_PREFIXES.iter().any(|p| ident.starts_with(p))
 }
 
 /// Deterministic generator of valid WGSL identifiers of the form `_[a-zA-Z][0-9a-zA-Z]*`.
@@ -118,151 +147,194 @@ fn consume_numeric_literal(bytes: &[u8], i: &mut usize) {
     }
 }
 
-/// Lexer-aware, comment-preserving, collision-free renaming of Naga's `_e<digits>` anonymous
-/// temporary identifiers into shorter valid WGSL identifiers (`_a`..`_Z`, `_a0`..`_ZZ`, ...).
+/// Returns `true` iff `lit` is an exact non-negative WGSL zero literal valid for scalar `ty`
+/// (`u32`, `i32`, or `f32`). Strictly rejects negative zero (`-0.0`) because unary `-` is never
+/// part of `lit`.
+fn is_positive_zero_numeric_literal(lit: &str, ty: &str) -> bool {
+    let bytes = lit.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    match ty {
+        "u32" | "i32" => {
+            let expected_suffix = if ty == "u32" { b'u' } else { b'i' };
+            let core = match bytes.last().copied() {
+                Some(s) if s == expected_suffix => &bytes[..bytes.len() - 1],
+                Some(b'u' | b'i' | b'f' | b'h') => return false,
+                _ => bytes,
+            };
+            if let Some(hex) = core.strip_prefix(b"0x").or_else(|| core.strip_prefix(b"0X")) {
+                !hex.is_empty() && hex.iter().all(|&b| b == b'0')
+            } else {
+                !core.is_empty() && core.iter().all(|&b| b == b'0')
+            }
+        }
+        "f32" => {
+            let core = match bytes.last().copied() {
+                Some(b'f') => &bytes[..bytes.len() - 1],
+                Some(b'u' | b'i' | b'h') => return false,
+                _ => bytes,
+            };
+            if let Some(hex) = core.strip_prefix(b"0x").or_else(|| core.strip_prefix(b"0X")) {
+                let mantissa = match hex.iter().position(|&b| matches!(b, b'p' | b'P')) {
+                    Some(pos) => &hex[..pos],
+                    None => hex,
+                };
+                let mut saw_zero = false;
+                let mut dot_count = 0usize;
+                for &b in mantissa {
+                    if b == b'0' {
+                        saw_zero = true;
+                    } else if b == b'.' {
+                        dot_count += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                saw_zero && dot_count <= 1
+            } else {
+                let mantissa = match core.iter().position(|&b| matches!(b, b'e' | b'E')) {
+                    Some(pos) => &core[..pos],
+                    None => core,
+                };
+                let mut saw_zero = false;
+                let mut dot_count = 0usize;
+                for &b in mantissa {
+                    if b == b'0' {
+                        saw_zero = true;
+                    } else if b == b'.' {
+                        dot_count += 1;
+                    } else {
+                        return false;
+                    }
+                }
+                saw_zero && dot_count <= 1
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Try to match a typed function-scope `var [<function>] <ident>: <u32|i32|f32|bool> = <zero>;`
+/// starting right after the `var` keyword at `after_var`.
 ///
-/// Guarantees:
-/// * Preserves all `//` and nested `/* ... */` comments verbatim.
-/// * Preserves all numeric literals (including `1e5f` / `0xe0`) and member accesses (`.x`, `._e0`).
-/// * Never collides with any existing identifier, global, local, struct member, function, or keyword.
-/// * Never lengthens any identifier (always `result.len() <= wgsl.len()`).
-/// * 100% deterministic across runs.
-pub fn compact_wgsl_temp_names(wgsl: &str) -> String {
-    if !wgsl.contains("_e") {
+/// Returns `Some((type_end, after_semicolon))` when the initializer is provably redundant under
+/// WGSL §7.2 (no comments dropped, explicit scalar type present, exact non-negative zero / `false`
+/// initializer followed immediately by `;`).
+fn match_redundant_fn_var_zero_init(wgsl: &str, after_var: usize) -> Option<(usize, usize)> {
+    let bytes = wgsl.as_bytes();
+    let len = bytes.len();
+    let mut p = after_var;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    skip_ws(&mut p);
+    // Optional `<function>` address-space template; reject any other address space.
+    if p < len && bytes[p] == b'<' {
+        p += 1;
+        skip_ws(&mut p);
+        let sp_start = p;
+        while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+            p += 1;
+        }
+        if &wgsl[sp_start..p] != "function" {
+            return None;
+        }
+        skip_ws(&mut p);
+        if p >= len || bytes[p] != b'>' {
+            return None;
+        }
+        p += 1;
+        skip_ws(&mut p);
+    }
+
+    // Variable identifier.
+    if p >= len || !(bytes[p].is_ascii_alphabetic() || bytes[p] == b'_') {
+        return None;
+    }
+    p += 1;
+    while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+        p += 1;
+    }
+
+    // Explicit type annotation `:` is MANDATORY (untyped `var x = 0u;` cannot drop initializer).
+    skip_ws(&mut p);
+    if p >= len || bytes[p] != b':' {
+        return None;
+    }
+    p += 1;
+    skip_ws(&mut p);
+
+    // Explicit scalar type: `u32`, `i32`, `f32`, or `bool`.
+    let ty_start = p;
+    while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+        p += 1;
+    }
+    let ty = &wgsl[ty_start..p];
+    if !matches!(ty, "u32" | "i32" | "f32" | "bool") {
+        return None;
+    }
+    let type_end = p;
+
+    // Single `=` (not `==`).
+    skip_ws(&mut p);
+    if p >= len || bytes[p] != b'=' || (p + 1 < len && bytes[p + 1] == b'=') {
+        return None;
+    }
+    p += 1;
+    skip_ws(&mut p);
+
+    // Exact zero / `false` initializer token (no unary `-`, no expressions).
+    if p >= len {
+        return None;
+    }
+    if ty == "bool" {
+        let val_start = p;
+        while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+            p += 1;
+        }
+        if &wgsl[val_start..p] != "false" {
+            return None;
+        }
+    } else {
+        if !bytes[p].is_ascii_digit() {
+            return None;
+        }
+        let val_start = p;
+        consume_numeric_literal(bytes, &mut p);
+        if !is_positive_zero_numeric_literal(&wgsl[val_start..p], ty) {
+            return None;
+        }
+    }
+
+    // Must terminate immediately with `;`.
+    skip_ws(&mut p);
+    if p >= len || bytes[p] != b';' {
+        return None;
+    }
+    Some((type_end, p + 1))
+}
+
+/// Strip redundant zero initializers (`= 0u;`, `= 0i;`, `= 0f;`, `= 0.0;`, `= false;`) on
+/// explicitly typed function-scope `var` declarations while preserving all comments, `const`,
+/// `let`, `override`, untyped `var`, `-0.0`, `for(...)` headers, and module-scope declarations.
+pub fn strip_redundant_wgsl_zero_inits(wgsl: &str) -> String {
+    if !wgsl.contains("var") || !wgsl.contains('=') {
         return wgsl.to_string();
     }
 
     let bytes = wgsl.as_bytes();
     let len = bytes.len();
-
-    // Pass 1: collect all existing identifiers, non-temp `_e<digits>` exclusions (member accesses,
-    // struct fields, param/var/fn/struct declarations), and frequency-count temp `_e<digits>` tokens.
-    let mut existing_idents: HashSet<&str> = HashSet::new();
-    let mut forbidden_temps: HashSet<&str> = HashSet::new();
-    let mut temp_counts: HashMap<&str, usize> = HashMap::new();
+    let mut out = String::with_capacity(len);
     let mut i = 0usize;
-    let mut prev_non_ws: u8 = 0;
-    let mut prev_ident: &str = "";
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_digit() {
-            consume_numeric_literal(bytes, &mut i);
-            prev_non_ws = b'0';
-            prev_ident = "";
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &wgsl[start..i];
-            if is_naga_temp_ident(ident) {
-                // Peek next non-whitespace byte to detect `ident:` (struct field / param / typed decl).
-                let mut peek = i;
-                while peek < len && bytes[peek].is_ascii_whitespace() {
-                    peek += 1;
-                }
-                let followed_by_colon = peek < len && bytes[peek] == b':';
-                let is_non_temp_decl = matches!(
-                    prev_ident,
-                    "var" | "fn" | "struct" | "alias" | "const" | "override"
-                );
-                if prev_non_ws == b'.' || followed_by_colon || is_non_temp_decl {
-                    forbidden_temps.insert(ident);
-                    existing_idents.insert(ident);
-                } else {
-                    *temp_counts.entry(ident).or_insert(0) += 1;
-                }
-            } else {
-                existing_idents.insert(ident);
-            }
-            prev_non_ws = b'a';
-            prev_ident = ident;
-            continue;
-        }
-        prev_non_ws = b;
-        prev_ident = "";
-        i += 1;
-    }
-
-    for forb in &forbidden_temps {
-        temp_counts.remove(forb);
-    }
-
-    if temp_counts.is_empty() {
-        return wgsl.to_string();
-    }
-
-    // Sort `_e<digits>` deterministically by descending frequency, then ascending numeric index.
-    let mut ranked: Vec<(&str, usize, u64)> = temp_counts
-        .into_iter()
-        .map(|(ident, count)| {
-            let num = ident[2..].parse::<u64>().unwrap_or(u64::MAX);
-            (ident, count, num)
-        })
-        .collect();
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(b.0)));
-
-    let mut ident_gen = ShortIdentGen::new();
-    let mut rename_map: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
-
-    for (orig, _, _) in ranked {
-        // Avoid consuming short candidate names when the next available identifier cannot
-        // strictly shrink `orig`.
-        if ident_gen.current_len() >= orig.len() {
-            continue;
-        }
-        // Find the next valid short identifier that neither collides with any existing identifier
-        // nor matches `_e<digits>` (preserving strict bijection even if some `_e<digits>` keeps
-        // its original name when no strictly shorter name remains).
-        let cand = loop {
-            let c = ident_gen.next_ident();
-            if !existing_idents.contains(c.as_str()) && !is_naga_temp_ident(&c) {
-                break c;
-            }
-        };
-        if cand.len() < orig.len() {
-            rename_map.insert(orig, cand);
-        }
-    }
-
-    if rename_map.is_empty() {
-        return wgsl.to_string();
-    }
-
-    // Pass 2: rewrite non-member `_e<digits>` tokens while copying everything else verbatim.
-    let mut out = String::with_capacity(wgsl.len());
-    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut pending_struct = false;
+    let mut struct_brace_depth: Option<usize> = None;
     let mut prev_non_ws: u8 = 0;
 
     while i < len {
@@ -313,7 +385,381 @@ pub fn compact_wgsl_temp_names(wgsl: &str) -> String {
                 i += 1;
             }
             let ident = &wgsl[start..i];
-            if prev_non_ws != b'.'
+            if brace_depth == 0 && ident == "struct" {
+                pending_struct = true;
+            }
+            if ident == "var"
+                && brace_depth >= 1
+                && struct_brace_depth.is_none()
+                && paren_depth == 0
+                && bracket_depth == 0
+                && matches!(prev_non_ws, 0 | b';' | b'{' | b'}')
+                && let Some((type_end, after_semi)) = match_redundant_fn_var_zero_init(wgsl, i)
+            {
+                out.push_str(&wgsl[start..type_end]);
+                out.push(';');
+                i = after_semi;
+                prev_non_ws = b';';
+                continue;
+            }
+            out.push_str(ident);
+            prev_non_ws = b'a';
+            continue;
+        }
+
+        match b {
+            b'{' => {
+                brace_depth += 1;
+                if pending_struct && struct_brace_depth.is_none() {
+                    struct_brace_depth = Some(brace_depth);
+                    pending_struct = false;
+                }
+            }
+            b'}' => {
+                if struct_brace_depth == Some(brace_depth) {
+                    struct_brace_depth = None;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b';' if brace_depth == 0 => pending_struct = false,
+            _ => {}
+        }
+        let ch = wgsl[i..].chars().next().unwrap();
+        out.push(ch);
+        prev_non_ws = b;
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Lexer-aware, comment-preserving, collision-free WGSL compaction:
+/// 1. Strips redundant zero initializers on typed function-scope `var` declarations.
+/// 2. Renames Naga's `_e<digits>` anonymous temporaries and verbose translator-generated
+///    function-scope internal locals (`v_128_`, `s_64_`, `ds_app_base_12`, ...) into shorter
+///    valid WGSL identifiers (`_a`..`_Z`, `_a0`..`_ZZ`, ...).
+///
+/// Guarantees:
+/// * Preserves all `//` and nested `/* ... */` comments verbatim.
+/// * Preserves all numeric literals (including `1e5f`, `0xe0`, `-0.0`) and member accesses (`.x`).
+/// * Never renames entry points, `@group`/`@binding` globals, struct names/fields, function
+///   parameters, builtins, or module-scope symbols.
+/// * Never collides with any existing identifier or keyword.
+/// * Never lengthens any identifier (always `result.len() <= wgsl.len()`).
+/// * 100% deterministic and idempotent across runs.
+pub fn compact_wgsl_temp_names(wgsl: &str) -> String {
+    let stripped = strip_redundant_wgsl_zero_inits(wgsl);
+    let wgsl = stripped.as_str();
+
+    let bytes = wgsl.as_bytes();
+    let len = bytes.len();
+
+    // Pass 1: collect all existing identifiers, forbidden (module-scope, struct-field, parameter,
+    // member-access, non-temp declaration) exclusions, declared internal function-scope locals,
+    // and frequency counts for compactable `_e<digits>` and verbose internal local tokens.
+    let mut existing_idents: HashSet<&str> = HashSet::new();
+    let mut forbidden_idents: HashSet<&str> = HashSet::new();
+    let mut declared_internal_locals: HashSet<&str> = HashSet::new();
+    let mut temp_counts: HashMap<&str, usize> = HashMap::new();
+    let mut local_counts: HashMap<&str, usize> = HashMap::new();
+    let mut i = 0usize;
+    let mut prev_non_ws: u8 = 0;
+    let mut prev_ident: &str = "";
+    let mut brace_depth = 0usize;
+    let mut pending_struct = false;
+    let mut struct_brace_depth: Option<usize> = None;
+    // Tracks `var` or `var<function>` or `let` expecting the declared local identifier next.
+    let mut expecting_fn_local_decl = false;
+    let mut in_var_template_after_var = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            consume_numeric_literal(bytes, &mut i);
+            prev_non_ws = b'0';
+            prev_ident = "";
+            expecting_fn_local_decl = false;
+            in_var_template_after_var = false;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &wgsl[start..i];
+            let in_fn_body = brace_depth >= 1 && struct_brace_depth.is_none();
+
+            if brace_depth == 0 && ident == "struct" {
+                pending_struct = true;
+            }
+
+            // Inside `var<function>` template: keep waiting for `>` before the variable name.
+            if in_var_template_after_var {
+                existing_idents.insert(ident);
+                if ident != "function" {
+                    expecting_fn_local_decl = false;
+                    in_var_template_after_var = false;
+                }
+                prev_non_ws = b'a';
+                prev_ident = ident;
+                continue;
+            }
+
+            let is_decl_site = expecting_fn_local_decl;
+            expecting_fn_local_decl = false;
+
+            if in_fn_body && matches!(ident, "var" | "let") && prev_non_ws != b'.' {
+                existing_idents.insert(ident);
+                expecting_fn_local_decl = true;
+                prev_non_ws = b'a';
+                prev_ident = ident;
+                continue;
+            }
+
+            if !in_fn_body {
+                // Module scope (including entry points, @group/@binding globals, function
+                // parameters, type aliases, const/override) and struct bodies are strictly off-limits.
+                forbidden_idents.insert(ident);
+                existing_idents.insert(ident);
+            } else if is_naga_temp_ident(ident) {
+                let mut peek = i;
+                while peek < len && bytes[peek].is_ascii_whitespace() {
+                    peek += 1;
+                }
+                let followed_by_colon = peek < len && bytes[peek] == b':';
+                let is_non_temp_decl = matches!(
+                    prev_ident,
+                    "var" | "fn" | "struct" | "alias" | "const" | "override"
+                );
+                if prev_non_ws == b'.' || followed_by_colon || is_non_temp_decl {
+                    forbidden_idents.insert(ident);
+                    existing_idents.insert(ident);
+                } else {
+                    *temp_counts.entry(ident).or_insert(0) += 1;
+                }
+            } else if is_verbose_internal_local(ident) {
+                let is_forbidden_decl = matches!(
+                    prev_ident,
+                    "fn" | "struct" | "alias" | "const" | "override"
+                );
+                if prev_non_ws == b'.' || is_forbidden_decl {
+                    forbidden_idents.insert(ident);
+                    existing_idents.insert(ident);
+                } else {
+                    if is_decl_site {
+                        declared_internal_locals.insert(ident);
+                    }
+                    *local_counts.entry(ident).or_insert(0) += 1;
+                }
+            } else {
+                existing_idents.insert(ident);
+            }
+            prev_non_ws = b'a';
+            prev_ident = ident;
+            continue;
+        }
+
+        match b {
+            b'{' => {
+                brace_depth += 1;
+                if pending_struct && struct_brace_depth.is_none() {
+                    struct_brace_depth = Some(brace_depth);
+                    pending_struct = false;
+                }
+                expecting_fn_local_decl = false;
+                in_var_template_after_var = false;
+            }
+            b'}' => {
+                if struct_brace_depth == Some(brace_depth) {
+                    struct_brace_depth = None;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+                expecting_fn_local_decl = false;
+                in_var_template_after_var = false;
+            }
+            b'<' if expecting_fn_local_decl && prev_ident == "var" => {
+                in_var_template_after_var = true;
+            }
+            b'>' if in_var_template_after_var => {
+                in_var_template_after_var = false;
+            }
+            b';' if brace_depth == 0 => {
+                pending_struct = false;
+                expecting_fn_local_decl = false;
+                in_var_template_after_var = false;
+            }
+            _ => {
+                expecting_fn_local_decl = false;
+                in_var_template_after_var = false;
+            }
+        }
+        prev_non_ws = b;
+        prev_ident = "";
+        i += 1;
+    }
+
+    for forb in &forbidden_idents {
+        temp_counts.remove(forb);
+        local_counts.remove(forb);
+    }
+    // Only compact verbose internal locals that were explicitly declared as function-scope
+    // `var` / `let` locals; preserve any undeclared reference as an existing identifier.
+    local_counts.retain(|ident, _| {
+        if declared_internal_locals.contains(ident) {
+            true
+        } else {
+            existing_idents.insert(ident);
+            false
+        }
+    });
+
+    if temp_counts.is_empty() && local_counts.is_empty() {
+        return stripped;
+    }
+
+    // Sort all eligible identifiers deterministically by descending frequency, then numeric temp
+    // index (for `_e<digits>`), then lexicographic name.
+    let mut ranked: Vec<(&str, usize, u64)> =
+        Vec::with_capacity(temp_counts.len() + local_counts.len());
+    for (ident, count) in temp_counts {
+        let num = ident[2..].parse::<u64>().unwrap_or(u64::MAX);
+        ranked.push((ident, count, num));
+    }
+    for (ident, count) in local_counts {
+        ranked.push((ident, count, u64::MAX));
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut ident_gen = ShortIdentGen::new();
+    let mut rename_map: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
+
+    for (orig, _, _) in ranked {
+        // Avoid consuming short candidate names when the next available identifier cannot
+        // strictly shrink `orig`.
+        if ident_gen.current_len() >= orig.len() {
+            continue;
+        }
+        // Find the next valid short identifier that neither collides with any existing identifier
+        // nor matches any compactable pattern (preserving strict bijection & idempotency even if
+        // some identifier keeps its original name when no strictly shorter name remains).
+        let cand = loop {
+            let c = ident_gen.next_ident();
+            if !existing_idents.contains(c.as_str())
+                && !is_naga_temp_ident(&c)
+                && !is_verbose_internal_local(&c)
+            {
+                break c;
+            }
+        };
+        if cand.len() < orig.len() {
+            rename_map.insert(orig, cand);
+        }
+    }
+
+    if rename_map.is_empty() {
+        return stripped;
+    }
+
+    // Pass 2: rewrite eligible non-member tokens strictly inside function bodies while copying
+    // module-scope declarations, struct definitions, comments, and literals verbatim.
+    let mut out = String::with_capacity(wgsl.len());
+    let mut i = 0usize;
+    let mut prev_non_ws: u8 = 0;
+    let mut brace_depth = 0usize;
+    let mut pending_struct = false;
+    let mut struct_brace_depth: Option<usize> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&wgsl[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&wgsl[start..i]);
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            consume_numeric_literal(bytes, &mut i);
+            out.push_str(&wgsl[start..i]);
+            prev_non_ws = b'0';
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &wgsl[start..i];
+            if brace_depth == 0 && ident == "struct" {
+                pending_struct = true;
+            }
+            let in_fn_body = brace_depth >= 1 && struct_brace_depth.is_none();
+            if in_fn_body
+                && prev_non_ws != b'.'
                 && let Some(short) = rename_map.get(ident)
             {
                 out.push_str(short);
@@ -322,6 +768,23 @@ pub fn compact_wgsl_temp_names(wgsl: &str) -> String {
             }
             prev_non_ws = b'a';
             continue;
+        }
+        match b {
+            b'{' => {
+                brace_depth += 1;
+                if pending_struct && struct_brace_depth.is_none() {
+                    struct_brace_depth = Some(brace_depth);
+                    pending_struct = false;
+                }
+            }
+            b'}' => {
+                if struct_brace_depth == Some(brace_depth) {
+                    struct_brace_depth = None;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            b';' if brace_depth == 0 => pending_struct = false,
+            _ => {}
         }
         let ch = wgsl[i..].chars().next().unwrap();
         out.push(ch);

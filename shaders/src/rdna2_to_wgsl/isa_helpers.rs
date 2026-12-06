@@ -931,6 +931,7 @@ pub(super) struct ProgramPlan {
     pub(super) storage_tex_slots: Vec<ResourceKey>,
     pub(super) uses_lds: bool,
     pub(super) uses_lds_atomics: bool,
+    pub(super) lds_dwords: u32,
     pub(super) uses_wave_lds: bool,
     pub(super) wave_emul_mode: WaveEmulMode,
     pub(super) is_wave32: bool,
@@ -1461,25 +1462,32 @@ pub(super) enum StorageBufOpKind {
     LoadUshort,
     LoadSshort,
     LoadDwords(u8),
+    StoreByte,
+    StoreShort,
     StoreDwords(u8),
 }
 
 impl StorageBufOpKind {
     pub(super) const fn is_store(self) -> bool {
-        matches!(self, Self::StoreDwords(_))
+        matches!(self, Self::StoreByte | Self::StoreShort | Self::StoreDwords(_))
     }
 
     pub(super) const fn vdata_count(self) -> u8 {
         match self {
-            Self::LoadUbyte | Self::LoadSbyte | Self::LoadUshort | Self::LoadSshort => 1,
+            Self::LoadUbyte
+            | Self::LoadSbyte
+            | Self::LoadUshort
+            | Self::LoadSshort
+            | Self::StoreByte
+            | Self::StoreShort => 1,
             Self::LoadDwords(n) | Self::StoreDwords(n) => n,
         }
     }
 
     pub(super) const fn elem_stride_bytes(self) -> u32 {
         match self {
-            Self::LoadUbyte | Self::LoadSbyte => 1,
-            Self::LoadUshort | Self::LoadSshort => 2,
+            Self::LoadUbyte | Self::LoadSbyte | Self::StoreByte => 1,
+            Self::LoadUshort | Self::LoadSshort | Self::StoreShort => 2,
             Self::LoadDwords(n) | Self::StoreDwords(n) => (n as u32) * 4,
         }
     }
@@ -1495,6 +1503,8 @@ pub(super) fn mubuf_storage_op(op: u8) -> Option<StorageBufOpKind> {
         0x09 => Some(StorageBufOpKind::LoadSbyte),
         0x0A => Some(StorageBufOpKind::LoadUshort),
         0x0B => Some(StorageBufOpKind::LoadSshort),
+        0x18 => Some(StorageBufOpKind::StoreByte),
+        0x1A => Some(StorageBufOpKind::StoreShort),
         0x04 | 0x1C => Some(StorageBufOpKind::StoreDwords(1)),
         0x05 | 0x1D => Some(StorageBufOpKind::StoreDwords(2)),
         0x06 | 0x1F => Some(StorageBufOpKind::StoreDwords(3)),
@@ -1692,6 +1702,9 @@ pub(super) enum DsPlanOp {
         op: DsSignedAtomicOp,
         returns_value: bool,
     },
+    Cmpst {
+        returns_value: bool,
+    },
     Write2B64 {
         #[allow(dead_code)]
         stride_bytes: u32,
@@ -1722,6 +1735,12 @@ pub(super) fn ds_plan_op(op: u8) -> Option<DsPlanOp> {
         });
     }
     match op {
+        0x10 => Some(DsPlanOp::Cmpst {
+            returns_value: false,
+        }),
+        0x30 => Some(DsPlanOp::Cmpst {
+            returns_value: true,
+        }),
         0x3E => Some(DsPlanOp::Append),
         0x3F => Some(DsPlanOp::OrderedCount),
         0x4E => Some(DsPlanOp::Write2B64 { stride_bytes: 8 }),

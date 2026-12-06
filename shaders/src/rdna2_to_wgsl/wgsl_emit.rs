@@ -25,6 +25,7 @@ use super::ir_state::{IrEmitter, MAX_WEBGPU_BIND_GROUPS};
 use super::isa_helpers::VertexInputMode;
 use super::plan::plan_program;
 use super::rectlist_expand::expand_rectlist_vertex_shader;
+use super::rt_address_sources::collect_rt_address_sources;
 use super::types::{
     RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslVertexInputInfo,
@@ -1383,6 +1384,8 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         Vec::new()
     };
 
+    let address_sources = collect_rt_address_sources(active, &cfg, &plan);
+
     Ok(Rdna2WgslOutput {
         wgsl,
         stage: plan.stage,
@@ -1397,6 +1400,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         ps_inputs,
         mesh_output: plan.mesh_output,
         rt_arena: plan.rt_arena,
+        address_sources,
         ro_pack,
         st_spill,
         rt_prelude_version: if plan.rt_arena {

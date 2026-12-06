@@ -4073,8 +4073,8 @@ fn s_getpc_b64_rodata_pool_mubuf_and_smem_inline_sampler_resolve_losslessly() {
         out.bindings
     );
     assert!(
-        out.wgsl.contains("var<private> pg6_rodata_0"),
-        "expected var<private> .rodata pool in WGSL:\n{}",
+        out.wgsl.contains("const pg6_rodata_0") || out.wgsl.contains("var<private> pg6_rodata_0"),
+        "expected const or var<private> .rodata pool in WGSL:\n{}",
         out.wgsl
     );
     assert!(

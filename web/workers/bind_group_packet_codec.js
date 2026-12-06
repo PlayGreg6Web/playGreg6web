@@ -95,6 +95,26 @@
     'PlayGta6BindGroupV2Builder',
     './bind_group_v2_builder.js'
   );
+  const remapFastIdxMod = resolveSiblingModule(
+    'PlayGta6BindGroupRemapFastIndex',
+    './bind_group_remap_fast_index.js'
+  );
+  const isVerifiedAtCurrentEpoch =
+    remapFastIdxMod && typeof remapFastIdxMod.isVerifiedAtCurrentEpoch === 'function'
+      ? remapFastIdxMod.isVerifiedAtCurrentEpoch
+      : () => false;
+  const stampVerifiedEpoch =
+    remapFastIdxMod && typeof remapFastIdxMod.stampVerifiedEpoch === 'function'
+      ? remapFastIdxMod.stampVerifiedEpoch
+      : () => {};
+  const clearVerifiedEpoch =
+    remapFastIdxMod && typeof remapFastIdxMod.clearVerifiedEpoch === 'function'
+      ? remapFastIdxMod.clearVerifiedEpoch
+      : () => {};
+  const invalidateRemappedBindGroupsForBindGroupOnly =
+    layoutCodec && typeof layoutCodec.invalidateRemappedBindGroupsForBindGroupOnly === 'function'
+      ? layoutCodec.invalidateRemappedBindGroupsForBindGroupOnly
+      : (handler, bgId) => handler._invalidateRemappedBindGroupsForBindGroup(bgId);
 
   function bindSiblingFn(mod, globalKey, fnName) {
     if (mod && typeof mod[fnName] === 'function') {
@@ -306,11 +326,13 @@
       return true;
     }
     if (bindGroupDesc.device !== undefined && bindGroupDesc.device !== handler.device) {
+      clearVerifiedEpoch(bindGroupDesc);
       return false;
     }
     const liveGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     if (bindGroupDesc.deviceGen !== undefined && bindGroupDesc.deviceGen !== liveGen) {
+      clearVerifiedEpoch(bindGroupDesc);
       return false;
     }
     if (
@@ -323,15 +345,20 @@
         (bindGroupDesc.layout.destroyed === true ||
           isMarkedDestroyedObject(handler, bindGroupDesc.layout))
       ) {
+        clearVerifiedEpoch(bindGroupDesc);
         return false;
       }
       const layoutRec = handler.bindGroupLayouts.get(bindGroupDesc.layoutId);
       if (!layoutRec || layoutRec.layout !== bindGroupDesc.layout) {
+        clearVerifiedEpoch(bindGroupDesc);
         return false;
       }
     }
     const resources = bindGroupDesc.resources;
     if (!Array.isArray(resources) || resources.length === 0) {
+      return true;
+    }
+    if (isVerifiedAtCurrentEpoch(bindGroupDesc, handler, liveGen)) {
       return true;
     }
     const proc = handler.processor || null;
@@ -344,29 +371,33 @@
       if (!r) continue;
       const br = r.boundResource !== undefined ? r.boundResource : r.resource;
       if (br && typeof br === 'object') {
-        if (br.destroyed === true) return false;
-        if (br.buffer) {
-          if (br.buffer.destroyed === true) return false;
-          if (destroyedSet !== null && destroyedSet.has(br.buffer)) return false;
+        if (
+          br.destroyed === true ||
+          (br.buffer && (br.buffer.destroyed === true || (destroyedSet !== null && destroyedSet.has(br.buffer)))) ||
+          (br.texture && (br.texture.destroyed === true || (destroyedSet !== null && destroyedSet.has(br.texture)))) ||
+          (destroyedSet !== null && destroyedSet.has(br))
+        ) {
+          clearVerifiedEpoch(bindGroupDesc);
+          return false;
         }
-        if (br.texture) {
-          if (br.texture.destroyed === true) return false;
-          if (destroyedSet !== null && destroyedSet.has(br.texture)) return false;
-        }
-        if (destroyedSet !== null && destroyedSet.has(br)) return false;
       }
       if (r.entryUsedDummy !== true) {
-        if (Number.isInteger(r.planeTextureId) && r.planeTextureId > 0 && r.textureObj) {
-          if (r.textureObj.destroyed === true) return false;
-          if (textures && textures.get(r.planeTextureId) !== r.textureObj) return false;
-        }
-        if (Number.isInteger(r.bufferId) && r.bufferId > 0 && r.bufferObj) {
-          if (r.bufferObj.destroyed === true) return false;
-          if (buffers && buffers.get(r.bufferId) !== r.bufferObj) return false;
-        }
-        if (Number.isInteger(r.samplerId) && r.samplerId > 0 && r.resource) {
-          if (r.resource.destroyed === true) return false;
-          if (samplers && samplers.get(r.samplerId) !== r.resource) return false;
+        if (
+          (Number.isInteger(r.planeTextureId) &&
+            r.planeTextureId > 0 &&
+            r.textureObj &&
+            (r.textureObj.destroyed === true || (textures && textures.get(r.planeTextureId) !== r.textureObj))) ||
+          (Number.isInteger(r.bufferId) &&
+            r.bufferId > 0 &&
+            r.bufferObj &&
+            (r.bufferObj.destroyed === true || (buffers && buffers.get(r.bufferId) !== r.bufferObj))) ||
+          (Number.isInteger(r.samplerId) &&
+            r.samplerId > 0 &&
+            r.resource &&
+            (r.resource.destroyed === true || (samplers && samplers.get(r.samplerId) !== r.resource)))
+        ) {
+          clearVerifiedEpoch(bindGroupDesc);
+          return false;
         }
       } else {
         if (
@@ -376,14 +407,21 @@
           textures
         ) {
           const rematTex = textures.get(r.planeTextureId);
-          if (rematTex && rematTex.destroyed !== true) return false;
+          if (rematTex && rematTex.destroyed !== true) {
+            clearVerifiedEpoch(bindGroupDesc);
+            return false;
+          }
         }
         if (Number.isInteger(r.bufferId) && r.bufferId > 0 && r.bufferObj === null && buffers) {
           const rematBuf = buffers.get(r.bufferId);
-          if (rematBuf && rematBuf.destroyed !== true) return false;
+          if (rematBuf && rematBuf.destroyed !== true) {
+            clearVerifiedEpoch(bindGroupDesc);
+            return false;
+          }
         }
       }
     }
+    stampVerifiedEpoch(bindGroupDesc, handler, liveGen);
     return true;
   }
 
@@ -961,13 +999,18 @@
     bindGroupDesc.deviceGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     bindGroupDesc.sampleTypeDummies = rebuiltSampleTypeDummies;
+    if (!fellBackToAllDummies) {
+      stampVerifiedEpoch(bindGroupDesc, handler, bindGroupDesc.deviceGen);
+    } else {
+      clearVerifiedEpoch(bindGroupDesc);
+    }
     flushSampleTypeHintsForLayout(
       sampleTypeHints,
       layoutId,
       rebuiltNonIntBindings,
       rebuiltSampleTypeDummies
     );
-    handler._invalidateRemappedBindGroupsForBindGroup(bindGroupId);
+    invalidateRemappedBindGroupsForBindGroupOnly(handler, bindGroupId);
     if (handler.telemetry) {
       handler.telemetry.staleBindGroupRebuilds =
         (handler.telemetry.staleBindGroupRebuilds || 0) + 1;

@@ -241,8 +241,15 @@ public:
     // Marks the texture as the presented back buffer (Device::set_back_buffer).
     void mark_back_buffer();
     bool is_back_buffer() const { return back_buffer_; }
+    bool is_upload_heap() const {
+        const GuestHeapProperties& p = placement_.placed_heap ? placement_.placed_heap->desc().Properties : placement_.heap;
+        return p.Type == HeapType::Upload;
+    }
+    bool gpu_written() const { return gpu_written_.load(std::memory_order_relaxed); }
+    void mark_gpu_written() { gpu_written_.store(true, std::memory_order_relaxed); }
 
 private:
+    std::atomic<bool> gpu_written_{false};
     GuestResourceDesc desc_;
     Placement placement_;
     uint32_t initial_state_;

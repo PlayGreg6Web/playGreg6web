@@ -366,6 +366,7 @@ bool parse_pipeline_stream(const uint8_t* bytes, size_t size, StreamPipeline* ou
             GuestShaderBytecode as{};
             std::memcpy(&as, d, 16);
             if (as.pShaderBytecode != 0 && as.BytecodeLength != 0) {
+                p.amplification_shader = as;
                 p.amplification = true;
                 has_mesh = true;
             }
@@ -1690,7 +1691,7 @@ HResult Device::CreatePipelineStateFromStream(uint64_t stream_desc, const Guid& 
     case xbox::StreamPipelineKind::Compute:
         return create_compute_pso(p.compute, riid, out);
     case xbox::StreamPipelineKind::Mesh:
-        return create_mesh_pso(p.graphics, p.mesh, p.amplification, riid, out);
+        return create_mesh_pso(p.graphics, p.mesh, p.amplification, riid, out, p.amplification_shader);
     case xbox::StreamPipelineKind::Graphics:
         break;
     }
@@ -2945,10 +2946,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
                                  : IndirectSkipReason::SigOtherArg);
                 return;
             }
-            if (e.constant_count >= bridge::kMaxIndirectRootConstants || e.kind == bridge::IndirectKind::DispatchMesh) {
-                const bool mesh = e.kind == bridge::IndirectKind::DispatchMesh;
-                skip(mesh ? xbox::Counter::IndirectMeshSkipped : xbox::Counter::IndirectSkipped,
-                     mesh ? IndirectSkipReason::SigMeshConstants : IndirectSkipReason::SigTooManyConstants);
+            if (e.constant_count >= bridge::kMaxIndirectRootConstants) {
+                skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigTooManyConstants);
                 return;
             }
             e.constants[e.constant_count++] = {arg.root_parameter, arg.dest_word, arg.num_words, work_word};
