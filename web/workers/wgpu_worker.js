@@ -87,6 +87,7 @@ const wgpuFallbackShadersMod =
   resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
 const wgpuDeviceRecoveryMod = resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
 const wgpuRecoveryGenMod = resolveWgpuSiblingModule('PlayGta6WgpuRecoveryGen', './wgpu_recovery_gen.js') || null;
+resolveWgpuSiblingModule('PlayGta6WgpuReplayLog', './wgpu_replay_log.js');
 const wgpuResourceOpsMod = resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
 const textureCopyTranscodeMod =
   resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
@@ -3012,33 +3013,14 @@ class WgpuCommandProcessor {
     return this._deviceRecovery.touchReplayBindGroup(this, id);
   }
 
-  _evictOldestReplayBindGroup() {
-    return this._deviceRecovery.evictOldestReplayBindGroup(this);
-  }
-
-  _recordReplayPacket(opcode, view, payloadOffset, payloadBytes) {
-    return this._deviceRecovery.recordReplayPacket(this, opcode, view, payloadOffset, payloadBytes);
-  }
-
-  _recordReplayPacketsFrom(view, offset, endOffset = view.byteLength) {
-    return this._deviceRecovery.recordReplayPacketsFrom(this, view, offset, endOffset);
-  }
-
-  _forgetReplayResource(id) {
-    return this._deviceRecovery.forgetReplayResource(this, id);
-  }
-
-  _dropShadowBuffer(id) {
-    return this._deviceRecovery.dropShadowBuffer(this, id);
-  }
-
-  _recordShadowBufferWrite(view, payloadOffset, payloadBytes) {
-    return this._deviceRecovery.recordShadowBufferWrite(this, view, payloadOffset, payloadBytes);
-  }
-
-  _shadowWriteLength(shadow) {
-    return this._deviceRecovery.shadowWriteLength(this, shadow);
-  }
+  clearReplayLog() { return this._deviceRecovery.clearReplayLog(this); }
+  _evictOldestReplayBindGroup() { return this._deviceRecovery.evictOldestReplayBindGroup(this); }
+  _recordReplayPacket(opcode, view, payloadOffset, payloadBytes) { return this._deviceRecovery.recordReplayPacket(this, opcode, view, payloadOffset, payloadBytes); }
+  _recordReplayPacketsFrom(view, offset, endOffset = view.byteLength) { return this._deviceRecovery.recordReplayPacketsFrom(this, view, offset, endOffset); }
+  _forgetReplayResource(id) { return this._deviceRecovery.forgetReplayResource(this, id); }
+  _dropShadowBuffer(id) { return this._deviceRecovery.dropShadowBuffer(this, id); }
+  _recordShadowBufferWrite(view, payloadOffset, payloadBytes) { return this._deviceRecovery.recordShadowBufferWrite(this, view, payloadOffset, payloadBytes); }
+  _shadowWriteLength(shadow) { return this._deviceRecovery.shadowWriteLength(this, shadow); }
 
   _collectOrderedReplayEntries() {
     return this._deviceRecovery.collectOrderedReplayEntries(this);
