@@ -1157,6 +1157,7 @@ bool StateBridgeDevice::advance_present_frame(uint64_t present_count, CommandEnc
         std::lock_guard lock(retire_mutex_);
         if (present_count > synced_present_count_) {
             synced_present_count_ = present_count;
+            ro_reuse_present_.store(present_count, std::memory_order_relaxed);
             advanced = true;
         }
     }

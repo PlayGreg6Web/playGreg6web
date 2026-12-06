@@ -5053,6 +5053,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (const std::string_view rr = json_value(json, "ro_pack_reuse"); rr == "true" || rr == "false") {
         config.ro_pack_reuse = rr == "true";
     }
+    if (json_uint32(json, "ro_pack_reuse_mb", u32)) {
+        config.ro_pack_reuse_mb = u32;
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5571,6 +5574,9 @@ BootResult run_boot(const BootConfig& config) {
         gpu::ro_pack::set_uncapped(ru != nullptr ? std::strtoul(ru, nullptr, 10) != 0 : config.ro_pack_uncapped);
         const char* rr = std::getenv("PG6_RO_PACK_REUSE");
         gpu::ro_pack_reuse::set_enabled(rr != nullptr ? std::strtoul(rr, nullptr, 10) != 0 : config.ro_pack_reuse);
+        const char* rm = std::getenv("PG6_RO_PACK_REUSE_MB");
+        gpu::ro_pack_reuse::set_store_mb(rm != nullptr ? static_cast<uint32_t>(std::strtoul(rm, nullptr, 10))
+                                                       : config.ro_pack_reuse_mb);
         // Texture / sampler index chains (#2419) follow the same switch; PG6_DYN_INDEX_CHAIN=0|1 overrides.
         gpu::dyn_index::Options chain_options;
         chain_options.enabled = dyn_options.enabled;
