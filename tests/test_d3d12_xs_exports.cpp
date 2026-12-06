@@ -9662,7 +9662,7 @@ void test_g79_resolve_subresource_msaa() {
     dg::GuestResourceDesc dst_depth_desc = texture_desc(32, 32, 40, 2 /* ALLOW_DEPTH_STENCIL */);
     const uint64_t dst_depth = committed(fx, scene.device, 1, dst_depth_desc, 0x400);
 
-    // Non-render-target destination for safe fallback test.
+    // Non-render-target CopyDst destination (resolved via scratch RT + CopyTexture).
     dg::GuestResourceDesc non_rt_desc = texture_desc(32, 32, 28, 0);
     const uint64_t non_rt_dst = committed(fx, scene.device, 1, non_rt_desc, 0x400);
 
@@ -9674,18 +9674,22 @@ void test_g79_resolve_subresource_msaa() {
     // 2) Depth MSAA resolve: src sub 0 -> dst sub 0.
     fx.vcall(list, 19 /* ResolveSubresource */, {I(dst_depth), I(0), I(msaa_depth), I(0), I(40)});
 
-    // 3) Safe fallback (dst lacks AllowRenderTarget) -> counted as fallback + unsupported_copy, zero invalid pass.
+    // 3) Non-RT CopyDst destination resolves cleanly via scratch RT + CopyTexture (R5 Bug 3c).
     const uint64_t unsup_before = dev->stats().unsupported_copies;
     fx.vcall(list, 19 /* ResolveSubresource */, {I(non_rt_dst), I(0), I(msaa_color), I(0), I(28)});
+    CHECK(dev->stats().unsupported_copies == unsup_before);
+
+    // 4) Safe fallback (1x source -> 1x destination) -> counted as fallback + unsupported_copy.
+    fx.vcall(list, 19 /* ResolveSubresource */, {I(non_rt_dst), I(0), I(dst_color), I(1), I(28)});
     CHECK(dev->stats().unsupported_copies == unsup_before + 1);
 
-    // 4) Dimension mismatch -> diagnosed as bad argument, skipped cleanly.
+    // 5) Dimension mismatch -> diagnosed as bad argument, skipped cleanly.
     const uint64_t bad_before = dev->stats().bad_arguments;
     fx.vcall(list, 19 /* ResolveSubresource */, {I(dst_color), I(0) /* 64x64 */, I(msaa_color), I(0) /* 32x32 */, I(28)});
     CHECK(dev->stats().bad_arguments == bad_before + 1);
 
     const auto snap = dg::inspect_command_list_state(host_list);
-    CHECK(snap.resolves_emitted == 2 && snap.resolves_fallback == 1);
+    CHECK(snap.resolves_emitted == 3 && snap.resolves_fallback == 1);
 
     CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
     const size_t mark = fx.captured.size();
@@ -9694,8 +9698,10 @@ void test_g79_resolve_subresource_msaa() {
 
     const uint32_t dst_color_id = object_of<dg::Resource>(dst_color)->id();
     const uint32_t dst_depth_id = object_of<dg::Resource>(dst_depth)->id();
+    const uint32_t non_rt_dst_id = object_of<dg::Resource>(non_rt_dst)->id();
     bool saw_color_resolve = false;
     bool saw_depth_resolve = false;
+    bool saw_scratch_copy = false;
     for (const Packet& p : ps) {
         if (p.opcode == GpuOpcode::BeginRenderPass) {
             const auto rp = payload_as<GpuBeginRenderPassPayload>(p);
@@ -9707,11 +9713,16 @@ void test_g79_resolve_subresource_msaa() {
                 rp.depth_stencil.depth_store_op == static_cast<uint8_t>(GpuStoreOp::Store)) {
                 saw_depth_resolve = true;
             }
+        } else if (p.opcode == static_cast<GpuOpcode>(kGpuOpcodeCopyTexture)) {
+            const auto cp = payload_as<GpuCopyTexturePayload>(p);
+            if (cp.dst_id == non_rt_dst_id && cp.width == 32 && cp.height == 32) {
+                saw_scratch_copy = true;
+            }
         }
     }
-    CHECK(saw_color_resolve && saw_depth_resolve);
-    CHECK(count_op(ps, GpuOpcode::Draw) == 2);
-    CHECK(count_op(ps, GpuOpcode::EndRenderPass) == 2);
+    CHECK(saw_color_resolve && saw_depth_resolve && saw_scratch_copy);
+    CHECK(count_op(ps, GpuOpcode::Draw) == 3);
+    CHECK(count_op(ps, GpuOpcode::EndRenderPass) == 3);
     CHECK(t_balanced);
     scene.release_all({list, msaa_color, dst_color, msaa_depth, dst_depth, non_rt_dst});
 }

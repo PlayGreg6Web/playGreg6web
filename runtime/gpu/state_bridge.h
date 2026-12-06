@@ -1921,16 +1921,19 @@ public:
     void WriteTexture(uint32_t texture_id, uint32_t mip_level, uint32_t origin_x, uint32_t origin_y,
                       uint32_t origin_z, uint32_t width, uint32_t height, uint32_t depth_or_layers,
                       uint32_t bytes_per_row, uint32_t rows_per_image, const void* data, uint32_t data_len);
+    // Unifies guest command-list depth/stencil writes (CopyResource, CopyTextureRegion, ResolveSubresource,
+    // ClearDepthStencilView) and pre-read flushes with `depth_twin_` / `stencil_twin_` (depth_twin_helpers.cpp).
+    void note_depth_written(uint32_t texture_id, uint32_t base_mip, uint32_t mips, uint32_t base_layer,
+                            uint32_t layers, bool include_stencil = true);
+    void note_depth_cleared(uint32_t texture_id, uint32_t clear_flags, uint32_t base_mip, uint32_t mips,
+                            uint32_t base_layer, uint32_t layers, bool full_subresource = true);
+    void flush_depth_and_stencil_twins(uint32_t texture_id);
+    const DepthTwinTracker& depth_twin_tracker() const noexcept { return depth_twin_; }
+    const DepthTwinTracker& stencil_twin_tracker() const noexcept { return stencil_twin_; }
 
-    // ExecuteCommandLists: re-reads the descriptor memory of every bind group this list recorded over
-    // memory-backed tables (the GPU reads a table when the draw executes) and rewrites the recorded
-    // CreateBindGroup2 entries in place where the words changed. Packets it needs first (samplers)
-    // go to `prelude`. Returns the number of bind groups rebuilt.
+    // ExecuteCommandLists: re-reads descriptor memory of memory-backed bind groups (prelude receives samplers).
     uint32_t refresh_memory_bind_groups(CommandEncoder& prelude);
-    // ExecuteCommandLists, once this list's packets are in the submission stream: from here on its
-    // recorded bind groups and resources no longer hold back deferred destroys. Until then (from
-    // refresh_memory_bind_groups on) a flush on another thread keeps them: its DestroyResource would
-    // reach the stream before this list's SetBindGroup2 (#2419).
+    // ExecuteCommandLists: once submitted, recorded bind groups/resources no longer hold back deferred destroys.
     void mark_submitted();
 
     // Inspection.

@@ -87,6 +87,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/flush_page_index.h"
 #include "gpu/log_rate_limiter.h"
+#include "gpu/msaa_resolve_helpers.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ring_byte_stats.h"
@@ -1237,12 +1238,12 @@ public:
     // Returns the number of planes drawn.
     uint32_t present(std::span<const uint32_t> plane_textures = {});
     void set_sink(PacketSink sink);
-    // G79: Emits a WebGPU-valid MSAA resolve pass (4x MSAA 2D/2D-array subresource -> 1x 2D/2D-array
-    // subresource) into `enc` using ABI v2 render-pass packets. Returns false when the format or
-    // geometry cannot be resolved on WebGPU so the caller can fall back cleanly.
+    // G79 / R5 Bug 3: Emits a WebGPU-valid MSAA resolve pass (4x MSAA 2D/2D-array subresource ->
+    // 1x 2D/2D-array subresource) into `enc` using ABI v2 render-pass packets (or scratch RT + copy
+    // when `dst_attachable` is false). Returns false when unsupported so the caller can fall back.
     bool emit_msaa_resolve(uint32_t dst_texture_id, uint32_t dst_mip, uint32_t dst_layer,
                            uint32_t src_texture_id, uint32_t src_layer, uint32_t resolve_dxgi_format,
-                           CommandEncoder& enc);
+                           CommandEncoder& enc, bool dst_attachable = true);
 
     // ---- Lazy GPU objects (G66, #1077; DeviceOptions::defer_gpu_objects) ----
     // `create` holds the create packet(s) of resource `id`: it is written right before the first
@@ -1373,15 +1374,9 @@ private:
     // Present composition objects (under submit_mutex_), created on first use (PresentBlitCache).
     uint32_t emit_present_planes(std::span<const uint32_t> plane_textures, CommandEncoder& enc);
     PresentBlitCache present_blit_;
-    // G79: MSAA resolve pipelines (color float/unorm/srgb & depth), created lazily once per device.
+    // G79 / R5 Bug 3: MSAA resolve pipelines (color float/uint/sint & depth) and bounded scratch RT cache.
     mutable std::mutex resolve_mutex_;
-    struct MsaaResolve {
-        uint32_t vs = 0;
-        uint32_t color_fs = 0, color_group_layout = 0, color_pipeline_layout = 0;
-        uint32_t depth_fs = 0, depth_group_layout = 0, depth_pipeline_layout = 0;
-        std::unordered_map<uint8_t, uint32_t> color_pipelines;  // WgpuTextureFormat code -> pipeline
-        std::unordered_map<uint8_t, uint32_t> depth_pipelines;  // WgpuTextureFormat code -> pipeline
-    } msaa_resolve_;
+    MsaaResolveCache msaa_resolve_;
 
     mutable std::mutex diag_mutex_;
     std::vector<std::string> diags_;
@@ -2346,6 +2341,7 @@ struct CommandListDynamicStateSnapshot {
 };
 CommandListDynamicStateSnapshot inspect_command_list_state(const CommandList* list);
 const bridge::DepthTwinTracker* inspect_command_list_depth_twin(const CommandList* list);
+const bridge::DepthTwinTracker* inspect_command_list_bridge_depth_twin(const CommandList* list);
 
 // Root signature description from a D3D12_VERSIONED_ROOT_SIGNATURE_DESC in guest memory (all nested
 // arrays read through the seam). False + message on malformed input.

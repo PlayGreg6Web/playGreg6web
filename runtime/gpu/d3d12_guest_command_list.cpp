@@ -834,63 +834,10 @@ enum class CopySampleKind : uint8_t {
 };
 
 CopySampleKind copy_sample_kind(pso::WgpuTextureFormat fmt) noexcept {
-    using F = pso::WgpuTextureFormat;
-    switch (fmt) {
-    case F::Depth16Unorm:
-    case F::Depth24Plus:
-    case F::Depth24PlusStencil8:
-    case F::Depth32Float:
-    case F::Depth32FloatStencil8:
-        return CopySampleKind::Depth;
-    case F::R8Uint:
-    case F::R16Uint:
-    case F::R32Uint:
-    case F::Rg8Uint:
-    case F::Rg16Uint:
-    case F::Rg32Uint:
-    case F::Rgba8Uint:
-    case F::Rgba16Uint:
-    case F::Rgba32Uint:
-    case F::Rgb10a2Uint:
-        return CopySampleKind::Uint;
-    case F::R8Sint:
-    case F::R16Sint:
-    case F::R32Sint:
-    case F::Rg8Sint:
-    case F::Rg16Sint:
-    case F::Rg32Sint:
-    case F::Rgba8Sint:
-    case F::Rgba16Sint:
-    case F::Rgba32Sint:
-        return CopySampleKind::Sint;
-    case F::R8Unorm:
-    case F::R8Snorm:
-    case F::R16Unorm:
-    case F::R16Snorm:
-    case F::R16Float:
-    case F::R32Float:
-    case F::Rg8Unorm:
-    case F::Rg8Snorm:
-    case F::Rg16Unorm:
-    case F::Rg16Snorm:
-    case F::Rg16Float:
-    case F::Rg32Float:
-    case F::Rgba8Unorm:
-    case F::Rgba8UnormSrgb:
-    case F::Rgba8Snorm:
-    case F::Bgra8Unorm:
-    case F::Bgra8UnormSrgb:
-    case F::Rgb10a2Unorm:
-    case F::Rg11b10Ufloat:
-    case F::Rgb9e5Ufloat:
-    case F::Rgba16Unorm:
-    case F::Rgba16Snorm:
-    case F::Rgba16Float:
-    case F::Rgba32Float:
+    if (fmt == pso::WgpuTextureFormat::Rgb9e5Ufloat) {
         return CopySampleKind::Float;
-    default:
-        return CopySampleKind::Unsupported;
     }
+    return static_cast<CopySampleKind>(classify_msaa_resolve_format(fmt));
 }
 
 pso::WgpuTextureFormat linear_copy_view_format(pso::WgpuTextureFormat fmt) noexcept {
@@ -1283,7 +1230,8 @@ TextureCopyPlan plan_gpu_texture_copy_shader(Device& dev, const Resource* dst, c
     if (src->desc().SampleCount > 1u || dst->desc().SampleCount > 1u) {
         return plan;
     }
-    if ((src->desc().Flags & ResourceFlags::DenyShaderResource) != 0u) {
+    if ((src->desc().Flags & ResourceFlags::DenyShaderResource) != 0u &&
+        !is_depth_dxgi_format(src->desc().Format)) {
         return plan;
     }
     bridge::TextureInfo dst_info{}, src_info{};
@@ -1842,6 +1790,13 @@ void sync_depth_srvs_for_tables(Device& dev, CommandListAux& aux, CommandListAux
     cache.table_count = cached_tables;
 }
 
+void note_depth_copied_both(CommandListAux& aux, bridge::CommandListBridge& bridge, uint32_t texture_id,
+                            uint32_t base_mip, uint32_t mips, uint32_t base_layer, uint32_t layers) {
+    aux.depth_twin.note_depth_copied(texture_id, base_mip, mips, base_layer, layers);
+    aux.note_depth_modified();
+    bridge.note_depth_written(texture_id, base_mip, mips, base_layer, layers);
+}
+
 }  // namespace
 
 CommandListDynamicStateSnapshot inspect_command_list_state(const CommandList* list) {
@@ -1876,6 +1831,10 @@ const bridge::DepthTwinTracker* inspect_command_list_depth_twin(const CommandLis
     std::lock_guard<std::mutex> lock(g_aux_mutex);
     const auto it = g_aux_map.find(list);
     return (it != g_aux_map.end() && it->second) ? &it->second->depth_twin : nullptr;
+}
+
+const bridge::DepthTwinTracker* inspect_command_list_bridge_depth_twin(const CommandList* list) {
+    return list != nullptr ? &list->bridge_state().depth_twin_tracker() : nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3130,6 +3089,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
             pin_unique(aux, pinned_, dst);
             device_->sync_bound_texture_memory(src->id(), encoder_);
             bridge_.ResourceBarrier(0, nullptr);
+            if (is_depth_dxgi_format(src->desc().Format)) {
+                bridge_.flush_depth_and_stencil_twins(src->id());
+            }
             const uint32_t mips = std::max<uint32_t>(1u, dst->mip_levels());
             const uint32_t layers = plan.is_3d ? 1u : std::max<uint32_t>(1u, dst->array_layers());
             bool all_ok = true;
@@ -3155,9 +3117,7 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
                 }
             }
             if (is_depth_dxgi_format(dst->desc().Format)) {
-                CommandListAux& aux = aux_of(this);
-                aux.depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
-                aux.note_depth_modified();
+                note_depth_copied_both(aux, bridge_, dst->id(), 0, 0, 0, 0);
             }
             device_->note_texture_copy_destination(dst->id());
             if (all_ok) {
@@ -3165,9 +3125,7 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
             }
         }
         if (is_depth_dxgi_format(dst->desc().Format)) {
-            CommandListAux& aux = aux_of(this);
-            aux.depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
-            aux.note_depth_modified();
+            note_depth_copied_both(aux_of(this), bridge_, dst->id(), 0, 0, 0, 0);
         }
         count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
@@ -3320,10 +3278,8 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
                 return;  // identical in-place copy is a no-op
             }
             if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-                CommandListAux& aux = aux_of(this);
-                aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                 dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
-                aux.note_depth_modified();
+                note_depth_copied_both(aux_of(this), bridge_, dst_tex->id(), dst_sub.mip, 1u,
+                                       dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
             }
             count_work(Work::CopySkipOverlap);
             device_->note_unsupported_copy(
@@ -3355,22 +3311,21 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
             pin_unique(aux, pinned_, dst_tex);
             device_->sync_bound_texture_memory(src_tex->id(), encoder_);
             bridge_.ResourceBarrier(0, nullptr);
+            if (is_depth_dxgi_format(src_tex->desc().Format)) {
+                bridge_.flush_depth_and_stencil_twins(src_tex->id());
+            }
             if (emit_gpu_texture_subresource_copy(*device_, plan, dst_tex->id(), src_tex->id(), spec, encoder_)) {
                 if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-                    CommandListAux& aux = aux_of(this);
-                    aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                     dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
-                    aux.note_depth_modified();
+                    note_depth_copied_both(aux, bridge_, dst_tex->id(), dst_sub.mip, 1u,
+                                           dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
                 }
                 device_->note_texture_copy_destination(dst_tex->id());
                 return;
             }
         }
         if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-            CommandListAux& aux = aux_of(this);
-            aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                             dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
-            aux.note_depth_modified();
+            note_depth_copied_both(aux_of(this), bridge_, dst_tex->id(), dst_sub.mip, 1u,
+                                   dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
         }
         count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
@@ -3506,8 +3461,7 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     deferred_.push_back(wr);
     aux.deferred_meta.push_back(CommandListAux::DeferredMeta{.copy_conv = conv.kind});
     if (is_depth_dxgi_format(tex->desc().Format)) {
-        aux.depth_twin.note_depth_copied(tex->id(), sub_info.mip, 1u, origin_z, d);
-        aux.note_depth_modified();
+        note_depth_copied_both(aux, bridge_, tex->id(), sub_info.mip, 1u, origin_z, d);
     }
     device_->note_texture_copy_destination(tex->id());
 }
@@ -3840,20 +3794,21 @@ void CommandList::ResolveSubresource(com::CallContext& ctx) {
     pin_unique(aux, pinned_, dst);
     const bool depth_resolve = is_depth_dxgi_format(format) || is_depth_dxgi_format(dst->desc().Format);
     if (depth_resolve) {
-        aux.depth_twin.note_depth_copied(dst->id(), dst_sub.mip, 1u, dst_sub.layer, 1u);
-        aux.note_depth_modified();
+        note_depth_copied_both(aux, bridge_, dst->id(), dst_sub.mip, 1u, dst_sub.layer, 1u);
     }
     device_->note_texture_copy_destination(dst->id());
 
     // Flush pending clears and close any active render pass before emitting the resolve pass.
     bridge_.ResourceBarrier(0, nullptr);
 
-    const bool src_sampleable = (src->desc().Flags & ResourceFlags::DenyShaderResource) == 0u;
+    const bool src_sampleable = (src->desc().Flags & ResourceFlags::DenyShaderResource) == 0u ||
+                                src->desc().SampleCount > 1u || is_depth_dxgi_format(src->desc().Format);
     const bool dst_attachable =
         depth_resolve ? ((dst->desc().Flags & ResourceFlags::AllowDepthStencil) != 0u)
                       : ((dst->desc().Flags & ResourceFlags::AllowRenderTarget) != 0u);
-    if (src->desc().SampleCount > 1u && src_sub.mip == 0u && src_sampleable && dst_attachable &&
-        device_->emit_msaa_resolve(dst->id(), dst_sub.mip, dst_sub.layer, src->id(), src_sub.layer, format, encoder_)) {
+    if (src->desc().SampleCount > 1u && src_sub.mip == 0u && src_sampleable &&
+        device_->emit_msaa_resolve(dst->id(), dst_sub.mip, dst_sub.layer, src->id(), src_sub.layer, format, encoder_,
+                                   dst_attachable)) {
         ++aux.resolves_emitted;
         return;
     }
@@ -5120,12 +5075,16 @@ void CommandList::ClearDepthStencilView(uint64_t dsv, uint32_t flags, float dept
         }
     }
 
-    if ((flags & bridge::DepthTwinTracker::kClearFlagDepth) != 0u && dv != nullptr && dv->resource_id != 0) {
+    if (dv != nullptr && dv->resource_id != 0) {
         const uint32_t layers = dv->array_size != 0 ? dv->array_size : 1u;
-        CommandListAux& aux = aux_of(this);
-        aux.depth_twin.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice,
-                                          layers, /*full_subresource=*/rect_count == 0u);
-        aux.note_depth_modified();
+        const bool full_sub = rect_count == 0u;
+        if ((flags & bridge::DepthTwinTracker::kClearFlagDepth) != 0u) {
+            CommandListAux& aux = aux_of(this);
+            aux.depth_twin.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice,
+                                              layers, full_sub);
+            aux.note_depth_modified();
+        }
+        bridge_.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice, layers, full_sub);
     }
 
     bridge_.ClearDepthStencilView(d3d::CpuDescriptorHandle{dsv}, flags, clean_depth, stencil,

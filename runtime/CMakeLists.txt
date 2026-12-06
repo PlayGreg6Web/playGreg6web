@@ -83,6 +83,8 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
     gpu/state_bridge_mesh_indirect.cpp
+    gpu/depth_twin_helpers.cpp
+    gpu/msaa_resolve_helpers.cpp
     gpu/uav_clear_bridge.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
@@ -674,6 +676,10 @@ else()
     add_executable(test_d16s8_depth_twin_and_st_spill ../tests/test_d16s8_depth_twin_and_st_spill.cpp)
     target_link_libraries(test_d16s8_depth_twin_and_st_spill PRIVATE playgta6_core)
     add_test(NAME test_d16s8_depth_twin_and_st_spill COMMAND test_d16s8_depth_twin_and_st_spill)
+
+    add_executable(test_depth_twin_and_msaa_resolve ../tests/test_depth_twin_and_msaa_resolve.cpp)
+    target_link_libraries(test_depth_twin_and_msaa_resolve PRIVATE playgta6_core)
+    add_test(NAME test_depth_twin_and_msaa_resolve COMMAND test_depth_twin_and_msaa_resolve)
 
     add_executable(test_int_storage_redirect ../tests/test_int_storage_redirect.cpp)
     target_link_libraries(test_int_storage_redirect PRIVATE playgta6_core)
