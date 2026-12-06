@@ -1201,6 +1201,8 @@ pub struct Rdna2WgslOutput {
     pub ps_inputs: Vec<WgslStageParamInfo>,
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
+    /// Reflected RT arena address sources (empty for non-RT stages).
+    pub address_sources: Vec<crate::reflect::RtAddressSource>,
     /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
@@ -1293,6 +1295,11 @@ impl Rdna2WgslOutput {
         }
         if self.rt_arena {
             out.push_str("  \"rt_arena\": true,\n");
+        }
+        if !self.address_sources.is_empty() {
+            out.push_str("  \"address_sources\": ");
+            crate::reflect::write_address_sources_json(&mut out, &self.address_sources, "  ");
+            out.push_str(",\n");
         }
         if let Some(ref rp) = self.ro_pack
             && !rp.entries.is_empty()
@@ -1619,6 +1626,7 @@ mod tests {
             ps_inputs: Vec::new(),
             mesh_output: None,
             rt_arena: false,
+            address_sources: Vec::new(),
             ro_pack: rp,
             st_spill: sp,
             rt_prelude_version: None,

@@ -11,6 +11,10 @@ use crate::rdna2_to_wgsl::{
     write_mesh_output_json, write_wgsl_stage_params_json, write_wgsl_vertex_inputs_json,
 };
 
+use super::address_sources::{
+    RtAddressSource, dedup_and_sort_address_sources, parse_sidecar_address_sources,
+    validate_stage_address_sources, write_address_sources_json,
+};
 use super::bindless::{
     BindlessHeapKind, BindlessStrideViolation, infer_resource_heap_kind, push_heap_stride_check,
     validate_bindless_array_strides, validate_bindless_binding_strides,
@@ -818,6 +822,9 @@ pub struct StageReflectionSidecar {
     pub stages: BTreeMap<u64, SidecarStageEntry>,
     pub census: SidecarStageCensus,
     pub stride_violations: Vec<BindlessStrideViolation>,
+    /// Per-stage RT arena address sources (omitted from JSON when empty so non-RT stages remain
+    /// byte-identical).
+    pub address_sources: BTreeMap<u64, Vec<RtAddressSource>>,
 }
 
 impl StageReflectionSidecar {
@@ -830,6 +837,7 @@ impl StageReflectionSidecar {
             stages: BTreeMap::new(),
             census: SidecarStageCensus::default(),
             stride_violations: Vec::new(),
+            address_sources: BTreeMap::new(),
         };
 
         for input in inputs {
@@ -1049,6 +1057,39 @@ impl StageReflectionSidecar {
         self.stages.insert(entry.hash, entry);
         self.recompute_counts_from_stages();
         self.version = self.required_version();
+    }
+
+    /// Build a sidecar and attach deduplicated RT `address_sources` for any emitted stage hash.
+    pub fn build_with_address_sources(
+        inputs: &[SidecarStageInput<'_>],
+        address_sources: &BTreeMap<u64, Vec<RtAddressSource>>,
+        options: &SidecarBuildOptions,
+    ) -> Self {
+        let mut sidecar = Self::build(inputs, options);
+        for (&hash, sources) in address_sources {
+            if sidecar.stages.contains_key(&hash) {
+                sidecar.set_stage_address_sources(hash, sources.clone());
+            }
+        }
+        sidecar
+    }
+
+    /// Set deduplicated RT `address_sources` for a stage (empty removes the entry).
+    pub fn set_stage_address_sources(&mut self, hash: u64, mut sources: Vec<RtAddressSource>) {
+        dedup_and_sort_address_sources(&mut sources);
+        if sources.is_empty() {
+            self.address_sources.remove(&hash);
+        } else {
+            self.address_sources.insert(hash, sources);
+        }
+    }
+
+    /// Borrow a stage's reflected RT `address_sources` slice (empty when none).
+    pub fn stage_address_sources(&self, hash: u64) -> &[RtAddressSource] {
+        self.address_sources
+            .get(&hash)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     fn recompute_counts_from_stages(&mut self) {
@@ -2129,6 +2170,9 @@ impl StageReflectionSidecar {
                     "stage {hash_hex}: st_spill binding declared without stage st_spill entries"
                 ));
             }
+            if let Some(sources) = self.address_sources.get(&hash) {
+                validate_stage_address_sources(&hash_hex, sources, &mut errors);
+            }
         }
 
         errors
@@ -2181,6 +2225,12 @@ impl StageReflectionSidecar {
             if entry.rt_arena {
                 out.push_str(",\n      \"rt_arena\": true");
             }
+            if let Some(sources) = self.address_sources.get(&entry.hash)
+                && !sources.is_empty()
+            {
+                out.push_str(",\n      \"address_sources\": ");
+                write_address_sources_json(out, sources, "      ");
+            }
             if entry.rect_list_expanded {
                 out.push_str(",\n      \"rect_list_expanded\": true");
             }
@@ -2229,6 +2279,7 @@ impl StageReflectionSidecar {
             .ok_or_else(|| "missing object field \"stages\"".to_string())?;
 
         let mut stages = BTreeMap::new();
+        let mut address_sources = BTreeMap::new();
         for (hash_key, stage_val) in stages_obj {
             let hash = parse_sidecar_hex_u64(hash_key)?;
             let stage_str = stage_val
@@ -2310,6 +2361,14 @@ impl StageReflectionSidecar {
                 }
             };
 
+            if let Some(v) = stage_val.get("address_sources") {
+                let parsed = parse_sidecar_address_sources(v)
+                    .map_err(|e| format!("stage {hash_key}: {e}"))?;
+                if !parsed.is_empty() {
+                    address_sources.insert(hash, parsed);
+                }
+            }
+
             stages.insert(
                 hash,
                 SidecarStageEntry {
@@ -2333,6 +2392,7 @@ impl StageReflectionSidecar {
             stages,
             census: SidecarStageCensus::default(),
             stride_violations: Vec::new(),
+            address_sources,
         };
         sidecar.census.total_input_stages = sidecar.stages.len();
         sidecar.recompute_counts_from_stages();
@@ -2391,7 +2451,7 @@ impl SidecarBindingLimitAudit {
 const MAX_SIDECAR_JSON_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
-enum SidecarJson {
+pub(super) enum SidecarJson {
     Null,
     Bool(bool),
     Number(String),
@@ -2401,49 +2461,56 @@ enum SidecarJson {
 }
 
 impl SidecarJson {
-    fn as_object(&self) -> Option<&[(String, SidecarJson)]> {
+    pub(super) fn as_object(&self) -> Option<&[(String, SidecarJson)]> {
         match self {
             Self::Object(entries) => Some(entries),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[SidecarJson]> {
+    pub(super) fn as_array(&self) -> Option<&[SidecarJson]> {
         match self {
             Self::Array(items) => Some(items),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(super) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_u32(&self) -> Option<u32> {
+    pub(super) fn as_u32(&self) -> Option<u32> {
         match self {
             Self::Number(raw) => raw.parse::<u32>().ok(),
             _ => None,
         }
     }
 
-    fn as_u8(&self) -> Option<u8> {
+    pub(super) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Number(raw) => raw.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_u8(&self) -> Option<u8> {
         match self {
             Self::Number(raw) => raw.parse::<u8>().ok(),
             _ => None,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&SidecarJson> {
+    pub(super) fn get(&self, key: &str) -> Option<&SidecarJson> {
         self.as_object()?
             .iter()
             .rev()

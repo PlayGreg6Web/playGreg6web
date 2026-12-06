@@ -119,6 +119,7 @@
 //! * `layout_complete: false` means some used binding is only in `requires_lowering`, so the
 //!   layout cannot be used for that shader as-is.
 
+mod address_sources;
 mod bindless;
 mod manifest;
 mod multistage;
@@ -131,6 +132,11 @@ mod types;
 mod tests;
 #[cfg(test)]
 mod tests_determinism;
+
+pub(crate) use self::address_sources::write_address_sources_json;
+pub use self::address_sources::{
+    MAX_RT_ADDRESS_SOURCES, RtAddressSource, RtAddressSourceKind, dedup_and_sort_address_sources,
+};
 
 pub use self::bindless::{
     BindlessArrayStrideSpec, BindlessHeapKind, BindlessStrideErrorKind, BindlessStrideViolation,

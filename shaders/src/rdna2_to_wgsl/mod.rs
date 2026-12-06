@@ -33,6 +33,7 @@ mod origin_lattice;
 mod plan;
 mod rectlist_expand;
 mod rodata_pool;
+mod rt_address_sources;
 mod scalar_root_constants;
 mod sdwa;
 mod storage_format_infer;
@@ -57,6 +58,7 @@ mod tests_subgroup_exec;
 #[cfg(test)]
 mod tests_wgsl_parse_errors;
 
+pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{
