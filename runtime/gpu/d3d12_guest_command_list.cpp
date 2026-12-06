@@ -20,6 +20,7 @@
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
+#include "gpu/promoted_copy_convert.h"
 #include "gpu/readback_scratch_guard.h"
 #include "os/guest_window.h"
 #include "os/os_shim.h"
@@ -473,6 +474,10 @@ pso::D3D12Viewport clamp_viewport_webgpu(const pso::D3D12Viewport& vp, uint32_t 
     float min_d = std::isfinite(vp.MinDepth) ? std::clamp(vp.MinDepth, 0.0f, 1.0f) : 0.0f;
     float max_d = std::isfinite(vp.MaxDepth) ? std::clamp(vp.MaxDepth, 0.0f, 1.0f) : 1.0f;
     if (min_d > max_d) {
+        static std::atomic<uint64_t> inverted_count{0};
+        if (inverted_count.fetch_add(1, std::memory_order_relaxed) == 0) {
+            os::log("d3d12_xs: ViewportDepthInverted min_d=" + std::to_string(min_d) + " max_d=" + std::to_string(max_d));
+        }
         std::swap(min_d, max_d);
     }
     return pso::D3D12Viewport{normalize_zero(x), normalize_zero(y), normalize_zero(w), normalize_zero(h),
@@ -615,6 +620,7 @@ struct CommandListAux {
         uint64_t dst_width = 0;
         uint64_t dst_allocated = 0;
         bool needs_rmw_align = false;
+        promoted_copy_convert::ConversionKind copy_conv = promoted_copy_convert::ConversionKind::None;
     };
     struct ComputeRootArg {
         uint8_t kind = 0;  // 0 unset, 1 table, 3 cbv
@@ -923,17 +929,14 @@ const char* wgsl_storage_format_name(pso::WgpuTextureFormat fmt, uint32_t featur
     }
 }
 
-pso::WgpuTextureFormat resource_wgpu_format(const Resource* r, uint32_t features) noexcept {
+pso::WgpuTextureFormat resource_wgpu_format(const Resource* r, uint32_t features) {
     if (r == nullptr || r->is_buffer()) {
         return pso::WgpuTextureFormat::Undefined;
     }
-    const bool depth = (r->desc().Flags & ResourceFlags::AllowDepthStencil) != 0u;
-    const bool rt = (r->desc().Flags & ResourceFlags::AllowRenderTarget) != 0u;
-    const pso::FormatUsage usage = depth ? pso::FormatUsage::DepthStencil
-                                         : (rt ? pso::FormatUsage::RenderTarget : pso::FormatUsage::Sampled);
-    const pso::TextureFormatMapping m =
-        pso::map_texture_format(static_cast<pso::DxgiFormat>(r->desc().Format), usage, features);
-    return m.supported() ? m.format : pso::WgpuTextureFormat::Undefined;
+    bridge::TextureInfo info{};
+    const bool has = r->device().state_bridge().texture_info(r->id(), &info);
+    return promoted_copy_convert::resolve_wgpu_format(
+        r->desc().Format, r->desc().Flags, has ? info.created_format : pso::WgpuTextureFormat::Undefined, features);
 }
 
 bool copy_kinds_compatible(CopySampleKind src_kind, CopySampleKind dst_kind, bool allow_depth_cross) noexcept {
@@ -3472,7 +3475,8 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
         note("CopyTextureRegion: footprint exceeds the source buffer");
         return;
     }
-    if (device_->upload_needs_conversion(tex->desc().Format)) {
+    const auto conv = promoted_copy_convert::classify(tex->desc().Format, resource_wgpu_format(tex, device_->state_bridge().options().features));
+    if (!conv.active() && device_->upload_needs_conversion(tex->desc().Format, promoted_copy_convert::format_usage_from_flags(tex->desc().Flags))) {
         device_->note_unsupported_copy("CopyTextureRegion: DXGI format " + std::to_string(tex->desc().Format) +
                                        " needs CPU conversion for its WebGPU format (not implemented); skipped");
         return;
@@ -3496,12 +3500,11 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     wr.tex.depth_or_layers = d;
     wr.tex.bytes_per_row = fp.RowPitch;
     wr.tex.rows_per_image = rows_per_slice;
-    wr.widen_a8 = tex->desc().Format == static_cast<uint32_t>(pso::DxgiFormat::A8_UNORM);
     if (aux.deferred_meta.size() < deferred_.size()) {
         aux.deferred_meta.resize(deferred_.size());
     }
     deferred_.push_back(wr);
-    aux.deferred_meta.push_back(CommandListAux::DeferredMeta{});
+    aux.deferred_meta.push_back(CommandListAux::DeferredMeta{.copy_conv = conv.kind});
     if (is_depth_dxgi_format(tex->desc().Format)) {
         aux.depth_twin.note_depth_copied(tex->id(), sub_info.mip, 1u, origin_z, d);
         aux.note_depth_modified();
@@ -3686,7 +3689,8 @@ void CommandList::copy_texture_to_footprint(com::CallContext& ctx, const GuestTe
         note("CopyTextureRegion: source subresource " + std::to_string(sub) + " out of range");
         return;
     }
-    if (device_->upload_needs_conversion(tex->desc().Format)) {
+    if (promoted_copy_convert::classify(tex->desc().Format, resource_wgpu_format(tex, device_->state_bridge().options().features)).active() ||
+        device_->upload_needs_conversion(tex->desc().Format, promoted_copy_convert::format_usage_from_flags(tex->desc().Flags))) {
         device_->note_unsupported_copy("CopyTextureRegion: DXGI format " + std::to_string(tex->desc().Format) +
                                        " has a converted WebGPU format; read-back skipped");
         return;
@@ -4059,12 +4063,12 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
         if (w.texture && !device_->state_bridge().translate_host_mip(w.tex.texture_id, &host_mip)) {
             continue;  // a level the capped host texture lacks (gpu/texture_budget.h)
         }
-        if (w.texture && w.widen_a8) {
+        if (w.texture && meta.copy_conv != promoted_copy_convert::ConversionKind::None) {
             count_work(Work::TextureUploads);
-            wide.clear();
             uint32_t pitch = 0;
-            if (widen_a8_rows(bytes.data(), bytes.size(), w.tex.width, w.tex.height, w.tex.depth_or_layers,
-                              w.tex.bytes_per_row, uint64_t{w.tex.rows_per_image} * w.tex.bytes_per_row, &wide, &pitch)) {
+            if (promoted_copy_convert::convert_rows(meta.copy_conv, bytes.data(), bytes.size(), w.tex.width,
+                                                    w.tex.height, w.tex.depth_or_layers, w.tex.bytes_per_row,
+                                                    uint64_t{w.tex.rows_per_image} * w.tex.bytes_per_row, &wide, &pitch)) {
                 out.write_texture(w.tex.texture_id, host_mip, w.tex.origin_x, w.tex.origin_y, w.tex.origin_z,
                                   w.tex.width, w.tex.height, w.tex.depth_or_layers, pitch, w.tex.height, wide.data(),
                                   static_cast<uint32_t>(wide.size()));

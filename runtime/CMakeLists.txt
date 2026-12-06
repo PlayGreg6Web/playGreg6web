@@ -90,6 +90,7 @@ add_library(playgta6_core STATIC
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
     gpu/flush_page_index.cpp
+    gpu/promoted_copy_convert.cpp
     gpu/d3d12_guest_command_list.cpp
     gpu/d3d12_xs_xbox.cpp
     gpu/xbox_embedded_native.cpp
@@ -407,6 +408,10 @@ else()
     add_executable(test_d3d12_guest_command_list_copy ../tests/test_d3d12_guest_command_list_copy.cpp)
     target_link_libraries(test_d3d12_guest_command_list_copy PRIVATE playgta6_core)
     add_test(NAME d3d12_guest_command_list_copy_tests COMMAND test_d3d12_guest_command_list_copy)
+
+    add_executable(test_promoted_format_copies ../tests/test_promoted_format_copies.cpp)
+    target_link_libraries(test_promoted_format_copies PRIVATE playgta6_core)
+    add_test(NAME test_promoted_format_copies COMMAND test_promoted_format_copies)
 
     add_executable(test_gfx10_detile ../tests/test_gfx10_detile.cpp)
     target_link_libraries(test_gfx10_detile PRIVATE playgta6_core)
