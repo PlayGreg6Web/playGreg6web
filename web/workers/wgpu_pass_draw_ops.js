@@ -26,6 +26,8 @@
       resolveBindGroupCodec,
       snapshotRenderPassReloadDesc,
       toNonNegativeInt,
+      notePassOpened, isRenderDrawWatermarkValid, stampRenderDrawWatermark,
+      cacheActivePassTargetSize, clearCachedPassTargetSize,
     } = deps;
 
     TargetProto.ensurePresentRenderPass = function ensurePresentRenderPass(processor, pipelineIdHint = null) {
@@ -180,6 +182,8 @@
       fmtScratch.stencilReadOnly = false;
       ps.activePassFormats = fmtScratch;
       ps.activePipelinePassFormatsChecked = null;
+      if (notePassOpened) notePassOpened(ps);
+      if (cacheActivePassTargetSize) cacheActivePassTargetSize(processor, ps, pass, null);
       processor._resetActivePassState();
       this._applyPendingAliasRemappedBindGroups(processor, pass);
       if (
@@ -282,6 +286,8 @@
       clearActiveRenderPassAttachments(ps);
       this._computePassHasPipeline = false;
       ps.computePassHasPipeline = false;
+      if (notePassOpened) notePassOpened(ps);
+      if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       processor._resetActivePassState();
       const pendingRemapped = ps.pendingAliasRemappedBindGroups || null;
       const pendingRemappedDyn = ps.pendingAliasRemappedDynamicOffsets || null;
@@ -436,12 +442,11 @@
           }
         }
       }
+      if (notePassOpened) notePassOpened(ps);
+      if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       processor._resetActivePassState();
       this._applyPendingAliasRemappedBindGroups(processor, pass);
-      if (
-        (this._visualProbe && this._visualProbe.enabled) ||
-        (processor._visualProbe && processor._visualProbe.enabled)
-      ) {
+      if ((this._visualProbe && this._visualProbe.enabled) || (processor._visualProbe && processor._visualProbe.enabled)) {
         this._beginVisualProbeRenderPass(processor, false, descriptor, null, null);
       }
       return ps.activePass;
@@ -546,12 +551,7 @@
       ) {
         const basePipe = processor.pipelines.get(activePipelineId) || activePipeline || null;
         if (basePipe) {
-          const compatRes = this._resolvePassCompatibleRenderPipeline(
-            processor,
-            activePipelineId,
-            basePipe,
-            rsExt
-          );
+          const compatRes = this._resolvePassCompatibleRenderPipeline(processor, activePipelineId, basePipe, rsExt, this._scratchPassCompatResult);
           ps.activePipelinePassFormatsChecked = ps.activePassFormats;
           if (compatRes.status === 'pending') {
             ps.activePipelinePassPending = true;
@@ -644,21 +644,20 @@
         );
         return;
       }
-      if (!this._ensureAutoLayoutGroupsBound(processor, pass, false, rsExt, true)) {
-        this._overLimitDrawSkips += 1;
-        processor._skippedDrawCount += 1;
-        if (processor._diagnosticsTracker) {
-          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+      const drawWatermarkHit = Boolean(isRenderDrawWatermarkValid && isRenderDrawWatermarkValid(processor, ps, pass, activePipelineId, activePipeline));
+      if (!drawWatermarkHit) {
+        if (!this._ensureAutoLayoutGroupsBound(processor, pass, false, rsExt, true)) {
+          this._overLimitDrawSkips += 1;
+          processor._skippedDrawCount += 1;
+          if (processor._diagnosticsTracker) processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+          return;
         }
-        return;
-      }
-      if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, false, rsExt, true)) {
-        this._bglMismatchDrawSkips += 1;
-        processor._skippedDrawCount += 1;
-        if (processor._diagnosticsTracker) {
-          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, false, rsExt, true)) {
+          this._bglMismatchDrawSkips += 1;
+          processor._skippedDrawCount += 1;
+          if (processor._diagnosticsTracker) processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+          return;
         }
-        return;
       }
       if (isIndexed && !isIndirect && processor._activePassState) {
         const ib = processor._activePassState.indexBuffer;
@@ -751,19 +750,17 @@
           }
         }
       }
+      const group0Entry = ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
+      if (!drawWatermarkHit) {
       const syncedPass = this._prepareRenderDrawPassSyncAndAliases(processor);
       if (syncedPass) pass = syncedPass;
-      const group0Entry =
-        ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
       if (
         (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
         (group0Entry && group0Entry.overLimits === true && !group0Entry.bindGroup)
       ) {
         this._overLimitDrawSkips += 1;
         processor._skippedDrawCount += 1;
-        if (processor._diagnosticsTracker) {
-          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
-        }
+        if (processor._diagnosticsTracker) processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
         return;
       }
       const activeBg0 =
@@ -931,11 +928,8 @@
           }
         }
       }
-      this._recordDrawPassResourceUsages(
-        processor,
-        populateActiveAliasGroupDescs(ps),
-        this._lastRenderDrawAliasApplied
-      );
+      this._recordDrawPassResourceUsages(processor, populateActiveAliasGroupDescs(ps), this._lastRenderDrawAliasApplied);
+      }
       try {
         if (isIndirect) {
           if (isIndexed) {
@@ -973,8 +967,11 @@
         ps.chunkDrawCount = (ps.chunkDrawCount || 0) + 1;
       }
       if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDraw(activePipelineId);
-      if (ps.specializedActiveKey === null && activePipelineId !== null) {
-        this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
+      if (!drawWatermarkHit) {
+        if (ps.specializedActiveKey === null && activePipelineId !== null) {
+          this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
+        }
+        if (stampRenderDrawWatermark) stampRenderDrawWatermark(processor, ps, pass, activePipelineId, activePipeline);
       }
       if (
         processor._diagnosticsTracker &&

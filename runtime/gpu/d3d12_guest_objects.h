@@ -1222,7 +1222,7 @@ public:
     // `segments` (empty, or one per part, null for none): cached ro_pack copies the submit may leave out.
     void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
                       std::span<const RingLapRange> ring_laps = {},
-                      std::span<const ro_pack_reuse::Segments* const> segments = {});
+                      ro_pack_reuse::SegmentView segments = {});
     RingSpanStats ring_span_stats() const;
     // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
     // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called

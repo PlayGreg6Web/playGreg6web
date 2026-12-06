@@ -23,6 +23,9 @@
       clearRenderPassUsageTracking,
       opcodeLabel,
       resolveMaxVertexBuffers,
+      invalidateBglCompatMemoForId,
+      invalidateDrawWatermarks,
+      clearCachedPassTargetSize,
     } = deps;
 
     TargetProto.dispatchExtensionPacket = function dispatchExtensionPacket(processor, opcode, view, payloadOffset, payloadBytes) {
@@ -147,6 +150,9 @@
             const count = view.getUint32(payloadOffset + 4, true);
             const flags = view.getUint32(payloadOffset + 8, true);
             processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
+            if (invalidateBglCompatMemoForId) {
+              invalidateBglCompatMemoForId(renderStateExt, id);
+            }
             const extBgl =
               renderStateExt && renderStateExt.bindGroupLayouts
                 ? renderStateExt.bindGroupLayouts.get(id) || null
@@ -475,7 +481,8 @@
       s.stencilRef = 0;
       s.blendConstant.valid = false;
       if (processor._presentState) {
-        processor._presentState.verifiedComputePass = null;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(processor._presentState);
+        else processor._presentState.verifiedComputePass = null;
       }
     };
 
@@ -488,7 +495,8 @@
         s.extraBindGroups.delete(slot);
       }
       if (processor._presentState) {
-        processor._presentState.verifiedComputePass = null;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(processor._presentState);
+        else processor._presentState.verifiedComputePass = null;
       }
     };
 
@@ -606,6 +614,9 @@
         this._vertexBufferValidationSkips += 1;
         vb.valid = false;
         vb.buffer = null;
+        if (processor._presentState) {
+          processor._presentState.vbStateGen = (processor._presentState.vbStateGen || 0) + 1;
+        }
         return false;
       }
       if (typeof buffer.usage === 'number' && (buffer.usage & BUFFER_USAGE_VERTEX) === 0) {
@@ -661,6 +672,9 @@
       vb.buffer = buffer;
       vb.offset = effOffset;
       vb.size = effSize;
+      if (processor._presentState) {
+        processor._presentState.vbStateGen = (processor._presentState.vbStateGen || 0) + 1;
+      }
       return true;
     };
 
@@ -843,6 +857,8 @@
       ps.activeRenderPassDesc = null;
       ps.activeRenderPassIsSwapchain = false;
       ps.passHasAppliedAliasRemap = false;
+      if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+      if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       clearActiveRenderPassAttachments(ps);
       clearRenderPassReloadScratch(ps);
       clearRenderPassUsageTracking(ps);
@@ -931,6 +947,7 @@
       entry.desc = bindGroup && bindGroup.desc ? bindGroup.desc : null;
       processor._boundBindGroups.set(groupIndex, entry);
       if (processor._presentState) {
+        processor._presentState.verifiedRenderPass = null;
         if (groupIndex === 0) {
           processor._presentState.group0Entry = entry;
         }

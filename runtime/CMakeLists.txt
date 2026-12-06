@@ -118,6 +118,7 @@ add_library(playgta6_core STATIC
     gpu/drop_table.cpp
     gpu/indirect_dispatch_split.cpp
     gpu/indirect_skip_table.cpp
+    gpu/indirect_view_args.cpp
     gpu/indirect_writer_trace.cpp
     gpu/binding_fallbacks.cpp
     gpu/browser_diag_json.cpp
@@ -158,6 +159,7 @@ add_library(playgta6_core STATIC
     guest/guest_memory.cpp
     guest/memory_model.cpp
     guest/boot.cpp
+    guest/boot_ro_pack.cpp
     guest/export_counters.cpp
     guest/bink_rate.cpp
     guest/audio_probes.cpp
@@ -723,6 +725,9 @@ else()
     add_executable(test_ro_pack_direct ../tests/test_ro_pack_direct.cpp)
     target_link_libraries(test_ro_pack_direct PRIVATE playgta6_core)
     add_test(NAME playgta6_ro_pack_direct_tests COMMAND test_ro_pack_direct)
+    add_executable(test_boot_ro_pack ../tests/test_boot_ro_pack.cpp)
+    target_link_libraries(test_boot_ro_pack PRIVATE playgta6_core)
+    add_test(NAME playgta6_boot_ro_pack_tests COMMAND test_boot_ro_pack)
     add_executable(test_ro_pack_reuse ../tests/test_ro_pack_reuse.cpp)
     target_link_libraries(test_ro_pack_reuse PRIVATE playgta6_core)
     add_test(NAME playgta6_ro_pack_reuse_tests COMMAND test_ro_pack_reuse)
@@ -883,6 +888,10 @@ else()
     add_executable(test_uav_clear_and_indirect_mesh ../tests/test_uav_clear_and_indirect_mesh.cpp)
     target_link_libraries(test_uav_clear_and_indirect_mesh PRIVATE playgta6_core)
     add_test(NAME playgta6_uav_clear_and_indirect_mesh_tests COMMAND test_uav_clear_and_indirect_mesh)
+
+    add_executable(test_xbox105_and_indirect_view_args ../tests/test_xbox105_and_indirect_view_args.cpp)
+    target_link_libraries(test_xbox105_and_indirect_view_args PRIVATE playgta6_core)
+    add_test(NAME playgta6_xbox105_and_indirect_view_args_tests COMMAND test_xbox105_and_indirect_view_args)
 
     add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
     target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
