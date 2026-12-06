@@ -120,6 +120,7 @@ add_library(playgta6_core STATIC
     gpu/rt_arena.cpp
     gpu/rt_bvh.cpp
     gpu/rt_residency.cpp
+    gpu/rt_tlas_descriptor.cpp
     gpu/dyn_heap_arena.cpp
     gpu/dyn_index_chain.cpp
     gpu/dyn_index_join.cpp
@@ -458,6 +459,9 @@ else()
     add_executable(test_rt_residency ../tests/test_rt_residency.cpp)
     target_link_libraries(test_rt_residency PRIVATE playgta6_core)
     add_test(NAME test_rt_residency COMMAND test_rt_residency)
+    add_executable(test_rt_tlas_descriptors ../tests/test_rt_tlas_descriptors.cpp)
+    target_link_libraries(test_rt_tlas_descriptors PRIVATE playgta6_core)
+    add_test(NAME test_rt_tlas_descriptors COMMAND test_rt_tlas_descriptors)
     add_executable(test_dyn_heap_arena ../tests/test_dyn_heap_arena.cpp)
     target_link_libraries(test_dyn_heap_arena PRIVATE playgta6_core)
     add_test(NAME test_dyn_heap_arena COMMAND test_dyn_heap_arena)

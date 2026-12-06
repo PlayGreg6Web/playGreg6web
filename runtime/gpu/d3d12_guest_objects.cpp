@@ -21,6 +21,7 @@
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
 #include "gpu/indirect_writer_trace.h"
+#include "gpu/rt_tlas_descriptor.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
 #include "os/win32_sync.h"
@@ -2386,6 +2387,16 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 v.resource_id = home_id;
                 v.counter_offset_in_bytes = home_offset;
                 v.num_elements_or_size = bridge::kViewSlotBytes;
+                status = bridge::DecodeStatus::Ok;
+                count_work(Work::CbvSlotsRelocated);
+            }
+        } else if (range == d3d::DescriptorRangeType::Srv &&
+                   (status == bridge::DecodeStatus::NotDescriptor || status == bridge::DecodeStatus::KindMismatch) &&
+                   rt_tlas_descriptor::is_bvh_descriptor_words(words)) {
+            uint32_t home_id = 0;
+            uint64_t home_offset = 0;
+            if (device_.relocate_storage_buffer(address, bridge::kViewSlotBytes, &home_id, &home_offset)) {
+                rt_tlas_descriptor::fill_relocated_srv_view(home_id, home_offset, bridge::kViewSlotBytes, &v);
                 status = bridge::DecodeStatus::Ok;
                 count_work(Work::CbvSlotsRelocated);
             }
