@@ -1,0 +1,472 @@
+// G66 ExecuteIndirect clamp / root-constant WGSL builders and mesh pipeline layout / vertex shader
+// helpers declared in runtime/gpu/state_bridge.h.
+// Extracted from state_bridge.cpp to keep state_bridge.cpp within its file line budget.
+
+#include "gpu/state_bridge.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace playgta6::gpu::bridge {
+
+// ---- G66: ExecuteIndirect clamp pass ----
+
+const char* indirect_clamp_wgsl() noexcept {
+    // One invocation per command. Params: the source record (word index and stride), the command
+    // count, the count buffer word (when has_count), the record kind and the index buffer's element
+    // count. Commands at or past the count buffer's value, or whose record does not fit in the
+    // source buffer, are written as all zeros (no work). Indexed draws are clamped to the index
+    // buffer, dispatches to the per-dimension workgroup limit. Every draw is cut to MAX_DRAW_WORK
+    // vertices (indices) x instances and every dispatch to MAX_GROUPS workgroups in all: a garbage
+    // record (GPU-written arguments) would otherwise keep the GPU busy for seconds (a TDR, device lost).
+    // MAX_GROUPS is 2^18 (16.7M invocations of a 64-wide group), below the 2^22 of a direct dispatch (a
+    // CPU-chosen count): the std-pack boot's hung submit held one compute pass with 91 indirect dispatches
+    // behind a counter-clear kernel whose translated count is never loaded (0x56d744a4394aeb41), and 91 of
+    // them cut at 2^22 is ~24G invocations, far past the ~2 s Windows' TDR allows.
+    // EXPECT_KIND: the bridge runs one pipeline per kind (indirect_clamp_wgsl_for_kind) and a pass
+    // whose parameters name another kind writes all zeros. The parameters live in the root-constant
+    // ring, whose CPU writes reach the GPU ahead of the span's passes; a ring reuse inside one span
+    // hands a clamp another execution's parameters, and a mesh window filled as a draw record made its
+    // DrawIndirect (window + 12) read garbage counts: DXGI_ERROR_DEVICE_HUNG (#2419).
+    // Kind 5 splits a dispatch over p.index_limit 256-byte slots (indirect_dispatch_split.h, whose
+    // plan() mirrors split_dispatch); kinds 2 and 5 count oversize records into `stats` (binding 4).
+    return R"(const EXPECT_KIND: u32 = 0xFFFFFFFFu;
+const MAX_DRAW_WORK: u32 = 67108864u;
+const MAX_GROUPS: u32 = 262144u;
+const MAX_DIM: u32 = 65535u;
+const MAX_SPLIT_GROUPS: u32 = 4194304u;
+const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
+fn cut_instances(per_instance: u32, instances: u32) -> u32 {
+    if (per_instance == 0u || instances <= MAX_DRAW_WORK / per_instance) {
+        return instances;
+    }
+    return max(MAX_DRAW_WORK / per_instance, 1u);
+}
+struct Params {
+    src_word: u32,
+    stride_words: u32,
+    count: u32,
+    count_word: u32,
+    has_count: u32,
+    kind: u32,
+    index_limit: u32,
+    group_limit: u32,
+}
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read> cnt: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
+
+// stats: [0] records over MAX_DIM in a dimension, [1] their largest x, [2] records cut (work
+// dropped), [3] records split over more than one slot. (gx, gy, gz) is the grid emitted.
+fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32) {
+    if (x > MAX_DIM || y > MAX_DIM || z > MAX_DIM) {
+        atomicAdd(&stats[0], 1u);
+        atomicMax(&stats[1], x);
+    }
+    if (x != 0u && y != 0u && z != 0u && (gx < x || gy < y || gz < z)) {
+        atomicAdd(&stats[2], 1u);
+    }
+}
+// One record over `slots` 256-byte slots at `out`: slot k = (x_k, y, z, 0, k * MAX_DIM, 0, 0, 0,
+// x, y, z, 0), x_k the slot's share of x (0 past the end). y and z are clamped, x is cut to the
+// slots and to MAX_SPLIT_GROUPS in all.
+fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
+    let y = min(ry, MAX_DIM);
+    let z = min(rz, MAX_DIM);
+    var x = min(rx, slots * MAX_DIM);
+    if (y != 0u && z != 0u && x > MAX_SPLIT_GROUPS / (y * z)) {
+        x = max(MAX_SPLIT_GROUPS / (y * z), 1u);
+    }
+    note_dispatch(rx, ry, rz, x, y, z);
+    if (x > MAX_DIM && y != 0u && z != 0u) {
+        atomicAdd(&stats[3], 1u);
+    }
+    for (var k = 0u; k < slots; k = k + 1u) {
+        let s = out + k * 64u;
+        let b = k * MAX_DIM;
+        var xk = 0u;
+        if (b < x) {
+            xk = min(x - b, MAX_DIM);
+        }
+        dst[s] = xk;
+        dst[s + 1u] = y;
+        dst[s + 2u] = z;
+        dst[s + 3u] = 0u;
+        dst[s + 4u] = b;
+        dst[s + 5u] = 0u;
+        dst[s + 6u] = 0u;
+        dst[s + 7u] = 0u;
+        dst[s + 8u] = x;
+        dst[s + 9u] = y;
+        dst[s + 10u] = z;
+        dst[s + 11u] = 0u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= p.count) {
+        return;
+    }
+    var words = 4u;
+    var out_words = 4u;
+    if (p.kind == 1u) {
+        words = 5u;
+        out_words = 5u;
+    } else if (p.kind == 2u || p.kind == 5u) {
+        words = 3u;
+        out_words = 3u;
+    } else if (p.kind == 3u) {
+        words = 3u;
+        out_words = 7u;
+    }
+    var n = p.count;
+    if (p.has_count != 0u) {
+        n = 0u;
+        if (p.count_word < arrayLength(&cnt)) {
+            n = min(cnt[p.count_word], p.count);
+        }
+    }
+    let base = p.src_word + i * p.stride_words;
+    let kind_ok = EXPECT_KIND == 0xFFFFFFFFu || p.kind == EXPECT_KIND;
+    let live = kind_ok && i < n && base < arrayLength(&src) && words <= arrayLength(&src) - base;
+    let slots = clamp(p.index_limit, 1u, 32u);
+    var out = i * out_words;
+    if (p.kind == 5u) {
+        out = i * slots * 64u;
+    }
+    for (var k = 0u; k < out_words; k = k + 1u) {
+        var v = 0u;
+        if (live && k < words) {
+            v = src[base + k];
+        }
+        dst[out + k] = v;
+    }
+    if (p.kind == 5u) {
+        split_dispatch(out, dst[out], dst[out + 1u], dst[out + 2u], slots);  // a dead record: all slots zero
+        return;
+    }
+    if (!live) {
+        return;
+    }
+    if (p.kind == 0u) {
+        let vertices = min(dst[out], MAX_DRAW_WORK);
+        dst[out] = vertices;
+        dst[out + 1u] = cut_instances(vertices, dst[out + 1u]);
+    } else if (p.kind == 4u) {
+        let rects = min(dst[out] / 3u, MAX_DRAW_WORK / 6u);
+        let vertices = rects * 6u;
+        dst[out] = vertices;
+        dst[out + 1u] = cut_instances(vertices, dst[out + 1u]);
+        let start_rects = min(dst[out + 2u] / 3u, MAX_RECTLIST_START_RECTS);
+        dst[out + 2u] = start_rects * 6u;
+    } else if (p.kind == 1u) {
+        let first = dst[out + 2u];
+        var indices = 0u;
+        if (first < p.index_limit) {
+            indices = min(dst[out], p.index_limit - first);
+        }
+        indices = min(indices, MAX_DRAW_WORK);
+        dst[out] = indices;
+        dst[out + 1u] = cut_instances(indices, dst[out + 1u]);
+    } else if (p.kind == 2u) {
+        let x = min(dst[out], p.group_limit);
+        var y = min(dst[out + 1u], p.group_limit);
+        var z = min(dst[out + 2u], p.group_limit);
+        if (x != 0u && y > MAX_GROUPS / x) {
+            y = max(MAX_GROUPS / x, 1u);
+        }
+        if (x != 0u && y != 0u && z > MAX_GROUPS / (x * y)) {
+            z = max(MAX_GROUPS / (x * y), 1u);
+        }
+        note_dispatch(dst[out], dst[out + 1u], dst[out + 2u], x, y, z);
+        dst[out] = x;
+        dst[out + 1u] = y;
+        dst[out + 2u] = z;
+    } else if (p.kind == 3u) {
+        // Mesh dispatch: x, y, z groups, each at most MAX_DIM and x * y * z at most group_limit (the
+        // records the output buffer holds; the translated stage indexes its record by the linear
+        // group x + nx * (y + ny * z)). y, then z, are cut first, as for dispatches. A zero dimension
+        // is no work. The draw that follows covers index_limit (max primitives * 3) vertices per group.
+        let total = min(p.group_limit, MAX_GROUPS);
+        var x = min(min(dst[out], MAX_DIM), total);
+        var y = min(dst[out + 1u], MAX_DIM);
+        var z = min(dst[out + 2u], MAX_DIM);
+        if (x == 0u || y == 0u || z == 0u) {
+            x = 0u;
+            y = 1u;
+            z = 1u;
+        }
+        if (x != 0u && y > total / x) {
+            y = max(total / x, 1u);
+        }
+        if (x != 0u && z > total / (x * y)) {
+            z = max(total / (x * y), 1u);
+        }
+        dst[out] = x;
+        dst[out + 1u] = y;
+        dst[out + 2u] = z;
+        dst[out + 3u] = x * y * z * p.index_limit;
+        dst[out + 4u] = 1u;
+    }
+}
+)";
+}
+
+std::string indirect_clamp_wgsl_for_kind(uint32_t kind) {
+    std::string wgsl = indirect_clamp_wgsl();
+    static constexpr char kAny[] = "const EXPECT_KIND: u32 = 0xFFFFFFFFu;";
+    const size_t at = wgsl.find(kAny);
+    if (at != std::string::npos) {
+        wgsl.replace(at, sizeof(kAny) - 1, "const EXPECT_KIND: u32 = " + std::to_string(kind) + "u;");
+    }
+    return wgsl;
+}
+
+uint32_t indirect_output_bytes(IndirectKind kind) noexcept {
+    switch (kind) {
+    case IndirectKind::Draw: return 16u;
+    case IndirectKind::DrawIndexed: return 20u;
+    case IndirectKind::Dispatch: return 12u;
+    case IndirectKind::DispatchMesh: return 28u;
+    }
+    return 16u;
+}
+
+const char* indirect_constants_wgsl() noexcept {
+    // One invocation per command. Slots of dead commands (past the count buffer's value, or whose
+    // record does not fit in the source buffer) keep the parameter's current values.
+    return R"(@group(0) @binding(0) var<storage, read_write> chunk: array<u32>;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read> cnt: array<u32>;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    let count = chunk[2];
+    if (i >= count) {
+        return;
+    }
+    let nargs = chunk[5];
+    var n = count;
+    if (chunk[4] != 0u) {
+        n = 0u;
+        if (chunk[3] < arrayLength(&cnt)) {
+            n = min(cnt[chunk[3]], count);
+        }
+    }
+    let base = chunk[0] + i * chunk[1];
+    let live = i < n && base < arrayLength(&src) && chunk[7] <= arrayLength(&src) - base;
+    for (var j = 0u; j < nargs; j = j + 1u) {
+        let a = 8u + 4u * j;
+        let slot = chunk[6] + (i * nargs + j) * 64u;
+        let basew = 64u + 64u * j;
+        for (var k = 0u; k < 64u; k = k + 1u) {
+            chunk[slot + k] = chunk[basew + k];
+        }
+        if (live) {
+            for (var k = 0u; k < chunk[a + 2u]; k = k + 1u) {
+                let d = chunk[a + 1u] + k;
+                if (d < 64u) {
+                    chunk[slot + d] = src[base + chunk[a] + k];
+                }
+            }
+        }
+    }
+}
+)";
+}
+
+// ---- G66: mesh pipelines ----
+
+bool valid_mesh_output_layout(const MeshOutputLayout& l) noexcept {
+    return l.max_vertices >= 1 && l.max_vertices <= 256 && l.max_primitives >= 1 && l.max_primitives <= 256 &&
+           l.vertex_words >= 4 && l.vertex_words % 4 == 0 && l.vertex_words <= 4 + 4 * kMaxMeshAttributes;
+}
+
+uint32_t mesh_group_record_words(const MeshOutputLayout& l) noexcept {
+    return 4u + l.max_vertices * l.vertex_words + l.max_primitives * 3u;
+}
+
+uint32_t mesh_max_groups(const MeshOutputLayout& l) noexcept {
+    if (!valid_mesh_output_layout(l)) {
+        return 0;
+    }
+    const uint64_t fit = kMeshOutputBytes / (uint64_t{mesh_group_record_words(l)} * 4u);
+    return static_cast<uint32_t>(std::min<uint64_t>(fit, kMaxIndirectWorkgroups));
+}
+
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& l, const MeshInterstageRemap* remap) {
+    const uint32_t attributes = l.vertex_words >= 4 ? (l.vertex_words - 4u) / 4u : 0u;
+    const bool use_remap = remap != nullptr && remap->count > 0;
+    const uint32_t out_count = use_remap ? std::min<uint32_t>(remap->count, kMaxMeshAttributes) : attributes;
+    std::string w;
+    w += "struct VsOut {\n    @builtin(position) position: vec4<f32>,\n";
+    for (uint32_t a = 0; a < out_count; ++a) {
+        w += "    @location(" + std::to_string(a) + ") a" + std::to_string(a) + ": vec4<f32>,\n";
+    }
+    w += "}\n";
+    w += "@group(" + std::to_string(kMeshOutputGroup) + ") @binding(0) var<storage, read> ms_out: array<u32>;\n";
+    w += "const RECORD_WORDS: u32 = " + std::to_string(mesh_group_record_words(l)) + "u;\n";
+    w += "const MAX_VERTICES: u32 = " + std::to_string(l.max_vertices) + "u;\n";
+    w += "const MAX_PRIMITIVES: u32 = " + std::to_string(l.max_primitives) + "u;\n";
+    w += "const VERTEX_WORDS: u32 = " + std::to_string(l.vertex_words) + "u;\n";
+    w += "const INDEX_BASE: u32 = " + std::to_string(4u + l.max_vertices * l.vertex_words) + "u;\n";
+    w += R"(fn load4(w: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(vec4<u32>(ms_out[w], ms_out[w + 1u], ms_out[w + 2u], ms_out[w + 3u]));
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
+    var o: VsOut;
+    // Unused primitives: all three corners at one point outside the depth range (no fragments).
+    o.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    let per_group = MAX_PRIMITIVES * 3u;
+    let g = vertex_index / per_group;
+    let k = vertex_index % per_group;
+    let prim = k / 3u;
+    let rec = g * RECORD_WORDS;
+    if (rec + RECORD_WORDS > arrayLength(&ms_out)) {
+        return o;
+    }
+    let vertices = min(ms_out[rec], MAX_VERTICES);
+    let primitives = min(ms_out[rec + 1u], MAX_PRIMITIVES);
+    if (prim >= primitives) {
+        return o;
+    }
+    let tri = rec + INDEX_BASE + prim * 3u;
+    if (max(ms_out[tri], max(ms_out[tri + 1u], ms_out[tri + 2u])) >= vertices) {
+        return o;
+    }
+    let v = rec + 4u + ms_out[tri + k % 3u] * VERTEX_WORDS;
+    o.position = load4(v);
+)";
+    for (uint32_t a = 0; a < out_count; ++a) {
+        const uint32_t src_slot = use_remap ? static_cast<uint32_t>(remap->slot[a]) : a;
+        if (src_slot < attributes) {
+            w += "    o.a" + std::to_string(a) + " = load4(v + " + std::to_string(4u + 4u * src_slot) + "u);\n";
+        } else {
+            w += "    o.a" + std::to_string(a) + " = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n";
+        }
+    }
+    w += "    return o;\n}\n";
+    return w;
+}
+
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshInterstageRemap* remap) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const uint32_t words[4] = {0x4d534456u /* "MSDV" */, l.max_vertices, l.max_primitives, l.vertex_words};
+    for (uint32_t word : words) {
+        for (int b = 0; b < 4; ++b) {
+            h ^= (word >> (8 * b)) & 0xFFu;
+            h *= 0x100000001b3ull;
+        }
+    }
+    if (remap != nullptr && remap->count > 0) {
+        const uint32_t cnt = std::min<uint32_t>(remap->count, kMaxMeshAttributes);
+        h ^= 0x52u;
+        h *= 0x100000001b3ull;
+        h ^= cnt & 0xFFu;
+        h *= 0x100000001b3ull;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            h ^= remap->slot[i];
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+
+StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(PipelineLayoutRecord* base, uint32_t visibility,
+                                                                        uint8_t binding_type) {
+    std::lock_guard lock(objects_mutex_);
+    if (base == nullptr || base->groups.size() > kMeshOutputGroup) {
+        return nullptr;
+    }
+    PipelineLayoutRecord*& found = mesh_layouts_[MeshLayoutKey{base, visibility << 8 | binding_type}];
+    if (found != nullptr) {
+        return found;
+    }
+    std::vector<GroupLayoutRecord*> groups = base->groups;
+    while (groups.size() < kMeshOutputGroup) {
+        if (empty_group_layout_ == nullptr) {
+            auto record = std::make_unique<GroupLayoutRecord>();
+            record->id = allocate_id();
+            record->header.id = record->id;
+            record->runtime_owned = false;
+            empty_group_layout_ = record.get();
+            group_layouts_.push_back(std::move(record));
+        }
+        groups.push_back(empty_group_layout_);
+    }
+    GpuBindGroupLayoutEntry entry{};
+    entry.binding = 0;
+    entry.visibility = visibility;
+    entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+    entry.binding_type = binding_type;
+    GroupLayoutRecord* output = nullptr;
+    for (const auto& existing : group_layouts_) {
+        if (existing->runtime_owned && existing->layout_entries.size() == 1 &&
+            std::memcmp(&existing->layout_entries[0], &entry, sizeof(entry)) == 0) {
+            output = existing.get();
+            break;
+        }
+    }
+    if (output == nullptr) {
+        auto record = std::make_unique<GroupLayoutRecord>();
+        record->id = allocate_id();
+        record->header.id = record->id;
+        record->header.entry_count = 1;
+        record->entries.push_back(entry);
+        record->layout_entries.push_back(entry);
+        record->joins.push_back(d3d::ShaderBinding{});
+        record->runtime_owned = true;
+        output = record.get();
+        group_layouts_.push_back(std::move(record));
+    }
+    groups.push_back(output);
+    auto layout = std::make_unique<PipelineLayoutRecord>();
+    layout->id = allocate_id();
+    layout->groups = std::move(groups);
+    layout->mesh_base = base;
+    layout->mesh_spec = visibility << 8 | binding_type;
+    found = layout.get();
+    pipeline_layouts_.push_back(std::move(layout));
+    return found;
+}
+
+uint32_t StateBridgeDevice::mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder) {
+    std::lock_guard lock(objects_mutex_);
+    if (mesh_output_buffer_ == 0) {
+        mesh_output_buffer_ = allocate_id();
+        emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
+            dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
+        });
+    }
+    uint32_t& id = mesh_output_groups_[group.id];
+    if (id == 0) {
+        id = allocate_id();
+        GpuBindGroupEntry2 e{};
+        e.binding = 0;
+        e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e.resource_id = mesh_output_buffer_;
+        GpuCreateBindGroup2Payload g{};
+        g.id = id;
+        g.layout_id = group.id;
+        g.entry_count = 1;
+        emit_device_object(id, encoder, [&](CommandEncoder& dst) {
+            dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), &e, sizeof(e));
+        });
+    }
+    return id;
+}
+
+}  // namespace playgta6::gpu::bridge

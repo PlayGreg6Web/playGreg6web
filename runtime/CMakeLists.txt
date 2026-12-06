@@ -82,6 +82,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
+    gpu/state_bridge_mesh_indirect.cpp
     gpu/uav_clear_bridge.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
