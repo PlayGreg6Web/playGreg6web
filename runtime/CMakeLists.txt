@@ -119,6 +119,7 @@ add_library(playgta6_core STATIC
     gpu/browser_diag_json.cpp
     gpu/rt_arena.cpp
     gpu/rt_bvh.cpp
+    gpu/rt_bvh_builder_bridge.cpp
     gpu/rt_residency.cpp
     gpu/dyn_heap_arena.cpp
     gpu/dyn_index_chain.cpp
@@ -455,6 +456,9 @@ else()
     target_link_libraries(test_rt_bvh PRIVATE playgta6_core)
     target_include_directories(test_rt_bvh PRIVATE ../tests)
     add_test(NAME test_rt_bvh COMMAND test_rt_bvh)
+    add_executable(test_rt_bvh_middleware ../tests/test_rt_bvh_middleware.cpp)
+    target_link_libraries(test_rt_bvh_middleware PRIVATE playgta6_core)
+    add_test(NAME test_rt_bvh_middleware COMMAND test_rt_bvh_middleware)
     add_executable(test_rt_residency ../tests/test_rt_residency.cpp)
     target_link_libraries(test_rt_residency PRIVATE playgta6_core)
     add_test(NAME test_rt_residency COMMAND test_rt_residency)
