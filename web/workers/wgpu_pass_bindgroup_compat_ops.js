@@ -328,9 +328,10 @@
       effBg,
       effDesc,
       effDyn,
-      isRemappedFlag
+      isRemappedFlag,
+      outResult
     ) {
-      const out = this._scratchApplyBgResult;
+      const out = outResult || this._scratchApplyBgResult;
       if (!effBg) {
         ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
         ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
@@ -404,9 +405,18 @@
       rsExt,
       runCmdFn,
       passControl,
-      deferRenderCmd = null
+      deferRenderCmd = null,
+      outResult = null
     ) {
-      const out = this._scratchApplyBgResult;
+      const out = outResult || {
+        handled: true,
+        remappedBg: null,
+        overLimits: false,
+        isNoop: false,
+        deferred: false,
+        unbound: false,
+        ranDirectly: false,
+      };
       const ps = processor._presentState;
       if (deferRenderCmd && deferRenderCmd._isNoopBindGroup === true) {
         return writeApplyBgResult(out, null, false, true, false, false, false);
@@ -506,7 +516,7 @@
           return this._recordDeferredBindGroupSlot(
             processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
             prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
-            effBg, effDesc, effDyn, false
+            effBg, effDesc, effDyn, false, out
           );
         }
         let ranDirectly = false;
@@ -562,7 +572,7 @@
           return this._recordDeferredBindGroupSlot(
             processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
             prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
-            bindGroup, bindGroupDesc || null, null, true
+            bindGroup, bindGroupDesc || null, null, true, out
           );
         }
         let ranDirectly = false;
@@ -628,7 +638,7 @@
             return this._recordDeferredBindGroupSlot(
               processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
               prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
-              effBg, effDesc, effDyn, false
+              effBg, effDesc, effDyn, false, out
             );
           }
           let ranDirectly = false;
@@ -702,7 +712,7 @@
           return this._recordDeferredBindGroupSlot(
             processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
             prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
-            remapRes.bindGroup, resolvedDesc, null, true
+            remapRes.bindGroup, resolvedDesc, null, true, out
           );
         }
         if (pass) {

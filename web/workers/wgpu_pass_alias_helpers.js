@@ -609,15 +609,13 @@
   }
 
   function resolveBindGroupCodec() {
-    if (cachedBindGroupCodec !== null) return cachedBindGroupCodec;
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupPacketCodec) {
-      cachedBindGroupCodec = globalThis.PlayGta6BindGroupPacketCodec;
-      return cachedBindGroupCodec;
+      return globalThis.PlayGta6BindGroupPacketCodec;
     }
     if (root && root.PlayGta6BindGroupPacketCodec) {
-      cachedBindGroupCodec = root.PlayGta6BindGroupPacketCodec;
-      return cachedBindGroupCodec;
+      return root.PlayGta6BindGroupPacketCodec;
     }
+    if (cachedBindGroupCodec !== null) return cachedBindGroupCodec;
     if (typeof require === 'function') {
       try {
         const mod = require('./bind_group_packet_codec.js');
@@ -633,15 +631,13 @@
   }
 
   function resolvePipelineCodec() {
-    if (cachedPipelineCodec !== null) return cachedPipelineCodec;
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6PipelinePacketCodec) {
-      cachedPipelineCodec = globalThis.PlayGta6PipelinePacketCodec;
-      return cachedPipelineCodec;
+      return globalThis.PlayGta6PipelinePacketCodec;
     }
     if (root && root.PlayGta6PipelinePacketCodec) {
-      cachedPipelineCodec = root.PlayGta6PipelinePacketCodec;
-      return cachedPipelineCodec;
+      return root.PlayGta6PipelinePacketCodec;
     }
+    if (cachedPipelineCodec !== null) return cachedPipelineCodec;
     if (typeof require === 'function') {
       try {
         const mod = require('./pipeline_packet_codec.js');

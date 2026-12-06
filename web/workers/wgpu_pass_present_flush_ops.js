@@ -327,7 +327,9 @@
                   false,
                   rsExt,
                   null,
-                  passControl
+                  passControl,
+                  null,
+                  this._scratchApplyBgResult
                 );
                 if (bgRes.overLimits) {
                   processor._bindPresentBindGroup(
@@ -685,7 +687,7 @@
                   const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                     processor, ps.activePass, ps.activePassKind === 'compute',
                     meta.groupIndex, meta.bindGroupId, bg, extBgDesc, cmd.offsets || null,
-                    isAlreadyRemapped, rsExt, cmd, passControl, cmd
+                    isAlreadyRemapped, rsExt, cmd, passControl, cmd, this._scratchApplyBgResult
                   );
                   if (ps.activePass) {
                     if (bgRes.ranDirectly && !cmd.bindGroup) processor._invalidateActivePassBindGroup(meta.groupIndex);

@@ -179,7 +179,9 @@
                 false,
                 renderStateExt,
                 null,
-                passControl
+                passControl,
+                null,
+                this._scratchApplyBgResult
               );
               if (bgRes.overLimits) {
                 processor._bindPresentBindGroup(slot.groupIndex, slot.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
@@ -202,7 +204,6 @@
                 ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
                 : null);
             const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-            let ranDirectly = false;
             try {
               const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                 processor,
@@ -215,14 +216,12 @@
                 cmd.offsets || null,
                 isAlreadyRemapped,
                 renderStateExt,
-                (ctl) => {
-                  ranDirectly = true;
-                  cmd.run(ctl);
-                },
+                cmd,
                 passControl,
-                cmd
+                cmd,
+                this._scratchApplyBgResult
               );
-              if (ranDirectly && !cmd.bindGroup) {
+              if (bgRes.ranDirectly && !cmd.bindGroup) {
                 processor._invalidateActivePassBindGroup(meta.groupIndex);
               }
               if (!bgRes.isNoop) {
@@ -756,7 +755,9 @@
                       false,
                       renderStateExt,
                       null,
-                      passControl
+                      passControl,
+                      null,
+                      this._scratchApplyBgResult
                     );
                     if (bgRes.overLimits) {
                       processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
@@ -801,7 +802,9 @@
                       false,
                       renderStateExt,
                       null,
-                      passControl
+                      passControl,
+                      null,
+                      this._scratchApplyBgResult
                     );
                     if (bgRes.overLimits) {
                       processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
@@ -984,7 +987,6 @@
                             ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
                             : null);
                         const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-                        let ranDirectly = false;
                         const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                           processor,
                           ps.activePass,
@@ -996,14 +998,12 @@
                           cmd.offsets || null,
                           isAlreadyRemapped,
                           renderStateExt,
-                          (ctl) => {
-                            ranDirectly = true;
-                            cmd.run(ctl);
-                          },
+                          cmd,
                           passControl,
-                          cmd
+                          cmd,
+                          this._scratchApplyBgResult
                         );
-                        if (ranDirectly && !cmd.bindGroup) {
+                        if (bgRes.ranDirectly && !cmd.bindGroup) {
                           processor._invalidateActivePassBindGroup(meta.groupIndex);
                         }
                         if (!bgRes.isNoop) {
@@ -1049,7 +1049,6 @@
                       ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
                       : null);
                   const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-                  let ranDirectly = false;
                   const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                     processor,
                     ps.activePass,
@@ -1061,14 +1060,12 @@
                     cmd.offsets || null,
                     isAlreadyRemapped,
                     renderStateExt,
-                    (ctl) => {
-                      ranDirectly = true;
-                      cmd.run(ctl);
-                    },
+                    cmd,
                     passControl,
-                    cmd
+                    cmd,
+                    this._scratchApplyBgResult
                   );
-                  if (ranDirectly && !cmd.bindGroup) {
+                  if (bgRes.ranDirectly && !cmd.bindGroup) {
                     processor._invalidateActivePassBindGroup(meta.groupIndex);
                   }
                   if (!bgRes.isNoop) {
