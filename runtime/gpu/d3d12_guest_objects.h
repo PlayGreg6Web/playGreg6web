@@ -91,6 +91,7 @@
 #include "gpu/pso_cache.h"
 #include "gpu/ring_byte_stats.h"
 #include "gpu/ring_packet_stats.h"
+#include "gpu/ro_pack_reuse.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
@@ -1215,8 +1216,10 @@ public:
     // Several byte ranges as one submission (no other submission in between). `ring_laps` (empty, or
     // one per part) holds the root-constant ring laps each part writes: the executor's span is split
     // (kGpuOpcodeSubmitSplit) before a part whose laps differ from the span's (gpu/ring_span_guard.h).
+    // `segments` (empty, or one per part, null for none): cached ro_pack copies the submit may leave out.
     void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
-                      std::span<const RingLapRange> ring_laps = {});
+                      std::span<const RingLapRange> ring_laps = {},
+                      std::span<const ro_pack_reuse::Segments* const> segments = {});
     RingSpanStats ring_span_stats() const;
     // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
     // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called
@@ -1362,6 +1365,7 @@ private:
     ring_bytes::WindowReporter ring_bytes_window_;  // under submit_mutex_
     ring_packets::StreamStats ring_packets_;          // under submit_mutex_
     ring_packets::WindowReporter ring_packets_window_;  // under submit_mutex_
+    ro_pack_reuse::SubmitState ro_reuse_;              // under submit_mutex_
     // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;

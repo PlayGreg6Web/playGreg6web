@@ -546,7 +546,8 @@ void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
 }
 
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
-                          std::span<const RingLapRange> ring_laps) {
+                          std::span<const RingLapRange> ring_laps,
+                          std::span<const ro_pack_reuse::Segments* const> segments) {
     MaterializedIds materialized;
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
@@ -563,6 +564,11 @@ void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& 
                 CommandEncoder split;
                 split.emit_empty(kGpuOpcodeSubmitSplit);
                 write_sink_locked(split.data(), split.size());
+            }
+            if (i < segments.size() && segments[i] != nullptr && !segments[i]->empty()) {
+                ro_pack_reuse::emit_with_segments(ro_reuse_, parts[i].first, parts[i].second, *segments[i],
+                                                  [&](const uint8_t* p, size_t k) { emit_locked(p, k, &materialized); });
+                continue;
             }
             emit_locked(parts[i].first, parts[i].second, &materialized);
         }
@@ -590,6 +596,9 @@ void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
     }
     ring_op_bytes_.note_stream(bytes, n);
     ring_packets_.note_stream(bytes, n);
+    if (ro_pack_reuse::enabled()) {
+        ro_reuse_.note_stream(bytes, n);
+    }
     if (bind_group_trace::enabled()) [[unlikely]] {
         bind_group_trace::note_sink({bytes, n}, [this](uint32_t id) { return deferred_device_objects_.count(id) != 0; });
     }
@@ -1648,6 +1657,11 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
             os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
             if (std::string ro = ro_pack::report_window(presented); !ro.empty()) {
                 os::log(ro);
+            }
+            if (ro_pack_reuse::enabled() && bridge_) {
+                if (std::string r = ro_reuse_.report_window(presented, bridge_->ro_pack_reuse_stats()); !r.empty()) {
+                    os::log(r);
+                }
             }
         }
         ring_span_guard_.end_span();

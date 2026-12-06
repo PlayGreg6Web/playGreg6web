@@ -43,6 +43,7 @@
 #include "gpu/frame_breakdown.h"
 #include "gpu/dyn_heap_bridge.h"
 #include "gpu/ro_pack_cap.h"
+#include "gpu/ro_pack_reuse.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/indirect_writer_trace.h"
 #include "os/host_memory.h"
@@ -5049,6 +5050,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (const std::string_view ru = json_value(json, "ro_pack_uncapped"); ru == "true" || ru == "false") {
         config.ro_pack_uncapped = ru == "true";
     }
+    if (const std::string_view rr = json_value(json, "ro_pack_reuse"); rr == "true" || rr == "false") {
+        config.ro_pack_reuse = rr == "true";
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5565,6 +5569,8 @@ BootResult run_boot(const BootConfig& config) {
         gpu::dyn_heap::configure(dyn_options);
         const char* ru = std::getenv("PG6_RO_PACK_UNCAPPED");
         gpu::ro_pack::set_uncapped(ru != nullptr ? std::strtoul(ru, nullptr, 10) != 0 : config.ro_pack_uncapped);
+        const char* rr = std::getenv("PG6_RO_PACK_REUSE");
+        gpu::ro_pack_reuse::set_enabled(rr != nullptr ? std::strtoul(rr, nullptr, 10) != 0 : config.ro_pack_reuse);
         // Texture / sampler index chains (#2419) follow the same switch; PG6_DYN_INDEX_CHAIN=0|1 overrides.
         gpu::dyn_index::Options chain_options;
         chain_options.enabled = dyn_options.enabled;

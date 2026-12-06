@@ -82,6 +82,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
+    gpu/state_bridge_ro_reuse.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
     gpu/d3d12_guest_objects.cpp
@@ -125,6 +126,7 @@ add_library(playgta6_core STATIC
     gpu/ro_pack_bridge.cpp
     gpu/ro_pack_cap.cpp
     gpu/ro_pack_direct.cpp
+    gpu/ro_pack_reuse.cpp
     gpu/st_spill_bridge.cpp
     gpu/uav_draw_target.cpp
     gpu/gpu_time.cpp
@@ -693,6 +695,9 @@ else()
     add_executable(test_ro_pack_direct ../tests/test_ro_pack_direct.cpp)
     target_link_libraries(test_ro_pack_direct PRIVATE playgta6_core)
     add_test(NAME playgta6_ro_pack_direct_tests COMMAND test_ro_pack_direct)
+    add_executable(test_ro_pack_reuse ../tests/test_ro_pack_reuse.cpp)
+    target_link_libraries(test_ro_pack_reuse PRIVATE playgta6_core)
+    add_test(NAME playgta6_ro_pack_reuse_tests COMMAND test_ro_pack_reuse)
     add_executable(test_ring_span_guard ../tests/test_ring_span_guard.cpp)
     target_include_directories(test_ring_span_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME playgta6_ring_span_guard_tests COMMAND test_ring_span_guard)

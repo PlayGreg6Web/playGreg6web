@@ -35,6 +35,8 @@ public:
         size_ = 0;
         merge_at_ = kNoMerge;
     }
+    // The next write_buffer_merging starts a packet of its own (ro_pack_reuse.h segment boundary).
+    void break_merge() noexcept { merge_at_ = kNoMerge; }
     void reserve(size_t byte_capacity) {
         if (byte_capacity > capacity_) {
             grow_for(byte_capacity);
