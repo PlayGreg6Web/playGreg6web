@@ -489,14 +489,44 @@ impl IrEmitter {
 
     /// Lower a `VOPC` instruction with DPP16 (`0xFA`) or DPP8/DPP8FI (`0xE9 | 0xEA`).
     pub(super) fn translate_vopc_dpp(&mut self, op: u8, vsrc1: u8, src0: u16, w1: u32) -> bool {
-        let (dpp_val, abs, neg) = if src0 == 0xFA {
+        let (dpp_val, abs, neg, row_mask, bank_mask) = if src0 == 0xFA {
             let dpp = decode_dpp16(w1);
             let abs = u8::from(dpp.src0_abs) | (u8::from(dpp.src1_abs) << 1);
             let neg = u8::from(dpp.src0_neg) | (u8::from(dpp.src1_neg) << 1);
-            (self.emit_dpp16_src_u32(dpp), abs, neg)
+            (
+                self.emit_dpp16_src_u32(dpp),
+                abs,
+                neg,
+                dpp.row_mask,
+                dpp.bank_mask,
+            )
         } else {
             let dpp = decode_dpp8(src0, w1);
-            (self.emit_dpp8_src_u32(dpp), 0, 0)
+            (self.emit_dpp8_src_u32(dpp), 0, 0, 0xF, 0xF)
+        };
+
+        let write_cond = self.emit_dpp_write_cond(row_mask, bank_mask, dpp_val.in_bounds);
+        let is_cmpx = (op & 0x10) != 0;
+        let old_exec = if write_cond.is_some() && is_cmpx {
+            self.exec_local.map(|l| self.load_local(l))
+        } else {
+            None
+        };
+        let old_vcc_bool = if write_cond.is_some() && !is_cmpx && !self.vcc_is_u32 {
+            self.vcc_local.map(|_| self.load_vcc())
+        } else {
+            None
+        };
+        let old_vcc_u32 = if write_cond.is_some() && !is_cmpx && self.vcc_is_u32 {
+            let lo = self.vcc_local.map(|l| self.load_local(l));
+            let hi = if !self.is_wave32 {
+                self.vcc_hi_local.map(|l| self.load_local(l))
+            } else {
+                None
+            };
+            lo.map(|l| (l, hi))
+        } else {
+            None
         };
 
         self.active_dpp_src0_u32 = Some(dpp_val.val_u32);
@@ -511,6 +541,54 @@ impl IrEmitter {
             vopc_sdwab_sdst(op, src0, Some(w1)),
         );
         self.active_dpp_src0_u32 = None;
+
+        if handled && let Some(cond) = write_cond {
+            if is_cmpx {
+                if let (Some(exec_local), Some(old_e)) = (self.exec_local, old_exec) {
+                    let new_e = self.load_local(exec_local);
+                    let merged = self.emit_select(cond, new_e, old_e);
+                    self.store_local(exec_local, merged);
+                }
+            } else if let Some(old_v) = old_vcc_bool {
+                let new_v = self.load_vcc();
+                let merged = self.emit_select(cond, new_v, old_v);
+                self.store_vcc(merged);
+            } else if let (Some(vcc_local), Some((old_lo, old_hi))) = (self.vcc_local, old_vcc_u32)
+            {
+                if self.subgroups_active() {
+                    let cond_ballot = self.emit_wave_ballot(cond);
+                    let cond_lo = self.emit_expr(Expression::AccessIndex {
+                        base: cond_ballot,
+                        index: 0,
+                    });
+                    let not_cond_lo = self.emit_bit_not(cond_lo);
+                    let new_lo = self.load_local(vcc_local);
+                    let keep_old_lo = self.emit_bin(BinaryOperator::And, old_lo, not_cond_lo);
+                    let take_new_lo = self.emit_bin(BinaryOperator::And, new_lo, cond_lo);
+                    let merged_lo =
+                        self.emit_bin(BinaryOperator::InclusiveOr, take_new_lo, keep_old_lo);
+                    self.store_local(vcc_local, merged_lo);
+                    if let (Some(hi_local), Some(old_hi_val)) = (self.vcc_hi_local, old_hi) {
+                        let cond_hi = self.emit_expr(Expression::AccessIndex {
+                            base: cond_ballot,
+                            index: 1,
+                        });
+                        let not_cond_hi = self.emit_bit_not(cond_hi);
+                        let new_hi = self.load_local(hi_local);
+                        let keep_old_hi =
+                            self.emit_bin(BinaryOperator::And, old_hi_val, not_cond_hi);
+                        let take_new_hi = self.emit_bin(BinaryOperator::And, new_hi, cond_hi);
+                        let merged_hi =
+                            self.emit_bin(BinaryOperator::InclusiveOr, take_new_hi, keep_old_hi);
+                        self.store_local(hi_local, merged_hi);
+                    }
+                } else {
+                    let new_lo = self.load_local(vcc_local);
+                    let merged_lo = self.emit_select(cond, new_lo, old_lo);
+                    self.store_local(vcc_local, merged_lo);
+                }
+            }
+        }
         handled
     }
 }

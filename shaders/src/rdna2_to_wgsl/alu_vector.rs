@@ -1024,17 +1024,13 @@ impl IrEmitter {
 
         let is_cmpx = (op & 0x10) != 0;
         if is_cmpx {
-            // GFX10.3 v_cmpx_* updates EXEC (single-lane model: exec_mask &= cmp_bit).
+            // GFX10.3 `v_cmpx_*` writes ONLY `EXEC` (`exec_mask &= cmp_bit`) and never writes
+            // an SGPR destination (even in VOP3 `_e64` form where bits `[7:0]` encode `0`).
             if let Some(local) = self.exec_local {
                 let old_exec = self.load_local(local);
                 let cmp_bit = self.bool_to_u32(cmp);
                 let new_exec = self.emit_bin(BinaryOperator::And, old_exec, cmp_bit);
                 self.store_local(local, new_exec);
-            }
-            if let Some(sd) = sdst_override
-                && (sd & 0x7F) <= 106
-            {
-                self.store_lane_mask(sd, cmp);
             }
         } else {
             match sdst_override {
@@ -1812,15 +1808,23 @@ impl IrEmitter {
     ) -> bool {
         // VOPC promoted to VOP3 (0x000..=0x0FF)
         if op <= 0x0FF {
+            let vopc_op = op as u8;
+            // On GFX10.3 (RDNA2), `v_cmpx_*_e64` writes only `EXEC`; bits `[7:0]` are `0`
+            // and never specify an SGPR destination.
+            let sdst_override = if (vopc_op & 0x10) != 0 {
+                None
+            } else {
+                Some(vdst)
+            };
             return self.translate_vopc(
-                op as u8,
+                vopc_op,
                 src0,
                 src1,
                 literal,
                 abs,
                 neg,
                 op_sel,
-                Some(vdst),
+                sdst_override,
             );
         }
         // VOP2 promoted to VOP3 (0x100..=0x13F)
@@ -3448,7 +3452,33 @@ impl IrEmitter {
                 if self.subgroups_active() {
                     let sg_lane = self.emit_subgroup_invocation_id();
                     let src_lane = compute_permlane_src(self, sg_lane);
-                    let res = self.emit_wave_shuffle(val, src_lane);
+                    let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
+                    let shuffled = self.emit_wave_shuffle(val, safe_lane);
+                    let fi = (op_sel & 1) != 0;
+                    let bound_ctrl = (op_sel & 2) != 0;
+                    // GFX10.3 `op_sel[0]` (`fi`): fetch inactive lanes when set; when clear,
+                    // inactive source lanes are treated as OOB. `op_sel[1]` (`bound_ctrl`):
+                    // write `0u` on OOB/invalid lane when set, else preserve previous `vdst`.
+                    let sg_size = self.emit_subgroup_size();
+                    let in_sg = self.emit_bin(BinaryOperator::Less, src_lane, sg_size);
+                    let valid = if !fi && self.exec_local.is_some() && !self.exec_known_one {
+                        let exec_u = self.load_exec();
+                        let target_exec = self.emit_wave_shuffle(exec_u, safe_lane);
+                        let zero = self.lit_u32(0);
+                        let target_active =
+                            self.emit_bin(BinaryOperator::NotEqual, target_exec, zero);
+                        self.emit_bin(BinaryOperator::LogicalAnd, in_sg, target_active)
+                    } else {
+                        in_sg
+                    };
+                    let res = if bound_ctrl {
+                        let zero = self.lit_u32(0);
+                        self.emit_select(valid, shuffled, zero)
+                    } else {
+                        let old_f = self.load_vgpr_f32(vdst);
+                        let old_vdst = self.bitcast_f32_to_u32(old_f);
+                        self.emit_select(valid, shuffled, old_vdst)
+                    };
                     self.store_vgpr_u32(vdst, res);
                 } else if !self.in_nonuniform_cf()
                     && let Some(wave_lds) = self.wave_lds_global

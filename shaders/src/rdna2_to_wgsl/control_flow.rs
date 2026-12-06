@@ -497,14 +497,26 @@ impl IrEmitter {
                 })
             }
             BranchKind::Execz | BranchKind::Execnz => {
-                let e = self.load_exec();
-                let zero = self.lit_u32(0);
-                let op = if kind == BranchKind::Execz {
-                    BinaryOperator::Equal
+                if self.subgroups_active() {
+                    let nz = self.load_exec_nonzero_subgroups();
+                    if kind == BranchKind::Execz {
+                        self.emit_expr(Expression::Unary {
+                            op: UnaryOperator::LogicalNot,
+                            expr: nz,
+                        })
+                    } else {
+                        nz
+                    }
                 } else {
-                    BinaryOperator::NotEqual
-                };
-                self.emit_bin(op, e, zero)
+                    let e = self.load_exec();
+                    let zero = self.lit_u32(0);
+                    let op = if kind == BranchKind::Execz {
+                        BinaryOperator::Equal
+                    } else {
+                        BinaryOperator::NotEqual
+                    };
+                    self.emit_bin(op, e, zero)
+                }
             }
         }
     }
@@ -611,10 +623,14 @@ impl IrEmitter {
             } => {
                 let condition = self.branch_condition(*cond);
                 let entry_known = self.exec_known_one;
+                let subgroups_active = self.subgroups_active();
                 let mut then_end = entry_known;
                 let accept = self.lower_nested(|s| {
+                    // Under `WaveEmulMode::Subgroups`, `Execz`/`Execnz` tests wave-uniform
+                    // `subgroupBallot(exec_mask != 0u)`, which proves at least one lane is active
+                    // rather than all lanes having `exec_mask == 1u`.
                     s.exec_known_one = match cond {
-                        BranchKind::Execnz => true,
+                        BranchKind::Execnz if !subgroups_active => true,
                         BranchKind::Execz => false,
                         _ => entry_known,
                     };
@@ -622,7 +638,7 @@ impl IrEmitter {
                     then_end = s.exec_known_one || s.body_terminated();
                 });
                 let mut else_end = match cond {
-                    BranchKind::Execz => true,
+                    BranchKind::Execz if !subgroups_active => true,
                     BranchKind::Execnz => false,
                     _ => entry_known,
                 };
@@ -773,8 +789,13 @@ impl IrEmitter {
                 };
                 let terminator = block.terminator;
                 let case_body = s.lower_nested(|s| {
-                    s.exec_known_one =
-                        dispatch_block_entry_exec_known_one(id, entry, entry_known_one, cfg);
+                    s.exec_known_one = dispatch_block_entry_exec_known_one(
+                        id,
+                        entry,
+                        entry_known_one,
+                        s.subgroups_active(),
+                        cfg,
+                    );
                     s.lower_basic_block(id, cfg, insts);
                     if s.body_terminated() {
                         return;

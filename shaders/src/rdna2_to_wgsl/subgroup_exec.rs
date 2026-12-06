@@ -152,6 +152,25 @@ impl IrEmitter {
         self.emit_bin(BinaryOperator::LogicalAnd, cond, active)
     }
 
+    /// Wave-uniform `exec != 0` check under `WaveEmulMode::Subgroups`.
+    ///
+    /// Uses [`Self::read_exec_pair`] (`subgroupBallot(exec_mask != 0u)`) so `s_cbranch_execz` /
+    /// `s_cbranch_execnz` branches uniformly across the whole wave instead of diverging per lane
+    /// and desynchronizing scalar registers (`SOP*` / `SMEM`).
+    pub(super) fn load_exec_nonzero_subgroups(&mut self) -> Handle<Expression> {
+        if self.exec_local.is_none() {
+            return self.lit_bool(true);
+        }
+        let (lo, hi) = self.read_exec_pair();
+        let combined = if self.is_wave32 {
+            lo
+        } else {
+            self.emit_bin(BinaryOperator::InclusiveOr, lo, hi)
+        };
+        let zero = self.lit_u32(0);
+        self.emit_bin(BinaryOperator::NotEqual, combined, zero)
+    }
+
     /// Wave-uniform `vcc != 0` check under `Subgroups` when `vcc` is stored as a per-lane `bool`.
     pub(super) fn load_vcc_nonzero_subgroups_bool(&mut self) -> Handle<Expression> {
         if self.vcc_local.is_none() {

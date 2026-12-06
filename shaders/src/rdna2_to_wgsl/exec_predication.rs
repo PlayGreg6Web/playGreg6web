@@ -65,6 +65,7 @@ pub(super) fn dispatch_block_entry_exec_known_one(
     block_id: BlockId,
     entry: BlockId,
     entry_known_one: bool,
+    subgroups_active: bool,
     cfg: &ControlFlowGraph,
 ) -> bool {
     let mut has_pred = false;
@@ -87,6 +88,12 @@ pub(super) fn dispatch_block_entry_exec_known_one(
                     continue;
                 }
                 has_pred = true;
+                if subgroups_active {
+                    // Under `WaveEmulMode::Subgroups`, `Execz`/`Execnz` tests wave-uniform
+                    // `subgroupBallot(exec_mask != 0u)`, which proves at least one lane is
+                    // active rather than every lane having `exec_mask == 1u`.
+                    return false;
+                }
                 // Only `Execz` fallthrough (`exec_mask != 0u`) or `Execnz` target (`exec_mask != 0u`)
                 // strictly guarantees `exec_mask != 0u` on entry.
                 let target_ok = !hits_target || kind == BranchKind::Execnz;
