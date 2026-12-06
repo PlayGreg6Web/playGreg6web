@@ -30,7 +30,32 @@
   let cachedPassAliasResolverMod = null;
   let cachedBindGroupCodec = null;
   let cachedPipelineCodec = null;
+  let cachedPassPerfHelpers = null;
   const _scratchV1TexOwner = { texObj: null, texId: 0 };
+
+  function resolvePassPerfHelpers() {
+    if (cachedPassPerfHelpers !== null) return cachedPassPerfHelpers;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassPerfHelpers) {
+      cachedPassPerfHelpers = globalThis.PlayGta6WgpuPassPerfHelpers;
+      return cachedPassPerfHelpers;
+    }
+    if (root && root.PlayGta6WgpuPassPerfHelpers) {
+      cachedPassPerfHelpers = root.PlayGta6WgpuPassPerfHelpers;
+      return cachedPassPerfHelpers;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./wgpu_pass_perf_helpers.js');
+        if (mod) {
+          cachedPassPerfHelpers = mod;
+          return mod;
+        }
+      } catch (_) {
+        // Optional sibling unavailable in isolated environments.
+      }
+    }
+    return null;
+  }
 
   function createRenderPassReloadScratch() {
     const colorSlots = Array.from({ length: 8 }, () => ({
@@ -857,14 +882,33 @@
     const recB = rsExt.bindGroupLayouts.get(expectedBglId);
     if (!recA || !recB) return false;
     if (recA.layout && recB.layout && recA.layout === recB.layout) return true;
+    const perfHelpers = resolvePassPerfHelpers();
+    const memo =
+      perfHelpers && typeof perfHelpers.getOrCreateBglCompatMemo === 'function'
+        ? perfHelpers.getOrCreateBglCompatMemo(rsExt)
+        : null;
+    if (memo) {
+      const cached = memo.get(actualBglId, expectedBglId, recA, recB);
+      if (cached !== undefined) return cached;
+    }
     const entriesA = recA.entries;
     const entriesB = recB.entries;
-    if (!Array.isArray(entriesA) || !Array.isArray(entriesB)) return false;
-    if (entriesA.length !== entriesB.length) return false;
+    if (!Array.isArray(entriesA) || !Array.isArray(entriesB)) {
+      if (memo) memo.set(actualBglId, expectedBglId, recA, recB, false);
+      return false;
+    }
+    if (entriesA.length !== entriesB.length) {
+      if (memo) memo.set(actualBglId, expectedBglId, recA, recB, false);
+      return false;
+    }
     const mapB = recB.entryByBinding;
+    let compatible = true;
     for (let i = 0; i < entriesA.length; i += 1) {
       const ea = entriesA[i];
-      if (!ea) return false;
+      if (!ea) {
+        compatible = false;
+        break;
+      }
       let eb = mapB ? mapB.get(ea.binding) : null;
       if (!eb && !mapB) {
         for (let j = 0; j < entriesB.length; j += 1) {
@@ -874,9 +918,13 @@
           }
         }
       }
-      if (!bglSingleEntryCompatible(ea, eb)) return false;
+      if (!bglSingleEntryCompatible(ea, eb)) {
+        compatible = false;
+        break;
+      }
     }
-    return true;
+    if (memo) memo.set(actualBglId, expectedBglId, recA, recB, compatible);
+    return compatible;
   }
 
   // Zero-alloc check for buffer/texture read+write aliasing across bound bind-group descriptors.

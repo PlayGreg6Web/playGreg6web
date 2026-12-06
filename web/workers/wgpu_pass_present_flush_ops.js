@@ -16,6 +16,11 @@
       clearFrameGroupBindings,
       readbackFlushNeedsSwapchain,
       validateBindGroupSlotAndOffsets,
+      submitSingleCommandBuffer,
+      invalidateDrawWatermarks,
+      isComputeDispatchWatermarkValid,
+      stampComputeDispatchWatermark,
+      clearCachedPassTargetSize,
     } = deps;
 
     /**
@@ -132,6 +137,7 @@
       ps.chunkPassCount = 0;
       ps.chunkDispatchCount = 0;
       ps.chunkDrawCount = 0;
+      ps.chunkStartMs = typeof processor._getNowMs === 'function' ? processor._getNowMs() : 0;
       ps.activeComputePassDispatches = 0;
       ps.allowMidFrameSubmitSplit = true;
       ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
@@ -140,9 +146,9 @@
       ps.activeComputePipelineId = null;
       ps.specializedActiveKey = null;
       ps.cachedFrameSummary = null;
-      ps.verifiedComputePass = null;
-      ps.verifiedComputePipe = null;
-      ps.verifiedComputeBgGen = -1;
+      if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+      else { ps.verifiedComputePass = null; ps.verifiedComputePipe = null; ps.verifiedComputeBgGen = -1; }
+      if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       clearFrameGroupBindings(ps);
       processor._clearPresentPassBindings();
 
@@ -193,6 +199,7 @@
             ps.activePipelinePassPending = false;
             ps.activePipelinePassIncompatible = false;
             ps.activePipelinePassFormatsChecked = null;
+            ps.verifiedRenderPass = null;
             if (hasRsPipelineLayoutHook) {
               const isAutoRender = Boolean(
                 rsExt.renderPipelineAutoLayoutMeta &&
@@ -209,12 +216,7 @@
               );
             }
             if (basePipeline) {
-              const compatRes = this._resolvePassCompatibleRenderPipeline(
-                processor,
-                cmd.pipelineId,
-                basePipeline,
-                rsExt
-              );
+              const compatRes = this._resolvePassCompatibleRenderPipeline(processor, cmd.pipelineId, basePipeline, rsExt, this._scratchPassCompatResult);
               ps.activePipelinePassFormatsChecked = ps.activePassFormats;
               if (compatRes.status === 'pending') {
                 ps.activePipeline = null;
@@ -498,10 +500,13 @@
               this._noPipelineDispatchSkips += 1;
               break;
             }
-            if (
-              !(liveActiveCompute !== null && ps.verifiedComputePass === pass &&
-                ps.verifiedComputePipe === liveActiveCompute && ps.verifiedComputeBgGen === ps.bindGroupStateGen)
-            ) {
+            const computeWatermarkHit = Boolean(
+              isComputeDispatchWatermarkValid
+                ? isComputeDispatchWatermarkValid(ps, pass, liveActiveCompute)
+                : liveActiveCompute !== null && ps.verifiedComputePass === pass &&
+                  ps.verifiedComputePipe === liveActiveCompute && ps.verifiedComputeBgGen === ps.bindGroupStateGen
+            );
+            if (!computeWatermarkHit) {
               if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
                 if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) this._overLimitDispatchSkips += 1;
                 else { this._bglMismatchDispatchSkips += 1; processor._unboundBindGroupCount += 1; }
@@ -520,9 +525,6 @@
               if (!this._verifyComputePassBindGroupsBeforeDispatch(processor, pass, activeComputeId, 'DispatchCompute', rsExt)) {
                 break;
               }
-              if (liveActiveCompute !== null) {
-                ps.verifiedComputePass = pass; ps.verifiedComputePipe = liveActiveCompute; ps.verifiedComputeBgGen = ps.bindGroupStateGen;
-              }
             }
             try {
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
@@ -531,7 +533,11 @@
                 visualProbe.noteIndirectDispatch('dispatch', activeComputeId, null, 0, ps, processor, cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
               }
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
-              this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+              if (!computeWatermarkHit) {
+                this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+                if (stampComputeDispatchWatermark) stampComputeDispatchWatermark(ps, pass, liveActiveCompute);
+                else if (liveActiveCompute !== null) { ps.verifiedComputePass = pass; ps.verifiedComputePipe = liveActiveCompute; ps.verifiedComputeBgGen = ps.bindGroupStateGen; }
+              }
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchCompute', err);
@@ -605,35 +611,27 @@
               this._noPipelineDispatchSkips += 1;
               break;
             }
-            if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
-              if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) {
-                this._overLimitDispatchSkips += 1;
-              } else {
-                this._bglMismatchDispatchSkips += 1;
-                processor._unboundBindGroupCount += 1;
+            const liveIndCompute = ps.activeComputePipeline !== null && ps.activeComputePipeline.destroyed !== true ? ps.activeComputePipeline : null;
+            const indWatermarkHit = Boolean(isComputeDispatchWatermarkValid && isComputeDispatchWatermarkValid(ps, pass, liveIndCompute));
+            if (!indWatermarkHit) {
+              if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
+                if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) this._overLimitDispatchSkips += 1;
+                else { this._bglMismatchDispatchSkips += 1; processor._unboundBindGroupCount += 1; }
+                break;
               }
-              break;
-            }
-            if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
-              this._bglMismatchDispatchSkips += 1;
-              break;
-            }
-            const aliasedIndPass = this._resolveAliasesBeforeComputeDispatch(processor);
-            if (aliasedIndPass) pass = aliasedIndPass;
-            if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
-              this._noPipelineDispatchSkips += 1;
-              break;
-            }
-            if (
-              !this._verifyComputePassBindGroupsBeforeDispatch(
-                processor,
-                pass,
-                activeComputeId,
-                'DispatchIndirect',
-                rsExt
-              )
-            ) {
-              break;
+              if (!this._ensureExplicitLayoutGroupsCompatible(processor, pass, true, rsExt)) {
+                this._bglMismatchDispatchSkips += 1;
+                break;
+              }
+              const aliasedIndPass = this._resolveAliasesBeforeComputeDispatch(processor);
+              if (aliasedIndPass) pass = aliasedIndPass;
+              if (!pass || !this._computePassHasPipeline || !ps.computePassHasPipeline) {
+                this._noPipelineDispatchSkips += 1;
+                break;
+              }
+              if (!this._verifyComputePassBindGroupsBeforeDispatch(processor, pass, activeComputeId, 'DispatchIndirect', rsExt)) {
+                break;
+              }
             }
             let dispatchBuf = buffer;
             let dispatchOff = cmd.offset;
@@ -661,7 +659,10 @@
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
               processor._computeDispatchCount += 1;
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
-              this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+              if (!indWatermarkHit) {
+                this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
+                if (stampComputeDispatchWatermark) stampComputeDispatchWatermark(ps, pass, liveIndCompute);
+              }
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
               processor._recordOpValidationError('DispatchIndirect', err);
@@ -874,7 +875,8 @@
         const submitStartMs = processor._gpuStallWarnMs > 0 || profilePresent ? processor._getNowMs() : 0;
         try {
           if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
-          processor.device.queue.submit([commandBuffer]);
+          if (submitSingleCommandBuffer) submitSingleCommandBuffer(processor.device.queue, commandBuffer, this._scratchSubmitList, this._reusePassDescScratch);
+          else processor.device.queue.submit([commandBuffer]);
           submitted = true;
         } catch (err) {
           processor._notePresentSubmitFailure(err);

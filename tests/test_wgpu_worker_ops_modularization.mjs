@@ -380,6 +380,7 @@ test('#2336 wgpu_resource_ops.js & wgpu_pass_dispatch.js: UMD dual export, zero 
     'PlayGta6WgpuPassDispatch',
     'PlayGta6WgpuPassDrawOps',
     'PlayGta6WgpuPassLifecycleOps',
+    'PlayGta6WgpuPassPerfHelpers',
     'PlayGta6WgpuPassPipelineCompatOps',
     'PlayGta6WgpuPassPresentFlushOps',
     'PlayGta6WgpuPassStateOps',
@@ -790,7 +791,7 @@ test('#2336 wgpu_pass_dispatch.js: standalone pure helpers (opcodeLabel, readUin
   assert.equal(INDEX_FORMAT_NAMES[INDEX_FORMAT.UINT32], 'uint32');
   assert.equal(DEFAULT_CLEAR_COLOR.a, 1.0);
   assert.equal(MAX_PASS_COMMAND_POOL_SIZE, 16384);
-  assert.equal(MAX_ZERO_ALLOC_RING_DRAIN_BATCHES, 64);
+  assert.equal(MAX_ZERO_ALLOC_RING_DRAIN_BATCHES, 256);
 
   // readUint64AsNumber (> 2^32)
   const u64Buf = new ArrayBuffer(8);

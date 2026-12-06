@@ -1667,9 +1667,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
             !line.empty()) {
             os::log(line);
             os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
-            if (std::string ro = ro_pack::report_window(presented); !ro.empty()) {
-                os::log(ro);
-            }
+            ro_pack::log_window(presented);
             if (ro_pack_reuse::enabled() && bridge_) {
                 if (std::string r = ro_reuse_.report_window(presented, bridge_->ro_pack_reuse_stats()); !r.empty()) {
                     os::log(r);

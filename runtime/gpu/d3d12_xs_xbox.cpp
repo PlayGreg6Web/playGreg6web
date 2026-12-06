@@ -25,8 +25,10 @@
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/indirect_skip_table.h"
+#include "gpu/indirect_view_args.h"
 #include "gpu/indirect_writer_trace.h"
 #include "gpu/present_pacing.h"
+#include "gpu/rt_tlas_descriptor.h"
 #include "guest/boot.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
@@ -1173,15 +1175,23 @@ AsyncComputeSync::Stats AsyncComputeSync::stats() const {
 
 namespace {
 
-struct CommandListXboxStateTable {
-    std::mutex mutex;
-    std::unordered_map<uint64_t, DepthBoundsState> depth_bounds;
-    std::unordered_map<uint64_t, ShadingRateState> shading_rate;
-};
+// Monotonic epoch bumped by clear_command_list_xbox_state() so per-CommandList depth-bounds / VRS
+// fields require zero global mutexes or hash maps on the hot OMSetDepthBounds / RSSetShadingRate path.
+std::atomic<uint64_t> g_xbox_state_epoch{1};
 
-CommandListXboxStateTable& command_list_xbox_state() {
-    static CommandListXboxStateTable table;
-    return table;
+uint64_t current_xbox_state_epoch() noexcept {
+    return g_xbox_state_epoch.load(std::memory_order_relaxed);
+}
+
+const CommandList* resolve_command_list(uint64_t list_identity) {
+    if (list_identity == 0) {
+        return nullptr;
+    }
+    com::detail::Resolved r;
+    if (!com::detail::lookup_interface(list_identity, &r) || r.iface != &kID3D12GraphicsCommandList.info) {
+        return nullptr;
+    }
+    return static_cast<const CommandList*>(static_cast<const IGraphicsCommandListHost*>(r.host));
 }
 
 }  // namespace
@@ -1206,42 +1216,34 @@ bool is_valid_shading_rate_combiner(uint32_t combiner) {
 }
 
 bool lookup_command_list_depth_bounds(uint64_t list_identity, DepthBoundsState* out) {
-    if (list_identity == 0) {
-        return false;
-    }
-    CommandListXboxStateTable& t = command_list_xbox_state();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    const auto it = t.depth_bounds.find(list_identity);
-    if (it == t.depth_bounds.end()) {
+    const CommandList* cl = resolve_command_list(list_identity);
+    if (cl == nullptr || cl->depth_bounds_epoch() != current_xbox_state_epoch() || !cl->depth_bounds().set) {
         return false;
     }
     if (out != nullptr) {
-        *out = it->second;
+        *out = cl->depth_bounds();
     }
     return true;
 }
 
 bool lookup_command_list_shading_rate(uint64_t list_identity, ShadingRateState* out) {
-    if (list_identity == 0) {
-        return false;
-    }
-    CommandListXboxStateTable& t = command_list_xbox_state();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    const auto it = t.shading_rate.find(list_identity);
-    if (it == t.shading_rate.end()) {
+    const CommandList* cl = resolve_command_list(list_identity);
+    if (cl == nullptr || cl->shading_rate_epoch() != current_xbox_state_epoch() ||
+        (!cl->shading_rate().rate_set && !cl->shading_rate().image_set)) {
         return false;
     }
     if (out != nullptr) {
-        *out = it->second;
+        *out = cl->shading_rate();
     }
     return true;
 }
 
 void clear_command_list_xbox_state() {
-    CommandListXboxStateTable& t = command_list_xbox_state();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    t.depth_bounds.clear();
-    t.shading_rate.clear();
+    g_xbox_state_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t xbox_state_epoch() noexcept {
+    return current_xbox_state_epoch();
 }
 
 }  // namespace xbox
@@ -1857,7 +1859,18 @@ void Device::view_at_address(bool uav, uint64_t resource_desc, const d3d::ViewDe
     uint32_t id = 0;
     bool has_texture_view_info = false;
     xbox::AddressTextureViewInfo tex_view_info{};
-    if (vd.dimension == d3d::ViewDimension::Buffer) {
+    if (!uav && vd.dimension == rt_tlas_descriptor::kViewDimensionRaytracingAccelerationStructure) {
+        // D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE (11): pResource / resource_desc is
+        // normally null; preserve the TLAS GPU VA from Location (vd.first_element) or trailing `va`
+        // and encode its GFX10.3 BVH4 descriptor words without treating it as a texture.
+        const uint64_t tlas_va = vd.first_element != 0 ? vd.first_element : va;
+        vd.first_element = tlas_va;
+        id = 0;
+        if (tlas_va != 0) {
+            rt_tlas_descriptor::encode_tlas_bvh_words(tlas_va, words);
+        }
+        count(xbox::Counter::ViewsAtAddress);
+    } else if (vd.dimension == d3d::ViewDimension::Buffer) {
         bridge::buffer_words_at_address(va, words_record(kind, desc), words);
         const bool raw = (vd.flags & d3d::BufferViewFlags::Raw) != 0;
         const uint32_t elem = buffer_element_size(vd.format, vd.structure_byte_stride, raw);
@@ -1961,9 +1974,7 @@ uint64_t Device::count_texture_view_at_address() {
 
 void Device::CreateShaderResourceViewAtAddress(uint64_t resource_desc, uint64_t view_desc, uint64_t dest) {
     GuestShaderResourceViewDesc g{};
-    uint64_t va = 0;
-    if (view_desc == 0 || !com::read_guest(view_desc, g) ||
-        !com::read_guest(view_desc + xbox::kViewAtAddressOffset, &va, sizeof(va))) {
+    if (view_desc == 0 || !com::read_guest(view_desc, g)) {
         note_bad_argument("CreateShaderResourceView (Xbox slot 70): unreadable descriptor");
         return;
     }
@@ -1972,6 +1983,15 @@ void Device::CreateShaderResourceViewAtAddress(uint64_t resource_desc, uint64_t 
         note_bad_argument("CreateShaderResourceView (Xbox slot 70): invalid view dimension " +
                           std::to_string(g.ViewDimension));
         return;
+    }
+    uint64_t va = 0;
+    const bool is_tlas = vd.dimension == rt_tlas_descriptor::kViewDimensionRaytracingAccelerationStructure;
+    if (!com::read_guest(view_desc + xbox::kViewAtAddressOffset, &va, sizeof(va))) {
+        if (!is_tlas) {
+            note_bad_argument("CreateShaderResourceView (Xbox slot 70): unreadable descriptor");
+            return;
+        }
+        va = 0;
     }
     view_at_address(false, resource_desc, vd, va, dest);
 }
@@ -2773,7 +2793,9 @@ void CommandList::SetPipelineStateX(com::CallContext& ctx) {
         note("SetPipelineState: no staged pipeline state and invalid argument " + hex(pointer));
         return;
     }
-    bind_pipeline(static_cast<PipelineState*>(state.get()));
+    auto* pso = static_cast<PipelineState*>(state.get());
+    last_pso_was_compute_ = pso->is_compute();
+    bind_pipeline(pso);
 }
 
 namespace {
@@ -2894,19 +2916,35 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         }
         e.kind = bridge::IndirectKind::DispatchMesh;
         break;
-    case CommandSignature::kIndirectArgXbox105:
-        // Xbox-only kind (meaning not established; read as a single-pass dispatch with a 12-byte
-        // group-count record): a mesh dispatch when an emulated mesh pipeline is bound, otherwise a
-        // compute dispatch.
-        if (graphics_pso_ != nullptr && graphics_pso_->mesh() != nullptr && graphics_pso_->resolved()) {
+    case CommandSignature::kIndirectArgXbox105: {
+        // Xbox-only 12-byte group-count dispatch: route according to the most recently bound
+        // pipeline kind (compute vs mesh graphics) so binding a compute PSO after a mesh PSO
+        // dispatches compute instead of re-dispatching the stale mesh PSO.
+        const bool mesh_bound = graphics_pso_ != nullptr && graphics_pso_->mesh() != nullptr;
+        const bool mesh_ready = mesh_bound && graphics_pso_->resolved();
+        const bool compute_ready = compute_pso_ != nullptr && compute_pso_->resolved();
+        if (last_pso_was_compute_ && compute_pso_ != nullptr) {
+            if (!compute_ready) {
+                skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
+                return;
+            }
+            e.kind = bridge::IndirectKind::Dispatch;
+        } else if (!last_pso_was_compute_ && mesh_bound) {
+            if (!mesh_ready) {
+                skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
+                return;
+            }
             e.kind = bridge::IndirectKind::DispatchMesh;
-        } else if (compute_pso_ != nullptr && compute_pso_->resolved()) {
+        } else if (mesh_ready) {
+            e.kind = bridge::IndirectKind::DispatchMesh;
+        } else if (compute_ready) {
             e.kind = bridge::IndirectKind::Dispatch;
         } else {
             skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
             return;
         }
         break;
+    }
     default:
         skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::UnsupportedSignature);
         return;
@@ -2929,23 +2967,48 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     // command's values into the root-constant ring); view / address arguments are not.
     uint32_t work_word = 0;
     const auto& sig_args = signature->args();
+    const bool rect_list_draw =
+        rect_list_ && (e.kind == bridge::IndirectKind::Draw || e.kind == bridge::IndirectKind::DrawIndexed);
+    const bool rect_list_unsupported = rect_list_draw && has_per_vertex_input_layout(graphics_pso_);
     if (sig_args.size() > 1 && sig_args.size() == signature->argument_count()) {
-        for (size_t a = 0; a + 1 < sig_args.size(); ++a) {
-            const CommandSignature::Arg& arg = sig_args[a];
-            if (arg.type != CommandSignature::kIndirectArgConstant) {
-                const bool view = arg.type == CommandSignature::kIndirectArgVertexBufferView ||
-                                  arg.type == CommandSignature::kIndirectArgIndexBufferView;
-                const bool root_view = arg.type == CommandSignature::kIndirectArgCbv ||
-                                       arg.type == CommandSignature::kIndirectArgSrv ||
-                                       arg.type == CommandSignature::kIndirectArgUav;
-                skip(view        ? xbox::Counter::IndirectVertexIndexArgsSkipped
-                     : root_view ? xbox::Counter::IndirectRootViewArgsSkipped
-                                 : xbox::Counter::IndirectSkipped,
-                     view        ? IndirectSkipReason::SigVertexIndexViewArg
-                     : root_view ? IndirectSkipReason::SigRootViewArg
-                                 : IndirectSkipReason::SigOtherArg);
+        const auto cls = indirect_view_args::classify_signature(sig_args, e.kind);
+        if (cls.has_unsupported_arg) {
+            skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigOtherArg);
+            return;
+        }
+        if (cls.needs_cpu_view_expansion()) {
+            const uint32_t max_count = static_cast<uint32_t>(ctx.int_arg(2));
+            const auto out = indirect_view_args::execute_cpu_view_indirect(
+                {*this, cls, sig_args, e.kind, signature->byte_stride(), max_count, args, args_offset, count_pointer,
+                 count, count_offset, pso, rect_list_unsupported,
+                 [this](const indirect_view_args::DispatchArgs& d) { (void)bridge_.DispatchMesh(d.x, d.y, d.z); }});
+            if (out.status == indirect_view_args::CpuIndirectOutcome::Status::ZeroCount) {
+                device_->count(xbox::Counter::IndirectZeroCount);
                 return;
             }
+            if (out.status == indirect_view_args::CpuIndirectOutcome::Status::Skipped) {
+                skip(out.skip_counter, out.skip_reason);
+                return;
+            }
+            pinned_.push_back(com::Ref<com::ComObject>::share(args));
+            if (count != nullptr) {
+                pinned_.push_back(com::Ref<com::ComObject>::share(count));
+            }
+            indirect_skip_table().note_executed(
+                e.kind == bridge::IndirectKind::Draw          ? IndirectSkipKind::Draw
+                : e.kind == bridge::IndirectKind::DrawIndexed ? IndirectSkipKind::DrawIndexed
+                : e.kind == bridge::IndirectKind::Dispatch    ? IndirectSkipKind::Dispatch
+                                                              : IndirectSkipKind::DispatchMesh,
+                out.commands_issued, out.commands_truncated);
+            device_->count(xbox::Counter::IndirectExecuted);
+            if (cls.has_constants) {
+                device_->count(xbox::Counter::IndirectConstantExecuted);
+            }
+            count_work(Work::IndirectExecutionsEmitted);
+            return;
+        }
+        for (size_t a = 0; a + 1 < sig_args.size(); ++a) {
+            const CommandSignature::Arg& arg = sig_args[a];
             if (e.constant_count >= bridge::kMaxIndirectRootConstants) {
                 skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigTooManyConstants);
                 return;
@@ -2955,18 +3018,6 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         }
         e.work_word = work_word;
     }
-    // Rectangle-list indirect draws (D3D_PRIMITIVE_TOPOLOGY_RECTLIST):
-    // - DispatchMesh ignores IA topology (emulated mesh output is always a triangle list).
-    // - Draw / DrawIndexed with no PerVertexData input layout (procedural vertex_index VSes, such
-    //   as deferred material-shading and tiled-lighting passes) execute through the bridge's
-    //   TriangleList fallback without doubling VertexCountPerInstance (the title's procedural
-    //   rect-list VSes divide vertex_index by a uniform verts_per_tile, so doubling vertex count
-    //   would read out-of-bounds tiles).
-    // - PerVertexData rect-list indirect draws still skip because GPU-written argument counts
-    //   cannot be expanded on the CPU.
-    const bool rect_list_draw =
-        rect_list_ && (e.kind == bridge::IndirectKind::Draw || e.kind == bridge::IndirectKind::DrawIndexed);
-    const bool rect_list_unsupported = rect_list_draw && has_per_vertex_input_layout(graphics_pso_);
     IndirectSkipReason invalid = IndirectSkipReason::None;
     if (signature->argument_count() != 1 && e.constant_count == 0) {
         invalid = IndirectSkipReason::SigArgCountMismatch;
@@ -3048,9 +3099,8 @@ void CommandList::OMSetDepthBounds(float min_depth, float max_depth) {
         note("OMSetDepthBounds: invalid depth range");
         return;
     }
-    xbox::CommandListXboxStateTable& t = xbox::command_list_xbox_state();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    t.depth_bounds[identity()] = xbox::DepthBoundsState{min_depth, max_depth, true};
+    depth_bounds_ = xbox::DepthBoundsState{min_depth, max_depth, true};
+    depth_bounds_epoch_ = xbox::xbox_state_epoch();
 }
 
 void CommandList::RSSetShadingRate(uint32_t rate, uint64_t combiners) {
@@ -3074,13 +3124,15 @@ void CommandList::RSSetShadingRate(uint32_t rate, uint64_t combiners) {
             return;
         }
     }
-    xbox::CommandListXboxStateTable& t = xbox::command_list_xbox_state();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    xbox::ShadingRateState& s = t.shading_rate[identity()];
-    s.base_rate = rate;
-    s.combiners[0] = comb[0];
-    s.combiners[1] = comb[1];
-    s.rate_set = true;
+    const uint64_t epoch = xbox::xbox_state_epoch();
+    if (shading_rate_epoch_ != epoch) {
+        shading_rate_ = {};
+        shading_rate_epoch_ = epoch;
+    }
+    shading_rate_.base_rate = rate;
+    shading_rate_.combiners[0] = comb[0];
+    shading_rate_.combiners[1] = comb[1];
+    shading_rate_.rate_set = true;
 }
 
 void CommandList::RSSetShadingRateImage(InterfaceArg<IResourceHost> image) {
@@ -3092,11 +3144,13 @@ void CommandList::RSSetShadingRateImage(InterfaceArg<IResourceHost> image) {
         note("RSSetShadingRateImage: invalid resource " + hex(image.va()));
         return;
     }
-    xbox::CommandListXboxStateTable& t = xbox::command_list_xbox_state();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    xbox::ShadingRateState& s = t.shading_rate[identity()];
-    s.image_va = image.va();
-    s.image_set = true;
+    const uint64_t epoch = xbox::xbox_state_epoch();
+    if (shading_rate_epoch_ != epoch) {
+        shading_rate_ = {};
+        shading_rate_epoch_ = epoch;
+    }
+    shading_rate_.image_va = image.va();
+    shading_rate_.image_set = true;
 }
 
 void CommandList::note_xbox_slot(uint32_t slot) {

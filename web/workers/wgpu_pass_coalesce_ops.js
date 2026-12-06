@@ -16,6 +16,7 @@
       clearFrameGroupBindings,
       isSwapchainBeginRenderPass,
       validateBindGroupSlotAndOffsets,
+      submitSingleCommandBuffer,
     } = deps;
 
     TargetProto._clearCoalescePrePassState = function _clearCoalescePrePassState() {
@@ -66,7 +67,8 @@
           processor,
           pipelineId,
           basePipeline,
-          renderStateExt
+          renderStateExt,
+          this._scratchPassCompatResult
         );
         ps.activePipelinePassFormatsChecked = ps.activePassFormats;
         if (compatRes.status === 'pending') {
@@ -366,6 +368,7 @@
           ps.chunkPassCount = 0;
           ps.chunkDispatchCount = 0;
           ps.chunkDrawCount = 0;
+          ps.chunkStartMs = typeof processor._getNowMs === 'function' ? processor._getNowMs() : 0;
           ps.activeComputePassDispatches = 0;
           ps.allowMidFrameSubmitSplit = true;
           ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
@@ -1226,7 +1229,11 @@
           if (cb && processor.device.queue && typeof processor.device.queue.submit === 'function') {
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
             if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
-            processor.device.queue.submit([cb]);
+            if (submitSingleCommandBuffer) {
+              submitSingleCommandBuffer(processor.device.queue, cb, this._scratchSubmitList, this._reusePassDescScratch);
+            } else {
+              processor.device.queue.submit([cb]);
+            }
             if (processor._gpuStallWarnMs > 0) {
               processor._maybeWarnGpuStall(
                 'queue.submit',

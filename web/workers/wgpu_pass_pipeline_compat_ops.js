@@ -20,7 +20,18 @@
       populateActiveRenderPassAttachmentsFromDecoded,
       resolveBindGroupCodec,
       resolvePipelineCodec,
+      invalidateDrawWatermarks,
+      cacheActivePassTargetSize,
     } = deps;
+
+    function writePassCompatResult(out, status, pipeline) {
+      if (out) {
+        out.status = status;
+        out.pipeline = pipeline;
+        return out;
+      }
+      return { status, pipeline };
+    }
 
     TargetProto._flushPendingPostPassMerges = function _flushPendingPostPassMerges(processor) {
       const ps = processor._presentState;
@@ -138,7 +149,8 @@
         }
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
-        ps.verifiedComputePass = null;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        else ps.verifiedComputePass = null;
       }
       return effectiveOffsets;
     };
@@ -429,20 +441,29 @@
       ps.activePassFormats = scratch;
       ps.activePipelinePassFormatsChecked = null;
       populateActiveRenderPassAttachmentsFromDecoded(processor, ps, decoded);
+      if (cacheActivePassTargetSize && ps.activePass) {
+        cacheActivePassTargetSize(processor, ps, ps.activePass, rsExt);
+      }
     };
 
-    TargetProto._resolvePassCompatibleRenderPipeline = function _resolvePassCompatibleRenderPipeline(processor, pipelineId, basePipeline, rsExt) {
+    TargetProto._resolvePassCompatibleRenderPipeline = function _resolvePassCompatibleRenderPipeline(
+      processor,
+      pipelineId,
+      basePipeline,
+      rsExt,
+      outResult = null
+    ) {
       const ps = processor._presentState;
       const passFormats = ps && ps.activePassFormats;
       if (!passFormats || !pipelineId || !basePipeline || !rsExt) {
-        return { status: 'ok', pipeline: basePipeline };
+        return writePassCompatResult(outResult, 'ok', basePipeline);
       }
       if (processor.pipelines && !processor.pipelines.get(pipelineId)) {
-        return { status: 'ok', pipeline: basePipeline };
+        return writePassCompatResult(outResult, 'ok', basePipeline);
       }
       const pc = resolvePipelineCodec();
       if (!pc || typeof pc.getOrCreatePassCompatibleRenderPipeline !== 'function') {
-        return { status: 'ok', pipeline: basePipeline };
+        return writePassCompatResult(outResult, 'ok', basePipeline);
       }
       const pipeMeta =
         ps.activePipelineMeta !== undefined && ps.activePipelineMeta !== null
@@ -457,10 +478,10 @@
             typeof pipeMeta.sampleCount === 'number')
       );
       if (pipeMeta && pipeMeta.isV2 === false && !hasKnownPipeFormats && !pipeMeta.descriptorTemplate) {
-        return { status: 'ok', pipeline: basePipeline };
+        return writePassCompatResult(outResult, 'ok', basePipeline);
       }
       if (hasKnownPipeFormats && passFormatsEqual(pipeMeta, passFormats)) {
-        return { status: 'ok', pipeline: basePipeline };
+        return writePassCompatResult(outResult, 'ok', basePipeline);
       }
       let compat = null;
       try {
@@ -475,33 +496,33 @@
         );
       } catch (err) {
         processor._recordOpValidationError('SetPipeline', err);
-        return { status: 'incompatible', pipeline: null };
+        return writePassCompatResult(outResult, 'incompatible', null);
       }
       if (compat && typeof compat === 'object') {
         if (compat.pending === true || compat.status === 'pending' || compat.status === 'compiling') {
           this._passCompatPendingSkips += 1;
-          return { status: 'pending', pipeline: null };
+          return writePassCompatResult(outResult, 'pending', null);
         }
         if (compat.incompatible === true || compat.status === 'incompatible' || compat.skip === true) {
-          return { status: 'incompatible', pipeline: null };
+          return writePassCompatResult(outResult, 'incompatible', null);
         }
         if ('pipeline' in compat) {
           if (compat.pipeline) {
             if (compat.pipeline !== basePipeline) this._passCompatPipelineSwaps += 1;
-            return { status: 'ok', pipeline: compat.pipeline };
+            return writePassCompatResult(outResult, 'ok', compat.pipeline);
           }
           this._passCompatPendingSkips += 1;
-          return { status: 'pending', pipeline: null };
+          return writePassCompatResult(outResult, 'pending', null);
         }
         if (compat !== basePipeline) this._passCompatPipelineSwaps += 1;
-        return { status: 'ok', pipeline: compat };
+        return writePassCompatResult(outResult, 'ok', compat);
       }
       // getOrCreatePassCompatibleRenderPipeline explicitly returns null when the pipeline's
       // attachment state (tracked via _pipelineMeta OR internal sidecar) mismatches the active
       // pass and the compatible variant is still compiling or unavailable — never fall back to
       // injecting the incompatible basePipeline.
       this._passCompatPendingSkips += 1;
-      return { status: 'pending', pipeline: null };
+      return writePassCompatResult(outResult, 'pending', null);
     };
 
     TargetProto._resolveExplicitPipelineLayoutMeta = function _resolveExplicitPipelineLayoutMeta(processor, isCompute, activeId, rsExt) {
@@ -637,7 +658,8 @@
         ps.deferredRenderBindGroupIsRemappedMask = (ps.deferredRenderBindGroupIsRemappedMask & ~bit) >>> 0;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
-        ps.verifiedComputePass = null;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        else ps.verifiedComputePass = null;
       }
       if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
         rsExt._recordPassBindGroup(pass, groupIndex, rawBg, dyn, ps ? ps.activePassKind : null);
@@ -768,7 +790,8 @@
         if (bgDesc) ps.activeGroupDescs[groupIndex] = bgDesc;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
-        ps.verifiedComputePass = null;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        else ps.verifiedComputePass = null;
       }
       if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
         rsExt._recordPassBindGroup(pass, groupIndex, bg, dyn, isCompute ? 'compute' : 'render');
