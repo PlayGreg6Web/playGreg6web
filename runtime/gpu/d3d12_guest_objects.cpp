@@ -18,7 +18,6 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_prewarm.h"
-#include "gpu/ro_pack_cap.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
 #include "gpu/indirect_writer_trace.h"
@@ -558,8 +557,7 @@ void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
 }
 
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
-                          std::span<const RingLapRange> ring_laps,
-                          std::span<const ro_pack_reuse::Segments* const> segments) {
+                          std::span<const RingLapRange> ring_laps, ro_pack_reuse::SegmentView segments) {
     MaterializedIds materialized;
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
@@ -577,12 +575,8 @@ void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& 
                 split.emit_empty(kGpuOpcodeSubmitSplit);
                 write_sink_locked(split.data(), split.size());
             }
-            if (i < segments.size() && segments[i] != nullptr && !segments[i]->empty()) {
-                ro_pack_reuse::emit_with_segments(ro_reuse_, parts[i].first, parts[i].second, *segments[i],
-                                                  [&](const uint8_t* p, size_t k) { emit_locked(p, k, &materialized); });
-                continue;
-            }
-            emit_locked(parts[i].first, parts[i].second, &materialized);
+            ro_pack_reuse::emit_part(ro_reuse_, parts[i].first, parts[i].second, i < segments.size() ? segments[i] : nullptr,
+                                     [&](const uint8_t* p, size_t k) { emit_locked(p, k, &materialized); });
         }
         submissions_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -608,9 +602,7 @@ void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
     }
     ring_op_bytes_.note_stream(bytes, n);
     ring_packets_.note_stream(bytes, n);
-    if (ro_pack_reuse::enabled()) {
-        ro_reuse_.note_stream(bytes, n);
-    }
+    ro_reuse_.note_sink(bytes, n);
     if (bind_group_trace::enabled()) [[unlikely]] {
         bind_group_trace::note_sink({bytes, n}, [this](uint32_t id) { return deferred_device_objects_.count(id) != 0; });
     }
@@ -1667,12 +1659,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
             !line.empty()) {
             os::log(line);
             os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
-            ro_pack::log_window(presented);
-            if (ro_pack_reuse::enabled() && bridge_) {
-                if (std::string r = ro_reuse_.report_window(presented, bridge_->ro_pack_reuse_stats()); !r.empty()) {
-                    os::log(r);
-                }
-            }
+            ro_pack_reuse::log_windows(ro_reuse_, presented, bridge_.get());
         }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();

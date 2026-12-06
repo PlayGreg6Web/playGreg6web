@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "gpu/ro_pack_bridge.h"
+#include "gpu/ro_pack_cap.h"
 
 namespace playgta6::gpu::ro_pack_reuse {
 
@@ -233,6 +234,12 @@ struct SubmitStats {
 class SubmitState {
 public:
     void note_stream(const uint8_t* bytes, size_t n) { tracker_.note_stream(bytes, n); }
+    // note_stream() while reuse is on (the device sink calls this for every packet).
+    void note_sink(const uint8_t* bytes, size_t n) {
+        if (enabled()) {
+            tracker_.note_stream(bytes, n);
+        }
+    }
     // Whether `seg` can be left out (counts the decision).
     bool skip(const Segment& seg, const Segments& all);
     // `seg` was sent: its slice now holds its build.
@@ -257,6 +264,9 @@ private:
     uint64_t prev_presents_ = 0;
     bool armed_ = false;
 };
+
+// Writes `line` to the host log (nothing for "").
+void log_line(const std::string& line);
 
 // Sends `bytes` through `emit` in order, leaving out the segments `state` finds unchanged.
 template <typename Emit>
@@ -284,6 +294,40 @@ void emit_with_segments(SubmitState& state, const uint8_t* bytes, size_t n, cons
     }
     if (n > at) {
         emit(bytes + at, n - at);
+    }
+}
+
+// `emit_with_segments` for a part that may have no segments (null or empty: sent as is).
+template <typename Emit>
+void emit_part(SubmitState& state, const uint8_t* bytes, size_t n, const Segments* segs, Emit&& emit) {
+    if (segs == nullptr || segs->empty()) {
+        emit(bytes, n);
+        return;
+    }
+    emit_with_segments(state, bytes, n, *segs, std::forward<Emit>(emit));
+}
+
+using SegmentView = std::span<const Segments* const>;
+
+// The per-part Segments of one submit, parallel to its parts (null: none). Reuses a thread-local
+// table unless `reuse` is false (a nested submit on the same thread).
+class PartSegments {
+public:
+    PartSegments(bool reuse, size_t parts);
+    void set(size_t part, const Segments* segs) noexcept { (*table_)[part] = segs; }
+    SegmentView view() const noexcept { return *table_; }
+
+private:
+    std::vector<const Segments*> own_;
+    std::vector<const Segments*>* table_;
+};
+
+// The `[ro_pack]` and `[ro_pack_reuse]` window lines of one present (reuse's only with reuse on and a bridge).
+template <typename Bridge>
+void log_windows(SubmitState& state, uint64_t presents, const Bridge* bridge) {
+    ro_pack::log_window(presents);
+    if (enabled() && bridge != nullptr) {
+        log_line(state.report_window(presents, bridge->ro_pack_reuse_stats()));
     }
 }
 
