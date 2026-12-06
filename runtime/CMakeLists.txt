@@ -86,6 +86,7 @@ add_library(playgta6_core STATIC
     gpu/depth_twin_helpers.cpp
     gpu/msaa_resolve_helpers.cpp
     gpu/uav_clear_bridge.cpp
+    gpu/storage_home_reloc.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
     gpu/d3d12_guest_objects.cpp
@@ -880,6 +881,10 @@ else()
     add_executable(test_xbox105_and_indirect_view_args ../tests/test_xbox105_and_indirect_view_args.cpp)
     target_link_libraries(test_xbox105_and_indirect_view_args PRIVATE playgta6_core)
     add_test(NAME playgta6_xbox105_and_indirect_view_args_tests COMMAND test_xbox105_and_indirect_view_args)
+
+    add_executable(test_uav_home_reloc_and_clamp_batch ../tests/test_uav_home_reloc_and_clamp_batch.cpp)
+    target_link_libraries(test_uav_home_reloc_and_clamp_batch PRIVATE playgta6_core)
+    add_test(NAME playgta6_uav_home_reloc_and_clamp_batch_tests COMMAND test_uav_home_reloc_and_clamp_batch)
 
     add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
     target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)

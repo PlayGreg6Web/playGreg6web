@@ -57,6 +57,7 @@
 #include "gpu/depth_twin.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
+#include "gpu/indirect_dispatch_clamp_batch.h"
 #include "gpu/indirect_dispatch_split.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/mesh_interstage_remap.h"
@@ -81,6 +82,7 @@ struct WriterSample;
 }  // namespace playgta6::gpu::writer_trace
 
 namespace playgta6::gpu::bridge {
+enum class DepthTwinEncoding : uint8_t;
 
 namespace pso = playgta6::gpu::pso;
 namespace d3d = playgta6::gpu::d3d12_state;
@@ -378,6 +380,7 @@ struct BridgeOptions {
     // `resource_id` and emits WriteTexture into `encoder` for each subresource whose texels
     // changed; returns true when a WriteTexture packet was emitted.
     std::function<bool(uint32_t resource_id, CommandEncoder& encoder)> sync_texture_memory;
+    std::function<uint64_t(uint32_t resource_id)> texture_sync_generation;  // optional per-tex gen for cross-draw dedup
     // Device capability (G62, #482): the consumer binds binding arrays (GpuLayoutFlags::BindingArrays /
     // GpuBindGroupFlags::BindingArrays). Off by default: lane-indexed heap windows are then refused at
     // the reflection join (counted) and no layout with binding_array_size != 0 is emitted.
@@ -705,6 +708,7 @@ public:
     // Fast batched retired check: lock-free false when retire_epoch() == 0, else one shared_lock.
     bool any_retired_resources(std::span<const uint32_t> resource_ids) const;
     uint64_t retire_epoch() const noexcept { return retire_epoch_.load(std::memory_order_acquire); }
+    storage_home_reloc::Pool& storage_home_reloc() noexcept { return storage_home_reloc_; }
 
     // ---- Native pipeline prewarm (pipeline_prewarm.h) ----
     // Pack key of a pack shader module id (0 = not a pack module); set by the Device. Needed to describe a
@@ -1358,8 +1362,7 @@ private:
         uint32_t out_layout = 0;
         uint32_t out_pipeline = 0;
     };
-    DepthTwinPipelines depth_twin_pipelines(uint8_t depth_format, uint8_t twin_format, CommandEncoder& encoder,
-                                            bool depth_unorm16 = false);
+    DepthTwinPipelines depth_twin_pipelines(uint8_t depth_format, uint8_t twin_format, CommandEncoder& encoder, DepthTwinEncoding encoding = static_cast<DepthTwinEncoding>(0));
     // Bind group of the compute copy (depth texture sampled, twin stored) or of the draw (twin read).
     uint32_t depth_twin_group(uint32_t layout, uint32_t depth_texture, uint32_t twin, bool into_twin,
                               uint8_t twin_format, uint32_t mip, uint32_t layer, CommandEncoder& encoder,
@@ -1405,6 +1408,7 @@ private:
     TextureVaIndex textures_by_va_;                                     // descriptor address -> live owners (oldest->newest)
     std::unordered_set<uint32_t> retired_resources_;  // see retired(); an id registered again leaves it
     std::atomic<uint64_t> retire_epoch_{0};
+    storage_home_reloc::Pool storage_home_reloc_;
     std::atomic<uint64_t> residency_epoch_{0};
     std::atomic<bool> has_mip_offset_or_floor_{false};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
@@ -1686,6 +1690,7 @@ struct BridgeStats {
     uint64_t bind_group_cache_misses = 0;  // ... rebuilt (first use or changed descriptors)
     uint64_t memory_bind_groups = 0;            // bind groups over descriptor memory (recorded)
     uint64_t memory_bind_groups_refreshed = 0;  // ... rebuilt at ExecuteCommandLists (words changed)
+    uint64_t memory_refresh_retire_scans = 0, texture_sync_dedup_hits = 0;  // R6 #5b, #5d
     // #663: why bind groups are created. Cache misses by what moved since the previous lookup of the
     // same group layout (d3d::BindGroupCache::MissReasons, in the same order), empty groups, and the
     // CreateBindGroup2 packets refresh_memory_bind_groups emits for groups an earlier recording made.
@@ -1953,6 +1958,7 @@ public:
     // Bitmask of UnresolvedReasonKind values from the last bind call that moved null_bound_unresolved.
     uint32_t last_unresolved_reason_mask() const noexcept { return last_unresolved_reason_mask_; }
     const pso::TrackerStats& tracker_stats() const noexcept { return tracker_.stats(); }
+    const DispatchClampBatch& dispatch_clamp_batch() const noexcept { return dispatch_clamp_batch_; }
 
 private:
     friend class StateBridgeDevice;
@@ -1985,8 +1991,10 @@ private:
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
     void note_dyn_heap_writes();
-    // #2419: sync storage relocation homes (home_writes / home_reads) before (in=true) and after compute dispatch.
-    bool emit_home_copies(bool in);
+    bool emit_home_copies(bool in);  // #2419: sync relocation homes before/after compute/graphics passes
+    bool emit_home_copies_list(std::span<const storage_home_reloc::HomeEntry> entries, bool in, bool record_writeback);
+    bool collect_graphics_homes_needing_in(std::vector<storage_home_reloc::HomeEntry>* out_in);
+    void flush_pass_home_writebacks();
     uint64_t dyn_list_serial_ = 0;
     std::vector<dyn_heap::CopyOp> dyn_copies_scratch_;
     d3d::BindGroupCache st_spill_resolve_cache_;
@@ -2012,6 +2020,7 @@ private:
         std::vector<WrittenBuffer> written_buffers;
         std::vector<WrittenBuffer> home_writes;  // writable storage bindings of a relocation home (#2419)
         std::vector<WrittenBuffer> home_reads;   // read-only storage bindings of a relocation home (#2419)
+        storage_home_reloc::WritableBufList writable_storage;  // R6 #5a: compute writable UAV buffer IDs
         // #663: the cache entry bound (its key hash; 0 for an empty group) so shared groups rebind on change.
         uint64_t member = 0;
 
@@ -2148,8 +2157,7 @@ private:
     void clear_recorded_resources(bool executed);
     void pin_in_frame_until_submitted();
     void note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id);
-    void sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
-                             CommandEncoder& target);
+    void sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached, CommandEncoder& target, RecordingTextureSyncDedup* dedup = nullptr);
     void add_usage(const d3d::BindGroupEntry& entry, const d3d::ShaderBinding& join);
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
     uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index, uint32_t dword_offset = 0);
@@ -2191,12 +2199,12 @@ private:
         bool render_copy_out = false;  // target lacks STORAGE_BINDING: copy back via fullscreen render pass
         uint8_t depth_format = 0;    // depth_twin: the depth texture's WebGPU format
         bool stencil_twin = false;   // backlog 35: with depth_twin, `intermediate` twins the stencil plane
-        bool depth_unorm16 = false;  // depth_twin: guest depth plane is 16-bit unorm (D16 / D16S8)
+        DepthTwinEncoding depth_encoding = static_cast<DepthTwinEncoding>(0);  // depth_twin numeric encoding
         bool same_target(const StorageRedirect& o) const noexcept {
             return entry == o.entry && texture == o.texture && intermediate == o.intermediate &&
                    format == o.format && storage_format == o.storage_format && dimension == o.dimension &&
                    mip == o.mip && base_layer == o.base_layer && layer_count == o.layer_count &&
-                   stencil_twin == o.stencil_twin && depth_unorm16 == o.depth_unorm16 &&
+                   stencil_twin == o.stencil_twin && depth_encoding == o.depth_encoding &&
                    render_copy_out == o.render_copy_out;
         }
     };
@@ -2389,7 +2397,11 @@ private:
     std::unordered_set<uint32_t> scoped_bind_groups_;  // bind groups already added to the usage scope
     bool compute_pass_valid_ = false;
     uint32_t compute_pipeline_bound_ = 0;
-    IndirectClampBatch clamp_batch_;  // backlog 41: the open run of batched ExecuteIndirect clamps
+    IndirectClampBatch clamp_batch_;  // backlog 41: batched indirect draw clamps
+    DispatchClampBatch dispatch_clamp_batch_;
+    storage_home_reloc::PassTracker pass_home_tracker_;
+    RecordingTextureSyncDedup tex_sync_dedup_;
+    bool pending_unknown_texture_ = false;
     // While an ExecuteIndirect with constant arguments emits its commands: the ring offset of the
     // current command's slot per (bind point, root parameter), used instead of the CPU values.
     struct RootConstantOverride {

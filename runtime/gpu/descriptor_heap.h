@@ -1283,6 +1283,7 @@ struct CachedBindGroup {
     // Memory-backed tables (DescriptorSlotSource): the words of every window read at the build and
     // the GPU handle of each table parameter's base (root parameter index, handle).
     bool from_memory = false;
+    bool had_unknown_texture = false;  // true if any TextureView lacked TextureInfo at last build/check
     const DescriptorSlotSource* built_source = nullptr;
     std::vector<uint8_t> built_words;
     std::vector<std::pair<uint32_t, uint64_t>> table_bases;
