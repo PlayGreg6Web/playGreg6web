@@ -2149,7 +2149,7 @@ private:
                              CommandEncoder& target);
     void add_usage(const d3d::BindGroupEntry& entry, const d3d::ShaderBinding& join);
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
-    uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index);
+    uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index, uint32_t dword_offset = 0);
     // allocate_root_constants for this recording: notes the lap (ring_laps_) and the wrap diagnostic.
     uint32_t allocate_ring(uint32_t bytes, bool* wrapped = nullptr);
     void sync_uav_dummy_target();
@@ -2394,38 +2394,24 @@ private:
         bool valid = false;
     };
     std::array<std::array<RootConstantOverride, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_override_{};
-    // Root constants last uploaded per (bind point, parameter): values + ring offset.
+    // Root constants last uploaded per (bind point, parameter, dword_offset): values + ring offset.
     struct RootConstantUpload {
         static constexpr size_t kInlineValues = d3d::kMaxRootSignatureDwords;
         std::array<uint32_t, kInlineValues> inline_values{};
         uint32_t value_count = 0;
         std::vector<uint32_t> heap_values;
         uint32_t offset = 0;
+        uint32_t parameter_index = 0;
+        uint32_t dword_offset = 0;
         bool valid = false;
 
-        bool matches(std::span<const uint32_t> values) const noexcept {
-            if (!valid || value_count != values.size()) {
-                return false;
-            }
-            if (value_count == 0) {
-                return true;
-            }
-            const uint32_t* stored = value_count <= kInlineValues ? inline_values.data() : heap_values.data();
-            return std::memcmp(stored, values.data(), value_count * sizeof(uint32_t)) == 0;
-        }
-        void assign(std::span<const uint32_t> values) {
-            value_count = static_cast<uint32_t>(values.size());
-            if (value_count <= kInlineValues) {
-                if (value_count != 0) {
-                    std::memcpy(inline_values.data(), values.data(), value_count * sizeof(uint32_t));
-                }
-                heap_values.clear();
-            } else {
-                heap_values.assign(values.begin(), values.end());
-            }
-        }
+        bool matches(std::span<const uint32_t> values) const noexcept;
+        void assign(std::span<const uint32_t> values);
     };
+    static constexpr size_t kSlicedRootUploadSlots = 16;
     std::array<std::array<RootConstantUpload, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_uploads_{};
+    std::array<std::array<RootConstantUpload, kSlicedRootUploadSlots>, d3d::kBindPointCount> sliced_root_uploads_{};
+    std::array<uint32_t, d3d::kBindPointCount> sliced_root_upload_next_{};
     RingLapRange ring_laps_{};
     uint32_t executions_ = 0;
 

@@ -5015,6 +5015,12 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
             upload.valid = false;
         }
     }
+    for (auto& point : sliced_root_uploads_) {
+        for (RootConstantUpload& upload : point) {
+            upload.valid = false;
+        }
+    }
+    sliced_root_upload_next_ = {};
     copy_params_.clear();
     ring_laps_ = {};
     diagnostics_ = 0;
@@ -5683,24 +5689,83 @@ uint32_t CommandListBridge::allocate_ring(uint32_t bytes, bool* wrapped_out) {
                 upload.valid = false;
             }
         }
+        for (auto& point : sliced_root_uploads_) {
+            for (RootConstantUpload& upload : point) {
+                upload.valid = false;
+            }
+        }
+        sliced_root_upload_next_ = {};
         copy_params_.clear();
     }
     ring_laps_.add(lap);
     return offset;
 }
 
-uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index) {
+bool CommandListBridge::RootConstantUpload::matches(std::span<const uint32_t> values) const noexcept {
+    if (!valid || value_count != values.size()) {
+        return false;
+    }
+    if (value_count == 0) {
+        return true;
+    }
+    const uint32_t* stored = value_count <= kInlineValues ? inline_values.data() : heap_values.data();
+    return std::memcmp(stored, values.data(), value_count * sizeof(uint32_t)) == 0;
+}
+
+void CommandListBridge::RootConstantUpload::assign(std::span<const uint32_t> values) {
+    value_count = static_cast<uint32_t>(values.size());
+    if (value_count <= kInlineValues) {
+        if (value_count != 0) {
+            std::memcpy(inline_values.data(), values.data(), value_count * sizeof(uint32_t));
+        }
+        heap_values.clear();
+    } else {
+        heap_values.assign(values.begin(), values.end());
+    }
+}
+
+uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point,
+                                                  uint32_t parameter_index,
+                                                  uint32_t dword_offset) {
     if (parameter_index >= d3d::kMaxRootParameters) {
         return 0;
     }
-    if (const RootConstantOverride& o = root_override_[static_cast<uint32_t>(bind_point) & 1u][parameter_index];
-        o.valid) {
+    const uint32_t bp = static_cast<uint32_t>(bind_point) & 1u;
+    if (const RootConstantOverride& o = root_override_[bp][parameter_index]; o.valid) {
         return o.offset;  // the current command's slot of an ExecuteIndirect with constant arguments
     }
-    const std::span<const uint32_t> values = root_args_.root_constants(bind_point, parameter_index);
-    RootConstantUpload& upload = root_uploads_[static_cast<uint32_t>(bind_point) & 1u][parameter_index];
-    if (upload.matches(values)) {
-        return upload.offset;
+    const std::span<const uint32_t> full_values = root_args_.root_constants(bind_point, parameter_index);
+    const std::span<const uint32_t> values =
+        full_values.subspan(std::min<size_t>(dword_offset, full_values.size()));
+    RootConstantUpload* upload = nullptr;
+    if (dword_offset == 0) {
+        upload = &root_uploads_[bp][parameter_index];
+        if (upload->matches(values)) {
+            return upload->offset;
+        }
+    } else {
+        auto& slots = sliced_root_uploads_[bp];
+        RootConstantUpload* empty_slot = nullptr;
+        for (RootConstantUpload& cand : slots) {
+            if (cand.valid && cand.parameter_index == parameter_index && cand.dword_offset == dword_offset) {
+                if (cand.matches(values)) {
+                    return cand.offset;
+                }
+                upload = &cand;
+                break;
+            }
+            if (!cand.valid && empty_slot == nullptr) {
+                empty_slot = &cand;
+            }
+        }
+        if (upload == nullptr) {
+            if (empty_slot != nullptr) {
+                upload = empty_slot;
+            } else {
+                const uint32_t victim = sliced_root_upload_next_[bp]++ % kSlicedRootUploadSlots;
+                upload = &slots[victim];
+            }
+        }
     }
     const uint32_t buffer_id = device_.ensure_root_constant_ring(encoder_);
     // The whole 256-byte ring slot is written (zero past the values): it is what the binding
@@ -5720,9 +5785,11 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uin
         std::copy(values.begin(), values.end(), data.begin());
         encoder_.write_buffer(buffer_id, offset, data.data(), bytes);
     }
-    upload.assign(values);
-    upload.offset = offset;
-    upload.valid = true;
+    upload->assign(values);
+    upload->offset = offset;
+    upload->parameter_index = parameter_index;
+    upload->dword_offset = dword_offset;
+    upload->valid = true;
     ++stats_.root_constant_uploads;
     return offset;
 }
@@ -7609,9 +7676,10 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     continue;
                 }
                 const d3d::BindGroupEntry& e = cached->entries[i];
-                const uint32_t dyn_off = e.kind == d3d::BindResourceKind::RootConstants
-                                             ? upload_root_constants(bind_point, e.root_parameter_index)
-                                             : 0u;
+                const uint32_t dyn_off =
+                    e.kind == d3d::BindResourceKind::RootConstants
+                        ? upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset)
+                        : 0u;
                 if (heap_offsets.empty() && offset_count < stack_offsets.size()) {
                     stack_offsets[offset_count++] = dyn_off;
                 } else {

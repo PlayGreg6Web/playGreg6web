@@ -1,4 +1,5 @@
 #include "gpu/descriptor_heap.h"
+#include "gpu/buffer_view_format.h"
 #include "gpu/dyn_index_join.h"
 
 #include <algorithm>
@@ -2355,10 +2356,16 @@ void translate_view(
     DescriptorRangeType range_type,
     GpuVaResolver resolver,
     void* user,
-    BindGroupEntry* e) noexcept {
+    BindGroupEntry* e,
+    bool allow_any_readonly_buffer = false) noexcept {
     e->view = v;
     e->kind = BindResourceKind::Null;
-    if (v.kind != expected_descriptor_kind(range_type)) {
+    const bool kind_ok =
+        v.kind == expected_descriptor_kind(range_type) ||
+        (allow_any_readonly_buffer &&
+         (v.kind == DescriptorKind::Srv || v.kind == DescriptorKind::Cbv ||
+          (v.kind == DescriptorKind::Uav && v.dimension == ViewDimension::Buffer)));
+    if (!kind_ok) {
         return;
     }
     if (v.kind == DescriptorKind::Cbv) {
@@ -2389,9 +2396,9 @@ void translate_view(
             element_size = v.structure_byte_stride;
         } else if ((v.flags & BufferViewFlags::Raw) != 0) {
             element_size = 4;
+        } else if (v.format != 0) {
+            element_size = dxgi_typed_buffer_element_bytes(v.format);
         }
-        // Typed buffer views (format-sized elements) bind the whole buffer; the
-        // element window stays available in `view`.
         e->offset = v.first_element_or_address * element_size;
         e->size = static_cast<uint64_t>(v.num_elements_or_size) * element_size;
         return;
@@ -2407,7 +2414,8 @@ void table_entry(const DescriptorSlotSource* source,
                  DescriptorRangeType register_class,
                  GpuVaResolver resolver,
                  void* user,
-                 BindGroupEntry* e) {
+                 BindGroupEntry* e,
+                 bool allow_any_readonly_buffer = false) {
     e->kind = BindResourceKind::Null;
     if (index >= heap.capacity()) {
         return;
@@ -2420,7 +2428,8 @@ void table_entry(const DescriptorSlotSource* source,
                 e->sampler = s;
             }
         } else {
-            translate_view(source->view(heap, index, register_class), register_class, resolver, user, e);
+            translate_view(source->view(heap, index, register_class), register_class, resolver, user, e,
+                           allow_any_readonly_buffer);
         }
         return;
     }
@@ -2431,7 +2440,7 @@ void table_entry(const DescriptorSlotSource* source,
             e->sampler = s->desc;
         }
     } else if (const ViewDescriptor* v = heap.view(index)) {
-        translate_view(*v, register_class, resolver, user, e);
+        translate_view(*v, register_class, resolver, user, e, allow_any_readonly_buffer);
     }
 }
 
@@ -2455,8 +2464,9 @@ uint64_t hash_key(const std::vector<uint64_t>& key) noexcept {
 
 bool bind_group_entry_equal(const BindGroupEntry& a, const BindGroupEntry& b) noexcept {
     return a.binding == b.binding && a.kind == b.kind && a.resource_id == b.resource_id &&
-           a.root_parameter_index == b.root_parameter_index && a.offset == b.offset && a.size == b.size &&
-           std::memcmp(&a.view, &b.view, sizeof(ViewDescriptor)) == 0 &&
+           a.root_parameter_index == b.root_parameter_index &&
+           a.root_constants_dword_offset == b.root_constants_dword_offset && a.offset == b.offset &&
+           a.size == b.size && std::memcmp(&a.view, &b.view, sizeof(ViewDescriptor)) == 0 &&
            std::memcmp(&a.sampler, &b.sampler, sizeof(SamplerDesc)) == 0;
 }
 
@@ -2659,6 +2669,7 @@ BindGroupPlan BindGroupPlan::build(
                 e.source = PlanSource::DescriptorTable;
                 e.root_parameter_index = b.table_parameter;
                 e.table_offset = b.table_slot;
+                e.allow_any_readonly_buffer = b.allow_any_readonly_buffer;
                 plan.parameter_mask_ |= 1ull << e.root_parameter_index;
                 plan.bound_parameter_mask_ |= 1ull << e.root_parameter_index;
             } else {
@@ -2670,12 +2681,23 @@ BindGroupPlan BindGroupPlan::build(
         const BindingSlot* slot = nullptr;
         uint32_t table_offset = 0;
         if (b.root_constants) {
+            const BindingSlot* fallback_slot = nullptr;
             for (const BindingSlot& s : signature.layout().slots) {
-                if (s.source == SlotSource::RootConstants &&
-                    (compute || (webgpu_stage_mask(s.visibility) & stage_mask) != 0)) {
+                if (s.source != SlotSource::RootConstants ||
+                    (!compute && (webgpu_stage_mask(s.visibility) & stage_mask) == 0)) {
+                    continue;
+                }
+                if (fallback_slot == nullptr) {
+                    fallback_slot = &s;
+                }
+                if (b.shader_register != kNoIndex && s.base_register == b.shader_register &&
+                    s.register_space == b.register_space) {
                     slot = &s;
                     break;
                 }
+            }
+            if (slot == nullptr) {
+                slot = fallback_slot;
             }
         } else {
             slot = signature.layout().find(b.register_class, b.register_space, b.shader_register, stage_mask,
@@ -2695,6 +2717,7 @@ BindGroupPlan BindGroupPlan::build(
                 break;
             case SlotSource::RootConstants:
                 e.source = PlanSource::RootConstants;
+                e.root_constants_dword_offset = b.root_constants_dword_offset;
                 break;
             case SlotSource::StaticSampler:
                 e.source = PlanSource::StaticSampler;
@@ -2756,7 +2779,9 @@ BindGroupPlan BindGroupPlan::build(
         h.u32(static_cast<uint32_t>(e.source));
         h.u32(static_cast<uint32_t>(e.register_class));
         h.u32(e.root_parameter_index);
+        h.u32(e.root_constants_dword_offset);
         h.u32(e.table_offset);
+        h.byte(e.allow_any_readonly_buffer ? 1u : 0u);
         h.u32(e.heap_dword);
         h.u32(e.heap_shift);
         h.u32(static_cast<uint32_t>(e.heap_index_source));
@@ -3232,7 +3257,7 @@ void BindGroupCache::resolve_entries(
             const uint64_t index = static_cast<uint64_t>(arg.base_index) + p.table_offset;
             if (index < arg.heap->capacity()) {
                 table_entry(slot_source_, *arg.heap, static_cast<uint32_t>(index), p.register_class, resolver,
-                            resolver_user, &e);
+                            resolver_user, &e, p.allow_any_readonly_buffer);
             }
             break;
         }
@@ -3254,10 +3279,14 @@ void BindGroupCache::resolve_entries(
             }
             break;
         }
-        case PlanSource::RootConstants:
+        case PlanSource::RootConstants: {
             e.kind = BindResourceKind::RootConstants;
-            e.size = static_cast<uint64_t>(signature.parameter(p.root_parameter_index).num_32bit_values) * 4u;
+            e.root_constants_dword_offset = p.root_constants_dword_offset;
+            const uint32_t total = signature.parameter(p.root_parameter_index).num_32bit_values;
+            const uint32_t rem = p.root_constants_dword_offset < total ? total - p.root_constants_dword_offset : 0u;
+            e.size = static_cast<uint64_t>(rem) * 4u;
             break;
+        }
         case PlanSource::StaticSampler:
             e.kind = BindResourceKind::Sampler;
             e.root_parameter_index = kNoIndex;
@@ -4106,7 +4135,7 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
                 table_entry(&source, *cached_base_desc->heap,
                             static_cast<uint32_t>(std::min<uint64_t>(
                                 uint64_t{cached_base_desc->index} + p.table_offset, 0xffffffffu)),
-                            p.register_class, resolver, resolver_user, &e);
+                            p.register_class, resolver, resolver_user, &e, p.allow_any_readonly_buffer);
             }
         } else if (p.source == PlanSource::HeapIndexed) {
             const ResolvedDescriptor* slot_desc = nullptr;

@@ -712,6 +712,49 @@ inline constexpr uint32_t Compute = 0x4u;
 // AMPLIFICATION/MESH -> compute (lowered to compute), HULL/DOMAIN/GEOMETRY -> 0.
 uint32_t webgpu_stage_mask(ShaderVisibility visibility) noexcept;
 
+// Picks the static sampler for a reflected stage binding: prefers matching stage visibility (and
+// comparison filter class when ambiguous) before falling back to raw index.
+inline const StaticSamplerDesc* pick_static_sampler(
+    const RootSignatureDesc& rs,
+    bool compute,
+    uint32_t stage_mask,
+    uint32_t index,
+    bool comparison) noexcept {
+    const StaticSamplerDesc* vis_nth = nullptr;
+    const StaticSamplerDesc* vis_cmp_nth = nullptr;
+    uint32_t vis_count = 0;
+    uint32_t vis_cmp_count = 0;
+    for (const StaticSamplerDesc& s : rs.static_samplers) {
+        if (!compute && stage_mask != 0 && (webgpu_stage_mask(s.shader_visibility) & stage_mask) == 0) {
+            continue;
+        }
+        if (vis_count++ == index) {
+            vis_nth = &s;
+        }
+        if ((((s.filter >> 7) & 0x3u) == 1u) == comparison && vis_cmp_count++ == index) {
+            vis_cmp_nth = &s;
+        }
+    }
+    if (vis_nth != nullptr && ((((vis_nth->filter >> 7) & 0x3u) == 1u) == comparison)) {
+        return vis_nth;
+    }
+    if (vis_cmp_nth != nullptr) {
+        return vis_cmp_nth;
+    }
+    if (index < rs.static_samplers.size()) {
+        const StaticSamplerDesc& raw = rs.static_samplers[index];
+        const bool raw_vis =
+            compute || stage_mask == 0 || (webgpu_stage_mask(raw.shader_visibility) & stage_mask) != 0;
+        if (raw_vis && ((((raw.filter >> 7) & 0x3u) == 1u) == comparison)) {
+            return &raw;
+        }
+    }
+    if (vis_nth != nullptr) {
+        return vis_nth;
+    }
+    return index < rs.static_samplers.size() ? &rs.static_samplers[index] : nullptr;
+}
+
 enum class SlotSource : uint32_t {
     DescriptorTable = 0,
     RootDescriptor = 1,
@@ -910,6 +953,9 @@ struct ShaderBinding {
     uint32_t shader_register = 0;
     uint32_t register_space = 0;
     bool root_constants = false;  // S6 "root_constants": true (register is null)
+    uint32_t root_constants_dword_offset = 0;  // dword offset into a Constants32Bit root parameter
+    // Outside-RS ReadOnlyStorage table slots: accept SRV, UAV buffer, or CBV descriptors at draw time.
+    bool allow_any_readonly_buffer = false;
     // Heap-indexed descriptor (register/space unused): the index is 32-bit value `heap_index_dword`
     // of root-constants parameter `heap_index_parameter`, shifted left by `heap_shift` into a byte
     // offset of the heap.
@@ -984,7 +1030,9 @@ constexpr bool is_valid_cb_index_stride(uint32_t stride) noexcept {
 // Two joins bind the same descriptor.
 inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
     return a.binding == b.binding && a.register_class == b.register_class && a.shader_register == b.shader_register &&
-           a.register_space == b.register_space && a.root_constants == b.root_constants && a.heap == b.heap &&
+           a.register_space == b.register_space && a.root_constants == b.root_constants &&
+           a.root_constants_dword_offset == b.root_constants_dword_offset &&
+           a.allow_any_readonly_buffer == b.allow_any_readonly_buffer && a.heap == b.heap &&
            a.heap_index_parameter == b.heap_index_parameter && a.heap_index_dword == b.heap_index_dword &&
            a.heap_shift == b.heap_shift && a.heap_index_source == b.heap_index_source &&
            a.cb_table_slot == b.cb_table_slot && a.cb_byte_offset == b.cb_byte_offset &&
@@ -1019,7 +1067,9 @@ struct PlanEntry {
     PlanSource source = PlanSource::Unresolved;
     DescriptorRangeType register_class = DescriptorRangeType::Srv;
     uint32_t root_parameter_index = kNoIndex;  // static sampler index for StaticSampler
+    uint32_t root_constants_dword_offset = 0;  // RootConstants: dword offset into the parameter
     uint32_t table_offset = 0;                 // DescriptorTable: descriptor offset from the table start
+    bool allow_any_readonly_buffer = false;    // Outside-RS ReadOnlyStorage: allow SRV, UAV buffer, or CBV
     uint32_t heap_dword = 0;                   // HeapIndexed: the index constant within the parameter
     uint32_t heap_shift = 0;                   // HeapIndexed: byte offset = index << heap_shift
     // HeapIndexed with a CB index (ShaderBinding::heap_index_source): root_parameter_index is the
@@ -1125,6 +1175,7 @@ struct BindGroupEntry {
     BindResourceKind kind = BindResourceKind::Null;
     uint32_t resource_id = 0;
     uint32_t root_parameter_index = kNoIndex;
+    uint32_t root_constants_dword_offset = 0;
     uint64_t offset = 0;
     uint64_t size = 0;  // 0 = to the end of the buffer
     ViewDescriptor view{};     // source descriptor (views / CBVs)

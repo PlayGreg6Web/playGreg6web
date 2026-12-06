@@ -436,6 +436,10 @@ else()
     target_link_libraries(test_stage_reflection PRIVATE playgta6_core)
     add_test(NAME test_stage_reflection COMMAND test_stage_reflection)
 
+    add_executable(test_binding_join_rc_typed_samplers ../tests/test_binding_join_rc_typed_samplers.cpp)
+    target_link_libraries(test_binding_join_rc_typed_samplers PRIVATE playgta6_core)
+    add_test(NAME test_binding_join_rc_typed_samplers COMMAND test_binding_join_rc_typed_samplers)
+
     add_executable(test_drop_table ../tests/test_drop_table.cpp)
     target_link_libraries(test_drop_table PRIVATE playgta6_core)
     add_test(NAME test_drop_table COMMAND test_drop_table)
