@@ -79,6 +79,25 @@ test('setBindGroup dedup never skips a slot with more offsets than it compares',
   assert.equal(calls.length, 2);
 });
 
+test('setBindGroup dedup never skips a repeat of a call the encoder rejected', () => {
+  let throws = true;
+  let calls = 0;
+  class FakePass {
+    setBindGroup() {
+      calls += 1;
+      if (throws) throw new RangeError('bad offsets');
+    }
+  }
+  dedupMod.install(true, { GPUComputePassEncoder: FakePass });
+  const g = {};
+  const p = new FakePass();
+  assert.throws(() => p.setBindGroup(0, g, [256]));
+  throws = false;
+  p.setBindGroup(0, g, [256]);
+  p.setBindGroup(0, g, [256]);
+  assert.equal(calls, 2);
+});
+
 // --- lazy replay-log bind groups --------------------------------------------------------------
 
 function makeProc(extra = {}) {
