@@ -8296,20 +8296,31 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     ro_pack_pin_scratch_.push_back(slice.buffer_id);
     ro_pack_pin_scratch_.push_back(params_ring);
     ro_pack_pin_scratch_.push_back(hdr_copy_bg);
-    for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
-        const uint32_t copy_bg =
-            device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
-        copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
-                          copy_bg, params_ring, op);
-        ro_pack_pin_scratch_.push_back(op.src_buffer_id);
-        ro_pack_pin_scratch_.push_back(copy_bg);
-    }
+    // #2419: the copies' params go up as one WriteBuffer per run of adjacent ring slots, and the copy
+    // pipeline is set once for the run (was WriteBuffer + SetComputePipeline per copy).
+    copy_params_.emit_batch(
+        encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, params_ring,
+        kRootConstantAlignment, ro_pack_plan_scratch_.copies, [&](const ro_pack::CopyOp& op) {
+            const uint32_t copy_bg =
+                device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
+            ro_pack_pin_scratch_.push_back(op.src_buffer_id);
+            ro_pack_pin_scratch_.push_back(copy_bg);
+            return copy_bg;
+        });
     for (uint32_t j = 0; out_direct != nullptr && j < out_direct->count; ++j) {
         ro_pack_pin_scratch_.push_back(out_direct->b[j].buffer_id);
     }
     compute_pipeline_bound_ = 0;
-    compute_groups_.clear();
-    compute_pass_valid_ = false;
+    if (end_open_render_pass || !compute_pass_valid_ || compute_groups_.empty()) {
+        compute_groups_.clear();
+        compute_pass_valid_ = false;
+    } else {
+        // The copies ran in the open compute pass and bound only group 0: the pass keeps the stage's
+        // other groups (WebGPU keeps bind groups across SetPipeline), so only group 0 is set again.
+        compute_groups_[0].bind_group_id = 0;
+        compute_groups_[0].clear_offsets();
+        compute_groups_[0].member = 0;
+    }
     note_recorded_resources(ro_pack_pin_scratch_);
     ro_pack::note_plan(ro_pack_plan_scratch_);
 
@@ -8968,7 +8979,11 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     if (!compute_pass_valid_ || compute_pipeline_bound_ != state->pipeline_id_) {
         note_recorded_resource(state->pipeline_id_);
         encoder_.set_compute_pipeline(state->pipeline_id_);
-        compute_groups_.clear();
+        // #2419: a new pipeline in the same pass keeps the pass's bind groups (WebGPU semantics): a
+        // group of another layout is another bind group id and is set again by apply_bind_groups.
+        if (!compute_pass_valid_) {
+            compute_groups_.clear();
+        }
         compute_pass_valid_ = true;
         compute_pipeline_bound_ = state->pipeline_id_;
     }
@@ -8994,14 +9009,17 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
             return nullptr;
         }
         note_recorded_resource(group);
-        const GpuSetBindGroup2Payload set{ro_pack::kBindGroup, group, 0u, 0u};
-        encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
         if (compute_groups_.size() <= ro_pack::kBindGroup) {
             compute_groups_.resize(ro_pack::kBindGroup + 1u);
         }
-        compute_groups_[ro_pack::kBindGroup].bind_group_id = group;
-        compute_groups_[ro_pack::kBindGroup].clear_offsets();
-        compute_groups_[ro_pack::kBindGroup].member = 0;
+        BoundGroup& g3 = compute_groups_[ro_pack::kBindGroup];
+        if (g3.bind_group_id != group || g3.offsets_size() != 0) {
+            const GpuSetBindGroup2Payload set{ro_pack::kBindGroup, group, 0u, 0u};
+            encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
+            g3.bind_group_id = group;
+            g3.clear_offsets();
+            g3.member = 0;
+        }
     }
     return state;
 }

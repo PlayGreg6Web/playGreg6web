@@ -45,6 +45,7 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
     if (this == &other) {
         return *this;
     }
+    merge_at_ = kNoMerge;
     if (other.size_ == 0) {
         size_ = 0;
         return *this;
@@ -66,6 +67,7 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
 
 CommandEncoder::CommandEncoder(CommandEncoder&& other) noexcept
     : data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+    other.merge_at_ = kNoMerge;
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
@@ -82,6 +84,8 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     data_ = other.data_;
     size_ = other.size_;
     capacity_ = other.capacity_;
+    merge_at_ = kNoMerge;
+    other.merge_at_ = kNoMerge;
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
@@ -90,6 +94,7 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
 
 void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     size_ = 0;
+    merge_at_ = kNoMerge;
     if (max_retain_bytes == 0) {
         if (data_ != nullptr) {
             std::free(data_);
@@ -120,6 +125,35 @@ void CommandEncoder::clear_and_trim(size_t floor) {
     } else {
         clear();
     }
+}
+
+void CommandEncoder::write_buffer_merging(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len,
+                                          const std::source_location& loc) {
+    if (data != nullptr && data_len != 0 && merge_at_ < size_ &&
+        size_ - merge_at_ >= sizeof(GpuPacketHeader) + sizeof(GpuWriteBufferPayload)) {
+        GpuPacketHeader header{};
+        GpuWriteBufferPayload last{};
+        std::memcpy(&header, data_ + merge_at_, sizeof(header));
+        std::memcpy(&last, data_ + merge_at_ + sizeof(header), sizeof(last));
+        // Still the last packet, a WriteBuffer of `id` ending where this write starts.
+        if (header.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer) &&
+            merge_at_ + sizeof(header) + header.payload_bytes == size_ &&
+            header.payload_bytes == sizeof(last) + last.data_len && last.id == id &&
+            uint64_t{last.dst_offset} + last.data_len == dst_offset &&
+            uint64_t{last.data_len} + data_len <= kMaxMergedWriteBytes) {
+            ring_bytes::note_site(loc, static_cast<uint16_t>(GpuOpcode::WriteBuffer), id, dst_offset, data, data_len);
+            const size_t at = merge_at_;
+            std::memcpy(reserve_append(data_len), data, data_len);
+            header.payload_bytes += data_len;
+            last.data_len += data_len;
+            std::memcpy(data_ + at, &header, sizeof(header));
+            std::memcpy(data_ + at + sizeof(header), &last, sizeof(last));
+            return;
+        }
+    }
+    const size_t at = size_;
+    write_buffer(id, dst_offset, data, data_len, loc);
+    merge_at_ = at;
 }
 
 void CommandEncoder::append_raw(const void* bytes, size_t byte_size) {

@@ -12,9 +12,12 @@
 // stays inside one ring lap. CommandListBridge::allocate_ring clears this cache when the recording
 // straddles a wrap, and Reset clears it. Bounded: a direct-mapped table, no allocation.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <span>
+#include <vector>
 
 #include "gpu/cmd_encoder.h"
 #include "gpu/ro_pack_bridge.h"
@@ -61,6 +64,57 @@ public:
         ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, offset, op, write);
     }
 
+    // emit() for a run of copies with one pipeline: every params upload first, as full `slot_bytes`
+    // ring slots through write_buffer_merging (adjacent slots become one WriteBuffer packet), then one
+    // SetComputePipeline and a SetBindGroup2 + DispatchCompute per copy. `bind_group(op)` runs in the
+    // second phase (it may encode a CreateBindGroup2) and returns the copy's bind group id.
+    template <typename Alloc, typename BindGroupFor>
+    void emit_batch(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t params_ring_id,
+                    uint32_t slot_bytes, std::span<const ro_pack::CopyOp> ops, BindGroupFor&& bind_group) {
+        if (copy_pipeline_id == 0u || params_ring_id == 0u || ops.empty()) {
+            return;
+        }
+        offsets_.clear();
+        for (const ro_pack::CopyOp& op : ops) {
+            if (op.word_len == 0u) {
+                offsets_.push_back(0u);
+                continue;
+            }
+            bool write = true;
+            const ro_pack::CopyPassParams params = ro_pack::copy_pass_params(op);
+            const uint32_t offset = offset_for(params, alloc, &write);
+            if (write) {
+                slot_.assign(std::max<uint32_t>(slot_bytes, sizeof(params)), 0u);
+                std::memcpy(slot_.data(), &params, sizeof(params));
+                encoder.write_buffer_merging(params_ring_id, offset, slot_.data(), static_cast<uint32_t>(slot_.size()));
+            }
+            offsets_.push_back(offset);
+        }
+        bool pipeline_set = false;
+        uint32_t bound_group = 0u, bound_offset = 0u;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (ops[i].word_len == 0u) {
+                continue;
+            }
+            const uint32_t group = bind_group(ops[i]);
+            if (group == 0u) {
+                continue;
+            }
+            if (!pipeline_set) {
+                encoder.set_compute_pipeline(copy_pipeline_id);
+                pipeline_set = true;
+            }
+            const uint32_t offset = offsets_[i];
+            if (group != bound_group || offset != bound_offset) {
+                const GpuSetBindGroup2Payload set{0u, group, 1u, 0u};
+                encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, set, &offset, sizeof(offset));
+                bound_group = group;
+                bound_offset = offset;
+            }
+            encoder.dispatch_compute(ro_pack::copy_dispatch_workgroups(ops[i].word_len), 1u, 1u);
+        }
+    }
+
     uint64_t hits() const noexcept { return hits_; }
 
 private:
@@ -79,6 +133,8 @@ private:
 
     std::array<Entry, kSlots> entries_{};
     uint64_t hits_ = 0;
+    std::vector<uint32_t> offsets_;  // emit_batch scratch
+    std::vector<uint8_t> slot_;
 };
 
 }  // namespace playgta6::gpu
