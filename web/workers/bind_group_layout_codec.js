@@ -67,6 +67,52 @@
     );
   }
 
+  const remapFastIdxMod = resolveSiblingModule(
+    'PlayGta6BindGroupRemapFastIndex',
+    './bind_group_remap_fast_index.js'
+  );
+  const v2FastpathMod = resolveSiblingModule(
+    'PlayGta6BindGroupV2Fastpath',
+    './bind_group_v2_fastpath.js'
+  );
+  const packTextureViewKey = (v2FastpathMod && v2FastpathMod.packTextureViewKey) || null;
+  const {
+    bumpResourceMutationEpoch,
+    bumpResourceMutationEpochIfPresent,
+    isVerifiedAtCurrentEpoch,
+    stampVerifiedEpoch,
+    clearVerifiedEpoch,
+    indexRemappedCacheKey,
+    touchRemappedBgClockRef,
+    deleteRemappedBgClockRef,
+    clearRemappedBgClockRef,
+    packPresentXViewDescKey,
+    lookupPresentXFast,
+    indexPresentXFastEntry,
+    removePresentXFastEntry,
+    clearPresentXFastIndex,
+  } = remapFastIdxMod || {
+    bumpResourceMutationEpoch: (p) => {
+      if (!p || typeof p !== 'object') return 0;
+      const n = ((p._resourceMutationEpoch | 0) + 1) >>> 0;
+      p._resourceMutationEpoch = n;
+      return n;
+    },
+    bumpResourceMutationEpochIfPresent: () => 0,
+    isVerifiedAtCurrentEpoch: () => false,
+    stampVerifiedEpoch: () => {},
+    clearVerifiedEpoch: () => {},
+    indexRemappedCacheKey: null,
+    touchRemappedBgClockRef: () => {},
+    deleteRemappedBgClockRef: () => {},
+    clearRemappedBgClockRef: () => {},
+    packPresentXViewDescKey: (desc, _p, buildFn) => buildFn(desc),
+    lookupPresentXFast: () => null,
+    indexPresentXFastEntry: () => {},
+    removePresentXFastEntry: () => {},
+    clearPresentXFastIndex: () => {},
+  };
+
   const {
     SWAPCHAIN_TEXTURE_ID,
     MANIFEST_REFERENCE_FLAG,
@@ -269,6 +315,7 @@
     ) {
       if (handler._remappedBgByResourceId) handler._remappedBgByResourceId.clear();
       if (handler._remappedBgDepsByKey) handler._remappedBgDepsByKey.clear();
+      clearRemappedBgClockRef(handler);
       handler._remappedBgResIdxDevice = liveDev;
       handler._remappedBgResIdxDeviceGen = liveGen;
     }
@@ -329,10 +376,15 @@
     const liveGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     if (deps.device !== handler.device || deps.deviceGen !== liveGen) {
+      clearVerifiedEpoch(deps);
       return false;
     }
     if (deps.layout && (deps.layout.destroyed === true || isMarkedDestroyedObject(handler, deps.layout))) {
+      clearVerifiedEpoch(deps);
       return false;
+    }
+    if (isVerifiedAtCurrentEpoch(deps, handler, liveGen)) {
+      return true;
     }
     const proc = handler.processor;
     const texIds = deps.texIds;
@@ -341,8 +393,10 @@
       const textures = proc && proc.textures;
       for (let i = 0; i < texIds.length; i += 1) {
         const obj = texObjs[i];
-        if (!obj || obj.destroyed === true) return false;
-        if (textures && textures.get(texIds[i]) !== obj) return false;
+        if (!obj || obj.destroyed === true || (textures && textures.get(texIds[i]) !== obj)) {
+          clearVerifiedEpoch(deps);
+          return false;
+        }
       }
     }
     const bufIds = deps.bufIds;
@@ -351,8 +405,10 @@
       const buffers = proc && proc.buffers;
       for (let i = 0; i < bufIds.length; i += 1) {
         const obj = bufObjs[i];
-        if (!obj || obj.destroyed === true) return false;
-        if (buffers && buffers.get(bufIds[i]) !== obj) return false;
+        if (!obj || obj.destroyed === true || (buffers && buffers.get(bufIds[i]) !== obj)) {
+          clearVerifiedEpoch(deps);
+          return false;
+        }
       }
     }
     const smpIds = deps.smpIds;
@@ -361,8 +417,10 @@
       const samplers = proc && proc.samplers;
       for (let i = 0; i < smpIds.length; i += 1) {
         const obj = smpObjs[i];
-        if (!obj || obj.destroyed === true) return false;
-        if (samplers && samplers.get(smpIds[i]) !== obj) return false;
+        if (!obj || obj.destroyed === true || (samplers && samplers.get(smpIds[i]) !== obj)) {
+          clearVerifiedEpoch(deps);
+          return false;
+        }
       }
     }
     const extraObjs = deps.extraObjs;
@@ -370,21 +428,28 @@
       const destroyedSet = handler._destroyedDummyObjects || null;
       for (let i = 0; i < extraObjs.length; i += 1) {
         const obj = extraObjs[i];
-        if (!obj || obj.destroyed === true) return false;
-        if (obj.buffer && obj.buffer.destroyed === true) return false;
-        if (obj.texture && obj.texture.destroyed === true) return false;
-        if (destroyedSet !== null) {
-          if (destroyedSet.has(obj)) return false;
-          if (obj.buffer && destroyedSet.has(obj.buffer)) return false;
-          if (obj.texture && destroyedSet.has(obj.texture)) return false;
+        if (
+          !obj ||
+          obj.destroyed === true ||
+          (obj.buffer && obj.buffer.destroyed === true) ||
+          (obj.texture && obj.texture.destroyed === true) ||
+          (destroyedSet !== null &&
+            (destroyedSet.has(obj) ||
+              (obj.buffer && destroyedSet.has(obj.buffer)) ||
+              (obj.texture && destroyedSet.has(obj.texture))))
+        ) {
+          clearVerifiedEpoch(deps);
+          return false;
         }
       }
     }
+    stampVerifiedEpoch(deps, handler, liveGen);
     return true;
   }
 
   function evictStaleRemappedBgKey(handler, cacheKey) {
     if (handler._lastRemappedBgKey === cacheKey) handler._lastRemappedBgKey = null;
+    deleteRemappedBgClockRef(handler, cacheKey);
     handler.remappedBindGroups.delete(cacheKey);
     handler._removeRemappedBgFromBindGroupIndex(cacheKey);
     handler._removeRemappedBgFromPipelineIndex(cacheKey);
@@ -395,6 +460,7 @@
   }
 
   function invalidateRemappedBindGroupsForResourceOnly(handler, resourceId) {
+    bumpResourceMutationEpochIfPresent(handler && handler.processor);
     syncRemappedBgResourceIndexes(handler);
     const byRes = handler._remappedBgByResourceId;
     if (!byRes || byRes.size === 0) return 0;
@@ -405,6 +471,7 @@
     let removed = 0;
     for (const key of resKeys) {
       if (handler._lastRemappedBgKey === key) handler._lastRemappedBgKey = null;
+      deleteRemappedBgClockRef(handler, key);
       if (handler.remappedBindGroups.delete(key)) {
         removed += 1;
       }
@@ -467,6 +534,7 @@
   }
 
   function removeRemappedBgFromBindGroupIndex(handler, cacheKey) {
+    deleteRemappedBgClockRef(handler, cacheKey);
     const bgKey = handler._parseRemappedBgKeyBindGroupId(cacheKey);
     const bgSet = handler._remappedBgByBindGroupId.get(bgKey);
     if (bgSet) {
@@ -491,76 +559,56 @@
     handler._remappedBgByPipelineKey.delete(pipelineKey);
     for (const key of keys) {
       if (handler._lastRemappedBgKey === key) handler._lastRemappedBgKey = null;
+      deleteRemappedBgClockRef(handler, key);
       handler.remappedBindGroups.delete(key);
       handler._removeRemappedBgFromBindGroupIndex(key);
       unlinkRemappedBgResourceDeps(handler, key, -1);
     }
   }
 
-  function invalidateRemappedBindGroupsForBindGroup(handler, bindGroupId) {
+  function invalidateRemappedBindGroupsForBindGroupOnly(handler, bindGroupId) {
     syncRemappedBgResourceIndexes(handler);
     if (handler.remappedBindGroups.size === 0) return;
     const fastIdx = handler._remapFastIndex || null;
     const keys = handler._remappedBgByBindGroupId.get(bindGroupId);
-    if (keys) {
-      handler._remappedBgByBindGroupId.delete(bindGroupId);
-      for (const key of keys) {
-        if (handler._lastRemappedBgKey === key) handler._lastRemappedBgKey = null;
-        handler.remappedBindGroups.delete(key);
-        handler._removeRemappedBgFromPipelineIndex(key);
-        unlinkRemappedBgResourceDeps(handler, key, -1);
-        if (fastIdx) fastIdx.deleteByCacheKey(key);
-      }
+    if (!keys) return;
+    handler._remappedBgByBindGroupId.delete(bindGroupId);
+    for (const key of keys) {
+      if (handler._lastRemappedBgKey === key) handler._lastRemappedBgKey = null;
+      deleteRemappedBgClockRef(handler, key);
+      handler.remappedBindGroups.delete(key);
+      handler._removeRemappedBgFromPipelineIndex(key);
+      unlinkRemappedBgResourceDeps(handler, key, -1);
+      if (fastIdx) fastIdx.deleteByCacheKey(key);
     }
+  }
+
+  function invalidateRemappedBindGroupsForBindGroup(handler, bindGroupId) {
+    invalidateRemappedBindGroupsForBindGroupOnly(handler, bindGroupId);
     // Also evict any remapped bind groups referencing `bindGroupId` as a backing texture,
-    // buffer, sampler, or layout (called by RenderStatePackets.destroyResource for all IDs).
+    // buffer, sampler, or layout (called by RenderStatePackets.destroyResource for all IDs)
+    // and bump the resource mutation epoch.
     invalidateRemappedBindGroupsForResourceOnly(handler, bindGroupId);
   }
 
-  // LRU insert: re-inserting moves the key to the most-recently-used end; the oldest entries are
-  // evicted once the cache exceeds remappedBindGroupCacheLimit.
-  function cacheRemappedBindGroup(handler, cacheKey, bindGroup, pipelineKey, bindGroupId) {
-    syncRemappedBgResourceIndexes(handler);
-    const existed = handler.remappedBindGroups.has(cacheKey);
-    if (existed) {
-      if (
-        handler._lastRemappedBgKey === cacheKey &&
-        handler.remappedBindGroups.get(cacheKey) === bindGroup
-      ) {
-        return;
-      }
-      handler.remappedBindGroups.delete(cacheKey);
-    }
-    handler.remappedBindGroups.set(cacheKey, bindGroup);
-    handler._lastRemappedBgKey = cacheKey;
-    if (!existed) {
-      handler._addRemappedBgIndexes(cacheKey, pipelineKey, bindGroupId);
-    }
-    const fastIdx = handler._remapFastIndex || null;
-    if (
-      fastIdx &&
-      typeof cacheKey === 'string' &&
-      cacheKey.indexOf('@') < 0 &&
-      cacheKey.indexOf(':g') < 0 &&
-      cacheKey.indexOf(':pv') < 0
-    ) {
-      const c0 = cacheKey.charCodeAt(0);
-      if ((c0 === 114 || c0 === 99) && cacheKey.charCodeAt(1) === 58) {
-        const secondColon = cacheKey.indexOf(':', 2);
-        if (secondColon > 2) {
-          const pId = Number(cacheKey.slice(2, secondColon));
-          const bId =
-            typeof bindGroupId === 'number'
-              ? bindGroupId
-              : Number(cacheKey.slice(secondColon + 1));
-          if (Number.isFinite(pId) && Number.isFinite(bId)) {
-            fastIdx.set(c0 === 99, pId, bId, bindGroup, cacheKey);
-          }
-        }
-      }
-    }
-    while (handler.remappedBindGroups.size > handler.remappedBindGroupCacheLimit) {
+  function evictRemappedBgClockToLimit(handler, fastIdx, maxAllowed) {
+    const refSet = handler._remappedBgClockRef || null;
+    let requeues = 0;
+    while (handler.remappedBindGroups.size > maxAllowed) {
       const oldest = handler.remappedBindGroups.keys().next().value;
+      if (oldest === undefined) break;
+      if (refSet !== null && refSet.has(oldest) && requeues < handler.remappedBindGroups.size) {
+        refSet.delete(oldest);
+        if (fastIdx && typeof fastIdx.clearRefByCacheKey === 'function') {
+          fastIdx.clearRefByCacheKey(oldest);
+        }
+        const oldestVal = handler.remappedBindGroups.get(oldest);
+        handler.remappedBindGroups.delete(oldest);
+        handler.remappedBindGroups.set(oldest, oldestVal);
+        requeues += 1;
+        continue;
+      }
+      if (refSet !== null) refSet.delete(oldest);
       if (handler._lastRemappedBgKey === oldest) handler._lastRemappedBgKey = null;
       handler.remappedBindGroups.delete(oldest);
       handler._removeRemappedBgFromBindGroupIndex(oldest);
@@ -568,6 +616,58 @@
       unlinkRemappedBgResourceDeps(handler, oldest, -1);
       if (fastIdx) fastIdx.deleteByCacheKey(oldest);
       handler.telemetry.remappedBindGroupEvictions += 1;
+    }
+  }
+
+  // Second-chance clock LRU insert: cache hits only set a ref bit (no Map delete+set churn);
+  // eviction sweeps entries with ref=true once to the tail before evicting oldest unreferenced.
+  function cacheRemappedBindGroup(handler, cacheKey, bindGroup, pipelineKey, bindGroupId) {
+    syncRemappedBgResourceIndexes(handler);
+    const fastIdx = handler._remapFastIndex || null;
+    const existed = handler.remappedBindGroups.has(cacheKey);
+    if (existed) {
+      if (handler.remappedBindGroups.get(cacheKey) === bindGroup) {
+        touchRemappedBgClockRef(handler, cacheKey);
+        return;
+      }
+      handler.remappedBindGroups.set(cacheKey, bindGroup);
+      touchRemappedBgClockRef(handler, cacheKey);
+    } else {
+      const limit = handler.remappedBindGroupCacheLimit;
+      if (limit > 0 && handler.remappedBindGroups.size >= limit) {
+        evictRemappedBgClockToLimit(handler, fastIdx, limit - 1);
+      }
+      handler.remappedBindGroups.set(cacheKey, bindGroup);
+      handler._lastRemappedBgKey = cacheKey;
+      handler._addRemappedBgIndexes(cacheKey, pipelineKey, bindGroupId);
+    }
+    if (fastIdx) {
+      if (indexRemappedCacheKey) {
+        indexRemappedCacheKey(fastIdx, cacheKey, bindGroup, bindGroupId);
+      } else if (
+        typeof cacheKey === 'string' &&
+        cacheKey.indexOf('@') < 0 &&
+        cacheKey.indexOf(':g') < 0 &&
+        cacheKey.indexOf(':pv') < 0
+      ) {
+        const c0 = cacheKey.charCodeAt(0);
+        if ((c0 === 114 || c0 === 99) && cacheKey.charCodeAt(1) === 58) {
+          const secondColon = cacheKey.indexOf(':', 2);
+          if (secondColon > 2) {
+            const pId = Number(cacheKey.slice(2, secondColon));
+            const bId =
+              typeof bindGroupId === 'number'
+                ? bindGroupId
+                : Number(cacheKey.slice(secondColon + 1));
+            if (Number.isFinite(pId) && Number.isFinite(bId)) {
+              fastIdx.set(c0 === 99, pId, bId, bindGroup, cacheKey);
+            }
+          }
+        }
+      }
+    }
+    if (handler.remappedBindGroups.size > handler.remappedBindGroupCacheLimit) {
+      evictRemappedBgClockToLimit(handler, fastIdx, Math.max(0, handler.remappedBindGroupCacheLimit));
     }
   }
 
@@ -585,15 +685,21 @@
     }
     handler.presentxBindGroupCache.set(cacheKey, entry);
     handler._lastPresentXCacheKey = cacheKey;
+    indexPresentXFastEntry(handler, cacheKey, entry);
     while (handler.presentxBindGroupCache.size > handler.presentxBindGroupCacheLimit) {
       const oldest = handler.presentxBindGroupCache.keys().next().value;
+      const oldestEntry = handler.presentxBindGroupCache.get(oldest);
       if (handler._lastPresentXCacheKey === oldest) handler._lastPresentXCacheKey = null;
       handler.presentxBindGroupCache.delete(oldest);
+      removePresentXFastEntry(handler, oldest, oldestEntry);
     }
   }
 
   function invalidatePresentXCacheForResource(handler, resourceId) {
-    if (handler.presentxBindGroupCache.size === 0) return 0;
+    if (handler.presentxBindGroupCache.size === 0) {
+      clearPresentXFastIndex(handler);
+      return 0;
+    }
     let removed = 0;
     for (const [key, entry] of handler.presentxBindGroupCache.entries()) {
       if (
@@ -604,6 +710,7 @@
       ) {
         if (handler._lastPresentXCacheKey === key) handler._lastPresentXCacheKey = null;
         handler.presentxBindGroupCache.delete(key);
+        removePresentXFastEntry(handler, key, entry);
         removed += 1;
       }
     }
@@ -615,6 +722,7 @@
       const count = handler.presentxBindGroupCache.size;
       handler.presentxBindGroupCache.clear();
       handler._lastPresentXCacheKey = null;
+      clearPresentXFastIndex(handler);
       return count;
     }
     let removed = 0;
@@ -630,6 +738,7 @@
       ) {
         if (handler._lastPresentXCacheKey === key) handler._lastPresentXCacheKey = null;
         handler.presentxBindGroupCache.delete(key);
+        removePresentXFastEntry(handler, key, entry);
         removed += 1;
       }
     }
@@ -700,7 +809,11 @@
     const resolvedViewFormat =
       handler._resolveTextureFormat(planeTextureId, baseViewDesc) ||
       (hasParamViewFormat ? params.viewFormat : 'default');
-    const viewDescKey = buildTextureViewKey(baseViewDesc);
+    const viewDescKey = packPresentXViewDescKey(
+      baseViewDesc,
+      packTextureViewKey,
+      buildTextureViewKey
+    );
 
     const samplerId = Number.isInteger(params.samplerId) && params.samplerId > 0 ? params.samplerId : 0;
     let samplerObj = params.sampler || null;
@@ -742,11 +855,29 @@
 
     const textureBinding = Number.isInteger(params.textureBinding) ? params.textureBinding : 0;
     const samplerBinding = Number.isInteger(params.samplerBinding) ? params.samplerBinding : 1;
-    const cacheKey = `px:${planeTextureId}:${texGen}:${resolvedViewFormat}:${viewDescKey}:s=${gpuObjectId(
-      samplerObj
-    )}:p=${gpuObjectId(pipelineObj)}:l=${gpuObjectId(bindGroupLayout)}:b=${textureBinding},${samplerBinding}`;
+    const normPipelineObj = pipelineObj || null;
 
-    const cached = handler.presentxBindGroupCache.get(cacheKey);
+    let cacheKey = null;
+    let cached = lookupPresentXFast(
+      handler,
+      planeTextureId,
+      texGen,
+      resolvedViewFormat,
+      viewDescKey,
+      samplerObj,
+      normPipelineObj,
+      bindGroupLayout,
+      textureBinding,
+      samplerBinding
+    );
+    if (cached) {
+      cacheKey = cached.cacheKey;
+    } else {
+      cacheKey = `px:${planeTextureId}:${texGen}:${resolvedViewFormat}:${viewDescKey}:s=${gpuObjectId(
+        samplerObj
+      )}:p=${gpuObjectId(pipelineObj)}:l=${gpuObjectId(bindGroupLayout)}:b=${textureBinding},${samplerBinding}`;
+      cached = handler.presentxBindGroupCache.get(cacheKey);
+    }
     if (
       cached &&
       cached.device === handler.device &&
@@ -762,7 +893,7 @@
       cached.sampler.destroyed !== true &&
       !isMarkedDestroyedObject(handler, cached.sampler) &&
       cached.layout === bindGroupLayout &&
-      cached.pipeline === (pipelineObj || null)
+      cached.pipeline === normPipelineObj
     ) {
       handler._cachePresentXBindGroup(cacheKey, cached);
       handler.telemetry.presentxBindGroupCacheHits += 1;
@@ -777,6 +908,11 @@
         return out;
       }
       return { view: cached.view, bindGroup: cached.bindGroup, hit: true, cacheKey };
+    }
+    if (cacheKey === null) {
+      cacheKey = `px:${planeTextureId}:${texGen}:${resolvedViewFormat}:${viewDescKey}:s=${gpuObjectId(
+        samplerObj
+      )}:p=${gpuObjectId(pipelineObj)}:l=${gpuObjectId(bindGroupLayout)}:b=${textureBinding},${samplerBinding}`;
     }
 
     const view = handler._textureView(planeTextureId, baseViewDesc || EMPTY_TEXTURE_VIEW_DESC);
@@ -834,7 +970,10 @@
       layoutId,
       layout: bindGroupLayout,
       pipelineId,
-      pipeline: pipelineObj || null,
+      pipeline: normPipelineObj,
+      textureBinding,
+      samplerBinding,
+      cacheKey,
       device: handler.device,
       deviceGeneration: handler._cachedDeviceGeneration,
     };
@@ -1312,6 +1451,9 @@
     removeRemappedBgFromBindGroupIndex,
     invalidateRemappedBindGroupsForPipeline,
     invalidateRemappedBindGroupsForBindGroup,
+    invalidateRemappedBindGroupsForBindGroupOnly,
+    bumpResourceMutationEpoch,
+    touchRemappedBgClockRef,
     cacheRemappedBindGroup,
     cachePresentXBindGroup,
     invalidatePresentXCacheForResource,
