@@ -66,6 +66,7 @@
 //!      `@group/@binding` and non-{`WorkGroup`, `Private`} globals.
 
 mod algebraic;
+mod coalesce_locals;
 mod compact;
 mod cse;
 mod dead_branch;
@@ -78,6 +79,7 @@ mod hoist;
 mod hoist_ro_loads;
 mod ir_helpers;
 mod known_bits;
+mod licm;
 mod local_forward;
 mod math_casts;
 mod promote_ro_private;
@@ -90,11 +92,15 @@ mod wgsl_safety;
 #[cfg(test)]
 mod tests_compute_perf;
 
+pub use self::coalesce_locals::{
+    CoalesceLocalsStats, coalesce_function_locals, coalesce_module_locals,
+};
 pub use self::dead_module_items::{DeadModuleItemsStats, prune_dead_module_items};
 pub use self::expr_depth::{
     MAX_WGSL_NESTING_BUDGET, flatten_function_deep_expressions, flatten_module_deep_expressions,
     wgsl_max_nesting_depth,
 };
+pub use self::licm::{LicmStats, hoist_function_loop_invariants, hoist_module_loop_invariants};
 pub use self::promote_ro_private::{PromoteRoPrivateStats, promote_readonly_private_globals};
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
@@ -106,6 +112,7 @@ use naga::{
     TypeInner, UniqueArena,
 };
 
+use self::coalesce_locals::{coalesce_non_interfering_locals, promote_single_def_locals};
 use self::compact::compact_live_expressions_and_emits;
 use self::cse::eliminate_common_subexpressions;
 use self::dead_branch::fold_dead_branches_and_trim_unreachable;
@@ -119,6 +126,7 @@ use self::hoist::{
     hoist_dispatch_invariant_array_lengths,
 };
 use self::hoist_ro_loads::hoist_dispatch_invariant_ro_loads;
+use self::licm::hoist_loop_invariant_code_with_ctx;
 use self::local_forward::forward_local_loads;
 use self::retype_locals::retype_f32_locals_to_u32;
 use self::retype_u32_to_f32::retype_u32_locals_to_f32;
@@ -440,11 +448,19 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         //    forwarding (including self-updating `lv = f(old_lv)` stores) (#2164).
         forward_local_loads(ctx, func, &mut pass);
 
+        // 4b. Write-once / single-dominating-def local SSA promotion (#2419).
+        let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
+        pass.locals_forwarded += single_def_promoted;
+
         // 5. Dispatch-invariant `arrayLength` / clamp hoisting.
         hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
 
         // 5b. Dispatch-invariant constant-index read-only Uniform & clamped Storage(LOAD) hoisting.
         hoist_dispatch_invariant_ro_loads(ctx, func, &mut pass);
+
+        // 5c. Loop-Invariant Code Motion (LICM) for pure ALU, bitcasts & safe Uniform loads (#2419).
+        let licm_stats = hoist_loop_invariant_code_with_ctx(ctx, func);
+        let extra_changed = !licm_stats.is_zero();
 
         // 6. Scoped Common Subexpression Elimination (CSE) for pure expressions, `arrayLength`,
         //    immutable read-only global loads, and path-sensitive `Select` folding (#2164, #2178).
@@ -455,7 +471,7 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
 
         // Trim newly-unreferenced pure expressions and dead local `Load`s BEFORE DSE so
         // `eliminate_dead_stores` immediately observes exact liveness in the same iteration.
-        if !pass.is_zero() {
+        if !pass.is_zero() || extra_changed {
             compact_live_expressions_and_emits(func, &mut pass);
         }
 
@@ -480,9 +496,18 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         compact_live_expressions_and_emits(func, &mut pass);
 
         total.merge_from(pass);
-        if pass.is_zero() {
+        if pass.is_zero() && !extra_changed {
             break;
         }
+    }
+
+    // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
+    // all forwarding, DSE, and scalar retyping have converged (#2419).
+    let coalesce_stats = coalesce_non_interfering_locals(func);
+    if !coalesce_stats.is_zero() {
+        let mut coalesce_cleanup = IrOptStats::default();
+        compact_live_expressions_and_emits(func, &mut coalesce_cleanup);
+        total.merge_from(coalesce_cleanup);
     }
 
     // Final post-fixpoint pass: deduplicate repeated (`count >= 2`) pure constant-arg helper
