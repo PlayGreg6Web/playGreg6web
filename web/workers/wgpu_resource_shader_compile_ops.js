@@ -707,9 +707,34 @@
       );
       try {
         logRangedStuckPipelines(processor, typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now());
+        const stage = attachPipelineStageStats(processor);
+        if (stage) stage.maybeLog(processor, (line) => processor._logDiagnostic('info', line), 0);
       } catch (_) {
         // Diagnostics must never interrupt shader resolution.
       }
+    };
+
+    // #2419: per-stage compile latency (async_pipeline_stage_stats.js), attached on first use and
+    // also logged from the cache's own job start/end so it keeps reporting after fetches stop.
+    const attachPipelineStageStats = (processor) => {
+      const cache = processor.asyncPipelineCache;
+      if (!cache || typeof cache !== 'object') return null;
+      if (cache._stageStats) return cache._stageStats;
+      let mod = root && root.PlayGta6AsyncPipelineStageStats;
+      if (!mod && typeof importScripts === 'function') {
+        try { importScripts('./async_pipeline_stage_stats.js'); mod = root.PlayGta6AsyncPipelineStageStats; } catch (_) {}
+      }
+      if (!mod && typeof require === 'function') {
+        try { mod = require('./async_pipeline_stage_stats.js'); } catch (_) {}
+      }
+      if (!mod || typeof mod.attach !== 'function') return null;
+      return mod.attach(cache, {
+        log: typeof processor._logDiagnostic === 'function' ? (line) => processor._logDiagnostic('info', line) : null,
+        processor,
+      });
+    };
+    TargetProto.attachPipelineStageStats = function attachPipelineStageStatsProto(processor) {
+      return attachPipelineStageStats(processor);
     };
 
     // #2419: pipelines waiting > 60 s on ranged shaders, grouped by the state of each stage

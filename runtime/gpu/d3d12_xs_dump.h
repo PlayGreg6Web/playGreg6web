@@ -17,7 +17,7 @@
 // the identity the guest layer uses; the code+metadata identity is in the manifest.
 //
 // manifest.json (schema "playgta6-pipeline-dump", schema_version 1):
-//   native_stages: [{code_identity, identity, stage ("vertex" | "pixel" | "compute" | "mesh"), layout ("A" | "B"),
+//   native_stages: [{code_identity, identity, stage ("vertex" | "pixel" | "compute" | "mesh" | "as"), layout ("A" | "B"),
 //                    code_bytes, metadata_bytes, code_file, metadata_file}]
 //   dxil: [{identity, hash_digest (32 hex digits, the HASH part; "" if none), kind (DXIL program
 //           kind: 0 pixel, 1 vertex, 5 compute, ...; -1 unknown), bytes, file}]
@@ -28,8 +28,8 @@
 //                                              (-1 unbounded), base_register, space, offset}]}]}]
 //   pipelines: [{index, created (pipeline states with this entry), draws (draw calls recorded with
 //                it bound, skipped ones included),
-//                vs / ps: null or {dxil_identity, hash_digest, native_code_identity,
-//                                  native_identity} (native_* "" when not joined),
+//                vs / ms / as (optional) / ps: null or {dxil_identity, hash_digest,
+//                                  native_code_identity, native_identity} (native_* "" when not joined),
 //                root_signature (index or -1), topology_type, rect_list, sample_mask,
 //                sample_count, rtv_formats [DXGI], dsv_format, ib_strip_cut,
 //                blend {alpha_to_coverage, independent, targets: [{enable, logic_enable, src, dst,
@@ -61,6 +61,10 @@ namespace playgta6::gpu::d3d12_state {
 struct RootSignatureDesc;
 }
 
+namespace playgta6::gpu::pso {
+struct D3D12GraphicsPsoDesc;
+}
+
 namespace playgta6::gpu::d3d12_guest {
 
 struct GraphicsPsoSource;
@@ -71,7 +75,14 @@ public:
     bool ok() const { return ok_; }
     const std::string& dir() const { return dir_; }
 
-    enum class NativeStageKind : uint8_t { Vertex = 0, Pixel = 1, Compute = 2, Mesh = 3 };
+    enum class NativeStageKind : uint8_t { Vertex = 0, Pixel = 1, Compute = 2, Mesh = 3, Amplification = 4 };
+
+    struct DumpStageRef {
+        uint64_t dxil_identity = 0;
+        std::array<uint8_t, 16> hash_digest{};
+        uint64_t native_code_identity = 0;
+        uint64_t native_identity = 0;
+    };
 
     void native_stage(uint64_t code_identity, uint64_t identity, bool pixel, bool layout_b, const uint8_t* code,
                       size_t code_size, const uint8_t* metadata, size_t metadata_size);
@@ -84,6 +95,11 @@ public:
     uint32_t pipeline(const GraphicsPsoSource& source, const std::array<uint8_t, 16>& vs_digest,
                       const std::array<uint8_t, 16>& ps_digest, const void* root_signature,
                       const d3d12_state::RootSignatureDesc* root_desc);
+    // Records a mesh pipeline (MS+PS or AS+MS+PS) in `pipelines` (deduplicated by its manifest
+    // entry); returns its index so `draw()` tracks draws with it bound.
+    uint32_t mesh_pipeline(const DumpStageRef& ms, const DumpStageRef& as, const DumpStageRef& ps,
+                           const pso::D3D12GraphicsPsoDesc& desc, const void* root_signature,
+                           const d3d12_state::RootSignatureDesc* root_desc);
     void draw(uint32_t pipeline_index);
     // Records a compute pipeline (deduplicated by its manifest entry); returns its index.
     // `embedded_code_identity`: the console-native stage the DXIL container itself carries (its

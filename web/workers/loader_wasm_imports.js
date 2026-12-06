@@ -56,6 +56,7 @@
   const GPU_RING_HEADER_BYTES = 64;
   const GPU_RING_HEADER_WORDS = 16;
   const GPU_RING_FLAG_SHUTDOWN = 1;
+  const GPU_RING_WAKER_FLAG_ARMED = 1;
   const GPU_RING_HDR_MAGIC = 0;
   const GPU_RING_HDR_VERSION = 1;
   const GPU_RING_HDR_CAPACITY = 2;
@@ -64,6 +65,7 @@
   const GPU_RING_HDR_READ_POS = 5;
   const GPU_RING_HDR_DROPPED = 6;
   const GPU_RING_HDR_NOTIFY_SEQ = 7;
+  const GPU_RING_HDR_WAKER_FLAGS = 9; // padding[1] (offset 36); word 8 is DEVICE_RECOVERY_GEN (#3147)
   const GPU_PACKET_HEADER_BYTES = 8;
   const GPU_OPCODE_WRITE_BUFFER = 4;
   const GPU_WRITE_BUFFER_PAYLOAD_HEADER_BYTES = 16;
@@ -2278,6 +2280,7 @@
     let sabRingShutdownFallbacks = 0;
     let sabRingUnsupportedFallbacks = 0;
     let sabRingTooLargeFallbacks = 0;
+    let sabRingDrainPokesSkipped = 0;
     let fallbackPoolHits = 0;
     let oomWarningsEmitted = 0;
     let ringWaitWarningsEmitted = 0;
@@ -2803,8 +2806,31 @@
       return false;
     }
 
-    function pokeSabRingDrain(hasPresent, bytesWritten) {
+    function isRingWakerArmed(ring) {
+      const hdr = ring && (ring.headerI32 || ring.headerU32);
+      if (!hdr || hdr.length <= GPU_RING_HDR_WAKER_FLAGS || typeof Atomics === 'undefined') return false;
+      try {
+        return (Atomics.load(hdr, GPU_RING_HDR_WAKER_FLAGS) & GPU_RING_WAKER_FLAG_ARMED) !== 0;
+      } catch {
+        return false;
+      }
+    }
+
+    function notifyArmedRingWaker(ring) {
+      const hdr = ring && ring.headerI32;
+      if (!hdr || hdr.length <= GPU_RING_HDR_NOTIFY_SEQ || typeof Atomics === 'undefined') return;
+      try {
+        Atomics.add(hdr, GPU_RING_HDR_NOTIFY_SEQ, 1);
+        Atomics.notify(hdr, GPU_RING_HDR_NOTIFY_SEQ, 1);
+      } catch {}
+    }
+
+    function pokeSabRingDrain(hasPresent, bytesWritten, forceWake = false) {
       if (!onSabRingDrainNeeded) return;
+      if (!forceWake && isRingWakerArmed(activeGpuRing)) {
+        sabRingDrainPokesSkipped += 1;
+        return;
+      }
       drainPokeMetaScratch.hasPresent = hasPresent === true;
       drainPokeMetaScratch.bytesWritten = bytesWritten;
       try {
@@ -2907,11 +2933,13 @@
             return 'ok';
           }
           if (waitRes === 'timed-out') {
+            if (isRingWakerArmed(ring)) notifyArmedRingWaker(ring);
             pokeSabRingDrain(false, pendingBytesWritten);
           }
         } else if (waitRes === 'ok' || waitRes === 'not-equal') {
           return 'ok';
         } else if (waitRes === 'timed-out') {
+          if (isRingWakerArmed(ring)) notifyArmedRingWaker(ring);
           pokeSabRingDrain(false, pendingBytesWritten);
         }
       }
@@ -3057,7 +3085,7 @@
               sawPresent = true;
             }
             sabRingSubmits += 1;
-            pokeSabRingDrain(sawPresent, consumed);
+            pokeSabRingDrain(sawPresent, consumed, sawPresent);
             return { status: 'ok', consumedBytes: consumed };
           }
           if (st === 'shutdown') sabRingShutdownFallbacks += 1;
@@ -3166,13 +3194,14 @@
           }
           consumed += groupLen;
           cursor = groupEnd;
-          if (groupHasPresent || (!hadFirstPresentBefore && firstPresentEmitted)) {
+          const isFirstPresent = !hadFirstPresentBefore && firstPresentEmitted;
+          if (groupHasPresent || isFirstPresent) {
             sawPresent = true;
           }
-          pokeSabRingDrain(groupHasPresent, consumed);
+          pokeSabRingDrain(groupHasPresent || isFirstPresent, consumed, isFirstPresent);
         }
         sabRingSubmits += 1;
-        pokeSabRingDrain(sawPresent, consumed);
+        pokeSabRingDrain(sawPresent, consumed, false);
         return { status: 'ok', consumedBytes: consumed };
       } finally {
         if (consumed > 0 && consumed < totalLen) {
@@ -3221,7 +3250,7 @@
           noteRingTooLarge(op, ringRes.oversizePacketBytes !== undefined ? ringRes.oversizePacketBytes : remBytes, remBytes, activeGpuRing.capacityBytes > 0 ? activeGpuRing.capacityBytes : 0);
         }
         if (ringRes.status !== 'shutdown' && ringRes.consumedBytes === 0 && typeof activeGpuRing.availableBytes === 'function') {
-          try { if (activeGpuRing.availableBytes() > 0) pokeSabRingDrain(false, 0); } catch {}
+          try { if (activeGpuRing.availableBytes() > 0) pokeSabRingDrain(false, 0, true); } catch {}
         }
         sabFallbackReason = `sab-${ringRes.status}`;
         if (ringRes.consumedBytes > 0) {
@@ -3588,6 +3617,7 @@
           sabRingShutdownFallbacks,
           sabRingUnsupportedFallbacks,
           sabRingTooLargeFallbacks,
+          sabRingDrainPokesSkipped,
           fallbackPoolHits,
           hasGpuRing: Boolean(activeGpuRing),
           oomPressureCooldown,

@@ -328,6 +328,16 @@
       handler._destroyedDummyObjects = new WeakSet();
     }
     handler._destroyedDummyObjects.add(obj);
+    handler._dummyMutationEpoch = ((handler._dummyMutationEpoch | 0) + 1) >>> 0;
+    const proc = handler.processor;
+    if (
+      proc &&
+      typeof proc === 'object' &&
+      (typeof proc._resourceMutationEpoch === 'number' ||
+        proc._resourceMutationEpochTracked === true)
+    ) {
+      proc._resourceMutationEpoch = ((proc._resourceMutationEpoch | 0) + 1) >>> 0;
+    }
     if (
       handler._v2BindGroupDedupCache &&
       typeof handler._v2BindGroupDedupCache.invalidateObject === 'function'

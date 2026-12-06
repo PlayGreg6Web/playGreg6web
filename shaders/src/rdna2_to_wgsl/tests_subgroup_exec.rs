@@ -231,8 +231,8 @@ fn subgroups_vcc_u32_and_readlane_and_bpermute_mask_lane() {
     words.push(enc_sopp(0x06, 1));
     // v_cmp_lt_u32 vcc, v0, 8
     words.extend_from_slice(&enc_vop3_cmp_lt_u32(106, 256, 128 + 8));
-    // ds_bpermute_b32 v2, v0, v0 (op 0xB6)
-    words.extend_from_slice(&enc_ds(0xB6, 0, 0, 0, 0, 0, 2));
+    // ds_bpermute_b32 v2, v0, v0 (GFX10.3 op 0xB3)
+    words.extend_from_slice(&enc_ds(0xB3, 0, 0, 0, 0, 0, 2));
     words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 2, 0, 0));
     words.push(enc_sopp(0x01, 0));
 

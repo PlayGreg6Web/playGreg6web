@@ -130,12 +130,13 @@ from .link_plan import (
 from .cache_store import (
     _link_cache_entry,
     cleanup_stale_side_modules,
-    compute_side_modules_fingerprint,
+    compute_side_modules_source_fingerprint,
     link_cache_key,
     prune_link_cache,
     restore_cached_link_output,
+    side_modules_from_reused_manifest,
     store_link_output,
-    validate_reusable_side_modules,
+    validate_reusable_side_modules_from_source,
 )
 from .js_optimizer import patch_split_runtime_js_file
 from .wasm_inspect import (
@@ -508,9 +509,102 @@ def run_build(
                 key_stamps.record_key(meta[0], meta[1], meta[2], computed_key)
                 unit_plan_entries[entry_idx] = (u, c, f, computed_key, cnt, None)
 
+    if not dry_run:
+        key_stamps.save()
+
+    linker = toolchain.linker()
+    assert linker is not None
+    side_modules_fingerprint: str | None = None
+    manifest_required_exports: frozenset[str] = frozenset()
+    use_pruned_side = side_mode == 2
+    side_link_flags: tuple[str, ...] = ()
+    reused_side_modules = False
+    reused_manifest: dict[str, Any] | None = None
+
+    if use_split and sample == 0:
+        side_link_flags = resolve_side_module_link_flags(
+            opt=opt_level,
+            strip=strip,
+            no_link_opt=no_link_opt,
+            wasm_exceptions=wasm_exceptions,
+            pruned=use_pruned_side,
+            # run_browser_boot.py --wasm-symbols names the runtime link; name the guest parts too.
+            profiling_funcs="--profiling-funcs" in extra_link_flags,
+        )
+        manifest_required_exports = extract_program_required_exports(
+            source_root,
+            manifest_path=manifest_arg,
+        )
+        side_shard_keys: list[tuple[str, str]] = []
+        registration_keys: list[tuple[str, str]] = []
+        non_shard_guest_keys: list[tuple[str, str]] = []
+        for u, _c, _f, k, _cnt, _meta in unit_plan_entries:
+            assert k is not None
+            if is_side_shard_unit(u):
+                side_shard_keys.append((u.unit_id, k))
+            elif is_registration_unit(u):
+                registration_keys.append((u.unit_id, k))
+            elif u.module != "boot":
+                non_shard_guest_keys.append((u.unit_id, k))
+        side_modules_fingerprint = compute_side_modules_source_fingerprint(
+            linker=linker,
+            side_link_flags=side_link_flags,
+            indirect_dispatch=report.indirect_dispatch,
+            split_modules=split_count,
+            split_strategy=split_strat,
+            max_side_module_mib=max_side_mib,
+            side_module_mode=side_mode,
+            collapse_single_side_module=collapse_single_side_module,
+            guest_dll_modules=report.guest_dll_modules,
+            source_root=source_root,
+            manifest_path=manifest_arg,
+            manifest_required_exports=sorted(manifest_required_exports),
+            side_shard_keys=side_shard_keys,
+            registration_keys=registration_keys,
+            non_shard_guest_keys=non_shard_guest_keys,
+            extra_objects=extra_objects,
+        )
+        if reuse_side_modules and not report.errors:
+            can_reuse, reuse_reason, existing_manifest = validate_reusable_side_modules_from_source(
+                output_dir=output_dir,
+                expected_fingerprint=side_modules_fingerprint,
+                split_count=split_count,
+                split_strategy=split_strat,
+                max_side_module_mib=max_side_mib,
+                side_module_mode=side_mode,
+                indirect_dispatch=report.indirect_dispatch,
+                guest_dll_modules=report.guest_dll_modules,
+                expected_side_shard_ids=[uid for uid, _ in side_shard_keys],
+                expected_registration_ids=[uid for uid, _ in registration_keys],
+                link_cache=link_cache,
+            )
+            report.side_modules_reused = can_reuse
+            report.side_modules_reuse_reason = reuse_reason
+            if can_reuse and existing_manifest is not None:
+                reused_side_modules = True
+                reused_manifest = existing_manifest
+            elif not dry_run:
+                report.warnings.append(
+                    f"--reuse-side-modules: falling back to full split-module link ({reuse_reason})"
+                )
+
     for unit, compiler, flags, key, content, _meta in unit_plan_entries:
         assert key is not None
         object_path = cache_object_path(cache_root, key, unit.unit_id)
+        if reused_side_modules and (is_side_shard_unit(unit) or is_registration_unit(unit)):
+            hit_size = _stat_file_size(object_path)
+            planned.append(
+                UnitBuildResult(
+                    unit=unit,
+                    cache_key=key,
+                    cache_hit=True,
+                    object_path=object_path if hit_size is not None else None,
+                    argv=(),
+                    status="reused",
+                    object_bytes=hit_size or 0,
+                )
+            )
+            continue
         argv = _display_argv(compile_argvs(compiler, unit.path, object_path, flags, kind=unit.kind))
         hit_size = _stat_file_size(object_path)
         if hit_size is not None:
@@ -538,8 +632,6 @@ def run_build(
                 )
             )
 
-    if not dry_run:
-        key_stamps.save()
     report.stage_seconds["plan_cache_keys"] = round(time.monotonic() - plan_started, 3)
     compiled_by_id: dict[str, UnitBuildResult] = {item.unit.unit_id: item for item in planned}
 
@@ -601,11 +693,8 @@ def run_build(
     if not runtime_libs:
         report.warnings.append("libplaygta6_core.a not found; link line omits the runtime archive")
 
-    linker = toolchain.linker()
-    assert linker is not None
     output_js = output_dir / RUNTIME_JS
     output_wasm = output_dir / RUNTIME_WASM
-    side_modules_fingerprint: str | None = None
 
     if use_split:
         capped_mib = (
@@ -616,90 +705,90 @@ def run_build(
         max_bucket_bytes = (
             capped_mib * 1024 * 1024 if split_strat in ("asymmetric", "capped") else None
         )
-        buckets = partition_shard_units(
-            ordered,
-            split_count,
-            strategy=split_strat,
-            max_bucket_bytes=max_bucket_bytes,
-            collapse_if_fits=collapse_single_side_module,
-        )
-        registration_items = [item for item in ordered if is_registration_unit(item.unit)]
         non_shard_items = [
             item
             for item in ordered
             if not is_side_shard_unit(item.unit) and not is_registration_unit(item.unit)
         ]
-        all_side_buckets: list[tuple[str, list[UnitBuildResult]]] = [
-            ("shards", bucket) for bucket in buckets
-        ]
-        if registration_items:
-            # Place `functions.ll` registration tables in the final side module (`guest_part_N.wasm`)
-            # for both legacy `table` mode and `shard` mode: all shard side modules load first via
-            # `Module.dynamicLibraries` and register their `__playgta6_dispatch_shard_*` exports in
-            # `GOT.func` before `functions.o` applies its data relocations and exports
-            # `__playgta6_shard_dispatch_*` to `runtime.wasm`'s `pg6_program.o`.
-            all_side_buckets.append(("registration", registration_items))
-        use_pruned_side = side_mode == 2
-        side_link_flags = resolve_side_module_link_flags(
-            opt=opt_level,
-            strip=strip,
-            no_link_opt=no_link_opt,
-            wasm_exceptions=wasm_exceptions,
-            pruned=use_pruned_side,
-            # run_browser_boot.py --wasm-symbols names the runtime link; name the guest parts too.
-            profiling_funcs="--profiling-funcs" in extra_link_flags,
-        )
         side_plans: list[
             tuple[SideModuleResult, Path, list[Path], Path | None, Path | None, tuple[str, ...]]
         ] = []
-        for idx, (bucket_role, bucket) in enumerate(all_side_buckets):
-            side_name = SIDE_MODULE_NAME_TEMPLATE.format(index=idx)
-            side_wasm_path = output_dir / side_name
-            bucket_objects = [
-                item.object_path
-                if item.object_path is not None
-                else Path(item.unit.unit_id).with_suffix(".o")
-                for item in bucket
-            ]
-            estimated_bytes = sum(_partition_weight(item) for item in bucket)
-            side_rsp_name = SIDE_RESPONSE_FILE_TEMPLATE.format(index=idx)
-            side_rsp_path = None if response_file is False else (cache_root / side_rsp_name)
-            side_exports_rsp_name = (
-                SIDE_EXPORTS_RESPONSE_FILE_TEMPLATE.format(index=idx) if use_pruned_side else None
-            )
-            side_exports_rsp_path = (
-                (cache_root / side_exports_rsp_name) if side_exports_rsp_name is not None else None
-            )
-            raw_side_link = build_side_module_link_argv(
-                linker,
-                bucket_objects,
-                output_wasm=side_wasm_path,
-                side_link_flags=side_link_flags,
-                response_file=side_rsp_path,
-                exports_response_file=side_exports_rsp_path,
-                pruned=use_pruned_side,
-            )
-            side_result = SideModuleResult(
-                index=idx,
-                name=side_name,
-                shards=tuple(item.unit.unit_id for item in bucket),
-                response_file=side_rsp_name if side_rsp_path is not None else None,
-                exports_response_file=side_exports_rsp_name,
-                link_argv=tuple(sanitize_argv(raw_side_link)),
-                role=bucket_role,
-                estimated_bytes=estimated_bytes,
+        if reused_side_modules and reused_manifest is not None:
+            reused_side_results = side_modules_from_reused_manifest(
+                reused_manifest,
+                output_dir=output_dir,
                 side_module_mode=side_mode,
+                use_response_file=(response_file is not False),
             )
-            side_plans.append(
-                (
-                    side_result,
-                    side_wasm_path,
-                    bucket_objects,
-                    side_rsp_path,
-                    side_exports_rsp_path,
-                    raw_side_link,
+            report.side_modules = reused_side_results
+        else:
+            buckets = partition_shard_units(
+                ordered,
+                split_count,
+                strategy=split_strat,
+                max_bucket_bytes=max_bucket_bytes,
+                collapse_if_fits=collapse_single_side_module,
+            )
+            registration_items = [item for item in ordered if is_registration_unit(item.unit)]
+            all_side_buckets: list[tuple[str, list[UnitBuildResult]]] = [
+                ("shards", bucket) for bucket in buckets
+            ]
+            if registration_items:
+                # Place `functions.ll` registration tables in the final side module (`guest_part_N.wasm`)
+                # for both legacy `table` mode and `shard` mode: all shard side modules load first via
+                # `Module.dynamicLibraries` and register their `__playgta6_dispatch_shard_*` exports in
+                # `GOT.func` before `functions.o` applies its data relocations and exports
+                # `__playgta6_shard_dispatch_*` to `runtime.wasm`'s `pg6_program.o`.
+                all_side_buckets.append(("registration", registration_items))
+            for idx, (bucket_role, bucket) in enumerate(all_side_buckets):
+                side_name = SIDE_MODULE_NAME_TEMPLATE.format(index=idx)
+                side_wasm_path = output_dir / side_name
+                bucket_objects = [
+                    item.object_path
+                    if item.object_path is not None
+                    else Path(item.unit.unit_id).with_suffix(".o")
+                    for item in bucket
+                ]
+                estimated_bytes = sum(_partition_weight(item) for item in bucket)
+                side_rsp_name = SIDE_RESPONSE_FILE_TEMPLATE.format(index=idx)
+                side_rsp_path = None if response_file is False else (cache_root / side_rsp_name)
+                side_exports_rsp_name = (
+                    SIDE_EXPORTS_RESPONSE_FILE_TEMPLATE.format(index=idx) if use_pruned_side else None
                 )
-            )
+                side_exports_rsp_path = (
+                    (cache_root / side_exports_rsp_name) if side_exports_rsp_name is not None else None
+                )
+                raw_side_link = build_side_module_link_argv(
+                    linker,
+                    bucket_objects,
+                    output_wasm=side_wasm_path,
+                    side_link_flags=side_link_flags,
+                    response_file=side_rsp_path,
+                    exports_response_file=side_exports_rsp_path,
+                    pruned=use_pruned_side,
+                )
+                side_result = SideModuleResult(
+                    index=idx,
+                    name=side_name,
+                    shards=tuple(item.unit.unit_id for item in bucket),
+                    response_file=side_rsp_name if side_rsp_path is not None else None,
+                    exports_response_file=side_exports_rsp_name,
+                    link_argv=tuple(sanitize_argv(raw_side_link)),
+                    role=bucket_role,
+                    estimated_bytes=estimated_bytes,
+                    side_module_mode=side_mode,
+                )
+                side_plans.append(
+                    (
+                        side_result,
+                        side_wasm_path,
+                        bucket_objects,
+                        side_rsp_path,
+                        side_exports_rsp_path,
+                        raw_side_link,
+                    )
+                )
+            report.side_modules = [plan[0] for plan in side_plans]
 
         archiver = toolchain.archiver()
         split_runtime_libs: list[Path] = []
@@ -731,9 +820,8 @@ def run_build(
             response_file=rsp_path,
             whole_archive_libs=True,
         )
-        report.side_modules = [plan[0] for plan in side_plans]
         report.link_argv = tuple(sanitize_argv(raw_link))
-        report.outputs = (RUNTIME_JS, RUNTIME_WASM, *(plan[0].name for plan in side_plans))
+        report.outputs = (RUNTIME_JS, RUNTIME_WASM, *(side.name for side in report.side_modules))
 
         if compile_errors:
             report.ok = False
@@ -744,86 +832,20 @@ def run_build(
             for item in ordered
             if item.object_path is not None and item.object_bytes > 0
         }
-        manifest_required_exports = extract_program_required_exports(
-            source_root,
-            manifest_path=manifest_arg,
-        )
-        side_modules_fingerprint = compute_side_modules_fingerprint(
-            linker=linker,
-            side_link_flags=side_link_flags,
-            indirect_dispatch=report.indirect_dispatch,
-            split_modules=split_count,
-            split_strategy=split_strat,
-            max_side_module_mib=max_side_mib,
-            side_module_mode=side_mode,
-            collapse_single_side_module=collapse_single_side_module,
-            guest_dll_modules=report.guest_dll_modules,
-            source_root=source_root,
-            manifest_path=manifest_arg,
-            manifest_required_exports=sorted(manifest_required_exports),
-            all_side_buckets=all_side_buckets,
-            non_shard_guest_items=non_shard_items,
-            extra_objects=extra_objects,
-        )
 
         if dry_run:
-            if reuse_side_modules:
-                can_reuse_dry, dry_reason, _ = validate_reusable_side_modules(
-                    output_dir=output_dir,
-                    side_plans=side_plans,
-                    all_side_buckets=all_side_buckets,
-                    expected_fingerprint=side_modules_fingerprint,
-                    split_count=split_count,
-                    split_strategy=split_strat,
-                    side_module_mode=side_mode,
-                    indirect_dispatch=report.indirect_dispatch,
-                    guest_dll_modules=report.guest_dll_modules,
-                    known_object_sizes=known_object_sizes,
-                )
-                report.side_modules_reused = can_reuse_dry
-                report.side_modules_reuse_reason = dry_reason
             report.removed_stale_side_modules = cleanup_stale_side_modules(
                 output_dir,
-                [plan[0].name for plan in side_plans],
+                [side.name for side in report.side_modules],
                 dry_run=True,
             )
             report.ok = True
             return report
 
-        reused_side_modules = False
-        if reuse_side_modules:
-            can_reuse, reuse_reason, existing_manifest = validate_reusable_side_modules(
-                output_dir=output_dir,
-                side_plans=side_plans,
-                all_side_buckets=all_side_buckets,
-                expected_fingerprint=side_modules_fingerprint,
-                split_count=split_count,
-                split_strategy=split_strat,
-                side_module_mode=side_mode,
-                indirect_dispatch=report.indirect_dispatch,
-                guest_dll_modules=report.guest_dll_modules,
-                known_object_sizes=known_object_sizes,
-            )
-            report.side_modules_reused = can_reuse
-            report.side_modules_reuse_reason = reuse_reason
-            if can_reuse and existing_manifest is not None:
-                reused_side_modules = True
-                raw_sizes = existing_manifest.get("sideModuleSizes") or []
-                for idx, (side_result, side_wasm_path, _objs, _rsp, _exp_rsp, _argv) in enumerate(side_plans):
-                    side_result.wasm_bytes = _object_bytes(side_wasm_path)
-                    side_result.link_cache_hit = True
-                    side_result.reused = True
-                    if idx < len(raw_sizes) and isinstance(raw_sizes[idx], dict):
-                        exp_cnt = raw_sizes[idx].get("exportedSymbolCount")
-                        if isinstance(exp_cnt, int) and not isinstance(exp_cnt, bool) and exp_cnt >= 0:
-                            side_result.exported_symbol_count = exp_cnt
-                report.stage_seconds["cross_exports_nm"] = 0.0
-                report.stage_seconds["side_module_links"] = 0.0
-                output_dir.mkdir(parents=True, exist_ok=True)
-            else:
-                report.warnings.append(
-                    f"--reuse-side-modules: falling back to full split-module link ({reuse_reason})"
-                )
+        if reused_side_modules:
+            report.stage_seconds["cross_exports_nm"] = 0.0
+            report.stage_seconds["side_module_links"] = 0.0
+            output_dir.mkdir(parents=True, exist_ok=True)
 
         if not reused_side_modules:
             cross_exports_by_part: list[list[str]] = []

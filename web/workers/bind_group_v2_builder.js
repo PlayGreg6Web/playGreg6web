@@ -87,6 +87,32 @@
     );
   }
 
+  const remapFastIdxMod = resolveSiblingModule(
+    'PlayGta6BindGroupRemapFastIndex',
+    './bind_group_remap_fast_index.js'
+  );
+  const v2FastpathMod = resolveSiblingModule(
+    'PlayGta6BindGroupV2Fastpath',
+    './bind_group_v2_fastpath.js'
+  );
+  const packTextureViewKey = (v2FastpathMod && v2FastpathMod.packTextureViewKey) || null;
+  const packPresentXViewDescKey =
+    remapFastIdxMod && typeof remapFastIdxMod.packPresentXViewDescKey === 'function'
+      ? remapFastIdxMod.packPresentXViewDescKey
+      : (desc, _p, buildFn) => buildFn(desc);
+  const lookupPresentXFast =
+    remapFastIdxMod && typeof remapFastIdxMod.lookupPresentXFast === 'function'
+      ? remapFastIdxMod.lookupPresentXFast
+      : () => null;
+  const stampVerifiedEpoch =
+    remapFastIdxMod && typeof remapFastIdxMod.stampVerifiedEpoch === 'function'
+      ? remapFastIdxMod.stampVerifiedEpoch
+      : () => {};
+  const invalidateRemappedBindGroupsForBindGroupOnly =
+    typeof layoutCodec.invalidateRemappedBindGroupsForBindGroupOnly === 'function'
+      ? layoutCodec.invalidateRemappedBindGroupsForBindGroupOnly
+      : (handler, bgId) => handler._invalidateRemappedBindGroupsForBindGroup(bgId);
+
   const {
     BIND_RESOURCE_TYPE,
     BINDING_ARRAYS_BG_FLAG,
@@ -817,7 +843,7 @@
         sampleTypeDummies
       );
       if (isBindingArrayBg && handler.telemetry) handler.telemetry.bindingArrayBindGroups += 1;
-      handler._invalidateRemappedBindGroupsForBindGroup(id);
+      invalidateRemappedBindGroupsForBindGroupOnly(handler, id);
       dedupResIds.length = 0;
       dedupExtraObjs.length = 0;
       return true;
@@ -890,14 +916,34 @@
           if (liveTexture && liveTexture.destroyed !== true) {
             presentxTexGen = handler._getTextureGeneration(texDesc.planeTextureId, liveTexture);
             presentxViewFormat = texDesc.textureFormat || 'default';
-            presentxViewDescKey = buildTextureViewKey(texDesc.viewDesc);
-            presentxCacheKey = `px:${texDesc.planeTextureId}:${presentxTexGen}:${presentxViewFormat}:${presentxViewDescKey}:s=${gpuObjectId(
-              smpDesc.resource
-            )}:p=0:l=${gpuObjectId(record.layout)}:b=${texDesc.binding},${smpDesc.binding}`;
+            presentxViewDescKey = packPresentXViewDescKey(
+              texDesc.viewDesc,
+              packTextureViewKey,
+              buildTextureViewKey
+            );
             presentxTexDesc = texDesc;
             presentxLiveTexture = liveTexture;
             presentxSmpDesc = smpDesc;
-            const cached = handler.presentxBindGroupCache.get(presentxCacheKey);
+            let cached = lookupPresentXFast(
+              handler,
+              texDesc.planeTextureId,
+              presentxTexGen,
+              presentxViewFormat,
+              presentxViewDescKey,
+              smpDesc.resource,
+              null,
+              record.layout,
+              texDesc.binding,
+              smpDesc.binding
+            );
+            if (cached) {
+              presentxCacheKey = cached.cacheKey;
+            } else {
+              presentxCacheKey = `px:${texDesc.planeTextureId}:${presentxTexGen}:${presentxViewFormat}:${presentxViewDescKey}:s=${gpuObjectId(
+                smpDesc.resource
+              )}:p=0:l=${gpuObjectId(record.layout)}:b=${texDesc.binding},${smpDesc.binding}`;
+              cached = handler.presentxBindGroupCache.get(presentxCacheKey);
+            }
             if (
               cached &&
               cached.device === handler.device &&
@@ -1056,6 +1102,9 @@
           layout: record.layout,
           pipelineId: 0,
           pipeline: null,
+          textureBinding: presentxTexDesc.binding,
+          samplerBinding: presentxSmpDesc.binding,
+          cacheKey: presentxCacheKey,
           device: handler.device,
           deviceGeneration: handler._cachedDeviceGeneration,
           bindGroup,
@@ -1099,13 +1148,14 @@
       );
     }
     handler.processor.bindGroups.set(id, bindGroup);
-    handler.bindGroupDescriptors.set(id, {
+    const liveDeviceGen =
+      typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
+    const bgDesc = {
       id,
       layoutId,
       layout: record.layout,
       device: handler.device || null,
-      deviceGen:
-        typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0,
+      deviceGen: liveDeviceGen,
       resources: descriptorResources,
       entries: descriptorResources,
       hasRtArenaBindings: Boolean(record.hasRtArenaBindings),
@@ -1121,7 +1171,11 @@
       dummyCount,
       nullBindingCount,
       fallbackDummyCount,
-    });
+    };
+    if (!fellBackToAllDummies && bindGroup && bindGroup.destroyed !== true) {
+      stampVerifiedEpoch(bgDesc, handler, liveDeviceGen);
+    }
+    handler.bindGroupDescriptors.set(id, bgDesc);
     flushSampleTypeHintsForLayout(
       sampleTypeHints,
       layoutId,
@@ -1135,7 +1189,7 @@
       handler.processor._diagnosticsTracker.recordBindGroupFlags(id, fallbackDummyCount, 0);
     }
     if (isBindingArrayBg) handler.telemetry.bindingArrayBindGroups += 1;
-    handler._invalidateRemappedBindGroupsForBindGroup(id);
+    invalidateRemappedBindGroupsForBindGroupOnly(handler, id);
     return true;
     } finally {
       clearBindGroupEntryScratch(entryCtx, entryOut);

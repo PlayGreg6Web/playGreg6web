@@ -464,8 +464,9 @@ struct StreamPipeline {
     StreamPipelineKind kind = StreamPipelineKind::Graphics;
     GuestGraphicsPipelineStateDesc graphics{};
     GuestComputePipelineStateDesc compute{};
-    GuestShaderBytecode mesh{};           // MS subobject (kind Mesh)
-    bool amplification = false;           // an AS subobject is present
+    GuestShaderBytecode mesh{};                  // MS subobject (kind Mesh)
+    GuestShaderBytecode amplification_shader{};  // AS subobject (kind Mesh, optional)
+    bool amplification = false;                  // an AS subobject is present
     uint32_t subobjects = 0;
     uint32_t ignored_subobjects = 0;  // known types without an equivalent (view instancing, ...)
 };

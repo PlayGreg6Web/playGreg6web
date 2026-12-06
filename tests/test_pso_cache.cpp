@@ -337,12 +337,13 @@ void test_texture_format_mapping() {
         CHECK(!ds.supported());
         CHECK(has(ds.diagnostics, FormatDiag::Unsupported));
     }
-    // G59: packed 16-bit B5G5R5A1_UNORM (86) / B4G4R4A4_UNORM (115) promote to core rgba8unorm for
-    // Sampled and RenderTarget (no device features needed); there is no depth-stencil form.
+    // G59 / #2419: packed 16-bit B5G6R5_UNORM (85) / B5G5R5A1_UNORM (86) / B4G4R4A4_UNORM (115)
+    // promote to core rgba8unorm for Sampled and RenderTarget (no device features needed); no DS form.
     {
+        CHECK(static_cast<uint32_t>(D::B5G6R5_UNORM) == 85);
         CHECK(static_cast<uint32_t>(D::B5G5R5A1_UNORM) == 86);
         CHECK(static_cast<uint32_t>(D::B4G4R4A4_UNORM) == 115);
-        for (D packed : {D::B5G5R5A1_UNORM, D::B4G4R4A4_UNORM}) {
+        for (D packed : {D::B5G6R5_UNORM, D::B5G5R5A1_UNORM, D::B4G4R4A4_UNORM}) {
             for (uint32_t features : {0u, WgpuFeature::All}) {
                 for (FormatUsage usage : {FormatUsage::Sampled, FormatUsage::RenderTarget}) {
                     const TextureFormatMapping m = map_texture_format(packed, usage, features);
@@ -422,7 +423,7 @@ void test_texture_format_mapping() {
     // Unsupported for the requested usage.
     const std::pair<D, FormatUsage> unsupported[] = {
         {D::UNKNOWN, FormatUsage::RenderTarget},       {D::R32G32B32_FLOAT, FormatUsage::RenderTarget},
-        {D::R32G32B32_FLOAT, FormatUsage::Sampled},    {D::B5G6R5_UNORM, FormatUsage::Sampled},
+        {D::R32G32B32_FLOAT, FormatUsage::Sampled},    {D::B5G6R5_UNORM, FormatUsage::DepthStencil},
         {D::B5G5R5A1_UNORM, FormatUsage::DepthStencil},{D::A8_UNORM, FormatUsage::DepthStencil},
         {D::R1_UNORM, FormatUsage::Sampled},           {D::B4G4R4A4_UNORM, FormatUsage::DepthStencil},
         {D::D16_UNORM_S8_UINT, FormatUsage::RenderTarget},

@@ -116,6 +116,12 @@ enum CseKey {
         global: Handle<GlobalVariable>,
         fields: Vec<u32>,
     },
+    /// Call to a verified pure, side-effect-free runtime helper function (`Statement::Call` +
+    /// `Expression::CallResult`) with canonicalized dominating SSA value arguments.
+    PureCall {
+        callee: Handle<Function>,
+        args: Vec<CseOperand>,
+    },
 }
 
 fn canonicalize_cse_operand(func: &Function, h: Handle<Expression>) -> CseOperand {
@@ -459,6 +465,53 @@ fn expr_is_wgsl_const_cse(expr: &Expression, is_const: &[bool]) -> bool {
     }
 }
 
+fn is_value_cse_arg(ty: Option<&TypeInner>) -> bool {
+    matches!(
+        ty,
+        Some(
+            TypeInner::Scalar(_)
+                | TypeInner::Vector { .. }
+                | TypeInner::Matrix { .. }
+                | TypeInner::Array { .. }
+                | TypeInner::Struct { .. }
+        )
+    )
+}
+
+fn build_pure_call_cse_key(
+    ctx: &ModuleContext<'_>,
+    callee: Handle<Function>,
+    arguments: &[Handle<Expression>],
+    result: Handle<Expression>,
+    func: &Function,
+    resolved: &[Option<TypeInner>],
+    remap: &[Handle<Expression>],
+) -> Option<CseKey> {
+    if !ctx.pure_const_helpers.get(callee.index()).copied().unwrap_or(false) {
+        return None;
+    }
+    if ctx
+        .func_has_barrier_or_uniform_op
+        .get(callee.index())
+        .copied()
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    if !matches!(func.expressions[result], Expression::CallResult(f) if f == callee) {
+        return None;
+    }
+    let mut args = Vec::with_capacity(arguments.len());
+    for &arg in arguments {
+        let r_arg = resolve_remap(remap, arg);
+        if !is_value_cse_arg(resolved[r_arg.index()].as_ref()) {
+            return None;
+        }
+        args.push(canonicalize_cse_operand(func, r_arg));
+    }
+    Some(CseKey::PureCall { callee, args })
+}
+
 struct CseContext<'a> {
     ctx: &'a ModuleContext<'a>,
     func: &'a Function,
@@ -472,6 +525,7 @@ struct CseContext<'a> {
     remap: Vec<Handle<Expression>>,
     cse_dropped: Vec<Handle<Expression>>,
     readonly_loads_dropped: Vec<Handle<Expression>>,
+    calls_dropped: Vec<Handle<Expression>>,
 }
 
 impl CseContext<'_> {
@@ -612,6 +666,32 @@ fn walk_cse_block(
                     }
                 }
             }
+            Statement::Call {
+                function,
+                arguments,
+                result: Some(res),
+            } => {
+                if let Some(key) = build_pure_call_cse_key(
+                    cctx.ctx,
+                    *function,
+                    arguments,
+                    *res,
+                    cctx.func,
+                    cctx.resolved,
+                    &cctx.remap,
+                ) {
+                    if let Some(&canon) = cctx.table.get(&key) {
+                        if canon != *res && canon.index() < res.index() {
+                            cctx.remap[res.index()] = canon;
+                            cctx.calls_dropped.push(*res);
+                            stats.cse_eliminated += 1;
+                        }
+                    } else {
+                        cctx.table.insert(key.clone(), *res);
+                        cctx.undo_stack.push(key);
+                    }
+                }
+            }
             Statement::ControlBarrier(_) if cf_depth > 0 => {
                 // Inside nested control flow, a subsequent `split_paired_branch_barriers` pass
                 // may split the branch at this barrier into two separate lexical blocks. Pop
@@ -666,6 +746,64 @@ fn walk_cse_block(
     cctx.pop_bool_to_mark(block_bool_mark);
 }
 
+fn drop_cse_calls_in_block(block: &mut Block, dropped_calls: &[bool]) {
+    let old_block = std::mem::replace(block, Block::new());
+    let mut new_block = Block::with_capacity(old_block.len());
+    for (stmt, span) in old_block.span_into_iter() {
+        match stmt {
+            Statement::Call {
+                result: Some(res), ..
+            } if dropped_calls[res.index()] => {}
+            Statement::Block(mut inner) => {
+                drop_cse_calls_in_block(&mut inner, dropped_calls);
+                new_block.push(Statement::Block(inner), span);
+            }
+            Statement::If {
+                condition,
+                mut accept,
+                mut reject,
+            } => {
+                drop_cse_calls_in_block(&mut accept, dropped_calls);
+                drop_cse_calls_in_block(&mut reject, dropped_calls);
+                new_block.push(
+                    Statement::If {
+                        condition,
+                        accept,
+                        reject,
+                    },
+                    span,
+                );
+            }
+            Statement::Switch { selector, mut cases } => {
+                for c in &mut cases {
+                    drop_cse_calls_in_block(&mut c.body, dropped_calls);
+                }
+                new_block.push(Statement::Switch { selector, cases }, span);
+            }
+            Statement::Loop {
+                mut body,
+                mut continuing,
+                break_if,
+            } => {
+                drop_cse_calls_in_block(&mut body, dropped_calls);
+                drop_cse_calls_in_block(&mut continuing, dropped_calls);
+                new_block.push(
+                    Statement::Loop {
+                        body,
+                        continuing,
+                        break_if,
+                    },
+                    span,
+                );
+            }
+            other => {
+                new_block.push(other, span);
+            }
+        }
+    }
+    *block = new_block;
+}
+
 pub(super) fn eliminate_common_subexpressions(
     ctx: &ModuleContext<'_>,
     func: &mut Function,
@@ -704,7 +842,7 @@ pub(super) fn eliminate_common_subexpressions(
     }
     let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
 
-    let (remap, cse_dropped, readonly_loads_dropped) = {
+    let (remap, cse_dropped, readonly_loads_dropped, calls_dropped) = {
         let mut cctx = CseContext {
             ctx,
             func,
@@ -718,13 +856,27 @@ pub(super) fn eliminate_common_subexpressions(
             remap: handles.clone(),
             cse_dropped: Vec::new(),
             readonly_loads_dropped: Vec::new(),
+            calls_dropped: Vec::new(),
         };
         walk_cse_block(&func.body, &mut cctx, 0, 0, stats);
-        (cctx.remap, cctx.cse_dropped, cctx.readonly_loads_dropped)
+        (
+            cctx.remap,
+            cctx.cse_dropped,
+            cctx.readonly_loads_dropped,
+            cctx.calls_dropped,
+        )
     };
 
-    if cse_dropped.is_empty() && readonly_loads_dropped.is_empty() {
+    if cse_dropped.is_empty() && readonly_loads_dropped.is_empty() && calls_dropped.is_empty() {
         return;
+    }
+
+    if !calls_dropped.is_empty() {
+        let mut dropped_calls = vec![false; n];
+        for &h in &calls_dropped {
+            dropped_calls[h.index()] = true;
+        }
+        drop_cse_calls_in_block(&mut func.body, &dropped_calls);
     }
 
     let flat_remap: Vec<Handle<Expression>> = handles
@@ -744,11 +896,127 @@ pub(super) fn eliminate_common_subexpressions(
     for h in cse_dropped {
         func.named_expressions.shift_remove(&h);
     }
-    // Neutralize deduplicated read-only `Load` handles so `collect_live_expressions` and
-    // `compact_live_expressions_and_emits` drop both the duplicate `Load` and its dead pointer
-    // chain cleanly from `Statement::Emit` and the expression arena.
-    for h in readonly_loads_dropped {
+    // Neutralize deduplicated read-only `Load` and pure `CallResult` handles so
+    // `collect_live_expressions` and `compact_live_expressions_and_emits` drop both the duplicate
+    // operations and their dead operand trees cleanly from `Statement::Emit` and the arena.
+    for h in readonly_loads_dropped.into_iter().chain(calls_dropped) {
         func.expressions[h] = Expression::Literal(Literal::Bool(false));
         func.named_expressions.shift_remove(&h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    fn parse_and_validate_wgsl(src: &str) -> naga::Module {
+        let module = naga::front::wgsl::parse_str(src).expect("WGSL parse must succeed");
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .expect("input WGSL must validate");
+        module
+    }
+
+    fn emit_validated_wgsl(module: &naga::Module) -> String {
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(module)
+            .expect("optimized Naga module must validate");
+        let wgsl = naga::back::wgsl::write_string(
+            module,
+            &info,
+            naga::back::wgsl::WriterFlags::empty(),
+        )
+        .expect("WGSL write must succeed");
+        let reparsed = naga::front::wgsl::parse_str(&wgsl).expect("round-trip WGSL must parse");
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&reparsed)
+            .expect("round-trip WGSL must validate");
+        wgsl
+    }
+
+    #[test]
+    fn cse_multi_arg_pure_helpers_when_allowlisted_in_context() {
+        let src = r#"
+@group(0) @binding(0) var<storage, read> src_buf: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst_buf: array<u32>;
+
+fn pg6_perm_b32(a: u32, b: u32, sel: u32) -> u32 {
+    return (a & sel) | (b & ~sel);
+}
+
+fn pg6_pack_half_pair(v: vec2<f32>) -> u32 {
+    return pack2x16float(v);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let a = src_buf[i];
+    let b = src_buf[i + 1u];
+    let s = src_buf[i + 2u];
+    let p0 = pg6_perm_b32(a, b, s);
+    let p1 = pg6_perm_b32(a, b, s);
+    let vf = vec2<f32>(bitcast<f32>(p0), bitcast<f32>(p1));
+    let h0 = pg6_pack_half_pair(vf);
+    let h1 = pg6_pack_half_pair(vf);
+    var branch_out: u32 = 0u;
+    if (a > 0u) {
+        branch_out = pg6_perm_b32(a, b, s + 1u);
+    } else {
+        branch_out = pg6_perm_b32(a, b, s + 1u);
+    }
+    dst_buf[i] = p0 + p1 + h0 + h1 + branch_out;
+}
+"#;
+        let mut module = parse_and_validate_wgsl(src);
+        let func_ret_types: Vec<Option<Handle<Type>>> = module
+            .functions
+            .iter()
+            .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
+            .collect();
+        let pure_helpers: Vec<bool> = module
+            .functions
+            .iter()
+            .map(|(_, f)| {
+                matches!(
+                    f.name.as_deref(),
+                    Some("pg6_perm_b32" | "pg6_pack_half_pair")
+                )
+            })
+            .collect();
+        let no_barriers = vec![false; module.functions.len()];
+        let ctx = ModuleContext {
+            types: &module.types,
+            constants: &module.constants,
+            overrides: &module.overrides,
+            global_variables: &module.global_variables,
+            func_ret_types: &func_ret_types,
+            pure_const_helpers: &pure_helpers,
+            func_has_barrier_or_uniform_op: &no_barriers,
+            u32_ty: None,
+            f32_ty: None,
+        };
+        let mut stats = IrOptStats::default();
+        eliminate_common_subexpressions(&ctx, &mut module.entry_points[0].function, &mut stats);
+        super::super::compact::compact_live_expressions_and_emits(
+            &mut module.entry_points[0].function,
+            &mut stats,
+        );
+        assert!(stats.cse_eliminated >= 2, "stats: {stats:?}");
+        let wgsl = emit_validated_wgsl(&module);
+        // 1 outer pg6_perm_b32 (p1 eliminated) + 2 sibling branch calls (NOT CSE'd across if/else) = 3 calls + 1 fn decl = 4 occurrences
+        // (Naga's WGSL writer may suffix identifiers ending in digits, e.g. `pg6_perm_b32_`).
+        assert_eq!(
+            wgsl.matches("pg6_perm_b32").count(),
+            4,
+            "expected 1 decl + 1 outer + 2 sibling branch calls:\n{wgsl}"
+        );
+        // 1 pg6_pack_half_pair call (h1 eliminated) + 1 fn decl = 2 occurrences
+        assert_eq!(
+            wgsl.matches("pg6_pack_half_pair(").count(),
+            2,
+            "expected 1 decl + 1 call for pg6_pack_half_pair:\n{wgsl}"
+        );
     }
 }

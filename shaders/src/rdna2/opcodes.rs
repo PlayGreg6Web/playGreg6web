@@ -1006,6 +1006,7 @@ pub(super) fn ds_mnemonic(op: u8) -> String {
         0x0D => "ds_write_b32",
         0x0E => "ds_write2_b32",
         0x0F => "ds_write2st64_b32",
+        0x10 => "ds_cmpst_b32",
         0x14 => "ds_nop",
         0x15 => "ds_add_f32",
         0x1E => "ds_write_b8",

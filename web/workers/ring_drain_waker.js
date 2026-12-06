@@ -17,6 +17,9 @@
 // UMD: classic workers (importScripts -> globalThis.PlayGta6RingDrainWaker) and Node CommonJS.
 (function initPlayGta6RingDrainWaker(root) {
   const NOTIFY_SEQ = 7;
+  // padding[1] (byte offset 36); word 8 (padding[0], offset 32) is reserved for DEVICE_RECOVERY_GEN (#3147).
+  const WAKER_FLAGS_IDX = 9;
+  const WAKER_ARMED_BIT = 1 << 0;
   const DEFAULT_WATCHDOG_MS = 250;
 
   function ringHeader(ring) {
@@ -24,6 +27,35 @@
     if (!(hdr instanceof Int32Array) || hdr.length <= NOTIFY_SEQ) return null;
     if (typeof SharedArrayBuffer === 'undefined' || !(hdr.buffer instanceof SharedArrayBuffer)) return null;
     return hdr;
+  }
+
+  function setWakerArmed(hdr) {
+    if (!hdr || hdr.length <= WAKER_FLAGS_IDX || typeof Atomics === 'undefined') return;
+    try {
+      Atomics.or(hdr, WAKER_FLAGS_IDX, WAKER_ARMED_BIT);
+    } catch (_) {
+      // Ignore invalid/detached header views.
+    }
+  }
+
+  function clearWakerArmed(hdr) {
+    if (!hdr || hdr.length <= WAKER_FLAGS_IDX || typeof Atomics === 'undefined') return;
+    try {
+      Atomics.and(hdr, WAKER_FLAGS_IDX, ~WAKER_ARMED_BIT);
+    } catch (_) {
+      // Ignore invalid/detached header views.
+    }
+  }
+
+  function isWakerArmed(ring) {
+    const hdr = ring && (ring.headerI32 || ring.headerU32);
+    if (!hdr || hdr.length <= WAKER_FLAGS_IDX) return false;
+    if (typeof Atomics === 'undefined' || typeof Atomics.load !== 'function') return false;
+    try {
+      return (Atomics.load(hdr, WAKER_FLAGS_IDX) & WAKER_ARMED_BIT) !== 0;
+    } catch (_) {
+      return false;
+    }
   }
 
   function ringUsed(ring) {
@@ -49,61 +81,114 @@
       this._waiting = false;
       this._stopped = false;
       this._onWake = (value) => this._wake(value);
+      this._onWakeError = () => {
+        this._waiting = false;
+        clearWakerArmed(this._hdr);
+      };
       this.stats = { wakes: 0, drains: 0, watchdogDrains: 0 };
+    }
+
+    get isArmed() {
+      return this._waiting && !this._stopped && isWakerArmed(this._ring);
+    }
+
+    /** Alias for `arm()` to start the Atomics.waitAsync loop on the processor's current ring. */
+    start() {
+      return this.arm();
     }
 
     /** Starts (or moves) the wait onto the processor's current ring; O(1) when already waiting on it. */
     arm() {
       const ring = this.processor && this.processor.ring;
-      if (this._stopped || !ring || (ring === this._ring && this._waiting)) return false;
+      if (this._stopped || !ring || ring.isShutdown || (ring === this._ring && this._waiting)) return false;
       const hdr = ringHeader(ring);
-      if (!hdr || typeof Atomics.waitAsync !== 'function') return false;
+      if (!hdr || typeof Atomics === 'undefined' || typeof Atomics.waitAsync !== 'function') {
+        if (this._hdr && this._hdr !== hdr) clearWakerArmed(this._hdr);
+        return false;
+      }
+      if (this._hdr && this._hdr !== hdr) {
+        clearWakerArmed(this._hdr);
+      }
       this._ring = ring;
       this._hdr = hdr;
-      if (!this._waiting) this._wait();
+      if (!this._waiting) {
+        return this._wait();
+      }
       return true;
     }
 
     stop() {
       this._stopped = true;
+      this._waiting = false;
+      const hdr = this._hdr;
+      clearWakerArmed(hdr);
+      if (hdr && typeof Atomics !== 'undefined' && typeof Atomics.notify === 'function') {
+        try {
+          Atomics.notify(hdr, NOTIFY_SEQ, 1);
+        } catch (_) {
+          // Ignore detached/invalid header views.
+        }
+      }
     }
 
-    _wait() {
+    _wait(expectedSeq) {
       const hdr = this._hdr;
+      const seq = expectedSeq !== undefined ? expectedSeq : Atomics.load(hdr, NOTIFY_SEQ);
       let res;
       try {
-        res = Atomics.waitAsync(hdr, NOTIFY_SEQ, Atomics.load(hdr, NOTIFY_SEQ), this.watchdogMs);
+        res = Atomics.waitAsync(hdr, NOTIFY_SEQ, seq, this.watchdogMs);
       } catch (_) {
         this._waiting = false;
-        return;
+        clearWakerArmed(hdr);
+        return false;
       }
       this._waiting = true;
-      if (res.async) res.value.then(this._onWake);
-      else Promise.resolve(res.value).then(this._onWake);
+      // Publish WAKER_ARMED_BIT after waitAsync registers on NOTIFY_SEQ so any producer that
+      // observes the bit after its Atomics.add/notify is guaranteed to wake this wait (or caused
+      // waitAsync to resolve immediately with 'not-equal').
+      setWakerArmed(hdr);
+      if (res && res.async) res.value.then(this._onWake, this._onWakeError);
+      else Promise.resolve(res ? res.value : 'not-equal').then(this._onWake, this._onWakeError);
+      return true;
     }
 
     // `_waiting` stays true through the drain, so a drain-ring re-arm from inside it is a no-op.
     _wake(value) {
       const processor = this.processor;
       const ring = this._ring;
-      if (this._stopped || !processor || processor._destroyed || ring !== processor.ring || ring.isShutdown) {
+      const hdr = this._hdr;
+      if (this._stopped || !processor || processor._destroyed || !ring || ring !== processor.ring || ring.isShutdown) {
         this._waiting = false;
-        if (!this._stopped && processor && !processor._destroyed) this.arm();
+        clearWakerArmed(hdr);
+        if (!this._stopped && processor && !processor._destroyed && processor.ring && processor.ring !== ring) {
+          this.arm();
+        }
         return;
       }
       this.stats.wakes += 1;
+      let seqBeforeDrain;
       const slicer = processor._drainSlicer;
-      if (!(slicer && slicer.pending) && ringUsed(ring) > 0) {
-        this.stats.drains += 1;
-        if (value === 'timed-out') this.stats.watchdogDrains += 1;
-        try {
-          this._drain();
-        } catch (_) {
-          // The drain path reports its own errors.
+      if (!(slicer && slicer.pending)) {
+        // Snapshot NOTIFY_SEQ before checking ringUsed/draining so any write arriving after drain
+        // checks emptiness (and skipping postMessage because WAKER_ARMED_BIT is set) causes the
+        // next _wait(seqBeforeDrain) to return 'not-equal' immediately instead of sleeping.
+        seqBeforeDrain = Atomics.load(hdr, NOTIFY_SEQ);
+        if (ringUsed(ring) > 0) {
+          this.stats.drains += 1;
+          if (value === 'timed-out') this.stats.watchdogDrains += 1;
+          try {
+            this._drain();
+          } catch (_) {
+            // The drain path reports its own errors.
+          }
         }
       }
-      if (!this._stopped && !processor._destroyed && ring === processor.ring) this._wait();
-      else this._waiting = false;
+      if (!this._stopped && !processor._destroyed && ring === processor.ring && !ring.isShutdown) {
+        this._wait(seqBeforeDrain);
+      } else {
+        this._waiting = false;
+        clearWakerArmed(hdr);
+      }
     }
   }
 
@@ -120,7 +205,14 @@
     return waker;
   }
 
-  const api = { RingDrainWaker, armFor, DEFAULT_WATCHDOG_MS };
+  const api = {
+    RingDrainWaker,
+    armFor,
+    isWakerArmed,
+    DEFAULT_WATCHDOG_MS,
+    WAKER_FLAGS_IDX,
+    WAKER_ARMED_BIT,
+  };
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;

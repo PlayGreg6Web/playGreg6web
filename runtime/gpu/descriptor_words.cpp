@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstring>
 
+#include "gpu/rt_tlas_descriptor.h"
 #include "gpu/state_bridge.h"
 
 namespace playgta6::gpu::bridge {
@@ -180,6 +181,14 @@ WordsStatus view_words(const StateBridgeDevice& device, const d3d::ViewDescripto
         return WordsStatus::Null;
     default:
         return WordsStatus::UnsupportedView;
+    }
+    if (v.kind == d3d::DescriptorKind::Srv &&
+        v.dimension == rt_tlas_descriptor::kViewDimensionRaytracingAccelerationStructure) {
+        if (v.first_element_or_address == 0 ||
+            !rt_tlas_descriptor::encode_tlas_bvh_words(v.first_element_or_address, out)) {
+            return WordsStatus::Null;
+        }
+        return WordsStatus::Ok;
     }
     if (v.resource_id == 0) {
         return WordsStatus::Null;

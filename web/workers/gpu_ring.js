@@ -89,15 +89,19 @@
   }
 
   // 32-bit word indices within the 64-byte header (offsets 0..64).
+  // Word 8 (offset 32) maps to `GpuRingHeader::padding[0]` in `runtime/gpu/gpu_ring.h`
+  // (zero-initialized by v1 header init; lock-free C++ #3141 read hook:
+  // `reinterpret_cast<const std::atomic<uint32_t>*>(&header->padding[0])->load(std::memory_order_acquire)`).
   const HEADER_INDEX = Object.freeze({
-    MAGIC: 0,           // offset 0
-    VERSION: 1,         // offset 4
-    CAPACITY_BYTES: 2,  // offset 8
-    RESERVED0: 3,       // offset 12
-    WRITE_POS: 4,       // offset 16 (monotonic u32 byte counter)
-    READ_POS: 5,        // offset 20 (monotonic u32 byte counter)
-    DROPPED_PACKETS: 6, // offset 24
-    NOTIFY_SEQ: 7,      // offset 28
+    MAGIC: 0,               // offset 0
+    VERSION: 1,             // offset 4
+    CAPACITY_BYTES: 2,      // offset 8
+    RESERVED0: 3,           // offset 12
+    WRITE_POS: 4,           // offset 16 (monotonic u32 byte counter)
+    READ_POS: 5,            // offset 20 (monotonic u32 byte counter)
+    DROPPED_PACKETS: 6,     // offset 24
+    NOTIFY_SEQ: 7,          // offset 28
+    DEVICE_RECOVERY_GEN: 8, // offset 32 (monotonic u32 incremented on successful WebGPU device recovery)
   });
 
   function isPowerOfTwo(value) {
@@ -666,6 +670,29 @@
 
     get notifySeq() {
       return Atomics.load(this._headerU32, HEADER_INDEX.NOTIFY_SEQ);
+    }
+
+    /**
+     * Monotonic u32 generation published by the WebGPU worker into `GpuRingHeader::padding[0]`
+     * (byte offset 32) after each successful device-loss recovery (#3141).
+     */
+    get deviceRecoveryGeneration() {
+      return Atomics.load(this._headerU32, HEADER_INDEX.DEVICE_RECOVERY_GEN);
+    }
+
+    setDeviceRecoveryGeneration(generation) {
+      const next = generation >>> 0;
+      if (this._headerU32) {
+        Atomics.store(this._headerU32, HEADER_INDEX.DEVICE_RECOVERY_GEN, next);
+      }
+      return next;
+    }
+
+    bumpDeviceRecoveryGeneration() {
+      if (!this._headerU32) {
+        return 0;
+      }
+      return (Atomics.add(this._headerU32, HEADER_INDEX.DEVICE_RECOVERY_GEN, 1) + 1) >>> 0;
     }
 
     get isShutdown() {

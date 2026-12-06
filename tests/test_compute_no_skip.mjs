@@ -404,3 +404,29 @@ test('computeNoSkip: a sync compute build never loses a queued render pipeline w
   assert.equal(processor.validationErrorCount, 0, processor.lastValidationError);
   assert.equal(handler.telemetry.asyncPipelineFailures, 0);
 });
+
+test('computeNoSkip: caps synchronous compile at _computeNoSkipMaxWgslBytes (default 32 KiB) to avoid GPU stalls', () => {
+  const gpu = createMockGpu();
+  const { processor, handler } = makeProcessor(gpu);
+  processor._computeNoSkip = true;
+  const bigWgsl = `${CS_GROUP0_WGSL}\n// ${'x'.repeat(40000)}`;
+  const setup = new Stream()
+    .shader(3, 2, CS_GROUP0_WGSL)
+    .shader(4, 2, bigWgsl)
+    .computePipeline2(30, 3, 0)
+    .computePipeline2(31, 4, 0)
+    .bytes();
+  processor.executeCommandBuffer(setup);
+
+  // Oversized (> 32 KiB) compute pipeline stays async and skips instead of stalling Dawn synchronously.
+  processor.executeCommandBuffer(dispatchFrame(31));
+  assert.equal(syncComputeCreates(gpu).length, 0, 'oversized shader must not compile synchronously');
+  assert.equal(opsOf(gpu, 'dispatchWorkgroups').length, 0);
+  assert.equal(handler.telemetry.pendingAsyncPipelineSkips, 1);
+
+  // Small (<= 32 KiB) compute pipeline compiles synchronously and dispatches on the same frame.
+  processor.executeCommandBuffer(dispatchFrame(30));
+  assert.equal(syncComputeCreates(gpu).length, 1, 'small shader compiles synchronously');
+  assert.equal(opsOf(gpu, 'dispatchWorkgroups').length, 1);
+  assert.equal(handler.telemetry.pendingAsyncPipelineSkips, 1);
+});

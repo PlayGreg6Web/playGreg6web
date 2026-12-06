@@ -22,9 +22,12 @@
 
   /** Tight bounds for coalescing queued demand waiters into one HTTP 206 Range fetch. */
   const DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES = 1024 * 1024; // 1 MiB
+  const HIGH_BACKLOG_COALESCE_MAX_SPAN_BYTES = 2 * 1024 * 1024; // 2 MiB when >= 32 waiters queued
   const DEFAULT_DEMAND_COALESCE_MAX_ENTRIES = 16;
-  const DEFAULT_DEMAND_COALESCE_SCAN_LIMIT = 64;
+  const DEFAULT_DEMAND_COALESCE_SCAN_LIMIT = 256;
   const DEFAULT_MAX_COALESCE_GAP_BYTES = 64 * 1024; // 64 KiB
+  const HIGH_BACKLOG_COALESCE_GAP_BYTES = 256 * 1024; // 256 KiB when >= 32 waiters queued
+  const HIGH_BACKLOG_WAITERS_THRESHOLD = 32;
 
   /**
    * Scan up to `scanLimit` same-band waiters in `pack._rangeFetchWaiters` (`ahead === leadAhead`)
@@ -44,7 +47,10 @@
       return null;
     }
 
-    let maxSpan = DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES;
+    const highBacklog = waiters.length >= HIGH_BACKLOG_WAITERS_THRESHOLD;
+    let maxSpan = highBacklog
+      ? HIGH_BACKLOG_COALESCE_MAX_SPAN_BYTES
+      : DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES;
     if (
       typeof pack._prefetchMaxSpanBytes === 'number' &&
       pack._prefetchMaxSpanBytes > 0 &&
@@ -63,7 +69,7 @@
       return null;
     }
 
-    let maxGap = DEFAULT_MAX_COALESCE_GAP_BYTES;
+    let maxGap = highBacklog ? HIGH_BACKLOG_COALESCE_GAP_BYTES : DEFAULT_MAX_COALESCE_GAP_BYTES;
     if (
       typeof pack._prefetchMaxGapBytes === 'number' &&
       pack._prefetchMaxGapBytes >= 0 &&
@@ -91,7 +97,7 @@
       const w = waiters[i];
       if (!w) continue;
       if (targetAhead) {
-        if (w.ahead !== true) break;
+        if (w.ahead !== true) continue;
       } else if (w.ahead === true) {
         continue;
       }
@@ -294,11 +300,57 @@
     return { leadChunk, delivered };
   }
 
-  const DEFAULT_MAX_CONSECUTIVE_AHEAD_FETCHES = 4;
+  const DEFAULT_MAX_CONSECUTIVE_AHEAD_FETCHES = 2;
+  const SMALL_RANGE_FETCH_BYTES = 32 * 1024;
+
+  function isLargeRangeFetchWaiter(waiter) {
+    const len = waiter && waiter.demand && waiter.demand.length;
+    return typeof len === 'number' && Number.isFinite(len) && len > SMALL_RANGE_FETCH_BYTES;
+  }
+
+  /**
+   * Tier rank within a single band (`ahead` or non-`ahead`):
+   *   0 = demandPromoted + small (<= 32 KiB) — critical VisBuffer/lighting/tonemap/composite/HUD
+   *   1 = demandPromoted + large (> 32 KiB)
+   *   2 = non-demanded + small (<= 32 KiB)
+   *   3 = non-demanded + large (> 32 KiB)
+   * Preserves FIFO order within each tier (keeping existing coalescing & test order intact).
+   */
+  function getWaiterBandRank(waiter) {
+    const demanded = Boolean(waiter && waiter.demandPromoted === true);
+    const large = isLargeRangeFetchWaiter(waiter);
+    if (demanded) return large ? 1 : 0;
+    return large ? 3 : 2;
+  }
+
+  function pickBestInBand(waiters, wantAhead) {
+    let bestIdx = -1;
+    let bestRank = 99;
+    for (let i = 0; i < waiters.length; i += 1) {
+      const cand = waiters[i];
+      if (!cand || cand.settled || cand.priority === true) continue;
+      const isAhead = cand.ahead === true;
+      if (isAhead !== wantAhead) {
+        if (wantAhead && !isAhead) break;
+        continue;
+      }
+      const rank = getWaiterBandRank(cand);
+      if (rank < bestRank) {
+        bestIdx = i;
+        bestRank = rank;
+        if (rank === 0) break;
+      }
+    }
+    return bestIdx;
+  }
 
   function pickNextRangeFetchWaiter(pack) {
     const waiters = pack && pack._rangeFetchWaiters;
     if (!Array.isArray(waiters) || waiters.length === 0) return null;
+    while (waiters.length > 0 && (!waiters[0] || waiters[0].settled === true)) {
+      waiters.shift();
+    }
+    if (waiters.length === 0) return null;
     const head = waiters[0];
     if (head && head.priority === true) {
       return waiters.shift();
@@ -310,18 +362,24 @@
     if (head && head.ahead === true) {
       const consecutive = pack._consecutiveAheadFetches || 0;
       if (consecutive >= maxAhead) {
-        for (let i = 1; i < waiters.length; i += 1) {
-          const cand = waiters[i];
-          if (cand && cand.ahead !== true && cand.priority !== true && !cand.settled) {
-            pack._consecutiveAheadFetches = 0;
-            return waiters.splice(i, 1)[0];
-          }
+        const computeIdx = pickBestInBand(waiters, false);
+        if (computeIdx !== -1) {
+          pack._consecutiveAheadFetches = 0;
+          return waiters.splice(computeIdx, 1)[0];
         }
       }
       pack._consecutiveAheadFetches = consecutive + 1;
+      const aheadIdx = pickBestInBand(waiters, true);
+      if (aheadIdx > 0) {
+        return waiters.splice(aheadIdx, 1)[0];
+      }
       return waiters.shift();
     }
     pack._consecutiveAheadFetches = 0;
+    const computeIdx = pickBestInBand(waiters, false);
+    if (computeIdx > 0) {
+      return waiters.splice(computeIdx, 1)[0];
+    }
     return waiters.shift();
   }
 
@@ -332,7 +390,16 @@
     for (let i = 0; i < waiters.length; i += 1) {
       const w = waiters[i];
       if (w && !w.settled && w.demand && w.demand.key === key) {
-        if (w.ahead === true || w.priority === true) return false;
+        if (w.priority === true) return false;
+        if (w.ahead === true) {
+          if (w.demandPromoted === true) {
+            w.demandHits = (w.demandHits || 1) + 1;
+            return false;
+          }
+          w.demandPromoted = true;
+          w.demandHits = 1;
+          return true;
+        }
         targetIdx = i;
         break;
       }
@@ -340,6 +407,8 @@
     if (targetIdx === -1) return false;
     const [waiter] = waiters.splice(targetIdx, 1);
     waiter.ahead = true;
+    waiter.demandPromoted = true;
+    waiter.demandHits = (waiter.demandHits || 0) + 1;
     let insertIdx = 0;
     while (
       insertIdx < waiters.length &&

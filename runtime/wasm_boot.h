@@ -108,6 +108,10 @@ struct WasmBootConfig {
     // Optional HTTPFS path for user-supplied BCPack texture tables (default: "/data/bcpack.pg6bcpak";
     // empty string disables probing). Overridden by `bcpack_tables` in boot-options.json. Kept trailing.
     std::string bcpack_tables_path = kDefaultWasmBcpackTablesPath;
+    // Optional explicit override for guest::BootConfig::present_pacing (-1: keep BootConfig /
+    // boot-options.json default, which is false under __EMSCRIPTEN__ and true natively; 0: force
+    // off; 1: force on, e.g. via --present-pacing=1). Kept trailing for ABI safety.
+    int8_t present_pacing_override = -1;
 };
 
 struct WasmBootResult {

@@ -16,6 +16,19 @@ use super::super::unresolved_reason::{UnresolvedReason, classify_unresolved_desc
 use super::origin_analysis_lane::{LaneAuxState, WritelaneSpillMap};
 use super::origin_step_helpers::record_matching_desc_word_defs;
 
+fn is_non_vb_synthesized_root_vsharp(
+    origins: &[SgprOrigin; TRACKED_SGPR_COUNT],
+    rsrc_sgpr: u8,
+) -> bool {
+    let idx = usize::from(rsrc_sgpr);
+    is_synthesized_root_vsharp(origins, rsrc_sgpr)
+        && !(0..4).any(|w| {
+            idx.checked_add(w)
+                .and_then(|i| origins.get(i))
+                .is_some_and(|o| matches!(o, SgprOrigin::VbDesc { .. }))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_vmem(
     shader_bytes: &[u8],
@@ -827,9 +840,9 @@ pub(super) fn step_vmem(
                     SgprOrigin::IndexedCbvPtr {
                         cbv: CbvRefSource::RootDescriptor { user_sgpr },
                         ..
-                    } if (stage != ShaderStage::Vertex || !*idxen)
+                    } if !col.out.vertex_fetch_vb_slots.contains_key(&inst_idx)
                         && rsrc_sgpr_opt.is_some_and(|rsrc_sgpr| {
-                            is_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
+                            is_non_vb_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
                         }) =>
                     {
                         col.out.inst_storage_buf_keys.insert(
@@ -877,9 +890,9 @@ pub(super) fn step_vmem(
                         }
                     }
                     SgprOrigin::UserTable { user_sgpr, .. }
-                        if (stage != ShaderStage::Vertex || !*idxen)
+                        if !col.out.vertex_fetch_vb_slots.contains_key(&inst_idx)
                             && rsrc_sgpr_opt.is_some_and(|rsrc_sgpr| {
-                                is_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
+                                is_non_vb_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
                             }) =>
                     {
                         col.out.inst_storage_buf_keys.insert(
@@ -1051,8 +1064,8 @@ pub(super) fn step_vmem(
                         def_inst_idx,
                         select_inst_idx,
                         id,
-                    } if stage != ShaderStage::Vertex
-                        && mtbuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store) =>
+                    } if mtbuf_storage_op(*op)
+                        .is_some_and(|b| !b.is_store() || stage != ShaderStage::Vertex) =>
                     {
                         if let Some(ch) = cbv2_pool.heap_choice(id) {
                             let choice_id = col.alloc_c5_choice(select_inst_idx, def_inst_idx);
@@ -1064,16 +1077,19 @@ pub(super) fn step_vmem(
                                 inst_idx,
                                 StorageDispatch::TwoWayChoice { choice_id, keys },
                             );
+                            if stage == ShaderStage::Vertex {
+                                col.out.vertex_storage_buf_insts.insert(inst_idx);
+                            }
                         }
                     }
                     SgprOrigin::TableDescChoice {
                         user_sgpr,
                         offsets,
                         def_insts,
-                    } if stage != ShaderStage::Vertex
-                        && offsets[0] % 32 == 0
+                    } if offsets[0] % 32 == 0
                         && offsets[1] % 32 == 0
-                        && mtbuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store) =>
+                        && mtbuf_storage_op(*op)
+                            .is_some_and(|b| !b.is_store() || stage != ShaderStage::Vertex) =>
                     {
                         let choice_id = col.alloc_two_way_choice(user_sgpr, offsets, def_insts);
                         let keys = [
@@ -1090,6 +1106,9 @@ pub(super) fn step_vmem(
                             inst_idx,
                             StorageDispatch::TwoWayChoice { choice_id, keys },
                         );
+                        if stage == ShaderStage::Vertex {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
                     }
                     SgprOrigin::TableDescChoice { def_insts, .. } => {
                         col.raw_descriptor_defs.insert(def_insts[0]);
@@ -1132,8 +1151,8 @@ pub(super) fn step_vmem(
                         max_elems,
                         shift,
                         idx_shifted_by_2: false,
-                    } if stage != ShaderStage::Vertex
-                        && mtbuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store)
+                    } if mtbuf_storage_op(*op)
+                        .is_some_and(|b| !b.is_store() || stage != ShaderStage::Vertex)
                         && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems)
                         && shift < 32 =>
                     {
@@ -1158,6 +1177,9 @@ pub(super) fn step_vmem(
                             inst_idx,
                             StorageDispatch::BoundedIndexed { choice_id, keys },
                         );
+                        if stage == ShaderStage::Vertex {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
                     }
                     SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                         col.direct_descriptor_defs.insert(def_inst_idx);
@@ -1195,9 +1217,9 @@ pub(super) fn step_vmem(
                     SgprOrigin::IndexedCbvPtr {
                         cbv: CbvRefSource::RootDescriptor { user_sgpr },
                         ..
-                    } if (stage != ShaderStage::Vertex || !*idxen)
+                    } if !col.out.vertex_fetch_vb_slots.contains_key(&inst_idx)
                         && rsrc_sgpr_opt.is_some_and(|rsrc_sgpr| {
-                            is_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
+                            is_non_vb_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
                         }) =>
                     {
                         col.out.inst_storage_buf_keys.insert(
@@ -1243,9 +1265,9 @@ pub(super) fn step_vmem(
                         }
                     }
                     SgprOrigin::UserTable { user_sgpr, .. }
-                        if (stage != ShaderStage::Vertex || !*idxen)
+                        if !col.out.vertex_fetch_vb_slots.contains_key(&inst_idx)
                             && rsrc_sgpr_opt.is_some_and(|rsrc_sgpr| {
-                                is_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
+                                is_non_vb_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
                             }) =>
                     {
                         col.out.inst_storage_buf_keys.insert(
