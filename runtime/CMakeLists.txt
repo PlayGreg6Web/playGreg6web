@@ -82,6 +82,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
+    gpu/uav_clear_bridge.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
     gpu/d3d12_guest_objects.cpp
@@ -841,6 +842,10 @@ else()
     add_executable(test_gpu_copy_ropack_ring ../tests/test_gpu_copy_ropack_ring.cpp)
     target_link_libraries(test_gpu_copy_ropack_ring PRIVATE playgta6_core)
     add_test(NAME playgta6_gpu_copy_ropack_ring_tests COMMAND test_gpu_copy_ropack_ring)
+
+    add_executable(test_uav_clear_and_indirect_mesh ../tests/test_uav_clear_and_indirect_mesh.cpp)
+    target_link_libraries(test_uav_clear_and_indirect_mesh PRIVATE playgta6_core)
+    add_test(NAME playgta6_uav_clear_and_indirect_mesh_tests COMMAND test_uav_clear_and_indirect_mesh)
 
     add_executable(test_bcpack ../tests/test_bcpack.cpp)
     target_link_libraries(test_bcpack PRIVATE playgta6_core)

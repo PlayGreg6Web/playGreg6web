@@ -2945,10 +2945,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
                                  : IndirectSkipReason::SigOtherArg);
                 return;
             }
-            if (e.constant_count >= bridge::kMaxIndirectRootConstants || e.kind == bridge::IndirectKind::DispatchMesh) {
-                const bool mesh = e.kind == bridge::IndirectKind::DispatchMesh;
-                skip(mesh ? xbox::Counter::IndirectMeshSkipped : xbox::Counter::IndirectSkipped,
-                     mesh ? IndirectSkipReason::SigMeshConstants : IndirectSkipReason::SigTooManyConstants);
+            if (e.constant_count >= bridge::kMaxIndirectRootConstants) {
+                skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigTooManyConstants);
                 return;
             }
             e.constants[e.constant_count++] = {arg.root_parameter, arg.dest_word, arg.num_words, work_word};

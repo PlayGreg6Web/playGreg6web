@@ -509,6 +509,9 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
                     ++it;
                 }
             }
+            if (uav_clear_) {
+                uav_clear_->retire(gone, &stale);
+            }
         }
         for (const uint32_t id : stale) {
             defer_destroy_resource(id);
@@ -9629,8 +9632,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         return false;
     };
     const bool constants = e.constant_count != 0;
-    if (constants && (e.constant_count > kMaxIndirectRootConstants || e.kind == IndirectKind::DispatchMesh)) {
-        return skip(IndirectSkipReason::BridgeBadConstants);  // mesh dispatches keep their single-argument form
+    if (constants && e.constant_count > kMaxIndirectRootConstants) {
+        return skip(IndirectSkipReason::BridgeBadConstants);
     }
     for (uint32_t j = 0; j < e.constant_count && j < kMaxIndirectRootConstants; ++j) {
         const IndirectRootConstant& c = e.constants[j];
@@ -9693,21 +9696,22 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                                      : 0u;
     emit_indirect_clamp(e, count, &ring, &base, rect_list_expand, split_slots);
     if (e.kind == IndirectKind::DispatchMesh) {
-        // Per command: the mesh stage as compute (dispatch record), then the draw over its output.
-        for (uint32_t i = 0; i < count; ++i) {
+        auto& overrides = root_override_[static_cast<uint32_t>(d3d::BindPoint::Graphics) & 1u];
+        const uint32_t first_slot = constants ? 4u * indirect_constants_first_slot_word(e.constant_count) : 0u;
+        bool ok = true;
+        for (uint32_t i = 0; i < count && ok; ++i) {
+            if (constants) {
+                for (uint32_t j = 0; j < e.constant_count; ++j)
+                    overrides[e.constants[j].root_parameter] = {constants_chunk + first_slot + (i * e.constant_count + j) * 256u, true};
+            }
             const uint64_t at = uint64_t{base} + uint64_t{i} * out_record;
-            if (!prepare_mesh_stage()) {
-                ++stats_.mesh_skipped;
-                return skip(IndirectSkipReason::BridgeMeshPrepareFailed);
-            }
-            encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at);
-            if (!prepare_mesh_draw()) {
-                ++stats_.mesh_skipped;
-                return skip(IndirectSkipReason::BridgeMeshPrepareFailed);
-            }
-            encoder_.indirect(GpuOpcode::DrawIndirect, ring, at + 12u);
-            ++stats_.mesh_dispatches;
+            ok = prepare_mesh_stage();
+            if (ok) { encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at); ok = prepare_mesh_draw(); }
+            if (ok) { encoder_.indirect(GpuOpcode::DrawIndirect, ring, at + 12u); ++stats_.mesh_dispatches; }
         }
+        if (constants) { for (uint32_t j = 0; j < e.constant_count; ++j) overrides[e.constants[j].root_parameter] = {}; }
+        if (!ok) { ++stats_.mesh_skipped; return skip(IndirectSkipReason::BridgeMeshPrepareFailed); }
+        if (constants) { ++stats_.indirect_constant_executions; stats_.indirect_constant_commands += count; }
         stats_.indirect_commands += count;
         ++stats_.indirect_executions;
         return true;

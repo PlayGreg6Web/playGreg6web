@@ -3857,10 +3857,35 @@ void CommandList::ResolveSubresource(com::CallContext& ctx) {
     device_->note_unsupported_copy("ResolveSubresource: unsupported resolve configuration (safe fallback)");
 }
 
-void CommandList::ClearUnorderedAccessView(com::CallContext&) {
-    if (usable()) {
-        device_->note_unsupported_copy("ClearUnorderedAccessView: no UAV clear packet (skipped)");
+void CommandList::ClearUnorderedAccessView(com::CallContext& ctx) {
+    if (!usable()) {
+        return;
     }
+    Resource* res = resource(InterfaceArg<IResourceHost>::resolve(ctx.int_arg(3)));
+    uint32_t vals[4] = {};
+    const uint64_t values_va = ctx.int_arg(4);
+    const uint32_t num_rects = static_cast<uint32_t>(ctx.int_arg(5));
+    if (res == nullptr || values_va == 0 || !com::read_guest(values_va, vals, sizeof(vals))) {
+        device_->note_unsupported_copy("ClearUnorderedAccessView: invalid resource or values (skipped)");
+        return;
+    }
+    if (res->is_buffer() && num_rects == 0) {
+        const auto r = uav_clear::resolve_buffer_clear_range(
+            device_->heaps(), device_->state_bridge().options().slot_source, ctx.int_arg(2), res->id(), res->desc().Width);
+        if (r.bytes != 0 && bridge_.ClearBuffer(res->id(), r.offset, r.bytes, vals, r.stride_words)) {
+            res->mark_gpu_written();
+            pin_unique(aux_of(this), pinned_, res);
+            if (writer_trace::global().enabled()) [[unlikely]] {
+                const uint64_t base = device_->state_bridge().buffer_gpu_va(res->id());
+                writer_trace::Write w;
+                w.resource_id = res->id(); w.offset = r.offset; w.bytes = r.bytes;
+                w.va = base != 0 ? base + r.offset : 0; w.kind = writer_trace::WriteKind::Copy; w.emitted = true;
+                writer_trace::global().note_write(w);
+            }
+            return;
+        }
+    }
+    device_->note_unsupported_copy("ClearUnorderedAccessView: no UAV clear packet (skipped)");
 }
 
 namespace {

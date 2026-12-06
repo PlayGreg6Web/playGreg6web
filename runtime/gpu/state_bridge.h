@@ -66,6 +66,7 @@
 #include "gpu/dyn_heap_bridge.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
+#include "gpu/uav_clear_bridge.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
 #include "gpu/texture_va_lookup.h"
@@ -1268,8 +1269,9 @@ private:
         uint32_t pipeline = 0;
     };
     RoPackCopyPipeline ro_pack_copy_pipeline(CommandEncoder& encoder);
-    uint32_t ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t src_buffer,
-                                uint32_t dst_buffer, CommandEncoder& encoder);
+    uint32_t ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t src_buffer, uint32_t dst_buffer, CommandEncoder& encoder);
+    RoPackCopyPipeline uav_clear_pipeline(CommandEncoder& encoder);
+    uint32_t uav_clear_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t dst_buffer, CommandEncoder& encoder);
     ro_pack::Slice ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
     // Unified runtime-owned group-3 bind group for any non-RT subset of {ro_pack, st_spill}.
     uint32_t runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
@@ -1490,6 +1492,7 @@ private:
     uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
     std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch
+    std::unique_ptr<uav_clear::DeviceState> uav_clear_;  // GPU ClearUnorderedAccessView state (#2419)
     StSpillPipeline st_spill_clear_{};
     std::unordered_map<uint32_t, BoundedGroupEntry, SplitMix32Hash> st_spill_clear_groups_;
     std::deque<std::pair<uint64_t, uint32_t>> st_spill_clear_group_lru_;
@@ -1906,18 +1909,13 @@ public:
         dispatch_written_.clear();
     }
 
-    // G66 read-back: ends the open render pass (pending clears first, as for a copy) and emits a
-    // ReadbackBuffer / ReadbackTexture packet naming `resource_id`. Returns the encoder offset of
-    // the payload (the caller patches its sequence number at execution), or SIZE_MAX when the list
-    // is not writable.
+    // G66 read-back: ends the open render pass (pending clears first) and emits ReadbackBuffer / ReadbackTexture.
     size_t Readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id);
-
-    // Query packets (kGpuOpcodeQuery / kGpuOpcodeResolveQuery). A begin / end goes into the stream where
-    // the recording is (inside an open render pass: the consumer counts the pass's draws); a resolve
-    // (`ends_pass`) ends the pass first like a copy and names its destination buffer `resource_id`.
+    // Query packets (kGpuOpcodeQuery / kGpuOpcodeResolveQuery); `ends_pass` ends any open render pass first.
     void QueryPacket(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id, bool ends_pass);
-    // Emits a GPU-ordered buffer-to-buffer copy using the bridge's compute copy pass (#2419).
+    // GPU-ordered compute copy & UAV buffer clear passes (#2419).
     bool CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_t src_id, uint64_t src_offset, uint64_t bytes);
+    bool ClearBuffer(uint32_t dst_id, uint64_t dst_offset, uint64_t bytes, const uint32_t values[4], uint32_t stride_words = 1);
 
     // Emits a WriteTexture packet into this command list's encoder stream (G49b).
     void WriteTexture(uint32_t texture_id, uint32_t mip_level, uint32_t origin_x, uint32_t origin_y,
