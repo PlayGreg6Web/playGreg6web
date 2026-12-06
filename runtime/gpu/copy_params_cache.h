@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "gpu/cmd_encoder.h"
@@ -68,9 +69,16 @@ public:
     // ring slots through write_buffer_merging (adjacent slots become one WriteBuffer packet), then one
     // SetComputePipeline and a SetBindGroup2 + DispatchCompute per copy. `bind_group(op)` runs in the
     // second phase (it may encode a CreateBindGroup2) and returns the copy's bind group id.
+    // With `ranges` (ro_pack_reuse.h per-copy reuse): the pipeline is set right after the uploads and
+    // every copy is a SetBindGroup2 + DispatchCompute of its own, whose stream range (begin, end) is
+    // stored per op (empty when the op is not emitted), so a submit can leave out any of them.
     template <typename Alloc, typename BindGroupFor>
     void emit_batch(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t params_ring_id,
-                    uint32_t slot_bytes, std::span<const ro_pack::CopyOp> ops, BindGroupFor&& bind_group) {
+                    uint32_t slot_bytes, std::span<const ro_pack::CopyOp> ops, BindGroupFor&& bind_group,
+                    std::vector<std::pair<size_t, size_t>>* ranges = nullptr) {
+        if (ranges != nullptr) {
+            ranges->clear();
+        }
         if (copy_pipeline_id == 0u || params_ring_id == 0u || ops.empty()) {
             return;
         }
@@ -91,14 +99,26 @@ public:
             offsets_.push_back(offset);
         }
         bool pipeline_set = false;
+        if (ranges != nullptr) {
+            encoder.set_compute_pipeline(copy_pipeline_id);
+            pipeline_set = true;
+        }
         uint32_t bound_group = 0u, bound_offset = 0u;
         for (size_t i = 0; i < ops.size(); ++i) {
+            const size_t begin = encoder.size();
+            if (ranges != nullptr) {
+                ranges->emplace_back(begin, begin);
+            }
             if (ops[i].word_len == 0u) {
                 continue;
             }
             const uint32_t group = bind_group(ops[i]);
             if (group == 0u) {
                 continue;
+            }
+            if (ranges != nullptr) {
+                bound_group = 0u;  // every copy binds its own group: each range stands alone
+                ranges->back().first = encoder.size();
             }
             if (!pipeline_set) {
                 encoder.set_compute_pipeline(copy_pipeline_id);
@@ -112,6 +132,9 @@ public:
                 bound_offset = offset;
             }
             encoder.dispatch_compute(ro_pack::copy_dispatch_workgroups(ops[i].word_len), 1u, 1u);
+            if (ranges != nullptr) {
+                ranges->back().second = encoder.size();
+            }
         }
     }
 
