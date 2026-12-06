@@ -400,4 +400,4 @@ DEFAULT_LINK_JOBS = 2
 
 WASM_METRICS_STAMP_FILE_NAME = "wasm-metrics-v1.json"
 
-SIDE_MODULES_FINGERPRINT_VERSION = "playgta6-side-modules-fp-v1"
+SIDE_MODULES_FINGERPRINT_VERSION = "playgta6-side-modules-fp-v2"

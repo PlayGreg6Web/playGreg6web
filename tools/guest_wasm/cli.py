@@ -396,9 +396,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Fast runtime-only relink when --split-modules > 1: reuse existing "
             "guest_part_*.wasm in --out-dir when guest_manifest.json and all side-module "
-            "inputs (shards, program-manifest.json, split flags, toolchain) match, skipping "
-            "cross_exports_nm and side-module linking to relink only runtime.js + runtime.wasm. "
-            "Automatically falls back to the full split-module link on any mismatch or missing file."
+            "inputs (shards, program-manifest.json, split flags, toolchain version) match, "
+            "skipping .ll shard compilation, cross_exports_nm, and side-module linking to "
+            "relink only runtime.js + runtime.wasm. Automatically falls back to the full "
+            "shard compile + split-module link on any mismatch or missing file."
         ),
     )
     parser.add_argument(
