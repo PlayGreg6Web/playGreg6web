@@ -292,11 +292,9 @@
     return n;
   }
 
-  function indexReplayBindGroupDeps(processor, bgId, opcode, view, payloadOffset, payloadBytes) {
-    unlinkReplayBindGroupDeps(processor, bgId);
-    if (payloadBytes < 16) {
-      return;
-    }
+  // Fills replayDepScratch[0..n) with a CreateBindGroup(2) packet's dependency keys; returns n.
+  function collectReplayBindGroupDeps(opcode, view, payloadOffset, payloadBytes) {
+    if (payloadBytes < 16) return 0;
     let n = 0;
     if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP2) {
       const layoutId = readU32Local(view, payloadOffset + 4);
@@ -313,6 +311,12 @@
         n = pushReplayEntryDeps(n, view, payloadOffset + 16, count, 32);
       }
     }
+    return n;
+  }
+
+  function indexReplayBindGroupDeps(processor, bgId, opcode, view, payloadOffset, payloadBytes) {
+    unlinkReplayBindGroupDeps(processor, bgId);
+    const n = collectReplayBindGroupDeps(opcode, view, payloadOffset, payloadBytes);
     if (n === 0) {
       return;
     }
@@ -329,6 +333,17 @@
     for (let i = 0; i < n; i += 1) {
       addReplayBindGroupDepEdge(processor, depList[i], bgId);
     }
+  }
+
+  // Lazy bind-group records (#2419, replay_bind_group_stage.js); without it all records are eager.
+  const EAGER_BG_STAGE = { init(p) { p._replayBgPending = new Map(); }, applyCap() {}, clear() {}, onRecreate() {},
+    stageCreate: () => false, onDestroy: () => false, getStaged: () => undefined, touch: () => false, materialize: () => 0 };
+  let bgStage = EAGER_BG_STAGE; let bgStageResolved = false; // resolved at the first processor init
+  function resolveBgStage() {
+    try {
+      if (!(root && root.PlayGta6ReplayBindGroupStage) && typeof importScripts === 'function') importScripts('./replay_bind_group_stage.js');
+      return (root && root.PlayGta6ReplayBindGroupStage) || (typeof require === 'function' ? require('./replay_bind_group_stage.js') : null) || EAGER_BG_STAGE;
+    } catch (_) { return EAGER_BG_STAGE; }
   }
 
   function removeDeadReplayBindGroupById(processor, bgId) {
@@ -1770,6 +1785,7 @@
     // -------------------------------------------------------------------------
 
     clearReplayLog(processor) {
+      bgStage.clear(processor);
       const rl = getReplayLogMod();
       if (rl) {
         rl.clearReplayLog(processor);
@@ -1816,7 +1832,7 @@
     }
 
     touchReplayBindGroup(processor, id) {
-      if (!processor._resourceReplayEnabled || processor._replayBindGroupKeys.size === 0) {
+      if (!processor._resourceReplayEnabled || bgStage.touch(processor, id) || processor._replayBindGroupKeys.size === 0) {
         return;
       }
       if (processor._replayBindGroupTailId === id) {
@@ -1833,6 +1849,7 @@
     }
 
     hasReplayBindGroup(processor, id) {
+      const staged = bgStage.getStaged(processor, id); if (staged !== undefined) return staged !== null;
       return Boolean(
         processor &&
           processor._replayBindGroupKeys &&
@@ -1842,6 +1859,7 @@
     }
 
     getReplayBindGroupEntry(processor, id) {
+      const staged = bgStage.getStaged(processor, id); if (staged !== undefined) return staged;
       if (!processor || !processor._replayBindGroupKeys || processor._replayBindGroupKeys.size === 0) {
         return null;
       }
@@ -1880,7 +1898,20 @@
       let scanned = 0;
       let requeueBudget = bgKeys.size;
 
-      for (const [candId, candKey] of bgKeys) {
+      // Persistent live iterator (#2419): a fresh `for...of` walks every slot deleted by earlier evictions
+      // until the Map rehashes; a live iterator resumes in oldest-first order and restarts once at the end.
+      let iter = processor._replayBgEvictIterMap === bgKeys ? processor._replayBgEvictIter : null;
+      for (let restarted = false; ; ) {
+        let step = iter ? iter.next() : { done: true };
+        if (step.done) {
+          if (restarted) break;
+          restarted = true;
+          iter = processor._replayBgEvictIter = bgKeys.entries(); processor._replayBgEvictIterMap = bgKeys;
+          step = iter.next();
+          if (step.done) break;
+        }
+        const candId = step.value[0];
+        const candKey = step.value[1];
         const entry = processor._replayLog.get(candKey);
         if (!entry) {
           bgKeys.delete(candId);
@@ -1999,6 +2030,7 @@
         typeof targetBytes === 'number' && Number.isFinite(targetBytes) && targetBytes > 0
           ? Math.floor(targetBytes)
           : 0;
+      bgStage.materialize(processor, this, 0);
       const bytesBefore = processor._replayBindGroupBytes || 0;
       let evictedCount = 0;
       while (
@@ -2033,6 +2065,7 @@
       if (!processor._hasExplicitReplayLogMaxBindGroups) {
         processor._replayLogMaxBindGroups = scaled.maxBindGroups;
       }
+      bgStage.applyCap(processor, this);
       while (
         processor._replayBindGroupKeys.size > processor._replayLogMaxBindGroups ||
         (processor._replayBindGroupKeys.size > 0 &&
@@ -2071,6 +2104,8 @@
       processor._replayBindGroupPrunedCount = 0;
       processor._replayBindGroupTailId = undefined;
       processor._replayLogOverflowCount = 0;
+      if (!bgStageResolved) { bgStage = resolveBgStage(); bgStageResolved = true; }
+      bgStage.init(processor, opts, collectReplayBindGroupDeps, replayDepScratch);
     }
 
     /**
@@ -2148,7 +2183,8 @@
         return;
       }
       if (opcode === OPCODES_LOCAL.DESTROY_RESOURCE) {
-        processor._forgetReplayResource(readU32Local(view, payloadOffset));
+        const destroyedId = readU32Local(view, payloadOffset);
+        if (!bgStage.onDestroy(processor, destroyedId)) processor._forgetReplayResource(destroyedId);
         return;
       }
       const spec = REPLAY_CREATE_OPCODES.get(opcode);
@@ -2159,6 +2195,9 @@
       const phase = spec[1];
       const kindCode = spec[2];
       const id = readU32Local(view, payloadOffset);
+      if (kind === 'bindGroup' && bgStage.stageCreate(processor, this, kind, id, opcode, phase, view, payloadOffset, payloadBytes)) {
+        return;
+      }
       const key = makeReplayDepKey(kindCode, id);
       const previous = processor._replayLog.get(key);
       if (previous) {
@@ -2187,6 +2226,7 @@
           // Re-creating a GPU resource invalidates the prior GPU object, so any recorded
           // bind groups referencing the superseded resource ID are dead and pruned cleanly.
           this.pruneReplayBindGroupsForResource(processor, id, kind);
+          bgStage.onRecreate(processor, kind, id);
         }
       }
       if (kindCode === REPLAY_KIND_BUFFER) {
@@ -2323,6 +2363,7 @@
     }
 
     collectOrderedReplayEntries(processor) {
+      bgStage.materialize(processor, this, 0);
       const phases = [];
       for (let p = 0; p < REPLAY_PHASE_COUNT; p += 1) {
         phases.push([]);
@@ -2345,7 +2386,7 @@
         processor._destroyed ||
         processor._replayingResources ||
         !processor.device ||
-        (processor._replayLog.size === 0 && processor._shadowBuffers.size === 0)
+        (processor._replayLog.size === 0 && processor._replayBgPending.size === 0 && processor._shadowBuffers.size === 0)
       ) {
         return summary;
       }
@@ -2418,6 +2459,7 @@
     }
 
     hasAnyLiveReplayEntryForId(processor, id) {
+      if (processor._replayBgPending.size > 0 && processor._replayBgPending.has(id)) return true;
       const rl = getReplayLogMod();
       if (rl) return rl.hasAnyLiveReplayEntryForId(processor, id);
       if (processor._replayKeysById) {
@@ -2464,7 +2506,7 @@
         processor._replayingResources ||
         (processor._replayAsyncActive && processor._replayAsyncStartGen === processor._deviceGeneration) ||
         !processor.device ||
-        (processor._replayLog.size === 0 && processor._shadowBuffers.size === 0)
+        (processor._replayLog.size === 0 && processor._replayBgPending.size === 0 && processor._shadowBuffers.size === 0)
       ) {
         return summary;
       }
@@ -2731,6 +2773,7 @@
     }
 
     getResourceReplayStats(processor) {
+      bgStage.materialize(processor, this, 0);
       const shadowCount = processor.replayShadows
         ? processor.replayShadows.size
         : processor._shadowBuffers.size;

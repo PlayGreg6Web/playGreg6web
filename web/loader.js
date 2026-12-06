@@ -1743,6 +1743,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (msg.visualProbeOptions && typeof msg.visualProbeOptions === 'object') gpuInit.visualProbeOptions = msg.visualProbeOptions;
     if (msg.bgTrace === true) gpuInit.bgTrace = true;
     if (msg.rbTrace === true) gpuInit.rbTrace = true;
+    if (msg.bgFastPath === false) gpuInit.bgFastPath = false; // #2419 (?bgFastPath=0)
     if (msg.gpuCallTiming === true) gpuInit.gpuCallTiming = true; // #2419 opt-in (?gpuCallTiming=1)
     if (typeof msg.submitCap === 'number') gpuInit.submitCap = msg.submitCap; // #2419 opt-in (?submitCap=N)
     if (typeof msg.gpuPassTime === 'number') Object.assign(gpuInit, { gpuPassTime: msg.gpuPassTime, enablePassTimer: false }); // #2419 opt-in (?gpuPassTime=N); keeps gpu_timer.js off

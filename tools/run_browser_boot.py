@@ -9471,6 +9471,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "per-10 s [rb_trace] lines with read-back latencies and worker idle split by cause (#2419)",
     )
     p.add_argument(
+        "--no-bg-fast-path",
+        action="store_true",
+        help="turn off the GPU worker's setBindGroup dedup and lazy replay-log bind groups (?bgFastPath=0, "
+        "web/workers/pass_bind_group_dedup.js, replay_bind_group_stage.js); the dedup then only counts calls (#2419)",
+    )
+    p.add_argument(
         "--gpu-call-timing",
         action="store_true",
         help="opt-in WebGPU call timing (?gpuCallTiming=1, web/workers/gpu_call_timing.js): one "
@@ -9709,6 +9715,8 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("bgTrace", "1")]
     if args.rb_trace:
         pipeline_warm_query = [*pipeline_warm_query, ("rbTrace", "1")]
+    if args.no_bg_fast_path:
+        pipeline_warm_query = [*pipeline_warm_query, ("bgFastPath", "0")]
     if args.gpu_call_timing:
         pipeline_warm_query = [*pipeline_warm_query, ("gpuCallTiming", "1")]
     if args.submit_cap is not None:
