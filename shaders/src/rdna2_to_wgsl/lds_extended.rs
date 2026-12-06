@@ -8,14 +8,19 @@
 //!   pre-increment base into `vdst`. Uses `subgroupAdd`/`subgroupMin` in subgroup mode so every
 //!   hardware subgroup (32-wide NVIDIA/Apple/Intel or 64-wide AMD) claims a disjoint slice in
 //!   uniform control flow, with an exact per-active-lane fallback in LDS emulation mode.
-//! - Dynamic LDS array sizing (`compute_lds_dwords`): keeps the WebGPU-minimum 16 KiB (`4096`
-//!   dwords) by default, and upgrades to 32 KiB (`8192` dwords, mask `0x1FFF`) when a compute
-//!   shader's DS instructions address immediate byte offsets >= 16 KiB (preventing wrap-around
-//!   corruption on >16 KiB LDS workqueues while staying within universal 32 KiB desktop limits).
+//! - Exact-fit dynamic LDS array sizing (`compute_lds_dwords` & `compute_wave_lds_dwords`):
+//!   - `pg6_wave_lds` is sized to the exact workgroup wave footprint (`64`, `128`, `192`, `256`
+//!     dwords; falling back to `256` when unknown or > 256).
+//!   - `lds` shrinks to the exact power-of-2 size (`64`..=`2048` dwords) ONLY when a sound static
+//!     bound analysis proves every LDS access is strictly in-bounds; whenever any dynamic or
+//!     unproven LDS address exists it retains the full `4096` dwords (16 KiB), upgrading to
+//!     `8192` dwords (32 KiB) when offsets exceed 16 KiB (and `wave_lds` is absent).
+
+use std::collections::HashSet;
 
 use naga::{
-    AtomicFunction, BinaryOperator, Block, CollectiveOperation, Expression, PredeclaredType,
-    Scalar, Statement, SubgroupOperation,
+    AtomicFunction, BinaryOperator, Block, CollectiveOperation, Expression, Handle,
+    PredeclaredType, Scalar, Statement, SubgroupOperation,
 };
 
 use crate::convert::ShaderStage;
@@ -25,60 +30,761 @@ use crate::wave_emul::emit_subgroup_collective;
 use super::ir_state::IrEmitter;
 use super::types::LDS_WORKGROUP_DWORDS;
 
+/// Minimum power-of-2 LDS capacity (64 dwords = 256 B) when all LDS accesses are provably bounded.
+pub(super) const MIN_LDS_WORKGROUP_DWORDS: u32 = 64;
+
 /// Extended LDS capacity (32 KiB = 8192 u32 dwords) used when a compute shader addresses
-/// immediate LDS offsets >= 16 KiB (`0x4000`) and does not also allocate `wave_lds`.
+/// LDS offsets >= 16 KiB (`0x4000`) and does not also allocate `wave_lds`.
 pub(super) const EXTENDED_LDS_WORKGROUP_DWORDS: u32 = 8192;
 
-/// Determine the power-of-2 LDS dword count (`4096` = 16 KiB default, `8192` = 32 KiB extended)
-/// required by `instructions` for a compute stage.
+/// Maximum `pg6_wave_lds` capacity (256 u32 dwords = 1 KiB, matching `local_idx & 255u`).
+pub(super) const MAX_WAVE_LDS_DWORDS: u32 = 256;
+
+/// Wave-lane alignment granularity (64 lanes) for `pg6_wave_lds` indexing
+/// (`(slot & !63u) | (lane & 63u)`).
+const WAVE_LDS_LANE_GRANULARITY: u32 = 64;
+
+/// Compute the exact lossless `pg6_wave_lds` element count for `workgroup_size`.
+///
+/// Never allocates fewer than `wg_x * wg_y * wg_z` elements (rounded up to the 64-lane wave
+/// granularity required by `wave_base | (lane & 63u)`), and falls back to `256` whenever the
+/// workgroup size is unknown/zero, overflows, or exceeds `256` threads.
+pub(super) fn compute_wave_lds_dwords(workgroup_size: [u32; 3]) -> u32 {
+    let [wx, wy, wz] = workgroup_size;
+    if wx == 0 || wy == 0 || wz == 0 {
+        return MAX_WAVE_LDS_DWORDS;
+    }
+    let Some(threads) = wx.checked_mul(wy).and_then(|xy| xy.checked_mul(wz)) else {
+        return MAX_WAVE_LDS_DWORDS;
+    };
+    if threads > MAX_WAVE_LDS_DWORDS {
+        return MAX_WAVE_LDS_DWORDS;
+    }
+    threads
+        .next_multiple_of(WAVE_LDS_LANE_GRANULARITY)
+        .clamp(WAVE_LDS_LANE_GRANULARITY, MAX_WAVE_LDS_DWORDS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum U32Bound {
+    Unknown,
+    Const(u32),
+    Max(u32),
+}
+
+impl U32Bound {
+    #[inline]
+    fn upper(self) -> Option<u32> {
+        match self {
+            Self::Const(v) | Self::Max(v) => Some(v),
+            Self::Unknown => None,
+        }
+    }
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) if a == b => Self::Const(a),
+            (Self::Const(a) | Self::Max(a), Self::Const(b) | Self::Max(b)) => Self::Max(a.max(b)),
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn bit_and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) => Self::Const(a & b),
+            (Self::Const(a) | Self::Max(a), Self::Const(b) | Self::Max(b)) => Self::Max(a.min(b)),
+            (Self::Const(a) | Self::Max(a), Self::Unknown)
+            | (Self::Unknown, Self::Const(a) | Self::Max(a)) => Self::Max(a),
+            (Self::Unknown, Self::Unknown) => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn min_u32(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) => Self::Const(a.min(b)),
+            (Self::Const(a) | Self::Max(a), Self::Const(b) | Self::Max(b)) => Self::Max(a.min(b)),
+            (Self::Const(a) | Self::Max(a), Self::Unknown)
+            | (Self::Unknown, Self::Const(a) | Self::Max(a)) => Self::Max(a),
+            (Self::Unknown, Self::Unknown) => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn bit_or(self, other: Self) -> Self {
+        let ceil_mask = |v: u32| if v == 0 { 0 } else { u32::MAX >> v.leading_zeros() };
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) => Self::Const(a | b),
+            (Self::Const(a) | Self::Max(a), Self::Const(b) | Self::Max(b)) => {
+                Self::Max(ceil_mask(a) | ceil_mask(b))
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn add_nc(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) => Self::Const(a.wrapping_add(b)),
+            (Self::Const(a) | Self::Max(a), Self::Const(b) | Self::Max(b)) => {
+                a.checked_add(b).map_or(Self::Unknown, Self::Max)
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn mul_u32(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) => Self::Const(a.wrapping_mul(b)),
+            (Self::Const(a) | Self::Max(a), Self::Const(b) | Self::Max(b)) => {
+                a.checked_mul(b).map_or(Self::Unknown, Self::Max)
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn shl(self, shift: Self) -> Self {
+        let Self::Const(s) = shift else {
+            return Self::Unknown;
+        };
+        let k = s & 31;
+        match self {
+            Self::Const(v) => Self::Const(v.wrapping_shl(k)),
+            Self::Max(hi) => {
+                if (u64::from(hi) << k) <= u64::from(u32::MAX) {
+                    Self::Max(hi << k)
+                } else {
+                    Self::Unknown
+                }
+            }
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn lshr(self, shift: Self) -> Self {
+        let Self::Const(s) = shift else {
+            return Self::Unknown;
+        };
+        let k = s & 31;
+        match self {
+            Self::Const(v) => Self::Const(v >> k),
+            Self::Max(hi) => Self::Max(hi >> k),
+            Self::Unknown => {
+                if k == 0 {
+                    Self::Unknown
+                } else {
+                    Self::Max(u32::MAX >> k)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn bfe_u32(self, offset: Self, width: Self) -> Self {
+        let Self::Const(w_raw) = width else {
+            return Self::Unknown;
+        };
+        let w = w_raw & 31;
+        if w == 0 {
+            return Self::Const(0);
+        }
+        let mask = (1u32 << w) - 1;
+        match (self, offset) {
+            (Self::Const(v), Self::Const(off)) => Self::Const((v >> (off & 31)) & mask),
+            _ => Self::Max(mask),
+        }
+    }
+}
+
+fn eval_src_operand(
+    src: u16,
+    literal: Option<u32>,
+    vgprs: &[U32Bound; 256],
+    sgprs: &[U32Bound; 106],
+    m0: U32Bound,
+) -> U32Bound {
+    match src {
+        0..=105 => sgprs[src as usize],
+        124 => m0,
+        128..=192 => U32Bound::Const(u32::from(src - 128)),
+        193..=208 => U32Bound::Const((-((src - 192) as i32)) as u32),
+        240 => U32Bound::Const(0.5f32.to_bits()),
+        241 => U32Bound::Const((-0.5f32).to_bits()),
+        242 => U32Bound::Const(1.0f32.to_bits()),
+        243 => U32Bound::Const((-1.0f32).to_bits()),
+        244 => U32Bound::Const(2.0f32.to_bits()),
+        245 => U32Bound::Const((-2.0f32).to_bits()),
+        246 => U32Bound::Const(4.0f32.to_bits()),
+        247 => U32Bound::Const((-4.0f32).to_bits()),
+        248 => U32Bound::Const((1.0f32 / (2.0f32 * std::f32::consts::PI)).to_bits()),
+        255 => literal.map_or(U32Bound::Unknown, U32Bound::Const),
+        256..=511 => vgprs[(src - 256) as usize],
+        _ => U32Bound::Unknown,
+    }
+}
+
+fn inst_modifies_exec(inst: &Rdna2Instruction) -> bool {
+    match &inst.detail {
+        Rdna2Detail::Sop1 { op, sdst, .. } => {
+            *sdst == 126
+                || *sdst == 127
+                || matches!(*op, 0x22..=0x39 | 0x3C..=0x47)
+                || inst.mnemonic.contains("exec")
+        }
+        Rdna2Detail::Sop2 { sdst, .. } | Rdna2Detail::Sopk { sdst, .. } => {
+            *sdst == 126 || *sdst == 127 || inst.mnemonic.contains("exec")
+        }
+        Rdna2Detail::Vopc { .. } => inst.mnemonic.starts_with("v_cmpx"),
+        Rdna2Detail::Vop3 { op, sdst, .. } => {
+            inst.mnemonic.starts_with("v_cmpx")
+                || matches!(*sdst, Some(126 | 127))
+                || (*op >= 0x10 && *op < 0x100 && inst.mnemonic.contains("cmpx"))
+        }
+        _ => false,
+    }
+}
+
+/// Number of consecutive VGPRs starting at `vdst` written by a DS instruction (0 for pure stores /
+/// non-returning atomics). Conservative upper bound (4) for any unrecognized DS opcode.
+fn ds_vdst_write_count(op: u8) -> u8 {
+    match op {
+        // Pure writes and non-returning 32-bit/64-bit atomics do not write `vdst`.
+        0x00..=0x1F | 0x40..=0x5F | 0xA0 | 0xA1 | 0xDE | 0xDF => 0,
+        // 1-dword reads, returning 32-bit atomics, append/consume, and wave-exchange ops.
+        0x20..=0x36 | 0x39..=0x3F | 0xA2..=0xA7 | 0xB2 | 0xB3 | 0xB5 | 0xB6 => 1,
+        // 2-dword reads and returning 64-bit atomics.
+        0x37 | 0x38 | 0x60..=0x76 => 2,
+        // 3-dword read (`ds_read_b96`).
+        0xFE => 3,
+        // 4-dword reads (`ds_read2_b64`, `ds_read2st64_b64`, `ds_read_b128`) or unknown DS ops.
+        _ => 4,
+    }
+}
+
+fn mark_written_regs(
+    inst: &Rdna2Instruction,
+    vgprs: &mut [bool; 256],
+    sgprs: &mut [bool; 106],
+    m0: &mut bool,
+) {
+    let mut mark_v = |base: u8, count: u8| {
+        for k in 0..count {
+            if let Some(r) = base.checked_add(k) {
+                vgprs[r as usize] = true;
+            }
+        }
+    };
+    let mut mark_s = |base: u8, count: u8| {
+        for k in 0..count {
+            if let Some(r) = base.checked_add(k) {
+                if (r as usize) < sgprs.len() {
+                    sgprs[r as usize] = true;
+                } else if r == 124 {
+                    *m0 = true;
+                }
+            }
+        }
+    };
+    match &inst.detail {
+        Rdna2Detail::Sop1 { sdst, .. }
+        | Rdna2Detail::Sop2 { sdst, .. }
+        | Rdna2Detail::Sopk { sdst, .. } => mark_s(*sdst, 2),
+        Rdna2Detail::Smem { sdata, .. } => mark_s(*sdata, 16),
+        Rdna2Detail::Vop1 { vdst, .. } => mark_v(*vdst, 2),
+        Rdna2Detail::Vop2 { vdst, .. }
+        | Rdna2Detail::Vop3P { vdst, .. }
+        | Rdna2Detail::Vintrp { vdst, .. } => mark_v(*vdst, 1),
+        Rdna2Detail::Vop3 { vdst, sdst, .. } => {
+            mark_v(*vdst, 2);
+            if let Some(sd) = sdst {
+                mark_s(*sd, 2);
+            }
+        }
+        Rdna2Detail::Mubuf { vdata, .. } | Rdna2Detail::Mtbuf { vdata, .. } => mark_v(*vdata, 5),
+        Rdna2Detail::Mimg { vdata, .. } => mark_v(*vdata, 5),
+        Rdna2Detail::Flat { vdst, .. } => mark_v(*vdst, 4),
+        Rdna2Detail::Ds { op, vdst, .. } => mark_v(*vdst, ds_vdst_write_count(*op)),
+        Rdna2Detail::Sopp { .. }
+        | Rdna2Detail::Sopc { .. }
+        | Rdna2Detail::Vopc { .. }
+        | Rdna2Detail::Exp { .. }
+        | Rdna2Detail::Unknown { .. } => {}
+    }
+}
+
+/// Returns `(max_byte_offset_addend, access_width_bytes, uses_m0_addr)` for a non-wave DS op,
+/// or `None` for wave-exchange DS ops that do not touch `var<workgroup> lds`.
+fn ds_lds_offset_and_width(op: u8, offset0: u8, offset1: u8) -> Option<(u32, u32, bool)> {
+    match op {
+        // Wave-exchange ops do not index workgroup LDS memory.
+        0x35 | 0x3D | 0xB2 | 0xB3 | 0xB5 | 0xB6 => None,
+        // Dual-offset 32-bit (stride 4B) and 64-bit (stride 8B) ops.
+        0x0E | 0x37 => Some((u32::from(offset0.max(offset1)) * 4, 4, false)),
+        0x4E | 0x77 => Some((u32::from(offset0.max(offset1)) * 8 + 4, 4, false)),
+        // Dual-offset stride-64 ops (256B for b32, 512B for b64).
+        0x0F | 0x38 => Some((u32::from(offset0.max(offset1)) * 256, 4, false)),
+        0x4F | 0x78 => Some((u32::from(offset0.max(offset1)) * 512 + 4, 4, false)),
+        // M0-addressed wave-wide append/consume ops.
+        0x3E | 0x3F => {
+            let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
+            Some((imm16, 4, true))
+        }
+        // Single 16-bit immediate byte offset ops.
+        _ => {
+            let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
+            let extra_bytes = match op {
+                0x4D | 0x76 => 4,  // 64-bit (2 dwords: +0, +4)
+                0xDE | 0xFE => 8,  // 96-bit (3 dwords: +0, +4, +8)
+                0xDF | 0xFF => 12, // 128-bit (4 dwords: +0, +4, +8, +12)
+                _ => 0,            // 32-bit or sub-dword (1 dword)
+            };
+            Some((imm16.saturating_add(extra_bytes), 4, false))
+        }
+    }
+}
+
+/// Determine the power-of-2 LDS dword count required by `instructions` for a compute stage:
+/// - Shrinks to `64`, `128`, `256`, `512`, `1024`, or `2048` dwords ONLY when a sound static
+///   analysis proves every LDS access stays strictly within that size.
+/// - Keeps the full `4096` dwords (16 KiB) whenever ANY dynamic/unproven LDS address exists.
+/// - Upgrades to `8192` dwords (32 KiB) when LDS offsets exceed 16 KiB and `uses_wave_lds` is false.
 pub(super) fn compute_lds_dwords(
     instructions: &[Rdna2Instruction],
     uses_lds: bool,
     uses_wave_lds: bool,
 ) -> u32 {
-    if !uses_lds || uses_wave_lds {
+    if !uses_lds {
         return LDS_WORKGROUP_DWORDS;
     }
     let default_bytes = LDS_WORKGROUP_DWORDS * 4;
+
+    // Collect branch targets and detect indirect PC transfers / EXEC mutations for sound
+    // basic-block invalidation.
+    let mut branch_targets: HashSet<usize> = HashSet::new();
+    let mut has_indirect_jump = false;
+    let mut any_exec_write = false;
     for inst in instructions {
-        let Rdna2Detail::Ds {
-            op,
-            offset0,
-            offset1,
-            ..
-        } = &inst.detail
-        else {
-            continue;
-        };
-        let end_byte = match *op {
-            // Dual-offset 32-bit (stride 4B) and 64-bit (stride 8B) ops
-            0x0E | 0x37 => u32::from((*offset0).max(*offset1)) * 4 + 4,
-            0x4E | 0x77 => u32::from((*offset0).max(*offset1)) * 8 + 8,
-            // Dual-offset stride-64 ops (256B for b32, 512B for b64)
-            0x0F | 0x38 => u32::from((*offset0).max(*offset1)) * 256 + 4,
-            0x4F | 0x78 => u32::from((*offset0).max(*offset1)) * 512 + 8,
-            // Wave-exchange ops do not index workgroup LDS memory
-            0x35 | 0x3D | 0xB2 | 0xB3 | 0xB5 | 0xB6 => 0,
-            // Single 16-bit immediate byte offset ops
-            _ => {
-                let imm16 = u32::from(*offset0) | (u32::from(*offset1) << 8);
-                let width = match *op {
-                    0x4D | 0x76 => 8,
-                    0xDE | 0xFE => 12,
-                    0xDF | 0xFF => 16,
-                    _ => 4,
-                };
-                imm16.saturating_add(width)
+        if inst_modifies_exec(inst) {
+            any_exec_write = true;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sopp {
+                branch_target: Some(t),
+                ..
             }
-        };
-        if end_byte > default_bytes {
-            return EXTENDED_LDS_WORKGROUP_DWORDS;
+            | Rdna2Detail::Sopk {
+                branch_target: Some(t),
+                ..
+            } => {
+                if let Ok(u) = usize::try_from(*t) {
+                    branch_targets.insert(u);
+                }
+            }
+            Rdna2Detail::Sop1 { op: 0x20 | 0x21 | 0x24, .. } => {
+                has_indirect_jump = true;
+            }
+            _ => {}
         }
     }
+
+    // Entry prologue block (`0..block0_end`) executes strictly straight-line unless offset 0 itself
+    // is targeted by a backward branch.
+    let mut block0_end = instructions.len();
+    if let Some(first) = instructions.first()
+        && branch_targets.contains(&first.offset)
+    {
+        block0_end = 0;
+    } else {
+        for (idx, inst) in instructions.iter().enumerate() {
+            if idx > 0 && branch_targets.contains(&inst.offset) {
+                block0_end = idx;
+                break;
+            }
+            if matches!(
+                inst.detail,
+                Rdna2Detail::Sopp {
+                    branch_target: Some(_),
+                    ..
+                } | Rdna2Detail::Sopk {
+                    branch_target: Some(_),
+                    ..
+                } | Rdna2Detail::Sopp { op: 0x01, .. }
+            ) {
+                block0_end = idx + 1;
+                break;
+            }
+        }
+    }
+
+    let mut written_after_block0_v = [false; 256];
+    let mut written_after_block0_s = [false; 106];
+    let mut written_after_block0_m0 = false;
+    for inst in &instructions[block0_end..] {
+        mark_written_regs(
+            inst,
+            &mut written_after_block0_v,
+            &mut written_after_block0_s,
+            &mut written_after_block0_m0,
+        );
+    }
+
+    let mut vgprs = [U32Bound::Unknown; 256];
+    let mut sgprs = [U32Bound::Unknown; 106];
+    let mut m0 = U32Bound::Unknown;
+    let mut exec_may_be_masked = false;
+
+    let mut needs_extended = false;
+    let mut all_bounded = !has_indirect_jump;
+    let mut saw_lds_access = false;
+    let mut max_dword_needed: u32 = 0;
+
+    let mut prev_ended_block = false;
+    for (idx, inst) in instructions.iter().enumerate() {
+        let starts_new_block = idx >= block0_end
+            && (prev_ended_block || branch_targets.contains(&inst.offset));
+        if starts_new_block {
+            for r in 0..256 {
+                if written_after_block0_v[r] {
+                    vgprs[r] = U32Bound::Unknown;
+                }
+            }
+            for r in 0..106 {
+                if written_after_block0_s[r] {
+                    sgprs[r] = U32Bound::Unknown;
+                }
+            }
+            if written_after_block0_m0 {
+                m0 = U32Bound::Unknown;
+            }
+            if any_exec_write {
+                exec_may_be_masked = true;
+            }
+        }
+        prev_ended_block = matches!(
+            inst.detail,
+            Rdna2Detail::Sopp {
+                branch_target: Some(_),
+                ..
+            } | Rdna2Detail::Sopk {
+                branch_target: Some(_),
+                ..
+            } | Rdna2Detail::Sopp { op: 0x01, .. }
+        );
+
+        let write_vgpr = |vgprs: &mut [U32Bound; 256], dst: u8, val: U32Bound, masked: bool| {
+            let slot = &mut vgprs[dst as usize];
+            *slot = if masked { slot.join(val) } else { val };
+        };
+        let write_sgpr_or_m0 = |sgprs: &mut [U32Bound; 106], m0: &mut U32Bound, dst: u8, val: U32Bound| {
+            if (dst as usize) < sgprs.len() {
+                sgprs[dst as usize] = val;
+            } else if dst == 124 {
+                *m0 = val;
+            }
+        };
+
+        match &inst.detail {
+            Rdna2Detail::Ds {
+                op,
+                offset0,
+                offset1,
+                addr,
+                vdst,
+                ..
+            } => {
+                if let Some((max_off, width, uses_m0)) = ds_lds_offset_and_width(*op, *offset0, *offset1) {
+                    saw_lds_access = true;
+                    let static_end_byte = max_off.saturating_add(width);
+                    if static_end_byte > default_bytes {
+                        needs_extended = true;
+                    }
+                    let base_bound = if uses_m0 {
+                        m0.bit_and(U32Bound::Const(0xFFFF))
+                    } else {
+                        vgprs[*addr as usize]
+                    };
+                    if let Some(max_base) = base_bound.upper()
+                        && let Some(max_eff_byte) = max_base.checked_add(max_off)
+                    {
+                        let needed = (max_eff_byte >> 2).saturating_add(1);
+                        max_dword_needed = max_dword_needed.max(needed);
+                    } else {
+                        all_bounded = false;
+                    }
+                }
+                for k in 0..ds_vdst_write_count(*op) {
+                    if let Some(r) = vdst.checked_add(k) {
+                        vgprs[r as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Mubuf { lds, vdata, .. } => {
+                if *lds {
+                    all_bounded = false;
+                }
+                for k in 0..5u8 {
+                    if let Some(r) = vdata.checked_add(k) {
+                        vgprs[r as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Mtbuf { vdata, .. } => {
+                for k in 0..5u8 {
+                    if let Some(r) = vdata.checked_add(k) {
+                        vgprs[r as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Flat { lds, vdst, .. } => {
+                if *lds {
+                    all_bounded = false;
+                }
+                for k in 0..4u8 {
+                    if let Some(r) = vdst.checked_add(k) {
+                        vgprs[r as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Mimg { vdata, .. } => {
+                for k in 0..5u8 {
+                    if let Some(r) = vdata.checked_add(k) {
+                        vgprs[r as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Smem { sdata, .. } => {
+                for k in 0..16u8 {
+                    if let Some(r) = sdata.checked_add(k)
+                        && (r as usize) < sgprs.len()
+                    {
+                        sgprs[r as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Sop1 {
+                op,
+                sdst,
+                ssrc0,
+                literal,
+            } => {
+                if *op == 0x03 {
+                    let val = eval_src_operand(u16::from(*ssrc0), *literal, &vgprs, &sgprs, m0);
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sdst, val);
+                } else {
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sdst, U32Bound::Unknown);
+                    if let Some(hi) = sdst.checked_add(1) {
+                        write_sgpr_or_m0(&mut sgprs, &mut m0, hi, U32Bound::Unknown);
+                    }
+                }
+            }
+            Rdna2Detail::Sopk { op, sdst, simm16, .. } => {
+                if *op == 0x00 {
+                    let val = U32Bound::Const((*simm16 as i16 as i32) as u32);
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sdst, val);
+                } else {
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sdst, U32Bound::Unknown);
+                    if let Some(hi) = sdst.checked_add(1) {
+                        write_sgpr_or_m0(&mut sgprs, &mut m0, hi, U32Bound::Unknown);
+                    }
+                }
+            }
+            Rdna2Detail::Sop2 {
+                op,
+                sdst,
+                ssrc0,
+                ssrc1,
+                literal,
+            } => {
+                let a = eval_src_operand(u16::from(*ssrc0), *literal, &vgprs, &sgprs, m0);
+                let b = eval_src_operand(u16::from(*ssrc1), *literal, &vgprs, &sgprs, m0);
+                let res = match *op {
+                    0x00 => Some(a.add_nc(b)),
+                    0x0E => Some(a.bit_and(b)),
+                    0x10 => Some(a.bit_or(b)),
+                    0x1E => Some(a.shl(b)),
+                    0x20 => Some(a.lshr(b)),
+                    _ => None,
+                };
+                if let Some(val) = res {
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sdst, val);
+                } else {
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sdst, U32Bound::Unknown);
+                    if let Some(hi) = sdst.checked_add(1) {
+                        write_sgpr_or_m0(&mut sgprs, &mut m0, hi, U32Bound::Unknown);
+                    }
+                }
+            }
+            Rdna2Detail::Vop1 {
+                op,
+                vdst,
+                src0,
+                literal,
+            } => {
+                if *op == 0x01 {
+                    let val = eval_src_operand(*src0, *literal, &vgprs, &sgprs, m0);
+                    write_vgpr(&mut vgprs, *vdst, val, exec_may_be_masked);
+                } else {
+                    vgprs[*vdst as usize] = U32Bound::Unknown;
+                    if let Some(hi) = vdst.checked_add(1) {
+                        vgprs[hi as usize] = U32Bound::Unknown;
+                    }
+                }
+            }
+            Rdna2Detail::Vop2 {
+                op,
+                vdst,
+                vsrc1,
+                src0,
+                literal,
+            } => {
+                let s0 = eval_src_operand(*src0, *literal, &vgprs, &sgprs, m0);
+                let s1 = vgprs[*vsrc1 as usize];
+                let val = match *op {
+                    0x0B => s0.bit_and(U32Bound::Const(0x00FF_FFFF))
+                        .mul_u32(s1.bit_and(U32Bound::Const(0x00FF_FFFF))),
+                    0x13 => s0.min_u32(s1),
+                    0x16 => s1.lshr(s0),
+                    0x1A => s1.shl(s0),
+                    0x1B => s0.bit_and(s1),
+                    0x1C => s0.bit_or(s1),
+                    0x25 => s0.add_nc(s1),
+                    _ => U32Bound::Unknown,
+                };
+                write_vgpr(&mut vgprs, *vdst, val, exec_may_be_masked);
+            }
+            Rdna2Detail::Vop3 {
+                op,
+                vdst,
+                sdst,
+                src0,
+                src1,
+                src2,
+                clamp,
+                omod,
+                abs,
+                neg,
+                op_sel,
+                literal,
+            } => {
+                let clean = *abs == 0 && *neg == 0 && !*clamp && *omod == 0 && *op_sel == 0;
+                let s0 = eval_src_operand(*src0, *literal, &vgprs, &sgprs, m0);
+                let s1 = eval_src_operand(*src1, *literal, &vgprs, &sgprs, m0);
+                let s2 = eval_src_operand(*src2, *literal, &vgprs, &sgprs, m0);
+                let res = if clean {
+                    match *op {
+                        0x181 => Some(s0),
+                        0x10B => Some(
+                            s0.bit_and(U32Bound::Const(0x00FF_FFFF))
+                                .mul_u32(s1.bit_and(U32Bound::Const(0x00FF_FFFF))),
+                        ),
+                        0x113 => Some(s0.min_u32(s1)),
+                        0x116 => Some(s1.lshr(s0)),
+                        0x11A => Some(s1.shl(s0)),
+                        0x11B => Some(s0.bit_and(s1)),
+                        0x11C => Some(s0.bit_or(s1)),
+                        0x125 => Some(s0.add_nc(s1)),
+                        0x143 => Some(
+                            s0.bit_and(U32Bound::Const(0x00FF_FFFF))
+                                .mul_u32(s1.bit_and(U32Bound::Const(0x00FF_FFFF)))
+                                .add_nc(s2),
+                        ),
+                        0x148 => Some(s0.bfe_u32(s1, s2)),
+                        0x169 => Some(s0.mul_u32(s1)),
+                        0x346 => Some(s0.shl(s1).add_nc(s2)),
+                        0x36E | 0x36F => Some(s0.shl(s1).bit_or(s2)),
+                        0x371 => Some(s0.bit_and(s1).bit_or(s2)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(val) = res {
+                    write_vgpr(&mut vgprs, *vdst, val, exec_may_be_masked);
+                } else {
+                    vgprs[*vdst as usize] = U32Bound::Unknown;
+                    if let Some(hi) = vdst.checked_add(1) {
+                        vgprs[hi as usize] = U32Bound::Unknown;
+                    }
+                }
+                if let Some(sd) = sdst {
+                    write_sgpr_or_m0(&mut sgprs, &mut m0, *sd, U32Bound::Unknown);
+                    if let Some(hi) = sd.checked_add(1) {
+                        write_sgpr_or_m0(&mut sgprs, &mut m0, hi, U32Bound::Unknown);
+                    }
+                }
+            }
+            Rdna2Detail::Vop3P { vdst, .. } | Rdna2Detail::Vintrp { vdst, .. } => {
+                vgprs[*vdst as usize] = U32Bound::Unknown;
+            }
+            Rdna2Detail::Unknown { .. } => {
+                all_bounded = false;
+            }
+            Rdna2Detail::Sopp { .. }
+            | Rdna2Detail::Sopc { .. }
+            | Rdna2Detail::Vopc { .. }
+            | Rdna2Detail::Exp { .. } => {}
+        }
+
+        if inst_modifies_exec(inst) {
+            exec_may_be_masked = true;
+        }
+    }
+
+    if needs_extended {
+        return if uses_wave_lds {
+            LDS_WORKGROUP_DWORDS
+        } else {
+            EXTENDED_LDS_WORKGROUP_DWORDS
+        };
+    }
+
+    if all_bounded && saw_lds_access {
+        if max_dword_needed > LDS_WORKGROUP_DWORDS {
+            return if !uses_wave_lds && max_dword_needed <= EXTENDED_LDS_WORKGROUP_DWORDS {
+                EXTENDED_LDS_WORKGROUP_DWORDS
+            } else {
+                LDS_WORKGROUP_DWORDS
+            };
+        }
+        return max_dword_needed
+            .max(MIN_LDS_WORKGROUP_DWORDS)
+            .next_power_of_two()
+            .min(LDS_WORKGROUP_DWORDS);
+    }
+
     LDS_WORKGROUP_DWORDS
 }
 
 impl IrEmitter {
+    /// Compute the LDS dword index masked/clamped strictly to the exact declared `self.lds_dwords`.
+    fn lds_exact_dword_index(
+        &mut self,
+        base_addr_u32: Handle<Expression>,
+        byte_offset: u32,
+    ) -> Handle<Expression> {
+        let eff_addr = if byte_offset == 0 {
+            base_addr_u32
+        } else {
+            let off_lit = self.lit_u32(byte_offset);
+            self.emit_bin(BinaryOperator::Add, base_addr_u32, off_lit)
+        };
+        let two = self.lit_u32(2);
+        let dword_idx = self.emit_bin(BinaryOperator::ShiftRight, eff_addr, two);
+        let lds_len = self.lds_dwords.max(1);
+        if lds_len.is_power_of_two() {
+            let mask = self.lit_u32(lds_len - 1);
+            self.emit_bin(BinaryOperator::And, dword_idx, mask)
+        } else {
+            let len_lit = self.lit_u32(lds_len);
+            self.emit_bin(BinaryOperator::Modulo, dword_idx, len_lit)
+        }
+    }
+
     /// Lower GFX10.3 `ds_cmpst_b32` (`0x10`) and `ds_cmpst_rtn_b32` (`0x30`).
     ///
     /// Semantics:
@@ -110,7 +816,7 @@ impl IrEmitter {
         let cmp_val = self.load_vgpr_u32_with_compute_id_fallback(data0);
         let new_val = self.load_vgpr_u32_with_compute_id_fallback(data1);
         let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
-        let idx = self.lds_masked_dword_index(addr_u, imm16);
+        let idx = self.lds_exact_dword_index(addr_u, imm16);
         let elem_ptr = self.emit_expr(Expression::Access {
             base: lds_ptr,
             index: idx,
@@ -160,7 +866,7 @@ impl IrEmitter {
         let m0_mask = self.lit_u32(0xFFFF);
         let m0_lo = self.emit_bin(BinaryOperator::And, m0, m0_mask);
         let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
-        let idx = self.lds_masked_dword_index(m0_lo, imm16);
+        let idx = self.lds_exact_dword_index(m0_lo, imm16);
 
         let zero = self.lit_u32(0);
         let one = self.lit_u32(1);

@@ -1231,12 +1231,16 @@ impl IrEmitter {
         };
 
         let wave_lds_global = if plan.uses_wave_lds && plan.stage == ShaderStage::Compute {
+            let wave_lds_dwords =
+                super::lds_extended::compute_wave_lds_dwords(plan.workgroup_size);
             let wave_arr_ty = insert_type(
                 &mut module,
                 None,
                 TypeInner::Array {
                     base: u32_ty,
-                    size: ArraySize::Constant(NonZeroU32::new(256).unwrap_or(NonZeroU32::MIN)),
+                    size: ArraySize::Constant(
+                        NonZeroU32::new(wave_lds_dwords).unwrap_or(NonZeroU32::MIN),
+                    ),
                     stride: 4,
                 },
             );

@@ -93,7 +93,7 @@ fn ds_cmpst_rtn_b32_lowers_to_atomic_cas_and_handles_vdst_data1_alias() {
     assert_eq!(out.stage, ShaderStage::Compute);
     assert_eq!(out.unsupported_op_count, 0, "wgsl:\n{}", out.wgsl);
     assert!(out.wgsl.contains("atomicCompareExchangeWeak"), "{}", out.wgsl);
-    assert!(out.wgsl.contains("array<atomic<u32>, 4096>"), "{}", out.wgsl);
+    assert!(out.wgsl.contains("array<atomic<u32>, 64>"), "{}", out.wgsl);
     verify_wgsl_roundtrip(&out.wgsl);
 }
 
