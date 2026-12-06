@@ -519,6 +519,41 @@ void test_cross_present() {
     CHECK(st.stats().miss_source == source + 1);
 }
 
+// A new key with an earlier key's layout: its copies are told apart by what changed.
+void test_layout_stats() {
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    ro_pack::PackPlan p;
+    p.total_bytes = 512;
+    p.header_words = {4, 16, 20, 16};
+    for (uint32_t i = 0; i < 2; ++i) {
+        ro_pack::CopyOp op{};
+        op.src_buffer_id = kSrc;
+        op.src_byte_offset = 256u * i;
+        op.word_offset = 4 + 16 * i;
+        op.word_len = 16;
+        p.copies.push_back(op);
+    }
+    std::vector<uint32_t> k;
+    Placement pl{};
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 1, new_slab, &pl));
+    CHECK(store.stats().layout_matches == 0);
+    p.copies[1].src_byte_offset += 4096;  // one source moved
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 2, new_slab, &pl) && !pl.hit);
+    CHECK(store.stats().layout_matches == 1 && store.stats().layout_copies == 2 &&
+          store.stats().layout_copies_offset == 1 && store.stats().layout_one_copy == 1 &&
+          store.stats().layout_changed_bytes == 64);
+    p.copies[0].src_buffer_id = kOther;  // compared with the previous key: one buffer change
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 3, new_slab, &pl));
+    CHECK(store.stats().layout_matches == 2 && store.stats().layout_copies_buffer == 1);
+    p.copies[0].word_len = 8;  // another layout
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 3, new_slab, &pl) && store.stats().layout_matches == 2);
+}
+
 void test_key() {
     ro_pack::PackPlan p;
     p.total_bytes = 64;
@@ -552,6 +587,7 @@ int main() {
     test_segments();
     test_cross_present();
     test_key();
+    test_layout_stats();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

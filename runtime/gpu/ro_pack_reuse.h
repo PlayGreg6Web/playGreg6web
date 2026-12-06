@@ -85,6 +85,15 @@ struct StoreStats {
     uint64_t distinct = 0;
     uint64_t distinct_bytes = 0;
     uint64_t distinct_pow2_bytes = 0;
+    // New keys whose layout (total size, header, per copy length and destination) matches an earlier
+    // key: how many of their copies read another source buffer or offset than that key's.
+    uint64_t layout_matches = 0;
+    uint64_t layout_copies = 0;
+    uint64_t layout_copies_buffer = 0;   // another source buffer
+    uint64_t layout_copies_offset = 0;   // same buffer, another offset
+    uint64_t layout_bytes = 0;
+    uint64_t layout_changed_bytes = 0;
+    uint64_t layout_one_copy = 0;        // exactly one copy differs
 };
 
 // Slices for cached sets: 256 B aligned best-fit ranges in up to `max_slabs` slabs of `slab_bytes`
@@ -127,6 +136,7 @@ private:
     };
 
     void note_use(Entry& e, uint64_t present, bool fresh = false);
+    void note_layout(std::span<const uint32_t> key);
     bool alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset);
     void free_range(uint32_t slab, uint64_t offset, uint64_t bytes);
     void evict(uint32_t idx);
@@ -141,6 +151,7 @@ private:
     std::vector<uint32_t> free_entries_;
     std::unordered_multimap<uint64_t, uint32_t> by_hash_;
     std::unordered_set<uint64_t> evicted_;  // key hashes evicted (reinserts), bounded
+    std::unordered_map<uint64_t, std::vector<uint32_t>> layouts_;  // layout hash -> last key, bounded
     std::list<uint32_t> lru_;  // front = most recent
     uint64_t next_gen_ = 1;
     StoreStats stats_;

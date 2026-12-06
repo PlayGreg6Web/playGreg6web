@@ -471,6 +471,7 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "indirect_writer_trace",
         "indirect_writer_trace_from_ms",
         "dynamic_descriptors_mb",
+        "ro_pack_reuse_mb",
         "section_open_va",
         "section_close_va",
         "section_report_ms",

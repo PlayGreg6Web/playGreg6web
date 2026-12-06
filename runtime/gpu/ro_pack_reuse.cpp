@@ -99,6 +99,45 @@ void Store::note_use(Entry& e, uint64_t present, bool fresh) {
     e.last_present = present;
 }
 
+void Store::note_layout(std::span<const uint32_t> key) {
+    // build_key: [total lo, total hi, header count, header..., per copy: buffer, offset lo, offset hi,
+    // word_len, word_offset].
+    if (key.size() < 3 || key.size() < 3u + key[2] || (key.size() - 3u - key[2]) % 5u != 0) {
+        return;
+    }
+    const size_t first = 3u + key[2];
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < key.size(); ++i) {
+        const bool source = i >= first && (i - first) % 5u < 3u;
+        h = (h ^ (source ? 0u : key[i])) * 0x100000001b3ull;
+    }
+    auto [it, fresh] = layouts_.try_emplace(h);
+    if (!fresh && it->second.size() == key.size()) {
+        uint64_t changed = 0;
+        for (size_t c = first; c < key.size(); c += 5) {
+            const uint64_t bytes = uint64_t{key[c + 3]} * 4u;
+            stats_.layout_bytes += bytes;
+            ++stats_.layout_copies;
+            if (key[c] != it->second[c]) {
+                ++stats_.layout_copies_buffer;
+            } else if (key[c + 1] != it->second[c + 1] || key[c + 2] != it->second[c + 2]) {
+                ++stats_.layout_copies_offset;
+            } else {
+                continue;
+            }
+            ++changed;
+            stats_.layout_changed_bytes += bytes;
+        }
+        ++stats_.layout_matches;
+        stats_.layout_one_copy += changed == 1 ? 1u : 0u;
+    } else if (fresh && layouts_.size() > 4u * max_entries_) {
+        layouts_.clear();
+        layouts_.try_emplace(h);
+        it = layouts_.find(h);
+    }
+    it->second.assign(key.begin(), key.end());
+}
+
 bool Store::alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset) {
     // Best fit: the smallest free range that holds `bytes` (lowest slab and offset on ties).
     uint32_t best_slab = 0;
@@ -245,6 +284,7 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t presen
     lru_.push_front(idx);
     e.lru = lru_.begin();
     by_hash_.emplace(h, idx);
+    note_layout(key);
     if (evicted_.erase(h) != 0) {
         ++stats_.reinserts;
     }
@@ -717,14 +757,15 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
     const SubmitStats& p = prev_;
     const StoreStats& q = prev_store_;
     constexpr double kMb = 1024.0 * 1024.0;
-    char buf[1024];
+    char buf[1280];
     std::snprintf(
         buf, sizeof(buf),
         "[ro_pack_reuse] presents=%llu per_present: segments=%.0f copies=%.0f skipped=%.0f (same_present=%.0f "
         "prev_present=%.0f older=%.0f) skipped_copies=%.0f skipped_copy_mb=%.1f skipped_stream_kb=%.0f "
         "miss_unbuilt=%.0f miss_source=%.0f miss_slice=%.0f store: hits=%.0f inserts=%.0f reinserts=%.0f "
         "evictions=%.0f refused=%.0f distinct=%.0f distinct_mb=%.1f distinct_pow2_mb=%.1f slabs=%llu store_mb=%llu "
-        "live_mb=%.1f entries=%llu",
+        "live_mb=%.1f entries=%llu new_layout_match=%.0f (copies=%.0f buffer=%.0f offset=%.0f one_copy=%.0f "
+        "mb=%.1f changed_mb=%.1f)",
         static_cast<unsigned long long>(presents - prev_presents_), per(s.segments, p.segments), per(s.copies, p.copies),
         per(s.skipped, p.skipped), per(s.skipped_same_present, p.skipped_same_present),
         per(s.skipped_prev_present, p.skipped_prev_present),
@@ -737,7 +778,11 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
         per(store.refused, q.refused), per(store.distinct, q.distinct), per(store.distinct_bytes, q.distinct_bytes) / kMb,
         per(store.distinct_pow2_bytes, q.distinct_pow2_bytes) / kMb, static_cast<unsigned long long>(store.slabs),
         static_cast<unsigned long long>((store.slabs * kSlabBytes) >> 20),
-        static_cast<double>(store.live_bytes) / kMb, static_cast<unsigned long long>(store.entries));
+        static_cast<double>(store.live_bytes) / kMb, static_cast<unsigned long long>(store.entries),
+        per(store.layout_matches, q.layout_matches), per(store.layout_copies, q.layout_copies),
+        per(store.layout_copies_buffer, q.layout_copies_buffer), per(store.layout_copies_offset, q.layout_copies_offset),
+        per(store.layout_one_copy, q.layout_one_copy), per(store.layout_bytes, q.layout_bytes) / kMb,
+        per(store.layout_changed_bytes, q.layout_changed_bytes) / kMb);
     prev_presents_ = presents;
     prev_ = stats_;
     prev_store_ = store;
