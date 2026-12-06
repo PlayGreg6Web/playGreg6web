@@ -1997,34 +1997,19 @@ pub(super) fn plan_program(
                             .entry(key)
                             .and_modify(|w| *w |= writable)
                             .or_insert(writable);
-                    } else if writable
-                        && let Some(dispatch) =
-                            desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    } else if let Some(dispatch) =
+                        desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
-                        if matches!(buf_op, StorageBufOpKind::StoreDwords(_)) {
-                            match dispatch {
-                                StorageDispatch::TwoWayChoice { keys, .. } => {
-                                    for &k in keys {
-                                        storage_buf_usage.insert(k, true);
-                                        non_atomic_storage_buf_keys.insert(k);
-                                    }
-                                }
-                                StorageDispatch::BoundedIndexed { keys, .. } => {
-                                    for &k in keys {
-                                        storage_buf_usage.insert(k, true);
-                                        non_atomic_storage_buf_keys.insert(k);
-                                    }
-                                }
-                            }
-                        } else {
-                            let primary_key = match dispatch {
-                                StorageDispatch::TwoWayChoice { keys, .. } => keys[0],
-                                StorageDispatch::BoundedIndexed { keys, .. } => {
-                                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(*srsrc))
-                                }
-                            };
-                            storage_buf_usage.insert(primary_key, true);
-                            non_atomic_storage_buf_keys.insert(primary_key);
+                        let keys: &[ResourceKey] = match dispatch {
+                            StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
+                            StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
+                        };
+                        for &k in keys {
+                            storage_buf_usage
+                                .entry(k)
+                                .and_modify(|w| *w |= writable)
+                                .or_insert(writable);
+                            non_atomic_storage_buf_keys.insert(k);
                         }
                     } else {
                         let key = desc_analysis

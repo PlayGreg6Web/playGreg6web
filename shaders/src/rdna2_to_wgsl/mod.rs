@@ -53,6 +53,8 @@ mod tests_lds_append_cas;
 #[cfg(test)]
 mod tests_mesh_v5;
 #[cfg(test)]
+mod tests_root_vsharp_mtbuf;
+#[cfg(test)]
 mod tests_subgroup_exec;
 #[cfg(test)]
 mod tests_wgsl_parse_errors;

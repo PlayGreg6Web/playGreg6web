@@ -1810,6 +1810,105 @@ impl IrEmitter {
         });
     }
 
+    fn emit_storage_buf_bounds(
+        &mut self,
+        g: Handle<GlobalVariable>,
+    ) -> (Handle<Expression>, Handle<Expression>, Handle<Expression>) {
+        let ptr = self.raw_expr(Expression::GlobalVariable(g));
+        let buf_len = self.emit_expr(Expression::ArrayLength(ptr));
+        let one = self.lit_u32(1);
+        let clamped = self.emit_expr(Expression::Math {
+            fun: MathFunction::Max,
+            arg: buf_len,
+            arg1: Some(one),
+            arg2: None,
+            arg3: None,
+        });
+        let max_idx = self.emit_bin(BinaryOperator::Subtract, clamped, one);
+        (ptr, buf_len, max_idx)
+    }
+
+    fn emit_clamped_buf_load(
+        &mut self,
+        buf_ptr: Handle<Expression>,
+        idx: Handle<Expression>,
+        max_idx: Handle<Expression>,
+        oob_len: Option<Handle<Expression>>,
+    ) -> Handle<Expression> {
+        let safe_idx = self.emit_expr(Expression::Math {
+            fun: MathFunction::Min,
+            arg: idx,
+            arg1: Some(max_idx),
+            arg2: None,
+            arg3: None,
+        });
+        let elem_ptr = self.emit_expr(Expression::Access { base: buf_ptr, index: safe_idx });
+        let word = self.emit_expr(Expression::Load { pointer: elem_ptr });
+        if let Some(len_e) = oob_len {
+            let in_bounds = self.emit_bin(BinaryOperator::Less, idx, len_e);
+            let zero = self.lit_u32(0);
+            self.emit_select(in_bounds, word, zero)
+        } else {
+            word
+        }
+    }
+
+    fn emit_dispatched_storage_buf_load_word(
+        &mut self,
+        inst_idx: usize,
+        two_way_dispatch: Option<(usize, [ResourceKey; 2])>,
+        bounded_dispatch: Option<(usize, usize)>,
+        fallback_global: Handle<GlobalVariable>,
+        idx: Handle<Expression>,
+        zero_oob: bool,
+    ) -> Handle<Expression> {
+        let load_from = |s: &mut Self, g: Handle<GlobalVariable>| -> Handle<Expression> {
+            let (ptr, buf_len, max_idx) = s.emit_storage_buf_bounds(g);
+            s.emit_clamped_buf_load(ptr, idx, max_idx, zero_oob.then_some(buf_len))
+        };
+        if let Some((choice_id, keys)) = two_way_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+            && let (Some(&(g0, _, _)), Some(&(g1, _, _))) = (
+                self.storage_buf_globals.get(&keys[0]),
+                self.storage_buf_globals.get(&keys[1]),
+            )
+        {
+            let res_local = self.new_cf_local("sbuf_ld_");
+            let sel = self.load_local(sel_local);
+            let zero = self.lit_u32(0);
+            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+            let accept = self.lower_nested(|s| { let w = load_from(s, g0); s.store_local(res_local, w); });
+            let reject = self.lower_nested(|s| { let w = load_from(s, g1); s.store_local(res_local, w); });
+            self.push_stmt(Statement::If { condition: cond, accept, reject });
+            return self.load_local(res_local);
+        }
+        if let Some((choice_id, len)) = bounded_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+        {
+            let res_local = self.new_cf_local("sbuf_ld_");
+            let zero = self.lit_u32(0);
+            self.store_local(res_local, zero);
+            let selector = self.load_local(sel_local);
+            let mut cases = Vec::with_capacity(len + 1);
+            for k in 0..len {
+                let arm_key = match &self.inst_storage_buf_dispatches[&inst_idx] {
+                    StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
+                    _ => unreachable!(),
+                };
+                let body = if let Some(&(g, _, _)) = self.storage_buf_globals.get(&arm_key) {
+                    self.lower_nested(|s| { let w = load_from(s, g); s.store_local(res_local, w); })
+                } else {
+                    naga::Block::new()
+                };
+                cases.push(SwitchCase { value: SwitchValue::U32(k as u32), body, fall_through: false });
+            }
+            cases.push(SwitchCase { value: SwitchValue::Default, body: naga::Block::new(), fall_through: false });
+            self.push_stmt(Statement::Switch { selector, cases });
+            return self.load_local(res_local);
+        }
+        load_from(self, fallback_global)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn translate_storage_buf_op(
         &mut self,
@@ -1849,7 +1948,7 @@ impl IrEmitter {
         {
             (None, None, pool_global)
         } else {
-            let (two_way_dispatch, bounded_dispatch, key) = if buf_op.is_store() {
+            let (two_way_dispatch, bounded_dispatch, key) =
                 match self.inst_storage_buf_dispatches.get(&inst_idx) {
                     Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
                         (Some((*choice_id, *keys)), None, keys[0])
@@ -1867,17 +1966,7 @@ impl IrEmitter {
                             .copied()
                             .unwrap_or(ResourceKey::RawSlot(srsrc)),
                     ),
-                }
-            } else {
-                (
-                    None,
-                    None,
-                    self.inst_storage_buf_keys
-                        .get(&inst_idx)
-                        .copied()
-                        .unwrap_or(ResourceKey::RawSlot(srsrc)),
-                )
-            };
+                };
             let Some(&(buf_global, writable, _)) = self.storage_buf_globals.get(&key) else {
                 return false;
             };
@@ -2140,56 +2229,42 @@ impl IrEmitter {
             return true;
         }
 
-        let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
-        let (rodata_len_lit, storage_len_opt, max_idx) = if let Some((_, pool_len)) = rodata_pool {
-            (
+        let uses_load_dispatch = rodata_pool.is_none()
+            && (two_way_dispatch.is_some_and(|(cid, keys)| {
+                self.choice_sel_locals.get(cid).is_some()
+                    && self.storage_buf_globals.contains_key(&keys[0])
+                    && self.storage_buf_globals.contains_key(&keys[1])
+            }) || bounded_dispatch
+                .is_some_and(|(cid, _)| self.choice_sel_locals.get(cid).is_some()));
+        let single_load_ctx = if uses_load_dispatch {
+            None
+        } else if let Some((_, pool_len)) = rodata_pool {
+            let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
+            Some((
+                buf_ptr,
                 Some(self.lit_u32(pool_len)),
                 None,
                 self.lit_u32(pool_len.saturating_sub(1)),
-            )
+            ))
         } else {
-            let buf_len = self.emit_expr(Expression::ArrayLength(buf_ptr));
-            let one = self.lit_u32(1);
-            let clamped_len = self.emit_expr(Expression::Math {
-                fun: MathFunction::Max,
-                arg: buf_len,
-                arg1: Some(one),
-                arg2: None,
-                arg3: None,
-            });
-            let max_i = self.emit_expr(Expression::Binary {
-                op: BinaryOperator::Subtract,
-                left: clamped_len,
-                right: one,
-            });
-            (None, Some(buf_len), max_i)
+            let (buf_ptr, buf_len, max_i) = self.emit_storage_buf_bounds(buf_global);
+            Some((buf_ptr, None, Some(buf_len), max_i))
         };
         let load_word_with_zero_oob =
             |s: &mut Self, idx: Handle<Expression>, zero_oob: bool| -> Handle<Expression> {
-                let safe_idx = s.emit_expr(Expression::Math {
-                    fun: MathFunction::Min,
-                    arg: idx,
-                    arg1: Some(max_idx),
-                    arg2: None,
-                    arg3: None,
-                });
-                let elem_ptr = s.emit_expr(Expression::Access {
-                    base: buf_ptr,
-                    index: safe_idx,
-                });
-                let word = s.emit_expr(Expression::Load { pointer: elem_ptr });
+                let Some((buf_ptr, rodata_len_lit, storage_len_opt, max_idx)) = single_load_ctx
+                else {
+                    return s.emit_dispatched_storage_buf_load_word(
+                        inst_idx,
+                        two_way_dispatch,
+                        bounded_dispatch,
+                        buf_global,
+                        idx,
+                        zero_oob,
+                    );
+                };
                 let len_expr = rodata_len_lit.or(if zero_oob { storage_len_opt } else { None });
-                if let Some(len_e) = len_expr {
-                    let in_bounds = s.emit_bin(BinaryOperator::Less, idx, len_e);
-                    let zero = s.lit_u32(0);
-                    s.emit_expr(Expression::Select {
-                        condition: in_bounds,
-                        accept: word,
-                        reject: zero,
-                    })
-                } else {
-                    word
-                }
+                s.emit_clamped_buf_load(buf_ptr, idx, max_idx, len_expr)
             };
         let load_word = |s: &mut Self, idx: Handle<Expression>| -> Handle<Expression> {
             load_word_with_zero_oob(s, idx, false)
