@@ -288,6 +288,7 @@ test('em-pthread bootstrap skips redundant txPort wgpu-ring-drain messages when 
   const listeners = new Map();
   const scope = {
     name: 'em-pthread',
+    WebAssembly: { Instance: WebAssembly.Instance },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -299,6 +300,8 @@ test('em-pthread bootstrap skips redundant txPort wgpu-ring-drain messages when 
   const boot = wasmImports.bootstrapEmscriptenPthreadWorker({
     scope,
     importScriptsFn: () => {},
+    BroadcastChannelCtor: null,
+    httpfsMailboxApi: null,
     gpuRingSab: init.sab,
     gpuRingLockSab: init.lockSab,
   });
