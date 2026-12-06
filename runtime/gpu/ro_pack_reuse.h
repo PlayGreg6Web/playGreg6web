@@ -5,7 +5,7 @@
 // A packed set is a pure function of its plan (header words + the source ranges each copy reads)
 // and of the source bytes. When a set with the same plan was built before and nothing has written
 // any of its source ranges since, its copies would write the same bytes again. With boot option
-// `ro_pack_reuse` (PG6_RO_PACK_REUSE=0|1, default off):
+// `ro_pack_reuse` (PG6_RO_PACK_REUSE=0|1, default on at boot):
 //
 //   Record side (CommandListBridge::prepare_ro_pack): a set's slice comes from the reuse Store,
 //   keyed by the exact plan words (not a hash): the same plan gets the same slice. The header copy
@@ -40,7 +40,8 @@
 
 namespace playgta6::gpu::ro_pack_reuse {
 
-// Process-wide switch (boot option `ro_pack_reuse`, PG6_RO_PACK_REUSE=0|1, default off).
+// Process-wide switch (boot option `ro_pack_reuse`, PG6_RO_PACK_REUSE=0|1; the boot default is on,
+// the switch itself starts off until boot sets it).
 void set_enabled(bool enabled) noexcept;
 bool enabled() noexcept;
 
