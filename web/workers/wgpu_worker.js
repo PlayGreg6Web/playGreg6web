@@ -85,10 +85,9 @@ const wgpuStagingPoolMod = resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', '
 const wgpuPresentSurfaceMod = resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
 const wgpuFallbackShadersMod =
   resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
-const wgpuDeviceRecoveryMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
-const wgpuResourceOpsMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
+const wgpuDeviceRecoveryMod = resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
+const wgpuRecoveryGenMod = resolveWgpuSiblingModule('PlayGta6WgpuRecoveryGen', './wgpu_recovery_gen.js') || null;
+const wgpuResourceOpsMod = resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
 const textureCopyTranscodeMod =
   resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
 const wgpuTextureTwinsMod =
@@ -3969,6 +3968,7 @@ class WgpuCommandProcessor {
     return destroyProcessorResources(this);
   }
 }
+if (wgpuRecoveryGenMod && typeof wgpuRecoveryGenMod.installDeviceRecoveryGenApi === 'function') wgpuRecoveryGenMod.installDeviceRecoveryGenApi(WgpuCommandProcessor.prototype);
 
 const exportedApi = {
   WgpuCommandProcessor,

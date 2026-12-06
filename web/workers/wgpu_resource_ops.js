@@ -981,7 +981,7 @@
       // so destroyed buffers/textures immediately release strong JS references.
       this._defaultMaxDirectWriteChunkBytes = 4 * 1024 * 1024;
       this._defaultMaxDirectWriteTextureChunkBytes = 2 * 1024 * 1024;
-      this._fallbackWriteScratch = null;
+      this._fallbackWriteScratch = null; this._cachedWriteSrcBuf = null; this._cachedWriteSrcBytes = null;
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
       this._directSharedWriteBufferCalls = 0;
@@ -1159,7 +1159,7 @@
      * view/bind-group/interstage/transcode caches cleanly.
      */
     resetForDeviceLoss(processor = null) {
-      this._fallbackWriteScratch = null;
+      this._fallbackWriteScratch = null; this._cachedWriteSrcBuf = null; this._cachedWriteSrcBytes = null;
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;

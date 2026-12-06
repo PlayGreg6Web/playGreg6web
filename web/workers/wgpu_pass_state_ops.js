@@ -407,11 +407,10 @@
         }
         case OPCODES.SET_BIND_GROUP2: {
           if (payloadBytes >= 16 && processor._passCommands.length > prevCmdLen) {
-            processor._passCommands[processor._passCommands.length - 1]._wgpuMeta =
-              processor._acquireSetBindGroup2Meta(
-                view.getUint32(payloadOffset, true),
-                view.getUint32(payloadOffset + 4, true)
-              );
+            const pushedCmd = processor._passCommands[processor._passCommands.length - 1];
+            const gi = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.groupIndex : view.getUint32(payloadOffset, true);
+            const bgId = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.bindGroupId : view.getUint32(payloadOffset + 4, true);
+            pushedCmd._wgpuMeta = processor._acquireSetBindGroup2Meta(gi, bgId);
           }
           break;
         }
@@ -475,6 +474,9 @@
       s.hasStencilRef = false;
       s.stencilRef = 0;
       s.blendConstant.valid = false;
+      if (processor._presentState) {
+        processor._presentState.verifiedComputePass = null;
+      }
     };
 
     TargetProto.invalidateActivePassBindGroup = function invalidateActivePassBindGroup(processor, slot) {
@@ -484,6 +486,9 @@
         s.bindGroupDynamicOffsets[slot].count = 0;
       } else if (s.extraBindGroups.has(slot)) {
         s.extraBindGroups.delete(slot);
+      }
+      if (processor._presentState) {
+        processor._presentState.verifiedComputePass = null;
       }
     };
 

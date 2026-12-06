@@ -518,13 +518,13 @@
 
     TargetProto._executePresentRenderDrawInner = function _executePresentRenderDrawInner(processor, drawOpName, cmd, isIndexed, indirectBuffer = null) {
       const ps = processor._presentState;
-      let pass = processor._ensurePresentRenderPass();
+      let pass = ps.activePassKind === 'render' && ps.activePass ? ps.activePass : processor._ensurePresentRenderPass();
       if (!pass) return;
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
       const isIndirect = indirectBuffer !== null;
       const count = isIndirect ? 1 : isIndexed ? cmd.indexCount : cmd.vertexCount;
       const instanceCount = isIndirect ? 1 : cmd.instanceCount;
-      processor._maybeSpecializeFallbackPipeline(pass, count, instanceCount);
+      if (!ps.activePipelineMeta || ps.activePipelineMeta.isFallback) processor._maybeSpecializeFallbackPipeline(pass, count, instanceCount);
       const activePipelineId = ps.activePipelineId;
       const pipeMeta =
         activePipelineId !== null

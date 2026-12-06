@@ -1474,12 +1474,11 @@
       get prewarmBridge() {
         return state.prewarmBridge;
       },
-      get swapchain() {
-        return (state.processor && state.processor.swapchain) || state.swapchain;
-      },
-      get ring() {
-        return state.attachedRing;
-      },
+      get swapchain() { return (state.processor && state.processor.swapchain) || state.swapchain; },
+      get ring() { return state.attachedRing; },
+      get deviceGeneration() { return (state.processor && state.processor.deviceGeneration) || 0; },
+      get deviceRecoveryGeneration() { return (state.processor && state.processor.deviceRecoveryGeneration) || 0; },
+      get deviceRecoveryCount() { return (state.processor && state.processor.deviceRecoveryCount) || 0; },
     };
   }
 

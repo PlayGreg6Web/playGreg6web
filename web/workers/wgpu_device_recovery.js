@@ -9,6 +9,14 @@
 // (importScripts + globalThis.PlayGta6WgpuDeviceRecovery) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  let _cachedRecoveryGenMod = null;
+  function getRecoveryGenMod() {
+    if (_cachedRecoveryGenMod !== null) return _cachedRecoveryGenMod;
+    if (root && root.PlayGta6WgpuRecoveryGen) { _cachedRecoveryGenMod = root.PlayGta6WgpuRecoveryGen; return _cachedRecoveryGenMod; }
+    if (typeof require === 'function') { try { const m = require('./wgpu_recovery_gen.js'); if (m) { _cachedRecoveryGenMod = m; return m; } } catch (_) {} }
+    return null;
+  }
+
   const OPCODES_LOCAL = Object.freeze({
     CREATE_BUFFER: 3,
     WRITE_BUFFER: 4,
@@ -1090,6 +1098,11 @@
       deviceStats.replayBindGroupEvictions = toNonNegativeInt(src.replayBindGroupEvictions, 0);
       deviceStats.replayLogOverflowCount = toNonNegativeInt(src.replayLogOverflowCount, 0);
     }
+    if (src.deviceGeneration !== undefined || src.deviceRecoveryGeneration !== undefined) {
+      deviceStats.deviceGeneration = toNonNegativeInt(src.deviceGeneration, 0);
+      deviceStats.deviceRecoveryGeneration = toNonNegativeInt(src.deviceRecoveryGeneration, 0);
+      deviceStats.deviceRecoveryCount = toNonNegativeInt(src.deviceRecoveryCount !== undefined ? src.deviceRecoveryCount : src.deviceRecoveredCount, 0);
+    }
     return deviceStats;
   }
 
@@ -1640,6 +1653,9 @@
       return {
         deviceLostCount: processor._deviceLostCount,
         deviceRecoveredCount: processor._deviceRecoveredCount,
+        deviceRecoveryCount: processor._deviceRecoveredCount,
+        deviceGeneration: processor._deviceGeneration || 0,
+        deviceRecoveryGeneration: processor._deviceRecoveryGeneration || 0,
         deviceRecoveryFailedCount: processor._deviceRecoveryFailedCount,
         lastDeviceLostReason: processor._lastDeviceLostReason,
         deviceRecovering: processor._deviceRecovering,
@@ -1655,31 +1671,15 @@
     }
 
     beginDeviceRecovery(processor) {
-      if (processor._destroyed || processor._deviceRecovering) {
-        return false;
-      }
+      if (processor._destroyed || processor._deviceRecovering) return false;
       processor._deviceRecovering = true;
       processor._pendingEncoder = null;
       processor._hasPendingUploadCommands = false;
       processor._hasPendingBatchedCopyOrClear = false;
-      if (processor._bindGroupBudget && typeof processor._bindGroupBudget.reset === 'function') {
-        processor._bindGroupBudget.reset();
-      }
-      if (
-        processor._textureClearTracker &&
-        typeof processor._textureClearTracker.reset === 'function'
-      ) {
-        processor._textureClearTracker.reset();
-      }
-      if (
-        processor._textureTwins &&
-        typeof processor._textureTwins.onDeviceLost === 'function'
-      ) {
-        try {
-          processor._textureTwins.onDeviceLost();
-        } catch (_) {
-          // Ignore twin teardown errors during device loss.
-        }
+      if (processor._bindGroupBudget && typeof processor._bindGroupBudget.reset === 'function') processor._bindGroupBudget.reset();
+      if (processor._textureClearTracker && typeof processor._textureClearTracker.reset === 'function') processor._textureClearTracker.reset();
+      if (processor._textureTwins && typeof processor._textureTwins.onDeviceLost === 'function') {
+        try { processor._textureTwins.onDeviceLost(); } catch (_) {}
       }
       processor._clearPassCommands();
       return true;
@@ -1688,12 +1688,13 @@
     endDeviceRecovery(processor, success) {
       const wasRecovering = processor._deviceRecovering;
       processor._deviceRecovering = false;
-      if (!wasRecovering) {
-        return;
-      }
+      if (!wasRecovering) return;
       if (success && !processor._destroyed) {
         processor._deviceRecoveredCount += 1;
         processor._deviceLost = false;
+        const rg = getRecoveryGenMod();
+        if (rg) rg.recordSuccessfulDeviceRecovery(processor);
+        else processor._deviceRecoveryGeneration = ((processor._deviceRecoveryGeneration || 0) + 1) >>> 0;
       } else {
         processor._deviceRecoveryFailedCount += 1;
         this.scheduleDeviceRecoveryRetry(processor);
@@ -2001,6 +2002,8 @@
     initReplayLogState(processor, options, memoryProfile) {
       const opts = options && typeof options === 'object' ? options : {};
       const limits = resolveReplayLogLimitsForProfile(memoryProfile, null);
+      const rg = getRecoveryGenMod();
+      if (rg) rg.initDeviceRecoveryGenState(processor, opts);
       processor._replayLog = new Map();
       processor._replayKeysById = new Map();
       processor._replayLogBytes = 0;
@@ -2009,18 +2012,10 @@
       processor._hasExplicitReplayLogMaxBytes = opts.replayLogMaxBytes !== undefined;
       processor._hasExplicitReplayLogMaxBindGroups =
         opts.replayMaxBindGroups !== undefined || opts.replayLogMaxBindGroups !== undefined;
-      processor._replayLogMaxEntries = resolvePositiveIntOption(
-        opts.replayLogMaxEntries,
-        limits.maxEntries
-      );
-      processor._replayLogMaxBytes = resolvePositiveIntOption(
-        opts.replayLogMaxBytes,
-        limits.maxBytes
-      );
+      processor._replayLogMaxEntries = resolvePositiveIntOption(opts.replayLogMaxEntries, limits.maxEntries);
+      processor._replayLogMaxBytes = resolvePositiveIntOption(opts.replayLogMaxBytes, limits.maxBytes);
       processor._replayLogMaxBindGroups = resolvePositiveIntOption(
-        opts.replayMaxBindGroups !== undefined
-          ? opts.replayMaxBindGroups
-          : opts.replayLogMaxBindGroups,
+        opts.replayMaxBindGroups !== undefined ? opts.replayMaxBindGroups : opts.replayLogMaxBindGroups,
         limits.maxBindGroups
       );
       processor._replayBindGroupKeys = new Map();

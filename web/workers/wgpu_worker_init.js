@@ -1410,7 +1410,7 @@
         perfProfileApi: initPayload.perfProfileApi ?? options.perfProfileApi,
         displayBounds: resolvedInitDisplayBounds,
         visualProbe,
-        visualProbeOptions: resolvedVisualProbe.options,
+        visualProbeOptions: resolvedVisualProbe.options, onDeviceRecovered: initPayload.onDeviceRecovered ?? options.onDeviceRecovered, deviceRecoveryGenSlot: initPayload.deviceRecoveryGenSlot ?? options.deviceRecoveryGenSlot, deviceRecoveryGenIndex: initPayload.deviceRecoveryGenIndex ?? options.deviceRecoveryGenIndex,
       });
       state.processor._visualProbe = visualProbe;
       state.processor.visualProbe = visualProbe;

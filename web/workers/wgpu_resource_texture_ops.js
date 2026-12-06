@@ -378,6 +378,122 @@
       }
     };
 
+    function queueSupportsWriteBufferRange(queue) {
+      if (!queue || typeof queue.writeBuffer !== 'function') return false;
+      if (typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) return true;
+      return queue._supportsWriteBufferRange === true || queue.writeBuffer.length >= 5;
+    }
+
+    TargetProto._getCachedWriteSrcBytes = function _getCachedWriteSrcBytes(srcBuffer) {
+      if (this._cachedWriteSrcBuf === srcBuffer && this._cachedWriteSrcBytes !== null) {
+        return this._cachedWriteSrcBytes;
+      }
+      const bytes = new Uint8Array(srcBuffer);
+      this._cachedWriteSrcBuf = srcBuffer;
+      this._cachedWriteSrcBytes = bytes;
+      return bytes;
+    };
+
+    /**
+     * Zero-alloc range upload for WriteBuffer when `queue.writeBuffer` supports the standard
+     * 5-argument WebGPU signature `(buffer, bufferOffset, data, dataOffset, size)`.
+     */
+    TargetProto._writeBufferChunkedDirectRange = function _writeBufferChunkedDirectRange(
+      processor,
+      buffer,
+      dstOffset,
+      srcBuffer,
+      srcByteOffset,
+      dataLen
+    ) {
+      const queue = processor && processor.device && processor.device.queue;
+      if (
+        !queue ||
+        typeof queue.writeBuffer !== 'function' ||
+        !buffer ||
+        buffer.destroyed === true ||
+        dataLen <= 0
+      ) {
+        return 0;
+      }
+      if (!queueSupportsWriteBufferRange(queue)) {
+        return this._writeBufferChunkedDirect(
+          processor,
+          buffer,
+          dstOffset,
+          new Uint8Array(srcBuffer, srcByteOffset, dataLen)
+        );
+      }
+      const srcBytes = this._getCachedWriteSrcBytes(srcBuffer);
+      const isShared =
+        typeof SharedArrayBuffer !== 'undefined' && srcBuffer instanceof SharedArrayBuffer;
+      const chunkMax = this._getMaxDirectWriteChunkBytes(processor);
+      if (dataLen > chunkMax) {
+        let calls = 0;
+        for (let off = 0; off < dataLen; off += chunkMax) {
+          const rawLen = Math.min(chunkMax, dataLen - off);
+          const rem = rawLen & 3;
+          const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
+          if (!isShared && rem === 0) {
+            queue.writeBuffer(buffer, dstOffset + off, srcBytes, srcByteOffset + off, rawLen);
+          } else {
+            const scratch = this._acquireBoundedScratch(processor, alignedLen, chunkMax);
+            const dst = scratch || new Uint8Array(alignedLen);
+            if (rawLen <= 256) {
+              const base = srcByteOffset + off;
+              for (let i = 0; i < rawLen; i += 1) dst[i] = srcBytes[base + i];
+            } else {
+              dst.set(new Uint8Array(srcBuffer, srcByteOffset + off, rawLen), 0);
+            }
+            for (let i = rawLen; i < alignedLen; i += 1) dst[i] = 0;
+            queue.writeBuffer(buffer, dstOffset + off, dst, 0, alignedLen);
+          }
+          calls += 1;
+        }
+        if (typeof processor._chunkedWriteBufferUploads === 'number') {
+          processor._chunkedWriteBufferUploads += 1;
+        }
+        return calls;
+      }
+
+      const rem = dataLen & 3;
+      if (!isShared && rem === 0) {
+        queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
+        return 1;
+      }
+      if (isShared && rem === 0) {
+        if (queue !== this._sharedWriteBufferQueue) {
+          this._sharedWriteBufferQueue = queue;
+          this._sharedWriteBufferSupported = null;
+        }
+        if (this._sharedWriteBufferSupported !== false) {
+          try {
+            queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
+            this._sharedWriteBufferSupported = true;
+            this._directSharedWriteBufferCalls += 1;
+            return 1;
+          } catch (error) {
+            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) {
+              throw error;
+            }
+            this._sharedWriteBufferSupported = false;
+            this._sharedWriteBufferFallbackCount += 1;
+          }
+        }
+      }
+      const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
+      const scratch = this._acquireBoundedScratch(processor, alignedLen, chunkMax);
+      const dst = scratch || new Uint8Array(alignedLen);
+      if (dataLen <= 256) {
+        for (let i = 0; i < dataLen; i += 1) dst[i] = srcBytes[srcByteOffset + i];
+      } else {
+        dst.set(new Uint8Array(srcBuffer, srcByteOffset, dataLen), 0);
+      }
+      for (let i = dataLen; i < alignedLen; i += 1) dst[i] = 0;
+      queue.writeBuffer(buffer, dstOffset, dst, 0, alignedLen);
+      return 1;
+    };
+
     TargetProto.handleWriteBuffer = function handleWriteBuffer(processor, view, payloadOffset, payloadBytes) {
       const id = view.getUint32(payloadOffset, true);
       const dstOffset = view.getUint32(payloadOffset + 4, true);
@@ -387,12 +503,16 @@
       const buffer = processor.buffers.get(id);
       if (!buffer || buffer.destroyed === true) return;
 
-      const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen);
-
-      if (processor._stagingHelper && typeof processor._stagingHelper.writeBuffer === 'function') {
-        processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
+      const srcByteOffset = view.byteOffset + payloadOffset + 16;
+      const helper = processor._stagingHelper;
+      let data = null;
+      if (helper && typeof helper.writeBufferRange === 'function') {
+        helper.writeBufferRange(processor, buffer, dstOffset, view.buffer, srcByteOffset, dataLen);
+      } else if (helper && typeof helper.writeBuffer === 'function') {
+        data = new Uint8Array(view.buffer, srcByteOffset, dataLen);
+        helper.writeBuffer(processor, buffer, dstOffset, data);
       } else {
-        this._writeBufferChunkedDirect(processor, buffer, dstOffset, data);
+        this._writeBufferChunkedDirectRange(processor, buffer, dstOffset, view.buffer, srcByteOffset, dataLen);
       }
       // Keep zero-padded CBV/storage twins live across per-frame WriteBuffer updates.
       const rsExt =
@@ -403,6 +523,9 @@
         rsExt._paddedBuffersBySourceId.size > 0 &&
         typeof rsExt.syncPaddedBuffersForWrite === 'function'
       ) {
+        if (data === null) {
+          data = new Uint8Array(view.buffer, srcByteOffset, dataLen);
+        }
         rsExt.syncPaddedBuffersForWrite(id, dstOffset, data);
       }
     };

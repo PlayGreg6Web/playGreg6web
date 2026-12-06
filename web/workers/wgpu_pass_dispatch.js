@@ -804,6 +804,9 @@
       deferredRenderBindGroupsMask: 0,
       deferredRenderBindGroupFromV2Mask: 0,
       deferredRenderBindGroupIsRemappedMask: 0,
+      verifiedComputePass: null,
+      verifiedComputePipe: null,
+      verifiedComputeBgGen: -1,
     };
   }
 
@@ -1068,6 +1071,15 @@
         _recordTelemetryWarningOnce() {},
       };
       this._scratchAutoRemapResult = { status: 'empty', bindGroup: null };
+      this._scratchApplyBgResult = {
+        handled: true,
+        remappedBg: null,
+        overLimits: false,
+        isNoop: false,
+        deferred: false,
+        unbound: false,
+        ranDirectly: false,
+      };
       this._scratchDeferredBindResolve = { bindGroup: null, bindGroupDesc: null, dynamicOffsets: null };
       this._scratchReopenResult = { pass: null, aliasRes: null };
       this._scratchSampleTypeStageInfo = {
@@ -1190,6 +1202,13 @@
   }
 
   const aliasHelpersMod = resolveSiblingModule('PlayGta6WgpuPassAliasHelpers', './wgpu_pass_alias_helpers.js') || {};
+  function syncDeviceRecoveryGenerationOnRingAttach(processor, ring) {
+    const rg = (root && root.PlayGta6WgpuRecoveryGen) || null;
+    if (rg && typeof rg.syncDeviceRecoveryGenerationOnRingAttach === 'function') {
+      return rg.syncDeviceRecoveryGenerationOnRingAttach(processor, ring);
+    }
+    return false;
+  }
 
   const SHARED_PASS_DISPATCH_DEPS = Object.freeze({
     BIND_RESOURCE_TYPE,
@@ -1275,6 +1294,7 @@
     resolveLayoutGuards: aliasHelpersMod.resolveLayoutGuards,
     resolvePipelineCodec: aliasHelpersMod.resolvePipelineCodec,
     snapshotRenderPassReloadDesc: aliasHelpersMod.snapshotRenderPassReloadDesc,
+    syncDeviceRecoveryGenerationOnRingAttach,
   });
 
   const _installWgpuPassLifecycleOpsMod = resolveSiblingModule('PlayGta6WgpuPassLifecycleOps', './wgpu_pass_lifecycle_ops.js');
