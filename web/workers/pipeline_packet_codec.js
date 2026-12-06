@@ -1046,11 +1046,31 @@
     return parseWgslGroupBindings(wgslSource, 0);
   }
 
+  function attachStageVisibility(entry, vis) {
+    const v = typeof vis === 'number' && vis > 0 ? vis >>> 0 : 0;
+    if (entry && v > 0) {
+      Object.defineProperty(entry, 'visibility', {
+        value: v,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return entry;
+  }
+
+  function cloneWithStageVisibility(entry, extraVis) {
+    const next = { ...entry };
+    const vis = (((entry && entry.visibility) || 0) | (extraVis || 0)) >>> 0;
+    return attachStageVisibility(next, vis);
+  }
+
   function mergeWgslGroup0Bindings(vsBindings, fsBindings) {
     const byBinding = new Map();
     if (Array.isArray(vsBindings)) {
       for (let i = 0; i < vsBindings.length; i += 1) {
-        byBinding.set(vsBindings[i].binding, vsBindings[i]);
+        const vb = vsBindings[i];
+        byBinding.set(vb.binding, cloneWithStageVisibility(vb, 1));
       }
     }
     if (Array.isArray(fsBindings)) {
@@ -1058,9 +1078,11 @@
         const fb = fsBindings[i];
         const existing = byBinding.get(fb.binding);
         if (!existing) {
-          byBinding.set(fb.binding, fb);
-        } else if (existing.kind === 'read-only-storage' && fb.kind === 'storage') {
-          byBinding.set(fb.binding, fb);
+          byBinding.set(fb.binding, cloneWithStageVisibility(fb, 2));
+        } else {
+          const mergedVis = (((existing.visibility || 0) | (fb.visibility || 0) | 2) >>> 0);
+          const base = existing.kind === 'read-only-storage' && fb.kind === 'storage' ? fb : existing;
+          byBinding.set(fb.binding, cloneWithStageVisibility(base, mergedVis));
         }
       }
     }
@@ -1072,7 +1094,7 @@
     if (vsByGroup instanceof Map) {
       for (const [g, list] of vsByGroup.entries()) {
         if (Array.isArray(list) && list.length > 0) {
-          merged.set(g, list);
+          merged.set(g, mergeWgslGroup0Bindings(list, null));
         }
       }
     }
@@ -1080,7 +1102,7 @@
       for (const [g, list] of fsByGroup.entries()) {
         if (!Array.isArray(list) || list.length === 0) continue;
         const existing = merged.get(g);
-        merged.set(g, existing ? mergeWgslGroup0Bindings(existing, list) : list);
+        merged.set(g, existing ? mergeWgslGroup0Bindings(existing, list) : mergeWgslGroup0Bindings(null, list));
       }
     }
     return merged;
@@ -1768,7 +1790,7 @@
             : 0;
         const eff = hinted > existing ? hinted : existing;
         if (eff > 0 && eff !== existing) {
-          out[i] = { ...b, minBindingSize: eff };
+          out[i] = attachStageVisibility({ ...b, minBindingSize: eff }, b.visibility);
           mutated = true;
           continue;
         }

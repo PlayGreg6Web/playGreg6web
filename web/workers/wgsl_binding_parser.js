@@ -1239,6 +1239,50 @@
     return result;
   }
 
+  function attachBindingVisibility(entry, vis) {
+    const v = typeof vis === 'number' && vis > 0 ? vis >>> 0 : 0;
+    if (entry && v > 0) {
+      Object.defineProperty(entry, 'visibility', {
+        value: v,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return entry;
+  }
+
+  function cloneBindingWithVisibility(entry, minBindingSize, extraVis = 0) {
+    const next = minBindingSize > 0 ? { ...entry, minBindingSize } : { ...entry };
+    const vis = (((entry && entry.visibility) || 0) | (extraVis || 0)) >>> 0;
+    return attachBindingVisibility(next, vis);
+  }
+
+  function withStageVisibility(list, stageVis) {
+    if (!Array.isArray(list) || list.length === 0 || !(stageVis > 0)) return list;
+    const bit = stageVis >>> 0;
+    let needsClone = false;
+    for (let i = 0; i < list.length; i += 1) {
+      const b = list[i];
+      if (b && (((b.visibility || 0) | bit) >>> 0) !== (b.visibility || 0)) {
+        needsClone = true;
+        break;
+      }
+    }
+    if (!needsClone) return list;
+    const out = new Array(list.length);
+    for (let i = 0; i < list.length; i += 1) {
+      const b = list[i];
+      if (!b) {
+        out[i] = b;
+        continue;
+      }
+      const nextVis = (((b.visibility || 0) | bit) >>> 0);
+      out[i] = nextVis === (b.visibility || 0) ? b : cloneBindingWithVisibility(b, 0, nextVis);
+    }
+    return out;
+  }
+
   function mergeReachableBindingLists(listA, listB) {
     if (!Array.isArray(listA) || listA.length === 0) return Array.isArray(listB) ? listB : EMPTY_DYNAMIC_OFFSETS;
     if (!Array.isArray(listB) || listB.length === 0) return listA;
@@ -1255,10 +1299,15 @@
         const minA = extractBindingMinSize(existing);
         const minB = extractBindingMinSize(fb);
         const maxMin = minB > minA ? minB : minA;
-        if (existing.kind === 'read-only-storage' && fb.kind === 'storage') {
-          byBinding.set(fb.binding, maxMin > minB ? { ...fb, minBindingSize: maxMin } : fb);
-        } else if (maxMin > minA) {
-          byBinding.set(fb.binding, { ...existing, minBindingSize: maxMin });
+        const mergedVis = (((existing.visibility || 0) | (fb.visibility || 0)) >>> 0);
+        const base = existing.kind === 'read-only-storage' && fb.kind === 'storage' ? fb : existing;
+        const baseMin = base === fb ? minB : minA;
+        const needsMin = maxMin > baseMin;
+        const needsVis = mergedVis !== 0 && (base.visibility || 0) !== mergedVis;
+        if (needsMin || needsVis) {
+          byBinding.set(fb.binding, cloneBindingWithVisibility(base, needsMin ? maxMin : 0, mergedVis));
+        } else if (base !== existing) {
+          byBinding.set(fb.binding, base);
         }
       }
     }
@@ -1366,7 +1415,7 @@
             ? b.minBindingSize
             : 0;
         if (eff > 0 && eff !== curProp) {
-          out[i] = { ...b, minBindingSize: eff };
+          out[i] = cloneBindingWithVisibility(b, eff, 0);
           mutated = true;
           continue;
         }
@@ -1377,6 +1426,9 @@
   }
 
   const exportedApi = Object.freeze({
+    attachBindingVisibility,
+    cloneBindingWithVisibility,
+    withStageVisibility,
     extractBindingMinSize,
     synthLayoutEntryForWgslBinding,
     extractReflectionGroupMinSizes,
