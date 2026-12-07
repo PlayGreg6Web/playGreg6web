@@ -100,7 +100,6 @@
     cloneBindingWithVisibility,
     withStageVisibility,
     extractBindingMinSize,
-    synthLayoutEntryForWgslBinding,
     parseWgslStaticReachableBindings,
     mergeReachableBindingLists,
     fillGroupRemapMinBindingSizes,
@@ -115,7 +114,6 @@
     isNonBufferBindingResource,
     isSamplerResource,
     isTextureViewResource,
-    isMarkedDestroyedObject,
     resolveTextureTwins,
     resolveRemapTextureViewForSampleType,
     countBindGroupFallback,
@@ -151,6 +149,50 @@
     rejectedIntFormat: null,
     rejectedIntSampleType: null,
   };
+  const _synthLayoutBufferEntry = {
+    binding: 0,
+    buffer: { type: 'uniform', hasDynamicOffset: false, minBindingSize: 4096 },
+  };
+  const _synthLayoutSamplerEntry = { binding: 0, sampler: { type: 'filtering' } };
+  const _synthLayoutStorageTexEntry = {
+    binding: 0,
+    storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+  };
+  const _synthLayoutTexEntry = {
+    binding: 0,
+    texture: { sampleType: 'float', viewDimension: '2d', multisampled: false },
+  };
+
+  function fillSynthLayoutEntryForDummy(b) {
+    if (!b) return null;
+    const kind = b.kind;
+    if (kind === 'uniform' || kind === 'read-only-storage' || kind === 'storage') {
+      const parsedMin = extractBindingMinSize(b);
+      const align = kind === 'uniform' ? 16 : 4;
+      _synthLayoutBufferEntry.binding = b.binding;
+      _synthLayoutBufferEntry.buffer.type = kind;
+      _synthLayoutBufferEntry.buffer.minBindingSize =
+        parsedMin > 4096 ? Math.ceil(parsedMin / align) * align : 4096;
+      return _synthLayoutBufferEntry;
+    }
+    if (kind === 'sampler') {
+      _synthLayoutSamplerEntry.binding = b.binding;
+      _synthLayoutSamplerEntry.sampler.type = b.comparison ? 'comparison' : 'filtering';
+      return _synthLayoutSamplerEntry;
+    }
+    if (kind === 'storage-texture') {
+      _synthLayoutStorageTexEntry.binding = b.binding;
+      _synthLayoutStorageTexEntry.storageTexture.access = b.storageAccess || b.access || 'write-only';
+      _synthLayoutStorageTexEntry.storageTexture.format = b.storageFormat || 'rgba8unorm';
+      _synthLayoutStorageTexEntry.storageTexture.viewDimension = b.viewDimension || '2d';
+      return _synthLayoutStorageTexEntry;
+    }
+    _synthLayoutTexEntry.binding = b.binding;
+    _synthLayoutTexEntry.texture.sampleType = b.sampleType || 'float';
+    _synthLayoutTexEntry.texture.viewDimension = b.viewDimension || '2d';
+    _synthLayoutTexEntry.texture.multisampled = Boolean(b.multisampled);
+    return _synthLayoutTexEntry;
+  }
 
   function resolveShaderHashKey(mod) {
     if (!mod || typeof mod !== 'object') return null;
@@ -719,7 +761,7 @@
     const base = r.resource;
     if (!base || !base.buffer || base.buffer.destroyed === true) {
       handler._remapLastUsedDummy = true;
-      return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+      return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
     }
     const dIdx = r && r.hasDynamicOffset ? r.dynamicOffsetIndex : -1;
     const dyn =
@@ -740,36 +782,47 @@
     const explicitAlign = isUniform
       ? cachedLimits.explicitUniformAlign
       : cachedLimits.explicitStorageAlign;
-    if (effectiveOffset > 0 && explicitAlign > 1 && effectiveOffset % explicitAlign !== 0) {
+    const explicitUnaligned =
+      effectiveOffset > 0 &&
+      explicitAlign > 1 &&
+      ((explicitAlign & (explicitAlign - 1)) === 0 && (effectiveOffset >>> 0) === effectiveOffset
+        ? (effectiveOffset & (explicitAlign - 1)) !== 0
+        : effectiveOffset % explicitAlign !== 0);
+    if (explicitUnaligned) {
       handler.telemetry.dynamicOffsetClamps += 1;
       handler._recordTelemetryWarningOnce(
         `remap-dyn-offset-unaligned:${effectiveBgId}:${r.binding}:${explicitAlign}`,
         `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} offset ${effectiveOffset} not aligned to ${explicitAlign}B; using dummy buffer`
       );
       handler._remapLastUsedDummy = true;
-      return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+      return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
     }
-    const procBufMeta =
-      Number.isInteger(r.bufferId) &&
-      r.bufferId > 0 &&
-      handler.processor &&
-      handler.processor._bufferMeta &&
-      typeof handler.processor._bufferMeta.get === 'function'
-        ? handler.processor._bufferMeta.get(r.bufferId)
-        : null;
-    const bufferSize =
-      base.buffer && typeof base.buffer.size === 'number' && Number.isFinite(base.buffer.size) && base.buffer.size > 0
-        ? base.buffer.size
-        : typeof r.bufferSize === 'number' && Number.isFinite(r.bufferSize) && r.bufferSize > 0
-          ? r.bufferSize
-          : procBufMeta && typeof procBufMeta.byteSize === 'number' && procBufMeta.byteSize > 0
-            ? procBufMeta.byteSize
-            : base.buffer &&
-                base.buffer.desc &&
-                typeof base.buffer.desc.size === 'number' &&
-                base.buffer.desc.size > 0
-              ? base.buffer.desc.size
-              : null;
+    let bufferSize = null;
+    const rawBufSize = base.buffer.size;
+    if (typeof rawBufSize === 'number' && Number.isFinite(rawBufSize) && rawBufSize > 0) {
+      bufferSize = rawBufSize;
+    } else if (typeof r.bufferSize === 'number' && Number.isFinite(r.bufferSize) && r.bufferSize > 0) {
+      bufferSize = r.bufferSize;
+    } else {
+      const procBufMeta =
+        typeof r.bufferId === 'number' &&
+        r.bufferId > 0 &&
+        Number.isInteger(r.bufferId) &&
+        handler.processor &&
+        handler.processor._bufferMeta &&
+        typeof handler.processor._bufferMeta.get === 'function'
+          ? handler.processor._bufferMeta.get(r.bufferId)
+          : null;
+      if (procBufMeta && typeof procBufMeta.byteSize === 'number' && procBufMeta.byteSize > 0) {
+        bufferSize = procBufMeta.byteSize;
+      } else if (
+        base.buffer.desc &&
+        typeof base.buffer.desc.size === 'number' &&
+        base.buffer.desc.size > 0
+      ) {
+        bufferSize = base.buffer.desc.size;
+      }
+    }
     let size = typeof base.size === 'number' && base.size > 0 ? base.size : null;
     if (dyn <= 0) {
       const boundSize =
@@ -789,7 +842,7 @@
           `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} dynamic offset ${dyn} exceeds buffer size ${bufferSize}; using dummy buffer`
         );
         handler._remapLastUsedDummy = true;
-        return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+        return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
       }
       remaining = bufferSize - effectiveOffset;
       if (size !== null && size > remaining) {
@@ -808,7 +861,7 @@
         const storageBound = size !== null ? size : remaining;
         if (storageBound < 4 && neededMin <= 0) {
           handler._remapLastUsedDummy = true;
-          return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+          return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
         }
         if (storageBound >= 4 && storageBound % 4 !== 0) {
           size = Math.floor(storageBound / 4) * 4;
@@ -864,7 +917,7 @@
             `remap-buffer-undersized:${effectiveBgId}:${r.binding}:${neededMin}`,
             `auto-layout remap: bind group ${effectiveBgId} binding ${r.binding} buffer (${currentBound}B) smaller than minBindingSize ${neededMin}B; using dummy buffer`
           );
-          return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+          return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
         }
       }
     }
@@ -873,7 +926,7 @@
       const finalStorageBound = size !== null ? size : remaining;
       if (finalStorageBound !== null && finalStorageBound < 4) {
         handler._remapLastUsedDummy = true;
-        return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+        return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
       }
     }
 
@@ -939,6 +992,21 @@
     }
   }
 
+  function evalRemapViewDimCompat(guards, r, candViewDim, expectedDim, isStorage, multisampled) {
+    const p = _scratchViewDimParams;
+    p.textureDimension = r.textureDimension || (candViewDim === '3d' ? '3d' : candViewDim === '1d' ? '1d' : '2d');
+    p.depthOrArrayLayers = typeof r.depthOrArrayLayers === 'number' && r.depthOrArrayLayers > 0 ? r.depthOrArrayLayers : 1;
+    p.width = null;
+    p.height = null;
+    p.viewDimension = candViewDim;
+    p.baseArrayLayer = r.viewDesc && typeof r.viewDesc.baseArrayLayer === 'number' ? r.viewDesc.baseArrayLayer : 0;
+    p.arrayLayerCount = r.viewDesc && typeof r.viewDesc.arrayLayerCount === 'number' ? r.viewDesc.arrayLayerCount : 0;
+    p.entryViewDimension = expectedDim;
+    p.isStorageTexture = isStorage;
+    p.multisampled = multisampled;
+    return guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+  }
+
   function isSampleTypeMismatchDummyEntry(r) {
     if (!r || !r.isDummy || r.kind !== 'texture') return false;
     if (r.sampleTypeMismatch === true) {
@@ -970,6 +1038,12 @@
     const guards = getLayoutGuards();
     const proc = handler.processor || null;
     const activeDeps = handler._activeRemapDeps || null;
+    const destroyedSet =
+      handler && handler._destroyedDummyObjects ? handler._destroyedDummyObjects : null;
+    const bKind = b.kind;
+    const isUniformKind = bKind === 'uniform';
+    const isBufferKind = isUniformKind || bKind === 'read-only-storage' || bKind === 'storage';
+    const maxPasses = isBufferKind ? 2 : 1;
     let rejectedUnfixableViewDimKind = null;
     let rejectedIntCandIdx = -1;
     let rejectedIntCandFormat = null;
@@ -984,7 +1058,7 @@
       }
     }
     const scanLen = available.length;
-    for (let pass = 0; pass < 2; pass += 1) {
+    for (let pass = 0; pass < maxPasses; pass += 1) {
       for (let step = 0; step < scanLen; step += 1) {
         let i;
         if (exactIdx >= 0) {
@@ -999,7 +1073,7 @@
         if (r.isDummy) {
           if (
             pass === 0 &&
-            b.kind === 'texture' &&
+            bKind === 'texture' &&
             rejectedIntCandIdx < 0 &&
             isSampleTypeMismatchDummyEntry(r)
           ) {
@@ -1033,27 +1107,38 @@
           continue;
         }
         if (!r.resource || r.resource.destroyed === true) continue;
-        if (isMarkedDestroyedObject(handler, r.resource)) continue;
-        if (b.kind === 'uniform') {
+        if (destroyedSet !== null && destroyedSet.has(r.resource)) continue;
+        if (isBufferKind) {
           if (
             !isBufferBindingResource(r.resource) ||
             r.resource.buffer.destroyed === true ||
-            isMarkedDestroyedObject(handler, r.resource.buffer)
+            (destroyedSet !== null && destroyedSet.has(r.resource.buffer))
           ) {
             continue;
           }
-          const isBuf =
-            r.kind === 'uniform' || r.kind === 'storage' || r.kind === 'read-only-storage';
-          if (!isBuf) continue;
-          if (pass === 0 && r.kind !== 'uniform') continue;
+          if (r.kind !== 'uniform' && r.kind !== 'storage' && r.kind !== 'read-only-storage') continue;
+          if (pass === 0) {
+            if (isUniformKind) {
+              if (r.kind !== 'uniform') continue;
+            } else if (r.kind !== bKind && !(bKind === 'read-only-storage' && r.kind === 'storage')) {
+              continue;
+            }
+          }
           if (r.bufferUsage !== null && r.bufferUsage !== undefined) {
-            if ((r.bufferUsage & GPU_BUFFER_USAGE_UNIFORM) === 0) continue;
-          } else if (r.kind !== 'uniform') {
+            const reqUsage = isUniformKind ? GPU_BUFFER_USAGE_UNIFORM : GPU_BUFFER_USAGE_STORAGE;
+            if ((r.bufferUsage & reqUsage) === 0) continue;
+          } else if (isUniformKind) {
+            if (r.kind !== 'uniform') continue;
+          } else if (
+            r.kind !== 'storage' &&
+            !(bKind === 'read-only-storage' && r.kind === 'read-only-storage')
+          ) {
             continue;
           }
           let bufCand = r;
           let liveBufForDep = r.bufferObj || r.resource.buffer;
-          if (Number.isInteger(r.bufferId) && r.bufferId > 0 && proc && proc.buffers) {
+          const hasBufId = typeof r.bufferId === 'number' && r.bufferId > 0 && Number.isInteger(r.bufferId);
+          if (hasBufId && proc && proc.buffers) {
             const liveBuf = proc.buffers.get(r.bufferId);
             if (!liveBuf || liveBuf.destroyed === true) continue;
             if (r.bufferObj && liveBuf !== r.bufferObj) {
@@ -1074,67 +1159,12 @@
             liveBufForDep = liveBuf;
           }
           usedIndices.add(i);
-          if (activeDeps && Number.isInteger(r.bufferId) && r.bufferId > 0) {
+          if (activeDeps && hasBufId) {
             recordRemapBufferDep(activeDeps, r.bufferId, liveBufForDep);
           }
           return handler._remapBufferResourceWithDynamicOffset(bufCand, b, dynOffsets, effectiveBgId);
         }
-        if (b.kind === 'read-only-storage' || b.kind === 'storage') {
-          if (
-            !isBufferBindingResource(r.resource) ||
-            r.resource.buffer.destroyed === true ||
-            isMarkedDestroyedObject(handler, r.resource.buffer)
-          ) {
-            continue;
-          }
-          const isBuf =
-            r.kind === 'uniform' || r.kind === 'storage' || r.kind === 'read-only-storage';
-          if (!isBuf) continue;
-          if (
-            pass === 0 &&
-            !(r.kind === b.kind || (b.kind === 'read-only-storage' && r.kind === 'storage'))
-          ) {
-            continue;
-          }
-          if (r.bufferUsage !== null && r.bufferUsage !== undefined) {
-            if ((r.bufferUsage & GPU_BUFFER_USAGE_STORAGE) === 0) continue;
-          } else if (
-            !(
-              r.kind === 'storage' ||
-              (b.kind === 'read-only-storage' && r.kind === 'read-only-storage')
-            )
-          ) {
-            continue;
-          }
-          let bufCand = r;
-          let liveBufForDep = r.bufferObj || r.resource.buffer;
-          if (Number.isInteger(r.bufferId) && r.bufferId > 0 && proc && proc.buffers) {
-            const liveBuf = proc.buffers.get(r.bufferId);
-            if (!liveBuf || liveBuf.destroyed === true) continue;
-            if (r.bufferObj && liveBuf !== r.bufferObj) {
-              const newRes = { buffer: liveBuf, offset: r.resource.offset || 0 };
-              if (typeof r.resource.size === 'number') newRes.size = r.resource.size;
-              bufCand = {
-                binding: r.binding,
-                kind: r.kind,
-                resource: newRes,
-                bufferId: r.bufferId,
-                bufferUsage: typeof liveBuf.usage === 'number' ? liveBuf.usage : r.bufferUsage,
-                bufferSize: typeof liveBuf.size === 'number' ? liveBuf.size : undefined,
-                hasDynamicOffset: r.hasDynamicOffset,
-                dynamicOffsetIndex: r.dynamicOffsetIndex,
-              };
-            }
-            liveBufForDep = liveBuf;
-          }
-          usedIndices.add(i);
-          if (activeDeps && Number.isInteger(r.bufferId) && r.bufferId > 0) {
-            recordRemapBufferDep(activeDeps, r.bufferId, liveBufForDep);
-          }
-          return handler._remapBufferResourceWithDynamicOffset(bufCand, b, dynOffsets, effectiveBgId);
-        }
-        if (pass > 0) continue;
-        if (b.kind === 'texture') {
+        if (bKind === 'texture') {
           if (r.kind !== 'texture') continue;
           if (!isNonBufferBindingResource(r.resource) || isSamplerResource(r.resource)) continue;
           if (r.resource.texture && r.resource.texture.destroyed === true) continue;
@@ -1169,31 +1199,9 @@
             (chosenView && chosenView.viewDesc && chosenView.viewDesc.dimension) ||
             null;
           if (guards && (r.textureDimension || candViewDim)) {
-            const p = _scratchViewDimParams;
-            p.textureDimension = r.textureDimension || (candViewDim === '3d' ? '3d' : candViewDim === '1d' ? '1d' : '2d');
-            p.depthOrArrayLayers =
-              typeof r.depthOrArrayLayers === 'number' && r.depthOrArrayLayers > 0
-                ? r.depthOrArrayLayers
-                : 1;
-            p.width = null;
-            p.height = null;
-            p.viewDimension = candViewDim;
-            p.baseArrayLayer =
-              r.viewDesc && typeof r.viewDesc.baseArrayLayer === 'number'
-                ? r.viewDesc.baseArrayLayer
-                : 0;
-            p.arrayLayerCount =
-              r.viewDesc && typeof r.viewDesc.arrayLayerCount === 'number'
-                ? r.viewDesc.arrayLayerCount
-                : 0;
-            p.entryViewDimension = expectedDim;
-            p.isStorageTexture = false;
-            p.multisampled = Boolean(b.multisampled);
-            const vd = guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+            const vd = evalRemapViewDimCompat(guards, r, candViewDim, expectedDim, false, Boolean(b.multisampled));
             if (vd.useDummy) {
-              if (!rejectedUnfixableViewDimKind && r.binding === b.binding) {
-                rejectedUnfixableViewDimKind = vd.mismatchKind;
-              }
+              if (!rejectedUnfixableViewDimKind && r.binding === b.binding) rejectedUnfixableViewDimKind = vd.mismatchKind;
               continue;
             }
           }
@@ -1231,7 +1239,7 @@
           }
           return chosenView;
         }
-        if (b.kind === 'storage-texture') {
+        if (bKind === 'storage-texture') {
           if (r.kind !== 'storage-texture') continue;
           if (!isNonBufferBindingResource(r.resource) || isSamplerResource(r.resource)) continue;
           if (r.resource.texture && r.resource.texture.destroyed === true) continue;
@@ -1246,13 +1254,8 @@
               const refreshViewDesc =
                 r.viewDesc && r.viewDesc.mipLevelCount === 1
                   ? r.viewDesc
-                  : copyViewDescWithOverrides(r.viewDesc || EMPTY_TEXTURE_VIEW_DESC, {
-                      mipLevelCount: 1,
-                    });
-              const refreshedView = handler._textureView(
-                r.planeTextureId,
-                refreshViewDesc
-              );
+                  : copyViewDescWithOverrides(r.viewDesc || EMPTY_TEXTURE_VIEW_DESC, { mipLevelCount: 1 });
+              const refreshedView = handler._textureView(r.planeTextureId, refreshViewDesc);
               if (!refreshedView || refreshedView.destroyed === true) {
                 handler._packetError = null;
                 continue;
@@ -1273,55 +1276,25 @@
             (chosenView && chosenView.viewDesc && chosenView.viewDesc.dimension) ||
             null;
           if (guards && (r.textureDimension || candViewDim)) {
-            const p = _scratchViewDimParams;
-            p.textureDimension = r.textureDimension || (candViewDim === '3d' ? '3d' : candViewDim === '1d' ? '1d' : '2d');
-            p.depthOrArrayLayers =
-              typeof r.depthOrArrayLayers === 'number' && r.depthOrArrayLayers > 0
-                ? r.depthOrArrayLayers
-                : 1;
-            p.width = null;
-            p.height = null;
-            p.viewDimension = candViewDim;
-            p.baseArrayLayer =
-              r.viewDesc && typeof r.viewDesc.baseArrayLayer === 'number'
-                ? r.viewDesc.baseArrayLayer
-                : 0;
-            p.arrayLayerCount =
-              r.viewDesc && typeof r.viewDesc.arrayLayerCount === 'number'
-                ? r.viewDesc.arrayLayerCount
-                : 0;
-            p.entryViewDimension = expectedDim;
-            p.isStorageTexture = true;
-            p.multisampled = false;
-            const vd = guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+            const vd = evalRemapViewDimCompat(guards, r, candViewDim, expectedDim, true, false);
             if (vd.useDummy) {
-              if (!rejectedUnfixableViewDimKind && r.binding === b.binding) {
-                rejectedUnfixableViewDimKind = vd.mismatchKind;
-              }
+              if (!rejectedUnfixableViewDimKind && r.binding === b.binding) rejectedUnfixableViewDimKind = vd.mismatchKind;
               continue;
             }
           }
           if (candViewDim && candViewDim !== expectedDim) continue;
-          if (r.textureFormat && b.storageFormat && r.textureFormat !== b.storageFormat) {
-            continue;
-          }
+          if (r.textureFormat && b.storageFormat && r.textureFormat !== b.storageFormat) continue;
           usedIndices.add(i);
           if (activeDeps && Number.isInteger(r.planeTextureId) && r.planeTextureId > 0 && liveTexForDep) {
             recordRemapTextureDep(activeDeps, r.planeTextureId, liveTexForDep);
           }
-          if (
-            b.access !== 'read-only' &&
-            Number.isInteger(r.planeTextureId) &&
-            r.planeTextureId > 0
-          ) {
+          if (b.access !== 'read-only' && Number.isInteger(r.planeTextureId) && r.planeTextureId > 0) {
             const twins = resolveTextureTwins(handler);
-            if (twins && typeof twins.markTextureWritten === 'function') {
-              twins.markTextureWritten(r.planeTextureId);
-            }
+            if (twins && typeof twins.markTextureWritten === 'function') twins.markTextureWritten(r.planeTextureId);
           }
           return chosenView;
         }
-        if (b.kind === 'sampler') {
+        if (bKind === 'sampler') {
           if (r.kind !== 'sampler') continue;
           if (!isNonBufferBindingResource(r.resource) || isTextureViewResource(r.resource)) {
             continue;
@@ -1365,7 +1338,7 @@
       handler._remapDummyFloatTexBindings.push(b);
     }
     handler._remapLastUsedDummy = true;
-    return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
+    return handler._dummyResource(fillSynthLayoutEntryForDummy(b), b.binding);
   }
 
   // Post-pick pass (after all explicit uint/sint bindings have claimed their real integer views):

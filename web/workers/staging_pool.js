@@ -23,6 +23,24 @@
     };
   })();
 
+  function resolveShadowBatcherMod() {
+    if (root && root.PlayGta6StagingShadowBatcher) return root.PlayGta6StagingShadowBatcher;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6StagingShadowBatcher) return globalThis.PlayGta6StagingShadowBatcher;
+    if (typeof require === 'function') { try { return require('./staging_shadow_batcher.js'); } catch (_) { return null; } }
+    return null;
+  }
+
+  function resolveOutTarget(outOrOptions) {
+    if (outOrOptions === undefined || outOrOptions === null) return null;
+    if (typeof outOrOptions !== 'object' || Array.isArray(outOrOptions)) throw new TypeError('out must be an object');
+    if (Object.prototype.hasOwnProperty.call(outOrOptions, 'out')) {
+      if (outOrOptions.out === undefined || outOrOptions.out === null) return null;
+      if (typeof outOrOptions.out !== 'object' || Array.isArray(outOrOptions.out)) throw new TypeError('out must be an object');
+      return outOrOptions.out;
+    }
+    return outOrOptions;
+  }
+
   const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB
   const DEFAULT_MAX_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer / chunked buffer upload
   const MODERATE_PRESSURE_WRITE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB cap under moderate/elevated pressure
@@ -811,6 +829,7 @@
         largeSlabBuckets,
         maxWriteChunkBytes = DEFAULT_MAX_WRITE_CHUNK_BYTES,
         maxScratchBytes = DEFAULT_MAX_SCRATCH_BYTES,
+        shadowBatch,
         now,
       } = options;
 
@@ -1030,6 +1049,10 @@
       this._inFlightQueue = new ChunkRingQueue(16);
       this._gpuDoneInFlightCount = 0;
       this._currentChunk = null;
+      this._lastAllocatedChunk = null;
+      this._shadowBatch = shadowBatch === true;
+      this._shadowBatchDisabled = shadowBatch === false;
+      this._shadowBatcher = null;
       this._pendingMapPromises = new Set();
       this._lastAcquireFresh = false;
       this._uploadScratch = null;
@@ -1505,6 +1528,7 @@
         _bucketIdx: -1,
         _queue: null,
         _queueSlot: -1,
+        _shadowIdx: -1,
       };
 
       this._allChunks.add(chunk);
@@ -1532,6 +1556,7 @@
       chunk.isMapped = false;
       chunk.mapPending = false;
       chunk.mappedView = null;
+      if (chunk._shadowIdx >= 0 && this._shadowBatcher) { this._shadowBatcher.releaseChunk(chunk._shadowIdx); chunk._shadowIdx = -1; }
       this._allChunks.delete(chunk);
       if (chunk.buffer) {
         this._chunkByBuffer.delete(chunk.buffer);
@@ -2635,15 +2660,46 @@
       };
     }
 
+    _getShadowBatcher() {
+      if (this._shadowBatchDisabled || this.mode !== STAGING_MODE.WRITE_BUFFER) return null;
+      if (!this._shadowBatcher) {
+        const mod = resolveShadowBatcherMod();
+        if (!mod || typeof mod.StagingShadowBatcher !== 'function') return null;
+        this._shadowBatcher = new mod.StagingShadowBatcher({ maxWriteChunkBytes: this._effectiveMaxWriteChunkBytes });
+      }
+      return this._shadowBatcher;
+    }
+
+    _flushShadowChunk(chunk, release) {
+      if (!chunk || chunk._shadowIdx < 0 || !this._shadowBatcher) return 0;
+      const idx = chunk._shadowIdx;
+      const q = this.device && this.device.queue;
+      if (release) { chunk._shadowIdx = -1; return this._shadowBatcher.flushAndReleaseChunk(q, chunk.buffer, idx); }
+      return this._shadowBatcher.flushChunk(q, chunk.buffer, idx);
+    }
+
+    _flushAllShadows(release) {
+      if (!this._shadowBatcher || this._activeChunks.length === 0) return 0;
+      let calls = 0;
+      for (let i = 0; i < this._activeChunks.length; i += 1) {
+        const c = this._activeChunks[i];
+        if (c && !c.destroyed && c._shadowIdx >= 0) calls += this._flushShadowChunk(c, release);
+      }
+      return calls;
+    }
+
+    flush() {
+      this._assertNotDestroyed();
+      return this._deviceLost ? 0 : this._flushAllShadows(false);
+    }
+
     /**
-     * Unmap any active mapped staging chunks prior to `device.queue.submit()`.
-     * Called automatically by `endFrame()` if not invoked explicitly beforehand.
+     * Unmap mapped staging chunks or flush dirty writeBuffer CPU shadows prior to `queue.submit()`.
      */
     prepareSubmit() {
       this._assertNotDestroyed();
-      if (this._deviceLost || this.mode !== STAGING_MODE.MAPPED) {
-        return;
-      }
+      if (this._deviceLost) return;
+      if (this.mode !== STAGING_MODE.MAPPED) { this._flushAllShadows(true); return; }
       for (let i = 0; i < this._activeChunks.length; i += 1) {
         const chunk = this._activeChunks[i];
         if (!chunk.destroyed && chunk.isMapped) {
@@ -2701,6 +2757,8 @@
         safeUnmapGpuBuffer(chunk.buffer);
         chunk.isMapped = false;
         chunk.mappedView = null;
+      } else if (chunk._shadowIdx >= 0) {
+        this._flushShadowChunk(chunk, true);
       }
 
       this._putIntoInFlight(chunk, this._currentFrame < 0 ? 0 : this._currentFrame);
@@ -2931,6 +2989,9 @@
         }
 
         if (!chunk) {
+          if (this._currentChunk && this._currentChunk._shadowIdx >= 0) {
+            this._flushShadowChunk(this._currentChunk, true);
+          }
           chunk = this._acquireChunk(alignedSize, false);
           isFreshBuffer = this._lastAcquireFresh;
           offset = 0;
@@ -2940,6 +3001,7 @@
         }
       }
 
+      this._lastAllocatedChunk = chunk;
       chunk.lastUsedFrame = this._currentFrame;
       chunk.lastUsedSeq = ++this._lruSeq;
 
@@ -3217,53 +3279,60 @@
      * @param {Uint8Array | ArrayBufferView | ArrayBuffer | SharedArrayBuffer} srcBytes
      * @param {object | { out?: object | null } | null} [outOrOptions]
      */
-    stageBufferUpload(encoder, dstBuffer, dstOffset, srcBytes, outOrOptions) {
+    _validateBufferUpload(encoder, dstBuffer, dstOffset, label) {
       this._assertDeviceReady();
       if (!encoder || typeof encoder.copyBufferToBuffer !== 'function') {
-        throw new TypeError('stageBufferUpload requires an encoder with copyBufferToBuffer()');
+        throw new TypeError(`${label} requires an encoder with copyBufferToBuffer()`);
       }
       if (!dstBuffer || typeof dstBuffer !== 'object') {
-        throw new TypeError('stageBufferUpload requires a destination GPUBuffer');
+        throw new TypeError(`${label} requires a destination GPUBuffer`);
       }
       assertNonNegativeInteger(dstOffset, 'dstOffset');
       if (dstOffset % WEBGPU_BUFFER_COPY_ALIGNMENT !== 0) {
-        throw new RangeError(
-          `dstOffset (${dstOffset}) must be a multiple of ${WEBGPU_BUFFER_COPY_ALIGNMENT}`
-        );
+        throw new RangeError(`dstOffset (${dstOffset}) must be a multiple of ${WEBGPU_BUFFER_COPY_ALIGNMENT}`);
       }
+    }
 
-      let outTarget = null;
-      if (outOrOptions !== undefined && outOrOptions !== null) {
-        if (typeof outOrOptions !== 'object' || Array.isArray(outOrOptions)) {
-          throw new TypeError('out must be an object');
-        }
-        if (Object.prototype.hasOwnProperty.call(outOrOptions, 'out')) {
-          if (outOrOptions.out !== undefined && outOrOptions.out !== null) {
-            if (typeof outOrOptions.out !== 'object' || Array.isArray(outOrOptions.out)) {
-              throw new TypeError('out must be an object');
-            }
-            outTarget = outOrOptions.out;
-          }
-        } else {
-          outTarget = outOrOptions;
-        }
+    _finishUploadResult(outTarget, buffer, offset, size, srcByteLength, countZeroAlloc) {
+      if (outTarget !== null) {
+        if (countZeroAlloc) this._zeroAllocAcquires += 1;
+        outTarget.buffer = buffer; outTarget.offset = offset; outTarget.size = size; outTarget.srcByteLength = srcByteLength;
+        return outTarget;
       }
+      return { buffer, offset, size, srcByteLength };
+    }
 
+    _writeSliceDirect(sliceBuffer, sliceOffset, sliceView, srcChunk, alignedLen, fromSab) {
+      if (this._lastAllocatedChunk && this._lastAllocatedChunk._shadowIdx >= 0) {
+        this._flushShadowChunk(this._lastAllocatedChunk, false);
+      }
+      const needsPad = alignedLen !== srcChunk.byteLength;
+      if (sliceView) {
+        sliceView.set(srcChunk, 0);
+        if (needsPad) sliceView.fill(0, srcChunk.byteLength, alignedLen);
+        return false;
+      }
+      if (!fromSab && !needsPad) {
+        this.device.queue.writeBuffer(sliceBuffer, sliceOffset, srcChunk);
+        return false;
+      }
+      if (fromSab && !needsPad && sharedUploadProbe.tryWriteBufferShared(this.device.queue, sliceBuffer, sliceOffset, srcChunk)) {
+        return false;
+      }
+      const scratch = this._acquireUploadScratch(alignedLen);
+      const dst = this._getUploadScratchView(scratch, alignedLen);
+      dst.set(srcChunk, 0);
+      if (needsPad) dst.fill(0, srcChunk.byteLength, alignedLen);
+      this.device.queue.writeBuffer(sliceBuffer, sliceOffset, dst);
+      return fromSab;
+    }
+
+    stageBufferUpload(encoder, dstBuffer, dstOffset, srcBytes, outOrOptions) {
+      this._validateBufferUpload(encoder, dstBuffer, dstOffset, 'stageBufferUpload');
+      const outTarget = resolveOutTarget(outOrOptions);
       const src = toUint8Array(srcBytes, 'stageBufferUpload');
       if (src.byteLength === 0) {
-        if (outTarget !== null) {
-          outTarget.buffer = null;
-          outTarget.offset = 0;
-          outTarget.size = 0;
-          outTarget.srcByteLength = 0;
-          return outTarget;
-        }
-        return {
-          buffer: null,
-          offset: 0,
-          size: 0,
-          srcByteLength: 0,
-        };
+        return this._finishUploadResult(outTarget, null, 0, 0, 0, false);
       }
 
       const copySize = alignBufferSize(src.byteLength);
@@ -3272,12 +3341,17 @@
       const chunkMax = this._effectiveMaxWriteChunkBytes;
 
       if (
+        this._shadowBatch &&
         this.mode !== STAGING_MODE.MAPPED &&
-        (!this.device.queue || typeof this.device.queue.writeBuffer !== 'function')
+        copySize <= chunkMax &&
+        copySize <= this.chunkSize &&
+        this._resolveLargeSlabBucket(copySize) === 0
       ) {
-        throw new TypeError(
-          'stageBufferUpload in writeBuffer mode requires device.queue.writeBuffer()'
-        );
+        return this.stageBufferUploadRange(encoder, dstBuffer, dstOffset, src, 0, src.byteLength, outTarget);
+      }
+
+      if (this.mode !== STAGING_MODE.MAPPED && (!this.device.queue || typeof this.device.queue.writeBuffer !== 'function')) {
+        throw new TypeError('stageBufferUpload in writeBuffer mode requires device.queue.writeBuffer()');
       }
 
       let firstBuffer = null;
@@ -3288,124 +3362,102 @@
         for (let off = 0; off < src.byteLength; off += chunkMax) {
           const rawChunkLen = Math.min(chunkMax, src.byteLength - off);
           const alignedChunkLen = alignBufferSize(rawChunkLen);
-          const chunkNeedsPad = alignedChunkLen !== rawChunkLen;
-          const slice = this._allocateInternal(
-            alignedChunkLen,
-            WEBGPU_BUFFER_COPY_ALIGNMENT,
-            this._internalSliceScratch,
-            false
-          );
+          const slice = this._allocateInternal(alignedChunkLen, WEBGPU_BUFFER_COPY_ALIGNMENT, this._internalSliceScratch, false);
           const sliceBuffer = slice.buffer;
           const sliceOffset = slice.offset;
           const sliceView = slice.view;
           this._internalSliceScratch.buffer = null;
           this._internalSliceScratch.view = undefined;
-
-          if (firstBuffer === null) {
-            firstBuffer = sliceBuffer;
-            firstOffset = sliceOffset;
+          if (firstBuffer === null) { firstBuffer = sliceBuffer; firstOffset = sliceOffset; }
+          if (this._writeSliceDirect(sliceBuffer, sliceOffset, sliceView, src.subarray(off, off + rawChunkLen), alignedChunkLen, fromSab)) {
+            usedSabCopy = true;
           }
-
-          const srcChunk = src.subarray(off, off + rawChunkLen);
-          if (sliceView) {
-            sliceView.set(srcChunk, 0);
-            if (chunkNeedsPad) {
-              sliceView.fill(0, rawChunkLen, alignedChunkLen);
-            }
-          } else if (!fromSab && !chunkNeedsPad) {
-            this.device.queue.writeBuffer(sliceBuffer, sliceOffset, srcChunk);
-          } else if (
-            fromSab &&
-            !chunkNeedsPad &&
-            sharedUploadProbe.tryWriteBufferShared(this.device.queue, sliceBuffer, sliceOffset, srcChunk)
-          ) {
-            // Zero-copy SAB chunk writeBuffer succeeded.
-          } else {
-            const scratch = this._acquireUploadScratch(alignedChunkLen);
-            const dst = this._getUploadScratchView(scratch, alignedChunkLen);
-            dst.set(srcChunk, 0);
-            if (chunkNeedsPad) {
-              dst.fill(0, rawChunkLen, alignedChunkLen);
-            }
-            if (fromSab) {
-              usedSabCopy = true;
-            }
-            this.device.queue.writeBuffer(sliceBuffer, sliceOffset, dst);
-          }
-
           encoder.copyBufferToBuffer(sliceBuffer, sliceOffset, dstBuffer, dstOffset + off, alignedChunkLen);
         }
-
-        if (needsPad) {
-          this._alignPadCount += 1;
-        }
-        if (usedSabCopy) {
-          this._sabCopyCount += 1;
-        }
+        if (needsPad) this._alignPadCount += 1;
+        if (usedSabCopy) this._sabCopyCount += 1;
         this._chunkedWrites += 1;
       } else {
-        const slice = this._allocateInternal(
-          copySize,
-          WEBGPU_BUFFER_COPY_ALIGNMENT,
-          this._internalSliceScratch,
-          false
-        );
+        const slice = this._allocateInternal(copySize, WEBGPU_BUFFER_COPY_ALIGNMENT, this._internalSliceScratch, false);
         firstBuffer = slice.buffer;
         firstOffset = slice.offset;
         const sliceView = slice.view;
         this._internalSliceScratch.buffer = null;
         this._internalSliceScratch.view = undefined;
-
-        if (sliceView) {
-          sliceView.set(src, 0);
-          if (needsPad) {
-            sliceView.fill(0, src.byteLength, copySize);
-            this._alignPadCount += 1;
-          }
-        } else if (!fromSab && !needsPad) {
-          this.device.queue.writeBuffer(firstBuffer, firstOffset, src);
-        } else if (
-          fromSab &&
-          !needsPad &&
-          sharedUploadProbe.tryWriteBufferShared(this.device.queue, firstBuffer, firstOffset, src)
-        ) {
-          // Zero-copy SAB direct writeBuffer succeeded.
-        } else {
-          const scratch = this._acquireUploadScratch(copySize);
-          const dst = this._getUploadScratchView(scratch, copySize);
-          dst.set(src, 0);
-          if (needsPad) {
-            dst.fill(0, src.byteLength, copySize);
-            this._alignPadCount += 1;
-          }
-          if (fromSab) {
-            this._sabCopyCount += 1;
-          }
-          this.device.queue.writeBuffer(firstBuffer, firstOffset, dst);
-        }
-
+        const usedSab = this._writeSliceDirect(firstBuffer, firstOffset, sliceView, src, copySize, fromSab);
+        if (needsPad) this._alignPadCount += 1;
+        if (usedSab) this._sabCopyCount += 1;
         encoder.copyBufferToBuffer(firstBuffer, firstOffset, dstBuffer, dstOffset, copySize);
       }
 
       this._bytesUploaded += copySize;
       this._frameBytesUploaded += copySize;
-      this._recordActivityTime();
+      return this._finishUploadResult(outTarget, firstBuffer, firstOffset, copySize, src.byteLength, true);
+    }
 
-      if (outTarget !== null) {
-        this._zeroAllocAcquires += 1;
-        outTarget.buffer = firstBuffer;
-        outTarget.offset = firstOffset;
-        outTarget.size = copySize;
-        outTarget.srcByteLength = src.byteLength;
-        return outTarget;
+    /**
+     * Zero-alloc range buffer upload (`srcBytes[srcOffset .. srcOffset + byteLength)`).
+     * Accumulates `'writeBuffer'` uploads into pooled CPU shadow chunks flushed on rollover,
+     * `prepareSubmit()`, or `flush()`.
+     */
+    stageBufferUploadRange(encoder, dstBuffer, dstOffset, srcBytes, srcOffset, byteLength, outOrOptions) {
+      this._validateBufferUpload(encoder, dstBuffer, dstOffset, 'stageBufferUploadRange');
+      const outTarget = resolveOutTarget(outOrOptions);
+      const src = srcBytes instanceof Uint8Array ? srcBytes : toUint8Array(srcBytes, 'stageBufferUploadRange');
+      const off = srcOffset === undefined ? 0 : srcOffset;
+      assertNonNegativeInteger(off, 'srcOffset');
+      const len = byteLength === undefined ? src.byteLength - off : byteLength;
+      assertNonNegativeInteger(len, 'byteLength');
+      if (off + len > src.byteLength) {
+        throw new RangeError(`stageBufferUploadRange out of bounds (${off}+${len} > ${src.byteLength})`);
+      }
+      if (len === 0) return this._finishUploadResult(outTarget, null, 0, 0, 0, false);
+
+      const copySize = align4Fast(len);
+      const needsPad = copySize !== len;
+      const chunkMax = this._effectiveMaxWriteChunkBytes;
+      if (this.mode !== STAGING_MODE.MAPPED) {
+        if (!this.device.queue || typeof this.device.queue.writeBuffer !== 'function') {
+          throw new TypeError('stageBufferUploadRange in writeBuffer mode requires device.queue.writeBuffer()');
+        }
+        if (copySize <= chunkMax && copySize <= this.chunkSize && this._resolveLargeSlabBucket(copySize) === 0) {
+          const batcher = this._getShadowBatcher();
+          if (batcher !== null) {
+            const slice = this._allocateInternal(copySize, WEBGPU_BUFFER_COPY_ALIGNMENT, this._internalSliceScratch, false);
+            const chunk = this._lastAllocatedChunk;
+            const firstBuffer = slice.buffer;
+            const firstOffset = slice.offset;
+            this._internalSliceScratch.buffer = null;
+            this._internalSliceScratch.view = undefined;
+            if (chunk._shadowIdx < 0) chunk._shadowIdx = batcher.acquireChunk(chunk.size, firstBuffer);
+            batcher.writeRange(chunk._shadowIdx, firstOffset, src, off, len, copySize);
+            batcher.enqueueCopy(chunk._shadowIdx, encoder, dstBuffer, firstOffset, dstOffset, copySize);
+            if (needsPad) this._alignPadCount += 1;
+            if (isSharedBuffer(src.buffer)) this._sabCopyCount += 1;
+            this._bytesUploaded += copySize;
+            this._frameBytesUploaded += copySize;
+            return this._finishUploadResult(outTarget, firstBuffer, firstOffset, copySize, len, true);
+          }
+        }
+      } else if (copySize <= chunkMax) {
+        const slice = this._allocateInternal(copySize, WEBGPU_BUFFER_COPY_ALIGNMENT, this._internalSliceScratch, false);
+        const firstBuffer = slice.buffer;
+        const firstOffset = slice.offset;
+        const sliceView = slice.view;
+        this._internalSliceScratch.buffer = null;
+        this._internalSliceScratch.view = undefined;
+        const mod = resolveShadowBatcherMod();
+        if (mod && typeof mod.copyRangeBytes === 'function') mod.copyRangeBytes(sliceView, 0, src, off, len, copySize);
+        else { sliceView.set(src.subarray(off, off + len), 0); if (needsPad) sliceView.fill(0, len, copySize); }
+        if (needsPad) this._alignPadCount += 1;
+        encoder.copyBufferToBuffer(firstBuffer, firstOffset, dstBuffer, dstOffset, copySize);
+        this._bytesUploaded += copySize;
+        this._frameBytesUploaded += copySize;
+        return this._finishUploadResult(outTarget, firstBuffer, firstOffset, copySize, len, true);
       }
 
-      return {
-        buffer: firstBuffer,
-        offset: firstOffset,
-        size: copySize,
-        srcByteLength: src.byteLength,
-      };
+      const sub = off === 0 && len === src.byteLength ? src : src.subarray(off, off + len);
+      return this.stageBufferUpload(encoder, dstBuffer, dstOffset, sub, outTarget);
     }
 
     /**
@@ -3438,34 +3490,11 @@
         throw new TypeError('stageTextureUpload requires a layout options object');
       }
 
-      let outTarget = null;
-      if (layout.out !== undefined && layout.out !== null) {
-        if (typeof layout.out !== 'object' || Array.isArray(layout.out)) {
-          throw new TypeError('out must be an object');
-        }
-        outTarget = layout.out;
-      }
-      if (outOrOptions !== undefined && outOrOptions !== null) {
-        if (typeof outOrOptions !== 'object' || Array.isArray(outOrOptions)) {
-          throw new TypeError('out must be an object');
-        }
-        let argOut = null;
-        if (Object.prototype.hasOwnProperty.call(outOrOptions, 'out')) {
-          if (outOrOptions.out !== undefined && outOrOptions.out !== null) {
-            if (typeof outOrOptions.out !== 'object' || Array.isArray(outOrOptions.out)) {
-              throw new TypeError('out must be an object');
-            }
-            argOut = outOrOptions.out;
-          }
-        } else {
-          argOut = outOrOptions;
-        }
-        if (argOut !== null) {
-          if (outTarget !== null && outTarget !== argOut) {
-            throw new RangeError('Conflicting out scratch targets');
-          }
-          outTarget = argOut;
-        }
+      let outTarget = resolveOutTarget(layout.out !== undefined ? { out: layout.out } : null);
+      const argOut = resolveOutTarget(outOrOptions);
+      if (argOut !== null) {
+        if (outTarget !== null && outTarget !== argOut) throw new RangeError('Conflicting out scratch targets');
+        outTarget = argOut;
       }
 
       const src = toUint8Array(srcBytes, 'stageTextureUpload');
@@ -3518,6 +3547,9 @@
         this._internalSliceScratch,
         false
       );
+      if (this._lastAllocatedChunk && this._lastAllocatedChunk._shadowIdx >= 0) {
+        this._flushShadowChunk(this._lastAllocatedChunk, false);
+      }
       const sliceBuffer = slice.buffer;
       const sliceOffset = slice.offset;
       const sliceView = slice.view;
@@ -3716,6 +3748,7 @@
           ? this._uploadScratch.byteLength
           : 0;
       this._clearUploadScratch();
+      if (this._shadowBatcher) this._shadowBatcher.trimPool(0);
       return released;
     }
 
@@ -3831,6 +3864,7 @@
           LOW_RAM_WRITE_CHUNK_BYTES
         );
       }
+      if (this._shadowBatcher) this._shadowBatcher.setMaxWriteChunkBytes(this._effectiveMaxWriteChunkBytes);
       return normalized;
     }
 
@@ -3920,7 +3954,9 @@
       this._inFlightQueue.clear();
       this._gpuDoneInFlightCount = 0;
       this._currentChunk = null;
+      this._lastAllocatedChunk = null;
       this._clearUploadScratch();
+      if (this._shadowBatcher) this._shadowBatcher.reset(true);
       this._retiredListPool.length = 0;
       this._internalSliceScratch.buffer = null;
       this._internalSliceScratch.view = undefined;
@@ -4163,6 +4199,7 @@
         mapAsyncFailures: sanitizeNonNegativeCounter(this._mapAsyncFailures),
         deviceLost: this._deviceLost,
         destroyed: this._destroyed,
+        shadowBatcher: this._shadowBatcher ? this._shadowBatcher.getStats() : null,
       };
     }
 
@@ -4227,6 +4264,7 @@
       this._destroyed = true;
       this._deviceLost = false;
       this._releaseAllBuffersAndState();
+      if (this._shadowBatcher) { this._shadowBatcher.destroy(); this._shadowBatcher = null; }
     }
   }
 

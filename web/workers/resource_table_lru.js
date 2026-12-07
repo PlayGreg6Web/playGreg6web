@@ -316,6 +316,8 @@
     table._maxBindGroups = maxBindGroups;
     /** @type {Map<string, object>} */
     table._bindGroupCache = new Map();
+    table._lruHead = null;
+    table._lruTail = null;
     table._bindGroupMruKey = null;
     /** @type {Map<string, Set<string>>} */
     table._bindGroupResourceRefs = new Map();
@@ -1116,12 +1118,22 @@
     return 0;
   }
 
+  function unlinkBindGroupLruOnTable(table, entry) {
+    if (!entry) return;
+    const prev = entry._prev, next = entry._next;
+    if (prev !== null) prev._next = next; else if (table._lruHead === entry) table._lruHead = next;
+    if (next !== null) next._prev = prev; else if (table._lruTail === entry) table._lruTail = prev;
+    entry._prev = null; entry._next = null;
+  }
+  function pushHeadBindGroupLruOnTable(table, entry) {
+    const oldHead = table._lruHead;
+    entry._prev = null; entry._next = oldHead;
+    if (oldHead !== null) oldHead._prev = entry; else table._lruTail = entry;
+    table._lruHead = entry; table._bindGroupMruKey = entry.key;
+  }
   function touchBindGroupLruOnTable(table, cacheKey, entry) {
-    if (table._bindGroupCache.size > 1 && table._bindGroupMruKey !== cacheKey) {
-      table._bindGroupCache.delete(cacheKey);
-      table._bindGroupCache.set(cacheKey, entry);
-      table._bindGroupMruKey = cacheKey;
-    }
+    if (!entry || table._lruHead === entry) return;
+    unlinkBindGroupLruOnTable(table, entry); pushHeadBindGroupLruOnTable(table, entry);
   }
 
   function addBindGroupResourceRefsOnTable(table, cacheKey, stamps) {
@@ -1267,8 +1279,9 @@
     if (!table._bindGroupCache.delete(cacheKey)) {
       return false;
     }
+    unlinkBindGroupLruOnTable(table, entry);
     if (table._bindGroupMruKey === cacheKey) {
-      table._bindGroupMruKey = null;
+      table._bindGroupMruKey = table._lruHead !== null ? table._lruHead.key : null;
     }
     detachFastBgSlotOnTable(table, entry);
     if (entry) {
@@ -1690,6 +1703,7 @@
 
     const existing = table._bindGroupCache.get(cacheKey);
     if (existing !== undefined) {
+      unlinkBindGroupLruOnTable(table, existing);
       detachFastBgSlotOnTable(table, existing);
       if (Array.isArray(existing.stamps)) {
         removeBindGroupResourceRefsOnTable(table, cacheKey, existing.stamps);
@@ -1701,9 +1715,9 @@
       table._bindGroupCache.delete(cacheKey);
     } else {
       while (table._bindGroupCache.size >= table._maxBindGroups) {
-        const oldestKey = table._bindGroupCache.keys().next().value;
-        const oldestEntry = table._bindGroupCache.get(oldestKey);
-        evictBindGroupEntryOnTable(table, oldestKey, oldestEntry, 'lru');
+        const oldestEntry = table._lruTail;
+        if (oldestEntry === null) break;
+        evictBindGroupEntryOnTable(table, oldestEntry.key, oldestEntry, 'lru');
       }
     }
 
@@ -1715,9 +1729,11 @@
       slotSnapshot,
       fastSlotIndex: -1,
       evicted: false,
+      _prev: null,
+      _next: null,
     };
     table._bindGroupCache.set(cacheKey, entry);
-    table._bindGroupMruKey = cacheKey;
+    pushHeadBindGroupLruOnTable(table, entry);
     addBindGroupResourceRefsOnTable(table, cacheKey, stamps);
     if (slotSnapshot) {
       addBindGroupSlotRefsOnTable(table, cacheKey, slotSnapshot);
@@ -1825,15 +1841,19 @@
       }
     }
     if (count > 0) {
-      for (const entry of table._bindGroupCache.values()) {
-        if (entry) {
-          entry.evicted = true;
-          entry.fastSlotIndex = -1;
-          clearBindGroupEntryRefs(entry);
-        }
+      for (let cur = table._lruHead; cur !== null; ) {
+        const next = cur._next;
+        cur.evicted = true;
+        cur.fastSlotIndex = -1;
+        cur._prev = null;
+        cur._next = null;
+        clearBindGroupEntryRefs(cur);
+        cur = next;
       }
       table._bindGroupCache.clear();
     }
+    table._lruHead = null;
+    table._lruTail = null;
     table._bindGroupMruKey = null;
     table._bindGroupResourceRefs.clear();
     if (table._bindGroupRefsByBucket) {
@@ -1854,13 +1874,14 @@
       return 0;
     }
     let evicted = 0;
-    for (const cacheKey of table._bindGroupCache.keys()) {
-      const entry = table._bindGroupCache.get(cacheKey);
-      if (entry !== undefined && !isBindGroupEntryValidOnTable(table, entry)) {
-        if (evictBindGroupEntryOnTable(table, cacheKey, entry, 'stale')) {
+    for (let cur = table._lruHead; cur !== null; ) {
+      const next = cur._next;
+      if (!isBindGroupEntryValidOnTable(table, cur)) {
+        if (evictBindGroupEntryOnTable(table, cur.key, cur, 'stale')) {
           evicted += 1;
         }
       }
+      cur = next;
     }
     return evicted;
   }

@@ -573,6 +573,8 @@
     target._activePipeline = null;
     target._activeComputePipeline = null;
     target._boundPass = null;
+    target._boundPassIsNative = false;
+    target._boundPassHas5ArgSetBg = false;
     target._boundPipeline = null;
 
     // Fast bind-group slots 0..7 + lazy overflow Map for slots >= 8.
@@ -727,6 +729,8 @@
 
   function clearBoundPassState(exec) {
     exec._boundPass = null;
+    exec._boundPassIsNative = false;
+    exec._boundPassHas5ArgSetBg = false;
     exec._boundPipeline = null;
     clearBoundBindGroups(exec);
     clearBoundVertexBuffers(exec);
@@ -746,6 +750,11 @@
     if (exec._boundPass !== pass) {
       clearBoundPassState(exec);
       exec._boundPass = pass;
+      const isNative = isNativeWebGpuPass(pass);
+      exec._boundPassIsNative = isNative;
+      exec._boundPassHas5ArgSetBg =
+        isNative ||
+        Boolean(pass && typeof pass.setBindGroup === 'function' && pass.setBindGroup.length >= 5);
     }
   }
 
@@ -804,6 +813,72 @@
     if (exec._boundBgOverflow !== null && exec._boundBgOverflow.size > 0) {
       for (const [groupIndex, rec] of exec._boundBgOverflow.entries()) {
         if (rec && rec.bindGroup === bindGroup) {
+          exec._boundBgOverflow.delete(groupIndex);
+        }
+      }
+    }
+  }
+
+  function bindGroupRefsResource(bg, resource) {
+    if (bg === resource) {
+      return true;
+    }
+    if (!bg || typeof bg !== 'object') {
+      return false;
+    }
+    if (bg.cbvBuffer === resource || bg.textureView === resource || bg.sampler === resource) {
+      return true;
+    }
+    const entries = Array.isArray(bg.entries)
+      ? bg.entries
+      : bg.desc && Array.isArray(bg.desc.entries)
+        ? bg.desc.entries
+        : null;
+    if (entries !== null) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const e = entries[i];
+        if (!e || typeof e !== 'object') continue;
+        const r = e.resource;
+        if (r === resource) return true;
+        if (
+          r &&
+          typeof r === 'object' &&
+          (r.buffer === resource ||
+            r.texture === resource ||
+            r.textureView === resource ||
+            r.sampler === resource)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function invalidateBoundBindGroupsByResource(exec, resource) {
+    if (!resource) {
+      return;
+    }
+    let bgMask = exec._boundBgMask;
+    while (bgMask !== 0) {
+      const bit = bgMask & -bgMask;
+      const slot = 31 - Math.clz32(bit);
+      bgMask ^= bit;
+      const bg = exec._boundBgGroups[slot];
+      if (!exec._isBindGroupLive(bg) || bindGroupRefsResource(bg, resource)) {
+        exec._boundBgMask &= ~bit;
+        exec._boundBgGroups[slot] = null;
+        exec._boundBgHasDyn[slot] = 0;
+        exec._boundBgDynLen[slot] = 0;
+        if ((exec._stagedBgMask & bit) !== 0) {
+          exec._dirtyBgMask |= bit;
+        }
+      }
+    }
+    if (exec._boundBgOverflow !== null && exec._boundBgOverflow.size > 0) {
+      for (const [groupIndex, rec] of exec._boundBgOverflow.entries()) {
+        const bg = rec ? rec.bindGroup : null;
+        if (!exec._isBindGroupLive(bg) || bindGroupRefsResource(bg, resource)) {
           exec._boundBgOverflow.delete(groupIndex);
         }
       }
@@ -1053,13 +1128,14 @@
     hasDyn,
     src,
     start,
-    explicitLen
+    explicitLen,
+    skipLiveCheck = false
   ) {
     if (
       exec._elideRedundantBindGroups &&
       (exec._boundBgMask & bit) !== 0 &&
-      exec._isBindGroupLive(bindGroup) &&
       exec._boundBgGroups[slot] === bindGroup &&
+      (skipLiveCheck === true || exec._isBindGroupLive(bindGroup)) &&
       fastDynamicOffsetsEqual(exec, slot, hasDyn, src, start, explicitLen)
     ) {
       syncFastBgDirtyBit(exec, slot, bit, bindGroup, hasDyn, src, start, explicitLen);
@@ -1071,10 +1147,7 @@
         pass.setBindGroup(slot, bindGroup, EMPTY_UINT32_ARRAY);
       } else if (start === 0 && len === src.length) {
         pass.setBindGroup(slot, bindGroup, src);
-      } else if (
-        src instanceof Uint32Array &&
-        (isNativeWebGpuPass(pass) || pass.setBindGroup.length >= 5)
-      ) {
+      } else if (src instanceof Uint32Array && exec._boundPassHas5ArgSetBg) {
         pass.setBindGroup(slot, bindGroup, src, start, len);
       } else {
         const slice =
@@ -1101,7 +1174,8 @@
     bindGroup,
     dynamicOffsets,
     dynStart = 0,
-    dynLen = -1
+    dynLen = -1,
+    skipLiveCheck = false
   ) {
     syncPassTracking(exec, pass);
     const hasDyn = dynamicOffsets !== null && dynamicOffsets !== undefined ? 1 : 0;
@@ -1116,7 +1190,8 @@
         hasDyn,
         hasDyn === 1 ? dynamicOffsets : null,
         dynStart,
-        dynLen
+        dynLen,
+        skipLiveCheck
       );
       if (!bound) {
         exec._stats.redundantBindGroupSkips += 1;
@@ -1128,15 +1203,12 @@
     }
 
     const offsets = hasDyn === 1 ? dynamicOffsets : null;
-    if (
-      exec._elideRedundantBindGroups &&
-      exec._boundBgOverflow !== null &&
-      exec._isBindGroupLive(bindGroup)
-    ) {
+    if (exec._elideRedundantBindGroups && exec._boundBgOverflow !== null) {
       const bound = exec._boundBgOverflow.get(groupIndex);
       if (
         bound &&
         bound.bindGroup === bindGroup &&
+        (skipLiveCheck === true || exec._isBindGroupLive(bindGroup)) &&
         dynamicOffsetsRangeEqual(bound, offsets, dynStart, dynLen)
       ) {
         exec._stats.redundantBindGroupSkips += 1;
@@ -1152,10 +1224,7 @@
         pass.setBindGroup(groupIndex, bindGroup, EMPTY_UINT32_ARRAY);
       } else if (dynStart === 0 && len === offsets.length) {
         pass.setBindGroup(groupIndex, bindGroup, offsets);
-      } else if (
-        offsets instanceof Uint32Array &&
-        (isNativeWebGpuPass(pass) || pass.setBindGroup.length >= 5)
-      ) {
+      } else if (offsets instanceof Uint32Array && exec._boundPassHas5ArgSetBg) {
         pass.setBindGroup(groupIndex, bindGroup, offsets, dynStart, len);
       } else {
         const slice =
@@ -1436,7 +1505,7 @@
         return BIND_STATUS_ELIDED;
       }
     }
-    if (isNativeWebGpuPass(pass)) {
+    if (exec._boundPassIsNative) {
       const emit = exec._emitBlendConstant;
       emit.r = bc.r;
       emit.g = bc.g;
@@ -2795,7 +2864,8 @@
             hasDyn,
             bgDynSrc[slot],
             bgDynStart[slot],
-            bgDynLen[slot]
+            bgDynLen[slot],
+            true
           );
           if (!bound) {
             bindGroupsElided += 1;
@@ -2842,7 +2912,8 @@
             entry.bindGroup,
             entry.dynamicOffsets || null,
             entry.dynStart || 0,
-            entry.dynLen !== undefined ? entry.dynLen : -1
+            entry.dynLen !== undefined ? entry.dynLen : -1,
+            true
           );
           if (!bound) {
             bindGroupsElided += 1;
@@ -3043,6 +3114,10 @@
       invalidateBoundBindGroup(this, bindGroup);
     }
 
+    invalidateBoundBindGroupsByResource(resource) {
+      invalidateBoundBindGroupsByResource(this, resource);
+    }
+
     invalidateBoundPipeline(pipeline) {
       invalidateBoundPipeline(this, pipeline);
     }
@@ -3177,8 +3252,8 @@
       return bindPipelineOnPass(this, pass, gpuPipeline);
     }
 
-    bindBindGroupOnPass(pass, groupIndex, bindGroup, dynamicOffsets, dynStart = 0, dynLen = -1) {
-      return bindBindGroupOnPass(this, pass, groupIndex, bindGroup, dynamicOffsets, dynStart, dynLen);
+    bindBindGroupOnPass(pass, groupIndex, bindGroup, dynamicOffsets, dynStart = 0, dynLen = -1, skipLiveCheck = false) {
+      return bindBindGroupOnPass(this, pass, groupIndex, bindGroup, dynamicOffsets, dynStart, dynLen, skipLiveCheck);
     }
 
     bindVertexBufferOnPass(pass, slot, buffer, offset, size) {
@@ -3287,6 +3362,7 @@
     syncPassTracking,
     invalidateBoundBufferSlot,
     invalidateBoundBindGroup,
+    invalidateBoundBindGroupsByResource,
     invalidateBoundPipeline,
     resetState,
     fastDynamicOffsetsEqual,

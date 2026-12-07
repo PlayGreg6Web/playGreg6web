@@ -909,7 +909,8 @@
         ? `d${Number(rawUsage) >>> 0}`
         : 'u';
 
-    const extraViewKey = extractExtraViewKeyOnly(srcA, srcB);
+    const extraViewKey =
+      kind === 'buffer' || kind === 'sampler' ? '' : extractExtraViewKeyOnly(srcA, srcB);
     const handleTok = handle !== null ? `d${handle}` : directResource !== null ? 'r1' : 'n';
     const base = `slot|k=s${kind.length}:${kind}|h=${handleTok}|o=${offTok}|z=${szTok}|f=${fmtTok}|d=${dimTok}|a=${aspTok}|bm=${bmTok}|mc=${mcTok}|bl=${blTok}|lc=${lcTok}|u=${usageTok}`;
     return extraViewKey.length > 0 ? `${base}|x=${extraViewKey}` : base;
@@ -2364,9 +2365,13 @@
           ? srcA.usage
           : undefined;
 
-    const extraRes = extractExtraViewParams(srcA, srcB);
+    const kind = normalizeSlotKind(rawKind, directResource);
+    const extraRes =
+      kind === 'buffer' || kind === 'sampler'
+        ? EMPTY_EXTRA_VIEW_RESULT
+        : extractExtraViewParams(srcA, srcB);
 
-    out.kind = normalizeSlotKind(rawKind, directResource);
+    out.kind = kind;
     out.handle = rawHandle !== null && Number.isFinite(rawHandle) ? Math.floor(rawHandle) : null;
     out.directResource = directResource;
     out.offset =

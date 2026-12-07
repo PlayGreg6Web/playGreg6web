@@ -1357,75 +1357,53 @@
   }
 
   function resolveExecutorMaxComputeWorkgroups(exec) {
+    if (typeof exec._cachedMaxComputeWorkgroups === 'number' && exec._cachedMaxComputeWorkgroups >= 1) {
+      return exec._cachedMaxComputeWorkgroups;
+    }
     if (exec._maxComputeWorkgroupsOverride !== null) {
+      exec._cachedMaxComputeWorkgroups = exec._maxComputeWorkgroupsOverride;
       return exec._maxComputeWorkgroupsOverride;
     }
-    if (
-      exec._device &&
-      exec._device.limits &&
-      typeof exec._device.limits.maxComputeWorkgroupsPerDimension === 'number' &&
-      exec._device.limits.maxComputeWorkgroupsPerDimension >= 1
-    ) {
-      return Math.floor(exec._device.limits.maxComputeWorkgroupsPerDimension);
+    const limits = exec._device && exec._device.limits;
+    if (limits) {
+      const lim = limits.maxComputeWorkgroupsPerDimension;
+      if (typeof lim === 'number' && lim >= 1) {
+        const limit = Math.floor(lim);
+        exec._cachedMaxComputeWorkgroups = limit;
+        return limit;
+      }
     }
     return DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
   }
 
-  function executeCompute(exec, pass, computeArgs = {}) {
-    const args = computeArgs && typeof computeArgs === 'object' ? computeArgs : null;
-    const indirect = Boolean(args && (args.indirect === true || args.indirectBuffer));
-    if (
-      indirect &&
-      args &&
-      args.clamp === true &&
-      (args.commandEncoder || args.clampComputePass)
-    ) {
-      return executeClampedDispatchIndirect(
-        exec,
-        args.commandEncoder || null,
-        pass,
-        args
-      );
-    }
-    let x = args
-      ? toNonNegativeInt(args.workgroupCountX !== undefined ? args.workgroupCountX : args.x, 0)
-      : 0;
-    let y = args
-      ? toNonNegativeInt(
-          args.workgroupCountY !== undefined
-            ? args.workgroupCountY
-            : args.y !== undefined
-              ? args.y
-              : 1,
-          0
-        )
-      : 1;
-    let z = args
-      ? toNonNegativeInt(
-          args.workgroupCountZ !== undefined
-            ? args.workgroupCountZ
-            : args.z !== undefined
-              ? args.z
-              : 1,
-          0
-        )
-      : 1;
+  function executeComputeCore(
+    exec,
+    pass,
+    args,
+    indirect,
+    rawX,
+    rawY,
+    rawZ,
+    indirectBuffer,
+    indirectOffset
+  ) {
+    let x = indirect ? 0 : toNonNegativeInt(rawX, 0);
+    let y = indirect ? 0 : toNonNegativeInt(rawY, 0);
+    let z = indirect ? 0 : toNonNegativeInt(rawZ, 0);
     if (!indirect && x > 0 && y > 0 && z > 0) {
       const maxWg = resolveExecutorMaxComputeWorkgroups(exec);
       if (x > maxWg) x = maxWg;
       if (y > maxWg) y = maxWg;
       if (z > maxWg) z = maxWg;
     }
-    const indirectBuffer = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
-    const indirectOffset = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
     const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
     const result = resetComputeResultInPlace(
       reuse ? exec._reusableComputeResult : createComputeResultObject(),
       indirect,
       indirect && Number.isInteger(indirectOffset) && indirectOffset >= 0 ? indirectOffset : 0,
-      indirect ? 0 : x,
-      indirect ? 0 : y,
-      indirect ? 0 : z
+      x,
+      y,
+      z
     );
 
     if (exec._destroyed) {
@@ -1435,12 +1413,13 @@
       return result;
     }
 
-    const dispatchMethod = indirect ? 'dispatchWorkgroupsIndirect' : 'dispatchWorkgroups';
     if (
       !pass ||
       typeof pass !== 'object' ||
       typeof pass.setPipeline !== 'function' ||
-      typeof pass[dispatchMethod] !== 'function'
+      (indirect
+        ? typeof pass.dispatchWorkgroupsIndirect !== 'function'
+        : typeof pass.dispatchWorkgroups !== 'function')
     ) {
       exec._stats.skippedComputeDispatches += 1;
       result.skipped = true;
@@ -1546,50 +1525,77 @@
             spec.dynamicOffsetsDataStart !== undefined ? spec.dynamicOffsetsDataStart : 0;
           const dynLen =
             spec.dynamicOffsetsDataLength !== undefined ? spec.dynamicOffsetsDataLength : -1;
-          const bound = exec._bindBindGroupOnPass(pass, groupIndex, bg, dynOffsets, dynStart, dynLen);
+          const bound = exec._bindBindGroupOnPass(pass, groupIndex, bg, dynOffsets, dynStart, dynLen, true);
           if (!bound) {
             bindGroupsElided += 1;
           }
         }
       } else {
-        // Bind any staged bind groups (fast bitmask slots 0..7 + overflow).
+        // Bind staged bind groups with O(1) _dirtyBgMask bitmask elision (slots 0..7 + overflow).
         let bgMask = exec._stagedBgMask;
-        while (bgMask !== 0) {
-          const bit = bgMask & -bgMask;
-          const slot = 31 - Math.clz32(bit);
-          bgMask ^= bit;
-          const bg = exec._stagedBgGroups[slot];
-          if (!exec._isBindGroupLive(bg)) {
-            exec._boundBgMask &= ~bit;
-            exec._boundBgGroups[slot] = null;
-            exec._boundBgHasDyn[slot] = 0;
-            exec._boundBgDynLen[slot] = 0;
-            exec._dirtyBgMask |= bit;
-            exec._stats.bindGroupGuards += 1;
-            exec._stats.skippedBindGroupBindings += 1;
-            continue;
-          }
-          const bound = exec._bindFastBindGroupOnPassSynced(
-            pass,
-            slot,
-            bit,
-            bg,
-            exec._stagedBgHasDyn[slot],
-            exec._stagedBgDynSource[slot],
-            exec._stagedBgDynStart[slot],
-            exec._stagedBgDynLength[slot]
-          );
-          if (!bound) {
-            bindGroupsElided += 1;
-            exec._stats.redundantBindGroupSkips += 1;
-            exec._stats.elidedBindGroupSets += 1;
-            exec._stats.totalElidedStateCalls += 1;
-            exec._totalStateCalls += 1;
+        let fastElided = 0;
+        if (bgMask !== 0) {
+          const elideBg = exec._elideRedundantBindGroups;
+          const dirtyBg = exec._dirtyBgMask;
+          const boundBg = exec._boundBgMask;
+          const bgGroups = exec._stagedBgGroups;
+          const boundBgGroups = exec._boundBgGroups;
+          const bgHasDyn = exec._stagedBgHasDyn;
+          const bgDynSrc = exec._stagedBgDynSource;
+          const bgDynStart = exec._stagedBgDynStart;
+          const bgDynLen = exec._stagedBgDynLength;
+          while (bgMask !== 0) {
+            const bit = bgMask & -bgMask;
+            const slot = 31 - Math.clz32(bit);
+            bgMask ^= bit;
+            const bg = bgGroups[slot];
+            if (!exec._isBindGroupLive(bg)) {
+              exec._boundBgMask &= ~bit;
+              boundBgGroups[slot] = null;
+              exec._boundBgHasDyn[slot] = 0;
+              exec._boundBgDynLen[slot] = 0;
+              exec._dirtyBgMask |= bit;
+              exec._stats.bindGroupGuards += 1;
+              exec._stats.skippedBindGroupBindings += 1;
+              continue;
+            }
+            const hasDyn = bgHasDyn[slot];
+            if (
+              elideBg &&
+              (dirtyBg & bit) === 0 &&
+              (boundBg & bit) !== 0 &&
+              boundBgGroups[slot] === bg &&
+              (hasDyn === 0 ||
+                exec._fastDynamicOffsetsEqual(slot, 1, bgDynSrc[slot], bgDynStart[slot], bgDynLen[slot]))
+            ) {
+              fastElided += 1;
+              continue;
+            }
+            const bound = exec._bindFastBindGroupOnPassSynced(
+              pass,
+              slot,
+              bit,
+              bg,
+              hasDyn,
+              bgDynSrc[slot],
+              bgDynStart[slot],
+              bgDynLen[slot],
+              true
+            );
+            if (!bound) {
+              fastElided += 1;
+            }
           }
         }
+        if (fastElided > 0) {
+          bindGroupsElided += fastElided;
+          exec._stats.redundantBindGroupSkips += fastElided;
+          exec._stats.elidedBindGroupSets += fastElided;
+          exec._stats.totalElidedStateCalls += fastElided;
+          exec._totalStateCalls += fastElided;
+        }
         if (exec._stagedBgOverflow !== null && exec._stagedBgOverflow.size > 0) {
-          for (const groupIndex of exec._stagedBgOverflow.keys()) {
-            const entry = exec._stagedBgOverflow.get(groupIndex);
+          for (const [groupIndex, entry] of exec._stagedBgOverflow.entries()) {
             if (!entry || !exec._isBindGroupLive(entry.bindGroup)) {
               if (exec._boundBgOverflow !== null) {
                 exec._boundBgOverflow.delete(groupIndex);
@@ -1604,7 +1610,8 @@
               entry.bindGroup,
               entry.dynamicOffsets || null,
               entry.dynStart || 0,
-              entry.dynLen !== undefined ? entry.dynLen : -1
+              entry.dynLen !== undefined ? entry.dynLen : -1,
+              true
             );
             if (!bound) {
               bindGroupsElided += 1;
@@ -1633,6 +1640,42 @@
       result.reason = 'pass-error';
       return result;
     }
+  }
+
+  function executeCompute(exec, pass, computeArgs = {}) {
+    const args = computeArgs && typeof computeArgs === 'object' ? computeArgs : null;
+    const indirect = Boolean(args && (args.indirect === true || args.indirectBuffer));
+    if (
+      indirect &&
+      args &&
+      args.clamp === true &&
+      (args.commandEncoder || args.clampComputePass)
+    ) {
+      return executeClampedDispatchIndirect(
+        exec,
+        args.commandEncoder || null,
+        pass,
+        args
+      );
+    }
+    const rawX = args ? (args.workgroupCountX !== undefined ? args.workgroupCountX : args.x) : 0;
+    const rawY = args
+      ? args.workgroupCountY !== undefined
+        ? args.workgroupCountY
+        : args.y !== undefined
+          ? args.y
+          : 1
+      : 1;
+    const rawZ = args
+      ? args.workgroupCountZ !== undefined
+        ? args.workgroupCountZ
+        : args.z !== undefined
+          ? args.z
+          : 1
+      : 1;
+    const indirectBuffer = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
+    const indirectOffset = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
+    return executeComputeCore(exec, pass, args, indirect, rawX, rawY, rawZ, indirectBuffer, indirectOffset);
   }
 
   function clampIndirectArgs(exec, passOrEncoder, kind, indirectBuffer, indirectOffset = 0, options, out) {
@@ -2054,15 +2097,7 @@
         result.reason = 'zero-workgroup-count';
         return result;
       }
-      const maxWg =
-        exec._maxComputeWorkgroupsOverride !== null
-          ? exec._maxComputeWorkgroupsOverride
-          : exec._device &&
-              exec._device.limits &&
-              typeof exec._device.limits.maxComputeWorkgroupsPerDimension === 'number' &&
-              exec._device.limits.maxComputeWorkgroupsPerDimension >= 1
-            ? Math.floor(exec._device.limits.maxComputeWorkgroupsPerDimension)
-            : DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
+      const maxWg = resolveExecutorMaxComputeWorkgroups(exec);
       if (gx > maxWg) gx = maxWg;
       if (gy > maxWg) gy = maxWg;
       if (gz > maxWg) gz = maxWg;
@@ -3003,12 +3038,13 @@
       return result;
     }
 
-    const drawMethod = indexed ? 'drawIndexedIndirect' : 'drawIndirect';
     if (
       !pass ||
       typeof pass !== 'object' ||
       typeof pass.setPipeline !== 'function' ||
-      typeof pass[drawMethod] !== 'function'
+      (indexed
+        ? typeof pass.drawIndexedIndirect !== 'function'
+        : typeof pass.drawIndirect !== 'function')
     ) {
       exec._recordSkip('invalid-render-pass', false);
       result.skipped = true;
@@ -3054,8 +3090,10 @@
         exec._stats.totalDraws += 1;
         exec._stats.normalDraws += 1;
         exec._stats.indirectDraws += 1;
-        exec._recordExecutedDrawVisibility(args, activePipe, false);
-        exec._recordExecutedDrawCategory(args, activePipe, 0, null);
+        const pipeFlags =
+          activePipe && typeof activePipe === 'object' ? exec._getPipelineMetaFlags(activePipe) : 0;
+        exec._recordExecutedDrawVisibility(args, activePipe, false, pipeFlags);
+        exec._recordExecutedDrawCategory(args, activePipe, 0, null, pipeFlags);
         result.executed = true;
         return result;
       } catch (err) {
@@ -3222,8 +3260,10 @@
       ? resolved.selectedProfile
       : FALLBACK_PROFILE.DEFAULT;
     exec._stats.fallbackProfileCounts[countedProfile] += 1;
-    exec._recordExecutedDrawVisibility(args, activePipe, true);
-    exec._recordExecutedDrawCategory(args, activePipe, 0, resolved.effectiveProfile);
+    const pipeFlags =
+      activePipe && typeof activePipe === 'object' ? exec._getPipelineMetaFlags(activePipe) : 0;
+    exec._recordExecutedDrawVisibility(args, activePipe, true, pipeFlags);
+    exec._recordExecutedDrawCategory(args, activePipe, 0, resolved.effectiveProfile, pipeFlags);
 
     result.executed = true;
     return result;
@@ -3284,6 +3324,7 @@
     resetMeshIndirectScratch,
     supportsIndirectFirstInstance,
     getIndirectClampExecutor,
+    executeComputeCore,
     executeCompute,
     clampIndirectArgs,
     executeClampedDrawIndirect,

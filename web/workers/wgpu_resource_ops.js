@@ -947,6 +947,10 @@
       ) {
         _srgbStorageViewPolicyMod.initResourceMutationEpochTracking(opts.processor);
       }
+      const kindMod = _resourceKindIndexMod || resolveKindIndexMod();
+      if (kindMod && typeof kindMod.wrapWgpuResourceOpsCreateMethods === 'function') {
+        kindMod.wrapWgpuResourceOpsCreateMethods(WgpuResourceOps.prototype);
+      }
     }
 
     get isDestroyed() {
@@ -1176,6 +1180,9 @@
         if (Array.isArray(processor._rangedShaderCompileQueue)) {
           this.clearRangedShaderCompileQueue(processor);
         }
+        if (processor._resourceKindIndex && typeof processor._resourceKindIndex.clear === 'function') {
+          processor._resourceKindIndex.clear();
+        }
         if (
           processor._resourceMutationEpochTracked === true ||
           typeof processor._resourceMutationEpoch === 'number'
@@ -1365,6 +1372,7 @@
         }
         processor.buffers.delete(id);
         processor._bufferMeta.delete(id);
+        if (processor._resourceKindIndex) processor._resourceKindIndex.unmark(id, _KIND_BUFFER);
         _bumpResourceEpochTracked(processor);
         return true;
       }
@@ -1471,6 +1479,7 @@
       }
       this._cleanupOptionalTextureTwins(processor, id);
       if (destroyedAny || existingView) {
+        if (processor._resourceKindIndex) processor._resourceKindIndex.unmark(id, _KIND_ANY_TEX);
         _bumpResourceEpochTracked(processor);
       }
       if (destroyedAny) {
@@ -1480,89 +1489,72 @@
     }
 
     handleDestroyResource(processor, id) {
-      // Notify extensions BEFORE deleting processor.textures/buffers so extension caches
-      // (e.g. RenderStatePackets._textureViewWeakCache, _textureGenerations, v2 dedup cache)
-      // still observe the live GPUTexture object and bump texture generations cleanly when a
-      // placed texture is evicted and later re-materialized with the same resource ID (#2764/#2767).
-      if (processor.extension && typeof processor.extension.destroyResource === 'function') {
-        processor.extension.destroyResource(id);
+      // Notify extensions BEFORE deleting processor.textures/buffers (#2764/#2767).
+      if (processor.extension && typeof processor.extension.destroyResource === 'function') processor.extension.destroyResource(id);
+      const opsIdx = processor._resourceKindIndex || null;
+      const regIdx = (processor.resourceRegistry && processor.resourceRegistry._kindIndex) || null;
+      const rawMask = (opsIdx ? opsIdx.take(id) : 0) | (regIdx ? regIdx.get(id) : 0);
+      const mask = rawMask !== 0 ? rawMask : _KIND_ALL;
+      const fallback = rawMask === 0;
+      const hasBgDeps = Boolean(processor._bindGroupDeps && processor._bindGroupDeps.size > 0);
+      let destroyedBuffer = false; let destroyedTexture = false;
+      if ((mask & _KIND_BUFFER) !== 0) {
+        destroyedBuffer = Boolean(processor._destroyBufferIfPresent(id));
+        if (!destroyedBuffer) { this._dropShadowBufferIfNotReplaying(processor, id); processor._bufferMeta.delete(id); }
       }
-      const destroyedBuffer = Boolean(processor._destroyBufferIfPresent(id));
-      const destroyedTexture = Boolean(processor._destroyTextureIfPresent(id));
-      this._dropShadowBufferIfNotReplaying(processor, id);
-      const destroyedSampler = processor.samplers.get(id) || null;
-      if (destroyedSampler) {
-        this._pruneBindGroupMetaForResource(processor, `smp:${id}`, destroyedSampler);
-      }
-      if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
-        processor._invalidateBindGroupReuseFor(`smp:${id}`, destroyedSampler);
-        processor._invalidateBindGroupReuseFor(`bg:${id}`, processor.bindGroups.get(id) || null);
-        processor._invalidateBindGroupReuseFor(
-          `pipe:${id}`,
-          processor.pipelines.get(id) || processor.computePipelines.get(id) || null
-        );
-        processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
-      }
+      if ((mask & _KIND_ANY_TEX) !== 0) destroyedTexture = Boolean(processor._destroyTextureIfPresent(id));
       if (
-        processor._textureClearTracker &&
-        typeof processor._textureClearTracker.deleteTexture === 'function'
-      ) {
-        processor._textureClearTracker.deleteTexture(id);
+        processor.resourceRegistry && typeof processor.resourceRegistry.retireHandle === 'function' &&
+        (fallback || (regIdx ? regIdx.get(id) !== 0 : (mask & ~(_KIND_BUFFER | _KIND_ANY_TEX)) !== 0))
+      ) processor.resourceRegistry.retireHandle(id);
+      if ((mask & _KIND_SAMPLER) !== 0) {
+        const smp = processor.samplers.get(id) || null;
+        if (smp) { this._pruneBindGroupMetaForResource(processor, `smp:${id}`, smp); processor.samplers.delete(id); }
+        if (hasBgDeps && (smp || fallback)) processor._invalidateBindGroupReuseFor(`smp:${id}`, smp);
       }
-      if (typeof processor._onBindGroupDestroyed === 'function') {
-        processor._onBindGroupDestroyed(id);
+      if ((mask & _KIND_BIND_GROUP) !== 0) {
+        const bg = processor.bindGroups.get(id) || null;
+        if (hasBgDeps && (bg || fallback)) processor._invalidateBindGroupReuseFor(`bg:${id}`, bg);
+        if (typeof processor._onBindGroupDestroyed === 'function') processor._onBindGroupDestroyed(id);
+        processor.bindGroups.delete(id); processor._bindGroupKinds.delete(id); processor._bindGroupMeta.delete(id);
+        this._unlinkBindGroupMetaRefs(processor, id); processor._invalidateSpecializedBindGroupsFor(id);
       }
-      if (processor.resourceRegistry && typeof processor.resourceRegistry.retireHandle === 'function') {
-        processor.resourceRegistry.retireHandle(id);
+      if ((mask & _KIND_BGL) !== 0) {
+        const hadBgl = processor._v2BindGroupLayouts.delete(id);
+        if (hasBgDeps && (hadBgl || fallback)) processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
       }
-      processor._bufferMeta.delete(id);
-      processor.samplers.delete(id);
-      processor.bindGroups.delete(id);
-      processor._bindGroupKinds.delete(id);
-      processor._bindGroupMeta.delete(id);
-      this._unlinkBindGroupMetaRefs(processor, id);
-      processor._v2BindGroupLayouts.delete(id);
-      processor._v2PipelineLayouts.delete(id);
-      processor._invalidateSpecializedBindGroupsFor(id);
-      const destroyedShader = processor.shaderModules.get(id);
-      if (destroyedShader && destroyedShader.lazyRanged) {
-        destroyedShader.lazyRanged = null;
-        processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
-      }
-      this._releaseGraphicsInterstageCode(processor, id);
-      if (processor._shaderModuleLru) {
-        processor._shaderModuleLru.delete(id);
-      }
-      processor.shaderModules.delete(id);
-      processor._shaderModuleGenerations.delete(id);
-      // Only a shader ID can be referenced by pending ranged pipelines: skip the scan otherwise (#2419).
-      const scanPendingRanged = processor._inFlightRangedShaders.delete(id) || destroyedShader !== undefined;
-      if (processor._pendingRangedPipelines.size > 0) {
-        processor._pendingRangedPipelines.delete(id);
-        for (const [pipeId, rec] of scanPendingRanged ? processor._pendingRangedPipelines.entries() : []) {
-          if (rec && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(id)) {
-            processor._pendingRangedPipelines.delete(pipeId);
+      if ((mask & _KIND_PL) !== 0) processor._v2PipelineLayouts.delete(id);
+      if ((mask & _KIND_SHADER) !== 0) {
+        const sh = processor.shaderModules.get(id);
+        if (sh && sh.lazyRanged) {
+          sh.lazyRanged = null;
+          processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
+        }
+        this._releaseGraphicsInterstageCode(processor, id);
+        if (processor._shaderModuleLru) processor._shaderModuleLru.delete(id);
+        processor.shaderModules.delete(id); processor._shaderModuleGenerations.delete(id); processor._shaderReflectionKeys.delete(id);
+        if ((processor._inFlightRangedShaders.delete(id) || sh !== undefined) && processor._pendingRangedPipelines.size > 0) {
+          for (const [pipeId, rec] of processor._pendingRangedPipelines.entries()) {
+            if (rec && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(id)) processor._pendingRangedPipelines.delete(pipeId);
           }
         }
       }
-      processor.pipelines.delete(id);
-      processor._pipelineMeta.delete(id);
-      processor._invalidateSpecializedPipelinesFor(id);
-      processor.computePipelines.delete(id);
-      if (processor._computePipelineMeta) {
-        processor._computePipelineMeta.delete(id);
+      if ((mask & _KIND_ANY_PIPE) !== 0) {
+        const pipe = ((mask & _KIND_PIPELINE) !== 0 ? processor.pipelines.get(id) : null) || ((mask & _KIND_COMPUTE) !== 0 ? processor.computePipelines.get(id) : null) || null;
+        if (hasBgDeps && (pipe || fallback)) processor._invalidateBindGroupReuseFor(`pipe:${id}`, pipe);
+        if ((mask & _KIND_PIPELINE) !== 0) {
+          processor.pipelines.delete(id); processor._pipelineMeta.delete(id); processor._invalidateSpecializedPipelinesFor(id);
+          processor._pipelineBindGroupLayouts.delete(id); processor._pipelineReflectionGroups.delete(id);
+        }
+        if ((mask & _KIND_COMPUTE) !== 0) {
+          processor.computePipelines.delete(id); if (processor._computePipelineMeta) processor._computePipelineMeta.delete(id);
+          processor._computePipelineBindGroupLayouts.delete(id); processor._computePipelineReflectionGroups.delete(id);
+        }
+        if (processor._pendingRangedPipelines.size > 0) processor._pendingRangedPipelines.delete(id);
+        if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') processor.asyncPipelineCache.delete(id);
       }
-      processor._pipelineBindGroupLayouts.delete(id);
-      processor._computePipelineBindGroupLayouts.delete(id);
-      processor._pipelineReflectionGroups.delete(id);
-      processor._computePipelineReflectionGroups.delete(id);
-      processor._shaderReflectionKeys.delete(id);
-      if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') processor.asyncPipelineCache.delete(id);
-      if (destroyedBuffer || destroyedTexture) {
-        this._maybeTrimStagingHelperAfterDestroy(processor);
-      } else {
-        _bumpResourceEpochTracked(processor);
-      }
+      if (destroyedBuffer || destroyedTexture) this._maybeTrimStagingHelperAfterDestroy(processor);
+      else _bumpResourceEpochTracked(processor);
     }
 
     /**
@@ -1673,6 +1665,21 @@
     'PlayGta6SrgbStorageViewPolicy',
     './srgb_storage_view_policy.js'
   );
+  function resolveKindIndexMod() {
+    if (root && root.PlayGta6ResourceKindIndex) return root.PlayGta6ResourceKindIndex;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6ResourceKindIndex) return globalThis.PlayGta6ResourceKindIndex;
+    if (typeof require === 'function') {
+      try { return require('./resource_kind_index.js'); } catch (_) {}
+    }
+    return null;
+  }
+  const _resourceKindIndexMod = resolveKindIndexMod();
+  const _KIND_BUFFER = 1, _KIND_TEXTURE = 2, _KIND_SAMPLER = 4, _KIND_BIND_GROUP = 8,
+    _KIND_BGL = 16, _KIND_PIPELINE = 32, _KIND_SHADER = 64, _KIND_VIEW = 512,
+    _KIND_COMPUTE = 2048, _KIND_PL = 4096, _KIND_PENDING_PIPE = 8192,
+    _KIND_ANY_TEX = _KIND_TEXTURE | _KIND_VIEW,
+    _KIND_ANY_PIPE = _KIND_PIPELINE | _KIND_COMPUTE | _KIND_PENDING_PIPE,
+    _KIND_ALL = 0xffff;
 
   const SHARED_RESOURCE_OPS_DEPS = Object.freeze({
     ADDRESS_MODE_NAMES,
@@ -1759,6 +1766,9 @@
   const _installWgpuResourceDetileCopyOpsMod = resolveSiblingModule('PlayGta6WgpuResourceDetileCopyOps', './wgpu_resource_detile_copy_ops.js');
   if (_installWgpuResourceDetileCopyOpsMod && typeof _installWgpuResourceDetileCopyOpsMod.installWgpuResourceDetileCopyOps === 'function') {
     _installWgpuResourceDetileCopyOpsMod.installWgpuResourceDetileCopyOps(WgpuResourceOps.prototype, SHARED_RESOURCE_OPS_DEPS);
+  }
+  if (_resourceKindIndexMod && typeof _resourceKindIndexMod.wrapWgpuResourceOpsCreateMethods === 'function') {
+    _resourceKindIndexMod.wrapWgpuResourceOpsCreateMethods(WgpuResourceOps.prototype);
   }
 
   function createWgpuResourceOps(options) {

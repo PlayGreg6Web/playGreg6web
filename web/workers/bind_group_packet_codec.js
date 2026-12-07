@@ -177,11 +177,6 @@
   const MAX_BIND_GROUP_INDEX = (layoutCodec && layoutCodec.MAX_BIND_GROUP_INDEX) || 31;
   const MAX_LAYOUTS_BY_CONTENT = (layoutCodec && layoutCodec.MAX_LAYOUTS_BY_CONTENT) || 4096;
 
-  const hasPacketBytes = bindSiblingFn(
-    layoutCodec,
-    'PlayGta6BindGroupLayoutCodec',
-    'hasPacketBytes'
-  );
   const extractBindingMinSize = bindSiblingFn(
     wgslParser,
     'PlayGta6WgslBindingParser',
@@ -262,6 +257,53 @@
 
   // ---- SetBindGroup2, explicit dynamic offset sanitization, & stale bind-group rebuilding ----
 
+  const SANITIZE_DYN_RING_SIZE = 16;
+  const LIVENESS_KIND_TEX = 1;
+  const LIVENESS_KIND_BUF = 2;
+  const LIVENESS_KIND_SMP = 3;
+  const LIVENESS_KIND_DUMMY_TEX = 4;
+  const LIVENESS_KIND_DUMMY_BUF = 5;
+
+  function invalidateLiveness(desc) {
+    desc._livenessPlan = null;
+    clearVerifiedEpoch(desc);
+    return false;
+  }
+
+  function packRebuildResult(handler, bindGroup, bindGroupDesc) {
+    let scratch = handler._rebuildResultScratch;
+    if (!scratch) {
+      scratch = { bindGroup: null, bindGroupDesc: null };
+      handler._rebuildResultScratch = scratch;
+    }
+    scratch.bindGroup = bindGroup;
+    scratch.bindGroupDesc = bindGroupDesc;
+    return scratch;
+  }
+
+  function acquireSanitizedOffsetsArray(handler, rawOffsets, len) {
+    let out;
+    if (handler && typeof handler._acquireDynamicOffsetsArray === 'function') {
+      out = handler._acquireDynamicOffsetsArray(len);
+    } else {
+      const ring =
+        (handler && handler._sanitizeDynRing) ||
+        (handler ? (handler._sanitizeDynRing = new Array(SANITIZE_DYN_RING_SIZE)) : new Array(SANITIZE_DYN_RING_SIZE));
+      let cursor = handler ? (handler._sanitizeDynRingCursor | 0) : 0;
+      let slotIdx = cursor & (SANITIZE_DYN_RING_SIZE - 1);
+      if (ring[slotIdx] === rawOffsets) {
+        cursor = (cursor + 1) & (SANITIZE_DYN_RING_SIZE - 1);
+        slotIdx = cursor;
+      }
+      if (handler) handler._sanitizeDynRingCursor = (cursor + 1) & (SANITIZE_DYN_RING_SIZE - 1);
+      out = ring[slotIdx];
+      if (!out) out = ring[slotIdx] = new Array(len);
+      else out.length = len;
+    }
+    for (let k = 0; k < len; k += 1) out[k] = rawOffsets[k];
+    return out;
+  }
+
   function sanitizeExplicitDynamicOffsets(handler, bindGroupId, bindGroupDesc, rawOffsets) {
     const slotMetaList =
       bindGroupDesc && bindGroupDesc.dynamicSlotMeta ? bindGroupDesc.dynamicSlotMeta : null;
@@ -270,6 +312,8 @@
     const cachedLimits = getCachedDeviceBufferLimits(handler);
     const uniformAlign = cachedLimits.minUniformAlign;
     const storageAlign = cachedLimits.minStorageAlign;
+    const uniformIsPow2 = uniformAlign > 1 && (uniformAlign & (uniformAlign - 1)) === 0;
+    const storageIsPow2 = storageAlign > 1 && (storageAlign & (storageAlign - 1)) === 0;
     let out = null;
     for (let i = 0; i < len; i += 1) {
       const slot = i < slotMetaList.length ? slotMetaList[i] : null;
@@ -277,7 +321,7 @@
       const rawOff = rawOffsets[i];
       if (slot.isDummy) {
         if (rawOff !== 0) {
-          if (!out) out = rawOffsets.slice();
+          if (!out) out = acquireSanitizedOffsetsArray(handler, rawOffsets, len);
           out[i] = 0;
           handler.telemetry.dynamicOffsetClamps += 1;
           handler._recordTelemetryWarningOnce(
@@ -287,10 +331,20 @@
         }
         continue;
       }
-      const align = slot.type === 'uniform' ? uniformAlign : storageAlign;
+      const isUniformSlot = slot.type === 'uniform';
+      const align = isUniformSlot ? uniformAlign : storageAlign;
+      const isPow2 = isUniformSlot ? uniformIsPow2 : storageIsPow2;
       let effOff = rawOff;
       let adjusted = false;
-      if (typeof effOff !== 'number' || !Number.isFinite(effOff) || effOff < 0) {
+      if ((effOff >>> 0) === effOff) {
+        if (isPow2) {
+          const mask = align - 1;
+          if ((effOff & mask) !== 0) { effOff = (effOff & ~mask) >>> 0; adjusted = true; }
+        } else if (align > 1 && effOff % align !== 0) {
+          effOff = Math.floor(effOff / align) * align;
+          adjusted = true;
+        }
+      } else if (typeof effOff !== 'number' || !Number.isFinite(effOff) || effOff < 0) {
         effOff = 0;
         adjusted = true;
       } else if (align > 1 && effOff % align !== 0) {
@@ -302,11 +356,16 @@
         slot.baseOffset + effOff + slot.bindingSize > slot.bufferSize
       ) {
         const maxAllowed = slot.bufferSize - slot.baseOffset - slot.bindingSize;
-        effOff = maxAllowed > 0 && align > 0 ? Math.floor(maxAllowed / align) * align : 0;
+        effOff =
+          maxAllowed > 0 && align > 0
+            ? isPow2 && (maxAllowed >>> 0) === maxAllowed
+              ? (maxAllowed & ~(align - 1)) >>> 0
+              : Math.floor(maxAllowed / align) * align
+            : 0;
         adjusted = true;
       }
       if (adjusted) {
-        if (!out) out = rawOffsets.slice();
+        if (!out) out = acquireSanitizedOffsetsArray(handler, rawOffsets, len);
         out[i] = effOff;
         handler.telemetry.dynamicOffsetClamps += 1;
         handler._recordTelemetryWarningOnce(
@@ -318,106 +377,120 @@
     return out || rawOffsets;
   }
 
-  function isBindGroupDescriptorLive(handler, bindGroup, bindGroupDesc) {
-    if (!bindGroup || typeof bindGroup !== 'object' || bindGroup.destroyed === true) {
-      return false;
+  function buildBindGroupLivenessPlan(resources) {
+    const checkObjs = [];
+    const mapKinds = [];
+    const mapIds = [];
+    const mapObjs = [];
+    for (let i = 0, len = resources.length; i < len; i += 1) {
+      const r = resources[i];
+      if (!r) continue;
+      const br = r.boundResource !== undefined ? r.boundResource : r.resource;
+      if (br && typeof br === 'object') {
+        checkObjs.push(br);
+        if (br.buffer) checkObjs.push(br.buffer);
+        if (br.texture) checkObjs.push(br.texture);
+      }
+      const texId = r.planeTextureId;
+      const bufId = r.bufferId;
+      if (r.entryUsedDummy !== true) {
+        if (typeof texId === 'number' && texId > 0 && Number.isInteger(texId) && r.textureObj) {
+          mapKinds.push(LIVENESS_KIND_TEX); mapIds.push(texId); mapObjs.push(r.textureObj);
+        } else if (typeof bufId === 'number' && bufId > 0 && Number.isInteger(bufId) && r.bufferObj) {
+          mapKinds.push(LIVENESS_KIND_BUF); mapIds.push(bufId); mapObjs.push(r.bufferObj);
+        } else {
+          const smpId = r.samplerId;
+          if (typeof smpId === 'number' && smpId > 0 && Number.isInteger(smpId) && r.resource) {
+            mapKinds.push(LIVENESS_KIND_SMP); mapIds.push(smpId); mapObjs.push(r.resource);
+          }
+        }
+      } else if (typeof texId === 'number' && texId > 0 && Number.isInteger(texId) && r.textureObj === null) {
+        mapKinds.push(LIVENESS_KIND_DUMMY_TEX); mapIds.push(texId); mapObjs.push(null);
+      } else if (typeof bufId === 'number' && bufId > 0 && Number.isInteger(bufId) && r.bufferObj === null) {
+        mapKinds.push(LIVENESS_KIND_DUMMY_BUF); mapIds.push(bufId); mapObjs.push(null);
+      }
     }
-    if (!bindGroupDesc || typeof bindGroupDesc !== 'object') {
-      return true;
-    }
+    return {
+      resources,
+      len: resources.length,
+      checkObjs,
+      mapKinds: mapKinds.length > 0 ? new Uint8Array(mapKinds) : null,
+      mapIds: mapIds.length > 0 ? mapIds : null,
+      mapObjs: mapObjs.length > 0 ? mapObjs : null,
+    };
+  }
+
+  function isBindGroupDescriptorLive(handler, bindGroup, bindGroupDesc, resolvedLayoutRec) {
+    if (!bindGroup || typeof bindGroup !== 'object' || bindGroup.destroyed === true) return false;
+    if (!bindGroupDesc || typeof bindGroupDesc !== 'object') return true;
     if (bindGroupDesc.device !== undefined && bindGroupDesc.device !== handler.device) {
-      clearVerifiedEpoch(bindGroupDesc);
-      return false;
+      return invalidateLiveness(bindGroupDesc);
     }
     const liveGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     if (bindGroupDesc.deviceGen !== undefined && bindGroupDesc.deviceGen !== liveGen) {
-      clearVerifiedEpoch(bindGroupDesc);
-      return false;
+      return invalidateLiveness(bindGroupDesc);
     }
+    const destroyedSet = handler._destroyedDummyObjects || null;
     if (
       typeof bindGroupDesc.layoutId === 'number' &&
       bindGroupDesc.layoutId > 0 &&
       bindGroupDesc.layout !== undefined
     ) {
+      const descLayout = bindGroupDesc.layout;
       if (
-        bindGroupDesc.layout &&
-        (bindGroupDesc.layout.destroyed === true ||
-          isMarkedDestroyedObject(handler, bindGroupDesc.layout))
+        descLayout &&
+        (descLayout.destroyed === true || (destroyedSet !== null && destroyedSet.has(descLayout)))
       ) {
-        clearVerifiedEpoch(bindGroupDesc);
-        return false;
+        return invalidateLiveness(bindGroupDesc);
       }
-      const layoutRec = handler.bindGroupLayouts.get(bindGroupDesc.layoutId);
-      if (!layoutRec || layoutRec.layout !== bindGroupDesc.layout) {
-        clearVerifiedEpoch(bindGroupDesc);
-        return false;
-      }
+      const layoutRec =
+        resolvedLayoutRec !== undefined
+          ? resolvedLayoutRec
+          : handler.bindGroupLayouts.get(bindGroupDesc.layoutId);
+      if (!layoutRec || layoutRec.layout !== descLayout) return invalidateLiveness(bindGroupDesc);
     }
     const resources = bindGroupDesc.resources;
-    if (!Array.isArray(resources) || resources.length === 0) {
-      return true;
+    if (!Array.isArray(resources) || resources.length === 0) return true;
+    if (isVerifiedAtCurrentEpoch(bindGroupDesc, handler, liveGen)) return true;
+    let plan = bindGroupDesc._livenessPlan;
+    if (!plan || plan.resources !== resources || plan.len !== resources.length) {
+      plan = buildBindGroupLivenessPlan(resources);
+      bindGroupDesc._livenessPlan = plan;
     }
-    if (isVerifiedAtCurrentEpoch(bindGroupDesc, handler, liveGen)) {
-      return true;
-    }
-    const proc = handler.processor || null;
-    const textures = proc && proc.textures;
-    const buffers = proc && proc.buffers;
-    const samplers = proc && proc.samplers;
-    const destroyedSet = handler._destroyedDummyObjects || null;
-    for (let i = 0; i < resources.length; i += 1) {
-      const r = resources[i];
-      if (!r) continue;
-      const br = r.boundResource !== undefined ? r.boundResource : r.resource;
-      if (br && typeof br === 'object') {
-        if (
-          br.destroyed === true ||
-          (br.buffer && (br.buffer.destroyed === true || (destroyedSet !== null && destroyedSet.has(br.buffer)))) ||
-          (br.texture && (br.texture.destroyed === true || (destroyedSet !== null && destroyedSet.has(br.texture)))) ||
-          (destroyedSet !== null && destroyedSet.has(br))
-        ) {
-          clearVerifiedEpoch(bindGroupDesc);
-          return false;
-        }
+    const checkObjs = plan.checkObjs;
+    for (let i = 0, n = checkObjs.length; i < n; i += 1) {
+      const obj = checkObjs[i];
+      if (obj.destroyed === true || (destroyedSet !== null && destroyedSet.has(obj))) {
+        return invalidateLiveness(bindGroupDesc);
       }
-      if (r.entryUsedDummy !== true) {
-        if (
-          (Number.isInteger(r.planeTextureId) &&
-            r.planeTextureId > 0 &&
-            r.textureObj &&
-            (r.textureObj.destroyed === true || (textures && textures.get(r.planeTextureId) !== r.textureObj))) ||
-          (Number.isInteger(r.bufferId) &&
-            r.bufferId > 0 &&
-            r.bufferObj &&
-            (r.bufferObj.destroyed === true || (buffers && buffers.get(r.bufferId) !== r.bufferObj))) ||
-          (Number.isInteger(r.samplerId) &&
-            r.samplerId > 0 &&
-            r.resource &&
-            (r.resource.destroyed === true || (samplers && samplers.get(r.samplerId) !== r.resource)))
-        ) {
-          clearVerifiedEpoch(bindGroupDesc);
-          return false;
-        }
-      } else {
-        if (
-          Number.isInteger(r.planeTextureId) &&
-          r.planeTextureId > 0 &&
-          r.textureObj === null &&
-          textures
-        ) {
-          const rematTex = textures.get(r.planeTextureId);
-          if (rematTex && rematTex.destroyed !== true) {
-            clearVerifiedEpoch(bindGroupDesc);
-            return false;
-          }
-        }
-        if (Number.isInteger(r.bufferId) && r.bufferId > 0 && r.bufferObj === null && buffers) {
-          const rematBuf = buffers.get(r.bufferId);
-          if (rematBuf && rematBuf.destroyed !== true) {
-            clearVerifiedEpoch(bindGroupDesc);
-            return false;
-          }
+    }
+    const mapKinds = plan.mapKinds;
+    if (mapKinds !== null) {
+      const proc = handler.processor || null;
+      const textures = proc && proc.textures;
+      const buffers = proc && proc.buffers;
+      const samplers = proc && proc.samplers;
+      const mapIds = plan.mapIds;
+      const mapObjs = plan.mapObjs;
+      for (let i = 0, n = mapKinds.length; i < n; i += 1) {
+        const k = mapKinds[i];
+        const id = mapIds[i];
+        if (k === LIVENESS_KIND_TEX) {
+          const obj = mapObjs[i];
+          if (obj.destroyed === true || (textures && textures.get(id) !== obj)) return invalidateLiveness(bindGroupDesc);
+        } else if (k === LIVENESS_KIND_BUF) {
+          const obj = mapObjs[i];
+          if (obj.destroyed === true || (buffers && buffers.get(id) !== obj)) return invalidateLiveness(bindGroupDesc);
+        } else if (k === LIVENESS_KIND_SMP) {
+          const obj = mapObjs[i];
+          if (obj.destroyed === true || (samplers && samplers.get(id) !== obj)) return invalidateLiveness(bindGroupDesc);
+        } else if (k === LIVENESS_KIND_DUMMY_TEX) {
+          const remat = textures ? textures.get(id) : null;
+          if (remat && remat.destroyed !== true) return invalidateLiveness(bindGroupDesc);
+        } else if (k === LIVENESS_KIND_DUMMY_BUF) {
+          const remat = buffers ? buffers.get(id) : null;
+          if (remat && remat.destroyed !== true) return invalidateLiveness(bindGroupDesc);
         }
       }
     }
@@ -483,7 +556,7 @@
             handler.telemetry.staleBindGroupRebuilds =
               (handler.telemetry.staleBindGroupRebuilds || 0) + 1;
           }
-          return { bindGroup: replayedBg, bindGroupDesc: replayedDesc };
+          return packRebuildResult(handler, replayedBg, replayedDesc);
         }
       }
     }
@@ -498,6 +571,7 @@
       return null;
     }
     const resources = bindGroupDesc.resources;
+    bindGroupDesc._livenessPlan = null;
     const entryPool =
       handler._remapEntryPool ||
       (BindGroupEntryPoolCtor ? (handler._remapEntryPool = new BindGroupEntryPoolCtor()) : null);
@@ -1015,7 +1089,7 @@
       handler.telemetry.staleBindGroupRebuilds =
         (handler.telemetry.staleBindGroupRebuilds || 0) + 1;
     }
-    return { bindGroup: rebuilt, bindGroupDesc };
+    return packRebuildResult(handler, rebuilt, bindGroupDesc);
     } finally {
       if (rebuiltNonIntBindings !== null) {
         for (let ni = 0; ni < rebuiltNonIntBindings.length; ni += 1) {
@@ -1030,7 +1104,16 @@
   }
 
   function setBindGroup(handler, view, offset, payloadBytes) {
-    if (!hasPacketBytes(view, offset, payloadBytes, SET_BIND_GROUP2_HEADER_BYTES)) return false;
+    if (
+      !view ||
+      (offset >>> 0) !== offset ||
+      (payloadBytes >>> 0) !== payloadBytes ||
+      payloadBytes < SET_BIND_GROUP2_HEADER_BYTES ||
+      !(offset + payloadBytes <= view.byteLength) ||
+      typeof view.getUint32 !== 'function'
+    ) {
+      return false;
+    }
     const index = view.getUint32(offset, true);
     const bindGroupId = view.getUint32(offset + 4, true);
     const count = view.getUint32(offset + 8, true);
@@ -1056,13 +1139,28 @@
       bindGroupDesc = handler.bindGroupDescriptors.get(bindGroupId) || null;
       isOverLimitBg = Boolean(!bindGroup && bindGroupDesc && bindGroupDesc.overLimits === true);
     }
-    if (bindGroup && !isOverLimitBg && !isBindGroupDescriptorLive(handler, bindGroup, bindGroupDesc)) {
+    let layoutRec =
+      bindGroupDesc && bindGroupDesc.layoutId > 0
+        ? handler.bindGroupLayouts.get(bindGroupDesc.layoutId) || null
+        : null;
+    if (
+      bindGroup &&
+      !isOverLimitBg &&
+      !isBindGroupDescriptorLive(handler, bindGroup, bindGroupDesc, layoutRec)
+    ) {
       const rebuilt = rebuildStaleBindGroupForSetBindGroup(handler, bindGroupId, bindGroupDesc);
       if (rebuilt && rebuilt.bindGroup) {
         bindGroup = rebuilt.bindGroup;
         bindGroupDesc = rebuilt.bindGroupDesc || bindGroupDesc;
+        rebuilt.bindGroup = null;
+        rebuilt.bindGroupDesc = null;
+        layoutRec =
+          bindGroupDesc && bindGroupDesc.layoutId > 0
+            ? handler.bindGroupLayouts.get(bindGroupDesc.layoutId) || null
+            : null;
       } else {
         // Never submit a GPUBindGroup referencing a destroyed texture/buffer/sampler!
+        if (bindGroupDesc) bindGroupDesc._livenessPlan = null;
         handler.processor.bindGroups.delete(bindGroupId);
         handler._invalidateRemappedBindGroupsForBindGroup(bindGroupId);
         bindGroup = null;
@@ -1098,10 +1196,6 @@
     if (handler.processor && typeof handler.processor._touchReplayBindGroup === 'function') {
       handler.processor._touchReplayBindGroup(bindGroupId);
     }
-    const layoutRec =
-      bindGroupDesc && bindGroupDesc.layoutId
-        ? handler.bindGroupLayouts.get(bindGroupDesc.layoutId) || null
-        : null;
     const expectedDynCount =
       layoutRec && layoutRec.dynamicOffsetIndices ? layoutRec.dynamicOffsetIndices.size : null;
     const effectiveCount = expectedDynCount !== null ? expectedDynCount : count;

@@ -1313,33 +1313,27 @@
    */
   function resolveEffectiveBufferSizeFast(buffer, explicitBufferSize) {
     const hasOpt = explicitBufferSize !== undefined && explicitBufferSize !== null;
-    const hasBuf = Boolean(buffer && buffer.size !== undefined && buffer.size !== null);
     if (hasOpt && !isNonNegSafeIntFast(explicitBufferSize)) {
       return -2;
     }
-    if (hasBuf && !isNonNegSafeIntFast(buffer.size)) {
+    const bufSize = buffer ? buffer.size : undefined;
+    const hasBuf = bufSize !== undefined && bufSize !== null;
+    if (hasBuf && !isNonNegSafeIntFast(bufSize)) {
       return -3;
     }
     if (hasOpt && hasBuf) {
-      return buffer.size < explicitBufferSize ? buffer.size : explicitBufferSize;
+      return bufSize < explicitBufferSize ? bufSize : explicitBufferSize;
     }
     if (hasOpt) {
       return explicitBufferSize;
     }
     if (hasBuf) {
-      return buffer.size;
+      return bufSize;
     }
     return -1;
   }
 
-  /**
-   * Zero-allocation fast-path range validation for WebGPU indirect buffers.
-   * Checks offset type/non-negativity, recordSize, INDIRECT usage, destroyed state,
-   * 4-byte offset alignment, and buffer bounds whenever size is known.
-   *
-   * @returns {number} One of RANGE_* codes (`0` = valid).
-   */
-  function fastCheckIndirectRange(buffer, offset, recordSize, explicitBufferSize) {
+  function fastCheckIndirectRangeWithSize(buffer, offset, recordSize, effectiveSize) {
     if (!isNonNegSafeIntFast(offset)) {
       return RANGE_INVALID_OFFSET;
     }
@@ -1358,7 +1352,6 @@
     if (!isAligned4Fast(offset)) {
       return RANGE_MISALIGNED_OFFSET;
     }
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitBufferSize);
     if (effectiveSize === -2) {
       return RANGE_INVALID_OPT_BUFFER_SIZE;
     }
@@ -1376,7 +1369,23 @@
     return RANGE_OK;
   }
 
-  function throwForRangeCode(code, buffer, offset, recordSize, explicitBufferSize) {
+  /**
+   * Zero-allocation fast-path range validation for WebGPU indirect buffers.
+   * Checks offset type/non-negativity, recordSize, INDIRECT usage, destroyed state,
+   * 4-byte offset alignment, and buffer bounds whenever size is known.
+   *
+   * @returns {number} One of RANGE_* codes (`0` = valid).
+   */
+  function fastCheckIndirectRange(buffer, offset, recordSize, explicitBufferSize) {
+    return fastCheckIndirectRangeWithSize(
+      buffer,
+      offset,
+      recordSize,
+      resolveEffectiveBufferSizeFast(buffer, explicitBufferSize)
+    );
+  }
+
+  function throwForRangeCode(code, buffer, offset, recordSize, explicitBufferSize, knownEffectiveSize) {
     if (code === RANGE_INVALID_OFFSET) {
       throw new RangeError(`indirectOffset must be a non-negative integer, got ${offset}`);
     }
@@ -1407,7 +1416,10 @@
         `buffer.size must be a non-negative integer, got ${buffer && buffer.size}`
       );
     }
-    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitBufferSize);
+    const effectiveSize =
+      knownEffectiveSize !== undefined
+        ? knownEffectiveSize
+        : resolveEffectiveBufferSizeFast(buffer, explicitBufferSize);
     throw new IndirectDrawError(
       'OUT_OF_BOUNDS',
       `indirect record at ${offset}+${recordSize} exceeds buffer size ${effectiveSize >= 0 ? effectiveSize : 'MAX_SAFE_INTEGER'}`
@@ -1447,8 +1459,8 @@
    */
   function checkIndirectRange(buffer, offset, recordSize, options, out) {
     const explicitSize = options !== undefined && options !== null ? options.bufferSize : undefined;
-    const status = fastCheckIndirectRange(buffer, offset, recordSize, explicitSize);
     const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
+    const status = fastCheckIndirectRangeWithSize(buffer, offset, recordSize, effectiveSize);
     const outTarget = resolveOutTarget(options, out);
     const ok = status === RANGE_OK;
     const code = RANGE_CODE_TO_REASON[status];
@@ -1742,7 +1754,7 @@
       );
     }
 
-    const status = fastCheckIndirectRange(buffer, offset, requiredStrideBytes, explicitSize);
+    const status = fastCheckIndirectRangeWithSize(buffer, offset, requiredStrideBytes, effectiveSize);
     if (status !== RANGE_OK) {
       return writeValidationResult(
         outTarget,
@@ -2588,6 +2600,7 @@
     decodeDispatchIndirect,
     encodeBatch,
     resolveEffectiveBufferSizeFast,
+    fastCheckIndirectRangeWithSize,
     fastCheckIndirectRange,
     throwForRangeCode,
     isValidIndirectRange,

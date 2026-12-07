@@ -72,10 +72,15 @@
       isSharedBufferSource: (v) =>
         typeof SharedArrayBuffer !== 'undefined' &&
         Boolean(v && (v instanceof SharedArrayBuffer || (ArrayBuffer.isView(v) && v.buffer instanceof SharedArrayBuffer))),
-      tryWriteBufferShared(q, b, o, d) {
+      tryWriteBufferShared(q, b, o, d, doff, sz) {
         if (!q || typeof q.writeBuffer !== 'function' || (wb && wb.get(q) === false)) return false;
-        try { q.writeBuffer(b, o, d); if (wb) wb.set(q, true); return true; }
-        catch (e) { if (isTE(e)) { if (wb) wb.set(q, false); return false; } throw e; }
+        try {
+          if (doff === undefined && sz === undefined) q.writeBuffer(b, o, d);
+          else if (sz === undefined) q.writeBuffer(b, o, d, doff);
+          else q.writeBuffer(b, o, d, doff, sz);
+          if (wb) wb.set(q, true);
+          return true;
+        } catch (e) { if (isTE(e)) { if (wb) wb.set(q, false); return false; } throw e; }
       },
     };
   })();
@@ -112,6 +117,11 @@
   const MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES = 2 * 1024 * 1024;
   const LOW_RAM_MAX_WRITE_CHUNK_BYTES = 1 * 1024 * 1024;
   const DEFAULT_FAST_SLOT_CAPACITY = codecMod ? codecMod.DEFAULT_FAST_SLOT_CAPACITY : 1024;
+  const RES_KIND_BUFFER = 1;
+  const RES_KIND_TEXTURE = 2;
+  const RES_KIND_TEXTURE_VIEW = 4;
+  const RES_KIND_SAMPLER = 8;
+  const RES_KIND_SHADER_MODULE = 16;
 
   function resolveTableMemoryProfile(profile) {
     if (typeof profile !== 'string' || profile.trim().length === 0) {
@@ -230,6 +240,10 @@
       this.samplers = new Map();
       /** @type {Map<number, object>} */
       this.shaderModules = new Map();
+      /** @type {Map<number, number>} Per-handle kind bitmask to avoid probing unrelated maps */
+      this._idKindMask = new Map();
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
 
       // Sanitized hardening counters exposed in getStats().
       this._bcFormatFallbackCount = 0;
@@ -403,6 +417,23 @@
     _recordError(message) {
       this._errors += 1;
       this._lastError = String(message);
+    }
+
+    _setIdKindBit(id, bit) { this._idKindMask.set(id, (this._idKindMask.get(id) || 0) | bit); }
+    _clearIdKindBit(id, bit) {
+      const prev = this._idKindMask.get(id);
+      if (prev !== undefined) {
+        const next = prev & ~bit;
+        if (next === 0) this._idKindMask.delete(id); else this._idKindMask.set(id, next);
+      }
+    }
+    _queueSupports5ArgWriteBuffer(queue) {
+      if (queue === this._cachedWriteQueue) return this._cachedWriteQueue5Arg;
+      this._cachedWriteQueue = queue;
+      return (this._cachedWriteQueue5Arg = Boolean(
+        queue && typeof queue.writeBuffer === 'function' &&
+        ((typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) || queue.writeBuffer.length >= 5)
+      ));
     }
 
     // -------------------------------------------------------------------------
@@ -637,6 +668,7 @@
         });
         this._deferredBufferBytes += aligned.alignedSize;
         this._lazyBuffersCreated += 1;
+        this._setIdKindBit(id, RES_KIND_BUFFER);
         this._advanceResourceGeneration('buffer', id, true);
         this._invalidateBindGroupsForBucketHandle('buffer', id);
         const bufResVer = this._bumpResourceVersion('buffer', id);
@@ -658,6 +690,7 @@
         throw err;
       }
       this.buffers.set(id, buffer);
+      this._setIdKindBit(id, RES_KIND_BUFFER);
       this._bufferMeta.set(id, {
         id,
         requestedSize: aligned.requestedSize,
@@ -760,76 +793,88 @@
       }
 
       const dstOffset = Math.max(0, Math.floor(Number(bufferOffset) || 0));
-      const byteView =
-        data instanceof Uint8Array && dataOffset === undefined && size === undefined
-          ? data
-          : normalizeBufferUploadView(data, dataOffset, size);
-
-      const originalByteLength = byteView.byteLength;
-      if (originalByteLength === 0) {
-        return true;
+      let srcBytes;
+      let srcBaseOffset = 0;
+      let originalByteLength = 0;
+      if (data instanceof Uint8Array) {
+        srcBytes = data;
+        const numOff = dataOffset !== undefined ? Number(dataOffset) : 0;
+        srcBaseOffset = Number.isFinite(numOff) && numOff > 0 ? Math.floor(numOff) : 0;
+        const maxLen = Math.max(0, data.byteLength - srcBaseOffset);
+        if (size === undefined) {
+          originalByteLength = maxLen;
+        } else {
+          const numSz = Number(size);
+          originalByteLength = Number.isFinite(numSz) && numSz > 0 ? Math.min(maxLen, Math.floor(numSz)) : 0;
+        }
+      } else {
+        srcBytes = normalizeBufferUploadView(data, dataOffset, size);
+        originalByteLength = srcBytes.byteLength;
       }
+      if (originalByteLength === 0) return true;
 
       const remainder = originalByteLength & (BUFFER_ALIGNMENT_BYTES - 1);
       const padded = remainder !== 0;
-      const alignedByteLength = padded
-        ? originalByteLength + (BUFFER_ALIGNMENT_BYTES - remainder)
-        : originalByteLength;
-      const isShared = sharedUploadProbe.isSharedBufferSource(byteView);
+      const alignedByteLength = padded ? originalByteLength + (BUFFER_ALIGNMENT_BYTES - remainder) : originalByteLength;
+      const isShared = sharedUploadProbe.isSharedBufferSource(srcBytes);
 
       if (padded) {
         this._bufferAlignPadCount += 1;
-        this._warn(
-          'buffer_write_pad',
-          resourceId,
-          `padded writeBuffer ${originalByteLength} -> ${alignedByteLength} bytes`
-        );
+        this._warn('buffer_write_pad', resourceId, `padded writeBuffer ${originalByteLength} -> ${alignedByteLength} bytes`);
       }
 
       const queue = this.device.queue;
+      const can5Arg = this._queueSupports5ArgWriteBuffer(queue);
       const chunkMax = this._maxWriteChunkBytes;
       if (alignedByteLength <= chunkMax) {
+        const isFullView = srcBaseOffset === 0 && originalByteLength === srcBytes.byteLength;
         if (!padded && !isShared) {
-          queue.writeBuffer(buffer, dstOffset, byteView);
-        } else if (!padded && isShared && sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset, byteView)) {
+          if (can5Arg) queue.writeBuffer(buffer, dstOffset, srcBytes, srcBaseOffset, originalByteLength);
+          else queue.writeBuffer(buffer, dstOffset, isFullView ? srcBytes : srcBytes.subarray(srcBaseOffset, srcBaseOffset + originalByteLength));
+        } else if (
+          !padded && isShared &&
+          (can5Arg
+            ? sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset, srcBytes, srcBaseOffset, originalByteLength)
+            : sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset, isFullView ? srcBytes : srcBytes.subarray(srcBaseOffset, srcBaseOffset + originalByteLength)))
+        ) {
           // Zero-copy SAB direct writeBuffer succeeded.
         } else {
-          const scratch = this._acquireWriteScratch(alignedByteLength);
-          const dst = this._getWriteScratchView(scratch, alignedByteLength);
-          dst.set(byteView, 0);
-          if (padded) {
-            dst.fill(0, originalByteLength, alignedByteLength);
-          }
-          queue.writeBuffer(buffer, dstOffset, dst);
+          const dstBuf = this._acquireWriteScratch(alignedByteLength) || new Uint8Array(alignedByteLength);
+          if (isFullView) dstBuf.set(srcBytes, 0);
+          else if (originalByteLength <= 256) {
+            for (let i = 0; i < originalByteLength; i += 1) dstBuf[i] = srcBytes[srcBaseOffset + i];
+          } else dstBuf.set(srcBytes.subarray(srcBaseOffset, srcBaseOffset + originalByteLength), 0);
+          if (padded) dstBuf.fill(0, originalByteLength, alignedByteLength);
+          if (can5Arg) queue.writeBuffer(buffer, dstOffset, dstBuf, 0, alignedByteLength);
+          else queue.writeBuffer(buffer, dstOffset, this._getWriteScratchView(dstBuf, alignedByteLength));
         }
         this._writeChunkCalls += 1;
-        if (alignedByteLength > this._peakWriteBufferCallBytes) {
-          this._peakWriteBufferCallBytes = alignedByteLength;
-        }
+        if (alignedByteLength > this._peakWriteBufferCallBytes) this._peakWriteBufferCallBytes = alignedByteLength;
       } else {
         for (let off = 0; off < originalByteLength; off += chunkMax) {
           const rawLen = Math.min(chunkMax, originalByteLength - off);
           const chunkRem = rawLen & (BUFFER_ALIGNMENT_BYTES - 1);
-          const chunkAlignedLen =
-            chunkRem === 0 ? rawLen : rawLen + (BUFFER_ALIGNMENT_BYTES - chunkRem);
-          const srcSlice = byteView.subarray(off, off + rawLen);
+          const chunkAlignedLen = chunkRem === 0 ? rawLen : rawLen + (BUFFER_ALIGNMENT_BYTES - chunkRem);
+          const chunkSrcOff = srcBaseOffset + off;
           if (!isShared && chunkRem === 0) {
-            queue.writeBuffer(buffer, dstOffset + off, srcSlice);
-          } else if (isShared && chunkRem === 0 && sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset + off, srcSlice)) {
+            if (can5Arg) queue.writeBuffer(buffer, dstOffset + off, srcBytes, chunkSrcOff, rawLen);
+            else queue.writeBuffer(buffer, dstOffset + off, srcBytes.subarray(chunkSrcOff, chunkSrcOff + rawLen));
+          } else if (
+            isShared && chunkRem === 0 &&
+            (can5Arg
+              ? sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset + off, srcBytes, chunkSrcOff, rawLen)
+              : sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset + off, srcBytes.subarray(chunkSrcOff, chunkSrcOff + rawLen)))
+          ) {
             // Zero-copy SAB chunk writeBuffer succeeded.
           } else {
-            const scratch = this._acquireWriteScratch(chunkAlignedLen);
-            const dst = this._getWriteScratchView(scratch, chunkAlignedLen);
-            dst.set(srcSlice, 0);
-            if (chunkRem !== 0) {
-              dst.fill(0, rawLen, chunkAlignedLen);
-            }
-            queue.writeBuffer(buffer, dstOffset + off, dst);
+            const dstBuf = this._acquireWriteScratch(chunkAlignedLen) || new Uint8Array(chunkAlignedLen);
+            dstBuf.set(srcBytes.subarray(chunkSrcOff, chunkSrcOff + rawLen), 0);
+            if (chunkRem !== 0) dstBuf.fill(0, rawLen, chunkAlignedLen);
+            if (can5Arg) queue.writeBuffer(buffer, dstOffset + off, dstBuf, 0, chunkAlignedLen);
+            else queue.writeBuffer(buffer, dstOffset + off, this._getWriteScratchView(dstBuf, chunkAlignedLen));
           }
           this._writeChunkCalls += 1;
-          if (chunkAlignedLen > this._peakWriteBufferCallBytes) {
-            this._peakWriteBufferCallBytes = chunkAlignedLen;
-          }
+          if (chunkAlignedLen > this._peakWriteBufferCallBytes) this._peakWriteBufferCallBytes = chunkAlignedLen;
         }
         this._chunkedWrites += 1;
       }
@@ -1007,6 +1052,7 @@
       }
 
       this.textures.set(id, texture);
+      this._setIdKindBit(id, textureView ? RES_KIND_TEXTURE | RES_KIND_TEXTURE_VIEW : RES_KIND_TEXTURE);
       const texGen = this._advanceResourceGeneration('texture', id, true);
       this._trackObjectOrigin(texture, 'texture', id, texGen);
 
@@ -1120,6 +1166,7 @@
       }
 
       this.textures.set(id, texture);
+      this._setIdKindBit(id, textureView ? RES_KIND_TEXTURE | RES_KIND_TEXTURE_VIEW : RES_KIND_TEXTURE);
       const texGen = this._advanceResourceGeneration('texture', id, true);
       this._trackObjectOrigin(texture, 'texture', id, texGen);
 
@@ -1246,6 +1293,7 @@
       }
 
       this.textureViews.set(id, view);
+      this._setIdKindBit(id, RES_KIND_TEXTURE_VIEW);
       this._linkTextureViewParent(id, textureId);
 
       const parentTexGen = this._liveResourceGenerations.texture.get(textureId) || 0;
@@ -1278,6 +1326,7 @@
         this._invalidateBindGroupsForBucketHandle('sampler', id);
       }
       this.samplers.set(id, sampler);
+      this._setIdKindBit(id, RES_KIND_SAMPLER);
       if (this.resourceRegistry && typeof this.resourceRegistry.register === 'function') {
         this.resourceRegistry.register('sampler', id, sampler, {
           byteSize: 0,
@@ -1302,6 +1351,7 @@
         this._invalidateBindGroupsForBucketHandle('shaderModule', id);
       }
       this.shaderModules.set(id, mod);
+      this._setIdKindBit(id, RES_KIND_SHADER_MODULE);
       if (this.resourceRegistry && typeof this.resourceRegistry.register === 'function') {
         this.resourceRegistry.register('shaderModule', id, mod, {
           byteSize: 0,
@@ -1422,6 +1472,7 @@
           return false;
         }
         this._deferredBuffers.delete(id);
+        this._clearIdKindBit(id, RES_KIND_BUFFER);
         this._bufferMeta.delete(id);
         const savedBytes = deferred.aligned ? deferred.aligned.alignedSize : 0;
         this._deferredBufferBytes = Math.max(0, this._deferredBufferBytes - savedBytes);
@@ -1451,6 +1502,7 @@
       }
       this.buffers.delete(id);
       this._deferredBuffers.delete(id);
+      this._clearIdKindBit(id, RES_KIND_BUFFER);
       this._bufferMeta.delete(id);
       this._destroyCount += 1;
       this._advanceResourceGeneration('buffer', id, false);
@@ -1471,6 +1523,7 @@
       const existing = this.textures.get(id);
       if (!existing) {
         if (this.textureViews.delete(id)) {
+          this._clearIdKindBit(id, RES_KIND_TEXTURE_VIEW);
           this._unlinkTextureViewParent(id);
           this._advanceResourceGeneration('textureView', id, false);
           this._invalidateBindGroupsForBucketHandle('textureView', id);
@@ -1498,6 +1551,7 @@
       }
       this.textures.delete(id);
       this.textureViews.delete(id);
+      this._clearIdKindBit(id, RES_KIND_TEXTURE | RES_KIND_TEXTURE_VIEW);
       this._textureViewParents.delete(id);
       this._textureMeta.delete(id);
       this._destroyCount += 1;
@@ -1513,6 +1567,7 @@
             continue;
           }
           this.textureViews.delete(childViewId);
+          this._clearIdKindBit(childViewId, RES_KIND_TEXTURE_VIEW);
           this._textureViewParents.delete(childViewId);
           if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
             this.resourceRegistry.retire('textureView', childViewId);
@@ -1540,6 +1595,7 @@
       if (!this.textureViews.delete(id)) {
         return false;
       }
+      this._clearIdKindBit(id, RES_KIND_TEXTURE_VIEW);
       const parentId = this._unlinkTextureViewParent(id);
       if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
         this.resourceRegistry.retire('textureView', id);
@@ -1557,6 +1613,7 @@
       if (!this.samplers.delete(id)) {
         return false;
       }
+      this._clearIdKindBit(id, RES_KIND_SAMPLER);
       if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
         this.resourceRegistry.retire('sampler', id);
       }
@@ -1573,6 +1630,7 @@
       if (!this.shaderModules.delete(id)) {
         return false;
       }
+      this._clearIdKindBit(id, RES_KIND_SHADER_MODULE);
       if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
         this.resourceRegistry.retire('shaderModule', id);
       }
@@ -1591,13 +1649,19 @@
           return { destroyedDeferred: 0, clearedBindGroups: 0, releasedScratchBytes: 0, clearedSlots: 0 };
         }
         this.destroyAll();
+        this._cachedWriteQueue = null;
+        this._cachedWriteQueue5Arg = false;
         return getLru().destroyLruAndLifecycleStateOnTable(this);
       }
+      const mask = this._idKindMask.get(id);
+      if (mask === undefined) {
+        return 0;
+      }
       let count = 0;
-      if (this.destroyBuffer(id)) count += 1;
-      if (this.destroyTexture(id)) count += 1;
-      if (this.destroySampler(id)) count += 1;
-      if (this.destroyShaderModule(id)) count += 1;
+      if ((mask & RES_KIND_BUFFER) !== 0 && this.destroyBuffer(id)) count += 1;
+      if ((mask & (RES_KIND_TEXTURE | RES_KIND_TEXTURE_VIEW)) !== 0 && this.destroyTexture(id)) count += 1;
+      if ((mask & RES_KIND_SAMPLER) !== 0 && this.destroySampler(id)) count += 1;
+      if ((mask & RES_KIND_SHADER_MODULE) !== 0 && this.destroyShaderModule(id)) count += 1;
       return count;
     }
 
@@ -1969,13 +2033,16 @@
       if (entry.kind === 'shaderModule') {
         return this.shaderModules.get(entry.handle);
       }
-      return (
-        this.buffers.get(entry.handle) ||
-        (this._deferredBuffers.size > 0 ? this.materializeBuffer(entry.handle) : undefined) ||
-        this.textureViews.get(entry.handle) ||
-        this.samplers.get(entry.handle) ||
-        this.shaderModules.get(entry.handle)
-      );
+      const mask = this._idKindMask.get(entry.handle);
+      if (mask === undefined) return undefined;
+      if ((mask & RES_KIND_BUFFER) !== 0) {
+        const b = this.buffers.get(entry.handle) || (this._deferredBuffers.size > 0 ? this.materializeBuffer(entry.handle) : undefined);
+        if (b !== undefined) return b;
+      }
+      if ((mask & RES_KIND_TEXTURE_VIEW) !== 0) { const v = this.textureViews.get(entry.handle); if (v !== undefined) return v; }
+      if ((mask & RES_KIND_SAMPLER) !== 0) { const s = this.samplers.get(entry.handle); if (s !== undefined) return s; }
+      if ((mask & RES_KIND_SHADER_MODULE) !== 0) return this.shaderModules.get(entry.handle);
+      return undefined;
     }
 
     resolveSlot(slotIndex) {
@@ -2145,6 +2212,7 @@
         for (const id of this.textureViews.keys()) this.destroyTextureView(id);
         for (const id of this.samplers.keys()) this.destroySampler(id);
         for (const id of this.shaderModules.keys()) this.destroyShaderModule(id);
+        this._idKindMask.clear();
         this.flushDeferredDestroys();
         this._deferredBatchPool.length = 0;
         this._writeScratch = null;
@@ -2186,6 +2254,8 @@
         ? optionsOrDevice
         : null;
       this.destroyAll();
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
       const res = getLru().resetLruAndLifecycleStateOnTable(this);
       this._bufferMeta.clear();
       this._textureMeta.clear();
@@ -2208,6 +2278,8 @@
 
     onDeviceLost(info) {
       this.destroyAll();
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
       return getLru().onDeviceLostOnTable(this, info);
     }
 

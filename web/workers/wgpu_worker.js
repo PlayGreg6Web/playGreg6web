@@ -81,6 +81,9 @@ function resolveWgpuSiblingModule(globalKey, scriptRelPath) {
   return null;
 }
 
+resolveWgpuSiblingModule('PlayGta6StagingShadowBatcher', './staging_shadow_batcher.js');
+resolveWgpuSiblingModule('PlayGta6ResourceKindIndex', './resource_kind_index.js');
+resolveWgpuSiblingModule('PlayGta6RetireBatchQueue', './retire_batch_queue.js');
 const wgpuStagingPoolMod = resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};
 const wgpuPresentSurfaceMod = resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
 const wgpuFallbackShadersMod =

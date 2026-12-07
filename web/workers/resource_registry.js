@@ -54,6 +54,31 @@
 
   const EMPTY_OBJ = Object.freeze({});
   let _cachedPerfProfileMod = null;
+  let _cachedKindIndexMod = null;
+  let _cachedRetireQueueMod = null;
+
+  function _resolveSiblingMod(globalKey, relPath) {
+    if (root && root[globalKey]) return root[globalKey];
+    if (typeof globalThis !== 'undefined' && globalThis[globalKey]) return globalThis[globalKey];
+    if (typeof require === 'function') {
+      try { return require(relPath); } catch {}
+    }
+    return null;
+  }
+
+  function _resolveKindIndexModule() {
+    if (_cachedKindIndexMod !== null) return _cachedKindIndexMod;
+    const mod = _resolveSiblingMod('PlayGta6ResourceKindIndex', './resource_kind_index.js');
+    if (mod) _cachedKindIndexMod = mod;
+    return mod;
+  }
+
+  function _resolveRetireBatchQueueModule() {
+    if (_cachedRetireQueueMod !== null) return _cachedRetireQueueMod;
+    const mod = _resolveSiblingMod('PlayGta6RetireBatchQueue', './retire_batch_queue.js');
+    if (mod) _cachedRetireQueueMod = mod;
+    return mod;
+  }
 
   function _resolvePerfProfileModule() {
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6PerfProfile) {
@@ -1793,13 +1818,25 @@
       this._onSanitizeWarning = onSanitizeWarning;
       this._lastPressureTier = VRAM_PRESSURE_TIER.NORMAL;
 
+      const kindIdxMod = _resolveKindIndexModule();
+      this._kindIndex =
+        kindIdxMod && typeof kindIdxMod.createResourceKindIndex === 'function'
+          ? kindIdxMod.createResourceKindIndex()
+          : null;
+      this._kindNameToMask = kindIdxMod && kindIdxMod.KIND_NAME_TO_MASK ? kindIdxMod.KIND_NAME_TO_MASK : null;
+      this._kindBits = kindIdxMod && kindIdxMod.REGISTRY_KIND_BITS ? kindIdxMod.REGISTRY_KIND_BITS : null;
+      this._kindNames = kindIdxMod && kindIdxMod.REGISTRY_KIND_NAMES ? kindIdxMod.REGISTRY_KIND_NAMES : null;
+
+      const retireMod = _resolveRetireBatchQueueModule();
+      const StaleRingCtor = retireMod && typeof retireMod.StaleHandleRing === 'function' ? retireMod.StaleHandleRing : null;
+
       /** @type {Map<string, Map<number, object>>} */
       this._tables = new Map();
       /** @type {Record<string, Map<number, object>>} */
       this._tablesByKind = Object.create(null);
       /** @type {Record<string, Array<object | undefined>>} */
       this._fastSlotsByKind = Object.create(null);
-      /** @type {Record<string, Set<number>>} */
+      /** @type {Record<string, object>} */
       this._retiredHandlesByKind = Object.create(null);
       /** @type {Record<string, number>} */
       this._activeBytesByKind = {};
@@ -1809,7 +1846,9 @@
         this._tables.set(kind, kindMap);
         this._tablesByKind[kind] = kindMap;
         this._fastSlotsByKind[kind] = [];
-        this._retiredHandlesByKind[kind] = new Set();
+        this._retiredHandlesByKind[kind] = StaleRingCtor
+          ? new StaleRingCtor(this._maxStaleHandleHistory, FAST_HANDLE_LIMIT)
+          : new Set();
         this._activeBytesByKind[kind] = 0;
       }
 
@@ -1888,8 +1927,26 @@
         gpuViewDescriptor: null,
       };
 
-      /** @type {Array<object>} */
-      this._pendingRetire = [];
+      this._retireQueue =
+        retireMod && typeof retireMod.createRetireBatchQueue === 'function'
+          ? retireMod.createRetireBatchQueue()
+          : null;
+      /** @type {object | Array<object>} */
+      this._pendingRetire = this._retireQueue !== null ? this._retireQueue : [];
+      this._reclaimDestroyedCount = 0;
+      this._reclaimFreedBytes = 0;
+      this._boundReclaimPendingEntry = (entry) => {
+        const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
+        const vramKind = entry.vramKind || VRAM_KIND.OTHER;
+        this._pendingRetireBytes = Math.max(0, this._pendingRetireBytes - byteSize);
+        this._vramPendingBytesByKind[vramKind] = Math.max(0, this._vramPendingBytesByKind[vramKind] - byteSize);
+        this._reclaimFreedBytes += byteSize;
+        if (this._destroyEntry(entry)) {
+          this._reclaimDestroyedCount += 1;
+          this._evictedCount += 1;
+          this._evictedBytes += byteSize;
+        }
+      };
       /** @type {Set<Promise<void>>} */
       this._pendingFences = new Set();
       /** @type {WeakSet<object>} */
@@ -2410,16 +2467,16 @@
 
     _markHandleStale(kind, handle) {
       const retiredSet = this._retiredHandlesByKind[kind];
-      if (!retiredSet) {
+      if (!retiredSet) return;
+      if (typeof retiredSet.capacity === 'number') {
+        retiredSet.add(handle);
         return;
       }
       if (retiredSet.has(handle)) {
         retiredSet.delete(handle);
       } else if (retiredSet.size >= this._maxStaleHandleHistory) {
         const oldest = retiredSet.values().next().value;
-        if (oldest !== undefined) {
-          retiredSet.delete(oldest);
-        }
+        if (oldest !== undefined) retiredSet.delete(oldest);
       }
       retiredSet.add(handle);
     }
@@ -2518,6 +2575,7 @@
 
       table.delete(handle);
       this._clearFastSlot(kind, handle, table);
+      if (this._kindIndex !== null) this._kindIndex.unmark(handle, this._kindNameToMask[kind] || 0);
       this._markHandleStale(kind, handle);
       this._cleanupKindMetadata(kind, handle, entry, 'evict');
 
@@ -3029,6 +3087,7 @@
           existing.tag = tag;
 
           this._setFastSlot(kind, handle, resource);
+          if (this._kindIndex !== null) this._kindIndex.mark(handle, this._kindNameToMask[kind] || 0);
           this._retiredHandlesByKind[kind].delete(handle);
 
           if (kind === RESOURCE_KIND.TEXTURE) {
@@ -3099,6 +3158,7 @@
 
       table.set(handle, entry);
       this._setFastSlot(kind, handle, resource);
+      if (this._kindIndex !== null) this._kindIndex.mark(handle, this._kindNameToMask[kind] || 0);
       const wasPreviouslyRetired = this._retiredHandlesByKind[kind].delete(handle);
       this._updatePeakLiveCounts(kind);
 
@@ -4330,6 +4390,7 @@
 
       table.delete(handle);
       this._clearFastSlot(kind, handle, table);
+      if (this._kindIndex !== null) this._kindIndex.unmark(handle, this._kindNameToMask[kind] || 0);
       this._markHandleStale(kind, handle);
       this._cleanupKindMetadata(kind, handle, entry, 'retire');
 
@@ -4356,7 +4417,8 @@
       entry.fenceDone = false;
       entry.fenceFailed = false;
 
-      this._pendingRetire.push(entry);
+      if (this._retireQueue !== null) this._retireQueue.push(entry, this._currentFrame, byteSize, 0);
+      else this._pendingRetire.push(entry);
       this._totalRetired += 1;
       return true;
     }
@@ -4400,6 +4462,7 @@
 
       table.delete(handle);
       this._clearFastSlot(kind, handle, table);
+      if (this._kindIndex !== null) this._kindIndex.unmark(handle, this._kindNameToMask[kind] || 0);
       this._markHandleStale(kind, handle);
       this._cleanupKindMetadata(kind, handle, entry, 'destroy');
 
@@ -4479,11 +4542,21 @@
      */
     retireHandle(handle) {
       assertValidHandle(handle);
+      if (this._kindIndex !== null) {
+        const mask = this._kindIndex.get(handle);
+        if (mask !== 0) {
+          let count = 0;
+          const bits = this._kindBits;
+          const names = this._kindNames;
+          for (let i = 0; i < bits.length; i += 1) {
+            if ((mask & bits[i]) !== 0 && this.retire(names[i], handle)) count += 1;
+          }
+          return count;
+        }
+      }
       let count = 0;
       for (let i = 0; i < RESOURCE_KINDS.length; i += 1) {
-        if (this.retire(RESOURCE_KINDS[i], handle)) {
-          count += 1;
-        }
+        if (this.retire(RESOURCE_KINDS[i], handle)) count += 1;
       }
       return count;
     }
@@ -4498,7 +4571,9 @@
     beginFrame(frameIndex) {
       // Seal any unsealed retirements from the prior frame as epoch-based so a
       // future endFrame(fence) in this frame does not retroactively attach to them.
-      if (this._pendingRetire.length > 0) {
+      if (this._retireQueue !== null) {
+        if (this._retireQueue.hasUnsealed) this._retireQueue.sealOpenBatchEpoch();
+      } else if (this._pendingRetire.length > 0) {
         this._sealUnsealedRetirementsInPlace();
       }
 
@@ -4531,14 +4606,6 @@
      * Seal all resources retired during the current frame and optionally bind
      * them to a GPU work-done fence promise (e.g. `device.queue.onSubmittedWorkDone()`).
      *
-     * When a fence promise is supplied:
-     *  - Resolving the fence allows early collection on the next `collect()` /
-     *    `beginFrame()`, even before `framesInFlight` frames elapse.
-     *  - While the fence remains pending, collection of those entries is gated
-     *    until the fence resolves (unless `collect(true)` or `destroyAll()` is called).
-     *  - If the fence rejects (e.g. device lost), those entries fall back to
-     *    frame-epoch expiration instead of leaking or causing unhandled rejections.
-     *
      * @param {Promise<unknown> | null} [fencePromise]
      * @returns {{ frameIndex: number, sealedCount: number, pendingCount: number, pendingRetireBytes: number }}
      */
@@ -4551,50 +4618,59 @@
         throw new TypeError('endFrame expects fencePromise to be a Promise/thenable, null, or undefined');
       }
 
-      const batch = this._sealUnsealedRetirements();
+      const hasFence = Boolean(fencePromise && typeof fencePromise.then === 'function');
+      if (this._retireQueue !== null) {
+        const batch = this._retireQueue.sealOpenBatch(hasFence, 0);
+        const sealedCount = batch !== null ? batch.entries.length - batch.head : 0;
+        if (batch !== null && hasFence) {
+          const generation = this._generation;
+          const token = batch._token;
+          const tracked = Promise.resolve(fencePromise).then(
+            () => {
+              if (generation === this._generation && this._retireQueue.markBatchFenceDone(batch, token)) {
+                this._hasFenceDonePending = true;
+              }
+            },
+            () => {
+              if (generation === this._generation) this._retireQueue.markBatchFenceFailed(batch, token);
+            }
+          );
+          this._pendingFences.add(tracked);
+          tracked.finally(() => { this._pendingFences.delete(tracked); });
+        }
+        return {
+          frameIndex: this._currentFrame,
+          sealedCount,
+          pendingCount: this._retireQueue.length,
+          pendingRetireBytes: this._pendingRetireBytes,
+        };
+      }
 
-      if (batch.length > 0 && fencePromise && typeof fencePromise.then === 'function') {
+      const batch = this._sealUnsealedRetirements();
+      if (batch.length > 0 && hasFence) {
         const generation = this._generation;
         for (let i = 0; i < batch.length; i += 1) {
-          batch[i].hasFence = true;
-          batch[i].fenceDone = false;
-          batch[i].fenceFailed = false;
+          batch[i].hasFence = true; batch[i].fenceDone = false; batch[i].fenceFailed = false;
         }
-
         const tracked = Promise.resolve(fencePromise).then(
           () => {
-            if (generation !== this._generation) {
-              return;
-            }
+            if (generation !== this._generation) return;
             let markedAny = false;
             for (let i = 0; i < batch.length; i += 1) {
-              if (!batch[i].destroyed) {
-                batch[i].fenceDone = true;
-                markedAny = true;
-              }
+              if (!batch[i].destroyed) { batch[i].fenceDone = true; markedAny = true; }
             }
-            if (markedAny) {
-              this._hasFenceDonePending = true;
-            }
+            if (markedAny) this._hasFenceDonePending = true;
           },
           () => {
-            if (generation !== this._generation) {
-              return;
-            }
+            if (generation !== this._generation) return;
             for (let i = 0; i < batch.length; i += 1) {
-              if (!batch[i].destroyed) {
-                batch[i].fenceFailed = true;
-              }
+              if (!batch[i].destroyed) batch[i].fenceFailed = true;
             }
           }
         );
-
         this._pendingFences.add(tracked);
-        tracked.finally(() => {
-          this._pendingFences.delete(tracked);
-        });
+        tracked.finally(() => { this._pendingFences.delete(tracked); });
       }
-
       return {
         frameIndex: this._currentFrame,
         sealedCount: batch.length,
@@ -4606,79 +4682,46 @@
     /**
      * Destroy eligible retired resources and reclaim their pending-retirement VRAM accounting.
      *
-     * @param {boolean} [force=false] When true, destroys all pending retired resources immediately regardless of frame epoch or pending fences.
+     * @param {boolean} [force=false]
      * @returns {{ destroyedCount: number, freedBytes: number, remainingCount: number, pendingRetireBytes: number }}
      */
     collect(force = false) {
-      const pending = this._pendingRetire;
-      const len = pending.length;
-      if (len === 0) {
-        return {
-          destroyedCount: 0,
-          freedBytes: 0,
-          remainingCount: 0,
-          pendingRetireBytes: this._pendingRetireBytes,
-        };
+      if (this._retireQueue !== null) {
+        if (this._retireQueue.length === 0) {
+          this._hasFenceDonePending = false;
+          return { destroyedCount: 0, freedBytes: 0, remainingCount: 0, pendingRetireBytes: this._pendingRetireBytes };
+        }
+        const prevD = this._reclaimDestroyedCount; const prevB = this._reclaimFreedBytes;
+        this._reclaimDestroyedCount = 0; this._reclaimFreedBytes = 0;
+        this._retireQueue.collect(this._currentFrame, this.framesInFlight, Boolean(force), this._boundReclaimPendingEntry);
+        const destroyedCount = this._reclaimDestroyedCount; const freedBytes = this._reclaimFreedBytes;
+        this._reclaimDestroyedCount = prevD; this._reclaimFreedBytes = prevB;
+        this._hasFenceDonePending = this._retireQueue.hasFenceDonePending;
+        if (destroyedCount > 0 || freedBytes > 0) this._checkBudget();
+        return { destroyedCount, freedBytes, remainingCount: this._retireQueue.length, pendingRetireBytes: this._pendingRetireBytes };
       }
 
+      const pending = this._pendingRetire;
+      const len = pending.length;
+      if (len === 0) return { destroyedCount: 0, freedBytes: 0, remainingCount: 0, pendingRetireBytes: this._pendingRetireBytes };
       const forceAll = Boolean(force);
-      let destroyedCount = 0;
-      let freedBytes = 0;
+      const prevD = this._reclaimDestroyedCount; const prevB = this._reclaimFreedBytes;
+      this._reclaimDestroyedCount = 0; this._reclaimFreedBytes = 0;
       let writeIdx = 0;
-
       for (let i = 0; i < len; i += 1) {
         const entry = pending[i];
         const epochElapsed = this._currentFrame - entry.retiredAtFrame >= this.framesInFlight;
-
-        let eligible;
-        if (forceAll) {
-          eligible = true;
-        } else if (entry.hasFence) {
-          eligible = entry.fenceDone || (entry.fenceFailed && epochElapsed);
-        } else {
-          eligible = epochElapsed;
-        }
-
-        if (eligible) {
-          const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
-          const vramKind = entry.vramKind || VRAM_KIND.OTHER;
-          this._pendingRetireBytes = Math.max(0, this._pendingRetireBytes - byteSize);
-          this._vramPendingBytesByKind[vramKind] = Math.max(
-            0,
-            this._vramPendingBytesByKind[vramKind] - byteSize
-          );
-          freedBytes += byteSize;
-          if (this._destroyEntry(entry)) {
-            destroyedCount += 1;
-            this._evictedCount += 1;
-            this._evictedBytes += byteSize;
-          }
-        } else {
-          if (writeIdx !== i) {
-            pending[writeIdx] = entry;
-          }
-          writeIdx += 1;
-        }
+        const eligible = forceAll || (entry.hasFence ? entry.fenceDone || (entry.fenceFailed && epochElapsed) : epochElapsed);
+        if (eligible) this._boundReclaimPendingEntry(entry);
+        else { if (writeIdx !== i) pending[writeIdx] = entry; writeIdx += 1; }
       }
-
-      if (pending.length > len) {
-        for (let i = len; i < pending.length; i += 1) {
-          pending[writeIdx] = pending[i];
-          writeIdx += 1;
-        }
-      }
+      for (let i = len; i < pending.length; i += 1) pending[writeIdx++] = pending[i];
       pending.length = writeIdx;
+      const destroyedCount = this._reclaimDestroyedCount; const freedBytes = this._reclaimFreedBytes;
+      this._reclaimDestroyedCount = prevD; this._reclaimFreedBytes = prevB;
       this._hasFenceDonePending = false;
-      if (destroyedCount > 0 || freedBytes > 0) {
-        this._checkBudget();
-      }
-
-      return {
-        destroyedCount,
-        freedBytes,
-        remainingCount: writeIdx,
-        pendingRetireBytes: this._pendingRetireBytes,
-      };
+      if (destroyedCount > 0 || freedBytes > 0) this._checkBudget();
+      return { destroyedCount, freedBytes, remainingCount: writeIdx, pendingRetireBytes: this._pendingRetireBytes };
     }
 
     /**
@@ -4693,69 +4736,50 @@
     /**
      * Immediately destroy any pending-retirement entries whose GPU work-done fence
      * has already resolved, without waiting for `beginFrame()` or touching still-in-flight
-     * resources. O(1) no-op when no fences have completed since the last sweep.
+     * resources. O(1..4 batches) when bucketed; O(1) no-op when no fences have completed.
      *
+     * @param {number} [completedFence]
      * @returns {{ destroyedCount: number, freedBytes: number, remainingCount: number, pendingRetireBytes: number }}
      */
-    collectFenceDone() {
+    collectFenceDone(completedFence) {
+      if (this._retireQueue !== null) {
+        const hasCutoff = typeof completedFence === 'number';
+        if ((!hasCutoff && !this._hasFenceDonePending) || this._retireQueue.length === 0) {
+          this._hasFenceDonePending = this._retireQueue.hasFenceDonePending;
+          return { destroyedCount: 0, freedBytes: 0, remainingCount: this._retireQueue.length, pendingRetireBytes: this._pendingRetireBytes };
+        }
+        const prevD = this._reclaimDestroyedCount; const prevB = this._reclaimFreedBytes;
+        this._reclaimDestroyedCount = 0; this._reclaimFreedBytes = 0;
+        if (hasCutoff) this._retireQueue.collectFenceDone(completedFence, this._boundReclaimPendingEntry);
+        else this._retireQueue.collectFenceDone(this._boundReclaimPendingEntry);
+        const destroyedCount = this._reclaimDestroyedCount; const freedBytes = this._reclaimFreedBytes;
+        this._reclaimDestroyedCount = prevD; this._reclaimFreedBytes = prevB;
+        this._hasFenceDonePending = this._retireQueue.hasFenceDonePending;
+        if (destroyedCount > 0 || freedBytes > 0) this._checkBudget();
+        return { destroyedCount, freedBytes, remainingCount: this._retireQueue.length, pendingRetireBytes: this._pendingRetireBytes };
+      }
+
       const pending = this._pendingRetire;
       const len = pending.length;
       if (!this._hasFenceDonePending || len === 0) {
         this._hasFenceDonePending = false;
-        return {
-          destroyedCount: 0,
-          freedBytes: 0,
-          remainingCount: len,
-          pendingRetireBytes: this._pendingRetireBytes,
-        };
+        return { destroyedCount: 0, freedBytes: 0, remainingCount: len, pendingRetireBytes: this._pendingRetireBytes };
       }
-
-      let destroyedCount = 0;
-      let freedBytes = 0;
+      const prevD = this._reclaimDestroyedCount; const prevB = this._reclaimFreedBytes;
+      this._reclaimDestroyedCount = 0; this._reclaimFreedBytes = 0;
       let writeIdx = 0;
-
       for (let i = 0; i < len; i += 1) {
         const entry = pending[i];
-        if (entry.hasFence && entry.fenceDone) {
-          const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
-          const vramKind = entry.vramKind || VRAM_KIND.OTHER;
-          this._pendingRetireBytes = Math.max(0, this._pendingRetireBytes - byteSize);
-          this._vramPendingBytesByKind[vramKind] = Math.max(
-            0,
-            this._vramPendingBytesByKind[vramKind] - byteSize
-          );
-          freedBytes += byteSize;
-          if (this._destroyEntry(entry)) {
-            destroyedCount += 1;
-            this._evictedCount += 1;
-            this._evictedBytes += byteSize;
-          }
-        } else {
-          if (writeIdx !== i) {
-            pending[writeIdx] = entry;
-          }
-          writeIdx += 1;
-        }
+        if (entry.hasFence && entry.fenceDone) this._boundReclaimPendingEntry(entry);
+        else { if (writeIdx !== i) pending[writeIdx] = entry; writeIdx += 1; }
       }
-
-      if (pending.length > len) {
-        for (let i = len; i < pending.length; i += 1) {
-          pending[writeIdx] = pending[i];
-          writeIdx += 1;
-        }
-      }
+      for (let i = len; i < pending.length; i += 1) pending[writeIdx++] = pending[i];
       pending.length = writeIdx;
+      const destroyedCount = this._reclaimDestroyedCount; const freedBytes = this._reclaimFreedBytes;
+      this._reclaimDestroyedCount = prevD; this._reclaimFreedBytes = prevB;
       this._hasFenceDonePending = false;
-      if (destroyedCount > 0 || freedBytes > 0) {
-        this._checkBudget();
-      }
-
-      return {
-        destroyedCount,
-        freedBytes,
-        remainingCount: writeIdx,
-        pendingRetireBytes: this._pendingRetireBytes,
-      };
+      if (destroyedCount > 0 || freedBytes > 0) this._checkBudget();
+      return { destroyedCount, freedBytes, remainingCount: writeIdx, pendingRetireBytes: this._pendingRetireBytes };
     }
 
     /**
@@ -4778,42 +4802,30 @@
       let freedBytes = first.freedBytes;
 
       if (force && this._pendingRetireBytes > safeTarget && this._pendingRetire.length > 0) {
-        const pending = this._pendingRetire;
-        const len = pending.length;
-        let writeIdx = 0;
-        for (let i = 0; i < len; i += 1) {
-          const entry = pending[i];
-          if (this._pendingRetireBytes > safeTarget) {
-            const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
-            const vramKind = entry.vramKind || VRAM_KIND.OTHER;
-            this._pendingRetireBytes = Math.max(0, this._pendingRetireBytes - byteSize);
-            this._vramPendingBytesByKind[vramKind] = Math.max(
-              0,
-              this._vramPendingBytesByKind[vramKind] - byteSize
-            );
-            freedBytes += byteSize;
-            if (this._destroyEntry(entry)) {
-              destroyedCount += 1;
-              this._evictedCount += 1;
-              this._evictedBytes += byteSize;
-            }
-          } else {
-            if (writeIdx !== i) {
-              pending[writeIdx] = entry;
-            }
-            writeIdx += 1;
+        const prevD = this._reclaimDestroyedCount; const prevB = this._reclaimFreedBytes;
+        this._reclaimDestroyedCount = 0; this._reclaimFreedBytes = 0;
+        if (this._retireQueue !== null) {
+          this._retireQueue.trimOldestUntil(
+            () => this._pendingRetireBytes > safeTarget,
+            this._boundReclaimPendingEntry,
+            (entry) => sanitizeNonNegativeCounter(entry.byteSize)
+          );
+          this._hasFenceDonePending = this._retireQueue.hasFenceDonePending;
+        } else {
+          const pending = this._pendingRetire;
+          const len = pending.length;
+          let writeIdx = 0;
+          for (let i = 0; i < len; i += 1) {
+            if (this._pendingRetireBytes > safeTarget) this._boundReclaimPendingEntry(pending[i]);
+            else { if (writeIdx !== i) pending[writeIdx] = pending[i]; writeIdx += 1; }
           }
+          for (let i = len; i < pending.length; i += 1) pending[writeIdx++] = pending[i];
+          pending.length = writeIdx;
         }
-        if (pending.length > len) {
-          for (let i = len; i < pending.length; i += 1) {
-            pending[writeIdx] = pending[i];
-            writeIdx += 1;
-          }
-        }
-        pending.length = writeIdx;
-        if (destroyedCount > first.destroyedCount) {
-          this._checkBudget();
-        }
+        destroyedCount += this._reclaimDestroyedCount;
+        freedBytes += this._reclaimFreedBytes;
+        this._reclaimDestroyedCount = prevD; this._reclaimFreedBytes = prevB;
+        if (destroyedCount > first.destroyedCount) this._checkBudget();
       }
 
       return {
@@ -4987,8 +4999,12 @@
       for (let i = 0; i < RESOURCE_KINDS.length; i += 1) {
         pendingCountsByKind[RESOURCE_KINDS[i]] = 0;
       }
-      for (let i = 0; i < this._pendingRetire.length; i += 1) {
-        pendingCountsByKind[this._pendingRetire[i].kind] += 1;
+      if (this._retireQueue !== null) {
+        this._retireQueue.forEachPending((entry) => { pendingCountsByKind[entry.kind] += 1; });
+      } else {
+        for (let i = 0; i < this._pendingRetire.length; i += 1) {
+          pendingCountsByKind[this._pendingRetire[i].kind] += 1;
+        }
       }
 
       let cachedViewCount = 0;
@@ -5226,11 +5242,16 @@
       }
       this._bufferMeta.clear();
       this._textureMeta.clear();
+      if (this._kindIndex !== null) this._kindIndex.clear();
 
-      for (let i = 0; i < this._pendingRetire.length; i += 1) {
-        toDestroy.push(this._pendingRetire[i]);
+      if (this._retireQueue !== null) {
+        this._retireQueue.drainAll((entry) => { toDestroy.push(entry); });
+      } else {
+        for (let i = 0; i < this._pendingRetire.length; i += 1) {
+          toDestroy.push(this._pendingRetire[i]);
+        }
+        this._pendingRetire = [];
       }
-      this._pendingRetire = [];
 
       this._activeBytes = 0;
       this._pendingRetireBytes = 0;

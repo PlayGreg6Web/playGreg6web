@@ -1819,6 +1819,8 @@
         deviceFeatures = null,
         onLeak = null,
         warn = null,
+        diagnostics = false,
+        debug = false,
       } = options;
 
       const resolvedPerfProfile =
@@ -1904,6 +1906,8 @@
       this._deviceFeatures = deviceFeatures || null;
       this._onLeak = onLeak;
       this._warn = warn;
+      this._diagnostics = Boolean(diagnostics || debug);
+      this._lastLeakInfo = null;
 
       this._destroyed = false;
       this._deviceLostCount = 0;
@@ -2237,12 +2241,15 @@
 
     _isRecordTextureAlive(record) {
       if (!record || record.destroyed || !record.texture) {
+        if (record && record._mruView !== null) this._clearRecordMruView(record);
         return false;
       }
       if (record.texture.destroyed === true || this._destroyedTextures.has(record.texture)) {
+        if (record._mruView !== null) this._clearRecordMruView(record);
         return false;
       }
       if (record.hasView && !record.view) {
+        if (record._mruView !== null) this._clearRecordMruView(record);
         return false;
       }
       return true;
@@ -2250,6 +2257,32 @@
 
     _isRecordReusable(record) {
       return this._isRecordTextureAlive(record) && !record.retireOnRelease;
+    }
+
+    _clearRecordMruView(record) {
+      record._mruViewKey = null;
+      record._mruView = null;
+      record._mruViewFormat = undefined;
+      record._mruViewDim = undefined;
+      record._mruViewAspect = undefined;
+      record._mruViewBaseMip = undefined;
+      record._mruViewMipCount = undefined;
+      record._mruViewBaseLayer = undefined;
+      record._mruViewLayerCount = undefined;
+      record._mruViewUsage = undefined;
+    }
+
+    _setRecordMruView(record, viewKey, view, viewDesc) {
+      record._mruViewKey = viewKey;
+      record._mruView = view;
+      record._mruViewFormat = viewDesc.format;
+      record._mruViewDim = viewDesc.dimension;
+      record._mruViewAspect = viewDesc.aspect;
+      record._mruViewBaseMip = viewDesc.baseMipLevel;
+      record._mruViewMipCount = viewDesc.mipLevelCount;
+      record._mruViewBaseLayer = viewDesc.baseArrayLayer;
+      record._mruViewLayerCount = viewDesc.arrayLayerCount;
+      record._mruViewUsage = viewDesc.usage;
     }
 
     _destroyRecord(record) {
@@ -2274,6 +2307,7 @@
       const tex = record.texture;
       record.texture = null;
       record.view = null;
+      this._clearRecordMruView(record);
       if (record.viewCache) {
         record.viewCache.clear();
       }
@@ -2291,23 +2325,45 @@
         }
         return record.view;
       }
+      if (
+        record._mruView !== null &&
+        typeof viewDesc === 'object' &&
+        viewDesc.format === record._mruViewFormat &&
+        viewDesc.dimension === record._mruViewDim &&
+        viewDesc.aspect === record._mruViewAspect &&
+        viewDesc.baseMipLevel === record._mruViewBaseMip &&
+        viewDesc.mipLevelCount === record._mruViewMipCount &&
+        viewDesc.baseArrayLayer === record._mruViewBaseLayer &&
+        viewDesc.arrayLayerCount === record._mruViewLayerCount &&
+        viewDesc.usage === record._mruViewUsage
+      ) {
+        this._viewCacheHits += 1;
+        return record._mruView;
+      }
       const normalized = _resolveTextureViewKeyIntoScratch(viewDesc, record.desc.format, record.desc);
       if (normalized.isDefault) {
         if (record.view !== null) {
+          this._setRecordMruView(record, 'default', record.view, viewDesc);
           this._viewCacheHits += 1;
         }
         return record.view;
       }
       const viewKey = normalized.key;
+      if (record._mruView !== null && record._mruViewKey === viewKey) {
+        this._setRecordMruView(record, viewKey, record._mruView, viewDesc);
+        this._viewCacheHits += 1;
+        return record._mruView;
+      }
       if (!record.viewCache) {
         record.viewCache = new Map();
       }
       const cached = record.viewCache.get(viewKey);
       if (cached !== undefined) {
-        if (record.viewCache.size > 1) {
+        if (record.viewCache.size > 1 && record._mruViewKey !== viewKey) {
           record.viewCache.delete(viewKey);
           record.viewCache.set(viewKey, cached);
         }
+        this._setRecordMruView(record, viewKey, cached, viewDesc);
         this._viewCacheHits += 1;
         return cached;
       }
@@ -2321,10 +2377,14 @@
       if (record.viewCache.size >= this._maxCachedViewsPerTarget) {
         const oldestKey = record.viewCache.keys().next().value;
         if (oldestKey !== undefined && record.viewCache.delete(oldestKey)) {
+          if (record._mruViewKey === oldestKey) {
+            this._clearRecordMruView(record);
+          }
           this._viewsCached = Math.max(0, this._viewsCached - 1);
         }
       }
       record.viewCache.set(viewKey, subView);
+      this._setRecordMruView(record, viewKey, subView, viewDesc);
       this._viewsCached += 1;
       this._viewCacheMisses += 1;
       return subView;
@@ -3177,6 +3237,16 @@
         view,
         hasView: view !== null,
         viewCache: null,
+        _mruViewKey: null,
+        _mruView: null,
+        _mruViewFormat: undefined,
+        _mruViewDim: undefined,
+        _mruViewAspect: undefined,
+        _mruViewBaseMip: undefined,
+        _mruViewMipCount: undefined,
+        _mruViewBaseLayer: undefined,
+        _mruViewLayerCount: undefined,
+        _mruViewUsage: undefined,
         byteSize,
         active: true,
         destroyed: false,
@@ -3350,16 +3420,8 @@
 
       if (this._activeEntries.size > 0) {
         leakedCount = this._activeEntries.size;
+        const needLeakInfo = Boolean(this._onLeak || this._warn || this._diagnostics);
         for (const record of this._activeEntries.values()) {
-          const leakInfo = {
-            id: record.id,
-            key: record.key,
-            label: record.label,
-            byteSize: record.byteSize,
-            frame: endedFrame,
-            autoReleased: this._autoReleaseLeaked,
-          };
-
           if (this._autoReleaseLeaked) {
             if (!this._isRecordReusable(record)) {
               if (this._retireActiveRecord(record)) {
@@ -3372,24 +3434,45 @@
             autoReleasedCount += 1;
           }
 
-          if (this._onLeak) {
-            this._onLeak(leakInfo);
-          }
-
-          if (!this._autoReleaseLeaked) {
-            const msg =
-              `[RenderTargetPool] Leaked active render target #${record.id} ` +
-              `(${record.label}, ${record.byteSize} bytes) at end of frame ${endedFrame}`;
-            if (this._warn) {
-              this._warn(msg, leakInfo);
-            } else if (!this._onLeak && typeof console !== 'undefined' && typeof console.warn === 'function') {
-              console.warn(msg);
+          if (needLeakInfo) {
+            const leakInfo = {
+              id: record.id,
+              key: record.key,
+              label: record.label,
+              byteSize: record.byteSize,
+              frame: endedFrame,
+              autoReleased: this._autoReleaseLeaked,
+            };
+            if (this._diagnostics) {
+              this._lastLeakInfo = leakInfo;
             }
-          } else if (this._warn) {
-            const msg =
-              `[RenderTargetPool] Auto-released leaked render target #${record.id} ` +
-              `(${record.label}, ${record.byteSize} bytes) at end of frame ${endedFrame}`;
-            this._warn(msg, leakInfo);
+            if (this._onLeak) {
+              this._onLeak(leakInfo);
+            }
+            if (!this._autoReleaseLeaked) {
+              const msg =
+                `[RenderTargetPool] Leaked active render target #${record.id} ` +
+                `(${record.label}, ${record.byteSize} bytes) at end of frame ${endedFrame}`;
+              if (this._warn) {
+                this._warn(msg, leakInfo);
+              } else if (!this._onLeak && typeof console !== 'undefined' && typeof console.warn === 'function') {
+                console.warn(msg);
+              }
+            } else if (this._warn) {
+              const msg =
+                `[RenderTargetPool] Auto-released leaked render target #${record.id} ` +
+                `(${record.label}, ${record.byteSize} bytes) at end of frame ${endedFrame}`;
+              this._warn(msg, leakInfo);
+            }
+          } else if (
+            !this._autoReleaseLeaked &&
+            typeof console !== 'undefined' &&
+            typeof console.warn === 'function'
+          ) {
+            console.warn(
+              `[RenderTargetPool] Leaked active render target #${record.id} ` +
+                `(${record.label}, ${record.byteSize} bytes) at end of frame ${endedFrame}`
+            );
           }
         }
       }
@@ -3600,6 +3683,7 @@
       // instead of being returned to post-resize passes.
       this._activeEntries.forEach((record) => {
         record.retireOnRelease = true;
+        this._clearRecordMruView(record);
       });
 
       return destroyedCount;
@@ -3800,6 +3884,7 @@
       this._idleBytes = 0;
       this._viewsCached = 0;
       this._currentFrame = 0;
+      this._lastLeakInfo = null;
 
       if (opts.resetStats === true) {
         this.resetStats();
@@ -3880,6 +3965,7 @@
       this._deviceFeatures = null;
       this._onLeak = null;
       this._warn = null;
+      this._lastLeakInfo = null;
       this._device = null;
     }
   }

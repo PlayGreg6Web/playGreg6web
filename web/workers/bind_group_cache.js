@@ -131,18 +131,16 @@
         typeof opts.onTextureDestroyed === 'function' ? opts.onTextureDestroyed : null;
       this._onWarning = typeof opts.onWarning === 'function' ? opts.onWarning : null;
 
-      // Monotonic object IDs and per-resource generation stamps (WeakMap -> zero retention leaks).
-      this._resourceIds = new WeakMap();
+      // Unified per-resource metadata (id, generation stamp, inline singleNode / lazy Set reverse index).
+      this._resourceMeta = new WeakMap();
       this._nextResourceId = 0;
-      this._resourceGenerations = new WeakMap();
       this._pipelineLayoutCache = new WeakMap();
 
-      // Hash-bucketed O(1) doubly-linked LRU + WeakMap reverse index + bindGroup validity metadata.
+      // Hash-bucketed O(1) doubly-linked LRU + bindGroup validity metadata.
       this._buckets = new Map();
       this._head = null;
       this._tail = null;
       this._size = 0;
-      this._resourceIndex = new WeakMap();
       this._bindGroupMeta = new WeakMap();
       this._deviceEpoch = 1;
 
@@ -241,6 +239,51 @@
       }
     }
 
+    _getOrCreateResourceMeta(resource) {
+      let meta = this._resourceMeta.get(resource);
+      if (meta === undefined) {
+        this._nextResourceId += 1;
+        meta = {
+          id: this._nextResourceId,
+          gen: 0,
+          singleNode: null,
+          nodes: null,
+        };
+        this._resourceMeta.set(resource, meta);
+      }
+      return meta;
+    }
+
+    _hasIndexedResource(resource) {
+      const meta = this._resourceMeta.get(resource);
+      return meta !== undefined && (meta.singleNode !== null || (meta.nodes !== null && meta.nodes.size > 0));
+    }
+
+    _indexAddMeta(meta, node) {
+      if (meta.nodes !== null) {
+        meta.nodes.add(node);
+      } else if (meta.singleNode === null || meta.singleNode === node) {
+        meta.singleNode = node;
+      } else {
+        const set = new Set();
+        set.add(meta.singleNode);
+        set.add(node);
+        meta.singleNode = null;
+        meta.nodes = set;
+      }
+    }
+
+    _indexRemoveMeta(meta, node) {
+      if (meta.singleNode === node) {
+        meta.singleNode = null;
+      } else if (meta.nodes !== null) {
+        meta.nodes.delete(node);
+        if (meta.nodes.size === 0) {
+          meta.nodes = null;
+        }
+      }
+    }
+
     /**
      * Assign or return the monotonic integer ID for any object/function resource.
      *
@@ -251,13 +294,7 @@
       if (!isTrackableObject(resource)) {
         return 0;
       }
-      let id = this._resourceIds.get(resource);
-      if (id === undefined) {
-        this._nextResourceId += 1;
-        id = this._nextResourceId;
-        this._resourceIds.set(resource, id);
-      }
-      return id;
+      return this._getOrCreateResourceMeta(resource).id;
     }
 
     /**
@@ -270,8 +307,8 @@
       if (!isTrackableObject(resource)) {
         return 0;
       }
-      const gen = this._resourceGenerations.get(resource);
-      return gen !== undefined ? gen : 0;
+      const meta = this._resourceMeta.get(resource);
+      return meta !== undefined ? meta.gen : 0;
     }
 
     _warn(message, meta) {
@@ -417,57 +454,35 @@
       node.lruPrev = null;
       node.lruNext = null;
 
-      // 3. Remove from reverse resource index (including owner layout/pipeline).
-      if (isTrackableObject(node.owner)) {
-        const ownerSet = this._resourceIndex.get(node.owner);
-        if (ownerSet !== undefined) {
-          ownerSet.delete(node);
-          if (ownerSet.size === 0) {
-            this._resourceIndex.delete(node.owner);
-          }
-        }
+      // 3. Remove from reverse resource index (including owner layout/pipeline) with zero WeakMap lookups.
+      if (node.ownerMeta !== null) {
+        this._indexRemoveMeta(node.ownerMeta, node);
       }
-      const tracked = node.resources;
-      if (tracked !== null) {
-        for (let i = 0; i < tracked.length; i += 1) {
-          const r = tracked[i];
-          if (isTrackableObject(r)) {
-            const set = this._resourceIndex.get(r);
-            if (set !== undefined) {
-              set.delete(node);
-              if (set.size === 0) {
-                this._resourceIndex.delete(r);
-              }
-            }
+      const trackedMetas = node.trackedMetas;
+      if (trackedMetas !== null) {
+        for (let i = 0; i < trackedMetas.length; i += 1) {
+          const m = trackedMetas[i];
+          if (m !== null) {
+            this._indexRemoveMeta(m, node);
           }
         }
       }
       this._size -= 1;
     }
 
-    _registerResourceIndex(node, tracked) {
-      if (isTrackableObject(node.owner)) {
-        let ownerSet = this._resourceIndex.get(node.owner);
-        if (ownerSet === undefined) {
-          ownerSet = new Set();
-          this._resourceIndex.set(node.owner, ownerSet);
-        }
-        ownerSet.add(node);
+    _registerResourceIndex(node) {
+      if (node.ownerMeta !== null) {
+        this._indexAddMeta(node.ownerMeta, node);
       }
-      if (!tracked) {
+      const trackedMetas = node.trackedMetas;
+      if (trackedMetas === null) {
         return;
       }
-      for (let i = 0; i < tracked.length; i += 1) {
-        const r = tracked[i];
-        if (!isTrackableObject(r)) {
-          continue;
+      for (let i = 0; i < trackedMetas.length; i += 1) {
+        const m = trackedMetas[i];
+        if (m !== null) {
+          this._indexAddMeta(m, node);
         }
-        let set = this._resourceIndex.get(r);
-        if (set === undefined) {
-          set = new Set();
-          this._resourceIndex.set(r, set);
-        }
-        set.add(node);
       }
     }
 
@@ -478,18 +493,31 @@
       node.invalidated = true;
       node.device = null;
       node.owner = null;
+      node.ownerMeta = null;
       node.bindGroup = null;
       node.resA = null;
       node.resB = null;
       node.resources = null;
+      node.trackedMetas = null;
     }
 
-    _evictNodesForResource(resource) {
-      if (!isTrackableObject(resource)) {
+    _evictNodesForMeta(meta) {
+      if (meta === undefined || meta === null) {
         return 0;
       }
-      const nodes = this._resourceIndex.get(resource);
-      if (nodes === undefined || nodes.size === 0) {
+      const single = meta.singleNode;
+      if (single !== null) {
+        if (single.inCache) {
+          this._unlinkNode(single);
+          this._releaseInvalidatedNode(single);
+          this._stats.evictions += 1;
+          return 1;
+        }
+        meta.singleNode = null;
+        return 0;
+      }
+      const nodes = meta.nodes;
+      if (nodes === null || nodes.size === 0) {
         return 0;
       }
       let evicted = 0;
@@ -502,6 +530,13 @@
         }
       }
       return evicted;
+    }
+
+    _evictNodesForResource(resource) {
+      if (!isTrackableObject(resource)) {
+        return 0;
+      }
+      return this._evictNodesForMeta(this._resourceMeta.get(resource));
     }
 
     _isNodeFresh(node) {
@@ -519,7 +554,7 @@
         if (owner.destroyed === true) {
           return false;
         }
-        if ((this._resourceGenerations.get(owner) || 0) !== node.ownerIntGen) {
+        if ((node.ownerMeta !== null ? node.ownerMeta.gen : 0) !== node.ownerIntGen) {
           return false;
         }
         if (getExternalGeneration(owner) !== node.ownerExtGen) {
@@ -531,6 +566,7 @@
         return true;
       }
       const trackedGens = node.trackedGens;
+      const trackedMetas = node.trackedMetas;
       for (let i = 0; i < resources.length; i += 1) {
         const res = resources[i];
         if (!res) {
@@ -543,8 +579,8 @@
           return false;
         }
         const gIdx = i << 1;
-        const curIntGen = this._resourceGenerations.get(res) || 0;
-        if (curIntGen !== trackedGens[gIdx]) {
+        const m = trackedMetas[i];
+        if ((m !== null ? m.gen : 0) !== trackedGens[gIdx]) {
           return false;
         }
         if (getExternalGeneration(res) !== trackedGens[gIdx + 1]) {
@@ -564,6 +600,7 @@
         return true;
       }
       const trackedGens = node.trackedGens;
+      const trackedMetas = node.trackedMetas;
       for (let i = start; i < resources.length; i += 1) {
         const res = resources[i];
         if (!res) {
@@ -576,7 +613,8 @@
           return false;
         }
         const gIdx = i << 1;
-        if ((this._resourceGenerations.get(res) || 0) !== trackedGens[gIdx]) {
+        const m = trackedMetas[i];
+        if ((m !== null ? m.gen : 0) !== trackedGens[gIdx]) {
           return false;
         }
         if (getExternalGeneration(res) !== trackedGens[gIdx + 1]) {
@@ -737,6 +775,7 @@
       hash,
       ownerKind,
       owner,
+      ownerMeta,
       ownerIntGen,
       ownerExtGen,
       groupIndex,
@@ -761,10 +800,13 @@
 
       const trackedCount = trackedResources ? trackedResources.length : 0;
       const trackedGens = trackedCount > 0 ? new Int32Array(trackedCount * 2) : null;
+      const trackedMetas = trackedCount > 0 ? new Array(trackedCount) : null;
       for (let i = 0; i < trackedCount; i += 1) {
         const r = trackedResources[i];
         const gIdx = i << 1;
-        trackedGens[gIdx] = this.getResourceGeneration(r);
+        const rMeta = isTrackableObject(r) ? this._getOrCreateResourceMeta(r) : null;
+        trackedMetas[i] = rMeta;
+        trackedGens[gIdx] = rMeta !== null ? rMeta.gen : 0;
         trackedGens[gIdx + 1] = getExternalGeneration(r);
       }
 
@@ -812,6 +854,7 @@
         hash,
         ownerKind,
         owner,
+        ownerMeta: ownerMeta || (isTrackableObject(owner) ? this._getOrCreateResourceMeta(owner) : null),
         ownerIntGen,
         ownerExtGen,
         groupIndex,
@@ -823,6 +866,7 @@
         bufRanges,
         bindGroup,
         resources: trackedResources || null,
+        trackedMetas,
         trackedGens,
         extraTrackedStart: extraTrackedStart !== undefined ? extraTrackedStart : trackedCount,
         invalidated: false,
@@ -855,7 +899,7 @@
       this._buckets.set(hash, node);
       node.inCache = true;
       this._linkToHead(node);
-      this._registerResourceIndex(node, trackedResources);
+      this._registerResourceIndex(node);
       this._size += 1;
     }
 
@@ -933,14 +977,15 @@
         return null;
       }
       if (owner.destroyed === true) {
-        if (this._resourceIndex.has(owner)) {
+        if (this._hasIndexedResource(owner)) {
           this._stats.staleRejects += 1;
         }
         this._stats.errors += 1;
         return null;
       }
-      const ownerId = this.getResourceId(owner);
-      const ownerIntGen = this.getResourceGeneration(owner);
+      const ownerMeta = this._getOrCreateResourceMeta(owner);
+      const ownerId = ownerMeta.id;
+      const ownerIntGen = ownerMeta.gen;
       const ownerExtGen = getExternalGeneration(owner);
 
       const count = entries.length;
@@ -979,7 +1024,7 @@
         if (res && typeof res === 'object' && res.buffer !== undefined) {
           const buf = res.buffer;
           if (!buf || buf.destroyed === true) {
-            if (buf && buf.destroyed === true && this._resourceIndex.has(buf)) {
+            if (buf && buf.destroyed === true && this._hasIndexedResource(buf)) {
               this._stats.staleRejects += 1;
             }
             if (useScratch) this._clearScratchRefs(i);
@@ -998,12 +1043,13 @@
             this._stats.errors += 1;
             return null;
           }
+          const bufMeta = this._getOrCreateResourceMeta(buf);
           kinds[i] = BG_ENTRY_KIND_BUFFER;
           resA[i] = buf;
           resB[i] = null;
-          idA[i] = this.getResourceId(buf);
+          idA[i] = bufMeta.id;
           idB[i] = 0;
-          intGenA[i] = this.getResourceGeneration(buf);
+          intGenA[i] = bufMeta.gen;
           intGenB[i] = 0;
           extGenA[i] = getExternalGeneration(buf);
           extGenB[i] = 0;
@@ -1021,10 +1067,10 @@
               if (this._onTextureDestroyed !== null) {
                 this._onTextureDestroyed(srcTex);
               }
-              if (this._resourceIndex.has(srcTex)) {
+              if (this._hasIndexedResource(srcTex)) {
                 this._stats.staleRejects += 1;
               }
-            } else if (res.destroyed === true && this._resourceIndex.has(res)) {
+            } else if (res.destroyed === true && this._hasIndexedResource(res)) {
               this._stats.staleRejects += 1;
             }
             if (useScratch) this._clearScratchRefs(i);
@@ -1039,14 +1085,14 @@
                 : undefined;
           const view = this._resolveTextureView(res, viewDesc);
           if (!view || view.destroyed === true || (view.texture && view.texture.destroyed === true)) {
-            if (view && view.destroyed === true && this._resourceIndex.has(view)) {
+            if (view && view.destroyed === true && this._hasIndexedResource(view)) {
               this._stats.staleRejects += 1;
             }
             if (view && view.texture && view.texture.destroyed === true) {
               if (this._onTextureDestroyed !== null) {
                 this._onTextureDestroyed(view.texture);
               }
-              if (this._resourceIndex.has(view.texture)) {
+              if (this._hasIndexedResource(view.texture)) {
                 this._stats.staleRejects += 1;
               }
             }
@@ -1054,13 +1100,15 @@
             this._stats.errors += 1;
             return null;
           }
+          const texMeta = this._getOrCreateResourceMeta(srcTex);
+          const viewMeta = view === srcTex ? texMeta : this._getOrCreateResourceMeta(view);
           kinds[i] = BG_ENTRY_KIND_TEXTURE;
           resA[i] = srcTex;
           resB[i] = view;
-          idA[i] = this.getResourceId(srcTex);
-          idB[i] = this.getResourceId(view);
-          intGenA[i] = this.getResourceGeneration(srcTex);
-          intGenB[i] = this.getResourceGeneration(view);
+          idA[i] = texMeta.id;
+          idB[i] = viewMeta.id;
+          intGenA[i] = texMeta.gen;
+          intGenB[i] = viewMeta.gen;
           extGenA[i] = getExternalGeneration(srcTex);
           extGenB[i] = getExternalGeneration(view);
           offs[i] = 0;
@@ -1074,14 +1122,14 @@
             (res.texture && res.texture.destroyed === true)
           ) {
             if (res && typeof res === 'object') {
-              if (res.destroyed === true && this._resourceIndex.has(res)) {
+              if (res.destroyed === true && this._hasIndexedResource(res)) {
                 this._stats.staleRejects += 1;
               }
               if (res.texture && res.texture.destroyed === true) {
                 if (this._onTextureDestroyed !== null) {
                   this._onTextureDestroyed(res.texture);
                 }
-                if (this._resourceIndex.has(res.texture)) {
+                if (this._hasIndexedResource(res.texture)) {
                   this._stats.staleRejects += 1;
                 }
               }
@@ -1091,13 +1139,15 @@
             return null;
           }
           const parentTex = res.texture && res.texture !== res ? res.texture : null;
+          const resMeta = this._getOrCreateResourceMeta(res);
+          const parentMeta = parentTex !== null ? this._getOrCreateResourceMeta(parentTex) : null;
           kinds[i] = BG_ENTRY_KIND_RAW;
           resA[i] = res;
           resB[i] = parentTex;
-          idA[i] = this.getResourceId(res);
-          idB[i] = parentTex !== null ? this.getResourceId(parentTex) : 0;
-          intGenA[i] = this.getResourceGeneration(res);
-          intGenB[i] = parentTex !== null ? this.getResourceGeneration(parentTex) : 0;
+          idA[i] = resMeta.id;
+          idB[i] = parentMeta !== null ? parentMeta.id : 0;
+          intGenA[i] = resMeta.gen;
+          intGenB[i] = parentMeta !== null ? parentMeta.gen : 0;
           extGenA[i] = getExternalGeneration(res);
           extGenB[i] = parentTex !== null ? getExternalGeneration(parentTex) : 0;
           offs[i] = 0;
@@ -1281,7 +1331,7 @@
             ? owner
             : this._resolvePipelineLayout(owner, groupIndex);
         if (!layout || layout.destroyed === true) {
-          if (layout && layout.destroyed === true && this._resourceIndex.has(layout)) {
+          if (layout && layout.destroyed === true && this._hasIndexedResource(layout)) {
             this._stats.staleRejects += 1;
           }
           if (useScratch) this._clearScratchRefs(count);
@@ -1317,6 +1367,7 @@
           h,
           ownerKind,
           owner,
+          ownerMeta,
           ownerIntGen,
           ownerExtGen,
           groupIndex,
@@ -1483,12 +1534,12 @@
       if (!isTrackableObject(resource)) {
         return 0;
       }
-      const prevGen = this._resourceGenerations.get(resource) || 0;
-      let nextGen = (prevGen + 1) | 0;
+      const meta = this._getOrCreateResourceMeta(resource);
+      let nextGen = (meta.gen + 1) | 0;
       if (nextGen === 0) {
         nextGen = 1;
       }
-      this._resourceGenerations.set(resource, nextGen);
+      meta.gen = nextGen;
       this._pipelineLayoutCache.delete(resource);
       this._stats.invalidations += 1;
 
@@ -1497,7 +1548,7 @@
         return 0;
       }
 
-      let evicted = this._evictNodesForResource(resource);
+      let evicted = this._evictNodesForMeta(meta);
       const bgNode = this._bindGroupMeta.get(resource);
       if (bgNode !== undefined) {
         if (bgNode.inCache) {
@@ -1587,6 +1638,18 @@
         cur.bucketNext = null;
         cur.lruPrev = null;
         cur.lruNext = null;
+        if (cur.ownerMeta !== null) {
+          this._indexRemoveMeta(cur.ownerMeta, cur);
+        }
+        const tMetas = cur.trackedMetas;
+        if (tMetas !== null) {
+          for (let i = 0; i < tMetas.length; i += 1) {
+            const m = tMetas[i];
+            if (m !== null) {
+              this._indexRemoveMeta(m, cur);
+            }
+          }
+        }
         this._releaseInvalidatedNode(cur);
         cur = next;
       }
@@ -1594,7 +1657,6 @@
       this._head = null;
       this._tail = null;
       this._size = 0;
-      this._resourceIndex = new WeakMap();
       this._pipelineLayoutCache = new WeakMap();
       this._clearScratchRefs(this._scratchCap);
       if (this._scratchCreateDesc) {

@@ -91,6 +91,9 @@
   }
 
   const U32_MAX = commandCodec ? commandCodec.U32_MAX : 0xffffffff;
+  const IS_LITTLE_ENDIAN = commandCodec
+    ? Boolean(commandCodec.IS_LITTLE_ENDIAN)
+    : new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   const INDIRECT_OFFSET_ALIGNMENT = commandCodec ? commandCodec.INDIRECT_OFFSET_ALIGNMENT : 4;
   const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = commandCodec
     ? commandCodec.DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
@@ -202,6 +205,7 @@
   const decodeDispatchIndirect = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'decodeDispatchIndirect');
   const encodeBatch = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'encodeBatch');
   const resolveEffectiveBufferSizeFast = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'resolveEffectiveBufferSizeFast');
+  const fastCheckIndirectRangeWithSize = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'fastCheckIndirectRangeWithSize');
   const fastCheckIndirectRange = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'fastCheckIndirectRange');
   const throwForRangeCode = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'throwForRangeCode');
   const isValidIndirectRange = bindExtractedFn(commandCodec, 'PlayGta6IndirectCommandCodec', 'isValidIndirectRange');
@@ -298,6 +302,54 @@
     return Boolean(mask[i]);
   }
 
+  function hasPassIndirectMethod(pass, kind) {
+    if (!pass) return false;
+    if (kind === INDIRECT_KIND.DRAW) return typeof pass.drawIndirect === 'function';
+    if (kind === INDIRECT_KIND.DRAW_INDEXED) return typeof pass.drawIndexedIndirect === 'function';
+    return typeof pass.dispatchWorkgroupsIndirect === 'function';
+  }
+
+  function hasPassNativeMultiDraw(pass, kind) {
+    if (!pass) return false;
+    if (kind === INDIRECT_KIND.DRAW) return typeof pass.multiDrawIndirect === 'function';
+    if (kind === INDIRECT_KIND.DRAW_INDEXED) return typeof pass.multiDrawIndexedIndirect === 'function';
+    return false;
+  }
+
+  function callPassIndirect(pass, kind, buffer, offset) {
+    if (kind === INDIRECT_KIND.DRAW) {
+      pass.drawIndirect(buffer, offset);
+    } else if (kind === INDIRECT_KIND.DRAW_INDEXED) {
+      pass.drawIndexedIndirect(buffer, offset);
+    } else {
+      pass.dispatchWorkgroupsIndirect(buffer, offset);
+    }
+  }
+
+  function callPassNativeMultiDraw(pass, kind, buffer, offset, count) {
+    if (kind === INDIRECT_KIND.DRAW_INDEXED) {
+      pass.multiDrawIndexedIndirect(buffer, offset, count);
+    } else {
+      pass.multiDrawIndirect(buffer, offset, count);
+    }
+  }
+
+  function emitIndirectLoop(pass, kind, buffer, firstOffset, stride, count) {
+    if (kind === INDIRECT_KIND.DRAW) {
+      for (let i = 0, offset = firstOffset; i < count; i += 1, offset += stride) {
+        pass.drawIndirect(buffer, offset);
+      }
+    } else if (kind === INDIRECT_KIND.DRAW_INDEXED) {
+      for (let i = 0, offset = firstOffset; i < count; i += 1, offset += stride) {
+        pass.drawIndexedIndirect(buffer, offset);
+      }
+    } else {
+      for (let i = 0, offset = firstOffset; i < count; i += 1, offset += stride) {
+        pass.dispatchWorkgroupsIndirect(buffer, offset);
+      }
+    }
+  }
+
   function writeEncodeSingleResult(target, offset, byteSize, executed, skipped, reason) {
     if (target !== null) {
       target.offset = offset;
@@ -331,7 +383,7 @@
       recordStat('zeroCountElided', 1, statsTarget);
       return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, 'ZERO_COUNT');
     }
-    if (!pass || typeof pass[method] !== 'function') {
+    if (!hasPassIndirectMethod(pass, kind)) {
       if (skipInvalid) {
         recordBoundsRejection(statsTarget);
         return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, 'MISSING_PASS_METHOD');
@@ -356,7 +408,7 @@
       recordStat('zeroCountElided', 1, statsTarget);
       return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, 'ZERO_COUNT');
     }
-    pass[method](buffer, indirectOffset);
+    callPassIndirect(pass, kind, buffer, indirectOffset);
     recordEncodedKind(kind, 1, statsTarget);
     return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, true, false, null);
   }
@@ -458,13 +510,10 @@
     const baseOffset = options.baseOffset || 0;
     const skipInvalid = Boolean(options.skipInvalid);
     const clampToBuffer = Boolean(options.clampToBuffer);
-    const method = indexed ? 'drawIndexedIndirect' : 'drawIndirect';
-    const nativeMethod = indexed ? 'multiDrawIndexedIndirect' : 'multiDrawIndirect';
     const native =
       Boolean(options.useNative) &&
       stride === recordSize &&
-      Boolean(pass) &&
-      typeof pass[nativeMethod] === 'function';
+      hasPassNativeMultiDraw(pass, kind);
 
     const reqCountFallback = isNonNegSafeIntFast(options.count) && options.count > 0 ? options.count : 1;
     if (!isNonNegSafeIntFast(firstSlot)) {
@@ -531,19 +580,19 @@
 
     const firstOffset = baseOffset + firstSlot * stride;
     const explicitSize = options.bufferSize;
+    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
     let effectiveCount = batchCount;
     let clampedSkipped = 0;
 
     if (clampToBuffer) {
-      const baseStatus = fastCheckIndirectRange(buffer, firstOffset, recordSize, explicitSize);
+      const baseStatus = fastCheckIndirectRangeWithSize(buffer, firstOffset, recordSize, effectiveSize);
       if (baseStatus !== RANGE_OK && baseStatus !== RANGE_OUT_OF_BOUNDS) {
         recordRangeRejection(baseStatus, statsTarget, effectiveCount, skipInvalid);
         if (skipInvalid) {
           return writeMultiDrawResult(outTarget, 0, 0, effectiveCount, native);
         }
-        throwForRangeCode(baseStatus, buffer, firstOffset, recordSize, explicitSize);
+        throwForRangeCode(baseStatus, buffer, firstOffset, recordSize, explicitSize, effectiveSize);
       }
-      const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
       if (effectiveSize >= 0 && isNonNegSafeIntFast(firstOffset)) {
         const maxFit = maxRecordsFittingBuffer(effectiveSize, firstOffset, stride, recordSize);
         if (effectiveCount > maxFit) {
@@ -572,26 +621,24 @@
 
     if (!hasVisibility && !shadowSource) {
       const spanBytes = stride * (effectiveCount - 1) + recordSize;
-      const status = fastCheckIndirectRange(buffer, firstOffset, spanBytes, explicitSize);
+      const status = fastCheckIndirectRangeWithSize(buffer, firstOffset, spanBytes, effectiveSize);
       if (status !== RANGE_OK) {
         recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
         if (skipInvalid) {
           return writeMultiDrawResult(outTarget, 0, 0, effectiveCount + clampedSkipped, native);
         }
-        throwForRangeCode(status, buffer, firstOffset, spanBytes, explicitSize);
+        throwForRangeCode(status, buffer, firstOffset, spanBytes, explicitSize, effectiveSize);
       }
       if (native) {
-        pass[nativeMethod](buffer, firstOffset, effectiveCount);
+        callPassNativeMultiDraw(pass, kind, buffer, firstOffset, effectiveCount);
         recordEncodedKind(kind, effectiveCount, statsTarget);
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
         recordStat('batchesDispatched', 1, statsTarget);
         recordMaxStat('maxMultiDrawCount', effectiveCount, statsTarget);
         return writeMultiDrawResult(outTarget, 1, effectiveCount, clampedSkipped, true);
       }
-      for (let i = 0, offset = firstOffset; i < effectiveCount; i += 1, offset += stride) {
-        pass[method](buffer, offset);
-      }
+      emitIndirectLoop(pass, kind, buffer, firstOffset, stride, effectiveCount);
       recordEncodedKind(kind, effectiveCount, statsTarget);
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       recordStat('batchesDispatched', 1, statsTarget);
@@ -618,14 +665,14 @@
     }
 
     const maxVisOffset = firstOffset + maxVisIdx * stride;
-    const status = fastCheckIndirectRange(buffer, maxVisOffset, recordSize, explicitSize);
+    const status = fastCheckIndirectRangeWithSize(buffer, maxVisOffset, recordSize, effectiveSize);
     if (status !== RANGE_OK) {
       recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       if (skipInvalid) {
         return writeMultiDrawResult(outTarget, 0, 0, effectiveCount + clampedSkipped, native);
       }
-      throwForRangeCode(status, buffer, maxVisOffset, recordSize, explicitSize);
+      throwForRangeCode(status, buffer, maxVisOffset, recordSize, explicitSize, effectiveSize);
     }
 
     let calls = 0;
@@ -657,7 +704,7 @@
           runEnd += 1;
         }
         const runCount = runEnd - i;
-        pass[nativeMethod](buffer, firstOffset + i * stride, runCount);
+        callPassNativeMultiDraw(pass, kind, buffer, firstOffset + i * stride, runCount);
         calls += 1;
         draws += runCount;
         i = runEnd;
@@ -673,7 +720,11 @@
           skipped += 1;
           continue;
         }
-        pass[method](buffer, offset);
+        if (indexed) {
+          pass.drawIndexedIndirect(buffer, offset);
+        } else {
+          pass.drawIndirect(buffer, offset);
+        }
         calls += 1;
         draws += 1;
       }
@@ -807,19 +858,19 @@
 
     const firstOffset = baseOffset + firstSlot * stride;
     const explicitSize = options.bufferSize;
+    const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
     let effectiveCount = batchCount;
     let clampedSkipped = 0;
 
     if (clampToBuffer) {
-      const baseStatus = fastCheckIndirectRange(buffer, firstOffset, recordSize, explicitSize);
+      const baseStatus = fastCheckIndirectRangeWithSize(buffer, firstOffset, recordSize, effectiveSize);
       if (baseStatus !== RANGE_OK && baseStatus !== RANGE_OUT_OF_BOUNDS) {
         recordRangeRejection(baseStatus, statsTarget, effectiveCount, skipInvalid);
         if (skipInvalid) {
           return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount, clamped);
         }
-        throwForRangeCode(baseStatus, buffer, firstOffset, recordSize, explicitSize);
+        throwForRangeCode(baseStatus, buffer, firstOffset, recordSize, explicitSize, effectiveSize);
       }
-      const effectiveSize = resolveEffectiveBufferSizeFast(buffer, explicitSize);
       if (effectiveSize >= 0 && isNonNegSafeIntFast(firstOffset)) {
         const maxFit = maxRecordsFittingBuffer(effectiveSize, firstOffset, stride, recordSize);
         if (effectiveCount > maxFit) {
@@ -849,14 +900,14 @@
 
     if (!hasVisibility && !shadowSource) {
       const spanBytes = stride * (effectiveCount - 1) + recordSize;
-      const status = fastCheckIndirectRange(buffer, firstOffset, spanBytes, explicitSize);
+      const status = fastCheckIndirectRangeWithSize(buffer, firstOffset, spanBytes, effectiveSize);
       if (status !== RANGE_OK) {
         recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
         recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
         if (skipInvalid) {
           return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount + clampedSkipped, clamped);
         }
-        throwForRangeCode(status, buffer, firstOffset, spanBytes, explicitSize);
+        throwForRangeCode(status, buffer, firstOffset, spanBytes, explicitSize, effectiveSize);
       }
       for (let i = 0, offset = firstOffset; i < effectiveCount; i += 1, offset += stride) {
         pass.dispatchWorkgroupsIndirect(buffer, offset);
@@ -885,14 +936,14 @@
     }
 
     const maxVisOffset = firstOffset + maxVisIdx * stride;
-    const status = fastCheckIndirectRange(buffer, maxVisOffset, recordSize, explicitSize);
+    const status = fastCheckIndirectRangeWithSize(buffer, maxVisOffset, recordSize, effectiveSize);
     if (status !== RANGE_OK) {
       recordRangeRejection(status, statsTarget, effectiveCount, skipInvalid);
       recordStat('commandsValidated', effectiveCount + clampedSkipped, statsTarget);
       if (skipInvalid) {
         return writeMultiDispatchResult(outTarget, 0, 0, effectiveCount + clampedSkipped, clamped);
       }
-      throwForRangeCode(status, buffer, maxVisOffset, recordSize, explicitSize);
+      throwForRangeCode(status, buffer, maxVisOffset, recordSize, explicitSize, effectiveSize);
     }
 
     let dispatches = 0;
@@ -1028,22 +1079,15 @@
     }
 
     const recordSize = layout.byteSize;
-    const method =
-      kind === INDIRECT_KIND.DRAW
-        ? 'drawIndirect'
-        : kind === INDIRECT_KIND.DRAW_INDEXED
-          ? 'drawIndexedIndirect'
-          : 'dispatchWorkgroupsIndirect';
-    const nativeMethod =
-      kind === INDIRECT_KIND.DRAW
-        ? 'multiDrawIndirect'
-        : kind === INDIRECT_KIND.DRAW_INDEXED
-          ? 'multiDrawIndexedIndirect'
-          : null;
-
-    if (!pass || typeof pass[method] !== 'function') {
+    if (!hasPassIndirectMethod(pass, kind)) {
       recordBoundsRejection(statsTarget);
       if (strict) {
+        const method =
+          kind === INDIRECT_KIND.DRAW
+            ? 'drawIndirect'
+            : kind === INDIRECT_KIND.DRAW_INDEXED
+              ? 'drawIndexedIndirect'
+              : 'dispatchWorkgroupsIndirect';
         throw new TypeError(`pass must implement ${method}`);
       }
       const reqFallback = hasOpts && isNonNegSafeIntFast(options.count) ? options.count : 1;
@@ -1118,7 +1162,7 @@
             recordSize
           );
         }
-        pass[method](buffer, argOffset);
+        callPassIndirect(pass, kind, buffer, argOffset);
         recordEncodedKind(kind, 1, statsTarget);
         return writeExecuteResult(
           outTarget,
@@ -1255,9 +1299,8 @@
 
     const native =
       Boolean(hasOpts && options.useNative) &&
-      nativeMethod !== null &&
       plan.stride === recordSize &&
-      typeof pass[nativeMethod] === 'function';
+      hasPassNativeMultiDraw(pass, kind);
 
     let calls = 0;
     let executed = 0;
@@ -1266,17 +1309,11 @@
 
     if (!hasVisibility && !shadowSource) {
       if (native) {
-        pass[nativeMethod](buffer, plan.firstOffset, plan.effectiveCount);
+        callPassNativeMultiDraw(pass, kind, buffer, plan.firstOffset, plan.effectiveCount);
         calls = 1;
         executed = plan.effectiveCount;
       } else {
-        for (
-          let i = 0, offset = plan.firstOffset;
-          i < plan.effectiveCount;
-          i += 1, offset += plan.stride
-        ) {
-          pass[method](buffer, offset);
-        }
+        emitIndirectLoop(pass, kind, buffer, plan.firstOffset, plan.stride, plan.effectiveCount);
         calls = plan.effectiveCount;
         executed = plan.effectiveCount;
       }
@@ -1312,7 +1349,7 @@
             runEnd += 1;
           }
           const runCount = runEnd - i;
-          pass[nativeMethod](buffer, plan.firstOffset + i * plan.stride, runCount);
+          callPassNativeMultiDraw(pass, kind, buffer, plan.firstOffset + i * plan.stride, runCount);
           calls += 1;
           executed += runCount;
           i = runEnd;
@@ -1332,7 +1369,7 @@
             skipped += 1;
             continue;
           }
-          pass[method](buffer, offset);
+          callPassIndirect(pass, kind, buffer, offset);
           calls += 1;
           executed += 1;
         }
@@ -1427,7 +1464,6 @@
   function dispatchIndirectSingle(pass, kind, buffer, indirectOffset, options, out) {
     const indexed = kind === INDIRECT_KIND.DRAW_INDEXED;
     const recordSize = indexed ? DRAW_INDEXED_INDIRECT_BYTES : DRAW_INDIRECT_BYTES;
-    const method = indexed ? 'drawIndexedIndirect' : 'drawIndirect';
     const hasOpts = options !== undefined && options !== null;
     const outTarget = resolveOutTarget(options, out);
     const statsTarget = hasOpts ? options._statsTarget || null : null;
@@ -1453,10 +1489,15 @@
       );
     }
 
-    if (!pass || typeof pass[method] !== 'function') {
+    if (
+      !pass ||
+      (indexed
+        ? typeof pass.drawIndexedIndirect !== 'function'
+        : typeof pass.drawIndirect !== 'function')
+    ) {
       recordBoundsRejection(statsTarget);
       if (strict) {
-        throw new TypeError(`pass must implement ${method}`);
+        throw new TypeError(`pass must implement ${indexed ? 'drawIndexedIndirect' : 'drawIndirect'}`);
       }
       return writeDispatchResult(
         outTarget,
@@ -1515,7 +1556,11 @@
       );
     }
 
-    pass[method](buffer, indirectOffset);
+    if (indexed) {
+      pass.drawIndexedIndirect(buffer, indirectOffset);
+    } else {
+      pass.drawIndirect(buffer, indirectOffset);
+    }
     recordEncodedKind(kind, 1, statsTarget);
     return writeDispatchResult(
       outTarget,
@@ -1690,19 +1735,6 @@
     }
 
     const recordSize = layout.byteSize;
-    const method =
-      kind === INDIRECT_KIND.DRAW
-        ? 'drawIndirect'
-        : kind === INDIRECT_KIND.DRAW_INDEXED
-          ? 'drawIndexedIndirect'
-          : 'dispatchWorkgroupsIndirect';
-    const nativeMethod =
-      kind === INDIRECT_KIND.DRAW
-        ? 'multiDrawIndirect'
-        : kind === INDIRECT_KIND.DRAW_INDEXED
-          ? 'multiDrawIndexedIndirect'
-          : null;
-
     const records = hasOpts && Array.isArray(options.records) ? options.records : null;
     const requestedCount = hasOpts
       ? options.count !== undefined
@@ -1731,9 +1763,15 @@
     const clampBatch = !hasOpts || options.clampBatch !== false;
     const explicitSize = hasOpts ? options.bufferSize : undefined;
 
-    if (!pass || typeof pass[method] !== 'function') {
+    if (!hasPassIndirectMethod(pass, kind)) {
       recordBoundsRejection(statsTarget);
       if (strict) {
+        const method =
+          kind === INDIRECT_KIND.DRAW
+            ? 'drawIndirect'
+            : kind === INDIRECT_KIND.DRAW_INDEXED
+              ? 'drawIndexedIndirect'
+              : 'dispatchWorkgroupsIndirect';
         throw new TypeError(`pass must implement ${method}`);
       }
       const reqValid = isNonNegSafeIntFast(requestedCount) ? requestedCount : 0;
@@ -2055,9 +2093,8 @@
     const batchZeroOption = hasOpts && elideZeroCount && hasZeroCountOption(kind, options);
     const native =
       Boolean(hasOpts && options.useNative) &&
-      nativeMethod !== null &&
       stride === recordSize &&
-      typeof pass[nativeMethod] === 'function';
+      hasPassNativeMultiDraw(pass, kind);
 
     let dispatched = 0;
     let calls = 0;
@@ -2075,7 +2112,7 @@
         (end > 0x7fffffff && !Number.isSafeInteger(end))
       ) {
         if (native && runCount > 0) {
-          pass[nativeMethod](buffer, runStartOffset, runCount);
+          callPassNativeMultiDraw(pass, kind, buffer, runStartOffset, runCount);
           calls += 1;
           dispatched += runCount;
           runCount = 0;
@@ -2090,7 +2127,7 @@
 
       if (hasVisibility && !visibleAt(visibility, i)) {
         if (native && runCount > 0) {
-          pass[nativeMethod](buffer, runStartOffset, runCount);
+          callPassNativeMultiDraw(pass, kind, buffer, runStartOffset, runCount);
           calls += 1;
           dispatched += runCount;
           runCount = 0;
@@ -2106,7 +2143,7 @@
           (records !== null && i < records.length && isZeroCountRecord(kind, records[i])))
       ) {
         if (native && runCount > 0) {
-          pass[nativeMethod](buffer, runStartOffset, runCount);
+          callPassNativeMultiDraw(pass, kind, buffer, runStartOffset, runCount);
           calls += 1;
           dispatched += runCount;
           runCount = 0;
@@ -2123,14 +2160,14 @@
           runCount += 1;
         }
       } else {
-        pass[method](buffer, offset);
+        callPassIndirect(pass, kind, buffer, offset);
         calls += 1;
         dispatched += 1;
       }
     }
 
     if (native && runCount > 0) {
-      pass[nativeMethod](buffer, runStartOffset, runCount);
+      callPassNativeMultiDraw(pass, kind, buffer, runStartOffset, runCount);
       calls += 1;
       dispatched += runCount;
       runCount = 0;
@@ -2256,6 +2293,10 @@
       this.onGrow = options.onGrow || null;
       this.capacity = capacity;
       this.shadow = new Uint8Array(capacity * this.stride);
+      this._shadowU32 =
+        IS_LITTLE_ENDIAN && (this.shadow.byteOffset & 3) === 0 && (this.shadow.byteLength & 3) === 0
+          ? new Uint32Array(this.shadow.buffer, this.shadow.byteOffset, this.shadow.byteLength >>> 2)
+          : null;
       this.buffer = this._createBuffer(capacity);
       this.freeSlots = [];
       this.nextSlot = 0;
@@ -2429,10 +2470,19 @@
           }
           firstInstance = 0;
         }
-        writeU32BytesLE(this.shadow, off, vertexCount);
-        writeU32BytesLE(this.shadow, off + 4, instanceCount);
-        writeU32BytesLE(this.shadow, off + 8, firstVertex);
-        writeU32BytesLE(this.shadow, off + 12, firstInstance);
+        const u32 = this._shadowU32;
+        if (u32 !== null && u32.buffer === this.shadow.buffer) {
+          const w = off <= 0x7fffffff ? off >>> 2 : off / 4;
+          u32[w] = vertexCount;
+          u32[w + 1] = instanceCount;
+          u32[w + 2] = firstVertex;
+          u32[w + 3] = firstInstance;
+        } else {
+          writeU32BytesLE(this.shadow, off, vertexCount);
+          writeU32BytesLE(this.shadow, off + 4, instanceCount);
+          writeU32BytesLE(this.shadow, off + 8, firstVertex);
+          writeU32BytesLE(this.shadow, off + 12, firstInstance);
+        }
       } else {
         const indexCount = checkField(this.kind, 'indexCount', record.indexCount, false);
         const instanceCount = checkField(this.kind, 'instanceCount', record.instanceCount, false);
@@ -2463,11 +2513,21 @@
           }
           firstInstance = 0;
         }
-        writeU32BytesLE(this.shadow, off, indexCount);
-        writeU32BytesLE(this.shadow, off + 4, instanceCount);
-        writeU32BytesLE(this.shadow, off + 8, firstIndex);
-        writeU32BytesLE(this.shadow, off + 12, baseVertex);
-        writeU32BytesLE(this.shadow, off + 16, firstInstance);
+        const u32 = this._shadowU32;
+        if (u32 !== null && u32.buffer === this.shadow.buffer) {
+          const w = off <= 0x7fffffff ? off >>> 2 : off / 4;
+          u32[w] = indexCount;
+          u32[w + 1] = instanceCount;
+          u32[w + 2] = firstIndex;
+          u32[w + 3] = baseVertex >>> 0;
+          u32[w + 4] = firstInstance;
+        } else {
+          writeU32BytesLE(this.shadow, off, indexCount);
+          writeU32BytesLE(this.shadow, off + 4, instanceCount);
+          writeU32BytesLE(this.shadow, off + 8, firstIndex);
+          writeU32BytesLE(this.shadow, off + 12, baseVertex);
+          writeU32BytesLE(this.shadow, off + 16, firstInstance);
+        }
       }
       this._markDirty(off, this.stride);
     }
@@ -2480,7 +2540,11 @@
      */
     getArgs(slot, out) {
       this._assertLive(slot);
-      return decodeRecord(this.kind, this.shadow, slot * this.stride, out);
+      const src =
+        this._shadowU32 !== null && this._shadowU32.buffer === this.shadow.buffer
+          ? this._shadowU32
+          : this.shadow;
+      return decodeRecord(this.kind, src, slot * this.stride, out);
     }
 
     _coalesceDirtyInPlace() {
@@ -2662,6 +2726,10 @@
       const shadow = new Uint8Array(minCapacity * this.stride);
       shadow.set(this.shadow);
       this.shadow = shadow;
+      this._shadowU32 =
+        IS_LITTLE_ENDIAN && (shadow.byteOffset & 3) === 0 && (shadow.byteLength & 3) === 0
+          ? new Uint32Array(shadow.buffer, shadow.byteOffset, shadow.byteLength >>> 2)
+          : null;
       const nextLiveFlags = new Uint8Array(minCapacity);
       nextLiveFlags.set(this._liveFlags);
       this._liveFlags = nextLiveFlags;
@@ -3060,7 +3128,34 @@
     maxWorkgroupsZ: undefined,
     indirectFirstInstance: undefined,
   };
-  const _meshDrawBatchScratch = {};
+  const _meshDrawSingleScratch = {
+    ok: false,
+    dispatched: false,
+    executed: 0,
+    skipped: 0,
+    elided: false,
+    reason: null,
+    offset: 0,
+    byteSize: 0,
+    indexed: false,
+  };
+  const _meshDrawBatchScratch = {
+    ok: false,
+    dispatched: 0,
+    executed: 0,
+    calls: 0,
+    validated: 0,
+    requestedCount: 0,
+    clamped: false,
+    skipped: 0,
+    zeroCountElided: 0,
+    outOfBoundsElided: 0,
+    visibilitySkipped: 0,
+    reason: null,
+    native: false,
+    firstOffset: 0,
+    stride: 0,
+  };
   const _meshDrawBatchOptsScratch = {
     indexed: false,
     count: 1,
@@ -3688,7 +3783,7 @@
             finalDrawBuf,
             finalDrawOff,
             null,
-            _meshDrawBatchScratch
+            _meshDrawSingleScratch
           );
           drawOk = dr.ok;
           drawsIssued = dr.executed;

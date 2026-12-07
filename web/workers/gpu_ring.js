@@ -19,6 +19,7 @@
   const WAIT_ASYNC_PROMISE_TIMED_OUT = Promise.resolve('timed-out');
   const WAIT_ASYNC_PROMISE_UNSUPPORTED = Promise.resolve('unsupported');
   const WAIT_ASYNC_PROMISE_SHUTDOWN = Promise.resolve('shutdown');
+  const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
   // Keeps the event loop alive while a finite Atomics.waitAsync() is pending (fixes
   // Node.js 20 where V8's waitAsync timer is unreffed and would otherwise allow the
@@ -467,7 +468,9 @@
       const firstLen = cap - startOffset;
       const secondLen = clampedLen - firstLen;
 
-      if (firstLen <= 64) {
+      if (firstLen > 256) {
+        scratch.set(data.subarray(startOffset, cap), 0);
+      } else if (firstLen <= 64) {
         for (let i = 0; i < firstLen; i++) {
           scratch[i] = data[startOffset + i];
         }
@@ -493,7 +496,9 @@
         }
       }
 
-      if (secondLen <= 64) {
+      if (secondLen > 256) {
+        scratch.set(data.subarray(0, secondLen), firstLen);
+      } else if (secondLen <= 64) {
         for (let i = 0; i < secondLen; i++) {
           scratch[firstLen + i] = data[i];
         }
@@ -1182,10 +1187,17 @@
       const data = this._data;
       const offset = writePos & mask;
       if (offset + GPU_PACKET_HEADER_BYTES <= cap) {
-        const dv = this._dataView;
-        dv.setUint16(offset, opcode & 0xffff, true);
-        dv.setUint16(offset + 2, flags & 0xffff, true);
-        dv.setUint32(offset + 4, payloadLen >>> 0, true);
+        const dataU32 = HOST_LITTLE_ENDIAN ? this._dataU32 : null;
+        if (dataU32 !== null && (offset & 3) === 0) {
+          const wIdx = offset >>> 2;
+          dataU32[wIdx] = (opcode & 0xffff) | ((flags & 0xffff) << 16);
+          dataU32[wIdx + 1] = payloadLen >>> 0;
+        } else {
+          const dv = this._dataView;
+          dv.setUint16(offset, opcode & 0xffff, true);
+          dv.setUint16(offset + 2, flags & 0xffff, true);
+          dv.setUint32(offset + 4, payloadLen >>> 0, true);
+        }
       } else {
         const hsv = this._headerScratchView;
         const hs = this._headerScratch;
@@ -1438,6 +1450,7 @@
 
       const data = this._data;
       const dataView = this._dataView;
+      const dataU32 = HOST_LITTLE_ENDIAN ? this._dataU32 : null;
       const emptyDataSubarray = this._emptyDataSubarray;
       const hdrScratch = this._headerScratch;
       const hdrScratchView = this._headerScratchView;
@@ -1451,25 +1464,31 @@
       let discardedCorruptBytes = 0;
 
       try {
-        while (completedPackets < limit) {
-          if (this._destroyed || this._resetEpoch !== resetEpoch) {
-            break;
-          }
-          const remaining = boundedAvail - cursor;
-          if (remaining < GPU_PACKET_HEADER_BYTES) {
-            break;
-          }
+        if (!this._destroyed) {
+          while (completedPackets < limit) {
+            const remaining = boundedAvail - cursor;
+            if (remaining < GPU_PACKET_HEADER_BYTES) {
+              break;
+            }
 
-          const pktOffset = (startOffset + cursor) & mask;
-          let opcode;
-          let flags;
-          let payloadBytes;
+            const pktOffset = (startOffset + cursor) & mask;
+            let opcode;
+            let flags;
+            let payloadBytes;
 
-          if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
-            opcode = dataView.getUint16(pktOffset, true);
-            flags = dataView.getUint16(pktOffset + 2, true);
-            payloadBytes = dataView.getUint32(pktOffset + 4, true);
-          } else {
+            if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
+              if (dataU32 !== null && (pktOffset & 3) === 0) {
+                const wIdx = pktOffset >>> 2;
+                const w0 = dataU32[wIdx];
+                opcode = w0 & 0xffff;
+                flags = w0 >>> 16;
+                payloadBytes = dataU32[wIdx + 1];
+              } else {
+                opcode = dataView.getUint16(pktOffset, true);
+                flags = dataView.getUint16(pktOffset + 2, true);
+                payloadBytes = dataView.getUint32(pktOffset + 4, true);
+              }
+            } else {
             const firstHdr = cap - pktOffset;
             for (let i = 0; i < firstHdr; i++) {
               hdrScratch[i] = data[pktOffset + i];
@@ -1554,6 +1573,7 @@
           }
           if (shouldContinue === false || this._destroyed || this._resetEpoch !== resetEpoch) {
             break;
+          }
           }
         }
       } finally {
@@ -1737,6 +1757,7 @@
 
       const data = this._data;
       const dataView = this._dataView;
+      const dataU32 = HOST_LITTLE_ENDIAN ? this._dataU32 : null;
       const hdrScratch = this._headerScratch;
       const hdrScratchView = this._headerScratchView;
       const meta = this._drainIntoMeta;
@@ -1750,25 +1771,31 @@
       let anyPacketWrapped = false;
 
       try {
-        while (completedPackets < maxPackets) {
-          if (this._destroyed || this._resetEpoch !== resetEpoch) {
-            break;
-          }
-          const remaining = boundedAvail - cursor;
-          if (remaining < GPU_PACKET_HEADER_BYTES) {
-            break;
-          }
+        if (!this._destroyed) {
+          while (completedPackets < maxPackets) {
+            const remaining = boundedAvail - cursor;
+            if (remaining < GPU_PACKET_HEADER_BYTES) {
+              break;
+            }
 
-          const pktOffset = (startOffset + cursor) & mask;
-          let opcode;
-          let flags;
-          let payloadBytes;
+            const pktOffset = (startOffset + cursor) & mask;
+            let opcode;
+            let flags;
+            let payloadBytes;
 
-          if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
-            opcode = dataView.getUint16(pktOffset, true);
-            flags = dataView.getUint16(pktOffset + 2, true);
-            payloadBytes = dataView.getUint32(pktOffset + 4, true);
-          } else {
+            if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
+              if (dataU32 !== null && (pktOffset & 3) === 0) {
+                const wIdx = pktOffset >>> 2;
+                const w0 = dataU32[wIdx];
+                opcode = w0 & 0xffff;
+                flags = w0 >>> 16;
+                payloadBytes = dataU32[wIdx + 1];
+              } else {
+                opcode = dataView.getUint16(pktOffset, true);
+                flags = dataView.getUint16(pktOffset + 2, true);
+                payloadBytes = dataView.getUint32(pktOffset + 4, true);
+              }
+            } else {
             const firstHdr = cap - pktOffset;
             for (let i = 0; i < firstHdr; i++) {
               hdrScratch[i] = data[pktOffset + i];
@@ -1848,6 +1875,7 @@
           }
           if (shouldContinue === false || this._destroyed || this._resetEpoch !== resetEpoch) {
             break;
+          }
           }
         }
       } finally {
@@ -2040,6 +2068,7 @@
       const mask = this._mask;
       const data = this._data;
       const dataView = this._dataView;
+      const dataU32 = HOST_LITTLE_ENDIAN ? this._dataU32 : null;
       const hdrScratch = this._headerScratch;
       const hdrScratchView = this._headerScratchView;
       const startOffset = readPos & mask;
@@ -2062,8 +2091,14 @@
           let opcode;
           let payloadBytes;
           if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
-            opcode = dataView.getUint16(pktOffset, true);
-            payloadBytes = dataView.getUint32(pktOffset + 4, true);
+            if (dataU32 !== null && (pktOffset & 3) === 0) {
+              const wIdx = pktOffset >>> 2;
+              opcode = dataU32[wIdx] & 0xffff;
+              payloadBytes = dataU32[wIdx + 1];
+            } else {
+              opcode = dataView.getUint16(pktOffset, true);
+              payloadBytes = dataView.getUint32(pktOffset + 4, true);
+            }
           } else {
             const firstHdr = cap - pktOffset;
             for (let i = 0; i < firstHdr; i++) {

@@ -826,6 +826,8 @@
       this._shadowU32 = null;
       this._shadowI32 = null;
       this._shadowF32 = null;
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
       this._dirtyRanges = [];
       this._dirtyRangePool = [
         { start: 0, end: 0, writeCount: 0 },
@@ -1690,6 +1692,68 @@
       out.dynamicOffset = dynamicOffset;
       out.createdNewPage = createdNewPage;
       return out;
+    }
+
+    _queueSupports5ArgWriteBuffer(queue) {
+      if (queue === this._cachedWriteQueue) {
+        return this._cachedWriteQueue5Arg;
+      }
+      this._cachedWriteQueue = queue;
+      const supported = Boolean(
+        queue &&
+          typeof queue.writeBuffer === 'function' &&
+          ((typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) ||
+            queue.writeBuffer.length >= 5)
+      );
+      this._cachedWriteQueue5Arg = supported;
+      return supported;
+    }
+
+    _safeWriteBufferRange(buffer, bufferOffset, shadow, start, end, slot, chunk) {
+      if (!this.device.queue || typeof this.device.queue.writeBuffer !== 'function') {
+        throw new TypeError(
+          'DynamicUniformRing.flush() requires device.queue.writeBuffer()'
+        );
+      }
+      const len = end - start;
+      const queue = this.device.queue;
+      if (
+        shadow instanceof Uint8Array &&
+        shadow.buffer instanceof ArrayBuffer &&
+        ((shadow.byteOffset + start) & 3) === 0 &&
+        (len & 3) === 0
+      ) {
+        if (this._queueSupports5ArgWriteBuffer(queue)) {
+          queue.writeBuffer(buffer, bufferOffset, shadow, start, len);
+          return len;
+        }
+        let view;
+        if (start === 0 && end === shadow.byteLength) {
+          view = shadow;
+        } else if (slot !== null) {
+          view = this._getSlotShadowSlice(slot, start, end);
+        } else if (chunk !== null) {
+          if (
+            chunk.cachedFlushView !== null &&
+            chunk.cachedFlushStart === start &&
+            chunk.cachedFlushEnd === end &&
+            chunk.cachedFlushView.buffer === shadow.buffer
+          ) {
+            view = chunk.cachedFlushView;
+          } else {
+            view = shadow.subarray(start, end);
+            chunk.cachedFlushView = view;
+            chunk.cachedFlushStart = start;
+            chunk.cachedFlushEnd = end;
+          }
+        } else {
+          view = shadow.subarray(start, end);
+        }
+        queue.writeBuffer(buffer, bufferOffset, view);
+        return len;
+      }
+      const slice = start === 0 && end === shadow.byteLength ? shadow : shadow.subarray(start, end);
+      return this._safeWriteBuffer(buffer, bufferOffset, slice);
     }
 
     _safeWriteBuffer(buffer, bufferOffset, data) {
@@ -3003,12 +3067,16 @@
         for (let rIdx = 0; rIdx < slice.dirtyRanges.length; rIdx += 1) {
           const range = slice.dirtyRanges[rIdx];
           const rangeBytes = range.end - range.start;
-          const sliceView =
-            range.start === 0 && range.end === slice.shadow.byteLength
-              ? slice.shadow
-              : slice.shadow.subarray(range.start, range.end);
 
-          this._safeWriteBuffer(slice.buffer, range.start, sliceView);
+          this._safeWriteBufferRange(
+            slice.buffer,
+            range.start,
+            slice.shadow,
+            range.start,
+            range.end,
+            null,
+            null
+          );
 
           writeBufferCalls += 1;
           stagedWrites += range.writeCount;
@@ -3026,9 +3094,16 @@
         for (let rIdx = 0; rIdx < this._dirtyRanges.length; rIdx += 1) {
           const range = this._dirtyRanges[rIdx];
           const rangeBytes = range.end - range.start;
-          const shadowSlice = this._getSlotShadowSlice(slot, range.start, range.end);
 
-          this._safeWriteBuffer(slot.buffer, range.start, shadowSlice);
+          this._safeWriteBufferRange(
+            slot.buffer,
+            range.start,
+            this._shadow,
+            range.start,
+            range.end,
+            slot,
+            null
+          );
 
           writeBufferCalls += 1;
           stagedWrites += range.writeCount;
@@ -3049,24 +3124,16 @@
         for (let rIdx = 0; rIdx < chunk.dirtyRanges.length; rIdx += 1) {
           const range = chunk.dirtyRanges[rIdx];
           const rangeBytes = range.end - range.start;
-          let chunkSlice;
-          if (range.start === 0 && range.end === chunk.shadow.byteLength) {
-            chunkSlice = chunk.shadow;
-          } else if (
-            chunk.cachedFlushView !== null &&
-            chunk.cachedFlushStart === range.start &&
-            chunk.cachedFlushEnd === range.end &&
-            chunk.cachedFlushView.buffer === chunk.shadow.buffer
-          ) {
-            chunkSlice = chunk.cachedFlushView;
-          } else {
-            chunkSlice = chunk.shadow.subarray(range.start, range.end);
-            chunk.cachedFlushView = chunkSlice;
-            chunk.cachedFlushStart = range.start;
-            chunk.cachedFlushEnd = range.end;
-          }
 
-          this._safeWriteBuffer(chunk.buffer, range.start, chunkSlice);
+          this._safeWriteBufferRange(
+            chunk.buffer,
+            range.start,
+            chunk.shadow,
+            range.start,
+            range.end,
+            null,
+            chunk
+          );
 
           writeBufferCalls += 1;
           stagedWrites += range.writeCount;
@@ -3649,6 +3716,8 @@
         return;
       }
       this._deviceLost = true;
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
       this._deviceGeneration += 1;
 
       for (let i = 0; i < this._slots.length; i += 1) {
@@ -3678,6 +3747,8 @@
       this._shadowU32 = null;
       this._shadowI32 = null;
       this._shadowF32 = null;
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
       releaseDirtyRanges(this._dirtyRanges, this._dirtyRangePool);
       this._allocatedGpuBytes = 0;
       this._frameEnded = false;
@@ -4144,6 +4215,8 @@
       }
       this._destroyed = true;
       this._deviceLost = false;
+      this._cachedWriteQueue = null;
+      this._cachedWriteQueue5Arg = false;
       this._deviceGeneration += 1;
 
       for (let i = 0; i < this._slots.length; i += 1) {

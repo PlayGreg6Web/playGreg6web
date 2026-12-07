@@ -112,6 +112,9 @@
     ? meshIndirectMod.TEXTURED_QUAD_VERTEX_STRIDE
     : 24;
   const FRAME1_CBV_MIN_BYTES = meshIndirectMod ? meshIndirectMod.FRAME1_CBV_MIN_BYTES : 256;
+  const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = meshIndirectMod
+    ? meshIndirectMod.DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION
+    : 65535;
   const DEFAULT_COLOR_FORMAT = 'bgra8unorm';
   const DEFAULT_TOPOLOGY = 'triangle-list';
   const DEFAULT_MAX_FALLBACK_PIPELINES = 128;
@@ -324,6 +327,7 @@
   const getIndirectClampExecutorFn = meshIndirectMod
     ? meshIndirectMod.getIndirectClampExecutor
     : () => null;
+  const executeComputeCoreFn = meshIndirectMod ? meshIndirectMod.executeComputeCore : null;
   const executeComputeFn = meshIndirectMod ? meshIndirectMod.executeCompute : null;
   const clampIndirectArgsFn = meshIndirectMod ? meshIndirectMod.clampIndirectArgs : null;
   const executeClampedDrawIndirectFn = meshIndirectMod
@@ -381,6 +385,10 @@
   const clearBoundPassStateFn = passStateMod ? passStateMod.clearBoundPassState : () => {};
   const syncPassTrackingFn = passStateMod ? passStateMod.syncPassTracking : () => {};
   const invalidateBoundBufferSlotFn = passStateMod ? passStateMod.invalidateBoundBufferSlot : () => {};
+  const invalidateBoundBindGroupsByResourceFn =
+    passStateMod && typeof passStateMod.invalidateBoundBindGroupsByResource === 'function'
+      ? passStateMod.invalidateBoundBindGroupsByResource
+      : clearBoundBindGroupsFn;
   const invalidateBoundPipelineFn = passStateMod && typeof passStateMod.invalidateBoundPipeline === 'function'
     ? passStateMod.invalidateBoundPipeline
     : () => {};
@@ -602,6 +610,7 @@
         opts.maxComputeWorkgroupsPerDimension >= 1
           ? opts.maxComputeWorkgroupsPerDimension
           : null;
+      this._cachedMaxComputeWorkgroups = this._computeMaxComputeWorkgroups();
 
       if (opts.shaderFallbackRouter !== undefined) {
         this._shaderFallbackRouter = opts.shaderFallbackRouter;
@@ -802,6 +811,20 @@
       this._frameDraws = 0;
       this._totalStateCalls = 0;
       this._stats = createZeroedStats();
+    }
+
+    _computeMaxComputeWorkgroups() {
+      if (this._maxComputeWorkgroupsOverride !== null) {
+        return this._maxComputeWorkgroupsOverride;
+      }
+      const limits = this._device && this._device.limits;
+      if (limits) {
+        const lim = limits.maxComputeWorkgroupsPerDimension;
+        if (typeof lim === 'number' && lim >= 1) {
+          return Math.floor(lim);
+        }
+      }
+      return DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
     }
 
     _warn(message, meta) {
@@ -1742,7 +1765,11 @@
         }
         evicted += bgEvicted;
       }
-      clearBoundBindGroupsFn(this);
+      if (this._bindGroupCache !== null) {
+        invalidateBoundBindGroupsByResourceFn(this, resource);
+      } else {
+        clearBoundBindGroupsFn(this);
+      }
       return evicted;
     }
 
@@ -1965,6 +1992,7 @@
         clearBoundPassStateFn(this);
       }
       this._device = next;
+      this._cachedMaxComputeWorkgroups = this._computeMaxComputeWorkgroups();
       if (this._dummyViewCache !== null) {
         this._dummyViewCache.setDevice(next);
       }
@@ -2158,7 +2186,17 @@
       return bindPipelineOnPassFn(this, pass, gpuPipeline);
     }
 
-    _bindFastBindGroupOnPassSynced(pass, slot, bit, bindGroup, hasDyn, src, start, explicitLen) {
+    _bindFastBindGroupOnPassSynced(
+      pass,
+      slot,
+      bit,
+      bindGroup,
+      hasDyn,
+      src,
+      start,
+      explicitLen,
+      skipLiveCheck = false
+    ) {
       return bindFastBindGroupOnPassSyncedFn(
         this,
         pass,
@@ -2168,11 +2206,20 @@
         hasDyn,
         src,
         start,
-        explicitLen
+        explicitLen,
+        skipLiveCheck
       );
     }
 
-    _bindBindGroupOnPass(pass, groupIndex, bindGroup, dynamicOffsets, dynStart = 0, dynLen = -1) {
+    _bindBindGroupOnPass(
+      pass,
+      groupIndex,
+      bindGroup,
+      dynamicOffsets,
+      dynStart = 0,
+      dynLen = -1,
+      skipLiveCheck = false
+    ) {
       return bindBindGroupOnPassFn(
         this,
         pass,
@@ -2180,7 +2227,8 @@
         bindGroup,
         dynamicOffsets,
         dynStart,
-        dynLen
+        dynLen,
+        skipLiveCheck
       );
     }
 
@@ -3113,7 +3161,7 @@
           return out;
         }
         const cacheHit = this._bindGroupCache !== null && this._bindGroupCache.lastLookupHit === true;
-        const bound = bindBindGroupOnPassFn(this, pass, 0, bindGroup, null);
+        const bound = bindBindGroupOnPassFn(this, pass, 0, bindGroup, null, 0, -1, true);
         out.ok = true;
         out.substitutedCbv = substitutedCbv;
         out.cacheHit = cacheHit;
@@ -3217,7 +3265,7 @@
           return out;
         }
         const cacheHit = this._bindGroupCache !== null && this._bindGroupCache.lastLookupHit === true;
-        const bound = bindBindGroupOnPassFn(this, pass, 0, bindGroup, null);
+        const bound = bindBindGroupOnPassFn(this, pass, 0, bindGroup, null, 0, -1, true);
         out.ok = true;
         out.substitutedTexture = substitutedTexture;
         out.substitutedSampler = substitutedSampler;
@@ -3436,7 +3484,7 @@
           return out;
         }
         const cacheHit = this._bindGroupCache !== null && this._bindGroupCache.lastLookupHit === true;
-        const bound = bindBindGroupOnPassFn(this, pass, 0, bindGroup, null);
+        const bound = bindBindGroupOnPassFn(this, pass, 0, bindGroup, null, 0, -1, true);
         out.ok = true;
         out.substitutedCbv = substitutedCbv;
         out.substitutedTexture = substitutedTexture;
@@ -3575,6 +3623,9 @@
     }
 
     dispatchWorkgroups(pass, workgroupCountX, workgroupCountY = 1, workgroupCountZ = 1) {
+      if (executeComputeCoreFn) {
+        return executeComputeCoreFn(this, pass, null, false, workgroupCountX, workgroupCountY, workgroupCountZ, null, 0);
+      }
       const args = this._scratchComputeArgs;
       args.workgroupCountX = workgroupCountX;
       args.workgroupCountY = workgroupCountY;
@@ -3583,6 +3634,9 @@
     }
 
     dispatchWorkgroupsIndirect(pass, indirectBuffer, indirectOffset = 0) {
+      if (executeComputeCoreFn) {
+        return executeComputeCoreFn(this, pass, null, true, 0, 0, 0, indirectBuffer, indirectOffset);
+      }
       const args = this._scratchComputeIndirectArgs;
       args.indirectBuffer = indirectBuffer;
       args.indirectOffset = indirectOffset;

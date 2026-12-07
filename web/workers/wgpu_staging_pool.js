@@ -819,6 +819,9 @@
       this._sharedWriteBufferQueue = null;
       this._cachedWriteSrcBuf = null;
       this._cachedWriteSrcBytes = null;
+      this._cachedWriteSrcIsShared = false;
+      this._cachedRangeQueue = null;
+      this._cachedQueueSupportsRange = false;
       this._sharedWriteBufferSupported = null;
       this._writeCoalescer = opts.writeBufferCoalescer || null;
       this._WriteBufferCoalescerCtor =
@@ -2119,6 +2122,33 @@
       queue.writeTexture(dst, upload, layout, size);
     }
 
+    _tryStageBufferRange(host, buffer, dstOffset, srcBytes, srcOffset, dataLen) {
+      const sp = host && host.stagingPool;
+      if (!sp || sp._destroyed || sp._deviceLost || (dstOffset & 3) !== 0) return false;
+      const rem = dataLen % 4;
+      const copySize = rem === 0 ? dataLen : dataLen + (4 - rem);
+      if (typeof buffer.size === 'number' && dstOffset + copySize > buffer.size) return false;
+      const hasRange = typeof sp.stageBufferUploadRange === 'function';
+      if (!hasRange && typeof sp.stageBufferUpload !== 'function') return false;
+      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
+      const encoder = host._ensurePendingEncoder();
+      if (encoder && typeof encoder.copyBufferToBuffer === 'function') {
+        try {
+          if (hasRange) sp.stageBufferUploadRange(encoder, buffer, dstOffset, srcBytes, srcOffset, dataLen, this._stageOutScratch);
+          else sp.stageBufferUpload(encoder, buffer, dstOffset, srcOffset === 0 && dataLen === srcBytes.byteLength ? srcBytes : srcBytes.subarray(srcOffset, srcOffset + dataLen), this._stageOutScratch);
+          this._stageOutScratch.buffer = null;
+          host._hasPendingUploadCommands = true;
+          this._notePendingUploadOp(host);
+          return true;
+        } catch (err) {
+          this._stageOutScratch.buffer = null;
+          if (err instanceof RangeError) host._flushPendingUploads(true);
+          else throw err;
+        }
+      } else if (!host._hasPendingUploadCommands) host._pendingEncoder = null;
+      return false;
+    }
+
     writeBuffer(host, buffer, dstOffset, data) {
       if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
       const bytes =
@@ -2131,41 +2161,8 @@
       if (dataLen === 0) {
         return;
       }
-
-      if (
-        host &&
-        host.stagingPool &&
-        !host.stagingPool._destroyed &&
-        !host.stagingPool._deviceLost &&
-        typeof host.stagingPool.stageBufferUpload === 'function' &&
-        dstOffset % 4 === 0
-      ) {
-        const rem = dataLen % 4;
-        const copySize = rem === 0 ? dataLen : dataLen + (4 - rem);
-        const fitsDst = typeof buffer.size !== 'number' || dstOffset + copySize <= buffer.size;
-        if (fitsDst) {
-          const encoder = host._ensurePendingEncoder();
-          if (encoder && typeof encoder.copyBufferToBuffer === 'function') {
-            try {
-              host.stagingPool.stageBufferUpload(encoder, buffer, dstOffset, bytes, this._stageOutScratch);
-              this._stageOutScratch.buffer = null;
-              host._hasPendingUploadCommands = true;
-              this._notePendingUploadOp(host);
-              return;
-            } catch (err) {
-              this._stageOutScratch.buffer = null;
-              // If stagingPool budget is exhausted mid-frame (e.g. massive loading burst),
-              // flush pending uploads and fall back cleanly to bounded chunked queue.writeBuffer.
-              if (err instanceof RangeError) {
-                host._flushPendingUploads(true);
-              } else {
-                throw err;
-              }
-            }
-          } else if (!host._hasPendingUploadCommands) {
-            host._pendingEncoder = null;
-          }
-        }
+      if (this._tryStageBufferRange(host, buffer, dstOffset, bytes, 0, dataLen)) {
+        return;
       }
 
       const queue =
@@ -2229,33 +2226,27 @@
      */
     writeBufferRange(host, buffer, dstOffset, srcBuffer, srcByteOffset, dataLen) {
       if (dataLen <= 0 || !buffer || buffer.destroyed === true) return;
-      if (
-        host && host.stagingPool && !host.stagingPool._destroyed && !host.stagingPool._deviceLost &&
-        typeof host.stagingPool.stageBufferUpload === 'function' && (dstOffset & 3) === 0
-      ) {
-        this.writeBuffer(host, buffer, dstOffset, new Uint8Array(srcBuffer, srcByteOffset, dataLen));
-        return;
-      }
-      const queue =
-        (host && host.device && host.device.queue) ||
-        (host && host.queue) ||
-        (this.device && this.device.queue) ||
-        null;
-      if (!queue || typeof queue.writeBuffer !== 'function') return;
-      const supportsRange =
-        (typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) ||
-        queue._supportsWriteBufferRange === true ||
-        queue.writeBuffer.length >= 5;
-      if (!supportsRange) {
-        this.writeBuffer(host, buffer, dstOffset, new Uint8Array(srcBuffer, srcByteOffset, dataLen));
-        return;
-      }
       if (this._cachedWriteSrcBuf !== srcBuffer || this._cachedWriteSrcBytes === null) {
         this._cachedWriteSrcBuf = srcBuffer;
         this._cachedWriteSrcBytes = new Uint8Array(srcBuffer);
+        this._cachedWriteSrcIsShared = sharedUploadProbe.isSharedBufferSource(this._cachedWriteSrcBytes);
       }
       const srcBytes = this._cachedWriteSrcBytes;
-      const isShared = sharedUploadProbe.isSharedBufferSource(srcBytes);
+      const isShared = this._cachedWriteSrcIsShared;
+      if (this._tryStageBufferRange(host, buffer, dstOffset, srcBytes, srcByteOffset, dataLen)) return;
+      const queue = (host && host.device && host.device.queue) || (host && host.queue) || (this.device && this.device.queue) || null;
+      if (!queue || typeof queue.writeBuffer !== 'function') return;
+      if (this._cachedRangeQueue !== queue) {
+        this._cachedRangeQueue = queue;
+        this._cachedQueueSupportsRange =
+          (typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) ||
+          queue._supportsWriteBufferRange === true ||
+          queue.writeBuffer.length >= 5;
+      }
+      if (!this._cachedQueueSupportsRange) {
+        this.writeBuffer(host, buffer, dstOffset, new Uint8Array(srcBuffer, srcByteOffset, dataLen));
+        return;
+      }
       const chunkMax = this._maxDirectWriteChunkBytes;
       if (dataLen > chunkMax) {
         if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
@@ -3546,6 +3537,9 @@
       this._sharedWriteBufferQueue = null;
       this._cachedWriteSrcBuf = null;
       this._cachedWriteSrcBytes = null;
+      this._cachedWriteSrcIsShared = false;
+      this._cachedRangeQueue = null;
+      this._cachedQueueSupportsRange = false;
       this._sharedWriteBufferSupported = null;
       if (this._writeCoalescer) this._writeCoalescer.reset(true);
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
