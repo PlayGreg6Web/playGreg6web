@@ -109,6 +109,9 @@ add_library(playgta6_core STATIC
     gpu/ring_oversize.cpp
     gpu/storage_block_diff.cpp
     gpu/streamed_texture_residency.cpp
+    gpu/texture_band_upload.cpp
+    gpu/texture_dirty_slots.cpp
+    gpu/texture_sync_scratch.cpp
     gpu/upload_diff_helpers.cpp
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
@@ -731,6 +734,9 @@ else()
     add_executable(test_upload_diff_and_streamed_residency ../tests/test_upload_diff_and_streamed_residency.cpp)
     target_link_libraries(test_upload_diff_and_streamed_residency PRIVATE playgta6_core)
     add_test(NAME playgta6_upload_diff_and_streamed_residency_tests COMMAND test_upload_diff_and_streamed_residency)
+    add_executable(test_texture_sync_opt ../tests/test_texture_sync_opt.cpp)
+    target_link_libraries(test_texture_sync_opt PRIVATE playgta6_core)
+    add_test(NAME playgta6_texture_sync_opt_tests COMMAND test_texture_sync_opt)
     add_executable(test_ring_byte_stats ../tests/test_ring_byte_stats.cpp)
     target_link_libraries(test_ring_byte_stats PRIVATE playgta6_core)
     add_test(NAME playgta6_ring_byte_stats_tests COMMAND test_ring_byte_stats)

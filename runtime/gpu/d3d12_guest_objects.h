@@ -93,6 +93,8 @@
 #include "gpu/ring_byte_stats.h"
 #include "gpu/ring_packet_stats.h"
 #include "gpu/shader_pack_index.h"
+#include "gpu/texture_dirty_slots.h"
+#include "gpu/texture_sync_scratch.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
 #include "gpu/small_texture_pool.h"
@@ -610,17 +612,17 @@ struct TrackedTexture {
     // subresources taller than one band; empty otherwise). A changed subresource writes only the
     // bands whose hash changed (#691).
     std::vector<std::vector<uint64_t>> subresource_bands;
-    // Window write-mark tracking (G68, #663): when the texture lives in the translated CPU window,
-    // [window_indexed_va, window_indexed_va + window_indexed_size) is indexed in
-    // Device::texture_slot_index_. flush_cpu_buffers sets window_dirty whenever a dirty slot
-    // overlaps it (sharing the submission's MarkPass with CPU buffers); sync_bound_texture_memory
-    // skips reading and hashing when window_checked is true, window_dirty is false, and no slot is
-    // currently marked.
+    // Window write-mark tracking (G68, #663, #2419 R14 Fix 3): when the texture lives in the
+    // translated CPU window, [window_indexed_va, window_indexed_va + window_indexed_size) is
+    // indexed in Device::texture_slot_index_. flush_cpu_buffers records only the overlapping
+    // dirty 64 KiB slots in dirty_slots; sync_bound_texture_memory skips reading/hashing when
+    // window_checked is true, dirty_slots is empty, and no slot is currently marked, and only
+    // re-hashes bands overlapping dirty slots when subresource_bands[0] is populated.
     uint64_t window_indexed_va = 0;
     uint64_t window_indexed_size = 0;
     bool window_indexed = false;
     bool window_checked = false;
-    bool window_dirty = true;
+    texture_dirty_slots::DirtySlotMask dirty_slots;
     // G75 (#663): consecutive full-surface (>= 75% bands changed) dirty frames in a translated
     // window. Once >= 3, sync_bound_texture_memory skips per-band content_hash() while dirty marks
     // keep arriving, and resets to 0 on any clean/unmarked or partial-update frame.
@@ -991,6 +993,8 @@ public:
     // The indexed native stage whose metadata carries `digest` (a DXIL container's HASH digest).
     bool find_native_stage(const DxilDigest& digest, NativeStageRecord* out) const;
     size_t native_index_size() const;
+    size_t native_by_digest_size() const;
+    const texture_sync_scratch::Pool& texture_sync_scratch_pool() const noexcept { return texture_sync_scratch_pool_; }
     // Bounded content-addressed cache of embedded native stages extracted from DXIL containers
     // (keyed by FNV-1a 64 shader identity and stage kind) so repeated PSOs skip re-inflating XDAT.
     bool find_cached_embedded_native(uint64_t identity, uint8_t want, NativeStageRecord* out) const;
@@ -1405,7 +1409,9 @@ private:
             return static_cast<size_t>(a ^ (b * 0x9E3779B97F4A7C15ull));
         }
     };
-    std::unordered_map<DxilDigest, NativeStageRecord, DigestHash> native_by_digest_;  // under shader_mutex_
+    static constexpr size_t kMaxNativeByDigestEntries = 4096;
+    texture_sync_scratch::BoundedLruMap<DxilDigest, NativeStageRecord, DigestHash, kMaxNativeByDigestEntries>
+        native_by_digest_;  // under shader_mutex_
     std::unordered_set<uint64_t> indexed_native_;                                     // under shader_mutex_
     struct EmbeddedCacheKey {
         uint64_t identity = 0;
@@ -1654,6 +1660,7 @@ private:
     std::vector<uint8_t> flush_unmapped_bytes_;  // StorageHashJob: bytes read from a range not mapped in one piece
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
+    texture_sync_scratch::Pool texture_sync_scratch_pool_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)
     // #663: the native watched host range of each texture (TrackedTexture::view_host / view_size), under
     // tracked_textures_mutex_. Its hulls join the flush's write-bit collect, so a bound texture's take in
