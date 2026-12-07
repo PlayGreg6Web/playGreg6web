@@ -789,13 +789,24 @@
         typeof opts.isLoopbackOrigin === 'boolean'
           ? opts.isLoopbackOrigin
           : isLoopbackHostname(this._originHostname);
+      this.allowLoopbackOpfsL2 = opts.allowLoopbackOpfsL2 === true;
       // Default true on loopback origins (127.0.0.1 / localhost / ::1) where local HTTP Range
-      // fetches serve from OS page cache (<0.3 ms) 20-100x faster than small Chrome OPFS IPC;
-      // default false on remote origins and Node tests without a browser location unless explicitly enabled.
-      this.bypassSmallL2OnLoopback =
-        opts.bypassSmallL2OnLoopback !== undefined
+      // fetches serve from OS page cache (<0.3 ms) 20-100x faster than Chrome OPFS IPC;
+      // default false on remote origins, Node tests without a browser location, or when allowLoopbackOpfsL2: true.
+      this.bypassSmallL2OnLoopback = this.allowLoopbackOpfsL2
+        ? false
+        : opts.bypassSmallL2OnLoopback !== undefined
           ? Boolean(opts.bypassSmallL2OnLoopback)
           : this._isLoopbackOrigin;
+      // P1.1: On loopback origins, bypass OPFS L2 for ALL /game/ archive unit sizes by default
+      // (not just < 512 KiB) to avoid SyncAccessHandle IPC hops and SSD write amplification.
+      this.bypassGameArchiveL2OnLoopback = this.allowLoopbackOpfsL2
+        ? false
+        : opts.bypassGameArchiveL2OnLoopback !== undefined
+          ? Boolean(opts.bypassGameArchiveL2OnLoopback)
+          : opts.bypassSmallL2OnLoopback === false
+            ? false
+            : this._isLoopbackOrigin;
       const rawLoopbackMinBytes =
         opts.loopbackMinUnitBytes !== undefined
           ? opts.loopbackMinUnitBytes
@@ -1120,7 +1131,30 @@
       }
     }
 
+    _isLoopbackGameArchiveUrl(url) {
+      if (typeof url !== 'string' || url.length === 0) {
+        return false;
+      }
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        const host = extractHostnameFromHttpUrl(url);
+        if (host !== null && !isLoopbackHostname(host)) {
+          return false;
+        }
+      }
+      const normPath = this._normalizePathCached(url);
+      if (!normPath) {
+        return false;
+      }
+      return normPath.toLowerCase().startsWith('game/');
+    }
+
     _shouldBypassSmallLoopbackEntry(url, unitLength) {
+      if (this.allowLoopbackOpfsL2) {
+        return false;
+      }
+      if (this.bypassGameArchiveL2OnLoopback && this._isLoopbackGameArchiveUrl(url)) {
+        return true;
+      }
       if (!this.bypassSmallL2OnLoopback || this.loopbackMinUnitBytes <= 0) {
         return false;
       }

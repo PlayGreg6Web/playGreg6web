@@ -246,10 +246,17 @@ enum class HostOwner : uint32_t {
     kLiveQueue,          // live packet batches queued for the executor (LivePump)
     kCmdEncoders,        // guest command list / submit encoders (CommandEncoder capacity, malloc)
     kDescriptorMirrors,  // CPU mirrors of the guest's descriptor heaps (views / samplers / generations)
+    kStageReflection,    // parsed StageReflectionIndex tables + compact stage vectors
+    kShaderPackIndex,    // parsed WGPK ShaderPackIndex TOC lookup map
+    kHttpfsBlockCache,   // Wasm-side L0 HTTPFS sharded block cache resident buffers
+    kVmemMetadata,       // VirtualMemoryArena reservation & sparse page metadata overhead
+    kXmemMetadata,       // XMem allocator bookkeeping / page tracking overhead
     kCount
 };
-inline constexpr const char* kHostOwnerNames[] = {"shader_wgsl", "deferred_pipelines", "replay_text",
-                                                  "live_queue", "cmd_encoders", "descriptor_mirrors"};
+inline constexpr const char* kHostOwnerNames[] = {
+    "shader_wgsl",        "deferred_pipelines", "replay_text",       "live_queue",
+    "cmd_encoders",       "descriptor_mirrors", "stage_reflection",  "shader_pack_index",
+    "httpfs_block_cache", "vmem_metadata",      "xmem_metadata"};
 static_assert(sizeof(kHostOwnerNames) / sizeof(kHostOwnerNames[0]) == static_cast<size_t>(HostOwner::kCount));
 
 // Object counts of the executor that the private-commit time series is read against (#2419: does the memory

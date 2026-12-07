@@ -277,9 +277,9 @@ test('isImmutableHttpfsPath matches *.rpf, *.pgim, *.dll, and MicrosoftGame.Conf
   assert.equal(DEFAULT_IMMUTABLE_CHUNK_SIZE, 64 * 1024);
   assert.equal(DEFAULT_IMMUTABLE_MAX_BYTES, 128 * 1024 * 1024);
   assert.equal(DEFAULT_SLAB_SIZE, 2 * 1024 * 1024);
-  assert.equal(DEFAULT_SLAB_MAX_BYTES, 192 * 1024 * 1024);
+  assert.equal(DEFAULT_SLAB_MAX_BYTES, 256 * 1024 * 1024);
   assert.equal(MAX_SLAB_CACHE_BYTES, 256 * 1024 * 1024);
-  assert.equal(SLAB_TUNING_PROFILES.default.slabMaxBytes, 192 * 1024 * 1024);
+  assert.equal(SLAB_TUNING_PROFILES.default.slabMaxBytes, 256 * 1024 * 1024);
   assert.equal(SLAB_TUNING_PROFILES.video4k.slabMaxBytes, 192 * 1024 * 1024);
   assert.equal(SLAB_TUNING_PROFILES['low-memory'].slabMaxBytes, 16 * 1024 * 1024);
 
@@ -2508,7 +2508,7 @@ test('W255: open() + reads across 4 MiB file issue ZERO overlapping HTTP Range f
 
   const cache = new ImmutableHttpfsCache({ fetchImpl: mock.fetchImpl });
   assert.equal(cache.slabSize, 2 * 1024 * 1024);
-  assert.equal(cache.slabMaxBytes, 192 * 1024 * 1024);
+  assert.equal(cache.slabMaxBytes, 256 * 1024 * 1024);
   assert.equal(cache.maxBytes, 128 * 1024 * 1024);
 
   // 1. open(url) probes slab 0 [0..2 MiB - 1] directly instead of chunk 0 [0..64 KiB - 1].
@@ -2641,14 +2641,14 @@ test('W255: sequential 64 KiB and 1 MiB reads across 8 MiB file fetch each 2 MiB
 test('W255: shaders.rpf random working set fits inside enlarged 192 MiB slab LRU with 0 post-warmup evictions while respecting explicit/low-memory overrides', async () => {
   // 1. Assert production defaults & profile caps comfortably hold the ~115 MB shaders.rpf working set.
   assert.ok(DEFAULT_SLAB_MAX_BYTES >= 192 * 1024 * 1024);
-  assert.equal(DEFAULT_SLAB_MAX_BYTES, 192 * 1024 * 1024);
+  assert.equal(DEFAULT_SLAB_MAX_BYTES, 256 * 1024 * 1024);
   assert.equal(MAX_SLAB_CACHE_BYTES, 256 * 1024 * 1024);
   assert.equal(DEFAULT_IMMUTABLE_MAX_BYTES, 128 * 1024 * 1024);
   assert.ok(SLAB_TUNING_PROFILES.video4k.slabMaxBytes >= 192 * 1024 * 1024);
   assert.equal(SLAB_TUNING_PROFILES['low-memory'].slabMaxBytes, 16 * 1024 * 1024);
 
   const defaultCache = new ImmutableHttpfsCache({});
-  assert.equal(defaultCache.slabMaxBytes, 192 * 1024 * 1024);
+  assert.equal(defaultCache.slabMaxBytes, 256 * 1024 * 1024);
   assert.equal(defaultCache.maxBytes, 128 * 1024 * 1024);
 
   const lowMemCache = new ImmutableHttpfsCache({ slabProfile: 'low-memory' });
@@ -3770,15 +3770,15 @@ function createInstrumentedOpfsDirHandle(options = {}) {
   return dir;
 }
 
-test('W331: DEFAULT_MAX_CONCURRENT_SLAB_FETCHES is 4 (< 6 HTTP/1.1 per-origin cap) while preserving explicit option and profile overrides', () => {
-  assert.equal(DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 4);
-  assert.equal(SLAB_TUNING_PROFILES.default.maxConcurrentSlabFetches, 4);
+test('W331: DEFAULT_MAX_CONCURRENT_SLAB_FETCHES is 8 while preserving explicit option and profile overrides', () => {
+  assert.equal(DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 8);
+  assert.equal(SLAB_TUNING_PROFILES.default.maxConcurrentSlabFetches, 8);
   assert.equal(SLAB_TUNING_PROFILES.video4k.maxConcurrentSlabFetches, 3);
   assert.equal(SLAB_TUNING_PROFILES['low-memory'].maxConcurrentSlabFetches, 2);
 
   const defaultCache = new ImmutableHttpfsCache();
-  assert.equal(defaultCache.maxConcurrentSlabFetches, 4);
-  assert.equal(emptyImmutableCacheStats().maxConcurrentSlabFetches, 4);
+  assert.equal(defaultCache.maxConcurrentSlabFetches, 8);
+  assert.equal(emptyImmutableCacheStats().maxConcurrentSlabFetches, 8);
 
   const overriddenCache = new ImmutableHttpfsCache({ maxConcurrentSlabFetches: 3 });
   assert.equal(overriddenCache.maxConcurrentSlabFetches, 3);

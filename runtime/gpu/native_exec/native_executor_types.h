@@ -153,9 +153,68 @@ const char* format_name(wgpu::TextureFormat f);
 inline uint32_t format_bytes(wgpu::TextureFormat f) { return f == wgpu::TextureFormat::RGBA16Float ? 8 : 4; }
 constexpr uint64_t kWaitForever = UINT64_MAX;
 wgpu::TextureFormat wgpu_format(uint8_t code);
+inline uint8_t wgpu_format_code(wgpu::TextureFormat f) noexcept {
+    using F = wgpu::TextureFormat;
+    switch (f) {
+        case F::R8Unorm: return 1;
+        case F::R8Snorm: return 2;
+        case F::R8Uint: return 3;
+        case F::R8Sint: return 4;
+        case F::R16Unorm: return 5;
+        case F::R16Snorm: return 6;
+        case F::R16Uint: return 7;
+        case F::R16Sint: return 8;
+        case F::R16Float: return 9;
+        case F::RG8Unorm: return 10;
+        case F::RG8Snorm: return 11;
+        case F::RG8Uint: return 12;
+        case F::RG8Sint: return 13;
+        case F::R32Uint: return 14;
+        case F::R32Sint: return 15;
+        case F::R32Float: return 16;
+        case F::RG16Unorm: return 17;
+        case F::RG16Snorm: return 18;
+        case F::RG16Uint: return 19;
+        case F::RG16Sint: return 20;
+        case F::RG16Float: return 21;
+        case F::RGBA8Unorm: return 22;
+        case F::RGBA8UnormSrgb: return 23;
+        case F::RGBA8Snorm: return 24;
+        case F::RGBA8Uint: return 25;
+        case F::RGBA8Sint: return 26;
+        case F::BGRA8Unorm: return 27;
+        case F::BGRA8UnormSrgb: return 28;
+        case F::RGB9E5Ufloat: return 29;
+        case F::RGB10A2Uint: return 30;
+        case F::RGB10A2Unorm: return 31;
+        case F::RG11B10Ufloat: return 32;
+        case F::RG32Uint: return 33;
+        case F::RG32Sint: return 34;
+        case F::RG32Float: return 35;
+        case F::RGBA16Unorm: return 36;
+        case F::RGBA16Snorm: return 37;
+        case F::RGBA16Uint: return 38;
+        case F::RGBA16Sint: return 39;
+        case F::RGBA16Float: return 40;
+        case F::RGBA32Uint: return 41;
+        case F::RGBA32Sint: return 42;
+        case F::RGBA32Float: return 43;
+        default: return 0;
+    }
+}
 wgpu::VertexFormat wgpu_vertex_format(uint8_t code, uint32_t* bytes);
 wgpu::BlendFactor wgpu_blend_factor(uint8_t c);
 inline wgpu::BlendFactor wgpu_blend_dst_factor(uint8_t c) { return c < 17 ? wgpu_blend_factor(c) : wgpu::BlendFactor::Undefined; }
+inline wgpu::BlendFactor sanitize_dual_source_blend_factor(wgpu::BlendFactor f, bool allow_dual_source) noexcept {
+    if (allow_dual_source) return f;
+    switch (f) {
+        case wgpu::BlendFactor::Src1: return wgpu::BlendFactor::Src;
+        case wgpu::BlendFactor::OneMinusSrc1: return wgpu::BlendFactor::OneMinusSrc;
+        case wgpu::BlendFactor::Src1Alpha: return wgpu::BlendFactor::SrcAlpha;
+        case wgpu::BlendFactor::OneMinusSrc1Alpha: return wgpu::BlendFactor::OneMinusSrcAlpha;
+        default: return f;
+    }
+}
 wgpu::BlendOperation wgpu_blend_op(uint8_t c);
 wgpu::CompareFunction wgpu_compare(uint8_t c);
 wgpu::StencilOperation wgpu_stencil_op(uint8_t c);
@@ -171,8 +230,41 @@ struct StorageResolution {
 
 struct DeviceFeatures {
     bool bc = false, bc_sliced_3d = false, depth32_stencil8 = false, float32_filterable = false,
-         float32_blendable = false, bgra8_storage = false, rg11b10_renderable = false, tier1 = false,
+         float32_blendable = false, depth_clip_control = false, dual_source_blending = false,
+         bgra8_storage = false, rg11b10_renderable = false, tier1 = false,
          subgroups = false, timestamp_query = false, timestamp_inside_passes = false;
+};
+
+// Bounded 2-slot swapchain blit cache keyed by (target_format, apply_srgb) (zero per-frame allocs).
+// Slot 0 = passthrough (kBlitWgsl); slot 1 = IEC 61966-2-1 linear -> sRGB encode (kBlitSrgbEncodeWgsl).
+struct BlitPipelineSlot {
+    wgpu::ShaderModule module;
+    wgpu::RenderPipeline pipeline;
+    wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
+    wgpu::BindGroup bind_group;
+
+    void invalidate_bind_group() noexcept { bind_group = nullptr; }
+    void reset() noexcept {
+        module = nullptr;
+        pipeline = nullptr;
+        format = wgpu::TextureFormat::Undefined;
+        bind_group = nullptr;
+    }
+};
+
+struct BlitPipelineCache {
+    wgpu::Sampler sampler;
+    std::array<BlitPipelineSlot, 2> slots{};
+
+    static constexpr size_t slot_index(bool apply_srgb) noexcept { return apply_srgb ? 1u : 0u; }
+    BlitPipelineSlot& slot(bool apply_srgb) noexcept { return slots[slot_index(apply_srgb)]; }
+    void invalidate_bind_groups() noexcept {
+        for (auto& s : slots) s.invalidate_bind_group();
+    }
+    void reset() noexcept {
+        sampler = nullptr;
+        for (auto& s : slots) s.reset();
+    }
 };
 
 StorageResolution resolve_storage_format(uint8_t f, const DeviceFeatures& d);
