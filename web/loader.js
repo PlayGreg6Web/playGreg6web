@@ -321,7 +321,6 @@ let lastIoWorkerStats = null;
 let lastIoStatsPollMs = 0;
 const IO_STATS_POLL_INTERVAL_MS = 1000;
 
-
 if (loaderAssetManifestApi && typeof loaderAssetManifestApi.bindCoordinatorDefaults === 'function') {
   loaderAssetManifestApi.bindCoordinatorDefaults({
     getIoWorkerState: () => ({
