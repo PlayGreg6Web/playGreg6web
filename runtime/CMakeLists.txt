@@ -442,6 +442,10 @@ else()
     target_link_libraries(test_compute_texture_readback PRIVATE playgta6_core)
     add_test(NAME test_compute_texture_readback COMMAND test_compute_texture_readback)
 
+    add_executable(test_compute_readback_dedup ../tests/test_compute_readback_dedup.cpp)
+    target_link_libraries(test_compute_readback_dedup PRIVATE playgta6_core)
+    add_test(NAME playgta6_compute_readback_dedup_tests COMMAND test_compute_readback_dedup)
+
     add_executable(test_readback_scratch_guard ../tests/test_readback_scratch_guard.cpp)
     target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)
     add_test(NAME test_readback_scratch_guard COMMAND test_readback_scratch_guard)

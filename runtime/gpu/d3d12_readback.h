@@ -58,7 +58,14 @@ enum class ReadbackKind : uint8_t {
     OcclusionQuery = 2,
     TimestampQuery = 3,
     ComputeReadback = 4,
-    Count = 5,
+    SpeculativeComputeTexture = 5,
+    InternalDiagnostic = 6,
+    Other = 7,
+    Count = 8,
+    // Descriptive aliases matching D3D12 guest operations:
+    GuestCopyBuffer = Buffer,
+    GuestCopyTexture = Texture,
+    GuestResolveQuery = OcclusionQuery,
 };
 
 // Snapshot of a single readback ring slot returned by non-blocking query / drain helpers.
@@ -127,6 +134,12 @@ public:
         std::array<uint64_t, kKindCount> issued_by_kind{};
         std::array<uint64_t, kKindCount> completed_by_kind{};
         std::array<uint64_t, kKindCount> bytes_by_kind{};
+        // Non-blocking speculative readbacks (dedicated DoneBlock; never park guest fences, #2419).
+        uint64_t nonblocking_issued = 0;
+        uint64_t nonblocking_completed = 0;
+        uint64_t nonblocking_in_flight = 0;
+        uint64_t nonblocking_in_flight_high_water = 0;
+        uint64_t nonblocking_evicted = 0;
     };
 
     // `hold`: park queue signals behind outstanding read-backs (a consumer answers).
@@ -138,6 +151,11 @@ public:
     // Host address of the DoneBlock (the packets' done_addr); its first u32 is the completion counter.
     uint64_t done_address() const { return reinterpret_cast<uintptr_t>(&state_->done_); }
 
+    // Host address of the separate DoneBlock for non-blocking speculative read-backs (#2419).
+    // Uses the exact same DoneBlock wire layout as done_address(), without advancing the
+    // fence-blocking `issued` sequence or parking guest CommandQueue::Signal fences.
+    uint64_t nonblocking_done_address() const { return reinterpret_cast<uintptr_t>(&state_->nb_done_); }
+
     // Issues one read-back that will write `bytes` at guest address `guest_va`; returns its 1-based
     // 32-bit sequence number (for packet headers). The range is marked written (guest_window) when
     // it completes. Backward-compatible with 2-argument callers.
@@ -147,12 +165,30 @@ public:
     uint64_t issue64(uint64_t guest_va, uint64_t bytes, ReadbackKind kind = ReadbackKind::Buffer, uint32_t tag = 0);
 
     // Like issue(), plus `on_complete`, run once when the consumer has reported this read-back done
-    // (delivered or failed: the callback must check what it was given), in sequence order, on
-    // whichever thread observed the completion. It runs under the gate's lock: keep it short and
-    // never call back into the gate. `guest_va` / `bytes` may be 0 when the bytes land in a scratch
-    // buffer the callback owns (no guest range is then marked written).
+    // (delivered or failed: the callback must check what it was given). When `fence_blocking` is
+    // true (default), runs in sequence order under the gate's lock (keep it short, never call back
+    // into the gate) and holds subsequent CommandQueue::Signal fences until complete. When
+    // `fence_blocking` is false, routes to the non-blocking DoneBlock (`nonblocking_done_address()`)
+    // and never parks guest fences.
     uint32_t issue_with_completion(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
-                                   std::function<void()> on_complete);
+                                   std::function<void()> on_complete, bool fence_blocking = true);
+
+    // Non-blocking speculative read-back API (#2419): allocates a ticket on the dedicated
+    // non-blocking DoneBlock (`nonblocking_done_address()`) and runs `on_complete` outside the
+    // gate's lock once the consumer finishes `mapAsync` — 100% lossless retiling into guest memory
+    // without ever advancing the fence-blocking `issued` sequence or parking guest fences.
+    uint32_t issue_nonblocking_with_completion(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
+                                               std::function<void()> on_complete);
+    uint32_t issue_nonblocking_with_completion(std::function<void()> on_complete,
+                                               ReadbackKind kind = ReadbackKind::SpeculativeComputeTexture,
+                                               uint32_t tag = 0);
+    uint64_t issue_nonblocking64_with_completion(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
+                                                 std::function<void()> on_complete);
+
+    // Non-blocking completion queries and explicit drain for speculative read-backs (#2419).
+    bool is_nonblocking_complete(uint64_t seq) const;
+    bool try_poll_nonblocking(uint64_t seq);
+    size_t poll_nonblocking();
 
     // Convenience typed issuers for non-blocking occlusion queries, GPU pass timestamps, and
     // compute readbacks (auto-exposure / GPU culling).
@@ -237,6 +273,11 @@ private:
         uint32_t tag = 0;
         std::function<void()> on_complete;
     };
+    struct ReadyNonBlocking {
+        uint64_t va = 0;
+        size_t clamped_bytes = 0;
+        std::function<void()> on_complete;
+    };
     // Shared state outlives ReadbackGate if destruction occurs on the poller thread from inside a
     // parked callback (avoids self-join std::terminate() and post-callback UAF).
     struct State {
@@ -244,17 +285,21 @@ private:
         const size_t ring_capacity_;
         const bool hold_;
         alignas(8) DoneBlock done_;
+        alignas(8) DoneBlock nb_done_;
         // Lock-free mirrors of hot idle-check state (updated under mutex_, read on park/poll/is_complete).
         std::atomic<uint64_t> fast_issued_{0};
         std::atomic<uint64_t> fast_reconciled_{0};
         std::atomic<uint64_t> fast_parked_or_releasing_{0};
         std::atomic<uint32_t> fast_done_last_{0};
+        std::atomic<uint64_t> fast_nb_in_flight_{0};
+        std::atomic<uint32_t> fast_nb_done_last_{0};
         mutable std::mutex mutex_;
         std::condition_variable cv_;
         bool stop_ = false;
         bool poller_running_ = false;
         bool release_on_timeout_ = false;
-        bool per_seq_ = false;  // latched once the consumer set done_.consumer_reports_seq
+        bool per_seq_ = false;     // latched once the consumer set done_.consumer_reports_seq
+        bool nb_per_seq_ = false;  // latched once the consumer set nb_done_.consumer_reports_seq
         std::chrono::milliseconds release_after_{0};
         // Highest seq written off by a timed-out release: signals waiting only for read-backs up to
         // it are released without the consumer's report (effective_done_locked). Never frees a range.
@@ -272,6 +317,16 @@ private:
         uint64_t reported_seen_ = 0;  // consumer completions already counted
         uint64_t done_wraps_ = 0;     // high 32 bits of the u32 counter
         uint32_t done_last_ = 0;
+        // Non-blocking speculative read-back tracking (#2419).
+        uint64_t nb_issued_ = 0;
+        uint64_t nb_completed_ = 0;
+        uint64_t nb_reported_seen_ = 0;
+        uint64_t nb_completed_prefix_ = 0;
+        uint64_t nb_done_wraps_ = 0;
+        uint32_t nb_done_last_ = 0;
+        uint64_t nb_in_flight_high_water_ = 0;
+        uint64_t nb_pending_bytes_ = 0;
+        uint64_t nb_evicted_ = 0;
         uint64_t timeouts_ = 0;
         uint64_t signals_held_ = 0;
         uint64_t pending_high_water_ = 0;
@@ -293,6 +348,8 @@ private:
         // Ranges evicted while their read-back is still in flight (per-seq mode): their completion
         // owns the scratch the consumer may still write, so it is kept (never run) until seq is done.
         std::deque<PendingRange> evicted_live_;
+        std::deque<PendingRange> nb_ranges_;        // non-blocking readbacks awaiting completion
+        std::deque<PendingRange> nb_evicted_live_;  // evicted non-blocking scratch kept alive in per-seq mode
         uint64_t evicted_held_ = 0;
         std::vector<ReadbackSlot> completed_ring_;  // fixed-size circular FIFO for drain_completed_slots
         size_t completed_head_ = 0;
@@ -315,8 +372,13 @@ private:
     static uint64_t peek_completed_locked(const State& st);
     // Highest seq such that it and every seq before it were reported in the per-seq slots.
     static uint64_t seq_prefix_locked(const State& st, uint64_t from);
-    static void reset_seq_slots_locked(State& st, uint64_t base_seq);
+    static void reset_seq_slots_locked(DoneBlock& block, uint64_t base_seq);
     static uint64_t completed_locked(State& st);
+    static void collect_completed_nonblocking_locked(State& st,
+                                                     std::vector<ReadyNonBlocking>& ready,
+                                                     std::vector<PendingRange>& expired_evicted);
+    static void run_nonblocking_completions(std::vector<ReadyNonBlocking>& ready);
+    static size_t poll_nonblocking_state(State& st);
     // The consumer's `done`, or the write-off watermark when that is higher: what a signal's release
     // is decided against. Never used to complete ranges.
     static uint64_t effective_done_locked(State& st, uint64_t done);
@@ -326,6 +388,8 @@ private:
     std::thread start_poller_locked();
     ReadbackSlot issue_slot_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
                                  std::function<void()> on_complete = {});
+    uint64_t issue_nonblocking_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
+                                    std::function<void()> on_complete);
 
     const bool hold_;
     std::shared_ptr<State> state_;

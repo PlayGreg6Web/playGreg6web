@@ -82,6 +82,8 @@ ReadbackGate::~ReadbackGate() {
     std::deque<Parked> dropped;
     std::deque<PendingRange> dropped_ranges;
     std::deque<PendingRange> dropped_evicted;
+    std::deque<PendingRange> dropped_nb_ranges;
+    std::deque<PendingRange> dropped_nb_evicted;
     std::thread poller_to_finish;
     {
         std::lock_guard<std::mutex> lock(state_->mutex_);
@@ -89,7 +91,11 @@ ReadbackGate::~ReadbackGate() {
         dropped.swap(state_->parked_);
         dropped_ranges.swap(state_->ranges_);
         dropped_evicted.swap(state_->evicted_live_);
+        dropped_nb_ranges.swap(state_->nb_ranges_);
+        dropped_nb_evicted.swap(state_->nb_evicted_live_);
         state_->pending_bytes_ = 0;
+        state_->nb_pending_bytes_ = 0;
+        state_->fast_nb_in_flight_.store(0u, std::memory_order_release);
         sync_parked_atomic_locked(*state_);
         if (poller_.joinable()) {
             poller_to_finish = std::move(poller_);
@@ -106,6 +112,8 @@ ReadbackGate::~ReadbackGate() {
     dropped.clear();
     dropped_ranges.clear();
     dropped_evicted.clear();
+    dropped_nb_ranges.clear();
+    dropped_nb_evicted.clear();
 }
 
 ReadbackSlot ReadbackGate::issue_slot_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
@@ -192,8 +200,90 @@ uint32_t ReadbackGate::issue(uint64_t guest_va, uint64_t bytes, ReadbackKind kin
 }
 
 uint32_t ReadbackGate::issue_with_completion(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
-                                             std::function<void()> on_complete) {
+                                             std::function<void()> on_complete, bool fence_blocking) {
+    if (!fence_blocking) {
+        return static_cast<uint32_t>(issue_nonblocking_impl(guest_va, bytes, kind, tag, std::move(on_complete)));
+    }
     return static_cast<uint32_t>(issue_slot_impl(guest_va, bytes, kind, tag, std::move(on_complete)).seq);
+}
+
+uint32_t ReadbackGate::issue_nonblocking_with_completion(uint64_t guest_va, uint64_t bytes, ReadbackKind kind,
+                                                         uint32_t tag, std::function<void()> on_complete) {
+    return static_cast<uint32_t>(issue_nonblocking_impl(guest_va, bytes, kind, tag, std::move(on_complete)));
+}
+
+uint32_t ReadbackGate::issue_nonblocking_with_completion(std::function<void()> on_complete, ReadbackKind kind,
+                                                         uint32_t tag) {
+    return static_cast<uint32_t>(issue_nonblocking_impl(0, 0, kind, tag, std::move(on_complete)));
+}
+
+uint64_t ReadbackGate::issue_nonblocking64_with_completion(uint64_t guest_va, uint64_t bytes, ReadbackKind kind,
+                                                           uint32_t tag, std::function<void()> on_complete) {
+    return issue_nonblocking_impl(guest_va, bytes, kind, tag, std::move(on_complete));
+}
+
+uint64_t ReadbackGate::issue_nonblocking_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
+                                              std::function<void()> on_complete) {
+    State& st = *state_;
+    std::vector<ReadyNonBlocking> ready;
+    std::vector<PendingRange> evicted_ranges;
+    std::vector<PendingRange> expired_evicted;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        collect_completed_nonblocking_locked(st, ready, expired_evicted);
+        seq = ++st.nb_issued_;
+        const size_t kidx = kind_index(kind);
+        ++st.issued_by_kind_[kidx];
+        st.bytes_by_kind_[kidx] = saturating_add_u64(st.bytes_by_kind_[kidx], bytes);
+
+        // Enforce bounded pending count and byte cap so a stalled consumer never leaks scratch
+        // buffers. Also stay strictly below kDoneSeqSlots so no two live entries collide on slot.
+        const size_t base_cap =
+            st.hold_ ? st.max_pending_ranges_ : std::min(st.max_pending_ranges_, st.ring_capacity_ * 2u);
+        const size_t range_cap = std::max<size_t>(1u, std::min<size_t>(base_cap, kDoneSeqSlots - 1u));
+        while (!st.nb_ranges_.empty() &&
+               (st.nb_ranges_.size() >= range_cap ||
+                (st.max_pending_bytes_ > 0 &&
+                 saturating_add_u64(st.nb_pending_bytes_, bytes) > st.max_pending_bytes_))) {
+            PendingRange old = std::move(st.nb_ranges_.front());
+            st.nb_ranges_.pop_front();
+            st.nb_pending_bytes_ = old.bytes >= st.nb_pending_bytes_ ? 0u : (st.nb_pending_bytes_ - old.bytes);
+            ++st.nb_evicted_;
+            if (st.nb_per_seq_ && old.on_complete) {
+                // Keep evicted scratch alive until its seq is reported so a late copy never hits freed memory.
+                if (st.nb_evicted_live_.size() >= static_cast<size_t>(kDoneSeqSlots - 1u)) {
+                    evicted_ranges.push_back(std::move(st.nb_evicted_live_.front()));
+                    st.nb_evicted_live_.pop_front();
+                }
+                st.nb_evicted_live_.push_back(std::move(old));
+                continue;
+            }
+            evicted_ranges.push_back(std::move(old));
+        }
+
+        st.nb_ranges_.push_back(PendingRange{seq, guest_va, bytes, kind, tag, std::move(on_complete)});
+        st.nb_pending_bytes_ = saturating_add_u64(st.nb_pending_bytes_, bytes);
+        const uint64_t in_flight = static_cast<uint64_t>(st.nb_ranges_.size() + st.nb_evicted_live_.size());
+        if (in_flight > st.nb_in_flight_high_water_) {
+            st.nb_in_flight_high_water_ = in_flight;
+        }
+        st.fast_nb_in_flight_.store(in_flight, std::memory_order_release);
+
+        // If consumer already ran ahead of seq (rare synthetic case), reconcile immediately.
+        const bool already_done =
+            st.nb_per_seq_
+                ? (st.nb_done_.slots[seq & (kDoneSeqSlots - 1)].load(std::memory_order_acquire) ==
+                   static_cast<uint32_t>(seq))
+                : (st.nb_reported_seen_ >= seq);
+        if (already_done) {
+            collect_completed_nonblocking_locked(st, ready, expired_evicted);
+        }
+    }
+    evicted_ranges.clear();
+    expired_evicted.clear();
+    run_nonblocking_completions(ready);
+    return seq;
 }
 
 uint64_t ReadbackGate::issue64(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag) {
@@ -224,9 +314,9 @@ uint64_t ReadbackGate::seq_prefix_locked(const State& st, uint64_t from) {
     return p;
 }
 
-void ReadbackGate::reset_seq_slots_locked(State& st, uint64_t base_seq) {
+void ReadbackGate::reset_seq_slots_locked(DoneBlock& block, uint64_t base_seq) {
     // A slot never holds a seq it waits for next: base_seq differs from base_seq + 1 .. + kDoneSeqSlots.
-    for (auto& slot : st.done_.slots) {
+    for (auto& slot : block.slots) {
         slot.store(static_cast<uint32_t>(base_seq), std::memory_order_relaxed);
     }
 }
@@ -309,6 +399,168 @@ uint64_t ReadbackGate::completed_locked(State& st) {
         st.ranges_.empty() ? st.seen_ : (st.ranges_.front().seq > 0 ? st.ranges_.front().seq - 1 : 0);
     st.fast_reconciled_.store(reconciled, std::memory_order_release);
     return done;
+}
+
+void ReadbackGate::collect_completed_nonblocking_locked(State& st,
+                                                        std::vector<ReadyNonBlocking>& ready,
+                                                        std::vector<PendingRange>& expired_evicted) {
+    const uint32_t v = st.nb_done_.count.load(std::memory_order_acquire);
+    if (v < st.nb_done_last_) {
+        ++st.nb_done_wraps_;
+    }
+    st.nb_done_last_ = v;
+    st.fast_nb_done_last_.store(v, std::memory_order_release);
+    if (!st.nb_per_seq_ && st.nb_done_.consumer_reports_seq.load(std::memory_order_acquire) != 0) {
+        st.nb_per_seq_ = true;
+    }
+    auto finish_range = [&](PendingRange&& r) {
+        st.nb_pending_bytes_ = r.bytes >= st.nb_pending_bytes_ ? 0u : (st.nb_pending_bytes_ - r.bytes);
+        size_t clamped = 0;
+        if (r.va != 0 && r.bytes != 0) {
+            bool clamped_va = false;
+            clamped = safe_mark_written_span(r.va, r.bytes, &clamped_va);
+            if (clamped_va) {
+                ++st.clamped_ranges_;
+            }
+        }
+        ++st.nb_completed_;
+        ++st.completed_by_kind_[kind_index(r.kind)];
+        ready.push_back(ReadyNonBlocking{r.va, clamped, std::move(r.on_complete)});
+    };
+    if (st.nb_per_seq_) {
+        auto is_seq_done = [&st](uint64_t seq) {
+            return st.nb_done_.slots[seq & (kDoneSeqSlots - 1)].load(std::memory_order_acquire) ==
+                   static_cast<uint32_t>(seq);
+        };
+        size_t write_idx = 0;
+        for (size_t i = 0; i < st.nb_ranges_.size(); ++i) {
+            if (is_seq_done(st.nb_ranges_[i].seq)) {
+                finish_range(std::move(st.nb_ranges_[i]));
+            } else {
+                if (write_idx != i) {
+                    st.nb_ranges_[write_idx] = std::move(st.nb_ranges_[i]);
+                }
+                ++write_idx;
+            }
+        }
+        st.nb_ranges_.resize(write_idx);
+
+        size_t ev_write = 0;
+        for (size_t i = 0; i < st.nb_evicted_live_.size(); ++i) {
+            if (is_seq_done(st.nb_evicted_live_[i].seq)) {
+                expired_evicted.push_back(std::move(st.nb_evicted_live_[i]));
+            } else {
+                if (ev_write != i) {
+                    st.nb_evicted_live_[ev_write] = std::move(st.nb_evicted_live_[i]);
+                }
+                ++ev_write;
+            }
+        }
+        st.nb_evicted_live_.resize(ev_write);
+
+        while (st.nb_completed_prefix_ < st.nb_issued_) {
+            const uint64_t next = st.nb_completed_prefix_ + 1;
+            if (!is_seq_done(next)) {
+                break;
+            }
+            st.nb_completed_prefix_ = next;
+        }
+        st.nb_reported_seen_ = std::max(st.nb_reported_seen_, st.nb_completed_prefix_);
+    } else {
+        const uint64_t reported =
+            std::max((st.nb_done_wraps_ << 32) | static_cast<uint64_t>(v), st.nb_reported_seen_);
+        st.nb_reported_seen_ = reported;
+        st.nb_completed_prefix_ = std::max(st.nb_completed_prefix_, std::min(reported, st.nb_issued_));
+        while (!st.nb_ranges_.empty() && st.nb_ranges_.front().seq <= reported) {
+            PendingRange r = std::move(st.nb_ranges_.front());
+            st.nb_ranges_.pop_front();
+            finish_range(std::move(r));
+        }
+        while (!st.nb_evicted_live_.empty() && st.nb_evicted_live_.front().seq <= reported) {
+            expired_evicted.push_back(std::move(st.nb_evicted_live_.front()));
+            st.nb_evicted_live_.pop_front();
+        }
+    }
+    st.fast_nb_in_flight_.store(static_cast<uint64_t>(st.nb_ranges_.size() + st.nb_evicted_live_.size()),
+                                std::memory_order_release);
+}
+
+void ReadbackGate::run_nonblocking_completions(std::vector<ReadyNonBlocking>& ready) {
+    for (auto& item : ready) {
+        if (item.on_complete) {
+            item.on_complete();
+        }
+        if (item.va != 0 && item.clamped_bytes != 0) {
+            os::guest_window::mark_written(item.va, item.clamped_bytes);
+        }
+    }
+    ready.clear();
+}
+
+size_t ReadbackGate::poll_nonblocking_state(State& st) {
+    std::vector<ReadyNonBlocking> ready;
+    std::vector<PendingRange> expired_evicted;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        collect_completed_nonblocking_locked(st, ready, expired_evicted);
+    }
+    const size_t completed_now = ready.size();
+    expired_evicted.clear();
+    run_nonblocking_completions(ready);
+    return completed_now;
+}
+
+bool ReadbackGate::is_nonblocking_complete(uint64_t seq) const {
+    if (seq == 0) {
+        return true;
+    }
+    const State& st = *state_;
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    if (seq > st.nb_issued_) {
+        return false;
+    }
+    if (seq <= st.nb_completed_prefix_) {
+        return true;
+    }
+    const uint32_t v = st.nb_done_.count.load(std::memory_order_acquire);
+    if (st.nb_per_seq_ || st.nb_done_.consumer_reports_seq.load(std::memory_order_acquire) != 0) {
+        return st.nb_done_.slots[seq & (kDoneSeqSlots - 1)].load(std::memory_order_acquire) ==
+               static_cast<uint32_t>(seq);
+    }
+    const uint64_t wraps = st.nb_done_wraps_ + (v < st.nb_done_last_ ? 1ull : 0ull);
+    const uint64_t raw = std::max((wraps << 32) | static_cast<uint64_t>(v), st.nb_reported_seen_);
+    return raw >= seq;
+}
+
+bool ReadbackGate::try_poll_nonblocking(uint64_t seq) {
+    if (seq == 0) {
+        return true;
+    }
+    State& st = *state_;
+    std::vector<ReadyNonBlocking> ready;
+    std::vector<PendingRange> expired_evicted;
+    bool complete = false;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        collect_completed_nonblocking_locked(st, ready, expired_evicted);
+        if (seq <= st.nb_issued_) {
+            if (seq <= st.nb_completed_prefix_) {
+                complete = true;
+            } else if (st.nb_per_seq_) {
+                complete = st.nb_done_.slots[seq & (kDoneSeqSlots - 1)].load(std::memory_order_acquire) ==
+                           static_cast<uint32_t>(seq);
+            } else {
+                complete = st.nb_reported_seen_ >= seq;
+            }
+        }
+    }
+    expired_evicted.clear();
+    run_nonblocking_completions(ready);
+    return complete;
+}
+
+size_t ReadbackGate::poll_nonblocking() {
+    return poll_nonblocking_state(*state_);
 }
 
 uint64_t ReadbackGate::effective_done_locked(State& st, uint64_t done) {
@@ -443,13 +695,20 @@ size_t ReadbackGate::reset(bool release_parked) {
     std::deque<Parked> cleared_parked;
     std::deque<PendingRange> cleared_ranges;
     std::deque<PendingRange> cleared_evicted;
+    std::deque<PendingRange> cleared_nb_ranges;
+    std::deque<PendingRange> cleared_nb_evicted;
     {
         std::lock_guard<std::mutex> lock(st.mutex_);
         cleared_parked.swap(st.parked_);
         cleared_ranges.swap(st.ranges_);
         cleared_evicted.swap(st.evicted_live_);
-        reset_seq_slots_locked(st, 0);
+        cleared_nb_ranges.swap(st.nb_ranges_);
+        cleared_nb_evicted.swap(st.nb_evicted_live_);
+        reset_seq_slots_locked(st.done_, 0);
+        reset_seq_slots_locked(st.nb_done_, 0);
         st.done_.count.store(0u, std::memory_order_release);
+        st.nb_done_.count.store(0u, std::memory_order_release);
+        st.nb_done_.consumer_reports_seq.store(0u, std::memory_order_release);
         st.done_last_ = 0;
         st.done_wraps_ = 0;
         st.issued_ = 0;
@@ -457,9 +716,19 @@ size_t ReadbackGate::reset(bool release_parked) {
         st.reported_seen_ = 0;
         st.pending_bytes_ = 0;
         st.abandoned_to_ = 0;
+        st.nb_per_seq_ = false;
+        st.nb_issued_ = 0;
+        st.nb_completed_ = 0;
+        st.nb_reported_seen_ = 0;
+        st.nb_completed_prefix_ = 0;
+        st.nb_done_wraps_ = 0;
+        st.nb_done_last_ = 0;
+        st.nb_pending_bytes_ = 0;
         st.fast_done_last_.store(0u, std::memory_order_release);
         st.fast_issued_.store(0u, std::memory_order_release);
         st.fast_reconciled_.store(0u, std::memory_order_release);
+        st.fast_nb_done_last_.store(0u, std::memory_order_release);
+        st.fast_nb_in_flight_.store(0u, std::memory_order_release);
         st.completed_head_ = 0;
         st.completed_count_ = 0;
         for (ReadbackSlot& slot : st.ring_) {
@@ -484,6 +753,8 @@ size_t ReadbackGate::reset(bool release_parked) {
     cleared_parked.clear();
     cleared_ranges.clear();
     cleared_evicted.clear();
+    cleared_nb_ranges.clear();
+    cleared_nb_evicted.clear();
     return cleared_count;
 }
 
@@ -534,10 +805,17 @@ void ReadbackGate::notify() {
 }
 
 bool ReadbackGate::park(std::function<void()> release) {
+    State& st = *state_;
+    // Opportunistically drain any completed non-blocking readbacks without ever blocking or
+    // parking the guest fence. Lock-free fast check: zero mutex cost when nothing finished.
+    if (st.fast_nb_in_flight_.load(std::memory_order_acquire) != 0 &&
+        st.nb_done_.count.load(std::memory_order_acquire) !=
+            st.fast_nb_done_last_.load(std::memory_order_acquire)) {
+        poll_nonblocking_state(st);
+    }
     if (!hold_) {
         return false;
     }
-    State& st = *state_;
     // Lock-free fast path when no signals are parked/releasing and every issued readback has
     // already been reconciled (99%+ of CommandQueue::Signal calls when no readback is in flight).
     if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0) {
@@ -720,6 +998,11 @@ size_t ReadbackGate::poll_state(State& st) {
 
 size_t ReadbackGate::poll() {
     State& st = *state_;
+    if (st.fast_nb_in_flight_.load(std::memory_order_acquire) != 0 &&
+        st.nb_done_.count.load(std::memory_order_acquire) !=
+            st.fast_nb_done_last_.load(std::memory_order_acquire)) {
+        poll_nonblocking_state(st);
+    }
     if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0) {
         const uint64_t issued = st.fast_issued_.load(std::memory_order_acquire);
         const uint64_t reconciled = st.fast_reconciled_.load(std::memory_order_acquire);
@@ -808,6 +1091,11 @@ std::thread ReadbackGate::start_poller_locked() {
             const uint64_t prev_done = last_done;
             lock.unlock();
             const size_t released = poll_state(*st);
+            if (st->fast_nb_in_flight_.load(std::memory_order_acquire) != 0 &&
+                st->nb_done_.count.load(std::memory_order_acquire) !=
+                    st->fast_nb_done_last_.load(std::memory_order_acquire)) {
+                poll_nonblocking_state(*st);
+            }
             lock.lock();
             const uint64_t cur_done = st->reported_seen_;
             last_done = cur_done;
@@ -858,12 +1146,17 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.issued_by_kind = st.issued_by_kind_;
     s.completed_by_kind = st.completed_by_kind_;
     s.bytes_by_kind = st.bytes_by_kind_;
+    s.nonblocking_issued = st.nb_issued_;
+    s.nonblocking_completed = st.nb_completed_;
+    s.nonblocking_in_flight = static_cast<uint64_t>(st.nb_ranges_.size() + st.nb_evicted_live_.size());
+    s.nonblocking_in_flight_high_water = st.nb_in_flight_high_water_;
+    s.nonblocking_evicted = st.nb_evicted_;
     return s;
 }
 
 std::string readback_stats_json(const ReadbackGate::Stats& s) {
     std::string out;
-    out.reserve(512);
+    out.reserve(640);
     auto field = [&out](const char* name, uint64_t v) {
         if (out.size() > 1) {
             out.push_back(',');
@@ -892,6 +1185,11 @@ std::string readback_stats_json(const ReadbackGate::Stats& s) {
     field("ring_overflows", s.ring_overflows);
     field("ranges_evicted", s.ranges_evicted);
     field("parked_overflows", s.parked_overflows);
+    field("nonblocking_issued", s.nonblocking_issued);
+    field("nonblocking_completed", s.nonblocking_completed);
+    field("nonblocking_in_flight", s.nonblocking_in_flight);
+    field("nonblocking_in_flight_high_water", s.nonblocking_in_flight_high_water);
+    field("nonblocking_evicted", s.nonblocking_evicted);
     out.append(",\"holding\":");
     out.append(s.holding ? "true" : "false");
     out.push_back('}');
@@ -905,7 +1203,7 @@ bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
         return false;
     }
     const uint32_t low = static_cast<uint32_t>(base_seq & 0xFFFFFFFFull);
-    reset_seq_slots_locked(st, base_seq);
+    reset_seq_slots_locked(st.done_, base_seq);
     st.done_.count.store(low, std::memory_order_release);
     st.done_last_ = low;
     st.done_wraps_ = base_seq >> 32;
