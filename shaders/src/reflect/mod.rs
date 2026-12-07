@@ -160,7 +160,8 @@ pub use self::multistage::{
 pub use self::naga_ir::{reflect_entry_point, reflect_module, reflect_spirv_bytes};
 pub use self::pipeline::{LimitViolation, check_pipeline_limits, merge_pipeline, stage_layout};
 pub use self::sidecar::{
-    RO_PACK_BIND_GROUP, RO_PACK_BINDING, RoPackEntry, STAGE_REFLECTION_SCHEMA,
+    RO_PACK_BIND_GROUP, RO_PACK_BINDING, RO_PACK_DIRECT_BINDING_BASE, RO_PACK_MAX_DIRECT,
+    RoPackEntry, STAGE_REFLECTION_SCHEMA,
     STAGE_REFLECTION_VERSION_V1, STAGE_REFLECTION_VERSION_V2, STAGE_REFLECTION_VERSION_V3,
     ST_SPILL_BIND_GROUP, ST_SPILL_BINDING, SidecarBinding, SidecarBindingKind,
     SidecarBindingLimitAudit, SidecarBindingSource, SidecarBuildOptions, SidecarStageCensus,

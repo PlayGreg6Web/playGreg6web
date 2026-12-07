@@ -493,6 +493,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "indirect_call_cache",
         "bind_group_trace",
         "dynamic_descriptors",
+        "ro_pack_uncapped",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
@@ -5490,7 +5491,6 @@ def format_loader_marks_digest_line(marks: Mapping[str, Any] | None) -> str | No
         if pt.get("first_run_delivered_at_ms") is not None:
             parts.append(f"first_guest_thread_run@{pt['first_run_delivered_at_ms']}ms")
     return f"loader: {'; '.join(parts)}" if parts else None
-
 
 
 def sanitize_audio_context_state(raw: Any) -> str | None:

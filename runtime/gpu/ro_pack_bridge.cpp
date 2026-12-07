@@ -35,17 +35,23 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
             ++out->zero_entries;
             continue;
         }
+        const uint64_t view_words = e.src_byte_size / 4ull;
+        out->view_bytes += view_words * 4ull;
+        out->max_view_bytes = std::max<uint64_t>(out->max_view_bytes, view_words * 4ull);
+        if (view_words * 4ull > kDefaultMaxEntryBytes) {
+            ++out->over_default_entries;
+            out->over_default_bytes += view_words * 4ull;
+        }
         const uint64_t clamped_bytes = std::min<uint64_t>(e.src_byte_size, uint64_t{max_entry_words} * 4ull);
         uint32_t word_len = static_cast<uint32_t>(clamped_bytes / 4ull);
-        if (word_len == 0u || cursor_word >= max_total_words) {
-            out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
-            out->header_words[static_cast<size_t>(k) * 2u + 1u] = 0u;
-            ++out->zero_entries;
-            continue;
+        if (word_len != 0u && cursor_word < max_total_words) {
+            word_len = std::min(word_len, max_total_words - cursor_word);
+        } else {
+            word_len = 0u;
         }
-        const uint32_t remaining_words = max_total_words - cursor_word;
-        if (word_len > remaining_words) {
-            word_len = remaining_words;
+        if (word_len < view_words) {
+            ++out->truncated_entries;
+            out->truncated_bytes += (view_words - word_len) * 4ull;
         }
         if (word_len == 0u) {
             out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
@@ -53,6 +59,7 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
             ++out->zero_entries;
             continue;
         }
+        out->copied_bytes += uint64_t{word_len} * 4ull;
 
         const uint32_t word_offset = cursor_word;
         out->header_words[static_cast<size_t>(k) * 2u + 0u] = word_offset;
