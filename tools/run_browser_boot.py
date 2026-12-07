@@ -415,12 +415,8 @@ _MILESTONE_FIRST_VISIBLE_AT_RE = re.compile(
     r"\bFIRST_VISIBLE_FRAME\b[^\r\n]{0,64}?\bat\s+(\d+(?:\.\d+)?)\s*(ms|s)\b",
     re.IGNORECASE,
 )
-_BLACK_LOADING_MS_RE = re.compile(
-    r"\b(?:black_loading_ms|blackLoadingMs)\s*[=:]\s*(\d+(?:\.\d+)?)\b"
-)
-_BLACK_LOADING_S_RE = re.compile(
-    r"\b(?:black_loading_s|blackLoadingS)\s*[=:]\s*(\d+(?:\.\d+)?)\b"
-)
+_BLACK_LOADING_MS_RE = re.compile(r"\b(?:black_loading_ms|blackLoadingMs)\s*[=:]\s*(\d+(?:\.\d+)?)\b")
+_BLACK_LOADING_S_RE = re.compile(r"\b(?:black_loading_s|blackLoadingS)\s*[=:]\s*(\d+(?:\.\d+)?)\b")
 _AUDIO_RING_CONTEXT_RE = re.compile(
     r"audio_worker|audio_ring|guest[\s_-]*pcm[\s_-]*ring|guestRing|guestFramesDrained|playgta6_audio_ring",
     re.IGNORECASE,
@@ -444,9 +440,7 @@ _AUDIO_RING_DETACHED_EVENT_RE = re.compile(
 _AUDIO_GUEST_FRAMES_DRAINED_KV_RE = re.compile(
     r"\b(?:audio_frames_drained|audioFramesDrained|guest_frames_drained|guestFramesDrained)\s*[=:]\s*(\d+)\b"
 )
-_AUDIO_GENERIC_FRAMES_DRAINED_KV_RE = re.compile(
-    r"\b(?:frames_drained|framesDrained)\s*[=:]\s*(\d+)\b"
-)
+_AUDIO_GENERIC_FRAMES_DRAINED_KV_RE = re.compile(r"\b(?:frames_drained|framesDrained)\s*[=:]\s*(\d+)\b")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
@@ -472,6 +466,7 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "indirect_writer_trace",
         "indirect_writer_trace_from_ms",
         "dynamic_descriptors_mb",
+        "ro_pack_reuse_mb",
         "section_open_va",
         "section_close_va",
         "section_report_ms",
@@ -2081,9 +2076,7 @@ def validate_hold_until_visible(raw: str | None) -> str | None:
         raise RunnerError("--hold-until-visible must be one of: auto, on, off")
     cleaned = raw.strip().lower()
     if cleaned not in HOLD_UNTIL_VISIBLE_CHOICES:
-        raise RunnerError(
-            f"invalid --hold-until-visible {sanitize_text(raw)!r} (allowed: auto, on, off)"
-        )
+        raise RunnerError(f"invalid --hold-until-visible {sanitize_text(raw)!r} (allowed: auto, on, off)")
     return cleaned
 
 
@@ -2096,9 +2089,7 @@ def normalize_shader_hash(raw: str) -> str:
     cleaned = raw.strip()
     match = _SHADER_HASH_HEX_RE.fullmatch(cleaned)
     if not match:
-        raise RunnerError(
-            f"invalid --skip-shader {sanitize_text(raw)!r} (expected 0x plus 1..16 hex digits)"
-        )
+        raise RunnerError(f"invalid --skip-shader {sanitize_text(raw)!r} (expected 0x plus 1..16 hex digits)")
     val = int(match.group(1), 16)
     return f"0x{val:016x}"
 
@@ -4020,9 +4011,7 @@ def _extract_input_script_state(probe: Mapping[str, Any] | None) -> dict[str, An
     active = _sanitize_optional_bool(raw.get("active"))
     if active is not None:
         out["active"] = active
-    preset = sanitize_input_script_preset(
-        raw.get("preset") or raw.get("activePreset") or raw.get("name")
-    )
+    preset = sanitize_input_script_preset(raw.get("preset") or raw.get("activePreset") or raw.get("name"))
     if preset is not None:
         out["preset"] = preset
     presses = _sanitize_optional_non_negative_int(raw.get("scriptedPressesSent"))
@@ -8727,13 +8716,9 @@ def digest(
         ghr_parts.append(f"rangedPackActive={'true' if ranged_pack_active else 'false'}")
     if ghr_parts:
         lines.append(f"gpu_hang_recovery: {', '.join(ghr_parts)}")
-    first_visible_frame_s = _sanitize_non_negative_float(
-        report.get("first_visible_frame_s"), digits=3
-    )
+    first_visible_frame_s = _sanitize_non_negative_float(report.get("first_visible_frame_s"), digits=3)
     if first_visible_frame_s is None:
-        first_visible_frame_s = _sanitize_non_negative_float(
-            summary.get("first_visible_frame_s"), digits=3
-        )
+        first_visible_frame_s = _sanitize_non_negative_float(summary.get("first_visible_frame_s"), digits=3)
     if first_visible_frame_s is None:
         for ms_val in (
             report.get("first_visible_frame_ms"),
@@ -10041,9 +10026,7 @@ def _run(
         raise RunnerError("stale stages with --no-build: " + ", ".join(s["stage"] for s in plan.steps))
 
     if chrome_path is None and not args.build_only:
-        raise RunnerError(
-            "Chrome/Chromium/Edge executable not found (pass --chrome PATH or set CHROME_PATH)"
-        )
+        raise RunnerError("Chrome/Chromium/Edge executable not found (pass --chrome PATH or set CHROME_PATH)")
 
     for step in plan.steps:
         sanitized_step_cmd = " ".join(sanitize_cmd(step["cmd"], repo))

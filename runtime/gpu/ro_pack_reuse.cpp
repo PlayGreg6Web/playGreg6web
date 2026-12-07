@@ -13,6 +13,7 @@ namespace playgta6::gpu::ro_pack_reuse {
 namespace {
 
 std::atomic<bool> g_enabled{false};
+std::atomic<uint32_t> g_store_mb{kDefaultStoreMb};
 
 uint32_t rd32(const uint8_t* p) {
     uint32_t v = 0;
@@ -38,6 +39,10 @@ uint64_t hash_words(std::span<const uint32_t> words) {
 
 void set_enabled(bool enabled) noexcept { g_enabled.store(enabled, std::memory_order_relaxed); }
 bool enabled() noexcept { return g_enabled.load(std::memory_order_relaxed); }
+void set_store_mb(uint32_t mb) noexcept {
+    g_store_mb.store(std::clamp<uint32_t>(mb, kSlabBytes >> 20, kMaxStoreMb), std::memory_order_relaxed);
+}
+uint32_t store_mb() noexcept { return g_store_mb.load(std::memory_order_relaxed); }
 
 void build_key(const ro_pack::PackPlan& plan, std::vector<uint32_t>* out) {
     out->clear();
@@ -57,52 +62,126 @@ void build_key(const ro_pack::PackPlan& plan, std::vector<uint32_t>* out) {
 // ---- Store ----
 
 Store::Store(uint64_t slab_bytes, uint32_t max_slabs, uint32_t max_entries)
-    : slab_bytes_(std::max<uint64_t>(slab_bytes, kPageBytes)), max_slabs_(max_slabs), max_entries_(max_entries) {
-    while ((kPageBytes << (max_order_ + 1)) <= slab_bytes_) {
-        ++max_order_;
+    : slab_bytes_(std::max<uint64_t>(slab_bytes / kSliceAlign * kSliceAlign, kSliceAlign)),
+      max_slabs_(max_slabs),
+      max_entries_(max_entries) {}
+
+uint64_t Store::free_bytes() const noexcept {
+    uint64_t n = 0;
+    for (const Slab& s : slabs_) {
+        for (const auto& [off, bytes] : s.free) {
+            n += bytes;
+        }
     }
-    slab_bytes_ = kPageBytes << max_order_;
+    return n;
 }
 
-uint32_t Store::order_for(uint64_t bytes) const noexcept {
-    uint32_t order = 0;
-    while ((kPageBytes << order) < bytes) {
-        ++order;
+uint64_t Store::largest_free() const noexcept {
+    uint64_t n = 0;
+    for (const Slab& s : slabs_) {
+        for (const auto& [off, bytes] : s.free) {
+            n = std::max(n, bytes);
+        }
     }
-    return order;
+    return n;
 }
 
-bool Store::alloc_block(uint32_t order, uint32_t* slab, uint64_t* offset) {
-    for (uint32_t k = order; k <= max_order_; ++k) {
-        for (uint32_t s = 0; s < slabs_.size(); ++s) {
-            std::set<uint64_t>& list = slabs_[s].free[k];
-            if (list.empty()) {
+void Store::note_use(Entry& e, uint64_t present, bool fresh) {
+    if (!fresh && e.last_present == present) {
+        return;
+    }
+    uint64_t pow2 = kPageBytes;
+    while (pow2 < e.size) {
+        pow2 <<= 1;
+    }
+    ++stats_.distinct;
+    stats_.distinct_bytes += e.size;
+    stats_.distinct_pow2_bytes += pow2;
+    e.last_present = present;
+}
+
+void Store::note_layout(std::span<const uint32_t> key) {
+    // build_key: [total lo, total hi, header count, header..., per copy: buffer, offset lo, offset hi,
+    // word_len, word_offset].
+    if (key.size() < 3 || key.size() < 3u + key[2] || (key.size() - 3u - key[2]) % 5u != 0) {
+        return;
+    }
+    const size_t first = 3u + key[2];
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < key.size(); ++i) {
+        const bool source = i >= first && (i - first) % 5u < 3u;
+        h = (h ^ (source ? 0u : key[i])) * 0x100000001b3ull;
+    }
+    auto [it, fresh] = layouts_.try_emplace(h);
+    if (!fresh && it->second.size() == key.size()) {
+        uint64_t changed = 0;
+        for (size_t c = first; c < key.size(); c += 5) {
+            const uint64_t bytes = uint64_t{key[c + 3]} * 4u;
+            stats_.layout_bytes += bytes;
+            ++stats_.layout_copies;
+            if (key[c] != it->second[c]) {
+                ++stats_.layout_copies_buffer;
+            } else if (key[c + 1] != it->second[c + 1] || key[c + 2] != it->second[c + 2]) {
+                ++stats_.layout_copies_offset;
+            } else {
                 continue;
             }
-            const uint64_t at = *list.begin();
-            list.erase(list.begin());
-            for (uint32_t j = k; j > order; --j) {
-                slabs_[s].free[j - 1].insert(at + (kPageBytes << (j - 1)));  // upper half stays free
-            }
-            *slab = s;
-            *offset = at;
-            return true;
+            ++changed;
+            stats_.layout_changed_bytes += bytes;
         }
+        ++stats_.layout_matches;
+        stats_.layout_one_copy += changed == 1 ? 1u : 0u;
+    } else if (fresh && layouts_.size() > 4u * max_entries_) {
+        layouts_.clear();
+        layouts_.try_emplace(h);
+        it = layouts_.find(h);
     }
-    return false;
+    it->second.assign(key.begin(), key.end());
 }
 
-void Store::free_block(uint32_t slab, uint64_t offset, uint32_t order) {
-    Slab& s = slabs_[slab];
-    while (order < max_order_) {
-        const uint64_t buddy = offset ^ (kPageBytes << order);
-        if (s.free[order].erase(buddy) == 0) {
-            break;
+bool Store::alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset) {
+    // Best fit: the smallest free range that holds `bytes` (lowest slab and offset on ties).
+    uint32_t best_slab = 0;
+    uint64_t best_off = 0;
+    uint64_t best_bytes = 0;
+    for (uint32_t s = 0; s < slabs_.size(); ++s) {
+        for (const auto& [off, n] : slabs_[s].free) {
+            if (n >= bytes && (best_bytes == 0 || n < best_bytes)) {
+                best_slab = s;
+                best_off = off;
+                best_bytes = n;
+            }
         }
-        offset = std::min(offset, buddy);
-        ++order;
     }
-    s.free[order].insert(offset);
+    if (best_bytes == 0) {
+        return false;
+    }
+    std::map<uint64_t, uint64_t>& free = slabs_[best_slab].free;
+    free.erase(best_off);
+    if (best_bytes > bytes) {
+        free.emplace(best_off + bytes, best_bytes - bytes);
+    }
+    *slab = best_slab;
+    *offset = best_off;
+    return true;
+}
+
+void Store::free_range(uint32_t slab, uint64_t offset, uint64_t bytes) {
+    std::map<uint64_t, uint64_t>& free = slabs_[slab].free;
+    auto next = free.lower_bound(offset);
+    if (next != free.begin()) {
+        const auto prev = std::prev(next);
+        if (prev->first + prev->second == offset) {
+            offset = prev->first;
+            bytes += prev->second;
+            free.erase(prev);
+        }
+    }
+    if (next != free.end() && offset + bytes == next->first) {
+        bytes += next->second;
+        free.erase(next);
+    }
+    free.emplace(offset, bytes);
 }
 
 void Store::evict(uint32_t idx) {
@@ -114,8 +193,13 @@ void Store::evict(uint32_t idx) {
             break;
         }
     }
+    if (evicted_.size() >= 4u * max_entries_) {
+        evicted_.clear();
+    }
+    evicted_.insert(e.hash);
     lru_.erase(e.lru);
-    free_block(e.slab, e.offset, e.order);
+    free_range(e.slab, e.offset, e.alloc);
+    stats_.live_bytes -= e.alloc;
     e.live = false;
     e.key.clear();
     free_entries_.push_back(idx);
@@ -123,8 +207,21 @@ void Store::evict(uint32_t idx) {
     --stats_.entries;
 }
 
-bool Store::place(std::span<const uint32_t> key, uint64_t bytes, const std::function<uint32_t()>& new_slab,
-                  Placement* out) {
+bool Store::evict_until_fits(uint64_t bytes, uint64_t before, uint32_t* slab, uint64_t* offset) {
+    while (!lru_.empty() && entries_[lru_.back()].last_present < before) {
+        evict(lru_.back());
+        if (alloc_range(bytes, slab, offset)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t present,
+                  const std::function<uint32_t()>& new_slab, Placement* out) {
+    if (max_slabs_ == kAutoSlabs) {
+        max_slabs_ = static_cast<uint32_t>((uint64_t{store_mb()} << 20) / slab_bytes_);
+    }
     if (bytes == 0 || bytes > slab_bytes_ || max_slabs_ == 0 || max_entries_ == 0) {
         ++stats_.refused;
         return false;
@@ -135,32 +232,34 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, const std::func
         Entry& e = entries_[it->second];
         if (e.key.size() == key.size() && std::equal(key.begin(), key.end(), e.key.begin())) {
             lru_.splice(lru_.begin(), lru_, e.lru);
+            note_use(e, present);
             *out = Placement{slabs_[e.slab].buffer_id, e.offset, e.size, e.gen, true};
             ++stats_.hits;
             return true;
         }
     }
-    const uint32_t order = order_for(bytes);
+    const uint64_t alloc = (bytes + kSliceAlign - 1) / kSliceAlign * kSliceAlign;
+    // Entries used in this present or the previous one are the working set: stale ones go first,
+    // then the cap grows, then the previous present's; the current present's stay.
+    const uint64_t prev = present == 0 ? 0 : present - 1;
     uint32_t slab = 0;
     uint64_t offset = 0;
-    while (!alloc_block(order, &slab, &offset)) {
-        if (slabs_.size() < max_slabs_) {
-            const uint32_t id = new_slab();
-            if (id != 0) {
-                Slab s;
-                s.buffer_id = id;
-                s.free.resize(max_order_ + 1);
-                s.free[max_order_].insert(0);
-                slabs_.push_back(std::move(s));
-                ++stats_.slabs;
-                continue;
-            }
+    bool placed = alloc_range(alloc, &slab, &offset) || evict_until_fits(alloc, prev, &slab, &offset);
+    while (!placed && slabs_.size() < max_slabs_) {
+        const uint32_t id = new_slab();
+        if (id == 0) {
+            break;
         }
-        if (lru_.empty()) {
-            ++stats_.refused;
-            return false;
-        }
-        evict(lru_.back());
+        Slab s;
+        s.buffer_id = id;
+        s.free.emplace(0, slab_bytes_);
+        slabs_.push_back(std::move(s));
+        ++stats_.slabs;
+        placed = alloc_range(alloc, &slab, &offset);
+    }
+    if (!placed && !evict_until_fits(alloc, present, &slab, &offset)) {
+        ++stats_.refused;
+        return false;
     }
     while (stats_.entries >= max_entries_ && !lru_.empty()) {
         evict(lru_.back());
@@ -178,15 +277,21 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, const std::func
     e.hash = h;
     e.slab = slab;
     e.offset = offset;
-    e.order = order;
+    e.alloc = alloc;
     e.size = bytes;
     e.gen = next_gen_++;
+    note_use(e, present, /*fresh=*/true);
     e.live = true;
     lru_.push_front(idx);
     e.lru = lru_.begin();
     by_hash_.emplace(h, idx);
+    note_layout(key);
+    if (evicted_.erase(h) != 0) {
+        ++stats_.reinserts;
+    }
     ++stats_.inserts;
     ++stats_.entries;
+    stats_.live_bytes += alloc;
     *out = Placement{slabs_[slab].buffer_id, offset, bytes, e.gen, false};
     return true;
 }
@@ -593,6 +698,7 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
 
 bool SubmitState::skip(const Segment& seg, const Segments& all) {
     ++stats_.segments;
+    stats_.copies += seg.copies;
     const auto slab = built_.find(seg.place.buffer_id);
     const Built* b = nullptr;
     if (slab != built_.end()) {
@@ -666,20 +772,34 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
     auto per = [&](uint64_t now, uint64_t before) { return static_cast<double>(now - before) / n; };
     const SubmitStats& s = stats_;
     const SubmitStats& p = prev_;
-    char buf[640];
+    const StoreStats& q = prev_store_;
+    constexpr double kMb = 1024.0 * 1024.0;
+    char buf[1280];
     std::snprintf(
         buf, sizeof(buf),
-        "[ro_pack_reuse] presents=%llu per_present: segments=%.0f skipped=%.0f (same_present=%.0f prev_present=%.0f) "
-        "skipped_copies=%.0f skipped_copy_mb=%.1f skipped_stream_kb=%.0f miss_unbuilt=%.0f miss_source=%.0f "
-        "miss_slice=%.0f store: hits=%.0f inserts=%.0f evictions=%.0f refused=%.0f slabs=%llu entries=%llu",
-        static_cast<unsigned long long>(presents - prev_presents_), per(s.segments, p.segments), per(s.skipped, p.skipped),
-        per(s.skipped_same_present, p.skipped_same_present), per(s.skipped_prev_present, p.skipped_prev_present),
-        per(s.skipped_copies, p.skipped_copies), per(s.skipped_copy_bytes, p.skipped_copy_bytes) / (1024.0 * 1024.0),
+        "[ro_pack_reuse] presents=%llu per_present: segments=%.0f copies=%.0f skipped=%.0f (same_present=%.0f "
+        "prev_present=%.0f older=%.0f) skipped_copies=%.0f skipped_copy_mb=%.1f skipped_stream_kb=%.0f "
+        "miss_unbuilt=%.0f miss_source=%.0f miss_slice=%.0f store: hits=%.0f inserts=%.0f reinserts=%.0f "
+        "evictions=%.0f refused=%.0f distinct=%.0f distinct_mb=%.1f distinct_pow2_mb=%.1f slabs=%llu store_mb=%llu "
+        "live_mb=%.1f entries=%llu new_layout_match=%.0f (copies=%.0f buffer=%.0f offset=%.0f one_copy=%.0f "
+        "mb=%.1f changed_mb=%.1f)",
+        static_cast<unsigned long long>(presents - prev_presents_), per(s.segments, p.segments), per(s.copies, p.copies),
+        per(s.skipped, p.skipped), per(s.skipped_same_present, p.skipped_same_present),
+        per(s.skipped_prev_present, p.skipped_prev_present),
+        per(s.skipped - s.skipped_same_present - s.skipped_prev_present,
+            p.skipped - p.skipped_same_present - p.skipped_prev_present),
+        per(s.skipped_copies, p.skipped_copies), per(s.skipped_copy_bytes, p.skipped_copy_bytes) / kMb,
         per(s.skipped_stream_bytes, p.skipped_stream_bytes) / 1024.0, per(s.miss_unbuilt, p.miss_unbuilt),
-        per(s.miss_source, p.miss_source), per(s.miss_slice, p.miss_slice), per(store.hits, prev_store_.hits),
-        per(store.inserts, prev_store_.inserts), per(store.evictions, prev_store_.evictions),
-        per(store.refused, prev_store_.refused), static_cast<unsigned long long>(store.slabs),
-        static_cast<unsigned long long>(store.entries));
+        per(s.miss_source, p.miss_source), per(s.miss_slice, p.miss_slice), per(store.hits, q.hits),
+        per(store.inserts, q.inserts), per(store.reinserts, q.reinserts), per(store.evictions, q.evictions),
+        per(store.refused, q.refused), per(store.distinct, q.distinct), per(store.distinct_bytes, q.distinct_bytes) / kMb,
+        per(store.distinct_pow2_bytes, q.distinct_pow2_bytes) / kMb, static_cast<unsigned long long>(store.slabs),
+        static_cast<unsigned long long>((store.slabs * kSlabBytes) >> 20),
+        static_cast<double>(store.live_bytes) / kMb, static_cast<unsigned long long>(store.entries),
+        per(store.layout_matches, q.layout_matches), per(store.layout_copies, q.layout_copies),
+        per(store.layout_copies_buffer, q.layout_copies_buffer), per(store.layout_copies_offset, q.layout_copies_offset),
+        per(store.layout_one_copy, q.layout_one_copy), per(store.layout_bytes, q.layout_bytes) / kMb,
+        per(store.layout_changed_bytes, q.layout_changed_bytes) / kMb);
     prev_presents_ = presents;
     prev_ = stats_;
     prev_store_ = store;
