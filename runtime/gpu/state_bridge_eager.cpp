@@ -19,6 +19,10 @@ void StateBridgeDevice::emit_eager_pipeline(GraphicsPipelineState& s,
         eager_pso::note_skipped();
         return;
     }
+    // At the cap nothing is resolved: the pipeline stays unknown to the cache, the first draw creates it.
+    if (!eager_pso::try_reserve()) {
+        return;
+    }
     const pso::PipelineVariantState variant = eager_pso::predicted_variant(s.pso_.translation());
     prewarm_sync_.store(true, std::memory_order_release);
     pso::GraphicsPipelineKey key{};
@@ -26,11 +30,13 @@ void StateBridgeDevice::emit_eager_pipeline(GraphicsPipelineState& s,
         std::lock_guard prewarm_lock(prewarm_mutex_);
         const pso::PipelineResolution r = s.pso_.resolve(*pipeline_cache_, variant);
         if (!r.usable()) {
+            eager_pso::release();
             eager_pso::note_skipped();
             return;
         }
-        s.eager_.set(r.pipeline_id, r.key);
+        s.eager_.set(r.pipeline_id, r.key, r.created);
         if (!r.created) {
+            eager_pso::release();
             eager_pso::note_shared();
             return;
         }
@@ -58,17 +64,22 @@ void StateBridgeDevice::emit_eager_pipeline(ComputePipelineState& s,
         eager_pso::note_skipped();
         return;
     }
+    if (!eager_pso::try_reserve()) {
+        return;
+    }
     prewarm_sync_.store(true, std::memory_order_release);
     {
         std::lock_guard prewarm_lock(prewarm_mutex_);
-        s.eager_.set(s.pipeline_id_, nullptr);
         {
             std::lock_guard lock(objects_mutex_);
             if (!emitted_compute_.insert(s.pipeline_id_).second) {
+                s.eager_.set(s.pipeline_id_, nullptr, false);
+                eager_pso::release();
                 eager_pso::note_shared();
                 return;
             }
         }
+        s.eager_.set(s.pipeline_id_, nullptr, true);
         CommandEncoder enc;
         GpuCreateComputePipeline2Payload payload{};
         payload.id = s.pipeline_id_;

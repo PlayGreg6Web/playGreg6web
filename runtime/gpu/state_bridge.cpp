@@ -5402,8 +5402,15 @@ void CommandListBridge::drain_events() {
                 device_.note_pipeline_reached(e.pipeline_id, graphics_pso_->layout_, &rebuild_key)) {
                 key = &rebuild_key;
             }
+            const bool eager_rerequest = key == nullptr && graphics_pso_ != nullptr &&
+                                         graphics_pso_->eager_.key() != nullptr &&
+                                         graphics_pso_->eager_.claim_rerequest(e.pipeline_id);
             if (graphics_pso_ != nullptr && graphics_pso_->eager_.first_use()) {
                 eager_pso::note_graphics_first_use(graphics_pso_->eager_, e.pipeline_id, key);
+            }
+            if (eager_rerequest) {  // sent eagerly before a device recovery, not drawn yet: send it again
+                key = graphics_pso_->eager_.key();
+                eager_pso::note_rerequested();
             }
             if (key != nullptr && graphics_pso_ != nullptr) {
                 GpuCreateRenderPipeline2Payload payload{};
@@ -8773,10 +8780,15 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         return nullptr;
     }
     // A pipeline the prewarm built (with another layout than this state's: created again) or a new one.
-    const bool create = device_.claim_compute_creation(state->pipeline_id_) ||
-                        device_.note_pipeline_reached(state->pipeline_id_, state->layout_);
+    bool create = device_.claim_compute_creation(state->pipeline_id_) ||
+                  device_.note_pipeline_reached(state->pipeline_id_, state->layout_);
+    const bool eager_rerequest = !create && state->eager_.claim_rerequest(state->pipeline_id_);
     if (state->eager_.first_use()) {
         eager_pso::note_compute_first_use(!create);
+    }
+    if (eager_rerequest) {  // sent eagerly before a device recovery, not dispatched yet: send it again
+        create = true;
+        eager_pso::note_rerequested();
     }
     if (create) {
         GpuCreateComputePipeline2Payload payload{};

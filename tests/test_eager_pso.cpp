@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -340,6 +341,137 @@ void test_predicted_variant_and_key_diff() {
     CHECK(eager::key_diff(a, b) == eager::MissBits::Other);
 }
 
+// At most max_outstanding requests wait for their first draw: the next PSO sends nothing (dropped) and its
+// first draw creates the pipeline lazily; a first use frees a slot for the next PSO.
+void test_graphics_cap_drops_and_frees() {
+    eager::reset_stats();
+    eager::configure({true, nullptr, 1});
+    Scene scene;
+    pso::D3D12GraphicsPsoDesc other = scene.graphics_desc;
+    other.RTVFormats[0] = pso::DxgiFormat::R8G8B8A8_UNORM;
+    auto a = scene.device.create_graphics_pipeline_state(scene.graphics_desc, &scene.root_signature);
+    auto b = scene.device.create_graphics_pipeline_state(other, &scene.root_signature);
+    gpu::CommandEncoder submitted;
+    scene.device.emit_eager_pipeline(*a, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    scene.device.emit_eager_pipeline(*b, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    CHECK(count_op(submitted, GpuOpcode::CreateRenderPipeline2) == 1);
+    eager::Stats s = eager::stats();
+    CHECK(s.emitted_graphics == 1 && s.dropped == 1 && s.outstanding == 1);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.draw(list, a.get(), 12);
+    list.Close();
+    CHECK(count_op(enc, GpuOpcode::CreateRenderPipeline2) == 0);
+    CHECK(eager::stats().outstanding == 0);
+    auto c = scene.device.create_graphics_pipeline_state(other, &scene.root_signature);
+    scene.device.emit_eager_pipeline(*c, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    CHECK(count_op(submitted, GpuOpcode::CreateRenderPipeline2) == 2);
+    s = eager::stats();
+    CHECK(s.emitted_graphics == 2 && s.dropped == 1 && s.outstanding == 1);
+    c.reset();  // destroyed before its first draw: the slot is free again
+    CHECK(eager::stats().outstanding == 0);
+    eager::configure({false, nullptr});
+}
+
+// A dropped PSO compiles lazily: its first draw emits the creation packet and is not counted as a use.
+void test_graphics_dropped_compiles_lazily() {
+    eager::reset_stats();
+    eager::configure({true, nullptr, 0});
+    Scene scene;
+    auto state = scene.device.create_graphics_pipeline_state(scene.graphics_desc, &scene.root_signature);
+    gpu::CommandEncoder submitted;
+    scene.device.emit_eager_pipeline(*state, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    CHECK(submitted.size() == 0);
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.draw(list, state.get(), 12);
+    list.Close();
+    CHECK(count_op(enc, GpuOpcode::CreateRenderPipeline2) == 1);
+    const eager::Stats s = eager::stats();
+    CHECK(s.dropped == 1 && s.first_uses == 0 && s.emitted_graphics == 0);
+    eager::configure({false, nullptr});
+}
+
+// A device recovery after the eager request: the first draw sends the creation packet again (once), the
+// first draw of a PSO already drawn before the recovery does not.
+void test_graphics_rerequest_after_recovery() {
+    eager::reset_stats();
+    Scene scene;
+    pso::D3D12GraphicsPsoDesc other = scene.graphics_desc;
+    other.RTVFormats[0] = pso::DxgiFormat::R8G8B8A8_UNORM;
+    auto drawn = scene.device.create_graphics_pipeline_state(other, &scene.root_signature);
+    auto state = scene.device.create_graphics_pipeline_state(scene.graphics_desc, &scene.root_signature);
+    gpu::CommandEncoder submitted;
+    scene.device.emit_eager_pipeline(*drawn, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    scene.device.emit_eager_pipeline(*state, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    GpuCreateRenderPipeline2Payload created{};
+    CHECK(first_payload(submitted, GpuOpcode::CreateRenderPipeline2, &created));
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        list.SetPipelineState(drawn.get());
+        list.Close();
+    }
+    std::vector<std::string> lines;
+    eager::configure({true, [&](const std::string& l) { lines.push_back(l); }});
+    eager::note_device_recovered();
+    CHECK(!lines.empty() && lines.back().find("recoveries=") != std::string::npos);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.draw(list, state.get(), 12);
+    scene.draw(list, state.get(), 12);
+    list.Close();
+    CHECK(count_op(enc, GpuOpcode::CreateRenderPipeline2) == 1);
+    GpuCreateRenderPipeline2Payload again{};
+    CHECK(first_payload(enc, GpuOpcode::CreateRenderPipeline2, &again));
+    GpuSetPipelinePayload set{};
+    CHECK(first_payload(enc, GpuOpcode::SetPipeline, &set));
+    CHECK(again.id == set.pipeline_id && again.id != created.id);  // the eager id of `state`, not of `drawn`
+    const eager::Stats s = eager::stats();
+    CHECK(s.rerequested == 1 && s.hit >= 1 && s.recoveries >= 1);
+    eager::configure({false, nullptr});
+}
+
+// Compute: the first dispatch after a recovery sends CreateComputePipeline2 again.
+void test_compute_rerequest_after_recovery() {
+    eager::reset_stats();
+    Scene scene;
+    pso::D3D12ComputePsoDesc desc{};
+    desc.root_signature_id = 1;
+    desc.cs = Scene::kCsId;
+    auto state = scene.device.create_compute_pipeline_state(desc, &scene.root_signature);
+    gpu::CommandEncoder submitted;
+    scene.device.emit_eager_pipeline(*state, [&](gpu::CommandEncoder& e) { submit_into(&submitted, e); });
+    eager::note_device_recovered();
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    d3d::DescriptorHeap* visible[] = {scene.uav_heap};
+    CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootSignature(&scene.root_signature) == d3d::Status::Ok);
+    list.SetComputePipelineState(state.get());
+    CHECK(list.SetComputeRootDescriptorTable(0, scene.uav_heap->gpu_handle(0)) == d3d::Status::Ok);
+    list.Dispatch(1, 1, 1);
+    list.Dispatch(1, 1, 1);
+    list.Close();
+    CHECK(count_op(enc, GpuOpcode::CreateComputePipeline2) == 1);
+    const eager::Stats s = eager::stats();
+    CHECK(s.rerequested == 1 && s.hit == 1);
+}
+
+// Window lines carry the counts since the previous line.
+void test_window_line_deltas() {
+    eager::reset_stats();
+    eager::note_emitted(false);
+    eager::note_emitted(true);
+    CHECK(eager::window_line(10000) ==
+          "[eager_pso] window ms=10000 sent=2 dropped=0 hit=0 miss=0 outstanding=0");
+    eager::note_compute_first_use(false);
+    CHECK(eager::window_line(10000) ==
+          "[eager_pso] window ms=10000 sent=0 dropped=0 hit=0 miss=1 outstanding=0");
+}
+
 }  // namespace
 
 int main() {
@@ -349,6 +481,11 @@ int main() {
     test_graphics_unknown_shader_skipped();
     test_compute_eager_then_hit();
     test_predicted_variant_and_key_diff();
+    test_graphics_cap_drops_and_frees();
+    test_graphics_dropped_compiles_lazily();
+    test_graphics_rerequest_after_recovery();
+    test_compute_rerequest_after_recovery();
+    test_window_line_deltas();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_eager_pso: %d failure(s)\n", g_failures);
         return 1;
