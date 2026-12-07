@@ -2136,8 +2136,8 @@ void test_copies_and_barriers() {
     src.Type = 1;
     src.PlacedFootprint = {512, {28, 16, 4, 1, 256}};
     fx.vcall(list, Slot2::CopyTextureRegion, {I(put(dst)), I(0), I(0), I(0), I(put(src)), I(0)});
-    // GPU -> GPU copy: no packet, diagnosed.
-    fx.vcall(list, Slot2::CopyBufferRegion, {I(gpu_buf), I(0), I(gpu_buf), I(0), I(8)});
+    // Unaligned GPU -> GPU copy: cannot use 4-byte GPU compute copy, diagnosed as unsupported.
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(gpu_buf), I(0), I(gpu_buf), I(4), I(6)});
     // Barriers: COPY_DEST -> PIXEL_SHADER_RESOURCE; an unknown resource is diagnosed.
     dg::GuestResourceBarrier barriers[2] = {};
     barriers[0].Type = 0;
@@ -5641,6 +5641,7 @@ void test_texture_cap_reallocates_host_texture() {
     dg::Device* dev = host_device(scene.device);
     gpu::TextureBudget& budget = gpu::texture_budget();
     budget.reset();
+    budget.set_pressure_mip_cap_enabled(true);
     constexpr uint32_t kBc1 = 71, kLayout = 0x102, kW = 512, kH = 512, kMips = 10;
     const uint64_t mem = com::guest_alloc(4u << 20);
     std::vector<uint8_t> texels(2u << 20, 0x5au);
@@ -5746,6 +5747,7 @@ void test_texture_host_realloc_orders_with_other_submissions() {
     dg::Device* dev = host_device(scene.device);
     gpu::TextureBudget& budget = gpu::texture_budget();
     budget.reset();
+    budget.set_pressure_mip_cap_enabled(true);
     constexpr uint32_t kBc1 = 71, kLayout = 0x102, kW = 512, kH = 512, kMips = 10;
     const uint64_t mem = com::guest_alloc(4u << 20);
     std::vector<uint8_t> texels(2u << 20, 0x5au);

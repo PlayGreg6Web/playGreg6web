@@ -140,7 +140,7 @@ impl IrEmitter {
     /// Mask a per-lane compare/carry condition with `exec_mask != 0u` under `Subgroups` so
     /// inactive lanes never set bits in `vcc` or SGPR ballot masks.
     pub(super) fn mask_cond_with_exec(&mut self, cond: Handle<Expression>) -> Handle<Expression> {
-        if !self.subgroups_active() || self.exec_local.is_none() {
+        if self.exec_local.is_none() || (!self.subgroups_active() && self.exec_known_one) {
             return cond;
         }
         if matches!(self.func.expressions[cond], Expression::Literal(Literal::Bool(false))) {
@@ -150,6 +150,25 @@ impl IrEmitter {
         let zero = self.lit_u32(0);
         let active = self.emit_bin(BinaryOperator::NotEqual, exec_u, zero);
         self.emit_bin(BinaryOperator::LogicalAnd, cond, active)
+    }
+
+    /// Wave-uniform `exec != 0` check under `WaveEmulMode::Subgroups`.
+    ///
+    /// Uses [`Self::read_exec_pair`] (`subgroupBallot(exec_mask != 0u)`) so `s_cbranch_execz` /
+    /// `s_cbranch_execnz` branches uniformly across the whole wave instead of diverging per lane
+    /// and desynchronizing scalar registers (`SOP*` / `SMEM`).
+    pub(super) fn load_exec_nonzero_subgroups(&mut self) -> Handle<Expression> {
+        if self.exec_local.is_none() {
+            return self.lit_bool(true);
+        }
+        let (lo, hi) = self.read_exec_pair();
+        let combined = if self.is_wave32 {
+            lo
+        } else {
+            self.emit_bin(BinaryOperator::InclusiveOr, lo, hi)
+        };
+        let zero = self.lit_u32(0);
+        self.emit_bin(BinaryOperator::NotEqual, combined, zero)
     }
 
     /// Wave-uniform `vcc != 0` check under `Subgroups` when `vcc` is stored as a per-lane `bool`.

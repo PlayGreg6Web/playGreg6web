@@ -795,6 +795,8 @@
       this._directSharedWriteBufferCalls = 0;
       this._sharedWriteBufferFallbackCount = 0;
       this._sharedWriteBufferQueue = null;
+      this._cachedWriteSrcBuf = null;
+      this._cachedWriteSrcBytes = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -2198,6 +2200,101 @@
     }
 
     /**
+     * Zero-alloc range fast-path for `WriteBuffer` packets when `queue.writeBuffer` accepts
+     * the standard 5-argument WebGPU signature `(buffer, bufferOffset, data, dataOffset, size)`.
+     */
+    writeBufferRange(host, buffer, dstOffset, srcBuffer, srcByteOffset, dataLen) {
+      if (dataLen <= 0 || !buffer || buffer.destroyed === true) return;
+      if (
+        host && host.stagingPool && !host.stagingPool._destroyed && !host.stagingPool._deviceLost &&
+        typeof host.stagingPool.stageBufferUpload === 'function' && (dstOffset & 3) === 0
+      ) {
+        this.writeBuffer(host, buffer, dstOffset, new Uint8Array(srcBuffer, srcByteOffset, dataLen));
+        return;
+      }
+      const queue =
+        (host && host.device && host.device.queue) ||
+        (host && host.queue) ||
+        (this.device && this.device.queue) ||
+        null;
+      if (!queue || typeof queue.writeBuffer !== 'function') return;
+      const supportsRange =
+        (typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) ||
+        queue._supportsWriteBufferRange === true ||
+        queue.writeBuffer.length >= 5;
+      if (!supportsRange) {
+        this.writeBuffer(host, buffer, dstOffset, new Uint8Array(srcBuffer, srcByteOffset, dataLen));
+        return;
+      }
+      if (this._cachedWriteSrcBuf !== srcBuffer || this._cachedWriteSrcBytes === null) {
+        this._cachedWriteSrcBuf = srcBuffer;
+        this._cachedWriteSrcBytes = new Uint8Array(srcBuffer);
+      }
+      const srcBytes = this._cachedWriteSrcBytes;
+      const isShared = typeof SharedArrayBuffer !== 'undefined' && srcBuffer instanceof SharedArrayBuffer;
+      const chunkMax = this._maxDirectWriteChunkBytes;
+      if (dataLen > chunkMax) {
+        for (let off = 0; off < dataLen; off += chunkMax) {
+          const rawLen = Math.min(chunkMax, dataLen - off);
+          const rem = rawLen & 3;
+          const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
+          if (!isShared && rem === 0) {
+            queue.writeBuffer(buffer, dstOffset + off, srcBytes, srcByteOffset + off, rawLen);
+          } else {
+            const scratch = this.acquireDirectWriteScratch(alignedLen);
+            if (rawLen <= 256) {
+              const base = srcByteOffset + off;
+              for (let i = 0; i < rawLen; i += 1) scratch[i] = srcBytes[base + i];
+            } else {
+              scratch.set(new Uint8Array(srcBuffer, srcByteOffset + off, rawLen), 0);
+            }
+            for (let i = rawLen; i < alignedLen; i += 1) scratch[i] = 0;
+            queue.writeBuffer(buffer, dstOffset + off, scratch, 0, alignedLen);
+          }
+          this._writeBufferChunkCalls += 1;
+        }
+        this._chunkedWriteBufferUploads += 1;
+        if (host && typeof host._chunkedWriteBufferUploads === 'number') host._chunkedWriteBufferUploads += 1;
+        return;
+      }
+      const rem = dataLen & 3;
+      if (!isShared && rem === 0) {
+        queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
+        this._writeBufferChunkCalls += 1;
+        return;
+      }
+      if (isShared && rem === 0) {
+        if (queue !== this._sharedWriteBufferQueue) {
+          this._sharedWriteBufferQueue = queue;
+          this._sharedWriteBufferSupported = null;
+        }
+        if (this._sharedWriteBufferSupported !== false) {
+          try {
+            queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
+            this._sharedWriteBufferSupported = true;
+            this._directSharedWriteBufferCalls += 1;
+            this._writeBufferChunkCalls += 1;
+            return;
+          } catch (error) {
+            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) throw error;
+            this._sharedWriteBufferSupported = false;
+            this._sharedWriteBufferFallbackCount += 1;
+          }
+        }
+      }
+      const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
+      const scratch = this.acquireDirectWriteScratch(alignedLen);
+      if (dataLen <= 256) {
+        for (let i = 0; i < dataLen; i += 1) scratch[i] = srcBytes[srcByteOffset + i];
+      } else {
+        scratch.set(new Uint8Array(srcBuffer, srcByteOffset, dataLen), 0);
+      }
+      for (let i = dataLen; i < alignedLen; i += 1) scratch[i] = 0;
+      queue.writeBuffer(buffer, dstOffset, scratch, 0, alignedLen);
+      this._writeBufferChunkCalls += 1;
+    }
+
+    /**
      * Upload `data` into `texture` via `host.stagingPool` when available, falling back cleanly
      * to block-aligned `<= 2 MiB` row-chunked `queue.writeTexture` with zero per-packet
      * descriptor allocations.
@@ -3455,6 +3552,8 @@
       this._stageOutScratch.buffer = null;
       this._wtDstScratch.texture = null;
       this._sharedWriteBufferQueue = null;
+      this._cachedWriteSrcBuf = null;
+      this._cachedWriteSrcBytes = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;

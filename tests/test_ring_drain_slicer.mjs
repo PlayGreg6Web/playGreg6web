@@ -121,8 +121,8 @@ test('a cmdBuffer message first drains the rest of the ring unsliced (ring bytes
 });
 
 test('resolveSliceMs / needsRingOrder', () => {
-  assert.equal(resolveSliceMs(undefined), 6);
-  assert.equal(resolveSliceMs(null), 6);
+  assert.equal(resolveSliceMs(undefined), 12);
+  assert.equal(resolveSliceMs(null), 12);
   assert.equal(resolveSliceMs(0), 0);
   assert.equal(resolveSliceMs('0'), 0);
   assert.equal(resolveSliceMs(false), 0);

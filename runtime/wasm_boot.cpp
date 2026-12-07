@@ -1450,6 +1450,9 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
             boot_options_bytes = out;
             return true;
         });
+    if (cfg.present_pacing_override >= 0) {
+        program_boot.config.present_pacing = cfg.present_pacing_override != 0;
+    }
     (void)try_load_bcpack_tables(
         cfg, std::string_view(reinterpret_cast<const char*>(boot_options_bytes.data()),
                               boot_options_bytes.size()));
@@ -1598,6 +1601,15 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     (void)try_load_bcpack_tables(
         cfg, std::string_view(reinterpret_cast<const char*>(boot_options_bytes.data()),
                               boot_options_bytes.size()));
+    if (!boot_options_bytes.empty()) {
+        (void)guest::apply_boot_options_json(
+            std::string_view(reinterpret_cast<const char*>(boot_options_bytes.data()),
+                             boot_options_bytes.size()),
+            boot_cfg);
+    }
+    if (cfg.present_pacing_override >= 0) {
+        boot_cfg.present_pacing = cfg.present_pacing_override != 0;
+    }
     os::win32::reset_relaunch_request();
 #ifdef __EMSCRIPTEN__
     ensure_browser_save_dir();

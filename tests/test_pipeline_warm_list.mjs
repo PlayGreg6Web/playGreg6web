@@ -1,15 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const {
   KIND_RENDER,
   KIND_COMPUTE,
   KIND_MODULE,
   KIND_BGL,
   KIND_LAYOUT,
+  hashDescriptor,
   encodeWarmList,
+  encodeWarmListAsync,
   decodeWarmList,
   canonicalJson,
   PipelineWarmList,
@@ -73,9 +80,14 @@ function makeDevice() {
 
 function makeClock() {
   let now = 0;
+  let fires = 0;
   const timers = [];
   return {
     now: () => now,
+    activeCount: () => timers.length,
+    get fires() {
+      return fires;
+    },
     setTimeout(fn, ms) {
       const t = { at: now + ms, fn };
       timers.push(t);
@@ -93,6 +105,7 @@ function makeClock() {
         if (timers.length === 0 || timers[0].at > end) break;
         const t = timers.shift();
         now = Math.max(now, t.at);
+        fires += 1;
         t.fn();
       }
       now = end;
@@ -220,4 +233,223 @@ test('unreached loaded entries age and drop out; opt-out leaves the device untou
   const off = new PipelineWarmList({ enabled: false, store: null, logger: null });
   assert.equal(off.instrumentDevice(gpu.device), false);
   assert.equal(Object.prototype.hasOwnProperty.call(gpu.device, 'createShaderModule'), false);
+});
+
+test('hashDescriptor is order-independent, type-distinct, and hot create paths never invoke JSON.stringify', () => {
+  // Order independence, label dropping, undefined/null equivalence, -0 normalization, non-finite -> null.
+  const h1 = hashDescriptor('0', { b: 1, a: [undefined, 'x', -0, NaN], label: 'first', skip: undefined }, null);
+  const h2 = hashDescriptor('0', { a: [null, 'x', 0, Infinity], b: 1, label: 'second' }, null);
+  assert.equal(h1, h2);
+  assert.match(h1, /^[0-9a-f]{16}$/);
+
+  // Key-value swaps and primitive types produce distinct hashes.
+  assert.notEqual(hashDescriptor('0', { a: 1, b: 2 }, null), hashDescriptor('0', { a: 2, b: 1 }, null));
+  assert.notEqual(hashDescriptor('0', 0, null), hashDescriptor('0', '0', null));
+  assert.notEqual(hashDescriptor('0', false, null), hashDescriptor('0', null, null));
+  assert.notEqual(hashDescriptor('0', [], null), hashDescriptor('0', {}, null));
+  assert.throws(() => hashDescriptor('0', { m: new Map() }, null), /unrecordable/);
+
+  // Verify zero JSON.stringify calls on hot shader/BGL/layout/pipeline create paths (first-time AND hits).
+  const gpu = makeDevice();
+  const clock = makeClock();
+  const warm = new PipelineWarmList({ store: null, logger: null, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+  warm.instrumentDevice(gpu.device);
+
+  const origStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = function spyStringify(...args) {
+    stringifyCalls += 1;
+    return origStringify.apply(this, args);
+  };
+  let bglDesc;
+  let pipeDesc;
+  try {
+    const vs = gpu.device.createShaderModule({ code: '@vertex fn main() {}' });
+    const fs = gpu.device.createShaderModule({ code: '@fragment fn main() {}' });
+    bglDesc = { entries: [{ binding: 0, visibility: 4, buffer: { type: 'storage' } }] };
+    const bgl = gpu.device.createBindGroupLayout(bglDesc);
+    const layout = gpu.device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+    pipeDesc = {
+      layout,
+      vertex: { module: vs, entryPoint: 'main' },
+      fragment: { module: fs, entryPoint: 'main', targets: [{ format: 'rgba8unorm' }] },
+      primitive: { topology: 'triangle-list' },
+    };
+    gpu.device.createRenderPipelineAsync(pipeDesc);
+    // Repeat create (cache hit on BGL, layout, and pipeline) also does zero JSON.stringify.
+    const bgl2 = gpu.device.createBindGroupLayout({ entries: [{ binding: 0, visibility: 4, buffer: { type: 'storage' } }] });
+    const layout2 = gpu.device.createPipelineLayout({ bindGroupLayouts: [bgl2] });
+    gpu.device.createRenderPipelineAsync({ ...pipeDesc, layout: layout2 });
+    assert.equal(stringifyCalls, 0, 'hot GPU create paths must not call JSON.stringify');
+  } finally {
+    JSON.stringify = origStringify;
+  }
+
+  // Mutating caller descriptors after create must not corrupt the deferred warm-list snapshot.
+  bglDesc.entries[0].binding = 99;
+  pipeDesc.primitive.topology = 'point-list';
+  const built = warm.buildWarmList();
+  assert.equal(built.pipelines, 1);
+  const bglEntry = built.entries.find((e) => e.kind === KIND_BGL);
+  const pipeEntry = built.entries.find((e) => e.kind === KIND_RENDER);
+  assert.match(bglEntry.detail, /"binding":0/);
+  assert.match(pipeEntry.detail, /"topology":"triangle-list"/);
+  gpu.release();
+  warm.destroy();
+});
+
+test('no 50 ms idle poll loop: zero timers when idle or sinkless, single save timer when dirty with store', async () => {
+  // 1. Empty store, no dirty recordings -> zero timers across 2 minutes of idle time.
+  const clock1 = makeClock();
+  const gpu1 = makeDevice();
+  let savedPayloads = [];
+  const warm1 = new PipelineWarmList({
+    store: { load: async () => null, save: async (_k, b) => savedPayloads.push(b) },
+    logger: null,
+    now: clock1.now,
+    setTimeout: clock1.setTimeout,
+    clearTimeout: clock1.clearTimeout,
+    saveIntervalMs: 60000,
+    compress: false,
+  });
+  warm1.instrumentDevice(gpu1.device);
+  await clock1.advance(120000);
+  assert.equal(clock1.fires, 0, 'zero timer fires while completely idle');
+  assert.equal(clock1.activeCount(), 0, 'zero active timers while idle');
+
+  // 2. Recording dirty pipelines with a store schedules a single save timer (not 50ms polling).
+  createTitlePipelines(gpu1.device);
+  gpu1.release();
+  assert.equal(clock1.activeCount(), 1, 'exactly one save timer scheduled when dirty');
+  await clock1.advance(59000);
+  assert.equal(clock1.fires, 0, 'no 50 ms poll wakeups before saveIntervalMs');
+  assert.equal(savedPayloads.length, 0);
+  await clock1.advance(2000);
+  assert.equal(clock1.fires, 1, 'fires once when saveIntervalMs elapses');
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(warm1.stats.saves, 1);
+  assert.equal(clock1.activeCount(), 0, 'returns to zero active timers after save completes');
+  await clock1.advance(120000);
+  assert.equal(clock1.fires, 1, 'no further timers fire while idle after save');
+  warm1.destroy();
+
+  // 3. No persistence sink (store: null, no exportUrl) -> zero timers even when recording, save() skips encoding.
+  const clock2 = makeClock();
+  const gpu2 = makeDevice();
+  const warm2 = new PipelineWarmList({
+    store: null,
+    logger: null,
+    now: clock2.now,
+    setTimeout: clock2.setTimeout,
+    clearTimeout: clock2.clearTimeout,
+  });
+  warm2.instrumentDevice(gpu2.device);
+  await clock2.advance(1000);
+  createTitlePipelines(gpu2.device);
+  gpu2.release();
+  await clock2.advance(120000);
+  assert.equal(clock2.fires, 0, 'sinkless warm list never arms periodic save/poll timers');
+  assert.equal(clock2.activeCount(), 0);
+  assert.equal(await warm2.save(), 0, 'save() skips encoding when no OPFS/export sink is attached');
+  warm2.destroy();
+});
+
+test('encodeWarmListAsync yields across slices, matches encodeWarmList bit-for-bit, and skips unchanged saves', async () => {
+  const { built, bytes: syncBytes } = recordList();
+  let yields = 0;
+  const asyncBytes = await encodeWarmListAsync(built.entries, {
+    compress: false,
+    sliceBytes: 64,
+    sliceMs: 0,
+    yieldFn: async () => {
+      yields += 1;
+    },
+  });
+  assert.ok(yields >= 2, `expected multiple chunked yields, got ${yields}`);
+  assert.deepEqual(asyncBytes, syncBytes, 'chunked async encode must be bit-identical to sync encode');
+
+  // Mid-encode cancellation returns null cleanly.
+  let cancelYields = 0;
+  const cancelled = await encodeWarmListAsync(built.entries, {
+    compress: false,
+    sliceBytes: 32,
+    sliceMs: 0,
+    yieldFn: async () => {
+      cancelYields += 1;
+    },
+    isCancelled: () => cancelYields >= 1,
+  });
+  assert.equal(cancelled, null);
+
+  // save() uses chunked encoding, persists valid PG6W, and skips re-encoding when unchanged.
+  const clock = makeClock();
+  const gpu = makeDevice();
+  const storeWrites = [];
+  let saveYields = 0;
+  const warm = new PipelineWarmList({
+    store: { load: async () => null, save: async (_k, b) => storeWrites.push(b) },
+    logger: null,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    compress: false,
+    encodeSliceBytes: 1024,
+    yieldFn: async () => {
+      saveYields += 1;
+    },
+  });
+  warm.instrumentDevice(gpu.device);
+  createTitlePipelines(gpu.device, ' '.repeat(1200));
+  gpu.release();
+
+  const firstLen = await warm.save();
+  assert.ok(firstLen > 0);
+  assert.ok(saveYields >= 1, 'chunked save yielded across slices');
+  assert.equal(storeWrites.length, 1);
+  assert.equal(decodeWarmList(storeWrites[0]).ok, true);
+
+  const yieldsAfterFirst = saveYields;
+  const secondLen = await warm.save();
+  assert.equal(secondLen, firstLen);
+  assert.equal(saveYields, yieldsAfterFirst, 'unchanged save skips re-encoding');
+  assert.equal(storeWrites.length, 1, 'unchanged save skips redundant store write');
+  assert.equal(warm.stats.saves, 1);
+  warm.destroy();
+});
+
+test('pipeline_warm_list.js works in classic Web Worker importScripts global scope without lexical collisions', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'web', 'workers', 'pipeline_warm_list.js'), 'utf8');
+  const sandbox = {
+    console,
+    Math,
+    Number,
+    Object,
+    String,
+    Boolean,
+    Array,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    Error,
+    BigInt,
+    Uint8Array,
+    Int32Array,
+    Uint32Array,
+    Float64Array,
+    DataView,
+    TextEncoder,
+    TextDecoder,
+    JSON,
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(src, sandbox);
+  vm.runInContext(src, sandbox); // repeated importScripts must not throw
+  assert.equal(typeof sandbox.PlayGta6PipelineWarmList.hashDescriptor, 'function');
+  assert.equal(typeof sandbox.PlayGta6PipelineWarmList.encodeWarmListAsync, 'function');
+  assert.equal(typeof sandbox.PlayGta6PipelineWarmList.PipelineWarmList, 'function');
 });

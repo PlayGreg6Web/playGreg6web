@@ -27,7 +27,13 @@
       readUint64AsNumber,
       resolveCommandInputSlice,
       scanCommandViewPresents,
+      syncDeviceRecoveryGenerationOnRingAttach,
+      invalidateBglCompatMemoForId,
     } = deps;
+    const maxRingDrainBatches =
+      typeof MAX_ZERO_ALLOC_RING_DRAIN_BATCHES === 'number' && MAX_ZERO_ALLOC_RING_DRAIN_BATCHES > 0
+        ? MAX_ZERO_ALLOC_RING_DRAIN_BATCHES
+        : 256;
 
     TargetProto.dispatchSingleRingPacket = function dispatchSingleRingPacket(processor, view, pktStart, opcode, payloadBytes) {
       const payloadOffset = pktStart + 8;
@@ -35,14 +41,20 @@
       if (processor._deviceRecovering) {
         processor._droppedWhileRecoveringCount += 1;
         if (processor._resourceReplayEnabled && !processor._replayingResources) {
-          processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+          const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
+          if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+            processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+          }
         }
         return true;
       }
       processor._packetCount += 1;
       processor._bytesProcessed += totalPktBytes;
       if (processor._resourceReplayEnabled && !processor._replayingResources) {
-        processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+        const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
+        if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+          processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+        }
       }
       processor._drainIntoPresents += processor._dispatchPacket(opcode, view, payloadOffset, payloadBytes);
       if (processor._deviceRecovering) {
@@ -62,6 +74,9 @@
           typeof ringOrSab.drainTo === 'function')
       ) {
         processor.ring = ringOrSab;
+        if (syncDeviceRecoveryGenerationOnRingAttach) {
+          syncDeviceRecoveryGenerationOnRingAttach(processor, processor.ring);
+        }
         return processor.ring;
       }
       const RingCtor = this._resolveGpuRingBuffer(options.GpuRingBuffer || processor._GpuRingBuffer);
@@ -76,6 +91,9 @@
         ctorOptions.capacityBytes = options.capacityBytes;
       }
       processor.ring = new RingCtor(ringOrSab, ctorOptions);
+      if (syncDeviceRecoveryGenerationOnRingAttach) {
+        syncDeviceRecoveryGenerationOnRingAttach(processor, processor.ring);
+      }
       return processor.ring;
     };
 
@@ -105,7 +123,7 @@
       // Wave-5/6 (#2191): Single-pass zero-copy per-packet ring draining via `drainInto`.
       if (useDrainInto) {
         let bytesDrained = 0;
-        for (let batch = 0; batch < MAX_ZERO_ALLOC_RING_DRAIN_BATCHES; batch += 1) {
+        for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
           processor._drainIntoPresents = 0;
           const res = processor.ring.drainInto(processor._onDrainIntoPacket, processor._drainIntoOpts);
           presents += processor._drainIntoPresents;
@@ -148,7 +166,7 @@
       // W284 / W359: Prefer zero-alloc direct-view span draining when supported by the attached ring.
       if (hasDrainBatchZeroAlloc) {
         let bytesDrained = 0;
-        for (let batch = 0; batch < MAX_ZERO_ALLOC_RING_DRAIN_BATCHES; batch += 1) {
+        for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
           processor._zeroAllocDrainPresents = 0;
           processor._zeroAllocDrainSpanBytes = 0;
           const res = processor.ring.drainBatchZeroAlloc(
@@ -702,6 +720,19 @@
         processor._computeNoSkipStats = { ready: 0, started: 0, ranged: 0, unavailable: 0, syncMs: 0, maxSyncMs: 0 };
       }
       const stats = processor._computeNoSkipStats;
+      const maxSyncBytes =
+        typeof processor._computeNoSkipMaxWgslBytes === 'number' && processor._computeNoSkipMaxWgslBytes > 0
+          ? processor._computeNoSkipMaxWgslBytes
+          : 32768;
+      const asyncCache = processor && processor.asyncPipelineCache;
+      const cacheEntry = asyncCache && asyncCache._entries ? asyncCache._entries.get(pipelineId) : null;
+      const jobWgslBytes =
+        cacheEntry && cacheEntry.job && typeof cacheEntry.job.wgslBytes === 'number'
+          ? cacheEntry.job.wgslBytes
+          : 0;
+      if (jobWgslBytes > maxSyncBytes) {
+        return false;
+      }
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
       const t0 = processor._getNowMs();
       const status =
@@ -852,7 +883,11 @@
           return 1;
         case OPCODES.DESTROY_RESOURCE:
           if (payloadBytes >= 4) {
-            processor._handleDestroyResource(view.getUint32(payloadOffset, true));
+            const destroyId = view.getUint32(payloadOffset, true);
+            if (invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
+              invalidateBglCompatMemoForId(processor._getRenderStateExtension(), destroyId);
+            }
+            processor._handleDestroyResource(destroyId);
           }
           break;
         case OPCODES.CREATE_TEXTURE:
@@ -1099,6 +1134,11 @@
             processor._passCommands.push(cmd);
           } else {
             processor._recordOpValidationError('SetStencilReference', `truncated payload (${payloadBytes}B < 4B)`);
+          }
+          break;
+        case OPCODES.SET_BIND_GROUP2:
+          if (processor.extension) {
+            processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
           }
           break;
         case OPCODE_SUBMIT_SPLIT:

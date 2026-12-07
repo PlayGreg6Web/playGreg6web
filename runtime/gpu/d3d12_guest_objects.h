@@ -940,13 +940,14 @@ public:
     // A pipeline state that binds as "unresolved" (draws skipped) for pipelines the layer cannot
     // build (mesh shaders, ...): handed out instead of a null pointer the caller would dereference.
     HResult create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out,
-                                   bool amplification = false);
+                                   bool amplification = false, uint32_t dump_index = 0xFFFFFFFFu);
     // G66: a mesh pipeline (stream with an MS subobject) emulated as the mesh stage run as compute
     // plus a draw over its output (bridge::MeshPipelineState) when the shader pack has the stage's
     // compute translation (bridge::mesh_compute_pack_key) with its mesh_output reflection; a
     // placeholder otherwise (and for amplification shaders).
     HResult create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const GuestShaderBytecode& ms,
-                            bool amplification, const Guid& riid, OutPtr out);
+                            bool amplification, const Guid& riid, OutPtr out,
+                            const GuestShaderBytecode& as = {});
     // True when at least one Compute entry in the shader pack has a reflection entry with
     // mesh_output (the only stages create_mesh_pso can resolve). Computed once lazily.
     bool mesh_pipelines_possible() const;
@@ -976,6 +977,8 @@ public:
         uint64_t code_identity = 0;  // FNV-1a 64 over the code range only
         uint32_t code_bytes = 0;
         uint32_t metadata_bytes = 0;
+        std::array<xbox::FssmStageParam, 32> stage_params{};
+        uint8_t stage_param_count = 0;
     };
     using DxilDigest = std::array<uint8_t, 16>;
     // Reads a stage's code and metadata (false: unreadable, diagnosed). With `index`, the stage is
@@ -1219,7 +1222,7 @@ public:
     // `segments` (empty, or one per part, null for none): cached ro_pack copies the submit may leave out.
     void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
                       std::span<const RingLapRange> ring_laps = {},
-                      std::span<const ro_pack_reuse::Segments* const> segments = {});
+                      ro_pack_reuse::SegmentView segments = {});
     RingSpanStats ring_span_stats() const;
     // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
     // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called
