@@ -36,6 +36,7 @@ mod rodata_pool;
 mod rt_address_sources;
 mod scalar_root_constants;
 mod sdwa;
+mod shadow_split;
 mod storage_format_infer;
 mod subgroup_exec;
 mod types;
