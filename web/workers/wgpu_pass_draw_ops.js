@@ -8,6 +8,16 @@
 // (importScripts + globalThis.PlayGta6WgpuPassDrawOps) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  const PREINTERNED_RENDER_PASS_LABELS = Object.freeze(Array.from({ length: 32 }, (_, i) => `render_${i}`));
+  const PREINTERNED_COMPUTE_PASS_LABELS = Object.freeze(Array.from({ length: 32 }, (_, i) => `compute_${i}`));
+  function canWritePassTimestamp(pt) {
+    return Boolean(pt && typeof pt.getPassTimestampWrites === 'function' && (typeof pt.hasSlot !== 'function' || pt.hasSlot()));
+  }
+  function resolvePassSlotLabel(pt, isCompute, idx) {
+    if (pt && typeof pt.getPassLabel === 'function') return pt.getPassLabel(isCompute ? 'compute' : 'render', idx);
+    const table = isCompute ? PREINTERNED_COMPUTE_PASS_LABELS : PREINTERNED_RENDER_PASS_LABELS;
+    return idx >= 0 && idx < table.length ? table[idx] : `${isCompute ? 'compute' : 'render'}_${idx}`;
+  }
   function installWgpuPassDrawOps(TargetProto, deps) {
     const {
       SENTINEL_BOUND_BIND_GROUP,
@@ -121,17 +131,13 @@
           colorAttachments: [attachment],
         };
       }
-      if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
+      if (ps.timerSupported && canWritePassTimestamp(processor.passTimer)) {
         const pid = pipelineIdHint !== null ? pipelineIdHint : ps.activePipelineId;
-        const shaderHash = processor._resolveShaderHashForPipeline(pid, 'render');
         const tsWrites = processor.passTimer.getPassTimestampWrites(
-          `render_${ps.renderPassIdx}`,
-          'render',
-          shaderHash
+          resolvePassSlotLabel(processor.passTimer, false, ps.renderPassIdx), 'render',
+          processor._resolveShaderHashForPipeline(pid, 'render')
         );
-        if (tsWrites) {
-          passDesc.timestampWrites = tsWrites;
-        }
+        if (tsWrites) passDesc.timestampWrites = tsWrites;
       }
       ps.renderPassIdx += 1;
       let pass = null;
@@ -238,32 +244,27 @@
       }
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);
       let pass = null;
-      if (ps.timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
-        const pid = pipelineIdHint !== null ? pipelineIdHint : ps.activeComputePipelineId;
-        const shaderHash = processor._resolveShaderHashForPipeline(pid, 'compute');
-        const tsWrites = processor.passTimer.getPassTimestampWrites(
-          `compute_${ps.computePassIdx}`,
-          'compute',
-          shaderHash
-        );
-        ps.computePassIdx += 1;
-        if (tsWrites) {
-          if (reuseScratch) {
-            const cDesc = this._scratchComputePassDesc;
-            cDesc.timestampWrites = tsWrites;
-            try {
-              pass = ps.encoder.beginComputePass(cDesc);
-            } finally {
-              cDesc.timestampWrites = undefined;
-            }
-          } else {
-            pass = ps.encoder.beginComputePass({ timestampWrites: tsWrites });
+      const pt = processor.passTimer;
+      const tsWrites = ps.timerSupported && canWritePassTimestamp(pt)
+        ? pt.getPassTimestampWrites(
+            resolvePassSlotLabel(pt, true, ps.computePassIdx), 'compute',
+            processor._resolveShaderHashForPipeline(pipelineIdHint !== null ? pipelineIdHint : ps.activeComputePipelineId, 'compute')
+          )
+        : undefined;
+      ps.computePassIdx += 1;
+      if (tsWrites) {
+        if (reuseScratch) {
+          const cDesc = this._scratchComputePassDesc;
+          cDesc.timestampWrites = tsWrites;
+          try {
+            pass = ps.encoder.beginComputePass(cDesc);
+          } finally {
+            cDesc.timestampWrites = undefined;
           }
         } else {
-          pass = ps.encoder.beginComputePass();
+          pass = ps.encoder.beginComputePass({ timestampWrites: tsWrites });
         }
       } else {
-        ps.computePassIdx += 1;
         pass = ps.encoder.beginComputePass();
       }
       if (!pass) {
@@ -378,18 +379,13 @@
         }
       }
       let appliedScratchTsWrites = false;
-      if (
-        ps.timerSupported &&
-        typeof processor.passTimer.getPassTimestampWrites === 'function' &&
-        descriptor &&
-        descriptor.timestampWrites === undefined
-      ) {
-        const passLabel =
-          typeof descriptor.label === 'string' && descriptor.label.length > 0
-            ? descriptor.label
-            : `render_${ps.renderPassIdx}`;
-        const shaderHash = processor._resolveShaderHashForPipeline(ps.activePipelineId, 'render');
-        const tsWrites = processor.passTimer.getPassTimestampWrites(passLabel, 'render', shaderHash);
+      if (ps.timerSupported && descriptor && descriptor.timestampWrites === undefined && canWritePassTimestamp(processor.passTimer)) {
+        const pt = processor.passTimer;
+        const passLabel = typeof descriptor.label === 'string' && descriptor.label.length > 0
+          ? descriptor.label : resolvePassSlotLabel(pt, false, ps.renderPassIdx);
+        const tsWrites = pt.getPassTimestampWrites(
+          passLabel, 'render', processor._resolveShaderHashForPipeline(ps.activePipelineId, 'render')
+        );
         if (tsWrites) {
           descriptor.timestampWrites = tsWrites;
           appliedScratchTsWrites = Boolean(descriptor._isScratchPassDescriptor === true);
