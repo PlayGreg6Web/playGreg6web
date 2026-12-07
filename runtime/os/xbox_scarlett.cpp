@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "os/dstorage_pipeline.h"
 #include "os/guest_heap.h"
 #include "os/guest_window.h"
 #include "os/host_alloc_tags.h"
@@ -2373,11 +2374,11 @@ MapResult map_slot_locked(XMemState& st,
 // in-flight work waits while this does. For anything that touches page bytes or slots other
 // than through the in-flight paths below.
 void wait_idle_locked(XMemState& st, std::unique_lock<std::mutex>& lock) {
-    if (st.busy_slots.empty()) {
+    if (st.busy_slots.empty() && st.busy_pages.empty()) {
         return;
     }
     ++st.idle_waiters;
-    st.idle_cv.wait(lock, [&] { return st.busy_slots.empty(); });
+    st.idle_cv.wait(lock, [&] { return st.busy_slots.empty() && st.busy_pages.empty(); });
     if (--st.idle_waiters == 0) {
         st.idle_cv.notify_all();  // in-flight work held back by this wait may start
     }
@@ -2717,7 +2718,7 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
             if (st.idle_waiters != 0) {
                 return false;  // they wake once nothing is in flight, and notify when done
             }
-            if (st.busy_slots.empty()) {
+            if (st.busy_slots.empty() && st.busy_pages.empty()) {
                 return true;
             }
             if (st.busy_slots.count(va) != 0 ||
@@ -2768,7 +2769,7 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
             ok = false;
         }
     }
-    if (unmapped_any && st.busy_slots.empty()) {
+    if (unmapped_any && st.busy_slots.empty() && st.busy_pages.empty()) {
         // Unmapping makes retired frames of the cleared slots safe: sweep them (and any past their
         // grace window) now instead of only when a later placement happens to run short of room.
         if (!st.retired_frame_queue.empty() && retired_frame_sweep_due_locked(st)) {
@@ -2988,80 +2989,67 @@ public:
         if (closed_) {
             return gdk::E_HANDLE_HR;
         }
-        // R40: the host callback / httpfs backends may write the destination from the kernel.
-        const HostWriteScope host_write(dst, size);
-        // Pin the window range if `dst` lies in a mapped CPU-window slot so concurrent XMem run
-        // relocations wait until this DirectStorage write finishes before moving the page's frame.
-        guest_window::WritePin window_pin;
-        if (guest_window::enabled()) {
-            const uint64_t dst_va = guest_window::guest_address(dst);
-            if (guest_window::in_window(dst_va)) {
-                window_pin = guest_window::WritePin(dst_va, size);
+        if (backend_ == DStorageFileBackend::VirtualTable) {
+            auto& ds = dstorage_state();
+            std::shared_lock<std::shared_mutex> glock(ds.mutex);
+            auto it = ds.virtual_files.find(path_);
+            if (it == ds.virtual_files.end()) {
+                return E_FILE_NOT_FOUND_HR;
             }
+            const auto& bytes = it->second;
+            if (offset > bytes.size() || size > bytes.size() - offset) {
+                return E_EOF_HR;
+            }
+            const uint64_t dst_va = guest_window::enabled() ? guest_window::guest_address(dst) : 0u;
+            if (guest_window::in_window(dst_va)) {
+                dstorage::copy_staged_to_window_pinned(dst_va, dst, bytes.data() + offset, size);
+            } else {
+                const HostWriteScope host_write(dst, size);
+                std::memcpy(dst, bytes.data() + offset, size);
+            }
+            return S_OK_HR;
         }
-
-        switch (backend_) {
-            case DStorageFileBackend::VirtualTable: {
+        // P1.3 (#2419): never hold WritePin across blocking I/O; stage window reads and pin only on memcpy.
+        dstorage::ScopedWindowReadDst staged(dst, size);
+        if (!staged.ok()) {
+            return E_OUTOFMEMORY_HR;
+        }
+        void* const io_dst = staged.io_dst();
+        const HostWriteScope host_write(staged.staged() ? nullptr : io_dst, staged.staged() ? 0u : size);
+        Pg6HResult hr = E_FAIL_HR;
+        if (backend_ == DStorageFileBackend::HostCallback) {
+            DStorageHostReadCallback read_cb;
+            {
                 auto& ds = dstorage_state();
                 std::shared_lock<std::shared_mutex> glock(ds.mutex);
-                auto it = ds.virtual_files.find(path_);
-                if (it == ds.virtual_files.end()) {
-                    return E_FILE_NOT_FOUND_HR;
-                }
-                const auto& bytes = it->second;
-                if (offset > bytes.size() || size > bytes.size() - offset) {
-                    return E_EOF_HR;
-                }
-                std::memcpy(dst, bytes.data() + offset, size);
-                return S_OK_HR;
+                read_cb = ds.host_read_cb;
             }
-            case DStorageFileBackend::HostCallback: {
-                DStorageHostReadCallback read_cb;
-                {
-                    auto& ds = dstorage_state();
-                    std::shared_lock<std::shared_mutex> glock(ds.mutex);
-                    read_cb = ds.host_read_cb;
-                }
-                if (!read_cb) {
-                    return E_FAIL_HR;
-                }
-                const int64_t n = read_cb(path_, offset, dst, size);
-                if (n < 0) {
-                    return E_FAIL_HR;
-                }
-                if (static_cast<uint64_t>(n) < size) {
-                    return E_EOF_HR;
-                }
-                return S_OK_HR;
+            if (read_cb) {
+                const int64_t n = read_cb(path_, offset, io_dst, size);
+                hr = n < 0 ? E_FAIL_HR : static_cast<uint64_t>(n) < size ? E_EOF_HR : S_OK_HR;
             }
-            case DStorageFileBackend::Httpfs: {
-                if (httpfs_client_ == nullptr || httpfs_handle_ < 0 ||
-                    win32::get_httpfs_client() != httpfs_client_ ||
-                    win32::httpfs_client_generation() != httpfs_gen_) {
-                    return E_FAIL_HR;
-                }
-                const int64_t n = httpfs_client_->read(httpfs_handle_, offset, dst, size);
-                if (n < 0) {
-                    return E_FAIL_HR;
-                }
-                if (static_cast<uint64_t>(n) < size) {
-                    return E_EOF_HR;
-                }
-                return S_OK_HR;
+        } else if (backend_ == DStorageFileBackend::Httpfs) {
+            if (httpfs_client_ != nullptr && httpfs_handle_ >= 0 &&
+                win32::get_httpfs_client() == httpfs_client_ &&
+                win32::httpfs_client_generation() == httpfs_gen_) {
+                const int64_t n = httpfs_client_->read(httpfs_handle_, offset, io_dst, size);
+                hr = n < 0 ? E_FAIL_HR : static_cast<uint64_t>(n) < size ? E_EOF_HR : S_OK_HR;
             }
-            case DStorageFileBackend::UserdataOverlay: {
-                uint64_t file_size = 0;
-                if (!win32::userdata_file_size(path_, &file_size)) {
-                    return E_FILE_NOT_FOUND_HR;
-                }
-                if (offset > file_size || size > file_size - offset ||
-                    !win32::read_userdata_range(path_, offset, dst, size)) {
-                    return E_EOF_HR;
-                }
-                return S_OK_HR;
+        } else if (backend_ == DStorageFileBackend::UserdataOverlay) {
+            uint64_t file_size = 0;
+            if (!win32::userdata_file_size(path_, &file_size)) {
+                hr = E_FILE_NOT_FOUND_HR;
+            } else if (offset > file_size || size > file_size - offset ||
+                       !win32::read_userdata_range(path_, offset, io_dst, size)) {
+                hr = E_EOF_HR;
+            } else {
+                hr = S_OK_HR;
             }
         }
-        return E_FAIL_HR;
+        if (hr == S_OK_HR) {
+            staged.commit();
+        }
+        return hr;
     }
 
 private:
@@ -4486,60 +4474,97 @@ bool xmem_write_physical_pages(const std::function<bool(size_t index, uint64_t* 
                                const uint8_t* data,
                                size_t len,
                                uint64_t first_offset) {
+    if (len == 0) {
+        return true;
+    }
     auto& st = xmem_state();
     std::unique_lock<std::mutex> lock(st.mutex);
-    wait_idle_locked(st, lock);  // no page bytes in flight while they are written
-    auto find_page = [&](uint64_t entry) -> PhysicalPage* {
+    auto find_page = [&](uint64_t entry) -> std::shared_ptr<PhysicalPage> {
         if ((entry & (kXMemPageSize4K - 1)) == 0) {
             auto it = st.physical_pages.find(entry >> 12);  // a physical address
             if (it != st.physical_pages.end()) {
-                return it->second.get();
+                return it->second;
             }
         }
         auto it = st.physical_pages.find(entry);  // a frame number
-        return it != st.physical_pages.end() ? it->second.get() : nullptr;
+        return it != st.physical_pages.end() ? it->second : nullptr;
     };
-    std::vector<PhysicalPage*> pages;
-    for (size_t done = 0; done < len;) {
-        uint64_t entry = 0;
-        if (!entry_at(pages.size(), &entry)) {
-            return false;
+    struct Target {
+        std::shared_ptr<PhysicalPage> page;
+        uint8_t* bytes = nullptr;
+        uint64_t skip = 0;
+        size_t off = 0;
+        size_t n = 0;
+    };
+    std::vector<Target> targets;
+    dstorage::ScopedBusyPageSet guard(st.busy_pages, st.idle_cv, lock);
+    for (;;) {
+        if (st.idle_waiters != 0) {
+            st.idle_cv.wait(lock, [&] { return st.idle_waiters == 0; });
         }
-        PhysicalPage* page = find_page(entry);
-        if (page == nullptr) {
-            return false;
+        targets.clear();
+        uint64_t busy_handle = 0;
+        for (size_t done = 0; done < len;) {
+            uint64_t entry = 0;
+            if (!entry_at(targets.size(), &entry)) {
+                return false;
+            }
+            std::shared_ptr<PhysicalPage> page = find_page(entry);
+            if (!page) {
+                return false;
+            }
+            const uint64_t skip = targets.empty() ? first_offset : 0;
+            if (skip >= page->page_size) {
+                return false;
+            }
+            if (st.busy_pages.count(page->handle) != 0) {
+                busy_handle = page->handle;
+                break;
+            }
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(page->page_size - skip, len - done));
+            targets.push_back(Target{std::move(page), nullptr, skip, done, n});
+            done += n;
         }
-        const uint64_t skip = pages.empty() ? first_offset : 0;
-        if (skip >= page->page_size) {
-            return false;
+        if (busy_handle != 0) {
+            st.idle_cv.wait(lock, [&] { return st.idle_waiters == 0 && st.busy_pages.count(busy_handle) == 0; });
+            continue;
         }
-        pages.push_back(page);
-        done += static_cast<size_t>(std::min<uint64_t>(page->page_size - skip, len - done));
+        for (Target& t : targets) {
+            t.bytes = page_bytes_locked(*t.page);
+            if (t.bytes == nullptr) {
+                return false;
+            }
+        }
+        guard.reserve(targets.size());
+        for (const Target& t : targets) {
+            guard.claim_locked(t.page->handle);
+        }
+        break;
     }
-    size_t off = 0;
-    for (size_t i = 0; i < pages.size(); ++i) {
-        PhysicalPage* page = pages[i];
-        const uint64_t skip = i == 0 ? first_offset : 0;
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(page->page_size - skip, len - off));
-        uint8_t* bytes = page_bytes_locked(*page);
-        if (bytes == nullptr) {
-            return false;
-        }
-        std::memcpy(bytes + skip, data + off, n);
+
+    // P1.3 (#2419): release st.mutex across bulk memcpy while busy_pages serializes conflicting
+    // map/unmap/free/write operations on the target pages.
+    lock.unlock();
+    for (const Target& t : targets) {
+        std::memcpy(t.bytes + t.skip, data + t.off, t.n);
+    }
+    lock.lock();
+    for (const Target& t : targets) {
+        PhysicalPage& page = *t.page;
         if (xmem_ring::active()) {
-            const uint64_t w = page->window_slots.empty() ? 0 : page->window_slots.front();
-            xmem_ring::record(xmem_ring::Kind::PhysWrite, page->home_va, w, page->handle, (skip << 32) | n,
-                              w == 0 ? 0 : w + skip, n);
+            const uint64_t w = page.window_slots.empty() ? 0 : page.window_slots.front();
+            xmem_ring::record(xmem_ring::Kind::PhysWrite, page.home_va, w, page.handle, (t.skip << 32) | t.n,
+                              w == 0 ? 0 : w + t.skip, t.n);
         }
-        if (page->home_va != 0) {
-            guest_window::mark_written(page->home_va + skip, n);
-            mark_mirror_locked(st, page->home_va + skip, n);
+        if (page.home_va != 0) {
+            guest_window::mark_written(page.home_va + t.skip, t.n);
+            mark_mirror_locked(st, page.home_va + t.skip, t.n);
         }
-        for (const uint64_t w : page->window_slots) {
-            guest_window::mark_written(w + skip, n);
+        for (const uint64_t w : page.window_slots) {
+            guest_window::mark_written(w + t.skip, t.n);
         }
-        off += n;
     }
+    guard.release();
     return true;
 }
 
@@ -4952,6 +4977,7 @@ void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
         DStorageBatchRead* const group = reads + base;
         const size_t count = std::min(n - base, kMax);
         const HostAllocTagScope alloc_tag(HostAllocTag::DStorage);
+        dstorage::ScopedWindowBatchStaging staged;
         std::array<HttpfsReadvItem, kMax> items;
         std::array<size_t, kMax> owner{};
         std::array<bool, kMax> batched{};
@@ -4959,7 +4985,6 @@ void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
         std::array<int32_t, kMax> locked_handles{};
         std::array<HttpfsMailboxClient*, kMax> locked_clients{};
         std::array<std::shared_lock<std::shared_mutex>, kMax> locks;
-        std::array<guest_window::WritePin, kMax> pins;
         size_t locked = 0;
         size_t m = 0;
         HttpfsMailboxClient* client = nullptr;
@@ -4968,8 +4993,6 @@ void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
             if (file == nullptr || group[i].dst == nullptr || group[i].size == 0) {
                 continue;
             }
-            // A file twice in one batch keeps its first shared lock (re-taking a shared lock on
-            // this thread could deadlock against a waiting Close()).
             size_t slot = locked;
             for (size_t k = 0; k < locked; ++k) {
                 if (locked_files[k] == file) {
@@ -4988,13 +5011,11 @@ void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
                 continue;
             }
             client = file_client;
-            if (guest_window::enabled()) {
-                const uint64_t dst_va = guest_window::guest_address(group[i].dst);
-                if (guest_window::in_window(dst_va)) {
-                    pins[i] = guest_window::WritePin(dst_va, group[i].size);
-                }
+            void* io_dst = nullptr;
+            if (!staged.prepare(i, group[i].dst, group[i].size, &io_dst)) {
+                continue;
             }
-            items[m] = HttpfsReadvItem{handle, group[i].offset, group[i].dst, group[i].size, -1};
+            items[m] = HttpfsReadvItem{handle, group[i].offset, io_dst, group[i].size, -1};
             owner[m] = i;
             batched[i] = true;
             ++m;
@@ -5002,10 +5023,13 @@ void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
         if (m >= 2 && client->supports_readv()) {
             client->readv(items.data(), m);
             for (size_t j = 0; j < m; ++j) {
+                const size_t idx = owner[j];
                 const int64_t got = items[j].result;
-                group[owner[j]].hr = got < 0 ? E_FAIL_HR
-                                     : static_cast<uint64_t>(got) < group[owner[j]].size ? E_EOF_HR
-                                                                                         : S_OK_HR;
+                group[idx].hr = got < 0 ? E_FAIL_HR
+                                : static_cast<uint64_t>(got) < group[idx].size ? E_EOF_HR : S_OK_HR;
+                if (group[idx].hr == S_OK_HR) {
+                    staged.commit(idx, group[idx].dst, group[idx].size);
+                }
             }
         } else {
             std::fill(batched.begin(), batched.end(), false);
@@ -5014,9 +5038,6 @@ void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
             if (lock.owns_lock()) {
                 lock.unlock();
             }
-        }
-        for (auto& pin : pins) {
-            pin.release();
         }
         for (size_t i = 0; i < count; ++i) {
             if (!batched[i]) {

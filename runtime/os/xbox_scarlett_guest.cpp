@@ -27,6 +27,7 @@
 
 #include "guest/guest_runtime.h"
 #include "os/bcpack.h"
+#include "os/dstorage_pipeline.h"
 #include "os/httpfs_mailbox.h"
 #include "os/os_shim.h"
 #include "os/runtime_thread_counter.h"
@@ -159,6 +160,8 @@ bool read_guest_string(uint64_t va, size_t max_chars, std::basic_string<Ch>* out
 // Statistics and tuning
 // ---------------------------------------------------------------------------
 
+namespace dp = playgta6::os::scarlett::dstorage;
+
 constexpr uint32_t kDefaultDStorageMaxWorkers =
 #ifdef __EMSCRIPTEN__
     8u;
@@ -167,16 +170,16 @@ constexpr uint32_t kDefaultDStorageMaxWorkers =
 #endif
 constexpr uint32_t kDefaultBurstWorkerLimit =
 #ifdef __EMSCRIPTEN__
-    6u;
+    dp::kPipelineWasmBurstWorkerLimit;
 #else
     0u;
 #endif
-// Allow up to 12 live runtime helper threads during streaming bursts under __EMSCRIPTEN__
-// (6 DStorage workers + up to 6 non-DStorage helpers such as XMA/MMDevice/fence/XTaskQueue)
-// so steady-state audio/GPU runtime helpers do not starve DStorage burst scaling.
+// Allow up to 20 live runtime helper threads during streaming bursts under __EMSCRIPTEN__
+// (up to 8 DStorage workers + non-DStorage helpers such as XMA/MMDevice/fence/XTaskQueue)
+// while strictly honoring kBurstTotalWasmThreadSafeCeiling = 64 (#2419 P0.1).
 constexpr uint32_t kDefaultBurstRuntimeThreadCeiling =
 #ifdef __EMSCRIPTEN__
-    12u;
+    dp::kPipelineWasmBurstRuntimeThreadCeiling;
 #else
     0u;
 #endif
@@ -184,31 +187,23 @@ constexpr uint32_t kDefaultBurstRuntimeThreadCeiling =
 // above configured_worker_limit() only spawn while total live threads (1 main + live guest
 // CreateThread + live runtime helpers + pending spawns) remain below 64 (matching
 // BrowserParityLimits::kMaxThreads = 64, keeping 3 threads headroom below Chrome's 67-pthread
-// crash wall while letting Iter 8's 62-thread workload burst from 4 -> 6 DStorage workers).
+// crash wall).
 constexpr uint32_t kBurstTotalWasmThreadSafeCeiling = 64u;
-// Range reads one DirectStorage worker keeps in flight when a batch has more file spans than
-// workers (#2419): the worker takes a group of spans and issues their reads together through the
-// HTTPFS transport's concurrent batch path (dstorage_file_read_batch), instead of the pool adding
-// threads (each Wasm64 thread costs V8 cage memory). 1 = one blocking read per worker. Chrome allows
-// 6 connections per host and the page has 8 HTTPFS lanes, so a few per worker is plenty.
+// Range reads one DirectStorage worker batches together through HTTPFS readv (#2419 P0.1).
 constexpr uint32_t kDefaultReadBatchDepth =
 #ifdef __EMSCRIPTEN__
-    3u;
+    dp::kPipelineWasmReadBatchDepth;
 #else
     1u;
 #endif
-constexpr uint32_t kMaxReadBatchDepth = 8u;
+constexpr uint32_t kMaxReadBatchDepth = dp::kPipelineMaxReadBatchDepth;
 // Spans above this keep the ordinary one-read path (and its Level-2 sub-range fan-out): batching
 // is for the many small reads, and it bounds the per-worker batch staging to depth x 1 MiB.
 constexpr uint64_t kReadBatchMaxSpanBytes = 1024ull * 1024ull;
-constexpr size_t kDefaultMaxBatchRequests = 64u;
-constexpr uint64_t kDefaultMaxBatchSourceBytes = 8ull * 1024ull * 1024ull;
-// Under HTTPFS (__EMSCRIPTEN__ or active HTTPFS client), allow larger per-slice request and
-// source-byte caps (128 requests / 16 MiB) so nearby archive ranges sort and coalesce across a
-// wider window before hitting the file layer, while each coalesced ReadSpan remains capped at
-// max_span (4 MiB) so per-worker staging buffers stay strictly bounded.
-constexpr size_t kHttpfsDefaultMaxBatchRequests = 128u;
-constexpr uint64_t kHttpfsDefaultMaxBatchSourceBytes = 16ull * 1024ull * 1024ull;
+constexpr size_t kDefaultMaxBatchRequests = dp::kSlidingWindowDefaultMaxRequests;
+constexpr uint64_t kDefaultMaxBatchSourceBytes = dp::kSlidingWindowDefaultMaxSourceBytes;
+constexpr size_t kHttpfsDefaultMaxBatchRequests = dp::kSlidingWindowDefaultMaxRequests;
+constexpr uint64_t kHttpfsDefaultMaxBatchSourceBytes = dp::kSlidingWindowDefaultMaxSourceBytes;
 // Default coalescing gap: 128 KiB on native local storage; under active HTTPFS transports, scales
 // adaptively up to 512 KiB on Wasm64 (__EMSCRIPTEN__, where HTTPFS range round-trips dominate)
 // and 256 KiB on native HTTPFS harnesses, while keeping 64 KiB on smaller 64..256 KiB backends.
@@ -333,67 +328,7 @@ Registry& registry() {
     return *r;
 }
 
-// Lock-free per-batch active start-time tracker. Tracks each in-flight batch slice independently
-// so continuous overlapping streaming across 2..4 workers never falsely accumulates `worker busy`
-// across completed batches, while any genuinely stalled batch still reports its exact age.
-struct ActiveBatchTracker {
-    static constexpr size_t kSlots = 32u;
-    std::atomic<int64_t> start_ms[kSlots]{};
-    std::atomic<uint32_t> overflow_active{0u};
-    std::atomic<int64_t> overflow_since_ms{0};
-
-    int acquire(int64_t now_ms) noexcept {
-        const int64_t stamp = now_ms > 0 ? now_ms : 1;
-        for (size_t i = 0; i < kSlots; ++i) {
-            int64_t expected = 0;
-            if (start_ms[i].compare_exchange_strong(expected, stamp, std::memory_order_acq_rel,
-                                                    std::memory_order_relaxed)) {
-                return static_cast<int>(i);
-            }
-        }
-        if (overflow_active.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
-            overflow_since_ms.store(stamp, std::memory_order_release);
-        }
-        return -1;
-    }
-
-    void release(int slot) noexcept {
-        if (slot >= 0 && static_cast<size_t>(slot) < kSlots) {
-            start_ms[static_cast<size_t>(slot)].store(0, std::memory_order_release);
-            return;
-        }
-        if (overflow_active.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-            overflow_since_ms.store(0, std::memory_order_release);
-        }
-    }
-
-    int64_t oldest_start_ms() const noexcept {
-        int64_t oldest = 0;
-        for (size_t i = 0; i < kSlots; ++i) {
-            const int64_t s = start_ms[i].load(std::memory_order_acquire);
-            if (s > 0 && (oldest == 0 || s < oldest)) {
-                oldest = s;
-            }
-        }
-        if (overflow_active.load(std::memory_order_acquire) != 0u) {
-            const int64_t s = overflow_since_ms.load(std::memory_order_acquire);
-            if (s > 0 && (oldest == 0 || s < oldest)) {
-                oldest = s;
-            }
-        }
-        return oldest;
-    }
-
-    void reset() noexcept {
-        for (size_t i = 0; i < kSlots; ++i) {
-            start_ms[i].store(0, std::memory_order_relaxed);
-        }
-        overflow_active.store(0u, std::memory_order_relaxed);
-        overflow_since_ms.store(0, std::memory_order_relaxed);
-    }
-};
-
-ActiveBatchTracker g_active_batches;
+dp::ActiveBatchTracker g_active_batches;
 std::atomic<uint64_t> g_worker_batches{0};
 
 struct ScopedActiveBatch {
@@ -1523,137 +1458,9 @@ Pg6IDStorageFactory* acquire_host_factory() {
     return static_cast<Pg6IDStorageFactory*>(p);
 }
 
-// Reusable uninitialized byte buffer for DirectStorage I/O staging and decompression scratch.
-// Avoids std::vector<uint8_t>::resize() zero-filling megabytes right before file reads or inflate
-// overwrite every byte. Retains capacity across batches up to a per-buffer cap and releases all
-// memory once the worker goes idle (#1077).
-class UninitByteBuffer {
-public:
-    bool resize(size_t n) {
-        if (n <= cap_) {
-            size_ = n;
-            return true;
-        }
-        size_t new_cap = cap_ == 0u ? 4096u : cap_;
-        while (new_cap < n) {
-            if (new_cap > (std::numeric_limits<size_t>::max() / 2u)) {
-                new_cap = n;
-                break;
-            }
-            new_cap *= 2u;
-        }
-        auto* raw = new (std::nothrow) uint8_t[new_cap];
-        if (raw == nullptr) {
-            size_ = 0u;
-            return false;
-        }
-        buf_.reset(raw);
-        cap_ = new_cap;
-        size_ = n;
-        return true;
-    }
-
-    uint8_t* data() { return buf_.get(); }
-    const uint8_t* data() const { return buf_.get(); }
-    size_t size() const { return size_; }
-    size_t capacity() const { return cap_; }
-
-    void trim(size_t max_retained) {
-        size_ = 0u;
-        if (cap_ > max_retained) {
-            buf_.reset();
-            cap_ = 0u;
-        }
-    }
-
-    void release() {
-        buf_.reset();
-        size_ = 0u;
-        cap_ = 0u;
-    }
-
-private:
-    std::unique_ptr<uint8_t[]> buf_;
-    size_t size_ = 0u;
-    size_t cap_ = 0u;
-};
-
-// Growable power-of-two circular ring (replaces std::deque<T>, which heap-allocates per node on MSVC).
+using UninitByteBuffer = dp::BoundedStagingBuffer;
 template <typename T>
-class CircularRing {
-public:
-    bool empty() const { return count_ == 0u; }
-    size_t size() const { return count_; }
-
-    void push_back(T&& v) {
-        if (count_ == buf_.size()) {
-            grow();
-        }
-        const size_t tail = (head_ + count_) & (buf_.size() - 1u);
-        buf_[tail] = std::move(v);
-        ++count_;
-    }
-
-    const T& front() const { return buf_[head_]; }
-
-    const T& at(size_t offset) const { return buf_[(head_ + offset) & (buf_.size() - 1u)]; }
-
-    T pop_front() {
-        T out = std::move(buf_[head_]);
-        head_ = (head_ + 1u) & (buf_.size() - 1u);
-        --count_;
-        return out;
-    }
-
-    T pop_at(size_t offset) {
-        if (offset == 0u) {
-            return pop_front();
-        }
-        const size_t mask = buf_.size() - 1u;
-        T out = std::move(buf_[(head_ + offset) & mask]);
-        for (size_t i = offset; i > 0u; --i) {
-            buf_[(head_ + i) & mask] = std::move(buf_[(head_ + i - 1u) & mask]);
-        }
-        head_ = (head_ + 1u) & mask;
-        --count_;
-        return out;
-    }
-
-    template <typename Fn>
-    void for_each(Fn&& fn) {
-        if (count_ == 0u) {
-            return;
-        }
-        const size_t mask = buf_.size() - 1u;
-        for (size_t i = 0; i < count_; ++i) {
-            fn(buf_[(head_ + i) & mask]);
-        }
-    }
-
-    void swap(CircularRing& other) noexcept {
-        buf_.swap(other.buf_);
-        std::swap(head_, other.head_);
-        std::swap(count_, other.count_);
-    }
-
-private:
-    void grow() {
-        const size_t next_cap = buf_.empty() ? 16u : (buf_.size() * 2u);
-        std::vector<T> grown(next_cap);
-        if (count_ != 0u) {
-            const size_t mask = buf_.size() - 1u;
-            for (size_t i = 0; i < count_; ++i) {
-                grown[i] = std::move(buf_[(head_ + i) & mask]);
-            }
-        }
-        buf_.swap(grown);
-        head_ = 0u;
-    }
-
-    std::vector<T> buf_;
-    size_t head_ = 0u;
-    size_t count_ = 0u;
-};
+using CircularRing = dp::CircularRing<T>;
 
 // Synchronous reads directly through the O12 host file object, plus bounded per-worker scratch
 // buffers and reusable inflate workspace.
@@ -1695,7 +1502,6 @@ public:
     std::vector<size_t> mem_reads;
     std::vector<size_t> file_reads;
     std::vector<ReadSpan> spans;
-    std::vector<HResult> results;
 
     // Trims only decompression scratch (safe for leaf helpers without touching staging or plan vectors).
     void trim_deliver_buffers() {
@@ -1726,10 +1532,6 @@ public:
         if (spans.capacity() * sizeof(ReadSpan) > kMaxRetainedVectorBytes) {
             std::vector<ReadSpan>().swap(spans);
         }
-        results.clear();
-        if (results.capacity() * sizeof(HResult) > kMaxRetainedVectorBytes) {
-            std::vector<HResult>().swap(results);
-        }
     }
 
     bool has_retained_buffers() const {
@@ -1739,8 +1541,7 @@ public:
             }
         }
         return staging.capacity() > 0u || scratch.capacity() > 0u || intermediate.capacity() > 0u ||
-               mem_reads.capacity() > 0u || file_reads.capacity() > 0u || spans.capacity() > 0u ||
-               results.capacity() > 0u;
+               mem_reads.capacity() > 0u || file_reads.capacity() > 0u || spans.capacity() > 0u;
     }
 
     // Releases all retained buffers when a worker goes idle so streaming RAM returns to the OS (#1077).
@@ -1754,7 +1555,6 @@ public:
         std::vector<size_t>().swap(mem_reads);
         std::vector<size_t>().swap(file_reads);
         std::vector<ReadSpan>().swap(spans);
-        std::vector<HResult>().swap(results);
     }
 };
 
@@ -1899,12 +1699,20 @@ class DStorageQueue;
 // batch fan out across idle workers on the same pool).
 class Scheduler {
 public:
-    static constexpr uint32_t kDefaultIdleRetireTimeoutMs = 10000u;
+    static constexpr uint32_t kDefaultIdleRetireTimeoutMs =
+#ifdef __EMSCRIPTEN__
+        dp::kPipelineWasmIdleRetireTimeoutMs;
+#else
+        dp::kPipelineNativeIdleRetireTimeoutMs;
+#endif
 
     void post(com::Ref<DStorageQueue> queue);
     void shutdown();
     uint32_t active_worker_count() const noexcept {
         return active_worker_count_.load(std::memory_order_acquire);
+    }
+    bool has_ready_queue() const noexcept {
+        return has_ready_queue_.load(std::memory_order_relaxed);
     }
     void set_idle_retire_timeout_ms(uint32_t timeout_ms) {
         {
@@ -1982,7 +1790,13 @@ private:
     void run_helper_job(ParallelJob* job, HostReader& reader, const ParallelJob* stop_when_idle);
 
     static constexpr auto kIdleTrimTimeout = std::chrono::milliseconds(250);
-    static constexpr auto kBurstIdleRetireTimeout = std::chrono::milliseconds(250);
+    static constexpr auto kBurstIdleRetireTimeout = std::chrono::milliseconds(
+#ifdef __EMSCRIPTEN__
+        dp::kPipelineWasmBurstIdleRetireTimeoutMs
+#else
+        dp::kPipelineNativeBurstIdleRetireTimeoutMs
+#endif
+    );
 
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -2016,6 +1830,7 @@ public:
         const size_t initial_reserve = std::min<size_t>(capacity_, kHttpfsDefaultMaxBatchRequests);
         pending_.reserve(initial_reserve);
         batch_.reserve(initial_reserve);
+        planner_.reserve(initial_reserve);
         counters().live_queues.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(registry().mutex);
         registry().queues.insert(this);
@@ -2028,6 +1843,9 @@ public:
         }
         // Unsubmitted entries never run: their status entries must not stay pending forever.
         for (Item& item : pending_) {
+            abort_item(item);
+        }
+        for (Item& item : next_prefetch_.items) {
             abort_item(item);
         }
         if (error_event_ != 0) {
@@ -2101,6 +1919,9 @@ public:
         };
         std::for_each(pending_.begin(), pending_.end(), mark);
         submitted_.for_each(mark);
+        if (prefetch_active_) {
+            prefetch_cancels_.push_back({mask, value});
+        }
     }
 
     // slot 8
@@ -2288,8 +2109,81 @@ private:
         }
     }
 
-    // Executes the requests of one batch (worker thread, fanning out across the pool); returns per-request results.
-    void execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results);
+    static dp::QueueItemKind to_pipeline_kind(Item::Kind k) noexcept {
+        return k == Item::Request ? dp::QueueItemKind::Request
+               : k == Item::Status ? dp::QueueItemKind::Status
+                                   : dp::QueueItemKind::Signal;
+    }
+
+    static dp::PlannedItemDesc describe_for_plan(const Item& item) noexcept {
+        dp::PlannedItemDesc d{};
+        d.kind = to_pipeline_kind(item.kind);
+        if (item.kind != Item::Request) {
+            return d;
+        }
+        const DStorageRequest& r = item.req;
+        const DStorageOptions opts = parse_dstorage_options(r.options);
+        const size_t out_size = opts.bcpack_mode != 0 ? r.destination_size
+                                : !opts.zlib ? r.source_size
+                                : (r.uncompressed_size != 0 ? r.uncompressed_size : r.destination_size);
+        d.cancelled = item.cancelled;
+        d.has_error = gdk::failed(item.error);
+        d.source_memory = opts.source_memory;
+        d.physical_pages = opts.physical_pages;
+        d.source_va = r.source;
+        d.source_size = r.source_size;
+        d.dst_va = r.destination;
+        d.dst_size = out_size;
+        return d;
+    }
+
+    struct PrefetchedSpan {
+        const DStorageFile* file = nullptr;
+        uint64_t start = 0;
+        uint64_t length = 0;
+        dp::BoundedStagingBuffer buf;
+        bool valid = false;
+    };
+    struct PrefetchedWindow {
+        std::vector<Item> items;
+        std::array<PrefetchedSpan, dp::kPipelinePrefetchMaxSpans> spans;
+        size_t span_count = 0;
+        bool valid = false;
+
+        const uint8_t* find(const DStorageFile* file, uint64_t start, uint64_t length) const noexcept {
+            for (size_t i = 0; i < span_count; ++i) {
+                if (spans[i].valid && spans[i].file == file && spans[i].start == start &&
+                    spans[i].length == length) {
+                    return spans[i].buf.data();
+                }
+            }
+            return nullptr;
+        }
+        void invalidate_buffers() noexcept {
+            for (size_t i = 0; i < span_count; ++i) {
+                spans[i].valid = false;
+            }
+            span_count = 0;
+        }
+        void trim() noexcept {
+            items.clear();
+            for (PrefetchedSpan& s : spans) {
+                s.file = nullptr;
+                s.start = 0;
+                s.length = 0;
+                s.valid = false;
+                s.buf.trim(dp::kPipelineMaxRetainedBatchSlotBytes);
+            }
+            span_count = 0;
+            valid = false;
+        }
+    };
+
+    void pop_window_locked(std::vector<Item>& out_batch, dp::DStorageBatchPlanner& planner);
+    void try_prefetch_next_window(HostReader& worker_reader, uint64_t max_gap, uint64_t max_span);
+
+    // Executes one sliding window (fanning out across the pool) with exact FIFO fence release.
+    void execute(HostReader& reader, std::vector<Item>& items);
     HResult deliver(const Item& item,
                     const uint8_t* data,
                     size_t len,
@@ -2306,6 +2200,12 @@ private:
     std::vector<Item> pending_;
     CircularRing<Item> submitted_;
     std::vector<Item> batch_;  // worker-only reusable batch vector (zero per-batch allocs)
+    dp::DStorageBatchPlanner planner_;
+    dp::FifoFenceTracker tracker_;
+    PrefetchedWindow active_prefetch_;
+    PrefetchedWindow next_prefetch_;
+    std::vector<std::pair<uint64_t, uint64_t>> prefetch_cancels_;
+    bool prefetch_active_ = false;
     std::atomic<uint32_t> submitted_fences_{0u};
     std::atomic<uint32_t> submitted_count_{0u};
     size_t in_flight_ = 0;
@@ -2724,88 +2624,168 @@ void Scheduler::shutdown() {
 }
 
 
+void DStorageQueue::pop_window_locked(std::vector<Item>& out_batch, dp::DStorageBatchPlanner& planner) {
+    out_batch.clear();
+    planner.reset();
+    const dp::BatchPlanLimits limits{effective_max_batch_requests(), effective_max_batch_source_bytes()};
+    uint32_t popped_fences = 0u;
+    while (!submitted_.empty()) {
+        const Item& front = submitted_.front();
+        if (planner.try_accept(describe_for_plan(front), limits) != dp::PlanDecision::Accept) {
+            break;
+        }
+        Item item = submitted_.pop_front();
+        if (item.kind != Item::Request) {
+            ++popped_fences;
+        }
+        out_batch.push_back(std::move(item));
+    }
+    if (popped_fences != 0u) {
+        submitted_fences_.fetch_sub(popped_fences, std::memory_order_release);
+    }
+    submitted_count_.store(static_cast<uint32_t>(submitted_.size()), std::memory_order_release);
+    in_flight_ += out_batch.size();
+}
+
+void DStorageQueue::try_prefetch_next_window(HostReader& worker_reader, uint64_t max_gap, uint64_t max_span) {
+    if (scheduler().has_ready_queue() || next_prefetch_.valid) {
+        return;
+    }
+    dp::DStorageBatchPlanner local_planner;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (submitted_.empty() || next_prefetch_.valid) {
+            return;
+        }
+        prefetch_active_ = true;
+        pop_window_locked(next_prefetch_.items, local_planner);
+    }
+    std::vector<size_t> pf_reads;
+    pf_reads.reserve(next_prefetch_.items.size());
+    for (size_t i = 0; i < next_prefetch_.items.size(); ++i) {
+        const Item& it = next_prefetch_.items[i];
+        if (it.kind != Item::Request || it.cancelled || gdk::failed(it.error) || !it.file ||
+            it.req.source_size == 0u) {
+            continue;
+        }
+        const DStorageOptions opts = parse_dstorage_options(it.req.options);
+        if (opts.unknown_bits == 0 && !opts.source_memory) {
+            pf_reads.push_back(i);
+        }
+    }
+    if (!pf_reads.empty()) {
+        std::sort(pf_reads.begin(), pf_reads.end(), [&](size_t a, size_t b) {
+            const Item& x = next_prefetch_.items[a];
+            const Item& y = next_prefetch_.items[b];
+            if (x.file.get() != y.file.get()) {
+                return x.file.get() < y.file.get();
+            }
+            return x.req.source_offset < y.req.source_offset;
+        });
+        std::array<scarlett::DStorageBatchRead, dp::kPipelinePrefetchMaxSpans> batch{};
+        std::array<size_t, dp::kPipelinePrefetchMaxSpans> batch_slot{};
+        size_t m = 0u;
+        uint64_t prefetched_bytes = 0u;
+        size_t g = 0u;
+        while (g < pf_reads.size() && next_prefetch_.span_count < dp::kPipelinePrefetchMaxSpans) {
+            const Item& head = next_prefetch_.items[pf_reads[g]];
+            const uint64_t start = head.req.source_offset;
+            uint64_t end = start + head.req.source_size;
+            size_t h = g + 1u;
+            while (h < pf_reads.size() && max_span != 0u) {
+                const Item& next = next_prefetch_.items[pf_reads[h]];
+                if (next.file.get() != head.file.get() ||
+                    (next.req.source_offset > end && (next.req.source_offset - end) > max_gap)) {
+                    break;
+                }
+                const uint64_t new_end = std::max(end, next.req.source_offset + next.req.source_size);
+                if (new_end - start > max_span) {
+                    break;
+                }
+                end = new_end;
+                ++h;
+            }
+            const uint64_t span_len = end - start;
+            g = h;
+            if (span_len == 0u || span_len > kReadBatchMaxSpanBytes ||
+                prefetched_bytes + span_len > dp::kPipelinePrefetchMaxBytes) {
+                continue;
+            }
+            const size_t slot = next_prefetch_.span_count;
+            PrefetchedSpan& ps = next_prefetch_.spans[slot];
+            if (!ps.buf.resize(static_cast<size_t>(span_len))) {
+                break;
+            }
+            ps.file = head.file.get();
+            ps.start = start;
+            ps.length = span_len;
+            ps.valid = false;
+            batch[m] = scarlett::DStorageBatchRead{head.file->host(), start, ps.buf.data(),
+                                                   static_cast<uint32_t>(span_len), kOk};
+            batch_slot[m] = slot;
+            ++m;
+            ++next_prefetch_.span_count;
+            prefetched_bytes += span_len;
+        }
+        if (m >= 2u) {
+            counters().file_reads.fetch_add(m, std::memory_order_relaxed);
+            scarlett::dstorage_file_read_batch(batch.data(), m);
+            for (size_t j = 0; j < m; ++j) {
+                next_prefetch_.spans[batch_slot[j]].valid = gdk::succeeded(batch[j].hr);
+            }
+        } else if (m == 1u) {
+            const HResult hr = worker_reader.read(batch[0].file, batch[0].offset, batch[0].dst, batch[0].size);
+            next_prefetch_.spans[batch_slot[0]].valid = gdk::succeeded(hr);
+        }
+    }
+    next_prefetch_.valid = true;
+}
+
 bool DStorageQueue::run_batch(HostReader& reader) {
     std::vector<Item>& batch = batch_;
     batch.clear();
-    const size_t max_reqs = effective_max_batch_requests();
-    const uint64_t max_bytes = effective_max_batch_source_bytes();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        size_t req_count = 0u;
-        uint64_t req_bytes = 0u;
-        uint32_t popped_fences = 0u;
-        while (!submitted_.empty()) {
-            const Item& front = submitted_.front();
-            const bool fence = front.kind != Item::Request;
-            if (!fence && req_count > 0u &&
-                ((max_reqs != 0u && req_count >= max_reqs) ||
-                 (max_bytes != 0u && (req_bytes + front.req.source_size) > max_bytes))) {
-                break;
+        if (next_prefetch_.valid) {
+            batch.swap(next_prefetch_.items);
+            std::swap(active_prefetch_.spans, next_prefetch_.spans);
+            active_prefetch_.span_count = next_prefetch_.span_count;
+            active_prefetch_.valid = true;
+            next_prefetch_.span_count = 0u;
+            next_prefetch_.valid = false;
+            if (!prefetch_cancels_.empty()) {
+                for (const auto& [mask, value] : prefetch_cancels_) {
+                    for (Item& item : batch) {
+                        if (item.kind == Item::Request && (item.req.cancellation_tag & mask) == value) {
+                            item.cancelled = true;
+                        }
+                    }
+                }
+                prefetch_cancels_.clear();
+                active_prefetch_.invalidate_buffers();
             }
-            Item item = submitted_.pop_front();
-            if (fence) {
-                ++popped_fences;
-            } else {
-                ++req_count;
-                req_bytes += item.req.source_size;
-            }
-            batch.push_back(std::move(item));
-            if (fence) {
-                break;
-            }
+            prefetch_active_ = false;
+        } else {
+            pop_window_locked(batch, planner_);
         }
-        if (popped_fences != 0u) {
-            submitted_fences_.fetch_sub(popped_fences, std::memory_order_release);
-        }
-        submitted_count_.store(static_cast<uint32_t>(submitted_.size()), std::memory_order_release);
-        in_flight_ += batch.size();
     }
 
     const size_t batch_count = batch.size();
     {
         const ScopedActiveBatch active_batch(trace_now_ms());
         g_worker_batches.fetch_add(1, std::memory_order_relaxed);
-        std::vector<HResult>& results = reader.results;
-        results.assign(batch_count, kOk);
-        execute(reader, batch, results);
-        for (size_t i = 0; i < batch.size(); ++i) {
-            Item& item = batch[i];
-            if (item.kind == Item::Request) {
-                if (item.cancelled) {
-                    counters().requests_cancelled.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                Counters& c = counters();
-                c.requests_completed.fetch_add(1, std::memory_order_relaxed);
-                if (gdk::failed(results[i])) {
-                    c.requests_failed.fetch_add(1, std::memory_order_relaxed);
-                    record_failure(item, results[i], kDStorageCommandRequest);
-                    if (gdk::succeeded(hr_since_fence_)) {
-                        hr_since_fence_ = results[i];
-                    }
-                }
-            } else if (item.kind == Item::Status) {
-                item.status->complete(item.index, hr_since_fence_);
-                hr_since_fence_ = kOk;
-            } else {
-                const DStorageFenceSignalHook fence_hook = g_fence_signal_hook.load(std::memory_order_acquire);
-                const bool signaled = item.signal != 0 &&
-                                      (win32::SetEvent(item.signal) ||
-                                       (fence_hook != nullptr && fence_hook(item.signal, item.value)));
-                if (!signaled) {
-                    diag_once(once().bad_signal, "XCRDAPI: EnqueueSignal target " + hex64(item.signal) +
-                                                     " is not a Win32 event or registered ID3D12Fence");
-                }
-            }
-        }
+        execute(reader, batch);
         batch.clear();  // drop file / status references while keeping vector capacity
+        active_prefetch_.trim();
+        planner_.trim();
+        tracker_.trim();
         reader.trim_scratch_buffers();
         reader.trim_batch_vectors();
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     in_flight_ -= batch_count;
-    const bool more = !submitted_.empty();
+    const bool more = !submitted_.empty() || next_prefetch_.valid;
     if (!more) {
         scheduled_ = false;
     }
@@ -2931,13 +2911,57 @@ HResult DStorageQueue::deliver(const Item& item,
     return kOk;
 }
 
-void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results) {
+void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items) {
     std::vector<size_t>& mem_reads = reader.mem_reads;
     std::vector<size_t>& file_reads = reader.file_reads;
     std::vector<HostReader::ReadSpan>& spans = reader.spans;
     mem_reads.clear();
     file_reads.clear();
     spans.clear();
+
+    tracker_.begin_batch(items.size(), hr_since_fence_);
+    struct FifoCtx {
+        DStorageQueue* queue;
+        std::vector<Item>* items;
+    } fifo_ctx{this, &items};
+    const dp::FifoCallbacks fifo_cb{
+        &fifo_ctx,
+        [](void* raw, size_t i, int32_t hr, bool cancelled) {
+            auto* c = static_cast<FifoCtx*>(raw);
+            Item& item = (*c->items)[i];
+            if (cancelled) {
+                counters().requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            Counters& cnt = counters();
+            cnt.requests_completed.fetch_add(1, std::memory_order_relaxed);
+            if (gdk::failed(hr)) {
+                cnt.requests_failed.fetch_add(1, std::memory_order_relaxed);
+                c->queue->record_failure(item, hr, kDStorageCommandRequest);
+                diag_once(once().read_failed, "XCRDAPI: request failed with " + hr_text(hr));
+            }
+            if (item.file && audio_trace_enabled()) {
+                trace_audio_request(item.file->path(), item.req, hr, item.enqueued_ms);
+            }
+        },
+        [](void* raw, size_t i, int32_t seg_hr) {
+            auto* c = static_cast<FifoCtx*>(raw);
+            Item& item = (*c->items)[i];
+            item.status->complete(item.index, seg_hr);
+        },
+        [](void* raw, size_t i) {
+            auto* c = static_cast<FifoCtx*>(raw);
+            Item& item = (*c->items)[i];
+            const DStorageFenceSignalHook fence_hook = g_fence_signal_hook.load(std::memory_order_acquire);
+            const bool signaled = item.signal != 0 &&
+                                  (win32::SetEvent(item.signal) ||
+                                   (fence_hook != nullptr && fence_hook(item.signal, item.value)));
+            if (!signaled) {
+                diag_once(once().bad_signal, "XCRDAPI: EnqueueSignal target " + hex64(item.signal) +
+                                                 " is not a Win32 event or registered ID3D12Fence");
+            }
+        },
+    };
 
     // Fetch active BCPack tables at most once per batch instead of twice per BCPack request.
     std::shared_ptr<const bcpack::Tables> batch_bcpack_tables;
@@ -2952,11 +2976,16 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
 
     for (size_t i = 0; i < items.size(); ++i) {
         Item& item = items[i];
-        if (item.kind != Item::Request || item.cancelled) {
+        tracker_.configure_item(i, to_pipeline_kind(item.kind), item.cancelled);
+        if (item.kind != Item::Request) {
+            continue;
+        }
+        if (item.cancelled) {
+            tracker_.mark_completed_upfront(i, kOk);
             continue;
         }
         if (gdk::failed(item.error)) {
-            results[i] = item.error;
+            tracker_.mark_completed_upfront(i, item.error);
             continue;
         }
         const DStorageRequest& r = item.req;
@@ -2964,7 +2993,7 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
         if (opts.unknown_bits != 0) {
             diag_once(once().bad_options, "XCRDAPI: request options " + hex64(r.options) + " use unsupported bits " +
                                               hex64(opts.unknown_bits));
-            results[i] = com::E_NOTIMPL_HR;
+            tracker_.mark_completed_upfront(i, com::E_NOTIMPL_HR);
             continue;
         }
         if (opts.bcpack_mode != 0) {
@@ -2985,7 +3014,7 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                          std::to_string(r.destination_size) + " bytes, request '" + name + "'); " + why +
                          ", failing with E_NOTIMPL (BCPack request " + std::to_string(n) + ")");
                 }
-                results[i] = com::E_NOTIMPL_HR;
+                tracker_.mark_completed_upfront(i, com::E_NOTIMPL_HR);
                 continue;
             }
         }
@@ -3000,10 +3029,11 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             diag_once(once().bad_request, "XCRDAPI: request destination " + hex64(r.destination) + " size " +
                                               std::to_string(r.destination_size) + " cannot take " +
                                               std::to_string(out_size) + " bytes");
-            results[i] = com::E_INVALIDARG_HR;
+            tracker_.mark_completed_upfront(i, com::E_INVALIDARG_HR);
             continue;
         }
         if (r.source_size == 0) {
+            tracker_.mark_completed_upfront(i, kOk);
             continue;  // nothing to transfer
         }
         if (opts.source_memory) {
@@ -3012,6 +3042,7 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             file_reads.push_back(i);
         }
     }
+    tracker_.drain(fifo_cb);
 
     const bcpack::Tables* const tables = batch_bcpack_tables.get();
 
@@ -3034,20 +3065,18 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                  (r.destination <= r.source && (r.source - r.destination) >= out_size));
             const auto* direct_src =
                 disjoint ? static_cast<const uint8_t*>(com::guest_to_host(r.source, r.source_size)) : nullptr;
+            HResult hr = kOk;
             if (direct_src != nullptr) {
-                results[i] = deliver(item, direct_src, r.source_size, worker_reader, tables);
-                return;
+                hr = deliver(item, direct_src, r.source_size, worker_reader, tables);
+            } else if (!worker_reader.staging.resize(r.source_size)) {
+                hr = com::E_OUTOFMEMORY_HR;
+            } else if (!com::read_guest(r.source, worker_reader.staging.data(), worker_reader.staging.size())) {
+                hr = com::E_INVALIDARG_HR;
+            } else {
+                hr = deliver(item, worker_reader.staging.data(), worker_reader.staging.size(),
+                             worker_reader, tables);
             }
-            if (!worker_reader.staging.resize(r.source_size)) {
-                results[i] = com::E_OUTOFMEMORY_HR;
-                return;
-            }
-            if (!com::read_guest(r.source, worker_reader.staging.data(), worker_reader.staging.size())) {
-                results[i] = com::E_INVALIDARG_HR;
-                return;
-            }
-            results[i] = deliver(item, worker_reader.staging.data(), worker_reader.staging.size(),
-                                 worker_reader, tables);
+            tracker_.complete_item(i, hr, fifo_cb);
         };
         if (mem_reads.size() >= 2u) {
             scheduler().run_parallel(mem_reads.size(), reader, /*is_leaf=*/true, run_mem);
@@ -3071,9 +3100,6 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
         uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
         if (!counters().max_gap_explicit.load(std::memory_order_relaxed) && httpfs_client != nullptr) {
 #ifdef __EMSCRIPTEN__
-            // Under Wasm64 HTTPFS, allow gaps up to 512 KiB (payload_cap / 2, clamped to
-            // [64 KiB, 512 KiB]) so both 1 MiB SAB mailboxes and 4 MiB ScopedWin32HttpfsBridge
-            // coalesce nearby archive ranges instead of fragmenting into tiny range reads.
             const uint64_t scaled_gap = static_cast<uint64_t>(httpfs_payload_cap) / 2ull;
 #else
             const uint64_t scaled_gap = static_cast<uint64_t>(httpfs_payload_cap) / 4ull;
@@ -3107,11 +3133,6 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             g = h;
         }
 
-        // Fans out large contiguous file reads (>= 2 MiB) in 1 MiB parallel sub-range chunks
-        // across idle pool workers (adapting down only when an active HTTPFS transport advertises
-        // a smaller per-transfer payload_capacity). Skip Level-2 sub-range splitting whenever
-        // `spans.size() >= max_workers`, since all pool workers are already saturated by Level-1
-        // spans and chopping would only serialize extra reads on the same worker.
         const uint32_t max_workers = scheduler().max_parallel_workers();
         const bool allow_subrange_split =
             max_workers > 1u && spans.size() < static_cast<size_t>(max_workers);
@@ -3137,7 +3158,7 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             if (chunk_count < 2u) {
                 return worker_reader.read(file, offset, dst, size);
             }
-            constexpr size_t kInlineChunks = 32u;  // zero-alloc up to 32 MiB spans (8 MiB at 256 KiB cap)
+            constexpr size_t kInlineChunks = 32u;
             std::array<HResult, kInlineChunks> inline_hrs{};
             std::vector<HResult> overflow_hrs;
             HResult* chunk_hrs = inline_hrs.data();
@@ -3173,14 +3194,33 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             return kOk;
         };
 
-        // A read already issued by a batched group (see run_span_group): its result, and where it
-        // landed (the request's direct destination, or one of the worker's batch staging buffers).
-        // `pin` holds a direct destination's window slots from the lookup until the request is
-        // delivered, so no run relocation (O29) moves them in between (#2419).
+        // P1.3 (#2419): PreRead never holds guest_window::WritePin across blocking I/O; CPU-window
+        // reads land in staging first and acquire WritePin strictly around the microsecond memcpy.
         struct PreRead {
             HResult hr = kOk;
             const uint8_t* data = nullptr;
-            guest_window::WritePin pin;
+        };
+
+        auto write_plain_window_pinned = [&](const DStorageRequest& r, const uint8_t* src, size_t len,
+                                             uint64_t how) -> HResult {
+            guest_window::WritePin window_pin(r.destination, len);
+            void* direct = com::guest_to_host(r.destination, len);
+            if (direct != nullptr) {
+                xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, reinterpret_cast<uintptr_t>(direct), len,
+                                  how, r.destination, len);
+                const os::HostWriteScope host_write(direct, len);
+                std::memcpy(direct, src, len);
+                guest_window::mark_written(r.destination, len);
+                note_direct_window_write(r.destination, static_cast<const uint8_t*>(direct), len, how);
+                counters().bytes_delivered.fetch_add(len, std::memory_order_relaxed);
+                return kOk;
+            }
+            window_pin.release();
+            const HResult whr = write_destination(r, src, len);
+            if (gdk::succeeded(whr)) {
+                counters().bytes_delivered.fetch_add(len, std::memory_order_relaxed);
+            }
+            return whr;
         };
 
         auto read_single = [&](HostReader& worker_reader, size_t i, const PreRead* pre = nullptr) -> HResult {
@@ -3188,27 +3228,29 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             const DStorageRequest& r = item.req;
             const DStorageOptions opts = parse_dstorage_options(r.options);
             const bool plain = !opts.compressed() && !opts.physical_pages;
-            if (plain) {
-                guest_window::WritePin window_pin;
-                if (guest_window::translated(r.destination)) {
-                    window_pin = guest_window::WritePin(r.destination, r.source_size);
+            if (plain && guest_window::translated(r.destination)) {
+                if (pre != nullptr) {
+                    return gdk::failed(pre->hr)
+                               ? pre->hr
+                               : write_plain_window_pinned(r, pre->data, r.source_size, kBatchedRead);
                 }
+                if (!worker_reader.staging.resize(r.source_size)) {
+                    return com::E_OUTOFMEMORY_HR;
+                }
+                const HResult hr = read_range_maybe_parallel(
+                    worker_reader, item.file->host(), r.source_offset, worker_reader.staging.data(), r.source_size);
+                return gdk::failed(hr)
+                           ? hr
+                           : write_plain_window_pinned(r, worker_reader.staging.data(), r.source_size, kDirectRead);
+            }
+            if (plain) {
                 void* direct = com::guest_to_host(r.destination, r.source_size);
-                // #2419: a batched read that landed anywhere but where the window shows the
-                // destination now (staging, or a frame the slot no longer shows) is delivered below.
                 if (direct != nullptr && (pre == nullptr || pre->data == direct)) {
-                    if (pre == nullptr) {
-                        xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, reinterpret_cast<uintptr_t>(direct),
-                                          r.source_size, kDirectRead, r.destination, r.source_size);
-                    }
                     const HResult hr = pre != nullptr
                                            ? pre->hr
                                            : read_range_maybe_parallel(worker_reader, item.file->host(),
                                                                        r.source_offset, static_cast<uint8_t*>(direct),
                                                                        r.source_size);
-                    guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
-                    note_direct_window_write(r.destination, static_cast<const uint8_t*>(direct), r.source_size,
-                                             pre != nullptr ? kBatchedRead : kDirectRead);
                     if (gdk::succeeded(hr)) {
                         counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
                     }
@@ -3227,20 +3269,25 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                                    : deliver(item, worker_reader.staging.data(), r.source_size, worker_reader, tables);
         };
 
-        // Level-1 parallel span execution: each span reads into its worker's own staging buffer
-        // (overlapping HTTPFS lanes concurrently across workers) and fans out Level-2 leaf
-        // decompression/delivery across idle workers while keeping staging immutable.
         auto run_span = [&](size_t span_idx, HostReader& worker_reader, const PreRead* pre = nullptr) {
             const HostReader::ReadSpan& span = spans[span_idx];
             const size_t span_count = span.end - span.begin;
+            const Item& head = items[file_reads[span.begin]];
+            PreRead prefetched_pre{};
+            if (pre == nullptr && active_prefetch_.span_count > 0u) {
+                if (const uint8_t* pf = active_prefetch_.find(head.file.get(), span.start, span.length)) {
+                    prefetched_pre = PreRead{kOk, pf};
+                    pre = &prefetched_pre;
+                }
+            }
             if (span_count == 1u) {
-                results[file_reads[span.begin]] = read_single(worker_reader, file_reads[span.begin], pre);
+                const size_t req_idx = file_reads[span.begin];
+                tracker_.complete_item(req_idx, read_single(worker_reader, req_idx, pre), fifo_cb);
                 return;
             }
-            const Item& head = items[file_reads[span.begin]];
             if (pre == nullptr && !worker_reader.staging.resize(static_cast<size_t>(span.length))) {
                 for (size_t k = span.begin; k < span.end; ++k) {
-                    results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
+                    tracker_.complete_item(file_reads[k], read_single(worker_reader, file_reads[k]), fifo_cb);
                 }
                 return;
             }
@@ -3250,9 +3297,8 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                                                                worker_reader.staging.data(),
                                                                static_cast<uint32_t>(span.length));
             if (gdk::failed(hr)) {
-                // One of the ranges is bad (e.g. past the end): attribute errors request by request.
                 for (size_t k = span.begin; k < span.end; ++k) {
-                    results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
+                    tracker_.complete_item(file_reads[k], read_single(worker_reader, file_reads[k]), fifo_cb);
                 }
                 return;
             }
@@ -3267,8 +3313,9 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             auto deliver_one = [&](size_t offset_in_span, HostReader& deliver_reader) {
                 const size_t req_idx = file_reads[span.begin + offset_in_span];
                 const Item& item = items[req_idx];
-                results[req_idx] = deliver(item, span_bytes + (item.req.source_offset - span.start),
-                                           item.req.source_size, deliver_reader, tables);
+                const HResult dhr = deliver(item, span_bytes + (item.req.source_offset - span.start),
+                                            item.req.source_size, deliver_reader, tables);
+                tracker_.complete_item(req_idx, dhr, fifo_cb);
             };
             if (compressed_in_span >= 2u || (span_count >= 8u && span.length >= 256u * 1024u)) {
                 scheduler().run_parallel(span_count, worker_reader, /*is_leaf=*/true, deliver_one);
@@ -3279,13 +3326,10 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             }
         };
 
-        // With more spans than workers, one worker issues the reads of a group of spans together
-        // (dstorage_file_read_batch) so the same threads keep more range requests in flight.
-        size_t group_size = 1u;
-        if (httpfs_client != nullptr && httpfs_client->supports_readv() && spans.size() > max_workers) {
-            group_size = std::min<size_t>({counters().read_batch_depth.load(std::memory_order_relaxed),
-                                           kMaxReadBatchDepth, os::kHttpfsMaxReadv});
-        }
+        // P0.1 (#2419): enable readv whenever transport supports it and spans.size() >= 2.
+        const size_t group_size = dp::compute_readv_group_size(
+            httpfs_client != nullptr && httpfs_client->supports_readv(), spans.size(),
+            counters().read_batch_depth.load(std::memory_order_relaxed), kMaxReadBatchDepth, os::kHttpfsMaxReadv);
         auto run_span_group = [&](size_t group_idx, HostReader& worker_reader) {
             const size_t first = group_idx * group_size;
             const size_t last = std::min(first + group_size, spans.size());
@@ -3297,6 +3341,14 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             for (size_t k = first; k < last; ++k) {
                 const HostReader::ReadSpan& span = spans[k];
                 const Item& head = items[file_reads[span.begin]];
+                const size_t slot = k - first;
+                if (active_prefetch_.span_count > 0u) {
+                    if (const uint8_t* pf = active_prefetch_.find(head.file.get(), span.start, span.length)) {
+                        pre[slot] = PreRead{kOk, pf};
+                        pre_valid[slot] = true;
+                        continue;
+                    }
+                }
                 const bool single = span.end - span.begin == 1u;
                 const DStorageRequest& r = head.req;
                 const uint64_t read_size = single ? r.source_size : span.length;
@@ -3306,18 +3358,13 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                 uint8_t* dst = nullptr;
                 if (single) {
                     const DStorageOptions opts = parse_dstorage_options(r.options);
-                    if (!opts.compressed() && !opts.physical_pages) {
-                        if (guest_window::translated(r.destination)) {
-                            pre[k - first].pin = guest_window::WritePin(r.destination, r.source_size);
-                        }
+                    // P1.3 (#2419): only direct-read flat arena destinations; CPU-window destinations
+                    // always stage first so WritePin is never held across blocking readv I/O.
+                    if (!opts.compressed() && !opts.physical_pages && !guest_window::translated(r.destination)) {
                         dst = static_cast<uint8_t*>(com::guest_to_host(r.destination, r.source_size));
-                        if (dst != nullptr) {
-                            xmem_ring::record(xmem_ring::Kind::DsBegin, r.destination, reinterpret_cast<uintptr_t>(dst),
-                                              r.source_size, kBatchedRead, r.destination, r.source_size);
-                        }
                     }
                 }
-                UninitByteBuffer& buf = worker_reader.batch_staging[k - first];
+                UninitByteBuffer& buf = worker_reader.batch_staging[slot];
                 if (dst == nullptr) {
                     if (!buf.resize(static_cast<size_t>(read_size))) {
                         continue;
@@ -3326,8 +3373,8 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                 }
                 batch[m] = scarlett::DStorageBatchRead{head.file->host(), single ? r.source_offset : span.start, dst,
                                                        static_cast<uint32_t>(read_size), kOk};
-                batch_slot[m] = k - first;
-                pre[k - first].data = dst;
+                batch_slot[m] = slot;
+                pre[slot].data = dst;
                 ++m;
             }
             if (m >= 2u) {
@@ -3343,9 +3390,23 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             }
         };
 
-        if (group_size >= 2u) {
-            scheduler().run_parallel((spans.size() + group_size - 1u) / group_size, reader, /*is_leaf=*/false,
-                                     run_span_group);
+        const size_t work_groups =
+            group_size >= 2u ? ((spans.size() + group_size - 1u) / group_size) : spans.size();
+        const bool want_prefetch = max_workers > 1u && !next_prefetch_.valid && submitted_count() > 0u &&
+                                   !scheduler().has_ready_queue();
+        if (want_prefetch) {
+            scheduler().run_parallel(work_groups + 1u, reader, /*is_leaf=*/false,
+                                     [&](size_t idx, HostReader& worker_reader) {
+                                         if (idx == work_groups) {
+                                             try_prefetch_next_window(worker_reader, max_gap, max_span);
+                                         } else if (group_size >= 2u) {
+                                             run_span_group(idx, worker_reader);
+                                         } else {
+                                             run_span(idx, worker_reader);
+                                         }
+                                     });
+        } else if (group_size >= 2u) {
+            scheduler().run_parallel(work_groups, reader, /*is_leaf=*/false, run_span_group);
         } else if (spans.size() >= 2u) {
             scheduler().run_parallel(spans.size(), reader, /*is_leaf=*/false,
                                      [&](size_t span_idx, HostReader& worker_reader) { run_span(span_idx, worker_reader); });
@@ -3354,14 +3415,8 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
         }
     }
 
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (gdk::failed(results[i]) && items[i].kind == Item::Request && !items[i].cancelled) {
-            diag_once(once().read_failed, "XCRDAPI: request failed with " + hr_text(results[i]));
-        }
-        if (items[i].kind == Item::Request && items[i].file && audio_trace_enabled()) {
-            trace_audio_request(items[i].file->path(), items[i].req, results[i], items[i].enqueued_ms);
-        }
-    }
+    tracker_.finish(fifo_cb);
+    hr_since_fence_ = tracker_.hr_since_fence();
 }
 
 class DStorageFactory final : public com::ComObject {

@@ -63,6 +63,7 @@ add_library(playgta6_core STATIC
     os/xasync_provider.cpp
     os/xbox_offline.cpp
     os/xbox_scarlett.cpp
+    os/dstorage_pipeline.cpp
     os/xbox_middleware.cpp
     os/win32_loader.cpp
     os/guest_heap.cpp
@@ -967,6 +968,10 @@ else()
     add_executable(test_dstorage_inflater_fast tests/test_dstorage_inflater_fast.cpp)
     target_link_libraries(test_dstorage_inflater_fast PRIVATE playgta6_core)
     add_test(NAME test_dstorage_inflater_fast COMMAND test_dstorage_inflater_fast)
+
+    add_executable(test_dstorage_pipeline ../tests/test_dstorage_pipeline.cpp)
+    target_link_libraries(test_dstorage_pipeline PRIVATE playgta6_core)
+    add_test(NAME playgta6_dstorage_pipeline_tests COMMAND test_dstorage_pipeline)
 
     add_executable(test_httpfs_pgim_reader ../tests/test_httpfs_pgim_reader.cpp)
     target_link_libraries(test_httpfs_pgim_reader PRIVATE playgta6_core)
