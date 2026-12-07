@@ -4,7 +4,8 @@
 Merge / incremental update / minify:
     python tools/merge_wgsl_packs.py a.wgsl.pack b.wgsl.pack --out merged.wgsl.pack \
         [--force-v2] [--minify-wgsl] [--minify-mode {line,compact,aggressive}] \
-        [--in-place] [--fail-on-stage-conflict] [--prefer-first] [--keep-orphan-vs] [--verify] [--json]
+        [--in-place] [--fail-on-stage-conflict] [--prefer-first] [--keep-orphan-vs] \
+        [--require-sidecars] [--allow-missing-sidecars] [--verify] [--json]
 
 Missing-shader diff against an existing WGPK v1/v2 pack + `.reflect.json`:
     python tools/merge_wgsl_packs.py diff --pack existing.wgsl.pack \
@@ -76,6 +77,7 @@ STAGE_VERTEX = 1
 STAGE_COMPUTE = 3
 
 WGSL_MINIFY_MODES: tuple[str, ...] = ("line", "compact", "aggressive")
+_SIBLING_PACK_SUMMARIES: tuple[str, ...] = ("pack-summary.json", "pack.json")
 
 # W3C WGSL §3.1 line breaks: LF, VT, FF, CR, NEL, LS, PS.
 _WGSL_LINE_BREAK_CHARS = "\n\r\x0b\x0c\x85\u2028\u2029"
@@ -1444,6 +1446,24 @@ def _stage_names_from_mask(mask: int) -> list[str]:
     return sorted(name for code, name in STAGE_CODE_TO_NAME.items() if mask & (1 << code))
 
 
+def _check_sidecar_guard(
+    missing_entries: list[tuple[str, str | None]], present_count: int, *, verify: bool, require_sidecars: bool, allow_missing_sidecars: bool
+) -> list[str]:
+    if not missing_entries:
+        return []
+    is_mixed = present_count > 0
+    has_sibling = any(sib is not None for _lbl, sib in missing_entries)
+    detail = ", ".join(f"{lbl} (sibling {sib})" if sib else lbl for lbl, sib in missing_entries)
+    reason = "mixed reflected/unreflected merge" if is_mixed else "missing reflection sidecar(s)"
+    msg = f"{reason}: missing {detail}; run tools/stage_reflection_sidecar.py first (or pass --allow-missing-sidecars)"
+    if (require_sidecars or (verify and is_mixed)) and not allow_missing_sidecars:
+        raise ValueError(msg)
+    if is_mixed or has_sibling or require_sidecars:
+        print(f"warning: {msg}", file=sys.stderr)
+        return [lbl for lbl, _sib in missing_entries]
+    return []
+
+
 def merge(
     pack_paths: list[Path],
     out: Path,
@@ -1454,6 +1474,8 @@ def merge(
     fail_on_stage_conflict: bool = False,
     prefer_first: bool = False,
     drop_orphan_vs: bool = True,
+    require_sidecars: bool = False,
+    allow_missing_sidecars: bool = False,
 ) -> dict[str, Any]:
     if not pack_paths:
         raise ValueError("at least one input .wgsl.pack is required")
@@ -1470,23 +1492,26 @@ def merge(
     stage_mask_by_hash: dict[int, int] = {}
     sidecar_header_meta: dict[str, Any] | None = None
     max_sidecar_version: int | None = None
+    present_sidecar_count = 0
+    missing_sidecar_entries: list[tuple[str, str | None]] = []
     seen_total = 0
 
     for idx, pack_path in enumerate(pack_paths):
         toc = read_toc(pack_path)
         input_entry_counts.append(len(toc))
         sc = load_sidecar(pack_path)
-        sc_map = (
-            _sidecar_stages_by_hash(sc, _sanitize_label(pack_path.with_name(pack_path.name + ".reflect.json")))
-            if sc is not None
-            else {}
-        )
+        sc_label = _sanitize_label(pack_path.with_name(pack_path.name + ".reflect.json"))
+        sc_map = _sidecar_stages_by_hash(sc, sc_label) if sc is not None else {}
         if sc is not None:
+            present_sidecar_count += 1
             if sidecar_header_meta is None:
                 sidecar_header_meta = {k: v for k, v in sc.items() if k != "stages"}
             ver = int(sc.get("version", 1))
             if max_sidecar_version is None or ver > max_sidecar_version:
                 max_sidecar_version = ver
+        else:
+            sibling = next((n for n in _SIBLING_PACK_SUMMARIES if (pack_path.parent / n).is_file()), None)
+            missing_sidecar_entries.append((sc_label, sibling))
         for h, stage, offset, length in toc:
             seen_total += 1
             stage_mask_by_hash[h] = stage_mask_by_hash.get(h, 0) | (1 << stage)
@@ -1500,6 +1525,10 @@ def merge(
                 else:
                     winning_sidecar.pop(h, None)
         del toc, sc, sc_map
+
+    warned_missing_sidecars = _check_sidecar_guard(
+        missing_sidecar_entries, present_sidecar_count, verify=verify, require_sidecars=require_sidecars, allow_missing_sidecars=allow_missing_sidecars
+    )
 
     unique_total = len(best)
     orphan_vs_count = 0
@@ -1635,6 +1664,8 @@ def merge(
         "pack_version": version,
         "pack_bytes": pack_bytes,
     }
+    if warned_missing_sidecars:
+        summary["missing_sidecars"] = warned_missing_sidecars
     if stage_conflict_hashes:
         summary["stage_conflict_samples"] = [
             {
@@ -1841,6 +1872,8 @@ def main(argv: list[str] | None = None) -> int:
         help="keep leftover vertex-stage versions of shaders whose current version is mesh-compute "
         "(dropped by default; needs the sidecar's mesh_output)",
     )
+    ap.add_argument("--require-sidecars", action="store_true", help="fail if any input lacks a .reflect.json sidecar")
+    ap.add_argument("--allow-missing-sidecars", action="store_true", help="allow missing .reflect.json sidecars (warns)")
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
     args = ap.parse_args(raw_argv)
 
@@ -1861,6 +1894,8 @@ def main(argv: list[str] | None = None) -> int:
             fail_on_stage_conflict=args.fail_on_stage_conflict,
             prefer_first=args.prefer_first,
             drop_orphan_vs=not args.keep_orphan_vs,
+            require_sidecars=args.require_sidecars,
+            allow_missing_sidecars=args.allow_missing_sidecars,
         )
     except OSError as exc:
         print(f"error: {_format_os_error(exc)}", file=sys.stderr)
