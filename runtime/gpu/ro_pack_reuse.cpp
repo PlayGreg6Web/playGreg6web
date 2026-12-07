@@ -880,6 +880,16 @@ Send SubmitState::decide(const Segment& seg, const Segments& all) {
     return Send::Part;
 }
 
+void SubmitState::note_device_generation(uint32_t gen) {
+    if (gen <= device_gen_) {
+        return;  // monotonic; a thread whose host env has no ring reads 0
+    }
+    device_gen_ = gen;
+    ++stats_.device_resets;
+    tracker_.invalidate_all();
+    built_.clear();  // per copy builds too: every segment's next decide is a miss_unbuilt
+}
+
 void SubmitState::note_sent(const Segment& seg, const Segments& all, Send send) {
     std::map<uint64_t, Built>& m = built_[seg.place.buffer_id];
     const uint64_t lo = seg.place.offset;
