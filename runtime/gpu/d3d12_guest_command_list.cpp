@@ -702,6 +702,7 @@ struct CommandListAux {
     uint64_t depth_srv_sync_refreshes = 0;
     uint64_t resolves_emitted = 0;
     uint64_t resolves_fallback = 0;
+    std::vector<ComputeReadbackDedup::ScopedRelease> compute_readback_leases;
 
     static void trim_scratch(std::vector<uint8_t>& buf) noexcept {
         buf.clear();
@@ -754,6 +755,7 @@ struct CommandListAux {
         depth_srv_sync_refreshes = 0;
         resolves_emitted = 0;
         resolves_fallback = 0;
+        compute_readback_leases.clear();
     }
 };
 
@@ -1967,6 +1969,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
         parts[i].clear();
     }
     device.begin_submission();
+    device.readbacks().poll_nonblocking();
     for (CommandList* list : resolved) {
         list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
     }
@@ -3497,25 +3500,29 @@ void CommandList::record_readback(GpuOpcode opcode, const void* payload, uint32_
 }
 
 void CommandList::issue_readbacks() {
+    CommandListAux* aux = nullptr;
+    size_t lease_idx = 0;
     for (const ReadbackRecord& r : readbacks_) {
         if (!r.retile) {
             const uint32_t seq = device_->readbacks().issue(r.guest_va, r.bytes);
             encoder_.patch(r.seq_offset, &seq, sizeof(seq));
             continue;
         }
-        // Backlog 8: the bytes land in a scratch buffer of this execution (pre-filled with a sentinel
-        // so a read-back that never wrote is told apart); the completion re-tiles them into the guest
-        // surface and marks it written. Nothing is written unless the GPU result arrived.
-        // #2419: with the opt-in read-back guard (readback_scratch_guard.h) the scratch has canaries
-        // and is quarantined after release, so a late consumer write is reported, not a heap corruption.
+        // Backlog 8 / #2419: speculative compute-texture read-backs run on the non-blocking
+        // DoneBlock (never park guest fences), re-tile into guest memory, and release dedup.
+        if (aux == nullptr) aux = &aux_of(this);
+        std::shared_ptr<ComputeReadbackDedup::ScopedRelease> lease;
+        if (lease_idx < aux->compute_readback_leases.size() && aux->compute_readback_leases[lease_idx]) {
+            lease = std::make_shared<ComputeReadbackDedup::ScopedRelease>(std::move(aux->compute_readback_leases[lease_idx]));
+        }
+        ++lease_idx;
         const size_t scratch_bytes = static_cast<size_t>(r.retile_plan.linear_bytes);
         readback_guard::Guard& guard = readback_guard::global();
         uint64_t guard_gen = 0;
         std::shared_ptr<uint8_t> scratch;
         if (guard.enabled()) {
-            scratch = guard.allocate(scratch_bytes,
-                                     reinterpret_cast<const std::atomic<uint32_t>*>(device_->readbacks().done_address()),
-                                     &guard_gen);
+            const auto* nb_done = reinterpret_cast<const std::atomic<uint32_t>*>(device_->readbacks().nonblocking_done_address());
+            scratch = guard.allocate(scratch_bytes, nb_done, &guard_gen);
         }
         if (!scratch) {
             auto vec = std::make_shared<std::vector<uint8_t>>(scratch_bytes);
@@ -3528,32 +3535,29 @@ void CommandList::issue_readbacks() {
         const uint64_t cpu_va = r.retile_cpu_va;
         Device* const dev = device_.get();
         const uint32_t tex_id = r.retile_texture_id;
-        const uint32_t seq = device_->readbacks().issue_with_completion(
-            0, 0, ReadbackKind::Texture, 0u, [scratch, scratch_bytes, guard_gen, plan, cpu_va, dev, tex_id]() {
-                if (guard_gen != 0) {
-                    readback_guard::global().note_completed(guard_gen);
-                }
+        const uint32_t seq = device_->readbacks().issue_nonblocking_with_completion(
+            0, scratch_bytes, ReadbackKind::SpeculativeComputeTexture, tex_id,
+            [scratch, scratch_bytes, guard_gen, plan, cpu_va, dev, tex_id, lease = std::move(lease)]() {
+                if (guard_gen != 0) readback_guard::global().note_completed(guard_gen);
                 void* host = com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes));
                 if (host != nullptr &&
                     compute_readback::retile_into_guest(plan, scratch.get(), scratch_bytes,
                                                         static_cast<uint8_t*>(host),
                                                         static_cast<size_t>(plan.surface_bytes))) {
                     os::guest_window::mark_written(cpu_va, static_cast<size_t>(plan.surface_bytes));
-                    // Host-originated write: remember its hash so it is not mistaken for a guest write.
                     dev->note_texture_readback_retiled(tex_id, cpu_va, static_cast<size_t>(plan.surface_bytes));
                     count_work(Work::ComputeTextureRetiled);
                 } else {
                     count_work(Work::ComputeTextureRetileDiscarded);
                 }
+                if (lease) lease->reset();
+                else dev->readbacks().compute_dedup().release(tex_id, plan.mip);
             });
         encoder_.patch(r.seq_offset, &seq, sizeof(seq));
-        if (guard_gen != 0) {
-            guard.set_seq(guard_gen, seq);
-        }
+        if (guard_gen != 0) guard.set_seq(guard_gen, seq);
     }
-    if (!readbacks_.empty()) {
-        readback_guard::global().sweep();
-    }
+    if (aux != nullptr) aux->compute_readback_leases.clear();
+    if (!readbacks_.empty()) readback_guard::global().sweep();
 }
 
 // Backlog 8: a compute pass wrote a float texture the title reads on the CPU (ocean height /
@@ -3567,6 +3571,9 @@ void CommandList::emit_compute_texture_readbacks() {
     if (compute_written_.empty()) {
         return;
     }
+    device_->readbacks().poll_nonblocking();
+    ComputeReadbackDedup& dedup = device_->readbacks().compute_dedup();
+    const uint64_t present_epoch = std::max(device_->presents(), device_->present_epoch());
     constexpr size_t kMaxPerList = 4;
     constexpr uint64_t kMaxBytesPerList = 2ull << 20;
     std::vector<bridge::CommandListBridge::WrittenTexture> written;
@@ -3599,6 +3606,10 @@ void CommandList::emit_compute_texture_readbacks() {
         if (cpu_va == 0 || com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes)) == nullptr) {
             continue;
         }
+        if (!dedup.try_acquire(tt.resource_id, plan.mip, present_epoch)) {
+            continue;
+        }
+        ComputeReadbackDedup::ScopedRelease lease(&dedup, tt.resource_id, plan.mip);
         GpuReadbackTexturePayload p{};
         p.texture_id = tt.resource_id;
         p.mip_level = plan.mip;
@@ -3608,7 +3619,7 @@ void CommandList::emit_compute_texture_readbacks() {
         p.bytes_per_row = plan.row_bytes;
         p.rows_per_image = plan.mip_height;
         p.dst_size = plan.linear_bytes;
-        p.done_addr = device_->readbacks().done_address();
+        p.done_addr = device_->readbacks().nonblocking_done_address();
         const size_t at = bridge_.Readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tt.resource_id);
         if (at == SIZE_MAX) {
             continue;
@@ -3620,6 +3631,7 @@ void CommandList::emit_compute_texture_readbacks() {
         r.retile_cpu_va = cpu_va;
         r.retile_texture_id = tt.resource_id;
         readbacks_.push_back(r);
+        aux_of(this).compute_readback_leases.push_back(std::move(lease));
         device_->note_texture_readback_pending(tt.resource_id);
         count_work(Work::ComputeTextureReadbacks);
         total += plan.linear_bytes;

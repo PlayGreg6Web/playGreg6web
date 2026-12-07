@@ -560,7 +560,13 @@ bool ReadbackGate::try_poll_nonblocking(uint64_t seq) {
 }
 
 size_t ReadbackGate::poll_nonblocking() {
-    return poll_nonblocking_state(*state_);
+    State& st = *state_;
+    if (st.fast_nb_in_flight_.load(std::memory_order_acquire) == 0 ||
+        st.nb_done_.count.load(std::memory_order_acquire) ==
+            st.fast_nb_done_last_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    return poll_nonblocking_state(st);
 }
 
 uint64_t ReadbackGate::effective_done_locked(State& st, uint64_t done) {
@@ -755,6 +761,7 @@ size_t ReadbackGate::reset(bool release_parked) {
     cleared_evicted.clear();
     cleared_nb_ranges.clear();
     cleared_nb_evicted.clear();
+    st.compute_dedup_.reset();
     return cleared_count;
 }
 
