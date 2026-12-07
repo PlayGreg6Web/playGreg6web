@@ -70,6 +70,7 @@
 #include "gpu/uav_clear_bridge.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
+#include "gpu/state_bridge_prune.h"
 #include "gpu/texture_va_lookup.h"
 #include "gpu/uav_draw_target.h"
 
@@ -788,11 +789,10 @@ public:
     uav_draw_target::CacheStats uav_dummy_target_stats() const noexcept { return uav_draw_targets_.stats(); }
 
 private:
-    friend class CommandListBridge;
-    friend class GraphicsPipelineState;
-    friend class ComputePipelineState;
-    friend class MeshPipelineState;
+    friend class CommandListBridge; friend class GraphicsPipelineState;
+    friend class ComputePipelineState; friend class MeshPipelineState;
     friend struct StencilTwinDawnTestAccess;  // tests/test_native_executor.cpp
+    friend struct prune::StateBridgePruner;
     friend uint64_t hash_sampler_payload(const GpuCreateSampler2Payload& payload) noexcept;
     friend uint64_t hash_view_record(const ViewRecord& record) noexcept;
 
@@ -1406,7 +1406,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> buffer_va_;                  // id -> va
     std::unordered_map<uint32_t, uint64_t> buffer_allocated_;           // id -> WebGPU buffer size
     TextureVaIndex textures_by_va_;                                     // descriptor address -> live owners (oldest->newest)
-    std::unordered_set<uint32_t> retired_resources_;  // see retired(); an id registered again leaves it
+    std::unordered_map<uint32_t, uint64_t> retired_resources_;  // id -> retired present; see retired()
     std::atomic<uint64_t> retire_epoch_{0};
     storage_home_reloc::Pool storage_home_reloc_;
     std::atomic<uint64_t> residency_epoch_{0};
@@ -1562,6 +1562,7 @@ private:
     std::vector<uint32_t> deferred_destroys_;
     std::unordered_set<uint32_t> deferred_destroy_set_;
     uint64_t synced_present_count_ = 0;
+    mutable prune::DevicePruneState prune_state_;
 
     gpu::BindGroupBudget bind_group_budget_;
     std::atomic<uint64_t> next_budget_owner_id_{1};
@@ -1961,7 +1962,7 @@ public:
     const DispatchClampBatch& dispatch_clamp_batch() const noexcept { return dispatch_clamp_batch_; }
 
 private:
-    friend class StateBridgeDevice;
+    friend class StateBridgeDevice; friend struct prune::StateBridgePruner;
     // Applies the RT gate and binds the arena group (3) for an RT-class compute pipeline; false: skipped.
     bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr,
                              const st_spill::Slice* st_spill_slice = nullptr);

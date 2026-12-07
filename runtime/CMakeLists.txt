@@ -83,6 +83,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
     gpu/state_bridge_mesh_indirect.cpp
+    gpu/state_bridge_prune.cpp
     gpu/depth_twin_helpers.cpp
     gpu/msaa_resolve_helpers.cpp
     gpu/uav_clear_bridge.cpp
@@ -524,6 +525,10 @@ else()
     target_compile_definitions(test_state_bridge PRIVATE
         PG6_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures")
     add_test(NAME state_bridge_tests COMMAND test_state_bridge)
+
+    add_executable(test_state_bridge_memory_bounds ../tests/test_state_bridge_memory_bounds.cpp)
+    target_link_libraries(test_state_bridge_memory_bounds PRIVATE playgta6_core)
+    add_test(NAME test_state_bridge_memory_bounds COMMAND test_state_bridge_memory_bounds)
 
     add_executable(test_state_bridge_indirect_redirects tests/test_state_bridge_indirect_redirects.cpp)
     target_link_libraries(test_state_bridge_indirect_redirects PRIVATE playgta6_core)

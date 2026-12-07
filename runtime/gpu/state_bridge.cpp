@@ -312,7 +312,7 @@ bool StateBridgeDevice::retired(uint32_t resource_id) const {
         return false;
     }
     std::shared_lock lock(resources_mutex_);
-    return retired_resources_.count(resource_id) != 0;
+    return !retired_resources_.empty() && retired_resources_.count(resource_id) != 0;
 }
 
 bool StateBridgeDevice::any_retired_resources(std::span<const uint32_t> resource_ids) const {
@@ -443,7 +443,7 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
             }
             buffer_allocated_.erase(resource_id);
             if (known) {
-                retired_resources_.insert(resource_id);
+                prune::StateBridgePruner::record_retired_locked(*this, resource_id);
                 retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
@@ -540,6 +540,7 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     invalidated_resources->insert(invalidated_resources->end(), ids.begin(), ids.end());
     invalidated_resources->insert(invalidated_resources->end(), retired_intermediates.begin(),
                                   retired_intermediates.end());
+    prune::StateBridgePruner::on_unregister_batch(*this);
 }
 
 void StateBridgeDevice::attach_bridge(CommandListBridge* bridge) {
@@ -606,10 +607,12 @@ void StateBridgeDevice::compact_device_shared_links_locked() {
         if (ids.empty()) {
             it = device_shared_by_resource_.erase(it);
         } else {
+            prune::trim_vector_capacity(ids, prune::kSharedVecCapTrimFloor);
             ++it;
         }
     }
     stale_shared_resource_links_ = 0;
+    prune_state_.stale_shared_links.store(0u, std::memory_order_relaxed);
 }
 
 void StateBridgeDevice::compact_warm_shared_lru_locked() {
@@ -653,6 +656,7 @@ void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_e
             }
         } else {
             ++stale_shared_resource_links_;
+            prune_state_.stale_shared_links.store(stale_shared_resource_links_, std::memory_order_relaxed);
         }
     }
     device_shared_groups_.erase(it);
@@ -662,6 +666,7 @@ void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_e
         warm_shared_lru_.clear();
         warm_shared_count_ = 0;
         stale_shared_resource_links_ = 0;
+        prune_state_.stale_shared_links.store(0u, std::memory_order_relaxed);
     } else if (stale_shared_resource_links_ > device_shared_groups_.size() * 2 + 256) {
         compact_device_shared_links_locked();
     }
@@ -1076,6 +1081,7 @@ bool StateBridgeDevice::destroy_or_defer_resource(uint32_t resource_id, CommandE
             }
             return true;
         }
+        resource_last_use_.erase(resource_id);
     }
     bind_group_trace::note_destroy_emitted(resource_id);
     encoder.destroy_resource(resource_id);
@@ -1104,6 +1110,7 @@ bool StateBridgeDevice::take_deferred_destroy(uint32_t resource_id, CommandEncod
             deferred_destroys_.erase(
                 std::remove(deferred_destroys_.begin(), deferred_destroys_.end(), resource_id),
                 deferred_destroys_.end());
+            resource_last_use_.erase(resource_id);
             found = true;
         }
     }
@@ -1142,6 +1149,9 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
             to_destroy.swap(deferred_destroys_);
             deferred_destroy_set_.clear();
             frame_used_resources_.clear();
+            for (const uint32_t id : to_destroy) {
+                resource_last_use_.erase(id);
+            }
         } else {
             std::vector<uint32_t> still_deferred;
             still_deferred.reserve(deferred_destroys_.size());
@@ -1150,6 +1160,7 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
                     still_deferred.push_back(id);
                 } else {
                     deferred_destroy_set_.erase(id);
+                    resource_last_use_.erase(id);
                     to_destroy.push_back(id);
                 }
             }
@@ -1196,6 +1207,7 @@ bool StateBridgeDevice::advance_present_frame(uint64_t present_count, CommandEnc
         enforce_bind_group_budget(nullptr, /*force=*/true);  // the lists just unpinned: new candidates
     }
     flush_deferred_destroys_impl(encoder, true);
+    prune::StateBridgePruner::on_present_frame(*this, present_count);
     return true;
 }
 
@@ -3988,6 +4000,7 @@ uint32_t StateBridgeDevice::intern_view(const ViewRecord& record, bool mark_dept
     if (!free_views_.empty()) {
         id = free_views_.back();
         free_views_.pop_back();
+        prune_state_.free_view_count.store(free_views_.size(), std::memory_order_relaxed);
         views_[id - 1] = record;
     } else {
         views_.push_back(record);
@@ -4027,6 +4040,7 @@ std::vector<uint32_t> StateBridgeDevice::retire_views(uint32_t texture_id) {
         free_views_.push_back(id);
         retired.push_back(id);
     }
+    prune_state_.free_view_count.store(free_views_.size(), std::memory_order_relaxed);
     adjust_gauge(g_live_views, views_tracked_, view_ids_.size());
     return retired;
 }
@@ -4675,8 +4689,8 @@ void CommandListBridge::unpin_all_budget_bind_groups_locked() {
         return;
     }
     device_.bind_group_budget().unpin_batch(pinned_budget_bgs_);
-    pinned_budget_bgs_.clear();
-    pinned_budget_set_.clear();
+    prune::clear_and_trim_vector(pinned_budget_bgs_, prune::kCmdListEntryFloor);
+    prune::clear_and_trim_hash_container(pinned_budget_set_, prune::kCmdListHashBucketFloor);
 }
 
 void CommandListBridge::try_unpin_if_executed() {
@@ -4876,7 +4890,9 @@ void CommandListBridge::clear_recorded_resources(bool executed) {
     if (!executed_) {
         device_.recorded_counts_.release_all(recorded_resources_);
     }
-    recorded_resources_.clear();
+    if (!recorded_resources_.empty()) {
+        prune::clear_and_trim_hash_container(recorded_resources_, prune::kCmdListHashBucketFloor);
+    }
     executed_ = executed;
 }
 
@@ -4939,9 +4955,9 @@ void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& 
 }
 
 void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
-    dispatch_written_.clear();
+    prune::clear_and_trim_vector(dispatch_written_, prune::kCmdListEntryFloor);
     dyn_list_serial_ = 0;
-    rt_ranges_.clear();
+    prune::clear_and_trim_vector(rt_ranges_, prune::kCmdListEntryFloor);
     ro_pack_resolve_cache_.clear(nullptr);
     st_spill_resolve_cache_.clear(nullptr);
     pending_st_spill_active_ = false;
@@ -4985,13 +5001,13 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
                 device_.destroy_or_defer_resource(id, encoder_);
             }
         }
-        render_groups_.clear();
-        compute_groups_.clear();
-        scoped_bind_groups_.clear();
-        memory_groups_.clear();
-        memory_group_index_.clear();
+        prune::clear_and_trim_vector(render_groups_, prune::kCmdListEntryFloor);
+        prune::clear_and_trim_vector(compute_groups_, prune::kCmdListEntryFloor);
+        prune::clear_and_trim_hash_container(scoped_bind_groups_, prune::kCmdListHashBucketFloor);
+        prune::clear_and_trim_vector(memory_groups_, prune::kCmdListEntryFloor);
+        prune::clear_and_trim_hash_container(memory_group_index_, prune::kCmdListHashBucketFloor);
         memory_filter_.clear();
-        slot_traces_.clear();
+        prune::clear_and_trim_vector(slot_traces_, prune::kCmdListEntryFloor);
         const bind_group_trace::ReasonScope refresh_reason(bind_group_trace::Reason::RefreshOwned);
         if (device_.is_device_shared_mode()) {
             for (const uint32_t id : refresh_owned_ids_) {
@@ -5006,11 +5022,11 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
                 device_.destroy_or_defer_resource(id, encoder_);
             }
         }
-        refresh_owned_ids_.clear();
+        prune::clear_and_trim_vector(refresh_owned_ids_, prune::kCmdListEntryFloor);
         for (const uint32_t wid : warm_evict_scratch_) {
             device_.defer_destroy_resource(wid);
         }
-        warm_evict_scratch_.clear();
+        prune::clear_and_trim_vector(warm_evict_scratch_, prune::kCmdListEntryFloor);
     }
     if (device_.bind_group_budget().over_limit()) {  // this list just unpinned: new candidates
         device_.enforce_bind_group_budget(device_.is_device_shared_mode() ? nullptr : &encoder_, /*force=*/true);
@@ -5020,7 +5036,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     root_args_.reset();
     resource_states_.reset();
     usage_scope_.clear();
-    usage_conflicts_.clear();
+    prune::clear_and_trim_vector(usage_conflicts_, prune::kCmdListEntryFloor);
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
     mesh_pso_ = nullptr;

@@ -22,6 +22,7 @@
 #include "gpu/gpu_va_watch.h"
 #include "gpu/promoted_copy_convert.h"
 #include "gpu/readback_scratch_guard.h"
+#include "gpu/state_bridge_prune.h"
 #include "os/guest_window.h"
 #include "os/os_shim.h"
 #include "os/thread_spans.h"
@@ -578,7 +579,7 @@ struct CommandListAux {
                     }
                 }
             }
-            occupied.clear();
+            bridge::prune::clear_and_trim_vector(occupied, bridge::prune::kCmdListEntryFloor);
             constexpr size_t kMaxRetainedSlots = 4096u;
             if (slots.size() > kMaxRetainedSlots) {
                 std::vector<const com::ComObject*>().swap(slots);
@@ -748,7 +749,7 @@ struct CommandListAux {
         pinned_set.clear();
         depth_twin.reset();
         ++depth_write_epoch;
-        deferred_meta.clear();
+        bridge::prune::clear_and_trim_vector(deferred_meta, bridge::prune::kCmdListEntryFloor);
         depth_srv_sync_flushes = 0;
         depth_srv_sync_refreshes = 0;
         resolves_emitted = 0;
@@ -2091,25 +2092,25 @@ Resource* CommandList::resource(const InterfaceArg<IResourceHost>& arg) const {
 }
 
 void CommandList::reset(PipelineState* initial_state) {
-    // A list keeps its encoder between recordings; one burst (a load-time upload) left it at its largest
-    // recording for good, ~0.9 GiB of malloc over the lists of a boot (#2419).
-    constexpr size_t kListEncoderFloor = size_t{256} << 10;
-    encoder_.clear_and_trim(kListEncoderFloor);
-    deferred_.clear();
-    immediate_writes_.clear();
-    readbacks_.clear();
-    compute_written_.clear();
+    // A list keeps its encoder and per-recording vectors between recordings; one burst (a load-time
+    // upload or spike) would leave them at peak capacity forever (#2419). Trim excess above 4x recent
+    // recording size and floor while keeping steady-state recording zero-alloc.
+    encoder_.clear_and_trim(bridge::prune::kListEncoderByteFloor);
+    bridge::prune::clear_and_trim_vector(deferred_, bridge::prune::kCmdListEntryFloor);
+    bridge::prune::clear_and_trim_vector(immediate_writes_, bridge::prune::kCmdListEntryFloor);
+    bridge::prune::clear_and_trim_vector(readbacks_, bridge::prune::kCmdListEntryFloor);
+    bridge::prune::clear_and_trim_vector(compute_written_, bridge::prune::kCmdListEntryFloor);
     graphics_root_args_ = {};
     graphics_root_signature_ = nullptr;
     vertex_buffers_ = {};
     index_buffer_ = {};
-    rtv_handles_.clear();
+    bridge::prune::clear_and_trim_vector(rtv_handles_, bridge::prune::kCmdListEntryFloor);
     dsv_handle_ = 0;
     rect_list_ = false;
-    rect_expansions_.clear();
+    bridge::prune::clear_and_trim_vector(rect_expansions_, bridge::prune::kCmdListEntryFloor);
     rect_buffers_used_ = 0;
     bridge_vb_views_ = {};
-    pinned_.clear();
+    bridge::prune::clear_and_trim_vector(pinned_, bridge::prune::kCmdListEntryFloor);
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
     aux_of(this).reset_all();
