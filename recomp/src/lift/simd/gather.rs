@@ -20,7 +20,7 @@
 use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use super::super::{FunctionLifter, R, imm, unsupported};
-use super::{Elem, Intr, Ty};
+use super::{Elem, Intr, Ty, is_all_ones_vec};
 
 /// Element geometry of an AVX2 gather instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,21 +147,41 @@ impl FunctionLifter<'_> {
         let dst_halves_n: u32 = if dst.is_ymm() { 2 } else { 1 };
         let idx_halves_n: u32 = if idx.is_ymm() { 2 } else { 1 };
 
-        // Pre-read dst, index, and mask bitmasks in the dominating entry block before branching.
-        let mut dst_halves = Vec::with_capacity(dst_halves_n as usize);
-        let mut mask_bms: Vec<Option<String>> = Vec::with_capacity(dst_halves_n as usize);
-        for h in 0..dst_halves_n {
-            dst_halves.push(self.xget_half(dst, h, g.data)?);
-            let mh = self.xget_half(mask_reg, h, g.data)?;
-            if mh == "zeroinitializer" {
-                mask_bms.push(None);
-            } else {
-                mask_bms.push(Some(self.intr(Intr::Bitmask, Ty::v(g.data), &[&mh])));
-            }
+        enum GatherMask {
+            Zero,
+            AllOnes,
+            Dynamic(String),
         }
-        let mut idx_halves = Vec::with_capacity(idx_halves_n as usize);
-        for h in 0..idx_halves_n {
-            idx_halves.push(self.xget_half(idx, h, g.index)?);
+
+        // Pre-read mask bitmasks and any needed dst/index halves in the dominating entry block
+        // before branching. Halves with a statically all-ones mask overwrite every active lane
+        // (and zero inactive upper lanes on 128-bit `vgatherqps`/`vpgatherqd`), so `dst` is dead.
+        let mut mask_halves = Vec::with_capacity(dst_halves_n as usize);
+        let mut dst_halves: Vec<Option<String>> = Vec::with_capacity(dst_halves_n as usize);
+        for h in 0..dst_halves_n {
+            let mh = self.xget_half(mask_reg, h, g.data)?;
+            let gm = if mh == "zeroinitializer" {
+                GatherMask::Zero
+            } else if is_all_ones_vec(&mh) {
+                GatherMask::AllOnes
+            } else {
+                GatherMask::Dynamic(self.intr(Intr::Bitmask, Ty::v(g.data), &[&mh]))
+            };
+            if matches!(gm, GatherMask::AllOnes) {
+                dst_halves.push(None);
+            } else {
+                dst_halves.push(Some(self.xget_half(dst, h, g.data)?));
+            }
+            mask_halves.push(gm);
+        }
+        let any_active = mask_halves
+            .iter()
+            .any(|m| !matches!(m, GatherMask::Zero));
+        let mut idx_halves = Vec::with_capacity(if any_active { idx_halves_n as usize } else { 0 });
+        if any_active {
+            for h in 0..idx_halves_n {
+                idx_halves.push(self.xget_half(idx, h, g.index)?);
+            }
         }
 
         let lanes_per_dst_half = g.data.lanes();
@@ -173,84 +193,102 @@ impl FunctionLifter<'_> {
 
         let mut out_halves = Vec::with_capacity(dst_halves_n as usize);
         for h in 0..dst_halves_n {
-            let dst_h = &dst_halves[h as usize];
             let active_lanes = (count - h * lanes_per_dst_half).min(lanes_per_dst_half);
-            let Some(bm) = mask_bms[h as usize].as_deref() else {
-                // Known-zero mask half: no memory accesses; preserve active lanes and zero any
-                // inactive upper lanes (`vgatherqps`/`vpgatherqd` 128-bit zeroes lanes 2..3).
-                let out_h = if dst_h == "zeroinitializer" {
-                    "zeroinitializer".to_string()
-                } else if active_lanes < lanes_per_dst_half {
-                    self.shuffle(dst_h, "zeroinitializer", Elem::I32, &[0, 1, 4, 4])
-                } else {
-                    dst_h.clone()
-                };
-                out_halves.push(out_h);
-                continue;
-            };
-            let mut acc = if active_lanes < lanes_per_dst_half {
-                "zeroinitializer".to_string()
-            } else {
-                "poison".to_string()
-            };
-            for l in 0..active_lanes {
-                let elem_idx = h * lanes_per_dst_half + l;
-                let ih = (elem_idx / lanes_per_idx_half) as usize;
-                let il = elem_idx % lanes_per_idx_half;
-
-                let old_lane = if dst_h == "zeroinitializer" {
-                    "0".to_string()
-                } else {
-                    self.val(&format!("extractelement {vt} {dst_h}, i32 {l}"))
-                };
-                let cond = if l == 0 {
-                    self.val(&format!("trunc i32 {bm} to i1"))
-                } else {
-                    let bit = self.val(&format!("and i32 {bm}, {}", 1u32 << l));
-                    self.val(&format!("icmp ne i32 {bit}, 0"))
-                };
-                let pre = self.current_block.clone();
-                let act = self.new_label("gact");
-                let cont = self.new_label("gcont");
-                self.emit(&format!("br i1 {cond}, label %{act}, label %{cont}"));
-
-                self.start_block(&act);
-                let idx_h = &idx_halves[ih];
-                let idx64 = if idx_h == "zeroinitializer" {
-                    "0".to_string()
-                } else if g.index == Elem::I32 {
-                    let raw = self.val(&format!("extractelement {idx_vt} {idx_h}, i32 {il}"));
-                    self.val(&format!("sext i32 {raw} to i64"))
-                } else {
-                    self.val(&format!("extractelement {idx_vt} {idx_h}, i32 {il}"))
-                };
-                let scaled = if scale_shift > 0 && idx64 != "0" {
-                    self.val(&format!("shl i64 {idx64}, {scale_shift}"))
-                } else {
-                    idx64
-                };
-                let mut ea = if base_plus_disp == "0" {
-                    scaled
-                } else if scaled == "0" {
-                    base_plus_disp.clone()
-                } else {
-                    self.val(&format!("add i64 {base_plus_disp}, {scaled}"))
-                };
-                if addr32 {
-                    ea = self.val(&format!("and i64 {ea}, 4294967295"));
+            match &mask_halves[h as usize] {
+                GatherMask::Zero => {
+                    // Known-zero mask half: no memory accesses; preserve active lanes and zero any
+                    // inactive upper lanes (`vgatherqps`/`vpgatherqd` 128-bit zeroes lanes 2..3).
+                    let dst_h = dst_halves[h as usize].as_deref().unwrap();
+                    let out_h = if dst_h == "zeroinitializer" {
+                        "zeroinitializer".to_string()
+                    } else if active_lanes < lanes_per_dst_half {
+                        self.shuffle(dst_h, "zeroinitializer", Elem::I32, &[0, 1, 4, 4])
+                    } else {
+                        dst_h.to_string()
+                    };
+                    out_halves.push(out_h);
                 }
-                ea = self.add_segment_base(&ea, seg);
-                let loaded = self.guest_load(&ea, st, bytes);
-                let from = self.current_block.clone();
-                self.emit(&format!("br label %{cont}"));
+                GatherMask::AllOnes => {
+                    // Known-all-ones mask half (dominant `vpcmpeqd mask, mask, mask; vgather*`
+                    // idiom): emit straight-line loads with zero per-lane branch diamonds or phis.
+                    let mut acc = if active_lanes < lanes_per_dst_half {
+                        "zeroinitializer".to_string()
+                    } else {
+                        "poison".to_string()
+                    };
+                    for l in 0..active_lanes {
+                        let elem_idx = h * lanes_per_dst_half + l;
+                        let ih = (elem_idx / lanes_per_idx_half) as usize;
+                        let il = elem_idx % lanes_per_idx_half;
+                        let loaded = self.gather_load_lane(
+                            &idx_halves[ih],
+                            il,
+                            g.index,
+                            &idx_vt,
+                            scale_shift,
+                            &base_plus_disp,
+                            addr32,
+                            seg,
+                            st,
+                            bytes,
+                        );
+                        acc = self.val(&format!("insertelement {vt} {acc}, {st} {loaded}, i32 {l}"));
+                    }
+                    out_halves.push(acc);
+                }
+                GatherMask::Dynamic(bm) => {
+                    let dst_h = dst_halves[h as usize].as_deref().unwrap();
+                    let mut acc = if active_lanes < lanes_per_dst_half {
+                        "zeroinitializer".to_string()
+                    } else {
+                        "poison".to_string()
+                    };
+                    for l in 0..active_lanes {
+                        let elem_idx = h * lanes_per_dst_half + l;
+                        let ih = (elem_idx / lanes_per_idx_half) as usize;
+                        let il = elem_idx % lanes_per_idx_half;
 
-                self.start_block(&cont);
-                let merged = self.val(&format!(
-                    "phi {st} [ {loaded}, %{from} ], [ {old_lane}, %{pre} ]"
-                ));
-                acc = self.val(&format!("insertelement {vt} {acc}, {st} {merged}, i32 {l}"));
+                        let old_lane = if dst_h == "zeroinitializer" {
+                            "0".to_string()
+                        } else {
+                            self.val(&format!("extractelement {vt} {dst_h}, i32 {l}"))
+                        };
+                        let cond = if l == 0 {
+                            self.val(&format!("trunc i32 {bm} to i1"))
+                        } else {
+                            let bit = self.val(&format!("and i32 {bm}, {}", 1u32 << l));
+                            self.val(&format!("icmp ne i32 {bit}, 0"))
+                        };
+                        let pre = self.current_block.clone();
+                        let act = self.new_label("gact");
+                        let cont = self.new_label("gcont");
+                        self.emit(&format!("br i1 {cond}, label %{act}, label %{cont}"));
+
+                        self.start_block(&act);
+                        let loaded = self.gather_load_lane(
+                            &idx_halves[ih],
+                            il,
+                            g.index,
+                            &idx_vt,
+                            scale_shift,
+                            &base_plus_disp,
+                            addr32,
+                            seg,
+                            st,
+                            bytes,
+                        );
+                        let from = self.current_block.clone();
+                        self.emit(&format!("br label %{cont}"));
+
+                        self.start_block(&cont);
+                        let merged = self.val(&format!(
+                            "phi {st} [ {loaded}, %{from} ], [ {old_lane}, %{pre} ]"
+                        ));
+                        acc = self.val(&format!("insertelement {vt} {acc}, {st} {merged}, i32 {l}"));
+                    }
+                    out_halves.push(acc);
+                }
             }
-            out_halves.push(acc);
         }
 
         // Write destination halves (VEX-128 `ymmh(dst)` zeroing follows in `lift_simd`).
@@ -264,5 +302,46 @@ impl FunctionLifter<'_> {
         self.xset_half(mask_ymm, 0, "zeroinitializer", Elem::I64)?;
         self.xset_half(mask_ymm, 1, "zeroinitializer", Elem::I64)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_load_lane(
+        &mut self,
+        idx_h: &str,
+        il: u32,
+        index_elem: Elem,
+        idx_vt: &str,
+        scale_shift: u32,
+        base_plus_disp: &str,
+        addr32: bool,
+        seg: Register,
+        st: &str,
+        bytes: u64,
+    ) -> String {
+        let idx64 = if idx_h == "zeroinitializer" {
+            "0".to_string()
+        } else if index_elem == Elem::I32 {
+            let raw = self.val(&format!("extractelement {idx_vt} {idx_h}, i32 {il}"));
+            self.val(&format!("sext i32 {raw} to i64"))
+        } else {
+            self.val(&format!("extractelement {idx_vt} {idx_h}, i32 {il}"))
+        };
+        let scaled = if scale_shift > 0 && idx64 != "0" {
+            self.val(&format!("shl i64 {idx64}, {scale_shift}"))
+        } else {
+            idx64
+        };
+        let mut ea = if base_plus_disp == "0" {
+            scaled
+        } else if scaled == "0" {
+            base_plus_disp.to_string()
+        } else {
+            self.val(&format!("add i64 {base_plus_disp}, {scaled}"))
+        };
+        if addr32 {
+            ea = self.val(&format!("and i64 {ea}, 4294967295"));
+        }
+        ea = self.add_segment_base(&ea, seg);
+        self.guest_load(&ea, st, bytes)
     }
 }

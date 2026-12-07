@@ -891,7 +891,8 @@ fn r59_simd_vector_lowering_avoids_scalar_loops() {
             }
             "phminposuw" => {
                 assert!(ir.contains("@llvm.umin.v8i16"), "{ir}");
-                assert!(ir.contains("@llvm.cttz.i16"), "{ir}");
+                assert!(ir.contains("@llvm.wasm.bitmask.v8i16("), "{ir}");
+                assert!(ir.contains("@llvm.cttz.i32"), "{ir}");
             }
             "packsswb" => {
                 assert!(

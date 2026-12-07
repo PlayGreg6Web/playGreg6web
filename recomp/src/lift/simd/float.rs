@@ -951,26 +951,20 @@ impl FunctionLifter<'_> {
         }
     }
 
-    /// Correctly rounded binary64 `x * y + z` through the integer helper `__playgta6_fma_f64`.
+    /// Correctly rounded binary64 `x * y + z` through the Boldo-Melquiond + exact-integer helpers
+    /// `__playgta6_fma_f64` (scalar) and `__playgta6_fma_v2f64` (packed `<2 x double>`).
     fn fma64(&mut self, x: &str, y: &str, z: &str, n: u32) -> String {
-        self.use_helper(Intr::FmaF64);
-        let call = |l: &mut Self, a: &str, b: &str, c: &str| {
-            l.val(&format!(
-                "call double @__playgta6_fma_f64(double {a}, double {b}, double {c})"
-            ))
-        };
         if n == 1 {
-            return call(self, x, y, z);
+            self.use_helper(Intr::FmaF64);
+            return self.val(&format!(
+                "call double @__playgta6_fma_f64(double {x}, double {y}, double {z})"
+            ));
         }
-        let mut r = "poison".to_string();
-        for lane in 0..n {
-            let a = self.extract(x, Elem::F64, lane);
-            let b = self.extract(y, Elem::F64, lane);
-            let c = self.extract(z, Elem::F64, lane);
-            let v = call(self, &a, &b, &c);
-            r = self.insert(&r, Elem::F64, &v, lane);
-        }
-        r
+        debug_assert_eq!(n, 2);
+        self.use_helper(Intr::FmaV2F64);
+        self.val(&format!(
+            "call <2 x double> @__playgta6_fma_v2f64(<2 x double> {x}, <2 x double> {y}, <2 x double> {z})"
+        ))
     }
 
     /// Correctly rounded binary32 `x * y + z` without a hardware FMA: the product is exact in

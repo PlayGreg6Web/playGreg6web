@@ -7,7 +7,9 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::super::{Flag, FunctionLifter, R, imm, unsupported};
-use super::{Elem, Intr, Ty, fconst, gather, is_256, is_identity_mask, mask, same_reg};
+use super::{
+    Elem, Intr, Ty, fconst, gather, is_256, is_all_ones_vec, is_identity_mask, mask, same_reg,
+};
 use crate::lift::{BitIntrinsic, Support};
 
 /// 256-bit forms that operate on each 128-bit lane independently (with the same per-lane
@@ -816,14 +818,22 @@ impl FunctionLifter<'_> {
 
     /// `vmaskmovps/pd`, `vpmaskmovd/q`: per-element loads/stores of the elements whose mask sign
     /// bit is set. Masked-out elements are never accessed (they cannot fault); loads zero them.
-    /// Processes each 128-bit half natively with `@llvm.wasm.bitmask.*` (no 256-bit CFG live
-    /// ranges and no empty `mpre` jump blocks).
+    /// Processes each 128-bit half natively: statically-zero halves skip memory completely,
+    /// statically-all-ones halves emit a single 16-byte `v128` access, and dynamic masks take
+    /// `bm == 0` / `bm == full_mask` fast paths before falling back to per-lane fault-safe checks.
     fn masked_move(&mut self, ins: &Instruction, e: Elem) -> R<()> {
+        enum MaskHalf {
+            Zero,
+            AllOnes,
+            Dynamic(String),
+        }
+
         let load = ins.op_kind(0) == OpKind::Register;
         // load: dst, mask, mem ; store: mem, mask, src
         let wide = is_256(ins);
         let halves = if wide { 2u32 } else { 1u32 };
         let lanes = e.lanes();
+        let full_mask = (1u32 << lanes) - 1;
         let vt = Ty::v(e).ir();
         let st = e.scalar();
         let bytes = u64::from(e.bits() / 8);
@@ -832,67 +842,127 @@ impl FunctionLifter<'_> {
             return unsupported("internal: masked move memory size");
         }
         // Pre-read mask (and store source) halves before branching so `dst == mask` stays safe.
-        let mut mask_bms = Vec::with_capacity(halves as usize);
+        let mut mask_halves = Vec::with_capacity(halves as usize);
         let mut src_halves = Vec::with_capacity(if load { 0 } else { halves as usize });
         for half in 0..halves {
             let mh = self.v_half(ins, 1, half, e)?;
-            mask_bms.push(self.intr(Intr::Bitmask, Ty::v(e), &[&mh]));
+            let kind = if mh == "zeroinitializer" {
+                MaskHalf::Zero
+            } else if is_all_ones_vec(&mh) {
+                MaskHalf::AllOnes
+            } else {
+                MaskHalf::Dynamic(self.intr(Intr::Bitmask, Ty::v(e), &[&mh]))
+            };
             if !load {
-                src_halves.push(self.v_half(ins, 2, half, e)?);
-            }
-        }
-        // The address is computed once, in a block dominating every element access.
-        self.mem_ea(ins)?;
-        let mut out_halves = Vec::with_capacity(if load { halves as usize } else { 0 });
-        for half in 0..halves {
-            let bm = &mask_bms[half as usize];
-            let mut acc = "zeroinitializer".to_string();
-            for l in 0..lanes {
-                let c = if l == 0 {
-                    self.val(&format!("trunc i32 {bm} to i1"))
+                if matches!(kind, MaskHalf::Zero) {
+                    src_halves.push(None);
                 } else {
-                    let bit = self.val(&format!("and i32 {bm}, {}", 1u32 << l));
-                    self.val(&format!("icmp ne i32 {bit}, 0"))
-                };
-                let pre = self.current_block.clone();
-                let act = self.new_label("mact");
-                let cont = self.new_label("mcont");
-                self.emit(&format!("br i1 {c}, label %{act}, label %{cont}"));
-                self.start_block(&act);
-                let byte_off = u64::from(half * lanes + l) * bytes;
-                let ea = self.mem_ea_at(ins, byte_off)?;
-                let loaded = if load {
-                    Some(self.guest_load(&ea, st, bytes))
-                } else {
-                    let src_h = &src_halves[half as usize];
-                    if self.accesses_branch() {
-                        let x = self.val(&format!("extractelement {vt} {src_h}, i32 {l}"));
-                        self.guest_store(&ea, st, &x, bytes);
-                    } else {
-                        let ptr = self.guest_ptr(&ea);
-                        let x = self.val(&format!("extractelement {vt} {src_h}, i32 {l}"));
-                        self.emit(&format!("store {st} {x}, ptr {ptr}, align 1"));
-                    }
-                    None
-                };
-                // A table memory model ends the access in a block of its own (R19).
-                let from = if self.accesses_branch() {
-                    let end = self.new_label("mend");
-                    self.emit(&format!("br label %{end}"));
-                    self.start_block(&end);
-                    end
-                } else {
-                    act
-                };
-                self.emit(&format!("br label %{cont}"));
-                self.start_block(&cont);
-                if let Some(x) = loaded {
-                    let v = self.val(&format!("phi {st} [ {x}, %{from} ], [ 0, %{pre} ]"));
-                    acc = self.val(&format!("insertelement {vt} {acc}, {st} {v}, i32 {l}"));
+                    src_halves.push(Some(self.v_half(ins, 2, half, e)?));
                 }
             }
-            if load {
-                out_halves.push(acc);
+            mask_halves.push(kind);
+        }
+        // Compute the effective address once in a block dominating every memory access.
+        if mask_halves.iter().any(|m| !matches!(m, MaskHalf::Zero)) {
+            self.mem_ea(ins)?;
+        }
+        let mut out_halves = Vec::with_capacity(if load { halves as usize } else { 0 });
+        for (half_idx, mask_half) in mask_halves.iter().enumerate() {
+            let half = half_idx as u32;
+            match mask_half {
+                MaskHalf::Zero => {
+                    if load {
+                        out_halves.push("zeroinitializer".to_string());
+                    }
+                }
+                MaskHalf::AllOnes => {
+                    let half_ea = self.mem_ea_at(ins, u64::from(half) * 16)?;
+                    if load {
+                        out_halves.push(self.guest_load(&half_ea, &vt, 16));
+                    } else {
+                        let src_h = src_halves[half_idx].as_deref().unwrap();
+                        self.guest_store(&half_ea, &vt, src_h, 16);
+                    }
+                }
+                MaskHalf::Dynamic(bm) => {
+                    let entry_blk = self.current_block.clone();
+                    let nz = self.new_label("mm_nz");
+                    let full = self.new_label("mm_full");
+                    let partial = self.new_label("mm_part");
+                    let done = self.new_label("mm_done");
+
+                    let is_zero = self.val(&format!("icmp eq i32 {bm}, 0"));
+                    self.emit(&format!("br i1 {is_zero}, label %{done}, label %{nz}"));
+
+                    self.start_block(&nz);
+                    let is_all = self.val(&format!("icmp eq i32 {bm}, {full_mask}"));
+                    self.emit(&format!("br i1 {is_all}, label %{full}, label %{partial}"));
+
+                    self.start_block(&full);
+                    let half_ea = self.mem_ea_at(ins, u64::from(half) * 16)?;
+                    let full_val = if load {
+                        Some(self.guest_load(&half_ea, &vt, 16))
+                    } else {
+                        let src_h = src_halves[half_idx].as_deref().unwrap();
+                        self.guest_store(&half_ea, &vt, src_h, 16);
+                        None
+                    };
+                    let full_from = self.current_block.clone();
+                    self.emit(&format!("br label %{done}"));
+
+                    self.start_block(&partial);
+                    let mut acc = "zeroinitializer".to_string();
+                    for l in 0..lanes {
+                        let c = if l == 0 {
+                            self.val(&format!("trunc i32 {bm} to i1"))
+                        } else {
+                            let bit = self.val(&format!("and i32 {bm}, {}", 1u32 << l));
+                            self.val(&format!("icmp ne i32 {bit}, 0"))
+                        };
+                        let pre = self.current_block.clone();
+                        let act = self.new_label("mact");
+                        let cont = self.new_label("mcont");
+                        self.emit(&format!("br i1 {c}, label %{act}, label %{cont}"));
+                        self.start_block(&act);
+                        let byte_off = u64::from(half * lanes + l) * bytes;
+                        let ea = self.mem_ea_at(ins, byte_off)?;
+                        let loaded = if load {
+                            Some(self.guest_load(&ea, st, bytes))
+                        } else {
+                            let src_h = src_halves[half_idx].as_deref().unwrap();
+                            let x = if src_h == "zeroinitializer" {
+                                "0".to_string()
+                            } else {
+                                self.val(&format!("extractelement {vt} {src_h}, i32 {l}"))
+                            };
+                            if self.accesses_branch() {
+                                self.guest_store(&ea, st, &x, bytes);
+                            } else {
+                                let ptr = self.guest_ptr(&ea);
+                                self.emit(&format!("store {st} {x}, ptr {ptr}, align 1"));
+                            }
+                            None
+                        };
+                        let from = self.current_block.clone();
+                        self.emit(&format!("br label %{cont}"));
+                        self.start_block(&cont);
+                        if let Some(x) = loaded {
+                            let v = self.val(&format!("phi {st} [ {x}, %{from} ], [ 0, %{pre} ]"));
+                            acc = self.val(&format!("insertelement {vt} {acc}, {st} {v}, i32 {l}"));
+                        }
+                    }
+                    let part_from = self.current_block.clone();
+                    self.emit(&format!("br label %{done}"));
+
+                    self.start_block(&done);
+                    if load {
+                        let full_v = full_val.unwrap();
+                        let merged = self.val(&format!(
+                            "phi {vt} [ zeroinitializer, %{entry_blk} ], [ {full_v}, %{full_from} ], [ {acc}, %{part_from} ]"
+                        ));
+                        out_halves.push(merged);
+                    }
+                }
             }
         }
         if load {

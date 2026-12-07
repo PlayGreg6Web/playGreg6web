@@ -823,7 +823,6 @@ impl FunctionLifter<'_> {
     fn variable_shift(&mut self, ins: &Instruction, f: Form, kind: ShiftKind, e: Elem) -> R<()> {
         let ty = Ty::v(e);
         let t = ty.ir();
-        let bt = ty.bool_ir();
         let v = self.v128(ins, f.a, e)?;
         let c = self.v128(ins, f.b, e)?;
         if v == "zeroinitializer" || c == "zeroinitializer" {
@@ -877,19 +876,12 @@ impl FunctionLifter<'_> {
             };
             return self.xset(ins.op_register(f.dst), &r, e);
         }
-        // 64-bit variable shifts (`vpsllvq`/`vpsrlvq`): Wasm SIMD128 lacks unsigned `i64x2`
-        // compares, so `c >_u 63` is evaluated via native `<4 x i32>` `i32x4.gt_u` against
-        // `[63, 0, 63, 0]` + adjacent-pair `or` (`(lo > 63) | (hi > 0)`), avoiding the 15-op
-        // scalarized `i64.lt_u` + `i64.select` + `splat`/`replace_lane` sequence.
-        let c32 = self.cast(&c, ty, Ty::v(Elem::I32));
-        let gt32 = self.val(&format!(
-            "icmp ugt <4 x i32> {c32}, <i32 63, i32 0, i32 63, i32 0>"
-        ));
-        let gt32m = self.val(&format!("sext <4 x i1> {gt32} to <4 x i32>"));
-        let gt32_sw = self.shuffle(&gt32m, "poison", Elem::I32, &[1, 0, 3, 2]);
-        let big32 = self.val(&format!("or <4 x i32> {gt32m}, {gt32_sw}"));
-        let big64 = self.cast(&big32, Ty::v(Elem::I32), ty);
-        let big = self.val(&format!("icmp slt {t} {big64}, zeroinitializer"));
+        // 64-bit variable shifts (`vpsllvq`/`vpsrlvq`): test `c < 64` natively in `<2 x i64>`
+        // via `(c >>_u 6) == 0` (`i64x2.shr_u 6`, `i64x2.eq 0`, `v128.and`), avoiding both
+        // scalarized unsigned 64-bit compares and the `<4 x i32>` shuffle-OR sequence.
+        let hi = self.val(&format!("lshr <2 x i64> {c}, <i64 6, i64 6>"));
+        let ok = self.val(&format!("icmp eq <2 x i64> {hi}, zeroinitializer"));
+        let mask = self.val(&format!("sext <2 x i1> {ok} to <2 x i64>"));
         let max = ty.splat("63");
         let n = self.val(&format!("and {t} {c}, {max}"));
         let op = if kind == ShiftKind::Left {
@@ -898,7 +890,7 @@ impl FunctionLifter<'_> {
             "lshr"
         };
         let r = self.val(&format!("{op} {t} {v}, {n}"));
-        let r = self.val(&format!("select {bt} {big}, {t} zeroinitializer, {t} {r}"));
+        let r = self.val(&format!("and <2 x i64> {r}, {mask}"));
         self.xset(ins.op_register(f.dst), &r, e)
     }
 

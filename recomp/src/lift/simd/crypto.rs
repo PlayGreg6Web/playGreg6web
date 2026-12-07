@@ -121,10 +121,12 @@ impl FunctionLifter<'_> {
                 let s3 = self.shuffle(&m2, "poison", I16, &[1, 0, 3, 2, 5, 4, 7, 6]);
                 let m3 = self.intr(Intr::UMin, Ty::v(I16), &[&m2, &s3]);
                 let eq = self.val(&format!("icmp eq <8 x i16> {v}, {m3}"));
-                let bits = self.val(&format!("bitcast <8 x i1> {eq} to i8"));
-                let bits16 = self.val(&format!("zext i8 {bits} to i16"));
-                self.support.insert(Support::BitIntrinsic(BitIntrinsic::Cttz, 16));
-                let index = self.val(&format!("call i16 @llvm.cttz.i16(i16 {bits16}, i1 true)"));
+                let eqm = self.val(&format!("sext <8 x i1> {eq} to <8 x i16>"));
+                let bm = self.intr(Intr::Bitmask, Ty::v(I16), &[&eqm]);
+                self.support
+                    .insert(Support::BitIntrinsic(BitIntrinsic::Cttz, 32));
+                let idx32 = self.val(&format!("call i32 @llvm.cttz.i32(i32 {bm}, i1 true)"));
+                let index = self.val(&format!("trunc i32 {idx32} to i16"));
                 let min = self.extract(&m3, I16, 0);
                 let r = self.insert("zeroinitializer", I16, &min, 0);
                 let r = self.insert(&r, I16, &index, 1);

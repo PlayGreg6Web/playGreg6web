@@ -206,8 +206,8 @@ fn fma_zero_alloc_dispatch_covers_all_60_fma3_mnemonics_ir() {
                     );
                     if $is_f64 {
                         assert!(
-                            lifted.ir.contains("call double @__playgta6_fma_f64("),
-                            "{} must call @__playgta6_fma_f64:\n{}",
+                            lifted.ir.contains("call <2 x double> @__playgta6_fma_v2f64("),
+                            "{} must call @__playgta6_fma_v2f64:\n{}",
                             stringify!($name),
                             lifted.ir
                         );

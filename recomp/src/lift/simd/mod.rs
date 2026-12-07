@@ -101,6 +101,7 @@
 mod avx;
 mod crypto;
 mod float;
+mod fma64_ir;
 mod gather;
 mod helpers;
 mod int;
@@ -279,6 +280,22 @@ fn is_identity_mask(idx: &[u32]) -> bool {
     idx.iter().enumerate().all(|(i, &k)| k == i as u32)
 }
 
+/// Whether `v` is an LLVM constant integer vector splat whose bits are all `1`
+/// (e.g. `<i32 -1, i32 -1, i32 -1, i32 -1>` or `<i64 -1, i64 -1>`).
+pub(super) fn is_all_ones_vec(v: &str) -> bool {
+    let Some(inner) = v.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let mut lanes = inner.split(',');
+    let Some(first) = lanes.next().map(str::trim) else {
+        return false;
+    };
+    if !matches!(first, "i8 -1" | "i16 -1" | "i32 -1" | "i64 -1") {
+        return false;
+    }
+    lanes.all(|lane| lane.trim() == first)
+}
+
 /// LLVM intrinsics (and wasm builtins) the SIMD lifter calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::lift) enum Intr {
@@ -321,6 +338,8 @@ pub(in crate::lift) enum Intr {
     AnyTrue,
     /// Internal helper `@__playgta6_fma_f64` (double-precision FMA).
     FmaF64,
+    /// Internal helper `@__playgta6_fma_v2f64` (vectorized `<2 x double>` FMA).
+    FmaV2F64,
     /// Internal helper `@__playgta6_clmul` (carry-less multiplication).
     Clmul,
     /// The AES S-box tables.
@@ -402,6 +421,7 @@ impl Decl {
             Intr::Q15MulrSatSigned => return "llvm.wasm.q15mulr.sat.signed".to_string(),
             Intr::AnyTrue => return format!("llvm.wasm.anytrue.{}", self.ty.suffix()),
             Intr::FmaF64 => return "__playgta6_fma_f64".to_string(),
+            Intr::FmaV2F64 => return "__playgta6_fma_v2f64".to_string(),
             Intr::Clmul => return "__playgta6_clmul".to_string(),
             Intr::AesTables => return "__playgta6_aes_sbox".to_string(),
             Intr::AesSubBytes => return "__playgta6_aes_sub_bytes".to_string(),
@@ -445,7 +465,8 @@ impl Decl {
     /// The `declare` line (or, for internal helpers, the definition).
     pub(in crate::lift) fn declaration(self) -> String {
         match self.intr {
-            Intr::FmaF64 => return helpers::fma_f64_ir(),
+            Intr::FmaF64 => return fma64_ir::fma_f64_ir(),
+            Intr::FmaV2F64 => return fma64_ir::fma_v2f64_ir(),
             Intr::Clmul => return helpers::CLMUL_IR.to_string(),
             Intr::AesTables => return helpers::aes_tables_ir(),
             Intr::AesSubBytes => return helpers::aes_sub_bytes_ir(false),
@@ -1093,6 +1114,12 @@ impl FunctionLifter<'_> {
             v.to_string()
         } else if v == "zeroinitializer" && to.n > 1 {
             "zeroinitializer".to_string()
+        } else if from.n > 1
+            && to.n > 1
+            && matches!(to.e, Elem::I8 | Elem::I16 | Elem::I32 | Elem::I64)
+            && is_all_ones_vec(v)
+        {
+            to.splat("-1")
         } else {
             self.val(&format!("bitcast {} {v} to {}", from.ir(), to.ir()))
         }
@@ -1475,6 +1502,23 @@ impl FunctionLifter<'_> {
             self.support.insert(Support::Umul128);
             self.support
                 .insert(Support::BitIntrinsic(super::super::BitIntrinsic::Ctlz, 64));
+        }
+        if intr == Intr::FmaV2F64 {
+            self.support.insert(Support::Simd(Decl {
+                intr: Intr::FmaF64,
+                ty: Ty::s(Elem::I64),
+            }));
+            self.support.insert(Support::Umul128);
+            self.support
+                .insert(Support::BitIntrinsic(super::super::BitIntrinsic::Ctlz, 64));
+            self.support.insert(Support::Simd(Decl {
+                intr: Intr::Bitselect,
+                ty: Ty::v(Elem::I64),
+            }));
+            self.support.insert(Support::Simd(Decl {
+                intr: Intr::Bitmask,
+                ty: Ty::v(Elem::I64),
+            }));
         }
         if matches!(intr, Intr::AesSubBytes | Intr::AesInvSubBytes) {
             self.support.insert(Support::Simd(Decl {
