@@ -896,7 +896,18 @@ pub enum StructuredNode {
     Continue,
     /// Program end.
     Return,
-    /// Universal fallback for irreducible / multi-exit regions: a bounded
+    /// One-shot block (`loop { body }` whose body always ends in an escape): a
+    /// `break` inside leaves it, giving forward jumps to a merge point a target.
+    Breakable { body: Box<StructuredNode> },
+    /// Set the function-wide multi-level exit selector (`0` = none pending).
+    SetSel(u32),
+    /// `if (selector == value) { then_branch }`, placed after a construct to
+    /// forward a multi-level exit taken inside it.
+    IfSel {
+        value: u32,
+        then_branch: Box<StructuredNode>,
+    },
+    /// Universal fallback for irreducible regions: a bounded
     /// program-counter dispatcher over `blocks`, starting at `entry`. Edges to
     /// blocks outside `blocks` leave the dispatcher (to the code after it), and
     /// edges to the synthetic exit block return.
@@ -926,8 +937,9 @@ impl StructuredNode {
                         stack.push(e);
                     }
                 }
-                Self::Loop { body } => stack.push(body),
-                Self::Block(_) | Self::Break | Self::Continue | Self::Return => {}
+                Self::Loop { body } | Self::Breakable { body } => stack.push(body),
+                Self::IfSel { then_branch, .. } => stack.push(then_branch),
+                Self::Block(_) | Self::Break | Self::Continue | Self::Return | Self::SetSel(_) => {}
             }
         }
         count
@@ -936,6 +948,30 @@ impl StructuredNode {
     /// `true` when no `Dispatch` fallback was needed.
     pub fn is_fully_structured(&self) -> bool {
         self.dispatch_count() == 0
+    }
+
+    /// `true` when the tree reads or writes the multi-level exit selector.
+    pub fn uses_selector(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::SetSel(_) | Self::IfSel { .. } => return true,
+                Self::Seq(nodes) => stack.extend(nodes.iter()),
+                Self::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    stack.push(then_branch);
+                    if let Some(e) = else_branch {
+                        stack.push(e);
+                    }
+                }
+                Self::Loop { body } | Self::Breakable { body } => stack.push(body),
+                _ => {}
+            }
+        }
+        false
     }
 
     fn escapes(&self) -> bool {
@@ -964,394 +1000,15 @@ impl StructuredNode {
     }
 }
 
+mod block_order;
+mod structurer;
+pub use structurer::structure_cfg;
+
 fn seq(mut nodes: Vec<StructuredNode>) -> StructuredNode {
     if nodes.len() == 1 {
         nodes.pop().unwrap_or(StructuredNode::Seq(Vec::new()))
     } else {
         StructuredNode::Seq(nodes)
-    }
-}
-
-/// Lift a CFG into a structured tree. Always succeeds: unstructurable regions
-/// become [`StructuredNode::Dispatch`] fallbacks.
-pub fn structure_cfg(cfg: &ControlFlowGraph) -> StructuredNode {
-    let Some(mut s) = Structurer::new(cfg) else {
-        return StructuredNode::Seq(Vec::new());
-    };
-    let n = s.order.len();
-    match s.region(0, n, None, None, false, 0) {
-        Ok(nodes) => seq(nodes),
-        Err(_) => s.dispatch(0, n),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fail {
-    /// This shape cannot be structured here (a caller may fall back).
-    Shape,
-    /// Global work budget exhausted: abort to a whole-program dispatch.
-    Budget,
-}
-
-/// Edge target in structuring position space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tgt {
-    /// The synthetic exit block (program end).
-    Exit,
-    /// Position in `Structurer::order`.
-    Pos(usize),
-}
-
-#[derive(Debug, Clone, Copy)]
-struct LoopCtx {
-    header: usize,
-    exit: Option<usize>,
-}
-
-struct Structurer<'a> {
-    cfg: &'a ControlFlowGraph,
-    /// Reachable, non-synthetic blocks in address order.
-    order: Vec<BlockId>,
-    pos_of: Vec<Option<usize>>,
-    /// Predecessor positions, per position.
-    preds: Vec<Vec<usize>>,
-    budget: usize,
-}
-
-impl<'a> Structurer<'a> {
-    fn new(cfg: &'a ControlFlowGraph) -> Option<Self> {
-        let reachable = cfg.reachable();
-        let order: Vec<BlockId> = cfg
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|&(idx, b)| {
-                b.id == idx && reachable.get(idx).copied().unwrap_or(false) && !b.synthetic_exit
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        if order.is_empty() {
-            return None;
-        }
-        let mut pos_of = vec![None; cfg.blocks.len()];
-        for (p, &b) in order.iter().enumerate() {
-            pos_of[b] = Some(p);
-        }
-        let mut preds = vec![Vec::new(); order.len()];
-        for (p, &b) in order.iter().enumerate() {
-            for &succ in cfg.blocks[b].terminator.successors_inline().as_slice() {
-                if let Some(Some(sp)) = pos_of.get(succ) {
-                    preds[*sp].push(p);
-                }
-            }
-        }
-        let budget = order
-            .len()
-            .saturating_mul(32)
-            .saturating_add(256)
-            .min(MAX_STRUCTURE_BUDGET);
-        Some(Self {
-            cfg,
-            order,
-            pos_of,
-            preds,
-            budget,
-        })
-    }
-
-    fn single_entry(&self, lo: usize, hi: usize) -> bool {
-        (lo + 1..hi).all(|p| self.preds[p].iter().all(|&q| q >= lo && q < hi))
-    }
-
-    fn tgt(&self, block: BlockId) -> Result<Tgt, Fail> {
-        if Some(block) == self.cfg.exit_block {
-            return Ok(Tgt::Exit);
-        }
-        match self.pos_of.get(block) {
-            Some(Some(p)) => Ok(Tgt::Pos(*p)),
-            _ => Err(Fail::Shape),
-        }
-    }
-
-    /// Resolve an edge leaving the node that ends at position `q` of region
-    /// `[.., hi)` (whose successor is `follow`): `Ok(None)` = falls into the
-    /// next node, `Ok(Some(escape))` = needs an explicit statement.
-    fn resolve(
-        &self,
-        x: Tgt,
-        q: usize,
-        hi: usize,
-        follow: Option<usize>,
-        lp: Option<LoopCtx>,
-    ) -> Result<Option<StructuredNode>, Fail> {
-        let p = match x {
-            Tgt::Exit => return Ok(Some(StructuredNode::Return)),
-            Tgt::Pos(p) => p,
-        };
-        if q < hi && p == q {
-            return Ok(None);
-        }
-        if q >= hi && Some(p) == follow {
-            return Ok(None);
-        }
-        if let Some(l) = lp {
-            if p == l.header {
-                return Ok(Some(StructuredNode::Continue));
-            }
-            if Some(p) == l.exit {
-                return Ok(Some(StructuredNode::Break));
-            }
-        }
-        Err(Fail::Shape)
-    }
-
-    /// Structure positions `[lo, hi)`, entered at `lo`, leaving to `follow`.
-    fn region(
-        &mut self,
-        lo: usize,
-        hi: usize,
-        follow: Option<usize>,
-        lp: Option<LoopCtx>,
-        header_at_lo: bool,
-        depth: usize,
-    ) -> Result<Vec<StructuredNode>, Fail> {
-        if self.budget == 0 {
-            return Err(Fail::Budget);
-        }
-        self.budget -= 1;
-        if depth > MAX_STRUCTURE_DEPTH || lo >= hi || hi > self.order.len() {
-            return Err(Fail::Shape);
-        }
-        // Single entry: interior positions may only be reached from inside.
-        if !self.single_entry(lo, hi) {
-            return Err(Fail::Shape);
-        }
-
-        let mut nodes = Vec::new();
-        // (start position, `nodes.len()` before that node) for backtracking.
-        let mut starts: Vec<(usize, usize)> = Vec::new();
-        let mut i = lo;
-        while i < hi {
-            starts.push((i, nodes.len()));
-            match self.node_at(i, hi, follow, lp, header_at_lo && i == lo, depth) {
-                Ok((mut ns, end)) => {
-                    if end <= i || end > hi {
-                        return Err(Fail::Shape);
-                    }
-                    nodes.append(&mut ns);
-                    i = end;
-                }
-                Err(Fail::Shape) => {
-                    // Dispatch the smallest suffix `[j, hi)` (j = a node start)
-                    // that is single-entry and whose edges stay inside / leave to
-                    // `follow` / end the program. When `header_at_lo && j == lo`,
-                    // let the enclosing loop handler emit `Dispatch` directly
-                    // without a redundant `loop { dispatch; break; }` wrapper.
-                    let Some(&(j, len)) = starts.iter().rev().find(|&&(j, _)| {
-                        !(header_at_lo && j == lo)
-                            && self.single_entry(j, hi)
-                            && self.dispatchable(j, hi, follow)
-                    }) else {
-                        return Err(Fail::Shape);
-                    };
-                    nodes.truncate(len);
-                    nodes.push(self.dispatch(j, hi));
-                    i = hi;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(nodes)
-    }
-
-    /// Structure the node starting at position `i`; returns its statements and
-    /// the position right after it.
-    fn node_at(
-        &mut self,
-        i: usize,
-        hi: usize,
-        follow: Option<usize>,
-        lp: Option<LoopCtx>,
-        is_loop_header: bool,
-        depth: usize,
-    ) -> Result<(Vec<StructuredNode>, usize), Fail> {
-        // Natural loop headed at `i`: back edges from `[i, hi)`.
-        if !is_loop_header && let Some(&latch) = self.preds[i].iter().filter(|&&p| p >= i).max() {
-            if latch >= hi {
-                return Err(Fail::Shape);
-            }
-            let end = latch + 1;
-            let nf = if end < hi { Some(end) } else { follow };
-            let ctx = LoopCtx {
-                header: i,
-                exit: nf,
-            };
-            match self.region(i, end, nf, Some(ctx), true, depth + 1) {
-                Ok(mut body) => {
-                    if !body.last().is_some_and(StructuredNode::escapes) {
-                        body.push(StructuredNode::Break);
-                    }
-                    let node = StructuredNode::Loop {
-                        body: Box::new(seq(body)),
-                    };
-                    return Ok((vec![node], end));
-                }
-                Err(Fail::Shape) if self.single_entry(i, end) && self.dispatchable(i, end, nf) => {
-                    return Ok((vec![self.dispatch(i, end)], end));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        let bid = self.order[i];
-        let terminator = self.cfg.blocks[bid].terminator;
-        let q = i + 1;
-        let mut out = vec![StructuredNode::Block(bid)];
-
-        let (kind, target, fallthrough) = match terminator {
-            Terminator::End => {
-                out.push(StructuredNode::Return);
-                return Ok((out, q));
-            }
-            Terminator::Fallthrough(t) | Terminator::Branch(t) => {
-                let tg = self.tgt(t)?;
-                if let Some(esc) = self.resolve(tg, q, hi, follow, lp)? {
-                    out.push(esc);
-                }
-                return Ok((out, q));
-            }
-            Terminator::CondBranch {
-                kind,
-                target,
-                fallthrough,
-            } => (kind, target, fallthrough),
-        };
-
-        let tg = self.tgt(target)?;
-        let fg = self.tgt(fallthrough)?;
-        if tg == fg || !kind.is_conditional() {
-            if let Some(esc) = self.resolve(tg, q, hi, follow, lp)? {
-                out.push(esc);
-            }
-            return Ok((out, q));
-        }
-        let neg = kind.negate().ok_or(Fail::Shape)?;
-
-        // Both edges resolve locally (escapes / fall into next node).
-        let rt = self.resolve(tg, q, hi, follow, lp);
-        let rf = self.resolve(fg, q, hi, follow, lp);
-        if let (Ok(et), Ok(ef)) = (&rt, &rf) {
-            let node = match (et.clone(), ef.clone()) {
-                (Some(et), None) => Some(StructuredNode::If {
-                    cond_block: bid,
-                    cond: kind,
-                    then_branch: Box::new(et),
-                    else_branch: None,
-                }),
-                (None, Some(ef)) => Some(StructuredNode::If {
-                    cond_block: bid,
-                    cond: neg,
-                    then_branch: Box::new(ef),
-                    else_branch: None,
-                }),
-                (Some(et), Some(ef)) => Some(StructuredNode::If {
-                    cond_block: bid,
-                    cond: kind,
-                    then_branch: Box::new(et),
-                    else_branch: Some(Box::new(ef)),
-                }),
-                (None, None) => None,
-            };
-            out.extend(node);
-            return Ok((out, q));
-        }
-
-        // Forward branch over a structured region: if-skip or if/else diamond.
-        let tp = match (tg, fg) {
-            (Tgt::Pos(tp), Tgt::Pos(fp)) if fp == q && tp > q => tp,
-            _ => return Err(Fail::Shape),
-        };
-        let (end, nf) = if tp < hi {
-            (tp, Some(tp))
-        } else if Some(tp) == follow {
-            (hi, follow)
-        } else {
-            return Err(Fail::Shape);
-        };
-
-        // Detect an `if/else` diamond upfront when the last block of `[q, tp)`
-        // unconditionally jumps past `tp` to a merge target that is not an
-        // enclosing loop exit. Skipping the doomed `if-skip` probe eliminates
-        // O(2^D) exponential backtracking on deeply nested diamonds.
-        let diamond_merge = if tp < hi {
-            let then_last = self.order[tp - 1];
-            match self.cfg.blocks[then_last].terminator {
-                Terminator::Branch(merge) => match self.tgt(merge).ok() {
-                    Some(Tgt::Pos(mp)) if mp > tp && mp < hi => Some((mp, Some(mp))),
-                    Some(Tgt::Pos(mp)) if mp > tp && Some(mp) == follow => Some((hi, follow)),
-                    _ => None,
-                },
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let skip_impossible = diamond_merge
-            .is_some_and(|(_, nf2)| nf2 != lp.and_then(|l| l.exit));
-
-        // if (!taken) { fallthrough region }
-        if !skip_impossible {
-            let skip = self.region(q, end, nf, lp, false, depth + 1);
-            match skip {
-                Ok(then_nodes) => {
-                    out.push(StructuredNode::If {
-                        cond_block: bid,
-                        cond: neg,
-                        then_branch: Box::new(seq(then_nodes)),
-                        else_branch: None,
-                    });
-                    return Ok((out, end));
-                }
-                Err(Fail::Budget) => return Err(Fail::Budget),
-                Err(Fail::Shape) => {}
-            }
-        }
-
-        // Diamond: then-region `[q, tp)` ends with `s_branch merge`.
-        let Some((else_end, nf2)) = diamond_merge else {
-            return Err(Fail::Shape);
-        };
-        let then_nodes = self.region(q, tp, nf2, lp, false, depth + 1)?;
-        let else_nodes = self.region(tp, else_end, nf2, lp, false, depth + 1)?;
-        out.push(StructuredNode::If {
-            cond_block: bid,
-            cond: neg,
-            then_branch: Box::new(seq(then_nodes)),
-            else_branch: Some(Box::new(seq(else_nodes))),
-        });
-        Ok((out, else_end))
-    }
-
-    /// `[i, hi)` can become a dispatcher iff every edge stays inside, leaves
-    /// to `follow`, or ends the program.
-    fn dispatchable(&self, i: usize, hi: usize, follow: Option<usize>) -> bool {
-        (i..hi).all(|p| {
-            let succs = self.cfg.blocks[self.order[p]].terminator.successors_inline();
-            succs.as_slice().iter().all(|&b| match self.tgt(b) {
-                Ok(Tgt::Exit) => true,
-                Ok(Tgt::Pos(x)) => (i..hi).contains(&x) || Some(x) == follow,
-                Err(_) => true,
-            })
-        })
-    }
-
-    fn dispatch(&self, i: usize, hi: usize) -> StructuredNode {
-        let blocks = self.order[i..hi].to_vec();
-        StructuredNode::Dispatch {
-            entry: blocks.first().copied().unwrap_or(0),
-            blocks,
-            max_iterations: DEFAULT_DISPATCH_MAX_ITERATIONS,
-        }
     }
 }
 
@@ -1392,6 +1049,11 @@ where
         out: String::with_capacity(cfg.blocks.len().saturating_mul(64)),
         loop_counter: 0,
     };
+    if node.uses_selector() {
+        emitter.write_indent(indent);
+        emitter.out.push_str("var _pg6_sel: u32 = 0u;
+");
+    }
     emitter.node(node, indent, 0);
     emitter.out
 }
@@ -1481,6 +1143,21 @@ where
                 self.write_indent(indent + 1);
                 let _ = writeln!(self.out, "_pg6_loop{loop_id} = _pg6_loop{loop_id} + 1u;");
                 self.node(body, indent + 1, depth + 1);
+                self.line(indent, "}");
+            }
+            StructuredNode::Breakable { body } => {
+                self.line(indent, "loop {");
+                self.node(body, indent + 1, depth + 1);
+                self.line(indent, "}");
+            }
+            StructuredNode::SetSel(v) => {
+                self.write_indent(indent);
+                let _ = writeln!(self.out, "_pg6_sel = {v}u;");
+            }
+            StructuredNode::IfSel { value, then_branch } => {
+                self.write_indent(indent);
+                let _ = writeln!(self.out, "if (_pg6_sel == {value}u) {{");
+                self.node(then_branch, indent + 1, depth + 1);
                 self.line(indent, "}");
             }
             StructuredNode::Break => self.line(indent, "break;"),
@@ -2276,6 +1953,7 @@ mod tests {
         max_steps: usize,
         trace: Vec<BlockId>,
         visits: Vec<u32>,
+        sel: u32,
     }
 
     impl Exec<'_> {
@@ -2343,6 +2021,23 @@ mod tests {
                         f => return f,
                     }
                 },
+                StructuredNode::Breakable { body } => match self.run(body) {
+                    Flow::Break => Flow::Normal,
+                    Flow::Normal => panic!("breakable body fell through"),
+                    Flow::Continue => panic!("continue targeted a breakable"),
+                    f => f,
+                },
+                StructuredNode::SetSel(v) => {
+                    self.sel = *v;
+                    Flow::Normal
+                }
+                StructuredNode::IfSel { value, then_branch } => {
+                    if self.sel == *value {
+                        self.run(then_branch)
+                    } else {
+                        Flow::Normal
+                    }
+                }
                 StructuredNode::Break => Flow::Break,
                 StructuredNode::Continue => Flow::Continue,
                 StructuredNode::Return => Flow::Return,
@@ -2393,8 +2088,12 @@ mod tests {
             max_steps,
             trace: Vec::new(),
             visits: vec![0; cfg.blocks.len()],
+            sel: 0,
         };
         let flow = exec.run(node);
+        if flow != Flow::Halt {
+            assert_eq!(exec.sel, 0, "exit selector left pending");
+        }
         assert_ne!(flow, Flow::Break, "break escaped the outermost loop");
         assert_ne!(flow, Flow::Continue, "continue escaped the outermost loop");
         exec.trace
@@ -3086,10 +2785,10 @@ mod tests {
     }
 
     #[test]
-    fn nested_loop_multilevel_break_dispatches_locally() {
+    fn nested_loop_multilevel_break_structures_with_selector() {
         // Structured prefix `if`, then an outer loop whose inner loop breaks
-        // directly to the outer exit (no WGSL labeled break), then a structured
-        // post-loop `if`. Only the outer loop should fall back to `Dispatch`.
+        // directly to the outer exit, then a structured post-loop `if`. The
+        // multi-level break goes through the exit selector: no dispatcher.
         let ops = [
             Br(Scc0, 2),   // 0: prefix if-skip over 1
             Nop,           // 1: prefix body
@@ -3104,15 +2803,178 @@ mod tests {
         ];
         let (_, cfg) = build(&ops);
         let node = lift_and_check(&cfg);
-        assert_eq!(node.dispatch_count(), 1, "{node:#?}");
+        assert!(node.is_fully_structured(), "{node:#?}");
+        assert!(node.uses_selector(), "{node:#?}");
         let StructuredNode::Seq(items) = &node else {
             panic!("expected top-level Seq: {node:#?}");
         };
         assert!(matches!(items[0], StructuredNode::Block(0)));
         assert!(matches!(items[1], StructuredNode::If { .. }));
-        assert!(matches!(items[2], StructuredNode::Dispatch { .. }));
-        // Post-loop `if` remains cleanly structured outside the dispatcher.
+        assert!(matches!(items[2], StructuredNode::Loop { .. }));
         assert!(items[3..].iter().any(|n| matches!(n, StructuredNode::If { .. })));
+        let wgsl = emit_wgsl_control_flow(&node, &cfg, |_| String::new());
+        assert!(wgsl.contains("var _pg6_sel: u32 = 0u;"), "{wgsl}");
+        assert!(!wgsl.contains("_pg6_pc"), "{wgsl}");
+    }
+
+    #[test]
+    fn nested_loops_continue_outer_and_break_outer() {
+        let ops = [
+            Nop,           // 0: outer header
+            Nop,           // 1: inner header
+            Br(Scc0, 6),   // 2: break out of both loops
+            Br(Vccz, 0),   // 3: continue the outer loop from the inner one
+            Br(Execnz, 1), // 4: inner latch
+            Br(Vccnz, 0),  // 5: outer latch
+            End,           // 6
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+        assert!(node.uses_selector(), "{node:#?}");
+    }
+
+    #[test]
+    fn three_level_loops_break_to_outermost() {
+        let ops = [
+            Nop,           // 0: L1 header
+            Nop,           // 1: L2 header
+            Nop,           // 2: L3 header
+            Br(Scc0, 8),   // 3: L3 -> L1 exit
+            Br(Vccz, 1),   // 4: L3 -> continue L2
+            Br(Execnz, 2), // 5: L3 latch
+            Br(Scc1, 1),   // 6: L2 latch
+            Br(Vccnz, 0),  // 7: L1 latch
+            End,           // 8
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn loop_with_three_exits_uses_exit_selector() {
+        let ops = [
+            Nop,                   // 0: pre-loop
+            Nop,                   // 1: header
+            Br(Scc0, 7),           // 2: exit A
+            Br(Vccz, 9),           // 3: exit B
+            Br(Execz, 11),         // 4: exit C
+            Br(Vccnz, 1),          // 5: latch
+            Br(Unconditional, 12), // 6: normal exit -> join
+            Nop,                   // 7: A
+            Br(Unconditional, 12), // 8
+            Nop,                   // 9: B
+            Br(Unconditional, 12), // 10
+            Nop,                   // 11: C
+            End,                   // 12: join
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+        assert!(node.uses_selector(), "{node:#?}");
+    }
+
+    #[test]
+    fn early_return_inside_nested_loops() {
+        let ops = [
+            Nop,           // 0: outer header
+            Nop,           // 1: inner header
+            Br(Scc1, 4),   // 2: skip the early end
+            End,           // 3: early s_endpgm inside both loops
+            Br(Vccz, 8),   // 4: leave both loops to an out-of-line return path
+            Br(Execnz, 1), // 5: inner latch
+            Br(Vccnz, 0),  // 6: outer latch
+            End,           // 7
+            Nop,           // 8: out-of-line path after the program end
+            End,           // 9
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn rotated_while_loop_entered_at_its_condition() {
+        let ops = [
+            Br(Scc0, 6),           // 0: skip the loop
+            Br(Unconditional, 4),  // 1: jump to the loop condition
+            Nop,                   // 2: body
+            Br(Vccz, 6),           // 3: early break
+            Br(Scc1, 2),           // 4: condition: back to the body
+            Nop,                   // 5: after the loop
+            End,                   // 6
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn rotated_loop_inside_loop_breaks_to_outer_exit() {
+        let ops = [
+            Nop,                   // 0: outer header
+            Br(Unconditional, 5),  // 1: jump to the inner condition
+            Nop,                   // 2: inner body
+            Br(Execz, 8),          // 3: leave both loops
+            Br(Vccz, 0),           // 4: continue the outer loop
+            Br(Scc1, 2),           // 5: inner condition -> body
+            Nop,                   // 6
+            Br(Vccnz, 0),          // 7: outer latch
+            End,                   // 8
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn acyclic_jump_to_an_earlier_address_is_reordered() {
+        let ops = [
+            Br(Scc1, 3),           // 0: -> 3 or 1
+            Br(Scc1, 4),           // 1: -> 4 or 2
+            Br(Unconditional, 5),  // 2: -> join
+            Br(Scc0, 2),           // 3: -> 2 (earlier address, no cycle) or 4
+            Nop,                   // 4: falls into the join
+            End,                   // 5: join
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn then_arm_ending_in_a_loop_that_exits_to_the_merge() {
+        let ops = [
+            Br(Scc0, 5),  // 0: -> else (5) or then (1)
+            Nop,          // 1: then
+            Nop,          // 2: loop header
+            Br(Scc1, 6),  // 3: loop exit straight to the merge
+            Br(Unconditional, 2), // 4: latch
+            Nop,          // 5: else
+            End,          // 6: merge
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn forward_jump_past_outer_merge_uses_breakable_block() {
+        let ops = [
+            Br(Scc0, 5),  // 0: outer if-skip over 1..5
+            Nop,          // 1
+            Br(Vccz, 4),  // 2: inner if-skip over 3
+            Br(Execz, 6), // 3: jump past the outer merge 5
+            Nop,          // 4
+            Nop,          // 5: outer merge
+            End,          // 6
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+        let wgsl = emit_wgsl_control_flow(&node, &cfg, |_| String::new());
+        assert!(!wgsl.contains("_pg6_pc"), "{wgsl}");
     }
 
     #[test]
