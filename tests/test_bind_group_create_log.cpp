@@ -131,12 +131,69 @@ void test_counts_and_windowed_lines() {
     cl::disable();
 }
 
+GpuBindGroupEntry2 buffer_entry(uint32_t binding, uint32_t id, uint64_t offset) {
+    GpuBindGroupEntry2 e{};
+    e.binding = binding;
+    e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+    e.resource_id = id;
+    e.offset = offset;
+    e.size = 256;
+    return e;
+}
+
+void test_aligned_offsetless_hash() {
+    std::vector<GpuBindGroupEntry2> a = {buffer_entry(0, 5, 0), buffer_entry(1, 6, 512)};
+    std::vector<GpuBindGroupEntry2> b = a;
+    // Offsets on the 256 grid could be dynamic offsets: same hash.
+    b[0].offset = 256 * 7;
+    b[1].offset = 256 * 9;
+    CHECK(cl::aligned_offsetless_hash(a, 1) == cl::aligned_offsetless_hash(b, 1));
+    CHECK(cl::aligned_offsetless_hash(a, 1) != cl::aligned_offsetless_hash(a, 2));  // another layout
+    CHECK(cl::aligned_offsetless_hash(a, 1) != 0);
+    // A 16-byte aligned CBV offset cannot: it stays in the hash.
+    b[1].offset = 512 + 16;
+    CHECK(cl::aligned_offsetless_hash(a, 1) != cl::aligned_offsetless_hash(b, 1));
+    std::vector<GpuBindGroupEntry2> c = b;
+    c[1].offset = 1024 + 16;
+    CHECK(cl::aligned_offsetless_hash(b, 1) != cl::aligned_offsetless_hash(c, 1));
+    // Another buffer or size is never folded.
+    c = a;
+    c[0].resource_id = 99;
+    CHECK(cl::aligned_offsetless_hash(a, 1) != cl::aligned_offsetless_hash(c, 1));
+    c = a;
+    c[0].size = 512;
+    CHECK(cl::aligned_offsetless_hash(a, 1) != cl::aligned_offsetless_hash(c, 1));
+    // Past kMaxDynamicBufferEntries aligned entries the offsets stay in the hash.
+    std::vector<GpuBindGroupEntry2> many, moved;
+    for (uint32_t i = 0; i <= cl::kMaxDynamicBufferEntries; ++i) {
+        many.push_back(buffer_entry(i, 10 + i, 0));
+    }
+    moved = many;
+    moved[0].offset = 256;
+    CHECK(cl::aligned_offsetless_hash(many, 1) == cl::aligned_offsetless_hash(moved, 1));
+    moved = many;
+    moved.back().offset = 256;
+    CHECK(cl::aligned_offsetless_hash(many, 1) != cl::aligned_offsetless_hash(moved, 1));
+
+    std::vector<std::string> lines;
+    cl::enable([&](const std::string& l) { lines.push_back(l); }, 3600000);
+    cl::note_create(cl::kBufferOffset, 20, 30, 40, 50);
+    cl::note_create(cl::kBufferOffset, 21, 31, 41, 50);
+    cl::note_create(cl::kBufferOffset, 22, 32, 42);  // not passed
+    CHECK(cl::stats().aligned_offsetless_seen_before == 1);
+    const std::pair<const char*, uint64_t> t[] = {{"x", 1}};
+    CHECK(cl::maybe_log(t, true));
+    CHECK(lines.size() == 1 && lines[0].find("\"aligned_offsetless_seen_before\": 1") != std::string::npos);
+    cl::disable();
+}
+
 }  // namespace
 
 int main() {
     test_diff_classifies_entry_changes();
     test_off_records_nothing();
     test_counts_and_windowed_lines();
+    test_aligned_offsetless_hash();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

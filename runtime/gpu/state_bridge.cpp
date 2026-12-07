@@ -6031,7 +6031,8 @@ void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayou
             created_entries_diff(prev.entries.empty(), prev.entries, entries, plan, pending_relocations_),
             hash_combine64(splitmix64(group.id),
                            fnv1a_hash64(entries.data(), entries.size() * sizeof(GpuBindGroupEntry2))),
-            hash_combine64(splitmix64(group.id), hash) | 1u, hash_combine64(splitmix64(group.id), rangeless) | 1u);
+            hash_combine64(splitmix64(group.id), hash) | 1u, hash_combine64(splitmix64(group.id), rangeless) | 1u,
+            bind_group_create_log::aligned_offsetless_hash(entries, splitmix64(group.id)));
         prev.entries.assign(entries.begin(), entries.end());
     }
     prev.count = entries.size();

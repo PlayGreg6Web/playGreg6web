@@ -28,6 +28,7 @@ struct State {
     std::unordered_set<uint64_t> content;
     std::unordered_set<uint64_t> offsetless;
     std::unordered_set<uint64_t> rangeless;
+    std::unordered_set<uint64_t> aligned;
     Stats stats;
     Stats at_last_line;
     std::vector<std::pair<std::string, uint64_t>> totals_at_last_line;
@@ -104,6 +105,7 @@ void enable(LogFn log, uint32_t window_ms) {
     s.content.clear();
     s.offsetless.clear();
     s.rangeless.clear();
+    s.aligned.clear();
     s.stats = {};
     s.at_last_line = {};
     s.totals_at_last_line.clear();
@@ -118,6 +120,7 @@ void disable() {
     s.content.clear();
     s.offsetless.clear();
     s.rangeless.clear();
+    s.aligned.clear();
 }
 
 namespace {
@@ -132,7 +135,25 @@ bool seen_before(std::unordered_set<uint64_t>& set, uint64_t hash) {
 
 }  // namespace
 
-void note_create(uint32_t diff, uint64_t content_hash, uint64_t offsetless_hash, uint64_t rangeless_hash) {
+uint64_t aligned_offsetless_hash(std::span<const GpuBindGroupEntry2> entries, uint64_t seed) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull ^ seed ^ entries.size();
+    uint32_t dynamic = 0;
+    for (GpuBindGroupEntry2 z : entries) {
+        if (z.resource_type == static_cast<uint32_t>(GpuBindResourceType::Buffer) &&
+            z.offset % kDynamicOffsetAlignment == 0 && dynamic < kMaxDynamicBufferEntries) {
+            z.offset = 0;
+            ++dynamic;
+        }
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&z);
+        for (size_t i = 0; i < sizeof(z); ++i) {
+            h = (h ^ bytes[i]) * 0x100000001b3ull;
+        }
+    }
+    return h | 1u;
+}
+
+void note_create(uint32_t diff, uint64_t content_hash, uint64_t offsetless_hash, uint64_t rangeless_hash,
+                 uint64_t aligned_hash) {
     if (!enabled()) {
         return;
     }
@@ -148,6 +169,9 @@ void note_create(uint32_t diff, uint64_t content_hash, uint64_t offsetless_hash,
     }
     if (rangeless_hash != 0) {
         s.stats.rangeless_seen_before += seen_before(s.rangeless, rangeless_hash) ? 1u : 0u;
+    }
+    if (aligned_hash != 0) {
+        s.stats.aligned_offsetless_seen_before += seen_before(s.aligned, aligned_hash) ? 1u : 0u;
     }
 }
 
@@ -180,6 +204,9 @@ bool maybe_log(std::span<const std::pair<const char*, uint64_t>> totals, bool fo
     line += num;
     std::snprintf(num, sizeof(num), ", \"rangeless_seen_before\": %" PRIu64,
                   b.rangeless_seen_before - a.rangeless_seen_before);
+    line += num;
+    std::snprintf(num, sizeof(num), ", \"aligned_offsetless_seen_before\": %" PRIu64,
+                  b.aligned_offsetless_seen_before - a.aligned_offsetless_seen_before);
     line += num;
     line += ", \"diff\": {";
     for (uint32_t i = 0; i < kDiffBits; ++i) {

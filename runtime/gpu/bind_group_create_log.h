@@ -68,7 +68,20 @@ uint32_t diff_entries(bool first, std::span<const GpuBindGroupEntry2> prev, std:
 // One CreateBindGroup2 emitted: `diff` is a Diff mask, `content_hash` the hash of its layout, flags
 // and entries; `offsetless_hash` / `rangeless_hash` the same with buffer offsets (and sizes) zeroed:
 // how often a group would repeat if buffer ranges were bound with dynamic offsets (0: not counted).
-void note_create(uint32_t diff, uint64_t content_hash, uint64_t offsetless_hash = 0, uint64_t rangeless_hash = 0);
+// `aligned_hash` (aligned_offsetless_hash()): the same with only the offsets WebGPU could take as dynamic
+// offsets zeroed, the bound on what moving buffer ranges to dynamic offsets can save.
+void note_create(uint32_t diff, uint64_t content_hash, uint64_t offsetless_hash = 0, uint64_t rangeless_hash = 0,
+                 uint64_t aligned_hash = 0);
+
+// WebGPU dynamic offsets (and binding offsets) must be multiples of min{Uniform,Storage}BufferOffsetAlignment
+// (256 on every adapter we run on), and a pipeline layout takes at most 8 uniform + 4 storage of them. The title
+// places its CBVs at 16-byte aligned addresses, so an offset off that grid cannot become a dynamic offset.
+inline constexpr uint64_t kDynamicOffsetAlignment = 256;
+inline constexpr uint32_t kMaxDynamicBufferEntries = 12;
+
+// Hash of `entries` seeded by `seed` with the buffer offsets that are multiples of kDynamicOffsetAlignment
+// zeroed (the first kMaxDynamicBufferEntries of them); other offsets stay in the hash. Never 0.
+uint64_t aligned_offsetless_hash(std::span<const GpuBindGroupEntry2> entries, uint64_t seed) noexcept;
 
 // The caller's monotonic totals (name, value) logged as deltas next to the create breakdown when a
 // window has elapsed since the previous line (or `force`). Returns true when a line was logged.
@@ -80,6 +93,7 @@ struct Stats {
     uint64_t content_seen_before = 0;  // creates whose content hash was created before
     uint64_t offsetless_seen_before = 0;
     uint64_t rangeless_seen_before = 0;
+    uint64_t aligned_offsetless_seen_before = 0;  // repeats were the 256-aligned offsets dynamic
     uint64_t lines = 0;
 };
 Stats stats();
