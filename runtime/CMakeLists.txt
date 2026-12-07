@@ -1048,6 +1048,10 @@ else()
     target_link_libraries(test_presentx_hdr_tonemap PRIVATE playgta6_core)
     add_test(NAME playgta6_presentx_hdr_tonemap_tests COMMAND test_presentx_hdr_tonemap)
 
+    add_executable(test_lockfree_device_stats ../tests/test_lockfree_device_stats.cpp)
+    target_link_libraries(test_lockfree_device_stats PRIVATE playgta6_core)
+    add_test(NAME playgta6_lockfree_device_stats_tests COMMAND test_lockfree_device_stats)
+
     add_executable(test_wasm_boot ../tests/test_wasm_boot.cpp)
     target_link_libraries(test_wasm_boot PRIVATE playgta6_core)
     add_test(NAME test_wasm_boot COMMAND test_wasm_boot)

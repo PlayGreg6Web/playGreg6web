@@ -606,6 +606,7 @@ void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& 
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
         std::lock_guard<std::mutex> lock(submit_mutex_, std::adopt_lock);
+        SubmitLockGuard submit_held(submit_lock_held_);
         if (!frame_open_) {
             CommandEncoder begin;
             begin.begin_frame();
@@ -643,6 +644,7 @@ void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
     if (n == 0) {
         return;
     }
+    SubmitLockGuard submit_held(submit_lock_held_);
     ring_op_bytes_.note_stream(bytes, n);
     ring_packets_.note_stream(bytes, n);
     if (bind_group_trace::enabled()) [[unlikely]] {
@@ -823,7 +825,8 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
             }
             std::vector<uint8_t> pkt = std::move(it->second.packet);
             deferred_creates_.erase(it);
-            ++gpu_objects_created_on_use_;
+            gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
+            gpu_objects_created_on_use_.fetch_add(1, std::memory_order_relaxed);
             count_work(Work::GpuObjectsCreatedOnUse);
             texture_budget().set_texture_resident(id);  // its host texture now counts in the budget
             texture_budget().touch_texture(id, present_epoch());
@@ -878,8 +881,9 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
                 } else {
                     const bool from_eviction = it->second.from_eviction;
                     deferred_creates_.erase(it);
+                    gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
                     if (!from_eviction) {
-                        ++gpu_objects_never_created_;
+                        gpu_objects_never_created_.fetch_add(1, std::memory_order_relaxed);
                         count_work(Work::GpuObjectsNeverCreated);
                     }
                     flush_to(off);
@@ -934,6 +938,7 @@ void Device::defer_create(uint32_t id, const CommandEncoder& create) {
     dc.packet.assign(src->data(), src->data() + src->size());
     dc.pending_evict_destroy = false;
     dc.from_eviction = false;
+    gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
     count_work(Work::GpuObjectsDeferred);
 }
 
@@ -985,6 +990,7 @@ void Device::commit_evicted_textures_locked(const CommandEncoder& drop,
         dc.pending_evict_destroy = true;
         dc.from_eviction = true;
     }
+    gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
 }
 
 void Device::defer_device_object(uint32_t id, const CommandEncoder& create) {
@@ -1023,8 +1029,9 @@ bool Device::cancel_deferred_create(uint32_t id) {
     }
     const bool from_eviction = it->second.from_eviction;
     deferred_creates_.erase(it);
+    gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
     if (!from_eviction) {
-        ++gpu_objects_never_created_;
+        gpu_objects_never_created_.fetch_add(1, std::memory_order_relaxed);
         count_work(Work::GpuObjectsNeverCreated);
     }
     return true;
@@ -1054,8 +1061,9 @@ void Device::cancel_deferred_creates(std::span<const uint32_t> ids, uint8_t* can
             cancelled_out[i] = 0u;
         }
     }
+    gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
     if (cancelled != 0) {
-        gpu_objects_never_created_ += cancelled;
+        gpu_objects_never_created_.fetch_add(cancelled, std::memory_order_relaxed);
         count_work(Work::GpuObjectsNeverCreated, cancelled);
     }
 }
@@ -1446,6 +1454,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
     uint32_t drawn = 0u;
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
+        SubmitLockGuard submit_held(submit_lock_held_);
         CommandEncoder enc;
         drawn = plane_textures.empty() ? 0u : emit_present_planes(plane_textures, enc);
         enc.present();
@@ -1495,25 +1504,12 @@ DeviceStats Device::stats() const {
     s.fences = fences.load();
     s.presents = presents_.load(std::memory_order_relaxed);
     s.submissions = submissions_.load(std::memory_order_relaxed);
-    {
-        // Bounded: a thread blocked inside emit_locked (live pump queue full while the executor
-        // compiles) holds the submit lock for as long as that lasts; the fault report must not wait.
-        std::unique_lock<std::mutex> lock(submit_mutex_, std::defer_lock);
-        const auto deadline = std::chrono::steady_clock::now() + kStatsLockWait;
-        while (!lock.try_lock()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (lock.owns_lock()) {
-            s.gpu_objects_pending = deferred_creates_.size();
-            s.gpu_objects_created_on_use = gpu_objects_created_on_use_;
-            s.gpu_objects_never_created = gpu_objects_never_created_;
-        } else {
-            s.submit_lock_busy = true;
-        }
-    }
+    // Wave 7H (#2419): 100% lock-free atomic reads — never acquires submit_mutex_ or sleeps
+    // waiting on an in-flight submission.
+    s.gpu_objects_pending = gpu_objects_pending_.load(std::memory_order_relaxed);
+    s.gpu_objects_created_on_use = gpu_objects_created_on_use_.load(std::memory_order_relaxed);
+    s.gpu_objects_never_created = gpu_objects_never_created_.load(std::memory_order_relaxed);
+    s.submit_lock_busy = submit_lock_held_.load(std::memory_order_acquire);
     s.bad_arguments = bad_arguments_.load();
     s.resources = resources.load();
     s.heaps = memory_heaps.load();

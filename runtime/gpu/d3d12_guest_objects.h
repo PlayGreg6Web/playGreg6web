@@ -798,8 +798,8 @@ struct DeviceStats {
     uint64_t gpu_objects_never_created = 0;
     // Live guest resources by where their bytes live (guest_resource_kinds.h; boot report host_memory).
     GuestResKindTable resource_kinds{};
-    // True when the submit lock stayed held for the whole bounded wait in stats() (a submitter
-    // blocked in a full live pump, ...): the gpu_objects_* fields above are then 0, not read.
+    // True when a submission currently holds the submit lock (e.g. a submitter blocked in a full
+    // live pump). All gpu_objects_* counters are atomic and still read lock-free without waiting.
     bool submit_lock_busy = false;
 };
 
@@ -1288,10 +1288,9 @@ public:
     // whose create packet is still held are left out (they have no host memory yet).
     gpu::StorageTextureCensus storage_texture_census() const;
 
-    // Never blocks for long: the fields guarded by the submit lock are read only when the lock is
-    // free within kStatsLockWait (fault/stop reports call this while a submitter may sit in a full
-    // live pump holding it); presents/submissions are atomics and always read.
-    static constexpr std::chrono::milliseconds kStatsLockWait{100};
+    // Lock-free: all counters (including gpu_objects_*) are atomics, so stats() never acquires
+    // submit_mutex_ or sleeps waiting on it (0 ms wait).
+    static constexpr std::chrono::milliseconds kStatsLockWait{0};
     DeviceStats stats() const;
     void note_bad_argument(const std::string& message);
     // CheckFeatureSupport ids the device does not answer (E_NOTIMPL): id -> times asked; logged once each.
@@ -1363,10 +1362,27 @@ private:
         // gpu_objects_never_created_ if the guest releases the resource while evicted).
         bool from_eviction = false;
     };
+    struct SubmitLockGuard {
+        std::atomic<bool>& flag;
+        bool prev;
+        explicit SubmitLockGuard(std::atomic<bool>& f) noexcept
+            : flag(f), prev(f.load(std::memory_order_relaxed)) {
+            if (!prev) {
+                flag.store(true, std::memory_order_release);
+            }
+        }
+        ~SubmitLockGuard() noexcept {
+            if (!prev) {
+                flag.store(false, std::memory_order_release);
+            }
+        }
+    };
     std::unordered_map<uint32_t, DeferredCreate> deferred_creates_;               // under submit_mutex_
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_device_objects_;  // under submit_mutex_
-    uint64_t gpu_objects_created_on_use_ = 0;                              // under submit_mutex_
-    uint64_t gpu_objects_never_created_ = 0;                               // under submit_mutex_
+    std::atomic<uint64_t> gpu_objects_pending_{0};         // mirrored under submit_mutex_, read lock-free by stats()
+    std::atomic<uint64_t> gpu_objects_created_on_use_{0};  // written under submit_mutex_, read lock-free by stats()
+    std::atomic<uint64_t> gpu_objects_never_created_{0};   // written under submit_mutex_, read lock-free by stats()
+    std::atomic<bool> submit_lock_held_{false};            // written under submit_mutex_, read lock-free by stats()
     bool frame_open_ = false;
     std::atomic<uint64_t> presents_{0};     // written under submit_mutex_, read lock-free by stats()
     std::atomic<uint64_t> submissions_{0};  // written under submit_mutex_, read lock-free by stats()
