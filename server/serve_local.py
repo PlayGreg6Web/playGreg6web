@@ -1426,45 +1426,73 @@ def _count_shader_packs(web_root: Path, data_root: Path, shaders_root: Path | No
     return count
 
 
+BCPACK_VIRTUAL_URL = "/data/bcpack.pg6bcpak"
+BCPACK_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB cap (docs/BCPACK.md)
+_TOOLS_MODULE_CACHE: dict[str, Any | None] = {}
+
+
+def _load_tools_module(module_name: str, *, cached: bool = True) -> Any | None:
+    """Lazily load `tools/<module_name>.py` by file location."""
+    if cached and module_name in _TOOLS_MODULE_CACHE:
+        return _TOOLS_MODULE_CACHE[module_name]
+    tools_path = Path(__file__).resolve().parent.parent / "tools" / f"{module_name}.py"
+    mod_key = f"_playgta6_{module_name}"
+    module: Any | None = None
+    if tools_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(mod_key, tools_path)
+            if spec is not None and spec.loader is not None:
+                loaded = importlib.util.module_from_spec(spec)
+                sys.modules[mod_key] = loaded
+                spec.loader.exec_module(loaded)
+                module = loaded
+        except Exception:
+            sys.modules.pop(mod_key, None)
+    if cached:
+        _TOOLS_MODULE_CACHE[module_name] = module
+    return module
+
+
 def _load_inspect_game_assets() -> Any | None:
-    """Lazily load tools/inspect_game_assets.py for safe MicrosoftGame.Config parsing."""
-    tools_path = Path(__file__).resolve().parent.parent / "tools" / "inspect_game_assets.py"
-    if not tools_path.is_file():
-        return None
-    try:
-        spec = importlib.util.spec_from_file_location("_playgta6_inspect_game_assets", tools_path)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    except Exception:
-        return None
-
-
-_ARTIFACT_STAMPS_MODULE: Any | None = None
-_ARTIFACT_STAMPS_LOAD_ATTEMPTED = False
+    return _load_tools_module("inspect_game_assets", cached=False)
 
 
 def _load_artifact_stamps() -> Any | None:
-    """Lazily load tools/artifact_stamps.py for build-stamp staleness checks."""
-    global _ARTIFACT_STAMPS_MODULE, _ARTIFACT_STAMPS_LOAD_ATTEMPTED
-    if _ARTIFACT_STAMPS_LOAD_ATTEMPTED:
-        return _ARTIFACT_STAMPS_MODULE
-    _ARTIFACT_STAMPS_LOAD_ATTEMPTED = True
-    tools_path = Path(__file__).resolve().parent.parent / "tools" / "artifact_stamps.py"
-    if not tools_path.is_file():
+    return _load_tools_module("artifact_stamps", cached=True)
+
+
+def _stat_valid_bcpack_file(path: Path | str | None) -> tuple[Path, os.stat_result] | None:
+    if path is None:
         return None
     try:
-        spec = importlib.util.spec_from_file_location("_playgta6_artifact_stamps", tools_path)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _ARTIFACT_STAMPS_MODULE = module
-        return module
-    except Exception:
+        resolved = Path(path).resolve(strict=True)
+        st = resolved.stat()
+    except OSError:
         return None
+    return (resolved, st) if (stat.S_ISREG(st.st_mode) and st.st_size <= BCPACK_MAX_BYTES) else None
+
+
+def resolve_server_bcpack_tables(
+    cli_path: Path | str | None, *, repo_root: Path, env: Any | None = None, env_file: Path | None = None
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve CLI > PLAYGTA6_BCPACK_TABLES > .env into `(active_path, error, warning)`."""
+    cfg_mod = _load_tools_module("bcpack_browser_config", cached=True)
+    if cfg_mod is not None:
+        res = cfg_mod.resolve_bcpack_tables(cli_path=cli_path, env=env, repo_root=repo_root, env_file=env_file)
+        if res.source == "cli" and not res.valid:
+            return None, res.error or "invalid --bcpack-tables file", None
+        return (res.active_path, None, res.warning) if res.source in ("cli", "env", "dotenv") else (None, None, None)
+    env_map = os.environ if env is None else env
+    cli_s, env_s = (str(cli_path).strip() if cli_path is not None else ""), (env_map.get("PLAYGTA6_BCPACK_TABLES") or "").strip()
+    raw, src = (cli_s, "cli") if cli_s else ((env_s, "env") if env_s else ((_load_dotenv_value(repo_root, "PLAYGTA6_BCPACK_TABLES") or "").strip(), "dotenv"))
+    if not raw:
+        return None, None, None
+    cand = Path(raw).expanduser()
+    valid = _stat_valid_bcpack_file(cand if cand.is_absolute() else (repo_root / cand))
+    if valid is not None:
+        return valid[0], None, None
+    msg = f"invalid BCPack tables file '{cand.name or '<unknown>'}'"
+    return (None, msg, None) if src == "cli" else (None, None, msg)
 
 
 def _resolve_active_shader_pack_path(
@@ -1750,6 +1778,7 @@ def build_status_payload(
     game_root: Path | None = None,
     shaders_root: Path | None = None,
     boot_root: Path | None = None,
+    bcpack_tables_file: Path | None = None,
     allow_stale: bool = False,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
@@ -1795,12 +1824,14 @@ def build_status_payload(
     shader_warnings = [w for w in (interstage_stale_warning, stamp_shader_warning) if w]
     shader_pack_stale_warning: str | None = " ".join(shader_warnings) if shader_warnings else None
 
+    bcpack_candidate = bcpack_tables_file if bcpack_tables_file is not None else (safe_resolve(data_root, "bcpack.pg6bcpak") if data_configured else None)
     payload: dict[str, Any] = {
         "ok": True,
         "coopCoep": True,
         "dataDirConfigured": data_configured,
         "hasManifest": has_manifest,
         "hasBootset": has_bootset,
+        "hasBcpackTables": _stat_valid_bcpack_file(bcpack_candidate) is not None,
         "hasWasmBinary": has_wasm,
         "sideModuleCount": len(side_module_urls),
         "sideModuleUrls": side_module_urls,
@@ -1837,6 +1868,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         game_root: Path | None = None,
         shaders_root: Path | None = None,
         boot_root: Path | None = None,
+        bcpack_tables_file: Path | None = None,
         dump_root: Path | None = None,
         max_dump_file_bytes: int = DEFAULT_MAX_DUMP_FILE_BYTES,
         keep_alive_timeout: float | None = None,
@@ -1856,6 +1888,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self.game_root = game_root
         self.shaders_root = shaders_root if shaders_root is not None else (data_root / "shaders")
         self.boot_root = boot_root
+        self.bcpack_tables_file = bcpack_tables_file
         self.dump_root = dump_root
         self.max_dump_file_bytes = max_dump_file_bytes
         if keep_alive_timeout is not None:
@@ -2689,6 +2722,9 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             Path on success, None for a generic 404, or (None, status) for an
             explicit error status (e.g. 403 for disallowed `/boot/` extensions).
         """
+        if url_path == BCPACK_VIRTUAL_URL and getattr(self, "bcpack_tables_file", None) is not None:
+            bc = _stat_valid_bcpack_file(self.bcpack_tables_file)
+            return bc[0] if bc is not None else None
         route = self._classify_route(url_path)
         if route is None:
             return None
@@ -2779,6 +2815,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             game_root=self.game_root,
             shaders_root=self.shaders_root,
             boot_root=self.boot_root,
+            bcpack_tables_file=getattr(self, "bcpack_tables_file", None),
             allow_stale=getattr(self, "allow_stale", False),
             repo_root=getattr(self, "repo_root", None),
         )
@@ -3348,6 +3385,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
 
     def _resolve_and_stat_path(self, url_path: str) -> tuple[Any, ...]:
         """Resolve and stat `url_path` using `_conn_path_cache`, `resolved_path_cache`, and `/game/*` TTL stat."""
+        if url_path == BCPACK_VIRTUAL_URL and getattr(self, "bcpack_tables_file", None) is not None:
+            bc = _stat_valid_bcpack_file(self.bcpack_tables_file)
+            if bc is None:
+                return (None, None, None, None, None, False, False, False, HTTPStatus.NOT_FOUND)
+            return (bc[0], str(bc[0]), "application/octet-stream", None, bc[1], False, False, False, None)
         path_cache = self._get_resolved_path_cache()
         use_fast_resolve = (
             type(self)._resolve_target is PlayGta6Handler._resolve_target
@@ -4154,6 +4196,7 @@ def create_server(
     game_root: Path | None = None,
     shaders_root: Path | None = None,
     boot_root: Path | None = None,
+    bcpack_tables_file: Path | None = None,
     dump_root: Path | None = None,
     max_dump_file_bytes: int = DEFAULT_MAX_DUMP_FILE_BYTES,
     keep_alive_timeout: float | None = None,
@@ -4207,6 +4250,7 @@ def create_server(
         game_root=game_root,
         shaders_root=shaders_root,
         boot_root=boot_root,
+        bcpack_tables_file=bcpack_tables_file,
         dump_root=dump_root,
         max_dump_file_bytes=max_dump_file_bytes,
         keep_alive_timeout=keep_alive_timeout,
@@ -4289,12 +4333,8 @@ def main() -> None:
         default=None,
         help="Boot-bundle directory served at /boot/ (default: <work>/recomp_build).",
     )
-    parser.add_argument(
-        "--work",
-        type=Path,
-        default=default_work,
-        help="Work directory used to derive the default --boot path.",
-    )
+    parser.add_argument("--work", type=Path, default=default_work, help="Work directory used to derive the default --boot path.")
+    parser.add_argument("--bcpack-tables", type=Path, default=None, metavar="FILE", help="BCPack .pg6bcpak file served read-only at /data/bcpack.pg6bcpak.")
     parser.add_argument(
         "--allow-dump-dir",
         type=Path,
@@ -4351,6 +4391,12 @@ def main() -> None:
         parser.error("--range-chunk-bytes must be > 0")
     if args.max_concurrent_fds < 1:
         parser.error("--max-concurrent-fds must be >= 1")
+    bcpack_tables_file, bcpack_err, bcpack_warn = resolve_server_bcpack_tables(args.bcpack_tables, repo_root=repo_root)
+    if bcpack_err:
+        print(f"[bcpack] error: {bcpack_err}", file=sys.stderr)
+        sys.exit(2)
+    if bcpack_warn:
+        print(f"[bcpack] warning: {bcpack_warn}", file=sys.stderr)
 
     args.data.mkdir(parents=True, exist_ok=True)
     shaders_root = args.shaders if args.shaders is not None else (args.data / "shaders")
@@ -4391,6 +4437,7 @@ def main() -> None:
         game_root=game_root,
         shaders_root=shaders_root,
         boot_root=boot_root,
+        bcpack_tables_file=bcpack_tables_file,
         dump_root=dump_root,
         max_dump_file_bytes=args.max_dump_file_bytes,
         range_stream_chunk_bytes=args.range_chunk_bytes,
@@ -4400,14 +4447,11 @@ def main() -> None:
         allow_stale=args.allow_stale,
         repo_root=repo_root,
     )
-    dump_summary = (
-        f", /__pg6_dump={dump_root} (max={args.max_dump_file_bytes}B)"
-        if dump_root is not None
-        else ""
-    )
+    dump_summary = f", /__pg6_dump={dump_root} (max={args.max_dump_file_bytes}B)" if dump_root is not None else ""
+    bcpack_summary = f", {BCPACK_VIRTUAL_URL}={bcpack_tables_file.name}" if bcpack_tables_file is not None else ""
     print(
         f"Serving web={args.web}, /data={args.data}, /shaders={shaders_root}, "
-        f"/boot={boot_root}, /game={game_root}{dump_summary} at http://{args.host}:{args.port}/"
+        f"/boot={boot_root}, /game={game_root}{dump_summary}{bcpack_summary} at http://{args.host}:{args.port}/"
     )
     try:
         httpd.serve_forever()

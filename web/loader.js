@@ -1767,6 +1767,20 @@ const {
   fetchBcpackTablesBuffer,
 } = (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderBcpackTables) ||
   (typeof require === 'function' ? require('./workers/loader_bcpack_tables.js') : {});
+const SAFE_BCPACK_REASON_RE = /^(?:not_found|too_large|empty|unavailable|http_\d+|http_error|no_export|no_allocator|alloc_failed|no_memory)$/;
+function formatBcpackWarning(phase, source, res) {
+  const raw = typeof source === 'string' ? source.split(/[?#]/, 1)[0].trim() : '';
+  const clean = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\/\/|[/\\])/.test(raw) ? '' : raw.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\\]*/, '').replace(/[/\\]+$/, '');
+  const seg = (clean.split(/[/\\]/).pop() || '').replace(/[\x00-\x1f\x7f]/g, '');
+  const label = seg && !seg.includes(':') ? seg : 'bcpack.pg6bcpak';
+  const reason = res && typeof res.reason === 'string' && SAFE_BCPACK_REASON_RE.test(res.reason) ? res.reason : '';
+  const status = res && typeof res.status === 'number' && Number.isFinite(res.status) && res.status > 0 ? res.status : 0;
+  let detail;
+  if (reason === 'too_large') detail = status ? `HTTP ${status}, exceeds 4 MiB cap` : 'exceeds 4 MiB cap';
+  else if (phase === 'fetch') detail = status ? (reason && reason !== `http_${status}` ? `HTTP ${status}, ${reason}` : `HTTP ${status}`) : (reason || 'fetch_error');
+  else detail = reason || (res && typeof res.result === 'number' && Number.isFinite(res.result) ? `status=${res.result}` : 'load_error');
+  return `BCPack tables warning: failed to ${phase === 'fetch' ? 'fetch' : 'load'} ${label} (${detail})`;
+}
 
 function createWorkerBootInitPayloads(msg = {}) {
   if (loaderAssetManifestApi) {
@@ -5786,18 +5800,10 @@ async function tryBootWasmRuntime() {
 
       let preloadedBcpackBytes = pendingBcpackTablesBytes;
       pendingBcpackTablesBytes = null;
-      if (
-        !preloadedBcpackBytes &&
-        typeof configuredBcpackTables === 'string' &&
-        configuredBcpackTables.length > 0 &&
-        typeof fetch === 'function'
-      ) {
-        const fetchedBcpack = await fetchBcpackTablesBuffer(configuredBcpackTables, {
-          fetchFn: fetch,
-        });
-        if (fetchedBcpack.ok && fetchedBcpack.bytes) {
-          preloadedBcpackBytes = fetchedBcpack.bytes;
-        }
+      if (!preloadedBcpackBytes && typeof configuredBcpackTables === 'string' && configuredBcpackTables.length > 0 && typeof fetch === 'function') {
+        const fetchedBcpack = await fetchBcpackTablesBuffer(configuredBcpackTables, { fetchFn: fetch });
+        if (fetchedBcpack.ok && fetchedBcpack.bytes) preloadedBcpackBytes = fetchedBcpack.bytes;
+        else report(formatBcpackWarning('fetch', configuredBcpackTables, fetchedBcpack));
       }
 
       const runtimeOptions = {
@@ -5921,14 +5927,13 @@ async function tryBootWasmRuntime() {
         activeCoordinatorModuleConfig = null;
       }
       const moduleConfig = createRuntimeModuleOptions(runtimeOptions);
-      if (preloadedBcpackBytes && Array.isArray(moduleConfig.preRun)) {
-        moduleConfig.preRun.push((mod) => {
-          if (!preloadedBcpackBytes) return;
-          const bytes = preloadedBcpackBytes;
-          preloadedBcpackBytes = null;
-          loadBcpackTablesIntoWasmModule(mod, bytes);
-        });
-      }
+      const loadPreloadedBcpack = (mod) => {
+        if (!preloadedBcpackBytes) return;
+        const bytes = preloadedBcpackBytes; preloadedBcpackBytes = null;
+        const res = loadBcpackTablesIntoWasmModule(mod, bytes);
+        if (!res || !res.ok) report(formatBcpackWarning('load', configuredBcpackTables, res));
+      };
+      if (preloadedBcpackBytes && Array.isArray(moduleConfig.preRun)) moduleConfig.preRun.push(loadPreloadedBcpack);
       // Drop wire-byte references from the temporary runtimeOptions object immediately so this
       // async frame retains zero raw ArrayBuffers while Emscripten initializes.
       runtimeOptions.wasmBinary = null;
@@ -5955,11 +5960,7 @@ async function tryBootWasmRuntime() {
       const runtimeMod = await self.createRuntimeModule(moduleConfig);
       loaderMark('runtime_module.create_end');
       activeCoordinatorRuntimeModule = runtimeMod;
-      if (preloadedBcpackBytes) {
-        const bytes = preloadedBcpackBytes;
-        preloadedBcpackBytes = null;
-        loadBcpackTablesIntoWasmModule(runtimeMod, bytes);
-      }
+      if (preloadedBcpackBytes) loadPreloadedBcpack(runtimeMod);
       // Scrub any Emscripten Module wire-byte caches (wasmBinary, preloadedImages, sharedModulesByName)
       // and any leftover staging buffers immediately after runtime boot completes (#2391).
       releasePreloadedWireBytes();
@@ -6313,6 +6314,7 @@ if (typeof self !== 'undefined') {
         activeCoordinatorRuntimeModule,
         msg.buffer !== undefined ? msg.buffer : msg.bytes !== undefined ? msg.bytes : null,
       );
+      if (!res || !res.ok) report(formatBcpackWarning('load', configuredBcpackTables, res));
       if (msg.buffer !== undefined && isWritableOwnProp(msg, 'buffer')) msg.buffer = null;
       if (msg.bytes !== undefined && isWritableOwnProp(msg, 'bytes')) msg.bytes = null;
       if (postToMain) {
@@ -6819,6 +6821,7 @@ const exportedApi = {
   applyBcpackTablesToIoInit,
   loadBcpackTablesIntoWasmModule,
   fetchBcpackTablesBuffer,
+  formatBcpackWarning,
   createWorkerBootInitPayloads: loaderAssetManifestApi ? loaderAssetManifestApi.createWorkerBootInitPayloads : createWorkerBootInitPayloads,
   createWorkerBootInitPayloadsWithTransfers: loaderAssetManifestApi ? loaderAssetManifestApi.createWorkerBootInitPayloadsWithTransfers : createWorkerBootInitPayloadsWithTransfers,
   forwardGpuWorkerMessage,
