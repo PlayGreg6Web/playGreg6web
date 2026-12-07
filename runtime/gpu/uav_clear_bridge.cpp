@@ -122,6 +122,7 @@ bool CommandListBridge::ClearBuffer(uint32_t dst_id, uint64_t dst_offset, uint64
         stride_words = 1u;
     }
     clamp_batch_.close();
+    dispatch_clamp_batch_.close();
     tracker_.flush_pending_clears();
     tracker_.end_render_pass();
     drain_events();

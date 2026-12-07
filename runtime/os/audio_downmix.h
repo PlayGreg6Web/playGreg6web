@@ -32,9 +32,10 @@ enum ObjectType : uint32_t {
     kTopBackRight = 0x1000,
 };
 
-// Gains of one static object into left/right (ITU-R BS.775 style): fronts 1.0, centre, sides and
-// backs -3 dB, LFE dropped (as ITU does); top-front folds into the fronts at -3 dB and top-back
-// into its side at -6 dB. Unknown types (and dynamic objects) get {0, 0}.
+// Gains of one static object into left/right (ITU-R BS.775 style + LFE fold): fronts 1.0, centre,
+// sides and backs -3 dB, LFE folded symmetrically at -6 dB (0.5, 0.5) so sub-bass is preserved on
+// stereo endpoints; top-front folds into the fronts at -3 dB and top-back into its side at -6 dB.
+// Unknown types (and dynamic objects) get {0, 0}.
 struct StereoGain {
     float left;
     float right;
@@ -87,7 +88,9 @@ void push_spatial_pass(const uint32_t* types, const float* const* buffers, uint3
                        uint32_t frames);
 void push_render_stereo(const float* interleaved, uint32_t frames);
 // Mixes up to `period_frames` staged frames per source; nothing is pushed when no source has
-// data. Returns the frames delivered.
+// data. Preserves finite float32 mix headroom (no hard-clipping) so downstream transparent
+// limiters (WebAudio worklet / WASAPI sink) shape peaks cleanly; non-finite samples are zeroed.
+// Returns the frames delivered.
 uint32_t flush_period(uint32_t period_frames);
 // Drains up to `max_periods` periods of `period_frames` from staged audio into the ring and
 // stereo sink. Always flushes the first period if any data is staged; flushes additional full

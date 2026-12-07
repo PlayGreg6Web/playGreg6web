@@ -3194,6 +3194,7 @@ void BindGroupCache::recycle_entry(std::unique_ptr<CachedBindGroup> entry) {
         entry->relocations.clear();
         entry->relocation_epoch = 0;
         entry->retire_epoch = 0;
+        entry->had_unknown_texture = false;
         entry->residency_epoch = 0;
         entry->residency_key = 0;
         entry->view_ids.clear();
@@ -3348,6 +3349,7 @@ void BindGroupCache::build_entries(
     out->relocations.clear();
     out->relocation_epoch = 0;
     out->retire_epoch = 0;
+    out->had_unknown_texture = false;
     out->residency_epoch = 0;
     out->residency_key = 0;
     out->view_ids.clear();
@@ -3695,6 +3697,7 @@ BindGroupLookup BindGroupCache::get_or_build(
             cached.relocations.clear();
             cached.relocation_epoch = 0;
             cached.retire_epoch = 0;
+            cached.had_unknown_texture = false;
             cached.residency_epoch = 0;
             cached.residency_key = 0;
             cached.view_ids.clear();

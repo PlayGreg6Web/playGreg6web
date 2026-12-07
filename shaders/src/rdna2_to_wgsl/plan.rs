@@ -713,6 +713,7 @@ pub(super) fn plan_program(
     let mut has_param15_export = false;
     let mut ps_mrt_set: BTreeSet<u8> = BTreeSet::new();
     let mut ps_exports_depth = false;
+    let mut ps_exports_sample_mask = false;
 
     let mut vgprs: BTreeSet<u8> = BTreeSet::new();
     let mut sgprs: BTreeSet<u8> = BTreeSet::new();
@@ -2269,7 +2270,12 @@ pub(super) fn plan_program(
                     }
                 }
                 match target {
-                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex || is_mesh => {
+                    Rdna2ExportTarget::Param(n) if is_mesh => {
+                        if *n < MAX_INTER_STAGE_LOCATIONS {
+                            vs_param_set.insert(*n);
+                        }
+                    }
+                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex => {
                         // Reserve @builtin(position) + up to 15 param locations.
                         vs_param_set.insert(*n % MAX_INTER_STAGE_LOCATIONS);
                         has_param15_export |= *n == MAX_INTER_STAGE_LOCATIONS;
@@ -2280,7 +2286,12 @@ pub(super) fn plan_program(
                         }
                     }
                     Rdna2ExportTarget::MrtZ if stage == ShaderStage::Fragment => {
-                        ps_exports_depth = true;
+                        if (*en & 0x1) != 0 {
+                            ps_exports_depth = true;
+                        }
+                        if (*en & 0x4) != 0 {
+                            ps_exports_sample_mask = true;
+                        }
                     }
                     _ => {}
                 }
@@ -2587,13 +2598,18 @@ pub(super) fn plan_program(
         VertexInputMode::None
     };
 
+    let fssm_mesh_threads = (is_mesh && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE)
+        .then(|| options.fssm_meta.as_ref())
+        .flatten()
+        .and_then(|m| {
+            m.ms_num_threads.filter(|&n| n >= 1).or_else(|| {
+                m.cs_num_threads
+                    .filter(|&[x, y, z]| x >= 1 && y >= 1 && z >= 1)
+                    .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z))
+            })
+        });
     let mut workgroup_size = if is_mesh {
-        let fssm = (options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE)
-            .then(|| options.fssm_meta.as_ref().and_then(|m| m.cs_num_threads))
-            .flatten()
-            .filter(|&[x, y, z]| x >= 1 && y >= 1 && z >= 1)
-            .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z));
-        [fssm.unwrap_or(options.workgroup_size[0]).clamp(1, MAX_MESH_VERTICES), 1, 1]
+        [fssm_mesh_threads.unwrap_or(options.workgroup_size[0]).clamp(1, MAX_MESH_VERTICES), 1, 1]
     } else if stage == ShaderStage::Compute
         && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
         && let Some(native) = options
@@ -2618,9 +2634,15 @@ pub(super) fn plan_program(
             .enumerate()
             .any(|(i, inst)| reachable_inst[i] && inst_uses_m0(inst));
     let mesh_output = if is_mesh {
+        const D3D_MAX_MESH_THREADS: u32 = 128;
         let static_counts = infer_static_mesh_counts(active);
-        let (max_vertices, max_primitives) =
-            static_counts.unwrap_or((MAX_MESH_VERTICES, MAX_MESH_PRIMITIVES));
+        let (max_vertices, max_primitives) = static_counts.unwrap_or_else(|| {
+            let m = options.fssm_meta.as_ref();
+            (
+                m.and_then(|m| m.ms_max_vertices).filter(|&n| n >= 1).unwrap_or(MAX_MESH_VERTICES),
+                m.and_then(|m| m.ms_max_primitives).filter(|&n| n >= 1).unwrap_or(MAX_MESH_PRIMITIVES),
+            )
+        });
         let vertex_words = match vs_param_set.iter().next_back() {
             Some(&max_param) => {
                 let attrs = (u32::from(max_param) + 1).min(MAX_MESH_ATTRIBUTES);
@@ -2637,6 +2659,12 @@ pub(super) fn plan_program(
         if static_counts.is_some() && workgroup_size[0] < needed {
             let wave_gran = if is_wave32 { 32 } else { 64 };
             workgroup_size[0] = needed.next_multiple_of(wave_gran).min(MAX_MESH_VERTICES);
+        } else if static_counts.is_none()
+            && fssm_mesh_threads.is_none()
+            && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
+            && (read_before_write_sgprs.contains(&3) || read_before_write_vgprs.contains(&5))
+        {
+            workgroup_size[0] = workgroup_size[0].max(D3D_MAX_MESH_THREADS);
         }
         debug_assert!(layout.is_valid());
         Some(layout)
@@ -2668,7 +2696,11 @@ pub(super) fn plan_program(
     };
 
     let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
-    if stage == ShaderStage::Fragment && ps_mrts.is_empty() && !ps_exports_depth {
+    if stage == ShaderStage::Fragment
+        && ps_mrts.is_empty()
+        && !ps_exports_depth
+        && !ps_exports_sample_mask
+    {
         ps_mrts.push(0);
     }
     if stage == ShaderStage::Vertex {
@@ -3024,38 +3056,21 @@ pub(super) fn plan_program(
         }
     }
 
-    // Promote compare-only textures to `texture_depth_*` and compare-only samplers to
-    // `sampler_comparison` iff every compare pair `(tex, samp)` agrees via fixed-point closure.
-    let mut tex_is_depth: BTreeSet<ResourceKey> = tex_has_compare
-        .iter()
-        .copied()
-        .filter(|k| {
-            !tex_has_non_compare.contains(k)
-                && tex_dims.get(k).copied().unwrap_or(TexDim::D2).supports_depth()
-        })
-        .collect();
-    let mut samp_is_comparison: BTreeSet<ResourceKey> = samp_has_compare
-        .iter()
-        .copied()
-        .filter(|k| !samp_has_non_compare.contains(k))
-        .collect();
-    loop {
-        let mut changed = false;
-        for &(tk, sk) in &compare_tex_samp_pairs {
-            let t_depth = tex_is_depth.contains(&tk);
-            let s_cmp = samp_is_comparison.contains(&sk);
-            if t_depth && !s_cmp {
-                tex_is_depth.remove(&tk);
-                changed = true;
-            } else if !t_depth && s_cmp {
-                samp_is_comparison.remove(&sk);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    // Classify compare-used textures/samplers into pure depth/comparison bindings vs dual-use
+    // split bindings so 2D/2DArray/Cube/CubeArray shadow maps always get hardware comparison.
+    let super::shadow_split::ShadowComparePlan {
+        tex_is_depth,
+        tex_compare_split,
+        samp_is_comparison,
+        samp_compare_split,
+    } = super::shadow_split::plan_shadow_compare_split(
+        &tex_dims,
+        &tex_has_compare,
+        &tex_has_non_compare,
+        &samp_has_compare,
+        &samp_has_non_compare,
+        &compare_tex_samp_pairs,
+    );
 
     // Integer SRVs (the runtime's sample-type hints, mapped to their table slot by the packer):
     // `texture_*<u32|i32>`. WGSL cannot sample an integer texture, so the emitter lowers each
@@ -3282,8 +3297,10 @@ pub(super) fn plan_program(
         choice_count: desc_analysis.choice_count,
         tex_dims,
         tex_is_depth,
+        tex_compare_split,
         tex_int_types,
         samp_is_comparison,
+        samp_compare_split,
         storage_tex_dims,
         storage_tex_formats,
         vertex_storage_buf_insts,
@@ -3311,6 +3328,7 @@ pub(super) fn plan_program(
         ps_mrts,
         ps_mrt_types,
         ps_exports_depth,
+        ps_exports_sample_mask,
         vgprs,
         sgprs,
         lane_spill_slots,

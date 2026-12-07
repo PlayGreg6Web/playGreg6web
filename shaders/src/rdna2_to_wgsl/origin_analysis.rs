@@ -14,16 +14,24 @@ use super::isa_helpers::{
 };
 use super::origin_analysis_cbv2::Cbv2Pool;
 use super::origin_lattice::*;
-use super::types::{CbvDwordSource, WgslBindingSource};
+use super::types::WgslBindingSource;
 use super::unresolved_reason::UnresolvedReason;
 
 #[path = "origin_analysis_guard.rs"]
 mod origin_analysis_guard;
-use origin_analysis_guard::{GuardFacts, detect_block_guards, inst_preserves_scc};
+use origin_analysis_guard::{GuardFacts, inst_preserves_scc};
 
 #[path = "origin_analysis_lane.rs"]
 mod origin_analysis_lane;
 use origin_analysis_lane::{LaneAuxState, WritelaneSpillMap, collect_writelane_spill_map};
+
+#[path = "origin_dispatch_choice.rs"]
+mod origin_dispatch_choice;
+use origin_dispatch_choice::{
+    ChoicePool, ChoiceSidecarState, GuardBranchSnapshot, MultiArmChoiceCache, build_edge_state,
+    detect_merged_block_guards, edge_exec_zero, join_guard_snapshot, join_origin_state_canonical,
+    recover_canonical_cselect_post_step, step_exec_zero, try_resolve_consumer_choice,
+};
 
 #[path = "origin_step_helpers.rs"]
 mod origin_step_helpers;
@@ -711,7 +719,8 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
             }
         }
     }
-    let (block_guards, guard_slot_count) = detect_block_guards(&cfg, active, &pred_counts);
+    let (block_guards, guard_slot_count) =
+        detect_merged_block_guards(&cfg, active, &pred_counts, is_wave32);
 
     // Pass 1: Monotonic forward dataflow fixpoint over CFG basic blocks so clobbers on one
     // branch (e.g. before `s_branch` / early `s_endpgm`) never pollute sibling blocks.
@@ -722,14 +731,15 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
     let mut block_cbv_byte_off_in: Vec<CbvByteOffsetState> =
         vec![CbvByteOffsetState::default(); num_blocks];
     let mut block_guard_facts_in: Vec<GuardFacts> = vec![GuardFacts::default(); num_blocks];
-    let mut guard_ft_in: Vec<Option<(OriginState, LaneAuxState, CbvByteOffsetState, GuardFacts)>> =
-        vec![None; guard_slot_count];
-    let mut guard_taken_in: Vec<
-        Option<(OriginState, LaneAuxState, CbvByteOffsetState, GuardFacts)>,
-    > = vec![None; guard_slot_count];
+    let mut block_exec_zero_in: Vec<bool> = vec![false; num_blocks];
+    let mut block_choice_in: Vec<ChoiceSidecarState> =
+        vec![ChoiceSidecarState::default(); num_blocks];
+    let mut guard_ft_in: Vec<Option<GuardBranchSnapshot>> = vec![None; guard_slot_count];
+    let mut guard_taken_in: Vec<Option<GuardBranchSnapshot>> = vec![None; guard_slot_count];
     let mut guard_ft_pruned: Vec<bool> = vec![false; guard_slot_count];
     let mut guard_taken_pruned: Vec<bool> = vec![false; guard_slot_count];
     let mut cbv2_pool = Cbv2Pool::default();
+    let mut choice_pool = ChoicePool::default();
     let mut visits: Vec<u8> = vec![0; num_blocks];
     let mut worklist: BTreeSet<BlockId> = BTreeSet::new();
     let mut pass1_def_aliases: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
@@ -745,11 +755,13 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
             UnresolvedReason::DynamicOffsetUnbounded,
         );
     }
+    let entry_choice = ChoiceSidecarState::initial(&entry_state);
     let Some(entry) = cfg.entry() else {
         return DescriptorAnalysis::default();
     };
     if let Some(slot) = block_in.get_mut(entry) {
         *slot = Some(entry_state.clone());
+        block_choice_in[entry] = entry_choice;
         worklist.insert(entry);
     }
     if let Some(entry_cbv_off) = block_cbv_byte_off_in.get_mut(entry) {
@@ -778,10 +790,13 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
         let mut aux = block_aux_in.get(bid).copied().unwrap_or_default();
         let mut cbv_byte_off = block_cbv_byte_off_in.get(bid).copied().unwrap_or_default();
         let mut facts = block_guard_facts_in.get(bid).copied().unwrap_or_default();
+        let mut exec_zero = block_exec_zero_in.get(bid).copied().unwrap_or(false);
+        let mut choice = block_choice_in.get(bid).copied().unwrap_or(entry_choice);
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
             };
+            let pre_origins = state.origins;
             step_origin_state(
                 shader_bytes,
                 &mut state,
@@ -795,29 +810,41 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                 is_wave32,
                 None,
             );
+            recover_canonical_cselect_post_step(
+                &pre_origins,
+                &mut state,
+                inst,
+                Some(&mut pass1_def_aliases),
+                &cbv2_pool,
+            );
             facts.step_inst(inst);
+            exec_zero = step_exec_zero(exec_zero, inst, is_wave32);
+            choice.step_inst(
+                &pre_origins,
+                &state,
+                &cbv2_pool,
+                &mut choice_pool,
+                inst_idx,
+                inst,
+                is_wave32,
+            );
         }
         let cur_guard = block_guards.get(bid).copied().flatten();
         let cur_ft_pruned = cur_guard.is_some_and(|g| guard_ft_pruned[g.slot]);
         let cur_taken_pruned = cur_guard.is_some_and(|g| guard_taken_pruned[g.slot]);
-        let guard_ft_out = if cur_ft_pruned
-            && let Some(guard) = cur_guard
-            && let Some((ft_in_s, ft_in_a, ft_in_c, ft_in_f)) =
-                guard_ft_in.get(guard.slot).and_then(Option::as_ref)
-        {
-            let mut ft_s = ft_in_s.clone();
-            let mut ft_a = *ft_in_a;
-            let mut ft_c = *ft_in_c;
-            let mut ft_f = *ft_in_f;
+        let mut step_snapshot = |snap: &GuardBranchSnapshot| -> GuardBranchSnapshot {
+            let (mut s, mut a, mut c, mut f, mut ez, mut ch) =
+                (snap.0.clone(), snap.1, snap.2, snap.3, snap.4, snap.5);
             for inst_idx in block.instr_range.clone() {
                 let Some(inst) = active.get(inst_idx) else {
                     continue;
                 };
+                let pre = s.origins;
                 step_origin_state(
                     shader_bytes,
-                    &mut ft_s,
-                    &mut ft_a,
-                    &mut ft_c,
+                    &mut s,
+                    &mut a,
+                    &mut c,
                     &mut cbv2_pool,
                     &spill_map,
                     inst_idx,
@@ -826,41 +853,32 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                     is_wave32,
                     None,
                 );
-                ft_f.step_inst(inst);
+                recover_canonical_cselect_post_step(
+                    &pre,
+                    &mut s,
+                    inst,
+                    Some(&mut pass1_def_aliases),
+                    &cbv2_pool,
+                );
+                f.step_inst(inst);
+                ez = step_exec_zero(ez, inst, is_wave32);
+                ch.step_inst(&pre, &s, &cbv2_pool, &mut choice_pool, inst_idx, inst, is_wave32);
             }
-            Some((ft_s, ft_a, ft_c, ft_f))
+            (s, a, c, f, ez, ch)
+        };
+        let guard_ft_out = if cur_ft_pruned
+            && let Some(guard) = cur_guard
+            && let Some(snap) = guard_ft_in.get(guard.slot).and_then(Option::as_ref)
+        {
+            Some(step_snapshot(snap))
         } else {
             None
         };
         let guard_taken_out = if cur_taken_pruned
             && let Some(guard) = cur_guard
-            && let Some((tk_in_s, tk_in_a, tk_in_c, tk_in_f)) =
-                guard_taken_in.get(guard.slot).and_then(Option::as_ref)
+            && let Some(snap) = guard_taken_in.get(guard.slot).and_then(Option::as_ref)
         {
-            let mut tk_s = tk_in_s.clone();
-            let mut tk_a = *tk_in_a;
-            let mut tk_c = *tk_in_c;
-            let mut tk_f = *tk_in_f;
-            for inst_idx in block.instr_range.clone() {
-                let Some(inst) = active.get(inst_idx) else {
-                    continue;
-                };
-                step_origin_state(
-                    shader_bytes,
-                    &mut tk_s,
-                    &mut tk_a,
-                    &mut tk_c,
-                    &mut cbv2_pool,
-                    &spill_map,
-                    inst_idx,
-                    inst,
-                    stage,
-                    is_wave32,
-                    None,
-                );
-                tk_f.step_inst(inst);
-            }
-            Some((tk_s, tk_a, tk_c, tk_f))
+            Some(step_snapshot(snap))
         } else {
             None
         };
@@ -876,24 +894,21 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
             if cfg.blocks.get(succ).is_none_or(|b| b.synthetic_exit) {
                 continue;
             }
-            let (src_state, mut src_aux, src_cbv_off, mut src_facts): (
-                &OriginState,
-                LaneAuxState,
-                CbvByteOffsetState,
-                GuardFacts,
-            ) = if cur_ft_pruned && cur_guard.is_some_and(|g| g.fallthrough == succ) {
-                let Some((ref ft_s, ft_a, ft_c, ft_f)) = guard_ft_out else {
-                    continue;
+            let (src_state, mut src_aux, src_cbv_off, mut src_facts, src_ez_base, src_choice) =
+                if cur_ft_pruned && cur_guard.is_some_and(|g| g.fallthrough == succ) {
+                    let Some((ref ft_s, ft_a, ft_c, ft_f, ft_ez, ft_ch)) = guard_ft_out else {
+                        continue;
+                    };
+                    (ft_s, ft_a, ft_c, ft_f, ft_ez, ft_ch)
+                } else if cur_taken_pruned && cur_guard.is_some_and(|g| g.target == succ) {
+                    let Some((ref tk_s, tk_a, tk_c, tk_f, tk_ez, tk_ch)) = guard_taken_out else {
+                        continue;
+                    };
+                    (tk_s, tk_a, tk_c, tk_f, tk_ez, tk_ch)
+                } else {
+                    (&state, aux, cbv_byte_off, facts, exec_zero, choice)
                 };
-                (ft_s, ft_a, ft_c, ft_f)
-            } else if cur_taken_pruned && cur_guard.is_some_and(|g| g.target == succ) {
-                let Some((ref tk_s, tk_a, tk_c, tk_f)) = guard_taken_out else {
-                    continue;
-                };
-                (tk_s, tk_a, tk_c, tk_f)
-            } else {
-                (&state, aux, cbv_byte_off, facts)
-            };
+            let src_exec_zero = edge_exec_zero(src_ez_base, block.terminator, succ);
             if let Terminator::CondBranch {
                 kind: kind @ (BranchKind::Scc0 | BranchKind::Scc1),
                 target,
@@ -940,67 +955,19 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
             let bound_override = scc_bound_edge
                 .filter(|&(in_succ, _, _)| in_succ == succ)
                 .map(|(_, reg, max_e)| (reg, max_e));
-            let modified_edge = if is_execz_merge || bound_override.is_some() {
-                let mut edge_state = src_state.clone();
-                if is_execz_merge {
-                    let mut mark_execz = |orig: &mut SgprOrigin| match *orig {
-                        SgprOrigin::Unknown => *orig = SgprOrigin::ExeczScratch,
-                        SgprOrigin::CbvDword {
-                            cbv,
-                            byte_offset,
-                            bit_offset,
-                            mask,
-                            index_offset,
-                        } => {
-                            let d = CbvDwordSource {
-                                cbv,
-                                byte_offset,
-                                bit_offset,
-                                mask,
-                                index_offset,
-                            };
-                            *orig = cbv2_pool
-                                .intern_cbv1_dword(d)
-                                .map_or(SgprOrigin::ExeczScratch, |id| {
-                                    SgprOrigin::ExeczCbvDword { id }
-                                });
-                        }
-                        SgprOrigin::Cbv2Dword { id } => {
-                            *orig = SgprOrigin::ExeczCbv2Dword { id };
-                        }
-                        _ => {}
-                    };
-                    for orig in &mut edge_state.origins {
-                        mark_execz(orig);
-                    }
-                    for w in 0..4 {
-                        let mut active_bits = edge_state.vgpr_present_mask[w];
-                        while active_bits != 0 {
-                            let bit_idx = active_bits.trailing_zeros() as usize;
-                            active_bits &= active_bits - 1;
-                            let idx = (w << 6) | bit_idx;
-                            mark_execz(&mut edge_state.vgpr_uniform_origins[idx]);
-                        }
-                    }
-                    for orig in edge_state.lane_origins.values_mut() {
-                        mark_execz(orig);
-                    }
-                    src_aux.mark_execz_scratch(&edge_state, &spill_map);
-                }
-                if let Some((reg, max_e)) = bound_override {
-                    let prev = edge_state.sgpr_bound(reg);
-                    let tight = if prev == 0 { max_e } else { prev.min(max_e) };
-                    edge_state.set_sgpr_bound(reg, tight);
-                }
-                Some(edge_state)
-            } else {
-                None
-            };
+            let modified_edge = build_edge_state(
+                src_state,
+                &mut src_aux,
+                &mut cbv2_pool,
+                &spill_map,
+                is_execz_merge,
+                bound_override,
+            );
             let edge_state_ref = modified_edge.as_ref().unwrap_or(src_state);
 
             let succ_guard = block_guards.get(succ).copied().flatten();
-            let branch_taken =
-                succ_guard.and_then(|g| g.eval_branch_taken(edge_state_ref, &src_facts));
+            let branch_taken = succ_guard
+                .and_then(|g| g.eval_branch_taken(edge_state_ref, &src_facts, src_exec_zero));
             let mut guard_newly_pruned = false;
             if let Some(sg) = succ_guard {
                 if branch_taken == Some(true) && !guard_ft_pruned[sg.slot] {
@@ -1011,6 +978,8 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                             block_aux_in[succ],
                             block_cbv_byte_off_in[succ],
                             block_guard_facts_in[succ],
+                            block_exec_zero_in[succ],
+                            block_choice_in[succ],
                         ));
                     }
                     guard_newly_pruned = true;
@@ -1023,6 +992,8 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                             block_aux_in[succ],
                             block_cbv_byte_off_in[succ],
                             block_guard_facts_in[succ],
+                            block_exec_zero_in[succ],
+                            block_choice_in[succ],
                         ));
                     }
                     guard_newly_pruned = true;
@@ -1044,6 +1015,8 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                     if let Some(succ_facts) = block_guard_facts_in.get_mut(succ) {
                         *succ_facts = src_facts;
                     }
+                    block_exec_zero_in[succ] = src_exec_zero;
+                    block_choice_in[succ] = src_choice;
                     true
                 }
                 Some(existing) => {
@@ -1062,13 +1035,28 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                     let facts_changed = block_guard_facts_in
                         .get_mut(succ)
                         .is_some_and(|succ_facts| succ_facts.join_from(&src_facts));
-                    let state_changed = existing.join_from_with_pool(
+                    let ez_next = block_exec_zero_in[succ] && src_exec_zero;
+                    let ez_changed = ez_next != block_exec_zero_in[succ];
+                    block_exec_zero_in[succ] = ez_next;
+                    let choice_changed = block_choice_in[succ].join_from(
+                        &existing.origins,
+                        &src_choice,
+                        &edge_state_ref.origins,
+                        &mut choice_pool,
+                    );
+                    let state_changed = join_origin_state_canonical(
+                        existing,
                         edge_state_ref,
                         &mut pass1_def_aliases,
                         &mut pass1_divergent_def_aliases,
                         Some(&mut cbv2_pool),
                     );
-                    aux_changed || cbv_off_changed || facts_changed || state_changed
+                    aux_changed
+                        || cbv_off_changed
+                        || facts_changed
+                        || ez_changed
+                        || choice_changed
+                        || state_changed
                 }
             };
             if guard_newly_pruned {
@@ -1078,82 +1066,40 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                 if guard_ft_pruned[sg.slot]
                     && branch_taken != Some(true)
                     && let Some(ft_slot) = guard_ft_in.get_mut(sg.slot)
+                    && join_guard_snapshot(
+                        ft_slot,
+                        edge_state_ref,
+                        src_aux,
+                        src_cbv_off,
+                        src_facts,
+                        src_exec_zero,
+                        &src_choice,
+                        &mut pass1_def_aliases,
+                        &mut pass1_divergent_def_aliases,
+                        &mut cbv2_pool,
+                        &mut choice_pool,
+                    )
                 {
-                    let ft_changed = match ft_slot {
-                        None => {
-                            *ft_slot =
-                                Some((edge_state_ref.clone(), src_aux, src_cbv_off, src_facts));
-                            true
-                        }
-                        Some((
-                            ft_existing,
-                            ft_aux_existing,
-                            ft_cbv_off_existing,
-                            ft_facts_existing,
-                        )) => {
-                            let a_chg = ft_aux_existing.join_from(
-                                &ft_existing.origins,
-                                &src_aux,
-                                &edge_state_ref.origins,
-                            );
-                            let c_chg = ft_cbv_off_existing.join_from(
-                                &ft_existing.origins,
-                                &src_cbv_off,
-                                &edge_state_ref.origins,
-                            );
-                            let f_chg = ft_facts_existing.join_from(&src_facts);
-                            let s_chg = ft_existing.join_from_with_pool(
-                                edge_state_ref,
-                                &mut pass1_def_aliases,
-                                &mut pass1_divergent_def_aliases,
-                                Some(&mut cbv2_pool),
-                            );
-                            a_chg || c_chg || f_chg || s_chg
-                        }
-                    };
-                    if ft_changed {
-                        succ_changed = true;
-                    }
+                    succ_changed = true;
                 }
                 if guard_taken_pruned[sg.slot]
                     && branch_taken != Some(false)
                     && let Some(tk_slot) = guard_taken_in.get_mut(sg.slot)
+                    && join_guard_snapshot(
+                        tk_slot,
+                        edge_state_ref,
+                        src_aux,
+                        src_cbv_off,
+                        src_facts,
+                        src_exec_zero,
+                        &src_choice,
+                        &mut pass1_def_aliases,
+                        &mut pass1_divergent_def_aliases,
+                        &mut cbv2_pool,
+                        &mut choice_pool,
+                    )
                 {
-                    let tk_changed = match tk_slot {
-                        None => {
-                            *tk_slot =
-                                Some((edge_state_ref.clone(), src_aux, src_cbv_off, src_facts));
-                            true
-                        }
-                        Some((
-                            tk_existing,
-                            tk_aux_existing,
-                            tk_cbv_off_existing,
-                            tk_facts_existing,
-                        )) => {
-                            let a_chg = tk_aux_existing.join_from(
-                                &tk_existing.origins,
-                                &src_aux,
-                                &edge_state_ref.origins,
-                            );
-                            let c_chg = tk_cbv_off_existing.join_from(
-                                &tk_existing.origins,
-                                &src_cbv_off,
-                                &edge_state_ref.origins,
-                            );
-                            let f_chg = tk_facts_existing.join_from(&src_facts);
-                            let s_chg = tk_existing.join_from_with_pool(
-                                edge_state_ref,
-                                &mut pass1_def_aliases,
-                                &mut pass1_divergent_def_aliases,
-                                Some(&mut cbv2_pool),
-                            );
-                            a_chg || c_chg || f_chg || s_chg
-                        }
-                    };
-                    if tk_changed {
-                        succ_changed = true;
-                    }
+                    succ_changed = true;
                 }
             }
             if succ_changed {
@@ -1163,12 +1109,13 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
     }
 
     // Pass 2: Single pass over every non-synthetic block using converged incoming origins to
-    // record descriptor uses, tainting, nested pointer chains, and CBV sources.
+    // record descriptor uses, tainting, nested pointer chains, multi-arm dispatches, and CBVs.
     let mut collector = AnalysisCollector {
         def_aliases: pass1_def_aliases,
         divergent_def_aliases: pass1_divergent_def_aliases,
         ..AnalysisCollector::default()
     };
+    let mut choice_cache = MultiArmChoiceCache::default();
     for (bid, block) in cfg.blocks.iter().enumerate() {
         if block.synthetic_exit || block.instr_range.is_empty() {
             continue;
@@ -1179,10 +1126,12 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
             .unwrap_or_else(|| entry_state.clone());
         let mut aux = block_aux_in.get(bid).copied().unwrap_or_default();
         let mut cbv_byte_off = block_cbv_byte_off_in.get(bid).copied().unwrap_or_default();
+        let mut choice = block_choice_in.get(bid).copied().unwrap_or(entry_choice);
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
             };
+            let pre_origins = state.origins;
             step_origin_state(
                 shader_bytes,
                 &mut state,
@@ -1195,6 +1144,33 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
                 stage,
                 is_wave32,
                 Some(&mut collector),
+            );
+            recover_canonical_cselect_post_step(
+                &pre_origins,
+                &mut state,
+                inst,
+                Some(&mut collector.def_aliases),
+                &cbv2_pool,
+            );
+            try_resolve_consumer_choice(
+                &choice,
+                &choice_pool,
+                &cfg,
+                active,
+                inst_idx,
+                inst,
+                stage,
+                &mut collector,
+                &mut choice_cache,
+            );
+            choice.step_inst(
+                &pre_origins,
+                &state,
+                &cbv2_pool,
+                &mut choice_pool,
+                inst_idx,
+                inst,
+                is_wave32,
             );
         }
     }

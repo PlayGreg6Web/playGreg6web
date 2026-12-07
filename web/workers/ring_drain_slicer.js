@@ -26,7 +26,10 @@
   const DEFAULT_TIMER_YIELD_EVERY = 0;
   const EXPLICIT_TIMER_YIELD_EVERY = 32;
   // Ring packets per batch while slicing: the deadline is checked between batches.
-  const DEFAULT_BATCH_PACKETS = 64;
+  // Raised 64 -> 512 (Wave 6G-1, #2419) to avoid ~1,250/frame batch fragmentation and
+  // per-batch flushCoalescedBufferWrites() churn on ~80k-packet 3D frames while keeping
+  // slice deadline granularity well under the 12 ms budget.
+  const DEFAULT_BATCH_PACKETS = 512;
   // Upper bound on repeated synchronous drains in settleBefore* to guard against pathological rings.
   const MAX_UNBOUNDED_DRAIN_ITERS = 4096;
   // GpuRingBuffer.HEADER_INDEX.READ_POS (web/workers/gpu_ring.js).
@@ -383,6 +386,7 @@
     settleBeforeMessage,
     createMacrotaskScheduler,
     DEFAULT_SLICE_MS,
+    DEFAULT_BATCH_PACKETS,
     DEFAULT_TIMER_YIELD_EVERY,
   };
 

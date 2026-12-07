@@ -18,6 +18,7 @@ from .constants import (
     DEFAULT_MAX_SIDE_MODULE_MIB,
     DEFAULT_PTHREAD_STACK_SIZE_PREFIX,
     DEFAULT_SPLIT_STRATEGY,
+    EMIT_SYMBOL_MAP_FLAG,
     INITIAL_MEMORY_PREFIX,
     LINK_FLAGS,
     LINK_OPT_LEVELS,
@@ -42,6 +43,7 @@ from .constants import (
     SPLIT_INCOMING_MODULE_JS_API,
     SPLIT_RUNTIME_ARCHIVE_EXCLUDES,
     STACK_SIZE_PREFIX,
+    STRIP_ALL_LINK_FLAG,
     STRIP_LINK_FLAGS,
     V8_MAX_WASM_MODULE_BYTES,
     WASM_EXCEPTIONS_FLAG,
@@ -653,6 +655,7 @@ def resolve_link_flags(
     browser_boot_exports: bool = False,
     main_module: bool = False,
     proxy_to_pthread: bool = False,
+    emit_symbol_map: bool | None = None,
 ) -> tuple[str, ...]:
     """Compute effective linker flags for em++ from defaults and build options."""
     if pthread_pool_size is not None:
@@ -730,9 +733,18 @@ def resolve_link_flags(
             if export_flag not in flags:
                 flags.append(export_flag)
 
+    # Zero-overhead symbol map sidecar (`runtime.js.symbols`, #2419): emitted on stripped
+    # release links by default (or explicitly via --emit-symbol-map) without growing runtime.wasm.
+    effective_emit_symbol_map = strip if emit_symbol_map is None else emit_symbol_map
+    symbol_map_requested = effective_emit_symbol_map or EMIT_SYMBOL_MAP_FLAG in extra_link_flags
+
     if strip:
         for strip_flag in STRIP_LINK_FLAGS:
             if assertions_val is not None and strip_flag.startswith(ASSERTIONS_PREFIX):
+                continue
+            # emcc writes the symbol map from the name section after wasm-ld and strips that
+            # section itself; `-Wl,--strip-all` drops it first (emcc `assert names`, emsdk 7.0.1).
+            if symbol_map_requested and strip_flag == STRIP_ALL_LINK_FLAG:
                 continue
             if strip_flag not in flags:
                 flags.append(strip_flag)
@@ -748,6 +760,13 @@ def resolve_link_flags(
 
     if proxy_to_pthread and PROXY_TO_PTHREAD_FLAG not in flags:
         flags.append(PROXY_TO_PTHREAD_FLAG)
+
+    if (
+        effective_emit_symbol_map
+        and EMIT_SYMBOL_MAP_FLAG not in flags
+        and EMIT_SYMBOL_MAP_FLAG not in extra_link_flags
+    ):
+        flags.append(EMIT_SYMBOL_MAP_FLAG)
 
     for extra in extra_link_flags:
         if extra:
@@ -899,6 +918,7 @@ def build_link_argv(
     main_module: bool = False,
     whole_archive_libs: bool = False,
     proxy_to_pthread: bool = False,
+    emit_symbol_map: bool | None = None,
 ) -> tuple[str, ...]:
     if link_flags is None:
         effective_flags = resolve_link_flags(
@@ -914,6 +934,7 @@ def build_link_argv(
             browser_boot_exports=browser_boot_exports,
             main_module=main_module,
             proxy_to_pthread=proxy_to_pthread,
+            emit_symbol_map=emit_symbol_map,
         )
     else:
         effective_flags = (*link_flags, *extra_flags)

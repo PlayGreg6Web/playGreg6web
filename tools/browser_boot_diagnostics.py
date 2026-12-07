@@ -18,6 +18,10 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+try:
+    from .wasm_symbol_resolver import format_linear_memory_extra_lines as _format_lm_extra
+except ImportError:  # pragma: no cover
+    from wasm_symbol_resolver import format_linear_memory_extra_lines as _format_lm_extra
 
 MAX_BLOCKED_WAITS = 5
 MAX_BLOCKED_SYNC = 5
@@ -238,46 +242,40 @@ def extract_runtime_diagnostics(payload: Any) -> Mapping[str, Any] | None:
 def _summarize_dstorage(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping) or not raw:
         return None
-
     counter_keys = (
-        "requests_completed",
-        "requests_failed",
-        "bytes_delivered",
-        "submits",
-        "bcpack_requests",
-        "bcpack_decoded",
+        "requests_completed", "requests_failed", "bytes_delivered",
+        "submits", "bcpack_requests", "bcpack_decoded",
     )
     valid_seen = False
     out: dict[str, Any] = {}
     for key in counter_keys:
         parsed = _coerce_non_neg_int(raw.get(key))
+        valid_seen = valid_seen or parsed is not None
+        out[key] = parsed if parsed is not None else 0
+    for key in ("requests_submitted", "physical_page_requests", "decompressed_requests"):
+        parsed = _coerce_non_neg_int(raw.get(key))
         if parsed is not None:
             valid_seen = True
             out[key] = parsed
-        else:
-            out[key] = 0
-
+    loaded = _coerce_bool(raw.get("bcpack_tables_loaded"))
+    if loaded is not None:
+        valid_seen = True
+        out["bcpack_tables_loaded"] = loaded
+    raw_fmts = raw.get("bcpack_formats")
+    if isinstance(raw_fmts, str):
+        valid_seen = True
+        out["bcpack_formats"] = _sanitize_inline(raw_fmts, max_len=MAX_LABEL_LEN)
     raw_debug = raw.get("debug_state")
     if isinstance(raw_debug, str):
         valid_seen = True
         out["debug_state"] = _sanitize_inline(raw_debug, max_len=MAX_DEBUG_STATE_LEN)
     else:
         out["debug_state"] = ""
-
     if not valid_seen:
-        # Check secondary known dstorage counters so a valid partial snapshot isn't dropped.
-        for secondary in (
-            "requests_cancelled",
-            "file_reads",
-            "coalesced_requests",
-            "decompressed_requests",
-            "live_queues",
-            "physical_page_requests",
-        ):
+        for secondary in ("requests_cancelled", "file_reads", "coalesced_requests", "live_queues"):
             if _coerce_non_neg_int(raw.get(secondary)) is not None:
                 valid_seen = True
                 break
-
     return out if valid_seen else None
 
 
@@ -631,21 +629,16 @@ def _summarize_linear_memory(raw: Any) -> dict[str, Any] | None:
     return out or None
 
 
-def _format_linear_memory_digest(lm: Mapping[str, Any]) -> list[str]:
+def _format_linear_memory_digest(lm: Mapping[str, Any], *, symbol_map: Any = None) -> list[str]:
     def mb(v: Any) -> str:
         return f"{(_coerce_non_neg_int(v) or 0) / (1024 * 1024):.1f}MB"
-
     rt = lm.get("runtime") if isinstance(lm.get("runtime"), Mapping) else {}
     pool = lm.get("pool") if isinstance(lm.get("pool"), Mapping) else {}
     owners = lm.get("owners") if isinstance(lm.get("owners"), Mapping) else {}
     gh = owners.get("guest_heap") if isinstance(owners.get("guest_heap"), Mapping) else {}
     xm = owners.get("xmem") if isinstance(owners.get("xmem"), Mapping) else {}
     cs = owners.get("compact_slabs") if isinstance(owners.get("compact_slabs"), Mapping) else {}
-    growth = [
-        f"  linear_memory heap_growth: {mb(g.get('bytes'))} in {g.get('calls', 0)} grows: {str(g.get('frames', ''))[:240]}"
-        for g in (lm.get("heap_growth") or [])[:8]
-        if isinstance(g, Mapping)
-    ]
+    extra = _format_lm_extra(lm, symbol_map=symbol_map)
     return [
         f"  linear_memory: heap={mb(lm.get('heap_size'))}; runtime region={mb(rt.get('region'))} "
         f"break={mb(rt.get('break'))} malloc used={mb(rt.get('malloc_used'))} free={mb(rt.get('malloc_free'))} "
@@ -659,7 +652,7 @@ def _format_linear_memory_digest(lm: Mapping[str, Any]) -> list[str]:
         f"compact_slabs={mb(cs.get('bytes'))} x{cs.get('count', 0)} max_end={cs.get('max_end')} "
         f"retired={cs.get('retired', 0)} forced={cs.get('retired_forced', 0)} "
         f"over_limit_grows={cs.get('over_limit_grows', 0)}",
-        *growth,
+        *extra,
     ]
 
 
@@ -959,14 +952,13 @@ def _summarize_texture_budget(raw: Any) -> dict[str, Any] | None:
         ("pending_textures", ("pending_textures", "pendingTextures")),
         ("evictable_count", ("evictable_count", "evictableCount")),
         ("pinned_count", ("pinned_count", "pinnedCount")),
-        (
-            "non_evictable_unpinned_count",
-            ("non_evictable_unpinned_count", "nonEvictableUnpinnedCount"),
-        ),
+        ("non_evictable_unpinned_count", ("non_evictable_unpinned_count", "nonEvictableUnpinnedCount")),
         ("textures_capped", ("textures_capped", "texturesCapped")),
         ("mips_dropped", ("mips_dropped", "mipsDropped")),
         ("sync_copied_mb", ("sync_copied_mb", "syncCopiedMb")),
         ("sync_unchanged_mb", ("sync_unchanged_mb", "syncUnchangedMb")),
+        ("sync_unchanged_in_window_mb", ("sync_unchanged_in_window_mb", "syncUnchangedInWindowMb")),
+        ("sync_unchanged_non_window_mb", ("sync_unchanged_non_window_mb", "syncUnchangedNonWindowMb")),
     )
     for canonical, aliases in optional_int_specs:
         found, val = _pick_first_present(raw, aliases)
@@ -2066,7 +2058,7 @@ def _format_io_timeline_digest(it: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list[str]:
+def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None, *, symbol_map: Any = None) -> list[str]:
     """Render concise human-readable digest lines from a summarized `runtime_diagnostics` dict."""
     if not isinstance(summary, Mapping) or not summary:
         return []
@@ -2075,13 +2067,20 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
 
     ds = summary.get("dstorage")
     if isinstance(ds, Mapping) and ds:
+        bc_str = f"bcpack={ds.get('bcpack_decoded', 0)}/{ds.get('bcpack_requests', 0)}"
+        if "bcpack_tables_loaded" in ds or "bcpack_formats" in ds:
+            fmts = (
+                ",".join(p.strip() for p in _sanitize_inline(ds.get("bcpack_formats"), max_len=MAX_LABEL_LEN).split(",") if p.strip())
+                if ds.get("bcpack_tables_loaded", True) else ""
+            )
+            bc_str += f" (tables={fmts or 'none'})"
         parts = [
-            f"completed={ds.get('requests_completed', 0)}",
-            f"failed={ds.get('requests_failed', 0)}",
-            f"bytes={ds.get('bytes_delivered', 0)}",
-            f"submits={ds.get('submits', 0)}",
-            f"bcpack={ds.get('bcpack_decoded', 0)}/{ds.get('bcpack_requests', 0)}",
+            f"completed={ds.get('requests_completed', 0)}", f"failed={ds.get('requests_failed', 0)}",
+            f"bytes={ds.get('bytes_delivered', 0)}", f"submits={ds.get('submits', 0)}", bc_str,
         ]
+        for key, label in (("requests_submitted", "submitted"), ("physical_page_requests", "phys_pages"), ("decompressed_requests", "decompressed")):
+            if key in ds:
+                parts.append(f"{label}={ds[key]}")
         debug_state = _sanitize_inline(ds.get("debug_state"), max_len=MAX_DEBUG_STATE_LEN)
         if debug_state:
             parts.append(f'debug="{debug_state}"')
@@ -2196,7 +2195,7 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
 
     lm = summary.get("linear_memory")
     if isinstance(lm, Mapping) and lm:
-        body.extend(_format_linear_memory_digest(lm))
+        body.extend(_format_linear_memory_digest(lm, symbol_map=symbol_map))
 
     ws = summary.get("watched_sections")
     if isinstance(ws, Mapping) and ws:
@@ -2278,12 +2277,9 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
             f"evictable={evictable_mb:.1f}MB, pinned={pinned_mb:.1f}MB, "
             f"non_evictable_unpinned={non_ev_mb:.1f}MB"
         )
-        if "sync_copied_mb" in tb or "sync_unchanged_mb" in tb:
-            body.append(
-                "  texture_budget sync: "
-                f"copied={_coerce_non_neg_int(tb.get('sync_copied_mb')) or 0}MB, "
-                f"unchanged={_coerce_non_neg_int(tb.get('sync_unchanged_mb')) or 0}MB"
-            )
+        if any(k in tb for k in ("sync_copied_mb", "sync_unchanged_mb", "sync_unchanged_in_window_mb", "sync_unchanged_non_window_mb")):
+            split = (f" (in_window={_coerce_non_neg_int(tb.get('sync_unchanged_in_window_mb')) or 0}MB, non_window={_coerce_non_neg_int(tb.get('sync_unchanged_non_window_mb')) or 0}MB)" if "sync_unchanged_in_window_mb" in tb or "sync_unchanged_non_window_mb" in tb else "")
+            body.append(f"  texture_budget sync: copied={_coerce_non_neg_int(tb.get('sync_copied_mb')) or 0}MB, unchanged={_coerce_non_neg_int(tb.get('sync_unchanged_mb')) or 0}MB{split}")
 
     def _fmt_reason_map(raw_reasons: Any) -> str:
         clean = _sanitize_reason_counts(raw_reasons)
