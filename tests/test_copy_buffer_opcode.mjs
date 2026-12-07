@@ -146,3 +146,74 @@ test('copies WebGPU would reject are skipped with a validation error', () => {
   cases.slice(1).forEach(([, , , , , re], k) => assert.match(errors[k], re));
   assert.equal(dispatch._copyBufferErrors, cases.length - 1);
 });
+
+// The runtime does not send the compute pipeline or bind groups again after a run of copy packets
+// (runtime/gpu/state_bridge.cpp prepare_ro_pack): the real reopen has to give the pass back its
+// pipeline and every group, with the dynamic offsets, exactly as they were.
+test('a copy run in a compute pass hands the reopened pass its pipeline and bind groups 0..3', () => {
+  const dispatch = new WgpuPassDispatch();
+  const { proc, errors, copies } = makeProcessor({ 1: buf('a', 4096), 2: buf('b', 4096) });
+  const log = [];
+  const makePass = (name) => ({
+    name,
+    end: () => log.push(`${name}.end`),
+  });
+  const oldPass = makePass('old');
+  const newPass = makePass('new');
+  const pipeline = { label: 'stage' };
+  const bgs = [{ label: 'g0' }, { label: 'g1' }, null, { label: 'g3' }];
+  const dyn0 = [256];
+  const ps = proc._presentState;
+  Object.assign(ps, {
+    activePass: oldPass,
+    activePassKind: 'compute',
+    activeComputePipeline: pipeline,
+    activeComputePipelineId: 7,
+    computePassHasPipeline: true,
+    activeGroupBindGroups: bgs.slice(),
+    activeGroupIds: [0, 0, 0, 0],
+    activeGroupDescs: [null, null, null, null],
+    activeGroupDynamicOffsets: [dyn0, null, null, null],
+  });
+  dispatch._computePassHasPipeline = true;
+  ps.encoder.beginComputePass = () => {
+    log.push('beginComputePass');
+    return newPass;
+  };
+  const origCopy = ps.encoder.copyBufferToBuffer;
+  ps.encoder.copyBufferToBuffer = (...args) => {
+    log.push('copy');
+    origCopy(...args);
+  };
+  Object.assign(proc, {
+    computePipelines: new Map([[7, pipeline]]),
+    _activePassState: { bindGroups: bgs.slice() },
+    _resetActivePassState() {
+      this._activePassState = { bindGroups: [null, null, null, null] };
+    },
+    _passSetPipeline: (pass, p) => log.push(`${pass.name}.setPipeline(${p.label})`),
+    _passSetBindGroup: (pass, g, bg, dyn) => log.push(`${pass.name}.setBindGroup(${g},${bg.label},${dyn ? dyn.join('/') : '-'})`),
+  });
+  const cmds = [
+    { type: 'copyBuffer', bufferId: 2, srcBufferId: 1, offset: 0, srcOffset: 0, size: 64 },
+    { type: 'copyBuffer', bufferId: 2, srcBufferId: 1, offset: 64, srcOffset: 64, size: 64 },
+  ];
+  assert.equal(dispatch.encodeCopyBufferRun(proc, cmds, 0, null), 1);
+  assert.deepEqual(log, [
+    'old.end',
+    'copy',
+    'copy',
+    'beginComputePass',
+    'new.setPipeline(stage)',
+    'new.setBindGroup(0,g0,256)',
+    'new.setBindGroup(1,g1,-)',
+    'new.setBindGroup(3,g3,-)',
+  ]);
+  assert.equal(copies.length, 2);
+  assert.deepEqual(errors, []);
+  assert.equal(ps.activeComputePipelineId, 7);
+  assert.equal(ps.activeComputePipeline, pipeline);
+  assert.equal(ps.computePassHasPipeline, true);
+  assert.deepEqual(ps.activeGroupBindGroups, bgs);
+  assert.equal(ps.activePass, newPass);
+});

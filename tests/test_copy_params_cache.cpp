@@ -296,7 +296,8 @@ void test_copy_buffer_packet() {
     Ring ring;
     CommandEncoder e;
     const ro_pack::CopyOp op = copy_op(64, 4096, 16);
-    cache.emit(e, ring, 1, 2, 3, op);
+    // The return value says whether the pass's pipeline / group 0 changed: not for a packet.
+    CHECK(!cache.emit(e, ring, 1, 2, 3, op));
     std::vector<Packet> ps = walk(e);
     CHECK(ps.size() == 1 && ring.allocs == 0);
     CHECK(ps[0].opcode == static_cast<uint16_t>(kGpuOpcodeCopyBuffer) &&
@@ -308,7 +309,7 @@ void test_copy_buffer_packet() {
     self.dst_buffer_id = self.src_buffer_id;
     CHECK(!ro_pack::copy_as_packet(self) && ro_pack::copy_as_packet(op));
     CommandEncoder s;
-    cache.emit(s, ring, 1, 2, 3, self);
+    CHECK(cache.emit(s, ring, 1, 2, 3, self));
     ps = walk(s);
     CHECK(count(ps, GpuOpcode::DispatchCompute) == 1 && count(ps, GpuOpcode::WriteBuffer) == 1 &&
           count(ps, kGpuOpcodeCopyBuffer) == 0);
@@ -321,10 +322,10 @@ void test_copy_buffer_packet() {
     CommandEncoder b;
     uint32_t groups_asked = 0;
     std::vector<std::pair<size_t, size_t>> ranges;
-    batched.emit_batch(b, ring_b, 1, 3, 256, ops, [&](const ro_pack::CopyOp&) {
+    CHECK(batched.emit_batch(b, ring_b, 1, 3, 256, ops, [&](const ro_pack::CopyOp&) {
         ++groups_asked;
         return 2u;
-    }, &ranges);
+    }, &ranges));
     ps = walk(b);
     CHECK(groups_asked == 1 && ring_b.allocs == 1);
     CHECK(count(ps, kGpuOpcodeCopyBuffer) == 2 && count(ps, GpuOpcode::DispatchCompute) == 1 &&
@@ -338,17 +339,21 @@ void test_copy_buffer_packet() {
     CommandEncoder only;
     Ring ring_c;
     std::vector<ro_pack::CopyOp> packets = {copy_op(0, 0, 4), copy_op(16, 16, 4)};
-    batched.emit_batch(only, ring_c, 1, 3, 256, packets, [](const ro_pack::CopyOp&) { return 2u; }, &ranges);
+    CHECK(!batched.emit_batch(only, ring_c, 1, 3, 256, packets, [](const ro_pack::CopyOp&) { return 2u; }, &ranges));
     ps = walk(only);
+    CommandEncoder only_plain;  // without ranges, and with empty ops among the packets
+    packets.push_back(copy_op(0, 0, 0));
+    CHECK(!batched.emit_batch(only_plain, ring_c, 1, 3, 256, packets, [](const ro_pack::CopyOp&) { return 2u; }));
+    CHECK(count(walk(only_plain), GpuOpcode::SetComputePipeline) == 0);
     CHECK(ps.size() == 2 && ring_c.allocs == 0 && count(ps, kGpuOpcodeCopyBuffer) == 2);
 
     // The GPU-ordered header copy stages the words in the ring and copies them with one packet.
     CommandEncoder h;
     Ring ring_h;
     const uint32_t words[6] = {1, 2, 3, 4, 5, 6};
-    ro_pack::emit_gpu_ordered_header_copy(
+    CHECK(!ro_pack::emit_gpu_ordered_header_copy(
         h, 1, 2, 3, 1u << 16, [](void* ctx, uint32_t n) { return (*static_cast<Ring*>(ctx))(n); }, &ring_h, 11, 512,
-        words, 4);
+        words, 4));
     ps = walk(h);
     CHECK(ps.size() == 2 && ring_h.allocs == 1);
     CHECK(ps.size() == 2 && ps[0].opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer) &&
@@ -364,6 +369,15 @@ void test_copy_buffer_packet() {
     cache.clear();
     cache.emit(off, ring, 1, 2, 3, op);
     CHECK(count(walk(off), kGpuOpcodeCopyBuffer) == 0 && count(walk(off), GpuOpcode::DispatchCompute) == 1);
+
+    // Packets off: the batch and the header copy are compute dispatches and report it.
+    CommandEncoder off_batch;
+    CHECK(batched.emit_batch(off_batch, ring_c, 1, 3, 256, packets, [](const ro_pack::CopyOp&) { return 2u; }));
+    CHECK(count(walk(off_batch), GpuOpcode::SetComputePipeline) == 1);
+    CommandEncoder off_header;
+    CHECK(ro_pack::emit_gpu_ordered_header_copy(
+        off_header, 1, 2, 3, 1u << 16, [](void* ctx, uint32_t n) { return (*static_cast<Ring*>(ctx))(n); }, &ring_h, 11,
+        512, words, 4));
 }
 
 }  // namespace

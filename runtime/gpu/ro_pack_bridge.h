@@ -241,8 +241,10 @@ void emit_header_write(CommandEncoder& encoder, const Slice& slice, const PackPl
 
 // Stages `header_words` (or `min_zero_words` zeros when empty) into `params_ring_id` via
 // `alloc_ring` + `WriteBuffer`, then copies them into `(dst_buffer_id, dst_byte_offset)` in strict
-// GPU command-stream order using `ro_pack_copy_pipeline` (`emit_copy_dispatch`).
-void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
+// GPU command-stream order using `ro_pack_copy_pipeline` (`emit_copy_dispatch`). Returns whether it
+// emitted a compute pipeline / bind group 0 (a copy dispatch); false when every copy went out as a
+// CopyBuffer packet (or as a WriteBuffer), which leave the open compute pass state as it was.
+bool emit_gpu_ordered_header_copy(CommandEncoder& encoder,
                                   uint32_t copy_pipeline_id,
                                   uint32_t copy_bind_group_id,
                                   uint32_t params_ring_id,
