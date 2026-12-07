@@ -34,7 +34,7 @@ void httpfs_close(int32_t handle);
 int64_t httpfs_stat(std::string_view rel_path);
 void wgpu_submit(const uint8_t* data, size_t len);
 // The GPU worker's device recovery generation (GpuRing header word 8, bumped after each WebGPU device-loss
-// recovery). 0 off the web and until the loader provides host_wgpu_device_generation (gpu/device_generation.h).
+// recovery; host_wgpu_device_generation). 0 off the web and without a ring (gpu/device_generation.h).
 uint32_t wgpu_device_generation();
 
 // Sees every packet batch handed to wgpu_submit (complete packets) before it is forwarded, on any

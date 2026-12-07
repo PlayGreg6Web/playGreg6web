@@ -65,6 +65,7 @@
   const GPU_RING_HDR_READ_POS = 5;
   const GPU_RING_HDR_DROPPED = 6;
   const GPU_RING_HDR_NOTIFY_SEQ = 7;
+  const GPU_RING_HDR_DEVICE_RECOVERY_GEN = 8;
   const GPU_RING_HDR_WAKER_FLAGS = 9; // padding[1] (offset 36); word 8 is DEVICE_RECOVERY_GEN (#3147)
   const GPU_PACKET_HEADER_BYTES = 8;
   const GPU_OPCODE_WRITE_BUFFER = 4;
@@ -119,13 +120,14 @@
     'host_httpfs_close',
     'host_wgpu_submit',
   ]);
-  const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat', 'host_httpfs_readv']);
+  const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat', 'host_httpfs_readv', 'host_wgpu_device_generation']);
   // Return values for optional host imports a host env does not provide. Emscripten's MAIN_MODULE
   // stub for an undefined import is `return wasmImports[name](...args)`, so a stub left in place
   // calls itself until the stack overflows; these keep the runtime on its non-batched path instead.
   const OPTIONAL_HOST_ABI_FALLBACKS = Object.freeze({
     host_httpfs_stat: () => -38n,
     host_httpfs_readv: () => -1,
+    host_wgpu_device_generation: () => 0,
   });
   function hostAbiImportFn(hostEnv, name) {
     const fn = hostEnv[name];
@@ -3535,9 +3537,17 @@
       }
     }
 
+    // Ring header word 8 (wgpu_recovery_gen.js): bumped after each WebGPU device-loss recovery, which
+    // recreates the runtime's buffers zeroed (runtime gpu/device_generation.h tells its caches on a change).
+    function host_wgpu_device_generation() {
+      const hdr = activeGpuRing && (activeGpuRing.headerU32 || activeGpuRing._headerU32);
+      return hdr && hdr.length > GPU_RING_HDR_DEVICE_RECOVERY_GEN ? Atomics.load(hdr, GPU_RING_HDR_DEVICE_RECOVERY_GEN) | 0 : 0;
+    }
+
     const env = {
       host_log,
       host_wgpu_submit,
+      host_wgpu_device_generation,
       host_httpfs_open,
       host_httpfs_read,
       host_httpfs_close,
