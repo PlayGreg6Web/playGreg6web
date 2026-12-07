@@ -82,10 +82,10 @@ const HOST_ABI_IMPORT_NAMES = Object.freeze([
   'host_httpfs_close',
   'host_wgpu_submit',
 ]);
-const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat', 'host_httpfs_readv']);
+const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat', 'host_httpfs_readv', 'host_wgpu_device_generation']);
 // Returns for optional host imports a host env lacks: Emscripten's MAIN_MODULE stub for an undefined
 // import calls itself until the stack overflows; these keep the runtime on its non-batched path.
-const OPTIONAL_HOST_ABI_FALLBACKS = Object.freeze({ host_httpfs_stat: () => -38n, host_httpfs_readv: () => -1 });
+const OPTIONAL_HOST_ABI_FALLBACKS = Object.freeze({ host_httpfs_stat: () => -38n, host_httpfs_readv: () => -1, host_wgpu_device_generation: () => 0 });
 function hostAbiImportFn(hostEnv, name) {
   if (typeof hostEnv[name] === 'function') return hostEnv[name];
   return Object.prototype.hasOwnProperty.call(OPTIONAL_HOST_ABI_FALLBACKS, name) ? OPTIONAL_HOST_ABI_FALLBACKS[name] : null;
@@ -2314,7 +2314,9 @@ function createHostImports(options = {}) {
     } catch { return -2n; }
   }
 
-  const env = { host_log, host_wgpu_submit, host_httpfs_open, host_httpfs_read, host_httpfs_close, host_httpfs_stat, host_httpfs_readv };
+  // Ring header word 8 (wgpu_recovery_gen.js): bumped after each WebGPU device-loss recovery (ro_pack_reuse forgets its builds).
+  const host_wgpu_device_generation = () => { const h = activeGpuRing && (activeGpuRing.headerU32 || activeGpuRing._headerU32); return h && h.length > 8 ? Atomics.load(h, 8) | 0 : 0; };
+  const env = { host_log, host_wgpu_submit, host_httpfs_open, host_httpfs_read, host_httpfs_close, host_httpfs_stat, host_httpfs_readv, host_wgpu_device_generation };
 
   const userdata = {
     restore: (fsAdapter, opts) => {
