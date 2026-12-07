@@ -1246,6 +1246,9 @@ fn s89_execz_guarded_heap_desc_split_tsharp_addr_offset_cbv_and_v_cndmask_resolv
 
     // 2) `s_cbranch_execz` merge around a `CbvIndexedHeapDesc` V# load into dirty scratch s[40:43]
     words.push(enc_sop2(0x00, 40, 0, 1)); // dirty s40 = Unknown before branch!
+    // Produce a live per-lane `vcc` predicate (`v0 != 0`) so `s_and_saveexec_b32` does not
+    // statically fold `exec_mask = 0u` and dead-branch-eliminate the exec-gated `buffer_load_dword`s.
+    words.push((0b0111_110u32 << 25) | (0x85u32 << 17) | (0u32 << 9) | 128u32); // v_cmp_ne_i32 vcc, 0, v0
     words.push(enc_sop1(0x3C, 44, 106)); // s_and_saveexec_b32 s44, vcc_lo
     let execz_idx = words.len();
     words.push(0); // s_cbranch_execz L_MERGE

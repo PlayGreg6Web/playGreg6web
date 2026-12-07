@@ -19,6 +19,7 @@ mod alu_vector;
 mod compute_tgid;
 mod control_flow;
 mod dpp;
+mod exec_dataflow;
 mod exec_predication;
 mod frag_inputs;
 mod ir_helpers;
@@ -47,6 +48,8 @@ mod wgsl_emit;
 mod tests;
 #[cfg(test)]
 mod tests_dpp_legacy;
+#[cfg(test)]
+mod tests_exec_dataflow;
 #[cfg(test)]
 mod tests_exec_predication;
 #[cfg(test)]
