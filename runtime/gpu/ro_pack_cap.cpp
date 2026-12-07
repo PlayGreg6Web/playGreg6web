@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "os/os_shim.h"
+
 namespace playgta6::gpu::ro_pack {
 
 namespace {
@@ -94,6 +96,12 @@ std::string report_window(uint64_t presents) {
     prev_presents = presents;
     std::copy(now, now + kFields, prev);
     return std::string(buf);
+}
+
+void log_window(uint64_t presents) {
+    if (const std::string line = report_window(presents); !line.empty()) {
+        os::log(line);
+    }
 }
 
 }  // namespace playgta6::gpu::ro_pack

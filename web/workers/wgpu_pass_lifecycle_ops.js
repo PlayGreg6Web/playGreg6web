@@ -26,6 +26,11 @@
       opcodeLabel,
       resolveLayoutGuards,
       validateIndirectBufferCommand,
+      clearBglCompatMemo,
+      invalidateDrawWatermarks,
+      invalidateCachedMaxVertexBuffers,
+      clearCachedPassTargetSize,
+      resolvePassTargetSizeFromSources,
     } = deps;
 
     TargetProto._canReusePassDescScratch = function _canReusePassDescScratch(encoder) {
@@ -37,84 +42,31 @@
 
     TargetProto._resolveActivePassTargetSize = function _resolveActivePassTargetSize(processor, pass, out) {
       if (!processor) return null;
+      const ps = processor._presentState;
+      if (
+        ps &&
+        pass &&
+        ps.cachedPassTargetPass === pass &&
+        ps.cachedPassTargetW >= 1 &&
+        ps.cachedPassTargetH >= 1
+      ) {
+        out.width = ps.cachedPassTargetW;
+        out.height = ps.cachedPassTargetH;
+        return out;
+      }
       const rsExt =
         typeof processor._getRenderStateExtension === 'function'
           ? processor._getRenderStateExtension()
           : processor.extension || null;
-      if (rsExt && rsExt._activePass !== null && rsExt._activePass === pass) {
-        const ts = rsExt._activePassTargetSize;
-        if (
-          ts &&
-          typeof ts.width === 'number' &&
-          typeof ts.height === 'number' &&
-          Number.isFinite(ts.width) &&
-          Number.isFinite(ts.height) &&
-          ts.width >= 1 &&
-          ts.height >= 1
-        ) {
-          out.width = Math.floor(ts.width);
-          out.height = Math.floor(ts.height);
-          return out;
-        }
+      const resolved = resolvePassTargetSizeFromSources
+        ? resolvePassTargetSizeFromSources(processor, ps, pass, rsExt, out)
+        : null;
+      if (resolved && ps && pass && ps.activePass === pass) {
+        ps.cachedPassTargetPass = pass;
+        ps.cachedPassTargetW = resolved.width;
+        ps.cachedPassTargetH = resolved.height;
       }
-      const ps = processor._presentState;
-      if (ps) {
-        const tex = ps.swapchainTexture;
-        if (
-          tex &&
-          typeof tex.width === 'number' &&
-          typeof tex.height === 'number' &&
-          Number.isFinite(tex.width) &&
-          Number.isFinite(tex.height) &&
-          tex.width >= 1 &&
-          tex.height >= 1
-        ) {
-          out.width = Math.floor(tex.width);
-          out.height = Math.floor(tex.height);
-          return out;
-        }
-        const sw = ps.activeSwapchain;
-        if (
-          sw &&
-          typeof sw.width === 'number' &&
-          typeof sw.height === 'number' &&
-          Number.isFinite(sw.width) &&
-          Number.isFinite(sw.height) &&
-          sw.width >= 1 &&
-          sw.height >= 1
-        ) {
-          out.width = Math.floor(sw.width);
-          out.height = Math.floor(sw.height);
-          return out;
-        }
-      }
-      if (
-        typeof processor._viewportWidth === 'number' &&
-        typeof processor._viewportHeight === 'number' &&
-        Number.isFinite(processor._viewportWidth) &&
-        Number.isFinite(processor._viewportHeight) &&
-        processor._viewportWidth >= 1 &&
-        processor._viewportHeight >= 1
-      ) {
-        out.width = Math.floor(processor._viewportWidth);
-        out.height = Math.floor(processor._viewportHeight);
-        return out;
-      }
-      const canvas = processor.ctx && processor.ctx.canvas ? processor.ctx.canvas : processor.canvas;
-      if (
-        canvas &&
-        typeof canvas.width === 'number' &&
-        typeof canvas.height === 'number' &&
-        Number.isFinite(canvas.width) &&
-        Number.isFinite(canvas.height) &&
-        canvas.width >= 1 &&
-        canvas.height >= 1
-      ) {
-        out.width = Math.floor(canvas.width);
-        out.height = Math.floor(canvas.height);
-        return out;
-      }
-      return null;
+      return resolved;
     };
 
     TargetProto._getDummyViewCacheForDevice = function _getDummyViewCacheForDevice(device) {
@@ -285,6 +237,9 @@
           ? processorOrDevice.device
           : processorOrDevice;
       if (device && typeof device === 'object') {
+        if (invalidateCachedMaxVertexBuffers) {
+          invalidateCachedMaxVertexBuffers(device);
+        }
         const cache = this._dummyViewCachesByDevice.get(device);
         if (cache) {
           try {
@@ -349,6 +304,8 @@
         ps.aliasResolvedGen = -1;
         ps.bindGroupStateGen = 0;
         ps.autoLayoutBoundGroupsMask = 0;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
         clearDeferredRenderBindGroups(ps);
         if (ps.activeGroupDescs) {
           for (let g = 0; g < 4; g += 1) {
@@ -451,6 +408,7 @@
       }
       let ext = processor.extension;
       while (ext) {
+        if (clearBglCompatMemo) clearBglCompatMemo(ext);
         try {
           if (typeof ext.onDeviceLost === 'function') {
             ext.onDeviceLost();

@@ -241,8 +241,15 @@ public:
     // Marks the texture as the presented back buffer (Device::set_back_buffer).
     void mark_back_buffer();
     bool is_back_buffer() const { return back_buffer_; }
+    bool is_upload_heap() const {
+        const GuestHeapProperties& p = placement_.placed_heap ? placement_.placed_heap->desc().Properties : placement_.heap;
+        return p.Type == HeapType::Upload;
+    }
+    bool gpu_written() const { return gpu_written_.load(std::memory_order_relaxed); }
+    void mark_gpu_written() { gpu_written_.store(true, std::memory_order_relaxed); }
 
 private:
+    std::atomic<bool> gpu_written_{false};
     GuestResourceDesc desc_;
     Placement placement_;
     uint32_t initial_state_;
@@ -479,6 +486,12 @@ public:
     std::vector<std::pair<uint32_t, uint64_t>> xbox_slot_calls() const;
     // Must run once right after create_object (zero-fills the guest payload).
     void initialize_guest_payload();
+    // Lightweight per-list Xbox state (no global mutex/map; read by ExecuteIndirect / unit tests).
+    bool last_pso_was_compute() const noexcept { return last_pso_was_compute_; }
+    const xbox::DepthBoundsState& depth_bounds() const noexcept { return depth_bounds_; }
+    const xbox::ShadingRateState& shading_rate() const noexcept { return shading_rate_; }
+    uint64_t depth_bounds_epoch() const noexcept { return depth_bounds_epoch_; }
+    uint64_t shading_rate_epoch() const noexcept { return shading_rate_epoch_; }
 
 private:
     struct DeferredWrite {
@@ -502,6 +515,11 @@ private:
     bridge::CommandListBridge bridge_;
     PipelineState* graphics_pso_ = nullptr;  // current graphics PSO (kept alive by `pinned_`)
     PipelineState* compute_pso_ = nullptr;   // current compute PSO
+    bool last_pso_was_compute_ = false;      // most recently bound PSO kind (for Xbox-105 ExecuteIndirect routing)
+    xbox::DepthBoundsState depth_bounds_{};
+    xbox::ShadingRateState shading_rate_{};
+    uint64_t depth_bounds_epoch_ = 0;
+    uint64_t shading_rate_epoch_ = 0;
     std::vector<com::Ref<com::ComObject>> pinned_;  // objects referenced by the recording
     std::vector<DeferredWrite> deferred_;
     // What is bound for graphics, kept for describing skipped draws (describe_skipped_draw).

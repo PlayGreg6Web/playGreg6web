@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::convert::{ShaderStage, fnv1a_64, format_shader_hash};
 use crate::dxbc::parse_dxbc_chunks;
@@ -163,8 +163,10 @@ pub fn parse_pipeline_dump_manifest(
             code_file: code_file.to_string(),
             code_bytes,
             metadata_file,
+            register_metadata_file: None,
         });
     }
+    link_compute_register_metadata(&root, &mut native_stages);
 
     let mut dxil = Vec::new();
     if let Some(dxil_arr) = root.get("dxil").and_then(JsonValue::as_array) {
@@ -265,6 +267,49 @@ pub fn parse_pipeline_dump_manifest(
         dxil,
         pipelines,
     })
+}
+
+/// Points each compute native stage at the `.meta` of its DXIL container's own native stage
+/// (`compute_pipelines[].cs`: `native_code_identity` -> `embedded_code_identity`), the one whose
+/// `FSSM` compute record holds the stage's `COMPUTE_PGM_RSRC2` / `COMPUTE_NUM_THREAD_*`.
+fn link_compute_register_metadata(root: &JsonValue, native_stages: &mut [PipelineDumpNativeStage]) {
+    let hex = |v: Option<&JsonValue>| {
+        v.and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_manifest_hex_u64)
+    };
+    let mut twins = BTreeMap::new();
+    for item in root
+        .get("compute_pipelines")
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default()
+    {
+        let Some(cs) = item.get("cs") else { continue };
+        if let (Some(native), Some(embedded)) = (
+            hex(cs.get("native_code_identity")),
+            hex(cs.get("embedded_code_identity")),
+        ) && native != embedded
+        {
+            twins.entry(native).or_insert(embedded);
+        }
+    }
+    if twins.is_empty() {
+        return;
+    }
+    let meta_by_code: BTreeMap<u64, String> = native_stages
+        .iter()
+        .filter(|s| s.stage == ShaderStage::Compute && !s.is_mesh)
+        .filter_map(|s| Some((s.code_identity, s.metadata_file.clone()?)))
+        .collect();
+    for stage in native_stages
+        .iter_mut()
+        .filter(|s| s.stage == ShaderStage::Compute && !s.is_mesh)
+    {
+        stage.register_metadata_file = twins
+            .get(&stage.code_identity)
+            .and_then(|twin| meta_by_code.get(twin))
+            .cloned();
+    }
 }
 
 /// Extract per-MRT `SV_TargetN` output types (`Float`/`Uint`/`Sint`) from a DXBC/DXIL
@@ -979,19 +1024,35 @@ pub(super) fn translate_manifest_stage(
         entry.stage
     };
 
-    let fssm_meta = entry
-        .metadata_file
-        .as_deref()
-        .and_then(|meta_rel| validate_manifest_relative_path(meta_rel).ok())
-        .map(|rel| canonical_parent.join(rel))
-        .or_else(|| Some(canonical_file.with_extension("meta")))
-        .and_then(|candidate| fs::canonicalize(candidate).ok())
-        .filter(|canon| {
-            canon.starts_with(canonical_parent) && fs::metadata(canon).is_ok_and(|m| m.is_file())
-        })
-        .and_then(|canon| fs::read(canon).ok())
-        .and_then(|meta_bytes| parse_fssm_stage_metadata(&meta_bytes))
-        .or_else(|| options.translate.fssm_meta.clone());
+    let read_fssm = |candidate: Option<PathBuf>| {
+        candidate
+            .and_then(|candidate| fs::canonicalize(candidate).ok())
+            .filter(|canon| {
+                canon.starts_with(canonical_parent)
+                    && fs::metadata(canon).is_ok_and(|m| m.is_file())
+            })
+            .and_then(|canon| fs::read(canon).ok())
+            .and_then(|meta_bytes| parse_fssm_stage_metadata(&meta_bytes))
+    };
+    let relative = |rel: Option<&str>| {
+        rel.and_then(|meta_rel| validate_manifest_relative_path(meta_rel).ok())
+            .map(|rel| canonical_parent.join(rel))
+    };
+    let mut fssm_meta = read_fssm(
+        relative(entry.metadata_file.as_deref())
+            .or_else(|| Some(canonical_file.with_extension("meta"))),
+    )
+    .or_else(|| options.translate.fssm_meta.clone());
+    if effective_stage == ShaderStage::Compute
+        && !effective_is_mesh
+        && fssm_meta.as_ref().is_none_or(|m| m.cs_pgm_rsrc2.is_none())
+        && let Some(twin) = read_fssm(relative(entry.register_metadata_file.as_deref()))
+        && twin.cs_pgm_rsrc2.is_some()
+    {
+        let meta = fssm_meta.get_or_insert_with(Default::default);
+        meta.cs_pgm_rsrc2 = twin.cs_pgm_rsrc2;
+        meta.cs_num_threads = twin.cs_num_threads;
+    }
 
     let mut ps_mrt_types = options.translate.ps_mrt_types.clone();
     if let Some(inferred) = inferred_ps_mrt_types {

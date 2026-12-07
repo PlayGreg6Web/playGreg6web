@@ -1009,6 +1009,7 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
         const uint32_t v = words[2 + i];
         if (v == 0) continue;  // slot reserved but not yet visible
         const uint64_t page = static_cast<uint64_t>(v - 1);
+        if (page == 0) continue;  // page 0 is the null guard region; never stage in rt_arena (#2419)
         bool dup = false;
         for (size_t s = 0; s < seen_count; ++s) {
             if (seen[s] == page) {

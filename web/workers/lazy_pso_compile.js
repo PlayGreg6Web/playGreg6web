@@ -1,7 +1,7 @@
 'use strict';
 
-// Lazy PSO compile policy for the browser AsyncPipelineCache (#2419). Opt-in: `?lazyPso=1` (or a DEMAND
-// slot count `?lazyPso=2..4`), worker option `lazyPso`. Default off.
+// Lazy PSO compile policy for the browser AsyncPipelineCache (#2419). Default ON in browsers with 3 DEMAND
+// slots; configure with `?lazyPso=2..4` or opt out with `?lazyPso=0` / `?lazyPso=false` / `lazyPso: false`.
 //
 // Census (#2419): at world load the title creates ~1,160 PSOs in ~30 s, but only ~115 of them are drawn or
 // dispatched in the first 400 s. Eagerly every PSO is compiled when it is created, one at a time (#2958), so
@@ -32,13 +32,20 @@
       : Date.now();
   }
 
+  function defaultSetTimeout(fn, ms) {
+    const t = setTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  }
+
   /**
    * `lazyPso` option / query value -> DEMAND slot count, or 0 when off.
-   * true / 1 / 'on' -> default slots; 2..4 -> that many; false / 0 / 'off' / anything else -> off.
+   * undefined / null / true / 1 / 'on' -> default slots (3); 2..4 -> that many;
+   * false / 0 / '0' / 'false' / 'off' / 'no' / invalid -> off (0).
    */
   function resolveDemandSlots(value) {
-    if (value === true) return DEFAULT_DEMAND_SLOTS;
-    if (value === false || value === undefined || value === null) return 0;
+    if (value === undefined || value === null || value === true) return DEFAULT_DEMAND_SLOTS;
+    if (value === false) return 0;
     if (typeof value === 'string') {
       const s = value.trim().toLowerCase();
       if (s === 'true' || s === 'on' || s === 'yes') return DEFAULT_DEMAND_SLOTS;
@@ -58,13 +65,17 @@
      */
     constructor(opts = {}) {
       const o = opts && typeof opts === 'object' ? opts : {};
-      this.enabled = o.enabled === true;
+      this.enabled = o.enabled === undefined ? true : Boolean(o.enabled);
       this.idleMs = Number.isFinite(o.idleMs) && o.idleMs >= 0 ? Math.floor(o.idleMs) : DEFAULT_IDLE_MS;
       this.logIntervalMs =
         Number.isFinite(o.logIntervalMs) && o.logIntervalMs >= 0 ? Math.floor(o.logIntervalMs) : DEFAULT_LOG_INTERVAL_MS;
       this._now = typeof o.now === 'function' ? o.now : defaultNow;
       this._setTimeoutFn =
-        typeof o.setTimeoutFn === 'function' ? o.setTimeoutFn : typeof setTimeout === 'function' ? setTimeout : null;
+        typeof o.setTimeoutFn === 'function'
+          ? o.setTimeoutFn
+          : typeof setTimeout === 'function'
+            ? defaultSetTimeout
+            : null;
       this._logger = o.logger === undefined ? (typeof console !== 'undefined' ? console : null) : o.logger;
       this._lastDemandMs = -Infinity;
       this._wasDemandActive = false;
@@ -167,14 +178,18 @@
 
   /**
    * Worker glue (compile_concurrency_gate.applyWorkerAsyncCachePacing): attaches a policy to
-   * `asyncCacheOpts.lazyPsoPolicy`. With `options.lazyPso` on, DEMAND compiles get their slots
-   * (unless the caller set an explicit concurrency) and speculative stays at 1. Off, the policy only
-   * logs, and only in the browser.
+   * `asyncCacheOpts.lazyPsoPolicy`. In browsers, `options.lazyPso` defaults ON (DEFAULT_DEMAND_SLOTS = 3)
+   * unless explicitly opted out (`false` / `0` / `'off'`), giving DEMAND compiles their slots
+   * (unless the caller set an explicit concurrency) while keeping speculative compiles at 1.
+   * When explicitly disabled in browsers, the policy stays attached in logging-only mode.
+   * In non-browser (Node) runtimes, unset `lazyPso` leaves unit tests eager/synchronous unless explicitly passed.
    */
   function applyLazyPsoCompile(asyncCacheOpts, options, ctx = {}) {
     if (!asyncCacheOpts || typeof asyncCacheOpts !== 'object') return asyncCacheOpts;
     const opts = options && typeof options === 'object' ? options : {};
     const c = ctx && typeof ctx === 'object' ? ctx : {};
+    const hasExplicitLazyPso = opts.lazyPso !== undefined && opts.lazyPso !== null;
+    if (c.isBrowser !== true && !hasExplicitLazyPso) return asyncCacheOpts;
     const slots = resolveDemandSlots(opts.lazyPso);
     if (slots <= 0 && c.isBrowser !== true) return asyncCacheOpts;
     const policyOpts = { enabled: slots > 0 };

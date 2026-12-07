@@ -1292,6 +1292,21 @@ fn scan_compute_user_rbw_sgprs(active: &[Rdna2Instruction]) -> (BTreeSet<u8>, u3
     (rbw, smem_rbw_mask)
 }
 
+/// `(sgpr, wg_id component)` pairs the hardware seeds from `COMPUTE_PGM_RSRC2`: one system SGPR
+/// per set `TGID_{X,Y,Z}_EN` bit (bits 7..9), packed in that order right after the
+/// `USER_SGPR` (bits 1..5) user-data SGPRs.
+pub(super) fn rsrc2_tgid_sgprs(rsrc2: u32) -> Vec<(u8, u32)> {
+    let mut reg = ((rsrc2 >> 1) & 0x1F) as u8;
+    let mut out = Vec::with_capacity(3);
+    for c in 0..3u32 {
+        if rsrc2 & (1 << (7 + c)) != 0 {
+            out.push((reg, c));
+            reg += 1;
+        }
+    }
+    out
+}
+
 /// Detect whether any speculative root-constant / `index_offset` / `index_user_sgpr` user SGPR in
 /// `desc_analysis` collides with hardware-seeded compute `TGID.{x,y,z}` SGPRs (e.g. `s8 = TGID.x`
 /// proven via `v_lshl_add_u32 v0, s8, shift, v0`, while `s9 = TGID.y` is multiplied by a struct
@@ -1300,6 +1315,7 @@ fn scan_compute_user_rbw_sgprs(active: &[Rdna2Instruction]) -> (BTreeSet<u8>, u3
 pub(super) fn detect_speculative_tgid_overlap_mask(
     active: &[Rdna2Instruction],
     explicit_wg_base: Option<u8>,
+    compute_pgm_rsrc2: Option<u32>,
     desc_analysis: &DescriptorAnalysis,
 ) -> u32 {
     let (full_no_smem, ptr_no_smem) = collect_user_sgpr_masks(
@@ -1336,6 +1352,15 @@ pub(super) fn detect_speculative_tgid_overlap_mask(
         Some((31 - pointer_user_mask.leading_zeros()) as u8)
     };
 
+    if explicit_wg_base.is_none()
+        && let Some(rsrc2) = compute_pgm_rsrc2
+    {
+        let tgid_mask = rsrc2_tgid_sgprs(rsrc2)
+            .into_iter()
+            .filter(|&(reg, _)| reg <= MAX_USER_DATA_TGID_SGPR && rbw_sgprs.contains(&reg))
+            .fold(0u32, |m, (reg, _)| m | (1u32 << reg));
+        return if (tgid_mask & spec_mask) != 0 { tgid_mask } else { 0 };
+    }
     let (tgid_base, detected_tg_size) = if let Some(wg_base) = explicit_wg_base {
         (Some(wg_base), None)
     } else {
@@ -1379,6 +1404,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     active: &[Rdna2Instruction],
     is_mesh: bool,
     explicit_wg_base: Option<u8>,
+    compute_pgm_rsrc2: Option<u32>,
     sgprs: &BTreeSet<u8>,
     read_before_write_sgprs: &BTreeSet<u8>,
     written_sgprs: &BTreeSet<u8>,
@@ -1401,6 +1427,16 @@ pub(super) fn infer_compute_seed_wg_sgprs(
                 seeded.push((reg, u32::from(c)));
             }
         }
+        return seeded;
+    }
+    // The stage's `COMPUTE_PGM_RSRC2` names the workgroup-ID SGPRs exactly; the heuristics below
+    // only stand in when it is unknown.
+    if !is_mesh && let Some(rsrc2) = compute_pgm_rsrc2 {
+        seeded.extend(
+            rsrc2_tgid_sgprs(rsrc2)
+                .into_iter()
+                .filter(|(reg, _)| sgprs.contains(reg)),
+        );
         return seeded;
     }
 

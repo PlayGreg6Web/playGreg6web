@@ -39,6 +39,9 @@ struct Slot {
 constexpr Slot kSlots[] = {{EmbeddedStage::Ls, 0x08}, {EmbeddedStage::Hs, 0x10}, {EmbeddedStage::Es, 0x18},
                            {EmbeddedStage::Gs, 0x20}, {EmbeddedStage::Vs, 0x28}, {EmbeddedStage::Ps, 0x30},
                            {EmbeddedStage::Ms, 0x48}, {EmbeddedStage::Cs, 0x60}};
+// Unmapped FSSM header slots checked non-destructively for embedded amplification (AS) programs;
+// on RDNA2 an AS container may also store its compute-hardware program in the CS slot (0x60).
+constexpr size_t kAsCandidateSlots[] = {0x50, 0x40, 0x58, 0x38};
 
 inline bool in(size_t len, uint64_t at, uint64_t n) {
     return at <= len && n <= len - at;
@@ -93,6 +96,11 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
             ++present;
         }
     }
+    for (size_t at : kAsCandidateSlots) {
+        if (u64(pl, at) != kAbsent) {
+            ++present;
+        }
+    }
     if (present == 0) {
         return true;
     }
@@ -143,6 +151,24 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
             }
         }
         out->push_back(std::move(p));
+    }
+    for (size_t at : kAsCandidateSlots) {
+        const uint64_t start = u64(pl, at);
+        if (start == kAbsent || start < 0x68 || !in(len, start, kRecordBytes)) {
+            continue;
+        }
+        const size_t start_off = static_cast<size_t>(start);
+        const uint64_t code_at = u64(pl, start_off);
+        const uint64_t code_size = u64(pl, start_off + 8);
+        if (code_size == 0 || (code_size & 3u) != 0 || code_at < 0x68 || !in(len, code_at, code_size)) {
+            continue;
+        }
+        EmbeddedProgram p;
+        p.stage = EmbeddedStage::As;
+        p.code.assign(pl + static_cast<size_t>(code_at),
+                      pl + static_cast<size_t>(code_at) + static_cast<size_t>(code_size));
+        out->push_back(std::move(p));
+        break;
     }
     return true;
 }
@@ -233,7 +259,84 @@ const EmbeddedProgram* find_embedded(const EmbeddedNative& native, EmbeddedStage
             return &p;
         }
     }
+    // Amplification shaders run on the RDNA2 compute stage; when a standalone AS container carries
+    // its native program in the CS slot (0x60), expose it under EmbeddedStage::As.
+    if (stage == EmbeddedStage::As && native.programs.size() == 1 &&
+        native.programs[0].stage == EmbeddedStage::Cs) {
+        return &native.programs[0];
+    }
     return nullptr;
+}
+
+bool parse_fssm_stage_params(const uint8_t* fssm, size_t size, EmbeddedStage stage, FssmStageParam* out,
+                             uint32_t max_out, uint32_t* out_count) noexcept {
+    if (out_count != nullptr) {
+        *out_count = 0;
+    }
+    if (fssm == nullptr || out == nullptr || max_out == 0 || size < kFssmHeader + 0x68 ||
+        u32(fssm, 0) != kFssmMagic || u32(fssm, 4) != kFssmVersion) {
+        return false;
+    }
+    const uint8_t* pl = fssm + kFssmHeader;
+    const size_t len = size - kFssmHeader;
+    if (u64(fssm, 8) != len || u64(pl, 0) != kGraphicsSlots) {
+        return false;
+    }
+    size_t slot_off = 0;
+    bool is_ps = false;
+    if (stage == EmbeddedStage::Vs) {
+        slot_off = 0x28;
+    } else if (stage == EmbeddedStage::Ms) {
+        slot_off = 0x48;
+    } else if (stage == EmbeddedStage::Ps) {
+        slot_off = 0x30;
+        is_ps = true;
+    } else {
+        return false;
+    }
+    const uint64_t rec = u64(pl, slot_off);
+    if (rec == kAbsent || !in(len, rec, kRecordBytes)) {
+        return false;
+    }
+    const uint64_t ext = rec + kRecordBytes;
+    uint32_t written = 0;
+    if (!is_ps) {
+        if (!in(len, ext, 0x18cu)) {
+            return false;
+        }
+        const uint32_t cnt = std::min<uint32_t>(u32(pl, static_cast<size_t>(ext) + 0x188u), 32u);
+        if (!in(len, ext + 0xc8u, uint64_t{cnt} * 6u)) {
+            return false;
+        }
+        const uint8_t* tbl = pl + static_cast<size_t>(ext) + 0xc8u;
+        for (uint32_t i = 0; i < cnt && written < max_out; ++i) {
+            const uint8_t* e = tbl + size_t{i} * 6u;
+            if (e[0] == 0) {
+                continue;
+            }
+            out[written++] = FssmStageParam{e[1], e[2]};
+        }
+    } else {
+        if (!in(len, ext, 0x128u)) {
+            return false;
+        }
+        const uint32_t cnt = std::min<uint32_t>(u32(pl, static_cast<size_t>(ext) + 0x124u), 32u);
+        if (!in(len, ext + 0x24u, uint64_t{cnt} * 8u)) {
+            return false;
+        }
+        const uint8_t* tbl = pl + static_cast<size_t>(ext) + 0x24u;
+        for (uint32_t i = 0; i < cnt && written < max_out; ++i) {
+            const uint8_t* e = tbl + size_t{i} * 8u;
+            if (e[0] == 0 || (e[2] & 0x0Fu) == 0) {
+                continue;
+            }
+            out[written++] = FssmStageParam{e[1], e[3]};
+        }
+    }
+    if (out_count != nullptr) {
+        *out_count = written;
+    }
+    return written > 0;
 }
 
 }  // namespace playgta6::gpu::d3d12_guest::xbox

@@ -7,8 +7,10 @@
 //
 // The vblank clock is monotonic and process-wide (one display), the same in the native and the
 // browser build, so title logic that counts frames sees console timing instead of however fast the
-// host can present. Pacing is on by default; boot option "present_pacing": false (browser) or
-// --no-present-pacing (native harness) turns it off for benchmarks.
+// host can present. Native boots enable pacing by default (--no-present-pacing turns it off for
+// benchmarks); Emscripten/browser boots default to off (avoiding synthetic 60 Hz double-pacing on
+// top of the browser compositor; opt in via boot option "present_pacing": true or
+// --present-pacing=1).
 
 #include <atomic>
 #include <chrono>
@@ -35,7 +37,8 @@ public:
     Clock::time_point vblank_start(uint64_t v) const;
 
     // A present with sync interval `interval` (vblanks). Waits as described above (not while
-    // pacing is off) and returns the vblank the present flips at.
+    // pacing is off) and returns the vblank the present flips at (0 via a single atomic check
+    // with zero mutex/clock syscalls while pacing is off).
     uint64_t present(uint32_t interval);
 
     struct Stats {
@@ -95,7 +98,7 @@ private:
     std::function<Clock::time_point()> now_;
     std::function<void(Clock::time_point)> sleep_until_;
     std::atomic<Observer> observer_{nullptr};
-    bool enabled_ = true;
+    std::atomic<bool> enabled_{true};
     bool title_driven_ = false;
     bool honor_interval_ = false;
     bool have_last_ = false;

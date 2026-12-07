@@ -1024,17 +1024,13 @@ impl IrEmitter {
 
         let is_cmpx = (op & 0x10) != 0;
         if is_cmpx {
-            // GFX10.3 v_cmpx_* updates EXEC (single-lane model: exec_mask &= cmp_bit).
+            // GFX10.3 `v_cmpx_*` writes ONLY `EXEC` (`exec_mask &= cmp_bit`) and never writes
+            // an SGPR destination (even in VOP3 `_e64` form where bits `[7:0]` encode `0`).
             if let Some(local) = self.exec_local {
                 let old_exec = self.load_local(local);
                 let cmp_bit = self.bool_to_u32(cmp);
                 let new_exec = self.emit_bin(BinaryOperator::And, old_exec, cmp_bit);
                 self.store_local(local, new_exec);
-            }
-            if let Some(sd) = sdst_override
-                && (sd & 0x7F) <= 106
-            {
-                self.store_lane_mask(sd, cmp);
             }
         } else {
             match sdst_override {
@@ -1194,18 +1190,27 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
-            // v_fmac_legacy_f32 / v_fmac_f32: vdst = fma(src0, src1, vdst)
+            // v_fmac_legacy_f32 (0x06: 0 * Inf = 0 -> c) / v_fmac_f32 (0x2B): vdst = fma(src0, src1, vdst)
             0x06 | 0x2B => {
                 let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let c = self.load_vgpr_f32(vdst);
-                let res = self.emit_expr(Expression::Math {
+                let raw = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
                     arg1: Some(b),
                     arg2: Some(c),
                     arg3: None,
                 });
+                let res = if op == 0x06 {
+                    let zero = self.lit_f32(0.0);
+                    let a_zero = self.emit_bin(BinaryOperator::Equal, a, zero);
+                    let b_zero = self.emit_bin(BinaryOperator::Equal, b, zero);
+                    let either_zero = self.emit_bin(BinaryOperator::LogicalOr, a_zero, b_zero);
+                    self.emit_select(either_zero, c, raw)
+                } else {
+                    raw
+                };
                 let out = self.apply_float_out_mods(res, omod, clamp);
                 self.store_vgpr_f32(vdst, out);
                 true
@@ -1493,9 +1498,10 @@ impl IrEmitter {
             }
             // v_madmk_f32 (GFX10.1): vdst = src0 * K + src1 (unfused, mandatory K literal)
             // v_madak_f32 (GFX10.1): vdst = src0 * src1 + K (unfused, mandatory K literal)
+            // On GFX10, src0 == 0xFF legally reuses the mandatory trailing literal K.
             0x20 | 0x21 => {
-                let a = self.read_src_f32(src0, None, abs0, neg0);
-                let b = self.read_src_f32(src1, None, abs1, neg1);
+                let a = self.read_src_f32(src0, literal, abs0, neg0);
+                let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let k = self.lit_f32_from_bits(literal.unwrap_or(0));
                 let res = if op == 0x20 {
                     let prod = self.emit_bin(BinaryOperator::Multiply, a, k);
@@ -1555,11 +1561,11 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_fmamk_f32: vdst = fma(src0, K, src1)
+            // v_fmamk_f32: vdst = fma(src0, K, src1) (src0 == 0xFF reuses literal K)
             0x2C => {
-                let a = self.read_src_f32(src0, None, abs0, neg0);
+                let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let k = self.lit_f32_from_bits(literal.unwrap_or(0));
-                let c = self.read_src_f32(src1, None, abs1, neg1);
+                let c = self.read_src_f32(src1, literal, abs1, neg1);
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
@@ -1571,10 +1577,10 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
-            // v_fmaak_f32: vdst = fma(src0, src1, K)
+            // v_fmaak_f32: vdst = fma(src0, src1, K) (src0 == 0xFF reuses literal K)
             0x2D => {
-                let a = self.read_src_f32(src0, None, abs0, neg0);
-                let b = self.read_src_f32(src1, None, abs1, neg1);
+                let a = self.read_src_f32(src0, literal, abs0, neg0);
+                let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let k = self.lit_f32_from_bits(literal.unwrap_or(0));
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
@@ -1649,11 +1655,11 @@ impl IrEmitter {
                 self.store_vgpr_f16_lo(vdst, out);
                 true
             }
-            // v_fmamk_f16: vdst.lo = fma(src0.lo, K_f16, src1.lo)
+            // v_fmamk_f16: vdst.lo = fma(src0.lo, K_f16, src1.lo) (src0 == 0xFF reuses literal K)
             0x37 => {
-                let a = self.read_src_mixed_f16_or_f32(src0, None, true, false, abs0, neg0);
+                let a = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
                 let k = self.lit_f16_from_u32_lo(literal.unwrap_or(0));
-                let c = self.read_src_mixed_f16_or_f32(src1, None, true, false, abs1, neg1);
+                let c = self.read_src_mixed_f16_or_f32(src1, literal, true, false, abs1, neg1);
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
@@ -1665,10 +1671,10 @@ impl IrEmitter {
                 self.store_vgpr_f16_lo(vdst, out);
                 true
             }
-            // v_fmaak_f16: vdst.lo = fma(src0.lo, src1.lo, K_f16)
+            // v_fmaak_f16: vdst.lo = fma(src0.lo, src1.lo, K_f16) (src0 == 0xFF reuses literal K)
             0x38 => {
-                let a = self.read_src_mixed_f16_or_f32(src0, None, true, false, abs0, neg0);
-                let b = self.read_src_mixed_f16_or_f32(src1, None, true, false, abs1, neg1);
+                let a = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
+                let b = self.read_src_mixed_f16_or_f32(src1, literal, true, false, abs1, neg1);
                 let k = self.lit_f16_from_u32_lo(literal.unwrap_or(0));
                 let res = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
@@ -1802,15 +1808,23 @@ impl IrEmitter {
     ) -> bool {
         // VOPC promoted to VOP3 (0x000..=0x0FF)
         if op <= 0x0FF {
+            let vopc_op = op as u8;
+            // On GFX10.3 (RDNA2), `v_cmpx_*_e64` writes only `EXEC`; bits `[7:0]` are `0`
+            // and never specify an SGPR destination.
+            let sdst_override = if (vopc_op & 0x10) != 0 {
+                None
+            } else {
+                Some(vdst)
+            };
             return self.translate_vopc(
-                op as u8,
+                vopc_op,
                 src0,
                 src1,
                 literal,
                 abs,
                 neg,
                 op_sel,
-                Some(vdst),
+                sdst_override,
             );
         }
         // VOP2 promoted to VOP3 (0x100..=0x13F)
@@ -1852,18 +1866,27 @@ impl IrEmitter {
         let neg2 = (neg & 4) != 0;
 
         match op {
-            // v_mad_legacy_f32 / v_mad_f32 / v_fma_f32
+            // v_mad_legacy_f32 (0x140: 0 * Inf = 0 -> c) / v_mad_f32 / v_fma_f32
             0x140 | 0x141 | 0x14B => {
                 let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let c = self.read_src_f32(src2, literal, abs2, neg2);
-                let res = self.emit_expr(Expression::Math {
+                let raw = self.emit_expr(Expression::Math {
                     fun: MathFunction::Fma,
                     arg: a,
                     arg1: Some(b),
                     arg2: Some(c),
                     arg3: None,
                 });
+                let res = if op == 0x140 {
+                    let zero = self.lit_f32(0.0);
+                    let a_zero = self.emit_bin(BinaryOperator::Equal, a, zero);
+                    let b_zero = self.emit_bin(BinaryOperator::Equal, b, zero);
+                    let either_zero = self.emit_bin(BinaryOperator::LogicalOr, a_zero, b_zero);
+                    self.emit_select(either_zero, c, raw)
+                } else {
+                    raw
+                };
                 let out = self.apply_float_out_mods(res, omod, clamp);
                 self.store_vgpr_f32(vdst, out);
                 true
@@ -3429,7 +3452,33 @@ impl IrEmitter {
                 if self.subgroups_active() {
                     let sg_lane = self.emit_subgroup_invocation_id();
                     let src_lane = compute_permlane_src(self, sg_lane);
-                    let res = self.emit_wave_shuffle(val, src_lane);
+                    let safe_lane = self.mask_subgroup_shuffle_lane(src_lane);
+                    let shuffled = self.emit_wave_shuffle(val, safe_lane);
+                    let fi = (op_sel & 1) != 0;
+                    let bound_ctrl = (op_sel & 2) != 0;
+                    // GFX10.3 `op_sel[0]` (`fi`): fetch inactive lanes when set; when clear,
+                    // inactive source lanes are treated as OOB. `op_sel[1]` (`bound_ctrl`):
+                    // write `0u` on OOB/invalid lane when set, else preserve previous `vdst`.
+                    let sg_size = self.emit_subgroup_size();
+                    let in_sg = self.emit_bin(BinaryOperator::Less, src_lane, sg_size);
+                    let valid = if !fi && self.exec_local.is_some() && !self.exec_known_one {
+                        let exec_u = self.load_exec();
+                        let target_exec = self.emit_wave_shuffle(exec_u, safe_lane);
+                        let zero = self.lit_u32(0);
+                        let target_active =
+                            self.emit_bin(BinaryOperator::NotEqual, target_exec, zero);
+                        self.emit_bin(BinaryOperator::LogicalAnd, in_sg, target_active)
+                    } else {
+                        in_sg
+                    };
+                    let res = if bound_ctrl {
+                        let zero = self.lit_u32(0);
+                        self.emit_select(valid, shuffled, zero)
+                    } else {
+                        let old_f = self.load_vgpr_f32(vdst);
+                        let old_vdst = self.bitcast_f32_to_u32(old_f);
+                        self.emit_select(valid, shuffled, old_vdst)
+                    };
                     self.store_vgpr_u32(vdst, res);
                 } else if !self.in_nonuniform_cf()
                     && let Some(wave_lds) = self.wave_lds_global

@@ -294,6 +294,104 @@
       return true;
     };
 
+    function writeApplyBgResult(
+      out,
+      remappedBg,
+      overLimits,
+      isNoop = false,
+      deferred = false,
+      unbound = false,
+      ranDirectly = false
+    ) {
+      out.handled = true;
+      out.remappedBg = remappedBg;
+      out.overLimits = overLimits;
+      out.isNoop = isNoop;
+      out.deferred = deferred;
+      out.unbound = unbound;
+      out.ranDirectly = ranDirectly;
+      return out;
+    }
+
+    TargetProto._recordDeferredBindGroupSlot = function _recordDeferredBindGroupSlot(
+      processor,
+      ps,
+      rsExt,
+      groupIndex,
+      prevBit,
+      prevWasDeferred,
+      prevActiveBg,
+      prevActiveDyn,
+      prevStateGen,
+      isFromV2,
+      bindGroupDesc,
+      effBg,
+      effDesc,
+      effDyn,
+      isRemappedFlag,
+      outResult
+    ) {
+      const out = outResult || this._scratchApplyBgResult;
+      if (!effBg) {
+        ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
+        ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+        ps.deferredRenderBindGroupIsRemappedMask =
+          (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
+        return writeApplyBgResult(out, null, false, false, true, false, false);
+      }
+      ps.activeGroupBindGroups[groupIndex] = effBg;
+      if (effDesc) ps.activeGroupDescs[groupIndex] = effDesc;
+      ps.activeGroupDynamicOffsets[groupIndex] = effDyn;
+      if (
+        prevWasDeferred &&
+        prevActiveBg === effBg &&
+        effBg.destroyed !== true &&
+        dynamicOffsetsEqual(prevActiveDyn, effDyn)
+      ) {
+        if (isFromV2) {
+          if (
+            rsExt &&
+            rsExt.elideRedundantState &&
+            !rsExt._flushHasV1BindGroup &&
+            (!isRemappedFlag || rsExt.elideRemappedBindGroups)
+          ) {
+            rsExt.telemetry.elidedBindGroupSets += 1;
+          }
+        } else {
+          processor._redundantStateCallsSkipped += 1;
+          processor._redundantStateSkippedBreakdown.bindGroup += 1;
+        }
+        ps.bindGroupStateGen = prevStateGen;
+      }
+      ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | prevBit) >>> 0;
+      if (isFromV2) {
+        ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask | prevBit) >>> 0;
+      } else {
+        ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
+      }
+      if (isRemappedFlag) {
+        ps.deferredRenderBindGroupIsRemappedMask =
+          (ps.deferredRenderBindGroupIsRemappedMask | prevBit) >>> 0;
+      } else {
+        ps.deferredRenderBindGroupIsRemappedMask =
+          (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
+      }
+      const writableTexIds =
+        (effDesc && effDesc.writableStorageTexIds) ||
+        (effBg && effBg._aliasDesc && effBg._aliasDesc.writableStorageTexIds) ||
+        (bindGroupDesc && bindGroupDesc.writableStorageTexIds) ||
+        null;
+      if (writableTexIds) {
+        const twins = (rsExt && rsExt._textureTwins) || processor._textureTwins || null;
+        if (twins && typeof twins.markTextureWritten === 'function') {
+          for (let ti = 0; ti < writableTexIds.length; ti += 1) {
+            twins.markTextureWritten(writableTexIds[ti]);
+          }
+        }
+      }
+      return writeApplyBgResult(out, effBg, false, false, true, false, false);
+    };
+
     TargetProto._applyBindGroupWithAutoLayoutGuard = function _applyBindGroupWithAutoLayoutGuard(
       processor,
       pass,
@@ -307,16 +405,30 @@
       rsExt,
       runCmdFn,
       passControl,
-      deferRenderCmd = null
+      deferRenderCmd = null,
+      outResult = null
     ) {
+      const out = outResult || {
+        handled: true,
+        remappedBg: null,
+        overLimits: false,
+        isNoop: false,
+        deferred: false,
+        unbound: false,
+        ranDirectly: false,
+      };
       const ps = processor._presentState;
       if (deferRenderCmd && deferRenderCmd._isNoopBindGroup === true) {
-        return { handled: true, remappedBg: null, overLimits: false, isNoop: true };
+        return writeApplyBgResult(out, null, false, true, false, false, false);
       }
+      const hasRunFn = typeof runCmdFn === 'function';
+      const runDirectObj =
+        !hasRunFn && runCmdFn && typeof runCmdFn.run === 'function' ? runCmdFn : null;
+      const hasDirectRun = hasRunFn || runDirectObj !== null;
       const isRenderDeferSlot = Boolean(
         !isCompute && pass && ps && Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 4
       );
-      const isFromV2 = Boolean(runCmdFn || deferRenderCmd);
+      const isFromV2 = Boolean(hasDirectRun || deferRenderCmd);
       const prevBit = isRenderDeferSlot ? 1 << groupIndex : 0;
       const prevWasDeferred = Boolean(isRenderDeferSlot && (ps.deferredRenderBindGroupsMask & prevBit) !== 0);
       const prevActiveBg =
@@ -332,7 +444,7 @@
         bindGroup,
         bindGroupDesc,
         dynamicOffsets,
-        runCmdFn ? SKIP_TELEMETRY_SANITIZE_OPTS : null
+        hasDirectRun ? SKIP_TELEMETRY_SANITIZE_OPTS : null
       );
       const bgCodec = resolveBindGroupCodec();
       const activeId = isCompute ? ps.activeComputePipelineId : ps.activePipelineId;
@@ -345,66 +457,6 @@
           activePipe &&
           bgCodec.isPipelineAutoLayout(rsExt, isCompute, activeId, activePipe)
       );
-      const recordDeferredSlot = (effBg, effDesc, effDyn, isRemappedFlag) => {
-        if (!effBg) {
-          ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
-          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
-          ps.deferredRenderBindGroupIsRemappedMask =
-            (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
-          return { handled: true, remappedBg: null, overLimits: false, deferred: true };
-        }
-        ps.activeGroupBindGroups[groupIndex] = effBg;
-        if (effDesc) ps.activeGroupDescs[groupIndex] = effDesc;
-        ps.activeGroupDynamicOffsets[groupIndex] = effDyn;
-        if (
-          prevWasDeferred &&
-          prevActiveBg === effBg &&
-          effBg.destroyed !== true &&
-          dynamicOffsetsEqual(prevActiveDyn, effDyn)
-        ) {
-          if (isFromV2) {
-            if (
-              rsExt &&
-              rsExt.elideRedundantState &&
-              !rsExt._flushHasV1BindGroup &&
-              (!isRemappedFlag || rsExt.elideRemappedBindGroups)
-            ) {
-              rsExt.telemetry.elidedBindGroupSets += 1;
-            }
-          } else {
-            processor._redundantStateCallsSkipped += 1;
-            processor._redundantStateSkippedBreakdown.bindGroup += 1;
-          }
-          ps.bindGroupStateGen = prevStateGen;
-        }
-        ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | prevBit) >>> 0;
-        if (isFromV2) {
-          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask | prevBit) >>> 0;
-        } else {
-          ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
-        }
-        if (isRemappedFlag) {
-          ps.deferredRenderBindGroupIsRemappedMask =
-            (ps.deferredRenderBindGroupIsRemappedMask | prevBit) >>> 0;
-        } else {
-          ps.deferredRenderBindGroupIsRemappedMask =
-            (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
-        }
-        const writableTexIds =
-          (effDesc && effDesc.writableStorageTexIds) ||
-          (effBg && effBg._aliasDesc && effBg._aliasDesc.writableStorageTexIds) ||
-          (bindGroupDesc && bindGroupDesc.writableStorageTexIds) ||
-          null;
-        if (writableTexIds) {
-          const twins = (rsExt && rsExt._textureTwins) || processor._textureTwins || null;
-          if (twins && typeof twins.markTextureWritten === 'function') {
-            for (let ti = 0; ti < writableTexIds.length; ti += 1) {
-              twins.markTextureWritten(writableTexIds[ti]);
-            }
-          }
-        }
-        return { handled: true, remappedBg: effBg, overLimits: false, deferred: true };
-      };
 
       if (!isAuto) {
         // Never bind a bind group remapped for a layout:'auto' pipeline onto an explicit pipeline;
@@ -433,7 +485,7 @@
                 ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~prevBit) >>> 0;
               }
             }
-            return { handled: true, remappedBg: recovered, overLimits: false, deferred: isRenderDeferSlot };
+            return writeApplyBgResult(out, recovered, false, false, isRenderDeferSlot, false, false);
           }
           if (isRenderDeferSlot) {
             ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~prevBit) >>> 0;
@@ -441,7 +493,7 @@
             ps.deferredRenderBindGroupIsRemappedMask =
               (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           }
-          return { handled: true, remappedBg: null, overLimits: false, unbound: true };
+          return writeApplyBgResult(out, null, false, false, false, true, false);
         }
         const effectiveDesc =
           (bindGroup && bindGroup._aliasDesc) ||
@@ -461,10 +513,19 @@
             effDesc = resolved.bindGroupDesc || effDesc;
             effDyn = resolved.dynamicOffsets;
           }
-          return recordDeferredSlot(effBg, effDesc, effDyn, false);
+          return this._recordDeferredBindGroupSlot(
+            processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
+            prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
+            effBg, effDesc, effDyn, false, out
+          );
         }
-        if (runCmdFn) {
+        let ranDirectly = false;
+        if (hasRunFn) {
+          ranDirectly = true;
           runCmdFn(passControl);
+        } else if (runDirectObj !== null) {
+          ranDirectly = true;
+          runDirectObj.run(passControl);
         } else if (pass && bindGroup) {
           processor._passSetBindGroup(pass, groupIndex, bindGroup, sanitizedOffsets);
           if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
@@ -484,7 +545,7 @@
             (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
         }
-        return { handled: true, remappedBg: bindGroup, overLimits: false };
+        return writeApplyBgResult(out, bindGroup, false, false, false, false, ranDirectly);
       }
       const isPassCompatVariant = Boolean(
         !isCompute &&
@@ -508,10 +569,19 @@
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | (1 << groupIndex)) >>> 0;
         }
         if (isRenderDeferSlot && !canEmitRenderBindGroupImmediately(processor, ps, effectiveDesc, bindGroupId)) {
-          return recordDeferredSlot(bindGroup, bindGroupDesc || null, null, true);
+          return this._recordDeferredBindGroupSlot(
+            processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
+            prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
+            bindGroup, bindGroupDesc || null, null, true, out
+          );
         }
-        if (runCmdFn) {
+        let ranDirectly = false;
+        if (hasRunFn) {
+          ranDirectly = true;
           runCmdFn(passControl);
+        } else if (runDirectObj !== null) {
+          ranDirectly = true;
+          runDirectObj.run(passControl);
         } else if (pass && bindGroup) {
           processor._passSetBindGroup(pass, groupIndex, bindGroup, null);
           if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
@@ -525,7 +595,7 @@
             (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
         }
-        return { handled: true, remappedBg: bindGroup, overLimits: false };
+        return writeApplyBgResult(out, bindGroup, false, false, false, false, ranDirectly);
       }
       // For v1 bind groups (layoutId === 0) at group 0 on a non-remap v1 auto pipeline, preserve
       // direct bind if the bind group's layout already matches pipeline.getBindGroupLayout(0).
@@ -565,10 +635,19 @@
               effDesc = resolved.bindGroupDesc || effDesc;
               effDyn = resolved.dynamicOffsets;
             }
-            return recordDeferredSlot(effBg, effDesc, effDyn, false);
+            return this._recordDeferredBindGroupSlot(
+              processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
+              prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
+              effBg, effDesc, effDyn, false, out
+            );
           }
-          if (runCmdFn) {
+          let ranDirectly = false;
+          if (hasRunFn) {
+            ranDirectly = true;
             runCmdFn(passControl);
+          } else if (runDirectObj !== null) {
+            ranDirectly = true;
+            runDirectObj.run(passControl);
           } else if (pass) {
             processor._passSetBindGroup(pass, 0, bindGroup, sanitizedOffsets);
             if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
@@ -588,7 +667,7 @@
               (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
             recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
           }
-          return { handled: true, remappedBg: bindGroup, overLimits: false };
+          return writeApplyBgResult(out, bindGroup, false, false, false, false, ranDirectly);
         }
       }
 
@@ -615,7 +694,11 @@
               dynamicOffsets,
               this._scratchAutoRemapResult
             )
-          : { status: 'empty', bindGroup: null };
+          : this._scratchAutoRemapResult;
+      if (!(rsExt && typeof bgCodec.remapBindGroupForAutoLayout === 'function')) {
+        remapRes.status = 'empty';
+        remapRes.bindGroup = null;
+      }
       if (remapRes.status === 'ok' && remapRes.bindGroup) {
         remapRes.bindGroup._remappedForPipeline = activePipe;
         const effectiveDesc = remapRes.bindGroup._aliasDesc || resolvedDesc || null;
@@ -626,7 +709,11 @@
           }
         }
         if (isRenderDeferSlot && !canEmitRenderBindGroupImmediately(processor, ps, effectiveDesc, bindGroupId)) {
-          return recordDeferredSlot(remapRes.bindGroup, resolvedDesc, null, true);
+          return this._recordDeferredBindGroupSlot(
+            processor, ps, rsExt, groupIndex, prevBit, prevWasDeferred,
+            prevActiveBg, prevActiveDyn, prevStateGen, isFromV2, bindGroupDesc,
+            remapRes.bindGroup, resolvedDesc, null, true, out
+          );
         }
         if (pass) {
           processor._passSetBindGroup(pass, groupIndex, remapRes.bindGroup, null);
@@ -647,7 +734,7 @@
             (ps.deferredRenderBindGroupIsRemappedMask & ~prevBit) >>> 0;
           recordSingleBindGroupReadUsages(processor, ps, effectiveDesc, bindGroupId);
         }
-        return { handled: true, remappedBg: remapRes.bindGroup, overLimits: false };
+        return writeApplyBgResult(out, remapRes.bindGroup, false, false, false, false, false);
       }
       if (remapRes.status === 'over_limit') {
         if (isRenderDeferSlot) {
@@ -659,7 +746,7 @@
         if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 31) {
           ps.overLimitGroupsMask = (ps.overLimitGroupsMask | (1 << groupIndex)) >>> 0;
         }
-        return { handled: true, remappedBg: null, overLimits: true };
+        return writeApplyBgResult(out, null, true, false, false, false, false);
       }
       // Unused group index on a layout:'auto' pipeline (or getBindGroupLayout threw): skip cleanly,
       // and unset any stale bind group left in that slot by a prior pipeline in the same pass.
@@ -691,7 +778,7 @@
           ps.activeGroupBindGroups[groupIndex] = null;
         }
       }
-      return { handled: true, remappedBg: null, overLimits: false, unbound: true };
+      return writeApplyBgResult(out, null, false, false, false, true, false);
     };
 
     TargetProto._ensureAutoLayoutGroupsBound = function _ensureAutoLayoutGroupsBound(processor, pass, isCompute, rsExt, deferBind = false) {
@@ -768,10 +855,15 @@
             : null;
         const shaderUsesGroup = (Array.isArray(wgslBindings) && wgslBindings.length > 0) || groupRequired;
         if (!shaderUsesGroup && !bgId && !bgDesc) {
+          ps.overLimitGroupsMask = ((ps.overLimitGroupsMask || 0) & ~bit) >>> 0;
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
           continue;
         }
         if (Array.isArray(wgslBindings) && wgslBindings.length === 0 && !groupRequired) {
+          ps.overLimitGroupsMask = ((ps.overLimitGroupsMask || 0) & ~bit) >>> 0;
+          if (g === 0 && ps.group0Entry && ps.group0Entry.overLimits === true && !ps.group0Entry.bindGroup) {
+            ps.group0Entry = null;
+          }
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | bit) >>> 0;
           continue;
         }
@@ -795,6 +887,14 @@
           res.bindGroup._remappedForPipeline = activePipe;
           const changed = res.bindGroup !== curBg;
           if (ps.activeGroupBindGroups) ps.activeGroupBindGroups[g] = res.bindGroup;
+          ps.overLimitGroupsMask = ((ps.overLimitGroupsMask || 0) & ~bit) >>> 0;
+          if (g === 0) {
+            const prevG0 = ps.group0Entry;
+            ps.group0Entry =
+              prevG0 && typeof prevG0 === 'object'
+                ? { ...prevG0, bindGroup: res.bindGroup, overLimits: false }
+                : { bindGroup: res.bindGroup, bindGroupId: bgId || 0, overLimits: false };
+          }
           if (deferBind && !isCompute) {
             ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | bit) >>> 0;
             ps.deferredRenderBindGroupIsRemappedMask =
