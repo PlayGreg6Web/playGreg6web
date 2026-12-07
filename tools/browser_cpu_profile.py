@@ -16,13 +16,16 @@ Frames are classified as `guest` (lifted `sub_<VA>` code), `runtime` (other wasm
 (`(program)`, `(garbage collector)`, `(idle)`). V8's sampler records a thread that is blocked in
 `memory.atomic.wait` / `Atomics.wait` with the waiting frame on top, so those frames (`WAIT_FUNCTIONS`)
 are blocked time, not CPU; `busy` leaves out `wait`, `(idle)` and `(program)`.
-The trace is collected on a background thread, so the run loop keeps going while it is read.
+The trace is collected on a background thread, so the run loop keeps going while it is read. Collection
+waits for Chrome's `Tracing.tracingComplete` up to a timeout that scales with the window (override:
+`PLAYGTA6_TRACE_COLLECT_TIMEOUT_S`); a stream read cut short keeps the partial trace and still summarizes
+it (`browser_trace_collect.py`). A window ending too close to the run's end is pulled in so tracing stops
+before shutdown.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import gzip
 import json
 import re
@@ -30,10 +33,13 @@ import sys
 import threading
 import time
 import urllib.request
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import browser_trace_collect as btc
 
 # v8.wasm adds wasm.CompileLazy & co. as duration events, so lazy compile time shows up per thread.
 CATEGORIES = ("disabled-by-default-v8.cpu_profiler", "v8.wasm", "__metadata")
@@ -41,8 +47,6 @@ HIRES_CATEGORY = "disabled-by-default-v8.cpu_profiler.hires"  # 0.1 ms instead o
 TRACE_FILE = "cpu-trace.json.gz"
 SUMMARY_FILE = "cpu-profile.txt"
 SUMMARY_JSON_FILE = "cpu-profile.json"
-TRACE_COMPLETE_TIMEOUT_S = 120.0
-IO_READ_CHUNK = 4 << 20
 
 _WINDOW_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)s?\s*-\s*(\d+(?:\.\d+)?)s?\s*$")
 _GUEST_RE = re.compile(r"^(?:sub|loc|guest)_[0-9A-Fa-f]{6,}")
@@ -121,8 +125,13 @@ class TraceCpuProfiler:
         summary_files: tuple[str, str] = (SUMMARY_FILE, SUMMARY_JSON_FILE),
         tag: str = "cpu-profile",
         buffer_kb: int | None = None,
+        run_duration_s: float | None = None,
+        collect_timeout_s: float | None = None,
     ) -> None:
         self.start_s, self.end_s = window
+        self.requested_end_s = self.end_s
+        self.end_s = btc.clamp_window_end(self.start_s, self.end_s, run_duration_s)
+        self.collect_timeout_s = collect_timeout_s or btc.collect_timeout_s(self.end_s - self.start_s)
         self.run_dir = Path(run_dir)
         self.cdp_port = cdp_port
         self.cdp_factory = cdp_factory
@@ -141,6 +150,7 @@ class TraceCpuProfiler:
         self.done = False
         self.error: str | None = None
         self.trace_path: Path | None = None
+        self.partial = False
         self.summary: dict[str, Any] | None = None
         self._collector: threading.Thread | None = None
 
@@ -156,8 +166,9 @@ class TraceCpuProfiler:
         """Tracing, or still collecting a stopped trace: Chrome runs one trace at a time."""
         return self.client is not None or (self._collector is not None and self._collector.is_alive())
 
-    def finish(self, elapsed_s: float, timeout_s: float = 600.0) -> None:
+    def finish(self, elapsed_s: float, timeout_s: float | None = None) -> None:
         """Stop if still tracing and wait for the collector (Chrome must still be running)."""
+        timeout_s = self.collect_timeout_s + 30.0 if timeout_s is None else timeout_s
         if not self.done:
             if self.client is not None:
                 self._stop(elapsed_s)
@@ -199,6 +210,9 @@ class TraceCpuProfiler:
         self.client = client
         self.started_at_s = elapsed_s
         self.log(f"[{self.tag}] tracing started at {elapsed_s:.2f}s (window {self.start_s:g}-{self.end_s:g}s)")
+        if self.end_s != self.requested_end_s:
+            self.log(f"[{self.tag}] window end {self.requested_end_s:g}s pulled in to {self.end_s:g}s: tracing stops "
+                     "before the run's shutdown so the trace can be collected while Chrome is still up")
 
     def _stop(self, elapsed_s: float) -> None:
         client, self.client = self.client, None
@@ -214,56 +228,60 @@ class TraceCpuProfiler:
             except Exception:  # noqa: BLE001
                 pass
             return
-        self.log(f"[{self.tag}] tracing stopped at {elapsed_s:.2f}s; collecting {self.trace_file} in the background")
+        self.log(f"[{self.tag}] tracing stopped at {elapsed_s:.2f}s; collecting {self.trace_file} in the background "
+                 f"(waits up to {self.collect_timeout_s:.0f}s)")
         self._collector = threading.Thread(target=self._collect, args=(client,), name=self.tag, daemon=True)
         self._collector.start()
 
     def _collect(self, client: Any) -> None:
+        path = self.run_dir / self.trace_file
+        deadline = time.monotonic() + self.collect_timeout_s
+        stream = None
         try:
-            stream = None
-            deadline = time.monotonic() + TRACE_COMPLETE_TIMEOUT_S
-            while stream is None and time.monotonic() < deadline:
-                for ev in client.drain_events(timeout=1.0):
-                    if ev.get("method") == "Tracing.tracingComplete":
-                        stream = (ev.get("params") or {}).get("stream")
-                        if stream is None:
-                            raise OSError("tracingComplete without a stream handle")
-            if stream is None:
-                raise TimeoutError("no Tracing.tracingComplete")
-            self.trace_path = self.run_dir / self.trace_file
-            with self.trace_path.open("wb") as fh:
-                while True:
-                    chunk = client.send("IO.read", {"handle": stream, "size": IO_READ_CHUNK}, timeout=60.0)
-                    data = chunk.get("data") or ""
-                    fh.write(base64.b64decode(data) if chunk.get("base64Encoded") else data.encode("latin1"))
-                    if chunk.get("eof"):
-                        break
+            stream = btc.wait_for_stream(client, deadline, log=self.log, tag=self.tag)
+            with path.open("wb") as fh:
+                btc.read_stream(client, stream, fh, deadline)
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"collecting the trace failed: {exc}"
+            self.log(f"[{self.tag}] {self.error}")
+        if stream is not None:
             try:
                 client.send("IO.close", {"handle": stream}, timeout=10.0)
             except Exception:  # noqa: BLE001
                 pass
-            events = load_trace_events(self.trace_path)
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if not path.is_file() or path.stat().st_size == 0:
+            path.unlink(missing_ok=True)
+            return
+        self.trace_path = path
+        self.partial = self.error is not None
+        try:
+            events = load_trace_events(path)
             self.summary, text = self.summarizer(events, self.started_at_s or 0.0)
             (self.run_dir / self.summary_files[0]).write_text(text, encoding="utf-8")
             (self.run_dir / self.summary_files[1]).write_text(json.dumps(self.summary, indent=1), encoding="utf-8")
-            self.log(f"[{self.tag}] wrote {self.trace_file} and {self.summary_files[0]}")
+            note = f" (partial: {len(events)} events salvaged from {path.stat().st_size} bytes)" if self.partial else ""
+            self.log(f"[{self.tag}] wrote {self.trace_file} and {self.summary_files[0]}{note}")
         except Exception as exc:  # noqa: BLE001
-            self.error = f"collecting the trace failed: {exc}"
-            self.log(f"[{self.tag}] {self.error}")
-        finally:
-            try:
-                client.close()
-            except Exception:  # noqa: BLE001
-                pass
+            self.error = self.error or f"summarizing the trace failed: {exc}"
+            self.log(f"[{self.tag}] summarizing the trace failed: {exc}")
 
     def report(self) -> dict[str, Any]:
         out: dict[str, Any] = {"window_s": [self.start_s, self.end_s], "hires": self.hires}
+        if self.end_s != self.requested_end_s:
+            out["requested_end_s"] = self.requested_end_s
         if self.started_at_s is not None:
             out["started_at_s"] = round(self.started_at_s, 2)
         if self.stopped_at_s is not None:
             out["stopped_at_s"] = round(self.stopped_at_s, 2)
         if self.trace_path is not None:
             out["trace"] = self.trace_path.name
+            out["trace_bytes"] = self.trace_path.stat().st_size
+        if self.partial:
+            out["partial"] = True
         if self.summary is not None:
             out["summary"] = self.summary_files[0]
         if self.error:
@@ -277,10 +295,12 @@ def _cpu_summarizer(events: list[dict[str, Any]], origin_s: float) -> tuple[dict
 
 
 def load_trace_events(path: Path) -> list[dict[str, Any]]:
+    """Events of a (gzip) trace file; a truncated one yields the complete events it holds."""
     raw = Path(path).read_bytes()
-    if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
-    data = json.loads(raw.decode("utf-8", errors="replace"))
+    try:
+        data = json.loads((gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw).decode("utf-8", errors="replace"))
+    except (EOFError, OSError, ValueError, zlib.error):
+        return btc.load_partial_events(raw)
     events = data.get("traceEvents") if isinstance(data, dict) else data
     return [e for e in events or [] if isinstance(e, dict)]
 

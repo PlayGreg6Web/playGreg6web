@@ -3051,18 +3051,18 @@ class CdpClient:
                 ready, _, _ = select.select([self._sock], [], [], rem)
                 if not ready:
                     return None
-            head = self._read_exact(2, deadline)
+            head = self._read_exact(2, deadline)  # a begun frame is read to its end, never cut at the poll deadline
             b0, b1 = head[0], head[1]
             fin = bool(b0 & 0x80)
             opcode = b0 & 0x0F
             masked = bool(b1 & 0x80)
             length = b1 & 0x7F
             if length == 126:
-                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+                length = struct.unpack("!H", self._read_exact(2, None))[0]
             elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
-            mask_key = self._read_exact(4, deadline) if masked else b""
-            payload = self._read_exact(length, deadline) if length else b""
+                length = struct.unpack("!Q", self._read_exact(8, None))[0]
+            mask_key = self._read_exact(4, None) if masked else b""
+            payload = self._read_exact(length, None) if length else b""
             if masked and payload:
                 payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
 
@@ -7076,7 +7076,7 @@ def run_browser_session(
                 cpu_profile_window,
                 run_dir,
                 cdp_port,
-                cdp_factory=cdp_factory,
+                cdp_factory=cdp_factory, run_duration_s=duration_s,
                 log=lambda msg: print(msg, file=sys.stderr, flush=True),
             )
         if chrome_trace_window is not None:
@@ -7084,7 +7084,7 @@ def run_browser_session(
                 chrome_trace_window,
                 run_dir,
                 cdp_port,
-                cdp_factory=cdp_factory,
+                cdp_factory=cdp_factory, run_duration_s=duration_s,
                 log=lambda msg: print(msg, file=sys.stderr, flush=True),
             )
         next_poll = nav_start + min(DEFAULT_POLL_INTERVAL_S, duration_s)
@@ -9288,7 +9288,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="record a Chrome trace with V8's sampling CPU profiler (~1 ms, every thread: page, workers, "
                         "pthreads) from START to END seconds after navigation, e.g. 9-30; writes cpu-trace.json.gz "
                         "and a per-thread self-time digest cpu-profile.txt (tools/browser_cpu_profile.py). Pair with "
-                        "--wasm-symbols so wasm frames are named")
+                        "--wasm-symbols so wasm frames are named. Env PLAYGTA6_TRACE_COLLECT_TIMEOUT_S sets how long to wait for the trace flush")
     p.add_argument("--chrome-trace", metavar="START-END", type=_cpu_profile_window_arg,
                    help="record a Chrome trace of the GPU process (gpu, gpu.dawn, gpu.service, ipc, mojom, toplevel; "
                         "no V8) from START to END seconds after navigation and end it explicitly at END, so it is saved "
