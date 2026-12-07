@@ -3,12 +3,16 @@
 // slice still holds the same build and nothing wrote a source range or the slice since, and any
 // write (WriteBuffer, writable storage binding at a draw / dispatch, buffer re-create / destroy,
 // unknown opcode) to a source range sends it again.
+// Per copy: a new key with a known layout takes over that entry, and only the copies whose source
+// moved or was written, or whose slice range was written, go out (and the header if its range was).
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "gpu/cmd_encoder.h"
+#include "gpu/copy_params_cache.h"
 #include "gpu/ro_pack_reuse.h"
 
 namespace {
@@ -33,6 +37,7 @@ using ro_pack_reuse::WriteTracker;
 
 constexpr uint32_t kSrc = 10;
 constexpr uint32_t kOther = 11;
+constexpr uint32_t kRing = 12;
 constexpr uint32_t kSlab = 20;
 constexpr uint32_t kRwLayout = 30;
 constexpr uint32_t kRwGroup = 31;
@@ -540,6 +545,167 @@ void test_cross_present() {
     CHECK(st.stats().miss_source == source + 1);
 }
 
+// Per-copy reuse: a set of three copies of 16 words, one per 4 KiB page after the header (the
+// tracker is page-granular).
+ro_pack::PackPlan three_copies(uint32_t buffer0, uint64_t offset1) {
+    ro_pack::PackPlan p;
+    p.total_bytes = 16384;
+    p.header_words = {1024, 16, 2048, 16, 3072, 16, 0, 0};
+    for (uint32_t i = 0; i < 3; ++i) {
+        ro_pack::CopyOp op{};
+        op.src_buffer_id = i == 0 ? buffer0 : kSrc;
+        op.src_byte_offset = i == 1 ? offset1 : (256u << 10) + 4096u * i;
+        op.dst_buffer_id = kSlab;
+        op.word_offset = 1024 + 1024 * i;
+        op.word_len = 16;
+        p.copies.push_back(op);
+    }
+    return p;
+}
+
+// A split segment as prepare_ro_pack records it: the header copy, then the copies' params uploads
+// and SetComputePipeline, then one SetBindGroup2 + DispatchCompute per copy (CopyParamsCache).
+ListStream split_stream(const Placement& place, ro_pack::PackPlan plan) {
+    ListStream l;
+    l.enc.emit_pod(GpuOpcode::SetViewport, GpuSetViewportPayload{});
+    const size_t begin = l.enc.size();
+    write(l.enc, kRing, 0, 32);
+    l.enc.set_compute_pipeline(kPipe1);
+    set_group(l.enc, 0, kCopyGroup, {0});
+    l.enc.dispatch_compute(1);
+    const size_t header_end = l.enc.size();
+    for (ro_pack::CopyOp& op : plan.copies) {
+        op.dst_byte_offset = place.offset + uint64_t{op.word_offset} * 4u;
+    }
+    CopyParamsCache cache;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    uint32_t next = 256;
+    cache.emit_batch(
+        l.enc,
+        [&](uint32_t) {
+            next += 256;
+            return next;
+        },
+        kPipe1, kRing, 256, plan.copies, [](const ro_pack::CopyOp&) { return kCopyGroup; }, &ranges);
+    l.segs.add(begin, header_end, l.enc.size(), place, plan, ranges);
+    l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{});
+    return l;
+}
+
+// The bytes a partial send of `l`'s segment puts out: the stream around it, the header if `header`,
+// then the params and the copies in `copies` (bit i: copy i).
+std::vector<uint8_t> expected(const ListStream& l, bool header, uint32_t copies) {
+    const ro_pack_reuse::Segment& s = l.segs.segs[0];
+    const uint8_t* d = l.enc.data();
+    std::vector<uint8_t> out(d, d + s.begin);
+    if (header) {
+        out.insert(out.end(), d + s.begin, d + s.header_end);
+    }
+    if (copies != 0) {
+        out.insert(out.end(), d + s.header_end, d + s.copies_at);
+    }
+    for (uint32_t i = 0; i < s.src_count; ++i) {
+        if ((copies >> i) & 1u) {
+            const auto [b, e] = l.segs.ranges[s.src_begin + i];
+            out.insert(out.end(), d + b, d + e);
+        }
+    }
+    out.insert(out.end(), d + s.end, d + l.enc.size());
+    return out;
+}
+
+void test_per_copy() {
+    SubmitState st;
+    setup(st);
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    auto place = [&](const ro_pack::PackPlan& p, uint64_t present, Placement* out) {
+        std::vector<uint32_t> k;
+        ro_pack_reuse::build_key(p, &k);
+        return store.place(k, p.total_bytes, present, new_slab, out);
+    };
+
+    // The segment's shape: each copy's range stands alone after the params and the pipeline.
+    const ro_pack::PackPlan p1 = three_copies(kSrc, 128u << 10);
+    Placement a{};
+    CHECK(place(p1, 1, &a) && !a.hit);
+    const ListStream l1 = split_stream(a, p1);
+    const ro_pack_reuse::Segment& seg = l1.segs.segs[0];
+    CHECK(seg.header_end > seg.begin && seg.copies_at > seg.header_end && seg.src_count == 3);
+    CHECK(l1.segs.ranges[0].first == seg.copies_at && l1.segs.ranges[2].second == seg.end);
+    CHECK(submit(st, l1) == expected(l1, true, 7));   // first build: all of it
+    CHECK(submit(st, l1) == expected(l1, false, 0));  // unchanged: left out
+    present(st);
+
+    // Next present, copy 1 reads another offset: the new key adopts a's entry (same slice and
+    // generation) and only copy 1 goes out, after the params; the header is left out.
+    const ro_pack::PackPlan p2 = three_copies(kSrc, 192u << 10);
+    Placement b{};
+    CHECK(place(p2, 2, &b) && !b.hit && b.gen == a.gen && b.offset == a.offset);
+    CHECK(store.stats().adopted == 1 && store.stats().adopted_copies == 3 && store.stats().adopted_same == 2);
+    const ListStream l2 = split_stream(b, p2);
+    CHECK(submit(st, l2) == expected(l2, false, 2));
+    CHECK(st.stats().partial == 1 && st.stats().copy_moved == 1 && st.stats().header_skipped == 1);
+    CHECK(submit(st, l2) == expected(l2, false, 0));
+    // The same layout again in this present with other sources: a's entry is in use, a new entry.
+    Placement c{};
+    CHECK(place(three_copies(kSrc, 320u << 10), 2, &c) && c.gen != a.gen && store.stats().adopted == 1);
+
+    // A write into copy 2's source range: only copy 2.
+    CommandEncoder w;
+    write(w, kSrc, (256u << 10) + 8192u + 64u, 4);
+    st.note_stream(w.data(), w.size());
+    CHECK(submit(st, l2) == expected(l2, false, 4));
+    CHECK(st.stats().copy_written == 1);
+    present(st);
+
+    // Next present, copy 0 reads another buffer: adopted again, only copy 0.
+    const ro_pack::PackPlan p3 = three_copies(kOther, 192u << 10);
+    Placement d{};
+    CHECK(place(p3, 3, &d) && d.gen == a.gen && store.stats().adopted == 2);
+    const ListStream l3 = split_stream(d, p3);
+    CHECK(submit(st, l3) == expected(l3, false, 1));
+
+    // A dispatch writing copy 1's slice range outside a segment: copy 1 goes out again (its source
+    // is unchanged); the header and copies 0 and 2 stay left out.
+    CommandEncoder g;
+    create_group(g, 41, kRwLayout, {buffer_entry(0, kSlab, a.offset + 8192u, 64)});
+    g.set_compute_pipeline(999);
+    set_group(g, 2, 41);
+    g.dispatch_compute(1);
+    set_group(g, 2, 0);
+    st.note_stream(g.data(), g.size());
+    CHECK(submit(st, l3) == expected(l3, false, 2));
+    CHECK(st.stats().copy_dest == 1);
+    // A write over the header's range: the header alone.
+    CommandEncoder h;
+    create_group(h, 42, kRwLayout, {buffer_entry(0, kSlab, a.offset, 16)});
+    h.set_compute_pipeline(999);
+    set_group(h, 2, 42);
+    h.dispatch_compute(1);
+    set_group(h, 2, 0);
+    st.note_stream(h.data(), h.size());
+    CHECK(submit(st, l3) == expected(l3, true, 0));
+
+    // The list recorded in present 1 executes again: its differing copies (0 and 1) go out, and
+    // l3 then sends them back.
+    CHECK(submit(st, l1) == expected(l1, false, 3));
+    CHECK(submit(st, l3) == expected(l3, false, 3));
+    CHECK(submit(st, l3) == expected(l3, false, 0));
+
+    // An unknown opcode invalidates everything: the whole segment.
+    CommandEncoder u;
+    u.emit_empty(static_cast<GpuOpcode>(0x7ff0));
+    st.note_stream(u.data(), u.size());
+    CHECK(submit(st, l3) == expected(l3, true, 7));
+
+    // Another entry's build over the range: the whole segment again.
+    const ListStream lo = list_stream(Placement{kSlab, a.offset, 4096, 999, false}, 0);
+    submit(st, lo);
+    CHECK(submit(st, l3) == expected(l3, true, 7));
+    CHECK(submit(st, l3) == expected(l3, false, 0));
+}
+
 // A new key with an earlier key's layout: its copies are told apart by what changed.
 void test_layout_stats() {
     Store store(64u << 10, 1, 64);
@@ -609,6 +775,7 @@ int main() {
     test_cross_present();
     test_key();
     test_layout_stats();
+    test_per_copy();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

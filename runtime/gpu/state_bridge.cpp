@@ -8156,6 +8156,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     const uint32_t hdr_copy_bg =
         device_.ro_pack_copy_group(copy_pass, params_ring, params_ring, slice.buffer_id, encoder_);
     thread_local std::vector<uint32_t> copy_bgs;  // a segment holds no object create: resolved first
+    thread_local std::vector<std::pair<size_t, size_t>> copy_ranges;  // each copy's packets in the segment
     copy_bgs.clear();
     for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
         copy_bgs.push_back(
@@ -8170,6 +8171,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
         [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
         slice.buffer_id, slice.byte_offset, ro_pack_plan_scratch_.header_words, ro_pack::kMinSliceBytes / 4u);
+    const size_t header_end = encoder_.size();
 
     ro_pack_pin_scratch_.clear();
     ro_pack_pin_scratch_.push_back(slice.buffer_id);
@@ -8186,10 +8188,11 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
             ro_pack_pin_scratch_.push_back(op.src_buffer_id);
             ro_pack_pin_scratch_.push_back(copy_bg);
             return copy_bg;
-        });
+        },
+        cached ? &copy_ranges : nullptr);
     if (cached) {
         copy_params_.clear();
-        ro_pack_segments_.add(segment_begin, encoder_.size(), reuse, ro_pack_plan_scratch_);
+        ro_pack_segments_.add(segment_begin, header_end, encoder_.size(), reuse, ro_pack_plan_scratch_, copy_ranges);
     }
     for (uint32_t j = 0; out_direct != nullptr && j < out_direct->count; ++j) {
         ro_pack_pin_scratch_.push_back(out_direct->b[j].buffer_id);

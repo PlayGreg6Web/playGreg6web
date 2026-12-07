@@ -35,6 +35,30 @@ uint64_t hash_words(std::span<const uint32_t> words) {
     return h ^ (h >> 31);
 }
 
+// build_key: [total lo, total hi, header count, header..., per copy: buffer, offset lo, offset hi,
+// word_len, word_offset]. The index of the first copy word, or 0 when `key` is not that shape.
+size_t first_copy_word(std::span<const uint32_t> key) {
+    if (key.size() < 3 || key.size() < 3u + key[2] || (key.size() - 3u - key[2]) % 5u != 0) {
+        return 0;
+    }
+    return 3u + key[2];
+}
+
+bool source_word(size_t i, size_t first) { return i >= first && (i - first) % 5u < 3u; }
+
+// The key's layout: every word but the copies' sources (0: not a build_key).
+uint64_t layout_hash(std::span<const uint32_t> key) {
+    const size_t first = first_copy_word(key);
+    if (first == 0) {
+        return 0;
+    }
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < key.size(); ++i) {
+        h = (h ^ (source_word(i, first) ? 0u : key[i])) * 0x100000001b3ull;
+    }
+    return (h ^ (h >> 31)) | 1u;
+}
+
 }  // namespace
 
 void set_enabled(bool enabled) noexcept { g_enabled.store(enabled, std::memory_order_relaxed); }
@@ -101,16 +125,10 @@ void Store::note_use(Entry& e, uint64_t present, bool fresh) {
 }
 
 void Store::note_layout(std::span<const uint32_t> key) {
-    // build_key: [total lo, total hi, header count, header..., per copy: buffer, offset lo, offset hi,
-    // word_len, word_offset].
-    if (key.size() < 3 || key.size() < 3u + key[2] || (key.size() - 3u - key[2]) % 5u != 0) {
+    const size_t first = first_copy_word(key);
+    const uint64_t h = layout_hash(key);
+    if (h == 0) {
         return;
-    }
-    const size_t first = 3u + key[2];
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < key.size(); ++i) {
-        const bool source = i >= first && (i - first) % 5u < 3u;
-        h = (h ^ (source ? 0u : key[i])) * 0x100000001b3ull;
     }
     auto [it, fresh] = layouts_.try_emplace(h);
     if (!fresh && it->second.size() == key.size()) {
@@ -184,14 +202,51 @@ void Store::free_range(uint32_t slab, uint64_t offset, uint64_t bytes) {
     free.emplace(offset, bytes);
 }
 
-void Store::evict(uint32_t idx) {
-    Entry& e = entries_[idx];
-    const auto range = by_hash_.equal_range(e.hash);
+void Store::erase_index(std::unordered_multimap<uint64_t, uint32_t>& map, uint64_t hash, uint32_t idx) {
+    const auto range = map.equal_range(hash);
     for (auto it = range.first; it != range.second; ++it) {
         if (it->second == idx) {
-            by_hash_.erase(it);
-            break;
+            map.erase(it);
+            return;
         }
+    }
+}
+
+int64_t Store::adoptable(std::span<const uint32_t> key, uint64_t layout, uint64_t bytes, uint64_t present) const {
+    constexpr uint32_t kMaxScan = 64;
+    const size_t first = first_copy_word(key);
+    int64_t best = -1;
+    uint64_t best_same = 0, best_present = 0;
+    uint32_t scanned = 0;
+    const auto range = by_layout_.equal_range(layout);
+    for (auto it = range.first; it != range.second && scanned < kMaxScan; ++it, ++scanned) {
+        const Entry& e = entries_[it->second];
+        if (!e.live || e.last_present >= present || e.size != bytes || e.key.size() != key.size()) {
+            continue;
+        }
+        bool same_layout = true;
+        uint64_t same = 0;
+        for (size_t i = 0; i < key.size() && same_layout; ++i) {
+            if (!source_word(i, first)) {
+                same_layout = e.key[i] == key[i];
+            } else if ((i - first) % 5u == 0) {
+                same += e.key[i] == key[i] && e.key[i + 1] == key[i + 1] && e.key[i + 2] == key[i + 2] ? 1u : 0u;
+            }
+        }
+        if (same_layout && (best < 0 || same > best_same || (same == best_same && e.last_present > best_present))) {
+            best = it->second;
+            best_same = same;
+            best_present = e.last_present;
+        }
+    }
+    return best;
+}
+
+void Store::evict(uint32_t idx) {
+    Entry& e = entries_[idx];
+    erase_index(by_hash_, e.hash, idx);
+    if (e.layout != 0) {
+        erase_index(by_layout_, e.layout, idx);
     }
     if (evicted_.size() >= 4u * max_entries_) {
         evicted_.clear();
@@ -238,6 +293,29 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t presen
             return true;
         }
     }
+    const uint64_t layout = layout_hash(key);
+    if (const int64_t a = layout != 0 ? adoptable(key, layout, bytes, present) : -1; a >= 0) {
+        // Same layout, not used in this present: the new key takes the entry over (slice and
+        // generation); the submit side re-sends only the copies that differ.
+        const uint32_t idx = static_cast<uint32_t>(a);
+        Entry& e = entries_[idx];
+        const size_t first = first_copy_word(key);
+        for (size_t c = first; c < key.size(); c += 5) {
+            ++stats_.adopted_copies;
+            stats_.adopted_same += e.key[c] == key[c] && e.key[c + 1] == key[c + 1] && e.key[c + 2] == key[c + 2] ? 1u : 0u;
+        }
+        erase_index(by_hash_, e.hash, idx);
+        e.key.assign(key.begin(), key.end());
+        e.hash = h;
+        by_hash_.emplace(h, idx);
+        lru_.splice(lru_.begin(), lru_, e.lru);
+        note_use(e, present);
+        note_layout(key);
+        evicted_.erase(h);
+        ++stats_.adopted;
+        *out = Placement{slabs_[e.slab].buffer_id, e.offset, e.size, e.gen, false};
+        return true;
+    }
     const uint64_t alloc = (bytes + kSliceAlign - 1) / kSliceAlign * kSliceAlign;
     // Entries used in this present or the previous one are the working set: stale ones go first,
     // then the cap grows, then the previous present's; the current present's stay.
@@ -282,9 +360,13 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t presen
     e.gen = next_gen_++;
     note_use(e, present, /*fresh=*/true);
     e.live = true;
+    e.layout = layout;
     lru_.push_front(idx);
     e.lru = lru_.begin();
     by_hash_.emplace(h, idx);
+    if (layout != 0) {
+        by_layout_.emplace(layout, idx);
+    }
     note_layout(key);
     if (evicted_.erase(h) != 0) {
         ++stats_.reinserts;
@@ -306,13 +388,45 @@ void Segments::add(size_t begin, size_t end, const Placement& place, const ro_pa
     s.src_begin = static_cast<uint32_t>(sources.size());
     for (const ro_pack::CopyOp& op : plan.copies) {
         if (op.word_len != 0) {
-            sources.push_back({op.src_buffer_id, op.src_byte_offset, uint64_t{op.word_len} * 4u});
+            sources.push_back(
+                {op.src_buffer_id, op.src_byte_offset, uint64_t{op.word_len} * 4u, uint64_t{op.word_offset} * 4u});
+            ranges.emplace_back(0, 0);
             s.copy_bytes += uint64_t{op.word_len} * 4u;
             ++s.copies;
         }
     }
     s.src_count = static_cast<uint32_t>(sources.size()) - s.src_begin;
+    const size_t header_words = plan.header_words.empty() ? std::min<size_t>(std::max<size_t>(ro_pack::kMinSliceBytes / 4u, 4u), 16u)
+                                                          : plan.header_words.size();
+    s.header_bytes = std::min<uint64_t>(uint64_t{header_words} * 4u, place.size);
     segs.push_back(s);
+}
+
+void Segments::add(size_t begin, size_t header_end, size_t end, const Placement& place,
+                   const ro_pack::PackPlan& plan, std::span<const std::pair<size_t, size_t>> copy_ranges) {
+    add(begin, end, place, plan);
+    Segment& s = segs.back();
+    if (copy_ranges.size() != plan.copies.size() || header_end < begin || header_end > end) {
+        return;  // not the expected shape: whole only
+    }
+    // Copy ranges follow the params uploads in stream order, inside the segment.
+    size_t at = end;
+    size_t prev = header_end;
+    uint32_t k = 0;
+    for (size_t i = 0; i < plan.copies.size(); ++i) {
+        if (plan.copies[i].word_len == 0) {
+            continue;
+        }
+        const auto [b, e] = copy_ranges[i];
+        if (b < prev || e < b || e > end) {
+            return;
+        }
+        at = std::min(at, b);
+        prev = e;
+        ranges[s.src_begin + k++] = {b, e};
+    }
+    s.header_end = header_end;
+    s.copies_at = at;
 }
 
 // ---- WriteTracker ----
@@ -696,9 +810,11 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
 
 // ---- SubmitState ----
 
-bool SubmitState::skip(const Segment& seg, const Segments& all) {
+Send SubmitState::decide(const Segment& seg, const Segments& all) {
     ++stats_.segments;
     stats_.copies += seg.copies;
+    send_header_ = true;
+    send_copy_.assign(seg.src_count, 1u);
     const auto slab = built_.find(seg.place.buffer_id);
     const Built* b = nullptr;
     if (slab != built_.end()) {
@@ -708,32 +824,87 @@ bool SubmitState::skip(const Segment& seg, const Segments& all) {
     }
     if (b == nullptr || b->gen != seg.place.gen || b->size != seg.place.size) {
         ++stats_.miss_unbuilt;
-        return false;
+        stats_.copies_sent += seg.copies;
+        return Send::All;
     }
-    if (!tracker_.unchanged_since(seg.place.buffer_id, seg.place.offset, seg.place.size, b->seq)) {
-        ++stats_.miss_slice;
-        return false;
-    }
+    const uint32_t buffer = seg.place.buffer_id;
+    const uint64_t lo = seg.place.offset;
+    send_header_ = !tracker_.unchanged_since(buffer, lo, seg.header_bytes, b->seq);
+    bool slice_written = send_header_, source_changed = false;
+    uint32_t sent = 0;
+    uint64_t left_bytes = 0;
     for (uint32_t i = 0; i < seg.src_count; ++i) {
         const SourceRange& s = all.sources[seg.src_begin + i];
-        if (!tracker_.unchanged_since(s.buffer_id, s.offset, s.bytes, b->seq)) {
-            ++stats_.miss_source;
-            return false;
+        const CopyBuilt* c = i < b->copies.size() ? &b->copies[i] : nullptr;
+        bool send = true;
+        if (c == nullptr || c->seq == 0 || c->buffer != s.buffer_id || c->offset != s.offset || c->bytes != s.bytes ||
+            c->dst != s.dst) {
+            ++stats_.copy_moved;
+            source_changed = true;
+        } else if (!tracker_.unchanged_since(s.buffer_id, s.offset, s.bytes, c->seq)) {
+            ++stats_.copy_written;
+            source_changed = true;
+        } else if (!tracker_.unchanged_since(buffer, lo + s.dst, s.bytes, c->seq)) {
+            ++stats_.copy_dest;  // something else wrote this copy's slice range
+            slice_written = true;
+        } else {
+            send = false;
+            left_bytes += s.bytes;
         }
+        send_copy_[i] = send ? 1u : 0u;
+        sent += send ? 1u : 0u;
     }
-    ++stats_.skipped;
-    const uint64_t age = tracker_.presents() - b->present;
-    stats_.skipped_same_present += age == 0 ? 1u : 0u;
-    stats_.skipped_prev_present += age == 1 ? 1u : 0u;
-    stats_.skipped_copies += seg.copies;
-    stats_.skipped_copy_bytes += seg.copy_bytes;
-    stats_.skipped_stream_bytes += seg.end - seg.begin;
-    return true;
+    if (!send_header_ && sent == 0) {
+        ++stats_.skipped;
+        const uint64_t age = tracker_.presents() - b->present;
+        stats_.skipped_same_present += age == 0 ? 1u : 0u;
+        stats_.skipped_prev_present += age == 1 ? 1u : 0u;
+        stats_.skipped_copies += seg.copies;
+        stats_.skipped_copy_bytes += seg.copy_bytes;
+        stats_.skipped_stream_bytes += seg.end - seg.begin;
+        return Send::None;
+    }
+    stats_.miss_source += source_changed ? 1u : 0u;
+    stats_.miss_slice += !source_changed && slice_written ? 1u : 0u;
+    if (seg.header_end == 0 || (send_header_ && sent == seg.src_count)) {
+        send_header_ = true;  // not split, or nothing to leave out
+        send_copy_.assign(seg.src_count, 1u);
+        stats_.copies_sent += seg.copies;
+        return Send::All;
+    }
+    ++stats_.partial;
+    stats_.copies_sent += sent;
+    stats_.header_skipped += send_header_ ? 0u : 1u;
+    stats_.skipped_copies += seg.copies - sent;
+    stats_.skipped_copy_bytes += left_bytes;
+    return Send::Part;
 }
 
-void SubmitState::note_sent(const Segment& seg) {
+void SubmitState::note_sent(const Segment& seg, const Segments& all, Send send) {
     std::map<uint64_t, Built>& m = built_[seg.place.buffer_id];
     const uint64_t lo = seg.place.offset;
+    const uint64_t now = tracker_.seq();
+    const bool split = seg.header_end != 0;
+    auto copy_built = [&](uint32_t i) {
+        const SourceRange& s = all.sources[seg.src_begin + i];
+        // A split copy with no packets (no bind group) wrote nothing: not built.
+        const bool wrote = !split || all.ranges[seg.src_begin + i].second > all.ranges[seg.src_begin + i].first;
+        return CopyBuilt{s.buffer_id, s.offset, s.bytes, s.dst, wrote ? now : 0u};
+    };
+    if (send == Send::Part) {
+        const auto it = m.find(lo);
+        if (it != m.end() && it->second.gen == seg.place.gen && it->second.copies.size() == seg.src_count) {
+            Built& b = it->second;
+            b.seq = send_header_ ? now : b.seq;
+            b.present = tracker_.presents();
+            for (uint32_t i = 0; i < seg.src_count; ++i) {
+                if (send_copy(i)) {
+                    b.copies[i] = copy_built(i);
+                }
+            }
+            return;
+        }
+    }
     const uint64_t hi = lo + seg.place.size;
     auto it = m.lower_bound(lo);
     if (it != m.begin()) {
@@ -745,7 +916,15 @@ void SubmitState::note_sent(const Segment& seg) {
     while (it != m.end() && it->first < hi) {
         it = m.erase(it);  // overlapping builds are overwritten
     }
-    m[lo] = Built{seg.place.size, seg.place.gen, tracker_.seq(), tracker_.presents()};
+    if (send != Send::All) {
+        return;  // a part with no build to add to (never expected): nothing is known built
+    }
+    Built nb{seg.place.size, seg.place.gen, now, tracker_.presents(), {}};
+    nb.copies.reserve(seg.src_count);
+    for (uint32_t i = 0; i < seg.src_count; ++i) {
+        nb.copies.push_back(copy_built(i));
+    }
+    m[lo] = std::move(nb);
 }
 
 PartSegments::PartSegments(bool reuse, size_t parts) {
@@ -774,7 +953,7 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
     const SubmitStats& p = prev_;
     const StoreStats& q = prev_store_;
     constexpr double kMb = 1024.0 * 1024.0;
-    char buf[1280];
+    char buf[1600];
     std::snprintf(
         buf, sizeof(buf),
         "[ro_pack_reuse] presents=%llu per_present: segments=%.0f copies=%.0f skipped=%.0f (same_present=%.0f "
@@ -782,7 +961,8 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
         "miss_unbuilt=%.0f miss_source=%.0f miss_slice=%.0f store: hits=%.0f inserts=%.0f reinserts=%.0f "
         "evictions=%.0f refused=%.0f distinct=%.0f distinct_mb=%.1f distinct_pow2_mb=%.1f slabs=%llu store_mb=%llu "
         "live_mb=%.1f entries=%llu new_layout_match=%.0f (copies=%.0f buffer=%.0f offset=%.0f one_copy=%.0f "
-        "mb=%.1f changed_mb=%.1f)",
+        "mb=%.1f changed_mb=%.1f) copies_sent=%.0f partial=%.0f header_skipped=%.0f copy_moved=%.0f "
+        "copy_written=%.0f copy_dest=%.0f adopted=%.0f (copies=%.0f same=%.0f)",
         static_cast<unsigned long long>(presents - prev_presents_), per(s.segments, p.segments), per(s.copies, p.copies),
         per(s.skipped, p.skipped), per(s.skipped_same_present, p.skipped_same_present),
         per(s.skipped_prev_present, p.skipped_prev_present),
@@ -799,7 +979,10 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
         per(store.layout_matches, q.layout_matches), per(store.layout_copies, q.layout_copies),
         per(store.layout_copies_buffer, q.layout_copies_buffer), per(store.layout_copies_offset, q.layout_copies_offset),
         per(store.layout_one_copy, q.layout_one_copy), per(store.layout_bytes, q.layout_bytes) / kMb,
-        per(store.layout_changed_bytes, q.layout_changed_bytes) / kMb);
+        per(store.layout_changed_bytes, q.layout_changed_bytes) / kMb, per(s.copies_sent, p.copies_sent),
+        per(s.partial, p.partial), per(s.header_skipped, p.header_skipped), per(s.copy_moved, p.copy_moved),
+        per(s.copy_written, p.copy_written), per(s.copy_dest, p.copy_dest), per(store.adopted, q.adopted),
+        per(store.adopted_copies, q.adopted_copies), per(store.adopted_same, q.adopted_same));
     prev_presents_ = presents;
     prev_ = stats_;
     prev_store_ = store;
