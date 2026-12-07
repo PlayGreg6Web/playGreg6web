@@ -33,6 +33,9 @@ bool httpfs_readv(HttpfsReadvItem* items, size_t n);
 void httpfs_close(int32_t handle);
 int64_t httpfs_stat(std::string_view rel_path);
 void wgpu_submit(const uint8_t* data, size_t len);
+// The GPU worker's device recovery generation (GPU ring header word 8, bumped after each successful
+// WebGPU device-loss recovery, which recreates every buffer zeroed). 0 without a ring or off the web.
+uint32_t wgpu_device_generation();
 
 // Sees every packet batch handed to wgpu_submit (complete packets) before it is forwarded, on any
 // build (native builds otherwise discard them). One observer; nullptr detaches. Used by the
