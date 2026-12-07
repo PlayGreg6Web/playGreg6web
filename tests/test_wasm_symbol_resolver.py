@@ -150,18 +150,27 @@ class TestEmitSymbolMapLinkFlag(unittest.TestCase):
         self.assertNotIn(bgw.EMIT_SYMBOL_MAP_FLAG, default_flags)
 
         # Stripped release links emit --emit-symbol-map automatically (zero runtime.wasm overhead).
+        # emcc reads the name section after wasm-ld and strips it itself; -Wl,--strip-all would
+        # drop it first and crash emcc's write_symbol_map (`assert names`).
         stripped = bgw.resolve_link_flags(strip=True)
-        self.assertIn("-Wl,--strip-all", stripped)
+        self.assertNotIn("-Wl,--strip-all", stripped)
+        self.assertIn("-sASSERTIONS=0", stripped)
         self.assertIn("--emit-symbol-map", stripped)
         self.assertEqual(stripped.count("--emit-symbol-map"), 1)
 
         # No duplication when caller also passes --extra-link-flag=--emit-symbol-map.
         stripped_dup = bgw.resolve_link_flags(strip=True, extra_link_flags=("--emit-symbol-map",))
         self.assertEqual(stripped_dup.count("--emit-symbol-map"), 1)
+        self.assertNotIn("-Wl,--strip-all", stripped_dup)
+        extra_only = bgw.resolve_link_flags(
+            strip=True, emit_symbol_map=False, extra_link_flags=("--emit-symbol-map",)
+        )
+        self.assertNotIn("-Wl,--strip-all", extra_only)
 
         # Explicit opt-out and opt-in overrides work cleanly.
         opt_out = bgw.resolve_link_flags(strip=True, emit_symbol_map=False)
         self.assertNotIn("--emit-symbol-map", opt_out)
+        self.assertIn("-Wl,--strip-all", opt_out)
         opt_in = bgw.resolve_link_flags(strip=False, emit_symbol_map=True)
         self.assertIn("--emit-symbol-map", opt_in)
 

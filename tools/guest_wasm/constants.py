@@ -111,8 +111,10 @@ LINK_FLAGS: tuple[str, ...] = (
     "-Wl,--undefined=__playgta6_divide_error",
 )
 
+STRIP_ALL_LINK_FLAG = "-Wl,--strip-all"
+
 STRIP_LINK_FLAGS: tuple[str, ...] = (
-    "-Wl,--strip-all",
+    STRIP_ALL_LINK_FLAG,
     "-sASSERTIONS=0",
 )
 

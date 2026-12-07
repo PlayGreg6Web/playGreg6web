@@ -1016,7 +1016,8 @@ export class AudioEngine {
       opts.prebufferMs !== undefined
         ? sanitizeRampMs(opts.prebufferMs, DEFAULT_PREBUFFER_MS)
         : DEFAULT_PREBUFFER_MS;
-    this._workletPrebufferOnStart = Boolean(opts.prebufferOnStart);
+    this._workletPrebufferOnStart =
+      opts.prebufferOnStart !== undefined ? Boolean(opts.prebufferOnStart) : true;
     const rawMaxBuffered =
       opts.maxBufferedFrames !== undefined
         ? opts.maxBufferedFrames
@@ -1050,9 +1051,9 @@ export class AudioEngine {
       typeof rawSoftLimitKnee === 'number' &&
       Number.isFinite(rawSoftLimitKnee) &&
       rawSoftLimitKnee >= 0 &&
-      rawSoftLimitKnee < 1.0
+      rawSoftLimitKnee <= 1.0
         ? rawSoftLimitKnee
-        : 0.9;
+        : 1.0;
     this._maxResumeRetries = sanitizeFiniteNonNegInt(
       opts.maxResumeRetries,
       DEFAULT_MAX_RESUME_RETRIES
@@ -1450,6 +1451,27 @@ export class AudioEngine {
       return prev;
     }
     return 0;
+  }
+
+  _casHdr(index, expected, replacement) {
+    if (this._ctrl) {
+      if (typeof Atomics.compareExchange === 'function') {
+        return Atomics.compareExchange(this._ctrl, index, expected, replacement);
+      }
+      const cur = Atomics.load(this._ctrl, index);
+      if (cur === expected) {
+        Atomics.store(this._ctrl, index, replacement);
+      }
+      return cur;
+    }
+    if (this._fallbackCtrl) {
+      const cur = this._fallbackCtrl[index];
+      if (cur === expected) {
+        this._fallbackCtrl[index] = replacement;
+      }
+      return cur;
+    }
+    return expected;
   }
 
   _normalizeCursor(cursor, modulus) {
@@ -3714,7 +3736,8 @@ export class AudioEngine {
 
     const modulus = cap * 2;
     const write = this._normalizeCursor(this._loadHdr(HDR_WRITE_CURSOR), modulus);
-    let read = this._normalizeCursor(this._loadHdr(HDR_READ_CURSOR), modulus);
+    let rawRead = this._loadHdr(HDR_READ_CURSOR);
+    let read = this._normalizeCursor(rawRead, modulus);
     let used = write - read;
     if (used < 0) {
       used += modulus;
@@ -3733,11 +3756,35 @@ export class AudioEngine {
 
     if (policy === 'drop-oldest' && requestedFrameCount > free) {
       const overflow = requestedFrameCount - free;
-      const discardQueued = Math.min(used, overflow);
+      let discardQueued = Math.min(used, overflow);
       if (discardQueued > 0) {
-        read = (read + discardQueued) % modulus;
-        this._storeHdr(HDR_READ_CURSOR, read);
-        used -= discardQueued;
+        let expectedRaw = rawRead;
+        let actualEvicted = 0;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const curRead = this._normalizeCursor(expectedRaw, modulus);
+          let curUsed = write - curRead;
+          if (curUsed < 0) curUsed += modulus;
+          if (!Number.isFinite(curUsed) || curUsed < 0) curUsed = 0;
+          else if (curUsed > cap) curUsed = cap;
+          const curFree = Math.max(0, limit - curUsed);
+          const need = requestedFrameCount > curFree ? Math.min(curUsed, requestedFrameCount - curFree) : 0;
+          if (need <= 0) {
+            read = curRead;
+            used = curUsed;
+            actualEvicted = 0;
+            break;
+          }
+          const nextRead = (curRead + need) % modulus;
+          const observed = this._casHdr(HDR_READ_CURSOR, expectedRaw, nextRead);
+          if (observed === expectedRaw) {
+            read = nextRead;
+            used = curUsed - need;
+            actualEvicted = need;
+            break;
+          }
+          expectedRaw = observed;
+        }
+        discardQueued = actualEvicted;
         free = Math.max(0, limit - used);
       }
       const skipIncoming = Math.max(0, requestedFrameCount - free);
@@ -3890,7 +3937,8 @@ export class AudioEngine {
     const effectiveGain = applyGain ? (this._muted ? 0.0 : clampVolume(this._volume, 1.0)) : 1.0;
 
     const modulus = cap * 2;
-    const read = this._normalizeCursor(this._loadHdr(HDR_READ_CURSOR), modulus);
+    const rawRead = this._loadHdr(HDR_READ_CURSOR);
+    const read = this._normalizeCursor(rawRead, modulus);
     const write = this._normalizeCursor(this._loadHdr(HDR_WRITE_CURSOR), modulus);
     let used = write - read;
     if (used < 0) {
@@ -3970,7 +4018,20 @@ export class AudioEngine {
       if (nextRead >= modulus) {
         nextRead -= modulus;
       }
-      this._storeHdr(HDR_READ_CURSOR, nextRead);
+      let expectedRaw = rawRead;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const observed = this._casHdr(HDR_READ_CURSOR, expectedRaw, nextRead);
+        if (observed === expectedRaw) {
+          break;
+        }
+        const obsNorm = this._normalizeCursor(observed, modulus);
+        let ahead = nextRead - obsNorm;
+        if (ahead < 0) ahead += modulus;
+        if (ahead === 0 || ahead > cap) {
+          break;
+        }
+        expectedRaw = observed;
+      }
       this._consumedFrames += framesToRead;
     }
 

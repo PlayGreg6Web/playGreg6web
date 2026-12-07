@@ -18,6 +18,11 @@ namespace playgta6::gpu {
 class CommandEncoder {
 public:
     static constexpr size_t kMinCapacity = 4096;
+    // Hysteresis auto-trim parameters for clear(): buffers above kClearAutoTrimFloor shrink
+    // back down to next_pow2(max(2x recent peak, kClearAutoTrimFloor)) after kClearAutoTrimStreak
+    // consecutive clears where size <= capacity / 4 (#2419).
+    static constexpr size_t kClearAutoTrimFloor = size_t{512} << 10;
+    static constexpr uint8_t kClearAutoTrimStreak = 8u;
     // Largest WriteTexture data per packet: write_texture splits bigger uploads into layer / block-row
     // bands. The browser's packet ring (1-4 MiB) cannot take a packet larger than itself; the rest of
     // that batch then goes by postMessage, out of ring order, and a later ring batch (a DestroyResource
@@ -31,7 +36,13 @@ public:
     CommandEncoder(CommandEncoder&& other) noexcept;
     CommandEncoder& operator=(CommandEncoder&& other) noexcept;
 
-    void clear() noexcept { size_ = 0; }
+    void clear() noexcept {
+        if (capacity_ > kClearAutoTrimFloor) [[unlikely]] {
+            clear_and_maybe_trim();
+            return;
+        }
+        size_ = 0;
+    }
     void reserve(size_t byte_capacity) {
         if (byte_capacity > capacity_) {
             grow_for(byte_capacity);
@@ -255,6 +266,7 @@ private:
 
     void grow_append(size_t extra_bytes);
     void grow_for(size_t required_capacity);
+    void clear_and_maybe_trim() noexcept;
 
     void write_empty_packet(GpuOpcode opcode) {
         const GpuPacketHeader header{
@@ -290,6 +302,8 @@ private:
     uint8_t* data_ = nullptr;
     size_t size_ = 0;
     size_t capacity_ = 0;
+    size_t clear_recent_peak_ = 0;
+    uint8_t clear_low_streak_ = 0;
 };
 
 }  // namespace playgta6::gpu

@@ -860,6 +860,21 @@ pub fn translate_rdna2_to_wgsl(
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
     let active = &instructions[..plan.active_inst_count];
+    if plan.stage == ShaderStage::Compute
+        && plan.uses_lds
+        && let Some(hw_lds_bytes) = options
+            .fssm_meta
+            .as_ref()
+            .and_then(|m| m.cs_pgm_rsrc2)
+            .and_then(super::lds_extended::rsrc2_lds_size_bytes)
+    {
+        plan.lds_dwords = super::lds_extended::compute_lds_dwords_with_hw_hint(
+            active,
+            plan.uses_lds,
+            plan.uses_wave_lds,
+            Some(hw_lds_bytes),
+        );
+    }
     let cfg = ControlFlowGraph::from_instructions(active);
     let dynamic_rodata_plan =
         super::rodata_pool::prepare_dynamic_rodata_const_luts(bytes, active, &cfg, &mut plan);
@@ -945,6 +960,12 @@ pub fn translate_rdna2_to_wgsl(
         &atomic_only_slots,
         limits,
     );
+    if ro_pack.is_some() {
+        let _ro_hoist =
+            crate::binding_pack_ro_hoist::hoist_ro_pack_directory_and_dedup_const_reads(
+                &mut module,
+            );
+    }
     binding_pack.dead_bindings_pruned += trim_speculative_bounded_storage_textures(
         &mut module,
         &mut bindings,

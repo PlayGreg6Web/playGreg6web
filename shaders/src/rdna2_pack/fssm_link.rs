@@ -324,7 +324,9 @@ fn fssm_satisfies_stage(
     match stage {
         ShaderStage::Vertex if !is_mesh => !m.vs_outputs.is_empty() || !m.vs_inputs.is_empty(),
         ShaderStage::Fragment => !m.ps_inputs.is_empty() || m.ps_input_ena.is_some(),
-        ShaderStage::Compute if is_mesh => !m.vs_outputs.is_empty() || m.cs_pgm_rsrc2.is_some(),
+        ShaderStage::Compute if is_mesh => {
+            !m.vs_outputs.is_empty() || m.ms_num_threads.is_some() || m.cs_pgm_rsrc2.is_some()
+        }
         ShaderStage::Compute | ShaderStage::Vertex => m.cs_pgm_rsrc2.is_some(),
     }
 }
@@ -350,6 +352,9 @@ fn merge_fssm_into(dst: &mut Option<FssmStageMetadata>, src: &FssmStageMetadata)
         target.cs_pgm_rsrc2 = src.cs_pgm_rsrc2;
         target.cs_num_threads = src.cs_num_threads;
     }
+    target.ms_num_threads = target.ms_num_threads.or(src.ms_num_threads);
+    target.ms_max_vertices = target.ms_max_vertices.or(src.ms_max_vertices);
+    target.ms_max_primitives = target.ms_max_primitives.or(src.ms_max_primitives);
 }
 
 fn read_fssm_from_dxbc_cached(canonical_path: &Path) -> Option<FssmStageMetadata> {
@@ -890,5 +895,168 @@ mod tests {
         assert!(cache.get(&k("a.dxbc")).is_none());
         assert!(cache.get(&k("b.dxbc")).is_some());
         assert!(cache.get(&k("c.dxbc")).is_some());
+    }
+
+    #[test]
+    fn fssm_satisfies_stage_accepts_depth_only_mesh_with_ms_num_threads() {
+        let depth_only_mesh = FssmStageMetadata {
+            ms_num_threads: Some(128),
+            ms_max_vertices: Some(128),
+            ms_max_primitives: Some(128),
+            ..FssmStageMetadata::default()
+        };
+        assert!(fssm_satisfies_stage(Some(&depth_only_mesh), ShaderStage::Compute, true));
+        assert!(!fssm_satisfies_stage(Some(&depth_only_mesh), ShaderStage::Compute, false));
+        assert!(!fssm_satisfies_stage(Some(&depth_only_mesh), ShaderStage::Vertex, false));
+
+        let counts_without_threads = FssmStageMetadata {
+            ms_max_vertices: Some(128),
+            ms_max_primitives: Some(128),
+            ..FssmStageMetadata::default()
+        };
+        assert!(!fssm_satisfies_stage(Some(&counts_without_threads), ShaderStage::Compute, true));
+        assert!(!fssm_satisfies_stage(None, ShaderStage::Compute, true));
+    }
+
+    #[test]
+    fn merge_fssm_into_preserves_mesh_slot48_fields_without_clobbering() {
+        let src_full = FssmStageMetadata {
+            ms_num_threads: Some(128),
+            ms_max_vertices: Some(128),
+            ms_max_primitives: Some(126),
+            ..FssmStageMetadata::default()
+        };
+
+        // Empty destination receives all 3 fields.
+        let mut dst_none: Option<FssmStageMetadata> = None;
+        merge_fssm_into(&mut dst_none, &src_full);
+        assert_eq!(dst_none.as_ref(), Some(&src_full));
+
+        // Existing destination with default (None) MS fields receives all 3 fields.
+        let mut dst_empty = Some(FssmStageMetadata::default());
+        merge_fssm_into(&mut dst_empty, &src_full);
+        assert_eq!(dst_empty.as_ref(), Some(&src_full));
+
+        // Existing non-None values are preserved; only missing fields are filled from src.
+        let mut dst_partial = Some(FssmStageMetadata {
+            ms_num_threads: Some(64),
+            ms_max_vertices: None,
+            ms_max_primitives: Some(64),
+            ..FssmStageMetadata::default()
+        });
+        merge_fssm_into(&mut dst_partial, &src_full);
+        let merged = dst_partial.expect("merged metadata");
+        assert_eq!(merged.ms_num_threads, Some(64));
+        assert_eq!(merged.ms_max_vertices, Some(128));
+        assert_eq!(merged.ms_max_primitives, Some(64));
+    }
+
+    fn build_slot48_fssm(
+        ms_outputs: &[(u8, u8)],
+        max_verts: u16,
+        max_prims: u16,
+        num_threads: u16,
+    ) -> Vec<u8> {
+        const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+        let mut pl = vec![0u8; 0x700];
+        pl[0..8].copy_from_slice(&6u64.to_le_bytes());
+        for off in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            pl[off..off + 8].copy_from_slice(&ABSENT.to_le_bytes());
+        }
+        let ms_rec = 0x80usize;
+        pl[0x48..0x50].copy_from_slice(&(ms_rec as u64).to_le_bytes());
+        let ext = ms_rec + 0x54;
+        for (i, &(sem, loc)) in ms_outputs.iter().enumerate() {
+            let o = ext + 0xc8 + i * 6;
+            pl[o..o + 6].copy_from_slice(&[6, sem, loc, 0, 0, 0]);
+        }
+        pl[ext + 0x188..ext + 0x18c].copy_from_slice(&(ms_outputs.len() as u32).to_le_bytes());
+        let w448 = u32::from(max_verts) | (u32::from(max_prims) << 16);
+        pl[ext + 0x448..ext + 0x44c].copy_from_slice(&w448.to_le_bytes());
+        let w44c = u32::from(num_threads) | (529u32 << 16);
+        pl[ext + 0x44c..ext + 0x450].copy_from_slice(&w44c.to_le_bytes());
+        let mut out = Vec::with_capacity(16 + pl.len());
+        out.extend_from_slice(b"FSSM");
+        out.extend_from_slice(&0x101u32.to_le_bytes());
+        out.extend_from_slice(&(pl.len() as u64).to_le_bytes());
+        out.extend_from_slice(&pl);
+        out
+    }
+
+    #[test]
+    fn resolve_stage_fssm_metadata_short_circuits_depth_only_mesh_and_merges_partial_fallbacks() {
+        let dir = std::env::temp_dir().join(format!(
+            "playgta6_fssm_link_slot48_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let canon_parent = fs::canonicalize(&dir).unwrap();
+        let code_path = canon_parent.join("ms.bin");
+        fs::write(&code_path, [0u8; 16]).unwrap();
+
+        fs::write(
+            canon_parent.join("depth_primary.meta"),
+            build_slot48_fssm(&[], 128, 128, 128),
+        )
+        .unwrap();
+        fs::write(
+            canon_parent.join("partial_primary.meta"),
+            build_slot48_fssm(&[], 64, 0, 0),
+        )
+        .unwrap();
+        fs::write(
+            canon_parent.join("fallback.meta"),
+            build_slot48_fssm(&[(4, 2)], 128, 126, 128),
+        )
+        .unwrap();
+
+        let make_stage = |primary: &str, fallback: &str| PipelineDumpNativeStage {
+            code_identity: 1,
+            identity: None,
+            stage: ShaderStage::Compute,
+            is_mesh: true,
+            code_file: "ms.bin".to_string(),
+            metadata_file: Some(primary.to_string()),
+            register_metadata_file: Some(fallback.to_string()),
+            code_bytes: Some(16),
+        };
+
+        // Depth-only primary with ms_num_threads=128 satisfies stage immediately: fallback skipped.
+        let depth_entry = make_stage("depth_primary.meta", "fallback.meta");
+        let resolved_depth = resolve_stage_fssm_metadata(
+            &depth_entry,
+            &code_path,
+            &canon_parent,
+            ShaderStage::Compute,
+            true,
+            None,
+        )
+        .expect("depth-only primary resolves");
+        assert_eq!(resolved_depth.ms_num_threads, Some(128));
+        assert_eq!(resolved_depth.ms_max_vertices, Some(128));
+        assert_eq!(resolved_depth.ms_max_primitives, Some(128));
+        assert!(resolved_depth.vs_outputs.is_empty());
+
+        // Partial primary (ms_num_threads=None, ms_max_vertices=64) merges fallback without
+        // clobbering existing ms_max_vertices=64.
+        let partial_entry = make_stage("partial_primary.meta", "fallback.meta");
+        let resolved_merged = resolve_stage_fssm_metadata(
+            &partial_entry,
+            &code_path,
+            &canon_parent,
+            ShaderStage::Compute,
+            true,
+            None,
+        )
+        .expect("partial primary merges fallback");
+        assert_eq!(resolved_merged.ms_num_threads, Some(128));
+        assert_eq!(resolved_merged.ms_max_vertices, Some(64));
+        assert_eq!(resolved_merged.ms_max_primitives, Some(126));
+        assert_eq!(resolved_merged.vs_outputs.len(), 1);
+        assert_eq!(resolved_merged.vs_outputs[0].semantic_reg, 4);
+        assert_eq!(resolved_merged.vs_outputs[0].location, 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

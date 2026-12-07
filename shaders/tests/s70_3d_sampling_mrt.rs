@@ -285,9 +285,10 @@ fn s70_image_gather4_c_shadow_compare_across_2d_2darray_cube_cubearray_and_d16()
 
 #[test]
 fn s70_mixed_use_gather4_c_and_sample_on_same_texture_falls_back_cleanly() {
-    // When the same texture/sampler is used with both non-compare `image_sample` and
-    // compare `image_gather4_c`, the translator must keep `texture_2d<f32>` + `sampler`
-    // and emit a valid 4-tap `textureGather` + software comparison fallback.
+    // R22 P0 #1: When the same 2D texture/sampler is used with both non-compare `image_sample`
+    // and compare `image_gather4_c`, the translator splits the comparison path onto dedicated
+    // `texture_depth_2d` + `sampler_comparison` bindings sharing the exact same descriptor
+    // source so Reverse-Z hardware `textureGatherCompare` is preserved (no Forward-Z `<=`).
     let mut words = Vec::new();
     words.push(enc_vop1(0x01, 1, 240)); // z_ref = 0.5
     words.push(enc_vintrp(0, 2, 0, 0, 0));
@@ -302,9 +303,11 @@ fn s70_mixed_use_gather4_c_and_sample_on_same_texture_falls_back_cleanly() {
 
     let out = translate_stage(&words, Rdna2StageOverride::Pixel);
     assert!(out.wgsl.contains("texture_2d<f32>"), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("texture_depth_2d"), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("sampler_comparison"), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("textureGather(0"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("select("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("textureGatherCompare("), "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("<="), "WGSL:\n{}", out.wgsl);
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,8 +1564,9 @@ fn s70_depth_only_mixed_and_int_uint_msaa_sidecar_sample_type_parity() {
     assert_eq!(depth_tex.sample_type, Some("depth"));
     assert_eq!(depth_tex.view_dimension, Some("2d"));
 
-    // Part B: Mixed-use SRV (`image_sample` + `image_gather4_c` on same srsrc) falls back to
-    // `texture_2d<f32>` -> MUST emit `kind == "texture_2d"` and `sample_type == None`.
+    // Part B: Dual-use SRV (`image_sample` + `image_gather4_c` on same 2D srsrc) splits into
+    // `texture_2d<f32>` (`sample_type == None`) + `texture_depth_2d` (`sample_type == Some("depth")`)
+    // sharing the exact same descriptor source (R22 P0 #1).
     let mut mixed = Vec::new();
     mixed.push(enc_vop1(0x01, 1, 240));
     mixed.push(enc_vintrp(0, 2, 0, 0, 0));
@@ -1576,16 +1580,24 @@ fn s70_depth_only_mixed_and_int_uint_msaa_sidecar_sample_type_parity() {
     mixed.push(enc_sopp(0x01, 0));
 
     let mixed_out = translate_stage(&mixed, Rdna2StageOverride::Pixel);
-    assert!(
-        mixed_out.bindings.iter().any(|b| b.kind == "texture_2d"),
-        "mixed-use SRV must remain texture_2d: {:?}",
-        mixed_out.bindings
-    );
-    assert!(
-        !mixed_out.bindings.iter().any(|b| b.kind.starts_with("texture_depth_")),
-        "mixed-use SRV must NOT emit texture_depth_*: {:?}",
-        mixed_out.bindings
-    );
+    let mixed_float = mixed_out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "texture_2d")
+        .unwrap_or_else(|| panic!("dual-use SRV must keep texture_2d: {:?}", mixed_out.bindings));
+    let mixed_depth = mixed_out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "texture_depth_2d")
+        .unwrap_or_else(|| {
+            panic!(
+                "dual-use 2D SRV must split texture_depth_2d: {:?}",
+                mixed_out.bindings
+            )
+        });
+    assert_eq!(mixed_float.source, mixed_depth.source);
+    assert_eq!(mixed_float.sample_type, None);
+    assert_eq!(mixed_depth.sample_type, Some("depth"));
     let mixed_sidecar = StageReflectionSidecar::build(
         &[SidecarStageInput {
             hash: 0xAA02,
@@ -1604,10 +1616,16 @@ fn s70_depth_only_mixed_and_int_uint_msaa_sidecar_sample_type_parity() {
         &SidecarBuildOptions::default(),
     );
     let mixed_json = mixed_sidecar.render_json();
-    assert!(
-        !mixed_json.contains("\"sample_type\": \"depth\""),
-        "mixed-use float texture must NOT get depth sample_type:\n{mixed_json}"
-    );
+    let mixed_parsed = StageReflectionSidecar::parse_json(&mixed_json).unwrap();
+    assert!(mixed_parsed.validate().is_empty());
+    let mixed_texs: Vec<_> = mixed_parsed.stages[&0xAA02]
+        .bindings
+        .iter()
+        .filter(|b| b.kind == SidecarBindingKind::Texture)
+        .collect();
+    assert_eq!(mixed_texs.len(), 2);
+    assert!(mixed_texs.iter().any(|b| b.sample_type.is_none()));
+    assert!(mixed_texs.iter().any(|b| b.sample_type == Some("depth")));
 
     // Part C: Non-depth 1D/MSAA vs depth MSAA in `StageReflectionSidecar::build` + float/sint/uint
     // WGSL reflection parity.

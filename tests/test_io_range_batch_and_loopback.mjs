@@ -142,13 +142,20 @@ function createBatchAwareMockFetch(fileMap, options = {}) {
         const bad = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 1, 0, 0, 0]);
         return { ok: true, status: 200, headers: new Map(), async arrayBuffer() { return bad.buffer; } };
       }
+      for (const r of ranges) {
+        if (!r || typeof r.path !== 'string' || !Number.isInteger(r.start) || !Number.isInteger(r.length)) {
+          return { ok: false, status: 400, headers: new Map(), async arrayBuffer() { return new ArrayBuffer(0); } };
+        }
+      }
       const entries = ranges.map((r) => {
         const data = fileMap.get(r.path) || fileMap.get(`${originKey}${r.path}`);
         if (!data) return { status: 404, flags: 0, bytes: new Uint8Array(0) };
-        if (r.start >= data.byteLength) return { status: 416, flags: RANGE_BATCH_FLAG_EOF, bytes: new Uint8Array(0) };
-        const end = Math.min(r.end, data.byteLength - 1);
-        const slice = data.subarray(r.start, end + 1);
-        const eof = end + 1 >= data.byteLength;
+        if (r.start < 0 || r.length <= 0 || r.start >= data.byteLength) {
+          return { status: 416, flags: RANGE_BATCH_FLAG_EOF, bytes: new Uint8Array(0) };
+        }
+        const clamped = Math.min(r.length, data.byteLength - r.start);
+        const slice = data.subarray(r.start, r.start + clamped);
+        const eof = r.start + clamped >= data.byteLength;
         return { status: 206, flags: eof ? RANGE_BATCH_FLAG_EOF : 0, bytes: slice };
       });
       const frame = encodeRangeBatchResponseFrame(entries);

@@ -8,6 +8,12 @@
 // (importScripts + globalThis.PlayGta6WgpuPassStreamOps) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  // Wave 6G-1 (#2419): Raised 256 -> 1024 so time-sliced drain budgets govern yielding cleanly
+  // without arbitrary 16k-packet cutoffs on ~80k-packet 3D frames.
+  const MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN = 1024;
+  const LEGACY_PASS_DISPATCH_DRAIN_BATCH_CAP = 256;
+  const GPU_OPCODE_PRESENT = 7;
+
   function installWgpuPassStreamOps(TargetProto, deps) {
     const {
       CLEAR_TEXTURE_PAYLOAD_BYTES,
@@ -31,9 +37,12 @@
       invalidateBglCompatMemoForId,
     } = deps;
     const maxRingDrainBatches =
-      typeof MAX_ZERO_ALLOC_RING_DRAIN_BATCHES === 'number' && MAX_ZERO_ALLOC_RING_DRAIN_BATCHES > 0
+      typeof MAX_ZERO_ALLOC_RING_DRAIN_BATCHES === 'number' &&
+      MAX_ZERO_ALLOC_RING_DRAIN_BATCHES > 0 &&
+      MAX_ZERO_ALLOC_RING_DRAIN_BATCHES !== LEGACY_PASS_DISPATCH_DRAIN_BATCH_CAP
         ? MAX_ZERO_ALLOC_RING_DRAIN_BATCHES
-        : 256;
+        : MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN;
+    const hasStandardPresentOpcode = !OPCODES || OPCODES.PRESENT === GPU_OPCODE_PRESENT;
 
     function flushCoalescedBufferWrites(processor) {
       const helper = processor && processor._stagingHelper;
@@ -344,16 +353,42 @@
       let lastPresentOffset = -1;
       let shouldCoalesceIntermediate = false;
       if (deferFinalPresent || coalescePresents) {
-        const scan =
-          preScannedPresents !== null
-            ? preScannedPresents
-            : processor._scanCommandViewPresents(view, startOffset, endOffset);
+        let scan = preScannedPresents;
+        if (scan === null) {
+          const activeSpan = hasStandardPresentOpcode && processor.ring ? processor.ring._activeSpan : null;
+          if (
+            activeSpan &&
+            activeSpan.presentScanned === true &&
+            activeSpan.dataView === view &&
+            activeSpan.viewOffset === startOffset &&
+            activeSpan.viewOffset + activeSpan.byteLength === endOffset
+          ) {
+            if (activeSpan.presentScan) {
+              scan = activeSpan.presentScan;
+            } else {
+              scan = processor._presentScanScratch;
+              scan.count = activeSpan.presentCount | 0;
+              scan.lastOffset =
+                typeof activeSpan.lastPresentOffset === 'number' ? activeSpan.lastPresentOffset : -1;
+            }
+          } else {
+            scan = processor._scanCommandViewPresents(view, startOffset, endOffset);
+          }
+        }
+        const scanCount =
+          typeof scan.count === 'number' ? scan.count : (scan.presentCount | 0);
+        const scanLastOffset =
+          typeof scan.lastOffset === 'number'
+            ? scan.lastOffset
+            : typeof scan.lastPresentOffset === 'number'
+              ? scan.lastPresentOffset
+              : -1;
         if (deferFinalPresent) {
-          shouldCoalesceIntermediate = scan.count >= 1;
+          shouldCoalesceIntermediate = scanCount >= 1;
           lastPresentOffset = -1;
-        } else if (scan.count > 1) {
+        } else if (scanCount > 1) {
           shouldCoalesceIntermediate = true;
-          lastPresentOffset = scan.lastOffset;
+          lastPresentOffset = scanLastOffset;
         }
       }
 
@@ -1241,6 +1276,7 @@
 
   const api = {
     installWgpuPassStreamOps,
+    MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN,
   };
 
   if (root && typeof root === 'object') {
