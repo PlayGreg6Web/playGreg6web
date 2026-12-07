@@ -41,6 +41,7 @@
     pollMs: 50,
     quietMs: 250,
     saveIntervalMs: 60000,
+    maxSaveDeferMs: 15000,
     logIntervalMs: 15000,
     encodeSliceMs: 4,
     encodeSliceBytes: 512 * 1024,
@@ -508,7 +509,7 @@
     /**
      * @param {object} [options]
      *   enabled, maxPipelines, maxModuleBytes, maxInFlight (<= 4), maxAge, startDelayMs, pollMs, quietMs,
-     *   saveIntervalMs, logIntervalMs, storeKey, store ({load, save}), url (list to fetch when the store
+     *   saveIntervalMs, maxSaveDeferMs, logIntervalMs, storeKey, store ({load, save}), url (list to fetch when the store
      *   has none), exportUrl (POST target for each save), fetch, isTitleBusy(), now(), logger,
      *   setTimeout / clearTimeout, compress (gzip saved lists, default true).
      */
@@ -524,6 +525,7 @@
       this._pollMs = Math.max(1, num(o.pollMs, DEFAULTS.pollMs));
       this._quietMs = num(o.quietMs, DEFAULTS.quietMs);
       this._saveIntervalMs = num(o.saveIntervalMs, DEFAULTS.saveIntervalMs);
+      this._maxSaveDeferMs = num(o.maxSaveDeferMs, DEFAULTS.maxSaveDeferMs);
       this._logIntervalMs = num(o.logIntervalMs, DEFAULTS.logIntervalMs);
       this._encodeSliceMs = num(o.encodeSliceMs, DEFAULTS.encodeSliceMs);
       this._encodeSliceBytes = Math.max(1024, Math.floor(num(o.encodeSliceBytes, DEFAULTS.encodeSliceBytes)));
@@ -953,8 +955,12 @@
       const remaining = this._saveIntervalMs - (now - baseMs);
       if (remaining > 0) return Math.max(1, remaining);
       if (this._isBusy(now)) {
+        // In-game the compile backlog keeps the title busy for minutes, so waiting for quiet starved every
+        // save after the menus. The save is time-sliced, so it runs anyway once overdue by maxSaveDeferMs.
+        const deferRem = this._maxSaveDeferMs + remaining;
+        if (deferRem <= 0) return 0;
         const quietRem = this._quietMs - (now - this._lastTitleCreateMs);
-        return Math.max(this._pollMs, quietRem > 0 ? quietRem : this._pollMs);
+        return Math.min(deferRem, Math.max(this._pollMs, quietRem > 0 ? quietRem : this._pollMs));
       }
       return 0;
     }
@@ -1371,6 +1377,8 @@
           this.stats.saves += 1;
           this.stats.savedEntries = built.pipelines;
           this.stats.savedBytes = bytes.byteLength;
+          this.stats.saveError = null;
+          this._log(`saved ${built.pipelines} pipelines (${bytes.byteLength} bytes)`);
           return bytes.byteLength;
         } catch (err) {
           this.stats.saveError = String(err && err.message ? err.message : err).slice(0, 160);
@@ -1413,7 +1421,8 @@
           `queued=${s.queued} inFlight=${s.inFlight} hits=${s.hits} titleFirst=${s.titleFirst} raced=${s.raced} ` +
           `recorded=${s.recorded} unrecorded=${s.unrecordedAuto}/${s.unrecordedOther} ` +
           `titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
-          `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries}`
+          `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries}` +
+          (s.saveError ? ` saveError=${s.saveError}` : '')
       );
     }
 

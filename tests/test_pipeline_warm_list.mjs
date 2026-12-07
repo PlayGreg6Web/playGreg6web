@@ -453,3 +453,98 @@ test('pipeline_warm_list.js works in classic Web Worker importScripts global sco
   assert.equal(typeof sandbox.PlayGta6PipelineWarmList.encodeWarmListAsync, 'function');
   assert.equal(typeof sandbox.PlayGta6PipelineWarmList.PipelineWarmList, 'function');
 });
+
+// Synthetic in-game run: `n` distinct render pipelines (one per entry point) over shared modules and layout.
+function createSyntheticPipelines(device, from, n) {
+  const vs = device.createShaderModule({ code: '@vertex fn v() {}' });
+  const fs = device.createShaderModule({ code: '@fragment fn f() {}' });
+  const bgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: 1, buffer: {} }] });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+  for (let i = from; i < from + n; i += 1) {
+    device.createRenderPipelineAsync({
+      layout,
+      vertex: { module: vs, entryPoint: `v${i}` },
+      fragment: { module: fs, entryPoint: 'f', targets: [{ format: 'rgba8unorm' }] },
+    });
+  }
+}
+
+function pipelineKeys(bytes) {
+  const parsed = decodeWarmList(bytes);
+  assert.equal(parsed.ok, true);
+  return parsed.entries.filter((e) => e.kind === KIND_RENDER || e.kind === KIND_COMPUTE).map((e) => e.key);
+}
+
+test('1,000 recorded pipelines save and load back as the same 1,000 keys; maxPipelines caps both', async () => {
+  const gpu = makeDevice();
+  const writes = [];
+  const warm = new PipelineWarmList({
+    store: { load: async () => null, save: async (_k, b) => writes.push(b) },
+    logger: null,
+    setTimeout: () => null,
+    compress: false,
+  });
+  warm.instrumentDevice(gpu.device);
+  createSyntheticPipelines(gpu.device, 0, 1000);
+  gpu.release();
+  assert.equal(warm.stats.recorded, 1000);
+  await warm.save();
+  assert.equal(warm.stats.savedEntries, 1000);
+  const keys = pipelineKeys(writes[0]);
+  assert.equal(new Set(keys).size, 1000);
+
+  const next = new PipelineWarmList({ store: null, logger: null, setTimeout: () => null });
+  assert.equal(next.loadWarmList(writes[0]), 1000);
+  assert.deepEqual(pipelineKeys(encodeWarmList(next.buildWarmList().entries)).sort(), [...keys].sort());
+
+  // Cap: recording stops at maxPipelines (overBudget counts the rest), and load queues at most the cap.
+  const capped = new PipelineWarmList({ store: null, logger: null, setTimeout: () => null, maxPipelines: 100 });
+  const gpu2 = makeDevice();
+  capped.instrumentDevice(gpu2.device);
+  createSyntheticPipelines(gpu2.device, 0, 150);
+  gpu2.release();
+  assert.equal(capped.stats.recorded, 100);
+  assert.equal(capped.stats.overBudget, 50);
+  assert.equal(capped.buildWarmList().pipelines, 100);
+  const small = new PipelineWarmList({ store: null, logger: null, setTimeout: () => null, maxPipelines: 300 });
+  assert.equal(small.loadWarmList(writes[0]), 300);
+  assert.equal(small.buildWarmList().pipelines, 300);
+  warm.destroy();
+});
+
+test('a title that never goes quiet (in-game compile backlog) still saves late-arriving pipelines', async () => {
+  const clock = makeClock();
+  const gpu = makeDevice();
+  const writes = [];
+  const warm = new PipelineWarmList({
+    store: { load: async () => null, save: async (_k, b) => writes.push(b) },
+    logger: null,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    saveIntervalMs: 60000,
+    maxSaveDeferMs: 15000,
+    compress: false,
+    isTitleBusy: () => true,
+  });
+  warm.instrumentDevice(gpu.device);
+  await clock.advance(10);
+  // Menus: 31 pipelines, then ~400 s of in-game creates (one batch every 5 s) while the backlog never drains.
+  createSyntheticPipelines(gpu.device, 0, 31);
+  await clock.advance(5000);
+  for (let i = 31; i < 1000; ) {
+    const n = Math.min(12, 1000 - i);
+    createSyntheticPipelines(gpu.device, i, n);
+    i += n;
+    await clock.advance(5000);
+  }
+  gpu.release();
+  await clock.advance(80000);
+  assert.ok(writes.length >= 5, `periodic saves while busy, got ${writes.length}`);
+  // First save at 75 s (60 s interval + 15 s max defer): the 31 menu pipelines plus 14 in-game batches.
+  assert.equal(pipelineKeys(writes[0]).length, 31 + 12 * 14);
+  assert.equal(warm.stats.savedEntries, 1000);
+  assert.equal(pipelineKeys(writes[writes.length - 1]).length, 1000);
+  assert.equal(warm.stats.saveError, null);
+  warm.destroy();
+});
