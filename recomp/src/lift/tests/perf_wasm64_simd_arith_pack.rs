@@ -195,10 +195,9 @@ fn perf_wasm64_simd_arith_pack_ir_shapes() {
             }
             "var_shifts_64" => {
                 assert!(
-                    ir.contains("lshr <2 x i64>")
-                        && ir.contains("<i64 6, i64 6>")
-                        && ir.contains("icmp eq <2 x i64>"),
-                    "64-bit variable shift should test (c >> 6) == 0 via native i64x2 ops:\n{ir}"
+                    ir.contains("icmp ugt <4 x i32>")
+                        && ir.contains("<i32 63, i32 0, i32 63, i32 0>"),
+                    "64-bit variable shift should test >63 via native i32x4.gt_u:\n{ir}"
                 );
                 assert!(
                     !ir.contains("icmp ugt <2 x i64>"),
@@ -363,8 +362,8 @@ fn perf_wasm64_simd_arith_pack_wasm64_codegen() {
             }
             "vpsllvq" | "vpsrlvq" => {
                 assert!(
-                    body.contains("i64x2.shr_u") && body.contains("i64x2.eq"),
-                    "{name} must check (count >> 6) == 0 with native i64x2.shr_u + i64x2.eq:\n{body}"
+                    body.contains("i32x4.gt_u"),
+                    "{name} must check count > 63 with native i32x4.gt_u:\n{body}"
                 );
                 assert!(
                     !body.contains("i64.lt_u") && !body.contains("i64.select"),

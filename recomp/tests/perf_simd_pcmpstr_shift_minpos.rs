@@ -192,7 +192,7 @@ fn pcmpstr_ir_pure_register_zero_alloca_and_specialized_entries() {
 }
 
 #[test]
-fn vpsllvq_vpsrlvq_ir_uses_native_i64x2_lshr6_overshift_check() {
+fn vpsllvq_vpsrlvq_ir_uses_vectorized_i32x4_overshift_check() {
     let f = asm_fn(0x1000, |a| {
         a.vpsllvq(xmm0, xmm1, xmm2)?;
         a.vpsrlvq(xmm3, xmm4, xmm5)?;
@@ -204,32 +204,21 @@ fn vpsllvq_vpsrlvq_ir_uses_native_i64x2_lshr6_overshift_check() {
     assert!(lifted.unsupported.is_empty());
     let ir = &lifted.ir;
 
-    // 1 + 1 + 2 + 2 = 6 128-bit <2 x i64> variable shifts.
+    // 1 + 1 + 2 + 2 = 6 128-bit <2 x i64> variable shifts using vectorized i32x4.gt_u
+    // (avoiding LLVM InstCombine folding `(c >> 6) == 0` into scalarized `i64.lt_u`).
     assert_eq!(
-        ir.matches("lshr <2 x i64> ").filter(|_| true).count() >= 6,
-        true,
-        "expected <2 x i64> lshr for overshift check:\n{ir}"
+        ir.matches("<i32 63, i32 0, i32 63, i32 0>").count(),
+        6,
+        "each 128-bit lane must check overshift via i32x4.gt_u:\n{ir}"
     );
     assert_eq!(
-        ir.matches("<i64 6, i64 6>").count(),
+        ir.matches("icmp ugt <4 x i32> ").count(),
         6,
-        "each 128-bit lane must check overshift via lshr <2 x i64> by <i64 6, i64 6>:\n{ir}"
-    );
-    assert_eq!(
-        ir.matches("icmp eq <2 x i64> ").count(),
-        6,
-        "each 128-bit lane must compare (c >> 6) == 0:\n{ir}"
-    );
-    assert_eq!(
-        ir.matches("sext <2 x i1> ").count(),
-        6,
-        "each 128-bit lane must sext <2 x i1> to <2 x i64>:\n{ir}"
+        "each 128-bit lane must emit vectorized icmp ugt <4 x i32>:\n{ir}"
     );
     assert!(
-        !ir.contains("<i32 63, i32 0, i32 63, i32 0>")
-            && !ir.contains("icmp ugt <4 x i32>")
-            && !ir.contains("icmp ugt <2 x i64>"),
-        "vpsllvq/vpsrlvq must not use legacy <4 x i32> compare or scalarized i64 ugt:\n{ir}"
+        !ir.contains("icmp ugt <2 x i64>") && !ir.contains("icmp ult <2 x i64>"),
+        "vpsllvq/vpsrlvq must not emit scalarized <2 x i64> unsigned compares:\n{ir}"
     );
 }
 
@@ -396,12 +385,12 @@ fn wasm64_opt_llc_assembly_pcmpstr_shift64_minpos() {
     for (label, va) in [("vpsllvq", CODE_BASE + 0x100), ("vpsrlvq", CODE_BASE + 0x200)] {
         let s = asm_fn_section(&asm, &function_symbol(va));
         assert!(
-            s.contains("i64x2.shr_u") && s.contains("i64x2.eq") && s.contains("v128.and"),
-            "{label} must lower overshift check to i64x2.shr_u + i64x2.eq + v128.and:\n{s}"
+            s.contains("i32x4.gt_u"),
+            "{label} must keep vectorized i32x4.gt_u overshift check:\n{s}"
         );
         assert!(
-            !s.contains("i32x4.gt_u") && !s.contains("i64.lt_u") && !s.contains("i64.select"),
-            "{label} must not emit i32x4.gt_u or scalarized i64.lt_u/i64.select:\n{s}"
+            !s.contains("i64.lt_u") && !s.contains("i64.select"),
+            "{label} must not emit scalarized i64.lt_u/i64.select:\n{s}"
         );
     }
 

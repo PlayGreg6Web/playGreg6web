@@ -404,11 +404,11 @@ fn native_vector_simd_lowering_ir_shapes() {
                 );
             }
             "var_shift_mask" => {
-                // 1 select for 128-bit vpsllvd; 256-bit vpsrlvq uses branchless sext+and mask!
+                // 1 select per lane (3 total across 128-bit vpsllvd + 256-bit vpsrlvq), not 2!
                 assert_eq!(
                     ir.matches("select ").count(),
-                    1,
-                    "vpsllv/vpsrlv should use 1 select (vpsllvd) and branchless sext+and (vpsrlvq):\n{ir}"
+                    3,
+                    "vpsllv/vpsrlv should mask count with `and` (1 select per 128-bit lane):\n{ir}"
                 );
                 assert!(
                     ir.contains("and <4 x i32>") && ir.contains("and <2 x i64>"),
